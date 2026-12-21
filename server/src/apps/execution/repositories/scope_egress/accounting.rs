@@ -6,11 +6,12 @@ use aidash_domain::egress::{
 	price::{EgressPrices, cost_increase},
 };
 use aidash_domain::entities::{ControlSource, RunControlAction};
+use aidash_domain::run_state::{CurrentWait, WaitKind};
 use chrono::{DateTime, NaiveDate, Utc};
 use reinhardt::db::orm::Model;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, IntoValue, LockType, OnConflict, PostgresQueryBuilder, Query,
-	QueryStatementBuilder,
+	QueryStatementBuilder, SimpleExpr,
 };
 use uuid::Uuid;
 
@@ -51,7 +52,10 @@ async fn paused(tx: &mut Transaction, scope: &ScopeId, run: Uuid) -> Result<bool
 			.and_where(Expr::col("id").eq(Expr::value(run)))
 			.and_where(Expr::col("tenant").eq(Expr::value(scope.tenant.clone())))
 			.and_where(Expr::col("control").eq("PAUSED"))
-			.and_where(Expr::col("error").eq(BUDGET_PAUSE))
+			.and_where(SimpleExpr::CustomWithExpr(
+				"causes->'current_wait'->>'detail' = ?".into(),
+				vec![Expr::value(BUDGET_PAUSE).into()],
+			))
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_optional(tx.as_mut())
@@ -224,7 +228,19 @@ impl Traffic {
 			native::query(
 				&Query::update()
 					.table(Alias::new("task_executions"))
-					.value(Alias::new("error"), BUDGET_PAUSE)
+					.value_expr(
+						Alias::new("causes"),
+						SimpleExpr::CustomWithExpr(
+							"jsonb_set(causes, '{current_wait}', ?::jsonb, true)".into(),
+							vec![
+								Expr::value(serde_json::to_value(CurrentWait {
+									kind: WaitKind::Budget,
+									detail: BUDGET_PAUSE.into(),
+								})?)
+								.into(),
+							],
+						),
+					)
 					.and_where(Expr::col("id").eq(Expr::value(run)))
 					.to_string(PostgresQueryBuilder),
 			)

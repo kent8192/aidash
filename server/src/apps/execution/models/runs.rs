@@ -48,12 +48,14 @@ pub struct Run {
 	pub step: i32,
 	#[field(default = 0)]
 	pub revision: i64,
-	#[field(field_type = "text", null = true)]
-	pub error: Option<String>,
+	/// Why the Run waits, last tried again and ended (#1848): a
+	/// `aidash_domain::run_state::RunCauses`.
+	#[field(default = "{}")]
+	pub causes: Json<Value>,
+	/// The worker that holds the Run; its lease clock is in `run_leases`
+	/// (#1847).
 	#[field(null = true)]
 	pub lease_owner: Option<uuid::Uuid>,
-	#[field(null = true)]
-	pub lease_until: Option<DateTime<Utc>>,
 	/// Creation time; Runs predating this field use their last update at migration.
 	#[field(auto_now_add = true)]
 	pub created_at: DateTime<Utc>,
@@ -99,25 +101,102 @@ END",
 }
 
 impl Run {
-	pub(crate) async fn mark_identity_disabled<E: OrmExecutor>(
+	pub fn run_causes(&self) -> aidash_domain::run_state::RunCauses {
+		serde_json::from_value(self.causes.0.clone()).unwrap_or_default()
+	}
+
+	/// Whether the Run is paused with a Current Wait of `kind` (#1848).
+	pub(crate) fn paused_for(&self, kind: aidash_domain::run_state::WaitKind) -> bool {
+		self.control == RunControl::Paused
+			&& self
+				.run_causes()
+				.current_wait
+				.is_some_and(|wait| wait.kind == kind)
+	}
+
+	fn waits_for_identity(&self) -> bool {
+		self.paused_for(aidash_domain::run_state::WaitKind::IdentityStatus)
+	}
+
+	/// Which of `ids` are paused with a Current Wait of one of `kinds`. The
+	/// ORM cannot filter inside `causes`, so the paused Runs are read and
+	/// told apart here.
+	pub(crate) async fn paused_waiting<E: OrmExecutor>(
 		db: &mut E,
 		ids: Vec<Uuid>,
+		kinds: &[aidash_domain::run_state::WaitKind],
+	) -> Result<std::collections::HashSet<Uuid>> {
+		if ids.is_empty() {
+			return Ok(Default::default());
+		}
+		Ok(Self::objects()
+			.filter(Self::field_id().is_in(ids))
+			.filter(Self::field_control().eq(RunControl::Paused))
+			.all_with_db(db)
+			.await?
+			.into_iter()
+			.filter(|run| kinds.iter().any(|kind| run.paused_for(*kind)))
+			.map(|run| run.id)
+			.collect())
+	}
+
+	pub(crate) async fn mark_identity_disabled(
+		db: &mut dyn reinhardt::db::backends::TransactionExecutor,
+		ids: Vec<Uuid>,
 	) -> Result<()> {
-		if !ids.is_empty() {
-			Self::objects()
-				.filter(Self::field_id().is_in(ids))
-				.filter(Self::field_control().eq(RunControl::Paused))
-				.filter(Self::field_error().eq(Some("identity status unavailable".to_owned())))
-				.update_fields_with_conn(
-					db,
-					[(
-						Self::field_error(),
-						Some("external identity disabled".to_owned()),
-					)],
-				)
-				.await?;
+		if ids.is_empty() {
+			return Ok(());
+		}
+		let rows = Self::objects()
+			.filter(Self::field_id().is_in(ids))
+			.filter(Self::field_control().eq(RunControl::Paused))
+			.select_for_update()
+			.all_with_executor(db)
+			.await
+			.map_err(FrameworkError::from)?;
+		for mut row in rows.into_iter().filter(Self::waits_for_identity) {
+			// A disabled identity does not come back by itself: a person decides.
+			let mut causes = row.run_causes();
+			causes.wait(
+				aidash_domain::run_state::WaitKind::Person,
+				"external identity disabled",
+				None,
+			);
+			row.causes = Json(serde_json::to_value(causes)?);
+			use reinhardt::query::{
+				Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+			};
+			crate::database::native::query(
+				&Query::update()
+					.table("task_executions")
+					.value("causes", row.causes.0)
+					.and_where(Expr::col("id").eq(Expr::value(row.id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut *db)
+			.await?;
+			crate::apps::execution::repositories::interventions::transition(
+				db,
+				row.id,
+				aidash_domain::intervention::Recovery::NeedsDecision(
+					aidash_domain::intervention::Kind::IdentityDisabled,
+				),
+				"external identity disabled",
+			)
+			.await?;
 		}
 		Ok(())
+	}
+
+	pub(crate) fn resume_recovery(&self) -> Result<aidash_domain::intervention::Recovery> {
+		if self.phase != RunPhase::Waiting {
+			return Ok(aidash_domain::intervention::Recovery::Automatic);
+		}
+		let (state, _) = aidash_domain::run_state::decode(
+			aidash_domain::RunPhase::Waiting,
+			self.pending.0.clone(),
+		)?;
+		Ok(aidash_domain::intervention::Recovery::waiting(&state))
 	}
 
 	/// The caller retains its credential and policy lease through this commit.
@@ -130,20 +209,24 @@ impl Run {
 			let row = Self::objects()
 				.filter(Self::field_id().eq(id))
 				.filter(Self::field_control().eq(RunControl::Paused))
-				.filter(Self::field_error().eq(Some("identity status unavailable".to_owned())))
 				.select_for_update()
 				.all_with_executor(tx)
 				.await
 				.map_err(FrameworkError::from)?
 				.pop();
-			let Some(mut row) = row else {
+			let Some(mut row) = row.filter(Self::waits_for_identity) else {
 				return Ok(false);
 			};
+			let mut causes = row.run_causes();
+			causes.current_wait = None;
 			row.control = RunControl::Active;
-			row.error = None;
+			row.causes = Json(serde_json::to_value(causes)?);
 			row.revision += 1;
 			row.updated_at = Utc::now();
 			Self::objects().update_with_conn(tx, &row).await?;
+			let recovery = row.resume_recovery()?;
+			crate::apps::execution::repositories::interventions::transition(tx, id, recovery, "")
+				.await?;
 			Ok(true)
 		})
 		.await

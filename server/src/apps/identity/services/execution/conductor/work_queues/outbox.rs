@@ -642,7 +642,7 @@ async fn inspect_recipient(
 			notify_conductor: false,
 		});
 	};
-	let run = match RunInput::queue_receiver(&mut **tx, run_id).await {
+	let run = match RunInput::inbox_receiver(&mut **tx, run_id).await {
 		Ok(run) => run,
 		Err(Error::NotFound(_)) => {
 			return Ok(RecipientCheck::Hold {
@@ -1007,7 +1007,7 @@ async fn try_deliver_conductor_notice(
 	let Some(conductor) = state.runtime.conductor else {
 		return Ok(Some(BLOCKER_MISSING));
 	};
-	let run = match RunInput::queue_receiver(&mut **tx, conductor).await {
+	let run = match RunInput::inbox_receiver(&mut **tx, conductor).await {
 		Ok(run) => run,
 		Err(Error::NotFound(_)) => return Ok(Some(BLOCKER_ENDED)),
 		Err(err) => return Err(err),

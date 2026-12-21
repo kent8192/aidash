@@ -51,7 +51,7 @@ const MAX_NOTICE_LIMIT: usize = 1_048_576;
 
 /// Liveness classification of a persistent external seat (`OpenRequestKind::ExternalMember`).
 ///
-/// Lease timestamps (`lease_until`, `lease_owner`) are intentionally ignored so an
+/// Leases (`lease_owner` and its `run_leases` clock) are intentionally ignored so an
 /// expired lease awaiting recovery is never misclassified as ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SeatLiveness {
@@ -1453,7 +1453,7 @@ async fn recheck_inner(
 		{
 			continue;
 		}
-		let receiver = RunInput::queue_receiver(&mut **access.tx, new_run_id).await?;
+		let receiver = RunInput::inbox_receiver(&mut **access.tx, new_run_id).await?;
 		if crate::apps::execution::services::input_ledger::closing(&receiver) {
 			continue;
 		}

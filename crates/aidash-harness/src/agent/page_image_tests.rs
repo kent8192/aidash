@@ -199,14 +199,19 @@ impl ExecutionStore for HarnessBackend {
 	async fn unfinished_owned_tasks(&self, _: &Run) -> Result<u64> {
 		Ok(0)
 	}
-	async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
+	async fn save_run(
+		&self,
+		run: &Run,
+		token: Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+	) -> Result<()> {
 		assert_eq!(token, self.0.token);
 		if self
 			.0
 			.fail_save_event
 			.lock()
 			.unwrap()
-			.take_if(|kind| *kind == event)
+			.take_if(|kind| *kind == event.as_str())
 			.is_some()
 		{
 			return Err(Error::Unavailable("save failed".into()));
@@ -215,7 +220,7 @@ impl ExecutionStore for HarnessBackend {
 			.writes
 			.lock()
 			.unwrap()
-			.push((event.to_owned(), run.clone()));
+			.push((event.as_str().to_owned(), run.clone()));
 		Ok(())
 	}
 	async fn start_inference(&self, _: &Run, _: Uuid, _: InferenceAttemptId) -> Result<()> {
@@ -729,9 +734,8 @@ fn fixture_run(selected_media: Vec<ModelMedia>) -> (Run, HarnessBackend) {
 		ledger_worker_ready: true,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: Some(token),
-		lease_until: Some(now),
 		updated_at: now,
 	};
 	let backend = HarnessBackend::new(&run);

@@ -45,9 +45,20 @@ pub(crate) async fn work<F: Future>(label: &'static str, work_future: F) -> F::O
 /// The `set_config` call that adds the current work label to this
 /// transaction's `application_name`, or `None` outside [`work`]. The process
 /// part is cut, not the work part, when the two exceed [`MAX_BYTES`].
-pub(crate) fn transaction_name() -> Option<SimpleExpr> {
+pub(crate) fn transaction_name(operation: Option<&str>) -> Option<SimpleExpr> {
 	let label = WORK.try_with(|label| *label).ok()?;
 	let keep = MAX_BYTES.saturating_sub(label.len() + 1);
+	// Keep the work label intact and use the remaining space for the lock site.
+	if let Some(operation) = operation {
+		return Some(SimpleExpr::CustomWithExpr(
+			"set_config('application_name', left(left(current_setting('application_name'), ?) || '/' || ? || '|' || ?, 63), true)".into(),
+			vec![
+				Expr::value(keep as i32).into(),
+				Expr::value(label).into(),
+				Expr::value(operation.to_owned()).into(),
+			],
+		));
+	}
 	Some(SimpleExpr::CustomWithExpr(
 		"set_config('application_name', left(current_setting('application_name'), ?) || '/' || ?, true)"
 			.into(),
@@ -62,14 +73,14 @@ mod tests {
 
 	#[test]
 	fn no_label_adds_nothing() {
-		assert!(transaction_name().is_none());
+		assert!(transaction_name(None).is_none());
 	}
 
 	#[tokio::test]
 	async fn a_label_keeps_its_whole_work_part() {
 		let sql = work("memory:offload_extraction", async {
 			Query::select()
-				.expr(transaction_name().expect("label"))
+				.expr(transaction_name(None).expect("label"))
 				.to_string(PostgresQueryBuilder)
 		})
 		.await;

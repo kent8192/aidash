@@ -1864,10 +1864,209 @@ def check_journal_replay(root):
     return errors
 
 
+# Callers that classify a temporary database failure (skip to the next pass,
+# keep the error typed) instead of waiting in place. Counts are per file. A new
+# in-place wait uses crate::database::retry, which backs off with jitter and
+# reports a long wait (#1847). Raise a count only for another classification.
+TRANSIENT_CALLERS = {
+    "server/src/apps/execution/models/subnode_journal/batch.rs": 1,
+    "server/src/apps/execution/repositories/live_previews.rs": 1,
+    # A browser credential read that the database refused only for now is
+    # propagated so the step waits, instead of starting the Pod without it.
+    "server/src/apps/execution/repositories/operations/pods.rs": 1,
+    # The Card Writer classifies a failed try: a temporary one backs off,
+    # any other counts toward giving up (ADR 0222).
+    "server/src/apps/execution/repositories/settle.rs": 1,
+    "server/src/apps/execution/repositories/worker.rs": 1,
+    "server/src/apps/identity/repositories/secret_store.rs": 1,
+    "server/src/apps/identity/services/execution/conductor.rs": 1,
+    "server/src/apps/identity/services/execution/conductor/settlement.rs": 1,
+    "server/src/apps/identity/services/execution/conductor/work_queues.rs": 1,
+    "server/src/apps/identity/services/execution/conductor/work_queues/judge.rs": 2,
+    "server/src/apps/identity/services/execution/conductor/work_queues/outbox.rs": 3,
+    "server/src/apps/identity/services/execution/conductor/work_queues/receiver_contention.rs": 2,
+    "server/src/apps/knowledge/repositories/engine_jobs.rs": 1,
+    "server/src/apps/knowledge/repositories/engine_jobs/managed.rs": 2,
+    "server/src/apps/knowledge/repositories/memory_reads.rs": 1,
+    "server/src/apps/knowledge/repositories/purge.rs": 1,
+    "server/src/apps/workspaces/services/duty_scripts.rs": 2,
+    "server/src/bootstrap/migrations.rs": 1,
+    "server/src/database/retry.rs": 1,
+    "server/src/database/visibility.rs": 1,
+    "server/src/error.rs": 3,
+}
+
+
+def check_transient_retries(root):
+    """Waiting out a temporary database failure goes through one helper (#1847)."""
+    errors = []
+    for name in tracked(root, "server/src/*.rs"):
+        if "/tests/" in name or name.endswith(("tests.rs", "_tests.rs")):
+            continue
+        count = (root / name).read_text().count("is_transient_database")
+        allowed = TRANSIENT_CALLERS.get(name, 0)
+        if count > allowed:
+            errors.append(
+                f"{name}: {count} is_transient_database call(s), {allowed} reviewed; wait with "
+                "crate::database::retry, or record a classifying caller in TRANSIENT_CALLERS (#1847)"
+            )
+    return errors
+
+
+def check_interventions(root):
+    """ADR 0227. The Run writes facts and appends requests. Only Card Writer receipts mutate."""
+    base = "server/src/apps/execution/repositories/"
+    owner = base + "interventions.rs"
+    writer = base + "settle/interventions.rs"
+    if not (root / owner).exists():
+        return ["missing Intervention persistence boundary"]
+    errors = []
+    for name in tracked(root, "server/src/*.rs"):
+        if _is_test_path(name):
+            continue
+        source = (root / name).read_text()
+        projection = name.endswith(("/kanban.rs", "/conductor/plan.rs", "/conductor/work_queues.rs"))
+        if name not in (writer, owner) and not projection and not re.search(r"intervention|Intervention", source):
+            continue
+        source = _strip_comments(_without_test_module(source))
+        for statement in source.split(";"):
+            for table, model in (("run_interventions", "RunIntervention"),
+                                 ("card_intervention_requests", "CardInterventionRequest")):
+                handoff = table.startswith("card_")
+                if table not in statement and model not in statement and not (
+                    handoff and name == writer and "REQUESTS" in statement
+                ):
+                    continue
+                insert = re.search(r"\.into_table\s*\(|\binsert\s+into\b|\.create\w*\(", statement, re.I)
+                change = re.search(r"Query::(?:update|delete)\(|\.table\(|\b(?:update|delete\s+from)\s+(?:public\.)?" + table +
+                                   r"|\.(?:update|delete|save|on_conflict)\w*\(|\bon\s+conflict\b", statement, re.I)
+                if (insert and name != owner) or (change and name != (writer if handoff else owner)):
+                    errors.append(f"{name}: unauthorized write to {table} (ADR 0227)")
+                if handoff and re.search(r"on[_ ]conflict|upsert", statement, re.I):
+                    errors.append(f"{name}: Intervention handoff must never upsert")
+                if not handoff and re.search(r"\.lock\(|select_for_update|\bfor\s+(?:no key )?(?:update|share)\b", statement, re.I):
+                    errors.append(f"{name}: Intervention projections must use MVCC")
+        if projection:
+            for item in re.split(r"(?m)^(?=(?:pub(?:\([^)]*\))? )?(?:async )?fn )", source):
+                if re.match(r".*fn (?:progress|member_details|plan_participants|batch_member_runs|has_intervention)\(", item):
+                    if re.search(r"\.lock\(LockType|\.lock\(reinhardt|select_for_update|FOR (?:NO KEY )?(?:UPDATE|SHARE)|locked_run", item):
+                        errors.append(f"{name}: Task Plan and Kanban progress must use MVCC")
+        if name == writer:
+            if re.search(r"control_in|interventions::transition|locked_run|task_protected", source):
+                errors.append(f"{name}: Card delivery cannot control or lock the source Run")
+            for statement in source.split(";"):
+                if "task_executions" in statement and re.search(
+                    r"\.lock\(|select_for_update|Query::(?:update|delete)|(?:update|delete from)\s+(?:public\.)?task_executions|\bfor\s+(?:no key )?(?:update|share)", statement, re.I
+                ):
+                    errors.append(f"{name}: use MVCC to read source Runs")
+        if name == owner:
+            projection = source.split("pub(crate) async fn protected(")[0]
+            if re.search(r"\.lock\(|select_for_update|card_heads|run_inbox_heads|control_revision|current_timestamp", projection, re.I):
+                errors.append(f"{name}: Run handoff and projections must be lock-free and generation-based")
+    sql = (root / "server/migrations/execution/sql/forward/0317_run_interventions.sql").read_text()
+    sql = " ".join(sql.lower().split())
+    classification = (root / "server/src/database/classification.rs").read_text()
+    node = (root / "server/src/database/classification/node.rs").read_text()
+    for table in ("run_interventions", "card_intervention_requests"):
+        if f'table("execution", "{table}", TenantOwned)' not in classification or not re.search(
+            rf'"{table}"[^=]*=> Link\("run_id", Run\)', node
+        ):
+            errors.append(f"{table}: register TenantOwned and Run-based Node scope")
+        for required in (f"alter table public.{table} enable row level security",
+                         f"alter table public.{table} force row level security",
+                         f"create policy tenant_isolation on public.{table}",
+                         f"alter table public.{table} add constraint {table}_run_fkey foreign key (tenant, run_id) "
+                         "references public.task_executions (tenant, id) on delete cascade on update restrict",
+                         f"alter table public.{table} add constraint {table}_tenant_fkey foreign key (tenant) references public.tenants(name)"):
+            if required not in sql:
+                errors.append(f"{table}: missing {required}")
+    if any(field in (root / "server/src/apps/execution/models/run_interventions.rs").read_text()
+           for field in ("delivered_at", "delivered_to", "notified_conductor", "hold_applied")):
+        errors.append("Run history must not own Card receipts")
+    if sql.count("references ") != 4 or sql.count("tenant = (select public.aidash_scope_tenant())") != 4:
+        errors.append("Intervention tables must reference only Tenant and Run and isolate reads and writes")
+    if ("unique (tenant, run_id, generation)" not in sql or
+            "unique (tenant, intervention_id, generation, change_kind)" not in sql or
+            "unique index run_interventions_open_idx on public.run_interventions (tenant, run_id) where state = 'open'" not in sql or
+            re.search(r"unique[^;]*\([^)]*card_id", sql)):
+        errors.append("expected one open Intervention per Run and per-change handoff uniqueness")
+    return errors
+
+
+RUN_LIFECYCLE_EVENTS = (
+    "model.completed",
+    "context.summary_revoked",
+    "execution.repeat_paused",
+    "execution.retrying",
+    "execution.semantic_retrying",
+    "execution.decider_retrying",
+    "execution.node_retrying",
+    "execution.outage_waiting",
+    "execution.outage_resumed",
+    "execution.failure_pending",
+    "execution.failure_deferred_for_connection",
+    "execution.semantic_degraded",
+    "execution.plugin_tools_pinned",
+    "execution.sources_observed",
+    "execution.semantic_recovered",
+    "execution.estimate_pinned",
+    "execution.mcp_checkpoint",
+    "execution.memory_notice",
+    "execution.unassigned_tasks_abandoned",
+    "execution.settle_waiting",
+)
+RUN_EVENT_SWITCH = re.compile(
+    r'(?:==|!=)\s*"(?:' + "|".join(re.escape(e) for e in RUN_LIFECYCLE_EVENTS) + r')"'
+    r'|\bmatches!\s*\([^;{}]{0,120}"(?:' + "|".join(re.escape(e) for e in RUN_LIFECYCLE_EVENTS) + r')"'
+    r'|\b(?:save_run|save_run_in|save_run_fenced|worker_snapshot|retains_lease)\s*\([^;{}]{0,120}"[a-z_]+\.[a-z_]+"'
+    r'|\bpub\s+fn\s+retains_lease\s*\(\s*\w+\s*:\s*&str\s*\)'
+)
+RAW_SETTLE_CAUSE_GATE = re.compile(
+    r"""causes\s*->\s*'current_wait'\s*->>\s*'kind'\s*(?:=|!=|<>|IS\s+(?:NOT\s+)?DISTINCT\s+FROM)\s*'settle'""",
+    re.IGNORECASE,
+)
+WAIT_KIND_SETTLE_ALLOW = {
+    "crates/aidash-domain/src/run_state/machine.rs",
+    "crates/aidash-domain/src/run_state/causes.rs",
+}
+
+
+def check_run_fsm_guards(root):
+    """Forbid event-name string switches and raw causes.current_wait settle gating (ADR 0227 §1)."""
+    errors = []
+    for rel, path in rust_files_under(root, "crates", "server/src"):
+        if _is_test_path(rel) or rel.endswith("_tests.rs"):
+            continue
+        source = _strip_comments(_without_test_module(path.read_text()))
+        for match in RUN_EVENT_SWITCH.finditer(source):
+            line = source.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{rel}:{line}: do not branch on Run event-name strings or pass string literals to "
+                "save_run/worker_snapshot; use RunEventKind and RunEffects (ADR 0227 §1)"
+            )
+        for match in RAW_SETTLE_CAUSE_GATE.finditer(source):
+            line = source.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{rel}:{line}: do not gate on causes->'current_wait'->>'kind' = 'settle'; "
+                "match WaitingState::Settle (phase = 'WAITING' AND pending->'data'->>'reason' = 'settle') (ADR 0227 §1)"
+            )
+        if rel not in WAIT_KIND_SETTLE_ALLOW:
+            for match in re.finditer(r"\bWaitKind\s*::\s*Settle\b", source):
+                line = source.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{rel}:{line}: do not gate on WaitKind::Settle outside Run machine/causes; "
+                    "use ExecutionLifecycle / InputAdmission / SchedulingContract / SettlementContract (ADR 0227 §1–2)"
+                )
+    return errors
+
+
 CHECKS = {
+    "run-fsm-guards": check_run_fsm_guards,
+    "interventions": check_interventions,
     "auxiliary-audit": check_auxiliary_audit,
     "event-writers": check_event_writers,
     "lock-waits": check_lock_waits,
+    "transient-retries": check_transient_retries,
     "transaction-ownership": check_transaction_ownership,
     "conductor-queue-writes": check_conductor_queue_writes,
     "conductor-task-sql": check_conductor_task_sql,

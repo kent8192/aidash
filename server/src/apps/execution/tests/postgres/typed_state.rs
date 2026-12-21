@@ -187,7 +187,7 @@ async fn malformed_rows_fail_without_effect_replay_and_healthy_work_continues(
 			store.task(&ACME, run.task_id).await.unwrap().status,
 			TaskStatus::Failed
 		);
-		assert!(!inspected.error.as_ref().unwrap().contains("sensitive"));
+		assert!(!inspected.causes.end_detail().unwrap().contains("sensitive"));
 	}
 	for (run, phase) in newer {
 		let inspected = store.inspect_run(&ACME, run.id).await.unwrap();
@@ -419,6 +419,78 @@ async fn invalid_context_failure_delivery_can_resume_without_effect_execution(
 	assert_eq!(store.inspect_run(&ACME, run.id).await.unwrap().step, 0);
 	// seed's provider endpoint is unavailable: any provider replay would fail
 	// worker_once rather than delivering the task's Failed disposition.
+	cleanup(store, &url, &schema).await;
+}
+
+/// The Agent declared `could_not`, then saving its completion failed, so
+/// Aidash delivers the failure instead (#1848). The Task still ends with the
+/// Agent's word and reason, not as Aidash's own failure.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_declared_could_not_keeps_its_reason_through_failure_delivery(
+	#[from(super::store)] _store_fixture: StoreFuture,
+	#[from(super::federation)]
+	#[with(_store_fixture.clone())]
+	_federation: common::RuntimeFuture,
+) {
+	const REASON: &str = "the source files are encrypted";
+	let (store, url, schema) = _store_fixture.clone().await.parts();
+	let f = _federation.await.federation;
+	let agent = seed(&f.registry).await;
+	let run = create_alone(&f, &agent, "Declared").await;
+	damage(
+		&store,
+		run.id,
+		RunPhase::Ready,
+		common::pending(RunState::default()),
+		json!([]),
+	)
+	.await;
+	sqlx::query(
+		&Query::update()
+			.table(a("task_executions"))
+			.value(
+				a("causes"),
+				json!({"terminal_cause": {"kind": "could_not", "detail": REASON}}),
+			)
+			.and_where(Expr::col(a("id")).eq(Expr::value(run.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert!(store.lease_run(Uuid::new_v4(), 30).await.unwrap().is_none());
+	let pending = store.inspect_run(&ACME, run.id).await.unwrap();
+	assert!(pending.state.as_ref().unwrap().failure_delivery());
+	let causes = &pending.causes;
+	assert_eq!(
+		causes.ended_by(),
+		Some(aidash_domain::run_state::TerminalKind::CouldNot),
+		"the failure must not replace the declared end"
+	);
+	assert!(causes.current_wait.is_some(), "{causes:?}");
+	aidash_server::harness::Harness {
+		federation: f.clone(),
+	}
+	.worker_once()
+	.await
+	.unwrap();
+	let ended = store.inspect_run(&ACME, run.id).await.unwrap();
+	assert_eq!(ended.phase, RunPhase::Failed);
+	let causes = &ended.causes;
+	assert_eq!(
+		causes.ended_by(),
+		Some(aidash_domain::run_state::TerminalKind::CouldNot)
+	);
+	assert_eq!(causes.end_detail(), Some(REASON));
+	assert!(causes.current_wait.is_none(), "{causes:?}");
+	let task = store.task(&ACME, run.task_id).await.unwrap();
+	assert_eq!(task.status, TaskStatus::Failed);
+	assert_eq!(
+		task.outcome,
+		Some(aidash_domain::goal::TaskOutcome::CouldNot)
+	);
+	assert_eq!(task.outcome_reason.as_deref(), Some(REASON));
 	cleanup(store, &url, &schema).await;
 }
 

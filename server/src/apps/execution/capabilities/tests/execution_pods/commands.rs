@@ -873,7 +873,7 @@ async fn a_conducted_skill_author_can_load_and_read_the_bound_package_with_a_nar
 				}) {
 				return result;
 			}
-			assert!(!run.phase().is_terminal(), "{:?}", run.error);
+			assert!(!run.phase().is_terminal(), "{:?}", run.causes);
 			if !worker.worker_once().await.unwrap() {
 				tokio::time::sleep(Duration::from_millis(100)).await;
 			}
@@ -1023,7 +1023,7 @@ async fn document_create_and_document_read_complete_through_async_pod_operation_
 				{
 					break 'wait_op *operation_id;
 				}
-				assert!(!current.phase().is_terminal(), "{:?}", current.error);
+				assert!(!current.phase().is_terminal(), "{:?}", current.causes);
 				if !worker.worker_once().await.unwrap() {
 					tokio::time::sleep(Duration::from_millis(50)).await;
 				}
@@ -1061,7 +1061,7 @@ async fn document_create_and_document_read_complete_through_async_pod_operation_
 					}) {
 				return result;
 			}
-			assert!(!current.phase().is_terminal(), "{:?}", current.error);
+			assert!(!current.phase().is_terminal(), "{:?}", current.causes);
 			if !worker.worker_once().await.unwrap() {
 				tokio::time::sleep(Duration::from_millis(50)).await;
 			}
@@ -1231,7 +1231,7 @@ async fn a_bound_working_agent_executes_quick_validate_via_shell_and_preserves_s
 					}) {
 				return result;
 			}
-			assert!(!current.phase().is_terminal(), "{:?}", current.error);
+			assert!(!current.phase().is_terminal(), "{:?}", current.causes);
 			if !worker.worker_once().await.unwrap() {
 				tokio::time::sleep(Duration::from_millis(50)).await;
 			}

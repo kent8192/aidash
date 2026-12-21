@@ -135,9 +135,14 @@ async fn root_available(
 		query.and_where(Expr::col("closed_at").is_null());
 	}
 	if lock {
-		query
-			.lock(reinhardt::query::LockType::NoKeyUpdate)
-			.lock_behavior(reinhardt::query::LockBehavior::Nowait);
+		// Card writers wait their turn on the Card's head (ADR 0222), then on
+		// the Thread row that Task triggers still lock until #1847's PR 4.
+		if !crate::apps::execution::models::CardHead::lock(&mut **access.tx, root).await? {
+			return Ok(false);
+		}
+		// The Card head above already serializes this Card's writers.
+		// lock-wait: the Thread row is held only by short Task writes.
+		query.lock(reinhardt::query::LockType::NoKeyUpdate);
 	}
 	Ok(native::query(&query.to_string(PostgresQueryBuilder))
 		.fetch_optional(&mut **access.tx)
@@ -278,6 +283,19 @@ pub(super) async fn link(
 	Ok(id)
 }
 
+pub(super) async fn require_replaceable(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	run: Uuid,
+) -> Result<()> {
+	let current = crate::apps::execution::models::RunInput::queue_receiver(tx, run).await?;
+	if crate::apps::execution::repositories::interventions::protected(tx, &current, false).await? {
+		return Err(Error::Conflict(
+			"A protected Participant needs a human decision before replacement.".into(),
+		));
+	}
+	Ok(())
+}
+
 /// End a Participant's Task that a Topology change replaced or removed (#1384
 /// decision 5). Cancelling the Run alone left the Task RUNNING, so it never
 /// Folded, never pruned and kept its volume. A completed Task keeps its status.
@@ -292,6 +310,13 @@ pub(super) async fn end_replaced_task_in(
 	store: &crate::store::Store,
 	id: Uuid,
 ) -> Result<()> {
+	if crate::apps::execution::repositories::interventions::task_protected(&mut **tx, id, false)
+		.await?
+	{
+		return Err(Error::Conflict(
+			"A protected Participant cannot be removed.".into(),
+		));
+	}
 	let task: aidash_domain::Task = crate::database::query_as(
 		&Query::select()
 			.column(reinhardt::query::ColumnRef::Asterisk)
@@ -700,6 +725,9 @@ async fn conduct_inner(
 					{
 						continue;
 					}
+					if let Some(run) = member.run {
+						require_replaceable(&mut **management.access.tx, run).await?;
+					}
 					if runtime.work.unfinished(id)
 						|| (member.run.is_none()
 							&& generation_pending(management.access, member.task).await?)
@@ -861,6 +889,7 @@ async fn conduct_inner(
 			if let Some(old_member) = runtime.members.remove(&id)
 				&& let Some(old_run) = old_member.run
 			{
+				require_replaceable(&mut **management.access.tx, old_run).await?;
 				f.store
 					.control_in(
 						&mut management.access.tx,
@@ -974,6 +1003,7 @@ async fn conduct_inner(
 	runtime.members = members;
 	Box::pin(handoff.authorize(management.access, run, &runtime, &replaced, fresh)).await?;
 	for member_run in outgoing {
+		require_replaceable(&mut **management.access.tx, member_run).await?;
 		f.store
 			.control_in(
 				&mut management.access.tx,
@@ -4020,7 +4050,7 @@ async fn admit_notice(
 	message: &aidash_domain::Message,
 	key: &str,
 ) -> Result<()> {
-	let receiver = RunInput::queue_receiver(&mut **access.tx, run).await?;
+	let receiver = RunInput::inbox_receiver(&mut **access.tx, run).await?;
 	let limit = match f.run_message_limit(&receiver).await {
 		// Applying a saved team and handing it work can admit the receiver
 		// in this transaction, before other connections can read its Run.
@@ -4117,6 +4147,7 @@ pub(crate) async fn generated(
 		};
 	}
 	if state.runtime.stopped.is_some() {
+		require_replaceable(&mut **access.tx, id).await?;
 		// The team was stopped while this seat awaited generation: the new
 		// Run ends at once instead of starting work for a stopped Card (#1408).
 		f.store

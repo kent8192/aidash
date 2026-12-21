@@ -787,9 +787,9 @@ async fn a_conductor_woken_by_a_members_return_is_not_system_paused(
 		done.control,
 		aidash_domain::RunControl::Active,
 		"{:?}",
-		done.error
+		done.causes
 	);
-	assert!(done.error.is_none(), "{:?}", done.error);
+	assert!(done.causes.current_wait.is_none(), "{:?}", done.causes);
 	let member = run_of(&scenario, child).await;
 	let mut tx = deployment(&scenario).await;
 	let own_reads: i64 = sqlx::query_scalar(
@@ -883,13 +883,11 @@ async fn a_conductor_recovered_after_a_lost_lease_keeps_its_team_wait(
 		.expect("the woken Conductor is due");
 	assert_eq!(leased.id, scenario.run, "only the Conductor was woken");
 	let mut tx = deployment(&scenario).await;
-	sqlx::query(
-		"UPDATE task_executions SET lease_until = now() - interval '1 second' WHERE id = $1",
-	)
-	.bind(scenario.run)
-	.execute(&mut *tx)
-	.await
-	.unwrap();
+	sqlx::query("UPDATE run_leases SET until = now() - interval '1 second' WHERE run_id = $1")
+		.bind(scenario.run)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
 	tx.commit().await.unwrap();
 
 	let probe = &scenario;

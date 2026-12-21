@@ -18,6 +18,7 @@ pub mod exposure;
 pub mod external_agent;
 pub mod goal;
 pub mod identity;
+pub mod intervention;
 pub mod keyless;
 pub mod media;
 pub mod memory;

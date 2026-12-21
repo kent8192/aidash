@@ -1743,7 +1743,6 @@ mod tests {
 					"pending",
 					"created_at",
 					"lease_owner",
-					"lease_until",
 				]
 				.map(Alias::new),
 			)
@@ -1763,12 +1762,18 @@ mod tests {
 				Expr::value(json!({})),
 				Expr::value(Utc::now()),
 				Expr::value(lease_owner),
-				Expr::value(lease_owner.map(|_| Utc::now() + chrono::Duration::minutes(1))),
 			])
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
 			.await
 			.unwrap();
+		if let Some(owner) = lease_owner {
+			assert!(
+				crate::apps::execution::models::RunLease::take(tx, run_id, owner, 60)
+					.await
+					.unwrap()
+			);
+		}
 	}
 
 	#[rstest::rstest]
@@ -2195,13 +2200,12 @@ mod tests {
 			.value(Alias::new("phase"), Expr::value("CANCELLED"))
 			.value(Alias::new("control"), Expr::value("CANCELLED"))
 			.value(Alias::new("lease_owner"), Expr::value(Option::<Uuid>::None))
-			.value(
-				Alias::new("lease_until"),
-				Expr::value(Option::<chrono::DateTime<Utc>>::None),
-			)
 			.and_where(Expr::col("id").eq(Expr::value(admission_id)))
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
+			.await
+			.unwrap();
+		crate::apps::execution::models::RunLease::clear(&mut *tx, admission_id)
 			.await
 			.unwrap();
 		tx.commit().await.unwrap();

@@ -13,10 +13,78 @@ use reinhardt::db::backends::TransactionExecutor;
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
+use crate::apps::execution::repositories::interventions;
+use aidash_domain::topology::journal::{DeferredStops, State, Stop};
+use reinhardt::query::{
+	Expr, ExprTrait, LockBehavior, LockType, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder,
+};
+
+/// Do not wait for a single busy member. Preserve its Task, Asks and
+/// attempt until the writer can distinguish a pause from a cancellation.
+pub(super) async fn deferred(
+	tx: &mut dyn TransactionExecutor,
+	state: &State,
+	scope: &Stop,
+) -> Result<DeferredStops> {
+	let mut held = DeferredStops::default();
+	let mut live: std::collections::BTreeMap<_, _> = state
+		.member_runs
+		.values()
+		.chain(
+			state
+				.queues
+				.values()
+				.flat_map(|q| q.attempts.values())
+				.flat_map(|attempts| attempts.values())
+				.flat_map(|a| a.runs.values()),
+		)
+		.filter(|r| r.is_live() && !matches!(scope,Stop::Orphaned(id) if *id==r.task))
+		.map(|r| (r.run, r.task))
+		.collect();
+	if live.is_empty() {
+		return Ok(held);
+	}
+	let rows = crate::database::native::query(
+		&Query::select()
+			.columns(["id", "control", "phase"].map(reinhardt::query::Alias::new))
+			.from("task_executions")
+			.and_where(Expr::col("id").is_in(live.keys().copied().map(Expr::value)))
+			.order_by("id", Order::Asc)
+			.lock(LockType::NoKeyUpdate)
+			.lock_behavior(LockBehavior::SkipLocked)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut *tx)
+	.await?;
+	for row in rows {
+		let run: Uuid = row.try_get("id")?;
+		let Some(task) = live.remove(&run) else {
+			continue;
+		};
+		if row.try_get::<String>("control")? == "PAUSED"
+			&& !matches!(
+				row.try_get::<String>("phase")?.as_str(),
+				"FAILED" | "CANCELLED" | "COMPLETED"
+			) {
+			let current = RunInput::read_run(tx, run).await?;
+			if interventions::protected(tx, &current, matches!(scope, Stop::Parent)).await? {
+				held.awaiting_human.insert(run, task);
+			}
+		}
+	}
+	held.busy = live;
+	Ok(held)
+}
+
 /// The journal decision has already excluded ended and orphaned work. Reserve
 /// its remaining Tasks in order, then their Runs and any explicit control
 /// targets, before issuing a single state transition or cancellation.
-async fn reserve_effects(tx: &mut dyn TransactionExecutor, effects: &[Effect]) -> Result<()> {
+async fn reserve_effects(
+	tx: &mut dyn TransactionExecutor,
+	effects: &[Effect],
+	parent: bool,
+) -> Result<BTreeSet<Uuid>> {
 	use crate::apps::execution::repositories::{store::finalization, subnodes};
 	use reinhardt::query::{Expr, ExprTrait as _};
 
@@ -35,6 +103,8 @@ async fn reserve_effects(tx: &mut dyn TransactionExecutor, effects: &[Effect]) -
 			}
 		}
 	}
+	let mut protected = BTreeSet::new();
+	let mut inboxes = Vec::new();
 	if !tasks.is_empty() {
 		let active = finalization::active(
 			tx,
@@ -42,7 +112,11 @@ async fn reserve_effects(tx: &mut dyn TransactionExecutor, effects: &[Effect]) -
 		)
 		.await?;
 		for task in active {
-			finalization::runs(tx, task.id).await?;
+			if interventions::task_protected(tx, task.id, parent).await? {
+				protected.insert(task.id);
+			} else {
+				inboxes.push(task.id);
+			}
 		}
 	}
 	for run in runs {
@@ -51,7 +125,11 @@ async fn reserve_effects(tx: &mut dyn TransactionExecutor, effects: &[Effect]) -
 			subnodes::lock_for_end(tx, run).await?;
 		}
 	}
-	Ok(())
+	// Reserve every control target before the first leaf inbox (I-5).
+	for task in inboxes {
+		finalization::run_inboxes(tx, task).await?;
+	}
+	Ok(protected)
 }
 
 pub(crate) async fn apply_effects(
@@ -59,19 +137,33 @@ pub(crate) async fn apply_effects(
 	store: &crate::store::Store,
 	effects: &[Effect],
 ) -> Result<()> {
-	reserve_effects(tx, effects).await?;
+	apply_stop(tx, store, effects, false).await
+}
+
+pub(crate) async fn apply_stop(
+	tx: &mut dyn TransactionExecutor,
+	store: &crate::store::Store,
+	effects: &[Effect],
+	parent: bool,
+) -> Result<()> {
+	let protected = reserve_effects(tx, effects, parent).await?;
 	for effect in effects {
 		match effect {
 			Effect::CancelItemTask { task } | Effect::CancelParticipantTask { task } => {
-				transition_terminal(tx, store, *task, TaskStatus::Cancelled).await?;
+				if !protected.contains(task) {
+					transition_terminal(tx, store, *task, TaskStatus::Cancelled).await?;
+				}
 			}
 			Effect::FailItemTask { task } => {
-				transition_terminal(tx, store, *task, TaskStatus::Failed).await?;
+				if !protected.contains(task) {
+					transition_terminal(tx, store, *task, TaskStatus::Failed).await?;
+				}
 			}
 			Effect::CancelRun { run } => {
 				let current = RunInput::queue_receiver(tx, *run).await?;
 				if !current.metadata().phase.is_terminal()
 					&& current.control != RunControl::Cancelled
+					&& !interventions::protected(tx, &current, parent).await?
 				{
 					store
 						.control_in_executor(tx, *run, RunControlAction::Cancel)
@@ -79,8 +171,71 @@ pub(crate) async fn apply_effects(
 				}
 			}
 			Effect::RequestNodeStop { task } => {
-				close_open_node_task(tx, store, *task).await?;
+				if !protected.contains(task) {
+					close_open_node_task(tx, store, *task).await?;
+				}
 			}
+		}
+	}
+	Ok(())
+}
+
+/// The effects of a team-wide stop (#1847, ADR 0222). They are queued for
+/// `card` one per row, in order, then each is applied at once in its own
+/// savepoint. An effect whose member is busy rolls back to its savepoint and
+/// stays queued for the Card Writer, so one busy member no longer fails the
+/// stop of the whole team. Any other error fails the stop, as before.
+pub(crate) async fn queue_stop(
+	tx: &mut dyn TransactionExecutor,
+	store: &crate::store::Store,
+	card: Uuid,
+	effects: &[Effect],
+	parent: bool,
+) -> Result<()> {
+	use crate::database::native;
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+	const SAVEPOINT: &str = "card_effect";
+	for (position, effect) in effects.iter().enumerate() {
+		let id = Uuid::new_v4();
+		let source = Query::select()
+			.expr(Expr::value(id))
+			.column(Alias::new("tenant"))
+			.expr(Expr::value(card))
+			.expr(Expr::value(i32::try_from(position).unwrap_or(i32::MAX)))
+			.expr(Expr::value(if parent {
+				serde_json::json!({"parent_cancel":effect})
+			} else {
+				serde_json::to_value(effect)?
+			}))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(card)))
+			.to_owned();
+		let inserted = native::query(
+			&Query::insert()
+				.into_table(Alias::new("card_effects"))
+				.columns(["id", "tenant", "card_id", "position", "effect"].map(Alias::new))
+				.from_subquery(source)
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await?;
+		if inserted.rows_affected() != 1 {
+			return Err(crate::Error::NotFound("Card".into()));
+		}
+		tx.savepoint(SAVEPOINT).await?;
+		match apply_stop(tx, store, std::slice::from_ref(effect), parent).await {
+			Ok(()) => {
+				tx.release_savepoint(SAVEPOINT).await?;
+				crate::apps::execution::repositories::settle::forget_effect(&mut *tx, id).await?;
+			}
+			Err(error) if crate::apps::execution::repositories::settle::retryable(&error) => {
+				tx.rollback_to_savepoint(SAVEPOINT).await?;
+				tx.release_savepoint(SAVEPOINT).await?;
+				tracing::debug!(%card, ?effect, %error, "stop effect left for the Card Writer");
+			}
+			Err(error) => return Err(error),
 		}
 	}
 	Ok(())
@@ -326,5 +481,133 @@ mod tests {
 		assert_eq!(updated_events, 4);
 
 		tx.commit().await.unwrap();
+	}
+
+	/// A team-wide stop's effects: a busy member's effect stays queued while
+	/// the others apply at once, and the Card Writer applies it after the
+	/// member lets go (#1847, ADR 0222).
+	#[rstest::rstest]
+	#[case(None)]
+	#[case(Some(aidash_domain::ControlSource::Tenant))]
+	#[case(Some(aidash_domain::ControlSource::DeploymentAdministrator))]
+	#[case(Some(aidash_domain::ControlSource::System))]
+	#[tokio::test]
+	async fn a_busy_member_leaves_its_stop_effect_to_the_card_writer(
+		#[case] pause: Option<aidash_domain::ControlSource>,
+		#[future] database: DatabaseFixture,
+	) {
+		let database = database.await;
+		database.tenant("acme").await;
+		let pool = database.connection.clone().into_postgres().unwrap();
+		let store =
+			crate::store::Store::from_pool(pool, DeploymentId::parse("aidash://journal").unwrap())
+				.await
+				.unwrap()
+				.with_cache_salt(Some(crate::tenant_roots::cache_salt()));
+		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+		let agent = seed_agent(&store).await;
+		let card = store
+			.create_thread(&scope, "alice", "Stop effects")
+			.await
+			.unwrap();
+		let mut runs = Vec::new();
+		for title in ["busy", "free"] {
+			let task = store
+				.create_task(
+					&scope,
+					card.id,
+					&crate::domain::NewTask {
+						task_model: None,
+						title: title.into(),
+						description: title.into(),
+						goal: None,
+						requirements: json!({}),
+						dependencies: vec![],
+						parent_id: None,
+					},
+					"alice",
+					None,
+				)
+				.await
+				.unwrap();
+			runs.push(
+				crate::tenant_roots::local_run(&store, &scope, &task, &agent)
+					.await
+					.id,
+			);
+		}
+		let (busy, free) = (runs[0], runs[1]);
+		let queued = async || -> i64 {
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			let count = crate::database::native::query_scalar(
+				&Query::select()
+					.expr(Expr::cust("COUNT(*)"))
+					.from(Alias::new("card_effects"))
+					.and_where(Expr::col("card_id").eq(Expr::value(card.id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_one(&mut *tx)
+			.await
+			.unwrap();
+			tx.rollback().await.unwrap();
+			count
+		};
+		let control = async |run: Uuid| {
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			let control = RunInput::read_run(&mut *tx, run).await.unwrap().control;
+			tx.rollback().await.unwrap();
+			control
+		};
+
+		// A worker step holds the busy member's Run.
+		let mut holder = store.pool.begin(&scope).await.unwrap();
+		RunInput::locked_run(&mut *holder, busy).await.unwrap();
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		tokio::time::timeout(
+			std::time::Duration::from_secs(5),
+			queue_stop(
+				&mut *tx,
+				&store,
+				card.id,
+				&[
+					Effect::CancelRun { run: busy },
+					Effect::CancelRun { run: free },
+				],
+				false,
+			),
+		)
+		.await
+		.expect("a busy member must not hold up the stop")
+		.unwrap();
+		tx.commit().await.unwrap();
+		assert_eq!(control(free).await, RunControl::Cancelled);
+		assert_ne!(control(busy).await, RunControl::Cancelled);
+		assert_eq!(queued().await, 1);
+
+		// The Card Writer applies it once the member lets go.
+		holder.rollback().await.unwrap();
+		if let Some(source) = pause {
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			store
+				.control_one_in_as(
+					&mut *tx,
+					busy,
+					aidash_domain::RunControlAction::Pause,
+					source,
+				)
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+		}
+		crate::apps::execution::repositories::settle::drain(&store, &scope, card.id).await;
+		assert_eq!(
+			control(busy).await,
+			if pause.is_some() {
+				RunControl::Paused
+			} else {
+				RunControl::Cancelled
+			}
+		);
+		assert_eq!(queued().await, 0);
 	}
 }

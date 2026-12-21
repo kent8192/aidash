@@ -216,7 +216,7 @@ async fn every_attempt_records_exactly_one_outcome(
 					&TEST_FIXTURE,
 					&completed(leased, included),
 					worker,
-					"model.completed",
+					aidash_domain::run_state::RunEventKind::ModelCompleted,
 				)
 				.await
 				.unwrap();
@@ -234,7 +234,7 @@ async fn every_attempt_records_exactly_one_outcome(
 						&TEST_FIXTURE,
 						&completed(leased, included),
 						worker,
-						"model.completed"
+						aidash_domain::run_state::RunEventKind::ModelCompleted,
 					)
 					.await,
 				Err(Error::StaleInference)
@@ -254,7 +254,12 @@ async fn every_attempt_records_exactly_one_outcome(
 			let mut failed = leased;
 			failed.state = RunState::Failed(TerminalState {});
 			c.f.store
-				.save_run(&TEST_FIXTURE, &failed, worker, "execution.failed")
+				.save_run(
+					&TEST_FIXTURE,
+					&failed,
+					worker,
+					aidash_domain::run_state::RunEventKind::Failed,
+				)
 				.await
 				.unwrap();
 		}
@@ -274,7 +279,7 @@ async fn every_attempt_records_exactly_one_outcome(
 					&TEST_FIXTURE,
 					&completed(leased, included),
 					worker,
-					"model.completed",
+					aidash_domain::run_state::RunEventKind::ModelCompleted,
 				)
 				.await
 				.unwrap();
@@ -399,7 +404,7 @@ async fn dashboard_projections_omit_inference_markers(
 			&TEST_FIXTURE,
 			&completed(leased, included),
 			worker,
-			"model.completed",
+			aidash_domain::run_state::RunEventKind::ModelCompleted,
 		)
 		.await
 		.unwrap();

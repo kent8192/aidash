@@ -288,7 +288,7 @@ impl LongRun {
 				run.phase(),
 				run.control,
 				run.state,
-				run.error
+				run.causes
 			);
 			worker.worker_once().await.unwrap();
 		}
@@ -316,7 +316,7 @@ impl LongRun {
 			run.recovery.context_reason,
 			Some(expected),
 			"{:?}",
-			run.error
+			run.causes
 		);
 		run
 	}

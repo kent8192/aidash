@@ -720,7 +720,9 @@ pub(crate) fn sources_in_reader<'a>(
 						)
 						.fetch_one(&mut **lease.tx())
 						.await?;
-						if run.error.is_some() {
+						// A Run that waited or ended without its goal is not clean evidence.
+						if run.causes.terminal_cause.is_some() || run.causes.current_wait.is_some()
+						{
 							return Err(Error::Conflict(
 								"memory Run evidence has a failed outcome".into(),
 							));

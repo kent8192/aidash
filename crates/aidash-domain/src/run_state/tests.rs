@@ -67,6 +67,34 @@ fn current_storage_covers_every_phase_and_wait_continuation() {
 		assert_eq!(encode(&state, &recovery).unwrap(), input);
 	}
 }
+
+#[rstest::rstest]
+fn settle_wait_round_trips_all_resume_states_and_keeps_stint_open() {
+	let id = "0b31d0f7-cd83-4f5a-adb8-0d23abb44ebf";
+	let resumes = [
+		json!({"phase":"READY","data":{}}),
+		json!({"phase":"THINKING","data":thinking_data()}),
+		json!({"phase":"TOOL_CALL","data":tool_data()}),
+	];
+	for resume in resumes {
+		let mut input = envelope(json!({"reason":"settle","request_id":id,"resume":resume}));
+		input["requires"] = json!(["settle_wait"]);
+		let (state, recovery) = decode(RunPhase::Waiting, input.clone()).unwrap();
+		assert_eq!(state.phase(), RunPhase::Waiting);
+		assert!(matches!(
+			&state,
+			RunState::Waiting(wait) if !wait.ends_stint() && wait.reason() == "settle" && wait.settle_request_id() == Some(Uuid::parse_str(id).unwrap())
+		));
+		assert_eq!(encode(&state, &recovery).unwrap(), input);
+	}
+	for invalid in [
+		json!({"reason":"settle","resume":{"phase":"READY","data":{}}}),
+		json!({"reason":"settle","request_id":id,"resume":{"phase":"COMPLETED","data":{}}}),
+		json!({"reason":"settle","request_id":"not-a-uuid","resume":{"phase":"READY","data":{}}}),
+	] {
+		assert!(decode(RunPhase::Waiting, envelope(invalid)).is_err());
+	}
+}
 #[rstest::rstest]
 fn unsupported_or_incomplete_machine_payloads_cannot_become_executable() {
 	for input in [
@@ -379,9 +407,8 @@ fn a_runnable_run_that_needs_capabilities_is_waiting_for_a_capable_worker() {
 		ledger_worker_ready: false,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: None,
-		lease_until: None,
 		updated_at: Utc::now(),
 	};
 
@@ -392,9 +419,9 @@ fn a_runnable_run_that_needs_capabilities_is_waiting_for_a_capable_worker() {
 		})
 	);
 	assert_eq!(run.lease_wait(&StateRequirements::default()), None);
-	run.lease_until = Some(Utc::now() + chrono::Duration::seconds(30));
+	run.lease_owner = Some(Uuid::nil());
 	assert_eq!(run.lease_wait(&requires), None);
-	run.lease_until = None;
+	run.lease_owner = None;
 	run.control = crate::RunControl::Paused;
 	assert_eq!(run.lease_wait(&requires), None);
 	run.control = crate::RunControl::Cancelled;

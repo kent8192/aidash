@@ -2087,6 +2087,7 @@ fn cache_policy_keeps_authorized_state_in_history_and_refreshes_only_the_tail() 
 				rendering: true,
 				..Default::default()
 			},
+			task_state: false,
 			salt_version: 1,
 		}),
 		..Default::default()
@@ -2130,5 +2131,49 @@ fn cache_policy_keeps_authorized_state_in_history_and_refreshes_only_the_tail() 
 	assert_eq!(
 		state.content["deferred_thread_read"],
 		pinned["deferred_thread_read"]
+	);
+}
+
+#[test]
+fn accepting_a_goal_appends_task_state_without_rewriting_the_first_message() {
+	use crate::projection::{
+		ProjectionVersion,
+		rollout::{Features, Pin},
+	};
+	let mut run = Context {
+		native_revision: ProjectionVersion::NativeV5,
+		cache_pin: Some(Pin {
+			features: Features {
+				rendering: true,
+				..Default::default()
+			},
+			task_state: true,
+			salt_version: 1,
+		}),
+		..Default::default()
+	};
+	let mut pinned = json!({"task":{"id":"task-1","description":"Read the books","revision":1,"status":"RUNNING"}});
+	let first = request_messages(&mut run, &pinned);
+	run.push(assistant(1, "Propose a goal", &[]));
+	pinned["task"]["goal"] = json!("Produce a verified index");
+	pinned["task"]["revision"] = json!(2);
+	let before = request_messages_unrecorded(&run, &pinned);
+	let second = request_messages(&mut run, &pinned);
+	assert_eq!(before, second);
+	assert_eq!(first, second[..first.len()]);
+	let native = native_context(&run, &pinned);
+	let task = &native.attachments[0];
+	assert_eq!(task.content["description"], "Read the books");
+	assert!(task.content.get("goal").is_none());
+	let NativeMessage::StepState { state, .. } = native.history.last().unwrap() else {
+		panic!("missing goal update")
+	};
+	assert_eq!(state.content["task"]["goal"], "Produce a verified index");
+	assert_eq!(state.content["task"]["revision"], 2);
+	let mut legacy = run.clone();
+	legacy.cache_pin.as_mut().unwrap().task_state = false;
+	assert_eq!(
+		native_context(&legacy, &pinned).attachments[0].content,
+		pinned["task"]
 	);
 }

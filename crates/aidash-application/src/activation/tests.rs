@@ -34,9 +34,8 @@ fn raw(now: DateTime<Utc>) -> RawRun {
 			ledger_worker_ready: false,
 			control_revision: 0,
 			control_source: Default::default(),
-			error: None,
+			causes: Default::default(),
 			lease_owner: None,
-			lease_until: None,
 			updated_at: now,
 		},
 		context: serde_json::to_value(Context::default()).unwrap(),
@@ -341,7 +340,7 @@ async fn an_approval_awaiting_the_home_is_polled_not_rerun_at_once(
 	row.metadata.updated_at = now;
 	row.pending = aidash_domain::run_state::encode(
 		&RunState::Waiting(Box::new(WaitingState::Approval {
-			approval: ApprovalRef::Capability {
+			approval: aidash_domain::run_state::ApprovalRef::Capability {
 				approval_id: Uuid::from_u128(9),
 			},
 			resume: Box::default(),
@@ -437,6 +436,8 @@ struct State {
 	lease_recovery_limit: Mutex<Option<u32>>,
 	/// The capability approval record a Run waits on, when one exists.
 	approval: Mutex<Option<Approval>>,
+	/// Lease clocks by Run, kept apart from the Run as the database keeps them.
+	leases: Mutex<std::collections::HashMap<Uuid, DateTime<Utc>>>,
 }
 impl State {
 	fn record(&self, event: impl Into<String>) {
@@ -480,6 +481,7 @@ fn repository(now: DateTime<Utc>) -> Repository {
 		holds_recoveries: AtomicBool::new(false),
 		lease_recovery_limit: Mutex::new(None),
 		approval: Mutex::new(None),
+		leases: Mutex::default(),
 	}))
 }
 struct Scope {
@@ -512,6 +514,9 @@ impl SchedulingScope for Scope {
 	async fn now(&mut self) -> Result<DateTime<Utc>> {
 		self.state.record("now");
 		Ok(self.state.now)
+	}
+	async fn lease_until(&mut self, run: Uuid) -> Result<Option<DateTime<Utc>>> {
+		Ok(self.state.leases.lock().unwrap().get(&run).copied())
 	}
 	async fn candidates(&mut self, target: Option<Uuid>, _: RecoveryCursor) -> Result<Vec<RawRun>> {
 		self.state.record(format!(
@@ -587,7 +592,10 @@ impl SchedulingScope for Scope {
 		}
 		let mut run = run.clone();
 		run.lease_owner = Some(token);
-		run.lease_until = Some(self.state.now + chrono::Duration::seconds(seconds.into()));
+		self.state.leases.lock().unwrap().insert(
+			run.id,
+			self.state.now + chrono::Duration::seconds(seconds.into()),
+		);
 		run.revision += 1;
 		Ok(Some(run))
 	}
@@ -1000,7 +1008,15 @@ async fn ownership_and_control_precede_state_decoding(
 	row.metadata.control = control;
 	row.context = serde_json::json!("broken");
 	row.pending = serde_json::json!("broken");
-	row.metadata.lease_until = owned.then_some(now + chrono::Duration::seconds(60));
+	if owned {
+		row.metadata.lease_owner = Some(Uuid::new_v4());
+		repository
+			.0
+			.leases
+			.lock()
+			.unwrap()
+			.insert(row.metadata.id, now + chrono::Duration::seconds(60));
+	}
 	let mut scope = Scope {
 		state: repository.0.clone(),
 		committed: false,
@@ -1243,7 +1259,12 @@ async fn consecutive_lease_recoveries_are_bounded(
 ) {
 	let mut row = raw(now);
 	row.metadata.lease_owner = Some(Uuid::new_v4());
-	row.metadata.lease_until = Some(now);
+	repository
+		.0
+		.leases
+		.lock()
+		.unwrap()
+		.insert(row.metadata.id, now);
 	row.pending["recovery"]["lease_recoveries"] = serde_json::json!(count);
 	*repository.0.run.lock().unwrap() = Some(row);
 	let mut scope = Scope {
@@ -1288,7 +1309,12 @@ async fn a_tenant_sets_its_own_lease_recovery_limit(
 	*repository.0.lease_recovery_limit.lock().unwrap() = Some(2);
 	let mut row = raw(now);
 	row.metadata.lease_owner = Some(Uuid::new_v4());
-	row.metadata.lease_until = Some(now);
+	repository
+		.0
+		.leases
+		.lock()
+		.unwrap()
+		.insert(row.metadata.id, now);
 	row.pending["recovery"]["lease_recoveries"] = serde_json::json!(count);
 	*repository.0.run.lock().unwrap() = Some(row);
 	let mut scope = Scope {
@@ -1361,7 +1387,12 @@ async fn an_expired_lease_is_left_to_its_owner_after_an_outage(
 	let mut row = raw(now);
 	if owned {
 		row.metadata.lease_owner = Some(Uuid::new_v4());
-		row.metadata.lease_until = Some(now - chrono::Duration::seconds(5));
+		repository
+			.0
+			.leases
+			.lock()
+			.unwrap()
+			.insert(row.metadata.id, now - chrono::Duration::seconds(5));
 	}
 	row.metadata.control = control;
 	*repository.0.run.lock().unwrap() = Some(row);
@@ -1404,7 +1435,12 @@ async fn a_notification_for_a_held_run_comes_back_after_the_hold(
 	// Arrange
 	let mut row = raw(now);
 	row.metadata.lease_owner = Some(Uuid::new_v4());
-	row.metadata.lease_until = Some(now - chrono::Duration::seconds(5));
+	repository
+		.0
+		.leases
+		.lock()
+		.unwrap()
+		.insert(row.metadata.id, now - chrono::Duration::seconds(5));
 	*repository.0.run.lock().unwrap() = Some(row);
 	repository.0.holds_recoveries.store(true, Ordering::Release);
 	let envelope = repository

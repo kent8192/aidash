@@ -245,17 +245,22 @@ pub(crate) async fn browser_credential(
 	tenant: &str,
 	pod: &PodContext,
 	run: Uuid,
-) -> String {
+) -> NativeResult<String> {
 	let Ok(space) = pod.scratch_space_id().parse::<Uuid>() else {
-		return String::new();
+		return Ok(String::new());
 	};
 	let Ok(policy) = policy(store) else {
-		return String::new();
+		return Ok(String::new());
 	};
-	ScratchAuthority::new(store.clone(), policy)
+	match ScratchAuthority::new(store.clone(), policy)
 		.browser_credential(tenant, space, run)
 		.await
-		.unwrap_or_default()
+	{
+		Ok(credential) => Ok(credential),
+		// A transient refusal must let the browser retry with a credential.
+		Err(error) if error.is_transient_database() => Err(error),
+		Err(_) => Ok(String::new()),
+	}
 }
 
 /// The Pod a Run's tools reach, from the Scratch Space bound to the Run as it
@@ -354,15 +359,21 @@ pub(crate) async fn context_for_tool(
 			"the Scratch Space belongs to a different Node",
 		));
 	}
+	// Placement commits its own capacity record and the Pod's credentials are
+	// issued on their own connections while this authority holds the Space.
+	// Neither may wait on what the authority holds (ADR 0220, #1847).
 	Ok(Some(
-		context(
-			store,
-			&policy,
-			&space,
-			&tenant,
-			run.id,
-			run.task_id,
-			allocate,
+		crate::database::native::beside(
+			"tool_pod_context",
+			context(
+				store,
+				&policy,
+				&space,
+				&tenant,
+				run.id,
+				run.task_id,
+				allocate,
+			),
 		)
 		.await?,
 	))
@@ -387,7 +398,12 @@ pub(crate) async fn inspection_context(
 	if !space.may_use(&starter) || space.node != run.node {
 		return Err(NativeError::Forbidden.into());
 	}
-	Ok(context(store, &policy, &space, &tenant, run.id, target, false).await?)
+	// See `context_for_tool`: the lookup must not wait on this authority.
+	Ok(crate::database::native::beside(
+		"inspection_pod_context",
+		context(store, &policy, &space, &tenant, run.id, target, false),
+	)
+	.await?)
 }
 
 /// The Run's Task selects the Duty directory when a Duty started it.

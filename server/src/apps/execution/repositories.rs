@@ -96,7 +96,12 @@ impl ExecutionRecoveryStore for RecoveryRepository {
 			.map(Some)
 			.map_err(Into::into)
 	}
-	async fn save(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
+	async fn save(
+		&self,
+		run: &Run,
+		token: Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+	) -> Result<()> {
 		self.store
 			.save_run(&worker::claimed(), run, token, event)
 			.await
@@ -108,7 +113,7 @@ impl ExecutionRecoveryStore for RecoveryRepository {
 		run: &Run,
 		token: Uuid,
 		reason: &str,
-		event: &str,
+		event: aidash_application::recovery::Pause,
 		refusal: Option<&aidash_domain::tool::AuthorityRefusal>,
 	) -> Result<()> {
 		self.store
@@ -200,7 +205,9 @@ mod egress_credentials;
 pub(crate) mod live_previews;
 pub(crate) mod previews;
 
+pub(crate) mod interventions;
 pub(crate) mod node_cancellations;
+pub(crate) mod settle;
 pub(crate) mod source_delivery;
 
 pub(crate) mod mcp_connections;

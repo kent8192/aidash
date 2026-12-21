@@ -442,9 +442,8 @@ fn bench(
 		ledger_worker_ready: true,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: Some(token),
-		lease_until: Some(now),
 		updated_at: now,
 	};
 	let tools = names
@@ -540,13 +539,18 @@ impl ExecutionStore for Bench {
 	) -> Result<WaitEvents> {
 		Ok(WaitEvents::default())
 	}
-	async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
+	async fn save_run(
+		&self,
+		run: &Run,
+		token: Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+	) -> Result<()> {
 		assert_eq!(token, self.0.token);
 		self.0
 			.saves
 			.lock()
 			.unwrap()
-			.push((event.to_owned(), run.clone()));
+			.push((event.as_str().to_owned(), run.clone()));
 		Ok(())
 	}
 	async fn emit(&self, _thread: Option<Uuid>, _kind: &str, _data: Value) -> Result<Event> {

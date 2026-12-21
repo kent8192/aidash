@@ -664,24 +664,12 @@ async fn process(store: &Store, id: Uuid) -> Result<bool> {
 /// unavailable, even past expiry. The claim and `running` state fence the write;
 /// a re-claim immediately after recovery can still win the race and spend an attempt.
 /// Repeating a committed write changes nothing. Other errors are returned.
-async fn settle_while_claimed<Write, Fut>(mut write: Write) -> Result<()>
+async fn settle_while_claimed<Write, Fut>(write: Write) -> Result<()>
 where
 	Write: FnMut() -> Fut,
 	Fut: std::future::Future<Output = Result<()>>,
 {
-	let mut wait = std::time::Duration::from_millis(250);
-	loop {
-		let error = match write().await {
-			Ok(()) => return Ok(()),
-			Err(error) => error,
-		};
-		if !error.is_transient_database() {
-			return Err(error);
-		}
-		tracing::warn!(%error, "engine job settlement waits for the database");
-		tokio::time::sleep(wait).await;
-		wait = (wait * 2).min(std::time::Duration::from_secs(5));
-	}
+	crate::database::retry::transient("engine_job_settlement", write).await
 }
 
 /// The most bytes of an error's text a job keeps in `last_error_detail`.
@@ -1182,7 +1170,7 @@ async fn execute(
 						|| !matches!(
 							record.state,
 							aidash_domain::run_state::RunState::Completed(_)
-						) || record.error.is_some()
+						) || record.causes.terminal_cause.is_some()
 					{
 						return Err(Error::Conflict("Run is not eligible for learning".into()));
 					}

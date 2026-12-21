@@ -965,6 +965,28 @@ class FlattenedErrorTests(unittest.TestCase):
         self.assertEqual(static_checks.check_flattened_errors(tree.root), [])
 
 
+class TransientRetryTests(unittest.TestCase):
+    def tree(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        return tree
+
+    def test_a_new_in_place_wait_must_use_the_retry_helper(self):
+        tree = self.tree().write(
+            "server/src/apps/new.rs", "if error.is_transient_database() { sleep(one_second).await; }\n"
+        ).commit()
+        [error] = static_checks.check_transient_retries(tree.root)
+        self.assertTrue(error.startswith("server/src/apps/new.rs:"), error)
+        self.assertIn("crate::database::retry", error)
+
+    def test_tests_and_reviewed_callers_pass(self):
+        tree = self.tree()
+        tree.write("server/src/apps/new/tests.rs", "assert!(error.is_transient_database());\n")
+        tree.write("server/src/error.rs", "is_transient_database is_transient_database is_transient_database\n")
+        tree.commit()
+        self.assertEqual(static_checks.check_transient_retries(tree.root), [])
+
+
 class RouteGuardTests(unittest.TestCase):
     def tree(self, routes):
         tree = Tree()
@@ -1507,6 +1529,89 @@ class WorkQueueAudiencesTests(unittest.TestCase):
         errors = static_checks.check_work_queue_audiences(tree.root)
         self.assertEqual(len(errors), 1, errors)
         self.assertIn("teams.rs:1:", errors[0])
+
+
+class InterventionTests(unittest.TestCase):
+    def test_only_run_transitions_and_card_delivery_can_write_their_own_state(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        base = "server/src/apps/execution/repositories/"
+        sql = "server/migrations/execution/sql/forward/0317_run_interventions.sql"
+        for path in (sql, "server/src/database/classification.rs", "server/src/database/classification/node.rs",
+                     "server/src/apps/execution/models/run_interventions.rs", base + "interventions.rs",
+                     base + "settle/interventions.rs"):
+            tree.write(path, (ROOT / path).read_text())
+        tree.commit()
+        self.assertEqual(static_checks.check_interventions(tree.root), [])
+        for name, statement, fragment in [
+            ("worker.rs", 'Query::update().table("run_interventions");', "unauthorized write"),
+            ("worker.rs", 'CardInterventionRequest::objects().delete_with_conn(tx);', "unauthorized write"),
+            ("worker.rs", 'Query::insert().into_table("card_intervention_requests").on_conflict(card_id);', "never upsert"),
+            ("settle/interventions.rs", 'Query::update().table("run_interventions");', "unauthorized write"),
+            ("settle/interventions.rs", 'Query::select().from("task_executions").lock(LockType::Update);', "source Runs"),
+            ("kanban.rs", 'Query::select().from("run_interventions").lock(LockType::Update);', "MVCC"),
+            ("conductor/plan.rs", 'async fn member_details(){ RunInput::locked_run(tx, id); }', "MVCC"),
+        ]:
+            with self.subTest(statement=statement):
+                path = base + name
+                original = (tree.root / path).read_text() if (tree.root / path).exists() else ""
+                tree.write(path, statement).commit()
+                self.assertIn(fragment, str(static_checks.check_interventions(tree.root)))
+                tree.write(path, original)
+        for original, violation in [("FORCE ROW LEVEL SECURITY", "NO FORCE ROW LEVEL SECURITY"),
+                                    ("REFERENCES public.task_executions", "REFERENCES public.card_heads"),
+                                    ("UNIQUE (tenant, intervention_id, generation, change_kind)", "UNIQUE (card_id)")]:
+            with self.subTest(violation=violation):
+                tree.write(sql, (ROOT / sql).read_text().replace(original, violation))
+                self.assertTrue(static_checks.check_interventions(tree.root))
+
+
+class RunFsmGuardTests(unittest.TestCase):
+    def test_event_string_switches_and_raw_settle_cause_gates_fail(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "crates/aidash-domain/src/run_state/machine.rs",
+            "fn wait() { let _ = WaitKind::Settle; }\n",
+        )
+        tree.write(
+            "server/src/apps/execution/repositories/settle.rs",
+            'fn ok() { let sql = "phase = \'WAITING\' AND pending->\'data\'->>\'reason\' = \'settle\'"; }\n',
+        )
+        self.assertEqual(static_checks.check_run_fsm_guards(tree.root), [])
+        for path, bad, expected in [
+            (
+                "crates/aidash-domain/src/run_state/persistence.rs",
+                'pub fn retains_lease(event: &str) -> bool { matches!(event, "execution.repeat_paused") }\n',
+                "event-name strings",
+            ),
+            (
+                "server/src/apps/execution/repositories/store.rs",
+                'fn f(kind: &str) { if kind == "model.completed" {} }\n',
+                "event-name strings",
+            ),
+            (
+                "crates/aidash-harness/src/agent.rs",
+                'async fn f() { store.save_run(run, token, "execution.waiting").await; }\n',
+                "event-name strings",
+            ),
+            (
+                "server/src/apps/execution/activation/repositories/scheduling.rs",
+                """let q = "causes->'current_wait'->>'kind' IS DISTINCT FROM 'settle'";\n""",
+                "causes->'current_wait'->>'kind'",
+            ),
+            (
+                "server/src/apps/execution/services/input_ledger.rs",
+                "fn closing(w: WaitKind) -> bool { w == WaitKind::Settle }\n",
+                "WaitKind::Settle",
+            ),
+        ]:
+            with self.subTest(path=path):
+                bad_tree = Tree()
+                self.addCleanup(bad_tree.cleanup)
+                bad_tree.write(path, bad)
+                errors = static_checks.check_run_fsm_guards(bad_tree.root)
+                self.assertTrue(any(expected in err for err in errors), errors)
 
 
 class CommandTests(unittest.TestCase):

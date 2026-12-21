@@ -1,5 +1,9 @@
 //! Aidash backend, implemented by Reinhardt applications.
-#![recursion_limit = "256"] // Layout of the nested remote command futures exceeds 128 queries.
+// The Conductor settlement chain (`judge::settle_ready_items`) nests about 130
+// future layouts deep, past rustc's default query depth of 128. The limit is
+// compile-time bookkeeping only; prefer boxing a future at a module boundary
+// before raising it again.
+#![recursion_limit = "256"]
 #![cfg_attr(test, allow(clippy::disallowed_methods))] // Unit-test fixtures reach the database outside a tenancy scope.
 extern crate self as aidash_server;
 

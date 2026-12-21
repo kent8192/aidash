@@ -229,7 +229,7 @@ pub(crate) async fn cancel_open(
 	tenant: &str,
 	duty: Uuid,
 ) -> Result<()> {
-	native::query(
+	let cancelled = native::query_scalar::<Uuid>(
 		&Query::update()
 			.table(Alias::new("task_executions"))
 			.value(Alias::new("control"), "CANCELLED")
@@ -256,10 +256,20 @@ pub(crate) async fn cancel_open(
 			)
 			.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
 			.and_where(Expr::col("control").ne("CANCELLED"))
+			.returning(["id"])
 			.to_string(PostgresQueryBuilder),
 	)
-	.execute(&mut *tx)
+	.scalar_all(&mut *tx)
 	.await?;
+	for run in cancelled {
+		crate::apps::execution::repositories::interventions::transition(
+			tx,
+			run,
+			aidash_domain::intervention::Recovery::Automatic,
+			"",
+		)
+		.await?;
+	}
 	Ok(())
 }
 
@@ -409,9 +419,9 @@ pub(crate) async fn outcome(
 	)
 	.scalar_optional(&mut *tx)
 	.await?;
-	let error: Option<Option<String>> = native::query_scalar(
+	let causes: Option<serde_json::Value> = native::query_scalar(
 		&Query::select()
-			.column(Alias::new("error"))
+			.column(Alias::new("causes"))
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("task_id").eq(Expr::value(task)))
 			.order_by(Alias::new("updated_at"), Order::Desc)
@@ -420,7 +430,11 @@ pub(crate) async fn outcome(
 	)
 	.scalar_optional(&mut *tx)
 	.await?;
-	Ok((content, error.flatten()))
+	let error = causes
+		.map(serde_json::from_value::<aidash_domain::run_state::RunCauses>)
+		.transpose()?
+		.and_then(|causes| causes.explanation().map(str::to_owned));
+	Ok((content, error))
 }
 
 /// The open model Tasks of a Duty, as its Router sees them: Tasks its ticks

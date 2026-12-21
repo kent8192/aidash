@@ -46,6 +46,10 @@ pub trait SchedulingScope: Send {
 	async fn lease_recovery_limit(&mut self, _run: Uuid) -> Result<u32> {
 		Ok(aidash_domain::run_state::LEASE_RECOVERY_LIMIT)
 	}
+	/// When the lease that holds `run` expires, if a lease holds it. The
+	/// clock is kept apart from the Run, so renewing it does not write the
+	/// Run (#1847).
+	async fn lease_until(&mut self, run: Uuid) -> Result<Option<DateTime<Utc>>>;
 	/// Oldest first, at most 128 rows, FOR UPDATE SKIP LOCKED; target is exact.
 	async fn candidates(
 		&mut self,

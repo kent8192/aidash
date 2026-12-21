@@ -1,0 +1,553 @@
+//! Layer 1 property tests and contract invariants for `RunSlot` / `next` (ADR 0226 §4, ADR 0227 §1–2).
+use super::*;
+use crate::run_state::contracts::*;
+use crate::{StateRequirements, ThinkingState};
+use proptest::prelude::*;
+use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state_machine};
+
+fn now() -> DateTime<Utc> {
+	DateTime::parse_from_rfc3339("2030-01-01T00:00:00Z")
+		.unwrap()
+		.to_utc()
+}
+
+fn initial_slot() -> RunSlot {
+	RunSlot {
+		state: RunState::Ready(Default::default()),
+		recovery: RecoveryState::default(),
+		control: RunControl::Active,
+		control_revision: 0,
+		control_source: ControlSource::Tenant,
+		causes: RunCauses::default(),
+		tenant_deletion: None,
+		active_intervention: None,
+		step: 0,
+		observed_input_seq: 0,
+		lease_owner: Some(Uuid::from_u128(1)),
+	}
+}
+
+#[derive(Debug, Clone)]
+enum Transition {
+	ScheduleRetry { count: u32 },
+	PauseSystem { kind: intervention::Kind },
+	PauseSafety,
+	PauseTenant,
+	ResumeByTenant,
+	ResumeBySystem,
+	CancelByTenant,
+	RepeatPause,
+	EnterSettle { request_id: Uuid },
+	HandBackSettle { request_id: Uuid },
+	CompleteSettle { request_id: Uuid, failed: bool },
+	DeclareCouldNotAndEnterDelivery,
+	FinishDeliveryFailed,
+}
+
+#[derive(Debug, Clone)]
+struct Model {
+	terminal: bool,
+}
+
+struct RunMachine;
+
+impl ReferenceStateMachine for RunMachine {
+	type State = Model;
+	type Transition = Transition;
+
+	fn init_state() -> BoxedStrategy<Self::State> {
+		Just(Model { terminal: false }).boxed()
+	}
+
+	fn transitions(state: &Self::State) -> BoxedStrategy<Self::Transition> {
+		let req = Uuid::from_u128(42);
+		let mut choices = vec![
+			Just(Transition::ScheduleRetry { count: 1 }).boxed(),
+			Just(Transition::PauseSystem {
+				kind: intervention::Kind::ContextUnreducible,
+			})
+			.boxed(),
+			Just(Transition::PauseSafety).boxed(),
+			Just(Transition::PauseTenant).boxed(),
+			Just(Transition::ResumeByTenant).boxed(),
+			Just(Transition::ResumeBySystem).boxed(),
+			Just(Transition::CancelByTenant).boxed(),
+			Just(Transition::RepeatPause).boxed(),
+			Just(Transition::EnterSettle { request_id: req }).boxed(),
+			Just(Transition::HandBackSettle { request_id: req }).boxed(),
+			Just(Transition::CompleteSettle {
+				request_id: req,
+				failed: false,
+			})
+			.boxed(),
+			Just(Transition::DeclareCouldNotAndEnterDelivery).boxed(),
+			Just(Transition::FinishDeliveryFailed).boxed(),
+		];
+		if state.terminal {
+			choices.push(Just(Transition::ResumeByTenant).boxed());
+		}
+		proptest::strategy::Union::new(choices).boxed()
+	}
+
+	fn apply(state: Self::State, _transition: &Self::Transition) -> Self::State {
+		state
+	}
+}
+
+struct SystemUnderTest {
+	slot: RunSlot,
+	last_safety_revision: Option<i64>,
+	declared_cause: Option<TerminalKind>,
+}
+
+impl StateMachineTest for SystemUnderTest {
+	type SystemUnderTest = Self;
+	type Reference = RunMachine;
+
+	fn init_test(_ref_state: &<Self::Reference as ReferenceStateMachine>::State) -> Self {
+		Self {
+			slot: initial_slot(),
+			last_safety_revision: None,
+			declared_cause: None,
+		}
+	}
+
+	fn apply(
+		mut sut: Self::SystemUnderTest,
+		_ref_state: &<Self::Reference as ReferenceStateMachine>::State,
+		transition: <Self::Reference as ReferenceStateMachine>::Transition,
+	) -> Self::SystemUnderTest {
+		let before = sut.slot.clone();
+		let before_terminal = before.state.phase().is_terminal();
+		let before_cause = before.causes.ended_by();
+		let before_control_rev = before.control_revision;
+
+		let event = match transition {
+			Transition::ScheduleRetry { count } => {
+				RunEvent::Observed(StepObservation::RetryScheduled {
+					retry_kind: RetryKind::Generic,
+					count,
+					at: now() + chrono::Duration::seconds(5),
+					waits: 0,
+					wait_kind: WaitKind::Provider,
+					detail: "retry".into(),
+					transient: Some(TransientError::Provider),
+					semantic_reason: None,
+					decider_retry: None,
+					node_retry: None,
+					track_outage_service: None,
+				})
+			}
+			Transition::PauseSystem { kind } => {
+				RunEvent::Observed(StepObservation::PauseRequested {
+					kind,
+					event_kind: RunEventKind::ContextBlocked,
+					source: ControlSource::System,
+					detail: "context blocked".into(),
+					identity_refresh_scheduled: false,
+					account_suspension_epoch: None,
+					semantic_reason: None,
+					context_reason: Some(crate::context::recovery::Failure::ContextUnreducible),
+				})
+			}
+			Transition::PauseSafety => RunEvent::ControlApplied {
+				action: RunControlAction::Pause,
+				source: ControlSource::DeploymentAdministrator,
+				detail: Some("safety stop".into()),
+			},
+			Transition::PauseTenant => RunEvent::ControlApplied {
+				action: RunControlAction::Pause,
+				source: ControlSource::Tenant,
+				detail: Some("manual pause".into()),
+			},
+			Transition::ResumeByTenant => RunEvent::ControlApplied {
+				action: RunControlAction::Resume,
+				source: ControlSource::Tenant,
+				detail: None,
+			},
+			Transition::ResumeBySystem => RunEvent::ControlApplied {
+				action: RunControlAction::Resume,
+				source: ControlSource::System,
+				detail: None,
+			},
+			Transition::CancelByTenant => RunEvent::ControlApplied {
+				action: RunControlAction::Cancel,
+				source: ControlSource::Tenant,
+				detail: None,
+			},
+			Transition::RepeatPause => RunEvent::Observed(StepObservation::RepeatRefusalLimit {
+				tool: "echo".into(),
+				detail: "Repeat Pause".into(),
+			}),
+			Transition::EnterSettle { request_id } => RunEvent::EnterSettle {
+				request_id,
+				task_id: Uuid::from_u128(10),
+				card_id: Uuid::from_u128(20),
+			},
+			Transition::HandBackSettle { request_id } => RunEvent::HandBackSettle { request_id },
+			Transition::CompleteSettle { request_id, failed } => RunEvent::CompleteSettle {
+				request_id,
+				failed,
+				terminal_cause: failed.then(|| TerminalCause::new(TerminalKind::HarnessFailure)),
+			},
+			Transition::DeclareCouldNotAndEnterDelivery => {
+				RunEvent::Observed(StepObservation::FailureDeliveryEntered {
+					target: FailureTarget::Failed,
+					wake_at: now(),
+					declared_cause: Some(TerminalCause::new(TerminalKind::CouldNot)),
+					ending_cause: TerminalCause::failed(TerminalKind::HarnessFailure, "boom"),
+					detail: "boom".into(),
+				})
+			}
+			Transition::FinishDeliveryFailed => RunEvent::FinishFailureDelivery {
+				delivered_status: Some(crate::TaskStatus::Failed),
+				retry_at: None,
+				error: None,
+			},
+		};
+
+		let is_safety_pause = matches!(transition, Transition::PauseSafety);
+		let is_system_resume = matches!(transition, Transition::ResumeBySystem);
+
+		match next(before.clone(), event, now()) {
+			Ok(result) => {
+				// Invariant 1: terminal Runs never leave terminal state.
+				assert!(
+					!before_terminal,
+					"terminal Run must reject transition {transition:?}"
+				);
+				// Invariant 2: control_revision is monotonic.
+				assert!(result.slot.control_revision >= before_control_rev);
+				// Invariant 3: Terminal Cause is never overwritten once set.
+				if let Some(cause) = before_cause {
+					assert_eq!(result.slot.causes.ended_by(), Some(cause));
+				}
+				// Invariant 4: once cancelled, control never becomes Active or Paused.
+				if before.control == RunControl::Cancelled {
+					assert_eq!(result.slot.control, RunControl::Cancelled);
+				}
+				// Invariant 5: system resume never clears a Safety Stop.
+				if is_system_resume
+					&& before.control == RunControl::Paused
+					&& before.control_source == ControlSource::DeploymentAdministrator
+				{
+					panic!("system resume cleared a Safety Stop");
+				}
+				// Invariant 6: Safety Stop source is never downgraded by system pause.
+				if before.control == RunControl::Paused
+					&& before.control_source == ControlSource::DeploymentAdministrator
+					&& matches!(
+						transition,
+						Transition::PauseSystem { .. } | Transition::RepeatPause
+					) {
+					assert_eq!(
+						result.slot.control_source,
+						ControlSource::DeploymentAdministrator
+					);
+					assert_eq!(
+						result.slot.active_intervention,
+						Some(intervention::Kind::SafetyStop)
+					);
+				}
+				// Invariant 7: encoded state always validates.
+				result.slot.state.validate().unwrap();
+				if matches!(transition, Transition::DeclareCouldNotAndEnterDelivery)
+					&& sut.declared_cause.is_none()
+					&& before_cause.is_none()
+				{
+					sut.declared_cause = Some(TerminalKind::CouldNot);
+					assert_eq!(result.slot.causes.ended_by(), Some(TerminalKind::CouldNot));
+				}
+				if is_safety_pause {
+					sut.last_safety_revision = Some(result.slot.control_revision);
+				}
+				// Invariant 8: Settle Wait belongs exclusively to CardWriter and refuses input.
+				if let Some((request_id, _)) = result.slot.state.settle_wait() {
+					assert_eq!(
+						result.slot.scheduling(),
+						SchedulingContract::CardWriter { request_id }
+					);
+					assert_eq!(
+						result.slot.input_admission(false, true, false),
+						InputAdmission::Refuse(InputRefusal::SettleWait)
+					);
+					assert_eq!(
+						result.slot.execution_lifecycle(),
+						ExecutionLifecycle::Ending(EndingState::SettleWait { request_id })
+					);
+					assert_eq!(result.slot.lease_owner, None);
+				}
+				sut.slot = result.slot;
+			}
+			Err(_) => {
+				// Rejected transitions leave state unchanged.
+				if is_system_resume
+					&& before.control == RunControl::Paused
+					&& before.control_source == ControlSource::DeploymentAdministrator
+				{
+					assert_eq!(sut.slot.control, RunControl::Paused);
+				}
+			}
+		}
+		sut
+	}
+
+	fn check_invariants(
+		_sut: &Self::SystemUnderTest,
+		_ref_state: &<Self::Reference as ReferenceStateMachine>::State,
+	) {
+	}
+}
+
+prop_state_machine! {
+	#[test]
+	fn run_slot_state_machine_invariants(sequential 1..30 => SystemUnderTest);
+}
+
+#[test]
+fn six_orthogonal_contracts_cover_pauses_settle_and_handoff() {
+	let mut slot = initial_slot();
+	slot.state = RunState::Thinking(ThinkingState::default());
+	slot.control = RunControl::Paused;
+	slot.control_source = ControlSource::System;
+	slot.recovery.paused_call = Some(crate::run_state::PausedCall {
+		key: "k".into(),
+		index: 0,
+		replay_safe: true,
+		tool: "echo".into(),
+		kind: crate::tool::RefusalKind::Policy,
+		tool_call: None,
+		ask: None,
+	});
+	slot.active_intervention = Some(intervention::Kind::AuthorityPause);
+	slot.lease_owner = None;
+
+	// ADR 0118: locally paused Run still accepts RunInput.
+	assert_eq!(slot.execution_lifecycle(), ExecutionLifecycle::Active);
+	assert_eq!(slot.scheduling(), SchedulingContract::None);
+	assert_eq!(
+		slot.input_admission(false, true, false),
+		InputAdmission::Accept
+	);
+	// Non-mutually-exclusive resolvers for AuthorityPause on conducted child.
+	let progress = slot.progress(ProgressContext {
+		conducted_child: true,
+		identity_refresh_scheduled: false,
+		account_recovery_scheduled: false,
+	});
+	assert_eq!(
+		progress.resolvers(),
+		&[
+			intervention::Resolver::RunControl,
+			intervention::Resolver::DeclineCall,
+			intervention::Resolver::Conductor,
+		]
+	);
+	assert_eq!(slot.settlement(), SettlementContract::None);
+	assert_eq!(
+		slot.handoff_readiness(HandoffContext {
+			external_operation_pending: false,
+			authority_allows: true,
+			human_parent: false,
+		}),
+		HandoffReadiness::Ready
+	);
+
+	// ADR 0060: Tenant Deletion excludes Run from Interventions and blocks handoff.
+	let deletion_id = Uuid::new_v4();
+	slot.tenant_deletion = Some(deletion_id);
+	assert_eq!(
+		slot.progress(ProgressContext::default()),
+		ProgressContract::TenantDeletionOwned { deletion_id }
+	);
+	assert_eq!(
+		slot.handoff_readiness(HandoffContext {
+			external_operation_pending: false,
+			authority_allows: true,
+			human_parent: false,
+		}),
+		HandoffReadiness::Blocked(HandoffBlock::TenantDeletion)
+	);
+
+	// Settle Wait preserves resume state on handback and ignores causes.
+	let request_id = Uuid::new_v4();
+	let mut active = initial_slot();
+	active.state = RunState::Thinking(ThinkingState {
+		force_thread_read_compaction: true,
+		..Default::default()
+	});
+	let entered = next(
+		active,
+		RunEvent::EnterSettle {
+			request_id,
+			task_id: Uuid::new_v4(),
+			card_id: Uuid::new_v4(),
+		},
+		now(),
+	)
+	.unwrap();
+	assert_eq!(entered.effects.lease, LeaseEffect::Release);
+	assert_eq!(entered.effects.event_kind, RunEventKind::SettleWaiting);
+	assert_eq!(
+		entered.slot.scheduling(),
+		SchedulingContract::CardWriter { request_id }
+	);
+	assert_eq!(
+		entered.slot.settlement(),
+		SettlementContract::AwaitingSettle {
+			request_id,
+			terminal_cause: None,
+		}
+	);
+	let mut tampered = entered.slot;
+	tampered.causes.current_wait = None;
+	assert_eq!(
+		tampered.input_admission(false, true, false),
+		InputAdmission::Refuse(InputRefusal::SettleWait),
+		"Settle gating never reads diagnostic causes"
+	);
+	let restored = next(tampered, RunEvent::HandBackSettle { request_id }, now()).unwrap();
+	assert!(matches!(
+		restored.slot.state,
+		RunState::Thinking(ThinkingState {
+			force_thread_read_compaction: true,
+			..
+		})
+	));
+	assert_eq!(restored.slot.scheduling(), SchedulingContract::WorkerNow);
+}
+
+#[test]
+fn account_suspended_and_identity_unavailable_are_independently_gated() {
+	let mut suspended = initial_slot();
+	suspended.control = RunControl::Paused;
+	suspended.control_source = ControlSource::System;
+	suspended.recovery.account_suspension_epoch = Some(1);
+	suspended.active_intervention = Some(intervention::Kind::AccountSuspended);
+
+	// An identity status refresher does not mark AccountSuspended as auto-recovering.
+	let progress = suspended.progress(ProgressContext {
+		conducted_child: false,
+		identity_refresh_scheduled: true,
+		account_recovery_scheduled: false,
+	});
+	assert_eq!(
+		progress.intervention_kind(),
+		Some(intervention::Kind::AccountSuspended)
+	);
+	assert!(!progress.has_active_auto_recovery());
+
+	let auto = suspended.progress(ProgressContext {
+		conducted_child: false,
+		identity_refresh_scheduled: false,
+		account_recovery_scheduled: true,
+	});
+	assert_eq!(
+		auto,
+		ProgressContract::AutoRecovering(AutoRecovery::AccountRecoveryScheduled)
+	);
+
+	let mut identity = initial_slot();
+	identity.control = RunControl::Paused;
+	identity.control_source = ControlSource::System;
+	identity.active_intervention = Some(intervention::Kind::IdentityStatusUnavailable);
+	assert!(
+		!identity
+			.progress(ProgressContext::default())
+			.has_active_auto_recovery()
+	);
+	assert_eq!(
+		identity.progress(ProgressContext {
+			conducted_child: false,
+			identity_refresh_scheduled: true,
+			account_recovery_scheduled: false,
+		}),
+		ProgressContract::AutoRecovering(AutoRecovery::IdentityRefreshScheduled)
+	);
+}
+
+#[test]
+fn safety_stop_supersedes_system_pause_and_preserves_generation_transition() {
+	let mut slot = initial_slot();
+	slot.lease_owner = None;
+	let system = next(
+		slot,
+		RunEvent::Observed(StepObservation::PauseRequested {
+			kind: intervention::Kind::ContextUnreducible,
+			event_kind: RunEventKind::ContextBlocked,
+			source: ControlSource::System,
+			detail: "unreducible".into(),
+			identity_refresh_scheduled: false,
+			account_suspension_epoch: None,
+			semantic_reason: None,
+			context_reason: Some(crate::context::recovery::Failure::ContextUnreducible),
+		}),
+		now(),
+	)
+	.unwrap();
+	assert_eq!(
+		system.effects.intervention,
+		InterventionEffect::Open {
+			kind: intervention::Kind::ContextUnreducible,
+			detail: "unreducible".into(),
+		}
+	);
+	let safety = next(
+		system.slot,
+		RunEvent::ControlApplied {
+			action: RunControlAction::Pause,
+			source: ControlSource::DeploymentAdministrator,
+			detail: Some("stop now".into()),
+		},
+		now(),
+	)
+	.unwrap();
+	assert_eq!(
+		safety.effects.intervention,
+		InterventionEffect::Supersede {
+			kind: intervention::Kind::SafetyStop,
+			detail: "stop now".into(),
+		}
+	);
+	assert_eq!(
+		safety.slot.handoff_readiness(HandoffContext {
+			external_operation_pending: false,
+			authority_allows: true,
+			human_parent: true,
+		}),
+		HandoffReadiness::Blocked(HandoffBlock::ProtectedStop(
+			intervention::Protection::Safety
+		))
+	);
+}
+
+#[test]
+fn event_names_format_one_way_without_duplicating_settle_stint_end() {
+	assert_eq!(RunEventKind::ModelCompleted.as_str(), "model.completed");
+	assert_eq!(
+		RunEventKind::RepeatPaused.as_str(),
+		"execution.repeat_paused"
+	);
+	assert_eq!(
+		RunEventKind::SettleWaiting.as_str(),
+		"execution.settle_waiting"
+	);
+	assert_eq!(
+		RunEventKind::FailureDeferredForConnection.as_str(),
+		"execution.failure_deferred_for_connection"
+	);
+	let settle = WaitingState::Settle {
+		request_id: Uuid::new_v4(),
+		resume: ResumeState::Ready(Default::default()),
+	};
+	assert!(!settle.ends_stint());
+	assert_eq!(settle.reason(), "settle");
+	assert_eq!(
+		StateRequirements::of(
+			&RunState::Waiting(Box::new(settle)),
+			&RecoveryState::default()
+		)
+		.names(),
+		&["settle_wait"]
+	);
+}

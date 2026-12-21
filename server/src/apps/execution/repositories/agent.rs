@@ -306,7 +306,7 @@ impl ExecutionStore for RunStore {
 			&self.scope,
 			run,
 			token,
-			"execution.sources_observed",
+			aidash_domain::run_state::RunEventKind::SourcesObserved,
 		)
 		.await?;
 		Ok(())
@@ -317,7 +317,7 @@ impl ExecutionStore for RunStore {
 			&self.scope,
 			run,
 			token,
-			"execution.semantic_degraded",
+			aidash_domain::run_state::RunEventKind::SemanticDegraded,
 		)
 		.await?;
 		Ok(())
@@ -328,7 +328,7 @@ impl ExecutionStore for RunStore {
 			&self.scope,
 			run,
 			token,
-			"execution.semantic_recovered",
+			aidash_domain::run_state::RunEventKind::SemanticRecovered,
 		)
 		.await?;
 		Ok(())
@@ -339,7 +339,7 @@ impl ExecutionStore for RunStore {
 			&self.scope,
 			run,
 			token,
-			"execution.estimate_pinned",
+			aidash_domain::run_state::RunEventKind::EstimatePinned,
 		)
 		.await?;
 		Ok(())
@@ -350,7 +350,7 @@ impl ExecutionStore for RunStore {
 			&self.scope,
 			run,
 			token,
-			"execution.plugin_tools_pinned",
+			aidash_domain::run_state::RunEventKind::PluginToolsPinned,
 		)
 		.await?;
 		Ok(())
@@ -361,7 +361,7 @@ impl ExecutionStore for RunStore {
 			&self.scope,
 			run,
 			token,
-			"execution.memory_notice",
+			aidash_domain::run_state::RunEventKind::MemoryNotice,
 		)
 		.await?;
 		Ok(())
@@ -372,7 +372,7 @@ impl ExecutionStore for RunStore {
 			&self.scope,
 			run,
 			token,
-			"execution.mcp_checkpoint",
+			aidash_domain::run_state::RunEventKind::McpCheckpoint,
 		)
 		.await?;
 		Ok(())
@@ -400,11 +400,19 @@ impl ExecutionStore for RunStore {
 			.await
 			.map_err(Into::into)
 	}
-	async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
-		Store::save_run(&self.store, &self.scope, run, token, event)
-			.await
-			.map(|_| ())
-			.map_err(Into::into)
+	async fn save_run(
+		&self,
+		run: &Run,
+		token: Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+	) -> Result<()> {
+		crate::database::contention::operation(
+			"save_run",
+			Store::save_run(&self.store, &self.scope, run, token, event),
+		)
+		.await
+		.map(|_| ())
+		.map_err(Into::into)
 	}
 	async fn closing_prefix_enabled(&self, run: &Run) -> Result<bool> {
 		Ok(crate::apps::knowledge::repositories::closing_prefixes::enabled(self, run.id).await?)
@@ -1651,6 +1659,12 @@ impl ExecutionEnvironment for Environment<'_> {
 	}
 	fn tool_slots(&self) -> Option<&ToolSlots> {
 		Some(&self.federation.store.tool_slots)
+	}
+	fn tool_call<'a>(
+		&self,
+		call: futures_util::future::BoxFuture<'a, ()>,
+	) -> futures_util::future::BoxFuture<'a, ()> {
+		Box::pin(crate::database::held::flow(call))
 	}
 	async fn collect_deliverable(
 		&self,

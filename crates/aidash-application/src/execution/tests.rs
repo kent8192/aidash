@@ -782,7 +782,7 @@ fn prepared_result_views_share_fences_and_deferral() {
 				"execution.observation_deferred",
 			),
 		};
-		assert_eq!(event, expected_event);
+		assert_eq!(event.as_str(), expected_event);
 		assert_eq!(deferred.unwrap().call, call);
 	}
 }

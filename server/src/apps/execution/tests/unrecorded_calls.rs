@@ -4,7 +4,7 @@
 use super::Store;
 use super::targeted_leases::run_fixtures::{self, run};
 use crate::apps::execution::models::{
-	Run as Record,
+	Run as Record, RunLease,
 	states::{RunControl, RunPhase},
 };
 use crate::apps::execution::tests::native_database::{DatabaseFixture, database};
@@ -19,8 +19,12 @@ use rstest::rstest;
 use serde_json::json;
 use uuid::Uuid;
 
-const STOPPED: &str = "Tool workspace_write did not record its outcome before the Run stopped and may have partly happened.";
-const MOVED_ON: &str = "Tool workspace_write did not record its outcome before the Run moved on and may have partly happened.";
+fn unrecorded(moved_on: bool) -> Vec<aidash_domain::run_state::UnrecordedCall> {
+	vec![aidash_domain::run_state::UnrecordedCall {
+		tool: "workspace_write".into(),
+		moved_on,
+	}]
+}
 
 struct World {
 	store: Store,
@@ -46,12 +50,23 @@ async fn world(database: DatabaseFixture, run: Record) -> World {
 		control: RunControl::Active,
 		pending: run_fixtures::pending(state, RecoveryState::default()).into(),
 		lease_owner: Some(worker),
-		lease_until: Some(Utc::now() + Duration::minutes(1)),
 		..run
 	};
 	let mut db = database.lease.handle();
 	Record::objects()
 		.create_with_conn(&mut db, &record)
+		.await
+		.unwrap();
+	RunLease::objects()
+		.create_with_conn(
+			&mut db,
+			&RunLease {
+				run_id: record.id,
+				tenant: record.tenant.clone(),
+				owner: worker,
+				until: Utc::now() + Duration::minutes(1),
+			},
+		)
 		.await
 		.unwrap();
 	let world = World {
@@ -89,10 +104,9 @@ impl World {
 	async fn run(&self) -> crate::domain::Run {
 		self.store.run(&TEST_FIXTURE, self.id).await.unwrap()
 	}
-	async fn save(&self, state: RunState, error: Option<&str>, kind: &str) {
+	async fn save(&self, state: RunState, kind: aidash_domain::run_state::RunEventKind) {
 		let mut run = self.run().await;
 		run.state = state;
-		run.error = error.map(str::to_owned);
 		self.store
 			.save_run(&TEST_FIXTURE, &run, self.worker, kind)
 			.await
@@ -128,8 +142,8 @@ impl World {
 		}
 		statuses
 	}
-	async fn error(&self) -> Option<String> {
-		self.run().await.error
+	async fn unrecorded(&self) -> Vec<aidash_domain::run_state::UnrecordedCall> {
+		self.run().await.causes.unrecorded_calls
 	}
 }
 
@@ -149,8 +163,7 @@ async fn a_run_failed_by_an_internal_tool_error_leaves_its_calls_unrecorded(
 				wake_at: Utc::now() - Duration::seconds(1),
 				last_delivery_error: None,
 			})),
-			Some("boom"),
-			"execution.failure_pending",
+			aidash_domain::run_state::RunEventKind::FailurePending,
 		)
 		.await;
 	assert_eq!(world.statuses().await, ["STARTED", "STARTED"]);
@@ -169,12 +182,9 @@ async fn a_run_failed_by_an_internal_tool_error_leaves_its_calls_unrecorded(
 		.await
 		.unwrap();
 
-	// Assert: only the call that is not replay-safe is named in the Run's error.
+	// Assert: only the call that is not replay-safe is listed on the Run.
 	assert_eq!(world.statuses().await, ["UNRECORDED", "UNRECORDED"]);
-	assert_eq!(
-		world.error().await.as_deref(),
-		Some(&*format!("boom {STOPPED}"))
-	);
+	assert_eq!(world.unrecorded().await, unrecorded(false));
 }
 
 #[rstest]
@@ -190,14 +200,13 @@ async fn a_run_that_ends_in_its_own_save_leaves_its_calls_unrecorded(
 	world
 		.save(
 			RunState::Cancelled(TerminalState {}),
-			None,
-			"execution.cancelled",
+			aidash_domain::run_state::RunEventKind::Cancelled,
 		)
 		.await;
 
 	// Assert
 	assert_eq!(world.statuses().await, ["UNRECORDED", "UNRECORDED"]);
-	assert_eq!(world.error().await.as_deref(), Some(STOPPED));
+	assert_eq!(world.unrecorded().await, unrecorded(false));
 }
 
 #[rstest]
@@ -217,14 +226,13 @@ async fn a_run_that_thinks_again_past_a_failed_call_leaves_its_calls_unrecorded(
 				answer_by: None,
 				resume: ResumeState::Thinking(Default::default()),
 			})),
-			None,
-			"execution.failure_deferred_for_connection",
+			aidash_domain::run_state::RunEventKind::FailureDeferredForConnection,
 		)
 		.await;
 
 	// Assert
 	assert_eq!(world.statuses().await, ["UNRECORDED", "UNRECORDED"]);
-	assert_eq!(world.error().await.as_deref(), Some(MOVED_ON));
+	assert_eq!(world.unrecorded().await, unrecorded(true));
 }
 
 #[rstest]
@@ -244,14 +252,13 @@ async fn a_run_that_can_come_back_to_its_calls_keeps_them_started(
 				answer_by: None,
 				resume: ResumeState::ToolCall(Box::default()),
 			})),
-			None,
-			"execution.waiting",
+			aidash_domain::run_state::RunEventKind::Waiting,
 		)
 		.await;
 
 	// Assert
 	assert_eq!(world.statuses().await, ["STARTED", "STARTED"]);
-	assert_eq!(world.error().await, None);
+	assert!(world.unrecorded().await.is_empty());
 }
 
 #[rstest]
@@ -276,11 +283,10 @@ async fn a_new_input_that_discards_a_response_closes_only_unfinished_calls(
 	world
 		.save(
 			RunState::Thinking(Default::default()),
-			None,
-			"execution.message_received",
+			aidash_domain::run_state::RunEventKind::MessageReceived,
 		)
 		.await;
 
 	assert_eq!(world.statuses().await, ["UNRECORDED", "COMPLETED"]);
-	assert_eq!(world.error().await.as_deref(), Some(MOVED_ON));
+	assert_eq!(world.unrecorded().await, unrecorded(true));
 }

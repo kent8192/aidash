@@ -31,16 +31,6 @@ pub(crate) async fn task(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<T
 				("threads", "node"),
 			])
 			.from("threads")
-			.inner_join(
-				"tenants",
-				Expr::col(("tenants", "name")).equals(("threads", "tenant")),
-			)
-			.inner_join(
-				"node_names",
-				Expr::col(("node_names", "tenant"))
-					.equals(("threads", "tenant"))
-					.and(Expr::col(("node_names", "name")).equals(("threads", "node"))),
-			)
 			.and_where(
 				Expr::col(("threads", "id")).in_subquery(
 					Query::select()
@@ -77,16 +67,20 @@ pub(crate) async fn task(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<T
 	if location.try_get::<bool>("conducted")? {
 		lock_conducted(tx, thread).await?;
 	}
-	let task: Task = crate::database::query_as(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from("tasks")
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::Nowait)
-			.to_string(PostgresQueryBuilder),
+	let task: Task = crate::database::contention::row(
+		"tasks",
+		id,
+		crate::database::query_as(
+			&Query::select()
+				.column(ColumnRef::Asterisk)
+				.from("tasks")
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.lock(LockType::Update)
+				.lock_behavior(LockBehavior::Nowait)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_one(&mut *tx),
 	)
-	.fetch_one(&mut *tx)
 	.await?;
 	if task.thread_id != thread {
 		return Err(Error::TransactionPending);
@@ -127,23 +121,27 @@ pub(crate) async fn active(
 	Ok(locked)
 }
 
+/// Locks the inbox head of every Run of `task`, as gate_remote_task_terminal
+/// does when the Task ends (execution 0315), so no input is admitted past
+/// that check. Senders lock the same head before they insert an input.
+/// Inbox heads are leaf locks: this waits, and only NOWAIT locks follow it.
 /// Local admission participates even when no Run exists yet. There is no
 /// task_id FK on task_executions (a peer's Home can live in another Cell).
-pub(crate) async fn runs(tx: &mut dyn TransactionExecutor, task: Uuid) -> Result<()> {
-	// gate_remote_task_terminal takes UPDATE, including for terminal Runs.
-	native::query_scalar::<Uuid>(
+pub(crate) async fn run_inboxes(tx: &mut dyn TransactionExecutor, task: Uuid) -> Result<()> {
+	let runs = native::query_scalar::<Uuid>(
 		&Query::select()
 			.column("id")
 			.from("task_executions")
 			.and_where(Expr::col("task_id").eq(Expr::value(task)))
 			.order_by("tenant", Order::Asc)
 			.order_by("id", Order::Asc)
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::Nowait)
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_all(&mut *tx)
 	.await?;
+	for run in runs {
+		crate::apps::execution::models::RunInbox::lock(&mut *tx, run).await?;
+	}
 	Ok(())
 }
 
@@ -202,7 +200,7 @@ pub(super) async fn wakes(tx: &mut dyn TransactionExecutor, task: Uuid) -> Resul
 }
 
 pub(crate) async fn terminal(tx: &mut dyn TransactionExecutor, task: &Task) -> Result<()> {
-	runs(tx, task.id).await?;
+	run_inboxes(tx, task.id).await?;
 	after_runs(tx, task).await
 }
 
@@ -227,30 +225,10 @@ pub(crate) async fn after_runs(tx: &mut dyn TransactionExecutor, task: &Task) ->
 	super::super::task_pods::lock_for_finalization(tx, task).await
 }
 
-/// The statement trigger on task INSERT takes this schema-wide key. Take
-/// it before the parent row, even when the caller already owns a Card.
-pub(super) async fn hierarchy(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<()> {
-	use reinhardt::query::IntoIden as _;
-	let acquired = native::query_scalar::<bool>(
-		&Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				"pg_try_advisory_xact_lock".into_iden(),
-				vec![
-					Expr::value(70_721_021_i32).into(),
-					SimpleExpr::FunctionCall(
-						"hashtext".into_iden(),
-						vec![Expr::value("public").into()],
-					),
-				],
-			))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut *tx)
-	.await?;
-	if !acquired {
-		return Err(advisory_busy("Task hierarchy"));
-	}
-	// The insert trigger locks conducted Threads even for child Tasks.
+/// A new Task's conducted Thread must stay open until the insert commits.
+/// guard_conducted_task_write shares the row; take it first, without
+/// waiting. Since #1847 an INSERT takes no hierarchy key (execution 0315).
+pub(super) async fn insert_target(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<()> {
 	let conducted = native::query_scalar::<bool>(
 		&Query::select()
 			.column("conducted")
@@ -269,17 +247,15 @@ pub(super) async fn hierarchy(tx: &mut dyn TransactionExecutor, thread: Uuid) ->
 }
 
 async fn lock_conducted(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<()> {
-	// guard_conducted_task_write and close_conducted_thread (0074).
-	native::query(
-		&Query::select()
-			.column("id")
-			.from("threads")
-			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			.lock(LockType::NoKeyUpdate)
-			.lock_behavior(LockBehavior::Nowait)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(&mut *tx)
-	.await?;
+	// guard_conducted_task_write (execution 0315) shares the row.
+	let sql = Query::select()
+		.column("id")
+		.from("threads")
+		.and_where(Expr::col("id").eq(Expr::value(thread)))
+		.lock(LockType::Share)
+		.lock_behavior(LockBehavior::Nowait)
+		.to_string(PostgresQueryBuilder);
+	crate::database::contention::row("threads", thread, native::query(&sql).fetch_one(&mut *tx))
+		.await?;
 	Ok(())
 }

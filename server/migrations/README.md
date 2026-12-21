@@ -1492,3 +1492,15 @@ index creation on the usage ledger before restarting workers.
 `execution/0310_ask_delivery` adds nullable delivery metadata to Run Inputs.
 Apply it before deploying the readers in ADR 0239. Roll back writers and
 readers before reversing the column addition. Reversal loses delivery proof.
+
+`identity/0185_cache_placement` gives the server and worker the same
+Tenant-scoped placement digest for ADR 0116 cache keys. PostgreSQL function
+privileges and SECURITY DEFINER are outside Reinhardt's typed schema operations.
+Apply before starting the new binary. Old cache entries expire under their
+old keys. Roll the binaries back before dropping the function.
+
+`execution/0319_merge_ask_delivery_and_settle_wait` joins
+`0310_ask_delivery` with the Run state machine chain ending at
+`0318_settle_wait_state`. It is an empty migration that gives Execution one
+leaf again. Keep both original names so an upgrade from either branch applies
+the missing side once.

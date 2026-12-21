@@ -1,4 +1,5 @@
 //! Native transactions retain eligibility locks, DB time, CAS fences and repair events.
+use crate::apps::execution::models::RunLease;
 use crate::apps::execution::{
 	models::{InferenceUsage, Run as RunRecord},
 	repositories::store::run_state::run_unblocked,
@@ -7,7 +8,7 @@ use crate::{Error, Result};
 use aidash_application::ports::activation::{Approval, RecoveryCursor, SchedulingScope};
 use aidash_domain::{
 	Run, RunMetadata, RunState, TaskStatus,
-	run_state::{PersistedCapability, RawRun},
+	run_state::{PersistedCapability, RawRun, TerminalCause, TerminalKind, WaitKind},
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -111,11 +112,12 @@ fn leasable() -> SelectStatement {
 		.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
 		.and_where(Expr::col("control").ne(Expr::value("PAUSED")))
 		.and_where(Expr::col("revision").lt(Expr::value(i64::MAX - 2)))
-		.cond_where(
-			Condition::any()
-				.add(Expr::col("lease_until").is_null())
-				.add(Expr::col("lease_until").lte(Expr::current_timestamp())),
-		)
+		.and_where(RunLease::open("task_executions"))
+		// A Run in Settle Wait belongs to its Card Writer, even when cancelled
+		// (#1847, ADR 0222, ADR 0227 §1). Matches `SchedulingContract::CardWriter`.
+		.and_where(Expr::cust(
+			"NOT (task_executions.phase = 'WAITING' AND task_executions.pending->'data'->>'reason' = 'settle')",
+		))
 		.to_owned()
 }
 
@@ -253,13 +255,23 @@ impl<E: Executor> Scope<E> {
 		Ok(waiting.unsigned_abs())
 	}
 	/// Hands a repair-leased Run to failure delivery and releases the lease.
+	/// A `failure` ends the Run as failed and is what it waits to deliver;
+	/// without one, the Run was cancelled (#1848).
 	async fn deliver_failure(
 		&mut self,
 		owned: &RunMetadata,
 		token: Uuid,
 		state: &RunState,
-		error: Option<&str>,
+		failure: Option<&str>,
 	) -> Result<()> {
+		let mut causes = owned.causes.clone();
+		match failure {
+			Some(failure) => {
+				causes.end(TerminalCause::failed(TerminalKind::HarnessFailure, failure));
+				causes.wait(WaitKind::Delivery, failure, None);
+			}
+			None => causes.end(TerminalCause::new(TerminalKind::Cancelled)),
+		}
 		let (sql, values) = Query::update()
 			.table(Alias::new("task_executions"))
 			.value(Alias::new("phase"), "WAITING")
@@ -267,23 +279,23 @@ impl<E: Executor> Scope<E> {
 				Alias::new("pending"),
 				aidash_domain::run_state::encode(state, &Default::default())?,
 			)
-			.value(Alias::new("error"), error)
+			.value(Alias::new("causes"), serde_json::to_value(&causes)?)
 			.value_expr(
 				Alias::new("revision"),
 				Expr::col("revision").add(Expr::value(1_i64)),
 			)
 			.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
 			.value(Alias::new("lease_owner"), None::<Uuid>)
-			.value(Alias::new("lease_until"), None::<DateTime<Utc>>)
 			.and_where(Expr::col("id").eq(Expr::value(owned.id)))
 			.and_where(Expr::col("revision").eq(Expr::value(owned.revision)))
 			.and_where(Expr::col("lease_owner").eq(Expr::value(token)))
-			.and_where(Expr::col("lease_until").gt(Expr::current_timestamp()))
+			.and_where(RunLease::live("task_executions"))
 			.build(PostgresQueryBuilder);
 		self.tx
 			.executor()
 			.execute(&sql, convert_values(values))
 			.await?;
+		RunLease::release(self.tx.executor(), owned.id, token).await?;
 		Ok(())
 	}
 }
@@ -309,6 +321,12 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 			now,
 		)
 		.await?)
+	}
+	async fn lease_until(
+		&mut self,
+		run: Uuid,
+	) -> aidash_application::Result<Option<DateTime<Utc>>> {
+		Ok(RunLease::deadline(self.tx.executor(), run).await?)
 	}
 	async fn now(&mut self) -> aidash_application::Result<DateTime<Utc>> {
 		let (sql, values) = Query::select()
@@ -545,14 +563,15 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 		seconds: i32,
 		node: &str,
 	) -> aidash_application::Result<Option<Run>> {
+		// The lease row first: a renewal that won since the scan keeps the Run,
+		// and nothing is written (#1847).
+		if !RunLease::take(self.tx.executor(), run.id, token, seconds).await? {
+			return Ok(None);
+		}
 		let (sql, values) = Query::update()
 			.table(Alias::new("task_executions"))
 			.value(Alias::new("pending"), run.stored_pending()?)
 			.value(Alias::new("lease_owner"), token)
-			.value_expr(
-				Alias::new("lease_until"),
-				crate::database::lease_deadline(seconds),
-			)
 			.value_expr(
 				Alias::new("revision"),
 				Expr::col("revision").add(Expr::value(1_i64)),
@@ -570,7 +589,13 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 			.await
 			.map_err(Error::from)?
 		else {
-			return Ok(None);
+			// The candidate scan holds this Run's row lock, so its revision
+			// cannot have moved. Roll back rather than delete the lease row just
+			// taken: it held the previous worker's expired lease, which that
+			// worker may still renew (#786).
+			return Err(
+				Error::Conflict(format!("Run {} changed under its claim lock", run.id)).into(),
+			);
 		};
 		// A claim proves every earlier lease lost, so its dispatched attempts
 		// can no longer complete even if this Run never infers again.
@@ -609,13 +634,12 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 		token: Uuid,
 		seconds: i32,
 	) -> aidash_application::Result<Option<RunMetadata>> {
+		if !RunLease::take(self.tx.executor(), run.id, token, seconds).await? {
+			return Ok(None);
+		}
 		let (sql, values) = Query::update()
 			.table(Alias::new("task_executions"))
 			.value(Alias::new("lease_owner"), token)
-			.value_expr(
-				Alias::new("lease_until"),
-				crate::database::lease_deadline(seconds),
-			)
 			.value_expr(
 				Alias::new("revision"),
 				Expr::col("revision").add(Expr::value(1_i64)),
@@ -625,11 +649,6 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 			.and_where(Expr::col("revision").eq(Expr::value(run.revision)))
 			.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
 			.and_where(Expr::col("control").ne(Expr::value("PAUSED")))
-			.cond_where(
-				Condition::any()
-					.add(Expr::col("lease_until").is_null())
-					.add(Expr::col("lease_until").lte(Expr::current_timestamp())),
-			)
 			.and_where(worker_context())
 			.returning_all()
 			.build(PostgresQueryBuilder);
@@ -640,7 +659,10 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 			.await
 			.map_err(Error::from)?
 		else {
-			return Ok(None);
+			// As in `lease`: the scan holds the row lock, so a miss is a bug.
+			return Err(
+				Error::Conflict(format!("Run {} changed under its claim lock", run.id)).into(),
+			);
 		};
 		InferenceUsage::abandon_superseded(self.tx.executor(), run.id, token).await?;
 		Ok(Some(raw(row)?.metadata))

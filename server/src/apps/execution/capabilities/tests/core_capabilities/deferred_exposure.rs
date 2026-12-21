@@ -332,7 +332,7 @@ impl Deferred {
 				tokio::time::Instant::now() < deadline,
 				"run stalled: phase={} error={:?} state={:?}",
 				run.phase(),
-				run.error,
+				run.causes,
 				run.state
 			);
 			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -355,7 +355,7 @@ fn completed(run: &Run) {
 		run.phase(),
 		RunPhase::Completed,
 		"error={:?} state={:?}",
-		run.error,
+		run.causes,
 		run.state
 	);
 }
@@ -790,7 +790,7 @@ async fn deferred_revoked_binding_pauses_the_step_like_legacy(
 		outcomes.push((
 			failed.phase().to_string(),
 			failed.control,
-			failed.error.clone(),
+			failed.causes.wait_detail().map(str::to_owned),
 		));
 		let (status, result) = request(
 			&d.c.app,
@@ -1243,7 +1243,12 @@ async fn deferred_run_message_catch_up_advertises_only_thread_read(
 	leased.observed_input_seq = summarized;
 	d.c.f
 		.store
-		.save_run(&TEST_FIXTURE, &leased, worker, "execution.message_received")
+		.save_run(
+			&TEST_FIXTURE,
+			&leased,
+			worker,
+			aidash_domain::run_state::RunEventKind::MessageReceived,
+		)
 		.await
 		.unwrap();
 	d.c.f
@@ -1456,11 +1461,11 @@ async fn legacy_skill_load_selects_by_skill_id_and_resumes_after_a_repeat_pause(
 	assert_eq!(paused.control, RunControl::Paused, "{paused:?}");
 	assert!(
 		paused
-			.error
-			.as_deref()
+			.causes
+			.wait_detail()
 			.is_some_and(|error| error.starts_with("Repeat Pause: skill_load")),
 		"{:?}",
-		paused.error
+		paused.causes
 	);
 	let context = durable(&paused);
 	let listed = &results(&context, "skill_list")[0]["skills"];
@@ -1748,8 +1753,8 @@ async fn a_hard_budget_limit_fences_the_next_model_request(
 		.await;
 	assert!(
 		stopped
-			.error
-			.as_deref()
+			.causes
+			.wait_detail()
 			.is_some_and(|message| message.contains(&budget.to_string())),
 		"{stopped:?}"
 	);
@@ -2079,7 +2084,7 @@ async fn a_run_whose_pinned_bindings_changed_fails_before_any_model_request(
 	let failed = d.drive(run.id).await;
 
 	assert_eq!(failed.phase(), RunPhase::Failed, "{failed:?}");
-	let error = failed.error.as_deref().unwrap_or_default();
+	let error = failed.causes.end_detail().unwrap_or_default();
 	assert!(error.contains(reason), "{error}");
 	assert!(d.requests().is_empty(), "no model request was sent");
 	d.close().await;

@@ -111,12 +111,8 @@ pub(crate) async fn fetch_targets(
 			Alias::new("remote_trace_id"),
 		)
 		.expr_as(
-			Expr::cust("COALESCE(nn.cell, 'default')"),
-			Alias::new("cell"),
-		)
-		.expr_as(
-			Expr::cust("COALESCE(nn.cell_generation, 0)"),
-			Alias::new("placement_generation"),
+			Expr::cust("public.aidash_cache_placement(t.tenant, t.node)"),
+			Alias::new("placement"),
 		)
 		.expr_as(
 			Expr::cust("COALESCE(head.sequence, 0)"),
@@ -138,13 +134,6 @@ pub(crate) async fn fetch_targets(
 			),
 			Expr::col(("ara", "id")).equals(("lc", "incoming_admission")),
 		)
-		.join(
-			JoinType::LeftJoin,
-			TableRef::table_alias(Alias::new("node_names"), Alias::new("nn")),
-			Expr::col(("nn", "tenant"))
-				.equals(("t", "tenant"))
-				.and(Expr::col(("nn", "name")).equals(("t", "node"))),
-		)
 		.left_join(
 			Alias::new("head"),
 			Expr::col(("head", "subnode")).equals(("t", "id")),
@@ -165,8 +154,7 @@ pub(crate) async fn fetch_targets(
 			.as_deref()
 			.and_then(|value| Uuid::parse_str(value).ok())
 			.unwrap_or(local_card);
-		let cell: String = row.try_get("cell")?;
-		let placement_generation: i64 = row.try_get("placement_generation")?;
+		let placement: String = row.try_get("placement")?;
 		let committed_seq_raw: i64 = row.try_get("committed_sequence")?;
 		let committed_sequence = u64::try_from(committed_seq_raw)
 			.map_err(|_| Error::Internal("Negative Subnode Journal sequence".into()))?;
@@ -177,8 +165,7 @@ pub(crate) async fn fetch_targets(
 			SubnodeTarget {
 				identity: JournalIdentity {
 					deployment: deployment.to_owned(),
-					cell,
-					placement_generation,
+					placement,
 					tenant,
 					node,
 					card_trace,
@@ -815,6 +802,7 @@ impl Saved {
 							..
 						}) | Change::QueuesClosed { .. }
 						| Change::Stopped { .. }
+						| Change::GuardedStop { .. }
 						| Change::NodeStopRequested { .. }
 						| Change::NodeStopConfirmed { .. }
 				) {
@@ -822,7 +810,10 @@ impl Saved {
 						.pending_nodes
 						.clone_from(&self.state.pending_nodes);
 				}
-				if matches!(event.change, Change::Stopped { .. }) {
+				if matches!(
+					event.change,
+					Change::Stopped { .. } | Change::GuardedStop { .. }
+				) {
 					self.runtime.stopped.clone_from(&self.state.stopped);
 				}
 				if matches!(
@@ -894,6 +885,26 @@ impl Saved {
 		sender_task: Option<Uuid>,
 		at: chrono::DateTime<chrono::Utc>,
 	) -> Result<(Event, Vec<Notice>)> {
+		let change = match change {
+			Change::Stopped {
+				scope:
+					scope
+					@ (journal::Stop::Subnode | journal::Stop::Parent | journal::Stop::Orphaned(_)),
+				reason,
+			} => {
+				let deferred = effects::deferred(tx, &self.state, &scope).await?;
+				if deferred.is_empty() && !matches!(scope, journal::Stop::Parent) {
+					Change::Stopped { scope, reason }
+				} else {
+					Change::GuardedStop {
+						scope,
+						reason,
+						deferred,
+					}
+				}
+			}
+			other => other,
+		};
 		let (event, notices, effects) = self
 			.append_raw(
 				tx,
@@ -907,8 +918,33 @@ impl Saved {
 				},
 			)
 			.await?;
-		if !effects.is_empty() {
-			effects::apply_effects(tx, store, &effects).await?;
+		if effects.is_empty() {
+			return Ok((event, notices));
+		}
+		// A stop of the whole team reaches every member; a busy one leaves
+		// its effect to the Card Writer instead of failing the stop (#1847).
+		let team_stop = matches!(
+			event.change,
+			Change::GuardedStop { .. }
+				| Change::Stopped {
+					scope: journal::Stop::Subnode
+						| journal::Stop::Parent
+						| journal::Stop::Orphaned(_),
+					..
+				}
+		);
+		match self.stream.as_ref().filter(|_| team_stop) {
+			Some(stream) => {
+				effects::queue_stop(
+					tx,
+					store,
+					stream.card,
+					&effects,
+					self.state.parent_cancelled,
+				)
+				.await?;
+			}
+			None => effects::apply_effects(tx, store, &effects).await?,
 		}
 		Ok((event, notices))
 	}
@@ -1029,7 +1065,7 @@ pub(crate) async fn record_spend(
 	for (index, notice) in notices.into_iter().enumerate() {
 		use crate::apps::execution::models::RunInput;
 		let id = state.runtime.conductor.ok_or(Error::Forbidden)?;
-		let conductor = RunInput::queue_receiver(tx, id).await?;
+		let conductor = RunInput::inbox_receiver(tx, id).await?;
 		let key = format!("team-notice:send-hold:{thread}:{}:{index}", event.sequence);
 		let cause = state.cause_at(event.sequence);
 		let content = notice.messages.join("\n\n");

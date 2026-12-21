@@ -10,6 +10,23 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 mod capability;
+mod causes;
+pub use causes::{
+	ACCOUNT_SUSPENDED, CurrentWait, IDENTITY_STATUS_UNAVAILABLE, RunCauses, TerminalCause,
+	TerminalKind, TransientError, UnrecordedCall, WaitKind,
+};
+pub mod contracts;
+pub use contracts::{
+	ActivationTrigger, AutoRecovery, EndingState, ExecutionLifecycle, HandoffBlock, HandoffContext,
+	HandoffReadiness, InputAdmission, InputDeferral, InputRefusal, ProgressContext,
+	ProgressContract, SchedulingContract, SettlementContract, TerminalOutcome,
+};
+pub mod machine;
+pub use machine::{
+	CardHandoffRequest, ControlEffect, EventPayload, InferenceCloseEffect, InterventionEffect,
+	LeaseEffect, OutageWaitRequest, RetryKind, RunEffects, RunEvent, RunEventKind, RunSlot,
+	RunTransition, StepObservation, next,
+};
 mod placement;
 pub use placement::PlacementWait;
 mod reads;
@@ -234,6 +251,15 @@ pub enum ResumeState {
 	ToolCall(Box<ToolCallState>),
 }
 impl ResumeState {
+	/// A tool may have been issued before a team notice was read. Neither
+	/// form of team wait can move behind the Run's observed cursor.
+	pub fn wait_input_cursor(&self, observed: i64, team_wait: bool) -> i64 {
+		match self {
+			Self::ToolCall(state) if team_wait => state.included_input_seq.max(observed),
+			Self::ToolCall(state) => state.included_input_seq,
+			_ => observed,
+		}
+	}
 	pub fn into_state(self) -> RunState {
 		match self {
 			Self::Ready(s) => RunState::Ready(s),
@@ -350,6 +376,12 @@ pub enum WaitingState {
 		key: String,
 		resume: Box<ToolCallState>,
 	},
+	/// Waiting for the Card Writer to settle held Card work and end the Run
+	/// (ADR 0222, ADR 0227 §1). Preserves `resume` so handback restores execution.
+	Settle {
+		request_id: Uuid,
+		resume: ResumeState,
+	},
 	FailureDelivery {
 		target: FailureTarget,
 		wake_at: DateTime<Utc>,
@@ -363,7 +395,7 @@ impl WaitingState {
 	/// that answers again (an Outage Wait) wakes it. A wait for a failure to be
 	/// delivered is the worker's own retry and keeps the Stint open. The database records Stints from the same rule.
 	pub fn ends_stint(&self) -> bool {
-		!matches!(self, Self::FailureDelivery { .. })
+		!matches!(self, Self::FailureDelivery { .. } | Self::Settle { .. })
 	}
 
 	/// The persisted name of this wait, which a Stint records as why it ended.
@@ -378,7 +410,15 @@ impl WaitingState {
 			Self::Human { .. } => "human",
 			Self::Approval { .. } => "approval",
 			Self::Reconciliation { .. } => "reconciliation",
+			Self::Settle { .. } => "settle",
 			Self::FailureDelivery { .. } => "failure_delivery",
+		}
+	}
+
+	pub fn settle_request_id(&self) -> Option<Uuid> {
+		match self {
+			Self::Settle { request_id, .. } => Some(*request_id),
+			_ => None,
 		}
 	}
 
@@ -419,7 +459,7 @@ pub const SEMANTIC_CONTEXT_OUTAGE: &str = "Semantic context";
 pub const OUTAGE_BOUND: chrono::Duration = chrono::Duration::hours(24);
 
 /// Retry interval for an external service or a plan allowance.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum OutageCadence {
 	Service,
@@ -483,6 +523,15 @@ impl RunState {
 			Self::Cancelled(_) => RunPhase::Cancelled,
 		}
 	}
+	pub fn settle_wait(&self) -> Option<(Uuid, &ResumeState)> {
+		match self {
+			Self::Waiting(s) => match s.as_ref() {
+				WaitingState::Settle { request_id, resume } => Some((*request_id, resume)),
+				_ => None,
+			},
+			_ => None,
+		}
+	}
 	pub fn failure_delivery(&self) -> bool {
 		matches!(self, Self::Waiting(s) if matches!(**s, WaitingState::FailureDelivery{..}))
 	}
@@ -532,6 +581,10 @@ impl RunState {
 					..
 				}
 				| WaitingState::Human {
+					resume: ResumeState::ToolCall(s),
+					..
+				}
+				| WaitingState::Settle {
 					resume: ResumeState::ToolCall(s),
 					..
 				} => check(s),
@@ -823,11 +876,18 @@ impl RecoveryState {
 pub struct RetryState {
 	pub count: u32,
 	pub at: DateTime<Utc>,
+	/// Consecutive retries spent waiting for the database. Each one waits
+	/// longer, up to 30 seconds (#1847). Any other retry starts again at zero.
+	#[serde(default, skip_serializing_if = "is_zero")]
+	pub waits: u32,
 }
 
 #[derive(Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct PendingState {
+	/// Owned by Tenant Deletion through restore, independent of diagnostics.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	tenant_deletion: Option<Uuid>,
 	state_version: StateVersion,
 	#[serde(deserialize_with = "super::required_json")]
 	data: Value,
@@ -848,13 +908,22 @@ pub fn encode(state: &RunState, recovery: &RecoveryState) -> Result<Value> {
 		}
 	};
 	Ok(serde_json::to_value(PendingState {
+		tenant_deletion: None,
 		state_version: StateVersion::default(),
 		data,
 		recovery: recovery.clone(),
 		requires: StateRequirements::of(state, recovery),
 	})?)
 }
-pub fn decode(phase: RunPhase, mut pending: Value) -> Result<(RunState, RecoveryState)> {
+pub fn decode(phase: RunPhase, pending: Value) -> Result<(RunState, RecoveryState)> {
+	let (state, recovery, _) = decode_with_deletion(phase, pending)?;
+	Ok((state, recovery))
+}
+
+pub fn decode_with_deletion(
+	phase: RunPhase,
+	mut pending: Value,
+) -> Result<(RunState, RecoveryState, Option<Uuid>)> {
 	// Older persisted Runs carry a boolean instead of the recovery counter.
 	if let Some(recovery) = pending.get_mut("recovery").and_then(Value::as_object_mut)
 		&& let Some(Value::Bool(recovered)) = recovery.get("lease_recovered")
@@ -921,7 +990,7 @@ pub fn decode(phase: RunPhase, mut pending: Value) -> Result<(RunState, Recovery
 			"stored capability requirement does not cover the state".into(),
 		));
 	}
-	Ok((state, pending.recovery))
+	Ok((state, pending.recovery, pending.tenant_deletion))
 }
 impl Run {
 	/// Whether the Run's Home is its own executing Node in `deployment`.
@@ -986,6 +1055,10 @@ impl Run {
 				| WaitingState::Outage {
 					resume: ResumeState::ToolCall(s),
 					..
+				}
+				| WaitingState::Settle {
+					resume: ResumeState::ToolCall(s),
+					..
 				} => s.included_input_seq,
 				_ => self.observed_input_seq,
 			},
@@ -1003,11 +1076,30 @@ impl Run {
 }
 
 impl Run {
-	/// Receiver cleanup changes only the cancelled disposition and clears its prior execution error.
+	/// Name why the Run ended from its final completion, or `otherwise` when
+	/// the completion does not end it as failed (#1848). A cause settled
+	/// earlier stays.
+	pub fn end_from_completion(&mut self, otherwise: Option<TerminalKind>) {
+		let cause = self
+			.context
+			.final_completion
+			.as_deref()
+			.and_then(TerminalCause::of_completion)
+			.or(otherwise.map(TerminalCause::new));
+		match cause {
+			Some(cause) => self.causes.end(cause),
+			None => self.causes.current_wait = None,
+		}
+	}
+
+	/// Receiver cleanup changes only the cancelled disposition. A cause an
+	/// earlier declaration settled stays (#1848).
 	pub fn cancelled_delivery(&self) -> Self {
 		let mut cancelled = self.clone();
 		cancelled.state = RunState::Cancelled(TerminalState {});
-		cancelled.error = None;
+		cancelled
+			.causes
+			.end(TerminalCause::new(TerminalKind::Cancelled));
 		cancelled
 	}
 }

@@ -2,7 +2,7 @@
 pub(super) mod run_fixtures;
 use super::Store;
 use crate::apps::execution::models::{
-	Run as Record,
+	Run as Record, RunLease,
 	states::{RunControl, RunPhase},
 };
 use crate::apps::execution::tests::native_database::{DatabaseFixture, database};
@@ -53,13 +53,26 @@ async fn targeted_claim_never_acquires_an_older_neighbor(
 		control,
 		pending: run_fixtures::pending(state, Default::default()).into(),
 		lease_owner: owned.then(Uuid::new_v4),
-		lease_until: owned.then(|| Utc::now() + Duration::minutes(1)),
 		..run
 	};
 	Record::objects()
 		.create_with_conn(&mut db, &target)
 		.await
 		.unwrap();
+	if let Some(owner) = target.lease_owner {
+		RunLease::objects()
+			.create_with_conn(
+				&mut db,
+				&RunLease {
+					run_id: target.id,
+					tenant: target.tenant.clone(),
+					owner,
+					until: Utc::now() + Duration::minutes(1),
+				},
+			)
+			.await
+			.unwrap();
+	}
 	let worker = Uuid::new_v4();
 	let mut tx = store
 		.pool
@@ -307,7 +320,10 @@ async fn a_cancelled_run_no_worker_can_load_is_handed_to_cancellation_delivery(
 	pending["requires"] = serde_json::json!(["future_capability"]);
 	let cancelled = Record {
 		control: RunControl::Cancelled,
-		error: Some("earlier step failure".into()),
+		causes: serde_json::json!({
+			"current_wait": {"kind": "person", "detail": "earlier step failure"}
+		})
+		.into(),
 		pending: pending.into(),
 		..run
 	};
@@ -347,7 +363,8 @@ async fn a_cancelled_run_no_worker_can_load_is_handed_to_cancellation_delivery(
 	tx.commit().await.unwrap();
 
 	// Assert: the Run is not hidden or leased; its unloadable state is replaced by
-	// cancellation delivery, without an error, and the lease is released.
+	// cancellation delivery, which no longer waits on the earlier step but ends
+	// as cancelled, and the lease is released.
 	assert_eq!(visible, [cancelled.id]);
 	assert_eq!(waiting, 0);
 	assert!(claimed.is_none());
@@ -360,7 +377,11 @@ async fn a_cancelled_run_no_worker_can_load_is_handed_to_cancellation_delivery(
 	assert_eq!(stored.pending.0["data"]["reason"], "failure_delivery");
 	assert_eq!(stored.pending.0["data"]["target"], "CANCELLED");
 	assert!(stored.pending.0.get("requires").is_none());
-	assert_eq!(stored.error, None);
+	assert_eq!(stored.run_causes().current_wait, None);
+	assert_eq!(
+		stored.run_causes().ended_by(),
+		Some(aidash_domain::run_state::TerminalKind::Cancelled)
+	);
 	assert_eq!(stored.lease_owner, None);
 	assert_eq!(stored.revision, 2);
 

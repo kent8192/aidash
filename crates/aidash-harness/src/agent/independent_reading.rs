@@ -415,7 +415,11 @@ impl Executor<'_> {
 		run.step += 1;
 		run.state = RunState::Thinking(ThinkingState::default());
 		store
-			.save_run(run, token, "execution.independent_reading_required")
+			.save_run(
+				run,
+				token,
+				aidash_domain::run_state::RunEventKind::IndependentReadingRequired,
+			)
 			.await
 	}
 }
@@ -635,13 +639,18 @@ mod tests {
 		async fn unfinished_owned_tasks(&self, _: &Run) -> Result<u64> {
 			Ok(0)
 		}
-		async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
+		async fn save_run(
+			&self,
+			run: &Run,
+			token: Uuid,
+			event: aidash_domain::run_state::RunEventKind,
+		) -> Result<()> {
 			assert_eq!(token, self.0.token);
 			self.0
 				.writes
 				.lock()
 				.unwrap()
-				.push((event.to_owned(), run.clone()));
+				.push((event.as_str().to_owned(), run.clone()));
 			Ok(())
 		}
 		async fn start_inference(&self, _: &Run, _: Uuid, _: InferenceAttemptId) -> Result<()> {
@@ -1228,9 +1237,8 @@ mod tests {
 			ledger_worker_ready: true,
 			control_revision: 0,
 			control_source: Default::default(),
-			error: None,
+			causes: Default::default(),
 			lease_owner: Some(Uuid::new_v4()),
-			lease_until: Some(now),
 			updated_at: now,
 		}
 	}
