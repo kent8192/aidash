@@ -7903,18 +7903,27 @@ pub(crate) async fn drain_external_agent_profile_wakes(
 		}
 	}
 
-	let standalone = {
+	let standalone_tenants = {
 		let mut tx = f.store.pool.begin(&scope).await?;
+		let tenants =
+			external_agent_profiles::list_ready_standalone_tenants(tx.as_mut(), PAGE).await?;
+		tx.commit().await?;
+		tenants
+	};
+	for tenant in standalone_tenants {
+		let tenant_scope = TenancyScope::tenant(&tenant)?;
+		let mut tx = f.store.pool.begin(&tenant_scope).await?;
 		let waits =
-			external_agent_profiles::ready_standalone_waits(tx.as_mut(), PAGE as usize).await?;
-		let mut delivered_by_tenant: BTreeMap<String, Vec<Uuid>> = BTreeMap::new();
+			external_agent_profiles::ready_standalone_waits(tx.as_mut(), &tenant, PAGE as usize)
+				.await?;
+		let mut delivered = Vec::with_capacity(waits.len());
 		for wait in waits {
 			if let Some(run_id) = wait.run_id {
 				let thread_id: Option<Uuid> = native::query_scalar(
 					&Query::select()
 						.column(Alias::new("thread_id"))
 						.from(Alias::new("task_executions"))
-						.and_where(Expr::col("tenant").eq(Expr::value(wait.tenant.clone())))
+						.and_where(Expr::col("tenant").eq(Expr::value(tenant.clone())))
 						.and_where(Expr::col("id").eq(Expr::value(run_id)))
 						.to_string(PostgresQueryBuilder),
 				)
@@ -7937,18 +7946,12 @@ pub(crate) async fn drain_external_agent_profile_wakes(
 						.await?;
 				}
 			}
-			delivered_by_tenant
-				.entry(wait.tenant)
-				.or_default()
-				.push(wait.id);
+			delivered.push(wait.id);
 		}
-		for (tenant, ids) in delivered_by_tenant {
-			external_agent_profiles::mark_waits_delivered(tx.as_mut(), &tenant, &ids, now).await?;
-		}
+		external_agent_profiles::mark_waits_delivered(tx.as_mut(), &tenant, &delivered, now)
+			.await?;
 		tx.commit().await?;
-		()
-	};
-	let _ = standalone;
+	}
 	Ok(())
 }
 

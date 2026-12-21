@@ -1115,12 +1115,39 @@ pub(crate) async fn ready_waits_for_card(
 		.map_err(db_err)
 }
 
-/// Claim `ready` standalone waits (no `card_thread_id`) with `SKIP LOCKED`.
+/// List distinct tenants that currently have `ready` standalone waits (no `card_thread_id`).
+pub(crate) async fn list_ready_standalone_tenants(
+	tx: &mut dyn TransactionExecutor,
+	limit: u64,
+) -> Result<Vec<String>> {
+	let (sql, values) = Query::select()
+		.distinct()
+		.column(Alias::new("tenant"))
+		.from(Alias::new(ExternalAgentProfileWait::table_name()))
+		.and_where(Expr::col("status").eq(Expr::value(WAIT_READY)))
+		.and_where(Expr::col("card_thread_id").is_null())
+		.order_by(Alias::new("tenant"), Order::Asc)
+		.limit(limit)
+		.build(PostgresQueryBuilder);
+	let rows = tx.fetch_all(&sql, convert_values(values)).await?;
+	let mut tenants = Vec::with_capacity(rows.len());
+	for row in rows {
+		let data = reinhardt::db::orm::QueryRow::from_backend_row(row).data;
+		if let Some(tenant) = data["tenant"].as_str() {
+			tenants.push(tenant.to_owned());
+		}
+	}
+	Ok(tenants)
+}
+
+/// Claim `ready` standalone waits (no `card_thread_id`) for `tenant` with `SKIP LOCKED`.
 pub(crate) async fn ready_standalone_waits(
 	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
 	limit: usize,
 ) -> Result<Vec<ExternalAgentProfileWait>> {
 	ExternalAgentProfileWait::objects()
+		.filter(ExternalAgentProfileWait::field_tenant().eq(tenant.to_owned()))
 		.filter(ExternalAgentProfileWait::field_card_thread_id().is_null())
 		.filter(ExternalAgentProfileWait::field_status().eq(WAIT_READY))
 		.order_by(&["resolved_at", "created_at"])
@@ -1132,7 +1159,7 @@ pub(crate) async fn ready_standalone_waits(
 		.map_err(db_err)
 }
 
-/// List distinct tenants that currently have active `sign_in` holds or `ready` waits.
+/// List distinct tenants that currently have active `sign_in` or `allowance_outage` holds.
 pub(crate) async fn active_tenants_for_sweep(
 	tx: &mut dyn TransactionExecutor,
 	limit: u64,
@@ -1141,7 +1168,9 @@ pub(crate) async fn active_tenants_for_sweep(
 		.distinct()
 		.column(Alias::new("tenant"))
 		.from(Alias::new(ExternalAgentProfile::table_name()))
-		.and_where(Expr::cust("state->'sign_in' IS NOT NULL"))
+		.and_where(Expr::cust(
+			"(state->'sign_in' IS NOT NULL OR state->'allowance_outage' IS NOT NULL)",
+		))
 		.order_by(Alias::new("tenant"), Order::Asc)
 		.limit(limit)
 		.build(PostgresQueryBuilder);
