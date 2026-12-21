@@ -19,12 +19,21 @@ pub struct Controller {
 	pub(crate) execution_lock: Lock,
 	pub(crate) allocation_lock: Lock,
 	pub(crate) isolated_lock: Lock,
+	pub(crate) resolved_image_source: Arc<OnceLock<String>>,
+	pub(crate) storage_samples: Arc<std::sync::Mutex<HashMap<(String, u64), Value>>>,
 	sessions: Arc<std::sync::Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
 	verified: Arc<tokio::sync::OnceCell<bool>>,
 }
 
 impl Controller {
 	pub fn new(kube: Arc<dyn KubeTransport>, root: PathBuf, config: Value) -> Self {
+		let resolved_image_source = Arc::new(OnceLock::new());
+		if let Some(src) = config["resolved_image_source"]
+			.as_str()
+			.filter(|s| matches!(*s, "imageVolume" | "nodeCache"))
+		{
+			let _ = resolved_image_source.set(src.to_owned());
+		}
 		Self {
 			kube,
 			global_root: root.clone(),
@@ -38,9 +47,110 @@ impl Controller {
 			execution_lock: Default::default(),
 			allocation_lock: Default::default(),
 			isolated_lock: Default::default(),
+			resolved_image_source,
+			storage_samples: Default::default(),
 			sessions: Default::default(),
 			verified: Default::default(),
 		}
+	}
+	pub(crate) fn image_source(&self) -> Reply<&str> {
+		self.resolved_image_source
+			.get()
+			.map(String::as_str)
+			.ok_or_else(|| {
+				crate::refusal(
+					StatusCode::CONFLICT,
+					aidash_runner_protocol::ExecutionPodErrorCode::AdmissionUnverified,
+					"Execution Pod image source is not resolved",
+				)
+			})
+	}
+	pub(crate) async fn resolve_image_source(&self) -> anyhow::Result<String> {
+		if let Some(existing) = self.resolved_image_source.get() {
+			return Ok(existing.clone());
+		}
+		let requested = self.config["image_source"].as_str().unwrap_or("auto");
+		let resolved = if requested == "nodeCache" {
+			"nodeCache".to_owned()
+		} else if matches!(requested, "auto" | "imageVolume") {
+			let image = self.config["helper_image"]
+				.as_str()
+				.or_else(|| self.config["pod_image"].as_str())
+				.or_else(|| self.config["image"].as_str())
+				.ok_or_else(|| {
+					anyhow::anyhow!("missing Execution Pod image for imageSource probe")
+				})?;
+			let runtime = self.config["runtime_class"].as_str().unwrap_or("runsc");
+			let name = format!(
+				"aidash-image-probe-{}",
+				&Uuid::new_v4().simple().to_string()[..16]
+			);
+			let probe: k8s_openapi::api::core::v1::Pod = serde_json::from_value(
+				serde_json::json!({
+					"apiVersion": "v1",
+					"kind": "Pod",
+					"metadata": {"name": name, "labels": {"aidash-sandbox": "true"}},
+					"spec": {
+						"runtimeClassName": runtime,
+						"restartPolicy": "Never",
+						"automountServiceAccountToken": false,
+						"nodeSelector": self.config.get("node_selector").cloned().unwrap_or_else(|| serde_json::json!({})),
+						"tolerations": self.config.get("tolerations").cloned().unwrap_or_else(|| serde_json::json!([])),
+						"volumes": [{"name": "image", "image": {"reference": image, "pullPolicy": "IfNotPresent"}}],
+						"containers": [{
+							"name": "probe",
+							"image": image,
+							"command": [
+								"/opt/aidash/aidash-pod-helper",
+								"probe-image-mount",
+								"/image"
+							],
+							"resources": {"limits": {"memory": "128Mi", "cpu": "100m"}},
+							"securityContext": {
+								"readOnlyRootFilesystem": true,
+								"allowPrivilegeEscalation": false,
+								"capabilities": {"drop": ["ALL"]}
+							},
+							"volumeMounts": [{"name": "image", "mountPath": "/image", "readOnly": true}]
+						}]
+					}
+				}),
+			)?;
+			let mut succeeded = false;
+			if let Ok(created) = self.kube.create(&probe).await {
+				let uid = created.metadata.uid.unwrap_or_default();
+				let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
+				while tokio::time::Instant::now() < deadline {
+					match self.kube.get(&name).await {
+						Ok(Some(pod)) => match pod.status.and_then(|s| s.phase).as_deref() {
+							Some("Succeeded") => {
+								succeeded = true;
+								break;
+							}
+							Some("Failed") => break,
+							_ => {}
+						},
+						_ => break,
+					}
+					tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+				}
+				let _ = self
+					.kube
+					.delete(&name, &uid, std::time::Duration::from_secs(30))
+					.await;
+			}
+			if succeeded {
+				"imageVolume".to_owned()
+			} else if requested == "imageVolume" {
+				anyhow::bail!("Kubernetes ImageVolume probe failed");
+			} else {
+				"nodeCache".to_owned()
+			}
+		} else {
+			anyhow::bail!("unknown execution.pods.imageSource: {requested}");
+		};
+		let _ = self.resolved_image_source.set(resolved.clone());
+		Ok(resolved)
 	}
 	pub(crate) fn session_lock(&self, key: String) -> Reply<Lock> {
 		Ok({
@@ -63,10 +173,12 @@ impl Controller {
 		self.verified
 			.get_or_init(|| async {
 				let supervised = self.recover_commands().is_ok();
-				let proven = self.prove_admission().await.is_ok();
+				let image_source = self.resolve_image_source().await.is_ok();
+				let proven = image_source && self.prove_admission().await.is_ok();
 				let recovered = self.recover_external(proven).await.is_ok();
 				if !supervised || !recovered || !proven {
 					tracing::error!(
+						image_source,
 						recovered,
 						proven,
 						"Admission closed, continuing supervision"
@@ -82,7 +194,11 @@ impl Controller {
 		interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 		loop {
 			interval.tick().await;
-			tokio::join!(self.monitor_tasks(), self.observe_allocations());
+			tokio::join!(
+				self.monitor_tasks(),
+				self.observe_allocations(),
+				self.sample_storage()
+			);
 		}
 	}
 }
@@ -203,6 +319,9 @@ impl ControlPlane for Controller {
 		}
 		if path == "/v2/allocations" && p.method == "GET" {
 			return self.allocations().await;
+		}
+		if path == "/v2/storage-capacity" && p.method == "GET" {
+			return self.storage_capacity().await;
 		}
 		if family("/v3/task-pods")
 			|| family("/v3/spaces")

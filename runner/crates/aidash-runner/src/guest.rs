@@ -199,6 +199,7 @@ impl Controller {
 			.map_err(|_| unavailable())?;
 		if r["pod_uid"] != target.uid
 			|| r["kind"] != kind
+			|| r["interpreter_stopping"] == true
 			|| !matches!(r["status"].as_str(), Some("queued" | "running"))
 		{
 			return Err(failure(Code::SessionInterrupted));

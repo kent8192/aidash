@@ -1,6 +1,7 @@
 //! Placement and lease fences for server-owned Task Pods.
 mod layer;
 mod reservation;
+mod storage;
 use crate::{
 	Controller, ExecutionPodErrorCode as Code, Failure, Reply, bad, base_transfer,
 	journal::{read, save},
@@ -507,6 +508,7 @@ impl Controller {
 		let r: V = serde_json::from_slice(&body).map_err(|_| bad())?;
 		let out = match path {
 			"/v3/task-pods/leases/confirm" => self.confirm_leases(&r).await?,
+			"/v3/task-pods/expand" if body.len() <= 8192 => self.expand_task_pod(&r).await?,
 			"/v3/task-pool/reconcile" if body.len() <= 8192 => self.pool(&r).await?,
 			"/v3/legacy-spaces/purge" if body.len() <= 512 => {
 				id(&r["scratch_space_id"])?;

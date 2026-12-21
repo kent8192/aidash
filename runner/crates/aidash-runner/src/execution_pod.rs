@@ -453,6 +453,24 @@ impl Controller {
 					self.track_command(left.to_owned());
 				}
 			}
+			if r["kind"] == "python_cell"
+				&& (matches!(r["status"].as_str(), Some("timed_out" | "stopped"))
+					|| (r["status"] == "completed" && r["exit_code"].as_i64() != Some(0)))
+				&& let Some(session_op) = r["session_operation_id"].as_str().map(str::to_owned)
+			{
+				if self
+					.stop_python_interpreter(&session_op, &pod, &uid)
+					.await
+					.is_err()
+				{
+					let _ = self
+						.remove_pod(
+							&json!({"scratch_space_id": r["scratch_space_id"], "pod_uid": uid}),
+							false,
+						)
+						.await;
+				}
+			}
 			if r["background"] == false
 				&& r["kind"] == "shell"
 				&& r["status"] == "completed"
@@ -465,6 +483,49 @@ impl Controller {
 		r["terminal_at"] = json!(now());
 		self.touch(&pod, &uid)?;
 		self.persist(r)
+	}
+	async fn stop_python_interpreter(&self, session_op: &str, pod: &str, uid: &str) -> Reply<()> {
+		let path = self.command_file(session_op)?;
+		let mut session = match read(&path) {
+			Ok(v) => v,
+			Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+			Err(_) => return Err(fail("stop_failed")),
+		};
+		if !active(&session) {
+			return Ok(());
+		}
+		session["interpreter_stopping"] = json!(true);
+		session["stop_pending"] = json!(true);
+		session["requested_stop_reason"] = json!("python_cell_aborted");
+		self.persist(&session)?;
+		self.helper(pod, &["stop", session_op, uid])
+			.await
+			.map_err(|_| fail("stop_failed"))?;
+		let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+		loop {
+			if let Ok(result) = self.helper(pod, &["result", session_op]).await
+				&& verified(&session, &result)
+			{
+				match result["status"].as_str() {
+					Some("completed" | "timed_out" | "stopped") => {
+						session["status"] = result["status"].clone();
+						if let Some(code) = result.get("exit_code") {
+							session["exit_code"] = code.clone();
+						}
+						session["stop_pending"] = json!(false);
+						session["terminal_at"] = json!(now());
+						self.persist(&session)?;
+						return Ok(());
+					}
+					Some("termination_unconfirmed") => return Err(fail("stop_failed")),
+					_ => {}
+				}
+			}
+			if tokio::time::Instant::now() >= deadline {
+				return Err(fail("stop_failed"));
+			}
+			tokio::time::sleep(Duration::from_millis(100)).await;
+		}
 	}
 	pub(crate) async fn submit_internal(
 		&self,
@@ -802,7 +863,7 @@ impl Controller {
 		stopped.sort();
 		Ok(json!({"stopped":stopped}))
 	}
-	async fn guard_name(&self, node: &str) -> Reply<String> {
+	pub(crate) async fn guard_name(&self, node: &str) -> Reply<String> {
 		let cfg = &self.config["node_guard"];
 		let kube = self
 			.kube
@@ -826,7 +887,7 @@ impl Controller {
 		}
 		Ok(guard)
 	}
-	async fn guard_call(&self, guard: &str, input: &Value) -> Reply<Value> {
+	pub(crate) async fn guard_call(&self, guard: &str, input: &Value) -> Reply<Value> {
 		let cfg = &self.config["node_guard"];
 		let kube = self
 			.kube
@@ -919,7 +980,8 @@ impl Controller {
 			return Err(fail("admission_unverified"));
 		}
 		let name = pod_name(b)?;
-		let settings = manifest(&self.config, b)?;
+		let resolved_source = self.image_source()?.to_owned();
+		let settings = manifest(&self.config, b, &resolved_source)?;
 		self.kube
 			.apply_policy(&serde_json::from_value(policy(&self.config)?).map_err(|_| bad())?)
 			.await
@@ -1054,7 +1116,7 @@ impl Controller {
 		let warm = !placement.is_null() && placement["task_id"].is_null();
 		if compatible && !placement.is_null() {
 			let space = field(placement, "scratch_space_id")?;
-			let mut request = json!({"uid":uid,"space":space,"version":placement["base_manifest"],"source":self.config["resolved_image_source"],"image":image});
+			let mut request = json!({"uid":uid,"space":space,"version":placement["base_manifest"],"source":resolved_source,"image":image});
 			for extra in ["patch", "inherited"] {
 				if let Some(d) = placement[extra]["digest"].as_str() {
 					request[format!("{extra}_version")] = json!(d)
@@ -1066,7 +1128,7 @@ impl Controller {
 				.namespace(field(cfg, "namespace")?)
 				.unwrap_or_else(|| self.kube.clone());
 			for op in ["pin", "image"] {
-				if op == "image" && self.config["resolved_image_source"] != "nodeCache" {
+				if op == "image" && resolved_source != "nodeCache" {
 					continue;
 				}
 				let result = guards
@@ -1555,7 +1617,7 @@ fn policy(cfg: &Value) -> Reply<Value> {
 		json!({"metadata":{"name":"aidash-v2-egress"},"spec":{"podSelector":{"matchLabels":{"aidash-sandbox":"true","aidash-v2":"true"}},"policyTypes":["Ingress","Egress"],"ingress":ingress,"egress":egress}}),
 	)
 }
-fn manifest(cfg: &Value, b: &Value) -> Reply<Value> {
+fn manifest(cfg: &Value, b: &Value, resolved_source: &str) -> Reply<Value> {
 	let name = pod_name(b)?;
 	let image = field(b, "image")?;
 	let base = cfg["pod_image"]
@@ -1668,7 +1730,7 @@ fn manifest(cfg: &Value, b: &Value) -> Reply<Value> {
 		let root = cfg["node_cache"]
 			.as_str()
 			.unwrap_or("/var/lib/aidash-node-cache");
-		env.push(json!({"name":"AIDASH_IMAGE_SOURCE","value":cfg["resolved_image_source"]}));
+		env.push(json!({"name":"AIDASH_IMAGE_SOURCE","value":resolved_source}));
 		if !placement.is_null() {
 			let identity = json!({"pod_id":placement["pod_id"],"pod_generation":placement["pod_generation"],"layer_id":placement["layer_id"],"scratch_space_id":placement["scratch_space_id"]});
 			env.push(json!({"name":"AIDASH_POD_PLACEMENT","value":identity.to_string()}));
@@ -1681,7 +1743,7 @@ fn manifest(cfg: &Value, b: &Value) -> Reply<Value> {
 				mounts.push(json!({"name":key,"mountPath":dir,"readOnly":ro}));
 			}
 		}
-		if cfg["resolved_image_source"] == "nodeCache" {
+		if resolved_source == "nodeCache" {
 			let digest = image.rsplit_once("@sha256:").ok_or_else(bad)?.1;
 			volumes.push(json!({"name":"task-image","hostPath":{"path":format!("{root}/images/{digest}"),"type":"DirectoryOrCreate"}}));
 		} else {
