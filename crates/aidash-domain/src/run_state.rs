@@ -608,6 +608,11 @@ pub struct RecoveryState {
 	/// resets it; a second tool-less turn end then reaches the Goal judge.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub plan_not_started_told: bool,
+	/// A provider saw this Run's Skill source envelopes without their integrity pins
+	/// (#2014). Kept for the rest of the Run, so a Worker that renders them pinned
+	/// never resumes it (ADR 0203 rollback boundary).
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub public_skill_rendering: bool,
 	/// A new delivery or movement of held work starts a new notice count.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub held_work_revision: Option<u64>,

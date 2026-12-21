@@ -1020,6 +1020,15 @@ impl<'a> Executor<'a> {
 		let Some(allowance) = fitting.policy.summary_allowance() else {
 			return Err(unavailable());
 		};
+		// The summary renders the same Skill envelopes as the main request. Saved
+		// before the attempt records its base revision.
+		cache::pin_public_skill_rendering(
+			store,
+			run,
+			token,
+			cache::renders_skill_envelopes(&plan.pruned),
+		)
+		.await?;
 		// Thread records other than messages are filtered one by one, and a
 		// summary rechecks only message sources: they stay verbatim instead.
 		aidash_application::context::retain_summarizable_turns(&mut plan.absorbed, |event| {
@@ -2886,6 +2895,8 @@ impl<'a> Executor<'a> {
 				let withhold_progress = context.execution_summary.is_some();
 				let mut plan_retry = aidash_application::model_calls::PlanRetry::default();
 				let mut media_replay = media_replay;
+				// Fence pinned renderers off before any provider sees the public envelopes.
+				cache::pin_public_skill_rendering(store, run, token, cache::renders_skill_envelopes(isolated_delivery_context)).await?;
 				let (inference, attempt, reservation, progress, started, resumed, recorded) = loop {
 					// Each provider call is a new Inference Attempt. Its Usage Record is
 					// durable before provider I/O and is keyed apart from the lease; its

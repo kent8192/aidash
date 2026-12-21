@@ -64,6 +64,18 @@ pub(super) async fn prepare(
 	Some(probe)
 }
 
+/// Skill source envelopes this build renders without their integrity pins (#2014).
+fn skill_envelopes(ctx: &Context) -> impl Iterator<Item = &SourceContribution> {
+	ctx.source_contributions
+		.iter()
+		.filter(|item| context::source::skill_source(item))
+}
+
+/// Whether a request built from `ctx` puts a Skill source envelope on the wire.
+pub(super) fn renders_skill_envelopes(ctx: &Context) -> bool {
+	skill_envelopes(ctx).next().is_some()
+}
+
 /// A witness written before #2014 sealed each Run-volatility Skill envelope
 /// with its integrity pins, and this binary re-renders the same persisted
 /// contribution without them (ADR 0203: rebuild safely when only cache
@@ -72,14 +84,37 @@ pub(super) async fn prepare(
 /// that send the Run attachments call this; MCP sampling sends none.
 pub(super) fn skill_rendering_changed(previous: &Previous, ctx: &Context) -> bool {
 	matches!(previous, Previous::Known(old) if !old.snapshot.public_skill_sources)
-		&& ctx.source_contributions.iter().any(|item| {
-			context::source::skill_source(item)
-				&& item
-					.placement
-					.as_ref()
-					.and_then(|placement| placement.volatility)
-					== Some(context::source::Volatility::Run)
+		&& skill_envelopes(ctx).any(|item| {
+			item.placement
+				.as_ref()
+				.and_then(|placement| placement.volatility)
+				== Some(context::source::Volatility::Run)
 		})
+}
+
+/// The reverse direction of [`skill_rendering_changed`] (ADR 0203 rollout and
+/// rollback). Once a provider has seen this Run's Skill envelopes without their
+/// pins, a Worker built before #2014 must not resume it: it would compare its
+/// pinned rendering with this build's witness and send the pins again. Before
+/// the first such dispatch, the Run durably requires `public_skill_rendering`,
+/// which only Workers that render envelopes without pins advertise, so under a
+/// rollback the Run waits for a capable Worker instead. Saved only once.
+pub(super) async fn pin_public_skill_rendering(
+	store: &dyn ExecutionStore,
+	run: &mut Run,
+	token: Uuid,
+	renders: bool,
+) -> Result<()> {
+	if !renders || run.recovery.public_skill_rendering {
+		return Ok(());
+	}
+	run.recovery.public_skill_rendering = true;
+	let saved = store.pin_skill_rendering(run, token).await;
+	if saved.is_err() {
+		// Unsaved, so a retry on this Run must try again before it dispatches.
+		run.recovery.public_skill_rendering = false;
+	}
+	saved
 }
 
 pub(super) async fn settle(

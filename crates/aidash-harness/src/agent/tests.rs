@@ -23,6 +23,7 @@ use aidash_domain::registry::bindings::{
 };
 use aidash_domain::registry::{EntityRef, Entry, rules};
 use aidash_domain::run_input::RunInput;
+use aidash_domain::run_state::{PersistedCapability, StateRequirements};
 use aidash_domain::tool::providers::core_descriptor;
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
@@ -8761,6 +8762,20 @@ async fn a_pre_2014_witness_rebuilds_the_run_skill_envelope_once_before_dispatch
 		assert!(!sent.contains("sha256:pinned-release"));
 	}
 	assert_eq!(count(&canonical, "provider.compatibility_rebuild"), 1);
+	// Rollback boundary: before the provider saw the public envelope, the Run
+	// was saved requiring a Worker that renders it without pins.
+	assert_eq!(pinned_skill_rendering_saves(&canonical), 1);
+	let pending = canonical
+		.run
+		.worker_snapshot("execution.skill_rendering_pinned")
+		.unwrap()
+		.pending;
+	let requires = StateRequirements::from_pending(&pending).unwrap();
+	assert_eq!(
+		requires.unmet(PINNED_SKILL_WORKER),
+		["public_skill_rendering"]
+	);
+	assert!(requires.unmet(PersistedCapability::supported()).is_empty());
 
 	// That request's witness records the public rendering.
 	assert!(
@@ -8779,6 +8794,94 @@ async fn a_pre_2014_witness_rebuilds_the_run_skill_envelope_once_before_dispatch
 	assert!(advance_sources(&mut canonical).await.is_err());
 	assert_eq!(count(&canonical, "provider.infer"), 2);
 	assert_eq!(count(&canonical, "provider.compatibility_rebuild"), 1);
+	assert_eq!(pinned_skill_rendering_saves(&canonical), 1);
+	assert!(canonical.run.recovery.public_skill_rendering);
+}
+
+/// Every capability except the one Workers built before #2014 lack.
+const PINNED_SKILL_WORKER: &[PersistedCapability] = &[
+	PersistedCapability::PlacementWait,
+	PersistedCapability::ToolBatchState,
+	PersistedCapability::DegradedContext,
+	PersistedCapability::McpCallState,
+	PersistedCapability::McpSentRound,
+	PersistedCapability::ConnectionWait,
+	PersistedCapability::EventWait,
+	PersistedCapability::UnassignedAbandonment,
+	PersistedCapability::EarlyUnassignedAbandonment,
+	PersistedCapability::OutageWait,
+	PersistedCapability::OutageRetryState,
+	PersistedCapability::ExternalAgentAllowanceWait,
+];
+
+fn pinned_skill_rendering_saves(fixture: &Fixture) -> usize {
+	fixture
+		.backend
+		.0
+		.writes
+		.lock()
+		.unwrap()
+		.iter()
+		.filter(|(event, saved)| {
+			event == "execution.skill_rendering_pinned" && saved.recovery.public_skill_rendering
+		})
+		.count()
+}
+
+/// The marker is durable before dispatch: if it cannot be saved, no provider
+/// sees the public envelope. A Run without Skill sources never needs it.
+#[rstest]
+#[tokio::test]
+async fn a_public_skill_envelope_is_never_sent_before_its_rollback_marker_is_saved(
+	mut canonical: Fixture,
+) {
+	assert!(advance_sources(&mut canonical).await.is_err());
+	assert_eq!(count(&canonical, "provider.infer"), 1);
+	assert_eq!(pinned_skill_rendering_saves(&canonical), 0);
+	assert!(!canonical.run.recovery.public_skill_rendering);
+
+	let mut contribution =
+		context::source::SourceContribution::from(context::source::SourceCandidate {
+			identity: context::source::CandidateIdentity {
+				source: QualifiedRef::builtin("aidash://node", "aidash.pdf"),
+				item: "registry_skills/aidash.pdf".into(),
+				revision: "sha256:pinned-release".into(),
+				range: None,
+			},
+			content: json!("Release Skill summary"),
+			preview: "Release Skill summary".into(),
+			provenance: vec![],
+			dependencies: vec![],
+			completeness: context::source::Completeness::Complete,
+			detail: None,
+			mandatory: false,
+		});
+	contribution.placement = Some(context::source::SourcePlacement {
+		slot: "registry_skills".into(),
+		pointer: String::new(),
+		volatility: Some(context::source::Volatility::Run),
+	});
+	canonical
+		.run
+		.context
+		.source_contributions
+		.push(contribution);
+	*canonical.backend.0.failing_save.lock().unwrap() = Some("execution.skill_rendering_pinned");
+	canonical.run.step += 1;
+	assert!(advance_sources(&mut canonical).await.is_err());
+	assert_eq!(count(&canonical, "provider.infer"), 1);
+	assert!(
+		canonical
+			.backend
+			.0
+			.requests
+			.lock()
+			.unwrap()
+			.iter()
+			.all(|request| !serde_json::to_string(&request.context)
+				.unwrap()
+				.contains("Release Skill summary"))
+	);
 }
 
 #[rstest]

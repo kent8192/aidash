@@ -30956,6 +30956,10 @@
                 "description": "The Conductor was told once that Task Plan Tasks have not started. A tool call\nresets it; a second tool-less turn end then reaches the Goal judge.",
                 "type": "boolean"
               },
+              "public_skill_rendering": {
+                "description": "A provider saw this Run's Skill source envelopes without their integrity pins\n(#2014). Kept for the rest of the Run, so a Worker that renders them pinned\nnever resumes it (ADR 0203 rollback boundary).",
+                "type": "boolean"
+              },
               "remote_task_fingerprint": {
                 "description": "Fingerprint of remote terminal child Tasks observed before inference.",
                 "type": ["string", "null"]
@@ -36213,6 +36217,10 @@
               },
               "plan_not_started_told": {
                 "description": "The Conductor was told once that Task Plan Tasks have not started. A tool call\nresets it; a second tool-less turn end then reaches the Goal judge.",
+                "type": "boolean"
+              },
+              "public_skill_rendering": {
+                "description": "A provider saw this Run's Skill source envelopes without their integrity pins\n(#2014). Kept for the rest of the Run, so a Worker that renders them pinned\nnever resumes it (ADR 0203 rollback boundary).",
                 "type": "boolean"
               },
               "remote_task_fingerprint": {
@@ -51666,6 +51674,10 @@
                 "description": "The Conductor was told once that Task Plan Tasks have not started. A tool call\nresets it; a second tool-less turn end then reaches the Goal judge.",
                 "type": "boolean"
               },
+              "public_skill_rendering": {
+                "description": "A provider saw this Run's Skill source envelopes without their integrity pins\n(#2014). Kept for the rest of the Run, so a Worker that renders them pinned\nnever resumes it (ADR 0203 rollback boundary).",
+                "type": "boolean"
+              },
               "remote_task_fingerprint": {
                 "description": "Fingerprint of remote terminal child Tasks observed before inference.",
                 "type": ["string", "null"]
@@ -56782,6 +56794,10 @@
               },
               "plan_not_started_told": {
                 "description": "The Conductor was told once that Task Plan Tasks have not started. A tool call\nresets it; a second tool-less turn end then reaches the Goal judge.",
+                "type": "boolean"
+              },
+              "public_skill_rendering": {
+                "description": "A provider saw this Run's Skill source envelopes without their integrity pins\n(#2014). Kept for the rest of the Run, so a Worker that renders them pinned\nnever resumes it (ADR 0203 rollback boundary).",
                 "type": "boolean"
               },
               "remote_task_fingerprint": {
