@@ -555,6 +555,30 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 		assert!(scope_token::mint(&env.federation, &invalid).is_err());
 	}
 	let alpha_token = scope_token::mint(&env.federation, &viewer_claims).unwrap();
+	let (_, pages) = graphql_token(
+		&env,
+		&alpha_token,
+		r#"{
+		first: drive(limit: 2147483647) { limit offset files { node } versions { node } }
+		next: drive(limit: 1, offset: 1) { offset versions { id node } }
+		oversized: runs(limit: 2147483647) { limit total items { node } }
+	}"#,
+		json!({}),
+	)
+	.await;
+	assert!(pages["errors"].is_null(), "{pages}");
+	let first = &pages["data"]["first"];
+	assert_eq!(first["limit"], 1000);
+	assert_eq!(first["offset"], 0);
+	assert_eq!(first["versions"], json!([{"node":alpha},{"node":alpha}]));
+	assert_eq!(
+		pages["data"]["next"],
+		json!({"offset":1,"versions":[{"id":drive_version_id,"node":alpha}]})
+	);
+	assert_eq!(
+		pages["data"]["oversized"],
+		json!({"limit":1000,"total":1,"items":[{"node":alpha}]})
+	);
 	let (status, scoped) = graphql_token(
 		&env,
 		&alpha_token,

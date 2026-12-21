@@ -178,7 +178,7 @@ fn parse_aidash_params(
 		node,
 		filter: parse_filter(filter)?,
 		sort: parse_sort_specs(sort)?,
-		limit: parse_non_negative(limit, "limit")?,
+		limit: parse_non_negative(limit, "limit")?.map(|n| n.min(aidash_data::MAX_METADATA_PAGE)),
 		offset: parse_non_negative(offset, "offset")?,
 	})
 }
@@ -1451,6 +1451,7 @@ impl QueryRoot {
 		Ok(AidashPeopleObject::from(value))
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	async fn duties(
 		&self,
 		ctx: &Context<'_>,

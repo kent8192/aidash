@@ -65,6 +65,11 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+/// A page is bounded independently of the total number of accessible rows.
+/// The GraphQL transport also enforces MAX_VALUE_BYTES on the encoded result.
+pub(super) const MAX_METADATA_PAGE: usize = 1000;
+const HISTORY_BATCH: usize = DEFAULT_PAGE_LIMIT;
+
 fn framework(error: impl Into<reinhardt::core::exception::Error>) -> Error {
 	Error::from(error.into())
 }
@@ -464,7 +469,10 @@ fn filter_sort_page<T: Serialize>(
 		});
 	}
 	let total = paired.len();
-	let limit = params.limit.unwrap_or(DEFAULT_PAGE_LIMIT);
+	let limit = params
+		.limit
+		.unwrap_or(DEFAULT_PAGE_LIMIT)
+		.min(MAX_METADATA_PAGE);
 	let offset = params.offset.unwrap_or(0);
 	let paged = paired
 		.into_iter()
@@ -1080,43 +1088,57 @@ pub async fn list_drive(
 						Err(err) => return Err(err),
 					};
 					drive_repo::readable(&mut query, &grant);
-					let entries =
-						drive_repo::rows::<drive_repo::Entry>(access.tx.as_mut(), &query).await?;
+					query
+						.order_by(Alias::new("path"), Order::Asc)
+						.order_by(Alias::new("id"), Order::Asc);
 					let mut visible_versions: BTreeMap<i64, bool> = BTreeMap::new();
-					for entry in entries {
-						let added = entry.file.added_in_version;
-						let visible = match visible_versions.get(&added).copied() {
-							Some(v) => v,
-							None => {
-								let v =
-									drive_repo::producer_readable(access, &tenant, drive.id, added)
-										.await?;
-								visible_versions.insert(added, v);
-								v
+					let mut offset = 0u64;
+					loop {
+						query.limit(HISTORY_BATCH as u64).offset(offset);
+						let entries =
+							drive_repo::rows::<drive_repo::Entry>(access.tx.as_mut(), &query)
+								.await?;
+						let count = entries.len();
+						for entry in entries {
+							let added = entry.file.added_in_version;
+							let visible = match visible_versions.get(&added).copied() {
+								Some(v) => v,
+								None => {
+									let v = drive_repo::producer_readable(
+										access, &tenant, drive.id, added,
+									)
+									.await?;
+									visible_versions.insert(added, v);
+									v
+								}
+							};
+							if !visible {
+								continue;
 							}
-						};
-						if !visible {
-							continue;
+							read_entries.push(entry.id);
+							let encoded_path = percent_encode_query(&entry.file.path);
+							file_items.push(AidashDriveFileItem {
+								id: entry.id,
+								drive_id: drive.id,
+								node: node.name.as_str().to_owned(),
+								path: entry.file.path,
+								version: added,
+								size: entry.file.size,
+								media_type: entry.file.media_type,
+								digest: entry.file.digest,
+								indexed: entry.indexed,
+								content_url: format!(
+									"/api/app/drive/content?node={}&path={}&version={}",
+									node.name.as_str(),
+									encoded_path,
+									added
+								),
+							});
 						}
-						read_entries.push(entry.id);
-						let encoded_path = percent_encode_query(&entry.file.path);
-						file_items.push(AidashDriveFileItem {
-							id: entry.id,
-							drive_id: drive.id,
-							node: node.name.as_str().to_owned(),
-							path: entry.file.path,
-							version: added,
-							size: entry.file.size,
-							media_type: entry.file.media_type,
-							digest: entry.file.digest,
-							indexed: entry.indexed,
-							content_url: format!(
-								"/api/app/drive/content?node={}&path={}&version={}",
-								node.name.as_str(),
-								encoded_path,
-								added
-							),
-						});
+						if count < HISTORY_BATCH {
+							break;
+						}
+						offset += count as u64;
 					}
 					version_items.extend(
 						visible_versions_for_drive(access, &drive, &grant, None, caller_run_id)
@@ -1331,10 +1353,10 @@ pub async fn list_duties(
 	firing_limit: Option<usize>,
 	firing_offset: Option<usize>,
 ) -> Result<TypedPage<AidashDutyItem>> {
-	let firing_limit = firing_limit.unwrap_or(DEFAULT_PAGE_LIMIT);
+	let firing_limit = firing_limit
+		.unwrap_or(DEFAULT_PAGE_LIMIT)
+		.min(MAX_METADATA_PAGE);
 	let firing_offset = firing_offset.unwrap_or(0);
-	let fetch = u32::try_from(firing_offset.saturating_add(firing_limit))
-		.map_err(|_| Error::Invalid("Duty firing page exceeds supported range".into()))?;
 	let caller_run_id = scope.run_id;
 	let params = params.clone();
 	run_aidash_gate(
@@ -1453,75 +1475,101 @@ pub async fn list_duties(
 				let mut firings_by_duty: BTreeMap<Uuid, Vec<AidashDutyFiringItem>> =
 					BTreeMap::new();
 				for (duty, _) in &visible_duties {
-					let event_rows = native::query(
-						&Query::select()
-							.columns(
-								[
-									"id",
-									"duty_id",
-									"trigger_id",
-									"source",
-									"received_at",
-									"outcome",
-									"task_id",
-									"run_id",
-								]
-								.map(Alias::new),
+					let mut firings = Vec::new();
+					let mut events = std::collections::VecDeque::new();
+					let mut ticks = std::collections::VecDeque::new();
+					let (mut event_offset, mut tick_offset) = (0usize, 0usize);
+					let (mut events_done, mut ticks_done) = (false, false);
+					for index in 0..firing_offset.saturating_add(firing_limit) {
+						if events.is_empty() && !events_done {
+							let event_rows = native::query(
+								&Query::select()
+									.columns(
+										[
+											"id",
+											"duty_id",
+											"trigger_id",
+											"source",
+											"received_at",
+											"outcome",
+											"task_id",
+											"run_id",
+										]
+										.map(Alias::new),
+									)
+									.from(Alias::new("duty_events"))
+									.and_where(Expr::col("tenant").eq(tenant.clone()))
+									.and_where(Expr::col("duty_id").eq(Expr::value(duty.id)))
+									.order_by(Alias::new("received_at"), Order::Desc)
+									.order_by(Alias::new("id"), Order::Desc)
+									.offset(event_offset as u64)
+									.limit(HISTORY_BATCH as u64)
+									.to_string(PostgresQueryBuilder),
 							)
-							.from(Alias::new("duty_events"))
-							.and_where(Expr::col("tenant").eq(tenant.clone()))
-							.and_where(Expr::col("duty_id").eq(Expr::value(duty.id)))
-							.order_by(Alias::new("received_at"), Order::Desc)
-							.order_by(Alias::new("id"), Order::Desc)
-							.limit(u64::from(fetch))
-							.to_string(PostgresQueryBuilder),
-					)
-					.fetch_all(&mut **access.tx)
-					.await?;
-					let mut firings = Vec::with_capacity(event_rows.len());
-					for row in event_rows {
-						let at: DateTime<Utc> = row.try_get("received_at")?;
-						firings.push((
-							(at, at),
-							AidashDutyFiringItem {
-								id: row.try_get("id")?,
-								trigger_id: row.try_get("trigger_id")?,
-								source: row.try_get("source")?,
-								occurred_at: at.to_rfc3339(),
-								outcome: row.try_get("outcome")?,
-								task_id: row.try_get("task_id")?,
-								run_id: row.try_get("run_id")?,
-							},
-						));
+							.fetch_all(&mut **access.tx)
+							.await?;
+
+							event_offset += event_rows.len();
+							events_done = event_rows.len() < HISTORY_BATCH;
+							for row in event_rows {
+								let at: DateTime<Utc> = row.try_get("received_at")?;
+								events.push_back((
+									(at, at),
+									AidashDutyFiringItem {
+										id: row.try_get("id")?,
+										trigger_id: row.try_get("trigger_id")?,
+										source: row.try_get("source")?,
+										occurred_at: at.to_rfc3339(),
+										outcome: row.try_get("outcome")?,
+										task_id: row.try_get("task_id")?,
+										run_id: row.try_get("run_id")?,
+									},
+								));
+							}
+						}
+						if ticks.is_empty() && !ticks_done {
+							let batch = duty_repo::ticks_page(
+								access.tx.as_mut(),
+								&tenant,
+								duty.id,
+								tick_offset,
+								HISTORY_BATCH,
+							)
+							.await?;
+							tick_offset += batch.len();
+							ticks_done = batch.len() < HISTORY_BATCH;
+							for tick in batch {
+								ticks.push_back((
+									(tick.scheduled_at, tick.recorded_at),
+									AidashDutyFiringItem {
+										id: tick.id,
+										trigger_id: None,
+										source: if tick.started_by.is_some() {
+											"manual"
+										} else {
+											"scheduled"
+										}
+										.to_owned(),
+										occurred_at: tick.scheduled_at.to_rfc3339(),
+										outcome: tick.status.as_str().to_owned(),
+										task_id: tick.task_id,
+										run_id: None,
+									},
+								));
+							}
+						}
+						let next = match (events.front(), ticks.front()) {
+							(Some((a, event)), Some((b, tick))) if (a, event.id) > (b, tick.id) => {
+								events.pop_front()
+							}
+							(_, Some(_)) => ticks.pop_front(),
+							_ => events.pop_front(),
+						};
+						let Some((_, item)) = next else { break };
+						if index >= firing_offset {
+							firings.push(item);
+						}
 					}
-					for tick in
-						duty_repo::ticks(access.tx.as_mut(), &tenant, duty.id, fetch).await?
-					{
-						firings.push((
-							(tick.scheduled_at, tick.recorded_at),
-							AidashDutyFiringItem {
-								id: tick.id,
-								trigger_id: None,
-								source: if tick.started_by.is_some() {
-									"manual"
-								} else {
-									"scheduled"
-								}
-								.to_owned(),
-								occurred_at: tick.scheduled_at.to_rfc3339(),
-								outcome: tick.status.as_str().to_owned(),
-								task_id: tick.task_id,
-								run_id: None,
-							},
-						));
-					}
-					firings.sort_by_key(|(time, item)| std::cmp::Reverse((*time, item.id)));
-					let firings = firings
-						.into_iter()
-						.skip(firing_offset)
-						.take(firing_limit)
-						.map(|(_, item)| item)
-						.collect();
 					firings_by_duty.insert(duty.id, firings);
 				}
 
@@ -2820,37 +2868,46 @@ async fn visible_versions_for_drive(
 		}
 		query.and_where(Expr::col("version").is_in(counts.keys().copied()));
 	}
-	let rows = native::query(&query.to_string(PostgresQueryBuilder))
-		.fetch_all(&mut **access.tx)
-		.await?;
 	let mut out = Vec::new();
-	for row in rows {
-		let version: i64 = row.try_get("version")?;
-		if !drive_repo::producer_readable(access, &grant.tenant, drive.id, version).await? {
-			continue;
-		}
-		let id: Uuid = row.try_get("id")?;
-		let created_at: DateTime<Utc> = row.try_get("created_at")?;
-		if let Some(run_id) = caller_run_id {
-			record_source(
-				access.tx.as_mut(),
-				&grant.tenant,
-				run_id,
-				Some(&drive.node),
-				"drive",
-				AppSource::DriveVersion(id),
-			)
+	let mut offset = 0u64;
+	loop {
+		query.limit(HISTORY_BATCH as u64).offset(offset);
+		let rows = native::query(&query.to_string(PostgresQueryBuilder))
+			.fetch_all(&mut **access.tx)
 			.await?;
+		let count = rows.len();
+		for row in rows {
+			let version: i64 = row.try_get("version")?;
+			if !drive_repo::producer_readable(access, &grant.tenant, drive.id, version).await? {
+				continue;
+			}
+			let id: Uuid = row.try_get("id")?;
+			let created_at: DateTime<Utc> = row.try_get("created_at")?;
+			if let Some(run_id) = caller_run_id {
+				record_source(
+					access.tx.as_mut(),
+					&grant.tenant,
+					run_id,
+					Some(&drive.node),
+					"drive",
+					AppSource::DriveVersion(id),
+				)
+				.await?;
+			}
+			out.push(AidashDriveVersionItem {
+				id,
+				drive_id: drive.id,
+				node: drive.node.clone(),
+				version,
+				author: row.try_get("author")?,
+				task_id: row.try_get("task_id")?,
+				created_at: created_at.to_rfc3339(),
+			});
 		}
-		out.push(AidashDriveVersionItem {
-			id,
-			drive_id: drive.id,
-			node: drive.node.clone(),
-			version,
-			author: row.try_get("author")?,
-			task_id: row.try_get("task_id")?,
-			created_at: created_at.to_rfc3339(),
-		});
+		if count < HISTORY_BATCH {
+			break;
+		}
+		offset += count as u64;
 	}
 	Ok(out)
 }
