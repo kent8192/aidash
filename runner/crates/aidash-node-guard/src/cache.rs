@@ -354,7 +354,7 @@ impl Cache {
 					.arg(stage);
 				self.copy_image_into(size, copy_cmd, 1200)
 			})();
-			let unmounted = unmount();
+			let unmounted = unmount().map(|_| ());
 			finish_image_copy(copied, unmounted)
 		})
 	}
