@@ -16,7 +16,7 @@ import collector
 import journal_access
 from control import ActivityAggregate, save
 from handler_fixture import Handler
-from isolated_profiles import JOBS, SESSIONS, document_command
+from isolated_profiles import JOBS, SESSIONS, document_command, result_digest
 
 
 def identifier():
@@ -214,6 +214,8 @@ def test_document_staging_guard_and_cleanup(service, limit):
     assert call('/v1/activity')['counts']['runner'] == 1
     execution, spec = worker(runner, op)
     assert '/opt/aidash/extract.py' in execution['command'] and '/bin/sh' not in execution['command']
+    # No sandbox HTTP server answers a probe in the isolated worker.
+    assert not {'livenessProbe', 'startupProbe', 'readinessProbe'} & set(execution)
     assert next(m for m in execution['volumeMounts'] if m['mountPath'] == '/references')['readOnly']
     assert next(v for v in spec['volumes'] if v['name'] == 'work')['emptyDir']['sizeLimit'] == '65536'
     assert {'name': 'AIDASH_OUTPUT_BYTES', 'value': str(limit)} in spec['containers'][1]['env']
@@ -432,3 +434,40 @@ def test_one_shot_document_record_goes_after_acknowledgement(service):
     assert call(path + '/ack', dict(result_digest=receipt['result_digest']))['acknowledged']
     assert call(path + '/ack', dict(result_digest=receipt['result_digest']))['acknowledged']
     assert runner.path(kept['operation_id']).exists()
+
+
+def test_an_abandoned_upload_is_cancelled_and_its_input_dropped(service):
+    runner, call = service
+    body = job()
+    path = JOBS + '/' + body['operation_id']
+    assert call(JOBS, dict(body, chunk=dict(data=encoded(b'bo'), offset=0)))['status'] == 'awaiting_files'
+    assert (runner.root / (body['operation_id'] + '.inputs')).exists()
+    runner.aggregate = ActivityAggregate()
+    runner.recover(resume=False)
+    assert call('/v1/activity')['busy']
+    call(path + '/cancel', dict(reason='gone'), 400)
+    receipt = call(path + '/cancel', {})
+    assert receipt['status'] == 'cancelled' and receipt['termination_confirmed']
+    assert not (runner.root / (body['operation_id'] + '.inputs')).exists()
+    assert not call('/v1/activity')['busy']
+    # The rest of the upload gets the cancelled outcome and can no longer start it.
+    assert call(JOBS, dict(body, chunk=dict(data=encoded(b'ok'), offset=2)))['status'] == 'cancelled'
+    assert not (runner.root / (body['operation_id'] + '.inputs')).exists()
+    runner.start.assert_not_called()
+    assert call(path + '/ack', dict(result_digest=receipt['result_digest']))['acknowledged']
+    call(JOBS + '/' + identifier() + '/cancel', {}, 404)
+
+
+def test_a_retried_acknowledgement_of_recovered_output_succeeds(service):
+    runner, call = service
+    op = identifier()
+    record = dict(operation_id=op, profile='document', digest='d', status='uncertain', executed=True,
+                  termination_confirmed=True, writer_frozen=False, output_harvested=True,
+                  stdout=encoded(b'partial'), truncated=True, files=[], displays=[], error=None)
+    record['result_digest'] = result_digest(record)
+    save(runner.path(op), record)
+    ack = dict(result_digest=record['result_digest'])
+    assert call(JOBS + '/' + op + '/ack', ack)['acknowledged']
+    # The first reply was lost: the retry is confirmed, not refused.
+    assert call(JOBS + '/' + op + '/ack', ack)['acknowledged']
+    call(JOBS + '/' + op + '/ack', dict(result_digest='0' * 64), 409)
