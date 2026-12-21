@@ -395,6 +395,7 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 		};
 		let ask = |thread: &str| {
 			Change::Routed(Route::Asked {
+				request_id: None,
 				from: "lead".into(),
 				thread: thread.into(),
 				to: "worker".into(),

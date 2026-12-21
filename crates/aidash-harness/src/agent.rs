@@ -743,11 +743,11 @@ impl<'a> Executor<'a> {
 			let contract = tool(call)?.contract();
 			if contract
 				.behavior
-				.model_media_result(&call.arguments, &output)
-				|| !matches!(
-					FrameworkResult::decode(&contract, &output, &call.arguments)?,
-					FrameworkResult::Ordinary
-				) {
+				.model_media_selection(&call.arguments, &output)?
+				.is_some() || !matches!(
+				FrameworkResult::decode(&contract, &output, &call.arguments)?,
+				FrameworkResult::Ordinary
+			) {
 				return Err(Error::Conflict(
 					"batched call produced a continuation or model media".into(),
 				));
@@ -4455,7 +4455,7 @@ connection: None,
 				// invocation result, event and context are written (#1373).
 				aidash_domain::provider::strip_nul(&mut output);
 				let mut anchor = None;
-				let mut selection = contract.behavior.model_media_selection(&call.arguments, &output);
+				let mut selection = contract.behavior.model_media_selection(&call.arguments, &output)?;
 				if matches!(selection, Some(aidash_domain::media::ModelMedia::ScratchImage(_))) {
 					let entry = self.environment.catalog()
 						.get_for_run(&*run, &agent.model.id, &agent.model.version).await?;

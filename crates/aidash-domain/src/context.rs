@@ -170,7 +170,10 @@ pub struct Context {
 	/// Source `(path, page)` pairs whose first reading must remain isolated
 	/// until the work queue releases this Participant (ADR 0211).
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	pub independent_pages: Vec<(String, u32)>,
+	pub independent_pages: Vec<(crate::media::MediaSourceRef, u32)>,
+	/// Unqualified pre-upgrade assignments remain isolated until the host resolves them.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub unresolved_independent_pages: Vec<(String, u32)>,
 	pub history: Vec<HistoryEntry>,
 	#[serde(default)]
 	pub journal: JournalCursor,
@@ -278,7 +281,9 @@ struct StoredContext {
 	#[serde(default)]
 	accepted_page_images: Vec<crate::media::PageImageSelection>,
 	#[serde(default)]
-	independent_pages: Vec<(String, u32)>,
+	independent_pages: Vec<(crate::topology::EvidenceSource, u32)>,
+	#[serde(default)]
+	unresolved_independent_pages: Vec<(String, u32)>,
 	history: Vec<StoredHistory>,
 	#[serde(default)]
 	journal: Option<JournalCursor>,
@@ -402,6 +407,22 @@ impl<'de> Deserialize<'de> for Context {
 				));
 			}
 		};
+		let mut independent_pages = Vec::new();
+		let mut unresolved_independent_pages = stored.unresolved_independent_pages;
+		for (source, page) in stored.independent_pages {
+			use crate::topology::EvidenceSource;
+			match source {
+				EvidenceSource::Bound(target) => independent_pages.push((target, page)),
+				EvidenceSource::LegacyUnqualified(path) => {
+					if let Some(drive) = crate::media::MediaSourceRef::legacy_drive(&path) {
+						independent_pages.push((drive, page));
+					} else {
+						unresolved_independent_pages.push((path, page));
+					}
+				}
+				EvidenceSource::Input => return Err(D::Error::custom("unbound independent page")),
+			}
+		}
 		Ok(Self {
 			source_observation: stored.source_observation,
 			source_contributions: stored.source_contributions,
@@ -419,7 +440,8 @@ impl<'de> Deserialize<'de> for Context {
 			media_inferred_seq: stored.media_inferred_seq,
 			media_replay: stored.media_replay,
 			accepted_page_images: stored.accepted_page_images,
-			independent_pages: stored.independent_pages,
+			independent_pages,
+			unresolved_independent_pages,
 			history,
 			journal,
 			offload_reads: stored.offload_reads,
@@ -539,7 +561,7 @@ impl Context {
 
 	/// Whether this Run is currently confined to isolated first reading (ADR 0211).
 	pub fn is_independent_reading(&self) -> bool {
-		!self.independent_pages.is_empty()
+		!self.independent_pages.is_empty() || !self.unresolved_independent_pages.is_empty()
 	}
 
 	/// Whether `name` refers to `file_read` or `work_return` (never a provider tool)
@@ -1486,16 +1508,30 @@ mod independent_reading_tests {
 		let serialized = serde_json::to_value(&default).unwrap();
 		assert!(serialized.get("independent_pages").is_none());
 
-		let active = Context {
-			independent_pages: vec![("docs/scan.pdf".into(), 2)],
-			..Default::default()
-		};
-		assert!(active.is_independent_reading());
-		let stored = serde_json::to_value(&active).unwrap();
-		assert_eq!(stored["independent_pages"], json!([["docs/scan.pdf", 2]]));
-
+		let mut stored = serialized;
+		stored["independent_pages"] = json!([
+			["docs/scan.pdf", 2],
+			["Drive able-oak-abcd1234:/docs/book.pdf", 3]
+		]);
 		let decoded: Context = serde_json::from_value(stored).unwrap();
-		assert_eq!(decoded.independent_pages, vec![("docs/scan.pdf".into(), 2)]);
+		assert!(decoded.is_independent_reading());
+		assert_eq!(
+			decoded.unresolved_independent_pages,
+			vec![("docs/scan.pdf".into(), 2)]
+		);
+		assert_eq!(
+			decoded.independent_pages,
+			vec![(
+				crate::media::MediaSourceRef::drive("able-oak-abcd1234", "docs/book.pdf").unwrap(),
+				3
+			)]
+		);
+		let again: Context = serde_json::from_value(json!(decoded)).unwrap();
+		assert_eq!(again.independent_pages, decoded.independent_pages);
+		assert_eq!(
+			again.unresolved_independent_pages,
+			decoded.unresolved_independent_pages
+		);
 	}
 
 	#[test]
@@ -1520,7 +1556,10 @@ mod independent_reading_tests {
 			version: "1.0.0".into(),
 		};
 		let mut context = Context {
-			independent_pages: vec![("docs/scan.pdf".into(), 1)],
+			independent_pages: vec![(
+				crate::media::MediaSourceRef::drive("able-oak-abcd1234", "docs/scan.pdf").unwrap(),
+				1,
+			)],
 			legacy_summary: "prior reader summary".into(),
 			run_message_summary: "other participant said hi".into(),
 			run_message_summary_seq: 3,

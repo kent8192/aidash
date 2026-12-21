@@ -489,13 +489,15 @@ fn page_input(page: u32) -> (ModelMedia, ContentPart) {
 	};
 	let selection = ModelMedia::PageImage(PageImageSelection {
 		visual: None,
-		thread_attachment: None,
+
 		page_image: sha256.clone(),
 		page,
-		source_path: "input/book.pdf".into(),
+		origin: aidash_domain::media::PageImageOrigin::Drive {
+			node: "able-oak-abcd1234".into(),
+			path: "input/book.pdf".into(),
+			entry_id: Uuid::from_u128(7),
+		},
 		source_digest: "a".repeat(64),
-		drive_entry: Some(Uuid::from_u128(7)),
-		reference_document: None,
 	});
 	(selection, part)
 }
@@ -509,7 +511,11 @@ fn resolve_page(selections: &[ModelMedia]) -> Result<Vec<ContentPart>> {
 		return Err(Error::Forbidden);
 	}
 	Ok(vec![
-		ContentPart::Text(format!("Page {} of {}", page.page, page.source_path)),
+		ContentPart::Text(format!(
+			"Page {} of {}",
+			page.page,
+			page.origin.source_ref()
+		)),
 		part,
 	])
 }
@@ -701,7 +707,9 @@ async fn cache_image_pilot_compacts_pages_keeps_notes_and_rechecks_the_original_
 		let omission = after_read(&compacted, id);
 		assert_eq!(omission.len(), 1);
 		let label = omission[0]["text"].as_str().unwrap();
-		assert!(label.contains(&format!("Page {page} of input/book.pdf")));
+		assert!(label.contains(&format!(
+			"Page {page} of Drive able-oak-abcd1234:input/book.pdf"
+		)));
 		assert!(label.contains("read the page again"));
 	}
 	assert!(compacted.to_string().contains("Note for page 2"));

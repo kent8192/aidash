@@ -3211,6 +3211,20 @@ async fn an_ask_reply_from_a_non_writer_is_relayed_by_the_host(
 	)
 	.await;
 	assert_eq!(status, 200, "{history}");
+	let ask = history["messages"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter_map(|m| m["message"]["content"].as_str())
+		.find(|body| body.ends_with("Check the amount."))
+		.unwrap();
+	let (header, body) = ask.split_once('\n').unwrap();
+	assert!(header.starts_with("[request_id: req-") && header.ends_with(']'));
+	assert_eq!(body, "Check the amount.");
+	assert!(scenario.requests.lock().unwrap().iter().any(|request| {
+		let messages = request["messages"].to_string();
+		messages.contains(header) && messages.contains(&format!("Your Participant id is {sender}."))
+	}));
 	let replies: Vec<_> = history["messages"]
 		.as_array()
 		.unwrap()

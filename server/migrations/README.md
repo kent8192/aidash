@@ -1489,6 +1489,10 @@ the existing names on both sides so an upgrade from either branch can apply
 the missing dependencies once. Schedule a write pause for cache retention
 index creation on the usage ledger before restarting workers.
 
+`execution/0310_ask_delivery` adds nullable delivery metadata to Run Inputs.
+Apply it before deploying the readers in ADR 0239. Roll back writers and
+readers before reversing the column addition. Reversal loses delivery proof.
+
 `identity/0185_cache_placement` gives the server and worker the same
 Tenant-scoped placement digest for ADR 0116 cache keys. PostgreSQL function
 privileges and SECURITY DEFINER are outside Reinhardt's typed schema operations.

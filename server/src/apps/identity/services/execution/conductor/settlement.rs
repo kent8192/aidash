@@ -882,6 +882,7 @@ mod tests {
 			&store,
 			&mut *tx,
 			JournalChange::Routed(JournalRoute::Asked {
+				request_id: None,
 				from: "lead".into(),
 				thread: "lead-holder".into(),
 				to: "holder".into(),
@@ -897,6 +898,7 @@ mod tests {
 			&store,
 			&mut *tx,
 			JournalChange::Routed(JournalRoute::Asked {
+				request_id: None,
 				from: "holder".into(),
 				thread: "holder-peer".into(),
 				to: "peer".into(),
@@ -1242,6 +1244,7 @@ mod tests {
 			&store,
 			&mut *tx,
 			JournalChange::Routed(JournalRoute::Asked {
+				request_id: None,
 				from: "lead".into(),
 				thread: "lead-holder".into(),
 				to: "holder".into(),

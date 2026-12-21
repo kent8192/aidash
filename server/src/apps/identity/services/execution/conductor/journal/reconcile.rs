@@ -883,6 +883,7 @@ pub(crate) mod tests {
 				&store,
 				&mut *tx,
 				Change::Routed(aidash_domain::topology::journal::Route::Asked {
+					request_id: None,
 					from: "lead".into(),
 					thread: "lead-peer".into(),
 					to: "peer".into(),
@@ -934,6 +935,7 @@ pub(crate) mod tests {
 				&store,
 				&mut *tx,
 				Change::Routed(aidash_domain::topology::journal::Route::Asked {
+					request_id: None,
 					from: "worker".into(),
 					thread: "worker-peer".into(),
 					to: "peer".into(),
