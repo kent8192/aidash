@@ -252,7 +252,8 @@ impl Store {
 		worker: Uuid,
 		result: Result<TaskStatus>,
 	) -> Result<()> {
-		let (state, error, kind) = match result {
+		use aidash_domain::run_state::{CurrentWait, TransientError, WaitKind};
+		let (state, error, kind, causes) = match result {
 			Ok(status) => {
 				let (state, kind) = match status {
 					TaskStatus::Completed => {
@@ -276,7 +277,14 @@ impl Store {
 				} else {
 					None
 				};
-				(state, error, kind)
+				// Home may have completed the Task before failure delivery.
+				// Retain retries and unsafe call warnings in either case.
+				let causes = if status == TaskStatus::Completed {
+					Expr::cust("causes - 'current_wait' - 'terminal_cause'")
+				} else {
+					Expr::cust("causes - 'current_wait'")
+				};
+				(state, error, kind, causes)
 			}
 			Err(error) => {
 				let text: String = error.to_string().chars().take(512).collect();
@@ -286,8 +294,17 @@ impl Store {
 						wake_at: Utc::now() + chrono::Duration::seconds(5),
 						last_delivery_error: Some(text.clone()),
 					})),
-					Some(text),
+					Some(text.clone()),
 					"execution.failure_pending",
+					// Patch only the delivery diagnostics. The saved outcome and
+					// any unsafe invocation warnings belong to the Run.
+					Expr::cust_with_values(
+						"causes || ?::jsonb",
+						[Expr::value(json!({
+							"current_wait": CurrentWait { kind: WaitKind::Delivery, detail: text },
+							"last_transient_error": TransientError::Delivery,
+						}))],
+					),
 				)
 			}
 		};
@@ -296,24 +313,23 @@ impl Store {
 		let query = Query::update()
 			.table(a("task_executions"))
 			.value(a("phase"), state.phase().as_str())
-			.value_expr(a("pending"), Expr::value(crate::domain::run_state::encode(&state, &RecoveryState::default())?))
+			.value_expr(
+				a("pending"),
+				Expr::value(crate::domain::run_state::encode(
+					&state,
+					&RecoveryState::default(),
+				)?),
+			)
 			.value_expr(a("revision"), Expr::col(a("revision")).add(Expr::value(1)))
 			.value_expr(a("updated_at"), Expr::current_timestamp())
 			.value_expr(a("lease_owner"), Expr::cust("NULL"))
-			// Delivered, the Run no longer waits; why it ended was settled
-			// when the failure was taken up (#1848).
-			.value_expr(
-				a("causes"),
-				Expr::cust(if state.phase().is_terminal() {
-					"causes - 'current_wait'"
-				} else {
-					"causes"
-				}),
-			)
+			.value_expr(a("causes"), causes)
 			.and_where(Expr::col(a("id")).eq(Expr::value(m.id)))
 			.and_where(Expr::col(a("revision")).eq(Expr::value(m.revision)))
 			.and_where(Expr::col(a("lease_owner")).eq(Expr::value(worker)))
-			.and_where(crate::apps::execution::models::RunLease::live("task_executions"))
+			.and_where(crate::apps::execution::models::RunLease::live(
+				"task_executions",
+			))
 			.and_where(Expr::cust(
 				"phase='WAITING' AND set_config('aidash.input_ledger_worker','true',true)='true'",
 			))

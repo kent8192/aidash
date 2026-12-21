@@ -287,3 +287,86 @@ async fn a_new_input_that_discards_a_response_closes_only_unfinished_calls(
 	assert_eq!(world.statuses().await, ["UNRECORDED", "COMPLETED"]);
 	assert_eq!(world.unrecorded().await, unrecorded(true));
 }
+
+#[rstest]
+#[case::retry(false)]
+#[case::already_completed(true)]
+#[tokio::test]
+async fn failure_delivery_reconciles_the_authoritative_outcome(
+	#[case] completed: bool,
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	use aidash_domain::run_state::{TerminalCause, TerminalKind, TransientError, WaitKind};
+	let world = world(database.await, run).await;
+	let mut saved = world.run().await;
+	let cause = TerminalCause::failed(TerminalKind::CouldNot, "unreadable page");
+	saved.causes.end(cause.clone());
+	saved.causes.wait(
+		WaitKind::Delivery,
+		"original failure",
+		Some(TransientError::Provider),
+	);
+	saved.state = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+		target: FailureTarget::Failed,
+		wake_at: Utc::now() - Duration::seconds(1),
+		last_delivery_error: None,
+	}));
+	world
+		.store
+		.save_run(
+			&TEST_FIXTURE,
+			&saved,
+			world.worker,
+			"execution.failure_pending",
+		)
+		.await
+		.unwrap();
+	let worker = Uuid::new_v4();
+	let delivery = world
+		.store
+		.claim_failure_delivery(worker, 30)
+		.await
+		.unwrap()
+		.unwrap();
+	if completed {
+		world
+			.store
+			.finish_failure_delivery(&TEST_FIXTURE, &delivery, worker, Ok(TaskStatus::Completed))
+			.await
+			.unwrap();
+		let ended = world.run().await;
+		assert!(matches!(ended.state, RunState::Completed(_)));
+		assert!(ended.causes.current_wait.is_none());
+		assert!(ended.causes.terminal_cause.is_none());
+		assert_eq!(
+			ended.causes.last_transient_error,
+			Some(TransientError::Provider)
+		);
+		assert_eq!(ended.causes.unrecorded_calls, unrecorded(false));
+		return;
+	}
+	let error = crate::Error::Conflict("delivery target busy".into());
+	let detail = error.to_string();
+	world
+		.store
+		.finish_failure_delivery(&TEST_FIXTURE, &delivery, worker, Err(error))
+		.await
+		.unwrap();
+	let retried = world.run().await;
+	let wait = retried.causes.current_wait.unwrap();
+	assert_eq!(wait.kind, WaitKind::Delivery);
+	assert_eq!(wait.detail, detail);
+	assert_eq!(
+		retried.causes.last_transient_error,
+		Some(TransientError::Delivery)
+	);
+	assert_eq!(retried.causes.terminal_cause, Some(cause));
+	let RunState::Waiting(pending) = retried.state else {
+		panic!("expected a delivery retry")
+	};
+	assert!(
+		matches!(*pending, WaitingState::FailureDelivery { last_delivery_error: Some(ref message), .. } if message == &detail)
+	);
+	assert_eq!(world.statuses().await, ["STARTED", "STARTED"]);
+}

@@ -420,6 +420,27 @@ async fn completion_attachments(
 		.collect()
 }
 
+pub(crate) async fn could_not(
+	tx: &mut dyn TransactionExecutor,
+	task: &mut Task,
+	detail: Option<String>,
+) -> Result<()> {
+	let outcome = aidash_domain::goal::TaskOutcome::CouldNot;
+	native::query(
+		&Query::update()
+			.table("tasks")
+			.value("outcome", outcome.as_str())
+			.value("outcome_reason", detail.clone())
+			.and_where(Expr::col("id").eq(Expr::value(task.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(tx)
+	.await?;
+	task.outcome = Some(outcome);
+	task.outcome_reason = detail;
+	Ok(())
+}
+
 pub(crate) async fn failed(
 	store: &Store,
 	tx: &mut native::Transaction,

@@ -152,7 +152,7 @@ impl Run {
 			.filter(Self::field_control().eq(RunControl::Paused))
 			.all_with_db(db)
 			.await?;
-		for mut row in rows.into_iter().filter(Self::waits_for_identity) {
+		for row in rows.into_iter().filter(Self::waits_for_identity) {
 			// A disabled identity does not come back by itself: a person decides.
 			let mut causes = row.run_causes();
 			causes.wait(
@@ -160,8 +160,15 @@ impl Run {
 				"external identity disabled",
 				None,
 			);
-			row.causes = Json(serde_json::to_value(causes)?);
-			Self::objects().update_with_conn(db, &row).await?;
+			Self::objects()
+				.filter(Self::field_id().eq(row.id))
+				.filter(Self::field_control().eq(RunControl::Paused))
+				.filter(Self::field_causes().eq(row.causes))
+				.update_fields_with_conn(
+					db,
+					[(Self::field_causes(), Json(serde_json::to_value(causes)?))],
+				)
+				.await?;
 		}
 		Ok(())
 	}

@@ -968,16 +968,14 @@ async fn execute(
 					|| !matches!(
 						record.state,
 						aidash_domain::run_state::RunState::Completed(_)
-					) || record.causes.terminal_cause.is_some()
+					) || !super::units::clean_evidence(&record.causes)
 				{
 					return Err(Error::Conflict("Run is not eligible for learning".into()));
 				}
 				let proof = Evidence::Run {
 					id: *run,
 					revision: *revision,
-					digest: aidash_domain::semantic::indexing::content_digest(
-						&serde_json::to_string(&record)?,
-					),
+					digest: super::units::run_proof_digest(&record)?,
 				};
 				let (text, evidence) =
 					super::learning::input(scope.lease, bank, &proof, &policy.bounds).await?;
