@@ -735,3 +735,43 @@ async fn each_participant_receives_only_its_own_share(mut manifest: Manifest) {
 		}
 	}
 }
+
+#[rstest]
+#[tokio::test]
+async fn a_restart_after_the_final_acknowledgement_completes_exactly_once(manifest: Manifest) {
+	use aidash_domain::transactions::coordination::resolver::{
+		Coordinator2pcActivity, Coordinator2pcWaitResolver,
+	};
+	let adapter = Adapter::new(&manifest);
+	let activity = |adapter: &Adapter| {
+		let state = adapter.state.lock().unwrap();
+		state.status.activity(&state.votes).unwrap()
+	};
+	// Reserve, prepare, decide, apply, publish, then the final acknowledgement.
+	let first = adapter.coordinator();
+	for _ in 0..6 {
+		first.advance(manifest.id).await.unwrap();
+	}
+	{
+		let state = adapter.state.lock().unwrap();
+		assert_eq!(state.votes[0].phase, "COMMITTED");
+		assert_eq!((state.status.visible, state.status.complete), (true, false));
+	}
+	assert_eq!(
+		activity(&adapter),
+		Coordinator2pcActivity::Suspended(Coordinator2pcWaitResolver::ReadyToComplete)
+	);
+	drop(first);
+	// A new coordinator over the same durable state picks the step up.
+	let restarted = adapter.coordinator();
+	restarted.advance(manifest.id).await.unwrap();
+	assert!(adapter.state.lock().unwrap().status.complete);
+	assert_eq!(activity(&adapter), Coordinator2pcActivity::Terminal);
+	restarted.advance(manifest.id).await.unwrap();
+	let completions = adapter
+		.log()
+		.iter()
+		.filter(|event| *event == "transition:COMPLETE")
+		.count();
+	assert_eq!(completions, 1);
+}

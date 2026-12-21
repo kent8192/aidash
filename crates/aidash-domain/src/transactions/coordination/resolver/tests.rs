@@ -83,7 +83,10 @@ fn commit_recovers_through_application_and_visibility() {
 	assert_eq!(restart(&status, &vote), Suspended(ReadyToPublishVisibility));
 	status.visible = true;
 	acknowledge(&status, &mut vote, Finish, Committed, false, false);
-	assert_eq!(restart(&status, &vote), Terminal);
+	// The final acknowledgement is durable, but Complete is not yet recorded.
+	assert_eq!(restart(&status, &vote), Suspended(ReadyToComplete));
+	let (step, _) = next_transition(&status, std::slice::from_ref(&vote)).unwrap();
+	assert_eq!(step.phase(), "COMPLETE");
 	status.complete = true;
 	assert_eq!(restart(&status, &vote), Terminal);
 }
@@ -99,6 +102,8 @@ fn durable_abort_recovers_before_and_after_prepare() {
 		}
 		status.decision = Some("ABORT".into());
 		acknowledge(&status, &mut vote, Finish, Aborted, true, false);
+		assert_eq!(restart(&status, &vote), Suspended(ReadyToComplete));
+		status.complete = true;
 		assert_eq!(restart(&status, &vote), Terminal);
 	}
 }

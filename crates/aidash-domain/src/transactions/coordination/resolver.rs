@@ -14,6 +14,9 @@ pub enum Coordinator2pcWaitResolver {
 	},
 	ReadyToDecide,
 	ReadyToPublishVisibility,
+	/// Every participant acknowledged the outcome. The coordinator still has
+	/// to record Complete; until it does, recovery must pick the step up.
+	ReadyToComplete,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,9 +27,13 @@ pub enum Coordinator2pcActivity {
 }
 
 impl Status {
-	/// The final acknowledgement ends the protocol wait even before Complete is recorded.
+	/// Only a recorded Complete ends the protocol. A restart after the final
+	/// acknowledgement still owes that write.
 	pub fn activity(&self, votes: &[Vote]) -> Result<Coordinator2pcActivity> {
 		use Coordinator2pcWaitResolver::*;
+		if self.complete {
+			return Ok(Coordinator2pcActivity::Terminal);
+		}
 		let wait = if let Some((vote, operation)) = next_participant(self, votes)? {
 			AwaitingParticipantAck {
 				node_id: vote.node_id.clone(),
@@ -36,7 +43,7 @@ impl Status {
 			match next_transition(self, votes)?.0 {
 				CoordinatorTransition::Decide(_) => ReadyToDecide,
 				CoordinatorTransition::Publish => ReadyToPublishVisibility,
-				CoordinatorTransition::Complete => return Ok(Coordinator2pcActivity::Terminal),
+				CoordinatorTransition::Complete => ReadyToComplete,
 			}
 		};
 		Ok(Coordinator2pcActivity::Suspended(wait))
