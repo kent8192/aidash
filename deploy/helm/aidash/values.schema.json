@@ -298,6 +298,7 @@
         "guard": {
           "type": "object",
           "properties": {
+            "rust": { "type": "boolean" },
             "enabled": {
               "type": "boolean"
             },
@@ -310,6 +311,7 @@
         "installer": {
           "type": "object",
           "properties": {
+            "rust": { "type": "boolean" },
             "enabled": {
               "type": "boolean"
             },

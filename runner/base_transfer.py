@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -227,3 +228,28 @@ def next_blob(stream):
             return chunk
 
     yield BoundedReader()
+
+
+def guard_command(prefix, legacy, action, environment, pod=None, container='guard'):
+    """Select once per target. Never replay a failed mutation on the other adapter."""
+    binary = os.environ.get('AIDASH_NODE_GUARD_BINARY')
+    if pod is not None:
+        command = next((item.get('command') for item in pod['spec'].get('containers', [])
+                        if item['name'] == container), None)
+        if command == ['/opt/aidash/aidash-node-guard', 'watch']:
+            binary = command[0]
+    if not binary and legacy and os.path.basename(legacy[0]) == 'aidash-node-guard':
+        binary = legacy[0]
+    if not binary:
+        return prefix + legacy, False
+    if not os.path.isabs(binary):
+        raise RuntimeError('absolute node guard binary required')
+    args = prefix + [binary]
+    manifest = json.loads(subprocess.check_output(
+        args + ['--capabilities'], input=b'', env=environment, timeout=15))
+    if (not re.fullmatch(r'1\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)', manifest['protocol_version'])
+            or manifest['guard_generation'] != 1 or manifest['evidence_schema_version'] != 1
+            or action not in manifest['capabilities']
+            or (action != 'node-cache' and action not in manifest['supported_actions'])):
+        raise RuntimeError('incompatible node guard capabilities')
+    return args + (['node-cache'] if action == 'node-cache' else []), True

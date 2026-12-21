@@ -1503,7 +1503,13 @@ class ExecutionPodController:
                     limit = verified_guest_limit(evidence)
                     self._record_guard(pod, container_name, container_id, epoch, host_evidence=evidence,
                                        scratch_space_id=settings.get('scratch_space_id'))
-                    if container_name == 'helpers':
+                    if container_name == 'helpers' and evidence.get('guard_generation') == 1:
+                        receipt = self.backend.guard_execution_pod(
+                            pod, settings, container_name, container_id, epoch,
+                            action='v2_ready', guest_processes=limit)
+                        if receipt.get('ready') is not True:
+                            raise ExecutionPodError('admission_unverified', 'Missing guard receipt')
+                    elif container_name == 'helpers':
                         self.backend.kube(['exec', name, '-c', 'helpers', '--'] +
                                           ([IMAGE_BINARY, 'prepare', 'guard-ready', str(limit)] if rust_pod(pod) else ['python3', '-c',
                                            "from pathlib import Path;import sys;"

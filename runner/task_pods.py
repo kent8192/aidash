@@ -2212,7 +2212,8 @@ def guard_on_node(backend, node):
         local = backend.runner.execution_pods.config
         if local.get('cache_node') != node or not local.get('cache_command'):
             raise RuntimeError('no cache command configured for the scheduled node')
-        return local['cache_command']
+        from base_transfer import guard_command
+        return guard_command([], local['cache_command'], 'node-cache', backend.environment)[0]
     if not isinstance(guard, dict):
         raise RuntimeError('node-local cache requires the node guard')
     matches = backend.kube_json(
@@ -2230,7 +2231,7 @@ def guard_on_node(backend, node):
         ]
     )['items']
     ready = [
-        p['metadata']['name']
+        p
         for p in matches
         if p['spec'].get('nodeName') == node
         and not p['metadata'].get('deletionTimestamp')
@@ -2241,19 +2242,19 @@ def guard_on_node(backend, node):
     ]
     if len(ready) != 1:
         raise RuntimeError('exactly one ready node guard required for the Task cache')
-    return backend.command + [
+    prefix = backend.command + [
         '--namespace',
         guard['namespace'],
         'exec',
         '-i',
-        ready[0],
+        ready[0]['metadata']['name'],
         '-c',
         guard.get('container', 'guard'),
         '--',
-        'python3',
-        '-I',
-        '/opt/aidash/node_cache.py',
     ]
+    from base_transfer import guard_command
+    return guard_command(prefix, ['python3', '-I', '/opt/aidash/node_cache.py'],
+                         'node-cache', backend.environment, ready[0], guard.get('container', 'guard'))[0]
 
 
 def cache_action(backend, guard, action, request, timeout=45):

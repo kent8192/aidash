@@ -42,6 +42,23 @@ class GuardTransportTest(unittest.TestCase):
         self.assertEqual(json.loads(run.call_args.kwargs['input'])['pod_uid'], 'uid')
         self.runner.pod.assert_not_called()
 
+    def test_mixed_rollout_negotiates_with_the_selected_guard(self):
+        binary = '/opt/aidash/aidash-node-guard'
+        pod = self.runner.kube_json.return_value['items'][0]
+        pod['spec']['containers'] = [dict(name='guard', command=[binary, 'watch'])]
+        manifest = dict(protocol_version='1.0.0', guard_generation=1, evidence_schema_version=1,
+                        capabilities=['status'], supported_actions=['status'])
+        with patch('base_transfer.subprocess.check_output', return_value=json.dumps(manifest)) as probe, \
+                patch('control.subprocess.run', return_value=subprocess.CompletedProcess(
+                    [], 0, b'{"status":"running"}')) as run:
+            self.assertEqual(self.runner.guard(self.record, 'status')['status'], 'running')
+            self.assertEqual(probe.call_args.args[0], run.call_args.args[0] + ['--capabilities'])
+            self.assertEqual(run.call_args.args[0][-4:], ['-c', 'guard', '--', binary])
+            probe.return_value = json.dumps(dict(manifest, evidence_schema_version=2))
+            with self.assertRaisesRegex(RuntimeError, 'incompatible'):
+                self.runner.guard(self.record, 'status')
+            run.assert_called_once()
+
     def test_old_journal_is_bound_from_live_uid_before_guard_dispatch(self):
         for missing in ('image', 'cluster_node'):
             record = dict(self.record)

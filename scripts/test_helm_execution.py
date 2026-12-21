@@ -1022,6 +1022,16 @@ class ChartsTest(unittest.TestCase):
                      'installer': {'enabled': True, 'image': 'trusted-installer' + DIGEST}}
         objects = render(self.aidash, dict(self.base, execution=execution,
                                            environment={'nodeSelector': {'pool': 'execution'}}))
+        native = render(self.aidash, dict(self.base, execution=dict(
+            execution, guard=dict(execution['guard'], rust=True),
+            installer=dict(execution['installer'], rust=True)),
+            environment={'nodeSelector': {'pool': 'execution'}}))
+        binary = '/opt/aidash/aidash-node-guard'
+        for role, args in [('-guard', ['watch']), ('-installer', ['gvisor-installer', 'install'])]:
+            container = select(native, 'DaemonSet', role)['spec']['template']['spec']['containers'][0]
+            self.assertEqual(container['command'], [binary, *args])
+            if role == '-guard':
+                self.assertEqual(container['readinessProbe']['exec']['command'], [binary, 'ready'])
         runtime = select(objects, 'RuntimeClass', '-runsc')
         self.assertEqual(runtime['handler'], 'runsc')
         self.assertEqual(runtime['scheduling']['nodeSelector'], {'aidash.run/gvisor': GVISOR['version']})

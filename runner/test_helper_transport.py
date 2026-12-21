@@ -103,10 +103,15 @@ for name in sys.argv[1:]:
     def test_image_sources_are_explicit_runner_files_from_repo_root(self):
         for name in ('Dockerfile', 'control.Dockerfile'):
             for line in (ROOT / name).read_text().replace('\\\n', ' ').splitlines():
-                if line.startswith('COPY ') and not line.startswith('COPY --from='):
+                if line.startswith('COPY --from='):
+                    self.assertIn(line, (
+                        'COPY --from=helper-builder /aidash-pod-helper /opt/aidash/aidash-pod-helper',
+                        'COPY --from=guard-build /build/runner/target/release/aidash-node-guard /opt/aidash/aidash-node-guard',
+                        'COPY --from=tools /build/runner/target/release/aidash-sandbox-tools /opt/aidash/aidash-sandbox-tools',
+                    ))
+                elif line.startswith('COPY '):
                     for source in line.split()[1:-1]:
-                        if name == 'control.Dockerfile' and source in (
-                                'Cargo.toml', 'crates/aidash-runner-protocol/', 'runner/crates/'):
+                        if source in ('Cargo.toml', 'crates/aidash-runner-protocol/', 'runner/crates/', 'runner/'):
                             self.assertTrue((ROOT.parent / source).resolve().exists(), source)
                             continue
                         matches = image_copy_sources(ROOT.parent, source)
@@ -146,6 +151,7 @@ for name in sys.argv[1:]:
 
         self.assertRegex(bases['control'], r'^python:.*@sha256:[0-9a-f]{64}$')
         self.assertRegex(bases['helper-builder'], r'^rust:.*@sha256:[0-9a-f]{64}$')
+        self.assertRegex(bases['guard-build'], r'^rust:.*@sha256:[0-9a-f]{64}$')
         self.assertEqual(bases['pod-base'], 'scratch')
         self.assertEqual(stages['pod-base'], {'--from=helper-builder', '/aidash-pod-helper'})
         required = {module + '.py' for module in MODULES}

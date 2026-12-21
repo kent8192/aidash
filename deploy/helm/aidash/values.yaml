@@ -265,10 +265,12 @@ execution:
     sentryBinaries:
       [/usr/local/bin/runsc, /usr/local/bin/gvisor-bin/gvisor_sentry]
   installer:
+    rust: false
     enabled: false
     # Build from the trusted ref, never the deployed PR source.
     image: aidash-runner:0.1.0
   guard:
+    rust: false
     enabled: false
     # Build from the trusted ref, never the deployed PR source.
     image: aidash-runner:0.1.0
