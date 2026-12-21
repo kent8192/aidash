@@ -604,6 +604,109 @@ async fn document_cancel_fences_in_flight_publication_and_survives_restart() {
 }
 
 #[tokio::test]
+async fn document_unconfirmed_retirement_stays_pending_until_retire_succeeds() {
+	use base64::{Engine, engine::general_purpose::STANDARD};
+	use sha2::{Digest, Sha256};
+
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let gate = Arc::new(tokio::sync::Notify::new());
+	*cluster.block_doc_exec.lock().unwrap() = Some(gate.clone());
+	let server = Server::start_with(
+		&cluster,
+		root.path(),
+		json!({"working_bytes": 16_u64 << 20, "output_bytes": 4_u64 << 20}),
+	)
+	.await;
+	let doc_op = Uuid::new_v4();
+	let data = b"pending-retirement-doc";
+	let digest = hex::encode(Sha256::digest(data));
+	let submission = json!({
+		"profile": "document",
+		"operation_id": doc_op,
+		"usage_tenant": "tenant-a",
+		"seconds": 60,
+		"output_bytes": 1 << 20,
+		"disk_bytes": 8 << 20,
+		"operation": {"kind": "extract", "mode": "count"},
+		"input": {"path": "original", "size": data.len(), "digest": digest},
+		"chunk": {"offset": 0, "data": STANDARD.encode(data)},
+	});
+	let addr = server.0;
+	let submit_task = tokio::spawn(async move {
+		let mut conn = TcpStream::connect(addr).await.unwrap();
+		let body = submission.to_string();
+		let req = format!(
+			"POST /v2/document-jobs HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+			body.len()
+		);
+		conn.write_all(req.as_bytes()).await.unwrap();
+		let mut raw = String::new();
+		let _ = conn.read_to_string(&mut raw).await;
+		raw
+	});
+	timeout(Duration::from_secs(5), async {
+		loop {
+			if aidash_runner::kube_transport::KubeTransport::get(
+				&cluster,
+				&format!("operation-{doc_op}"),
+			)
+			.await
+			.unwrap()
+			.is_some()
+			{
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.unwrap();
+	cluster.fail_isolated_retire.store(true, Ordering::SeqCst);
+	let (cancel_status, _) = server
+		.exchange(
+			&format!("/v2/document-jobs/{doc_op}/cancel"),
+			Some(&json!({})),
+		)
+		.await;
+	assert_eq!(cancel_status, 503);
+	gate.notify_waiters();
+	let _ = timeout(Duration::from_secs(5), submit_task).await.unwrap();
+	let pending = server
+		.call(&format!("/v2/document-jobs/{doc_op}"), None)
+		.await;
+	assert_eq!(pending["termination_confirmed"], false);
+	assert!(pending.get("result_digest").is_none());
+	assert!(
+		root.path()
+			.join(format!("isolated/{doc_op}.input"))
+			.exists()
+	);
+	let (ack_status, _) = server
+		.exchange(
+			&format!("/v2/document-jobs/{doc_op}/ack"),
+			Some(&json!({"result_digest": "a".repeat(64)})),
+		)
+		.await;
+	assert_eq!(ack_status, 409);
+	cluster.fail_isolated_retire.store(false, Ordering::SeqCst);
+	let terminal = server
+		.call(
+			&format!("/v2/document-jobs/{doc_op}/cancel"),
+			Some(&json!({})),
+		)
+		.await;
+	assert_eq!(terminal["status"], "cancelled");
+	assert_eq!(terminal["termination_confirmed"], true);
+	assert!(
+		!root
+			.path()
+			.join(format!("isolated/{doc_op}.input"))
+			.exists()
+	);
+}
+
+#[tokio::test]
 async fn image_source_resolution_auto_and_node_cache() {
 	let ensure_case = requests()[0].clone();
 	// 1. Explicit nodeCache without resolved_image_source: sends source:"nodeCache" to pin and runs image.

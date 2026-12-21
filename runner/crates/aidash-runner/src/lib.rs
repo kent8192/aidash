@@ -105,7 +105,11 @@ fn routes(p: Plane) -> Router {
 		.route("/v3/health", health())
 		.route("/v2/{*path}", any(dispatch))
 		.route("/v3/{*path}", any(dispatch))
-		.layer(DefaultBodyLimit::max(2 << 20));
+		.layer(DefaultBodyLimit::max(2 << 20))
+		.route(
+			"/v3/external-agent-jobs",
+			any(dispatch).layer(DefaultBodyLimit::max((2 << 20) + 1024)),
+		);
 	for path in [
 		"/v2/document-jobs",
 		"/v2/journal-eval/sessions/{id}/query",

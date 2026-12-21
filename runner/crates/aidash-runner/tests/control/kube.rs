@@ -28,6 +28,7 @@ pub struct Cluster {
 	pub fail_probe: Arc<AtomicBool>,
 	pub fail_image_probe: Arc<AtomicBool>,
 	pub fail_stop_for: Arc<Mutex<Option<String>>>,
+	pub fail_isolated_retire: Arc<AtomicBool>,
 	pub block_doc_exec: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
 	pub interactive_permission: Arc<AtomicBool>,
 	pub received_permission_answers: Arc<Mutex<Vec<String>>>,
@@ -108,6 +109,9 @@ impl KubeTransport for Cluster {
 			.collect())
 	}
 	async fn delete(&self, name: &str, uid: &str, _: Duration) -> Result<()> {
+		if name.starts_with("operation-") && self.fail_isolated_retire.load(Ordering::SeqCst) {
+			anyhow::bail!("simulated retirement failure");
+		}
 		let mut pods = self.pods.lock().unwrap();
 		if let Some(p) = pods.get(name) {
 			anyhow::ensure!(p.metadata.uid.as_deref() == Some(uid));
