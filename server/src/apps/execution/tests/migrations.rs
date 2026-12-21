@@ -334,6 +334,8 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0300_merge_topology_and_external_agent_tenant"),
 	("execution", "0301_layer_capture_relation"),
 	("execution", "0302_egress_credential_relations"),
+	("execution", "0303_provider_usage"),
+	("execution", "0304_provider_usage_state"),
 	("execution", "0303_context_journals"),
 	("execution", "0303_task_pod_base_update"),
 	("execution", "0304_context_journals_state"),
@@ -363,6 +365,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0319_merge_interventions_and_runner"),
 	("execution", "0320_merge_ask_delivery"),
 	("execution", "0321_merge_context_journals"),
+	("execution", "0322_merge_provider_usage"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -616,6 +619,8 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0300_merge_topology_and_external_agent_tenant"),
 	("execution", "0301_layer_capture_relation"),
 	("execution", "0302_egress_credential_relations"),
+	("execution", "0303_provider_usage"),
+	("execution", "0304_provider_usage_state"),
 	("execution", "0303_context_journals"),
 	("execution", "0303_task_pod_base_update"),
 	("execution", "0304_context_journals_state"),
@@ -645,6 +650,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0319_merge_interventions_and_runner"),
 	("execution", "0320_merge_ask_delivery"),
 	("execution", "0321_merge_context_journals"),
+	("execution", "0322_merge_provider_usage"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -923,6 +929,8 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0300_merge_topology_and_external_agent_tenant"),
 	("execution", "0301_layer_capture_relation"),
 	("execution", "0302_egress_credential_relations"),
+	("execution", "0303_provider_usage"),
+	("execution", "0304_provider_usage_state"),
 	("execution", "0303_context_journals"),
 	("execution", "0303_task_pod_base_update"),
 	("execution", "0304_context_journals_state"),
@@ -952,6 +960,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0319_merge_interventions_and_runner"),
 	("execution", "0320_merge_ask_delivery"),
 	("execution", "0321_merge_context_journals"),
+	("execution", "0322_merge_provider_usage"),
 ];
 
 /// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each
@@ -1157,9 +1166,12 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0130_collection_tools"]);
+	assert_eq!(
+		head("registry"),
+		["0131_merge_registry_tools_and_keyless_output"]
+	);
 	assert_eq!(head("identity"), ["0185_cache_placement"]);
-	assert_eq!(head("execution"), ["0321_merge_context_journals"]);
+	assert_eq!(head("execution"), ["0322_merge_provider_usage"]);
 	assert_eq!(head("knowledge"), ["0082_merge_drive_and_tenant_dreaming"]);
 	assert_eq!(head("workspaces"), ["0153_merge_heartbeats_and_app_data"]);
 	assert_eq!(
@@ -1177,7 +1189,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		190
+		191
 	);
 	let tables = migrations
 		.iter()
@@ -2492,14 +2504,14 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0322_policy_probe")
+		.get_migration("execution", "0323_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
 		vec![(
 			"execution".to_owned(),
-			"0321_merge_context_journals".to_owned()
+			"0322_merge_provider_usage".to_owned()
 		)]
 	);
 	assert!(generated.operations.is_empty());
@@ -2732,6 +2744,8 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0303_provider_usage"),
+			("execution", "0304_provider_usage_state"),
 			("execution", "0303_context_journals"),
 			("execution", "0303_task_pod_base_update"),
 			("execution", "0304_context_journals_state"),
@@ -2761,6 +2775,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0319_merge_interventions_and_runner"),
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
+			("execution", "0322_merge_provider_usage"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -3359,7 +3374,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		190
+		191
 	);
 }
 
@@ -5049,6 +5064,8 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0303_provider_usage"),
+			("execution", "0304_provider_usage_state"),
 			("execution", "0303_context_journals"),
 			("execution", "0303_task_pod_base_update"),
 			("execution", "0304_context_journals_state"),
@@ -5078,6 +5095,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0319_merge_interventions_and_runner"),
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
+			("execution", "0322_merge_provider_usage"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8452,6 +8470,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0303_provider_usage"),
+			("execution", "0304_provider_usage_state"),
 			("execution", "0303_context_journals"),
 			("execution", "0303_task_pod_base_update"),
 			("execution", "0304_context_journals_state"),
@@ -8481,6 +8501,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0319_merge_interventions_and_runner"),
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
+			("execution", "0322_merge_provider_usage"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8733,6 +8754,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0303_provider_usage"),
+			("execution", "0304_provider_usage_state"),
 			("execution", "0303_context_journals"),
 			("execution", "0303_task_pod_base_update"),
 			("execution", "0304_context_journals_state"),
@@ -8762,6 +8785,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0319_merge_interventions_and_runner"),
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
+			("execution", "0322_merge_provider_usage"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -9022,6 +9046,8 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0303_provider_usage"),
+			("execution", "0304_provider_usage_state"),
 			("execution", "0303_context_journals"),
 			("execution", "0303_task_pod_base_update"),
 			("execution", "0304_context_journals_state"),
@@ -9051,6 +9077,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0319_merge_interventions_and_runner"),
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
+			("execution", "0322_merge_provider_usage"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -9781,6 +9808,8 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0303_provider_usage"),
+			("execution", "0304_provider_usage_state"),
 			("execution", "0303_context_journals"),
 			("execution", "0303_task_pod_base_update"),
 			("execution", "0304_context_journals_state"),
@@ -9810,6 +9839,7 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0319_merge_interventions_and_runner"),
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
+			("execution", "0322_merge_provider_usage"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -9970,6 +10000,8 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0303_provider_usage"),
+			("execution", "0304_provider_usage_state"),
 			("execution", "0303_context_journals"),
 			("execution", "0303_task_pod_base_update"),
 			("execution", "0304_context_journals_state"),
@@ -9999,6 +10031,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0319_merge_interventions_and_runner"),
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
+			("execution", "0322_merge_provider_usage"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -10136,6 +10169,8 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0303_provider_usage"),
+			("execution", "0304_provider_usage_state"),
 			("execution", "0303_context_journals"),
 			("execution", "0303_task_pod_base_update"),
 			("execution", "0304_context_journals_state"),
@@ -10165,6 +10200,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0319_merge_interventions_and_runner"),
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
+			("execution", "0322_merge_provider_usage"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -10302,6 +10338,8 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0303_provider_usage"),
+			("execution", "0304_provider_usage_state"),
 			("execution", "0303_context_journals"),
 			("execution", "0303_task_pod_base_update"),
 			("execution", "0304_context_journals_state"),
@@ -10331,6 +10369,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0319_merge_interventions_and_runner"),
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
+			("execution", "0322_merge_provider_usage"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -10580,6 +10619,8 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0303_provider_usage"),
+			("execution", "0304_provider_usage_state"),
 			("execution", "0303_context_journals"),
 			("execution", "0303_task_pod_base_update"),
 			("execution", "0304_context_journals_state"),
@@ -10609,6 +10650,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0319_merge_interventions_and_runner"),
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
+			("execution", "0322_merge_provider_usage"),
 		])
 		.await;
 
@@ -10773,6 +10815,8 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0303_provider_usage"),
+			("execution", "0304_provider_usage_state"),
 			("execution", "0303_context_journals"),
 			("execution", "0303_task_pod_base_update"),
 			("execution", "0304_context_journals_state"),
@@ -10802,6 +10846,7 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0319_merge_interventions_and_runner"),
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
+			("execution", "0322_merge_provider_usage"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -11504,6 +11549,8 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0303_provider_usage"),
+			("execution", "0304_provider_usage_state"),
 			("execution", "0303_context_journals"),
 			("execution", "0303_task_pod_base_update"),
 			("execution", "0304_context_journals_state"),
@@ -11533,6 +11580,7 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0319_merge_interventions_and_runner"),
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
+			("execution", "0322_merge_provider_usage"),
 		])
 		.await;
 	let tenant = "call-owner";
@@ -11568,7 +11616,9 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 	fixture.migrate().await;
 	let updated = sqlx::query(
 		"UPDATE inference_usage SET outcome = 'unknown', completed_at = now()
-		 WHERE attempt_id = $1 AND stint_id IS NULL AND model_call_id IS NULL",
+		 WHERE attempt_id = $1 AND stint_id IS NULL AND model_call_id IS NULL
+         AND estimated_tokens = 9 AND estimator = 'bytes' AND estimator_version = 1
+         AND estimate_confidence = 'conservative' AND calibration_sample IS FALSE",
 	)
 	.bind(historical)
 	.execute(&pool)
@@ -11593,8 +11643,8 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 		sqlx::query(
 			"INSERT INTO inference_usage
 			 (attempt_id, tenant, lease_token, response_epoch, model_id, model_version, projection_version, harness_contract,
-			  estimator, estimator_version, estimated_tokens, estimate_confidence, purpose, outcome, stint_id, model_call_id)
-			 VALUES ($1, $2, $1, 0, 'fixture', '1', 3, 1, 'bytes', 1, 9, 'conservative', 'main', 'dispatched', $3, $4)",
+			  purpose, outcome, stint_id, model_call_id)
+			 VALUES ($1, $2, $1, 0, 'fixture', '1', 3, 1, 'main', 'dispatched', $3, $4)",
 		)
 		.bind(Uuid::new_v4())
 		.bind(tenant)
@@ -11659,6 +11709,209 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 		!pending,
 		"upgraded reports start with no late settlement pending"
 	);
+}
+
+/// ADR 0245 (#1933): `0303_provider_usage` keeps every historical Request
+/// Estimate and lets new Usage Records omit one. Reversal refuses while such a
+/// record exists instead of synthesizing estimates or deleting billing rows,
+/// and the refusal changes no schema. Without one, reversal restores the
+/// calibration sample table with its original index and check, keeps the
+/// historical record, and the migrations reapply.
+#[rstest]
+#[tokio::test]
+async fn provider_usage_rollback_keeps_usage_and_refuses_records_without_estimates(
+	#[future] fresh_database: MigrationFixture,
+) {
+	// Arrange: a Run with a Usage Record written before 0303.
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_excluding(&[
+			("execution", "0303_provider_usage"),
+			("execution", "0304_provider_usage_state"),
+		])
+		.await;
+	let tenant = "usage-owner";
+	fixture.tenant_root(tenant).await;
+	let scratch = fixture.scratch_space(tenant).await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let node = aidash_domain::nodes::NodeName::derived(tenant).to_string();
+	let (thread, run, historical, current) = (
+		Uuid::new_v4(),
+		Uuid::new_v4(),
+		Uuid::new_v4(),
+		Uuid::new_v4(),
+	);
+	sqlx::query(
+		"INSERT INTO threads (id, tenant, node, title, revision, scratch_space_id, created_by)
+		 VALUES ($1, $2, $3, 'Pre-upgrade', 0, $4, 'alice')",
+	)
+	.bind(thread)
+	.bind(tenant)
+	.bind(&node)
+	.bind(scratch)
+	.execute(&pool)
+	.await
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO task_executions (id, tenant, task_id, thread_id, node, home_node, agent_id, agent_version, phase, control, pending)
+		 VALUES ($1, $2, $3, $4, $5, $6, 'agent', '1', 'WAITING', 'ACTIVE', $7)",
+	)
+	.bind(run)
+	.bind(tenant)
+	.bind(Uuid::new_v4())
+	.bind(thread)
+	.bind(&node)
+	.bind(format!("aidash://migration/{node}"))
+	.bind(json!({"data":{"reason":"task_wait"},"state_version":1}))
+	.execute(&pool)
+	.await
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO inference_usage
+		 (attempt_id, tenant, run_id, lease_token, response_epoch, model_id, model_version,
+		  projection_version, harness_contract, estimator, estimator_version, estimated_tokens, estimate_confidence, purpose, outcome)
+		 VALUES ($1, $2, $3, $1, 0, 'fixture', '1', 3, 1, 'bytes', 1, 9, 'conservative', 'main', 'dispatched')",
+	)
+	.bind(historical)
+	.bind(tenant)
+	.bind(run)
+	.execute(&pool)
+	.await
+	.unwrap();
+	fixture.migrate().await;
+	// The current writer records usage without a local estimate.
+	sqlx::query(
+		"INSERT INTO inference_usage
+		 (attempt_id, tenant, run_id, lease_token, response_epoch, model_id, model_version,
+		  projection_version, harness_contract, purpose, outcome)
+		 VALUES ($1, $2, $3, $1, 0, 'fixture', '1', 3, 1, 'main', 'dispatched')",
+	)
+	.bind(current)
+	.bind(tenant)
+	.bind(run)
+	.execute(&pool)
+	.await
+	.unwrap();
+	let historical_estimate = || {
+		sqlx::query_scalar::<_, i64>(
+			"SELECT count(*) FROM inference_usage
+			 WHERE attempt_id = $1 AND estimated_tokens = 9 AND estimator = 'bytes'
+			 AND estimator_version = 1 AND estimate_confidence = 'conservative'
+			 AND calibration_sample IS FALSE",
+		)
+		.bind(historical)
+	};
+	let nullable = || {
+		sqlx::query_scalar::<_, String>(
+			"SELECT is_nullable::text FROM information_schema.columns
+			 WHERE table_schema = 'public' AND table_name = 'inference_usage'
+			 AND column_name = 'estimated_tokens'",
+		)
+	};
+	let calibration_table = || {
+		sqlx::query_scalar::<_, i64>(
+			"SELECT count(*) FROM pg_catalog.pg_tables
+			 WHERE schemaname = 'public' AND tablename = 'estimate_calibration_samples'",
+		)
+	};
+	assert_eq!(historical_estimate().fetch_one(&pool).await.unwrap(), 1);
+	assert_eq!(calibration_table().fetch_one(&pool).await.unwrap(), 0);
+
+	// Act: a role without BYPASSRLS runs the guard, then the graph reverses.
+	let role = format!("usage_reader_{}", Uuid::new_v4().simple());
+	sqlx::raw_sql(&format!(
+		"CREATE ROLE {role} NOSUPERUSER NOBYPASSRLS; GRANT SELECT ON public.inference_usage TO {role};"
+	))
+	.execute(&pool)
+	.await
+	.unwrap();
+	let guard = std::fs::read_to_string(
+		PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+			.join("migrations/execution/sql/backward/0303_provider_usage.sql"),
+	)
+	.unwrap();
+	let mut tx = pool.begin().await.unwrap();
+	sqlx::query(&format!("SET LOCAL ROLE {role}"))
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let scoped = sqlx::raw_sql(&guard).execute(&mut *tx).await.unwrap_err();
+	tx.rollback().await.unwrap();
+	let source = FilesystemSource::new(fixture.directory.path().join("migrations"));
+	let state = source
+		.get_migration("execution", "0304_provider_usage_state")
+		.await
+		.unwrap();
+	let usage = source
+		.get_migration("execution", "0303_provider_usage")
+		.await
+		.unwrap();
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
+		.with_migration_history(source.all_migrations().await.unwrap());
+	executor
+		.rollback_migrations(std::slice::from_ref(&state))
+		.await
+		.unwrap();
+	let refused = executor
+		.rollback_migrations(std::slice::from_ref(&usage))
+		.await
+		.unwrap_err()
+		.to_string();
+
+	// Assert: both refusals name the record; no row or column changed.
+	assert_eq!(
+		scoped.as_database_error().unwrap().code().as_deref(),
+		Some("55000"),
+		"{scoped}"
+	);
+	for error in [scoped.to_string(), refused] {
+		assert!(
+			error.contains("0303_provider_usage cannot be reversed: 1 Usage Records"),
+			"{error}"
+		);
+	}
+	let kept: i64 =
+		sqlx::query_scalar("SELECT count(*) FROM inference_usage WHERE attempt_id IN ($1, $2)")
+			.bind(historical)
+			.bind(current)
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	assert_eq!(kept, 2);
+	assert_eq!(historical_estimate().fetch_one(&pool).await.unwrap(), 1);
+	assert_eq!(nullable().fetch_one(&pool).await.unwrap(), "YES");
+	assert_eq!(calibration_table().fetch_one(&pool).await.unwrap(), 0);
+
+	// Act: with only estimated records left, reversal and reapplication succeed.
+	sqlx::query("DELETE FROM inference_usage WHERE attempt_id = $1")
+		.bind(current)
+		.execute(&pool)
+		.await
+		.unwrap();
+	executor
+		.rollback_migrations(std::slice::from_ref(&usage))
+		.await
+		.unwrap();
+
+	// Assert: NOT NULL and the calibration table's index and check are back.
+	assert_eq!(historical_estimate().fetch_one(&pool).await.unwrap(), 1);
+	assert_eq!(nullable().fetch_one(&pool).await.unwrap(), "NO");
+	let restored: (i64, i64) = sqlx::query_as(
+		"SELECT
+		   (SELECT count(*) FROM pg_catalog.pg_indexes WHERE schemaname = 'public'
+		     AND indexname = 'idx_estimate_calibration_samples_upstream_mode_4fd2ade9d4cc0c95'),
+		   (SELECT count(*) FROM pg_catalog.pg_constraint
+		     WHERE conrelid = 'estimate_calibration_samples'::regclass
+		     AND conname = 'estimate_calibration_samples_counts')",
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(restored, (1, 1));
+	executor.apply_migrations(&[usage, state]).await.unwrap();
+	assert_eq!(nullable().fetch_one(&pool).await.unwrap(), "YES");
+	assert_eq!(calibration_table().fetch_one(&pool).await.unwrap(), 0);
+	assert_eq!(historical_estimate().fetch_one(&pool).await.unwrap(), 1);
 }
 
 #[rstest]
@@ -12148,9 +12401,11 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 				"registry",
 				"0128_merge_topology_and_external_agent_descriptor",
 			),
+			("registry", "0129_keyless_output"),
 			("registry", "0129_internal_preinstalled_tools"),
 			("registry", "0129_queue_resume_tool"),
 			("registry", "0130_collection_tools"),
+			("registry", "0131_merge_registry_tools_and_keyless_output"),
 			("workspaces", "0097_playbooks"),
 			("workspaces", "0098_duty_playbook_halt"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
@@ -13510,6 +13765,14 @@ async fn run_leases_carry_over_lease_clocks_and_reverse(
 		.rollback_migrations(&[migration_in(
 			&history,
 			"execution",
+			"0322_merge_provider_usage",
+		)])
+		.await
+		.unwrap();
+	executor
+		.rollback_migrations(&[migration_in(
+			&history,
+			"execution",
 			"0321_merge_context_journals",
 		)])
 		.await
@@ -13760,6 +14023,14 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
 		.with_migration_history(history.clone());
 	// Reverse the merge and Card Writer migrations before the trigger locks.
+	executor
+		.rollback_migrations(&[migration_in(
+			&history,
+			"execution",
+			"0322_merge_provider_usage",
+		)])
+		.await
+		.unwrap();
 	executor
 		.rollback_migrations(&[migration_in(
 			&history,

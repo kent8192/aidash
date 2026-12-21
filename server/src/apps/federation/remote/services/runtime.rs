@@ -281,15 +281,6 @@ impl Federation {
 		.map_err(Into::into)
 	}
 
-	pub(crate) async fn run_request_headroom(&self, run: &Run) -> Result<usize> {
-		aidash_application::execution::headroom::request(
-			&crate::bootstrap::execution_headroom(self),
-			&run.metadata(),
-		)
-		.await
-		.map_err(Into::into)
-	}
-
 	pub async fn deliver_run_messages(&self, run: &Run) -> Result<()> {
 		self.deliver_run_message_metadata(&run.metadata()).await
 	}

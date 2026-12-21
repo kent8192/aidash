@@ -141,8 +141,6 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
 rcgen = "0.14"
 tokio-rustls = { version = "0.26", features = ["ring"] }
 tokio-stream = { version = "0.1", features = ["net"] }
-# The live Token Encoding checks count requests (ADR 0017).
-aidash-domain = { workspace = true, features = ["token-encodings"] }
 jsonwebtoken = { version = "11.1", default-features = false, features = [
   "aws_lc_rs",
   "use_pem",

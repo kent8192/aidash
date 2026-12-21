@@ -39,8 +39,7 @@ aes-gcm = "=0.10.3"
 hkdf = "=0.12.4"
 zeroize = "1.9"
 secrecy = { version = "0.10", features = ["serde"] }
-# The server counts tokenized Request Estimates (ADR 0017).
-aidash-domain = { workspace = true, features = ["token-encodings"] }
+aidash-domain.workspace = true
 aidash-application.workspace = true
 aidash-capability.workspace = true
 aidash-harness.workspace = true

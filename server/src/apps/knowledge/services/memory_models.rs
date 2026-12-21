@@ -1216,7 +1216,6 @@ impl Models {
 	) -> Result<Produced<T>> {
 		let config: ModelConfig =
 			ModelConfig::from_stored(self.role(reference, "model")?.config.clone())?;
-		let output = config.provider_max_output_tokens as usize;
 		let cache_scope = match self.work_run {
 			Some(run) => cache::pinned_scope(&self.store, &self.bank.tenant, run).await?,
 			None => None,
@@ -1226,7 +1225,7 @@ impl Models {
 			instructions: instruction.into(),
 			context: ModelContext::native_data(&context),
 			tools: vec![],
-			max_output_tokens: 0,
+			max_output_tokens: None,
 			response_format,
 			media_anchors: Default::default(),
 			content_parts: vec![],
@@ -1237,14 +1236,11 @@ impl Models {
 			routing_run: (self.agent_model.as_ref() == Some(reference))
 				.then_some(self.run)
 				.flatten(),
-			disable_provider_transforms: false,
 			input_format: InputFormat::for_model(&config),
-			estimate: Default::default(),
 		};
 		if cache_scope.is_some() {
 			request.routing_run = self.work_run;
 		}
-		request.fit_output(config.context_window, output)?;
 
 		self.require_origins(self.managed_duty.is_none().then_some(reference))
 			.await?;

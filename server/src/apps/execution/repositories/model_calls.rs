@@ -243,13 +243,10 @@ pub(crate) async fn start_auxiliary(
 		projection_version: request.context.projection_version().number(),
 		harness_contract: aidash_domain::harness_contract::HarnessContract::default().number(),
 		upstream_model: config.model_id.clone(),
-		estimate: request.request_estimate(),
 		requested_route: config
 			.provider_route
 			.as_ref()
 			.map(|route| route.tag.clone()),
-		shadow_estimates: vec![],
-		calibration_sample: false,
 		cache_identity: request.cache_identity(),
 	};
 	let deadline = chrono::Utc::now()

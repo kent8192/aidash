@@ -2724,11 +2724,10 @@ async fn provider_tools_bind_pinned_caps_and_only_loaded_tools_reach_requests() 
 	let budget = aidash_domain::context::RequestBudget {
 		instructions: "Test",
 		tools: &specs,
-		reply_room: 100,
+
 		window: 100000,
 		projection: &projection,
 		input_format: Default::default(),
-		estimate: Default::default(),
 	};
 	let request = budget.request(&context, &json!({}));
 	assert!(request.tools.is_empty());

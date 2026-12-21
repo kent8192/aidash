@@ -2040,6 +2040,12 @@ fn classify_judge_response(
 		Err(aidash_application::Error::ContextOverflow) => {
 			unavailable(Error::ContextOverflow).map(Some)
 		}
+		Err(aidash_application::Error::ProviderInputTooLarge { .. }) => Ok(Some(Decision::Hold(
+			"The provider rejected the judgment evidence as too large.",
+		))),
+		Err(aidash_application::Error::BrokerRequestBodyTooLarge) => Ok(Some(Decision::Hold(
+			"The judgment evidence exceeds the Broker request size limit.",
+		))),
 		Err(err) => Err(err.into()),
 	}
 }
@@ -2063,7 +2069,6 @@ async fn run_item_goal_judge(
 	f: &Federation,
 	scope: &TenancyScope,
 	candidate: &JudgeCandidate,
-	goal: &str,
 	snapshot: &evidence::Snapshot,
 	nonblocking_lock: bool,
 	provider: &(impl Fn(&PreparedJudgeCall) -> Result<JudgeProvider> + Sync),
@@ -2173,7 +2178,6 @@ async fn prepare_judge_call(
 	f: &Federation,
 	scope: &TenancyScope,
 	candidate: &JudgeCandidate,
-	goal: &str,
 	attempt_index: u8,
 	snapshot: &evidence::Snapshot,
 	nonblocking_lock: bool,
@@ -2207,32 +2211,24 @@ async fn prepare_judge_call(
 		let entry =
 			crate::authorization::catalog::entry(&mut access, &model, "model.infer").await?;
 		let config = ModelConfig::from_stored(entry.config)?;
-		aidash_domain::goal::validate_goal_window(goal, config.context_window)
-			.map_err(|_| Error::ContextOverflow)?;
-		let mut request = ModelRequest {
+		// The packet already applies the ADR 0211 byte and count limits. Send
+		// all required checks and their attribution, even on a small window.
+		let request = ModelRequest {
 			instructions: ITEM_JUDGE_PROMPT.into(),
 			context: ModelContext::native_data(&snapshot.data),
 			input_format: InputFormat::for_model(&config),
 			routing_run: Some(judge_run.id),
 			tools: vec![],
 			provider_tools: vec![],
-			max_output_tokens: config.reply_room(config.context_window).max(256),
+			max_output_tokens: None,
 			response_format: None,
 			content_parts: vec![],
 			media_anchors: Default::default(),
 			cache_scope: cache::model_call_scope(&f.store, judge_run.context.cache_pin, &tenant)?,
 			cache_breakpoints: false,
-			disable_provider_transforms: true,
 			tool_choice_none: false,
 			in_history_exposure: false,
-			estimate: Default::default(),
 		};
-		request
-			.fit_output(
-				config.context_window,
-				config.provider_max_output_tokens as usize,
-			)
-			.map_err(|_| Error::ContextOverflow)?;
 		let Some(current) = super::super::saved(&mut access, candidate.root).await? else {
 			return Ok(None);
 		};
@@ -3416,21 +3412,36 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn run_judge_attempts_holds_on_context_overflow_without_retry() {
-		use std::sync::atomic::{AtomicUsize, Ordering};
-
-		let attempts = AtomicUsize::new(0);
-		let decision = run_judge_attempts(|_| {
-			attempts.fetch_add(1, Ordering::SeqCst);
-			async { classify_judge_response(Err(aidash_application::Error::ContextOverflow)) }
-		})
-		.await
-		.expect("context overflow holds cleanly");
-		assert_eq!(attempts.load(Ordering::SeqCst), 1);
-		assert!(matches!(
-			decision,
-			Decision::Hold("The evidence needed for judgment exceeds the model window.")
-		));
+	async fn size_rejections_hold_judgment_without_dropping_evidence_for_a_retry() {
+		use aidash_application::Error as AppError;
+		for (failure, reason) in [
+			(
+				AppError::ContextOverflow,
+				"The evidence needed for judgment exceeds the model window.",
+			),
+			(
+				AppError::ProviderInputTooLarge {
+					status: 413,
+					reason: "payload too large".into(),
+				},
+				"The provider rejected the judgment evidence as too large.",
+			),
+			(
+				AppError::BrokerRequestBodyTooLarge,
+				"The judgment evidence exceeds the Broker request size limit.",
+			),
+		] {
+			let mut failure = Some(failure);
+			let decision = run_judge_attempts(|_| {
+				let error = failure
+					.take()
+					.expect("must not retry after a size rejection");
+				async move { classify_judge_response(Err(error)) }
+			})
+			.await
+			.unwrap();
+			assert!(matches!(decision, Decision::Hold(message) if message == reason));
+		}
 	}
 
 	#[tokio::test]

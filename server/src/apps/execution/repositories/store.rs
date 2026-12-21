@@ -19,7 +19,11 @@ use crate::{
 	registry::{Entry, Search},
 };
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
-use aidash_domain::ControlSource;
+use aidash_domain::{
+	ControlSource,
+	context::recovery::Failure as ContextFailure,
+	run_state::{ContextRetryIntervention, ContextRetryResolver},
+};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::OnConflict;
@@ -631,10 +635,15 @@ impl Store {
 			pool.usage().max as usize,
 		)?;
 		let tool_slots = aidash_application::ports::execution::ToolSlots::new(ceiling);
-		let step_admission = std::sync::Arc::new(crate::database::admission::StepAdmission::new(
-			pool.usage().max as usize,
-			ceiling,
-		));
+		let working_memory = aidash_application::worker_budget::WorkingMemoryBudget::from_env()?;
+		let worker_spool = aidash_application::worker_budget::WorkerSpool::from_env()?;
+		let step_admission =
+			std::sync::Arc::new(crate::database::admission::StepAdmission::with_budgets(
+				pool.usage().max as usize,
+				ceiling,
+				working_memory,
+				worker_spool,
+			));
 		let memory_recovery = std::env::var_os("AIDASH_MEMORY_RECOVERY_DIR")
 			.map(|directory| {
 				crate::semantic::repositories::recovery::FileRecovery::from_env(
@@ -919,10 +928,14 @@ impl Store {
 			recovery_cursors: self.recovery_cursors.clone(),
 			tenancies: self.tenancies.clone(),
 			tool_slots: self.tool_slots.clone(),
-			step_admission: std::sync::Arc::new(crate::database::admission::StepAdmission::new(
-				worker_pool_connections(self.tool_slots.ceiling()),
-				self.tool_slots.ceiling(),
-			)),
+			step_admission: std::sync::Arc::new(
+				crate::database::admission::StepAdmission::with_budgets(
+					worker_pool_connections(self.tool_slots.ceiling()),
+					self.tool_slots.ceiling(),
+					self.step_admission.memory().clone(),
+					self.step_admission.spool().clone(),
+				),
+			),
 			cache_salt: self.cache_salt.clone(),
 			usage: self.usage.clone(),
 			admission: self.admission.clone(),
@@ -1432,24 +1445,6 @@ impl Store {
 				"a conducted Thread already has its Root Task".into(),
 			));
 		}
-		if input.goal.is_some() {
-			let tenant: String = crate::database::native::query_scalar(
-				&Query::select()
-					.column(Alias::new("tenant"))
-					.from(Alias::new("threads"))
-					.and_where(Expr::col("id").eq(Expr::value(thread)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_one(&mut **tx)
-			.await?;
-			crate::apps::identity::repositories::goal_judge::validate_window(
-				&mut **tx,
-				&tenant,
-				input.goal.as_deref(),
-				input.task_model.as_ref().map(|selection| &selection.model),
-			)
-			.await?;
-		}
 		for dep in input.dependencies.iter().chain(input.parent_id.iter()) {
 			let valid: bool = {
 				let query_bind_1 = dep;
@@ -1786,13 +1781,6 @@ impl Store {
 					.to_string(PostgresQueryBuilder),
 			)
 			.scalar_one(&mut **tx)
-			.await?;
-			crate::apps::identity::repositories::goal_judge::validate_window(
-				&mut **tx,
-				&tenant,
-				claimed.goal.as_deref(),
-				config.model.as_ref(),
-			)
 			.await?;
 			aidash_application::usage::require(
 				self.admission.as_ref(),
@@ -4069,7 +4057,7 @@ impl Store {
 				return Err(Error::StaleInference);
 			}
 		}
-		// Source observation, Degraded context and a pinned Estimate Snapshot
+		// Source observation and Degraded context
 		// continue the same step. A revoked summary's restoration keeps the
 		// lease so the step's authority pause applies to the saved Run. An
 		// adopted compaction ends its step and releases the lease so the next
@@ -4260,7 +4248,7 @@ impl Store {
 			reason,
 			(pause.kind(), pause.event()),
 			recovery,
-			refusal,
+			refusal.map(PauseAction::Refusal),
 		)
 		.await
 	}
@@ -5844,24 +5832,6 @@ impl Store {
 		.await
 	}
 
-	/// The newest Deployment-wide calibration samples of one key (ADR 0017).
-	pub async fn calibration_samples(
-		&self,
-		upstream_model: &str,
-		projection_version: u8,
-	) -> Result<Vec<aidash_domain::provider::estimate::CalibrationSample>> {
-		// Calibration samples hold per-model counts and no Tenant content.
-		self.pool
-			.atomic(&TenancyScope::NoTenant, async |tx| {
-				crate::apps::execution::models::EstimateCalibrationSample::newest(
-					tx,
-					upstream_model,
-					i32::from(projection_version),
-				)
-				.await
-			})
-			.await
-	}
 	#[allow(clippy::too_many_arguments)]
 	pub(crate) async fn transition_remote_terminal_in(
 		&self,
@@ -6556,6 +6526,63 @@ pub(crate) use crate::apps::federation::remote::models::input_fences::TerminalIn
 
 use reinhardt::query::{ArrayType, Value as SqlValue};
 
+enum PauseAction<'a> {
+	Refusal(&'a aidash_domain::tool::AuthorityRefusal),
+	ContextRetry(ContextRetryIntervention),
+}
+
+/// The same two relationships that route terminal Task activations also
+/// identify the Conductor of a member on a separate Thread. Target each
+/// recipient once, even when it both created and delegated the Task.
+async fn wake_for_context_retry(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	run: &RunMetadata,
+) -> Result<()> {
+	let creators = Query::select()
+		.column("source_run_id")
+		.from("authorization_task_origins")
+		.and_where(Expr::col("tenant").eq(tenant))
+		.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+		.to_owned();
+	let delegators = Query::select()
+		.column("run_id")
+		.from("authorization_run_outputs")
+		.and_where(Expr::col("tenant").eq(tenant))
+		.and_where(Expr::col("resource_kind").eq("delegated_task"))
+		.and_where(Expr::col("resource_id").eq(Expr::value(run.task_id)))
+		.to_owned();
+	let recipients: Vec<Uuid> = crate::database::native::query_scalar(
+		&Query::select()
+			.column("id")
+			.from("task_executions")
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("id").ne(Expr::value(run.id)))
+			.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
+			.and_where(Expr::col("control").ne("CANCELLED"))
+			.and_where(
+				Expr::col("id")
+					.in_subquery(creators)
+					.or(Expr::col("id").in_subquery(delegators)),
+			)
+			.order_by("id", reinhardt::query::Order::Asc)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut *tx)
+	.await?;
+	// Append only. The recipient consumes this generation with its persisted
+	// Thread event cursor. Never change Task status or lock a recipient inbox.
+	let reason = format!(
+		"{}:{}",
+		ContextFailure::ContextRetryExhausted.label(),
+		run.task_id
+	);
+	for recipient in recipients {
+		InputRecord::request_wake(&mut *tx, recipient, &reason).await?;
+	}
+	Ok(())
+}
+
 impl Store {
 	pub(crate) async fn pause_for_semantic_execution(
 		&self,
@@ -6582,8 +6609,23 @@ impl Store {
 		&self,
 		run: &Run,
 		worker: Uuid,
-		reason: aidash_domain::context::recovery::Failure,
+		reason: ContextFailure,
 	) -> Result<()> {
+		let intervention = if reason == ContextFailure::ContextRetryExhausted {
+			let episode = &run.context.recovery;
+			let last = episode.rejected.last().ok_or_else(|| {
+				Error::Invalid("context retry pause requires a rejected request".into())
+			})?;
+			Some(ContextRetryIntervention {
+				id: Uuid::new_v4(),
+				resolver: ContextRetryResolver::AuthorizedResume,
+				rejection_class: last.rejection_class().to_owned(),
+				attempts_used: episode.rejected.len(),
+				retry_limit: episode.retry_limit,
+			})
+		} else {
+			None
+		};
 		self.pause_for_execution_reason(
 			run,
 			worker,
@@ -6595,7 +6637,7 @@ impl Store {
 				"summary_retry_through":run.recovery.summary_retry_through,
 				"manual_summary":null,
 			})),
-			None,
+			intervention.map(PauseAction::ContextRetry),
 		)
 		.await
 	}
@@ -6667,7 +6709,7 @@ impl Store {
 		reason: &str,
 		pause: (aidash_domain::intervention::Kind, &str),
 		recovery_reason: Option<Value>,
-		refusal: Option<&aidash_domain::tool::AuthorityRefusal>,
+		action: Option<PauseAction<'_>>,
 	) -> Result<()> {
 		let run = run.into();
 		// Simultaneous pauses (e.g. a team burst) share the ADR 0220 event
@@ -6683,7 +6725,7 @@ impl Store {
 					reason,
 					pause,
 					recovery_reason.clone(),
-					refusal,
+					action,
 				)
 				.await;
 			if !result.as_ref().is_err_and(event_records::yielded)
@@ -6704,8 +6746,8 @@ impl Store {
 		worker: Uuid,
 		reason: &str,
 		pause: (aidash_domain::intervention::Kind, &str),
-		recovery_reason: Option<Value>,
-		refusal: Option<&aidash_domain::tool::AuthorityRefusal>,
+		mut recovery_reason: Option<Value>,
+		action: Option<PauseAction<'_>>,
 	) -> Result<()> {
 		// Pausing a claimed Run is the worker's lease bookkeeping.
 		let mut tx = self
@@ -6714,6 +6756,36 @@ impl Store {
 				DeploymentScopeReason::ActivationClaim,
 			))
 			.await?;
+		let mut intervention = None;
+		let refusal = match action {
+			Some(PauseAction::Refusal(refusal)) => Some(refusal),
+			Some(PauseAction::ContextRetry(details)) => {
+				// Lock the owned lease even if a human stop has won, so a
+				// simultaneous Resume cannot race the ACTIVE check below.
+				// Only the worker's ACTIVE -> PAUSED transition opens an Intervention.
+				let leased: Option<(String, String)> = crate::database::native::query_as(
+					&Query::select()
+						.columns(["tenant", "control"].map(Alias::new))
+						.from("task_executions")
+						.and_where(Expr::col("id").eq(Expr::value(run.id)))
+						.and_where(Expr::col("lease_owner").eq(Expr::value(worker)))
+						.lock(LockType::NoKeyUpdate)
+						.to_string(PostgresQueryBuilder),
+				)
+				.columns(&["tenant", "control"])
+				.fetch_optional(&mut *tx)
+				.await?;
+				if let Some((tenant, control)) = leased
+					&& control == "ACTIVE"
+				{
+					recovery_reason.get_or_insert_with(|| json!({}))["context_retry_intervention"] =
+						json!(details);
+					intervention = Some((tenant, details));
+				}
+				None
+			}
+			None => None,
+		};
 		// A person may decline a refused call only if it certainly did not run: it has no
 		// invocation row (the gate refused it first) or a `REFUSED` one. This is the one place
 		// that decides it; `STARTED` and `COMPLETED` rows record nothing.
@@ -6799,6 +6871,9 @@ impl Store {
 		};
 		crate::apps::execution::models::RunLease::release(tx.as_mut(), run.id, worker).await?;
 		super::outages::detach(tx.as_mut(), run.id).await?;
+		if let Some((tenant, _)) = &intervention {
+			wake_for_context_retry(tx.as_mut(), tenant, &run).await?;
+		}
 		self.run_event(
 			&mut tx,
 			run.id,
@@ -6816,7 +6891,19 @@ impl Store {
 					payload["task_id"] = json!(run.task_id);
 					payload
 				}
-				None => json!({"run_id":run.id,"task_id":run.task_id}),
+				None => {
+					let mut payload = json!({"run_id":run.id,"task_id":run.task_id});
+					if let Some((_, details)) = intervention {
+						// Rejection class and retry counts stay behind Run read access.
+						payload["intervention"] = json!({
+							"id":details.id,
+							"kind":ContextFailure::ContextRetryExhausted.label(),
+							"origin":"system",
+							"eligible_resolvers":[details.resolver],
+						});
+					}
+					payload
+				}
 			},
 		)
 		.await?;

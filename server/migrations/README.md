@@ -1525,6 +1525,13 @@ replaced, so either order of application gives the same contract. The merge
 keeps both histories' names, so a database that already applied either side
 records nothing twice.
 
+Issue #1933 adds `execution/0303_provider_usage`. Historical estimates remain
+on Usage Records. New records leave these fields null and the obsolete
+calibration sample table is removed. `registry/0129_keyless_output` permits
+Keyless models to omit the provider output maximum. `execution/0322_merge_provider_usage`
+and `registry/0131_merge_registry_tools_and_keyless_output` join those heads
+with `develop/0.1.0` without schema or data changes.
+
 `execution/0306_upload_transfer_leases` adds nullable fields to the physical
 reservation ledger from 0118. A transfer keeps its own UUID and deadline.
 The tus ID identifies the protected upload and survives termination until

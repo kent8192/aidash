@@ -7432,7 +7432,14 @@ async fn card_pass(
 ) -> Result<()> {
 	use crate::apps::execution::models::subnode_journal::batch;
 	let prepared = batch::retry!(async {
-		subnode_pass_once(f, scope, root_thread_id, creator_run_id, evaluate_at).await
+		Box::pin(subnode_pass_once(
+			f,
+			scope,
+			root_thread_id,
+			creator_run_id,
+			evaluate_at,
+		))
+		.await
 	})
 	.await;
 	let admission = match prepared {

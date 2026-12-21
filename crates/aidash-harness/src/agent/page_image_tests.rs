@@ -42,6 +42,8 @@ fn push_page_read(context: &mut Context, selection: &PageImageSelection) {
 			selection: ModelMedia::PageImage(selection.clone()),
 			name: format!("Page {} of {}", selection.page, selection.origin.source_ref()),
 			audio: false,
+			unavailable: false,
+			format: None,
 		})),
 	});
 }
@@ -56,6 +58,8 @@ struct HarnessBackend(Arc<HarnessState>);
 
 struct HarnessState {
 	token: Uuid,
+	retry_limit: Mutex<Option<u8>>,
+	usages: Mutex<Vec<UsageOutcome>>,
 	task: Mutex<Task>,
 	modalities: Mutex<Vec<&'static str>>,
 	max_images_per_request: Mutex<Option<usize>>,
@@ -67,7 +71,10 @@ struct HarnessState {
 	requests: Mutex<Vec<ModelRequest>>,
 	writes: Mutex<Vec<(String, Run)>>,
 	inputs: Mutex<Vec<RunInput>>,
+	human_images: Mutex<BTreeMap<Uuid, MediaReference>>,
 	journal: Mutex<Vec<(Uuid, aidash_domain::context::HistoryEntry)>>,
+	tools_map: Mutex<Tools>,
+	model_media_batch_sizes: Mutex<Vec<usize>>,
 }
 
 impl HarnessBackend {
@@ -75,6 +82,8 @@ impl HarnessBackend {
 		let now = run.updated_at;
 		Self(Arc::new(HarnessState {
 			token: run.lease_owner.expect("fixture lease token"),
+			retry_limit: Mutex::new(None),
+			usages: Mutex::new(vec![]),
 			task: Mutex::new(Task {
 				id: run.task_id,
 				thread_id: run.thread_id,
@@ -104,20 +113,23 @@ impl HarnessBackend {
 			requests: Mutex::new(vec![]),
 			writes: Mutex::new(vec![]),
 			inputs: Mutex::new(vec![]),
+			human_images: Mutex::new(BTreeMap::new()),
 			journal: Mutex::new(vec![]),
+			tools_map: Mutex::new(BTreeMap::new()),
+			model_media_batch_sizes: Mutex::new(vec![]),
 		}))
 	}
 
 	fn model_entry(&self) -> Entry {
-		let now = chrono::Utc::now();
+		let now = self.0.task.lock().unwrap().created_at;
 		let modalities = self.0.modalities.lock().unwrap().clone();
 		let max_images = *self.0.max_images_per_request.lock().unwrap();
 		let mut config = json!({
 			"provider": "openrouter",
 			"model_id": "fixture",
 			"endpoint": "https://example.com",
-			"context_window": 128_000,
-			"provider_max_output_tokens": 4096,
+			"context_window": 272_000,
+			"provider_max_output_tokens": 128_000,
 			"cost": {},
 			"modalities": modalities,
 			"media_routes": [{
@@ -158,7 +170,7 @@ impl ExecutionVisibility for NoVisibility {
 #[async_trait]
 impl BindingResolver for HarnessBackend {
 	async fn tools(&self, _: &Run) -> Result<Tools> {
-		Ok(BTreeMap::new())
+		Ok(self.0.tools_map.lock().unwrap().clone())
 	}
 }
 
@@ -266,7 +278,14 @@ impl ExecutionStore for HarnessBackend {
 		_: &Value,
 		_: bool,
 	) -> Result<InvocationOutcome> {
-		unreachable!()
+		Ok(InvocationOutcome {
+			agent_refusal: false,
+			status: "STARTED".into(),
+			result: None,
+			uncertain_reason: None,
+			retrying: false,
+			unexecuted: true,
+		})
 	}
 	async fn invocation_start_batch(
 		&self,
@@ -292,11 +311,14 @@ impl ExecutionStore for HarnessBackend {
 	async fn record_usage_dispatch(&self, _: &Run, _: Uuid, _: &UsageDispatch) -> Result<()> {
 		Ok(())
 	}
-	async fn complete_usage_record(&self, _: &Run, _: Uuid, _: &UsageOutcome) -> Result<()> {
+	async fn complete_usage_record(&self, _: &Run, _: Uuid, usage: &UsageOutcome) -> Result<()> {
+		self.0.usages.lock().unwrap().push(usage.clone());
 		Ok(())
 	}
-	async fn run_message_has_media(&self, _: &[Uuid]) -> Result<bool> {
-		Ok(false)
+	async fn run_message_has_media(&self, messages: &[Uuid]) -> Result<bool> {
+		Ok(messages
+			.iter()
+			.any(|id| self.0.human_images.lock().unwrap().contains_key(id)))
 	}
 	async fn context_journal(
 		&self,
@@ -493,6 +515,11 @@ impl ExecutionAuthority for HarnessBackend {
 		Ok(true)
 	}
 	async fn model_media(&self, request: MediaRequest<'_>) -> Result<Vec<ContentPart>> {
+		self.0
+			.model_media_batch_sizes
+			.lock()
+			.unwrap()
+			.push(request.selections().len());
 		let mut parts = Vec::new();
 		for selection in request.selections() {
 			let label = match selection {
@@ -516,13 +543,29 @@ impl ExecutionAuthority for HarnessBackend {
 	}
 	async fn human_message_media(
 		&self,
-		_: &[(i64, Uuid, usize)],
+		messages: &[(i64, Uuid)],
 		_: &ModelConfig,
 	) -> Result<HumanMediaBatch> {
+		let images = self.0.human_images.lock().unwrap();
+		let mut parts = Vec::new();
+		let mut references = Vec::new();
+		for &(seq, id) in messages {
+			if let Some(reference) = images.get(&id) {
+				references.push((seq, reference.clone()));
+				parts.push(ContentPart::Text(format!(
+					"Run message {seq} attachment: {}",
+					reference.name
+				)));
+				parts.push(ContentPart::Image {
+					media_type: "image/png".into(),
+					bytes: vec![seq as u8; 1024],
+				});
+			}
+		}
 		Ok(HumanMediaBatch {
-			references: vec![],
-			parts: vec![],
-			through_seq: None,
+			parts,
+			references,
+			through_seq: messages.last().map(|(seq, _)| *seq),
 			has_more: false,
 		})
 	}
@@ -602,7 +645,12 @@ impl ExecutionEnvironment for HarnessBackend {
 			tools: vec![],
 			skills: vec![],
 			conversation_memory: false,
-			context_policy: None,
+			context_policy: self.0.retry_limit.lock().unwrap().map(|limit| {
+				serde_json::from_value(
+					json!({"version":"context-recovery/1","overflow_retries":limit}),
+				)
+				.unwrap()
+			}),
 			tool_parallelism: 1,
 			harness_contract: Default::default(),
 			prompt_cache: Default::default(),
@@ -668,9 +716,6 @@ impl ExecutionEnvironment for HarnessBackend {
 	async fn run_message_limit(&self, _: &Run) -> Result<usize> {
 		Ok(16_000)
 	}
-	async fn run_request_headroom(&self, _: &Run) -> Result<usize> {
-		Ok(16_000)
-	}
 	async fn deliver_run_messages(&self, _: &Run) -> Result<()> {
 		Ok(())
 	}
@@ -700,7 +745,7 @@ impl ExecutionEnvironment for HarnessBackend {
 }
 
 fn fixture_run(selected_media: Vec<ModelMedia>) -> (Run, HarnessBackend) {
-	let now = "2026-10-02T00:00:00Z".parse().unwrap();
+	let now = chrono::Utc::now();
 	let token = Uuid::new_v4();
 	let run = Run {
 		id: Uuid::new_v4(),
@@ -926,4 +971,750 @@ async fn failed_inferences_authority_revocations_and_failed_saves_never_record_p
 			.iter()
 			.any(|(event, _)| event == "model.completed")
 	);
+}
+
+fn twenty_pages() -> (Run, HarnessBackend) {
+	let pages: Vec<_> = (1..=20)
+		.map(|n| page("book.pdf", n, "src", &format!("image-{n}")))
+		.collect();
+	let (mut run, backend) =
+		fixture_run(pages.iter().cloned().map(ModelMedia::PageImage).collect());
+	run.context.push(ContextEvent::Assistant {
+		provider_activity: vec![],
+		epoch: 1,
+		text: "a".repeat(130000),
+		calls: (1..=20).map(|n| format!("read-{n}")).collect(),
+		reasoning: None,
+	});
+	for p in pages {
+		run.context.push(ContextEvent::Tool {
+			call: ToolCall {
+				id: format!("read-{}", p.page),
+				name: "file_read".into(),
+				arguments: json!({"path":p.source_path,"page":p.page,"representation":"page_image"}),
+			},
+			result: json!({"status":"completed","metadata":"x".repeat(1300)}),
+			media: Some(Box::new(MediaReference {
+				name: format!("Page {}", p.page),
+				selection: ModelMedia::PageImage(p),
+				audio: false,
+				unavailable: false,
+				format: None,
+			})),
+		});
+	}
+	(run, backend)
+}
+
+#[tokio::test]
+async fn twenty_page_images_reach_provider_before_any_size_decision() {
+	let (mut run, backend) = twenty_pages();
+	let token = run.lease_owner.unwrap();
+	Executor::new(&backend)
+		.advance(&mut run, token, &mut NoVisibility)
+		.await
+		.unwrap();
+	let requests = backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 1);
+	assert_eq!(media_history::accepted_page_images(&requests[0]).len(), 20);
+	assert_eq!(run.context.accepted_page_images.len(), 20);
+}
+
+#[rstest::rstest]
+#[case::overflow_accept_prefix(false, 1)]
+#[case::payload_accept_prefix(true, 1)]
+#[case::overflow_reject_singleton(false, 2)]
+#[case::payload_reject_singleton(true, 2)]
+#[tokio::test]
+async fn rejected_media_shrinks_across_worker_restarts_and_stays_omitted(
+	#[case] payload: bool,
+	#[case] failures: usize,
+) {
+	let (mut run, backend) = twenty_pages();
+	let token = run.lease_owner.unwrap();
+	for _ in 0..failures {
+		backend
+			.0
+			.infer_outcomes
+			.lock()
+			.unwrap()
+			.push_back(Err(if payload {
+				Error::ProviderInputTooLarge {
+					status: 413,
+					reason: "body too large".into(),
+				}
+			} else {
+				Error::ContextOverflow
+			}));
+	}
+	for _ in 0..10 {
+		Executor::new(&backend)
+			.advance(&mut run, token, &mut NoVisibility)
+			.await
+			.unwrap();
+		if !matches!(run.state, RunState::Thinking(_)) {
+			break;
+		}
+		run.context = serde_json::from_value(serde_json::to_value(&run.context).unwrap()).unwrap();
+	}
+	assert!(run.context.recovery.is_initial());
+	let expected = &[20, 1, 0][..=failures];
+	let kept = expected[failures];
+	{
+		let requests = backend.0.requests.lock().unwrap();
+		assert_eq!(requests.len(), expected.len());
+		for (req, &count) in requests.iter().zip(expected) {
+			assert!(req.response_format.is_none());
+			assert_eq!(
+				media_history::accepted_page_images(req)
+					.iter()
+					.map(|p| p.page)
+					.collect::<Vec<_>>(),
+				(1..=count as u32).collect::<Vec<_>>()
+			);
+		}
+		let wire = requests.last().unwrap().input_body().to_string();
+		if kept == 0 {
+			assert!(wire.contains("Do not retry this item unchanged"));
+		}
+	}
+	assert_eq!(run.context.accepted_page_images.len(), kept);
+	assert_eq!(run.context.media_replay.omitted.len(), 20 - kept);
+	run.state = RunState::Thinking(ThinkingState::default());
+	Executor::new(&backend)
+		.advance(&mut run, token, &mut NoVisibility)
+		.await
+		.unwrap();
+	let requests = backend.0.requests.lock().unwrap();
+	assert_eq!(
+		media_history::accepted_page_images(requests.last().unwrap()).len(),
+		kept
+	);
+	assert_eq!(run.context.accepted_page_images.len(), kept);
+}
+
+#[rstest::rstest]
+#[case::silent(None)]
+#[case::above_registered_window(Some(310000))]
+#[tokio::test]
+async fn context_uses_only_the_optional_provider_count(#[case] input: Option<u64>) {
+	let (mut run, backend) = twenty_pages();
+	let token = run.lease_owner.unwrap();
+	backend
+		.0
+		.infer_outcomes
+		.lock()
+		.unwrap()
+		.push_back(Ok(ModelResponse {
+			text: "Done".into(),
+			reported: ReportedUsage {
+				input_tokens: input,
+				..Default::default()
+			},
+			..Default::default()
+		}));
+	Executor::new(&backend)
+		.advance(&mut run, token, &mut NoVisibility)
+		.await
+		.unwrap();
+	assert_eq!(run.context.usage.unwrap().input_tokens, input);
+	assert_eq!(run.context.input_anchor.map(|a| a.tokens), input);
+	assert_eq!(run.context.accepted_page_images.len(), 20);
+}
+
+#[tokio::test]
+async fn only_a_rejected_mandatory_request_can_pause_after_a_singleton_is_omitted() {
+	let p = page("book.pdf", 1, "src", "image");
+	let (mut run, backend) = fixture_run(vec![ModelMedia::PageImage(p.clone())]);
+	push_page_read(&mut run.context, &p);
+	let token = run.lease_owner.unwrap();
+	for _ in 0..2 {
+		backend
+			.0
+			.infer_outcomes
+			.lock()
+			.unwrap()
+			.push_back(Err(Error::ProviderInputTooLarge {
+				status: 413,
+				reason: "payload too large".into(),
+			}));
+	}
+	for _ in 0..2 {
+		Executor::new(&backend)
+			.advance(&mut run, token, &mut NoVisibility)
+			.await
+			.unwrap();
+		run.context = serde_json::from_value(serde_json::to_value(&run.context).unwrap()).unwrap();
+	}
+	for _ in 0..2 {
+		let answer = Executor::new(&backend)
+			.advance(&mut run, token, &mut NoVisibility)
+			.await;
+		assert!(
+			matches!(
+				answer,
+				Err(Error::Context(
+					context::recovery::Failure::ContextUnreducible
+				))
+			),
+			"{answer:?}"
+		);
+	}
+	let requests = backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 2);
+	assert_eq!(media_history::accepted_page_images(&requests[0]), [p]);
+	assert!(media_history::accepted_page_images(&requests[1]).is_empty());
+	assert!(
+		requests[1]
+			.input_body()
+			.to_string()
+			.contains("Do not retry this item unchanged")
+	);
+	assert!(run.context.accepted_page_images.is_empty());
+}
+
+fn add_message(backend: &HarnessBackend, seq: i64) -> Uuid {
+	let id = Uuid::new_v4();
+	backend.0.inputs.lock().unwrap().push(RunInput {
+		seq,
+		sender: "human".into(),
+		content: format!("See message {seq}"),
+		idempotency_key: id.to_string(),
+		message_id: Some(id),
+		reference_only: false,
+		is_data: false,
+	});
+	id
+}
+
+#[tokio::test]
+async fn human_attachments_are_deferred_as_whole_messages_after_a_payload_rejection() {
+	let (mut run, backend) = fixture_run(vec![]);
+	for seq in 1..=2 {
+		let id = add_message(&backend, seq);
+		backend.0.human_images.lock().unwrap().insert(
+			id,
+			MediaReference {
+				selection: ModelMedia::ThreadAttachment(
+					aidash_domain::media::ThreadAttachmentSelection {
+						attachment_id: Uuid::new_v4(),
+						message_id: id,
+						expected_digest: "fixture".into(),
+						wav: false,
+					},
+				),
+				name: format!("human-{seq}.png"),
+				audio: false,
+				unavailable: false,
+				format: None,
+			},
+		);
+	}
+	backend
+		.0
+		.infer_outcomes
+		.lock()
+		.unwrap()
+		.push_back(Err(Error::ProviderInputTooLarge {
+			status: 413,
+			reason: "payload too large".into(),
+		}));
+	let token = run.lease_owner.unwrap();
+	for _ in 0..2 {
+		Executor::new(&backend)
+			.advance(&mut run, token, &mut NoVisibility)
+			.await
+			.unwrap();
+	}
+	assert_eq!(run.context.media_inferred_seq, 1);
+	assert_eq!(run.observed_input_seq, 1);
+	assert!(run.context.media_replay.omitted.is_empty());
+	assert!(run.state.tool().unwrap().deferred_human_media);
+	for _ in 0..5 {
+		Executor::new(&backend)
+			.advance(&mut run, token, &mut NoVisibility)
+			.await
+			.unwrap();
+		if run.context.media_inferred_seq == 2 {
+			break;
+		}
+	}
+	assert_eq!(run.context.media_inferred_seq, 2);
+	assert_eq!(run.observed_input_seq, 2);
+	let requests = backend.0.requests.lock().unwrap();
+	let images = |req: &ModelRequest| {
+		req.content_parts
+			.iter()
+			.filter_map(|p| match p {
+				ContentPart::Image { bytes, .. } if bytes.len() == 1024 => Some(bytes[0]),
+				_ => None,
+			})
+			.collect::<Vec<_>>()
+	};
+	assert_eq!(images(&requests[0]), [1, 2]);
+	assert_eq!(images(&requests[1]), [1]);
+	assert!(images(&requests[2]).contains(&2));
+	assert!(run.context.media_replay.omitted.is_empty());
+}
+
+/// ADR 0245: the recorded boundary is the last Run Message the rejected
+/// request carried, here a text-only message after the attachment, so the
+/// retry halves the human batch and the text arrives once afterward.
+#[tokio::test]
+async fn a_rejected_attachment_and_trailing_text_retry_the_attachment_alone() {
+	let (mut run, backend) = fixture_run(vec![]);
+	let id = add_message(&backend, 1);
+	backend.0.human_images.lock().unwrap().insert(
+		id,
+		MediaReference {
+			selection: ModelMedia::ThreadAttachment(
+				aidash_domain::media::ThreadAttachmentSelection {
+					attachment_id: Uuid::new_v4(),
+					message_id: id,
+					expected_digest: "fixture".into(),
+					wav: false,
+				},
+			),
+			name: "human-1.png".into(),
+			audio: false,
+			unavailable: false,
+			format: None,
+		},
+	);
+	add_message(&backend, 2);
+	backend
+		.0
+		.infer_outcomes
+		.lock()
+		.unwrap()
+		.push_back(Err(Error::ContextOverflow));
+	let token = run.lease_owner.unwrap();
+	for _ in 0..2 {
+		Executor::new(&backend)
+			.advance(&mut run, token, &mut NoVisibility)
+			.await
+			.unwrap();
+	}
+	assert_eq!(run.context.media_inferred_seq, 1);
+	assert_eq!(run.observed_input_seq, 1);
+	assert!(run.state.tool().unwrap().deferred_human_media);
+	for _ in 0..5 {
+		Executor::new(&backend)
+			.advance(&mut run, token, &mut NoVisibility)
+			.await
+			.unwrap();
+		if run.observed_input_seq == 2 {
+			break;
+		}
+	}
+	assert_eq!(run.observed_input_seq, 2);
+	let requests = backend.0.requests.lock().unwrap();
+	let text = |req: &ModelRequest| {
+		serde_json::to_string(&req.context)
+			.unwrap()
+			.matches("See message 2")
+			.count()
+	};
+	let images = |req: &ModelRequest| {
+		req.content_parts
+			.iter()
+			.filter(|p| matches!(p, ContentPart::Image { bytes, .. } if bytes.len() == 1024))
+			.count()
+	};
+	assert_eq!((images(&requests[0]), text(&requests[0])), (1, 1));
+	assert_eq!((images(&requests[1]), text(&requests[1])), (1, 0));
+	assert_eq!(text(&requests[2]), 1);
+	assert!(run.context.media_replay.omitted.is_empty());
+}
+
+#[tokio::test]
+async fn new_input_resets_recovery_and_keeps_the_full_pending_selection() {
+	let (mut run, backend) = twenty_pages();
+	let token = run.lease_owner.unwrap();
+	backend
+		.0
+		.infer_outcomes
+		.lock()
+		.unwrap()
+		.push_back(Err(Error::ContextOverflow));
+	Executor::new(&backend)
+		.advance(&mut run, token, &mut NoVisibility)
+		.await
+		.unwrap();
+	assert_eq!(run.context.recovery.rejected.len(), 1);
+	add_message(&backend, 1);
+	Executor::new(&backend)
+		.advance(&mut run, token, &mut NoVisibility)
+		.await
+		.unwrap();
+	assert_eq!(run.context.accepted_page_images.len(), 20);
+	assert_eq!(run.observed_input_seq, 1);
+	assert!(run.context.recovery.is_initial());
+}
+
+#[tokio::test]
+async fn prior_media_is_reduced_before_the_current_selection() {
+	let older = page("old.pdf", 1, "old", "old-1");
+	let first = page("book.pdf", 1, "src", "image-1");
+	let second = page("book.pdf", 2, "src", "image-2");
+	let (mut run, backend) = fixture_run(vec![ModelMedia::PageImage(older.clone())]);
+	let token = run.lease_owner.unwrap();
+	push_page_read(&mut run.context, &older);
+	Executor::new(&backend)
+		.advance(&mut run, token, &mut NoVisibility)
+		.await
+		.unwrap();
+	push_page_read(&mut run.context, &first);
+	push_page_read(&mut run.context, &second);
+	run.state = RunState::Thinking(ThinkingState {
+		selected_media: vec![
+			ModelMedia::PageImage(first.clone()),
+			ModelMedia::PageImage(second.clone()),
+		],
+		..Default::default()
+	});
+	backend
+		.0
+		.infer_outcomes
+		.lock()
+		.unwrap()
+		.push_back(Err(Error::ProviderInputTooLarge {
+			status: 413,
+			reason: "payload too large".into(),
+		}));
+	for _ in 0..2 {
+		Executor::new(&backend)
+			.advance(&mut run, token, &mut NoVisibility)
+			.await
+			.unwrap();
+	}
+	let requests = backend.0.requests.lock().unwrap();
+	assert_eq!(media_history::accepted_page_images(&requests[1]).len(), 3);
+	assert_eq!(media_history::accepted_page_images(&requests[2]), [first]);
+	assert!(run.context.accepted_page_images.contains(&older));
+	assert_eq!(run.context.accepted_page_images.len(), 2);
+}
+
+#[rstest::rstest]
+#[case::legacy_zero(0, &[20])]
+#[case::only_singleton(1, &[20, 1])]
+#[case::all_stages(4, &[20, 10, 5, 1, 0])]
+#[tokio::test]
+async fn pinned_retry_budget_survives_restart_and_never_adds_an_extra_attempt(
+	#[case] limit: u8,
+	#[case] counts: &[usize],
+) {
+	let (mut run, backend) = twenty_pages();
+	*backend.0.retry_limit.lock().unwrap() = Some(limit);
+	let token = run.lease_owner.unwrap();
+	for &count in counts {
+		backend
+			.0
+			.infer_outcomes
+			.lock()
+			.unwrap()
+			.push_back(Err(Error::ContextOverflow));
+		Executor::new(&backend)
+			.advance(&mut run, token, &mut NoVisibility)
+			.await
+			.unwrap();
+		run.context = serde_json::from_value(serde_json::to_value(&run.context).unwrap()).unwrap();
+		let requests = backend.0.requests.lock().unwrap();
+		assert_eq!(
+			media_history::accepted_page_images(requests.last().unwrap()).len(),
+			count
+		);
+	}
+	let failure = if counts.last() == Some(&0) {
+		context::recovery::Failure::ContextUnreducible
+	} else {
+		context::recovery::Failure::ContextRetryExhausted
+	};
+	for _ in 0..2 {
+		let error = Executor::new(&backend)
+			.advance(&mut run, token, &mut NoVisibility)
+			.await
+			.unwrap_err();
+		assert!(
+			matches!(error, Error::Context(reason) if reason == failure),
+			"{error:?}"
+		);
+		assert_eq!(backend.0.requests.lock().unwrap().len(), counts.len());
+	}
+	assert_eq!(run.context.recovery.retry_limit, limit);
+	assert_eq!(run.context.recovery.rejected.len(), counts.len());
+	assert!(run.context.accepted_page_images.is_empty());
+}
+
+#[tokio::test]
+async fn broker_body_refusal_delivers_only_the_accepted_prefix_without_summary() {
+	let (mut run, backend) = twenty_pages();
+	let token = run.lease_owner.unwrap();
+	backend
+		.0
+		.infer_outcomes
+		.lock()
+		.unwrap()
+		.push_back(Err(Error::BrokerRequestBodyTooLarge));
+	Executor::new(&backend)
+		.advance(&mut run, token, &mut NoVisibility)
+		.await
+		.unwrap();
+	assert!(run.context.accepted_page_images.is_empty());
+	assert_eq!(
+		run.context.recovery.rejected[0].rejection_class(),
+		"broker_request_body_too_large"
+	);
+	assert_eq!(
+		backend.0.usages.lock().unwrap()[0],
+		UsageOutcome::Rejected {
+			class: "broker_request_body_too_large".into()
+		}
+	);
+	Executor::new(&backend)
+		.advance(&mut run, token, &mut NoVisibility)
+		.await
+		.unwrap();
+	assert_eq!(backend.0.requests.lock().unwrap().len(), 2);
+	assert_eq!(run.context.accepted_page_images.len(), 1);
+	assert_eq!(run.context.accepted_page_images[0].page, 1);
+	assert_eq!(run.context.media_replay.omitted.len(), 19);
+	assert!(run.context.recovery.is_initial());
+}
+
+#[tokio::test]
+async fn incomplete_generation_bills_the_attempt_without_adopting_media_or_calls() {
+	let (mut run, backend) = twenty_pages();
+	let token = run.lease_owner.unwrap();
+	let reason = context::recovery::Failure::ModelContextWindowExceeded;
+	let usage = ReportedUsage {
+		input_tokens: Some(272001),
+		output_tokens: Some(10),
+		..Default::default()
+	};
+	backend
+		.0
+		.infer_outcomes
+		.lock()
+		.unwrap()
+		.push_back(Err(Error::TerminalResponse(
+			reason,
+			Box::new(ModelResponse {
+				reported: usage.clone(),
+				text: "partial".into(),
+				..Default::default()
+			}),
+		)));
+	let result = Executor::new(&backend)
+		.advance(&mut run, token, &mut NoVisibility)
+		.await;
+	assert!(
+		matches!(result,Err(Error::Context(r)) if r==reason),
+		"{result:?}"
+	);
+	assert_eq!(
+		backend.0.usages.lock().unwrap().as_slice(),
+		[UsageOutcome::Completed(usage)]
+	);
+	assert_eq!(backend.0.requests.lock().unwrap().len(), 1);
+	assert!(run.context.accepted_page_images.is_empty());
+	assert!(run.context.input_anchor.is_none());
+	assert!(run.context.recovery.is_initial());
+	assert!(!matches!(run.state, RunState::ToolCall(_)));
+}
+
+#[tokio::test]
+async fn singleton_guard_survives_acceptance_and_another_anchor_but_permits_changed_renditions() {
+	let first = page("book.pdf", 1, "version", "original");
+	let mut smaller = first.clone();
+	smaller.page_image = "smaller".into();
+	let (mut run, backend) = fixture_run(vec![ModelMedia::PageImage(first.clone())]);
+	let token = run.lease_owner.unwrap();
+	push_page_read(&mut run.context, &first);
+	backend
+		.0
+		.infer_outcomes
+		.lock()
+		.unwrap()
+		.push_back(Err(Error::ContextOverflow));
+	for _ in 0..2 {
+		Executor::new(&backend)
+			.advance(&mut run, token, &mut NoVisibility)
+			.await
+			.unwrap();
+	}
+	assert!(run.context.recovery.is_initial());
+	assert!(run.context.accepted_page_images.is_empty());
+	assert!(!run.context.rejected_media.is_empty());
+	for (image, allowed) in [(first, false), (smaller, true)] {
+		run.context = serde_json::from_value(serde_json::to_value(&run.context).unwrap()).unwrap();
+		push_page_read(&mut run.context, &image);
+		run.state = RunState::Thinking(ThinkingState {
+			selected_media: vec![ModelMedia::PageImage(image.clone())],
+			..Default::default()
+		});
+		Executor::new(&backend)
+			.advance(&mut run, token, &mut NoVisibility)
+			.await
+			.unwrap();
+		let requests = backend.0.requests.lock().unwrap();
+		let request = requests.last().unwrap();
+		assert_eq!(
+			media_history::accepted_page_images(request).contains(&image),
+			allowed
+		);
+		assert_eq!(run.context.accepted_page_images.contains(&image), allowed);
+		if !allowed {
+			assert!(
+				request
+					.input_body()
+					.to_string()
+					.contains("could not fit in the rejected request")
+			);
+			assert!(run.state.tool().unwrap().inferred_selected_media.is_empty());
+		}
+	}
+}
+
+struct FakePageReadTool;
+
+#[async_trait]
+impl ExecutionTool for FakePageReadTool {
+	fn specification(&self) -> aidash_domain::provider::ToolSpec {
+		aidash_domain::provider::ToolSpec {
+			name: "file_read".into(),
+			description: "Read page image".into(),
+			parameters: json!({
+				"type": "object",
+				"properties": {
+					"path": {"type": "string"},
+					"page": {"type": "integer"},
+					"representation": {"type": "string"}
+				},
+				"required": ["path", "page", "representation"]
+			}),
+		}
+	}
+
+	fn contract(&self) -> aidash_domain::tool::ToolContract {
+		use aidash_domain::tool::{
+			Concurrency, Continuation, DisclosureBoundary, ToolAuthorization, ToolBehavior,
+			ToolContract, ToolEffect, ToolIdentity, ToolReach,
+		};
+		ToolContract {
+			provider_owned: false,
+			identity: ToolIdentity::Builtin("builtin:file_read".into()),
+			authorization: ToolAuthorization {
+				flag: None,
+				core: None,
+				requirements: vec![],
+			},
+			behavior: ToolBehavior {
+				connection_request: false,
+				effect: ToolEffect::ReadOnly,
+				fitting: None,
+				continuation: Continuation::Ordinary,
+				catch_up: false,
+				media_pending: true,
+				yields_model_media: true,
+				tool_call_approval: false,
+				read_only_operation: false,
+				concurrency: Concurrency::Sequential,
+				exposure_update: false,
+				authority_change: false,
+			},
+			disclosure: DisclosureBoundary::Local,
+			reach: ToolReach::ReceiverMaterial,
+		}
+	}
+
+	fn replay_safe(&self) -> bool {
+		true
+	}
+
+	async fn invoke(&self, _: &Run, input: Value, _: &str) -> Result<Value> {
+		let path = input["path"].as_str().unwrap_or("book.pdf");
+		let p = input["page"].as_u64().unwrap_or(1) as u32;
+		Ok(json!({
+			"status": "completed",
+			"selection": page(path, p, "src-v1", &format!("img-{p}")),
+		}))
+	}
+}
+
+#[tokio::test]
+async fn twenty_sequential_media_selections_resolve_o_n_not_o_n_squared() {
+	let (mut run, backend) = fixture_run(vec![]);
+	backend
+		.0
+		.tools_map
+		.lock()
+		.unwrap()
+		.insert("file_read".into(), Arc::new(FakePageReadTool));
+	let calls: Vec<ToolCall> = (1..=20)
+		.map(|p| ToolCall {
+			id: format!("read-{p}"),
+			name: "file_read".into(),
+			arguments: json!({
+				"path": "book.pdf",
+				"page": p,
+				"representation": "page_image"
+			}),
+		})
+		.collect();
+	run.state = RunState::ToolCall(Box::new(ToolCallState {
+		wait_result: None,
+		connection: None,
+		response: ModelResponse {
+			tool_calls: calls,
+			..Default::default()
+		},
+		response_epoch: 1,
+		cursor: 0,
+		included_input_seq: 0,
+		request_window: 272_000,
+		request_tokens: 1_000,
+		finalizing: false,
+		abandoning: vec![],
+		media_inferred_seq_before_response: 0,
+		observed_input_seq_before_response: 0,
+		inferred_selected_media: vec![],
+		deferred_selected_media: vec![],
+		selected_media: vec![],
+		deferred_human_media: false,
+		media_inferred_through_seq: None,
+		media_intake_through_seq: 0,
+		required_run_message_reads: vec![],
+		references_read_at_inference: false,
+		run_message_catchup: false,
+		run_message_summary_end_seq: 0,
+		run_message_summary_limit: 0,
+		deferred_reads: ThinkingState::default(),
+		thread_read_plan: None,
+		skill_read_plan: None,
+		workspace_observation_plan: None,
+		home_approval: None,
+		approval: None,
+		batch_end: None,
+		mcp: None,
+	}));
+	let token = run.lease_owner.unwrap();
+	let mut steps = 0usize;
+	while matches!(run.state, RunState::ToolCall(_)) {
+		steps += 1;
+		assert!(steps <= 25, "tool execution did not converge");
+		Executor::new(&backend)
+			.advance(&mut run, token, &mut NoVisibility)
+			.await
+			.unwrap();
+	}
+	let batch_sizes = backend.0.model_media_batch_sizes.lock().unwrap().clone();
+	// Tool-time selection MUST resolve only the newly selected item on each
+	// tool call: 20 calls of size 1 (total 20), never 1+2+...+20 (210).
+	assert_eq!(batch_sizes, vec![1; 20]);
+	assert_eq!(batch_sizes.iter().sum::<usize>(), 20);
+	match &run.state {
+		RunState::Thinking(state) => assert_eq!(state.selected_media.len(), 20),
+		other => panic!("expected Thinking after 20 tool calls, got {other:?}"),
+	}
 }

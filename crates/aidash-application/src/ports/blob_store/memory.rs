@@ -106,6 +106,10 @@ impl BlobStore for MemoryBlobStore {
 			.retain(|(owner, _), _| owner != tenant);
 		Ok(())
 	}
+	fn guarantees_immutable_read_integrity(&self) -> bool {
+		// In-memory entries are verified on insert and never externally mutated.
+		true
+	}
 }
 
 #[cfg(test)]

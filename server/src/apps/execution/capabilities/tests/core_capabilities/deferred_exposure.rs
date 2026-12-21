@@ -1586,43 +1586,25 @@ async fn deferred_skill_source_reenters_thinking_after_a_retryable_provider_erro
 	d.close().await;
 }
 
-/// A provider-proven overflow reduces the Run's window. A successful retry
+/// The mandatory request cannot be resent unchanged. A successful retry
 /// clears the episode. Repeated rejection pauses the Run with a context reason.
 #[rstest::rstest]
-#[case::accepted(true)]
-#[case::repeated(false)]
 #[tokio::test]
-async fn provider_context_overflow_recovers_or_pauses_the_run(
-	#[case] accepts_retry: bool,
+async fn provider_context_overflow_pauses_on_the_minimum_request(
 	#[future] scripted_core: Deferred,
 ) {
 	let d = Box::pin(scripted_core).await;
-	let mut attempted = false;
-	d.script(move |_, _| {
-		if attempted && accepts_retry {
-			return Reply::Text("Completed after the context overflow.");
-		}
-		attempted = true;
-		Reply::ContextOverflow
-	});
+	d.script(|_, _| Reply::ContextOverflow);
 	let run = d.delegate(d.c.task, "1.1.0").await;
 	let end = d.drive(run.id).await;
-	assert!(end.context.recovery.window_permille < 1000, "{end:?}");
-	let calls = d.requests().len();
-	if accepts_retry {
-		completed(&end);
-		assert_eq!(calls, 2);
-		assert_eq!(end.context.recovery.overflow_attempts, 0);
-	} else {
-		assert_eq!(end.control, RunControl::Paused, "{end:?}");
-		assert_eq!(
-			end.recovery.context_reason,
-			Some(aidash_domain::context::recovery::Failure::OverflowRetriesExhausted)
-		);
-		assert!((2..=3).contains(&calls), "{calls} provider requests");
-		d.step().await;
-		assert_eq!(d.requests().len(), calls, "a paused Run cannot retry");
-	}
+	assert_eq!(end.control, RunControl::Paused);
+	assert_eq!(end.context.recovery.rejected.len(), 1);
+	assert_eq!(
+		end.recovery.context_reason,
+		Some(aidash_domain::context::recovery::Failure::ContextUnreducible)
+	);
+	d.step().await;
+	assert_eq!(d.requests().len(), 1);
 	d.close().await;
 }
 

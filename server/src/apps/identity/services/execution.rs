@@ -4149,7 +4149,7 @@ impl Guard {
 	pub async fn human_message_media(
 		&self,
 		store: &Store,
-		messages: &[(i64, Uuid, usize)],
+		messages: &[(i64, Uuid)],
 		model: &crate::registry::ModelConfig,
 	) -> Result<HumanMediaBatch> {
 		let mut access = self.access.write().await;

@@ -1022,7 +1022,7 @@ impl ExecutionAuthority for Bench {
 	}
 	async fn human_message_media(
 		&self,
-		_messages: &[(i64, Uuid, usize)],
+		_messages: &[(i64, Uuid)],
 		_model: &ModelConfig,
 	) -> Result<HumanMediaBatch> {
 		unexpected("ExecutionAuthority.human_message_media")
@@ -1178,9 +1178,6 @@ impl ExecutionEnvironment for Bench {
 	}
 
 	async fn run_message_limit(&self, _run: &Run) -> Result<usize> {
-		Ok(16000)
-	}
-	async fn run_request_headroom(&self, _run: &Run) -> Result<usize> {
 		Ok(16000)
 	}
 	async fn deliver_run_messages(&self, _run: &Run) -> Result<()> {

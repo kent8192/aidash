@@ -177,9 +177,8 @@ fn declared_mixed_sources_place_independently_and_defaults_keep_request_bytes() 
 			window: 100_000,
 			instructions: "trusted instructions",
 			tools: &[],
-			reply_room: 128,
+
 			projection: &projection,
-			estimate: crate::provider::estimate::EstimateSnapshot::conservative(0),
 		};
 		let default = placed(
 			"default",
@@ -285,12 +284,11 @@ fn final_budget_drops_optional_envelopes_without_treating_equal_history_as_deliv
 			window: 12_000,
 			instructions: "trusted instructions",
 			tools: &[],
-			reply_room: 128,
+
 			projection: &projection,
-			estimate: crate::provider::estimate::EstimateSnapshot::conservative(0),
 		};
 		let request = budget.request(&context, &json!({}));
-		request.ensure_fits(12_000).unwrap();
+		assert!(request.projection_bytes() <= 12_000);
 		assert!(
 			serde_json::to_string(&request.context)
 				.unwrap()
@@ -306,8 +304,8 @@ fn final_budget_drops_optional_envelopes_without_treating_equal_history_as_deliv
 		let mandatory = budget.request(&context, &json!({}));
 		assert!(declared_present(&mandatory, &item));
 		assert!(
-			mandatory.ensure_fits(12_000).is_err(),
-			"mandatory receipt obligations must fail closed instead of disappearing"
+			mandatory.projection_bytes() > 12_000,
+			"mandatory sources survive beyond the planning quota"
 		);
 	}
 }

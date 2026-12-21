@@ -49,6 +49,14 @@ pub trait ModelCatalog: Send + Sync {
 	}
 }
 
+/// Sink receiving streamed request bytes for disk-backed Closing Extraction
+/// capture (ADR 0246). Implementations never retain the request body in RAM.
+pub trait RequestCaptureSink: Send {
+	fn write_chunk(&mut self, bytes: &[u8]) -> Result<()>;
+	fn finish(self: Box<Self>) -> Result<()>;
+	fn abort(self: Box<Self>);
+}
+
 /// Receives sanitized Inference Progress while an adapter streams. `offer`
 /// never blocks inference; implementations coalesce or drop under pressure.
 pub trait InferenceProgressSink: Send + Sync {
@@ -67,6 +75,18 @@ pub trait InferenceProgressSink: Send + Sync {
 		_body: &serde_json::Value,
 		_session: Option<&str>,
 	) {
+	}
+	/// Begin streaming a text-only Closing Extraction capture straight to disk
+	/// (ADR 0246). Returns `None` when disabled or when the disk spool is full
+	/// (spool exhaustion never fails ordinary inference).
+	fn begin_request_capture(
+		&self,
+		_wire: aidash_domain::model::WireApi,
+		_provider: &str,
+		_session: Option<&str>,
+		_content_length: u64,
+	) -> Option<Box<dyn RequestCaptureSink>> {
+		None
 	}
 	fn replay_request(
 		&self,

@@ -180,6 +180,8 @@ pub enum Error {
 	DeciderOutage,
 	#[error("the provider reported that the request exceeded its context window")]
 	ContextOverflow,
+	#[error("The Enterprise Broker rejected the request body before sending it to the provider")]
+	BrokerRequestBodyTooLarge,
 	#[error("Kubernetes observations unavailable; check service account and API connectivity")]
 	OrchestrationUnavailable,
 	/// A call to an outside service failed (ADR 0196); see
@@ -220,6 +222,8 @@ pub enum Error {
 	},
 	#[error("OpenRouter returned {status}: {reason}")]
 	ProviderRejected { status: u16, reason: String },
+	#[error("{reason}")]
+	ProviderInputTooLarge { status: u16, reason: String },
 	/// A Plan Connection could not serve a call (ADR 0007); never retried.
 	#[error("{0}")]
 	Plan(#[from] aidash_domain::plan_connections::Failure),
@@ -379,11 +383,12 @@ impl Error {
 			Self::DeciderOutage | Self::NodeUnreachable { .. } => {
 				(StatusCode::SERVICE_UNAVAILABLE, self.to_string())
 			}
+			Self::BrokerRequestBodyTooLarge => (StatusCode::PAYLOAD_TOO_LARGE, self.to_string()),
 			Self::ContextOverflow => (
 				StatusCode::BAD_REQUEST,
 				"the request exceeded the model context window".into(),
 			),
-			Self::ProviderRejected { status, .. } => (
+			Self::ProviderRejected { status, .. } | Self::ProviderInputTooLarge { status, .. } => (
 				StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_GATEWAY),
 				self.to_string(),
 			),
@@ -874,7 +879,11 @@ impl From<aidash_application::Error> for Error {
 				Self::Context(reason)
 			}
 			ApplicationError::SummaryExhausted(block) => Self::SummaryExhausted(block),
+			ApplicationError::BrokerRequestBodyTooLarge => Self::BrokerRequestBodyTooLarge,
 			ApplicationError::ContextOverflow => Self::ContextOverflow,
+			ApplicationError::ProviderInputTooLarge { status, reason } => {
+				Self::ProviderInputTooLarge { status, reason }
+			}
 			ApplicationError::DeciderOutage => Self::DeciderOutage,
 			ApplicationError::ProjectionRetired(reason) => Self::ProjectionRetired(reason),
 			ApplicationError::SemanticUnavailable => Self::SemanticUnavailable,
@@ -1102,7 +1111,11 @@ impl From<Error> for aidash_application::Error {
 			Error::Context(reason) => Self::Context(reason),
 			Error::SummaryExhausted(block) => Self::SummaryExhausted(block),
 			Error::DeciderOutage => Self::DeciderOutage,
+			Error::BrokerRequestBodyTooLarge => Self::BrokerRequestBodyTooLarge,
 			Error::ContextOverflow => Self::ContextOverflow,
+			Error::ProviderInputTooLarge { status, reason } => {
+				Self::ProviderInputTooLarge { status, reason }
+			}
 			Error::ProjectionRetired(reason) => Self::ProjectionRetired(reason),
 			Error::MediaRouteUnavailable { model, candidates } => {
 				Self::MediaRouteUnavailable { model, candidates }

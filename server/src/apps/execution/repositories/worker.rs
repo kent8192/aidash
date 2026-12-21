@@ -610,6 +610,11 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		},
 		// The harness owns bounded compact-and-retry; an overflow that escapes
 		// it has exhausted recovery and must pause rather than transport-retry.
+		NativeError::BrokerRequestBodyTooLarge => ExecutionFailure::Inference {
+			transport: false,
+			status: Some(413),
+			message: error.to_string(),
+		},
 		NativeError::ContextOverflow => ExecutionFailure::Context(
 			aidash_domain::context::recovery::Failure::OverflowRetriesExhausted,
 		),
@@ -662,7 +667,8 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 			retry_after: throttle.retry_after,
 			message: error.to_string(),
 		},
-		NativeError::ProviderRejected { status, .. } => ExecutionFailure::Inference {
+		NativeError::ProviderRejected { status, .. }
+		| NativeError::ProviderInputTooLarge { status, .. } => ExecutionFailure::Inference {
 			transport: false,
 			status: Some(*status),
 			message: error.to_string(),

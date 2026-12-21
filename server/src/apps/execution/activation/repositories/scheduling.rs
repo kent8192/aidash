@@ -374,7 +374,9 @@ pub(crate) fn terminal_task_reasons(task: Uuid) -> [String; 5] {
 pub(crate) fn team_wait_event_condition(tasks: &[Uuid]) -> Condition {
 	let mut reasons = Condition::any().add(deliverable_duty_event_condition());
 	for &task in tasks {
-		reasons = reasons.add(Expr::col("reason").is_in(terminal_task_reasons(task)));
+		reasons = reasons
+			.add(Expr::col("reason").is_in(terminal_task_reasons(task)))
+			.add(Expr::col("reason").eq(format!("context_retry_exhausted:{task}")));
 	}
 	reasons
 }
@@ -592,7 +594,10 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 		cursor: i64,
 		tasks: &[Uuid],
 	) -> aidash_application::Result<Option<DateTime<Utc>>> {
-		let reasons = team_wait_event_condition(tasks);
+		let mut reasons = team_wait_event_condition(tasks);
+		// Retry Interventions are already routed to this task's creator or
+		// delegator. A Work Queue item need not be in the plan wait set.
+		reasons = reasons.add(Expr::col("reason").like("context_retry_exhausted:%"));
 		let (sql, values) = Query::select()
 			.column(Alias::new("created_at"))
 			.from(Alias::new("run_activations"))
@@ -632,6 +637,10 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 					.add(
 						Expr::col((Alias::new("run_activations"), Alias::new("reason")))
 							.like("thread_task:%"),
+					)
+					.add(
+						Expr::col((Alias::new("run_activations"), Alias::new("reason")))
+							.like("context_retry_exhausted:%"),
 					)
 					.add(deliverable_duty_event_condition()),
 			)

@@ -697,6 +697,29 @@ fn binary_media(media_type: &str) -> bool {
 /// beside it (#1168). The request body still carries the whole image: no size
 /// of Aidash's own bounds it, and a provider that refuses it says so as
 /// `provider_input_too_large` (#1168 decision 12, ADR 0146).
+/// Metadata-only lookup for a selected Drive image (no full bytes loaded, ADR 0246).
+pub(crate) async fn model_file_metadata(
+	access: &mut Access,
+	selection: &aidash_domain::media::DriveFileSelection,
+) -> Result<aidash_domain::drive::File> {
+	if !db::source_visible(access, selection.drive_entry).await? {
+		return Err(Error::Forbidden);
+	}
+	let tenant = access.identity.tenant.clone();
+	let query = db::select("drive_entries", &tenant)
+		.and_where(db::col("id").eq(Expr::value(selection.drive_entry)))
+		.to_owned();
+	let file = db::rows::<db::Entry>(access.tx.as_mut(), &query)
+		.await?
+		.pop()
+		.ok_or_else(|| Error::NotFound("Drive file not found".into()))?
+		.file;
+	if file.digest != selection.expected_digest || !file.media_type.starts_with("image/") {
+		return Err(Error::Conflict("Drive model image changed".into()));
+	}
+	Ok(file)
+}
+
 pub(crate) async fn model_file(
 	store: &Store,
 	access: &mut Access,

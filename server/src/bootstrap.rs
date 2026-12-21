@@ -1004,14 +1004,24 @@ impl RuntimeTasks {
 		if worker_count > 0 {
 			let admission = &worker_runtime.store.step_admission;
 			let effective = worker_count.min(admission.steps());
+			let mem = admission.memory();
+			let spool = admission.spool();
 			tracing::info!(
 				worker_count,
 				effective,
 				work_pool = worker_runtime.store.pool.usage().max,
+				work_steps = admission.work_steps(),
 				step_connections = admission.weight(),
-				"worker slots: {effective} steps run at once (Step Admission: {} Work connections at {} per step)",
+				working_memory_ceiling_bytes = mem.ceiling_bytes(),
+				step_memory_bytes = admission.step_memory_bytes(),
+				spool_dir = ?spool.directory(),
+				spool_limit_bytes = spool.ceiling_bytes(),
+				"worker slots: {effective} steps run at once (Step Admission: {} Work connections at {} per step, {} working-memory bytes at {} per step, spool limit {} bytes)",
 				worker_runtime.store.pool.usage().max,
 				admission.weight(),
+				mem.ceiling_bytes(),
+				admission.step_memory_bytes(),
+				spool.ceiling_bytes(),
 			);
 		}
 		for _ in 0..worker_count {
@@ -3400,7 +3410,18 @@ pub(crate) fn admitted_model_provider(
 	tenant: String,
 	maintenance: Option<aidash_application::provider_access::MaintenancePurpose>,
 ) -> Result<Arc<dyn aidash_application::ports::ModelProvider>> {
-	aidash_integrations::inference::salted_provider(
+	admitted_model_provider_with_media(store, config, run, tenant, maintenance, None)
+}
+
+pub(crate) fn admitted_model_provider_with_media(
+	store: &Store,
+	config: aidash_domain::model::ModelConfig,
+	run: Option<uuid::Uuid>,
+	tenant: String,
+	maintenance: Option<aidash_application::provider_access::MaintenancePurpose>,
+	media_opener: Option<Arc<dyn aidash_application::ports::execution::media::MediaOpener>>,
+) -> Result<Arc<dyn aidash_application::ports::ModelProvider>> {
+	aidash_integrations::inference::salted_provider_with_media(
 		store.provider_clients.clone(),
 		config,
 		Arc::new(
@@ -3418,6 +3439,7 @@ pub(crate) fn admitted_model_provider(
 			inference: None,
 		},
 		store.cache_salt.clone(),
+		media_opener,
 	)
 	.map_err(Into::into)
 }

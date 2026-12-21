@@ -623,13 +623,10 @@ async fn adoption_requires_an_open_attempt_and_its_journaled_range(
 }
 
 /// Source checkpoints adopt their stored revision and retain the lease so
-/// the same step can continue after a pinned estimate or thread recovery.
+/// the same step can continue after thread recovery.
 #[rstest::rstest]
-#[case::estimate(false)]
-#[case::thread_recovered(true)]
 #[tokio::test]
 async fn a_source_checkpoint_is_durable_and_keeps_the_lease(
-	#[case] recovered: bool,
 	#[future(awt)]
 	#[from(native_application)]
 	fixture: ApplicationFixture,
@@ -645,38 +642,28 @@ async fn a_source_checkpoint_is_durable_and_keeps_the_lease(
 		.save_run(&TEST_FIXTURE, &run, worker, "execution.sources_observed")
 		.await
 		.unwrap();
-	let snapshot =
-		aidash_domain::provider::estimate::EstimateSnapshot::calibrated(run.step, 250_000, 20);
-	run.context.estimate.snapshot = Some(snapshot);
 	let revision = run.revision;
 	// Act
-	if recovered {
-		run.recovery.degraded.recovered();
-		ExecutionStore::recover_sources(&f.store.for_run(TEST_FIXTURE), &mut run, worker)
-			.await
-			.unwrap();
-	} else {
-		ExecutionStore::pin_estimate(&f.store.for_run(TEST_FIXTURE), &mut run, worker)
-			.await
-			.unwrap();
-	}
+	run.recovery.degraded.recovered();
+	ExecutionStore::recover_sources(&f.store.for_run(TEST_FIXTURE), &mut run, worker)
+		.await
+		.unwrap();
 	// Assert: the saved revision is adopted, the lease still admits the step's
-	// next save, and a reload reads the snapshot.
+	// next save, and a reload sees recovery.
 	assert_eq!(run.revision, revision + 1);
-	assert_eq!(run.recovery.degraded.outage, !recovered);
+	assert!(!run.recovery.degraded.outage);
 	f.store
 		.save_run(&TEST_FIXTURE, &run, worker, "execution.sources_observed")
 		.await
 		.unwrap();
-	assert_eq!(
-		f.store
+	assert!(
+		!f.store
 			.run(&TEST_FIXTURE, run.id)
 			.await
 			.unwrap()
-			.context
-			.estimate
-			.snapshot,
-		Some(snapshot)
+			.recovery
+			.degraded
+			.outage
 	);
 	f.store
 		.release_lease(&TEST_FIXTURE, run.id, worker)

@@ -275,6 +275,8 @@ jobs:
           scripts/build-test-postgres.sh
           export AIDASH_CAPABILITY_PROFILE="$RUNNER_TEMP/attachment-copy-profile.json"
           jq -n --arg storage "$RUNNER_TEMP/attachment-copy-storage" '{admission:true,storage:$storage}' > "$AIDASH_CAPABILITY_PROFILE"
+          export AIDASH_WORKER_SPOOL_DIR="$RUNNER_TEMP/attachment-copy-spool" AIDASH_WORKER_SPOOL_MAX_BYTES=1073741824
+          mkdir -p "$AIDASH_WORKER_SPOOL_DIR"
           for attempt in {1..20}; do
             echo "Concurrent attachment copies, pass $attempt"
             cargo test --locked --test execution_authorization subnode_end_waits_for_a_call_in_progress -- --test-threads=4
@@ -380,6 +382,8 @@ jobs:
           profile=$(mktemp -d)
           printf '{"admission":true,"storage":"%s/storage","outbound_origins":["https://example.com"]}' "$profile" > "$profile/profile.json"
           export AIDASH_CAPABILITY_PROFILE="$profile/profile.json"
+          export AIDASH_WORKER_SPOOL_DIR="$profile/spool" AIDASH_WORKER_SPOOL_MAX_BYTES=1073741824
+          mkdir -p "$AIDASH_WORKER_SPOOL_DIR"
           export RUST_TEST_THREADS=2 RUST_MIN_STACK=8388608
           cargo test --locked --manifest-path enterprise/Cargo.toml --workspace
   enterprise-web:
