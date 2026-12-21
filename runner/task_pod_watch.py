@@ -494,18 +494,25 @@ class TaskPodWatch:
             ready = any(c.get('type') == 'Ready' and c.get('status') == 'True'
                         for c in status.get('conditions') or [])
         ready = ready and not meta.get('deletionTimestamp')
+        checked = ready
         if ready and not protocol_supported((meta.get('annotations') or {}).get(
                 'aidash.run/helper-protocol', LEGACY_HELPER_PROTOCOL)):
             ready = False
-        if ready:
-            task_pods = getattr(self.runner, 'task_pods', None)
-            execution_pods = getattr(self.runner, 'execution_pods', None)
-            if task_pods is not None and execution_pods is not None and hasattr(task_pods, 'helper_verification_status'):
-                verification, _ = task_pods.helper_verification_status(pod, execution_pods.config)
-                if verification != 'verified':
-                    ready = False
+        task_pods = getattr(self.runner, 'task_pods', None)
+        execution_pods = getattr(self.runner, 'execution_pods', None)
+        if ready and task_pods is not None and execution_pods is not None and hasattr(task_pods, 'helper_verification_status'):
+            verification, _ = task_pods.helper_verification_status(pod, execution_pods.config)
+            if verification != 'verified':
+                # Pending/transport failures block admission but prove no incompatibility.
+                checked = verification == 'refused'
+                ready = False
+        base = None
+        if checked and task_pods is not None and hasattr(task_pods, 'base_observation'):
+            base = task_pods.base_observation(pod, ready)
+            if base is not None:
+                ready = ready and base['compatible']
         claim = claims.get(claim_name_of(pod))
-        return {
+        row = {
             'pod_id': pod_id,
             'task_layer_id': layer,
             'pod_generation': pod_generation,
@@ -517,6 +524,9 @@ class TaskPodWatch:
             'reservation': TaskPods._reservation_reading(pod),
             'capacity': TaskPods._capacity_reading(pod),
         }
+        if base is not None:
+            row['base'] = base
+        return row
 
     def warm_pool_size(self):
         """Warm Pod count per active Scratch Space from config (u8, default 2)."""

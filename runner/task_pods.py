@@ -17,7 +17,8 @@ import time
 from pathlib import Path
 from uuid import UUID, uuid5
 
-from helper_protocol import BINARY, execution_container, release, rust_pod, verify_pod
+from helper_protocol import (BINARY, IMAGE_BINARY, execution_container,
+                             protocol_supported, release, rust_pod, verify_pod)
 from runner_log import get_logger
 
 log = get_logger('task_pods')
@@ -1712,6 +1713,55 @@ class TaskPods:
                 return 'resize_deferred'
         return None
 
+    def base_observation(self, pod, compatible):
+        from control import scratch_resource_name
+        from helper_protocol import _extract_digest
+
+        statuses = (pod.get('status') or {}).get('containerStatuses') or []
+        status = next((c for c in statuses if c.get('name') == 'execution'), {})
+        digest = _extract_digest(status.get('imageID') or '')
+        uid = (pod.get('metadata') or {}).get('uid')
+        if not digest or not uid:
+            return None
+        config = self.runner.execution_pods.config
+        pending = execution_container(pod).get('image') != config.get('helper_image')
+        processes = []
+        first = deadline = None
+        binding, _ = self._bound_pod(pod)
+        if binding is not None:
+            scratch = allocation_key(binding)
+            controller = self.controller(binding)
+            paths = controller._space_journal_paths(scratch)
+            with controller.lock:
+                for path in paths:
+                    details = controller.journal_metadata.get(path.name)
+                    if not details:
+                        continue
+                    _, _, _, background, end, active, owner, version = details
+                    if active and owner == uid:
+                        compatible = compatible and protocol_supported(version)
+                        processes.append(dict(
+                            operation_id=path.stem.removesuffix('.left'),
+                            background=background,
+                            deadline=int(end) if end is not None else None,
+                        ))
+            if pending or not compatible:
+                space = controller._read_space_state_by_name(scratch_resource_name(scratch)) or {}
+                if space.get('base_update_uid') == uid and 'base_update_since' in space:
+                    first = int(space['base_update_since'])
+                    deadline = first + 86400
+        return dict(
+            pod_uid=uid,
+            base_digest=digest,
+            compatible=compatible,
+            compatibility_status='compatible' if compatible else 'incompatible',
+            update_pending=pending,
+            first_update_detected_at=first,
+            update_deadline=deadline,
+            immediate_update_requested=bool(config.get('base_apply_immediately', False)),
+            live_processes=processes,
+        )
+
     def _helper_verification_key(self, pod, config):
         meta = pod.get('metadata', {})
         container = execution_container(pod)
@@ -1727,7 +1777,7 @@ class TaskPods:
             status.get('imageID') or '',
             rust_pod(pod),
             config.get('helper_image'),
-            config.get('helper_base_abi', os.getenv('AIDASH_HELPER_BASE_ABI', 'python')),
+            config.get('helper_base_abi') or os.getenv('AIDASH_HELPER_BASE_ABI') or '',
             required_key,
         )
 
@@ -1779,6 +1829,7 @@ class TaskPods:
                      if present.get(key[0]) != key[1]]
             for key in stale:
                 self.helper_verifications.pop(key, None)
+
 
     def service(self, live, now=None):
         """Apply D13 (readiness deadline) and D4-D6 (resize) each tick."""
@@ -2111,7 +2162,7 @@ def select_image_source(runner, config):
                 {
                     'name': 'probe',
                     'image': image,
-                    'command': [BINARY, 'probe', 'image-volume', '/image'] if static else [
+                    'command': [IMAGE_BINARY, 'probe', 'image-volume', '/image'] if static else [
                         'python3',
                         '-I',
                         '-c',

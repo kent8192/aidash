@@ -240,7 +240,7 @@ def archive_command(controller, name, stint, action="read-layer"):
     manifest = json.dumps(binding, sort_keys=True)
     reader = 'layer-read-' + stint
     claim = controller.config['claim_name']
-    from helper_protocol import BINARY, release
+    from helper_protocol import IMAGE_BINARY, release
     config = controller.config
     static = release(config)[0] == 'rust'
     claim_obj = controller._get('pvc', claim)
@@ -280,7 +280,7 @@ def archive_command(controller, name, stint, action="read-layer"):
                 {
                     'name': 'reader',
                     'image': config['helper_image'],
-                    'command': [BINARY, 'checkpoint', 'wait', '1850'] if static else ['sleep', '1850'],
+                    'command': [IMAGE_BINARY, 'checkpoint', 'wait', '1850'] if static else ['sleep', '1850'],
                     'env': [{'name': 'AIDASH_CHECKPOINT_PLACEMENT', 'value': manifest}],
                     'resources': {'limits': {'cpu': '250m', 'memory': '128Mi'}},
                     'securityContext': {
@@ -327,7 +327,7 @@ def archive_command(controller, name, stint, action="read-layer"):
                 '-c',
                 'reader',
                 '--',
-                *([BINARY, 'checkpoint'] if static else ['python3', '-I', '/opt/aidash/layer_checkpoint.py']),
+                *([IMAGE_BINARY, 'checkpoint'] if static else ['python3', '-I', '/opt/aidash/layer_checkpoint.py']),
                 action,
                 manifest,
                 str(int(time.time()) + READER_START_SECONDS),

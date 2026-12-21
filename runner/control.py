@@ -1968,11 +1968,15 @@ class Handler(BaseHTTPRequestHandler):
             return dict(scratch_space_id=space, pod_uid=None, cause=None, asked=None, detail=None)
         if self.command == 'GET' and path in ('/v3/health', '/v2/health'):
             from helper_protocol import health
+            observations = [dict(row['base'], generation=row['pod_generation'], pod_id=row['pod_id'])
+                            for row in runner.task_pods.watch.snapshot()['pods']
+                            if 'base' in row]
             info = health(runner.execution_pods.config)
             release_error = info.get('helper_release_error')
             error = getattr(runner.execution_pods, 'admission_error', None) or release_error
             verified = bool(runner.execution_pods.admitted) and not release_error
             return {'protocol': 'aidash-runner/3', 'verified': verified,
+                    **({'pod_bases': observations} if observations else {}),
                     'error': error, **info}
         if self.command == 'GET' and path == '/v3/task-pods/observations':
             # The server's poll of the Runner observations (#1731). `boot` is

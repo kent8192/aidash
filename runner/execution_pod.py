@@ -3,7 +3,7 @@ from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor
 from subprocess import TimeoutExpired
 from threading import Lock, RLock, Thread
-from helper_protocol import (BINARY, HELPER_PROTOCOL, LEGACY_HELPER_PROTOCOL, protocol_supported,
+from helper_protocol import (BINARY, IMAGE_BINARY, HELPER_PROTOCOL, LEGACY_HELPER_PROTOCOL, protocol_supported,
                              release, rust_pod, verify_pod)
 from runner_log import get_logger, logfmt
 
@@ -96,7 +96,7 @@ def helper_command(*args):
 
 def prepare_command(static):
     if static:
-        return [BINARY, 'prepare']
+        return [IMAGE_BINARY, 'prepare']
     return ['python3', '-I', '-c',
             "import runpy, sys; from pathlib import Path; "
             "Path('/opt/aidash/system_changes.py').is_file() or sys.exit(78); "
@@ -1485,7 +1485,7 @@ class ExecutionPodController:
                         continue
                     if container_name == 'helpers':
                         waiting = self.backend.kube(['exec', name, '-c', 'helpers', '--'] +
-                            ([BINARY, 'prepare', 'guard-waiting'] if rust_pod(pod) else ['python3', '-c',
+                            ([IMAGE_BINARY, 'prepare', 'guard-waiting'] if rust_pod(pod) else ['python3', '-c',
                             "from pathlib import Path;raise SystemExit(not Path('/helpers/.guard-waiting').is_file())"]),
                             check=False)
                         if waiting.returncode:
@@ -1496,7 +1496,7 @@ class ExecutionPodController:
                                        scratch_space_id=settings.get('scratch_space_id'))
                     if container_name == 'helpers':
                         self.backend.kube(['exec', name, '-c', 'helpers', '--'] +
-                                          ([BINARY, 'prepare', 'guard-ready', str(limit)] if rust_pod(pod) else ['python3', '-c',
+                                          ([IMAGE_BINARY, 'prepare', 'guard-ready', str(limit)] if rust_pod(pod) else ['python3', '-c',
                                            "from pathlib import Path;import sys;"
                                            "p=Path('/helpers/.guard-ready');"
                                            "t=p.with_suffix('.tmp');t.write_text(sys.argv[1]);t.replace(p)", str(limit)]))
@@ -1627,7 +1627,7 @@ class ExecutionPodController:
                      'print(json.dumps({"connected":ok}))')
             def connect(target, container, ip):
                 static = rust_pod(pod) if container == 'execution' else release(self.config)[0] == 'rust'
-                prefix = [BINARY, 'network-canary', 'connect'] if static else ['python3', '-I', '-c', probe]
+                prefix = [BINARY if container == 'execution' else IMAGE_BINARY, 'network-canary', 'connect'] if static else ['python3', '-I', '-c', probe]
                 result = self.backend.kube(['exec', target, '-c', container, '--', *prefix, ip, str(port)])
                 return json.loads(result.stdout)['connected']
             if connect(name, 'execution', '127.0.0.1') is not True:
@@ -1667,7 +1667,7 @@ class ExecutionPodController:
         canary_name = canary['metadata']['name']
 
         def canary_exec(action, source, *args):
-            prefix = ([BINARY, 'network-canary', action] if release(self.config)[0] == 'rust'
+            prefix = ([IMAGE_BINARY, 'network-canary', action] if release(self.config)[0] == 'rust'
                       else ['python3', '-I', '-c', source])
             return self.backend.kube(['exec', canary_name, '-c', 'canary', '--', *prefix, *args])
 
@@ -1775,7 +1775,7 @@ print(json.dumps(r))'''
                      if container.get('name') == 'execution'), None)
 
     def _pod_update_due(self, scratch_id, pod, current, *, held=None):
-        from control import scratch_resource_name
+        import json
         if not pod:
             return False
         annotations = pod.get('metadata', {}).get('annotations', {})
@@ -1791,12 +1791,18 @@ print(json.dumps(r))'''
         if any(pending and record_uid == uid and not protocol_supported(protocol)
                for _, _, _, _, _, pending, record_uid, protocol in filter(None, observations)):
             return True
+        decision = self.backend.root / 'base-update.json'
+        update = json.loads(decision.read_bytes()) if decision.is_file() else None
+        if update and update['pod_uid'] == uid and update['replace']:
+            return True
         configured_base = self.config.get('helper_image')
         actual_base = self._pod_base_image(pod)
         if not configured_base or not actual_base or configured_base == actual_base:
             return False
         if self.config.get('base_apply_immediately', False):
             return True
+        if update and update['pod_uid'] == uid:
+            return current >= update['update_deadline']
         if held is None:
             held = self._background_hold(scratch_id, current)
         if not held:
@@ -5616,7 +5622,7 @@ def network_canary_manifests(config, node, nonce):
                     'enableServiceLinks': False, 'hostNetwork': False, 'hostPID': False, 'hostIPC': False,
                     'terminationGracePeriodSeconds': 1,
                     'containers': [{'name': 'canary', 'image': config['helper_image'],
-                                    'command': [BINARY, 'network-canary', 'serve', '18080', '18081', nonce]
+                                    'command': [IMAGE_BINARY, 'network-canary', 'serve', '18080', '18081', nonce]
                                     if release(config)[0] == 'rust' else ['python3', '-I', '-c', Path(__file__).with_name('network_canary.py').read_text(encoding='utf-8'),
                                                 '18080', '18081', nonce],
                                     'securityContext': security,

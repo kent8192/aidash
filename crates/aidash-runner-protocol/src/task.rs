@@ -150,6 +150,32 @@ pub struct Deleted {
 	pub deleted: bool,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BaseObservation {
+	pub pod_uid: Uuid,
+	pub base_digest: String,
+	pub compatible: bool,
+	#[serde(default)]
+	pub update_pending: bool,
+	#[serde(default)]
+	pub immediate_update_requested: bool,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub first_update_detected_at: Option<i64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub compatibility_status: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub update_deadline: Option<i64>,
+	pub live_processes: Vec<LiveProcess>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LiveProcess {
+	pub operation_id: Uuid,
+	pub background: bool,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub deadline: Option<i64>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Reservation {
 	pub cpu_millis: u32,
@@ -465,6 +491,8 @@ pub struct SnapshotPod {
 	pub reservation: Option<Reservation>,
 	/// `unschedulable` or `resize_deferred`.
 	pub capacity: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub base: Option<BaseObservation>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

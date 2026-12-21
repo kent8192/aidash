@@ -5,9 +5,10 @@
 use super::*;
 use crate::database::sweep;
 use aidash_application::{
-	ports::capabilities::runner::RunnerTransport as _,
+	ports::capabilities::{execution_pod::task::BaseObservation, runner::RunnerTransport as _},
 	tenancy::{DeploymentScopeReason, TenancyScope},
 };
+use aidash_domain::scratch::base_update::BaseUpdate;
 use aidash_domain::scratch::lifecycle::observation::ORPHAN_VOLUME_GRACE;
 use aidash_domain::scratch::lifecycle::{
 	Ignored, Incarnation, Observation, ObservationKind, PodEndReason,
@@ -90,6 +91,9 @@ struct SnapshotPod {
 	/// Why the node cannot take or grow the Pod (#1503); absent when it can.
 	#[serde(default)]
 	capacity: Option<PodCapacityReport>,
+	/// Observed base-image compatibility and update window (ADR 0235).
+	#[serde(default)]
+	base: Option<BaseObservation>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -162,6 +166,8 @@ pub(super) struct Report {
 	/// Present for a snapshot entry: why the node cannot take or grow the
 	/// Pod, or `None` when it can.
 	pub(super) capacity: Option<Option<PodCapacityReport>>,
+	/// Present for a snapshot entry when the Runner observed base-image metadata.
+	pub(super) base: Option<BaseObservation>,
 }
 
 impl Report {
@@ -170,6 +176,7 @@ impl Report {
 			observation,
 			reservation: None,
 			capacity: None,
+			base: None,
 		}
 	}
 }
@@ -259,6 +266,7 @@ pub(crate) async fn poll(store: &Store) -> Result<()> {
 			},
 			reservation: pod.reservation,
 			capacity: Some(pod.capacity),
+			base: pod.base.clone(),
 		});
 	}
 	let recorded = recorded_nodes(&pods)?;
@@ -724,21 +732,39 @@ pub(super) async fn ingest(
 			}
 			let tenant = rows.layer.tenant.clone();
 			let task = rows.layer.task_id;
-			let applied =
+			let mut applied =
 				lifecycle::apply_rows(tx, rows, &Event::Observed(observation.clone()), now).await?;
 			if applied.step.ignored.is_none() {
 				record_capacity(tx, &tenant, task, current, report).await?;
+				if current
+					&& matches!(observation.kind, ObservationKind::PodStarted { .. })
+					&& let Some(base) = &report.base
+					&& let Some(pod_row) = applied.rows.pod.as_mut()
+					&& let Some(stop_at) = apply_base_update_decision(pod_row, base, now)?
+				{
+					lifecycle::apply_rows(tx, applied.rows, &Event::BaseUpdate { stop_at }, now)
+						.await?;
+				}
 			}
 		}
 		None => match pod {
 			Some(pod) => {
-				lifecycle::apply_warm(
+				let warm = lifecycle::apply_warm(
 					tx,
 					pod,
 					Some((observation.pod_generation, &observation.kind)),
 					now,
 				)
 				.await?;
+				if matches!(observation.kind, ObservationKind::PodStarted { .. })
+					&& let (Some(base), Some(mut warm_row)) = (&report.base, warm)
+					&& observation
+						.pod_generation
+						.is_some_and(|g| g.get() == warm_row.generation as u64)
+					&& let Some(stop_at) = apply_base_update_decision(&mut warm_row, base, now)?
+				{
+					lifecycle::apply_warm_base_update(tx, warm_row, stop_at, now).await?;
+				}
 			}
 			None => lifecycle::count_ignored(
 				Ignored::Unrelated,
@@ -749,6 +775,48 @@ pub(super) async fn ingest(
 		},
 	}
 	Ok(())
+}
+
+/// Compute and attach the UID-bound base-update decision (ADR 0235).
+/// Returns the stop deadline to schedule through the lifecycle seam when an
+/// update is pending or the running Pod base is incompatible.
+fn apply_base_update_decision(
+	row: &mut TaskPod,
+	base: &BaseObservation,
+	now: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>> {
+	if !(base.update_pending || !base.compatible) {
+		return Ok(None);
+	}
+	let uid = base.pod_uid.to_string();
+	if row.uid.as_deref().is_some_and(|recorded| recorded != uid) {
+		return Ok(None);
+	}
+	let previous: Option<BaseUpdate> = row
+		.base_update
+		.as_ref()
+		.map(|v| serde_json::from_value(v.0.clone()))
+		.transpose()?;
+	let now_secs = now.timestamp();
+	let timed = base
+		.live_processes
+		.iter()
+		.any(|p| p.background && p.deadline.is_some_and(|end| end > now_secs));
+	let update = BaseUpdate::observe(
+		previous,
+		base.pod_uid,
+		now_secs,
+		base.first_update_detected_at,
+		!base.compatible || base.immediate_update_requested,
+		timed,
+	);
+	row.base_update = Some(reinhardt::db::orm::Json(serde_json::to_value(update)?));
+	let stop_at = if update.replace {
+		now
+	} else {
+		DateTime::<Utc>::from_timestamp(update.update_deadline, 0).unwrap_or(now)
+	};
+	Ok(Some(stop_at))
 }
 
 /// A Pod row recorded before nodes carried their identity names only a
