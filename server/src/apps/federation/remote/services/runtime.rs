@@ -1442,37 +1442,52 @@ impl Home {
 			if let Some(authority) = &self.authority {
 				authority
 					.outside_transaction(&self.federation.store, self.execution.as_ref(), async {
-						let settled = crate::database::provider_io::isolated_root(move |outside| {
-							Box::pin(async move {
-								crate::authorization::execution::conductor::work_queues::dispatch_pending_for_thread(
+						let settled =
+							crate::database::provider_io::try_isolated_root(move |outside| {
+								Box::pin(async move {
+									crate::authorization::execution::conductor::work_queues::dispatch_pending_for_thread(
 										outside,
 										&f_dispatch,
 										&scope_dispatch,
 										thread_id,
 									)
 									.await
+								})
 							})
-						})
-						.await;
-						if let Err(error) = settled {
-							tracing::warn!(task = %task.id, %error, "failed to dispatch next Work Queue batch");
+							.await;
+						match settled {
+							Ok(Ok(())) => {}
+							Ok(Err(error)) => {
+								tracing::warn!(task = %task.id, %error, "failed to dispatch next Work Queue batch");
+							}
+							Err(error) => {
+								tracing::warn!(task = %task.id, %error, "failed to dispatch next Work Queue batch");
+							}
 						}
 					})
 					.await?;
-			} else if let Err(error) = crate::database::provider_io::isolated_root(move |outside| {
-				Box::pin(async move {
-					crate::authorization::execution::conductor::work_queues::dispatch_pending_for_thread(
-							outside,
-							&f_dispatch,
-							&scope_dispatch,
-							thread_id,
-						)
-						.await
+			} else {
+				match crate::database::provider_io::try_isolated_root(move |outside| {
+					Box::pin(async move {
+						crate::authorization::execution::conductor::work_queues::dispatch_pending_for_thread(
+								outside,
+								&f_dispatch,
+								&scope_dispatch,
+								thread_id,
+							)
+							.await
+					})
 				})
-			})
-			.await
-			{
-				tracing::warn!(task = %task.id, %error, "failed to dispatch next Work Queue batch");
+				.await
+				{
+					Ok(Ok(())) => {}
+					Ok(Err(error)) => {
+						tracing::warn!(task = %task.id, %error, "failed to dispatch next Work Queue batch");
+					}
+					Err(error) => {
+						tracing::warn!(task = %task.id, %error, "failed to dispatch next Work Queue batch");
+					}
+				}
 			}
 			Ok(message)
 		} else {

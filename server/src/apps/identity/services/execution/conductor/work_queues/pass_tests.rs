@@ -987,3 +987,290 @@ async fn verify_access_scoped_post_commit(database: DatabaseFixture) {
 		QueueItemStatus::Running
 	);
 }
+
+#[rstest::rstest]
+fn cancelled_worker_step_and_goal_judge_bridge_fence_next_generation_until_disposed(
+	database: DatabaseFuture,
+) {
+	run_settlement_test(
+		database,
+		verify_cancelled_worker_step_and_bridge_fence_next_generation,
+	);
+}
+
+async fn verify_cancelled_worker_step_and_bridge_fence_next_generation(database: DatabaseFixture) {
+	use aidash_application::{
+		ports::{ExecutionRecoveryStore, execution::worker::WorkerStep},
+		task_group::{RunDrains, current_drain_supervisor},
+	};
+	use aidash_domain::{
+		RecoveryState, Run, RunControl, RunMetadata, RunState, StateVersion, ThinkingState,
+		context::Context,
+	};
+	use async_trait::async_trait;
+	use reinhardt::query::{LockBehavior, LockType};
+	use std::sync::{
+		Arc,
+		atomic::{AtomicUsize, Ordering},
+	};
+	use std::time::Duration;
+	use tokio::time::timeout;
+
+	let (direct_store, scope, card) = queue_card(&database, &["reader"]).await;
+	let proxy = native::tests::DelayProxy::start(&database.url).await;
+	let proxied_store = Store::from_pool(
+		crate::database::runtime::connect(&proxy.url, 4)
+			.await
+			.unwrap()
+			.into_postgres()
+			.unwrap(),
+		DeploymentId::parse("aidash://journal").unwrap(),
+	)
+	.await
+	.unwrap()
+	.with_cache_salt(Some(crate::tenant_roots::cache_salt()));
+	let run_id = Uuid::new_v4();
+	let run = Run {
+		node: direct_store
+			.deployment
+			.to_string()
+			.parse()
+			.unwrap_or_else(|_| "brave-otter-k3m9q2xa".parse().unwrap()),
+		id: run_id,
+		task_id: Uuid::new_v4(),
+		thread_id: card,
+		home_node: "aidash://journal".into(),
+		agent_id: "reader".into(),
+		agent_version: "1.0.0".into(),
+		state_version: StateVersion::default(),
+		state: RunState::Thinking(ThinkingState::default()),
+		recovery: RecoveryState::default(),
+		control: RunControl::Active,
+		context: Context::default(),
+		step: 0,
+		revision: 1,
+		observed_input_seq: 0,
+		ledger_worker_ready: true,
+		control_revision: 0,
+		control_source: Default::default(),
+		error: None,
+		lease_owner: Some(Uuid::nil()),
+		lease_until: None,
+		updated_at: chrono::Utc::now(),
+	};
+
+	enum StepBehavior {
+		HoldBridgeLock {
+			store: Store,
+			scope: TenancyScope,
+			card: Uuid,
+			locked: Option<tokio::sync::oneshot::Sender<()>>,
+		},
+		RecordClaim(Arc<AtomicUsize>),
+	}
+
+	struct BridgeStep {
+		run: Run,
+		recovery: crate::apps::execution::repositories::RecoveryRepository,
+		behavior: StepBehavior,
+	}
+
+	#[async_trait]
+	impl WorkerStep for BridgeStep {
+		fn metadata(&self) -> RunMetadata {
+			self.run.metadata()
+		}
+		fn recovery_store(&self) -> &dyn ExecutionRecoveryStore {
+			&self.recovery
+		}
+		fn classify_failure(
+			&self,
+			error: aidash_application::Error,
+		) -> aidash_application::recovery::ExecutionFailure {
+			panic!("unexpected step failure: {error:?}")
+		}
+		async fn cancel_scoped(&mut self, _: Uuid) -> aidash_application::Result<bool> {
+			Ok(false)
+		}
+		async fn admit(&mut self) -> aidash_application::Result<()> {
+			Ok(())
+		}
+		async fn invoke(&mut self, _: Uuid) -> aidash_application::Result<()> {
+			match &mut self.behavior {
+				StepBehavior::HoldBridgeLock {
+					store,
+					scope,
+					card,
+					locked,
+				} => {
+					let run_sup = store.run_drains.slot(self.run.id).lock().await.clone();
+					let active_sup = current_drain_supervisor()
+						.expect("keepalive work must expose its surviving DrainSupervisor");
+					assert!(
+						run_sup.same_instance(&active_sup),
+						"step work must run under the Run's surviving DrainSupervisor"
+					);
+					let store = store.clone();
+					let scope = scope.clone();
+					let card = *card;
+					let locked = locked.take().unwrap();
+					crate::database::provider_io::try_isolated_root(move |_child| {
+						Box::pin(async move {
+							let nested_sup = current_drain_supervisor()
+								.expect("isolated bridge must inherit the Run DrainSupervisor");
+							assert!(
+								run_sup.same_instance(&nested_sup),
+								"nested bridge must register with the Run's DrainSupervisor instead of a local one"
+							);
+							let mut tx = store.pool.begin(&scope).await.unwrap();
+							let lock_card = Query::select()
+								.column(Alias::new("id"))
+								.from(Alias::new("threads"))
+								.and_where(Expr::col("id").eq(Expr::value(card)))
+								.lock(LockType::Update)
+								.lock_behavior(LockBehavior::Nowait)
+								.to_string(PostgresQueryBuilder);
+							let id = native::query_scalar::<Uuid>(&lock_card)
+								.scalar_one(&mut *tx)
+								.await
+								.unwrap();
+							assert_eq!(id, card);
+							let _ = locked.send(());
+							std::future::pending::<()>().await;
+						})
+					})
+					.await
+					.unwrap();
+					Ok(())
+				}
+				StepBehavior::RecordClaim(claims) => {
+					claims.fetch_add(1, Ordering::SeqCst);
+					Ok(())
+				}
+			}
+		}
+		async fn finish_authority(
+			&mut self,
+			result: aidash_application::Result<()>,
+		) -> aidash_application::Result<()> {
+			result
+		}
+		async fn resume_visibility(&mut self) -> aidash_application::Result<()> {
+			Ok(())
+		}
+	}
+
+	let baseline = crate::database::disposal::in_flight_count();
+	let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+	let first_leases = Arc::new(crate::bootstrap::worker_leases(&proxied_store));
+	let first_step = Box::new(BridgeStep {
+		run: run.clone(),
+		recovery: crate::bootstrap::recovery_store(&proxied_store),
+		behavior: StepBehavior::HoldBridgeLock {
+			store: proxied_store.clone(),
+			scope: scope.clone(),
+			card,
+			locked: Some(locked_tx),
+		},
+	});
+	let mut parent = Box::pin(crate::database::run_owner(crate::database::run_root(
+		async move |outside| {
+			aidash_harness::execution::advance(outside, first_step, first_leases, Uuid::nil(), 60)
+				.await
+		},
+	)));
+
+	tokio::select! {
+		outcome = &mut parent => panic!("first worker step finished before lock: {outcome:?}"),
+		res = locked_rx => res.unwrap(),
+	}
+	let pause = proxy.pause().await;
+	drop(parent);
+
+	timeout(Duration::from_secs(2), async {
+		while crate::database::disposal::in_flight_count() == baseline {
+			tokio::task::yield_now().await;
+		}
+	})
+	.await
+	.expect("cancelled nested bridge transaction must register its physical disposal hold");
+
+	let nowait_card = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("threads"))
+		.and_where(Expr::col("id").eq(Expr::value(card)))
+		.lock(LockType::Update)
+		.lock_behavior(LockBehavior::Nowait)
+		.to_string(PostgresQueryBuilder);
+	let mut observer = direct_store.pool.begin(&scope).await.unwrap();
+	let locked = native::query_scalar::<Uuid>(&nowait_card)
+		.scalar_one(&mut *observer)
+		.await
+		.expect_err("Card row lock must remain held while bridge rollback is paused");
+	observer.rollback().await.unwrap();
+	assert!(
+		locked.has_database_code("55P03"),
+		"expected lock_not_available (55P03), got {locked:?}"
+	);
+
+	let run_supervisor = proxied_store.run_drains.slot(run_id).lock().await.clone();
+	assert!(run_supervisor.active_count() >= 1);
+
+	let claims = Arc::new(AtomicUsize::new(0));
+	let next_claims = Arc::clone(&claims);
+	let next_store = proxied_store.clone();
+	let next_run = run.clone();
+	let mut replacement = Box::pin(async move {
+		// Exact recovery fence executed by Harness::advance_leased before entering advance().
+		let _ = RunDrains::drain_and_advance(&next_store.run_drains.slot(next_run.id)).await;
+		let next_leases = Arc::new(crate::bootstrap::worker_leases(&next_store));
+		let next_step = Box::new(BridgeStep {
+			run: next_run,
+			recovery: crate::bootstrap::recovery_store(&next_store),
+			behavior: StepBehavior::RecordClaim(next_claims),
+		});
+		crate::database::run_owner(crate::database::run_root(async move |outside| {
+			aidash_harness::execution::advance(outside, next_step, next_leases, Uuid::nil(), 60)
+				.await
+		}))
+		.await
+		.unwrap();
+	});
+	assert!(
+		timeout(Duration::from_millis(200), &mut replacement)
+			.await
+			.is_err(),
+		"replacement worker must stay fenced while cancelled bridge rollback is paused"
+	);
+	assert_eq!(claims.load(Ordering::SeqCst), 0);
+	let mut observer = direct_store.pool.begin(&scope).await.unwrap();
+	let still_locked = native::query_scalar::<Uuid>(&nowait_card)
+		.scalar_one(&mut *observer)
+		.await
+		.expect_err("Card row lock must stay held until proxy pause drops");
+	observer.rollback().await.unwrap();
+	assert!(
+		still_locked.has_database_code("55P03"),
+		"expected lock_not_available (55P03), got {still_locked:?}"
+	);
+
+	drop(pause);
+	timeout(Duration::from_secs(5), replacement)
+		.await
+		.expect("replacement worker must proceed once physical rollback completes");
+	assert_eq!(claims.load(Ordering::SeqCst), 1);
+	assert_eq!(run_supervisor.active_count(), 0);
+	assert_eq!(crate::database::disposal::in_flight_count(), baseline);
+
+	// Fresh observer transaction so Remembering does not replay the prior 55P03.
+	let mut observer = direct_store.pool.begin(&scope).await.unwrap();
+	let unlocked_card = timeout(
+		Duration::from_secs(1),
+		native::query_scalar::<Uuid>(&nowait_card).scalar_one(&mut *observer),
+	)
+	.await
+	.expect("NOWAIT Card lock must succeed immediately after physical disposal")
+	.unwrap();
+	assert_eq!(unlocked_card, card);
+	observer.rollback().await.unwrap();
+}

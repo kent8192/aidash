@@ -44,9 +44,20 @@ impl WorkerLeases for Leases {
 			.await?
 			.ok_or_else(|| Error::Conflict("worker lease lost".into()))
 	}
+	fn run_drain(
+		&self,
+		run: Uuid,
+	) -> std::sync::Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>> {
+		self.store.run_drains.slot(run)
+	}
+	fn worker_drain(
+		&self,
+	) -> std::sync::Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>> {
+		self.store.run_drains.worker_slot()
+	}
 	async fn renew(&self, run: Uuid, token: Uuid, seconds: i32) -> Result<bool> {
 		let store = self.store.clone();
-		crate::database::provider_io::isolated_task(async move {
+		crate::database::provider_io::try_isolated_task(async move {
 			store
 				.renew_lease(&claimed(), run, token, seconds)
 				.await
@@ -56,6 +67,7 @@ impl WorkerLeases for Leases {
 				})
 		})
 		.await
+		.map_err(|error| Error::Conflict(error.to_string()))?
 	}
 	fn transient(&self, error: &Error) -> bool {
 		matches!(
@@ -68,7 +80,7 @@ impl WorkerLeases for Leases {
 		// one Stale report (ADR 0153) or count against the step task's open
 		// transactions (ADR 0224, #1967).
 		let store = self.store.clone();
-		crate::database::provider_io::isolated_task(async move {
+		crate::database::provider_io::try_isolated_task(async move {
 			crate::database::visibility::exempt(store.pool.atomic(&claimed(), async |tx| {
 				super::super::models::Run::committed_control(tx, run).await
 			}))
@@ -76,6 +88,7 @@ impl WorkerLeases for Leases {
 			.map_err(Into::into)
 		})
 		.await
+		.map_err(|error| Error::Conflict(error.to_string()))?
 	}
 }
 

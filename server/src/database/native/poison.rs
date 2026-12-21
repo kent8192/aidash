@@ -170,7 +170,7 @@ impl Remembering {
 	pub(in crate::database) async fn stage_events(&mut self, mode: Mode) -> Result<()> {
 		use reinhardt::db::orm::execution::convert_values;
 		use reinhardt::query::{PostgresQueryBuilder, Query, QueryStatementBuilder};
-		if crate::database::disposal::has_slot() {
+		if crate::database::disposal::should_track() {
 			// Identify the physical backend instead of a session GUC because
 			// PostgreSQL reverts `set_config(..., false)` on ROLLBACK.
 			let mut select = Query::select();

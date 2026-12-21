@@ -1,6 +1,6 @@
 //! Tracks unconfirmed `OutsideTx` database disposals until PostgreSQL's
 //! `after_release` confirms rollback and session reset (ADR 0234).
-use aidash_application::outside_tx::DisposalFence;
+use aidash_application::{outside_tx::DisposalFence, task_group::DisposalHold};
 use std::{
 	collections::HashMap,
 	future::Future,
@@ -31,7 +31,8 @@ static HAS_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 struct Entry {
 	generation: u64,
 	owner_id: Option<u64>,
-	fence: DisposalFence,
+	fence: Option<DisposalFence>,
+	hold: Option<DisposalHold>,
 }
 
 /// Append the physical backend identity columns to `select` through Reinhardt Query
@@ -69,24 +70,32 @@ struct OwnerGuard(u64);
 
 impl Drop for OwnerGuard {
 	fn drop(&mut self) {
-		// Reclaim entries orphaned if `after_release` was skipped (`pool.is_closed`,
-		// `max_lifetime`) or failed before reading backend identity.
-		// Drop fences outside `IN_FLIGHT`'s lock to preserve lock ordering.
-		let removed: Vec<DisposalFence> = {
+		// Reclaim owner-scoped fences orphaned if `after_release` was skipped
+		// (`pool.is_closed`, `max_lifetime`) or failed before reading backend
+		// identity. Drop fences outside `IN_FLIGHT`'s lock to preserve lock
+		// ordering. Keep entries that still hold a `DrainSupervisor`
+		// `DisposalHold` until `after_release` confirms physical rollback or
+		// hard-closes the connection.
+		let mut removed = Vec::new();
+		{
 			let mut map = lock_in_flight();
 			let keys: Vec<BackendKey> = map
 				.iter()
 				.filter_map(|(key, entry)| (entry.owner_id == Some(self.0)).then_some(*key))
 				.collect();
-			let mut removed = Vec::with_capacity(keys.len());
 			for key in keys {
-				if let Some(entry) = map.remove(&key) {
-					removed.push(entry.fence);
+				if let Some(entry) = map.get_mut(&key) {
+					if let Some(fence) = entry.fence.take() {
+						removed.push(fence);
+					}
+					entry.owner_id = None;
+					if entry.hold.is_none() {
+						map.remove(&key);
+					}
 				}
 			}
 			update_flag(&map);
-			removed
-		};
+		}
 		drop(removed);
 	}
 }
@@ -99,6 +108,10 @@ pub(super) fn has_slot() -> bool {
 	ACTIVE_SLOT.try_with(|_| ()).is_ok()
 }
 
+pub(super) fn should_track() -> bool {
+	has_slot() || aidash_application::task_group::has_disposal_hold()
+}
+
 pub(super) fn take_slot(key: BackendKey) -> Option<PendingDisposal> {
 	let fence = ACTIVE_SLOT
 		.try_with(|slot| {
@@ -107,14 +120,18 @@ pub(super) fn take_slot(key: BackendKey) -> Option<PendingDisposal> {
 				.take()
 		})
 		.ok()
-		.flatten()?;
+		.flatten();
+	let hold = aidash_application::task_group::current_disposal_hold();
+	if fence.is_none() && hold.is_none() {
+		return None;
+	}
 	let owner_id = ACTIVE_OWNER.try_with(|id| *id).ok();
 	let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
 	Some(PendingDisposal {
 		key,
 		generation,
 		owner_id,
-		state: PendingState::Local(fence),
+		state: PendingState::Local { fence, hold },
 	})
 }
 
@@ -131,7 +148,10 @@ pub(super) fn confirm(key: BackendKey) {
 		removed
 	};
 	if let Some(entry) = removed {
-		entry.fence.confirm();
+		if let Some(fence) = entry.fence {
+			fence.confirm();
+		}
+		drop(entry.hold);
 	}
 }
 
@@ -148,12 +168,16 @@ fn confirm_generation(key: BackendKey, generation: u64) {
 		removed
 	};
 	if let Some(entry) = removed {
-		entry.fence.confirm();
+		if let Some(fence) = entry.fence {
+			fence.confirm();
+		}
+		drop(entry.hold);
 	}
 }
 
 /// `after_release` failed and SQLx is hard-closing the connection. Remove the
-/// pool entry to avoid leaking, and keep the owner fenced while its scope lives.
+/// pool entry to avoid leaking, keep the owner fenced while its scope lives,
+/// and release the child's drain hold once the connection is closed.
 pub(super) fn transfer_to_owner(key: BackendKey) {
 	let removed = {
 		let mut map = lock_in_flight();
@@ -162,12 +186,15 @@ pub(super) fn transfer_to_owner(key: BackendKey) {
 		removed
 	};
 	if let Some(entry) = removed {
-		entry.fence.transfer_to_owner();
+		if let Some(fence) = entry.fence {
+			fence.transfer_to_owner();
+		}
+		drop(entry.hold);
 	}
 }
 
 #[cfg(test)]
-pub(super) fn in_flight_count() -> usize {
+pub(crate) fn in_flight_count() -> usize {
 	lock_in_flight().len()
 }
 
@@ -177,13 +204,17 @@ fn has_entry(key: BackendKey) -> bool {
 }
 
 enum PendingState {
-	Local(DisposalFence),
+	Local {
+		fence: Option<DisposalFence>,
+		hold: Option<DisposalHold>,
+	},
 	Registered,
 	Confirmed,
 }
 
-/// Owns a transaction's `DisposalFence` until `commit`/`rollback` confirms
-/// disposal or hands it to `IN_FLIGHT` for `after_release` cleanup.
+/// Owns a transaction's `DisposalFence` and/or `DrainSupervisor` `DisposalHold`
+/// until `commit`/`rollback` confirms disposal or hands them to `IN_FLIGHT`
+/// for `after_release` cleanup.
 pub(in crate::database) struct PendingDisposal {
 	key: BackendKey,
 	generation: u64,
@@ -193,8 +224,10 @@ pub(in crate::database) struct PendingDisposal {
 
 impl PendingDisposal {
 	fn register(&mut self, next: PendingState) {
-		if let PendingState::Local(mut fence) = std::mem::replace(&mut self.state, next) {
-			fence.activate();
+		if let PendingState::Local { mut fence, hold } = std::mem::replace(&mut self.state, next) {
+			if let Some(fence) = fence.as_mut() {
+				fence.activate();
+			}
 			let mut map = lock_in_flight();
 			map.insert(
 				self.key,
@@ -202,22 +235,28 @@ impl PendingDisposal {
 					generation: self.generation,
 					owner_id: self.owner_id,
 					fence,
+					hold,
 				},
 			);
 			update_flag(&map);
 		}
 	}
 
-	/// Register the fence before awaiting a terminal `commit`/`rollback` so a
-	/// cancellation racing with `after_release` cannot drop the entry after
-	/// `after_release` already ran.
+	/// Register the fence/hold before awaiting a terminal `commit`/`rollback`
+	/// so a cancellation racing with `after_release` cannot drop the entry
+	/// after `after_release` already ran.
 	pub(super) fn register_before_terminal(&mut self) {
 		self.register(PendingState::Registered);
 	}
 
 	pub(super) fn confirm(&mut self) {
 		match std::mem::replace(&mut self.state, PendingState::Confirmed) {
-			PendingState::Local(fence) => fence.confirm(),
+			PendingState::Local { fence, hold } => {
+				if let Some(fence) = fence {
+					fence.confirm();
+				}
+				drop(hold);
+			}
 			PendingState::Registered => confirm_generation(self.key, self.generation),
 			PendingState::Confirmed => {}
 		}

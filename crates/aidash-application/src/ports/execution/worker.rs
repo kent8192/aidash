@@ -1,8 +1,11 @@
 //! Worker scopes retain live authority, visibility and the already committed lease.
-use crate::{Error, Result, ports::ExecutionRecoveryStore, recovery::ExecutionFailure};
+use crate::{
+	Error, Result, ports::ExecutionRecoveryStore, recovery::ExecutionFailure,
+	task_group::DrainSupervisor,
+};
 use aidash_domain::{RunControl, RunMetadata};
 use async_trait::async_trait;
-use std::{future::Future, pin::Pin};
+use std::{future::Future, pin::Pin, sync::Arc};
 use uuid::Uuid;
 
 /// Captures caller-side task-local context so an isolated child task running a
@@ -36,6 +39,13 @@ pub trait WorkerLeases: Send + Sync {
 	fn transient(&self, error: &Error) -> bool;
 	/// Read committed control independently of the current authority transaction.
 	async fn control(&self, run: Uuid) -> Result<RunControl>;
+	/// Surviving cleanup supervisor slot tied to `run`'s execution generation
+	/// (ADR 0234, #1967). Cancellation keeps the recovery fence held until the
+	/// step, renewal child, and nested bridges finish physical DB disposal.
+	fn run_drain(&self, run: Uuid) -> Arc<tokio::sync::Mutex<DrainSupervisor>>;
+	/// Surviving cleanup supervisor slot for worker-level background loops
+	/// (`activation.run` and `deliver_terminal_until`).
+	fn worker_drain(&self) -> Arc<tokio::sync::Mutex<DrainSupervisor>>;
 }
 
 #[async_trait]

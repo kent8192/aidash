@@ -417,12 +417,13 @@ impl ExecutionStore for RunStore {
 		let scope = self.scope.clone();
 		let run_id = run.id;
 		let batch = batch.to_vec();
-		crate::database::provider_io::isolated_task(async move {
+		crate::database::provider_io::try_isolated_task(async move {
 			Store::append_inference_progress(&store, &scope, run_id, token, attempt, &batch)
 				.await
 				.map_err(Into::into)
 		})
 		.await
+		.map_err(|error| Error::Conflict(error.to_string()))?
 	}
 	async fn finish_inference(
 		&self,

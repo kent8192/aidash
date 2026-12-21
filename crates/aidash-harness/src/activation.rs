@@ -519,11 +519,35 @@ where
 	}
 	let mut stop = stopping.clone();
 	let mut group = TaskGroup::new();
-	group.spawn(outside, async move { Some(work.await) });
-	group.spawn(outside, async move {
-		stopped(&mut stop).await;
-		None
-	});
+	if let Some(supervisor) = aidash_application::task_group::current_drain_supervisor() {
+		use aidash_application::task_group::ChildContext;
+		if group
+			.try_spawn_with_context(
+				outside,
+				ChildContext::new().abort_under(supervisor.clone()),
+				async move { Some(work.await) },
+			)
+			.is_err() || group
+			.try_spawn_with_context(
+				outside,
+				ChildContext::new().abort_under(supervisor),
+				async move {
+					stopped(&mut stop).await;
+					None
+				},
+			)
+			.is_err()
+		{
+			group.abort_and_join().await;
+			return None;
+		}
+	} else {
+		group.spawn(outside, async move { Some(work.await) });
+		group.spawn(outside, async move {
+			stopped(&mut stop).await;
+			None
+		});
+	}
 	group.join_first().await.value
 }
 #[cfg(test)]

@@ -110,6 +110,7 @@ async fn interruption_store(
 		preview_domain: None,
 		preview_pod_port: None,
 		recovery_cursors: Default::default(),
+		run_drains: Default::default(),
 		tenancies: Default::default(),
 		tool_slots: aidash_application::ports::execution::ToolSlots::new(1),
 		step_admission: std::sync::Arc::new(crate::database::admission::StepAdmission::new(8, 1)),

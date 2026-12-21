@@ -154,16 +154,170 @@ impl DrainState {
 	}
 }
 
-/// Lease held as the final field of `LeaseGuardFuture` so it drops only after
-/// the child future and any captured guards drop, even before the first poll.
-pub(super) struct ChildLease {
+struct LeaseInner {
 	state: Arc<DrainState>,
 	id: u64,
 }
 
-impl Drop for ChildLease {
+impl Drop for LeaseInner {
 	fn drop(&mut self) {
 		self.state.remove(self.id);
+	}
+}
+
+/// Reference-counted lease held by a spawned child task and any in-flight
+/// physical database disposals started by that child. Dropping the final
+/// handle releases the child's slot in [`DrainSupervisor`].
+#[derive(Clone)]
+pub struct DisposalHold {
+	_inner: Arc<LeaseInner>,
+}
+
+impl std::fmt::Debug for DisposalHold {
+	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		formatter
+			.debug_struct("DisposalHold")
+			.field("supervisor_id", &self._inner.state.supervisor_id)
+			.field("generation", &self._inner.state.generation)
+			.field("child_id", &self._inner.id)
+			.finish()
+	}
+}
+
+/// Lease held as the final field of `LeaseGuardFuture` so it drops only after
+/// the child future and any captured guards drop, even before the first poll.
+/// Physical disposal holders may clone a [`DisposalHold`] through
+/// [`current_disposal_hold`] to keep the drain barrier held until backend
+/// rollback acknowledgement completes.
+pub(super) struct ChildLease {
+	inner: Arc<LeaseInner>,
+}
+
+impl ChildLease {
+	pub(super) fn hold(&self) -> DisposalHold {
+		DisposalHold {
+			_inner: Arc::clone(&self.inner),
+		}
+	}
+}
+
+tokio::task_local! {
+	static ACTIVE_HOLD: DisposalHold;
+	static ACTIVE_SUPERVISOR: DrainSupervisor;
+}
+
+pub(super) async fn with_active_context<F: std::future::Future>(
+	supervisor: Option<DrainSupervisor>,
+	hold: Option<DisposalHold>,
+	work: F,
+) -> F::Output {
+	let work = async move {
+		match hold {
+			Some(hold) => ACTIVE_HOLD.scope(hold, work).await,
+			None => work.await,
+		}
+	};
+	match supervisor {
+		Some(supervisor) => ACTIVE_SUPERVISOR.scope(supervisor, work).await,
+		None => work.await,
+	}
+}
+
+/// Returns `true` when the current task runs under a [`DrainSupervisor`] lease.
+pub fn has_disposal_hold() -> bool {
+	ACTIVE_HOLD.try_with(|_| ()).is_ok()
+}
+
+/// Clone the current child task's [`DisposalHold`] so an in-flight physical
+/// disposal keeps the supervisor barrier held after the child future drops.
+pub fn current_disposal_hold() -> Option<DisposalHold> {
+	ACTIVE_HOLD.try_with(Clone::clone).ok()
+}
+
+/// Return the surviving [`DrainSupervisor`] governing the current task so
+/// nested bridges register with the enclosing worker/step owner instead of
+/// creating throwaway local supervisors (ADR 0234, #1967, #1992).
+pub fn current_drain_supervisor() -> Option<DrainSupervisor> {
+	ACTIVE_SUPERVISOR.try_with(Clone::clone).ok()
+}
+
+/// Per-Run and worker-level registry of surviving [`DrainSupervisor`] slots
+/// shared across execution generations within a process (ADR 0234, #1967).
+pub struct RunDrains {
+	runs: Mutex<HashMap<uuid::Uuid, Arc<tokio::sync::Mutex<DrainSupervisor>>>>,
+	worker: std::sync::LazyLock<Arc<tokio::sync::Mutex<DrainSupervisor>>>,
+}
+
+impl Default for RunDrains {
+	fn default() -> Self {
+		Self::new()
+	}
+}
+
+impl RunDrains {
+	pub fn new() -> Self {
+		Self {
+			runs: Mutex::new(HashMap::new()),
+			worker: std::sync::LazyLock::new(|| {
+				Arc::new(tokio::sync::Mutex::new(DrainSupervisor::new(1)))
+			}),
+		}
+	}
+
+	/// Return the surviving supervisor slot tied to `run`, pruning idle
+	/// unsealed slots that no caller or disposal hold references.
+	pub fn slot(&self, run: uuid::Uuid) -> Arc<tokio::sync::Mutex<DrainSupervisor>> {
+		let mut map = self
+			.runs
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		map.retain(|id, slot| {
+			*id == run
+				|| Arc::strong_count(slot) > 1
+				|| slot
+					.try_lock()
+					.map_or(true, |sup| sup.is_draining() || sup.active_count() > 0)
+		});
+		map.entry(run)
+			.or_insert_with(|| Arc::new(tokio::sync::Mutex::new(DrainSupervisor::new(1))))
+			.clone()
+	}
+
+	/// Surviving supervisor slot for worker-level background loops
+	/// (`activation.run` and `deliver_terminal_until`).
+	pub fn worker_slot(&self) -> Arc<tokio::sync::Mutex<DrainSupervisor>> {
+		Arc::clone(&self.worker)
+	}
+
+	/// Abort and drain the slot's current generation until every child and
+	/// in-flight physical disposal completes, then advance to the next open
+	/// generation.
+	pub async fn drain_and_advance(
+		slot: &Arc<tokio::sync::Mutex<DrainSupervisor>>,
+	) -> DrainSupervisor {
+		let mut guard = slot.lock().await;
+		let drained = guard.abort_and_drain().await;
+		let next = guard
+			.next_generation(drained)
+			.expect("drain slot advances once after draining");
+		*guard = next.clone();
+		next
+	}
+
+	/// Drain and advance `slot` only if it still holds `expected`, preventing
+	/// a late exit from a prior generation from sealing its successor.
+	pub async fn drain_if_current(
+		slot: &Arc<tokio::sync::Mutex<DrainSupervisor>>,
+		expected: &DrainSupervisor,
+	) {
+		let mut guard = slot.lock().await;
+		if guard.same_instance(expected) {
+			let drained = guard.abort_and_drain().await;
+			let next = guard
+				.next_generation(drained)
+				.expect("drain slot advances once after draining");
+			*guard = next;
+		}
 	}
 }
 
@@ -193,6 +347,12 @@ impl std::fmt::Debug for DrainSupervisor {
 }
 
 impl DrainSupervisor {
+	/// Returns `true` when both handles refer to the same supervisor instance
+	/// and generation.
+	pub fn same_instance(&self, other: &Self) -> bool {
+		Arc::ptr_eq(&self.state, &other.state)
+	}
+
 	/// Create a new open supervisor generation with a unique instance identity.
 	pub fn new(generation: u64) -> Self {
 		let supervisor_id = NEXT_SUPERVISOR_ID.fetch_add(1, Ordering::Relaxed);
@@ -254,8 +414,10 @@ impl DrainSupervisor {
 		);
 		self.state.active_tx.send_replace(inner.entries.len());
 		let lease = ChildLease {
-			state: Arc::clone(&self.state),
-			id,
+			inner: Arc::new(LeaseInner {
+				state: Arc::clone(&self.state),
+				id,
+			}),
 		};
 		Ok((id, lease, cancel_tx, cancel_signal))
 	}
