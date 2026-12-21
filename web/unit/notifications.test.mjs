@@ -621,3 +621,16 @@ test("a quiet task completion marks the bell unread without toasting", () => {
     ["duty-task"],
   );
 });
+
+test("another tab reading an App notice clears its unread badge and queued toast", () => {
+  const store = new NoticeStore();
+  const scope = "home:acme:app-notifications";
+  store.observe(frame([], [scope]));
+  store.observe(frame([appNotice("shared", false)], [scope]));
+  assert.equal(store.getSnapshot().unread, true);
+  assert.notEqual(store.delay(0), undefined);
+  store.observe(frame([appNotice("shared", true)], [scope]));
+  assert.equal(store.getSnapshot().unread, false);
+  assert.deepEqual(store.takeBatch(0), []);
+  assert.equal(store.getSnapshot().recent.length, 1);
+});

@@ -1604,3 +1604,115 @@ async fn delete_restore_and_purge_phase(
 		1
 	);
 }
+
+#[rstest]
+#[tokio::test]
+async fn records_scoped_reads_include_mutation_projections(
+	#[from(database)] database: DatabaseFuture,
+) {
+	use aidash_domain::app_api::{AppCallerKind, AppTokenClaims, DeclaredEffect, DeclaredEffects};
+	let env = TestEnv::new(database.await).await;
+	let (node, auth) = env
+		.seed_tenant_with_policy("acme", full_policy("acme", &["alice"]))
+		.await;
+	let alice = env.browser_person(&auth, "acme", "alice").await;
+	let (_, run) = env.seed_run("acme", &node, &alice).await;
+	let collection =
+		service::create_collection(&env.federation, &alice.identity, &node, "invoices", None)
+			.await
+			.unwrap();
+	let invoice = service::insert_record(
+		&env.federation,
+		&alice.identity,
+		&node,
+		collection.id,
+		None,
+		&json!({"amount":42}),
+		vec![],
+		&service::CallContext::default(),
+	)
+	.await
+	.unwrap();
+	let request = async |effect, query: &str| {
+		let token = super::scope_token::mint(
+			&env.federation,
+			&AppTokenClaims {
+				tenant: "acme".into(),
+				subject: "alice".into(),
+				caller_kind: AppCallerKind::ScriptRun,
+				app_version_id: None,
+				placement: None,
+				placement_settings: json!({}),
+				declared_effects: DeclaredEffects::new([effect]),
+				run_id: Some(run.id),
+				run_task_id: Some(run.task_id),
+				duty_id: None,
+				script_tool_version: Some("tool@1".into()),
+				exp: (Utc::now() + Duration::minutes(10)).timestamp(),
+			},
+		)
+		.unwrap();
+		let variables = json!({
+			"n":node,
+			"c":collection.id,
+			"id":invoice.id,
+			"patch":{"code":"accepted"},
+			"ops":[{"op":"update","id":invoice.id,"expected_version":1,"patch":{"code":"bad"}}],
+		});
+		let response = env
+			.http
+			.post(format!("{}/api/app", env.server.url))
+			.bearer_auth(token)
+			.json(&json!({"query":query,"variables":variables}))
+			.send()
+			.await
+			.unwrap();
+		assert_eq!(response.status().as_u16(), 200);
+		response.json::<Value>().await.unwrap()
+	};
+	for query in [
+		r#"mutation($n:String!, $c:ID!, $id:ID!, $patch:JSON!) { updateRecord(node:$n, collectionId:$c, id:$id, expectedVersion:1, patch:$patch) { r:record { ...details } } } fragment details on RecordObject { secret:data }"#,
+		r#"mutation($n:String!, $c:ID!, $ops:JSON!) { batchWriteRecords(node:$n, collectionId:$c, operations:$ops) { record { createdBy } } }"#,
+		r#"mutation($n:String!) { createCollection(node:$n,name:"draft") { rules { id } } }"#,
+	] {
+		let denied = request(DeclaredEffect::RecordsWrite, query).await;
+		assert_eq!(
+			denied["errors"][0]["extensions"]["code"], "FORBIDDEN",
+			"{denied}"
+		);
+	}
+	let written = request(
+		DeclaredEffect::RecordsWrite,
+		r#"mutation($n:String!, $c:ID!, $id:ID!, $patch:JSON!) {
+            updateRecord(node:$n, collectionId:$c, id:$id, expectedVersion:1, patch:$patch) {
+                version
+            }
+        }"#,
+	)
+	.await;
+	assert_eq!(written["data"]["updateRecord"]["version"], 2, "{written}");
+	let reads = format!(
+		"SELECT count(*) FROM app_run_reads WHERE run_id = '{}' AND kind = 'records:read' AND node = '{node}'",
+		run.id
+	);
+	assert_eq!(env.count(&reads).await, 0);
+	for _ in 0..2 {
+		let result = request(
+			DeclaredEffect::RecordsRead,
+			r#"query($n:String!, $c:ID!) { records(node:$n,collectionId:$c) { records { data } } }"#,
+		)
+		.await;
+		assert_eq!(
+			result["data"]["records"]["records"][0]["data"],
+			json!({"amount":42,"code":"accepted"}),
+			"{result}"
+		);
+	}
+	assert_eq!(env.count(&reads).await, 1);
+	for (allowed, count) in [(true, 1), (false, 3)] {
+		let audit = format!(
+			"SELECT count(*) FROM app_read_audit WHERE tenant = 'acme' AND node = '{node}' AND viewer = 'alice' AND kind = 'records:read' AND allowed = {allowed}"
+		);
+		assert_eq!(env.count(&audit).await, count);
+	}
+}

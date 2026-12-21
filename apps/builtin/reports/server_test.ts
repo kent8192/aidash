@@ -1099,6 +1099,10 @@ Deno.test(
           !budgetsBlock.includes("spentNanocredits"),
           "settings.budgets must not query spentNanocredits",
         );
+        assert(
+          !budgetsBlock.includes("standing"),
+          "settings.budgets must not query standing",
+        );
         return Response.json({
           data: {
             settings: {

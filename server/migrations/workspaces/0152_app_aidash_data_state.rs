@@ -42,6 +42,7 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("run_id", FieldType::Uuid).with_not_null(true),
 				ColumnDefinition::new("node", FieldType::Text),
 				ColumnDefinition::new("kind", FieldType::Text).with_not_null(true),
+				ColumnDefinition::new("source", FieldType::Text).with_not_null(true),
 				ColumnDefinition::new("created_at", FieldType::TimestampTz).with_not_null(true),
 			],
 			constraints: vec![Constraint::ForeignKey {

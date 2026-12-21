@@ -8,6 +8,7 @@
 //!
 //! Commits every transaction via `access.finish(...)` before calling
 //! `duty_events::process_duty` best-effort for affected Duties.
+use super::aidash_audit::{AppSource, record_app_read, record_source};
 use super::query_builder::AggregateRowResult;
 use super::repository::{
 	self, AggregateParams, BatchOp, BatchOpOutcome, CollectionRef, CollectionRuleSpec,
@@ -37,25 +38,116 @@ pub struct CallContext {
 	pub cause_event_id: Option<Uuid>,
 }
 
-fn require_node_name(node: &str) -> CollectionsResult<NodeName> {
-	NodeName::parse(node).map_err(CollectionsError::from)
+/// GraphQL can request existing Record data in the result of a mutation.
+/// Check and journal that read in the transaction that performs the write.
+#[derive(Clone, Copy)]
+pub struct RecordsCaller<'a> {
+	identity: &'a SubjectIdentity,
+	app: Option<&'a CallContext>,
+	reads: bool,
 }
 
-async fn require_node_permission(
-	access: &mut Access,
-	node: &str,
-	action: &str,
-) -> CollectionsResult<NodeName> {
-	let name = require_node_name(node)?;
-	let resource = access
-		.node_resource(&name)
-		.await
-		.map_err(CollectionsError::from)?;
-	access
-		.require(&resource, action)
-		.await
-		.map_err(CollectionsError::from)?;
-	Ok(name)
+impl<'a> From<&'a SubjectIdentity> for RecordsCaller<'a> {
+	fn from(identity: &'a SubjectIdentity) -> Self {
+		Self {
+			identity,
+			app: None,
+			reads: false,
+		}
+	}
+}
+
+impl<'a> RecordsCaller<'a> {
+	pub(super) fn app(
+		identity: &'a SubjectIdentity,
+		context: &'a CallContext,
+		reads: bool,
+	) -> Self {
+		Self {
+			identity,
+			app: Some(context),
+			reads,
+		}
+	}
+
+	async fn open(
+		self,
+		f: &Federation,
+		node: &str,
+		action: &str,
+	) -> CollectionsResult<(Access, NodeName)> {
+		let name = NodeName::parse(node)?;
+		let mut access = open_app_access(&f.store, self.identity).await?;
+		let revision = access.snapshot.revision;
+		let tenant = &self.identity.tenant;
+		let subject = &self.identity.subject;
+		let mut effect = if self.reads {
+			"records:read"
+		} else {
+			"records:write"
+		};
+		let result = async {
+			let resource = access.node_resource(&name).await?;
+			if self.reads && action != NODE_READ {
+				access.require(&resource, NODE_READ).await?;
+				effect = "records:write";
+			}
+			access.require(&resource, action).await?;
+			if let Some(ctx) = self.app
+				&& self.reads
+			{
+				record_app_read(
+					access.tx.as_mut(),
+					tenant,
+					revision,
+					subject,
+					ctx.app_version_id,
+					"records:read",
+					name.as_str(),
+					true,
+					None,
+				)
+				.await?;
+				if let Some(run_id) = ctx.run_id {
+					let source = if action == NODE_ADMINISTER {
+						AppSource::NodeAdminister
+					} else {
+						AppSource::Node
+					};
+					record_source(
+						access.tx.as_mut(),
+						tenant,
+						run_id,
+						Some(name.as_str()),
+						"records:read",
+						source,
+					)
+					.await?;
+				}
+			}
+			Ok::<_, crate::Error>(())
+		}
+		.await;
+		if let Err(error) = result {
+			let denied = matches!(error, crate::Error::Forbidden);
+			let failure = access.finish(Err(error)).await;
+			if denied && let Some(ctx) = self.app {
+				super::aidash_data::audit_denial(
+					&f.store,
+					tenant,
+					revision,
+					subject,
+					ctx.app_version_id,
+					effect,
+					name.as_str(),
+					"node_permission_denied",
+				)
+				.await;
+			}
+			return failure.map_err(CollectionsError::from);
+		}
+		Ok((access, name))
+	}
 }
 
 async fn record_admin_audit(
@@ -164,21 +256,18 @@ pub(crate) async fn open_app_access(
 	}
 }
 
-pub async fn create_collection(
+pub async fn create_collection<'a>(
 	f: &Federation,
-	identity: &SubjectIdentity,
+	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
 	name: &str,
 	retention_days: Option<i32>,
 ) -> CollectionsResult<CollectionView> {
 	let parsed_name = CollectionName::parse(name)?;
-	let mut access = open_app_access(&f.store, identity)
-		.await
-		.map_err(CollectionsError::from)?;
+	let (mut access, node_name) = caller.into().open(f, node, NODE_ADMINISTER).await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let result: CollectionsResult<CollectionView> = async {
-		let node_name = require_node_permission(&mut access, node, NODE_ADMINISTER).await?;
 		let created = repository::create_collection(
 			&mut **access.tx,
 			&tenant,
@@ -196,67 +285,52 @@ pub async fn create_collection(
 	finish_access(access, result).await
 }
 
-pub async fn list_collections(
+pub async fn list_collections<'a>(
 	f: &Federation,
-	identity: &SubjectIdentity,
+	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
 	include_deleted: bool,
 ) -> CollectionsResult<Vec<CollectionView>> {
-	let mut access = open_app_access(&f.store, identity)
-		.await
-		.map_err(CollectionsError::from)?;
+	let (mut access, node_name) = caller.into().open(f, node, NODE_READ).await?;
 	let tenant = access.identity.tenant.clone();
-	let result: CollectionsResult<Vec<CollectionView>> = async {
-		let node_name = require_node_permission(&mut access, node, NODE_READ).await?;
-		repository::list_collections(
-			&mut **access.tx,
-			&tenant,
-			node_name.as_str(),
-			include_deleted,
-		)
-		.await
-	}
+	let result = repository::list_collections(
+		&mut **access.tx,
+		&tenant,
+		node_name.as_str(),
+		include_deleted,
+	)
 	.await;
 	finish_access(access, result).await
 }
 
-pub async fn get_collection(
+pub async fn get_collection<'a>(
 	f: &Federation,
-	identity: &SubjectIdentity,
+	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
 	collection_ref: &CollectionRef,
 ) -> CollectionsResult<CollectionView> {
-	let mut access = open_app_access(&f.store, identity)
-		.await
-		.map_err(CollectionsError::from)?;
+	let (mut access, node_name) = caller.into().open(f, node, NODE_READ).await?;
 	let tenant = access.identity.tenant.clone();
-	let result: CollectionsResult<CollectionView> = async {
-		let node_name = require_node_permission(&mut access, node, NODE_READ).await?;
-		repository::get_collection(
-			&mut **access.tx,
-			&tenant,
-			node_name.as_str(),
-			collection_ref,
-		)
-		.await
-	}
+	let result = repository::get_collection(
+		&mut **access.tx,
+		&tenant,
+		node_name.as_str(),
+		collection_ref,
+	)
 	.await;
 	finish_access(access, result).await
 }
 
-pub async fn delete_collection(
+pub async fn delete_collection<'a>(
 	f: &Federation,
-	identity: &SubjectIdentity,
+	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
 	collection_id: Uuid,
 ) -> CollectionsResult<CollectionView> {
-	let mut access = open_app_access(&f.store, identity)
-		.await
-		.map_err(CollectionsError::from)?;
+	let (mut access, node_name) = caller.into().open(f, node, NODE_ADMINISTER).await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let result: CollectionsResult<CollectionView> = async {
-		let node_name = require_node_permission(&mut access, node, NODE_ADMINISTER).await?;
 		let deleted = repository::delete_collection(
 			&mut **access.tx,
 			&tenant,
@@ -273,18 +347,15 @@ pub async fn delete_collection(
 	finish_access(access, result).await
 }
 
-pub async fn restore_collection(
+pub async fn restore_collection<'a>(
 	f: &Federation,
-	identity: &SubjectIdentity,
+	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
 	collection_id: Uuid,
 ) -> CollectionsResult<CollectionView> {
-	let mut access = open_app_access(&f.store, identity)
-		.await
-		.map_err(CollectionsError::from)?;
+	let (mut access, node_name) = caller.into().open(f, node, NODE_ADMINISTER).await?;
 	let tenant = access.identity.tenant.clone();
 	let result: CollectionsResult<CollectionView> = async {
-		let node_name = require_node_permission(&mut access, node, NODE_ADMINISTER).await?;
 		let restored = repository::restore_collection(
 			&mut **access.tx,
 			&tenant,
@@ -299,19 +370,16 @@ pub async fn restore_collection(
 	finish_access(access, result).await
 }
 
-pub async fn update_collection_retention(
+pub async fn update_collection_retention<'a>(
 	f: &Federation,
-	identity: &SubjectIdentity,
+	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
 	collection_id: Uuid,
 	retention_days: Option<i32>,
 ) -> CollectionsResult<CollectionView> {
-	let mut access = open_app_access(&f.store, identity)
-		.await
-		.map_err(CollectionsError::from)?;
+	let (mut access, node_name) = caller.into().open(f, node, NODE_ADMINISTER).await?;
 	let tenant = access.identity.tenant.clone();
 	let result: CollectionsResult<CollectionView> = async {
-		let node_name = require_node_permission(&mut access, node, NODE_ADMINISTER).await?;
 		let updated = repository::update_collection_retention(
 			&mut **access.tx,
 			&tenant,
@@ -327,40 +395,32 @@ pub async fn update_collection_retention(
 	finish_access(access, result).await
 }
 
-pub async fn list_rules(
+pub async fn list_rules<'a>(
 	f: &Federation,
-	identity: &SubjectIdentity,
+	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
 	collection_id: Uuid,
 ) -> CollectionsResult<Vec<CollectionRuleView>> {
-	let mut access = open_app_access(&f.store, identity)
-		.await
-		.map_err(CollectionsError::from)?;
+	let (mut access, node_name) = caller.into().open(f, node, NODE_READ).await?;
 	let tenant = access.identity.tenant.clone();
-	let result: CollectionsResult<Vec<CollectionRuleView>> = async {
-		let node_name = require_node_permission(&mut access, node, NODE_READ).await?;
-		repository::list_rules(&mut **access.tx, &tenant, node_name.as_str(), collection_id).await
-	}
-	.await;
+	let result =
+		repository::list_rules(&mut **access.tx, &tenant, node_name.as_str(), collection_id).await;
 	finish_access(access, result).await
 }
 
-pub async fn set_rule(
+pub async fn set_rule<'a>(
 	f: &Federation,
-	identity: &SubjectIdentity,
+	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
 	collection_id: Uuid,
 	field_path: &str,
 	spec: &CollectionRuleSpec,
 ) -> CollectionsResult<CollectionRuleView> {
 	let parsed_path = FieldPath::parse(field_path)?;
-	let mut access = open_app_access(&f.store, identity)
-		.await
-		.map_err(CollectionsError::from)?;
+	let (mut access, node_name) = caller.into().open(f, node, NODE_ADMINISTER).await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let result: CollectionsResult<CollectionRuleView> = async {
-		let node_name = require_node_permission(&mut access, node, NODE_ADMINISTER).await?;
 		let rule = repository::set_rule(
 			&mut **access.tx,
 			&tenant,
@@ -379,19 +439,16 @@ pub async fn set_rule(
 	finish_access(access, result).await
 }
 
-pub async fn remove_rule(
+pub async fn remove_rule<'a>(
 	f: &Federation,
-	identity: &SubjectIdentity,
+	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
 	collection_id: Uuid,
 	rule_id: Uuid,
 ) -> CollectionsResult<()> {
-	let mut access = open_app_access(&f.store, identity)
-		.await
-		.map_err(CollectionsError::from)?;
+	let (mut access, node_name) = caller.into().open(f, node, NODE_ADMINISTER).await?;
 	let tenant = access.identity.tenant.clone();
 	let result: CollectionsResult<()> = async {
-		let node_name = require_node_permission(&mut access, node, NODE_ADMINISTER).await?;
 		repository::remove_rule(
 			&mut **access.tx,
 			&tenant,
@@ -407,37 +464,31 @@ pub async fn remove_rule(
 	finish_access(access, result).await
 }
 
-pub async fn list_rule_violations(
+pub async fn list_rule_violations<'a>(
 	f: &Federation,
-	identity: &SubjectIdentity,
+	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
 	collection_id: Uuid,
 	field_path: Option<&str>,
 ) -> CollectionsResult<Vec<RecordRuleViolationView>> {
 	let parsed_path = field_path.map(FieldPath::parse).transpose()?;
-	let mut access = open_app_access(&f.store, identity)
-		.await
-		.map_err(CollectionsError::from)?;
+	let (mut access, node_name) = caller.into().open(f, node, NODE_ADMINISTER).await?;
 	let tenant = access.identity.tenant.clone();
-	let result: CollectionsResult<Vec<RecordRuleViolationView>> = async {
-		let node_name = require_node_permission(&mut access, node, NODE_ADMINISTER).await?;
-		repository::list_rule_violations(
-			&mut **access.tx,
-			&tenant,
-			node_name.as_str(),
-			collection_id,
-			parsed_path.as_ref(),
-		)
-		.await
-	}
+	let result = repository::list_rule_violations(
+		&mut **access.tx,
+		&tenant,
+		node_name.as_str(),
+		collection_id,
+		parsed_path.as_ref(),
+	)
 	.await;
 	finish_access(access, result).await
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn insert_record(
+pub async fn insert_record<'a>(
 	f: &Federation,
-	identity: &SubjectIdentity,
+	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
 	collection_id: Uuid,
 	id: Option<Uuid>,
@@ -445,13 +496,10 @@ pub async fn insert_record(
 	evidence: Vec<EvidenceRef>,
 	ctx: &CallContext,
 ) -> CollectionsResult<RecordView> {
-	let mut access = open_app_access(&f.store, identity)
-		.await
-		.map_err(CollectionsError::from)?;
+	let (mut access, node_name) = caller.into().open(f, node, NODE_USE).await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let result: CollectionsResult<WriteOutcome<RecordView>> = async {
-		let node_name = require_node_permission(&mut access, node, NODE_USE).await?;
 		let cause = resolve_write_cause(&mut **access.tx, &tenant, ctx).await?;
 		let meta = build_write_meta(&subject, ctx, evidence);
 		repository::insert_record(
@@ -473,9 +521,9 @@ pub async fn insert_record(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn update_record(
+pub async fn update_record<'a>(
 	f: &Federation,
-	identity: &SubjectIdentity,
+	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
 	collection_id: Uuid,
 	record_id: Uuid,
@@ -484,13 +532,10 @@ pub async fn update_record(
 	evidence: Vec<EvidenceRef>,
 	ctx: &CallContext,
 ) -> CollectionsResult<RecordView> {
-	let mut access = open_app_access(&f.store, identity)
-		.await
-		.map_err(CollectionsError::from)?;
+	let (mut access, node_name) = caller.into().open(f, node, NODE_USE).await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let result: CollectionsResult<WriteOutcome<RecordView>> = async {
-		let node_name = require_node_permission(&mut access, node, NODE_USE).await?;
 		let cause = resolve_write_cause(&mut **access.tx, &tenant, ctx).await?;
 		let meta = build_write_meta(&subject, ctx, evidence);
 		repository::update_record(
@@ -513,9 +558,9 @@ pub async fn update_record(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn delete_record(
+pub async fn delete_record<'a>(
 	f: &Federation,
-	identity: &SubjectIdentity,
+	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
 	collection_id: Uuid,
 	record_id: Uuid,
@@ -523,13 +568,10 @@ pub async fn delete_record(
 	evidence: Vec<EvidenceRef>,
 	ctx: &CallContext,
 ) -> CollectionsResult<RecordView> {
-	let mut access = open_app_access(&f.store, identity)
-		.await
-		.map_err(CollectionsError::from)?;
+	let (mut access, node_name) = caller.into().open(f, node, NODE_USE).await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let result: CollectionsResult<WriteOutcome<RecordView>> = async {
-		let node_name = require_node_permission(&mut access, node, NODE_USE).await?;
 		let cause = resolve_write_cause(&mut **access.tx, &tenant, ctx).await?;
 		let meta = build_write_meta(&subject, ctx, evidence);
 		repository::delete_record(
@@ -551,22 +593,19 @@ pub async fn delete_record(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn restore_record(
+pub async fn restore_record<'a>(
 	f: &Federation,
-	identity: &SubjectIdentity,
+	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
 	collection_id: Uuid,
 	record_id: Uuid,
 	evidence: Vec<EvidenceRef>,
 	ctx: &CallContext,
 ) -> CollectionsResult<RecordView> {
-	let mut access = open_app_access(&f.store, identity)
-		.await
-		.map_err(CollectionsError::from)?;
+	let (mut access, node_name) = caller.into().open(f, node, NODE_ADMINISTER).await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let result: CollectionsResult<WriteOutcome<RecordView>> = async {
-		let node_name = require_node_permission(&mut access, node, NODE_ADMINISTER).await?;
 		let cause = resolve_write_cause(&mut **access.tx, &tenant, ctx).await?;
 		let meta = build_write_meta(&subject, ctx, evidence);
 		let restored = repository::restore_record(
@@ -589,9 +628,9 @@ pub async fn restore_record(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn batch_write(
+pub async fn batch_write<'a>(
 	f: &Federation,
-	identity: &SubjectIdentity,
+	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
 	collection_id: Uuid,
 	operations: &[BatchOp],
@@ -601,15 +640,13 @@ pub async fn batch_write(
 	let needs_admin = operations
 		.iter()
 		.any(|op| matches!(op, BatchOp::Restore { .. }));
-	let mut access = open_app_access(&f.store, identity)
-		.await
-		.map_err(CollectionsError::from)?;
+	let (mut access, node_name) = caller.into().open(f, node, NODE_USE).await?;
 	let tenant = access.identity.tenant.clone();
 	let subject = access.identity.subject.clone();
 	let result: CollectionsResult<WriteOutcome<Vec<BatchOpOutcome>>> = async {
-		let node_name = require_node_permission(&mut access, node, NODE_USE).await?;
 		if needs_admin {
-			require_node_permission(&mut access, node, NODE_ADMINISTER).await?;
+			let resource = access.node_resource(&node_name).await?;
+			access.require(&resource, NODE_ADMINISTER).await?;
 		}
 		let cause = resolve_write_cause(&mut **access.tx, &tenant, ctx).await?;
 		let meta = build_write_meta(&subject, ctx, evidence);
@@ -634,113 +671,89 @@ pub async fn batch_write(
 	Ok(outcome.value)
 }
 
-pub async fn get_record(
+pub async fn get_record<'a>(
 	f: &Federation,
-	identity: &SubjectIdentity,
+	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
 	collection_id: Uuid,
 	record_id: Uuid,
 	include_deleted: bool,
 ) -> CollectionsResult<RecordView> {
-	let mut access = open_app_access(&f.store, identity)
-		.await
-		.map_err(CollectionsError::from)?;
+	let (mut access, node_name) = caller.into().open(f, node, NODE_READ).await?;
 	let tenant = access.identity.tenant.clone();
-	let result: CollectionsResult<RecordView> = async {
-		let node_name = require_node_permission(&mut access, node, NODE_READ).await?;
-		repository::get_record(
-			&mut **access.tx,
-			&tenant,
-			node_name.as_str(),
-			collection_id,
-			record_id,
-			include_deleted,
-		)
-		.await
-	}
+	let result = repository::get_record(
+		&mut **access.tx,
+		&tenant,
+		node_name.as_str(),
+		collection_id,
+		record_id,
+		include_deleted,
+	)
 	.await;
 	finish_access(access, result).await
 }
 
-pub async fn query_records(
+pub async fn query_records<'a>(
 	f: &Federation,
-	identity: &SubjectIdentity,
+	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
 	collection_id: Uuid,
 	params: &RecordQueryParams,
 ) -> CollectionsResult<RecordPage> {
-	let mut access = open_app_access(&f.store, identity)
-		.await
-		.map_err(CollectionsError::from)?;
+	let (mut access, node_name) = caller.into().open(f, node, NODE_READ).await?;
 	let tenant = access.identity.tenant.clone();
-	let result: CollectionsResult<RecordPage> = async {
-		let node_name = require_node_permission(&mut access, node, NODE_READ).await?;
-		repository::query_records(
-			&mut **access.tx,
-			&tenant,
-			node_name.as_str(),
-			collection_id,
-			params,
-		)
-		.await
-	}
+	let result = repository::query_records(
+		&mut **access.tx,
+		&tenant,
+		node_name.as_str(),
+		collection_id,
+		params,
+	)
 	.await;
 	finish_access(access, result).await
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn list_record_versions(
+pub async fn list_record_versions<'a>(
 	f: &Federation,
-	identity: &SubjectIdentity,
+	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
 	collection_id: Uuid,
 	record_id: Uuid,
 	limit: Option<usize>,
 	offset: Option<usize>,
 ) -> CollectionsResult<Vec<RecordVersionView>> {
-	let mut access = open_app_access(&f.store, identity)
-		.await
-		.map_err(CollectionsError::from)?;
+	let (mut access, node_name) = caller.into().open(f, node, NODE_READ).await?;
 	let tenant = access.identity.tenant.clone();
-	let result: CollectionsResult<Vec<RecordVersionView>> = async {
-		let node_name = require_node_permission(&mut access, node, NODE_READ).await?;
-		repository::list_record_versions(
-			&mut **access.tx,
-			&tenant,
-			node_name.as_str(),
-			collection_id,
-			record_id,
-			limit,
-			offset,
-		)
-		.await
-	}
+	let result = repository::list_record_versions(
+		&mut **access.tx,
+		&tenant,
+		node_name.as_str(),
+		collection_id,
+		record_id,
+		limit,
+		offset,
+	)
 	.await;
 	finish_access(access, result).await
 }
 
-pub async fn aggregate_records(
+pub async fn aggregate_records<'a>(
 	f: &Federation,
-	identity: &SubjectIdentity,
+	caller: impl Into<RecordsCaller<'a>>,
 	node: &str,
 	collection_id: Uuid,
 	params: &AggregateParams,
 ) -> CollectionsResult<Vec<AggregateRowResult>> {
-	let mut access = open_app_access(&f.store, identity)
-		.await
-		.map_err(CollectionsError::from)?;
+	let (mut access, node_name) = caller.into().open(f, node, NODE_READ).await?;
 	let tenant = access.identity.tenant.clone();
-	let result: CollectionsResult<Vec<AggregateRowResult>> = async {
-		let node_name = require_node_permission(&mut access, node, NODE_READ).await?;
-		repository::aggregate_records(
-			&mut **access.tx,
-			&tenant,
-			node_name.as_str(),
-			collection_id,
-			params,
-		)
-		.await
-	}
+	let result = repository::aggregate_records(
+		&mut **access.tx,
+		&tenant,
+		node_name.as_str(),
+		collection_id,
+		params,
+	)
 	.await;
 	finish_access(access, result).await
 }

@@ -608,8 +608,6 @@ pub async fn call_script_tool(
 				)));
 			}
 		};
-		let mut run_id = record.run_id;
-		let mut task_id = record.task_id;
 		if !deduplicated {
 			// Dispatch execution via the model-less `aidash.script-runner` built-in agent
 			// so the invocation never stalls in `running` without a worker Run (#1657 d9).
@@ -669,15 +667,15 @@ pub async fn call_script_tool(
 				Some(&thread_key),
 			)
 			.await?;
-			crate::authorization::execution::delegate_in(&f, &mut access, task.id, &runner_ref)
+			crate::authorization::execution::delegate_in(f, &mut access, task.id, &runner_ref)
 				.await?;
 			let run = crate::apps::execution::capabilities::services::endpoints::run_of_task(
 				&mut access,
 				task.id,
 			)
 			.await?;
-			run_id = Some(run.id);
-			task_id = Some(task.id);
+			let run_id = Some(run.id);
+			let task_id = Some(task.id);
 			native::query(
 				&Query::update()
 					.table(Alias::new("script_tool_invocations"))
@@ -1302,8 +1300,7 @@ async fn dispatch_script_agent(
 }
 
 /// Resolves `startAgent`: returns immediately and arranges for `agent.completed`
-/// to be emitted under `event_key` via [`complete_started_agent`] once the child
-/// Task finishes (#1657 d18, d20, d21).
+/// to be emitted under `event_key` when the child Task completes (#1657 d18, d20, d21).
 pub async fn start_agent(
 	f: &Federation,
 	identity: &SubjectIdentity,
@@ -1322,40 +1319,6 @@ pub async fn start_agent(
 		output_text: None,
 		topology_participant_added: false,
 	})
-}
-
-/// Completion verification hook for a child Task started with `startAgent`:
-/// verifies the final answer against `output_schema` and emits `agent.completed`
-/// under the caller's chosen `event_key` only after validation passes (#1657 d18, d21).
-pub async fn complete_started_agent(
-	f: &Federation,
-	identity: &SubjectIdentity,
-	scope: &AppCallerScope,
-	node: &str,
-	task_id: Uuid,
-	event_key: &str,
-	output_text: &str,
-	output_schema: Option<&Value>,
-) -> Result<CompletionCheck> {
-	let check = verify_agent_completion_output(output_text, output_schema);
-	if let CompletionCheck::Accepted(ref value) = check {
-		emit_event(
-			f,
-			identity,
-			scope,
-			node,
-			"agent.completed",
-			json!({
-				"task_id": task_id,
-				"event_key": event_key,
-				"output": value,
-			}),
-			Some(event_key),
-			None,
-		)
-		.await?;
-	}
-	Ok(check)
 }
 
 /// Resolves `runAgent`: dispatches the child Agent Task (without adding a
@@ -1399,7 +1362,7 @@ pub async fn run_agent(
 		match status.as_str() {
 			"COMPLETED" => {
 				let output_text: String = row
-					.try_get::<Option<String>, _>("outcome")?
+					.try_get::<Option<String>>("outcome")?
 					.unwrap_or_default();
 				return match verify_agent_completion_output(&output_text, schema.as_ref()) {
 					CompletionCheck::Accepted(value) => Ok(ScriptAgentResultObject {

@@ -103,7 +103,6 @@ const REPORTS_DATA_QUERY = `
         period
         softLimitNanocredits
         hardLimitNanocredits
-        standing
       }
     }
     people {
@@ -405,7 +404,6 @@ interface RawSettingsBudget {
   period: string;
   softLimitNanocredits?: number | null;
   hardLimitNanocredits?: number | null;
-  standing: string;
 }
 
 interface RawPeopleMember {

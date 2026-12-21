@@ -101,7 +101,7 @@ const DEFAULT_DECISIONS_SELECTION =
 const DEFAULT_SPEND_SELECTION =
   "items { id scopeKind scopeRef period softLimitNanocredits hardLimitNanocredits spentNanocredits unpricedCalls standing windowStart nextReset } total limit offset";
 const DEFAULT_SETTINGS_SELECTION =
-  "viewer { subject displayName timeZone locale } tenant { name label defaultTimeZone } nodes { name label isDefault defaultTimeZone } budgets { id scopeKind scopeRef period softLimitNanocredits hardLimitNanocredits standing }";
+  "viewer { subject displayName timeZone locale } tenant { name label defaultTimeZone } nodes { name label isDefault defaultTimeZone } budgets { id scopeKind scopeRef period softLimitNanocredits hardLimitNanocredits }";
 
 function validateNonNegativeInt(value: number, name: string): number {
   if (!Number.isInteger(value) || value < 0) {

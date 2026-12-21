@@ -46,7 +46,7 @@ _DEFAULT_SETTINGS_SELECTION = (
     "viewer { subject displayName timeZone locale } "
     "tenant { name label defaultTimeZone } "
     "nodes { name label isDefault defaultTimeZone } "
-    "budgets { id scopeKind scopeRef period softLimitNanocredits hardLimitNanocredits standing }"
+    "budgets { id scopeKind scopeRef period softLimitNanocredits hardLimitNanocredits }"
 )
 
 

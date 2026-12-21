@@ -10,7 +10,7 @@
 //! 4. Read Coalescing audit for allowed reads and unconditional rows for denials.
 //! 5. Run Read dependency recording when executed under a Run (`scope.run_id`),
 //!    including `drive_run_reads` (projected as `"drive_file"` by `AuthorizationRunRead::for_run`).
-use super::aidash_audit::{record_app_read, record_run_aidash_read};
+use super::aidash_audit::{AppSource, record_app_read, record_run_aidash_read, record_source};
 use super::service::open_app_access;
 use crate::{
 	Error, Result,
@@ -21,7 +21,8 @@ use crate::{
 		},
 		identity::{
 			models::AuthorizationRunRead,
-			repositories::{budgets as budget_repo, nodes as node_repo},
+			repositories::{budgets as budget_repo, catalog_requests, nodes as node_repo},
+			services::policies::PendingReviews,
 		},
 		workspaces::repositories::{duties as duty_repo, kanban},
 	},
@@ -30,10 +31,7 @@ use crate::{
 	federation::Federation,
 	store::Store,
 };
-use aidash_application::{
-	authorization::catalog::{self as catalog_auth, approvals::CATALOG_APPROVE},
-	tenancy::TenancyScope,
-};
+use aidash_application::tenancy::TenancyScope;
 use aidash_domain::{
 	RunMetadata, Task,
 	app_api::{
@@ -67,8 +65,10 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-const MAX_PAGE_LIMIT: usize = 1000;
-const MAX_FIRINGS_PER_DUTY: usize = 20;
+/// A page is bounded independently of the total number of accessible rows.
+/// The GraphQL transport also enforces MAX_VALUE_BYTES on the encoded result.
+pub(super) const MAX_METADATA_PAGE: usize = 1000;
+const HISTORY_BATCH: usize = DEFAULT_PAGE_LIMIT;
 
 fn framework(error: impl Into<reinhardt::core::exception::Error>) -> Error {
 	Error::from(error.into())
@@ -127,9 +127,7 @@ pub async fn record_drive_entry_read(
 	)
 	.scalar_optional(&mut *tx)
 	.await?;
-	let Some(thread_id) = thread_id else {
-		return Ok(());
-	};
+	let thread_id = thread_id.ok_or(Error::Forbidden)?;
 	let (sql, values) = Query::insert()
 		.into_table(Alias::new("drive_run_reads"))
 		.columns(["id", "tenant", "thread_id", "run_id", "entry_id"].map(Alias::new))
@@ -298,7 +296,7 @@ pub struct AidashDutyTriggerItem {
 #[serde(rename_all = "camelCase")]
 pub struct AidashDutyFiringItem {
 	pub id: Uuid,
-	pub trigger_id: Uuid,
+	pub trigger_id: Option<Uuid>,
 	pub source: String,
 	pub occurred_at: String,
 	pub outcome: String,
@@ -384,7 +382,6 @@ pub struct AidashSettingsBudget {
 	pub period: String,
 	pub soft_limit_nanocredits: Option<i64>,
 	pub hard_limit_nanocredits: Option<i64>,
-	pub standing: String,
 }
 
 #[derive(Debug, Clone)]
@@ -399,6 +396,7 @@ fn compare_typed_values(
 	a: Option<&Value>,
 	b: Option<&Value>,
 	value_type: FieldValueType,
+	direction: SortDirection,
 ) -> std::cmp::Ordering {
 	use std::cmp::Ordering;
 	fn extract_key(v: Option<&Value>, vt: FieldValueType) -> Option<TypedKey> {
@@ -425,15 +423,20 @@ fn compare_typed_values(
 		Boolean(bool),
 		Datetime(DateTime<Utc>),
 	}
-	match (extract_key(a, value_type), extract_key(b, value_type)) {
+	let ord = match (extract_key(a, value_type), extract_key(b, value_type)) {
 		(Some(TypedKey::Text(x)), Some(TypedKey::Text(y))) => x.cmp(&y),
 		(Some(TypedKey::Integer(x)), Some(TypedKey::Integer(y))) => x.cmp(&y),
 		(Some(TypedKey::Number(x)), Some(TypedKey::Number(y))) => x.total_cmp(&y),
 		(Some(TypedKey::Boolean(x)), Some(TypedKey::Boolean(y))) => x.cmp(&y),
 		(Some(TypedKey::Datetime(x)), Some(TypedKey::Datetime(y))) => x.cmp(&y),
-		(Some(_), None) => Ordering::Less,
-		(None, Some(_)) => Ordering::Greater,
+		(Some(_), None) => return Ordering::Less,
+		(None, Some(_)) => return Ordering::Greater,
 		_ => Ordering::Equal,
+	};
+	if direction == SortDirection::Desc {
+		ord.reverse()
+	} else {
+		ord
 	}
 }
 
@@ -457,12 +460,7 @@ fn filter_sort_page<T: Serialize>(
 			for spec in &params.sort {
 				let va = extract_path(a, &spec.field);
 				let vb = extract_path(b, &spec.field);
-				let mut ord = compare_typed_values(va, vb, spec.value_type);
-				let a_missing = va.is_none_or(Value::is_null);
-				let b_missing = vb.is_none_or(Value::is_null);
-				if !a_missing && !b_missing && spec.direction == SortDirection::Desc {
-					ord = ord.reverse();
-				}
+				let ord = compare_typed_values(va, vb, spec.value_type, spec.direction);
 				if ord != std::cmp::Ordering::Equal {
 					return ord;
 				}
@@ -474,7 +472,7 @@ fn filter_sort_page<T: Serialize>(
 	let limit = params
 		.limit
 		.unwrap_or(DEFAULT_PAGE_LIMIT)
-		.min(MAX_PAGE_LIMIT);
+		.min(MAX_METADATA_PAGE);
 	let offset = params.offset.unwrap_or(0);
 	let paged = paired
 		.into_iter()
@@ -1054,6 +1052,81 @@ pub async fn list_runs(
 	.await
 }
 
+/// Count the authorized snapshot without loading its files. Only publications
+/// produced under a Run need the recursive authorization walk.
+async fn readable_snapshot_count(
+	access: &mut Access,
+	drive: &drive_repo::Drive,
+	grant: &drive_repo::Grant,
+	query: &mut reinhardt::query::SelectStatement,
+) -> Result<(usize, String)> {
+	let tenant = &grant.tenant;
+	let versions = Query::select()
+		.column(Alias::new("added_in_version"))
+		.from_subquery(query.clone(), Alias::new("snapshot"))
+		.to_owned();
+	let producers = native::query(
+		&Query::select()
+			.columns(["version", "run_id"].map(Alias::new))
+			.from(Alias::new("drive_versions"))
+			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(Expr::col("drive_id").eq(Expr::value(drive.id)))
+			.and_where(Expr::col("run_id").is_not_null())
+			.and_where(Expr::col("version").in_subquery(versions))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut **access.tx)
+	.await?;
+	let mut denied = Vec::<i64>::new();
+	let mut visible = BTreeMap::<i64, Uuid>::new();
+	for row in producers {
+		let run: Uuid = row.try_get("run_id")?;
+		if access.run_reads_visible(run).await? {
+			visible.insert(row.try_get("version")?, run);
+		} else {
+			denied.push(row.try_get("version")?);
+		}
+	}
+	if !denied.is_empty() {
+		query.and_where(Expr::col("added_in_version").is_not_in(denied));
+	}
+	let count: i64 = native::query_scalar(
+		&Query::select()
+			.expr(reinhardt::query::Func::count(Expr::col("id").into()))
+			.from_subquery(query.clone(), Alias::new("readable_snapshot"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut **access.tx)
+	.await?;
+	// Equal counts need not represent the same publishers or private paths.
+	// Keep one immutable snapshot dependency, independent of page size.
+	let private = Query::select()
+		.column(Alias::new("id"))
+		.from_subquery(query.clone(), Alias::new("readable_paths"))
+		.and_where(Expr::col("path").like("private/%"))
+		.to_owned();
+	let has_private: bool = native::query_scalar(
+		&Query::select()
+			.expr(Expr::exists(private))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut **access.tx)
+	.await?;
+	let private_scope = has_private.then(|| {
+		if grant.administrator {
+			json!({"admin":true})
+		} else {
+			json!({"person":grant.person})
+		}
+	});
+	let visibility =
+		aidash_domain::registry::rules::digest(&json!([count, visible, private_scope]));
+	Ok((
+		usize::try_from(count).map_err(|_| Error::Invalid("invalid Drive count".into()))?,
+		visibility,
+	))
+}
+
 /// Lists Drive file metadata and versions across readable in-scope local Nodes (`aidash:drive`).
 pub async fn list_drive(
 	f: &Federation,
@@ -1076,7 +1149,41 @@ pub async fn list_drive(
 				let tenant = access.identity.tenant.clone();
 				let mut file_items = Vec::new();
 				let mut version_items = Vec::new();
-				let mut read_entries = Vec::new();
+				let limit = params
+					.limit
+					.unwrap_or(DEFAULT_PAGE_LIMIT)
+					.min(MAX_METADATA_PAGE);
+				let start = params.offset.unwrap_or_default();
+				let mut file_total = 0;
+				let mut path = None;
+				let direct_filter = match &params.filter {
+					None => true,
+					Some(FilterExpr::Condition(c))
+						if c.field.as_str() == "path"
+							&& c.op == aidash_domain::collections::LookupOp::Exact
+							&& c.value_type == Some(FieldValueType::Text) =>
+					{
+						path = c.value.as_ref().and_then(Value::as_str);
+						path.is_some()
+					}
+					_ => false,
+				};
+				let path_order = match params.sort.as_slice() {
+					[] => Some(Order::Asc),
+					[spec]
+						if readable.len() == 1
+							&& spec.field.as_str() == "path"
+							&& spec.value_type == FieldValueType::Text =>
+					{
+						Some(if spec.direction == SortDirection::Desc {
+							Order::Desc
+						} else {
+							Order::Asc
+						})
+					}
+					_ => None,
+				};
+				let direct = direct_filter && path_order.is_some();
 				for node in readable {
 					let (drive, grant) = match drive_repo::drive(access, &node.name, false).await {
 						Ok(pair) => pair,
@@ -1090,89 +1197,126 @@ pub async fn list_drive(
 						Err(err) => return Err(err),
 					};
 					drive_repo::readable(&mut query, &grant);
-					let entries =
-						drive_repo::rows::<drive_repo::Entry>(access.tx.as_mut(), &query).await?;
-					let mut visible_versions: BTreeMap<i64, bool> = BTreeMap::new();
-					for entry in entries {
-						let added = entry.file.added_in_version;
-						let visible = match visible_versions.get(&added).copied() {
-							Some(v) => v,
-							None => {
-								let v =
-									drive_repo::producer_readable(access, &tenant, drive.id, added)
-										.await?;
-								visible_versions.insert(added, v);
-								v
-							}
-						};
-						if !visible {
-							continue;
-						}
-						read_entries.push(entry.id);
-						let encoded_path = percent_encode_query(&entry.file.path);
-						file_items.push(AidashDriveFileItem {
-							id: entry.id,
-							drive_id: drive.id,
-							node: node.name.as_str().to_owned(),
-							path: entry.file.path,
-							version: added,
-							size: entry.file.size,
-							media_type: entry.file.media_type,
-							digest: entry.file.digest,
-							indexed: entry.indexed,
-							content_url: format!(
-								"/api/app/drive/content?node={}&path={}&version={}",
-								node.name.as_str(),
-								encoded_path,
-								added
-							),
-						});
+					let (count, visibility) =
+						readable_snapshot_count(access, &drive, &grant, &mut query).await?;
+					if let Some(run_id) = caller_run_id {
+						record_source(
+							access.tx.as_mut(),
+							&tenant,
+							run_id,
+							Some(&drive.node),
+							"drive",
+							AppSource::DriveSnapshot {
+								id: drive.id,
+								version: target_version,
+								visibility,
+							},
+						)
+						.await?;
 					}
-					let ver_rows = native::query(
-						&Query::select()
-							.columns(
-								["id", "version", "author", "task_id", "created_at"]
-									.map(Alias::new),
+					let (mut offset, mut remaining) = if direct {
+						let count = if let Some(path) = path {
+							query.and_where(Expr::col("path").eq(path.to_owned()));
+							let found: bool = native::query_scalar(
+								&Query::select()
+									.expr(Expr::exists(query.clone()))
+									.to_string(PostgresQueryBuilder),
 							)
-							.from(Alias::new("drive_versions"))
-							.and_where(Expr::col("tenant").eq(tenant.clone()))
-							.and_where(Expr::col("drive_id").eq(Expr::value(drive.id)))
-							.order_by(Alias::new("version"), Order::Desc)
-							.limit(100)
-							.to_string(PostgresQueryBuilder),
-					)
-					.fetch_all(&mut **access.tx)
-					.await?;
-					for vrow in ver_rows {
-						let vnum: i64 = vrow.try_get("version")?;
-						if !drive_repo::producer_readable(access, &tenant, drive.id, vnum).await? {
-							continue;
+							.scalar_one(&mut **access.tx)
+							.await?;
+							usize::from(found)
+						} else {
+							count
+						};
+						let offset = start.saturating_sub(file_total);
+						file_total += count;
+						(
+							offset as u64,
+							limit
+								.saturating_sub(file_items.len())
+								.min(count.saturating_sub(offset)),
+						)
+					} else {
+						(0, usize::MAX)
+					};
+					query
+						.order_by(Alias::new("path"), path_order.unwrap_or(Order::Asc))
+						.order_by(Alias::new("id"), Order::Asc);
+					while remaining > 0 {
+						query
+							.limit(remaining.min(HISTORY_BATCH) as u64)
+							.offset(offset);
+						let entries =
+							drive_repo::rows::<drive_repo::Entry>(access.tx.as_mut(), &query)
+								.await?;
+						let count = entries.len();
+						for entry in entries {
+							let added = entry.file.added_in_version;
+							let encoded_path = percent_encode_query(&entry.file.path);
+							file_items.push(AidashDriveFileItem {
+								id: entry.id,
+								drive_id: drive.id,
+								node: node.name.as_str().to_owned(),
+								path: entry.file.path,
+								version: added,
+								size: entry.file.size,
+								media_type: entry.file.media_type,
+								digest: entry.file.digest,
+								indexed: entry.indexed,
+								content_url: format!(
+									"/api/app/drive/content?node={}&path={}&version={}",
+									node.name.as_str(),
+									encoded_path,
+									added
+								),
+							});
 						}
-						let created_at: DateTime<Utc> = vrow.try_get("created_at")?;
-						version_items.push(AidashDriveVersionItem {
-							id: vrow.try_get("id")?,
-							drive_id: drive.id,
-							node: node.name.as_str().to_owned(),
-							version: vnum,
-							author: vrow.try_get("author")?,
-							task_id: vrow.try_get("task_id")?,
-							created_at: created_at.to_rfc3339(),
-						});
+						if count < HISTORY_BATCH {
+							break;
+						}
+						offset += count as u64;
+						remaining = remaining.saturating_sub(count);
+					}
+					// A path condition cannot match a Drive Version, which has no path.
+					if path.is_none() {
+						let take = if direct {
+							Some(
+								start
+									.saturating_add(limit)
+									.saturating_sub(version_items.len()),
+							)
+						} else {
+							None
+						};
+						version_items.extend(
+							visible_versions_for_drive(access, &drive, &grant, None, take).await?,
+						);
 					}
 				}
+				let page = if direct {
+					TypedPage {
+						items: file_items,
+						total: file_total,
+						limit,
+						offset: start,
+					}
+				} else {
+					filter_sort_page(file_items, &params)?
+				};
+				let versions = filter_sort_page(version_items, &params)?.items;
 				if let Some(run_id) = caller_run_id {
-					for entry_id in read_entries {
-						record_drive_entry_read(access.tx.as_mut(), &tenant, run_id, entry_id)
+					for entry in &page.items {
+						record_drive_entry_read(access.tx.as_mut(), &tenant, run_id, entry.id)
 							.await?;
 					}
+					record_version_reads(access, &tenant, run_id, &versions).await?;
 				}
-				let page = filter_sort_page(file_items, &params)?;
 				Ok(AidashDriveResult {
 					files: page.items,
 					total: page.total,
 					limit: page.limit,
 					offset: page.offset,
-					versions: version_items,
+					versions,
 				})
 			})
 		},
@@ -1200,6 +1344,8 @@ pub async fn list_people(
 	scope: &AppCallerScope,
 	params: &AidashQueryParams,
 ) -> Result<AidashPeopleResult> {
+	let caller_run_id = scope.run_id;
+	let params = params.clone();
 	run_aidash_gate(
 		f,
 		identity,
@@ -1207,6 +1353,7 @@ pub async fn list_people(
 		AidashDataKind::People,
 		params.node.as_deref(),
 		|access, readable| {
+			let params = params.clone();
 			Box::pin(async move {
 				let tenant = access.identity.tenant.clone();
 				let tenant_resource = access.resource("tenant", &tenant, json!({}));
@@ -1311,6 +1458,9 @@ pub async fn list_people(
 							node_roles.insert(node.name.as_str().to_owned(), "reader".to_owned());
 						}
 					}
+					if node_roles.is_empty() {
+						continue;
+					}
 					member_items.push(AidashPersonItem {
 						subject,
 						display_name,
@@ -1320,81 +1470,31 @@ pub async fn list_people(
 					});
 				}
 
-				let mut agent_items = Vec::new();
-				if !readable.is_empty() {
-					let node_names: Vec<String> = readable
-						.iter()
-						.map(|n| n.name.as_str().to_owned())
-						.collect();
-					let cat_rows = native::query(
-						&Query::select()
-							.expr_as(
-								Expr::col((Alias::new("c"), Alias::new("node"))),
-								Alias::new("node"),
-							)
-							.expr_as(
-								Expr::col((Alias::new("c"), Alias::new("entry_id"))),
-								Alias::new("entry_id"),
-							)
-							.expr_as(
-								Expr::col((Alias::new("c"), Alias::new("entry_version"))),
-								Alias::new("entry_version"),
-							)
-							.expr_as(
-								Expr::col((Alias::new("d"), Alias::new("metadata"))),
-								Alias::new("metadata"),
-							)
-							.from_as(Alias::new("authorization_catalog"), Alias::new("c"))
-							.join(
-								JoinType::InnerJoin,
-								TableRef::table_alias(Alias::new("registry"), Alias::new("d")),
-								Expr::col((Alias::new("d"), Alias::new("tenant")))
-									.equals((Alias::new("c"), Alias::new("tenant")))
-									.and(
-										Expr::col((Alias::new("d"), Alias::new("id")))
-											.equals((Alias::new("c"), Alias::new("entry_id"))),
-									)
-									.and(
-										Expr::col((Alias::new("d"), Alias::new("version")))
-											.equals((Alias::new("c"), Alias::new("entry_version"))),
-									),
-							)
-							.and_where(
-								Expr::col((Alias::new("c"), Alias::new("tenant")))
-									.eq(tenant.clone()),
-							)
-							.and_where(Expr::col((Alias::new("c"), Alias::new("enabled"))).eq(true))
-							.and_where(Expr::col((Alias::new("d"), Alias::new("kind"))).eq("agent"))
-							.and_where(
-								Expr::col((Alias::new("c"), Alias::new("node")))
-									.is_in(node_names.into_iter().map(Expr::value)),
-							)
-							.to_string(PostgresQueryBuilder),
-					)
-					.fetch_all(&mut **access.tx)
-					.await?;
-					for row in cat_rows {
-						let node: String = row.try_get("node")?;
-						let id: String = row.try_get("entry_id")?;
-						let version: String = row.try_get("entry_version")?;
-						let metadata: Value = row.try_get("metadata")?;
-						let name = metadata
-							.get("name")
-							.cloned()
-							.unwrap_or_else(|| Value::String(id.clone()));
-						let description = metadata.get("description").cloned();
-						agent_items.push(AidashApprovedAgentItem {
-							node,
-							id,
-							version,
-							name,
-							description,
-						});
+				let nodes = readable
+					.iter()
+					.map(|n| n.name.as_str().to_owned())
+					.collect();
+				let agent_items = visible_agents(access, &nodes).await?;
+				if let Some(run) = caller_run_id {
+					for item in &agent_items {
+						record_source(
+							access.tx.as_mut(),
+							&tenant,
+							run,
+							Some(&item.node),
+							"people",
+							AppSource::Agent {
+								id: item.id.clone(),
+								version: item.version.clone(),
+							},
+						)
+						.await?;
 					}
 				}
+				member_items.sort_by(|a, b| a.subject.cmp(&b.subject));
 				Ok(AidashPeopleResult {
-					members: member_items,
-					agents: agent_items,
+					members: filter_sort_page(member_items, &params)?.items,
+					agents: filter_sort_page(agent_items, &params)?.items,
 				})
 			})
 		},
@@ -1409,7 +1509,14 @@ pub async fn list_duties(
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
 	params: &AidashQueryParams,
+	firing_limit: Option<usize>,
+	firing_offset: Option<usize>,
 ) -> Result<TypedPage<AidashDutyItem>> {
+	let firing_limit = firing_limit
+		.unwrap_or(DEFAULT_PAGE_LIMIT)
+		.min(MAX_METADATA_PAGE);
+	let firing_offset = firing_offset.unwrap_or(0);
+	let caller_run_id = scope.run_id;
 	let params = params.clone();
 	run_aidash_gate(
 		f,
@@ -1424,13 +1531,10 @@ pub async fn list_duties(
 					return filter_sort_page(Vec::new(), &params);
 				}
 				let tenant = access.identity.tenant.clone();
-				let viewer = access.identity.subject.clone();
 				let allowed_nodes: BTreeSet<String> = readable
 					.iter()
 					.map(|n| n.name.as_str().to_owned())
 					.collect();
-				let tenant_res = access.resource("tenant", &tenant, json!({}));
-				let administers_duties = access.decide(&tenant_res, SCHEDULE_ADMINISTER).await?;
 				let duties =
 					duty_repo::list(access.tx.as_mut(), &tenant, duty_repo::Filter::Tenant).await?;
 				if duties.is_empty() {
@@ -1452,7 +1556,6 @@ pub async fn list_duties(
 					thread_nodes.insert(row.try_get("id")?, row.try_get("node")?);
 				}
 
-				let mut thread_memo: BTreeMap<Uuid, bool> = BTreeMap::new();
 				let mut visible_duties = Vec::new();
 				for d in duties {
 					let Some(node) = thread_nodes.get(&d.thread_id).cloned() else {
@@ -1461,11 +1564,19 @@ pub async fn list_duties(
 					if !allowed_nodes.contains(&node) {
 						continue;
 					}
-					let can_see = d.requester == viewer
-						|| administers_duties
-						|| thread_readable_memo(access, &mut thread_memo, d.thread_id).await?;
-					if !can_see {
+					if !duty_visible(access, &d, &allowed_nodes).await? {
 						continue;
+					}
+					if let Some(run) = caller_run_id {
+						record_source(
+							access.tx.as_mut(),
+							&tenant,
+							run,
+							Some(&node),
+							"duties",
+							AppSource::Duty(d.id),
+						)
+						.await?;
 					}
 					visible_duties.push((d, node));
 				}
@@ -1519,46 +1630,104 @@ pub async fn list_duties(
 						});
 				}
 
-				// Explicitly omit `payload` and cap firings per Duty (#1866 d2).
+				// Merge both histories before paging. Never project the event payload.
 				let mut firings_by_duty: BTreeMap<Uuid, Vec<AidashDutyFiringItem>> =
 					BTreeMap::new();
 				for (duty, _) in &visible_duties {
-					let event_rows = native::query(
-						&Query::select()
-							.columns(
-								[
-									"id",
-									"duty_id",
-									"trigger_id",
-									"source",
-									"received_at",
-									"outcome",
-									"task_id",
-									"run_id",
-								]
-								.map(Alias::new),
+					let mut firings = Vec::new();
+					let mut events = std::collections::VecDeque::new();
+					let mut ticks = std::collections::VecDeque::new();
+					let (mut event_offset, mut tick_offset) = (0usize, 0usize);
+					let (mut events_done, mut ticks_done) = (false, false);
+					for index in 0..firing_offset.saturating_add(firing_limit) {
+						if events.is_empty() && !events_done {
+							let event_rows = native::query(
+								&Query::select()
+									.columns(
+										[
+											"id",
+											"duty_id",
+											"trigger_id",
+											"source",
+											"received_at",
+											"outcome",
+											"task_id",
+											"run_id",
+										]
+										.map(Alias::new),
+									)
+									.from(Alias::new("duty_events"))
+									.and_where(Expr::col("tenant").eq(tenant.clone()))
+									.and_where(Expr::col("duty_id").eq(Expr::value(duty.id)))
+									.order_by(Alias::new("received_at"), Order::Desc)
+									.order_by(Alias::new("id"), Order::Desc)
+									.offset(event_offset as u64)
+									.limit(HISTORY_BATCH as u64)
+									.to_string(PostgresQueryBuilder),
 							)
-							.from(Alias::new("duty_events"))
-							.and_where(Expr::col("tenant").eq(tenant.clone()))
-							.and_where(Expr::col("duty_id").eq(Expr::value(duty.id)))
-							.order_by(Alias::new("received_at"), Order::Desc)
-							.limit(MAX_FIRINGS_PER_DUTY as u64)
-							.to_string(PostgresQueryBuilder),
-					)
-					.fetch_all(&mut **access.tx)
-					.await?;
-					let mut firings = Vec::with_capacity(event_rows.len());
-					for row in event_rows {
-						let at: DateTime<Utc> = row.try_get("received_at")?;
-						firings.push(AidashDutyFiringItem {
-							id: row.try_get("id")?,
-							trigger_id: row.try_get("trigger_id")?,
-							source: row.try_get("source")?,
-							occurred_at: at.to_rfc3339(),
-							outcome: row.try_get("outcome")?,
-							task_id: row.try_get("task_id")?,
-							run_id: row.try_get("run_id")?,
-						});
+							.fetch_all(&mut **access.tx)
+							.await?;
+
+							event_offset += event_rows.len();
+							events_done = event_rows.len() < HISTORY_BATCH;
+							for row in event_rows {
+								let at: DateTime<Utc> = row.try_get("received_at")?;
+								events.push_back((
+									(at, at),
+									AidashDutyFiringItem {
+										id: row.try_get("id")?,
+										trigger_id: row.try_get("trigger_id")?,
+										source: row.try_get("source")?,
+										occurred_at: at.to_rfc3339(),
+										outcome: row.try_get("outcome")?,
+										task_id: row.try_get("task_id")?,
+										run_id: row.try_get("run_id")?,
+									},
+								));
+							}
+						}
+						if ticks.is_empty() && !ticks_done {
+							let batch = duty_repo::ticks_page(
+								access.tx.as_mut(),
+								&tenant,
+								duty.id,
+								tick_offset,
+								HISTORY_BATCH,
+							)
+							.await?;
+							tick_offset += batch.len();
+							ticks_done = batch.len() < HISTORY_BATCH;
+							for tick in batch {
+								ticks.push_back((
+									(tick.scheduled_at, tick.recorded_at),
+									AidashDutyFiringItem {
+										id: tick.id,
+										trigger_id: None,
+										source: if tick.started_by.is_some() {
+											"manual"
+										} else {
+											"scheduled"
+										}
+										.to_owned(),
+										occurred_at: tick.scheduled_at.to_rfc3339(),
+										outcome: tick.status.as_str().to_owned(),
+										task_id: tick.task_id,
+										run_id: None,
+									},
+								));
+							}
+						}
+						let next = match (events.front(), ticks.front()) {
+							(Some((a, event)), Some((b, tick))) if (a, event.id) > (b, tick.id) => {
+								events.pop_front()
+							}
+							(_, Some(_)) => ticks.pop_front(),
+							_ => events.pop_front(),
+						};
+						let Some((_, item)) = next else { break };
+						if index >= firing_offset {
+							firings.push(item);
+						}
 					}
 					firings_by_duty.insert(duty.id, firings);
 				}
@@ -1641,7 +1810,8 @@ pub async fn list_decisions(
 	scope: &AppCallerScope,
 	params: &AidashQueryParams,
 ) -> Result<TypedPage<AidashDecisionItem>> {
-	let fail_closed_on_missing_node = params.node.is_some() || scope.placement.is_some();
+	let caller_run_id = scope.run_id;
+	let runtime = f.clone();
 	let params = params.clone();
 	run_aidash_gate(
 		f,
@@ -1652,359 +1822,29 @@ pub async fn list_decisions(
 		|access, readable| {
 			let params = params.clone();
 			Box::pin(async move {
-				let tenant = access.identity.tenant.clone();
-				let viewer = access.identity.subject.clone();
-				let now = Utc::now();
-				let allowed_nodes: BTreeSet<String> = readable
+				let allowed_nodes = readable
 					.iter()
 					.map(|n| n.name.as_str().to_owned())
 					.collect();
-				let mut items = Vec::new();
-
-				// Sources 1 & 3: Human Requests and MCP Elicitations (never include prompt!).
-				if !allowed_nodes.is_empty() {
-					let hr_rows = native::query(
-						&Query::select()
-							.expr_as(
-								Expr::col((Alias::new("h"), Alias::new("id"))),
-								Alias::new("id"),
-							)
-							.expr_as(
-								Expr::col((Alias::new("h"), Alias::new("thread_id"))),
-								Alias::new("thread_id"),
-							)
-							.expr_as(
-								Expr::col((Alias::new("h"), Alias::new("kind"))),
-								Alias::new("kind"),
-							)
-							.expr_as(
-								Expr::col((Alias::new("h"), Alias::new("created_at"))),
-								Alias::new("created_at"),
-							)
-							.expr_as(
-								Expr::col((Alias::new("h"), Alias::new("participant_recipient"))),
-								Alias::new("recipient"),
-							)
-							.expr_as(
-								Expr::col((Alias::new("t"), Alias::new("node"))),
-								Alias::new("node"),
-							)
-							.expr_as(
-								Expr::col((Alias::new("t"), Alias::new("card_number"))),
-								Alias::new("card_number"),
-							)
-							.expr_as(
-								Expr::col((Alias::new("t"), Alias::new("created_by"))),
-								Alias::new("thread_owner"),
-							)
-							.from_as(Alias::new("human_requests"), Alias::new("h"))
-							.join(
-								JoinType::InnerJoin,
-								TableRef::table_alias(Alias::new("threads"), Alias::new("t")),
-								Expr::col((Alias::new("t"), Alias::new("id")))
-									.equals((Alias::new("h"), Alias::new("thread_id"))),
-							)
-							.and_where(
-								Expr::col((Alias::new("h"), Alias::new("tenant")))
-									.eq(tenant.clone()),
-							)
-							.and_where(
-								Expr::col((Alias::new("h"), Alias::new("response"))).is_null(),
-							)
-							.and_where(
-								Expr::col((Alias::new("t"), Alias::new("deleted_at"))).is_null(),
-							)
-							.and_where(
-								Expr::col((Alias::new("t"), Alias::new("node")))
-									.is_in(allowed_nodes.iter().cloned().map(Expr::value)),
-							)
-							.to_string(PostgresQueryBuilder),
-					)
-					.fetch_all(&mut **access.tx)
-					.await?;
-					for row in hr_rows {
-						let recipient: Option<String> = row.try_get("recipient")?;
-						let thread_owner: String = row.try_get("thread_owner")?;
-						let addressed_to_viewer = match recipient.as_deref() {
-							Some(r) => r == viewer,
-							None => thread_owner == viewer,
-						};
-						if !addressed_to_viewer {
-							continue;
-						}
-						let id: Uuid = row.try_get("id")?;
-						let thread_id: Uuid = row.try_get("thread_id")?;
-						let raw_kind: String = row.try_get("kind")?;
-						let node: String = row.try_get("node")?;
-						let card_number: Option<i64> = row.try_get("card_number")?;
-						let created_at: DateTime<Utc> = row.try_get("created_at")?;
-						let kind = if raw_kind == "MCP_ELICITATION" {
-							"elicitation"
-						} else {
-							"human_request"
-						};
-						items.push(AidashDecisionItem {
-							id,
-							kind: kind.to_owned(),
-							node: Some(node),
-							card_thread_id: Some(thread_id),
-							card_number,
-							waiting_since: created_at.to_rfc3339(),
-							waiting_seconds: (now - created_at).num_seconds().max(0),
-							link: format!("/collaboration?channel={thread_id}"),
-						});
-					}
-				}
-
-				// Source 2: Tool call and Sampling approvals where viewer is Eligible approver.
-				let may_approve =
-					access
-						.snapshot
-						.bundle
-						.subjects
-						.get(&viewer)
-						.is_some_and(|person| {
-							person.enabled
-								&& person.kind == aidash_domain::policy::SubjectKind::User
-								&& person.attributes["capability_approver"] == true
-						});
-				if may_approve {
-					let approval_rows = native::query(
-						&Query::select()
-							.columns(
-								[
-									"id",
-									"tenant",
-									"kind",
-									"area_id",
-									"owner",
-									"state",
-									"data",
-									"revision",
-									"expires_at",
-								]
-								.map(Alias::new),
-							)
-							.from(Alias::new("core_records"))
-							.and_where(Expr::col("tenant").eq(tenant.clone()))
-							.and_where(Expr::col("kind").is_in(["tool_call", "sampling"]))
-							.and_where(Expr::col("state").eq("pending"))
-							.and_where(Expr::col("expires_at").gt(Expr::value(now)))
-							.to_string(PostgresQueryBuilder),
-					)
-					.fetch_all(&mut **access.tx)
-					.await?;
-					for raw_row in approval_rows {
-						let row = CapRecord {
-							id: raw_row.try_get("id")?,
-							tenant: raw_row.try_get("tenant")?,
-							owner: raw_row.try_get("owner")?,
-							area_id: raw_row.try_get("area_id")?,
-							kind: raw_row.try_get("kind")?,
-							state: raw_row.try_get("state")?,
-							revision: raw_row.try_get("revision")?,
-							data: raw_row.try_get("data")?,
-							expires_at: raw_row.try_get("expires_at")?,
-						};
-						let created_at = row
-							.data
-							.get("created_at")
-							.or_else(|| row.data.get("requested_at"))
-							.and_then(Value::as_str)
-							.and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-							.map_or(now, |dt| dt.with_timezone(&Utc));
-						let reader = cap_approvals::reader(access, &row).await?;
-						if !reader.approver {
-							continue;
-						}
-						let thread_id = row
-							.data
-							.get("thread_id")
-							.and_then(Value::as_str)
-							.and_then(|s| Uuid::parse_str(s).ok());
-						let node = row
-							.data
-							.get("node")
-							.and_then(Value::as_str)
-							.map(str::to_owned);
-						match node.as_ref() {
-							Some(n) if !allowed_nodes.contains(n) => continue,
-							None if fail_closed_on_missing_node => continue,
-							_ => {}
-						}
-						let kind = if row.kind == "sampling" {
-							"sampling_approval"
-						} else {
-							"tool_call_approval"
-						};
-						items.push(AidashDecisionItem {
-							id: row.id,
-							kind: kind.to_owned(),
-							node,
-							card_thread_id: thread_id,
-							card_number: None,
-							waiting_since: created_at.to_rfc3339(),
-							waiting_seconds: (now - created_at).num_seconds().max(0),
-							link: format!("/trust?approval={}", row.id),
-						});
-					}
-				}
-
-				// Source 4: Open Catalog Approval Requests the viewer may approve (`catalog.approve`).
-				if !allowed_nodes.is_empty() {
-					let cat_rows = native::query(
-						&Query::select()
-							.expr_as(
-								Expr::col((Alias::new("r"), Alias::new("id"))),
-								Alias::new("id"),
-							)
-							.expr_as(
-								Expr::col((Alias::new("r"), Alias::new("node"))),
-								Alias::new("node"),
-							)
-							.expr_as(
-								Expr::col((Alias::new("r"), Alias::new("created_at"))),
-								Alias::new("created_at"),
-							)
-							.expr_as(
-								Expr::col((Alias::new("r"), Alias::new("root_id"))),
-								Alias::new("root_id"),
-							)
-							.expr_as(
-								Expr::col((Alias::new("r"), Alias::new("root_version"))),
-								Alias::new("root_version"),
-							)
-							.expr_as(
-								Expr::col((Alias::new("d"), Alias::new("kind"))),
-								Alias::new("entry_kind"),
-							)
-							.expr_as(
-								Expr::col((Alias::new("d"), Alias::new("metadata"))),
-								Alias::new("metadata"),
-							)
-							.from_as(Alias::new("catalog_approval_requests"), Alias::new("r"))
-							.join(
-								JoinType::LeftJoin,
-								TableRef::table_alias(Alias::new("registry"), Alias::new("d")),
-								Expr::col((Alias::new("d"), Alias::new("tenant")))
-									.equals((Alias::new("r"), Alias::new("tenant")))
-									.and(
-										Expr::col((Alias::new("d"), Alias::new("id")))
-											.equals((Alias::new("r"), Alias::new("root_id"))),
-									)
-									.and(
-										Expr::col((Alias::new("d"), Alias::new("version")))
-											.equals((Alias::new("r"), Alias::new("root_version"))),
-									),
-							)
-							.and_where(
-								Expr::col((Alias::new("r"), Alias::new("tenant")))
-									.eq(tenant.clone()),
-							)
-							.and_where(Expr::col((Alias::new("r"), Alias::new("state"))).eq("open"))
-							.and_where(
-								Expr::col((Alias::new("r"), Alias::new("node")))
-									.is_in(allowed_nodes.iter().cloned().map(Expr::value)),
-							)
-							.to_string(PostgresQueryBuilder),
-					)
-					.fetch_all(&mut **access.tx)
-					.await?;
-					for row in cat_rows {
-						let node: String = row.try_get("node")?;
-						let root_id: String = row.try_get("root_id")?;
-						let root_version: String = row.try_get("root_version")?;
-						let entry_kind: Option<String> = row.try_get("entry_kind")?;
-						let metadata: Option<Value> = row.try_get("metadata")?;
-						let resource = if let Some(entry) =
-							metadata.and_then(|m| serde_json::from_value::<RegistryEntry>(m).ok())
-						{
-							access.resource(
-								"registry",
-								format!("{}/{}@{}", entry.kind, entry.id, entry.version),
-								catalog_auth::attributes(&entry),
-							)
-						} else {
-							let kind = entry_kind.unwrap_or_else(|| "unknown".to_owned());
-							access.resource(
-								"registry",
-								format!("{kind}/{root_id}@{root_version}"),
-								json!({ "version": root_version }),
-							)
-						};
-						if !access.decide(&resource, CATALOG_APPROVE).await? {
-							continue;
-						}
-						let id: Uuid = row.try_get("id")?;
-						let created_at: DateTime<Utc> = row.try_get("created_at")?;
-						items.push(AidashDecisionItem {
-							id,
-							kind: "catalog_approval".to_owned(),
-							node: Some(node),
-							card_thread_id: None,
-							card_number: None,
-							waiting_since: created_at.to_rfc3339(),
-							waiting_seconds: (now - created_at).num_seconds().max(0),
-							link: format!("/trust?catalogRequest={id}"),
-						});
-					}
-				}
-
-				// Source 5: Duties awaiting takeover (`Halt::RequesterLeft`), strictly scoped to allowed_nodes.
-				if !allowed_nodes.is_empty() {
-					let tenant_res = access.resource("tenant", &tenant, json!({}));
-					let administers_duties =
-						access.decide(&tenant_res, SCHEDULE_ADMINISTER).await?;
-					let duties =
-						duty_repo::list(access.tx.as_mut(), &tenant, duty_repo::Filter::Tenant)
-							.await?;
-					let halted: Vec<_> = duties
-						.into_iter()
-						.filter(|d| d.halt == Some(Halt::RequesterLeft))
-						.filter(|d| {
-							d.successor.as_deref() == Some(viewer.as_str()) || administers_duties
-						})
-						.collect();
-					if !halted.is_empty() {
-						let thread_ids: Vec<Uuid> = halted.iter().map(|d| d.thread_id).collect();
-						let tn_rows = native::query(
-							&Query::select()
-								.columns(["id", "node"].map(Alias::new))
-								.from(Alias::new("threads"))
-								.and_where(Expr::col("tenant").eq(tenant.clone()))
-								.and_where(
-									Expr::col("id").is_in(thread_ids.into_iter().map(Expr::value)),
-								)
-								.to_string(PostgresQueryBuilder),
-						)
-						.fetch_all(&mut **access.tx)
+				let items =
+					decision_sources(access, &allowed_nodes, DecisionRead::Inbox, Some(&runtime))
 						.await?;
-						let mut thread_nodes: BTreeMap<Uuid, String> = BTreeMap::new();
-						for row in tn_rows {
-							thread_nodes.insert(row.try_get("id")?, row.try_get("node")?);
-						}
-						for duty in halted {
-							let Some(node) = thread_nodes.get(&duty.thread_id).cloned() else {
-								continue;
-							};
-							if !allowed_nodes.contains(&node) {
-								continue;
-							}
-							let since = duty.halted_at.unwrap_or(duty.updated_at);
-							items.push(AidashDecisionItem {
-								id: duty.id,
-								kind: "duty_takeover".to_owned(),
-								node: Some(node),
-								card_thread_id: Some(duty.thread_id),
-								card_number: None,
-								waiting_since: since.to_rfc3339(),
-								waiting_seconds: (now - since).num_seconds().max(0),
-								link: format!("/settings?view=schedules&duty={}", duty.id),
-							});
-						}
+				if let Some(run) = caller_run_id {
+					for item in &items {
+						record_source(
+							access.tx.as_mut(),
+							&access.identity.tenant,
+							run,
+							item.node.as_deref(),
+							"decisions",
+							AppSource::Decision {
+								id: item.id,
+								kind: item.kind.clone(),
+							},
+						)
+						.await?;
 					}
 				}
-
 				filter_sort_page(items, &params)
 			})
 		},
@@ -2012,21 +1852,399 @@ pub async fn list_decisions(
 	.await
 }
 
-async fn visible_budgets(
+/// Inbox membership depends on state. Rechecking a pointer already read
+/// depends on the reader's current authority over that same source.
+#[derive(Clone, Copy)]
+enum DecisionRead<'a> {
+	Inbox,
+	Recorded(&'a BTreeSet<Uuid>),
+}
+
+async fn decision_run(
 	access: &mut Access,
-	readable: &[LocalNodeInfo],
-	node_scoped: bool,
-) -> Result<Vec<AidashBudgetStandingItem>> {
-	use aidash_domain::budgets::Scope;
+	id: Uuid,
+	read: DecisionRead<'_>,
+) -> Result<Option<RunMetadata>> {
+	let query = Query::select()
+		.columns(
+			crate::database::RUN_METADATA_COLUMNS
+				.iter()
+				.copied()
+				.map(Alias::new),
+		)
+		.from(Alias::new("task_executions"))
+		.and_where(Expr::col("tenant").eq(access.identity.tenant.clone()))
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.to_string(PostgresQueryBuilder);
+	let run: Option<RunMetadata> = crate::database::query_as(&query)
+		.fetch_optional(&mut **access.tx)
+		.await?;
+	Ok(run.filter(|run| {
+		matches!(read, DecisionRead::Recorded(_))
+			|| (!run.phase.is_terminal() && run.control != aidash_domain::RunControl::Cancelled)
+	}))
+}
+
+async fn decision_sources(
+	access: &mut Access,
+	allowed_nodes: &BTreeSet<String>,
+	read: DecisionRead<'_>,
+	runtime: Option<&Federation>,
+) -> Result<Vec<AidashDecisionItem>> {
 	let tenant = access.identity.tenant.clone();
 	let viewer = access.identity.subject.clone();
 	let now = Utc::now();
+	let mut items = Vec::new();
+
+	// Sources 1 & 3: Human Requests and MCP Elicitations (never include prompt!).
+	if !allowed_nodes.is_empty() {
+		let hr_rows = native::query(
+			&Query::select()
+				.expr_as(
+					Expr::col((Alias::new("h"), Alias::new("id"))),
+					Alias::new("id"),
+				)
+				.expr_as(
+					Expr::col((Alias::new("h"), Alias::new("thread_id"))),
+					Alias::new("thread_id"),
+				)
+				.expr_as(
+					Expr::col((Alias::new("h"), Alias::new("created_at"))),
+					Alias::new("created_at"),
+				)
+				.expr_as(
+					Expr::col((Alias::new("h"), Alias::new("participant_recipient"))),
+					Alias::new("recipient"),
+				)
+				.expr_as(
+					Expr::col((Alias::new("t"), Alias::new("node"))),
+					Alias::new("node"),
+				)
+				.expr_as(
+					Expr::col((Alias::new("t"), Alias::new("card_number"))),
+					Alias::new("card_number"),
+				)
+				.expr_as(
+					Expr::col((Alias::new("t"), Alias::new("created_by"))),
+					Alias::new("thread_owner"),
+				)
+				.from_as(Alias::new("human_requests"), Alias::new("h"))
+				.join(
+					JoinType::InnerJoin,
+					TableRef::table_alias(Alias::new("threads"), Alias::new("t")),
+					Expr::col((Alias::new("t"), Alias::new("id")))
+						.equals((Alias::new("h"), Alias::new("thread_id"))),
+				)
+				.and_where(Expr::col((Alias::new("h"), Alias::new("tenant"))).eq(tenant.clone()))
+				.and_where(match read {
+					DecisionRead::Inbox => {
+						Expr::col((Alias::new("h"), Alias::new("response"))).is_null()
+					}
+					DecisionRead::Recorded(ids) => Expr::col((Alias::new("h"), Alias::new("id")))
+						.is_in(ids.iter().copied().map(Expr::value)),
+				})
+				.and_where(Expr::col((Alias::new("t"), Alias::new("deleted_at"))).is_null())
+				.and_where(
+					Expr::col((Alias::new("t"), Alias::new("node")))
+						.is_in(allowed_nodes.iter().cloned().map(Expr::value)),
+				)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut **access.tx)
+		.await?;
+		for row in hr_rows {
+			let recipient: Option<String> = row.try_get("recipient")?;
+			let thread_owner: String = row.try_get("thread_owner")?;
+			let addressed_to_viewer = match recipient.as_deref() {
+				Some(r) => r == viewer,
+				None => thread_owner == viewer,
+			};
+			if !addressed_to_viewer {
+				continue;
+			}
+			let id: Uuid = row.try_get("id")?;
+			let thread_id: Uuid = row.try_get("thread_id")?;
+			let Some(request) = crate::apps::execution::models::HumanRequest::read_in(
+				access.tx.as_mut(),
+				id,
+				false,
+			)
+			.await?
+			else {
+				continue;
+			};
+			if request.thread_id != thread_id
+				|| (matches!(read, DecisionRead::Inbox) && request.response.is_some())
+				|| !access.allowed(thread_id, "thread.read").await?
+				|| !access.human_visible(&request).await?
+			{
+				continue;
+			}
+			let Some(run) = decision_run(access, request.run_id, read).await? else {
+				continue;
+			};
+			if run.thread_id != thread_id
+				|| !allowed_nodes.contains(run.node.as_str())
+				|| !access.run_visible(&run).await?
+			{
+				continue;
+			}
+			let raw_kind = request.kind;
+			let node: String = row.try_get("node")?;
+			let card_number: Option<i64> = row.try_get("card_number")?;
+			let created_at: DateTime<Utc> = row.try_get("created_at")?;
+			let kind = if raw_kind == "MCP_ELICITATION" {
+				"elicitation"
+			} else {
+				"human_request"
+			};
+			items.push(AidashDecisionItem {
+				id,
+				kind: kind.to_owned(),
+				node: Some(node),
+				card_thread_id: Some(thread_id),
+				card_number,
+				waiting_since: created_at.to_rfc3339(),
+				waiting_seconds: (now - created_at).num_seconds().max(0),
+				link: format!("/collaboration?channel={thread_id}"),
+			});
+		}
+	}
+
+	// Source 2: Tool call and Sampling approvals where viewer is Eligible approver.
+	if !allowed_nodes.is_empty() {
+		let approval_rows = native::query(
+			&Query::select()
+				.columns(
+					[
+						"id",
+						"tenant",
+						"kind",
+						"area_id",
+						"owner",
+						"state",
+						"data",
+						"revision",
+						"expires_at",
+					]
+					.map(Alias::new),
+				)
+				.from(Alias::new("core_records"))
+				.and_where(Expr::col("tenant").eq(tenant.clone()))
+				.and_where(Expr::col("kind").is_in(["tool_call", "sampling"]))
+				.and_where(match read {
+					DecisionRead::Inbox => Expr::col("state")
+						.eq("pending")
+						.and(Expr::col("expires_at").gt(Expr::value(now))),
+					DecisionRead::Recorded(ids) => {
+						Expr::col("id").is_in(ids.iter().copied().map(Expr::value))
+					}
+				})
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut **access.tx)
+		.await?;
+		for raw_row in approval_rows {
+			let row = CapRecord {
+				id: raw_row.try_get("id")?,
+				tenant: raw_row.try_get("tenant")?,
+				owner: raw_row.try_get("owner")?,
+				area_id: raw_row.try_get("area_id")?,
+				kind: raw_row.try_get("kind")?,
+				state: raw_row.try_get("state")?,
+				revision: raw_row.try_get("revision")?,
+				data: raw_row.try_get("data")?,
+				expires_at: raw_row.try_get("expires_at")?,
+			};
+			let created_at = row
+				.data
+				.get("created_at")
+				.or_else(|| row.data.get("requested_at"))
+				.and_then(Value::as_str)
+				.and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+				.map_or(now, |dt| dt.with_timezone(&Utc));
+			let Ok(run_id) = serde_json::from_value::<Uuid>(row.data["run_id"].clone()) else {
+				continue;
+			};
+			let Some(run) = decision_run(access, run_id, read).await? else {
+				continue;
+			};
+			let node = run.node.as_str().to_owned();
+			if !allowed_nodes.contains(&node) {
+				continue;
+			}
+			let previous_context = access.context.clone();
+			let visible = cap_approvals::request_pointer_visible(access, &row).await;
+			access.context = previous_context;
+			if !visible? {
+				continue;
+			}
+			let card_number: Option<i64> = native::query_scalar(
+				&Query::select()
+					.column(Alias::new("card_number"))
+					.from(Alias::new("threads"))
+					.and_where(Expr::col("tenant").eq(tenant.clone()))
+					.and_where(Expr::col("id").eq(Expr::value(run.thread_id)))
+					.and_where(Expr::col("deleted_at").is_null())
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut **access.tx)
+			.await?
+			.flatten();
+			let kind = if row.kind == "sampling" {
+				"sampling_approval"
+			} else {
+				"tool_call_approval"
+			};
+			items.push(AidashDecisionItem {
+				id: row.id,
+				kind: kind.to_owned(),
+				node: Some(node),
+				card_thread_id: Some(run.thread_id),
+				card_number,
+				waiting_since: created_at.to_rfc3339(),
+				waiting_seconds: (now - created_at).num_seconds().max(0),
+				link: format!("/trust?approval={}", row.id),
+			});
+		}
+	}
+
+	// Source 4: Match the Catalog pending queue, including approvals for
+	// dependencies. A borrowed authority without a runtime cannot prove a
+	// Catalog read and omits it, which fails closed during Read Recheck.
+	if let Some(runtime) = runtime {
+		const BATCH: u64 = 256;
+		let mut reviews = PendingReviews::default();
+		for name in allowed_nodes {
+			let node = NodeName::parse(name)?;
+			let mut offset = 0;
+			loop {
+				let rows = match read {
+					DecisionRead::Inbox => {
+						catalog_requests::open_page(
+							&mut access.tx,
+							&tenant,
+							Some(&node),
+							offset,
+							BATCH,
+						)
+						.await?
+					}
+					DecisionRead::Recorded(ids) => {
+						catalog_requests::recorded(&mut access.tx, &tenant, &node, ids).await?
+					}
+				};
+				let count = rows.len() as u64;
+				for request in rows {
+					let visible = match read {
+						DecisionRead::Inbox => {
+							reviews.pending(access, runtime, &request).await?.is_some()
+						}
+						DecisionRead::Recorded(_) => {
+							reviews.pointer_visible(access, runtime, &request).await?
+						}
+					};
+					if !visible {
+						continue;
+					}
+					let id = request.id;
+					let created_at = request.created_at;
+					items.push(AidashDecisionItem {
+						id,
+						kind: "catalog_approval".to_owned(),
+						node: Some(name.clone()),
+						card_thread_id: None,
+						card_number: None,
+						waiting_since: created_at.to_rfc3339(),
+						waiting_seconds: (now - created_at).num_seconds().max(0),
+						link: format!(
+							"/settings?view=registry&tenant={}&node={}&request={id}",
+							percent_encode_query(&tenant),
+							percent_encode_query(name)
+						),
+					});
+				}
+				if matches!(read, DecisionRead::Recorded(_)) || count < BATCH {
+					break;
+				}
+				offset += count;
+			}
+		}
+	}
+
+	// Source 5: Taking over clears successor and makes them the requester.
+	// Reassignment before takeover removes the former successor's access.
+	if !allowed_nodes.is_empty() {
+		let duties =
+			duty_repo::list(access.tx.as_mut(), &tenant, duty_repo::Filter::Tenant).await?;
+		let candidates: Vec<_> = duties
+			.into_iter()
+			.filter(|d| {
+				let successor = d.halt == Some(Halt::RequesterLeft)
+					&& d.successor.as_deref() == Some(viewer.as_str());
+				match read {
+					DecisionRead::Inbox => successor,
+					DecisionRead::Recorded(ids) => {
+						ids.contains(&d.id)
+							&& (successor
+								|| (d.halt != Some(Halt::RequesterLeft) && d.requester == viewer))
+					}
+				}
+			})
+			.collect();
+		if !candidates.is_empty() {
+			let thread_ids: Vec<Uuid> = candidates.iter().map(|d| d.thread_id).collect();
+			let tn_rows = native::query(
+				&Query::select()
+					.columns(["id", "node"].map(Alias::new))
+					.from(Alias::new("threads"))
+					.and_where(Expr::col("tenant").eq(tenant.clone()))
+					.and_where(Expr::col("deleted_at").is_null())
+					.and_where(Expr::col("id").is_in(thread_ids.into_iter().map(Expr::value)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_all(&mut **access.tx)
+			.await?;
+			let mut thread_nodes: BTreeMap<Uuid, String> = BTreeMap::new();
+			for row in tn_rows {
+				thread_nodes.insert(row.try_get("id")?, row.try_get("node")?);
+			}
+			for duty in candidates {
+				let Some(node) = thread_nodes.get(&duty.thread_id).cloned() else {
+					continue;
+				};
+				if !allowed_nodes.contains(&node) {
+					continue;
+				}
+				let since = duty.halted_at.unwrap_or(duty.updated_at);
+				items.push(AidashDecisionItem {
+					id: duty.id,
+					kind: "duty_takeover".to_owned(),
+					node: Some(node),
+					card_thread_id: Some(duty.thread_id),
+					card_number: None,
+					waiting_since: since.to_rfc3339(),
+					waiting_seconds: (now - since).num_seconds().max(0),
+					link: format!("/settings?view=schedules&duty={}", duty.id),
+				});
+			}
+		}
+	}
+
+	Ok(items)
+}
+
+async fn permitted_budgets(
+	access: &mut Access,
+	readable_names: &BTreeSet<String>,
+	node_scoped: bool,
+) -> Result<Vec<budget_repo::Budget>> {
+	use aidash_domain::budgets::Scope;
+	let tenant = access.identity.tenant.clone();
+	let viewer = access.identity.subject.clone();
+
 	let tenant_res = access.resource("tenant", &tenant, json!({}));
 	let budget_admin = access.decide(&tenant_res, BUDGET_MANAGE).await?;
-	let readable_names: BTreeSet<String> = readable
-		.iter()
-		.map(|n| n.name.as_str().to_owned())
-		.collect();
 	let all = budget_repo::list(access.tx.as_mut(), &tenant).await?;
 
 	// Cache duty -> (requester, thread_node) lookups for Duty-scoped budgets.
@@ -2035,6 +2253,9 @@ async fn visible_budgets(
 
 	let mut out = Vec::new();
 	for budget in all {
+		if !budget_admin && budget.created_by != viewer {
+			continue;
+		}
 		let allowed = match &budget.definition.scope {
 			Scope::Tenant => !node_scoped && budget_admin,
 			Scope::Person { subject } => !node_scoped && (budget_admin || subject == &viewer),
@@ -2106,6 +2327,38 @@ async fn visible_budgets(
 		if !allowed {
 			continue;
 		}
+		out.push(budget);
+	}
+	Ok(out)
+}
+
+async fn visible_budgets(
+	access: &mut Access,
+	readable: &[LocalNodeInfo],
+	node_scoped: bool,
+	caller_run_id: Option<Uuid>,
+	kind: AidashDataKind,
+) -> Result<Vec<AidashBudgetStandingItem>> {
+	use aidash_domain::budgets::Scope;
+	let tenant = access.identity.tenant.clone();
+	let now = Utc::now();
+	let mut out = Vec::new();
+	let names = readable
+		.iter()
+		.map(|n| n.name.as_str().to_owned())
+		.collect();
+	for budget in permitted_budgets(access, &names, node_scoped).await? {
+		if let Some(run) = caller_run_id {
+			record_source(
+				access.tx.as_mut(),
+				&tenant,
+				run,
+				None,
+				kind.as_str(),
+				AppSource::Budget(budget.id),
+			)
+			.await?;
+		}
 		let (spent, unpriced) = budget_repo::spent(access.tx.as_mut(), &budget, now).await?;
 		let (scope_kind, scope_ref) = match &budget.definition.scope {
 			Scope::Tenant => ("tenant", tenant.clone()),
@@ -2154,6 +2407,7 @@ pub async fn list_spend(
 	scope: &AppCallerScope,
 	params: &AidashQueryParams,
 ) -> Result<TypedPage<AidashBudgetStandingItem>> {
+	let caller_run_id = scope.run_id;
 	let node_scoped = is_node_scoped(scope, params.node.as_deref());
 	let params = params.clone();
 	run_aidash_gate(
@@ -2165,7 +2419,14 @@ pub async fn list_spend(
 		|access, readable| {
 			let params = params.clone();
 			Box::pin(async move {
-				let items = visible_budgets(access, readable, node_scoped).await?;
+				let items = visible_budgets(
+					access,
+					readable,
+					node_scoped,
+					caller_run_id,
+					AidashDataKind::Spend,
+				)
+				.await?;
 				filter_sort_page(items, &params)
 			})
 		},
@@ -2183,6 +2444,7 @@ pub async fn get_settings(
 	request_locale: Option<&str>,
 ) -> Result<AidashSettingsResult> {
 	let locale = request_locale.map(str::to_owned);
+	let caller_run_id = scope.run_id;
 	let node_scoped = is_node_scoped(scope, requested_node);
 	run_aidash_gate(
 		f,
@@ -2194,6 +2456,17 @@ pub async fn get_settings(
 			Box::pin(async move {
 				let tenant = access.identity.tenant.clone();
 				let viewer = access.identity.subject.clone();
+				if let Some(run) = caller_run_id {
+					record_source(
+						access.tx.as_mut(),
+						&tenant,
+						run,
+						None,
+						"settings",
+						AppSource::Viewer(viewer.clone()),
+					)
+					.await?;
+				}
 				let tenant_label: Option<String> = native::query_scalar(
 					&Query::select()
 						.column(Alias::new("label"))
@@ -2290,20 +2563,24 @@ pub async fn get_settings(
 						default_time_zone: tenant_tz.clone(),
 					})
 					.collect();
-				let budgets: Vec<AidashSettingsBudget> =
-					visible_budgets(access, readable, node_scoped)
-						.await?
-						.into_iter()
-						.map(|b| AidashSettingsBudget {
-							id: b.id,
-							scope_kind: b.scope_kind,
-							scope_ref: b.scope_ref,
-							period: b.period,
-							soft_limit_nanocredits: b.soft_limit_nanocredits,
-							hard_limit_nanocredits: b.hard_limit_nanocredits,
-							standing: b.standing,
-						})
-						.collect();
+				let budgets: Vec<AidashSettingsBudget> = visible_budgets(
+					access,
+					readable,
+					node_scoped,
+					caller_run_id,
+					AidashDataKind::Settings,
+				)
+				.await?
+				.into_iter()
+				.map(|b| AidashSettingsBudget {
+					id: b.id,
+					scope_kind: b.scope_kind,
+					scope_ref: b.scope_ref,
+					period: b.period,
+					soft_limit_nanocredits: b.soft_limit_nanocredits,
+					hard_limit_nanocredits: b.hard_limit_nanocredits,
+				})
+				.collect();
 				Ok(AidashSettingsResult {
 					viewer: AidashSettingsViewer {
 						subject: viewer,
@@ -2745,107 +3022,86 @@ pub async fn load_evidence_drive_versions(
 		return Ok(Vec::new());
 	}
 	let result = async {
-		let node_res = match access.node_resource(&node_name).await {
-			Ok(res) => res,
-			Err(Error::NotFound(_)) => return Ok(Vec::new()),
-			Err(err) => return Err(err),
-		};
-		if !access.decide(&node_res, NODE_READ).await? {
-			return Ok(Vec::new());
-		}
-		record_app_read(
-			access.tx.as_mut(),
-			&tenant,
-			policy_revision,
-			&subject,
-			scope.app_version_id,
-			AidashDataKind::Drive.as_str(),
-			node_name.as_str(),
-			true,
-			None,
-		)
-		.await?;
-		let rows = native::query(
+		// The Record's Placement does not establish authority over a cited Drive.
+		let owners = native::query(
 			&Query::select()
-				.expr_as(
-					Expr::col((Alias::new("v"), Alias::new("id"))),
-					Alias::new("id"),
-				)
-				.expr_as(
-					Expr::col((Alias::new("v"), Alias::new("drive_id"))),
-					Alias::new("drive_id"),
-				)
-				.expr_as(
-					Expr::col((Alias::new("d"), Alias::new("node"))),
-					Alias::new("node"),
-				)
-				.expr_as(
-					Expr::col((Alias::new("v"), Alias::new("version"))),
-					Alias::new("version"),
-				)
-				.expr_as(
-					Expr::col((Alias::new("v"), Alias::new("author"))),
-					Alias::new("author"),
-				)
-				.expr_as(
-					Expr::col((Alias::new("v"), Alias::new("task_id"))),
-					Alias::new("task_id"),
-				)
-				.expr_as(
-					Expr::col((Alias::new("v"), Alias::new("created_at"))),
-					Alias::new("created_at"),
-				)
+				.column((Alias::new("v"), Alias::new("id")))
+				.column((Alias::new("d"), Alias::new("node")))
 				.from_as(Alias::new("drive_versions"), Alias::new("v"))
 				.join(
 					JoinType::InnerJoin,
 					TableRef::table_alias(Alias::new("drives"), Alias::new("d")),
-					Expr::col((Alias::new("d"), Alias::new("id")))
-						.equals((Alias::new("v"), Alias::new("drive_id")))
-						.and(
-							Expr::col((Alias::new("d"), Alias::new("tenant")))
-								.equals((Alias::new("v"), Alias::new("tenant"))),
-						),
+					Expr::col((Alias::new("v"), Alias::new("drive_id")))
+						.equals((Alias::new("d"), Alias::new("id"))),
 				)
 				.and_where(Expr::col((Alias::new("v"), Alias::new("tenant"))).eq(tenant.clone()))
-				.and_where(Expr::col((Alias::new("d"), Alias::new("node"))).eq(node_name.as_str()))
+				.and_where(Expr::col((Alias::new("d"), Alias::new("tenant"))).eq(tenant.clone()))
 				.and_where(
 					Expr::col((Alias::new("v"), Alias::new("id")))
 						.is_in(ids.into_iter().map(Expr::value)),
 				)
-				.order_by((Alias::new("v"), Alias::new("version")), Order::Desc)
 				.to_string(PostgresQueryBuilder),
 		)
 		.fetch_all(&mut **access.tx)
 		.await?;
+		let mut by_node = BTreeMap::<String, Vec<Uuid>>::new();
+		for row in owners {
+			by_node
+				.entry(row.try_get("node")?)
+				.or_default()
+				.push(row.try_get("id")?);
+		}
 		let mut out = Vec::new();
-		for row in rows {
-			let drive_id: Uuid = row.try_get("drive_id")?;
-			let vnum: i64 = row.try_get("version")?;
-			if !drive_repo::producer_readable(&mut access, &tenant, drive_id, vnum).await? {
+		for local in load_local_nodes(&mut access).await? {
+			let source = local.name;
+			let Some(ids) = by_node.remove(source.as_str()) else {
+				continue;
+			};
+			if !scope.allows_node(&source) {
 				continue;
 			}
-			let created_at: DateTime<Utc> = row.try_get("created_at")?;
-			out.push(AidashDriveVersionItem {
-				id: row.try_get("id")?,
-				drive_id,
-				node: row.try_get("node")?,
-				version: vnum,
-				author: row.try_get("author")?,
-				task_id: row.try_get("task_id")?,
-				created_at: created_at.to_rfc3339(),
-			});
-		}
-		if let Some(run_id) = caller_run_id
-			&& !out.is_empty()
-		{
-			record_run_aidash_read(
+			let resource = match access.node_resource(&source).await {
+				Ok(resource) => resource,
+				Err(Error::NotFound(_)) => continue,
+				Err(err) => return Err(err),
+			};
+			if !access.decide(&resource, NODE_READ).await? {
+				continue;
+			}
+			let (drive, grant) = match drive_repo::drive(&mut access, &source, false).await {
+				Ok(pair) => pair,
+				Err(Error::Forbidden | Error::NotFound(_)) => continue,
+				Err(error) => return Err(error),
+			};
+			let visible =
+				visible_versions_for_drive(&mut access, &drive, &grant, Some(&ids), None).await?;
+			if visible.is_empty() {
+				continue;
+			}
+			record_app_read(
 				access.tx.as_mut(),
 				&tenant,
-				run_id,
-				Some(node_name.as_str()),
+				policy_revision,
+				&subject,
+				scope.app_version_id,
 				AidashDataKind::Drive.as_str(),
+				source.as_str(),
+				true,
+				None,
 			)
 			.await?;
+			if let Some(run_id) = caller_run_id {
+				record_version_reads(&mut access, &tenant, run_id, &visible).await?;
+				record_run_aidash_read(
+					access.tx.as_mut(),
+					&tenant,
+					run_id,
+					Some(source.as_str()),
+					AidashDataKind::Drive.as_str(),
+				)
+				.await?;
+			}
+			out.extend(visible);
 		}
 		Ok(out)
 	}
@@ -2859,4 +3115,349 @@ pub async fn load_evidence_drive_versions(
 			Err(err)
 		}
 	}
+}
+
+async fn record_version_reads(
+	access: &mut Access,
+	tenant: &str,
+	run_id: Uuid,
+	versions: &[AidashDriveVersionItem],
+) -> Result<()> {
+	for item in versions {
+		record_source(
+			access.tx.as_mut(),
+			tenant,
+			run_id,
+			Some(&item.node),
+			"drive",
+			AppSource::DriveVersion(item.id),
+		)
+		.await?;
+	}
+	Ok(())
+}
+
+async fn visible_versions_for_drive(
+	access: &mut Access,
+	drive: &drive_repo::Drive,
+	grant: &drive_repo::Grant,
+	ids: Option<&[Uuid]>,
+	take: Option<usize>,
+) -> Result<Vec<AidashDriveVersionItem>> {
+	let mut query = Query::select();
+	query
+		.columns(["id", "version", "author", "task_id", "created_at"].map(Alias::new))
+		.from(Alias::new("drive_versions"))
+		.and_where(Expr::col("tenant").eq(grant.tenant.clone()))
+		.and_where(Expr::col("drive_id").eq(Expr::value(drive.id)))
+		.order_by(Alias::new("version"), Order::Desc);
+	if let Some(ids) = ids {
+		query.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)));
+	}
+	if !grant.administrator {
+		let mut paths = Query::select();
+		paths
+			.column(Alias::new("id"))
+			.from(Alias::new("drive_entries"))
+			.and_where(Expr::col("tenant").eq(grant.tenant.clone()))
+			.and_where(Expr::col("drive_id").eq(Expr::value(drive.id)))
+			.and_where(
+				Expr::col("added_in_version")
+					.equals((Alias::new("drive_versions"), Alias::new("version")))
+					.or(Expr::col("removed_in_version")
+						.equals((Alias::new("drive_versions"), Alias::new("version")))),
+			);
+		drive_repo::readable(&mut paths, grant);
+		query.and_where(Expr::exists(paths));
+	}
+	let mut out = Vec::new();
+	let mut offset = 0u64;
+	let take = take.unwrap_or(usize::MAX);
+	while out.len() < take {
+		let batch = (take - out.len()).min(HISTORY_BATCH);
+		query.limit(batch as u64).offset(offset);
+		let rows = native::query(&query.to_string(PostgresQueryBuilder))
+			.fetch_all(&mut **access.tx)
+			.await?;
+		let count = rows.len();
+		for row in rows {
+			let version: i64 = row.try_get("version")?;
+			if !drive_repo::producer_readable(access, &grant.tenant, drive.id, version).await? {
+				continue;
+			}
+			let id: Uuid = row.try_get("id")?;
+			let created_at: DateTime<Utc> = row.try_get("created_at")?;
+			out.push(AidashDriveVersionItem {
+				id,
+				drive_id: drive.id,
+				node: drive.node.clone(),
+				version,
+				author: row.try_get("author")?,
+				task_id: row.try_get("task_id")?,
+				created_at: created_at.to_rfc3339(),
+			});
+		}
+		if count < batch {
+			break;
+		}
+		offset += count as u64;
+	}
+	Ok(out)
+}
+
+async fn visible_agents(
+	access: &mut Access,
+	nodes: &BTreeSet<String>,
+) -> Result<Vec<AidashApprovedAgentItem>> {
+	let mut agent_items = Vec::new();
+	if !nodes.is_empty() {
+		let tenant = access.identity.tenant.clone();
+		let cat_rows = native::query(
+			&Query::select()
+				.expr_as(
+					Expr::col((Alias::new("c"), Alias::new("node"))),
+					Alias::new("node"),
+				)
+				.expr_as(
+					Expr::col((Alias::new("c"), Alias::new("entry_id"))),
+					Alias::new("entry_id"),
+				)
+				.expr_as(
+					Expr::col((Alias::new("c"), Alias::new("entry_version"))),
+					Alias::new("entry_version"),
+				)
+				.expr_as(
+					Expr::col((Alias::new("d"), Alias::new("metadata"))),
+					Alias::new("metadata"),
+				)
+				.column((Alias::new("c"), Alias::new("restriction")))
+				.from_as(Alias::new("authorization_catalog"), Alias::new("c"))
+				.join(
+					JoinType::InnerJoin,
+					TableRef::table_alias(Alias::new("registry"), Alias::new("d")),
+					Expr::col((Alias::new("d"), Alias::new("tenant")))
+						.equals((Alias::new("c"), Alias::new("tenant")))
+						.and(
+							Expr::col((Alias::new("d"), Alias::new("id")))
+								.equals((Alias::new("c"), Alias::new("entry_id"))),
+						)
+						.and(
+							Expr::col((Alias::new("d"), Alias::new("version")))
+								.equals((Alias::new("c"), Alias::new("entry_version"))),
+						),
+				)
+				.and_where(Expr::col((Alias::new("c"), Alias::new("tenant"))).eq(tenant.clone()))
+				.and_where(Expr::col((Alias::new("c"), Alias::new("enabled"))).eq(true))
+				.and_where(Expr::col((Alias::new("d"), Alias::new("kind"))).eq("agent"))
+				.and_where(
+					Expr::col((Alias::new("c"), Alias::new("node")))
+						.is_in(nodes.iter().cloned().map(Expr::value)),
+				)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut **access.tx)
+		.await?;
+		for row in cat_rows {
+			let node: String = row.try_get("node")?;
+			let id: String = row.try_get("entry_id")?;
+			let version: String = row.try_get("entry_version")?;
+			let metadata: Value = row.try_get("metadata")?;
+			let restriction: Option<Value> = row.try_get("restriction")?;
+			if let Some(raw) = restriction.filter(|v| !v.is_null()) {
+				let restriction: aidash_domain::identity::catalog::CatalogRestriction =
+					serde_json::from_value(raw)?;
+				let viewer = &access.identity.subject;
+				let Some(person) = access.snapshot.bundle.subjects.get(viewer) else {
+					continue;
+				};
+				if !restriction.allows(viewer, &person.groups) {
+					continue;
+				}
+			}
+			let entry: RegistryEntry = serde_json::from_value(metadata)?;
+			let resource = crate::authorization::catalog::resource(access, &entry);
+			if !access.decide(&resource, "registry.read").await?
+				|| !crate::marketplace::active(access, &entry).await?
+			{
+				continue;
+			}
+			let name = serde_json::to_value(entry.name)?;
+			let description = Some(serde_json::to_value(entry.description)?);
+			agent_items.push(AidashApprovedAgentItem {
+				node,
+				id,
+				version,
+				name,
+				description,
+			});
+		}
+	}
+	agent_items.sort_by(|a, b| (&a.node, &a.id, &a.version).cmp(&(&b.node, &b.id, &b.version)));
+	Ok(agent_items)
+}
+
+async fn duty_visible(
+	access: &mut Access,
+	duty: &aidash_domain::duties::Duty,
+	nodes: &BTreeSet<String>,
+) -> Result<bool> {
+	let viewer = &access.identity.subject;
+	if &duty.requester == viewer || duty.successor.as_ref() == Some(viewer) {
+		return Ok(true);
+	}
+	let tenant = access.identity.tenant.clone();
+	let resource = access.resource("tenant", &tenant, json!({}));
+	if access.decide(&resource, SCHEDULE_ADMINISTER).await?
+		|| access.allowed(duty.thread_id, "thread.read").await?
+	{
+		return Ok(true);
+	}
+	let Some(origin) = duty.origin_thread_id else {
+		return Ok(false);
+	};
+	let node: Option<String> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("node"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("id").eq(Expr::value(origin)))
+			.and_where(Expr::col("deleted_at").is_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **access.tx)
+	.await?
+	.flatten();
+	Ok(node.is_some_and(|name| nodes.contains(&name))
+		&& access.allowed(origin, "thread.read").await?)
+}
+
+pub(super) async fn sources_visible(
+	access: &mut Access,
+	nodes: &BTreeSet<String>,
+	sources: BTreeSet<(Option<String>, AppSource)>,
+) -> Result<bool> {
+	if sources.is_empty() {
+		return Ok(true);
+	}
+	let tenant = access.identity.tenant.clone();
+	let mut decisions = BTreeSet::new();
+	let mut budgets = BTreeSet::new();
+	let mut drives: BTreeMap<String, Vec<Uuid>> = BTreeMap::new();
+	let mut agents = BTreeSet::new();
+	for (node, source) in sources {
+		match source {
+			AppSource::Node => {}
+			AppSource::NodeAdminister => {
+				let Some(name) = node else {
+					return Ok(false);
+				};
+				let resource = access.node_resource(&NodeName::parse(&name)?).await?;
+				if !access.decide(&resource, NODE_ADMINISTER).await? {
+					return Ok(false);
+				}
+			}
+			AppSource::Viewer(subject) => {
+				if subject != access.identity.subject {
+					return Ok(false);
+				}
+			}
+			AppSource::Decision { id, kind } => {
+				decisions.insert((node, id, kind));
+			}
+			AppSource::Budget(id) => {
+				budgets.insert(id);
+			}
+			AppSource::Duty(id) => {
+				let Some(duty) = duty_repo::load(access.tx.as_mut(), &tenant, id, false).await?
+				else {
+					return Ok(false);
+				};
+				if !duty_visible(access, &duty, nodes).await? {
+					return Ok(false);
+				}
+			}
+			AppSource::DriveSnapshot {
+				id,
+				version,
+				visibility,
+			} => {
+				let Some(name) = node else {
+					return Ok(false);
+				};
+				let (drive, grant) =
+					match drive_repo::drive(access, &NodeName::parse(&name)?, false).await {
+						Ok(pair) => pair,
+						Err(Error::Forbidden | Error::NotFound(_)) => return Ok(false),
+						Err(error) => return Err(error),
+					};
+				if drive.id != id || version > drive.head {
+					return Ok(false);
+				}
+				let mut query = drive_repo::snapshot(&drive, &tenant, version)?;
+				drive_repo::readable(&mut query, &grant);
+				let (_, current) =
+					Box::pin(readable_snapshot_count(access, &drive, &grant, &mut query)).await?;
+				if current != visibility {
+					return Ok(false);
+				}
+			}
+			AppSource::DriveVersion(id) => {
+				let Some(name) = node else {
+					return Ok(false);
+				};
+				drives.entry(name).or_default().push(id);
+			}
+			AppSource::Agent { id, version } => {
+				agents.insert((node, id, version));
+			}
+		}
+	}
+	if !budgets.is_empty() {
+		for budget in permitted_budgets(access, nodes, false).await? {
+			budgets.remove(&budget.id);
+		}
+		if !budgets.is_empty() {
+			return Ok(false);
+		}
+	}
+	if !agents.is_empty() {
+		for agent in visible_agents(access, nodes).await? {
+			agents.remove(&(Some(agent.node), agent.id, agent.version));
+		}
+		if !agents.is_empty() {
+			return Ok(false);
+		}
+	}
+	if !decisions.is_empty() {
+		let ids = decisions.iter().map(|(_, id, _)| *id).collect();
+		let runtime = access.wire.as_ref().and_then(|wire| wire.runtime.clone());
+		for item in decision_sources(
+			access,
+			nodes,
+			DecisionRead::Recorded(&ids),
+			runtime.as_ref(),
+		)
+		.await?
+		{
+			decisions.remove(&(item.node, item.id, item.kind));
+		}
+		if !decisions.is_empty() {
+			return Ok(false);
+		}
+	}
+	for (name, ids) in drives {
+		let (drive, grant) = match drive_repo::drive(access, &NodeName::parse(&name)?, false).await
+		{
+			Ok(pair) => pair,
+			Err(Error::Forbidden | Error::NotFound(_)) => return Ok(false),
+			Err(error) => return Err(error),
+		};
+		if visible_versions_for_drive(access, &drive, &grant, Some(&ids), None)
+			.await?
+			.len() != ids.len()
+		{
+			return Ok(false);
+		}
+	}
+	Ok(true)
 }
