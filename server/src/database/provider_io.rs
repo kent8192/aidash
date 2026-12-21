@@ -68,20 +68,40 @@ where
 	isolated_task_scoped(work).await.value
 }
 
+/// Run `work` against a freshly created local [`DrainSupervisor`], always
+/// awaiting [`DrainSupervisor::abort_and_drain`] on `Ok`, `Err`, and panic
+/// unwind before returning or resuming the original panic (ADR 0234).
+pub(crate) async fn with_local_drain<T>(work: impl AsyncFnOnce(DrainSupervisor) -> T) -> T {
+	use futures_util::FutureExt as _;
+	use std::panic::AssertUnwindSafe;
+
+	let supervisor = DrainSupervisor::new(1);
+	let outcome = AssertUnwindSafe(work(supervisor.clone()))
+		.catch_unwind()
+		.await;
+	supervisor.abort_and_drain().await;
+	match outcome {
+		Ok(value) => value,
+		Err(panic) => std::panic::resume_unwind(panic),
+	}
+}
+
 /// Like [`isolated_task`], returning the child's isolated `refusal_note` and
 /// Visibility Epoch staleness flag so the caller can merge or reject adoption.
 /// Registers with a fresh [`DrainSupervisor`] when the caller does not hold a
-/// longer-lived one.
+/// longer-lived one, draining physical disposals before returning or unwinding.
 #[cfg(test)]
 pub(crate) async fn isolated_task_scoped<F>(work: F) -> IsolatedOutput<F::Output>
 where
 	F: Future + Send + 'static,
 	F::Output: Send + 'static,
 {
-	let supervisor = DrainSupervisor::new(1);
-	isolated_task_under(&supervisor, work)
-		.await
-		.expect("fresh supervisor is open")
+	with_local_drain(async move |supervisor| {
+		isolated_task_under(&supervisor, work)
+			.await
+			.expect("fresh supervisor is open")
+	})
+	.await
 }
 
 /// Like [`isolated_task`], inheriting the enclosing [`DrainSupervisor`] when
@@ -103,9 +123,15 @@ where
 	F: Future + Send + 'static,
 	F::Output: Send + 'static,
 {
-	let supervisor = aidash_application::task_group::current_drain_supervisor()
-		.unwrap_or_else(|| DrainSupervisor::new(1));
-	isolated_task_under(&supervisor, work).await
+	match aidash_application::task_group::current_drain_supervisor() {
+		Some(supervisor) => isolated_task_under(&supervisor, work).await,
+		None => Ok(with_local_drain(async move |supervisor| {
+			isolated_task_under(&supervisor, work)
+				.await
+				.expect("fresh supervisor is open")
+		})
+		.await),
+	}
 }
 
 /// Run closure-scoped work on an isolated Tokio task with its own `OutsideTx`
@@ -132,9 +158,15 @@ pub(crate) async fn try_isolated_root_scoped<T>(
 where
 	T: Send + 'static,
 {
-	let supervisor = aidash_application::task_group::current_drain_supervisor()
-		.unwrap_or_else(|| DrainSupervisor::new(1));
-	isolated_root_under(&supervisor, work).await
+	match aidash_application::task_group::current_drain_supervisor() {
+		Some(supervisor) => isolated_root_under(&supervisor, work).await,
+		None => Ok(with_local_drain(async move |supervisor| {
+			isolated_root_under(&supervisor, work)
+				.await
+				.expect("fresh supervisor is open")
+		})
+		.await),
+	}
 }
 
 /// Run closure-scoped work registered with a surviving [`DrainSupervisor`] so

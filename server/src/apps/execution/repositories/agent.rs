@@ -1229,29 +1229,39 @@ impl ExecutionAuthority for Authority<'_> {
 		let supervisor = self.recheck_drain.lock().await.clone();
 		let isolated = self.guard.for_inference_recheck().await;
 		let federation = self.federation.clone();
-		let output = crate::database::provider_io::isolated_task_under(&supervisor, async move {
-			// Reverse drop order also applies when Tokio cancels this future.
-			let _completion = completion;
-			let guard = isolated;
-			let authorized = match guard.resume(&federation).await {
-				Ok(()) => guard.inference_after_resume().await,
-				Err(error) => Err(error),
-			};
-			#[cfg(test)]
-			if authorized.is_ok()
-				&& let Some(latch) = rechecked
-			{
-				assert!(guard.transaction_active().await);
-				assert_eq!(crate::database::provider_io::open(), 1);
-				latch.notify_one();
-				std::future::pending::<()>().await;
+		let outcome = std::panic::AssertUnwindSafe(
+			crate::database::provider_io::isolated_task_under(&supervisor, async move {
+				// Reverse drop order also applies when Tokio cancels this future.
+				let _completion = completion;
+				let guard = isolated;
+				let authorized = match guard.resume(&federation).await {
+					Ok(()) => guard.inference_after_resume().await,
+					Err(error) => Err(error),
+				};
+				#[cfg(test)]
+				if authorized.is_ok()
+					&& let Some(latch) = rechecked
+				{
+					assert!(guard.transaction_active().await);
+					assert_eq!(crate::database::provider_io::open(), 1);
+					latch.notify_one();
+					std::future::pending::<()>().await;
+				}
+				let suspended = guard.suspend().await;
+				authorized?;
+				suspended.map_err(Into::into)
+			}),
+		);
+		let output = futures_util::FutureExt::catch_unwind(outcome).await;
+		let output = match output {
+			Ok(result) => {
+				result.map_err(|error| aidash_application::Error::Conflict(error.to_string()))?
 			}
-			let suspended = guard.suspend().await;
-			authorized?;
-			suspended.map_err(Into::into)
-		})
-		.await
-		.map_err(|error| aidash_application::Error::Conflict(error.to_string()))?;
+			Err(panic) => {
+				self.drain_recheck().await;
+				std::panic::resume_unwind(panic);
+			}
+		};
 		output.apply_refusal_note();
 		output.value
 	}

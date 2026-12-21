@@ -22,13 +22,42 @@ pub(in crate::database) struct BackendKey {
 /// PostgreSQL postmaster instance (distinguishing it from a physical-replication
 /// `pg_basebackup` standby, promoted replica, or restarted server sharing the
 /// same `system_identifier`).
-#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+///
+/// `in_recovery` is diagnostic metadata only and is excluded from `Eq`/`Hash`
+/// because PostgreSQL's `pg_promote()` flips `pg_is_in_recovery()` from `true`
+/// to `false` on the same running postmaster instance.
+#[derive(Debug, Clone)]
 pub(in crate::database) struct InstanceIdentity {
 	pub(in crate::database) system_id: i64,
 	pub(in crate::database) postmaster_start: String,
 	pub(in crate::database) in_recovery: bool,
 	pub(in crate::database) server_addr: Option<String>,
 	pub(in crate::database) server_port: Option<i32>,
+}
+
+impl InstanceIdentity {
+	fn stable_key(&self) -> (i64, &str, Option<&str>, Option<i32>) {
+		(
+			self.system_id,
+			self.postmaster_start.as_str(),
+			self.server_addr.as_deref(),
+			self.server_port,
+		)
+	}
+}
+
+impl PartialEq for InstanceIdentity {
+	fn eq(&self, other: &Self) -> bool {
+		self.stable_key() == other.stable_key()
+	}
+}
+
+impl Eq for InstanceIdentity {}
+
+impl std::hash::Hash for InstanceIdentity {
+	fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+		self.stable_key().hash(state);
+	}
 }
 
 /// Exact backend generation plus originating PostgreSQL instance identity.
@@ -305,16 +334,37 @@ impl FairBudget {
 	}
 
 	#[cfg(test)]
-	fn acquire_all_for_test(self: &Arc<Self>) -> Vec<BudgetPermit> {
-		let mut state = self.lock();
-		assert_eq!(state.in_use, 0, "observer budget must be idle before test");
-		state.in_use = self.max;
-		(0..self.max)
-			.map(|_| BudgetPermit {
-				budget: Some(Arc::clone(self)),
-			})
-			.collect()
+	async fn wait_acquire_all_for_test(self: &Arc<Self>) -> Vec<BudgetPermit> {
+		tokio::time::timeout(Duration::from_secs(2), async {
+			loop {
+				{
+					let mut state = self.lock();
+					if state.in_use == 0 && state.queue.is_empty() {
+						state.in_use = self.max;
+						return (0..self.max)
+							.map(|_| BudgetPermit {
+								budget: Some(Arc::clone(self)),
+							})
+							.collect();
+					}
+				}
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.expect("observer budget must become idle before test")
 	}
+}
+
+#[cfg(test)]
+static TEST_SERIAL: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
+
+/// Serializes tests that inspect or mutate process-global disposal tracking,
+/// observer budget, or observer metrics so CI's `--test-threads=2` runner stays
+/// deterministic.
+#[cfg(test)]
+pub(crate) async fn test_lock() -> tokio::sync::MutexGuard<'static, ()> {
+	TEST_SERIAL.lock().await
 }
 
 #[cfg(test)]
@@ -1376,6 +1426,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn late_confirmation_from_prior_generation_keeps_reused_backend_fenced() {
+		let _serial = test_lock().await;
 		let backend = BackendKey {
 			system_id: 900_001,
 			backend_pid: 42,
@@ -1651,6 +1702,7 @@ mod tests {
 		String,
 		String,
 		String,
+		String,
 	) {
 		use super::test_pki as pki;
 		use reinhardt::test::testcontainers::{
@@ -1702,6 +1754,7 @@ mod tests {
 		let standby_port = container.get_host_port_ipv4(5433).await.unwrap();
 		let primary_admin_url = cert_url_for(primary_port, certificates.path(), "aidash");
 		let primary_server_url = cert_url_for(primary_port, certificates.path(), "aidash_server");
+		let standby_admin_url = cert_url_for(standby_port, certificates.path(), "aidash");
 		let standby_server_url = cert_url_for(standby_port, certificates.path(), "aidash_server");
 
 		let admin_pool = tokio::time::timeout(Duration::from_secs(30), async {
@@ -1788,6 +1841,7 @@ mod tests {
 			certificates,
 			primary_admin_url,
 			primary_server_url,
+			standby_admin_url,
 			standby_server_url,
 		)
 	}
@@ -1919,6 +1973,7 @@ mod tests {
 		#[future] database: DatabaseFixture,
 	) {
 		let db = database.await;
+		let _serial = test_lock().await;
 		let scope = db.tenant("acme").await;
 		let observer_scope = db.tenant("acme").await;
 		let direct_options = crate::database::workload::options(&db.url).unwrap();
@@ -1995,6 +2050,7 @@ mod tests {
 		#[future] database: DatabaseFixture,
 	) {
 		let db = database.await;
+		let _serial = test_lock().await;
 		let scope = db.tenant("acme").await;
 		let observer_scope = db.tenant("acme").await;
 		let direct_options = crate::database::workload::options(&db.url).unwrap();
@@ -2089,6 +2145,7 @@ mod tests {
 		#[future] database: DatabaseFixture,
 	) {
 		let db = database.await;
+		let _serial = test_lock().await;
 		let scope = db.tenant("acme").await;
 		let observer_scope = db.tenant("acme").await;
 		let direct_options = crate::database::workload::options(&db.url).unwrap();
@@ -2195,8 +2252,15 @@ mod tests {
 
 	#[tokio::test]
 	async fn failover_probe_to_standby_with_same_cluster_id_keeps_hold_until_original_terminates() {
-		let (_container, _certs, _primary_admin_url, primary_server_url, standby_server_url) =
-			start_primary_and_standby().await;
+		let _serial = test_lock().await;
+		let (
+			_container,
+			_certs,
+			_primary_admin_url,
+			primary_server_url,
+			_standby_admin_url,
+			standby_server_url,
+		) = start_primary_and_standby().await;
 		let primary_opts = crate::database::workload::options(&primary_server_url).unwrap();
 		let standby_opts = crate::database::workload::options(&standby_server_url).unwrap();
 		let proxy = RoutingProxy::start(&primary_server_url).await;
@@ -2378,6 +2442,233 @@ mod tests {
 		pool.close().await;
 	}
 
+	#[tokio::test]
+	async fn instance_identity_ignores_in_recovery_across_promotion() {
+		let _serial = test_lock().await;
+		let shared_key = BackendKey {
+			system_id: 900_088,
+			backend_pid: 5678,
+		};
+		let standby = BackendIdentity {
+			key: shared_key,
+			backend_start: "2026-12-21T00:00:00.000001Z".into(),
+			instance: InstanceIdentity {
+				system_id: shared_key.system_id,
+				postmaster_start: "2026-12-21T00:00:00.000000Z".into(),
+				in_recovery: true,
+				server_addr: Some("10.0.0.2".into()),
+				server_port: Some(5433),
+			},
+		};
+		let promoted = BackendIdentity {
+			instance: InstanceIdentity {
+				in_recovery: false,
+				..standby.instance.clone()
+			},
+			..standby.clone()
+		};
+		let restarted = BackendIdentity {
+			instance: InstanceIdentity {
+				postmaster_start: "2026-12-21T00:00:05.000000Z".into(),
+				in_recovery: false,
+				..standby.instance.clone()
+			},
+			..standby.clone()
+		};
+		assert_eq!(standby.instance, promoted.instance);
+		assert_eq!(
+			DisposalKey::from_identity(&standby),
+			DisposalKey::from_identity(&promoted)
+		);
+		assert_ne!(standby.instance, restarted.instance);
+		assert_ne!(
+			DisposalKey::from_identity(&standby),
+			DisposalKey::from_identity(&restarted)
+		);
+
+		let baseline = in_flight_count();
+		let supervisor = aidash_application::task_group::DrainSupervisor::new(1);
+		let standby_child = standby.clone();
+		let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+		let mut parent = Box::pin(crate::database::provider_io::isolated_task_under(
+			&supervisor,
+			async move {
+				let mut pending = take_slot_with_probe(standby_child, None).expect("hold");
+				pending.register_before_terminal();
+				let _ = ready_tx.send(());
+				std::future::pending::<()>().await;
+			},
+		));
+		assert!(futures_util::poll!(&mut parent).is_pending());
+		ready_rx.await.unwrap();
+		assert!(has_identity_entry(&standby));
+		assert!(has_identity_entry(&promoted));
+
+		// Restarted postmaster must not clear the original standby hold.
+		confirm_identity(&restarted);
+		assert!(has_identity_entry(&standby));
+
+		// Promotion of the same postmaster clears it immediately.
+		confirm_identity(&promoted);
+		assert!(!has_identity_entry(&standby));
+		assert_eq!(in_flight_count(), baseline);
+
+		drop(parent);
+		let drained = tokio::time::timeout(Duration::from_secs(1), supervisor.abort_and_drain())
+			.await
+			.expect("drain must succeed after promoted-role confirmation");
+		assert_eq!(supervisor.next_generation(drained).unwrap().generation(), 2);
+	}
+
+	#[tokio::test]
+	async fn standby_hold_survives_in_place_promotion_and_releases_on_backend_exit() {
+		let _serial = test_lock().await;
+		let (
+			_container,
+			_certs,
+			_primary_admin_url,
+			_primary_server_url,
+			standby_admin_url,
+			standby_server_url,
+		) = start_primary_and_standby().await;
+		let standby_opts = crate::database::workload::options(&standby_server_url).unwrap();
+		let proxy = RoutingProxy::start(&standby_server_url).await;
+		let hook = crate::database::runtime::TestReleaseHook::default();
+		let pool = crate::database::runtime::open_for_test(
+			&proxy.url,
+			2,
+			Duration::from_millis(120),
+			hook.clone(),
+		)
+		.await
+		.unwrap();
+		let supervisor = aidash_application::task_group::DrainSupervisor::new(1);
+		let started = Arc::new(tokio::sync::Notify::new());
+		let child_started = Arc::clone(&started);
+		let (identity_tx, identity_rx) = tokio::sync::oneshot::channel();
+		let baseline = in_flight_count();
+		let child_pool = pool.clone();
+
+		let child: std::pin::Pin<Box<dyn Future<Output = crate::Result<()>> + Send + 'static>> =
+			Box::pin(async move {
+				use reinhardt::query::{
+					Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+				};
+				let mut tx = child_pool
+					.begin(&aidash_application::tenancy::TEST_FIXTURE)
+					.await?;
+				let read_sql = Query::select()
+					.column(Alias::new("label"))
+					.from(Alias::new("disposal_lock"))
+					.and_where(Expr::col("id").eq(1))
+					.to_string(PostgresQueryBuilder);
+				let label: String = crate::database::native::query_scalar(&read_sql)
+					.scalar_one(&mut *tx)
+					.await?;
+				assert_eq!(label, "Default");
+				let mut select = Query::select();
+				select_backend_identity(&mut select);
+				let sql = select.to_string(PostgresQueryBuilder);
+				let row = tx.fetch_one(&sql, vec![]).await?;
+				let identity = BackendIdentity::from_row(&row)
+					.map_err(reinhardt::core::exception::Error::from)?;
+				assert!(
+					identity.instance.in_recovery,
+					"child must start on the hot standby before promotion"
+				);
+				// Exceed pool max_lifetime so cancellation skips after_release
+				// and relies entirely on the observer across promotion.
+				tokio::time::sleep(Duration::from_millis(180)).await;
+				let _ = identity_tx.send(identity);
+				child_started.notify_one();
+				std::future::pending::<()>().await;
+				drop(tx);
+				Ok(())
+			});
+		let mut parent = Box::pin(crate::database::provider_io::join_isolated_under(
+			&supervisor,
+			[child],
+		));
+		assert!(futures_util::poll!(&mut parent).is_pending());
+		let identity = identity_rx.await.unwrap();
+		started.notified().await;
+
+		let held_standby = proxy.pause_existing().await;
+		drop(parent);
+		tokio::time::timeout(Duration::from_secs(2), async {
+			while !has_identity_entry(&identity) {
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.expect("cancelled standby child must register IN_FLIGHT hold");
+		assert!(backend_alive(&standby_opts, &identity).await.unwrap());
+
+		// Promote the exact same running standby postmaster in place.
+		let mut standby_admin = sqlx::PgConnection::connect(&standby_admin_url)
+			.await
+			.unwrap();
+		let promoted: bool = sqlx::query_scalar("SELECT pg_promote(true, 60)")
+			.fetch_one(&mut standby_admin)
+			.await
+			.unwrap();
+		assert!(promoted, "standby promotion must succeed");
+		let (promoted_instance, alive_set) = query_batch_alive(
+			&mut standby_admin,
+			&[identity.key.backend_pid],
+			&[identity.backend_start.clone()],
+		)
+		.await
+		.unwrap();
+		drop(standby_admin);
+		assert_eq!(promoted_instance.system_id, identity.instance.system_id);
+		assert_eq!(
+			promoted_instance.postmaster_start,
+			identity.instance.postmaster_start
+		);
+		assert!(!promoted_instance.in_recovery);
+		assert_eq!(promoted_instance, identity.instance);
+		assert!(alive_set.contains(&format!(
+			"{}|{}",
+			identity.key.backend_pid, identity.backend_start
+		)));
+
+		// While the original backend remains alive on the promoted postmaster,
+		// drain stays fenced without falsely reporting InstanceMismatch.
+		let mut drain = Box::pin(supervisor.abort_and_drain());
+		assert!(
+			tokio::time::timeout(Duration::from_millis(250), &mut drain)
+				.await
+				.is_err(),
+			"drain must stay pending while the promoted standby backend still lives"
+		);
+		assert_eq!(supervisor.active_count(), 1);
+		assert_eq!(in_flight_count(), baseline + 1);
+		assert_eq!(blocker_for(&identity), None);
+		assert_eq!(hook.calls.load(Ordering::SeqCst), 0);
+
+		// Allow Terminate to reach the original backend: observer recognizes
+		// the promoted postmaster as the same origin and releases the drain.
+		drop(held_standby);
+		let drained = tokio::time::timeout(Duration::from_secs(5), drain)
+			.await
+			.expect("physical exit on promoted standby must release the drain fence");
+		assert_eq!(supervisor.next_generation(drained).unwrap().generation(), 2);
+		assert_eq!(supervisor.active_count(), 0);
+		assert_eq!(in_flight_count(), baseline);
+		assert_eq!(hook.calls.load(Ordering::SeqCst), 0);
+		let promoted_identity = BackendIdentity {
+			instance: promoted_instance,
+			..identity
+		};
+		assert!(
+			!backend_alive(&standby_opts, &promoted_identity)
+				.await
+				.unwrap()
+		);
+		pool.close().await;
+	}
+
 	#[rstest::rstest]
 	#[tokio::test]
 	async fn bounded_observer_batches_many_held_disposals_without_exceeding_budget(
@@ -2386,6 +2677,7 @@ mod tests {
 		const CHILDREN: usize = 12;
 
 		let db = database.await;
+		let _serial = test_lock().await;
 		let proxy = RoutingProxy::start(&db.url).await;
 		let proxy_opts = crate::database::workload::options(&proxy.url).unwrap();
 		let endpoint = EndpointKey::from_options(&proxy_opts);
@@ -2457,7 +2749,7 @@ mod tests {
 
 		// Saturate the global observer budget first: saturation must report a
 		// blocker and keep all 12 holds intact, never releasing early.
-		let saturated = OBSERVER_BUDGET.acquire_all_for_test();
+		let saturated = OBSERVER_BUDGET.wait_acquire_all_for_test().await;
 		let held_children = proxy.pause_existing().await;
 		drop(parent);
 
@@ -2530,6 +2822,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn equal_cluster_and_pid_on_different_instances_keep_independent_holds() {
+		let _serial = test_lock().await;
 		let shared_key = BackendKey {
 			system_id: 900_077,
 			backend_pid: 1234,
@@ -2676,6 +2969,7 @@ mod tests {
 		#[future] database: DatabaseFixture,
 	) {
 		let db = database.await;
+		let _serial = test_lock().await;
 		let proxy = RoutingProxy::start(&db.url).await;
 		let proxy_opts = crate::database::workload::options(&proxy.url).unwrap();
 		let endpoint = EndpointKey::from_options(&proxy_opts);
@@ -2782,6 +3076,7 @@ mod tests {
 		const LONG_LIVED: usize = 4;
 
 		let db = database.await;
+		let _serial = test_lock().await;
 		let mut proxies = Vec::with_capacity(LONG_LIVED + 1);
 		let mut pools = Vec::with_capacity(LONG_LIVED + 1);
 		for _ in 0..=LONG_LIVED {
@@ -2942,6 +3237,7 @@ mod tests {
 			.build()
 			.unwrap();
 		rt.block_on(async {
+			let _serial = test_lock().await;
 			for index in 0..TOTAL {
 				let sup = aidash_application::task_group::DrainSupervisor::new(1);
 				let key = BackendKey {
@@ -2984,31 +3280,31 @@ mod tests {
 				supervisors.push(sup);
 				keys.push(storage_key);
 			}
+
+			let mut seen = HashSet::new();
+			let mut now = base_time;
+			for batch_index in 0..5 {
+				let (due, _, any_for_endpoint) = collect_due_targets(&endpoint, now);
+				assert!(any_for_endpoint);
+				assert_eq!(due.len(), WATCH_BATCH_LIMIT);
+				for target in &due {
+					seen.insert(target.storage_key.clone());
+					mark_alive(&target.storage_key, now + WATCH_POLL);
+				}
+				if batch_index == 1 {
+					assert_eq!(
+						seen.len(),
+						TOTAL,
+						"all {TOTAL} due entries must be probed within 2 batches"
+					);
+				}
+				now += WATCH_POLL;
+			}
+
+			for storage_key in &keys {
+				confirm_storage_key(storage_key);
+			}
 		});
-
-		let mut seen = HashSet::new();
-		let mut now = base_time;
-		for batch_index in 0..5 {
-			let (due, _, any_for_endpoint) = collect_due_targets(&endpoint, now);
-			assert!(any_for_endpoint);
-			assert_eq!(due.len(), WATCH_BATCH_LIMIT);
-			for target in &due {
-				seen.insert(target.storage_key.clone());
-				mark_alive(&target.storage_key, now + WATCH_POLL);
-			}
-			if batch_index == 1 {
-				assert_eq!(
-					seen.len(),
-					TOTAL,
-					"all {TOTAL} due entries must be probed within 2 batches"
-				);
-			}
-			now += WATCH_POLL;
-		}
-
-		for storage_key in &keys {
-			confirm_storage_key(storage_key);
-		}
 		drop(supervisors);
 	}
 }
