@@ -365,6 +365,20 @@ fn evidence_wait_and_hold_preserve_the_physical_retry_index() {
 		step(ready_evidence("v1", "p1")),
 		JudgmentDecision::CheckSettlement
 	);
+	assert_eq!(
+		step(JudgmentEvent::SettlementObserved(
+			key.clone(),
+			SettlementObservation::NotStarted
+		)),
+		JudgmentDecision::NoOp
+	);
+	assert_eq!(
+		step(JudgmentEvent::SettlementObserved(
+			key.clone(),
+			SettlementObservation::VerdictRecorded(recorded(Verdict::Met, "stale", &key, 0))
+		)),
+		JudgmentDecision::NoOp
+	);
 	assert_eq!(step(malformed(0)), JudgmentDecision::NoOp);
 	assert!(matches!(
 		step(JudgmentEvent::EvidenceObserved(
