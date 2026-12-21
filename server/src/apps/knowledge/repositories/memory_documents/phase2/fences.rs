@@ -371,6 +371,11 @@ pub(crate) async fn withdraw(tx: &mut Tx, tenant: &str, id: Uuid, action: Kind) 
 		if !revisions.contains(&doc.revision) {
 			continue;
 		}
+		if doc.revoked && doc.body.is_empty() && doc.title.is_empty() {
+			// Already wiped by an earlier Erasure fence; never touch metadata again
+			// (`aidash_memory_erasure_fence()` forbids non-empty metadata on erased rows).
+			continue;
+		}
 		let topic = root(&doc);
 		let is_index_notes = doc.doc_kind == "index" && doc.metadata.0["topic"].is_string();
 		if doc.doc_kind == "index" {

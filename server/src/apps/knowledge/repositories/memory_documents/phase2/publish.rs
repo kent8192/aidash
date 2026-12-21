@@ -157,7 +157,13 @@ pub(super) async fn commit(
 			}
 			if d.revoked {
 				if d.metadata.0["rebuild"] == true {
-					d.metadata.0["rebuild"] = json!(false);
+					if d.body.is_empty() && d.title.is_empty() {
+						// Erased documents must settle to empty metadata to satisfy
+						// `aidash_memory_erasure_fence()`.
+						d.metadata = json!({}).into();
+					} else {
+						d.metadata.0["rebuild"] = json!(false);
+					}
 					save_locked(tx, &d).await?;
 				}
 			} else if d.doc_kind == "episode" {

@@ -495,7 +495,7 @@ async fn tenant_scope_synthesizes_and_erased_index_notes_keep_rebuild_marker(
 		.unwrap()
 		.pop()
 		.unwrap();
-	assert_eq!(settled.metadata.0["rebuild"], false);
+	assert_eq!(settled.metadata.0, json!({}));
 	assert!(
 		active(&mut tx, &target)
 			.await

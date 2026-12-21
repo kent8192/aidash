@@ -208,15 +208,22 @@ pub(crate) async fn visible(
 	let tenant = access.identity.tenant.clone();
 	for (scope, id, revision, sources) in db::reads(&mut **access.tx, &tenant, reader).await? {
 		if !scope_allowed(access, reader, remote, &scope).await?
-			|| !db::active(&mut **access.tx, &tenant, &scope, id, revision).await?
-			|| !db::authorized(
+			|| !db::active(
 				&mut **access.tx,
 				&tenant,
-				&access.subjects,
 				&scope,
-				&sources,
+				id,
+				revision,
+				!sources.is_empty(),
 			)
-			.await?
+			.await? || !db::authorized(
+			&mut **access.tx,
+			&tenant,
+			&access.subjects,
+			&scope,
+			&sources,
+		)
+		.await?
 		{
 			return Ok(false);
 		}
