@@ -4,7 +4,7 @@ pub(crate) mod conversations;
 
 pub(crate) mod channels;
 pub(crate) mod citations;
-pub(crate) mod corrections;
+pub mod corrections;
 
 pub mod mutations;
 
@@ -16,7 +16,7 @@ pub(crate) mod duty_events;
 pub(crate) mod duty_scripts;
 pub(crate) mod goals;
 pub(crate) mod kanban;
-pub(crate) mod lineage;
+pub mod lineage;
 pub(crate) mod queue_limits;
 pub(crate) mod reports;
 pub(crate) mod scratch;

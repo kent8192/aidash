@@ -139,10 +139,8 @@ impl Invitations {
 
 	/// Audits a Tenant Administrator's denial after its transaction rolled back.
 	async fn finish<T>(&self, issuer: &Issuer, result: Result<T>) -> Result<T> {
-		if let (
-			Issuer::TenantAdministrator(administrator),
-			Err(Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)),
-		) = (issuer, &result)
+		if let (Issuer::TenantAdministrator(administrator), Err(Error::Forbidden(_))) =
+			(issuer, &result)
 		{
 			administrator
 				.record_denial(&self.runtime.store.pool)
@@ -419,7 +417,7 @@ impl Invitations {
 			{
 				Ok(snapshot) => snapshot,
 				Err(
-					Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
+					Error::Forbidden(_)
 					| Error::Unauthorized
 					| Error::CredentialForbidden(_)
 					| Error::AccountSuspended { .. },

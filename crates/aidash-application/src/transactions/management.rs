@@ -45,7 +45,7 @@ pub async fn list(
 			match result {
 				Ok(()) => {}
 				Err(
-					Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
+					Error::Forbidden(_)
 					| Error::Unauthorized
 					| Error::NotFound(_)
 					| Error::Upstream(_)

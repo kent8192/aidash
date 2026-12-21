@@ -1509,6 +1509,58 @@ class WorkQueueAudiencesTests(unittest.TestCase):
         self.assertIn("teams.rs:1:", errors[0])
 
 
+class ForbiddenUnspecifiedTests(unittest.TestCase):
+    def test_pattern_positions_fail(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/patterns.rs",
+            textwrap.dedent(
+                """\
+                fn f(e: Result<(), Error>) {
+                    match e {
+                        Err(Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)) => {}
+                        Err(Error::Forbidden(ForbiddenReason::Unspecified) | Error::Unauthorized) => {}
+                        _ => {}
+                    }
+                    if let Err(Error::Forbidden(ForbiddenReason::Unspecified)) = e {}
+                    let _ = matches!(e, Err(Error::Forbidden(ForbiddenReason::Unspecified)));
+                    let _ = matches!(e, Ok(_), );
+                }
+                """
+            ),
+        )
+        errors = static_checks.check_forbidden_unspecified(tree.root)
+        self.assertEqual(len(errors), 4, errors)
+        self.assertIn("patterns.rs:3:", errors[0])
+        self.assertIn("patterns.rs:4:", errors[1])
+        self.assertIn("patterns.rs:7:", errors[2])
+        self.assertIn("patterns.rs:8:", errors[3])
+
+    def test_constructor_positions_and_wildcard_patterns_pass(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/constructors.rs",
+            textwrap.dedent(
+                """\
+                fn f(e: Result<(), Error>) -> Result<(), Error> {
+                    match e {
+                        Err(Error::Forbidden(_)) => {}
+                        _ => {}
+                    }
+                    let _ = matches!(
+                        Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified),
+                        Error::Forbidden(_)
+                    );
+                    e.map_err(|_| Error::Forbidden(ForbiddenReason::Unspecified))
+                }
+                """
+            ),
+        )
+        self.assertEqual(static_checks.check_forbidden_unspecified(tree.root), [])
+
+
 class CommandTests(unittest.TestCase):
     def test_the_repository_passes_every_check(self):
         self.assertEqual(static_checks.main(["all", "--root", str(ROOT)]), 0)

@@ -812,11 +812,9 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 				.await?;
 			return Ok(());
 		}
-		Err(
-			Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-			| Error::NotFound(_)
-			| Error::Unauthorized,
-		) if operation.state == "prepared" => {
+		Err(Error::Forbidden(_) | Error::NotFound(_) | Error::Unauthorized)
+			if operation.state == "prepared" =>
+		{
 			repository
 				.save_attempt(
 					&operation,
