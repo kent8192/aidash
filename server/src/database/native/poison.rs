@@ -185,20 +185,10 @@ impl Remembering {
 			crate::database::disposal::select_backend_identity(&mut select);
 			let (sql, values) = select.build(PostgresQueryBuilder);
 			let row = self.inner.fetch_one(&sql, convert_values(values)).await?;
-			let system_id = row.get::<i64>("system_id").map_err(FrameworkError::from)?;
-			let backend_pid = row
-				.get::<i32>("backend_pid")
+			let identity = crate::database::disposal::BackendIdentity::from_row(&row)
 				.map_err(FrameworkError::from)?;
-			let backend_start = row
-				.get::<String>("backend_start")
-				.map_err(FrameworkError::from)?;
-			let key = crate::database::disposal::BackendKey {
-				system_id,
-				backend_pid,
-			};
 			self.disposal = crate::database::disposal::take_slot_with_probe(
-				key,
-				Some(backend_start),
+				identity,
 				Some(Arc::clone(probe_options)),
 			);
 		} else {
