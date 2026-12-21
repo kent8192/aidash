@@ -339,7 +339,7 @@ pub(crate) async fn close_orphans(
 	.await?;
 	let mut closed = Vec::new();
 	for run in runs {
-		if crate::apps::execution::models::RunLease::lock_orphan(tx, run.id).await? {
+		if crate::apps::execution::models::RunLease::lock_quiescent(tx, run.id).await? {
 			closed.extend(close_pending(tx, node, run.id, None).await?);
 		}
 	}

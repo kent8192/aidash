@@ -69,8 +69,11 @@ impl RunLease {
 
 	/// The caller holds the Run, excluding new claims. A renewal can still
 	/// reclaim an expired lease, so skip its locked row and recheck expiry
-	/// while holding the clock through orphan closure.
-	pub(crate) async fn lock_orphan(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<bool> {
+	/// while holding the clock through orphan closure or atomic completion.
+	pub(crate) async fn lock_quiescent(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+	) -> Result<bool> {
 		let (sql, values) = Query::select()
 			.expr_as(
 				Expr::col("until").lte(Expr::current_timestamp()),
