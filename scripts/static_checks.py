@@ -1901,23 +1901,71 @@ def check_boundary_mapper_wildcards(root):
 
 
 FORBIDDEN_UNSPECIFIED_BASELINE = 2653
+FORBIDDEN_UNSPECIFIED_PATTERN_RE = re.compile(
+    r"\b(?:[A-Za-z_]\w*::)*Forbidden\s*\(\s*(?:[A-Za-z_]\w*::)*Unspecified\s*\)"
+)
+
+
+def find_forbidden_unspecified_patterns(cleaned):
+    """Return 1-indexed line numbers where Forbidden(...Unspecified) appears in pattern position."""
+    lines = []
+    for match in FORBIDDEN_UNSPECIFIED_PATTERN_RE.finditer(cleaned):
+        start, end = match.start(), match.end()
+        before = cleaned[max(0, start - 240) : start]
+        after = cleaned[end : min(len(cleaned), end + 240)]
+        is_pattern = False
+        # Match arm head or or-pattern branch: `Forbidden(...Unspecified) => / | / if`
+        # (including closing parens for `Err(...)`).
+        if re.match(r"^(\s*\))*\s*(=>|\|(?!\|)|if\b)", after):
+            is_pattern = True
+        # `if let`, `while let`, or `let` binding pattern (no `=`, `;`, `{`, `}` before Forbidden).
+        elif re.search(r"\b(?:if\s+let|while\s+let|let)\b[^=;{}]*$", before):
+            is_pattern = True
+        else:
+            # Second (or later) top-level argument of `matches!(scrutinee, pattern)`.
+            matches_calls = list(re.finditer(r"\bmatches!\s*\(", before))
+            if matches_calls:
+                seg = before[matches_calls[-1].end() :]
+                depth = 0
+                commas = 0
+                for ch in seg:
+                    if ch in "([{":
+                        depth += 1
+                    elif ch in ")]}":
+                        depth -= 1
+                        if depth < 0:
+                            break
+                    elif ch == "," and depth == 0:
+                        commas += 1
+                if depth >= 0 and commas >= 1:
+                    is_pattern = True
+        if is_pattern:
+            lines.append(cleaned.count("\n", 0, start) + 1)
+    return lines
 
 
 def check_forbidden_unspecified(root):
-    """Ratchet ensuring ForbiddenReason::Unspecified never increases above the PR 2 baseline (#1736)."""
+    """Ratchet ForbiddenReason::Unspecified and forbid it in pattern positions (#1736)."""
     count = 0
+    errors = []
     for base in (root / "crates", root / "server/src"):
         if not base.exists():
             continue
         for path in sorted(base.rglob("*.rs")):
             cleaned = strip_rust_comments(path.read_text())
             count += len(re.findall(r"\bForbiddenReason::Unspecified\b", cleaned))
+            rel = path.relative_to(root).as_posix()
+            for line in find_forbidden_unspecified_patterns(cleaned):
+                errors.append(
+                    f"{rel}:{line}: Forbidden(ForbiddenReason::Unspecified) in pattern position "
+                    "drops typed ForbiddenReason variants; match Forbidden(_) instead (#1736)"
+                )
     if count > FORBIDDEN_UNSPECIFIED_BASELINE:
-        return [
+        errors.append(
             f"ForbiddenReason::Unspecified count grew from {FORBIDDEN_UNSPECIFIED_BASELINE} to {count}; "
             "assign a specific ForbiddenReason variant (#1736)"
-        ]
-    return []
+        )
+    return errors
 
 
 CHECKS = {

@@ -133,10 +133,8 @@ impl Steward {
 
 	/// A Tenant Administrator's denial is audited after its transaction rolled back.
 	async fn finish<T>(&self, f: &Federation, result: Result<T>) -> Result<T> {
-		if let (
-			Self::TenantAdministrator(administrator),
-			Err(Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)),
-		) = (self, &result)
+		if let (Self::TenantAdministrator(administrator), Err(Error::Forbidden(_))) =
+			(self, &result)
 		{
 			administrator.record_denial(&f.store.pool).await?;
 		}
