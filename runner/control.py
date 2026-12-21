@@ -592,6 +592,8 @@ class Runner(AllocationJournal):
             scratch_id = allocation_key(binding)
             error = None
             cache_full = False
+            # Missing storage does not come back within the quick retries (#1832).
+            storage_down = False
             try:
                 settings = {'scratch_space_id': scratch_id, 'image': self.config['image'],
                             'cpu': min(self.config.get('cpu', 2), 2),
@@ -615,14 +617,16 @@ class Runner(AllocationJournal):
                         time.sleep(1)
             except Exception as failure:
                 error = str(failure) or type(failure).__name__
-                cache_full = isinstance(failure, ExecutionPodError) and failure.code == 'node_cache_full'
+                code = failure.code if isinstance(failure, ExecutionPodError) else None
+                cache_full = code == 'node_cache_full'
+                storage_down = code == 'volume_unprovisionable'
             try:
                 self._cleanup_admission_probe()
             except RuntimeError as failure:
                 cache_full = False
                 error = (error + '; ' if error else '') + str(failure)
                 break
-            if not error or cache_full:
+            if not error or cache_full or storage_down:
                 break
             if attempt < 2:
                 time.sleep(10)
@@ -1964,8 +1968,8 @@ class Handler(BaseHTTPRequestHandler):
             return dict(scratch_space_id=space, pod_uid=None, cause=None, asked=None, detail=None)
         if self.command == 'GET' and path in ('/v3/health', '/v2/health'):
             from helper_protocol import health
-            observations = [dict(row['base'], generation=row['generation'], pod_id=row['pod_id'])
-                            for row in getattr(runner.task_pods, 'last_renewals', {}).get('pods', [])
+            observations = [dict(row['base'], generation=row['pod_generation'], pod_id=row['pod_id'])
+                            for row in runner.task_pods.watch.snapshot()['pods']
                             if 'base' in row]
             info = health(runner.execution_pods.config)
             release_error = info.get('helper_release_error')
@@ -1974,21 +1978,15 @@ class Handler(BaseHTTPRequestHandler):
             return {'protocol': 'aidash-runner/3', 'verified': verified,
                     **({'pod_bases': observations} if observations else {}),
                     'error': error, **info}
-        if self.command == 'GET' and path == '/v3/task-pods/leases':
-            return runner.task_pods.last_renewals
-        if self.command == 'POST' and path == '/v3/task-pods/leases/confirm':
-            size = int(self.headers.get('Content-Length', '0'))
-            if not 0 < size <= 2 << 20:
-                raise Rejected(413, 'lease confirmation limit')
-            batch = json.loads(self.rfile.read(size))
-            for row in batch['pods']:
-                key = (identity(row['pod_id']), row['generation'])
-                runner.task_pods.confirm(key, batch['expires_at'])
-                if 'base_update' in row:
-                    runner.task_pods.confirm_base(key, row['base_update'])
-            for row in batch.get('retire', []):
-                runner.task_pods.retire(identity(row['pod_id']), row['generation'])
-            return {'confirmed': True}
+        if self.command == 'GET' and path == '/v3/task-pods/observations':
+            # The server's poll of the Runner observations (#1731). `boot` is
+            # the Runner start it last saw; `after` its cursor in that start.
+            query = parse_qs(urlsplit(self.path).query)
+            boot = query.get('boot', [''])[0]
+            after = query.get('after', ['0'])[0]
+            if not after.isascii() or not after.isdecimal():
+                raise ValueError('invalid observation cursor')
+            return runner.task_pods.observations(boot, int(after))
         if self.command == 'POST' and path == '/v3/task-pool/reconcile':
             size = int(self.headers.get('Content-Length', '0'))
             if not 0 < size <= 8192:
@@ -2008,7 +2006,7 @@ class Handler(BaseHTTPRequestHandler):
         task_route = re.fullmatch(r'/v3/tasks/([0-9a-f-]{36})/(.+)', path)
         if task_route:
             path = '/v2/' + task_route[2]
-        if self.command == 'POST' and task_route and (path in ('/v2/layer/checkpoint', '/v2/layer/prior', '/v2/layer/read', '/v2/layer/manifest', '/v2/layer/quiesce', '/v2/layer/prune', '/v2/layer/prune-chunk', '/v2/layer/release') or path in (
+        if self.command == 'POST' and task_route and (path in ('/v2/layer/checkpoint', '/v2/layer/quiesce', '/v2/layer/prune', '/v2/layer/prune-chunk', '/v2/layer/release') or path in (
                 '/v2/pods/ensure', '/v2/pods/stop', '/v2/pods/delete',
                 '/v2/commands/submit', '/v2/commands/result', '/v2/commands/refuse', '/v2/commands/stop',
                 '/v2/runs/cancel', '/v2/runs/stop', '/v2/runs/stop_sessions',
@@ -2228,8 +2226,12 @@ class Handler(BaseHTTPRequestHandler):
             runner_log.reset_trace_id(token)
 
     def respond_inner(self, path, started):
+        from layer_checkpoint import ArchiveStream
+
         try:
             data, status = self.handle_request(), 200
+            if isinstance(data, ArchiveStream):
+                return self.send_stream(path, data, started)
         except ExecutionPodError as error:
             status = (404 if error.code in ('command_not_found', 'browser_unavailable', 'browser_not_started') else
                       503 if error.code in ('queue_full', 'startup_timeout', 'volume_attach_failed', 'volume_mount_failed',
@@ -2258,6 +2260,33 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(encoded)
+
+    def send_stream(self, path, stream, started):
+        """Send a body the Runner reads as it goes (a Task Layer archive), never staging it.
+
+        A failure after the headers ends the connection without the last
+        chunk, so the reader sees a cut stream instead of a short archive.
+        """
+        sent = 0
+        try:
+            self.send_response(200)
+            self.send_header('Content-Type', stream.content_type)
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            for chunk in stream.chunks:
+                if chunk:
+                    self.wfile.write(b'%x\r\n' % len(chunk) + chunk + b'\r\n')
+                    sent += len(chunk)
+            self.wfile.write(b'0\r\n\r\n')
+            status = 200
+        except Exception as error:
+            self.close_connection = True
+            status = 503
+            log.warning('Task Layer archive stream ended after %d bytes: %s' % (sent, error))
+        finally:
+            stream.close()
+        self.log_request_line(path, status, {'code': 'runner_unavailable'} if status != 200 else {}, started)
 
     def tus_respond(self):
         """tus 1.0 receiver for Space Base blobs. Bodies are raw bytes, never JSON."""

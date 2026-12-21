@@ -109,11 +109,9 @@ def test_deferred_ensure_and_recovery_use_original_abi(tmp_path, old, new):
     controller._get = lambda kind, _: pod if kind == 'pod' else claim
     controller._background_hold = Mock(return_value=True)
     controller._crash_capacity = Mock(return_value={})
-    path = tmp_path / 'execution-v2-spaces' / (name + '.json')
-    path.parent.mkdir(exist_ok=True)
-    save(path, dict(admitted_pod_uid='original', scratch_space_id='s'))
+    controller._write_space_state_by_name(name, dict(admitted_pod_uid='original', scratch_space_id='s'))
     assert controller.ensure(SETTINGS)['pod'] == name
-    assert json.loads(path.read_bytes())['base_update_uid'] == 'original'
+    assert controller._read_space_state_by_name(name)['base_update_uid'] == 'original'
     # Incompatible evidence prevents further admission but cannot prevent recovery.
     runner.kube.return_value.stdout = '{"protocol_version":"2.0.0","capabilities":[]}'
     if old == RUST:
@@ -201,19 +199,20 @@ def test_rediscovered_helper_mismatch_keeps_lease_but_refuses_readiness(tmp_path
     pod['spec']['containers'] = launched['spec']['containers']
     pod['status']['containerStatuses'] = launched['status']['containerStatuses']
     runner.task_pods.controller(BINDING)
-    save(runner.task_pods.root / BINDING['pod_id'] / 'placement.json', BINDING)
+    runner.kube = Mock(return_value=SimpleNamespace(returncode=0, stdout=''))
     runner.kube_json = Mock(return_value=pod)
     for peer, ready in [(dict(PEER, capabilities=['manifest']), False), (PEER, True)]:
         runner.kube.return_value.stdout = json.dumps(peer)
-        runner.task_pods.renewals({'items': [pod]})
+        runner.task_pods.watch.replace('pods', [pod])
+        runner.task_pods.observations('', 0)
         runner.task_pods.wait_helper_verifications()
-        rows = runner.task_pods.renewals({'items': [pod]})['pods']
+        rows = runner.task_pods.observations('', 0)['snapshot']['pods']
         assert len(rows) == 1 and rows[0]['ready'] is ready
         runner.task_pods.wait_helper_verifications()
 
 
 @pytest.mark.parametrize('old,new', [(PYTHON, RUST), (RUST, PYTHON)])
-def test_server_window_survives_restart_and_fences_only_the_observed_pod(tmp_path, old, new):
+def test_observation_poll_reports_base_update_and_health_across_restart(tmp_path, old, new):
     from test_contract_fixtures import exchange
     from test_task_pod_service import live_pod
 
@@ -237,25 +236,18 @@ def test_server_window_survives_restart_and_fences_only_the_observed_pod(tmp_pat
         return runner
 
     def observe(runner):
-        runner.task_pods.renewals({'items': [pod]})
+        runner.task_pods.watch.replace('pods', [pod])
+        runner.task_pods.observations('', 0)
         runner.task_pods.wait_helper_verifications()
-        runner.task_pods.last_renewals = runner.task_pods.renewals({'items': [pod]})
-        row, = json.loads(exchange(runner, '/v3/task-pods/leases')['wire'])['pods']
+        row, = json.loads(exchange(runner, '/v3/task-pods/observations?boot=&after=0')['wire'])['snapshot']['pods']
         health, = json.loads(exchange(runner, '/v3/health')['wire'])['pod_bases']
         assert health == dict(row['base'], pod_id=BINDING['pod_id'], generation=1)
         return row['base']
 
-    def confirm(runner, decision, generation=1):
-        exchange(runner, '/v3/task-pods/leases/confirm', dict(expires_at=int(time.time()) + 25,
-                 pods=[dict(pod_id=BINDING['pod_id'], generation=generation, base_update=decision)]))
-
     runner = restart(new)
-    folder = runner.task_pods.root / BINDING['pod_id']
-    folder.mkdir()
-    save(folder / 'placement.json', BINDING)
     now = int(time.time())
     operation = BINDING['task_id']
-    journal = folder / scratch / 'execution-v2' / (operation + '.json')
+    journal = runner.task_pods.root / BINDING['pod_id'] / scratch / 'execution-v2' / (operation + '.json')
     journal.parent.mkdir(parents=True)
     save(journal, dict(operation_id=operation, pod_uid=uid, scratch_space_id=scratch,
                        status='running', kind='shell', background=True, time_limited=True,
@@ -264,25 +256,15 @@ def test_server_window_survives_restart_and_fences_only_the_observed_pod(tmp_pat
     assert base['pod_uid'] == uid and base['base_digest'] == old['helper_image'].split('@')[1]
     assert base['compatibility_status'] == 'compatible' and base['update_pending']
     assert base['live_processes'] == [dict(operation_id=operation, background=True, deadline=now + 7200)]
-    # The server already saw this UID before this Runner came up.
-    decision = dict(pod_uid=uid, first_update_detected_at=now - 86300,
-                    update_deadline=now + 100, replace=False)
-    confirm(runner, decision)
-    runner = restart(dict(new, helper_image='next@sha256:' + 'd' * 64))
-    confirm(runner, dict(decision, update_deadline=now + 86400, first_update_detected_at=now))
-    base = observe(runner)
-    assert (base['first_update_detected_at'], base['update_deadline']) == (now - 86300, now + 100)
-    controller = runner.task_pods.controller(BINDING)
-    assert not controller._pod_update_due(scratch, pod, now + 99)
-    assert controller._pod_update_due(scratch, pod, now + 100)
-    confirm(runner, dict(decision, pod_uid=BINDING['pod_id'], replace=True))
-    confirm(runner, dict(decision, replace=True), generation=2)
-    assert controller.backend.stop_target() is None
-    runner = restart(dict(new, base_apply_immediately=True))
-    assert observe(runner)['immediate_update_requested']
-    confirm(runner, dict(decision, replace=True))
-    controller = restart(new).task_pods.controller(BINDING)
-    assert controller.backend.stop_target()['reason'] == 'pod_updated'
+
+    # After a Runner restart with a newer base image or immediate flag, observations still report
+    # the live Pod's UID, compatibility, and active timed background processes without local Pod state.
+    runner = restart(dict(new, helper_image='next@sha256:' + 'd' * 64, base_apply_immediately=True))
+    restarted = observe(runner)
+    assert restarted['pod_uid'] == uid
+    assert restarted['update_pending'] is True
+    assert restarted['immediate_update_requested'] is True
+    assert restarted['live_processes'] == [dict(operation_id=operation, background=True, deadline=now + 7200)]
     assert json.loads(journal.read_bytes())['stop_pending']
 
 
@@ -312,22 +294,21 @@ def test_unchanged_a1_python_pin_upgrade_and_paired_rust_transition(tmp_path):
         return r
 
     runner = make_runner(a1_values)
-    folder = runner.task_pods.root / BINDING['pod_id']
-    folder.mkdir()
-    save(folder / 'placement.json', BINDING)
     now = int(time.time())
-    journal = folder / scratch / 'execution-v2' / (BINDING['task_id'] + '.json')
+    journal = runner.task_pods.root / BINDING['pod_id'] / scratch / 'execution-v2' / (BINDING['task_id'] + '.json')
     journal.parent.mkdir(parents=True)
     save(journal, dict(operation_id=BINDING['task_id'], pod_uid=uid, scratch_space_id=scratch,
                        status='running', kind='shell', background=True, time_limited=True,
                        running_at=now, timeout_seconds=7200))
     # Incumbent Python Pod on the unchanged A1 pin stays compatible and ready (not an ABI mismatch).
-    row, = runner.task_pods.renewals({'items': [live]})['pods']
+    runner.task_pods.watch.replace('pods', [live])
+    row, = runner.task_pods.observations('', 0)['snapshot']['pods']
     assert row['ready'] is True
     assert row['base']['compatible'] is True and row['base']['update_pending'] is False
     # Explicitly pairing the Rust digest + helper_base_abi='rust' marks update_pending without incompatibility.
     runner = make_runner(RUST)
-    row, = runner.task_pods.renewals({'items': [live]})['pods']
+    runner.task_pods.watch.replace('pods', [live])
+    row, = runner.task_pods.observations('', 0)['snapshot']['pods']
     assert row['ready'] is True
     assert row['base']['compatible'] is True and row['base']['update_pending'] is True
     # Replacement launch uses the static Rust binary while incumbent supervision keeps Python ABI.
@@ -365,7 +346,6 @@ def test_stalled_static_pod_does_not_block_sibling_renewals_and_replacement_rese
     healthy_pod['status']['containerStatuses'] = launched['status']['containerStatuses']
     for binding in (delayed_binding, healthy_binding):
         runner.task_pods.controller(binding)
-        save(runner.task_pods.root / binding['pod_id'] / 'placement.json', binding)
 
     delayed_name = delayed_pod['metadata']['name']
     healthy_name = healthy_pod['metadata']['name']
@@ -381,7 +361,8 @@ def test_stalled_static_pod_does_not_block_sibling_renewals_and_replacement_rese
     runner.kube_json = Mock(side_effect=lambda args: pods_by_name[args[2]])
 
     started = time.monotonic()
-    first = runner.task_pods.renewals({'items': [delayed_pod, healthy_pod]})['pods']
+    runner.task_pods.watch.replace('pods', [delayed_pod, healthy_pod])
+    first = runner.task_pods.observations('', 0)['snapshot']['pods']
     assert time.monotonic() - started < 1.0
     assert {r['pod_id']: r['ready'] for r in first} == {
         delayed_binding['pod_id']: False,
@@ -390,7 +371,7 @@ def test_stalled_static_pod_does_not_block_sibling_renewals_and_replacement_rese
     # Wait for only the healthy sibling to finish while the delayed Pod stays blocked.
     deadline = time.monotonic() + 3.0
     while time.monotonic() < deadline:
-        tick = runner.task_pods.renewals({'items': [delayed_pod, healthy_pod]})['pods']
+        tick = runner.task_pods.observations('', 0)['snapshot']['pods']
         states = {r['pod_id']: r['ready'] for r in tick}
         if states[healthy_binding['pod_id']]:
             break
@@ -399,7 +380,7 @@ def test_stalled_static_pod_does_not_block_sibling_renewals_and_replacement_rese
     assert states[delayed_binding['pod_id']] is False
     gate.set()
     runner.task_pods.wait_helper_verifications()
-    after = {r['pod_id']: r['ready'] for r in runner.task_pods.renewals({'items': [delayed_pod, healthy_pod]})['pods']}
+    after = {r['pod_id']: r['ready'] for r in runner.task_pods.observations('', 0)['snapshot']['pods']}
     assert after == {delayed_binding['pod_id']: True, healthy_binding['pod_id']: True}
 
     # Replacing the delayed Pod with a new UID must not inherit prior readiness.
@@ -407,9 +388,8 @@ def test_stalled_static_pod_does_not_block_sibling_renewals_and_replacement_rese
     replaced = json.loads(json.dumps(delayed_pod))
     replaced['metadata']['uid'] = 'delayed-uid-2'
     pods_by_name[delayed_name] = replaced
-    journal = runner.task_pods.root / delayed_binding['pod_id'] / allocation_key(delayed_binding)
-    (journal / 'incarnation').write_text('delayed-uid-2')
-    next_tick = {r['pod_id']: r['ready'] for r in runner.task_pods.renewals({'items': [replaced, healthy_pod]})['pods']}
+    runner.task_pods.watch.replace('pods', [replaced, healthy_pod])
+    next_tick = {r['pod_id']: r['ready'] for r in runner.task_pods.observations('', 0)['snapshot']['pods']}
     assert next_tick[healthy_binding['pod_id']] is True
     assert next_tick[delayed_binding['pod_id']] is False
     gate.set()
@@ -518,7 +498,6 @@ def test_helper_verification_recovers_after_prestart_oserror_while_sibling_renew
     healthy_pod['status']['containerStatuses'] = launched['status']['containerStatuses']
     for binding in (flaky_binding, healthy_binding):
         runner.task_pods.controller(binding)
-        save(runner.task_pods.root / binding['pod_id'] / 'placement.json', binding)
 
     flaky_name = flaky_pod['metadata']['name']
     healthy_name = healthy_pod['metadata']['name']
@@ -535,23 +514,23 @@ def test_helper_verification_recovers_after_prestart_oserror_while_sibling_renew
     runner.kube = Mock(side_effect=fake_kube)
     runner.kube_json = Mock(side_effect=lambda args: pods_by_name[args[2]])
 
-    # First renewal triggers initial verification: flaky fails with pre-start OSError, healthy succeeds.
-    first = {r['pod_id']: r['ready'] for r in runner.task_pods.renewals({'items': [flaky_pod, healthy_pod]})['pods']}
+    # First observation triggers initial verification: flaky fails with pre-start OSError, healthy succeeds.
+    runner.task_pods.watch.replace('pods', [flaky_pod, healthy_pod])
+    first = {r['pod_id']: r['ready'] for r in runner.task_pods.observations('', 0)['snapshot']['pods']}
     assert first == {flaky_binding['pod_id']: False, healthy_binding['pod_id']: False}
     runner.task_pods.wait_helper_verifications()
     assert runner.task_pods.helper_verify_futures == {}
 
-    # Second renewal keeps flaky fail-closed while queuing a retry on the same Pod UID; healthy renews ready.
-    second = {r['pod_id']: r['ready'] for r in runner.task_pods.renewals({'items': [flaky_pod, healthy_pod]})['pods']}
+    # Second observation keeps flaky fail-closed while queuing a retry on the same Pod UID; healthy renews ready.
+    second = {r['pod_id']: r['ready'] for r in runner.task_pods.observations('', 0)['snapshot']['pods']}
     assert second == {flaky_binding['pod_id']: False, healthy_binding['pod_id']: True}
     runner.task_pods.wait_helper_verifications()
     assert runner.task_pods.helper_verify_futures == {}
 
-    # Third renewal observes the recovered verification for the same Pod UID alongside the healthy sibling.
-    third = {r['pod_id']: r['ready'] for r in runner.task_pods.renewals({'items': [flaky_pod, healthy_pod]})['pods']}
+    # Third observation sees the recovered verification for the same Pod UID alongside the healthy sibling.
+    third = {r['pod_id']: r['ready'] for r in runner.task_pods.observations('', 0)['snapshot']['pods']}
     assert third == {flaky_binding['pod_id']: True, healthy_binding['pod_id']: True}
     assert attempts['flaky'] == 2
-    assert (runner.task_pods.root / flaky_binding['pod_id'] / allocation_key(flaky_binding)).exists()
 
 
 def test_capability_setup_scripts_pair_rust_abi_and_avoid_scratch_python_gateway():

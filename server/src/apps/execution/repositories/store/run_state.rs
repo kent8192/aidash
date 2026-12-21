@@ -72,7 +72,9 @@ impl Store {
 		seconds: i32,
 	) -> Result<Option<FailureDelivery>> {
 		let scope = &TenancyScope::Deployment(DeploymentScopeReason::ActivationClaim);
-		let mut tx = self.pool.begin(scope).await?;
+		let _pass = crate::database::sweep::Pass::start("activation_failure_delivery");
+		let mut cursor = self.recovery_cursors.delivery.lock().await;
+		let mut tx = crate::database::sweep::bounded(self.pool.begin(scope)).await?;
 		let now: DateTime<Utc> = crate::database::native::query_scalar(
 			&Query::select()
 				.expr(Expr::cust("CURRENT_TIMESTAMP"))
@@ -80,7 +82,6 @@ impl Store {
 		)
 		.scalar_one(&mut *tx)
 		.await?;
-		let mut cursor = self.recovery_cursors.delivery.lock().await;
 		let mut query = Query::select()
 			.column(reinhardt::query::ColumnRef::Asterisk)
 			.from(a("task_executions"))
@@ -239,6 +240,13 @@ impl Store {
 			// Before the first event; see `lock_end`.
 			crate::apps::execution::repositories::subnodes::lock_for_end(&mut tx, m.id).await?;
 			crate::apps::execution::models::HumanRequest::close_for_run(tx.as_mut(), m.id).await?;
+			crate::authorization::execution::conductor::journal::record_run_ended_in(
+				&mut *tx,
+				m.id,
+				m.task_id,
+				state.phase(),
+			)
+			.await?;
 			crate::apps::execution::models::Invocation::close_unrecorded(tx.as_mut(), m.id, false)
 				.await?;
 		}

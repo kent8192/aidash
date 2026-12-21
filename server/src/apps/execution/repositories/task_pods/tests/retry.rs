@@ -41,6 +41,14 @@ impl RetryFixture {
 		}
 	}
 
+	async fn lock<'t>(&self, tx: &'t mut crate::database::native::Transaction) -> Locked<'t> {
+		Locked::borrow(tx, "acme", self.thread.scratch_space_id)
+			.await
+			.unwrap()
+			.with_blobs(self.store.capabilities.blob_store().await.unwrap())
+			.with_deployment(self.store.deployment.clone())
+	}
+
 	async fn task(
 		&self,
 		parent_id: Option<Uuid>,
@@ -188,10 +196,7 @@ async fn a_retried_task_continues_the_failed_attempts_tree(#[future] database: D
 		0,
 	);
 	layer.result_version_id = None;
-	TaskLayer::objects()
-		.insert_with_executor(&mut *tx, &layer)
-		.await
-		.unwrap();
+	let layer = lifecycle::insert_layer(&mut tx, layer).await.unwrap();
 	let pod = TaskPod::build()
 		.id(Uuid::new_v4())
 		.tenant("acme".to_owned())
@@ -214,9 +219,14 @@ async fn a_retried_task_continues_the_failed_attempts_tree(#[future] database: D
 		.base_update(None)
 		.placement_backoff_ms(0)
 		.next_placement_at(None)
-		.gone_at(None)
 		.lease_expires_at(None)
 		.last_active_at(Utc::now())
+		.uid(None)
+		.node(None)
+		.ready(false)
+		.stop_at(None)
+		.retiring(reinhardt::db::orm::Json(serde_json::json!([])))
+		.ensured_at(None)
 		.finish();
 	TaskPod::objects()
 		.insert_with_executor(&mut *tx, &pod)
@@ -228,8 +238,9 @@ async fn a_retried_task_continues_the_failed_attempts_tree(#[future] database: D
 	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
 	let current = base(&f.store, &mut tx, "acme", space).await.unwrap();
 	let (space_ancestor, version, inherited, notice) =
-		fold::child_base(&f.store, &mut tx, "acme", space, retry.id, current)
+		fold::child_base(&mut f.lock(&mut tx).await, "acme", space, retry.id, current)
 			.await
+			.unwrap()
 			.unwrap();
 	assert!(
 		notice.is_some_and(|notice| notice.contains("previous attempt")),
@@ -245,10 +256,7 @@ async fn a_retried_task_continues_the_failed_attempts_tree(#[future] database: D
 		inherited.as_ref(),
 		0,
 	);
-	TaskLayer::objects()
-		.insert_with_executor(&mut *tx, &new)
-		.await
-		.unwrap();
+	lifecycle::insert_layer(&mut tx, new).await.unwrap();
 	tx.commit().await.unwrap();
 
 	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
@@ -286,8 +294,9 @@ async fn a_retry_without_a_surviving_layer_says_so(#[future] database: DatabaseF
 	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
 	let current = base(&f.store, &mut tx, "acme", space).await.unwrap();
 	let (_, version, inherited, notice) =
-		fold::child_base(&f.store, &mut tx, "acme", space, retry.id, current)
+		fold::child_base(&mut f.lock(&mut tx).await, "acme", space, retry.id, current)
 			.await
+			.unwrap()
 			.unwrap();
 	let notice = notice.expect("the retry states that its tree is gone");
 	assert!(notice.contains(&failed.id.to_string()), "{notice}");
@@ -341,17 +350,20 @@ async fn a_host_owned_item_pins_its_input_for_later_participants(
 		0,
 	);
 	source.retained_version_id = Some(initial.id);
-	TaskLayer::objects()
-		.insert_with_executor(&mut *tx, &source)
-		.await
-		.unwrap();
+	let mut source = lifecycle::insert_layer(&mut tx, source).await.unwrap();
 	record_layer_source(&mut tx, "acme", item.id, feeder.id)
 		.await
 		.unwrap();
-	let (first_ancestor, first, _, _) =
-		fold::child_base(&f.store, &mut tx, "acme", space, reader.id, lower.clone())
-			.await
-			.unwrap();
+	let (first_ancestor, first, _, _) = fold::child_base(
+		&mut f.lock(&mut tx).await,
+		"acme",
+		space,
+		reader.id,
+		lower.clone(),
+	)
+	.await
+	.unwrap()
+	.unwrap();
 	assert_eq!(first.id, initial.id);
 	assert_eq!(first_ancestor, lower.id);
 	let newer_digest = store_blob(&f.store, &mut tx, b"updated input").await;
@@ -371,10 +383,16 @@ async fn a_host_owned_item_pins_its_input_for_later_participants(
 		.save_with_executor(&mut *tx, &source)
 		.await
 		.unwrap();
-	let (second_ancestor, second, _, _) =
-		fold::child_base(&f.store, &mut tx, "acme", space, reviewer.id, newer)
-			.await
-			.unwrap();
+	let (second_ancestor, second, _, _) = fold::child_base(
+		&mut f.lock(&mut tx).await,
+		"acme",
+		space,
+		reviewer.id,
+		newer,
+	)
+	.await
+	.unwrap()
+	.unwrap();
 	assert_eq!(first.id, second.id);
 	assert_eq!(first_ancestor, second_ancestor);
 	tx.commit().await.unwrap();
@@ -464,17 +482,14 @@ async fn released_item_participant_retry_recovers_predecessor_tree_and_inherited
 		0,
 	);
 	first_layer.result_version_id = Some(saved_tree.id);
-	first_layer.released_at = Some(Utc::now());
-	TaskLayer::objects()
-		.insert_with_executor(&mut *tx, &first_layer)
-		.await
-		.unwrap();
+	super::insert_released(&mut tx, first_layer).await;
 	assert!(!hand_over(&mut tx, first.id, second.id).await.unwrap());
 
 	let ancestor_id = lower.id;
 	let (ancestor, version, restored_inherited, notice) =
-		fold::child_base(&f.store, &mut tx, "acme", space, second.id, lower)
+		fold::child_base(&mut f.lock(&mut tx).await, "acme", space, second.id, lower)
 			.await
+			.unwrap()
 			.unwrap();
 	assert_eq!(ancestor, ancestor_id);
 	assert_eq!(
@@ -532,26 +547,34 @@ async fn host_owned_item_preserves_inherited_layout_for_all_item_children(
 		0,
 	);
 	feeder_layer.retained_version_id = Some(feeder_tree.id);
-	feeder_layer.released_at = Some(Utc::now());
-	TaskLayer::objects()
-		.insert_with_executor(&mut *tx, &feeder_layer)
-		.await
-		.unwrap();
+	super::insert_released(&mut tx, feeder_layer).await;
 	record_layer_source(&mut tx, "acme", item.id, feeder.id)
 		.await
 		.unwrap();
 
-	let (_, reader_base, reader_inherited, _) =
-		fold::child_base(&f.store, &mut tx, "acme", space, reader.id, lower.clone())
-			.await
-			.unwrap();
+	let (_, reader_base, reader_inherited, _) = fold::child_base(
+		&mut f.lock(&mut tx).await,
+		"acme",
+		space,
+		reader.id,
+		lower.clone(),
+	)
+	.await
+	.unwrap()
+	.unwrap();
 	assert_eq!(reader_base.id, feeder_tree.id);
 	assert_eq!(reader_inherited.as_ref().map(|v| v.id), Some(inherited.id));
 
-	let (_, reviewer_base, reviewer_inherited, _) =
-		fold::child_base(&f.store, &mut tx, "acme", space, reviewer.id, lower)
-			.await
-			.unwrap();
+	let (_, reviewer_base, reviewer_inherited, _) = fold::child_base(
+		&mut f.lock(&mut tx).await,
+		"acme",
+		space,
+		reviewer.id,
+		lower,
+	)
+	.await
+	.unwrap()
+	.unwrap();
 	assert_eq!(reviewer_base.id, feeder_tree.id);
 	assert_eq!(
 		reviewer_inherited.as_ref().map(|v| v.id),
@@ -627,19 +650,21 @@ async fn item_modifying_unfolded_feeder_files_folds_without_false_conflict(
 			0,
 		);
 		feeder_layer.retained_version_id = Some(feeder_tree.id);
-		feeder_layer.released_at = Some(Utc::now());
-		TaskLayer::objects()
-			.insert_with_executor(&mut *tx, &feeder_layer)
-			.await
-			.unwrap();
+		super::insert_released(&mut tx, feeder_layer).await;
 		record_layer_source(&mut tx, "acme", item.id, feeder.id)
 			.await
 			.unwrap();
 
-		let (_, pinned_base, _, _) =
-			fold::child_base(&f.store, &mut tx, "acme", space, reader.id, s0.clone())
-				.await
-				.unwrap();
+		let (_, pinned_base, _, _) = fold::child_base(
+			&mut f.lock(&mut tx).await,
+			"acme",
+			space,
+			reader.id,
+			s0.clone(),
+		)
+		.await
+		.unwrap()
+		.unwrap();
 		assert_eq!(pinned_base.id, feeder_tree.id);
 
 		let reader_shared = store_blob(&f.store, &mut tx, b"line 1\nreader edit\n").await;
@@ -669,8 +694,7 @@ async fn item_modifying_unfolded_feeder_files_folds_without_false_conflict(
 			0,
 		);
 		reader_layer.result_version_id = Some(reader_result.id);
-		TaskLayer::objects()
-			.insert_with_executor(&mut *tx, &reader_layer)
+		lifecycle::insert_layer(&mut tx, reader_layer)
 			.await
 			.unwrap();
 		tx.commit().await.unwrap();

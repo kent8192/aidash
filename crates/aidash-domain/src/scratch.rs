@@ -3,6 +3,7 @@ pub mod base_update;
 pub mod execution_pod;
 pub mod fold;
 pub mod layer_storage;
+pub mod lifecycle;
 pub mod space_base;
 
 use std::{collections::BTreeSet, fmt};
