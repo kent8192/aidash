@@ -476,7 +476,11 @@ async fn advance(
 	let path = extraction::path(operation);
 	let observed = if !limits.admission {
 		scope
-			.request("POST", &format!("{path}/cancel"), Some(json!({})))
+			.request(
+				"POST",
+				&format!("{path}/cancel"),
+				Some(extraction::cancel_body(&record.data)?),
+			)
 			.await?
 	} else if record.data["dispatch_pending"] == true {
 		let mut target = ExtractionTarget {

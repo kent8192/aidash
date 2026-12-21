@@ -34,7 +34,7 @@ async fn submits_the_exact_export_as_a_dedicated_read_only_journal_input() {
 		export: b"{\"seq\":1}\n",
 	};
 	assert_eq!(
-		submit(&transport, &cell).await.unwrap()["status"],
+		submit(&transport, &cell.prepare()).await.unwrap()["status"],
 		"accepted"
 	);
 	let calls = transport.0.lock().unwrap();
@@ -57,6 +57,70 @@ async fn submits_the_exact_export_as_a_dedicated_read_only_journal_input() {
 		calls[0].1,
 		format!("/v2/journal-eval/sessions/{}/query", cell.session)
 	);
+}
+
+/// Answers `awaiting_files` until the last chunk, then `running`.
+struct Chunked(Mutex<Vec<Value>>);
+
+#[async_trait]
+impl RunnerTransport for Chunked {
+	async fn request(&self, _: &str, _: &str, body: Option<&Value>) -> Result<Value> {
+		let body = body.unwrap().clone();
+		let size = body["input"]["size"].as_u64().unwrap();
+		let end = body["chunk"].as_object().map(|chunk| {
+			let data = STANDARD.decode(chunk["data"].as_str().unwrap()).unwrap();
+			chunk["offset"].as_u64().unwrap() + data.len() as u64
+		});
+		let status = if end.is_some_and(|end| end < size) {
+			"awaiting_files"
+		} else {
+			"running"
+		};
+		let operation = body["operation_id"].clone();
+		self.0.lock().unwrap().push(body);
+		Ok(
+			json!({"status":status,"profile":"journal_eval","operation_id":operation,"termination_confirmed":false,"writer_frozen":false,"acknowledged":false}),
+		)
+	}
+}
+
+#[tokio::test]
+async fn chunks_and_polls_reuse_one_prepared_manifest() {
+	let transport = Chunked(Mutex::default());
+	let export = vec![b'x'; 4194304 * 2 + 7];
+	let cell = Cell {
+		operation: Uuid::new_v4(),
+		area: Uuid::new_v4(),
+		session: Uuid::new_v4(),
+		runner_instance: "00000000-0000-0000-0000-000000000001",
+		epoch: 1,
+		tenant: "acme",
+		code: "journal()",
+		seconds: 10,
+		export: &export,
+	};
+	let prepared = cell.prepare();
+	assert_eq!(
+		submit(&transport, &prepared).await.unwrap()["status"],
+		"running"
+	);
+	for _ in 0..3 {
+		query(&transport, &prepared, None).await.unwrap();
+	}
+	let calls = transport.0.lock().unwrap();
+	assert_eq!(calls.len(), 6);
+	assert_eq!(
+		calls
+			.iter()
+			.filter(|call| call.get("chunk").is_some())
+			.count(),
+		3
+	);
+	let expected = json!({"path":"journal.jsonl","size":export.len(),
+		"digest":format!("{:x}", Sha256::digest(&export))});
+	for call in calls.iter() {
+		assert_eq!(call["input"], expected);
+	}
 }
 
 #[test]

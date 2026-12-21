@@ -304,3 +304,118 @@ def test_document_listener_publishes_only_after_listen(monkeypatch):
         with collector.document_listener(directory), socket.socket(socket.AF_UNIX) as client:
             client.settimeout(1)
             client.connect(str(endpoint))
+
+
+def test_held_journal_stop_releases_the_runner_lock(service):
+    runner, call = service
+    stops = {}
+    for name in ('held', 'other'):
+        binding = call(SESSIONS, dict(profile='journal_eval', run_id=identifier()))
+        op = identifier()
+        save(runner.path(op), dict(operation_id=op, status='completed', writer_frozen=True))
+        save(runner.root / ('session-' + binding['session_id'] + '.json'), dict(operation_id=op, status='idle'))
+        stops[name] = (op, SESSIONS + '/' + binding.pop('session_id') + '/stop', binding)
+    held, release = threading.Event(), threading.Event()
+
+    def guard(record, action, **kwargs):
+        assert action == 'terminate'
+        if record['operation_id'] == stops['held'][0]:
+            held.set()
+            assert release.wait(5)
+        return {'termination_confirmed': True}
+    runner.guard = guard
+    replies = []
+    _, path, body = stops['held']
+    stopping = threading.Thread(target=lambda: replies.append(call(path, body)))
+    stopping.start()
+    try:
+        assert held.wait(5)
+        # The node-guard RPC is in flight: the Runner lock stays available.
+        assert runner.lock.acquire(timeout=1)
+        runner.lock.release()
+        assert not call('/v1/activity')['busy']
+        _, path, body = stops['other']
+        assert call(path, body)['termination_confirmed']
+        assert not replies
+    finally:
+        release.set()
+        stopping.join()
+    assert replies[0]['termination_confirmed']
+
+
+@pytest.mark.parametrize('frozen,stopped,shown', [
+    (False, True, True), (True, False, True), (False, False, False)])
+def test_stopped_journal_evaluation_reports_its_diagnostic(frozen, stopped, shown):
+    from isolated_profiles import receipt, result_digest
+    record = dict(profile='journal_eval', operation_id=identifier(), digest='d', status='uncertain',
+                  stdout=encoded(b'partial'), truncated=False, files=[], writer_frozen=frozen,
+                  termination_confirmed=stopped,
+                  error={'code': 'SESSION_LOST', 'message': 'interpreter lost'})
+    record['result_digest'] = result_digest(record)
+    reply = receipt(record)
+    assert reply['result_digest'] == record['result_digest']
+    if shown:
+        assert reply['error']['code'] == 'SESSION_LOST'
+        assert base64.b64decode(reply['stdout']) == b'partial'
+    else:
+        assert 'stdout' not in reply and reply.get('error') is None
+
+
+def committed(body):
+    """The intent the server persists before sending: no chunk, no tenant."""
+    return {key: value for key, value in body.items() if key != 'chunk'} | {'usage_tenant': ''}
+
+
+def test_cancel_settles_an_intent_that_never_arrived(service):
+    runner, call = service
+    body = dict(job(), chunk=dict(data=encoded(b'book'), offset=0))
+    op = body['operation_id']
+    path = JOBS + '/' + op
+    call(path + '/cancel', {}, 404)
+    # Another Runner instance's journal says nothing about the operation.
+    call(path + '/cancel', dict(instance=identifier(), job=committed(body)), 404)
+    assert not runner.path(op).exists()
+    refusal = dict(instance=runner.instance, job=committed(body))
+    receipt = call(path + '/cancel', refusal)
+    assert receipt['status'] == 'cancelled' and receipt['termination_confirmed']
+    assert len(receipt['result_digest']) == 64
+    assert call(path + '/cancel', refusal) == receipt
+    assert not call('/v1/activity')['busy']
+    # The delayed submission of the same intent is answered, never started.
+    assert call(JOBS, body) == receipt
+    call(JOBS, dict(body, seconds=11), 409)
+    runner.start.assert_not_called()
+    assert call(path + '/ack', dict(result_digest=receipt['result_digest']))['acknowledged']
+    assert call(JOBS, body)['acknowledged']
+    runner.start.assert_not_called()
+
+
+def test_cancel_of_a_received_job_follows_its_record(service):
+    runner, call = service
+    body = dict(job(), chunk=dict(data=encoded(b'bo'), offset=0))
+    assert call(JOBS, body)['status'] == 'awaiting_files'
+    path = JOBS + '/' + body['operation_id']
+    receipt = call(path + '/cancel', dict(instance=runner.instance, job=committed(body)))
+    assert receipt['status'] == 'cancelled' and 'refused_intent' not in runner.get(body['operation_id'])
+    runner.start.assert_not_called()
+
+
+def test_one_shot_document_record_goes_after_acknowledgement(service):
+    runner, call = service
+    call(JOBS, dict(job(), release_on_ack=False), 400)
+    body = dict(job(), release_on_ack=True, chunk=dict(data=encoded(b'bo'), offset=0))
+    op = body['operation_id']
+    assert call(JOBS, body)['status'] == 'awaiting_files'
+    assert runner.get(op)['release_on_ack'] is True
+    path = JOBS + '/' + op
+    receipt = call(path + '/cancel', {})
+    assert call(path + '/ack', dict(result_digest=receipt['result_digest']))['acknowledged']
+    assert not runner.path(op).exists()
+    # A Reference job without the flag keeps its record for retried acknowledgements.
+    kept = dict(job(), chunk=dict(data=encoded(b'bo'), offset=0))
+    assert call(JOBS, kept)['status'] == 'awaiting_files'
+    path = JOBS + '/' + kept['operation_id']
+    receipt = call(path + '/cancel', {})
+    assert call(path + '/ack', dict(result_digest=receipt['result_digest']))['acknowledged']
+    assert call(path + '/ack', dict(result_digest=receipt['result_digest']))['acknowledged']
+    assert runner.path(kept['operation_id']).exists()

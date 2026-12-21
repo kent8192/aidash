@@ -82,7 +82,11 @@ pub async fn reclaim(repository: &dyn ReclamationRepository, id: Uuid) -> Result
 					}
 					let path = super::extraction::path(operation);
 					let observed = scope
-						.request("POST", &format!("{path}/cancel"), Some(json!({})))
+						.request(
+							"POST",
+							&format!("{path}/cancel"),
+							Some(super::extraction::cancel_body(&record.data)?),
+						)
 						.await?;
 					let undispatched_absent =
 						observed["status"] == "absent" && record.data["dispatch_pending"] == true;

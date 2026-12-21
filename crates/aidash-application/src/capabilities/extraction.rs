@@ -308,7 +308,17 @@ pub(super) async fn manifest(
 		},
 		output_bytes: positive(limits["output_bytes"].as_u64().ok_or(Error::Forbidden)?)?,
 		disk_bytes: positive(limits["disk_bytes"].as_u64().ok_or(Error::Forbidden)?)?,
+		release_on_ack: false,
 	})
+}
+/// The cancel body for a persisted Reference intent: its exact job and the
+/// Runner instance it was committed to. An absent operation then settles as
+/// a cancelled outcome the Runner keeps, never as an untyped 404.
+pub(super) fn cancel_body(data: &Value) -> Result<Value> {
+	Ok(json!(CancelDocumentJob {
+		instance: serde_json::from_value(data["instance"].clone())?,
+		job: serde_json::from_value(data["document_job"].clone())?,
+	}))
 }
 pub(super) fn verify(op: Uuid, reply: Value) -> Result<Value> {
 	let receipt: IsolatedReceipt = serde_json::from_value(reply.clone())?;
@@ -357,7 +367,10 @@ async fn run(
 	operation: DocumentOperation,
 	seconds: u64,
 ) -> Result<Value> {
-	let job = manifest(port, original, id, operation, seconds).await?;
+	let mut job = manifest(port, original, id, operation, seconds).await?;
+	// Nothing reads a one-shot job after its acknowledgement, so the Runner
+	// removes its record and files then, as the legacy one-shot request did.
+	job.release_on_ack = true;
 	let result = drive(port, job).await;
 	if result.is_err() {
 		abandon(port, id).await

@@ -407,7 +407,9 @@ pub(crate) async fn execute(
 		seconds: profile.operation_seconds,
 		export: &export,
 	};
-	let mut observed = runner::submit(&transport, &cell).await?;
+	// Digest the export once; every chunk and poll below reuses the manifest.
+	let prepared = cell.prepare();
+	let mut observed = runner::submit(&transport, &prepared).await?;
 	let deadline = tokio::time::Instant::now()
 		+ std::time::Duration::from_secs(profile.maximum_seconds.saturating_add(90));
 	while matches!(
@@ -423,7 +425,7 @@ pub(crate) async fn execute(
 			return Ok(output);
 		}
 		tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-		observed = runner::query(&transport, &cell, None).await?;
+		observed = runner::query(&transport, &prepared, None).await?;
 	}
 	let output = match runner::output(&observed, text_limit) {
 		Ok(output) => output,
