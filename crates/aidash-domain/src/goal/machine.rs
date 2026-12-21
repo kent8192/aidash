@@ -2,7 +2,9 @@
 
 use super::{
 	Verdict,
-	budget::{HumanRequestId, NotYetBudget, NotYetExhaustion, NotYetLimits, NotYetOutcome},
+	budget::{
+		BudgetMode, HumanRequestId, NotYetBudget, NotYetExhaustion, NotYetLimits, NotYetOutcome,
+	},
 	evidence::{
 		EvidenceObservation, EvidencePrerequisiteRef, JudgmentValidityFingerprint,
 		ProgressEvidenceFingerprint, UnverifiableCause,
@@ -145,6 +147,7 @@ pub enum JudgmentState {
 		preserved_verdict: Option<RecordedVerdict>,
 	},
 	AwaitingHuman {
+		request_id: Option<HumanRequestId>,
 		key: LogicalJudgmentKey,
 		reason: NotYetExhaustion,
 	},
@@ -154,13 +157,65 @@ pub enum JudgmentState {
 		new_validity: Option<JudgmentValidityFingerprint>,
 		retain_cost: bool,
 	},
+	Cancelled {
+		key: LogicalJudgmentKey,
+	},
 	Settled {
+		receipt_attempt: Option<u8>,
 		key: LogicalJudgmentKey,
 		outcome: TerminalJudgment,
 	},
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiptId {
+	pub key: LogicalJudgmentKey,
+	pub attempt_index: u8,
+}
+
+/// A durable adoption reported by the owning aggregate after commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommittedAdoption {
+	Run(ReceiptId),
+	FoldedItem(ReceiptId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptedCompletion(ReceiptId);
+
+impl AdoptedCompletion {
+	pub fn receipt(&self) -> &ReceiptId {
+		&self.0
+	}
+}
+
 impl JudgmentState {
+	pub fn completion(&self, adoption: &CommittedAdoption) -> Option<AdoptedCompletion> {
+		let Self::Settled {
+			key,
+			outcome: TerminalJudgment::Met { requires_fold },
+			receipt_attempt: Some(attempt),
+		} = self
+		else {
+			return None;
+		};
+		let receipt = match (&key.subject, adoption) {
+			(JudgmentSubject::StandaloneRun { .. }, CommittedAdoption::Run(id))
+				if !requires_fold =>
+			{
+				id
+			}
+			(JudgmentSubject::WorkQueueItem { .. }, CommittedAdoption::FoldedItem(id))
+				if *requires_fold =>
+			{
+				id
+			}
+			_ => return None,
+		};
+		(receipt.key == *key && receipt.attempt_index == *attempt)
+			.then(|| AdoptedCompletion(receipt.clone()))
+	}
+
 	pub const fn key(&self) -> &LogicalJudgmentKey {
 		match self {
 			Self::PendingEvidence { key }
@@ -171,6 +226,7 @@ impl JudgmentState {
 			| Self::Hold { key, .. }
 			| Self::AwaitingHuman { key, .. }
 			| Self::Invalidated { key, .. }
+			| Self::Cancelled { key }
 			| Self::Settled { key, .. } => key,
 		}
 	}
@@ -186,8 +242,9 @@ pub enum JudgmentEvent {
 	Cancelled {
 		new_validity: Option<JudgmentValidityFingerprint>,
 	},
-	ApplyVerdict {
-		progress: ProgressEvidenceFingerprint,
+	HumanRequestOpened {
+		key: LogicalJudgmentKey,
+		request_id: HumanRequestId,
 	},
 	HumanAnswered {
 		request_id: HumanRequestId,
@@ -217,7 +274,7 @@ pub enum JudgmentDecision {
 		next_attempt_index: u8,
 		kind: ProviderFailureKind,
 	},
-	ApplyRecordedVerdict {
+	RecheckEvidence {
 		verdict: RecordedVerdict,
 	},
 	EnterHold {
@@ -234,6 +291,7 @@ pub enum JudgmentDecision {
 		key: LogicalJudgmentKey,
 	},
 	Settle {
+		receipt: Option<ReceiptId>,
 		outcome: TerminalJudgment,
 	},
 }
@@ -259,18 +317,45 @@ impl GoalJudgmentMachine {
 		budget: &mut NotYetBudget,
 		event: JudgmentEvent,
 	) -> JudgmentTransition {
+		if let JudgmentEvent::SettlementObserved(SettlementObservation::VerdictRecorded(receipt)) =
+			&event && (receipt.key.subject != state.key().subject
+			|| receipt.key.response_epoch != state.key().response_epoch
+			|| receipt.key.goal_revision != state.key().goal_revision)
+		{
+			return noop(state);
+		}
+		if matches!(state, JudgmentState::Cancelled { .. }) {
+			return noop(state);
+		}
+		let coherent = matches!(
+			(&state.key().subject, policy.mode, budget.mode()),
+			(
+				JudgmentSubject::StandaloneRun { .. },
+				JudgmentMode::Standalone,
+				BudgetMode::Standalone
+			) | (
+				JudgmentSubject::WorkQueueItem { .. },
+				JudgmentMode::WorkQueueItem,
+				BudgetMode::WorkQueueItem
+			)
+		);
+		if !coherent || policy.budget_limits != budget.limits() {
+			return noop(state);
+		}
 		match event {
 			JudgmentEvent::Reevaluate { new_key } => {
 				return handle_reevaluate(state, budget, new_key);
 			}
 			JudgmentEvent::Cancelled { new_validity } => {
-				return if matches!(
-					state,
-					JudgmentState::Settled { .. } | JudgmentState::Invalidated { .. }
-				) {
+				return if matches!(state, JudgmentState::Settled { .. }) {
 					noop(state)
 				} else {
-					invalidate(state.key().clone(), new_validity)
+					JudgmentTransition {
+						state: JudgmentState::Cancelled {
+							key: state.key().clone(),
+						},
+						..invalidate(state.key().clone(), new_validity)
+					}
 				};
 			}
 			_ => {}
@@ -294,40 +379,56 @@ impl GoalJudgmentMachine {
 				verdict,
 				prerequisite,
 			} => handle_post_verdict_wait(policy, key, verdict, prerequisite, budget, event),
-			JudgmentState::Hold { key, owner, .. } => match event {
-				JudgmentEvent::HumanAnswered { request_id }
-					if matches!(
-						owner,
-						RecoveryOwner::HumanRequest {
-							request_id: expected
-						} if *expected == request_id
-					) =>
-				{
-					if budget.resume_after_human_answer(request_id) {
-						JudgmentTransition {
-							state: JudgmentState::PendingEvidence { key: key.clone() },
-							decision: JudgmentDecision::NoOp,
-						}
-					} else {
-						noop(state)
+			JudgmentState::Hold {
+				key,
+				cause: HoldCause::SettlementAmbiguous,
+				..
+			} => match event {
+				JudgmentEvent::SettlementObserved(SettlementObservation::VerdictRecorded(_)) => {
+					handle_awaiting_settlement(policy, key, budget, event)
+				}
+				_ => noop(state),
+			},
+			JudgmentState::AwaitingHuman {
+				key,
+				reason,
+				request_id: expected,
+			} if key.goal_revision == budget.goal_revision() => match event {
+				JudgmentEvent::HumanRequestOpened {
+					key: for_key,
+					request_id,
+				} if expected.is_none() && for_key == *key && !budget.answered(request_id) => {
+					JudgmentTransition {
+						state: JudgmentState::AwaitingHuman {
+							key: key.clone(),
+							reason: *reason,
+							request_id: Some(request_id),
+						},
+						decision: JudgmentDecision::NoOp,
+					}
+				}
+				JudgmentEvent::HumanAnswered { request_id } if *expected == Some(request_id) => {
+					let Some(response_epoch) = key.response_epoch.checked_add(1) else {
+						return noop(state);
+					};
+					if !budget.resume_after_human_answer(request_id) {
+						return noop(state);
+					}
+					JudgmentTransition {
+						state: Self::start(LogicalJudgmentKey {
+							response_epoch,
+							..key.clone()
+						}),
+						decision: JudgmentDecision::NoOp,
 					}
 				}
 				_ => noop(state),
 			},
-			JudgmentState::AwaitingHuman { key, .. } => match event {
-				JudgmentEvent::HumanAnswered { request_id } => {
-					if budget.resume_after_human_answer(request_id) {
-						JudgmentTransition {
-							state: JudgmentState::PendingEvidence { key: key.clone() },
-							decision: JudgmentDecision::NoOp,
-						}
-					} else {
-						noop(state)
-					}
-				}
-				_ => noop(state),
-			},
-			JudgmentState::Invalidated { .. } | JudgmentState::Settled { .. } => noop(state),
+			JudgmentState::Hold { .. }
+			| JudgmentState::AwaitingHuman { .. }
+			| JudgmentState::Cancelled { .. }
+			| JudgmentState::Invalidated { .. }
+			| JudgmentState::Settled { .. } => noop(state),
 		}
 	}
 }
@@ -337,12 +438,57 @@ fn handle_reevaluate(
 	budget: &mut NotYetBudget,
 	new_key: LogicalJudgmentKey,
 ) -> JudgmentTransition {
-	let same_key = new_key.canonical_digest() == state.key().canonical_digest();
-	if same_key && !matches!(state, JudgmentState::Invalidated { .. }) {
+	let current = state.key();
+	if new_key.goal_revision < current.goal_revision
+		|| new_key.goal_revision < budget.goal_revision()
+	{
 		return noop(state);
 	}
-	if new_key.goal_revision < budget.goal_revision() {
+	let same_owner = match (&current.subject, &new_key.subject) {
+		(
+			JudgmentSubject::StandaloneRun { run_id: a },
+			JudgmentSubject::StandaloneRun { run_id: b },
+		) => a == b,
+		(
+			JudgmentSubject::WorkQueueItem {
+				item_task_id: a,
+				item_attempt: aa,
+				judge_generation: ga,
+			},
+			JudgmentSubject::WorkQueueItem {
+				item_task_id: b,
+				item_attempt: ab,
+				judge_generation: gb,
+			},
+		) => a == b && (ab, gb) >= (aa, ga),
+		_ => false,
+	};
+	if !same_owner
+		|| (new_key.goal_revision == current.goal_revision
+			&& (new_key.response_epoch < current.response_epoch
+				|| matches!(state, JudgmentState::AwaitingHuman { .. })))
+	{
 		return noop(state);
+	}
+	if new_key == *current {
+		return match state {
+			JudgmentState::Hold {
+				preserved_verdict: Some(verdict),
+				..
+			} => recheck(current, verdict.clone()),
+			JudgmentState::Hold {
+				cause: HoldCause::SettlementAmbiguous,
+				..
+			} => JudgmentTransition {
+				state: state.clone(),
+				decision: JudgmentDecision::CheckSettlement,
+			},
+			JudgmentState::Hold { .. } => JudgmentTransition {
+				state: GoalJudgmentMachine::start(new_key),
+				decision: JudgmentDecision::NoOp,
+			},
+			_ => noop(state),
+		};
 	}
 	if new_key.goal_revision > budget.goal_revision() {
 		let _ = budget.advance_goal_revision(new_key.goal_revision);
@@ -395,8 +541,8 @@ fn handle_evidence_wait(
 		}
 		// Preserve a receipt that settles while waiting for an upstream prerequisite.
 		JudgmentEvent::SettlementObserved(SettlementObservation::VerdictRecorded(verdict)) => {
-			if verdict.validity != key.validity {
-				invalidate(key.clone(), Some(verdict.validity))
+			if verdict.key != *key {
+				invalidate(key.clone(), Some(verdict.key.validity))
 			} else {
 				JudgmentTransition {
 					state: JudgmentState::PostVerdictEvidenceWait {
@@ -431,18 +577,12 @@ fn apply_evidence_before_verdict(
 			},
 		},
 		EvidenceObservation::ConfirmedOutputGap { reason, targets } => {
-			let progress = ProgressEvidenceFingerprint::for_confirmed_output_gap(&reason, &targets);
+			let progress = ProgressEvidenceFingerprint::for_confirmed_output_gap(&targets);
 			apply_not_yet(policy, current, budget, key, progress, reason, targets)
 		}
 		EvidenceObservation::ConfirmedIrrecoverableInput { reason } => {
 			let outcome = TerminalJudgment::Impossible { reason };
-			JudgmentTransition {
-				state: JudgmentState::Settled {
-					key: key.clone(),
-					outcome: outcome.clone(),
-				},
-				decision: JudgmentDecision::Settle { outcome },
-			}
+			settle(key, outcome, None)
 		}
 		EvidenceObservation::Unverifiable(cause) => enter_hold(key.clone(), cause.into(), None),
 		EvidenceObservation::VersionChanged { new_validity } => {
@@ -473,9 +613,9 @@ fn handle_awaiting_settlement(
 	match event {
 		JudgmentEvent::SettlementObserved(obs) => {
 			if let SettlementObservation::VerdictRecorded(verdict) = &obs
-				&& verdict.validity != key.validity
+				&& verdict.key != *key
 			{
-				return invalidate(key.clone(), Some(verdict.validity.clone()));
+				return invalidate(key.clone(), Some(verdict.key.validity.clone()));
 			}
 			match reconcile_settlement(&obs, policy.max_parse_attempts) {
 				SettlementDirective::AuthorizeDispatch { next_attempt_index } => {
@@ -512,21 +652,9 @@ fn handle_awaiting_settlement(
 				}
 				SettlementDirective::FailJudgment { reason, .. } => {
 					let outcome = TerminalJudgment::Failed { reason };
-					JudgmentTransition {
-						state: JudgmentState::Settled {
-							key: key.clone(),
-							outcome: outcome.clone(),
-						},
-						decision: JudgmentDecision::Settle { outcome },
-					}
+					settle(key, outcome, None)
 				}
-				SettlementDirective::ApplyRecorded(verdict) => JudgmentTransition {
-					state: JudgmentState::VerdictReady {
-						key: key.clone(),
-						verdict: verdict.clone(),
-					},
-					decision: JudgmentDecision::ApplyRecordedVerdict { verdict },
-				},
+				SettlementDirective::RecheckRecorded(verdict) => recheck(key, verdict),
 			}
 		}
 		JudgmentEvent::EvidenceObserved(EvidenceObservation::VersionChanged { new_validity }) => {
@@ -585,16 +713,10 @@ fn handle_verdict_ready(
 		JudgmentEvent::EvidenceObserved(EvidenceObservation::Unverifiable(cause)) => {
 			enter_hold(key.clone(), cause.into(), Some(verdict.clone()))
 		}
-		JudgmentEvent::SettlementObserved(SettlementObservation::VerdictRecorded(dup)) => {
-			if dup.validity != key.validity {
-				invalidate(key.clone(), Some(dup.validity))
-			} else {
-				noop(&current)
-			}
-		}
-		JudgmentEvent::ApplyVerdict { progress } => {
-			apply_recorded_verdict(policy, &current, key, verdict, budget, progress)
-		}
+		JudgmentEvent::EvidenceObserved(
+			obs @ (EvidenceObservation::ConfirmedOutputGap { .. }
+			| EvidenceObservation::ConfirmedIrrecoverableInput { .. }),
+		) => apply_evidence_before_verdict(policy, &current, key, budget, obs),
 		JudgmentEvent::EvidenceObserved(EvidenceObservation::Ready { validity, progress }) => {
 			if validity != key.validity {
 				invalidate(key.clone(), Some(validity))
@@ -617,55 +739,47 @@ fn handle_post_verdict_wait(
 	if key.goal_revision != budget.goal_revision() {
 		return invalidate(key.clone(), None);
 	}
-	let current = JudgmentState::PostVerdictEvidenceWait {
-		key: key.clone(),
-		verdict: verdict.clone(),
-		prerequisite: prerequisite.clone(),
-	};
 	match event {
-		JudgmentEvent::PrerequisiteSettled => JudgmentTransition {
-			state: JudgmentState::VerdictReady {
-				key: key.clone(),
-				verdict: verdict.clone(),
-			},
-			decision: JudgmentDecision::ApplyRecordedVerdict {
-				verdict: verdict.clone(),
-			},
+		JudgmentEvent::PrerequisiteSettled => recheck(key, verdict.clone()),
+		JudgmentEvent::EvidenceObserved(_) => {
+			handle_verdict_ready(policy, key, verdict, budget, event)
+		}
+		_ => noop(&JudgmentState::PostVerdictEvidenceWait {
+			key: key.clone(),
+			verdict: verdict.clone(),
+			prerequisite: prerequisite.clone(),
+		}),
+	}
+}
+
+fn recheck(key: &LogicalJudgmentKey, verdict: RecordedVerdict) -> JudgmentTransition {
+	JudgmentTransition {
+		state: JudgmentState::VerdictReady {
+			key: key.clone(),
+			verdict: verdict.clone(),
 		},
-		JudgmentEvent::EvidenceObserved(EvidenceObservation::PrerequisiteInProgress(next)) => {
-			JudgmentTransition {
-				state: JudgmentState::PostVerdictEvidenceWait {
-					key: key.clone(),
-					verdict: verdict.clone(),
-					prerequisite: next.clone(),
-				},
-				decision: JudgmentDecision::WaitForPrerequisite {
-					prerequisite: next,
-					post_verdict: true,
-				},
-			}
-		}
-		JudgmentEvent::EvidenceObserved(EvidenceObservation::Ready { validity, progress }) => {
-			if validity != key.validity {
-				invalidate(key.clone(), Some(validity))
-			} else {
-				apply_recorded_verdict(policy, &current, key, verdict, budget, progress)
-			}
-		}
-		JudgmentEvent::EvidenceObserved(EvidenceObservation::VersionChanged { new_validity }) => {
-			invalidate(key.clone(), Some(new_validity))
-		}
-		JudgmentEvent::EvidenceObserved(EvidenceObservation::Unverifiable(cause)) => {
-			enter_hold(key.clone(), cause.into(), Some(verdict.clone()))
-		}
-		JudgmentEvent::SettlementObserved(SettlementObservation::VerdictRecorded(dup)) => {
-			if dup.validity != key.validity {
-				invalidate(key.clone(), Some(dup.validity))
-			} else {
-				noop(&current)
-			}
-		}
-		_ => noop(&current),
+		decision: JudgmentDecision::RecheckEvidence { verdict },
+	}
+}
+
+fn settle(
+	key: &LogicalJudgmentKey,
+	outcome: TerminalJudgment,
+	receipt_attempt: Option<u8>,
+) -> JudgmentTransition {
+	JudgmentTransition {
+		state: JudgmentState::Settled {
+			key: key.clone(),
+			outcome: outcome.clone(),
+			receipt_attempt,
+		},
+		decision: JudgmentDecision::Settle {
+			outcome,
+			receipt: receipt_attempt.map(|attempt_index| ReceiptId {
+				key: key.clone(),
+				attempt_index,
+			}),
+		},
 	}
 }
 
@@ -677,33 +791,21 @@ fn apply_recorded_verdict(
 	budget: &mut NotYetBudget,
 	progress: ProgressEvidenceFingerprint,
 ) -> JudgmentTransition {
-	if verdict.validity != key.validity {
-		return invalidate(key.clone(), Some(verdict.validity.clone()));
+	if verdict.key != *key {
+		return invalidate(key.clone(), Some(verdict.key.validity.clone()));
 	}
 	match verdict.judgment.verdict {
 		Verdict::Met => {
 			let outcome = TerminalJudgment::Met {
-				requires_fold: policy.mode == JudgmentMode::WorkQueueItem,
+				requires_fold: matches!(key.subject, JudgmentSubject::WorkQueueItem { .. }),
 			};
-			JudgmentTransition {
-				state: JudgmentState::Settled {
-					key: key.clone(),
-					outcome: outcome.clone(),
-				},
-				decision: JudgmentDecision::Settle { outcome },
-			}
+			settle(key, outcome, Some(verdict.attempt_index))
 		}
 		Verdict::Impossible => {
 			let outcome = TerminalJudgment::Impossible {
 				reason: verdict.judgment.reason.clone(),
 			};
-			JudgmentTransition {
-				state: JudgmentState::Settled {
-					key: key.clone(),
-					outcome: outcome.clone(),
-				},
-				decision: JudgmentDecision::Settle { outcome },
-			}
+			settle(key, outcome, Some(verdict.attempt_index))
 		}
 		Verdict::NotYet => apply_not_yet(
 			policy,
@@ -729,18 +831,13 @@ fn apply_not_yet(
 	match budget.record_not_yet(key, progress) {
 		Ok(NotYetOutcome::Continue { .. }) => {
 			let outcome = TerminalJudgment::Reopen { reason, targets };
-			JudgmentTransition {
-				state: JudgmentState::Settled {
-					key: key.clone(),
-					outcome: outcome.clone(),
-				},
-				decision: JudgmentDecision::Settle { outcome },
-			}
+			settle(key, outcome, None)
 		}
 		Ok(NotYetOutcome::DuplicateIgnored) => noop(current),
 		Ok(NotYetOutcome::Exhausted { reason: exhausted }) => match policy.mode {
 			JudgmentMode::Standalone => JudgmentTransition {
 				state: JudgmentState::AwaitingHuman {
+					request_id: None,
 					key: key.clone(),
 					reason: exhausted,
 				},
@@ -755,13 +852,7 @@ fn apply_not_yet(
 						"Work queue item exhausted not_yet budget ({exhausted:?}): {reason}"
 					),
 				};
-				JudgmentTransition {
-					state: JudgmentState::Settled {
-						key: key.clone(),
-						outcome: outcome.clone(),
-					},
-					decision: JudgmentDecision::Settle { outcome },
-				}
+				settle(key, outcome, None)
 			}
 		},
 		Err(_) => invalidate(key.clone(), None),

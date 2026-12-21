@@ -186,6 +186,10 @@ impl NotYetBudget {
 	/// Reset `stalled` on the same `goal_revision` and grant at most one extra
 	/// cycle per distinct `human_request_id` after `total` has been reached.
 	/// Returns `false` if the answer was already consumed.
+	pub(super) fn answered(&self, id: HumanRequestId) -> bool {
+		self.consumed_human_answers.contains(&id)
+	}
+
 	pub fn resume_after_human_answer(&mut self, human_request_id: HumanRequestId) -> bool {
 		if !self.consumed_human_answers.insert(human_request_id) {
 			return false;

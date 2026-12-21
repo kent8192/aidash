@@ -188,17 +188,19 @@ impl ScopedItemInput {
 	}
 }
 
-impl From<String> for ScopedItemInput {
-	fn from(value: String) -> Self {
-		Self::Text { value }
+// The pinned queue contract returns either legacy requirements or a fallible
+// projection that binds typed media before it reaches the judge.
+trait ProjectEvidence {
+	fn project(self) -> Result<Vec<EvidenceRequirement>>;
+}
+impl ProjectEvidence for Vec<EvidenceRequirement> {
+	fn project(self) -> Result<Vec<EvidenceRequirement>> {
+		Ok(self)
 	}
 }
-
-impl From<&str> for ScopedItemInput {
-	fn from(value: &str) -> Self {
-		Self::Text {
-			value: value.to_owned(),
-		}
+impl ProjectEvidence for std::result::Result<Vec<EvidenceRequirement>, String> {
+	fn project(self) -> Result<Vec<EvidenceRequirement>> {
+		self.map_err(Error::Invalid)
 	}
 }
 
@@ -239,9 +241,17 @@ impl GoalScope {
 		let assigned_inputs = spec
 			.inputs
 			.iter()
-			.cloned()
-			.map(ScopedItemInput::from)
-			.collect();
+			.map(|input| {
+				match serde_json::to_value(input).map_err(|e| Error::Invalid(e.to_string()))? {
+					Value::String(value) => Ok(ScopedItemInput::Text { value }),
+					value @ Value::Object(_) => Ok(ScopedItemInput::Structured {
+						label: "media".into(),
+						value,
+					}),
+					_ => Err(Error::Invalid("Unsupported queue input".into())),
+				}
+			})
+			.collect::<Result<_>>()?;
 		Self::for_work_queue_item_with_inputs(load_balancing, spec, assigned_inputs, revision)
 	}
 
@@ -274,7 +284,7 @@ impl GoalScope {
 			item_instruction: spec.instruction.clone(),
 			assigned_inputs,
 			criteria,
-			evidence_requirements: load_balancing.effective_evidence(spec),
+			evidence_requirements: load_balancing.effective_evidence(spec).project()?,
 			revision,
 		})
 	}
@@ -361,7 +371,7 @@ mod tests {
 		QueueItemSpec {
 			item_id: item_id.into(),
 			instruction: format!("Process {item_id}"),
-			inputs: vec![format!("input/{item_id}.pdf")],
+			inputs: serde_json::from_value(json!([format!("input/{item_id}.pdf")])).unwrap(),
 			completion_criteria: own_criteria.map(str::to_owned),
 			evidence_requirements: vec![],
 		}
@@ -427,7 +437,7 @@ mod tests {
 			participant: None,
 		};
 		let page_image = EvidenceRequirement::PageImage {
-			source: "$input".into(),
+			source: serde_json::from_value(json!("$input")).unwrap(),
 			page: 1,
 			participant: "worker".into(),
 		};
@@ -442,12 +452,22 @@ mod tests {
 			},
 		];
 
+		let drive = json!({"kind":"drive","node":"calm-river-abcd1234","path":"input/ch-03.pdf"});
+		let mut expected = json!("input/ch-03.pdf");
+		if let Ok(inputs) = serde_json::from_value(json!([drive])) {
+			assert!(GoalScope::for_work_queue_item(&lb, &spec, GoalRevision(1)).is_err());
+			spec.inputs = serde_json::from_value(json!([drive, drive])).unwrap();
+			assert!(GoalScope::for_work_queue_item(&lb, &spec, GoalRevision(1)).is_err());
+			spec.inputs = inputs;
+			expected = drive;
+		}
 		let scope = GoalScope::for_work_queue_item(&lb, &spec, GoalRevision(1)).unwrap();
 		let payload = scope.judge_payload();
 		let reqs = payload["evidence_requirements"].as_array().unwrap();
 		assert_eq!(reqs.len(), 3);
 		assert_eq!(reqs[0]["kind"], "file");
-		assert_eq!(reqs[1]["source"], "input/ch-03.pdf");
+		assert_eq!(reqs[1]["source"], expected);
+		assert_eq!(payload["assigned_inputs"][0]["value"], expected);
 		assert_eq!(reqs[2]["kind"], "read_back");
 	}
 }
