@@ -1908,7 +1908,7 @@ TRANSIENT_CALLERS = {
     "server/src/apps/identity/services/execution/conductor/settlement.rs": 1,
     "server/src/apps/identity/services/execution/conductor/work_queues.rs": 1,
     "server/src/apps/identity/services/execution/conductor/work_queues/judge.rs": 2,
-    "server/src/apps/identity/services/execution/conductor/work_queues/outbox.rs": 3,
+    "server/src/apps/identity/services/execution/conductor/work_queues/outbox.rs": 4,
     "server/src/apps/identity/services/execution/conductor/work_queues/receiver_contention.rs": 2,
     "server/src/apps/knowledge/repositories/engine_jobs.rs": 1,
     "server/src/apps/knowledge/repositories/engine_jobs/managed.rs": 2,

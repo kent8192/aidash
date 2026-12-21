@@ -31,7 +31,7 @@ impl WorkQueueState {
 		if self.stopped {
 			return Err(QueueClosed);
 		}
-		if self.circuit_breaker.tripped {
+		if self.circuit_breaker.hold.is_some() {
 			return Err(CircuitBreakerOpen);
 		}
 		if let Some(hold) = &self.sign_in_hold {

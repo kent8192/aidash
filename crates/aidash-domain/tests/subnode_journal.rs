@@ -175,6 +175,7 @@ fn take(s: &State) -> Change {
 		queue: "q".into(),
 		tasks,
 		budget_refused: false,
+		thread: None,
 	}
 }
 fn settle(i: usize, task: Uuid, outcome: Outcome) -> Change {
@@ -251,6 +252,72 @@ fn single_dispatch_replays_across_the_batch_boundary_and_rechecks_the_window() {
 	events.push(accept(&mut state, dispatch(3)));
 	let serialized = serde_json::to_vec(&events).unwrap();
 	let rows: Vec<Event> = serde_json::from_slice(&serialized).unwrap();
+	assert_eq!(value(&fold(&rows).unwrap()), value(&state));
+}
+
+#[test]
+fn a_breaker_hold_is_resumed_through_the_journal_and_replays() {
+	let (mut state, mut events) = setup(6);
+	let thread = Uuid::from_u128(77);
+	while state.queues["q"].state.breaker_hold().is_none() {
+		let mut batch = take(&state);
+		let Change::Taken {
+			tasks, thread: t, ..
+		} = &mut batch
+		else {
+			unreachable!()
+		};
+		*t = Some(thread);
+		let tasks = tasks.clone();
+		events.push(accept(&mut state, batch));
+		for (item, task) in tasks {
+			let failed = Outcome::Failed("no output".into());
+			events.push(accept(
+				&mut state,
+				settle(item.parse().unwrap(), task, failed),
+			));
+		}
+	}
+	let queue = &state.queues["q"].state;
+	assert_eq!(
+		queue.items["0"].output_dir,
+		aidash_domain::scratch::fold::FoldScope::item_output_folder(thread, "q", "0")
+	);
+	assert_eq!(queue.runnable_count(), 0);
+	let held = queue.breaker_hold().unwrap().failed_items;
+	let resume = |by| Change::BreakerResumed {
+		queue: "q".into(),
+		by,
+	};
+	let anonymous = LiftBy::Person {
+		subject: String::new(),
+	};
+	let (refused, reason) = step(&mut state, resume(anonymous));
+	assert_eq!(reason, Some(Refusal::PersonRequired));
+	events.push(refused);
+	events.push(accept(&mut state, resume(LiftBy::Agent)));
+	let queue = &state.queues["q"].state;
+	for id in &held {
+		assert_eq!(queue.items[id].status, Status::Pending, "{id}");
+		assert!(queue.items[id].retry_of.is_some(), "{id}");
+	}
+	assert_eq!(queue.circuit_breaker.conductor_resumes_left(), 1);
+	let (refused, reason) = step(&mut state, resume(LiftBy::Agent));
+	assert!(matches!(reason, Some(Refusal::Invalid(_))));
+	events.push(refused);
+	// A person's close is journaled too, so a re-read keeps the queue closed.
+	events.push(accept(
+		&mut state,
+		Change::QueueClosed {
+			queue: "q".into(),
+			reason: "Closed by a person.".into(),
+		},
+	));
+	let queue = &state.queues["q"].state;
+	assert!(queue.stopped);
+	assert!(queue.items.values().all(|item| item.status.is_terminal()));
+	assert!(queue.breaker_hold().is_none());
+	let rows: Vec<Event> = serde_json::from_slice(&serde_json::to_vec(&events).unwrap()).unwrap();
 	assert_eq!(value(&fold(&rows).unwrap()), value(&state));
 }
 
@@ -424,6 +491,7 @@ fn a_capacity_return_replays_without_spending_an_attempt_or_reusing_the_task() {
 			queue: "q".into(),
 			tasks: BTreeMap::from([("0".into(), task(0, 2))]),
 			budget_refused: false,
+			thread: None,
 		},
 	);
 	accept(&mut replayed, settle(0, task(0, 2), done()));

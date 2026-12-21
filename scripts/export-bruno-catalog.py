@@ -33,6 +33,8 @@ ADDITIONS = {
     ("POST", "/api/threads/{id}/topology/send-holds/{hold}/lift"): ("thread-send-hold-lift", "workspaces/management"),
     ("POST", "/api/marketplace/packages/{key}/recall"): ("marketplace-playbook-recall", "marketplace/management"),
     ("PUT", "/api/threads/{id}/queues/{queue}/limit"): ("thread-queue-limit", "workspaces/management"),
+    ("POST", "/api/threads/{id}/queues/{queue}/resume"): ("thread-queue-resume", "workspaces/management"),
+    ("POST", "/api/threads/{id}/queues/{queue}/close"): ("thread-queue-close", "workspaces/management"),
     ("GET", "/api/threads/{id}/topology/history"): ("thread-topology-history", "workspaces/management"),
     ("POST", "/api/threads/{id}/topology/requests"): ("thread-topology-request", "workspaces/management"),
     ("POST", "/api/threads/{id}/topology/drafts"): ("thread-topology-save", "workspaces/management"),

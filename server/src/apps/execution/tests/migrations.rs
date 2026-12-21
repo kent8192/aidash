@@ -1129,7 +1129,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0129_internal_preinstalled_tools"]);
+	assert_eq!(head("registry"), ["0129_queue_resume_tool"]);
 	assert_eq!(head("identity"), ["0185_cache_placement"]);
 	assert_eq!(head("execution"), ["0321_merge_context_journals"]);
 	assert_eq!(head("knowledge"), ["0082_merge_drive_and_tenant_dreaming"]);
@@ -12079,6 +12079,7 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 				"0128_merge_topology_and_external_agent_descriptor",
 			),
 			("registry", "0129_internal_preinstalled_tools"),
+			("registry", "0129_queue_resume_tool"),
 			("workspaces", "0097_playbooks"),
 			("workspaces", "0098_duty_playbook_halt"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
@@ -12323,6 +12324,7 @@ async fn playbook_tool_rollback_checks_registered_operations_as_a_scoped_role(
 		("event_emit", "0124_event_emit_tools"),
 		("queue_wave_read", "0126_queue_wave_read"),
 		("memory_amend", "0129_internal_preinstalled_tools"),
+		("queue_resume", "0129_queue_resume_tool"),
 	] {
 		let entry = entries
 			.iter()

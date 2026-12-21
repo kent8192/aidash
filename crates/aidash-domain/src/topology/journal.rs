@@ -316,12 +316,18 @@ pub enum Change {
 		item: String,
 		task: Uuid,
 		budget_refused: bool,
+		/// The Item Task's Thread, which assigns the Item Output Folder (#1846).
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		thread: Option<Uuid>,
 	},
 	/// The complete batch selected under the original admission rule.
 	Taken {
 		queue: String,
 		tasks: BTreeMap<String, Uuid>,
 		budget_refused: bool,
+		/// The Item Tasks' Thread, which assigns their Item Output Folders (#1846).
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		thread: Option<Uuid>,
 	},
 	Settled {
 		queue: String,
@@ -341,6 +347,17 @@ pub enum Change {
 	HoldReleased {
 		queue: String,
 		sign_in: bool,
+	},
+	/// The Conductor or a person resumed a Breaker Hold (#1849).
+	BreakerResumed {
+		queue: String,
+		by: LiftBy,
+	},
+	/// A person closed one Work Queue, typically one in a Breaker Hold. Its
+	/// held failures become final and its pending items are cancelled (#1849).
+	QueueClosed {
+		queue: String,
+		reason: String,
 	},
 	/// A stop with the current decision for each protected or unavailable
 	/// Run. Replay uses these facts, never a later view of Run control.
@@ -1289,6 +1306,15 @@ impl State {
 				dedup_effects(&mut effects);
 				return Ok((vec![], effects));
 			}
+			QueueClosed { queue, reason } => {
+				if !self.queues.contains_key(queue) {
+					return Err(Refusal::UnknownQueue);
+				}
+				let mut effects = Vec::new();
+				self.close_queue_with_effects(queue, reason, now, &mut effects);
+				dedup_effects(&mut effects);
+				return Ok((vec![], effects));
+			}
 			NodeStopRequested { task } | NodeStopConfirmed { task } => {
 				let seat = self.node_tasks.get(task).ok_or(Refusal::UnknownItem)?;
 				if matches!(change, NodeStopRequested { .. }) {
@@ -1738,6 +1764,8 @@ impl State {
 			// cancel_item_with_effects has settled every eligible item. Closing
 			// intake must not release a protected attempt's concurrency slot.
 			q.state.stopped = true;
+			q.state.circuit_breaker.hold = None;
+			q.state.circuit_breaker.unsettled.clear();
 		}
 	}
 

@@ -31,6 +31,7 @@ impl State {
 			| Evaluated { queue, .. }
 			| LimitChanged { queue, .. }
 			| HoldReleased { queue, .. }
+			| BreakerResumed { queue, .. }
 			| Readmitted { queue, .. }
 			| JudgeLease { queue, .. }
 			| JudgeFailed { queue, .. }
@@ -52,7 +53,7 @@ impl State {
 			.as_bytes(),
 		);
 		let q = self.queues.get_mut(name).ok_or(Refusal::UnknownQueue)?;
-		if q.state.stopped {
+		if q.state.stopped && !matches!(change, QueueDelivered { .. }) {
 			return Err(Refusal::Stopped);
 		}
 		match change {
@@ -259,6 +260,7 @@ impl State {
 				item,
 				task,
 				budget_refused,
+				thread,
 				..
 			} => {
 				if q.has_earlier_runnable_item(item) {
@@ -288,12 +290,16 @@ impl State {
 				if !self.used_tasks.insert(*task) {
 					return Err(Refusal::DuplicateTask);
 				}
-				q.state.bind_child_task(item, *task);
+				q.state.bind_child_task(item, *task, *thread);
 				// Keep prior bindings on their attempt for late Run acknowledgements.
 				// They cannot receive work or contribute evidence on the new Task.
 				if q.attempts.contains_key(item)
 					&& let Some(exec) = q.executions.get_mut(item)
 				{
+					if exec.phase.is_terminal() {
+						let rev = exec.revision;
+						exec.retry(rev);
+					}
 					exec.participants.clear();
 					exec.judge_until = None;
 					exec.judge_not_yet_attempts = 0;
@@ -305,6 +311,7 @@ impl State {
 			Taken {
 				tasks,
 				budget_refused,
+				thread,
 				..
 			} => {
 				let ids = q.state.next_dispatch_batch(DispatchAdmission {
@@ -321,7 +328,7 @@ impl State {
 					if !self.used_tasks.insert(*task) {
 						return Err(Refusal::DuplicateTask);
 					}
-					q.state.bind_child_task(item, *task);
+					q.state.bind_child_task(item, *task, *thread);
 					start_attempt(q, item, *task);
 				}
 				q.last_evaluated_at.get_or_insert(now);
@@ -730,6 +737,19 @@ impl State {
 				} else {
 					q.state.resume_after_outage();
 				}
+			}
+			BreakerResumed { by, .. } => {
+				let by = match by {
+					LiftBy::Person { subject } if !subject.is_empty() => BreakerResumer::Person,
+					LiftBy::Person { .. } => return Err(Refusal::PersonRequired),
+					LiftBy::Agent => BreakerResumer::Conductor,
+				};
+				q.state
+					.resume_breaker(by)
+					.map_err(|refusal| match refusal {
+						ResumeRefusal::PersonRequired => Refusal::PersonRequired,
+						ResumeRefusal::NotHeld => Refusal::Invalid(refusal.message().into()),
+					})?;
 			}
 			_ => return Err(Refusal::UnknownQueue),
 		}

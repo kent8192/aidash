@@ -1419,6 +1419,14 @@ _Avoid_: Participant, Run, wave
 The child Task responsible for one Work Queue Item and its combined result. Its Goal combines the item's written Completion Criteria (the queue's when omitted) with the Evidence Requirements of both the queue and the item.
 _Avoid_: Participant Task, entry Participant
 
+**Item Output Folder** (ADR 0244):
+The folder where a Work Queue Item writes its results, `/work/threads/<Item Task's Thread>/queues/<queue>/<item_id>/`. It Folds whole with the item, so the next reader finds the results in the Space Base.
+_Avoid_: output prefix, `/work/queues/`
+
+**Breaker Hold** (ADR 0244):
+The state of a Work Queue whose first items failed one after another. Pending items wait and failed items keep their Task Layers. A resume retries the held items first; the Conductor may resume a queue twice, and a person decides after that. A failure before the first success is not final until a success, the queue running dry or a close, because a hold may still retry it.
+_Avoid_: circuit broken, tripped queue, cancelled queue
+
 **Participant Task** (ADR 0209):
 The Task of one Participant in a team. Within a Work Queue Item, it belongs to the Item Task and continues across repeated requests to that Participant.
 _Avoid_: Run, Item Task

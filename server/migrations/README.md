@@ -1,5 +1,12 @@
 # Aidash native migration history
 
+For #1849, `registry/0129_queue_resume_tool` extends the PostgreSQL descriptor
+validator after `registry/0129_internal_preinstalled_tools`.
+The registered `queue_resume` operation uses the Conductor provider and the
+existing task plan read contract. Reinhardt has no typed operation for
+PostgreSQL function bodies. The reverse migration checks every Tenant and
+refuses to remove the validator while any registered tool uses the operation.
+
 `execution/0310_merge_placement_and_journals` joins the placement and cache
 history with Context Journals. `knowledge/0082_merge_drive_and_tenant_dreaming`
 joins Drive index staging with Tenant Dreaming. Both preserve the migration

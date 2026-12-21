@@ -415,6 +415,9 @@ fn task_activities(
 			if !team.runtime.queues.is_empty() {
 				let mut progress = QueueProgress {
 					done: 0,
+					completed: 0,
+					failed: 0,
+					cancelled: 0,
 					running: 0,
 					left: 0,
 				};
@@ -424,14 +427,19 @@ fn task_activities(
 					.values()
 					.flat_map(|queue| queue.state.items.values())
 				{
-					if item.status.is_terminal() {
-						progress.done += 1;
-					} else if matches!(item.status, QueueItemStatus::Running) {
-						progress.running += 1;
-					} else {
-						progress.left += 1;
+					match item.status {
+						QueueItemStatus::Completed => progress.completed += 1,
+						QueueItemStatus::Failed | QueueItemStatus::FoldConflict => {
+							progress.failed += 1;
+						}
+						QueueItemStatus::Cancelled => progress.cancelled += 1,
+						QueueItemStatus::Running => progress.running += 1,
+						QueueItemStatus::Pending
+						| QueueItemStatus::WaitingOutage
+						| QueueItemStatus::NeedsReconciliation => progress.left += 1,
 					}
 				}
+				progress.done = progress.completed + progress.failed + progress.cancelled;
 				queue = Some(progress);
 			}
 		}

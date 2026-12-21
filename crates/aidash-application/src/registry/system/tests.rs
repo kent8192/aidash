@@ -361,6 +361,8 @@ fn seeding_declares_exposure_builtins_beside_the_unchanged_legacy_set() {
 			+ aidash_domain::tool::configurator::TOOLS.len()
 			// The Workspace tools the Thread tools replace stay declared (#1008).
 			+ aidash_domain::tool::thread_tools::WORKSPACE_TOOLS.len()
+			// The Conductor's Breaker Hold resume (#1849).
+			+ 1
 			+ 4
 	);
 	let specifications = validation.node_specifications();
@@ -615,6 +617,15 @@ fn the_first_playbook_conductor_keeps_its_node_only_topology_schemas() {
 			(conductor::MIGRATION_VERSION, latest, true),
 			(conductor::SETTLEMENT_VERSION, latest, true),
 			(
+				conductor::MEDIA_EVIDENCE_VERSION,
+				if name == "task_plan_apply" {
+					"1.3.0"
+				} else {
+					"1.4.0"
+				},
+				true,
+			),
+			(
 				conductor::VERSION,
 				if name == "task_plan_apply" {
 					"1.3.0"
@@ -638,6 +649,7 @@ fn the_first_playbook_conductor_keeps_its_node_only_topology_schemas() {
 				&& matches!(
 					version,
 					conductor::VERSION
+						| conductor::MEDIA_EVIDENCE_VERSION
 						| conductor::SETTLEMENT_VERSION
 						| conductor::MIGRATION_VERSION
 				) {
@@ -698,6 +710,18 @@ fn playbook_versions_are_optional_only_in_the_new_registry_tools() {
 		),
 		(
 			conductor::MIGRATION_VERSION,
+			"1.1.0",
+			"1.3.0",
+			json!(["id"]),
+		),
+		(
+			conductor::SETTLEMENT_VERSION,
+			"1.1.0",
+			"1.3.0",
+			json!(["id"]),
+		),
+		(
+			conductor::MEDIA_EVIDENCE_VERSION,
 			"1.1.0",
 			"1.3.0",
 			json!(["id"]),
