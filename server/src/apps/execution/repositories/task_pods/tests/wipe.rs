@@ -119,14 +119,18 @@ async fn thread_wipe_cannot_publish_across_a_new_scratch_generation(
 	)
 	.await
 	.unwrap();
-	crate::database::native::query(
-		&Query::update()
-			.table("threads")
-			.value("scratch_wipe_requested", true)
-			.and_where(Expr::col("id").eq(Expr::value(rig.thread)))
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		crate::database::lock_order::LockResource::Threads,
+		vec![crate::database::lock_order::LockKey::Uuid(rig.thread)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("scratch_wipe_requested", true)
+				.and_where(Expr::col("id").eq(Expr::value(rig.thread)));
+		},
 	)
-	.execute(&mut *tx)
 	.await
 	.unwrap();
 	let ticket = crate::database::native::query_scalar::<String>(
@@ -214,14 +218,18 @@ async fn thread_wipe_cannot_publish_across_a_new_scratch_generation(
 		uploading.notified().await;
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 		assert!(try_lock_space(&mut *tx, "acme", rig.space).await.unwrap());
-		crate::database::native::query(
-			&Query::update()
-				.table("threads")
-				.value("scratch_wipe_requested", true)
-				.and_where(Expr::col("id").eq(Expr::value(rig.thread)))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(rig.thread)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("scratch_wipe_requested", true)
+					.and_where(Expr::col("id").eq(Expr::value(rig.thread)));
+			},
 		)
-		.execute(&mut *tx)
 		.await
 		.unwrap();
 		let ticket = crate::database::native::query_scalar::<String>(
@@ -278,14 +286,18 @@ async fn thread_wipe_receipt_survives_renewal_but_not_a_change_of_owner(
 	rig.step(layer, observed(&placed, started("claim-1"), now), now)
 		.await;
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	crate::database::native::query(
-		&Query::update()
-			.table("threads")
-			.value("scratch_wipe_requested", true)
-			.and_where(Expr::col("id").eq(Expr::value(rig.thread)))
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		crate::database::lock_order::LockResource::Threads,
+		vec![crate::database::lock_order::LockKey::Uuid(rig.thread)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("scratch_wipe_requested", true)
+				.and_where(Expr::col("id").eq(Expr::value(rig.thread)));
+		},
 	)
-	.execute(&mut *tx)
 	.await
 	.unwrap();
 	let ticket = crate::database::native::query_scalar::<String>(

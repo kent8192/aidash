@@ -17,8 +17,12 @@ use uuid::Uuid;
 /// its remaining Tasks in order, then their Runs and any explicit control
 /// targets, before issuing a single state transition or cancellation.
 async fn reserve_effects(tx: &mut dyn TransactionExecutor, effects: &[Effect]) -> Result<()> {
+	use crate::apps::execution::models::CardHead;
 	use crate::apps::execution::repositories::{store::finalization, subnodes};
-	use reinhardt::query::{Expr, ExprTrait as _};
+	use crate::database::{lock_order::SortedIds, native};
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
 
 	let mut tasks = BTreeSet::new();
 	let mut runs = BTreeSet::new();
@@ -33,6 +37,68 @@ async fn reserve_effects(tx: &mut dyn TransactionExecutor, effects: &[Effect]) -
 			Effect::CancelRun { run } => {
 				runs.insert(*run);
 			}
+		}
+	}
+	// Pre-lock CardHeads (1550) for cancelled root Conductor Runs and their
+	// planned Subnodes before Threads/Tasks/Runs/RunInboxHeads, matching
+	// stops::stop_thread_and_planned_subnodes (ADR 0222 / ADR 0231).
+	if !runs.is_empty() {
+		let mut card_threads = BTreeSet::new();
+		for run in &runs {
+			let root: Option<Uuid> = native::query_scalar(
+				&Query::select()
+					.column((Alias::new("tasks"), Alias::new("thread_id")))
+					.from(Alias::new("task_executions"))
+					.inner_join(
+						Alias::new("tasks"),
+						Expr::col((Alias::new("tasks"), Alias::new("id")))
+							.equals((Alias::new("task_executions"), Alias::new("task_id"))),
+					)
+					.and_where(
+						Expr::col((Alias::new("task_executions"), Alias::new("id")))
+							.eq(Expr::value(*run)),
+					)
+					.and_where(Expr::col((Alias::new("tasks"), Alias::new("parent_id"))).is_null())
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut *tx)
+			.await?;
+			if let Some(thread) = root {
+				card_threads.insert(thread);
+				for subnode in super::super::plan::subnode_threads(&mut *tx, thread).await? {
+					card_threads.insert(subnode);
+				}
+			}
+		}
+		let sorted_cards = SortedIds::new(card_threads);
+		for thread in sorted_cards.iter().copied() {
+			CardHead::lock_ordered(&mut *tx, thread).await?;
+		}
+		// Pre-lock Threads (1560) at NoKeyUpdate matching
+		// stops::stop_thread_and_planned_subnodes so finalization::task's
+		// KeyShare check never triggers a KeyShare -> NoKeyUpdate upgrade.
+		if !sorted_cards.is_empty() {
+			crate::database::lock_order::scalar_all::<Uuid>(
+				&mut *tx,
+				crate::database::lock_order::LockResource::Threads,
+				sorted_cards
+					.iter()
+					.copied()
+					.map(crate::database::lock_order::LockKey::Uuid)
+					.collect(),
+				crate::database::lock_order::LockMode::NoKeyUpdate,
+				Some(crate::database::lock_order::NonBlocking::Nowait),
+				Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("threads"))
+					.and_where(
+						Expr::col(Alias::new("id"))
+							.is_in(sorted_cards.iter().copied().map(Expr::value)),
+					)
+					.order_by(Alias::new("id"), Order::Asc)
+					.to_owned(),
+			)
+			.await?;
 		}
 	}
 	if !tasks.is_empty() {
@@ -102,29 +168,39 @@ pub(crate) async fn queue_and_apply_free(
 		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	};
 	const SAVEPOINT: &str = "card_effect";
-	for (position, effect) in effects.iter().enumerate() {
-		let id = Uuid::new_v4();
-		let source = Query::select()
-			.expr(Expr::value(id))
+	let Some(tenant) = native::query_scalar::<String>(
+		&Query::select()
 			.column(Alias::new("tenant"))
-			.expr(Expr::value(card))
-			.expr(Expr::value(i32::try_from(position).unwrap_or(i32::MAX)))
-			.expr(Expr::value(serde_json::to_value(effect)?))
 			.from(Alias::new("threads"))
 			.and_where(Expr::col("id").eq(Expr::value(card)))
-			.to_owned();
-		let inserted = native::query(
-			&Query::insert()
-				.into_table(Alias::new("card_effects"))
-				.columns(["id", "tenant", "card_id", "position", "effect"].map(Alias::new))
-				.from_subquery(source)
-				.to_string(PostgresQueryBuilder),
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?
+	else {
+		return Err(crate::Error::NotFound("Card".into()));
+	};
+	for (position, effect) in effects.iter().enumerate() {
+		let id = Uuid::new_v4();
+		let payload = serde_json::to_value(effect)?;
+		crate::database::lock_order::execute_fresh_row(
+			&mut *tx,
+			crate::database::lock_order::LockResource::CardEffects,
+			crate::database::lock_order::LockKey::Uuid(id),
+			None,
+			|insert| {
+				insert
+					.columns(["id", "tenant", "card_id", "position", "effect"].map(Alias::new))
+					.values_panic([
+						Expr::value(id),
+						Expr::value(tenant.clone()),
+						Expr::value(card),
+						Expr::value(i32::try_from(position).unwrap_or(i32::MAX)),
+						Expr::value(payload),
+					]);
+			},
 		)
-		.execute(&mut *tx)
 		.await?;
-		if inserted.rows_affected() != 1 {
-			return Err(crate::Error::NotFound("Card".into()));
-		}
 		tx.savepoint(SAVEPOINT).await?;
 		match apply_effects(tx, store, std::slice::from_ref(effect)).await {
 			Ok(()) => {
@@ -298,19 +374,32 @@ mod tests {
 		let run = crate::tenant_roots::local_run(&store, &scope, &run_task, &agent).await;
 
 		let mut tx = store.pool.begin(&scope).await.unwrap();
-		for tid in [item_cancel.id, item_fail.id, node_running.id] {
-			crate::database::native::query(
-				&Query::update()
-					.table(Alias::new("tasks"))
-					.value(Alias::new("status"), TaskStatus::Running.as_str())
-					.value(Alias::new("owner"), "alice")
-					.and_where(Expr::col("id").eq(Expr::value(tid)))
-					.to_string(PostgresQueryBuilder),
+		for tid in crate::database::lock_order::SortedIds::new([
+			item_cancel.id,
+			item_fail.id,
+			node_running.id,
+		])
+		.iter()
+		.copied()
+		{
+			crate::database::lock_order::execute_update_for_mode(
+				&mut *tx,
+				crate::database::lock_order::LockResource::Tasks,
+				vec![crate::database::lock_order::LockKey::Uuid(tid)],
+				crate::database::lock_order::LockMode::Update,
+				true,
+				|update| {
+					update
+						.value(Alias::new("status"), TaskStatus::Running.as_str())
+						.value(Alias::new("owner"), "alice")
+						.and_where(Expr::col("id").eq(Expr::value(tid)));
+				},
 			)
-			.execute(&mut *tx)
 			.await
 			.unwrap();
 		}
+		tx.commit().await.unwrap();
+		let mut tx = store.pool.begin(&scope).await.unwrap();
 
 		let effects = vec![
 			Effect::CancelItemTask {
@@ -368,6 +457,9 @@ mod tests {
 		let cancelled_run = RunInput::locked_run(&mut *tx, run.id).await.unwrap();
 		assert_eq!(cancelled_run.control, RunControl::Cancelled);
 
+		tx.commit().await.unwrap();
+		// Staged events flush at commit (ADR 0231).
+		let mut check = store.pool.begin(&scope).await.unwrap();
 		let updated_events: i64 = crate::database::native::query_scalar(
 			&Query::select()
 				.expr(Expr::cust("COUNT(*)"))
@@ -376,12 +468,11 @@ mod tests {
 				.and_where(Expr::col("kind").eq("task.updated"))
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_one(&mut *tx)
+		.scalar_one(&mut *check)
 		.await
 		.unwrap();
+		check.commit().await.unwrap();
 		assert_eq!(updated_events, 4);
-
-		tx.commit().await.unwrap();
 	}
 
 	/// A team-wide stop's effects: a busy member's effect stays queued while

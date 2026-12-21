@@ -11,12 +11,10 @@
 //! which refuses input once the Run is closing. The row holds no state: the
 //! input sequence and whether the Run takes input stay where they were.
 use crate::Result;
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use reinhardt::db::backends::TransactionExecutor;
-use reinhardt::db::orm::{Model as _, execution::convert_values};
 use reinhardt::model;
-use reinhardt::query::{
-	Alias, Expr, ExprTrait, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
-};
+use reinhardt::query::{Alias, Expr, ExprTrait, OnConflict, Query};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -33,7 +31,7 @@ impl RunInbox {
 	/// Locks the inbox head of `run` until the transaction ends, creating it
 	/// on first use. Waits for another sender, a response being accepted or
 	/// the Run's end. `false` when the Run does not exist.
-	pub(crate) async fn lock(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<bool> {
+	pub(crate) async fn lock_ordered(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<bool> {
 		let source = Query::select()
 			.column(Alias::new("id"))
 			.column(Alias::new("tenant"))
@@ -41,20 +39,24 @@ impl RunInbox {
 			.and_where(Expr::col("id").eq(Expr::value(run)))
 			.to_owned();
 		// Rewriting `tenant` with itself only takes the row lock.
-		let (sql, values) = Query::insert()
-			.into_table(Alias::new(Self::table_name()))
-			.columns(["run_id", "tenant"].map(Alias::new))
-			.from_subquery(source)
-			.on_conflict(
-				OnConflict::column(Alias::new("run_id"))
-					.update_columns([Alias::new("tenant")])
-					.to_owned(),
-			)
-			.build(PostgresQueryBuilder);
-		Ok(tx
-			.execute(&sql, convert_values(values))
-			.await?
-			.rows_affected
-			== 1)
+		let affected = lock_order::execute_insert_for_mode(
+			tx,
+			LockResource::RunInboxHeads,
+			vec![LockKey::Uuid(run)],
+			LockMode::NoKeyUpdate,
+			true,
+			|insert| {
+				insert
+					.columns(["run_id", "tenant"].map(Alias::new))
+					.from_subquery(source)
+					.on_conflict(
+						OnConflict::column(Alias::new("run_id"))
+							.update_columns([Alias::new("tenant")])
+							.to_owned(),
+					);
+			},
+		)
+		.await?;
+		Ok(affected == 1)
 	}
 }

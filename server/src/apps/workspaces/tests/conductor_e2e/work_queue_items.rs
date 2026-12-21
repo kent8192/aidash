@@ -505,15 +505,22 @@ async fn register_and_approve_agent(s: &Scenario, agent_id: &str) -> u64 {
 }
 
 async fn set_card_node_readable(s: &Scenario, readable: bool) {
-	let sql = Query::update()
-		.table(Alias::new("threads"))
-		.value(Alias::new("node_readable"), readable)
-		.and_where(Expr::col("id").eq(Expr::value(s.thread)))
-		.to_string(PostgresQueryBuilder);
-	query(&sql)
-		.execute(s.runtime.store.pool.in_scope(&TEST_FIXTURE))
-		.await
-		.unwrap();
+	let mut tx = s.runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Threads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(s.thread)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("node_readable"), readable)
+				.and_where(Expr::col("id").eq(Expr::value(s.thread)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 }
 
 async fn record_capacity_wait(s: &Scenario, task_id: Uuid, reason: &str) {
@@ -2340,15 +2347,22 @@ async fn recover_after_missed_wake(
 	// Only admission requires the writable Subnode. NO KEY UPDATE permits
 	// concurrent FK checks by the committing completion transaction.
 	let mut holder = s.runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	let sql = Query::select()
-		.column(Alias::new("id"))
-		.from("subnodes")
-		.and_where(Expr::col("creator_run_id").eq(Expr::value(s.run)))
-		.and_where(Expr::col("state").eq("active"))
-		.lock(reinhardt::query::LockType::NoKeyUpdate)
-		.lock_behavior(reinhardt::query::LockBehavior::Nowait)
-		.to_string(PostgresQueryBuilder);
-	let nodes: Vec<Uuid> = query_scalar(&sql).scalar_all(&mut *holder).await.unwrap();
+	let nodes: Vec<Uuid> = aidash_server::database::lock_order::scalar_all(
+		&mut *holder,
+		aidash_server::database::lock_order::LockResource::Subnodes,
+		vec![aidash_server::database::lock_order::LockKey::All],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		Some(aidash_server::database::lock_order::NonBlocking::Nowait),
+		Query::select()
+			.column(Alias::new("id"))
+			.from("subnodes")
+			.and_where(Expr::col("creator_run_id").eq(Expr::value(s.run)))
+			.and_where(Expr::col("state").eq("active"))
+			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 	assert_eq!(nodes.len(), 1);
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
 	let error = timeout(
@@ -2503,14 +2517,20 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 			let runtime = runtime.clone();
 			return Some(Box::pin(async move {
 				let mut holder = runtime.store.pool.begin(&TEST_FIXTURE).await.unwrap();
-				let sql = Query::select()
-					.column(Alias::new("id"))
-					.from("threads")
-					.and_where(Expr::col("id").eq(Expr::value(card)))
-					.lock(reinhardt::query::LockType::NoKeyUpdate)
-					.lock_behavior(reinhardt::query::LockBehavior::Nowait)
-					.to_string(PostgresQueryBuilder);
-				let rows: Vec<Uuid> = query_scalar(&sql).scalar_all(&mut *holder).await.unwrap();
+				let rows: Vec<Uuid> = aidash_server::database::lock_order::scalar_all(
+					&mut *holder,
+					aidash_server::database::lock_order::LockResource::Threads,
+					vec![aidash_server::database::lock_order::LockKey::Uuid(card)],
+					aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+					Some(aidash_server::database::lock_order::NonBlocking::Nowait),
+					Query::select()
+						.column(Alias::new("id"))
+						.from("threads")
+						.and_where(Expr::col("id").eq(Expr::value(card)))
+						.to_owned(),
+				)
+				.await
+				.unwrap();
 				assert_eq!(rows, [card]);
 				assert!(sender.send(holder).is_ok());
 			}));

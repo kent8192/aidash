@@ -1463,21 +1463,88 @@ async fn a_worker_keeps_its_command_after_the_conductor_discovers_a_sibling(
 		"schema":{},"config":{}
 	}))
 	.unwrap();
-	sqlx::query("INSERT INTO tasks (id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,'acme',$2,'Conductor','Handoff','COMPLETED',1,'reader')")
-		.bind(conductor_task)
-		.bind(fixture.thread)
-		.execute(fixture.driver())
+	let mut seed = fixture
+		.store
+		.pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
 		.await
 		.unwrap();
-	sqlx::query("INSERT INTO task_executions (id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,pending,revision) SELECT $1,tenant,$2,thread_id,node,home_node,$3,$4,phase,pending,revision FROM task_executions WHERE id=$5")
-		.bind(conductor)
-		.bind(conductor_task)
-		.bind(aidash_domain::tool::conductor::ID)
-		.bind(aidash_domain::tool::conductor::VERSION)
-		.bind(fixture.run)
-		.execute(fixture.driver())
-		.await
-		.unwrap();
+	crate::database::lock_order::execute_fresh_row(
+		&mut *seed,
+		crate::database::lock_order::LockResource::Tasks,
+		crate::database::lock_order::LockKey::Uuid(conductor_task),
+		None,
+		|insert| {
+			insert
+				.columns([
+					"id",
+					"tenant",
+					"thread_id",
+					"title",
+					"description",
+					"status",
+					"revision",
+					"created_by",
+				])
+				.values_panic([
+					reinhardt::query::Expr::value(conductor_task),
+					reinhardt::query::Expr::value("acme"),
+					reinhardt::query::Expr::value(fixture.thread),
+					reinhardt::query::Expr::value("Conductor"),
+					reinhardt::query::Expr::value("Handoff"),
+					reinhardt::query::Expr::value("COMPLETED"),
+					reinhardt::query::Expr::value(1_i64),
+					reinhardt::query::Expr::value("reader"),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	let source = reinhardt::query::Query::select()
+		.expr(reinhardt::query::Expr::value(conductor))
+		.column("tenant")
+		.expr(reinhardt::query::Expr::value(conductor_task))
+		.column("thread_id")
+		.column("node")
+		.column("home_node")
+		.expr(reinhardt::query::Expr::value(
+			aidash_domain::tool::conductor::ID,
+		))
+		.expr(reinhardt::query::Expr::value(
+			aidash_domain::tool::conductor::VERSION,
+		))
+		.column("phase")
+		.column("pending")
+		.column("revision")
+		.from("task_executions")
+		.and_where(reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(fixture.run)))
+		.to_owned();
+	crate::database::lock_order::execute_fresh_row(
+		&mut *seed,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		crate::database::lock_order::LockKey::Uuid(conductor),
+		None,
+		|insert| {
+			insert
+				.columns([
+					"id",
+					"tenant",
+					"task_id",
+					"thread_id",
+					"node",
+					"home_node",
+					"agent_id",
+					"agent_version",
+					"phase",
+					"pending",
+					"revision",
+				])
+				.from_subquery(source);
+		},
+	)
+	.await
+	.unwrap();
+	seed.commit().await.unwrap();
 	sqlx::query("INSERT INTO messages (id,tenant,thread_id,sender,content) VALUES ($1,'acme',$2,'conductor','Handoff')")
 		.bind(message)
 		.bind(fixture.thread)

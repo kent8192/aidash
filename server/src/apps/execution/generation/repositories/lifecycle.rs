@@ -7,8 +7,8 @@ use aidash_domain::generation::requests::{Control, Request};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query,
-	QueryStatementBuilder, SimpleExpr,
+	Alias, ColumnRef, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	SimpleExpr,
 };
 use serde_json::{Value, json};
 
@@ -34,15 +34,19 @@ impl GenerationLifecycleScope for NativeLifecycle<'_> {
 		job: &Request,
 	) -> aidash_application::Result<aidash_domain::generation::policy::Allowances> {
 		let tx = &mut *self.transaction;
-		let embedding_calls = crate::database::native::query_scalar(
-			&Query::select()
-				.expr(Expr::cust("embedding_call_limit - embedding_calls"))
-				.from(Alias::new("generation_budgets"))
-				.and_where(Expr::col("request_id").eq(Expr::value(job.id)))
-				.lock(LockType::Update)
-				.to_string(PostgresQueryBuilder),
+		let mut budget_query = Query::select();
+		budget_query
+			.expr(Expr::cust("embedding_call_limit - embedding_calls"))
+			.from(Alias::new("generation_budgets"))
+			.and_where(Expr::col("request_id").eq(Expr::value(job.id)));
+		let embedding_calls = crate::database::lock_order::scalar_one(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::GenerationBudgets,
+			vec![crate::database::lock_order::LockKey::Uuid(job.id)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			budget_query,
 		)
-		.scalar_one(&mut **tx)
 		.await?;
 		Ok(aidash_domain::generation::policy::Allowances { embedding_calls })
 	}
@@ -131,7 +135,7 @@ impl GenerationLifecycleScope for NativeLifecycle<'_> {
 			))
 			.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
 			.and_where(Expr::col("control").ne("CANCELLED"))
-			.lock(LockType::Update)
+			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
 			.to_owned();
 		// A local generated agent may work on any Task of its root person's
 		// chains (#1012 decision 49), so stopping it reaches every one of
@@ -148,10 +152,16 @@ impl GenerationLifecycleScope for NativeLifecycle<'_> {
 				Expr::value(id),
 			));
 		}
-		let ids: Vec<Uuid> =
-			crate::database::native::query_scalar(&query.to_string(PostgresQueryBuilder))
-				.scalar_all(&mut **self.transaction)
-				.await?;
+		let ids: Vec<Uuid> = crate::database::lock_order::locked_ids(
+			self.transaction.as_mut(),
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::All],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			query,
+			"id",
+		)
+		.await?;
 		// Every end must take its Subnode locks before any control appends an event.
 		for &id in &ids {
 			crate::apps::execution::repositories::subnodes::lock_for_end(
@@ -530,25 +540,22 @@ pub(crate) async fn load(
 	tenant: &str,
 	id: Uuid,
 ) -> Result<Request> {
-	{
-		let query_bind_1 = tenant;
-		let query_bind_2 = id;
-		crate::database::query_as(
-			&Query::select()
-				.expr(SimpleExpr::from(Expr::col(ColumnRef::Asterisk)))
-				.from(Alias::new("generation_requests"))
-				.and_where(SimpleExpr::CustomWithExpr(
-					"(tenant = ? AND id = ?)".to_owned(),
-					vec![
-						Expr::value(query_bind_1.to_owned()).into(),
-						Expr::value(query_bind_2.to_owned()).into(),
-					],
-				))
-				.lock(LockType::Update)
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_optional(&mut **tx)
-		.await?
-	}
-	.ok_or(Error::Forbidden)
+	let mut query = Query::select();
+	query
+		.expr(SimpleExpr::from(Expr::col(ColumnRef::Asterisk)))
+		.from(Alias::new("generation_requests"))
+		.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
+		.and_where(Expr::col("id").eq(Expr::value(id)));
+	let row = crate::database::lock_order::query_optional(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::GenerationRequests,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		query,
+		None,
+	)
+	.await?
+	.ok_or(Error::Forbidden)?;
+	crate::database::Record::decode(&row)
 }

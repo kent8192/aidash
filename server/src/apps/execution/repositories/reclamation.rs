@@ -4,7 +4,11 @@ use crate::apps::execution::capabilities::services::{
 	records::{self, Record as NativeRecord},
 	sessions,
 };
-use crate::{Result as NativeResult, store::Store};
+use crate::{
+	Result as NativeResult,
+	database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking},
+	store::Store,
+};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_application::{
 	Result,
@@ -13,7 +17,7 @@ use aidash_application::{
 use aidash_domain::capabilities::records::Record;
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait as _, LockBehavior, LockType, PostgresQueryBuilder, Query,
+	Alias, Condition, Expr, ExprTrait as _, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
 };
 use uuid::Uuid;
@@ -283,15 +287,15 @@ pub(crate) async fn reclaim_blob(
 	digest: &str,
 ) -> NativeResult<BlobReclamation> {
 	let lock = format!("core-blob:{tenant}:{digest}");
-	let acquired: bool = crate::database::native::query_scalar(
-		&Query::select()
-			.expr(SimpleExpr::CustomWithExpr(
-				"(pg_try_advisory_xact_lock(hashtextextended(?, 0)))".into(),
-				vec![Expr::value(lock).into()],
-			))
-			.to_string(PostgresQueryBuilder),
+	let acquired = lock_order::try_advisory_xact(
+		&mut **tx,
+		LockResource::AdvisoryBlob,
+		LockKey::Text(lock.clone()),
+		vec![SimpleExpr::FunctionCall(
+			reinhardt::query::IntoIden::into_iden("hashtextextended"),
+			vec![Expr::value(lock).into(), Expr::value(0_i64).into()],
+		)],
 	)
-	.scalar_one(&mut **tx)
 	.await?;
 	if !acquired {
 		return Ok(BlobReclamation::Busy);
@@ -299,17 +303,19 @@ pub(crate) async fn reclaim_blob(
 	// A new logical reference takes a foreign-key key-share lock on this row.
 	// Lock it before checking references and deleting bytes so that publication
 	// cannot commit a reference between the check and physical deletion.
-	let size: Option<i64> = crate::database::native::query_scalar(
-		&Query::select()
+	let size: Option<i64> = lock_order::scalar_optional(
+		&mut **tx,
+		LockResource::CoreBlobs,
+		vec![LockKey::Text(format!("{tenant}:{digest}"))],
+		LockMode::Update,
+		Some(NonBlocking::SkipLocked),
+		Query::select()
 			.column(Alias::new("size"))
 			.from(Alias::new("core_blobs"))
 			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
 			.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(digest)))
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::SkipLocked)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.scalar_optional(&mut **tx)
 	.await?;
 	let Some(size) = size else {
 		// SKIP LOCKED also returns no row when another transaction owns it.
@@ -384,8 +390,13 @@ impl ReclamationScope for Scope<'_> {
 		let result: NativeResult<NativeRecord> = async {
 			let record: NativeRecord = {
 				let query_bind_1 = id;
-				crate::database::native::query_as(
-					&sessions::select("core_records")
+				lock_order::queries::query_one_as(
+					&mut *self.tx,
+					LockResource::CoreRecords,
+					vec![LockKey::Uuid(query_bind_1)],
+					LockMode::Update,
+					None,
+					sessions::select("core_records")
 						.and_where(
 							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id"))).eq(
 								SimpleExpr::CustomWithExpr(
@@ -394,10 +405,8 @@ impl ReclamationScope for Scope<'_> {
 								),
 							),
 						)
-						.lock(LockType::Update)
-						.to_string(PostgresQueryBuilder),
+						.to_owned(),
 				)
-				.fetch_one(&mut *self.tx)
 				.await?
 			};
 			Ok(record)
@@ -514,13 +523,14 @@ impl ReclamationScope for Scope<'_> {
 				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
 				.to_owned()
 		};
-		let locked: Option<Uuid> = crate::database::native::query_scalar(
-			&object()
-				.lock(LockType::Update)
-				.lock_behavior(LockBehavior::SkipLocked)
-				.to_string(PostgresQueryBuilder),
+		let locked: Option<Uuid> = lock_order::scalar_optional(
+			&mut *self.tx,
+			LockResource::CoreObjects,
+			vec![LockKey::Uuid(id)],
+			LockMode::Update,
+			Some(NonBlocking::SkipLocked),
+			object(),
 		)
-		.scalar_optional(&mut *self.tx)
 		.await?;
 		if locked.is_none() {
 			let existing: Option<Uuid> =
@@ -546,8 +556,13 @@ impl ReclamationScope for Scope<'_> {
 		let result: NativeResult<Option<String>> = async {
 			let tenant: Option<String> = {
 				let query_bind_1 = id;
-				crate::database::native::query_scalar(
-					&Query::select()
+				lock_order::scalar_optional(
+					&mut *self.tx,
+					LockResource::CoreObjects,
+					vec![LockKey::Uuid(query_bind_1)],
+					LockMode::Update,
+					None,
+					Query::select()
 						.column(Alias::new("tenant"))
 						.from(Alias::new("core_objects"))
 						.and_where(
@@ -557,10 +572,8 @@ impl ReclamationScope for Scope<'_> {
 						// A hold written between the selection and this lock refuses the
 						// erase instead of dropping the bytes a reference still names.
 						.and_where(no_revision_references())
-						.lock(LockType::Update)
-						.to_string(PostgresQueryBuilder),
+						.to_owned(),
 				)
-				.scalar_optional(&mut *self.tx)
 				.await?
 			};
 			Ok(tenant)

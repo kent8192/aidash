@@ -421,15 +421,19 @@ async fn dispatch_does_not_wait_for_the_workers_own_run_references(
 	let token = Uuid::new_v4();
 	let run = leased_run(&store, token).await;
 	let mut authority = store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query(
-		&Query::select()
+	let mut authority = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::query_one(
+		&mut *authority,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::KeyShare,
+		None,
+		Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)))
-			.lock(LockType::KeyShare)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_one(&mut *authority)
 	.await
 	.unwrap();
 	let attempt = dispatch(token);
@@ -1120,15 +1124,22 @@ async fn evaluation_export_keeps_usage_and_recovery_without_private_context(
 	run.context.recovery.overflow_request_tokens = Some(7000);
 	run.context.estimate.demoted = true;
 	let context = serde_json::to_value(&run.context).unwrap();
-	let update = Query::update()
-		.table(Alias::new("task_executions"))
-		.value_expr(Alias::new("context"), Expr::value(context))
-		.and_where(Expr::col("id").eq(Expr::value(run.id)))
-		.to_string(PostgresQueryBuilder);
-	sqlx::query(&update)
-		.execute(store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(Alias::new("context"), Expr::value(context))
+				.and_where(Expr::col("id").eq(Expr::value(run.id)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	let attempt = UsageDispatch {
 		cache_identity: Some("opaque-prefix-digest".into()),
 		..dispatch(token)

@@ -1923,14 +1923,28 @@ async fn run_tool(f: &Federation, run: Uuid, epoch: u64, name: &str, arguments: 
 		.unwrap()
 		.last()
 		.map_or(0, |input| input.seq);
-	sqlx::query("UPDATE task_executions SET phase = 'TOOL_CALL', pending = $1 WHERE id = $2")
-		.bind(common::tool_pending(
-			json!({"response":response,"response_epoch":epoch,"cursor":0,"request_window":120000,"request_tokens":0,"included_input_seq":included}),
-		))
-		.bind(run)
-		.execute(f.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let pending = common::tool_pending(
+		json!({"response":response,"response_epoch":epoch,"cursor":0,"request_window":120000,"request_tokens":0,"included_input_seq":included}),
+	);
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("phase", "TOOL_CALL")
+				.value("pending", pending)
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(run)),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	let worker = Harness {
 		federation: f.clone(),
 	};

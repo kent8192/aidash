@@ -1,4 +1,5 @@
 //! Transactional Subnode lifecycle effects.
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking};
 use crate::{Result as NativeResult, store::Store};
 use aidash_application::{Result, ports::subnodes::EndScope};
 use aidash_domain::{
@@ -6,9 +7,7 @@ use aidash_domain::{
 	subnodes::{EndReason, SubnodeId},
 };
 use async_trait::async_trait;
-use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
-};
+use reinhardt::query::{Alias, Expr, ExprTrait, Order, Query};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -18,17 +17,23 @@ pub(crate) async fn require_writable(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	thread: Uuid,
 ) -> NativeResult<()> {
-	use reinhardt::db::orm::{QueryRow, execution::convert_values};
-	let (sql, values) = Query::select()
+	let mut query = Query::select();
+	query
 		.column(Alias::new("state"))
 		.from(Alias::new("subnodes"))
-		.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
-		.lock(LockType::Share)
-		.build(PostgresQueryBuilder);
-	if let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? {
-		let state: String = QueryRow::from_backend_row(row)
-			.get("state")
-			.ok_or(crate::Error::Forbidden)?;
+		.and_where(Expr::col("thread_id").eq(Expr::value(thread)));
+	if let Some(row) = lock_order::query_optional(
+		tx,
+		LockResource::Subnodes,
+		vec![LockKey::Uuid(thread)],
+		LockMode::Share,
+		None,
+		query,
+		None,
+	)
+	.await?
+	{
+		let state: String = row.try_get("state").map_err(|_| crate::Error::Forbidden)?;
 		if state != "active" {
 			return Err(crate::Error::Forbidden);
 		}
@@ -44,7 +49,7 @@ pub(crate) async fn lock_for_end(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	creator: Uuid,
 ) -> NativeResult<()> {
-	lock_control(tx, creator, LockType::NoKeyUpdate).await?;
+	lock_control(tx, creator, LockMode::NoKeyUpdate).await?;
 	aidash_application::subnodes::lock_end(&mut NativeCascade { tx }, creator).await?;
 	Ok(())
 }
@@ -52,27 +57,32 @@ pub(crate) async fn lock_for_end(
 async fn lock_control(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	run: Uuid,
-	lock: LockType,
+	lock: LockMode,
 ) -> NativeResult<Option<(String, String)>> {
-	crate::database::native::query_as(
-		&Query::select()
-			.columns(["control", "control_source"].map(Alias::new))
-			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("id").eq(Expr::value(run)))
-			.lock(lock)
-			.lock_behavior(reinhardt::query::LockBehavior::Nowait)
-			.to_string(PostgresQueryBuilder),
+	let mut query = Query::select();
+	query
+		.columns(["control", "control_source"].map(Alias::new))
+		.from(Alias::new("task_executions"))
+		.and_where(Expr::col("id").eq(Expr::value(run)));
+	let row = lock_order::query_optional(
+		tx,
+		LockResource::TaskExecutions,
+		vec![LockKey::Uuid(run)],
+		lock,
+		Some(NonBlocking::Nowait),
+		query,
+		None,
 	)
-	.columns(&["control", "control_source"])
-	.fetch_optional(&mut *tx)
-	.await
+	.await?;
+	row.map(|row| Ok((row.try_get("control")?, row.try_get("control_source")?)))
+		.transpose()
 }
 
 /// Check for a Safety Stop with the Run locked until the caller's transaction ends.
 pub(crate) async fn safety_paused(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	run: Uuid,
-	lock: LockType,
+	lock: LockMode,
 ) -> NativeResult<bool> {
 	Ok(lock_control(tx, run, lock)
 		.await?
@@ -87,7 +97,12 @@ pub(crate) async fn lock_for_resume(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	creator: Uuid,
 ) -> NativeResult<bool> {
-	let cascade = safety_paused(tx, creator, LockType::NoKeyUpdate).await?;
+	let cascade = lock_control(tx, creator, LockMode::NoKeyUpdate)
+		.await?
+		.is_some_and(|(control, source)| {
+			control == RunControl::Paused.as_str()
+				&& source == ControlSource::DeploymentAdministrator.as_str()
+		});
 	if cascade {
 		aidash_application::subnodes::lock_end(&mut NativeCascade { tx }, creator).await?;
 	}
@@ -108,16 +123,20 @@ impl EndScope for Cascade<'_> {
 		let reason = reason.as_str().ok_or_else(|| {
 			aidash_application::Error::Invalid("invalid Subnode end reason".into())
 		})?;
-		crate::database::native::query(
-			&Query::update()
-				.table(Alias::new("subnodes"))
-				.value(Alias::new("state"), "dissolved")
-				.value_expr(Alias::new("ended_at"), Expr::current_timestamp())
-				.value(Alias::new("ended_reason"), reason)
-				.and_where(Expr::col("id").eq(Expr::value(id.0)))
-				.to_string(PostgresQueryBuilder),
+		lock_order::execute_update_for_mode(
+			&mut *self.tx,
+			LockResource::Subnodes,
+			vec![LockKey::Uuid(id.0)],
+			LockMode::NoKeyUpdate,
+			false,
+			|update| {
+				update
+					.value(Alias::new("state"), "dissolved")
+					.value_expr(Alias::new("ended_at"), Expr::current_timestamp())
+					.value(Alias::new("ended_reason"), reason)
+					.and_where(Expr::col("id").eq(Expr::value(id.0)));
+			},
 		)
-		.execute(&mut *self.tx)
 		.await?;
 		self.store
 			.event_in_executor(
@@ -143,8 +162,18 @@ impl EndScope for Cascade<'_> {
 		// Preserve the control revision of an existing Safety Stop. A direct
 		// stop's receipt identifies the paused branch during a later resume.
 		let skip = match action {
-			RunControlAction::Pause => safety_paused(self.tx, run, LockType::NoKeyUpdate).await?,
-			RunControlAction::Resume => !safety_paused(self.tx, run, LockType::NoKeyUpdate).await?,
+			RunControlAction::Pause => lock_control(self.tx, run, LockMode::NoKeyUpdate)
+				.await?
+				.is_some_and(|(control, source)| {
+					control == RunControl::Paused.as_str()
+						&& source == ControlSource::DeploymentAdministrator.as_str()
+				}),
+			RunControlAction::Resume => !lock_control(self.tx, run, LockMode::NoKeyUpdate)
+				.await?
+				.is_some_and(|(control, source)| {
+					control == RunControl::Paused.as_str()
+						&& source == ControlSource::DeploymentAdministrator.as_str()
+				}),
 			RunControlAction::Cancel => false,
 		};
 		if skip {
@@ -165,47 +194,54 @@ pub(crate) struct NativeCascade<'a> {
 #[async_trait]
 impl EndScope for NativeCascade<'_> {
 	async fn active_subnodes(&mut self, creator: Uuid) -> Result<Vec<(SubnodeId, Uuid)>> {
-		use reinhardt::db::orm::{QueryRow, execution::convert_values};
-		let (sql, values) = Query::select()
+		let mut query = Query::select();
+		query
 			.columns(["id", "thread_id"].map(Alias::new))
 			.from(Alias::new("subnodes"))
 			.and_where(Expr::col("creator_run_id").eq(Expr::value(creator)))
 			.and_where(Expr::col("state").eq("active"))
-			.order_by(Alias::new("id"), Order::Asc)
-			.lock(LockType::Update)
-			.lock_behavior(reinhardt::query::LockBehavior::Nowait)
-			.build(PostgresQueryBuilder);
-		let rows = self
-			.tx
-			.fetch_all(&sql, convert_values(values))
-			.await
-			.map_err(crate::Error::from)?;
+			.order_by(Alias::new("id"), Order::Asc);
+		let rows = lock_order::query_all(
+			self.tx,
+			LockResource::Subnodes,
+			vec![LockKey::Uuid(creator)],
+			LockMode::Update,
+			Some(NonBlocking::Nowait),
+			query,
+			None,
+			Some("id"),
+		)
+		.await?;
 		rows.into_iter()
 			.map(|row| {
-				let row = QueryRow::from_backend_row(row);
-				let id = row.get("id").ok_or(crate::Error::Forbidden)?;
-				let thread = row.get("thread_id").ok_or(crate::Error::Forbidden)?;
+				let id = row.try_get("id").map_err(|_| crate::Error::Forbidden)?;
+				let thread = row
+					.try_get("thread_id")
+					.map_err(|_| crate::Error::Forbidden)?;
 				Ok((SubnodeId(id), thread))
 			})
 			.collect()
 	}
 	async fn mark_ended(&mut self, id: SubnodeId, thread: Uuid, reason: EndReason) -> Result<()> {
-		use reinhardt::db::orm::execution::convert_values;
 		let value = serde_json::to_value(reason)?;
 		let reason = value.as_str().ok_or_else(|| {
 			aidash_application::Error::Invalid("invalid Subnode end reason".into())
 		})?;
-		let (sql, values) = Query::update()
-			.table(Alias::new("subnodes"))
-			.value(Alias::new("state"), "dissolved")
-			.value_expr(Alias::new("ended_at"), Expr::current_timestamp())
-			.value(Alias::new("ended_reason"), reason)
-			.and_where(Expr::col("id").eq(Expr::value(id.0)))
-			.build(PostgresQueryBuilder);
-		self.tx
-			.execute(&sql, convert_values(values))
-			.await
-			.map_err(crate::Error::from)?;
+		lock_order::execute_update_for_mode(
+			self.tx,
+			LockResource::Subnodes,
+			vec![LockKey::Uuid(id.0)],
+			LockMode::NoKeyUpdate,
+			false,
+			|update| {
+				update
+					.value(Alias::new("state"), "dissolved")
+					.value_expr(Alias::new("ended_at"), Expr::current_timestamp())
+					.value(Alias::new("ended_reason"), reason)
+					.and_where(Expr::col("id").eq(Expr::value(id.0)));
+			},
+		)
+		.await?;
 		crate::apps::execution::models::event_records::append(
 			self.tx,
 			Some(thread),
@@ -237,9 +273,7 @@ impl EndScope for NativeCascade<'_> {
 			.from_as(Alias::new("task_executions"), run.clone())
 			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 			.and_where(controllable.clone().or(creates_subnodes))
-			.order_by(Alias::new("id"), Order::Asc)
-			.lock(LockType::NoKeyUpdate)
-			.lock_behavior(reinhardt::query::LockBehavior::Nowait);
+			.order_by(Alias::new("id"), Order::Asc);
 		if resuming {
 			// The receipt holds the revision immediately before the stop.
 			let direct_pause = Expr::exists(
@@ -261,12 +295,20 @@ impl EndScope for NativeCascade<'_> {
 			);
 			query.and_where(controllable.and(direct_pause).not());
 		}
-		Ok(
-			crate::database::native::query_as(&query.to_string(PostgresQueryBuilder))
-				.columns(&["id", "controllable"])
-				.fetch_all(&mut *self.tx)
-				.await?,
+		let rows = lock_order::query_all(
+			self.tx,
+			LockResource::TaskExecutions,
+			vec![LockKey::Uuid(thread)],
+			LockMode::NoKeyUpdate,
+			Some(NonBlocking::Nowait),
+			query,
+			None,
+			Some("id"),
 		)
+		.await?;
+		rows.into_iter()
+			.map(|row| Ok((row.try_get("id")?, row.try_get("controllable")?)))
+			.collect()
 	}
 	async fn control_run(
 		&mut self,
@@ -274,7 +316,6 @@ impl EndScope for NativeCascade<'_> {
 		action: RunControlAction,
 		source: ControlSource,
 	) -> Result<()> {
-		use reinhardt::db::orm::{QueryRow, execution::convert_values};
 		// This is the cancellation-only branch of Store's control path. It is
 		// needed for native multi-party transaction executors, and preserves
 		// the same control revision, Safety Stop provenance, preview shutdown,
@@ -285,35 +326,37 @@ impl EndScope for NativeCascade<'_> {
 			));
 		}
 		crate::apps::execution::models::Run::worker_context(self.tx).await?;
-		let (sql, values) = Query::update()
-			.table(Alias::new("task_executions"))
-			.value(Alias::new("control"), "CANCELLED")
-			.value(Alias::new("control_source"), source.as_str())
-			.value_expr(
-				Alias::new("control_revision"),
-				Expr::col("control_revision").add(Expr::value(1_i64)),
-			)
-			.value_expr(
-				Alias::new("revision"),
-				Expr::col("revision").add(Expr::value(1_i64)),
-			)
-			.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
-			.and_where(Expr::col("id").eq(Expr::value(run)))
-			.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
-			.and_where(Expr::col("control").ne("CANCELLED"))
-			.returning([Alias::new("thread_id")])
-			.build(PostgresQueryBuilder);
-		let row = self
-			.tx
-			.fetch_optional(&sql, convert_values(values))
-			.await
-			.map_err(crate::Error::from)?
-			.ok_or_else(|| {
-				aidash_application::Error::Conflict("member Run is already terminal".into())
-			})?;
-		let thread: Uuid = QueryRow::from_backend_row(row)
-			.get("thread_id")
-			.ok_or(crate::Error::Forbidden)?;
+		let row = lock_order::execute_update_returning_optional(
+			self.tx,
+			LockResource::TaskExecutions,
+			vec![LockKey::Uuid(run)],
+			LockMode::NoKeyUpdate,
+			|update| {
+				update
+					.value(Alias::new("control"), "CANCELLED")
+					.value(Alias::new("control_source"), source.as_str())
+					.value_expr(
+						Alias::new("control_revision"),
+						Expr::col("control_revision").add(Expr::value(1_i64)),
+					)
+					.value_expr(
+						Alias::new("revision"),
+						Expr::col("revision").add(Expr::value(1_i64)),
+					)
+					.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
+					.and_where(Expr::col("id").eq(Expr::value(run)))
+					.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
+					.and_where(Expr::col("control").ne("CANCELLED"))
+					.returning([Alias::new("thread_id")]);
+			},
+		)
+		.await?
+		.ok_or_else(|| {
+			aidash_application::Error::Conflict("member Run is already terminal".into())
+		})?;
+		let thread: Uuid = row
+			.try_get("thread_id")
+			.map_err(|_| crate::Error::Forbidden)?;
 		crate::apps::execution::models::HumanRequest::close_for_run(self.tx, run).await?;
 		crate::apps::execution::repositories::live_previews::mark_stopped_for_run(
 			self.tx,

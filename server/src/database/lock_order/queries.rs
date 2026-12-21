@@ -407,7 +407,7 @@ pub(crate) async fn advisory(
 }
 
 /// Acquire a blocking transaction-scoped advisory lock tracked under `resource`.
-pub(crate) async fn advisory_xact(
+pub async fn advisory_xact(
 	tx: &mut dyn TransactionExecutor,
 	resource: LockResource,
 	key: LockKey,
@@ -477,12 +477,13 @@ pub(crate) async fn query_all_multi(
 	entries: Vec<(LockResource, LockKey, LockMode)>,
 	behavior: Option<NonBlocking>,
 	mut query: SelectStatement,
+	lock_tables: Option<&[&str]>,
 ) -> Result<Vec<native::Row>> {
 	let blocking = behavior.is_none();
 	let mode = entries
 		.first()
 		.map_or(LockMode::Share, |(_, _, mode)| *mode);
-	apply_lock(&mut query, mode, behavior, None);
+	apply_lock(&mut query, mode, behavior, lock_tables);
 	let sql = query.to_string(PostgresQueryBuilder);
 	let request_entries = entries
 		.into_iter()
@@ -526,7 +527,7 @@ pub async fn query_optional(
 }
 
 /// Execute a locked `SELECT ...` returning exactly one row.
-pub(crate) async fn query_one(
+pub async fn query_one(
 	tx: &mut dyn TransactionExecutor,
 	resource: LockResource,
 	keys: Vec<LockKey>,
@@ -583,7 +584,7 @@ where
 }
 
 /// Execute a locked `SELECT` returning one scalar.
-pub(crate) async fn scalar_one<T>(
+pub async fn scalar_one<T>(
 	tx: &mut dyn TransactionExecutor,
 	resource: LockResource,
 	keys: Vec<LockKey>,
@@ -608,6 +609,105 @@ where
 		run_scoped_native(request, reply, native::query_scalar(&sql).scalar_one(tx)).await?;
 	receipt.ok_or(Error::LockOrderViolation)?;
 	Ok(value)
+}
+
+/// Execute a locked `SELECT` returning all scalars.
+pub async fn scalar_all<T>(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: Vec<LockKey>,
+	mode: LockMode,
+	behavior: Option<NonBlocking>,
+	mut query: SelectStatement,
+) -> Result<Vec<T>>
+where
+	T: serde::de::DeserializeOwned + Send + 'static,
+{
+	let blocking = behavior.is_none();
+	apply_lock(&mut query, mode, behavior, None);
+	let sql = query.to_string(PostgresQueryBuilder);
+	let (request, reply) = make_request(
+		entry_vec(resource, keys, mode),
+		blocking,
+		None,
+		false,
+		false,
+	);
+	let (values, receipt) =
+		run_scoped_native(request, reply, native::query_scalar(&sql).scalar_all(tx)).await?;
+	receipt.ok_or(Error::LockOrderViolation)?;
+	Ok(values)
+}
+
+/// Execute a locked `SELECT` returning UUIDs from `column` and recording every
+/// locked row in `Tracker::history.held`.
+pub(crate) async fn locked_ids(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: Vec<LockKey>,
+	mode: LockMode,
+	behavior: Option<NonBlocking>,
+	query: SelectStatement,
+	column: &'static str,
+) -> Result<Vec<Uuid>> {
+	let rows = query_all(
+		tx,
+		resource,
+		keys,
+		mode,
+		behavior,
+		query,
+		None,
+		Some(column),
+	)
+	.await?;
+	rows.into_iter()
+		.map(|row| row.try_get::<Uuid>(column))
+		.collect()
+}
+
+/// Execute `public.aidash_lock_event_keys(tenant, node, thread)` as a
+/// late non-blocking (`FOR KEY SHARE NOWAIT`) guard over `tenants`,
+/// `node_names`, and `threads`.
+pub(crate) async fn lock_event_keys(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	node: Option<&str>,
+	thread: Option<Uuid>,
+) -> Result<()> {
+	let mut entries = vec![RequestEntry {
+		resource: LockResource::Tenants,
+		key: LockKey::Text(tenant.to_owned()),
+		mode: LockMode::KeyShare,
+	}];
+	if let Some(node) = node {
+		entries.push(RequestEntry {
+			resource: LockResource::NodeNames,
+			key: LockKey::Text(node.to_owned()),
+			mode: LockMode::KeyShare,
+		});
+	}
+	if let Some(thread) = thread {
+		entries.push(RequestEntry {
+			resource: LockResource::Threads,
+			key: LockKey::Uuid(thread),
+			mode: LockMode::KeyShare,
+		});
+	}
+	let sql = Query::select()
+		.expr(SimpleExpr::CustomWithExpr(
+			"public.aidash_lock_event_keys(?, ?, ?)".into(),
+			vec![
+				Expr::value(tenant.to_owned()).into(),
+				Expr::value(node.map(str::to_owned)).into(),
+				Expr::value(thread).into(),
+			],
+		))
+		.to_string(PostgresQueryBuilder);
+	let (request, reply) = make_request(entries, false, None, false, false);
+	let (_, receipt) = run_scoped(request, reply, tx.execute(&sql, vec![])).await?;
+	receipt.ok_or(Error::LockOrderViolation)?;
+	Ok(())
 }
 
 /// Execute a locked `SELECT` decoding all rows via `native::Decode`.
@@ -635,6 +735,62 @@ where
 	)
 	.await?;
 	rows.iter().map(|row| T::decode(row, &[])).collect()
+}
+
+/// Execute a locked `SELECT` decoding all rows as a Reinhardt ORM model via `QueryRow`.
+pub(crate) async fn query_all_models<T>(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: Vec<LockKey>,
+	mode: LockMode,
+	behavior: Option<NonBlocking>,
+	query: SelectStatement,
+	record_column: Option<&'static str>,
+) -> Result<Vec<T>>
+where
+	T: serde::de::DeserializeOwned,
+{
+	let rows = query_all(
+		tx,
+		resource,
+		keys,
+		mode,
+		behavior,
+		query,
+		None,
+		record_column,
+	)
+	.await?;
+	rows.into_iter()
+		.map(|row| {
+			serde_json::from_value(
+				reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner()).data,
+			)
+			.map_err(Into::into)
+		})
+		.collect()
+}
+
+/// Execute a locked `SELECT` decoding at most one row as a Reinhardt ORM model via `QueryRow`.
+pub(crate) async fn query_optional_model<T>(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: Vec<LockKey>,
+	mode: LockMode,
+	behavior: Option<NonBlocking>,
+	query: SelectStatement,
+) -> Result<Option<T>>
+where
+	T: serde::de::DeserializeOwned,
+{
+	let row = query_optional(tx, resource, keys, mode, behavior, query, None).await?;
+	row.map(|row| {
+		serde_json::from_value(
+			reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner()).data,
+		)
+		.map_err(Into::into)
+	})
+	.transpose()
 }
 
 /// Execute a locked `SELECT` decoding at most one row via `native::Decode`.
@@ -701,6 +857,19 @@ where
 {
 	let row = query_one(tx, resource, keys, mode, behavior, query).await?;
 	T::decode(&row, &[])
+}
+
+/// Execute a locked `SELECT` decoding all rows as a domain `Record`.
+pub(crate) async fn query_all_record<T: Record>(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: Vec<LockKey>,
+	mode: LockMode,
+	behavior: Option<NonBlocking>,
+	query: SelectStatement,
+) -> Result<Vec<T>> {
+	let rows = query_all(tx, resource, keys, mode, behavior, query, None, None).await?;
+	rows.iter().map(T::decode).collect()
 }
 
 /// Execute a locked `SELECT` decoding at most one domain `Record`.
@@ -811,6 +980,23 @@ fn table_name(resource: LockResource) -> Result<&'static str> {
 	Ok(name)
 }
 
+/// Build and execute a tracked `INSERT` with an explicit PostgreSQL lock mode
+/// whose target table is fixed to `resource`.
+pub async fn execute_insert_for_mode(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: Vec<LockKey>,
+	mode: LockMode,
+	record_if_affected: bool,
+	build: impl FnOnce(&mut InsertStatement),
+) -> Result<u64> {
+	let mut insert = Query::insert();
+	insert.into_table(Alias::new(table_name(resource)?));
+	build(&mut insert);
+	let sql = insert.to_string(PostgresQueryBuilder);
+	execute_dml(tx, resource, keys, mode, &sql, record_if_affected).await
+}
+
 /// Build and execute a tracked `INSERT` whose target table is fixed to `resource`.
 pub(crate) async fn execute_insert_for(
 	tx: &mut dyn TransactionExecutor,
@@ -819,17 +1005,63 @@ pub(crate) async fn execute_insert_for(
 	record_if_affected: bool,
 	build: impl FnOnce(&mut InsertStatement),
 ) -> Result<u64> {
-	let mut insert = Query::insert();
-	insert.into_table(Alias::new(table_name(resource)?));
-	build(&mut insert);
-	let sql = insert.to_string(PostgresQueryBuilder);
-	execute_dml(
+	execute_insert_for_mode(
 		tx,
 		resource,
 		keys,
 		LockMode::Update,
-		&sql,
 		record_if_affected,
+		build,
+	)
+	.await
+}
+
+/// Build and execute a tracked `INSERT ... RETURNING` returning at most one row.
+pub(crate) async fn execute_insert_returning_optional(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: Vec<LockKey>,
+	mode: LockMode,
+	fresh_insert: Option<FreshInsert>,
+	build: impl FnOnce(&mut InsertStatement),
+) -> Result<Option<native::Row>> {
+	let mut insert = Query::insert();
+	insert.into_table(Alias::new(table_name(resource)?));
+	build(&mut insert);
+	let sql = insert.to_string(PostgresQueryBuilder);
+	let (request, reply) = make_request_fresh(
+		entry_vec(resource, keys, mode),
+		true,
+		None,
+		false,
+		true,
+		fresh_insert,
+	);
+	let (row, receipt) =
+		run_scoped_native(request, reply, native::query(&sql).fetch_optional(tx)).await?;
+	receipt.ok_or(Error::LockOrderViolation)?;
+	Ok(row)
+}
+
+/// Build and execute a tracked `INSERT ... RETURNING` for a fresh uncommitted row.
+pub(crate) async fn execute_fresh_row_returning_optional(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	key: LockKey,
+	parent: Option<(LockResource, LockKey)>,
+	build: impl FnOnce(&mut InsertStatement),
+) -> Result<Option<native::Row>> {
+	let fresh = match parent {
+		None => FreshInsert::Root,
+		Some((parent_res, parent_key)) => FreshInsert::ChildOf(parent_res, parent_key),
+	};
+	execute_insert_returning_optional(
+		tx,
+		resource,
+		vec![key],
+		LockMode::Update,
+		Some(fresh),
+		build,
 	)
 	.await
 }
@@ -891,6 +1123,23 @@ pub(crate) async fn execute_checked_insert_for(
 	Ok(result.rows_affected)
 }
 
+/// Build and execute a tracked `UPDATE` with an explicit PostgreSQL lock mode
+/// whose target table is fixed to `resource`.
+pub async fn execute_update_for_mode(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: Vec<LockKey>,
+	mode: LockMode,
+	record_if_affected: bool,
+	build: impl FnOnce(&mut UpdateStatement),
+) -> Result<u64> {
+	let mut update = Query::update();
+	update.table(Alias::new(table_name(resource)?));
+	build(&mut update);
+	let sql = update.to_string(PostgresQueryBuilder);
+	execute_dml(tx, resource, keys, mode, &sql, record_if_affected).await
+}
+
 /// Build and execute a tracked `UPDATE` whose target table is fixed to `resource`.
 pub async fn execute_update_for(
 	tx: &mut dyn TransactionExecutor,
@@ -899,14 +1148,57 @@ pub async fn execute_update_for(
 	record_if_affected: bool,
 	build: impl FnOnce(&mut UpdateStatement),
 ) -> Result<u64> {
+	execute_update_for_mode(
+		tx,
+		resource,
+		keys,
+		LockMode::Update,
+		record_if_affected,
+		build,
+	)
+	.await
+}
+
+/// Build and execute a tracked `UPDATE ... RETURNING` returning at most one row.
+pub(crate) async fn execute_update_returning_optional(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: Vec<LockKey>,
+	mode: LockMode,
+	build: impl FnOnce(&mut UpdateStatement),
+) -> Result<Option<native::Row>> {
 	let mut update = Query::update();
 	update.table(Alias::new(table_name(resource)?));
 	build(&mut update);
-	execute_update(tx, resource, keys, &update, record_if_affected).await
+	let sql = update.to_string(PostgresQueryBuilder);
+	let (request, reply) = make_request(entry_vec(resource, keys, mode), true, None, false, true);
+	let (row, receipt) =
+		run_scoped_native(request, reply, native::query(&sql).fetch_optional(tx)).await?;
+	receipt.ok_or(Error::LockOrderViolation)?;
+	Ok(row)
+}
+
+/// Build and execute a tracked `UPDATE ... RETURNING` returning all rows.
+pub(crate) async fn execute_update_returning_all(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: Vec<LockKey>,
+	mode: LockMode,
+	build: impl FnOnce(&mut UpdateStatement),
+) -> Result<Vec<native::Row>> {
+	let mut update = Query::update();
+	update.table(Alias::new(table_name(resource)?));
+	build(&mut update);
+	let sql = update.to_string(PostgresQueryBuilder);
+	let (request, reply) = make_request(entry_vec(resource, keys, mode), true, None, false, true);
+	let (rows, receipt) =
+		run_scoped_native(request, reply, native::query(&sql).fetch_all(tx)).await?;
+	receipt.ok_or(Error::LockOrderViolation)?;
+	Ok(rows)
 }
 
 /// Build and execute a tracked `DELETE` whose target table is fixed to `resource`.
-pub(crate) async fn execute_delete_for(
+pub async fn execute_delete_for(
 	tx: &mut dyn TransactionExecutor,
 	resource: LockResource,
 	keys: Vec<LockKey>,

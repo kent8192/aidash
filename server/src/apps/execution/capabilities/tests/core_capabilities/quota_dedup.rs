@@ -44,12 +44,27 @@ async fn concurrent_same_digest_reservations_do_not_double_count_retained_capaci
 		.execute(pool)
 		.await
 		.unwrap();
-	let mut owner = pool.begin().await.unwrap();
-	sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
-		.bind(format!("core-object:{other}"))
-		.execute(&mut *owner)
-		.await
-		.unwrap();
+	let mut owner =
+		c.f.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+	let key = format!("core-object:{other}");
+	aidash_server::database::lock_order::advisory_xact(
+		&mut *owner,
+		aidash_server::database::lock_order::LockResource::AdvisoryCapabilityObject,
+		aidash_server::database::lock_order::LockKey::Uuid(other),
+		vec![reinhardt::query::SimpleExpr::FunctionCall(
+			reinhardt::query::IntoIden::into_iden("hashtextextended"),
+			vec![
+				reinhardt::query::Expr::value(key).into(),
+				reinhardt::query::Expr::value(0_i64).into(),
+			],
+		)],
+	)
+	.await
+	.unwrap();
 	let (status, result) = add(&c, &c.token, vec![file("same.txt", "abc\n")]).await;
 	owner.rollback().await.unwrap();
 	c.close().await;

@@ -8,6 +8,7 @@ use crate::apps::workspaces::models::{Publisher, Task, states::TaskStatus};
 use crate::apps::workspaces::serializers::entities::{
 	Message as MessageContract, Run as RunContract,
 };
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking};
 use crate::domain::nonempty;
 use crate::{Error, Result};
 use aidash_domain::run_input::{
@@ -18,8 +19,8 @@ use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::Model;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, IntoIden, LockBehavior, LockType, OnConflict,
-	PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+	Alias, Condition, Expr, ExprTrait, IntoIden, OnConflict, PostgresQueryBuilder, Query,
+	QueryStatementBuilder, SimpleExpr,
 };
 use uuid::Uuid;
 
@@ -39,23 +40,29 @@ impl RunInput {
 		reason: &str,
 	) -> Result<()> {
 		// The lock orders this producer as the Thread wait triggers order
-		// theirs (`aidash_thread_task_activation`).
-		crate::database::native::query(
-			&Query::select()
-				.expr(SimpleExpr::FunctionCall(
-					"pg_advisory_xact_lock".into_iden(),
-					vec![SimpleExpr::FunctionCall(
-						"hashtextextended".into_iden(),
-						vec![
-							Expr::value(format!("aidash:thread-wait:{run}")).into(),
-							Expr::value(71_500_644_i64).into(),
-						],
-					)],
-				))
-				.to_string(PostgresQueryBuilder),
+		// theirs (`aidash_thread_task_activation`). Callers may already hold
+		// locks above rank 1540 (for example CardHeads/SubnodeJournal in
+		// reconcile_subnode), so acquire non-blockingly like finalization::wakes.
+		let acquired = lock_order::try_advisory_xact(
+			tx,
+			LockResource::AdvisoryThreadWait,
+			LockKey::Uuid(run),
+			vec![SimpleExpr::FunctionCall(
+				"hashtextextended".into_iden(),
+				vec![
+					Expr::value(format!("aidash:thread-wait:{run}")).into(),
+					Expr::value(71_500_644_i64).into(),
+				],
+			)],
 		)
-		.execute(&mut *tx)
 		.await?;
+		if !acquired {
+			return Err(if crate::database::sweep::active() {
+				crate::Error::SweepBusy("Task wake")
+			} else {
+				crate::Error::TransactionPending
+			});
+		}
 		crate::database::native::query(
 			&Query::select()
 				.expr(SimpleExpr::FunctionCall(
@@ -198,7 +205,7 @@ impl RunInput {
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
 	) -> Result<RunContract> {
-		if !super::RunInbox::lock(tx, run).await? {
+		if !super::RunInbox::lock_ordered(tx, run).await? {
 			return Err(Error::NotFound("run".into()));
 		}
 		Self::read_run(tx, run).await
@@ -213,18 +220,19 @@ impl RunInput {
 		row.column(Alias::new("id"))
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("id").eq(Expr::value(run)));
-		if nowait {
-			row.lock(LockType::NoKeyUpdate)
-				.lock_behavior(LockBehavior::Nowait);
-		} else {
-			// lock-wait: foreground ledger writers serialize the exact Run until commit.
-			row.lock(LockType::NoKeyUpdate);
-		}
-		let (sql, values) = row.build(PostgresQueryBuilder);
+		let behavior = nowait.then_some(NonBlocking::Nowait);
 		crate::database::contention::row(
 			"task_executions",
 			run,
-			tx.fetch_optional(&sql, convert_values(values)),
+			lock_order::query_optional(
+				tx,
+				LockResource::TaskExecutions,
+				vec![LockKey::Uuid(run)],
+				LockMode::NoKeyUpdate,
+				behavior,
+				row,
+				None,
+			),
 		)
 		.await?
 		.ok_or_else(|| Error::NotFound("run".into()))?;
@@ -309,12 +317,19 @@ impl RunInput {
 			// which a sender holding the inbox head must not wait for: the
 			// worker takes the Run row first and the head second (#1847).
 			Self::locked_run_with(tx, run_id, true).await?;
-			let (sql, values) = Query::update()
-				.table(Alias::new("task_executions"))
-				.value_expr(Alias::new("ledger_worker_ready"), Expr::value(true))
-				.and_where(Expr::col("id").eq(Expr::value(run_id)))
-				.build(PostgresQueryBuilder);
-			tx.execute(&sql, convert_values(values)).await?;
+			lock_order::execute_update_for_mode(
+				tx,
+				LockResource::TaskExecutions,
+				vec![LockKey::Uuid(run_id)],
+				LockMode::NoKeyUpdate,
+				false,
+				|update| {
+					update
+						.value_expr(Alias::new("ledger_worker_ready"), Expr::value(true))
+						.and_where(Expr::col("id").eq(Expr::value(run_id)));
+				},
+			)
+			.await?;
 		}
 		let (_, used) = Self::with_budget(tx, &run, limit).await?;
 		let reference_only = used.saturating_add(input_size(sender, content)) > limit;

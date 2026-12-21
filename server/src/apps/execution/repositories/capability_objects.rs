@@ -21,20 +21,18 @@ pub(crate) async fn lock_blob(
 	tenant: &str,
 	digest: &str,
 ) -> Result<Option<i64>> {
+	use crate::database::lock_order::{self, LockKey, LockResource};
 	use reinhardt::query::IntoIden;
 	let lock = format!("core-blob:{tenant}:{digest}");
-	crate::database::native::query(
-		&Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				"pg_advisory_xact_lock".into_iden(),
-				vec![SimpleExpr::FunctionCall(
-					"hashtextextended".into_iden(),
-					vec![Expr::value(lock).into(), Expr::value(0_i64).into()],
-				)],
-			))
-			.to_string(PostgresQueryBuilder),
+	lock_order::advisory_xact(
+		tx.as_mut(),
+		LockResource::AdvisoryBlob,
+		LockKey::Text(lock.clone()),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![Expr::value(lock).into(), Expr::value(0_i64).into()],
+		)],
 	)
-	.execute(&mut **tx)
 	.await?;
 	let size = crate::database::native::query_scalar(
 		&Query::select()
@@ -412,15 +410,21 @@ pub(crate) async fn lock_tenant_quota_executor(
 	)
 	.execute(&mut *tx)
 	.await?;
-	let _: String = crate::database::native::query_scalar(
-		&Query::select()
-			.column(Alias::new("tenant"))
-			.from(Alias::new("core_quotas"))
-			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-			.lock(reinhardt::query::LockType::Update)
-			.to_string(PostgresQueryBuilder),
+	let mut quota_query = Query::select();
+	quota_query
+		.column(Alias::new("tenant"))
+		.from(Alias::new("core_quotas"))
+		.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)));
+	let _: String = crate::database::lock_order::scalar_one(
+		&mut *tx,
+		crate::database::lock_order::LockResource::CoreQuotas,
+		vec![crate::database::lock_order::LockKey::Text(
+			tenant.to_owned(),
+		)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		quota_query,
 	)
-	.scalar_one(&mut *tx)
 	.await?;
 	Ok(())
 }
@@ -486,15 +490,15 @@ impl Runtime {
 	) -> Result<()> {
 		let mut tx = pool.begin(&TenancyScope::tenant(tenant)?).await?;
 		let lock = format!("core-upload-quota:{tenant}");
-		crate::database::native::query(
-			&Query::select()
-				.expr(SimpleExpr::CustomWithExpr(
-					"(pg_advisory_xact_lock(hashtextextended(?, 0)))".into(),
-					vec![Expr::value(lock).into()],
-				))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::advisory_xact(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::AdvisoryUploadQuota,
+			crate::database::lock_order::LockKey::Text(lock.clone()),
+			vec![SimpleExpr::FunctionCall(
+				reinhardt::query::IntoIden::into_iden("hashtextextended"),
+				vec![Expr::value(lock).into(), Expr::value(0_i64).into()],
+			)],
 		)
-		.execute(&mut *tx)
 		.await?;
 		// Bound temporary spool usage before its digest is known. Once hashed,
 		// check retained capacity with deduplication before remote upload.
@@ -614,15 +618,15 @@ impl Runtime {
 	) -> Result<bool> {
 		let mut tx = pool.begin(&TenancyScope::tenant(tenant)?).await?;
 		let lock = format!("core-object:{id}");
-		let acquired: bool = crate::database::native::query_scalar(
-			&Query::select()
-				.expr(SimpleExpr::CustomWithExpr(
-					"(pg_try_advisory_xact_lock(hashtextextended(?, 0)))".into(),
-					vec![Expr::value(lock).into()],
-				))
-				.to_string(PostgresQueryBuilder),
+		let acquired = crate::database::lock_order::try_advisory_xact(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::AdvisoryCapabilityObject,
+			crate::database::lock_order::LockKey::Text(lock.clone()),
+			vec![SimpleExpr::FunctionCall(
+				reinhardt::query::IntoIden::into_iden("hashtextextended"),
+				vec![Expr::value(lock).into(), Expr::value(0_i64).into()],
+			)],
 		)
-		.scalar_one(&mut *tx)
 		.await?;
 		if !acquired {
 			return Ok(false);
@@ -633,20 +637,23 @@ impl Runtime {
 			.from("core_blob_uploads")
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.and_where(Expr::col("tenant").eq(tenant));
-		if matches!(release, Release::Expired) {
+		let behavior = if matches!(release, Release::Expired) {
 			// Recheck on the locked version so renewal and adoption fence
 			// stale sweep candidates. Do not block a concurrent publisher.
-			reservation
-				.and_where(transfer::expired())
-				.lock(reinhardt::query::LockType::Update)
-				.lock_behavior(reinhardt::query::LockBehavior::SkipLocked);
+			reservation.and_where(transfer::expired());
+			Some(crate::database::lock_order::NonBlocking::SkipLocked)
 		} else {
-			reservation.lock(reinhardt::query::LockType::Update);
-		}
-		let digest: Option<Option<String>> =
-			crate::database::native::query_scalar(&reservation.to_string(PostgresQueryBuilder))
-				.scalar_optional(&mut *tx)
-				.await?;
+			None
+		};
+		let digest: Option<Option<String>> = crate::database::lock_order::scalar_optional(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::CoreBlobUploads,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::Update,
+			behavior,
+			reservation,
+		)
+		.await?;
 		let hash = match (digest, release) {
 			(None, Release::Expired) => return Ok(false),
 			// A store may finish a put after the expiry sweep. Reconcile that
@@ -657,15 +664,15 @@ impl Runtime {
 		};
 		if let Some(hash) = hash {
 			let lock = format!("core-blob:{tenant}:{hash}");
-			let acquired: bool = crate::database::native::query_scalar(
-				&Query::select()
-					.expr(SimpleExpr::CustomWithExpr(
-						"(pg_try_advisory_xact_lock(hashtextextended(?, 0)))".into(),
-						vec![Expr::value(lock).into()],
-					))
-					.to_string(PostgresQueryBuilder),
+			let acquired = crate::database::lock_order::try_advisory_xact(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::AdvisoryBlob,
+				crate::database::lock_order::LockKey::Text(lock.clone()),
+				vec![SimpleExpr::FunctionCall(
+					reinhardt::query::IntoIden::into_iden("hashtextextended"),
+					vec![Expr::value(lock).into(), Expr::value(0_i64).into()],
+				)],
 			)
-			.scalar_one(&mut *tx)
 			.await?;
 			if !acquired {
 				return Ok(false);
@@ -781,15 +788,15 @@ impl Runtime {
 			}
 			let mut tx = pool.begin(&MAINTENANCE).await?;
 			let lock = format!("core-object:{id}");
-			crate::database::native::query(
-				&Query::select()
-					.expr(SimpleExpr::CustomWithExpr(
-						"(pg_advisory_xact_lock(hashtextextended(?, 0)))".into(),
-						vec![Expr::value(lock).into()],
-					))
-					.to_string(PostgresQueryBuilder),
+			crate::database::lock_order::advisory_xact(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::AdvisoryCapabilityObject,
+				crate::database::lock_order::LockKey::Text(lock.clone()),
+				vec![SimpleExpr::FunctionCall(
+					reinhardt::query::IntoIden::into_iden("hashtextextended"),
+					vec![Expr::value(lock).into(), Expr::value(0_i64).into()],
+				)],
 			)
-			.execute(&mut *tx)
 			.await?;
 			// Re-read after locking because the writer may have replaced the intent.
 			if belongs_to(&entry.path(), tenant, id).await? != Some(true) {
@@ -838,19 +845,17 @@ impl Runtime {
 				continue;
 			};
 			let mut tx = pool.begin(&MAINTENANCE).await?;
-			let acquired: bool = {
-				let query_bind_1 = format!("core-object:{id}");
-				crate::database::native::query_scalar(
-					&Query::select()
-						.expr(SimpleExpr::CustomWithExpr(
-							"(pg_try_advisory_xact_lock(hashtextextended(?, 0)))".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_one(&mut *tx)
-				.await?
-			};
+			let lock = format!("core-object:{id}");
+			let acquired = crate::database::lock_order::try_advisory_xact(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::AdvisoryCapabilityObject,
+				crate::database::lock_order::LockKey::Text(lock.clone()),
+				vec![SimpleExpr::FunctionCall(
+					reinhardt::query::IntoIden::into_iden("hashtextextended"),
+					vec![Expr::value(lock).into(), Expr::value(0_i64).into()],
+				)],
+			)
+			.await?;
 			if !acquired {
 				continue;
 			}
@@ -896,15 +901,15 @@ impl Runtime {
 					.map_err(|_| Error::Conflict("invalid object ownership intent".into()))?;
 				let tenant = intent["tenant"].as_str().ok_or(Error::Forbidden)?;
 				let lock = format!("core-blob:{tenant}:{hash}");
-				let acquired: bool = crate::database::native::query_scalar(
-					&Query::select()
-						.expr(SimpleExpr::CustomWithExpr(
-							"(pg_try_advisory_xact_lock(hashtextextended(?, 0)))".into(),
-							vec![Expr::value(lock).into()],
-						))
-						.to_string(PostgresQueryBuilder),
+				let acquired = crate::database::lock_order::try_advisory_xact(
+					tx.as_mut(),
+					crate::database::lock_order::LockResource::AdvisoryBlob,
+					crate::database::lock_order::LockKey::Text(lock.clone()),
+					vec![SimpleExpr::FunctionCall(
+						reinhardt::query::IntoIden::into_iden("hashtextextended"),
+						vec![Expr::value(lock).into(), Expr::value(0_i64).into()],
+					)],
 				)
-				.scalar_one(&mut *tx)
 				.await?;
 				if !acquired {
 					continue;
@@ -1133,15 +1138,15 @@ impl Runtime {
 		// Ownership survives a database rollback or process crash. The advisory
 		// lock keeps a collector from mistaking an uncommitted object for an orphan.
 		let lock = format!("core-object:{id}");
-		crate::database::native::query(
-			&Query::select()
-				.expr(SimpleExpr::CustomWithExpr(
-					"(pg_advisory_xact_lock(hashtextextended(?, 0)))".into(),
-					vec![Expr::value(lock).into()],
-				))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::advisory_xact(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::AdvisoryCapabilityObject,
+			crate::database::lock_order::LockKey::Text(lock.clone()),
+			vec![SimpleExpr::FunctionCall(
+				reinhardt::query::IntoIden::into_iden("hashtextextended"),
+				vec![Expr::value(lock).into(), Expr::value(0_i64).into()],
+			)],
 		)
-		.execute(&mut *tx)
 		.await?;
 		// Refuse before anything is written for this object. Moving bytes a
 		// Tenant already has into the store is never refused.
@@ -1258,19 +1263,17 @@ impl Runtime {
 			if metadata["digest"].is_string() {
 				continue;
 			}
-			let acquired: bool = {
-				let query_bind_1 = format!("core-object:{id}");
-				crate::database::native::query_scalar(
-					&Query::select()
-						.expr(SimpleExpr::CustomWithExpr(
-							"(pg_try_advisory_xact_lock(hashtextextended(?, 0)))".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_one(&mut **access.tx)
-				.await?
-			};
+			let lock = format!("core-object:{id}");
+			let acquired = crate::database::lock_order::try_advisory_xact(
+				access.tx.as_mut(),
+				crate::database::lock_order::LockResource::AdvisoryCapabilityObject,
+				crate::database::lock_order::LockKey::Text(lock.clone()),
+				vec![SimpleExpr::FunctionCall(
+					reinhardt::query::IntoIden::into_iden("hashtextextended"),
+					vec![Expr::value(lock).into(), Expr::value(0_i64).into()],
+				)],
+			)
+			.await?;
 			if !acquired {
 				continue;
 			}
@@ -1717,29 +1720,35 @@ impl Runtime {
 		.await?;
 		let Some(digest) = digest else { return Ok(()) };
 		let lock = format!("core-blob:{tenant}:{digest}");
-		crate::database::native::query(
-			&Query::select()
-				.expr(SimpleExpr::CustomWithExpr(
-					"(pg_advisory_xact_lock(hashtextextended(?, 0)))".into(),
-					vec![Expr::value(lock).into()],
-				))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::advisory_xact(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::AdvisoryBlob,
+			crate::database::lock_order::LockKey::Text(lock.clone()),
+			vec![SimpleExpr::FunctionCall(
+				reinhardt::query::IntoIden::into_iden("hashtextextended"),
+				vec![Expr::value(lock).into(), Expr::value(0_i64).into()],
+			)],
 		)
-		.execute(&mut **tx)
 		.await?;
-		let object: Option<(i64, String)> = crate::database::native::query_as(
-			&Query::select()
-				.columns([Alias::new("size"), Alias::new("kind")])
-				.from(Alias::new("core_objects"))
-				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
-				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-				.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(&digest)))
-				.lock(reinhardt::query::LockType::Update)
-				.to_string(PostgresQueryBuilder),
+		let mut obj_query = Query::select();
+		obj_query
+			.columns([Alias::new("size"), Alias::new("kind")])
+			.from(Alias::new("core_objects"))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
+			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+			.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(&digest)));
+		let object: Option<(i64, String)> = crate::database::lock_order::query_optional(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::CoreObjects,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			obj_query,
+			None,
 		)
-		.columns(&["size", "kind"])
-		.fetch_optional(&mut **tx)
-		.await?;
+		.await?
+		.map(|row| Ok::<(i64, String), Error>((row.try_get("size")?, row.try_get("kind")?)))
+		.transpose()?;
 		let Some((_size, kind)) = object else {
 			return Ok(());
 		};

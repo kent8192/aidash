@@ -16,7 +16,7 @@ use aidash_domain::{
 };
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait, Func, LockType, Order, PostgresQueryBuilder, Query,
+	Alias, ColumnRef, Expr, ExprTrait, Func, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder,
 };
 use std::{
@@ -296,26 +296,33 @@ pub(crate) async fn reconcile_subnode(
 			// 3. Reconcile unconfirmed EndKind::Node stops (cancelling unclaimed Open
 			// Tasks in-tx, confirming terminal Tasks without grants, and queueing
 			// remote stop_planned_grant RPCs outside this tx).
-			let node_ends: Vec<Uuid> = saved
-				.state
-				.ends_unconfirmed
-				.iter()
-				.filter(|end| end.kind == EndKind::Node)
-				.map(|end| end.id)
-				.collect();
+			let node_ends = crate::database::lock_order::SortedIds::new(
+				saved
+					.state
+					.ends_unconfirmed
+					.iter()
+					.filter(|end| end.kind == EndKind::Node)
+					.map(|end| end.id),
+			);
 			let mut remote_stops = Vec::new();
 			let conductor = saved.runtime.conductor;
-			for task_id in node_ends {
-				let task: Option<Task> = crate::database::query_as(
-					&Query::select()
-						.column(ColumnRef::Asterisk)
-						.from(Alias::new("tasks"))
-						.and_where(Expr::col("id").eq(Expr::value(task_id)))
-						.lock(LockType::Update)
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_optional(&mut **tx)
-				.await?;
+			for task_id in node_ends.iter().copied() {
+				// Earlier journal writes and prior loop iterations' apply_effects
+				// may hold ranks above Tasks (1690), so acquire non-blockingly.
+				let task: Option<Task> =
+					crate::database::lock_order::queries::query_optional_record(
+						&mut **tx,
+						crate::database::lock_order::LockResource::Tasks,
+						vec![crate::database::lock_order::LockKey::Uuid(task_id)],
+						crate::database::lock_order::LockMode::Update,
+						Some(crate::database::lock_order::NonBlocking::Nowait),
+						Query::select()
+							.column(ColumnRef::Asterisk)
+							.from(Alias::new("tasks"))
+							.and_where(Expr::col("id").eq(Expr::value(task_id)))
+							.to_owned(),
+					)
+					.await?;
 				let Some(task) = task else {
 					confirm_node_stop(&mut **tx, &mut saved, task_id, conductor, "CANCELLED")
 						.await?;
@@ -698,40 +705,60 @@ mod tests {
 
 		let old_ts = chrono::Utc::now() - chrono::Duration::minutes(11);
 		let mut tx = store.pool.begin(&scope).await.unwrap();
-		for nt in [node_open_task.id, node_claimed_task.id] {
-			native::query(
-				&Query::update()
-					.table(Alias::new("tasks"))
-					.value(Alias::new("node_handoff_card_id"), card.id)
-					.and_where(Expr::col("id").eq(Expr::value(nt)))
-					.to_string(PostgresQueryBuilder),
+		for nt in
+			crate::database::lock_order::SortedIds::new([node_open_task.id, node_claimed_task.id])
+				.iter()
+				.copied()
+		{
+			crate::database::lock_order::execute_update_for_mode(
+				&mut *tx,
+				crate::database::lock_order::LockResource::Tasks,
+				vec![crate::database::lock_order::LockKey::Uuid(nt)],
+				crate::database::lock_order::LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value(Alias::new("node_handoff_card_id"), card.id)
+						.and_where(Expr::col("id").eq(Expr::value(nt)));
+				},
 			)
-			.execute(&mut *tx)
 			.await
 			.unwrap();
 		}
-		native::query(
-			&Query::update()
-				.table(Alias::new("tasks"))
-				.value(Alias::new("status"), TaskStatus::Running.as_str())
-				.value(Alias::new("owner"), "alice")
-				.and_where(Expr::col("id").eq(Expr::value(node_claimed_task.id)))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(
+				node_claimed_task.id,
+			)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("status"), TaskStatus::Running.as_str())
+					.value(Alias::new("owner"), "alice")
+					.and_where(Expr::col("id").eq(Expr::value(node_claimed_task.id)));
+			},
 		)
-		.execute(&mut *tx)
 		.await
 		.unwrap();
 		// Simulate a worker Run whose phase turned terminal in DB without RunEnded.
-		native::query(
-			&Query::update()
-				.table(Alias::new("task_executions"))
-				.value(Alias::new("phase"), "FAILED")
-				.and_where(Expr::col("id").eq(Expr::value(worker_run.id)))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(worker_run.id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("phase"), "FAILED")
+					.and_where(Expr::col("id").eq(Expr::value(worker_run.id)));
+			},
 		)
-		.execute(&mut *tx)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
+		let mut tx = store.pool.begin(&scope).await.unwrap();
 
 		saved
 			.append_in(

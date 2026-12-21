@@ -103,3 +103,175 @@ pub fn approval_pending(approval_id: Uuid, home: bool) -> serde_json::Value {
 		Default::default(),
 	)
 }
+
+#[allow(
+	dead_code,
+	reason = "Shared fixture targets independently use different Run helpers"
+)]
+pub async fn insert_run(pool: &aidash_server::database::native::Pool, run: &Run) -> Run {
+	use aidash_application::tenancy::TEST_FIXTURE;
+	use aidash_server::database::lock_order::{LockKey, LockResource, execute_fresh_row};
+	use reinhardt::query::{Alias, Expr, Query};
+
+	let enum_text = |value: serde_json::Value| value.as_str().unwrap().to_owned();
+	let mut tx = pool.begin(&TEST_FIXTURE).await.unwrap();
+	execute_fresh_row(
+		&mut *tx,
+		LockResource::TaskExecutions,
+		LockKey::Uuid(run.id),
+		None,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"task_id",
+						"thread_id",
+						"node",
+						"home_node",
+						"agent_id",
+						"agent_version",
+						"phase",
+						"control",
+						"context",
+						"pending",
+						"provider_container",
+						"step",
+						"revision",
+						"causes",
+						"lease_owner",
+						"created_at",
+						"updated_at",
+						"observed_input_seq",
+						"ledger_worker_ready",
+						"semantic_retry_cycle",
+						"control_revision",
+						"control_source",
+						"stdio_session",
+						"outside_versions",
+					]
+					.map(Alias::new),
+				)
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(run.id))
+						.expr(Expr::value(run.tenant.clone()))
+						.expr(Expr::value(run.task_id))
+						.expr(Expr::value(run.thread_id))
+						.expr(Expr::value(run.node.clone()))
+						.expr(Expr::value(run.home_node.clone()))
+						.expr(Expr::value(run.agent_id.clone()))
+						.expr(Expr::value(run.agent_version.clone()))
+						.expr(Expr::value(enum_text(
+							serde_json::to_value(&run.phase).unwrap(),
+						)))
+						.expr(Expr::value(enum_text(
+							serde_json::to_value(&run.control).unwrap(),
+						)))
+						.expr(Expr::value(run.context.0.clone()))
+						.expr(Expr::value(run.pending.0.clone()))
+						.expr(Expr::value(
+							run.provider_container.as_ref().map(|v| v.0.clone()),
+						))
+						.expr(Expr::value(run.step))
+						.expr(Expr::value(run.revision))
+						.expr(Expr::value(run.causes.0.clone()))
+						.expr(Expr::value(run.lease_owner))
+						.expr(Expr::value(run.created_at))
+						.expr(Expr::value(run.updated_at))
+						.expr(Expr::value(run.observed_input_seq))
+						.expr(Expr::value(run.ledger_worker_ready))
+						.expr(Expr::value(run.semantic_retry_cycle))
+						.expr(Expr::value(run.control_revision))
+						.expr(Expr::value(enum_text(
+							serde_json::to_value(&run.control_source).unwrap(),
+						)))
+						.expr(Expr::value(run.stdio_session.as_ref().map(|v| v.0.clone())))
+						.expr(Expr::value(
+							run.outside_versions.as_ref().map(|v| v.0.clone()),
+						))
+						.to_owned(),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	run.clone()
+}
+
+#[allow(
+	dead_code,
+	reason = "Shared fixture targets independently use different Run helpers"
+)]
+pub async fn try_update_run(
+	pool: &aidash_server::database::native::Pool,
+	run: &Run,
+) -> aidash_server::Result<Run> {
+	use aidash_application::tenancy::TEST_FIXTURE;
+	use aidash_server::database::lock_order::{
+		LockKey, LockMode, LockResource, execute_update_for_mode,
+	};
+	use reinhardt::query::{Alias, Expr, ExprTrait as _};
+
+	let enum_text = |value: serde_json::Value| value.as_str().unwrap().to_owned();
+	let mut tx = pool.begin(&TEST_FIXTURE).await?;
+	let result = execute_update_for_mode(
+		&mut *tx,
+		LockResource::TaskExecutions,
+		vec![LockKey::Uuid(run.id)],
+		LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(
+					Alias::new("phase"),
+					enum_text(serde_json::to_value(&run.phase).unwrap()),
+				)
+				.value(
+					Alias::new("control"),
+					enum_text(serde_json::to_value(&run.control).unwrap()),
+				)
+				.value(Alias::new("context"), run.context.0.clone())
+				.value(Alias::new("pending"), run.pending.0.clone())
+				.value(
+					Alias::new("provider_container"),
+					run.provider_container.as_ref().map(|v| v.0.clone()),
+				)
+				.value(Alias::new("step"), run.step)
+				.value(Alias::new("revision"), run.revision)
+				.value(Alias::new("causes"), run.causes.0.clone())
+				.value(Alias::new("lease_owner"), run.lease_owner)
+				.value(Alias::new("updated_at"), run.updated_at)
+				.value(Alias::new("observed_input_seq"), run.observed_input_seq)
+				.value(Alias::new("ledger_worker_ready"), run.ledger_worker_ready)
+				.value(Alias::new("semantic_retry_cycle"), run.semantic_retry_cycle)
+				.value(Alias::new("control_revision"), run.control_revision)
+				.value(
+					Alias::new("control_source"),
+					enum_text(serde_json::to_value(&run.control_source).unwrap()),
+				)
+				.value(
+					Alias::new("stdio_session"),
+					run.stdio_session.as_ref().map(|v| v.0.clone()),
+				)
+				.value(
+					Alias::new("outside_versions"),
+					run.outside_versions.as_ref().map(|v| v.0.clone()),
+				)
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)));
+		},
+	)
+	.await;
+	match result {
+		Ok(_) => {
+			tx.commit().await?;
+			Ok(run.clone())
+		}
+		Err(error) => {
+			let _ = tx.rollback().await;
+			Err(error)
+		}
+	}
+}

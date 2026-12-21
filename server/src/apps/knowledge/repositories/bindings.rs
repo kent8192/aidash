@@ -22,10 +22,29 @@ pub(crate) async fn claimed(
 	if agent.id == aidash_domain::tool::conductor::ID {
 		return Ok(None);
 	}
+	// Discover the Run id unlocked first so we lock by Uuid (matching claim_in's
+	// Update/created entry on task_executions) instead of LockKey::All.
+	let run_id: Option<Uuid> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("task_executions"))
+			.and_where(crate::database::scope::local_home(
+				"task_executions",
+				store.deployment.as_str(),
+			))
+			.and_where(Expr::col("task_id").eq(Expr::value(task)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(lease.tx().as_mut())
+	.await?;
+	let Some(run_id) = run_id else {
+		return Ok(None);
+	};
 	let mut run_query = Query::select();
 	run_query
 		.column(ColumnRef::Asterisk)
 		.from(Alias::new("task_executions"))
+		.and_where(Expr::col("id").eq(Expr::value(run_id)))
 		.and_where(crate::database::scope::local_home(
 			"task_executions",
 			store.deployment.as_str(),
@@ -34,7 +53,7 @@ pub(crate) async fn claimed(
 	let run: Option<aidash_domain::Run> = lock_order::queries::query_optional_record(
 		lease.tx().as_mut(),
 		LockResource::TaskExecutions,
-		vec![LockKey::All],
+		vec![LockKey::Uuid(run_id)],
 		LockMode::Share,
 		None,
 		run_query,

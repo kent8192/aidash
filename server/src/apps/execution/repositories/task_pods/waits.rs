@@ -493,15 +493,21 @@ pub(super) async fn blocks_placement(
 		.column("kind")
 		.from("execution_task_capacity_waits")
 		.and_where(Expr::col("task_id").eq(Expr::value(task)));
-	if matches!(mode, super::PlacementMode::Tool { .. }) {
-		query
-			.lock(reinhardt::query::LockType::Update)
-			.lock_behavior(reinhardt::query::LockBehavior::Nowait);
-	}
-	let kind =
+	let kind: Option<String> = if matches!(mode, super::PlacementMode::Tool { .. }) {
+		crate::database::lock_order::scalar_optional(
+			&mut **tx,
+			crate::database::lock_order::LockResource::ExecutionTaskCapacityWaits,
+			vec![crate::database::lock_order::LockKey::Uuid(task)],
+			crate::database::lock_order::LockMode::Update,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			query,
+		)
+		.await?
+	} else {
 		crate::database::native::query_scalar::<String>(&query.to_string(PostgresQueryBuilder))
 			.scalar_optional(&mut **tx)
-			.await?;
+			.await?
+	};
 	Ok(kind.is_some_and(|kind| kind_blocks_placement(WaitKind::parse(&kind), has_live_pod)))
 }
 

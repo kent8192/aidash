@@ -135,38 +135,41 @@ async fn insert_waiting_run(rig: &Rig, task_id: Uuid) -> Uuid {
 	)
 	.unwrap();
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	crate::database::native::query(
-		&Query::insert()
-			.into_table(Alias::new("task_executions"))
-			.columns([
-				Alias::new("id"),
-				Alias::new("tenant"),
-				Alias::new("task_id"),
-				Alias::new("thread_id"),
-				Alias::new("node"),
-				Alias::new("home_node"),
-				Alias::new("agent_id"),
-				Alias::new("agent_version"),
-				Alias::new("phase"),
-				Alias::new("control"),
-				Alias::new("pending"),
-			])
-			.values_panic([
-				Expr::value(run_id),
-				Expr::value("acme"),
-				Expr::value(task_id),
-				Expr::value(rig.thread),
-				Expr::value(node),
-				Expr::value(home_node),
-				Expr::value("holder"),
-				Expr::value("1"),
-				Expr::value("WAITING"),
-				Expr::value("ACTIVE"),
-				Expr::value(pending),
-			])
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_fresh_row(
+		&mut *tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		crate::database::lock_order::LockKey::Uuid(run_id),
+		None,
+		|insert| {
+			insert
+				.columns([
+					Alias::new("id"),
+					Alias::new("tenant"),
+					Alias::new("task_id"),
+					Alias::new("thread_id"),
+					Alias::new("node"),
+					Alias::new("home_node"),
+					Alias::new("agent_id"),
+					Alias::new("agent_version"),
+					Alias::new("phase"),
+					Alias::new("control"),
+					Alias::new("pending"),
+				])
+				.values_panic([
+					Expr::value(run_id),
+					Expr::value("acme"),
+					Expr::value(task_id),
+					Expr::value(rig.thread),
+					Expr::value(node),
+					Expr::value(home_node),
+					Expr::value("holder"),
+					Expr::value("1"),
+					Expr::value("WAITING"),
+					Expr::value("ACTIVE"),
+					Expr::value(pending),
+				]);
+		},
 	)
-	.execute(&mut *tx)
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();

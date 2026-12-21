@@ -171,13 +171,23 @@ async fn root_available(
 		// Card writers wait their turn on the Card's head (ADR 0222), then on
 		// the Thread row that Task triggers still lock until #1847's PR 4.
 		limit_root_lock(access, deadline).await?;
-		if !crate::apps::execution::models::CardHead::lock(&mut **access.tx, root).await? {
+		if !crate::apps::execution::models::CardHead::lock_ordered(&mut **access.tx, root).await? {
 			return Ok(false);
 		}
 		limit_root_lock(access, deadline).await?;
 		// The Card head above already serializes this Card's writers.
 		// lock-wait: the Thread row is held only by short Task writes.
-		query.lock(reinhardt::query::LockType::NoKeyUpdate);
+		return Ok(crate::database::lock_order::query_optional(
+			&mut **access.tx,
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(root)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			None,
+			query,
+			None,
+		)
+		.await?
+		.is_some());
 	}
 	Ok(native::query(&query.to_string(PostgresQueryBuilder))
 		.fetch_optional(&mut **access.tx)
@@ -1057,16 +1067,20 @@ async fn conduct_inner(
 		// A link the new document drops becomes read-only from now on:
 		// `conducted::read_only` refuses every write to a closed nested Thread,
 		// and its Card's archive and deletion carry it. Keep the first drop time.
-		native::query(
-			&Query::update()
-				.table(Alias::new("threads"))
-				.value(Alias::new("closed_at"), chrono::Utc::now())
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.and_where(Expr::col("closed_at").is_null())
-				.and_where(Expr::col("deleted_at").is_null())
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_update_for_mode(
+			&mut **management.access.tx,
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("closed_at"), chrono::Utc::now())
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.and_where(Expr::col("closed_at").is_null())
+					.and_where(Expr::col("deleted_at").is_null());
+			},
 		)
-		.execute(&mut **management.access.tx)
 		.await?;
 	}
 	runtime.links = links;
@@ -1299,17 +1313,23 @@ async fn park(
 		.await?
 		.last()
 		.map_or(run.observed_input_seq, |i| i.seq);
-	native::query(
-		&Query::update()
-			.table(Alias::new("task_executions"))
-			.value(Alias::new("phase"), "WAITING")
-			.value(Alias::new("observed_input_seq"), observed)
-			.value(Alias::new("pending"), run.stored_pending()?)
-			.value(Alias::new("context"), serde_json::to_value(&run.context)?)
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.to_string(PostgresQueryBuilder),
+	let pending = run.stored_pending()?;
+	let context = serde_json::to_value(&run.context)?;
+	crate::database::lock_order::execute_update_for_mode(
+		&mut **access.tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("phase"), "WAITING")
+				.value(Alias::new("observed_input_seq"), observed)
+				.value(Alias::new("pending"), pending)
+				.value(Alias::new("context"), context)
+				.and_where(Expr::col("id").eq(Expr::value(id)));
+		},
 	)
-	.execute(&mut **access.tx)
 	.await?;
 	f.store
 		.run_event(

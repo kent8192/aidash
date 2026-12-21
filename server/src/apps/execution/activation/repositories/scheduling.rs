@@ -16,8 +16,8 @@ use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::backends::{QueryValue, Row, TransactionExecutor};
 use reinhardt::db::orm::{QueryRow, execution::convert_values};
 use reinhardt::query::{
-	Alias, BinOper, ColumnRef, Condition, Expr, ExprTrait, Func, IntoIden, LockBehavior, LockType,
-	Order, PostgresQueryBuilder, Query, QueryStatementBuilder, SelectStatement, SimpleExpr,
+	Alias, BinOper, ColumnRef, Condition, Expr, ExprTrait, Func, IntoIden, Order,
+	PostgresQueryBuilder, Query, QueryStatementBuilder, SelectStatement, SimpleExpr,
 	types::{OrderExpr, PgBinOper, WindowStatement},
 };
 use serde_json::json;
@@ -280,29 +280,32 @@ impl<E: Executor> Scope<E> {
 			}
 			None => causes.end(TerminalCause::new(TerminalKind::Cancelled)),
 		}
-		let (sql, values) = Query::update()
-			.table(Alias::new("task_executions"))
-			.value(Alias::new("phase"), "WAITING")
-			.value(
-				Alias::new("pending"),
-				aidash_domain::run_state::encode(state, &Default::default())?,
-			)
-			.value(Alias::new("causes"), serde_json::to_value(&causes)?)
-			.value_expr(
-				Alias::new("revision"),
-				Expr::col("revision").add(Expr::value(1_i64)),
-			)
-			.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
-			.value(Alias::new("lease_owner"), None::<Uuid>)
-			.and_where(Expr::col("id").eq(Expr::value(owned.id)))
-			.and_where(Expr::col("revision").eq(Expr::value(owned.revision)))
-			.and_where(Expr::col("lease_owner").eq(Expr::value(token)))
-			.and_where(RunLease::live("task_executions"))
-			.build(PostgresQueryBuilder);
-		self.tx
-			.executor()
-			.execute(&sql, convert_values(values))
-			.await?;
+		let pending = aidash_domain::run_state::encode(state, &Default::default())?;
+		let causes_json = serde_json::to_value(&causes)?;
+		crate::database::lock_order::execute_update_for_mode(
+			self.tx.executor(),
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(owned.id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			false,
+			|update| {
+				update
+					.value(Alias::new("phase"), "WAITING")
+					.value(Alias::new("pending"), pending)
+					.value(Alias::new("causes"), causes_json)
+					.value_expr(
+						Alias::new("revision"),
+						Expr::col("revision").add(Expr::value(1_i64)),
+					)
+					.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
+					.value(Alias::new("lease_owner"), None::<Uuid>)
+					.and_where(Expr::col("id").eq(Expr::value(owned.id)))
+					.and_where(Expr::col("revision").eq(Expr::value(owned.revision)))
+					.and_where(Expr::col("lease_owner").eq(Expr::value(token)))
+					.and_where(RunLease::live("task_executions"));
+			},
+		)
+		.await?;
 		RunLease::release(self.tx.executor(), owned.id, token).await?;
 		Ok(())
 	}
@@ -359,27 +362,36 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 			let waiting = self.capability_waits().await?;
 			metrics::counter!("aidash_activation_capability_skips_total").increment(waiting);
 		}
-		let query = if let Some(id) = target {
+		let rows = if let Some(id) = target {
 			// A notification's exact Run is required. Propagate contention,
 			// never settle or defer the envelope as though the Run vanished.
 			let mut exact = leasable();
 			exact
 				.column(ColumnRef::Asterisk)
 				.cond_where(selectable_by(self.capabilities))
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.lock(LockType::Update)
-				.lock_behavior(LockBehavior::Nowait);
-			exact
+				.and_where(Expr::col("id").eq(Expr::value(id)));
+			crate::database::lock_order::query_all(
+				self.tx.executor(),
+				crate::database::lock_order::LockResource::TaskExecutions,
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				crate::database::lock_order::LockMode::Update,
+				Some(crate::database::lock_order::NonBlocking::Nowait),
+				exact,
+				None,
+				None,
+			)
+			.await?
+			.into_iter()
+			.map(crate::database::native::Row::into_inner)
+			.collect()
 		} else {
-			fair_page(self.capabilities, cursor)
+			let (sql, values) = fair_page(self.capabilities, cursor).build(PostgresQueryBuilder);
+			self.tx
+				.executor()
+				.fetch_all(&sql, convert_values(values))
+				.await
+				.map_err(Error::from)?
 		};
-		let (sql, values) = query.build(PostgresQueryBuilder);
-		let rows = self
-			.tx
-			.executor()
-			.fetch_all(&sql, convert_values(values))
-			.await
-			.map_err(Error::from)?;
 		rows.into_iter()
 			.map(raw)
 			.collect::<Result<Vec<_>>>()
@@ -403,16 +415,19 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 			.column(ColumnRef::Asterisk)
 			.cond_where(selectable_by(self.capabilities))
 			.and_where(Expr::col("id").eq(Expr::value(candidate.metadata.id)))
-			.and_where(Expr::col("revision").eq(Expr::value(candidate.metadata.revision)))
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::SkipLocked);
-		let (sql, values) = query.build(PostgresQueryBuilder);
-		let row = self
-			.tx
-			.executor()
-			.fetch_optional(&sql, convert_values(values))
-			.await
-			.map_err(Error::from)?;
+			.and_where(Expr::col("revision").eq(Expr::value(candidate.metadata.revision)));
+		let row = crate::database::lock_order::query_optional(
+			self.tx.executor(),
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(
+				candidate.metadata.id,
+			)],
+			crate::database::lock_order::LockMode::Update,
+			Some(crate::database::lock_order::NonBlocking::SkipLocked),
+			query,
+			None,
+		)
+		.await?;
 		let Some(row) = row else {
 			// A row that moved or changed eligibility concurrently can
 			// also disappear. Count the skip, never infer a lock owner.
@@ -422,7 +437,7 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 			crate::database::sweep::observe("activation_candidates", candidate.metadata.id, true);
 			return Ok(None);
 		};
-		let run = raw(row).map_err(Error::from)?;
+		let run = raw(row.into_inner()).map_err(Error::from)?;
 		crate::database::sweep::observe("activation_candidates", run.metadata.id, false);
 		Ok(Some(run))
 	}
@@ -664,26 +679,28 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 		self.release_candidate_savepoint()
 			.await
 			.map_err(Error::from)?;
-		let (sql, values) = Query::update()
-			.table(Alias::new("task_executions"))
-			.value(Alias::new("pending"), run.stored_pending()?)
-			.value(Alias::new("lease_owner"), token)
-			.value_expr(
-				Alias::new("revision"),
-				Expr::col("revision").add(Expr::value(1_i64)),
-			)
-			.value(Alias::new("ledger_worker_ready"), true)
-			.and_where(Expr::col("id").eq(Expr::value(run.id)))
-			.and_where(Expr::col("revision").eq(Expr::value(run.revision)))
-			.and_where(worker_context())
-			.returning_all()
-			.build(PostgresQueryBuilder);
-		let Some(row) = self
-			.tx
-			.executor()
-			.fetch_optional(&sql, convert_values(values))
-			.await
-			.map_err(Error::from)?
+		let stored_pending = run.stored_pending()?;
+		let Some(row) = crate::database::lock_order::execute_update_returning_optional(
+			self.tx.executor(),
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(run.id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			|update| {
+				update
+					.value(Alias::new("pending"), stored_pending)
+					.value(Alias::new("lease_owner"), token)
+					.value_expr(
+						Alias::new("revision"),
+						Expr::col("revision").add(Expr::value(1_i64)),
+					)
+					.value(Alias::new("ledger_worker_ready"), true)
+					.and_where(Expr::col("id").eq(Expr::value(run.id)))
+					.and_where(Expr::col("revision").eq(Expr::value(run.revision)))
+					.and_where(worker_context())
+					.returning_all();
+			},
+		)
+		.await?
 		else {
 			// The candidate scan holds this Run's row lock, so its revision
 			// cannot have moved. Roll back rather than delete the lease row just
@@ -722,7 +739,7 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 				.await
 				.map_err(Error::from)?;
 		}
-		Ok(Some(raw(row)?.decode().map_err(Error::from)?))
+		Ok(Some(raw(row.into_inner())?.decode().map_err(Error::from)?))
 	}
 	async fn repair_lease(
 		&mut self,
@@ -739,27 +756,28 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 		self.release_candidate_savepoint()
 			.await
 			.map_err(Error::from)?;
-		let (sql, values) = Query::update()
-			.table(Alias::new("task_executions"))
-			.value(Alias::new("lease_owner"), token)
-			.value_expr(
-				Alias::new("revision"),
-				Expr::col("revision").add(Expr::value(1_i64)),
-			)
-			.value(Alias::new("ledger_worker_ready"), true)
-			.and_where(Expr::col("id").eq(Expr::value(run.id)))
-			.and_where(Expr::col("revision").eq(Expr::value(run.revision)))
-			.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
-			.and_where(Expr::col("control").ne(Expr::value("PAUSED")))
-			.and_where(worker_context())
-			.returning_all()
-			.build(PostgresQueryBuilder);
-		let Some(row) = self
-			.tx
-			.executor()
-			.fetch_optional(&sql, convert_values(values))
-			.await
-			.map_err(Error::from)?
+		let Some(row) = crate::database::lock_order::execute_update_returning_optional(
+			self.tx.executor(),
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(run.id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			|update| {
+				update
+					.value(Alias::new("lease_owner"), token)
+					.value_expr(
+						Alias::new("revision"),
+						Expr::col("revision").add(Expr::value(1_i64)),
+					)
+					.value(Alias::new("ledger_worker_ready"), true)
+					.and_where(Expr::col("id").eq(Expr::value(run.id)))
+					.and_where(Expr::col("revision").eq(Expr::value(run.revision)))
+					.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
+					.and_where(Expr::col("control").ne(Expr::value("PAUSED")))
+					.and_where(worker_context())
+					.returning_all();
+			},
+		)
+		.await?
 		else {
 			// As in `lease`: the scan holds the row lock, so a miss is a bug.
 			return Err(
@@ -767,7 +785,7 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 			);
 		};
 		InferenceUsage::abandon_superseded(self.tx.executor(), run.id, token).await?;
-		Ok(Some(raw(row)?.metadata))
+		Ok(Some(raw(row.into_inner())?.metadata))
 	}
 	async fn invalid_state(
 		&mut self,

@@ -90,11 +90,11 @@ pub async fn advance_provider_retry(store: &Store, run: &mut aidash_domain::Run,
 	else {
 		panic!("expected a Provider Outage Wait: {wait:?}");
 	};
-	let mut tx = store.pool.fixture_driver().begin().await.unwrap();
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	// The scheduler uses PostgreSQL time and the gate uses the server clock.
 	let database_now: chrono::DateTime<chrono::Utc> =
-		sqlx::query_scalar("SELECT CLOCK_TIMESTAMP()")
-			.fetch_one(&mut *tx)
+		aidash_server::database::native::query_scalar("SELECT CLOCK_TIMESTAMP()")
+			.scalar_one(&mut *tx)
 			.await
 			.unwrap();
 	let now = database_now.min(chrono::Utc::now());
@@ -102,40 +102,71 @@ pub async fn advance_provider_retry(store: &Store, run: &mut aidash_domain::Run,
 	if at_bound {
 		*started_at = now - aidash_domain::run_state::OUTAGE_BOUND;
 	}
-	let (outage_id, mut outage): (String, Value) = sqlx::query_as(
-		"SELECT id, state FROM dependency_outages WHERE kind = 'Provider' AND state #>> '{open,representative}' = $1 FOR UPDATE",
+	let row = aidash_server::database::lock_order::query_one(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::DependencyOutages,
+		vec![aidash_server::database::lock_order::LockKey::All],
+		aidash_server::database::lock_order::LockMode::Update,
+		None,
+		reinhardt::query::Query::select()
+			.columns(["id", "state"])
+			.from("dependency_outages")
+			.and_where(reinhardt::query::Expr::col("kind").eq("Provider"))
+			.and_where(
+				reinhardt::query::Expr::cust("state #>> '{open,representative}'")
+					.eq(run.id.to_string()),
+			)
+			.to_owned(),
 	)
-	.bind(run.id.to_string())
-	.fetch_one(&mut *tx)
 	.await
 	.unwrap();
+	let outage_id: String = row.try_get("id").unwrap();
+	let mut outage: Value = row.try_get("state").unwrap();
 	assert_eq!(outage["open"]["reason"].as_str(), cause.as_deref());
 	outage["open"]["due"] = json!(now);
 	if at_bound {
 		outage["open"]["started"] = json!(started_at);
 		outage["open"]["joined"][run.id.to_string()] = json!(started_at);
 	}
-	let updated = sqlx::query("UPDATE dependency_outages SET state = $1 WHERE id = $2")
-		.bind(outage)
-		.bind(outage_id)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
+	let updated = aidash_server::database::native::query(
+		&reinhardt::query::Query::update()
+			.table("dependency_outages")
+			.value("state", outage)
+			.and_where(reinhardt::query::Expr::col("id").eq(outage_id))
+			.to_string(reinhardt::query::PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
 	assert_eq!(updated.rows_affected(), 1);
 
 	let pending = run
 		.worker_snapshot("execution.outage_waiting")
 		.unwrap()
 		.pending;
-	let updated = sqlx::query(
-		"UPDATE task_executions SET pending = $1 WHERE id = $2 AND set_config('aidash.input_ledger_worker','true',true)='true'",
+	let updated = aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("pending", pending)
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(run.id)),
+				)
+				.and_where(
+					reinhardt::query::Expr::cust(
+						"set_config('aidash.input_ledger_worker','true',true)",
+					)
+					.eq("true"),
+				);
+		},
 	)
-	.bind(pending)
-	.bind(run.id)
-	.execute(&mut *tx)
 	.await
 	.unwrap();
-	assert_eq!(updated.rows_affected(), 1);
+	assert_eq!(updated, 1);
 	tx.commit().await.unwrap();
 }
 
@@ -1950,12 +1981,20 @@ pub async fn update_fixture_pending(
 			Expr::value(true).into(),
 		],
 	);
-	let update = Query::update()
-		.table("task_executions")
-		.value_expr("pending", pending)
-		.and_where(Expr::col("id").eq(Expr::value(run)))
-		.and_where(worker.eq("true"))
-		.to_string(PostgresQueryBuilder);
-	let updated = native::query(&update).execute(&mut **tx).await.unwrap();
-	assert_eq!(updated.rows_affected(), 1);
+	let updated = aidash_server::database::lock_order::execute_update_for_mode(
+		&mut **tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr("pending", pending)
+				.and_where(Expr::col("id").eq(Expr::value(run)))
+				.and_where(worker.eq("true"));
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(updated, 1);
 }

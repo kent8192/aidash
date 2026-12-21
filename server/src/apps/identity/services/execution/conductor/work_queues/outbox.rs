@@ -2397,27 +2397,35 @@ mod tests {
 				SeedState::TerminalFailed => {
 					let pending =
 						encode(&RunState::Failed(TerminalState {}), &Default::default()).unwrap();
-					native::query(
-						&Query::update()
-							.table(Alias::new("task_executions"))
-							.value(Alias::new("phase"), "FAILED")
-							.value(Alias::new("pending"), pending)
-							.and_where(Expr::col("id").eq(Expr::value(run.id)))
-							.to_string(PostgresQueryBuilder),
+					crate::database::lock_order::execute_update_for_mode(
+						&mut *tx,
+						crate::database::lock_order::LockResource::TaskExecutions,
+						vec![crate::database::lock_order::LockKey::Uuid(run.id)],
+						crate::database::lock_order::LockMode::NoKeyUpdate,
+						true,
+						|update| {
+							update
+								.value(Alias::new("phase"), "FAILED")
+								.value(Alias::new("pending"), pending)
+								.and_where(Expr::col("id").eq(Expr::value(run.id)));
+						},
 					)
-					.execute(&mut *tx)
 					.await
 					.unwrap();
 				}
 				SeedState::CancelledControl => {
-					native::query(
-						&Query::update()
-							.table(Alias::new("task_executions"))
-							.value(Alias::new("control"), "CANCELLED")
-							.and_where(Expr::col("id").eq(Expr::value(run.id)))
-							.to_string(PostgresQueryBuilder),
+					crate::database::lock_order::execute_update_for_mode(
+						&mut *tx,
+						crate::database::lock_order::LockResource::TaskExecutions,
+						vec![crate::database::lock_order::LockKey::Uuid(run.id)],
+						crate::database::lock_order::LockMode::NoKeyUpdate,
+						true,
+						|update| {
+							update
+								.value(Alias::new("control"), "CANCELLED")
+								.and_where(Expr::col("id").eq(Expr::value(run.id)));
+						},
 					)
-					.execute(&mut *tx)
 					.await
 					.unwrap();
 				}
@@ -2431,15 +2439,19 @@ mod tests {
 						&Default::default(),
 					)
 					.unwrap();
-					native::query(
-						&Query::update()
-							.table(Alias::new("task_executions"))
-							.value(Alias::new("phase"), "TOOL_CALL")
-							.value(Alias::new("pending"), pending)
-							.and_where(Expr::col("id").eq(Expr::value(run.id)))
-							.to_string(PostgresQueryBuilder),
+					crate::database::lock_order::execute_update_for_mode(
+						&mut *tx,
+						crate::database::lock_order::LockResource::TaskExecutions,
+						vec![crate::database::lock_order::LockKey::Uuid(run.id)],
+						crate::database::lock_order::LockMode::NoKeyUpdate,
+						true,
+						|update| {
+							update
+								.value(Alias::new("phase"), "TOOL_CALL")
+								.value(Alias::new("pending"), pending)
+								.and_where(Expr::col("id").eq(Expr::value(run.id)));
+						},
 					)
-					.execute(&mut *tx)
 					.await
 					.unwrap();
 				}
@@ -2453,15 +2465,19 @@ mod tests {
 						&Default::default(),
 					)
 					.unwrap();
-					native::query(
-						&Query::update()
-							.table(Alias::new("task_executions"))
-							.value(Alias::new("phase"), "WAITING")
-							.value(Alias::new("pending"), pending)
-							.and_where(Expr::col("id").eq(Expr::value(run.id)))
-							.to_string(PostgresQueryBuilder),
+					crate::database::lock_order::execute_update_for_mode(
+						&mut *tx,
+						crate::database::lock_order::LockResource::TaskExecutions,
+						vec![crate::database::lock_order::LockKey::Uuid(run.id)],
+						crate::database::lock_order::LockMode::NoKeyUpdate,
+						true,
+						|update| {
+							update
+								.value(Alias::new("phase"), "WAITING")
+								.value(Alias::new("pending"), pending)
+								.and_where(Expr::col("id").eq(Expr::value(run.id)));
+						},
 					)
-					.execute(&mut *tx)
 					.await
 					.unwrap();
 				}
@@ -2764,16 +2780,18 @@ mod tests {
 		let f = fx._database.federation(fx.store.clone());
 		let (mut saved, run, _, id) = held_result(&fx).await;
 		let mut holder = fx.store.pool.begin(&fx.scope).await.unwrap();
-		native::query(
-			&Query::select()
+		crate::database::lock_order::query_one(
+			&mut *holder,
+			crate::database::lock_order::LockResource::AuthorizationExecution,
+			vec![crate::database::lock_order::LockKey::Uuid(run)],
+			crate::database::lock_order::LockMode::Update,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			Query::select()
 				.column(Alias::new("run_id"))
 				.from(Alias::new("authorization_execution"))
 				.and_where(Expr::col("run_id").eq(Expr::value(run)))
-				.lock(reinhardt::query::LockType::Update)
-				.lock_behavior(reinhardt::query::LockBehavior::Nowait)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
 		)
-		.fetch_one(&mut *holder)
 		.await
 		.unwrap();
 

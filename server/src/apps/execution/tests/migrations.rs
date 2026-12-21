@@ -1400,12 +1400,16 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		.await
 		.unwrap();
 	destination.commit().await.unwrap();
-	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&source_pool)
+	let mut tx = aidash_server::database::native::Pool::from(source_pool.clone())
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
-	sqlx::query("INSERT INTO authorization_bundles (tenant,revision,document) VALUES ('acme',1,$1) ON CONFLICT DO NOTHING")
+	aidash_server::database::native::query("INSERT INTO authorization_bundles (tenant,revision,document) VALUES ('acme',1,$1) ON CONFLICT DO NOTHING")
 		.bind(json!({"tenant":"acme","subjects":{"alice":{"kind":"user"},"bob":{"kind":"user"},"local-reader":{"kind":"agent","node":node}},
-            "policies":[{"id":"read-and-post","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]})).execute(&mut *tx).await.unwrap();
+            "policies":[{"id":"read-and-post","effect":"allow","subjects":{"any":true},"actions":["*"],"resources":{"kinds":["*"]}}]}))
+		.execute(&mut *tx)
+		.await
+		.unwrap();
 	// Normal Tenant policy writes record their audit revision at home.
 	let record = Query::insert()
 		.into_table("authorization_revisions")
@@ -1419,52 +1423,65 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 				.to_owned(),
 		)
 		.to_string(PostgresQueryBuilder);
-	sqlx::query(&record).execute(&mut *tx).await.unwrap();
-	sqlx::query("INSERT INTO nodes(name,tenant,label,is_default,created_at,created_by_kind) VALUES ($1,'acme','Source',false,now(),'deployment_administrator')")
-		.bind(&node).execute(&mut *tx).await.unwrap();
+	tx.execute(&record, vec![]).await.unwrap();
+	aidash_server::database::native::query("INSERT INTO nodes(name,tenant,label,is_default,created_at,created_by_kind) VALUES ($1,'acme','Source',false,now(),'deployment_administrator')")
+		.bind(&node)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
 	let register = Query::insert()
 		.into_table(Alias::new("cell_directory_cells"))
 		.columns([Alias::new("name")])
 		.values_panic(["second".to_owned()])
 		.to_string(PostgresQueryBuilder);
-	sqlx::query(&register).execute(&mut *tx).await.unwrap();
+	tx.execute(&register, vec![]).await.unwrap();
 	let space = Uuid::new_v4();
-	sqlx::query("INSERT INTO scratch_spaces(id,tenant,node,name,creator,state,is_default,created_at,last_used_at) VALUES ($1,'acme',$2,'Node Scratch Space','','active',true,now(),now())")
-		.bind(space).bind(&node).execute(&mut *tx).await.unwrap();
+	aidash_server::database::native::query("INSERT INTO scratch_spaces(id,tenant,node,name,creator,state,is_default,created_at,last_used_at) VALUES ($1,'acme',$2,'Node Scratch Space','','active',true,now(),now())")
+		.bind(space)
+		.bind(&node)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
 	let thread = Uuid::new_v4();
-	sqlx::query("INSERT INTO threads(id,tenant,node,scratch_space_id,title,created_by,created_at,revision) VALUES ($1,'acme',$2,$3,'Cell copy','alice',now(),0)")
-		.bind(thread).bind(&node).bind(space).execute(&mut *tx).await.unwrap();
 	// A separate Thread has no terminal Run for the composer to resume.
 	let chat = Uuid::new_v4();
-	let create = Query::insert()
-		.into_table(Alias::new("threads"))
-		.columns([
-			"id",
-			"tenant",
-			"node",
-			"scratch_space_id",
-			"title",
-			"created_by",
-			"created_at",
-			"revision",
-		])
-		.values_expr(
-			[
-				Expr::value(chat),
-				Expr::value("acme"),
-				Expr::value(node.as_str()),
-				Expr::value(space),
-				Expr::value("Moved chat"),
-				Expr::value("alice"),
-				Expr::cust("now()"),
-				Expr::value(0_i64),
-			]
-			.map(Into::into)
-			.to_vec(),
+	let mut seeded_threads = [(thread, "Cell copy"), (chat, "Moved chat")];
+	seeded_threads.sort_by_key(|(id, _)| *id);
+	for (id, title) in seeded_threads {
+		aidash_server::database::lock_order::execute_fresh_row(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Threads,
+			aidash_server::database::lock_order::LockKey::Uuid(id),
+			None,
+			|insert| {
+				insert
+					.columns([
+						"id",
+						"tenant",
+						"node",
+						"scratch_space_id",
+						"title",
+						"created_by",
+						"created_at",
+						"revision",
+					])
+					.from_subquery(
+						Query::select()
+							.expr(Expr::value(id))
+							.expr(Expr::value("acme"))
+							.expr(Expr::value(node.as_str()))
+							.expr(Expr::value(space))
+							.expr(Expr::value(title))
+							.expr(Expr::value("alice"))
+							.expr(Expr::cust("now()"))
+							.expr(Expr::value(0_i64))
+							.to_owned(),
+					);
+			},
 		)
-		.unwrap()
-		.to_string(PostgresQueryBuilder);
-	sqlx::query(&create).execute(&mut *tx).await.unwrap();
+		.await
+		.unwrap();
+	}
 	// Mirror Store::record_thread_tenant_in for both directly seeded Threads.
 	let mut owners = Query::insert();
 	owners
@@ -1473,8 +1490,7 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 	for id in [thread, chat] {
 		owners.values_panic([Expr::value(id), Expr::value("acme"), Expr::value("alice")]);
 	}
-	sqlx::query(&owners.to_string(PostgresQueryBuilder))
-		.execute(&mut *tx)
+	tx.execute(&owners.to_string(PostgresQueryBuilder), vec![])
 		.await
 		.unwrap();
 	let task = Uuid::new_v4();
@@ -1486,12 +1502,83 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		&aidash_domain::run_state::RecoveryState::default(),
 	)
 	.unwrap();
-	sqlx::query("INSERT INTO tasks (id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,'acme',$2,'Finished','Cell probe','COMPLETED',1,'alice')")
-		.bind(task).bind(thread).execute(&mut *tx).await.unwrap();
-	sqlx::query("INSERT INTO task_executions (id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,pending,revision) VALUES ($1,'acme',$2,$3,$4,$5,'fixture','1.0.0','COMPLETED',$6,1)")
-		.bind(run).bind(task).bind(thread).bind(&node).bind(format!("aidash://manage-fixture/{node}")).bind(pending).execute(&mut *tx).await.unwrap();
-	sqlx::query("INSERT INTO thread_queue_limits (tenant,thread_id,queue,max_concurrency,why_limit,revision,updated_by,updated_at) VALUES ('acme',$1,'big',2,'Renderer quota',1,'alice',now())")
-		.bind(thread).execute(&mut *tx).await.unwrap();
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		aidash_server::database::lock_order::LockKey::Uuid(task),
+		None,
+		|insert| {
+			insert
+				.columns([
+					"id",
+					"tenant",
+					"thread_id",
+					"title",
+					"description",
+					"status",
+					"revision",
+					"created_by",
+				])
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(task))
+						.expr(Expr::value("acme"))
+						.expr(Expr::value(thread))
+						.expr(Expr::value("Finished"))
+						.expr(Expr::value("Cell probe"))
+						.expr(Expr::value("COMPLETED"))
+						.expr(Expr::value(1_i64))
+						.expr(Expr::value("alice"))
+						.to_owned(),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		aidash_server::database::lock_order::LockKey::Uuid(run),
+		None,
+		|insert| {
+			insert
+				.columns([
+					"id",
+					"tenant",
+					"task_id",
+					"thread_id",
+					"node",
+					"home_node",
+					"agent_id",
+					"agent_version",
+					"phase",
+					"pending",
+					"revision",
+				])
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(run))
+						.expr(Expr::value("acme"))
+						.expr(Expr::value(task))
+						.expr(Expr::value(thread))
+						.expr(Expr::value(node.as_str()))
+						.expr(Expr::value(format!("aidash://manage-fixture/{node}")))
+						.expr(Expr::value("fixture"))
+						.expr(Expr::value("1.0.0"))
+						.expr(Expr::value("COMPLETED"))
+						.expr(Expr::value(pending))
+						.expr(Expr::value(1_i64))
+						.to_owned(),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	aidash_server::database::native::query("INSERT INTO thread_queue_limits (tenant,thread_id,queue,max_concurrency,why_limit,revision,updated_by,updated_at) VALUES ('acme',$1,'big',2,'Renderer quota',1,'alice',now())")
+		.bind(thread)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
 	// Cross the page boundary with identical first and second PK components.
 	let mut queues = Query::insert();
 	queues
@@ -1527,14 +1614,77 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 			)
 			.unwrap();
 	}
-	sqlx::query(&queues.to_string(PostgresQueryBuilder))
-		.execute(&mut *tx)
+	tx.execute(&queues.to_string(PostgresQueryBuilder), vec![])
 		.await
 		.unwrap();
-	sqlx::query("INSERT INTO memory_banks (id,home,tenant,thread_id,revision) VALUES ($1,'aidash://manage-fixture','acme',$2,1)")
-		.bind(bank).bind(thread).execute(&mut *tx).await.unwrap();
-	sqlx::query("INSERT INTO memory_units (id,tenant,bank_id,revision,text,kind,learning,verification,entities,evidence,links,learned_at,updated_at,deleted,stale) VALUES ($1,'acme',$2,1,'cellverification','world','fact','supported','[]','[]','[]',now(),now(),false,false)")
-		.bind(unit).bind(bank).execute(&mut *tx).await.unwrap();
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::MemoryBanks,
+		aidash_server::database::lock_order::LockKey::Uuid(bank),
+		None,
+		|insert| {
+			insert
+				.columns(["id", "home", "tenant", "thread_id", "revision"])
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(bank))
+						.expr(Expr::value("aidash://manage-fixture"))
+						.expr(Expr::value("acme"))
+						.expr(Expr::value(thread))
+						.expr(Expr::value(1_i64))
+						.to_owned(),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::MemoryUnits,
+		aidash_server::database::lock_order::LockKey::Uuid(unit),
+		None,
+		|insert| {
+			insert
+				.columns([
+					"id",
+					"tenant",
+					"bank_id",
+					"revision",
+					"text",
+					"kind",
+					"learning",
+					"verification",
+					"entities",
+					"evidence",
+					"links",
+					"learned_at",
+					"updated_at",
+					"deleted",
+					"stale",
+				])
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(unit))
+						.expr(Expr::value("acme"))
+						.expr(Expr::value(bank))
+						.expr(Expr::value(1_i64))
+						.expr(Expr::value("cellverification"))
+						.expr(Expr::value("world"))
+						.expr(Expr::value("fact"))
+						.expr(Expr::value("supported"))
+						.expr(Expr::value(json!([])))
+						.expr(Expr::value(json!([])))
+						.expr(Expr::value(json!([])))
+						.expr(Expr::cust("now()"))
+						.expr(Expr::cust("now()"))
+						.expr(Expr::value(false))
+						.expr(Expr::value(false))
+						.to_owned(),
+				);
+		},
+	)
+	.await
+	.unwrap();
 	tx.commit().await.unwrap();
 
 	let mut settings = settings::settings_for(&first_db.server_url);
@@ -1679,38 +1829,57 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 			.await
 			.unwrap();
 	assert_eq!(placement, (node.clone(), thread));
-	let update = Query::update()
-		.table(Alias::new("threads"))
-		.value("title", "changed")
-		.and_where(Expr::col("id").eq(Expr::value(thread)))
-		.to_string(PostgresQueryBuilder);
-	// A staged destination cannot accept a local writer.
-	let error = sqlx::query(&update).execute(&mut *tx).await.unwrap_err();
-	assert_eq!(
-		error.as_database_error().unwrap().code().as_deref(),
-		Some("55000")
-	);
 	tx.rollback().await.unwrap();
-	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&source_pool)
+	// A staged destination cannot accept a local writer.
+	let mut staged = aidash_server::database::native::Pool::from(pool.clone())
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
-	let changed = sqlx::query("UPDATE threads SET title='changed' WHERE id=$1")
-		.bind(thread)
-		.execute(&mut *tx)
+	let error = aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *staged,
+		aidash_server::database::lock_order::LockResource::Threads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(thread)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("title", "changed")
+				.and_where(Expr::col("id").eq(Expr::value(thread)));
+		},
+	)
+	.await
+	.unwrap_err();
+	assert!(error.has_database_code("55000"), "{error:?}");
+	staged.rollback().await.unwrap();
+	let mut tx = aidash_server::database::native::Pool::from(source_pool.clone())
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
-	assert_eq!(changed.rows_affected(), 1);
+	let changed = aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Threads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(thread)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("title", "changed")
+				.and_where(Expr::col("id").eq(Expr::value(thread)));
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(changed, 1);
 	// The final snapshot must also remove a whole table of staged rows.
 	let drop_queues = Query::delete()
 		.from_table(Alias::new("thread_queue_limits"))
 		.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 		.to_string(PostgresQueryBuilder);
 	assert_eq!(
-		sqlx::query(&drop_queues)
-			.execute(&mut *tx)
+		tx.execute(&drop_queues, vec![])
 			.await
 			.unwrap()
-			.rows_affected(),
+			.rows_affected,
 		65
 	);
 	tx.commit().await.unwrap();
@@ -2779,15 +2948,28 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 	let (created, updated): (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>) =
 		sqlx::query_as(&select).fetch_one(&pool).await.unwrap();
 	assert_eq!((created, updated), (old_time, old_time));
-	let update = Query::update()
-		.table(Alias::new("task_executions"))
-		.value(
-			Alias::new("updated_at"),
-			old_time + chrono::Duration::days(1),
-		)
-		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run_id)))
-		.to_string(PostgresQueryBuilder);
-	fixture.connection.execute(&update, vec![]).await.unwrap();
+	let mut update_tx = aidash_server::database::native::Pool::from(pool.clone())
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *update_tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run_id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(
+					Alias::new("updated_at"),
+					old_time + chrono::Duration::days(1),
+				)
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run_id)));
+		},
+	)
+	.await
+	.unwrap();
+	update_tx.commit().await.unwrap();
 	let (created, updated): (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>) =
 		sqlx::query_as(&select).fetch_one(&pool).await.unwrap();
 	assert_eq!(created, old_time);
@@ -3435,6 +3617,62 @@ async fn remove_agent_cluster_migrates_registry_drafts_requests_and_generation_t
 	tx.rollback().await.unwrap();
 }
 
+async fn try_insert_direct_thread(
+	connection: &BackendConnection,
+	thread: &Thread,
+) -> aidash_server::Result<()> {
+	let pool =
+		aidash_server::database::native::Pool::from(connection.clone().into_postgres().unwrap());
+	let mut tx = pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await?;
+	let result = aidash_server::database::lock_order::execute_fresh_row(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Threads,
+		aidash_server::database::lock_order::LockKey::Uuid(thread.id),
+		None,
+		|insert| {
+			insert
+				.columns([
+					"id",
+					"tenant",
+					"node",
+					"scratch_space_id",
+					"title",
+					"created_by",
+					"revision",
+					"scratch_wipe_requested",
+					"conducted",
+					"node_readable",
+					"card_number",
+				])
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(thread.id))
+						.expr(Expr::value(thread.tenant.clone()))
+						.expr(Expr::value(thread.node.clone()))
+						.expr(Expr::value(thread.scratch_space_id))
+						.expr(Expr::value(thread.title.clone()))
+						.expr(Expr::value(thread.created_by.clone()))
+						.expr(Expr::value(thread.revision))
+						.expr(Expr::value(thread.scratch_wipe_requested))
+						.expr(Expr::value(thread.conducted))
+						.expr(Expr::value(thread.node_readable))
+						.expr(Expr::value(thread.card_number))
+						.to_owned(),
+				);
+		},
+	)
+	.await;
+	match result {
+		Ok(_) => tx.commit().await,
+		Err(error) => {
+			let _ = tx.rollback().await;
+			Err(error)
+		}
+	}
+}
+
 fn direct_thread(scratch_space_id: Uuid, title: &str) -> Thread {
 	Thread::build()
 		.scratch_space(scratch_space_id)
@@ -3574,8 +3812,7 @@ async fn native_migrations_build_a_fresh_schema_and_preserve_records_on_replay(
 	fixture.tenant_root("acme").await;
 	let scratch_space_id = fixture.scratch_space("acme").await;
 	let workspace = direct_thread(scratch_space_id, "After native migration");
-	Thread::objects()
-		.create_with_conn(&mut connection, &workspace)
+	try_insert_direct_thread(&fixture.connection, &workspace)
 		.await
 		.unwrap();
 	fixture.migrate().await;
@@ -4157,8 +4394,7 @@ async fn management_refuses_fake_baseline_rollback_without_changing_data_or_hist
 	fixture.tenant_root("acme").await;
 	let scratch_space_id = fixture.scratch_space("acme").await;
 	let workspace = direct_thread(scratch_space_id, "Retained");
-	Thread::objects()
-		.create_with_conn(&mut lease.handle(), &workspace)
+	try_insert_direct_thread(&fixture.connection, &workspace)
 		.await
 		.unwrap();
 	let before = recorded_keys(&fixture.connection).await;
@@ -4494,8 +4730,7 @@ async fn escaped_whitespace_checks_still_reject_blank_content(
 	let scratch_space_id = fixture.scratch_space("acme").await;
 	let workspace = direct_thread(scratch_space_id, whitespace);
 	// Act
-	let error = Thread::objects()
-		.create_with_conn(&mut lease.handle(), &workspace)
+	let error = try_insert_direct_thread(&fixture.connection, &workspace)
 		.await
 		.unwrap_err();
 	// Assert: retain PostgreSQL's frozen nonblank constraint, not only model validation.
@@ -8990,38 +9225,54 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 		])
 		.to_string(PostgresQueryBuilder);
 	fixture.connection.execute(&insert, vec![]).await.unwrap();
+	let migration_pool = aidash_server::database::native::Pool::from(
+		fixture.connection.clone().into_postgres().unwrap(),
+	);
 	for (creator, created_at) in [
 		("early", "2020-01-01T00:00:00Z"),
 		("late", "2021-01-01T00:00:00Z"),
 	] {
-		let sql = Query::insert()
-			.into_table(Alias::new("tasks"))
-			.columns(
-				[
-					"id",
-					"tenant",
-					"workspace_id",
-					"title",
-					"description",
-					"created_by",
-					"created_at",
-				]
-				.map(Alias::new),
-			)
-			.values_panic::<_, reinhardt::query::Value>([
-				Uuid::new_v4().into(),
-				tenant.into(),
-				task_workspace.into(),
-				"Task".into(),
-				"Upgrade".into(),
-				creator.into(),
-				chrono::DateTime::parse_from_rfc3339(created_at)
-					.unwrap()
-					.with_timezone(&chrono::Utc)
-					.into(),
-			])
-			.to_string(PostgresQueryBuilder);
-		fixture.connection.execute(&sql, vec![]).await.unwrap();
+		let task_id = Uuid::new_v4();
+		let created_at = chrono::DateTime::parse_from_rfc3339(created_at)
+			.unwrap()
+			.with_timezone(&chrono::Utc);
+		let mut tx = migration_pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		aidash_server::database::lock_order::execute_fresh_row(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Tasks,
+			aidash_server::database::lock_order::LockKey::Uuid(task_id),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"workspace_id",
+							"title",
+							"description",
+							"created_by",
+							"created_at",
+						]
+						.map(Alias::new),
+					)
+					.values_panic::<_, reinhardt::query::Value>([
+						task_id.into(),
+						tenant.into(),
+						task_workspace.into(),
+						"Task".into(),
+						"Upgrade".into(),
+						creator.into(),
+						created_at.into(),
+					]);
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
 	}
 
 	// A conversation-created Workspace receives its own space and binds all conversations to it.
@@ -9783,31 +10034,43 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 	let scratch = fixture.scratch_space(tenant).await;
 	let (thread, area) = (Uuid::new_v4(), Uuid::new_v4());
 	let pool = fixture.connection.clone().into_postgres().unwrap();
-	let insert_thread = Query::insert()
-		.into_table(Alias::new("threads"))
-		.columns(
-			[
-				"id",
-				"tenant",
-				"node",
-				"title",
-				"revision",
-				"scratch_space_id",
-				"created_by",
-			]
-			.map(Alias::new),
-		)
-		.values_panic::<_, reinhardt::query::Value>([
-			thread.into(),
-			tenant.into(),
-			node.clone().into(),
-			"Area queue".into(),
-			0_i64.into(),
-			scratch.into(),
-			"alice".into(),
-		])
-		.to_string(PostgresQueryBuilder);
-	sqlx::query(&insert_thread).execute(&pool).await.unwrap();
+	let mut seed_tx = aidash_server::database::native::Pool::from(pool.clone())
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *seed_tx,
+		aidash_server::database::lock_order::LockResource::Threads,
+		aidash_server::database::lock_order::LockKey::Uuid(thread),
+		None,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"node",
+						"title",
+						"revision",
+						"scratch_space_id",
+						"created_by",
+					]
+					.map(Alias::new),
+				)
+				.values_panic::<_, reinhardt::query::Value>([
+					thread.into(),
+					tenant.into(),
+					node.clone().into(),
+					"Area queue".into(),
+					0_i64.into(),
+					scratch.into(),
+					"alice".into(),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	seed_tx.commit().await.unwrap();
 	sqlx::query("INSERT INTO core_areas (id, tenant, home_node, agent_id, owner, thread_id, state) VALUES ($1, $2, $3, 'agent', 'alice', $4, 'active')")
 		.bind(area).bind(tenant).bind(&home).bind(thread).execute(&pool).await.unwrap();
 	let states = [
@@ -9820,15 +10083,58 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 	];
 	for ((phase, control, reason, leased), sequence) in states.into_iter().zip(1_i64..) {
 		let run = Uuid::new_v4();
-		sqlx::query(
-			"INSERT INTO task_executions (id, tenant, task_id, thread_id, node, home_node, agent_id, agent_version, phase, control, pending, lease_owner, lease_until)
-			 VALUES ($1, $2, $3, $4, $5, $6, 'agent', '1', $7, $8, $9, $10, $11)",
+		let mut run_tx = aidash_server::database::native::Pool::from(pool.clone())
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		aidash_server::database::lock_order::execute_fresh_row(
+			&mut *run_tx,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			aidash_server::database::lock_order::LockKey::Uuid(run),
+			None,
+			|insert| {
+				insert
+					.columns([
+						"id",
+						"tenant",
+						"task_id",
+						"thread_id",
+						"node",
+						"home_node",
+						"agent_id",
+						"agent_version",
+						"phase",
+						"control",
+						"pending",
+						"lease_owner",
+						"lease_until",
+					])
+					.from_subquery(
+						Query::select()
+							.expr(Expr::value(run))
+							.expr(Expr::value(tenant))
+							.expr(Expr::value(Uuid::new_v4()))
+							.expr(Expr::value(thread))
+							.expr(Expr::value(node.as_str()))
+							.expr(Expr::value(home.as_str()))
+							.expr(Expr::value("agent"))
+							.expr(Expr::value("1"))
+							.expr(Expr::value(phase))
+							.expr(Expr::value(control))
+							.expr(Expr::value(
+								json!({"data": {"reason": reason}, "state_version": 1}),
+							))
+							.expr(Expr::value(leased.then(Uuid::new_v4)))
+							.expr(Expr::value(
+								leased.then(|| chrono::Utc::now() + chrono::Duration::minutes(5)),
+							))
+							.to_owned(),
+					);
+			},
 		)
-		.bind(run).bind(tenant).bind(Uuid::new_v4()).bind(thread).bind(&node).bind(&home)
-		.bind(phase).bind(control).bind(json!({"data": {"reason": reason}, "state_version": 1}))
-		.bind(leased.then(Uuid::new_v4))
-		.bind(leased.then(|| chrono::Utc::now() + chrono::Duration::minutes(5)))
-		.execute(&pool).await.unwrap();
+		.await
+		.unwrap();
+		run_tx.commit().await.unwrap();
 		sqlx::query(
 			"INSERT INTO core_runs (run_id, area_id, sequence, tenant) VALUES ($1, $2, $3, $4)",
 		)
@@ -10091,33 +10397,45 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 	let scratch_space_id = fixture.scratch_space("area-merge").await;
 	let thread = Uuid::new_v4();
 	let execute = async |sql: String| fixture.connection.execute(&sql, vec![]).await.unwrap();
-	execute(
-		Query::insert()
-			.into_table(Alias::new("threads"))
-			.columns(
-				[
-					"id",
-					"tenant",
-					"node",
-					"title",
-					"revision",
-					"scratch_space_id",
-					"created_by",
-				]
-				.map(Alias::new),
-			)
-			.values_panic::<_, reinhardt::query::Value>([
-				thread.into(),
-				"area-merge".into(),
-				node.clone().into(),
-				"Merge".into(),
-				0_i64.into(),
-				scratch_space_id.into(),
-				"alice".into(),
-			])
-			.to_string(PostgresQueryBuilder),
+	let mut thread_tx = aidash_server::database::native::Pool::from(
+		fixture.connection.clone().into_postgres().unwrap(),
 	)
-	.await;
+	.begin(&aidash_application::tenancy::TEST_FIXTURE)
+	.await
+	.unwrap();
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *thread_tx,
+		aidash_server::database::lock_order::LockResource::Threads,
+		aidash_server::database::lock_order::LockKey::Uuid(thread),
+		None,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"node",
+						"title",
+						"revision",
+						"scratch_space_id",
+						"created_by",
+					]
+					.map(Alias::new),
+				)
+				.values_panic::<_, reinhardt::query::Value>([
+					thread.into(),
+					"area-merge".into(),
+					node.clone().into(),
+					"Merge".into(),
+					0_i64.into(),
+					scratch_space_id.into(),
+					"alice".into(),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	thread_tx.commit().await.unwrap();
 	let (active, retained) = (Uuid::from_u128(1), Uuid::from_u128(u128::MAX));
 	for (area, state, next_sequence) in [(active, "active", 3_i64), (retained, "retained", 2)] {
 		execute(
@@ -11261,23 +11579,83 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 	let pool = fixture.connection.clone().into_postgres().unwrap();
 	let node = aidash_domain::nodes::NodeName::derived(tenant).to_string();
 	let (thread, run, historical) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-	sqlx::query(
-		"INSERT INTO threads (id, tenant, node, title, revision, scratch_space_id, created_by)
-		 VALUES ($1, $2, $3, 'Pre-upgrade', 0, $4, 'alice')",
+	let mut seed_tx = aidash_server::database::native::Pool::from(pool.clone())
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *seed_tx,
+		aidash_server::database::lock_order::LockResource::Threads,
+		aidash_server::database::lock_order::LockKey::Uuid(thread),
+		None,
+		|insert| {
+			insert
+				.columns([
+					"id",
+					"tenant",
+					"node",
+					"title",
+					"revision",
+					"scratch_space_id",
+					"created_by",
+				])
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(thread))
+						.expr(Expr::value(tenant))
+						.expr(Expr::value(node.as_str()))
+						.expr(Expr::value("Pre-upgrade"))
+						.expr(Expr::value(0_i64))
+						.expr(Expr::value(scratch))
+						.expr(Expr::value("alice"))
+						.to_owned(),
+				);
+		},
 	)
-	.bind(thread)
-	.bind(tenant)
-	.bind(&node)
-	.bind(scratch)
-	.execute(&pool)
 	.await
 	.unwrap();
-	sqlx::query(
-		"INSERT INTO task_executions (id, tenant, task_id, thread_id, node, home_node, agent_id, agent_version, phase, control, pending)
-		 VALUES ($1, $2, $3, $4, $5, $6, 'agent', '1', 'WAITING', 'ACTIVE', $7)",
-	).bind(run).bind(tenant).bind(Uuid::new_v4()).bind(thread).bind(&node)
-	 .bind(format!("aidash://migration/{node}")).bind(json!({"data":{"reason":"task_wait"},"state_version":1}))
-	 .execute(&pool).await.unwrap();
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *seed_tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		aidash_server::database::lock_order::LockKey::Uuid(run),
+		None,
+		|insert| {
+			insert
+				.columns([
+					"id",
+					"tenant",
+					"task_id",
+					"thread_id",
+					"node",
+					"home_node",
+					"agent_id",
+					"agent_version",
+					"phase",
+					"control",
+					"pending",
+				])
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(run))
+						.expr(Expr::value(tenant))
+						.expr(Expr::value(Uuid::new_v4()))
+						.expr(Expr::value(thread))
+						.expr(Expr::value(node.as_str()))
+						.expr(Expr::value(format!("aidash://migration/{node}")))
+						.expr(Expr::value("agent"))
+						.expr(Expr::value("1"))
+						.expr(Expr::value("WAITING"))
+						.expr(Expr::value("ACTIVE"))
+						.expr(Expr::value(
+							json!({"data":{"reason":"task_wait"},"state_version":1}),
+						))
+						.to_owned(),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	seed_tx.commit().await.unwrap();
 	sqlx::query(
 		"INSERT INTO inference_usage
 		 (attempt_id, tenant, run_id, lease_token, response_epoch, model_id, model_version,
@@ -11458,31 +11836,48 @@ async fn card_numbers_follow_creation_order_and_continue_after_upgrade(
 	fixture.tenant_root(tenant).await;
 	let scratch = fixture.scratch_space(tenant).await;
 	let node = aidash_domain::nodes::NodeName::derived(tenant);
-	let insert =
-		"INSERT INTO threads (tenant, node, title, scratch_space_id, created_by, id, created_at)
-                  VALUES ($1, $2, 'Card', $3, 'alice', $4, to_timestamp($5))";
+	let insert_card = async |id: u128, at: f64| -> Result<(), aidash_server::Error> {
+		let card_id = Uuid::from_u128(id);
+		let mut tx = aidash_server::database::native::Pool::from(pool.clone())
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await?;
+		aidash_server::database::lock_order::execute_fresh_row(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Threads,
+			aidash_server::database::lock_order::LockKey::Uuid(card_id),
+			None,
+			|insert| {
+				insert
+					.columns([
+						"tenant",
+						"node",
+						"title",
+						"scratch_space_id",
+						"created_by",
+						"id",
+						"created_at",
+					])
+					.from_subquery(
+						Query::select()
+							.expr(Expr::value(tenant))
+							.expr(Expr::value(node.as_str()))
+							.expr(Expr::value("Card"))
+							.expr(Expr::value(scratch))
+							.expr(Expr::value("alice"))
+							.expr(Expr::value(card_id))
+							.expr(Expr::cust(format!("to_timestamp({at})")))
+							.to_owned(),
+					);
+			},
+		)
+		.await?;
+		tx.commit().await
+	};
 	for (id, at) in [(2, 1.0_f64), (3, 0.0), (1, 1.0)] {
-		sqlx::query(insert)
-			.bind(tenant)
-			.bind(node.as_str())
-			.bind(scratch)
-			.bind(Uuid::from_u128(id))
-			.bind(at)
-			.execute(&pool)
-			.await
-			.unwrap();
+		insert_card(id, at).await.unwrap();
 	}
 	fixture.migrate().await;
-	let insert_next = |id| {
-		sqlx::query(insert)
-			.bind(tenant)
-			.bind(node.as_str())
-			.bind(scratch)
-			.bind(Uuid::from_u128(id))
-			.bind(0.0_f64)
-			.execute(&pool)
-	};
-	let (first, second) = tokio::join!(insert_next(4), insert_next(5));
+	let (first, second) = tokio::join!(insert_card(4, 0.0), insert_card(5, 0.0));
 	first.unwrap();
 	second.unwrap();
 	let cards: Vec<(Uuid, i64, bool)> = sqlx::query_as(
@@ -11669,26 +12064,89 @@ async fn unrecorded_calls_backfill_only_ended_runs_and_reverse(
 	let scratch = fixture.scratch_space(tenant).await;
 	let thread = Uuid::new_v4();
 	let pool = fixture.connection.clone().into_postgres().unwrap();
-	sqlx::query(
-		"INSERT INTO threads (id, tenant, node, title, revision, scratch_space_id, created_by) VALUES ($1, $2, $3, 'Unrecorded', 0, $4, 'alice')",
+	let mut seed_tx = aidash_server::database::native::Pool::from(pool.clone())
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *seed_tx,
+		aidash_server::database::lock_order::LockResource::Threads,
+		aidash_server::database::lock_order::LockKey::Uuid(thread),
+		None,
+		|insert| {
+			insert
+				.columns([
+					"id",
+					"tenant",
+					"node",
+					"title",
+					"revision",
+					"scratch_space_id",
+					"created_by",
+				])
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(thread))
+						.expr(Expr::value(tenant))
+						.expr(Expr::value(node.as_str()))
+						.expr(Expr::value("Unrecorded"))
+						.expr(Expr::value(0_i64))
+						.expr(Expr::value(scratch))
+						.expr(Expr::value("alice"))
+						.to_owned(),
+				);
+		},
 	)
-	.bind(thread)
-	.bind(tenant)
-	.bind(&node)
-	.bind(scratch)
-	.execute(&pool)
 	.await
 	.unwrap();
+	seed_tx.commit().await.unwrap();
 	let mut keys = Vec::new();
 	for phase in ["FAILED", "TOOL_CALL"] {
 		let run = Uuid::new_v4();
-		sqlx::query(
-			"INSERT INTO task_executions (id, tenant, task_id, thread_id, node, home_node, agent_id, agent_version, phase, control, pending)
-			 VALUES ($1, $2, $3, $4, $5, $6, 'agent', '1', $7, 'ACTIVE', $8)",
+		let mut run_tx = aidash_server::database::native::Pool::from(pool.clone())
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		aidash_server::database::lock_order::execute_fresh_row(
+			&mut *run_tx,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			aidash_server::database::lock_order::LockKey::Uuid(run),
+			None,
+			|insert| {
+				insert
+					.columns([
+						"id",
+						"tenant",
+						"task_id",
+						"thread_id",
+						"node",
+						"home_node",
+						"agent_id",
+						"agent_version",
+						"phase",
+						"control",
+						"pending",
+					])
+					.from_subquery(
+						Query::select()
+							.expr(Expr::value(run))
+							.expr(Expr::value(tenant))
+							.expr(Expr::value(Uuid::new_v4()))
+							.expr(Expr::value(thread))
+							.expr(Expr::value(node.as_str()))
+							.expr(Expr::value(home.as_str()))
+							.expr(Expr::value("agent"))
+							.expr(Expr::value("1"))
+							.expr(Expr::value(phase))
+							.expr(Expr::value("ACTIVE"))
+							.expr(Expr::value(json!({"data": {}, "state_version": 1})))
+							.to_owned(),
+					);
+			},
 		)
-		.bind(run).bind(tenant).bind(Uuid::new_v4()).bind(thread).bind(&node).bind(&home)
-		.bind(phase).bind(json!({"data": {}, "state_version": 1}))
-		.execute(&pool).await.unwrap();
+		.await
+		.unwrap();
+		run_tx.commit().await.unwrap();
 		let key = format!("{run}:0:0");
 		sqlx::query(
 			"INSERT INTO invocations (idempotency_key, run_id, tool, input, status, replay_safe, tenant) VALUES ($1, $2, 'thread_read', '{}', 'STARTED', true, $3)",
@@ -11801,33 +12259,45 @@ async fn unreadable_topologies_are_dropped(#[future] fresh_database: MigrationFi
 	};
 	let (old, current) = (Uuid::new_v4(), Uuid::new_v4());
 	for (id, topology) in [(old, document(None)), (current, document(Some("Verified")))] {
-		let insert = Query::insert()
-			.into_table(Alias::new("threads"))
-			.columns(
-				[
-					"id",
-					"tenant",
-					"node",
-					"title",
-					"revision",
-					"scratch_space_id",
-					"created_by",
-					"topology",
-				]
-				.map(Alias::new),
-			)
-			.values_panic::<_, reinhardt::query::Value>([
-				id.into(),
-				tenant.into(),
-				node.clone().into(),
-				"Card".into(),
-				0_i64.into(),
-				scratch.into(),
-				"alice".into(),
-				topology.into(),
-			])
-			.to_string(PostgresQueryBuilder);
-		sqlx::query(&insert).execute(&pool).await.unwrap();
+		let mut tx = aidash_server::database::native::Pool::from(pool.clone())
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		aidash_server::database::lock_order::execute_fresh_row(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Threads,
+			aidash_server::database::lock_order::LockKey::Uuid(id),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"node",
+							"title",
+							"revision",
+							"scratch_space_id",
+							"created_by",
+							"topology",
+						]
+						.map(Alias::new),
+					)
+					.values_panic::<_, reinhardt::query::Value>([
+						id.into(),
+						tenant.into(),
+						node.clone().into(),
+						"Card".into(),
+						0_i64.into(),
+						scratch.into(),
+						"alice".into(),
+						topology.into(),
+					]);
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
 	}
 
 	// Act
@@ -11968,33 +12438,45 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 		(chosen, reference.clone()),
 		(configurator, json!("tenant_configurator")),
 	] {
-		let insert = Query::insert()
-			.into_table(Alias::new("threads"))
-			.columns(
-				[
-					"id",
-					"tenant",
-					"node",
-					"title",
-					"revision",
-					"scratch_space_id",
-					"created_by",
-					"saved_topology",
-				]
-				.map(Alias::new),
-			)
-			.values_panic::<_, reinhardt::query::Value>([
-				id.into(),
-				tenant.into(),
-				node.clone().into(),
-				"Card".into(),
-				0_i64.into(),
-				scratch.into(),
-				"alice".into(),
-				choice.into(),
-			])
-			.to_string(PostgresQueryBuilder);
-		sqlx::query(&insert).execute(&pool).await.unwrap();
+		let mut tx = aidash_server::database::native::Pool::from(pool.clone())
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		aidash_server::database::lock_order::execute_fresh_row(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Threads,
+			aidash_server::database::lock_order::LockKey::Uuid(id),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"node",
+							"title",
+							"revision",
+							"scratch_space_id",
+							"created_by",
+							"saved_topology",
+						]
+						.map(Alias::new),
+					)
+					.values_panic::<_, reinhardt::query::Value>([
+						id.into(),
+						tenant.into(),
+						node.clone().into(),
+						"Card".into(),
+						0_i64.into(),
+						scratch.into(),
+						"alice".into(),
+						choice.into(),
+					]);
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
 	}
 
 	// Act
@@ -12435,34 +12917,48 @@ async fn durable_event_intake_migrates_populated_pending_and_reverses(
 		let watcher_at = now - chrono::TimeDelta::seconds(5);
 		let completion_at = now - chrono::TimeDelta::seconds(2);
 
+		let mut thread_tx = aidash_server::database::native::Pool::from(fixture_pool.clone())
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		aidash_server::database::lock_order::execute_fresh_row(
+			&mut *thread_tx,
+			aidash_server::database::lock_order::LockResource::Threads,
+			aidash_server::database::lock_order::LockKey::Uuid(thread_id),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"node",
+							"scratch_space_id",
+							"title",
+							"created_by",
+							"created_at",
+							"revision",
+						]
+						.map(Alias::new),
+					)
+					.from_subquery(
+						Query::select()
+							.expr(Expr::value(thread_id))
+							.expr(Expr::value(tenant))
+							.expr(Expr::value(node.as_str()))
+							.expr(Expr::value(scratch))
+							.expr(Expr::value("Duty thread"))
+							.expr(Expr::value("alice"))
+							.expr(Expr::value(now))
+							.expr(Expr::value(0_i64))
+							.to_owned(),
+					);
+			},
+		)
+		.await
+		.unwrap();
+		thread_tx.commit().await.unwrap();
 		let mut tx = scoped_connection.begin().await.unwrap();
-		let (sql, args) = Query::insert()
-			.into_table(Alias::new("threads"))
-			.columns(
-				[
-					"id",
-					"tenant",
-					"node",
-					"scratch_space_id",
-					"title",
-					"created_by",
-					"created_at",
-					"revision",
-				]
-				.map(Alias::new),
-			)
-			.values_panic([
-				IntoValue::into_value(thread_id),
-				IntoValue::into_value(tenant),
-				IntoValue::into_value(node.as_str()),
-				IntoValue::into_value(scratch),
-				IntoValue::into_value("Duty thread"),
-				IntoValue::into_value("alice"),
-				IntoValue::into_value(now),
-				IntoValue::into_value(0_i64),
-			])
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(args)).await.unwrap();
 
 		for (duty_id, name) in [(source_duty, "Source"), (target_duty, "Target")] {
 			let (sql, args) = Query::insert()
@@ -12832,129 +13328,153 @@ async fn placement_downgrade_requires_drain_and_old_command_submission_is_fenced
 	)
 	.unwrap();
 	let pool = fixture.connection.clone().into_postgres().unwrap();
-	let mut tx = begin_fixture_deployment(&pool).await.unwrap();
-	for sql in [
-		Query::insert()
-			.into_table("threads")
-			.columns([
-				"id",
-				"tenant",
-				"node",
-				"title",
-				"revision",
-				"scratch_space_id",
-				"created_by",
-			])
-			.values_panic([
-				Expr::value(thread),
-				Expr::value(tenant),
-				Expr::value(node.clone()),
-				Expr::value("Placement"),
-				Expr::value(0_i64),
-				Expr::value(space),
-				Expr::value("alice"),
-			])
-			.to_string(PostgresQueryBuilder),
-		Query::insert()
-			.into_table("tasks")
-			.columns([
-				"id",
-				"tenant",
-				"thread_id",
-				"title",
-				"description",
-				"status",
-				"revision",
-				"created_by",
-			])
-			.values_panic([
-				Expr::value(task),
-				Expr::value(tenant),
-				Expr::value(thread),
-				Expr::value("Placement"),
-				Expr::value("Resume"),
-				Expr::value("RUNNING"),
-				Expr::value(1_i64),
-				Expr::value("alice"),
-			])
-			.to_string(PostgresQueryBuilder),
-		Query::insert()
-			.into_table("task_executions")
-			.columns([
-				"id",
-				"tenant",
-				"task_id",
-				"thread_id",
-				"node",
-				"home_node",
-				"agent_id",
-				"agent_version",
-				"phase",
-				"control",
-				"pending",
-			])
-			.values_panic([
-				Expr::value(run),
-				Expr::value(tenant),
-				Expr::value(task),
-				Expr::value(thread),
-				Expr::value(node.clone()),
-				Expr::value(format!("aidash://migration/{node}")),
-				Expr::value("agent"),
-				Expr::value("1"),
-				Expr::value("TOOL_CALL"),
-				Expr::value("ACTIVE"),
-				Expr::value(pending),
-			])
-			.to_string(PostgresQueryBuilder),
-		Query::insert()
-			.into_table("core_operations")
-			.columns([
-				"id",
-				"area_id",
-				"run_id",
-				"credential_id",
-				"tenant",
-				"principal",
-				"request_key",
-				"digest",
-				"kind",
-				"state",
-				"epoch",
-				"generation",
-				"revision",
-				"policy_revision",
-				"subjects",
-				"input",
-				"result",
-			])
-			.values_panic([
-				Expr::value(command),
-				Expr::value(Uuid::new_v4()),
-				Expr::value(run),
-				Expr::value(Uuid::new_v4()),
-				Expr::value(tenant),
-				Expr::value("agent"),
-				Expr::value(command.to_string()),
-				Expr::value("fixture"),
-				Expr::value("shell"),
-				Expr::value("prepared"),
-				Expr::value(1_i64),
-				Expr::value(1_i64),
-				Expr::value(1_i64),
-				Expr::value(1_i64),
-				Expr::value(json!([])),
-				Expr::value(json!({"runtime":"pod","scratch_space_id":space})),
-				Expr::value(if starting {
-					json!({"waiting_reason":"Task Pod starting","placement_recheck":wait.ticket})
-				} else {
-					json!({"placement_wait":wait})
-				}),
-			])
-			.to_string(PostgresQueryBuilder),
-	] {
-		sqlx::query(&sql).execute(&mut *tx).await.unwrap();
-	}
+	let mut tx = aidash_server::database::native::Pool::from(pool.clone())
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Threads,
+		aidash_server::database::lock_order::LockKey::Uuid(thread),
+		None,
+		|insert| {
+			insert
+				.columns([
+					"id",
+					"tenant",
+					"node",
+					"title",
+					"revision",
+					"scratch_space_id",
+					"created_by",
+				])
+				.values_panic([
+					Expr::value(thread),
+					Expr::value(tenant),
+					Expr::value(node.clone()),
+					Expr::value("Placement"),
+					Expr::value(0_i64),
+					Expr::value(space),
+					Expr::value("alice"),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		aidash_server::database::lock_order::LockKey::Uuid(task),
+		None,
+		|insert| {
+			insert
+				.columns([
+					"id",
+					"tenant",
+					"thread_id",
+					"title",
+					"description",
+					"status",
+					"revision",
+					"created_by",
+				])
+				.values_panic([
+					Expr::value(task),
+					Expr::value(tenant),
+					Expr::value(thread),
+					Expr::value("Placement"),
+					Expr::value("Resume"),
+					Expr::value("RUNNING"),
+					Expr::value(1_i64),
+					Expr::value("alice"),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		aidash_server::database::lock_order::LockKey::Uuid(run),
+		None,
+		|insert| {
+			insert
+				.columns([
+					"id",
+					"tenant",
+					"task_id",
+					"thread_id",
+					"node",
+					"home_node",
+					"agent_id",
+					"agent_version",
+					"phase",
+					"control",
+					"pending",
+				])
+				.values_panic([
+					Expr::value(run),
+					Expr::value(tenant),
+					Expr::value(task),
+					Expr::value(thread),
+					Expr::value(node.clone()),
+					Expr::value(format!("aidash://migration/{node}")),
+					Expr::value("agent"),
+					Expr::value("1"),
+					Expr::value("TOOL_CALL"),
+					Expr::value("ACTIVE"),
+					Expr::value(pending),
+				]);
+		},
+	)
+	.await
+	.unwrap();
+	let op_sql = Query::insert()
+		.into_table("core_operations")
+		.columns([
+			"id",
+			"area_id",
+			"run_id",
+			"credential_id",
+			"tenant",
+			"principal",
+			"request_key",
+			"digest",
+			"kind",
+			"state",
+			"epoch",
+			"generation",
+			"revision",
+			"policy_revision",
+			"subjects",
+			"input",
+			"result",
+		])
+		.values_panic([
+			Expr::value(command),
+			Expr::value(Uuid::new_v4()),
+			Expr::value(run),
+			Expr::value(Uuid::new_v4()),
+			Expr::value(tenant),
+			Expr::value("agent"),
+			Expr::value(command.to_string()),
+			Expr::value("fixture"),
+			Expr::value("shell"),
+			Expr::value("prepared"),
+			Expr::value(1_i64),
+			Expr::value(1_i64),
+			Expr::value(1_i64),
+			Expr::value(1_i64),
+			Expr::value(json!([])),
+			Expr::value(json!({"runtime":"pod","scratch_space_id":space})),
+			Expr::value(if starting {
+				json!({"waiting_reason":"Task Pod starting","placement_recheck":wait.ticket})
+			} else {
+				json!({"placement_wait":wait})
+			}),
+		])
+		.to_string(PostgresQueryBuilder);
+	tx.execute(&op_sql, vec![]).await.unwrap();
 	tx.commit().await.unwrap();
 	let mut stale = begin_fixture_deployment(&pool).await.unwrap();
 	let submit = Query::update()
@@ -12980,23 +13500,16 @@ async fn placement_downgrade_requires_drain_and_old_command_submission_is_fenced
 	stale.rollback().await.unwrap();
 	let reverse =
 		include_str!("../../../../migrations/execution/sql/backward/0308_placement_wait_fence.sql");
-	let drain_run = Query::update()
-		.table("task_executions")
-		.value(
-			Alias::new("pending"),
-			encode(&state, &RecoveryState::default()).unwrap(),
-		)
-		.and_where(Expr::col("id").eq(Expr::value(run)))
-		.to_string(PostgresQueryBuilder);
+	let drain_pending = encode(&state, &RecoveryState::default()).unwrap();
 	let cancel = Query::update()
 		.table("core_operations")
 		.value(Alias::new("state"), "cancelled")
 		.value(Alias::new("result"), json!({"termination_confirmed":true}))
 		.and_where(Expr::col("id").eq(Expr::value(command)))
 		.to_string(PostgresQueryBuilder);
-	for (constraint, drain) in [
-		("execution_drain_placement_waits", drain_run),
-		("execution_drain_prepared_placements", cancel),
+	for (constraint, is_run_drain) in [
+		("execution_drain_placement_waits", true),
+		("execution_drain_prepared_placements", false),
 	] {
 		let mut rollback = pool.begin().await.unwrap();
 		let error = sqlx::raw_sql(reverse)
@@ -13009,15 +13522,29 @@ async fn placement_downgrade_requires_drain_and_old_command_submission_is_fenced
 			"{error}"
 		);
 		rollback.rollback().await.unwrap();
-		let mut tx = begin_fixture_deployment(&pool).await.unwrap();
-		assert_eq!(
-			sqlx::query(&drain)
-				.execute(&mut *tx)
-				.await
-				.unwrap()
-				.rows_affected(),
-			1
-		);
+		let mut tx = aidash_server::database::native::Pool::from(pool.clone())
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		let affected = if is_run_drain {
+			aidash_server::database::lock_order::execute_update_for_mode(
+				&mut *tx,
+				aidash_server::database::lock_order::LockResource::TaskExecutions,
+				vec![aidash_server::database::lock_order::LockKey::Uuid(run)],
+				aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value(Alias::new("pending"), drain_pending.clone())
+						.and_where(Expr::col("id").eq(Expr::value(run)));
+				},
+			)
+			.await
+			.unwrap()
+		} else {
+			tx.execute(&cancel, vec![]).await.unwrap().rows_affected
+		};
+		assert_eq!(affected, 1);
 		tx.commit().await.unwrap();
 	}
 	let mut rollback = pool.begin().await.unwrap();
@@ -13053,56 +13580,67 @@ async fn run_leases_carry_over_lease_clocks_and_reverse(
 	.map(|until| (Uuid::new_v4(), until.map(|until| (Uuid::new_v4(), until))));
 	// Seed beside the Run triggers, which need a Task and a Thread this
 	// history does not otherwise create.
-	let mut seed = pool.begin().await.unwrap();
-	sqlx::query("SET LOCAL session_replication_role = replica")
-		.execute(&mut *seed)
+	let mut seed = aidash_server::database::native::Pool::from(pool.clone())
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
-	for &(id, lease) in &rows {
-		let insert = Query::insert()
-			.into_table(Alias::new("task_executions"))
-			.columns(
-				[
-					"id",
-					"tenant",
-					"task_id",
-					"thread_id",
-					"node",
-					"home_node",
-					"agent_id",
-					"agent_version",
-					"phase",
-					"control",
-					"control_source",
-					"context",
-					"pending",
-					"lease_owner",
-					"lease_until",
-				]
-				.map(Alias::new),
-			)
-			.values_panic::<_, reinhardt::query::Value>([
-				id.into(),
-				"acme".into(),
-				Uuid::new_v4().into(),
-				Uuid::new_v4().into(),
-				"acme".into(),
-				"aidash://migration/acme".into(),
-				"agent".into(),
-				"1".into(),
-				"THINKING".into(),
-				"ACTIVE".into(),
-				"tenant".into(),
-				json!([]).into(),
-				json!({}).into(),
-				reinhardt::query::Value::Uuid(lease.map(|(owner, _)| Box::new(owner))),
-				// An untyped literal; the column casts it to timestamptz.
-				reinhardt::query::Value::String(
-					lease.map(|(_, until)| Box::new(until.to_rfc3339())),
-				),
-			])
-			.to_string(PostgresQueryBuilder);
-		sqlx::query(&insert).execute(&mut *seed).await.unwrap();
+	seed.execute("SET LOCAL session_replication_role = replica", vec![])
+		.await
+		.unwrap();
+	let mut sorted_rows = rows.to_vec();
+	sorted_rows.sort_by_key(|(id, _)| *id);
+	for (id, lease) in sorted_rows {
+		aidash_server::database::lock_order::execute_fresh_row(
+			&mut *seed,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			aidash_server::database::lock_order::LockKey::Uuid(id),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"task_id",
+							"thread_id",
+							"node",
+							"home_node",
+							"agent_id",
+							"agent_version",
+							"phase",
+							"control",
+							"control_source",
+							"context",
+							"pending",
+							"lease_owner",
+							"lease_until",
+						]
+						.map(Alias::new),
+					)
+					.values_panic::<_, reinhardt::query::Value>([
+						id.into(),
+						"acme".into(),
+						Uuid::new_v4().into(),
+						Uuid::new_v4().into(),
+						"acme".into(),
+						"aidash://migration/acme".into(),
+						"agent".into(),
+						"1".into(),
+						"THINKING".into(),
+						"ACTIVE".into(),
+						"tenant".into(),
+						json!([]).into(),
+						json!({}).into(),
+						reinhardt::query::Value::Uuid(lease.map(|(owner, _)| Box::new(owner))),
+						// An untyped literal; the column casts it to timestamptz.
+						reinhardt::query::Value::String(
+							lease.map(|(_, until)| Box::new(until.to_rfc3339())),
+						),
+					]);
+			},
+		)
+		.await
+		.unwrap();
 	}
 	seed.commit().await.unwrap();
 
@@ -13211,51 +13749,65 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 	.map(|(control, phase, error)| (Uuid::new_v4(), control, phase, error));
 	// Seed beside the Run triggers, which need a Task and a Thread this
 	// history does not otherwise create.
-	let mut seed = pool.begin().await.unwrap();
-	sqlx::query("SET LOCAL session_replication_role = replica")
-		.execute(&mut *seed)
+	let mut seed = aidash_server::database::native::Pool::from(pool.clone())
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
-	for &(id, control, phase, error) in &rows {
-		let insert = Query::insert()
-			.into_table(Alias::new("task_executions"))
-			.columns(
-				[
-					"id",
-					"tenant",
-					"task_id",
-					"thread_id",
-					"node",
-					"home_node",
-					"agent_id",
-					"agent_version",
-					"phase",
-					"control",
-					"control_source",
-					"context",
-					"pending",
-					"error",
-				]
-				.map(Alias::new),
-			)
-			.values_panic::<_, reinhardt::query::Value>([
-				id.into(),
-				"acme".into(),
-				Uuid::new_v4().into(),
-				Uuid::new_v4().into(),
-				"acme".into(),
-				"aidash://migration/acme".into(),
-				"agent".into(),
-				"1".into(),
-				phase.into(),
-				control.into(),
-				"tenant".into(),
-				json!([]).into(),
-				json!({}).into(),
-				reinhardt::query::Value::String(error.map(|text| Box::new(text.to_owned()))).into(),
-			])
-			.to_string(PostgresQueryBuilder);
-		sqlx::query(&insert).execute(&mut *seed).await.unwrap();
+	seed.execute("SET LOCAL session_replication_role = replica", vec![])
+		.await
+		.unwrap();
+	let mut sorted_rows = rows.to_vec();
+	sorted_rows.sort_by_key(|(id, _, _, _)| *id);
+	for (id, control, phase, error) in sorted_rows {
+		aidash_server::database::lock_order::execute_fresh_row(
+			&mut *seed,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			aidash_server::database::lock_order::LockKey::Uuid(id),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"task_id",
+							"thread_id",
+							"node",
+							"home_node",
+							"agent_id",
+							"agent_version",
+							"phase",
+							"control",
+							"control_source",
+							"context",
+							"pending",
+							"error",
+						]
+						.map(Alias::new),
+					)
+					.values_panic::<_, reinhardt::query::Value>([
+						id.into(),
+						"acme".into(),
+						Uuid::new_v4().into(),
+						Uuid::new_v4().into(),
+						"acme".into(),
+						"aidash://migration/acme".into(),
+						"agent".into(),
+						"1".into(),
+						phase.into(),
+						control.into(),
+						"tenant".into(),
+						json!([]).into(),
+						json!({}).into(),
+						reinhardt::query::Value::String(
+							error.map(|text| Box::new(text.to_owned())),
+						)
+						.into(),
+					]);
+			},
+		)
+		.await
+		.unwrap();
 	}
 	seed.commit().await.unwrap();
 
@@ -13366,7 +13918,8 @@ async fn populated_upgrade_preserves_checkpoints_and_blocks_unconfirmed_stops(
 	fixture.tenant_root("acme").await;
 	let space = fixture.scratch_space("acme").await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
-	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+	let mut tx = aidash_server::database::native::Pool::from(pool.clone())
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
 	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
@@ -13377,18 +13930,118 @@ async fn populated_upgrade_preserves_checkpoints_and_blocks_unconfirmed_stops(
 		Uuid::new_v4(),
 		Uuid::new_v4(),
 	);
-	sqlx::query("INSERT INTO threads (id,tenant,node,title,revision,scratch_space_id,created_by) VALUES ($1,'acme',$2,'Upgrade',1,$3,'alice')").bind(thread).bind(&node).bind(space).execute(&mut *tx).await.unwrap();
-	sqlx::query("INSERT INTO tasks (id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,'acme',$2,'Upgrade','Fixture','COMPLETED',1,'alice')").bind(task).bind(thread).execute(&mut *tx).await.unwrap();
-	sqlx::query("INSERT INTO task_executions (id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,pending,revision) VALUES ($1,'acme',$2,$3,$4,'aidash://upgrade','agent','1.0.0','COMPLETED',$5,1)").bind(run).bind(task).bind(thread).bind(&node).bind(json!({"data": {}, "state_version": 1})).execute(&mut *tx).await.unwrap();
-	sqlx::query("INSERT INTO execution_space_base_versions (id,tenant,scratch_space_id,digest,manifest_bytes,is_current,created_at) VALUES ($1,'acme',$2,$3,0,true,now())").bind(base).bind(space).bind(format!("sha256:{}","ab".repeat(32))).execute(&mut *tx).await.unwrap();
-	sqlx::query("INSERT INTO execution_task_layers (id,tenant,scratch_space_id,task_id,task_generation,base_version_id,storage_bytes,last_active_at) VALUES ($1,'acme',$2,$3,1,$4,21474836480,now())").bind(layer).bind(space).bind(task).bind(base).execute(&mut *tx).await.unwrap();
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Threads,
+		aidash_server::database::lock_order::LockKey::Uuid(thread),
+		None,
+		|insert| {
+			insert
+				.columns([
+					"id",
+					"tenant",
+					"node",
+					"title",
+					"revision",
+					"scratch_space_id",
+					"created_by",
+				])
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(thread))
+						.expr(Expr::value("acme"))
+						.expr(Expr::value(node.as_str()))
+						.expr(Expr::value("Upgrade"))
+						.expr(Expr::value(1_i64))
+						.expr(Expr::value(space))
+						.expr(Expr::value("alice"))
+						.to_owned(),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		aidash_server::database::lock_order::LockKey::Uuid(task),
+		None,
+		|insert| {
+			insert
+				.columns([
+					"id",
+					"tenant",
+					"thread_id",
+					"title",
+					"description",
+					"status",
+					"revision",
+					"created_by",
+				])
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(task))
+						.expr(Expr::value("acme"))
+						.expr(Expr::value(thread))
+						.expr(Expr::value("Upgrade"))
+						.expr(Expr::value("Fixture"))
+						.expr(Expr::value("COMPLETED"))
+						.expr(Expr::value(1_i64))
+						.expr(Expr::value("alice"))
+						.to_owned(),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	aidash_server::database::lock_order::execute_fresh_row(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		aidash_server::database::lock_order::LockKey::Uuid(run),
+		None,
+		|insert| {
+			insert
+				.columns([
+					"id",
+					"tenant",
+					"task_id",
+					"thread_id",
+					"node",
+					"home_node",
+					"agent_id",
+					"agent_version",
+					"phase",
+					"pending",
+					"revision",
+				])
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(run))
+						.expr(Expr::value("acme"))
+						.expr(Expr::value(task))
+						.expr(Expr::value(thread))
+						.expr(Expr::value(node.as_str()))
+						.expr(Expr::value("aidash://upgrade"))
+						.expr(Expr::value("agent"))
+						.expr(Expr::value("1.0.0"))
+						.expr(Expr::value("COMPLETED"))
+						.expr(Expr::value(json!({"data": {}, "state_version": 1})))
+						.expr(Expr::value(1_i64))
+						.to_owned(),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	aidash_server::database::native::query("INSERT INTO execution_space_base_versions (id,tenant,scratch_space_id,digest,manifest_bytes,is_current,created_at) VALUES ($1,'acme',$2,$3,0,true,now())").bind(base).bind(space).bind(format!("sha256:{}","ab".repeat(32))).execute(&mut *tx).await.unwrap();
+	aidash_server::database::native::query("INSERT INTO execution_task_layers (id,tenant,scratch_space_id,task_id,task_generation,base_version_id,storage_bytes,last_active_at) VALUES ($1,'acme',$2,$3,1,$4,21474836480,now())").bind(layer).bind(space).bind(task).bind(base).execute(&mut *tx).await.unwrap();
 	// Equal timestamps and reverse insertion order exercise the UUID tie-break.
 	for (n, state) in [(4, "network"), (3, "uploaded"), (2, "saved"), (1, "saved")] {
 		let id = Uuid::from_u128(n);
-		sqlx::query("INSERT INTO stints (id,tenant,run_id,agent_id,agent_version,node,started_at,ended_at,end_reason) VALUES ($1,'acme',$2,'agent','1.0.0',$3,now(),now(),'completed')").bind(id).bind(run).bind(&node).execute(&mut *tx).await.unwrap();
-		sqlx::query("INSERT INTO execution_layer_checkpoints (id,tenant,scratch_space_id,layer_id,pod_id,pod_generation,task_generation,ended_at,retry_at,state,digest) VALUES ($1,'acme',$2,$3,$4,1,1,now(),now(),$5,$6)").bind(id).bind(space).bind(layer).bind(Uuid::new_v4()).bind(state).bind((state!="network").then(||format!("sha256:{n:064x}"))).execute(&mut *tx).await.unwrap();
+		aidash_server::database::native::query("INSERT INTO stints (id,tenant,run_id,agent_id,agent_version,node,started_at,ended_at,end_reason) VALUES ($1,'acme',$2,'agent','1.0.0',$3,now(),now(),'completed')").bind(id).bind(run).bind(&node).execute(&mut *tx).await.unwrap();
+		aidash_server::database::native::query("INSERT INTO execution_layer_checkpoints (id,tenant,scratch_space_id,layer_id,pod_id,pod_generation,task_generation,ended_at,retry_at,state,digest) VALUES ($1,'acme',$2,$3,$4,1,1,now(),now(),$5,$6)").bind(id).bind(space).bind(layer).bind(Uuid::new_v4()).bind(state).bind((state!="network").then(||format!("sha256:{n:064x}"))).execute(&mut *tx).await.unwrap();
 	}
-	sqlx::query("INSERT INTO task_plan_node_stops (task_id,tenant,card_id,conductor_run_id,retry_at) VALUES ($1,'acme',$2,$3,now())").bind(task).bind(thread).bind(run).execute(&mut *tx).await.unwrap();
+	aidash_server::database::native::query("INSERT INTO task_plan_node_stops (task_id,tenant,card_id,conductor_run_id,retry_at) VALUES ($1,'acme',$2,$3,now())").bind(task).bind(thread).bind(run).execute(&mut *tx).await.unwrap();
 	tx.commit().await.unwrap();
 	let upgrade = migration_in(&plan.migrations, checkpoints.0, checkpoints.1);
 	executor

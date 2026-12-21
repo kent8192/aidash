@@ -1,6 +1,10 @@
 //! One spool holds stdout and displays until the stopped operation proves their origin.
 use super::Operation;
-use crate::{Error, Result, store::Store};
+use crate::{
+	Error, Result,
+	database::lock_order::{self, LockKey, LockMode, LockResource},
+	store::Store,
+};
 use aidash_application::{
 	ports::capabilities::processing::ReceiptOutputScope,
 	tenancy::{DeploymentScopeReason, TenancyScope},
@@ -8,7 +12,7 @@ use aidash_application::{
 use aidash_domain::capabilities::operations::{processing::Receipt, reconciliation::Limits};
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -98,16 +102,19 @@ impl ReceiptOutputScope for Scope<'_> {
 		let scope = TenancyScope::tenant(&self.operation.tenant)?;
 		let mut tx = self.store.pool.begin(&scope).await?;
 		crate::transactions::gate::read_in(&mut tx).await?;
-		let current: Operation = crate::database::native::query_as(
-			&Query::select()
+		let current: Operation = lock_order::queries::query_one_as(
+			&mut *tx,
+			LockResource::CoreOperations,
+			vec![LockKey::Uuid(self.operation.id)],
+			LockMode::Update,
+			None,
+			Query::select()
 				.column(reinhardt::query::ColumnRef::Asterisk)
 				.from(Alias::new("core_operations"))
 				.and_where(Expr::col("id").eq(Expr::value(self.operation.id)))
 				.and_where(Expr::col("tenant").eq(Expr::value(self.operation.tenant.clone())))
-				.lock(LockType::Update)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
 		)
-		.fetch_one(&mut *tx)
 		.await?;
 		if !bound(
 			&current,

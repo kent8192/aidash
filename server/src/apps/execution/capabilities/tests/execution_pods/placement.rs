@@ -10,21 +10,18 @@ use tokio::time::{sleep, timeout};
 
 async fn hold_space(p: &Pod, space: Uuid) -> native::Transaction {
 	let mut holder = p.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	native::query(
-		&Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				"pg_advisory_xact_lock".into_iden(),
-				vec![SimpleExpr::FunctionCall(
-					"hashtextextended".into_iden(),
-					vec![
-						Expr::value(format!("task-pods:acme:{space}")).into(),
-						Expr::value(0_i64).into(),
-					],
-				)],
-			))
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::advisory_xact(
+		&mut *holder,
+		crate::database::lock_order::LockResource::AdvisoryScratchSpace,
+		crate::database::lock_order::LockKey::Text(format!("task-pods:acme:{space}")),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![
+				Expr::value(format!("task-pods:acme:{space}")).into(),
+				Expr::value(0_i64).into(),
+			],
+		)],
 	)
-	.execute(&mut *holder)
 	.await
 	.unwrap();
 	holder

@@ -106,9 +106,7 @@ impl Step {
 			.and_where(Expr::col("ended_at").is_null())
 			.to_owned();
 		let execution = Query::select()
-			.expr(Expr::value(Uuid::new_v4()))
 			.columns(["tenant", "id", "agent_id", "agent_version", "node"].map(Alias::new))
-			.expr(Expr::current_timestamp())
 			.column(Alias::new("lease_owner"))
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("id").eq(Expr::value(self.run.id)))
@@ -118,34 +116,61 @@ impl Step {
 			))
 			.and_where(Expr::col("control").eq("ACTIVE"))
 			.and_where(Expr::exists(open).not())
-			.lock(reinhardt::query::LockType::NoKeyUpdate)
 			.to_owned();
-		let insert = Query::insert()
-			.into_table(Alias::new("stints"))
-			.columns(
-				[
-					"id",
-					"tenant",
-					"run_id",
-					"agent_id",
-					"agent_version",
-					"node",
-					"started_at",
-					"lease_owner",
-				]
-				.map(Alias::new),
-			)
-			.from_subquery(execution)
-			.on_conflict(OnConflict::new().do_nothing().to_owned())
-			.to_string(PostgresQueryBuilder);
 		let stint = self
 			.federation
 			.store
 			.pool
 			.atomic(&claimed(), async |tx| {
-				crate::database::native::query(&insert)
-					.execute(&mut *tx)
-					.await?;
+				use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+				let locked = lock_order::query_optional(
+					&mut *tx,
+					LockResource::TaskExecutions,
+					vec![LockKey::Uuid(self.run.id)],
+					LockMode::NoKeyUpdate,
+					None,
+					execution,
+					None,
+				)
+				.await?;
+				if let Some(row) = locked {
+					let tenant: String = row.try_get("tenant")?;
+					let run_id: Uuid = row.try_get("id")?;
+					let agent_id: String = row.try_get("agent_id")?;
+					let agent_version: String = row.try_get("agent_version")?;
+					let node: String = row.try_get("node")?;
+					let lease_owner: Uuid = row.try_get("lease_owner")?;
+					let insert = Query::insert()
+						.into_table(Alias::new("stints"))
+						.columns(
+							[
+								"id",
+								"tenant",
+								"run_id",
+								"agent_id",
+								"agent_version",
+								"node",
+								"started_at",
+								"lease_owner",
+							]
+							.map(Alias::new),
+						)
+						.values_panic([
+							Expr::value(Uuid::new_v4()),
+							Expr::value(tenant),
+							Expr::value(run_id),
+							Expr::value(agent_id),
+							Expr::value(agent_version),
+							Expr::value(node),
+							Expr::current_timestamp(),
+							Expr::value(lease_owner),
+						])
+						.on_conflict(OnConflict::new().do_nothing().to_owned())
+						.to_string(PostgresQueryBuilder);
+					crate::database::native::query(&insert)
+						.execute(&mut *tx)
+						.await?;
+				}
 				crate::database::native::query_scalar::<Uuid>(
 					&Query::select()
 						.column("id")

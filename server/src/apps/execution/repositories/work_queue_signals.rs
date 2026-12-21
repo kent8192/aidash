@@ -92,13 +92,20 @@ pub(crate) async fn mark_work_queue_item(
 	tenant: &str,
 	task: Uuid,
 ) -> Result<()> {
-	let (sql, values) = Query::update()
-		.table(Alias::new("tasks"))
-		.value_expr(Alias::new("work_queue_item_task_id"), Expr::col("id"))
-		.and_where(Expr::col("id").eq(Expr::value(task)))
-		.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
-		.build(PostgresQueryBuilder);
-	Executor::execute(&mut *tx, &sql, convert_values(values)).await?;
+	crate::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		crate::database::lock_order::LockResource::Tasks,
+		vec![crate::database::lock_order::LockKey::Uuid(task)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(Alias::new("work_queue_item_task_id"), Expr::col("id"))
+				.and_where(Expr::col("id").eq(Expr::value(task)))
+				.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())));
+		},
+	)
+	.await?;
 	Ok(())
 }
 

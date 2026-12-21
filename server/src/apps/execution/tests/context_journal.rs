@@ -334,12 +334,24 @@ async fn a_remote_run_reads_only_its_own_journal(
 	let (_policy, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
 	let (remote, remote_worker) = leased(&f, &app, &token).await;
 	let (other, other_worker) = leased(&f, &app, &token).await;
-	sqlx::query("UPDATE task_executions SET home_node=$1 WHERE id=$2")
-		.bind("aidash://elsewhere")
-		.bind(remote.id)
-		.execute(f.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			remote.id,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update.value("home_node", "aidash://elsewhere").and_where(
+				reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(remote.id)),
+			);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	f.store
 		.export(&TEST_FIXTURE, remote.id, remote.id, None)
 		.await

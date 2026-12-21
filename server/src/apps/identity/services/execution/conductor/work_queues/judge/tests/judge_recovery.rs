@@ -30,21 +30,25 @@ async fn revoked_generation_survives_blocked_cleanup(
 	access.finish(Ok(())).await.unwrap();
 	insert_active_subnode(&fed.store, &scope, card, creator).await;
 	let mut head = fed.store.pool.begin(&scope).await.unwrap();
-	assert!(CardHead::lock(&mut *head, card).await.unwrap());
+	assert!(CardHead::lock_ordered(&mut *head, card).await.unwrap());
 	let mut thread = fed.store.pool.begin(&scope).await.unwrap();
-	let sql = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("threads"))
-		.and_where(Expr::col("id").eq(Expr::value(card)))
-		.lock(reinhardt::query::LockType::NoKeyUpdate)
-		.lock_behavior(reinhardt::query::LockBehavior::Nowait)
-		.to_string(PostgresQueryBuilder);
 	assert!(
-		native::query(&sql)
-			.fetch_optional(&mut *thread)
-			.await
-			.unwrap()
-			.is_some()
+		crate::database::lock_order::query_optional(
+			&mut *thread,
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(card)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("threads"))
+				.and_where(Expr::col("id").eq(Expr::value(card)))
+				.to_owned(),
+			None,
+		)
+		.await
+		.unwrap()
+		.is_some()
 	);
 	let start = tokio::time::Instant::now();
 	let mut holder = Some(head);

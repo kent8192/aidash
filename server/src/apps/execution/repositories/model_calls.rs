@@ -1,5 +1,12 @@
 //! Model Call ownership, durable dispatch and prompt-free usage.
-use crate::{Error, Result, database::native, store::Store};
+use crate::{
+	Error, Result,
+	database::{
+		lock_order::{self, LockKey, LockMode, LockResource},
+		native,
+	},
+	store::Store,
+};
 use aidash_application::{
 	ports::authorization::run_details::{InspectionCursor, InspectionPage, StintPage},
 	tenancy::TenancyScope,
@@ -415,16 +422,18 @@ pub(crate) async fn settle(
 	reported: Option<&ReportedUsage>,
 ) -> Result<()> {
 	use aidash_domain::provider::usage::ProviderCost;
-	use reinhardt::query::LockType;
-	let previous: Option<serde_json::Value> = native::query_scalar(
-		&Query::select()
+	let previous: Option<serde_json::Value> = lock_order::scalar_one(
+		&mut *tx,
+		LockResource::ModelCalls,
+		vec![LockKey::Uuid(call)],
+		LockMode::Update,
+		None,
+		Query::select()
 			.column(Alias::new("usage"))
 			.from(Alias::new("model_calls"))
 			.and_where(Expr::col("id").eq(Expr::value(call)))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.scalar_one(&mut *tx)
 	.await?;
 	let mut total: Option<ReportedUsage> = previous.map(serde_json::from_value).transpose()?;
 	if let Some(reported) = reported {
@@ -590,7 +599,6 @@ impl aidash_application::ports::ModelProvider for WorkbenchProvider {
 /// are posted only when a provider report arrives, including a late report.
 pub(crate) async fn recover_auxiliary(store: &Store) -> Result<usize> {
 	use aidash_application::tenancy::DeploymentScopeReason;
-	use reinhardt::query::LockType;
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::Retention);
 	store
 		.control_pool
@@ -601,8 +609,13 @@ pub(crate) async fn recover_auxiliary(store: &Store) -> Result<usize> {
 				.or(Expr::col("recovery_after").is_null().and(
 					Expr::col("created_at").lt(Expr::value(now - chrono::TimeDelta::minutes(15))),
 				));
-			let rows = native::query(
-				&Query::select()
+			let rows = lock_order::query_all(
+				&mut *tx,
+				LockResource::InferenceUsage,
+				vec![LockKey::All],
+				LockMode::Update,
+				None,
+				Query::select()
 					.columns(["attempt_id", "model_call_id"].map(Alias::new))
 					.from(Alias::new("inference_usage"))
 					.and_where(
@@ -621,10 +634,10 @@ pub(crate) async fn recover_auxiliary(store: &Store) -> Result<usize> {
 					.order_by("recovery_after", Order::Asc)
 					.order_by("attempt_id", Order::Asc)
 					.limit(100)
-					.lock(LockType::Update)
-					.to_string(PostgresQueryBuilder),
+					.to_owned(),
+				None,
+				Some("attempt_id"),
 			)
-			.fetch_all(&mut *tx)
 			.await?;
 			for row in &rows {
 				let id = row.try_get("attempt_id")?;

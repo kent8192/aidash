@@ -1306,7 +1306,12 @@ impl PeerAdmissionRepository for Repository<'_> {
 						| RemoteExecutionControl::Recompact { .. }
 				) {
 					// A Home pause would overwrite the control source that protects the Safety Stop.
-					require_no_safety_stop(&mut **tx, id, LockType::NoKeyUpdate).await?;
+					require_no_safety_stop(
+						&mut **tx,
+						id,
+						crate::database::lock_order::LockMode::NoKeyUpdate,
+					)
+					.await?;
 				}
 				let run = match action {
 					RemoteExecutionControl::ResumeGoal { message_id } => {
@@ -1342,7 +1347,8 @@ impl PeerAdmissionRepository for Repository<'_> {
 		if let Some(key) = tool_ask_key {
 			require_home_ask(&mut *tx, id, call, key).await?;
 		} else {
-			require_no_safety_stop(&mut *tx, id, LockType::Update).await?;
+			require_no_safety_stop(&mut *tx, id, crate::database::lock_order::LockMode::Update)
+				.await?;
 		}
 		// The receiver's event says the Home declined it, and never names the Home's person.
 		let declined = store
@@ -1388,9 +1394,9 @@ impl PeerAdmissionRepository for Repository<'_> {
 async fn require_no_safety_stop(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	run: Uuid,
-	lock: LockType,
+	mode: crate::database::lock_order::LockMode,
 ) -> Result<()> {
-	if crate::apps::execution::repositories::subnodes::safety_paused(tx, run, lock).await? {
+	if crate::apps::execution::repositories::subnodes::safety_paused(tx, run, mode).await? {
 		return Err(aidash_application::Error::Conflict(
 			"the receiving Node's Safety Stop holds the remote Run".into(),
 		));

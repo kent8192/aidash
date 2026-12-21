@@ -688,31 +688,54 @@ impl Scenario {
 		.await
 		.unwrap();
 		run.context.binding_snapshot = Some(Box::new(snapshot));
-		let update = Query::update()
-			.table(Alias::new("task_executions"))
-			.value_expr(Alias::new("agent_version"), Expr::value(version.to_owned()))
-			.value_expr(Alias::new("context"), Expr::value(json!(run.context)))
-			.and_where(Expr::col("id").eq(Expr::value(self.run)))
-			.to_string(PostgresQueryBuilder);
+		let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
 		let delegation = Query::update()
 			.table(Alias::new("delegations"))
 			.value_expr(Alias::new("agent_version"), Expr::value(version.to_owned()))
 			.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
 			.to_string(PostgresQueryBuilder);
 		let owner = aidash_domain::agent_subject(&run.home_node, &run.agent_id, version);
-		let claim = Query::update()
-			.table(Alias::new("tasks"))
-			.value_expr(Alias::new("owner"), Expr::value(owner))
-			.and_where(Expr::col("id").eq(Expr::value(run.task_id)))
-			.to_string(PostgresQueryBuilder);
-		let mut tx =
-			aidash_server::database::scope::begin_fixture_deployment(store.pool.fixture_driver())
+		assert_eq!(
+			aidash_server::database::native::query(&delegation)
+				.execute(&mut *tx)
 				.await
-				.unwrap();
-		for statement in [delegation, claim, update] {
-			let changed = sqlx::query(&statement).execute(&mut *tx).await.unwrap();
-			assert_eq!(changed.rows_affected(), 1);
-		}
+				.unwrap()
+				.rows_affected(),
+			1
+		);
+		let changed = aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				run.task_id,
+			)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value_expr(Alias::new("owner"), Expr::value(owner))
+					.and_where(Expr::col("id").eq(Expr::value(run.task_id)));
+			},
+		)
+		.await
+		.unwrap();
+		assert_eq!(changed, 1);
+		let changed = aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(self.run)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value_expr(Alias::new("agent_version"), Expr::value(version.to_owned()))
+					.value_expr(Alias::new("context"), Expr::value(json!(run.context)))
+					.and_where(Expr::col("id").eq(Expr::value(self.run)));
+			},
+		)
+		.await
+		.unwrap();
+		assert_eq!(changed, 1);
 		tx.commit().await.unwrap();
 	}
 
@@ -1631,16 +1654,29 @@ async fn an_archived_card_refuses_a_message_before_the_judge(
 	.await;
 	scenario.until(RunPhase::Completed).await;
 	let store = &scenario.runtime.store;
-	let mut tx = store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-	sqlx::query("UPDATE threads SET closed_at = now() - interval '32 days' WHERE id = $1")
-		.bind(scenario.thread)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Threads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			scenario.thread,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(
+					reinhardt::query::Alias::new("closed_at"),
+					reinhardt::query::Expr::cust("now() - interval '32 days'"),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id")
+						.eq(reinhardt::query::Expr::value(scenario.thread)),
+				);
+		},
+	)
+	.await
+	.unwrap();
 	tx.commit().await.unwrap();
 	aidash_server::apps::workspaces::services::thread_retention::sweep(store)
 		.await
@@ -4767,19 +4803,31 @@ async fn a_nested_thread_dropped_by_an_update_becomes_read_only(
 		.runtime
 		.store
 		.pool
-		.fixture_driver()
-		.begin()
+		.begin(&TEST_FIXTURE)
 		.await
 		.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-	sqlx::query("UPDATE threads SET closed_at = now() - interval '32 days' WHERE id = $1")
-		.bind(scenario.thread)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Threads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			scenario.thread,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(
+					reinhardt::query::Alias::new("closed_at"),
+					reinhardt::query::Expr::cust("now() - interval '32 days'"),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id")
+						.eq(reinhardt::query::Expr::value(scenario.thread)),
+				);
+		},
+	)
+	.await
+	.unwrap();
 	tx.commit().await.unwrap();
 	aidash_server::apps::workspaces::services::thread_retention::sweep(&scenario.runtime.store)
 		.await

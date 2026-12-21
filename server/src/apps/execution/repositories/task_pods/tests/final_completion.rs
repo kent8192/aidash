@@ -204,15 +204,19 @@ pub(super) async fn running(
 		.await
 		.unwrap();
 	let mut tx = store.control_pool.begin(scope).await.unwrap();
-	crate::database::native::query(
-		&Query::update()
-			.table("tasks")
-			.value("status", "RUNNING")
-			.value("owner", "alice")
-			.and_where(Expr::col("id").eq(Expr::value(task.id)))
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		crate::database::lock_order::LockResource::Tasks,
+		vec![crate::database::lock_order::LockKey::Uuid(task.id)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("status", "RUNNING")
+				.value("owner", "alice")
+				.and_where(Expr::col("id").eq(Expr::value(task.id)));
+		},
 	)
-	.execute(&mut *tx)
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
@@ -602,7 +606,6 @@ async fn publication_marketplace_overtakes_retried_completion_without_reordering
 async fn busy_child_completion_message_defers_the_entire_parent_fold(
 	#[future] database: DatabaseFixture,
 ) {
-	use reinhardt::query::LockType;
 	use tokio::time::{Duration, timeout};
 	let db = database.await;
 	let f = Family::new(&db).await;
@@ -610,16 +613,19 @@ async fn busy_child_completion_message_defers_the_entire_parent_fold(
 	let (first, digest) = f.child(b"first", &["shared/first", &conflict], 200).await;
 	let (last, _) = f.child(b"last", &[&conflict], 100).await;
 	let mut other = f.store.control_pool.begin(&f.scope).await.unwrap();
-	crate::database::native::query(
-		&Query::select()
+	crate::database::lock_order::query_one(
+		&mut *other,
+		crate::database::lock_order::LockResource::Messages,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		None,
+		Query::select()
 			.column("id")
 			.from("messages")
 			.and_where(Expr::col("thread_id").eq(Expr::value(f.thread.id)))
 			.and_where(Expr::col("idempotency_key").eq(format!("complete-{last}")))
-			.lock(LockType::NoKeyUpdate)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_one(&mut *other)
 	.await
 	.unwrap();
 	let key = format!("complete-{}", f.parent.id);

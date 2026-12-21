@@ -4,10 +4,12 @@ use crate::Result;
 use crate::apps::execution::services::states::ControlSource;
 use crate::apps::execution::services::states::RunControl;
 use crate::apps::execution::services::states::RunPhase;
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use chrono::{DateTime, Utc};
-use reinhardt::core::exception::Error as FrameworkError;
-use reinhardt::db::orm::{Json, Model as ModelTrait, OrmExecutor};
+use reinhardt::db::backends::TransactionExecutor;
+use reinhardt::db::orm::{Json, Model as ModelTrait, OrmExecutor, QueryRow};
 use reinhardt::macros::Model;
+use reinhardt::query::{Alias, ColumnRef, Expr, ExprTrait, Query};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -140,8 +142,8 @@ impl Run {
 			.collect())
 	}
 
-	pub(crate) async fn mark_identity_disabled<E: OrmExecutor>(
-		db: &mut E,
+	pub(crate) async fn mark_identity_disabled(
+		tx: &mut dyn TransactionExecutor,
 		ids: Vec<Uuid>,
 	) -> Result<()> {
 		if ids.is_empty() {
@@ -150,9 +152,10 @@ impl Run {
 		let rows = Self::objects()
 			.filter(Self::field_id().is_in(ids))
 			.filter(Self::field_control().eq(RunControl::Paused))
-			.all_with_db(db)
-			.await?;
-		for mut row in rows.into_iter().filter(Self::waits_for_identity) {
+			.all_with_executor(tx)
+			.await
+			.map_err(|error| crate::Error::from(reinhardt::core::exception::Error::from(error)))?;
+		for row in rows.into_iter().filter(Self::waits_for_identity) {
 			// A disabled identity does not come back by itself: a person decides.
 			let mut causes = row.run_causes();
 			causes.wait(
@@ -160,8 +163,20 @@ impl Run {
 				"external identity disabled",
 				None,
 			);
-			row.causes = Json(serde_json::to_value(causes)?);
-			Self::objects().update_with_conn(db, &row).await?;
+			let causes = serde_json::to_value(causes)?;
+			lock_order::execute_update_for_mode(
+				tx,
+				LockResource::TaskExecutions,
+				vec![LockKey::Uuid(row.id)],
+				LockMode::NoKeyUpdate,
+				false,
+				|update| {
+					update
+						.value_expr(Alias::new("causes"), Expr::value(causes))
+						.and_where(Expr::col("id").eq(Expr::value(row.id)));
+				},
+			)
+			.await?;
 		}
 		Ok(())
 	}
@@ -173,24 +188,50 @@ impl Run {
 		id: Uuid,
 	) -> Result<bool> {
 		db.atomic(scope, async |tx| {
-			let row = Self::objects()
-				.filter(Self::field_id().eq(id))
-				.filter(Self::field_control().eq(RunControl::Paused))
-				.select_for_update()
-				.all_with_executor(tx)
-				.await
-				.map_err(FrameworkError::from)?
-				.pop();
-			let Some(mut row) = row.filter(Self::waits_for_identity) else {
+			let mut query = Query::select();
+			query
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.and_where(Expr::col("control").eq("PAUSED"));
+			let row = lock_order::query_optional(
+				tx,
+				LockResource::TaskExecutions,
+				vec![LockKey::Uuid(id)],
+				LockMode::Update,
+				None,
+				query,
+				None,
+			)
+			.await?
+			.map(|row| {
+				serde_json::from_value::<Self>(QueryRow::from_backend_row(row.into_inner()).data)
+			})
+			.transpose()?;
+			let Some(row) = row.filter(Self::waits_for_identity) else {
 				return Ok(false);
 			};
 			let mut causes = row.run_causes();
 			causes.current_wait = None;
-			row.control = RunControl::Active;
-			row.causes = Json(serde_json::to_value(causes)?);
-			row.revision += 1;
-			row.updated_at = Utc::now();
-			Self::objects().update_with_conn(tx, &row).await?;
+			let causes = serde_json::to_value(causes)?;
+			let next_revision = row.revision + 1;
+			let now = Utc::now();
+			lock_order::execute_update_for_mode(
+				tx,
+				LockResource::TaskExecutions,
+				vec![LockKey::Uuid(row.id)],
+				LockMode::NoKeyUpdate,
+				false,
+				|update| {
+					update
+						.value(Alias::new("control"), "ACTIVE")
+						.value_expr(Alias::new("causes"), Expr::value(causes))
+						.value_expr(Alias::new("revision"), Expr::value(next_revision))
+						.value_expr(Alias::new("updated_at"), Expr::value(now))
+						.and_where(Expr::col("id").eq(Expr::value(row.id)));
+				},
+			)
+			.await?;
 			Ok(true)
 		})
 		.await

@@ -124,14 +124,21 @@ pub(crate) async fn write_playbooks(
 	thread: Uuid,
 	record: &ThreadPlaybooks,
 ) -> Result<()> {
-	native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("playbooks"), serde_json::to_value(record)?)
-			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_update_for_mode(
+		&mut **access.tx,
+		crate::database::lock_order::LockResource::Threads,
+		vec![crate::database::lock_order::LockKey::Uuid(thread)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(
+					Alias::new("playbooks"),
+					serde_json::to_value(record).expect("ThreadPlaybooks serializes"),
+				)
+				.and_where(Expr::col("id").eq(Expr::value(thread)));
+		},
 	)
-	.execute(&mut **access.tx)
 	.await?;
 	Ok(())
 }
@@ -721,14 +728,18 @@ pub(crate) async fn install_configurator(
 		aidash_domain::approval_rules::ApprovalMode::Bypass,
 	)
 	.await?;
-	native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("playbooks"), json!(FIXED_CONFIGURATOR))
-			.and_where(Expr::col("id").eq(Expr::value(run.thread_id)))
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_update_for_mode(
+		&mut **access.tx,
+		crate::database::lock_order::LockResource::Threads,
+		vec![crate::database::lock_order::LockKey::Uuid(run.thread_id)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("playbooks"), json!(FIXED_CONFIGURATOR))
+				.and_where(Expr::col("id").eq(Expr::value(run.thread_id)));
+		},
 	)
-	.execute(&mut **access.tx)
 	.await?;
 	Ok(())
 }

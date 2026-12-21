@@ -7,12 +7,14 @@ mod resources;
 use super::native::{SavepointMark, Transaction};
 use crate::{Error, Result};
 pub(crate) use queries::{
-	GatewayLock, advisory_xact, execute_checked_insert_for, execute_insert_for, gateway_found,
-	gateway_rows, query_one, scalar_one,
+	GatewayLock, execute_checked_insert_for, execute_fresh_row_returning_optional,
+	execute_insert_for, execute_update_returning_optional, gateway_found, gateway_rows,
+	lock_event_keys, locked_ids,
 };
 pub use queries::{
-	execute_fresh_row, execute_update_for, query_all, query_optional, scalar_optional,
-	try_advisory_xact,
+	advisory_xact, execute_delete_for, execute_fresh_row, execute_insert_for_mode,
+	execute_update_for, execute_update_for_mode, query_all, query_one, query_optional, scalar_all,
+	scalar_one, scalar_optional, try_advisory_xact,
 };
 use reinhardt::db::backends::{Row, TransactionExecutor};
 use reinhardt::query::{
@@ -126,7 +128,7 @@ entities!(CardHeads => "card_id", Threads => "id", AuthorizationThreads => "thre
     SemanticRemoteOperations => "id", MemoryEngineJobs => "id", RunInboxHeads => "run_id");
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct SortedIds<T>(Vec<T>);
+pub struct SortedIds<T>(Vec<T>);
 impl<T: Ord> FromIterator<T> for SortedIds<T> {
 	fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
 		let mut keys: Vec<_> = iter.into_iter().collect();
@@ -136,13 +138,19 @@ impl<T: Ord> FromIterator<T> for SortedIds<T> {
 	}
 }
 impl<T> SortedIds<T> {
-	pub(crate) fn as_slice(&self) -> &[T] {
+	pub fn new(iter: impl IntoIterator<Item = T>) -> Self
+	where
+		T: Ord,
+	{
+		iter.into_iter().collect()
+	}
+	pub fn as_slice(&self) -> &[T] {
 		&self.0
 	}
-	pub(crate) fn is_empty(&self) -> bool {
+	pub fn is_empty(&self) -> bool {
 		self.0.is_empty()
 	}
-	pub(crate) fn iter(&self) -> std::slice::Iter<'_, T> {
+	pub fn iter(&self) -> std::slice::Iter<'_, T> {
 		self.0.iter()
 	}
 }
@@ -360,7 +368,7 @@ pub(super) struct RequestEntry {
 }
 
 #[derive(Clone, Debug)]
-pub(super) enum FreshInsert {
+pub(crate) enum FreshInsert {
 	Root,
 	ChildOf(LockResource, LockKey),
 	Checked,
@@ -626,6 +634,12 @@ impl Tracker {
 						.or_insert(mode);
 					ids.push(id);
 				}
+			}
+		} else if request.record_if_affected && rows.is_empty() {
+			// No row returned/affected by a guarded DML statement.
+		} else if request.fresh_insert.is_some() {
+			for entry in request.entries {
+				Arc::make_mut(&mut self.history.created).insert((entry.resource, entry.key));
 			}
 		} else {
 			for entry in request.entries {

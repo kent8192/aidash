@@ -15,7 +15,7 @@ use aidash_domain::{
 	},
 };
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	UpdateStatement,
 };
 use uuid::Uuid;
@@ -33,15 +33,20 @@ async fn handed_grant(
 	{
 		return Err(Error::Forbidden);
 	}
-	let row = native::query(
-		&Query::select()
-			.columns(["id", "creator_run_id", "state"].map(Alias::new))
-			.from(Alias::new("subnodes"))
-			.and_where(Expr::col("thread_id").eq(Expr::value(reader.thread_id)))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+	let mut subnode_query = Query::select();
+	subnode_query
+		.columns(["id", "creator_run_id", "state"].map(Alias::new))
+		.from(Alias::new("subnodes"))
+		.and_where(Expr::col("thread_id").eq(Expr::value(reader.thread_id)));
+	let row = crate::database::lock_order::query_optional(
+		access.tx.native_mut().as_mut(),
+		crate::database::lock_order::LockResource::Subnodes,
+		vec![crate::database::lock_order::LockKey::Uuid(reader.thread_id)],
+		crate::database::lock_order::LockMode::Share,
+		None,
+		subnode_query,
+		None,
 	)
-	.fetch_optional(&mut **access.tx.native_mut())
 	.await?;
 	let Some(row) = row else {
 		return Ok(None);
@@ -676,17 +681,21 @@ impl Store {
 		let mut tx = self.pool.begin(scope).await?;
 		// Lock the Run before the attempt, in the order lease recovery uses.
 		fence(&mut tx, run.id, worker).await?;
-		let through: Option<i64> = native::query_scalar(
-			&Query::select()
-				.column(Alias::new("source_through_seq"))
-				.from(Alias::new(ATTEMPTS))
-				.and_where(Expr::col("id").eq(Expr::value(attempt)))
-				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
-				.and_where(Expr::col("outcome").is_null())
-				.lock(LockType::Update)
-				.to_string(PostgresQueryBuilder),
+		let mut attempt_query = Query::select();
+		attempt_query
+			.column(Alias::new("source_through_seq"))
+			.from(Alias::new(ATTEMPTS))
+			.and_where(Expr::col("id").eq(Expr::value(attempt)))
+			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+			.and_where(Expr::col("outcome").is_null());
+		let through: Option<i64> = crate::database::lock_order::scalar_optional(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::ContextCompactionAttempts,
+			vec![crate::database::lock_order::LockKey::Uuid(attempt)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			attempt_query,
 		)
-		.scalar_optional(&mut *tx)
 		.await?;
 		let through = through
 			.ok_or_else(|| Error::Conflict("compaction attempt is no longer open".into()))?;

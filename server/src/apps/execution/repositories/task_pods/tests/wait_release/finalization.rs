@@ -1,7 +1,7 @@
 //! Contention at the Task, trigger and Runner boundaries, on separate connections.
 use super::*;
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use aidash_domain::{RunControlAction, TaskStatus};
-use reinhardt::query::LockType;
 use tokio::time::{Duration, timeout};
 
 const LIMIT: Duration = Duration::from_secs(5);
@@ -10,18 +10,31 @@ async fn hold(
 	rig: &Rig,
 	table: &'static str,
 	id: Uuid,
-	mode: LockType,
+	mode: LockMode,
 ) -> crate::database::native::Transaction {
+	let resource = match table {
+		"threads" => LockResource::Threads,
+		"tasks" => LockResource::Tasks,
+		"task_executions" => LockResource::TaskExecutions,
+		"execution_task_pods" => LockResource::ExecutionTaskPods,
+		"execution_task_layers" => LockResource::ExecutionTaskLayers,
+		"execution_layer_checkpoints" => LockResource::ExecutionLayerCheckpoints,
+		"execution_task_layer_commands" => LockResource::ExecutionTaskLayerCommands,
+		other => panic!("unmapped lock table in test fixture: {other}"),
+	};
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	crate::database::native::query(
-		&Query::select()
+	lock_order::query_one(
+		&mut *tx,
+		resource,
+		vec![LockKey::Uuid(id)],
+		mode,
+		None,
+		Query::select()
 			.column("id")
 			.from(table)
 			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.lock(mode)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_one(&mut *tx)
 	.await
 	.unwrap();
 	tx
@@ -47,16 +60,16 @@ async fn terminal_transition_yields_before_trigger_or_layer_contention(
 		)
 	};
 	for (table, id, mode) in [
-		("threads", rig.thread_id, LockType::Update),
-		("tasks", task.id, LockType::Update),
+		("threads", rig.thread_id, LockMode::Update),
+		("tasks", task.id, LockMode::Update),
 		// KEY SHARE coexists with NO KEY UPDATE. The terminal trigger needs UPDATE.
-		("task_executions", run, LockType::KeyShare),
+		("task_executions", run, LockMode::KeyShare),
 		(
 			"execution_task_pods",
 			binding.fence.pod_id,
-			LockType::Update,
+			LockMode::Update,
 		),
-		("execution_task_layers", binding.layer_id, LockType::Update),
+		("execution_task_layers", binding.layer_id, LockMode::Update),
 	] {
 		let other = hold(&rig, table, id, mode).await;
 		let error = timeout(LIMIT, cancel())
@@ -135,7 +148,7 @@ async fn worker_cancellation_retires_provisioning_and_keeps_the_layer(
 		.control(&rig.scope, id, RunControlAction::Cancel)
 		.await
 		.unwrap();
-	let other = hold(&rig, "tasks", task.id, LockType::Update).await;
+	let other = hold(&rig, "tasks", task.id, LockMode::Update).await;
 	let url = crate::apps::execution::test_database::with_login(&db.url, "aidash_worker");
 	let mut worker_store = Store::from_pool(
 		crate::database::runtime::connect(&url, 2)
@@ -175,7 +188,7 @@ async fn reclaim_does_not_quiesce_while_a_task_transition_is_pending(
 	let release = || {
 		super::super::super::wait_release::reclaim_storage(&rig.store, "acme", rig.space, waiter)
 	};
-	let other = hold(&rig, "tasks", task.id, LockType::Update).await;
+	let other = hold(&rig, "tasks", task.id, LockMode::Update).await;
 	let busy = timeout(LIMIT, release()).await.unwrap().unwrap_err();
 	assert!(crate::database::sweep::busy(&busy), "{busy}");
 	assert!(busy.has_database_code("55P03"));
@@ -253,7 +266,7 @@ async fn purge_reserves_checkpoint_cascade_before_removing_the_volume(
 		&rig,
 		"execution_layer_checkpoints",
 		event.id,
-		LockType::Update,
+		LockMode::Update,
 	)
 	.await;
 	let purge = || async {
@@ -284,7 +297,7 @@ async fn purge_reserves_checkpoint_cascade_before_removing_the_volume(
 		&rig,
 		"execution_task_layer_commands",
 		command,
-		LockType::Update,
+		LockMode::Update,
 	)
 	.await;
 	let busy = timeout(LIMIT, purge()).await.unwrap().unwrap_err();
@@ -358,15 +371,18 @@ async fn delegated_task_yields_to_the_activation_trigger_and_wakes_once(
 	tx.commit().await.unwrap();
 
 	let mut other = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	native::query(
-		&Query::select()
-			.expr(SimpleExpr::CustomWithExpr(
-				"pg_advisory_xact_lock(hashtextextended(?, 71500644))".into(),
-				vec![Expr::value(format!("aidash:thread-wait:{run}")).into()],
-			))
-			.to_string(PostgresQueryBuilder),
+	lock_order::advisory_xact(
+		&mut *other,
+		LockResource::AdvisoryThreadWait,
+		LockKey::Uuid(run),
+		vec![SimpleExpr::FunctionCall(
+			reinhardt::query::IntoIden::into_iden("hashtextextended"),
+			vec![
+				Expr::value(format!("aidash:thread-wait:{run}")).into(),
+				Expr::value(71_500_644_i64).into(),
+			],
+		)],
 	)
-	.execute(&mut *other)
 	.await
 	.unwrap();
 	let cancel = || {
@@ -432,7 +448,7 @@ async fn thread_deletion_cannot_partially_cancel_a_busy_task_set(
 		access.finish(result.map_err(Error::from)).await
 	};
 	for (table, id) in [("tasks", sibling.id), ("task_executions", run)] {
-		let other = hold(&rig, table, id, LockType::NoKeyUpdate).await;
+		let other = hold(&rig, table, id, LockMode::NoKeyUpdate).await;
 		let busy = timeout(LIMIT, erase()).await.unwrap().unwrap_err();
 		assert!(
 			busy.has_database_code("55P03")

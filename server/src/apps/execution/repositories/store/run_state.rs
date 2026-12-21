@@ -161,19 +161,21 @@ impl Store {
 				// revision; wrap in a savepoint so a lost `RunLease::take` releases the
 				// row lock immediately before scanning subsequent candidates.
 				tx.savepoint(FAILURE_DELIVERY_SAVEPOINT).await?;
-				let locked: Option<Uuid> = aidash_server::database::native::query_scalar(
-					&failure_delivery_base()
-						.column(a("id"))
-						.and_where(Expr::col(a("id")).eq(reinhardt::query::Expr::value(raw.id)))
-						.and_where(
-							Expr::col(a("revision"))
-								.eq(reinhardt::query::Expr::value(raw.revision)),
-						)
-						.lock(reinhardt::query::LockType::Update)
-						.lock_behavior(reinhardt::query::LockBehavior::SkipLocked)
-						.to_string(PostgresQueryBuilder),
+				let mut candidate_query = failure_delivery_base();
+				candidate_query
+					.column(a("id"))
+					.and_where(Expr::col(a("id")).eq(reinhardt::query::Expr::value(raw.id)))
+					.and_where(
+						Expr::col(a("revision")).eq(reinhardt::query::Expr::value(raw.revision)),
+					);
+				let locked: Option<Uuid> = crate::database::lock_order::scalar_optional(
+					tx.as_mut(),
+					crate::database::lock_order::LockResource::TaskExecutions,
+					vec![crate::database::lock_order::LockKey::Uuid(raw.id)],
+					crate::database::lock_order::LockMode::Update,
+					Some(crate::database::lock_order::NonBlocking::SkipLocked),
+					candidate_query,
 				)
-				.scalar_optional(&mut *tx)
 				.await?;
 				if locked.is_none() {
 					tx.rollback_to_savepoint(FAILURE_DELIVERY_SAVEPOINT).await?;
@@ -199,28 +201,36 @@ impl Store {
 				tx.release_savepoint(FAILURE_DELIVERY_SAVEPOINT).await?;
 				// A saved disposition precedes later control changes. Cancellation
 				// stops new execution; it cannot replace an undelivered failure.
-				let metadata: Option<RunMetadata> = aidash_server::database::query_as(
-					&Query::update()
-						.table(a("task_executions"))
-						.value(a("lease_owner"), worker)
-						.value_expr(
-							a("revision"),
-							Expr::col(a("revision")).add(reinhardt::query::Expr::value(1)),
-						)
-						.value(a("ledger_worker_ready"), true)
-						.and_where(Expr::col(a("id")).eq(reinhardt::query::Expr::value(raw.id)))
-						.and_where(
-							Expr::col(a("revision"))
-								.eq(reinhardt::query::Expr::value(raw.revision)),
-						)
-						.and_where(Expr::cust(
-							"set_config('aidash.input_ledger_worker','true',true)='true'",
-						))
-						.returning_all()
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_optional(&mut *tx)
-				.await?;
+				let metadata: Option<RunMetadata> =
+					crate::database::lock_order::execute_update_returning_optional(
+						tx.as_mut(),
+						crate::database::lock_order::LockResource::TaskExecutions,
+						vec![crate::database::lock_order::LockKey::Uuid(raw.id)],
+						crate::database::lock_order::LockMode::NoKeyUpdate,
+						|update| {
+							update
+								.value(a("lease_owner"), worker)
+								.value_expr(
+									a("revision"),
+									Expr::col(a("revision")).add(reinhardt::query::Expr::value(1)),
+								)
+								.value(a("ledger_worker_ready"), true)
+								.and_where(
+									Expr::col(a("id")).eq(reinhardt::query::Expr::value(raw.id)),
+								)
+								.and_where(
+									Expr::col(a("revision"))
+										.eq(reinhardt::query::Expr::value(raw.revision)),
+								)
+								.and_where(Expr::cust(
+									"set_config('aidash.input_ledger_worker','true',true)='true'",
+								))
+								.returning_all();
+						},
+					)
+					.await?
+					.map(|row| crate::database::Record::decode(&row))
+					.transpose()?;
 				if let Some(metadata) = metadata {
 					tx.commit().await?;
 					return Ok(Some(FailureDelivery { metadata, target }));
@@ -293,35 +303,43 @@ impl Store {
 		};
 		let m = &delivery.metadata;
 		let mut tx = self.pool.begin(scope).await?;
-		let query = Query::update()
-			.table(a("task_executions"))
-			.value(a("phase"), state.phase().as_str())
-			.value_expr(a("pending"), Expr::value(crate::domain::run_state::encode(&state, &RecoveryState::default())?))
-			.value_expr(a("revision"), Expr::col(a("revision")).add(Expr::value(1)))
-			.value_expr(a("updated_at"), Expr::current_timestamp())
-			.value_expr(a("lease_owner"), Expr::cust("NULL"))
-			// Delivered, the Run no longer waits; why it ended was settled
-			// when the failure was taken up (#1848).
-			.value_expr(
-				a("causes"),
-				Expr::cust(if state.phase().is_terminal() {
-					"causes - 'current_wait'"
-				} else {
-					"causes"
-				}),
-			)
-			.and_where(Expr::col(a("id")).eq(Expr::value(m.id)))
-			.and_where(Expr::col(a("revision")).eq(Expr::value(m.revision)))
-			.and_where(Expr::col(a("lease_owner")).eq(Expr::value(worker)))
-			.and_where(crate::apps::execution::models::RunLease::live("task_executions"))
-			.and_where(Expr::cust(
-				"phase='WAITING' AND set_config('aidash.input_ledger_worker','true',true)='true'",
-			))
-			.to_string(PostgresQueryBuilder);
-		let updated = crate::database::native::query(&query)
-			.execute(&mut *tx)
-			.await?;
-		if updated.rows_affected() != 1 {
+		let encoded = crate::domain::run_state::encode(&state, &RecoveryState::default())?;
+		let updated = crate::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(m.id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			false,
+			|update| {
+				update
+					.value(a("phase"), state.phase().as_str())
+					.value_expr(a("pending"), Expr::value(encoded))
+					.value_expr(a("revision"), Expr::col(a("revision")).add(Expr::value(1)))
+					.value_expr(a("updated_at"), Expr::current_timestamp())
+					.value_expr(a("lease_owner"), Expr::cust("NULL"))
+					// Delivered, the Run no longer waits; why it ended was settled
+					// when the failure was taken up (#1848).
+					.value_expr(
+						a("causes"),
+						Expr::cust(if state.phase().is_terminal() {
+							"causes - 'current_wait'"
+						} else {
+							"causes"
+						}),
+					)
+					.and_where(Expr::col(a("id")).eq(Expr::value(m.id)))
+					.and_where(Expr::col(a("revision")).eq(Expr::value(m.revision)))
+					.and_where(Expr::col(a("lease_owner")).eq(Expr::value(worker)))
+					.and_where(crate::apps::execution::models::RunLease::live(
+						"task_executions",
+					))
+					.and_where(Expr::cust(
+						"phase='WAITING' AND set_config('aidash.input_ledger_worker','true',true)='true'",
+					));
+			},
+		)
+		.await?;
+		if updated != 1 {
 			return Err(Error::Conflict(
 				"failure delivery lease or revision lost".into(),
 			));

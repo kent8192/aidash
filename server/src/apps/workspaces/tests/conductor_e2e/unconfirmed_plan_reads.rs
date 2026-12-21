@@ -632,13 +632,32 @@ async fn task_plan_read_distinguishes_refusal_silent_node_and_recovery(
 	);
 	assert!(restored["task_plan"]["plan"]["entries"]["remote"].is_object());
 
-	sqlx::query(
-		"UPDATE task_executions SET pending = jsonb_set(pending, '{recovery,retry,at}', to_jsonb(clock_timestamp())) WHERE id = $1",
+	let mut tx = a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			scenario.run,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(
+					reinhardt::query::Alias::new("pending"),
+					reinhardt::query::Expr::cust(
+						"jsonb_set(pending, '{recovery,retry,at}', to_jsonb(clock_timestamp()))",
+					),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id")
+						.eq(reinhardt::query::Expr::value(scenario.run)),
+				);
+		},
 	)
-	.bind(scenario.run)
-	.execute(a.store.pool.fixture_driver())
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
 	loop {
 		let run = a.store.run(&TEST_FIXTURE, scenario.run).await.unwrap();
@@ -1115,34 +1134,91 @@ async fn conductor_task_plan_read_retries_past_five_advances_journal_and_deliver
 			Box::pin(tick(&worker)).await;
 		}
 		if attempt < 6 {
-			sqlx::query(
-				"UPDATE task_executions SET pending = jsonb_set(pending, '{recovery,retry,at}', to_jsonb(clock_timestamp())) WHERE id = $1",
+			let mut retry_tx = a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+			aidash_server::database::lock_order::execute_update_for_mode(
+				&mut *retry_tx,
+				aidash_server::database::lock_order::LockResource::TaskExecutions,
+				vec![aidash_server::database::lock_order::LockKey::Uuid(
+					scenario.run,
+				)],
+				aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value_expr(
+							reinhardt::query::Alias::new("pending"),
+							reinhardt::query::Expr::cust(
+								"jsonb_set(pending, '{recovery,retry,at}', to_jsonb(clock_timestamp()))",
+							),
+						)
+						.and_where(
+							reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+								.eq(reinhardt::query::Expr::value(scenario.run)),
+						);
+				},
 			)
-			.bind(scenario.run)
-			.execute(a.store.pool.fixture_driver())
 			.await
 			.unwrap();
+			retry_tx.commit().await.unwrap();
 		}
 	}
 
 	// Advance PostgreSQL Task Plan state while the peer is still silent.
-	sqlx::query(
-		"UPDATE threads SET task_plan = jsonb_set(task_plan, '{plan,revision}', '7'::jsonb) WHERE id = $1",
+	let mut tx = a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Threads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			scenario.thread,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(
+					reinhardt::query::Alias::new("task_plan"),
+					reinhardt::query::Expr::cust(
+						"jsonb_set(task_plan, '{plan,revision}', '7'::jsonb)",
+					),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id")
+						.eq(reinhardt::query::Expr::value(scenario.thread)),
+				);
+		},
 	)
-	.bind(scenario.thread)
-	.execute(a.store.pool.fixture_driver())
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
 
 	// Restore peer and wake attempt 7: Conductor re-reads PostgreSQL and delivers ONLY revision 7.
 	silent.store(false, Ordering::SeqCst);
-	sqlx::query(
-		"UPDATE task_executions SET pending = jsonb_set(pending, '{recovery,retry,at}', to_jsonb(clock_timestamp())) WHERE id = $1",
+	let mut tx = a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			scenario.run,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(
+					reinhardt::query::Alias::new("pending"),
+					reinhardt::query::Expr::cust(
+						"jsonb_set(pending, '{recovery,retry,at}', to_jsonb(clock_timestamp()))",
+					),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id")
+						.eq(reinhardt::query::Expr::value(scenario.run)),
+				);
+		},
 	)
-	.bind(scenario.run)
-	.execute(a.store.pool.fixture_driver())
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
 
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
 	loop {
@@ -1254,13 +1330,32 @@ async fn conductor_task_plan_read_retries_past_five_advances_journal_and_deliver
 		assert!(tokio::time::Instant::now() < deadline, "{run:?}");
 		Box::pin(tick(&worker)).await;
 	}
-	sqlx::query(
-		"UPDATE task_executions SET pending = jsonb_set(jsonb_set(pending, '{recovery,outage,started_at}', to_jsonb(clock_timestamp() - interval '24 hours 1 minute')), '{recovery,retry,at}', to_jsonb(clock_timestamp())) WHERE id = $1",
+	let mut tx = a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			outage_run_id,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(
+					reinhardt::query::Alias::new("pending"),
+					reinhardt::query::Expr::cust(
+						"jsonb_set(jsonb_set(pending, '{recovery,outage,started_at}', to_jsonb(clock_timestamp() - interval '24 hours 1 minute')), '{recovery,retry,at}', to_jsonb(clock_timestamp()))",
+					),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id")
+						.eq(reinhardt::query::Expr::value(outage_run_id)),
+				);
+		},
 	)
-	.bind(outage_run_id)
-	.execute(a.store.pool.fixture_driver())
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
 
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
 	loop {

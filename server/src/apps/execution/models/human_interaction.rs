@@ -5,6 +5,7 @@ mod tests;
 
 use super::HumanRequest;
 use crate::apps::execution::serializers::human_requests::HumanRequest as Contract;
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::{Error, Result};
 use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::backends::TransactionExecutor;
@@ -36,19 +37,24 @@ impl HumanRequest {
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
 	) -> Result<()> {
-		use reinhardt::query::LockType;
-		let (sql, values) = Query::select()
+		let mut query = Query::select();
+		query
 			.column(Alias::new("id"))
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("id").eq(Expr::value(run)))
 			.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
-			.and_where(Expr::col("control").ne("CANCELLED"))
-			.lock(LockType::NoKeyUpdate)
-			.build(PostgresQueryBuilder);
-		if tx
-			.fetch_optional(&sql, convert_values(values))
-			.await?
-			.is_none()
+			.and_where(Expr::col("control").ne("CANCELLED"));
+		if lock_order::query_optional(
+			tx,
+			LockResource::TaskExecutions,
+			vec![LockKey::Uuid(run)],
+			LockMode::NoKeyUpdate,
+			None,
+			query,
+			None,
+		)
+		.await?
+		.is_none()
 		{
 			return Err(Error::Conflict("run has ended".into()));
 		}
@@ -76,12 +82,33 @@ impl HumanRequest {
 		id: Uuid,
 		lock: bool,
 	) -> Result<Option<Contract>> {
-		let query = Self::objects().filter(Self::field_id().eq(id));
-		let records = if lock {
-			query.select_for_update().all_with_executor(tx).await
-		} else {
-			query.all_with_executor(tx).await
-		};
+		if lock {
+			let mut query = Query::select();
+			query
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("id").eq(Expr::value(id)));
+			let row = lock_order::query_optional(
+				tx,
+				LockResource::HumanRequests,
+				vec![LockKey::Uuid(id)],
+				LockMode::Update,
+				None,
+				query,
+				None,
+			)
+			.await?;
+			let record: Option<Self> = row
+				.map(|row| {
+					serde_json::from_value(QueryRow::from_backend_row(row.into_inner()).data)
+				})
+				.transpose()?;
+			return Ok(record.map(Into::into));
+		}
+		let records = Self::objects()
+			.filter(Self::field_id().eq(id))
+			.all_with_executor(tx)
+			.await;
 		Ok(records.map_err(FrameworkError::from)?.pop().map(Into::into))
 	}
 

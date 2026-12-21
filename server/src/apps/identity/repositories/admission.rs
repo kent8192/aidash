@@ -29,6 +29,7 @@ use uuid::Uuid;
 pub(crate) struct Admission<'a> {
 	pub f: &'a Federation,
 	pub access: &'a mut Access,
+	pub(crate) pending_claim: Option<(Task, Option<crate::store::ClaimFinalization>)>,
 }
 #[async_trait]
 impl ExecutionGrantSession for Admission<'_> {
@@ -496,7 +497,7 @@ impl ExecutionAdmissionSession for Admission<'_> {
 		entry: &Entry,
 		snapshot: &aidash_domain::registry::bindings::BindingSnapshot,
 	) -> Result<Task> {
-		let claimed = self
+		let (claimed, finalization) = self
 			.f
 			.store
 			.claim_in(
@@ -516,6 +517,9 @@ impl ExecutionAdmissionSession for Admission<'_> {
 			entry,
 		)
 		.await?;
+		// Defer admit_thread (2740), run_inboxes (3500), and task.claimed (3510)
+		// until admit_thread finishes CoreExecutionScopes (2110).
+		self.pending_claim = Some((claimed.clone(), finalization));
 		Ok(claimed)
 	}
 	async fn admit_thread(
@@ -535,8 +539,15 @@ impl ExecutionAdmissionSession for Admission<'_> {
 			config,
 			agent,
 		)
-		.await
-		.map_err(Into::into)
+		.await?;
+		if let Some((claimed, finalization)) = self.pending_claim.take() {
+			self.f
+				.store
+				.finish_claim_in(&mut self.access.tx, &claimed, finalization)
+				.await
+				.map_err(aidash_application::Error::from)?;
+		}
+		Ok(())
 	}
 	async fn delegation_event(&mut self, thread: Uuid, delegation: &Delegation) -> Result<()> {
 		self.f

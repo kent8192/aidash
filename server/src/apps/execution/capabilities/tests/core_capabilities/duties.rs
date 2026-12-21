@@ -339,11 +339,27 @@ async fn entry_run(c: &CoreFixture, root: Uuid) -> aidash_domain::Run {
 
 /// Ends a Duty's open Task so its next tick is not skipped as an overlap.
 async fn finish_task(c: &CoreFixture, task: Uuid) {
-	sqlx::query("UPDATE tasks SET status = 'COMPLETED' WHERE id = $1")
-		.bind(task)
-		.execute(c.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let mut tx =
+		c.f.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(task)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update.value("status", "COMPLETED").and_where(
+				reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(task)),
+			);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 }
 
 #[rstest::rstest]
@@ -602,11 +618,30 @@ async fn a_duty_set_back_to_the_default_mode_clears_its_threads_mode(
 			.thread_id;
 	let thread = json!({"id":first_card});
 	assert_eq!(thread_mode(&c, &thread).await.as_deref(), Some("dont_ask"));
-	sqlx::query("UPDATE tasks SET status = 'COMPLETED' WHERE id = $1")
-		.bind(first.started[0])
-		.execute(c.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let mut tx =
+		c.f.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			first.started[0],
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update.value("status", "COMPLETED").and_where(
+				reinhardt::query::Expr::col("id")
+					.eq(reinhardt::query::Expr::value(first.started[0])),
+			);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	sqlx::query(
 		"UPDATE duty_ticks SET scheduled_at = scheduled_at - interval '3 days' WHERE duty_id = $1",
 	)
@@ -829,11 +864,27 @@ async fn three_failed_runs_in_a_row_pause_a_duty_and_the_bell_says_so(
 			.unwrap();
 			assert_eq!(mode, "dont_ask");
 		}
-		sqlx::query("UPDATE tasks SET status = 'FAILED' WHERE id = $1")
-			.bind(task)
-			.execute(c.f.store.pool.fixture_driver())
-			.await
-			.unwrap();
+		let mut tx =
+			c.f.store
+				.pool
+				.begin(&aidash_application::tenancy::TEST_FIXTURE)
+				.await
+				.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(task)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update.value("status", "FAILED").and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(task)),
+				);
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
 		let settled = pass(&c.f, Utc::now()).await.unwrap();
 		assert_eq!(settled.settled, 1, "round {round}: {settled:?}");
 	}
@@ -1954,20 +2005,50 @@ async fn a_router_drops_starts_or_delivers_each_event(#[future] capability_fixtu
 	let (router, _) = script_task(&c, id, "router").await;
 	let driver = c.f.store.pool.fixture_driver();
 	let reason = "this Duty's Agent cannot run python scripts: approve code_interpreter for the Duty's Node in the Catalog and bind it to the Agent";
-	sqlx::query(
-		"UPDATE task_executions SET causes = jsonb_build_object('terminal_cause', \
-		 jsonb_build_object('kind', 'harness_failure', 'detail', $1::text)) WHERE task_id = $2",
+	let mut tx =
+		c.f.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::All],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(
+					reinhardt::query::Alias::new("causes"),
+					reinhardt::query::SimpleExpr::CustomWithExpr(
+						"jsonb_build_object('terminal_cause', jsonb_build_object('kind', 'harness_failure', 'detail', ?::text))".into(),
+						vec![reinhardt::query::Expr::value(reason).into()],
+					),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("task_id")
+						.eq(reinhardt::query::Expr::value(router)),
+				);
+		},
 	)
-	.bind(reason)
-	.bind(router)
-	.execute(driver)
 	.await
 	.unwrap();
-	sqlx::query("UPDATE tasks SET status = 'FAILED' WHERE id = $1")
-		.bind(router)
-		.execute(driver)
-		.await
-		.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(router)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update.value("status", "FAILED").and_where(
+				reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(router)),
+			);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	pass(&c.f, Utc::now()).await.unwrap();
 	let events = events_of(&c, id).await;
 	let unrun = event(&events, &unrun);
@@ -2636,11 +2717,27 @@ async fn a_booking_goes_when_its_run_ends(#[future] capability_fixture: CoreFixt
 	pass(&c.f, Utc::now()).await.unwrap();
 	assert_eq!(bookings().await, 1, "a waiting Run keeps its booking");
 	// Act
-	sqlx::query("UPDATE task_executions SET phase = 'COMPLETED' WHERE id = $1")
-		.bind(run.id)
-		.execute(driver)
-		.await
-		.unwrap();
+	let mut tx =
+		c.f.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update.value("phase", "COMPLETED").and_where(
+				reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(run.id)),
+			);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	pass(&c.f, Utc::now()).await.unwrap();
 	// Assert
 	assert_eq!(bookings().await, 0);
@@ -2846,11 +2943,32 @@ async fn recovery_checks_permissions_on_the_replacements_duty_id(
 	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
 	let own = duty_thread(&c, id).await;
 	let driver = c.f.store.pool.fixture_driver();
-	sqlx::query("UPDATE threads SET deleted_at = now() WHERE id = $1")
-		.bind(own)
-		.execute(driver)
-		.await
-		.unwrap();
+	let mut tx =
+		c.f.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Threads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(own)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(
+					reinhardt::query::Alias::new("deleted_at"),
+					reinhardt::query::Expr::current_timestamp(),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(own)),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	sqlx::query("UPDATE duties SET halt = 'paused', halted_at = now() WHERE id = $1")
 		.bind(id)
 		.execute(driver)
@@ -2932,13 +3050,37 @@ async fn recovery_refuses_a_default_scratch_space_whose_image_was_withdrawn(
 	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
 	let own = duty_thread(&c, id).await;
 	let driver = c.f.store.pool.fixture_driver();
-	let space: Uuid = sqlx::query_scalar(
-		"UPDATE threads SET deleted_at = now() WHERE id = $1 RETURNING scratch_space_id",
+	let mut tx =
+		c.f.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Threads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(own)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(
+					reinhardt::query::Alias::new("deleted_at"),
+					reinhardt::query::Expr::current_timestamp(),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(own)),
+				);
+		},
 	)
-	.bind(own)
-	.fetch_one(driver)
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
+	let space: Uuid = sqlx::query_scalar("SELECT scratch_space_id FROM threads WHERE id = $1")
+		.bind(own)
+		.fetch_one(driver)
+		.await
+		.unwrap();
 	sqlx::query("UPDATE duties SET halt = 'paused', halted_at = now() WHERE id = $1")
 		.bind(id)
 		.execute(driver)
@@ -3000,13 +3142,37 @@ async fn a_successor_gets_the_new_thread_in_the_nodes_default_scratch_space(
 	let id: Uuid = serde_json::from_value(duty["id"].clone()).unwrap();
 	let own = duty_thread(&c, id).await;
 	let driver = c.f.store.pool.fixture_driver();
-	let space: Uuid = sqlx::query_scalar(
-		"UPDATE threads SET deleted_at = now() WHERE id = $1 RETURNING scratch_space_id",
+	let mut tx =
+		c.f.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Threads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(own)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(
+					reinhardt::query::Alias::new("deleted_at"),
+					reinhardt::query::Expr::current_timestamp(),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(own)),
+				);
+		},
 	)
-	.bind(own)
-	.fetch_one(driver)
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
+	let space: Uuid = sqlx::query_scalar("SELECT scratch_space_id FROM threads WHERE id = $1")
+		.bind(own)
+		.fetch_one(driver)
+		.await
+		.unwrap();
 	sqlx::query(
 		"UPDATE duties SET halt = 'requester_left', halted_at = now(), successor = 'bob' WHERE id = $1",
 	)
@@ -3080,20 +3246,31 @@ async fn a_successor_discards_a_booking_already_in_flight(
 
 	// The booking insert must check its trigger foreign key. Hold that row
 	// until takeover either commits or waits for the booking transaction.
-	let mut blocker = driver.begin().await.unwrap();
-	let lock = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("duty_triggers"))
-		.and_where(Expr::col("id").eq(Expr::value(trigger_id)))
-		.lock(LockType::Update)
-		.to_string(PostgresQueryBuilder);
-	let locked: Uuid = sqlx::query_scalar(&lock)
-		.fetch_one(&mut *blocker)
-		.await
-		.unwrap();
+	let mut blocker =
+		c.f.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+	let locked: Uuid = aidash_server::database::lock_order::scalar_one(
+		&mut *blocker,
+		aidash_server::database::lock_order::LockResource::DutyTriggers,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			trigger_id,
+		)],
+		aidash_server::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("duty_triggers"))
+			.and_where(Expr::col("id").eq(Expr::value(trigger_id)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 	assert_eq!(locked, trigger_id);
-	let blocker_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
-		.fetch_one(&mut *blocker)
+	let blocker_pid: i32 = aidash_server::database::native::query_scalar("SELECT pg_backend_pid()")
+		.scalar_one(&mut *blocker)
 		.await
 		.unwrap();
 	let (status, resumed) = {
@@ -4657,27 +4834,51 @@ mod intake_fixtures {
 	}
 
 	pub(super) async fn set_task_status(c: &CoreFixture, task: Uuid, status: &str) {
-		let sql = Query::update()
-			.table(Alias::new("tasks"))
-			.value(Alias::new("status"), status)
-			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(task)))
-			.to_string(PostgresQueryBuilder);
-		sqlx::query(&sql)
-			.execute(c.f.store.pool.fixture_driver())
-			.await
-			.unwrap();
+		let mut tx =
+			c.f.store
+				.pool
+				.begin(&aidash_application::tenancy::TEST_FIXTURE)
+				.await
+				.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(task)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("status"), status)
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(task)));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
 	}
 
 	pub(super) async fn set_task_thread(c: &CoreFixture, task: Uuid, thread: Uuid) {
-		let sql = Query::update()
-			.table(Alias::new("tasks"))
-			.value(Alias::new("thread_id"), thread)
-			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(task)))
-			.to_string(PostgresQueryBuilder);
-		sqlx::query(&sql)
-			.execute(c.f.store.pool.fixture_driver())
-			.await
-			.unwrap();
+		let mut tx =
+			c.f.store
+				.pool
+				.begin(&aidash_application::tenancy::TEST_FIXTURE)
+				.await
+				.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(task)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("thread_id"), thread)
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(task)));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
 	}
 
 	pub(super) async fn admit_child_run(c: &CoreFixture, parent: Uuid) -> aidash_domain::Run {
@@ -4714,17 +4915,29 @@ mod intake_fixtures {
 	}
 
 	pub(super) async fn detach_task_to_thread(c: &CoreFixture, task: Uuid, thread: Uuid) {
-		let sql = Query::update()
-			.table(Alias::new("tasks"))
-			.value(Alias::new("thread_id"), thread)
-			.value(Alias::new("started_by_duty"), None::<Uuid>)
-			.value(Alias::new("parent_id"), None::<Uuid>)
-			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(task)))
-			.to_string(PostgresQueryBuilder);
-		sqlx::query(&sql)
-			.execute(c.f.store.pool.fixture_driver())
-			.await
-			.unwrap();
+		let mut tx =
+			c.f.store
+				.pool
+				.begin(&aidash_application::tenancy::TEST_FIXTURE)
+				.await
+				.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Tasks,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(task)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("thread_id"), thread)
+					.value(Alias::new("started_by_duty"), None::<Uuid>)
+					.value(Alias::new("parent_id"), None::<Uuid>)
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(task)));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
 	}
 
 	pub(super) async fn set_thread_card(
@@ -4733,20 +4946,29 @@ mod intake_fixtures {
 		card_thread: Uuid,
 		conducted: Option<bool>,
 	) {
-		let mut update = Query::update();
-		update
-			.table(Alias::new("threads"))
-			.value(Alias::new("card_thread_id"), card_thread);
-		if let Some(is_conducted) = conducted {
-			update.value(Alias::new("conducted"), is_conducted);
-		}
-		let sql = update
-			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(thread)))
-			.to_string(PostgresQueryBuilder);
-		sqlx::query(&sql)
-			.execute(c.f.store.pool.fixture_driver())
-			.await
-			.unwrap();
+		let mut tx =
+			c.f.store
+				.pool
+				.begin(&aidash_application::tenancy::TEST_FIXTURE)
+				.await
+				.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Threads,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(thread)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update.value(Alias::new("card_thread_id"), card_thread);
+				if let Some(is_conducted) = conducted {
+					update.value(Alias::new("conducted"), is_conducted);
+				}
+				update.and_where(Expr::col(Alias::new("id")).eq(Expr::value(thread)));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
 	}
 
 	pub(super) async fn task_execution_id(c: &CoreFixture, task_id: Uuid) -> Uuid {
@@ -4769,24 +4991,34 @@ mod intake_fixtures {
 		thread: Uuid,
 		created_at: Option<DateTime<Utc>>,
 	) {
-		let mut update = Query::update();
-		update
-			.table(Alias::new("task_executions"))
-			.value(Alias::new("thread_id"), thread)
-			.value(Alias::new("agent_id"), aidash_domain::tool::conductor::ID);
-		if let Some(tid) = task {
-			update.value(Alias::new("task_id"), tid);
-		}
-		if let Some(ts) = created_at {
-			update.value(Alias::new("created_at"), ts);
-		}
-		let sql = update
-			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(exec_id)))
-			.to_string(PostgresQueryBuilder);
-		sqlx::query(&sql)
-			.execute(c.f.store.pool.fixture_driver())
-			.await
-			.unwrap();
+		let mut tx =
+			c.f.store
+				.pool
+				.begin(&aidash_application::tenancy::TEST_FIXTURE)
+				.await
+				.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(exec_id)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("thread_id"), thread)
+					.value(Alias::new("agent_id"), aidash_domain::tool::conductor::ID);
+				if let Some(tid) = task {
+					update.value(Alias::new("task_id"), tid);
+				}
+				if let Some(ts) = created_at {
+					update.value(Alias::new("created_at"), ts);
+				}
+				update.and_where(Expr::col(Alias::new("id")).eq(Expr::value(exec_id)));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
 	}
 
 	pub(super) async fn insert_subnode_fixture(
@@ -4797,54 +5029,66 @@ mod intake_fixtures {
 		thread: Uuid,
 		creation_key: &str,
 	) {
-		let sql = Query::insert()
-			.into_table(Alias::new("subnodes"))
-			.columns(
-				[
-					"id",
-					"tenant",
-					"node",
-					"creator_run_id",
-					"creator_task_id",
-					"creator_agent_id",
-					"creator_agent_version",
-					"leader_agent_id",
-					"leader_agent_version",
-					"allowance",
-					"thread_id",
-					"title",
-					"state",
-					"created_at",
-					"creation_key",
-					"creation_fingerprint",
-				]
-				.map(Alias::new),
-			)
-			.from_subquery(
-				Query::select()
-					.expr(Expr::value(Uuid::new_v4()))
-					.expr(Expr::value("acme"))
-					.expr(Expr::value(node))
-					.expr(Expr::value(creator_run))
-					.expr(Expr::value(creator_task))
-					.expr(Expr::value(aidash_domain::tool::conductor::ID))
-					.expr(Expr::value("1.0.0"))
-					.expr(Expr::value(aidash_domain::tool::conductor::ID))
-					.expr(Expr::value("1.0.0"))
-					.expr(SimpleExpr::from(Expr::value(json!({}))).cast_as("jsonb"))
-					.expr(Expr::value(thread))
-					.expr(Expr::value("Hop 3 Subnode"))
-					.expr(Expr::value("active"))
-					.expr(Expr::value(Utc::now()))
-					.expr(Expr::value(creation_key))
-					.expr(Expr::value("fp"))
-					.to_owned(),
-			)
-			.to_string(PostgresQueryBuilder);
-		sqlx::query(&sql)
-			.execute(c.f.store.pool.fixture_driver())
-			.await
-			.unwrap();
+		let id = Uuid::new_v4();
+		let mut tx =
+			c.f.store
+				.pool
+				.begin(&aidash_application::tenancy::TEST_FIXTURE)
+				.await
+				.unwrap();
+		aidash_server::database::lock_order::execute_fresh_row(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Subnodes,
+			aidash_server::database::lock_order::LockKey::Uuid(id),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"node",
+							"creator_run_id",
+							"creator_task_id",
+							"creator_agent_id",
+							"creator_agent_version",
+							"leader_agent_id",
+							"leader_agent_version",
+							"allowance",
+							"thread_id",
+							"title",
+							"state",
+							"created_at",
+							"creation_key",
+							"creation_fingerprint",
+						]
+						.map(Alias::new),
+					)
+					.from_subquery(
+						Query::select()
+							.expr(Expr::value(id))
+							.expr(Expr::value("acme"))
+							.expr(Expr::value(node))
+							.expr(Expr::value(creator_run))
+							.expr(Expr::value(creator_task))
+							.expr(Expr::value(aidash_domain::tool::conductor::ID))
+							.expr(Expr::value("1.0.0"))
+							.expr(Expr::value(aidash_domain::tool::conductor::ID))
+							.expr(Expr::value("1.0.0"))
+							.expr(SimpleExpr::from(Expr::value(json!({}))).cast_as("jsonb"))
+							.expr(Expr::value(thread))
+							.expr(Expr::value("Hop 3 Subnode"))
+							.expr(Expr::value("active"))
+							.expr(Expr::value(Utc::now()))
+							.expr(Expr::value(creation_key))
+							.expr(Expr::value("fp"))
+							.to_owned(),
+					);
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
 	}
 
 	pub(super) async fn insert_journal_event_fixture(

@@ -235,7 +235,7 @@ impl Remembering {
 			return self.inner.commit().await;
 		};
 		let mut publication = Publication::default();
-		if let Err(cause) = publication.flush(self.inner.as_mut(), started).await {
+		if let Err(cause) = publication.flush(self.as_mut(), started).await {
 			let rollback = self.inner.rollback().await;
 			publication.aborted(&cause, rollback.is_ok());
 			if let Err(error) = rollback {

@@ -2451,14 +2451,19 @@ async fn deliver_pending_item_work_inner(
 				run.context.role_prompt = None;
 				run.context.independent_pages = assigned.clone();
 			}
-			native::query(
-				&Query::update()
-					.table(Alias::new("task_executions"))
-					.value(Alias::new("context"), serde_json::to_value(&run.context)?)
-					.and_where(Expr::col("id").eq(Expr::value(run_id)))
-					.to_string(PostgresQueryBuilder),
+			let context = serde_json::to_value(&run.context)?;
+			crate::database::lock_order::execute_update_for_mode(
+				&mut **access.tx,
+				crate::database::lock_order::LockResource::TaskExecutions,
+				vec![crate::database::lock_order::LockKey::Uuid(run_id)],
+				crate::database::lock_order::LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value(Alias::new("context"), context)
+						.and_where(Expr::col("id").eq(Expr::value(run_id)));
+				},
 			)
-			.execute(&mut **access.tx)
 			.await?;
 		}
 

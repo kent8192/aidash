@@ -119,17 +119,21 @@ impl Queue {
 		// Inserting a synthetic Conductor Run skips the Card transition that
 		// lets a nested Thread inherit its parent through inherit_card_thread.
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-		let changed = native::query(
-			&Query::update()
-				.table("threads")
-				.value("conducted", true)
-				.and_where(Expr::col("id").eq(Expr::value(rig.thread_id)))
-				.to_string(PostgresQueryBuilder),
+		let changed = crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(rig.thread_id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("conducted", true)
+					.and_where(Expr::col("id").eq(Expr::value(rig.thread_id)));
+			},
 		)
-		.execute(&mut *tx)
 		.await
 		.unwrap();
-		assert_eq!(changed.rows_affected(), 1);
+		assert_eq!(changed, 1);
 		tx.commit().await.unwrap();
 
 		let mut access = Access::begin_subject(&rig.store, "acme", "alice", false)

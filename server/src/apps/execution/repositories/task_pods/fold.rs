@@ -514,45 +514,52 @@ async fn complete_locked(
 	report: &mut String,
 ) -> Result<()> {
 	let blobs = locked.blob_arc()?;
+	// Lock Pods (2190) before Layers (2200) and stint::pending's child Layers
+	// (2200). finalization::terminal already holds run_inbox_heads (3500) and
+	// reserved (space, task.id) with NOWAIT, so keep these acquires non-blocking.
+	let (pod, mut layer) = {
+		use reinhardt::query::{Expr, ExprTrait as _};
+		let tx = locked.tx();
+		let behavior = Some(crate::database::lock_order::NonBlocking::Nowait);
+		let pod: Option<TaskPod> = crate::database::lock_order::queries::query_all_models(
+			&mut **tx,
+			crate::database::lock_order::LockResource::ExecutionTaskPods,
+			vec![crate::database::lock_order::LockKey::All],
+			crate::database::lock_order::LockMode::Update,
+			behavior,
+			reinhardt::query::Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(reinhardt::query::Alias::new(TaskPod::table_name()))
+				.and_where(reinhardt::query::Expr::col("task_id").eq(Expr::value(task.id)))
+				.and_where(reinhardt::query::Expr::col("scratch_space_id").eq(Expr::value(space)))
+				.order_by("id", reinhardt::query::Order::Asc)
+				.to_owned(),
+			Some("id"),
+		)
+		.await?
+		.pop();
+		let layer: Option<TaskLayer> = crate::database::lock_order::queries::query_all_models(
+			&mut **tx,
+			crate::database::lock_order::LockResource::ExecutionTaskLayers,
+			vec![crate::database::lock_order::LockKey::All],
+			crate::database::lock_order::LockMode::Update,
+			behavior,
+			reinhardt::query::Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(reinhardt::query::Alias::new(TaskLayer::table_name()))
+				.and_where(reinhardt::query::Expr::col("task_id").eq(Expr::value(task.id)))
+				.and_where(reinhardt::query::Expr::col("scratch_space_id").eq(Expr::value(space)))
+				.order_by("id", reinhardt::query::Order::Asc)
+				.to_owned(),
+			Some("id"),
+		)
+		.await?
+		.pop();
+		(pod, layer)
+	};
 	let waiting = {
 		let tx = locked.tx();
 		stint::pending(tx, space, task.id).await?
-	};
-	let (pod, mut layer) = {
-		let tx = locked.tx();
-		let required = TaskPod::objects()
-			.filter(TaskPod::field_task_id().eq(Some(task.id)))
-			.filter(TaskPod::field_scratch_space_id().eq(space));
-		let pod = if crate::database::sweep::active() {
-			required
-				.select_for_update()
-				.nowait()
-				.all_with_executor(&mut **tx)
-				.await
-		} else {
-			// lock-wait: foreground completion owns the Task until the entire Fold commits.
-			let locked = required.select_for_update();
-			locked.all_with_executor(&mut **tx).await
-		}
-		.map_err(DbError::from)?
-		.pop();
-		let required = TaskLayer::objects()
-			.filter(TaskLayer::field_task_id().eq(task.id))
-			.filter(TaskLayer::field_scratch_space_id().eq(space));
-		let layer = if crate::database::sweep::active() {
-			required
-				.select_for_update()
-				.nowait()
-				.all_with_executor(&mut **tx)
-				.await
-		} else {
-			// lock-wait: foreground completion owns the Task until the entire Fold commits.
-			let locked = required.select_for_update();
-			locked.all_with_executor(&mut **tx).await
-		}
-		.map_err(DbError::from)?
-		.pop();
-		(pod, layer)
 	};
 	let had_pod = pod.is_some();
 	// A completion commits even if there is no saved copy yet. The outbox
@@ -615,19 +622,19 @@ pub(crate) async fn complete_pending(store: &Store, layer_id: Uuid) -> Result<()
 	let tenant = initial.tenant;
 	let space = initial.scratch_space_id;
 	let tx = locked.tx();
-	use reinhardt::query::{
-		ColumnRef, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-	};
-	let Some(task): Option<Task> = crate::database::query_as(
-		&Query::select()
+	use reinhardt::query::{ColumnRef, Expr, ExprTrait as _, Query};
+	let Some(task): Option<Task> = crate::database::lock_order::queries::query_optional_record(
+		&mut **tx,
+		crate::database::lock_order::LockResource::Tasks,
+		vec![crate::database::lock_order::LockKey::Uuid(initial.task_id)],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		Query::select()
 			.column(ColumnRef::Asterisk)
 			.from("tasks")
 			.and_where(Expr::col("id").eq(Expr::value(initial.task_id)))
-			.lock(reinhardt::query::LockType::Update)
-			.lock_behavior(reinhardt::query::LockBehavior::Nowait)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_optional(&mut **tx)
 	.await?
 	else {
 		return Ok(());
@@ -985,19 +992,31 @@ async fn locked_source(
 	owner: Uuid,
 	id: Option<Uuid>,
 ) -> Result<Option<TaskLayer>> {
-	let mut rows = TaskLayer::objects()
-		.filter(TaskLayer::field_scratch_space_id().eq(space))
-		.filter(TaskLayer::field_task_id().eq(owner));
-	if let Some(id) = id {
-		rows = rows.filter(TaskLayer::field_id().eq(id));
-	}
-	Ok(rows
-		.select_for_update()
-		.nowait()
-		.all_with_executor(&mut **tx)
-		.await
-		.map_err(DbError::from)?
-		.pop())
+	use reinhardt::query::{Expr, ExprTrait as _};
+	let mut query = reinhardt::query::Query::select();
+	query
+		.column(reinhardt::query::ColumnRef::Asterisk)
+		.from(reinhardt::query::Alias::new(TaskLayer::table_name()))
+		.and_where(reinhardt::query::Expr::col("scratch_space_id").eq(Expr::value(space)))
+		.and_where(reinhardt::query::Expr::col("task_id").eq(Expr::value(owner)));
+	let key = if let Some(id) = id {
+		query.and_where(reinhardt::query::Expr::col("id").eq(Expr::value(id)));
+		crate::database::lock_order::LockKey::Uuid(id)
+	} else {
+		crate::database::lock_order::LockKey::All
+	};
+	query.order_by("id", reinhardt::query::Order::Asc);
+	Ok(crate::database::lock_order::queries::query_all_models(
+		&mut **tx,
+		crate::database::lock_order::LockResource::ExecutionTaskLayers,
+		vec![key],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		query,
+		Some("id"),
+	)
+	.await?
+	.pop())
 }
 
 /// A detached version holding `source`'s Layer at this moment, over the Space

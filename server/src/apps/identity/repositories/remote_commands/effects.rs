@@ -272,7 +272,7 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 					(json!(request), None)
 				}
 				Effect::Claim { revision, agent } => {
-					let claimed = store
+					let (claimed, finalization) = store
 						.claim_in(&mut self.access.tx, task, revision, owner, agent, None)
 						.await?;
 					crate::apps::knowledge::repositories::bindings::claimed(
@@ -282,6 +282,9 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 						agent,
 					)
 					.await?;
+					store
+						.finish_claim_in(&mut self.access.tx, &claimed, finalization)
+						.await?;
 					(json!(claimed), None)
 				}
 				Effect::Transition {

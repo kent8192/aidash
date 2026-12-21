@@ -418,14 +418,28 @@ async fn load_locked(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	id: Uuid,
 ) -> NativeResult<Option<LivePreview>> {
-	let row = Row::objects()
-		.filter(Row::field_id().eq(id))
-		.select_for_update()
-		.all_with_executor(tx)
-		.await
-		.map_err(reinhardt::core::exception::Error::from)
-		.map_err(NativeError::from)?
-		.pop();
+	let mut query = reinhardt::query::Query::select();
+	query
+		.column(reinhardt::query::ColumnRef::Asterisk)
+		.from(reinhardt::query::Alias::new(Row::table_name()))
+		.and_where(reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(id)));
+	let row = crate::database::lock_order::query_optional(
+		tx,
+		crate::database::lock_order::LockResource::CoreLivePreviews,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		query,
+		None,
+	)
+	.await?
+	.map(|row| {
+		serde_json::from_value::<Row>(
+			reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner()).data,
+		)
+		.map_err(NativeError::from)
+	})
+	.transpose()?;
 	row.map(domain).transpose()
 }
 

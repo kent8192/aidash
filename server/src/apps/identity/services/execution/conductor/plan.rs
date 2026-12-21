@@ -248,21 +248,28 @@ async fn write_tx(tx: &mut dyn TransactionExecutor, thread: Uuid, state: &State)
 			entry.remove("last_change_at");
 		}
 	}
-	let mut update = Query::update();
-	update
-		.table(Alias::new("threads"))
-		.value(Alias::new("task_plan"), structural)
-		.and_where(Expr::col("id").eq(Expr::value(thread)));
-	match &state.stored {
-		Some(raw) => update.and_where(Expr::col("task_plan").eq(Expr::value(raw.clone()))),
-		None => update.and_where(Expr::col("task_plan").is_null()),
-	};
-	if native::query(&update.to_string(PostgresQueryBuilder))
-		.execute(tx)
-		.await?
-		.rows_affected()
-		!= 1
-	{
+	let affected = crate::database::lock_order::execute_update_for_mode(
+		tx,
+		crate::database::lock_order::LockResource::Threads,
+		vec![crate::database::lock_order::LockKey::Uuid(thread)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("task_plan"), structural)
+				.and_where(Expr::col("id").eq(Expr::value(thread)));
+			match &state.stored {
+				Some(raw) => {
+					update.and_where(Expr::col("task_plan").eq(Expr::value(raw.clone())));
+				}
+				None => {
+					update.and_where(Expr::col("task_plan").is_null());
+				}
+			}
+		},
+	)
+	.await?;
+	if affected != 1 {
 		return Err(crate::apps::execution::models::subnode_journal::batch::conflict());
 	}
 	Ok(())
@@ -1600,19 +1607,22 @@ pub(crate) async fn fills_person_seat(
 }
 
 async fn require_approvals(access: &mut Access, root: Uuid, task: &PlannedTask) -> Result<()> {
-	use reinhardt::query::LockType;
 	for approval in &task.approvals {
-		let row = native::query(
-			&Query::select()
+		let row = crate::database::lock_order::query_optional(
+			&mut **access.tx,
+			crate::database::lock_order::LockResource::HumanRequests,
+			vec![crate::database::lock_order::LockKey::Uuid(*approval)],
+			crate::database::lock_order::LockMode::Share,
+			None,
+			Query::select()
 				.columns(["response", "answered_by"].map(Alias::new))
 				.from(Alias::new("human_requests"))
 				.and_where(Expr::col("id").eq(Expr::value(*approval)))
 				.and_where(Expr::col("thread_id").eq(Expr::value(root)))
 				.and_where(Expr::col("kind").eq("APPROVAL_REQUIRED"))
-				.lock(LockType::Share)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
+			None,
 		)
-		.fetch_optional(&mut **access.tx)
 		.await?;
 		let available = match row {
 			Some(row) => {
@@ -1734,14 +1744,18 @@ async fn create_subnode_thread(
 		)
 		.await?;
 	// Seal the Subnode Thread after inserting its Root Task.
-	native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("conducted"), true)
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_update_for_mode(
+		&mut **access.tx,
+		crate::database::lock_order::LockResource::Threads,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("conducted"), true)
+				.and_where(Expr::col("id").eq(Expr::value(id)));
+		},
 	)
-	.execute(&mut **access.tx)
 	.await?;
 	access.tx.forget_thread_owner(id);
 	Ok(root)

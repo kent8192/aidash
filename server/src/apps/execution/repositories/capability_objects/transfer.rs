@@ -56,21 +56,16 @@ fn changed() -> Error {
 /// Don't wait behind an earlier collector or another publisher while
 /// holding the upload row. The client can resume from the committed offset.
 async fn try_blob(tx: &mut Transaction, tenant: &str, hash: &str) -> Result<Option<i64>> {
-	let acquired: bool = native::query_scalar(
-		&Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				"pg_try_advisory_xact_lock".into_iden(),
-				vec![SimpleExpr::FunctionCall(
-					"hashtextextended".into_iden(),
-					vec![
-						Expr::value(format!("core-blob:{tenant}:{hash}")).into(),
-						Expr::value(0_i64).into(),
-					],
-				)],
-			))
-			.to_string(PostgresQueryBuilder),
+	let key = format!("core-blob:{tenant}:{hash}");
+	let acquired = crate::database::lock_order::try_advisory_xact(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::AdvisoryBlob,
+		crate::database::lock_order::LockKey::Text(key.clone()),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![Expr::value(key).into(), Expr::value(0_i64).into()],
+		)],
 	)
-	.scalar_one(&mut **tx)
 	.await?;
 	if !acquired {
 		return Err(busy());

@@ -8,6 +8,7 @@
 //! the Run in one commit, as ADR 0216 requires.
 use super::store::{Publication, RunFence, Store};
 use crate::apps::execution::models::{CardHead, RunInbox, RunInput, RunLease, SettleRequest};
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking};
 use crate::database::native;
 use crate::domain::{Run, RunState, TaskStatus, TerminalState};
 use crate::{Error, Result};
@@ -15,8 +16,7 @@ use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::deliverable::Completion;
 use aidash_domain::run_state::{TerminalCause, TerminalKind};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockBehavior, LockType, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder,
+	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -115,30 +115,33 @@ pub(crate) async fn defer(
 		.and_where(Expr::col("id").eq(Expr::value(run)))
 		.and_where(Expr::col("control").ne("CANCELLED"))
 		.to_owned();
-	let inserted = native::query(
-		&Query::insert()
-			.into_table(Alias::new("settle_requests"))
-			.columns(
-				[
-					"run_id",
-					"tenant",
-					"card_id",
-					"task_id",
-					"owner",
-					"completion_key",
-					"completion",
-					"abandon",
-					"tracked",
-					"control_revision",
-				]
-				.map(Alias::new),
-			)
-			.from_subquery(source)
-			.to_string(PostgresQueryBuilder),
+	let inserted = lock_order::execute_fresh_row(
+		&mut **tx,
+		LockResource::SettleRequests,
+		LockKey::Uuid(run),
+		None,
+		|insert| {
+			insert
+				.columns(
+					[
+						"run_id",
+						"tenant",
+						"card_id",
+						"task_id",
+						"owner",
+						"completion_key",
+						"completion",
+						"abandon",
+						"tracked",
+						"control_revision",
+					]
+					.map(Alias::new),
+				)
+				.from_subquery(source);
+		},
 	)
-	.execute(&mut **tx)
 	.await?;
-	if inserted.rows_affected() != 1 {
+	if inserted != 1 {
 		return Err(Error::Conflict(
 			"the Run was cancelled before it ended".into(),
 		));
@@ -147,34 +150,37 @@ pub(crate) async fn defer(
 		kind: aidash_domain::run_state::WaitKind::Settle,
 		detail: "Waiting for its Card to settle the work it held".into(),
 	})?;
-	let updated = native::query(
-		&Query::update()
-			.table(Alias::new("task_executions"))
-			.value_expr(Alias::new("lease_owner"), Expr::cust("NULL"))
-			.value_expr(
-				Alias::new("causes"),
-				reinhardt::query::SimpleExpr::CustomWithExpr(
-					"jsonb_set(causes, '{current_wait}', ?::jsonb)".to_owned(),
-					vec![Expr::value(wait).into()],
-				),
-			)
-			.value_expr(Alias::new("revision"), Expr::cust("revision + 1"))
-			.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
-			.and_where(Expr::col("id").eq(Expr::value(run)))
-			.and_where(Expr::col("lease_owner").is_not_null())
-			.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
-			.to_string(PostgresQueryBuilder),
+	let updated = lock_order::execute_update_for_mode(
+		&mut **tx,
+		LockResource::TaskExecutions,
+		vec![LockKey::Uuid(run)],
+		LockMode::NoKeyUpdate,
+		false,
+		|update| {
+			update
+				.value_expr(Alias::new("lease_owner"), Expr::cust("NULL"))
+				.value_expr(
+					Alias::new("causes"),
+					reinhardt::query::SimpleExpr::CustomWithExpr(
+						"jsonb_set(causes, '{current_wait}', ?::jsonb)".to_owned(),
+						vec![Expr::value(wait).into()],
+					),
+				)
+				.value_expr(Alias::new("revision"), Expr::cust("revision + 1"))
+				.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
+				.and_where(Expr::col("id").eq(Expr::value(run)))
+				.and_where(Expr::col("lease_owner").is_not_null())
+				.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]));
+		},
 	)
-	.execute(&mut **tx)
 	.await?;
-	if updated.rows_affected() != 1 {
+	if updated != 1 {
 		return Err(Error::Conflict("worker lease lost".into()));
 	}
-	// Senders take the inbox head before they read whether the Run still
-	// takes input, so once this commits they see it closing. Taken after
-	// the Run row: the head is a leaf lock.
-	RunInbox::lock(&mut **tx, run).await?;
+	// Release the lease row before taking the Run's inbox head leaf lock
+	// (task_executions -> run_leases -> run_inbox_heads).
 	RunLease::clear(&mut **tx, run).await?;
+	RunInbox::lock_ordered(&mut **tx, run).await?;
 	Ok(Some(card))
 }
 
@@ -360,31 +366,77 @@ async fn drain_effects(store: &Store, scope: &TenancyScope, card: Uuid, started:
 }
 
 /// The oldest queued effect of `card`, applied under the Card's head lock.
-/// Returns whether there was one.
+/// Discovers the candidate unlocked, applies business effects in canonical
+/// order (threads -> tasks -> task_executions -> subnodes), then locks and
+/// re-verifies the request row (ADR 0227 I-3 / ADR 0231).
 async fn effect_step(store: &Store, tx: &mut native::Transaction, card: Uuid) -> Result<bool> {
-	CardHead::lock(&mut **tx, card).await?;
-	let row = native::query(
+	CardHead::lock_ordered(&mut **tx, card).await?;
+	let discovered = native::query(
 		&oldest_effect(card)
 			.columns([Alias::new("id"), Alias::new("effect")])
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::SkipLocked)
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_optional(&mut **tx)
 	.await?;
-	let Some(row) = row else {
+	let Some(discovered) = discovered else {
 		return Ok(false);
 	};
-	let id: Uuid = row.try_get("id")?;
+	let id: Uuid = discovered.try_get("id")?;
+	let raw_effect: serde_json::Value = discovered.try_get("effect")?;
 	let effect: aidash_domain::topology::journal::Effect =
-		serde_json::from_value(row.try_get("effect")?)?;
+		serde_json::from_value(raw_effect.clone())?;
+	tx.savepoint("card_effect_apply").await?;
 	crate::authorization::execution::conductor::journal::effects::apply_effects(
 		&mut **tx,
 		store,
 		std::slice::from_ref(&effect),
 	)
 	.await?;
+	let mut lock_query = Query::select();
+	lock_query
+		.columns([
+			Alias::new("id"),
+			Alias::new("card_id"),
+			Alias::new("effect"),
+		])
+		.from(Alias::new("card_effects"))
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.and_where(Expr::col("card_id").eq(Expr::value(card)))
+		.and_where(Expr::col("failed_at").is_null());
+	let locked = lock_order::query_optional(
+		tx.as_mut(),
+		LockResource::CardEffects,
+		vec![LockKey::Uuid(id)],
+		LockMode::Update,
+		Some(NonBlocking::SkipLocked),
+		lock_query,
+		None,
+	)
+	.await?;
+	let Some(locked) = locked else {
+		tx.rollback_to_savepoint("card_effect_apply").await?;
+		tx.release_savepoint("card_effect_apply").await?;
+		let remaining = native::query(
+			&oldest_effect(card)
+				.column(Alias::new("id"))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut **tx)
+		.await?;
+		return if remaining.is_some() {
+			Err(Error::RunLockContended)
+		} else {
+			Ok(false)
+		};
+	};
+	let confirmed_effect: serde_json::Value = locked.try_get("effect")?;
+	if confirmed_effect != raw_effect {
+		tx.rollback_to_savepoint("card_effect_apply").await?;
+		tx.release_savepoint("card_effect_apply").await?;
+		return Err(Error::RunLockContended);
+	}
 	forget_effect(&mut **tx, id).await?;
+	tx.release_savepoint("card_effect_apply").await?;
 	Ok(true)
 }
 
@@ -428,26 +480,31 @@ async fn effect_failed(
 ) -> Result<()> {
 	let text: String = error.to_string().chars().take(512).collect();
 	let counter = if transient { "attempts" } else { "failures" };
-	let mut update = Query::update();
-	update
-		.table(Alias::new("card_effects"))
-		.value_expr(Alias::new(counter), Expr::cust(format!("{counter} + 1")))
-		.value(Alias::new("last_error"), text)
-		.and_where(
-			Expr::col("id").in_subquery(oldest_effect(card).column(Alias::new("id")).to_owned()),
-		);
-	if !transient {
-		update.value_expr(
-			Alias::new("failed_at"),
-			Expr::cust(format!(
-				"CASE WHEN failures + 1 >= {GIVE_UP_AFTER} THEN CURRENT_TIMESTAMP END"
-			)),
-		);
-	}
 	let mut tx = store.pool.begin(scope).await?;
-	native::query(&update.to_string(PostgresQueryBuilder))
-		.execute(&mut *tx)
-		.await?;
+	lock_order::execute_update_for(
+		tx.as_mut(),
+		LockResource::CardEffects,
+		vec![LockKey::All],
+		false,
+		|update| {
+			update
+				.value_expr(Alias::new(counter), Expr::cust(format!("{counter} + 1")))
+				.value(Alias::new("last_error"), text)
+				.and_where(
+					Expr::col("id")
+						.in_subquery(oldest_effect(card).column(Alias::new("id")).to_owned()),
+				);
+			if !transient {
+				update.value_expr(
+					Alias::new("failed_at"),
+					Expr::cust(format!(
+						"CASE WHEN failures + 1 >= {GIVE_UP_AFTER} THEN CURRENT_TIMESTAMP END"
+					)),
+				);
+			}
+		},
+	)
+	.await?;
 	tx.commit().await?;
 	Ok(())
 }
@@ -477,27 +534,8 @@ fn jittered(base: Duration) -> Duration {
 	base + Duration::from_millis(jitter)
 }
 
-/// The oldest request of `card` no one is handling, locked for this turn.
-async fn next(tx: &mut native::Transaction, card: Uuid) -> Result<Option<SettleRequest>> {
-	let row = native::query(
-		&Query::select()
-			.expr(Expr::col(reinhardt::query::ColumnRef::Asterisk))
-			.from(Alias::new("settle_requests"))
-			.and_where(Expr::col("card_id").eq(Expr::value(card)))
-			.and_where(Expr::col("failed_at").is_null())
-			.order_by(Alias::new("created_at"), Order::Asc)
-			.order_by(Alias::new("run_id"), Order::Asc)
-			.limit(1)
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::SkipLocked)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut **tx)
-	.await?;
-	let Some(row) = row else {
-		return Ok(None);
-	};
-	Ok(Some(SettleRequest {
+fn decode_settle_request(row: &native::Row) -> Result<SettleRequest> {
+	Ok(SettleRequest {
 		run_id: row.try_get("run_id")?,
 		tenant: row.try_get("tenant")?,
 		card_id: row.try_get("card_id")?,
@@ -513,7 +551,64 @@ async fn next(tx: &mut native::Transaction, card: Uuid) -> Result<Option<SettleR
 		last_error: row.try_get("last_error")?,
 		failed_at: row.try_get("failed_at")?,
 		created_at: row.try_get("created_at")?,
-	}))
+	})
+}
+
+/// Unlocked discovery of the oldest request of `card` under `card_heads`.
+async fn discover_next(tx: &mut native::Transaction, card: Uuid) -> Result<Option<SettleRequest>> {
+	let row = native::query(
+		&Query::select()
+			.expr(Expr::col(reinhardt::query::ColumnRef::Asterisk))
+			.from(Alias::new("settle_requests"))
+			.and_where(Expr::col("card_id").eq(Expr::value(card)))
+			.and_where(Expr::col("failed_at").is_null())
+			.order_by(Alias::new("created_at"), Order::Asc)
+			.order_by(Alias::new("run_id"), Order::Asc)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **tx)
+	.await?;
+	row.as_ref().map(decode_settle_request).transpose()
+}
+
+/// Locks and re-verifies a previously discovered `settle_requests` row after
+/// business rows have been locked in canonical order (ADR 0227 I-3).
+async fn lock_and_verify_request(
+	tx: &mut native::Transaction,
+	card: Uuid,
+	discovered: &SettleRequest,
+) -> Result<Option<SettleRequest>> {
+	let mut query = Query::select();
+	query
+		.expr(Expr::col(reinhardt::query::ColumnRef::Asterisk))
+		.from(Alias::new("settle_requests"))
+		.and_where(Expr::col("run_id").eq(Expr::value(discovered.run_id)))
+		.and_where(Expr::col("card_id").eq(Expr::value(card)))
+		.and_where(Expr::col("failed_at").is_null());
+	let row = lock_order::query_optional(
+		tx.as_mut(),
+		LockResource::SettleRequests,
+		vec![LockKey::Uuid(discovered.run_id)],
+		LockMode::Update,
+		Some(NonBlocking::SkipLocked),
+		query,
+		None,
+	)
+	.await?;
+	let Some(row) = row else {
+		return Ok(None);
+	};
+	let confirmed = decode_settle_request(&row)?;
+	if confirmed.task_id != discovered.task_id
+		|| confirmed.owner != discovered.owner
+		|| confirmed.completion_key != discovered.completion_key
+		|| confirmed.control_revision != discovered.control_revision
+		|| confirmed.tracked != discovered.tracked
+	{
+		return Err(Error::RunLockContended);
+	}
+	Ok(Some(confirmed))
 }
 
 async fn forget(tx: &mut native::Transaction, run: Uuid) -> Result<()> {
@@ -532,56 +627,73 @@ async fn forget(tx: &mut native::Transaction, run: Uuid) -> Result<()> {
 /// Settle Wait. A worker then finishes it as it would have without the Card
 /// Writer, for example a cancellation, or a completion whose error it sees.
 async fn hand_back(tx: &mut native::Transaction, run: Uuid) -> Result<()> {
-	native::query(
-		&Query::update()
-			.table(Alias::new("task_executions"))
-			.value_expr(Alias::new("causes"), Expr::cust("causes - 'current_wait'"))
-			.value_expr(Alias::new("revision"), Expr::cust("revision + 1"))
-			.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
-			.and_where(Expr::col("id").eq(Expr::value(run)))
-			.and_where(Expr::col("lease_owner").is_null())
-			.and_where(Expr::cust("causes->'current_wait'->>'kind' = 'settle'"))
-			.to_string(PostgresQueryBuilder),
+	lock_order::execute_update_for_mode(
+		&mut **tx,
+		LockResource::TaskExecutions,
+		vec![LockKey::Uuid(run)],
+		LockMode::NoKeyUpdate,
+		false,
+		|update| {
+			update
+				.value_expr(Alias::new("causes"), Expr::cust("causes - 'current_wait'"))
+				.value_expr(Alias::new("revision"), Expr::cust("revision + 1"))
+				.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
+				.and_where(Expr::col("id").eq(Expr::value(run)))
+				.and_where(Expr::col("lease_owner").is_null())
+				.and_where(Expr::cust("causes->'current_wait'->>'kind' = 'settle'"));
+		},
 	)
-	.execute(&mut **tx)
 	.await?;
 	Ok(())
 }
 
 async fn step(store: &Store, tx: &mut native::Transaction, card: Uuid) -> Result<Step> {
-	// One writer per Card; the request's own lock only keeps a second
-	// writer that waited here from taking the same request. A deleted Card
-	// has no head: its requests still end, as a synchronous completion
-	// without a Card would.
-	CardHead::lock(&mut **tx, card).await?;
-	let Some(request) = next(tx, card).await? else {
+	// One writer per Card; discover the oldest request unlocked under the
+	// head lock, acquire business rows in canonical order (threads -> tasks ->
+	// task_executions -> subnodes), then lock and re-verify settle_requests
+	// (ADR 0222 / ADR 0227 I-3 / ADR 0231).
+	CardHead::lock_ordered(&mut **tx, card).await?;
+	let Some(discovered) = discover_next(tx, card).await? else {
 		return Ok(Step::Idle);
 	};
-	// Card head -> Task -> Run.
-	let task = super::store::finalization::task(&mut **tx, request.task_id).await?;
+	let task = super::store::finalization::task(&mut **tx, discovered.task_id).await?;
 	let (control, revision, waiting): (String, i64, bool) = {
-		let row = native::query(
-			&Query::select()
-				.columns([Alias::new("control"), Alias::new("control_revision")])
-				.expr_as(
-					Expr::cust(
-						"lease_owner IS NULL AND causes->'current_wait'->>'kind' = 'settle' \
-						 AND phase NOT IN ('COMPLETED','FAILED','CANCELLED')",
-					),
-					Alias::new("waiting"),
-				)
-				.from(Alias::new("task_executions"))
-				.and_where(Expr::col("id").eq(Expr::value(request.run_id)))
-				.lock(LockType::NoKeyUpdate)
-				.to_string(PostgresQueryBuilder),
+		let mut run_query = Query::select();
+		run_query
+			.columns([Alias::new("control"), Alias::new("control_revision")])
+			.expr_as(
+				Expr::cust(
+					"lease_owner IS NULL AND causes->'current_wait'->>'kind' = 'settle' \
+					 AND phase NOT IN ('COMPLETED','FAILED','CANCELLED')",
+				),
+				Alias::new("waiting"),
+			)
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").eq(Expr::value(discovered.run_id)));
+		let row = lock_order::query_one(
+			tx.as_mut(),
+			LockResource::TaskExecutions,
+			vec![LockKey::Uuid(discovered.run_id)],
+			LockMode::NoKeyUpdate,
+			None,
+			run_query,
 		)
-		.fetch_one(&mut **tx)
 		.await?;
 		(
 			row.try_get("control")?,
 			row.try_get("control_revision")?,
 			row.try_get("waiting")?,
 		)
+	};
+	// Pre-lock the Thread's Subnode row (1730) before settle_requests (1800) so
+	// complete_in's require_writable check never runs after 1800.
+	super::subnodes::require_writable(&mut **tx, task.thread_id).await?;
+	let Some(request) = lock_and_verify_request(tx, card, &discovered).await? else {
+		return if discover_next(tx, card).await?.is_some() {
+			Err(Error::RunLockContended)
+		} else {
+			Ok(Step::Idle)
+		};
 	};
 	if !waiting {
 		// The Run left Settle Wait some other way, such as a stop.
@@ -716,8 +828,40 @@ async fn abandon_request(
 		&store.pool,
 		scope,
 		async |tx| {
-			CardHead::lock(&mut **tx, card).await?;
-			let Some(request) = next(tx, card).await? else {
+			CardHead::lock_ordered(&mut **tx, card).await?;
+			let Some(discovered) = discover_next(tx, card).await? else {
+				return Ok(None);
+			};
+			if discovered.failures < GIVE_UP_AFTER {
+				return Ok(None);
+			}
+			let task_thread = if fail_task {
+				Some(
+					super::store::finalization::task(&mut **tx, discovered.task_id)
+						.await?
+						.thread_id,
+				)
+			} else {
+				None
+			};
+			let mut run_query = Query::select();
+			run_query
+				.column(Alias::new("id"))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("id").eq(Expr::value(discovered.run_id)));
+			lock_order::query_one(
+				tx.as_mut(),
+				LockResource::TaskExecutions,
+				vec![LockKey::Uuid(discovered.run_id)],
+				LockMode::NoKeyUpdate,
+				None,
+				run_query,
+			)
+			.await?;
+			if let Some(thread_id) = task_thread {
+				super::subnodes::require_writable(&mut **tx, thread_id).await?;
+			}
+			let Some(request) = lock_and_verify_request(tx, card, &discovered).await? else {
 				return Ok(None);
 			};
 			if request.failures < GIVE_UP_AFTER {
@@ -740,7 +884,6 @@ async fn abandon_request(
 				"settle_failed: {}",
 				request.last_error.as_deref().unwrap_or("unknown")
 			);
-			super::store::finalization::task(&mut **tx, request.task_id).await?;
 			let mut run = RunInput::read_run(&mut **tx, request.run_id).await?;
 			let before = run.clone();
 			let mut completion: Completion = serde_json::from_value(request.completion.0.clone())?;

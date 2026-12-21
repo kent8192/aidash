@@ -1,8 +1,12 @@
 //! Operation records and fenced updates retain the original database expressions.
 use crate::apps::execution::capabilities::services::sessions;
-use crate::{Error, Result, authorization::access::Access};
+use crate::{
+	Error, Result,
+	authorization::access::Access,
+	database::lock_order::{self, LockKey, LockMode, LockResource},
+};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	SimpleExpr,
 };
 use serde_json::Value;
@@ -51,8 +55,13 @@ pub(crate) async fn get(access: &mut Access, id: Uuid) -> Result<Operation> {
 	{
 		let query_bind_1 = id;
 		let query_bind_2 = &access.identity.tenant;
-		crate::database::native::query_as(
-			&sessions::select("core_operations")
+		lock_order::queries::query_optional_as(
+			&mut **access.tx,
+			LockResource::CoreOperations,
+			vec![LockKey::Uuid(query_bind_1)],
+			LockMode::NoKeyUpdate,
+			None,
+			sessions::select("core_operations")
 				.and_where(
 					reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id"))).eq(
 						SimpleExpr::CustomWithExpr(
@@ -69,10 +78,8 @@ pub(crate) async fn get(access: &mut Access, id: Uuid) -> Result<Operation> {
 						),
 					),
 				)
-				.lock(LockType::NoKeyUpdate)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
 		)
-		.fetch_optional(&mut **access.tx)
 		.await?
 	}
 	.ok_or_else(|| Error::NotFound("operation unavailable".into()))

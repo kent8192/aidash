@@ -368,42 +368,65 @@ async fn a_blocked_upload_does_not_lock_tenant_quota_and_failure_releases_reserv
 	)
 	.await
 	.expect("upload did not start");
-	let query = Query::select()
-		.column(Alias::new("tenant"))
-		.from(Alias::new("core_quotas"))
-		.and_where(Expr::col(Alias::new("tenant")).eq("acme"))
-		.lock(reinhardt::query::LockType::Update)
-		.to_string(PostgresQueryBuilder);
+	let mut probe =
+		c.f.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
 	let available = tokio::time::timeout(
 		std::time::Duration::from_secs(2),
-		sqlx::query_scalar::<_, String>(&query).fetch_one(c.f.store.pool.fixture_driver()),
+		aidash_server::database::lock_order::scalar_one::<String>(
+			&mut *probe,
+			aidash_server::database::lock_order::LockResource::CoreQuotas,
+			vec![aidash_server::database::lock_order::LockKey::Text(
+				"acme".into(),
+			)],
+			aidash_server::database::lock_order::LockMode::Update,
+			None,
+			Query::select()
+				.column(Alias::new("tenant"))
+				.from(Alias::new("core_quotas"))
+				.and_where(Expr::col(Alias::new("tenant")).eq("acme"))
+				.to_owned(),
+		),
 	)
 	.await;
-	let pool = c.f.store.pool.fixture_driver();
-	let unlocked: Option<i64> = sqlx::query_scalar(
-		&Query::select()
+	probe.rollback().await.unwrap();
+	let mut probe =
+		c.f.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+	let unlocked: Option<i64> = aidash_server::database::lock_order::scalar_optional(
+		&mut *probe,
+		aidash_server::database::lock_order::LockResource::CoreTusUploads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(id)],
+		aidash_server::database::lock_order::LockMode::Update,
+		Some(aidash_server::database::lock_order::NonBlocking::SkipLocked),
+		Query::select()
 			.column("received")
 			.from("core_tus_uploads")
 			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.lock(reinhardt::query::LockType::Update)
-			.lock_behavior(reinhardt::query::LockBehavior::SkipLocked)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_optional(pool)
 	.await
 	.unwrap();
 	let digest = aidash_server::capabilities::objects::digest(bytes);
-	let available_digest: bool = sqlx::query_scalar(
-		&Query::select()
-			.expr(reinhardt::query::SimpleExpr::CustomWithExpr(
-				"pg_try_advisory_xact_lock(hashtextextended(?, 0))".into(),
-				vec![Expr::value(format!("core-blob:acme:{digest}")).into()],
-			))
-			.to_string(PostgresQueryBuilder),
+	let blob_key = format!("core-blob:acme:{digest}");
+	let available_digest: bool = aidash_server::database::lock_order::try_advisory_xact(
+		&mut *probe,
+		aidash_server::database::lock_order::LockResource::AdvisoryBlob,
+		aidash_server::database::lock_order::LockKey::Text(blob_key.clone()),
+		vec![reinhardt::query::SimpleExpr::FunctionCall(
+			reinhardt::query::IntoIden::into_iden("hashtextextended"),
+			vec![Expr::value(blob_key).into(), Expr::value(0_i64).into()],
+		)],
 	)
-	.fetch_one(pool)
 	.await
 	.unwrap();
+	probe.rollback().await.unwrap();
 	paused.fail.store(true, std::sync::atomic::Ordering::SeqCst);
 	paused.resume.notify_one();
 	let (status, _) = task.await.unwrap();
@@ -516,18 +539,27 @@ async fn assembly_loses_its_lease_after_put_and_resumes_from_committed_parts(
 	let deleted = tus_request(&c.app, &c.token, "DELETE", &location, &[], &[]).await;
 	assert_eq!(deleted.status_code(), 409);
 	assert!(String::from_utf8_lossy(deleted.body()).contains("UPLOAD_BUSY"));
-	let unlocked: Option<Option<String>> = sqlx::query_scalar(
-		&Query::select()
+	let mut probe =
+		c.f.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+	let unlocked: Option<Option<String>> = aidash_server::database::lock_order::scalar_optional(
+		&mut *probe,
+		aidash_server::database::lock_order::LockResource::CoreTusUploads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(id)],
+		aidash_server::database::lock_order::LockMode::Update,
+		Some(aidash_server::database::lock_order::NonBlocking::SkipLocked),
+		Query::select()
 			.column("digest")
 			.from("core_tus_uploads")
 			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.lock(reinhardt::query::LockType::Update)
-			.lock_behavior(reinhardt::query::LockBehavior::SkipLocked)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_optional(pool)
 	.await
 	.unwrap();
+	probe.rollback().await.unwrap();
 	assert_eq!(unlocked, Some(None));
 	paused.resume.notify_one();
 	// The immutable whole now exists but its acknowledgement has not

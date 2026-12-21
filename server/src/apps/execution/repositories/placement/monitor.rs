@@ -7,12 +7,19 @@ use super::{
 	candidates::{Candidate, eligible},
 	clock,
 };
-use crate::{Result, database::native::query, store::Store};
+use crate::{
+	Result,
+	database::{
+		lock_order::{self, LockKey, LockMode, LockResource, NonBlocking},
+		native::query,
+	},
+	store::Store,
+};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use chrono::{DateTime, Utc};
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, LockBehavior, LockType, PostgresQueryBuilder, Query,
-	QueryStatementBuilder, SimpleExpr,
+	Alias, Condition, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	SimpleExpr,
 };
 use std::{
 	collections::{HashMap, HashSet},
@@ -151,16 +158,24 @@ async fn signal(
 	let changed = store
 		.pool
 		.scoped(&TenancyScope::tenant(&candidate.tenant)?, async |tx| {
-			let locked = query(
-				&Query::select()
+			let resource = if candidate.generation.is_some() {
+				LockResource::CoreOperations
+			} else {
+				LockResource::TaskExecutions
+			};
+			let locked = lock_order::query_optional(
+				&mut **tx,
+				resource,
+				vec![LockKey::Uuid(candidate.id)],
+				LockMode::NoKeyUpdate,
+				Some(NonBlocking::SkipLocked),
+				Query::select()
 					.column("id")
 					.from(table)
 					.cond_where(matches.clone())
-					.lock(LockType::NoKeyUpdate)
-					.lock_behavior(LockBehavior::SkipLocked)
-					.to_string(PostgresQueryBuilder),
+					.to_owned(),
+				None,
 			)
-			.fetch_optional(&mut **tx)
 			.await?;
 			if locked.is_none() {
 				return Ok(false);

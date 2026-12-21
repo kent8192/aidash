@@ -9,7 +9,7 @@ use aidash_domain::{
 	run_state::{ReadyState, RunState, encode},
 };
 use reinhardt::db::orm::Model;
-use reinhardt::query::{Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+use reinhardt::query::Expr;
 use serde_json::json;
 use tokio::time::{Duration, timeout};
 use uuid::Uuid;
@@ -31,38 +31,41 @@ async fn receiver(store: &Store, scope: &TenancyScope, thread: &Thread, agent: &
 	let run = Uuid::new_v4();
 	let pending = encode(&RunState::Ready(ReadyState::default()), &Default::default()).unwrap();
 	let mut tx = store.pool.begin(scope).await.unwrap();
-	crate::database::native::query(
-		&Query::insert()
-			.into_table("task_executions")
-			.columns([
-				"id",
-				"tenant",
-				"task_id",
-				"thread_id",
-				"node",
-				"home_node",
-				"agent_id",
-				"agent_version",
-				"phase",
-				"control",
-				"pending",
-			])
-			.values_panic([
-				Expr::value(run),
-				Expr::value("acme"),
-				Expr::value(task.id),
-				Expr::value(thread.id),
-				Expr::value(thread.node.as_str()),
-				Expr::value(format!("{}/{}", store.deployment, thread.node)),
-				Expr::value(agent),
-				Expr::value("1"),
-				Expr::value("READY"),
-				Expr::value("ACTIVE"),
-				Expr::value(pending),
-			])
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_fresh_row(
+		&mut *tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		crate::database::lock_order::LockKey::Uuid(run),
+		None,
+		|insert| {
+			insert
+				.columns([
+					"id",
+					"tenant",
+					"task_id",
+					"thread_id",
+					"node",
+					"home_node",
+					"agent_id",
+					"agent_version",
+					"phase",
+					"control",
+					"pending",
+				])
+				.values_panic([
+					Expr::value(run),
+					Expr::value("acme"),
+					Expr::value(task.id),
+					Expr::value(thread.id),
+					Expr::value(thread.node.as_str()),
+					Expr::value(format!("{}/{}", store.deployment, thread.node)),
+					Expr::value(agent),
+					Expr::value("1"),
+					Expr::value("READY"),
+					Expr::value("ACTIVE"),
+					Expr::value(pending),
+				]);
+		},
 	)
-	.execute(&mut *tx)
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
@@ -179,12 +182,27 @@ async fn a_ready_receiver_takes_notices_and_member_results_while_its_row_is_held
 	let creator = receiver(&store, &scope, &thread, "collect").await;
 	let member = receiver(&store, &scope, &thread, "review").await;
 	let mut tx = store.pool.begin(&scope).await.unwrap();
-	crate::database::native::query(&format!(
-		"UPDATE task_executions SET ledger_worker_ready = true WHERE id IN ('{creator}', '{member}')"
-	))
-	.execute(&mut *tx)
-	.await
-	.unwrap();
+	{
+		use reinhardt::query::{Alias, ExprTrait as _};
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			crate::database::lock_order::SortedIds::new([creator, member])
+				.iter()
+				.copied()
+				.map(crate::database::lock_order::LockKey::Uuid)
+				.collect(),
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("ledger_worker_ready"), true)
+					.and_where(Expr::col("id").is_in([Expr::value(creator), Expr::value(member)]));
+			},
+		)
+		.await
+		.unwrap();
+	}
 	tx.commit().await.unwrap();
 	let member = store.run(&scope, member).await.unwrap().metadata();
 	let mut holder = store.pool.begin(&scope).await.unwrap();

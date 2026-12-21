@@ -9,7 +9,7 @@ use aidash_application::tenancy::TenancyScope;
 use aidash_domain::nodes::DeploymentId;
 use aidash_domain::{NewTask, Task, TaskStatus, Thread, deliverable::Completion};
 use reinhardt::db::orm::{Json, Model as _};
-use reinhardt::query::{Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder};
+use reinhardt::query::{Expr, ExprTrait, Query};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -29,15 +29,19 @@ async fn running(store: &Store, scope: &TenancyScope, thread: Uuid, parent: Opti
 		.await
 		.unwrap();
 	let mut tx = store.control_pool.begin(scope).await.unwrap();
-	crate::database::native::query(
-		&Query::update()
-			.table("tasks")
-			.value("status", "RUNNING")
-			.value("owner", "alice")
-			.and_where(Expr::col("id").eq(Expr::value(task.id)))
-			.to_string(PostgresQueryBuilder),
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(task.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("status", "RUNNING")
+				.value("owner", "alice")
+				.and_where(Expr::col("id").eq(Expr::value(task.id)));
+		},
 	)
-	.execute(&mut *tx)
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
@@ -317,12 +321,27 @@ async fn four_readers_settle_after_a_could_not_a_conflict_and_a_restart(
 	// Another transaction holds the could_not Reader's Run, as a slow
 	// observer would.
 	let pool = first.pool.fixture_driver().clone();
-	let mut holder = pool.begin().await.unwrap();
-	sqlx::query("SELECT id FROM task_executions WHERE id = $1 FOR NO KEY UPDATE")
-		.bind(could_not_run)
-		.fetch_one(&mut *holder)
+	let mut holder = first
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
+	aidash_server::database::lock_order::query_one(
+		&mut *holder,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			could_not_run,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		None,
+		Query::select()
+			.column("id")
+			.from("task_executions")
+			.and_where(Expr::col("id").eq(Expr::value(could_not_run)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 
 	// The restarted process never saw the workers.
 	let restarted = store(&database).await;

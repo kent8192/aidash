@@ -57,6 +57,7 @@ pub(crate) async fn sweep(store: &Store) -> Result<()> {
 		],
 		Some(NonBlocking::SkipLocked),
 		discovery_query,
+		None,
 	)
 	.await?;
 	discovery.rollback().await?;

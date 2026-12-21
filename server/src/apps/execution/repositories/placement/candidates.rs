@@ -2,8 +2,9 @@
 //! Project only scheduling fields. Never read a command or a Run's context.
 use super::{PlacementWait, REASON};
 use crate::{
-	Result, apps::execution::activation::repositories::scheduling::requirements_covered,
-	database::native::query,
+	Result,
+	apps::execution::activation::repositories::scheduling::requirements_covered,
+	database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking},
 };
 use aidash_domain::run_state::PersistedCapability;
 use aidash_domain::topology::work_queue::{QueueItemStatus, WorkQueueSummary};
@@ -11,8 +12,8 @@ use chrono::{DateTime, Utc};
 use reinhardt::{
 	db::backends::TransactionExecutor,
 	query::{
-		Alias, Condition, Expr, ExprTrait, JoinType, LockBehavior, LockType, PostgresQueryBuilder,
-		Query, QueryStatementBuilder, SelectStatement, TableRef,
+		Alias, Condition, Expr, ExprTrait, JoinType, PostgresQueryBuilder, Query,
+		QueryStatementBuilder, SelectStatement, TableRef,
 	},
 };
 use std::collections::HashSet;
@@ -91,7 +92,7 @@ pub(super) async fn eligible(
 			};
 			select.and_where(Expr::cust_with_values(path, [space.to_string()]));
 		}
-		for row in query(&select.to_string(PostgresQueryBuilder))
+		for row in crate::database::native::query(&select.to_string(PostgresQueryBuilder))
 			.fetch_all(&mut *tx)
 			.await?
 		{
@@ -141,22 +142,25 @@ pub(crate) async fn turn(
 		.take_while(|c| c.id != id)
 		.filter(|c| c.tenant == target.tenant && c.wait.due() <= now)
 	{
-		let table = if older.generation.is_some() {
-			"core_operations"
+		let (table, resource) = if older.generation.is_some() {
+			("core_operations", LockResource::CoreOperations)
 		} else {
-			"task_executions"
+			("task_executions", LockResource::TaskExecutions)
 		};
-		let available = query(
-			&Query::select()
+		let available = lock_order::query_optional(
+			&mut *tx,
+			resource,
+			vec![LockKey::Uuid(older.id)],
+			LockMode::NoKeyUpdate,
+			Some(NonBlocking::SkipLocked),
+			Query::select()
 				.column("id")
 				.from(table)
 				.and_where(Expr::col("id").eq(Expr::value(older.id)))
 				.and_where(Expr::col("tenant").eq(older.tenant.clone()))
-				.lock(LockType::NoKeyUpdate)
-				.lock_behavior(LockBehavior::SkipLocked)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
+			None,
 		)
-		.fetch_optional(&mut *tx)
 		.await?;
 		if available.is_some() {
 			metrics::counter!("aidash_placement_order_skips_total").increment(1);
@@ -204,7 +208,7 @@ pub(crate) async fn annotate(
 			.column(("r", "task_id"))
 			.and_where(Expr::col(("r", "tenant")).eq(tenant.to_owned()))
 			.and_where(Expr::col(("r", "task_id")).is_in(ids.iter().copied().map(Expr::value)));
-		for row in query(&select.to_string(PostgresQueryBuilder))
+		for row in crate::database::native::query(&select.to_string(PostgresQueryBuilder))
 			.fetch_all(&mut *tx)
 			.await?
 		{

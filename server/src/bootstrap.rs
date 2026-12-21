@@ -2023,7 +2023,11 @@ pub(crate) fn execution_admission_scope<'a>(
 	f: &'a Federation,
 	access: &'a mut crate::authorization::access::Access,
 ) -> crate::apps::identity::repositories::admission::Admission<'a> {
-	crate::apps::identity::repositories::admission::Admission { f, access }
+	crate::apps::identity::repositories::admission::Admission {
+		f,
+		access,
+		pending_claim: None,
+	}
 }
 
 /// Disclosure adapters borrow the caller's transaction; no second policy lease is opened.

@@ -9,8 +9,8 @@ use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{QueryRow, execution::convert_values};
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, Func, IntoIden, LockBehavior, LockType, OnConflict, Order,
-	PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+	Alias, Condition, Expr, ExprTrait, Func, IntoIden, OnConflict, Order, PostgresQueryBuilder,
+	Query, QueryStatementBuilder, SimpleExpr,
 };
 use sha2::{Digest, Sha256};
 
@@ -163,21 +163,49 @@ pub(super) async fn reconcile(store: &Store) -> Result<u64> {
 		.limit(aidash_application::activation::RECONCILE_BATCH_SIZE)
 		// Do not queue the entire repair batch behind one FK check.
 		// Recovery also scans Runs with no corresponding obligation.
-		.lock(LockType::KeyShare)
-		.lock_behavior(LockBehavior::SkipLocked)
 		.to_owned();
-	let (sql, values) = Query::insert()
-		.into_table(a("run_activations"))
-		.columns([a("run_id"), a("run_revision"), a("reason"), a("tenant")])
-		.from_subquery(select)
-		.build(PostgresQueryBuilder);
 	Ok({
 		let mut tx = sweep::bounded(claim(store)).await?;
-		let result = tx.execute(&sql, convert_values(values)).await?;
+		let rows = crate::database::lock_order::query_all(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::All],
+			crate::database::lock_order::LockMode::KeyShare,
+			Some(crate::database::lock_order::NonBlocking::SkipLocked),
+			select,
+			None,
+			Some("id"),
+		)
+		.await?;
+		let affected = if rows.is_empty() {
+			0
+		} else {
+			let mut insert = Query::insert();
+			insert.into_table(a("run_activations")).columns([
+				a("run_id"),
+				a("run_revision"),
+				a("reason"),
+				a("tenant"),
+			]);
+			for row in rows {
+				let id: Uuid = row.try_get("id")?;
+				let rev: i64 = row.try_get("revision")?;
+				let tenant: String = row.try_get("tenant")?;
+				insert.values_panic::<_, reinhardt::query::Value>([
+					id.into(),
+					rev.into(),
+					"reconcile".into(),
+					tenant.into(),
+				]);
+			}
+			let (sql, values) = insert.build(PostgresQueryBuilder);
+			tx.execute(&sql, convert_values(values))
+				.await?
+				.rows_affected
+		};
 		tx.commit().await?;
-		result
-	}
-	.rows_affected)
+		affected
+	})
 }
 
 /// Due rows that are neither claimed nor held by another publisher.
@@ -192,9 +220,7 @@ fn due_rows(state: Option<&str>) -> reinhardt::query::SelectStatement {
 			Condition::any()
 				.add(Expr::col("publish_until").is_null())
 				.add(Expr::col("publish_until").lte(Expr::current_timestamp())),
-		)
-		.lock(LockType::Update)
-		.lock_behavior(LockBehavior::SkipLocked);
+		);
 	if let Some(state) = state {
 		query.and_where(Expr::col("state").eq(Expr::value(state)));
 	} else {
@@ -267,18 +293,30 @@ async fn settle_due(store: &Store) -> Result<()> {
 		)
 		.order_by(a("generation"), Order::Asc)
 		.limit(SETTLE_BATCH);
-	let (sql, values) = Query::update()
-		.table(a("run_activations"))
-		.value(a("state"), "settled")
-		.value(a("due_at"), None::<chrono::DateTime<chrono::Utc>>)
-		.value_expr(a("disposition"), disposition)
-		.and_where(Expr::col("generation").in_subquery(candidates))
-		.build(PostgresQueryBuilder);
 	let mut tx = claim(store).await?;
-	let settled = tx
-		.execute(&sql, convert_values(values))
-		.await?
-		.rows_affected;
+	let generations: Vec<i64> = crate::database::lock_order::scalar_all(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::RunActivations,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::SkipLocked),
+		candidates,
+	)
+	.await?;
+	let settled = if generations.is_empty() {
+		0
+	} else {
+		let (sql, values) = Query::update()
+			.table(a("run_activations"))
+			.value(a("state"), "settled")
+			.value(a("due_at"), None::<chrono::DateTime<chrono::Utc>>)
+			.value_expr(a("disposition"), disposition)
+			.and_where(Expr::col("generation").is_in(generations))
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(values))
+			.await?
+			.rows_affected
+	};
 	tx.commit().await?;
 	if settled > 0 {
 		metrics::counter!("aidash_activation_settled_before_publish_total").increment(settled);
@@ -397,33 +435,44 @@ pub(super) async fn publish_batch(
 		.order_by(a("due_at"), Order::Asc)
 		.order_by(a("generation"), Order::Asc)
 		.limit(64)
-		.lock(LockType::Update)
-		.lock_behavior(LockBehavior::SkipLocked)
 		.to_owned();
-	let (sql, values) = Query::update()
-		.table(a("run_activations"))
-		.value(a("state"), "pending")
-		// A new epoch gives a replacement message a new `Nats-Msg-Id`; an unconfirmed
-		// publish keeps its epoch so that a retry is deduplicated.
-		.value_expr(
-			a("publication_epoch"),
-			Expr::col("publication_epoch").add(
-				Expr::case()
-					.when(Expr::col("published_at").is_null(), Expr::value(0_i64))
-					.else_result(Expr::value(1_i64)),
-			),
-		)
-		.value_expr(a("published_at"), no_time())
-		.value(a("published_seq"), None::<i64>)
-		.value_expr(a("published_stream"), no_time())
-		.value(a("publish_token"), token)
-		.value_expr(a("publish_until"), crate::database::lease_deadline(5))
-		.and_where(Expr::col("generation").in_subquery(candidates))
-		.returning_all()
-		.build(PostgresQueryBuilder);
 	{
 		let mut tx = claim(store).await?;
-		let result = tx.fetch_all(&sql, convert_values(values)).await?;
+		let generations: Vec<i64> = crate::database::lock_order::scalar_all(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::RunActivations,
+			vec![crate::database::lock_order::LockKey::All],
+			crate::database::lock_order::LockMode::Update,
+			Some(crate::database::lock_order::NonBlocking::SkipLocked),
+			candidates,
+		)
+		.await?;
+		let result = if generations.is_empty() {
+			Vec::new()
+		} else {
+			let (sql, values) = Query::update()
+				.table(a("run_activations"))
+				.value(a("state"), "pending")
+				// A new epoch gives a replacement message a new `Nats-Msg-Id`; an unconfirmed
+				// publish keeps its epoch so that a retry is deduplicated.
+				.value_expr(
+					a("publication_epoch"),
+					Expr::col("publication_epoch").add(
+						Expr::case()
+							.when(Expr::col("published_at").is_null(), Expr::value(0_i64))
+							.else_result(Expr::value(1_i64)),
+					),
+				)
+				.value_expr(a("published_at"), no_time())
+				.value(a("published_seq"), None::<i64>)
+				.value_expr(a("published_stream"), no_time())
+				.value(a("publish_token"), token)
+				.value_expr(a("publish_until"), crate::database::lease_deadline(5))
+				.and_where(Expr::col("generation").is_in(generations))
+				.returning_all()
+				.build(PostgresQueryBuilder);
+			tx.fetch_all(&sql, convert_values(values)).await?
+		};
 		tx.commit().await?;
 		result
 	}

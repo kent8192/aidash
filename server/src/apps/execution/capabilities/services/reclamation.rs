@@ -173,16 +173,21 @@ mod tests {
 		assert!(matches!(error, crate::Error::Internal(message) if message == "boom"));
 		assert!(dropped.load(Ordering::SeqCst));
 
-		let lock = Query::select()
-			.column(Alias::new("label"))
-			.from(Alias::new("nodes"))
-			.and_where(Expr::col("tenant").eq("acme"))
-			.and_where(Expr::col("is_default").eq(true))
-			.lock_exclusive()
-			.to_string(PostgresQueryBuilder);
-		let label = tokio::time::timeout(
+		let label: String = tokio::time::timeout(
 			std::time::Duration::from_secs(2),
-			native::query_scalar::<String>(&lock).scalar_one(&mut *observer),
+			crate::database::lock_order::scalar_one(
+				&mut *observer,
+				crate::database::lock_order::LockResource::Nodes,
+				vec![crate::database::lock_order::LockKey::All],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				Query::select()
+					.column(Alias::new("label"))
+					.from(Alias::new("nodes"))
+					.and_where(Expr::col("tenant").eq("acme"))
+					.and_where(Expr::col("is_default").eq(true))
+					.to_owned(),
+			),
 		)
 		.await
 		.expect("cancelled sibling still holds the node lock")

@@ -134,23 +134,31 @@ impl Scenario {
 
 	/// Make the saved retry due now, leaving its count as recovery saved it.
 	async fn due(&self, run: &Run) {
-		let query = Query::update()
-			.table(Alias::new("task_executions"))
-			.value_expr(
-				Alias::new("pending"),
-				Expr::cust(
-					"JSONB_SET(pending, '{recovery,retry,at}', TO_JSONB(CLOCK_TIMESTAMP()))",
-				),
-			)
-			.and_where(SimpleExpr::CustomWithExpr(
-				"(id=? AND SET_CONFIG('aidash.input_ledger_worker','true',true)='true')".to_owned(),
-				vec![Expr::value(run.id).into()],
-			))
-			.to_string(PostgresQueryBuilder);
-		sqlx::query(&query)
-			.execute(self.f.store.pool.fixture_driver())
-			.await
-			.unwrap();
+		let mut tx = self.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value_expr(
+						Alias::new("pending"),
+						Expr::cust(
+							"JSONB_SET(pending, '{recovery,retry,at}', TO_JSONB(CLOCK_TIMESTAMP()))",
+						),
+					)
+					.and_where(SimpleExpr::CustomWithExpr(
+						"(id=? AND SET_CONFIG('aidash.input_ledger_worker','true',true)='true')"
+							.to_owned(),
+						vec![Expr::value(run.id).into()],
+					));
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
 	}
 
 	/// Run the worker until the Run leaves its failure delivery.

@@ -378,51 +378,57 @@ pub(crate) async fn load(tx: &mut dyn TransactionExecutor, layer_id: Uuid) -> Re
 		return Ok(None);
 	};
 	Locked::slot_in(&mut *tx, &found.tenant, found.scratch_space_id).await?;
-	let required = TaskPod::objects().filter(TaskPod::field_layer_id().eq(Some(layer_id)));
-	let pod = if crate::database::sweep::active() {
-		required
-			.select_for_update()
-			.nowait()
-			.all_with_executor(&mut *tx)
-			.await
-	} else {
-		// lock-wait: foreground changes require every row of this slot until commit.
-		let locked = required.select_for_update();
-		locked.all_with_executor(&mut *tx).await
-	}
-	.map_err(DbError::from)?
+	let behavior = crate::database::sweep::active()
+		.then_some(crate::database::lock_order::NonBlocking::Nowait);
+	use reinhardt::query::{Expr, ExprTrait as _};
+	let pod: Option<TaskPod> = crate::database::lock_order::queries::query_all_models(
+		&mut *tx,
+		crate::database::lock_order::LockResource::ExecutionTaskPods,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		behavior,
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(TaskPod::table_name()))
+			.and_where(reinhardt::query::Expr::col("layer_id").eq(Expr::value(layer_id)))
+			.order_by("id", reinhardt::query::Order::Asc)
+			.to_owned(),
+		Some("id"),
+	)
+	.await?
 	.pop();
-	let required = TaskLayer::objects().filter(TaskLayer::field_id().eq(layer_id));
-	let Some(layer) = if crate::database::sweep::active() {
-		required
-			.select_for_update()
-			.nowait()
-			.all_with_executor(&mut *tx)
-			.await
-	} else {
-		// lock-wait: foreground changes require every row of this slot until commit.
-		let locked = required.select_for_update();
-		locked.all_with_executor(&mut *tx).await
-	}
-	.map_err(DbError::from)?
-	.pop() else {
+	let Some(layer) = crate::database::lock_order::queries::query_optional_model::<TaskLayer>(
+		&mut *tx,
+		crate::database::lock_order::LockResource::ExecutionTaskLayers,
+		vec![crate::database::lock_order::LockKey::Uuid(layer_id)],
+		crate::database::lock_order::LockMode::Update,
+		behavior,
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(TaskLayer::table_name()))
+			.and_where(reinhardt::query::Expr::col("id").eq(Expr::value(layer_id)))
+			.to_owned(),
+	)
+	.await?
+	else {
 		return Ok(None);
 	};
-	let required = LayerCheckpoint::objects()
-		.filter(LayerCheckpoint::field_layer_id().eq(layer_id))
-		.order_by(&["id"]);
-	let mut checkpoints = if crate::database::sweep::active() {
-		required
-			.select_for_update()
-			.nowait()
-			.all_with_executor(&mut *tx)
-			.await
-	} else {
-		// lock-wait: foreground changes require every row of this slot until commit.
-		let locked = required.select_for_update();
-		locked.all_with_executor(&mut *tx).await
-	}
-	.map_err(DbError::from)?;
+	let mut checkpoints: Vec<LayerCheckpoint> =
+		crate::database::lock_order::queries::query_all_models(
+			&mut *tx,
+			crate::database::lock_order::LockResource::ExecutionLayerCheckpoints,
+			vec![crate::database::lock_order::LockKey::All],
+			crate::database::lock_order::LockMode::Update,
+			behavior,
+			reinhardt::query::Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(reinhardt::query::Alias::new(LayerCheckpoint::table_name()))
+				.and_where(reinhardt::query::Expr::col("layer_id").eq(Expr::value(layer_id)))
+				.order_by("id", reinhardt::query::Order::Asc)
+				.to_owned(),
+			Some("id"),
+		)
+		.await?;
 	checkpoints.sort_by_key(|c| c.position);
 	Ok(Some(Rows {
 		layer,
@@ -882,23 +888,32 @@ async fn discard_commands(
 	layer: Option<Uuid>,
 	pod: Option<Uuid>,
 ) -> Result<()> {
-	let mut query = TaskLayerCommand::objects().filter(TaskLayerCommand::field_id().is_not_null());
+	use reinhardt::query::{Expr, ExprTrait as _};
+	let mut query = reinhardt::query::Query::select();
+	query
+		.column(reinhardt::query::ColumnRef::Asterisk)
+		.from(reinhardt::query::Alias::new(TaskLayerCommand::table_name()))
+		.and_where(reinhardt::query::Expr::col("id").is_not_null());
 	if let Some(layer) = layer {
-		query = query.filter(TaskLayerCommand::field_layer_id().eq(Some(layer)));
+		query.and_where(reinhardt::query::Expr::col("layer_id").eq(Expr::value(layer)));
 	}
 	if let Some(pod) = pod {
-		query = query.filter(TaskLayerCommand::field_pod_id().eq(Some(pod)));
+		query.and_where(reinhardt::query::Expr::col("pod_id").eq(Expr::value(pod)));
 	}
+	query.order_by("id", reinhardt::query::Order::Asc);
 	// A targeted clear or Fold can forget a single Layer without a full
 	// Space purge. Never block a worker acknowledging a sibling command.
-	for row in query
-		.order_by(&["id"])
-		.select_for_update()
-		.nowait()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(DbError::from)?
-	{
+	let rows: Vec<TaskLayerCommand> = crate::database::lock_order::queries::query_all_models(
+		&mut *tx,
+		crate::database::lock_order::LockResource::ExecutionTaskLayerCommands,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		query,
+		Some("id"),
+	)
+	.await?;
+	for row in rows {
 		TaskLayerCommand::objects()
 			.delete_with_executor(&mut *tx, row.id)
 			.await
@@ -958,24 +973,25 @@ pub(super) async fn load_warm(tx: &mut Transaction, pod_id: Uuid) -> Result<Opti
 		return Ok(None);
 	};
 	let mut locked = Locked::borrow(tx, &found.tenant, found.scratch_space_id).await?;
+	use reinhardt::query::{Expr, ExprTrait as _};
 	let tx = locked.tx();
-	let required = TaskPod::objects()
-		.filter(TaskPod::field_id().eq(pod_id))
-		.filter(TaskPod::field_layer_id().is_null())
-		.filter(TaskPod::field_task_id().is_null());
-	Ok(if crate::database::sweep::active() {
-		required
-			.select_for_update()
-			.nowait()
-			.all_with_executor(&mut **tx)
-			.await
-	} else {
-		// lock-wait: foreground placement fences the exact unassigned Pod.
-		let locked = required.select_for_update();
-		locked.all_with_executor(&mut **tx).await
-	}
-	.map_err(DbError::from)?
-	.pop())
+	let behavior = crate::database::sweep::active()
+		.then_some(crate::database::lock_order::NonBlocking::Nowait);
+	crate::database::lock_order::queries::query_optional_model(
+		&mut **tx,
+		crate::database::lock_order::LockResource::ExecutionTaskPods,
+		vec![crate::database::lock_order::LockKey::Uuid(pod_id)],
+		crate::database::lock_order::LockMode::Update,
+		behavior,
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(TaskPod::table_name()))
+			.and_where(reinhardt::query::Expr::col("id").eq(Expr::value(pod_id)))
+			.and_where(reinhardt::query::Expr::col("layer_id").is_null())
+			.and_where(reinhardt::query::Expr::col("task_id").is_null())
+			.to_owned(),
+	)
+	.await
 }
 
 async fn store_warm(
@@ -1059,18 +1075,24 @@ pub(crate) async fn adopt_warm(
 	rows: &mut Rows,
 	pod_id: Uuid,
 ) -> Result<bool> {
+	use reinhardt::query::{Expr, ExprTrait as _};
 	if rows.pod.is_some() {
 		return Ok(false);
 	}
-	let Some(row) = TaskPod::objects()
-		.filter(TaskPod::field_id().eq(pod_id))
-		.filter(TaskPod::field_layer_id().is_null())
-		// lock-wait: foreground adoption fences the exact warm Pod until commit.
-		.select_for_update()
-		.all_with_executor(&mut **tx)
-		.await
-		.map_err(DbError::from)?
-		.pop()
+	let Some(row) = crate::database::lock_order::queries::query_optional_model::<TaskPod>(
+		&mut **tx,
+		crate::database::lock_order::LockResource::ExecutionTaskPods,
+		vec![crate::database::lock_order::LockKey::Uuid(pod_id)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(TaskPod::table_name()))
+			.and_where(reinhardt::query::Expr::col("id").eq(Expr::value(pod_id)))
+			.and_where(reinhardt::query::Expr::col("layer_id").is_null())
+			.to_owned(),
+	)
+	.await?
 	else {
 		return Ok(false);
 	};

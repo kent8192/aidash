@@ -13,7 +13,7 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, Expr, JoinType, LockType, OnConflict, Order, PostgresQueryBuilder, Query,
+	Alias, Expr, ExprTrait as _, JoinType, OnConflict, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder, SimpleExpr, TableRef,
 };
 use serde_json::{Value, json};
@@ -128,19 +128,21 @@ impl PolicySession for Session {
 	async fn bundle(&mut self, tenant: &str) -> aidash_application::Result<Value> {
 		let tx = self.tx();
 		let document: Value = {
-			let query_bind_1 = tenant;
-			crate::database::native::query_scalar(
-				&Query::select()
-					.expr(SimpleExpr::from(Expr::col(Alias::new("document"))))
-					.from(Alias::new("authorization_bundles"))
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(tenant = ?)".to_owned(),
-						vec![Expr::value(query_bind_1.to_owned()).into()],
-					))
-					.lock(LockType::Update)
-					.to_string(PostgresQueryBuilder),
+			let mut query = Query::select();
+			query
+				.expr(SimpleExpr::from(Expr::col(Alias::new("document"))))
+				.from(Alias::new("authorization_bundles"))
+				.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())));
+			crate::database::lock_order::scalar_optional(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::AuthorizationBundles,
+				vec![crate::database::lock_order::LockKey::Text(
+					tenant.to_owned(),
+				)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				query,
 			)
-			.scalar_optional(&mut **tx)
 			.await?
 		}
 		.ok_or_else(|| Error::NotFound("authorization policy".into()))?;
@@ -195,36 +197,42 @@ impl PolicySession for Session {
 		}
 		let tx = self.tx();
 		let metadata: Option<Value> = {
-			let query_bind_1 = tenant;
-			let query_bind_2 = &reference.id;
-			let query_bind_3 = &reference.version;
-			crate::database::native::query_scalar(
-				&Query::select()
-					.expr(SimpleExpr::from(Expr::col((
-						Alias::new("r"),
-						Alias::new("metadata"),
-					))))
-					.from_as(Alias::new("authorization_catalog"), Alias::new("c"))
-					.join(
-						JoinType::InnerJoin,
-						TableRef::table_alias(Alias::new("registry"), Alias::new("r")),
-						Expr::cust("r.tenant = c.tenant AND r.id = c.entry_id AND r.version = c.entry_version"),
-					)
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(c.tenant = ? AND c.entry_id = ? AND c.entry_version = ? AND c.enabled AND c.node = (SELECT n.name FROM nodes n WHERE n.tenant = c.tenant AND n.is_default))"
-							.to_owned(),
-						vec![
-							Expr::value(query_bind_1.to_owned()).into(),
-							Expr::value(query_bind_2.to_owned()).into(),
-							Expr::value(query_bind_3.to_owned()).into(),
-						],
-					))
-					.lock(LockType::Share)
-					.lock_tables([Alias::new("c")])
-					.to_string(PostgresQueryBuilder),
+			let mut query = Query::select();
+			query
+				.expr(SimpleExpr::from(Expr::col((
+					Alias::new("r"),
+					Alias::new("metadata"),
+				))))
+				.from_as(Alias::new("authorization_catalog"), Alias::new("c"))
+				.join(
+					JoinType::InnerJoin,
+					TableRef::table_alias(Alias::new("registry"), Alias::new("r")),
+					Expr::cust("r.tenant = c.tenant AND r.id = c.entry_id AND r.version = c.entry_version"),
+				)
+				.and_where(SimpleExpr::CustomWithExpr(
+					"(c.tenant = ? AND c.entry_id = ? AND c.entry_version = ? AND c.enabled AND c.node = (SELECT n.name FROM nodes n WHERE n.tenant = c.tenant AND n.is_default))"
+						.to_owned(),
+					vec![
+						Expr::value(tenant.to_owned()).into(),
+						Expr::value(reference.id.clone()).into(),
+						Expr::value(reference.version.clone()).into(),
+					],
+				));
+			crate::database::lock_order::query_optional(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::AuthorizationCatalog,
+				vec![crate::database::lock_order::LockKey::Text(format!(
+					"{tenant}:{}:{}",
+					reference.id, reference.version
+				))],
+				crate::database::lock_order::LockMode::Share,
+				None,
+				query,
+				Some(&["c"]),
 			)
-			.scalar_optional(&mut **tx)
 			.await?
+			.map(|row| row.try_get("metadata"))
+			.transpose()?
 		};
 
 		Ok(metadata)
@@ -402,44 +410,38 @@ pub(crate) async fn load(
 	id: &str,
 	exclusive: bool,
 ) -> Result<Policy> {
-	let query = if exclusive {
-		Query::select()
-			.expr(SimpleExpr::from(Expr::col(Alias::new("revision"))))
-			.expr(SimpleExpr::from(Expr::col(Alias::new("spec"))))
-			.expr(SimpleExpr::from(Expr::col(Alias::new("generated_count"))))
-			.expr(SimpleExpr::from(Expr::col(Alias::new(
-				"allocated_embedding_calls",
-			))))
-			.from(Alias::new("generation_policies"))
-			.and_where(Expr::cust("tenant = $1 AND id = $2"))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder)
-	} else {
-		Query::select()
-			.expr(SimpleExpr::from(Expr::col(Alias::new("revision"))))
-			.expr(SimpleExpr::from(Expr::col(Alias::new("spec"))))
-			.expr(SimpleExpr::from(Expr::col(Alias::new("generated_count"))))
-			.expr(SimpleExpr::from(Expr::col(Alias::new(
-				"allocated_embedding_calls",
-			))))
-			.from(Alias::new("generation_policies"))
-			.and_where(Expr::cust("tenant = $1 AND id = $2"))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder)
-	};
-	let row: Option<(i64, Value, i64, i64)> = crate::database::native::query_as(&query)
-		.columns(&[
-			"revision",
-			"spec",
-			"generated_count",
+	let mut query = Query::select();
+	query
+		.expr(SimpleExpr::from(Expr::col(Alias::new("revision"))))
+		.expr(SimpleExpr::from(Expr::col(Alias::new("spec"))))
+		.expr(SimpleExpr::from(Expr::col(Alias::new("generated_count"))))
+		.expr(SimpleExpr::from(Expr::col(Alias::new(
 			"allocated_embedding_calls",
-		])
-		.bind(tenant)
-		.bind(id)
-		.fetch_optional(&mut **tx)
-		.await?;
-	let (revision, spec, generated_count, allocated_embedding_calls) =
-		row.ok_or_else(|| Error::NotFound("generation policy".into()))?;
+		))))
+		.from(Alias::new("generation_policies"))
+		.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
+		.and_where(Expr::col("id").eq(Expr::value(id.to_owned())));
+	let row = crate::database::lock_order::query_optional(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::GenerationPolicies,
+		vec![crate::database::lock_order::LockKey::Text(format!(
+			"{tenant}:{id}"
+		))],
+		if exclusive {
+			crate::database::lock_order::LockMode::Update
+		} else {
+			crate::database::lock_order::LockMode::Share
+		},
+		None,
+		query,
+		None,
+	)
+	.await?
+	.ok_or_else(|| Error::NotFound("generation policy".into()))?;
+	let revision: i64 = row.try_get("revision")?;
+	let spec: Value = row.try_get("spec")?;
+	let generated_count: i64 = row.try_get("generated_count")?;
+	let allocated_embedding_calls: i64 = row.try_get("allocated_embedding_calls")?;
 	Ok(Policy {
 		tenant: tenant.into(),
 		id: id.into(),

@@ -756,9 +756,23 @@ async fn human_request_list_filters_answered_and_reports_waiting_deadline(
 		let mut row = aidash_server::apps::execution::models::Run::objects()
 			.filter(aidash_server::apps::execution::models::Run::field_id().eq(run.id))
 			.get_with_db(tx).await?;
-			row.phase = aidash_server::apps::execution::models::states::RunPhase::Waiting;
-		row.pending = DbJson(json!({"state_version": 1, "data": json!(state)["data"], "recovery": {"retry": null, "lease_recovered": false}}));
-		aidash_server::apps::execution::models::Run::objects().update_with_conn(tx, &row).await?;
+		let pending = DbJson(json!({"state_version": 1, "data": json!(state)["data"], "recovery": {"retry": null, "lease_recovered": false}}));
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(row.id)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("phase", "WAITING")
+					.value("pending", pending.0)
+					.and_where(
+						reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(row.id)),
+					);
+			},
+		)
+		.await?;
 		Ok(())
 	}).await;
 	let path = format!("/api/human-requests?run={}", run.id);

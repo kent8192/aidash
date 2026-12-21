@@ -220,9 +220,15 @@ async fn slow_publication_ack_does_not_hold_the_visibility_gate(
 	}
 	reached.unwrap().unwrap();
 	// A participant could take the gate's exclusive lock now (ADR 0153).
-	let lock: Result<bool, _> = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(71153001)")
-		.fetch_one(f.store.control_pool.fixture_driver())
-		.await;
+	let mut probe = f.store.control_pool.begin(&TEST_FIXTURE).await.unwrap();
+	let lock: Result<bool, _> = aidash_server::database::lock_order::try_advisory_xact(
+		&mut *probe,
+		aidash_server::database::lock_order::LockResource::AdvisoryVisibility,
+		aidash_server::database::lock_order::LockKey::Int(71_153_001),
+		vec![reinhardt::query::Expr::value(71_153_001_i64).into()],
+	)
+	.await;
+	probe.rollback().await.unwrap();
 	release.notify_one();
 	stop.send_replace(true);
 	task.await.unwrap().unwrap();

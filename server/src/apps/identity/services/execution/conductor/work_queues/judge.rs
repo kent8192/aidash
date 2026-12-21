@@ -2957,15 +2957,19 @@ mod tests {
 					.await
 					.unwrap();
 				let mut tx = store.pool.begin(scope).await.unwrap();
-				crate::database::native::query(
-					&Query::update()
-						.table(Alias::new("tasks"))
-						.value(Alias::new("status"), TaskStatus::Running.as_str())
-						.value(Alias::new("owner"), "alice")
-						.and_where(Expr::col("id").eq(Expr::value(task.id)))
-						.to_string(PostgresQueryBuilder),
+				crate::database::lock_order::execute_update_for_mode(
+					&mut *tx,
+					crate::database::lock_order::LockResource::Tasks,
+					vec![crate::database::lock_order::LockKey::Uuid(task.id)],
+					crate::database::lock_order::LockMode::NoKeyUpdate,
+					true,
+					|update| {
+						update
+							.value(Alias::new("status"), TaskStatus::Running.as_str())
+							.value(Alias::new("owner"), "alice")
+							.and_where(Expr::col("id").eq(Expr::value(task.id)));
+					},
 				)
-				.execute(&mut *tx)
 				.await
 				.unwrap();
 				tx.commit().await.unwrap();
@@ -3275,16 +3279,23 @@ mod tests {
 			)
 			.await
 			.unwrap();
-		for tid in [t1.id, t2.id] {
-			crate::database::native::query(
-				&Query::update()
-					.table(Alias::new("tasks"))
-					.value(Alias::new("status"), TaskStatus::Running.as_str())
-					.value(Alias::new("owner"), "alice")
-					.and_where(Expr::col("id").eq(Expr::value(tid)))
-					.to_string(PostgresQueryBuilder),
+		for tid in crate::database::lock_order::SortedIds::new([t1.id, t2.id])
+			.iter()
+			.copied()
+		{
+			crate::database::lock_order::execute_update_for_mode(
+				&mut **access.tx,
+				crate::database::lock_order::LockResource::Tasks,
+				vec![crate::database::lock_order::LockKey::Uuid(tid)],
+				crate::database::lock_order::LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value(Alias::new("status"), TaskStatus::Running.as_str())
+						.value(Alias::new("owner"), "alice")
+						.and_where(Expr::col("id").eq(Expr::value(tid)));
+				},
 			)
-			.execute(&mut **access.tx)
 			.await
 			.unwrap();
 		}
@@ -3891,16 +3902,18 @@ mod tests {
 		creator: Uuid,
 	) -> crate::database::native::Transaction {
 		let mut tx = store.pool.begin(scope).await.unwrap();
-		crate::database::native::query(
-			&Query::select()
+		crate::database::lock_order::query_one(
+			&mut *tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(creator)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			Query::select()
 				.column(Alias::new("id"))
 				.from(Alias::new("task_executions"))
 				.and_where(Expr::col("id").eq(Expr::value(creator)))
-				.lock(reinhardt::query::LockType::NoKeyUpdate)
-				.lock_behavior(reinhardt::query::LockBehavior::Nowait)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
 		)
-		.fetch_one(&mut *tx)
 		.await
 		.unwrap();
 		tx

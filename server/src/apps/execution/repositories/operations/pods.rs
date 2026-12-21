@@ -538,19 +538,21 @@ async fn active_command_run(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	op: &PodOperation,
 ) -> NativeResult<bool> {
-	let active = crate::database::native::query_scalar::<Uuid>(
-		&Query::select()
+	let active = crate::database::lock_order::scalar_optional::<Uuid>(
+		tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(op.run_id)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		Some(crate::database::lock_order::NonBlocking::SkipLocked),
+		Query::select()
 			.column("id")
 			.from("task_executions")
 			.and_where(Expr::col("id").eq(Expr::value(op.run_id)))
 			.and_where(Expr::col("tenant").eq(op.tenant.clone()))
 			.and_where(Expr::col("control").eq("ACTIVE"))
 			.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
-			.lock(reinhardt::query::LockType::NoKeyUpdate)
-			.lock_behavior(reinhardt::query::LockBehavior::SkipLocked)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.scalar_optional(&mut *tx)
 	.await?;
 	Ok(active.is_some() && !run_revoked(tx, &op.tenant, op.run_id).await?)
 }
@@ -846,17 +848,21 @@ impl Repository<'_> {
 			.from(Alias::new("core_operations"))
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.and_where(Expr::col("state").eq(expected.to_owned()))
-			.and_where(Expr::cust(POD_ROWS))
-			.lock(reinhardt::query::LockType::NoKeyUpdate);
+			.and_where(Expr::cust(POD_ROWS));
 		// An empty `Condition::all()` renders as `AND  AND` (#1821), so the
 		// identity is added only when a caller attests to one.
 		if let Some(op) = observed {
 			prior_query.cond_where(placement::command_identity(op));
 		}
-		let prior: Option<Value> =
-			crate::database::native::query_scalar(&prior_query.to_string(PostgresQueryBuilder))
-				.scalar_optional(&mut *tx)
-				.await?;
+		let prior: Option<Value> = crate::database::lock_order::scalar_optional(
+			&mut *tx,
+			crate::database::lock_order::LockResource::CoreOperations,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			None,
+			prior_query,
+		)
+		.await?;
 		let Some(prior) = prior else {
 			tx.commit().await?;
 			return Ok(false);

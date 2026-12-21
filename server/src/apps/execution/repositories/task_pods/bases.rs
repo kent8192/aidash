@@ -2,6 +2,7 @@
 use super::*;
 use crate::apps::execution::capabilities::services::core::Runtime;
 use crate::apps::execution::models::task_pods::SpaceBaseBlob;
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::database::native::Transaction;
 use aidash_application::{
 	ports::blob_store::{BlobReader, BlobStore},
@@ -16,24 +17,22 @@ use sha2::{Digest as _, Sha256};
 use std::collections::BTreeSet;
 
 async fn lock_content(tx: &mut Transaction, tenant: &str, digest: Digest) -> Result<()> {
+	use reinhardt::query::IntoIden as _;
+	let key_text = format!("core-blob:{tenant}:{digest}");
+	let args = vec![SimpleExpr::FunctionCall(
+		"hashtextextended".into_iden(),
+		vec![
+			Expr::value(key_text.clone()).into(),
+			Expr::value(0_i64).into(),
+		],
+	)];
 	if crate::database::sweep::active() {
-		use reinhardt::query::IntoIden as _;
-		let key = SimpleExpr::FunctionCall(
-			"hashtextextended".into_iden(),
-			vec![
-				Expr::value(format!("core-blob:{tenant}:{digest}")).into(),
-				Expr::value(0_i64).into(),
-			],
-		);
-		let locked = crate::database::native::query_scalar::<bool>(
-			&Query::select()
-				.expr(SimpleExpr::FunctionCall(
-					"pg_try_advisory_xact_lock".into_iden(),
-					vec![key],
-				))
-				.to_string(PostgresQueryBuilder),
+		let locked = lock_order::try_advisory_xact(
+			tx.as_mut(),
+			LockResource::AdvisoryBlob,
+			LockKey::Text(key_text),
+			args,
 		)
-		.scalar_one(&mut **tx)
 		.await?;
 		return if locked {
 			Ok(())
@@ -41,18 +40,13 @@ async fn lock_content(tx: &mut Transaction, tenant: &str, digest: Digest) -> Res
 			Err(Error::SweepBusy("Blob publication"))
 		};
 	}
-	crate::database::native::query(
-		&Query::select()
-			.expr(SimpleExpr::CustomWithExpr(
-				// lock-wait: foreground publication excludes blob collection through commit.
-				"pg_advisory_xact_lock(hashtextextended(?, 0))".into(),
-				vec![Expr::value(format!("core-blob:{tenant}:{digest}")).into()],
-			))
-			.to_string(PostgresQueryBuilder),
+	lock_order::advisory_xact(
+		tx.as_mut(),
+		LockResource::AdvisoryBlob,
+		LockKey::Text(key_text),
+		args,
 	)
-	.execute(&mut **tx)
-	.await?;
-	Ok(())
+	.await
 }
 
 #[cfg(test)]
@@ -290,20 +284,48 @@ impl SpaceBaseRepository for Store {
 		expected: Option<Digest>,
 		manifest: &SpaceBaseManifest,
 	) -> aidash_application::Result<Digest> {
-		let tx = self
+		let mut tx = self
 			.control_pool
 			.begin(&TenancyScope::tenant(tenant)?)
 			.await?;
+		// Pre-lock content digests (AdvisoryBlob 2060) before AdvisoryScratchSpace (2140)
+		// and ExecutionSpaceBaseVersions (2250), matching remove_thread() (ADR 0231).
+		let bytes = manifest.canonical_bytes();
+		let manifest_digest = Digest::from_bytes(Sha256::digest(&bytes).into());
+		let mut content_locks: BTreeSet<String> =
+			manifest.files().map(|(_, d)| d.to_string()).collect();
+		content_locks.insert(manifest_digest.to_string());
+		for hash in content_locks {
+			let d = hash
+				.parse()
+				.map_err(|_| aidash_application::Error::Invalid("invalid digest".into()))?;
+			lock_content(&mut tx, tenant, d).await?;
+		}
 		let mut locked = Locked::space(tx, tenant, space).await?;
-		let prior = SpaceBaseVersion::objects()
-			.filter(SpaceBaseVersion::field_scratch_space_id().eq(space))
-			.filter(SpaceBaseVersion::field_is_current().eq(true))
-			.select_for_update()
-			.all_with_executor(&mut **locked.tx())
-			.await
-			.map_err(DbError::from)
-			.map_err(Error::from)?
-			.pop();
+		let mut prior_query = Query::select();
+		prior_query
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(SpaceBaseVersion::table_name()))
+			.and_where(Expr::col("scratch_space_id").eq(Expr::value(space)))
+			.and_where(Expr::col("is_current").eq(true));
+		let prior = lock_order::query_optional(
+			locked.tx().as_mut(),
+			LockResource::ExecutionSpaceBaseVersions,
+			vec![LockKey::Uuid(space)],
+			LockMode::Update,
+			None,
+			prior_query,
+			None,
+		)
+		.await
+		.map_err(Error::from)?
+		.map(|row| {
+			serde_json::from_value::<SpaceBaseVersion>(
+				reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner()).data,
+			)
+			.map_err(Error::from)
+		})
+		.transpose()?;
 		if prior.as_ref().map(|row| row.digest.clone()) != expected.map(|digest| digest.to_string())
 		{
 			return Err(aidash_application::Error::Conflict(
