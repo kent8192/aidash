@@ -310,6 +310,86 @@ fn ambiguous_hold_reconciles_only_confirmed_outcomes_for_the_held_attempt() {
 }
 
 #[test]
+fn evidence_wait_and_hold_preserve_the_physical_retry_index() {
+	let key = standalone_key(Uuid::from_u128(8), 1, 1, "v1");
+	let mut budget = NotYetBudget::standalone(GoalRevision(1));
+	let mut state = GoalJudgmentMachine::start(key.clone());
+	let mut step = |event| {
+		let transition = GoalJudgmentMachine::transition(
+			JudgmentPolicy::standalone(),
+			&state,
+			&mut budget,
+			event,
+		);
+		state = transition.state;
+		transition.decision
+	};
+	let malformed = |attempt_index| {
+		JudgmentEvent::SettlementObserved(
+			key.clone(),
+			SettlementObservation::MalformedResponse {
+				attempt_index,
+				detail: "bad".into(),
+			},
+		)
+	};
+	assert_eq!(
+		step(ready_evidence("v1", "p1")),
+		JudgmentDecision::CheckSettlement
+	);
+	assert!(matches!(
+		step(malformed(0)),
+		JudgmentDecision::RetryParse {
+			next_attempt_index: 1,
+			..
+		}
+	));
+	assert!(matches!(
+		step(JudgmentEvent::EvidenceObserved(
+			EvidenceObservation::PrerequisiteInProgress(EvidencePrerequisiteRef::PodTeardown {
+				participant_task_id: Uuid::from_u128(80),
+				generation: 1
+			})
+		)),
+		JudgmentDecision::WaitForPrerequisite { .. }
+	));
+	assert_eq!(
+		step(JudgmentEvent::SettlementObserved(
+			key.clone(),
+			SettlementObservation::VerdictRecorded(recorded(Verdict::Met, "stale", &key, 0))
+		)),
+		JudgmentDecision::NoOp
+	);
+	step(JudgmentEvent::PrerequisiteSettled);
+	assert_eq!(
+		step(ready_evidence("v1", "p1")),
+		JudgmentDecision::CheckSettlement
+	);
+	assert_eq!(step(malformed(0)), JudgmentDecision::NoOp);
+	assert!(matches!(
+		step(JudgmentEvent::EvidenceObserved(
+			EvidenceObservation::Unverifiable(UnverifiableCause::LayerUnsaved)
+		)),
+		JudgmentDecision::EnterHold { .. }
+	));
+	step(JudgmentEvent::Reevaluate {
+		new_key: key.clone(),
+	});
+	assert_eq!(
+		step(ready_evidence("v1", "p1")),
+		JudgmentDecision::CheckSettlement
+	);
+	assert_eq!(step(malformed(0)), JudgmentDecision::NoOp);
+	assert!(matches!(
+		step(malformed(1)),
+		JudgmentDecision::Settle {
+			outcome: TerminalJudgment::Failed { .. },
+			..
+		}
+	));
+}
+
+#[test]
 fn delayed_settlement_results_cannot_dispatch_or_retry_another_epoch() {
 	let policy = JudgmentPolicy::standalone();
 	let previous = standalone_key(Uuid::from_u128(9), 1, 1, "v1");

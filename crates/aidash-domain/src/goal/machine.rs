@@ -122,9 +122,13 @@ pub enum TerminalJudgment {
 pub enum JudgmentState {
 	PendingEvidence {
 		key: LogicalJudgmentKey,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		expected_attempt: Option<u8>,
 	},
 	EvidenceWait {
 		key: LogicalJudgmentKey,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		expected_attempt: Option<u8>,
 		prerequisite: EvidencePrerequisiteRef,
 	},
 	AwaitingSettlement {
@@ -143,6 +147,8 @@ pub enum JudgmentState {
 	},
 	Hold {
 		key: LogicalJudgmentKey,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		expected_attempt: Option<u8>,
 		cause: HoldCause,
 		owner: RecoveryOwner,
 		#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -192,6 +198,24 @@ impl AdoptedCompletion {
 }
 
 impl JudgmentState {
+	fn expected_attempt(&self) -> Option<u8> {
+		match self {
+			Self::PendingEvidence {
+				expected_attempt, ..
+			}
+			| Self::EvidenceWait {
+				expected_attempt, ..
+			}
+			| Self::AwaitingSettlement {
+				expected_attempt, ..
+			}
+			| Self::Hold {
+				expected_attempt, ..
+			} => *expected_attempt,
+			_ => None,
+		}
+	}
+
 	pub fn completion(&self, adoption: &CommittedAdoption) -> Option<AdoptedCompletion> {
 		let Self::Settled {
 			key,
@@ -220,7 +244,7 @@ impl JudgmentState {
 
 	pub const fn key(&self) -> &LogicalJudgmentKey {
 		match self {
-			Self::PendingEvidence { key }
+			Self::PendingEvidence { key, .. }
 			| Self::EvidenceWait { key, .. }
 			| Self::AwaitingSettlement { key, .. }
 			| Self::VerdictReady { key, .. }
@@ -311,7 +335,10 @@ pub struct GoalJudgmentMachine;
 
 impl GoalJudgmentMachine {
 	pub fn start(key: LogicalJudgmentKey) -> JudgmentState {
-		JudgmentState::PendingEvidence { key }
+		JudgmentState::PendingEvidence {
+			key,
+			expected_attempt: None,
+		}
 	}
 
 	pub fn transition(
@@ -321,7 +348,11 @@ impl GoalJudgmentMachine {
 		event: JudgmentEvent,
 	) -> JudgmentTransition {
 		if let JudgmentEvent::SettlementObserved(lookup_key, observation) = &event {
-			if lookup_key != state.key() {
+			if lookup_key != state.key()
+				|| state
+					.expected_attempt()
+					.is_some_and(|expected| observation.attempt_index() != Some(expected))
+			{
 				return noop(state);
 			}
 			if let SettlementObservation::VerdictRecorded(receipt) = observation
@@ -370,22 +401,13 @@ impl GoalJudgmentMachine {
 		}
 
 		match state {
-			JudgmentState::PendingEvidence { key } => {
-				handle_pending_evidence(policy, key, budget, event)
+			JudgmentState::PendingEvidence { key, .. } => {
+				handle_pending_evidence(policy, key, budget, event, state)
 			}
-			JudgmentState::EvidenceWait { key, prerequisite } => {
-				handle_evidence_wait(policy, key, prerequisite, budget, event)
-			}
-			JudgmentState::AwaitingSettlement {
-				key,
-				expected_attempt,
-			} => {
-				if let (Some(expected), JudgmentEvent::SettlementObserved(_, observation)) =
-					(expected_attempt, &event)
-					&& observation.attempt_index() != Some(*expected)
-				{
-					return noop(state);
-				}
+			JudgmentState::EvidenceWait {
+				key, prerequisite, ..
+			} => handle_evidence_wait(policy, key, prerequisite, budget, event, state),
+			JudgmentState::AwaitingSettlement { key, .. } => {
 				handle_awaiting_settlement(policy, key, budget, event, state)
 			}
 			JudgmentState::VerdictReady { key, verdict } => {
@@ -511,7 +533,10 @@ fn handle_reevaluate(
 				decision: JudgmentDecision::CheckSettlement,
 			},
 			JudgmentState::Hold { .. } => JudgmentTransition {
-				state: GoalJudgmentMachine::start(new_key),
+				state: JudgmentState::PendingEvidence {
+					key: new_key,
+					expected_attempt: state.expected_attempt(),
+				},
 				decision: JudgmentDecision::NoOp,
 			},
 			_ => noop(state),
@@ -521,7 +546,7 @@ fn handle_reevaluate(
 		let _ = budget.advance_goal_revision(new_key.goal_revision);
 	}
 	JudgmentTransition {
-		state: JudgmentState::PendingEvidence { key: new_key },
+		state: GoalJudgmentMachine::start(new_key),
 		decision: JudgmentDecision::NoOp,
 	}
 }
@@ -531,16 +556,16 @@ fn handle_pending_evidence(
 	key: &LogicalJudgmentKey,
 	budget: &mut NotYetBudget,
 	event: JudgmentEvent,
+	current: &JudgmentState,
 ) -> JudgmentTransition {
 	if key.goal_revision != budget.goal_revision() {
 		return invalidate(key.clone(), None);
 	}
-	let current = JudgmentState::PendingEvidence { key: key.clone() };
 	match event {
 		JudgmentEvent::EvidenceObserved(obs) => {
-			apply_evidence_before_verdict(policy, &current, key, budget, obs)
+			apply_evidence_before_verdict(policy, current, key, budget, obs)
 		}
-		_ => noop(&current),
+		_ => noop(current),
 	}
 }
 
@@ -550,21 +575,21 @@ fn handle_evidence_wait(
 	prerequisite: &EvidencePrerequisiteRef,
 	budget: &mut NotYetBudget,
 	event: JudgmentEvent,
+	current: &JudgmentState,
 ) -> JudgmentTransition {
 	if key.goal_revision != budget.goal_revision() {
 		return invalidate(key.clone(), None);
 	}
-	let current = JudgmentState::EvidenceWait {
-		key: key.clone(),
-		prerequisite: prerequisite.clone(),
-	};
 	match event {
 		JudgmentEvent::PrerequisiteSettled => JudgmentTransition {
-			state: JudgmentState::PendingEvidence { key: key.clone() },
+			state: JudgmentState::PendingEvidence {
+				key: key.clone(),
+				expected_attempt: current.expected_attempt(),
+			},
 			decision: JudgmentDecision::NoOp,
 		},
 		JudgmentEvent::EvidenceObserved(obs) => {
-			apply_evidence_before_verdict(policy, &current, key, budget, obs)
+			apply_evidence_before_verdict(policy, current, key, budget, obs)
 		}
 		// Preserve a receipt that settles while waiting for an upstream prerequisite.
 		JudgmentEvent::SettlementObserved(_, SettlementObservation::VerdictRecorded(verdict)) => {
@@ -581,7 +606,7 @@ fn handle_evidence_wait(
 				}
 			}
 		}
-		_ => noop(&current),
+		_ => noop(current),
 	}
 }
 
@@ -595,6 +620,7 @@ fn apply_evidence_before_verdict(
 	match obs {
 		EvidenceObservation::PrerequisiteInProgress(prerequisite) => JudgmentTransition {
 			state: JudgmentState::EvidenceWait {
+				expected_attempt: current.expected_attempt(),
 				key: key.clone(),
 				prerequisite: prerequisite.clone(),
 			},
@@ -611,7 +637,9 @@ fn apply_evidence_before_verdict(
 			let outcome = TerminalJudgment::Impossible { reason };
 			settle(key, outcome, None)
 		}
-		EvidenceObservation::Unverifiable(cause) => enter_hold(key.clone(), cause.into(), None),
+		EvidenceObservation::Unverifiable(cause) => {
+			enter_hold(key.clone(), cause.into(), None, current.expected_attempt())
+		}
 		EvidenceObservation::VersionChanged { new_validity } => {
 			invalidate(key.clone(), Some(new_validity))
 		}
@@ -622,7 +650,7 @@ fn apply_evidence_before_verdict(
 				JudgmentTransition {
 					state: JudgmentState::AwaitingSettlement {
 						key: key.clone(),
-						expected_attempt: None,
+						expected_attempt: current.expected_attempt(),
 					},
 					decision: JudgmentDecision::CheckSettlement,
 				}
@@ -662,6 +690,7 @@ fn handle_awaiting_settlement(
 					key.clone(),
 					HoldCause::SettlementAmbiguous { attempt_index },
 					None,
+					Some(attempt_index),
 				),
 				SettlementDirective::RetryParse {
 					next_attempt_index,
@@ -689,9 +718,12 @@ fn handle_awaiting_settlement(
 						kind,
 					},
 				},
-				SettlementDirective::HoldForContextOverflow { .. } => {
-					enter_hold(key.clone(), HoldCause::ContextOverflow, None)
-				}
+				SettlementDirective::HoldForContextOverflow { .. } => enter_hold(
+					key.clone(),
+					HoldCause::ContextOverflow,
+					None,
+					current.expected_attempt(),
+				),
 				SettlementDirective::FailJudgment { reason, .. } => {
 					let outcome = TerminalJudgment::Failed { reason };
 					settle(key, outcome, None)
@@ -703,12 +735,13 @@ fn handle_awaiting_settlement(
 			invalidate(key.clone(), Some(new_validity))
 		}
 		JudgmentEvent::EvidenceObserved(EvidenceObservation::Unverifiable(cause)) => {
-			enter_hold(key.clone(), cause.into(), None)
+			enter_hold(key.clone(), cause.into(), None, current.expected_attempt())
 		}
 		JudgmentEvent::EvidenceObserved(EvidenceObservation::PrerequisiteInProgress(
 			prerequisite,
 		)) => JudgmentTransition {
 			state: JudgmentState::EvidenceWait {
+				expected_attempt: current.expected_attempt(),
 				key: key.clone(),
 				prerequisite: prerequisite.clone(),
 			},
@@ -753,7 +786,7 @@ fn handle_verdict_ready(
 			invalidate(key.clone(), Some(new_validity))
 		}
 		JudgmentEvent::EvidenceObserved(EvidenceObservation::Unverifiable(cause)) => {
-			enter_hold(key.clone(), cause.into(), Some(verdict.clone()))
+			enter_hold(key.clone(), cause.into(), Some(verdict.clone()), None)
 		}
 		JudgmentEvent::EvidenceObserved(
 			obs @ (EvidenceObservation::ConfirmedOutputGap { .. }
@@ -905,6 +938,7 @@ fn enter_hold(
 	key: LogicalJudgmentKey,
 	cause: HoldCause,
 	preserved_verdict: Option<RecordedVerdict>,
+	expected_attempt: Option<u8>,
 ) -> JudgmentTransition {
 	// Revocation invalidates adoption even if access later returns (ADR 0211).
 	let preserved_verdict = preserved_verdict.filter(|_| cause != HoldCause::AuthorityRevoked);
@@ -916,6 +950,7 @@ fn enter_hold(
 	};
 	JudgmentTransition {
 		state: JudgmentState::Hold {
+			expected_attempt,
 			key,
 			cause,
 			owner: owner.clone(),
