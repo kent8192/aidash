@@ -26,19 +26,34 @@ def cluster(tmp_path, monkeypatch):
                   disk_enforced={'/work': True, '/tmp': True},
                   egress_denied={'169.254.169.254': True, '1.1.1.1': True})
     state = SimpleNamespace(report=report, limits={}, pods=[], events=[], runtime='runsc',
-                            frozen=True, stopped=True, reads=['MQ==', 'MQ=='], objects={})
+                            frozen=True, stopped=True, reads=['MQ==', 'MQ=='], objects={}, deleted=set(),
+                            preconditions=[])
 
     def kube(self, args, data=None, **kwargs):
         result = {}
-        if args[:2] in (['get', 'pod'], ['delete', 'pod']) and args[2] in state.objects:
-            # Pods that existed before this Runner started.
-            if args[0] == 'delete':
-                state.events.append(('retire', args[2]))
-                del state.objects[args[2]]
-                return SimpleNamespace(stdout=b'', returncode=0)
+        if args[:2] == ['delete', '--raw']:
+            # Kubernetes checks the UID precondition atomically.
+            assert args[2].startswith('/api/v1/namespaces/runner/pods/') and args[3:] == ['-f', '-']
+            name, uid = args[2].rsplit('/', 1)[1], json.loads(data)['preconditions']['uid']
+            state.preconditions.append((name, uid))
+            live = state.objects.get(name) or next((pod for pod in state.pods if pod['metadata']['name'] == name
+                                                    and name not in state.deleted), None)
+            if live is None:
+                raise RuntimeError('NotFound')
+            if live['metadata']['uid'] != uid:
+                raise RuntimeError('Conflict: Precondition failed: UID in precondition')
+            if name in state.objects:
+                # Pods that existed before this Runner started.
+                state.events.append(('retire', name))
+                del state.objects[name]
+            else:
+                state.events.append('delete')
+                state.deleted.add(name)
+            return SimpleNamespace(stdout=b'', returncode=0)
+        if args[:2] == ['get', 'pod'] and args[2] in state.objects:
             return SimpleNamespace(stdout=json.dumps(state.objects[args[2]]).encode(), returncode=0)
-        if args[:2] == ['get', 'pod'] and args[2].startswith('operation-') and args[2] not in {
-                pod['metadata']['name'] for pod in state.pods}:
+        if args[:2] == ['get', 'pod'] and args[2].startswith('operation-') and (args[2] in state.deleted or args[2] not in {
+                pod['metadata']['name'] for pod in state.pods}):
             return SimpleNamespace(stdout=b'', returncode=0)
         if args[:2] == ['get', 'runtimeclass']:
             result = {'handler': state.runtime}
@@ -249,6 +264,9 @@ def test_restart_retires_only_the_abandoned_admission_pod(cluster):
     assert runner.proven
     retired = [event for event in cluster.events if isinstance(event, tuple)]
     assert sorted(retired) == sorted([('retire', probe), ('retire', unrecorded)])
+    # Each deletion is bound to the verified UID, the live one when none was recorded.
+    assert {(probe, 'abandoned-uid'), (unrecorded, 'abandoned-uid')} <= set(cluster.preconditions)
+    assert replaced not in {name for name, _ in cluster.preconditions}
     assert set(cluster.objects) == {ordinary, replaced}
     assert not list(cluster.path.glob('*.admission'))
     assert (cluster.path / (operation + '.json')).exists()
@@ -260,8 +278,8 @@ def test_unconfirmed_admission_pod_deletion_is_retried_at_next_startup(cluster):
     original = Runner.kube
 
     def failing(self, args, data=None, **kwargs):
-        if args[:3] == ['delete', 'pod', probe]:
-            raise RuntimeError('timed out waiting for the condition')
+        if args[:2] == ['delete', '--raw'] and args[2].endswith('/' + probe):
+            raise RuntimeError('etcdserver: request timed out')
         return original(self, args, data, **kwargs)
 
     with patch.object(Runner, 'kube', failing):
@@ -290,3 +308,46 @@ def test_failed_probe_deletion_keeps_the_ownership_record(cluster):
     owners = [json.loads(path.read_bytes()) for path in cluster.path.glob('*.admission')]
     assert [owner['pod_uid'] for owner in owners] == [cluster.pods[0]['metadata']['uid']]
     assert owners[0]['name'] == cluster.pods[0]['metadata']['name']
+
+
+def replacing(cluster, selected):
+    """Another Pod takes the name between our read and our deletion."""
+    original = Runner.kube
+
+    def kube(self, args, data=None, **kwargs):
+        if args[:2] == ['delete', '--raw'] and selected(args[2].rsplit('/', 1)[1]):
+            name = args[2].rsplit('/', 1)[1]
+            cluster.deleted.add(name)
+            cluster.objects[name] = dict(metadata=dict(name=name, uid='replacement-uid', labels={
+                'aidash-sandbox': 'true', 'aidash-area': str(uuid.uuid4())}))
+        return original(self, args, data, **kwargs)
+    return patch.object(Runner, 'kube', kube)
+
+
+def test_probe_cleanup_deletes_only_the_pod_it_created(cluster):
+    runner = cluster.start()
+    assert runner.proven
+    assert cluster.preconditions == [(pod['metadata']['name'], pod['metadata']['uid']) for pod in cluster.pods]
+
+
+def test_probe_cleanup_leaves_a_concurrent_replacement_intact(cluster):
+    with replacing(cluster, lambda name: name == cluster.pods[0]['metadata']['name']):
+        runner = cluster.start()
+    first = cluster.pods[0]['metadata']
+    # Our Pod is gone and the replacement keeps its name; the precondition refused it.
+    assert cluster.objects[first['name']]['metadata']['uid'] == 'replacement-uid'
+    assert (first['name'], first['uid']) in cluster.preconditions
+    assert ('retire', first['name']) not in cluster.events
+    assert not list(cluster.path.glob('*.admission'))
+    assert runner.proven
+
+
+def test_restart_leaves_a_pod_that_replaced_the_verified_one_intact(cluster):
+    instance = restarted(cluster)
+    probe = abandoned(cluster, instance)
+    with replacing(cluster, lambda name: name == probe):
+        cluster.start()
+    assert cluster.objects[probe]['metadata']['uid'] == 'replacement-uid'
+    assert (probe, 'abandoned-uid') in cluster.preconditions
+    assert ('retire', probe) not in cluster.events
+    assert not (cluster.path / (probe + '.admission')).exists()
