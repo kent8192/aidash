@@ -78,10 +78,6 @@ def configure_pod(manifest, record):
     manifest['metadata']['labels'].update({'aidash-journal': 'true', 'aidash-profile': profile})
     worker, collector = manifest['spec']['containers']
     worker['command'] = ['python', '-I', '/opt/aidash/isolated_worker.py', profile]
-    # The sandbox's HTTP health server on 7070 does not run here; its startup
-    # probe would kill a document job that outlives the probe window.
-    worker.pop('livenessProbe', None)
-    worker.pop('startupProbe', None)
     if profile == DOCUMENT:
         worker['command'].extend(document_command(record['document'])[0])
         for env in collector['env']:
