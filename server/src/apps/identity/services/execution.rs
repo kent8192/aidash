@@ -140,6 +140,21 @@ async fn grant(store: &Store, run: &crate::domain::RunMetadata) -> Result<Option
 	.map_err(Into::into)
 }
 
+pub(crate) async fn with_run_access<T>(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	run: &crate::domain::RunMetadata,
+	durable_audit: bool,
+	work: impl for<'a> AsyncFnOnce(&'a mut Access) -> Result<T>,
+) -> Result<Option<T>> {
+	Access::scoped_with_setup(
+		outside,
+		async || access_for_run_with_mode(store, run, durable_audit, false).await,
+		work,
+	)
+	.await
+}
+
 pub(crate) async fn access_for_run(
 	store: &Store,
 	run: &crate::domain::RunMetadata,
@@ -243,10 +258,14 @@ pub async fn operation_may_act(
 	subjects: Vec<String>,
 	run: Uuid,
 ) -> Result<()> {
-	let mut access = Access::begin(store, identity).await?;
-	access.subjects = subjects;
-	let result = access.run_for_action(run).await.map(|_| ());
-	access.finish(result).await
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		Access::scoped(outside, store, identity, async |access| {
+			access.subjects = subjects;
+			access.run_for_action(run).await.map(|_| ())
+		})
+		.await
+	}))
+	.await
 }
 
 /// The Use Recheck alone, for tests: the first definition of `run`'s Binding (or its Agent) that
@@ -260,16 +279,18 @@ pub async fn use_recheck_blocks(
 	run: &crate::domain::RunMetadata,
 	local_only: bool,
 ) -> Result<Option<EntityRef>> {
-	let mut access = Access::begin(store, identity).await?;
-	access.subjects = subjects;
-	let result = crate::apps::identity::repositories::execution::guard::use_block(
-		&mut access,
-		run,
-		local_only,
-	)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		Access::scoped(outside, store, identity, async |access| {
+			access.subjects = subjects;
+			crate::apps::identity::repositories::execution::guard::use_block(
+				access, run, local_only,
+			)
+			.await
+			.map_err(Into::into)
+		})
+		.await
+	}))
 	.await
-	.map_err(Into::into);
-	access.finish(result).await
 }
 
 /// The definitions a read of `run` leaves in the set a retained lease may admit from, for tests:
@@ -282,17 +303,23 @@ pub async fn retained_after_read(
 	run: Uuid,
 	inherited: bool,
 ) -> Result<std::collections::BTreeSet<(String, String)>> {
-	let mut outer = Access::begin(store, identity).await?;
-	outer.subjects = subjects;
-	let mut access = if inherited {
-		Access::under_lease(&outer).await?
-	} else {
-		outer
-	};
-	let _ = access.run_for_action(run).await;
-	let retained = access.approved_catalog.clone();
-	access.finish(Ok(())).await?;
-	Ok(retained)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		Access::scoped(outside, store, identity, async |outer| {
+			outer.subjects = subjects;
+			if inherited {
+				let mut access = Access::under_lease(outer).await?;
+				let _ = access.run_for_action(run).await;
+				let retained = access.approved_catalog.clone();
+				access.finish(Ok(())).await?;
+				Ok(retained)
+			} else {
+				let _ = outer.run_for_action(run).await;
+				Ok(outer.approved_catalog.clone())
+			}
+		})
+		.await
+	}))
+	.await
 }
 
 pub async fn claim(
@@ -302,9 +329,13 @@ pub async fn claim(
 	revision: i64,
 	agent: &EntityRef,
 ) -> Result<Task> {
-	let mut access = Access::begin(&f.store, identity).await?;
-	let result = admit(f, &mut access, task, Some(revision), agent, false).await;
-	let result = access.finish(result).await?;
+	let result = crate::database::run_owner(crate::database::run_root(async |outside| {
+		Access::scoped(outside, &f.store, identity, async |access| {
+			admit(f, access, task, Some(revision), agent, false).await
+		})
+		.await
+	}))
+	.await?;
 	f.notify.notify_waiters();
 	Ok(result)
 }
@@ -335,19 +366,20 @@ pub async fn delegate_with_model(
 	{
 		return super::remote::execution::delegate(f, identity, task, node, agent, selection).await;
 	}
-	let mut access = Access::begin(&f.store, identity).await?;
-	let result = async {
-		let current = access.task_read(task).await?;
-		let home = access.thread_node(current.thread_id).await?;
-		if target.as_ref().is_none_or(|target| target.node == home) {
-			set_task_model(&mut access, task, selection).await?;
-			delegate_in(f, &mut access, task, agent).await.map(Some)
-		} else {
-			Ok(None)
-		}
-	}
-	.await;
-	let result = access.finish(result).await?;
+	let result = crate::database::run_owner(crate::database::run_root(async |outside| {
+		Access::scoped(outside, &f.store, identity, async |access| {
+			let current = access.task_read(task).await?;
+			let home = access.thread_node(current.thread_id).await?;
+			if target.as_ref().is_none_or(|target| target.node == home) {
+				set_task_model(access, task, selection).await?;
+				delegate_in(f, access, task, agent).await.map(Some)
+			} else {
+				Ok(None)
+			}
+		})
+		.await
+	}))
+	.await?;
 	match result {
 		Some(result) => {
 			f.notify.notify_waiters();
@@ -4233,20 +4265,29 @@ pub async fn suspension_paused(f: &Federation, identity: &SubjectIdentity) -> Re
 	use crate::apps::identity::models::AuthorizationExecution;
 	use reinhardt::db::orm::{Model, QuerySet};
 	let scope = aidash_application::tenancy::TenancyScope::tenant(&identity.tenant)?;
-	let mut tx = f.store.pool.begin(&scope).await?.into_executor().await?;
-	let grants = AuthorizationExecution::objects()
-		.filter(AuthorizationExecution::field_tenant().eq(identity.tenant.clone()))
-		.filter(AuthorizationExecution::field_root_subject().eq(identity.subject.clone()))
-		.filter_in_subquery("run_id", |runs: QuerySet<Run>| {
-			runs.filter(Run::field_control().eq(RunControl::Paused))
-				.filter(Run::field_error().eq(Some("account_suspended".to_owned())))
-				.values(&["id"])
-		})?
-		.order_by(&["run_id"])
-		.all_with_executor(tx.as_mut())
-		.await
-		.map_err(reinhardt::core::exception::Error::from)?;
-	tx.commit().await?;
+	let grants = crate::database::run_owner(crate::database::run_root(async |outside| {
+		f.store
+			.pool
+			.scoped_with(outside, &scope, async |tx| {
+				let grants = AuthorizationExecution::objects()
+					.filter(AuthorizationExecution::field_tenant().eq(identity.tenant.clone()))
+					.filter(
+						AuthorizationExecution::field_root_subject().eq(identity.subject.clone()),
+					)
+					.filter_in_subquery("run_id", |runs: QuerySet<Run>| {
+						runs.filter(Run::field_control().eq(RunControl::Paused))
+							.filter(Run::field_error().eq(Some("account_suspended".to_owned())))
+							.values(&["id"])
+					})?
+					.order_by(&["run_id"])
+					.all_with_executor(tx.as_mut())
+					.await
+					.map_err(reinhardt::core::exception::Error::from)?;
+				Ok(grants)
+			})
+			.await
+	}))
+	.await?;
 	Ok(grants.into_iter().map(|grant| grant.run_id).collect())
 }
 

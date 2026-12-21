@@ -30,42 +30,45 @@ async fn receiver(store: &Store, scope: &TenancyScope, thread: &Thread, agent: &
 		.unwrap();
 	let run = Uuid::new_v4();
 	let pending = encode(&RunState::Ready(ReadyState::default()), &Default::default()).unwrap();
-	let mut tx = store.pool.begin(scope).await.unwrap();
-	crate::database::native::query(
-		&Query::insert()
-			.into_table("task_executions")
-			.columns([
-				"id",
-				"tenant",
-				"task_id",
-				"thread_id",
-				"node",
-				"home_node",
-				"agent_id",
-				"agent_version",
-				"phase",
-				"control",
-				"pending",
-			])
-			.values_panic([
-				Expr::value(run),
-				Expr::value("acme"),
-				Expr::value(task.id),
-				Expr::value(thread.id),
-				Expr::value(thread.node.as_str()),
-				Expr::value(format!("{}/{}", store.deployment, thread.node)),
-				Expr::value(agent),
-				Expr::value("1"),
-				Expr::value("READY"),
-				Expr::value("ACTIVE"),
-				Expr::value(pending),
-			])
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await
-	.unwrap();
-	tx.commit().await.unwrap();
+	let insert = Query::insert()
+		.into_table("task_executions")
+		.columns([
+			"id",
+			"tenant",
+			"task_id",
+			"thread_id",
+			"node",
+			"home_node",
+			"agent_id",
+			"agent_version",
+			"phase",
+			"control",
+			"pending",
+		])
+		.values_panic([
+			Expr::value(run),
+			Expr::value("acme"),
+			Expr::value(task.id),
+			Expr::value(thread.id),
+			Expr::value(thread.node.as_str()),
+			Expr::value(format!("{}/{}", store.deployment, thread.node)),
+			Expr::value(agent),
+			Expr::value("1"),
+			Expr::value("READY"),
+			Expr::value("ACTIVE"),
+			Expr::value(pending),
+		])
+		.to_string(PostgresQueryBuilder);
+	store
+		.pool
+		.scoped(scope, async move |tx| {
+			crate::database::native::query(&insert)
+				.execute(&mut **tx)
+				.await?;
+			Ok(())
+		})
+		.await
+		.unwrap();
 	run
 }
 

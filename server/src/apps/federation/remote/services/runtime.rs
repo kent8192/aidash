@@ -1436,28 +1436,41 @@ impl Home {
 					abandon,
 				)
 				.await?;
+			let f_dispatch = self.federation.clone();
+			let scope_dispatch = scope.clone();
+			let thread_id = task.thread_id;
 			if let Some(authority) = &self.authority {
 				authority
 					.outside_transaction(&self.federation.store, self.execution.as_ref(), async {
-						if let Err(error) =
-							crate::authorization::execution::conductor::work_queues::dispatch_pending_for_thread(
-								&self.federation,
-								&scope,
-								task.thread_id,
-							)
-							.await
-						{
+						let settled = crate::database::provider_io::isolated_root(move |outside| {
+							Box::pin(async move {
+								crate::authorization::execution::conductor::work_queues::dispatch_pending_for_thread(
+										outside,
+										&f_dispatch,
+										&scope_dispatch,
+										thread_id,
+									)
+									.await
+							})
+						})
+						.await;
+						if let Err(error) = settled {
 							tracing::warn!(task = %task.id, %error, "failed to dispatch next Work Queue batch");
 						}
 					})
 					.await?;
-			} else if let Err(error) =
-				crate::authorization::execution::conductor::work_queues::dispatch_pending_for_thread(
-					&self.federation,
-					&scope,
-					task.thread_id,
-				)
-				.await
+			} else if let Err(error) = crate::database::provider_io::isolated_root(move |outside| {
+				Box::pin(async move {
+					crate::authorization::execution::conductor::work_queues::dispatch_pending_for_thread(
+							outside,
+							&f_dispatch,
+							&scope_dispatch,
+							thread_id,
+						)
+						.await
+				})
+			})
+			.await
 			{
 				tracing::warn!(task = %task.id, %error, "failed to dispatch next Work Queue batch");
 			}

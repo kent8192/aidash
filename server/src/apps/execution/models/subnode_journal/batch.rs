@@ -115,6 +115,23 @@ macro_rules! transaction {
 }
 pub(crate) use transaction;
 
+macro_rules! transaction_with {
+	($outside:expr, $pool:expr, $tenant:expr, async |$tx:ident| $body:expr $(,)?) => {
+		$crate::apps::execution::models::subnode_journal::batch::retry!(async {
+			use $crate::apps::execution::models::subnode_journal::batch;
+			$pool
+				.scoped_with($outside, $tenant, async |$tx| {
+					batch::begin(&mut **$tx).await?;
+					let result: $crate::Result<_> =
+						$crate::database::native::borrowed(async { $body }).await;
+					batch::finish(&mut **$tx, result).await
+				})
+				.await
+		})
+	};
+}
+pub(crate) use transaction_with;
+
 pub(crate) async fn finish<T>(tx: &mut dyn TransactionExecutor, result: Result<T>) -> Result<T> {
 	let value = result?;
 	flush(tx).await?;

@@ -82,6 +82,55 @@ where
 		.expect("fresh supervisor is open")
 }
 
+/// Run closure-scoped work on an isolated Tokio task with its own `OutsideTx`
+/// root (pre-PR 5/6 adapter boundary until `ExecutionTool` and `Home::complete`
+/// thread `&mut OutsideTx`).
+pub(crate) async fn isolated_root<T>(
+	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
+	+ Send
+	+ 'static,
+) -> T
+where
+	T: Send + 'static,
+{
+	isolated_root_scoped(work).await.value
+}
+
+pub(crate) async fn isolated_root_scoped<T>(
+	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
+	+ Send
+	+ 'static,
+) -> IsolatedOutput<T>
+where
+	T: Send + 'static,
+{
+	let supervisor = DrainSupervisor::new(1);
+	isolated_root_under(&supervisor, work)
+		.await
+		.expect("fresh supervisor is open")
+}
+
+/// Run closure-scoped work registered with a surviving [`DrainSupervisor`] so
+/// parent cancellation keeps the recovery/authority fence held until the child
+/// finishes unwinding and dropping its transactions (ADR 0234, #1967).
+pub(crate) async fn isolated_root_under<T>(
+	supervisor: &DrainSupervisor,
+	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
+	+ Send
+	+ 'static,
+) -> std::result::Result<IsolatedOutput<T>, DrainError>
+where
+	T: Send + 'static,
+{
+	let handle = try_spawn_independent_root(
+		require_closed,
+		CleanupOwner::AbortUnder(supervisor.clone()),
+		None,
+		move |child| Box::pin(super::disposal::run_owner(work(child))),
+	)?;
+	Ok(handle.join().await)
+}
+
 /// Run an isolated database task registered with a surviving [`DrainSupervisor`]
 /// so parent cancellation keeps the recovery/authority fence held until the
 /// child finishes unwinding and dropping its transactions (ADR 0234, #1967).
@@ -93,13 +142,7 @@ where
 	F: Future + Send + 'static,
 	F::Output: Send + 'static,
 {
-	let handle = try_spawn_independent_root(
-		require_closed,
-		CleanupOwner::AbortUnder(supervisor.clone()),
-		None,
-		move |_child| Box::pin(super::disposal::run_owner(work)),
-	)?;
-	Ok(handle.join().await)
+	isolated_root_under(supervisor, move |_child| Box::pin(work)).await
 }
 
 /// Run independent background loops through [`TaskGroup`] fail-fast mode on a

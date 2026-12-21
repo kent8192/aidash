@@ -164,13 +164,18 @@ struct Visibility {
 }
 #[async_trait]
 impl VisibilityScope for Visibility {
-	async fn advance(self: Box<Self>, run: Run, token: Uuid) -> aidash_application::Result<()> {
+	async fn advance(
+		self: Box<Self>,
+		outside: &mut aidash_application::OutsideTx,
+		run: Run,
+		token: Uuid,
+	) -> aidash_application::Result<()> {
 		let Self {
 			harness,
 			visibility,
 		} = *self;
 		harness
-			.advance_leased(run, token, visibility)
+			.advance_leased(outside, run, token, visibility)
 			.await
 			.map(|_| ())
 			.map_err(error)

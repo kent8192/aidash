@@ -737,7 +737,7 @@ impl<T: TransactionExecutor + ?Sized> Executor for &mut T {
 	}
 }
 
-async fn with_disposal_fence<T>(
+pub(crate) async fn with_disposal_fence<T>(
 	outside: &mut OutsideTx,
 	operation: &'static str,
 	work: impl AsyncFnOnce() -> (Result<T>, bool),
@@ -783,7 +783,7 @@ pub(super) fn is_unconfirmed_disposal_framework(
 	})
 }
 
-pub(super) fn is_unconfirmed_disposal(error: &Error) -> bool {
+pub(crate) fn is_unconfirmed_disposal(error: &Error) -> bool {
 	if error.has_database_code("event_rollback_unconfirmed")
 		|| error.has_database_code(super::limits::UNCONFIRMED_ROLLBACK_CODE)
 	{

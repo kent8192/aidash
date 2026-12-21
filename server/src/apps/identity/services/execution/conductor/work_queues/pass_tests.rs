@@ -330,10 +330,12 @@ async fn reject_open_transaction(database: DatabaseFixture) {
 	let open = crate::database::provider_io::open();
 	assert!(open >= 1, "expected an open transaction, got {open}");
 
-	let dispatch_err = AssertUnwindSafe(dispatch_pending_for_thread(&f, &scope, card))
-		.catch_unwind()
-		.await
-		.expect_err("dispatch_pending_for_thread must panic when a transaction is open (ADR 0224)");
+	let dispatch_err = AssertUnwindSafe(crate::database::run_owner(crate::database::run_root(
+		async |outside| dispatch_pending_for_thread(outside, &f, &scope, card).await,
+	)))
+	.catch_unwind()
+	.await
+	.expect_err("dispatch_pending_for_thread must panic when a transaction is open (ADR 0224)");
 	let dispatch_msg = dispatch_err
 		.downcast_ref::<String>()
 		.map(String::as_str)
@@ -344,8 +346,13 @@ async fn reject_open_transaction(database: DatabaseFixture) {
 		"unexpected panic message: {dispatch_msg}"
 	);
 
-	let settle_err = AssertUnwindSafe(Box::pin(judge::drive_settlement(
-		&f, &scope, card, false, None,
+	let settle_err = AssertUnwindSafe(crate::database::run_owner(crate::database::run_root(
+		async |outside| {
+			Box::pin(judge::drive_settlement(
+				outside, &f, &scope, card, false, None,
+			))
+			.await
+		},
 	)))
 	.catch_unwind()
 	.await
@@ -362,10 +369,19 @@ async fn reject_open_transaction(database: DatabaseFixture) {
 
 	tx.commit().await.unwrap();
 	assert_eq!(crate::database::provider_io::open(), 0);
-	dispatch_pending_for_thread(&f, &scope, card).await.unwrap();
-	Box::pin(judge::drive_settlement(&f, &scope, card, false, None))
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		dispatch_pending_for_thread(outside, &f, &scope, card).await
+	}))
+	.await
+	.unwrap();
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		Box::pin(judge::drive_settlement(
+			outside, &f, &scope, card, false, None,
+		))
 		.await
-		.unwrap();
+	}))
+	.await
+	.unwrap();
 }
 
 #[rstest::rstest]
@@ -593,35 +609,41 @@ async fn exercise_queue(database: DatabaseFixture) {
 	tx.commit().await.unwrap();
 	let run = store.run(&scope, feeder_run_id).await.unwrap();
 	let feeder_task = start(run.task_id).await;
-	let access = super::super::super::access_for_run(&store, &run.metadata(), true)
-		.await
-		.unwrap()
-		.unwrap();
-	let authority = super::super::super::WorkerAuthority {
-		access: Arc::new(RwLock::new(access)),
-		remote: None,
-	};
-	assert_eq!(
-		crate::database::provider_io::open(),
-		1,
-		"worker authority starts with one open transaction"
-	);
 
 	// `pass` invokes `dispatch_pending_for_thread`, which asserts open == 0.
-	Box::pin(authority.conduct(
-		&f,
-		&run,
-		"pass",
-		json!({"content": "Hand off to queue"}),
-		"pass-1",
-	))
-	.await
-	.unwrap();
-	assert_eq!(
-		crate::database::provider_io::open(),
-		1,
-		"conduct must restore its authority transaction after dispatch"
-	);
+	// Production opens `OutsideTx` at the task root before acquiring `Access`.
+	let authority = crate::database::run_owner(crate::database::run_root(async |outside| {
+		let access = super::super::super::access_for_run(&store, &run.metadata(), true)
+			.await
+			.unwrap()
+			.unwrap();
+		let authority = super::super::super::WorkerAuthority {
+			access: Arc::new(RwLock::new(access)),
+			remote: None,
+		};
+		assert_eq!(
+			crate::database::provider_io::open(),
+			1,
+			"worker authority starts with one open transaction"
+		);
+		Box::pin(authority.conduct(
+			outside,
+			&f,
+			&run,
+			"pass",
+			json!({"content": "Hand off to queue"}),
+			"pass-1",
+		))
+		.await
+		.unwrap();
+		assert_eq!(
+			crate::database::provider_io::open(),
+			1,
+			"conduct must restore its authority transaction after dispatch"
+		);
+		authority
+	}))
+	.await;
 
 	// `Home::complete` with an active worker authority also dispatches with open == 0.
 	let home = crate::federation::Home::new(f.clone(), run.clone())
@@ -654,24 +676,36 @@ async fn exercise_queue(database: DatabaseFixture) {
 	tx.commit().await.unwrap();
 	let reader = store.run(&scope, reader_id).await.unwrap();
 	start(reader.task_id).await;
-	let access = super::super::super::access_for_run(&store, &reader.metadata(), true)
-		.await
-		.unwrap()
-		.unwrap();
-	let authority = super::super::super::WorkerAuthority {
-		access: Arc::new(RwLock::new(access)),
-		remote: None,
-	};
-	assert_eq!(crate::database::provider_io::open(), 1);
 	let mut observed = Vec::new();
 	{
-		let mut result = Box::pin(authority.conduct(
-			&f,
-			&reader,
-			"work_return",
-			json!({"content":"Page one transcribed"}),
-			"return-1",
-		));
+		let mut result = Box::pin(crate::database::run_owner(crate::database::run_root(
+			async |outside| {
+				let access = super::super::super::access_for_run(&store, &reader.metadata(), true)
+					.await
+					.unwrap()
+					.unwrap();
+				let authority = super::super::super::WorkerAuthority {
+					access: Arc::new(RwLock::new(access)),
+					remote: None,
+				};
+				assert_eq!(crate::database::provider_io::open(), 1);
+				let returned = Box::pin(authority.conduct(
+					outside,
+					&f,
+					&reader,
+					"work_return",
+					json!({"content":"Page one transcribed"}),
+					"return-1",
+				))
+				.await;
+				assert_eq!(crate::database::provider_io::open(), 1);
+				let access = Arc::try_unwrap(authority.access).ok().unwrap().into_inner();
+				assert!(access.tx.is_active());
+				access.finish(Ok(())).await.unwrap();
+				assert_eq!(crate::database::provider_io::open(), 0);
+				returned
+			},
+		)));
 		loop {
 			tokio::select! {
 				result = &mut result => {
@@ -688,10 +722,6 @@ async fn exercise_queue(database: DatabaseFixture) {
 		}
 	}
 
-	assert_eq!(crate::database::provider_io::open(), 1);
-	let access = Arc::try_unwrap(authority.access).ok().unwrap().into_inner();
-	assert!(access.tx.is_active());
-	access.finish(Ok(())).await.unwrap();
 	assert_eq!(crate::database::provider_io::open(), 0);
 	let mut tx = store.pool.begin(&scope).await.unwrap();
 	let settled = journal::read(&mut *tx, card.id).await.unwrap().unwrap();
@@ -706,4 +736,254 @@ async fn exercise_queue(database: DatabaseFixture) {
 		QueueItemStatus::Completed
 	);
 	tx.commit().await.unwrap();
+}
+
+#[rstest::rstest]
+fn access_scoped_drops_transaction_before_after_commit_and_skips_on_rollback(
+	database: DatabaseFuture,
+) {
+	run_settlement_test(database, verify_access_scoped_post_commit);
+}
+
+async fn verify_access_scoped_post_commit(database: DatabaseFixture) {
+	use crate::apps::identity::services::interaction;
+
+	database.tenant("acme").await;
+	let mut store = Store::from_pool(
+		database.connection.clone().into_postgres().unwrap(),
+		DeploymentId::parse("aidash://journal").unwrap(),
+	)
+	.await
+	.unwrap()
+	.with_cache_salt(Some(crate::tenant_roots::cache_salt()));
+	let mut profile = (*store.capabilities.0).clone();
+	profile.admission = true;
+	profile.storage = database.recovery_directory.path().join("scoped-hook");
+	store.capabilities = crate::capabilities::Runtime::new(profile).unwrap();
+	let f = database.federation(store.clone());
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let entry = |kind: &str, id: &str, config: Value| {
+		serde_json::from_value(json!({
+			"kind": kind, "id": id, "version": "1.0.0", "name": {"en": id},
+			"description": {"en": "Access::scoped regression"}, "config": config
+		}))
+		.unwrap()
+	};
+	f.registry
+		.register(
+			&tenant,
+			entry(
+				"model",
+				"model",
+				json!({
+					"provider": "openai_compatible", "model_id": "fixture",
+					"endpoint": "http://127.0.0.1:9/v1",
+					"context_window": 128000, "provider_max_output_tokens": 4096,
+					"modalities": ["text"], "cost": {}
+				}),
+			),
+		)
+		.await
+		.unwrap();
+	for id in ["feeder", "reader", "collector"] {
+		let agent = f
+			.registry
+			.register(
+				&tenant,
+				entry(
+					"agent",
+					id,
+					json!({
+						"model": {"id": "model", "version": "1.0.0"},
+						"instructions": "Work", "bindings": [], "remove_default": []
+					}),
+				),
+			)
+			.await
+			.unwrap();
+		crate::tenant_roots::approve_agent(&f, "acme", &agent).await;
+	}
+	let authorization = crate::authorization::Authorization {
+		pool: store.pool.clone(),
+	};
+	let current = authorization.snapshot("acme").await.unwrap();
+	let mut bundle = current.bundle;
+	aidash_application::registry::system::install_subjects(
+		&mut bundle,
+		&crate::tenant_roots::default_node(&store, "acme").await,
+	);
+	authorization
+		.replace("acme", current.revision, bundle, "deployment_administrator")
+		.await
+		.unwrap();
+	let token = crate::tenant_roots::subject_credential(&store, "acme", "alice").await;
+	let crate::authorization::identity::Actor::Subject(identity) =
+		authorization.authenticate(&token).await.unwrap()
+	else {
+		panic!("expected subject credential")
+	};
+	let opened = Box::pin(interaction::conducted(
+		&f,
+		&identity,
+		interaction::ConductedStart {
+			title: "Scoped post-commit",
+			request: "Dispatch pending queue item after commit",
+			node: None,
+			task_model: Some(aidash_domain::TaskModel {
+				model: EntityRef {
+					id: "model".into(),
+					version: "1.0.0".into(),
+				},
+				reasoning_effort: None,
+			}),
+			playbooks: interaction::StartPlaybooks::Design,
+			scratch_space_id: None,
+		},
+	))
+	.await
+	.expect("start Conductor");
+	let card = opened.thread;
+	let root = opened.task.unwrap();
+	let creator = store.lease_run(Uuid::new_v4(), 300).await.unwrap().unwrap();
+	let doc = topology::parse(
+		&json!({
+			"participants": [
+				{"id": "feeder", "agent": "feeder@1.0.0", "why": "Forward work"},
+				{"id": "reader", "agent": "reader@1.0.0", "why": "Process queue item"},
+				{"id": "collector", "agent": "collector@1.0.0", "why": "Collect forwarded work"}
+			],
+			"threads": [{
+				"id": "feed",
+				"participants": ["feeder", "reader"],
+				"writers": ["feeder", "reader"],
+				"pass": [["feeder", "reader"]],
+				"ask": [],
+				"why": "Forward work"
+			}, {
+				"id": "collect",
+				"participants": ["reader", "collector"],
+				"writers": ["reader", "collector"],
+				"pass": [["reader", "collector"]],
+				"ask": [],
+				"why": "Forward reviewed pages"
+			}],
+			"entry_points": ["feeder"],
+			"exit_points": ["reader", "collector"],
+			"why_entry_exit": "Queue work",
+			"load_balancing": [{
+				"queue": "pages",
+				"members": ["reader"],
+				"completion_criteria": "Read",
+				"why": "Read pages"
+			}]
+		})
+		.to_string(),
+		&topology::ALL_PARTICIPANTS,
+	)
+	.unwrap();
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		Access::scoped(outside, &store, &identity, async |access| {
+			Box::pin(super::super::handoff_document(
+				access,
+				&f,
+				&creator,
+				&root,
+				&doc,
+				super::super::Handoff::Work {
+					goal: "Read page",
+					seat_instructions: Default::default(),
+				},
+				"handoff",
+			))
+			.await
+		})
+		.await
+		.unwrap();
+	}))
+	.await;
+	let item = pass(&store, &scope, card.id, false, root.id).await;
+
+	// Case 1: Error return rolls back and skips after_commit.
+	let rollback_err = crate::database::run_owner(crate::database::run_root(async |outside| {
+		Access::scoped(outside, &store, &identity, async |access| {
+			assert_eq!(crate::database::provider_io::open(), 1);
+			let state = super::super::saved(access, card.id).await?.unwrap();
+			PendingStarts::remember(access, &f, &state, "pages")?;
+			Err::<(), _>(Error::Conflict("force rollback".into()))
+		})
+		.await
+	}))
+	.await
+	.unwrap_err();
+	assert!(matches!(rollback_err, Error::Conflict(ref msg) if msg == "force rollback"));
+	assert_eq!(crate::database::provider_io::open(), 0);
+	let after_rollback = store
+		.pool
+		.scoped(&scope, async |tx| {
+			Ok(journal::read(&mut **tx, card.id).await?.unwrap())
+		})
+		.await
+		.unwrap();
+	assert_eq!(
+		after_rollback.state.queues["pages"].state.items[&item].status,
+		QueueItemStatus::Pending
+	);
+
+	// Case 2: Poisoned transaction cannot commit and skips after_commit even if closure returns Ok.
+	let poison_err = crate::database::run_owner(crate::database::run_root(async |outside| {
+		Access::scoped(outside, &store, &identity, async |access| {
+			let state = super::super::saved(access, card.id).await?.unwrap();
+			PendingStarts::remember(access, &f, &state, "pages")?;
+			access.tx.try_native_mut()?.cancel_borrow();
+			Ok(())
+		})
+		.await
+	}))
+	.await
+	.expect_err("poisoned transaction must not commit");
+	assert!(
+		poison_err.to_string().contains("cancelled")
+			|| matches!(poison_err, Error::Conflict(_) | Error::Forbidden),
+		"unexpected poison error: {poison_err:?}"
+	);
+	assert_eq!(crate::database::provider_io::open(), 0);
+	let after_poison = store
+		.pool
+		.scoped(&scope, async |tx| {
+			Ok(journal::read(&mut **tx, card.id).await?.unwrap())
+		})
+		.await
+		.unwrap();
+	assert_eq!(
+		after_poison.state.queues["pages"].state.items[&item].status,
+		QueueItemStatus::Pending
+	);
+
+	// Case 3: Confirmed commit drops the physical transaction and releases the Card row lock
+	// BEFORE PendingStarts::after_commit runs Turn::start_one (which locks the same row NOWAIT).
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		Access::scoped(outside, &store, &identity, async |access| {
+			assert_eq!(crate::database::provider_io::open(), 1);
+			assert!(super::super::teams::lock_open_root(access, card.id).await?);
+			let state = super::super::saved(access, card.id).await?.unwrap();
+			PendingStarts::remember(access, &f, &state, "pages")?;
+			Ok(())
+		})
+		.await
+		.unwrap();
+	}))
+	.await;
+	assert_eq!(crate::database::provider_io::open(), 0);
+	let after_commit = store
+		.pool
+		.scoped(&scope, async |tx| {
+			Ok(journal::read(&mut **tx, card.id).await?.unwrap())
+		})
+		.await
+		.unwrap();
+	assert_eq!(
+		after_commit.state.queues["pages"].state.items[&item].status,
+		QueueItemStatus::Running
+	);
 }

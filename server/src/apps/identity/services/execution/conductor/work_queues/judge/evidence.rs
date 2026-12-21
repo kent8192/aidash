@@ -167,6 +167,7 @@ fn absolute_path(c: &JudgeCandidate, path: &str) -> String {
 
 /// Prefetch live Pod file manifests outside any database transaction or judge lock.
 pub(super) async fn prefetch(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	scope: &TenancyScope,
 	c: &JudgeCandidate,
@@ -206,40 +207,48 @@ pub(super) async fn prefetch(
 		return Ok(storage::LivePodManifests::default());
 	}
 	let creator = f.store.run(scope, c.creator_run_id).await?;
-	let mut access =
-		crate::authorization::execution::access_for_run(&f.store, &creator.metadata(), true)
-			.await?
-			.ok_or(Error::Forbidden)?;
-	let plan_result = async {
-		let mut targets = Vec::new();
-		for (name, paths) in &paths_by_run {
-			if let Some(run) = runs.get(name) {
-				targets.extend(storage::plan_live_pod_targets(f, &mut access, run, paths).await?);
+	let targets = crate::authorization::execution::with_run_access(
+		outside,
+		&f.store,
+		&creator.metadata(),
+		true,
+		async |access| {
+			let mut targets = Vec::new();
+			for (name, paths) in &paths_by_run {
+				if let Some(run) = runs.get(name) {
+					targets.extend(storage::plan_live_pod_targets(f, access, run, paths).await?);
+				}
 			}
-		}
-		Ok(targets)
-	}
-	.await;
-	let targets = access.finish(plan_result).await?;
+			Ok(targets)
+		},
+	)
+	.await?
+	.ok_or(Error::Forbidden)?;
 	storage::fetch_live_pod_manifests(f, targets).await
 }
 
 /// Never combine the readers' permissions. A fresh access transaction rechecks transitive
 /// reads even if a previous collection allowed the same Run. No Run history leaves this service.
 pub(super) async fn collect(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	scope: &TenancyScope,
 	c: &JudgeCandidate,
 	nonblocking_lock: bool,
 ) -> Result<Snapshot> {
-	let manifests = prefetch(f, scope, c).await?;
+	let manifests = prefetch(outside, f, scope, c).await?;
 	let creator = f.store.run(scope, c.creator_run_id).await?;
-	let mut access = super::super::pass_access(&f.store, &creator, nonblocking_lock)
-		.await?
-		.ok_or(Error::Forbidden)?;
-	let result =
-		crate::database::native::borrowed(assemble(f, scope, &mut access, c, &manifests)).await;
-	access.finish(result).await
+	super::super::with_pass_access(
+		outside,
+		&f.store,
+		&creator,
+		nonblocking_lock,
+		async |access| {
+			crate::database::native::borrowed(assemble(f, scope, access, c, &manifests)).await
+		},
+	)
+	.await?
+	.ok_or(Error::Forbidden)
 }
 
 pub(super) async fn assemble(

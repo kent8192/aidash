@@ -123,22 +123,6 @@
       "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
     },
     {
-      "path": "crates/aidash-harness/src/activation.rs",
-      "site": "impl Runtime::run",
-      "kind": "mux",
-      "count": 3,
-      "stage": "PR 4",
-      "reason": "Provisional baseline; migrated with WorkerAuthority and Conductor in Stack PR 4."
-    },
-    {
-      "path": "crates/aidash-harness/src/activation.rs",
-      "site": "impl Runtime::worker",
-      "kind": "mux",
-      "count": 3,
-      "stage": "PR 4",
-      "reason": "Provisional baseline; migrated with WorkerAuthority and Conductor in Stack PR 4."
-    },
-    {
       "path": "crates/aidash-harness/src/agent.rs",
       "site": "impl Executor::advance_step",
       "kind": "mux",
@@ -193,30 +177,6 @@
       "count": 1,
       "stage": "PR 6",
       "reason": "Provisional baseline; migrated with Tool Batch and Decision calls in Stack PR 6."
-    },
-    {
-      "path": "crates/aidash-harness/src/execution.rs",
-      "site": "deliver_terminal_until",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 4",
-      "reason": "Provisional baseline; migrated with WorkerAuthority and Conductor in Stack PR 4."
-    },
-    {
-      "path": "crates/aidash-harness/src/execution.rs",
-      "site": "keepalive",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 4",
-      "reason": "Provisional baseline; migrated with WorkerAuthority and Conductor in Stack PR 4."
-    },
-    {
-      "path": "crates/aidash-harness/src/execution.rs",
-      "site": "run_worker",
-      "kind": "raw-spawn",
-      "count": 2,
-      "stage": "PR 4",
-      "reason": "Provisional baseline; migrated with WorkerAuthority and Conductor in Stack PR 4."
     },
     {
       "path": "crates/aidash-integrations/src/accept.rs",
@@ -2027,14 +1987,6 @@
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
     },
     {
-      "path": "server/src/apps/execution/repositories/worker.rs",
-      "site": "impl WorkerStep for Step::invoke",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 4",
-      "reason": "Provisional baseline; migrated with WorkerAuthority and Conductor in Stack PR 4."
-    },
-    {
       "path": "server/src/apps/execution/services/bus.rs",
       "site": "impl EventBus::run",
       "kind": "mux",
@@ -2129,14 +2081,6 @@
       "count": 1,
       "stage": "PR 7",
       "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
-      "path": "server/src/apps/execution/services/worker.rs",
-      "site": "run",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 4",
-      "reason": "Provisional baseline; migrated with WorkerAuthority and Conductor in Stack PR 4."
     },
     {
       "path": "server/src/apps/federation/peer/repositories/deployment_keys.rs",
@@ -2671,104 +2615,8 @@
       "site": "access_for_run_with_mode",
       "kind": "tx-owner",
       "count": 2,
-      "stage": "PR 4",
-      "reason": "Provisional baseline; migrated with WorkerAuthority and Conductor in Stack PR 4."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution.rs",
-      "site": "claim",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 4",
-      "reason": "Provisional baseline; migrated with WorkerAuthority and Conductor in Stack PR 4."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution.rs",
-      "site": "delegate_with_model",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 4",
-      "reason": "Provisional baseline; migrated with WorkerAuthority and Conductor in Stack PR 4."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution.rs",
-      "site": "operation_may_act",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 4",
-      "reason": "Provisional baseline; migrated with WorkerAuthority and Conductor in Stack PR 4."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution.rs",
-      "site": "retained_after_read",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 4",
-      "reason": "Provisional baseline; migrated with WorkerAuthority and Conductor in Stack PR 4."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution.rs",
-      "site": "suspension_paused",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 4",
-      "reason": "Provisional baseline; migrated with WorkerAuthority and Conductor in Stack PR 4."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution.rs",
-      "site": "use_recheck_blocks",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 4",
-      "reason": "Provisional baseline; migrated with WorkerAuthority and Conductor in Stack PR 4."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution/conductor/migration/nodes.rs",
-      "site": "handle_reread",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 4",
-      "reason": "Provisional baseline; migrated with WorkerAuthority and Conductor in Stack PR 4."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution/conductor/migration/nodes.rs",
-      "site": "reread_from_coordinator",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 4",
-      "reason": "Provisional baseline; migrated with WorkerAuthority and Conductor in Stack PR 4."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution/conductor/work_queues.rs",
-      "site": "dispatch_pending_for_thread_inner",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 4",
-      "reason": "Provisional baseline; migrated with WorkerAuthority and Conductor in Stack PR 4."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution/conductor/work_queues.rs",
-      "site": "evaluate_card",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 4",
-      "reason": "Provisional baseline; migrated with WorkerAuthority and Conductor in Stack PR 4."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution/conductor/work_queues/judge.rs",
-      "site": "active_subnode_creator",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 4",
-      "reason": "Provisional baseline; migrated with WorkerAuthority and Conductor in Stack PR 4."
-    },
-    {
-      "path": "server/src/apps/identity/services/execution/conductor/work_queues/receiver_contention.rs",
-      "site": "receiver",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 4",
-      "reason": "Provisional baseline; migrated with WorkerAuthority and Conductor in Stack PR 4."
+      "stage": "PR 8",
+      "reason": "access_for_run_with_mode retained for Guard/drives/knowledge callers until PR 6-8 seal Access::begin*."
     },
     {
       "path": "server/src/apps/identity/services/execution/management.rs",
@@ -4636,7 +4484,7 @@
     },
     {
       "path": "server/src/database/provider_io.rs",
-      "site": "isolated_task_under",
+      "site": "isolated_root_under",
       "kind": "independent-root",
       "count": 1,
       "stage": "PR 4-5",

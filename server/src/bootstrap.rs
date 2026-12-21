@@ -626,7 +626,16 @@ impl RuntimeTasks {
 		);
 		tasks.spawn_service(
 			"activation",
-			runtime_task(activation.clone().run(receiver.clone())),
+			runtime_task({
+				let activation = activation.clone();
+				let receiver = receiver.clone();
+				async move {
+					crate::database::run_owner(crate::database::run_root(async move |outside| {
+						activation.run(outside, receiver).await
+					}))
+					.await
+				}
+			}),
 		);
 		if std::env::var_os("AIDASH_CAPABILITY_PROFILE").is_some() {
 			let operations = federation.for_runtime_workers().await?;
@@ -1007,7 +1016,12 @@ impl RuntimeTasks {
 			let activation = activation.clone();
 			tasks.spawn_worker(
 				"activation worker",
-				runtime_task(async move { activation.worker(harness, receiver).await }),
+				runtime_task(async move {
+					crate::database::run_owner(crate::database::run_root(async move |outside| {
+						activation.worker(outside, harness, receiver).await
+					}))
+					.await
+				}),
 			);
 		}
 		let sandbox = federation.sandbox.clone();

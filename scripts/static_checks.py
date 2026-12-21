@@ -793,7 +793,7 @@ PROTOCOLS = {
     "identity/services/access.rs": {
         "under_lease_on": {"begin_under_lease"},
         "commit_read_membership": {"begin_audit"},
-        "complete": {"begin_audit"},
+        "complete_disposing": {"begin_audit"},
     },
     "identity/repositories/visibility/journals.rs": {
         "record_sources": {"commit_read_membership"},
@@ -1891,7 +1891,23 @@ OUTSIDE_TX_WITH_ROOT_SITES = {
 OUTSIDE_TX_RUN_ROOT_REEXPORTS = {
     "server/src/database.rs": 1,
 }
-OUTSIDE_TX_RUN_ROOT_SITES = {}
+OUTSIDE_TX_RUN_ROOT_SITES = {
+    ("server/src/apps/execution/services/worker.rs", "run"): 1,
+    ("server/src/apps/execution/services/runtime.rs", "step_once"): 1,
+    ("server/src/apps/execution/services/runtime.rs", "deliver_terminal_messages_until"): 1,
+    ("server/src/apps/execution/services/runtime.rs", "run_worker_until"): 1,
+    ("server/src/bootstrap.rs", "start"): 2,
+    ("server/src/apps/identity/services/execution.rs", "operation_may_act"): 1,
+    ("server/src/apps/identity/services/execution.rs", "use_recheck_blocks"): 1,
+    ("server/src/apps/identity/services/execution.rs", "retained_after_read"): 1,
+    ("server/src/apps/identity/services/execution.rs", "claim"): 1,
+    ("server/src/apps/identity/services/execution.rs", "delegate_with_model"): 1,
+    ("server/src/apps/identity/services/execution.rs", "suspension_paused"): 1,
+    ("server/src/apps/identity/services/execution/conductor/migration/nodes.rs", "handle_reread"): 1,
+    ("server/src/apps/identity/services/execution/conductor/migration/nodes.rs", "reconcile"): 1,
+    ("server/src/apps/identity/services/execution/conductor/work_queues.rs", "evaluation_pass_at"): 1,
+    ("server/src/apps/identity/services/execution/testing.rs", "work_queue_settle_ready_items"): 1,
+}
 OUTSIDE_TX_HINT_TOKENS = (
     "with_root",
     "run_root",

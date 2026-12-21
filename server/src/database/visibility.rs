@@ -281,6 +281,29 @@ impl VisibilityEpoch {
 		);
 	}
 
+	/// Move this holder to the current Tokio task across an isolated keepalive
+	/// handoff, preserving its epoch, suspension, and staleness state (ADR 0234).
+	pub(crate) fn rebind_current_task(&mut self) {
+		let next = tokio::task::try_id();
+		if self.task == next {
+			return;
+		}
+		let mut units = units();
+		let holder = self.task.and_then(|old| {
+			let list = units.get_mut(&old)?;
+			let index = list.iter().position(|h| h.id == self.id)?;
+			let holder = list.remove(index);
+			if list.is_empty() {
+				units.remove(&old);
+			}
+			Some(holder)
+		});
+		if let (Some(task), Some(holder)) = (next, holder) {
+			units.entry(task).or_default().push(holder);
+		}
+		self.task = next;
+	}
+
 	fn update(&self, change: impl FnOnce(&mut Holder)) -> Option<bool> {
 		let mut units = units();
 		let holder = units

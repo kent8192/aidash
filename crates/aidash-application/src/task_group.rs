@@ -705,6 +705,66 @@ impl<T: 'static> TaskGroup<T> {
 		first_panic
 	}
 
+	/// Wait for the first child to finish, cancel/abort every remaining sibling,
+	/// and join them all before returning the winner (ADR 0234). Panics from
+	/// either the winner or any sibling during drain propagate with
+	/// `resume_unwind`.
+	pub async fn join_first(mut self) -> IsolatedOutput<T>
+	where
+		T: Send + 'static,
+	{
+		assert!(
+			!self.children.is_empty(),
+			"TaskGroup::join_first requires at least one child"
+		);
+		let Some(joined) = self.tasks.join_next().await else {
+			unreachable!("non-empty TaskGroup always yields a joined task");
+		};
+		let (winner, first_panic, first_cancelled) = match joined {
+			Ok((index, output)) => {
+				if let Some(record) = self.children.get_mut(index) {
+					record.done = true;
+				}
+				self.cancel_remaining();
+				let panic = self.drain_remaining().await;
+				(Some(output), panic, None)
+			}
+			Err(error) if error.is_panic() => {
+				let panic = error.into_panic();
+				self.cancel_remaining();
+				let _ = self.drain_remaining().await;
+				(None, Some(panic), None)
+			}
+			Err(error) => {
+				self.cancel_remaining();
+				let panic = self.drain_remaining().await;
+				(None, panic, Some(error.to_string()))
+			}
+		};
+		self.finished = true;
+		if let Some(panic) = first_panic {
+			std::panic::resume_unwind(panic);
+		}
+		if let Some(detail) = first_cancelled {
+			panic!("isolated task cancelled unexpectedly: {detail}");
+		}
+		winner.expect("winning child produced an output")
+	}
+
+	/// Cancel/abort every unfinished child and join them all before returning.
+	/// Panics observed during drain propagate with `resume_unwind`.
+	pub async fn abort_and_join(mut self)
+	where
+		T: Send + 'static,
+	{
+		self.cancel_remaining();
+		let first_panic = self.drain_remaining().await;
+		self.finished = true;
+		if let Some(panic) = first_panic {
+			std::panic::resume_unwind(panic);
+		}
+	}
+
 	/// Collect every child outcome and return them in submission (call) order.
 	/// On a child panic, remaining siblings are cancelled/aborted and joined
 	/// before propagating the panic with `resume_unwind`.

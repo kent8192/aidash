@@ -2,7 +2,32 @@
 use crate::{Error, Result, ports::ExecutionRecoveryStore, recovery::ExecutionFailure};
 use aidash_domain::{RunControl, RunMetadata};
 use async_trait::async_trait;
+use std::{future::Future, pin::Pin};
 use uuid::Uuid;
+
+/// Captures caller-side task-local context so an isolated child task running a
+/// step or terminal delivery retains logging labels, fair-share accounting, and
+/// audit batching across the task boundary (ADR 0234).
+pub trait TaskScope: Send + Sync {
+	fn run(
+		&self,
+		work: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+	) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+}
+
+struct NoopTaskScope;
+impl TaskScope for NoopTaskScope {
+	fn run(
+		&self,
+		work: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+	) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+		work
+	}
+}
+
+pub fn noop_task_scope() -> Box<dyn TaskScope> {
+	Box::new(NoopTaskScope)
+}
 
 #[async_trait]
 pub trait WorkerLeases: Send + Sync {
@@ -44,4 +69,10 @@ pub trait WorkerStep: Send {
 		Err(Error::Invalid("placement recovery unavailable".into()))
 	}
 	async fn resume_visibility(&mut self) -> Result<()>;
+	/// Capture task-local context before entering an isolated keepalive child.
+	fn capture_task_scope(&self) -> Box<dyn TaskScope> {
+		noop_task_scope()
+	}
+	/// Rebind this step's Visibility Epoch holder to the current Tokio task.
+	fn rebind_visibility(&mut self) {}
 }

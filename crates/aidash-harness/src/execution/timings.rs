@@ -119,6 +119,41 @@ impl Step {
 	}
 }
 
+/// Snapshot of a child task's step timings, merged back into the parent task's
+/// `CURRENT` scope once the child finishes (ADR 0234).
+pub(crate) struct Snapshot(Step);
+
+impl Timer {
+	fn merge(&mut self, other: Timer) {
+		self.calls += other.calls;
+		self.elapsed += other.elapsed;
+	}
+}
+
+pub(crate) async fn capture<T>(work: impl Future<Output = T>) -> (T, Snapshot) {
+	CURRENT
+		.scope(RefCell::default(), async {
+			let value = work.await;
+			let snapshot = CURRENT.with(RefCell::take);
+			(value, Snapshot(snapshot))
+		})
+		.await
+}
+
+pub(crate) fn merge(snapshot: Snapshot) {
+	let Snapshot(child) = snapshot;
+	let _ = CURRENT.try_with(|slot| {
+		let mut step = slot.borrow_mut();
+		step.context.merge(child.context);
+		step.reads.merge(child.reads);
+		step.model.merge(child.model);
+		step.tool.merge(child.tool);
+		if step.outcome.is_none() {
+			step.outcome = child.outcome;
+		}
+	});
+}
+
 pub(super) async fn record(
 	phase: RunPhase,
 	step: i32,

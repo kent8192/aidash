@@ -204,7 +204,11 @@ async fn slow_publication_ack_does_not_hold_the_visibility_gate(
 	);
 	let runtime = aidash_server::activation::Runtime::new(f.clone(), settings, false);
 	let (stop, stopping) = tokio::sync::watch::channel(false);
-	let task = tokio::spawn(runtime.run(stopping));
+	let task = tokio::spawn(aidash_server::database::run_owner(
+		aidash_server::database::run_root(async move |outside| {
+			runtime.run(outside, stopping).await
+		}),
+	));
 	let reached = tokio::time::timeout(Duration::from_secs(5), held).await;
 	if reached.is_err() {
 		let obligations: Vec<Value> = sqlx::query_scalar(

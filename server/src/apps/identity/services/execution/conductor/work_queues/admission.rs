@@ -121,38 +121,38 @@ impl PendingStarts {
 
 	/// Never change the outcome of an already committed request. A busy
 	/// stream leaves this activation and remains visible to the regular scan.
-	pub(crate) fn after_commit(self: Box<Self>) -> futures_util::future::BoxFuture<'static, ()> {
-		Box::pin(async move {
-			let mut turns: VecDeque<_> = self
-				.creators
-				.iter()
-				.map(|(&root, &creator)| Turn::new(root, creator))
-				.collect();
-			while let Some(mut turn) = turns.pop_front() {
-				match turn.advance(&self.f, &self.scope, None).await {
-					Ok(true) => turns.push_back(turn),
-					Ok(false) => {}
-					Err(error) => {
-						tracing::warn!(card = %turn.root, %error, "Work Queue start deferred until the next evaluation")
-					}
+	pub(crate) async fn after_commit(self: Box<Self>, outside: &mut aidash_application::OutsideTx) {
+		let mut turns: VecDeque<_> = self
+			.creators
+			.iter()
+			.map(|(&root, &creator)| Turn::new(root, creator))
+			.collect();
+		while let Some(mut turn) = turns.pop_front() {
+			match turn.advance(outside, &self.f, &self.scope, None).await {
+				Ok(true) => turns.push_back(turn),
+				Ok(false) => {}
+				Err(error) => {
+					tracing::warn!(card = %turn.root, %error, "Work Queue start deferred until the next evaluation")
 				}
 			}
-		})
+		}
 	}
 }
 
 /// Used by settlement after it commits. No scaling, outbox processing or
 /// recursive settlement on this path.
 pub(super) async fn continue_pending(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	scope: &TenancyScope,
 	root_thread_id: Uuid,
 	creator_run_id: Uuid,
 ) -> Result<()> {
-	fill(f, scope, root_thread_id, creator_run_id, None).await
+	fill(outside, f, scope, root_thread_id, creator_run_id, None).await
 }
 
 pub(super) async fn fill(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	scope: &TenancyScope,
 	root: Uuid,
@@ -160,7 +160,7 @@ pub(super) async fn fill(
 	evaluation: Option<DateTime<Utc>>,
 ) -> Result<()> {
 	let mut turn = Turn::new(root, creator);
-	while turn.advance(f, scope, evaluation).await? {}
+	while turn.advance(outside, f, scope, evaluation).await? {}
 	Ok(())
 }
 
@@ -183,13 +183,15 @@ impl Turn {
 
 	async fn advance(
 		&mut self,
+		outside: &mut aidash_application::OutsideTx,
 		f: &Federation,
 		scope: &TenancyScope,
 		evaluation: Option<DateTime<Utc>>,
 	) -> Result<bool> {
 		// Retry only this start on a Journal sequence conflict. A committed
 		// prefix, including evaluation, can never enter the retry closure.
-		let next = batch::retry!(async { self.start_one(f, scope, evaluation).await }).await?;
+		let next =
+			batch::retry!(async { self.start_one(outside, f, scope, evaluation).await }).await?;
 		let Some((queue, remaining)) = next else {
 			return Ok(false);
 		};
@@ -203,6 +205,7 @@ impl Turn {
 
 	async fn start_one(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		f: &Federation,
 		scope: &TenancyScope,
 		evaluation: Option<DateTime<Utc>>,
@@ -212,80 +215,84 @@ impl Turn {
 			Err(Error::NotFound(_)) => return Ok(None),
 			Err(e) => return Err(e),
 		};
-		let Some(mut access) = super::pass_access(&f.store, &creator, evaluation.is_some()).await?
-		else {
-			return Ok(None);
-		};
-		let work = native::borrowed(async {
-			batch::begin(&mut **access.tx).await?;
-			if !super::teams::lock_open_root(&mut access, self.root).await? {
-				return Ok(None);
-			}
-			let Some(mut state) = super::super::saved(&mut access, self.root).await? else {
-				return Ok(None);
-			};
-			if state.runtime.stopped.is_some()
-				|| state.state.stopped.is_some()
-				|| state.state.orphaned_by.is_some()
-				|| state.state.finished()
-				|| state.runtime.conductor != Some(self.creator)
-			{
-				return Ok(None);
-			}
-			let mut queues: Vec<_> = state
-				.runtime
-				.queues
-				.iter()
-				.filter(|(_, q)| has_work(q))
-				.map(|(name, _)| name.clone())
-				.collect();
-			if queues.is_empty() {
-				return Ok(None);
-			}
-			let Some(subnode) = state.subnode else {
-				return Ok(None);
-			};
-			// A wake carries no authority. Lock the real creator before the Subnode,
-			// then reread the Run while both records are still protected.
-			let locked =
-				super::lock_for_queue(&mut **access.tx, &access.identity.tenant, subnode).await?;
-			if locked.creator_run_id != self.creator
-				|| locked.state != aidash_domain::subnodes::State::Active
-			{
-				return Ok(None);
-			}
-			let creator = super::RunInput::read_run(&mut **access.tx, self.creator).await?;
-			if crate::apps::execution::services::input_ledger::closing(&creator) {
-				return Ok(None);
-			}
-			if let Some(after) = &self.after {
-				let offset = queues.partition_point(|name| name <= after);
-				queues.rotate_left(offset);
-			}
-			for queue in queues {
-				let key = format!(
-					"wq-next:{}:{}:{}",
-					self.root, self.creator, state.state.sequence
-				);
-				let now = evaluation.map_or_else(Utc::now, |at| at.max(Utc::now()));
-				if !dispatch_queue_batch_at(&mut access, f, &mut state, &creator, &queue, &key, now)
-					.await?
-					.is_empty()
-				{
-					let remaining = state
+		let evaluating = evaluation.is_some();
+		let started =
+			super::with_pass_access(outside, &f.store, &creator, evaluating, async |access| {
+				let work = native::borrowed(async {
+					batch::begin(&mut **access.tx).await?;
+					if !super::teams::lock_open_root(access, self.root).await? {
+						return Ok(None);
+					}
+					let Some(mut state) = super::super::saved(access, self.root).await? else {
+						return Ok(None);
+					};
+					if state.runtime.stopped.is_some()
+						|| state.state.stopped.is_some()
+						|| state.state.orphaned_by.is_some()
+						|| state.state.finished()
+						|| state.runtime.conductor != Some(self.creator)
+					{
+						return Ok(None);
+					}
+					let mut queues: Vec<_> = state
 						.runtime
 						.queues
-						.values()
-						.filter(|q| !q.capacity_waiting && !q.state.window_full())
-						.map(runnable)
-						.sum();
-					return Ok(Some((queue, remaining)));
-				}
-			}
-			Ok(None)
-		});
-		let result = super::during_pass(evaluation.is_some(), work).await;
-		let result = batch::finish(&mut **access.tx, result).await;
-		access.finish(result).await
+						.iter()
+						.filter(|(_, q)| has_work(q))
+						.map(|(name, _)| name.clone())
+						.collect();
+					if queues.is_empty() {
+						return Ok(None);
+					}
+					let Some(subnode) = state.subnode else {
+						return Ok(None);
+					};
+					// A wake carries no authority. Lock the real creator before the Subnode,
+					// then reread the Run while both records are still protected.
+					let locked =
+						super::lock_for_queue(&mut **access.tx, &access.identity.tenant, subnode)
+							.await?;
+					if locked.creator_run_id != self.creator
+						|| locked.state != aidash_domain::subnodes::State::Active
+					{
+						return Ok(None);
+					}
+					let creator = super::RunInput::read_run(&mut **access.tx, self.creator).await?;
+					if crate::apps::execution::services::input_ledger::closing(&creator) {
+						return Ok(None);
+					}
+					if let Some(after) = &self.after {
+						let offset = queues.partition_point(|name| name <= after);
+						queues.rotate_left(offset);
+					}
+					for queue in queues {
+						let key = format!(
+							"wq-next:{}:{}:{}",
+							self.root, self.creator, state.state.sequence
+						);
+						let now = evaluation.map_or_else(Utc::now, |at| at.max(Utc::now()));
+						if !dispatch_queue_batch_at(
+							access, f, &mut state, &creator, &queue, &key, now,
+						)
+						.await?
+						.is_empty()
+						{
+							let remaining = state
+								.runtime
+								.queues
+								.values()
+								.filter(|q| !q.capacity_waiting && !q.state.window_full())
+								.map(runnable)
+								.sum();
+							return Ok(Some((queue, remaining)));
+						}
+					}
+					Ok(None)
+				});
+				let result = super::during_pass(evaluating, work).await;
+				batch::finish(&mut **access.tx, result).await
+			})
+			.await?;
+		Ok(started.flatten())
 	}
 }

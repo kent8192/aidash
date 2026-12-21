@@ -239,7 +239,7 @@ impl ToolOperations for Operations {
 			.as_ref()
 			.or(home.receiver.as_ref())
 			.ok_or(aidash_application::Error::Forbidden)?
-			.conduct(&home.federation, &self.0.run, op, input, key)
+			.conduct_from_tool(&home.federation, &self.0.run, op, input, key)
 			.await
 			.map_err(operation_error)
 	}

@@ -1562,7 +1562,11 @@ async fn startup_reconciliation_drains_all_batches(
 		.unwrap();
 	let runtime = aidash_server::activation::Runtime::new(f.clone(), settings, false);
 	let (stop, stopping) = tokio::sync::watch::channel(false);
-	let task = tokio::spawn(runtime.run(stopping));
+	let task = tokio::spawn(aidash_server::database::run_owner(
+		aidash_server::database::run_root(async move |outside| {
+			runtime.run(outside, stopping).await
+		}),
+	));
 	let outcome = tokio::time::timeout(Duration::from_secs(5), async {
 		while count(&f, "reason = 'reconcile'").await < 257 {
 			tokio::time::sleep(Duration::from_millis(20)).await;

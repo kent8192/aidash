@@ -242,23 +242,26 @@ struct SettlementPass {
 ///
 /// DB/Card locks are never held across Goal Judge provider I/O.
 pub(crate) async fn settle_ready_items(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	scope: &TenancyScope,
 	root_thread_id: Uuid,
 	nonblocking_lock: bool,
 ) -> Result<()> {
-	drive_settlement(f, scope, root_thread_id, nonblocking_lock, None).await
+	drive_settlement(outside, f, scope, root_thread_id, nonblocking_lock, None).await
 }
 
 pub(super) async fn drive_settlement(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	scope: &TenancyScope,
 	root_thread_id: Uuid,
 	nonblocking_lock: bool,
 	mut deferred: Option<Error>,
 ) -> Result<()> {
+	outside.assert_current_task("work queue settlement");
 	crate::database::provider_io::require_no_transaction("work queue settlement");
-	let creator_run_id = match active_subnode_creator(f, scope, root_thread_id).await {
+	let creator_run_id = match active_subnode_creator(outside, f, scope, root_thread_id).await {
 		Ok(Some(id)) => id,
 		Ok(None) => return deferred.map_or(Ok(()), Err),
 		Err(error) => {
@@ -272,6 +275,7 @@ pub(super) async fn drive_settlement(
 		let advanced = super::during_pass(
 			nonblocking_lock,
 			advance_under_lock(
+				outside,
 				f,
 				scope,
 				root_thread_id,
@@ -297,10 +301,10 @@ pub(super) async fn drive_settlement(
 			Ok(None) => {}
 			Ok(Some(candidate)) => {
 				pass.judged.insert(candidate.item_task_id);
-				let outcome = judge_item(f, scope, &candidate, nonblocking_lock).await;
+				let outcome = judge_item(outside, f, scope, &candidate, nonblocking_lock).await;
 				if let Err(error) = super::during_pass(
 					nonblocking_lock,
-					settle_candidate(f, scope, &candidate, outcome, nonblocking_lock),
+					settle_candidate(outside, f, scope, &candidate, outcome, nonblocking_lock),
 				)
 				.await
 				{
@@ -316,7 +320,7 @@ pub(super) async fn drive_settlement(
 			&& !wake_failed
 			&& let Err(error) = super::during_pass(
 				nonblocking_lock,
-				super::continue_pending(f, scope, root_thread_id, creator_run_id),
+				super::continue_pending(outside, f, scope, root_thread_id, creator_run_id),
 			)
 			.await
 		{
@@ -328,12 +332,13 @@ pub(super) async fn drive_settlement(
 }
 
 async fn judge_item(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	scope: &TenancyScope,
 	candidate: &JudgeCandidate,
 	nonblocking_lock: bool,
 ) -> Result<(Decision, Option<evidence::Snapshot>)> {
-	match evidence::collect(f, scope, candidate, nonblocking_lock).await {
+	match evidence::collect(outside, f, scope, candidate, nonblocking_lock).await {
 		Err(err) => unavailable(err).map(|d| (d, None)),
 		Ok(snapshot) => {
 			let decision = if let Some(receipt) = &candidate.receipt {
@@ -341,7 +346,16 @@ async fn judge_item(
 			} else if let Some(judgment) = snapshot.refusal() {
 				Ok(Decision::Verdict(judgment))
 			} else if let Some(goal) = &candidate.goal {
-				run_item_goal_judge(f, scope, candidate, goal, &snapshot, nonblocking_lock).await
+				run_item_goal_judge(
+					outside,
+					f,
+					scope,
+					candidate,
+					goal,
+					&snapshot,
+					nonblocking_lock,
+				)
+				.await
 			} else {
 				Ok(Decision::Verdict(Judgment {
 					verdict: Verdict::Met,
@@ -370,6 +384,7 @@ fn defer_error(deferred: &mut Option<Error>, error: Error) {
 /// The caller owns retries. A genuine provider failure becomes one durable
 /// failure on this item, leaving the rest of the pass available to siblings.
 async fn settle_candidate(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	scope: &TenancyScope,
 	candidate: &JudgeCandidate,
@@ -379,6 +394,7 @@ async fn settle_candidate(
 	match outcome {
 		Ok((decision, snapshot)) => {
 			apply_judgment(
+				outside,
 				f,
 				scope,
 				candidate,
@@ -388,36 +404,42 @@ async fn settle_candidate(
 			)
 			.await
 		}
-		Err(cause) => record_judge_failure(f, scope, candidate, cause, nonblocking_lock).await,
+		Err(cause) => {
+			record_judge_failure(outside, f, scope, candidate, cause, nonblocking_lock).await
+		}
 	}
 }
 
 async fn active_subnode_creator(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	scope: &TenancyScope,
 	root_thread_id: Uuid,
 ) -> Result<Option<Uuid>> {
-	let mut tx = f.store.pool.begin(scope).await?;
-	let subnode = super::super::journal::read(&mut *tx, root_thread_id)
-		.await?
-		.and_then(|s| s.subnode);
-	let creator = match subnode {
-		Some(subnode) => {
-			native::query_scalar(
-				&Query::select()
-					.column(Alias::new("creator_run_id"))
-					.from(Alias::new("subnodes"))
-					.and_where(Expr::col("id").eq(Expr::value(subnode.0)))
-					.and_where(Expr::col("state").eq("active"))
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_optional(&mut *tx)
-			.await?
-		}
-		None => None,
-	};
-	tx.commit().await?;
-	Ok(creator)
+	f.store
+		.pool
+		.scoped_with(outside, scope, async |tx| {
+			let subnode = super::super::journal::read(&mut **tx, root_thread_id)
+				.await?
+				.and_then(|s| s.subnode);
+			let creator = match subnode {
+				Some(subnode) => {
+					native::query_scalar(
+						&Query::select()
+							.column(Alias::new("creator_run_id"))
+							.from(Alias::new("subnodes"))
+							.and_where(Expr::col("id").eq(Expr::value(subnode.0)))
+							.and_where(Expr::col("state").eq("active"))
+							.to_string(PostgresQueryBuilder),
+					)
+					.scalar_optional(&mut **tx)
+					.await?
+				}
+				None => None,
+			};
+			Ok(creator)
+		})
+		.await
 }
 
 async fn lock_and_load_state(
@@ -432,6 +454,7 @@ async fn lock_and_load_state(
 }
 
 async fn advance_under_lock(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	scope: &TenancyScope,
 	root_thread_id: Uuid,
@@ -447,101 +470,112 @@ async fn advance_under_lock(
 			Err(Error::NotFound(_)) => return Ok(None),
 			Err(err) => return Err(err),
 		};
-		let Some(mut access) = super::pass_access(&f.store, &creator_run, nonblocking_lock).await?
-		else {
-			return Ok(None);
-		};
-
-		let mut chosen: Option<JudgeCandidate> = None;
-		let result: Result<()> = crate::database::native::borrowed(async {
-			batch::begin(&mut **access.tx).await?;
-			let Some(mut state) =
-				lock_and_load_state(&mut access, root_thread_id, nonblocking_lock).await?
-			else {
-				return Ok(());
-			};
-			if state.runtime.stopped.is_some()
-				|| state.state.stopped.is_some()
-				|| state.state.finished()
-			{
-				return Ok(());
-			}
-
-			let mut changed = false;
-			// A wait cycle is one decision. Never commit a partial cycle cancellation.
-			if let Some((path, items)) = super::deadlock::detect_runtime_cycles(&state)
-				.into_iter()
-				.find(|(_, items)| !items.is_empty() && items.is_disjoint(&pass.visited))
-			{
-				pass.selected.clone_from(&items);
-				let reason = format!("Runtime deadlock detected across Work Queue items: {path}");
-				for (queue_name, item_id) in items {
-					let active = state
-						.runtime
-						.queues
-						.get(&queue_name)
-						.and_then(|q| q.executions.get(&item_id))
-						.is_some_and(|e| !e.phase.is_terminal());
-					if !active {
-						continue;
+		let chosen = super::with_pass_access(
+			outside,
+			&f.store,
+			&creator_run,
+			nonblocking_lock,
+			async |access| {
+				let mut chosen: Option<JudgeCandidate> = None;
+				let result: Result<()> = crate::database::native::borrowed(async {
+					batch::begin(&mut **access.tx).await?;
+					let Some(mut state) =
+						lock_and_load_state(access, root_thread_id, nonblocking_lock).await?
+					else {
+						return Ok(());
+					};
+					if state.runtime.stopped.is_some()
+						|| state.state.stopped.is_some()
+						|| state.state.finished()
+					{
+						return Ok(());
 					}
-					fail_item_in_tx(
-						&f.store,
+
+					let mut changed = false;
+					// A wait cycle is one decision. Never commit a partial cycle cancellation.
+					if let Some((path, items)) = super::deadlock::detect_runtime_cycles(&state)
+						.into_iter()
+						.find(|(_, items)| !items.is_empty() && items.is_disjoint(&pass.visited))
+					{
+						pass.selected.clone_from(&items);
+						let reason =
+							format!("Runtime deadlock detected across Work Queue items: {path}");
+						for (queue_name, item_id) in items {
+							let active = state
+								.runtime
+								.queues
+								.get(&queue_name)
+								.and_then(|q| q.executions.get(&item_id))
+								.is_some_and(|e| !e.phase.is_terminal());
+							if !active {
+								continue;
+							}
+							fail_item_in_tx(
+								&f.store,
+								access.tx.native_mut(),
+								&mut state,
+								root_thread_id,
+								&queue_name,
+								&item_id,
+								&reason,
+								false,
+							)
+							.await?;
+							pass.wake = true;
+						}
+					} else if let Some(target) = select_transition_targets(&state)
+						.into_iter()
+						.find(|k| !pass.visited.contains(k))
+					{
+						pass.selected.insert(target.clone());
+						changed =
+							process_item_transition(access, f, &mut state, &creator_run, &target)
+								.await?;
+						pass.wake = process_cross_queue_handoff(
+							access,
+							f,
+							&mut state,
+							&creator_run,
+							target,
+						)
+						.await?;
+					}
+					if !pass.selected.is_empty() {
+						if changed || pass.wake {
+							persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state)
+								.await?;
+						}
+						return Ok(());
+					}
+					// Reserve a generation under the card lock. A crashed caller cannot keep the
+					// item forever, and a late reply cannot settle a subsequent generation.
+					chosen = next_judge_candidate(
 						access.tx.native_mut(),
 						&mut state,
+						creator_run.id,
 						root_thread_id,
-						&queue_name,
-						&item_id,
-						&reason,
-						false,
+						&pass.judged,
 					)
 					.await?;
-					pass.wake = true;
-				}
-			} else if let Some(target) = select_transition_targets(&state)
-				.into_iter()
-				.find(|k| !pass.visited.contains(k))
-			{
-				pass.selected.insert(target.clone());
-				changed =
-					process_item_transition(&mut access, f, &mut state, &creator_run, &target)
-						.await?;
-				pass.wake =
-					process_cross_queue_handoff(&mut access, f, &mut state, &creator_run, target)
-						.await?;
-			}
-			if !pass.selected.is_empty() {
-				if changed || pass.wake {
-					persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
-				}
-				return Ok(());
-			}
-			// Reserve a generation under the card lock. A crashed caller cannot keep the
-			// item forever, and a late reply cannot settle a subsequent generation.
-			chosen = next_judge_candidate(
-				access.tx.native_mut(),
-				&mut state,
-				creator_run.id,
-				root_thread_id,
-				&pass.judged,
-			)
-			.await?;
-			if let Some(candidate) = &mut chosen
-				&& candidate.receipt.is_none()
-			{
-				candidate
-					.reserve(access.tx.native_mut(), &mut state)
-					.await?;
+					if let Some(candidate) = &mut chosen
+						&& candidate.receipt.is_none()
+					{
+						candidate
+							.reserve(access.tx.native_mut(), &mut state)
+							.await?;
 
-				persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
-			}
-			Ok(())
-		})
-		.await;
+						persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
+					}
+					Ok(())
+				})
+				.await;
 
-		let result = batch::finish(&mut **access.tx, result).await;
-		access.finish(result).await?;
-		Ok(chosen)
+				batch::finish(&mut **access.tx, result).await?;
+				Ok(chosen)
+			},
+		)
+		.await?;
+		Ok(chosen.flatten())
 	})
 	.await
 }
@@ -1036,6 +1070,7 @@ where
 }
 
 async fn run_item_goal_judge(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	scope: &TenancyScope,
 	candidate: &JudgeCandidate,
@@ -1043,16 +1078,25 @@ async fn run_item_goal_judge(
 	snapshot: &evidence::Snapshot,
 	nonblocking_lock: bool,
 ) -> Result<Decision> {
-	run_judge_attempts(|index| async move {
+	for index in 0_u8..2 {
 		let mut prepared = match super::during_pass(
 			nonblocking_lock,
-			prepare_judge_call(f, scope, candidate, goal, index, snapshot, nonblocking_lock),
+			prepare_judge_call(
+				outside,
+				f,
+				scope,
+				candidate,
+				goal,
+				index,
+				snapshot,
+				nonblocking_lock,
+			),
 		)
 		.await
 		{
 			Ok(Some(prepared)) => prepared,
-			Ok(None) => return Ok(Some(Decision::Changed)),
-			Err(err) => return unavailable(err).map(Some),
+			Ok(None) => return Ok(Decision::Changed),
+			Err(err) => return unavailable(err),
 		};
 		let provider = crate::bootstrap::admitted_model_provider(
 			&f.store,
@@ -1070,19 +1114,25 @@ async fn run_item_goal_judge(
 			None,
 		)
 		.await;
-		let response = tokio::time::timeout(
-			prepared.timeout,
-			observation.infer(
-				&f.store,
-				&prepared.scope,
-				&mut prepared.receipt,
-				provider.as_ref(),
-				prepared.request,
-			),
-		)
-		.await
-		.map_err(|_| aidash_application::Error::SemanticUnavailable)
-		.and_then(|r| r.and_then(aidash_application::model_calls::require_parsed_arguments));
+		let timeout = prepared.timeout;
+		let store = &f.store;
+		let prepared_scope = &prepared.scope;
+		let response = crate::database::dispatch_provider(outside, async || {
+			tokio::time::timeout(
+				timeout,
+				observation.infer(
+					store,
+					prepared_scope,
+					&mut prepared.receipt,
+					provider.as_ref(),
+					prepared.request,
+				),
+			)
+			.await
+			.map_err(|_| aidash_application::Error::SemanticUnavailable)
+			.and_then(|r| r.and_then(aidash_application::model_calls::require_parsed_arguments))
+		})
+		.await;
 
 		let observed = match &response {
 			Ok(r) => Some(r),
@@ -1094,7 +1144,7 @@ async fn run_item_goal_judge(
 
 		f.store
 			.control_pool
-			.atomic(&prepared.scope, async |tx| {
+			.atomic_with(outside, &prepared.scope, async |tx| {
 				if model_calls::finish_auxiliary(tx, &prepared.receipt, &response).await? {
 					budgets::record_spend(
 						tx,
@@ -1128,12 +1178,16 @@ async fn run_item_goal_judge(
 		if let (Some(attribution), Some(usage)) = (prepared.attribution, observed) {
 			attribution.settle(usage).await?;
 		}
-		classify_judge_response(response)
-	})
-	.await
+		if let Some(decision) = classify_judge_response(response)? {
+			return Ok(decision);
+		}
+	}
+	Err(Error::Invalid(INVALID_JUDGMENT.into()))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn prepare_judge_call(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	scope: &TenancyScope,
 	candidate: &JudgeCandidate,
@@ -1142,165 +1196,175 @@ async fn prepare_judge_call(
 	snapshot: &evidence::Snapshot,
 	nonblocking_lock: bool,
 ) -> Result<Option<PreparedJudgeCall>> {
-	let manifests = evidence::prefetch(f, scope, candidate).await?;
+	let manifests = evidence::prefetch(outside, f, scope, candidate).await?;
 	let judge_run = f.store.run(scope, candidate.creator_run_id).await?;
-	let mut access = super::pass_access(&f.store, &judge_run, nonblocking_lock)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	super::with_pass_access(
+		outside,
+		&f.store,
+		&judge_run,
+		nonblocking_lock,
+		async |access| {
+			crate::database::native::borrowed(async {
+				let tenant = access.identity.tenant.clone();
+				let selected_model = goal_judge::read(&mut **access.tx, &tenant).await?;
+				let fallback_agent = judge_run
+					.context
+					.binding_snapshot
+					.as_ref()
+					.map(|snap| AgentConfig::from_snapshot(snap))
+					.transpose()?
+					.and_then(|cfg| cfg.required_model().ok().cloned());
+				let model = selected_model.or(fallback_agent).ok_or(Error::Forbidden)?;
+				if let Some(snapshot) = judge_run.context.binding_snapshot.as_ref() {
+					let agent = AgentConfig::from_snapshot(snapshot)?;
+					aidash_application::authorization::inference::authorize(
+						&mut crate::bootstrap::inference_approval_scope(access, &judge_run, false),
+						&judge_run.metadata(),
+						&agent,
+					)
+					.await?;
+				}
+				let entry =
+					crate::authorization::catalog::entry(access, &model, "model.infer").await?;
+				let config = ModelConfig::from_stored(entry.config)?;
+				aidash_domain::goal::validate_goal_window(goal, config.context_window)
+					.map_err(|_| Error::ContextOverflow)?;
+				let mut request = ModelRequest {
+					instructions: ITEM_JUDGE_PROMPT.into(),
+					context: ModelContext::native_data(&snapshot.data),
+					input_format: InputFormat::for_model(&config),
+					routing_run: Some(judge_run.id),
+					tools: vec![],
+					provider_tools: vec![],
+					max_output_tokens: config.reply_room(config.context_window).max(256),
+					response_format: None,
+					content_parts: vec![],
+					media_anchors: Default::default(),
+					cache_scope: cache::model_call_scope(
+						&f.store,
+						judge_run.context.cache_pin,
+						&tenant,
+					)?,
+					cache_breakpoints: false,
+					disable_provider_transforms: true,
+					tool_choice_none: false,
+					in_history_exposure: false,
+					estimate: Default::default(),
+				};
+				request
+					.fit_output(
+						config.context_window,
+						config.provider_max_output_tokens as usize,
+					)
+					.map_err(|_| Error::ContextOverflow)?;
+				let Some(current) = super::super::saved(access, candidate.root).await? else {
+					return Ok(None);
+				};
+				let task = goals::task(&mut **access.tx, candidate.item_task_id, false).await?;
+				if !matches_snapshot(&current, candidate)
+					|| task.status.is_terminal()
+					|| task.goal != candidate.goal
+				{
+					return Ok(None);
+				}
+				let current_snapshot =
+					evidence::assemble(f, scope, access, candidate, &manifests).await?;
+				if current_snapshot.fingerprint != snapshot.fingerprint {
+					return Ok(None);
+				}
+				budgets::admit(
+					budgets::gate(&mut **access.tx, judge_run.id, Utc::now())
+						.await?
+						.0,
+				)?;
 
-	let result: Result<Option<PreparedJudgeCall>> = crate::database::native::borrowed(async {
-		let tenant = access.identity.tenant.clone();
-		let selected_model = goal_judge::read(&mut **access.tx, &tenant).await?;
-		let fallback_agent = judge_run
-			.context
-			.binding_snapshot
-			.as_ref()
-			.map(|snap| AgentConfig::from_snapshot(snap))
-			.transpose()?
-			.and_then(|cfg| cfg.required_model().ok().cloned());
-		let model = selected_model.or(fallback_agent).ok_or(Error::Forbidden)?;
-		if let Some(snapshot) = judge_run.context.binding_snapshot.as_ref() {
-			let agent = AgentConfig::from_snapshot(snapshot)?;
-			aidash_application::authorization::inference::authorize(
-				&mut crate::bootstrap::inference_approval_scope(&mut access, &judge_run, false),
-				&judge_run.metadata(),
-				&agent,
-			)
-			.await?;
-		}
-		let entry =
-			crate::authorization::catalog::entry(&mut access, &model, "model.infer").await?;
-		let config = ModelConfig::from_stored(entry.config)?;
-		aidash_domain::goal::validate_goal_window(goal, config.context_window)
-			.map_err(|_| Error::ContextOverflow)?;
-		let mut request = ModelRequest {
-			instructions: ITEM_JUDGE_PROMPT.into(),
-			context: ModelContext::native_data(&snapshot.data),
-			input_format: InputFormat::for_model(&config),
-			routing_run: Some(judge_run.id),
-			tools: vec![],
-			provider_tools: vec![],
-			max_output_tokens: config.reply_room(config.context_window).max(256),
-			response_format: None,
-			content_parts: vec![],
-			media_anchors: Default::default(),
-			cache_scope: cache::model_call_scope(&f.store, judge_run.context.cache_pin, &tenant)?,
-			cache_breakpoints: false,
-			disable_provider_transforms: true,
-			tool_choice_none: false,
-			in_history_exposure: false,
-			estimate: Default::default(),
-		};
-		request
-			.fit_output(
-				config.context_window,
-				config.provider_max_output_tokens as usize,
-			)
-			.map_err(|_| Error::ContextOverflow)?;
-		let Some(current) = super::super::saved(&mut access, candidate.root).await? else {
-			return Ok(None);
-		};
-		let task = goals::task(&mut **access.tx, candidate.item_task_id, false).await?;
-		if !matches_snapshot(&current, candidate)
-			|| task.status.is_terminal()
-			|| task.goal != candidate.goal
-		{
-			return Ok(None);
-		}
-		let current_snapshot =
-			evidence::assemble(f, scope, &mut access, candidate, &manifests).await?;
-		if current_snapshot.fingerprint != snapshot.fingerprint {
-			return Ok(None);
-		}
-		budgets::admit(
-			budgets::gate(&mut **access.tx, judge_run.id, Utc::now())
-				.await?
-				.0,
-		)?;
-
-		let stint: Option<Uuid> = native::query_scalar(
-			&Query::select()
-				.column(Alias::new("id"))
-				.from(Alias::new("stints"))
-				.and_where(Expr::col("run_id").eq(Expr::value(judge_run.id)))
-				.order_by(Alias::new("started_at"), reinhardt::query::Order::Desc)
-				.limit(1)
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut **access.tx)
-		.await?;
-		let owner = model_calls::Attribution {
-			tenant: tenant.clone(),
-			node: judge_run.node.to_string(),
-			run: Some(judge_run.id),
-			stint,
-		};
-		let (replay_id, mut attempt_id, mut prior_attempts) =
-			judge_attempt_identity(candidate, attempt_index);
-		// An earlier evaluation of this round may have persisted its attempts
-		// and then failed. Reopen that call under a new physical attempt
-		// instead of inserting the same deterministic ID again.
-		let known: Vec<Uuid> = (0_u8..2)
-			.map(|index| judge_attempt_identity(candidate, index).1)
-			.collect();
-		let persisted: Vec<Uuid> = native::query_scalar(
-			&Query::select()
-				.column(Alias::new("attempt_id"))
-				.from(Alias::new("inference_usage"))
-				.and_where(Expr::col("tenant").eq(Expr::value(tenant.clone())))
-				.and_where(Expr::col("attempt_id").is_in(known.iter().copied().map(Expr::value)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_all(&mut **access.tx)
-		.await?;
-		// Both attempts of this round already ran. Do not pay for two more
-		// on every evaluation.
-		if attempt_index == 0 && known.iter().all(|id| persisted.contains(id)) {
-			return Err(Error::Invalid(INVALID_JUDGMENT.into()));
-		}
-		if persisted.contains(&attempt_id) {
-			attempt_id = Uuid::new_v4();
-		}
-		for id in persisted {
-			if !prior_attempts.contains(&id) {
-				prior_attempts.push(id);
-			}
-		}
-		let timeout = std::time::Duration::from_secs(120);
-		let attribution =
-			crate::generation::budget::capture(&mut access, &f.store, judge_run.id, attempt_id)
+				let stint: Option<Uuid> = native::query_scalar(
+					&Query::select()
+						.column(Alias::new("id"))
+						.from(Alias::new("stints"))
+						.and_where(Expr::col("run_id").eq(Expr::value(judge_run.id)))
+						.order_by(Alias::new("started_at"), reinhardt::query::Order::Desc)
+						.limit(1)
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_optional(&mut **access.tx)
 				.await?;
-		let receipt = model_calls::start_auxiliary(
-			&mut **access.tx,
-			&owner,
-			model_calls::Auxiliary {
-				deployment: &f.store.deployment,
-				model: &model,
-				config: &config,
-				request: &request,
-				purpose: Purpose::GoalJudge,
-				replay_key: Some(&replay_id),
-				timeout,
-			},
-			attempt_id,
-			&prior_attempts,
-		)
-		.await?;
+				let owner = model_calls::Attribution {
+					tenant: tenant.clone(),
+					node: judge_run.node.to_string(),
+					run: Some(judge_run.id),
+					stint,
+				};
+				let (replay_id, mut attempt_id, mut prior_attempts) =
+					judge_attempt_identity(candidate, attempt_index);
+				// An earlier evaluation of this round may have persisted its attempts
+				// and then failed. Reopen that call under a new physical attempt
+				// instead of inserting the same deterministic ID again.
+				let known: Vec<Uuid> = (0_u8..2)
+					.map(|index| judge_attempt_identity(candidate, index).1)
+					.collect();
+				let persisted: Vec<Uuid> = native::query_scalar(
+					&Query::select()
+						.column(Alias::new("attempt_id"))
+						.from(Alias::new("inference_usage"))
+						.and_where(Expr::col("tenant").eq(Expr::value(tenant.clone())))
+						.and_where(
+							Expr::col("attempt_id").is_in(known.iter().copied().map(Expr::value)),
+						)
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_all(&mut **access.tx)
+				.await?;
+				// Both attempts of this round already ran. Do not pay for two more
+				// on every evaluation.
+				if attempt_index == 0 && known.iter().all(|id| persisted.contains(id)) {
+					return Err(Error::Invalid(INVALID_JUDGMENT.into()));
+				}
+				if persisted.contains(&attempt_id) {
+					attempt_id = Uuid::new_v4();
+				}
+				for id in persisted {
+					if !prior_attempts.contains(&id) {
+						prior_attempts.push(id);
+					}
+				}
+				let timeout = std::time::Duration::from_secs(120);
+				let attribution =
+					crate::generation::budget::capture(access, &f.store, judge_run.id, attempt_id)
+						.await?;
+				let receipt = model_calls::start_auxiliary(
+					&mut **access.tx,
+					&owner,
+					model_calls::Auxiliary {
+						deployment: &f.store.deployment,
+						model: &model,
+						config: &config,
+						request: &request,
+						purpose: Purpose::GoalJudge,
+						replay_key: Some(&replay_id),
+						timeout,
+					},
+					attempt_id,
+					&prior_attempts,
+				)
+				.await?;
 
-		Ok(Some(PreparedJudgeCall {
-			tenant,
-			scope: access.identity.tenancy()?,
-			run_id: judge_run.id,
-			config,
-			request,
-			timeout,
-			receipt,
-			attribution,
-		}))
-	})
-	.await;
-
-	access.finish(result).await
+				Ok(Some(PreparedJudgeCall {
+					tenant,
+					scope: access.identity.tenancy()?,
+					run_id: judge_run.id,
+					config,
+					request,
+					timeout,
+					receipt,
+					attribution,
+				}))
+			})
+			.await
+		},
+	)
+	.await?
+	.ok_or(Error::Forbidden)
 }
 
 fn judge_attempt_identity(
@@ -1400,6 +1464,7 @@ fn reopen_on_not_yet(
 }
 
 async fn record_judge_failure(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	scope: &TenancyScope,
 	candidate: &JudgeCandidate,
@@ -1419,98 +1484,106 @@ async fn record_judge_failure(
 			Err(Error::NotFound(_)) => return Ok(()),
 			Err(err) => return Err(err),
 		};
-		let Some(mut access) = super::pass_access(&f.store, &creator_run, nonblocking_lock).await?
-		else {
-			return Ok(());
-		};
-
-		let result: Result<()> = crate::database::native::borrowed(async {
-			batch::begin(&mut **access.tx).await?;
-			let Some(mut state) =
-				lock_and_load_state(&mut access, root_thread_id, nonblocking_lock).await?
-			else {
-				return Ok(());
-			};
-			if state.runtime.stopped.is_some() || !matches_snapshot(&state, candidate) {
-				return Ok(());
-			}
-			let item_task = goals::task(&mut **access.tx, candidate.item_task_id, false).await?;
-			if item_task.status.is_terminal() {
-				return Ok(());
-			}
-			candidate
-				.lease(access.tx.native_mut(), &mut state, JudgeAction::Release)
-				.await?;
-			if let Some(queue_rt) = state.runtime.queues.get_mut(&candidate.queue_name) {
-				queue_rt.update_progress(&candidate.item_id, |prog| {
-					super::push_progress_event(
-						prog,
-						"judge_failed",
-						None,
-						None,
-						None,
-						None,
-						None,
-						Some(error.to_owned()),
-					);
-				});
-			}
-			if state.stream.is_some() {
-				let (attempt, failures) = state
-					.state
-					.current_attempt(&candidate.queue_name, &candidate.item_id)
-					.map(|a| (a.attempt, a.judge_failures + 1))
-					.unwrap_or((candidate.attempt, 1));
-				let (event, notices) = state
-					.append_in(
-						&f.store,
-						&mut **access.tx,
-						super::JournalChange::JudgeFailed {
-							queue: candidate.queue_name.clone(),
-							item: candidate.item_id.clone(),
-							attempt,
-							error: error.to_owned(),
-						},
-						format!(
-							"judge-fail:{}:{attempt}:f{failures}:g{}",
-							candidate.item_task_id, candidate.exec.judge_generation
-						),
-						None,
-						Utc::now(),
-					)
-					.await?;
-				if let super::JournalChange::Refused(reason) = event.change {
-					return Err(Error::Conflict(format!("JudgeFailed refused: {reason:?}")));
-				}
-				emit_queue_gauges(&sync_queue(&mut state, &candidate.queue_name)?.state);
-				if let Some(conductor) = state.runtime.conductor {
-					for (idx, notice) in notices.into_iter().enumerate() {
-						super::notify_run_caused(
-							&f.store,
-							access.tx.native_mut(),
-							conductor,
-							&notice.messages.join("\n\n"),
-							format!(
-								"wq-judge-hold:{}:a{attempt}:f{failures}:{idx}",
-								candidate.item_task_id
-							),
-							state.cause(),
-						)
-						.await?;
+		let _ = super::with_pass_access(
+			outside,
+			&f.store,
+			&creator_run,
+			nonblocking_lock,
+			async |access| {
+				let result: Result<()> = crate::database::native::borrowed(async {
+					batch::begin(&mut **access.tx).await?;
+					let Some(mut state) =
+						lock_and_load_state(access, root_thread_id, nonblocking_lock).await?
+					else {
+						return Ok(());
+					};
+					if state.runtime.stopped.is_some() || !matches_snapshot(&state, candidate) {
+						return Ok(());
 					}
-				}
-			}
-			persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await
-		})
-		.await;
+					let item_task =
+						goals::task(&mut **access.tx, candidate.item_task_id, false).await?;
+					if item_task.status.is_terminal() {
+						return Ok(());
+					}
+					candidate
+						.lease(access.tx.native_mut(), &mut state, JudgeAction::Release)
+						.await?;
+					if let Some(queue_rt) = state.runtime.queues.get_mut(&candidate.queue_name) {
+						queue_rt.update_progress(&candidate.item_id, |prog| {
+							super::push_progress_event(
+								prog,
+								"judge_failed",
+								None,
+								None,
+								None,
+								None,
+								None,
+								Some(error.to_owned()),
+							);
+						});
+					}
+					if state.stream.is_some() {
+						let (attempt, failures) = state
+							.state
+							.current_attempt(&candidate.queue_name, &candidate.item_id)
+							.map(|a| (a.attempt, a.judge_failures + 1))
+							.unwrap_or((candidate.attempt, 1));
+						let (event, notices) = state
+							.append_in(
+								&f.store,
+								&mut **access.tx,
+								super::JournalChange::JudgeFailed {
+									queue: candidate.queue_name.clone(),
+									item: candidate.item_id.clone(),
+									attempt,
+									error: error.to_owned(),
+								},
+								format!(
+									"judge-fail:{}:{attempt}:f{failures}:g{}",
+									candidate.item_task_id, candidate.exec.judge_generation
+								),
+								None,
+								Utc::now(),
+							)
+							.await?;
+						if let super::JournalChange::Refused(reason) = event.change {
+							return Err(Error::Conflict(format!(
+								"JudgeFailed refused: {reason:?}"
+							)));
+						}
+						emit_queue_gauges(&sync_queue(&mut state, &candidate.queue_name)?.state);
+						if let Some(conductor) = state.runtime.conductor {
+							for (idx, notice) in notices.into_iter().enumerate() {
+								super::notify_run_caused(
+									&f.store,
+									access.tx.native_mut(),
+									conductor,
+									&notice.messages.join("\n\n"),
+									format!(
+										"wq-judge-hold:{}:a{attempt}:f{failures}:{idx}",
+										candidate.item_task_id
+									),
+									state.cause(),
+								)
+								.await?;
+							}
+						}
+					}
+					persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await
+				})
+				.await;
 
-		let result = batch::finish(&mut **access.tx, result).await;
-		access.finish(result).await
+				batch::finish(&mut **access.tx, result).await
+			},
+		)
+		.await?;
+		Ok(())
 	})
 	.await
 }
 
 async fn apply_judgment(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	scope: &TenancyScope,
 	candidate: &JudgeCandidate,
@@ -1525,7 +1598,7 @@ async fn apply_judgment(
 		// before opening Access on every attempt, then recheck its authority
 		// and generation under the Card lock below.
 		let manifests = if matches!(decision, Decision::Verdict(_)) && snapshot.is_some() {
-			Some(evidence::prefetch(f, scope, candidate).await)
+			Some(evidence::prefetch(outside, f, scope, candidate).await)
 		} else {
 			None
 		};
@@ -1534,465 +1607,499 @@ async fn apply_judgment(
 			Err(Error::NotFound(_)) => return Ok(()),
 			Err(err) => return Err(err),
 		};
-		let Some(mut access) = super::pass_access(&f.store, &creator_run, nonblocking_lock).await?
-		else {
-			return Ok(());
-		};
-
-		let result: Result<()> = crate::database::native::borrowed(async {
-			batch::begin(&mut **access.tx).await?;
-			let Some(mut state) =
-				lock_and_load_state(&mut access, root_thread_id, nonblocking_lock).await?
-			else {
-				return Ok(());
-			};
-			if state.runtime.stopped.is_some() {
-				return Ok(());
-			}
-
-			if !matches_snapshot(&state, candidate) {
-				return Ok(());
-			}
-			let item_task = goals::task(&mut **access.tx, candidate.item_task_id, false).await?;
-			if item_task.status.is_terminal() {
-				return Ok(());
-			}
-			let checked;
-			let decision = if item_task.goal != candidate.goal {
-				&Decision::Changed
-			} else if let (Decision::Verdict(_), Some(before)) = (decision, snapshot) {
-				let current = match manifests {
-					Some(Ok(ref manifests)) => {
-						evidence::assemble(f, scope, &mut access, candidate, manifests).await
-					}
-					Some(Err(err)) => Err(err),
-					None => return Ok(()),
-				};
-				match current {
-					Ok(now) if now.fingerprint == before.fingerprint => decision,
-					Ok(_) => &Decision::Changed,
-					Err(err) => {
-						checked = unavailable(err)?;
-						&checked
-					}
-				}
-			} else {
-				decision
-			};
-			if state.stream.is_none() {
-				return Err(Error::Internal("Missing Subnode stream".into()));
-			}
-			let was_held = candidate.exec.phase == ItemPhase::JudgmentHold;
-			// Recheck after provider I/O. Slot pressure can change without
-			// invalidating evidence. Leave the lease and its paid receipt
-			// intact in that case so the next activation can replay it.
-			if was_held && matches!(decision, Decision::Verdict(_)) {
-				let queue = state
-					.runtime
-					.queues
-					.get(&candidate.queue_name)
-					.ok_or(Error::Forbidden)?;
-				if super::admission::already_started(&mut access).await?
-					|| !super::admission::can_start(&mut access, queue, creator_run.id, Utc::now())
-						.await?
-				{
-					return Ok(());
-				}
-				super::admission::reserve_start(&mut access).await?;
-			}
-			let action = if matches!(decision, Decision::Verdict(j) if j.verdict == Verdict::NotYet)
-			{
-				JudgeAction::NotYet
-			} else {
-				JudgeAction::Release
-			};
-			candidate
-				.lease(access.tx.native_mut(), &mut state, action)
-				.await?;
-			let park = matches!(decision, Decision::Hold(_));
-			if !matches!(decision, Decision::Changed) && park != was_held {
-				state
-					.change_in(
-						&f.store,
-						&mut **access.tx,
-						super::JournalChange::JudgmentHold {
-							queue: candidate.queue_name.clone(),
-							item: candidate.item_id.clone(),
-							task: candidate.item_task_id,
-							held: park,
-						},
-						format!(
-							"wq-judgment-hold:{}:{}:{park}",
-							candidate.item_task_id, candidate.exec.judge_generation
-						),
-					)
-					.await?;
-				sync_queue(&mut state, &candidate.queue_name)?;
-			}
-			let held = {
-				let queue = state
-					.runtime
-					.queues
-					.get_mut(&candidate.queue_name)
-					.ok_or(Error::Forbidden)?;
-				if let Some(before) = snapshot {
-					let mut history = before.history.clone();
-					history["outcome"] = match decision {
-						Decision::Hold(_) => json!("held"),
-						Decision::Changed => json!("discarded"),
-						Decision::Verdict(j) => json!(j.verdict),
+		let _ = super::with_pass_access(
+			outside,
+			&f.store,
+			&creator_run,
+			nonblocking_lock,
+			async |access| {
+				let result: Result<()> = crate::database::native::borrowed(async {
+					batch::begin(&mut **access.tx).await?;
+					let Some(mut state) =
+						lock_and_load_state(access, root_thread_id, nonblocking_lock).await?
+					else {
+						return Ok(());
 					};
-					queue.update_progress(&candidate.item_id, |prog| {
-						prog.evidence_history.push(history);
-					});
-				}
-				queue
-					.executions
-					.get(&candidate.item_id)
-					.is_some_and(|exec| exec.phase == ItemPhase::JudgmentHold)
-			};
-			let judgment = match decision {
-				Decision::Changed => {
-					if let Some(queue) = state.runtime.queues.get_mut(&candidate.queue_name) {
-						queue.update_progress(&candidate.item_id, |prog| {
-							super::push_progress_event(
-								prog,
-								"judgment_discarded",
-								None,
-								None,
-								None,
-								None,
-								None,
-								None,
-							);
-						});
+					if state.runtime.stopped.is_some() {
+						return Ok(());
 					}
-					return persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await;
-				}
-				Decision::Hold(reason) => {
-					if !was_held {
+
+					if !matches_snapshot(&state, candidate) {
+						return Ok(());
+					}
+					let item_task =
+						goals::task(&mut **access.tx, candidate.item_task_id, false).await?;
+					if item_task.status.is_terminal() {
+						return Ok(());
+					}
+					let checked;
+					let decision = if item_task.goal != candidate.goal {
+						&Decision::Changed
+					} else if let (Decision::Verdict(_), Some(before)) = (decision, snapshot) {
+						let current = match manifests {
+							Some(Ok(ref manifests)) => {
+								evidence::assemble(f, scope, access, candidate, manifests).await
+							}
+							Some(Err(err)) => Err(err),
+							None => return Ok(()),
+						};
+						match current {
+							Ok(now) if now.fingerprint == before.fingerprint => decision,
+							Ok(_) => &Decision::Changed,
+							Err(err) => {
+								checked = unavailable(err)?;
+								&checked
+							}
+						}
+					} else {
+						decision
+					};
+					if state.stream.is_none() {
+						return Err(Error::Internal("Missing Subnode stream".into()));
+					}
+					let was_held = candidate.exec.phase == ItemPhase::JudgmentHold;
+					// Recheck after provider I/O. Slot pressure can change without
+					// invalidating evidence. Leave the lease and its paid receipt
+					// intact in that case so the next activation can replay it.
+					if was_held && matches!(decision, Decision::Verdict(_)) {
+						let queue = state
+							.runtime
+							.queues
+							.get(&candidate.queue_name)
+							.ok_or(Error::Forbidden)?;
+						if super::admission::already_started(access).await?
+							|| !super::admission::can_start(
+								access,
+								queue,
+								creator_run.id,
+								Utc::now(),
+							)
+							.await?
+						{
+							return Ok(());
+						}
+						super::admission::reserve_start(access).await?;
+					}
+					let action = if matches!(decision, Decision::Verdict(j) if j.verdict == Verdict::NotYet)
+					{
+						JudgeAction::NotYet
+					} else {
+						JudgeAction::Release
+					};
+					candidate
+						.lease(access.tx.native_mut(), &mut state, action)
+						.await?;
+					let park = matches!(decision, Decision::Hold(_));
+					if !matches!(decision, Decision::Changed) && park != was_held {
+						state
+							.change_in(
+								&f.store,
+								&mut **access.tx,
+								super::JournalChange::JudgmentHold {
+									queue: candidate.queue_name.clone(),
+									item: candidate.item_id.clone(),
+									task: candidate.item_task_id,
+									held: park,
+								},
+								format!(
+									"wq-judgment-hold:{}:{}:{park}",
+									candidate.item_task_id, candidate.exec.judge_generation
+								),
+							)
+							.await?;
+						sync_queue(&mut state, &candidate.queue_name)?;
+					}
+					let held = {
+						let queue = state
+							.runtime
+							.queues
+							.get_mut(&candidate.queue_name)
+							.ok_or(Error::Forbidden)?;
+						if let Some(before) = snapshot {
+							let mut history = before.history.clone();
+							history["outcome"] = match decision {
+								Decision::Hold(_) => json!("held"),
+								Decision::Changed => json!("discarded"),
+								Decision::Verdict(j) => json!(j.verdict),
+							};
+							queue.update_progress(&candidate.item_id, |prog| {
+								prog.evidence_history.push(history);
+							});
+						}
+						queue
+							.executions
+							.get(&candidate.item_id)
+							.is_some_and(|exec| exec.phase == ItemPhase::JudgmentHold)
+					};
+					let judgment = match decision {
+						Decision::Changed => {
+							if let Some(queue) = state.runtime.queues.get_mut(&candidate.queue_name)
+							{
+								queue.update_progress(&candidate.item_id, |prog| {
+									super::push_progress_event(
+										prog,
+										"judgment_discarded",
+										None,
+										None,
+										None,
+										None,
+										None,
+										None,
+									);
+								});
+							}
+							return persist_state_in_tx(
+								&mut **access.tx,
+								root_thread_id,
+								&mut state,
+							)
+							.await;
+						}
+						Decision::Hold(reason) => {
+							if !was_held {
+								if let Some(queue) =
+									state.runtime.queues.get_mut(&candidate.queue_name)
+								{
+									queue.update_progress(&candidate.item_id, |prog| {
+										super::push_progress_event(
+											prog,
+											"judgment_hold",
+											None,
+											None,
+											None,
+											None,
+											None,
+											Some((*reason).into()),
+										);
+									});
+								}
+								if let Some(conductor) = state.runtime.conductor {
+									super::notify_run_caused(
+										&f.store,
+										access.tx.native_mut(),
+										conductor,
+										&format!(
+											"Judgment Hold for {}/{}. {reason}",
+											candidate.queue_name, candidate.item_id
+										),
+										format!(
+											"wq-hold:{}:{}",
+											candidate.item_task_id, candidate.exec.judge_generation
+										),
+										state.cause(),
+									)
+									.await?;
+								}
+							}
+							return persist_state_in_tx(
+								&mut **access.tx,
+								root_thread_id,
+								&mut state,
+							)
+							.await;
+						}
+						Decision::Verdict(j) => j,
+					};
+					if held || was_held {
+						journal_item_phase(
+							&f.store,
+							&mut **access.tx,
+							&mut state,
+							&candidate.queue_name,
+							&candidate.item_id,
+							ItemPhase::ReadyToJudge,
+							"hold-resumed",
+						)
+						.await?;
 						if let Some(queue) = state.runtime.queues.get_mut(&candidate.queue_name) {
 							queue.update_progress(&candidate.item_id, |prog| {
 								super::push_progress_event(
 									prog,
-									"judgment_hold",
+									"judgment_resumed",
 									None,
 									None,
 									None,
 									None,
 									None,
-									Some((*reason).into()),
+									None,
 								);
 							});
 						}
-						if let Some(conductor) = state.runtime.conductor {
-							super::notify_run_caused(
-								&f.store,
-								access.tx.native_mut(),
-								conductor,
-								&format!(
-									"Judgment Hold for {}/{}. {reason}",
-									candidate.queue_name, candidate.item_id
-								),
-								format!(
-									"wq-hold:{}:{}",
-									candidate.item_task_id, candidate.exec.judge_generation
-								),
-								state.cause(),
-							)
-							.await?;
-						}
 					}
-					return persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await;
-				}
-				Decision::Verdict(j) => j,
-			};
-			if held || was_held {
-				journal_item_phase(
-					&f.store,
-					&mut **access.tx,
-					&mut state,
-					&candidate.queue_name,
-					&candidate.item_id,
-					ItemPhase::ReadyToJudge,
-					"hold-resumed",
-				)
-				.await?;
-				if let Some(queue) = state.runtime.queues.get_mut(&candidate.queue_name) {
-					queue.update_progress(&candidate.item_id, |prog| {
-						super::push_progress_event(
-							prog,
-							"judgment_resumed",
-							None,
-							None,
-							None,
-							None,
-							None,
-							None,
-						);
-					});
-				}
-			}
-			if let Some(before) = snapshot
-				&& let Some(queue) = state.runtime.queues.get_mut(&candidate.queue_name)
-			{
-				let checks = before.data["aidash_item_evidence"]["checks"]
-					.as_array()
-					.map_or(0, Vec::len);
-				queue.update_progress(&candidate.item_id, |prog| {
-					super::push_progress_event(
-						prog,
-						"evidence_checked",
-						None,
-						None,
-						None,
-						None,
-						None,
-						Some(format!("{checks} checks")),
-					);
-				});
-			}
-			let owner = item_task
-				.owner
-				.clone()
-				.unwrap_or_else(|| creator_run.executor_subject(f.config.deployment.as_str()));
-
-			let mut should_complete_item = false;
-			let mut abandon_children = Vec::new();
-
-			match judgment.verdict {
-				Verdict::Met => {
-					abandon_terminal_children_in_tx(
-						&f.store,
-						access.tx.native_mut(),
-						candidate.item_task_id,
-						&owner,
-						"Abandoning terminal child task before Work Queue item completion.",
-					)
-					.await?;
-					if let Some(queue) = state.runtime.queues.get_mut(&candidate.queue_name) {
-						queue.update_progress(&candidate.item_id, |prog| {
-							super::push_progress_event(
-								prog,
-								"judge",
-								None,
-								None,
-								None,
-								None,
-								None,
-								Some(format!("met: {}", judgment.reason)),
-							);
-						});
-					}
-					journal_item_phase(
-						&f.store,
-						&mut **access.tx,
-						&mut state,
-						&candidate.queue_name,
-						&candidate.item_id,
-						ItemPhase::AwaitingFold,
-						"judge-met",
-					)
-					.await?;
-					persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
-					abandon_children = complete_item_participants_in_tx(
-						&f.store,
-						access.tx.native_mut(),
-						&mut state,
-						&candidate.queue_name,
-						&candidate.item_id,
-					)
-					.await?;
-					if let Some(goal) = &item_task.goal {
-						let verdict_record = VerdictRecord {
-							run_id: candidate.creator_run_id,
-							response_epoch: 1,
-							goal: goal.clone(),
-							judgment: judgment.clone(),
-							model: None,
-							cost_nanocredits: None,
-							judged_at: Utc::now(),
-						};
-						goals::record(&mut **access.tx, candidate.item_task_id, &verdict_record)
-							.await?;
-					}
-					should_complete_item = true;
-				}
-				Verdict::Impossible => {
-					if let Some(queue) = state.runtime.queues.get_mut(&candidate.queue_name) {
-						queue.update_progress(&candidate.item_id, |prog| {
-							super::push_progress_event(
-								prog,
-								"judge",
-								None,
-								None,
-								None,
-								None,
-								None,
-								Some(format!("impossible: {}", judgment.reason)),
-							);
-						});
-					}
-					cancel_item_participants_before_fold_in_tx(
-						&f.store,
-						access.tx.native_mut(),
-						&mut state,
-						&candidate.queue_name,
-						&candidate.item_id,
-					)
-					.await?;
-					journal_item_phase(
-						&f.store,
-						&mut **access.tx,
-						&mut state,
-						&candidate.queue_name,
-						&candidate.item_id,
-						ItemPhase::AwaitingFold,
-						"judge-impossible",
-					)
-					.await?;
-					abandon_terminal_children_in_tx(
-						&f.store,
-						access.tx.native_mut(),
-						candidate.item_task_id,
-						&owner,
-						"Abandoning terminal child task after impossible Goal judgment.",
-					)
-					.await?;
-					if let Some(goal) = &item_task.goal {
-						let verdict_record = VerdictRecord {
-							run_id: candidate.creator_run_id,
-							response_epoch: 1,
-							goal: goal.clone(),
-							judgment: judgment.clone(),
-							model: None,
-							cost_nanocredits: None,
-							judged_at: Utc::now(),
-						};
-						goals::record(&mut **access.tx, candidate.item_task_id, &verdict_record)
-							.await?;
-					}
-					should_complete_item = true;
-				}
-				Verdict::NotYet => {
-					let fallback_doc = state.document.clone();
-					let targets = snapshot
-						.map(|s| s.targets(&candidate.exec))
-						.unwrap_or_default();
-					let outcome = if let Some(queue_rt) =
-						state.runtime.queues.get_mut(&candidate.queue_name)
-						&& let Some(exec_ro) = queue_rt.executions.get(&candidate.item_id).cloned()
+					if let Some(before) = snapshot
+						&& let Some(queue) = state.runtime.queues.get_mut(&candidate.queue_name)
 					{
-						queue_rt
-							.update_progress(&candidate.item_id, |prog| {
-								reopen_progress_on_not_yet(
-									&exec_ro,
-									prog,
-									exec_ro.judge_not_yet_attempts,
-									&fallback_doc,
-									&candidate.queue_name,
-									&candidate.item_id,
-									&judgment.reason,
-									&targets,
-								)
-							})
-							.unwrap_or(NotYetOutcome::None)
-					} else {
-						NotYetOutcome::None
-					};
-					match outcome {
-						NotYetOutcome::Exceed => {
-							fail_item_in_tx(
+						let checks = before.data["aidash_item_evidence"]["checks"]
+							.as_array()
+							.map_or(0, Vec::len);
+						queue.update_progress(&candidate.item_id, |prog| {
+							super::push_progress_event(
+								prog,
+								"evidence_checked",
+								None,
+								None,
+								None,
+								None,
+								None,
+								Some(format!("{checks} checks")),
+							);
+						});
+					}
+					let owner = item_task.owner.clone().unwrap_or_else(|| {
+						creator_run.executor_subject(f.config.deployment.as_str())
+					});
+
+					let mut should_complete_item = false;
+					let mut abandon_children = Vec::new();
+
+					match judgment.verdict {
+						Verdict::Met => {
+							abandon_terminal_children_in_tx(
 								&f.store,
 								access.tx.native_mut(),
-								&mut state,
-								root_thread_id,
-								&candidate.queue_name,
-								&candidate.item_id,
-								&format!(
-									"Goal check returned not_yet {} times: {}",
-									MAX_JUDGE_NOT_YET, judgment.reason
-								),
-								false,
+								candidate.item_task_id,
+								&owner,
+								"Abandoning terminal child task before Work Queue item completion.",
 							)
 							.await?;
-						}
-						NotYetOutcome::Reopen(askers) => {
+							if let Some(queue) = state.runtime.queues.get_mut(&candidate.queue_name)
+							{
+								queue.update_progress(&candidate.item_id, |prog| {
+									super::push_progress_event(
+										prog,
+										"judge",
+										None,
+										None,
+										None,
+										None,
+										None,
+										Some(format!("met: {}", judgment.reason)),
+									);
+								});
+							}
 							journal_item_phase(
 								&f.store,
 								&mut **access.tx,
 								&mut state,
 								&candidate.queue_name,
 								&candidate.item_id,
-								ItemPhase::Running,
-								"not-yet",
+								ItemPhase::AwaitingFold,
+								"judge-met",
 							)
 							.await?;
-							for (asker, target) in askers {
-								journal_item_participant_updated(
-									&f.store,
-									&mut **access.tx,
-									&mut state,
-									&candidate.queue_name,
-									&candidate.item_id,
-									&asker,
-									ItemParticipantStatus::Waiting,
-									Some(format!("Waiting for answer from {target}")),
-									"not-yet-ask",
-								)
+							persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state)
 								.await?;
-							}
-							deliver_pending_item_work(
-								&mut access,
-								f,
+							abandon_children = complete_item_participants_in_tx(
+								&f.store,
+								access.tx.native_mut(),
 								&mut state,
-								&creator_run,
 								&candidate.queue_name,
 								&candidate.item_id,
 							)
 							.await?;
+							if let Some(goal) = &item_task.goal {
+								let verdict_record = VerdictRecord {
+									run_id: candidate.creator_run_id,
+									response_epoch: 1,
+									goal: goal.clone(),
+									judgment: judgment.clone(),
+									model: None,
+									cost_nanocredits: None,
+									judged_at: Utc::now(),
+								};
+								goals::record(
+									&mut **access.tx,
+									candidate.item_task_id,
+									&verdict_record,
+								)
+								.await?;
+							}
+							should_complete_item = true;
 						}
-						NotYetOutcome::None => {}
+						Verdict::Impossible => {
+							if let Some(queue) = state.runtime.queues.get_mut(&candidate.queue_name)
+							{
+								queue.update_progress(&candidate.item_id, |prog| {
+									super::push_progress_event(
+										prog,
+										"judge",
+										None,
+										None,
+										None,
+										None,
+										None,
+										Some(format!("impossible: {}", judgment.reason)),
+									);
+								});
+							}
+							cancel_item_participants_before_fold_in_tx(
+								&f.store,
+								access.tx.native_mut(),
+								&mut state,
+								&candidate.queue_name,
+								&candidate.item_id,
+							)
+							.await?;
+							journal_item_phase(
+								&f.store,
+								&mut **access.tx,
+								&mut state,
+								&candidate.queue_name,
+								&candidate.item_id,
+								ItemPhase::AwaitingFold,
+								"judge-impossible",
+							)
+							.await?;
+							abandon_terminal_children_in_tx(
+								&f.store,
+								access.tx.native_mut(),
+								candidate.item_task_id,
+								&owner,
+								"Abandoning terminal child task after impossible Goal judgment.",
+							)
+							.await?;
+							if let Some(goal) = &item_task.goal {
+								let verdict_record = VerdictRecord {
+									run_id: candidate.creator_run_id,
+									response_epoch: 1,
+									goal: goal.clone(),
+									judgment: judgment.clone(),
+									model: None,
+									cost_nanocredits: None,
+									judged_at: Utc::now(),
+								};
+								goals::record(
+									&mut **access.tx,
+									candidate.item_task_id,
+									&verdict_record,
+								)
+								.await?;
+							}
+							should_complete_item = true;
+						}
+						Verdict::NotYet => {
+							let fallback_doc = state.document.clone();
+							let targets = snapshot
+								.map(|s| s.targets(&candidate.exec))
+								.unwrap_or_default();
+							let outcome = if let Some(queue_rt) =
+								state.runtime.queues.get_mut(&candidate.queue_name)
+								&& let Some(exec_ro) =
+									queue_rt.executions.get(&candidate.item_id).cloned()
+							{
+								queue_rt
+									.update_progress(&candidate.item_id, |prog| {
+										reopen_progress_on_not_yet(
+											&exec_ro,
+											prog,
+											exec_ro.judge_not_yet_attempts,
+											&fallback_doc,
+											&candidate.queue_name,
+											&candidate.item_id,
+											&judgment.reason,
+											&targets,
+										)
+									})
+									.unwrap_or(NotYetOutcome::None)
+							} else {
+								NotYetOutcome::None
+							};
+							match outcome {
+								NotYetOutcome::Exceed => {
+									fail_item_in_tx(
+										&f.store,
+										access.tx.native_mut(),
+										&mut state,
+										root_thread_id,
+										&candidate.queue_name,
+										&candidate.item_id,
+										&format!(
+											"Goal check returned not_yet {} times: {}",
+											MAX_JUDGE_NOT_YET, judgment.reason
+										),
+										false,
+									)
+									.await?;
+								}
+								NotYetOutcome::Reopen(askers) => {
+									journal_item_phase(
+										&f.store,
+										&mut **access.tx,
+										&mut state,
+										&candidate.queue_name,
+										&candidate.item_id,
+										ItemPhase::Running,
+										"not-yet",
+									)
+									.await?;
+									for (asker, target) in askers {
+										journal_item_participant_updated(
+											&f.store,
+											&mut **access.tx,
+											&mut state,
+											&candidate.queue_name,
+											&candidate.item_id,
+											&asker,
+											ItemParticipantStatus::Waiting,
+											Some(format!("Waiting for answer from {target}")),
+											"not-yet-ask",
+										)
+										.await?;
+									}
+									deliver_pending_item_work(
+										access,
+										f,
+										&mut state,
+										&creator_run,
+										&candidate.queue_name,
+										&candidate.item_id,
+									)
+									.await?;
+								}
+								NotYetOutcome::None => {}
+							}
+						}
 					}
-				}
-			}
 
-			persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
+					persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
 
-			if should_complete_item {
-				let complete_key =
-					super::item_completion_key(candidate.item_task_id, candidate.attempt);
-				let mut completion = Completion::new(
-					candidate.item_task_id,
-					&complete_key,
-					candidate.summary.clone(),
-					item_task.goal.as_ref().map(|_| judgment.clone()),
-				);
-				if judgment.verdict == Verdict::Impossible {
-					completion.outcome = None;
-					completion.verdict = Some(judgment.clone());
-				}
-				f.store
-					.complete_in(
-						access.tx.native_mut(),
-						candidate.item_task_id,
-						&owner,
-						&complete_key,
-						&completion,
-						Publication::by(candidate.creator_run_id, false),
-						None,
-						&abandon_children,
-					)
-					.await?;
-				// The Fold and its downstream Journal items are still private
-				// until batch::finish and access.finish both succeed.
-			}
-			Ok(())
-		})
-		.await;
+					if should_complete_item {
+						let complete_key =
+							super::item_completion_key(candidate.item_task_id, candidate.attempt);
+						let mut completion = Completion::new(
+							candidate.item_task_id,
+							&complete_key,
+							candidate.summary.clone(),
+							item_task.goal.as_ref().map(|_| judgment.clone()),
+						);
+						if judgment.verdict == Verdict::Impossible {
+							completion.outcome = None;
+							completion.verdict = Some(judgment.clone());
+						}
+						f.store
+							.complete_in(
+								access.tx.native_mut(),
+								candidate.item_task_id,
+								&owner,
+								&complete_key,
+								&completion,
+								Publication::by(candidate.creator_run_id, false),
+								None,
+								&abandon_children,
+							)
+							.await?;
+						// The Fold and its downstream Journal items are still private
+						// until batch::finish and Access::scoped both succeed.
+					}
+					Ok(())
+				})
+				.await;
 
-		let result = batch::finish(&mut **access.tx, result).await;
-		access.finish(result).await
+				batch::finish(&mut **access.tx, result).await
+			},
+		)
+		.await?;
+		Ok(())
 	})
 	.await
 }
@@ -3179,14 +3286,18 @@ mod tests {
 		.await
 		.unwrap();
 		tx.commit().await.unwrap();
-		apply_judgment(
-			&fed,
-			&scope,
-			&candidate,
-			&Decision::Verdict(verdict),
-			None,
-			true,
-		)
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			apply_judgment(
+				outside,
+				&fed,
+				&scope,
+				&candidate,
+				&Decision::Verdict(verdict),
+				None,
+				true,
+			)
+			.await
+		}))
 		.await
 		.unwrap();
 
@@ -3213,10 +3324,12 @@ mod tests {
 		tx.commit().await.unwrap();
 
 		let mut pass = SettlementPass::default();
-		let recovered = advance_under_lock(&fed, &scope, card, creator, true, &mut pass)
-			.await
-			.unwrap()
-			.expect("a freed slot should resume the paid result");
+		let recovered = crate::database::run_owner(crate::database::run_root(async |outside| {
+			advance_under_lock(outside, &fed, &scope, card, creator, true, &mut pass).await
+		}))
+		.await
+		.unwrap()
+		.expect("a freed slot should resume the paid result");
 		assert_eq!(recovered.item_task_id, first);
 		assert_eq!(
 			recovered.exec.judge_generation,
@@ -3298,13 +3411,17 @@ mod tests {
 		for nonblocking in [true, false] {
 			let applied = tokio::time::timeout(
 				std::time::Duration::from_secs(5),
-				settle_candidate(
-					&fed,
-					&scope,
-					&candidate_p1,
-					Ok((Decision::Changed, None)),
-					nonblocking,
-				),
+				crate::database::run_owner(crate::database::run_root(async |outside| {
+					settle_candidate(
+						outside,
+						&fed,
+						&scope,
+						&candidate_p1,
+						Ok((Decision::Changed, None)),
+						nonblocking,
+					)
+					.await
+				})),
 			)
 			.await
 			.expect("Apply waited for the Card")
@@ -3312,32 +3429,42 @@ mod tests {
 			assert!(applied.has_database_code("55P03"), "{applied:?}");
 			let recorded = tokio::time::timeout(
 				std::time::Duration::from_secs(5),
-				settle_candidate(
-					&fed,
-					&scope,
-					&candidate_p1,
-					Err(Error::SemanticUnavailable),
-					nonblocking,
-				),
+				crate::database::run_owner(crate::database::run_root(async |outside| {
+					settle_candidate(
+						outside,
+						&fed,
+						&scope,
+						&candidate_p1,
+						Err(Error::SemanticUnavailable),
+						nonblocking,
+					)
+					.await
+				})),
 			)
 			.await
 			.expect("JudgeFailed waited for the Card")
 			.unwrap_err();
 			assert!(recorded.has_database_code("55P03"), "{recorded:?}");
 		}
-		let busy = settle_candidate(
-			&fed,
-			&scope,
-			&candidate_p1,
-			Ok((Decision::Changed, None)),
-			true,
-		)
+		let busy = crate::database::run_owner(crate::database::run_root(async |outside| {
+			settle_candidate(
+				outside,
+				&fed,
+				&scope,
+				&candidate_p1,
+				Ok((Decision::Changed, None)),
+				true,
+			)
+			.await
+		}))
 		.await
 		.unwrap_err();
 		holder.rollback().await.unwrap();
-		let err = settle_candidate(&fed, &scope, &candidate_p1, Err(busy), true)
-			.await
-			.unwrap_err();
+		let err = crate::database::run_owner(crate::database::run_root(async |outside| {
+			settle_candidate(outside, &fed, &scope, &candidate_p1, Err(busy), true).await
+		}))
+		.await
+		.unwrap_err();
 		assert!(err.has_database_code("55P03"), "{err:?}");
 		let mut check = store.pool.begin(&scope).await.unwrap();
 		let after_busy = super::super::super::journal::read(&mut *check, card)
@@ -3388,22 +3515,46 @@ mod tests {
 			// Concurrent recovery can observe a paid result before the first
 			// caller applies it. The second application cannot spend another retry.
 			for _ in 0..2 {
-				settle_candidate(&fed, &scope, &cand, Err(Error::SemanticUnavailable), false)
+				crate::database::run_owner(crate::database::run_root(async |outside| {
+					settle_candidate(
+						outside,
+						&fed,
+						&scope,
+						&cand,
+						Err(Error::SemanticUnavailable),
+						false,
+					)
 					.await
-					.unwrap();
+				}))
+				.await
+				.unwrap();
 			}
 			if failure == 1 {
 				// The first paid provider failure is cooling down. A fresh
 				// activation still takes and applies the sibling's own lease.
 				let mut pass = SettlementPass::default();
-				let sibling = advance_under_lock(&fed, &scope, card, creator, true, &mut pass)
+				let sibling =
+					crate::database::run_owner(crate::database::run_root(async |outside| {
+						advance_under_lock(outside, &fed, &scope, card, creator, true, &mut pass)
+							.await
+					}))
 					.await
 					.unwrap()
 					.expect("a provider outage on p1 blocked p2");
 				assert_eq!(sibling.item_task_id, second_task);
-				settle_candidate(&fed, &scope, &sibling, Ok((Decision::Changed, None)), true)
+				crate::database::run_owner(crate::database::run_root(async |outside| {
+					settle_candidate(
+						outside,
+						&fed,
+						&scope,
+						&sibling,
+						Ok((Decision::Changed, None)),
+						true,
+					)
 					.await
-					.unwrap();
+				}))
+				.await
+				.unwrap();
 			}
 		}
 

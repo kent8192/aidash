@@ -190,7 +190,10 @@ impl super::StepAuthority {
 			let mut access = self.0.access.write().await;
 			super::refresh_access_for_run(&mut access, &f.store, run).await?;
 		}
-		let result = self.0.conduct(f, run, operation, input, key).await;
+		let result = self
+			.0
+			.conduct_from_tool(f, run, operation, input, key)
+			.await;
 		let mut access = self.0.access.write().await;
 		if access.tx.is_active() {
 			access.suspend().await?;
@@ -220,7 +223,10 @@ impl super::StepAuthority {
 			let mut access = self.0.access.write().await;
 			super::refresh_access_for_run(&mut access, &f.store, run).await?;
 		}
-		let result = self.0.conduct(f, run, operation, input, key).await;
+		let result = self
+			.0
+			.conduct_from_tool(f, run, operation, input, key)
+			.await;
 		let mut access = self.0.access.write().await;
 		if access.tx.is_active() {
 			access.suspend().await?;
@@ -287,7 +293,7 @@ impl super::StepAuthority {
 		}
 		let result = self
 			.0
-			.conduct(
+			.conduct_from_tool(
 				f,
 				run,
 				"team_stop",
@@ -325,8 +331,17 @@ pub async fn work_queue_settle_ready_items(
 	root_thread_id: Uuid,
 	nonblocking_lock: bool,
 ) -> Result<()> {
-	conductor::work_queues::judge::settle_ready_items(f, scope, root_thread_id, nonblocking_lock)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		conductor::work_queues::judge::settle_ready_items(
+			outside,
+			f,
+			scope,
+			root_thread_id,
+			nonblocking_lock,
+		)
 		.await
+	}))
+	.await
 }
 
 /// Exercise Graph View reads with a resolved remote Participant and physical links.

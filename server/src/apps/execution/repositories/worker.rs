@@ -79,6 +79,30 @@ impl WorkerLeases for Leases {
 	}
 }
 
+struct CapturedTaskScope {
+	operation: crate::database::fair_share::OperationScope,
+	audit: crate::authorization::access::StepHandle,
+	label: Option<&'static str>,
+}
+impl aidash_application::ports::execution::worker::TaskScope for CapturedTaskScope {
+	fn run(
+		&self,
+		work: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>,
+	) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
+		let operation = self.operation.clone();
+		let audit = self.audit.clone();
+		let label = self.label;
+		Box::pin(async move {
+			let work = async move { audit.scope(work).await };
+			let work = async move { operation.scope(work).await };
+			match label {
+				Some(label) => crate::database::labels::work(label, work).await,
+				None => work.await,
+			}
+		})
+	}
+}
+
 pub(crate) struct Step {
 	// Authority rolls back before ordinary visibility and the active-step guard drop.
 	pub(crate) guard: Option<Guard>,
@@ -327,10 +351,15 @@ impl WorkerStep for Step {
 			&& let Some(tenant) = self.tenant.as_deref()
 		{
 			let scope = TenancyScope::tenant(tenant).map_err(NativeError::from)?;
-			let mut tx = self.federation.store.pool.begin(&scope).await?;
-			let reason =
-				super::task_pods::waits::returned_reason(&mut tx, self.run.task_id).await?;
-			tx.commit().await?;
+			let task_id = self.run.task_id;
+			let reason = self
+				.federation
+				.store
+				.pool
+				.scoped(&scope, async move |tx| {
+					super::task_pods::waits::returned_reason(tx, task_id).await
+				})
+				.await?;
 			if let Some(reason) = reason {
 				return Err(Error::Conflict(format!(
 					"TASK_CAPACITY_EXHAUSTED: {reason}"
@@ -391,6 +420,18 @@ impl WorkerStep for Step {
 			.resume(&self.federation.store)
 			.await
 			.map_err(Into::into)
+	}
+	fn capture_task_scope(
+		&self,
+	) -> Box<dyn aidash_application::ports::execution::worker::TaskScope> {
+		Box::new(CapturedTaskScope {
+			operation: crate::database::fair_share::capture_operation(),
+			audit: crate::authorization::access::StepHandle::capture(),
+			label: crate::database::labels::capture(),
+		})
+	}
+	fn rebind_visibility(&mut self) {
+		self.visibility.rebind_current_task();
 	}
 }
 
@@ -528,6 +569,18 @@ impl FailureScope for Failure {
 			)
 			.await
 			.map_err(Into::into)
+	}
+	fn capture_task_scope(
+		&self,
+	) -> Box<dyn aidash_application::ports::execution::worker::TaskScope> {
+		Box::new(CapturedTaskScope {
+			operation: crate::database::fair_share::capture_operation(),
+			audit: crate::authorization::access::StepHandle::capture(),
+			label: crate::database::labels::capture(),
+		})
+	}
+	fn rebind_visibility(&mut self) {
+		self._visibility.rebind_current_task();
 	}
 }
 

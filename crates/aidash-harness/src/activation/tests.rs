@@ -1,5 +1,5 @@
 use super::*;
-use aidash_application::Error;
+use aidash_application::{Error, OutsideTx};
 use aidash_domain::{
 	ReadyState, Run, RunControl, RunState, StateVersion,
 	activation::{Envelope, Obligation, QuarantineReason},
@@ -68,7 +68,7 @@ impl Drop for Visibility {
 }
 #[async_trait]
 impl VisibilityScope for Visibility {
-	async fn advance(self: Box<Self>, _: Run, _: Uuid) -> Result<()> {
+	async fn advance(self: Box<Self>, _: &mut OutsideTx, _: Run, _: Uuid) -> Result<()> {
 		self.0.entered.notify_one();
 		self.0.release.notified().await;
 		Ok(())
@@ -159,8 +159,27 @@ async fn a_blocked_connector_cannot_hold_worker_slots_or_prevent_drain(repositor
 	let runtime = driver(&repository);
 	let (stop, stopping) = watch::channel(false);
 	let mut tasks = JoinSet::new();
-	tasks.spawn(runtime.clone().run(stopping.clone()));
-	tasks.spawn(runtime.worker(Arc::new(repository.clone()), stopping));
+	tasks.spawn({
+		let runtime = runtime.clone();
+		let stopping = stopping.clone();
+		async move {
+			OutsideTx::with_owner(OutsideTx::with_root(
+				|_| {},
+				async move |outside| runtime.run(outside, stopping).await,
+			))
+			.await
+		}
+	});
+	tasks.spawn({
+		let repository = Arc::new(repository.clone());
+		async move {
+			OutsideTx::with_owner(OutsideTx::with_root(
+				|_| {},
+				async move |outside| runtime.worker(outside, repository, stopping).await,
+			))
+			.await
+		}
+	});
 	// Act: shutdown arrives during the owned step, which must finish first.
 	tokio::time::timeout(Duration::from_secs(1), repository.0.connecting.notified())
 		.await
@@ -225,7 +244,16 @@ async fn finite_pulls_expire_before_the_same_slot_returns_to_recovery(repository
 		.send_replace(Some(Arc::new(Transport(repository.0.clone()))));
 	let (stop, stopping) = watch::channel(false);
 	let mut tasks = JoinSet::new();
-	tasks.spawn(runtime.worker(Arc::new(repository.clone()), stopping));
+	tasks.spawn({
+		let repository = Arc::new(repository.clone());
+		async move {
+			OutsideTx::with_owner(OutsideTx::with_root(
+				|_| {},
+				async move |outside| runtime.worker(outside, repository, stopping).await,
+			))
+			.await
+		}
+	});
 	// Act: cross the recovery deadline twice without speculative prefetch.
 	for _ in 0..12 {
 		tokio::task::yield_now().await;

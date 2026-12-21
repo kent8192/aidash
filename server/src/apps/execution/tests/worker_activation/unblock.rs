@@ -94,7 +94,11 @@ async fn visibility_release_retries_existing_work_without_fanout(
 	.unwrap();
 	let runtime = aidash_server::activation::Runtime::new(f.clone(), settings, false);
 	let (stop, stopping) = tokio::sync::watch::channel(false);
-	let task = tokio::spawn(runtime.run(stopping));
+	let task = tokio::spawn(aidash_server::database::run_owner(
+		aidash_server::database::run_root(async move |outside| {
+			runtime.run(outside, stopping).await
+		}),
+	));
 	tokio::time::sleep(Duration::from_secs(1)).await;
 	assert_eq!(count(&f, "published_at IS NOT NULL").await, 0);
 	sqlx::query(

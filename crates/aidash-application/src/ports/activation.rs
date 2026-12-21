@@ -1,5 +1,5 @@
 //! Native scopes retain visibility, row-lock ordering and atomic handoff writes.
-use crate::Result;
+use crate::{OutsideTx, Result};
 use aidash_domain::{
 	Run, RunMetadata, RunState,
 	activation::{Envelope, Obligation, QuarantineReason},
@@ -137,7 +137,8 @@ pub trait ClaimScope: SchedulingScope {
 #[async_trait]
 pub trait VisibilityScope: Send {
 	/// Execution takes over the Visibility Epoch and applies normal worker authorization.
-	async fn advance(self: Box<Self>, run: Run, token: Uuid) -> Result<()>;
+	async fn advance(self: Box<Self>, outside: &mut OutsideTx, run: Run, token: Uuid)
+	-> Result<()>;
 }
 
 /// Held while a worker slot claims and runs one step (Step Admission, ADR

@@ -694,7 +694,7 @@ impl Drop for Visibility {
 }
 #[async_trait]
 impl VisibilityScope for Visibility {
-	async fn advance(self: Box<Self>, _: Run, _: Uuid) -> Result<()> {
+	async fn advance(self: Box<Self>, _: &mut crate::OutsideTx, _: Run, _: Uuid) -> Result<()> {
 		assert_eq!(self.0.visibility.load(Ordering::Acquire), 1);
 		assert!(self.0.committed.load(Ordering::Acquire));
 		self.0.record("advance");
@@ -845,7 +845,12 @@ async fn committed_lease_advances_even_when_ack_fails(
 		.await
 		.unwrap();
 	let (run, token, visibility) = result.claimed.unwrap();
-	visibility.advance(*run, token).await.unwrap();
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| visibility.advance(outside, *run, token).await,
+	))
+	.await
+	.unwrap();
 	// Assert
 	assert_eq!(result.ack_failed, ack_error);
 	assert!(result.progressed);

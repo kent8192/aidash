@@ -7246,52 +7246,59 @@ async fn dispatch_node(
 /// Dispatch any remaining `Pending` items after a child Task settles and frees
 /// concurrency slots.
 pub(crate) fn dispatch_pending_for_thread<'a>(
+	outside: &'a mut aidash_application::OutsideTx,
 	f: &'a Federation,
 	scope: &'a aidash_application::tenancy::TenancyScope,
 	thread_id: Uuid,
 ) -> futures_util::future::BoxFuture<'a, Result<()>> {
-	Box::pin(dispatch_pending_for_thread_inner(f, scope, thread_id))
+	Box::pin(dispatch_pending_for_thread_inner(
+		outside, f, scope, thread_id,
+	))
 }
 
 async fn dispatch_pending_for_thread_inner(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	scope: &aidash_application::tenancy::TenancyScope,
 	thread_id: Uuid,
 ) -> Result<()> {
+	outside.assert_current_task("work queue dispatch");
 	crate::database::provider_io::require_no_transaction("work queue dispatch");
-	let (card_thread, subnode_creator): (Option<Uuid>, Option<Uuid>) = {
-		let mut tx = f.store.pool.begin(scope).await?;
-		let card: Option<Uuid> = native::query_scalar(
-			&Query::select()
-				.column(Alias::new("card_thread_id"))
-				.from(Alias::new("threads"))
-				.and_where(Expr::col("id").eq(Expr::value(thread_id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut *tx)
-		.await?
-		.flatten();
-		let creator = if card.is_some() {
-			native::query_scalar(
+	let (card_thread, subnode_creator): (Option<Uuid>, Option<Uuid>) = f
+		.store
+		.pool
+		.scoped_with(outside, scope, async |tx| {
+			let card: Option<Uuid> = native::query_scalar(
 				&Query::select()
-					.column(Alias::new("creator_run_id"))
-					.from(Alias::new("subnodes"))
-					.and_where(Expr::col("thread_id").eq(Expr::value(thread_id)))
-					.and_where(Expr::col("state").eq("active"))
+					.column(Alias::new("card_thread_id"))
+					.from(Alias::new("threads"))
+					.and_where(Expr::col("id").eq(Expr::value(thread_id)))
 					.to_string(PostgresQueryBuilder),
 			)
-			.scalar_optional(&mut *tx)
+			.scalar_optional(&mut **tx)
 			.await?
-		} else {
-			None
-		};
-		tx.commit().await?;
-		(card, creator)
-	};
+			.flatten();
+			let creator = if card.is_some() {
+				native::query_scalar(
+					&Query::select()
+						.column(Alias::new("creator_run_id"))
+						.from(Alias::new("subnodes"))
+						.and_where(Expr::col("thread_id").eq(Expr::value(thread_id)))
+						.and_where(Expr::col("state").eq("active"))
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_optional(&mut **tx)
+				.await?
+			} else {
+				None
+			};
+			Ok((card, creator))
+		})
+		.await?;
 	let (Some(root_thread_id), Some(creator_run_id)) = (card_thread, subnode_creator) else {
 		return Ok(());
 	};
-	card_pass(f, scope, root_thread_id, creator_run_id, None).await
+	card_pass(outside, f, scope, root_thread_id, creator_run_id, None).await
 }
 
 /// Limit only evaluator transactions. Keep external provider calls and
@@ -7304,10 +7311,24 @@ async fn during_pass<F: std::future::Future>(evaluating: bool, work: F) -> F::Ou
 	}
 }
 
-async fn pass_access(store: &Store, creator: &Run, evaluating: bool) -> Result<Option<Access>> {
-	during_pass(
-		evaluating,
-		super::super::access_for_run(store, &creator.metadata(), true),
+async fn with_pass_access<T>(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	creator: &Run,
+	evaluating: bool,
+	work: impl for<'a> AsyncFnOnce(&'a mut Access) -> Result<T>,
+) -> Result<Option<T>> {
+	let metadata = creator.metadata();
+	Access::scoped_with_setup(
+		outside,
+		async || {
+			during_pass(
+				evaluating,
+				super::super::access_for_run(store, &metadata, true),
+			)
+			.await
+		},
+		work,
 	)
 	.await
 }
@@ -7316,6 +7337,7 @@ async fn pass_access(store: &Store, creator: &Run, evaluating: bool) -> Result<O
 /// An error after that commit belongs to its own transaction. Keep the first
 /// busy start out of this activation while independent siblings settle.
 async fn card_pass(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	scope: &aidash_application::tenancy::TenancyScope,
 	root_thread_id: Uuid,
@@ -7324,7 +7346,15 @@ async fn card_pass(
 ) -> Result<()> {
 	use crate::apps::execution::models::subnode_journal::batch;
 	let prepared = batch::retry!(async {
-		subnode_pass_once(f, scope, root_thread_id, creator_run_id, evaluate_at).await
+		subnode_pass_once(
+			outside,
+			f,
+			scope,
+			root_thread_id,
+			creator_run_id,
+			evaluate_at,
+		)
+		.await
 	})
 	.await;
 	let admission = match prepared {
@@ -7343,7 +7373,15 @@ async fn card_pass(
 					.await?;
 				}
 				if pending {
-					admission::fill(f, scope, root_thread_id, creator_run_id, evaluate_at).await?;
+					admission::fill(
+						outside,
+						f,
+						scope,
+						root_thread_id,
+						creator_run_id,
+						evaluate_at,
+					)
+					.await?;
 				}
 				Ok(())
 			}
@@ -7355,15 +7393,26 @@ async fn card_pass(
 		Err(error) => return Err(error),
 	};
 	match admission {
-		Ok(()) => judge::settle_ready_items(f, scope, root_thread_id, evaluate_at.is_some()).await,
-		Err(error) => {
-			judge::drive_settlement(f, scope, root_thread_id, evaluate_at.is_some(), Some(error))
+		Ok(()) => {
+			judge::settle_ready_items(outside, f, scope, root_thread_id, evaluate_at.is_some())
 				.await
+		}
+		Err(error) => {
+			judge::drive_settlement(
+				outside,
+				f,
+				scope,
+				root_thread_id,
+				evaluate_at.is_some(),
+				Some(error),
+			)
+			.await
 		}
 	}
 }
 
 async fn subnode_pass_once(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	scope: &aidash_application::tenancy::TenancyScope,
 	root_thread_id: Uuid,
@@ -7376,67 +7425,82 @@ async fn subnode_pass_once(
 		Err(Error::NotFound(_)) => return Ok(None),
 		Err(e) => return Err(e),
 	};
-	let Some(mut access) = pass_access(&f.store, &creator_run, evaluate_at.is_some()).await? else {
-		return Ok(None);
-	};
 	// Scaling changes are counted only once the pass commits (#1455).
 	let mut changes: Vec<(String, ScalingChange)> = Vec::new();
 	let mut pending = false;
 	let mut retire = BTreeSet::new();
-	let work = crate::database::native::borrowed(async {
-		batch::begin(&mut **access.tx).await?;
-		if !teams::lock_open_root(&mut access, root_thread_id).await? {
-			return Ok(BTreeMap::new());
-		}
-		let Some(mut state) = super::saved(&mut access, root_thread_id).await? else {
-			return Ok(BTreeMap::new());
-		};
-		if state.runtime.stopped.is_some() || state.state.stopped.is_some() {
-			return Ok(BTreeMap::new());
-		}
-		let outbox_changed =
-			outbox::reconcile(&mut access, &f.store, root_thread_id, &mut state).await?;
-		if let Some(now) = evaluate_at {
-			deliveries::recheck(&mut access, f, &mut retire, &mut state).await?;
-			let tenant = access.identity.tenant.clone();
-			let mut observations = Vec::new();
-			for queue_rt in state.runtime.queues.values_mut() {
-				let (change, signals) =
-					evaluate_queue(access.tx.native_mut(), &tenant, queue_rt, now).await?;
-				if let Some(signals) = signals {
-					observations.push(JournalChange::Evaluated {
-						queue: queue_rt.state.queue.clone(),
-						signals,
-						capacity_waiting: queue_rt.capacity_waiting,
-					});
+	let evaluating = evaluate_at.is_some();
+	let result = with_pass_access(
+		outside,
+		&f.store,
+		&creator_run,
+		evaluating,
+		async |access| {
+			let work = crate::database::native::borrowed(async {
+				batch::begin(&mut **access.tx).await?;
+				if !teams::lock_open_root(access, root_thread_id).await? {
+					return Ok(BTreeMap::new());
 				}
-				changes.push((queue_rt.state.queue.clone(), change));
-			}
-			for observation in observations {
-				let key = format!("evaluate:{}:{}", now, state.state.sequence);
-				let (event, _) = state
-					.append(&mut **access.tx, observation, key, None, now)
+				let Some(mut state) = super::saved(access, root_thread_id).await? else {
+					return Ok(BTreeMap::new());
+				};
+				if state.runtime.stopped.is_some() || state.state.stopped.is_some() {
+					return Ok(BTreeMap::new());
+				}
+				let outbox_changed =
+					outbox::reconcile(access, &f.store, root_thread_id, &mut state).await?;
+				if let Some(now) = evaluate_at {
+					deliveries::recheck(access, f, &mut retire, &mut state).await?;
+					let tenant = access.identity.tenant.clone();
+					let mut observations = Vec::new();
+					for queue_rt in state.runtime.queues.values_mut() {
+						let (change, signals) =
+							evaluate_queue(access.tx.native_mut(), &tenant, queue_rt, now).await?;
+						if let Some(signals) = signals {
+							observations.push(JournalChange::Evaluated {
+								queue: queue_rt.state.queue.clone(),
+								signals,
+								capacity_waiting: queue_rt.capacity_waiting,
+							});
+						}
+						changes.push((queue_rt.state.queue.clone(), change));
+					}
+					for observation in observations {
+						let key = format!("evaluate:{}:{}", now, state.state.sequence);
+						let (event, _) = state
+							.append(&mut **access.tx, observation, key, None, now)
+							.await?;
+						if matches!(event.change, JournalChange::Refused(_)) {
+							return Err(Error::Conflict("Work Queue evaluation raced".into()));
+						}
+					}
+				}
+				if outbox_changed || !state.runtime.queues.is_empty() {
+					expert::recheck(access, f, &mut state, root_thread_id).await?;
+					// The final RunEnded or delivery can arrive after the last Fold.
+					// Reuse the same notice key on restart and after a late acknowledgement.
+					maybe_finish_card_in_tx(
+						&f.store,
+						access.tx.native_mut(),
+						root_thread_id,
+						&mut state,
+					)
 					.await?;
-				if matches!(event.change, JournalChange::Refused(_)) {
-					return Err(Error::Conflict("Work Queue evaluation raced".into()));
+					persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
 				}
-			}
-		}
-		if outbox_changed || !state.runtime.queues.is_empty() {
-			expert::recheck(&mut access, f, &mut state, root_thread_id).await?;
-			// The final RunEnded or delivery can arrive after the last Fold.
-			// Reuse the same notice key on restart and after a late acknowledgement.
-			maybe_finish_card_in_tx(&f.store, access.tx.native_mut(), root_thread_id, &mut state)
-				.await?;
-			persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
-		}
-		pending = state.runtime.queues.values().any(admission::has_work);
-		prepare_node_deliveries(&mut access, f, &creator_run, root_thread_id, &mut state).await
-	});
-	let result: Result<BTreeMap<String, PendingNode>> =
-		during_pass(evaluate_at.is_some(), work).await;
-	let result = batch::finish(&mut **access.tx, result).await;
-	let result = access.finish(result).await;
+				pending = state.runtime.queues.values().any(admission::has_work);
+				prepare_node_deliveries(access, f, &creator_run, root_thread_id, &mut state).await
+			});
+			let result: Result<BTreeMap<String, PendingNode>> = during_pass(evaluating, work).await;
+			batch::finish(&mut **access.tx, result).await
+		},
+	)
+	.await;
+	let result = match result {
+		Ok(None) => return Ok(None),
+		Ok(Some(dispatches)) => Ok(dispatches),
+		Err(error) => Err(error),
+	};
 	let dispatches = recipient::retire_bindings(&f.store, retire, result).await?;
 	for (queue, change) in changes {
 		emit_scale_change(&queue, change);
@@ -7568,55 +7632,68 @@ pub(crate) async fn evaluation_pass_at(f: &Federation, now: DateTime<Utc>) -> Re
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::WorkQueueEvaluation);
 	let mut seen_cards = std::collections::HashSet::new();
 	let mut after: Option<Uuid> = None;
-	loop {
-		let mut query = Query::select();
-		query
-			.columns(["id", "tenant"].map(Alias::new))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("deleted_at").is_null())
-			.and_where(Expr::col("closed_at").is_null())
-			.and_where(Expr::col("archived_at").is_null())
-			.and_where(Expr::exists(
-				Query::select()
-					.expr(Expr::value(1))
-					.from(Alias::new("subnode_journal_items"))
-					.and_where(Expr::col("subnode").eq(Expr::col(("threads", "id"))))
-					.and_where(Expr::col("status").is_in(["pending", "running", "delivery_check"]))
-					.to_owned(),
-			))
-			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
-			.limit(PAGE);
-		if let Some(after) = after {
-			query.and_where(Expr::col("id").gt(Expr::value(after)));
-		}
-		let rows = native::query(&query.to_string(PostgresQueryBuilder))
-			.fetch_all(f.store.pool.in_scope(&scope))
-			.await?;
-		let more = rows.len() as u64 == PAGE;
-		for row in rows {
-			let id: Uuid = row.try_get("id")?;
-			let tenant: String = row.try_get("tenant")?;
-			seen_cards.insert(id);
-			after = Some(id);
-			evaluate_one(f, &tenant, id, now).await;
-		}
-		if !more {
-			for (id, tenant, sequence) in
-				outbox::legacy_recovery_cards(&f.store, &scope, &seen_cards).await?
-			{
-				if evaluate_one(f, &tenant, id, now).await {
-					outbox::mark_legacy_checked(id, sequence);
-				}
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		loop {
+			let mut query = Query::select();
+			query
+				.columns(["id", "tenant"].map(Alias::new))
+				.from(Alias::new("threads"))
+				.and_where(Expr::col("deleted_at").is_null())
+				.and_where(Expr::col("closed_at").is_null())
+				.and_where(Expr::col("archived_at").is_null())
+				.and_where(Expr::exists(
+					Query::select()
+						.expr(Expr::value(1))
+						.from(Alias::new("subnode_journal_items"))
+						.and_where(Expr::col("subnode").eq(Expr::col(("threads", "id"))))
+						.and_where(Expr::col("status").is_in([
+							"pending",
+							"running",
+							"delivery_check",
+						]))
+						.to_owned(),
+				))
+				.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
+				.limit(PAGE);
+			if let Some(after) = after {
+				query.and_where(Expr::col("id").gt(Expr::value(after)));
 			}
-			return Ok(());
+			let rows = native::query(&query.to_string(PostgresQueryBuilder))
+				.fetch_all(f.store.pool.in_scope_with(outside, &scope))
+				.await?;
+			let more = rows.len() as u64 == PAGE;
+			for row in rows {
+				let id: Uuid = row.try_get("id")?;
+				let tenant: String = row.try_get("tenant")?;
+				seen_cards.insert(id);
+				after = Some(id);
+				evaluate_one(outside, f, &tenant, id, now).await;
+			}
+			if !more {
+				for (id, tenant, sequence) in
+					outbox::legacy_recovery_cards(&f.store, &scope, &seen_cards).await?
+				{
+					if evaluate_one(outside, f, &tenant, id, now).await {
+						outbox::mark_legacy_checked(id, sequence);
+					}
+				}
+				return Ok(());
+			}
 		}
-	}
+	}))
+	.await
 }
 
 /// Current projections and legacy recovery both retry on the next tick.
 /// In particular, never advance the legacy cursor on a transient refusal.
-async fn evaluate_one(f: &Federation, tenant: &str, id: Uuid, now: DateTime<Utc>) -> bool {
-	let result = Box::pin(evaluate_card(f, tenant, id, now)).await;
+async fn evaluate_one(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	tenant: &str,
+	id: Uuid,
+	now: DateTime<Utc>,
+) -> bool {
+	let result = Box::pin(evaluate_card(outside, f, tenant, id, now)).await;
 	sweep::record("queue_evaluation", id, &result);
 	match result {
 		Ok(()) => return true,
@@ -7630,39 +7707,50 @@ async fn evaluate_one(f: &Federation, tenant: &str, id: Uuid, now: DateTime<Utc>
 
 /// Evaluate one Card's queues in the Card's Tenant scope.
 async fn evaluate_card(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	tenant: &str,
 	root_thread_id: Uuid,
 	now: DateTime<Utc>,
 ) -> Result<()> {
 	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
-	let creator: Option<Uuid> = {
-		let mut tx = f.store.pool.begin(&scope).await?;
-		let subnode = super::journal::read(&mut *tx, root_thread_id)
-			.await?
-			.and_then(|s| s.subnode);
-		let creator = match subnode {
-			Some(subnode) => {
-				native::query_scalar(
-					&Query::select()
-						.column(Alias::new("creator_run_id"))
-						.from(Alias::new("subnodes"))
-						.and_where(Expr::col("id").eq(Expr::value(subnode.0)))
-						.and_where(Expr::col("state").eq("active"))
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_optional(&mut *tx)
+	let creator: Option<Uuid> = f
+		.store
+		.pool
+		.scoped_with(outside, &scope, async |tx| {
+			let subnode = super::journal::read(&mut **tx, root_thread_id)
 				.await?
-			}
-			None => None,
-		};
-		tx.commit().await?;
-		creator
-	};
+				.and_then(|s| s.subnode);
+			let creator = match subnode {
+				Some(subnode) => {
+					native::query_scalar(
+						&Query::select()
+							.column(Alias::new("creator_run_id"))
+							.from(Alias::new("subnodes"))
+							.and_where(Expr::col("id").eq(Expr::value(subnode.0)))
+							.and_where(Expr::col("state").eq("active"))
+							.to_string(PostgresQueryBuilder),
+					)
+					.scalar_optional(&mut **tx)
+					.await?
+				}
+				None => None,
+			};
+			Ok(creator)
+		})
+		.await?;
 	let Some(creator_run_id) = creator else {
 		return Ok(());
 	};
-	card_pass(f, &scope, root_thread_id, creator_run_id, Some(now)).await
+	card_pass(
+		outside,
+		f,
+		&scope,
+		root_thread_id,
+		creator_run_id,
+		Some(now),
+	)
+	.await
 }
 
 #[cfg(test)]

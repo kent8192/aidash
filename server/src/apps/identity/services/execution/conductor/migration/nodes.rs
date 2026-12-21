@@ -776,43 +776,49 @@ pub(crate) async fn handle_reread(
 		return Err(Error::Forbidden);
 	}
 	let scope = TenancyScope::Tenant(admitted.tenant.clone());
-	let mut tx = f.store.pool.begin(&scope).await?;
-	Authorization::load_with_mode(&mut tx, admitted.tenant.as_str(), true).await?;
-	crate::transactions::gate::read_in(&mut tx).await?;
-	if !peer_registration_allows(
-		&mut *tx,
-		&f.config.deployment,
-		admitted.tenant.as_str(),
-		admitted.receiver.node.as_str(),
-		&admitted.sender,
-	)
-	.await?
-	{
-		return Err(Error::Forbidden);
-	}
-	let subnode = resolve_migration_subnode(
-		&mut *tx,
-		admitted.tenant.as_str(),
-		admitted.receiver.node.as_str(),
-		COORD_KEY_PREFIX,
-		&req.migration_id,
-	)
-	.await?;
-	let (_, state) = load_journal_state(&mut *tx, subnode).await?;
-	let record = state
-		.node_migrations
-		.coordinator
-		.get(&req.migration_id)
-		.ok_or_else(|| Error::NotFound("Multi-Node migration".into()))?;
-	let outcome = record
-		.reread(&admitted.sender, &req.plan_digest)
-		.map_err(|_| Error::Forbidden)?;
-	tx.commit().await?;
-	Ok(domain::RereadResponse {
-		migration_id: req.migration_id,
-		plan_digest: req.plan_digest,
-		outcome,
-	})
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		f.store
+			.pool
+			.scoped_with(outside, &scope, async |tx| {
+				Authorization::load_with_mode(&mut *tx, admitted.tenant.as_str(), true).await?;
+				crate::transactions::gate::read_in(&mut *tx).await?;
+				if !peer_registration_allows(
+					&mut **tx,
+					&f.config.deployment,
+					admitted.tenant.as_str(),
+					admitted.receiver.node.as_str(),
+					&admitted.sender,
+				)
+				.await?
+				{
+					return Err(Error::Forbidden);
+				}
+				let subnode = resolve_migration_subnode(
+					&mut **tx,
+					admitted.tenant.as_str(),
+					admitted.receiver.node.as_str(),
+					COORD_KEY_PREFIX,
+					&req.migration_id,
+				)
+				.await?;
+				let (_, state) = load_journal_state(&mut **tx, subnode).await?;
+				let record = state
+					.node_migrations
+					.coordinator
+					.get(&req.migration_id)
+					.ok_or_else(|| Error::NotFound("Multi-Node migration".into()))?;
+				let outcome = record
+					.reread(&admitted.sender, &req.plan_digest)
+					.map_err(|_| Error::Forbidden)?;
+				Ok(domain::RereadResponse {
+					migration_id: req.migration_id,
+					plan_digest: req.plan_digest,
+					outcome,
+				})
+			})
+			.await
+	}))
+	.await
 }
 
 /// A prepared participant may miss the post-commit delivery. Read only
@@ -843,41 +849,47 @@ pub(in super::super) async fn reconcile(f: &Federation, scope: &TenancyScope) ->
 		.and_where(Expr::col(("done", "subnode")).equals(("prep", "subnode")))
 		.and_where(Expr::col(("done", "dedup_key")).eq(outcome))
 		.to_owned();
-	let rows: Vec<(Uuid, String, String, String)> = native::query_as(
-		&Query::select()
-			.column(("prep","subnode")).column(("prep","tenant")).column(("prep","node"))
-			.expr_as(field(&["migration_id"]),Alias::new("migration_id"))
-			.from_as(Alias::new("subnode_journal_events"), Alias::new("prep"))
-            .inner_join(Alias::new("threads"),Expr::col(("threads","id")).equals(("prep","subnode")))
-            .and_where(Expr::col(("threads","deleted_at")).is_null())
-            .and_where(Expr::col(("threads","archived_at")).is_null())
-			.and_where(Expr::col(("prep","dedup_key")).like(format!("{PART_KEY_PREFIX}%")))
-			.and_where(field(&["phase","phase"]).eq("prepared"))
-			.and_where(Expr::exists(settled).not())
-			// Rotate a bounded set so an unreachable coordinator cannot starve others.
-			.order_by_expr(SimpleExpr::FunctionCall("random".into_iden(),vec![]),Order::Asc)
-			.limit(4)
-			.to_string(PostgresQueryBuilder),
-	)
-	.columns(&["subnode", "tenant", "node", "migration_id"])
-	.fetch_all(f.store.pool.in_scope(scope))
-	.await?;
-	for (subnode, tenant, node, id) in rows {
-		let Ok(local) = NodeName::parse(&node) else {
-			tracing::warn!(%subnode,"Invalid Node in pending migration");
-			continue;
-		};
-		if let Err(error) = reread_from_coordinator(f, &tenant, &local, subnode, &id).await {
-			tracing::warn!(%subnode, %error, "Node migration decision remains pending");
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		let rows: Vec<(Uuid, String, String, String)> = native::query_as(
+			&Query::select()
+				.column(("prep","subnode")).column(("prep","tenant")).column(("prep","node"))
+				.expr_as(field(&["migration_id"]),Alias::new("migration_id"))
+				.from_as(Alias::new("subnode_journal_events"), Alias::new("prep"))
+	            .inner_join(Alias::new("threads"),Expr::col(("threads","id")).equals(("prep","subnode")))
+	            .and_where(Expr::col(("threads","deleted_at")).is_null())
+	            .and_where(Expr::col(("threads","archived_at")).is_null())
+				.and_where(Expr::col(("prep","dedup_key")).like(format!("{PART_KEY_PREFIX}%")))
+				.and_where(field(&["phase","phase"]).eq("prepared"))
+				.and_where(Expr::exists(settled).not())
+				// Rotate a bounded set so an unreachable coordinator cannot starve others.
+				.order_by_expr(SimpleExpr::FunctionCall("random".into_iden(),vec![]),Order::Asc)
+				.limit(4)
+				.to_string(PostgresQueryBuilder),
+		)
+		.columns(&["subnode", "tenant", "node", "migration_id"])
+		.fetch_all(f.store.pool.in_scope_with(outside, scope))
+		.await?;
+		for (subnode, tenant, node, id) in rows {
+			let Ok(local) = NodeName::parse(&node) else {
+				tracing::warn!(%subnode,"Invalid Node in pending migration");
+				continue;
+			};
+			if let Err(error) =
+				reread_from_coordinator(outside, f, &tenant, &local, subnode, &id).await
+			{
+				tracing::warn!(%subnode, %error, "Node migration decision remains pending");
+			}
 		}
-	}
-	Ok(())
+		Ok(())
+	}))
+	.await
 }
 
 /// Participant recovery helper: re-read the durable decision from the
 /// authenticated coordinator Node over Federation and apply it locally.
 /// Never holds a database transaction open across the network call.
 pub(crate) async fn reread_from_coordinator(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	tenant: &str,
 	local_node: &NodeName,
@@ -885,33 +897,33 @@ pub(crate) async fn reread_from_coordinator(
 	migration_id: &str,
 ) -> Result<domain::ParticipantRecord> {
 	let scope = TenancyScope::tenant(tenant)?;
-	let (coordinator, plan_digest) = {
-		let mut tx = f.store.pool.begin(&scope).await?;
-		Authorization::load_with_mode(&mut tx, tenant, true).await?;
-		crate::transactions::gate::read_in(&mut tx).await?;
-		let (_, state) = load_journal_state(&mut *tx, subnode).await?;
-		let record = state
-			.node_migrations
-			.participant
-			.get(migration_id)
-			.ok_or_else(|| Error::NotFound("Participant migration preparation".into()))?;
-		if record.participant != f.config.deployment.node(local_node.clone())
-			|| !peer_registration_allows(
-				&mut *tx,
-				&f.config.deployment,
-				tenant,
-				local_node.as_str(),
-				&record.coordinator,
-			)
-			.await?
-		{
-			return Err(Error::Forbidden);
-		}
-		let coord = record.coordinator.clone();
-		let digest = record.plan_digest.clone();
-		tx.commit().await?;
-		(coord, digest)
-	};
+	let (coordinator, plan_digest) = f
+		.store
+		.pool
+		.scoped_with(outside, &scope, async |tx| {
+			Authorization::load_with_mode(&mut *tx, tenant, true).await?;
+			crate::transactions::gate::read_in(&mut *tx).await?;
+			let (_, state) = load_journal_state(&mut **tx, subnode).await?;
+			let record = state
+				.node_migrations
+				.participant
+				.get(migration_id)
+				.ok_or_else(|| Error::NotFound("Participant migration preparation".into()))?;
+			if record.participant != f.config.deployment.node(local_node.clone())
+				|| !peer_registration_allows(
+					&mut **tx,
+					&f.config.deployment,
+					tenant,
+					local_node.as_str(),
+					&record.coordinator,
+				)
+				.await?
+			{
+				return Err(Error::Forbidden);
+			}
+			Ok((record.coordinator.clone(), record.plan_digest.clone()))
+		})
+		.await?;
 
 	let sender = Sender {
 		node: Some(local_node.clone()),
@@ -935,7 +947,7 @@ pub(crate) async fn reread_from_coordinator(
 		));
 	}
 
-	batch::transaction!(&f.store.pool, &scope, async |tx| {
+	batch::transaction_with!(outside, &f.store.pool, &scope, async |tx| {
 		Authorization::load_with_mode(&mut *tx, tenant, true).await?;
 		crate::transactions::gate::read_in(&mut *tx).await?;
 		apply_participant_decision_in(

@@ -15,44 +15,49 @@ impl Harness {
 		crate::database::labels::work("step", self.step_once()).await
 	}
 	async fn step_once(&self) -> Result<bool> {
-		let leases = crate::bootstrap::worker_leases(&self.federation.store);
-		let terminal = crate::bootstrap::terminal_repository(&self.federation);
-		if aidash_harness::execution::failure_once(
-			&terminal,
-			&leases,
-			self.federation.config.lease_seconds,
-		)
-		.await?
-		{
-			return Ok(true);
-		}
-		if aidash_harness::execution::terminal::pending(&terminal).await? {
-			return Ok(true);
-		}
-		// Admitted before the claim, so a step never waits for connections
-		// while it holds a Run (ADR 0153).
-		let _admitted = self.federation.store.step_admission.admit().await;
-		let visibility = VisibilityEpoch::begin_for(&self.federation.store, "step").await?;
-		let token = Uuid::new_v4();
-		let started = tokio::time::Instant::now();
-		let Some(run) = self
-			.federation
-			.store
-			.lease_run(token, self.federation.config.lease_seconds)
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			let leases = Arc::new(crate::bootstrap::worker_leases(&self.federation.store));
+			let terminal = crate::bootstrap::terminal_repository(&self.federation);
+			if aidash_harness::execution::failure_once(
+				outside,
+				&terminal,
+				leases.clone(),
+				self.federation.config.lease_seconds,
+			)
 			.await?
-		else {
-			return Ok(false);
-		};
-		aidash_harness::execution::timings::with_lease(
-			started.elapsed(),
-			self.advance_leased(run, token, visibility),
-		)
+			{
+				return Ok(true);
+			}
+			if aidash_harness::execution::terminal::pending(&terminal).await? {
+				return Ok(true);
+			}
+			// Admitted before the claim, so a step never waits for connections
+			// while it holds a Run (ADR 0153).
+			let _admitted = self.federation.store.step_admission.admit().await;
+			let visibility = VisibilityEpoch::begin_for(&self.federation.store, "step").await?;
+			let token = Uuid::new_v4();
+			let started = tokio::time::Instant::now();
+			let Some(run) = self
+				.federation
+				.store
+				.lease_run(token, self.federation.config.lease_seconds)
+				.await?
+			else {
+				return Ok(false);
+			};
+			aidash_harness::execution::timings::with_lease(
+				started.elapsed(),
+				self.advance_leased(outside, run, token, visibility),
+			)
+			.await
+		}))
 		.await
 	}
 
 	/// The caller has committed the lease and, for notifications, its disposition.
 	pub(crate) async fn advance_leased(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: Run,
 		token: Uuid,
 		visibility: VisibilityEpoch,
@@ -64,15 +69,16 @@ impl Harness {
 			.await
 			.unwrap_or_else(|_| crate::apps::execution::repositories::worker::claimed());
 		let scope = crate::bootstrap::worker_step(&self.federation, run, visibility);
-		let leases = crate::bootstrap::worker_leases(&self.federation.store);
+		let leases = Arc::new(crate::bootstrap::worker_leases(&self.federation.store));
 		self.federation
 			.store
 			.pool
 			.operation(&tenancy, || {
 				crate::authorization::access::audit_worker_step(async {
 					aidash_harness::execution::advance(
+						outside,
 						scope,
-						&leases,
+						leases,
 						token,
 						self.federation.config.lease_seconds,
 					)
@@ -88,14 +94,18 @@ impl Harness {
 		&self,
 		stopping: tokio::sync::watch::Receiver<bool>,
 	) -> Result<()> {
-		aidash_harness::execution::deliver_terminal_until(
-			Arc::new(crate::bootstrap::terminal_repository(&self.federation)),
-			Arc::new(crate::bootstrap::worker_leases(&self.federation.store)),
-			self.federation.config.lease_seconds,
-			stopping,
-		)
+		crate::database::run_owner(crate::database::run_root(async move |outside| {
+			aidash_harness::execution::deliver_terminal_until(
+				outside,
+				Arc::new(crate::bootstrap::terminal_repository(&self.federation)),
+				Arc::new(crate::bootstrap::worker_leases(&self.federation.store)),
+				self.federation.config.lease_seconds,
+				stopping,
+			)
+			.await
+			.map_err(Into::into)
+		}))
 		.await
-		.map_err(Into::into)
 	}
 
 	pub async fn run_worker(&self) -> Result<()> {
@@ -113,16 +123,20 @@ impl Harness {
 			crate::activation::Settings::from_env()?,
 			true,
 		);
-		aidash_harness::execution::run_worker(
-			activation,
-			Arc::new(crate::bootstrap::activation_repository(self.clone())),
-			Arc::new(crate::bootstrap::terminal_repository(&self.federation)),
-			Arc::new(crate::bootstrap::worker_leases(&self.federation.store)),
-			self.federation.config.lease_seconds,
-			stopping,
-		)
+		crate::database::run_owner(crate::database::run_root(async move |outside| {
+			aidash_harness::execution::run_worker(
+				outside,
+				activation,
+				Arc::new(crate::bootstrap::activation_repository(self.clone())),
+				Arc::new(crate::bootstrap::terminal_repository(&self.federation)),
+				Arc::new(crate::bootstrap::worker_leases(&self.federation.store)),
+				self.federation.config.lease_seconds,
+				stopping,
+			)
+			.await
+			.map_err(Into::into)
+		}))
 		.await
-		.map_err(Into::into)
 	}
 }
 

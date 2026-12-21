@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 #[path = "access/auxiliary.rs"]
 mod auxiliary;
-pub(crate) use auxiliary::{audit_worker_step, before_effect as before_worker_effect};
+pub(crate) use auxiliary::{StepHandle, audit_worker_step, before_effect as before_worker_effect};
 
 #[path = "access/drive.rs"]
 mod drive;
@@ -737,6 +737,66 @@ impl Access {
 			action: action.into(),
 		}
 	}
+	/// Open an `Access` transaction under `outside`, run `work`, commit on `Ok`
+	/// or roll back (preserving durable denials) on `Err`, and confirm physical
+	/// transaction disposal before running any post-commit hooks on `outside`
+	/// (ADR 0234).
+	pub async fn scoped<T>(
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		identity: &SubjectIdentity,
+		work: impl for<'a> AsyncFnOnce(&'a mut Self) -> Result<T>,
+	) -> Result<T> {
+		Self::scoped_with_setup(
+			outside,
+			async || Ok(Some(Self::begin_with_lock(store, identity, false).await?)),
+			work,
+		)
+		.await
+		.map(|value| value.expect("ordinary Access::scoped always opens"))
+	}
+
+	/// Variant of [`Self::scoped`] allowing a caller-supplied setup phase (for
+	/// example `access_for_run` binding a worker grant or proof mode) while
+	/// guaranteeing disposal and post-commit hook ordering on `outside`.
+	pub(crate) async fn scoped_with_setup<T>(
+		outside: &mut aidash_application::OutsideTx,
+		setup: impl AsyncFnOnce() -> Result<Option<Self>>,
+		work: impl for<'a> AsyncFnOnce(&'a mut Self) -> Result<T>,
+	) -> Result<Option<T>> {
+		let (value, starts) =
+			crate::database::native::with_disposal_fence(outside, "Access::scoped", async || {
+				let mut access = match setup().await {
+					Ok(Some(access)) => access,
+					Ok(None) => return (Ok((None, None)), true),
+					Err(error) => {
+						let disposed = !crate::database::native::is_unconfirmed_disposal(&error);
+						return (Err(error), disposed);
+					}
+				};
+				let outcome = work(&mut access).await;
+				let starts = if outcome.is_ok() {
+					access.tx.queue_starts.take()
+				} else {
+					access.tx.queue_starts = None;
+					None
+				};
+				let tx = access.tx.take();
+				let (completed, disposed) = access.complete_disposing(tx, outcome).await;
+				let starts = if completed.is_ok() && disposed {
+					starts
+				} else {
+					None
+				};
+				(completed.map(|value| (Some(value), starts)), disposed)
+			})
+			.await?;
+		if let Some(starts) = starts {
+			Box::pin(starts.after_commit(outside)).await;
+		}
+		Ok(value)
+	}
+
 	pub async fn begin(store: &Store, identity: &SubjectIdentity) -> Result<Self> {
 		Self::begin_with_lock(store, identity, false).await
 	}
@@ -1299,7 +1359,12 @@ impl Access {
 		previous.commit().await?;
 		self.written_decisions();
 		if let Some(starts) = starts {
-			starts.after_commit().await;
+			crate::database::provider_io::isolated_root(move |outside| {
+				Box::pin(async move {
+					starts.after_commit(outside).await;
+				})
+			})
+			.await;
 		}
 		Ok(())
 	}
@@ -2080,9 +2145,15 @@ impl Access {
 	pub async fn finish<T>(mut self, result: Result<T>) -> Result<T> {
 		let starts = self.tx.queue_starts.take();
 		let tx = self.tx.take();
-		let value = self.complete(tx, result).await?;
-		if let Some(starts) = starts {
-			starts.after_commit().await;
+		let (value, disposed) = self.complete_disposing(tx, result).await;
+		let value = value?;
+		if disposed && let Some(starts) = starts {
+			crate::database::provider_io::isolated_root(move |outside| {
+				Box::pin(async move {
+					starts.after_commit(outside).await;
+				})
+			})
+			.await;
 		}
 		Ok(value)
 	}
@@ -2091,7 +2162,7 @@ impl Access {
 	/// suspend to commit. Apply the same rollback and denial rules as finish.
 	pub(super) async fn reject_worker(&mut self, error: Error) -> Result<()> {
 		let tx = self.tx.take();
-		let rejected = self.complete(tx, Err(error)).await;
+		let rejected = self.complete_disposing(tx, Err(error)).await.0;
 		// Unlike finish, a failed resume leaves this Access in the Guard.
 		// A later attempt must not reuse decisions from the rejected lease.
 		self.pending_decisions.clear();
@@ -2110,11 +2181,11 @@ impl Access {
 		Ok(NativeAccess { access: self })
 	}
 
-	async fn complete<T>(
+	async fn complete_disposing<T>(
 		&mut self,
 		tx: Option<crate::database::native::Transaction>,
 		result: Result<T>,
-	) -> Result<T> {
+	) -> (Result<T>, bool) {
 		// An abandoned reader may already have denied an operation. Detect
 		// its poison before taking the rows for a commit that cannot succeed.
 		let result = result.and_then(|value| {
@@ -2123,18 +2194,43 @@ impl Access {
 			}
 			Ok(value)
 		});
+		let mut disposed = true;
 		if result.is_ok() {
-			let mut tx =
-				tx.ok_or_else(|| Error::Conflict("authorization transaction is suspended".into()))?;
+			let mut tx = match tx {
+				Some(tx) => tx,
+				None => {
+					return (
+						Err(Error::Conflict(
+							"authorization transaction is suspended".into(),
+						)),
+						true,
+					);
+				}
+			};
 			let rows = Self::take_decisions(&mut self.pending_decisions);
-			AuthorizationDecision::append_unrecorded(tx.as_mut(), &self.identity.tenant, rows)
-				.await?;
-			tx.commit().await?;
+			if let Err(error) =
+				AuthorizationDecision::append_unrecorded(tx.as_mut(), &self.identity.tenant, rows)
+					.await
+			{
+				disposed = match tx.rollback().await {
+					Ok(()) => true,
+					Err(rollback_error) => {
+						tracing::warn!(%rollback_error, "rolling back after audit append failure failed");
+						false
+					}
+				};
+				return (Err(error), disposed);
+			}
+			if let Err(error) = tx.commit().await {
+				disposed = !crate::database::native::is_unconfirmed_disposal(&error);
+				return (Err(error), disposed);
+			}
 		} else {
 			if let Some(tx) = tx
 				&& let Err(error) = tx.rollback().await
 			{
 				// Keep the operation's cause and still attempt a durable denial.
+				disposed = false;
 				tracing::warn!(%error, "rolling back a failed authority operation failed");
 			}
 			// A denied decision survives whatever error the caller ends with, so a refusal that
@@ -2153,20 +2249,43 @@ impl Access {
 						| Error::RunHidden(_))
 				) {
 				// Denials survive rollback with the evaluated policy revision.
-				let mut audit = self.pool.begin_audit(&self.identity.tenancy()?).await?;
+				let scope = match self.identity.tenancy() {
+					Ok(scope) => scope,
+					Err(error) => return (Err(error), disposed),
+				};
+				let mut audit = match self.pool.begin_audit(&scope).await {
+					Ok(audit) => audit,
+					Err(error) => {
+						if crate::database::native::is_unconfirmed_disposal(&error) {
+							disposed = false;
+						}
+						return (Err(error), disposed);
+					}
+				};
 				let rows = Self::take_decisions(&mut self.pending_decisions);
-				AuthorizationDecision::append_unrecorded(
+				if let Err(error) = AuthorizationDecision::append_unrecorded(
 					audit.as_mut(),
 					&self.identity.tenant,
 					rows,
 				)
-				.await?;
-				audit.commit().await?;
+				.await
+				{
+					if audit.rollback().await.is_err() {
+						disposed = false;
+					}
+					return (Err(error), disposed);
+				}
+				if let Err(error) = audit.commit().await {
+					if crate::database::native::is_unconfirmed_disposal(&error) {
+						disposed = false;
+					}
+					return (Err(error), disposed);
+				}
 			}
 		}
 		// The audit rule above looked at the original error; the caller sees
 		// which Node could not answer.
-		result.map_err(|error| self.named(error))
+		(result.map_err(|error| self.named(error)), disposed)
 	}
 }
 

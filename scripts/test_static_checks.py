@@ -1556,7 +1556,10 @@ class OutsideTxRootsTests(unittest.TestCase):
             "use crate::database::run_root;\n"
             "async fn check() { run_root(async |_| {}).await; }\n",
         )
-        self.assertEqual(static_checks.check_outside_tx_roots(tree.root), [])
+        self.assertEqual(
+            static_checks.check_outside_tx_roots(tree.root, run_root_sites={}),
+            [],
+        )
 
     def test_second_loan_inside_transaction_closure_is_rejected(self):
         tree = self.base_tree()
