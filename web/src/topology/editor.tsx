@@ -1,5 +1,5 @@
 import { DocumentField } from "./saved";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ApiError } from "../transport";
 import { useI18n } from "../ui";
 import { editableDocument, emptyDocument } from "./edit-model";
@@ -64,6 +64,15 @@ export function ThreadEditor({
         ),
       ),
     );
+  useEffect(() => {
+    setHolds(
+      Object.fromEntries(
+        (snapshot.work_queues ?? []).flatMap((q) =>
+          q.breaker_hold ? [[q.queue, q.breaker_hold]] : [],
+        ),
+      ),
+    );
+  }, [snapshot.work_queues]);
   const parsedDoc = editableDocument(text) ?? base?.document ?? emptyDocument;
   const migrationErrors = draftMigration
     ? validateMigrationDraft(draftMigration, baseWorkPieces, parsedDoc)

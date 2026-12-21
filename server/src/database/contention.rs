@@ -155,7 +155,9 @@ pub(crate) struct Holder {
 	/// `None` when the sampling role may not see that backend's details.
 	pub application_name: Option<String>,
 	pub state: Option<String>,
-	pub held_seconds: Option<f64>,
+	/// Seconds since the holding backend's transaction started (`xact_start`),
+	/// not necessarily how long it held this specific row lock.
+	pub holder_transaction_age_seconds: Option<f64>,
 }
 
 /// The outcome of one holder sample.
@@ -226,6 +228,13 @@ pub(crate) fn sample_holder(pool: &Pool, scope: &TenancyScope, table: &'static s
 	}));
 }
 
+fn key_column(table: &'static str) -> &'static str {
+	match table {
+		"card_heads" => "card_id",
+		_ => "id",
+	}
+}
+
 async fn holders(
 	pool: &Pool,
 	scope: &TenancyScope,
@@ -237,7 +246,7 @@ async fn holders(
 		&Query::select()
 			.expr(Expr::cust("xmax::text"))
 			.from(Alias::new(table))
-			.and_where(Expr::col("id").eq(Expr::value(row)))
+			.and_where(Expr::col(Alias::new(key_column(table))).eq(Expr::value(row)))
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_optional(&mut *tx)
@@ -246,21 +255,27 @@ async fn holders(
 		tx.rollback().await?;
 		return Ok(Vec::new());
 	};
-	// A single locker leaves its transaction id in `xmax`; several share
-	// lockers leave a MultiXact id. Try the plain id first.
-	let mut found = activity(&mut tx, &xmax, false).await?;
-	if found.is_empty() {
-		tx.savepoint("contention_multixact").await?;
-		match activity(&mut tx, &xmax, true).await {
-			Ok(members) => {
-				found = members;
-				tx.release_savepoint("contention_multixact").await?;
-			}
-			// Not a MultiXact id, or one already gone: the holder ended.
-			Err(_) => tx.rollback_to_savepoint("contention_multixact").await?,
+	// XIDs and MultiXact IDs are distinct numeric namespaces. Check both
+	// namespaces and report ambiguous (empty) if both match distinct live
+	// transactions rather than attributing an unrelated transaction.
+	let plain = activity(&mut tx, &xmax, false).await?;
+	tx.savepoint("contention_multixact").await?;
+	let multi = match activity(&mut tx, &xmax, true).await {
+		Ok(members) => {
+			tx.release_savepoint("contention_multixact").await?;
+			members
 		}
-	}
+		Err(_) => {
+			tx.rollback_to_savepoint("contention_multixact").await?;
+			Vec::new()
+		}
+	};
 	tx.rollback().await?;
+	let found = match (plain.is_empty(), multi.is_empty()) {
+		(false, true) => plain,
+		(true, false) => multi,
+		_ => Vec::new(),
+	};
 	Ok(found)
 }
 
@@ -269,28 +284,41 @@ async fn activity(
 	xmax: &str,
 	multixact: bool,
 ) -> crate::Result<Vec<Holder>> {
-	let xids = if multixact {
-		"(SELECT m.xid::text FROM pg_get_multixact_members($1::text::xid) m)"
+	// Join pg_locks on transactionid so savepoint subtransaction XIDs resolve
+	// to their owning backend PID even when backend_xid holds only the top-level XID.
+	let xid_predicate = if multixact {
+		Expr::cust_with_values(
+			"l.transactionid::text IN (SELECT m.xid::text FROM pg_get_multixact_members($1::text::xid) m)",
+			[xmax],
+		)
 	} else {
-		"(SELECT $1::text)"
+		Expr::cust_with_values("l.transactionid::text = $1", [xmax])
 	};
-	// Reinhardt Query cannot express a set-returning function in a sub-select;
-	// this reads catalog views only.
-	let sql = format!(
-		"SELECT a.application_name, a.state, \
-		 EXTRACT(EPOCH FROM clock_timestamp() - a.xact_start)::float8 AS held_seconds \
-		 FROM pg_stat_activity a WHERE a.backend_xid::text IN {xids}"
-	);
-	let rows = super::native::query(&sql)
-		.bind(xmax)
-		.fetch_all(&mut **tx)
-		.await?;
+	let sql = Query::select()
+		.distinct()
+		.column((Alias::new("a"), Alias::new("application_name")))
+		.column((Alias::new("a"), Alias::new("state")))
+		.expr_as(
+			Expr::cust("EXTRACT(EPOCH FROM clock_timestamp() - a.xact_start)::float8"),
+			Alias::new("holder_transaction_age_seconds"),
+		)
+		.from_as(Alias::new("pg_locks"), Alias::new("l"))
+		.inner_join(
+			(Alias::new("pg_stat_activity"), Alias::new("a")),
+			Expr::col((Alias::new("a"), Alias::new("pid")))
+				.equals((Alias::new("l"), Alias::new("pid"))),
+		)
+		.and_where(Expr::col((Alias::new("l"), Alias::new("locktype"))).eq("transactionid"))
+		.and_where(Expr::col((Alias::new("l"), Alias::new("granted"))).eq(true))
+		.and_where(xid_predicate)
+		.to_string(PostgresQueryBuilder);
+	let rows = super::native::query(&sql).fetch_all(&mut **tx).await?;
 	rows.iter()
 		.map(|row| {
 			Ok(Holder {
 				application_name: row.try_get("application_name")?,
 				state: row.try_get("state")?,
-				held_seconds: row.try_get("held_seconds")?,
+				holder_transaction_age_seconds: row.try_get("holder_transaction_age_seconds")?,
 			})
 		})
 		.collect()

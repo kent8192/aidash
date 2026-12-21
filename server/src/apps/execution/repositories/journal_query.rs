@@ -167,6 +167,11 @@ impl JournalSessions for Admission<'_> {
 		if run != self.run {
 			return Err(Error::Forbidden);
 		}
+		// Persisted pre-ADR-0237 legacy sessions lack `"profile": "journal_eval"`;
+		// treat them as absent so the caller creates a fresh isolated session.
+		if self.record.data["profile"] != "journal_eval" {
+			return Ok(None);
+		}
 		let Some(id) = self.record.data["session_id"].as_str() else {
 			return Ok(None);
 		};
@@ -214,8 +219,9 @@ async fn stop_session(
 	record: &Record,
 	session: Uuid,
 ) -> Result<bool> {
+	// Legacy pre-ADR-0237 sessions have no isolated Runner pod to stop.
 	if record.data["profile"] != "journal_eval" {
-		return Ok(false);
+		return Ok(true);
 	}
 	isolated::stop(transport, session, &record.data).await
 }

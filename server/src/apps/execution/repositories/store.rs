@@ -6538,6 +6538,7 @@ async fn wake_for_context_retry(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	run: &RunMetadata,
+	already_woken_cards: &[Uuid],
 ) -> Result<()> {
 	let creators = Query::select()
 		.column("source_run_id")
@@ -6552,24 +6553,27 @@ async fn wake_for_context_retry(
 		.and_where(Expr::col("resource_kind").eq("delegated_task"))
 		.and_where(Expr::col("resource_id").eq(Expr::value(run.task_id)))
 		.to_owned();
-	let recipients: Vec<Uuid> = crate::database::native::query_scalar(
-		&Query::select()
-			.column("id")
-			.from("task_executions")
-			.and_where(Expr::col("tenant").eq(tenant))
-			.and_where(Expr::col("id").ne(Expr::value(run.id)))
-			.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
-			.and_where(Expr::col("control").ne("CANCELLED"))
-			.and_where(
-				Expr::col("id")
-					.in_subquery(creators)
-					.or(Expr::col("id").in_subquery(delegators)),
-			)
-			.order_by("id", reinhardt::query::Order::Asc)
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_all(&mut *tx)
-	.await?;
+	let mut query = Query::select();
+	query
+		.column("id")
+		.from("task_executions")
+		.and_where(Expr::col("tenant").eq(tenant))
+		.and_where(Expr::col("id").ne(Expr::value(run.id)))
+		.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
+		.and_where(Expr::col("control").ne("CANCELLED"))
+		.and_where(
+			Expr::col("id")
+				.in_subquery(creators)
+				.or(Expr::col("id").in_subquery(delegators)),
+		)
+		.order_by("id", reinhardt::query::Order::Asc);
+	if !already_woken_cards.is_empty() {
+		query.and_where(Expr::col("thread_id").is_not_in(already_woken_cards.iter().copied()));
+	}
+	let recipients: Vec<Uuid> =
+		crate::database::native::query_scalar(&query.to_string(PostgresQueryBuilder))
+			.scalar_all(&mut *tx)
+			.await?;
 	// Append only. The recipient consumes this generation with its persisted
 	// Thread event cursor. Never change Task status or lock a recipient inbox.
 	let reason = format!(
@@ -6852,7 +6856,8 @@ impl Store {
 		if changed == 0 {
 			return Err(Error::Conflict("worker lease lost".into()));
 		}
-		let wake = if active {
+		let mut intervention = intervention;
+		let (canonical_intervention_id, wake) = if active {
 			use aidash_domain::intervention::{Kind, Recovery};
 			// The status refresher only enumerates live dashboard origins. A
 			// suspension instead needs explicit administrator opt-in (ADR 0132).
@@ -6865,14 +6870,43 @@ impl Store {
 				Kind::AccountSuspended => Recovery::identity(kind, false),
 				_ => Recovery::NeedsDecision(kind),
 			};
-			super::interventions::transition(&mut *tx, run.id, recovery, reason).await?
+			let preferred_id = intervention.as_ref().map(|(_, details)| details.id);
+			super::interventions::transition_with_id(
+				&mut *tx,
+				run.id,
+				recovery,
+				reason,
+				preferred_id,
+			)
+			.await?
 		} else {
-			super::interventions::PostCommitWakes::empty()
+			(None, super::interventions::PostCommitWakes::empty())
 		};
+		if let (Some(canonical_id), Some((_, details))) =
+			(canonical_intervention_id, intervention.as_mut())
+			&& details.id != canonical_id
+		{
+			details.id = canonical_id;
+			let update_id = Query::update()
+				.table(Alias::new("task_executions"))
+				.value_expr(
+					Alias::new("pending"),
+					SimpleExpr::CustomWithExpr(
+						"jsonb_set(pending, '{recovery,context_retry_intervention,id}', ?::jsonb, true)".to_owned(),
+						vec![Expr::value(json!(canonical_id)).into()],
+					),
+				)
+				.and_where(Expr::col("id").eq(Expr::value(run.id)))
+				.to_string(PostgresQueryBuilder);
+			crate::database::native::query(&update_id)
+				.execute(&mut *tx)
+				.await?;
+		}
 		crate::apps::execution::models::RunLease::release(tx.as_mut(), run.id, worker).await?;
 		super::outages::detach(tx.as_mut(), run.id).await?;
 		if let Some((tenant, _)) = &intervention {
-			wake_for_context_retry(tx.as_mut(), tenant, &run).await?;
+			let cards = wake.cards();
+			wake_for_context_retry(tx.as_mut(), tenant, &run, &cards).await?;
 		}
 		self.run_event(
 			&mut tx,

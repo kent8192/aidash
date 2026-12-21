@@ -916,8 +916,10 @@ impl Saved {
 		let change = match change {
 			Change::Stopped {
 				scope:
-					scope
-					@ (journal::Stop::Subnode | journal::Stop::Parent | journal::Stop::Orphaned(_)),
+					scope @ (journal::Stop::Subnode
+					| journal::Stop::Parent
+					| journal::Stop::Orphaned(_)
+					| journal::Stop::Item { .. }),
 				reason,
 			} => {
 				let deferred = effects::deferred(tx, &self.state, &scope).await?;

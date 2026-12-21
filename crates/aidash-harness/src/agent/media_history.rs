@@ -348,7 +348,7 @@ pub(super) async fn replay(
 			}
 		};
 		let cost = media::cost(&parts);
-		if cost.bytes > 0 && !limits.admit(cost) {
+		if (cost.images > 0 || cost.bytes > 0) && !limits.admit(cost) {
 			replay.omit_through(
 				residents[eviction_start(residents.len(), index)].0.key,
 				pending,

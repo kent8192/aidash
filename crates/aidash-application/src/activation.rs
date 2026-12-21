@@ -4,7 +4,7 @@ use aidash_domain::{
 	FailureTarget, Run, RunControl, RunState, WaitingState,
 	activation::{Envelope, QuarantineReason},
 	run_state::{
-		ApprovalRef, LEASE_RECOVERY_LIMIT, PersistedCapability, RawRun, StateRequirements,
+		ApprovalRef, LEASE_RECOVERY_LIMIT, PersistedCapability, RawRun, StateRequirements, WaitKind,
 	},
 };
 use chrono::{DateTime, Utc};
@@ -53,6 +53,14 @@ pub async fn due(
 ) -> Result<Option<DateTime<Utc>>> {
 	let m = &raw.metadata;
 	if m.phase.is_terminal() || m.control == RunControl::Paused {
+		return Ok(None);
+	}
+	// A Run in Settle Wait belongs to its Card Writer, even when cancelled (#1847, ADR 0222).
+	if m.causes
+		.current_wait
+		.as_ref()
+		.is_some_and(|w| w.kind == WaitKind::Settle)
+	{
 		return Ok(None);
 	}
 	if m.lease_owner.is_some()

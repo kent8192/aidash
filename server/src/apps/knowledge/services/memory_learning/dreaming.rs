@@ -267,7 +267,7 @@ pub(super) async fn configure(
 	} else {
 		None
 	};
-	save(
+	let saved = save(
 		access,
 		&owner,
 		update.expected_revision,
@@ -275,7 +275,24 @@ pub(super) async fn configure(
 		limit,
 		choice.as_ref().map(|(s, p)| (*s, p)),
 	)
-	.await
+	.await?;
+	if matches!(update.scope, Target::Tenant) && update.enabled {
+		// Queue existing active Node topics for Tenant distillation so enabling
+		// Tenant Dreaming backfills already-synthesized shareable topics (#2020).
+		let query = Query::update()
+			.table("memory_documents")
+			.value_expr(
+				Alias::new("metadata"),
+				Expr::cust("jsonb_set(metadata, '{rebuild}', 'true'::jsonb, true)"),
+			)
+			.and_where(Expr::col("tenant").eq(access.tenant.as_str()))
+			.and_where(Expr::col("scope_kind").eq("node"))
+			.and_where(Expr::col("revoked").eq(false))
+			.and_where(Expr::col("doc_kind").eq("topic"))
+			.to_string(PostgresQueryBuilder);
+		native::query(&query).execute(&mut **access.tx).await?;
+	}
+	Ok(saved)
 }
 
 pub(crate) async fn sharing(access: &mut Access, node: &NodeName) -> Result<(bool, bool)> {

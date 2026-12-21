@@ -118,6 +118,10 @@ pub struct RecordedVerdict {
 	pub targets: BTreeSet<String>,
 }
 
+const fn default_parse_attempts() -> u8 {
+	1
+}
+
 /// Six-state observation of physical settlement durability (ADR 0238).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -127,7 +131,14 @@ pub enum SettlementObservation {
 	/// Dispatch was authorized or crashed between reply and storage; auto-resend is forbidden.
 	InFlightUnknown { attempt_index: u8 },
 	/// An unparseable JSON reply was confirmed and settled.
-	MalformedResponse { attempt_index: u8, detail: String },
+	/// `parse_attempts` counts malformed replies observed for this logical
+	/// judgment including this one, independent of prior provider failures.
+	MalformedResponse {
+		attempt_index: u8,
+		#[serde(default = "default_parse_attempts")]
+		parse_attempts: u8,
+		detail: String,
+	},
 	/// A valid verdict is durable; retries may only apply it.
 	VerdictRecorded(RecordedVerdict),
 	/// A typed provider failure occurred.
@@ -196,10 +207,11 @@ pub fn reconcile_settlement(
 		}
 		SettlementObservation::MalformedResponse {
 			attempt_index,
+			parse_attempts,
 			detail,
-		} => match attempt_index
-			.checked_add(1)
-			.filter(|&next| next < max_parse_attempts)
+		} => match (*parse_attempts < max_parse_attempts)
+			.then(|| attempt_index.checked_add(1))
+			.flatten()
 		{
 			Some(next_attempt_index) => SettlementDirective::RetryParse {
 				next_attempt_index,
@@ -294,6 +306,7 @@ mod tests {
 			reconcile_settlement(
 				&SettlementObservation::MalformedResponse {
 					attempt_index: 0,
+					parse_attempts: 1,
 					detail: "bad json".into(),
 				},
 				DEFAULT_MAX_PARSE_ATTEMPTS
@@ -307,12 +320,56 @@ mod tests {
 			reconcile_settlement(
 				&SettlementObservation::MalformedResponse {
 					attempt_index: 1,
+					parse_attempts: 2,
 					detail: "bad json again".into(),
 				},
 				DEFAULT_MAX_PARSE_ATTEMPTS
 			),
 			SettlementDirective::FailJudgment {
 				attempt_index: 1,
+				..
+			}
+		));
+		// A provider outage on attempt 0 does not consume parse retry budget.
+		assert_eq!(
+			reconcile_settlement(
+				&SettlementObservation::ProviderFailure {
+					attempt_index: 0,
+					kind: ProviderFailureKind::Outage,
+					retryable: true,
+				},
+				DEFAULT_MAX_PARSE_ATTEMPTS
+			),
+			SettlementDirective::RetryProviderFailure {
+				next_attempt_index: 1,
+				kind: ProviderFailureKind::Outage,
+			}
+		);
+		assert_eq!(
+			reconcile_settlement(
+				&SettlementObservation::MalformedResponse {
+					attempt_index: 1,
+					parse_attempts: 1,
+					detail: "first malformed after outage".into(),
+				},
+				DEFAULT_MAX_PARSE_ATTEMPTS
+			),
+			SettlementDirective::RetryParse {
+				next_attempt_index: 2,
+				detail: "first malformed after outage".into(),
+			}
+		);
+		assert!(matches!(
+			reconcile_settlement(
+				&SettlementObservation::MalformedResponse {
+					attempt_index: 2,
+					parse_attempts: 2,
+					detail: "second malformed after outage".into(),
+				},
+				DEFAULT_MAX_PARSE_ATTEMPTS
+			),
+			SettlementDirective::FailJudgment {
+				attempt_index: 2,
 				..
 			}
 		));

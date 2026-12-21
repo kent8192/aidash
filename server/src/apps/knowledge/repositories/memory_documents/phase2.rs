@@ -269,6 +269,8 @@ struct Input {
 	signal: Signal,
 	title: String,
 	contributing_nodes: BTreeSet<String>,
+	source_nodes: BTreeMap<Uuid, BTreeSet<String>>,
+	source_procedure: BTreeSet<Uuid>,
 	procedure_like: bool,
 	multi_task_like: bool,
 	tenant_dreaming_active: bool,
@@ -311,23 +313,40 @@ fn scoped_query(job: &Job) -> reinhardt::query::SelectStatement {
 	}
 	q
 }
-fn note_text_signals(input: &mut Input, learning: Option<&str>, text: &str) {
+fn note_text_signals(input: &mut Input, learning: Option<&str>, text: &str, refs: &Sources) {
 	if learning == Some("procedure") || aidash_domain::memory::tacit::is_procedure_text(text) {
 		input.procedure_like = true;
+		for r in refs {
+			input.source_procedure.insert(r.source_id);
+		}
 	}
 	if aidash_domain::memory::tacit::is_multi_task_text(text) {
 		input.multi_task_like = true;
 	}
 }
 
-fn note_origin_nodes(input: &mut Input, meta: &Value) {
+fn note_source_node(input: &mut Input, refs: &Sources, node: &str) {
+	if node.is_empty() {
+		return;
+	}
+	input.contributing_nodes.insert(node.to_owned());
+	for r in refs {
+		input
+			.source_nodes
+			.entry(r.source_id)
+			.or_default()
+			.insert(node.to_owned());
+	}
+}
+
+fn note_origin_nodes(input: &mut Input, meta: &Value, refs: &Sources) {
 	if let Some(node) = meta["origin_node"].as_str().filter(|s| !s.is_empty()) {
-		input.contributing_nodes.insert(node.to_owned());
+		note_source_node(input, refs, node);
 	}
 	if let Some(nodes) = meta["contributing_nodes"].as_array() {
 		for node in nodes.iter().filter_map(Value::as_str) {
 			if !node.is_empty() {
-				input.contributing_nodes.insert(node.to_owned());
+				note_source_node(input, refs, node);
 			}
 		}
 	}
@@ -424,13 +443,13 @@ async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
 					.or_else(|| meta["action"].as_str())
 					.unwrap_or(&doc.title)
 					.into();
-				note_origin_nodes(&mut input, meta);
+				note_origin_nodes(&mut input, meta, &refs);
 				let case = serde_json::from_value(meta["origin_case_id"].clone()).unwrap_or(doc.id);
 				let run = serde_json::from_value(meta["origin_run_id"].clone())?;
 				if let Some(facts) = meta["facts"].as_array() {
 					for fact in facts {
 						let text = fact["text"].as_str().ok_or(Error::Forbidden)?;
-						note_text_signals(&mut input, fact["learning"].as_str(), text);
+						note_text_signals(&mut input, fact["learning"].as_str(), text, &refs);
 						input.signal.episodes.push(Fact {
 							text: text.into(),
 							case,
@@ -440,7 +459,7 @@ async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
 						});
 					}
 				} else {
-					note_text_signals(&mut input, meta["learning"].as_str(), &doc.body);
+					note_text_signals(&mut input, meta["learning"].as_str(), &doc.body, &refs);
 					input.signal.episodes.push(Fact {
 						text: doc.body.clone(),
 						case,
@@ -529,14 +548,14 @@ async fn gather_node_inputs(tx: &mut Tx, job: &Job, input: &mut Input) -> Result
 				.into();
 		}
 		covered_nodes.insert(node_name.clone());
-		input.contributing_nodes.insert(node_name);
+		note_source_node(input, &refs, &node_name);
 		input.read.extend(&refs);
 		let case = serde_json::from_value(meta["origin_case_id"].clone()).unwrap_or(doc.id);
 		let run = serde_json::from_value(meta["origin_run_id"].clone())?;
 		if let Some(facts) = meta["facts"].as_array() {
 			for fact in facts {
 				let text = fact["text"].as_str().ok_or(Error::Forbidden)?;
-				note_text_signals(input, fact["learning"].as_str(), text);
+				note_text_signals(input, fact["learning"].as_str(), text, &refs);
 				input.signal.episodes.push(Fact {
 					text: text.into(),
 					case,
@@ -546,7 +565,7 @@ async fn gather_node_inputs(tx: &mut Tx, job: &Job, input: &mut Input) -> Result
 				});
 			}
 		} else {
-			note_text_signals(input, meta["learning"].as_str(), &doc.body);
+			note_text_signals(input, meta["learning"].as_str(), &doc.body, &refs);
 			input.signal.episodes.push(Fact {
 				text: doc.body.clone(),
 				case,
@@ -567,7 +586,7 @@ async fn gather_node_inputs(tx: &mut Tx, job: &Job, input: &mut Input) -> Result
 			if let Some(edits) = meta["edits"].as_array()
 				&& !edits.is_empty()
 			{
-				input.contributing_nodes.insert(node_name);
+				note_source_node(input, &refs, &node_name);
 				input.read.extend(&refs);
 				for edit in edits {
 					let (_, text, edit_refs): (String, String, Sources) =
@@ -575,7 +594,8 @@ async fn gather_node_inputs(tx: &mut Tx, job: &Job, input: &mut Input) -> Result
 					if !candidates::tenant_shareable(tx, &job.tenant, &doc, &edit_refs).await? {
 						continue;
 					}
-					note_text_signals(input, None, &text);
+					note_source_node(input, &edit_refs, &node_name);
+					note_text_signals(input, None, &text, &edit_refs);
 					input.read.extend(&edit_refs);
 					input.signal.episodes.push(Fact {
 						text,
@@ -610,7 +630,7 @@ async fn gather_node_inputs(tx: &mut Tx, job: &Job, input: &mut Input) -> Result
 			if clean.is_empty() {
 				continue;
 			}
-			note_text_signals(input, meta["learning"].as_str(), &clean);
+			note_text_signals(input, meta["learning"].as_str(), &clean, &refs);
 			input.signal.episodes.push(Fact {
 				text: clean,
 				case,
@@ -621,7 +641,7 @@ async fn gather_node_inputs(tx: &mut Tx, job: &Job, input: &mut Input) -> Result
 			pushed = true;
 		}
 		if pushed {
-			input.contributing_nodes.insert(node_name);
+			note_source_node(input, &refs, &node_name);
 			input.read.extend(&refs);
 			input.external_docs.push(doc);
 		}

@@ -198,7 +198,10 @@ pub(super) async fn learn(
 		None
 	};
 	let mut merged = Episode::default();
-	let mut published = BTreeSet::new();
+	let mut published: std::collections::BTreeMap<
+		(String, String, Option<String>),
+		(Uuid, i64, aidash_domain::memory::Content),
+	> = std::collections::BTreeMap::new();
 	let calls = bounds.max_model_calls.min(Answer::MAX_CALLS);
 	for (batch, group) in parts.chunks(PARALLELISM).enumerate() {
 		let mut pending = Vec::new();
@@ -279,18 +282,38 @@ pub(super) async fn learn(
 						&format!("closing:{index}"),
 					)?;
 					let mut changes = Vec::new();
-					for content in &episode.facts[before..] {
-						if !published.insert(content.text.clone()) {
-							continue;
+					for content in &episode.facts {
+						let key = (
+							content.text.clone(),
+							serde_json::to_string(&content.learning)?,
+							content
+								.occurred
+								.as_ref()
+								.map(serde_json::to_string)
+								.transpose()?,
+						);
+						if let Some((unit_id, revision, prev)) = published.get_mut(&key) {
+							if prev == content {
+								continue;
+							}
+							changes.push(Change::Correct {
+								id: *unit_id,
+								expected_revision: *revision,
+								content: content.clone(),
+							});
+							*revision += 1;
+							*prev = content.clone();
+						} else {
+							let id = crate::semantic::native_memory::request_id(
+								operation,
+								&format!("fact:{}", changes.len()),
+							)?;
+							changes.push(Change::Add {
+								id,
+								content: content.clone(),
+							});
+							published.insert(key, (id, 1, content.clone()));
 						}
-						let id = crate::semantic::native_memory::request_id(
-							operation,
-							&format!("fact:{}", changes.len()),
-						)?;
-						changes.push(Change::Add {
-							id,
-							content: content.clone(),
-						});
 					}
 					if !changes.is_empty() {
 						repository::mutate_versioned(

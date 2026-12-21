@@ -868,6 +868,10 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 		let mut completed = true;
 		// Start of the current line inside the buffered SSE event.
 		let mut line_start = 0usize;
+		// Track CRLF split across chunks, bare CR line endings, and a leading UTF-8 BOM.
+		let mut after_cr = false;
+		let mut bom_prefix = Vec::with_capacity(3);
+		let mut bom_checked = false;
 		'relay: loop {
 			let next = match tokio::time::timeout_at(deadline, stream.next()).await { Ok(v) => v, Err(_) => { completed = false; break; } };
 			let Some(chunk) = next else { break; };
@@ -878,11 +882,31 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 				// after a failure event is rewritten (ADR 0245 § 3). The response
 				// `limit` bounds the buffer: an event cut off by it, or one whose
 				// data is not JSON, is replaced by a safe uncertain failure.
-				let mut out = Vec::with_capacity(chunk.len());
-				for byte in &chunk {
-					pending.push(*byte);
-					if *byte == b'\n' {
-						if matches!(&pending[line_start..], b"\n" | b"\r\n") {
+				let mut slice = &chunk[..];
+				let mut leading = Vec::new();
+				if !bom_checked {
+					let take = (3 - bom_prefix.len()).min(slice.len());
+					bom_prefix.extend_from_slice(&slice[..take]);
+					slice = &slice[take..];
+					if bom_prefix.len() == 3 {
+						bom_checked = true;
+						if bom_prefix.as_slice() != b"\xEF\xBB\xBF" {
+							leading = std::mem::take(&mut bom_prefix);
+						} else {
+							bom_prefix.clear();
+						}
+					}
+				}
+				let mut out = Vec::with_capacity(leading.len() + slice.len());
+				for &byte in leading.iter().chain(slice.iter()) {
+					if byte == b'\n' && after_cr {
+						after_cr = false;
+						continue;
+					}
+					if byte == b'\r' || byte == b'\n' {
+						after_cr = byte == b'\r';
+						pending.push(b'\n');
+						if pending.len() == line_start + 1 {
 							let relayed = relay_sse_event(&pending, &mut out, &mut guard.entry.usage);
 							pending.clear();
 							line_start = 0;
@@ -895,10 +919,16 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 						} else {
 							line_start = pending.len();
 						}
+					} else {
+						after_cr = false;
+						pending.push(byte);
 					}
 				}
 				if !out.is_empty() { yield Bytes::from(out); }
 			} else { pending.extend_from_slice(&chunk); yield chunk; }
+		}
+		if sse && !bom_checked && !bom_prefix.is_empty() {
+			pending.extend_from_slice(&bom_prefix);
 		}
 		if sse && !pending.is_empty() {
 			let mut out = Vec::with_capacity(pending.len());

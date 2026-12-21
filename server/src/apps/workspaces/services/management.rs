@@ -574,7 +574,7 @@ impl CollaborationManagement {
 				else {
 					return Err(Error::NotFound("queue unavailable".into()));
 				};
-				match action {
+				let mut summary = match action {
 					BreakerAction::Resume => {
 						let by = aidash_domain::topology::journal::LiftBy::Person {
 							subject: access.identity.subject.clone(),
@@ -586,7 +586,7 @@ impl CollaborationManagement {
 							by,
 							operation_key.clone(),
 						)
-						.await
+						.await?
 					}
 					BreakerAction::Close => {
 						work_queues::close_queue(
@@ -598,9 +598,16 @@ impl CollaborationManagement {
 							"Closed by a person.",
 							operation_key.clone(),
 						)
-						.await
+						.await?
 					}
-				}
+				};
+				super::super::repositories::topology_history::work_queues::filter_current_queues_for_card(
+					access,
+					id,
+					std::slice::from_mut(&mut summary),
+				)
+				.await?;
+				Ok(summary)
 			}
 			.await;
 			let result = batch::finish(&mut **lease.access_mut().tx, result).await;

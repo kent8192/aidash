@@ -111,6 +111,28 @@ pub(crate) fn payload_bytes(payload: &Value) -> Result<i64> {
 /// concurrent writers across different Duties cannot both claim the last room.
 /// Returns `Some(STORAGE_QUOTA message)` when exceeded instead of failing if the
 /// caller cannot refuse a sender.
+/// Acquires the per-Tenant retained-bytes quota lock before any Duty row lock
+/// when a `retained_bytes` ceiling is configured, ensuring collection writes
+/// and topic fanout always acquire `(tenant quota -> duties)` in the same order.
+pub(crate) async fn lock_retained_quota_if_capped(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+) -> Result<()> {
+	let limits = crate::apps::execution::repositories::capacity_limits::effective(
+		tx,
+		tenant,
+		&Default::default(),
+	)
+	.await?;
+	if limits.retained_bytes.is_some() {
+		crate::apps::execution::repositories::capability_objects::lock_tenant_quota_executor(
+			tx, tenant,
+		)
+		.await?;
+	}
+	Ok(())
+}
+
 pub(crate) async fn check_retained_quota(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -544,6 +566,7 @@ pub(crate) async fn enqueue_data_changes(
 	if subscribers.is_empty() {
 		return Ok(Vec::new());
 	}
+	lock_retained_quota_if_capped(tx, tenant).await?;
 	let chain_depth = cause.map_or(0, |c| c.chain_depth);
 	let too_deep = chain_depth > aidash_domain::duties::events::MAX_CHAIN_DEPTH;
 	let cause_task_id = cause.and_then(|c| c.cause_task_id);

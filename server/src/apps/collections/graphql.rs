@@ -935,23 +935,19 @@ async fn latest_changed_fields(
 	expected_version: i64,
 	fallback: Vec<String>,
 ) -> Vec<String> {
-	match service::list_record_versions(
+	match service::get_record_version(
 		&gql.federation,
 		&gql.identity,
 		node,
 		collection_id,
 		record_id,
-		Some(1),
-		Some(0),
+		expected_version,
 	)
 	.await
 	{
-		Ok(versions) => versions
-			.into_iter()
-			.find(|v| v.version == expected_version)
-			.map_or(fallback, |v| v.changed_fields),
+		Ok(Some(version)) => version.changed_fields,
 		// A caller holding NODE_USE without NODE_READ still receives a valid write outcome.
-		Err(_) => fallback,
+		Ok(None) | Err(_) => fallback,
 	}
 }
 
@@ -2272,6 +2268,7 @@ pub async fn graphql(
 		call_context,
 		request_locale,
 	};
+	let is_mutation = gql_request.query.trim_start().starts_with("mutation");
 	let response = SCHEMA.execute(gql_request.data(gql_ctx)).await;
 	let encoded = match serde_json::to_vec(&response) {
 		Ok(bytes) => bytes,
@@ -2288,7 +2285,9 @@ pub async fn graphql(
 				.with_header("Content-Type", "application/json"));
 		}
 	};
-	if encoded.len() > MAX_VALUE_BYTES {
+	// Never replace a committed mutation's response with `data: null` / INVALID,
+	// because its database transaction has already committed.
+	if encoded.len() > MAX_VALUE_BYTES && (!is_mutation || !response.is_ok()) {
 		let body = json!({
 			"data": null,
 			"errors": [{

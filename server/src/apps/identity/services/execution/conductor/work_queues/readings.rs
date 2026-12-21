@@ -22,16 +22,24 @@ pub(super) fn pages(exec: &ItemExecution, who: &str) -> Vec<(EvidenceSource, u32
 		.collect()
 }
 
-fn committed(
+fn canonical_source(source: &EvidenceSource) -> Option<MediaSourceRef> {
+	match source {
+		EvidenceSource::Bound(target) => Some(target.clone()),
+		EvidenceSource::LegacyUnqualified(raw) => MediaSourceRef::legacy_drive(raw),
+	}
+}
+
+fn committed_reading<'a>(
 	exec: &ItemExecution,
-	readings: &[FirstReading],
+	readings: &'a [FirstReading],
 	id: &str,
 	source: &EvidenceSource,
 	page: u32,
-) -> bool {
-	readings.iter().any(|r| {
+) -> Option<&'a FirstReading> {
+	let target = canonical_source(source)?;
+	readings.iter().rev().find(|r| {
 		r.participant == id
-			&& source.bound() == Some(&r.image.origin.source_ref())
+			&& r.image.origin.source_ref() == target
 			&& r.image.page == page
 			&& exec
 				.participants
@@ -39,6 +47,16 @@ fn committed(
 				.and_then(ItemParticipant::source)
 				.as_ref() == Some(&r.origin)
 	})
+}
+
+fn committed(
+	exec: &ItemExecution,
+	readings: &[FirstReading],
+	id: &str,
+	source: &EvidenceSource,
+	page: u32,
+) -> bool {
+	committed_reading(exec, readings, id, source, page).is_some()
 }
 
 pub(super) fn waiting(exec: &ItemExecution, who: &str) -> bool {
@@ -51,9 +69,37 @@ fn still_waiting(exec: &ItemExecution, readings: &[FirstReading], who: &str) -> 
 				source,
 				page,
 				participants,
-			} => participants
-				.iter()
-				.any(|id| !committed(exec, readings, id, source, *page)),
+			} => {
+				let mut runs = BTreeSet::new();
+				let mut expected_identity: Option<(
+					&aidash_domain::media::PageImageOrigin,
+					&str,
+					&str,
+					u32,
+				)> = None;
+				for id in participants {
+					let Some(r) = committed_reading(exec, readings, id, source, *page) else {
+						return true;
+					};
+					if !runs.insert(r.origin.run) {
+						return true;
+					}
+					let identity = (
+						&r.image.origin,
+						r.image.source_digest.as_str(),
+						r.image.page_image.as_str(),
+						r.image.page,
+					);
+					if let Some(first) = expected_identity {
+						if first != identity {
+							return true;
+						}
+					} else {
+						expected_identity = Some(identity);
+					}
+				}
+				false
+			}
 			_ => false,
 		})
 }
@@ -129,8 +175,10 @@ pub(super) fn submit(
 		.as_str()
 		.filter(|t| !t.trim().is_empty())
 		.ok_or(Error::Forbidden)?;
-	let key = (source.to_owned(), page);
-	if !pages(exec, who).contains(&key)
+	let assigned = pages(exec, who)
+		.iter()
+		.any(|(s, p)| *p == page && canonical_source(s).as_ref() == Some(&target));
+	if !assigned
 		|| !run.context.independent_pages.contains(&(target, page))
 		|| committed(exec, &exec.readings, who, &source, page)
 	{
@@ -200,6 +248,13 @@ pub(super) async fn release(access: &mut Access, run_id: Uuid) -> Result<()> {
 			.to_string(PostgresQueryBuilder),
 	)
 	.execute(&mut **access.tx)
+	.await?;
+	// Wake a peer parked in WaitingForPeers even when it has no deferred notice.
+	crate::apps::execution::models::InputRecord::request_wake(
+		&mut **access.tx,
+		run_id,
+		"independent_reading_released",
+	)
 	.await?;
 	Ok(())
 }

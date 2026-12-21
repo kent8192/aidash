@@ -260,6 +260,28 @@ pub(crate) async fn authorized(
 	scope: &MemoryScope,
 	sources: &[ProvenanceRef],
 ) -> Result<bool> {
+	if !sources.is_empty() && tx.pool().memory_recovery().is_some() {
+		let refs: super::memory_documents::phase2::Sources = sources.iter().cloned().collect();
+		if subjects.is_empty() {
+			if !super::memory_documents::phase2::admit(tx, tenant, &refs, None, true).await? {
+				return Ok(false);
+			}
+		} else {
+			for subject in subjects {
+				if !super::memory_documents::phase2::admit(
+					tx,
+					tenant,
+					&refs,
+					Some(subject.as_str()),
+					true,
+				)
+				.await?
+				{
+					return Ok(false);
+				}
+			}
+		}
+	}
 	for source in sources {
 		let row = native::query(
 			&Query::select()

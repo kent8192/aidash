@@ -1021,7 +1021,7 @@ impl WorkQueueState {
 		breaker.trips = breaker.trips.saturating_add(1);
 		breaker.hold = Some(BreakerHold {
 			reason: format!(
-				"Circuit breaker tripped after {} consecutive initial failures (last: {error}).",
+				"Circuit breaker tripped after {} consecutive initial failures.",
 				breaker.consecutive_logical_failures
 			),
 			failed_items: std::mem::take(&mut breaker.unsettled),

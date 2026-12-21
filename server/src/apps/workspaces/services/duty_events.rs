@@ -814,6 +814,9 @@ pub async fn emit(
 		let cause = repository::resolve_cause(&mut **access.tx, &tenant, run.task_id).await?;
 		let subscribers =
 			repository::topic_subscribers(&mut **access.tx, &tenant, &node, topic).await?;
+		if !subscribers.is_empty() {
+			repository::lock_retained_quota_if_capped(&mut **access.tx, &tenant).await?;
+		}
 		let too_deep = cause.chain_depth > events::MAX_CHAIN_DEPTH;
 		let mut delivered_count = 0_usize;
 		for sub in subscribers {
@@ -964,6 +967,9 @@ async fn fire_delayed_event(
 			let subscribers =
 				repository::topic_subscribers(&mut **tx, tenant, &delayed.node, &delayed.topic)
 					.await?;
+			if !subscribers.is_empty() {
+				repository::lock_retained_quota_if_capped(&mut **tx, tenant).await?;
+			}
 			let too_deep = delayed.chain_depth > events::MAX_CHAIN_DEPTH;
 			let mut delivered_count = 0_usize;
 			for sub in subscribers {

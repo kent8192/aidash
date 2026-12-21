@@ -209,6 +209,7 @@ pub fn run(args: &[&str]) -> Result<()> {
 	let docker = *mode == "docker";
 	let result = match (*kind, rest) {
 		("user" | "user-fork", []) => user(docker)?,
+		("storage", []) => storage_probe()?,
 		("network", [targets]) => {
 			let t = serde_json::from_str(targets)?;
 			let mut r = network::report(&t)?;
@@ -222,4 +223,18 @@ pub fn run(args: &[&str]) -> Result<()> {
 	};
 	println!("{result}");
 	Ok(())
+}
+
+fn storage_probe() -> Result<serde_json::Value> {
+	use std::io::Write;
+	let path = format!(".aidash-storage-probe-{}", std::process::id());
+	let payload = b"aidash-storage-probe";
+	let mut file = fs::File::create(&path)?;
+	file.write_all(payload)?;
+	file.sync_all()?;
+	drop(file);
+	let observed = fs::read(&path)?;
+	let _ = fs::remove_file(&path);
+	ensure!(observed == payload, "storage probe read-back mismatch");
+	Ok(json!({"storage_verified": true}))
 }

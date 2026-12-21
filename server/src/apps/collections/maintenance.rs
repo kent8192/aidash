@@ -103,65 +103,115 @@ async fn purge_expired_collections(
 	tenant: &str,
 	now: DateTime<Utc>,
 ) -> Result<()> {
-	let expired = CollectionRow::objects()
-		.filter(CollectionRow::field_tenant().eq(tenant.to_owned()))
-		.filter(CollectionRow::field_purge_after().lte(Some(now)))
-		.order_by(&["purge_after", "id"])
-		.limit(BATCH_LIMIT as usize)
-		.select_for_update()
-		.all_with_executor(&mut *tx)
+	// Exclude only collections still targeted by a live (unexpired) sibling
+	// collection's reference rule, so:
+	// 1. Live references cannot be broken.
+	// 2. Expired collections with cyclic references can both be purged once
+	//    neither has live incoming references.
+	// 3. Up to 256 blocked collections never starve newer purgeable ones.
+	let (select_sql, select_vals) = Query::select()
+		.columns([
+			(Alias::new("c"), Alias::new("id")),
+			(Alias::new("c"), Alias::new("node")),
+		])
+		.from_as(Alias::new("collections"), Alias::new("c"))
+		.and_where(Expr::col((Alias::new("c"), Alias::new("tenant"))).eq(tenant.to_owned()))
+		.and_where(Expr::col((Alias::new("c"), Alias::new("purge_after"))).lte(Expr::value(now)))
+		.and_where(Expr::not(Expr::exists(
+			Query::select()
+				.expr(Expr::value(1_i32))
+				.from_as(Alias::new("collection_rules"), Alias::new("cr"))
+				.inner_join(
+					(Alias::new("collections"), Alias::new("src")),
+					Expr::col((Alias::new("src"), Alias::new("tenant")))
+						.equals((Alias::new("cr"), Alias::new("tenant")))
+						.and(
+							Expr::col((Alias::new("src"), Alias::new("node")))
+								.equals((Alias::new("cr"), Alias::new("node"))),
+						)
+						.and(
+							Expr::col((Alias::new("src"), Alias::new("id")))
+								.equals((Alias::new("cr"), Alias::new("collection_id"))),
+						),
+				)
+				.and_where(
+					Expr::col((Alias::new("cr"), Alias::new("tenant")))
+						.equals((Alias::new("c"), Alias::new("tenant"))),
+				)
+				.and_where(
+					Expr::col((Alias::new("cr"), Alias::new("node")))
+						.equals((Alias::new("c"), Alias::new("node"))),
+				)
+				.and_where(
+					Expr::col((Alias::new("cr"), Alias::new("target_collection_id")))
+						.equals((Alias::new("c"), Alias::new("id"))),
+				)
+				.and_where(
+					Expr::col((Alias::new("cr"), Alias::new("collection_id")))
+						.ne(Expr::col((Alias::new("c"), Alias::new("id")))),
+				)
+				.and_where(
+					Expr::col((Alias::new("src"), Alias::new("purge_after")))
+						.is_null()
+						.or(Expr::col((Alias::new("src"), Alias::new("purge_after")))
+							.gt(Expr::value(now))),
+				)
+				.to_owned(),
+		)))
+		.order_by(
+			(Alias::new("c"), Alias::new("purge_after")),
+			reinhardt::query::Order::Asc,
+		)
+		.order_by(
+			(Alias::new("c"), Alias::new("id")),
+			reinhardt::query::Order::Asc,
+		)
+		.limit(BATCH_LIMIT)
+		.lock(reinhardt::query::LockType::Update)
+		.build(PostgresQueryBuilder);
+	let rows = tx
+		.fetch_all(&select_sql, convert_values(select_vals))
 		.await
 		.map_err(framework)?;
-	for col in expired {
-		// Skip purging if another collection still holds a reference rule
-		// pointing at this collection so we do not roll back the whole Tenant
-		// sweep or silently drop another collection's rule.
-		let (ref_sql, ref_vals) = Query::select()
-			.expr(Expr::value(1_i32))
-			.from(Alias::new("collection_rules"))
+	let mut expired: Vec<(Uuid, String)> = Vec::with_capacity(rows.len());
+	for row in rows {
+		let id: Uuid = row.get("id").map_err(framework)?;
+		let node: String = row.get("node").map_err(framework)?;
+		expired.push((id, node));
+	}
+	// Remove outgoing rules on all selected expired collections first so cyclic
+	// references among expired collections do not violate FK constraints.
+	for (col_id, node) in &expired {
+		delete_where_collection(&mut *tx, "collection_rules", tenant, node, *col_id).await?;
+	}
+	for (col_id, node) in expired {
+		// Also clear any incoming rules from other already-expired collections
+		// not in this batch (all live incoming rules were excluded above).
+		let (del_in_sql, del_in_vals) = Query::delete()
+			.from_table(Alias::new("collection_rules"))
 			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-			.and_where(Expr::col("node").eq(col.node.clone()))
-			.and_where(Expr::col("target_collection_id").eq(Expr::value(col.id)))
-			.and_where(Expr::col("collection_id").ne(Expr::value(col.id)))
-			.limit(1)
+			.and_where(Expr::col("node").eq(node.clone()))
+			.and_where(Expr::col("target_collection_id").eq(Expr::value(col_id)))
 			.build(PostgresQueryBuilder);
-		if tx
-			.fetch_optional(&ref_sql, convert_values(ref_vals))
+		tx.execute(&del_in_sql, convert_values(del_in_vals))
 			.await
-			.map_err(framework)?
-			.is_some()
-		{
-			tracing::warn!(
-				%tenant,
-				node = %col.node,
-				collection_id = %col.id,
-				"deferring purge of deleted collection still targeted by another collection's reference rule",
-			);
-			continue;
-		}
-		delete_where_collection(
-			&mut *tx,
-			"collection_unique_values",
-			tenant,
-			&col.node,
-			col.id,
-		)
-		.await?;
+			.map_err(framework)?;
+		delete_where_collection(&mut *tx, "collection_unique_values", tenant, &node, col_id)
+			.await?;
 		delete_where_collection(
 			&mut *tx,
 			"collection_record_versions",
 			tenant,
-			&col.node,
-			col.id,
+			&node,
+			col_id,
 		)
 		.await?;
-		delete_where_collection(&mut *tx, "collection_records", tenant, &col.node, col.id).await?;
-		delete_where_collection(&mut *tx, "collection_rules", tenant, &col.node, col.id).await?;
+		delete_where_collection(&mut *tx, "collection_records", tenant, &node, col_id).await?;
 		let (sql, values) = Query::delete()
 			.from_table(Alias::new("collections"))
 			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-			.and_where(Expr::col("node").eq(col.node))
-			.and_where(Expr::col("id").eq(Expr::value(col.id)))
+			.and_where(Expr::col("node").eq(node))
+			.and_where(Expr::col("id").eq(Expr::value(col_id)))
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, convert_values(values))
 			.await
@@ -235,7 +285,11 @@ async fn prune_superseded_versions(
 		if days < 1 {
 			continue;
 		}
-		let cutoff = now - Duration::days(i64::from(days));
+		let Some(cutoff) =
+			Duration::try_days(i64::from(days)).and_then(|d| now.checked_sub_signed(d))
+		else {
+			continue;
+		};
 		// Delete only superseded versions (strictly older than the owning
 		// record's current version), preserving the latest snapshot of every
 		// live record.

@@ -11,6 +11,20 @@ fn normalize(value: &str) -> Result<String, String> {
 	}
 	Ok(value.into())
 }
+fn attachment_filename<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+	let value = String::deserialize(d)?;
+	if value.trim().is_empty()
+		|| value.contains('/')
+		|| value.contains('\\')
+		|| value.chars().any(char::is_control)
+		|| matches!(value.trim(), "." | "..")
+	{
+		return Err(serde::de::Error::custom(
+			"expected a non-empty attachment filename",
+		));
+	}
+	Ok(value)
+}
 fn node<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
 	let value = String::deserialize(d)?;
 	crate::nodes::NodeName::parse(&value).map_err(serde::de::Error::custom)?;
@@ -37,7 +51,7 @@ pub enum MediaSourceRef {
 		path: String,
 	},
 	ThreadAttachment {
-		#[serde(deserialize_with = "path")]
+		#[serde(deserialize_with = "attachment_filename")]
 		filename: String,
 	},
 }
@@ -91,7 +105,7 @@ pub enum PageImageOrigin {
 		source: ReferenceDocumentSource,
 	},
 	ThreadAttachment {
-		#[serde(deserialize_with = "path")]
+		#[serde(deserialize_with = "attachment_filename")]
 		filename: String,
 		attachment: ThreadAttachmentSelection,
 	},

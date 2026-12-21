@@ -169,10 +169,15 @@ fn receipt(record: &V) -> Reply<V> {
 	let frozen = record["writer_frozen"] == true;
 	let stopped = record["termination_confirmed"] == true;
 	let acked = record["acknowledged"] == true;
+	let public_status = if record["status"] == "verifying" {
+		json!("uploading")
+	} else {
+		record["status"].clone()
+	};
 	let mut reply = json!({
 		"profile": record["profile"],
 		"operation_id": record["operation_id"],
-		"status": record["status"],
+		"status": public_status,
 		"writer_frozen": frozen,
 		"termination_confirmed": stopped,
 		"acknowledged": acked,
@@ -907,9 +912,16 @@ impl Controller {
 				return json_reply(receipt(&record)?);
 			}
 			record["status"] = json!("running");
+			record["worker_active"] = json!(true);
 			persist(&record_path, &record)?;
 		}
 
+		let alloc_origin = crate::admission::AllocationOrigin {
+			tenant: usage_tenant.clone(),
+			area_id: sid.unwrap_or(op).to_string(),
+			epoch: b["epoch"].as_u64().unwrap_or(1),
+			wire_digest: request_digest.clone(),
+		};
 		let exec_profile = if let Some((args, outputs, output_bytes, disk_bytes)) = doc_spec {
 			Profile::Document {
 				input_path: input_path.clone(),
@@ -920,12 +932,14 @@ impl Controller {
 				disk_bytes,
 				seconds,
 				output_dir: self.isolated_output_dir(op),
+				allocation: alloc_origin,
 			}
 		} else {
 			Profile::Query {
 				code: code.unwrap_or_default(),
 				input_path: input_path.clone(),
 				seconds,
+				allocation: alloc_origin,
 			}
 		};
 		let outcome = match self.ephemeral(op, exec_profile).await {
@@ -960,6 +974,7 @@ impl Controller {
 		maybe_pause_before_final_lock(op).await;
 		let _guard = self.isolated_lock.lock().await;
 		let mut current = read(&record_path).map_err(|_| unavailable())?;
+		current["worker_active"] = json!(false);
 		// Fence publication: if cancel won while the worker was executing,
 		// discard outputs and never publish a late successful artifact.
 		// Preserve an already confirmed terminal cancellation unchanged, and
@@ -1299,6 +1314,15 @@ impl Controller {
 						self.retire_isolated(op).await?;
 						let _guard = self.isolated_lock.lock().await;
 						let mut record = read(&path).map_err(|_| unavailable())?;
+						// Do not confirm termination while an in-flight worker can still
+						// call kube.create(&pod); the worker clears worker_active once
+						// ephemeral() settles and retires any Pod it created.
+						if record["worker_active"] == true {
+							record["status"] = json!("cancelling");
+							record["termination_confirmed"] = json!(false);
+							persist(&path, &record)?;
+							return json_reply(receipt(&record)?);
+						}
 						self.drop_isolated_files(op);
 						if record["status"] != "completed" || record["cancel"] == true {
 							record["status"] = json!("cancelled");

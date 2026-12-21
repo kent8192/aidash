@@ -202,7 +202,10 @@ pub(super) async fn describe(
 				}
 				owner = PersonalOwner::Duty {
 					duty_id,
-					thread_generation: generation.as_u128() as i64 & i64::MAX,
+					thread_generation:
+						crate::apps::knowledge::services::memory_lookup::thread_generation(
+							generation,
+						),
 				};
 			}
 		}

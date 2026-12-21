@@ -241,6 +241,7 @@ fn ambiguous_hold_reconciles_only_confirmed_outcomes_for_the_held_attempt() {
 		SettlementObservation::InFlightUnknown { attempt_index: 0 },
 		SettlementObservation::MalformedResponse {
 			attempt_index: 1,
+			parse_attempts: 2,
 			detail: "unrelated".into(),
 		},
 	] {
@@ -250,6 +251,7 @@ fn ambiguous_hold_reconciles_only_confirmed_outcomes_for_the_held_attempt() {
 	}
 	let malformed = SettlementObservation::MalformedResponse {
 		attempt_index: 0,
+		parse_attempts: 1,
 		detail: "missing JSON".into(),
 	};
 	let retry = observe(&held, malformed.clone());
@@ -324,11 +326,12 @@ fn evidence_wait_and_hold_preserve_the_physical_retry_index() {
 		state = transition.state;
 		transition.decision
 	};
-	let malformed = |attempt_index| {
+	let malformed = |attempt_index: u8| {
 		JudgmentEvent::SettlementObserved(
 			key.clone(),
 			SettlementObservation::MalformedResponse {
 				attempt_index,
+				parse_attempts: attempt_index.saturating_add(1),
 				detail: "bad".into(),
 			},
 		)
@@ -435,6 +438,7 @@ fn delayed_settlement_results_cannot_dispatch_or_retry_another_epoch() {
 		SettlementObservation::InFlightUnknown { attempt_index: 0 },
 		SettlementObservation::MalformedResponse {
 			attempt_index: 0,
+			parse_attempts: 1,
 			detail: "stale".into(),
 		},
 		SettlementObservation::ProviderFailure {
@@ -491,6 +495,7 @@ fn inv02_crash_after_first_malformed_json_retries_parse_once_then_fails_judgment
 			key.clone(),
 			SettlementObservation::MalformedResponse {
 				attempt_index: 0,
+				parse_attempts: 1,
 				detail: "truncated json".into(),
 			},
 		),
@@ -516,6 +521,7 @@ fn inv02_crash_after_first_malformed_json_retries_parse_once_then_fails_judgment
 			key.clone(),
 			SettlementObservation::MalformedResponse {
 				attempt_index: 1,
+				parse_attempts: 2,
 				detail: "still not json".into(),
 			},
 		),
@@ -1758,10 +1764,14 @@ proptest! {
 					})
 				}
 				Step::SettleMalformed { attempt_index } => {
-					JudgmentEvent::SettlementObserved(state.key().clone(), SettlementObservation::MalformedResponse {
-						attempt_index,
-						detail: "bad".into(),
-					})
+					JudgmentEvent::SettlementObserved(
+						state.key().clone(),
+						SettlementObservation::MalformedResponse {
+							attempt_index,
+							parse_attempts: attempt_index.saturating_add(1),
+							detail: "bad".into(),
+						},
+					)
 				}
 				Step::SettleVerdict { verdict, validity_tag } => {
 					let v = match verdict {
@@ -2071,4 +2081,219 @@ fn hold_recovery_and_finalized_post_verdict_evidence() {
 		}
 	));
 	assert_eq!(budget.total(), 1);
+}
+
+#[test]
+fn authority_revocation_while_in_recoverable_hold_discards_preserved_verdict_for_run_and_item() {
+	for (policy, key) in [
+		(
+			JudgmentPolicy::standalone(),
+			standalone_key(Uuid::from_u128(901), 1, 1, "v1"),
+		),
+		(
+			JudgmentPolicy::work_queue_item(),
+			item_key(Uuid::from_u128(902), 1, 1, 1, 1, "v1"),
+		),
+	] {
+		let mut budget = match policy.max_total_not_yet {
+			6 => NotYetBudget::standalone(GoalRevision(1)),
+			_ => NotYetBudget::work_queue_item(GoalRevision(1)),
+		};
+		let start = GoalJudgmentMachine::start(key.clone());
+		let checking = GoalJudgmentMachine::transition(
+			policy,
+			&start,
+			&mut budget,
+			ready_evidence("v1", "p1"),
+		);
+		let met = recorded(Verdict::Met, "passed", &key, 0);
+		let rechecking = GoalJudgmentMachine::transition(
+			policy,
+			&checking.state,
+			&mut budget,
+			JudgmentEvent::SettlementObserved(
+				key.clone(),
+				SettlementObservation::VerdictRecorded(met),
+			),
+		);
+		assert!(matches!(
+			rechecking.state,
+			JudgmentState::RecheckingEvidence { .. }
+		));
+		// Enter a recoverable Hold while preserving the Met verdict.
+		let held = GoalJudgmentMachine::transition(
+			policy,
+			&rechecking.state,
+			&mut budget,
+			JudgmentEvent::EvidenceObserved(EvidenceObservation::Unverifiable(
+				UnverifiableReason::LayerUnsaved,
+			)),
+		);
+		assert!(matches!(
+			held.state,
+			JudgmentState::Hold {
+				cause: HoldCause::LayerUnsaved,
+				preserved_verdict: Some(_),
+				..
+			}
+		));
+		// Revoke authority while already in Hold: must discard the preserved verdict.
+		let revoked = GoalJudgmentMachine::transition(
+			policy,
+			&held.state,
+			&mut budget,
+			JudgmentEvent::EvidenceObserved(EvidenceObservation::Unverifiable(
+				UnverifiableReason::AuthorityRevoked,
+			)),
+		);
+		assert!(matches!(
+			revoked.state,
+			JudgmentState::Hold {
+				cause: HoldCause::AuthorityRevoked,
+				preserved_verdict: None,
+				..
+			}
+		));
+		// Even if identical evidence returns and the same key is reevaluated,
+		// the pre-revocation receipt must be invalidated, never rechecked or adopted.
+		let reevaluated = GoalJudgmentMachine::transition(
+			policy,
+			&revoked.state,
+			&mut budget,
+			JudgmentEvent::Reevaluate { key: key.clone() },
+		);
+		assert!(matches!(
+			reevaluated.state,
+			JudgmentState::Invalidated {
+				retain_cost: true,
+				..
+			}
+		));
+		assert_eq!(reevaluated.decision, JudgmentDecision::NoOp);
+		// A fresh response epoch may start a new judgment.
+		let fresh_key = LogicalJudgmentKey {
+			response_epoch: key.response_epoch + 1,
+			..key.clone()
+		};
+		let fresh = GoalJudgmentMachine::transition(
+			policy,
+			&revoked.state,
+			&mut budget,
+			JudgmentEvent::Reevaluate {
+				key: fresh_key.clone(),
+			},
+		);
+		assert!(matches!(
+			fresh.state,
+			JudgmentState::PendingEvidence { ref key, .. } if *key == fresh_key
+		));
+	}
+
+	// Ambiguous settlement keeps its distinct no-resend Hold even if authority is revoked.
+	let key = standalone_key(Uuid::from_u128(903), 1, 1, "v1");
+	let mut budget = NotYetBudget::standalone(GoalRevision(1));
+	let checking = GoalJudgmentMachine::transition(
+		JudgmentPolicy::standalone(),
+		&GoalJudgmentMachine::start(key.clone()),
+		&mut budget,
+		ready_evidence("v1", "p1"),
+	);
+	let ambiguous = GoalJudgmentMachine::transition(
+		JudgmentPolicy::standalone(),
+		&checking.state,
+		&mut budget,
+		JudgmentEvent::SettlementObserved(
+			key.clone(),
+			SettlementObservation::InFlightUnknown { attempt_index: 0 },
+		),
+	);
+	let after_revoke = GoalJudgmentMachine::transition(
+		JudgmentPolicy::standalone(),
+		&ambiguous.state,
+		&mut budget,
+		JudgmentEvent::EvidenceObserved(EvidenceObservation::Unverifiable(
+			UnverifiableReason::AuthorityRevoked,
+		)),
+	);
+	assert!(matches!(
+		after_revoke.state,
+		JudgmentState::Hold {
+			cause: HoldCause::SettlementAmbiguous { attempt_index: 0 },
+			preserved_verdict: None,
+			..
+		}
+	));
+}
+
+#[test]
+fn provider_outage_does_not_exhaust_malformed_response_parse_retry_budget() {
+	let policy = JudgmentPolicy::standalone();
+	let key = standalone_key(Uuid::from_u128(904), 1, 1, "v1");
+	let mut budget = NotYetBudget::standalone(GoalRevision(1));
+	let checking = GoalJudgmentMachine::transition(
+		policy,
+		&GoalJudgmentMachine::start(key.clone()),
+		&mut budget,
+		ready_evidence("v1", "p1"),
+	);
+	let after_outage = GoalJudgmentMachine::transition(
+		policy,
+		&checking.state,
+		&mut budget,
+		JudgmentEvent::SettlementObserved(
+			key.clone(),
+			SettlementObservation::ProviderFailure {
+				attempt_index: 0,
+				kind: ProviderFailureKind::Outage,
+				retryable: true,
+			},
+		),
+	);
+	assert_eq!(
+		after_outage.decision,
+		JudgmentDecision::RetryProviderFailure {
+			next_attempt_index: 1,
+			kind: ProviderFailureKind::Outage,
+		}
+	);
+	let first_malformed = GoalJudgmentMachine::transition(
+		policy,
+		&after_outage.state,
+		&mut budget,
+		JudgmentEvent::SettlementObserved(
+			key.clone(),
+			SettlementObservation::MalformedResponse {
+				attempt_index: 1,
+				parse_attempts: 1,
+				detail: "truncated json".into(),
+			},
+		),
+	);
+	assert_eq!(
+		first_malformed.decision,
+		JudgmentDecision::RetryParse {
+			next_attempt_index: 2,
+			detail: "truncated json".into(),
+		}
+	);
+	let second_malformed = GoalJudgmentMachine::transition(
+		policy,
+		&first_malformed.state,
+		&mut budget,
+		JudgmentEvent::SettlementObserved(
+			key.clone(),
+			SettlementObservation::MalformedResponse {
+				attempt_index: 2,
+				parse_attempts: 2,
+				detail: "still invalid".into(),
+			},
+		),
+	);
+	assert!(matches!(
+		second_malformed.decision,
+		JudgmentDecision::Settle {
+			outcome: TerminalJudgment::Failed { .. },
+			..
+		}
+	));
 }

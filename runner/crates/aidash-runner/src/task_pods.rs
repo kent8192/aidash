@@ -649,7 +649,7 @@ impl Controller {
 			.list_claims("aidash.run/task-layer")
 			.await
 			.map_err(|_| unavailable())?;
-		let nodes = self.kube.list_nodes().await.unwrap_or_default();
+		let nodes = self.kube.list_nodes().await.map_err(|_| unavailable())?;
 
 		let mut claims_by_name: HashMap<String, V> = HashMap::new();
 		let mut volumes = Vec::new();
@@ -943,7 +943,18 @@ impl Controller {
 		let configured_helper = self.config["helper_image"].as_str();
 		let actual_image = exec_spec.and_then(|s| s["image"].as_str());
 		let update_pending = configured_helper.is_some() && actual_image != configured_helper;
-		let compatible = ready;
+		// Startup readiness is distinct from base compatibility: a newly
+		// created Pod on the configured helper image (or an explicitly allowed
+		// helper digest) is compatible even before its readiness probe passes.
+		let digest_allowed =
+			self.config["helper_image_digests"]
+				.as_array()
+				.is_some_and(|digests| {
+					digests
+						.iter()
+						.any(|d| d.as_str() == Some(base_digest.as_str()))
+				});
+		let compatible = !update_pending || digest_allowed || ready;
 
 		let mut live_processes = Vec::new();
 		let cmd_dir = journal.join("execution-v2");
@@ -960,10 +971,20 @@ impl Controller {
 						.as_str()
 						.filter(|s| Uuid::parse_str(s).is_ok())
 				{
+					let deadline = rec["deadline"].as_f64().or_else(|| {
+						(rec["time_limited"] == true)
+							.then(|| {
+								rec["accepted_at"]
+									.as_f64()
+									.zip(rec["timeout_seconds"].as_f64())
+									.map(|(a, t)| a + t)
+							})
+							.flatten()
+					});
 					live_processes.push(json!({
 						"operation_id": op,
 						"background": rec["background"] == true,
-						"deadline": rec["deadline"].as_f64().map(|t| t as i64),
+						"deadline": deadline.map(|t| t as i64),
 					}));
 				}
 			}

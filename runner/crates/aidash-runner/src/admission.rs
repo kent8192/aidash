@@ -13,12 +13,20 @@ use std::time::Duration;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
+pub(crate) struct AllocationOrigin {
+	pub(crate) tenant: String,
+	pub(crate) area_id: String,
+	pub(crate) epoch: u64,
+	pub(crate) wire_digest: String,
+}
+
 pub(crate) enum Profile {
 	Admission,
 	Query {
 		code: String,
 		input_path: std::path::PathBuf,
 		seconds: u64,
+		allocation: AllocationOrigin,
 	},
 	Document {
 		input_path: std::path::PathBuf,
@@ -29,7 +37,17 @@ pub(crate) enum Profile {
 		disk_bytes: u64,
 		seconds: u64,
 		output_dir: std::path::PathBuf,
+		allocation: AllocationOrigin,
 	},
+}
+
+impl Profile {
+	fn allocation(&self) -> Option<&AllocationOrigin> {
+		match self {
+			Self::Admission => None,
+			Self::Query { allocation, .. } | Self::Document { allocation, .. } => Some(allocation),
+		}
+	}
 }
 
 fn ready(p: &Pod) -> bool {
@@ -81,7 +99,18 @@ fn manifest(config: &V, id: Uuid, profile: &Profile) -> Result<Pod> {
 		mounts.push(json!({"name":name,"mountPath":path,"readOnly":journal}));
 	}
 	let mut containers = vec![];
+	let sleep_secs = match profile {
+		Profile::Document { seconds, .. } | Profile::Query { seconds, .. } => {
+			seconds.saturating_add(120).max(720).to_string()
+		}
+		Profile::Admission => "720".to_owned(),
+	};
+	let mut env = vec![
+		json!({"name":"HOME","value":"/tmp/home"}),
+		json!({"name":"OPENBLAS_NUM_THREADS","value":"1"}),
+	];
 	if let Profile::Document { input_size, .. } = profile {
+		env.push(json!({"name":"AIDASH_ISOLATED_DOCUMENT","value":"1"}));
 		let references_limit = input_size
 			.saturating_add(*input_size / 64)
 			.saturating_add(1 << 20);
@@ -89,17 +118,26 @@ fn manifest(config: &V, id: Uuid, profile: &Profile) -> Result<Pod> {
 			json!({"name":"references","emptyDir":{"sizeLimit":references_limit.to_string()}}),
 		);
 		mounts.push(json!({"name":"references","mountPath":"/references","readOnly":true}));
-		containers.push(json!({"name":"stage","image":config["image"],"command":["sleep","720"],
+		containers.push(json!({"name":"stage","image":config["image"],"command":["sleep",sleep_secs],
             "securityContext":security,"volumeMounts":[{"name":"references","mountPath":"/references"}],
             "resources":{"requests":{"cpu":"10m","memory":"8Mi"},"limits":{"cpu":"250m","memory":"64Mi"}}}));
 	}
 	containers.insert(
 		0,
-		json!({"name":"execution","image":config["image"],"command":["sleep","720"],
+		json!({"name":"execution","image":config["image"],"command":["sleep",sleep_secs],
     "securityContext":security,"volumeMounts":mounts,"resources":{"requests":{"cpu":"100m","memory":"64Mi"},"limits":limits},
-    "env":[{"name":"HOME","value":"/tmp/home"},{"name":"OPENBLAS_NUM_THREADS","value":"1"}]}),
+    "env":env}),
 	);
-	let mut pod = json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":format!("operation-{id}"),"labels":labels},
+	let mut metadata = json!({"name":format!("operation-{id}"),"labels":labels});
+	if let Some(origin) = profile.allocation() {
+		metadata["finalizers"] = json!(["aidash.dev/allocation-receipt"]);
+		metadata["annotations"] = json!({
+			"aidash/area": origin.area_id,
+			"aidash/digest": origin.wire_digest,
+			"aidash/epoch": origin.epoch.to_string(),
+		});
+	}
+	let mut pod = json!({"apiVersion":"v1","kind":"Pod","metadata":metadata,
         "spec":{"runtimeClassName":config["runtime_class"],"resources":{"limits":limits},
         "restartPolicy":"Never","automountServiceAccountToken":false,"enableServiceLinks":false,
         "hostNetwork":false,"hostPID":false,"hostIPC":false,"shareProcessNamespace":false,
@@ -236,6 +274,17 @@ impl Controller {
 			.map_err(|_| anyhow::anyhow!("duplicate proof"))
 	}
 	pub(crate) async fn ephemeral(&self, id: Uuid, profile: Profile) -> Result<V> {
+		let is_cancelled = || async {
+			if matches!(profile, Profile::Admission) {
+				return false;
+			}
+			let _guard = self.isolated_lock.lock().await;
+			let path = self.root.join("isolated").join(format!("{id}.json"));
+			crate::journal::read(&path).is_ok_and(|rec| rec["cancel"] == true)
+		};
+		if is_cancelled().await {
+			anyhow::bail!("isolated operation cancelled before pod creation");
+		}
 		let mut pod = manifest(&self.config, id, &profile)?;
 		let instance = self
 			.index()
@@ -248,24 +297,51 @@ impl Controller {
 		let name = format!("operation-{id}");
 		let created = self.kube.create(&pod).await?;
 		let uid = created.metadata.uid.context("pod uid")?;
-		let result = async {
-			let live = timeout(Duration::from_secs(90), async {
-				loop {
-					let current = self.kube.get(&name).await?.context("missing sandbox")?;
-					ensure!(current.metadata.uid.as_ref() == Some(&uid), "pod replaced");
-					if ready(&current) {
-						return Ok::<_, anyhow::Error>(current);
-					}
-					sleep(Duration::from_millis(200)).await;
-				}
-			})
-			.await??;
-			self.run_profile(id, &live, &name, profile).await
+		let parsed_uid = Uuid::parse_str(&uid).ok();
+		let has_allocation = profile.allocation().is_some();
+		if let (Some(origin), Some(pod_uid)) = (profile.allocation(), parsed_uid) {
+			self.register_isolated_allocation(
+				pod_uid,
+				&name,
+				id,
+				&origin.tenant,
+				&origin.area_id,
+				origin.epoch,
+				&origin.wire_digest,
+				created.metadata.resource_version.as_deref(),
+			)
+			.await?;
 		}
-		.await;
+		let result = if is_cancelled().await {
+			Err(anyhow::anyhow!(
+				"isolated operation cancelled during pod creation"
+			))
+		} else {
+			async {
+				let live = timeout(Duration::from_secs(90), async {
+					loop {
+						let current = self.kube.get(&name).await?.context("missing sandbox")?;
+						ensure!(current.metadata.uid.as_ref() == Some(&uid), "pod replaced");
+						if ready(&current) {
+							return Ok::<_, anyhow::Error>(current);
+						}
+						sleep(Duration::from_millis(200)).await;
+					}
+				})
+				.await??;
+				self.run_profile(id, &live, &name, profile).await
+			}
+			.await
+		};
+		if has_allocation && let Some(pod_uid) = parsed_uid {
+			let _ = self.mark_allocation_cleanup_ready(pod_uid).await;
+		}
 		self.kube
 			.delete(&name, &uid, Duration::from_secs(70))
 			.await?;
+		if has_allocation && let Some(pod_uid) = parsed_uid {
+			self.observe_allocation_once(pod_uid).await;
+		}
 		result
 	}
 	async fn run_profile(&self, id: Uuid, pod: &Pod, name: &str, profile: Profile) -> Result<V> {
@@ -366,7 +442,23 @@ impl Controller {
 		let cfg = &self.config;
 		let tasks = cfg["host_tasks"].as_u64().unwrap_or(512);
 		let processes = cfg["processes"].as_u64().unwrap_or(128);
-		let limits=guard.call("limits",json!({"cpu":cfg["cpu"],"memory_bytes":cfg["memory_bytes"],"processes":processes,"host_tasks":tasks,"working_bytes":cfg["working_bytes"],"temporary_bytes":cfg["temporary_bytes"]})).await?;
+		let expected_working = match &profile {
+			Profile::Document { disk_bytes, .. } => *disk_bytes,
+			_ => cfg["working_bytes"].as_u64().context("work limit")?,
+		};
+		let limits = guard
+			.call(
+				"limits",
+				json!({
+					"cpu": cfg["cpu"],
+					"memory_bytes": cfg["memory_bytes"],
+					"processes": processes,
+					"host_tasks": tasks,
+					"working_bytes": expected_working,
+					"temporary_bytes": cfg["temporary_bytes"],
+				}),
+			)
+			.await?;
 		let resources: Resources = serde_json::from_value(limits.clone())?;
 		ensure!(
 			resources.host_tasks == tasks
@@ -374,8 +466,7 @@ impl Controller {
 				&& resources.swap_bytes == 0
 				&& Some(resources.cpu) == cfg["cpu"].as_f64()
 				&& resources.memory_bytes == cfg["memory_bytes"]
-				&& resources.working_bytes
-					>= cfg["working_bytes"].as_u64().context("work limit")?
+				&& resources.working_bytes >= expected_working
 				&& resources.temporary_bytes
 					>= cfg["temporary_bytes"].as_u64().context("tmp limit")?,
 			"resource evidence mismatch"
@@ -405,6 +496,7 @@ impl Controller {
 				code,
 				input_path,
 				seconds,
+				..
 			} => {
 				let output_cap = cfg["output_bytes"].as_u64().unwrap_or(1 << 20) as usize;
 				command.extend([
@@ -487,7 +579,7 @@ impl Controller {
 					doc_cmd,
 					vec![],
 					usize::try_from(output_bytes)?.min(8 << 20),
-					seconds.clamp(1, 600),
+					seconds.max(1),
 				)
 				.await?;
 				guard.freeze().await?;
@@ -597,6 +689,12 @@ mod tests {
 				code: String::new(),
 				input_path: std::path::PathBuf::new(),
 				seconds: 10,
+				allocation: AllocationOrigin {
+					tenant: "tenant".into(),
+					area_id: Uuid::new_v4().to_string(),
+					epoch: 1,
+					wire_digest: "digest".into(),
+				},
 			},
 		)?;
 		let pod = serde_json::to_value(pod)?;

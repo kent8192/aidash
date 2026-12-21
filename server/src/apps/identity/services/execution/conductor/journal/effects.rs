@@ -28,20 +28,32 @@ pub(super) async fn deferred(
 	scope: &Stop,
 ) -> Result<DeferredStops> {
 	let mut held = DeferredStops::default();
-	let mut live: std::collections::BTreeMap<_, _> = state
-		.member_runs
-		.values()
-		.chain(
-			state
-				.queues
-				.values()
-				.flat_map(|q| q.attempts.values())
-				.flat_map(|attempts| attempts.values())
-				.flat_map(|a| a.runs.values()),
-		)
-		.filter(|r| r.is_live() && !matches!(scope,Stop::Orphaned(id) if *id==r.task))
-		.map(|r| (r.run, r.task))
-		.collect();
+	let mut live: std::collections::BTreeMap<_, _> = match scope {
+		Stop::Item { queue, item } => state
+			.queues
+			.get(queue)
+			.and_then(|q| q.attempts.get(item))
+			.into_iter()
+			.flat_map(|attempts| attempts.values())
+			.flat_map(|a| a.runs.values())
+			.filter(|r| r.is_live())
+			.map(|r| (r.run, r.task))
+			.collect(),
+		_ => state
+			.member_runs
+			.values()
+			.chain(
+				state
+					.queues
+					.values()
+					.flat_map(|q| q.attempts.values())
+					.flat_map(|attempts| attempts.values())
+					.flat_map(|a| a.runs.values()),
+			)
+			.filter(|r| r.is_live() && !matches!(scope,Stop::Orphaned(id) if *id==r.task))
+			.map(|r| (r.run, r.task))
+			.collect(),
+	};
 	if live.is_empty() {
 		return Ok(held);
 	}

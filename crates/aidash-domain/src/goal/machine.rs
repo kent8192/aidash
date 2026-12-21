@@ -469,8 +469,27 @@ impl GoalJudgmentMachine {
 				}
 				_ => noop(state),
 			},
-			JudgmentState::Hold { .. }
-			| JudgmentState::AwaitingHuman { .. }
+			JudgmentState::Hold {
+				key,
+				cause,
+				expected_attempt,
+				..
+			} => match event {
+				// Authority revocation while already in a recoverable Hold
+				// discards any preserved verdict so later Reevaluate cannot
+				// recheck or adopt a pre-revocation verdict (ADR 0238 §2).
+				// Ambiguous settlement preserves its distinct no-resend hold.
+				JudgmentEvent::EvidenceObserved(EvidenceObservation::Unverifiable(
+					UnverifiableReason::AuthorityRevoked,
+				)) if !matches!(cause, HoldCause::SettlementAmbiguous { .. }) => enter_hold(
+					key.clone(),
+					HoldCause::AuthorityRevoked,
+					None,
+					*expected_attempt,
+				),
+				_ => noop(state),
+			},
+			JudgmentState::AwaitingHuman { .. }
 			| JudgmentState::Cancelled { .. }
 			| JudgmentState::Invalidated { .. }
 			| JudgmentState::Settled { .. } => noop(state),

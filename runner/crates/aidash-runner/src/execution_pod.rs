@@ -646,7 +646,10 @@ impl Controller {
 		}
 		let proof = token();
 		let docker = state["docker_enabled"] == true;
-		let mut r = json!({"operation_id":id,"scratch_space_id":req.scratch_space_id,"run_id":req.run_id,"status":"running","background":req.background,"pod":name,"pod_uid":uid,"docker_enabled":docker,"kind":kind,"code":req.code,"cwd":cwd,"timeout_seconds":timeout,"request_digest":digest,"result_proof_key":proof,"accepted_at":now(),"running_at":now(),"time_limited":req.background&&kind=="shell","notify_on_exit":req.notify_on_exit,"persistent_stop":true,"helper_protocol":"2.1.0","command_slots":slots});
+		let accepted = now();
+		let time_limited = req.background && kind == "shell";
+		let deadline = time_limited.then_some(accepted + timeout);
+		let mut r = json!({"operation_id":id,"scratch_space_id":req.scratch_space_id,"run_id":req.run_id,"status":"running","background":req.background,"pod":name,"pod_uid":uid,"docker_enabled":docker,"kind":kind,"code":req.code,"cwd":cwd,"timeout_seconds":timeout,"request_digest":digest,"result_proof_key":proof,"accepted_at":accepted,"running_at":accepted,"time_limited":time_limited,"deadline":deadline,"notify_on_exit":req.notify_on_exit,"persistent_stop":true,"helper_protocol":"2.1.0","command_slots":slots});
 		if let Some(d) = client_digest {
 			r["client_digest"] = json!(d)
 		}
@@ -1633,6 +1636,7 @@ fn manifest(cfg: &Value, b: &Value, resolved_source: &str) -> Reply<Value> {
 	}
 	let placement = &b["placement"];
 	let mut labels = json!({});
+	let mut claim_labels = json!({});
 	let claim_name = if placement.is_null() {
 		name.clone()
 	} else {
@@ -1643,6 +1647,12 @@ fn manifest(cfg: &Value, b: &Value, resolved_source: &str) -> Reply<Value> {
 			.as_u64()
 			.filter(|&n| n > 0)
 			.ok_or_else(bad)?;
+		// Keep incarnation-specific labels off the persistent task-layer PVC
+		// so recreated Pods with higher generations can reuse the claim.
+		claim_labels = json!({
+			"aidash.run/task-layer": layer,
+			"aidash.run/scratch-space": space,
+		});
 		labels = json!({
 			"aidash.run/task-layer": layer,
 			"aidash.run/scratch-space": space,
@@ -1675,7 +1685,7 @@ fn manifest(cfg: &Value, b: &Value, resolved_source: &str) -> Reply<Value> {
 	{
 		return Err(bad());
 	}
-	let mut claim = json!({"metadata":{"name":claim_name,"labels":labels},"spec":{"accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":storage.to_string()}}}});
+	let mut claim = json!({"metadata":{"name":claim_name,"labels":claim_labels},"spec":{"accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":storage.to_string()}}}});
 	if let Some(class) = cfg["storage_class"].as_str() {
 		claim["spec"]["storageClassName"] = json!(class)
 	}

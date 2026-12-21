@@ -501,6 +501,66 @@ fn quarantine(v: &mut Value, reason: &str) {
 }
 
 impl Controller {
+	pub(crate) async fn register_isolated_allocation(
+		&self,
+		pod_uid: Uuid,
+		pod_name: &str,
+		operation_id: Uuid,
+		tenant: &str,
+		area_id: &str,
+		epoch: u64,
+		wire_digest: &str,
+		resource_version: Option<&str>,
+	) -> anyhow::Result<()> {
+		let _lock = self.allocation_lock.lock().await;
+		let instance = self
+			.index()
+			.map_err(|_| anyhow::anyhow!("missing runner instance"))?
+			.instance;
+		confirm(&self.root, instance)?;
+		let path = self.allocation_path(pod_uid);
+		if path.try_exists()? {
+			return Ok(());
+		}
+		let record = json!({
+			"allocation_id": pod_uid,
+			"runner_instance": instance,
+			"pod_name": pod_name,
+			"operation_id": operation_id,
+			"tenant": tenant,
+			"area_id": area_id,
+			"epoch": epoch,
+			"wire_digest": wire_digest,
+			"acknowledged": false,
+			"released": false,
+			"quarantined": false,
+			"cleanup_ready": false,
+			"stop_requested": false,
+			"resource_version": resource_version,
+			"finalizers": ["aidash.dev/allocation-receipt"],
+		});
+		save(&path, &record)?;
+		Ok(())
+	}
+
+	pub(crate) async fn mark_allocation_cleanup_ready(&self, pod_uid: Uuid) -> anyhow::Result<()> {
+		let _lock = self.allocation_lock.lock().await;
+		let path = self.allocation_path(pod_uid);
+		if !path.try_exists()? {
+			return Ok(());
+		}
+		let mut record = read(&path)?;
+		record["cleanup_ready"] = json!(true);
+		record["stop_requested"] = json!(true);
+		save(&path, &record)?;
+		Ok(())
+	}
+
+	pub(crate) async fn observe_allocation_once(&self, pod_uid: Uuid) {
+		let Ok(index) = self.index() else { return };
+		let _ = self.observe_provider(pod_uid, index.instance).await;
+	}
+
 	pub(crate) async fn observe_allocations(&self) {
 		let Ok(index) = self.index() else { return };
 		let ids = {

@@ -7957,6 +7957,11 @@ pub(crate) async fn close_queue(
 	if queue_rt.state.stopped {
 		return Ok(queue_rt.summary());
 	}
+	if queue_rt.state.circuit_breaker.hold.is_none() {
+		return Err(Error::Conflict(
+			"Work Queue is no longer in a Breaker Hold".into(),
+		));
+	}
 	let mut ended = queue_rt.state.held_items();
 	ended.extend(
 		queue_rt

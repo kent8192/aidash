@@ -74,7 +74,7 @@ async fn owner(access: &mut Access, thread: Uuid) -> Result<PersonalOwner> {
 		None => PersonalOwner::Subject(account.subject.clone()),
 	})
 }
-fn thread_generation(thread: Uuid) -> i64 {
+pub(crate) fn thread_generation(thread: Uuid) -> i64 {
 	use sha2::{Digest, Sha256};
 	let bytes = Sha256::digest(thread.as_bytes());
 	i64::from_be_bytes(bytes[..8].try_into().expect("digest prefix")) & i64::MAX
