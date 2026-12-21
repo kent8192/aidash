@@ -14,7 +14,7 @@ import pytest
 import test_serve
 import collector
 import journal_access
-from control import ActivityAggregate, save
+from control import ActivityAggregate, Rejected, save
 from handler_fixture import Handler
 from isolated_profiles import JOBS, SESSIONS, document_command, result_digest
 
@@ -169,7 +169,7 @@ def job():
 
 
 @pytest.mark.parametrize('change', [
-    dict(code='sh'), dict(operation={'kind': 'shell'}), dict(seconds=601), dict(disk_bytes=3),
+    dict(code='sh'), dict(operation={'kind': 'shell'}), dict(seconds=601),
     dict(output_bytes=0), dict(disk_bytes=1 << 26), dict(operation=dict(kind='extract', mode=';ls')),
     dict(operation=dict(kind='documents', action='read', output='../escape.txt')),
     dict(operation=dict(kind='render', page=True, options={})),
@@ -402,6 +402,10 @@ def test_an_original_larger_than_the_working_quota_is_staged_on_disk(service):
     body = dict(job(), disk_bytes=3)
     assert body['input']['size'] > runner.config['working_bytes']
     assert call(JOBS, body)['status'] == 'accepted'
-    # Staging is bounded by the node disk instead.
-    runner.require_disk.assert_called()
+    # Staging is bounded by the node disk instead, chunk by chunk.
+    runner.require_disk.assert_called_with(len(b'book'))
     call(JOBS, dict(job(), disk_bytes=4), 400)
+    full = dict(job(), disk_bytes=3)
+    runner.require_disk.side_effect = [None, Rejected(507, 'runner_disk_full')]
+    call(JOBS, full, 507)
+    assert not runner.path(full['operation_id']).exists() or runner.get(full['operation_id'])['status'] != 'accepted'
