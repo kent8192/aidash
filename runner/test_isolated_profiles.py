@@ -273,3 +273,102 @@ def test_cancel_partial_document_before_start(service):
     assert receipt['termination_confirmed'] and receipt['status'] == 'cancelled'
     assert call(path + '/ack', dict(result_digest=receipt['result_digest']))['acknowledged']
     runner.start.assert_not_called()
+
+
+def test_held_journal_stop_releases_the_runner_lock(service):
+    runner, call = service
+    stops = {}
+    for name in ('held', 'other'):
+        binding = call(SESSIONS, dict(profile='journal_eval', run_id=identifier()))
+        op = identifier()
+        save(runner.path(op), dict(operation_id=op, status='completed', writer_frozen=True))
+        save(runner.root / ('session-' + binding['session_id'] + '.json'), dict(operation_id=op, status='idle'))
+        stops[name] = (op, SESSIONS + '/' + binding.pop('session_id') + '/stop', binding)
+    held, release = threading.Event(), threading.Event()
+
+    def guard(record, action, **kwargs):
+        assert action == 'terminate'
+        if record['operation_id'] == stops['held'][0]:
+            held.set()
+            assert release.wait(5)
+        return {'termination_confirmed': True}
+    runner.guard = guard
+    replies = []
+    _, path, body = stops['held']
+    stopping = threading.Thread(target=lambda: replies.append(call(path, body)))
+    stopping.start()
+    try:
+        assert held.wait(5)
+        # The node-guard RPC is in flight: the Runner lock stays available.
+        assert runner.lock.acquire(timeout=1)
+        runner.lock.release()
+        assert not call('/v1/activity')['busy']
+        _, path, body = stops['other']
+        assert call(path, body)['termination_confirmed']
+        assert not replies
+    finally:
+        release.set()
+        stopping.join()
+    assert replies[0]['termination_confirmed']
+
+
+@pytest.mark.parametrize('frozen,stopped,shown', [
+    (False, True, True), (True, False, True), (False, False, False)])
+def test_stopped_journal_evaluation_reports_its_diagnostic(frozen, stopped, shown):
+    from isolated_profiles import receipt, result_digest
+    record = dict(profile='journal_eval', operation_id=identifier(), digest='d', status='uncertain',
+                  stdout=encoded(b'partial'), truncated=False, files=[], writer_frozen=frozen,
+                  termination_confirmed=stopped,
+                  error={'code': 'SESSION_LOST', 'message': 'interpreter lost'})
+    record['result_digest'] = result_digest(record)
+    reply = receipt(record)
+    assert reply['result_digest'] == record['result_digest']
+    if shown:
+        assert reply['error']['code'] == 'SESSION_LOST'
+        assert base64.b64decode(reply['stdout']) == b'partial'
+    else:
+        assert 'stdout' not in reply and reply.get('error') is None
+
+
+def test_isolated_worker_waits_for_a_late_collector_listener():
+    import socket
+    import time
+    from isolated_worker import collector_stream
+
+    with socket.socket() as probe:
+        probe.bind(('127.0.0.1', 0))
+        address = probe.getsockname()
+    ready = threading.Event()
+
+    def listen_late():
+        time.sleep(.3)
+        with socket.socket() as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(address)
+            listener.listen(1)
+            connection, _ = listener.accept()
+            with connection:
+                connection.sendall(b'R')
+                ready.wait(5)
+    thread = threading.Thread(target=listen_late)
+    thread.start()
+    try:
+        with collector_stream(address, seconds=5) as stream:
+            assert stream.gettimeout() is None
+    finally:
+        ready.set()
+        thread.join()
+
+
+def test_isolated_worker_gives_up_at_the_connect_deadline():
+    import socket
+    import time
+    from isolated_worker import collector_stream
+
+    with socket.socket() as probe:
+        probe.bind(('127.0.0.1', 0))
+        address = probe.getsockname()
+    started = time.monotonic()
+    with pytest.raises(ConnectionRefusedError):
+        collector_stream(address, seconds=.3)
+    assert .3 <= time.monotonic() - started < 2

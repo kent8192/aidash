@@ -116,7 +116,10 @@ def receipt(record):
         if result_digest(record) != record['result_digest']:
             raise Rejected(409, 'isolated result changed')
         reply['result_digest'] = record['result_digest']
-        if (journal and frozen) or (not journal and stopped):
+        # A frozen Journal writer or any confirmed stop cannot change the
+        # result further, so a stopped evaluation still reports its diagnostic
+        # and partial output. Only a frozen live kernel's result is accepted.
+        if stopped or (journal and frozen):
             reply.update(stdout=record['stdout'], truncated=record['truncated'],
                          error=record.get('error'), files=record['files'])
     return reply
@@ -127,17 +130,23 @@ def binding_path(runner, sid):
 
 
 def session(runner, sid, body, stop):
-    path = binding_path(runner, sid)
-    if not path.exists():
-        raise Rejected(404, 'unknown Journal session')
-    binding = json.loads(path.read_bytes())
-    if (body['run_id'] != binding['run_id'] or body['instance'] != runner.instance
-            or binding['instance'] != runner.instance):
-        raise Rejected(409, 'Journal session identity changed')
-    if binding.get('closed') and not stop:
-        raise Rejected(409, 'Journal session invalidated')
-    if stop:
+    # Decide under the Runner lock: a query and a stop of one session must not
+    # interleave between the closed check and admission.
+    with runner.lock:
+        path = binding_path(runner, sid)
+        if not path.exists():
+            raise Rejected(404, 'unknown Journal session')
+        binding = json.loads(path.read_bytes())
+        if (body['run_id'] != binding['run_id'] or body['instance'] != runner.instance
+                or binding['instance'] != runner.instance):
+            raise Rejected(409, 'Journal session identity changed')
+        if binding.get('closed') and not stop:
+            raise Rejected(409, 'Journal session invalidated')
+        if not stop:
+            return submit(runner, body, sid)
         fields(body, 'run_id', 'instance')
+        # Persist the stop intent first. A closed binding admits no further
+        # query, so the session cannot gain a writer once the lock is released.
         save(path, dict(binding, closed=True))
         area = runner.root / ('area-' + binding['run_id'] + '.json')
         if area.exists():
@@ -150,15 +159,18 @@ def session(runner, sid, body, stop):
                         last.get('writer_frozen') or last.get('termination_confirmed')):
                     runner.cancel(last['operation_id'])
                     return {'termination_confirmed': False}
-        stopped = runner.stop_session(sid, body['instance'])
-        # A discarded cell will never be adopted by the caller. Release its
-        # payload only after stop proof, including on a retried stop.
-        if stopped.get('termination_confirmed') and area.exists():
+    # The node-guard terminate RPC may take tens of seconds. Run it without the
+    # Runner lock so activity, unrelated stops and other journal updates
+    # continue. An unconfirmed stop raises, and the caller retries it.
+    stopped = runner.stop_session(sid, body['instance'])
+    # A discarded cell will never be adopted by the caller. Release its
+    # payload only after stop proof, including on a retried stop.
+    if stopped.get('termination_confirmed') and area.exists():
+        with runner.lock:
             last = runner.get(json.loads(area.read_bytes())['operation_id'])
-            if last.get('session_id') == sid and not last.get('acknowledged'):
-                runner.acknowledge(last['operation_id'], last['digest'], runner.output_digest(last))
-        return stopped
-    return submit(runner, body, sid)
+        if last.get('session_id') == sid and not last.get('acknowledged'):
+            runner.acknowledge(last['operation_id'], last['digest'], runner.output_digest(last))
+    return stopped
 
 
 def submit(runner, body, sid=None):
@@ -235,43 +247,49 @@ def dispatch(handler, path):
             raise Rejected(413, 'isolated request limit')
         body = json.loads(handler.rfile.read(size))
         require(isinstance(body, dict))
-    with runner.lock:
-        if post and path == SESSIONS:
-            fields(body, 'profile', 'run_id')
-            require(body['profile'] == JOURNAL and isinstance(body['run_id'], str))
-            if not runner.proven or not runner.config.get('node_guard'):
-                raise Rejected(503, 'Journal isolation unavailable')
-            sid = str(uuid.uuid4())
-            binding = dict(session_id=sid, run_id=identity(body['run_id']), instance=runner.instance)
-            save(binding_path(runner, sid), binding)
-            return binding
-        match = re.fullmatch(SESSIONS + r'/([0-9a-f-]+)/(query|stop)', path)
-        if post and match:
-            return session(runner, match[1], body, match[2] == 'stop')
-        match = re.fullmatch(SESSIONS + r'/([0-9a-f-]+)(/ack)?', path)
-        if match and binding_path(runner, match[1]).exists():
-            sid = match[1]
-            if handler.command == 'GET' and not match[2]:
-                return runner.session(sid)
-            if post and match[2]:
-                fields(body, 'operation_id', 'result_digest')
-                op = identity(body['operation_id'])
+    # Hold the Runner lock only for journal decisions, never across node-guard
+    # or Kubernetes I/O: `/v1/activity`, stops and other operations' updates
+    # take the same lock (the legacy routes made the same split).
+    if post and path == SESSIONS:
+        fields(body, 'profile', 'run_id')
+        require(body['profile'] == JOURNAL and isinstance(body['run_id'], str))
+        if not runner.proven or not runner.config.get('node_guard'):
+            raise Rejected(503, 'Journal isolation unavailable')
+        sid = str(uuid.uuid4())
+        binding = dict(session_id=sid, run_id=identity(body['run_id']), instance=runner.instance)
+        save(binding_path(runner, sid), binding)
+        return binding
+    match = re.fullmatch(SESSIONS + r'/([0-9a-f-]+)/(query|stop)', path)
+    if post and match:
+        return session(runner, match[1], body, match[2] == 'stop')
+    match = re.fullmatch(SESSIONS + r'/([0-9a-f-]+)(/ack)?', path)
+    if match and binding_path(runner, match[1]).exists():
+        sid = match[1]
+        if handler.command == 'GET' and not match[2]:
+            # Reads the Pod and asks the node guard.
+            return runner.session(sid)
+        if post and match[2]:
+            fields(body, 'operation_id', 'result_digest')
+            op = identity(body['operation_id'])
+            with runner.lock:
                 record = runner.get(op)
                 if (record.get('profile') != JOURNAL or record.get('session_id') != sid
                         or not record.get('writer_frozen') or not record.get('result_digest')
                         or body['result_digest'] != record['result_digest']):
                     raise Rejected(409, 'Journal receipt mismatch')
                 receipt(record)
-                runner.acknowledge(op, record['digest'])
-                return {'acknowledged': True}
-        if handler.command == 'GET' and path == JOBS + '/limits':
-            return dict(output_bytes=min(runner.config['output_bytes'], 0xffffffff),
-                        disk_bytes=min(runner.config['working_bytes'], 0xffffffff))
-        if post and path == JOBS:
+            runner.acknowledge(op, record['digest'])
+            return {'acknowledged': True}
+    if handler.command == 'GET' and path == JOBS + '/limits':
+        return dict(output_bytes=min(runner.config['output_bytes'], 0xffffffff),
+                    disk_bytes=min(runner.config['working_bytes'], 0xffffffff))
+    if post and path == JOBS:
+        with runner.lock:
             return submit(runner, body)
-        match = re.fullmatch(JOBS + r'/([0-9a-f-]+)(/ack|/cancel|/files/([^/]+))?', path)
-        if match:
-            op = identity(match[1])
+    match = re.fullmatch(JOBS + r'/([0-9a-f-]+)(/ack|/cancel|/files/([^/]+))?', path)
+    if match:
+        op = identity(match[1])
+        with runner.lock:
             record = runner.get(op)
             if record.get('profile') != DOCUMENT:
                 raise Rejected(404, 'unknown document job')
@@ -280,22 +298,23 @@ def dispatch(handler, path):
                 runner.cancel(op)
                 return receipt(runner.get(op))
             result = receipt(record)
-            if handler.command == 'GET' and not match[2]:
-                return result
-            if not result['termination_confirmed'] or not record.get('result_digest'):
-                raise Rejected(409, 'document termination unconfirmed')
-            if post and match[2] == '/ack':
-                fields(body, 'result_digest')
-                if body['result_digest'] != record['result_digest']:
-                    raise Rejected(409, 'document receipt mismatch')
-                runner.acknowledge(op, record['digest'], runner.output_digest(record))
-                return {'acknowledged': True}
-            if handler.command == 'GET' and match[3]:
-                for file in result.get('files', []):
-                    if file['path'] == match[3]:
-                        offset = parse_qs(urlsplit(handler.path).query).get('offset', ['0'])[0]
-                        return runner.output_chunk(op, file['object_id'], int(offset))
-        raise Rejected(404, 'unknown isolated route')
+        if handler.command == 'GET' and not match[2]:
+            return result
+        if not result['termination_confirmed'] or not record.get('result_digest'):
+            raise Rejected(409, 'document termination unconfirmed')
+        if post and match[2] == '/ack':
+            fields(body, 'result_digest')
+            if body['result_digest'] != record['result_digest']:
+                raise Rejected(409, 'document receipt mismatch')
+            # `acknowledge` takes the lock itself and releases it around harvest I/O.
+            runner.acknowledge(op, record['digest'], runner.output_digest(record))
+            return {'acknowledged': True}
+        if handler.command == 'GET' and match[3]:
+            for file in result.get('files', []):
+                if file['path'] == match[3]:
+                    offset = parse_qs(urlsplit(handler.path).query).get('offset', ['0'])[0]
+                    return runner.output_chunk(op, file['object_id'], int(offset))
+    raise Rejected(404, 'unknown isolated route')
 
 
 def confirm_stop(runner, record):

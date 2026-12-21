@@ -75,6 +75,10 @@ probe = Path('/opt/aidash/admission_probe.py')
 runpy.run_path(str(probe if probe.exists() else probe.with_name('probe.py')), run_name='__main__')
 """
 PROBE_PROTOCOL = "aidash-admission-probe/2"
+# Disposable admission Pods carry this label with the Runner instance. A durable
+# `<pod name>.admission` record names each one from before its creation until
+# Kubernetes confirms its deletion, so startup can retire one a restart orphaned.
+ADMISSION_LABEL = "aidash-admission-probe"
 ALLOCATION_OBSERVATION_ATTEMPTS = 5
 STOP_WATCH_SECONDS = 1800
 # Bounds retries of a failing start. Execution Pod readiness has its own
@@ -224,6 +228,10 @@ class Runner(AllocationJournal):
         for key in ('KUBERNETES_SERVICE_HOST', 'KUBERNETES_SERVICE_PORT'):
             if key in os.environ:
                 self.environment[key] = os.environ[key]
+        try:
+            self.retire_admission_pods()
+        except Exception as failure:
+            log.warning(f"Admission Pod retirement failed: {failure}")
         self.verify_admission()
         try:
             self.retire_admission_probes()
@@ -367,6 +375,8 @@ class Runner(AllocationJournal):
         # pinned image, Pod UID and container ID. No operation journal is created.
         name = self.pod_name(str(uuid.uuid4()))
         area = str(uuid.uuid4())
+        owner = self.admission_owner(name)
+        ownership = dict(name=name, area_id=area, instance=self.instance, pod_uid=None)
         profile = self.config
         limits = {"cpu": str(profile["cpu"]), "memory": str(profile["memory_bytes"])}
         volumes = [("work", "/work", profile["working_bytes"]), ("temp", "/tmp", profile["temporary_bytes"])]
@@ -381,7 +391,8 @@ class Runner(AllocationJournal):
             worker["readinessProbe"] = {"exec": {"command": ["test", "-s", "/work/tick"]}, "periodSeconds": 1}
         manifest = {
             "apiVersion": "v1", "kind": "Pod",
-            "metadata": {"name": name, "labels": {"aidash-sandbox": "true", "aidash-area": area}},
+            "metadata": {"name": name, "labels": {"aidash-sandbox": "true", "aidash-area": area,
+                                                  ADMISSION_LABEL: self.instance}},
             "spec": {"runtimeClassName": profile["runtime_class"], "restartPolicy": "Never",
                      "activeDeadlineSeconds": 150, "terminationGracePeriodSeconds": 1,
                      "automountServiceAccountToken": False, "enableServiceLinks": False,
@@ -392,8 +403,12 @@ class Runner(AllocationJournal):
                      "containers": [worker], "volumes": [
                          {"name": key, "emptyDir": {"medium": "Memory", "sizeLimit": str(size)}}
                          for key, _, size in volumes]}}
+        # Record ownership before the Pod can exist: a crash after create must
+        # still leave startup a record naming it.
+        save(owner, ownership)
         try:
             created = self.kube_json(["create", "-f", "-", "-o", "json"], json.dumps(manifest).encode())
+            save(owner, dict(ownership, pod_uid=created["metadata"]["uid"]))
             self.kube(["wait", "--for=condition=Ready", "pod/" + name, "--timeout=60s"], timeout=70)
             pod = self.kube_json(["get", "pod", name, "-o", "json"])
             if (pod["metadata"]["uid"] != created["metadata"]["uid"]
@@ -410,7 +425,38 @@ class Runner(AllocationJournal):
                 if self.guard(binding, "terminate").get("termination_confirmed") is not True:
                     raise RuntimeError("admission Pod termination unconfirmed")
         finally:
+            # A waited deletion returns only after the kubelet stopped every
+            # container and the object is gone; a failure keeps the record.
             self.kube(["delete", "pod", name, "--ignore-not-found", "--wait=true", "--timeout=60s"], timeout=70)
+            owner.unlink(missing_ok=True)
+            sync_directory(self.root)
+
+    def admission_owner(self, name):
+        return self.root / (name + ".admission")
+
+    def retire_admission_pods(self):
+        """Delete disposable admission Pods a crash or restart left behind. They
+        have no operation journal and no finalizer, so only their ownership
+        record names them. Delete only the exact Pod the record names: same
+        name, this Runner's label and area, and the recorded UID once known.
+        Operation Pods are never selected. A record stays until a waited
+        deletion confirms the Pod is gone, and a failure is retried at the next
+        startup."""
+        for owner in sorted(self.root.glob("operation-*.admission")):
+            record = json.loads(owner.read_bytes())
+            name = record["name"]
+            if owner != self.admission_owner(name) or record.get("instance") != self.instance:
+                log.warning(f"Deployment Administrator: ignoring unexpected admission record {owner.name}")
+                continue
+            found = self.kube(["get", "pod", name, "-o", "json", "--ignore-not-found"]).stdout
+            pod = json.loads(found) if found.strip() else None
+            labels = pod.get("metadata", {}).get("labels", {}) if pod else {}
+            if (pod and labels.get(ADMISSION_LABEL) == self.instance and labels.get("aidash-area") == record["area_id"]
+                    and record.get("pod_uid") in (None, pod["metadata"]["uid"])):
+                self.kube(["delete", "pod", name, "--ignore-not-found", "--wait=true", "--timeout=60s"], timeout=70)
+            # Absent, or another object under the name: the recorded Pod is gone.
+            owner.unlink()
+            sync_directory(self.root)
 
     def verify_isolation(self):
         from node_guard import filesystem_capacity
