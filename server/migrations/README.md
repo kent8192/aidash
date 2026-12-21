@@ -1488,3 +1488,24 @@ placement wait fence and cache retention. Both are empty migrations. Keep
 the existing names on both sides so an upgrade from either branch can apply
 the missing dependencies once. Schedule a write pause for cache retention
 index creation on the usage ledger before restarting workers.
+
+`execution/0310_blob_deletion_fencing` (after `execution/0309_merge_placement_and_cache`)
+prepares blob I/O outside transactions (ADR 0239, #2101, #1903). Every
+`core_blob_uploads` reservation now names its `purpose`: existing rows are
+backfilled to `object`, or `tus` when they carry a transfer ID. Staging
+reservations (`snapshot`, `checkpoint_tree`, `fold`, `stint_rebase`,
+`space_base`) must also name an `owner_id`, a digest, a lease and a positive
+`storage_generation`; legacy object and tus reservations keep legacy keys and
+no generation. `core_blobs.storage_generation` records the generation-scoped
+key a catalogued blob lives under (NULL is the legacy key).
+`core_blob_deletions` holds one deleting marker per Tenant digest while a
+collector deletes one generation's object outside any transaction; it has the
+same forced Tenant row policy as the other blob tables. The Deployment-wide
+`core_blob_storage_generations` sequence allocates both storage and deletion
+generations and never reuses one. Typed operations create the columns,
+checks, indexes, table and sequence. Raw SQL is used only for the row policy
+and the purpose backfill, which Reinhardt cannot express, and for the
+reverse-only preconditions. Before reversing, stop staging writers and let
+collection finish: the downgrade refuses while any staging reservation,
+generation-keyed catalogue row or deleting marker remains, because an older
+binary reads only legacy keys and knows no markers.

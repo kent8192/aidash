@@ -75,6 +75,11 @@ async fn try_blob(tx: &mut Transaction, tenant: &str, hash: &str) -> Result<Opti
 	if !acquired {
 		return Err(busy());
 	}
+	// A digest being collected cannot be republished until its marker
+	// clears (ADR 0239 §1a). The client resumes once it has.
+	if crate::apps::execution::repositories::blob_fencing::deleting(tx, tenant, hash).await? {
+		return Err(busy());
+	}
 	native::query_scalar(
 		&Query::select()
 			.column("size")
@@ -150,6 +155,7 @@ impl Runtime {
 					"tus_id",
 					"assembling",
 					"lease_until",
+					"purpose",
 				])
 				.values_expr(vec![
 					Expr::value(id).into(),
@@ -158,6 +164,7 @@ impl Runtime {
 					Expr::value(upload).into(),
 					Expr::value(assembling).into(),
 					deadline(),
+					Expr::value("tus").into(),
 				])
 				.map_err(Error::Invalid)?
 				.to_string(PostgresQueryBuilder),

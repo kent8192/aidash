@@ -1,4 +1,5 @@
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
+#![recursion_limit = "256"] // Layout of fenced blob deletion futures exceeds rustc's default 128 query depth.
 #[path = "../../tests/support/fixtures.rs"]
 mod common;
 #[path = "../../tests/support/late_subnode.rs"]

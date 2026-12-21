@@ -11,7 +11,12 @@
 //! being verified therefore never holds the Space (#1716b).
 use super::*;
 use crate::apps::execution::models::task_pods::TaskLayerCommand;
+use crate::apps::execution::repositories::blob_fencing::staging;
 use crate::database::sweep;
+use aidash_application::OutsideTx;
+use aidash_application::ports::blob_store::{
+	BlobReader, BlobStore, FencedBlobs as _, PutResult, StagedBlob,
+};
 use aidash_application::ports::capabilities::execution_pod::{
 	ExecutionPodError, ExecutionPodErrorCode,
 };
@@ -76,6 +81,9 @@ enum Answer {
 		checkpoint: CheckpointKey,
 		digest: Digest,
 		bytes: u64,
+		/// The staging reservation that protects the published object until
+		/// the answer's transaction promotes it (ADR 0239 §1b).
+		reservations: staging::Reservations,
 	},
 }
 
@@ -308,23 +316,84 @@ async fn execute(store: &Store, row: &TaskLayerCommand) -> Result<()> {
 			Outcome::Repeat(backoff(row.attempts))
 		}
 	};
-	let mut fold_layer = None;
-	let mut poll = false;
-	let mut released = false;
+	let reservations = match &outcome {
+		Outcome::Answered(Some(Answer::Snapshot { reservations, .. })) => {
+			Some(reservations.clone())
+		}
+		_ => None,
+	};
+	let Some(reservations) = reservations else {
+		return settle(store, row, outcome).await?.after(store).await;
+	};
+	match settle(store, row, outcome).await {
+		Ok(settled) => {
+			if !settled.promoted {
+				// A late or ignored answer: nothing took the object over.
+				abandon_isolated(store, row, reservations).await;
+			}
+			settled.after(store).await
+		}
+		Err(error) => {
+			abandon_isolated(store, row, reservations).await;
+			let error = staging::StagingError::from(error);
+			if !error.retryable() {
+				return Err(error.into());
+			}
+			// The object is being collected, the reservation changed or the
+			// Tenant's storage is full: take the snapshot again later.
+			tracing::debug!(%error, command = %row.id, "Task Layer snapshot promotion deferred");
+			settle(store, row, Outcome::Repeat(backoff(row.attempts)))
+				.await?
+				.after(store)
+				.await
+		}
+	}
+}
 
+/// What applying an outcome left to do after its commit.
+struct Settled {
+	released: bool,
+	poll: bool,
+	fold_layer: Option<Uuid>,
+	promoted: bool,
+}
+
+impl Settled {
+	async fn after(self, store: &Store) -> Result<()> {
+		if self.released {
+			cluster::invalidate(store);
+			wait_release::notify();
+		}
+		if self.poll {
+			super::observations::wake();
+		}
+		if let Some(layer) = self.fold_layer {
+			super::fold::complete_pending(store, layer).await?;
+		}
+		Ok(())
+	}
+}
+
+async fn settle(store: &Store, row: &TaskLayerCommand, outcome: Outcome) -> Result<Settled> {
+	let mut settled = Settled {
+		released: false,
+		poll: false,
+		fold_layer: None,
+		promoted: false,
+	};
 	let mut tx = store.control_pool.begin(&scope()).await?;
 	let Some(mut current) = owned(&mut *tx, row).await? else {
 		// A late answer must not complete another worker's delivery.
-		return Ok(());
+		return Ok(settled);
 	};
 	match outcome {
 		Outcome::Answered(answer) => {
 			if let Some(answer) = answer {
 				if let Answer::Snapshot { layer, .. } = &answer {
-					fold_layer = Some(*layer);
+					settled.fold_layer = Some(*layer);
 				}
-				poll = matches!(&answer, Answer::Ensured(..) | Answer::WarmEnsured(..));
-				released = answer_with(store, &mut tx, answer).await?;
+				settled.poll = matches!(&answer, Answer::Ensured(..) | Answer::WarmEnsured(..));
+				(settled.released, settled.promoted) = answer_with(&mut tx, answer).await?;
 			}
 			forget(&mut tx, row.id).await?;
 		}
@@ -338,17 +407,7 @@ async fn execute(store: &Store, row: &TaskLayerCommand) -> Result<()> {
 		}
 	}
 	tx.commit().await?;
-	if released {
-		cluster::invalidate(store);
-		wait_release::notify();
-	}
-	if poll {
-		super::observations::wake();
-	}
-	if let Some(layer) = fold_layer {
-		super::fold::complete_pending(store, layer).await?;
-	}
-	Ok(())
+	Ok(settled)
 }
 
 async fn forget(tx: &mut crate::database::native::Transaction, id: Uuid) -> Result<()> {
@@ -359,16 +418,17 @@ async fn forget(tx: &mut crate::database::native::Transaction, id: Uuid) -> Resu
 	Ok(())
 }
 
-/// Apply an answer through the seam. A committed snapshot is registered as a
-/// Tenant blob, with its capture provenance, in the transaction that records
-/// `snapshot_uploaded`.
-/// Wake capacity waiters only after the reducer actually returned the
-/// reservation and its transaction committed.
+/// Apply an answer through the seam. A committed snapshot's staging
+/// reservation is promoted to a Tenant blob at its storage generation, with
+/// its capture provenance, in the transaction that records
+/// `snapshot_uploaded` (ADR 0239 §1b step 4).
+/// Returns whether the reducer returned the reservation of capacity (wake
+/// capacity waiters only after its transaction committed) and whether the
+/// snapshot's staging reservation was promoted.
 async fn answer_with(
-	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	answer: Answer,
-) -> Result<bool> {
+) -> Result<(bool, bool)> {
 	let now = Utc::now();
 	match answer {
 		Answer::Ensured(layer, generation) => {
@@ -378,11 +438,10 @@ async fn answer_with(
 			lifecycle::record_warm_ensured(tx, pod, generation, now).await?
 		}
 		Answer::Layer(layer, event) => {
-			return Ok(lifecycle::apply(tx, layer, &event, now)
+			let released = lifecycle::apply(tx, layer, &event, now)
 				.await?
-				.is_some_and(|applied| {
-					applied.step.commands.contains(&Command::ReturnReservation)
-				}));
+				.is_some_and(|applied| applied.step.commands.contains(&Command::ReturnReservation));
+			return Ok((released, false));
 		}
 		Answer::Warm(pod, generation, kind) => {
 			lifecycle::apply_warm(tx, pod, Some((generation, &kind)), now).await?;
@@ -393,9 +452,10 @@ async fn answer_with(
 			checkpoint,
 			digest,
 			bytes,
+			reservations,
 		} => {
 			let Some(rows) = lifecycle::load(tx, layer).await? else {
-				return Ok(false);
+				return Ok((false, false));
 			};
 			let hash = digest.to_string();
 			let observation = Observation {
@@ -414,7 +474,7 @@ async fn answer_with(
 				lifecycle::apply_rows(tx, rows, &Event::Observed(observation), now).await?;
 			if applied.step.ignored.is_none() {
 				let rows = &mut applied.rows;
-				bases::register_content(store, tx, &rows.layer.tenant, digest, bytes).await?;
+				staging::promote(tx, &reservations).await?;
 				preservation::captured(tx, rows, checkpoint, &hash).await?;
 				rows.layer.restore_bytes = Some(i64::try_from(bytes).unwrap_or(i64::MAX));
 				if matches!(checkpoint, CheckpointKey::Stint(_)) {
@@ -424,10 +484,11 @@ async fn answer_with(
 					.save_with_executor(&mut **tx, &rows.layer)
 					.await
 					.map_err(DbError::from)?;
+				return Ok((false, true));
 			}
 		}
 	}
-	Ok(false)
+	Ok((false, false))
 }
 
 /// What a command needs from the database, read without the Space lock.
@@ -756,20 +817,29 @@ async fn run_layer(
 					return Ok(failed(!unreachable(&error)));
 				}
 			};
-			let blobs = store.capabilities.blob_store().await?;
-			match blobs.put_stream(&current.layer.tenant, stream).await {
-				Ok(stored) => Ok(Outcome::Answered(Some(Answer::Snapshot {
-					task_generation: *task_generation,
-					layer: layer_id,
-					checkpoint: *checkpoint,
-					digest: stored.digest,
-					bytes: stored.size,
-				}))),
-				Err(error) => {
-					tracing::debug!(%error, layer_id = %layer_id, "Task Layer snapshot upload failed");
-					Ok(failed(true))
-				}
-			}
+			// Two-phase publication (ADR 0239 §1b): stage the stream, reserve
+			// its digest and publish it to the reserved generation on one
+			// isolated task root that lends the token; the answer's
+			// transaction promotes it.
+			let staged =
+				stage_snapshot(store, current.layer.tenant.clone(), layer_id, stream).await?;
+			let (digest, bytes, reservations) = match staged {
+				SnapshotStaging::Ready {
+					digest,
+					bytes,
+					reservations,
+				} => (digest, bytes, reservations),
+				SnapshotStaging::Failed => return Ok(failed(true)),
+				SnapshotStaging::Deferred => return Ok(Outcome::Repeat(backoff(row.attempts))),
+			};
+			Ok(Outcome::Answered(Some(Answer::Snapshot {
+				task_generation: *task_generation,
+				layer: layer_id,
+				checkpoint: *checkpoint,
+				digest,
+				bytes,
+				reservations,
+			})))
 		}
 		Command::DeleteVolume { claim_uid } => {
 			let issued = lifecycle::deletion_generation(row);
@@ -885,6 +955,151 @@ async fn run_layer(
 		}
 		// Server-only commands run inside `lifecycle::apply`.
 		_ => Ok(Outcome::Obsolete),
+	}
+}
+
+/// What staging a snapshot stream left for the command.
+enum SnapshotStaging {
+	/// Published to (or pinned at) a reserved generation; the answer
+	/// promotes the reservations.
+	Ready {
+		digest: Digest,
+		bytes: u64,
+		reservations: staging::Reservations,
+	},
+	/// Staging, publication or verification failed: the save failed.
+	Failed,
+	/// A retryable refusal (a deleting marker, a full Tenant, a lost
+	/// reservation): the command repeats later.
+	Deferred,
+}
+
+/// Stage `stream`, reserve its digest and publish it to the reserved
+/// generation, all outside any transaction on one isolated task root. The
+/// outbox runs sibling commands on its own task, so it never holds a token.
+async fn stage_snapshot(
+	store: &Store,
+	tenant: String,
+	layer_id: Uuid,
+	stream: BlobReader,
+) -> Result<SnapshotStaging> {
+	let blobs = store.capabilities.blob_store().await?;
+	let runtime = store.capabilities.clone();
+	let pool = store.control_pool.clone();
+	crate::database::provider_io::blob_io_beside_siblings(move |outside| {
+		Box::pin(async move {
+			let staged = match blobs.stage_stream(outside, &tenant, stream).await {
+				Ok(staged) => staged,
+				Err(error) => {
+					tracing::debug!(%error, layer_id = %layer_id, "Task Layer snapshot upload failed");
+					return Ok(SnapshotStaging::Failed);
+				}
+			};
+			let (digest, bytes) = (staged.digest(), staged.size());
+			let reserved = staging::reserve(
+				&runtime,
+				&pool,
+				outside,
+				&tenant,
+				staging::Purpose::Snapshot,
+				layer_id,
+				&[staging::Planned {
+					digest,
+					size: bytes,
+				}],
+				&Default::default(),
+			)
+			.await;
+			let mut reservations = match reserved {
+				Ok(reservations) => reservations,
+				Err(error) => {
+					discard_staged(blobs.as_ref(), outside, staged).await;
+					if error.retryable() {
+						tracing::debug!(%error, layer_id = %layer_id, "Task Layer snapshot reservation deferred");
+						return Ok(SnapshotStaging::Deferred);
+					}
+					if matches!(error, staging::StagingError::Integrity) {
+						return Ok(SnapshotStaging::Failed);
+					}
+					return Err(error.into());
+				}
+			};
+			let reserved = reservations
+				.get(digest)
+				.cloned()
+				.ok_or_else(|| Error::Internal("the snapshot's reservation is missing".into()))?;
+			let (true, Some(generation)) = (reserved.upload, reserved.generation) else {
+				// Already catalogued: the reservation only pins it.
+				discard_staged(blobs.as_ref(), outside, staged).await;
+				return Ok(SnapshotStaging::Ready {
+					digest,
+					bytes,
+					reservations,
+				});
+			};
+			// An object already at the reserved generation is not catalogued
+			// yet, so read it back before promote may vouch for it (ADR 0239
+			// §1c, the `store_verified` guarantee).
+			let proven = match blobs.publish_staged(outside, staged, generation).await {
+				Ok(PutResult::Inserted) => Ok(true),
+				Ok(PutResult::AlreadyPresent) => {
+					blobs
+						.verify_generation(outside, &tenant, digest, Some(generation), bytes)
+						.await
+				}
+				Err(error) => Err(error),
+			};
+			match proven {
+				Ok(true) => {
+					reservations.record(digest, generation)?;
+					Ok(SnapshotStaging::Ready {
+						digest,
+						bytes,
+						reservations,
+					})
+				}
+				Ok(false) => {
+					// Reported present, then gone: the bytes this reservation
+					// protects are lost. Take the snapshot again.
+					staging::abandon(&pool, outside, &reservations).await?;
+					tracing::debug!(layer_id = %layer_id, "Task Layer snapshot generation vanished");
+					Ok(SnapshotStaging::Deferred)
+				}
+				Err(error) => {
+					tracing::debug!(%error, layer_id = %layer_id, "Task Layer snapshot publication failed");
+					staging::abandon(&pool, outside, &reservations).await?;
+					Ok(SnapshotStaging::Failed)
+				}
+			}
+		})
+	})
+	.await
+}
+
+/// Remove a staged snapshot that will not be published. A failure leaves the
+/// temporary object to the store's lifecycle cleanup and Tenant purge.
+async fn discard_staged(blobs: &dyn BlobStore, outside: &mut OutsideTx, staged: StagedBlob) {
+	if let Err(error) = blobs.abort_staged(outside, staged).await {
+		tracing::warn!(%error, "staged snapshot cleanup failed");
+	}
+}
+
+/// Expire reservations nothing took over, on an isolated task root: the
+/// outbox's own task carries sibling commands' transactions. A refusal (a
+/// busy lock in a sweep pass) leaves them to lapse at their lease, so the
+/// settled command's follow-up work still runs.
+async fn abandon_isolated(
+	store: &Store,
+	row: &TaskLayerCommand,
+	reservations: staging::Reservations,
+) {
+	let pool = store.control_pool.clone();
+	if let Err(error) = crate::database::provider_io::blob_io_beside_siblings(move |outside| {
+		Box::pin(async move { staging::abandon(&pool, outside, &reservations).await })
+	})
+	.await
+	{
+		tracing::warn!(%error, command = %row.id, "Task Layer snapshot reservation left to lapse");
 	}
 }
 
