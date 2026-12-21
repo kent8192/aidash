@@ -327,3 +327,81 @@ pub struct DriveCsvKeysRow {
 	#[field(field_type = "text")]
 	pub key_column: String,
 }
+
+#[model(app_label = "knowledge", table_name = "drive_index_builds")]
+#[derive(Serialize, Deserialize)]
+pub struct DriveIndexBuild {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field(null = true)]
+	pub request_id: Option<Uuid>,
+	#[field]
+	pub revision: i64,
+	#[field(field_type = "text")]
+	pub target: String,
+	#[field(null = true)]
+	pub owner: Option<Uuid>,
+	#[field]
+	pub lease_until: DateTime<Utc>,
+}
+
+#[model(app_label = "knowledge", table_name = "drive_index_inputs")]
+#[derive(Serialize, Deserialize)]
+pub struct DriveIndexInput {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_column = "build_id",
+		db_constraint = "drive_index_inputs_build_id_fkey",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub index_build: ForeignKeyField<DriveIndexBuild>,
+	#[field]
+	pub entry_id: Uuid,
+	#[field]
+	pub version: i64,
+	#[field(field_type = "text")]
+	pub digest: String,
+	#[field(field_type = "text")]
+	pub embedding_key: String,
+	#[field(field_type = "text")]
+	pub state: String,
+	#[field(field_type = "text", null = true)]
+	pub reason: Option<String>,
+	#[field(null = true)]
+	pub passage_count: Option<i64>,
+}
+
+#[model(app_label = "knowledge", table_name = "drive_index_parts")]
+#[derive(Serialize, Deserialize)]
+pub struct DriveIndexPart {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "drive_index_parts_input_id_fkey",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub input: ForeignKeyField<DriveIndexInput>,
+	#[field]
+	pub ordinal: i64,
+	#[field(null = true)]
+	pub start_line: Option<i64>,
+	#[field(null = true)]
+	pub end_line: Option<i64>,
+	#[field(field_type = "text", null = true)]
+	pub body: Option<String>,
+	#[field]
+	pub vector: Json<Value>,
+}

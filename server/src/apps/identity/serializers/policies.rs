@@ -204,6 +204,18 @@ pub(crate) struct AuthorizationPage {
 	#[serde(default = "page_size")]
 	pub(crate) limit: i64,
 }
+/// Increments share the decision cursor. Only clients that understand them
+/// may request them. Existing clients keep receiving decisions exclusively.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DecisionPage {
+	#[serde(default)]
+	pub(crate) after: i64,
+	#[serde(default = "page_size")]
+	pub(crate) limit: i64,
+	#[serde(default)]
+	pub(crate) include_counts: bool,
+}
 fn credential_lifetime() -> i64 {
 	3600
 }

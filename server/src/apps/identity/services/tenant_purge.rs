@@ -88,23 +88,18 @@ pub async fn purge_tenant(store: &Store, deletion: TenantDeletion) -> Result<()>
 /// over Tenant makes the step refuse before it deletes anything.
 async fn run(store: &Store, deletion: &TenantDeletion, step: PurgeStep) -> Result<()> {
 	match step {
-		PurgeStep::ProviderCredentials => {
-			store
-				.pool
-				.atomic(&scope(), async |tx| {
-					tenant_purge::hold(tx, deletion).await?;
-					provider_credentials(store, &deletion.tenant).await
-				})
-				.await
-		}
-		PurgeStep::CapabilityObjects => {
-			store
-				.pool
-				.atomic(&scope(), async |tx| {
-					tenant_purge::hold(tx, deletion).await?;
-					capability_objects(store, &deletion.tenant).await
-				})
-				.await
+		PurgeStep::ProviderCredentials | PurgeStep::CapabilityObjects => {
+			// The deletion lease excludes restore through every external erase.
+			// Use the restoration pool so retirement and object batches can
+			// still borrow Control and Work while the deletion row is locked.
+			let mut lease = store.restoration_pool.begin(&scope()).await?;
+			tenant_purge::hold(&mut *lease, deletion).await?;
+			if step == PurgeStep::ProviderCredentials {
+				provider_credentials(store, &deletion.tenant).await?;
+			} else {
+				capability_objects(store, &deletion.tenant).await?;
+			}
+			lease.commit().await
 		}
 		PurgeStep::Rows => rows(store, deletion).await,
 		PurgeStep::Finish => {

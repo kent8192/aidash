@@ -213,6 +213,69 @@ async fn an_upload_resumes_at_the_server_offset_and_assembles_once(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn corrupt_storage_does_not_discard_a_resumable_upload(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let c = Box::pin(capability_fixture).await;
+	let metadata = tus_metadata("recover.txt", "text/plain", b"abcd");
+	let created = tus_request(
+		&c.app,
+		&c.token,
+		"POST",
+		"/api/uploads",
+		&[("Upload-Length", "4"), ("Upload-Metadata", &metadata)],
+		&[],
+	)
+	.await;
+	assert_eq!(created.status_code(), 201, "{}", body(&created));
+	let location = created.header("Location").unwrap();
+	let send = async |offset: &str, bytes: &[u8]| {
+		tus_request(
+			&c.app,
+			&c.token,
+			"PATCH",
+			location,
+			&[("Upload-Offset", offset), OCTETS],
+			bytes,
+		)
+		.await
+	};
+	let first = send("0", b"ab").await;
+	assert_eq!(first.status_code(), 204, "{}", body(&first));
+	// A same-length storage fault passes the span checks. The user's digest
+	// is correct and must still be usable after the part is restored.
+	let hash = aidash_server::capabilities::objects::digest(b"ab");
+	let path = super::lifecycle_tests::blob_path(&c, &hash);
+	tokio::fs::write(&path, b"xx").await.unwrap();
+	let failed = send("2", b"cd").await;
+	assert_eq!(failed.status_code(), 409, "{}", body(&failed));
+	assert!(body(&failed).contains("UPLOAD_PART_UNAVAILABLE"));
+	let head = tus_request(&c.app, &c.token, "HEAD", location, &[], &[]).await;
+	assert_eq!(head.header("Upload-Offset"), Some("4"));
+	assert_eq!(count(&c, "core_tus_upload_parts").await, 2);
+	tokio::fs::write(&path, b"ab").await.unwrap();
+	tokio::time::timeout(std::time::Duration::from_secs(10), async {
+		while count(&c, "core_blob_uploads").await != 0 {
+			tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+		}
+	})
+	.await
+	.expect("failed transfer did not release ownership");
+	let resumed = send("4", &[]).await;
+	assert_eq!(resumed.status_code(), 204, "{}", body(&resumed));
+	assert_eq!(count(&c, "core_tus_upload_parts").await, 0);
+	let whole = aidash_server::capabilities::objects::digest(b"abcd");
+	assert_eq!(
+		tokio::fs::read(super::lifecycle_tests::blob_path(&c, &whole))
+			.await
+			.unwrap(),
+		b"abcd"
+	);
+	c.close().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn an_upload_whose_bytes_miss_its_digest_is_removed(
 	#[future] capability_fixture: CoreFixture,
 ) {

@@ -412,10 +412,25 @@ impl ReadRecheckRepository for Repository<'_> {
 		Ok(targets)
 	}
 	async fn check(&self, target: Target) -> Result<Outcome> {
+		// Each independently scheduled target gets a fresh audit step, even
+		// when the scheduler checks several Runs concurrently.
 		let checked = match target {
-			Target::Operation(id) => check_operation(self, id).await.map(|()| true),
-			Target::StdioSession(id) => check_stdio(self.store, id).await.map(|()| true),
-			Target::LivePreview(id) => live_previews::read_recheck(self.store, id).await,
+			Target::Operation(id) => {
+				crate::authorization::access::audit_worker_step(check_operation(self, id))
+					.await
+					.map(|()| true)
+			}
+			Target::StdioSession(id) => {
+				crate::authorization::access::audit_worker_step(check_stdio(self.store, id))
+					.await
+					.map(|()| true)
+			}
+			Target::LivePreview(id) => {
+				crate::authorization::access::audit_worker_step(live_previews::read_recheck(
+					self.store, id,
+				))
+				.await
+			}
 			Target::RevokedRun(_) => return Ok(Outcome::Refused),
 		};
 		match checked {

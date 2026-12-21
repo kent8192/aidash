@@ -1,4 +1,5 @@
-use super::{ERROR_DETAIL_BYTES, error_detail, settle_while_claimed, settled};
+use super::{CHANGED_DURING_CALL, ERROR_DETAIL_BYTES, error_detail, settle_while_claimed, settled};
+use crate::apps::execution::test_database::{DatabaseFixture, database};
 use crate::{Error, semantic::remote::Failure};
 use rstest::rstest;
 
@@ -11,6 +12,12 @@ use rstest::rstest;
 #[case::queue_full(Err(Error::Conflict(crate::semantic::repositories::candidates::QUEUE_FULL.into())), true, ("pending", Some("candidate_queue_full"), false))]
 #[case::complete(Ok(()), false, ("complete", None, true))]
 #[case::budget_at_hard_limit(Err(Error::BudgetExhausted { stop: true, message: "Budget".into() }), true, ("pending", Some("budget_exhausted"), false))]
+// ADR 0224: a source that moved during the provider call is retried, not
+// blocked; the next attempt replays the recorded answer. On the last
+// attempt it blocks, as a change found before the call does.
+#[case::changed_during_call(Err(Error::Conflict(CHANGED_DURING_CALL.into())), false, ("pending", Some("sources_changed_during_call"), true))]
+#[case::still_changing_on_the_last_attempt(Err(Error::Conflict(CHANGED_DURING_CALL.into())), true, ("blocked", Some("authority_or_source_changed"), true))]
+#[case::other_conflict(Err(Error::Conflict("question source changed".into())), false, ("blocked", Some("authority_or_source_changed"), true))]
 fn a_live_model_attempt_waits_without_consuming_a_job_attempt(
 	#[case] outcome: crate::Result<()>,
 	#[case] last: bool,
@@ -109,4 +116,144 @@ fn the_error_detail_keeps_the_reason_within_its_byte_cap(#[case] message: String
 		// Cut on a character boundary, as close to the cap as UTF-8 allows.
 		assert!(detail.len() > ERROR_DETAIL_BYTES - '記'.len_utf8());
 	}
+}
+
+/// #1932: `Claimed::read` locks the Thread for share before loading a Unit's
+/// `memory_banks` row, so concurrent Observation reads (`units::load` followed
+/// by `repository::list`) cannot deadlock with a memory writer (`threads` ->
+/// `bump_bank`).
+#[rstest]
+#[tokio::test]
+async fn claimed_read_locks_thread_before_bank_avoiding_writer_deadlock(
+	#[future] database: DatabaseFixture,
+) {
+	use super::{Claimed, Input, repository, units};
+	use crate::apps::knowledge::repositories::access::Lease;
+	use crate::apps::knowledge::repositories::fixture;
+	use crate::apps::knowledge::services::native_memory as memory;
+	use crate::database::native;
+	use aidash_application::tenancy::TEST_FIXTURE;
+	use aidash_domain::registry::{EntityRef, bindings::memory_defaults};
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	use uuid::Uuid;
+
+	// Arrange: a bank with one Unit and a running Observation job.
+	let database = database.await;
+	let bounds = fixture::bounds();
+	let (store, _, thread) = fixture::setup(&database, bounds).await;
+	let actor = fixture::administrator(&store).await;
+	let provider = EntityRef {
+		id: memory_defaults::MEMORY_ID.into(),
+		version: memory_defaults::VERSION.into(),
+	};
+	let participant = memory::create_participant(
+		&store,
+		&actor,
+		thread,
+		memory::CreateParticipant {
+			agent: fixture::reference("a"),
+		},
+	)
+	.await
+	.unwrap();
+	let bank = participant.bank;
+	let unit_id = Uuid::now_v7();
+	let mutation = fixture::with_provenance(
+		&store,
+		fixture::mutation(
+			&bank,
+			aidash_domain::memory::Change::Add {
+				id: unit_id,
+				content: fixture::content("fact"),
+			},
+		),
+	)
+	.await;
+	let units_written = memory::mutate(&store, &actor, mutation).await.unwrap();
+	let mut seed_lease = Lease::begin(&store, &actor, thread).await.unwrap();
+	let bank_id = repository::bank_id(&mut seed_lease, &bank, false)
+		.await
+		.unwrap()
+		.unwrap();
+	let authority = seed_lease.saved().unwrap();
+	let policy = memory::policy(&mut seed_lease, &bank.tenant, &provider)
+		.await
+		.unwrap();
+	let job_id = Uuid::now_v7();
+	let claim = Uuid::now_v7();
+	let input = Input::Observation {
+		source: units_written[0].evidence(),
+		origin_run: None,
+	};
+	super::enqueue(
+		&mut seed_lease,
+		&bank,
+		&provider,
+		&policy,
+		job_id,
+		input,
+		"pending",
+		None,
+	)
+	.await
+	.unwrap();
+	native::query(
+		&Query::update()
+			.table(Alias::new("memory_engine_jobs"))
+			.value(Alias::new("state"), "running")
+			.value(Alias::new("claim"), claim)
+			.value(Alias::new("attempts"), 1_i32)
+			.and_where(Expr::col("id").eq(Expr::value(job_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **seed_lease.tx())
+	.await
+	.unwrap();
+	seed_lease.finish(Ok::<(), Error>(())).await.unwrap();
+
+	// Act: a writer holds the Thread write lock (`threads` -> `memory_banks`),
+	// while a concurrent Observation reader runs `Claimed::read()` followed by
+	// `units::load` (`memory_banks SHARE`) and `repository::list` (`threads SHARE`).
+	let mut writer = Lease::within(&store, &TEST_FIXTURE).await.unwrap();
+	repository::lock_thread(&mut writer, thread, true)
+		.await
+		.unwrap();
+
+	let reader_store = store.clone();
+	let reader_bank = bank.clone();
+	let reader_provider = provider.clone();
+	let reader_authority = authority.clone();
+	let reader = tokio::spawn(async move {
+		let claimed = Claimed {
+			store: &reader_store,
+			bank: &reader_bank,
+			provider: &reader_provider,
+			id: job_id,
+			claim,
+			authority: &reader_authority,
+			run: None,
+			duty: None,
+		};
+		let mut lease = claimed.read().await?;
+		let loaded = units::load(&mut lease, unit_id, false).await?;
+		assert!(loaded.is_some());
+		let listed = repository::list(&mut lease, &reader_bank, 32, 32).await?;
+		assert_eq!(listed.len(), 1);
+		lease.finish(Ok::<(), Error>(())).await
+	});
+
+	use crate::apps::knowledge::repositories::contention;
+	let writer_pid = contention::pid(&mut writer).await;
+	contention::waiter(&store, writer_pid).await;
+	repository::bump_bank(&mut writer, bank_id).await.unwrap();
+	writer.finish(Ok::<(), Error>(())).await.unwrap();
+
+	// Assert: both transactions complete cleanly with no deadlock.
+	tokio::time::timeout(std::time::Duration::from_secs(5), reader)
+		.await
+		.expect("reader must complete once writer releases the thread lock")
+		.unwrap()
+		.unwrap();
 }
