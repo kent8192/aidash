@@ -923,3 +923,547 @@ async fn incompatible_live_peer_refuses_new_work() {
 		);
 	}
 }
+
+#[tokio::test]
+async fn document_cancel_intent_before_submit_and_restart() {
+	use aidash_runner_protocol::isolated::{
+		CancelDocumentJob, DocumentAck, DocumentJob, DocumentOperation, DocumentPath,
+		DocumentProfile, ExtractAction, ExtractMode, InputChunk, IsolatedInput,
+	};
+	use base64::{Engine, engine::general_purpose::STANDARD};
+	use sha2::{Digest, Sha256};
+	use std::num::NonZeroU32;
+
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let server = Server::start(&cluster, root.path()).await;
+	let instance: Uuid = server
+		.call("/v3/health", None)
+		.await
+		.get("instance")
+		.and_then(Value::as_str)
+		.and_then(|s| Uuid::parse_str(s).ok())
+		.unwrap();
+
+	let op = Uuid::new_v4();
+	let payload = b"committed document bytes";
+	let digest = hex::encode(Sha256::digest(payload));
+	let committed_job = DocumentJob {
+		profile: DocumentProfile::Document,
+		operation_id: op,
+		usage_tenant: String::new(),
+		operation: DocumentOperation::Extract {
+			mode: ExtractMode::Action(ExtractAction::Count),
+		},
+		input: IsolatedInput {
+			path: DocumentPath::Original,
+			size: payload.len() as u64,
+			digest: digest.clone(),
+		},
+		chunk: None,
+		seconds: NonZeroU32::new(30).unwrap(),
+		output_bytes: NonZeroU32::new(1024).unwrap(),
+		disk_bytes: NonZeroU32::new(2048).unwrap(),
+		release_on_ack: false,
+	};
+	let cancel_path = format!("/v2/document-jobs/{op}/cancel");
+
+	// Empty cancel on an absent job stays 404.
+	assert_eq!(server.exchange(&cancel_path, Some(&json!({}))).await.0, 404);
+	// Wrong Runner instance is rejected with 404 and records nothing.
+	let wrong_instance = CancelDocumentJob {
+		instance: Uuid::new_v4(),
+		job: committed_job.clone(),
+	};
+	assert_eq!(
+		server
+			.exchange(
+				&cancel_path,
+				Some(&serde_json::to_value(&wrong_instance).unwrap())
+			)
+			.await
+			.0,
+		404
+	);
+	assert!(
+		!root
+			.path()
+			.join("isolated")
+			.join(format!("document-{op}.json"))
+			.exists()
+	);
+
+	// Correct instance + exact intent persists a confirmed cancelled fence.
+	let cancel_req = CancelDocumentJob {
+		instance,
+		job: committed_job.clone(),
+	};
+	let (status, receipt) = server
+		.exchange(
+			&cancel_path,
+			Some(&serde_json::to_value(&cancel_req).unwrap()),
+		)
+		.await;
+	assert_eq!(status, 200);
+	assert_eq!(receipt["status"], "cancelled");
+	assert_eq!(receipt["termination_confirmed"], true);
+	let result_digest = receipt["result_digest"].as_str().unwrap().to_owned();
+
+	// Wrong manifest on cancel is rejected with 409 without side effects.
+	let mut wrong_manifest = cancel_req.clone();
+	wrong_manifest.job.seconds = NonZeroU32::new(45).unwrap();
+	assert_eq!(
+		server
+			.exchange(
+				&cancel_path,
+				Some(&serde_json::to_value(&wrong_manifest).unwrap())
+			)
+			.await
+			.0,
+		409
+	);
+
+	// Restart the Runner controller over the same journal root.
+	drop(server);
+	let restarted = Server::start(&cluster, root.path()).await;
+	let mut delayed = committed_job.clone();
+	delayed.usage_tenant = "tenant-a".into();
+	delayed.chunk = Some(InputChunk {
+		offset: 0,
+		data: STANDARD.encode(payload),
+	});
+	// Delayed submission of the same intent after restart returns the cancelled receipt and never starts.
+	let (delayed_status, delayed_receipt) = restarted
+		.exchange(
+			"/v2/document-jobs",
+			Some(&serde_json::to_value(&delayed).unwrap()),
+		)
+		.await;
+	assert_eq!(delayed_status, 200);
+	assert_eq!(delayed_receipt, receipt);
+	assert!(
+		!cluster
+			.commands
+			.lock()
+			.unwrap()
+			.iter()
+			.flatten()
+			.any(|v| v.contains("extract.py"))
+	);
+
+	// Delayed submission with a different manifest conflicts (409).
+	let mut bad_delayed = delayed.clone();
+	bad_delayed.seconds = NonZeroU32::new(90).unwrap();
+	assert_eq!(
+		restarted
+			.exchange(
+				"/v2/document-jobs",
+				Some(&serde_json::to_value(&bad_delayed).unwrap())
+			)
+			.await
+			.0,
+		409
+	);
+
+	// ACK succeeds idempotently on the refused Reference record.
+	let ack = DocumentAck { result_digest };
+	let ack_path = format!("/v2/document-jobs/{op}/ack");
+	assert_eq!(
+		restarted
+			.call(&ack_path, Some(&serde_json::to_value(&ack).unwrap()))
+			.await["acknowledged"],
+		true
+	);
+	assert_eq!(
+		restarted
+			.call(&ack_path, Some(&serde_json::to_value(&ack).unwrap()))
+			.await["acknowledged"],
+		true
+	);
+}
+
+#[tokio::test]
+async fn document_release_on_ack_one_shot_vs_reference() {
+	use aidash_runner_protocol::isolated::{
+		DocumentAck, DocumentJob, DocumentOperation, DocumentPath, DocumentProfile, ExtractAction,
+		ExtractMode, InputChunk, IsolatedInput,
+	};
+	use base64::{Engine, engine::general_purpose::STANDARD};
+	use sha2::{Digest, Sha256};
+	use std::num::NonZeroU32;
+
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let server = Server::start(&cluster, root.path()).await;
+	let payload = b"sample-doc";
+	let digest = hex::encode(Sha256::digest(payload));
+
+	let make_job = |op: Uuid, release_on_ack: bool| DocumentJob {
+		profile: DocumentProfile::Document,
+		operation_id: op,
+		usage_tenant: "tenant-a".into(),
+		operation: DocumentOperation::Extract {
+			mode: ExtractMode::Action(ExtractAction::Count),
+		},
+		input: IsolatedInput {
+			path: DocumentPath::Original,
+			size: payload.len() as u64,
+			digest: digest.clone(),
+		},
+		chunk: Some(InputChunk {
+			offset: 0,
+			data: STANDARD.encode(payload),
+		}),
+		seconds: NonZeroU32::new(30).unwrap(),
+		output_bytes: NonZeroU32::new(1024).unwrap(),
+		disk_bytes: NonZeroU32::new(2048).unwrap(),
+		release_on_ack,
+	};
+
+	// One-shot job (`release_on_ack: true`) removes its record on ACK.
+	let one_shot_op = Uuid::new_v4();
+	let one_shot_receipt = server
+		.call(
+			"/v2/document-jobs",
+			Some(&serde_json::to_value(make_job(one_shot_op, true)).unwrap()),
+		)
+		.await;
+	assert_eq!(one_shot_receipt["status"], "completed");
+	let one_shot_ack = DocumentAck {
+		result_digest: one_shot_receipt["result_digest"].as_str().unwrap().into(),
+	};
+	assert_eq!(
+		server
+			.call(
+				&format!("/v2/document-jobs/{one_shot_op}/ack"),
+				Some(&serde_json::to_value(&one_shot_ack).unwrap()),
+			)
+			.await["acknowledged"],
+		true
+	);
+	assert!(
+		!root
+			.path()
+			.join("isolated")
+			.join(format!("document-{one_shot_op}.json"))
+			.exists()
+	);
+
+	// Reference job (`release_on_ack: false`) retains its record for retried ACKs.
+	let ref_op = Uuid::new_v4();
+	let ref_receipt = server
+		.call(
+			"/v2/document-jobs",
+			Some(&serde_json::to_value(make_job(ref_op, false)).unwrap()),
+		)
+		.await;
+	assert_eq!(ref_receipt["status"], "completed");
+	let ref_ack = DocumentAck {
+		result_digest: ref_receipt["result_digest"].as_str().unwrap().into(),
+	};
+	let ref_ack_path = format!("/v2/document-jobs/{ref_op}/ack");
+	assert_eq!(
+		server
+			.call(
+				&ref_ack_path,
+				Some(&serde_json::to_value(&ref_ack).unwrap())
+			)
+			.await["acknowledged"],
+		true
+	);
+	assert_eq!(
+		server
+			.call(
+				&ref_ack_path,
+				Some(&serde_json::to_value(&ref_ack).unwrap())
+			)
+			.await["acknowledged"],
+		true
+	);
+	assert!(
+		root.path()
+			.join("isolated")
+			.join(format!("document-{ref_op}.json"))
+			.exists()
+	);
+}
+
+#[tokio::test]
+async fn document_staging_budget_allows_large_original_and_refuses_overflow_chunk() {
+	use aidash_runner_protocol::isolated::{
+		DocumentJob, DocumentOperation, DocumentPath, DocumentProfile, ExtractAction, ExtractMode,
+		InputChunk, IsolatedInput,
+	};
+	use base64::{Engine, engine::general_purpose::STANDARD};
+	use sha2::{Digest, Sha256};
+	use std::num::NonZeroU32;
+
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	// Worker writable quota (`working_bytes`) is 4096, while staging budget is 10000.
+	let server = Server::start_with(&cluster, root.path(), json!({"staging_bytes": 10000})).await;
+
+	// Original larger than `disk_bytes` (6000 > 2048) succeeds when staging volume holds it.
+	let large_payload = vec![b'A'; 6000];
+	let large_op = Uuid::new_v4();
+	let large_job = DocumentJob {
+		profile: DocumentProfile::Document,
+		operation_id: large_op,
+		usage_tenant: "tenant-a".into(),
+		operation: DocumentOperation::Extract {
+			mode: ExtractMode::Action(ExtractAction::Count),
+		},
+		input: IsolatedInput {
+			path: DocumentPath::Original,
+			size: large_payload.len() as u64,
+			digest: hex::encode(Sha256::digest(&large_payload)),
+		},
+		chunk: Some(InputChunk {
+			offset: 0,
+			data: STANDARD.encode(&large_payload),
+		}),
+		seconds: NonZeroU32::new(30).unwrap(),
+		output_bytes: NonZeroU32::new(1024).unwrap(),
+		disk_bytes: NonZeroU32::new(2048).unwrap(),
+		release_on_ack: true,
+	};
+	let (status, receipt) = server
+		.exchange(
+			"/v2/document-jobs",
+			Some(&serde_json::to_value(&large_job).unwrap()),
+		)
+		.await;
+	assert_eq!(status, 200);
+	assert_eq!(receipt["status"], "completed");
+
+	// Two concurrent staged uploads: first stages 6000 bytes, second admits 6000 bytes total
+	// in chunks of 3000; first chunk (3000) fits (9000 <= 10000), second chunk (3000) would hit
+	// 12000 > 10000 and must be refused with 507 BEFORE writing to disk.
+	let op_a = Uuid::new_v4();
+	let payload_a = vec![b'B'; 7000];
+	let job_a = DocumentJob {
+		profile: DocumentProfile::Document,
+		operation_id: op_a,
+		usage_tenant: "tenant-a".into(),
+		operation: DocumentOperation::Extract {
+			mode: ExtractMode::Action(ExtractAction::Count),
+		},
+		input: IsolatedInput {
+			path: DocumentPath::Original,
+			size: payload_a.len() as u64,
+			digest: hex::encode(Sha256::digest(&payload_a)),
+		},
+		chunk: Some(InputChunk {
+			offset: 0,
+			data: STANDARD.encode(&payload_a[..6000]),
+		}),
+		seconds: NonZeroU32::new(30).unwrap(),
+		output_bytes: NonZeroU32::new(1024).unwrap(),
+		disk_bytes: NonZeroU32::new(2048).unwrap(),
+		release_on_ack: true,
+	};
+	assert_eq!(
+		server
+			.exchange(
+				"/v2/document-jobs",
+				Some(&serde_json::to_value(&job_a).unwrap()),
+			)
+			.await
+			.0,
+		200
+	);
+
+	let op_b = Uuid::new_v4();
+	let payload_b = vec![b'C'; 4000];
+	let mut job_b = DocumentJob {
+		profile: DocumentProfile::Document,
+		operation_id: op_b,
+		usage_tenant: "tenant-a".into(),
+		operation: DocumentOperation::Extract {
+			mode: ExtractMode::Action(ExtractAction::Count),
+		},
+		input: IsolatedInput {
+			path: DocumentPath::Original,
+			size: payload_b.len() as u64,
+			digest: hex::encode(Sha256::digest(&payload_b)),
+		},
+		chunk: Some(InputChunk {
+			offset: 0,
+			data: STANDARD.encode(&payload_b[..2000]),
+		}),
+		seconds: NonZeroU32::new(30).unwrap(),
+		output_bytes: NonZeroU32::new(1024).unwrap(),
+		disk_bytes: NonZeroU32::new(2048).unwrap(),
+		release_on_ack: true,
+	};
+	assert_eq!(
+		server
+			.exchange(
+				"/v2/document-jobs",
+				Some(&serde_json::to_value(&job_b).unwrap()),
+			)
+			.await
+			.0,
+		200
+	);
+	// Now occupy another 1000 bytes in op_a so total staged = 9000; op_b's final 2000-byte chunk
+	// must be rejected with 507 without growing op_b's input file past 2000 bytes.
+	let mut job_a_part2 = job_a.clone();
+	job_a_part2.chunk = Some(InputChunk {
+		offset: 6000,
+		data: STANDARD.encode(&payload_a[6000..6500]),
+	});
+	assert_eq!(
+		server
+			.exchange(
+				"/v2/document-jobs",
+				Some(&serde_json::to_value(&job_a_part2).unwrap()),
+			)
+			.await
+			.0,
+		200
+	);
+	job_b.chunk = Some(InputChunk {
+		offset: 2000,
+		data: STANDARD.encode(&payload_b[2000..]),
+	});
+	let (overflow_status, _) = server
+		.exchange(
+			"/v2/document-jobs",
+			Some(&serde_json::to_value(&job_b).unwrap()),
+		)
+		.await;
+	assert_eq!(overflow_status, 507);
+	let staged_b_len = fs::metadata(root.path().join("isolated").join(format!("{op_b}.input")))
+		.unwrap()
+		.len();
+	assert_eq!(staged_b_len, 2000);
+}
+
+#[tokio::test]
+async fn journal_stop_interrupts_inflight_query_without_blocking() {
+	use base64::{Engine, engine::general_purpose::STANDARD};
+	use sha2::{Digest, Sha256};
+
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let gate = Arc::new(tokio::sync::Notify::new());
+	*cluster.block_journal_exec.lock().unwrap() = Some(Arc::clone(&gate));
+	let server = Server::start(&cluster, root.path()).await;
+
+	let run_id = Uuid::new_v4();
+	let session = server
+		.call(
+			"/v2/journal-eval/sessions",
+			Some(&json!({"profile": "journal_eval", "run_id": run_id})),
+		)
+		.await;
+	let sid = session["session_id"].as_str().unwrap().to_owned();
+	let instance = session["instance"].as_str().unwrap().to_owned();
+
+	let op = Uuid::new_v4();
+	let input = b"{}\n";
+	let query_body = json!({
+		"profile": "journal_eval",
+		"run_id": run_id,
+		"instance": instance,
+		"operation_id": op,
+		"usage_tenant": "tenant-a",
+		"epoch": 1,
+		"seconds": 300,
+		"code": "print(len(journal()))",
+		"input": {
+			"path": "journal.jsonl",
+			"size": input.len(),
+			"digest": hex::encode(Sha256::digest(input)),
+		},
+		"chunk": {"offset": 0, "data": STANDARD.encode(input)},
+	});
+
+	let addr = server.0;
+	let query_path = format!("/v2/journal-eval/sessions/{sid}/query");
+	let query_task = tokio::spawn(async move {
+		let mut stream = TcpStream::connect(addr).await.unwrap();
+		let payload = serde_json::to_vec(&query_body).unwrap();
+		let req = format!(
+			"POST {query_path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+			payload.len()
+		);
+		stream.write_all(req.as_bytes()).await.unwrap();
+		stream.write_all(&payload).await.unwrap();
+		let mut raw = Vec::new();
+		let _ = stream.read_to_end(&mut raw).await;
+	});
+
+	// Wait until the query record is running.
+	let qpath = root
+		.path()
+		.join("isolated")
+		.join(format!("query-{op}.json"));
+	timeout(Duration::from_secs(5), async {
+		loop {
+			if let Ok(bytes) = fs::read(&qpath)
+				&& serde_json::from_slice::<Value>(&bytes)
+					.ok()
+					.and_then(|v| v["status"].as_str().map(str::to_owned))
+					.as_deref() == Some("running")
+			{
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.unwrap();
+
+	// `/stop` must complete promptly WITHOUT waiting for the blocked query execution!
+	let stop_reply = timeout(
+		Duration::from_secs(5),
+		server.call(
+			&format!("/v2/journal-eval/sessions/{sid}/stop"),
+			Some(&json!({"run_id": run_id, "instance": instance})),
+		),
+	)
+	.await
+	.expect("journal /stop blocked behind in-flight /query");
+	assert_eq!(stop_reply["termination_confirmed"], true);
+
+	gate.notify_waiters();
+	let _ = timeout(Duration::from_secs(5), query_task).await;
+}
+
+#[tokio::test]
+async fn preview_stop_before_start_durably_refuses_delayed_start() {
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let server = Server::start(&cluster, root.path()).await;
+	let cases = requests();
+	server
+		.call(cases[0]["path"].as_str().unwrap(), Some(&cases[0]["body"]))
+		.await;
+	let preview_start = cases
+		.iter()
+		.find(|c| c["path"].as_str().unwrap().ends_with("/previews/start"))
+		.unwrap();
+	let op = Uuid::new_v4().to_string();
+	let stop_path = preview_start["path"]
+		.as_str()
+		.unwrap()
+		.replace("/previews/start", "/previews/stop");
+	let mut stop_body = preview_start["body"].clone();
+	stop_body["operation_id"] = json!(op);
+	// Stopping a preview before its start arrives must persist a durable refused record.
+	let (stop_status, stop_reply) = server.exchange(&stop_path, Some(&stop_body)).await;
+	assert_eq!(stop_status, 200);
+	assert_eq!(stop_reply["status"], "cancelled");
+	assert_eq!(stop_reply["outcome"], "not_started");
+
+	// A delayed `/previews/start` for that same operation_id must be refused.
+	let mut start_body = preview_start["body"].clone();
+	start_body["operation_id"] = json!(op);
+	let (start_status, start_reply) = server
+		.exchange(preview_start["path"].as_str().unwrap(), Some(&start_body))
+		.await;
+	assert_eq!(start_status, 409);
+	assert_eq!(start_reply["code"], "command_refused");
+}

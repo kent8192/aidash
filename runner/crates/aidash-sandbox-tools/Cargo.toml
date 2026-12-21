@@ -12,3 +12,18 @@ workspace = true
 [dependencies]
 aidash-runner-protocol.workspace = true
 serde_json.workspace = true
+base64 = "0.22"
+libc = "0.2"
+roxmltree = "0.21"
+subtle = "2"
+tempfile = "3"
+tokio = { version = "1", features = [
+  "io-util",
+  "macros",
+  "net",
+  "process",
+  "rt",
+  "signal",
+  "time",
+] }
+zip = { version = "6", default-features = false, features = ["deflate"] }

@@ -166,7 +166,7 @@ fn atomic(p: &Path, data: &[u8], mode: u32) -> Result<()> {
 }
 fn run(cmd: &mut Command, seconds: u64) -> Result<Vec<u8>> {
 	let mut out = tempfile::tempfile()?;
-	let mut err = tempfile::tempfile()?;
+	let err = tempfile::tempfile()?;
 	let mut child = cmd
 		.stdin(Stdio::null())
 		.stdout(out.try_clone()?)

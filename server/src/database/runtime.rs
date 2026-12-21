@@ -160,6 +160,12 @@ async fn open(
 		limits::with_server_keepalive(super::workload::options(url)?),
 		statement_limit,
 	);
+	// A URL that names its connections keeps that name; tests name theirs
+	// after their schema.
+	let options = match options.get_application_name() {
+		Some(_) => options,
+		None => options.application_name(super::labels::process()),
+	};
 	let pool = sqlx::postgres::PgPoolOptions::new()
 		.max_connections(max_connections)
 		.min_connections(1)

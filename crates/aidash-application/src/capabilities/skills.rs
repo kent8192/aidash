@@ -219,7 +219,7 @@ pub async fn invoke(
 			Err(error) => return Err(error),
 		};
 		let skills: Vec<_> = pinned.into_iter().map(|skill| skill.metadata).collect();
-		return list_page(&skills, input);
+		return list_page(&skills, input).map(without_digests);
 	}
 	let mut record = record?;
 	let mut pinned: Vec<Pinned> = serde_json::from_value(record.data.clone())?;
@@ -248,8 +248,8 @@ pub async fn invoke(
 		.iter_mut()
 		.find(|p| p.metadata.skill_id == id)
 		.ok_or_else(|| Error::NotFound("skill unavailable".into()))?;
-	if skill.metadata.digest != digest {
-		return Err(Error::Conflict("SKILL_CONTENT_CHANGED".into()));
+	if digest.is_some_and(|digest| digest != skill.metadata.digest) {
+		return Err(Error::Invalid("SKILL_CONTENT_CHANGED".into()));
 	}
 	aidash_domain::registry::rules::validate_path(&path)?;
 	let file = skill
@@ -259,9 +259,9 @@ pub async fn invoke(
 		.ok_or_else(|| Error::NotFound("skill file unavailable".into()))?;
 	let bytes = scope.read_skill_file(file).await?;
 	let Ok(text) = std::str::from_utf8(&bytes) else {
-		return Ok(
+		return Ok(without_digests(
 			json!({"skill":skill.metadata,"metadata":file,"encoding":"binary","truncated":false}),
-		);
+		));
 	};
 	let maximum = if name == "skill_load" {
 		65536
@@ -282,7 +282,29 @@ pub async fn invoke(
 		record.data = json!(pinned);
 		scope.update_skills(&mut record).await?;
 	}
-	Ok(result)
+	Ok(without_digests(result))
+}
+
+/// A Skill tool result without the Skill and file digests. The model selects
+/// a pinned Skill by `skill_id`, and a digest it sees it can only copy wrong (#1844).
+pub fn without_digests(mut result: Value) -> Value {
+	let strip = |value: &mut Value| {
+		if let Some(object) = value.as_object_mut() {
+			object.remove("digest");
+		}
+	};
+	strip(&mut result);
+	for key in ["skill", "metadata"] {
+		if let Some(value) = result.get_mut(key) {
+			strip(value);
+		}
+	}
+	for key in ["skills", "files"] {
+		if let Some(items) = result.get_mut(key).and_then(Value::as_array_mut) {
+			items.iter_mut().for_each(strip);
+		}
+	}
+	result
 }
 /// Scalar-value cursors are independent of the encoded-byte resource cap.
 pub fn text_chunk(
@@ -418,10 +440,11 @@ pub async fn context_items(
 ) -> Result<Vec<ContextItem>> {
 	let sources = context_sources(scope)?;
 	scope.context_authority(run).await?;
-	let support = if deferred(scope)? {
-		SKILL_ASSET_READ
+	// Deferred Skill selection still takes a digest (#1856).
+	let (support, digests) = if deferred(scope)? {
+		(SKILL_ASSET_READ, true)
 	} else {
-		"skill_list"
+		("skill_list", false)
 	};
 	let resource = scope.resource(
 		"tool",
@@ -440,7 +463,11 @@ pub async fn context_items(
 		if !automatic_skill(&sources, &skill.metadata) {
 			continue;
 		}
-		let mut text = serde_json::to_string(&skill.metadata)?;
+		let mut text = if digests {
+			serde_json::to_string(&skill.metadata)?
+		} else {
+			serde_json::to_string(&without_digests(json!(skill.metadata)))?
+		};
 		text.push('\n');
 		if skill.loaded {
 			let file = skill

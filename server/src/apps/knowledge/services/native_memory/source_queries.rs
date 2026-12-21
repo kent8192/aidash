@@ -1,5 +1,8 @@
 //! Explicit Built-in Memory queries use the same Node and source gates.
-use super::{Lease, Outcome, bank_provider, policy, repository, request_id, retry_cycle, scope};
+use super::{
+	Lease, MEMORY_READ_ATTEMPTS, Outcome, Rejoin, bank_provider, policy, repository, request_id,
+	retry_cycle, scope,
+};
 use crate::{Error, Result, database::native, store::Store};
 use aidash_application::memory::{Engine, SourceQueryMode};
 use aidash_domain::{
@@ -15,12 +18,38 @@ use reinhardt::query::{
 };
 use uuid::Uuid;
 
-use crate::apps::knowledge::repositories::{bindings, memory_reads, memory_scope::Scope};
+use crate::apps::knowledge::repositories::{
+	bindings, memory_reads,
+	memory_scope::{Phases, Scope},
+};
 use crate::apps::knowledge::services::memory_models::Models;
 
 const MAX_NODE_BANKS: usize = 256;
 
+/// A Run's source query leaves the database for its query embeddings and
+/// delivers each bank against the snapshot it read (ADR 0224). A Unit that
+/// changed in between makes delivery or the recorded reads conflict; the
+/// query then runs again from new snapshots.
 pub(crate) async fn run_source_query(
+	store: &Store,
+	lease: &mut Lease<'_>,
+	run: &Run,
+	key: &str,
+	query: SourceQuery,
+	mode: SourceQueryMode,
+) -> Result<serde_json::Value> {
+	let mut attempt = 1;
+	loop {
+		match run_source_query_once(store, lease, run, key, query.clone(), mode).await {
+			Err(Error::Conflict(_)) if !lease.is_away() && attempt < MEMORY_READ_ATTEMPTS => {
+				attempt += 1
+			}
+			result => return result,
+		}
+	}
+}
+
+async fn run_source_query_once(
 	store: &Store,
 	lease: &mut Lease<'_>,
 	run: &Run,
@@ -103,6 +132,14 @@ pub(crate) async fn run_source_query(
 					policy: &policy,
 					models: &models,
 				};
+				let rejoin = Rejoin {
+					store,
+					bank,
+					provider: &binding.provider,
+					permission: "memory.read",
+					writes: false,
+					policy: &policy,
+				};
 				let candidates = engine
 					.source_query_candidates(
 						&mut Scope {
@@ -111,6 +148,7 @@ pub(crate) async fn run_source_query(
 							models: &models,
 							delivered: &mut Vec::new(),
 							start_keyword_scores: None,
+							phases: Some(Phases::reading(&rejoin)),
 						},
 						bank,
 						&query,
@@ -144,6 +182,14 @@ pub(crate) async fn run_source_query(
 				policy: &policy,
 				models: &models,
 			};
+			let rejoin = Rejoin {
+				store,
+				bank,
+				provider: &binding.provider,
+				permission: "memory.read",
+				writes: false,
+				policy: &policy,
+			};
 			let selected = engine
 				.query_sources(
 					&mut Scope {
@@ -152,6 +198,7 @@ pub(crate) async fn run_source_query(
 						models: &models,
 						delivered: &mut Vec::new(),
 						start_keyword_scores: None,
+						phases: Some(Phases::reading(&rejoin)),
 					},
 					bank,
 					candidates,

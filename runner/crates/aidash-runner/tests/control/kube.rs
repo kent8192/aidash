@@ -30,6 +30,7 @@ pub struct Cluster {
 	pub fail_stop_for: Arc<Mutex<Option<String>>>,
 	pub fail_isolated_retire: Arc<AtomicBool>,
 	pub block_doc_exec: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
+	pub block_journal_exec: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
 	pub interactive_permission: Arc<AtomicBool>,
 	pub received_permission_answers: Arc<Mutex<Vec<String>>>,
 	pub incompatible_peer: Option<&'static str>,
@@ -362,6 +363,10 @@ impl KubeTransport for Cluster {
 				json!({"status":"running"})
 			}
 		} else if cmd.contains("lines=[json.loads") {
+			let gate = self.block_journal_exec.lock().unwrap().clone();
+			if let Some(notify) = gate {
+				notify.notified().await;
+			}
 			return output(b"1\n".to_vec());
 		} else {
 			json!({})

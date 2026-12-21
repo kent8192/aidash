@@ -36,3 +36,27 @@ def prepare_helper_exec(arguments):
         f"exec(compile(p.read_bytes() if p.is_file() else {fallback!r}, str(p), 'exec'))"
     )
     return [*prefix, '--', *command[:5], '-c', launcher, *command[6:]], bundle_frame()
+
+
+def dispatch(arguments, read_pod):
+    """Resolve execution ABI from the target, including after a Runner restart."""
+    from execution_pod import helper_command, base_command
+    from helper_protocol import BINARY, rust_pod
+
+    if arguments[:1] != ['exec'] or '--' not in arguments:
+        return arguments, b''
+    split = arguments.index('--') + 1
+    prefix, command = arguments[:split], arguments[split:]
+    if prefix[-3:] != ['-c', 'execution', '--']:
+        return arguments, b''
+    for launcher in (helper_command(), base_command()):
+        if command[:len(launcher)] != launcher:
+            continue
+        operation, *args = command[len(launcher):]
+        if operation == 'fenced-exec':
+            break
+        if rust_pod(read_pod(['get', 'pod', prefix[-4], '-o', 'json'])):
+            entry = {'chroot': 'guest-exec', 'checkpoint-layer': 'checkpoint'}.get(operation, operation)
+            return [*prefix, BINARY, entry, *args], b''
+        break
+    return prepare_helper_exec(arguments)

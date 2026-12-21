@@ -12,12 +12,12 @@ class JournalKernelTest(unittest.TestCase):
         from jupyter_client import BlockingKernelClient
         from jupyter_client.connect import write_connection_file
 
+        Path('/request/request.json').write_text('{"processes":128}')
         journal = Path('/journal/journal.jsonl')
         journal.write_text('{"seq":1}\n')
         write_connection_file('/request/kernel.json', ip='127.0.0.1')
-        process = subprocess.Popen([sys.executable, '-I', '/opt/aidash/kernel.py'],
-                                   env={**os.environ, 'AIDASH_JOURNAL': '1'},
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        process = subprocess.Popen([sys.executable, '-I', '/opt/aidash/isolated_worker.py', 'journal_eval'],
+                                   stdout=subprocess.DEVNULL)
         client = BlockingKernelClient(connection_file='/request/kernel.json')
         try:
             client.load_connection_file()
@@ -50,11 +50,9 @@ class JournalKernelTest(unittest.TestCase):
             client.stop_channels()
             process.terminate()
             process.wait(timeout=10)
-            process.stderr.close()
             journal.write_text('{"seq":3,"result":"revoked"}\n')
-            process = subprocess.Popen([sys.executable, '-I', '/opt/aidash/kernel.py'],
-                                       env={**os.environ, 'AIDASH_JOURNAL': '1'},
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            process = subprocess.Popen([sys.executable, '-I', '/opt/aidash/isolated_worker.py', 'journal_eval'],
+                                       stdout=subprocess.DEVNULL)
             client = BlockingKernelClient(connection_file='/request/kernel.json')
             client.load_connection_file()
             client.start_channels()
@@ -69,8 +67,6 @@ class JournalKernelTest(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=10)
-            if process.stderr:
-                process.stderr.close()
 
 
 if __name__ == '__main__':

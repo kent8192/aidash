@@ -430,6 +430,10 @@ async fn post_message(
 		let message = {
 			let mut scope = crate::bootstrap::channel_scope(&f.store, &mut lease);
 			scope.agent = Some(admission.owner.clone());
+			scope.remote_post = Some(crate::store::RemotePost {
+				task: admission.task_id,
+				attachments: &attachments,
+			});
 			aidash_application::threads::channels::post(
 				&mut scope,
 				thread,

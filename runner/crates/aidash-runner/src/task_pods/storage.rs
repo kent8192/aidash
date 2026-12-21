@@ -455,15 +455,8 @@ impl Controller {
 			.iter()
 			.filter(|i| i["storageClassName"].as_str() == Some(storage_class))
 			.collect();
-		let largest = matching
-			.iter()
-			.filter_map(|i| i["capacity"].as_str().and_then(memory_bytes))
-			.max();
-		if let Some(csi_min) = matching
-			.iter()
-			.filter_map(|i| i["maximumVolumeSize"].as_str().and_then(memory_bytes))
-			.min()
-		{
+		let largest = largest_free_bytes(&matching);
+		if let Some(csi_min) = minimum_storage_bytes(&matching) {
 			min_bytes = min_bytes.max(csi_min);
 		}
 		let csi_trustworthy = !matching.is_empty()
@@ -827,5 +820,53 @@ impl Controller {
 				Err(unavailable())
 			}
 		}
+	}
+}
+
+fn largest_free_bytes(matching: &[&V]) -> Option<u64> {
+	matching
+		.iter()
+		.filter_map(|item| {
+			let cap = item["capacity"].as_str().and_then(memory_bytes);
+			let max_vol = item["maximumVolumeSize"].as_str().and_then(memory_bytes);
+			match (cap, max_vol) {
+				(Some(a), Some(b)) => Some(a.min(b)),
+				(Some(a), None) | (None, Some(a)) => Some(a),
+				(None, None) => None,
+			}
+		})
+		.max()
+}
+
+fn minimum_storage_bytes(matching: &[&V]) -> Option<u64> {
+	matching
+		.iter()
+		.filter_map(|item| item["minimumVolumeSize"].as_str().and_then(memory_bytes))
+		.filter(|&bytes| bytes > 0)
+		.max()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn largest_free_bytes_bounds_capacity_by_maximum_volume_size() {
+		let a = json!({"capacity": "100Gi", "maximumVolumeSize": "20Gi"});
+		let b = json!({"capacity": "15Gi", "maximumVolumeSize": "50Gi"});
+		let c = json!({"capacity": "12Gi"});
+		let items = vec![&a, &b, &c];
+		assert_eq!(largest_free_bytes(&items), Some(20_u64 << 30));
+	}
+
+	#[test]
+	fn minimum_storage_bytes_uses_minimum_volume_size_not_maximum() {
+		let a = json!({"capacity": "100Gi", "maximumVolumeSize": "500Gi"});
+		let b =
+			json!({"capacity": "100Gi", "minimumVolumeSize": "2Gi", "maximumVolumeSize": "500Gi"});
+		let c =
+			json!({"capacity": "100Gi", "minimumVolumeSize": "4Gi", "maximumVolumeSize": "500Gi"});
+		assert_eq!(minimum_storage_bytes(&[&a]), None);
+		assert_eq!(minimum_storage_bytes(&[&a, &b, &c]), Some(4_u64 << 30));
 	}
 }

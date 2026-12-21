@@ -771,7 +771,7 @@ def handle(request):
                 raise ValueError('observed cgroup/filesystem limits differ from execution profile: ' + str(result))
             save(path, binding(request, state, frozen=False, deadline=None))
             result['swap_bytes'] = 0
-            # The guest ceiling is enforced by sandbox.py's RLIMIT_NPROC,
+            # The guest ceiling is enforced by the guest entry point's RLIMIT_NPROC,
             # independently checked by the immutable admission probe.
             result['processes'] = request['processes']
             return result

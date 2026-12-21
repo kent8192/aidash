@@ -194,6 +194,52 @@ impl Controller {
 		let _guard = self.execution_lock.lock().await;
 		self.stop_internal(op, kind).await
 	}
+	async fn stop_preview(&self, op: &str, expected_space: Option<&str>) -> Reply<V> {
+		let _guard = self.execution_lock.lock().await;
+		let path = self.root.join("execution-v2").join(format!("{op}.json"));
+		let record = match read(&path) {
+			Ok(r) => r,
+			Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+				let now = std::time::SystemTime::now()
+					.duration_since(std::time::UNIX_EPOCH)
+					.map_err(|_| unavailable())?
+					.as_secs_f64();
+				let mut refused = json!({
+					"operation_id": op,
+					"kind": "preview",
+					"status": "refused",
+					"terminal_at": now,
+				});
+				if let Some(space) = expected_space {
+					refused["scratch_space_id"] = json!(space);
+				}
+				store(&path, &refused)?;
+				return Ok(json!({
+					"operation_id": op,
+					"status": "cancelled",
+					"outcome": "not_started",
+				}));
+			}
+			Err(_) => return Err(unavailable()),
+		};
+		if record["kind"] != "preview" {
+			return Err(failure(Code::CommandConflict));
+		}
+		if let Some(space) = expected_space
+			&& !record["scratch_space_id"].is_null()
+			&& record["scratch_space_id"] != space
+		{
+			return Err(failure(Code::CommandConflict));
+		}
+		if record["status"] == "refused" {
+			return Ok(json!({
+				"operation_id": op,
+				"status": "cancelled",
+				"outcome": "not_started",
+			}));
+		}
+		self.stop_internal(op, "preview").await
+	}
 	fn session_record(&self, op: &str, kind: &str, target: &Target<'_>) -> Reply<V> {
 		let r = read(&self.root.join("execution-v2").join(format!("{op}.json")))
 			.map_err(|_| unavailable())?;
@@ -219,11 +265,25 @@ impl Controller {
 			}
 			if b["scratch_space_id"].is_null() {
 				match route {
-					"mcp/call" | "mcp/stop" | "previews/stop" => {
+					"mcp/call" | "mcp/stop" => {
 						let op = id(&b, "operation_id")?;
 						let r = read(&self.root.join("execution-v2").join(format!("{op}.json")))
 							.map_err(|_| failure(Code::CommandNotFound))?;
 						b["scratch_space_id"] = r["scratch_space_id"].clone();
+					}
+					"previews/stop" => {
+						let op = id(&b, "operation_id")?;
+						let path = self.root.join("execution-v2").join(format!("{op}.json"));
+						match read(&path) {
+							Ok(r) if !r["scratch_space_id"].is_null() => {
+								b["scratch_space_id"] = r["scratch_space_id"].clone();
+							}
+							Ok(_) => return self.stop_preview(&op, None).await,
+							Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+								return self.stop_preview(&op, None).await;
+							}
+							Err(_) => return Err(unavailable()),
+						}
 					}
 					"files/clear-thread" => {
 						b["scratch_space_id"] = b["settings"]["scratch_space_id"].clone()
@@ -250,7 +310,7 @@ impl Controller {
 		let logical = b["placement"]
 			.get("scratch_space_id")
 			.unwrap_or(&b["scratch_space_id"]);
-		if matches!(route, "mcp/stop" | "previews/stop") {
+		if route == "mcp/stop" {
 			let op = id(&b, "operation_id")?;
 			let r = read(&self.root.join("execution-v2").join(format!("{op}.json")))
 				.map_err(|_| failure(Code::CommandNotFound))?;
@@ -300,16 +360,13 @@ impl Controller {
 				)
 				.await?
 			}
-			"mcp/stop" | "previews/stop" => {
-				self.end_session(
-					&id(&b, "operation_id")?,
-					if route == "mcp/stop" {
-						"mcp_session"
-					} else {
-						"preview"
-					},
-				)
-				.await?
+			"mcp/stop" => {
+				self.end_session(&id(&b, "operation_id")?, "mcp_session")
+					.await?
+			}
+			"previews/stop" => {
+				self.stop_preview(&id(&b, "operation_id")?, Some(&space))
+					.await?
 			}
 			"python/start" | "python/cell" => self.python(route, &b, &space).await?,
 			"browser/start" | "browser/call" | "browser/state" | "browser/stop"

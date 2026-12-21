@@ -339,9 +339,11 @@ rules:
   - apiGroups: [""]
     resources: [persistentvolumes]
     verbs: [get]
+  # The Runner watches nodes to report a deleted or rebooted node (#1731);
+  # Task Pods and claims are already watched through the sandbox Role.
   - apiGroups: [""]
     resources: [nodes]
-    verbs: [get, list]
+    verbs: [get, list, watch]
   {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -420,6 +422,7 @@ data:
     {{- toJson (mergeOverwrite (deepCopy $e.limits) $profile) | nindent 4 }}
   {{- if $e.pods.enabled }}
   execution-pods.json: |-
+    {{- if not (has $e.pods.helperBaseAbi (list "" "rust" "python")) }}{{ fail "invalid helperBaseAbi" }}{{ end }}
     {{- $helper := required "execution.pods.helperImage must be digest pinned" $e.pods.helperImage -}}
     {{- if not (regexMatch "@sha256:[0-9a-f]{64}$" $helper) -}}{{ fail "execution.pods.helperImage must be digest pinned" }}{{- end -}}
     {{- $proxy := $e.pods.proxy.endpoint -}}
@@ -447,6 +450,8 @@ data:
           "max_command_slots" (int $e.pods.maxCommandSlots) "max_cpu" (int $e.pods.maxCpu) "max_memory_bytes" (int64 $e.pods.maxMemoryBytes)
           "max_capacity_bytes" (int64 $e.pods.maxCapacityBytes) "proxy_endpoint" $proxy
           "proxy_namespace" $proxyNamespace "proxy_selector" $proxySelector -}}
+    {{- if $e.pods.helperBaseAbi -}}{{- $_ := set $pods "helper_base_abi" $e.pods.helperBaseAbi -}}{{- end -}}
+    {{- if $e.pods.helperManifest -}}{{- $_ := set $pods "helper_manifest" $e.pods.helperManifest -}}{{- end -}}
     {{- if $tenantProxies -}}{{- $_ := set $pods "tenant_proxy_endpoints" $tenantProxies -}}{{- end -}}
     {{- if $e.pods.storageClassName -}}{{- $_ := set $pods "storage_class" $e.pods.storageClassName -}}{{- end -}}
     {{- toJson $pods | nindent 4 }}

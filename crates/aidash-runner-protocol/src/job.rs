@@ -1,4 +1,4 @@
-//! External Agent jobs and job-local ACP transfers (runner/external_agent_files.py).
+//! External Agent jobs and job-local ACP transfers.
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
