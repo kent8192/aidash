@@ -332,10 +332,14 @@ async fn drain_effects(store: &Store, scope: &TenancyScope, card: Uuid, started:
 	let mut backoff = FIRST_BACKOFF;
 	let mut applied = 0;
 	while applied < TURN_REQUESTS && started.elapsed() < TURN_TIME {
+		let mut attempted = None;
 		let result = crate::apps::execution::models::subnode_journal::batch::transaction!(
 			&store.pool,
 			scope,
-			async |tx| effect_step(store, tx, card).await,
+			async |tx| {
+				attempted = None;
+				effect_step(store, tx, card, &mut attempted).await
+			},
 		)
 		.await;
 		match result {
@@ -346,11 +350,14 @@ async fn drain_effects(store: &Store, scope: &TenancyScope, card: Uuid, started:
 			}
 			Err(error) => {
 				let transient = retryable(&error);
-				if let Err(record) = effect_failed(store, scope, card, &error, transient).await {
-					tracing::warn!(%card, error = %record, "recording a stop effect failure failed");
+				if let Some(effect_id) = attempted
+					&& let Err(record) =
+						effect_failed(store, scope, card, effect_id, &error, transient).await
+				{
+					tracing::warn!(%card, %effect_id, error = %record, "recording a stop effect failure failed");
 				}
 				if !transient {
-					tracing::warn!(%card, %error, "a stop effect failed");
+					tracing::warn!(%card, ?attempted, %error, "a stop effect failed");
 				}
 				tokio::time::sleep(jittered(backoff)).await;
 				backoff = (backoff * 2).min(MAX_BACKOFF);
@@ -360,8 +367,15 @@ async fn drain_effects(store: &Store, scope: &TenancyScope, card: Uuid, started:
 }
 
 /// The oldest queued effect of `card`, applied under the Card's head lock.
-/// Returns whether there was one.
-async fn effect_step(store: &Store, tx: &mut native::Transaction, card: Uuid) -> Result<bool> {
+/// Records the attempted effect ID in `attempted` before decoding or applying
+/// so failure accounting after rollback targets that exact row. Returns
+/// whether there was one.
+async fn effect_step(
+	store: &Store,
+	tx: &mut native::Transaction,
+	card: Uuid,
+	attempted: &mut Option<Uuid>,
+) -> Result<bool> {
 	CardHead::lock(&mut **tx, card).await?;
 	let row = native::query(
 		&oldest_effect(card)
@@ -376,6 +390,7 @@ async fn effect_step(store: &Store, tx: &mut native::Transaction, card: Uuid) ->
 		return Ok(false);
 	};
 	let id: Uuid = row.try_get("id")?;
+	*attempted = Some(id);
 	let effect: aidash_domain::topology::journal::Effect =
 		serde_json::from_value(row.try_get("effect")?)?;
 	crate::authorization::execution::conductor::journal::effects::apply_effects(
@@ -416,13 +431,16 @@ pub(crate) async fn forget_effect(
 	Ok(())
 }
 
-/// Counts a failed try of the Card's oldest effect. After [`GIVE_UP_AFTER`]
-/// failures retrying cannot fix, it stops blocking the Card and stays for
-/// diagnosis.
+/// Counts a failed try against the exact queued effect `effect_id` under the
+/// Card Writer fence. If a competing writer already applied and deleted
+/// `effect_id` before accounting ran, this is a no-op and never charges a
+/// later healthy effect. After [`GIVE_UP_AFTER`] failures retrying cannot fix,
+/// the row stops blocking the Card and stays for diagnosis.
 async fn effect_failed(
 	store: &Store,
 	scope: &TenancyScope,
 	card: Uuid,
+	effect_id: Uuid,
 	error: &Error,
 	transient: bool,
 ) -> Result<()> {
@@ -433,9 +451,9 @@ async fn effect_failed(
 		.table(Alias::new("card_effects"))
 		.value_expr(Alias::new(counter), Expr::cust(format!("{counter} + 1")))
 		.value(Alias::new("last_error"), text)
-		.and_where(
-			Expr::col("id").in_subquery(oldest_effect(card).column(Alias::new("id")).to_owned()),
-		);
+		.and_where(Expr::col("id").eq(Expr::value(effect_id)))
+		.and_where(Expr::col("card_id").eq(Expr::value(card)))
+		.and_where(Expr::col("failed_at").is_null());
 	if !transient {
 		update.value_expr(
 			Alias::new("failed_at"),
@@ -445,6 +463,10 @@ async fn effect_failed(
 		);
 	}
 	let mut tx = store.pool.begin(scope).await?;
+	if !CardHead::lock(&mut *tx, card).await? {
+		tx.rollback().await?;
+		return Ok(());
+	}
 	native::query(&update.to_string(PostgresQueryBuilder))
 		.execute(&mut *tx)
 		.await?;
@@ -859,4 +881,35 @@ pub(crate) async fn sweep(
 		}
 		tokio::select! { _ = stopping.changed() => {}, _ = tokio::time::sleep(SWEEP_EVERY) => {} }
 	}
+}
+
+#[cfg(test)]
+pub(crate) async fn effect_step_for_test(
+	store: &Store,
+	scope: &TenancyScope,
+	card: Uuid,
+) -> (Result<bool>, Option<Uuid>) {
+	let mut attempted = None;
+	let result = crate::apps::execution::models::subnode_journal::batch::transaction!(
+		&store.pool,
+		scope,
+		async |tx| {
+			attempted = None;
+			effect_step(store, tx, card, &mut attempted).await
+		},
+	)
+	.await;
+	(result, attempted)
+}
+
+#[cfg(test)]
+pub(crate) async fn effect_failed_for_test(
+	store: &Store,
+	scope: &TenancyScope,
+	card: Uuid,
+	effect_id: Uuid,
+	error: &Error,
+	transient: bool,
+) -> Result<()> {
+	effect_failed(store, scope, card, effect_id, error, transient).await
 }

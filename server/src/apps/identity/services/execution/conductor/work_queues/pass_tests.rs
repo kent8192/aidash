@@ -50,6 +50,7 @@ async fn queue_card(database: &DatabaseFixture, entries: &[&str]) -> (Store, Ten
 		subnode: None,
 		stream: Some(journal::stream(&mut *tx, card.id).await.unwrap()),
 		state: Default::default(),
+		pending_stop_effects: false,
 		runtime: teams::Runtime::default(),
 	};
 	state

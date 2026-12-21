@@ -1084,6 +1084,7 @@ async fn conduct_inner(
 		subnode: subnode.map(|s| s.id),
 		stream: Some(super::journal::stream(&mut **management.access.tx, task.thread_id).await?),
 		state: prior_state,
+		pending_stop_effects: false,
 		runtime,
 	};
 	let departed: Vec<_> = state
@@ -4457,6 +4458,7 @@ mod tests {
 			subnode: None,
 			stream: None,
 			state: topology::journal::State::default(),
+			pending_stop_effects: false,
 			runtime: Runtime::default(),
 		}
 	}

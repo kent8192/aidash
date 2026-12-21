@@ -684,6 +684,7 @@ mod tests {
 			subnode: Some(aidash_domain::subnodes::SubnodeId(card.id)),
 			stream: Some(stream.clone()),
 			state: Default::default(),
+			pending_stop_effects: false,
 			runtime: super::super::teams::Runtime::default(),
 		};
 		let binding = ParticipantBinding {

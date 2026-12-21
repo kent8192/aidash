@@ -59,11 +59,18 @@ pub(crate) struct Saved {
 	stream: Option<crate::apps::execution::models::subnode_journal::Stream>,
 	#[serde(skip)]
 	pub(super) state: topology::journal::State,
+	/// True while `card_effects` still holds deferred stop effects for this Subnode.
+	#[serde(skip)]
+	pub(super) pending_stop_effects: bool,
 	#[serde(default)]
 	pub runtime: teams::Runtime,
 }
 
 impl Saved {
+	pub(crate) fn is_stop_settled(&self) -> bool {
+		self.state.is_stop_settled() && !self.pending_stop_effects
+	}
+
 	pub(crate) fn migration_signature(&self, id: &str) -> Option<&str> {
 		self.state
 			.migrations
@@ -1230,7 +1237,10 @@ pub(super) async fn invoke(
 		return Err(Error::Forbidden);
 	}
 	access.require(&thread, "thread.read").await?;
-	let read_only = matches!(op, "topology_check" | "task_plan_read" | "queue_wave_read");
+	let read_only = matches!(
+		op,
+		"topology_check" | "task_plan_read" | "queue_wave_read" | "judge_dispatch_read"
+	);
 	if !read_only {
 		teams::require_open_root(access, run.thread_id).await?;
 	}
@@ -1462,6 +1472,74 @@ pub(super) async fn invoke(
 	match op {
 		"queue_wave_read" => {
 			return work_queues::deliveries::conductor_wave(access, run, &input).await;
+		}
+		"judge_dispatch_read" => {
+			let mut roots = plan::subnode_threads(&mut **access.tx, run.thread_id).await?;
+			roots.push(run.thread_id);
+			let now = chrono::Utc::now();
+			let mut dispatches = Vec::new();
+			for root in roots {
+				dispatches
+					.extend(work_queues::judge::unknown_judge_dispatches(access, root, now).await?);
+			}
+			return Ok(json!({ "unknown_dispatches": dispatches }));
+		}
+		"judge_dispatch_resolve" => {
+			let queue = input["queue"]
+				.as_str()
+				.filter(|s| !s.is_empty())
+				.ok_or_else(|| Error::Invalid("Work Queue name is required.".into()))?;
+			let item = input["item"]
+				.as_str()
+				.filter(|s| !s.is_empty())
+				.ok_or_else(|| Error::Invalid("Work Queue item ID is required.".into()))?;
+			let generation = input["generation"]
+				.as_u64()
+				.ok_or_else(|| Error::Invalid("Judge generation is required.".into()))?;
+			let resolution = match input["action"].as_str() {
+				Some("reconcile") => {
+					let fingerprint = input["fingerprint"]
+						.as_str()
+						.filter(|s| !s.is_empty())
+						.ok_or_else(|| Error::Invalid("Evidence fingerprint is required.".into()))?
+						.to_owned();
+					let outcome: work_queues::judge::RecordedOutcome =
+						serde_json::from_value(input["outcome"].clone())
+							.map_err(|e| Error::Invalid(format!("Invalid Judge outcome: {e}")))?;
+					work_queues::judge::UnknownJudgeResolution::Reconcile {
+						fingerprint,
+						outcome,
+					}
+				}
+				Some("authorize_fresh_attempt") => {
+					let reason = input["reason"]
+						.as_str()
+						.map(str::trim)
+						.filter(|s| !s.is_empty())
+						.ok_or_else(|| {
+							Error::Invalid(
+								"Explain why a fresh Judge attempt is authorized.".into(),
+							)
+						})?
+						.to_owned();
+					work_queues::judge::UnknownJudgeResolution::AuthorizeFreshAttempt { reason }
+				}
+				_ => {
+					return Err(Error::Invalid(
+						"Choose action 'reconcile' or 'authorize_fresh_attempt'.".into(),
+					));
+				}
+			};
+			work_queues::judge::resolve_unknown_judge_dispatch(
+				access,
+				run.thread_id,
+				queue,
+				item,
+				generation,
+				resolution,
+			)
+			.await?;
+			return Ok(json!({ "resolved": true }));
 		}
 		"task_plan_apply" => return plan::apply(access, f, run, input, key).await,
 		"task_plan_read" => {
