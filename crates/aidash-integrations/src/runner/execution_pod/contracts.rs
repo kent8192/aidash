@@ -262,7 +262,8 @@ async fn server_requests() {
 			code: "journal()",
 			seconds: 10,
 			export: b"a",
-		},
+		}
+		.prepare(),
 	)
 	.await
 	.unwrap();
@@ -286,6 +287,7 @@ async fn server_requests() {
 		seconds: 10.try_into().unwrap(),
 		output_bytes: 1024.try_into().unwrap(),
 		disk_bytes: 4096.try_into().unwrap(),
+		release_on_ack: false,
 	};
 	let reply = client
 		.request("POST", "/v2/document-jobs", Some(&json!(job)))

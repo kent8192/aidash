@@ -19,6 +19,28 @@ pub struct Cell<'a> {
 	pub export: &'a [u8],
 }
 
+impl<'a> Cell<'a> {
+	/// Digest the export once for one invocation. Every chunk and receipt
+	/// poll of that invocation sends this same manifest; none rereads the
+	/// export.
+	pub fn prepare(&'a self) -> Prepared<'a> {
+		Prepared {
+			cell: self,
+			input: IsolatedInput {
+				path: ExportPath::Journal,
+				size: self.export.len() as u64,
+				digest: format!("{:x}", Sha256::digest(self.export)),
+			},
+		}
+	}
+}
+
+/// A [`Cell`] with its immutable input manifest, built by [`Cell::prepare`].
+pub struct Prepared<'a> {
+	cell: &'a Cell<'a>,
+	input: IsolatedInput<ExportPath>,
+}
+
 pub const SESSIONS: &str = "/v2/journal-eval/sessions";
 
 pub async fn create(transport: &dyn RunnerTransport, run_id: Uuid, instance: &str) -> Result<Uuid> {
@@ -49,9 +71,10 @@ pub async fn stop(transport: &dyn RunnerTransport, id: Uuid, data: &Value) -> Re
 
 pub async fn query(
 	transport: &dyn RunnerTransport,
-	cell: &Cell<'_>,
+	prepared: &Prepared<'_>,
 	chunk: Option<InputChunk>,
 ) -> Result<Value> {
+	let cell = prepared.cell;
 	let body = json!(JournalQuery {
 		profile: JournalProfile::JournalEval,
 		run_id: cell.area,
@@ -67,11 +90,7 @@ pub async fn query(
 			.and_then(std::num::NonZeroU32::new)
 			.ok_or(Error::Forbidden)?,
 		code: cell.code.into(),
-		input: IsolatedInput {
-			path: ExportPath::Journal,
-			size: cell.export.len() as u64,
-			digest: format!("{:x}", Sha256::digest(cell.export))
-		},
+		input: prepared.input.clone(),
 		chunk
 	});
 	let reply = transport
@@ -92,13 +111,14 @@ pub async fn query(
 	Ok(reply)
 }
 
-pub async fn submit(transport: &dyn RunnerTransport, cell: &Cell<'_>) -> Result<Value> {
+pub async fn submit(transport: &dyn RunnerTransport, prepared: &Prepared<'_>) -> Result<Value> {
+	let cell = prepared.cell;
 	let mut offset = 0;
 	loop {
 		let end = (offset + 4194304).min(cell.export.len());
 		let reply = query(
 			transport,
-			cell,
+			prepared,
 			Some(InputChunk {
 				offset: offset as u64,
 				data: STANDARD.encode(&cell.export[offset..end]),

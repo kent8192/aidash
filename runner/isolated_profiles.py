@@ -8,6 +8,7 @@ import base64
 import hashlib
 import json
 import re
+import time
 import uuid
 from urllib.parse import parse_qs, urlsplit
 
@@ -194,14 +195,19 @@ def submit(runner, body, sid=None):
         request.update(area_id=body['run_id'], epoch=body['epoch'], kind='journal',
                        runner_instance=body['instance'], session_id=sid, code=body['code'])
     else:
-        fields(body, *common, 'operation', 'output_bytes', 'disk_bytes')
-        require(body['profile'] == DOCUMENT and source['path'] == 'original')
+        once = ('release_on_ack',) if 'release_on_ack' in body else ()
+        fields(body, *common, 'operation', 'output_bytes', 'disk_bytes', *once)
+        require(body['profile'] == DOCUMENT and source['path'] == 'original'
+                and body.get('release_on_ack', True) is True)
         output, disk = body['output_bytes'], body['disk_bytes']
         require(positive(output) and positive(disk) and output <= runner.config['output_bytes']
                 and disk <= runner.config['working_bytes'] and source['size'] <= disk)
         _, outputs = document_command(body['operation'])
         metadata.update(document=body['operation'], output_bytes=output, disk_bytes=disk)
         request.update(area_id=op, epoch=1, kind=DOCUMENT, code='', outputs=outputs)
+        if once:
+            # A one-shot job's record and files go once its result is acknowledged.
+            request['release_on_ack'] = True
     request['files'] = [dict(source, file_id=op, scope='journal' if sid else 'references')]
     if chunk is not None:
         fields(chunk, 'data', 'offset')
@@ -211,6 +217,11 @@ def submit(runner, body, sid=None):
                 and offset + len(data) <= source['size'])
     if runner.path(op).exists():
         record = runner.get(op)
+        if record.get('refused_intent') is not None:
+            # Cancelled before it arrived: answer the refusal, never start.
+            if sid or record['refused_intent'] != intent_digest(body):
+                raise Rejected(409, 'isolated operation conflict')
+            return receipt(record)
         if (record.get('profile') != body['profile'] or record.get('session_id') != sid
                 or record['digest'] != request['digest']):
             raise Rejected(409, 'isolated operation conflict')
@@ -235,6 +246,37 @@ def submit(runner, body, sid=None):
                     runner.drop_inputs(op)
                 raise
             record = runner.get(op)
+    return receipt(record)
+
+
+def intent_digest(job):
+    """The immutable document intent. The chunk is transport framing and the
+    transport supplies the billing tenant on each send."""
+    return digest({key: value for key, value in job.items() if key not in ('chunk', 'usage_tenant')})
+
+
+def refuse_document(runner, op, body):
+    """Settle the cancellation of a document job the Runner never received.
+
+    The server commits the intent before sending it, so a lost or delayed
+    submission may still arrive. Under the Runner lock, record a cancelled
+    outcome bound to the exact intent, so that submission is answered with
+    this outcome and never starts. Another Runner instance has another
+    journal, whose silence proves nothing, so its cancellation stays absent.
+    Called with the Runner lock held and the operation absent."""
+    fields(body, 'instance', 'job')
+    job = body['job']
+    require(isinstance(job, dict) and job.get('profile') == DOCUMENT and job.get('operation_id') == op)
+    if body['instance'] != runner.instance:
+        raise Rejected(404, 'operation unavailable')
+    refused = intent_digest(job)
+    record = dict(operation_id=op, profile=DOCUMENT, digest=refused, refused_intent=refused,
+                  wire_digest=None, status='cancelled', request={}, created_at=time.time(),
+                  cancel_requested=True, termination_confirmed=True, writer_frozen=False,
+                  stdout='', truncated=False, files=[], error=None, executed=False)
+    record['result_digest'] = result_digest(record)
+    save(runner.path(op), record)
+    runner.aggregate.track(op, record)
     return receipt(record)
 
 
@@ -290,11 +332,15 @@ def dispatch(handler, path):
     if match:
         op = identity(match[1])
         with runner.lock:
+            if post and match[2] == '/cancel' and body and not runner.path(op).exists():
+                return refuse_document(runner, op, body)
             record = runner.get(op)
             if record.get('profile') != DOCUMENT:
                 raise Rejected(404, 'unknown document job')
             if post and match[2] == '/cancel':
-                fields(body)
+                # A received job follows its own record; the intent body only
+                # matters when the operation is absent.
+                fields(body, *(('instance', 'job') if body else ()))
                 runner.cancel(op)
                 return receipt(runner.get(op))
             result = receipt(record)

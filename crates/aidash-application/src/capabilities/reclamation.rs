@@ -79,12 +79,13 @@ pub async fn reclaim(repository: &dyn ReclamationRepository, id: Uuid) -> Result
 						serde_json::from_value(record.data["operation_id"].clone())?;
 					let isolated = record.data["document_job"].is_object();
 					let path = super::extraction::path(operation, isolated);
+					let body = if isolated {
+						Some(super::extraction::cancel_body(&record.data)?)
+					} else {
+						None
+					};
 					let observed = scope
-						.request(
-							"POST",
-							&format!("{path}/cancel"),
-							isolated.then(|| json!({})),
-						)
+						.request("POST", &format!("{path}/cancel"), body)
 						.await?;
 					let undispatched_absent =
 						observed["status"] == "absent" && record.data["dispatch_pending"] == true;

@@ -479,12 +479,13 @@ async fn advance(
 	let isolated = record.data["document_job"].is_object();
 	let path = extraction::path(operation, isolated);
 	let observed = if !limits.admission || (!isolated && record.data["dispatch_pending"] == true) {
+		let body = if isolated {
+			Some(extraction::cancel_body(&record.data)?)
+		} else {
+			None
+		};
 		scope
-			.request(
-				"POST",
-				&format!("{path}/cancel"),
-				isolated.then(|| json!({})),
-			)
+			.request("POST", &format!("{path}/cancel"), body)
 			.await?
 	} else if record.data["dispatch_pending"] == true {
 		let mut target = ExtractionTarget {
