@@ -57,6 +57,8 @@ def main():
     parser.add_argument('--prepare-execution-pod-cache', action='store_true',
                         help='Install and describe the node cache before the CI Pod dependencies exist')
     parser.add_argument('--helper-image', help='Digest-pinned Execution Pod base image built with --target pod-base')
+    parser.add_argument('--helper-base-abi', choices=('rust', 'python'), default='rust',
+                        help='Execution Pod base helper ABI paired with --helper-image (default: rust)')
     parser.add_argument('--base-apply-immediately', action='store_true',
                         help='Apply Execution Pod base changes immediately')
     parser.add_argument('--storage-class', help='Quota-enforcing CSI storage class with Delete reclaim policy')
@@ -247,7 +249,8 @@ Path('/opt/aidash').mkdir(exist_ok=True)
         write_private(directory / 'execution-pod-cache.json', json.dumps(cache, indent=2) + '\n')
     if args.execution_pods:
         execution_pods = {'enabled': True, **cache,
-                          'helper_image': args.helper_image, 'storage_class': args.storage_class,
+                          'helper_image': args.helper_image, 'helper_base_abi': args.helper_base_abi,
+                          'storage_class': args.storage_class,
                           'base_apply_immediately': args.base_apply_immediately,
                           'proxy_endpoint': args.proxy_endpoint, 'proxy_namespace': args.proxy_namespace,
                           'proxy_selector': selector, 'docker_runtime_class': 'aidash-gvisor-docker',

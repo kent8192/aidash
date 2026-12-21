@@ -1,18 +1,35 @@
+FROM rust:1.96-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663 AS helper-builder
+ARG TARGETARCH
+ARG CARGO_BUILD_JOBS=2
+WORKDIR /build
+RUN apt-get update && apt-get install -y --no-install-recommends musl-tools \
+    && case "$TARGETARCH" in amd64) arch=x86_64 ;; arm64) arch=aarch64 ;; *) exit 1 ;; esac \
+    && echo "$arch-unknown-linux-musl" > /target-triple \
+    && rustup target add "$(cat /target-triple)"
+COPY Cargo.toml ./
+COPY crates/aidash-runner-protocol/ crates/aidash-runner-protocol/
+COPY runner/Cargo.toml runner/Cargo.lock runner/cli.rs runner/
+COPY runner/crates/ runner/crates/
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    target="$(cat /target-triple)" && cargo build --manifest-path runner/Cargo.toml \
+    --locked --release --target "$target" -p aidash-pod-helper --bin aidash-pod-helper \
+    && install -s runner/target/"$target"/release/aidash-pod-helper /aidash-pod-helper
+
+FROM scratch AS pod-base
+COPY --from=helper-builder /aidash-pod-helper /opt/aidash/aidash-pod-helper
+ENTRYPOINT ["/opt/aidash/aidash-pod-helper"]
+
 # Shared trusted image for the Runner, node guard and upstream installer.
 # It runs privileged with host PID, containerd and host-root access, so a
 # rebuild must not pick up different binaries: the base is pinned by digest and
 # packages (curl, util-linux's nsenter) come from one immutable, signed Debian
 # archive snapshot at exact versions. Update them together in a reviewed change.
-FROM python:3.13-slim-bookworm@sha256:2325bb286ec344af3e5898cc224b5844e2707ac6e26b1632516fd3edc84a5e26 AS pod-base
-RUN python3 -c "import ctypes; ctypes.CDLL('libseccomp.so.2')"
-COPY runner/prepare_helpers.py runner/pod_base.py runner/task_layer.py runner/layer_checkpoint.py runner/system_changes.py runner/helper_launcher.py /opt/aidash/
-
 FROM rust:1.96-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663 AS control-build
 WORKDIR /build
 COPY Cargo.toml ./
-COPY crates/aidash-runner-protocol crates/aidash-runner-protocol
+COPY crates/aidash-runner-protocol/ crates/aidash-runner-protocol/
 COPY runner/Cargo.toml runner/Cargo.lock runner/python_session.py runner/cli.rs runner/gvisor.json runner/
-COPY runner/crates runner/crates
+COPY runner/crates/ runner/crates/
 RUN cargo build --locked --release --manifest-path runner/Cargo.toml -p aidash-node-guard -p aidash-runner
 
 FROM python:3.13-slim-bookworm@sha256:2325bb286ec344af3e5898cc224b5844e2707ac6e26b1632516fd3edc84a5e26 AS control

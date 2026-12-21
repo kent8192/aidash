@@ -290,7 +290,9 @@ impl Cells {
 		let (url, pools) = self.groups.get(cell).ok_or_else(|| {
 			Error::Unavailable("Cell has no configured PostgreSQL endpoint".into())
 		})?;
-		pools.get_or_try_init(|| ProcessPools::connect(url)).await
+		pools
+			.get_or_try_init(|| super::native::in_other_cell(ProcessPools::connect(url)))
+			.await
 	}
 }
 

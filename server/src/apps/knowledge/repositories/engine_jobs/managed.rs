@@ -574,29 +574,60 @@ async fn enqueue_source(
 	candidate: Candidate,
 ) -> Result<()> {
 	use aidash_domain::registry::bindings::memory_defaults;
-	let mut access = Access::begin(store, identity).await?;
-	access.use_node(node.clone()).await?;
-	access.require_thread(thread, "thread.read").await?;
-	access.worker();
-	let enrollment = super::super::memory_enrollment::read_for_dispatch(&mut access, node).await?;
-	if enrollment.revision != duty.revision
-		|| enrollment.duty != Some(duty.duty)
-		|| enrollment.payer.is_none()
-	{
-		return Err(Error::Forbidden);
+	let bank = Bank {
+		home: store.deployment.node(node.clone()).to_string(),
+		tenant: identity.tenant.clone(),
+		thread,
+		participant: None,
+	};
+	let provider = EntityRef {
+		id: memory_defaults::MEMORY_ID.into(),
+		version: memory_defaults::VERSION.into(),
+	};
+	let authorize = async || {
+		let mut access = Access::begin(store, identity).await?;
+		access.use_node(node.clone()).await?;
+		access.require_thread(thread, "thread.read").await?;
+		access.worker();
+		let enrollment =
+			super::super::memory_enrollment::read_for_dispatch(&mut access, node).await?;
+		if enrollment.revision != duty.revision
+			|| enrollment.duty != Some(duty.duty)
+			|| enrollment.payer.is_none()
+		{
+			return Err(Error::Forbidden);
+		}
+		Ok::<_, Error>((access, enrollment))
+	};
+	let (mut access, mut enrollment) = authorize().await?;
+	let mut prepared = None;
+	if let Candidate::File(proof) = &candidate {
+		let mut lease = Lease::Scoped(Box::new(access));
+		repository::lock_thread(&mut lease, thread, true).await?;
+		super::super::bank_settings::ensure(&mut lease, &bank, &provider).await?;
+		crate::semantic::native_memory::scope(store, &mut lease, &bank, "memory.write").await?;
+		let source = Evidence::DriveFile {
+			file: proof.clone(),
+		};
+		let key =
+			aidash_domain::semantic::indexing::content_digest(&serde_json::to_string(&source)?);
+		if already_queued(&mut lease, &bank, &key).await? {
+			return lease.finish(Ok(())).await;
+		}
+		prepared = Some(
+			super::super::learning::drive_text(
+				store,
+				lease,
+				thread,
+				proof,
+				MAX_VERSIONED_SOURCE_BYTES,
+			)
+			.await?,
+		);
+		(access, enrollment) = authorize().await?;
 	}
 	let mut lease = Lease::Scoped(Box::new(access));
 	let result = async {
-		let bank = Bank {
-			home: store.deployment.node(node.clone()).to_string(),
-			tenant: identity.tenant.clone(),
-			thread,
-			participant: None,
-		};
-		let provider = EntityRef {
-			id: memory_defaults::MEMORY_ID.into(),
-			version: memory_defaults::VERSION.into(),
-		};
 		let (source, priority) = match candidate {
 			Candidate::ExternalSource(key) => {
 				let (source, _) = super::super::external_memory::source(
@@ -686,7 +717,7 @@ async fn enqueue_source(
 			return Ok(());
 		}
 		let text = super::super::learning::versioned_text(
-			store,
+			prepared,
 			&mut lease,
 			&bank,
 			&source,
@@ -779,4 +810,86 @@ async fn already_queued(lease: &mut Lease<'_>, bank: &Bank, key: &str) -> Result
 	Ok(batches.values().any(|(partition, parts)| {
 		parts.len() == partition.as_ref().map_or(1, OffloadVersion::part_count)
 	}))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::apps::execution::test_database::{DatabaseFixture, database};
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn publication_incremental_learning_resumes_after_a_late_message_commit(
+		#[future] database: DatabaseFixture,
+	) {
+		let db = database.await;
+		db.tenant("acme").await;
+		let store = Store::from_pool(
+			db.connection.clone().into_postgres().unwrap(),
+			aidash_domain::nodes::DeploymentId::parse("aidash://learning-cursor").unwrap(),
+		)
+		.await
+		.unwrap();
+		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+		let first = store.create_thread(&scope, "alice", "First").await.unwrap();
+		let second = store
+			.create_thread(&scope, "alice", "Second")
+			.await
+			.unwrap();
+		assert_eq!(first.node, second.node);
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		let early = store
+			.message_in(&mut tx, first.id, "alice", "Remember A", Some("key-a"))
+			.await
+			.unwrap();
+		let fast = tokio::time::timeout(
+			std::time::Duration::from_secs(3),
+			store.message_record(&scope, second.id, "alice", "Remember B", Some("key-b")),
+		)
+		.await
+		.expect("uncommitted message held the sequence")
+		.unwrap();
+
+		let read = async |cursor: Option<i64>, thread: Uuid, message: Uuid| {
+			let mut access = Access::begin_subject(&store, "acme", "alice", false)
+				.await
+				.unwrap();
+			let mut sources = Vec::new();
+			let next = changes(&mut access, &first.node, cursor, &mut sources)
+				.await
+				.unwrap();
+			access.finish(Ok(())).await.unwrap();
+			assert!(
+				matches!(sources.as_slice(), [(id, Candidate::Message(m))] if *id == thread && *m == message)
+			);
+			let rows = store
+				.events(&scope, cursor.unwrap(), Some(thread), 100)
+				.await
+				.unwrap();
+			let published = rows
+				.iter()
+				.find(|event| {
+					event.kind == "message.created" && event.data["id"] == message.to_string()
+				})
+				.unwrap();
+			assert_eq!(next, Some(published.sequence));
+			assert!(next > cursor);
+			next
+		};
+		let cursor = read(Some(0), second.id, fast.id).await;
+		tx.commit().await.unwrap();
+		let cursor = read(cursor, first.id, early.id).await;
+		let mut access = Access::begin_subject(&store, "acme", "alice", false)
+			.await
+			.unwrap();
+		let mut sources = Vec::new();
+		assert_eq!(
+			changes(&mut access, &first.node, cursor, &mut sources)
+				.await
+				.unwrap(),
+			cursor
+		);
+		assert!(sources.is_empty());
+		access.finish(Ok(())).await.unwrap();
+	}
 }

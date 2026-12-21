@@ -21,6 +21,7 @@ pub struct Controller {
 	pub(crate) isolated_lock: Lock,
 	pub(crate) resolved_image_source: Arc<OnceLock<String>>,
 	pub(crate) storage_samples: Arc<std::sync::Mutex<HashMap<(String, u64), Value>>>,
+	pub(crate) observations: Arc<std::sync::Mutex<task_pods::ObservationState>>,
 	sessions: Arc<std::sync::Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
 	verified: Arc<tokio::sync::OnceCell<bool>>,
 }
@@ -49,6 +50,7 @@ impl Controller {
 			isolated_lock: Default::default(),
 			resolved_image_source,
 			storage_samples: Default::default(),
+			observations: Arc::new(std::sync::Mutex::new(task_pods::ObservationState::new())),
 			sessions: Default::default(),
 			verified: Default::default(),
 		}

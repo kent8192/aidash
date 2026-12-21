@@ -1,4 +1,5 @@
 //! Runner control HTTP boundary. Controllers own admission, journals and operation lifetimes.
+pub mod canonical;
 pub mod kube_transport;
 mod listener;
 pub mod telemetry;

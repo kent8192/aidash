@@ -22,6 +22,7 @@ pub(crate) enum Profile {
 	},
 	Document {
 		input_path: std::path::PathBuf,
+		input_size: u64,
 		args: Vec<String>,
 		outputs: Vec<String>,
 		output_bytes: u64,
@@ -80,8 +81,13 @@ fn manifest(config: &V, id: Uuid, profile: &Profile) -> Result<Pod> {
 		mounts.push(json!({"name":name,"mountPath":path,"readOnly":journal}));
 	}
 	let mut containers = vec![];
-	if let Profile::Document { disk_bytes, .. } = profile {
-		volumes.push(json!({"name":"references","emptyDir":{"sizeLimit":disk_bytes.to_string()}}));
+	if let Profile::Document { input_size, .. } = profile {
+		let references_limit = input_size
+			.saturating_add(*input_size / 64)
+			.saturating_add(1 << 20);
+		volumes.push(
+			json!({"name":"references","emptyDir":{"sizeLimit":references_limit.to_string()}}),
+		);
 		mounts.push(json!({"name":"references","mountPath":"/references","readOnly":true}));
 		containers.push(json!({"name":"stage","image":config["image"],"command":["sleep","720"],
             "securityContext":security,"volumeMounts":[{"name":"references","mountPath":"/references"}],

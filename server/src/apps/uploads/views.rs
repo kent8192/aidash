@@ -254,18 +254,42 @@ pub async fn append(
 	};
 	let expiry = f.config.upload_expiry_seconds;
 	answer(
-		with_upload(&f, &actor, async |access| {
-			let mut upload =
-				service::append(&f.store, access, id, offset, request.body(), expiry).await?;
-			// The last byte (or an empty PATCH at the end, which a client
-			// sends to wait for assembly) assembles the upload. 204 means
-			// it is assembled; `UPLOAD_ASSEMBLING` (409) asks the client to
-			// send it again shortly.
+		async {
+			let body = request.body().clone();
+			let (mut upload, plan) = with_upload(&f, &actor, async |mut access| {
+				let result = service::begin_append(&f.store, &mut access, id, offset, body).await;
+				access.finish(result).await
+			})
+			.await?;
+			if let Some(plan) = plan {
+				// Sending user data requires a live issuer lease. Reopen the
+				// normal route for adoption, including when the issuer moved.
+				let started = std::time::Instant::now();
+				let (stored, transport) = with_upload(&f, &actor, async |mut access| {
+					let result = plan.transfer(&f.store, &mut access).await;
+					access.finish(result).await
+				})
+				.await?;
+				let authorized_transfer = started.elapsed();
+				let publication = std::time::Instant::now();
+				let (committed, locked) = with_upload(&f, &actor, async |mut access| {
+					let result = plan.publish(&mut access, stored, expiry).await;
+					access.finish(result).await
+				})
+				.await?;
+				upload = committed;
+				plan.committed();
+				tracing::debug!(
+					%id, ?transport, ?authorized_transfer, publication = ?publication.elapsed(),
+					row_held = ?locked.elapsed(), "upload part committed"
+				);
+			}
+			// The final PATCH waits for assembly with no request transaction.
 			if upload.received == upload.length && !upload.assembled {
 				upload = assemble(&f, &actor, id).await?;
 			}
 			Ok(progress(&upload, StatusCode::NO_CONTENT))
-		})
+		}
 		.await,
 	)
 }

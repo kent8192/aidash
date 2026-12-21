@@ -2,7 +2,9 @@
 # Unprivileged External Agent job image. The supervisor mounts a person's
 # account profile and a separate workspace containing the selected materials.
 FROM rust:1.96-bookworm AS acp
-WORKDIR /build
+COPY Cargo.toml /build/Cargo.toml
+COPY crates/aidash-runner-protocol/ /build/crates/aidash-runner-protocol/
+WORKDIR /build/crates/aidash-integrations/acp
 COPY crates/aidash-integrations/acp/ ./
 ARG CARGO_BUILD_JOBS=4
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
@@ -36,13 +38,12 @@ RUN set -eux; \
 FROM adapters AS job
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-        ca-certificates git python3 && \
+        ca-certificates git && \
     rm -rf /var/lib/apt/lists/* && \
     install -d -o 10000 -g 10000 -m 0700 /profile /work
-COPY --from=acp /build/target/release/aidash-acp /usr/local/bin/aidash-acp
+COPY --from=acp /build/crates/aidash-integrations/acp/target/release/aidash-acp /usr/local/bin/aidash-acp
 COPY --from=antigravity /out/agy /opt/aidash/adapters/node_modules/.bin/agy
 COPY --chmod=0755 runner/acp/open-login-browser.cjs /opt/aidash/adapters/node_modules/.bin/login/xdg-open
-COPY runner/acp/account_sign_in.py runner/external_agent_files.py /opt/aidash/
 USER 10000:10000
 WORKDIR /work
 ENTRYPOINT ["/usr/local/bin/aidash-acp"]

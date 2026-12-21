@@ -1,15 +1,12 @@
 //! UID-fenced execution and durable command receipts.
 use crate::{
 	Controller, Failure, Reply, bad,
+	canonical::{request_identity, verify_receipt},
 	journal::{read, save},
 	kube_transport::{Exec, Outcome},
 	unavailable,
 };
-use aidash_runner_protocol::{
-	CommandRequest,
-	canonical::{request_identity, verify_receipt},
-	version::HelperManifest,
-};
+use aidash_runner_protocol::{CommandRequest, version::HelperManifest};
 use axum::{
 	Json,
 	body::Bytes,
@@ -1641,7 +1638,20 @@ fn manifest(cfg: &Value, b: &Value, resolved_source: &str) -> Reply<Value> {
 	} else {
 		let layer = canonical(field(placement, "layer_id")?)?;
 		let space = canonical(field(placement, "scratch_space_id")?)?;
-		labels = json!({"aidash.run/task-layer":layer,"aidash.run/scratch-space":space});
+		let pod_id = canonical(field(placement, "pod_id")?)?;
+		let pod_gen = placement["pod_generation"]
+			.as_u64()
+			.filter(|&n| n > 0)
+			.ok_or_else(bad)?;
+		labels = json!({
+			"aidash.run/task-layer": layer,
+			"aidash.run/scratch-space": space,
+			"aidash.run/pod": pod_id,
+			"aidash.run/pod-generation": pod_gen.to_string(),
+		});
+		if let Some(task_gen) = placement["task_generation"].as_u64().filter(|&n| n > 0) {
+			labels["aidash.run/task-generation"] = json!(task_gen.to_string());
+		}
 		format!("task-layer-{layer}")
 	};
 	let memory = b["memory_bytes"].as_u64().ok_or_else(bad)?;
@@ -1782,18 +1792,12 @@ mod tests {
 		let record = json!({"operation_id":"a","run_id":"b","result_proof_key":key});
 		let mut result =
 			json!({"operation_id":"a","run_id":"b","status":"completed","exit_code":0});
-		result["auth"] = json!(aidash_runner_protocol::canonical::sign_receipt(
-			&result,
-			key.as_bytes()
-		));
+		result["auth"] = json!(crate::canonical::sign_receipt(&result, key.as_bytes()));
 		assert!(verified(&record, &result));
 		result["exit_code"] = json!(1);
 		assert!(!verified(&record, &result));
 		result["run_id"] = json!("another");
-		result["auth"] = json!(aidash_runner_protocol::canonical::sign_receipt(
-			&result,
-			key.as_bytes()
-		));
+		result["auth"] = json!(crate::canonical::sign_receipt(&result, key.as_bytes()));
 		assert!(!verified(&record, &result));
 		assert!(public(&record).get("result_proof_key").is_none());
 	}

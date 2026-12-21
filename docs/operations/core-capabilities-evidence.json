@@ -627,10 +627,6 @@
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/lifecycle.rs"
         },
         {
-          "name": "publication_storage_tests::stale_and_rejected_receipts_cannot_starve_new_terminal_payload_acknowledgement",
-          "source": "server/src/apps/execution/capabilities/tests/core_capabilities/publication_storage.rs"
-        },
-        {
           "name": "remote_human_continuations_survive_retries_and_restart_without_a_shadow_run",
           "source": "server/src/apps/identity/tests/scoped_remote_execution.rs"
         }

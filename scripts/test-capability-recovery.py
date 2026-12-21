@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Crash the owned Rust Runner and verify its journal and pending receipts over mTLS."""
 import argparse
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -50,10 +52,28 @@ def main():
         # A count of a non-document has a deterministic result and still
         # exercises staging, isolation, writer freeze and durable publication.
         jobs = '/v2/document-jobs'
-        job = {'job_id': str(uuid.uuid4()), 'kind': 'count', 'input': 'YQ=='}
+        limits = call(jobs + '/limits')
+        sample = b'a'
+        op = str(uuid.uuid4())
+        job = {
+            'profile': 'document',
+            'operation_id': op,
+            'usage_tenant': 'runner-recovery-fixture',
+            'seconds': 60,
+            'output_bytes': min(limits['output_bytes'], 1 << 20),
+            'disk_bytes': min(limits['disk_bytes'], 4 << 20),
+            'operation': {'kind': 'extract', 'mode': 'count'},
+            'input': {
+                'path': 'original',
+                'size': len(sample),
+                'digest': hashlib.sha256(sample).hexdigest(),
+            },
+            'chunk': {'offset': 0, 'data': base64.b64encode(sample).decode()},
+        }
         result = call(jobs, job)
+        summary = json.loads(base64.b64decode(result['stdout']))
         check('count finished and writer stopped', result['status'] == 'completed'
-              and result['termination_confirmed'] and result['summary']['state'] == 'unsupported')
+              and result['termination_confirmed'] and summary['state'] == 'unsupported')
         pending = call('/v1/allocations/receipts')
         check('receipt source matches the journal', pending['instance'] == identity)
         command = subprocess.check_output(['ps', '-p', str(args.controller_pid), '-o', 'command='], text=True)
@@ -78,13 +98,13 @@ def main():
         check('pending receipts survive restart', all(item in receipts['receipts'] for item in pending['receipts']))
         check('retry returns the original completion time and result', call(jobs, job) == result)
         try:
-            call(jobs, dict(job, input='Yg=='))
+            call(jobs, dict(job, seconds=61))
         except urllib.error.HTTPError as error:
             with error:
-                check('changed input conflicts under the same job ID', error.code == 409)
+                check('changed input conflicts under the same operation ID', error.code == 409)
         else:
-            check('changed input conflicts under the same job ID', False)
-        ack = call(f"{jobs}/{job['job_id']}/ack", {})
+            check('changed input conflicts under the same operation ID', False)
+        ack = call(f"{jobs}/{op}/ack", {'result_digest': result['result_digest']})
         check('recovered job can be acknowledged', ack['acknowledged'])
         report.update(passed=True, image=after['image'], instance=after['instance'])
         print('Owned controller crash/recovery probes passed.')

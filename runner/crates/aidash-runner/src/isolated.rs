@@ -34,6 +34,49 @@ use uuid::Uuid;
 const JOURNAL: &str = "journal_eval";
 const DOCUMENT: &str = "document";
 const CHUNK_LIMIT: usize = 4 << 20;
+const RUNNER_DISK_LIMIT_PERCENT: u64 = 90;
+const SANDBOX_TOOLS: &str = "/opt/aidash/aidash-sandbox-tools";
+
+#[cfg(test)]
+type SettlementHook = (
+	tokio::sync::oneshot::Sender<()>,
+	tokio::sync::oneshot::Receiver<()>,
+);
+
+#[cfg(test)]
+fn settlement_hooks() -> &'static std::sync::Mutex<std::collections::HashMap<Uuid, SettlementHook>>
+{
+	static HOOKS: std::sync::OnceLock<
+		std::sync::Mutex<std::collections::HashMap<Uuid, SettlementHook>>,
+	> = std::sync::OnceLock::new();
+	HOOKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(test)]
+fn verify_hooks() -> &'static std::sync::Mutex<std::collections::HashMap<Uuid, SettlementHook>> {
+	static HOOKS: std::sync::OnceLock<
+		std::sync::Mutex<std::collections::HashMap<Uuid, SettlementHook>>,
+	> = std::sync::OnceLock::new();
+	HOOKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(test)]
+async fn maybe_pause_during_verify(op: Uuid) {
+	let hook = verify_hooks().lock().unwrap().remove(&op);
+	if let Some((entered, release)) = hook {
+		let _ = entered.send(());
+		let _ = release.await;
+	}
+}
+
+#[cfg(test)]
+async fn maybe_pause_before_final_lock(op: Uuid) {
+	let hook = settlement_hooks().lock().unwrap().remove(&op);
+	if let Some((entered, release)) = hook {
+		let _ = entered.send(());
+		let _ = release.await;
+	}
+}
 
 fn now() -> f64 {
 	SystemTime::now()
@@ -61,6 +104,24 @@ fn status_err(code: StatusCode) -> crate::Failure {
 	let mut err = bad();
 	err.0 = code;
 	err
+}
+fn disk_full_err(root: &Path) -> crate::Failure {
+	let mut err = bad();
+	err.0 = StatusCode::INSUFFICIENT_STORAGE;
+	err.1.message = format!(
+		"runner_disk_full: the Runner state volume {} lacks staging capacity",
+		root.display()
+	);
+	err
+}
+fn intent_digest(job: &V) -> String {
+	let mut map = job.as_object().cloned().unwrap_or_default();
+	map.remove("chunk");
+	map.remove("usage_tenant");
+	if map.get("release_on_ack") == Some(&V::Bool(false)) {
+		map.remove("release_on_ack");
+	}
+	canonical_digest(&V::Object(map))
 }
 fn positive_u32(v: &V) -> Reply<u64> {
 	v.as_u64()
@@ -124,7 +185,7 @@ fn receipt(record: &V) -> Reply<V> {
 			return Err(status_err(StatusCode::CONFLICT));
 		}
 		reply["result_digest"] = json!(rd);
-		if (journal && frozen) || (!journal && stopped) {
+		if stopped || (journal && frozen) {
 			reply["stdout"] = record["stdout"].clone();
 			reply["truncated"] = record["truncated"].clone();
 			reply["error"] = record.get("error").cloned().unwrap_or(V::Null);
@@ -176,7 +237,7 @@ fn document_command(operation: &V) -> Reply<(Vec<String>, Vec<String>)> {
 			if kind == "render" {
 				Ok((
 					vec![
-						crate::SANDBOX_TOOLS.into(),
+						SANDBOX_TOOLS.into(),
 						"render".into(),
 						page.to_string(),
 						URL_SAFE_NO_PAD.encode(options),
@@ -235,41 +296,73 @@ fn document_command(operation: &V) -> Reply<(Vec<String>, Vec<String>)> {
 		_ => Err(bad()),
 	}
 }
-fn stage_chunk(path: &Path, offset: u64, data: &[u8], total_size: u64) -> Reply<u64> {
+fn check_keys_with_optional(v: &V, required: &[&str], optional: &[&str]) -> Reply<()> {
+	let obj = v.as_object().ok_or_else(bad)?;
+	if !required.iter().all(|k| obj.contains_key(*k)) {
+		return Err(bad());
+	}
+	if !obj
+		.keys()
+		.all(|k| required.contains(&k.as_str()) || optional.contains(&k.as_str()))
+	{
+		return Err(bad());
+	}
+	Ok(())
+}
+fn stage_chunk(
+	path: &Path,
+	offset: u64,
+	data: &[u8],
+	total_size: u64,
+	check_disk: impl FnOnce(u64) -> Reply<()>,
+) -> Reply<u64> {
 	if offset > total_size || data.len() > CHUNK_LIMIT || offset + data.len() as u64 > total_size {
 		return Err(bad());
 	}
 	if let Some(parent) = path.parent() {
 		mkdir(parent).map_err(|_| unavailable())?;
 	}
+	let existing_len = match fs::metadata(path) {
+		Ok(meta) => meta.len(),
+		Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+		Err(_) => return Err(unavailable()),
+	};
+	if offset > existing_len {
+		return Err(status_err(StatusCode::CONFLICT));
+	}
+	if offset == existing_len {
+		check_disk(data.len() as u64)?;
+		let mut f = File::options()
+			.mode(0o600)
+			.read(true)
+			.write(true)
+			.create(true)
+			.truncate(false)
+			.open(path)
+			.map_err(|_| unavailable())?;
+		f.seek(SeekFrom::Start(offset)).map_err(|_| unavailable())?;
+		f.write_all(data)
+			.and_then(|_| f.sync_all())
+			.map_err(|_| unavailable())?;
+		return Ok(f.metadata().map_err(|_| unavailable())?.len());
+	}
 	let mut f = File::options()
 		.mode(0o600)
 		.read(true)
 		.write(true)
-		.create(true)
-		.truncate(false)
 		.open(path)
 		.map_err(|_| unavailable())?;
-	let len = f.metadata().map_err(|_| unavailable())?.len();
-	if offset > len {
+	f.seek(SeekFrom::Start(offset)).map_err(|_| unavailable())?;
+	let overlap = (existing_len - offset).min(data.len() as u64) as usize;
+	let mut prior = vec![0u8; overlap];
+	if f.read_exact(&mut prior).is_err() || prior != data[..overlap] {
 		return Err(status_err(StatusCode::CONFLICT));
 	}
-	f.seek(SeekFrom::Start(offset)).map_err(|_| unavailable())?;
-	if offset == len {
-		f.write_all(data)
+	if data.len() > overlap {
+		check_disk((data.len() - overlap) as u64)?;
+		f.write_all(&data[overlap..])
 			.and_then(|_| f.sync_all())
 			.map_err(|_| unavailable())?;
-	} else {
-		let overlap = (len - offset).min(data.len() as u64) as usize;
-		let mut prior = vec![0u8; overlap];
-		if f.read_exact(&mut prior).is_err() || prior != data[..overlap] {
-			return Err(status_err(StatusCode::CONFLICT));
-		}
-		if data.len() > overlap {
-			f.write_all(&data[overlap..])
-				.and_then(|_| f.sync_all())
-				.map_err(|_| unavailable())?;
-		}
 	}
 	Ok(f.metadata().map_err(|_| unavailable())?.len())
 }
@@ -325,6 +418,107 @@ impl Controller {
 		let _ = fs::remove_file(self.isolated_input_path(op));
 		let _ = fs::remove_dir_all(self.isolated_output_dir(op));
 	}
+	fn check_staging_disk(&self, incoming: u64) -> Reply<()> {
+		if incoming == 0 {
+			return Ok(());
+		}
+		let root = self.isolated_root();
+		mkdir(&root).map_err(|_| unavailable())?;
+		if let Some(limit) = self.config.get("staging_bytes").and_then(V::as_u64) {
+			let mut staged = 0u64;
+			if let Ok(entries) = fs::read_dir(&root) {
+				for entry in entries.flatten() {
+					let path = entry.path();
+					if path
+						.file_name()
+						.and_then(|n| n.to_str())
+						.is_some_and(|n| n.ends_with(".input"))
+						&& let Ok(meta) = fs::metadata(&path)
+					{
+						staged = staged.saturating_add(meta.len());
+					}
+				}
+			}
+			if staged.saturating_add(incoming) > limit {
+				return Err(disk_full_err(&root));
+			}
+		}
+		if let Ok(st) = rustix::fs::statvfs(&root) {
+			let total = u128::from(st.f_blocks) * u128::from(st.f_frsize);
+			let used = u128::from(st.f_blocks.saturating_sub(st.f_bfree)) * u128::from(st.f_frsize);
+			let limit_pct = u128::from(
+				self.config
+					.get("disk_limit_percent")
+					.and_then(V::as_u64)
+					.unwrap_or(RUNNER_DISK_LIMIT_PERCENT),
+			);
+			if total > 0 && (used + u128::from(incoming)) * 100 > limit_pct * total {
+				return Err(disk_full_err(&root));
+			}
+		}
+		Ok(())
+	}
+	fn validate_document_manifest(
+		&self,
+		job: &V,
+		allow_empty_tenant: bool,
+	) -> Reply<(Vec<String>, Vec<String>, u64, u64, u64, String, bool)> {
+		check_keys_with_optional(
+			job,
+			&[
+				"profile",
+				"operation_id",
+				"usage_tenant",
+				"seconds",
+				"input",
+				"operation",
+				"output_bytes",
+				"disk_bytes",
+			],
+			&["chunk", "release_on_ack"],
+		)?;
+		if job["profile"] != DOCUMENT {
+			return Err(bad());
+		}
+		let _ = field(job, "operation_id")?;
+		let _ = positive_u32(&job["seconds"])?;
+		let tenant = job["usage_tenant"].as_str().ok_or_else(bad)?;
+		if !allow_empty_tenant && tenant.is_empty() {
+			return Err(bad());
+		}
+		let source = &job["input"];
+		check_exact_keys(source, &["path", "size", "digest"])?;
+		if source["path"] != "original" {
+			return Err(bad());
+		}
+		let input_size = source["size"].as_u64().ok_or_else(bad)?;
+		let input_digest = source["digest"]
+			.as_str()
+			.filter(|d| valid_digest(d))
+			.ok_or_else(bad)?
+			.to_owned();
+		let output_bytes = positive_u32(&job["output_bytes"])?;
+		let disk_bytes = positive_u32(&job["disk_bytes"])?;
+		let max_output = self.config["output_bytes"].as_u64().unwrap_or(8 << 20);
+		let max_disk = self.config["working_bytes"].as_u64().unwrap_or(64 << 20);
+		if output_bytes > max_output || disk_bytes > max_disk {
+			return Err(bad());
+		}
+		let release_on_ack = match job.get("release_on_ack") {
+			None => false,
+			Some(v) => v.as_bool().ok_or_else(bad)?,
+		};
+		let (args, outputs) = document_command(&job["operation"])?;
+		Ok((
+			args,
+			outputs,
+			output_bytes,
+			disk_bytes,
+			input_size,
+			input_digest,
+			release_on_ack,
+		))
+	}
 	// Called before admission, under exclusive ownership of the journal. A
 	// crashed process cannot adopt stdout from the old exec websocket.
 	pub(crate) async fn recover_isolated(&self) -> anyhow::Result<()> {
@@ -355,7 +549,10 @@ impl Controller {
 					continue;
 				}
 				let mut record = read(&path)?;
-				if matches!(record["status"].as_str(), Some("running" | "cancelling")) {
+				if matches!(
+					record["status"].as_str(),
+					Some("verifying" | "running" | "cancelling")
+				) {
 					let retired = if let Some(op) = record["operation_id"]
 						.as_str()
 						.and_then(|s| Uuid::parse_str(s).ok())
@@ -377,7 +574,17 @@ impl Controller {
 							"failed"
 						});
 						record["termination_confirmed"] = json!(true);
+						record["writer_frozen"] = json!(false);
+						record["stdout"] = json!("");
+						record["truncated"] = json!(false);
+						record["files"] = json!([]);
+						record["error"] = if record["cancel"] == true {
+							V::Null
+						} else {
+							json!("runner restarted before completion")
+						};
 						record["completed_at"] = json!(now());
+						record["result_digest"] = json!(result_digest(&record));
 					} else {
 						record["termination_confirmed"] = json!(false);
 					}
@@ -448,6 +655,9 @@ impl Controller {
 	async fn submit_isolated(&self, mut b: V, sid: Option<Uuid>) -> Reply<Response> {
 		let obj = b.as_object_mut().ok_or_else(bad)?;
 		let chunk = obj.remove("chunk");
+		if obj.get("release_on_ack") == Some(&V::Bool(false)) {
+			obj.remove("release_on_ack");
+		}
 		let op = field(&b, "operation_id")?;
 		let seconds = positive_u32(&b["seconds"])?;
 		let usage_tenant = b["usage_tenant"]
@@ -464,8 +674,14 @@ impl Controller {
 			.ok_or_else(bad)?
 			.to_owned();
 		let request_digest = canonical_digest(&b);
+		let doc_intent_digest = if sid.is_none() {
+			Some(intent_digest(&b))
+		} else {
+			None
+		};
 
-		let (profile, doc_spec, code) = if let Some(session_id) = sid {
+		let (profile, doc_spec, code, journal_meta, release_on_ack) = if let Some(session_id) = sid
+		{
 			check_exact_keys(
 				&b,
 				&[
@@ -491,54 +707,22 @@ impl Controller {
 				.filter(|s| s.len() <= 65536)
 				.ok_or_else(bad)?
 				.to_owned();
-			let session_path = self
-				.isolated_root()
-				.join(format!("session-{session_id}.json"));
-			let binding = match read(&session_path) {
-				Ok(v) => v,
-				Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-					return Ok(StatusCode::NOT_FOUND.into_response());
-				}
-				Err(_) => return Err(unavailable()),
-			};
-			let current_instance = self.index()?.instance;
-			if binding["run_id"] != run_id.to_string()
-				|| binding["instance"] != current_instance.to_string()
-				|| instance != current_instance
-				|| binding["closed"] == true
-			{
-				return Ok(StatusCode::CONFLICT.into_response());
-			}
-			(JOURNAL, None, Some(code))
+			(
+				JOURNAL,
+				None,
+				Some(code),
+				Some((session_id, run_id, instance)),
+				false,
+			)
 		} else {
-			check_exact_keys(
-				&b,
-				&[
-					"profile",
-					"operation_id",
-					"usage_tenant",
-					"seconds",
-					"input",
-					"operation",
-					"output_bytes",
-					"disk_bytes",
-				],
-			)?;
-			if b["profile"] != DOCUMENT || source["path"] != "original" {
-				return Err(bad());
-			}
-			let output_bytes = positive_u32(&b["output_bytes"])?;
-			let disk_bytes = positive_u32(&b["disk_bytes"])?;
-			let max_output = self.config["output_bytes"].as_u64().unwrap_or(8 << 20);
-			let max_disk = self.config["working_bytes"].as_u64().unwrap_or(64 << 20);
-			if output_bytes > max_output || disk_bytes > max_disk || input_size > disk_bytes {
-				return Err(bad());
-			}
-			let (args, outputs) = document_command(&b["operation"])?;
+			let (args, outputs, output_bytes, disk_bytes, _, _, release_on_ack) =
+				self.validate_document_manifest(&b, false)?;
 			(
 				DOCUMENT,
 				Some((args, outputs, output_bytes, disk_bytes)),
 				None,
+				None,
+				release_on_ack,
 			)
 		};
 
@@ -565,9 +749,42 @@ impl Controller {
 		let input_path = self.isolated_input_path(op);
 
 		{
+			let session_lock = if let Some((session_id, _, _)) = journal_meta {
+				Some(self.session_lock(format!("journal-{session_id}"))?)
+			} else {
+				None
+			};
+			let _session_guard = match &session_lock {
+				Some(lock) => Some(lock.lock().await),
+				None => None,
+			};
+			if let Some((session_id, run_id, instance)) = journal_meta {
+				let session_path = root.join(format!("session-{session_id}.json"));
+				let binding = match read(&session_path) {
+					Ok(v) => v,
+					Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+						return Ok(StatusCode::NOT_FOUND.into_response());
+					}
+					Err(_) => return Err(unavailable()),
+				};
+				let current_instance = self.index()?.instance;
+				if binding["run_id"] != run_id.to_string()
+					|| binding["instance"] != current_instance.to_string()
+					|| instance != current_instance
+					|| binding["closed"] == true
+				{
+					return Ok(StatusCode::CONFLICT.into_response());
+				}
+			}
 			let _guard = self.isolated_lock.lock().await;
 			let mut record = if record_path.try_exists().map_err(|_| unavailable())? {
 				let saved = read(&record_path).map_err(|_| unavailable())?;
+				if let Some(refused) = saved["refused_intent"].as_str() {
+					if sid.is_some() || doc_intent_digest.as_deref() != Some(refused) {
+						return Ok(StatusCode::CONFLICT.into_response());
+					}
+					return json_reply(receipt(&saved)?);
+				}
 				if saved["profile"] != profile
 					|| saved["session_id"].as_str() != sid.map(|s| s.to_string()).as_deref()
 					|| saved["digest"] != request_digest
@@ -585,6 +802,9 @@ impl Controller {
 				if *offset != 0 {
 					return Err(bad());
 				}
+				if sid.is_none() {
+					self.check_staging_disk(input_size)?;
+				}
 				let initial = json!({
 					"profile": profile,
 					"operation_id": op.to_string(),
@@ -592,6 +812,7 @@ impl Controller {
 					"session_id": sid.map(|s| s.to_string()),
 					"usage_tenant": usage_tenant,
 					"digest": request_digest,
+					"release_on_ack": release_on_ack,
 					"status": "awaiting_files",
 					"cancel": false,
 					"writer_frozen": false,
@@ -609,37 +830,90 @@ impl Controller {
 				initial
 			};
 
-			let mut ready_to_run = false;
+			let mut needs_verify = false;
 			if record["status"] == "awaiting_files"
 				&& let Some((offset, data)) = parsed_chunk
 			{
 				if !self.admitted() {
 					return Err(unavailable());
 				}
-				stage_chunk(&input_path, offset, &data, input_size)?;
-				if offset + data.len() as u64 == input_size {
-					if let Err(err) = verify_input_digest(&input_path, input_size, &input_digest) {
-						record["status"] = json!("cancelled");
-						record["cancel"] = json!(true);
-						record["termination_confirmed"] = json!(true);
-						record["completed_at"] = json!(now());
-						persist(&record_path, &record)?;
-						self.drop_isolated_files(op);
-						return Err(err);
+				stage_chunk(&input_path, offset, &data, input_size, |new_bytes| {
+					if sid.is_none() {
+						self.check_staging_disk(new_bytes)
+					} else {
+						Ok(())
 					}
-					record["status"] = json!("running");
+				})?;
+				if offset + data.len() as u64 == input_size {
+					// Claim the staged input under lock, then verify its SHA-256
+					// outside `isolated_lock` so unrelated cancels/reads/ACKs proceed.
+					record["status"] = json!("verifying");
 					persist(&record_path, &record)?;
-					ready_to_run = true;
+					needs_verify = true;
 				}
 			}
-			if !ready_to_run {
+			if !needs_verify {
 				return json_reply(receipt(&record)?);
 			}
+		}
+
+		#[cfg(test)]
+		maybe_pause_during_verify(op).await;
+
+		let verify_path = input_path.clone();
+		let verify_digest = input_digest.clone();
+		let verified = tokio::task::spawn_blocking(move || {
+			verify_input_digest(&verify_path, input_size, &verify_digest)
+		})
+		.await
+		.map_err(|_| unavailable())?;
+
+		{
+			let _guard = self.isolated_lock.lock().await;
+			let mut record = read(&record_path).map_err(|_| unavailable())?;
+			if record["cancel"] == true {
+				if record["status"] == "cancelled" && record["termination_confirmed"] == true {
+					return json_reply(receipt(&record)?);
+				}
+				self.drop_isolated_files(op);
+				record["status"] = json!("cancelled");
+				record["termination_confirmed"] = json!(true);
+				record["writer_frozen"] = json!(false);
+				record["stdout"] = json!("");
+				record["truncated"] = json!(false);
+				record["files"] = json!([]);
+				record["error"] = V::Null;
+				record["completed_at"] = json!(now());
+				record["result_digest"] = json!(result_digest(&record));
+				persist(&record_path, &record)?;
+				return json_reply(receipt(&record)?);
+			}
+			if let Err(err) = verified {
+				record["status"] = json!("cancelled");
+				record["cancel"] = json!(true);
+				record["termination_confirmed"] = json!(true);
+				record["writer_frozen"] = json!(false);
+				record["stdout"] = json!("");
+				record["truncated"] = json!(false);
+				record["files"] = json!([]);
+				record["error"] = V::Null;
+				record["completed_at"] = json!(now());
+				record["result_digest"] = json!(result_digest(&record));
+				persist(&record_path, &record)?;
+				self.drop_isolated_files(op);
+				return Err(err);
+			}
+			if record["status"] != "verifying" {
+				return json_reply(receipt(&record)?);
+			}
+			record["status"] = json!("running");
+			persist(&record_path, &record)?;
 		}
 
 		let exec_profile = if let Some((args, outputs, output_bytes, disk_bytes)) = doc_spec {
 			Profile::Document {
 				input_path: input_path.clone(),
+				input_size,
 				args,
 				outputs,
 				output_bytes,
@@ -682,24 +956,35 @@ impl Controller {
 		} else {
 			false
 		};
+		#[cfg(test)]
+		maybe_pause_before_final_lock(op).await;
 		let _guard = self.isolated_lock.lock().await;
 		let mut current = read(&record_path).map_err(|_| unavailable())?;
 		// Fence publication: if cancel won while the worker was executing,
 		// discard outputs and never publish a late successful artifact.
-		// Never claim termination_confirmed or delete staged files until retirement succeeds.
+		// Preserve an already confirmed terminal cancellation unchanged, and
+		// never claim termination_confirmed or delete staged files until retirement succeeds.
 		if current["cancel"] == true {
-			current["writer_frozen"] = json!(false);
-			if let Some(obj) = current.as_object_mut() {
-				obj.remove("files");
-				obj.remove("stdout");
-				obj.remove("result_digest");
+			if current["status"] == "cancelled" && current["termination_confirmed"] == true {
+				return json_reply(receipt(&current)?);
 			}
+			current["writer_frozen"] = json!(false);
 			if cancel_retired {
 				self.drop_isolated_files(op);
 				current["status"] = json!("cancelled");
 				current["termination_confirmed"] = json!(true);
+				current["stdout"] = json!("");
+				current["truncated"] = json!(false);
+				current["files"] = json!([]);
+				current["error"] = V::Null;
 				current["completed_at"] = json!(now());
+				current["result_digest"] = json!(result_digest(&current));
 			} else {
+				if let Some(obj) = current.as_object_mut() {
+					obj.remove("files");
+					obj.remove("stdout");
+					obj.remove("result_digest");
+				}
 				current["status"] = json!("cancelling");
 				current["termination_confirmed"] = json!(false);
 			}
@@ -795,8 +1080,6 @@ impl Controller {
 			}
 			(&Method::POST, ["v2", "journal-eval", "sessions", key, "query"]) => {
 				let session = id(key)?;
-				let lock = self.session_lock(format!("journal-{session}"))?;
-				let _guard = lock.lock().await;
 				self.submit_isolated(b, Some(session)).await
 			}
 			(&Method::POST, ["v2", "journal-eval", "sessions", key, "ack"]) => {
@@ -836,45 +1119,70 @@ impl Controller {
 				let run_id = field(&b, "run_id")?;
 				let instance = field(&b, "instance")?;
 				let lock = self.session_lock(format!("journal-{session}"))?;
-				let _guard = lock.lock().await;
 				let path = root.join(format!("session-{session}.json"));
-				let mut binding = match read(&path) {
-					Ok(v) => v,
-					Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-						return Ok(StatusCode::NOT_FOUND.into_response());
-					}
-					Err(_) => return Err(unavailable()),
-				};
-				let current_instance = self.index()?.instance;
-				if binding["run_id"] != run_id.to_string()
-					|| binding["instance"] != current_instance.to_string()
-					|| instance != current_instance
-				{
-					return Ok(StatusCode::CONFLICT.into_response());
-				}
-				binding["closed"] = json!(true);
-				persist(&path, &binding)?;
-				if let Some(active_op) = binding["operation_id"]
-					.as_str()
-					.and_then(|s| Uuid::parse_str(s).ok())
-				{
-					let qpath = root.join(format!("query-{active_op}.json"));
-					if let Ok(mut q) = read(&qpath) {
-						q["cancel"] = json!(true);
-						if self.retire_isolated(active_op).await.is_err() {
-							persist(&qpath, &q)?;
-							return json_reply(json!({"termination_confirmed": false}));
+				let active_op = {
+					let _session_guard = lock.lock().await;
+					let _isolated_guard = self.isolated_lock.lock().await;
+					let mut binding = match read(&path) {
+						Ok(v) => v,
+						Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+							return Ok(StatusCode::NOT_FOUND.into_response());
 						}
+						Err(_) => return Err(unavailable()),
+					};
+					let current_instance = self.index()?.instance;
+					if binding["run_id"] != run_id.to_string()
+						|| binding["instance"] != current_instance.to_string()
+						|| instance != current_instance
+					{
+						return Ok(StatusCode::CONFLICT.into_response());
+					}
+					binding["closed"] = json!(true);
+					persist(&path, &binding)?;
+					let active_op = binding["operation_id"]
+						.as_str()
+						.and_then(|s| Uuid::parse_str(s).ok());
+					if let Some(op) = active_op {
+						let qpath = root.join(format!("query-{op}.json"));
+						if let Ok(mut q) = read(&qpath) {
+							q["cancel"] = json!(true);
+							if matches!(
+								q["status"].as_str(),
+								Some("awaiting_files" | "verifying" | "running")
+							) {
+								q["status"] = json!("cancelling");
+							}
+							persist(&qpath, &q)?;
+						}
+					}
+					active_op
+				};
+				// Retire outside session_lock and isolated_lock so in-flight
+				// queries or other stops cannot deadlock or block for 600s.
+				if let Some(op) = active_op
+					&& self.retire_isolated(op).await.is_err()
+				{
+					return json_reply(json!({"termination_confirmed": false}));
+				}
+				let _session_guard = lock.lock().await;
+				let _isolated_guard = self.isolated_lock.lock().await;
+				if let Some(op) = active_op {
+					let qpath = root.join(format!("query-{op}.json"));
+					if let Ok(mut q) = read(&qpath) {
 						q["termination_confirmed"] = json!(true);
-						if q["status"] == "awaiting_files" || q["status"] == "running" {
+						if matches!(
+							q["status"].as_str(),
+							Some("awaiting_files" | "verifying" | "running" | "cancelling")
+						) {
 							q["status"] = json!("cancelled");
 						}
 						q["acknowledged"] = json!(true);
 						q["completed_at"] = json!(now());
 						persist(&qpath, &q)?;
-						self.drop_isolated_files(active_op);
+						self.drop_isolated_files(op);
 					}
 				}
+				let mut binding = read(&path).map_err(|_| unavailable())?;
 				binding["termination_confirmed"] = json!(true);
 				binding["completed_at"] = json!(now());
 				persist(&path, &binding)?;
@@ -908,25 +1216,80 @@ impl Controller {
 						json_reply(receipt(&record)?)
 					}
 					(&Method::POST, ["cancel"]) => {
-						if !b.as_object().is_some_and(|m| m.is_empty()) {
-							return Err(bad());
-						}
+						let typed_cancel = if b.as_object().is_some_and(|m| m.is_empty()) {
+							None
+						} else {
+							check_exact_keys(&b, &["instance", "job"])?;
+							let req_instance = field(&b, "instance")?;
+							let job = &b["job"];
+							if !job.is_object() || field(job, "operation_id")? != op {
+								return Err(bad());
+							}
+							let (_, _, _, _, _, _, release_on_ack) =
+								self.validate_document_manifest(job, true)?;
+							Some((req_instance, intent_digest(job), release_on_ack))
+						};
 						{
 							let _guard = self.isolated_lock.lock().await;
 							let mut record = match read(&path) {
 								Ok(v) => v,
 								Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-									return Ok(StatusCode::NOT_FOUND.into_response());
+									let Some((req_instance, refused, release_on_ack)) =
+										typed_cancel
+									else {
+										return Ok(StatusCode::NOT_FOUND.into_response());
+									};
+									let current_instance = self.index()?.instance;
+									if req_instance != current_instance {
+										return Ok(StatusCode::NOT_FOUND.into_response());
+									}
+									let mut record = json!({
+										"profile": DOCUMENT,
+										"operation_id": op.to_string(),
+										"pod_name": format!("operation-{op}"),
+										"digest": refused,
+										"refused_intent": refused,
+										"release_on_ack": release_on_ack,
+										"status": "cancelled",
+										"cancel": true,
+										"writer_frozen": false,
+										"termination_confirmed": true,
+										"acknowledged": false,
+										"stdout": "",
+										"truncated": false,
+										"files": [],
+										"error": V::Null,
+										"completed_at": now(),
+									});
+									record["result_digest"] = json!(result_digest(&record));
+									persist(&path, &record)?;
+									return json_reply(receipt(&record)?);
 								}
 								Err(_) => return Err(unavailable()),
 							};
 							if record["profile"] != DOCUMENT {
 								return Ok(StatusCode::NOT_FOUND.into_response());
 							}
+							if let Some(refused) = record["refused_intent"].as_str() {
+								if let Some((req_instance, want_intent, _)) = &typed_cancel {
+									if *req_instance != self.index()?.instance {
+										return Ok(StatusCode::NOT_FOUND.into_response());
+									}
+									if want_intent != refused {
+										return Ok(StatusCode::CONFLICT.into_response());
+									}
+								}
+								return json_reply(receipt(&record)?);
+							}
+							if record["status"] == "cancelled"
+								&& record["termination_confirmed"] == true
+							{
+								return json_reply(receipt(&record)?);
+							}
 							record["cancel"] = json!(true);
 							if matches!(
 								record["status"].as_str(),
-								Some("awaiting_files" | "running")
+								Some("awaiting_files" | "verifying" | "running")
 							) {
 								record["status"] = json!("cancelling");
 							}
@@ -940,14 +1303,14 @@ impl Controller {
 						if record["status"] != "completed" || record["cancel"] == true {
 							record["status"] = json!("cancelled");
 							record["writer_frozen"] = json!(false);
-							if let Some(obj) = record.as_object_mut() {
-								obj.remove("files");
-								obj.remove("stdout");
-								obj.remove("result_digest");
-							}
+							record["stdout"] = json!("");
+							record["truncated"] = json!(false);
+							record["files"] = json!([]);
+							record["error"] = V::Null;
 						}
 						record["termination_confirmed"] = json!(true);
 						record["completed_at"] = json!(now());
+						record["result_digest"] = json!(result_digest(&record));
 						persist(&path, &record)?;
 						json_reply(receipt(&record)?)
 					}
@@ -968,13 +1331,17 @@ impl Controller {
 						{
 							return Ok(StatusCode::CONFLICT.into_response());
 						}
-						record["acknowledged"] = json!(true);
-						if let Some(obj) = record.as_object_mut() {
-							obj.remove("files");
-							obj.remove("stdout");
-						}
-						persist(&path, &record)?;
 						self.drop_isolated_files(op);
+						if record["release_on_ack"] == true {
+							let _ = fs::remove_file(&path);
+						} else {
+							record["acknowledged"] = json!(true);
+							if let Some(obj) = record.as_object_mut() {
+								obj.remove("files");
+								obj.remove("stdout");
+							}
+							persist(&path, &record)?;
+						}
 						json_reply(json!({"acknowledged": true}))
 					}
 					(&Method::GET, ["files", file]) => {
@@ -1037,6 +1404,12 @@ impl Controller {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::kube_transport::{Exec, Execution, KubeTransport, Outcome, Output, Watch};
+	use k8s_openapi::{
+		api::{core::v1::Pod, networking::v1::NetworkPolicy},
+		apimachinery::pkg::apis::meta::v1::Status,
+	};
+	use std::sync::{Arc, Mutex};
 
 	#[test]
 	fn document_dispatch_rejects_command_and_page_injection() {
@@ -1051,5 +1424,377 @@ mod tests {
 		let (args, outputs) = document_command(&json!({"kind":"extract","mode":"count"})).unwrap();
 		assert_eq!(args, ["python3", "-I", "/opt/aidash/extract.py", "--count"]);
 		assert_eq!(outputs, ["extracted.txt", "outline.json"]);
+		let (render_args, render_outputs) =
+			document_command(&json!({"kind":"render","page":1,"options":{"dpi":150}})).unwrap();
+		assert_eq!(render_args[0], SANDBOX_TOOLS);
+		assert_eq!(render_args[1], "render");
+		assert_eq!(render_args[2], "1");
+		assert_eq!(render_outputs, ["page.png"]);
+	}
+
+	#[derive(Clone, Default)]
+	struct RaceKube {
+		pods: Arc<Mutex<std::collections::HashMap<String, Pod>>>,
+	}
+
+	#[async_trait::async_trait]
+	impl KubeTransport for RaceKube {
+		fn namespace(&self, _: &str) -> Option<Arc<dyn KubeTransport>> {
+			Some(Arc::new(self.clone()))
+		}
+		async fn create(&self, pod: &Pod) -> anyhow::Result<Pod> {
+			let mut p = pod.clone();
+			p.metadata.uid = Some("00000000-0000-0000-0000-000000000099".into());
+			p.spec.get_or_insert_default().node_name = Some("test".into());
+			p.status = Some(serde_json::from_value(json!({
+				"phase": "Running",
+				"conditions": [{"type": "Ready", "status": "True"}],
+				"containerStatuses": [{
+					"name": "execution",
+					"ready": true,
+					"restartCount": 0,
+					"image": "runner",
+					"imageID": "runner",
+					"containerID": format!("containerd://{}", "a".repeat(64)),
+					"state": {"running": {}}
+				}]
+			}))?);
+			self.pods
+				.lock()
+				.unwrap()
+				.insert(p.metadata.name.clone().unwrap(), p.clone());
+			Ok(p)
+		}
+		async fn get(&self, name: &str) -> anyhow::Result<Option<Pod>> {
+			Ok(self.pods.lock().unwrap().get(name).cloned())
+		}
+		async fn list(&self, labels: &str) -> anyhow::Result<Vec<Pod>> {
+			if labels.contains("guard") {
+				let guard: Pod = serde_json::from_value(json!({
+					"metadata": {"name": "guard", "uid": "guard-uid"},
+					"spec": {"nodeName": "test"},
+					"status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]}
+				}))?;
+				return Ok(vec![guard]);
+			}
+			Ok(self.pods.lock().unwrap().values().cloned().collect())
+		}
+		async fn delete(&self, name: &str, _: &str, _: Duration) -> anyhow::Result<()> {
+			self.pods.lock().unwrap().remove(name);
+			Ok(())
+		}
+		async fn patch(&self, name: &str, _: V) -> anyhow::Result<Pod> {
+			self.pods
+				.lock()
+				.unwrap()
+				.get(name)
+				.cloned()
+				.ok_or_else(|| anyhow::anyhow!("missing pod"))
+		}
+		async fn resize(&self, name: &str, patch: V) -> anyhow::Result<Pod> {
+			self.patch(name, patch).await
+		}
+		fn watch(&self, _: &str) -> Watch {
+			Box::pin(futures::stream::pending())
+		}
+		async fn apply_policy(&self, _: &NetworkPolicy) -> anyhow::Result<()> {
+			Ok(())
+		}
+		async fn exec(&self, r: Exec) -> Execution {
+			let cmd = r.command.join(" ");
+			let payload = if cmd == "/opt/aidash/aidash-node-guard --capabilities" {
+				json!({"protocol_version":"1.0.0","capabilities":["limits","freeze","read","terminate","v2_limits","v2_ready","node-cache"]})
+			} else if cmd == "/opt/aidash/aidash-sandbox-tools --capabilities" {
+				json!({"protocol_version":"1.0.0","capabilities":["render","overlay","browser"]})
+			} else if cmd.contains("aidash-node-guard") {
+				let req: V = serde_json::from_slice(&r.input).unwrap_or_default();
+				match req["action"].as_str().unwrap_or("") {
+					"limits" => {
+						json!({"cpu":2.0,"memory_bytes":2147483648_u64,"processes":128,"host_tasks":512,"swap_bytes":0,"working_bytes":4096,"temporary_bytes":4096})
+					}
+					"freeze" => {
+						json!({"writer_frozen":true,"pod_uid":req["pod_uid"],"container_id":req["container_id"]})
+					}
+					"read" => json!({"data": STANDARD.encode(b"ok")}),
+					"terminate" => json!({"termination_confirmed":true}),
+					_ => json!({}),
+				}
+			} else if cmd.contains("probe.py") {
+				json!({"protocol":"aidash-admission-probe/2","kernel":"gVisor","python":"3.12.0","uid":10000,"process_limit":128,"physical_page_size":4096,"service_account_absent":true,"host_sockets_absent":true,"root_read_only":true,"egress_denied":{"1.1.1.1":true,"169.254.169.254":true},"environment":[],"disk_enforced":{"/work":true,"/tmp":true},"guest_capacity_target":112,"guest_capacity_verified":112,"fork_probe_limit":8,"fork_denied":true,"fork_error":"EAGAIN","children_before_limit":7,"base_packages":{}})
+			} else if cmd.contains("extract.py") {
+				json!({"state":"ready","units":1,"output":"extracted.txt"})
+			} else {
+				json!({})
+			};
+			Execution {
+				stdout: Output {
+					data: serde_json::to_vec(&payload).unwrap(),
+					truncated: false,
+				},
+				stderr: Output::default(),
+				outcome: Outcome::Remote(Box::new(Status {
+					status: Some("Success".into()),
+					..Default::default()
+				})),
+			}
+		}
+	}
+
+	async fn response_json(resp: Response) -> (StatusCode, V) {
+		let status = resp.status();
+		let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+			.await
+			.unwrap();
+		let value = serde_json::from_slice(&bytes).unwrap_or(V::Null);
+		(status, value)
+	}
+
+	#[tokio::test]
+	async fn worker_settlement_preserves_confirmed_cancellation_receipt() {
+		let root = tempfile::tempdir().unwrap();
+		let cfg = json!({
+			"runtime_class": "runsc",
+			"image": "runner",
+			"node_guard": {"namespace": "guard", "selector": "app=node-guard"},
+			"cpu": 2,
+			"host_tasks": 512,
+			"processes": 128,
+			"memory_bytes": 2147483648_u64,
+			"working_bytes": 4096,
+			"temporary_bytes": 4096,
+			"output_bytes": 4096,
+		});
+		let controller = Arc::new(Controller::new(
+			Arc::new(RaceKube::default()),
+			root.path().into(),
+			cfg,
+		));
+		controller.initialize().await.unwrap();
+
+		let op = Uuid::new_v4();
+		let payload = b"hello";
+		let digest = hex::encode(Sha256::digest(payload));
+		let body = json!({
+			"profile": "document",
+			"operation_id": op,
+			"usage_tenant": "tenant",
+			"seconds": 30,
+			"output_bytes": 1024,
+			"disk_bytes": 2048,
+			"operation": {"kind": "extract", "mode": "count"},
+			"input": {"path": "original", "size": payload.len(), "digest": digest},
+			"chunk": {"offset": 0, "data": STANDARD.encode(payload)},
+		});
+
+		let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+		let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+		settlement_hooks()
+			.lock()
+			.unwrap()
+			.insert(op, (entered_tx, release_rx));
+
+		let worker_ctrl = Arc::clone(&controller);
+		let worker = tokio::spawn(async move {
+			let resp = worker_ctrl.submit_isolated(body, None).await.unwrap();
+			response_json(resp).await
+		});
+
+		// Pause right after worker sampled `cancel == false`, before final isolated_lock.
+		entered_rx.await.unwrap();
+
+		// Complete cancellation while worker is paused.
+		let cancel_req = axum::http::Request::builder()
+			.method(Method::POST)
+			.uri(format!("/v2/document-jobs/{op}/cancel"))
+			.body(())
+			.unwrap()
+			.into_parts()
+			.0;
+		let (cancel_status, cancel_receipt) = response_json(
+			controller
+				.isolated(&cancel_req, Bytes::from_static(b"{}"))
+				.await
+				.unwrap(),
+		)
+		.await;
+		assert_eq!(cancel_status, StatusCode::OK);
+		assert_eq!(cancel_receipt["status"], "cancelled");
+		assert_eq!(cancel_receipt["termination_confirmed"], true);
+		assert!(cancel_receipt["result_digest"].as_str().is_some());
+
+		// Resume worker settlement: it must keep the confirmed receipt unchanged.
+		let _ = release_tx.send(());
+		let (worker_status, worker_receipt) = worker.await.unwrap();
+		assert_eq!(worker_status, StatusCode::OK);
+		assert_eq!(worker_receipt, cancel_receipt);
+
+		// Subsequent GET must retain that exact same terminal cancelled receipt.
+		let get_req = axum::http::Request::builder()
+			.method(Method::GET)
+			.uri(format!("/v2/document-jobs/{op}"))
+			.body(())
+			.unwrap()
+			.into_parts()
+			.0;
+		let (get_status, get_receipt) =
+			response_json(controller.isolated(&get_req, Bytes::new()).await.unwrap()).await;
+		assert_eq!(get_status, StatusCode::OK);
+		assert_eq!(get_receipt, cancel_receipt);
+	}
+
+	#[tokio::test]
+	async fn verify_input_digest_runs_outside_isolated_lock_and_fences_cancel() {
+		let root = tempfile::tempdir().unwrap();
+		let kube = RaceKube::default();
+		let cfg = json!({
+			"runtime_class": "runsc",
+			"image": "runner",
+			"node_guard": {"namespace": "guard", "selector": "app=node-guard"},
+			"cpu": 2,
+			"host_tasks": 512,
+			"processes": 128,
+			"memory_bytes": 2147483648_u64,
+			"working_bytes": 4096,
+			"temporary_bytes": 4096,
+			"output_bytes": 4096,
+		});
+		let controller = Arc::new(Controller::new(
+			Arc::new(kube.clone()),
+			root.path().into(),
+			cfg,
+		));
+		controller.initialize().await.unwrap();
+
+		let op_a = Uuid::new_v4();
+		let payload_a = vec![b'X'; 8192];
+		let body_a = json!({
+			"profile": "document",
+			"operation_id": op_a,
+			"usage_tenant": "tenant",
+			"seconds": 30,
+			"output_bytes": 1024,
+			"disk_bytes": 2048,
+			"operation": {"kind": "extract", "mode": "count"},
+			"input": {
+				"path": "original",
+				"size": payload_a.len(),
+				"digest": hex::encode(Sha256::digest(&payload_a)),
+			},
+			"chunk": {"offset": 0, "data": STANDARD.encode(&payload_a)},
+		});
+
+		let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+		let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+		verify_hooks()
+			.lock()
+			.unwrap()
+			.insert(op_a, (entered_tx, release_rx));
+
+		let ctrl_a = Arc::clone(&controller);
+		let worker_a = tokio::spawn(async move {
+			let resp = ctrl_a.submit_isolated(body_a, None).await.unwrap();
+			response_json(resp).await
+		});
+
+		// Wait until job A is parked in full-file digest verification outside isolated_lock.
+		entered_rx.await.unwrap();
+
+		// Unrelated job B can stage, cancel, and ACK while job A is verifying!
+		let op_b = Uuid::new_v4();
+		let payload_b = b"unrelated-doc";
+		let body_b = json!({
+			"profile": "document",
+			"operation_id": op_b,
+			"usage_tenant": "tenant",
+			"seconds": 30,
+			"output_bytes": 1024,
+			"disk_bytes": 2048,
+			"operation": {"kind": "extract", "mode": "count"},
+			"input": {
+				"path": "original",
+				"size": payload_b.len(),
+				"digest": hex::encode(Sha256::digest(payload_b)),
+			},
+			"chunk": {"offset": 0, "data": STANDARD.encode(&payload_b[..4])},
+		});
+		let (b_stage_status, b_stage) = tokio::time::timeout(Duration::from_secs(3), async {
+			response_json(controller.submit_isolated(body_b, None).await.unwrap()).await
+		})
+		.await
+		.expect("unrelated job blocked by job A digest verification");
+		assert_eq!(b_stage_status, StatusCode::OK);
+		assert_eq!(b_stage["status"], "awaiting_files");
+
+		let cancel_b_req = axum::http::Request::builder()
+			.method(Method::POST)
+			.uri(format!("/v2/document-jobs/{op_b}/cancel"))
+			.body(())
+			.unwrap()
+			.into_parts()
+			.0;
+		let (b_cancel_status, b_cancel) = tokio::time::timeout(Duration::from_secs(3), async {
+			response_json(
+				controller
+					.isolated(&cancel_b_req, Bytes::from_static(b"{}"))
+					.await
+					.unwrap(),
+			)
+			.await
+		})
+		.await
+		.expect("unrelated cancel blocked by job A digest verification");
+		assert_eq!(b_cancel_status, StatusCode::OK);
+		assert_eq!(b_cancel["status"], "cancelled");
+		assert_eq!(b_cancel["termination_confirmed"], true);
+
+		let ack_b_req = axum::http::Request::builder()
+			.method(Method::POST)
+			.uri(format!("/v2/document-jobs/{op_b}/ack"))
+			.body(())
+			.unwrap()
+			.into_parts()
+			.0;
+		let ack_b_body =
+			Bytes::from(json!({"result_digest": b_cancel["result_digest"]}).to_string());
+		let (b_ack_status, b_ack) = tokio::time::timeout(Duration::from_secs(3), async {
+			response_json(controller.isolated(&ack_b_req, ack_b_body).await.unwrap()).await
+		})
+		.await
+		.expect("unrelated ACK blocked by job A digest verification");
+		assert_eq!(b_ack_status, StatusCode::OK);
+		assert_eq!(b_ack["acknowledged"], true);
+
+		// Cancel job A while its verifier is still parked.
+		let cancel_a_req = axum::http::Request::builder()
+			.method(Method::POST)
+			.uri(format!("/v2/document-jobs/{op_a}/cancel"))
+			.body(())
+			.unwrap()
+			.into_parts()
+			.0;
+		let (a_cancel_status, a_cancel) = response_json(
+			controller
+				.isolated(&cancel_a_req, Bytes::from_static(b"{}"))
+				.await
+				.unwrap(),
+		)
+		.await;
+		assert_eq!(a_cancel_status, StatusCode::OK);
+		assert_eq!(a_cancel["status"], "cancelled");
+		assert_eq!(a_cancel["termination_confirmed"], true);
+
+		// Resume job A's verifier: it must NOT dispatch a Pod and must preserve the cancelled receipt.
+		let _ = release_tx.send(());
+		let (a_worker_status, a_worker) = worker_a.await.unwrap();
+		assert_eq!(a_worker_status, StatusCode::OK);
+		assert_eq!(a_worker, a_cancel);
+		assert!(
+			!kube
+				.pods
+				.lock()
+				.unwrap()
+				.contains_key(&format!("operation-{op_a}")),
+			"cancelled job must not dispatch after paused verification"
+		);
 	}
 }

@@ -54,6 +54,14 @@ impl Subscriber for Recorder {
 /// The value of `future`, with the text of every statement it issued.
 #[allow(dead_code)]
 pub(crate) async fn recorded<T>(future: impl Future<Output = T>) -> (T, Vec<String>) {
+	// tracing recomputes its global maximum level from the dispatchers alive at
+	// each rebuild. A rebuild racing in from another test while no recorder was
+	// alive could store OFF after this recorder registered, and sqlx would then
+	// skip every statement. One recorder that lives for the whole process keeps
+	// every rebuild at TRACE; it is never any thread's current dispatcher, so it
+	// records nothing itself.
+	static ALWAYS_TRACE: std::sync::OnceLock<Dispatch> = std::sync::OnceLock::new();
+	ALWAYS_TRACE.get_or_init(|| Dispatch::new(Recorder::default()));
 	let recorder = Recorder::default();
 	let value = future
 		.with_subscriber(Dispatch::new(recorder.clone()))

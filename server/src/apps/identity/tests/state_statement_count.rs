@@ -180,6 +180,10 @@ async fn state_statement_count_is_bounded_with_denied_provenance_and_human_reque
 		}
 		sqlx::query("INSERT INTO authorization_run_reads (run_id, tenant, thread_id, resource_kind, resource_id) VALUES ($1, 'acme', $2, 'message', $3)")
 			.bind(run).bind(thread).bind(messages[usize::from(is_hidden)]).execute(db).await.unwrap();
+		// A Run reads only what reached it (ADR 0221). The hidden Runs received
+		// the policy-denied message, so policy alone hides them.
+		sqlx::query("INSERT INTO authorization_run_inputs (run_id, tenant, thread_id, resource_kind, resource_id, walk, created_at) VALUES ($1, 'acme', $2, 'message', $3, 'producer', now())")
+			.bind(run).bind(thread).bind(messages[usize::from(is_hidden)]).execute(db).await.unwrap();
 		if index == 0 {
 			let request = Uuid::new_v4();
 			sqlx::query("INSERT INTO human_requests (id, tenant, thread_id, run_id, kind, prompt, request_key, created_at) VALUES ($1, 'acme', $2, $3, 'QUESTION', 'Still waiting?', 'measure-mixed', now())")
@@ -257,84 +261,42 @@ async fn state_statement_count_is_bounded_with_denied_provenance_and_human_reque
 		}
 	}
 
-	// Two readers of each source share a page. Only one received the
-	// team notice, and only one actually wrote the policy-denied message.
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-	};
-	let notice = "team-notice:state";
-	let publication = Query::update()
-		.table(Alias::new("messages"))
-		.value(Alias::new("idempotency_key"), notice)
-		.and_where(Expr::col("id").eq(Expr::value(messages[0])))
-		.to_string(PostgresQueryBuilder);
-	let delivery = Query::insert()
-		.into_table(Alias::new("run_inputs"))
-		.columns(
-			[
-				"run_id",
-				"tenant",
-				"sender",
-				"content",
-				"idempotency_key",
-				"message_id",
-			]
-			.map(Alias::new),
-		)
-		.values_panic([
-			Expr::value(visible[0]),
-			Expr::value("acme"),
-			Expr::value("alice"),
-			Expr::value("Source"),
-			Expr::value(notice),
-			Expr::value(messages[0]),
-		])
-		.to_string(PostgresQueryBuilder);
-	let writer = Query::update()
-		.table(Alias::new("messages"))
-		.value(Alias::new("run_id"), hidden[0])
-		.and_where(Expr::col("id").eq(Expr::value(messages[1])))
-		.to_string(PostgresQueryBuilder);
-	let mut outputs = Query::insert();
-	outputs
-		.into_table(Alias::new("authorization_run_outputs"))
-		.columns(
-			[
-				"run_id",
-				"tenant",
-				"thread_id",
-				"resource_kind",
-				"resource_id",
-			]
-			.map(Alias::new),
-		);
-	for run in &hidden[..2] {
-		outputs.values_panic([
-			Expr::value(*run),
-			Expr::value("acme"),
-			Expr::value(thread),
-			Expr::value("message"),
-			Expr::value(messages[1]),
-		]);
-	}
-	for statement in [
-		publication,
-		delivery,
-		writer,
-		outputs.to_string(PostgresQueryBuilder),
-	] {
-		sqlx::query(&statement).execute(db).await.unwrap();
-	}
+	// Two readers of each source share a page. Only one received the notice,
+	// and only one actually wrote the policy-denied message (ADR 0221).
+	// `publish` writes an output only for the recorded producer, and CI's
+	// `run-input-writes` check rejects any other write to the output table, so
+	// an output row without its publication cannot occur and is not set up.
+	let undelivered = "DELETE FROM authorization_run_inputs WHERE run_id = $1 AND resource_id = $2";
+	sqlx::query(undelivered)
+		.bind(visible[1])
+		.bind(messages[0])
+		.execute(db)
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO authorization_publications (resource_kind, resource_id, tenant, thread_id, producer_run_id, audience_scope, audience_id, subnode_handoff, created_at) VALUES ('message', $1, 'acme', $2, $3, 'thread', $2, false, now())")
+		.bind(messages[1])
+		.bind(thread)
+		.bind(hidden[0])
+		.execute(db)
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO authorization_run_outputs (run_id, tenant, thread_id, resource_kind, resource_id) VALUES ($1, 'acme', $2, 'message', $3)")
+		.bind(hidden[0])
+		.bind(thread)
+		.bind(messages[1])
+		.execute(db)
+		.await
+		.unwrap();
 	let (status, body) = common::get(&app, &token, "/api/state").await;
 	assert_eq!(status, 200, "{body}");
 	let shown = body["runs"].as_array().unwrap();
 	let contains = |id: Uuid| shown.iter().any(|row| row["id"] == id.to_string());
 	assert!(contains(visible[0]), "the recipient can read its notice");
-	assert!(!contains(visible[1]), "the other Run had no delivery");
+	assert!(!contains(visible[1]), "the other Run had no Run Input");
 	assert!(contains(hidden[0]), "the writer skips its own output");
 	assert!(
 		!contains(hidden[1]),
-		"an output record alone is insufficient"
+		"another reader of the denied message stays hidden"
 	);
 	common::cleanup(f, &url, &schema).await;
 }

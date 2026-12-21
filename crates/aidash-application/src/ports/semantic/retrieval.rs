@@ -42,23 +42,36 @@ pub trait SemanticRetrievalSession:
 	) -> Result<super::IndexImage> {
 		Err(crate::Error::Forbidden)
 	}
-	async fn embed_image(
+	/// Check and reserve an image query embedding in this transaction; the
+	/// caller sends it after [`Self::leave`].
+	async fn prepare_embed_image(
 		&mut self,
 		_thread: Uuid,
 		_config: &EmbeddingConfig,
 		_image: &super::IndexImage,
 		_run: Option<Uuid>,
-	) -> Result<Vec<f32>> {
+	) -> Result<Box<dyn super::embedding::PendingEmbedding>> {
 		Err(crate::Error::Forbidden)
 	}
 	/// A missing or retired point has the same empty digest as the old query.
 	async fn digest(&mut self, point: Uuid) -> Result<String>;
-	/// Reserve, invoke, and settle under this same restored authority scope.
-	async fn embed(
+	/// Check and reserve the query embedding under this authority; the caller
+	/// sends it after [`Self::leave`] and settles with the reply.
+	async fn prepare_embed(
 		&mut self,
 		thread: Uuid,
 		config: &EmbeddingConfig,
 		text: &str,
 		run: Option<Uuid>,
-	) -> Result<Vec<f32>>;
+	) -> Result<Box<dyn super::embedding::PendingEmbedding>>;
+	/// Commit before the query embedding (ADR 0224). The index, entry and
+	/// source locks go with it; the caller reads them again after
+	/// [`Self::reenter`].
+	async fn leave(&mut self) -> Result<()> {
+		Ok(())
+	}
+	/// Come back after the embedding with the authority checked again.
+	async fn reenter(&mut self) -> Result<()> {
+		Ok(())
+	}
 }
