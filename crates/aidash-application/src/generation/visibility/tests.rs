@@ -92,7 +92,7 @@ impl GenerationVisibility for Scope {
 			created_at: DateTime::from_timestamp(1000, 0).unwrap(),
 		}))
 	}
-	async fn task_visible(&mut self, task: &Task) -> Result<bool> {
+	async fn person_visible_task(&mut self, task: &Task) -> Result<bool> {
 		self.calls.push(format!("task_visible:{}", task.id));
 		Ok(self.task_visible)
 	}

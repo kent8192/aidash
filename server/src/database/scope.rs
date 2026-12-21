@@ -197,6 +197,12 @@ pub(crate) async fn enter(tx: &mut dyn TransactionExecutor, scope: &TenancyScope
 			"application_name",
 			format!("deployment:{}", reason.label()),
 		));
+	} else if let Some(name) = super::labels::transaction_name() {
+		select.expr(name);
+	}
+	if super::sweep::active() {
+		// The shortest positive PostgreSQL lock timeout. Zero disables it.
+		select.expr(set_config("lock_timeout", "1ms".into()));
 	}
 	if scope.read_only() {
 		select.expr(set_config("transaction_read_only", "on".into()));

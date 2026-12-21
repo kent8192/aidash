@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 os.environ.setdefault("AIDASH_OUTPUT_BYTES", "1024")
-import collector
+import profile_io as collector
 from control import Rejected, Runner, SandboxGone, save, termination_time
 
 
@@ -256,7 +256,7 @@ class VerificationTest(unittest.TestCase):
                       'pod_uid': 'uid', 'running_at': 1, 'started_at': 1}
             runner.get = Mock(side_effect=lambda _: record.copy())
             runner.update = Mock(side_effect=lambda _, **changes: record.update(changes) or record.copy())
-            runner.active, runner.admission_operation = {operation}, None
+            runner.active = {operation}
             runner.config['output_bytes'] = 1024
             metadata = {'uid':'uid', 'annotations': {'aidash/digest':'digest'}}
             running = {'metadata':metadata, 'status': {'containerStatuses': [
@@ -286,7 +286,7 @@ class VerificationTest(unittest.TestCase):
                   'running_at': 1, 'started_at': 1}
         runner.get = Mock(side_effect=lambda _: record.copy())
         runner.update = Mock(side_effect=lambda _, **changes: record.update(changes) or record.copy())
-        runner.active, runner.admission_operation = {operation}, None
+        runner.active = {operation}
         runner.config['output_bytes'] = 1024
         runner.pod = Mock(return_value={'metadata': {'uid': 'uid', 'annotations': {'aidash/digest': 'digest'}},
             'status': {'containerStatuses': [{'name': 'execution', 'state': {'terminated': {'exitCode': exit_code}}},
@@ -357,7 +357,7 @@ class VerificationTest(unittest.TestCase):
                       'pod_uid':'uid', 'running_at':70, 'started_at':70}
             runner.get = Mock(side_effect=lambda _: record.copy())
             runner.update = Mock(side_effect=lambda _, **changes: record.update(changes) or record.copy())
-            runner.active, runner.admission_operation = {operation}, None
+            runner.active = {operation}
             runner.config['output_bytes'] = 1024
             metadata = {'uid':'uid', 'annotations':{'aidash/digest':'digest'}}
             running = {'metadata':metadata, 'status':{'containerStatuses':[
@@ -507,7 +507,7 @@ class VerificationTest(unittest.TestCase):
             runner.get = Mock(side_effect=lambda _: record.copy())
             runner.update = Mock(side_effect=lambda _, **changes: record.update(changes) or record.copy())
             runner.active = {operation}
-            runner.admission_operation = None
+            runner.proven = False
             runner.config['output_bytes'] = 1024
             running = {'metadata': {'uid': 'uid', 'annotations': {'aidash/digest': 'digest'}},
                 'status': {'containerStatuses': [{'name': 'execution', 'state': {'running': {}}},
@@ -541,18 +541,6 @@ class VerificationTest(unittest.TestCase):
         runner.close_allocation = Mock()
         return runner
 
-    def test_a_shell_operation_may_declare_files_to_fetch_after_it_ends(self):
-        with tempfile.TemporaryDirectory() as root:
-            runner = self.runner(root)
-            runner.kube_json = Mock(side_effect=Admitted)
-            with self.assertRaises(Admitted):
-                runner.accept(dict(request("shell"), outputs=["extracted.txt"]))
-            for outputs in (["../escape"], ["a/b"], ["x"] * 2, ["a", "b", "c", "d", "e"], "extracted.txt"):
-                with self.subTest(outputs=outputs), self.assertRaisesRegex(Rejected, "invalid output names"):
-                    runner.accept(dict(request("shell"), outputs=outputs))
-            with self.assertRaisesRegex(Rejected, "invalid runner contract"):
-                runner.accept(dict(request("journal"), outputs=["extracted.txt"]))
-
     def test_declared_outputs_are_copied_in_parts_and_served_after_the_end(self):
         with tempfile.TemporaryDirectory() as root:
             runner = self.runner(root)
@@ -575,46 +563,23 @@ class VerificationTest(unittest.TestCase):
             self.assertEqual(base64.b64decode(served["data"]), b"tail")
             self.assertEqual(served["size"], len(body))
 
-    def test_a_document_operation_gets_the_time_its_pages_need(self):
-        with tempfile.TemporaryDirectory() as root:
-            runner = self.runner(root)
-            runner.kube_json = Mock(side_effect=Admitted)
-            book = {"file_id": str(uuid.uuid4()), "path": "original", "scope": "references",
-                    "size": 10, "digest": "a" * 64}
-            extract = dict(request("shell"), code="python -I /opt/aidash/extract.py 18990", files=[book])
-            # 630 pages need 120 + 630 x 30 s, far past the Runner's 600 s.
-            with patch("control.shutil.disk_usage", return_value=Mock(total=100, used=0)):
-                with self.assertRaises(Admitted):
-                    runner.accept(dict(extract, work_units=630, seconds=120 + 630 * 30))
-                with self.assertRaisesRegex(Rejected, "operation time limit"):
-                    runner.accept(dict(extract, work_units=630, seconds=120 + 630 * 30 + 1))
-            # A render with encoded worksheet coordinates is still a document operation.
-            render = dict(extract, code="/opt/aidash/aidash-sandbox-tools render 1 eyJ2aXN1YWwiOnsic2hlZXQiOiJTYWxlcyJ9fQ")
-            with patch("control.shutil.disk_usage", return_value=Mock(total=100, used=0)):
-                with self.assertRaises(Admitted):
-                    runner.accept(dict(render, work_units=1, seconds=150))
-            # Any other command keeps the Runner's maximum.
-            with self.assertRaisesRegex(Rejected, "invalid work units"):
-                runner.accept(dict(request("shell"), files=[book], work_units=630, seconds=120 + 630 * 30))
-            with self.assertRaisesRegex(Rejected, "operation time limit"):
-                runner.accept(dict(request("shell"), seconds=601))
-
     def test_a_staged_document_needs_room_on_the_state_volume_not_in_memory(self):
         with tempfile.TemporaryDirectory() as root:
             runner = self.runner(root)
             runner.kube_json = Mock(side_effect=Admitted)
+            metadata = dict(profile="document", document=dict(kind="extract", mode="all"))
             book = {"file_id": str(uuid.uuid4()), "path": "original", "scope": "references",
                     "size": 2 << 30, "digest": "a" * 64}
             usage = Mock(total=100 << 30, used=10 << 30)
             with patch("control.shutil.disk_usage", return_value=usage), self.assertRaises(Admitted):
                 # A 2 GiB book passes a 1 MiB working allowance: it is staged on disk.
-                runner.accept(dict(request("shell"), files=[book]))
+                runner.accept(dict(request("document"), files=[book]), isolated=metadata)
             usage = Mock(total=100 << 30, used=89 << 30)
             with patch("control.shutil.disk_usage", return_value=usage), \
                     self.assertRaisesRegex(Rejected, "runner_disk_full: the Runner state volume .* would be 91.00% used"):
-                runner.accept(dict(request("shell"), files=[book]))
+                runner.accept(dict(request("document"), files=[book]), isolated=metadata)
             record = {"operation_id": str(uuid.uuid4()), "area_id": str(uuid.uuid4()), "epoch": 1,
-                      "wire_digest": "w", "request": dict(request("shell"), files=[book])}
+                      **metadata, "output_bytes": 1024, "wire_digest": "w", "request": dict(request("document"), files=[book])}
             runner.config.update(image="image", cpu=1, memory_bytes=1 << 30, temporary_bytes=1 << 20,
                                  output_bytes=1 << 20, runtime_class="gvisor")
             volumes = {v["name"]: v["emptyDir"] for v in runner.manifest(record)["spec"]["volumes"]}
@@ -641,33 +606,6 @@ class VerificationTest(unittest.TestCase):
             self.assertFalse((Path(root) / f"area-{area}.json").exists())
             kept = dict(record, operation_id=str(uuid.uuid4()), release_on_ack=False)
             self.assertFalse(runner.release_collected(kept))
-
-    def test_only_known_command_kinds_are_accepted(self):
-        with tempfile.TemporaryDirectory() as root:
-            runner = self.runner(root)
-            runner.lock = threading.RLock()
-            runner.kube_json = Mock(side_effect=Admitted)
-            with self.assertRaises(Admitted):
-                runner.accept(request("shell"))
-            for kind in ("verify", "publish"):
-                with self.subTest(kind=kind), self.assertRaises(Rejected) as rejected:
-                    runner.accept(request(kind))
-                self.assertEqual(rejected.exception.args[0], 400)
-
-    def test_manifest_admits_more_than_4096_files_within_the_byte_quota(self):
-        with tempfile.TemporaryDirectory() as root:
-            runner = self.runner(root)
-            runner.kube_json = Mock(side_effect=Admitted)
-            command = request("shell")
-            digest = hashlib.sha256(b"").hexdigest()
-            command["files"] = [
-                {"file_id": str(uuid.UUID(int=index + 1)), "path": f"file-{index}",
-                 "scope": "working", "size": 0, "digest": digest}
-                for index in range(4097)
-            ]
-
-            with self.assertRaises(Admitted):
-                runner.accept(command)
 
     def stopped(self, kind):
         with tempfile.TemporaryDirectory() as root:
@@ -752,6 +690,7 @@ class VerificationTest(unittest.TestCase):
             def guard(_, action, **kwargs):
                 calls.append(action)
                 if action == 'cell_status' and calls.count(action) == 1:
+                    runner.proven = False
                     raise subprocess.TimeoutExpired('kubectl', 45)
                 return {'limits':{}, 'cell':{}, 'cell_status':{'status':'completed', 'exit_code':0, 'stdout':''},
                         'freeze':{'writer_frozen':True}, 'export':{'files':[]}}[action]
@@ -760,6 +699,7 @@ class VerificationTest(unittest.TestCase):
                 runner.reconcile_python(operation)
             self.assertEqual(record['status'], 'completed')
             self.assertTrue(record['writer_frozen'])
+            self.assertEqual(calls.count('cell'), 1)
             self.assertEqual(calls.count('cell_status'), 2)
             self.assertEqual(calls.count('limits'), 1)
 
@@ -1112,7 +1052,7 @@ class VerificationTest(unittest.TestCase):
 class CommandOutputTest(unittest.TestCase):
     def logs(self):
         stdout = io.StringIO()
-        with patch.object(collector.sys, "argv", ["collector.py", "logs", "1000", "final"]), \
+        with patch.object(collector.sys, "argv", ["profile_io.py", "logs", "1000", "final"]), \
                 contextlib.redirect_stdout(stdout):
             collector.logs(1000)
         captured = json.loads(stdout.getvalue())
@@ -1134,7 +1074,7 @@ class CommandOutputTest(unittest.TestCase):
                                 OUTPUT_LIMIT=64):
                 collector.append_output(b"abcdef")
                 stdout = io.StringIO()
-                with patch.object(collector.sys, "argv", ["collector.py", "logs", "3", "window"]), \
+                with patch.object(collector.sys, "argv", ["profile_io.py", "logs", "3", "window"]), \
                         contextlib.redirect_stdout(stdout):
                     collector.logs(3)
                 captured = json.loads(stdout.getvalue())
@@ -1148,7 +1088,7 @@ class CommandOutputTest(unittest.TestCase):
                                 OUTPUT_LIMIT=64):
                 collector.append_output("aébc".encode())
                 stdout = io.StringIO()
-                with patch.object(collector.sys, "argv", ["collector.py", "logs", "3", "window"]), \
+                with patch.object(collector.sys, "argv", ["profile_io.py", "logs", "3", "window"]), \
                         contextlib.redirect_stdout(stdout):
                     collector.logs(3)
                 captured = json.loads(stdout.getvalue())
@@ -1161,7 +1101,7 @@ class CommandOutputTest(unittest.TestCase):
                                 OUTPUT_LIMIT=64):
                 collector.append_output(b"a\x80b")
                 stdout = io.StringIO()
-                with patch.object(collector.sys, "argv", ["collector.py", "logs", "2", "window"]), \
+                with patch.object(collector.sys, "argv", ["profile_io.py", "logs", "2", "window"]), \
                         contextlib.redirect_stdout(stdout):
                     collector.logs(2)
                 captured = json.loads(stdout.getvalue())
@@ -1170,8 +1110,8 @@ class CommandOutputTest(unittest.TestCase):
     def test_python_preview_keeps_a_complete_utf8_tail_and_absolute_offset(self):
         import importlib
         with patch.dict("sys.modules", {"jupyter_client": Mock()}):
-            python_cells = importlib.import_module("python_cells")
-        offset, data = python_cells.output_window("aébc".encode(), 3)
+            journal_client = importlib.import_module("journal_client")
+        offset, data = journal_client.output_window("aébc".encode(), 3)
         self.assertEqual((offset, data.decode()), (3, "bc"))
 
     def test_short_output_is_returned_whole(self):
@@ -1210,7 +1150,7 @@ class DeadlineTest(unittest.TestCase):
             self.assertEqual(self.probe(root, {"cancelled": True, "deadline": 0}), 503)
             self.assertFalse((root / "deadline.expired").exists())
 
-    def watch(self, root, control, kind="shell", connections=0):
+    def watch(self, root, control, kind="document", connections=0):
         with patch.multiple(collector, CONTROL=root / "control.json", REQUEST=root / "request.json",
                             EXPIRED=root / "deadline.expired", OUTPUT=root / "output.bin",
                             OUTPUT_STATE=root / "output.state"):
@@ -1232,7 +1172,7 @@ class DeadlineTest(unittest.TestCase):
             root = Path(root)
             with patch.multiple(collector, CONTROL=root / "control.json", REQUEST=root / "request.json",
                                 EXPIRED=root / "deadline.expired"):
-                collector.save(collector.REQUEST, {"kind": "shell"})
+                collector.save(collector.REQUEST, {"kind": "document"})
                 collector.save(collector.CONTROL, {"deadline": time.monotonic() + 60, "cancelled": False})
                 collector.expire_if_late()
                 self.assertFalse((root / "deadline.expired").exists())
@@ -1250,8 +1190,8 @@ class DeadlineTest(unittest.TestCase):
             self.assertFalse((root / "deadline.expired").exists())
 
     def test_the_watcher_records_no_timeout_for_cancellations_or_python_sessions(self):
-        for control, kind in (({"deadline": 0, "cancelled": True}, "shell"),
-                              ({"deadline": time.monotonic() - 1, "cancelled": False}, "python")):
+        for control, kind in (({"deadline": 0, "cancelled": True}, "document"),
+                              ({"deadline": time.monotonic() - 1, "cancelled": False}, "journal")):
             with tempfile.TemporaryDirectory() as root:
                 root = Path(root)
                 self.assertTrue(self.watch(root, control, kind=kind, connections=1))
@@ -1267,7 +1207,7 @@ class DeadlineTest(unittest.TestCase):
                     if expired:
                         (root / "deadline.expired").touch()
                     stdout = io.StringIO()
-                    with patch.object(collector.sys, "argv", ["collector.py", "logs", "1000", "final"]), \
+                    with patch.object(collector.sys, "argv", ["profile_io.py", "logs", "1000", "final"]), \
                             contextlib.redirect_stdout(stdout):
                         collector.logs(1000)
                     self.assertEqual(json.loads(stdout.getvalue())["deadline_expired"], expired)
@@ -1306,7 +1246,7 @@ class StartStampTest(unittest.TestCase):
     def hydrate(self, root, incoming):
         stdout = io.StringIO()
         with patch.multiple(collector, CONTROL=root / "control.json", REQUEST=root / "request.json",
-                            ROOTS={"working": root / "work", "references": root, "received": root}), \
+                            ROOTS={"journal": root, "references": root}), \
                 patch.object(collector.sys, "stdin", io.StringIO(json.dumps(incoming))), \
                 contextlib.redirect_stdout(stdout):
             collector.hydrate()
@@ -1319,21 +1259,23 @@ class StartStampTest(unittest.TestCase):
             (root / "original").write_bytes(data)
             original = {"file_id": str(uuid.uuid4()), "path": "original", "scope": "references",
                         "size": len(data), "digest": hashlib.sha256(data).hexdigest()}
-            incoming = {"digest": "d", "kind": "shell", "code": "python -I /opt/aidash/extract.py 150",
+            incoming = {"digest": "d", "kind": "document", "code": "python -I /opt/aidash/extract.py 150",
                         "processes": 16, "files": [original], "working_bytes": 1024, "seconds": 180}
             self.assertTrue(self.hydrate(root, incoming)["accepted"])
             (root / "request.json").unlink()
-            (root / "work").mkdir()
-            (root / "work" / "big").write_bytes(data)
-            working = dict(original, path="big", scope="working")
+            journal = dict(original, path="journal.jsonl", scope="journal")
             with self.assertRaisesRegex(ValueError, "file integrity or quota"):
-                self.hydrate(root, dict(incoming, files=[working]))
+                self.hydrate(root, dict(incoming, kind="journal", files=[journal]))
+            with self.assertRaisesRegex(ValueError, "invalid profile input"):
+                self.hydrate(root, dict(incoming, files=[journal]))
 
     def test_a_repeated_hydrate_returns_the_original_start(self):
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
-            incoming = {"digest": "d", "kind": "shell", "code": "make test", "processes": 16,
-                        "files": [], "working_bytes": 1 << 20, "seconds": 60}
+            (root / "original").write_bytes(b"")
+            original = dict(scope="references", path="original", size=0, digest=hashlib.sha256(b"").hexdigest())
+            incoming = dict(digest="d", kind="document", processes=16, files=[original],
+                            working_bytes=1 << 20, seconds=60)
             first = self.hydrate(root, incoming)
             self.assertTrue(first["accepted"])
             self.assertIsInstance(first["started_at"], float)

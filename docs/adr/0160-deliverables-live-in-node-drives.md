@@ -27,3 +27,61 @@ Node files can outlive a Thread and be found by meaning. The Drive's history sto
 ## Amendment (2026-12-02, #1241)
 
 [ADR 0182](0182-drive-publication-checks-what-was-read-and-merges-by-file-kind.md): publications that carry read dependencies are also checked for what they read, and conflicting paths are merged by file kind where possible.
+
+## Amendment on 2026-12-16 for index publication and repeat charges
+
+Pin each build to a set of input versions. Store completed work and
+progress separately from searchable results. A single passage cannot
+establish that a document is complete. Publish a complete build at once
+and take later changes into the next build. Keep the previous index
+available. Always check the file version, deletion and access before
+returning a result. A changed file may be absent until the next build.
+
+Keep paid computation outside the transaction that publishes the result.
+After a lost response, look for a durable result or a safe way to replay
+the request. If another charge is possible, require separate confirmation
+for just the affected portion, even below the ordinary USD 10 threshold.
+Keep the original estimate and Budget checks. Unknown spend stays unknown.
+An earlier estimate, a duplicate click or a stale client cannot authorize
+a new paid attempt.
+
+While confirmation is pending, pause all new paid calls for that request.
+For a Tenant switch, this covers both Drive and Thread work for the same
+settings revision. Continuing to pay for other parts could waste money
+if the requester later declines. Save replies already in flight. Free checks and
+independent requests can continue. Release database connections and worker
+slots while waiting. Before resuming, reconcile late replies and recheck
+authority and Budgets. Consent covers one retry of the affected portion.
+
+### A Drive publication
+
+Only the requester can confirm a repeat charge. If the requester declines
+or loses the required access, end that indexing request. If access cannot
+be verified, keep it pending. Preserve the files, published index, saved
+work and spending evidence under their usual access and retention rules.
+A later request cannot bypass confirmation by using a new request ID.
+
+### A Tenant Embedding Switch
+
+Any administrator who currently has authority to switch the Tenant model
+can confirm a repeat charge for a pending switch, even if someone else
+started it. Check authority at confirmation and record the actor, settings
+revision, affected inputs and attempt. The ordinary host command that
+confirms a model change grants no consent to repeat a charge. This consent
+is also separate from the
+[Memory acknowledgement](0126-every-agent-has-a-built-in-memory-on-its-own-model-admitted-without-a-person.md).
+
+An explicit refusal cancels only the pending switch identified by that
+settings revision. No answer leaves the switch pending. Show the affected
+switch before asking for a decision. Verify the actor and revision again
+when recording it. A late answer cannot affect a later switch to the same
+model. Keep the active model and the records of calls already sent.
+Neither cancellation nor a late reply can publish a cancelled build.
+
+Use a short transaction to record who owns the build and when to retry it.
+Release the job lock before rebuilding Thread indexes. Retain the required
+source authority. Check the settings revision, active sources and all
+required replacement indexes again before activating them together.
+Keep searches on the current model until then. An unfinished personal
+publication is outside the set of ready Drive publications. Reference
+Documents keep the model pinned to the Agent version.

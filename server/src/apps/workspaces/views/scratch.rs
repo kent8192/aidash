@@ -246,3 +246,15 @@ pub async fn discard_layer(
 ) -> ViewResult<Response> {
 	crate::http::json(execute(&runtime, actor, Operation::DiscardLayer(id, layer)).await)
 }
+#[post(
+	"/api/scratch-spaces/{id}/task-layers/{layer}/save-again",
+	name = "scratch-task-layer-save-again",
+	auth = "protected"
+)]
+pub async fn save_layer_again(
+	#[inject] runtime: Federation,
+	#[inject] actor: Actor,
+	Path((id, layer)): Path<(Uuid, Uuid)>,
+) -> ViewResult<Response> {
+	crate::http::json(execute(&runtime, actor, Operation::SaveLayerAgain(id, layer)).await)
+}

@@ -13,6 +13,7 @@ use crate::{
 		bindings::{
 			AgentBindings, BindingKind, BindingSnapshot, BundleConfig, DEFAULT_TOOLS,
 			EXPOSURE_TOOLS, QualifiedRef, REQUIRED_TOOLS, SKILL_ASSET_READ, SKILL_TOOLS,
+			current_skill_tool,
 		},
 		rules,
 	},
@@ -502,6 +503,7 @@ pub fn catalog(
 				let mut members = Vec::new();
 				expand_bundle(
 					&definitions,
+					&snapshot.agent.registry_deployment,
 					&binding.target,
 					&binding.members,
 					&mut BTreeSet::new(),
@@ -1127,6 +1129,7 @@ fn is_exposed(capability: &Capability, state: &ExposureState) -> bool {
 
 fn expand_bundle(
 	definitions: &BTreeMap<&QualifiedRef, &Entry>,
+	node: &str,
 	target: &QualifiedRef,
 	selected: &[String],
 	ancestry: &mut BTreeSet<QualifiedRef>,
@@ -1143,12 +1146,13 @@ fn expand_bundle(
 		.members
 		.into_iter()
 		.filter(|member| selected.is_empty() || selected.contains(&member.id))
+		.map(|member| current_skill_tool(node, member))
 	{
 		if definitions
 			.get(&member)
 			.is_some_and(|entry| entry.kind == "bundle")
 		{
-			expand_bundle(definitions, &member, &[], ancestry, members)?;
+			expand_bundle(definitions, node, &member, &[], ancestry, members)?;
 		} else {
 			members.push(member);
 		}

@@ -8,6 +8,8 @@ use reinhardt::test::fixtures::server::TestServerGuard;
 use upstream_fixtures::{reply, upstream};
 #[path = "support/fixtures.rs"]
 mod common;
+#[path = "support/management.rs"]
+mod management;
 use aidash_server::{
 	config::Config,
 	domain::*,
@@ -2741,4 +2743,81 @@ mod inference_usage;
 fn outbox_store(#[from(common::runtime)] runtime: common::RuntimeFuture) -> StoreFuture {
 	let node = format!("aidash://outbox-{}", Uuid::new_v4().simple());
 	store(&node, runtime)
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn local_run_admission_yields_to_an_uncommitted_terminal_transition(
+	#[future(awt)]
+	#[from(store)]
+	_store_fixture: StoreFixture,
+) {
+	use aidash_server::database::native;
+	use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
+	use tokio::time::{Duration, timeout};
+
+	let (store, url, schema) = _store_fixture.parts();
+	let registry = Registry::new(store.pool.clone(), &store.deployment).unwrap();
+	let agent = seed(&registry).await;
+	let owner = qualified_agent(
+		&aidash_domain::nodes::NodeAddress::derived(store.deployment.as_str(), "acme"),
+		&agent.id,
+		&agent.version,
+	);
+	let thread = store
+		.create_thread(&ACME, "alice", "Admission")
+		.await
+		.unwrap();
+	for commit in [true, false] {
+		let task = store
+			.create_task(&ACME, thread.id, &new_task(), "alice", None)
+			.await
+			.unwrap();
+		let mut ending = store.control_pool.begin(&ACME).await.unwrap();
+		// Fire the terminal gate with no Run to lock. Inserting the first Run
+		// must participate even though task_executions has no local Task FK.
+		let change = native::query(
+			&Query::update()
+				.table("tasks")
+				.value("status", "CANCELLED")
+				.value("owner", "alice")
+				.value("revision", task.revision + 1)
+				.and_where(Expr::col("id").eq(Expr::value(task.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *ending)
+		.await
+		.unwrap();
+		assert_eq!(change.rows_affected(), 1);
+		let claim = || store.claim(&ACME, task.id, task.revision, &owner, &agent);
+		let error = timeout(Duration::from_secs(5), claim())
+			.await
+			.unwrap()
+			.unwrap_err();
+		assert!(error.has_database_code("55P03"), "{error:?}");
+		if commit {
+			ending.commit().await.unwrap();
+			assert!(matches!(
+				claim().await,
+				Err(aidash_server::Error::Conflict(_))
+			));
+			assert_eq!(
+				store.task(&ACME, task.id).await.unwrap().status,
+				TaskStatus::Cancelled
+			);
+		} else {
+			ending.rollback().await.unwrap();
+			claim().await.unwrap();
+			assert!(matches!(
+				claim().await,
+				Err(aidash_server::Error::Conflict(_))
+			));
+		}
+		let runs = store.runs(&ACME).await.unwrap();
+		assert_eq!(
+			runs.iter().filter(|run| run.task_id == task.id).count(),
+			usize::from(!commit)
+		);
+	}
+	cleanup(store, &url, &schema).await;
 }

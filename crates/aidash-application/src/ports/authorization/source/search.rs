@@ -78,6 +78,14 @@ pub trait SemanticSearchScope: Send {
 		}
 		Ok(None)
 	}
+	/// Commit the description lease before the query embedding (ADR 0224).
+	async fn leave(&mut self) -> Result<()> {
+		Ok(())
+	}
+	/// Come back after the embedding with the authority checked again.
+	async fn reenter(&mut self) -> Result<()> {
+		Ok(())
+	}
 	/// Finish the original credential transaction and durable audit before a fresh authority lease.
 	async fn finish(self, result: Result<Receipt>) -> Result<Receipt>;
 }

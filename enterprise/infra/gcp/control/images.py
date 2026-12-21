@@ -76,9 +76,15 @@ def main():
             )
         # The sandbox image runs the source's admission probe for the trusted
         # Runner, which accepts only this evidence contract (runner/control.py).
-        probe = args.source / "runner/probe.py"
+        probe = args.source / "runner/admission_probe.py"
+        if not probe.exists():
+            probe = args.source / "runner/probe.py"
         if args.kind == "sandbox" and (
-            not probe.is_file() or f'"{SANDBOX_PROBE_PROTOCOL}"' not in probe.read_text()
+            not probe.is_file()
+            or not re.search(
+                rf"""^PROTOCOL[ \t]*=[ \t]*(['"]){re.escape(SANDBOX_PROBE_PROTOCOL)}\1[ \t]*$""",
+                probe.read_text(), re.MULTILINE,
+            )
         ):
             raise SystemExit(
                 f"Selected source's sandbox admission probe does not speak {SANDBOX_PROBE_PROTOCOL}"

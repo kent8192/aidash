@@ -342,5 +342,77 @@ class PodWiringTest(unittest.TestCase):
                 preview_ingress_from_legacy([self._policy([{'protocol': 'TCP', 'port': 3000}, second])])
 
 
+class McpBridgeTest(unittest.TestCase):
+    @staticmethod
+    def _load_mcp_bridge():
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            'mcp_bridge', Path(__file__).resolve().with_name('browser') / 'mcp_bridge.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_static_helper_cli_and_rejection_without_capability(self):
+        from unittest.mock import patch
+        mcp_bridge = self._load_mcp_bridge()
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / 'aidash-pod-helper'
+            manifest = Path(directory) / 'manifest.json'
+            binary.write_text("""#!/usr/bin/env python3
+import json, sys
+assert sys.argv[1:3] == ['mcp', 'call']
+request = json.loads(sys.stdin.buffer.readline())
+print(json.dumps({'message': {'result': {'content': [
+    {'type': 'text', 'text': request['params']['name']}]}}}))
+""")
+            binary.chmod(0o700)
+            with patch.object(mcp_bridge, 'BINARY', str(binary)), patch.object(mcp_bridge, 'MANIFEST', str(manifest)):
+                manifest.write_text('{"protocol_version":"2.1.0","capabilities":["mcp_session"]}')
+                self.assertEqual(mcp_bridge.command(), [str(binary), 'mcp'])
+                reply = mcp_bridge.load_mcp_session().call(
+                    's', {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                          'params': {'name': 'browser_snapshot', 'arguments': {}}}, 10)
+                self.assertEqual(reply['result']['content'], [{'type': 'text', 'text': 'browser_snapshot'}])
+                manifest.write_text('{"protocol_version":"2.1.0","capabilities":[]}')
+                with self.assertRaisesRegex(ValueError, 'capability'):
+                    mcp_bridge.load_mcp_session()
+
+    def test_legacy_missing_mount_uses_packaged_bridge_for_serve_and_call(self):
+        import os
+        import sys
+        import time
+        from unittest.mock import patch
+        mcp_bridge = self._load_mcp_bridge()
+
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, AIDASH_MCP_SESSION_MODULE='/missing'):
+            argv = mcp_bridge.command()
+            self.assertEqual(argv[0], '/.aidash-helpers/loader')
+            self.assertEqual(Path(argv[-1]), Path(__file__).resolve().with_name('mcp_session.py'))
+            path = os.path.join(directory, 's')
+            server = """import sys,json
+for line in sys.stdin:
+    message = json.loads(line)
+    if 'id' in message:
+        print(json.dumps(dict(jsonrpc='2.0', id=message['id'], result=message['method'])), flush=True)
+"""
+            config = dict(command=[sys.executable, '-c', server], install='', env={}, plugin_data='.')
+            process = subprocess.Popen([sys.executable, '-I', argv[-1], 'serve', path, json.dumps(config)], cwd=directory)
+            try:
+                module = mcp_bridge.load_mcp_session()
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and process.poll() is None:
+                    try:
+                        if os.path.exists(path) and module.ping(path):
+                            break
+                    except (FileNotFoundError, ConnectionRefusedError):
+                        pass
+                    time.sleep(.02)
+                response = module.call(path, dict(jsonrpc='2.0', id=2, method='tools/list'), 5)
+                self.assertEqual(response['result'], 'tools/list')
+            finally:
+                process.terminate()
+                process.wait(timeout=10)
+
+
 if __name__ == '__main__':
     unittest.main()

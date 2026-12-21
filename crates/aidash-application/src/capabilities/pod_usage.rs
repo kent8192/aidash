@@ -1,6 +1,6 @@
 //! Deliver complete provider allocations independently of execution authority.
+use crate::ports::capabilities::runner::allocation_digest;
 use crate::{Error, Result, ports::capabilities::pod_usage::*, usage::PodTime};
-use aidash_runner_protocol::canonical::allocation_digest;
 use chrono::{DateTime, Utc};
 use std::collections::BTreeSet;
 use uuid::Uuid;

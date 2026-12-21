@@ -5,7 +5,7 @@ use crate::apps::{
 		repositories::inference,
 	},
 	federation::remote::models::Delegation,
-	identity::models::{AuthorizationExecution, AuthorizationRunOutput},
+	identity::models::AuthorizationExecution,
 	workspaces::models::{Task as TaskRecord, Thread},
 };
 use aidash_application::{Result, ports::transactions::mutation::MutationScope};
@@ -73,9 +73,12 @@ impl MutationScope for Scope<'_> {
 			.map_err(Into::into)
 	}
 	async fn record_output(&mut self, run: Uuid, thread: Uuid, kind: &str, id: Uuid) -> Result<()> {
-		AuthorizationRunOutput::record(self.0, run, thread, kind, id)
-			.await
-			.map_err(Into::into)
+		let audience = crate::store::Store::resolve_run_audience(self.0, Some(run), thread).await?;
+		crate::apps::identity::services::run_inputs::publish_output(
+			self.0, run, thread, kind, id, audience,
+		)
+		.await?;
+		Ok(())
 	}
 	async fn lock_run(&mut self, id: Uuid) -> Result<(RawRun, bool)> {
 		require_subnode_writable(self.0, "run", id).await?;

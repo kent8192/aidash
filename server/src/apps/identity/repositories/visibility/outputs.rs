@@ -27,11 +27,7 @@ impl LocalOutputScope for Reads<'_> {
 			.state_producers(thread, kind, id)
 			.or_else(|| self.access.read_lookups.producers(thread, kind, id))
 		{
-			return self
-				.access
-				.producers_to_check(thread, producers)
-				.await
-				.map_err(Into::into);
+			return Ok(producers);
 		}
 		let result: NativeResult<Vec<Uuid>> = async {
 			let this = &mut *self.access;
@@ -64,7 +60,7 @@ impl LocalOutputScope for Reads<'_> {
 				.scalar_all(&mut **this.tx)
 				.await?
 			};
-			this.producers_to_check(thread, producers).await
+			Ok(producers)
 		}
 		.await;
 		result.map_err(Into::into)
@@ -77,6 +73,7 @@ impl OutputScope for Reads<'_> {
 		let Some(_visit) = self.access.output_visit(grant) else {
 			return Ok(true);
 		};
+		let _recheck = aidash_harness::execution::timings::read_recheck();
 		let walk = self
 			.access
 			.begin_read_walk(DecisionOwner::RemoteGrant(grant), outermost);
@@ -142,10 +139,7 @@ impl LocalOutputScope for NativeReads<'_> {
 				.await?
 			}
 		};
-		self.access
-			.producers_to_check(thread, producers)
-			.await
-			.map_err(Into::into)
+		Ok(producers)
 	}
 	async fn producer_reads_visible(&mut self, run: Uuid) -> Result<bool> {
 		Box::pin(self.access.run_reads_visible(run))

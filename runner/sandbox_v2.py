@@ -31,6 +31,8 @@ def run_admission_probe(root, docker_enabled, kind, targets):
         raise OSError(ctypes.get_errno(), 'prctl')
     if kind in ('user', 'user-fork'):
         return user_probe.probe(check_forks=not docker_enabled)
+    if kind == 'storage':
+        return user_probe.storage_probe('/.aidash-storage-' + str(os.getpid()))
     if kind == 'network':
         return network_probe.probe(json.loads(targets), docker_enabled)
     raise ValueError('invalid probe kind')
@@ -834,11 +836,11 @@ if __name__ == '__main__':
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from files_v2 import FileService, file_error, run_bounded
         try:
-            request = json.loads(sys.stdin.buffer.read(2 * 1048576 + 1))
-            service = FileService(SCRATCH_ROOT, '/scratch-system/file-writes')
             operation = sys.argv[2]
             if operation not in ('read', 'search', 'write', 'manifest', 'patch', 'clear_thread', 'usage'):
                 raise ValueError('invalid file operation')
+            request = json.loads(sys.stdin.buffer.read((16 if operation == 'patch' else 2) * 1048576 + 1))
+            service = FileService(SCRATCH_ROOT, '/scratch-system/file-writes')
             result = {'result': run_bounded(service, operation, request)}
         except (ValueError, KeyError, TypeError, OSError) as error:
             result = {'error': file_error(error)}

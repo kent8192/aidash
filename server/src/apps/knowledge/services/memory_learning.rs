@@ -474,9 +474,34 @@ pub(crate) struct AuthorizedDuty {
 	pub charge: identity::budgets::Charge,
 }
 
+/// Check both authority and budget before admitting new work.
+pub(crate) async fn authorize_duty(
+	store: &Store,
+	access: &mut Access,
+	node: &NodeName,
+	pin: &DutyPin,
+) -> Result<AuthorizedDuty> {
+	let duty = duty_authority(store, access, node, pin).await?;
+	let (gate, covering) =
+		identity::budgets::gate_for(&mut *access.tx, &duty.charge, Utc::now()).await?;
+	identity::budgets::admit(gate)?;
+	if matches!(&duty.payer, Payer::OpenRouter { .. })
+		&& !covering.iter().any(|budget| {
+			matches!(
+				budget.definition.scope,
+				aidash_domain::budgets::Scope::Duty { duty_id } if duty_id == pin.duty
+			)
+		}) {
+		return Err(Error::Forbidden);
+	}
+	Ok(duty)
+}
+
+/// Publication rechecks live authority even if the completed call spent the
+/// remaining Budget. Models::admit_reserved gates each subsequent dispatch.
 /// Recheck one enrollment under a shared lock held through dispatch and fact
 /// admission. A settings update takes an exclusive lock and expires old jobs.
-pub(crate) async fn authorize_duty(
+pub(crate) async fn duty_authority(
 	store: &Store,
 	access: &mut Access,
 	node: &NodeName,
@@ -525,18 +550,6 @@ pub(crate) async fn authorize_duty(
 		root_subject: requester,
 		duty: pin.duty,
 	};
-	let (gate, covering) =
-		identity::budgets::gate_for(&mut *access.tx, &charge, Utc::now()).await?;
-	identity::budgets::admit(gate)?;
-	if matches!(&payer, Payer::OpenRouter { .. })
-		&& !covering.iter().any(|budget| {
-			matches!(
-				budget.definition.scope,
-				aidash_domain::budgets::Scope::Duty { duty_id } if duty_id == pin.duty
-			)
-		}) {
-		return Err(Error::Forbidden);
-	}
 	Ok(AuthorizedDuty {
 		external_scopes: selection.external_scopes,
 		pin: pin.clone(),

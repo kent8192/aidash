@@ -91,6 +91,23 @@ pub trait TaskPodDirectory: Send + Sync {
 	/// (ADR 0195): extend the live lease of every Task Pod still `provisioning`
 	/// for `space`. A lease that already lapsed is never revived.
 	async fn extend_staging_leases(&self, space: uuid::Uuid) -> Result<()>;
+
+	/// Whether the server saw this placement's Pod run (#1731: a command runs
+	/// only on a Pod the server saw Running). Never waits.
+	async fn pod_start(&self, _placement: &TaskPlacement) -> Result<PodStart> {
+		Ok(PodStart::Running)
+	}
+}
+
+/// What the server saw of a placed Task Pod (#1731).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PodStart {
+	/// The server saw it Running.
+	Running,
+	/// Still Provisioning: ask again later.
+	Starting,
+	/// This generation will not run: another replaced it, or it stopped.
+	Replaced,
 }
 
 /// Publish a manifest only against the current version observed by its author.
