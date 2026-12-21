@@ -30,6 +30,18 @@ pub struct ThreadEvent {
 	pub duty_event: Option<serde_json::Value>,
 }
 
+impl ThreadEvent {
+	/// Task statuses that end a team or handoff wait (#2008).
+	pub const WAIT_ENDING_STATUSES: [&'static str; 5] =
+		["COMPLETED", "FAILED", "CANCELLED", "ABANDONED", "BLOCKED"];
+
+	pub fn ends_wait_for(&self, task: Uuid) -> bool {
+		self.duty_event.is_none()
+			&& self.task_id == task
+			&& Self::WAIT_ENDING_STATUSES.contains(&self.status.as_str())
+	}
+}
+
 /// The Thread task changes a waiting Run is told about.
 #[derive(Debug, Clone, Default)]
 pub struct ThreadEvents {

@@ -308,10 +308,6 @@ impl<E: Executor> Scope<E> {
 	}
 }
 
-/// Terminal task statuses that can end a team wait.
-const TEAM_WAIT_ENDING_STATUSES: [&str; 5] =
-	["COMPLETED", "FAILED", "CANCELLED", "ABANDONED", "BLOCKED"];
-
 /// Matches `run_activations` rows whose `reason = 'duty_event:<uuid>'` can be
 /// returned by `duty_events::event` for the same Run and tenant. The regex
 /// guard inside `CASE` keeps `::uuid` from evaluating on malformed text.
@@ -369,20 +365,16 @@ pub(crate) fn deliverable_duty_event_condition() -> SimpleExpr {
 		.into()
 }
 
-/// Shared `run_activations` filter for `WaitingState::TaskWait` with
-/// `team_wait == true` (#1418 decision 4, #2008). Both
-/// `scheduling::team_event_after` and `agent::workspace_events` (including its
-/// `dropped` count query) call this helper so wake eligibility and event
-/// retrieval cannot diverge.
+pub(crate) fn terminal_task_reasons(task: Uuid) -> [String; 5] {
+	aidash_application::ports::execution::ThreadEvent::WAIT_ENDING_STATUSES
+		.map(|status| format!("thread_task:{task}:{status}"))
+}
+
+/// Both the scheduler and the worker use this filter for the watched Tasks.
 pub(crate) fn team_wait_event_condition(tasks: &[Uuid]) -> Condition {
 	let mut reasons = Condition::any().add(deliverable_duty_event_condition());
-	for task in tasks {
-		for status in TEAM_WAIT_ENDING_STATUSES {
-			reasons = reasons.add(
-				Expr::col((Alias::new("run_activations"), Alias::new("reason")))
-					.eq(format!("thread_task:{task}:{status}")),
-			);
-		}
+	for &task in tasks {
+		reasons = reasons.add(Expr::col("reason").is_in(terminal_task_reasons(task)));
 	}
 	reasons
 }

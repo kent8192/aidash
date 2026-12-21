@@ -173,7 +173,7 @@ impl Harness {
 			.team_event_after(
 				self.record.id,
 				self.cursor,
-				&self.decoded.recovery.team_tasks,
+				&self.decoded.recovery.watched_tasks().unwrap(),
 			)
 			.await
 			.unwrap();
@@ -546,7 +546,7 @@ async fn team_wait_with_empty_team_tasks_ignores_thread_task_events(
 
 #[rstest]
 #[tokio::test]
-async fn team_wait_takes_precedence_when_handoff_task_is_also_set(
+async fn team_wait_delivers_a_member_and_a_later_handoff_together(
 	#[future] database: DatabaseFixture,
 	run: Record,
 ) {
@@ -557,7 +557,8 @@ async fn team_wait_takes_precedence_when_handoff_task_is_also_set(
 	let member_gen = h
 		.push_activation(&format!("thread_task:{member}:FAILED"))
 		.await;
-	h.push_activation(&format!("thread_task:{handoff}:COMPLETED"))
+	let handoff_gen = h
+		.push_activation(&format!("thread_task:{handoff}:COMPLETED"))
 		.await;
 	for _ in 0..40 {
 		h.push_activation(&format!("thread_task:{}:CANCELLED", Uuid::new_v4()))
@@ -575,7 +576,69 @@ async fn team_wait_takes_precedence_when_handoff_task_is_also_set(
 			.iter()
 			.map(|event| (event.generation, event.task_id, event.status.as_str()))
 			.collect::<Vec<_>>(),
-		vec![(member_gen, member, "FAILED")]
+		vec![
+			(member_gen, member, "FAILED"),
+			(handoff_gen, handoff, "COMPLETED")
+		]
+	);
+}
+
+#[rstest]
+#[case::mixed(true)]
+#[case::handoff_only(false)]
+#[tokio::test]
+async fn a_pending_handoff_wakes_only_for_its_terminal_event(
+	#[future] database: DatabaseFixture,
+	run: Record,
+	#[case] team_wait: bool,
+) {
+	let child = Uuid::new_v4();
+	let h = Harness::new(database.await, run, team_wait, vec![], Some(child)).await;
+	h.push_activation(&format!("thread_task:{child}:RUNNING"))
+		.await;
+	h.push_activation(&format!("thread_task:{}:COMPLETED", Uuid::new_v4()))
+		.await;
+	assert!(h.team_event_after().await.is_none());
+	assert!(h.workspace_events().await.events.is_empty());
+
+	let generation = h
+		.push_activation(&format!("thread_task:{child}:COMPLETED"))
+		.await;
+	assert!(h.team_event_after().await.is_some());
+	let events = h.workspace_events().await;
+	assert_eq!(events.events.len(), 1);
+	assert_eq!(events.events[0].generation, generation);
+	assert_eq!(events.events[0].task_id, child);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_full_team_window_keeps_the_pending_handoff_and_counts_the_displaced_member(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	let child = Uuid::new_v4();
+	let members: Vec<_> = (0..32).map(|_| Uuid::new_v4()).collect();
+	let h = Harness::new(database.await, run, true, members.clone(), Some(child)).await;
+	let first = h
+		.push_activation(&format!("thread_task:{child}:COMPLETED"))
+		.await;
+	for member in &members {
+		h.push_activation(&format!("thread_task:{member}:FAILED"))
+			.await;
+	}
+
+	let events = h.workspace_events().await;
+	assert_eq!(events.dropped, 1);
+	assert_eq!(events.events.len(), 32);
+	assert_eq!(events.events[0].generation, first);
+	assert_eq!(events.events[0].task_id, child);
+	assert_eq!(
+		events.events[1..]
+			.iter()
+			.map(|event| event.task_id)
+			.collect::<Vec<_>>(),
+		members[1..]
 	);
 }
 

@@ -126,21 +126,11 @@ impl ExecutionStore for RunStore {
 		use reinhardt::query::{
 			Alias, Expr, ExprTrait, Func, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 		};
-		// Mirror `activation::due` (#1418 decision 4, #2008): `team_wait` takes
-		// precedence over `handoff_task`, and both the window query and the
-		// `dropped` count query share the exact same `reasons` predicate.
-		let reasons = if run.recovery.team_wait {
-			scheduling::team_wait_event_condition(&run.recovery.team_tasks)
+		let reasons = if let Some(tasks) = run.recovery.watched_tasks() {
+			scheduling::team_wait_event_condition(&tasks)
 		} else {
-			let task_events = match run.recovery.handoff_task {
-				Some(task) => format!("thread_task:{task}:%"),
-				None => "thread_task:%".to_owned(),
-			};
 			reinhardt::query::Condition::any()
-				.add(
-					Expr::col((Alias::new("run_activations"), Alias::new("reason")))
-						.like(task_events),
-				)
+				.add(Expr::col("reason").like("thread_task:%"))
 				.add(scheduling::deliverable_duty_event_condition())
 		};
 		let mut query = Query::select();
@@ -159,22 +149,53 @@ impl ExecutionStore for RunStore {
 			.fetch_all(&sql, convert_values(values))
 			.await
 			.map_err(crate::Error::from)?;
+		let decode = |row: reinhardt::db::backends::Row| -> crate::Result<(i64, String)> {
+			Ok((
+				row.get("generation")
+					.map_err(reinhardt::core::exception::Error::from)?,
+				row.get("reason")
+					.map_err(reinhardt::core::exception::Error::from)?,
+			))
+		};
+		let mut rows = rows
+			.into_iter()
+			.map(decode)
+			.collect::<crate::Result<Vec<_>>>()?;
 		let window_full = rows.len() as u64 == THREAD_EVENT_WINDOW;
-		let mut oldest_generation = None;
+		let oldest_generation = rows.last().map(|row| row.0);
+		// A handoff remains pending until its own result is consumed. Reserve
+		// a slot if other eligible changes filled the entire window first.
+		if window_full
+			&& let Some(child) = run.recovery.handoff_task
+			&& let Some(oldest) = oldest_generation
+		{
+			let terminal = scheduling::terminal_task_reasons(child);
+			if !rows.iter().any(|(_, reason)| terminal.contains(reason)) {
+				let (sql, values) = Query::select()
+					.columns([Alias::new("generation"), Alias::new("reason")])
+					.from(Alias::new("run_activations"))
+					.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+					.and_where(Expr::col("generation").gt(Expr::value(after)))
+					.and_where(Expr::col("generation").lt(Expr::value(oldest)))
+					.and_where(Expr::col("reason").is_in(terminal))
+					.order_by(Alias::new("generation"), Order::Desc)
+					.limit(1)
+					.build(PostgresQueryBuilder);
+				if let Some(row) = tx
+					.fetch_optional(&sql, convert_values(values))
+					.await
+					.map_err(crate::Error::from)?
+				{
+					rows.pop();
+					rows.push(decode(row)?);
+				}
+			}
+		}
 		let mut events = Vec::with_capacity(rows.len());
 		// A Task may be reopened and fail again before this wake. Only its
 		// newest activation can refer to the Task's current completion key.
 		let mut seen = std::collections::BTreeSet::new();
-		for row in rows {
-			let generation: i64 = row
-				.get("generation")
-				.map_err(reinhardt::core::exception::Error::from)
-				.map_err(crate::Error::from)?;
-			oldest_generation = Some(generation);
-			let reason: String = row
-				.get("reason")
-				.map_err(reinhardt::core::exception::Error::from)
-				.map_err(crate::Error::from)?;
+		for (generation, reason) in rows {
 			if let Some(event) =
 				crate::apps::workspaces::repositories::duty_events::event_of_activation(&reason)
 			{
@@ -256,10 +277,8 @@ impl ExecutionStore for RunStore {
 			});
 		}
 		events.reverse();
-		// The window holds the newest events, and the caller moves its cursor to
-		// the newest one it got. Whatever lies between the cursor and the oldest
-		// event returned is never delivered, so count exactly that: an event
-		// committed since the first query is newer and comes with the next wake.
+		// Count before the original window. Swapping in an older handoff
+		// displaces exactly one event, so the number dropped is unchanged.
 		let mut dropped = 0;
 		if window_full && let Some(oldest) = oldest_generation {
 			let (sql, values) = Query::select()
