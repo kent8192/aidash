@@ -10,8 +10,8 @@ use aidash_application::{
 	ports::{blob_store::memory::MemoryBlobStore, capabilities::runner::RunnerTransport},
 	scratch::space_base::TaskPlacement,
 };
-use aidash_runner_protocol::canonical::canonical_json;
 use aidash_domain::scratch::lifecycle::CheckpointKey;
+use aidash_runner_protocol::canonical::canonical_json;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, extract::OriginalUri, routing::post};
 use std::num::NonZeroU64;
