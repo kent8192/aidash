@@ -30,6 +30,7 @@ HISTORY_METHODS = {'session/prompt', 'session/update', 'session/request_permissi
                    'terminal/kill', 'terminal/release'}
 LABEL = 'aidash-external-agent'
 ADAPTERS = '/opt/aidash/adapters/node_modules/.bin'
+ACP = '/usr/local/bin/aidash-acp'
 SIGN_IN_SCRIPT = '/opt/aidash/account_sign_in.py'
 
 
@@ -261,6 +262,27 @@ class PermissionRelay:
                 entry['state'] = 'closed'
             if waiting:
                 self.jobs.write(record)
+
+
+def rust_helpers(probe):
+    # The positional-only binary exits 1 (argument count) without stdout.
+    if probe.returncode == 1 and not probe.stdout.strip():
+        return False
+    if probe.returncode == 0:
+        manifest = json.loads(probe.stdout)
+        if isinstance(manifest, dict):
+            caps = manifest.get('capabilities')
+            version = manifest.get('protocol_version')
+            if (isinstance(version, str) and re.fullmatch(r'1(?:\.(?:0|[1-9][0-9]*)){2}', version)
+                    and all(int(n) <= 0xffffffff for n in version.split('.'))
+                    and isinstance(caps, list) and all(isinstance(c, str) for c in caps)
+                    and {'account_sign_in', 'job_files', 'acp_process'}.issubset(caps)):
+                return True
+    raise RuntimeError('Incompatible ACP job image')
+
+
+def sign_in_command(record):
+    return [ACP, 'account-sign-in'] if record.get('rust_helpers') else ['/usr/bin/python3', SIGN_IN_SCRIPT]
 
 
 class ExternalAgentJobs:
@@ -502,9 +524,9 @@ class ExternalAgentJobs:
         return operation, name, record
 
     def auth_challenge(self, operation):
-        operation, name, _ = self._active_auth_pod(operation)
+        operation, name, record = self._active_auth_pod(operation)
         probe = self.runner.kube(
-            ['exec', name, '-c', 'acp', '--', '/usr/bin/python3', SIGN_IN_SCRIPT, '--read-challenge'],
+            ['exec', name, '-c', 'acp', '--', *sign_in_command(record), '--read-challenge'],
             timeout=5, check=False,
         )
         if probe.returncode == 2:
@@ -524,9 +546,9 @@ class ExternalAgentJobs:
     def deliver_auth_callback(self, operation, callback_url):
         if not isinstance(callback_url, str) or not 0 < len(callback_url) <= 8192:
             raise Rejected(400, 'invalid External Agent callback URL')
-        _, name, _ = self._active_auth_pod(operation)
+        _, name, record = self._active_auth_pod(operation)
         result = self.runner.kube(
-            ['exec', '-i', name, '-c', 'acp', '--', '/usr/bin/python3', SIGN_IN_SCRIPT, '--deliver-callback'],
+            ['exec', '-i', name, '-c', 'acp', '--', *sign_in_command(record), '--deliver-callback'],
             canonical({'callback_url': callback_url}), timeout=15, check=False,
         )
         if result.returncode == 1:
@@ -714,9 +736,10 @@ class ExternalAgentJobs:
         threading.Thread(target=self.run, args=(profile, operation), daemon=True).start()
 
     @staticmethod
-    def file_helper(name, action, entry=None):
-        command = ['exec', '-i', name, '-c', 'acp', '--', '/usr/bin/python3',
-                   '/opt/aidash/external_agent_files.py', action]
+    def file_helper(name, record, action, entry=None):
+        helper = ([ACP, 'files'] if record.get('rust_helpers')
+                  else ['/usr/bin/python3', '/opt/aidash/external_agent_files.py'])
+        command = ['exec', '-i', name, '-c', 'acp', '--', *helper, action]
         if entry is not None:
             command.extend((entry['path'], str(entry['size']), entry['digest']))
         return command
@@ -725,10 +748,10 @@ class ExternalAgentJobs:
         for entry in record.get('files', []):
             source = self.file_dir(record['operation_id'], 'inputs') / entry['id']
             with source.open('rb') as stream:
-                self.runner.kube_file(self.file_helper(name, 'stage', entry), source=stream, timeout=90)
+                self.runner.kube_file(self.file_helper(name, record, 'stage', entry), source=stream, timeout=90)
 
     def collect(self, name, record):
-        result = self.runner.kube(self.file_helper(name, 'manifest'))
+        result = self.runner.kube(self.file_helper(name, record, 'manifest'))
         if len(result.stdout) > 2 * MAX_REQUEST:
             raise Rejected(413, 'External Agent artifact manifest size limit')
         observed = json.loads(result.stdout)
@@ -743,7 +766,7 @@ class ExternalAgentJobs:
         for entry in artifacts:
             target = directory / entry['id']
             with target.open('wb') as stream:
-                self.runner.kube_file(self.file_helper(name, 'fetch', entry), destination=stream, timeout=90)
+                self.runner.kube_file(self.file_helper(name, record, 'fetch', entry), destination=stream, timeout=90)
                 stream.flush()
                 os.fsync(stream.fileno())
             files.verify(target, entry)
@@ -764,11 +787,16 @@ class ExternalAgentJobs:
         pod = self.runner.kube_json(['get', 'pod', name, '-o', 'json'])
         if pod['metadata'].get('annotations', {}).get('aidash/digest') != record['digest']:
             raise RuntimeError('External Agent Pod identity mismatch')
+        # Negotiate with this Pod, including queued jobs pinned before a rollback.
+        rust = rust_helpers(self.runner.kube(
+            ['exec', name, '-c', 'acp', '--', ACP, '--capabilities'], timeout=5, check=False))
+        record['rust_helpers'] = rust
         self.stage(name, record)
         with self.lock:
             record = self.read(operation)
             if record['cancel']:
                 return {'status': 'cancelled'}
+            record['rust_helpers'] = rust
             record['status'] = 'dispatching'
             self.write(record)
         command = ['exec', '-i', name, '-c', 'acp', '--']
@@ -777,10 +805,10 @@ class ExternalAgentJobs:
             job['gateway'] = gateway
         request = job
         if job['request']['operation'] == 'authenticate':
-            command += ['/usr/bin/python3', SIGN_IN_SCRIPT]
+            command += sign_in_command(record)
             request = {'job': job}
         else:
-            command += ['/usr/local/bin/aidash-acp', ADAPTERS, '/profile', '/work']
+            command += [ACP, ADAPTERS, '/profile', '/work']
         timeout = job['timeout_seconds'] + 15
         if job['request']['operation'] in HISTORY_JOBS:
             path = self.history_path(operation)

@@ -13,6 +13,7 @@ import time
 
 import pytest
 
+from acp_test_binary import acp_binary
 from handler_fixture import Handler
 import external_agent_files
 from external_agent_jobs import ExternalAgentJobs
@@ -29,6 +30,8 @@ class Kubernetes:
 
     def __init__(self, root):
         self.root = root
+        self.binary = None
+        self.capabilities = None
         self.pods = {}
         self.claims = {}
         self.policies = []
@@ -73,15 +76,23 @@ class Kubernetes:
             self.pods.pop(args[2], None)
             self.stopped.set()
         elif args[0] == 'exec':
+            if args[-1] == '--capabilities':
+                assert args[-2] == '/usr/local/bin/aidash-acp'
+                if self.capabilities is not None:
+                    return SimpleNamespace(returncode=0, stdout=json.dumps(self.capabilities).encode())
+                if self.binary:
+                    return subprocess.run([self.binary, '--capabilities'], capture_output=True, check=True)
+                return SimpleNamespace(returncode=1, stdout=b'')
+            helper = 'account-sign-in' if self.binary else '/opt/aidash/account_sign_in.py'
             if args[1] != '-i':
-                assert args[1] in self.pods and args[-2:] == ['/opt/aidash/account_sign_in.py', '--read-challenge']
+                assert args[1] in self.pods and args[-2:] == [helper, '--read-challenge']
                 if self.challenge_delivered:
                     return SimpleNamespace(returncode=2, stdout=b'', stderr=b'')
                 if not self.auth_challenge:
                     return SimpleNamespace(returncode=1, stdout=b'', stderr=b'')
                 return SimpleNamespace(returncode=0, stdout=json.dumps(self.auth_challenge).encode(), stderr=b'')
             assert args[2] in self.pods
-            if args[-2:] == ['/opt/aidash/account_sign_in.py', '--deliver-callback']:
+            if args[-2:] == [helper, '--deliver-callback']:
                 if not self.auth_challenge:
                     return SimpleNamespace(returncode=1, stdout=b'', stderr=b'')
                 if self.challenge_delivered:
@@ -92,6 +103,8 @@ class Kubernetes:
                 self.delivered_callbacks.append(payload['callback_url'])
                 self.challenge_delivered = True
                 return SimpleNamespace(returncode=0, stdout=b'{"delivered":true}', stderr=b'')
+            if self.binary and args[-1] == 'manifest':
+                return self.run_files(args)
             if args[-2:] == ['/opt/aidash/external_agent_files.py', 'manifest']:
                 reply = json.dumps(external_agent_files.workspace_manifest(self.work)).encode()
                 return SimpleNamespace(returncode=0, stdout=reply, stderr=b'')
@@ -112,6 +125,12 @@ class Kubernetes:
     def require_disk(self, incoming):
         assert incoming >= 0
 
+    def run_files(self, args, source=None, destination=None):
+        command = args[args.index('--') + 1:]
+        assert command[:2] == ['/usr/local/bin/aidash-acp', 'files']
+        return subprocess.run([self.binary, *command[1:]], cwd=self.work, stdin=source,
+                              stdout=destination or subprocess.PIPE, check=True)
+
     def kube_file(self, args, source=None, destination=None, timeout=45):
         assert args[2] in self.pods
         if args[-4] == '/usr/local/bin/aidash-acp':
@@ -128,6 +147,8 @@ class Kubernetes:
                 raise subprocess.CalledProcessError(result.returncode, args)
             destination.write(result.stdout)
             return
+        if self.binary:
+            return self.run_files(args, source, destination)
         action, path, size, digest = args[-4:]
         if action == 'stage':
             with external_agent_files.workspace_file(self.work, path, create=True) as target:
@@ -373,8 +394,26 @@ def test_stop_before_delivery_fences_a_delayed_dispatch(runner_endpoint):
 
 
 
-def test_authentication_challenge_relays_one_use_loopback_callback(runner_endpoint):
+@pytest.mark.parametrize('version,caps', [
+    ('2.0.0', ['account_sign_in', 'job_files', 'acp_process']),
+    ('1.0.0-rc1', ['account_sign_in', 'job_files', 'acp_process']),
+    ('1.0.0', ['account_sign_in', 'acp_process']),
+])
+def test_incompatible_image_fails_before_dispatch(runner_endpoint, version, caps):
     kube, request = runner_endpoint
+    kube.capabilities = {'protocol_version': version, 'capabilities': caps}
+    item = job()
+    assert request('POST', '', item)[0] == 200
+    finished = terminal(lambda: request('GET', '/' + item['operation_id'])[1])
+    assert finished['status'] == 'failed'
+    assert not kube.executions and not kube.pods
+
+
+@pytest.mark.parametrize('rust', [False, True])
+def test_authentication_challenge_relays_one_use_loopback_callback(runner_endpoint, rust):
+    kube, request = runner_endpoint
+    if rust:
+        kube.binary = acp_binary()
     kube.pause = True
     item = job()
     item['job']['request'] = {'operation': 'authenticate'}
@@ -396,7 +435,8 @@ def test_authentication_challenge_relays_one_use_loopback_callback(runner_endpoi
     status, observed = request('GET', path + '/auth')
     assert status == 200 and observed == challenge
     [(argv, delivered)] = kube.executions
-    assert argv[-2:] == ['/usr/bin/python3', '/opt/aidash/account_sign_in.py']
+    assert argv[-2:] == (['/usr/local/bin/aidash-acp', 'account-sign-in'] if rust else
+                          ['/usr/bin/python3', '/opt/aidash/account_sign_in.py'])
     assert delivered == {'job': item['job']}
     assert 'aidash-external-agent-screen' not in next(iter(kube.pods.values()))['metadata']['labels']
     assert request('POST', path + '/auth/callback', {'callback_url': 'http://127.0.0.1:1455/auth/callback?code=wrong&state=bad'})[0] == 400
@@ -411,8 +451,11 @@ def test_authentication_challenge_relays_one_use_loopback_callback(runner_endpoi
 
 
 
-def test_files_are_verified_before_dispatch_and_artifacts_remain_until_ack(runner_endpoint):
+@pytest.mark.parametrize('rust', [False, True])
+def test_files_are_verified_before_dispatch_and_artifacts_remain_until_ack(runner_endpoint, rust):
     kube, request = runner_endpoint
+    if rust:
+        kube.binary = acp_binary()
     item = job()
     path = '/' + item['operation_id']
     source = b'versioned input'
@@ -422,6 +465,14 @@ def test_files_are_verified_before_dispatch_and_artifacts_remain_until_ack(runne
                       'digest': hashlib.sha256(source).hexdigest()}]
     kube.generated = {'answer/deck.pptx': result}
     (kube.work / 'excluded-link').symlink_to(kube.work / 'materials/brief.txt')
+    # Empty tool-created directories with out-of-contract paths must not abort collection on either ABI.
+    import sys
+    (kube.work / 'empty\\cache').mkdir()
+    if sys.platform.startswith('linux'):
+        deep_empty = kube.work / 'cache'
+        for _ in range(45):
+            deep_empty = deep_empty / ('a' * 30)
+        deep_empty.mkdir(parents=True)
     assert request('POST', '', item)[1]['status'] == 'awaiting_files'
     assert request('POST', path + '/start')[0] == 409
     assert not kube.executions
