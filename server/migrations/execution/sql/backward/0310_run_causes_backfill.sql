@@ -7,6 +7,21 @@ UPDATE "task_executions" SET "error" = COALESCE(
 WHERE COALESCE(
 	"causes" -> 'current_wait' ->> 'detail',
 	"causes" -> 'terminal_cause' ->> 'detail') IS NOT NULL;
+-- Restore warnings beside any wait or terminal reason. Existing details
+-- can already contain the exact note from before the upgrade.
+WITH notes AS (
+    SELECT r.tenant, r.id, item.position, 'Tool ' || (item.call->>'tool') ||
+        ' did not record its outcome before the Run ' ||
+        CASE WHEN (item.call->>'moved_on')::boolean THEN 'moved on' ELSE 'stopped' END ||
+        ' and may have partly happened.' AS note
+    FROM task_executions r
+    CROSS JOIN LATERAL jsonb_array_elements(r.causes->'unrecorded_calls')
+        WITH ORDINALITY AS item(call, position)
+)
+UPDATE task_executions r SET error = concat_ws(' ', nullif(r.error, ''), (
+    SELECT string_agg(note, ' ' ORDER BY position) FROM notes n
+    WHERE (n.tenant, n.id) = (r.tenant, r.id) AND strpos(COALESCE(r.error, ''), note) = 0
+)) WHERE r.causes ? 'unrecorded_calls';
 -- `error` is back; so is the partial index of Runs paused for an identity
 -- check (execution/0003, renamed by 0150).
 CREATE INDEX dashboard_status_waiting_task_executions ON public.task_executions (id)
