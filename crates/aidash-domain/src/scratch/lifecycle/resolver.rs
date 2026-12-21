@@ -92,6 +92,14 @@ pub enum LayerWaitResolver {
 		task_generation: NonZeroU64,
 		answer_by: Option<DateTime<Utc>>,
 	},
+	/// A request sent under an earlier Task generation. Its reply is stale and
+	/// ignored. Tick retires it at `answer_by`, then asks again under the
+	/// current generation if a volume remains, or records the copy missing.
+	StaleSnapshot {
+		checkpoint: CheckpointKey,
+		sent_generation: NonZeroU64,
+		answer_by: Option<DateTime<Utc>>,
+	},
 	RetrySnapshot {
 		checkpoint: CheckpointKey,
 		task_generation: NonZeroU64,
@@ -182,10 +190,17 @@ impl Slot {
 				CheckpointState::Saved | CheckpointState::Missing => {}
 				CheckpointState::Pending | CheckpointState::Lost => {
 					if copy.requested {
-						push(Wait::Snapshot {
-							checkpoint,
-							task_generation,
-							answer_by: copy.retry_at,
+						push(match copy.request_generation {
+							Some(sent) if sent != task_generation => Wait::StaleSnapshot {
+								checkpoint,
+								sent_generation: sent,
+								answer_by: copy.retry_at,
+							},
+							sent => Wait::Snapshot {
+								checkpoint,
+								task_generation: sent.unwrap_or(task_generation),
+								answer_by: copy.retry_at,
+							},
 						});
 					} else if let Some(retry_at) = copy.retry_at {
 						push(Wait::RetrySnapshot {

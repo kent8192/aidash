@@ -1,6 +1,7 @@
 use super::*;
 use crate::scratch::lifecycle::{
-	Event, Layer, Observation, ObservationKind as Seen, PodEndReason, SAVE_ATTEMPTS, next,
+	Command, Event, Ignored, Layer, Observation, ObservationKind as Seen, PodEndReason,
+	SAVE_ATTEMPTS, next,
 };
 use LayerWaitResolver as W;
 use PodWaitResolver as R;
@@ -396,4 +397,123 @@ fn hold_requires_a_sample_and_unanswered_copy_is_reissued_on_tick() {
 		deadline,
 	);
 	assert_eq!(slot.activity(), SlotActivity::Quiet);
+}
+
+fn stint_snapshots(slot: &Slot) -> Vec<LayerWaitResolver> {
+	slot.wait_resolvers()
+		.into_iter()
+		.filter_map(|wait| match wait {
+			L(wait @ (W::Snapshot { .. } | W::StaleSnapshot { .. } | W::RetrySnapshot { .. })) => {
+				Some(wait)
+			}
+			_ => None,
+		})
+		.collect()
+}
+
+fn stale_reply(slot: &Slot, checkpoint: CheckpointKey, now: DateTime<Utc>) -> Option<Ignored> {
+	let observation = Observation {
+		pod_id: slot.pod.as_ref().map(|pod| pod.id),
+		task_layer_id: Some(slot.layer.id),
+		pod_generation: Some(FIRST),
+		task_generation: Some(FIRST),
+		observed_at: now,
+		kind: uploaded(checkpoint),
+	};
+	next(slot, &Event::Observed(observation), now)
+		.unwrap()
+		.ignored
+}
+
+#[test]
+fn a_hand_over_before_the_reply_never_advertises_an_unsent_request() {
+	let second = FIRST.saturating_add(1);
+	let stint_id = Uuid::from_u128(5);
+	let checkpoint = CheckpointKey::Stint(stint_id);
+	let answer_by = Some(NOW + layer::ANSWER_DEADLINE);
+
+	// The volume stays with the new Task, so the reducer re-sends at once.
+	let mut kept = placed(true);
+	apply(&mut kept, Event::StintEnded { stint_id }, NOW);
+	assert_eq!(
+		stint_snapshots(&kept),
+		[W::Snapshot {
+			checkpoint,
+			task_generation: FIRST,
+			answer_by
+		}]
+	);
+	let step = next(
+		&kept,
+		&Event::HandedOver {
+			task_id: Uuid::from_u128(3),
+		},
+		NOW,
+	)
+	.unwrap();
+	assert!(step.commands.contains(&Command::TakeSnapshot {
+		checkpoint,
+		task_generation: second
+	}));
+	kept = step.slot;
+	assert_eq!(
+		stint_snapshots(&kept),
+		[W::Snapshot {
+			checkpoint,
+			task_generation: second,
+			answer_by
+		}]
+	);
+	assert_eq!(stale_reply(&kept, checkpoint, NOW), Some(Ignored::Stale));
+
+	// A Pod stop while saving advances the fence without re-sending, and a
+	// hand-over after the final copy leaves no volume to re-send from.
+	let mut stowed = placed(true);
+	apply(&mut stowed, Event::StintEnded { stint_id }, NOW);
+	apply(&mut stowed, Event::TaskEnded { stop_at: NOW }, NOW);
+	see(
+		&mut stowed,
+		FIRST,
+		Seen::TerminationConfirmed { uid: "pod".into() },
+		NOW,
+	);
+	let stale = W::StaleSnapshot {
+		checkpoint,
+		sent_generation: FIRST,
+		answer_by,
+	};
+	assert!(
+		stint_snapshots(&stowed).contains(&stale),
+		"{:?}",
+		stowed.wait_resolvers()
+	);
+	assert!(!stint_snapshots(&stowed).iter().any(|wait| matches!(
+		wait,
+		W::Snapshot { checkpoint: key, .. } if *key == checkpoint
+	)));
+	assert_eq!(stale_reply(&stowed, checkpoint, NOW), Some(Ignored::Stale));
+	let final_key = CheckpointKey::Final(stowed.layer.task_generation);
+	see(&mut stowed, FIRST, uploaded(final_key), NOW);
+	assert_eq!(stowed.layer.state, LayerState::Releasing);
+	let step = next(
+		&stowed,
+		&Event::HandedOver {
+			task_id: Uuid::from_u128(3),
+		},
+		NOW,
+	)
+	.unwrap();
+	assert!(
+		!step
+			.commands
+			.iter()
+			.any(|c| matches!(c, Command::TakeSnapshot { .. }))
+	);
+	stowed = step.slot;
+	assert_eq!(stowed.layer.state, LayerState::Stowed);
+	assert_eq!(stint_snapshots(&stowed), [stale]);
+	assert_eq!(stale_reply(&stowed, checkpoint, NOW), Some(Ignored::Stale));
+	// At the answer deadline Tick retires it. With no volume the copy is missing.
+	apply(&mut stowed, Event::Tick, NOW + layer::ANSWER_DEADLINE);
+	assert!(stint_snapshots(&stowed).is_empty());
 }
