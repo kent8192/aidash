@@ -1,13 +1,20 @@
 //! Record the JSON arriving at the Runner after placement and TLS transport.
 use super::*;
 use crate::runner::{BoundTaskPod, fixture};
-use aidash_application::ports::capabilities::runner::{external_job, legacy_purge};
+use aidash_application::ports::capabilities::runner::{
+	allocation_ack, allocation_acknowledged, ensure_pod, expand_volume, external_job,
+	layer_release, layer_snapshot, legacy_purge, pod_lifecycle, retire_warm_pod, stint_snapshot,
+	warm_pod,
+};
 use aidash_application::{
 	ports::{blob_store::memory::MemoryBlobStore, capabilities::runner::RunnerTransport},
 	scratch::space_base::TaskPlacement,
 };
 use aidash_runner_protocol::canonical::canonical_json;
+use aidash_domain::scratch::lifecycle::CheckpointKey;
+use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, extract::OriginalUri, routing::post};
+use std::num::NonZeroU64;
 use std::{
 	path::PathBuf,
 	sync::{Arc, Mutex},
@@ -44,8 +51,8 @@ async fn server_requests() {
 						.unwrap()
 						.iter()
 						.find(|r| r["path"] == path)
-						.unwrap();
-					Json(serde_json::from_str::<Value>(reply["wire"].as_str().unwrap()).unwrap())
+						.unwrap_or_else(|| panic!("no Runner response fixture for {path}"));
+					reply_with(reply)
 				}
 			},
 		),
@@ -214,14 +221,107 @@ async fn server_requests() {
 	);
 	client.browser_state(&r).await.unwrap();
 	client.browser_stop(&r).await.unwrap();
+	// The server outbox's Task Layer lifecycle commands (#1731).
+	let one = NonZeroU64::MIN;
+	let claim = id(21).to_string();
+	assert!(client.quiesce_layer(&binding).await.unwrap());
+	let mut archive = Vec::new();
+	for body in [
+		layer_snapshot(&CheckpointKey::Final(one), one, None::<Uuid>, None::<Uuid>),
+		stint_snapshot(id(12)),
+	] {
+		let mut reader = client.snapshot_stream(&body, &binding).await.unwrap();
+		archive.clear();
+		tokio::io::copy(&mut reader, &mut archive).await.unwrap();
+		assert_eq!(archive.len(), 10240, "an empty tar archive");
+	}
+	client.prune_layer(&binding, &json!({})).await.unwrap();
+	for path in ["/v2/pods/stop", "/v2/pods/delete"] {
+		let reply = client
+			.lifecycle_call(path, &pod_lifecycle(id(1), one), &binding)
+			.await
+			.unwrap();
+		assert_eq!(reply["gone"], true);
+	}
 	client
-		.checkpoint(&binding, id(12), id(13), None)
+		.lifecycle_call(
+			"/v2/layer/release",
+			&layer_release(id(1), Some(claim.as_str()), one),
+			&binding,
+		)
 		.await
 		.unwrap();
-	client.layer_manifest(&binding, id(12), 0).await.unwrap();
-	client.release_checkpoint(&binding, id(12)).await.unwrap();
-	client.prune_layer(&binding, &json!({})).await.unwrap();
-	client.delete(&s).await.unwrap();
+	// EnsurePod last: its Pod would make the stops above wait for the node guard.
+	// A stopped generation never starts again, so the outbox asks for the next.
+	let two = one.saturating_add(1);
+	let mut next: Value = serde_json::to_value(&binding).unwrap();
+	next["pod_generation"] = json!(two);
+	let restarted = RunnerHttp {
+		directory: None,
+		placement: Some(BoundTaskPod {
+			placement: serde_json::from_value(next).unwrap(),
+			tenant: "fixture".into(),
+			blobs: Arc::new(MemoryBlobStore::default()),
+		}),
+		endpoint: secure.endpoint.clone(),
+		tls: secure.tls(),
+	};
+	restarted
+		.ensure_at_placement(
+			&ensure_pod(
+				serde_json::to_value(&settings).unwrap(),
+				two,
+				one,
+				Some(claim.as_str()),
+				None,
+				true,
+			)
+			.unwrap(),
+		)
+		.await
+		.unwrap();
+	// The pool the Runner derives from the fixture's bound volume.
+	let pool = "::cluster:8cd4c2cb6c6237fb";
+	client
+		.request(
+			"POST",
+			"/v3/task-pods/expand",
+			Some(&expand_volume(id(5), two, id(6), &claim, pool, 20 << 30)),
+		)
+		.await
+		.unwrap();
+	for body in [
+		warm_pod(id(22), 1, id(1), &settings),
+		retire_warm_pod(id(22), 1, id(1)),
+	] {
+		client
+			.request("POST", "/v3/task-pool/reconcile", Some(&body))
+			.await
+			.unwrap();
+	}
+	// The permanent allocation acknowledgement (ADR 0237) retires the listed receipt.
+	let listed = load("runner-responses.json");
+	let receipt: aidash_application::ports::capabilities::pod_usage::AllocationReceipt =
+		serde_json::from_value(
+			listed
+				.as_array()
+				.unwrap()
+				.iter()
+				.find(|r| r["path"] == "/v1/allocations/receipts")
+				.map(|r| serde_json::from_str::<Value>(r["wire"].as_str().unwrap()).unwrap())
+				.unwrap()["receipts"][0]
+				.clone(),
+		)
+		.unwrap();
+	let ack = client
+		.request(
+			"POST",
+			&format!("/v1/allocations/{}/ack", receipt.allocation_id),
+			Some(&allocation_ack(&receipt)),
+		)
+		.await
+		.unwrap();
+	assert!(allocation_acknowledged(&receipt, &ack));
 	client
 		.request(
 			"POST",
@@ -257,6 +357,20 @@ async fn server_requests() {
 		bytes,
 		"regenerate with UPDATE_RUNNER_FIXTURES=1 cargo test -p aidash-integrations --lib runner::execution_pod::contracts::server_requests"
 	);
+}
+
+/// A JSON body, or the bytes of a streamed Task Layer archive.
+fn reply_with(reply: &Value) -> Response {
+	use base64::{Engine as _, engine::general_purpose::STANDARD};
+	match reply["stream"].as_str() {
+		Some(data) => (
+			[(axum::http::header::CONTENT_TYPE, "application/x-tar")],
+			STANDARD.decode(data).unwrap(),
+		)
+			.into_response(),
+		None => Json(serde_json::from_str::<Value>(reply["wire"].as_str().unwrap()).unwrap())
+			.into_response(),
+	}
 }
 
 fn load(name: &str) -> Value {
@@ -317,8 +431,19 @@ fn runner_responses() {
 	let cases = load("runner-responses.json");
 	let mut terminal = Vec::new();
 	let mut errors = Vec::new();
+	let mut receipts = Vec::new();
+	let mut acknowledged = 0;
+	let mut snapshots = 0;
+	let mut polls = Vec::new();
 	for case in cases.as_array().unwrap() {
 		let path = case["path"].as_str().unwrap();
+		if let Some(archive) = case["stream"].as_str() {
+			// A streamed snapshot of a volume that never bound: the empty archive.
+			assert!(path.ends_with("/layer/checkpoint"), "{path}");
+			assert_eq!(STANDARD.decode(archive).unwrap(), [0; 10240]);
+			snapshots += 1;
+			continue;
+		}
 		let wire = case["wire"].as_str().unwrap();
 		let value: Value = serde_json::from_str(wire).unwrap();
 		if case["status"] == 409 {
@@ -355,14 +480,35 @@ fn runner_responses() {
 				assert_eq!(value["busy"], false);
 			}
 			"/v1/allocations/receipts" => {
-				let receipt: AllocationReceipt =
-					serde_json::from_value(value["receipts"][0].clone()).unwrap();
-				assert_eq!(
-					receipt.digest,
-					load("wire-parity-golden.json")["allocation"]["sha256"]
-				);
+				let page: Vec<AllocationReceipt> =
+					serde_json::from_value(value["receipts"].clone()).unwrap();
+				match (receipts.as_slice(), page.as_slice()) {
+					([], [receipt]) => assert_eq!(
+						receipt.digest,
+						load("wire-parity-golden.json")["allocation"]["sha256"]
+					),
+					// Listed again after the acknowledgement: the receipt is retired.
+					([_], []) => assert_eq!(acknowledged, 1),
+					other => panic!("unexpected receipt pages {other:?}"),
+				}
+				receipts.extend(page);
 			}
-			"/v3/task-pods/leases" => assert_eq!(value["pods"][0]["ready"], true),
+			ack if ack.starts_with("/v1/allocations/") && ack.ends_with("/ack") => {
+				let receipt = receipts.first().unwrap();
+				assert!(allocation_acknowledged(receipt, &value));
+				let mut stale = value.clone();
+				stale["digest"] = json!("0".repeat(64));
+				assert!(!allocation_acknowledged(receipt, &stale));
+				acknowledged += 1;
+			}
+			"/v3/task-pods/observations" => polls.push(value),
+			"/v3/task-pods/expand" => {
+				assert_eq!(value["generation"], 2);
+				assert_eq!(value["requested_bytes"], 20_u64 << 30);
+			}
+			"/v3/task-pool/reconcile" => {
+				assert!(value["accepted"] == true || value["retired"] == true)
+			}
 			"/v3/external-agent-jobs" => assert_eq!(value["status"], "accepted"),
 			"pods/ensure" => assert_eq!(
 				serde_json::from_str::<PodReceipt>(wire).unwrap().protocol,
@@ -387,11 +533,12 @@ fn runner_responses() {
 					terminal.push(result.status);
 				}
 			}
-			"layer/checkpoint" => assert_eq!(value["local"], false),
-			"layer/manifest" => assert_eq!(value["entries"][0]["path"], "a"),
+			"layer/quiesce" => assert_eq!(value["quiescent"], true),
 			"layer/release" => assert_eq!(value["released"], true),
 			"layer/prune-chunk" | "layer/prune" => assert_eq!(value, true),
-			"pods/delete" | "/v3/legacy-spaces/purge" => assert_eq!(value["deleted"], true),
+			// No Pod of the generation remains: it is gone (#1731 contract).
+			"pods/stop" | "pods/delete" => assert_eq!(value["gone"], true),
+			"/v3/legacy-spaces/purge" => assert_eq!(value["deleted"], true),
 			"python/stop" => assert_eq!(value["stopped"], json!([])),
 			"files/write" => assert_eq!(
 				serde_json::from_str::<FileWriteResult>(wire).unwrap().size,
@@ -471,6 +618,16 @@ fn runner_responses() {
 		terminal,
 		["completed", "failed", "timed_out", "interrupted"]
 	);
+	assert_eq!((snapshots, acknowledged, receipts.len()), (2, 1, 1));
+	// The server's observation polls: one boot, a cursor that only moves past
+	// new events, and a final poll with nothing new.
+	let [first, second, third] = polls.as_slice() else {
+		panic!("expected three observation polls, got {}", polls.len())
+	};
+	assert!(first["boot"] == second["boot"] && second["boot"] == third["boot"]);
+	assert!(first["next"].as_u64() < second["next"].as_u64());
+	assert_eq!(second["next"], third["next"]);
+	assert_eq!(third["observations"], json!([]));
 	assert_eq!(
 		errors,
 		[

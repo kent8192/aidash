@@ -82,20 +82,25 @@ impl RawRun {
 			}
 			call
 		});
-		let lease_wait = StateRequirements::from_pending(&self.pending)
+		let mut lease_wait = StateRequirements::from_pending(&self.pending)
 			.ok()
 			.and_then(|requires| self.metadata.lease_wait(&requires));
 		match self.decode() {
-			Ok(run) => RunInspection {
-				state_version: StateVersion::default(),
-				metadata: self.metadata,
-				state: Some(run.state),
-				recovery: Some(run.recovery.hide_declines()),
-				context: Some(run.context),
-				state_error: None,
-				lease_wait,
-				declinable_call,
-			},
+			Ok(run) => {
+				if run.recovery.placement.is_some() {
+					lease_wait = None;
+				}
+				RunInspection {
+					state_version: StateVersion::default(),
+					metadata: self.metadata,
+					state: Some(run.state),
+					recovery: Some(run.recovery.hide_declines()),
+					context: Some(run.context),
+					state_error: None,
+					lease_wait,
+					declinable_call,
+				}
+			}
 			Err(error) => {
 				// A validated failure disposition is inspectable without making its
 				// diagnostic Context executable or inventing a replacement Context.

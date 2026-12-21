@@ -232,6 +232,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 		"0143_merge_topology_and_task_directive_requirements",
 	),
 	("workspaces", "0144_thread_card_relation"),
+	("workspaces", "0145_drop_task_plan_node_stops"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("execution", "0150_task_executions"),
@@ -325,6 +326,17 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0300_merge_topology_and_external_agent_tenant"),
 	("execution", "0301_layer_capture_relation"),
 	("execution", "0302_egress_credential_relations"),
+	("execution", "0301_task_layer_state_machines"),
+	("execution", "0302_task_layer_state_machines_state"),
+	("execution", "0303_task_layer_copy_and_fold"),
+	("execution", "0304_task_layer_copy_and_fold_state"),
+	("execution", "0305_event_publication"),
+	("execution", "0306_upload_transfer_leases"),
+	("execution", "0307_placement_wait_indexes"),
+	("execution", "0308_placement_wait_fence"),
+	("execution", "0303_cache_diagnostics"),
+	("execution", "0304_cache_retention"),
+	("execution", "0309_merge_placement_and_cache"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -476,6 +488,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 		"0143_merge_topology_and_task_directive_requirements",
 	),
 	("workspaces", "0144_thread_card_relation"),
+	("workspaces", "0145_drop_task_plan_node_stops"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("execution", "0150_task_executions"),
@@ -569,6 +582,17 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0300_merge_topology_and_external_agent_tenant"),
 	("execution", "0301_layer_capture_relation"),
 	("execution", "0302_egress_credential_relations"),
+	("execution", "0301_task_layer_state_machines"),
+	("execution", "0302_task_layer_state_machines_state"),
+	("execution", "0303_task_layer_copy_and_fold"),
+	("execution", "0304_task_layer_copy_and_fold_state"),
+	("execution", "0305_event_publication"),
+	("execution", "0306_upload_transfer_leases"),
+	("execution", "0307_placement_wait_indexes"),
+	("execution", "0308_placement_wait_fence"),
+	("execution", "0303_cache_diagnostics"),
+	("execution", "0304_cache_retention"),
+	("execution", "0309_merge_placement_and_cache"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -643,6 +667,11 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0179_cell_node_copies"),
 	("identity", "0180_cell_generation"),
 	("identity", "0181_merge_topology_and_model_relations"),
+	("identity", "0182_decision_counts"),
+	("identity", "0183_decision_count_guards"),
+	("identity", "0182_run_inputs"),
+	("identity", "0183_run_inputs_keys"),
+	("identity", "0184_merge_decisions_and_inputs"),
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
@@ -683,6 +712,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 		"0143_merge_topology_and_task_directive_requirements",
 	),
 	("workspaces", "0144_thread_card_relation"),
+	("workspaces", "0145_drop_task_plan_node_stops"),
 	("workspaces", "0069_task_goals"),
 	("workspaces", "0070_completion_messages"),
 ];
@@ -761,6 +791,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 		"0143_merge_topology_and_task_directive_requirements",
 	),
 	("workspaces", "0144_thread_card_relation"),
+	("workspaces", "0145_drop_task_plan_node_stops"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
@@ -823,6 +854,17 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0300_merge_topology_and_external_agent_tenant"),
 	("execution", "0301_layer_capture_relation"),
 	("execution", "0302_egress_credential_relations"),
+	("execution", "0301_task_layer_state_machines"),
+	("execution", "0302_task_layer_state_machines_state"),
+	("execution", "0303_task_layer_copy_and_fold"),
+	("execution", "0304_task_layer_copy_and_fold_state"),
+	("execution", "0305_event_publication"),
+	("execution", "0306_upload_transfer_leases"),
+	("execution", "0307_placement_wait_indexes"),
+	("execution", "0308_placement_wait_fence"),
+	("execution", "0303_cache_diagnostics"),
+	("execution", "0304_cache_retention"),
+	("execution", "0309_merge_placement_and_cache"),
 ];
 
 /// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each
@@ -896,6 +938,8 @@ async fn reverse_task_executions(
 		"registry",
 		"0125_playbook_definition_lock",
 	));
+	renamed.push(migration_in(&history, "identity", "0182_run_inputs"));
+	renamed.push(migration_in(&history, "identity", "0183_run_inputs_keys"));
 	let mut executor =
 		DatabaseMigrationExecutor::new(fixture.connection.clone()).with_migration_history(history);
 	executor.rollback_migrations(&renamed).await.unwrap();
@@ -921,6 +965,10 @@ const DRIVE_MIGRATIONS: &[(&str, &str)] = &[
 	("knowledge", "0073_merge_topology_and_memory_learning"),
 	("knowledge", "0073_model_relations"),
 	("knowledge", "0074_merge_topology_and_model_relations"),
+	("knowledge", "0075_embedding_attempts"),
+	("knowledge", "0076_embedding_attempts_state"),
+	("knowledge", "0077_drive_index_staging"),
+	("knowledge", "0078_drive_index_staging_state"),
 ];
 
 async fn history_size() -> usize {
@@ -1017,16 +1065,10 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 		head("registry"),
 		["0128_merge_topology_and_external_agent_descriptor"]
 	);
-	assert_eq!(
-		head("identity"),
-		["0181_merge_topology_and_model_relations"]
-	);
-	assert_eq!(head("execution"), ["0302_egress_credential_relations"]);
-	assert_eq!(
-		head("knowledge"),
-		["0074_merge_topology_and_model_relations"]
-	);
-	assert_eq!(head("workspaces"), ["0144_thread_card_relation"]);
+	assert_eq!(head("identity"), ["0184_merge_decisions_and_inputs"]);
+	assert_eq!(head("execution"), ["0309_merge_placement_and_cache"]);
+	assert_eq!(head("knowledge"), ["0078_drive_index_staging_state"]);
+	assert_eq!(head("workspaces"), ["0145_drop_task_plan_node_stops"]);
 	assert_eq!(
 		head("marketplace"),
 		["0013_merge_topology_and_model_relations"]
@@ -1042,7 +1084,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		180
+		184
 	);
 	let tables = migrations
 		.iter()
@@ -2357,14 +2399,14 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0303_policy_probe")
+		.get_migration("execution", "0310_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
 		vec![(
 			"execution".to_owned(),
-			"0302_egress_credential_relations".to_owned()
+			"0309_merge_placement_and_cache".to_owned()
 		)]
 	);
 	assert!(generated.operations.is_empty());
@@ -2495,6 +2537,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 				"0143_merge_topology_and_task_directive_requirements",
 			),
 			("workspaces", "0144_thread_card_relation"),
+			("workspaces", "0145_drop_task_plan_node_stops"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
 			("execution", "0150_task_executions"),
@@ -2588,6 +2631,17 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
+			("execution", "0305_event_publication"),
+			("execution", "0306_upload_transfer_leases"),
+			("execution", "0307_placement_wait_indexes"),
+			("execution", "0308_placement_wait_fence"),
+			("execution", "0303_cache_diagnostics"),
+			("execution", "0304_cache_retention"),
+			("execution", "0309_merge_placement_and_cache"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -2814,7 +2868,7 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 		generated.dependencies,
 		vec![(
 			"workspaces".to_owned(),
-			"0144_thread_card_relation".to_owned()
+			"0145_drop_task_plan_node_stops".to_owned()
 		)]
 	);
 	assert_eq!(generated.operations.len(), 1);
@@ -3186,7 +3240,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		180
+		184
 	);
 }
 
@@ -3515,6 +3569,7 @@ async fn native_migrations_build_a_fresh_schema_and_preserve_records_on_replay(
 	assert_eq!(loaded.title, "After native migration");
 	assert_eq!(loaded.card_thread_id(), None);
 	assert_eq!(loaded.revision, 0);
+	assert_eq!(loaded.card_thread_id, None);
 }
 
 async fn assert_image_policies(pool: &PgPool) {
@@ -4102,6 +4157,104 @@ async fn management_refuses_fake_baseline_rollback_without_changing_data_or_hist
 
 #[rstest]
 #[tokio::test]
+async fn embedding_downgrade_cannot_remove_unresolved_dispatches(
+	#[future] fresh_database: MigrationFixture,
+) {
+	use aidash_server::apps::knowledge::models::EmbeddingAttempt;
+
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	fixture.tenant_root("acme").await;
+	let migration =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.get_migration("knowledge", "0075_embedding_attempts")
+			.await
+			.unwrap();
+	let id = Uuid::new_v4();
+	let insert = Query::insert()
+		.into_table(Alias::new("embedding_attempts"))
+		.columns(
+			[
+				"id",
+				"tenant",
+				"build",
+				"portion",
+				"source",
+				"source_id",
+				"source_revision",
+				"digest",
+				"ordinal",
+				"target",
+				"origin",
+				"head",
+				"state",
+				"started_at",
+			]
+			.map(Alias::new),
+		)
+		.from_subquery(
+			Query::select()
+				.expr(Expr::value(id))
+				.expr(Expr::value("acme"))
+				.expr(Expr::value("switch/4"))
+				.expr(Expr::value("portion"))
+				.expr(Expr::value("drive"))
+				.expr(Expr::value(Uuid::new_v4()))
+				.expr(Expr::value(1_i64))
+				.expr(Expr::value("digest"))
+				.expr(Expr::value(0_i64))
+				.expr(Expr::value("fixture@1.0.0"))
+				.expr(Expr::value(id))
+				.expr(Expr::value(true))
+				.expr(Expr::value("uncertain"))
+				.expr(Expr::cust("clock_timestamp()"))
+				.to_owned(),
+		)
+		.to_string(PostgresQueryBuilder);
+	fixture.connection.execute(&insert, vec![]).await.unwrap();
+	let before = recorded_keys(&fixture.connection).await;
+	let lease = DatabaseConnectionLease::register(fixture.connection.clone()).unwrap();
+	// A decision settles permission to send again. It cannot establish the
+	// result of an earlier physical dispatch, even when the person declined.
+	for state in ["uncertain", "sending", "approved", "declined"] {
+		let transition = Query::update()
+			.table(Alias::new("embedding_attempts"))
+			.value_expr(Alias::new("state"), Expr::value(state))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.to_string(PostgresQueryBuilder);
+		fixture
+			.connection
+			.execute(&transition, vec![])
+			.await
+			.unwrap();
+		let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone());
+		let error = executor
+			.rollback_migrations(std::slice::from_ref(&migration))
+			.await
+			.unwrap_err();
+		assert!(
+			error
+				.to_string()
+				.contains("embedding_no_unresolved_downgrade"),
+			"{state}: {error}"
+		);
+		assert_eq!(recorded_keys(&fixture.connection).await, before);
+		// Read the original physical row through the model used for paid sends.
+		let retained = EmbeddingAttempt::objects()
+			.filter(EmbeddingAttempt::field_id().eq(id))
+			.get_with_db(&mut lease.handle())
+			.await
+			.unwrap();
+		assert_eq!(retained.state, state);
+		assert_eq!(
+			serde_json::to_value(&retained).unwrap()["build"],
+			"switch/4"
+		);
+	}
+}
+
+#[rstest]
+#[tokio::test]
 async fn out_of_order_physical_reversal_keeps_the_native_ledger(
 	#[future] fresh_database: MigrationFixture,
 ) {
@@ -4129,6 +4282,66 @@ async fn out_of_order_physical_reversal_keeps_the_native_ledger(
 	// retains its ledger entry. The management graph must order dependents first.
 	assert!(error.to_string().contains("depend"), "{error}");
 	assert_eq!(recorded_keys(&fixture.connection).await, before);
+}
+
+#[rstest]
+#[tokio::test]
+async fn upload_downgrade_preserves_expired_transfers_until_reclamation(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	fixture.tenant_root("acme").await;
+	let migration =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.get_migration("execution", "0306_upload_transfer_leases")
+			.await
+			.unwrap();
+	let id = Uuid::new_v4();
+	let upload = Uuid::new_v4();
+	let insert = Query::insert()
+		.into_table(Alias::new("core_blob_uploads"))
+		.columns(
+			[
+				"id",
+				"tenant",
+				"size",
+				"tus_id",
+				"assembling",
+				"lease_until",
+			]
+			.map(Alias::new),
+		)
+		.values_panic([
+			Expr::value(id),
+			Expr::value("acme"),
+			Expr::value(3_i64),
+			Expr::value(upload),
+			Expr::value(true),
+			Expr::value(chrono::Utc::now() - chrono::Duration::seconds(2)),
+		])
+		.to_string(PostgresQueryBuilder);
+	fixture.connection.execute(&insert, vec![]).await.unwrap();
+	let before = recorded_keys(&fixture.connection).await;
+
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone());
+	let error = executor
+		.rollback_migrations(&[migration])
+		.await
+		.unwrap_err();
+
+	assert!(
+		error.to_string().contains("upload_transfers_require_drain"),
+		"{error}"
+	);
+	assert_eq!(recorded_keys(&fixture.connection).await, before);
+	let stored = Query::select()
+		.column(Alias::new("tus_id"))
+		.from(Alias::new("core_blob_uploads"))
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.to_string(PostgresQueryBuilder);
+	let rows = fixture.connection.fetch_all(&stored, vec![]).await.unwrap();
+	assert_eq!(rows[0].get::<Uuid>("tus_id").unwrap(), upload);
 }
 
 #[rstest]
@@ -4579,6 +4792,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 				"0143_merge_topology_and_task_directive_requirements",
 			),
 			("workspaces", "0144_thread_card_relation"),
+			("workspaces", "0145_drop_task_plan_node_stops"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
 			("execution", "0150_task_executions"),
@@ -4672,6 +4886,17 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
+			("execution", "0305_event_publication"),
+			("execution", "0306_upload_transfer_leases"),
+			("execution", "0307_placement_wait_indexes"),
+			("execution", "0308_placement_wait_fence"),
+			("execution", "0303_cache_diagnostics"),
+			("execution", "0304_cache_retention"),
+			("execution", "0309_merge_placement_and_cache"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8046,6 +8271,17 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
+			("execution", "0305_event_publication"),
+			("execution", "0306_upload_transfer_leases"),
+			("execution", "0307_placement_wait_indexes"),
+			("execution", "0308_placement_wait_fence"),
+			("execution", "0303_cache_diagnostics"),
+			("execution", "0304_cache_retention"),
+			("execution", "0309_merge_placement_and_cache"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8120,6 +8356,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 				"0143_merge_topology_and_task_directive_requirements",
 			),
 			("workspaces", "0144_thread_card_relation"),
+			("workspaces", "0145_drop_task_plan_node_stops"),
 		])
 		.await;
 	fixture.tenant_root("scratch-upgrade").await;
@@ -8289,6 +8526,17 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
+			("execution", "0305_event_publication"),
+			("execution", "0306_upload_transfer_leases"),
+			("execution", "0307_placement_wait_indexes"),
+			("execution", "0308_placement_wait_fence"),
+			("execution", "0303_cache_diagnostics"),
+			("execution", "0304_cache_retention"),
+			("execution", "0309_merge_placement_and_cache"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8363,6 +8611,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 				"0143_merge_topology_and_task_directive_requirements",
 			),
 			("workspaces", "0144_thread_card_relation"),
+			("workspaces", "0145_drop_task_plan_node_stops"),
 		])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
@@ -8540,6 +8789,17 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
+			("execution", "0305_event_publication"),
+			("execution", "0306_upload_transfer_leases"),
+			("execution", "0307_placement_wait_indexes"),
+			("execution", "0308_placement_wait_fence"),
+			("execution", "0303_cache_diagnostics"),
+			("execution", "0304_cache_retention"),
+			("execution", "0309_merge_placement_and_cache"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8614,6 +8874,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 				"0143_merge_topology_and_task_directive_requirements",
 			),
 			("workspaces", "0144_thread_card_relation"),
+			("workspaces", "0145_drop_task_plan_node_stops"),
 		])
 		.await;
 	fixture.tenant_root("scratch-workspace-upgrade").await;
@@ -8800,6 +9061,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 				"0143_merge_topology_and_task_directive_requirements",
 			),
 			("workspaces", "0144_thread_card_relation"),
+			("workspaces", "0145_drop_task_plan_node_stops"),
 		])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
@@ -9252,6 +9514,17 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
+			("execution", "0305_event_publication"),
+			("execution", "0306_upload_transfer_leases"),
+			("execution", "0307_placement_wait_indexes"),
+			("execution", "0308_placement_wait_fence"),
+			("execution", "0303_cache_diagnostics"),
+			("execution", "0304_cache_retention"),
+			("execution", "0309_merge_placement_and_cache"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -9412,6 +9685,17 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
+			("execution", "0305_event_publication"),
+			("execution", "0306_upload_transfer_leases"),
+			("execution", "0307_placement_wait_indexes"),
+			("execution", "0308_placement_wait_fence"),
+			("execution", "0303_cache_diagnostics"),
+			("execution", "0304_cache_retention"),
+			("execution", "0309_merge_placement_and_cache"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -9549,6 +9833,17 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
+			("execution", "0305_event_publication"),
+			("execution", "0306_upload_transfer_leases"),
+			("execution", "0307_placement_wait_indexes"),
+			("execution", "0308_placement_wait_fence"),
+			("execution", "0303_cache_diagnostics"),
+			("execution", "0304_cache_retention"),
+			("execution", "0309_merge_placement_and_cache"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -9686,6 +9981,17 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
+			("execution", "0305_event_publication"),
+			("execution", "0306_upload_transfer_leases"),
+			("execution", "0307_placement_wait_indexes"),
+			("execution", "0308_placement_wait_fence"),
+			("execution", "0303_cache_diagnostics"),
+			("execution", "0304_cache_retention"),
+			("execution", "0309_merge_placement_and_cache"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -9935,6 +10241,17 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
+			("execution", "0305_event_publication"),
+			("execution", "0306_upload_transfer_leases"),
+			("execution", "0307_placement_wait_indexes"),
+			("execution", "0308_placement_wait_fence"),
+			("execution", "0303_cache_diagnostics"),
+			("execution", "0304_cache_retention"),
+			("execution", "0309_merge_placement_and_cache"),
 		])
 		.await;
 
@@ -10099,6 +10416,17 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
+			("execution", "0305_event_publication"),
+			("execution", "0306_upload_transfer_leases"),
+			("execution", "0307_placement_wait_indexes"),
+			("execution", "0308_placement_wait_fence"),
+			("execution", "0303_cache_diagnostics"),
+			("execution", "0304_cache_retention"),
+			("execution", "0309_merge_placement_and_cache"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -10801,6 +11129,17 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
+			("execution", "0305_event_publication"),
+			("execution", "0306_upload_transfer_leases"),
+			("execution", "0307_placement_wait_indexes"),
+			("execution", "0308_placement_wait_fence"),
+			("execution", "0303_cache_diagnostics"),
+			("execution", "0304_cache_retention"),
+			("execution", "0309_merge_placement_and_cache"),
 		])
 		.await;
 	let tenant = "call-owner";
@@ -12335,4 +12674,393 @@ async fn durable_event_intake_migrates_populated_pending_and_reverses(
 	assert_eq!(pol.len(), 1, "tenant_isolation policy must be restored");
 	tx.commit().await.unwrap();
 	fixture_pool.close().await;
+}
+
+/// Deployment fencing covers both kinds of pending owner. Check the actual
+/// reverse DDL, including what it sees without an active Tenant scope.
+#[rstest]
+#[case::contended(false)]
+#[case::awaiting_pod_start(true)]
+#[tokio::test]
+async fn placement_downgrade_requires_drain_and_old_command_submission_is_fenced(
+	#[case] starting: bool,
+	#[future] fresh_database: MigrationFixture,
+) {
+	use aidash_domain::run_state::{PlacementWait, RecoveryState, RunState, encode};
+	use aidash_server::database::scope::begin_fixture_deployment;
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	let tenant = "placement";
+	fixture.tenant_root(tenant).await;
+	let space = fixture.scratch_space(tenant).await;
+	let node = aidash_domain::nodes::NodeName::derived(tenant).to_string();
+	let thread = Uuid::new_v4();
+	let run = Uuid::new_v4();
+	let task = Uuid::new_v4();
+	let command = Uuid::new_v4();
+	let wait = PlacementWait::blocked(
+		None,
+		format!("{command}:1"),
+		space,
+		Uuid::new_v4(),
+		chrono::Utc::now(),
+	);
+	let state = RunState::ToolCall(Box::default());
+	let pending = encode(
+		&state,
+		&RecoveryState {
+			placement: Some(PlacementWait {
+				operation: run.to_string(),
+				ticket: Uuid::new_v4(),
+				..wait.clone()
+			}),
+			..Default::default()
+		},
+	)
+	.unwrap();
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let mut tx = begin_fixture_deployment(&pool).await.unwrap();
+	for sql in [
+		Query::insert()
+			.into_table("threads")
+			.columns([
+				"id",
+				"tenant",
+				"node",
+				"title",
+				"revision",
+				"scratch_space_id",
+				"created_by",
+			])
+			.values_panic([
+				Expr::value(thread),
+				Expr::value(tenant),
+				Expr::value(node.clone()),
+				Expr::value("Placement"),
+				Expr::value(0_i64),
+				Expr::value(space),
+				Expr::value("alice"),
+			])
+			.to_string(PostgresQueryBuilder),
+		Query::insert()
+			.into_table("tasks")
+			.columns([
+				"id",
+				"tenant",
+				"thread_id",
+				"title",
+				"description",
+				"status",
+				"revision",
+				"created_by",
+			])
+			.values_panic([
+				Expr::value(task),
+				Expr::value(tenant),
+				Expr::value(thread),
+				Expr::value("Placement"),
+				Expr::value("Resume"),
+				Expr::value("RUNNING"),
+				Expr::value(1_i64),
+				Expr::value("alice"),
+			])
+			.to_string(PostgresQueryBuilder),
+		Query::insert()
+			.into_table("task_executions")
+			.columns([
+				"id",
+				"tenant",
+				"task_id",
+				"thread_id",
+				"node",
+				"home_node",
+				"agent_id",
+				"agent_version",
+				"phase",
+				"control",
+				"pending",
+			])
+			.values_panic([
+				Expr::value(run),
+				Expr::value(tenant),
+				Expr::value(task),
+				Expr::value(thread),
+				Expr::value(node.clone()),
+				Expr::value(format!("aidash://migration/{node}")),
+				Expr::value("agent"),
+				Expr::value("1"),
+				Expr::value("TOOL_CALL"),
+				Expr::value("ACTIVE"),
+				Expr::value(pending),
+			])
+			.to_string(PostgresQueryBuilder),
+		Query::insert()
+			.into_table("core_operations")
+			.columns([
+				"id",
+				"area_id",
+				"run_id",
+				"credential_id",
+				"tenant",
+				"principal",
+				"request_key",
+				"digest",
+				"kind",
+				"state",
+				"epoch",
+				"generation",
+				"revision",
+				"policy_revision",
+				"subjects",
+				"input",
+				"result",
+			])
+			.values_panic([
+				Expr::value(command),
+				Expr::value(Uuid::new_v4()),
+				Expr::value(run),
+				Expr::value(Uuid::new_v4()),
+				Expr::value(tenant),
+				Expr::value("agent"),
+				Expr::value(command.to_string()),
+				Expr::value("fixture"),
+				Expr::value("shell"),
+				Expr::value("prepared"),
+				Expr::value(1_i64),
+				Expr::value(1_i64),
+				Expr::value(1_i64),
+				Expr::value(1_i64),
+				Expr::value(json!([])),
+				Expr::value(json!({"runtime":"pod","scratch_space_id":space})),
+				Expr::value(if starting {
+					json!({"waiting_reason":"Task Pod starting","placement_recheck":wait.ticket})
+				} else {
+					json!({"placement_wait":wait})
+				}),
+			])
+			.to_string(PostgresQueryBuilder),
+	] {
+		sqlx::query(&sql).execute(&mut *tx).await.unwrap();
+	}
+	tx.commit().await.unwrap();
+	let mut stale = begin_fixture_deployment(&pool).await.unwrap();
+	let submit = Query::update()
+		.table("core_operations")
+		.value(Alias::new("state"), "submitted")
+		.value(Alias::new("result"), json!({"dispatch_pending":true}))
+		.and_where(Expr::col("id").eq(Expr::value(command)))
+		.to_string(PostgresQueryBuilder);
+	let error = sqlx::query(&submit).execute(&mut *stale).await.unwrap_err();
+	assert!(error.to_string().contains("placement ticket"), "{error}");
+	stale.rollback().await.unwrap();
+	let mut stale = begin_fixture_deployment(&pool).await.unwrap();
+	let forget = Query::update()
+		.table("core_operations")
+		.value(
+			Alias::new("result"),
+			json!({"waiting_reason":"Space Base staging"}),
+		)
+		.and_where(Expr::col("id").eq(Expr::value(command)))
+		.to_string(PostgresQueryBuilder);
+	let error = sqlx::query(&forget).execute(&mut *stale).await.unwrap_err();
+	assert!(error.to_string().contains("placement ticket"), "{error}");
+	stale.rollback().await.unwrap();
+	let reverse =
+		include_str!("../../../../migrations/execution/sql/backward/0308_placement_wait_fence.sql");
+	let drain_run = Query::update()
+		.table("task_executions")
+		.value(
+			Alias::new("pending"),
+			encode(&state, &RecoveryState::default()).unwrap(),
+		)
+		.and_where(Expr::col("id").eq(Expr::value(run)))
+		.to_string(PostgresQueryBuilder);
+	let cancel = Query::update()
+		.table("core_operations")
+		.value(Alias::new("state"), "cancelled")
+		.value(Alias::new("result"), json!({"termination_confirmed":true}))
+		.and_where(Expr::col("id").eq(Expr::value(command)))
+		.to_string(PostgresQueryBuilder);
+	for (constraint, drain) in [
+		("execution_drain_placement_waits", drain_run),
+		("execution_drain_prepared_placements", cancel),
+	] {
+		let mut rollback = pool.begin().await.unwrap();
+		let error = sqlx::raw_sql(reverse)
+			.execute(&mut *rollback)
+			.await
+			.unwrap_err();
+		assert_eq!(
+			error.as_database_error().unwrap().constraint(),
+			Some(constraint),
+			"{error}"
+		);
+		rollback.rollback().await.unwrap();
+		let mut tx = begin_fixture_deployment(&pool).await.unwrap();
+		assert_eq!(
+			sqlx::query(&drain)
+				.execute(&mut *tx)
+				.await
+				.unwrap()
+				.rows_affected(),
+			1
+		);
+		tx.commit().await.unwrap();
+	}
+	let mut rollback = pool.begin().await.unwrap();
+	sqlx::raw_sql(reverse)
+		.execute(&mut *rollback)
+		.await
+		.unwrap();
+	rollback.rollback().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn populated_upgrade_preserves_checkpoints_and_blocks_unconfirmed_stops(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	let mut plan = MigrationPlan::new();
+	plan.migrations =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.all_migrations()
+			.await
+			.unwrap();
+	plan.sort().unwrap();
+	let checkpoints = ("execution", "0301_task_layer_state_machines");
+	let stops = ("workspaces", "0145_drop_task_plan_node_stops");
+	let baseline = history_before(&plan, &[checkpoints, stops]);
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone());
+	executor.apply_migrations(&baseline).await.unwrap();
+	fixture.tenant_root("acme").await;
+	let space = fixture.scratch_space("acme").await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
+	let (layer, base, run, task, thread) = (
+		Uuid::new_v4(),
+		Uuid::new_v4(),
+		Uuid::new_v4(),
+		Uuid::new_v4(),
+		Uuid::new_v4(),
+	);
+	sqlx::query("INSERT INTO threads (id,tenant,node,title,revision,scratch_space_id,created_by) VALUES ($1,'acme',$2,'Upgrade',1,$3,'alice')").bind(thread).bind(&node).bind(space).execute(&mut *tx).await.unwrap();
+	sqlx::query("INSERT INTO tasks (id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,'acme',$2,'Upgrade','Fixture','COMPLETED',1,'alice')").bind(task).bind(thread).execute(&mut *tx).await.unwrap();
+	sqlx::query("INSERT INTO task_executions (id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,pending,revision) VALUES ($1,'acme',$2,$3,$4,'aidash://upgrade','agent','1.0.0','COMPLETED',$5,1)").bind(run).bind(task).bind(thread).bind(&node).bind(json!({"data": {}, "state_version": 1})).execute(&mut *tx).await.unwrap();
+	sqlx::query("INSERT INTO execution_space_base_versions (id,tenant,scratch_space_id,digest,manifest_bytes,is_current,created_at) VALUES ($1,'acme',$2,$3,0,true,now())").bind(base).bind(space).bind(format!("sha256:{}","ab".repeat(32))).execute(&mut *tx).await.unwrap();
+	sqlx::query("INSERT INTO execution_task_layers (id,tenant,scratch_space_id,task_id,task_generation,base_version_id,storage_bytes,last_active_at) VALUES ($1,'acme',$2,$3,1,$4,21474836480,now())").bind(layer).bind(space).bind(task).bind(base).execute(&mut *tx).await.unwrap();
+	// Equal timestamps and reverse insertion order exercise the UUID tie-break.
+	for (n, state) in [(4, "network"), (3, "uploaded"), (2, "saved"), (1, "saved")] {
+		let id = Uuid::from_u128(n);
+		sqlx::query("INSERT INTO stints (id,tenant,run_id,agent_id,agent_version,node,started_at,ended_at,end_reason) VALUES ($1,'acme',$2,'agent','1.0.0',$3,now(),now(),'completed')").bind(id).bind(run).bind(&node).execute(&mut *tx).await.unwrap();
+		sqlx::query("INSERT INTO execution_layer_checkpoints (id,tenant,scratch_space_id,layer_id,pod_id,pod_generation,task_generation,ended_at,retry_at,state,digest) VALUES ($1,'acme',$2,$3,$4,1,1,now(),now(),$5,$6)").bind(id).bind(space).bind(layer).bind(Uuid::new_v4()).bind(state).bind((state!="network").then(||format!("sha256:{n:064x}"))).execute(&mut *tx).await.unwrap();
+	}
+	sqlx::query("INSERT INTO task_plan_node_stops (task_id,tenant,card_id,conductor_run_id,retry_at) VALUES ($1,'acme',$2,$3,now())").bind(task).bind(thread).bind(run).execute(&mut *tx).await.unwrap();
+	tx.commit().await.unwrap();
+	let upgrade = migration_in(&plan.migrations, checkpoints.0, checkpoints.1);
+	executor
+		.apply_migrations(std::slice::from_ref(&upgrade))
+		.await
+		.unwrap();
+	let drop_stops = migration_in(&plan.migrations, stops.0, stops.1);
+	let error = executor
+		.apply_migrations(std::slice::from_ref(&drop_stops))
+		.await
+		.unwrap_err();
+	assert!(
+		error
+			.to_string()
+			.contains("Unconfirmed delegated Node stops"),
+		"{error}"
+	);
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	let rows: Vec<(Uuid,Uuid,i64,String,Option<String>)> = sqlx::query_as("SELECT id,stint_id,position,state,digest FROM execution_layer_checkpoints WHERE layer_id=$1 ORDER BY position").bind(layer).fetch_all(&mut *tx).await.unwrap();
+	assert_eq!(rows.len(), 4);
+	for (i, (id, stint, position, state, digest)) in rows.into_iter().enumerate() {
+		let n = i + 1;
+		assert_eq!(id, Uuid::from_u128(n as u128));
+		assert_eq!(stint, id);
+		assert_eq!(position, i as i64);
+		assert_eq!(state, if n == 4 { "pending" } else { "saved" });
+		assert_eq!(digest, (n != 4).then(|| format!("sha256:{n:064x}")));
+	}
+	assert_eq!(
+		sqlx::query(
+			"UPDATE task_plan_node_stops SET confirmed_at=now() WHERE task_id=$1 AND confirmed_at IS NULL"
+		)
+		.bind(task)
+		.execute(&mut *tx)
+		.await
+		.unwrap()
+		.rows_affected(),
+		1
+	);
+	tx.commit().await.unwrap();
+	executor.apply_migrations(&[drop_stops]).await.unwrap();
+	assert!(
+		sqlx::query_scalar::<_, bool>("SELECT to_regclass('public.task_plan_node_stops') IS NULL")
+			.fetch_one(&pool)
+			.await
+			.unwrap()
+	);
+
+	// A populated legacy-only layer can return to the old FK and required retry time.
+	executor
+		.rollback_migrations(std::slice::from_ref(&upgrade))
+		.await
+		.unwrap();
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	assert_eq!(
+		sqlx::query_scalar::<_, i64>(
+			"SELECT count(*) FROM execution_layer_checkpoints WHERE layer_id=$1 AND retry_at IS NOT NULL"
+		)
+		.bind(layer)
+		.fetch_one(&mut *tx)
+		.await
+		.unwrap(),
+		4
+	);
+	tx.commit().await.unwrap();
+	executor
+		.apply_migrations(std::slice::from_ref(&upgrade))
+		.await
+		.unwrap();
+
+	// Persist the final writer's pending row and settle its snapshot without a Stint.
+	let final_id = Uuid::new_v4();
+	let digest = format!("sha256:{}", "cd".repeat(32));
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO execution_layer_checkpoints (id,tenant,scratch_space_id,layer_id,task_generation,ended_at,state,kind,final_generation,position,requested) VALUES ($1,'acme',$2,$3,1,now(),'pending','final',1,4,true)").bind(final_id).bind(space).bind(layer).execute(&mut *tx).await.unwrap();
+	sqlx::query(
+		"UPDATE execution_layer_checkpoints SET state='saved', requested=false, digest=$2 WHERE id=$1",
+	)
+	.bind(final_id)
+	.bind(&digest)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let error = executor.rollback_migrations(&[upgrade]).await.unwrap_err();
+	assert!(
+		error
+			.to_string()
+			.contains("Cannot downgrade execution/0301"),
+		"{error}"
+	);
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	let saved: String = sqlx::query_scalar("SELECT digest FROM execution_layer_checkpoints WHERE id=$1 AND kind='final' AND stint_id IS NULL AND state='saved'").bind(final_id).fetch_one(&mut *tx).await.unwrap();
+	assert_eq!(saved, digest);
+	assert!(sqlx::query_scalar::<_,bool>("SELECT relforcerowsecurity AND to_regprocedure('public.aidash_record_stint_end()') IS NOT NULL FROM pg_class WHERE oid='public.execution_layer_checkpoints'::regclass").fetch_one(&mut *tx).await.unwrap());
+	tx.commit().await.unwrap();
 }

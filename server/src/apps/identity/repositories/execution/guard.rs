@@ -76,9 +76,28 @@ async fn stored_snapshot(
 	access: &mut Access,
 	run: &RunMetadata,
 ) -> Result<Option<aidash_domain::registry::bindings::BindingSnapshot>> {
-	crate::apps::execution::models::Run::binding_snapshot_in(&mut **access.tx, run.id)
-		.await
-		.map_err(Into::into)
+	let Some(value) = crate::apps::execution::models::Run::cached_binding_snapshot_in(
+		&mut **access.tx,
+		&access.journal_cache,
+		&access.node_id,
+		run.id,
+		&access.identity.tenant,
+		Some(run.node.as_str()),
+		Some(run.thread_id),
+	)
+	.await?
+	else {
+		return Ok(None);
+	};
+	match serde_json::from_value::<aidash_domain::registry::bindings::BindingSnapshot>(value) {
+		Ok(snapshot) => Ok(Some(snapshot)),
+		// Match `Run::binding_snapshot_in`: a damaged context yields None rather than an error.
+		Err(_) => {
+			crate::apps::execution::models::Run::binding_snapshot_in(&mut **access.tx, run.id)
+				.await
+				.map_err(Into::into)
+		}
+	}
 }
 
 /// The first definition a Run may no longer use, or none (the Use Recheck). A Run without a

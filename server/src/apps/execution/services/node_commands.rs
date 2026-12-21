@@ -59,6 +59,13 @@ impl CapabilityCommand for RunNode {
 						.unwrap_or_else(|_| "aidash=info".into()),
 				)
 				.try_init();
+			// `pg_stat_activity` names which process holds a session (#1823).
+			crate::database::labels::set_process(match self.0 {
+				Role::Serve | Role::Server => "server",
+				Role::Worker => "worker",
+				Role::EgressGateway => "egress-gateway",
+				Role::PreviewGateway => "preview-gateway",
+			});
 			// Each startup path confirms the migration state itself.
 			let settings = load_settings()?;
 			match self.0 {

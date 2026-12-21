@@ -15,6 +15,7 @@ from execution_pod import ExecutionPodController, ExecutionPodError
 from handler_fixture import Handler
 import node_guard
 from runner_journal import save
+from task_pod_watch import layer_labels
 from task_pods import TaskPods, allocation_key, pv_pool_id
 
 
@@ -48,6 +49,7 @@ def make_pod(binding, *, pod_uid=None, node_name='node-a', phase='Running',
     meta = {
         'name': name,
         'uid': pod_uid or str(uuid4()),
+        'labels': layer_labels(binding),
         'annotations': {
             'aidash.run/task-placement': json.dumps(binding, sort_keys=True),
             'aidash.run/epoch': str(epoch),
@@ -134,6 +136,20 @@ def make_pv(volume_name, claim_name, claim_uid, *, node_name='node-a',
             },
         },
     }
+
+
+def merge_patch(target, patch_data):
+    """Apply a JSON merge patch; metadata.uid and resourceVersion are preconditions only."""
+    for key, value in patch_data.items():
+        if key in ('uid', 'resourceVersion') and 'name' in target:
+            continue
+        if isinstance(value, dict) and isinstance(target.get(key), dict):
+            merge_patch(target[key], value)
+        elif isinstance(value, dict):
+            target[key] = {}
+            merge_patch(target[key], value)
+        else:
+            target[key] = value
 
 
 class FakeCluster:
@@ -286,18 +302,25 @@ class FakeCluster:
                     stdout=json.dumps({'items': list(self.nodes.values())}).encode(),
                     stderr=b'',
                 )
-        elif verb == 'patch' and arguments[1] == 'pvc':
-            if self.patch_error is not None:
+        elif verb == 'patch' and arguments[1] in ('pvc', 'pod'):
+            if arguments[1] == 'pvc' and self.patch_error is not None:
                 err = self.patch_error
                 if isinstance(err, Exception):
                     raise err
                 raise RuntimeError(err)
-            name = arguments[2]
-            claim = self.claims[name]
+            store = self.claims if arguments[1] == 'pvc' else self.pods
+            target = store[arguments[2]]
             patch_data = json.loads(arguments[arguments.index('-p') + 1])
-            requested = patch_data['spec']['resources']['requests']['storage']
-            claim['spec']['resources']['requests']['storage'] = requested
-            return SimpleNamespace(returncode=0, stdout=json.dumps(claim).encode(), stderr=b'')
+            preconditions = patch_data.get('metadata') or {}
+            if preconditions.get('uid') not in (None, target['metadata']['uid']):
+                raise RuntimeError('Error from server (Conflict): uid precondition failed')
+            merge_patch(target, patch_data)
+            return SimpleNamespace(returncode=0, stdout=json.dumps(target).encode(), stderr=b'')
+        elif verb == 'annotate' and arguments[1] in ('pvc', 'pod'):
+            store = self.claims if arguments[1] == 'pvc' else self.pods
+            key, value = arguments[3].split('=', 1)
+            store[arguments[2]]['metadata'].setdefault('annotations', {})[key] = value
+            return SimpleNamespace(returncode=0, stdout=b'', stderr=b'')
         raise AssertionError('unexpected kube call: ' + repr(arguments))
 
     def call_http(self, method, path, body=None):
@@ -439,12 +462,6 @@ class AdaptiveStorageTest(unittest.TestCase):
                            requested_bytes=storage_bytes, provisioned_bytes=storage_bytes)
         pv = make_pv(pv_name, claim['metadata']['name'], claim_uid, node_name=node_name,
                      device_class=device_class)
-        folder = self.cluster.task_pods.root / binding['pod_id']
-        folder.mkdir(parents=True, exist_ok=True)
-        save(folder / 'placement.json', binding)
-        journal = folder / allocation_key(binding)
-        journal.mkdir(parents=True, exist_ok=True)
-        (journal / 'incarnation').write_text(pod_uid)
         self.cluster.pods[pod['metadata']['name']] = pod
         self.cluster.claims[claim['metadata']['name']] = claim
         self.cluster.pvs[pv_name] = pv
@@ -596,15 +613,20 @@ class AdaptiveStorageTest(unittest.TestCase):
         self.cluster.task_pods.sample_storage(now=now)
         self.assertNotIn(key, self.cluster.task_pods.storage_samples)
 
-    def test_sampling_retains_fresh_sample_on_transient_guard_error_without_affecting_renewals(self):
+    def test_sampling_retains_fresh_sample_on_transient_guard_error_without_affecting_observations(self):
         binding, pod, _, _ = self.place_live_layer(node_name='node-a')
+        key = (binding['pod_id'], binding['pod_generation'])
         now = time.time()
         self.cluster.task_pods.sample_storage(now=now)
         self.cluster.guard_error = RuntimeError('guard exec timed out')
-        # Lease renewals stay independent of guard storage sampling failures.
-        renewals = self.cluster.task_pods.renewals({'items': [pod]})
-        self.assertEqual(len(renewals['pods']), 1)
-        self.assertTrue(renewals['pods'][0]['ready'])
+        # The observation poll and its lease renewal stay independent of guard sampling failures.
+        task_pods = self.cluster.task_pods
+        task_pods.watch.replace('pods', [pod])
+        task_pods.deadlines.pop(key)
+        report = task_pods.observations(task_pods.watch.boot, 0)
+        self.assertEqual(len(report['snapshot']['pods']), 1)
+        self.assertTrue(report['snapshot']['pods'][0]['ready'])
+        self.assertGreater(task_pods.deadlines[key], now)
         # Fresh sample from 10s ago is still served during a single transient guard error.
         self.cluster.task_pods.sample_storage(now=now + 10)
         self.assertIn((binding['pod_id'], binding['pod_generation']), self.cluster.task_pods.storage_samples)
@@ -660,7 +682,8 @@ class AdaptiveStorageTest(unittest.TestCase):
         self.assertEqual(reply['requested_bytes'], 4 * GiB)
         self.assertEqual(reply['provisioned_bytes'], 2 * GiB)
         self.assertEqual(claim['spec']['resources']['requests']['storage'], str(4 * GiB))
-        self.assertEqual(json.loads((journal_dir / 'storage.json').read_bytes()), 4 * GiB)
+        # The claim holds the new size; the Runner records none of its own (#1731).
+        self.assertFalse((journal_dir / 'storage.json').exists())
         # Pod was never deleted or recreated, and command journal is preserved.
         self.assertFalse(any(call[0] == 'delete' for call in self.cluster.kube_calls))
         self.assertTrue(cmd_path.exists())
@@ -740,7 +763,7 @@ class AdaptiveStorageTest(unittest.TestCase):
         self.assertEqual((status, err['code']), (409, 'stale_generation'))
         self.assertEqual(err['detail']['reason'], 'lease_expired')
 
-    def test_expand_reconciles_after_uncertain_failure_and_runner_restart(self):
+    def test_expand_reconciles_from_the_claim_after_uncertain_failure_and_runner_restart(self):
         binding, pod, claim, pv = self.place_live_layer(node_name='node-a', storage_bytes=2 * GiB)
         pool_id = pv_pool_id(pv, claim, pod)
         payload = {
@@ -752,34 +775,42 @@ class AdaptiveStorageTest(unittest.TestCase):
             'target_bytes': 5 * GiB,
         }
 
-        # 1. Definitive API refusal rolls back storage.json so original reservation stays valid.
+        def files():
+            return [path for path in self.root.rglob('*') if path.is_file()]
+
+        # 1. A definitive API refusal answers a rejected receipt; the claim keeps its size.
         self.cluster.patch_error = 'Error from server (Forbidden): exceeded quota'
         status, err = self.cluster.call_http('POST', '/v3/task-pods/expand', payload)
         self.assertEqual((status, err), (200, dict(payload, rejected=True, requested_bytes=2 * GiB,
                                                    provisioned_bytes=2 * GiB)))
-        journal_dir = self.cluster.task_pods.root / binding['pod_id'] / allocation_key(binding)
-        self.assertFalse((journal_dir / 'storage.json').exists())
+        self.assertEqual(files(), [])
 
-        # 2. Uncertain failure (timeout) keeps storage.json=5 GiB across a Runner restart.
+        # 2. An uncertain failure (timeout) leaves nothing behind but the claim itself.
         self.cluster.patch_error = TimeoutError('apiserver request timed out')
         status, _ = self.cluster.call_http('POST', '/v3/task-pods/expand', payload)
         self.assertEqual(status, 503)
-        self.assertEqual(json.loads((journal_dir / 'storage.json').read_bytes()), 5 * GiB)
+        self.assertEqual(files(), [])
 
-        # Simulate Runner restart (fresh TaskPods instance) + lease confirmation.
+        # Runner restart (fresh TaskPods instance) + the server's lease.
         self.cluster.patch_error = None
         self.cluster.task_pods = TaskPods(self.cluster.runner)
         self.cluster.task_pods.confirm((binding['pod_id'], binding['pod_generation']), int(time.time()) + 30)
-
-        # Shrinking to 4 GiB after restart is refused against persisted 5 GiB intent.
-        status, err = self.cluster.call_http('POST', '/v3/task-pods/expand', dict(payload, target_bytes=4 * GiB))
-        self.assertEqual((status, err['code']), (409, 'stale_generation'))
 
         # Retrying the same 5 GiB request reconciles the PVC patch cleanly.
         status, reply = self.cluster.call_http('POST', '/v3/task-pods/expand', payload)
         self.assertEqual(status, 200)
         self.assertEqual(reply['requested_bytes'], 5 * GiB)
         self.assertEqual(claim['spec']['resources']['requests']['storage'], str(5 * GiB))
+
+        # The claim is the record: a smaller target is refused against it, the same one is a no-op.
+        status, err = self.cluster.call_http('POST', '/v3/task-pods/expand', dict(payload, target_bytes=4 * GiB))
+        self.assertEqual((status, err['code']), (409, 'stale_generation'))
+        self.assertEqual(err['detail']['reason'], 'placement_storage_changed')
+        patches = sum(1 for call in self.cluster.kube_calls if call[0] == 'patch')
+        status, reply = self.cluster.call_http('POST', '/v3/task-pods/expand', payload)
+        self.assertEqual((status, reply['requested_bytes']), (200, 5 * GiB))
+        self.assertEqual(sum(1 for call in self.cluster.kube_calls if call[0] == 'patch'), patches)
+        self.assertEqual(files(), [])
 
     def test_expand_rejects_pod_uid_change_and_invalid_inputs_and_updates_storage_capacity_view(self):
         self.cluster.config['max_capacity_bytes'] = 10 * GiB
@@ -822,7 +853,7 @@ class AdaptiveStorageTest(unittest.TestCase):
         status, err = self.cluster.call_http('POST', '/v3/task-pods/expand', dict(payload, target_bytes=5 * GiB))
         self.assertEqual((status, err['code']), (409, 'stale_generation'))
 
-    def test_start_monitor_spawns_storage_thread_away_from_lease_renewal(self):
+    def test_start_monitor_spawns_storage_thread_beside_the_watches(self):
         threads = []
 
         def fake_thread(**kwargs):
@@ -830,9 +861,11 @@ class AdaptiveStorageTest(unittest.TestCase):
             return SimpleNamespace(start=lambda: None)
         with patch('threading.Thread', side_effect=fake_thread):
             self.cluster.task_pods.start_monitor()
-        self.assertIn('task-pod-leases', threads)
+        # The server's poll renews leases now; no lease thread is left (#1731).
+        self.assertNotIn('task-pod-leases', threads)
         self.assertIn('task-pod-storage', threads)
-        self.assertNotEqual('task-pod-leases', 'task-pod-storage')
+        for kind in ('pods', 'volumes', 'nodes'):
+            self.assertIn('task-pod-watch-' + kind, threads)
 
 
 if __name__ == '__main__':
