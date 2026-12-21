@@ -10,6 +10,7 @@ use aidash_application::{
 		},
 	},
 	repeats::{Repeats, Report},
+	task_group::{ChildContext, RunDrains},
 };
 use std::{
 	future::Future,
@@ -73,37 +74,61 @@ where
 		Lost,
 		Failed(Error),
 	}
+	let run_drain = leases.run_drain(run);
+	let supervisor = RunDrains::drain_and_advance(&run_drain).await;
 	let mut group = TaskGroup::new();
-	group.spawn(outside, async move {
-		let slot = Arc::new(Mutex::new(None));
-		let out = slot.clone();
-		task_scope
-			.run(Box::pin(async move {
-				let (result, snapshot) = timings::capture(work).await;
-				*out.lock()
-					.unwrap_or_else(std::sync::PoisonError::into_inner) = Some((result, snapshot));
-			}))
-			.await;
-		let (result, snapshot) = slot
-			.lock()
-			.unwrap_or_else(std::sync::PoisonError::into_inner)
-			.take()
-			.expect("keepalive work task completed without storing outcome");
-		Race::Completed(result, snapshot)
-	});
-	group.spawn(outside, async move {
-		let mut heartbeat = tokio::time::interval(Duration::from_secs((seconds / 3).max(1) as u64));
-		heartbeat.tick().await;
-		loop {
-			heartbeat.tick().await;
-			match renew(leases.as_ref(), run, token, seconds).await {
-				Ok(true) => {}
-				Ok(false) => return Race::Lost,
-				Err(error) => return Race::Failed(error),
-			}
-		}
-	});
+	if group
+		.try_spawn_with_context(
+			outside,
+			ChildContext::new().abort_under(supervisor.clone()),
+			async move {
+				let slot = Arc::new(Mutex::new(None));
+				let out = slot.clone();
+				task_scope
+					.run(Box::pin(async move {
+						let (result, snapshot) = timings::capture(work).await;
+						*out.lock()
+							.unwrap_or_else(std::sync::PoisonError::into_inner) = Some((result, snapshot));
+					}))
+					.await;
+				let (result, snapshot) = slot
+					.lock()
+					.unwrap_or_else(std::sync::PoisonError::into_inner)
+					.take()
+					.expect("keepalive work task completed without storing outcome");
+				Race::Completed(result, snapshot)
+			},
+		)
+		.is_err()
+	{
+		return Ok(Completion::Lost);
+	}
+	if group
+		.try_spawn_with_context(
+			outside,
+			ChildContext::new().abort_under(supervisor.clone()),
+			async move {
+				let mut heartbeat =
+					tokio::time::interval(Duration::from_secs((seconds / 3).max(1) as u64));
+				heartbeat.tick().await;
+				loop {
+					heartbeat.tick().await;
+					match renew(leases.as_ref(), run, token, seconds).await {
+						Ok(true) => {}
+						Ok(false) => return Race::Lost,
+						Err(error) => return Race::Failed(error),
+					}
+				}
+			},
+		)
+		.is_err()
+	{
+		group.abort_and_join().await;
+		RunDrains::drain_if_current(&run_drain, &supervisor).await;
+		return Ok(Completion::Lost);
+	}
 	let winner = group.join_first().await;
+	RunDrains::drain_if_current(&run_drain, &supervisor).await;
 	winner.apply_refusal_note();
 	match winner.value {
 		Race::Completed(result, snapshot) => {
@@ -357,24 +382,39 @@ pub async fn run_worker(
 	seconds: i32,
 	stopping: watch::Receiver<bool>,
 ) -> Result<()> {
+	let worker_drain = leases.worker_drain();
+	let supervisor = RunDrains::drain_and_advance(&worker_drain).await;
 	let mut background = TaskGroup::new();
 	let run_activation = activation.clone();
 	let run_stopping = stopping.clone();
-	background.spawn_root(outside, move |child| {
-		Box::pin(run_activation.run(child, run_stopping))
-	});
+	if let Err(error) = background.try_spawn_root_with_context(
+		outside,
+		ChildContext::new().abort_under(supervisor.clone()),
+		move |child| Box::pin(run_activation.run(child, run_stopping)),
+	) {
+		return Err(Error::Conflict(error.to_string()));
+	}
 	let term_stopping = stopping.clone();
-	background.spawn_root(outside, move |child| {
-		Box::pin(deliver_terminal_until(
-			child,
-			terminal,
-			leases,
-			seconds,
-			term_stopping,
-		))
-	});
+	if let Err(error) = background.try_spawn_root_with_context(
+		outside,
+		ChildContext::new().abort_under(supervisor.clone()),
+		move |child| {
+			Box::pin(deliver_terminal_until(
+				child,
+				terminal,
+				leases,
+				seconds,
+				term_stopping,
+			))
+		},
+	) {
+		background.abort_and_join().await;
+		RunDrains::drain_if_current(&worker_drain, &supervisor).await;
+		return Err(Error::Conflict(error.to_string()));
+	}
 	let result = activation.worker(outside, repository, stopping).await;
 	background.abort_and_join().await;
+	RunDrains::drain_if_current(&worker_drain, &supervisor).await;
 	result
 }
 

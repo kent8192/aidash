@@ -157,6 +157,9 @@ pub struct Store {
 	/// The only Pod port the Preview NetworkPolicy admits.
 	pub preview_pod_port: Option<u16>,
 	pub(crate) recovery_cursors: std::sync::Arc<run_state::RecoveryCursors>,
+	/// Surviving `DrainSupervisor` slots keyed by Run plus the worker-level
+	/// slot, shared across Store clones (ADR 0234, #1967).
+	pub(crate) run_drains: std::sync::Arc<aidash_application::task_group::RunDrains>,
 	/// Tenants found for Runs, Threads, tasks and grants, shared by every
 	/// clone of this Store.
 	pub(crate) tenancies: std::sync::Arc<tenancies::Tenancies>,
@@ -670,6 +673,7 @@ impl Store {
 			preview_domain: None,
 			preview_pod_port: None,
 			recovery_cursors: Default::default(),
+			run_drains: Default::default(),
 			tenancies: Default::default(),
 			tool_slots,
 			step_admission,
@@ -901,6 +905,7 @@ impl Store {
 			preview_domain: self.preview_domain.clone(),
 			preview_pod_port: self.preview_pod_port,
 			recovery_cursors: self.recovery_cursors.clone(),
+			run_drains: self.run_drains.clone(),
 			tenancies: self.tenancies.clone(),
 			tool_slots: self.tool_slots.clone(),
 			step_admission: std::sync::Arc::new(crate::database::admission::StepAdmission::new(
@@ -990,6 +995,7 @@ impl Store {
 			preview_domain: self.preview_domain.clone(),
 			preview_pod_port: self.preview_pod_port,
 			recovery_cursors: self.recovery_cursors.clone(),
+			run_drains: self.run_drains.clone(),
 			tenancies: self.tenancies.clone(),
 			tool_slots: self.tool_slots.clone(),
 			step_admission: self.step_admission.clone(),

@@ -59,6 +59,7 @@ pub(crate) async fn known_exception<F: Future>(path: &'static str, work: F) -> F
 /// worker step or provider call on its own Tokio task, so its short-lived
 /// transactions never collide with the caller task's per-task transaction count
 /// (ADR 0224, #1967). Dropping the returned future aborts the spawned task.
+#[cfg(test)]
 pub(crate) async fn isolated_task<F>(work: F) -> F::Output
 where
 	F: Future + Send + 'static,
@@ -71,6 +72,7 @@ where
 /// Visibility Epoch staleness flag so the caller can merge or reject adoption.
 /// Registers with a fresh [`DrainSupervisor`] when the caller does not hold a
 /// longer-lived one.
+#[cfg(test)]
 pub(crate) async fn isolated_task_scoped<F>(work: F) -> IsolatedOutput<F::Output>
 where
 	F: Future + Send + 'static,
@@ -82,32 +84,57 @@ where
 		.expect("fresh supervisor is open")
 }
 
-/// Run closure-scoped work on an isolated Tokio task with its own `OutsideTx`
-/// root (pre-PR 5/6 adapter boundary until `ExecutionTool` and `Home::complete`
-/// thread `&mut OutsideTx`).
-pub(crate) async fn isolated_root<T>(
-	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
-	+ Send
-	+ 'static,
-) -> T
+/// Like [`isolated_task`], inheriting the enclosing [`DrainSupervisor`] when
+/// present so parent cancellation keeps the recovery/authority fence held until
+/// physical disposal completes, and returning [`DrainError`] if that supervisor
+/// is already draining (ADR 0234, #1967).
+pub(crate) async fn try_isolated_task<F>(work: F) -> std::result::Result<F::Output, DrainError>
 where
-	T: Send + 'static,
+	F: Future + Send + 'static,
+	F::Output: Send + 'static,
 {
-	isolated_root_scoped(work).await.value
+	Ok(try_isolated_task_scoped(work).await?.value)
 }
 
-pub(crate) async fn isolated_root_scoped<T>(
+pub(crate) async fn try_isolated_task_scoped<F>(
+	work: F,
+) -> std::result::Result<IsolatedOutput<F::Output>, DrainError>
+where
+	F: Future + Send + 'static,
+	F::Output: Send + 'static,
+{
+	let supervisor = aidash_application::task_group::current_drain_supervisor()
+		.unwrap_or_else(|| DrainSupervisor::new(1));
+	isolated_task_under(&supervisor, work).await
+}
+
+/// Run closure-scoped work on an isolated Tokio task with its own `OutsideTx`
+/// root (pre-PR 5/6 adapter boundary until `ExecutionTool` and `Home::complete`
+/// thread `&mut OutsideTx`), inheriting the enclosing [`DrainSupervisor`] when
+/// present so parent cancellation keeps the recovery/authority fence held until
+/// physical disposal completes (ADR 0234, #1967, #1992).
+pub(crate) async fn try_isolated_root<T>(
 	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
 	+ Send
 	+ 'static,
-) -> IsolatedOutput<T>
+) -> std::result::Result<T, DrainError>
 where
 	T: Send + 'static,
 {
-	let supervisor = DrainSupervisor::new(1);
-	isolated_root_under(&supervisor, work)
-		.await
-		.expect("fresh supervisor is open")
+	Ok(try_isolated_root_scoped(work).await?.value)
+}
+
+pub(crate) async fn try_isolated_root_scoped<T>(
+	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
+	+ Send
+	+ 'static,
+) -> std::result::Result<IsolatedOutput<T>, DrainError>
+where
+	T: Send + 'static,
+{
+	let supervisor = aidash_application::task_group::current_drain_supervisor()
+		.unwrap_or_else(|| DrainSupervisor::new(1));
+	isolated_root_under(&supervisor, work).await
 }
 
 /// Run closure-scoped work registered with a surviving [`DrainSupervisor`] so
@@ -521,5 +548,77 @@ mod tests {
 		.await;
 
 		assert_eq!(child_span_id, expected_id);
+	}
+
+	#[tokio::test]
+	async fn try_isolated_root_inherits_enclosing_supervisor_and_refuses_draining() {
+		let supervisor = DrainSupervisor::new(1);
+		let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+		let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+		let (cleaned_tx, cleaned_rx) = tokio::sync::oneshot::channel();
+
+		struct NotifyOnDrop(Option<tokio::sync::oneshot::Sender<()>>);
+		impl Drop for NotifyOnDrop {
+			fn drop(&mut self) {
+				if let Some(tx) = self.0.take() {
+					let _ = tx.send(());
+				}
+			}
+		}
+
+		let parent_supervisor = supervisor.clone();
+		let parent = run_owner(run_root(async move |outside| {
+			let mut group = TaskGroup::new();
+			group
+				.try_spawn_with_context(
+					outside,
+					ChildContext::new().abort_under(parent_supervisor),
+					async move {
+						try_isolated_root(move |_child| {
+							Box::pin(async move {
+								let _guard = NotifyOnDrop(Some(cleaned_tx));
+								let _ = started_tx.send(());
+								let _ = release_rx.await;
+							})
+						})
+						.await
+					},
+				)
+				.unwrap();
+			group.join_first().await
+		}));
+		let mut parent = Box::pin(parent);
+		tokio::select! {
+			_ = &mut parent => panic!("parent should wait on nested isolated root"),
+			result = started_rx => result.unwrap(),
+		}
+		assert_eq!(supervisor.active_count(), 2);
+
+		drop(parent);
+		let mut drain = Box::pin(supervisor.abort_and_drain());
+		drop(release_tx);
+		let _drained = tokio::time::timeout(std::time::Duration::from_secs(2), &mut drain)
+			.await
+			.expect("enclosing supervisor must drain nested isolated root");
+		drop(drain);
+		tokio::time::timeout(std::time::Duration::from_secs(2), cleaned_rx)
+			.await
+			.expect("nested isolated root cleanup must complete before drain")
+			.unwrap();
+		assert_eq!(supervisor.active_count(), 0);
+
+		let refused = run_owner(run_root(async move |outside| {
+			try_isolated_root_under_for_test(outside, supervisor).await
+		}))
+		.await;
+		assert!(matches!(refused, Err(DrainError::Draining { .. })));
+	}
+
+	async fn try_isolated_root_under_for_test(
+		_outside: &mut OutsideTx,
+		supervisor: DrainSupervisor,
+	) -> std::result::Result<(), DrainError> {
+		isolated_root_under(&supervisor, |_child| Box::pin(async {})).await?;
+		Ok(())
 	}
 }

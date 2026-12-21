@@ -1241,7 +1241,7 @@ impl WorkerAuthority {
 					SettlementMode::Isolated => {
 						let f = f.clone();
 						let scope = scope.clone();
-						crate::database::provider_io::isolated_root(move |outside| {
+						match crate::database::provider_io::try_isolated_root(move |outside| {
 							Box::pin(async move {
 								work_queues::dispatch_pending_for_thread(
 									outside, &f, &scope, thread_id,
@@ -1250,6 +1250,10 @@ impl WorkerAuthority {
 							})
 						})
 						.await
+						{
+							Ok(result) => result,
+							Err(error) => Err(Error::Conflict(error.to_string())),
+						}
 					}
 				};
 				if let Err(error) = settled {

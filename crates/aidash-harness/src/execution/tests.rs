@@ -27,6 +27,7 @@ struct Leases {
 	controls: Mutex<VecDeque<Result<RunControl>>>,
 	times: Mutex<Vec<Instant>>,
 	blocked_renewal: Option<Arc<tokio::sync::Notify>>,
+	run_drains: Arc<aidash_application::task_group::RunDrains>,
 }
 #[fixture]
 fn leases() -> Leases {
@@ -37,6 +38,7 @@ fn leases() -> Leases {
 		controls: Mutex::new(VecDeque::new()),
 		times: Mutex::new(vec![]),
 		blocked_renewal: None,
+		run_drains: Arc::new(aidash_application::task_group::RunDrains::new()),
 	}
 }
 #[async_trait]
@@ -74,6 +76,17 @@ impl WorkerLeases for Leases {
 			.unwrap()
 			.pop_front()
 			.unwrap_or(Ok(RunControl::Active))
+	}
+	fn run_drain(
+		&self,
+		run: Uuid,
+	) -> Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>> {
+		self.run_drains.slot(run)
+	}
+	fn worker_drain(
+		&self,
+	) -> Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>> {
+		self.run_drains.worker_slot()
 	}
 }
 
@@ -961,4 +974,75 @@ async fn step_log_distinguishes_a_lost_lease_from_concurrent_tool_time(leases: L
 			&& lines[3].contains("no_model_reason=\"placement_wait\""),
 		"{output}"
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn keepalive_drop_holds_run_drain_until_blocked_child_cleans_up_and_guards_successor(
+	leases: Leases,
+) {
+	use aidash_application::task_group::RunDrains;
+
+	let leases = Arc::new(leases);
+	let run = leases.run;
+	let run_drain = leases.run_drain(run);
+	let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+	let (cleanup_done_tx, cleanup_done_rx) = tokio::sync::oneshot::channel();
+	let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+
+	let work_leases = leases.clone();
+	let mut parent = Box::pin(OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			keepalive(
+				outside,
+				aidash_application::ports::execution::worker::noop_task_scope(),
+				async move {
+					let hold = aidash_application::task_group::current_disposal_hold()
+						.expect("keepalive work must hold a DrainSupervisor DisposalHold");
+					let _ = entered_tx.send(());
+					tokio::spawn(async move {
+						let _ = release_rx.await;
+						drop(hold);
+						let _ = cleanup_done_tx.send(());
+					});
+					std::future::pending::<Result<()>>().await
+				},
+				work_leases,
+				run,
+				Uuid::nil(),
+				60,
+			)
+			.await
+		},
+	)));
+
+	tokio::select! {
+		outcome = &mut parent => panic!("keepalive finished unexpectedly: ok={}", outcome.is_ok()),
+		res = entered_rx => res.unwrap(),
+	}
+	drop(parent);
+
+	let active_sup = run_drain.lock().await.clone();
+	assert!(active_sup.active_count() >= 1);
+
+	let mut next_gen = Box::pin(RunDrains::drain_and_advance(&run_drain));
+	assert!(
+		tokio::time::timeout(Duration::from_millis(100), &mut next_gen)
+			.await
+			.is_err(),
+		"next generation must stay fenced while DisposalHold is still active"
+	);
+
+	release_tx.send(()).unwrap();
+	let next_sup = tokio::time::timeout(Duration::from_secs(2), next_gen)
+		.await
+		.expect("next generation advances once DisposalHold drops");
+	cleanup_done_rx.await.unwrap();
+	assert_eq!(active_sup.active_count(), 0);
+	assert!(!next_sup.same_instance(&active_sup));
+
+	// Late exit from the prior generation must not seal its successor.
+	RunDrains::drain_if_current(&run_drain, &active_sup).await;
+	assert!(!run_drain.lock().await.is_draining());
 }

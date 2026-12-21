@@ -1359,12 +1359,15 @@ impl Access {
 		previous.commit().await?;
 		self.written_decisions();
 		if let Some(starts) = starts {
-			crate::database::provider_io::isolated_root(move |outside| {
+			if let Err(error) = crate::database::provider_io::try_isolated_root(move |outside| {
 				Box::pin(async move {
 					starts.after_commit(outside).await;
 				})
 			})
-			.await;
+			.await
+			{
+				tracing::warn!(%error, "post-commit queue starts deferred because supervisor is draining");
+			}
 		}
 		Ok(())
 	}
@@ -2148,12 +2151,15 @@ impl Access {
 		let (value, disposed) = self.complete_disposing(tx, result).await;
 		let value = value?;
 		if disposed && let Some(starts) = starts {
-			crate::database::provider_io::isolated_root(move |outside| {
+			if let Err(error) = crate::database::provider_io::try_isolated_root(move |outside| {
 				Box::pin(async move {
 					starts.after_commit(outside).await;
 				})
 			})
-			.await;
+			.await
+			{
+				tracing::warn!(%error, "post-commit queue starts deferred because supervisor is draining");
+			}
 		}
 		Ok(value)
 	}
