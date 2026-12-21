@@ -710,6 +710,7 @@ async fn generated_native_remote_context_has_fresh_home_identity_and_committed_o
 		grant: p.grant,
 		admission: p.admission,
 		purpose: "retrieval",
+		revoke: false,
 	});
 	let receipt = first_native_context(&p).await;
 	let banks = receipt["memory"]["banks"].as_array().unwrap();

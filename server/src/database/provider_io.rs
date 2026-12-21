@@ -1,0 +1,306 @@
+//! The server never calls a model or embedding provider, or resolves a
+//! provider's credentials, while the calling task holds a database transaction
+//! open (ADR 0224, #1823). A call can wait minutes; locks held across it stall
+//! every other session that needs the same rows, and an in-process wait on
+//! such a session is a cycle PostgreSQL cannot see.
+//!
+//! Debug builds, which include tests, count the transactions each task has
+//! open and panic when a provider call starts while the count is above zero.
+//! A task that opens a second transaction while it holds one gets a warning
+//! with a backtrace; #1853 turns that into a failure. Release builds count
+//! nothing.
+//!
+//! A task is a Tokio task, or the thread when the code runs outside one, such
+//! as a test body under `block_on`.
+use std::future::Future;
+
+tokio::task_local! {
+	/// A path that still calls a provider inside its transaction. #1823's
+	/// second PR moves each one out and removes its marker.
+	static KNOWN_EXCEPTION: &'static str;
+}
+
+/// Run `work`, a path that still calls a provider while it holds a
+/// transaction, without the check. `path` names it in the exception list of
+/// ADR 0224; the static check `provider-io-outside-transactions` lists the
+/// same paths.
+pub(crate) async fn known_exception<F: Future>(path: &'static str, work: F) -> F::Output {
+	KNOWN_EXCEPTION.scope(path, work).await
+}
+
+/// Run database work that shares a `tokio::select!` or `tokio::join!` with a
+/// worker step or provider call on its own Tokio task, so its short-lived
+/// transactions never collide with the caller task's per-task transaction count
+/// (ADR 0224, #1967). Dropping the returned future aborts the spawned task.
+pub(crate) async fn isolated_task<F>(work: F) -> F::Output
+where
+	F: Future + Send + 'static,
+	F::Output: Send + 'static,
+{
+	struct AbortOnDrop(tokio::task::AbortHandle);
+	impl Drop for AbortOnDrop {
+		fn drop(&mut self) {
+			self.0.abort();
+		}
+	}
+
+	let handle = tokio::spawn(tracing::Instrument::instrument(
+		work,
+		tracing::Span::current(),
+	));
+	let _abort = AbortOnDrop(handle.abort_handle());
+	match handle.await {
+		Ok(output) => output,
+		Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+		Err(error) => panic!("isolated database task cancelled unexpectedly: {error}"),
+	}
+}
+
+/// Refuse a provider call while this task holds a transaction (ADR 0224).
+/// `call` names the call in the panic message.
+#[track_caller]
+pub(crate) fn require_no_transaction(call: &'static str) {
+	#[cfg(debug_assertions)]
+	{
+		if KNOWN_EXCEPTION.try_with(|_| ()).is_ok() {
+			return;
+		}
+		let open = counted::open();
+		assert!(
+			open == 0,
+			"{call} started while this task holds {open} open database transaction(s); \
+			 commit or drop them before the provider call (ADR 0224)"
+		);
+	}
+	#[cfg(not(debug_assertions))]
+	let _ = call;
+}
+
+/// One transaction this task holds open. Dropping it, including when a
+/// cancelled future drops the transaction, closes the count.
+pub(crate) struct Held {
+	#[cfg(debug_assertions)]
+	key: Option<counted::Key>,
+}
+
+impl Held {
+	pub(crate) fn enter() -> Self {
+		Self {
+			#[cfg(debug_assertions)]
+			key: counted::enter(),
+		}
+	}
+}
+
+#[cfg(debug_assertions)]
+impl Drop for Held {
+	fn drop(&mut self) {
+		if let Some(key) = self.key.take() {
+			counted::leave(key);
+		}
+	}
+}
+
+/// The number of transactions this task holds open, for tests.
+#[cfg(all(test, debug_assertions))]
+pub(crate) fn open() -> usize {
+	counted::open()
+}
+
+#[cfg(debug_assertions)]
+mod counted {
+	use std::collections::{HashMap, HashSet};
+	use std::sync::{LazyLock, Mutex};
+
+	#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+	pub(super) enum Key {
+		Task(tokio::task::Id),
+		Thread(std::thread::ThreadId),
+	}
+
+	static OPEN: LazyLock<Mutex<HashMap<Key, usize>>> = LazyLock::new(Default::default);
+	/// Backtraces already warned about. A disabled backtrace prints the same
+	/// text every time, so without `RUST_LIB_BACKTRACE=1` one warning stands
+	/// for all of them.
+	static WARNED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+	const MAX_WARNED: usize = 256;
+
+	fn current() -> Key {
+		tokio::task::try_id()
+			.map(Key::Task)
+			.unwrap_or_else(|| Key::Thread(std::thread::current().id()))
+	}
+
+	pub(super) fn open() -> usize {
+		let key = current();
+		OPEN.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner())
+			.get(&key)
+			.copied()
+			.unwrap_or(0)
+	}
+
+	pub(super) fn enter() -> Option<Key> {
+		let key = current();
+		let held = {
+			let mut open = OPEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+			let count = open.entry(key).or_default();
+			*count += 1;
+			*count
+		};
+		if held > 1 {
+			second(held);
+		}
+		Some(key)
+	}
+
+	pub(super) fn leave(key: Key) {
+		let mut open = OPEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+		if let Some(count) = open.get_mut(&key) {
+			*count -= 1;
+			if *count == 0 {
+				open.remove(&key);
+			}
+		}
+	}
+
+	/// ADR 0220 allows a second transaction only through an explicit
+	/// protocol. Until #1853 lists and fails the others, name them.
+	fn second(held: usize) {
+		let backtrace = std::backtrace::Backtrace::capture().to_string();
+		let mut warned = WARNED
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner());
+		if warned.len() >= MAX_WARNED || !warned.insert(backtrace.clone()) {
+			return;
+		}
+		drop(warned);
+		tracing::warn!(
+			held,
+			%backtrace,
+			"a task opened another database transaction while it holds one (#1853)"
+		);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[tokio::test]
+	async fn a_provider_call_outside_any_transaction_passes() {
+		require_no_transaction("test provider call");
+	}
+
+	#[tokio::test]
+	#[should_panic(expected = "open database transaction")]
+	async fn a_provider_call_inside_a_transaction_panics() {
+		let _held = Held::enter();
+		require_no_transaction("test provider call");
+	}
+
+	#[tokio::test]
+	async fn a_dropped_transaction_no_longer_counts() {
+		let held = Held::enter();
+		assert_eq!(open(), 1);
+		drop(held);
+		assert_eq!(open(), 0);
+		require_no_transaction("test provider call");
+	}
+
+	#[tokio::test]
+	async fn a_known_exception_passes_while_its_transaction_is_open() {
+		let _held = Held::enter();
+		known_exception("test path", async {
+			require_no_transaction("test provider call");
+		})
+		.await;
+	}
+
+	#[tokio::test]
+	async fn another_task_does_not_see_this_tasks_transaction() {
+		let _held = Held::enter();
+		tokio::spawn(async { require_no_transaction("test provider call") })
+			.await
+			.unwrap();
+	}
+
+	#[tokio::test]
+	async fn isolated_task_in_select_does_not_collide_with_provider_call() {
+		let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+		let (_release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+		let background = isolated_task(async move {
+			let _held = Held::enter();
+			let _ = entered_tx.send(());
+			let _ = release_rx.await;
+		});
+
+		let work = async {
+			entered_rx.await.unwrap();
+			assert_eq!(open(), 0);
+			require_no_transaction("test provider call");
+		};
+
+		tokio::select! {
+			() = work => {}
+			() = background => panic!("background transaction should still be pending"),
+		}
+		assert_eq!(open(), 0);
+	}
+
+	#[tokio::test]
+	async fn isolated_task_aborts_when_dropped() {
+		let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+		let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+
+		struct NotifyOnDrop(Option<tokio::sync::oneshot::Sender<()>>);
+		impl Drop for NotifyOnDrop {
+			fn drop(&mut self) {
+				if let Some(tx) = self.0.take() {
+					let _ = tx.send(());
+				}
+			}
+		}
+
+		let mut task = Box::pin(isolated_task(async move {
+			let _held = Held::enter();
+			let _guard = NotifyOnDrop(Some(dropped_tx));
+			let _ = started_tx.send(());
+			std::future::pending::<()>().await;
+		}));
+
+		tokio::select! {
+			() = &mut task => panic!("isolated task should stay pending"),
+			result = started_rx => result.unwrap(),
+		}
+		drop(task);
+		tokio::time::timeout(std::time::Duration::from_secs(2), dropped_rx)
+			.await
+			.expect("dropped isolated_task should abort spawned task")
+			.unwrap();
+	}
+
+	#[tokio::test]
+	async fn isolated_task_propagates_refusal_note_when_scoped() {
+		use aidash_application::authorization::refusal_note::{self, Note};
+		use aidash_domain::tool::RefusalCheck;
+
+		let note = refusal_note::within(async {
+			let ((), returned) = isolated_task(refusal_note::scoped(async {
+				refusal_note::set(Note::new(RefusalCheck::Policy, Some("inference.run")));
+			}))
+			.await;
+			if let Some(note) = returned {
+				refusal_note::set(note);
+			}
+			refusal_note::take()
+		})
+		.await;
+
+		assert_eq!(
+			note,
+			Some(Note::new(RefusalCheck::Policy, Some("inference.run")))
+		);
+	}
+}

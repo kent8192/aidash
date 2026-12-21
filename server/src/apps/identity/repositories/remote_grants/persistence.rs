@@ -164,11 +164,11 @@ impl GrantScope for Scope {
 					route.asking_run,
 				)
 				.await?;
-			let run = self
-				.runtime
-				.store
-				.run(&self.access.tenancy()?, parent_run)
-				.await?;
+			let run = crate::apps::execution::models::RunInput::read_run(
+				&mut **self.access.tx,
+				parent_run,
+			)
+			.await?;
 			let (parent, _) = Box::pin(crate::authorization::peer::admission::worker_lease(
 				&self.runtime,
 				&run.metadata(),

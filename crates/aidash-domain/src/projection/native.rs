@@ -515,6 +515,7 @@ pub fn native_context(context: &Context, pinned: &Value) -> NativeContext {
 		&context.history,
 		context.reasoning_withheld_from_seq,
 		context.exposure.visible_generation(),
+		context.cache_features(),
 	);
 	if let Some(state) = pending_step_state(context, &pinned, &markers) {
 		history.push(step_message(&state).expect("a step state event"));
@@ -543,7 +544,7 @@ pub fn native_context(context: &Context, pinned: &Value) -> NativeContext {
 		run_message_summary,
 		standalone: false,
 		attachments,
-		history,
+		history: history.messages,
 		volatile: crate::context::volatile_part(&pinned, None),
 		harness: None,
 	}
@@ -590,16 +591,84 @@ pub fn summary_continuation(
 		&context.history[..end],
 		context.reasoning_withheld_from_seq,
 		context.exposure.visible_generation(),
+		context.cache_features(),
 	);
 	NativeContext {
 		revision: context.native_revision,
 		run_message_summary: trailing_summary(context, None),
 		standalone: false,
 		attachments,
-		history,
+		history: history.messages,
 		volatile: serde_json::to_string(&json!({"summary_request": fold}))
 			.expect("serializable fold request"),
 		harness: Some(Envelope::harness(json!({"instruction": instruction})).text()),
+	}
+}
+
+/// Apply the pinned representation during the existing history render.
+/// Only complete, visible predecessors can serve as bases. A new projection
+/// (including a fold) starts with no inherited state or read references.
+#[derive(Default)]
+struct RenderedHistory {
+	messages: Vec<NativeMessage>,
+	features: super::rollout::Features,
+	previous_step: Option<serde_json::Map<String, Value>>,
+	reads: super::tool_results::VisibleReads,
+}
+
+impl RenderedHistory {
+	fn push(&mut self, mut message: NativeMessage) {
+		if self.features.rendering
+			&& let NativeMessage::StepState { state, .. } = &mut message
+		{
+			self.step_delta(state);
+		}
+		self.messages.push(message);
+	}
+
+	fn push_result(&mut self, entry: &HistoryEntry, call: &ToolCall, result: &Value) {
+		let mut envelope = tool_envelope(entry.seq, call, result.clone());
+		let media: Vec<_> = entry.media().collect();
+		if self.features.tool_results && media.is_empty() {
+			self.reads
+				.reference(&self.messages, call, &mut envelope.content);
+		}
+		self.push(NativeMessage::Tool {
+			tool_call_id: call.id.clone(),
+			envelope,
+			media,
+		});
+	}
+
+	/// The journal keeps complete states. Preserve requirements verbatim
+	/// and emit the full state whenever a delta would be larger.
+	fn step_delta(&mut self, state: &mut Envelope) {
+		let Some(now) = state.content.as_object() else {
+			self.previous_step = None;
+			return;
+		};
+		if crate::context::offload::is_grouped_marker(&state.content) {
+			self.previous_step = None;
+			return;
+		}
+		let previous = self.previous_step.replace(now.clone());
+		let Some(previous) = previous else {
+			return;
+		};
+		let changed = now
+			.iter()
+			.filter(|(key, value)| previous.get(*key) != Some(*value))
+			.map(|(key, value)| (key.clone(), value.clone()))
+			.collect::<serde_json::Map<_, _>>();
+		let removed = previous
+			.keys()
+			.filter(|key| !now.contains_key(*key))
+			.collect::<Vec<_>>();
+		let delta = json!({"changed": changed, "removed": removed});
+		if delta.to_string().len() + 16 < state.content.to_string().len() {
+			state.provenance = json!({"scope":"step_delta"});
+			state.content = delta;
+		}
 	}
 }
 
@@ -625,6 +694,7 @@ pub fn record_step_state(context: &mut Context, pinned: &Value) -> bool {
 		&context.history,
 		context.reasoning_withheld_from_seq,
 		context.exposure.visible_generation(),
+		Default::default(),
 	);
 	let Some(state) = pending_step_state(context, pinned, &markers) else {
 		return false;
@@ -746,7 +816,7 @@ fn grouped_range_message(from_seq: u64, through_seq: u64) -> NativeMessage {
 	}
 }
 
-fn flush_group(pending: &mut Option<(u64, u64)>, history: &mut Vec<NativeMessage>) {
+fn flush_group(pending: &mut Option<(u64, u64)>, history: &mut RenderedHistory) {
 	if let Some((from_seq, through_seq)) = pending.take() {
 		history.push(grouped_range_message(from_seq, through_seq));
 	}
@@ -803,8 +873,12 @@ fn render_history(
 	entries: &[HistoryEntry],
 	withheld_from_seq: Option<u64>,
 	visible_generation: Option<u32>,
-) -> (Vec<NativeMessage>, Vec<&ContextEvent>) {
-	let mut history = Vec::new();
+	features: super::rollout::Features,
+) -> (RenderedHistory, Vec<&ContextEvent>) {
+	let mut history = RenderedHistory {
+		features,
+		..Default::default()
+	};
 	let mut markers = Vec::new();
 	let mut pending_group: Option<(u64, u64)> = None;
 	// Reasoning may copy evidence verbatim and encrypted reasoning cannot be
@@ -875,11 +949,7 @@ fn render_history(
 				},
 			});
 			for (entry, call, result) in results {
-				history.push(NativeMessage::Tool {
-					tool_call_id: call.id.clone(),
-					envelope: tool_envelope(entry.seq, call, result.clone()),
-					media: entry.media().collect(),
-				});
+				history.push_result(entry, call, result);
 			}
 			if let ContextEvent::Assistant {
 				provider_activity, ..
@@ -1017,7 +1087,7 @@ fn tool_envelope(seq: u64, call: &ToolCall, content: Value) -> Envelope {
 /// Render one event outside a Model Turn's calls.
 fn single<'a>(
 	entry: &'a HistoryEntry,
-	history: &mut Vec<NativeMessage>,
+	history: &mut RenderedHistory,
 	markers: &mut Vec<&'a ContextEvent>,
 	visible_generation: Option<u32>,
 	pending_group: &mut Option<(u64, u64)>,
@@ -1124,7 +1194,7 @@ fn single<'a>(
 		| ContextEvent::GoalFeedback { .. } => markers.push(&entry.event),
 		ContextEvent::StepState { .. } => {
 			flush_group(pending_group, history);
-			history.extend(step_message(&entry.event));
+			history.push(step_message(&entry.event).expect("a step state event"));
 		}
 		ContextEvent::Evidence { items } => {
 			flush_group(pending_group, history);
@@ -1227,6 +1297,18 @@ fn attachments(context: &Context, pinned: &Value) -> Vec<Envelope> {
 }
 
 impl NativeContext {
+	/// Revision 3 and 4 continue grouping all attachments in one message.
+	pub fn stable_attachment_count(&self) -> usize {
+		if self.revision == super::ProjectionVersion::NativeV5 {
+			self.attachments
+				.iter()
+				.position(|entry| entry.source == Source::ExecutionSummary)
+				.unwrap_or(self.attachments.len())
+		} else {
+			self.attachments.len()
+		}
+	}
+
 	/// Canonical chat messages after `system`: the attachment message, the
 	/// history, any trailing Run Message Summary, then volatile media and,
 	/// last, any Harness requirements envelope. Without volatile evidence,
@@ -1244,13 +1326,17 @@ impl NativeContext {
 		let mut messages = Vec::with_capacity(
 			self.history.len() + 2 + usize::from(self.run_message_summary.is_some()),
 		);
-		if !self.attachments.is_empty() {
-			let parts = self
-				.attachments
-				.iter()
-				.map(|envelope| json!({"type": "text", "text": envelope.text()}))
-				.collect();
-			messages.push(json!({"role": "user", "content": Value::Array(parts)}));
+		// A Summary Stage replaces a folded range. Keep it out of the
+		// initial message so folding cannot rewrite the Task or sources.
+		let cut = self.stable_attachment_count();
+		for group in [&self.attachments[..cut], &self.attachments[cut..]] {
+			if !group.is_empty() {
+				let parts = group
+					.iter()
+					.map(|envelope| json!({"type": "text", "text": envelope.text()}))
+					.collect();
+				messages.push(json!({"role": "user", "content": Value::Array(parts)}));
+			}
 		}
 		let mut frames = media.map(Some).collect::<Vec<_>>();
 		let mut tool_media = Vec::new();
@@ -1365,15 +1451,20 @@ pub fn mark_last_text(messages: &mut [Value]) {
 /// One media part as a Native request sends it. Text parts label attachments
 /// with their filename or Working Area path, which anyone who names a file
 /// controls: data, enveloped. Request budgeting reserves this same framing.
+/// Quote a media label or omission consistently across provider formats.
+pub fn media_text(text: &str) -> String {
+	Envelope::data(
+		Source::Step,
+		json!({"scope": "media"}),
+		None,
+		Value::String(text.to_owned()),
+	)
+	.text()
+}
+
 pub(crate) fn media_part(part: Value) -> Value {
 	match part["text"].as_str() {
-		Some(text) if part["type"] == "text" => json!({"type": "text", "text": Envelope::data(
-			Source::Step,
-			json!({"scope": "media"}),
-			None,
-			Value::String(text.to_owned()),
-		)
-		.text()}),
+		Some(text) if part["type"] == "text" => json!({"type": "text", "text": media_text(text)}),
 		_ => part,
 	}
 }
