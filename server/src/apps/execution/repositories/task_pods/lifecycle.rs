@@ -323,6 +323,7 @@ pub(crate) fn pod_template(
 		.reservation_cpu_millis(Some(start.start_cpu_millis as i32))
 		.reservation_memory_bytes(Some(start.start_memory_bytes as i64))
 		.ready_since(None)
+		.base_update(None)
 		.placement_backoff_ms(0)
 		.next_placement_at(None)
 		.lease_expires_at(None)
@@ -1046,6 +1047,19 @@ pub(crate) async fn retire_warm(
 		return Ok(None);
 	};
 	let (pod, commands) = pod_of(&row)?.retire();
+	store_warm(tx, row, &pod, &commands, now).await
+}
+
+/// Persist a Warm Pod's base-update decision and schedule or start its drain.
+pub(crate) async fn apply_warm_base_update(
+	tx: &mut Transaction,
+	row: TaskPod,
+	stop_at: DateTime<Utc>,
+	now: DateTime<Utc>,
+) -> Result<Option<TaskPod>> {
+	let now = clock(now);
+	let before = pod_of(&row)?;
+	let (pod, commands) = before.schedule_warm_stop(stop_at, now);
 	store_warm(tx, row, &pod, &commands, now).await
 }
 

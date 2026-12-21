@@ -212,11 +212,11 @@ class RunnerCodeTests(unittest.TestCase):
     def test_a_new_refusal_needs_a_typed_consumer(self):
         tree = Tree()
         self.addCleanup(tree.cleanup)
-        tree.write("crates/aidash-application/src/ports/capabilities/execution_pod.rs",
+        tree.write("crates/aidash-runner-protocol/src/error.rs",
                    '"busy" => Self::Busy,')
-        tree.write("runner/api.py", 'raise ExecutionPodError("busy", "wait")')
+        tree.write("runner/crates/aidash-runner/src/api.rs", 'let _ = fail("busy");')
         self.assertEqual(static_checks.check_runner_codes(tree.root), [])
-        tree.write("runner/api.py", 'raise ExecutionPodError("changed", "wait")')
+        tree.write("runner/crates/aidash-runner/src/api.rs", 'let _ = fail("changed");')
         self.assertIn("changed", static_checks.check_runner_codes(tree.root)[0])
 
 
@@ -612,18 +612,21 @@ class RunnerIdentityTests(unittest.TestCase):
     def test_a_request_with_a_run_credential_is_digested_without_it(self):
         tree = Tree()
         self.addCleanup(tree.cleanup)
-        submit = ("def submit(request):\n"
-                  "    credential = request.get('proxy_credential')\n"
-                  "    digest = {}\n")
-        tree.write("runner/api.py", submit.format("request_identity(request)"))
-        # A request without a Run Credential may bind every field.
-        tree.write("runner/sandbox.py", "def accept(request):\n"
-                   "    return hashlib.sha256(json.dumps(request).encode()).hexdigest()\n")
-        tree.write("runner/test_api.py", submit.format("hashlib.sha256(json.dumps(request).encode())"))
+        contract = "crates/aidash-runner-protocol/src/canonical.rs"
+        canonical = (static_checks.ROOT / contract).read_text()
+        tree.write(contract, canonical)
+        runner_canonical = "runner/crates/aidash-runner/src/canonical.rs"
+        runner_canonical_text = (static_checks.ROOT / runner_canonical).read_text()
+        tree.write(runner_canonical, runner_canonical_text)
+        source = "runner/crates/aidash-runner/src/"
+        for name, function in (("guest.rs", "python"), ("execution_pod.rs", "submit_internal")):
+            tree.write(source + name, f"fn {function}() {{\n let digest = request_identity(&request);\n}}")
         self.assertEqual(static_checks.check_runner_identity(tree.root), [])
-        tree.write("runner/api.py", submit.format("hashlib.sha256(json.dumps(request, sort_keys=True).encode())"))
-        self.assertEqual(len(errors := static_checks.check_runner_identity(tree.root)), 1)
-        self.assertIn("runner/api.py:3: digest a command with request_identity", errors[0])
+        tree.write(contract, canonical.replace("proxy_credential", "other"))
+        self.assertIn("proxy_credential", static_checks.check_runner_identity(tree.root)[0])
+        tree.write(contract, canonical)
+        tree.write(source + "guest.rs", "fn python() {\n let digest = Sha256::digest(request);\n}")
+        self.assertIn("guest.rs", static_checks.check_runner_identity(tree.root)[0])
 
 
 class MigrationTests(unittest.TestCase):
@@ -791,8 +794,47 @@ class BoundaryTests(unittest.TestCase):
         tree.write("server/Cargo.toml", manifest("aidash-server", "aidash-harness", "aidash-runtime", "reinhardt", "axum"))
         return tree
 
+    def test_runner_members_resolve_their_own_workspace_and_privilege_boundaries(self):
+        tree = self.tree()
+        tree.write("runner/Cargo.toml", '[workspace.dependencies]\nclient = { package = "kube", version = "1" }')
+        tree.write("runner/crates/control/Cargo.toml", manifest("aidash-runner", "axum", "kube"))
+        tree.write("runner/crates/common/Cargo.toml", manifest("common", "aidash-runner-protocol"))
+        tree.write("runner/crates/helper/Cargo.toml", manifest("aidash-pod-helper", "common"))
+        tree.write("runner/crates/guard/Cargo.toml", manifest("aidash-node-guard", "common"))
+        self.assertEqual(static_checks.check_boundaries(tree.root), [])
+        tree.write("runner/crates/common/Cargo.toml", manifest("common", "hyper", "k8s-openapi",
+                   dev=["reqwest"], renamed=("web", "axum"))
+                   + "[target.'cfg(unix)'.build-dependencies]\nclient.workspace = true\n")
+        errors = static_checks.check_boundaries(tree.root)
+        self.assertEqual(len(errors), 7)
+        for crate, deps in [("aidash-pod-helper", ["axum", "kube", "hyper", "k8s-openapi", "reqwest"]),
+                            ("aidash-node-guard", ["axum", "kube"])]:
+            for dep in deps:
+                self.assertIn(f"{crate} -> common -> {dep}", "\n".join(errors))
+
+    def test_every_runner_member_rejects_server_layers_and_persistence(self):
+        tree = self.tree()
+        deps = ["reinhardt-web", "sqlx", "sea-orm", "aidash-server", "aidash-domain",
+                "aidash-application", "aidash-harness", "aidash-runtime", "aidash-integrations"]
+        tree.write("runner/crates/tools/Cargo.toml", manifest("aidash-sandbox-tools", *deps))
+        errors = static_checks.check_boundaries(tree.root)
+        self.assertEqual(len(errors), len(deps))
+        for dep in deps:
+            self.assertIn(f"aidash-sandbox-tools must not depend on {dep}", "\n".join(errors))
+
     def test_the_current_layering_passes(self):
         self.assertEqual(static_checks.check_boundaries(self.tree().root), [])
+
+    def test_protocol_allowlist_includes_target_and_workspace_aliases(self):
+        name = "aidash-runner-protocol"
+        tree = self.tree(**{name: manifest(name, "serde_json", "sha2", "aidash-domain", dev=["tokio"])
+                            + "[target.'cfg(unix)'.build-dependencies]\nserde.workspace = true\n"})
+        tree.write("Cargo.toml", '[workspace.dependencies]\nserde = { package = "kube", version = "1" }')
+        errors = static_checks.check_boundaries(tree.root)
+        # ADR 0236 allows only serde, serde_json, uuid and thiserror; digests live in the application.
+        self.assertEqual(len(errors), 4)
+        for dependency in ("aidash-domain", "sha2", "tokio", "kube"):
+            self.assertIn(f"{name} must not depend on {dependency}", " ".join(errors))
 
     def test_domain_may_not_use_a_web_framework(self):
         errors = static_checks.check_boundaries(self.tree(**{"aidash-domain": manifest("aidash-domain", "reqwest")}).root)
