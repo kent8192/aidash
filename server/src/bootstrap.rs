@@ -83,6 +83,9 @@ pub fn management_commands() -> reinhardt::commands::CommandRegistry {
 	registry.register_capability(Box::new(
 		crate::apps::identity::services::embedding_settings_command::Command,
 	));
+	registry.register_capability(Box::new(
+		crate::authorization::execution::conductor::work_queues::judge::command::Command,
+	));
 	registry
 }
 

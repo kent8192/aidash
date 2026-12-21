@@ -941,4 +941,185 @@ mod tests {
 		access.finish(Ok(())).await.unwrap();
 		assert!(!running_after);
 	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn contended_settle_request_does_not_starve_ready_stop_effect(
+		#[future] database: DatabaseFixture,
+	) {
+		use reinhardt::query::{LockBehavior, LockType};
+		use std::time::Duration;
+
+		let database = database.await;
+		database.tenant("acme").await;
+		let pool = database.connection.clone().into_postgres().unwrap();
+		let store =
+			crate::store::Store::from_pool(pool, DeploymentId::parse("aidash://journal").unwrap())
+				.await
+				.unwrap()
+				.with_cache_salt(Some(crate::tenant_roots::cache_salt()));
+		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+		let agent = seed_agent(&store).await;
+		let card = store
+			.create_thread(&scope, "alice", "Settle request vs stop effect")
+			.await
+			.unwrap();
+		let settle_task = store
+			.create_task(
+				&scope,
+				card.id,
+				&crate::domain::NewTask {
+					task_model: None,
+					title: "contended-settle".into(),
+					description: "contended-settle".into(),
+					goal: None,
+					requirements: json!({}),
+					dependencies: vec![],
+					parent_id: None,
+				},
+				"alice",
+				None,
+			)
+			.await
+			.unwrap();
+		let settle_run = crate::tenant_roots::local_run(&store, &scope, &settle_task, &agent).await;
+		let cancel_task = store
+			.create_task(
+				&scope,
+				card.id,
+				&crate::domain::NewTask {
+					task_model: None,
+					title: "free-cancel".into(),
+					description: "free-cancel".into(),
+					goal: None,
+					requirements: json!({}),
+					dependencies: vec![],
+					parent_id: None,
+				},
+				"alice",
+				None,
+			)
+			.await
+			.unwrap();
+		let cancel_run = crate::tenant_roots::local_run(&store, &scope, &cancel_task, &agent).await;
+
+		// Seed a pending Settle Request for `settle_run` and a queued stop effect for `cancel_run`.
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		let completion = aidash_domain::deliverable::Completion {
+			message_id: Uuid::new_v4(),
+			text: "done".into(),
+			verdict: None,
+			outcome: None,
+			outcome_reason: None,
+			harness_failure: None,
+			attachments: vec![],
+			deliverable: aidash_domain::deliverable::Deliverable {
+				drive_versions: vec![],
+				outside_versions: vec![],
+			},
+		};
+		crate::database::native::query(
+			&Query::insert()
+				.into_table(Alias::new("settle_requests"))
+				.columns(
+					[
+						"run_id",
+						"tenant",
+						"card_id",
+						"task_id",
+						"owner",
+						"completion_key",
+						"completion",
+						"abandon",
+						"tracked",
+						"control_revision",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					Expr::value(settle_run.id),
+					Expr::value("acme"),
+					Expr::value(card.id),
+					Expr::value(settle_task.id),
+					Expr::value("alice"),
+					Expr::value("settle-key-1"),
+					Expr::value(serde_json::to_value(&completion).unwrap()),
+					Expr::value(json!([])),
+					Expr::value(false),
+					Expr::value(0_i64),
+				])
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+
+		let mut hold_cancel = store.pool.begin(&scope).await.unwrap();
+		RunInput::locked_run(&mut *hold_cancel, cancel_run.id)
+			.await
+			.unwrap();
+		assert!(
+			queue_and_apply_free(
+				&mut *tx,
+				&store,
+				card.id,
+				&[Effect::CancelRun { run: cancel_run.id }],
+			)
+			.await
+			.unwrap()
+		);
+		tx.commit().await.unwrap();
+		hold_cancel.rollback().await.unwrap();
+
+		// Hold `settle_task` locked so `step` fails with 55P03 across the entire request budget.
+		let mut hold_settle = store.pool.begin(&scope).await.unwrap();
+		crate::database::native::query(
+			&Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("tasks"))
+				.and_where(Expr::col("id").eq(Expr::value(settle_task.id)))
+				.lock(LockType::Update)
+				.lock_behavior(LockBehavior::Nowait)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_one(&mut *hold_settle)
+		.await
+		.unwrap();
+
+		tokio::time::timeout(
+			Duration::from_secs(5),
+			crate::apps::execution::repositories::settle::drain_for_test(
+				&store,
+				&scope,
+				card.id,
+				Duration::from_millis(200),
+				Duration::from_secs(2),
+			),
+		)
+		.await
+		.expect("reserved effect budget must finish promptly");
+		hold_settle.rollback().await.unwrap();
+
+		// The ready stop effect was applied despite the persistently contended Settle Request.
+		let mut check = store.pool.begin(&scope).await.unwrap();
+		assert_eq!(
+			RunInput::read_run(&mut *check, cancel_run.id)
+				.await
+				.unwrap()
+				.control,
+			RunControl::Cancelled
+		);
+		let remaining: i64 = crate::database::native::query_scalar(
+			&Query::select()
+				.expr(Expr::cust("COUNT(*)"))
+				.from(Alias::new("card_effects"))
+				.and_where(Expr::col("card_id").eq(Expr::value(card.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut *check)
+		.await
+		.unwrap();
+		check.rollback().await.unwrap();
+		assert_eq!(remaining, 0);
+	}
 }

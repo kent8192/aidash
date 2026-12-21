@@ -22,9 +22,11 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// Requests one turn of the Card Writer handles before it lets go, so one
-/// busy Card cannot hold a sweep forever.
+/// busy Card cannot hold a sweep forever. Stop effects keep their own reserved
+/// slice of the 30 s turn so a contended Settle Request cannot starve them.
 const TURN_REQUESTS: usize = 64;
-const TURN_TIME: Duration = Duration::from_secs(30);
+const REQUEST_TURN_TIME: Duration = Duration::from_secs(20);
+const EFFECT_TURN_TIME: Duration = Duration::from_secs(10);
 /// Failures retrying cannot fix before the Run ends as Settle failed.
 const GIVE_UP_AFTER: i32 = 3;
 const FIRST_BACKOFF: Duration = Duration::from_millis(50);
@@ -280,14 +282,26 @@ pub(crate) fn retryable(error: &Error) -> bool {
 }
 
 /// The Card Writer for `card`: settles its waiting requests in arrival
-/// order until none is left or its turn ends. Returns the Threads whose
+/// order until none is left or its turn ends, then drains queued stop effects
+/// within their own reserved slice of the turn. Returns the Threads whose
 /// Tasks ended, for the caller to dispatch their next work.
 pub(crate) async fn drain(store: &Store, scope: &TenancyScope, card: Uuid) -> Vec<Uuid> {
+	drain_with_budgets(store, scope, card, REQUEST_TURN_TIME, EFFECT_TURN_TIME).await
+}
+
+async fn drain_with_budgets(
+	store: &Store,
+	scope: &TenancyScope,
+	card: Uuid,
+	request_budget: Duration,
+	effect_budget: Duration,
+) -> Vec<Uuid> {
 	let started = Instant::now();
 	let mut threads = Vec::new();
 	let mut backoff = FIRST_BACKOFF;
 	let mut waiting_since: Option<Instant> = None;
-	while threads.len() < TURN_REQUESTS && started.elapsed() < TURN_TIME {
+	let mut effects_applied = 0;
+	while threads.len() < TURN_REQUESTS && started.elapsed() < request_budget {
 		let result = crate::apps::execution::models::subnode_journal::batch::transaction!(
 			&store.pool,
 			scope,
@@ -316,50 +330,89 @@ pub(crate) async fn drain(store: &Store, scope: &TenancyScope, card: Uuid) -> Ve
 				if since.elapsed() >= SLOW {
 					tracing::warn!(%card, %error, "a Settle Request has waited over a minute");
 				}
-				tokio::time::sleep(jittered(backoff)).await;
+				// Interleave one ready stop effect while the Settle Request
+				// backs off so settlement contention does not delay cancellation.
+				if effects_applied < TURN_REQUESTS
+					&& try_one_effect(store, scope, card).await == EffectProgress::Applied
+				{
+					effects_applied += 1;
+				}
+				let remaining = request_budget.saturating_sub(started.elapsed());
+				if remaining.is_zero() {
+					break;
+				}
+				tokio::time::sleep(jittered(backoff).min(remaining)).await;
 				backoff = (backoff * 2).min(MAX_BACKOFF);
 			}
 		}
 	}
-	drain_effects(store, scope, card, started).await;
+	drain_effects(store, scope, card, effect_budget, effects_applied).await;
 	threads
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EffectProgress {
+	Idle,
+	Applied,
+	Failed,
+}
+
+async fn try_one_effect(store: &Store, scope: &TenancyScope, card: Uuid) -> EffectProgress {
+	let mut attempted = None;
+	let result = crate::apps::execution::models::subnode_journal::batch::transaction!(
+		&store.pool,
+		scope,
+		async |tx| {
+			attempted = None;
+			effect_step(store, tx, card, &mut attempted).await
+		},
+	)
+	.await;
+	match result {
+		Ok(false) => EffectProgress::Idle,
+		Ok(true) => EffectProgress::Applied,
+		Err(error) => {
+			let transient = retryable(&error);
+			if let Some(effect_id) = attempted
+				&& let Err(record) =
+					effect_failed(store, scope, card, effect_id, &error, transient).await
+			{
+				tracing::warn!(%card, %effect_id, error = %record, "recording a stop effect failure failed");
+			}
+			if !transient {
+				tracing::warn!(%card, ?attempted, %error, "a stop effect failed");
+			}
+			EffectProgress::Failed
+		}
+	}
+}
+
 /// Applies `card`'s queued stop effects, one per transaction, in the order
-/// their stop emitted them (#1847, ADR 0222). A busy member makes the
-/// writer back off and try again: it waits its turn instead of refusing.
-async fn drain_effects(store: &Store, scope: &TenancyScope, card: Uuid, started: Instant) {
+/// their stop emitted them (#1847, ADR 0222), within its own reserved turn
+/// budget. A busy member makes the writer back off and try again: it waits
+/// its turn instead of refusing.
+async fn drain_effects(
+	store: &Store,
+	scope: &TenancyScope,
+	card: Uuid,
+	budget: Duration,
+	mut applied: usize,
+) {
+	let started = Instant::now();
 	let mut backoff = FIRST_BACKOFF;
-	let mut applied = 0;
-	while applied < TURN_REQUESTS && started.elapsed() < TURN_TIME {
-		let mut attempted = None;
-		let result = crate::apps::execution::models::subnode_journal::batch::transaction!(
-			&store.pool,
-			scope,
-			async |tx| {
-				attempted = None;
-				effect_step(store, tx, card, &mut attempted).await
-			},
-		)
-		.await;
-		match result {
-			Ok(false) => break,
-			Ok(true) => {
+	while applied < TURN_REQUESTS && started.elapsed() < budget {
+		match try_one_effect(store, scope, card).await {
+			EffectProgress::Idle => break,
+			EffectProgress::Applied => {
 				applied += 1;
 				backoff = FIRST_BACKOFF;
 			}
-			Err(error) => {
-				let transient = retryable(&error);
-				if let Some(effect_id) = attempted
-					&& let Err(record) =
-						effect_failed(store, scope, card, effect_id, &error, transient).await
-				{
-					tracing::warn!(%card, %effect_id, error = %record, "recording a stop effect failure failed");
+			EffectProgress::Failed => {
+				let remaining = budget.saturating_sub(started.elapsed());
+				if remaining.is_zero() {
+					break;
 				}
-				if !transient {
-					tracing::warn!(%card, ?attempted, %error, "a stop effect failed");
-				}
-				tokio::time::sleep(jittered(backoff)).await;
+				tokio::time::sleep(jittered(backoff).min(remaining)).await;
 				backoff = (backoff * 2).min(MAX_BACKOFF);
 			}
 		}
@@ -881,6 +934,17 @@ pub(crate) async fn sweep(
 		}
 		tokio::select! { _ = stopping.changed() => {}, _ = tokio::time::sleep(SWEEP_EVERY) => {} }
 	}
+}
+
+#[cfg(test)]
+pub(crate) async fn drain_for_test(
+	store: &Store,
+	scope: &TenancyScope,
+	card: Uuid,
+	request_budget: Duration,
+	effect_budget: Duration,
+) -> Vec<Uuid> {
+	drain_with_budgets(store, scope, card, request_budget, effect_budget).await
 }
 
 #[cfg(test)]

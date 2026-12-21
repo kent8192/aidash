@@ -1,3 +1,5 @@
+#[path = "judge/command.rs"]
+pub(crate) mod command;
 #[path = "judge/correction.rs"]
 mod correction;
 #[path = "judge/evidence.rs"]
@@ -117,26 +119,44 @@ pub(crate) enum RecordedOutcome {
 
 /// A `Started` Judge generation whose lease expired without a durable result
 /// receipt. Automatic re-dispatch is forbidden so the provider is never called
-/// or debited twice; recovery must reconcile this generation or explicitly
-/// authorize a fresh attempt.
+/// or debited twice; operator recovery binds the exact local Card, queue, item,
+/// attempt, generation, and durable attempt proof.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct UnknownJudgeDispatch {
+	pub card_id: Uuid,
 	pub queue_name: String,
 	pub item_id: String,
 	pub item_task_id: Uuid,
 	pub attempt: u32,
 	pub generation: u64,
 	pub attempt_id: Uuid,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub request_digest: Option<String>,
 	pub lease_expired_at: chrono::DateTime<Utc>,
 	pub held: bool,
 }
 
-/// Authorized resolution for an inconclusive `Started` Judge generation.
+/// Exact identity binding from discovery to operator resolution so sibling
+/// Cards sharing queue/item names can never be resolved ambiguously.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UnknownJudgeTarget {
+	pub card_id: Uuid,
+	pub queue_name: String,
+	pub item_id: String,
+	pub attempt: u32,
+	pub generation: u64,
+	pub attempt_id: Uuid,
+}
+
+/// Operator-authorized resolution for an inconclusive `Started` Judge generation.
 #[derive(Clone, Debug)]
 pub(crate) enum UnknownJudgeResolution {
-	/// Persist a reconciled outcome for the exact `Started` generation so the
-	/// next settlement pass replays it once with no provider call.
+	/// Persist a reconciled outcome for the exact durable Judge attempt proved
+	/// by `model_calls` + `inference_usage` (`request_digest`) and backed by an
+	/// operator-verified audit/provider reference (`evidence_ref`).
 	Reconcile {
+		request_digest: String,
+		evidence_ref: String,
 		fingerprint: String,
 		outcome: RecordedOutcome,
 	},
@@ -1156,18 +1176,78 @@ async fn resolve_creator_run_id(
 	Ok(state.runtime.conductor)
 }
 
-/// Discover every expired `Started` Judge generation on `root_thread_id` that
-/// has no durable receipt yet, keeping its exact generation and attempt ID
-/// inspectable for reconciliation or authorized resolution.
-pub(crate) async fn unknown_judge_dispatches(
+/// Verify that the durable `inference_usage` + `model_calls` ledger holds the
+/// exact Goal Judge dispatch for `candidate`'s first physical attempt and
+/// return its persisted `request_digest` as trusted proof.
+async fn durable_judge_attempt_digest(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	candidate: &JudgeCandidate,
+	creator_run_id: Uuid,
+) -> Result<Option<String>> {
+	let (replay_id, attempt_id, _) = judge_attempt_identity(candidate, 0);
+	native::query_scalar(
+		&Query::select()
+			.column((Alias::new("mc"), Alias::new("request_digest")))
+			.from_as(Alias::new("inference_usage"), Alias::new("iu"))
+			.join(
+				reinhardt::query::JoinType::InnerJoin,
+				reinhardt::query::TableRef::table_alias(
+					Alias::new("model_calls"),
+					Alias::new("mc"),
+				),
+				Expr::col(("mc", "id"))
+					.equals(("iu", "model_call_id"))
+					.and(Expr::col(("mc", "tenant")).equals(("iu", "tenant"))),
+			)
+			.and_where(Expr::col(("iu", "tenant")).eq(Expr::value(candidate.tenant.clone())))
+			.and_where(Expr::col(("iu", "attempt_id")).eq(Expr::value(attempt_id)))
+			.and_where(Expr::col(("iu", "purpose")).eq(Expr::value("auxiliary")))
+			.and_where(Expr::col(("mc", "purpose")).eq(Expr::value(Purpose::GoalJudge.as_str())))
+			.and_where(Expr::col(("mc", "run_id")).eq(Expr::value(creator_run_id)))
+			.and_where(Expr::col(("mc", "retry_key")).eq(Expr::value(replay_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(tx)
+	.await
+}
+
+/// Discover every expired `Started` Judge generation on `root_thread_id` and
+/// its planned Subnodes, binding each entry to its exact local `card_id`.
+pub(crate) async fn unknown_judge_dispatches_in_scope(
 	access: &mut Access,
 	root_thread_id: Uuid,
 	now: chrono::DateTime<Utc>,
 ) -> Result<Vec<UnknownJudgeDispatch>> {
+	crate::apps::workspaces::repositories::topology::require_hold_person(access).await?;
 	if !access.allowed(root_thread_id, "thread.read").await? {
 		return Err(Error::Forbidden);
 	}
-	let Some(state) = super::super::saved(access, root_thread_id).await? else {
+	let mut cards = super::super::plan::subnode_threads(&mut **access.tx, root_thread_id).await?;
+	cards.push(root_thread_id);
+	cards.sort_unstable();
+	cards.dedup();
+	let mut unknown = Vec::new();
+	for card in cards {
+		if !access.allowed(card, "thread.read").await? {
+			continue;
+		}
+		unknown.extend(unknown_judge_dispatches_for_card(access, card, now).await?);
+	}
+	Ok(unknown)
+}
+
+/// Discover every expired `Started` Judge generation on one specific local
+/// Card/Subnode `card_id` that has no durable receipt yet, keeping its exact
+/// Card, generation, attempt ID, and durable request digest inspectable.
+pub(crate) async fn unknown_judge_dispatches_for_card(
+	access: &mut Access,
+	card_id: Uuid,
+	now: chrono::DateTime<Utc>,
+) -> Result<Vec<UnknownJudgeDispatch>> {
+	if !access.allowed(card_id, "thread.read").await? {
+		return Err(Error::Forbidden);
+	}
+	let Some(state) = super::super::saved(access, card_id).await? else {
 		return Ok(Vec::new());
 	};
 	let Some(stream) = state.stream.as_ref() else {
@@ -1207,7 +1287,7 @@ pub(crate) async fn unknown_judge_dispatches(
 				&mut **access.tx,
 				&state,
 				creator_run_id,
-				root_thread_id,
+				card_id,
 				CandidateKey {
 					queue_name: queue_name.clone(),
 					item_id: item_id.clone(),
@@ -1234,13 +1314,17 @@ pub(crate) async fn unknown_judge_dispatches(
 			if candidate.dispatch(&mut **access.tx).await? != Some(Dispatch::Started) {
 				continue;
 			}
+			let request_digest =
+				durable_judge_attempt_digest(&mut **access.tx, &candidate, creator_run_id).await?;
 			unknown.push(UnknownJudgeDispatch {
+				card_id,
 				queue_name: queue_name.clone(),
 				item_id: item_id.clone(),
 				item_task_id,
 				attempt: candidate.attempt,
 				generation: exec.judge_generation,
 				attempt_id: judge_attempt_identity(&candidate, 0).1,
+				request_digest,
 				lease_expired_at: deadline,
 				held: exec.phase == ItemPhase::JudgmentHold,
 			});
@@ -1249,24 +1333,27 @@ pub(crate) async fn unknown_judge_dispatches(
 	Ok(unknown)
 }
 
-/// Authorized resolution for an inconclusive `Started` Judge generation.
-/// Requires `thread.update` on an open Card, locks the Card head, and verifies
-/// the exact generation and `Dispatch::Started` fence before either persisting
-/// a reconciled receipt for that generation or explicitly releasing its expired
-/// lease so a fresh generation may run on the next pass.
+/// Operator-authorized resolution for an inconclusive `Started` Judge generation
+/// on a specific local Card. Refuses agents and child credentials via
+/// `require_hold_person`, requires `thread.update` on `target.card_id`, locks
+/// that Card's head, and binds exact `(card_id, queue, item, attempt,
+/// generation, attempt_id)` before either:
+/// - persisting a reconciled receipt proved by durable `model_calls` +
+///   `inference_usage` (`request_digest`) and an operator audit reference, or
+/// - explicitly releasing an expired unknown-outcome hold lease while keeping
+///   that generation's `Dispatch::Started` fence permanently intact.
 pub(crate) async fn resolve_unknown_judge_dispatch(
 	access: &mut Access,
-	root_thread_id: Uuid,
-	queue_name: &str,
-	item_id: &str,
-	expected_generation: u64,
+	target: &UnknownJudgeTarget,
 	resolution: UnknownJudgeResolution,
 ) -> Result<()> {
-	if !access.allowed(root_thread_id, "thread.update").await? {
+	// Never accept an agent-authored verdict or child credential as operator proof.
+	crate::apps::workspaces::repositories::topology::require_hold_person(access).await?;
+	if !access.allowed(target.card_id, "thread.update").await? {
 		return Err(Error::Forbidden);
 	}
-	teams::require_open_root(access, root_thread_id).await?;
-	let Some(mut state) = super::super::saved(access, root_thread_id).await? else {
+	teams::require_open_root(access, target.card_id).await?;
+	let Some(mut state) = super::super::saved(access, target.card_id).await? else {
 		return Err(Error::NotFound("Subnode Journal".into()));
 	};
 	if state.runtime.stopped.is_some() || state.state.stopped.is_some() {
@@ -1279,7 +1366,7 @@ pub(crate) async fn resolve_unknown_judge_dispatch(
 		let queue_rt = state
 			.runtime
 			.queues
-			.get(queue_name)
+			.get(&target.queue_name)
 			.ok_or_else(|| Error::NotFound("Work Queue".into()))?;
 		if queue_rt.state.stopped {
 			return Err(Error::Conflict(
@@ -1289,7 +1376,7 @@ pub(crate) async fn resolve_unknown_judge_dispatch(
 		let rec = queue_rt
 			.state
 			.items
-			.get(item_id)
+			.get(&target.item_id)
 			.ok_or_else(|| Error::NotFound("Work Queue item".into()))?;
 		if rec.status.is_terminal() {
 			return Err(Error::Conflict(
@@ -1301,7 +1388,7 @@ pub(crate) async fn resolve_unknown_judge_dispatch(
 			.ok_or_else(|| Error::Conflict("The Work Queue item has no Item Task.".into()))?;
 		let exec = queue_rt
 			.executions
-			.get(item_id)
+			.get(&target.item_id)
 			.ok_or_else(|| Error::NotFound("Work Queue item execution".into()))?;
 		if !matches!(
 			exec.phase,
@@ -1318,19 +1405,20 @@ pub(crate) async fn resolve_unknown_judge_dispatch(
 			exec.judge_until.is_some(),
 		)
 	};
-	if generation != expected_generation || !has_lease {
+	if attempt != target.attempt || generation != target.generation || !has_lease {
 		return Err(Error::Conflict(format!(
-			"Judge generation {expected_generation} is no longer active for {queue_name}/{item_id}."
+			"Judge attempt {} generation {} is no longer active for {}/{}/{} .",
+			target.attempt, target.generation, target.card_id, target.queue_name, target.item_id
 		)));
 	}
 	let Some(candidate) = build_judge_candidate(
 		&mut **access.tx,
 		&state,
 		creator_run_id,
-		root_thread_id,
+		target.card_id,
 		CandidateKey {
-			queue_name: queue_name.to_owned(),
-			item_id: item_id.to_owned(),
+			queue_name: target.queue_name.clone(),
+			item_id: target.item_id.clone(),
 			item_task_id,
 			attempt,
 		},
@@ -1341,6 +1429,13 @@ pub(crate) async fn resolve_unknown_judge_dispatch(
 			"The Work Queue item is already terminal.".into(),
 		));
 	};
+	let expected_attempt_id = judge_attempt_identity(&candidate, 0).1;
+	if expected_attempt_id != target.attempt_id {
+		return Err(Error::Conflict(format!(
+			"Judge attempt ID {} does not match active generation {} on Card {}.",
+			target.attempt_id, target.generation, target.card_id
+		)));
+	}
 	if candidate.dispatch(&mut **access.tx).await? != Some(Dispatch::Started) {
 		return Err(Error::Conflict(
 			"Judge generation was not durably dispatched.".into(),
@@ -1363,9 +1458,26 @@ pub(crate) async fn resolve_unknown_judge_dispatch(
 	let actor = access.identity.subject.clone();
 	match resolution {
 		UnknownJudgeResolution::Reconcile {
+			request_digest,
+			evidence_ref,
 			fingerprint,
 			outcome,
 		} => {
+			let request_digest = request_digest.trim();
+			let evidence_ref = evidence_ref.trim();
+			if request_digest.is_empty() || evidence_ref.is_empty() {
+				return Err(Error::Invalid(
+					"Reconciliation requires both --request-digest and --evidence-ref.".into(),
+				));
+			}
+			let durable_digest =
+				durable_judge_attempt_digest(&mut **access.tx, &candidate, creator_run_id).await?;
+			if durable_digest.as_deref() != Some(request_digest) {
+				return Err(Error::Conflict(
+					"Durable model_calls/inference_usage proof does not match this Judge attempt."
+						.into(),
+				));
+			}
 			let receipt = JudgeReceipt {
 				fingerprint,
 				outcome,
@@ -1379,8 +1491,8 @@ pub(crate) async fn resolve_unknown_judge_dispatch(
 				serde_json::to_value(receipt)?,
 			)
 			.await?;
-			if let Some(queue) = state.runtime.queues.get_mut(queue_name) {
-				queue.update_progress(item_id, |prog| {
+			if let Some(queue) = state.runtime.queues.get_mut(&target.queue_name) {
+				queue.update_progress(&target.item_id, |prog| {
 					super::push_progress_event(
 						prog,
 						"judgment_reconciled",
@@ -1390,7 +1502,8 @@ pub(crate) async fn resolve_unknown_judge_dispatch(
 						None,
 						None,
 						Some(format!(
-							"Reconciled outcome for Judge generation {expected_generation} by {actor}."
+							"Operator {actor} reconciled Judge generation {} (attempt {}, evidence {evidence_ref}) on Card {}.",
+							target.generation, target.attempt_id, target.card_id
 						)),
 					);
 				});
@@ -1410,13 +1523,13 @@ pub(crate) async fn resolve_unknown_judge_dispatch(
 					"Explain why a fresh Judge attempt is authorized.".into(),
 				));
 			}
-			// Release only the lease; keep generation `expected_generation`'s
+			// Release only the lease; keep generation `target.generation`'s
 			// `Dispatch::Started` fence permanently as an audit record.
 			candidate
 				.lease(access.tx.native_mut(), &mut state, JudgeAction::Release)
 				.await?;
-			if let Some(queue) = state.runtime.queues.get_mut(queue_name) {
-				queue.update_progress(item_id, |prog| {
+			if let Some(queue) = state.runtime.queues.get_mut(&target.queue_name) {
+				queue.update_progress(&target.item_id, |prog| {
 					super::push_progress_event(
 						prog,
 						"judgment_reconciliation_authorized",
@@ -1426,14 +1539,15 @@ pub(crate) async fn resolve_unknown_judge_dispatch(
 						None,
 						None,
 						Some(format!(
-							"Authorized fresh Judge attempt after inconclusive generation {expected_generation} by {actor}: {reason}"
+							"Operator {actor} authorized a fresh Judge attempt after inconclusive generation {} (attempt {}) on Card {}: {reason}",
+							target.generation, target.attempt_id, target.card_id
 						)),
 					);
 				});
 			}
 		}
 	}
-	persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await
+	persist_state_in_tx(&mut **access.tx, target.card_id, &mut state).await
 }
 
 fn ready_phase(exec: &ItemExecution) -> Option<ItemPhase> {

@@ -325,6 +325,221 @@ async fn insert_conductor_stint(tx: &mut crate::database::native::Transaction, c
 	.unwrap();
 }
 
+async fn run_recovery_cli(
+	store: &crate::store::Store,
+	args: &[&str],
+	now: chrono::DateTime<Utc>,
+) -> Result<serde_json::Value> {
+	let registry = crate::bootstrap::management_commands();
+	let registered = registry
+		.get_capability("judge-dispatch-recovery")
+		.expect("judge-dispatch-recovery must be registered in management_commands()");
+	let matches = registered
+		.cli()
+		.try_get_matches_from(args)
+		.map_err(|e| Error::Invalid(e.to_string()))?;
+	command::run_matches(store, &matches, now).await
+}
+
+async fn seed_sibling_card_ready_for_judgment(
+	fed: &Federation,
+	scope: &TenancyScope,
+	identity: &crate::authorization::identity::SubjectIdentity,
+	agent: &crate::registry::Entry,
+	goal: &str,
+) -> (Uuid, Uuid, Uuid, JudgeCandidate) {
+	let store = &fed.store;
+	let card = store
+		.create_thread(scope, "alice", "Sibling Card recovery")
+		.await
+		.unwrap();
+	let creator_task = store
+		.create_task(
+			scope,
+			card.id,
+			&crate::domain::NewTask {
+				task_model: None,
+				title: "creator".into(),
+				description: "conductor".into(),
+				goal: None,
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: None,
+			},
+			"alice",
+			None,
+		)
+		.await
+		.unwrap();
+	let creator_run = crate::tenant_roots::admitted_run(fed, "acme", &creator_task, agent).await;
+
+	let t1 = store
+		.create_task(
+			scope,
+			card.id,
+			&crate::domain::NewTask {
+				task_model: None,
+				title: "pages/p1".into(),
+				description: "p1".into(),
+				goal: Some(goal.to_owned()),
+				requirements: json!({}),
+				dependencies: vec![],
+				parent_id: None,
+			},
+			"alice",
+			Some("sibling-card-p1"),
+		)
+		.await
+		.unwrap();
+	let claimed = store
+		.claim(scope, t1.id, t1.revision, "alice", agent)
+		.await
+		.unwrap();
+	store
+		.transition(
+			scope,
+			claimed.id,
+			claimed.revision,
+			"alice",
+			TaskStatus::Running,
+		)
+		.await
+		.unwrap();
+
+	let mut access = Access::begin(store, identity).await.unwrap();
+
+	let doc = queue_doc();
+	let stream = crate::apps::execution::models::subnode_journal::Stream {
+		tenant: "acme".into(),
+		node: card.node.to_string(),
+		card: card.id,
+		subnode: card.id,
+	};
+	let mut saved = Saved {
+		document: doc.clone(),
+		revision: 1,
+		subnode: Some(aidash_domain::subnodes::SubnodeId(card.id)),
+		stream: Some(stream),
+		state: Default::default(),
+		pending_stop_effects: false,
+		runtime: super::super::teams::Runtime::default(),
+	};
+	let binding = aidash_domain::topology::journal::ParticipantBinding {
+		agent: aidash_domain::registry::EntityRef {
+			id: "worker".into(),
+			version: "1.0.0".into(),
+		},
+		model: None,
+		allowance: aidash_domain::subnodes::Allowance::default(),
+		role_prompt: None,
+	};
+	let now = Utc::now();
+	saved
+		.append_in(
+			store,
+			&mut **access.tx,
+			JournalChange::TopologyApplied(Box::new(
+				aidash_domain::topology::journal::AppliedTopology {
+					document: doc,
+					conductor: creator_run.id,
+					links: BTreeMap::from([
+						("feeder".into(), creator_task.id),
+						("reader".into(), creator_task.id),
+						("reviewer".into(), creator_task.id),
+						("collector".into(), creator_task.id),
+					]),
+					limits: BTreeMap::new(),
+					bindings: BTreeMap::from([
+						("feeder".into(), binding.clone()),
+						("reader".into(), binding.clone()),
+						("reviewer".into(), binding.clone()),
+						("collector".into(), binding),
+					]),
+				},
+			)),
+			"topo-1".into(),
+			None,
+			now,
+		)
+		.await
+		.unwrap();
+	saved
+		.append_in(
+			store,
+			&mut **access.tx,
+			JournalChange::ParticipantJoined {
+				participant: "feeder".into(),
+				task: creator_task.id,
+			},
+			"join-feeder".into(),
+			None,
+			now,
+		)
+		.await
+		.unwrap();
+	saved
+		.append_in(
+			store,
+			&mut **access.tx,
+			JournalChange::Enqueued {
+				queue: "pages".into(),
+				waiter: Some("feeder".into()),
+				wave: Some("w1".into()),
+				items: vec![aidash_domain::topology::QueueItemSpec {
+					item_id: "p1".into(),
+					instruction: "Read p1".into(),
+					inputs: vec![],
+					evidence_requirements: vec![],
+					completion_criteria: None,
+				}],
+			},
+			"enqueue-1".into(),
+			Some(creator_task.id),
+			now,
+		)
+		.await
+		.unwrap();
+	saved
+		.append_in(
+			store,
+			&mut **access.tx,
+			JournalChange::ItemDispatched {
+				queue: "pages".into(),
+				item: "p1".into(),
+				task: t1.id,
+				budget_refused: false,
+			},
+			"dispatch-p1".into(),
+			None,
+			now,
+		)
+		.await
+		.unwrap();
+	saved
+		.append_in(
+			store,
+			&mut **access.tx,
+			JournalChange::ItemPhaseChanged {
+				queue: "pages".into(),
+				item: "p1".into(),
+				attempt: 1,
+				phase: ItemPhase::ReadyToJudge,
+			},
+			"ready-p1".into(),
+			None,
+			now,
+		)
+		.await
+		.unwrap();
+	sync_queue(&mut saved, "pages").unwrap();
+	insert_conductor_stint(access.tx.native_mut(), creator_run.id).await;
+	let candidate =
+		reserve_first_judge_candidate(card.id, creator_run.id, &mut access, &mut saved).await;
+	access.finish(Ok(())).await.unwrap();
+	insert_active_subnode(store, scope, card.id, creator_run.id).await;
+	(card.id, creator_run.id, t1.id, candidate)
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn started_judge_without_receipt_holds_reconciles_and_advances_sibling(
@@ -347,6 +562,22 @@ async fn started_judge_without_receipt_holds_reconciles_and_advances_sibling(
 	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 	access.finish(Ok(())).await.unwrap();
 	insert_active_subnode(&fed.store, &scope, card, creator).await;
+
+	let auth = crate::authorization::Authorization {
+		pool: fed.store.pool.clone(),
+	};
+	let operator_token = auth
+		.issue_credential("acme", "alice", 3600, "deployment_administrator")
+		.await
+		.unwrap()
+		.token;
+	let node = crate::tenant_roots::default_node(&fed.store, "acme").await;
+	let agent_subject = aidash_domain::qualified_agent(&node, "worker", "1.0.0");
+	let agent_token = auth
+		.issue_credential("acme", &agent_subject, 3600, "deployment_administrator")
+		.await
+		.unwrap()
+		.token;
 
 	// Fail the result-receipt write with a non-transient error after durable
 	// dispatch + provider invocation to simulate a crash/stop between provider
@@ -422,11 +653,42 @@ async fn started_judge_without_receipt_holds_reconciles_and_advances_sibling(
 	assert!(pass.wake, "parking p1 frees its slot and wakes siblings");
 	pass.visited.append(&mut pass.selected);
 
-	// Verify durable unknown-outcome hold state and discoverability.
+	// Discover through the REAL registered operator CLI entry.
+	let card_str = card.to_string();
+	let listed = run_recovery_cli(
+		&restarted.store,
+		&[
+			"judge-dispatch-recovery",
+			"list",
+			"--token",
+			&operator_token,
+			"--card",
+			&card_str,
+		],
+		expired_now,
+	)
+	.await
+	.unwrap();
+	let entries = listed["unknown_dispatches"].as_array().unwrap();
+	assert_eq!(entries.len(), 1);
+	let entry = &entries[0];
+	assert_eq!(entry["card_id"], json!(card));
+	assert_eq!(entry["queue_name"], json!("pages"));
+	assert_eq!(entry["item_id"], json!("p1"));
+	assert_eq!(entry["attempt"], json!(1));
+	assert_eq!(entry["generation"], json!(candidate.exec.judge_generation));
+	assert_eq!(
+		entry["attempt_id"],
+		json!(judge_attempt_identity(&candidate, 0).1)
+	);
+	assert_eq!(entry["held"], json!(true));
+	let request_digest = entry["request_digest"]
+		.as_str()
+		.expect("durable model_calls.request_digest must be reported by discovery")
+		.to_owned();
+
+	// Verify durable unknown-outcome hold state on the Card.
 	let mut inspect = Access::begin(&restarted.store, &identity).await.unwrap();
-	let discovered = unknown_judge_dispatches(&mut inspect, card, expired_now)
-		.await
-		.unwrap();
 	let after_hold = super::super::super::super::journal::read(&mut **inspect.tx, card)
 		.await
 		.unwrap()
@@ -448,15 +710,6 @@ async fn started_judge_without_receipt_holds_reconciles_and_advances_sibling(
 			.any(|ev| ev.operation == "judgment_hold"),
 		"progress history must record the unknown-outcome JudgmentHold"
 	);
-	assert_eq!(discovered.len(), 1);
-	assert_eq!(discovered[0].queue_name, "pages");
-	assert_eq!(discovered[0].item_id, "p1");
-	assert_eq!(discovered[0].generation, candidate.exec.judge_generation);
-	assert_eq!(
-		discovered[0].attempt_id,
-		judge_attempt_identity(&candidate, 0).1
-	);
-	assert!(discovered[0].held);
 	inspect.finish(Ok(())).await.unwrap();
 
 	// Sibling p2 advances and settles cleanly while p1 stays held with no duplicate call/debit.
@@ -480,48 +733,130 @@ async fn started_judge_without_receipt_holds_reconciles_and_advances_sibling(
 		.unwrap();
 	assert_eq!(stub.0.load(Ordering::SeqCst), 1);
 
-	// Stale generation resolution is rejected.
-	let mut stale_access = Access::begin(&restarted.store, &identity).await.unwrap();
-	let stale_err = resolve_unknown_judge_dispatch(
-		&mut stale_access,
-		card,
-		"pages",
-		"p1",
-		candidate.exec.judge_generation + 99,
-		UnknownJudgeResolution::Reconcile {
-			fingerprint: snapshot.fingerprint.clone(),
-			outcome: RecordedOutcome::Verdict(Judgment {
-				verdict: Verdict::Met,
-				reason: "Reconciled from provider record.".into(),
-			}),
-		},
+	let attempt_id_str = judge_attempt_identity(&candidate, 0).1.to_string();
+	let gen_str = candidate.exec.judge_generation.to_string();
+
+	// An Agent subject credential is strictly refused (never accepts an agent-authored verdict).
+	let agent_err = run_recovery_cli(
+		&restarted.store,
+		&[
+			"judge-dispatch-recovery",
+			"resolve",
+			"--token",
+			&agent_token,
+			"--card",
+			&card_str,
+			"--queue",
+			"pages",
+			"--item",
+			"p1",
+			"--attempt",
+			"1",
+			"--generation",
+			&gen_str,
+			"--attempt-id",
+			&attempt_id_str,
+			"--action",
+			"reconcile",
+			"--request-digest",
+			&request_digest,
+			"--evidence-ref",
+			"provider-req-001",
+			"--fingerprint",
+			&snapshot.fingerprint,
+			"--verdict",
+			"met",
+			"--reason",
+			"Agent attempt must be rejected.",
+		],
+		expired_now,
 	)
 	.await
 	.unwrap_err();
-	assert!(matches!(stale_err, Error::Conflict(_)), "{stale_err:?}");
-	stale_access.finish(Ok(())).await.unwrap();
+	assert!(matches!(agent_err, Error::Forbidden), "{agent_err:?}");
 
-	// Authorized reconciliation records the durable outcome for generation 1;
-	// settlement then replays that receipt once with zero duplicate provider
-	// calls or debits.
-	let mut resolve_access = Access::begin(&restarted.store, &identity).await.unwrap();
-	resolve_unknown_judge_dispatch(
-		&mut resolve_access,
-		card,
-		"pages",
-		"p1",
-		candidate.exec.judge_generation,
-		UnknownJudgeResolution::Reconcile {
-			fingerprint: snapshot.fingerprint.clone(),
-			outcome: RecordedOutcome::Verdict(Judgment {
-				verdict: Verdict::Met,
-				reason: "Reconciled from provider record.".into(),
-			}),
-		},
+	// Untrusted/mismatched durable request_digest is refused.
+	let bad_digest_err = run_recovery_cli(
+		&restarted.store,
+		&[
+			"judge-dispatch-recovery",
+			"resolve",
+			"--token",
+			&operator_token,
+			"--card",
+			&card_str,
+			"--queue",
+			"pages",
+			"--item",
+			"p1",
+			"--attempt",
+			"1",
+			"--generation",
+			&gen_str,
+			"--attempt-id",
+			&attempt_id_str,
+			"--action",
+			"reconcile",
+			"--request-digest",
+			"sha256:wrong",
+			"--evidence-ref",
+			"provider-req-001",
+			"--fingerprint",
+			&snapshot.fingerprint,
+			"--verdict",
+			"met",
+			"--reason",
+			"Mismatched digest must fail.",
+		],
+		expired_now,
+	)
+	.await
+	.unwrap_err();
+	assert!(
+		matches!(bad_digest_err, Error::Conflict(_)),
+		"{bad_digest_err:?}"
+	);
+
+	// Operator reconciles generation 1 via the real registered CLI entry using
+	// the durable request_digest proved by model_calls + inference_usage.
+	let resolved = run_recovery_cli(
+		&restarted.store,
+		&[
+			"judge-dispatch-recovery",
+			"resolve",
+			"--token",
+			&operator_token,
+			"--card",
+			&card_str,
+			"--queue",
+			"pages",
+			"--item",
+			"p1",
+			"--attempt",
+			"1",
+			"--generation",
+			&gen_str,
+			"--attempt-id",
+			&attempt_id_str,
+			"--action",
+			"reconcile",
+			"--request-digest",
+			&request_digest,
+			"--evidence-ref",
+			"provider-req-001",
+			"--fingerprint",
+			&snapshot.fingerprint,
+			"--verdict",
+			"met",
+			"--reason",
+			"Reconciled from provider record.",
+		],
+		expired_now,
 	)
 	.await
 	.unwrap();
-	resolve_access.finish(Ok(())).await.unwrap();
+	assert_eq!(resolved["resolved"], json!(true));
+	assert_eq!(resolved["card_id"], json!(card));
 
 	// Re-running recovery discovers the reconciled receipt on generation 1 and settles once.
 	let mut settle_pass = SettlementPass::default();
@@ -585,6 +920,308 @@ async fn started_judge_without_receipt_holds_reconciles_and_advances_sibling(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn sibling_cards_sharing_queue_and_item_reconcile_only_selected_card_after_restart(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let goal = "Verify the page.";
+	let JudgePair {
+		fed,
+		scope,
+		card: card_a,
+		creator: creator_a,
+		mut access,
+		mut saved,
+		..
+	} = judge_pair(&database, Some(goal)).await;
+	let identity = access.identity.clone();
+	insert_conductor_stint(access.tx.native_mut(), creator_a).await;
+	let candidate_a =
+		reserve_first_judge_candidate(card_a, creator_a, &mut access, &mut saved).await;
+	access.finish(Ok(())).await.unwrap();
+	insert_active_subnode(&fed.store, &scope, card_a, creator_a).await;
+
+	let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let agent = fed.registry.get(&acme, "worker", "1.0.0").await.unwrap();
+	let (card_b, creator_b, _, candidate_b) =
+		seed_sibling_card_ready_for_judgment(&fed, &scope, &identity, &agent, goal).await;
+	assert_ne!(card_a, card_b);
+
+	let operator_token = crate::authorization::Authorization {
+		pool: fed.store.pool.clone(),
+	}
+	.issue_credential("acme", "alice", 3600, "deployment_administrator")
+	.await
+	.unwrap()
+	.token;
+
+	// Fail receipt writes on both sibling Cards after one real provider call each.
+	let owner_pool = database.owner_connection.clone().into_postgres().unwrap();
+	sqlx::raw_sql(
+		r#"
+		CREATE FUNCTION fail_sibling_judge_receipt() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+		BEGIN
+			IF NEW.call_key LIKE 'wq-judge-result:%' AND NEW.call_key NOT LIKE '%:dispatch' AND NEW.call_key NOT LIKE '%:unknown-hold' THEN
+				RAISE EXCEPTION 'simulated process stop before receipt commit' USING ERRCODE = 'P0001';
+			END IF;
+			RETURN NEW;
+		END $$;
+		CREATE TRIGGER fail_sibling_judge_receipt
+			BEFORE INSERT ON subnode_operation_receipts
+			FOR EACH ROW EXECUTE FUNCTION fail_sibling_judge_receipt();
+		"#,
+	)
+	.execute(&owner_pool)
+	.await
+	.unwrap();
+
+	let snap_a = evidence::collect(&fed, &scope, &candidate_a, false)
+		.await
+		.unwrap();
+	let snap_b = evidence::collect(&fed, &scope, &candidate_b, false)
+		.await
+		.unwrap();
+	let stub_a = Arc::new(Stub(AtomicUsize::new(0)));
+	let stub_b = Arc::new(Stub(AtomicUsize::new(0)));
+	assert!(
+		run_item_goal_judge(&fed, &scope, &candidate_a, goal, &snap_a, false, &|_| {
+			Ok(stub_a.clone())
+		})
+		.await
+		.is_err()
+	);
+	assert!(
+		run_item_goal_judge(&fed, &scope, &candidate_b, goal, &snap_b, false, &|_| {
+			Ok(stub_b.clone())
+		})
+		.await
+		.is_err()
+	);
+	assert_eq!(stub_a.0.load(Ordering::SeqCst), 1);
+	assert_eq!(stub_b.0.load(Ordering::SeqCst), 1);
+
+	// Restart process and expire both Cards into unknown-outcome JudgmentHold.
+	sqlx::raw_sql(
+		"DROP TRIGGER fail_sibling_judge_receipt ON subnode_operation_receipts; DROP FUNCTION fail_sibling_judge_receipt();",
+	)
+	.execute(&owner_pool)
+	.await
+	.unwrap();
+	let restarted = judge_test_federation(fed.store.clone());
+	let expired_now = Utc::now() + chrono::Duration::minutes(6);
+	assert!(
+		advance_under_lock_at(
+			&restarted,
+			&scope,
+			card_a,
+			creator_a,
+			true,
+			&mut SettlementPass::default(),
+			expired_now,
+		)
+		.await
+		.unwrap()
+		.is_none()
+	);
+	assert!(
+		advance_under_lock_at(
+			&restarted,
+			&scope,
+			card_b,
+			creator_b,
+			true,
+			&mut SettlementPass::default(),
+			expired_now,
+		)
+		.await
+		.unwrap()
+		.is_none()
+	);
+
+	// Real operator CLI discovers BOTH sibling Cards with identical queue/item names
+	// disambiguated by exact local card_id, attempt_id, and request_digest.
+	let card_a_str = card_a.to_string();
+	let card_b_str = card_b.to_string();
+	let listed = run_recovery_cli(
+		&restarted.store,
+		&[
+			"judge-dispatch-recovery",
+			"list",
+			"--token",
+			&operator_token,
+			"--card",
+			&card_a_str,
+			"--card",
+			&card_b_str,
+		],
+		expired_now,
+	)
+	.await
+	.unwrap();
+	let entries = listed["unknown_dispatches"].as_array().unwrap();
+	assert_eq!(entries.len(), 2);
+	let entry_a = entries
+		.iter()
+		.find(|e| e["card_id"] == json!(card_a))
+		.expect("card_a discovered");
+	let entry_b = entries
+		.iter()
+		.find(|e| e["card_id"] == json!(card_b))
+		.expect("card_b discovered");
+	assert_eq!(entry_a["queue_name"], json!("pages"));
+	assert_eq!(entry_a["item_id"], json!("p1"));
+	assert_eq!(entry_b["queue_name"], json!("pages"));
+	assert_eq!(entry_b["item_id"], json!("p1"));
+	let attempt_a = entry_a["attempt_id"].as_str().unwrap().to_owned();
+	let digest_a = entry_a["request_digest"].as_str().unwrap().to_owned();
+	let gen_a = entry_a["generation"].as_u64().unwrap().to_string();
+
+	// Cross-Card mismatch (card_b with card_a's attempt_id) is strictly refused.
+	let cross_err = run_recovery_cli(
+		&restarted.store,
+		&[
+			"judge-dispatch-recovery",
+			"resolve",
+			"--token",
+			&operator_token,
+			"--card",
+			&card_b_str,
+			"--queue",
+			"pages",
+			"--item",
+			"p1",
+			"--attempt",
+			"1",
+			"--generation",
+			&gen_a,
+			"--attempt-id",
+			&attempt_a,
+			"--action",
+			"reconcile",
+			"--request-digest",
+			&digest_a,
+			"--evidence-ref",
+			"provider-req-a",
+			"--fingerprint",
+			&snap_a.fingerprint,
+			"--verdict",
+			"met",
+			"--reason",
+			"Cross-card attempt must fail.",
+		],
+		expired_now,
+	)
+	.await
+	.unwrap_err();
+	assert!(matches!(cross_err, Error::Conflict(_)), "{cross_err:?}");
+
+	// Reconcile ONLY card_a via the real operator CLI entry.
+	let resolved = run_recovery_cli(
+		&restarted.store,
+		&[
+			"judge-dispatch-recovery",
+			"resolve",
+			"--token",
+			&operator_token,
+			"--card",
+			&card_a_str,
+			"--queue",
+			"pages",
+			"--item",
+			"p1",
+			"--attempt",
+			"1",
+			"--generation",
+			&gen_a,
+			"--attempt-id",
+			&attempt_a,
+			"--action",
+			"reconcile",
+			"--request-digest",
+			&digest_a,
+			"--evidence-ref",
+			"provider-req-a",
+			"--fingerprint",
+			&snap_a.fingerprint,
+			"--verdict",
+			"met",
+			"--reason",
+			"Reconciled card_a only.",
+		],
+		expired_now,
+	)
+	.await
+	.unwrap();
+	assert_eq!(resolved["resolved"], json!(true));
+	assert_eq!(resolved["card_id"], json!(card_a));
+
+	// Settle card_a: replays once with zero provider resends.
+	let mut pass_a = SettlementPass::default();
+	let replay_a = advance_under_lock_at(
+		&restarted,
+		&scope,
+		card_a,
+		creator_a,
+		false,
+		&mut pass_a,
+		expired_now,
+	)
+	.await
+	.unwrap()
+	.expect("reconciled card_a generation must replay");
+	assert_eq!(replay_a.item_task_id, candidate_a.item_task_id);
+	assert_eq!(
+		replay_a.exec.judge_generation,
+		candidate_a.exec.judge_generation
+	);
+	assert!(replay_a.receipt.is_some());
+	let outcome_a = judge_item(&restarted, &scope, &replay_a, false).await;
+	assert!(matches!(outcome_a, Ok((Decision::Verdict(_), _))));
+	settle_candidate(&restarted, &scope, &replay_a, outcome_a, false)
+		.await
+		.unwrap();
+	assert_eq!(stub_a.0.load(Ordering::SeqCst), 1);
+
+	// Verify card_b remains untouched in its unknown-outcome JudgmentHold with zero resends.
+	assert!(
+		advance_under_lock_at(
+			&restarted,
+			&scope,
+			card_b,
+			creator_b,
+			true,
+			&mut SettlementPass::default(),
+			expired_now,
+		)
+		.await
+		.unwrap()
+		.is_none()
+	);
+	assert_eq!(stub_b.0.load(Ordering::SeqCst), 1);
+	let remaining = run_recovery_cli(
+		&restarted.store,
+		&[
+			"judge-dispatch-recovery",
+			"list",
+			"--token",
+			&operator_token,
+			"--card",
+			&card_a_str,
+			"--card",
+			&card_b_str,
+		],
+		expired_now,
+	)
+	.await
+	.unwrap();
+	let left = remaining["unknown_dispatches"].as_array().unwrap();
+	assert_eq!(left.len(), 1);
+	assert_eq!(left[0]["card_id"], json!(card_b));
+	assert_eq!(left[0]["held"], json!(true));
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn authorized_fresh_attempt_releases_unknown_judge_hold_without_clearing_fence(
 	#[future] database: DatabaseFixture,
 ) {
@@ -599,7 +1236,6 @@ async fn authorized_fresh_attempt_releases_unknown_judge_hold_without_clearing_f
 		mut saved,
 		..
 	} = two_items_ready_for_judgment(&database).await;
-	let identity = access.identity.clone();
 	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
 	candidate
 		.fence(&mut **access.tx, Dispatch::Started)
@@ -607,6 +1243,14 @@ async fn authorized_fresh_attempt_releases_unknown_judge_hold_without_clearing_f
 		.unwrap();
 	access.finish(Ok(())).await.unwrap();
 	insert_active_subnode(&fed.store, &scope, card, creator).await;
+
+	let operator_token = crate::authorization::Authorization {
+		pool: fed.store.pool.clone(),
+	}
+	.issue_credential("acme", "alice", 3600, "deployment_administrator")
+	.await
+	.unwrap()
+	.token;
 
 	let restarted = judge_test_federation(fed.store.clone());
 	let expired_now = Utc::now() + chrono::Duration::minutes(6);
@@ -626,22 +1270,40 @@ async fn authorized_fresh_attempt_releases_unknown_judge_hold_without_clearing_f
 		.is_none()
 	);
 
-	// Explicit authorized resolution allows a fresh generation while keeping
-	// generation 1's Dispatch::Started fence intact as audit history.
-	let mut resolve_access = Access::begin(&restarted.store, &identity).await.unwrap();
-	resolve_unknown_judge_dispatch(
-		&mut resolve_access,
-		card,
-		"pages",
-		"p1",
-		candidate.exec.judge_generation,
-		UnknownJudgeResolution::AuthorizeFreshAttempt {
-			reason: "Operator confirmed provider did not record a result.".into(),
-		},
+	// Explicit operator resolution via registered CLI allows a fresh generation
+	// while keeping generation 1's Dispatch::Started fence intact as audit history.
+	let card_str = card.to_string();
+	let gen_str = candidate.exec.judge_generation.to_string();
+	let attempt_id_str = judge_attempt_identity(&candidate, 0).1.to_string();
+	let resolved = run_recovery_cli(
+		&restarted.store,
+		&[
+			"judge-dispatch-recovery",
+			"resolve",
+			"--token",
+			&operator_token,
+			"--card",
+			&card_str,
+			"--queue",
+			"pages",
+			"--item",
+			"p1",
+			"--attempt",
+			"1",
+			"--generation",
+			&gen_str,
+			"--attempt-id",
+			&attempt_id_str,
+			"--action",
+			"authorize-fresh-attempt",
+			"--reason",
+			"Operator confirmed provider did not record a result.",
+		],
+		expired_now,
 	)
 	.await
 	.unwrap();
-	resolve_access.finish(Ok(())).await.unwrap();
+	assert_eq!(resolved["resolved"], json!(true));
 
 	let mut next_pass = SettlementPass::default();
 	next_pass.judged.insert(second_task);
