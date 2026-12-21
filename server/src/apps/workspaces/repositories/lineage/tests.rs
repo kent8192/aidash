@@ -627,6 +627,11 @@ async fn closed_root_correction_marks_card_without_reopening_closed_thread(
 	.execute(&mut *tx)
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
+
+	// Read baseline after commit because event_records::publication::Mode::Commit
+	// flushes seed_conducted_card's creation events on commit.
+	let mut before_tx = env.begin().await;
 	let before_rev: i64 = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("revision"))
@@ -634,7 +639,7 @@ async fn closed_root_correction_marks_card_without_reopening_closed_thread(
 			.and_where(Expr::col("id").eq(Expr::value(card)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_one(&mut *tx)
+	.scalar_one(&mut *before_tx)
 	.await
 	.unwrap();
 	let before_msgs: i64 = native::query_scalar(
@@ -644,7 +649,7 @@ async fn closed_root_correction_marks_card_without_reopening_closed_thread(
 			.and_where(Expr::col("thread_id").eq(Expr::value(card)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_one(&mut *tx)
+	.scalar_one(&mut *before_tx)
 	.await
 	.unwrap();
 	let before_events: i64 = native::query_scalar(
@@ -654,10 +659,10 @@ async fn closed_root_correction_marks_card_without_reopening_closed_thread(
 			.and_where(Expr::col("thread_id").eq(Expr::value(card)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_one(&mut *tx)
+	.scalar_one(&mut *before_tx)
 	.await
 	.unwrap();
-	tx.commit().await.unwrap();
+	before_tx.commit().await.unwrap();
 
 	let scratch_policy = crate::config::ScratchOperatorPolicy::default();
 	let request = ClosedRootCorrectionRequest {
