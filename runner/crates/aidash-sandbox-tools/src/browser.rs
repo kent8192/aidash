@@ -144,12 +144,19 @@ async fn communicate(cmd: &mut Command, data: Option<&Value>, seconds: u64) -> R
 	.await?
 }
 
-async fn mcp(run: &str, msg: Value, seconds: u64) -> Result<Value> {
+async fn ping_bridge(cmd: &mut Command, sock: &str) -> bool {
+	let Ok(bytes) = communicate(cmd.args(["ping", sock]), None, 3).await else {
+		return false;
+	};
+	serde_json::from_slice::<Value>(&bytes).is_ok_and(|v| v["ready"] == true)
+}
+
+async fn mcp_with(cmd: &mut Command, sock: &str, msg: Value, seconds: u64) -> Result<Value> {
 	if !(1..=3600).contains(&seconds) {
 		return Err("timeout".into());
 	}
 	let bytes = communicate(
-		bridge()?.args(["call", &socket(run), &seconds.to_string()]),
+		cmd.args(["call", sock, &seconds.to_string()]),
 		Some(&msg),
 		seconds + 2,
 	)
@@ -159,6 +166,10 @@ async fn mcp(run: &str, msg: Value, seconds: u64) -> Result<Value> {
 		.get_mut("message")
 		.ok_or("missing MCP response")?
 		.take())
+}
+
+async fn mcp(run: &str, msg: Value, seconds: u64) -> Result<Value> {
+	mcp_with(&mut bridge()?, &socket(run), msg, seconds).await
 }
 
 async fn state(action: &str, port: u16, data: Option<&Value>) -> Result<Vec<u8>> {
