@@ -9,30 +9,48 @@ use reinhardt::query::{
 use serde_json::json;
 use uuid::Uuid;
 
-// Existing proofs hash ordered Run JSON. Only clean completed Runs with a
-// null error were eligible before 0310. Preserve every other byte, including
-// nested object order, when checking that historical representation.
-fn run_digest_matches(run: &aidash_domain::Run, digest: &str) -> Result<bool> {
-	use aidash_domain::semantic::indexing::content_digest;
-	let current = serde_json::to_string(run)?;
-	if content_digest(&current) == digest {
-		return Ok(true);
-	}
-	if run.lease_owner.is_some() || run.lease_until.is_some() || run.causes != Default::default() {
-		return Ok(false);
+// Run evidence hashes ordered JSON. Retain the previous writer's bytes for
+// rollback. Match the exact final fields so nested payloads are never edited.
+fn proof_snapshot(run: &aidash_domain::Run, current: &str) -> Result<String> {
+	if run.lease_owner.is_some() || run.lease_until.is_some() {
+		return Err(Error::Conflict("completed Run still has a lease".into()));
 	}
 	let updated = serde_json::to_string(&run.updated_at)?;
 	let causes = serde_json::to_string(&run.causes)?;
 	let suffix = format!(
 		r#","causes":{causes},"lease_owner":null,"lease_until":null,"updated_at":{updated}}}"#
 	);
-	let Some(prefix) = current.strip_suffix(&suffix) else {
-		return Ok(false);
+	let prefix = current
+		.strip_suffix(&suffix)
+		.ok_or_else(|| Error::Conflict("unexpected Run proof format".into()))?;
+	let field = if run.causes == Default::default() {
+		// Before 0310 a successful Run always had a null error.
+		r#""error":null"#.to_owned()
+	} else {
+		// Never drop diagnostic fields that the legacy format cannot express.
+		format!(r#""causes":{causes}"#)
 	};
-	let old = format!(
-		r#"{prefix},"error":null,"lease_owner":null,"lease_until":null,"updated_at":{updated}}}"#
-	);
-	Ok(content_digest(&old) == digest)
+	Ok(format!(
+		r#"{prefix},{field},"lease_owner":null,"lease_until":null,"updated_at":{updated}}}"#
+	))
+}
+
+pub(super) fn run_proof_digest(run: &aidash_domain::Run) -> Result<String> {
+	Ok(aidash_domain::semantic::indexing::content_digest(
+		&proof_snapshot(run, &serde_json::to_string(run)?)?,
+	))
+}
+
+pub(super) fn run_digest_matches(run: &aidash_domain::Run, digest: &str) -> Result<bool> {
+	use aidash_domain::semantic::indexing::content_digest;
+	let current = serde_json::to_string(run)?;
+	if content_digest(&current) == digest {
+		return Ok(true);
+	}
+	if run.lease_owner.is_some() || run.lease_until.is_some() {
+		return Ok(false);
+	}
+	Ok(content_digest(&proof_snapshot(run, &current)?) == digest)
 }
 
 fn run_memory_visible(reader: Option<Uuid>, run: Uuid, terminal: bool) -> bool {

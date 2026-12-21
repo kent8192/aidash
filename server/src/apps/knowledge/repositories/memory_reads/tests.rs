@@ -824,6 +824,17 @@ async fn run_effects_distinguish_exhausted_visits_from_incomplete_work(
 		);
 		assert!(encoded.contains(r#""error":null,"lease_owner":null"#));
 	}
+	if effects.is_empty() {
+		let written = units::run_proof_digest(&run).unwrap();
+		// The rollback reader compares its own serialized Run byte for byte.
+		assert_eq!(
+			written,
+			aidash_domain::semantic::indexing::content_digest(&encoded)
+		);
+		let mut changed = run.clone();
+		changed.step += 1;
+		assert!(!units::run_digest_matches(&changed, &written).unwrap());
+	}
 	let evidence = Evidence::Run {
 		id: producer,
 		revision: run.revision,
