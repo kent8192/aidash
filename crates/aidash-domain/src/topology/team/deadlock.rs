@@ -74,6 +74,8 @@ pub struct WaitEdge {
 pub enum ProgressOwner {
 	Runnable,
 	Resolver(crate::run_state::WaitResolverSummary),
+	/// A typed item or participant wait. Keep ACP and request metadata local.
+	WorkQueueWait,
 	HumanProtectedStop,
 	DeferredBusyRetry,
 	AwaitingRunEndConfirmation,
