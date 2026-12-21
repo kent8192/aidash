@@ -519,15 +519,17 @@ where
 	}
 	let mut stop = stopping.clone();
 	let mut group = TaskGroup::new();
-	if let Some(supervisor) = aidash_application::task_group::current_drain_supervisor() {
-		use aidash_application::task_group::ChildContext;
-		if group
-			.try_spawn_with_context(
-				outside,
-				ChildContext::new().abort_under(supervisor.clone()),
-				async move { Some(work.await) },
-			)
-			.is_err() || group
+	let supervisor = aidash_application::task_group::current_drain_supervisor()
+		.expect("activation race_with_stop requires a registered DrainSupervisor");
+	use aidash_application::task_group::ChildContext;
+	if group
+		.try_spawn_with_context(
+			outside,
+			ChildContext::new().abort_under(supervisor.clone()),
+			async move { Some(work.await) },
+		)
+		.is_err()
+		|| group
 			.try_spawn_with_context(
 				outside,
 				ChildContext::new().abort_under(supervisor),
@@ -537,16 +539,9 @@ where
 				},
 			)
 			.is_err()
-		{
-			group.abort_and_join().await;
-			return None;
-		}
-	} else {
-		group.spawn(outside, async move { Some(work.await) });
-		group.spawn(outside, async move {
-			stopped(&mut stop).await;
-			None
-		});
+	{
+		group.abort_and_join().await;
+		return None;
 	}
 	group
 		.join_first_unless_draining()

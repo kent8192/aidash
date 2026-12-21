@@ -204,9 +204,14 @@ async fn slow_publication_ack_does_not_hold_the_visibility_gate(
 	);
 	let runtime = aidash_server::activation::Runtime::new(f.clone(), settings, false);
 	let (stop, stopping) = tokio::sync::watch::channel(false);
+	let slot = f.store.run_drains.service_slot("activation");
 	let task = tokio::spawn(aidash_server::database::run_owner(
 		aidash_server::database::run_root(async move |outside| {
-			runtime.run(outside, stopping).await
+			aidash_application::task_group::run_under_drain_slot(outside, &slot, move |child| {
+				Box::pin(runtime.run(child, stopping))
+			})
+			.await
+			.unwrap_or(Ok(()))
 		}),
 	));
 	let reached = tokio::time::timeout(Duration::from_secs(5), held).await;

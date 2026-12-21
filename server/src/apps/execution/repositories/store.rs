@@ -159,7 +159,7 @@ pub struct Store {
 	pub(crate) recovery_cursors: std::sync::Arc<run_state::RecoveryCursors>,
 	/// Surviving `DrainSupervisor` slots keyed by Run plus the worker-level
 	/// slot, shared across Store clones (ADR 0234, #1967).
-	pub(crate) run_drains: std::sync::Arc<aidash_application::task_group::RunDrains>,
+	pub run_drains: std::sync::Arc<aidash_application::task_group::RunDrains>,
 	/// Tenants found for Runs, Threads, tasks and grants, shared by every
 	/// clone of this Store.
 	pub(crate) tenancies: std::sync::Arc<tenancies::Tenancies>,

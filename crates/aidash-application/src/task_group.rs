@@ -40,9 +40,9 @@ pub mod drain;
 pub mod visibility;
 
 pub use drain::{
-	CancelPolicy, CancelSignal, CleanupOwner, DisposalHold, DrainError, DrainSupervisor,
-	DrainedGeneration, RunDrains, current_disposal_hold, current_drain_supervisor,
-	has_disposal_hold,
+	AdmittedRun, CancelPolicy, CancelSignal, CleanupOwner, DisposalHold, DrainError,
+	DrainSupervisor, DrainedGeneration, RunDrains, RunSlot, current_disposal_hold,
+	current_drain_supervisor, has_disposal_hold,
 };
 pub use visibility::{
 	ExpectedVisibilityEpoch, StaleAdoption, StaleVisibilityEpoch, adopt_fresh, adopt_fresh_ordered,
@@ -267,11 +267,41 @@ fn register_child(
 
 /// Owns the boxed child future and its supervisor lease in declaration order.
 /// Even if Tokio aborts the task before its first poll, `future` (including
-/// any guards captured by `work`) drops completely before `_lease` releases
-/// the drain barrier.
+/// any guards captured by `work`) drops completely before `_lease` and any
+/// cross-supervisor `_parent_hold` release their drain barriers.
 struct LeaseGuardFuture<F> {
 	future: Pin<Box<F>>,
 	_lease: Option<drain::ChildLease>,
+	_parent_hold: Option<drain::DisposalHold>,
+}
+
+fn child_holds(
+	lease: Option<&drain::ChildLease>,
+	child_sup: Option<&DrainSupervisor>,
+) -> (Option<drain::DisposalHold>, Option<drain::DisposalHold>) {
+	let Some(lease) = lease else {
+		return (None, None);
+	};
+	let Some(child_sup) = child_sup else {
+		return (Some(lease.hold()), None);
+	};
+	match (
+		drain::current_drain_supervisor(),
+		drain::current_disposal_hold(),
+	) {
+		(Some(parent_sup), Some(parent_hold)) if !parent_sup.same_instance(child_sup) => (
+			Some(lease.hold_with_parent(parent_hold.clone())),
+			Some(parent_hold),
+		),
+		(_, Some(parent_hold)) => match parent_hold.inherited_parent() {
+			Some(grandparent) => (
+				Some(lease.hold_with_parent(grandparent.clone())),
+				Some(grandparent),
+			),
+			None => (Some(lease.hold()), None),
+		},
+		_ => (Some(lease.hold()), None),
+	}
 }
 
 impl<F: Future> Future for LeaseGuardFuture<F> {
@@ -330,8 +360,8 @@ where
 	let registered = register_child(supervisor, policy)?;
 	let cancel_signal = registered.cancel_signal;
 	let supervisor = registered.supervisor.clone();
-	let hold = registered.lease.as_ref().map(drain::ChildLease::hold);
 	let active_supervisor = supervisor.as_ref().map(|(sup, _)| sup.clone());
+	let (hold, parent_hold) = child_holds(registered.lease.as_ref(), active_supervisor.as_ref());
 	let future = LeaseGuardFuture {
 		future: Box::pin(
 			drain::with_active_context(
@@ -342,6 +372,7 @@ where
 			.instrument(span),
 		),
 		_lease: registered.lease,
+		_parent_hold: parent_hold,
 	};
 	let handle = tokio::spawn(future);
 	let abort = handle.abort_handle();
@@ -549,8 +580,9 @@ impl<T: 'static> TaskGroup<T> {
 		let registered = register_child(supervisor, policy)?;
 		let cancel_signal = registered.cancel_signal;
 		let supervisor = registered.supervisor.clone();
-		let hold = registered.lease.as_ref().map(drain::ChildLease::hold);
 		let active_supervisor = supervisor.as_ref().map(|(sup, _)| sup.clone());
+		let (hold, parent_hold) =
+			child_holds(registered.lease.as_ref(), active_supervisor.as_ref());
 		let future = LeaseGuardFuture {
 			future: Box::pin(
 				drain::with_active_context(active_supervisor, hold, async move {
@@ -563,6 +595,7 @@ impl<T: 'static> TaskGroup<T> {
 				.instrument(span),
 			),
 			_lease: registered.lease,
+			_parent_hold: parent_hold,
 		};
 		let abort = self.tasks.spawn(future);
 		if let Some((sup, id)) = &supervisor {
@@ -1007,6 +1040,40 @@ impl<T: 'static> Drop for TaskGroup<T> {
 			self.tasks.detach_all();
 		}
 	}
+}
+
+/// Run a root service or worker slot under a dedicated surviving
+/// [`DrainSupervisor`] slot so replacement and shutdown await physical
+/// database disposal of every child and nested bridge (ADR 0234, #1967).
+/// Returns `None` when cancelled by a replacement generation or shutdown drain.
+pub async fn run_under_drain_slot<T>(
+	outside: &mut OutsideTx,
+	slot: &std::sync::Arc<tokio::sync::Mutex<DrainSupervisor>>,
+	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
+	+ Send
+	+ 'static,
+) -> Option<T>
+where
+	T: Send + 'static,
+{
+	let supervisor = RunDrains::drain_and_advance(slot).await;
+	let mut group = TaskGroup::new();
+	if group
+		.try_spawn_root_with_context(
+			outside,
+			ChildContext::new().abort_under(supervisor.clone()),
+			work,
+		)
+		.is_err()
+	{
+		return None;
+	}
+	let outcome = group.join_first_unless_draining().await;
+	RunDrains::drain_if_current(slot, &supervisor).await;
+	outcome.map(|output| {
+		output.apply_refusal_note();
+		output.value
+	})
 }
 
 #[cfg(test)]

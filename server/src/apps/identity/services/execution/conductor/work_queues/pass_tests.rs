@@ -1001,7 +1001,7 @@ fn cancelled_worker_step_and_goal_judge_bridge_fence_next_generation_until_dispo
 async fn verify_cancelled_worker_step_and_bridge_fence_next_generation(database: DatabaseFixture) {
 	use aidash_application::{
 		ports::{ExecutionRecoveryStore, execution::worker::WorkerStep},
-		task_group::{RunDrains, current_drain_supervisor},
+		task_group::current_drain_supervisor,
 	};
 	use aidash_domain::{
 		RecoveryState, Run, RunControl, RunMetadata, RunState, StateVersion, ThinkingState,
@@ -1107,7 +1107,11 @@ async fn verify_cancelled_worker_step_and_bridge_fence_next_generation(database:
 					card,
 					locked,
 				} => {
-					let run_sup = store.run_drains.slot(self.run.id).lock().await.clone();
+					let run_sup = store
+						.run_drains
+						.current_run_supervisor(self.run.id)
+						.await
+						.expect("admitted Run supervisor must exist");
 					let active_sup = current_drain_supervisor()
 						.expect("keepalive work must expose its surviving DrainSupervisor");
 					assert!(
@@ -1217,16 +1221,25 @@ async fn verify_cancelled_worker_step_and_bridge_fence_next_generation(database:
 		"expected lock_not_available (55P03), got {locked:?}"
 	);
 
-	let run_supervisor = proxied_store.run_drains.slot(run_id).lock().await.clone();
+	let run_supervisor = proxied_store
+		.run_drains
+		.current_run_supervisor(run_id)
+		.await
+		.expect("admitted Run supervisor must exist");
 	assert!(run_supervisor.active_count() >= 1);
 
 	let claims = Arc::new(AtomicUsize::new(0));
 	let next_claims = Arc::clone(&claims);
 	let next_store = proxied_store.clone();
-	let next_run = run.clone();
+	let mut next_run = run.clone();
+	next_run.revision = run.revision + 1;
 	let mut replacement = Box::pin(async move {
-		// Exact recovery fence executed by Harness::advance_leased before entering advance().
-		let _ = RunDrains::drain_and_advance(&next_store.run_drains.slot(next_run.id)).await;
+		// Exact monotonic recovery admission executed once by Harness::advance_leased.
+		let admitted = next_store
+			.run_drains
+			.try_claim_run(next_run.id, next_run.revision, Uuid::nil())
+			.await
+			.expect("genuinely newer claim revision must wait and succeed");
 		let next_leases = Arc::new(crate::bootstrap::worker_leases(&next_store));
 		let next_step = Box::new(BridgeStep {
 			run: next_run,
@@ -1234,8 +1247,15 @@ async fn verify_cancelled_worker_step_and_bridge_fence_next_generation(database:
 			behavior: StepBehavior::RecordClaim(next_claims),
 		});
 		crate::database::run_owner(crate::database::run_root(async move |outside| {
-			aidash_harness::execution::advance(outside, next_step, next_leases, Uuid::nil(), 60)
-				.await
+			aidash_harness::execution::advance_admitted(
+				outside,
+				admitted,
+				next_step,
+				next_leases,
+				Uuid::nil(),
+				60,
+			)
+			.await
 		}))
 		.await
 		.unwrap();
@@ -1277,4 +1297,729 @@ async fn verify_cancelled_worker_step_and_bridge_fence_next_generation(database:
 	.unwrap();
 	assert_eq!(unlocked_card, card);
 	observer.rollback().await.unwrap();
+}
+
+#[rstest::rstest]
+fn two_activation_slots_isolate_siblings_and_fence_replacement_and_shutdown_until_disposed(
+	database: DatabaseFuture,
+) {
+	run_settlement_test(
+		database,
+		verify_two_activation_slots_isolate_siblings_and_fence_shutdown,
+	);
+}
+
+async fn verify_two_activation_slots_isolate_siblings_and_fence_shutdown(
+	database: DatabaseFixture,
+) {
+	use aidash_application::{
+		ports::{ExecutionRecoveryStore, execution::worker::WorkerStep},
+		task_group::{current_drain_supervisor, run_under_drain_slot},
+	};
+	use aidash_domain::{
+		RecoveryState, Run, RunControl, RunMetadata, RunState, StateVersion, ThinkingState,
+		context::Context,
+	};
+	use async_trait::async_trait;
+	use reinhardt::query::{LockBehavior, LockType};
+	use std::sync::{
+		Arc,
+		atomic::{AtomicUsize, Ordering},
+	};
+	use std::time::Duration;
+	use tokio::time::timeout;
+
+	let (direct_store, scope, card) = queue_card(&database, &["reader"]).await;
+	let direct_fed = database.federation(direct_store.clone());
+
+	// 1. Exercise real production bootstrap activation service + 2 worker slots
+	// under aidash_runtime::Supervisor, verifying distinct owners and clean shutdown
+	// with no bare group.spawn fallback in race_with_stop.
+	let mut tasks = aidash_runtime::Supervisor::new(Duration::from_secs(5));
+	let activation = crate::activation::Runtime::new(
+		direct_fed.clone(),
+		crate::activation::Settings::default(),
+		true,
+	);
+	let activation_slot =
+		crate::bootstrap::spawn_activation_service(&mut tasks, &direct_fed, &activation);
+	let worker_slots =
+		crate::bootstrap::spawn_activation_workers(&mut tasks, &direct_fed, &activation, 2);
+	assert_eq!(worker_slots.len(), 2);
+	let terminal_slot = direct_store.run_drains.service_slot("terminal_delivery");
+	{
+		let a = activation_slot.lock().await;
+		let t = terminal_slot.lock().await;
+		let s0 = worker_slots[0].lock().await;
+		let s1 = worker_slots[1].lock().await;
+		assert!(!a.same_instance(&t));
+		assert!(!a.same_instance(&s0));
+		assert!(!a.same_instance(&s1));
+		assert!(!s0.same_instance(&s1));
+	}
+	tokio::time::sleep(Duration::from_millis(100)).await;
+	tasks.shutdown().await.unwrap();
+	crate::bootstrap::await_runtime_drains(
+		vec![
+			activation_slot.clone(),
+			terminal_slot.clone(),
+			worker_slots[0].clone(),
+			worker_slots[1].clone(),
+		],
+		direct_store.run_drains.clone(),
+	)
+	.await;
+
+	// 2. Verify cross-supervisor DisposalHold chaining (slot 0 -> run_drain -> try_isolated_root),
+	// sibling isolation (slot 1 stays live), slot replacement fencing, and shutdown drain fencing
+	// while PostgreSQL physical rollback bytes are paused on the wire.
+	let proxy = native::tests::DelayProxy::start(&database.url).await;
+	let proxied_store = Store::from_pool(
+		crate::database::runtime::connect(&proxy.url, 4)
+			.await
+			.unwrap()
+			.into_postgres()
+			.unwrap(),
+		DeploymentId::parse("aidash://journal").unwrap(),
+	)
+	.await
+	.unwrap()
+	.with_cache_salt(Some(crate::tenant_roots::cache_salt()));
+
+	let slot_0 = proxied_store.run_drains.worker_slot_for(0);
+	let slot_1 = proxied_store.run_drains.worker_slot_for(1);
+	let p_activation_slot = proxied_store.run_drains.service_slot("activation");
+	let p_terminal_slot = proxied_store.run_drains.service_slot("terminal_delivery");
+	let run_id = Uuid::new_v4();
+	let run = Run {
+		node: direct_store
+			.deployment
+			.to_string()
+			.parse()
+			.unwrap_or_else(|_| "brave-otter-k3m9q2xa".parse().unwrap()),
+		id: run_id,
+		task_id: Uuid::new_v4(),
+		thread_id: card,
+		home_node: "aidash://journal".into(),
+		agent_id: "reader".into(),
+		agent_version: "1.0.0".into(),
+		state_version: StateVersion::default(),
+		state: RunState::Thinking(ThinkingState::default()),
+		recovery: RecoveryState::default(),
+		control: RunControl::Active,
+		context: Context::default(),
+		step: 0,
+		revision: 1,
+		observed_input_seq: 0,
+		ledger_worker_ready: true,
+		control_revision: 0,
+		control_source: Default::default(),
+		error: None,
+		lease_owner: Some(Uuid::nil()),
+		lease_until: None,
+		updated_at: chrono::Utc::now(),
+	};
+
+	struct LockingStep {
+		run: Run,
+		recovery: crate::apps::execution::repositories::RecoveryRepository,
+		store: Store,
+		scope: TenancyScope,
+		card: Uuid,
+		locked: Option<tokio::sync::oneshot::Sender<()>>,
+	}
+
+	#[async_trait]
+	impl WorkerStep for LockingStep {
+		fn metadata(&self) -> RunMetadata {
+			self.run.metadata()
+		}
+		fn recovery_store(&self) -> &dyn ExecutionRecoveryStore {
+			&self.recovery
+		}
+		fn classify_failure(
+			&self,
+			error: aidash_application::Error,
+		) -> aidash_application::recovery::ExecutionFailure {
+			panic!("unexpected step failure: {error:?}")
+		}
+		async fn cancel_scoped(&mut self, _: Uuid) -> aidash_application::Result<bool> {
+			Ok(false)
+		}
+		async fn admit(&mut self) -> aidash_application::Result<()> {
+			Ok(())
+		}
+		async fn invoke(&mut self, _: Uuid) -> aidash_application::Result<()> {
+			let store = self.store.clone();
+			let scope = self.scope.clone();
+			let card = self.card;
+			let locked = self.locked.take().unwrap();
+			crate::database::provider_io::try_isolated_root(move |_child| {
+				Box::pin(async move {
+					let mut tx = store.pool.begin(&scope).await.unwrap();
+					let lock_card = Query::select()
+						.column(Alias::new("id"))
+						.from(Alias::new("threads"))
+						.and_where(Expr::col("id").eq(Expr::value(card)))
+						.lock(LockType::Update)
+						.lock_behavior(LockBehavior::Nowait)
+						.to_string(PostgresQueryBuilder);
+					let id = native::query_scalar::<Uuid>(&lock_card)
+						.scalar_one(&mut *tx)
+						.await
+						.unwrap();
+					assert_eq!(id, card);
+					let _ = locked.send(());
+					std::future::pending::<()>().await;
+				})
+			})
+			.await
+			.unwrap();
+			Ok(())
+		}
+		async fn finish_authority(
+			&mut self,
+			result: aidash_application::Result<()>,
+		) -> aidash_application::Result<()> {
+			result
+		}
+		async fn resume_visibility(&mut self) -> aidash_application::Result<()> {
+			Ok(())
+		}
+	}
+
+	let sibling_ticks = Arc::new(AtomicUsize::new(0));
+	let (stop_sibling_tx, mut stop_sibling_rx) = tokio::sync::watch::channel(false);
+	let sibling_slot = slot_1.clone();
+	let ticks = Arc::clone(&sibling_ticks);
+	let sibling_task = tokio::spawn(crate::database::run_owner(crate::database::run_root(
+		async move |outside| {
+			run_under_drain_slot(outside, &sibling_slot, move |_child| {
+				Box::pin(async move {
+					assert!(current_drain_supervisor().is_some());
+					while !*stop_sibling_rx.borrow() {
+						ticks.fetch_add(1, Ordering::SeqCst);
+						let _ = timeout(Duration::from_millis(20), stop_sibling_rx.changed()).await;
+					}
+				})
+			})
+			.await;
+		},
+	)));
+
+	let baseline = crate::database::disposal::in_flight_count();
+	let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+	let blocked_slot = slot_0.clone();
+	let blocked_store = proxied_store.clone();
+	let blocked_scope = scope.clone();
+	let blocked_run = run.clone();
+	let slot_0_task = tokio::spawn(crate::database::run_owner(crate::database::run_root(
+		async move |outside| {
+			run_under_drain_slot(outside, &blocked_slot, move |child| {
+				Box::pin(async move {
+					let leases = Arc::new(crate::bootstrap::worker_leases(&blocked_store));
+					let step = Box::new(LockingStep {
+						run: blocked_run,
+						recovery: crate::bootstrap::recovery_store(&blocked_store),
+						store: blocked_store,
+						scope: blocked_scope,
+						card,
+						locked: Some(locked_tx),
+					});
+					let _ =
+						aidash_harness::execution::advance(child, step, leases, Uuid::nil(), 60)
+							.await;
+				})
+			})
+			.await;
+		},
+	)));
+
+	timeout(Duration::from_secs(5), locked_rx)
+		.await
+		.expect("slot 0 child must acquire Card lock")
+		.unwrap();
+	let pause = proxy.pause().await;
+
+	let slot_0_sup = slot_0.lock().await.clone();
+	let run_sup = proxied_store
+		.run_drains
+		.current_run_supervisor(run_id)
+		.await
+		.expect("admitted Run supervisor must exist");
+	let replaced = Arc::new(AtomicUsize::new(0));
+	let replaced_flag = Arc::clone(&replaced);
+	let replace_slot = slot_0.clone();
+	let mut replacement = Box::pin(crate::database::run_owner(crate::database::run_root(
+		async move |outside| {
+			run_under_drain_slot(outside, &replace_slot, move |_child| {
+				Box::pin(async move {
+					replaced_flag.fetch_add(1, Ordering::SeqCst);
+				})
+			})
+			.await;
+		},
+	)));
+
+	assert!(
+		timeout(Duration::from_millis(200), &mut replacement)
+			.await
+			.is_err(),
+		"slot 0 replacement must remain fenced while physical rollback is paused"
+	);
+	assert_eq!(replaced.load(Ordering::SeqCst), 0);
+	timeout(Duration::from_secs(2), async {
+		while crate::database::disposal::in_flight_count() == baseline {
+			tokio::task::yield_now().await;
+		}
+	})
+	.await
+	.expect("aborted slot 0 child must register its physical disposal hold");
+	assert!(slot_0_sup.active_count() >= 1);
+	assert!(run_sup.active_count() >= 1);
+
+	let nowait_card = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("threads"))
+		.and_where(Expr::col("id").eq(Expr::value(card)))
+		.lock(LockType::Update)
+		.lock_behavior(LockBehavior::Nowait)
+		.to_string(PostgresQueryBuilder);
+	let mut observer = direct_store.pool.begin(&scope).await.unwrap();
+	let locked = native::query_scalar::<Uuid>(&nowait_card)
+		.scalar_one(&mut *observer)
+		.await
+		.expect_err("Card lock must remain held while slot 0 rollback is paused");
+	observer.rollback().await.unwrap();
+	assert!(
+		locked.has_database_code("55P03"),
+		"expected lock_not_available (55P03), got {locked:?}"
+	);
+
+	// Unaffected sibling slot 1 must keep running while slot 0 drains.
+	let before_ticks = sibling_ticks.load(Ordering::SeqCst);
+	timeout(Duration::from_secs(2), async {
+		while sibling_ticks.load(Ordering::SeqCst) <= before_ticks {
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.expect("sibling slot 1 must remain live while slot 0 is draining");
+
+	// Stop sibling cleanly while slot 0 is still fenced.
+	stop_sibling_tx.send_replace(true);
+	timeout(Duration::from_secs(2), sibling_task)
+		.await
+		.expect("sibling slot 1 must exit cleanly on stop")
+		.unwrap();
+
+	// Release rollback bytes: replacement and old slot 0 task finish cleanly
+	// without an unpolled shutdown future stealing the FIFO slot_0 mutex.
+	drop(pause);
+	timeout(Duration::from_secs(5), replacement)
+		.await
+		.expect("slot 0 replacement must proceed after physical disposal");
+	timeout(Duration::from_secs(5), slot_0_task)
+		.await
+		.expect("cancelled slot 0 task must exit cleanly after takeover")
+		.unwrap();
+
+	assert_eq!(replaced.load(Ordering::SeqCst), 1);
+	assert_eq!(slot_0_sup.active_count(), 0);
+	assert_eq!(run_sup.active_count(), 0);
+	assert_eq!(crate::database::disposal::in_flight_count(), baseline);
+
+	let mut observer = direct_store.pool.begin(&scope).await.unwrap();
+	let unlocked = timeout(
+		Duration::from_secs(1),
+		native::query_scalar::<Uuid>(&nowait_card).scalar_one(&mut *observer),
+	)
+	.await
+	.expect("NOWAIT Card lock must succeed immediately after disposal")
+	.unwrap();
+	assert_eq!(unlocked, card);
+	observer.rollback().await.unwrap();
+
+	// 3. Verify bootstrap::await_runtime_drains itself cannot overtake physical
+	// disposal of a blocked slot 0 child (no competing replacement holding the lock).
+	let (locked2_tx, locked2_rx) = tokio::sync::oneshot::channel();
+	let shutdown_run_id = Uuid::new_v4();
+	let mut shutdown_run = run.clone();
+	shutdown_run.id = shutdown_run_id;
+	shutdown_run.task_id = Uuid::new_v4();
+	let blocked_slot2 = slot_0.clone();
+	let blocked_store2 = proxied_store.clone();
+	let blocked_scope2 = scope.clone();
+	let slot_0_task2 = tokio::spawn(crate::database::run_owner(crate::database::run_root(
+		async move |outside| {
+			run_under_drain_slot(outside, &blocked_slot2, move |child| {
+				Box::pin(async move {
+					let leases = Arc::new(crate::bootstrap::worker_leases(&blocked_store2));
+					let step = Box::new(LockingStep {
+						run: shutdown_run,
+						recovery: crate::bootstrap::recovery_store(&blocked_store2),
+						store: blocked_store2,
+						scope: blocked_scope2,
+						card,
+						locked: Some(locked2_tx),
+					});
+					let _ =
+						aidash_harness::execution::advance(child, step, leases, Uuid::nil(), 60)
+							.await;
+				})
+			})
+			.await;
+		},
+	)));
+	timeout(Duration::from_secs(5), locked2_rx)
+		.await
+		.expect("second slot 0 child must acquire Card lock")
+		.unwrap();
+	let pause2 = proxy.pause().await;
+	let mut shutdown_drain = Box::pin(crate::bootstrap::await_runtime_drains(
+		vec![p_activation_slot, p_terminal_slot, slot_0.clone()],
+		proxied_store.run_drains.clone(),
+	));
+	assert!(
+		timeout(Duration::from_millis(200), &mut shutdown_drain)
+			.await
+			.is_err(),
+		"runtime shutdown drain must not overtake slot 0 physical disposal"
+	);
+	timeout(Duration::from_secs(2), async {
+		while crate::database::disposal::in_flight_count() == baseline {
+			tokio::task::yield_now().await;
+		}
+	})
+	.await
+	.expect("aborted second slot 0 child must register its physical disposal hold");
+	drop(pause2);
+	timeout(Duration::from_secs(5), shutdown_drain)
+		.await
+		.expect("runtime shutdown drain must complete after physical disposal");
+	timeout(Duration::from_secs(5), slot_0_task2)
+		.await
+		.expect("second cancelled slot 0 task must exit cleanly after shutdown drain")
+		.unwrap();
+	assert_eq!(crate::database::disposal::in_flight_count(), baseline);
+	let mut observer = direct_store.pool.begin(&scope).await.unwrap();
+	let unlocked2 = timeout(
+		Duration::from_secs(1),
+		native::query_scalar::<Uuid>(&nowait_card).scalar_one(&mut *observer),
+	)
+	.await
+	.expect("NOWAIT Card lock must succeed immediately after shutdown drain")
+	.unwrap();
+	assert_eq!(unlocked2, card);
+	observer.rollback().await.unwrap();
+}
+
+#[rstest::rstest]
+#[case::delayed_after_claim(false)]
+#[case::delayed_after_outer_drain(true)]
+fn stale_older_claim_cannot_abort_newer_live_generation(
+	#[case] delay_after_outer_drain: bool,
+	database: DatabaseFuture,
+) {
+	run_settlement_test(database, move |database| {
+		verify_stale_older_claim_cannot_abort_newer_live_generation(
+			database,
+			delay_after_outer_drain,
+		)
+	});
+}
+
+async fn verify_stale_older_claim_cannot_abort_newer_live_generation(
+	database: DatabaseFixture,
+	delay_after_outer_drain: bool,
+) {
+	use crate::apps::identity::services::interaction;
+	use crate::database::visibility::VisibilityEpoch;
+	use aidash_application::ports::{ExecutionRecoveryStore, execution::worker::WorkerStep};
+	use aidash_domain::{Run, RunMetadata};
+	use async_trait::async_trait;
+	use std::sync::{
+		Arc,
+		atomic::{AtomicUsize, Ordering},
+	};
+	use std::time::Duration;
+	use tokio::time::timeout;
+
+	database.tenant("acme").await;
+	let mut store = Store::from_pool(
+		database.connection.clone().into_postgres().unwrap(),
+		DeploymentId::parse("aidash://journal").unwrap(),
+	)
+	.await
+	.unwrap()
+	.with_cache_salt(Some(crate::tenant_roots::cache_salt()));
+	let mut profile = (*store.capabilities.0).clone();
+	profile.admission = true;
+	profile.storage = database.recovery_directory.path().join("stale-claim");
+	store.capabilities = crate::capabilities::Runtime::new(profile).unwrap();
+	let f = database.federation(store.clone());
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let entry = |kind: &str, id: &str, config: Value| {
+		serde_json::from_value(json!({
+			"kind": kind, "id": id, "version": "1.0.0", "name": {"en": id},
+			"description": {"en": "Stale claim fence"}, "config": config
+		}))
+		.unwrap()
+	};
+	f.registry
+		.register(
+			&tenant,
+			entry(
+				"model",
+				"model",
+				json!({
+					"provider": "openai_compatible", "model_id": "fixture",
+					"endpoint": "http://127.0.0.1:9/v1",
+					"context_window": 128000, "provider_max_output_tokens": 4096,
+					"modalities": ["text"], "cost": {}
+				}),
+			),
+		)
+		.await
+		.unwrap();
+	let agent = f
+		.registry
+		.register(
+			&tenant,
+			entry(
+				"agent",
+				"worker",
+				json!({
+					"model": {"id": "model", "version": "1.0.0"},
+					"instructions": "Work", "bindings": [], "remove_default": []
+				}),
+			),
+		)
+		.await
+		.unwrap();
+	crate::tenant_roots::approve_agent(&f, "acme", &agent).await;
+	let authorization = crate::authorization::Authorization {
+		pool: store.pool.clone(),
+	};
+	let current = authorization.snapshot("acme").await.unwrap();
+	let mut bundle = current.bundle;
+	aidash_application::registry::system::install_subjects(
+		&mut bundle,
+		&crate::tenant_roots::default_node(&store, "acme").await,
+	);
+	authorization
+		.replace("acme", current.revision, bundle, "deployment_administrator")
+		.await
+		.unwrap();
+	let token = crate::tenant_roots::subject_credential(&store, "acme", "alice").await;
+	let crate::authorization::identity::Actor::Subject(identity) =
+		authorization.authenticate(&token).await.unwrap()
+	else {
+		panic!("expected subject credential")
+	};
+	let _opened = Box::pin(interaction::conducted(
+		&f,
+		&identity,
+		interaction::ConductedStart {
+			title: "Stale claim fence",
+			request: "Guard live generation B from delayed claim A",
+			node: None,
+			task_model: Some(aidash_domain::TaskModel {
+				model: EntityRef {
+					id: "model".into(),
+					version: "1.0.0".into(),
+				},
+				reasoning_effort: None,
+			}),
+			playbooks: interaction::StartPlaybooks::Design,
+			scratch_space_id: None,
+		},
+	))
+	.await
+	.unwrap();
+
+	// Actor A commits the initial lease (revision = rev_a, token = token_a).
+	let token_a = Uuid::new_v4();
+	let run_a = store.lease_run(token_a, 1).await.unwrap().unwrap();
+	let a_admitted = if delay_after_outer_drain {
+		Some(
+			store
+				.run_drains
+				.try_claim_run(run_a.id, run_a.revision, token_a)
+				.await
+				.expect("actor A wins initial admission before delay"),
+		)
+	} else {
+		None
+	};
+
+	// Lease expires; actor B commits a strictly newer DB claim (revision = rev_b > rev_a).
+	let mut tx = store.pool.begin(&scope).await.unwrap();
+	let (sql, values) = Query::update()
+		.table(Alias::new("task_executions"))
+		.value_expr(
+			Alias::new("lease_until"),
+			Expr::cust("CURRENT_TIMESTAMP - interval '5 seconds'"),
+		)
+		.and_where(Expr::col("id").eq(Expr::value(run_a.id)))
+		.build(PostgresQueryBuilder);
+	tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	let token_b = Uuid::new_v4();
+	let run_b = store.lease_run(token_b, 30).await.unwrap().unwrap();
+	assert_eq!(run_b.id, run_a.id);
+	assert!(run_b.revision > run_a.revision);
+
+	struct ActorStep {
+		run: Run,
+		recovery: crate::apps::execution::repositories::RecoveryRepository,
+		entered: Option<tokio::sync::oneshot::Sender<()>>,
+		release: Option<tokio::sync::oneshot::Receiver<()>>,
+		completions: Arc<AtomicUsize>,
+	}
+
+	#[async_trait]
+	impl WorkerStep for ActorStep {
+		fn metadata(&self) -> RunMetadata {
+			self.run.metadata()
+		}
+		fn recovery_store(&self) -> &dyn ExecutionRecoveryStore {
+			&self.recovery
+		}
+		fn classify_failure(
+			&self,
+			error: aidash_application::Error,
+		) -> aidash_application::recovery::ExecutionFailure {
+			panic!("unexpected failure: {error:?}")
+		}
+		async fn cancel_scoped(&mut self, _: Uuid) -> aidash_application::Result<bool> {
+			Ok(false)
+		}
+		async fn admit(&mut self) -> aidash_application::Result<()> {
+			Ok(())
+		}
+		async fn invoke(&mut self, _: Uuid) -> aidash_application::Result<()> {
+			if let Some(entered) = self.entered.take() {
+				let _ = entered.send(());
+			}
+			if let Some(release) = self.release.take() {
+				release.await.unwrap();
+			}
+			self.completions.fetch_add(1, Ordering::SeqCst);
+			Ok(())
+		}
+		async fn finish_authority(
+			&mut self,
+			result: aidash_application::Result<()>,
+		) -> aidash_application::Result<()> {
+			result
+		}
+		async fn resume_visibility(&mut self) -> aidash_application::Result<()> {
+			Ok(())
+		}
+	}
+
+	let b_admitted = store
+		.run_drains
+		.try_claim_run(run_b.id, run_b.revision, token_b)
+		.await
+		.expect("actor B with newer revision must be admitted");
+	let b_supervisor = b_admitted.supervisor().clone();
+	if let Some(ref a_adm) = a_admitted {
+		assert!(a_adm.supervisor().is_draining());
+		assert!(!b_supervisor.same_instance(a_adm.supervisor()));
+	}
+	let (b_entered_tx, b_entered_rx) = tokio::sync::oneshot::channel();
+	let (b_release_tx, b_release_rx) = tokio::sync::oneshot::channel();
+	let b_completions = Arc::new(AtomicUsize::new(0));
+	let b_step = Box::new(ActorStep {
+		run: run_b.clone(),
+		recovery: crate::bootstrap::recovery_store(&store),
+		entered: Some(b_entered_tx),
+		release: Some(b_release_rx),
+		completions: Arc::clone(&b_completions),
+	});
+	let b_leases = Arc::new(crate::bootstrap::worker_leases(&store));
+	let b_task = tokio::spawn(crate::database::run_owner(crate::database::run_root(
+		async move |outside| {
+			aidash_harness::execution::advance_admitted(
+				outside, b_admitted, b_step, b_leases, token_b, 30,
+			)
+			.await
+		},
+	)));
+
+	timeout(Duration::from_secs(5), b_entered_rx)
+		.await
+		.expect("actor B must start")
+		.unwrap();
+
+	// Now resume delayed actor A (either before advance_leased or right after outer drain).
+	let a_runs = Arc::new(AtomicUsize::new(0));
+	match a_admitted {
+		None => {
+			let vis = VisibilityEpoch::begin_for(&store, "step").await.unwrap();
+			let harness = crate::apps::execution::services::runtime::Harness {
+				federation: f.clone(),
+			};
+			let ran = crate::database::run_owner(crate::database::run_root(async move |outside| {
+				harness.advance_leased(outside, run_a, token_a, vis).await
+			}))
+			.await
+			.unwrap();
+			assert!(!ran, "stale actor A must be rejected by advance_leased");
+		}
+		Some(a_adm) => {
+			let a_step = Box::new(ActorStep {
+				run: run_a.clone(),
+				recovery: crate::bootstrap::recovery_store(&store),
+				entered: None,
+				release: None,
+				completions: Arc::clone(&a_runs),
+			});
+			let a_leases = Arc::new(crate::bootstrap::worker_leases(&store));
+			crate::database::run_owner(crate::database::run_root(async move |outside| {
+				aidash_harness::execution::advance_admitted(
+					outside, a_adm, a_step, a_leases, token_a, 30,
+				)
+				.await
+			}))
+			.await
+			.unwrap();
+		}
+	}
+
+	assert_eq!(a_runs.load(Ordering::SeqCst), 0);
+	assert!(
+		!b_supervisor.is_draining(),
+		"delayed actor A must never seal or abort live actor B"
+	);
+	assert!(
+		!b_task.is_finished(),
+		"actor B must keep running until released"
+	);
+	assert!(
+		store
+			.renew_lease(
+				&crate::apps::execution::repositories::worker::claimed(),
+				run_b.id,
+				token_b,
+				30
+			)
+			.await
+			.unwrap(),
+		"actor B must retain and continue renewing its live DB lease"
+	);
+
+	b_release_tx.send(()).unwrap();
+	timeout(Duration::from_secs(5), b_task)
+		.await
+		.expect("actor B must finish once released")
+		.unwrap()
+		.unwrap();
+	assert_eq!(b_completions.load(Ordering::SeqCst), 1);
+	assert_eq!(a_runs.load(Ordering::SeqCst), 0);
 }

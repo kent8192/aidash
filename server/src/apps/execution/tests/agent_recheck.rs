@@ -14,6 +14,7 @@ use tokio::{sync::Notify, time::timeout};
 #[tokio::test]
 async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFixture) {
 	let database = database.await;
+	let _serial = crate::database::disposal::test_lock().await;
 	let proxy = crate::database::native::tests::DelayProxy::start(&database.url).await;
 	let proxied_connection = crate::database::runtime::connect(&proxy.url, 8)
 		.await

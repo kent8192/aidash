@@ -4428,11 +4428,11 @@
     },
     {
       "path": "server/src/database/disposal.rs",
-      "site": "spawn_watcher_if_needed",
+      "site": "ensure_observer",
       "kind": "raw-spawn",
       "count": 1,
       "stage": "PR 3",
-      "reason": "Spawns a DB-only backend termination watcher (no provider I/O, no transaction) when a DisposalHold entry outlives or skips after_release (ADR 0234)."
+      "reason": "Spawns one bounded per-endpoint DB-only backend termination observer (no provider I/O, no transaction, batched pg_stat_activity query, attested instance identity) when a DisposalHold entry outlives or skips after_release (ADR 0234)."
     },
     {
       "path": "server/src/database/native.rs",

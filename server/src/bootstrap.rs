@@ -624,19 +624,7 @@ impl RuntimeTasks {
 			crate::activation::Settings::from_env()?,
 			worker_count > 0,
 		);
-		tasks.spawn_service(
-			"activation",
-			runtime_task({
-				let activation = activation.clone();
-				let receiver = receiver.clone();
-				async move {
-					crate::database::run_owner(crate::database::run_root(async move |outside| {
-						activation.run(outside, receiver).await
-					}))
-					.await
-				}
-			}),
-		);
+		let activation_drain = spawn_activation_service(&mut tasks, &worker_runtime, &activation);
 		if std::env::var_os("AIDASH_CAPABILITY_PROFILE").is_some() {
 			let operations = federation.for_runtime_workers().await?;
 			// Each loop is its own service, so a panic names the loop that ended (#787).
@@ -994,7 +982,14 @@ impl RuntimeTasks {
 				},
 			)),
 		);
+		let mut drain_slots = vec![activation_drain];
 		if worker_count > 0 {
+			drain_slots.push(
+				worker_runtime
+					.store
+					.run_drains
+					.service_slot("terminal_delivery"),
+			);
 			let harness = Harness {
 				federation: worker_runtime.clone(),
 			};
@@ -1019,26 +1014,17 @@ impl RuntimeTasks {
 				admission.weight(),
 			);
 		}
-		for _ in 0..worker_count {
-			let harness = Harness {
-				federation: worker_runtime.clone(),
-			};
-			let receiver = receiver.clone();
-			let activation = activation.clone();
-			tasks.spawn_worker(
-				"activation worker",
-				runtime_task(async move {
-					crate::database::run_owner(crate::database::run_root(async move |outside| {
-						activation.worker(outside, harness, receiver).await
-					}))
-					.await
-				}),
-			);
-		}
+		drain_slots.extend(spawn_activation_workers(
+			&mut tasks,
+			&worker_runtime,
+			&activation,
+			worker_count,
+		));
 		let sandbox = federation.sandbox.clone();
 		let mut shutdown = coordinator.subscribe();
+		let run_drains = worker_runtime.store.run_drains.clone();
 		let supervisor = tokio::spawn(async move {
-			tasks
+			let outcome = tasks
 				.run_with_shutdown(
 					async move {
 						tokio::select! {
@@ -1055,7 +1041,9 @@ impl RuntimeTasks {
 					},
 				)
 				.await
-				.map_err(|error| Error::Unavailable(error.to_string()))
+				.map_err(|error| Error::Unavailable(error.to_string()));
+			await_runtime_drains(drain_slots, run_drains).await;
+			outcome
 		});
 		Ok(Self {
 			stopping,
@@ -1080,6 +1068,79 @@ impl Drop for RuntimeTasks {
 			task.abort();
 		}
 	}
+}
+
+type DrainSlot = Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>>;
+
+pub(crate) fn spawn_activation_service(
+	tasks: &mut aidash_runtime::Supervisor,
+	worker_runtime: &Federation,
+	activation: &Arc<crate::activation::Runtime>,
+) -> DrainSlot {
+	let receiver = tasks.stop_receiver();
+	let activation = activation.clone();
+	let activation_drain = worker_runtime.store.run_drains.service_slot("activation");
+	let slot = activation_drain.clone();
+	tasks.spawn_service(
+		"activation",
+		runtime_task(async move {
+			crate::database::run_owner(crate::database::run_root(async move |outside| {
+				aidash_application::task_group::run_under_drain_slot(
+					outside,
+					&activation_drain,
+					move |child| Box::pin(activation.run(child, receiver)),
+				)
+				.await
+				.unwrap_or(Ok(()))
+			}))
+			.await
+		}),
+	);
+	slot
+}
+
+pub(crate) fn spawn_activation_workers(
+	tasks: &mut aidash_runtime::Supervisor,
+	worker_runtime: &Federation,
+	activation: &Arc<crate::activation::Runtime>,
+	worker_count: usize,
+) -> Vec<DrainSlot> {
+	let mut slots = Vec::with_capacity(worker_count);
+	for slot_index in 0..worker_count {
+		let harness = Harness {
+			federation: worker_runtime.clone(),
+		};
+		let receiver = tasks.stop_receiver();
+		let activation = activation.clone();
+		let slot_drain = worker_runtime.store.run_drains.worker_slot_for(slot_index);
+		slots.push(slot_drain.clone());
+		tasks.spawn_worker(
+			"activation worker",
+			runtime_task(async move {
+				crate::database::run_owner(crate::database::run_root(async move |outside| {
+					aidash_application::task_group::run_under_drain_slot(
+						outside,
+						&slot_drain,
+						move |child| Box::pin(activation.worker(child, harness, receiver)),
+					)
+					.await
+					.unwrap_or(Ok(()))
+				}))
+				.await
+			}),
+		);
+	}
+	slots
+}
+
+pub(crate) async fn await_runtime_drains(
+	drain_slots: Vec<DrainSlot>,
+	run_drains: Arc<aidash_application::task_group::RunDrains>,
+) {
+	for slot in drain_slots {
+		let _ = aidash_application::task_group::RunDrains::drain_and_advance(&slot).await;
+	}
+	run_drains.drain_all().await;
 }
 
 async fn runtime_task(

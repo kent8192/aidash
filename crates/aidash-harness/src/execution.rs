@@ -10,7 +10,7 @@ use aidash_application::{
 		},
 	},
 	repeats::{Repeats, Report},
-	task_group::{ChildContext, RunDrains},
+	task_group::{AdmittedRun, ChildContext, RunDrains},
 };
 use std::{
 	future::Future,
@@ -59,6 +59,7 @@ async fn renew(leases: &dyn WorkerLeases, run: Uuid, token: Uuid, seconds: i32) 
 /// loser before returning (ADR 0234, #1967).
 async fn keepalive<T>(
 	outside: &mut OutsideTx,
+	admitted: AdmittedRun,
 	task_scope: Box<dyn TaskScope>,
 	work: impl for<'a> FnOnce(
 		&'a mut OutsideTx,
@@ -78,8 +79,7 @@ where
 		Lost,
 		Failed(Error),
 	}
-	let run_drain = leases.run_drain(run);
-	let supervisor = RunDrains::drain_and_advance(&run_drain).await;
+	let supervisor = admitted.supervisor().clone();
 	let mut group = TaskGroup::new();
 	if group
 		.try_spawn_root_with_context(
@@ -112,7 +112,7 @@ where
 	if group
 		.try_spawn_with_context(
 			outside,
-			ChildContext::new().abort_under(supervisor.clone()),
+			ChildContext::new().abort_under(supervisor),
 			async move {
 				let mut heartbeat =
 					tokio::time::interval(Duration::from_secs((seconds / 3).max(1) as u64));
@@ -130,14 +130,14 @@ where
 		.is_err()
 	{
 		group.abort_and_join().await;
-		RunDrains::drain_if_current(&run_drain, &supervisor).await;
+		admitted.drain_if_current().await;
 		return Ok(Completion::Lost);
 	}
 	let Some(winner) = group.join_first_unless_draining().await else {
-		RunDrains::drain_if_current(&run_drain, &supervisor).await;
+		admitted.drain_if_current().await;
 		return Ok(Completion::Lost);
 	};
-	RunDrains::drain_if_current(&run_drain, &supervisor).await;
+	admitted.drain_if_current().await;
 	winner.apply_refusal_note();
 	match winner.value {
 		Race::Completed(result, snapshot) => {
@@ -156,6 +156,27 @@ static STEP_FAILURES: std::sync::LazyLock<std::sync::Mutex<Repeats>> =
 
 pub async fn advance(
 	outside: &mut OutsideTx,
+	scope: Box<dyn WorkerStep>,
+	leases: Arc<dyn WorkerLeases>,
+	token: Uuid,
+	seconds: i32,
+) -> Result<()> {
+	let metadata = scope.metadata();
+	let Some(admitted) = leases
+		.try_claim_run(metadata.id, metadata.revision, token)
+		.await
+	else {
+		return Ok(());
+	};
+	advance_admitted(outside, admitted, scope, leases, token, seconds).await
+}
+
+/// Advance a Run whose committed claim revision already won monotonic
+/// admission on `RunDrains`, passing the single [`AdmittedRun`] handle straight
+/// into `keepalive` without re-acquiring or draining a successor generation.
+pub async fn advance_admitted(
+	outside: &mut OutsideTx,
+	admitted: AdmittedRun,
 	mut scope: Box<dyn WorkerStep>,
 	leases: Arc<dyn WorkerLeases>,
 	token: Uuid,
@@ -180,7 +201,7 @@ pub async fn advance(
 		timings::record(
 			phase,
 			step,
-			advance_step(outside, &STEP_GATE, scope, leases, token, seconds),
+			advance_step(outside, admitted, &STEP_GATE, scope, leases, token, seconds),
 		)
 		.instrument(span),
 	)
@@ -189,6 +210,7 @@ pub async fn advance(
 
 async fn advance_step(
 	outside: &mut OutsideTx,
+	admitted: AdmittedRun,
 	gate: &'static RwLock<()>,
 	mut scope: Box<dyn WorkerStep>,
 	leases: Arc<dyn WorkerLeases>,
@@ -203,6 +225,7 @@ async fn advance_step(
 	let task_scope = scope.capture_task_scope();
 	let Completion::Completed(outcome) = keepalive(
 		outside,
+		admitted,
 		task_scope,
 		move |child| {
 			Box::pin(async move {
@@ -307,11 +330,16 @@ pub async fn failure_once(
 	if terminal::finish_cancelled(scope.as_mut()).await? {
 		return Ok(true);
 	}
-	let run = scope.metadata().id;
+	let metadata = scope.metadata();
+	let run = metadata.id;
+	let Some(admitted) = leases.try_claim_run(run, metadata.revision, token).await else {
+		return Ok(true);
+	};
 	let task_scope = scope.capture_task_scope();
 	refusal_note::within(async {
 		if let Completion::Completed(outcome) = keepalive(
 			outside,
+			admitted,
 			task_scope,
 			move |_child| {
 				Box::pin(async move {
@@ -391,7 +419,8 @@ pub async fn wait_for_cancellation(leases: &dyn WorkerLeases, run: Uuid) -> Resu
 	}
 }
 
-/// Own all background tasks while the current committed step drains on shutdown.
+/// Own all background tasks and the worker slot under distinct surviving
+/// `DrainSupervisor` slots while physical database cleanup drains on shutdown.
 pub async fn run_worker(
 	outside: &mut OutsideTx,
 	activation: Arc<crate::activation::Runtime>,
@@ -401,22 +430,27 @@ pub async fn run_worker(
 	seconds: i32,
 	stopping: watch::Receiver<bool>,
 ) -> Result<()> {
-	let worker_drain = leases.worker_drain();
-	let supervisor = RunDrains::drain_and_advance(&worker_drain).await;
+	let activation_drain = leases.service_drain("activation");
+	let terminal_drain = leases.service_drain("terminal_delivery");
+	let slot_drain = leases.worker_slot_drain(0);
+	let activation_sup = RunDrains::drain_and_advance(&activation_drain).await;
+	let terminal_sup = RunDrains::drain_and_advance(&terminal_drain).await;
 	let mut background = TaskGroup::new();
 	let run_activation = activation.clone();
 	let run_stopping = stopping.clone();
 	if let Err(error) = background.try_spawn_root_with_context(
 		outside,
-		ChildContext::new().abort_under(supervisor.clone()),
+		ChildContext::new().abort_under(activation_sup.clone()),
 		move |child| Box::pin(run_activation.run(child, run_stopping)),
 	) {
+		RunDrains::drain_if_current(&activation_drain, &activation_sup).await;
+		RunDrains::drain_if_current(&terminal_drain, &terminal_sup).await;
 		return Err(Error::Conflict(error.to_string()));
 	}
 	let term_stopping = stopping.clone();
 	if let Err(error) = background.try_spawn_root_with_context(
 		outside,
-		ChildContext::new().abort_under(supervisor.clone()),
+		ChildContext::new().abort_under(terminal_sup.clone()),
 		move |child| {
 			Box::pin(deliver_terminal_until(
 				child,
@@ -428,12 +462,19 @@ pub async fn run_worker(
 		},
 	) {
 		background.abort_and_join().await;
-		RunDrains::drain_if_current(&worker_drain, &supervisor).await;
+		RunDrains::drain_if_current(&activation_drain, &activation_sup).await;
+		RunDrains::drain_if_current(&terminal_drain, &terminal_sup).await;
 		return Err(Error::Conflict(error.to_string()));
 	}
-	let result = activation.worker(outside, repository, stopping).await;
+	let result =
+		aidash_application::task_group::run_under_drain_slot(outside, &slot_drain, move |child| {
+			Box::pin(activation.worker(child, repository, stopping))
+		})
+		.await
+		.unwrap_or(Ok(()));
 	background.abort_and_join().await;
-	RunDrains::drain_if_current(&worker_drain, &supervisor).await;
+	RunDrains::drain_if_current(&activation_drain, &activation_sup).await;
+	RunDrains::drain_if_current(&terminal_drain, &terminal_sup).await;
 	result
 }
 
