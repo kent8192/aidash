@@ -216,6 +216,10 @@ execution:
     enabled: false
     # Digest-pinned image built with --target pod-base.
     helperImage: ""
+    # Set to "rust" alongside a Rust pod-base digest. Leaving this empty preserves
+    # unchanged A1 Python image pins on upgrade until an atomic image+ABI cutover.
+    helperBaseAbi: ""
+    helperManifest: {}
     baseApplyImmediately: false
     storageProfile: auto
     imageSource: auto
@@ -241,8 +245,8 @@ execution:
       namespace: ""
       podSelector: {}
   gvisor:
+    # The installer selects the bundled SHA-256 by node architecture (runner/gvisor.json).
     version: "20260921.0"
-    sha256: "3dd478770dd751d09c257ba14d739b179348a36c5f2d9e954b773f5f90bff646"
     # Admission: set to the verified version; the RuntimeClass requires it, and the
     # installer withdraws it while replacing a runtime so no new sandbox starts.
     label: aidash.run/gvisor

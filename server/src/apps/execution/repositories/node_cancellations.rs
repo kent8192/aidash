@@ -664,7 +664,7 @@ async fn stop_task(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
 		return Ok(false);
 	}
 	let task = super::store::finalization::task(&mut tx, job.work_id).await?;
-	super::store::finalization::runs(&mut tx, task.id).await?;
+	super::store::finalization::run_inboxes(&mut tx, task.id).await?;
 	// A local saved finalization/failure still owns this exact Home Task. Its
 	// Run job may be retrying transport, so this tick must leave the Task intact.
 	let thread: aidash_domain::Thread = crate::database::query_as(

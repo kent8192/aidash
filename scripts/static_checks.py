@@ -229,7 +229,7 @@ FORBIDDEN = {
 }
 
 
-def dependencies_of(manifest):
+def dependencies_of(manifest, workspace):
     """Every package a manifest names, across normal, dev, build and target tables."""
     data = tomllib.loads(manifest.read_text())
     tables = [data.get(kind, {}) for kind in ("dependencies", "dev-dependencies", "build-dependencies")]
@@ -238,31 +238,58 @@ def dependencies_of(manifest):
     names = set()
     for table in tables:
         for key, spec in table.items():
+            if isinstance(spec, dict) and spec.get("workspace"):
+                spec = workspace.get(key, spec)
             names.add(spec.get("package", key) if isinstance(spec, dict) else key)
     return data.get("package", {}).get("name"), names
 
 
-def forbidden(package, banned):
+def forbidden(package, banned, frameworks):
     return package in banned or any(
-        package == framework or package.startswith(framework + "-") for framework in FRAMEWORKS
+        package == framework or package.startswith(framework + "-") for framework in frameworks
     )
 
 
 def check_boundaries(root):
+    root_manifest = root / "Cargo.toml"
+    root_data = tomllib.loads(root_manifest.read_text()) if root_manifest.exists() else {}
+    workspace = root_data.get("workspace", {}).get("dependencies", {})
     graph = {}
     for manifest in [*sorted((root / "crates").glob("*/Cargo.toml")), root / "server" / "Cargo.toml"]:
         if manifest.exists():
-            name, names = dependencies_of(manifest)
+            name, names = dependencies_of(manifest, workspace)
             graph[name] = names
     errors = []
-    for crate, banned in FORBIDDEN.items():
+    allowed = {"serde", "serde_json", "uuid", "thiserror"}
+    for dependency in sorted(graph.get("aidash-runner-protocol", set()) - allowed):
+        errors.append(f"aidash-runner-protocol must not depend on {dependency} (ADR 0236)")
+    rules = {name: (banned, FRAMEWORKS) for name, banned in FORBIDDEN.items()}
+    runner = root / "runner"
+    manifest = runner / "Cargo.toml"
+    data = tomllib.loads(manifest.read_text()) if manifest.exists() else {}
+    shared = data.get("workspace", {}).get("dependencies", {})
+    restricted = {
+        "aidash-pod-helper": ("kube", "k8s-openapi", "axum", "hyper", "reqwest"),
+        "aidash-node-guard": ("axum", "kube"),
+    }
+    for manifest in sorted((runner / "crates").glob("*/Cargo.toml")):
+        name, names = dependencies_of(manifest, shared)
+        if name in graph:
+            errors.append(f"{manifest}: duplicate workspace package {name}")
+            continue
+        graph[name] = names
+        rules[name] = (
+            OUTER + ("aidash-domain", "aidash-application", "aidash-harness"),
+            ("reinhardt", "sqlx", "sea-orm", "sea_orm") + restricted.get(name, ()),
+        )
+    for crate, (banned, frameworks) in rules.items():
         # Walk the workspace crates this one reaches, so a path through
         # another workspace crate counts too.
         stack, seen = [(crate, [crate])], {crate}
         while stack:
             current, path = stack.pop()
             for dependency in sorted(graph.get(current, ())):
-                if forbidden(dependency, banned):
+                if forbidden(dependency, banned, frameworks):
                     errors.append(
                         f"{crate} must not depend on {dependency} (AGENTS.md crate boundaries): "
                         + " -> ".join([*path, dependency])
@@ -389,18 +416,22 @@ def check_markers(root):
 
 
 def check_runner_codes(root):
-    """Every literal Runner refusal must hit an exhaustively classified Rust variant."""
-    contract = root / "crates/aidash-application/src/ports/capabilities/execution_pod.rs"
-    known = set(re.findall(r'"([a-z_0-9]+)"\s*=> Self::', contract.read_text()))
+    """Every Runner refusal must have a typed wire mapping (ADR 0236)."""
+    contract = root / "crates/aidash-runner-protocol/src/error.rs"
+    mapping = dict(re.findall(r'"([a-z_0-9]+)"\s*=> Self::(\w+)', contract.read_text()))
     errors = []
-    for path in sorted((root / "runner").glob("*.py")):
-        if path.name.startswith("test"):
-            continue
-        for node in ast.walk(ast.parse(path.read_text())):
-            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                    and node.func.id in {"ExecutionPodError", "PodStartupWait"} and node.args
-                    and isinstance(node.args[0], ast.Constant) and node.args[0].value not in known):
-                errors.append(f"{path.relative_to(root)}:{node.lineno}: classify the Runner code {node.args[0].value!r}")
+    source = root / "runner/crates/aidash-runner/src"
+    for path in sorted(source.rglob("*.rs")):
+        text = path.read_text()
+        for match in re.finditer(r'\bfail\(\s*"([^"]+)"', text):
+            if match[1] not in mapping:
+                line = text.count("\n", 0, match.start()) + 1
+                errors.append(f"{path.relative_to(root)}:{line}: classify the Runner code {match[1]}")
+        for match in re.finditer(r'\b(?:Code|ExecutionPodErrorCode)::(\w+)', text):
+            variant = match[1]
+            if variant not in mapping.values():
+                line = text.count("\n", 0, match.start()) + 1
+                errors.append(f"{path.relative_to(root)}:{line}: classify the Runner code {variant}")
     return errors
 
 
@@ -521,32 +552,26 @@ def check_lifecycle_seam(root):
 
 
 def check_runner_identity(root):
-    """A Runner request digest must leave out the Run Credential (#1822).
-
-    The server issues a new Run Credential for each send, so a resend after a
-    lost reply differs only there. Hashing the whole request turned such a
-    resend into `command_conflict` and a failed command. A function that
-    reads `proxy_credential` from its request is checked; requests without
-    one may still bind every field.
-    """
+    """Rotated proxy credentials must not cause command conflicts on resend (#1822)."""
+    contract = root / "crates/aidash-runner-protocol/src/canonical.rs"
+    canonical = contract.read_text()
+    runner_canonical = root / "runner/crates/aidash-runner/src/canonical.rs"
+    runner_canonical_text = runner_canonical.read_text()
     errors = []
-    for path in sorted((root / "runner").glob("*.py")):
-        if path.name.startswith("test"):
-            continue
-        for function in ast.walk(ast.parse(path.read_text())):
-            if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)) or not any(
-                    isinstance(node, ast.Constant) and node.value == "proxy_credential" for node in ast.walk(function)):
-                continue
-            for digest in ast.walk(function):
-                if not (isinstance(digest, ast.Call) and isinstance(digest.func, ast.Attribute)
-                        and digest.func.attr.startswith("sha")):
-                    continue
-                for node in ast.walk(digest):
-                    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                            and node.func.attr == "dumps" and node.args
-                            and isinstance(node.args[0], ast.Name) and node.args[0].id == "request"):
-                        errors.append(f"{path.relative_to(root)}:{node.lineno}: digest a command with "
-                                      "request_identity(request); the Run Credential changes on every resend (#1822)")
+    for path, text, function, expression in (
+        (contract, canonical, "request_wire", r'excluding\(\s*\w+,\s*"proxy_credential",\s*true\s*\)'),
+        (runner_canonical, runner_canonical_text, "request_identity", r'Sha256::digest\(\s*request_wire\('),
+    ):
+        body = re.search(rf"fn {function}\b[^{{]*{{([^}}]*)}}", text)
+        if not body or not re.search(expression, body[1]):
+            errors.append(f"{path.relative_to(root)}: exclude proxy_credential from {function} (#1822)")
+    source = root / "runner/crates/aidash-runner/src"
+    for name, function in (("execution_pod.rs", "submit_internal"), ("guest.rs", "python")):
+        path = source / name
+        text = path.read_text()
+        body = re.search(rf"(?ms)^([ \t]*)[^\n]*?\bfn {function}\(.*?^\1}}", text)
+        if not body or not re.search(r'let\s+\w+\s*=\s*request_identity\(', body[0]):
+            errors.append(f"{path.relative_to(root)}: digest a command with request_identity (#1822)")
     return errors
 
 
@@ -1096,6 +1121,27 @@ RUNNER_CALL_TOKENS = re.compile(
     r"|\bquiesce_layer\b|\.\s*request\s*\(|\bRunnerTransport\s*::\s*request\b"
 )
 RUNNER_FORBIDDEN_PORT_METHOD = re.compile(r"\bfn\s+(request|health)\b")
+# ADR 0224 (#1823): no model or embedding provider call while a transaction is
+# open. A function that takes a transaction, a lease or a memory scope, or
+# takes a lock, may call a provider only between leaving the database and
+# coming back.
+PROVIDER_CALL_TOKENS = re.compile(
+    r"\bmodels\s*\.\s*(?:extract|consolidate|derive|rerank|reflect|closing)\s*\("
+    r"|\.\s*(?:embed|embed_thread_index)\s*\("
+    r"|\bobservation\s*\.\s*infer\s*\("
+)
+PROVIDER_LOCK_PARAM_TYPES = re.compile(
+    r"\b(?:Access|AccessTransaction|Locked|Transaction|TransactionExecutor|Lease|MemoryScope"
+    r"|SemanticRetrievalSession|SemanticIndexingSession)\b"
+)
+PROVIDER_HELD_TOKENS = re.compile(r"\bself\s*\.\s*lease\b|\blease\s*\.\s*tx\s*\(")
+PROVIDER_LEAVE = re.compile(r"\.\s*(?:leave|go_away)\s*\(")
+PROVIDER_REENTER = re.compile(r"\.\s*(?:reenter|come_back)\s*\(")
+# Paths allowed to call a provider inside their transaction. #1823's second
+# PR moved every listed path out, so it is empty; a new entry needs an ADR
+# 0224 known exception and the runtime marker in
+# server/src/database/provider_io.rs.
+PROVIDER_IO_KNOWN_EXCEPTIONS: frozenset[tuple[str, str]] = frozenset()
 RUST_FN_HEADER = re.compile(
     r"(?m)^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+|unsafe\s+|const\s+)*fn\s+([a-zA-Z_]\w*)"
 )
@@ -1313,7 +1359,11 @@ def _iter_rust_functions(with_strings, without_strings):
         )
 
 
-def check_runner_outside_locks(root, known_exceptions=RUNNER_OUTSIDE_LOCKS_KNOWN_EXCEPTIONS):
+def check_runner_outside_locks(
+    root,
+    known_exceptions=RUNNER_OUTSIDE_LOCKS_KNOWN_EXCEPTIONS,
+    provider_exceptions=None,
+):
     errors = []
     for scan_rel in RUNNER_OUTSIDE_LOCKS_SCAN_ROOTS:
         scan_dir = root / scan_rel
@@ -1385,6 +1435,78 @@ def check_runner_outside_locks(root, known_exceptions=RUNNER_OUTSIDE_LOCKS_KNOWN
             errors.append(
                 f"{rel_port}: {trait_name} must not declare `{bad.group(1)}` on lock/reconciliation port"
             )
+    errors.extend(
+        check_provider_io_outside_transactions(
+            root,
+            PROVIDER_IO_KNOWN_EXCEPTIONS if provider_exceptions is None else provider_exceptions,
+        )
+    )
+    return errors
+
+
+def _away_at(body, position):
+    """Whether `position` lies after a leave with no return to the database since."""
+    left = max((m.start() for m in PROVIDER_LEAVE.finditer(body, 0, position)), default=-1)
+    back = max((m.start() for m in PROVIDER_REENTER.finditer(body, 0, position)), default=-1)
+    return left > back
+
+
+def check_provider_io_outside_transactions(root, known_exceptions=PROVIDER_IO_KNOWN_EXCEPTIONS):
+    """ADR 0224: a function holding a transaction calls no provider.
+
+    A call counts when the function takes a transaction, lease or memory scope,
+    takes a lock, or uses its scope's lease, unless the function left the
+    database (`leave`) before the call and has not come back since. Calling a
+    local helper that makes such a call unbracketed counts as a call.
+    """
+    errors = []
+    for scan_rel in RUNNER_OUTSIDE_LOCKS_SCAN_ROOTS:
+        scan_dir = root / scan_rel
+        if not scan_dir.exists():
+            continue
+        for path in sorted(scan_dir.rglob("*.rs")):
+            rel_path = path.relative_to(root)
+            if "tests" in rel_path.parts[:-1] or rel_path.name == "tests.rs" or rel_path.name.endswith("_tests.rs"):
+                continue
+            raw = path.read_text()
+            if not PROVIDER_CALL_TOKENS.search(raw):
+                continue
+            rel = rel_path.as_posix()
+            with_strings, without_strings = _strip_test_items(*_scan_rust_lex(raw))
+            functions = list(_iter_rust_functions(with_strings, without_strings))
+            helpers = {
+                name
+                for name, _, _, _, body in functions
+                if any(not _away_at(body, m.start()) for m in PROVIDER_CALL_TOKENS.finditer(body))
+            }
+            helper_call = (
+                re.compile(r"(?<![\w:])(?:self\s*\.\s*)?(?:" + "|".join(sorted(helpers)) + r")\s*\(")
+                if helpers else None
+            )
+            for fn_name, start_line, sig, body_ws, body_wo in functions:
+                if (rel, fn_name) in known_exceptions:
+                    continue
+                holds = (
+                    PROVIDER_LOCK_PARAM_TYPES.search(sig.partition("->")[0])
+                    or LOCK_TAKE_CALLS.search(body_ws)
+                    or PROVIDER_HELD_TOKENS.search(body_wo)
+                )
+                if not holds:
+                    continue
+                calls = list(PROVIDER_CALL_TOKENS.finditer(body_wo))
+                if helper_call:
+                    calls += [
+                        m for m in helper_call.finditer(body_wo)
+                        if not re.match(r"\s*fn\b", body_wo[max(0, m.start() - 4):m.start()])
+                    ]
+                for call in sorted(calls, key=lambda m: m.start()):
+                    if _away_at(body_wo, call.start()):
+                        continue
+                    token = re.sub(r"\s+", "", call.group(0))
+                    errors.append(
+                        f"{rel}:{start_line}: {fn_name} must not call a provider ({token}) while holding a transaction; leave the database first (ADR 0224)"
+                    )
+                    break
     return errors
 
 
@@ -1767,10 +1889,184 @@ def check_journal_replay(root):
     return errors
 
 
+# Callers that classify a temporary database failure (skip to the next pass,
+# keep the error typed) instead of waiting in place. Counts are per file. A new
+# in-place wait uses crate::database::retry, which backs off with jitter and
+# reports a long wait (#1847). Raise a count only for another classification.
+TRANSIENT_CALLERS = {
+    "server/src/apps/execution/models/subnode_journal/batch.rs": 1,
+    "server/src/apps/execution/repositories/live_previews.rs": 1,
+    # A browser credential read that the database refused only for now is
+    # propagated so the step waits, instead of starting the Pod without it.
+    "server/src/apps/execution/repositories/operations/pods.rs": 1,
+    # The Card Writer classifies a failed try: a temporary one backs off,
+    # any other counts toward giving up (ADR 0222).
+    "server/src/apps/execution/repositories/settle.rs": 1,
+    "server/src/apps/execution/repositories/worker.rs": 1,
+    "server/src/apps/identity/repositories/secret_store.rs": 1,
+    "server/src/apps/identity/services/execution/conductor.rs": 1,
+    "server/src/apps/identity/services/execution/conductor/settlement.rs": 1,
+    "server/src/apps/identity/services/execution/conductor/work_queues.rs": 1,
+    "server/src/apps/identity/services/execution/conductor/work_queues/judge.rs": 2,
+    "server/src/apps/identity/services/execution/conductor/work_queues/outbox.rs": 3,
+    "server/src/apps/identity/services/execution/conductor/work_queues/receiver_contention.rs": 2,
+    "server/src/apps/knowledge/repositories/engine_jobs.rs": 1,
+    "server/src/apps/knowledge/repositories/engine_jobs/managed.rs": 2,
+    "server/src/apps/knowledge/repositories/memory_reads.rs": 1,
+    "server/src/apps/knowledge/repositories/purge.rs": 1,
+    "server/src/apps/workspaces/services/duty_scripts.rs": 2,
+    "server/src/bootstrap/migrations.rs": 1,
+    "server/src/database/retry.rs": 1,
+    "server/src/database/visibility.rs": 1,
+    "server/src/error.rs": 3,
+}
+
+
+def check_transient_retries(root):
+    """Waiting out a temporary database failure goes through one helper (#1847)."""
+    errors = []
+    for name in tracked(root, "server/src/*.rs"):
+        if "/tests/" in name or name.endswith(("tests.rs", "_tests.rs")):
+            continue
+        count = (root / name).read_text().count("is_transient_database")
+        allowed = TRANSIENT_CALLERS.get(name, 0)
+        if count > allowed:
+            errors.append(
+                f"{name}: {count} is_transient_database call(s), {allowed} reviewed; wait with "
+                "crate::database::retry, or record a classifying caller in TRANSIENT_CALLERS (#1847)"
+            )
+    return errors
+
+
+def check_interventions(root):
+    """ADR 0227. The Run writes facts and appends requests. Only Card Writer receipts mutate."""
+    base = "server/src/apps/execution/repositories/"
+    owner = base + "interventions.rs"
+    writer = base + "settle/interventions.rs"
+    if not (root / owner).exists():
+        return ["missing Intervention persistence boundary"]
+    errors = []
+    for name in tracked(root, "server/src/*.rs"):
+        if _is_test_path(name):
+            continue
+        source = (root / name).read_text()
+        projection = name.endswith(("/kanban.rs", "/conductor/plan.rs", "/conductor/work_queues.rs"))
+        if name not in (writer, owner) and not projection and not re.search(r"intervention|Intervention", source):
+            continue
+        source = _strip_comments(_without_test_module(source))
+        for statement in source.split(";"):
+            for table, model in (("run_interventions", "RunIntervention"),
+                                 ("card_intervention_requests", "CardInterventionRequest")):
+                handoff = table.startswith("card_")
+                if table not in statement and model not in statement and not (
+                    handoff and name == writer and "REQUESTS" in statement
+                ):
+                    continue
+                insert = re.search(r"\.into_table\s*\(|\binsert\s+into\b|\.create\w*\(", statement, re.I)
+                change = re.search(r"Query::(?:update|delete)\(|\.table\(|\b(?:update|delete\s+from)\s+(?:public\.)?" + table +
+                                   r"|\.(?:update|delete|save|on_conflict)\w*\(|\bon\s+conflict\b", statement, re.I)
+                if (insert and name != owner) or (change and name != (writer if handoff else owner)):
+                    errors.append(f"{name}: unauthorized write to {table} (ADR 0227)")
+                if handoff and re.search(r"on[_ ]conflict|upsert", statement, re.I):
+                    errors.append(f"{name}: Intervention handoff must never upsert")
+                if not handoff and re.search(r"\.lock\(|select_for_update|\bfor\s+(?:no key )?(?:update|share)\b", statement, re.I):
+                    errors.append(f"{name}: Intervention projections must use MVCC")
+        if projection:
+            for item in re.split(r"(?m)^(?=(?:pub(?:\([^)]*\))? )?(?:async )?fn )", source):
+                if re.match(r".*fn (?:progress|member_details|plan_participants|batch_member_runs|has_intervention)\(", item):
+                    if re.search(r"\.lock\(LockType|\.lock\(reinhardt|select_for_update|FOR (?:NO KEY )?(?:UPDATE|SHARE)|locked_run", item):
+                        errors.append(f"{name}: Task Plan and Kanban progress must use MVCC")
+        if name == writer:
+            if re.search(r"control_in|interventions::transition|locked_run|task_protected", source):
+                errors.append(f"{name}: Card delivery cannot control or lock the source Run")
+            for statement in source.split(";"):
+                if "task_executions" in statement and re.search(
+                    r"\.lock\(|select_for_update|Query::(?:update|delete)|(?:update|delete from)\s+(?:public\.)?task_executions|\bfor\s+(?:no key )?(?:update|share)", statement, re.I
+                ):
+                    errors.append(f"{name}: use MVCC to read source Runs")
+        if name == owner:
+            projection = source.split("pub(crate) async fn protected(")[0]
+            if re.search(r"\.lock\(|select_for_update|card_heads|run_inbox_heads|control_revision|current_timestamp", projection, re.I):
+                errors.append(f"{name}: Run handoff and projections must be lock-free and generation-based")
+    sql = (root / "server/migrations/execution/sql/forward/0317_run_interventions.sql").read_text()
+    sql = " ".join(sql.lower().split())
+    classification = (root / "server/src/database/classification.rs").read_text()
+    node = (root / "server/src/database/classification/node.rs").read_text()
+    for table in ("run_interventions", "card_intervention_requests"):
+        if f'table("execution", "{table}", TenantOwned)' not in classification or not re.search(
+            rf'"{table}"[^=]*=> Link\("run_id", Run\)', node
+        ):
+            errors.append(f"{table}: register TenantOwned and Run-based Node scope")
+        for required in (f"alter table public.{table} enable row level security",
+                         f"alter table public.{table} force row level security",
+                         f"create policy tenant_isolation on public.{table}",
+                         f"alter table public.{table} add constraint {table}_run_fkey foreign key (tenant, run_id) "
+                         "references public.task_executions (tenant, id) on delete cascade on update restrict",
+                         f"alter table public.{table} add constraint {table}_tenant_fkey foreign key (tenant) references public.tenants(name)"):
+            if required not in sql:
+                errors.append(f"{table}: missing {required}")
+    if any(field in (root / "server/src/apps/execution/models/run_interventions.rs").read_text()
+           for field in ("delivered_at", "delivered_to", "notified_conductor", "hold_applied")):
+        errors.append("Run history must not own Card receipts")
+    if sql.count("references ") != 4 or sql.count("tenant = (select public.aidash_scope_tenant())") != 4:
+        errors.append("Intervention tables must reference only Tenant and Run and isolate reads and writes")
+    if ("unique (tenant, run_id, generation)" not in sql or
+            "unique (tenant, intervention_id, generation, change_kind)" not in sql or
+            "unique index run_interventions_open_idx on public.run_interventions (tenant, run_id) where state = 'open'" not in sql or
+            re.search(r"unique[^;]*\([^)]*card_id", sql)):
+        errors.append("expected one open Intervention per Run and per-change handoff uniqueness")
+    return errors
+
+
+def check_wait_resolvers(root):
+    """ADR 0231. Forbid diagnostic current_wait.detail gates and unauthorized direct PAUSED writes."""
+    allowed_paused_writers = {
+        "server/src/apps/execution/repositories/store.rs",
+        "server/src/apps/identity/repositories/tenant_deletions.rs",
+        "server/src/apps/identity/models/dashboard_execution_origins.rs",
+    }
+    errors = []
+    for name in tracked(root, "server/src/*.rs"):
+        if _is_test_path(name):
+            continue
+        source = _strip_comments(_without_test_module((root / name).read_text()))
+        if re.search(r"causes\s*->\s*'current_wait'\s*->>\s*'detail'", source):
+            errors.append(
+                f"{name}: do not gate execution on diagnostic causes.current_wait.detail (ADR 0231)"
+            )
+        for statement in source.split(";"):
+            if "task_executions" not in statement or not re.search(
+                r"Query::update\s*\(|\bupdate\s+(?:public\.)?task_executions\b", statement, re.I
+            ):
+                continue
+            assignment = re.search(
+                r'\.(?:value|value_expr)\s*\(\s*(?:(?:reinhardt::query::)?Alias::new\s*\(\s*)?"control"\s*\)?\s*,(.*?)(?=\.(?:value|and_where|returning|build|to_string)|$)'
+                r"|\bset\b[^;]*?\bcontrol\s*=\s*([^,]*)",
+                statement, re.I | re.S,
+            )
+            if not assignment or not re.search(r"""["']PAUSED["']""", assignment.group(), re.I):
+                continue
+            if name not in allowed_paused_writers:
+                errors.append(
+                    f"{name}: unauthorized direct PAUSED write to task_executions; route through authorized transition boundary (ADR 0231)"
+                )
+            # Tenant Deletion owns a bulk pause fenced by pending.tenant_deletion.
+            elif name != "server/src/apps/identity/repositories/tenant_deletions.rs" and not re.search(
+                r'(?:\.value(?:_expr)?\s*\([^,]*"control_revision"[^,]*,|\bcontrol_revision\s*=)'
+                r'[^;]*?(?:\bcontrol_revision\s*\+\s*1\b|Expr::col\("control_revision"\)\s*\.add\(Expr::value\(1(?:_i64)?\)\))',
+                statement, re.I,
+            ):
+                errors.append(f"{name}: direct PAUSED write must increment control_revision (ADR 0231)")
+    return errors
+
+
 CHECKS = {
+    "interventions": check_interventions,
+    "wait-resolvers": check_wait_resolvers,
     "auxiliary-audit": check_auxiliary_audit,
     "event-writers": check_event_writers,
     "lock-waits": check_lock_waits,
+    "transient-retries": check_transient_retries,
     "transaction-ownership": check_transaction_ownership,
     "conductor-queue-writes": check_conductor_queue_writes,
     "conductor-task-sql": check_conductor_task_sql,

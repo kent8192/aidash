@@ -310,3 +310,14 @@ cannot show that the right evidence reached the judge.
 | Two Participants each miss a required check on the third round.                       | Record one host verdict and fail the item without spending a judge call.                                                |
 | The Reader replaces the file while the judge is considering version 1.                | Discard the verdict, account for the call and check version 2 without consuming a correction round.                     |
 | An upgrade finds a required claim with no verifiable source record.                   | Hold the unfinished item under its original conditions. Leave completed outcomes intact.                                |
+
+## Amendment: Unified judgment state machine and Evidence Wait (#2074, 2026-12-20)
+
+[ADR 0238](0238-unified-goal-judgment-state-machine-and-evidence-gated-budgets.md)
+composes Work Queue judgment from `GoalJudgmentMachine` and ADR 0233 settlement
+(`SubnodeOperationReceipt` and `card_judge_requests`) with no competing
+`JudgeVerdictRecorded` Journal event. It adds `GoalScope::WorkQueueItem` for
+typed single-item criteria scoping, Evidence Wait and post-verdict wait while
+upstream checkpoints, teardowns, or publications settle, and aggregate-matched
+recovery ownership through `JudgmentHold(HoldCause)` or a concrete
+`HumanRequestId`.

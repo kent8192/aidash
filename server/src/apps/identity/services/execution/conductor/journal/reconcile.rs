@@ -198,10 +198,41 @@ pub(crate) async fn reconcile_subnode(
 			crate::authorization::Authorization::load_with_mode(&mut *tx, &tenant, exclusive)
 				.await?;
 			crate::transactions::gate::read_in(&mut *tx).await?;
+			crate::apps::execution::models::CardHead::lock(&mut **tx, subnode).await?;
 			let Some(mut saved) = read(&mut **tx, subnode).await? else {
 				return Ok((true, 0_i64, Vec::new()));
 			};
 
+			if !saved.state.deferred_stops.is_empty() {
+				use aidash_domain::topology::journal::Stop;
+				let scope = if saved.state.parent_cancelled {
+					Stop::Parent
+				} else {
+					saved
+						.state
+						.orphaned_by
+						.map_or(Stop::Subnode, Stop::Orphaned)
+				};
+				let deferred = super::effects::deferred(&mut **tx, &saved.state, &scope).await?;
+				if deferred != saved.state.deferred_stops {
+					let reason = saved.state.stopped.clone().unwrap_or_default();
+					let key = format!("recheck-stop:{}", saved.state.sequence);
+					saved
+						.change_in(
+							&f.store,
+							&mut **tx,
+							Change::GuardedStop {
+								scope,
+								reason: reason.clone(),
+								deferred,
+							},
+							key,
+						)
+						.await?;
+					super::super::work_queues::sync_all_after_stop(&mut saved, &reason);
+					saved.persist_in(&mut **tx, subnode).await?;
+				}
+			}
 			// 1. Backfill missing RunEnded events for live Journal runs and unconfirmed
 			// Run stops, and re-request Run cancellations that are still running.
 			let mut tracked_runs: BTreeMap<Uuid, Uuid> = BTreeMap::new();
@@ -251,6 +282,12 @@ pub(crate) async fn reconcile_subnode(
 						let current = RunInput::queue_receiver(&mut **tx, run).await?;
 						if current.phase().is_terminal()
 							|| current.control == aidash_domain::RunControl::Cancelled
+							|| crate::apps::execution::repositories::interventions::protected(
+								&mut **tx,
+								&current,
+								saved.state.parent_cancelled,
+							)
+							.await?
 						{
 							continue;
 						}
@@ -368,7 +405,9 @@ pub(crate) async fn reconcile_subnode(
 			}
 
 			let post_seq = i64::try_from(saved.state.sequence).unwrap_or(0);
-			let settled = saved.state.ends_unconfirmed.is_empty() && !saved.state.has_live_runs();
+			let settled = saved.state.deferred_stops.is_empty()
+				&& saved.state.ends_unconfirmed.is_empty()
+				&& !saved.state.has_live_runs();
 			Ok((settled, post_seq, remote_stops))
 		})
 		.await?;
@@ -414,8 +453,9 @@ pub(crate) async fn reconcile_subnode(
 			};
 			confirm_node_stop(&mut **tx, &mut saved, stop.task, stop.conductor, &status).await?;
 			let seq = i64::try_from(saved.state.sequence).unwrap_or(0);
-			let is_settled =
-				saved.state.ends_unconfirmed.is_empty() && !saved.state.has_live_runs();
+			let is_settled = saved.state.deferred_stops.is_empty()
+				&& saved.state.ends_unconfirmed.is_empty()
+				&& !saved.state.has_live_runs();
 			Ok(Some((is_settled, seq)))
 		})
 		.await?;
@@ -464,7 +504,7 @@ async fn confirm_node_stop(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use super::*;
 	use crate::apps::execution::{
 		models::subnode_journal::Stream,
@@ -538,7 +578,7 @@ mod tests {
 		.unwrap()
 	}
 
-	fn test_federation(store: crate::store::Store) -> Federation {
+	pub(crate) fn test_federation(store: crate::store::Store) -> Federation {
 		let deployment = DeploymentId::parse("aidash://journal").unwrap();
 		let registry = crate::registry::Registry::new(store.pool.clone(), &deployment).unwrap();
 		let config = crate::config::Config {
@@ -684,6 +724,7 @@ mod tests {
 			subnode: Some(aidash_domain::subnodes::SubnodeId(card.id)),
 			stream: Some(stream.clone()),
 			state: Default::default(),
+			pending_stop_effects: false,
 			runtime: super::super::teams::Runtime::default(),
 		};
 		let binding = ParticipantBinding {

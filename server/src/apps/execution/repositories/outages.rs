@@ -962,6 +962,8 @@ impl aidash_application::ports::decision::ApprovalRecovery for Gate {
 	) -> aidash_application::Result<aidash_application::decision::Ruling> {
 		let routes = judgement.decider.config.routes.len().max(1) as i64;
 		let ticket = self.admit(Duration::seconds(60 * routes)).await?;
+		// The worker step suspends its authority transaction around this
+		// judgement, as around inference (ADR 0224).
 		let result = gate.judge_approval(judgement).await;
 		match &result {
 			Err(aidash_application::Error::DeciderOutage) => {

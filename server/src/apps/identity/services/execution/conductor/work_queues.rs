@@ -276,6 +276,21 @@ pub(crate) fn acp_profile_mode(for_sign_in_or_refresh: bool) -> AcpProfileMode {
 	}
 }
 
+/// Participant Tasks inside attempts are not persistent team members.
+/// Expose their identity only to the same visibility pass as member Tasks.
+pub(super) fn plan_participants(
+	team: &Saved,
+) -> impl Iterator<Item = (Uuid, String, Option<Uuid>)> + '_ {
+	team.runtime
+		.queues
+		.values()
+		.flat_map(|queue| queue.executions.values())
+		.filter(|exec| !exec.phase.is_terminal())
+		.flat_map(|exec| exec.participants.values())
+		.filter(|participant| !participant.status.is_terminal())
+		.map(|participant| (participant.task, participant.name.clone(), participant.run))
+}
+
 impl WorkQueueRuntime {
 	pub(crate) fn new(queue: impl Into<String>, limit: Option<u32>, slot: QueuedSlot) -> Self {
 		Self {
@@ -746,7 +761,9 @@ fn sync_queue<'a>(saved: &'a mut Saved, name: &str) -> Result<&'a mut WorkQueueR
 }
 
 pub(super) fn sync_all_after_stop(state: &mut Saved, reason: &str) {
-	state.runtime.pending_nodes.clear();
+	if state.state.deferred_stops.is_empty() {
+		state.runtime.pending_nodes.clear();
+	}
 	state.runtime.node_tasks.clone_from(&state.state.node_tasks);
 	state.runtime.stopped.clone_from(&state.state.stopped);
 	state
@@ -754,17 +771,21 @@ pub(super) fn sync_all_after_stop(state: &mut Saved, reason: &str) {
 		.draining_members
 		.retain(|id, _| state.state.draining.contains_key(id));
 	let names: Vec<String> = state.runtime.queues.keys().cloned().collect();
+	let deferred = !state.state.deferred_stops.is_empty();
 	for name in names {
 		if let Ok(queue_rt) = sync_queue(state, &name) {
 			queue_rt.map_progress(|existing, prog| {
 				if existing.phase == ItemPhase::Cancelled {
 					clear_cancelled_progress(prog, reason);
-				} else {
+				} else if !deferred {
 					outbox::clear_progress_on_stop(prog);
 				}
 			});
 			emit_queue_gauges(&queue_rt.state);
 		}
+	}
+	if deferred {
+		return;
 	}
 	for item_id in state
 		.runtime
@@ -2549,7 +2570,7 @@ pub(super) async fn deliver_item_notice_in(
 	publisher: Option<Uuid>,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
-	let _receiver = RunInput::queue_receiver(&mut **tx, run_id).await?;
+	let _receiver = RunInput::inbox_receiver(&mut **tx, run_id).await?;
 	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
 	let message = Message::publish_message(
 		&mut **tx,
@@ -4068,12 +4089,6 @@ async fn participate_in_item_inner(
 			} else {
 				OpenRequestKind::ExternalMember
 			};
-			let keyed_asks = f.store.keyed_asks_enabled();
-			let ask_body = if keyed_asks {
-				text
-			} else {
-				delivered_text.as_str()
-			};
 			let notices = state
 				.runtime
 				.queues
@@ -4082,7 +4097,7 @@ async fn participate_in_item_inner(
 					q.update_progress(&item_id, |prog| -> Result<Vec<Notice>> {
 						let notices = prog
 							.work
-							.ask_request(&pinned_doc, who, written, to, ask_body, &req_id)
+							.ask_request(&pinned_doc, who, written, to, text, &req_id)
 							.map_err(|e| Error::Refused(e.into()))?;
 						prog.open_requests.push(OpenRequest {
 							request_id: req_id.clone(),
@@ -4186,34 +4201,26 @@ async fn participate_in_item_inner(
 							});
 						}
 					} else {
-						let notice_key = if keyed_asks {
-							let member = state
-								.runtime
-								.members
-								.get(to)
-								.or_else(|| state.runtime.draining_members.get(to))
-								.ok_or(Error::Forbidden)?;
-							expert::AskDelivery::initial(
-								&queue_name,
-								&item_id,
-								&req_id,
-								to,
-								member.task,
-								post.id,
-							)
-							.pending_key()?
-						} else {
-							format!(
-								"{}wq-ext-ask:{key}:{idx}",
-								aidash_domain::run_input::TEAM_NOTICE_PREFIX
-							)
-						};
+						let member = state
+							.runtime
+							.members
+							.get(to)
+							.or_else(|| state.runtime.draining_members.get(to))
+							.ok_or(Error::Forbidden)?;
+						let delivery = expert::AskDelivery::initial(
+							&queue_name,
+							&item_id,
+							&req_id,
+							to,
+							member.task,
+							post.id,
+						);
 						teams::deliver_queue_notice(
 							&f.store,
 							access.tx.native_mut(),
 							state,
 							notice,
-							notice_key,
+							delivery.pending_key()?,
 							Some(run.id),
 						)
 						.await?;
@@ -7045,7 +7052,7 @@ async fn notify_run_caused(
 	key: String,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
-	let receiver = RunInput::queue_receiver(&mut **tx, run_id).await?;
+	let receiver = RunInput::inbox_receiver(&mut **tx, run_id).await?;
 	if crate::apps::execution::services::input_ledger::closing(&receiver) {
 		return Ok(());
 	}
@@ -7132,7 +7139,7 @@ pub(super) fn item_producer_run(state: &Saved, queue_name: &str, item_id: &str) 
 
 /// Put a system notice into the receiving Run's Thread and admit it to the
 /// input ledger of `run_id`, which a team wait treats as a reason to wake.
-pub(super) async fn deliver_notice_in(
+pub(crate) async fn deliver_notice_in(
 	store: &Store,
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	run_id: Uuid,
@@ -7141,7 +7148,7 @@ pub(super) async fn deliver_notice_in(
 	producer: Option<Uuid>,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
-	let receiver = RunInput::queue_receiver(&mut *tx, run_id).await?;
+	let receiver = RunInput::inbox_receiver(&mut *tx, run_id).await?;
 	let thread = notice_thread(&mut *tx, store.deployment.as_str(), &receiver).await?;
 	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
 	let message = Message::publish_message(
@@ -7342,6 +7349,7 @@ async fn dispatch_pending_for_thread_inner(
 	scope: &aidash_application::tenancy::TenancyScope,
 	thread_id: Uuid,
 ) -> Result<()> {
+	crate::database::provider_io::require_no_transaction("work queue dispatch");
 	let (card_thread, subnode_creator): (Option<Uuid>, Option<Uuid>) = {
 		let mut tx = f.store.pool.begin(scope).await?;
 		let card: Option<Uuid> = native::query_scalar(
@@ -7793,6 +7801,7 @@ mod tests {
 			subnode: None,
 			stream: None,
 			state: Default::default(),
+			pending_stop_effects: false,
 			runtime: teams::Runtime::default(),
 		};
 		sync_queues(&doc, &limits(Some(2)), &mut saved.runtime).unwrap();
@@ -8723,6 +8732,7 @@ mod tests {
 			subnode: None,
 			stream: None,
 			state: Default::default(),
+			pending_stop_effects: false,
 			runtime: teams::Runtime::default(),
 		};
 		sync_queues(&doc, &limits(Some(2)), &mut state.runtime).unwrap();
@@ -8804,6 +8814,7 @@ mod tests {
 			subnode: None,
 			stream: None,
 			state: Default::default(),
+			pending_stop_effects: false,
 			runtime: teams::Runtime::default(),
 		};
 		sync_queues(&doc_v1, &limits(Some(2)), &mut saved.runtime).unwrap();
@@ -9098,6 +9109,7 @@ mod tests {
 			subnode: None,
 			stream: None,
 			state: Default::default(),
+			pending_stop_effects: false,
 			runtime: teams::Runtime::default(),
 		};
 		sync_queues(&doc, &limits(Some(2)), &mut saved.runtime).unwrap();

@@ -453,6 +453,64 @@ async fn dispatch_does_not_wait_for_the_workers_own_run_references(
 	cleanup(store, &url, &schema).await;
 }
 
+/// Failure delivery can save a terminal Run before a dispatched inference
+/// records its outcome. No later lease or dispatch will recover that attempt.
+#[rstest::rstest]
+#[tokio::test]
+async fn terminal_failure_closes_only_unsettled_run_usage(
+	#[future(awt)]
+	#[from(store)]
+	_store_fixture: StoreFixture,
+) {
+	let (store, url, schema) = _store_fixture.parts();
+	let token = Uuid::new_v4();
+	let mut run = leased_run(&store, token).await;
+	let settled = dispatch(token);
+	store
+		.record_usage_dispatch(&ACME, &run, token, &settled)
+		.await
+		.unwrap();
+	let reported = ReportedUsage {
+		input_tokens: Some(120),
+		output_tokens: Some(30),
+		..Default::default()
+	};
+	assert!(
+		store
+			.complete_usage_record(
+				&ACME,
+				&run,
+				settled.attempt,
+				&UsageOutcome::Completed(reported)
+			)
+			.await
+			.unwrap()
+	);
+	let original = usage_row(&store, settled.attempt).await;
+	let interrupted = dispatch(token);
+	store
+		.record_usage_dispatch(&ACME, &run, token, &interrupted)
+		.await
+		.unwrap();
+	assert_eq!(
+		usage_row(&store, interrupted.attempt).await,
+		unreported("dispatched", None, false)
+	);
+
+	run.state = aidash_server::domain::RunState::Failed(aidash_server::domain::TerminalState {});
+	store
+		.save_run(&ACME, &run, token, "execution.failed")
+		.await
+		.unwrap();
+
+	assert_eq!(
+		usage_row(&store, interrupted.attempt).await,
+		unreported("unknown", None, true)
+	);
+	assert_eq!(usage_row(&store, settled.attempt).await, original);
+	cleanup(store, &url, &schema).await;
+}
+
 /// A crashed worker's attempt becomes unknown when its lease is recovered, even
 /// if the recovered Run never dispatches another inference.
 #[rstest::rstest]
@@ -484,12 +542,12 @@ async fn recovering_an_expired_lease_finalizes_its_dispatched_attempts(
 	assert!(store.lease_run(Uuid::new_v4(), 30).await.unwrap().is_none());
 	sqlx::query(
 		&Query::update()
-			.table(Alias::new("task_executions"))
+			.table(Alias::new("run_leases"))
 			.value_expr(
-				Alias::new("lease_until"),
+				Alias::new("until"),
 				Expr::cust("CURRENT_TIMESTAMP - INTERVAL '1 SECOND'"),
 			)
-			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)))
+			.and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(run.id)))
 			.to_string(PostgresQueryBuilder),
 	)
 	.execute(store.pool.fixture_driver())
@@ -1510,12 +1568,12 @@ async fn retried_model_calls_record_late_usage_once_under_the_original_owner(
 	assert!(store.lease_run(Uuid::new_v4(), 30).await.unwrap().is_none());
 	sqlx::query(
 		&Query::update()
-			.table(Alias::new("task_executions"))
+			.table(Alias::new("run_leases"))
 			.value_expr(
-				Alias::new("lease_until"),
+				Alias::new("until"),
 				Expr::value(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH),
 			)
-			.and_where(Expr::col("id").eq(Expr::value(run.id)))
+			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
 			.to_string(PostgresQueryBuilder),
 	)
 	.execute(store.pool.fixture_driver())

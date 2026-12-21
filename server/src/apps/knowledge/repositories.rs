@@ -68,3 +68,6 @@ pub(crate) mod engine_jobs;
 pub(crate) mod learning;
 pub(crate) mod recovery;
 pub(crate) mod unit_origins;
+
+#[cfg(test)]
+mod contention;

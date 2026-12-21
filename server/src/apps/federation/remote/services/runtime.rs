@@ -1338,7 +1338,17 @@ impl Home {
 	) -> Result<Task> {
 		let scope = self.tenancy().await?;
 		let task = self.task().await?;
+		// A could_not the Agent declared before the Run failed is how its Task
+		// ends, with the Agent's reason (#1848).
+		let declared = self
+			.run
+			.causes
+			.terminal_cause
+			.as_ref()
+			.filter(|cause| cause.kind == aidash_domain::run_state::TerminalKind::CouldNot)
+			.map(|cause| cause.detail.clone());
 		if self.local() {
+			let reason = reason.or_else(|| declared.as_ref().and_then(|detail| detail.as_deref()));
 			let store = &self.federation.store;
 			let mut tx = store.pool.begin(&scope).await?;
 			let card = crate::authorization::execution::conductor::settlement::lock_card(
@@ -1348,6 +1358,14 @@ impl Home {
 			let mut ended = store
 				.transition_in(&mut tx, task.id, task.revision, &self.owner(), next)
 				.await?;
+			if let Some(detail) = declared.as_ref().filter(|_| next == TaskStatus::Failed) {
+				crate::authorization::execution::conductor::settlement::could_not(
+					&mut *tx,
+					&mut ended,
+					detail.clone(),
+				)
+				.await?;
+			}
 			crate::authorization::execution::conductor::settlement::failed(
 				store,
 				&mut tx,
@@ -1366,6 +1384,11 @@ impl Home {
 			"run_id":self.run.id,
 			"keys":[],
 			"through_seq":through_seq
+		});
+		// Only the declared kind crosses the Node boundary (#1848).
+		let reason = reason.or_else(|| {
+			(next == TaskStatus::Failed && declared.is_some())
+				.then(|| aidash_domain::goal::TaskOutcome::CouldNot.as_str())
 		});
 		if let Some(reason) = reason {
 			data["reason"] = json!(reason);
@@ -1422,21 +1445,48 @@ impl Home {
 	) -> Result<aidash_domain::deliverable::Completion> {
 		if self.local() {
 			let scope = self.tenancy().await?;
-			let (task, message) = self
+			let ended = self
 				.federation
 				.store
-				.complete_from_run(
+				.complete_from_worker(
 					&scope,
 					self.run.task_id,
+					self.run.id,
 					&self.owner(),
 					key,
 					completion,
-					crate::store::Publication::by(self.run.id, self.authority.is_some()),
-					None,
+					self.authority.is_some(),
 					abandon,
 				)
-				.await?;
-			if let Err(error) =
+				.await;
+			let (task, message) = match ended {
+				Ok(ended) => ended,
+				Err(crate::store::Settling::Failed(error)) => return Err(error),
+				Err(crate::store::Settling::Card(card)) => {
+					crate::apps::execution::repositories::settle::start(
+						self.federation.clone(),
+						scope,
+						card,
+					);
+					return Err(Error::Settling);
+				}
+			};
+			if let Some(authority) = &self.authority {
+				authority
+					.outside_transaction(&self.federation.store, self.execution.as_ref(), async {
+						if let Err(error) =
+							crate::authorization::execution::conductor::work_queues::dispatch_pending_for_thread(
+								&self.federation,
+								&scope,
+								task.thread_id,
+							)
+							.await
+						{
+							tracing::warn!(task = %task.id, %error, "failed to dispatch next Work Queue batch");
+						}
+					})
+					.await?;
+			} else if let Err(error) =
 				crate::authorization::execution::conductor::work_queues::dispatch_pending_for_thread(
 					&self.federation,
 					&scope,

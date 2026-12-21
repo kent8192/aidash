@@ -212,11 +212,11 @@ class RunnerCodeTests(unittest.TestCase):
     def test_a_new_refusal_needs_a_typed_consumer(self):
         tree = Tree()
         self.addCleanup(tree.cleanup)
-        tree.write("crates/aidash-application/src/ports/capabilities/execution_pod.rs",
+        tree.write("crates/aidash-runner-protocol/src/error.rs",
                    '"busy" => Self::Busy,')
-        tree.write("runner/api.py", 'raise ExecutionPodError("busy", "wait")')
+        tree.write("runner/crates/aidash-runner/src/api.rs", 'let _ = fail("busy");')
         self.assertEqual(static_checks.check_runner_codes(tree.root), [])
-        tree.write("runner/api.py", 'raise ExecutionPodError("changed", "wait")')
+        tree.write("runner/crates/aidash-runner/src/api.rs", 'let _ = fail("changed");')
         self.assertIn("changed", static_checks.check_runner_codes(tree.root)[0])
 
 
@@ -303,6 +303,101 @@ class LifecycleSeamTests(unittest.TestCase):
         self.addCleanup(tree.cleanup)
         tree.write(self.REPOSITORY, "layer.state = x;").commit()
         self.assertEqual(static_checks.check_lifecycle_seam(tree.root), [])
+
+
+class ProviderIoOutsideTransactionsTests(unittest.TestCase):
+    def check(self, source, path="crates/aidash-application/src/memory.rs"):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(path, source)
+        return static_checks.check_provider_io_outside_transactions(tree.root, frozenset())
+
+    def test_rejects_a_scope_held_across_an_extraction_helper(self):
+        errors = self.check(
+            """
+            impl Engine<'_> {
+                async fn extract(&self, text: &str) -> Result<Admitted> {
+                    self.models.extract(text).await
+                }
+                async fn learn_evidence(&self, scope: &mut dyn MemoryScope, text: &str) -> Result<()> {
+                    scope.current(bank, evidence).await?;
+                    let extracted = self.extract(text).await?;
+                    scope.propose(bank, extracted).await
+                }
+            }
+            """
+        )
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("learn_evidence", errors[0])
+
+    def test_rejects_an_embedding_between_reads_of_the_scopes_lease(self):
+        errors = self.check(
+            """
+            impl Scope<'_, '_> {
+                async fn search(&mut self, text: &str) -> Result<Vec<Uuid>> {
+                    let index = SemanticIndexe::locked(&mut **self.lease.tx(), thread, false).await?;
+                    let embedded = self.models.embed(model, text, allowance).await?;
+                    self.query_points(&index, &embedded).await
+                }
+            }
+            """,
+            path="server/src/apps/knowledge/repositories/memory_scope.rs",
+        )
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("search", errors[0])
+
+    def test_a_call_after_leaving_the_database_passes(self):
+        errors = self.check(
+            """
+            impl Engine<'_> {
+                async fn extract(&self, text: &str) -> Result<Admitted> {
+                    self.models.extract(text).await
+                }
+                async fn learn_evidence(&self, scope: &mut dyn MemoryScope, text: &str) -> Result<()> {
+                    scope.current(bank, evidence).await?;
+                    scope.leave().await?;
+                    let extracted = self.extract(text).await?;
+                    scope.reenter().await?;
+                    scope.propose(bank, extracted).await
+                }
+            }
+            """
+        )
+        self.assertEqual(errors, [])
+
+    def test_a_second_call_after_coming_back_is_rejected(self):
+        errors = self.check(
+            """
+            async fn consolidate(scope: &mut dyn MemoryScope) -> Result<()> {
+                scope.leave().await?;
+                let first = models.consolidate(a).await?;
+                scope.reenter().await?;
+                let second = models.derive(b).await?;
+                Ok(())
+            }
+            """
+        )
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("models.derive(", errors[0])
+
+    def test_a_listed_path_is_skipped(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "crates/aidash-application/src/memory.rs",
+            """
+            async fn recall_in(scope: &mut dyn MemoryScope) -> Result<()> {
+                models.rerank(a).await
+            }
+            """,
+        )
+        self.assertEqual(
+            static_checks.check_provider_io_outside_transactions(
+                tree.root,
+                frozenset({("crates/aidash-application/src/memory.rs", "recall_in")}),
+            ),
+            [],
+        )
 
 
 class RunnerOutsideLocksTests(unittest.TestCase):
@@ -517,18 +612,21 @@ class RunnerIdentityTests(unittest.TestCase):
     def test_a_request_with_a_run_credential_is_digested_without_it(self):
         tree = Tree()
         self.addCleanup(tree.cleanup)
-        submit = ("def submit(request):\n"
-                  "    credential = request.get('proxy_credential')\n"
-                  "    digest = {}\n")
-        tree.write("runner/api.py", submit.format("request_identity(request)"))
-        # A request without a Run Credential may bind every field.
-        tree.write("runner/sandbox.py", "def accept(request):\n"
-                   "    return hashlib.sha256(json.dumps(request).encode()).hexdigest()\n")
-        tree.write("runner/test_api.py", submit.format("hashlib.sha256(json.dumps(request).encode())"))
+        contract = "crates/aidash-runner-protocol/src/canonical.rs"
+        canonical = (static_checks.ROOT / contract).read_text()
+        tree.write(contract, canonical)
+        runner_canonical = "runner/crates/aidash-runner/src/canonical.rs"
+        runner_canonical_text = (static_checks.ROOT / runner_canonical).read_text()
+        tree.write(runner_canonical, runner_canonical_text)
+        source = "runner/crates/aidash-runner/src/"
+        for name, function in (("guest.rs", "python"), ("execution_pod.rs", "submit_internal")):
+            tree.write(source + name, f"fn {function}() {{\n let digest = request_identity(&request);\n}}")
         self.assertEqual(static_checks.check_runner_identity(tree.root), [])
-        tree.write("runner/api.py", submit.format("hashlib.sha256(json.dumps(request, sort_keys=True).encode())"))
-        self.assertEqual(len(errors := static_checks.check_runner_identity(tree.root)), 1)
-        self.assertIn("runner/api.py:3: digest a command with request_identity", errors[0])
+        tree.write(contract, canonical.replace("proxy_credential", "other"))
+        self.assertIn("proxy_credential", static_checks.check_runner_identity(tree.root)[0])
+        tree.write(contract, canonical)
+        tree.write(source + "guest.rs", "fn python() {\n let digest = Sha256::digest(request);\n}")
+        self.assertIn("guest.rs", static_checks.check_runner_identity(tree.root)[0])
 
 
 class MigrationTests(unittest.TestCase):
@@ -696,8 +794,47 @@ class BoundaryTests(unittest.TestCase):
         tree.write("server/Cargo.toml", manifest("aidash-server", "aidash-harness", "aidash-runtime", "reinhardt", "axum"))
         return tree
 
+    def test_runner_members_resolve_their_own_workspace_and_privilege_boundaries(self):
+        tree = self.tree()
+        tree.write("runner/Cargo.toml", '[workspace.dependencies]\nclient = { package = "kube", version = "1" }')
+        tree.write("runner/crates/control/Cargo.toml", manifest("aidash-runner", "axum", "kube"))
+        tree.write("runner/crates/common/Cargo.toml", manifest("common", "aidash-runner-protocol"))
+        tree.write("runner/crates/helper/Cargo.toml", manifest("aidash-pod-helper", "common"))
+        tree.write("runner/crates/guard/Cargo.toml", manifest("aidash-node-guard", "common"))
+        self.assertEqual(static_checks.check_boundaries(tree.root), [])
+        tree.write("runner/crates/common/Cargo.toml", manifest("common", "hyper", "k8s-openapi",
+                   dev=["reqwest"], renamed=("web", "axum"))
+                   + "[target.'cfg(unix)'.build-dependencies]\nclient.workspace = true\n")
+        errors = static_checks.check_boundaries(tree.root)
+        self.assertEqual(len(errors), 7)
+        for crate, deps in [("aidash-pod-helper", ["axum", "kube", "hyper", "k8s-openapi", "reqwest"]),
+                            ("aidash-node-guard", ["axum", "kube"])]:
+            for dep in deps:
+                self.assertIn(f"{crate} -> common -> {dep}", "\n".join(errors))
+
+    def test_every_runner_member_rejects_server_layers_and_persistence(self):
+        tree = self.tree()
+        deps = ["reinhardt-web", "sqlx", "sea-orm", "aidash-server", "aidash-domain",
+                "aidash-application", "aidash-harness", "aidash-runtime", "aidash-integrations"]
+        tree.write("runner/crates/tools/Cargo.toml", manifest("aidash-sandbox-tools", *deps))
+        errors = static_checks.check_boundaries(tree.root)
+        self.assertEqual(len(errors), len(deps))
+        for dep in deps:
+            self.assertIn(f"aidash-sandbox-tools must not depend on {dep}", "\n".join(errors))
+
     def test_the_current_layering_passes(self):
         self.assertEqual(static_checks.check_boundaries(self.tree().root), [])
+
+    def test_protocol_allowlist_includes_target_and_workspace_aliases(self):
+        name = "aidash-runner-protocol"
+        tree = self.tree(**{name: manifest(name, "serde_json", "sha2", "aidash-domain", dev=["tokio"])
+                            + "[target.'cfg(unix)'.build-dependencies]\nserde.workspace = true\n"})
+        tree.write("Cargo.toml", '[workspace.dependencies]\nserde = { package = "kube", version = "1" }')
+        errors = static_checks.check_boundaries(tree.root)
+        # ADR 0236 allows only serde, serde_json, uuid and thiserror; digests live in the application.
+        self.assertEqual(len(errors), 4)
+        for dependency in ("aidash-domain", "sha2", "tokio", "kube"):
+            self.assertIn(f"{name} must not depend on {dependency}", " ".join(errors))
 
     def test_domain_may_not_use_a_web_framework(self):
         errors = static_checks.check_boundaries(self.tree(**{"aidash-domain": manifest("aidash-domain", "reqwest")}).root)
@@ -868,6 +1005,28 @@ class FlattenedErrorTests(unittest.TestCase):
             "src/lib.rs", "enum Kind { External(Service), ExternalService(String) }\nlet e = External(String::new());\n"
         ).commit()
         self.assertEqual(static_checks.check_flattened_errors(tree.root), [])
+
+
+class TransientRetryTests(unittest.TestCase):
+    def tree(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        return tree
+
+    def test_a_new_in_place_wait_must_use_the_retry_helper(self):
+        tree = self.tree().write(
+            "server/src/apps/new.rs", "if error.is_transient_database() { sleep(one_second).await; }\n"
+        ).commit()
+        [error] = static_checks.check_transient_retries(tree.root)
+        self.assertTrue(error.startswith("server/src/apps/new.rs:"), error)
+        self.assertIn("crate::database::retry", error)
+
+    def test_tests_and_reviewed_callers_pass(self):
+        tree = self.tree()
+        tree.write("server/src/apps/new/tests.rs", "assert!(error.is_transient_database());\n")
+        tree.write("server/src/error.rs", "is_transient_database is_transient_database is_transient_database\n")
+        tree.commit()
+        self.assertEqual(static_checks.check_transient_retries(tree.root), [])
 
 
 class RouteGuardTests(unittest.TestCase):
@@ -1412,6 +1571,90 @@ class WorkQueueAudiencesTests(unittest.TestCase):
         errors = static_checks.check_work_queue_audiences(tree.root)
         self.assertEqual(len(errors), 1, errors)
         self.assertIn("teams.rs:1:", errors[0])
+
+
+class InterventionTests(unittest.TestCase):
+    def test_only_run_transitions_and_card_delivery_can_write_their_own_state(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        base = "server/src/apps/execution/repositories/"
+        sql = "server/migrations/execution/sql/forward/0317_run_interventions.sql"
+        for path in (sql, "server/src/database/classification.rs", "server/src/database/classification/node.rs",
+                     "server/src/apps/execution/models/run_interventions.rs", base + "interventions.rs",
+                     base + "settle/interventions.rs"):
+            tree.write(path, (ROOT / path).read_text())
+        tree.commit()
+        self.assertEqual(static_checks.check_interventions(tree.root), [])
+        for name, statement, fragment in [
+            ("worker.rs", 'Query::update().table("run_interventions");', "unauthorized write"),
+            ("worker.rs", 'CardInterventionRequest::objects().delete_with_conn(tx);', "unauthorized write"),
+            ("worker.rs", 'Query::insert().into_table("card_intervention_requests").on_conflict(card_id);', "never upsert"),
+            ("settle/interventions.rs", 'Query::update().table("run_interventions");', "unauthorized write"),
+            ("settle/interventions.rs", 'Query::select().from("task_executions").lock(LockType::Update);', "source Runs"),
+            ("kanban.rs", 'Query::select().from("run_interventions").lock(LockType::Update);', "MVCC"),
+            ("conductor/plan.rs", 'async fn member_details(){ RunInput::locked_run(tx, id); }', "MVCC"),
+        ]:
+            with self.subTest(statement=statement):
+                path = base + name
+                original = (tree.root / path).read_text() if (tree.root / path).exists() else ""
+                tree.write(path, statement).commit()
+                self.assertIn(fragment, str(static_checks.check_interventions(tree.root)))
+                tree.write(path, original)
+        for original, violation in [("FORCE ROW LEVEL SECURITY", "NO FORCE ROW LEVEL SECURITY"),
+                                    ("REFERENCES public.task_executions", "REFERENCES public.card_heads"),
+                                    ("UNIQUE (tenant, intervention_id, generation, change_kind)", "UNIQUE (card_id)")]:
+            with self.subTest(violation=violation):
+                tree.write(sql, (ROOT / sql).read_text().replace(original, violation))
+                self.assertTrue(static_checks.check_interventions(tree.root))
+
+
+class WaitResolverTests(unittest.TestCase):
+    def test_direct_pause_revision_is_checked_per_statement(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        pause = 'Query::update().table("task_executions").value("control", "PAUSED")'
+        tree.write(
+            "server/src/apps/identity/models/dashboard_execution_origins.rs",
+            pause + '.value("control_revision", 1);\n'
+            + pause + '.value_expr("control_revision", Expr::cust("control_revision + 1"));\n',
+        )
+        tree.write(
+            "server/src/apps/execution/repositories/store.rs",
+            """Query::update().table("task_executions").value_expr("control",
+                Expr::cust("CASE WHEN active THEN 'PAUSED' ELSE control END"));""",
+        )
+        tree.write("server/src/apps/identity/repositories/tenant_deletions.rs", pause + ";")
+        tree.commit()
+        errors = static_checks.check_wait_resolvers(tree.root)
+        self.assertEqual(len(errors), 2, errors)
+        for path in ("store.rs", "dashboard_execution_origins.rs"):
+            self.assertTrue(any(path in e and "control_revision" in e for e in errors), errors)
+
+
+    def test_forbids_diagnostic_detail_gates_and_unauthorized_paused_writes(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/apps/execution/repositories/scope_egress/accounting.rs",
+            'let q = "causes->\'current_wait\'->>\'detail\' = ?";\n',
+        )
+        tree.write(
+            "server/src/apps/execution/repositories/rogue.rs",
+            'Query::update().table("task_executions").value("control", "PAUSED");\n',
+        )
+        tree.write(
+            "server/src/apps/execution/repositories/store.rs",
+            'Query::update().table("task_executions").value("control", "PAUSED");\n',
+        )
+        tree.write(
+            "server/src/apps/execution/repositories/reader.rs",
+            'Query::select().from("task_executions").and_where(Expr::col("control").eq(Expr::value("PAUSED")));\n',
+        )
+        tree.commit()
+        errors = static_checks.check_wait_resolvers(tree.root)
+        self.assertEqual(len(errors), 3, errors)
+        self.assertTrue(any("current_wait.detail" in e and "accounting.rs" in e for e in errors), errors)
+        self.assertTrue(any("unauthorized direct PAUSED write" in e and "rogue.rs" in e for e in errors), errors)
 
 
 class CommandTests(unittest.TestCase):

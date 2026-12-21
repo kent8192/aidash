@@ -45,13 +45,17 @@ impl WorkerLeases for Leases {
 			.ok_or_else(|| Error::Conflict("worker lease lost".into()))
 	}
 	async fn renew(&self, run: Uuid, token: Uuid, seconds: i32) -> Result<bool> {
-		self.store
-			.renew_lease(&claimed(), run, token, seconds)
-			.await
-			.map_err(|error| {
-				self.store.recovery_cursors.outage.note(&error, seconds);
-				error.into()
-			})
+		let store = self.store.clone();
+		crate::database::provider_io::isolated_task(async move {
+			store
+				.renew_lease(&claimed(), run, token, seconds)
+				.await
+				.map_err(|error| {
+					store.recovery_cursors.outage.note(&error, seconds);
+					error.into()
+				})
+		})
+		.await
 	}
 	fn transient(&self, error: &Error) -> bool {
 		matches!(
@@ -61,12 +65,17 @@ impl WorkerLeases for Leases {
 	}
 	async fn control(&self, run: Uuid) -> Result<RunControl> {
 		// A cancellation poll beside the step: it must not swallow the step's
-		// one Stale report (ADR 0153).
-		crate::database::visibility::exempt(self.store.pool.atomic(&claimed(), async |tx| {
-			super::super::models::Run::committed_control(tx, run).await
-		}))
+		// one Stale report (ADR 0153) or count against the step task's open
+		// transactions (ADR 0224, #1967).
+		let store = self.store.clone();
+		crate::database::provider_io::isolated_task(async move {
+			crate::database::visibility::exempt(store.pool.atomic(&claimed(), async |tx| {
+				super::super::models::Run::committed_control(tx, run).await
+			}))
+			.await
+			.map_err(Into::into)
+		})
 		.await
-		.map_err(Into::into)
 	}
 }
 
@@ -113,7 +122,9 @@ impl Step {
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("id").eq(Expr::value(self.run.id)))
 			.and_where(Expr::col("lease_owner").eq(Expr::value(token)))
-			.and_where(Expr::col("lease_until").gt(Expr::current_timestamp()))
+			.and_where(crate::apps::execution::models::RunLease::live(
+				"task_executions",
+			))
 			.and_where(Expr::col("control").eq("ACTIVE"))
 			.and_where(Expr::exists(open).not())
 			.lock(reinhardt::query::LockType::NoKeyUpdate)
@@ -502,7 +513,7 @@ impl FailureScope for Failure {
 				&self.record.metadata,
 				self.token,
 				&failure.reason(),
-				"execution.authorization_blocked",
+				failure.pause(),
 				failure.refusal(),
 			)
 			.await
@@ -639,6 +650,8 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		NativeError::SweepBusy(_)
 		| NativeError::TransactionPending
 		| NativeError::StaleInference
+		// The harness stops on Settling; the Card Writer ends the Run.
+		| NativeError::Settling
 		| NativeError::PolicyBusy { .. } => ExecutionFailure::Deferred,
 		NativeError::ToolRetry {
 			message,
@@ -716,6 +729,13 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		| NativeError::Io(_) => {
 			if error.is_transient_database() {
 				ExecutionFailure::DatabaseUnavailable
+			} else if match error {
+				NativeError::Database(sqlx::Error::Database(_)) => true,
+				NativeError::Framework(framework) => framework.database_error().is_some(),
+				_ => false,
+			} {
+				// Waiting cannot fix it; it ends the Run as a database error (#1848).
+				ExecutionFailure::Database(error.to_string())
 			} else {
 				ExecutionFailure::Other(error.to_string())
 			}

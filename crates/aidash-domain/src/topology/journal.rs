@@ -342,6 +342,13 @@ pub enum Change {
 		queue: String,
 		sign_in: bool,
 	},
+	/// A stop with the current decision for each protected or unavailable
+	/// Run. Replay uses these facts, never a later view of Run control.
+	GuardedStop {
+		scope: Stop,
+		reason: String,
+		deferred: DeferredStops,
+	},
 	Stopped {
 		scope: Stop,
 		reason: String,
@@ -751,8 +758,34 @@ pub struct Queue {
 	pub settled_trees: Vec<(Uuid, DateTime<Utc>)>,
 }
 
+/// These Runs have not been cancelled. A contended Run has no
+/// authority decision yet. A protected Run waits for a person.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeferredStops {
+	pub awaiting_human: BTreeMap<Uuid, Uuid>,
+	pub busy: BTreeMap<Uuid, Uuid>,
+}
+impl DeferredStops {
+	pub fn is_empty(&self) -> bool {
+		self.awaiting_human.is_empty() && self.busy.is_empty()
+	}
+	pub fn contains(&self, id: &Uuid) -> bool {
+		self.awaiting_human.contains_key(id) || self.busy.contains_key(id)
+	}
+	pub fn tasks(&self) -> impl Iterator<Item = Uuid> + '_ {
+		self.awaiting_human
+			.values()
+			.chain(self.busy.values())
+			.copied()
+	}
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct State {
+	#[serde(default, skip_serializing_if = "DeferredStops::is_empty")]
+	pub deferred_stops: DeferredStops,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub parent_cancelled: bool,
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	lifecycle_records: bool,
 	pub sequence: u64,
@@ -853,26 +886,9 @@ pub enum Decision {
 	Duplicate,
 }
 
-/// Compatibility switch for two-phase keyed Ask rollout (ADR 0239).
-/// Defaults to phase 1 (`keyed_asks = false`): readers accept both keyed and
-/// legacy plain Asks while new admissions stay unkeyed until phase 2 is enabled.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AdmissionPolicy {
-	pub keyed_asks: bool,
-}
-
 /// The Topology is the last resolved document in state, or the document
 /// supplied by TopologyApplied. Refusals are appendable at the current head.
 pub fn decide(state: &State, command: Command) -> Result<Decision, Refusal> {
-	decide_with(state, command, AdmissionPolicy::default())
-}
-
-/// Decide a command under an explicit admission policy (ADR 0239).
-pub fn decide_with(
-	state: &State,
-	command: Command,
-	policy: AdmissionPolicy,
-) -> Result<Decision, Refusal> {
 	state.check_identity(command.trace_id, &command.dedup_key)?;
 	if state.seen.contains_key(&command.dedup_key) {
 		return Ok(Decision::Duplicate);
@@ -892,16 +908,9 @@ pub fn decide_with(
 		additional_send_holds: vec![],
 	};
 	// Admission only. Historical events without a key stay unkeyed in append.
-	// Phase-1 rollout (`keyed_asks = false`) keeps new admissions unkeyed so
-	// mixed-version readers never observe keyed routes before every reader is upgraded.
 	if let Change::Routed(Route::Asked { request_id, .. }) = &mut event.change {
-		if policy.keyed_asks {
-			request_id.get_or_insert_with(|| {
-				super::team::ask_request_id(event.trace_id, &event.dedup_key)
-			});
-		} else {
-			*request_id = None;
-		}
+		request_id
+			.get_or_insert_with(|| super::team::ask_request_id(event.trace_id, &event.dedup_key));
 	}
 	let result = if state.sequence != command.expected_sequence {
 		Err(Refusal::StaleHolder)
@@ -1060,6 +1069,7 @@ impl State {
 			&& !self.has_unfinished_items()
 			&& !self.has_live_item_runs()
 			&& self.ends_unconfirmed.is_empty()
+			&& self.deferred_stops.is_empty()
 			&& !self.has_waiting_for_reply()
 	}
 
@@ -1117,7 +1127,10 @@ impl State {
 	}
 
 	pub fn is_stop_settled(&self) -> bool {
-		self.stopped.is_some() && !self.has_live_runs() && self.ends_unconfirmed.is_empty()
+		self.stopped.is_some()
+			&& !self.has_live_runs()
+			&& self.ends_unconfirmed.is_empty()
+			&& self.deferred_stops.is_empty()
 	}
 
 	pub fn current_attempt(&self, queue: &str, item: &str) -> Option<&AttemptRecord> {
@@ -1292,6 +1305,18 @@ impl State {
 					self.confirm_end(EndKind::Node, *task);
 					self.node_tasks.remove(task);
 				}
+			}
+			GuardedStop {
+				scope,
+				reason,
+				deferred,
+			} => {
+				if !matches!(scope, Stop::Subnode | Stop::Orphaned(_) | Stop::Parent) {
+					return Err(Refusal::StaleHolder);
+				}
+				self.deferred_stops = deferred.clone();
+				self.parent_cancelled |= matches!(scope, Stop::Parent);
+				return self.stop(scope, reason, now);
 			}
 			RunEnded { run, task, phase } => {
 				self.apply_run_ended(*run, *task, *phase)?;
@@ -1530,14 +1555,20 @@ impl State {
 					_ => None,
 				};
 				self.stopped = Some(reason.into());
-				self.work = Work::default();
-				self.pending_nodes.clear();
+				if self.deferred_stops.is_empty() {
+					self.work = Work::default();
+					self.pending_nodes.clear();
+				}
+				let held: BTreeSet<_> = self.deferred_stops.tasks().collect();
 				let mut live_runs_to_cancel = Vec::new();
 				for m in self
 					.members
 					.values_mut()
 					.chain(self.draining.values_mut().map(|(m, _)| m))
 				{
+					if held.contains(&m.task) {
+						continue;
+					}
 					let is_orphan = orphan == Some(m.task);
 					if !m.stopped && !is_orphan {
 						effects.push(Effect::CancelParticipantTask { task: m.task });
@@ -1552,9 +1583,12 @@ impl State {
 					m.pending.clear();
 				}
 				for (run, r) in &self.member_runs {
-					if r.is_live() && orphan != Some(r.task) {
+					if r.is_live() && orphan != Some(r.task) && !self.deferred_stops.contains(run) {
 						live_runs_to_cancel.push((*run, r.task));
 					}
+				}
+				for run in self.deferred_stops.busy.keys() {
+					effects.push(Effect::CancelRun { run: *run });
 				}
 				for (run, task) in live_runs_to_cancel {
 					self.record_unconfirmed_end(UnconfirmedEnd {
@@ -1701,7 +1735,9 @@ impl State {
 			self.cancel_item_with_effects(queue_name, &item_id, reason, now, true, effects);
 		}
 		if let Some(q) = self.queues.get_mut(queue_name) {
-			q.state.close(reason);
+			// cancel_item_with_effects has settled every eligible item. Closing
+			// intake must not release a protected attempt's concurrency slot.
+			q.state.stopped = true;
 		}
 	}
 
@@ -1714,6 +1750,17 @@ impl State {
 		emit_item_cancel: bool,
 		effects: &mut Vec<Effect>,
 	) {
+		if self
+			.queues
+			.get(queue_name)
+			.and_then(|q| q.attempts.get(item_id))
+			.is_some_and(|attempts| {
+				attempts
+					.values()
+					.any(|a| a.runs.keys().any(|run| self.deferred_stops.contains(run)))
+			}) {
+			return;
+		}
 		let mut live_runs = Vec::new();
 		if let Some(q) = self.queues.get_mut(queue_name) {
 			if let Some(item) = q.state.items.get_mut(item_id)

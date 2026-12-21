@@ -330,13 +330,12 @@ mod tests {
 			let settings = resolved.settings();
 			assert_eq!(settings.deployment.offering, offering);
 			assert!(!settings.deployment.floor().forbid_plan_connections);
-			assert!(!settings.deployment.keyed_asks_enabled);
 			let rules = settings.tenancy.rules(settings.deployment.offering);
 			assert_eq!(rules.personal_tenants, offering == Offering::Cloud);
 			assert_eq!(rules.tenant_creation, offering == Offering::Cloud);
 			std::fs::write(
 				directory.path().join("local.toml"),
-				"[deployment]\nforbid_plan_connections = true\nkeyed_asks_enabled = true\n[tenancy]\npersonal_tenants = false\ntenant_creation = true\ncreation_total = 3\n",
+				"[deployment]\nforbid_plan_connections = true\n[tenancy]\npersonal_tenants = false\ntenant_creation = true\ncreation_total = 3\n",
 			)
 			.unwrap();
 			let resolved = build();
@@ -348,7 +347,6 @@ mod tests {
 					.forbid_plan_connections,
 				offering == Offering::SelfHosted
 			);
-			assert!(resolved.settings().deployment.keyed_asks_enabled);
 			let rules = resolved.settings().tenancy.rules(offering);
 			assert!(!rules.personal_tenants);
 			assert!(rules.tenant_creation);

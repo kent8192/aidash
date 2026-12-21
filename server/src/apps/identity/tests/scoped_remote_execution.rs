@@ -132,9 +132,24 @@ struct ReservationCheck {
 	grant: Uuid,
 	admission: Uuid,
 	purpose: &'static str,
+	/// Revoke the grant from inside the provider call (#1823).
+	revoke: bool,
 }
 impl ReservationCheck {
 	async fn before_http(&self) {
+		if self.revoke {
+			// Nothing holds the grant row during the Home's query embedding,
+			// so the revocation commits at once.
+			tokio::time::timeout(
+				std::time::Duration::from_secs(10),
+				sqlx::query("UPDATE authorization_remote_grants SET revoked = true WHERE id = $1")
+					.bind(self.grant)
+					.execute(&self.dispatcher),
+			)
+			.await
+			.expect("the grant row is free during the Home's embedding")
+			.unwrap();
+		}
 		let purposes = if self.purpose == "retrieval" {
 			vec!["embedding", "memory"]
 		} else {
@@ -740,8 +755,8 @@ async fn remote_runs_can_start_concurrently_on_the_receiving_node(
 	};
 	assert!(worker.worker_once().await.unwrap());
 	let started = p.b.store.run(&TEST_FIXTURE, second).await.unwrap();
-	assert_eq!(started.phase().as_str(), "THINKING", "{:?}", started.error);
-	assert!(started.error.is_none());
+	assert_eq!(started.phase().as_str(), "THINKING", "{:?}", started.causes);
+	assert!(started.causes.current_wait.is_none());
 	assert!(started.recovery.retry.is_none());
 	let stints: i64 = sqlx::query_scalar("SELECT count(*) FROM stints WHERE run_id = $1")
 		.bind(second)
@@ -1187,14 +1202,14 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 			// Hiding the message refuses the selected attachment's read at the
 			// authority check: the system pauses the Run before another inference.
 			let run = p.run().await;
-			assert_eq!(run.control.as_str(), "PAUSED", "{:?}", run.error);
+			assert_eq!(run.control.as_str(), "PAUSED", "{:?}", run.causes);
 			assert_eq!(run.control_source, aidash_domain::ControlSource::System);
 			assert!(
-				run.error
-					.as_deref()
+				run.causes
+					.wait_detail()
 					.is_some_and(|error| error.contains("an authority check refused this step")),
 				"{:?}",
-				run.error
+				run.causes
 			);
 			assert_eq!(requests.len(), 2, "{requests:?}");
 		}
@@ -1230,10 +1245,10 @@ async fn remote_selected_thread_attachment_reaches_next_inference(
 					|| serde_json::to_string(&run.context)
 						.unwrap()
 						.contains("OBJECT_INTEGRITY")
-					|| format!("{:?}", run.error).contains("OBJECT_INTEGRITY"),
+					|| format!("{:?}", run.causes).contains("OBJECT_INTEGRITY"),
 				"phase={} error={:?} requests={requests:?}",
 				run.phase().as_str(),
-				run.error
+				run.causes
 			);
 		}
 	}
@@ -2424,7 +2439,7 @@ async fn step_until_paused(p: &Pair) -> aidash_server::domain::Run {
 		"PAUSED",
 		"{:?} {:?}",
 		run.state,
-		run.error
+		run.causes
 	);
 	run
 }
@@ -2669,7 +2684,7 @@ async fn remote_reuse_stops_after_revocation_or_a_consumed_source_edit(
 			.map(|reason| serde_json::to_value(reason).unwrap()),
 		reason.map(|reason| json!(reason)),
 		"{:?}",
-		run.error
+		run.causes
 	);
 	assert_eq!(p.requests.lock().await.len(), 1);
 	assert_eq!(remote_retrievals(&p).await, 1);
@@ -2711,7 +2726,7 @@ async fn the_home_refuses_a_foreign_reused_operation(
 	.unwrap();
 	assert_eq!(tampered.rows_affected(), 1);
 	let run = step_until_paused(&p).await;
-	assert_eq!(run.recovery.semantic_reason, None, "{:?}", run.error);
+	assert_eq!(run.recovery.semantic_reason, None, "{:?}", run.causes);
 	assert_eq!(p.requests.lock().await.len(), 1);
 	assert_eq!(remote_retrievals(&p).await, 1);
 	p.close().await;
@@ -3514,17 +3529,17 @@ async fn scoped_remote_worker_finishes_at_home_and_retries_keep_one_execution(
 			"ACTIVE",
 			"{} {:?}",
 			run.phase().as_str(),
-			run.error
+			run.causes
 		);
 		assert!(
-			run.error.is_none(),
+			run.causes.current_wait.is_none(),
 			"{} {:?}",
 			run.phase().as_str(),
-			run.error
+			run.causes
 		);
 	}
 	let run = p.run().await;
-	assert_eq!(run.phase().as_str(), "COMPLETED", "{:?}", run.error);
+	assert_eq!(run.phase().as_str(), "COMPLETED", "{:?}", run.causes);
 	assert_eq!(run.agent_version, "1.0.0");
 	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
 	assert_eq!(task.status.as_str(), "COMPLETED");
@@ -4298,7 +4313,7 @@ async fn a_remote_grant_runs_task_delegate_call_hands_its_child_to_its_home(
 		.unwrap();
 	p.step().await;
 	let run = p.run().await;
-	assert_eq!(run.control.as_str(), "ACTIVE", "{:?}", run.error);
+	assert_eq!(run.control.as_str(), "ACTIVE", "{:?}", run.causes);
 	let history = json!(run.context);
 	let result = &first_result(&history)["event"]["result"];
 	assert!(result.get("error").is_none(), "{history}");
@@ -4807,7 +4822,7 @@ async fn a_changed_execution_boundary_stops_before_inference(
 		"PAUSED",
 		"{fault}: {} {:?}",
 		run.phase().as_str(),
-		run.error
+		run.causes
 	);
 	assert!(p.requests.lock().await.is_empty());
 	let task = p.a.store.task(&TEST_FIXTURE, p.task).await.unwrap();
@@ -4896,7 +4911,7 @@ async fn a_sleeping_remote_run_keeps_its_grant_past_its_lifetime_until_its_task_
 	// Its next boundary describes the grant afresh and goes on.
 	p.step().await;
 	let run = p.run().await;
-	assert_eq!(run.control.as_str(), "ACTIVE", "{:?}", run.error);
+	assert_eq!(run.control.as_str(), "ACTIVE", "{:?}", run.causes);
 	assert!(!p.requests.lock().await.is_empty());
 	// Once the Task has ended, the grant has too. The receiver took the message
 	// above; its fence would otherwise hold the Task open until the Run answers.
@@ -4965,8 +4980,10 @@ impl Pair {
 		};
 		let phase = serde_json::to_value(state.phase()).unwrap();
 		sqlx::query(
-			"UPDATE task_executions SET pending = $1, phase = $2, control = 'PAUSED', control_source = 'system', lease_owner = NULL, \
-			 lease_until = NULL, error = 'task_delegate: the other Node refused' WHERE id = $3",
+			"WITH released AS (DELETE FROM run_leases WHERE run_id = $3) \
+			 UPDATE task_executions SET pending = $1, phase = $2, control = 'PAUSED', control_source = 'system', lease_owner = NULL, \
+			 causes = jsonb_set(causes, '{current_wait}', jsonb_build_object('kind', 'person', \
+			 'detail', 'task_delegate: the other Node refused'), true) WHERE id = $3",
 		)
 		.bind(encode(&state, &recovery).unwrap())
 		.bind(phase.as_str().unwrap())
@@ -5514,14 +5531,14 @@ async fn a_receivers_deny_on_the_source_thread_refuses_a_remote_runs_tool(
 	let run = p.run().await;
 	let history = json!(run.context);
 	if that_thread {
-		assert_eq!(run.control.as_str(), "PAUSED", "{:?} {history}", run.error);
+		assert_eq!(run.control.as_str(), "PAUSED", "{:?} {history}", run.causes);
 		assert_eq!(
-			run.error.as_deref(),
+			run.causes.wait_detail(),
 			Some("thread_observe: tool.invoke was denied")
 		);
 		assert_eq!(run.phase().as_str(), "TOOL_CALL");
 	} else {
-		assert_eq!(run.control.as_str(), "ACTIVE", "{:?}", run.error);
+		assert_eq!(run.control.as_str(), "ACTIVE", "{:?}", run.causes);
 		let result = &first_result(&history)["event"]["result"];
 		assert!(result.get("error").is_none(), "{history}");
 	}
@@ -5587,7 +5604,15 @@ async fn remote_inputs_are_durable_and_idempotent_and_controls_remain_scoped(
 	)
 	.await;
 	assert_eq!(states.0, 200, "{}", states.1);
-	assert_eq!(states.1[0]["execution"]["control"], "PAUSED");
+	let execution = &states.1[0]["execution"];
+	assert_eq!(execution["control"], "PAUSED");
+	assert_eq!(
+		execution["wait_resolver"],
+		json!({"kind":"intervention","intervention":"manual_pause"})
+	);
+	assert_eq!(execution["intervention"]["kind"], "manual_pause");
+	assert_eq!(execution["intervention"]["protection"], "human");
+	assert!(execution["intervention"].get("detail").is_none());
 	assert_eq!(
 		request(
 			&p.aa,
@@ -5611,9 +5636,9 @@ async fn remote_inputs_are_durable_and_idempotent_and_controls_remain_scoped(
 			"ACTIVE",
 			"{} {:?}",
 			run.phase().as_str(),
-			run.error
+			run.causes
 		);
-		assert!(run.error.is_none(), "{:?}", run.error);
+		assert!(run.causes.current_wait.is_none(), "{:?}", run.causes);
 	}
 	assert_eq!(p.run().await.phase().as_str(), "COMPLETED");
 	assert!(
@@ -5667,8 +5692,10 @@ impl Pair {
 		};
 		let phase = serde_json::to_value(state.phase()).unwrap();
 		sqlx::query(
-			"UPDATE task_executions SET pending = $1, phase = $2, control = 'PAUSED', lease_owner = NULL, \
-			 lease_until = NULL, error = 'task_delegate: the other Node refused' WHERE id = $3",
+			"WITH released AS (DELETE FROM run_leases WHERE run_id = $3) \
+			 UPDATE task_executions SET pending = $1, phase = $2, control = 'PAUSED', lease_owner = NULL, \
+			 causes = jsonb_set(causes, '{current_wait}', jsonb_build_object('kind', 'person', \
+			 'detail', 'task_delegate: the other Node refused'), true) WHERE id = $3",
 		)
 		.bind(encode(&state, &recovery).unwrap())
 		.bind(phase.as_str().unwrap())
@@ -6165,7 +6192,7 @@ async fn peer_outage_and_both_node_restarts_reconcile_one_scoped_execution(
 	}
 	p.step().await;
 	assert!(p.run().await.recovery.retry.is_some());
-	assert!(p.run().await.error.is_some());
+	assert!(p.run().await.causes.current_wait.is_some());
 	assert!(p.requests.lock().await.is_empty());
 	assert!(
 		p.a.store
@@ -6405,7 +6432,7 @@ async fn lost_home_effect_reply_reconciles_without_duplicate_effects(
 		p.run().await.phase().as_str(),
 		"COMPLETED",
 		"{:?}",
-		p.run().await.error
+		p.run().await.causes
 	);
 	let snapshot =
 		p.a.store
@@ -7109,6 +7136,55 @@ async fn cancelled_foreign_intent_retries_delivery_after_an_uncertain_ack(
 	p.close().await;
 }
 
+/// #1823: the Home's query embedding runs with the description lease
+/// committed. A grant revoked during it is seen when the Home comes back, and
+/// the retrieval is refused before any answer leaves the Home.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_grant_revoked_during_the_home_embedding_refuses_the_retrieval(
+	#[future(awt)]
+	#[with(true, true)]
+	scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	*p.semantic.as_ref().unwrap().reservations.lock().await = Some(ReservationCheck {
+		pools: vec![],
+		dispatcher: p.a.store.pool.fixture_driver().clone(),
+		grant: p.grant,
+		admission: p.admission,
+		purpose: "embedding",
+		revoke: true,
+	});
+	let run = step_until_paused(&p).await;
+	assert_eq!(
+		run.recovery
+			.semantic_reason
+			.map(|reason| serde_json::to_value(reason).unwrap()),
+		Some(json!("authority")),
+		"{:?}",
+		run.error
+	);
+	assert!(p.requests.lock().await.is_empty());
+	assert_eq!(remote_retrievals(&p).await, 0);
+	let dispatches: Vec<(String, Option<Value>)> = sqlx::query_as(
+		&Query::select()
+			.columns(["state", "finalization"].map(Alias::new))
+			.from(Alias::new("generation_remote_dispatches"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(p.a.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(
+		dispatches,
+		vec![(
+			"SETTLED".into(),
+			Some(json!({"state":"settled","reported":1}))
+		)]
+	);
+	p.close().await;
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn generated_foreign_executor_and_home_ancestor_share_durable_provider_allowances(
@@ -7126,6 +7202,7 @@ async fn generated_foreign_executor_and_home_ancestor_share_durable_provider_all
 		grant: pair.grant,
 		admission: pair.admission,
 		purpose: "embedding",
+		revoke: false,
 	};
 	*pair.semantic.as_ref().unwrap().reservations.lock().await = Some(expectation.clone());
 	*pair.model.reservations.lock().await = Some(ReservationCheck {
@@ -8704,6 +8781,12 @@ async fn run_progress(p: &Pair) -> String {
 		.await
 	}
 	.unwrap();
+	let lease_until: Option<chrono::DateTime<chrono::Utc>> =
+		sqlx::query_scalar("SELECT until FROM run_leases WHERE run_id = $1")
+			.bind(p.admission)
+			.fetch_optional(p.b.store.pool.fixture_driver())
+			.await
+			.unwrap();
 	let now = chrono::Utc::now();
 	format!(
 		"run phase={} control={} step={} revision={} updated {:.1}s ago, lease_owner={:?} lease_remaining={:?}s, lease_recoveries={}, error={:?}, retry={:?}; activation claims={} last_pid={:?} last_claim {:?}s ago; peer responses={} last {:.1?} ago; provider requests={}",
@@ -8713,9 +8796,9 @@ async fn run_progress(p: &Pair) -> String {
 		run.revision,
 		(now - run.updated_at).as_seconds_f64(),
 		run.lease_owner,
-		run.lease_until.map(|until| (until - now).as_seconds_f64()),
+		lease_until.map(|until| (until - now).as_seconds_f64()),
 		run.recovery.lease_recoveries,
-		run.error,
+		run.causes,
 		run.recovery.retry,
 		claims.0,
 		claims.1,
@@ -8800,13 +8883,13 @@ async fn process_sigkill_preserves_remote_receipt_and_uncertain_origin_charges(
 		let query_bind_1 = p.admission;
 		sqlx::query(
 			&Query::update()
-				.table(Alias::new("task_executions"))
+				.table(Alias::new("run_leases"))
 				.value_expr(
-					Alias::new("lease_until"),
+					Alias::new("until"),
 					Expr::cust("CLOCK_TIMESTAMP()-INTERVAL '1 second'"),
 				)
 				.and_where(SimpleExpr::CustomWithExpr(
-					"(id=?)".to_owned(),
+					"(run_id=?)".to_owned(),
 					vec![Expr::value(query_bind_1.to_owned()).into()],
 				))
 				.to_string(PostgresQueryBuilder),
@@ -9991,7 +10074,7 @@ async fn node_deletion_or_explicit_cancel_prevents_late_activation(
 		assert_eq!(status, 200, "{body}");
 		assert_eq!(body["phase"], "ADMITTED");
 		assert_eq!(body["control"], "CANCELLED");
-		assert!(body["error"].is_null());
+		assert!(body["causes"]["current_wait"].is_null(), "{body}");
 		let retained: Value = sqlx::query_scalar(
 			"SELECT activation FROM authorization_remote_terminal_receipts WHERE id=$1",
 		)
@@ -11746,7 +11829,7 @@ async fn a_run_on_another_node_abandons_the_unassigned_task_it_created(
 		p.run().await.phase().as_str(),
 		"COMPLETED",
 		"{:?}",
-		p.run().await.error
+		p.run().await.causes
 	);
 	assert_eq!(
 		p.a.store

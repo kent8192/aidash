@@ -360,8 +360,24 @@ _Avoid_: orphan Task, unstarted child, undelegated Task
 One attempt by one agent version at one Task. Authority, budgets, cancellation and recovery all apply per Run. A Task can have several Runs, such as a follow-up after new input or a delegated attempt elsewhere. A Run is not tied to any container: the place its commands execute outlives it.
 _Avoid_: session, job, execution (unqualified), container, Sprint (considered and rejected in #1271)
 
+**Current Wait** (#1848):
+What a Run is waiting for right now, such as a busy record, a reply or its Settle. It is shown while the Run waits and cleared when the Run moves on.
+_Avoid_: error, status (unqualified)
+
+**Intervention** (#1934):
+Work that cannot continue until someone acts. Aidash shows what is preventing progress, who can act and what they can do. An Intervention stays open until the problem is resolved or another decision replaces it.
+_Avoid_: blocker (unqualified), attention, stall, silent pause
+
+**Last Transient Error** (#1848):
+The most recent failure that Aidash retries on its own, such as a busy database record, shown as a fixed code. It never explains why a Run ended.
+_Avoid_: error (unqualified), failure reason
+
+**Terminal Cause** (#1848):
+Why a Run ended: the Agent's declared outcome (`could_not` or an impossible Goal), a harness failure, a budget stop, a cancellation, Orphaned Work, a failed Settle, or a database failure that retrying cannot fix. A declaration the Agent made before a later cancellation stays the cause. A failure no Completion Message describes keeps its own words in the Run's details; lists and other Nodes show only which cause it was.
+_Avoid_: error, last error, failure reason
+
 **Sandboxed**:
-The tier of tools that act outside Aidash (shell, code, package installs, outbound requests, patches, file sharing). They are built-in definitions, yet each needs a Catalog Approval before a Tenant uses it, through which the Tenant decides where they may be used. The stdio MCP servers of Agent Plugins are Sandboxed too, enabled by approving one built-in group rather than as definitions of their own. They run in an Execution Pod from the Deployment's runner; the Deployment sets the limits, and a Deployment without a runner offers none.
+The tier of tools that act outside Aidash (shell, code, package installs, outbound requests, patches, file sharing). They are built-in definitions, yet each needs a Catalog Approval before a Tenant uses it, through which the Tenant decides where they may be used. The stdio MCP servers of Agent Plugins are Sandboxed too, enabled by approving one built-in group rather than as definitions of their own. They run in an Execution Pod from the Deployment's Runner; the Deployment sets the limits, and a Deployment without a Runner offers none.
 _Avoid_: Host tier (its former name), host tools
 
 **Test Limits**:
@@ -370,7 +386,7 @@ _Avoid_: test budget, test quota, Tenancy Rules
 
 **Offering**:
 How Aidash is provided: Self-hosted, Cloud or Dedicated. One deployment runs exactly one Offering, which fixes who operates it and the defaults of its tenancy rules.
-_Avoid_: edition (collides with the Rust edition), tier, plan, distribution
+_Avoid_: edition, tier, plan, distribution
 
 **Community**:
 The Apache-2.0 licensed part of Aidash, complete enough to run a Self-hosted Deployment on its own.
@@ -382,11 +398,11 @@ _Avoid_: Dedicated (the Offering), premium, pro
 
 **Community build**:
 An artifact made from Community alone, such as a binary, container image, UI bundle or source export. Self-hosted Deployments run it.
-_Avoid_: community edition, open-source build, edition (collides with the Rust edition)
+_Avoid_: community edition, open-source build, edition
 
 **Enterprise build**:
 An artifact that also contains Enterprise. Cloud and Dedicated Deployments run it.
-_Avoid_: enterprise edition, cloud build, edition (collides with the Rust edition)
+_Avoid_: enterprise edition, cloud build, edition
 
 **Change Date**:
 The date on which one Enterprise version, meaning every snapshot and release of one `x.y.z`, becomes available under Apache-2.0. It is fixed four years after that version first carries Enterprise code publicly and never moves later.
@@ -572,13 +588,17 @@ _Avoid_: stage, cluster
 A set of Tenants, subjects, Registry contents and Catalog Approvals loaded once into an Environment or a local development Deployment so that people can try Aidash. It is never loaded into a production Deployment. It holds no Provider Credentials: a person connects one through Provider Authorization as usual. An Environment built from a fork never receives the real people Demo data names.
 _Avoid_: seed or seed data (writing Built-in definitions into every Registry), fixture (test data), sample data, preview environment
 
+**Runner**:
+The Deployment service that provisions, fences, observes and supervises Execution Pods, their Task Layers and External Agent jobs for the server. The server decides how their state changes. A Deployment without a Runner offers no Sandboxed tools.
+_Avoid_: worker, Execution Pod, Agent
+
 **Execution Pod**:
-The one gVisor-isolated Pod of a Scratch Space, from the image its settings name, in which every command, interpreter session, stdio MCP server and Live preview of the Agents using that Scratch Space runs. It keeps running between commands and Runs and stops after going unused for a while, though not while a Background process started with a time limit is still within it; its processes may outlive the Run that started them. It can reach nothing but the Egress gateway, nothing but the Preview gateway reaches it, and no Tenant Secret ever enters it.
-_Avoid_: sandbox (unqualified), runner pod, container, workstation
+The gVisor-isolated Pod in which one running Task's commands, interpreter sessions, stdio MCP servers and Live previews run, for the Scratch Space that Task works in. A Scratch Space has as many as it has running Tasks, within its capacity, and none while nothing runs. A Pod starts when its Task needs one and stops when the Task waits or ends, unless a Background process started with a time limit or a Live preview is still within its limit. Its processes may outlive the Run that started them. It sees the Space Base read-only and writes only to its Task Layer. It can reach nothing but the Egress gateway, nothing but the Preview gateway reaches it, and no Tenant Secret ever enters it. Where the Deployment allows it, a Scratch Space may instead let several of its Tasks share one Pod, each still writing only to its own Task Layer.
+_Avoid_: the Scratch Space's Pod (a Space has many), sandbox (unqualified), runner pod, container, workstation
 
 **Execution Pod base**:
-The digest-pinned image that supplies the loader, Python, bootstrap and guest-root entry used by an Execution Pod. It mounts the Scratch Space at `/work`. The Runner streams the operation helper separately for each exec. A base update may wait up to 24 hours for time-limited Background processes unless a Deployment Administrator applies it immediately.
-_Avoid_: helper image (the operation helper has its own version), execution image (the image that supplies the guest root)
+The digest-pinned image that supplies an Execution Pod's immutable bootstrap, guest-root entry and operation helpers. It mounts the Scratch Space at `/work` and advertises its protocol capabilities to the Runner. A base update may wait for time-limited Background processes until a deadline the server tracks, at most 24 hours, unless a Deployment Administrator applies it immediately.
+_Avoid_: helper image, Scratch Space execution image (supplies the guest root)
 
 **Background process**:
 A process that an Agent's command leaves running in the Execution Pod after the command returns, whether started on purpose or left behind by a command that finished. One started on purpose has a time limit and keeps its Execution Pod running until it ends or the limit passes; one left behind has no limit and keeps nothing running. It belongs to the Run that started it, is listed with that Run, and its output can be read later. A person or an Agent can stop it, and it stops when that Run is cancelled or its authority to read what it read is revoked, but not when the Run completes.
@@ -902,6 +922,10 @@ _Avoid_: Summary (unqualified), run message summary
 **Offloaded Result**:
 A tool result that the Context Projection shows only as a marker naming its place in the Context Journal, either on arrival because it is too large or later to free room. The original stays in the Context Journal, and the Agent reads it back with Journal Query.
 _Avoid_: pruned result, truncated result, elided result, cleared result
+
+**Offload Extraction**:
+The background learning pass that runs while a Run is still working. It extracts facts from Context Journal ranges that became Offloaded Results. Closing Extraction is its counterpart after the Run ends.
+_Avoid_: offload learning, learn job (unqualified)
 
 **Closing Extraction**:
 The background learning pass for a completed or failed Run. It extracts facts from eligible Context Journal evidence that earlier extraction has not covered. When the last accepted provider request is still available and compatible with the authorized route, the pass replays its prefix with one appended user message. Otherwise it rebuilds the input from the Journal.
@@ -1259,6 +1283,10 @@ _Avoid_: Completion Condition, Duty Goal, Completion Policy, acceptance criteria
 The separate model that assesses whether a Goal is met, not yet met or impossible when Aidash's checks pass. It uses the working transcript and Aidash's records for an ordinary Task, or the combined result and Item Evidence for an Item Task.
 _Avoid_: Approval Judge, Completion Gate
 
+**Goal Scope** (ADR 0238):
+The typed boundary of what a Goal judge evaluates, either one standalone Task or one Work Queue Item with its own instruction, assigned inputs, and whether its Completion Criteria came from the queue or an item override. A shared queue criterion binds the judge to the target item's own work and never requires sibling items' deliverables.
+_Avoid_: bare Goal string, Audience, queue-wide criteria
+
 **Required command** (ADRs 0161 and 0211):
 A shell command whose newest matching execution must succeed for the Goal to be met. An Item Task names it in an Evidence Requirement, while other Tasks name it in an inline code span in the Goal.
 _Avoid_: command example, suggested command
@@ -1367,9 +1395,13 @@ _Avoid_: Decision Evidence, Participant transcript
 A condition of an Item Task's Goal that Aidash can check against its own records, such as a complete read-back of a particular file version.
 _Avoid_: Completion Gate, model verdict
 
-**Judgment Hold** (ADR 0211):
-A pause in assessing an Item Task because Aidash cannot verify a requirement or present the necessary evidence to the judge. The item stays in its open wave without consuming a correction round.
-_Avoid_: failed item, `not_yet`, Send Hold
+**Evidence Wait** (ADR 0238):
+A pause before or after Goal judgment while an identified upstream prerequisite settles, such as an Execution Pod draining, a Task Layer checkpointing, or a Drive publication completing. It stores only the prerequisite identity, derives the current upstream Wait Resolver on re-evaluation with no separate judge timer, consumes no `not_yet` round, preserves any recorded verdict during post-judgment re-verification, and moves to Judgment Hold only when verification becomes impossible or lacks an active recovery owner.
+_Avoid_: Judgment Hold, stale manifest, retry backoff
+
+**Judgment Hold** (ADRs 0211 and 0238):
+A pause in assessing a Goal because Aidash cannot verify a required condition, a required Participant's resolved model cannot receive Page Images, an upstream prerequisite ended without verifiable evidence, or a failure retry ceiling was reached. Recovery ownership matches the affected aggregate: a Run-owned Intervention for a Run, a Journal-owned Item Judgment Hold with Card Writer notification for an Item Task, or a Human Request when a person must decide. An Item Task stays in its open wave without consuming a correction round.
+_Avoid_: Evidence Wait, failed item, `not_yet`, Send Hold
 
 **Independent Reading** (ADR 0211):
 A Participant's first transcription of the original Page Image, submitted privately before that Participant receives another reader's transcription. Each reading of the same page comes from a distinct Participant and remains separate from subsequent corrections.
@@ -1446,6 +1478,18 @@ _Avoid_: Finished (requires every Task and Run to have ended), pause
 To record the terminal or parked outcome of a Work Queue Item or held piece of work and end the Runs of that attempt.
 _Avoid_: Finish, close (closing a queue stops new intake)
 
+**Settle Wait** (#1847, #1848; ADR 0222):
+The state of a Run whose Agent has finished but whose Settle has not happened yet. No worker holds it, it accepts no new input and its Terminal Cause is already fixed. It still counts as live: its Task stays open and its work is not orphaned until the Card Writer ends the Run, ends the Task and Settles, all at once.
+_Avoid_: finished, settling (as a Run status), pending
+
+**Settle Request** (#1847; ADR 0222):
+What a finishing Run leaves for the Card Writer, asking it to Settle the Run's held work. It names who asked and with what authority. If that authority has been withdrawn by the time the Card Writer handles it, the work becomes Orphaned Work. Stops and cancellations inside a Card are requested the same way.
+_Avoid_: settlement job, settle event
+
+**Card Writer** (#1847, #1934; ADR 0222):
+Whoever currently holds the right to change one Card's team state. It handles Settle Requests, stops and Interventions one at a time. Other changes to the team state wait their turn.
+_Avoid_: Conductor (the Agent that plans the Card), leader, owner (unqualified)
+
 **Finished** (ADRs 0197 and 0218):
 The state of a Subnode or Task Plan entry once no work remains, all Work Queue Items are terminal, no Item Task or Participant Task has a live Run, no Participant is waiting for a reply, and all requested stops are confirmed.
 _Avoid_: Stop (the logical decision to halt), Participant Run (say Participant Task and its Run)
@@ -1519,10 +1563,6 @@ _Avoid_: commitment (fine in prose), fingerprint
 **Claim**:
 A hash naming one Task whose completion or Run finalization a participant's changes include. A participant checks a paired obligation against its counterpart's Claims without seeing its changes.
 _Avoid_: obligation (the pairing rule itself), assertion
-
-**Execution Pod** (supersedes the earlier entry, #1233):
-The gVisor-isolated Pod in which one running Task's commands, interpreter sessions, stdio MCP servers and Live previews run, for the Scratch Space that Task works in. A Scratch Space has as many as it has running Tasks, within its capacity, and none while nothing runs. A Pod starts when its Task needs one and stops when the Task waits or ends, unless a Background process started with a time limit or a Live preview is still within its limit. It sees the Space Base read-only and writes only to its Task Layer. It can reach nothing but the Egress gateway, nothing but the Preview gateway reaches it, and no Tenant Secret ever enters it. Where the Deployment allows it, a Scratch Space may instead let several of its Tasks share one Pod, each still writing only to its own Task Layer.
-_Avoid_: the Scratch Space's Pod (a Space has many), sandbox (unqualified), runner pod, container, workstation
 
 **Warm Pod** (#1578):
 An Execution Pod held ready in a Scratch Space for the next Task. Its empty volume already counts toward the Space's capacity and becomes the Task Layer allocation on assignment.

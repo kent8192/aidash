@@ -718,9 +718,8 @@ fn fixture() -> Fixture {
 		ledger_worker_ready: true,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: Some(token),
-		lease_until: Some(now),
 		updated_at: now,
 	};
 
@@ -884,6 +883,124 @@ fn playbook_read_and_goal_propose_accept_implicit_latest_and_exact_versions() {
 			"{input}"
 		);
 	}
+}
+
+#[test]
+fn legacy_goal_propose_1_1_0_uses_strict_nullable_saved_topology_in_responses() {
+	let spec: aidash_domain::provider::ToolSpec = serde_json::from_str(include_str!(
+		"../registry/system/legacy/goal_propose_1_1_0.json"
+	))
+	.unwrap();
+	let request = aidash_domain::provider::ModelRequest {
+		instructions: "Propose a Goal.".into(),
+		tools: vec![spec],
+		..Default::default()
+	};
+	let body =
+		aidash_domain::provider::responses::input_body(&request, std::iter::empty()).unwrap();
+	let tool = &body["tools"][0]["tools"][0];
+	assert_eq!(tool["name"], "goal_propose");
+	assert_eq!(tool["strict"], true);
+	assert_eq!(
+		tool["parameters"]["required"],
+		json!(["goal", "saved_topology"])
+	);
+	let alternatives = tool["parameters"]["properties"]["saved_topology"]["anyOf"]
+		.as_array()
+		.expect("saved_topology must use anyOf with null");
+	assert!(
+		alternatives.iter().any(|branch| branch["type"] == "null"),
+		"{alternatives:?}"
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn goal_propose_invoke_rejects_empty_version_and_blank_goal_while_accepting_strict_nulls(
+	mut fixture: Fixture,
+) {
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	fixture.run.agent_version = aidash_domain::tool::conductor::VERSION.into();
+	let tool = builtins().remove("goal_propose").unwrap();
+	let context = ToolContext {
+		run: &fixture.run,
+		operations: &fixture.operations,
+	};
+	for invalid in [
+		json!({"goal":"   "}),
+		json!({"goal":"Review","playbooks":[{"id":"review","version":""}]}),
+		json!({"goal":"Review","playbooks":[{"id":"review","version":"2.x"}]}),
+		json!({"goal":"Review","saved_topology":{"id":"review","version":"1.2.3"}}),
+	] {
+		assert!(
+			matches!(
+				tool.invoke(&context, invalid.clone(), "invalid").await,
+				Err(Error::Invalid(_))
+			),
+			"{invalid}"
+		);
+	}
+	assert!(fixture.operations.calls.lock().unwrap().is_empty());
+	for valid in [
+		json!({"goal":"Review","playbooks":null}),
+		json!({"goal":"Review","playbooks":[{"id":"review","version":null}]}),
+	] {
+		tool.invoke(&context, valid.clone(), "strict-null")
+			.await
+			.unwrap_or_else(|error| panic!("{valid} failed: {error:?}"));
+	}
+	assert_eq!(
+		*fixture.operations.calls.lock().unwrap(),
+		["conduct", "conduct"]
+	);
+
+	// 1.2.0 (`PLAYBOOK_VERSION`) rejects null/missing/latest version.
+	fixture.run.agent_version = aidash_domain::tool::conductor::PLAYBOOK_VERSION.into();
+	let context = ToolContext {
+		run: &fixture.run,
+		operations: &fixture.operations,
+	};
+	for invalid in [
+		json!({"goal":"Review","playbooks":[{"id":"review"}]}),
+		json!({"goal":"Review","playbooks":[{"id":"review","version":null}]}),
+		json!({"goal":"Review","playbooks":[{"id":"review","version":"latest"}]}),
+	] {
+		assert!(
+			matches!(
+				tool.invoke(&context, invalid.clone(), "invalid-1-2-0")
+					.await,
+				Err(Error::Invalid(_))
+			),
+			"{invalid}"
+		);
+	}
+
+	// Legacy (`REGISTRY_VERSION`) rejects empty saved_topology and accepts null.
+	fixture.run.agent_version = aidash_domain::tool::conductor::REGISTRY_VERSION.into();
+	let context = ToolContext {
+		run: &fixture.run,
+		operations: &fixture.operations,
+	};
+	assert!(matches!(
+		tool.invoke(
+			&context,
+			json!({"goal":"Review","saved_topology":{"id":"","version":""}}),
+			"invalid-legacy"
+		)
+		.await,
+		Err(Error::Invalid(_))
+	));
+	tool.invoke(
+		&context,
+		json!({"goal":"Review","saved_topology":null}),
+		"legacy-null",
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		*fixture.operations.calls.lock().unwrap(),
+		["conduct", "conduct", "conduct"]
+	);
 }
 
 #[rstest]

@@ -1223,9 +1223,8 @@ mod tests {
 			ledger_worker_ready: true,
 			control_revision: 0,
 			control_source: Default::default(),
-			error: None,
+			causes: Default::default(),
 			lease_owner: Some(Uuid::new_v4()),
-			lease_until: Some(now),
 			updated_at: now,
 		}
 	}

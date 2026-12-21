@@ -299,6 +299,7 @@
   "kanban_ended": "終了",
   "kanbanRequester": "依頼者",
   "kanbanQuestions": "未回答の質問",
+  "kanbanInterventions": "対応待ち",
   "kanbanApprovals": "承認待ち",
   "kanbanClosesAt": "書き込みがなければ閉じます",
   "kanbanCapacityWait": "Task Pod の空き待ち",

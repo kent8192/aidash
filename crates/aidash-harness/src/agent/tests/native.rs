@@ -200,6 +200,7 @@ async fn service_guidance_follows_discovery_without_changing_the_request_head(
 			on_demand_service_guidance: true,
 			..Default::default()
 		},
+		task_state: false,
 		salt_version: 1,
 	});
 	for (step, name) in [None, Some("private-search"), Some("private-help"), None]
@@ -296,6 +297,7 @@ async fn first_journal_tools_follow_the_existing_head_after_offload(
 			rendering: true,
 			..Default::default()
 		},
+		task_state: false,
 		salt_version: 1,
 	});
 	assert!(advance_sources(&mut canonical).await.is_err());
@@ -345,6 +347,7 @@ async fn pinned_cache_rendering_keeps_initial_context_on_summary_refresh(
 			rendering: true,
 			..Default::default()
 		},
+		task_state: false,
 		salt_version: 1,
 	});
 	let mut rendered = Vec::new();
@@ -561,9 +564,17 @@ async fn a_native_final_answer_is_a_model_turn_without_calls(mut fixture: Fixtur
 	respond(&mut fixture.run, vec![]);
 	fixture.run.state.tool_mut().unwrap().response.text = "Final answer".into();
 	fixture.run.state.tool_mut().unwrap().response_epoch = 5;
+	let mut checkpoint = fixture.run.clone();
+	checkpoint.state.tool_mut().unwrap().finalizing = true;
 	// Act
 	advance_sources(&mut fixture).await.unwrap();
 	// Assert
+	record_final_turn(&mut checkpoint).unwrap();
+	record_final_turn(&mut checkpoint).unwrap();
+	assert_eq!(
+		checkpoint.context.events().collect::<Vec<_>>(),
+		[&turn(5, "Final answer", &[])]
+	);
 	let (event, saved) = last_write(&fixture);
 	assert_eq!(event, "execution.completed");
 	assert_eq!(
@@ -1125,6 +1136,7 @@ fn pin_summary_cache(fixture: &mut Fixture) {
 			model_calls: true,
 			..Default::default()
 		},
+		task_state: false,
 		salt_version: 1,
 	});
 }

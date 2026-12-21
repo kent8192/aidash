@@ -846,11 +846,7 @@ function RunPanel({
         )}
       <RunPlanUsage run={run} data={data} />
       {run.state_error && <Alert>{run.state_error}</Alert>}
-      {run.error && (
-        <p className="text-xs leading-relaxed text-destructive [overflow-wrap:anywhere]">
-          {run.error}
-        </p>
-      )}
+      <RunCauses causes={run.causes} copy={copy.causes} />
       {query.data?.pages[0].memory_notice_received && (
         <Hint role="status">
           {locale === "ja-JP"
@@ -1139,5 +1135,57 @@ function RunPanel({
         <JsonView value={query.data?.pages[0].memory ?? {}} />
       </Disclosure>
     </>
+  );
+}
+
+/** Why the Run waits, what it last retried after and why it ended (#1848). */
+function RunCauses({
+  causes,
+  copy,
+}: {
+  causes: Run["causes"] | undefined;
+  copy: (typeof collaborationCopy)[keyof typeof collaborationCopy]["causes"];
+}) {
+  const wait = causes?.current_wait;
+  const transient = causes?.last_transient_error;
+  const terminal = causes?.terminal_cause;
+  const unrecorded = causes?.unrecorded_calls ?? [];
+  if (!wait && !transient && !terminal && unrecorded.length === 0) return null;
+  return (
+    <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs leading-relaxed">
+      {wait && (
+        <>
+          <dt className="text-muted-foreground">{copy.currentWait}</dt>
+          <dd className="[overflow-wrap:anywhere]">
+            {copy.wait[wait.kind]}: {wait.detail}
+          </dd>
+        </>
+      )}
+      {terminal && (
+        <>
+          <dt className="text-muted-foreground">{copy.terminalCause}</dt>
+          <dd className="text-destructive [overflow-wrap:anywhere]">
+            {copy.terminal[terminal.kind]}
+            {terminal.detail && `: ${terminal.detail}`}
+          </dd>
+        </>
+      )}
+      {transient && (
+        <>
+          <dt className="text-muted-foreground">{copy.lastTransientError}</dt>
+          <dd>{copy.transient[transient]}</dd>
+        </>
+      )}
+      {unrecorded.length > 0 && (
+        <>
+          <dt className="text-muted-foreground">{copy.unrecordedCalls}</dt>
+          <dd className="[overflow-wrap:anywhere]">
+            {unrecorded
+              .map((call) => copy.unrecordedCall(call.tool, call.moved_on))
+              .join(" ")}
+          </dd>
+        </>
+      )}
+    </dl>
   );
 }

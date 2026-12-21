@@ -139,7 +139,24 @@ pub(crate) async fn embedding_available(
 	Ok(Some(current))
 }
 
+/// The executing Agent version's private image collections and the pinned
+/// embedding that searches them, as the Run's authority reads them now.
+type References = (
+	aidash_domain::semantic::EmbeddingConfig,
+	Vec<(
+		aidash_domain::registry::bindings::QualifiedRef,
+		aidash_domain::registry::knowledge::ImageCollection,
+	)>,
+);
+
+fn reference_unavailable() -> Error {
+	Error::Invalid("reference embedding is unavailable; register a new agent version".into())
+}
+
 /// Search only the executing Agent version's private collection using its pinned model.
+/// The query embedding runs with no transaction open (ADR 0224): the
+/// collections and their authority are read again after it, and a change
+/// in between searches nothing.
 pub(crate) async fn reference_image_context(
 	access: &mut crate::authorization::access::Access,
 	store: &crate::store::Store,
@@ -147,6 +164,66 @@ pub(crate) async fn reference_image_context(
 	query: aidash_domain::semantic::EmbeddingInput<'_>,
 	limit: usize,
 ) -> Result<Option<Value>> {
+	use aidash_application::ports::semantic::embedding::PendingEmbedding;
+	use aidash_domain::registry::knowledge;
+	let Some((config, collections)) = reference_collections(access, store, run).await? else {
+		return Ok(None);
+	};
+	let mut lease = crate::semantic::service::Lease::Inherited(access);
+	let call = crate::semantic::service::prepare_embedding_input(
+		store,
+		&mut lease,
+		run.thread_id,
+		&config,
+		query,
+		crate::generation::embedding::Origin::ReferenceQuery(run.id),
+		None,
+	)
+	.await?;
+	lease.leave().await?;
+	let vector = Box::new(call).embed().await;
+	lease.rejoin(store).await?;
+	drop(lease);
+	let unchanged = match reference_collections(access, store, run).await? {
+		Some((now, found)) => {
+			now == config && serde_json::to_value(&found)? == serde_json::to_value(&collections)?
+		}
+		None => false,
+	};
+	if !unchanged {
+		return Err(reference_unavailable());
+	}
+	let vector = vector.map_err(Error::from).map_err(|error| match error {
+		Error::RemoteSemantic(aidash_domain::semantic::Failure::EmbeddingModelNotFound) => {
+			reference_unavailable()
+		}
+		other => other,
+	})?;
+	let agent = &run
+		.context
+		.binding_snapshot
+		.as_deref()
+		.ok_or_else(|| Error::Invalid("Run has no admitted Binding snapshot".into()))?
+		.agent;
+	let mut matches = Vec::new();
+	for (source, collection) in collections {
+		for found in collection.search(&agent.id, &agent.version, &vector, limit.min(8))? {
+			matches.push((source.clone(), found));
+		}
+	}
+	Ok(Some(Value::Array(
+		knowledge::rank_matches(matches, limit.min(8))
+			.into_iter()
+			.map(|(source, document)| serde_json::json!({"source":source, "document":document}))
+			.collect(),
+	)))
+}
+
+async fn reference_collections(
+	access: &mut crate::authorization::access::Access,
+	store: &crate::store::Store,
+	run: &crate::domain::Run,
+) -> Result<Option<References>> {
 	use aidash_domain::registry::{
 		bindings::{
 			AgentBindings,
@@ -168,9 +245,7 @@ pub(crate) async fn reference_image_context(
 	let Some(reference) = bindings.reference_embedding else {
 		return Ok(None);
 	};
-	let unavailable = || {
-		Error::Invalid("reference embedding is unavailable; register a new agent version".into())
-	};
+	let unavailable = reference_unavailable;
 	let current = embedding_available(access, &reference)
 		.await?
 		.ok_or_else(unavailable)?;
@@ -253,38 +328,7 @@ pub(crate) async fn reference_image_context(
 	}
 	let config: aidash_domain::semantic::EmbeddingConfig =
 		serde_json::from_value(approved.config.clone())?;
-	let vector = crate::semantic::service::embed_input(
-		store,
-		&mut crate::semantic::service::Lease::Inherited(access),
-		run.thread_id,
-		&config,
-		query,
-		crate::generation::embedding::Origin::ReferenceQuery(run.id),
-	)
-	.await
-	.map_err(|error| match error {
-		Error::RemoteSemantic(aidash_domain::semantic::Failure::EmbeddingModelNotFound) => {
-			unavailable()
-		}
-		other => other,
-	})?;
-	let mut matches = Vec::new();
-	for (source, collection) in collections {
-		for found in collection.search(
-			&snapshot.agent.id,
-			&snapshot.agent.version,
-			&vector,
-			limit.min(8),
-		)? {
-			matches.push((source.clone(), found));
-		}
-	}
-	Ok(Some(Value::Array(
-		knowledge::rank_matches(matches, limit.min(8))
-			.into_iter()
-			.map(|(source, document)| serde_json::json!({"source":source, "document":document}))
-			.collect(),
-	)))
+	Ok(Some((config, collections)))
 }
 #[derive(Clone)]
 pub struct PersonalAgents {

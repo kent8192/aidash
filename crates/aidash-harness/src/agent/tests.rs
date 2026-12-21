@@ -23,6 +23,7 @@ use aidash_domain::registry::bindings::{
 };
 use aidash_domain::registry::{EntityRef, Entry, rules};
 use aidash_domain::run_input::RunInput;
+use aidash_domain::run_state::{PersistedCapability, StateRequirements};
 use aidash_domain::tool::providers::core_descriptor;
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
@@ -111,6 +112,8 @@ struct State {
 	conversation_memory: bool,
 	source_receipts: bool,
 	source_volatility: Option<context::source::Volatility>,
+	/// The cache witness of the previous request, when one is stored.
+	previous_witness: Mutex<Option<aidash_domain::provider::cache::Snapshot>>,
 	deny_source: bool,
 	deny_source_after_dispatch: bool,
 	memory_value: Mutex<Value>,
@@ -204,6 +207,7 @@ struct State {
 	progress: Mutex<Vec<(InferenceAttemptId, Vec<InferenceProgress>)>>,
 	interruption: tokio::sync::watch::Sender<Option<InferenceInterruption>>,
 	deny_recheck: bool,
+	recheck_delay: Option<Duration>,
 	fail_append: bool,
 	/// Appends never complete, as when another transaction holds the Run row.
 	block_append: bool,
@@ -445,6 +449,25 @@ fn unexpected(operation: &str) -> ! {
 
 #[async_trait]
 impl ExecutionStore for Backend {
+	async fn previous_cache_request(
+		&self,
+		_: &Run,
+		_: Uuid,
+		_: aidash_domain::provider::usage::UsagePurpose,
+		_: Option<aidash_domain::model_call::Purpose>,
+	) -> Result<aidash_domain::provider::cache::Previous> {
+		use aidash_domain::provider::cache::{Baseline, Previous};
+		Ok(match self.0.previous_witness.lock().unwrap().clone() {
+			Some(snapshot) => Previous::Known(Box::new(Baseline {
+				attempt: Uuid::nil(),
+				elapsed_ms: 0,
+				snapshot,
+				input: None,
+				output: None,
+			})),
+			None => Previous::Gap,
+		})
+	}
 	async fn held_work_revision(&self, _: &Run) -> Result<Option<u64>> {
 		Ok(*self.0.held_work_revision.lock().unwrap())
 	}
@@ -1358,6 +1381,10 @@ impl ExecutionAuthority for Backend {
 	}
 	async fn recheck_inference(&self) -> Result<()> {
 		self.record("authority.recheck");
+		if let Some(delay) = self.0.recheck_delay {
+			tokio::time::sleep(delay).await;
+			self.record("authority.rechecked");
+		}
 		if self.0.deny_recheck {
 			Err(Error::Forbidden)
 		} else {
@@ -1813,6 +1840,9 @@ impl ModelProvider for Backend {
 		}
 		request.ensure_fits(self.0.summarizer_window).unwrap();
 		self.record("provider.infer");
+		if progress.cache_probe().is_some_and(|probe| probe.rebuild) {
+			self.record("provider.compatibility_rebuild");
+		}
 		self.0.requests.lock().unwrap().push(request);
 		if self.0.stall_provider.load(Ordering::SeqCst) {
 			std::future::pending::<()>().await;
@@ -1917,9 +1947,8 @@ fn fixture() -> Fixture {
 		ledger_worker_ready: true,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: Some(token),
-		lease_until: Some(now),
 		updated_at: now,
 	};
 	let backend = Backend(Arc::new(State {
@@ -1930,6 +1959,7 @@ fn fixture() -> Fixture {
 		conversation_memory: false,
 		source_receipts: false,
 		source_volatility: None,
+		previous_witness: Mutex::new(None),
 		deny_source: false,
 		deny_source_after_dispatch: false,
 		memory_value: Mutex::new(json!({"fact":"observed"})),
@@ -2014,6 +2044,7 @@ fn fixture() -> Fixture {
 		progress: Mutex::new(vec![]),
 		interruption: tokio::sync::watch::channel(None).0,
 		deny_recheck: false,
+		recheck_delay: None,
 		fail_append: false,
 		block_append: false,
 		cancel_inference: false,
@@ -2351,6 +2382,7 @@ async fn inference_failure_after_outage_wake_gets_its_first_retry(
 		fixture.run.recovery.retry = Some(aidash_domain::RetryState {
 			count: OUTAGE_RETRIES,
 			at: now,
+			waits: 0,
 		});
 	}
 	backend
@@ -2380,6 +2412,7 @@ async fn inference_failure_after_outage_wake_gets_its_first_retry(
 		waiting.recovery.retry = Some(aidash_domain::RetryState {
 			count: OUTAGE_RETRIES,
 			at: now,
+			waits: 0,
 		});
 		backend.persist(&waiting, "fixture.saved", None).unwrap();
 	}
@@ -4872,6 +4905,48 @@ async fn new_input_mid_stream_discards_the_attempt_and_replans_with_it(
 }
 
 #[rstest]
+#[case::permitted(false)]
+#[case::revoked(true)]
+#[tokio::test(start_paused = true)]
+async fn provider_finishing_during_a_recheck_preserves_usage_and_waits_for_authority(
+	fixture: Fixture,
+	#[case] revoked: bool,
+) {
+	let mut fixture = thinking(fixture);
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.recheck_delay = Some(Duration::from_secs(1));
+	state.deny_recheck = revoked;
+	fixture
+		.backend
+		.script(vec![Step::Sleep(Duration::from_millis(1500))]);
+
+	let result = advance_sources(&mut fixture).await;
+
+	let calls = fixture.backend.calls();
+	let reply = position(&calls, "provider.response");
+	assert!(position(&calls, "authority.recheck") < reply);
+	assert!(reply < position(&calls, "authority.rechecked"));
+	assert!(calls.contains(&"reservation.settle"));
+	let usage = fixture.backend.0.usage.lock().unwrap();
+	assert!(matches!(
+		usage.as_slice(),
+		[(_, Some(UsageOutcome::Completed(_)))]
+	));
+	if revoked {
+		assert!(matches!(result, Err(Error::Forbidden)));
+		assert_eq!(fixture.run.phase(), RunPhase::Thinking);
+		assert_eq!(
+			fixture.backend.outcomes(),
+			[[ProgressOutcome::Interrupted(InterruptionReason::Revoked)]]
+		);
+	} else {
+		result.unwrap();
+		assert_eq!(fixture.run.phase(), RunPhase::ToolCall);
+		assert_eq!(fixture.backend.outcomes(), [[ProgressOutcome::Accepted]]);
+	}
+}
+
+#[rstest]
 #[case::local(false, 1)]
 #[case::remote(true, 10)]
 #[tokio::test(start_paused = true)]
@@ -5618,9 +5693,8 @@ impl Scripted {
 			keys: Mutex::new(vec![]),
 		})
 	}
-	/// A core capability bound through its descriptor, as a deferred-exposure
-	/// Run binds it.
-	fn core_descriptor(operation: &str) -> Arc<Self> {
+	/// A core capability bound through its descriptor, with the given schema.
+	fn core_descriptor_with_schema(operation: &str, parameters: Value) -> Arc<Self> {
 		let contract = core_descriptor(NODE, operation)
 			.unwrap()
 			.declared_contract(QualifiedRef::builtin(NODE, operation))
@@ -5634,7 +5708,7 @@ impl Scripted {
 			specification: ToolSpec {
 				name: operation.into(),
 				description: "Core capability fixture".into(),
-				parameters: json!({"type":"object"}),
+				parameters,
 			},
 			contract,
 			external_target: None,
@@ -5644,6 +5718,9 @@ impl Scripted {
 			invocations: Mutex::new(0),
 			keys: Mutex::new(vec![]),
 		})
+	}
+	fn core_descriptor(operation: &str) -> Arc<Self> {
+		Self::core_descriptor_with_schema(operation, json!({"type":"object"}))
 	}
 	/// A tool bound from `descriptor` as `identity`, with the contract the
 	/// Binding admits: its identity is the descriptor's, never a built-in one.
@@ -8108,6 +8185,16 @@ async fn changed_skill_record_revision_reloads_only_the_skill_context(mut canoni
 	assert_eq!(count(&canonical, "source.memory"), 1);
 	let requests = canonical.backend.0.requests.lock().unwrap();
 	assert!(requests[1].instructions.contains("Pinned Skills: changed"));
+	drop(requests);
+	assert_eq!(count(&canonical, "provider.compatibility_rebuild"), 1);
+
+	// A second load of the same Skill bumps the revision without
+	// changing the prompt. The prefix must remain fully protected.
+	*canonical.backend.0.skill_revision.lock().unwrap() = Some(3);
+	canonical.run.step += 1;
+	assert!(advance_sources(&mut canonical).await.is_err());
+	assert_eq!(count(&canonical, "provider.infer"), 3);
+	assert_eq!(count(&canonical, "provider.compatibility_rebuild"), 1);
 }
 
 /// Fixed content that leaves less headroom than the Run-stable quota must
@@ -8633,6 +8720,171 @@ async fn fetched_sources_gain_delivery_only_after_an_accepted_exact_request(
 	let usage = canonical.backend.0.usage.lock().unwrap();
 	assert_eq!(receipt.accepted_inference, usage.last().unwrap().0.attempt);
 	assert_ne!(receipt.accepted_inference, usage.first().unwrap().0.attempt);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_pre_2014_witness_rebuilds_the_run_skill_envelope_once_before_dispatch(
+	mut canonical: Fixture,
+) {
+	use aidash_domain::provider::cache::Snapshot;
+	let text = "Release Skill summary rendered from its persisted contribution";
+	let mut contribution =
+		context::source::SourceContribution::from(context::source::SourceCandidate {
+			identity: context::source::CandidateIdentity {
+				source: QualifiedRef::builtin("aidash://node", "aidash.pdf"),
+				item: "registry_skills/aidash.pdf".into(),
+				revision: "sha256:pinned-release".into(),
+				range: None,
+			},
+			content: json!(text),
+			preview: text.into(),
+			provenance: vec![],
+			dependencies: vec![],
+			completeness: context::source::Completeness::Complete,
+			detail: None,
+			mandatory: false,
+		});
+	contribution.placement = Some(context::source::SourcePlacement {
+		slot: "registry_skills".into(),
+		pointer: String::new(),
+		volatility: Some(context::source::Volatility::Run),
+	});
+	canonical
+		.run
+		.context
+		.source_contributions
+		.push(contribution);
+	// The accepted request before the upgrade sealed the pinned rendering.
+	*canonical.backend.0.previous_witness.lock().unwrap() = Some(Snapshot::default());
+	assert!(advance_sources(&mut canonical).await.is_err());
+	{
+		let requests = canonical.backend.0.requests.lock().unwrap();
+		let sent = serde_json::to_string(&requests[0].context).unwrap();
+		assert!(sent.contains(text));
+		assert!(!sent.contains("sha256:pinned-release"));
+	}
+	assert_eq!(count(&canonical, "provider.compatibility_rebuild"), 1);
+	// Rollback boundary: before the provider saw the public envelope, the Run
+	// was saved requiring a Worker that renders it without pins.
+	assert_eq!(pinned_skill_rendering_saves(&canonical), 1);
+	let pending = canonical
+		.run
+		.worker_snapshot("execution.skill_rendering_pinned")
+		.unwrap()
+		.pending;
+	let requires = StateRequirements::from_pending(&pending).unwrap();
+	assert_eq!(
+		requires.unmet(PINNED_SKILL_WORKER),
+		["public_skill_rendering"]
+	);
+	assert!(requires.unmet(PersistedCapability::supported()).is_empty());
+
+	// That request's witness records the public rendering.
+	assert!(
+		canonical
+			.run
+			.context
+			.source_contributions
+			.iter()
+			.any(|item| item.identity.item == "registry_skills/aidash.pdf")
+	);
+	*canonical.backend.0.previous_witness.lock().unwrap() = Some(Snapshot {
+		public_skill_sources: true,
+		..Default::default()
+	});
+	canonical.run.step += 1;
+	assert!(advance_sources(&mut canonical).await.is_err());
+	assert_eq!(count(&canonical, "provider.infer"), 2);
+	assert_eq!(count(&canonical, "provider.compatibility_rebuild"), 1);
+	assert_eq!(pinned_skill_rendering_saves(&canonical), 1);
+	assert!(canonical.run.recovery.public_skill_rendering);
+}
+
+/// Every capability except the one Workers built before #2014 lack.
+const PINNED_SKILL_WORKER: &[PersistedCapability] = &[
+	PersistedCapability::PlacementWait,
+	PersistedCapability::ToolBatchState,
+	PersistedCapability::DegradedContext,
+	PersistedCapability::McpCallState,
+	PersistedCapability::McpSentRound,
+	PersistedCapability::ConnectionWait,
+	PersistedCapability::EventWait,
+	PersistedCapability::UnassignedAbandonment,
+	PersistedCapability::EarlyUnassignedAbandonment,
+	PersistedCapability::OutageWait,
+	PersistedCapability::OutageRetryState,
+	PersistedCapability::ExternalAgentAllowanceWait,
+];
+
+fn pinned_skill_rendering_saves(fixture: &Fixture) -> usize {
+	fixture
+		.backend
+		.0
+		.writes
+		.lock()
+		.unwrap()
+		.iter()
+		.filter(|(event, saved)| {
+			event == "execution.skill_rendering_pinned" && saved.recovery.public_skill_rendering
+		})
+		.count()
+}
+
+/// The marker is durable before dispatch: if it cannot be saved, no provider
+/// sees the public envelope. A Run without Skill sources never needs it.
+#[rstest]
+#[tokio::test]
+async fn a_public_skill_envelope_is_never_sent_before_its_rollback_marker_is_saved(
+	mut canonical: Fixture,
+) {
+	assert!(advance_sources(&mut canonical).await.is_err());
+	assert_eq!(count(&canonical, "provider.infer"), 1);
+	assert_eq!(pinned_skill_rendering_saves(&canonical), 0);
+	assert!(!canonical.run.recovery.public_skill_rendering);
+
+	let mut contribution =
+		context::source::SourceContribution::from(context::source::SourceCandidate {
+			identity: context::source::CandidateIdentity {
+				source: QualifiedRef::builtin("aidash://node", "aidash.pdf"),
+				item: "registry_skills/aidash.pdf".into(),
+				revision: "sha256:pinned-release".into(),
+				range: None,
+			},
+			content: json!("Release Skill summary"),
+			preview: "Release Skill summary".into(),
+			provenance: vec![],
+			dependencies: vec![],
+			completeness: context::source::Completeness::Complete,
+			detail: None,
+			mandatory: false,
+		});
+	contribution.placement = Some(context::source::SourcePlacement {
+		slot: "registry_skills".into(),
+		pointer: String::new(),
+		volatility: Some(context::source::Volatility::Run),
+	});
+	canonical
+		.run
+		.context
+		.source_contributions
+		.push(contribution);
+	*canonical.backend.0.failing_save.lock().unwrap() = Some("execution.skill_rendering_pinned");
+	canonical.run.step += 1;
+	assert!(advance_sources(&mut canonical).await.is_err());
+	assert_eq!(count(&canonical, "provider.infer"), 1);
+	assert!(
+		canonical
+			.backend
+			.0
+			.requests
+			.lock()
+			.unwrap()
+			.iter()
+			.all(|request| !serde_json::to_string(&request.context)
+				.unwrap()
+				.contains("Release Skill summary"))
+	);
 }
 
 #[rstest]
@@ -9315,6 +9567,290 @@ async fn handoff_waits_for_its_entry_point_without_inference(
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
 }
 
+fn pinned_goal_propose(run: &mut Run, schema_kind: &str, schema: Value) -> Arc<Scripted> {
+	use aidash_domain::tool::conductor::{ID, PLAYBOOK_VERSION, REGISTRY_VERSION, VERSION};
+	let (agent, version) = match schema_kind {
+		"legacy_1_0_0" => (REGISTRY_VERSION, "1.0.0"),
+		"legacy_1_1_0" | "uncompilable_legacy" => (REGISTRY_VERSION, "1.1.0"),
+		"uncompilable_exact" => (PLAYBOOK_VERSION, "1.2.0"),
+		_ => (VERSION, "1.3.0"),
+	};
+	run.agent_id = ID.into();
+	run.agent_version = agent.into();
+	let mut identity = QualifiedRef::builtin(NODE, "goal_propose");
+	identity.version = version.into();
+	let descriptor = core_descriptor(NODE, "goal_propose").unwrap();
+	let mut snapshot = DeferredSnapshot::default();
+	snapshot.bind(
+		identity.clone(),
+		"tool",
+		"Goal",
+		json!(descriptor),
+		Some("goal_propose"),
+		BindingOrigin::Explicit,
+	);
+	snapshot.bindings[0].definition.schema = schema.clone();
+	let mut snapshot = snapshot.snapshot();
+	snapshot.agent.id = ID.into();
+	snapshot.agent.version = agent.into();
+	let definition = snapshot.definitions.last_mut().unwrap();
+	definition.identity = snapshot.agent.clone();
+	definition.definition.id = ID.into();
+	definition.definition.version = agent.into();
+	definition
+		.definition
+		.config
+		.as_object_mut()
+		.unwrap()
+		.remove("exposure");
+	run.context.binding_snapshot = Some(Box::new(snapshot));
+	Scripted::bound(
+		&descriptor,
+		identity,
+		ToolSpec {
+			name: "goal_propose".into(),
+			description: "Goal".into(),
+			parameters: schema,
+		},
+	)
+}
+
+/// #1312: incomplete or blank `goal_propose` calls are rejected before a
+/// capability approval request is created, including under pinned 1.0.0 and
+/// uncompilable schemas, and a valid follow-up call still reaches approval.
+#[rstest]
+#[case::legacy_1_0_0_empty_saved_topology(
+	"legacy_1_0_0",
+	json!({"goal":"Check the report.","saved_topology":{"id":"","version":""}}),
+	json!({"goal":"Check the report."}),
+	"/saved_topology"
+)]
+#[case::legacy_1_1_0_empty_saved_topology(
+	"legacy_1_1_0",
+	json!({"goal":"Check the report.","saved_topology":{"id":"","version":""}}),
+	json!({"goal":"Check the report.","saved_topology":null}),
+	"/saved_topology"
+)]
+#[case::legacy_1_0_0_whitespace_saved_topology(
+	"legacy_1_0_0",
+	json!({"goal":"Check the report.","saved_topology":{"id":"   ","version":"1.2.3"}}),
+	json!({"goal":"Check the report."}),
+	"/saved_topology/id"
+)]
+#[case::legacy_1_0_0_whitespace_goal(
+	"legacy_1_0_0",
+	json!({"goal":"   "}),
+	json!({"goal":"Check the report."}),
+	"/goal"
+)]
+#[case::uncompilable_current_rejects_legacy(
+	"uncompilable",
+	json!({"goal":"Check.","saved_topology":{"id":"review","version":"1.2.3"}}),
+	json!({"goal":"Check.","playbooks":[{"id":"review"}]}),
+	"/saved_topology"
+)]
+#[case::uncompilable_legacy_rejects_current(
+	"uncompilable_legacy",
+	json!({"goal":"Check.","playbooks":[{"id":"review","version":"1.2.3"}]}),
+	json!({"goal":"Check.","saved_topology":{"id":"review","version":"1.2.3"}}),
+	"/playbooks"
+)]
+#[case::uncompilable_exact_rejects_implicit(
+	"uncompilable_exact",
+	json!({"goal":"Check.","playbooks":[{"id":"review"}]}),
+	json!({"goal":"Check.","playbooks":[{"id":"review","version":"1.2.3"}]}),
+	"/playbooks/0"
+)]
+#[case::uncompilable_empty_saved_topology(
+	"uncompilable_legacy",
+	json!({"goal":"Check the report.","saved_topology":{"id":"","version":""}}),
+	json!({"goal":"Check the report.","saved_topology":null}),
+	"/saved_topology"
+)]
+#[case::uncompilable_whitespace_goal(
+	"uncompilable",
+	json!({"goal":"   "}),
+	json!({"goal":"Check the report."}),
+	"/goal"
+)]
+#[case::uncompilable_empty_playbooks(
+	"uncompilable",
+	json!({"goal":"Check.","playbooks":[{"id":"","version":""}]}),
+	json!({"goal":"Check."}),
+	"/playbooks/0"
+)]
+#[case::current_whitespace_goal(
+	"current_1_3_0",
+	json!({"goal":"   "}),
+	json!({"goal":"Check the report."}),
+	"/goal"
+)]
+#[case::current_empty_playbooks(
+	"current_1_3_0",
+	json!({"goal":"Check.","playbooks":[{"id":"","version":""}]}),
+	json!({"goal":"Check."}),
+	"/playbooks/0"
+)]
+#[tokio::test]
+async fn goal_propose_rejects_invalid_arguments_before_approval_and_recovers(
+	mut fixture: Fixture,
+	#[case] schema_kind: &str,
+	#[case] invalid_arguments: Value,
+	#[case] valid_arguments: Value,
+	#[case] expected_field: &str,
+) {
+	let schema = match schema_kind {
+		"legacy_1_0_0" => {
+			let specs: Value = serde_json::from_str(include_str!(
+				"../../../aidash-application/src/registry/system/legacy/conducted_tool_specs.json"
+			))
+			.unwrap();
+			specs["goal_propose"]["parameters"].clone()
+		}
+		"legacy_1_1_0" => {
+			let spec: Value = serde_json::from_str(include_str!(
+				"../../../aidash-application/src/registry/system/legacy/goal_propose_1_1_0.json"
+			))
+			.unwrap();
+			spec["parameters"].clone()
+		}
+		"uncompilable" | "uncompilable_legacy" | "uncompilable_exact" => {
+			json!({"type":"no-such-type"})
+		}
+		"current_1_3_0" => {
+			aidash_application::tools::builtins()["goal_propose"]
+				.specification()
+				.parameters
+		}
+		other => unreachable!("unknown schema kind: {other}"),
+	};
+	let child = Uuid::new_v4();
+	let tool = pinned_goal_propose(&mut fixture.run, schema_kind, schema);
+	*tool.outputs.lock().unwrap() = [json!({"task_id":child,"wait_seconds":3600})].into();
+	let backend = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	backend.custom.insert("goal_propose".into(), tool.clone());
+	backend.scoped = true;
+	backend.permit_tools = true;
+	backend
+		.tool_call_approvals
+		.get_mut()
+		.unwrap()
+		.push_back(ToolCallApproval::Approved { approval_id: None });
+
+	// Turn 1: invalid call must be refused before any approval request.
+	respond(
+		&mut fixture.run,
+		vec![call("bad", "goal_propose", invalid_arguments)],
+	);
+	advance_sources(&mut fixture).await.unwrap();
+	assert!(
+		fixture
+			.backend
+			.0
+			.tool_call_requests
+			.lock()
+			.unwrap()
+			.is_empty(),
+		"invalid goal_propose must create zero approval requests"
+	);
+	assert_eq!(tool.invocations(), 0);
+	assert_ne!(fixture.run.phase(), RunPhase::Failed);
+	let error = fixture
+		.run
+		.context
+		.events()
+		.find_map(|event| match event {
+			ContextEvent::Tool { result, .. } => result["error"].as_str().map(str::to_owned),
+			_ => None,
+		})
+		.expect("model receives invalid-argument error");
+	assert!(
+		error.contains("invalid arguments:") && error.contains(expected_field),
+		"{error}"
+	);
+
+	// Turn 2: corrected call reaches normal approval and handoff path.
+	respond(
+		&mut fixture.run,
+		vec![call("good", "goal_propose", valid_arguments)],
+	);
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(
+		fixture.backend.0.tool_call_requests.lock().unwrap().len(),
+		1
+	);
+	assert_eq!(tool.invocations(), 1);
+	assert_eq!(fixture.run.recovery.handoff_task, Some(child));
+}
+
+#[rstest]
+#[case::legacy_latest(
+	"legacy_1_0_0",
+	json!({"goal":"Check the report.","saved_topology":{"id":"review","version":"latest"}})
+)]
+#[case::legacy_saved_topology(
+	"legacy_1_0_0",
+	json!({"goal":"Check the report.","saved_topology":{"id":"review","version":"1.2.3"}})
+)]
+#[case::playbook_implicit(
+	"current_1_3_0",
+	json!({"goal":"Check the report.","playbooks":[{"id":"review"}]})
+)]
+#[case::playbook_latest(
+	"current_1_3_0",
+	json!({"goal":"Check the report.","playbooks":[{"id":"review","version":"latest"}]})
+)]
+#[case::playbook_exact(
+	"current_1_3_0",
+	json!({"goal":"Check the report.","playbooks":[{"id":"review","version":"1.2.3"}]})
+)]
+#[tokio::test]
+async fn goal_propose_with_valid_reference_still_requests_approval(
+	mut fixture: Fixture,
+	#[case] schema_kind: &str,
+	#[case] arguments: Value,
+) {
+	let schema = match schema_kind {
+		"legacy_1_0_0" => {
+			let specs: Value = serde_json::from_str(include_str!(
+				"../../../aidash-application/src/registry/system/legacy/conducted_tool_specs.json"
+			))
+			.unwrap();
+			specs["goal_propose"]["parameters"].clone()
+		}
+		"current_1_3_0" => {
+			aidash_application::tools::builtins()["goal_propose"]
+				.specification()
+				.parameters
+		}
+		other => unreachable!("unknown schema kind: {other}"),
+	};
+	let child = Uuid::new_v4();
+	let tool = pinned_goal_propose(&mut fixture.run, schema_kind, schema);
+	*tool.outputs.lock().unwrap() = [json!({"task_id":child,"wait_seconds":3600})].into();
+	let backend = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	backend.custom.insert("goal_propose".into(), tool.clone());
+	backend.scoped = true;
+	backend.permit_tools = true;
+	backend
+		.tool_call_approvals
+		.get_mut()
+		.unwrap()
+		.push_back(ToolCallApproval::Approved { approval_id: None });
+
+	respond(
+		&mut fixture.run,
+		vec![call("valid", "goal_propose", arguments)],
+	);
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(
+		fixture.backend.0.tool_call_requests.lock().unwrap().len(),
+		1
+	);
+	assert_eq!(tool.invocations(), 1);
+	assert_eq!(fixture.run.recovery.handoff_task, Some(child));
+}
+
 /// #1271 decision 16: a Conductor woken while its hand-over is out, whose
 /// wait resumes thinking, answers the person and sleeps again. Its reply is
 /// not the final answer, and the hand-over stays out.
@@ -9395,7 +9931,9 @@ fn only_trusted_consecutive_agent_refusals_cause_a_repeat_pause(mut fixture: Fix
 	assert_eq!(run.control, RunControl::Active);
 	observe_tool_result(run, &call, &mut error.clone(), true);
 	assert_eq!(run.control, RunControl::Paused);
-	assert!(run.error.as_deref().unwrap().contains("Repeat Pause"));
+	let wait = run.causes.current_wait.as_ref().unwrap();
+	assert_eq!(wait.kind, aidash_domain::run_state::WaitKind::Person);
+	assert!(wait.detail.contains("Repeat Pause"));
 }
 
 fn plan_activity(
@@ -9547,4 +10085,66 @@ async fn a_team_wait_without_news_keeps_its_first_ceiling(mut fixture: Fixture) 
 	assert!(fixture.run.recovery.team_wait);
 	let (event, _) = last_write(&fixture);
 	assert_eq!(event, "execution.waiting_for_team");
+}
+
+#[rstest]
+#[case::member(false)]
+#[case::handoff(true)]
+#[tokio::test]
+async fn mixed_wait_keeps_the_unfinished_watch(
+	mut fixture: Fixture,
+	#[case] handoff_finished: bool,
+) {
+	let member = Uuid::new_v4();
+	let child = Uuid::new_v4();
+	let finished = if handoff_finished { child } else { member };
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	fixture.run.recovery.team_wait = true;
+	fixture.run.recovery.team_tasks = vec![member];
+	fixture.run.recovery.handoff_task = Some(child);
+	fixture.run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+		wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
+		cursor: 2,
+		resume: ResumeState::Thinking(ThinkingState::default()),
+	}));
+	fixture
+		.backend
+		.0
+		.workspace_events
+		.lock()
+		.unwrap()
+		.push(ThreadEvent {
+			thread_id: None,
+			completion_message_id: None,
+			generation: 3,
+			task_id: finished,
+			status: "FAILED".into(),
+			outcome: None,
+			outcome_reason: None,
+			duty_event: None,
+		});
+
+	advance_sources(&mut fixture).await.unwrap();
+
+	let (event, saved) = last_write(&fixture);
+	assert_eq!(event, "execution.resumed");
+	assert!(matches!(saved.state, RunState::Thinking(_)));
+	assert_eq!(saved.recovery.team_wait, handoff_finished);
+	assert_eq!(
+		saved.recovery.team_tasks,
+		if handoff_finished {
+			vec![member]
+		} else {
+			vec![]
+		}
+	);
+	assert_eq!(
+		saved.recovery.handoff_task,
+		(!handoff_finished).then_some(child)
+	);
+	assert_eq!(saved.recovery.thread_event_cursor, Some(3));
+	assert!(saved.context.events().any(|event| matches!(event,
+		ContextEvent::Evidence { items } if items.iter().any(|item|
+			item.content[0]["task_id"] == json!(finished) && item.content[0]["status"] == "FAILED")
+	)));
 }

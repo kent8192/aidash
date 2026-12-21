@@ -51,7 +51,7 @@ const MAX_NOTICE_LIMIT: usize = 1_048_576;
 
 /// Liveness classification of a persistent external seat (`OpenRequestKind::ExternalMember`).
 ///
-/// Lease timestamps (`lease_until`, `lease_owner`) are intentionally ignored so an
+/// Leases (`lease_owner` and its `run_leases` clock) are intentionally ignored so an
 /// expired lease awaiting recovery is never misclassified as ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SeatLiveness {
@@ -768,11 +768,10 @@ async fn request_missing_replies_inner(
 			.as_ref()
 			.map(|(seq, dedup, trace)| (*seq, dedup.as_str(), *trace));
 		notify_run_caused(store, tx, run.id, &content, key.clone(), cause).await?;
-		if store.keyed_asks_enabled()
-			&& RunInput::for_run(&mut **tx, run.id)
-				.await?
-				.iter()
-				.any(|input| input.idempotency_key == key)
+		if RunInput::for_run(&mut **tx, run.id)
+			.await?
+			.iter()
+			.any(|input| input.idempotency_key == key)
 		{
 			AskDelivery {
 				queue: item.queue.clone(),
@@ -1453,7 +1452,7 @@ async fn recheck_inner(
 		{
 			continue;
 		}
-		let receiver = RunInput::queue_receiver(&mut **access.tx, new_run_id).await?;
+		let receiver = RunInput::inbox_receiver(&mut **access.tx, new_run_id).await?;
 		if crate::apps::execution::services::input_ledger::closing(&receiver) {
 			continue;
 		}
@@ -1510,18 +1509,16 @@ async fn recheck_inner(
 					limit,
 				)
 				.await?;
-				if f.store.keyed_asks_enabled() {
-					let mut delivery = AskDelivery::initial(
-						&queue_name,
-						&item_id,
-						&req.request_id,
-						&req.target,
-						target_task_id,
-						ask_msg.id,
-					);
-					delivery.delivery_kind = DeliveryKind::Redeliver;
-					delivery.record(&mut **access.tx, new_run_id, &key).await?;
-				}
+				let mut delivery = AskDelivery::initial(
+					&queue_name,
+					&item_id,
+					&req.request_id,
+					&req.target,
+					target_task_id,
+					ask_msg.id,
+				);
+				delivery.delivery_kind = DeliveryKind::Redeliver;
+				delivery.record(&mut **access.tx, new_run_id, &key).await?;
 				crate::apps::identity::services::run_inputs::publish(
 					&mut **access.tx,
 					ask_msg.thread_id,

@@ -16,6 +16,7 @@ publish = false
 license = "BUSL-1.1"
 
 [workspace.dependencies]
+aidash-runner-protocol = { path = "../crates/aidash-runner-protocol" }
 aidash-domain = { path = "../crates/aidash-domain" }
 aidash-application = { path = "../crates/aidash-application" }
 aidash-integrations = { path = "../crates/aidash-integrations", default-features = false }

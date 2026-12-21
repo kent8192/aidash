@@ -65,10 +65,24 @@ pub(in crate::database) struct Remembering {
 	pub(super) memory: Arc<Fences>,
 	checkpoints: Vec<Checkpoint>,
 	marks: Vec<Arc<AtomicBool>>,
+	/// When the transaction began and which operation opened it (#1847).
+	opened: std::time::Instant,
+	operation: &'static str,
+	/// Counts this transaction against the flow that opened it until it ends.
+	_held: crate::database::held::Held,
+	/// Counts this transaction toward its task's open transactions until it
+	/// commits, rolls back or drops (ADR 0224). It travels with the executor,
+	/// so an executor moved out by `into_executor` stays counted.
+	held: Option<crate::database::provider_io::Held>,
 }
 
 #[derive(Default)]
 struct Status {
+	/// The transaction's `application_name`, reported with lock refusals.
+	application_name: String,
+	/// Where to sample the holder of a refused row: the pool and the scope
+	/// the transaction was opened in.
+	sampler: Option<(super::Pool, aidash_application::tenancy::TenancyScope)>,
 	in_flight: bool,
 	aborted_by: Option<DatabaseError>,
 }
@@ -100,6 +114,18 @@ impl Status {
 		if let Err(error) = &result
 			&& let Some(database) = error.database_error()
 		{
+			if let Some(code @ ("55P03" | "40P01")) = database.code() {
+				crate::database::contention::refused(
+					code,
+					&database.to_string(),
+					&self.application_name,
+				);
+				if let (Some((table, row)), Some((pool, scope))) =
+					(crate::database::contention::locking_row(), &self.sampler)
+				{
+					crate::database::contention::sample_holder(pool, scope, table, row);
+				}
+			}
 			if database.code() == Some("25P02")
 				&& let Some(first) = &self.aborted_by
 			{
@@ -157,7 +183,27 @@ impl Remembering {
 			checkpoints: Vec::new(),
 			marks: Vec::new(),
 			recovery: None,
+			opened: std::time::Instant::now(),
+			operation: crate::database::contention::current(),
+			_held: crate::database::held::Held::open(),
+			held: None,
 		}
+	}
+
+	/// Name the transaction for lock refusal reports (#1847).
+	pub(in crate::database) fn name(
+		&mut self,
+		application_name: String,
+		pool: super::Pool,
+		scope: aidash_application::tenancy::TenancyScope,
+	) {
+		self.status.application_name = application_name;
+		self.status.sampler = Some((pool, scope));
+	}
+
+	/// Start counting this transaction for the task that opened it.
+	pub(in crate::database) fn hold(&mut self) {
+		self.held = Some(crate::database::provider_io::Held::enter());
 	}
 
 	/// Bind the writer policy to this PostgreSQL transaction before lending
@@ -222,14 +268,23 @@ impl Remembering {
 	// Native, erased and both ORM entry points terminate here. No durable
 	// pre-commit work is safe once a statement has failed or been cancelled.
 	pub(super) async fn finish(self: Box<Self>) -> crate::Result<()> {
+		let (operation, opened) = (self.operation, self.opened);
 		let prepared = self.prepare().await;
 		if let Err(cause) = prepared {
 			if let Err(error) = self.inner.rollback().await {
 				tracing::warn!(%error, "rolling back an aborted transaction failed");
 			}
+			crate::database::contention::finished(operation, opened, "rollback");
 			return Err(cause);
 		}
-		Ok(self.publish_and_commit().await?)
+		let committed = self.publish_and_commit().await;
+		let outcome = if committed.is_ok() {
+			"commit"
+		} else {
+			"rollback"
+		};
+		crate::database::contention::finished(operation, opened, outcome);
+		Ok(committed?)
 	}
 
 	pub(super) fn ensure_usable(&self) -> crate::Result<()> {
@@ -511,6 +566,7 @@ impl TransactionExecutor for Remembering {
 		self.finish().await.map_err(framework)
 	}
 	async fn rollback(self: Box<Self>) -> Result<()> {
+		crate::database::contention::finished(self.operation, self.opened, "rollback");
 		self.inner.rollback().await
 	}
 	async fn savepoint(&mut self, name: &str) -> Result<()> {

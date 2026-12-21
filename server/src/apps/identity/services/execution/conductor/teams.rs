@@ -109,13 +109,45 @@ pub(crate) async fn persist(access: &mut Access, root: Uuid, state: &mut Saved) 
 }
 
 pub(super) async fn root_is_open(access: &mut Access, root: Uuid) -> Result<bool> {
-	root_available(access, root, false, false).await
+	root_available(access, root, false, false, None).await
 }
 
 /// A modifying pass may already hold a Run, including the original
 /// Conductor. Read-only history checks never acquire this lock.
 pub(super) async fn lock_open_root(access: &mut Access, root: Uuid) -> Result<bool> {
-	root_available(access, root, false, true).await
+	root_available(access, root, false, true, None).await
+}
+
+pub(super) async fn lock_open_root_until(
+	access: &mut Access,
+	root: Uuid,
+	deadline: tokio::time::Instant,
+) -> Result<bool> {
+	root_available(access, root, false, true, Some(deadline)).await
+}
+
+async fn limit_root_lock(
+	access: &mut Access,
+	deadline: Option<tokio::time::Instant>,
+) -> Result<()> {
+	if let Some(deadline) = deadline {
+		let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+		if left.as_millis() == 0 {
+			return Err(Error::SweepBusy("judge settlement deadline"));
+		}
+		crate::database::authority_change::limit_locks(
+			&mut **access.tx,
+			// Keep time for rollback and durable revocation. Use the sweep
+			// minimum when setup already consumed the waiting allowance.
+			left.saturating_sub(std::time::Duration::from_millis(40))
+				.clamp(
+					std::time::Duration::from_millis(1),
+					std::time::Duration::from_millis(150),
+				),
+		)
+		.await?;
+	}
+	Ok(())
 }
 
 async fn root_available(
@@ -123,6 +155,7 @@ async fn root_available(
 	root: Uuid,
 	include_closed: bool,
 	lock: bool,
+	deadline: Option<tokio::time::Instant>,
 ) -> Result<bool> {
 	let mut query = Query::select();
 	query
@@ -135,9 +168,16 @@ async fn root_available(
 		query.and_where(Expr::col("closed_at").is_null());
 	}
 	if lock {
-		query
-			.lock(reinhardt::query::LockType::NoKeyUpdate)
-			.lock_behavior(reinhardt::query::LockBehavior::Nowait);
+		// Card writers wait their turn on the Card's head (ADR 0222), then on
+		// the Thread row that Task triggers still lock until #1847's PR 4.
+		limit_root_lock(access, deadline).await?;
+		if !crate::apps::execution::models::CardHead::lock(&mut **access.tx, root).await? {
+			return Ok(false);
+		}
+		limit_root_lock(access, deadline).await?;
+		// The Card head above already serializes this Card's writers.
+		// lock-wait: the Thread row is held only by short Task writes.
+		query.lock(reinhardt::query::LockType::NoKeyUpdate);
 	}
 	Ok(native::query(&query.to_string(PostgresQueryBuilder))
 		.fetch_optional(&mut **access.tx)
@@ -148,7 +188,7 @@ async fn root_available(
 /// The last return can close the Card while the submitter is still
 /// inspecting its manifest. Only existing, authorized Runs can read history.
 pub(crate) async fn require_delivery_history(access: &mut Access, root: Uuid) -> Result<()> {
-	if !root_available(access, root, true, false).await? {
+	if !root_available(access, root, true, false, None).await? {
 		return Err(Error::Forbidden);
 	}
 	let context = access.context.clone();
@@ -278,6 +318,19 @@ pub(super) async fn link(
 	Ok(id)
 }
 
+pub(super) async fn require_replaceable(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	run: Uuid,
+) -> Result<()> {
+	let current = crate::apps::execution::models::RunInput::queue_receiver(tx, run).await?;
+	if crate::apps::execution::repositories::interventions::protected(tx, &current, false).await? {
+		return Err(Error::Conflict(
+			"A protected Participant needs a human decision before replacement.".into(),
+		));
+	}
+	Ok(())
+}
+
 /// End a Participant's Task that a Topology change replaced or removed (#1384
 /// decision 5). Cancelling the Run alone left the Task RUNNING, so it never
 /// Folded, never pruned and kept its volume. A completed Task keeps its status.
@@ -292,6 +345,13 @@ pub(super) async fn end_replaced_task_in(
 	store: &crate::store::Store,
 	id: Uuid,
 ) -> Result<()> {
+	if crate::apps::execution::repositories::interventions::task_protected(&mut **tx, id, false)
+		.await?
+	{
+		return Err(Error::Conflict(
+			"A protected Participant cannot be removed.".into(),
+		));
+	}
 	let task: aidash_domain::Task = crate::database::query_as(
 		&Query::select()
 			.column(reinhardt::query::ColumnRef::Asterisk)
@@ -698,6 +758,9 @@ async fn conduct_inner(
 					{
 						continue;
 					}
+					if let Some(run) = member.run {
+						require_replaceable(&mut **management.access.tx, run).await?;
+					}
 					if runtime.work.unfinished(id)
 						|| (member.run.is_none()
 							&& generation_pending(management.access, member.task).await?)
@@ -859,6 +922,7 @@ async fn conduct_inner(
 			if let Some(old_member) = runtime.members.remove(&id)
 				&& let Some(old_run) = old_member.run
 			{
+				require_replaceable(&mut **management.access.tx, old_run).await?;
 				f.store
 					.control_in(
 						&mut management.access.tx,
@@ -972,6 +1036,7 @@ async fn conduct_inner(
 	runtime.members = members;
 	Box::pin(handoff.authorize(management.access, run, &runtime, &replaced, fresh)).await?;
 	for member_run in outgoing {
+		require_replaceable(&mut **management.access.tx, member_run).await?;
 		f.store
 			.control_in(
 				&mut management.access.tx,
@@ -1044,6 +1109,7 @@ async fn conduct_inner(
 		subnode: subnode.map(|s| s.id),
 		stream: Some(super::journal::stream(&mut **management.access.tx, task.thread_id).await?),
 		state: prior_state,
+		pending_stop_effects: false,
 		runtime,
 	};
 	let departed: Vec<_> = state
@@ -1847,10 +1913,7 @@ pub(super) async fn deliver_queue_notice(
 			state.cause(),
 		)
 		.await?;
-		if store.keyed_asks_enabled() {
-			work_queues::expert::AskDelivery::bind_initial(&mut **tx, run, &key, member.task)
-				.await?;
-		}
+		work_queues::expert::AskDelivery::bind_initial(&mut **tx, run, &key, member.task).await?;
 		None
 	} else {
 		let message = Message::publish_message(
@@ -3164,8 +3227,7 @@ async fn participate_inner(
 	let request_key = format!("team-request:{key}");
 	let request =
 		(op == "topology_request").then(|| Message::keyed_id(run.thread_id, &request_key));
-	let ask_id =
-		(op == "ask" && f.store.keyed_asks_enabled()).then(|| ask_request_id(run.id, &key));
+	let ask_id = (op == "ask").then(|| ask_request_id(run.id, &key));
 	let mut post_body = text.to_owned();
 	let route = match op {
 		"ask" => {
@@ -3340,15 +3402,12 @@ async fn participate_inner(
 		_ => return Err(Error::Forbidden),
 	};
 	let (event, mut notices) = state
-		.append_with_policy(
+		.append(
 			&mut **access.tx,
 			JournalChange::Routed(route),
 			key.clone(),
 			Some(run.task_id),
 			chrono::Utc::now(),
-			topology::journal::AdmissionPolicy {
-				keyed_asks: f.store.keyed_asks_enabled(),
-			},
 		)
 		.await?;
 	if let JournalChange::Refused(reason) = &event.change {
@@ -4009,7 +4068,7 @@ async fn admit_notice(
 	message: &aidash_domain::Message,
 	key: &str,
 ) -> Result<()> {
-	let receiver = RunInput::queue_receiver(&mut **access.tx, run).await?;
+	let receiver = RunInput::inbox_receiver(&mut **access.tx, run).await?;
 	let limit = match f.run_message_limit(&receiver).await {
 		// Applying a saved team and handing it work can admit the receiver
 		// in this transaction, before other connections can read its Run.
@@ -4106,6 +4165,7 @@ pub(crate) async fn generated(
 		};
 	}
 	if state.runtime.stopped.is_some() {
+		require_replaceable(&mut **access.tx, id).await?;
 		// The team was stopped while this seat awaited generation: the new
 		// Run ends at once instead of starting work for a stopped Card (#1408).
 		f.store
@@ -4134,10 +4194,7 @@ pub(crate) async fn generated(
 		.fetch_one(&mut **access.tx)
 		.await?;
 		admit_notice(access, f, id, &message, &key).await?;
-		if f.store.keyed_asks_enabled() {
-			work_queues::expert::AskDelivery::bind_initial(&mut **access.tx, id, &key, task)
-				.await?;
-		}
+		work_queues::expert::AskDelivery::bind_initial(&mut **access.tx, id, &key, task).await?;
 	}
 	state
 		.change(
@@ -4458,6 +4515,7 @@ mod tests {
 			subnode: None,
 			stream: None,
 			state: topology::journal::State::default(),
+			pending_stop_effects: false,
 			runtime: Runtime::default(),
 		}
 	}

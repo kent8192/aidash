@@ -321,7 +321,7 @@ async fn until_phase(scenario: &Scenario, phase: RunPhase) -> Run {
 			!run.phase().is_terminal(),
 			"{:?}: {:?}",
 			run.phase(),
-			run.error
+			run.causes
 		);
 		tick(&worker).await;
 	}
@@ -978,6 +978,54 @@ async fn the_conductor_cannot_replace_the_playbook_the_requester_chose(
 
 // -------------------------------------------------------- approvals and edits
 
+#[rstest::rstest]
+#[tokio::test]
+async fn goal_propose_1_0_0_latest_keeps_the_requesters_pin_after_approval(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let arguments = json!({"goal":"Check the report.","saved_topology":{"id":"report-team","version":"latest"}});
+	let scenario = Scenario::start(
+		&fixture,
+		false,
+		vec![call("goal_propose", arguments.clone())],
+		Start::Requester(document()),
+	)
+	.await;
+	scenario.pin_conductor_tools("0.1.5", Some("1.0.0")).await;
+	require_call_approval(&scenario).await;
+	let admin = common::BrowserMapping::new(&scenario.runtime, "acme", "alice").await;
+	let (status, mode) = admin
+		.send(
+			"PUT",
+			&format!("/api/threads/{}/approval-mode", scenario.thread),
+			json!({"mode":"manual"}),
+		)
+		.await;
+	assert_eq!(status, 200, "{mode}");
+	let waiting = scenario
+		.advance_until(|run| common::awaited_tool_call(run).is_some())
+		.await;
+	let (approval, pending) = common::awaited_tool_call(&waiting).unwrap();
+	assert_eq!(pending.name, "goal_propose");
+	assert_eq!(pending.arguments, arguments);
+	assert!(scenario.card().await["conductor"]["goal"]["goal"].is_null());
+	let (status, decided) =
+		common::decide_tool_call(&scenario.app, &scenario.token, approval, "allow_once").await;
+	assert_eq!(status, 200, "{decided}");
+	scenario.advance_until(|run| run.recovery.team_wait).await;
+	let card = scenario.card().await;
+	let books = &card["task_plan"]["playbooks"];
+	assert_eq!(books["use"], "as_written", "{card}");
+	assert_eq!(books["items"][0]["id"], "report-team", "{card}");
+	assert_eq!(books["items"][0]["version"], "1.0.0", "{card}");
+	assert_eq!(
+		card["topology"]["document"]["participants"],
+		document()["participants"]
+	);
+}
+
 /// The requester refuses the approval the Conductor's Goal needs: no Goal is
 /// written and no team is made. Allowing it once writes the Goal.
 #[rstest::rstest]
@@ -1317,6 +1365,119 @@ async fn a_participant_that_could_not_do_its_work_wakes_the_conductor(
 	assert!(
 		script_is_consumed(&scenario),
 		"the failed Participant never woke the Conductor"
+	);
+	let run = scenario.until(RunPhase::Waiting).await;
+	assert!(!run.recovery.team_wait, "the Conductor is awake and asking");
+}
+
+/// #1847, ADR 0222: a team member that ends with `could_not` while another
+/// writer holds its Card no longer waits for the Card or fails. Its Run
+/// leaves a Settle Request and waits; once the Card is free, the Card Writer
+/// ends the Task and the Run and the Conductor wakes as before.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_member_that_could_not_settles_through_the_card_writer_while_its_card_is_busy(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let topology = star_team(&["b"], "The hub checks with b.");
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("topology_apply", json!({"document":topology.to_string()})),
+			call("work_handoff", json!({"instruction":"Check the report."})),
+			ask_user("A Participant could not do its work; how should I proceed?"),
+		],
+	)
+	.await;
+	script_participants(
+		&scenario,
+		vec![(
+			"a",
+			vec![
+				call(
+					"task_outcome",
+					json!({"outcome":"could_not","reason":"The source is missing."}),
+				),
+				say("I could not check the report."),
+			],
+		)],
+		vec![],
+	);
+	scenario.advance_until(|run| run.recovery.team_wait).await;
+	let driver = scenario.runtime.store.pool.fixture_driver();
+	// Another Card writer holds every Card until the member has asked.
+	let mut holder = driver.begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *holder)
+		.await
+		.unwrap();
+	let held = sqlx::query(
+		"INSERT INTO card_heads (card_id, tenant) \
+		 SELECT id, tenant FROM threads WHERE id IN \
+		 (SELECT card_thread_id FROM threads WHERE card_thread_id IS NOT NULL) \
+		 ON CONFLICT (card_id) DO UPDATE SET tenant = EXCLUDED.tenant",
+	)
+	.execute(&mut *holder)
+	.await
+	.unwrap()
+	.rows_affected();
+	assert!(held > 0, "the team has a Card");
+	// Only the right to write the Card (ADR 0222). The Card's Thread row
+	// stays free: the Task triggers still lock it until #1847's PR 4, and the
+	// member's own Task writes must not wait for this writer.
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	let count = |sql: &'static str| async move {
+		sqlx::query_scalar::<_, i64>(sql)
+			.fetch_one(driver)
+			.await
+			.unwrap()
+	};
+	let mut asked = false;
+	for _ in 0..200 {
+		let ticked = tokio::time::timeout(std::time::Duration::from_secs(30), tick(&worker)).await;
+		assert!(ticked.is_ok(), "a worker waited for the busy Card");
+		if count("SELECT count(*) FROM settle_requests").await > 0 {
+			asked = true;
+			break;
+		}
+	}
+	assert!(asked, "the member never left a Settle Request");
+	assert_eq!(
+		count(
+			"SELECT count(*) FROM task_executions te JOIN settle_requests sr ON sr.run_id = te.id \
+			 WHERE te.lease_owner IS NULL AND te.causes->'current_wait'->>'kind' = 'settle' \
+			 AND te.phase NOT IN ('COMPLETED','FAILED','CANCELLED')"
+		)
+		.await,
+		1,
+		"the member's Run waits for its Card, held by no worker"
+	);
+	holder.rollback().await.unwrap();
+	for _ in 0..200 {
+		if script_is_consumed(&scenario) {
+			break;
+		}
+		tick(&worker).await;
+	}
+	assert!(
+		script_is_consumed(&scenario),
+		"the failed Participant never woke the Conductor"
+	);
+	assert_eq!(count("SELECT count(*) FROM settle_requests").await, 0);
+	assert_eq!(
+		count(
+			"SELECT count(*) FROM events WHERE data->>'settled_by' = 'card_writer' \
+			 AND kind IN ('execution.completed','execution.failed')"
+		)
+		.await,
+		1,
+		"the Card Writer ended the member's Run"
 	);
 	let run = scenario.until(RunPhase::Waiting).await;
 	assert!(!run.recovery.team_wait, "the Conductor is awake and asking");
@@ -3034,7 +3195,6 @@ async fn an_ask_reply_from_a_non_writer_is_relayed_by_the_host(
 		],
 	)
 	.await;
-	scenario.runtime.store.set_keyed_asks(true);
 	script_participants(&scenario, scripts, vec![]);
 	let card = tick_until(&scenario, |_| {
 		scenario.requests.lock().unwrap().iter().any(|request| {
@@ -3079,249 +3239,6 @@ async fn an_ask_reply_from_a_non_writer_is_relayed_by_the_host(
 	assert!(
 		provenance.contains(sender) && provenance.contains("Run"),
 		"{provenance}"
-	);
-}
-
-#[rstest::rstest]
-#[tokio::test]
-async fn legacy_plain_ask_refuses_guessed_request_id_and_rollout_switch_keys_subsequent_asks(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
-) {
-	use aidash_domain::topology::{
-		journal::{Change, Event, Route},
-		team::ReplyRefusal,
-	};
-	use aidash_server::database::native::query_scalar;
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	};
-
-	let mut origin = thread(
-		"question",
-		&["lead", "reader"],
-		json!([["lead", "reader"]]),
-		json!([]),
-	);
-	origin["writers"] = json!(["lead"]);
-	let team = doc(&["lead", "reader"], json!([origin]), &["lead"], &["lead"]);
-	let scenario = Scenario::open(
-		&fixture,
-		false,
-		vec![
-			call(
-				"goal_propose",
-				json!({"goal":"Confirm invoice amount and tax."}),
-			),
-			call("topology_apply", json!({"document":team.to_string()})),
-			call(
-				"work_handoff",
-				json!({"instruction":"Confirm amount then tax."}),
-			),
-			ask_user("Approve the invoice?"),
-		],
-	)
-	.await;
-	// Phase 1 default: keyed_asks_enabled starts off.
-	assert!(!scenario.runtime.store.keyed_asks_enabled());
-
-	let store = scenario.runtime.store.clone();
-	let lead_turn = Arc::new(Mutex::new(0usize));
-	let reader_turn = Arc::new(Mutex::new(0usize));
-	let reader_tool_errors = Arc::new(Mutex::new(Vec::<String>::new()));
-	let reader_tool_errors_ref = reader_tool_errors.clone();
-
-	scenario.respond_with(move |request| {
-		if request["tools"].as_array().is_none_or(Vec::is_empty)
-			|| request["tools"].to_string().contains("goal_propose")
-		{
-			return None;
-		}
-		if run_message_catch_up(request) {
-			return Some(say("Check outstanding team messages."));
-		}
-		let text = request["messages"].to_string();
-		let own = participant_id(&text)?;
-		let last_tool_result = request["messages"]
-			.as_array()
-			.into_iter()
-			.flatten()
-			.rev()
-			.find(|m| m["role"] == "tool")
-			.map(|m| match m["content"].as_str() {
-				Some(s) => s.to_owned(),
-				None => m["content"].to_string(),
-			});
-		match own {
-			"lead" => {
-				let mut turn = lead_turn.lock().unwrap();
-				*turn += 1;
-				match *turn {
-					1 => Some(call(
-						"ask",
-						json!({"thread":"question","to":"reader","content":"Check the amount."}),
-					)),
-					2 => Some(call(
-						"ask",
-						json!({"thread":"question","to":"reader","content":"Confirm the tax."}),
-					)),
-					3 => Some(call("work_return", json!({"content":"All confirmed."}))),
-					_ => Some(say("Done.")),
-				}
-			}
-			"reader" => {
-				let mut turn = reader_turn.lock().unwrap();
-				*turn += 1;
-				match *turn {
-					1 => {
-						// Phase-1 Ask arrived without a request_id header.
-						assert!(
-							!text.contains("[request_id:"),
-							"phase-1 plain Ask must carry no request_id header: {text}"
-						);
-						// Simulate restart / rollout flip into phase 2 while the legacy
-						// plain Ask is open in the Subnode Journal.
-						store.set_keyed_asks(true);
-						// First call guesses a request_id against the unkeyed Ask.
-						Some(call(
-							"work_return",
-							json!({"request_id":"req-guessed","content":"The amount is 120 yen."}),
-						))
-					}
-					2 => {
-						let err = last_tool_result.unwrap_or_default();
-						reader_tool_errors_ref.lock().unwrap().push(err.clone());
-						assert!(
-							err.contains(ReplyRefusal::Unkeyed.message()),
-							"expected Unkeyed refusal telling caller to null request_id and question, got: {err}"
-						);
-						// Retry with both request_id and question set to null.
-						Some(call(
-							"work_return",
-							json!({"request_id":null,"question":null,"content":"The amount is 120 yen."}),
-						))
-					}
-					3 => {
-						// Phase-2 Ask carries a host-minted [request_id: req-...] header.
-						assert!(
-							text.contains("[request_id: req-"),
-							"phase-2 Ask must carry a request_id header: {text}"
-						);
-						Some(call(
-							"work_return",
-							json!({"request_id":"req-wrong","content":"Tax is 12 yen."}),
-						))
-					}
-					4 => {
-						let err = last_tool_result.unwrap_or_default();
-						reader_tool_errors_ref.lock().unwrap().push(err.clone());
-						assert!(
-							err.contains(ReplyRefusal::Unknown.message()),
-							"expected Unknown refusal for wrong keyed ID, got: {err}"
-						);
-						let (_, after) = text
-							.rsplit_once("[request_id: ")
-							.expect("keyed Ask header present");
-						let req_id = after.split(']').next().expect("closing bracket");
-						Some(call(
-							"work_return",
-							json!({"request_id":req_id,"question":null,"content":"Tax is 12 yen."}),
-						))
-					}
-					_ => Some(say("Done.")),
-				}
-			}
-			_ => None,
-		}
-	});
-
-	let card = tick_until(&scenario, |_| {
-		scenario.requests.lock().unwrap().iter().any(|request| {
-			let messages = request["messages"].to_string();
-			messages.contains("Your Participant id is lead.") && messages.contains("Tax is 12 yen.")
-		})
-	})
-	.await;
-	assert_eq!(reader_tool_errors.lock().unwrap().len(), 2);
-
-	// Verify persisted Subnode Journal events: phase-1 Ask still has request_id: None
-	// (no manufactured IDs across the switch), while phase-2 Ask has Some("req-...").
-	let sql = Query::select()
-		.column(Alias::new("event"))
-		.from(Alias::new("subnode_journal_events"))
-		.and_where(Expr::col("subnode").eq(Expr::value(scenario.thread)))
-		.order_by(Alias::new("sequence"), Order::Asc)
-		.to_string(PostgresQueryBuilder);
-	let raw_events: Vec<Value> = query_scalar(&sql)
-		.scalar_all(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
-		.await
-		.unwrap();
-	let asked: Vec<(Option<String>, String)> = raw_events
-		.into_iter()
-		.map(|v| serde_json::from_value::<Event>(v).unwrap())
-		.filter_map(|e| match e.change {
-			Change::Routed(Route::Asked {
-				request_id, text, ..
-			}) => Some((request_id, text)),
-			_ => None,
-		})
-		.collect();
-	assert_eq!(asked.len(), 2, "{asked:?}");
-	assert_eq!(asked[0], (None, "Check the amount.".to_owned()));
-	assert!(
-		asked[1]
-			.0
-			.as_deref()
-			.is_some_and(|id| id.starts_with("req-")),
-		"phase-2 Ask must persist a minted request_id: {:?}",
-		asked[1]
-	);
-	assert_eq!(asked[1].1, "Confirm the tax.");
-
-	// Verify thread history: plain Ask has no header, keyed Ask has header,
-	// and each reply succeeded exactly once.
-	let link = card["thread_ids"]["question"].as_str().unwrap();
-	let (status, history) = common::get(
-		&scenario.app,
-		&scenario.token,
-		&format!("/api/threads/{link}/message-history"),
-	)
-	.await;
-	assert_eq!(status, 200, "{history}");
-	let contents: Vec<&str> = history["messages"]
-		.as_array()
-		.unwrap()
-		.iter()
-		.filter_map(|m| m["message"]["content"].as_str())
-		.collect();
-	assert!(
-		contents.contains(&"Check the amount."),
-		"phase-1 Ask post must be plain text: {contents:?}"
-	);
-	let keyed_header = format!(
-		"[request_id: {}]\nConfirm the tax.",
-		asked[1].0.as_deref().unwrap()
-	);
-	assert!(
-		contents.contains(&keyed_header.as_str()),
-		"phase-2 Ask post must carry its minted header: {contents:?}"
-	);
-	assert_eq!(
-		contents
-			.iter()
-			.filter(|c| c.contains("The amount is 120 yen."))
-			.count(),
-		1,
-		"legacy plain Ask reply must succeed exactly once: {contents:?}"
-	);
-	assert_eq!(
-		contents
-			.iter()
-			.filter(|c| c.contains("Tax is 12 yen."))
-			.count(),
-		1,
-		"phase-2 keyed Ask reply must succeed exactly once: {contents:?}"
 	);
 }
 

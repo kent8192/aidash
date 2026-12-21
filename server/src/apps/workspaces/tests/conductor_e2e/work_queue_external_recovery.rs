@@ -561,12 +561,12 @@ async fn exhaust_run_lease_recovery(s: &Scenario, target_run_id: Uuid) {
 				);
 			}
 			let sql = Query::update()
-				.table(Alias::new("task_executions"))
+				.table(Alias::new("run_leases"))
 				.value(
-					Alias::new("lease_until"),
+					Alias::new("until"),
 					Expr::value(Utc::now() - Span::seconds(5)),
 				)
-				.and_where(Expr::col("id").eq(Expr::value(target_run_id)))
+				.and_where(Expr::col("run_id").eq(Expr::value(target_run_id)))
 				.to_string(PostgresQueryBuilder);
 			query(&sql)
 				.execute(s.runtime.store.pool.in_scope(&TEST_FIXTURE))
@@ -1145,7 +1145,11 @@ async fn exhausted_collector_holds_outstanding_delivery_across_restart_while_sib
 		answer_human(&scenario, cond_wait, "Finish").await;
 	}
 	let completed = scenario.until(RunPhase::Completed).await;
-	assert!(completed.error.is_none(), "{:?}", completed.error);
+	assert!(
+		completed.causes.current_wait.is_none(),
+		"{:?}",
+		completed.causes
+	);
 
 	let final_card = scenario.card().await;
 	let final_p1 = item_record(&final_card, PAGES_QUEUE, "p1");
@@ -1770,21 +1774,20 @@ async fn outside_expert_answers_one_ask_and_ends_leaving_open_ask_blocked_withou
 	.await;
 
 	let expert_run_id = member_runs_for_seat(&scenario, "expert").await[0].1.id;
-	// Default phase-1 rollout gate keeps structured ask_delivery writes off.
-	assert!(!scenario.runtime.store.keyed_asks_enabled());
-	let phase1_sql = Query::select()
+	let structured_sql = Query::select()
 		.column(Alias::new("ask_delivery"))
 		.from(Alias::new("run_inputs"))
 		.and_where(Expr::col("run_id").eq(Expr::value(expert_run_id)))
 		.and_where(Expr::col("ask_delivery").is_not_null())
 		.to_string(PostgresQueryBuilder);
-	let phase1_records: Vec<Value> = query_scalar(&phase1_sql)
+	let structured_records: Vec<Value> = query_scalar(&structured_sql)
 		.scalar_all(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
 		.await
 		.unwrap();
-	assert!(
-		phase1_records.is_empty(),
-		"phase-1 gate off must not populate ask_delivery: {phase1_records:?}"
+	assert_eq!(
+		structured_records.len(),
+		2,
+		"always-on keyed Asks must populate ask_delivery for both asks: {structured_records:?}"
 	);
 
 	// Act: let expert answer p1 and then finish without answering p2.
@@ -1905,22 +1908,16 @@ async fn outside_expert_answers_one_ask_and_ends_leaving_open_ask_blocked_withou
 /// without answering any request, alongside unaffected sibling `p3_ok`.
 /// Both open requests are flagged separately, survive a fresh `Federation` restart without
 /// synthesizing replies or duplicate answers, and keep `p3_ok` intact.
-/// Runs in both phases of the ADR 0239 upgrade: phase 1 writes only legacy
-/// delivery rows, phase 2 structured ones.
 #[rstest::rstest]
-#[case::phase_one(false)]
-#[case::phase_two(true)]
 #[tokio::test]
 async fn outside_expert_multiple_unanswered_asks_flagged_separately_across_restart(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
-	#[case] keyed_asks: bool,
 ) {
 	let doc = consult_topology();
 	let state = Arc::new(Mutex::new(OutsideExpertScenarioState::default()));
 	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
-	scenario.runtime.store.set_keyed_asks(keyed_asks);
 
 	let known = ["feeder", "reader", "expert", "collector"]
 		.map(String::from)
@@ -2094,8 +2091,8 @@ async fn outside_expert_multiple_unanswered_asks_flagged_separately_across_resta
 					&& r["source"].is_string()
 					&& r["task"].is_string())
 				.count(),
-			usize::from(keyed_asks),
-			"structured delivery records are written only in phase 2"
+			1,
+			"always-on keyed Asks must write structured delivery records"
 		);
 	}
 
