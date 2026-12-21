@@ -1,5 +1,20 @@
 # Aidash native migration history
 
+For #1866, `workspaces/0150_app_aidash_data` creates `app_notifications`,
+`app_run_reads` (referencing `task_executions(tenant, id)`) and
+`app_read_audit` (with partial unique indexes that coalesce allowed reads
+per policy revision while recording every denial) after
+`workspaces/0149_collections_state`, using only typed Reinhardt operations.
+
+`workspaces/0151_app_aidash_data_row_level_security` enables and forces the
+`tenant_isolation` row-level security policy (`FOR ALL TO PUBLIC`, scoped by
+`public.aidash_deployment_scope()` or `tenant = public.aidash_scope_tenant()`)
+on all three tables. Reinhardt has no typed operation for PostgreSQL
+row-level security policies, so the forward and reverse DDL live in SQL assets
+under `workspaces/sql/`. `workspaces/0152_app_aidash_data_state` registers ORM
+migration state for the three tables (including the `app_run_reads_run_fkey`
+relation) without issuing DDL.
+
 For #1655, `workspaces/0147_collections` adds the five versioned collection
 tables (`collections`, `collection_rules`, `collection_records`,
 `collection_record_versions` and `collection_unique_values`) after

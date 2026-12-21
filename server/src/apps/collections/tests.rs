@@ -98,13 +98,17 @@ fn test_settings(database_url: &str) -> ProjectSettings {
 async fn build_server(
 	database: &DatabaseFixture,
 	database_url: &str,
+	blob_dir: &std::path::Path,
 	http: reqwest::Client,
 ) -> (Federation, Arc<TestServerGuard>) {
 	let pool = database.pool().await;
 	let deployment = DeploymentId::parse(DEPLOYMENT_ID).unwrap();
-	let store = Store::from_pool(pool.fixture_driver().clone(), deployment.clone())
+	let mut store = Store::from_pool(pool.fixture_driver().clone(), deployment.clone())
 		.await
 		.unwrap();
+	store.capabilities = store.capabilities.clone().with_blob_store(Arc::new(
+		aidash_integrations::blob_store::LocalBlobStore::new(blob_dir).unwrap(),
+	));
 	let registry = Registry::new(pool.fixture_driver().clone(), &deployment).unwrap();
 	registry.seed_system().await.unwrap();
 	let federation = Federation {
@@ -183,43 +187,52 @@ async fn build_server(
 }
 
 #[derive(Clone)]
-struct BrowserPerson {
-	secret: String,
-	context: String,
-	identity: SubjectIdentity,
+pub(super) struct BrowserPerson {
+	pub(super) secret: String,
+	pub(super) context: String,
+	pub(super) identity: SubjectIdentity,
 }
 
-struct TestEnv {
-	database: DatabaseFixture,
-	federation: Federation,
-	server: Arc<TestServerGuard>,
-	http: reqwest::Client,
+pub(super) struct TestEnv {
+	pub(super) database: DatabaseFixture,
+	pub(super) federation: Federation,
+	pub(super) server: Arc<TestServerGuard>,
+	pub(super) http: reqwest::Client,
+	_blobs: Arc<tempfile::TempDir>,
 }
 
 impl TestEnv {
-	async fn new(database: DatabaseFixture) -> Self {
+	pub(super) async fn new(database: DatabaseFixture) -> Self {
 		let http = reqwest::Client::new();
-		let (federation, server) = build_server(&database, &database.url, http.clone()).await;
+		let blobs = Arc::new(tempfile::tempdir().unwrap());
+		let (federation, server) =
+			build_server(&database, &database.url, blobs.path(), http.clone()).await;
 		Self {
 			database,
 			federation,
 			server,
 			http,
+			_blobs: blobs,
 		}
 	}
 
 	async fn reopen_store(&mut self) {
-		let (federation, server) =
-			build_server(&self.database, &self.database.url, self.http.clone()).await;
+		let (federation, server) = build_server(
+			&self.database,
+			&self.database.url,
+			self._blobs.path(),
+			self.http.clone(),
+		)
+		.await;
 		self.federation = federation;
 		self.server = server;
 	}
 
-	fn driver(&self) -> &sqlx::PgPool {
+	pub(super) fn driver(&self) -> &sqlx::PgPool {
 		self.federation.store.pool.fixture_driver()
 	}
 
-	async fn seed_tenant_with_policy(
+	pub(super) async fn seed_tenant_with_policy(
 		&self,
 		tenant: &str,
 		bundle: Value,
@@ -238,7 +251,7 @@ impl TestEnv {
 		(NodeName::derived(tenant).into_string(), auth)
 	}
 
-	async fn browser_person(
+	pub(super) async fn browser_person(
 		&self,
 		auth: &Authorization,
 		tenant: &str,
@@ -297,7 +310,7 @@ impl TestEnv {
 		}
 	}
 
-	async fn replace_policy(&self, auth: &Authorization, tenant: &str, bundle: Value) {
+	pub(super) async fn replace_policy(&self, auth: &Authorization, tenant: &str, bundle: Value) {
 		let current = auth.snapshot(tenant).await.unwrap();
 		auth.replace(
 			tenant,
@@ -309,7 +322,7 @@ impl TestEnv {
 		.unwrap();
 	}
 
-	async fn create_node(&self, tenant: &str, label: &str) -> String {
+	pub(super) async fn create_node(&self, tenant: &str, label: &str) -> String {
 		let name = NodeName::derived(&format!("{tenant}-{label}-{}", Uuid::new_v4().simple()));
 		sqlx::query(
 			"INSERT INTO node_names (name, tenant, created_at) VALUES ($1, $2, clock_timestamp())",
@@ -332,7 +345,7 @@ impl TestEnv {
 		name.into_string()
 	}
 
-	async fn seed_run(
+	pub(super) async fn seed_run(
 		&self,
 		tenant: &str,
 		node: &str,
@@ -408,7 +421,7 @@ impl TestEnv {
 		(thread_id, run)
 	}
 
-	async fn seed_duty(
+	pub(super) async fn seed_duty(
 		&self,
 		tenant: &str,
 		thread_id: Uuid,
@@ -434,7 +447,11 @@ impl TestEnv {
 		duty_id
 	}
 
-	async fn graphql_raw(&self, person: Option<&BrowserPerson>, raw_body: &str) -> (u16, Value) {
+	pub(super) async fn graphql_raw(
+		&self,
+		person: Option<&BrowserPerson>,
+		raw_body: &str,
+	) -> (u16, Value) {
 		let mut req = self
 			.http
 			.post(format!("{}/api/app", self.server.url))
@@ -454,7 +471,12 @@ impl TestEnv {
 		(status, body)
 	}
 
-	async fn graphql(&self, person: &BrowserPerson, query: &str, variables: Value) -> Value {
+	pub(super) async fn graphql(
+		&self,
+		person: &BrowserPerson,
+		query: &str,
+		variables: Value,
+	) -> Value {
 		let payload = json!({
 			"query": query,
 			"variables": variables,
@@ -466,7 +488,7 @@ impl TestEnv {
 		body
 	}
 
-	async fn count(&self, sql: &str) -> i64 {
+	pub(super) async fn count(&self, sql: &str) -> i64 {
 		sqlx::query_scalar(sql)
 			.fetch_one(self.driver())
 			.await
@@ -474,7 +496,7 @@ impl TestEnv {
 	}
 }
 
-fn full_policy(tenant: &str, subjects: &[&str]) -> Value {
+pub(super) fn full_policy(tenant: &str, subjects: &[&str]) -> Value {
 	let mut map = serde_json::Map::new();
 	for subject in subjects {
 		map.insert((*subject).to_owned(), json!({ "kind": "user" }));
@@ -1581,4 +1603,116 @@ async fn delete_restore_and_purge_phase(
 		.await,
 		1
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn records_scoped_reads_include_mutation_projections(
+	#[from(database)] database: DatabaseFuture,
+) {
+	use aidash_domain::app_api::{AppCallerKind, AppTokenClaims, DeclaredEffect, DeclaredEffects};
+	let env = TestEnv::new(database.await).await;
+	let (node, auth) = env
+		.seed_tenant_with_policy("acme", full_policy("acme", &["alice"]))
+		.await;
+	let alice = env.browser_person(&auth, "acme", "alice").await;
+	let (_, run) = env.seed_run("acme", &node, &alice).await;
+	let collection =
+		service::create_collection(&env.federation, &alice.identity, &node, "invoices", None)
+			.await
+			.unwrap();
+	let invoice = service::insert_record(
+		&env.federation,
+		&alice.identity,
+		&node,
+		collection.id,
+		None,
+		&json!({"amount":42}),
+		vec![],
+		&service::CallContext::default(),
+	)
+	.await
+	.unwrap();
+	let request = async |effect, query: &str| {
+		let token = super::scope_token::mint(
+			&env.federation,
+			&AppTokenClaims {
+				tenant: "acme".into(),
+				subject: "alice".into(),
+				caller_kind: AppCallerKind::ScriptRun,
+				app_version_id: None,
+				placement: None,
+				placement_settings: json!({}),
+				declared_effects: DeclaredEffects::new([effect]),
+				run_id: Some(run.id),
+				run_task_id: Some(run.task_id),
+				duty_id: None,
+				script_tool_version: Some("tool@1".into()),
+				exp: (Utc::now() + Duration::minutes(10)).timestamp(),
+			},
+		)
+		.unwrap();
+		let variables = json!({
+			"n":node,
+			"c":collection.id,
+			"id":invoice.id,
+			"patch":{"code":"accepted"},
+			"ops":[{"op":"update","id":invoice.id,"expected_version":1,"patch":{"code":"bad"}}],
+		});
+		let response = env
+			.http
+			.post(format!("{}/api/app", env.server.url))
+			.bearer_auth(token)
+			.json(&json!({"query":query,"variables":variables}))
+			.send()
+			.await
+			.unwrap();
+		assert_eq!(response.status().as_u16(), 200);
+		response.json::<Value>().await.unwrap()
+	};
+	for query in [
+		r#"mutation($n:String!, $c:ID!, $id:ID!, $patch:JSON!) { updateRecord(node:$n, collectionId:$c, id:$id, expectedVersion:1, patch:$patch) { r:record { ...details } } } fragment details on RecordObject { secret:data }"#,
+		r#"mutation($n:String!, $c:ID!, $ops:JSON!) { batchWriteRecords(node:$n, collectionId:$c, operations:$ops) { record { createdBy } } }"#,
+		r#"mutation($n:String!) { createCollection(node:$n,name:"draft") { rules { id } } }"#,
+	] {
+		let denied = request(DeclaredEffect::RecordsWrite, query).await;
+		assert_eq!(
+			denied["errors"][0]["extensions"]["code"], "FORBIDDEN",
+			"{denied}"
+		);
+	}
+	let written = request(
+		DeclaredEffect::RecordsWrite,
+		r#"mutation($n:String!, $c:ID!, $id:ID!, $patch:JSON!) {
+            updateRecord(node:$n, collectionId:$c, id:$id, expectedVersion:1, patch:$patch) {
+                version
+            }
+        }"#,
+	)
+	.await;
+	assert_eq!(written["data"]["updateRecord"]["version"], 2, "{written}");
+	let reads = format!(
+		"SELECT count(*) FROM app_run_reads WHERE run_id = '{}' AND kind = 'records:read' AND node = '{node}'",
+		run.id
+	);
+	assert_eq!(env.count(&reads).await, 0);
+	for _ in 0..2 {
+		let result = request(
+			DeclaredEffect::RecordsRead,
+			r#"query($n:String!, $c:ID!) { records(node:$n,collectionId:$c) { records { data } } }"#,
+		)
+		.await;
+		assert_eq!(
+			result["data"]["records"]["records"][0]["data"],
+			json!({"amount":42,"code":"accepted"}),
+			"{result}"
+		);
+	}
+	assert_eq!(env.count(&reads).await, 1);
+	for (allowed, count) in [(true, 1), (false, 3)] {
+		let audit = format!(
+			"SELECT count(*) FROM app_read_audit WHERE tenant = 'acme' AND node = '{node}' AND viewer = 'alice' AND kind = 'records:read' AND allowed = {allowed}"
+		);
+		assert_eq!(env.count(&audit).await, count);
+	}
 }

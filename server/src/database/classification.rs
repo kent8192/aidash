@@ -488,6 +488,9 @@ pub const TABLES: &[Table] = &[
 	// the migration ledger
 	table("reinhardt", "reinhardt_migrations", DeploymentWide),
 	// workspaces
+	table("workspaces", "app_notifications", TenantOwned),
+	table("workspaces", "app_read_audit", TenantOwned),
+	table("workspaces", "app_run_reads", TenantOwned),
 	table("workspaces", "channel_attachments", TenantOwned),
 	table("workspaces", "channel_message_context", TenantOwned),
 	table("workspaces", "collections", TenantOwned),

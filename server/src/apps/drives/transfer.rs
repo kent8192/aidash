@@ -83,7 +83,7 @@ pub(super) async fn publish(
 	Ok(result)
 }
 
-pub(super) async fn open(
+pub(crate) async fn open(
 	store: &Store,
 	grant: &Grant,
 	entry: &db::Entry,
@@ -104,7 +104,7 @@ pub(super) async fn open(
 }
 
 /// An HTTP single range, normalized to the BlobStore's exclusive end.
-pub(super) fn byte_range(value: &str, size: u64) -> Option<std::ops::Range<u64>> {
+pub(crate) fn byte_range(value: &str, size: u64) -> Option<std::ops::Range<u64>> {
 	let (start, end) = value.strip_prefix("bytes=")?.split_once('-')?;
 	if start.is_empty() {
 		let suffix = end.parse::<u64>().ok()?;

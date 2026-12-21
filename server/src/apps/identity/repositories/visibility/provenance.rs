@@ -130,6 +130,11 @@ impl ReadProvenanceScope for Reads<'_> {
 			.await
 			.map_err(Into::into)
 	}
+	async fn app_reads_visible(&mut self, run: Uuid) -> Result<bool> {
+		crate::apps::collections::aidash_audit::app_reads_visible(self.access, run)
+			.await
+			.map_err(Into::into)
+	}
 	fn take_memory_cause(
 		&mut self,
 	) -> Option<aidash_application::ports::authorization::visibility::provenance::MemoryCause> {
@@ -599,6 +604,11 @@ impl ReadProvenanceScope for NativeReads<'_> {
 	async fn semantic_reads(&mut self, run: Uuid) -> Result<bool> {
 		self.access
 			.semantic_reads_visible(run)
+			.await
+			.map_err(Into::into)
+	}
+	async fn app_reads_visible(&mut self, run: Uuid) -> Result<bool> {
+		crate::apps::collections::aidash_audit::app_reads_visible(self.access, run)
 			.await
 			.map_err(Into::into)
 	}

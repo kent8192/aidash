@@ -1219,8 +1219,12 @@ _Avoid_: revision (when referring to the stored snapshot), audit log, Drive Vers
 An optional constraint on one field path of a Collection: `unique`, `required`, `type` (`text`, `number`, `integer`, `boolean` or `datetime`) or same-Node `reference`. Rules apply to new writes without rewriting existing data; existing violations can be listed, and adding a `unique` rule is refused while duplicates exist.
 _Avoid_: schema, migration, SQL constraint, foreign key
 
-**App API** (#1655; ADR 0226):
-The single server-owned static GraphQL endpoint (`POST /api/app`) through which code acting for a person reaches Aidash: the dashboard's browser session (#1655), a Run command through the Egress gateway (#1657) or a Viewer Token (#1658). #1655 delivers Record reads, writes, atomic batches, Record Versions, aggregates and `me`; #1657 and #1866 extend it with Script tools, events, logs, model calls, Agent requests, read-only Aidash data and `notify`.
+**Aidash data** (#1866; ADR 0227):
+The eight read-only kinds of data Aidash itself keeps—`tasks`, `runs`, `drive`, `people`, `duties`, `decisions`, `spend` and allowlisted `settings`—exposed through the App API under the acting person's authority, unified Declared Effects and Placement scope, never written by apps or scripts.
+_Avoid_: built-in data, platform data
+
+**App API** (#1655, #1866; ADR 0226, ADR 0227):
+The single server-owned static GraphQL endpoint (`POST /api/app`) and sibling Drive streaming endpoint (`GET /api/app/drive/content`) through which code acting for a person reaches Aidash: the dashboard's browser session (#1655), a Run command through the Egress gateway (#1657) or a Placement-scoped Viewer Token (#1658). #1655 delivers Record reads, writes, atomic batches, Record Versions, aggregates and `me`; #1866 adds read-only Aidash data, `placementSettings`, `RecordVersion` typed links and viewer-scoped `notify`; #1657 adds Script tools, events, logs, model calls and asking an Agent for work.
 _Avoid_: REST data API, dynamic GraphQL schema, internal admin API
 
 **Instruction precedence** (supersedes the earlier entry, #1010):

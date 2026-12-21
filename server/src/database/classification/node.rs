@@ -149,6 +149,9 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "collection_records"
 		| "collection_record_versions"
 		| "collection_unique_values" => Node("node"),
+		"app_notifications" => Subject("recipient"),
+		"app_run_reads" => Link("run_id", Run),
+		"app_read_audit" => Audit,
 		"task_plan_node_stops" => Link("card_id", Thread),
 		"duty_plan_waits" => Either("thread_id", Thread, "duty_id", Duty),
 		"core_operations" => Link("area_id", Area),

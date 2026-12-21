@@ -1,5 +1,5 @@
-//! OpenAPI registration for the versioned collections GraphQL endpoint (#1655).
-use super::graphql;
+//! OpenAPI registration for the App API GraphQL and Drive content endpoints (#1655, #1866).
+use super::{drive_content, graphql};
 use crate::{Result, config::openapi::Contracts};
 use reinhardt::rest::openapi::OpenApiSchema;
 use schemars::JsonSchema;
@@ -32,5 +32,19 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	let json = "application/json";
 	contracts.request::<_, GraphqlRequest>(document, graphql::graphql)?;
 	contracts.response::<_, GraphqlResponse>(document, graphql::graphql, 200, json)?;
+	contracts
+		.query::<_, drive_content::AppDriveContentQuery>(document, drive_content::drive_content)?;
+	contracts.binary_response(
+		document,
+		drive_content::drive_content,
+		200,
+		"application/octet-stream",
+	)?;
+	contracts.binary_response(
+		document,
+		drive_content::drive_content,
+		206,
+		"application/octet-stream",
+	)?;
 	Ok(())
 }

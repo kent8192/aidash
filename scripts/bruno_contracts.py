@@ -1756,6 +1756,19 @@ def render():
                 headers=SUBJECT, body=query,
                 checks='expect(res.getBody().data.me.tenant).to.equal(bru.getEnvVar("tenant"));expect(res.getBody().data.me.subject).to.be.a("string");')
             continue
+        if endpoint == "GET /api/app/drive/content":
+            add(endpoint, "Anonymous Drive content request is rejected", 401,
+                path="/api/app/drive/content?node=calm-river-abcd1234&path=report.txt")
+            add(endpoint, "Deployment Administrator cannot stream Drive content", 403,
+                path="/api/app/drive/content?node=calm-river-abcd1234&path=report.txt",
+                headers=DEPLOYMENT_ADMINISTRATOR)
+            add(endpoint, "Invalid Node name is rejected", 400,
+                path="/api/app/drive/content?node=INVALID&path=report.txt",
+                headers=SUBJECT)
+            add(endpoint, "Missing Drive file returns not found", 404,
+                path="/api/app/drive/content?node=calm-river-abcd1234&path=missing.txt",
+                headers=SUBJECT)
+            continue
         if route["json"]:
             add(
                 endpoint,
