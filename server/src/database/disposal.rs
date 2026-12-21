@@ -3,11 +3,11 @@
 use aidash_application::{outside_tx::DisposalFence, task_group::DisposalHold};
 use sqlx::Connection as _;
 use std::{
-	collections::{HashMap, HashSet},
+	collections::{HashMap, HashSet, VecDeque},
 	future::Future,
 	sync::{
 		Arc, LazyLock, Mutex,
-		atomic::{AtomicBool, AtomicU64, Ordering},
+		atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 	},
 	time::{Duration, Instant},
 };
@@ -22,7 +22,7 @@ pub(in crate::database) struct BackendKey {
 /// PostgreSQL postmaster instance (distinguishing it from a physical-replication
 /// `pg_basebackup` standby, promoted replica, or restarted server sharing the
 /// same `system_identifier`).
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub(in crate::database) struct InstanceIdentity {
 	pub(in crate::database) system_id: i64,
 	pub(in crate::database) postmaster_start: String,
@@ -37,6 +37,46 @@ pub(in crate::database) struct BackendIdentity {
 	pub(in crate::database) key: BackendKey,
 	pub(in crate::database) backend_start: String,
 	pub(in crate::database) instance: InstanceIdentity,
+}
+
+/// Distinguishes pending disposals across replication members, restarted
+/// postmasters, and reused PIDs even when `system_identifier` and
+/// `backend_pid` collide.
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+enum DisposalKey {
+	Identity {
+		key: BackendKey,
+		backend_start: String,
+		instance: InstanceIdentity,
+	},
+	#[cfg(test)]
+	BackendOnly(BackendKey),
+}
+
+impl DisposalKey {
+	fn from_identity(identity: &BackendIdentity) -> Self {
+		Self::Identity {
+			key: identity.key,
+			backend_start: identity.backend_start.clone(),
+			instance: identity.instance.clone(),
+		}
+	}
+
+	fn backend_key(&self) -> BackendKey {
+		match self {
+			Self::Identity { key, .. } => *key,
+			#[cfg(test)]
+			Self::BackendOnly(key) => *key,
+		}
+	}
+}
+
+/// Full `IN_FLIGHT` map key ensuring neither a different PostgreSQL member nor
+/// a newer checkout generation can overwrite and drop an unconfirmed hold.
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+struct StorageKey {
+	disposal: DisposalKey,
+	generation: u64,
 }
 
 impl BackendIdentity {
@@ -167,12 +207,128 @@ struct ObserverHandle {
 	alive_tx: tokio::sync::mpsc::Sender<()>,
 }
 
+struct FairBudgetState {
+	in_use: usize,
+	queue: VecDeque<tokio::sync::oneshot::Sender<BudgetPermit>>,
+}
+
+/// Fair FIFO bounded connection budget for dedicated cleanup observers.
+///
+/// When no other endpoint is waiting, an active observer keeps its permit and
+/// warm TLS connection across `WATCH_POLL` sleeps. As soon as another endpoint
+/// queues for a permit, `has_waiters` flips to `true` and `yield_notify` wakes
+/// sleeping observers so they close their connection and hand off permits in
+/// strict FIFO order.
+struct FairBudget {
+	max: usize,
+	has_waiters: AtomicBool,
+	yield_notify: tokio::sync::Notify,
+	state: Mutex<FairBudgetState>,
+}
+
+enum BudgetAttempt {
+	Acquired(BudgetPermit),
+	Queued(tokio::sync::oneshot::Receiver<BudgetPermit>),
+}
+
+struct BudgetPermit {
+	budget: Option<Arc<FairBudget>>,
+}
+
+impl Drop for BudgetPermit {
+	fn drop(&mut self) {
+		let Some(budget) = self.budget.take() else {
+			return;
+		};
+		let mut state = budget.lock();
+		while let Some(tx) = state.queue.pop_front() {
+			if tx.is_closed() {
+				continue;
+			}
+			let next = BudgetPermit {
+				budget: Some(Arc::clone(&budget)),
+			};
+			match tx.send(next) {
+				Ok(()) => {
+					budget
+						.has_waiters
+						.store(!state.queue.is_empty(), Ordering::Release);
+					return;
+				}
+				Err(mut unsent) => {
+					unsent.budget.take();
+				}
+			}
+		}
+		state.in_use -= 1;
+		budget.has_waiters.store(false, Ordering::Release);
+	}
+}
+
+impl FairBudget {
+	fn new(max: usize) -> Self {
+		Self {
+			max,
+			has_waiters: AtomicBool::new(false),
+			yield_notify: tokio::sync::Notify::new(),
+			state: Mutex::new(FairBudgetState {
+				in_use: 0,
+				queue: VecDeque::new(),
+			}),
+		}
+	}
+
+	fn lock(&self) -> std::sync::MutexGuard<'_, FairBudgetState> {
+		self.state
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+	}
+
+	fn has_waiters(&self) -> bool {
+		self.has_waiters.load(Ordering::Acquire)
+	}
+
+	fn try_acquire_or_enqueue(self: &Arc<Self>) -> BudgetAttempt {
+		let mut state = self.lock();
+		if state.in_use < self.max && state.queue.is_empty() {
+			state.in_use += 1;
+			return BudgetAttempt::Acquired(BudgetPermit {
+				budget: Some(Arc::clone(self)),
+			});
+		}
+		let (tx, rx) = tokio::sync::oneshot::channel();
+		state.queue.push_back(tx);
+		self.has_waiters.store(true, Ordering::Release);
+		drop(state);
+		self.yield_notify.notify_waiters();
+		BudgetAttempt::Queued(rx)
+	}
+
+	#[cfg(test)]
+	fn acquire_all_for_test(self: &Arc<Self>) -> Vec<BudgetPermit> {
+		let mut state = self.lock();
+		assert_eq!(state.in_use, 0, "observer budget must be idle before test");
+		state.in_use = self.max;
+		(0..self.max)
+			.map(|_| BudgetPermit {
+				budget: Some(Arc::clone(self)),
+			})
+			.collect()
+	}
+}
+
+#[cfg(test)]
+struct RetirementBarrier {
+	entered: Arc<tokio::sync::Notify>,
+	proceed: Arc<tokio::sync::Notify>,
+}
+
 #[cfg(test)]
 #[derive(Default)]
 struct EndpointStats {
-	active_connections: std::sync::atomic::AtomicUsize,
-	peak_connections: std::sync::atomic::AtomicUsize,
-	batch_queries: std::sync::atomic::AtomicUsize,
+	active_connections: AtomicUsize,
+	peak_connections: AtomicUsize,
+	batch_queries: AtomicUsize,
 }
 
 type Slot = Arc<Mutex<Option<DisposalFence>>>;
@@ -185,27 +341,32 @@ tokio::task_local! {
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 static NEXT_OBSERVER_ID: AtomicU64 = AtomicU64::new(1);
-static IN_FLIGHT: LazyLock<Mutex<HashMap<BackendKey, Entry>>> = LazyLock::new(Default::default);
+static NEXT_PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
+static IN_FLIGHT: LazyLock<Mutex<HashMap<StorageKey, Entry>>> = LazyLock::new(Default::default);
 static HAS_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static OBSERVERS: LazyLock<Mutex<HashMap<EndpointKey, ObserverHandle>>> =
 	LazyLock::new(Default::default);
-static OBSERVER_BUDGET: LazyLock<Arc<tokio::sync::Semaphore>> =
-	LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(OBSERVER_MAX_TOTAL_CONNECTIONS)));
+static OBSERVER_BUDGET: LazyLock<Arc<FairBudget>> =
+	LazyLock::new(|| Arc::new(FairBudget::new(OBSERVER_MAX_TOTAL_CONNECTIONS)));
 #[cfg(test)]
 static ENDPOINT_STATS: LazyLock<Mutex<HashMap<EndpointKey, Arc<EndpointStats>>>> =
 	LazyLock::new(Default::default);
+#[cfg(test)]
+static GLOBAL_ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static GLOBAL_PEAK_CONNS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static RETIRE_BARRIERS: LazyLock<Mutex<HashMap<EndpointKey, RetirementBarrier>>> =
+	LazyLock::new(Default::default);
 
 struct Entry {
-	generation: u64,
 	owner_id: Option<u64>,
 	fence: Option<DisposalFence>,
 	hold: Option<DisposalHold>,
-	backend_start: Option<String>,
-	instance: Option<InstanceIdentity>,
 	endpoint: Option<EndpointKey>,
 	probe_options: Option<Arc<sqlx::postgres::PgConnectOptions>>,
 	next_poll_at: Option<Instant>,
-	backoff: Duration,
+	last_probed_seq: u64,
 	blocker: Option<ProbeBlocker>,
 }
 
@@ -215,11 +376,12 @@ const OBSERVER_MAX_TOTAL_CONNECTIONS: usize = 4;
 const WATCH_GRACE: Duration = Duration::from_millis(25);
 const WATCH_POLL: Duration = Duration::from_millis(100);
 const WATCH_MAX_BACKOFF: Duration = Duration::from_millis(500);
+const WATCH_CLOSE_TIMEOUT: Duration = Duration::from_millis(200);
 const WATCH_BATCH_LIMIT: usize = 64;
 
 struct WatchTarget {
-	key: BackendKey,
-	generation: u64,
+	storage_key: StorageKey,
+	backend_pid: i32,
 	backend_start: String,
 	instance: InstanceIdentity,
 	options: Arc<sqlx::postgres::PgConnectOptions>,
@@ -240,6 +402,8 @@ fn record_observer_connect(endpoint: &EndpointKey) -> ObserverConnStatGuard {
 	let stats = endpoint_stats(endpoint);
 	let active = stats.active_connections.fetch_add(1, Ordering::SeqCst) + 1;
 	stats.peak_connections.fetch_max(active, Ordering::SeqCst);
+	let global_active = GLOBAL_ACTIVE_CONNS.fetch_add(1, Ordering::SeqCst) + 1;
+	GLOBAL_PEAK_CONNS.fetch_max(global_active, Ordering::SeqCst);
 	ObserverConnStatGuard(stats)
 }
 
@@ -250,6 +414,7 @@ struct ObserverConnStatGuard(Arc<EndpointStats>);
 impl Drop for ObserverConnStatGuard {
 	fn drop(&mut self) {
 		self.0.active_connections.fetch_sub(1, Ordering::SeqCst);
+		GLOBAL_ACTIVE_CONNS.fetch_sub(1, Ordering::SeqCst);
 	}
 }
 
@@ -261,10 +426,12 @@ fn record_observer_query(endpoint: &EndpointKey) {
 }
 
 #[cfg(test)]
-fn blocker_for(key: BackendKey) -> Option<ProbeBlocker> {
+fn blocker_for(identity: &BackendIdentity) -> Option<ProbeBlocker> {
+	let target = DisposalKey::from_identity(identity);
 	lock_in_flight()
-		.get(&key)
-		.and_then(|entry| entry.blocker.clone())
+		.iter()
+		.find(|(storage_key, _)| storage_key.disposal == target)
+		.and_then(|(_, entry)| entry.blocker.clone())
 }
 
 /// Append the physical backend and instance identity columns to `select`
@@ -380,37 +547,68 @@ async fn backend_alive(
 	)))
 }
 
-fn identity_matches(entry: &Entry, identity: &BackendIdentity) -> bool {
-	entry
-		.backend_start
-		.as_deref()
-		.is_none_or(|expected| expected == identity.backend_start)
-		&& entry
-			.instance
-			.as_ref()
-			.is_none_or(|expected| expected == &identity.instance)
-}
-
 fn lock_observers() -> std::sync::MutexGuard<'static, HashMap<EndpointKey, ObserverHandle>> {
 	OBSERVERS
 		.lock()
 		.unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+fn is_watchable_entry(storage_key: &StorageKey, entry: &Entry, endpoint: &EndpointKey) -> bool {
+	entry.endpoint.as_ref() == Some(endpoint)
+		&& entry.hold.is_some()
+		&& entry.next_poll_at.is_some()
+		&& entry.probe_options.is_some()
+		&& matches!(storage_key.disposal, DisposalKey::Identity { .. })
+}
+
+fn has_watchable_for_endpoint(endpoint: &EndpointKey) -> bool {
+	let map = lock_in_flight();
+	map.iter()
+		.any(|(storage_key, entry)| is_watchable_entry(storage_key, entry, endpoint))
+}
+
+/// Atomically check whether any watchable disposal remains and retire this
+/// observer handle under the strict `OBSERVERS -> IN_FLIGHT` lock order so a
+/// concurrent `register + ensure_observer` cannot lose its wake notification.
+fn try_retire_observer(endpoint: &EndpointKey, observer_id: u64) -> bool {
+	let mut observers = lock_observers();
+	let has_remaining = has_watchable_for_endpoint(endpoint);
+	if has_remaining {
+		return false;
+	}
+	if observers
+		.get(endpoint)
+		.is_some_and(|handle| handle.id == observer_id)
+	{
+		observers.remove(endpoint);
+	}
+	true
+}
+
 struct ObserverGuard {
 	endpoint: EndpointKey,
 	observer_id: u64,
+	retired: bool,
 	_alive_rx: tokio::sync::mpsc::Receiver<()>,
 }
 
 impl Drop for ObserverGuard {
 	fn drop(&mut self) {
-		let mut observers = lock_observers();
-		if observers
-			.get(&self.endpoint)
-			.is_some_and(|handle| handle.id == self.observer_id)
+		if self.retired {
+			return;
+		}
 		{
-			observers.remove(&self.endpoint);
+			let mut observers = lock_observers();
+			if observers
+				.get(&self.endpoint)
+				.is_some_and(|handle| handle.id == self.observer_id)
+			{
+				observers.remove(&self.endpoint);
+			}
+		}
+		// Unwind fallback: restart observation if any watchable entry remains.
+		if has_watchable_for_endpoint(&self.endpoint) {
+			ensure_observer(self.endpoint.clone());
 		}
 	}
 }
@@ -457,28 +655,43 @@ fn collect_due_targets(
 	now: Instant,
 ) -> (Vec<WatchTarget>, Option<Instant>, bool) {
 	let map = lock_in_flight();
-	let mut due = Vec::new();
+	let mut candidates = Vec::new();
 	let mut next_earliest: Option<Instant> = None;
 	let mut any_for_endpoint = false;
-	for (key, entry) in map.iter() {
-		if entry.endpoint.as_ref() != Some(endpoint) || entry.hold.is_none() {
+	for (storage_key, entry) in map.iter() {
+		if !is_watchable_entry(storage_key, entry, endpoint) {
 			continue;
 		}
-		let (Some(backend_start), Some(instance), Some(options)) =
-			(&entry.backend_start, &entry.instance, &entry.probe_options)
+		let (
+			DisposalKey::Identity {
+				key,
+				backend_start,
+				instance,
+			},
+			Some(due_at),
+			Some(options),
+		) = (
+			&storage_key.disposal,
+			entry.next_poll_at,
+			&entry.probe_options,
+		)
 		else {
 			continue;
 		};
 		any_for_endpoint = true;
-		let due_at = entry.next_poll_at.unwrap_or(now);
-		if due_at <= now && due.len() < WATCH_BATCH_LIMIT {
-			due.push(WatchTarget {
-				key: *key,
-				generation: entry.generation,
-				backend_start: backend_start.clone(),
-				instance: instance.clone(),
-				options: Arc::clone(options),
-			});
+		if due_at <= now {
+			candidates.push((
+				due_at,
+				entry.last_probed_seq,
+				storage_key.generation,
+				WatchTarget {
+					storage_key: storage_key.clone(),
+					backend_pid: key.backend_pid,
+					backend_start: backend_start.clone(),
+					instance: instance.clone(),
+					options: Arc::clone(options),
+				},
+			));
 		} else {
 			next_earliest = Some(match next_earliest {
 				Some(existing) => existing.min(due_at),
@@ -486,20 +699,28 @@ fn collect_due_targets(
 			});
 		}
 	}
+	// Prioritize oldest-due, then least-recently-probed entries so >64 pending
+	// disposals rotate fairly across batches regardless of HashMap order.
+	candidates.sort_by_key(|(due_at, last_probed_seq, generation, _)| {
+		(*due_at, *last_probed_seq, *generation)
+	});
+	let due = candidates
+		.into_iter()
+		.take(WATCH_BATCH_LIMIT)
+		.map(|(_, _, _, target)| target)
+		.collect();
 	(due, next_earliest, any_for_endpoint)
 }
 
 fn record_blocker(targets: &[WatchTarget], blocker: ProbeBlocker, next_poll_at: Instant) {
 	let mut map = lock_in_flight();
 	for target in targets {
-		if let Some(entry) = map.get_mut(&target.key)
-			&& entry.generation == target.generation
-		{
+		if let Some(entry) = map.get_mut(&target.storage_key) {
 			if entry.blocker.as_ref() != Some(&blocker) {
 				match &blocker {
 					ProbeBlocker::InstanceMismatch { expected, observed } => {
 						tracing::warn!(
-							backend_pid = target.key.backend_pid,
+							backend_pid = target.backend_pid,
 							expected_system_id = expected.system_id,
 							observed_system_id = observed.system_id,
 							expected_postmaster = %expected.postmaster_start,
@@ -513,42 +734,55 @@ fn record_blocker(targets: &[WatchTarget], blocker: ProbeBlocker, next_poll_at: 
 					}
 					ProbeBlocker::ProbeUnavailable(reason) => {
 						tracing::warn!(
-							backend_pid = target.key.backend_pid,
+							backend_pid = target.backend_pid,
 							%reason,
 							"keeping drain hold: observer probe unavailable"
 						);
 					}
 					ProbeBlocker::ObserverBudgetSaturated => {
 						tracing::warn!(
-							backend_pid = target.key.backend_pid,
+							backend_pid = target.backend_pid,
 							"keeping drain hold: dedicated observer budget saturated"
 						);
 					}
 				}
 				entry.blocker = Some(blocker.clone());
 			}
-			entry.backoff = (entry.backoff * 2).min(WATCH_MAX_BACKOFF);
+			entry.last_probed_seq = NEXT_PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
 			entry.next_poll_at = Some(next_poll_at);
 		}
 	}
 }
 
-fn mark_alive(key: BackendKey, generation: u64, next_poll_at: Instant) {
+fn mark_alive(storage_key: &StorageKey, next_poll_at: Instant) {
 	let mut map = lock_in_flight();
-	if let Some(entry) = map.get_mut(&key)
-		&& entry.generation == generation
-	{
+	if let Some(entry) = map.get_mut(storage_key) {
 		entry.blocker = None;
-		entry.backoff = WATCH_POLL;
+		entry.last_probed_seq = NEXT_PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
 		entry.next_poll_at = Some(next_poll_at);
 	}
 }
 
 struct ObserverConn {
 	connection: sqlx::PgConnection,
-	_permit: tokio::sync::OwnedSemaphorePermit,
 	#[cfg(test)]
 	_stat: ObserverConnStatGuard,
+	_permit: BudgetPermit,
+}
+
+async fn close_observer_conn(conn: ObserverConn) {
+	let ObserverConn {
+		connection,
+		#[cfg(test)]
+		_stat,
+		_permit,
+	} = conn;
+	// Close the PostgreSQL session before releasing `_stat` and `_permit` so
+	// concurrent connection count never exceeds the budget even momentarily.
+	let _ = tokio::time::timeout(WATCH_CLOSE_TIMEOUT, connection.close()).await;
+	#[cfg(test)]
+	drop(_stat);
+	drop(_permit);
 }
 
 async fn observe_endpoint(
@@ -557,9 +791,10 @@ async fn observe_endpoint(
 	wake: Arc<tokio::sync::Notify>,
 	alive_rx: tokio::sync::mpsc::Receiver<()>,
 ) {
-	let _guard = ObserverGuard {
+	let mut guard = ObserverGuard {
 		endpoint: endpoint.clone(),
 		observer_id,
+		retired: false,
 		_alive_rx: alive_rx,
 	};
 	let mut conn: Option<ObserverConn> = None;
@@ -568,21 +803,75 @@ async fn observe_endpoint(
 		let now = Instant::now();
 		let (due, next_earliest, any_for_endpoint) = collect_due_targets(&endpoint, now);
 		if !any_for_endpoint {
-			return;
+			if let Some(old_conn) = conn.take() {
+				close_observer_conn(old_conn).await;
+			}
+			#[cfg(test)]
+			let barrier = RETIRE_BARRIERS
+				.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner)
+				.remove(&endpoint);
+			#[cfg(test)]
+			if let Some(barrier) = barrier {
+				barrier.entered.notify_one();
+				barrier.proceed.notified().await;
+			}
+			if try_retire_observer(&endpoint, observer_id) {
+				guard.retired = true;
+				return;
+			}
+			continue;
 		}
 		if due.is_empty() {
+			if conn.is_some() && OBSERVER_BUDGET.has_waiters() {
+				if let Some(old_conn) = conn.take() {
+					close_observer_conn(old_conn).await;
+				}
+			}
 			let wait = next_earliest
 				.map(|at| at.saturating_duration_since(now))
 				.unwrap_or(WATCH_POLL);
-			let _ = tokio::time::timeout(wait, wake.notified()).await;
+			let notified = wake.notified();
+			tokio::pin!(notified);
+			notified.as_mut().enable();
+			let _ = tokio::time::timeout(wait, notified).await;
 			continue;
 		}
 		if conn.is_none() {
-			let Ok(permit) = Arc::clone(&*OBSERVER_BUDGET).try_acquire_owned() else {
-				record_blocker(&due, ProbeBlocker::ObserverBudgetSaturated, now + backoff);
-				let _ = tokio::time::timeout(backoff, wake.notified()).await;
-				backoff = (backoff * 2).min(WATCH_MAX_BACKOFF);
-				continue;
+			let permit = match OBSERVER_BUDGET.try_acquire_or_enqueue() {
+				BudgetAttempt::Acquired(permit) => permit,
+				BudgetAttempt::Queued(mut rx) => {
+					// Stay subscribed to `rx` across backoff ticks so a
+					// handed-off permit is claimed immediately without losing
+					// FIFO queue position or stalling behind `due.is_empty()`.
+					record_blocker(&due, ProbeBlocker::ObserverBudgetSaturated, now);
+					let mut wait_backoff = backoff;
+					let received = loop {
+						match tokio::time::timeout(wait_backoff, &mut rx).await {
+							Ok(Ok(permit)) => break Some(permit),
+							Ok(Err(_)) => break None,
+							Err(_) => {
+								if !has_watchable_for_endpoint(&endpoint) {
+									break None;
+								}
+								record_blocker(
+									&due,
+									ProbeBlocker::ObserverBudgetSaturated,
+									Instant::now(),
+								);
+								wait_backoff = (wait_backoff * 2).min(WATCH_MAX_BACKOFF);
+							}
+						}
+					};
+					let Some(permit) = received else {
+						continue;
+					};
+					if !has_watchable_for_endpoint(&endpoint) {
+						drop(permit);
+						continue;
+					}
+					permit
+				}
 			};
 			let connected = tokio::time::timeout(
 				super::limits::RELEASE_LIMIT,
@@ -594,9 +883,9 @@ async fn observe_endpoint(
 					backoff = WATCH_POLL;
 					conn = Some(ObserverConn {
 						connection,
-						_permit: permit,
 						#[cfg(test)]
 						_stat: record_observer_connect(&endpoint),
+						_permit: permit,
 					});
 				}
 				Ok(Err(error)) => {
@@ -623,7 +912,7 @@ async fn observe_endpoint(
 				}
 			}
 		}
-		let pids: Vec<i32> = due.iter().map(|target| target.key.backend_pid).collect();
+		let pids: Vec<i32> = due.iter().map(|target| target.backend_pid).collect();
 		let starts: Vec<String> = due
 			.iter()
 			.map(|target| target.backend_start.clone())
@@ -654,25 +943,53 @@ async fn observe_endpoint(
 							},
 							completed_at + WATCH_POLL,
 						);
-					} else if alive_set.contains(&format!(
-						"{}|{}",
-						target.key.backend_pid, target.backend_start
-					)) {
-						mark_alive(target.key, target.generation, completed_at + WATCH_POLL);
+					} else if alive_set
+						.contains(&format!("{}|{}", target.backend_pid, target.backend_start))
+					{
+						mark_alive(&target.storage_key, completed_at + WATCH_POLL);
 					} else {
-						confirm_generation(target.key, target.generation);
+						confirm_storage_key(&target.storage_key);
 					}
 				}
-				if any_mismatch {
-					// Drop a connection pinned to a different PostgreSQL member
-					// so the next poll can dial the originating instance again.
-					conn = None;
+				if any_mismatch || OBSERVER_BUDGET.has_waiters() {
+					// Close a connection pinned to another member or yield the
+					// permit immediately when another endpoint is waiting.
+					if let Some(old_conn) = conn.take() {
+						close_observer_conn(old_conn).await;
+					}
 				}
-				// Enforce a hard per-endpoint query-rate ceiling across bursts.
-				tokio::time::sleep(WATCH_POLL).await;
+				if !has_watchable_for_endpoint(&endpoint) {
+					continue;
+				}
+				if conn.is_some() && !OBSERVER_BUDGET.has_waiters() {
+					let notified = OBSERVER_BUDGET.yield_notify.notified();
+					tokio::pin!(notified);
+					notified.as_mut().enable();
+					if !OBSERVER_BUDGET.has_waiters() {
+						let remaining =
+							(completed_at + WATCH_POLL).saturating_duration_since(Instant::now());
+						if !remaining.is_zero() {
+							let _ = tokio::time::timeout(remaining, notified).await;
+						}
+					}
+				}
+				if conn.is_some() && OBSERVER_BUDGET.has_waiters() {
+					if let Some(old_conn) = conn.take() {
+						close_observer_conn(old_conn).await;
+					}
+				}
+				// Enforce a hard per-endpoint query-rate ceiling across bursts
+				// without holding a permit if we already yielded above.
+				let remaining =
+					(completed_at + WATCH_POLL).saturating_duration_since(Instant::now());
+				if !remaining.is_zero() {
+					tokio::time::sleep(remaining).await;
+				}
 			}
 			Ok(Err(error)) => {
-				conn = None;
+				if let Some(old_conn) = conn.take() {
+					close_observer_conn(old_conn).await;
+				}
 				record_blocker(
 					&due,
 					ProbeBlocker::ProbeUnavailable(error.to_string()),
@@ -682,7 +999,9 @@ async fn observe_endpoint(
 				backoff = (backoff * 2).min(WATCH_MAX_BACKOFF);
 			}
 			Err(_) => {
-				conn = None;
+				if let Some(old_conn) = conn.take() {
+					close_observer_conn(old_conn).await;
+				}
 				record_blocker(
 					&due,
 					ProbeBlocker::ProbeUnavailable("probe query timed out".into()),
@@ -695,13 +1014,13 @@ async fn observe_endpoint(
 	}
 }
 
-fn lock_in_flight() -> std::sync::MutexGuard<'static, HashMap<BackendKey, Entry>> {
+fn lock_in_flight() -> std::sync::MutexGuard<'static, HashMap<StorageKey, Entry>> {
 	IN_FLIGHT
 		.lock()
 		.unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn update_flag(map: &HashMap<BackendKey, Entry>) {
+fn update_flag(map: &HashMap<StorageKey, Entry>) {
 	HAS_IN_FLIGHT.store(!map.is_empty(), Ordering::Release);
 }
 
@@ -730,9 +1049,9 @@ impl Drop for OwnerGuard {
 		{
 			let now = Instant::now();
 			let mut map = lock_in_flight();
-			let keys: Vec<BackendKey> = map
+			let keys: Vec<StorageKey> = map
 				.iter()
-				.filter_map(|(key, entry)| (entry.owner_id == Some(self.0)).then_some(*key))
+				.filter_map(|(key, entry)| (entry.owner_id == Some(self.0)).then(|| key.clone()))
 				.collect();
 			for key in keys {
 				if let Some(entry) = map.get_mut(&key) {
@@ -773,25 +1092,18 @@ pub(super) fn should_track() -> bool {
 
 #[cfg(test)]
 pub(super) fn take_slot(key: BackendKey) -> Option<PendingDisposal> {
-	take_slot_inner(key, None, None, None)
+	take_slot_inner(DisposalKey::BackendOnly(key), None)
 }
 
 pub(super) fn take_slot_with_probe(
 	identity: BackendIdentity,
 	probe_options: Option<Arc<sqlx::postgres::PgConnectOptions>>,
 ) -> Option<PendingDisposal> {
-	take_slot_inner(
-		identity.key,
-		Some(identity.backend_start),
-		Some(identity.instance),
-		probe_options,
-	)
+	take_slot_inner(DisposalKey::from_identity(&identity), probe_options)
 }
 
 fn take_slot_inner(
-	key: BackendKey,
-	backend_start: Option<String>,
-	instance: Option<InstanceIdentity>,
+	disposal: DisposalKey,
 	probe_options: Option<Arc<sqlx::postgres::PgConnectOptions>>,
 ) -> Option<PendingDisposal> {
 	let fence = ACTIVE_SLOT
@@ -811,12 +1123,12 @@ fn take_slot_inner(
 	let owner_id = ACTIVE_OWNER.try_with(|id| *id).ok();
 	let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
 	Some(PendingDisposal {
-		key,
-		generation,
+		storage_key: StorageKey {
+			disposal,
+			generation,
+		},
 		owner_id,
 		has_hold,
-		backend_start,
-		instance,
 		endpoint,
 		probe_options,
 		state: PendingState::Local { fence, hold },
@@ -830,47 +1142,57 @@ pub(super) fn has_in_flight() -> bool {
 /// Confirm definitive physical disposal after `RESET ROLE` and `RESET ALL`.
 #[cfg(test)]
 pub(super) fn confirm(key: BackendKey) {
-	confirm_matching(key, None);
+	confirm_oldest_for_backend(key);
 }
 
-/// Confirm definitive physical disposal only when both the PostgreSQL instance
-/// identity and backend generation (`backend_start`) match, preventing a
-/// standby or reused PID from clearing an older backend's entry.
+/// Confirm definitive physical disposal only for the exact PostgreSQL instance
+/// identity and backend generation (`backend_start`), preventing a standby,
+/// restarted postmaster, or reused PID from clearing another entry.
 pub(super) fn confirm_identity(identity: &BackendIdentity) {
-	confirm_matching(identity.key, Some(identity));
-}
-
-fn confirm_matching(key: BackendKey, identity: Option<&BackendIdentity>) {
+	let target = DisposalKey::from_identity(identity);
 	let removed = {
 		let mut map = lock_in_flight();
-		let matches = map.get(&key).is_some_and(|entry| match identity {
-			Some(actual) => identity_matches(entry, actual),
-			None => true,
-		});
-		let removed = matches.then(|| map.remove(&key)).flatten();
+		let key = map
+			.keys()
+			.filter(|storage_key| storage_key.disposal == target)
+			.min_by_key(|storage_key| storage_key.generation)
+			.cloned();
+		let removed = key.and_then(|storage_key| map.remove(&storage_key));
 		update_flag(&map);
 		removed
 	};
-	if let Some(entry) = removed {
-		if let Some(fence) = entry.fence {
-			fence.confirm();
-		}
-		drop(entry.hold);
-	}
+	release_removed_entry(removed);
+}
+
+#[cfg(test)]
+fn confirm_oldest_for_backend(key: BackendKey) {
+	let removed = {
+		let mut map = lock_in_flight();
+		let storage_key = map
+			.keys()
+			.filter(|storage_key| storage_key.disposal.backend_key() == key)
+			.min_by_key(|storage_key| storage_key.generation)
+			.cloned();
+		let removed = storage_key.and_then(|sk| map.remove(&sk));
+		update_flag(&map);
+		removed
+	};
+	release_removed_entry(removed);
 }
 
 /// Confirm only the specific checkout generation so a late confirmation from a
 /// prior transaction cannot clear a newer fence registered on the same backend.
-fn confirm_generation(key: BackendKey, generation: u64) {
+fn confirm_storage_key(storage_key: &StorageKey) {
 	let removed = {
 		let mut map = lock_in_flight();
-		let matches = map
-			.get(&key)
-			.is_some_and(|entry| entry.generation == generation);
-		let removed = matches.then(|| map.remove(&key)).flatten();
+		let removed = map.remove(storage_key);
 		update_flag(&map);
 		removed
 	};
+	release_removed_entry(removed);
+}
+
+fn release_removed_entry(removed: Option<Entry>) {
 	if let Some(entry) = removed {
 		if let Some(fence) = entry.fence {
 			fence.confirm();
@@ -884,39 +1206,45 @@ fn confirm_generation(key: BackendKey, generation: u64) {
 /// until the bounded per-endpoint observer proves that the exact originating
 /// PostgreSQL instance no longer has that backend generation in `pg_stat_activity`.
 pub(super) fn await_backend_termination(identity: &BackendIdentity) {
-	let mut removed = None;
-	let mut endpoint = None;
+	let target = DisposalKey::from_identity(identity);
+	let mut removed = Vec::new();
+	let mut endpoints = Vec::new();
 	{
+		let now = Instant::now();
 		let mut map = lock_in_flight();
-		if map
-			.get(&identity.key)
-			.is_some_and(|entry| identity_matches(entry, identity))
-		{
-			let keep_for_watch = map.get(&identity.key).is_some_and(|entry| {
-				entry.hold.is_some()
-					&& entry.backend_start.is_some()
-					&& entry.instance.is_some()
-					&& entry.endpoint.is_some()
-					&& entry.probe_options.is_some()
+		let matching: Vec<StorageKey> = map
+			.keys()
+			.filter(|storage_key| storage_key.disposal == target)
+			.cloned()
+			.collect();
+		for storage_key in matching {
+			let keep_for_watch = map.get(&storage_key).is_some_and(|entry| {
+				entry.hold.is_some() && entry.endpoint.is_some() && entry.probe_options.is_some()
 			});
 			if keep_for_watch {
-				if let Some(entry) = map.get_mut(&identity.key) {
-					entry.next_poll_at = Some(Instant::now());
-					endpoint = entry.endpoint.clone();
+				if let Some(entry) = map.get_mut(&storage_key) {
+					entry.next_poll_at = Some(now);
+					if let Some(endpoint) = entry.endpoint.clone()
+						&& !endpoints.contains(&endpoint)
+					{
+						endpoints.push(endpoint);
+					}
 				}
-			} else {
-				removed = map.remove(&identity.key);
-				update_flag(&map);
+			} else if let Some(entry) = map.remove(&storage_key) {
+				removed.push(entry);
 			}
 		}
+		if !removed.is_empty() {
+			update_flag(&map);
+		}
 	}
-	if let Some(entry) = removed {
+	for entry in removed {
 		if let Some(fence) = entry.fence {
 			fence.transfer_to_owner();
 		}
 		drop(entry.hold);
 	}
-	if let Some(endpoint) = endpoint {
+	for endpoint in endpoints {
 		ensure_observer(endpoint);
 	}
 }
@@ -928,7 +1256,17 @@ pub(crate) fn in_flight_count() -> usize {
 
 #[cfg(test)]
 fn has_entry(key: BackendKey) -> bool {
-	lock_in_flight().contains_key(&key)
+	lock_in_flight()
+		.keys()
+		.any(|storage_key| storage_key.disposal.backend_key() == key)
+}
+
+#[cfg(test)]
+fn has_identity_entry(identity: &BackendIdentity) -> bool {
+	let target = DisposalKey::from_identity(identity);
+	lock_in_flight()
+		.keys()
+		.any(|storage_key| storage_key.disposal == target)
 }
 
 enum PendingState {
@@ -944,12 +1282,9 @@ enum PendingState {
 /// until `commit`/`rollback` confirms disposal or hands them to `IN_FLIGHT`
 /// for `after_release` cleanup.
 pub(in crate::database) struct PendingDisposal {
-	key: BackendKey,
-	generation: u64,
+	storage_key: StorageKey,
 	owner_id: Option<u64>,
 	has_hold: bool,
-	backend_start: Option<String>,
-	instance: Option<InstanceIdentity>,
 	endpoint: Option<EndpointKey>,
 	probe_options: Option<Arc<sqlx::postgres::PgConnectOptions>>,
 	state: PendingState,
@@ -963,18 +1298,15 @@ impl PendingDisposal {
 			}
 			let mut map = lock_in_flight();
 			map.insert(
-				self.key,
+				self.storage_key.clone(),
 				Entry {
-					generation: self.generation,
 					owner_id: self.owner_id,
 					fence,
 					hold,
-					backend_start: self.backend_start.take(),
-					instance: self.instance.take(),
 					endpoint: self.endpoint.take(),
 					probe_options: self.probe_options.take(),
 					next_poll_at: None,
-					backoff: WATCH_POLL,
+					last_probed_seq: 0,
 					blocker: None,
 				},
 			);
@@ -997,7 +1329,7 @@ impl PendingDisposal {
 				}
 				drop(hold);
 			}
-			PendingState::Registered => confirm_generation(self.key, self.generation),
+			PendingState::Registered => confirm_storage_key(&self.storage_key),
 			PendingState::Confirmed => {}
 		}
 	}
@@ -1010,14 +1342,12 @@ impl Drop for PendingDisposal {
 		if unconfirmed && self.has_hold {
 			let endpoint = {
 				let mut map = lock_in_flight();
-				map.get_mut(&self.key)
-					.filter(|entry| entry.generation == self.generation)
-					.and_then(|entry| {
-						entry
-							.next_poll_at
-							.get_or_insert(Instant::now() + WATCH_GRACE);
-						entry.endpoint.clone()
-					})
+				map.get_mut(&self.storage_key).and_then(|entry| {
+					entry
+						.next_poll_at
+						.get_or_insert(Instant::now() + WATCH_GRACE);
+					entry.endpoint.clone()
+				})
 			};
 			if let Some(endpoint) = endpoint {
 				ensure_observer(endpoint);
@@ -1970,7 +2300,7 @@ mod tests {
 
 		tokio::time::timeout(Duration::from_secs(3), async {
 			while !matches!(
-				blocker_for(identity.key),
+				blocker_for(&identity),
 				Some(ProbeBlocker::InstanceMismatch { .. })
 			) {
 				tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1989,7 +2319,7 @@ mod tests {
 		assert_eq!(supervisor.active_count(), 1);
 		assert_eq!(in_flight_count(), baseline + 1);
 		assert!(matches!(
-			blocker_for(identity.key),
+			blocker_for(&identity),
 			Some(ProbeBlocker::InstanceMismatch { ref expected, ref observed })
 				if expected == &identity.instance && observed == &standby_instance
 		));
@@ -2013,7 +2343,7 @@ mod tests {
 		// still alive: InstanceMismatch clears, yet hold stays fenced.
 		proxy.set_upstream(&primary_server_url);
 		tokio::time::timeout(Duration::from_secs(3), async {
-			while blocker_for(identity.key).is_some() {
+			while blocker_for(&identity).is_some() {
 				tokio::time::sleep(Duration::from_millis(20)).await;
 			}
 		})
@@ -2127,10 +2457,7 @@ mod tests {
 
 		// Saturate the global observer budget first: saturation must report a
 		// blocker and keep all 12 holds intact, never releasing early.
-		let saturated = Arc::clone(&*OBSERVER_BUDGET)
-			.acquire_many_owned(OBSERVER_MAX_TOTAL_CONNECTIONS as u32)
-			.await
-			.unwrap();
+		let saturated = OBSERVER_BUDGET.acquire_all_for_test();
 		let held_children = proxy.pause_existing().await;
 		drop(parent);
 
@@ -2143,7 +2470,7 @@ mod tests {
 		.expect("all 12 cancelled children must register IN_FLIGHT holds");
 		tokio::time::timeout(Duration::from_secs(2), async {
 			while !matches!(
-				blocker_for(collected[0].key),
+				blocker_for(&collected[0]),
 				Some(ProbeBlocker::ObserverBudgetSaturated)
 			) {
 				tokio::time::sleep(Duration::from_millis(15)).await;
@@ -2199,5 +2526,489 @@ mod tests {
 		.await
 		.expect("observer must drop its dedicated connection once idle");
 		pool.close().await;
+	}
+
+	#[tokio::test]
+	async fn equal_cluster_and_pid_on_different_instances_keep_independent_holds() {
+		let shared_key = BackendKey {
+			system_id: 900_077,
+			backend_pid: 1234,
+		};
+		let identity_a = BackendIdentity {
+			key: shared_key,
+			backend_start: "2026-12-21T00:00:00.000001Z".into(),
+			instance: InstanceIdentity {
+				system_id: shared_key.system_id,
+				postmaster_start: "2026-12-21T00:00:00.000000Z".into(),
+				in_recovery: false,
+				server_addr: Some("10.0.0.1".into()),
+				server_port: Some(5432),
+			},
+		};
+		let identity_b = BackendIdentity {
+			key: shared_key,
+			backend_start: "2026-12-21T00:00:00.000001Z".into(),
+			instance: InstanceIdentity {
+				system_id: shared_key.system_id,
+				postmaster_start: "2026-12-21T00:00:01.000000Z".into(),
+				in_recovery: true,
+				server_addr: Some("10.0.0.2".into()),
+				server_port: Some(5433),
+			},
+		};
+
+		let supervisor_a = aidash_application::task_group::DrainSupervisor::new(1);
+		let supervisor_b = aidash_application::task_group::DrainSupervisor::new(1);
+		let baseline = in_flight_count();
+
+		let id_a = identity_a.clone();
+		let (a_tx, a_rx) = tokio::sync::oneshot::channel();
+		let mut parent_a = Box::pin(crate::database::provider_io::isolated_task_under(
+			&supervisor_a,
+			async move {
+				let mut pending = take_slot_with_probe(id_a, None).expect("hold A");
+				pending.register_before_terminal();
+				let _ = a_tx.send(());
+				std::future::pending::<()>().await;
+			},
+		));
+		assert!(futures_util::poll!(&mut parent_a).is_pending());
+		a_rx.await.unwrap();
+
+		let id_b = identity_b.clone();
+		let (b_tx, b_rx) = tokio::sync::oneshot::channel();
+		let mut parent_b = Box::pin(crate::database::provider_io::isolated_task_under(
+			&supervisor_b,
+			async move {
+				let mut pending = take_slot_with_probe(id_b, None).expect("hold B");
+				pending.register_before_terminal();
+				let _ = b_tx.send(());
+				std::future::pending::<()>().await;
+			},
+		));
+		assert!(futures_util::poll!(&mut parent_b).is_pending());
+		b_rx.await.unwrap();
+
+		assert_eq!(in_flight_count(), baseline + 2);
+		assert!(has_identity_entry(&identity_a));
+		assert!(has_identity_entry(&identity_b));
+
+		// Confirming member B must release only B's hold and drain; member A
+		// stays registered and fenced despite matching system_id, pid, and
+		// backend_start.
+		confirm_identity(&identity_b);
+		assert!(!has_identity_entry(&identity_b));
+		assert!(has_identity_entry(&identity_a));
+		assert_eq!(in_flight_count(), baseline + 1);
+
+		drop(parent_b);
+		let drained_b =
+			tokio::time::timeout(Duration::from_secs(1), supervisor_b.abort_and_drain())
+				.await
+				.expect("member B drain must complete immediately after B's confirmation");
+		assert_eq!(
+			supervisor_b
+				.next_generation(drained_b)
+				.unwrap()
+				.generation(),
+			2
+		);
+
+		drop(parent_a);
+		let mut drain_a = Box::pin(supervisor_a.abort_and_drain());
+		assert!(
+			tokio::time::timeout(Duration::from_millis(150), &mut drain_a)
+				.await
+				.is_err(),
+			"member A drain must stay fenced while A's hold remains unconfirmed"
+		);
+		assert!(has_identity_entry(&identity_a));
+
+		confirm_identity(&identity_a);
+		let drained_a = tokio::time::timeout(Duration::from_secs(1), drain_a)
+			.await
+			.expect("member A drain must release once A itself is confirmed");
+		assert_eq!(
+			supervisor_a
+				.next_generation(drained_a)
+				.unwrap()
+				.generation(),
+			2
+		);
+		assert_eq!(in_flight_count(), baseline);
+	}
+
+	fn advisory_lock_and_report_identity(
+		pool: crate::database::native::Pool,
+		scope: aidash_application::tenancy::TenancyScope,
+		identity_tx: tokio::sync::oneshot::Sender<BackendIdentity>,
+		started: Arc<tokio::sync::Notify>,
+		hold_before_ready: Option<Duration>,
+		advisory_lock_key: i64,
+	) -> std::pin::Pin<Box<dyn Future<Output = crate::Result<()>> + Send + 'static>> {
+		Box::pin(async move {
+			use reinhardt::query::{Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+			let mut tx = pool.begin(&scope).await?;
+			let lock_sql = Query::select()
+				.expr(Expr::cust(format!("pg_advisory_lock({advisory_lock_key})")))
+				.to_string(PostgresQueryBuilder);
+			tx.execute(&lock_sql, vec![]).await?;
+			let mut select = Query::select();
+			select_backend_identity(&mut select);
+			let sql = select.to_string(PostgresQueryBuilder);
+			let row = tx.fetch_one(&sql, vec![]).await?;
+			let identity =
+				BackendIdentity::from_row(&row).map_err(reinhardt::core::exception::Error::from)?;
+			if let Some(wait) = hold_before_ready {
+				tokio::time::sleep(wait).await;
+			}
+			let _ = identity_tx.send(identity);
+			started.notify_one();
+			std::future::pending::<()>().await;
+			drop(tx);
+			Ok(())
+		})
+	}
+
+	#[rstest::rstest]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn observer_retirement_does_not_lose_skipped_hook_disposal(
+		#[future] database: DatabaseFixture,
+	) {
+		let db = database.await;
+		let proxy = RoutingProxy::start(&db.url).await;
+		let proxy_opts = crate::database::workload::options(&proxy.url).unwrap();
+		let endpoint = EndpointKey::from_options(&proxy_opts);
+		let hook = crate::database::runtime::TestReleaseHook::default();
+		let pool = crate::database::runtime::open_for_test(
+			&proxy.url,
+			2,
+			Duration::from_millis(120),
+			hook.clone(),
+		)
+		.await
+		.unwrap();
+		let baseline = in_flight_count();
+		let barrier_entered = Arc::new(tokio::sync::Notify::new());
+		let barrier_proceed = Arc::new(tokio::sync::Notify::new());
+		RETIRE_BARRIERS
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.insert(
+				endpoint.clone(),
+				RetirementBarrier {
+					entered: Arc::clone(&barrier_entered),
+					proceed: Arc::clone(&barrier_proceed),
+				},
+			);
+
+		// Child 1 skips after_release due to max_lifetime, drains via the
+		// observer, and pauses the observer right between the empty scan and
+		// atomic retirement.
+		let sup1 = aidash_application::task_group::DrainSupervisor::new(1);
+		let s1 = Arc::new(tokio::sync::Notify::new());
+		let (id1_tx, id1_rx) = tokio::sync::oneshot::channel();
+		let mut p1 = Box::pin(crate::database::provider_io::join_isolated_under(
+			&sup1,
+			[lock_row_and_report_identity(
+				pool.clone(),
+				db.tenant("acme").await,
+				id1_tx,
+				Arc::clone(&s1),
+				Some(Duration::from_millis(180)),
+				None,
+			)],
+		));
+		assert!(futures_util::poll!(&mut p1).is_pending());
+		let _id1 = id1_rx.await.unwrap();
+		s1.notified().await;
+		drop(p1);
+		let drained1 = tokio::time::timeout(Duration::from_secs(5), sup1.abort_and_drain())
+			.await
+			.expect("child 1 must drain");
+		assert_eq!(sup1.next_generation(drained1).unwrap().generation(), 2);
+		tokio::time::timeout(Duration::from_secs(2), barrier_entered.notified())
+			.await
+			.expect("observer 1 must pause between empty scan and retirement");
+
+		// While observer 1 is paused before retiring, child 2 cancels with a
+		// skipped after_release hook and calls ensure_observer on the live
+		// retiring handle. No third disposal occurs.
+		let sup2 = aidash_application::task_group::DrainSupervisor::new(1);
+		let s2 = Arc::new(tokio::sync::Notify::new());
+		let (id2_tx, id2_rx) = tokio::sync::oneshot::channel();
+		let mut p2 = Box::pin(crate::database::provider_io::join_isolated_under(
+			&sup2,
+			[lock_row_and_report_identity(
+				pool.clone(),
+				db.tenant("acme").await,
+				id2_tx,
+				Arc::clone(&s2),
+				Some(Duration::from_millis(180)),
+				None,
+			)],
+		));
+		assert!(futures_util::poll!(&mut p2).is_pending());
+		let id2 = id2_rx.await.unwrap();
+		s2.notified().await;
+		let pause2 = proxy.pause_existing().await;
+		drop(p2);
+		tokio::time::timeout(Duration::from_secs(2), async {
+			while !has_identity_entry(&id2) {
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.expect("child 2 must register hold before observer 1 retires");
+
+		// Let observer 1 attempt retirement and unblock child 2's backend exit.
+		barrier_proceed.notify_one();
+		tokio::time::sleep(Duration::from_millis(50)).await;
+		drop(pause2);
+		let drained2 = tokio::time::timeout(Duration::from_secs(5), sup2.abort_and_drain())
+			.await
+			.expect("skipped-hook child 2 must drain without any third disposal");
+		assert_eq!(sup2.next_generation(drained2).unwrap().generation(), 2);
+		assert_eq!(in_flight_count(), baseline);
+		assert_eq!(hook.calls.load(Ordering::SeqCst), 0);
+		pool.close().await;
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn five_endpoints_with_four_long_lived_disposals_do_not_starve_fifth(
+		#[future] database: DatabaseFixture,
+	) {
+		const LONG_LIVED: usize = 4;
+
+		let db = database.await;
+		let mut proxies = Vec::with_capacity(LONG_LIVED + 1);
+		let mut pools = Vec::with_capacity(LONG_LIVED + 1);
+		for _ in 0..=LONG_LIVED {
+			let proxy = RoutingProxy::start(&db.url).await;
+			let hook = crate::database::runtime::TestReleaseHook::default();
+			let pool = crate::database::runtime::open_for_test(
+				&proxy.url,
+				2,
+				Duration::from_millis(120),
+				hook,
+			)
+			.await
+			.unwrap();
+			proxies.push(proxy);
+			pools.push(pool);
+		}
+		tokio::time::timeout(Duration::from_secs(2), async {
+			while GLOBAL_ACTIVE_CONNS.load(Ordering::SeqCst) != 0 {
+				tokio::time::sleep(Duration::from_millis(15)).await;
+			}
+		})
+		.await
+		.expect("prior observers must be idle before measuring peak");
+		GLOBAL_PEAK_CONNS.store(0, Ordering::SeqCst);
+
+		let baseline = in_flight_count();
+		let mut supervisors = Vec::with_capacity(LONG_LIVED);
+		let mut pauses = Vec::with_capacity(LONG_LIVED);
+		let mut long_ids = Vec::with_capacity(LONG_LIVED);
+		for index in 0..LONG_LIVED {
+			let sup = aidash_application::task_group::DrainSupervisor::new(1);
+			let started = Arc::new(tokio::sync::Notify::new());
+			let (id_tx, id_rx) = tokio::sync::oneshot::channel();
+			let mut parent = Box::pin(crate::database::provider_io::join_isolated_under(
+				&sup,
+				[advisory_lock_and_report_identity(
+					pools[index].clone(),
+					db.tenant("acme").await,
+					id_tx,
+					Arc::clone(&started),
+					Some(Duration::from_millis(180)),
+					2015_0500_i64 + index as i64,
+				)],
+			));
+			assert!(futures_util::poll!(&mut parent).is_pending());
+			let identity = id_rx.await.unwrap();
+			started.notified().await;
+			pauses.push(proxies[index].pause_existing().await);
+			drop(parent);
+			long_ids.push(identity);
+			supervisors.push(sup);
+		}
+
+		// Wait until all 4 long-lived endpoints hold active observer connections.
+		let endpoint_keys: Vec<EndpointKey> = proxies
+			.iter()
+			.map(|proxy| {
+				let opts = crate::database::workload::options(&proxy.url).unwrap();
+				EndpointKey::from_options(&opts)
+			})
+			.collect();
+		tokio::time::timeout(Duration::from_secs(3), async {
+			while endpoint_keys[..LONG_LIVED]
+				.iter()
+				.any(|ep| endpoint_stats(ep).batch_queries.load(Ordering::SeqCst) == 0)
+			{
+				tokio::time::sleep(Duration::from_millis(20)).await;
+			}
+		})
+		.await
+		.expect("all 4 long-lived endpoints must actively probe");
+		assert_eq!(GLOBAL_ACTIVE_CONNS.load(Ordering::SeqCst), LONG_LIVED);
+
+		// Start and immediately cancel the 5th endpoint's child while the first
+		// 4 remain stuck indefinitely. The 5th must confirm in bounded time
+		// without global concurrent connections ever exceeding 4.
+		let sup5 = aidash_application::task_group::DrainSupervisor::new(1);
+		let s5 = Arc::new(tokio::sync::Notify::new());
+		let (id5_tx, id5_rx) = tokio::sync::oneshot::channel();
+		let mut p5 = Box::pin(crate::database::provider_io::join_isolated_under(
+			&sup5,
+			[advisory_lock_and_report_identity(
+				pools[LONG_LIVED].clone(),
+				db.tenant("acme").await,
+				id5_tx,
+				Arc::clone(&s5),
+				Some(Duration::from_millis(180)),
+				2015_0500_i64 + LONG_LIVED as i64,
+			)],
+		));
+		assert!(futures_util::poll!(&mut p5).is_pending());
+		let _id5 = id5_rx.await.unwrap();
+		s5.notified().await;
+		drop(p5);
+
+		let drained5 = tokio::time::timeout(Duration::from_secs(5), sup5.abort_and_drain())
+			.await
+			.expect("5th endpoint must not starve behind 4 long-lived disposals");
+		assert_eq!(sup5.next_generation(drained5).unwrap().generation(), 2);
+		assert!(
+			GLOBAL_PEAK_CONNS.load(Ordering::SeqCst) <= OBSERVER_MAX_TOTAL_CONNECTIONS,
+			"peak observer connections exceeded hard cap {OBSERVER_MAX_TOTAL_CONNECTIONS}"
+		);
+		assert_eq!(in_flight_count(), baseline + LONG_LIVED);
+		for identity in &long_ids {
+			assert!(has_identity_entry(identity));
+		}
+
+		// Unblock and drain the 4 long-lived endpoints cleanly.
+		drop(pauses);
+		for sup in supervisors {
+			let drained = tokio::time::timeout(Duration::from_secs(5), sup.abort_and_drain())
+				.await
+				.expect("long-lived endpoint must drain after unblock");
+			assert_eq!(sup.next_generation(drained).unwrap().generation(), 2);
+		}
+		assert_eq!(in_flight_count(), baseline);
+		tokio::time::timeout(Duration::from_secs(2), async {
+			while GLOBAL_ACTIVE_CONNS.load(Ordering::SeqCst) != 0 {
+				tokio::time::sleep(Duration::from_millis(15)).await;
+			}
+		})
+		.await
+		.expect("all observer connections must drop once idle");
+		for pool in pools {
+			pool.close().await;
+		}
+	}
+
+	#[test]
+	fn collect_due_targets_rotates_all_entries_past_batch_limit() {
+		const TOTAL: usize = WATCH_BATCH_LIMIT + 6;
+		let endpoint = EndpointKey {
+			host: "rotation.test.local".into(),
+			port: 5432,
+			database: Some("aidash".into()),
+			username: "aidash_server".into(),
+		};
+		let options = Arc::new(
+			sqlx::postgres::PgConnectOptions::new()
+				.host(&endpoint.host)
+				.port(endpoint.port)
+				.database("aidash")
+				.username(&endpoint.username),
+		);
+		let instance = InstanceIdentity {
+			system_id: 900_999,
+			postmaster_start: "2026-12-21T00:00:00.000000Z".into(),
+			in_recovery: false,
+			server_addr: Some("127.0.0.1".into()),
+			server_port: Some(5432),
+		};
+		let base_time = Instant::now();
+		let mut supervisors = Vec::with_capacity(TOTAL);
+		let mut keys = Vec::with_capacity(TOTAL);
+
+		let rt = tokio::runtime::Builder::new_current_thread()
+			.build()
+			.unwrap();
+		rt.block_on(async {
+			for index in 0..TOTAL {
+				let sup = aidash_application::task_group::DrainSupervisor::new(1);
+				let key = BackendKey {
+					system_id: instance.system_id,
+					backend_pid: 10_000 + index as i32,
+				};
+				let identity = BackendIdentity {
+					key,
+					backend_start: format!("2026-12-21T00:00:{:02}.000000Z", index % 60),
+					instance: instance.clone(),
+				};
+				let disposal = DisposalKey::from_identity(&identity);
+				let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+				let storage_key = StorageKey {
+					disposal,
+					generation,
+				};
+				let task_hold = crate::database::provider_io::isolated_task_under(&sup, async {
+					aidash_application::task_group::current_disposal_hold()
+				})
+				.await
+				.unwrap()
+				.value;
+				assert!(task_hold.is_some());
+				let mut map = lock_in_flight();
+				map.insert(
+					storage_key.clone(),
+					Entry {
+						owner_id: None,
+						fence: None,
+						hold: task_hold,
+						endpoint: Some(endpoint.clone()),
+						probe_options: Some(Arc::clone(&options)),
+						next_poll_at: Some(base_time),
+						last_probed_seq: 0,
+						blocker: None,
+					},
+				);
+				update_flag(&map);
+				supervisors.push(sup);
+				keys.push(storage_key);
+			}
+		});
+
+		let mut seen = HashSet::new();
+		let mut now = base_time;
+		for batch_index in 0..5 {
+			let (due, _, any_for_endpoint) = collect_due_targets(&endpoint, now);
+			assert!(any_for_endpoint);
+			assert_eq!(due.len(), WATCH_BATCH_LIMIT);
+			for target in &due {
+				seen.insert(target.storage_key.clone());
+				mark_alive(&target.storage_key, now + WATCH_POLL);
+			}
+			if batch_index == 1 {
+				assert_eq!(
+					seen.len(),
+					TOTAL,
+					"all {TOTAL} due entries must be probed within 2 batches"
+				);
+			}
+			now += WATCH_POLL;
+		}
+
+		for storage_key in &keys {
+			confirm_storage_key(storage_key);
+		}
+		drop(supervisors);
 	}
 }
