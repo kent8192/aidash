@@ -9,6 +9,32 @@ use reinhardt::query::{
 use serde_json::json;
 use uuid::Uuid;
 
+// Existing proofs hash ordered Run JSON. Only clean completed Runs with a
+// null error were eligible before 0310. Preserve every other byte, including
+// nested object order, when checking that historical representation.
+fn run_digest_matches(run: &aidash_domain::Run, digest: &str) -> Result<bool> {
+	use aidash_domain::semantic::indexing::content_digest;
+	let current = serde_json::to_string(run)?;
+	if content_digest(&current) == digest {
+		return Ok(true);
+	}
+	if run.lease_owner.is_some() || run.lease_until.is_some() || run.causes != Default::default() {
+		return Ok(false);
+	}
+	let updated = serde_json::to_string(&run.updated_at)?;
+	let causes = serde_json::to_string(&run.causes)?;
+	let suffix = format!(
+		r#","causes":{causes},"lease_owner":null,"lease_until":null,"updated_at":{updated}}}"#
+	);
+	let Some(prefix) = current.strip_suffix(&suffix) else {
+		return Ok(false);
+	};
+	let old = format!(
+		r#"{prefix},"error":null,"lease_owner":null,"lease_until":null,"updated_at":{updated}}}"#
+	);
+	Ok(content_digest(&old) == digest)
+}
+
 fn run_memory_visible(reader: Option<Uuid>, run: Uuid, terminal: bool) -> bool {
 	terminal || reader.is_none_or(|reader| reader == run)
 }
@@ -837,10 +863,7 @@ pub(crate) fn sources_in_reader<'a>(
 							));
 						}
 						visibility.require(lease.access(), run.metadata()).await?;
-						if aidash_domain::semantic::indexing::content_digest(
-							&serde_json::to_string(&run)?,
-						) != digest
-						{
+						if !run_digest_matches(&run, &digest)? {
 							return Err(Error::Conflict(
 								"memory Run evidence digest changed".into(),
 							));

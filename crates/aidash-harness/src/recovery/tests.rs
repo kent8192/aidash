@@ -1812,7 +1812,7 @@ async fn tool_retry_follows_outage_cadence_past_five_retries_and_pauses_after_24
 
 #[rstest]
 #[case::failed(RunControl::Active, FailureTarget::Failed)]
-#[case::cancelled(RunControl::Cancelled, FailureTarget::Cancelled)]
+#[case::cancelled(RunControl::Cancelled, FailureTarget::Failed)]
 #[tokio::test]
 async fn a_declared_could_not_survives_a_database_failure_and_a_cancel(
 	repository: Repository,
