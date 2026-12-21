@@ -209,7 +209,12 @@ async fn run_dirty(pool: &Pool, rows: Vec<native::Row>) -> Result<usize> {
 		}
 		tx.commit().await?;
 	}
-	parallel(jobs.into_values().collect(), |job| Box::pin(run(pool, job))).await
+	let pool = pool.clone();
+	parallel(jobs.into_values().collect(), move |job| {
+		let pool = pool.clone();
+		Box::pin(async move { run(&pool, job).await })
+	})
+	.await
 }
 /// Orient using only changed inputs. The marker is written with the derived
 /// revision, never as an acknowledgement before processing.
@@ -245,6 +250,10 @@ async fn run_job(pool: &Pool, job: Job) -> Result<(Attempt, candidates::DraftSta
 		.await
 		.map_err(|_| Error::SemanticUnavailable)?;
 	let mut tx = pool.begin(&tenant).await?;
+	// Even while sibling publishers wait on topic locks, this task must
+	// own exactly its own write transaction.
+	#[cfg(all(test, debug_assertions))]
+	assert_eq!(crate::database::provider_io::open(), 1);
 	let result = publish::commit(&mut tx, &job, input, pages).await?;
 	if matches!(result.0, Attempt::Published) {
 		tx.commit().await?

@@ -227,6 +227,10 @@ fn openapi_distinguishes_input_defaults_from_serialized_responses(document: Valu
 		);
 	}
 	let plan = &schemas["TaskPlanSnapshot"]["properties"]["playbooks"];
+	assert_eq!(
+		schemas["TaskPlanSnapshot"]["properties"]["unconfirmed"]["type"],
+		"boolean"
+	);
 	let card = &schemas["KanbanCard"]["properties"]["playbooks"];
 	assert_eq!(
 		plan["anyOf"],
@@ -462,6 +466,7 @@ fn openapi_retains_dashboard_component_names(document: Value) {
 				"participants",
 				"thread_ids",
 				"can_write",
+				"unconfirmed",
 			][..],
 		),
 	] {

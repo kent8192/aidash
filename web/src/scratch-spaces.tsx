@@ -34,6 +34,7 @@ import {
   scratchLayers,
   scratchLayerClear,
   scratchTaskLayerDiscard,
+  scratchTaskLayerSaveAgain,
   scratchLayerSystemChanges,
   scratchDelete,
   threadScratchClear,
@@ -123,6 +124,18 @@ function TaskLayers({ space }: { space: string }) {
       setClearing(false);
     }
   }
+  async function saveAgain(layer: string) {
+    setClearing(true);
+    setFailed(false);
+    try {
+      await scratchTaskLayerSaveAgain(space, layer);
+      await layers.refetch();
+    } catch {
+      setFailed(true);
+    } finally {
+      setClearing(false);
+    }
+  }
   return (
     <section className="grid gap-2">
       <strong>{t("scratchLayers")}</strong>
@@ -190,6 +203,14 @@ function TaskLayers({ space }: { space: string }) {
                     new Date(layer.discarded_at).toLocaleString(),
                   )}
               </Hint>
+            )}
+            {layer.may_save_again && (
+              <Button
+                disabled={clearing}
+                onClick={() => void saveAgain(layer.layer_id)}
+              >
+                {t("scratchLayerSaveAgain")}
+              </Button>
             )}
             {layer.may_discard && (
               <Button

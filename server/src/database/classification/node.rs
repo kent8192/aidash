@@ -90,11 +90,12 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "egress_scope_refusals" => Node("node"),
 		"workload_egress_credentials" => Either("space_id",ScratchSpace,"run_id",Run),
 		"drives" => Node("node"),
-		"execution_layer_captures" | "execution_layer_checkpoints" | "execution_space_base_versions" | "execution_space_base_blobs" | "execution_task_layers" | "execution_task_pods" => Link("scratch_space_id", ScratchSpace),
+		"execution_layer_captures" | "execution_layer_checkpoints" | "execution_layer_stint_ends" | "execution_task_layer_commands" | "execution_space_base_versions" | "execution_space_base_blobs" | "execution_task_layers" | "execution_task_pods" => Link("scratch_space_id", ScratchSpace),
 		"drive_csv_keys" | "drive_entries" | "drive_versions" | "drive_trash" | "drive_jobs" | "drive_index_requests" => Link("drive_id", Drive),
 		"drive_job_blobs" => Link("job_id", DriveJob),
 		"drive_snapshot_pins" | "drive_read_dependencies" | "drive_run_reads" => Link("run_id", Run),
-		"drive_passages" | "drive_index_files" => Shared,
+		"drive_passages" | "drive_index_files" | "embedding_attempts" => Shared,
+		"drive_index_builds" | "drive_index_inputs" | "drive_index_parts" => Shared,
 		"nodes" => Audit,
 		"authorization_remote_terminal_receipts" | "cell_node_copies" | "cell_home_revisions" | "duty_webhook_secret_deletions" => Recovery,
 		"node_registrations" => Registrations,
@@ -132,6 +133,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "channel_attachments"
 		| "channel_message_context"
 		| "authorization_threads"
+		| "authorization_publications"
 		| "semantic_image_ledgers"
 		| "semantic_image_publications"
 		| "semantic_indexes"
@@ -146,12 +148,11 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 			Link("duty_id", Duty)
 		}
 		"duty_delayed_events" => Node("node"),
-		"task_plan_node_stops" => Link("card_id", Thread),
 		"duty_plan_waits" => Either("thread_id", Thread, "duty_id", Duty),
 		"core_operations" => Link("area_id", Area),
 		"core_runs" | "egress_run_revocations" | "stints" => Link("run_id", Run),
 		"model_calls" => Node("node"),
-		"inference_usage" => Either("run_id", Run, "model_call_id", ModelCall),
+		"cache_diagnostics" | "cache_daily" | "inference_usage" => Either("run_id", Run, "model_call_id", ModelCall),
 		"delegations"
 		| "memory_task_participants"
 		| "generation_remote_intents" => Link("task_id", Task),
@@ -161,6 +162,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		"url_intents"
 		| "authorization_execution"
 		| "authorization_run_reads"
+		| "authorization_run_inputs"
 		| "authorization_run_registry_reads"
 		| "authorization_run_remote_reads"
 		| "authorization_run_outputs"
@@ -262,6 +264,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "generation_policy_history"
 		| "inbox"
 		| "authorization_bundles"
+		| "authorization_decision_counts"
 		| "authorization_decisions"
 		| "authorization_revisions"
 		| "credential_store_keys"

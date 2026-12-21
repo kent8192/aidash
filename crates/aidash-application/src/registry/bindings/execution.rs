@@ -237,7 +237,7 @@ pub fn validate_bound_input(binding: &ResolvedBinding, input: &Value) -> Result<
 				Some("skill_read") if input.get("skill").is_none() => input.get("digest"),
 				_ => None,
 			};
-			if let Some(value) = requested
+			if let Some(value) = requested.filter(|value| !value.is_null())
 				&& !value
 					.as_str()
 					.is_some_and(aidash_domain::registry::rules::valid_digest)

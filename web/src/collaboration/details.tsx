@@ -749,6 +749,10 @@ function RunPanel({
           <ReferenceName id={node} />
         </p>
       </header>
+      {run.control === "ACTIVE" &&
+        (run.recovery?.placement?.collisions ?? 0) >= 3 && (
+          <Hint role="status">{t("wqPlacementWait")}</Hint>
+        )}
       {controllable &&
         run.control === "PAUSED" &&
         run.recovery?.semantic_reason && (

@@ -69,32 +69,12 @@ pub trait PeerInspectionScope: Send {
 	}
 	async fn lineage(&mut self) -> Result<Vec<Ancestor>>;
 }
+/// Current receiver authority. A worker checking an admitting Run borrows
+/// this scope and cannot commit or roll back the caller's transaction.
 #[async_trait]
-pub trait PeerAdmissionScope: PeerInspectionScope + Sized {
-	async fn lock_admission(&mut self, source: &str, description: &Description) -> Result<()>;
-	async fn legacy_conflict(
-		&mut self,
-		source: &str,
-		description: &Description,
-		grant: Uuid,
-	) -> Result<bool>;
+pub trait PeerReceiverScope: PeerInspectionScope {
 	async fn existing(&mut self, source: &str, grant: Uuid) -> Result<Option<Uuid>>;
-	async fn insert(
-		&mut self,
-		source: &str,
-		grant: Uuid,
-		description: &Description,
-		proposed: Uuid,
-	) -> Result<()>;
-	async fn admitted(&mut self, source: &str, grant: Uuid) -> Result<Option<Record>>;
-	async fn admission_live(&mut self, expires: DateTime<Utc>) -> Result<bool>;
 	async fn receiver_live(&mut self, expires: DateTime<Utc>) -> Result<bool>;
-	async fn bind_foreign(
-		&mut self,
-		description: &Description,
-		id: Uuid,
-		activate: bool,
-	) -> Result<()>;
 	async fn required_record(&mut self, id: Uuid) -> Result<Record>;
 	async fn require_active(&mut self, description: &Description, id: Uuid) -> Result<()>;
 	fn worker(&mut self, durable: bool);
@@ -107,6 +87,32 @@ pub trait PeerAdmissionScope: PeerInspectionScope + Sized {
 		&mut self,
 		request: Option<aidash_domain::federation::tool_lists::FederationToolRequest>,
 	);
+	async fn activation_run(&mut self, id: Uuid) -> Result<Option<Run>>;
+}
+#[async_trait]
+pub trait PeerAdmissionScope: PeerReceiverScope + Sized {
+	async fn lock_admission(&mut self, source: &str, description: &Description) -> Result<()>;
+	async fn legacy_conflict(
+		&mut self,
+		source: &str,
+		description: &Description,
+		grant: Uuid,
+	) -> Result<bool>;
+	async fn insert(
+		&mut self,
+		source: &str,
+		grant: Uuid,
+		description: &Description,
+		proposed: Uuid,
+	) -> Result<()>;
+	async fn admitted(&mut self, source: &str, grant: Uuid) -> Result<Option<Record>>;
+	async fn admission_live(&mut self, expires: DateTime<Utc>) -> Result<bool>;
+	async fn bind_foreign(
+		&mut self,
+		description: &Description,
+		id: Uuid,
+		activate: bool,
+	) -> Result<()>;
 	/// Save the Request of `description`, which the Home has just described, on the admission
 	/// `id`, for the checks that read it without a Home connection: Read Recheck withdrawals,
 	/// Live previews, Subnode members and egress (ADR 0139, decision 12). Only when the
@@ -122,7 +128,6 @@ pub trait PeerAdmissionScope: PeerInspectionScope + Sized {
 	async fn lock_activation(&mut self, source: &str, description: &Description) -> Result<()>;
 	async fn insert_run(&mut self, source: &str, id: Uuid, description: &Description)
 	-> Result<()>;
-	async fn activation_run(&mut self, id: Uuid) -> Result<Option<Run>>;
 	async fn accept_message(
 		self,
 		id: Uuid,

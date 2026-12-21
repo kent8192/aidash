@@ -117,9 +117,14 @@ async fn read_hits(
 	)
 	.fetch_all(&mut **access.tx)
 	.await?;
+	use aidash_domain::provenance::{Content, ContentKind, shows};
+	let ledger =
+		crate::apps::identity::services::run_inputs::ledger(&mut **access.tx, run.id).await?;
 	let mut hits = vec![];
 	for message in rows {
-		if access.message_visible(&message).await? {
+		if shows(&ledger, &Content::new(ContentKind::Message, message.id))
+			&& access.message_visible(&message).await?
+		{
 			crate::apps::identity::models::AuthorizationRunRead::record_sources(
 				&mut **access.tx,
 				run.id,

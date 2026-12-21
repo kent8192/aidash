@@ -1395,3 +1395,88 @@ async fn erasure_suspends_approved_definition_scrubs_registry_and_blocks_reappro
 	assert_eq!(versions[1].entry_version, "0.1.1");
 	assert_eq!(versions[1].state, "drafted");
 }
+
+/// Both callers must reach two independent PostgreSQL publication transactions
+/// before either topic can commit.
+#[rstest]
+#[case::dirty(false)]
+#[case::candidates(true)]
+#[tokio::test]
+async fn phase2_dispatch_overlaps_topic_transactions(
+	#[future] database: DatabaseFixture,
+	#[case] candidates: bool,
+) {
+	use reinhardt::query::SimpleExpr;
+	use std::time::Duration;
+	let db = database.await;
+	let (pool, tenant) = setup(&db).await;
+	let mut seed = pool.begin(&tenant).await.unwrap();
+	seed_authorization_bundle(&mut seed).await;
+	enable_tenant_dreaming(&mut seed).await;
+	let topics = ["topics/alpha.md", "topics/beta.md"].map(|path| job(MemoryScope::Tenant, path));
+	for topic in &topics {
+		let source = typed_source(&mut seed, "tenant", false).await.unwrap();
+		episode(&mut seed, topic, [source].into(), "Keep the release log")
+			.await
+			.unwrap();
+	}
+	seed.commit().await.unwrap();
+
+	let mut gate = pool.begin(&tenant).await.unwrap();
+	for topic in &topics {
+		publish::lock(&mut gate, topic, &topic.path).await.unwrap();
+	}
+	let pid: i32 = native::query_scalar(
+		&Query::select()
+			.expr(Expr::cust("pg_backend_pid()"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *gate)
+	.await
+	.unwrap();
+	let waiting = Query::select()
+		.expr(Expr::cust("COUNT(*)"))
+		.from("pg_stat_activity")
+		.and_where(SimpleExpr::CustomWithExpr(
+			"? = ANY(pg_blocking_pids(pid))".into(),
+			vec![Expr::value(pid).into()],
+		))
+		.to_string(PostgresQueryBuilder);
+	let worker = pool.clone();
+	let mut tasks = tokio::task::JoinSet::new();
+	tasks.spawn(async move {
+		if candidates {
+			distill_tenant(&worker, TENANT)
+				.await
+				.unwrap()
+				.distilled_topics
+		} else {
+			sweep(&worker).await.unwrap()
+		}
+	});
+	tokio::time::timeout(Duration::from_secs(30), async {
+		while native::query_scalar::<i64>(&waiting)
+			.scalar_one(pool.in_scope(&tenant))
+			.await
+			.unwrap() != 2
+		{
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+		gate.commit().await.unwrap();
+		assert_eq!(tasks.join_next().await.unwrap().unwrap(), 2);
+	})
+	.await
+	.expect("both publication transactions must overlap and settle");
+
+	let mut read = pool.begin(&tenant).await.unwrap();
+	for topic in &topics {
+		assert!(
+			active(&mut read, topic)
+				.await
+				.unwrap()
+				.body
+				.contains("Keep the release log")
+		);
+	}
+	read.commit().await.unwrap();
+}

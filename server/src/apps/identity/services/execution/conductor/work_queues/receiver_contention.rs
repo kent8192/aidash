@@ -152,3 +152,95 @@ async fn queue_notice_yields_to_a_busy_receiver_and_retries_once_per_key(
 	}
 	check.commit().await.unwrap();
 }
+
+#[rstest::rstest]
+#[case::creator(true)]
+#[case::subnode(false)]
+#[tokio::test]
+async fn queue_locks_yield_to_the_creator_or_a_writable_thread(
+	#[future] database: DatabaseFixture,
+	#[case] hold_creator: bool,
+) {
+	use crate::apps::{
+		execution::{models::subnodes::SubnodeRecord, repositories::subnodes::require_writable},
+		identity::repositories::subnodes::lock_for_queue,
+	};
+	use aidash_domain::{
+		registry::EntityRef,
+		subnodes::{State, Subnode, SubnodeId},
+	};
+	let db = database.await;
+	db.tenant("acme").await;
+	let store = Store::from_pool(
+		db.connection.clone().into_postgres().unwrap(),
+		DeploymentId::parse("aidash://queue-lock").unwrap(),
+	)
+	.await
+	.unwrap();
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	let root = store
+		.create_thread(&scope, "alice", "Work Queue")
+		.await
+		.unwrap();
+	let thread = store
+		.create_thread(&scope, "alice", "Subnode")
+		.await
+		.unwrap();
+	let creator = receiver(&store, &scope, &root, "leader").await;
+	let run = store.run(&scope, creator).await.unwrap();
+	let subnode = Subnode {
+		id: SubnodeId(Uuid::new_v4()),
+		tenant: "acme".into(),
+		node: format!("{}/{}", store.deployment, root.node),
+		creator_run_id: creator,
+		creator_task_id: run.task_id,
+		creator_agent: EntityRef {
+			id: "leader".into(),
+			version: "1".into(),
+		},
+		leader: None,
+		members: vec![],
+		allowance: Default::default(),
+		thread_id: thread.id,
+		title: None,
+		state: State::Active,
+		created_at: chrono::Utc::now(),
+		ended_at: None,
+		ended_reason: None,
+	};
+	let mut seed = store.pool.begin(&scope).await.unwrap();
+	SubnodeRecord::insert_active(&mut *seed, &subnode, "queue-lock", "queue-lock")
+		.await
+		.unwrap();
+	seed.commit().await.unwrap();
+
+	let mut holder = store.pool.begin(&scope).await.unwrap();
+	if hold_creator {
+		RunInput::locked_run(&mut *holder, creator).await.unwrap();
+	} else {
+		// The Tool holds exactly this SHARE lock during placement (#1746).
+		require_writable(&mut *holder, thread.id).await.unwrap();
+	}
+	let mut dispatch = store.pool.begin(&scope).await.unwrap();
+	let error = timeout(
+		Duration::from_secs(5),
+		lock_for_queue(&mut *dispatch, "acme", subnode.id),
+	)
+	.await
+	.expect("dispatch waited on its caller")
+	.unwrap_err();
+	assert!(
+		error.has_database_code("55P03") && error.is_transient_database(),
+		"{error:?}"
+	);
+	dispatch.rollback().await.unwrap();
+	holder.rollback().await.unwrap();
+
+	let mut retry = store.pool.begin(&scope).await.unwrap();
+	let locked = lock_for_queue(&mut *retry, "acme", subnode.id)
+		.await
+		.unwrap();
+	assert_eq!(locked.creator_run_id, creator);
+	assert_eq!(locked.thread_id, thread.id);
+	retry.commit().await.unwrap();
+}

@@ -20,7 +20,7 @@ use chrono::Utc;
 use reinhardt::{
 	db::orm::{Model, execution::convert_values},
 	query::{
-		Alias, ColumnRef, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query,
+		Alias, ColumnRef, Expr, ExprTrait, LockBehavior, LockType, PostgresQueryBuilder, Query,
 		QueryStatementBuilder,
 	},
 };
@@ -357,9 +357,7 @@ impl CreateScope for Creation<'_> {
 		let fingerprint = crate::registry::digest(&serde_json::to_value(input)?);
 		SubnodeRecord::insert_active(self.access.tx.native_mut(), &value, key, &fingerprint)
 			.await?;
-		// A Playbook can create several Subnodes in one transaction. The
-		// next handoff must recheck the creator's reads against all of them.
-		self.access.subnode_threads.remove(&run.id);
+		self.access.tx.remember_subnode(run.id, thread_id);
 		self.federation
 			.store
 			.event(
@@ -371,6 +369,87 @@ impl CreateScope for Creation<'_> {
 			.await?;
 		Ok(value)
 	}
+}
+
+/// Keep the database cause intact up to the Work Queue transaction owner.
+pub(crate) async fn lock_for_queue(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	tenant: &str,
+	id: SubnodeId,
+) -> crate::Result<Subnode> {
+	lock_pair(tx, tenant, id, PairUse::Queue)
+		.await?
+		.ok_or(crate::Error::Forbidden)
+}
+
+/// Both records are mandatory. Skipping either would change the identity of the pair.
+enum PairUse {
+	Management,
+	Queue,
+}
+
+async fn lock_pair(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	tenant: &str,
+	id: SubnodeId,
+	usage: PairUse,
+) -> crate::Result<Option<Subnode>> {
+	// A participant can dispatch a queue owned by another Run. Discover
+	// the actual creator and take its lock before locking the Subnode.
+	let creator: Option<Uuid> = crate::database::native::query_scalar(
+		&Query::select()
+			.column("creator_run_id")
+			.from("subnodes")
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("id").eq(Expr::value(id.0)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?;
+	let Some(creator) = creator else {
+		return Ok(None);
+	};
+	let mut run = Query::select();
+	run.column("id")
+		.from("task_executions")
+		.and_where(Expr::col("tenant").eq(tenant))
+		.and_where(Expr::col("id").eq(Expr::value(creator)));
+	let mut subnode = Query::select();
+	subnode
+		.column(ColumnRef::Asterisk)
+		.from("subnodes")
+		.and_where(Expr::col("tenant").eq(tenant))
+		.and_where(Expr::col("id").eq(Expr::value(id.0)));
+	// Dispatch can already own Task Pod and event locks. A sweep also needs to
+	// reach other candidates while either record is unavailable (#1746, #1734).
+	if matches!(usage, PairUse::Queue) || crate::database::sweep::active() {
+		run.lock(LockType::NoKeyUpdate)
+			.lock_behavior(LockBehavior::Nowait);
+		subnode
+			.lock(LockType::Update)
+			.lock_behavior(LockBehavior::Nowait);
+	} else {
+		// lock-wait: foreground management serializes the creator through commit.
+		run.lock(LockType::NoKeyUpdate);
+		// lock-wait: after the creator, serialize foreground edits of this Subnode.
+		subnode.lock(LockType::Update);
+	}
+	let (sql, values) = run.build(PostgresQueryBuilder);
+	tx.fetch_optional(&sql, convert_values(values))
+		.await?
+		.ok_or(crate::Error::Forbidden)?;
+	let (sql, values) = subnode.build(PostgresQueryBuilder);
+	let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? else {
+		return Ok(None);
+	};
+	let record: SubnodeRecord =
+		serde_json::from_value(reinhardt::db::orm::QueryRow::from_backend_row(row).data)?;
+	if record.creator_run_id != creator {
+		return Err(crate::Error::Conflict(
+			"Subnode creator changed during acquisition".into(),
+		));
+	}
+	Ok(Some(record.domain(tx).await?))
 }
 
 /// All management mutations lock creator Run first, then Subnode, matching the
@@ -399,55 +478,14 @@ impl aidash_application::ports::subnodes::ManageScope for Management<'_> {
 		.await
 	}
 	async fn lock(&mut self, id: SubnodeId) -> Result<Option<Subnode>> {
-		let tenant = self.access.identity.tenant.clone();
-		let record = SubnodeRecord::objects()
-			.filter(SubnodeRecord::field_tenant().eq(tenant.clone()))
-			.filter(SubnodeRecord::field_id().eq(id.0))
-			.all_with_executor(self.access.tx.native_mut())
-			.await
-			.map_err(reinhardt::core::exception::Error::from)
-			.map_err(crate::Error::from)?
-			.pop();
-		let Some(record) = record else {
-			return Ok(None);
-		};
-		let (sql, values) = Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("id").eq(Expr::value(record.creator_run_id)))
-			.lock(LockType::NoKeyUpdate)
-			.build(PostgresQueryBuilder);
-		if self
-			.access
-			.tx
-			.native_mut()
-			.fetch_optional(&sql, convert_values(values))
-			.await
-			.map_err(crate::Error::from)?
-			.is_none()
-		{
-			return Err(aidash_application::Error::Forbidden);
-		}
-		let (sql, values) = Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("subnodes"))
-			.and_where(Expr::col("tenant").eq(tenant))
-			.and_where(Expr::col("id").eq(Expr::value(id.0)))
-			.lock(LockType::Update)
-			.build(PostgresQueryBuilder);
-		let Some(row) = self
-			.access
-			.tx
-			.native_mut()
-			.fetch_optional(&sql, convert_values(values))
-			.await
-			.map_err(crate::Error::from)?
-		else {
-			return Ok(None);
-		};
-		let record: SubnodeRecord =
-			serde_json::from_value(reinhardt::db::orm::QueryRow::from_backend_row(row).data)?;
-		Ok(Some(record.domain(self.access.tx.native_mut()).await?))
+		lock_pair(
+			&mut **self.access.tx,
+			&self.access.identity.tenant,
+			id,
+			PairUse::Management,
+		)
+		.await
+		.map_err(Into::into)
 	}
 	async fn creator_authority(&mut self, _: &Subnode) -> Result<Allowance> {
 		Ok(self.creator_authority.clone())
@@ -650,7 +688,13 @@ impl aidash_application::ports::subnodes::ManageScope for Management<'_> {
 		if let Some((thread, message)) = written {
 			self.federation
 				.store
-				.record_member_message_in(&mut self.access.tx, run.id, thread, message)
+				.record_member_message_in_to(
+					&mut self.access.tx,
+					run.id,
+					thread,
+					message,
+					aidash_domain::provenance::Audience::Run(subnode.creator_run_id),
+				)
 				.await?;
 			crate::apps::identity::models::AuthorizationRunRead::record_sources(
 				self.access.tx.native_mut(),
@@ -966,16 +1010,37 @@ impl Management<'_> {
 			)
 			.await?;
 		}
-		self.federation
-			.store
-			.record_output_in(
-				&mut self.access.tx,
-				Some(run.id),
+		// The item's parent Task is the Item itself; only its Participants see it (ADR 0221).
+		let audience = aidash_domain::provenance::Audience::Item(task.id);
+		if run.id == subnode.creator_run_id {
+			// A single handoff publication also records the creator's output.
+			crate::apps::identity::services::run_inputs::publish(
+				&mut **self.access.tx,
 				subnode.thread_id,
-				"task",
-				task.id,
+				&aidash_domain::provenance::Publication {
+					content: aidash_domain::provenance::Content::new(
+						aidash_domain::provenance::ContentKind::Task,
+						task.id,
+					),
+					producer: Some(run.id),
+					audience,
+					subnode_handoff: true,
+				},
 			)
 			.await?;
+		} else {
+			self.federation
+				.store
+				.record_output_in_to(
+					&mut self.access.tx,
+					Some(run.id),
+					subnode.thread_id,
+					"task",
+					task.id,
+					audience,
+				)
+				.await?;
+		}
 		Ok(task.id)
 	}
 
@@ -1149,11 +1214,11 @@ impl Management<'_> {
 				.execute(&sql, convert_values(values))
 				.await
 				.map_err(crate::Error::from)?;
-			crate::apps::identity::models::AuthorizationRunRead::record_sources(
+			crate::apps::identity::services::run_inputs::record_run_read(
 				self.access.tx.as_mut(),
 				run.id,
 				run.thread_id,
-				&[("run".into(), run.id)],
+				run.id,
 			)
 			.await?;
 		}
@@ -1219,16 +1284,41 @@ impl Management<'_> {
 		} else {
 			scope.delegate(task.id, agent).await?;
 		}
-		self.federation
-			.store
-			.record_output_in(
-				&mut self.access.tx,
-				Some(run.id),
+		// A Participant Task inside a Work Queue item is Item content; other Subnode Tasks
+		// reach the whole Subnode (ADR 0221).
+		let audience = match work_queue_item_task_id {
+			Some(item) => aidash_domain::provenance::Audience::Item(item),
+			None => aidash_domain::provenance::Audience::Subnode(subnode.id.0),
+		};
+		if run.id == subnode.creator_run_id {
+			// A single handoff publication also records the creator's output.
+			crate::apps::identity::services::run_inputs::publish(
+				&mut **self.access.tx,
 				subnode.thread_id,
-				"task",
-				task.id,
+				&aidash_domain::provenance::Publication {
+					content: aidash_domain::provenance::Content::new(
+						aidash_domain::provenance::ContentKind::Task,
+						task.id,
+					),
+					producer: Some(run.id),
+					audience,
+					subnode_handoff: true,
+				},
 			)
 			.await?;
+		} else {
+			self.federation
+				.store
+				.record_output_in_to(
+					&mut self.access.tx,
+					Some(run.id),
+					subnode.thread_id,
+					"task",
+					task.id,
+					audience,
+				)
+				.await?;
+		}
 		Ok((task.id, assigned_agent))
 	}
 }
