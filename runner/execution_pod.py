@@ -1775,7 +1775,7 @@ print(json.dumps(r))'''
                      if container.get('name') == 'execution'), None)
 
     def _pod_update_due(self, scratch_id, pod, current, *, held=None):
-        from control import scratch_resource_name
+        import json
         if not pod:
             return False
         annotations = pod.get('metadata', {}).get('annotations', {})
