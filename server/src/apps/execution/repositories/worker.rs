@@ -44,11 +44,28 @@ impl WorkerLeases for Leases {
 			.await?
 			.ok_or_else(|| Error::Conflict("worker lease lost".into()))
 	}
-	fn run_drain(
+	async fn try_claim_run(
 		&self,
 		run: Uuid,
+		claim_revision: i64,
+		claim_token: Uuid,
+	) -> Option<aidash_application::task_group::AdmittedRun> {
+		self.store
+			.run_drains
+			.try_claim_run(run, claim_revision, claim_token)
+			.await
+	}
+	fn service_drain(
+		&self,
+		name: &'static str,
 	) -> std::sync::Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>> {
-		self.store.run_drains.slot(run)
+		self.store.run_drains.service_slot(name)
+	}
+	fn worker_slot_drain(
+		&self,
+		slot: usize,
+	) -> std::sync::Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>> {
+		self.store.run_drains.worker_slot_for(slot)
 	}
 	fn worker_drain(
 		&self,

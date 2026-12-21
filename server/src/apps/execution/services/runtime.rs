@@ -68,12 +68,23 @@ impl Harness {
 			.run_tenancy(run.id)
 			.await
 			.unwrap_or_else(|_| crate::apps::execution::repositories::worker::claimed());
-		// Ensure any cancelled prior step and its nested tool/Goal Judge bridges
-		// finished physical disposal before starting the replacement generation.
-		let _ = aidash_application::task_group::RunDrains::drain_and_advance(
-			&self.federation.store.run_drains.slot(run.id),
-		)
-		.await;
+		// Admit strictly monotonic committed claim revisions once at the outer
+		// boundary and pass the single handle straight into keepalive so a
+		// delayed older entrant never seals or aborts a newer live generation.
+		let Some(admitted) = self
+			.federation
+			.store
+			.run_drains
+			.try_claim_run(run.id, run.revision, token)
+			.await
+		else {
+			tracing::info!(
+				run_id = %run.id,
+				claim_revision = run.revision,
+				"skipping stale worker claim behind a newer admitted generation"
+			);
+			return Ok(false);
+		};
 		let scope = crate::bootstrap::worker_step(&self.federation, run, visibility);
 		let leases = Arc::new(crate::bootstrap::worker_leases(&self.federation.store));
 		self.federation
@@ -81,8 +92,9 @@ impl Harness {
 			.pool
 			.operation(&tenancy, || {
 				crate::authorization::access::audit_worker_step(async {
-					aidash_harness::execution::advance(
+					aidash_harness::execution::advance_admitted(
 						outside,
+						admitted,
 						scope,
 						leases,
 						token,
@@ -100,15 +112,22 @@ impl Harness {
 		&self,
 		stopping: tokio::sync::watch::Receiver<bool>,
 	) -> Result<()> {
+		let terminal = Arc::new(crate::bootstrap::terminal_repository(&self.federation));
+		let leases = Arc::new(crate::bootstrap::worker_leases(&self.federation.store));
+		let seconds = self.federation.config.lease_seconds;
+		let slot = self
+			.federation
+			.store
+			.run_drains
+			.service_slot("terminal_delivery");
 		crate::database::run_owner(crate::database::run_root(async move |outside| {
-			aidash_harness::execution::deliver_terminal_until(
-				outside,
-				Arc::new(crate::bootstrap::terminal_repository(&self.federation)),
-				Arc::new(crate::bootstrap::worker_leases(&self.federation.store)),
-				self.federation.config.lease_seconds,
-				stopping,
-			)
+			aidash_application::task_group::run_under_drain_slot(outside, &slot, move |child| {
+				Box::pin(aidash_harness::execution::deliver_terminal_until(
+					child, terminal, leases, seconds, stopping,
+				))
+			})
 			.await
+			.unwrap_or(Ok(()))
 			.map_err(Into::into)
 		}))
 		.await

@@ -761,3 +761,113 @@ async fn join_first_unless_draining_returns_none_on_supervisor_cancel_and_propag
 		);
 	assert!(join_err.is_panic());
 }
+
+#[tokio::test]
+async fn cross_supervisor_child_chains_parent_disposal_hold_without_affecting_siblings() {
+	let drains = Arc::new(RunDrains::new());
+	let slot_0 = drains.worker_slot_for(0);
+	let slot_1 = drains.worker_slot_for(1);
+	let run_id = uuid::Uuid::new_v4();
+	let (hold_tx, hold_rx) = tokio::sync::oneshot::channel();
+	let (sibling_ready_tx, sibling_ready_rx) = tokio::sync::oneshot::channel();
+	let (stop_sibling_tx, mut stop_sibling_rx) = tokio::sync::watch::channel(false);
+
+	let s1 = slot_1.clone();
+	let sibling = tokio::spawn(OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			run_under_drain_slot(outside, &s1, move |_child| {
+				Box::pin(async move {
+					let _ = sibling_ready_tx.send(());
+					let _ = stop_sibling_rx.changed().await;
+				})
+			})
+			.await
+		},
+	)));
+	sibling_ready_rx.await.unwrap();
+
+	let s0 = slot_0.clone();
+	let run_drains_child = drains.clone();
+	let slot_0_task = tokio::spawn(OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			run_under_drain_slot(outside, &s0, move |slot_outside| {
+				Box::pin(async move {
+					let admitted = run_drains_child
+						.try_claim_run(run_id, 1, uuid::Uuid::new_v4())
+						.await
+						.unwrap();
+					let nested_sup = admitted.supervisor().clone();
+					let mut group = TaskGroup::new();
+					group
+						.try_spawn_with_context(
+							slot_outside,
+							ChildContext::new().abort_under(admitted.supervisor().clone()),
+							async move {
+								// Same-supervisor nested bridge (mirroring try_isolated_root
+								// inside keepalive) must retain the chained slot_0 ancestor hold.
+								let nested = try_spawn_independent_root(
+									|_| {},
+									CleanupOwner::AbortUnder(nested_sup),
+									None,
+									move |_child| {
+										Box::pin(async move {
+											let hold = current_disposal_hold()
+												.expect("nested bridge hold must be active");
+											let _ = hold_tx.send(hold);
+											std::future::pending::<()>().await;
+										})
+									},
+								)
+								.unwrap();
+								nested.join().await.value
+							},
+						)
+						.unwrap();
+					group.join_first_unless_draining().await
+				})
+			})
+			.await
+		},
+	)));
+
+	let hold = hold_rx.await.unwrap();
+	let s0_sup = slot_0.lock().await.clone();
+	let r_sup = drains.current_run_supervisor(run_id).await.unwrap();
+	// Stale claim revision must be rejected immediately without touching r_sup.
+	assert!(
+		drains
+			.try_claim_run(run_id, 1, uuid::Uuid::new_v4())
+			.await
+			.is_none()
+	);
+	assert!(
+		drains
+			.try_claim_run(run_id, 0, uuid::Uuid::new_v4())
+			.await
+			.is_none()
+	);
+	assert!(!r_sup.is_draining());
+	let mut replace = Box::pin(RunDrains::drain_and_advance(&slot_0));
+	assert!(
+		tokio::time::timeout(Duration::from_millis(80), &mut replace)
+			.await
+			.is_err(),
+		"slot 0 replacement must stay fenced while chained run DisposalHold is alive"
+	);
+	assert!(s0_sup.active_count() >= 1);
+	assert!(r_sup.active_count() >= 1);
+	assert!(!sibling.is_finished(), "sibling slot 1 must remain live");
+
+	drop(hold);
+	tokio::time::timeout(Duration::from_secs(2), replace)
+		.await
+		.expect("slot 0 replacement must advance once chained DisposalHold drops");
+	assert!(slot_0_task.await.unwrap().is_none());
+	assert_eq!(s0_sup.active_count(), 0);
+	assert_eq!(r_sup.active_count(), 0);
+
+	stop_sibling_tx.send_replace(true);
+	assert!(sibling.await.unwrap().is_some());
+}

@@ -157,25 +157,44 @@ fn driver(repository: &Repository) -> Arc<Runtime> {
 async fn a_blocked_connector_cannot_hold_worker_slots_or_prevent_drain(repository: Repository) {
 	// Arrange: connection establishment never completes; recovery has one durable step.
 	let runtime = driver(&repository);
+	let drains = Arc::new(aidash_application::task_group::RunDrains::new());
 	let (stop, stopping) = watch::channel(false);
 	let mut tasks = JoinSet::new();
 	tasks.spawn({
 		let runtime = runtime.clone();
 		let stopping = stopping.clone();
+		let slot = drains.service_slot("activation");
 		async move {
 			OutsideTx::with_owner(OutsideTx::with_root(
 				|_| {},
-				async move |outside| runtime.run(outside, stopping).await,
+				async move |outside| {
+					aidash_application::task_group::run_under_drain_slot(
+						outside,
+						&slot,
+						move |child| Box::pin(runtime.run(child, stopping)),
+					)
+					.await
+					.unwrap_or(Ok(()))
+				},
 			))
 			.await
 		}
 	});
 	tasks.spawn({
 		let repository = Arc::new(repository.clone());
+		let slot = drains.worker_slot_for(0);
 		async move {
 			OutsideTx::with_owner(OutsideTx::with_root(
 				|_| {},
-				async move |outside| runtime.worker(outside, repository, stopping).await,
+				async move |outside| {
+					aidash_application::task_group::run_under_drain_slot(
+						outside,
+						&slot,
+						move |child| Box::pin(runtime.worker(child, repository, stopping)),
+					)
+					.await
+					.unwrap_or(Ok(()))
+				},
 			))
 			.await
 		}
@@ -243,13 +262,23 @@ async fn finite_pulls_expire_before_the_same_slot_returns_to_recovery(repository
 		.broker
 		.send_replace(Some(Arc::new(Transport(repository.0.clone()))));
 	let (stop, stopping) = watch::channel(false);
+	let drains = aidash_application::task_group::RunDrains::new();
+	let slot = drains.worker_slot_for(0);
 	let mut tasks = JoinSet::new();
 	tasks.spawn({
 		let repository = Arc::new(repository.clone());
 		async move {
 			OutsideTx::with_owner(OutsideTx::with_root(
 				|_| {},
-				async move |outside| runtime.worker(outside, repository, stopping).await,
+				async move |outside| {
+					aidash_application::task_group::run_under_drain_slot(
+						outside,
+						&slot,
+						move |child| Box::pin(runtime.worker(child, repository, stopping)),
+					)
+					.await
+					.unwrap_or(Ok(()))
+				},
 			))
 			.await
 		}

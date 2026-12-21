@@ -1,7 +1,9 @@
 //! Worker scopes retain live authority, visibility and the already committed lease.
 use crate::{
-	Error, Result, ports::ExecutionRecoveryStore, recovery::ExecutionFailure,
-	task_group::DrainSupervisor,
+	Error, Result,
+	ports::ExecutionRecoveryStore,
+	recovery::ExecutionFailure,
+	task_group::{AdmittedRun, DrainSupervisor},
 };
 use aidash_domain::{RunControl, RunMetadata};
 use async_trait::async_trait;
@@ -39,12 +41,23 @@ pub trait WorkerLeases: Send + Sync {
 	fn transient(&self, error: &Error) -> bool;
 	/// Read committed control independently of the current authority transaction.
 	async fn control(&self, run: Uuid) -> Result<RunControl>;
-	/// Surviving cleanup supervisor slot tied to `run`'s execution generation
-	/// (ADR 0234, #1967). Cancellation keeps the recovery fence held until the
-	/// step, renewal child, and nested bridges finish physical DB disposal.
-	fn run_drain(&self, run: Uuid) -> Arc<tokio::sync::Mutex<DrainSupervisor>>;
-	/// Surviving cleanup supervisor slot for worker-level background loops
-	/// (`activation.run` and `deliver_terminal_until`).
+	/// Atomically admit `(claim_revision, claim_token)` for `run` only when
+	/// `claim_revision` strictly exceeds the last admitted claim for `run`
+	/// (ADR 0234, #1967). Returns `None` for stale entrants without touching
+	/// the live supervisor.
+	async fn try_claim_run(
+		&self,
+		run: Uuid,
+		claim_revision: i64,
+		claim_token: Uuid,
+	) -> Option<AdmittedRun>;
+	/// Surviving cleanup supervisor slot for a named process-level background
+	/// service (`"activation"`, `"terminal_delivery"`).
+	fn service_drain(&self, name: &'static str) -> Arc<tokio::sync::Mutex<DrainSupervisor>>;
+	/// Surviving cleanup supervisor slot isolated to one activation worker slot
+	/// so aborting or replacing one slot never aborts its siblings.
+	fn worker_slot_drain(&self, slot: usize) -> Arc<tokio::sync::Mutex<DrainSupervisor>>;
+	/// Surviving cleanup supervisor slot for worker-level background loops.
 	fn worker_drain(&self) -> Arc<tokio::sync::Mutex<DrainSupervisor>>;
 }
 

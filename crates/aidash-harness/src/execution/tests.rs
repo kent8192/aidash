@@ -77,11 +77,27 @@ impl WorkerLeases for Leases {
 			.pop_front()
 			.unwrap_or(Ok(RunControl::Active))
 	}
-	fn run_drain(
+	async fn try_claim_run(
 		&self,
 		run: Uuid,
+		claim_revision: i64,
+		claim_token: Uuid,
+	) -> Option<aidash_application::task_group::AdmittedRun> {
+		self.run_drains
+			.try_claim_run(run, claim_revision, claim_token)
+			.await
+	}
+	fn service_drain(
+		&self,
+		name: &'static str,
 	) -> Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>> {
-		self.run_drains.slot(run)
+		self.run_drains.service_slot(name)
+	}
+	fn worker_slot_drain(
+		&self,
+		slot: usize,
+	) -> Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>> {
+		self.run_drains.worker_slot_for(slot)
 	}
 	fn worker_drain(
 		&self,
@@ -339,8 +355,10 @@ async fn pending_renewal_does_not_stop_the_step_from_committing(mut leases: Leas
 		OutsideTx::with_owner(OutsideTx::with_root(
 			|_| {},
 			async move |outside| {
+				let admitted = leases.try_claim_run(run, 1, Uuid::nil()).await.unwrap();
 				keepalive(
 					outside,
+					admitted,
 					aidash_application::ports::execution::worker::noop_task_scope(),
 					work,
 					Arc::new(leases),
@@ -575,8 +593,10 @@ async fn terminal_heartbeat_uses_claimed_run_and_cancels_lost_work(leases: Lease
 		OutsideTx::with_owner(OutsideTx::with_root(
 			|_| {},
 			async move |outside| {
+				let admitted = leases.try_claim_run(run, 1, Uuid::nil()).await.unwrap();
 				keepalive(
 					outside,
+					admitted,
 					aidash_application::ports::execution::worker::noop_task_scope(),
 					work,
 					Arc::new(leases),
@@ -735,8 +755,10 @@ async fn lease_is_renewed_while_waiting_for_isolation(leases: Leases) {
 	let supervised = OutsideTx::with_owner(OutsideTx::with_root(
 		|_| {},
 		async move |outside| {
+			let admitted = leases.try_claim_run(run, 1, Uuid::nil()).await.unwrap();
 			keepalive(
 				outside,
+				admitted,
 				aidash_application::ports::execution::worker::noop_task_scope(),
 				work,
 				Arc::new(leases),
@@ -778,8 +800,10 @@ async fn lost_lease_cancels_a_step_waiting_for_isolation(leases: Leases) {
 		OutsideTx::with_owner(OutsideTx::with_root(
 			|_| {},
 			async move |outside| {
+				let admitted = leases.try_claim_run(run, 1, Uuid::nil()).await.unwrap();
 				keepalive(
 					outside,
+					admitted,
 					aidash_application::ports::execution::worker::noop_task_scope(),
 					work,
 					Arc::new(leases),
@@ -810,8 +834,14 @@ async fn isolated_step_is_charged_only_after_it_holds_the_gate(leases: Leases) {
 	let step = OutsideTx::with_owner(OutsideTx::with_root(
 		|_| {},
 		async move |outside| {
+			let meta = scope.metadata();
+			let admitted = leases
+				.try_claim_run(meta.id, meta.revision, Uuid::nil())
+				.await
+				.unwrap();
 			advance_step(
 				outside,
+				admitted,
 				gate,
 				Box::new(scope),
 				Arc::new(leases),
@@ -845,10 +875,17 @@ async fn ordinary_step_is_never_charged(leases: Leases) {
 	OutsideTx::with_owner(OutsideTx::with_root(
 		|_| {},
 		async move |outside| {
+			let scope = Scope::new(&leases);
+			let meta = scope.metadata();
+			let admitted = leases
+				.try_claim_run(meta.id, meta.revision, Uuid::nil())
+				.await
+				.unwrap();
 			advance_step(
 				outside,
+				admitted,
 				gate,
-				Box::new(Scope::new(&leases)),
+				Box::new(scope),
 				Arc::new(leases),
 				Uuid::nil(),
 				60,
@@ -934,6 +971,7 @@ async fn step_log_distinguishes_a_lost_lease_from_concurrent_tool_time(leases: L
 	// A durable placement wait returns Ok to release the worker. It must
 	// still be distinguishable from an ordinary step without inference.
 	let mut deferred = Scope::new(&leases);
+	deferred.run.revision = 2;
 	deferred.placement = Some(Uuid::new_v4());
 	OutsideTx::with_owner(OutsideTx::with_root(
 		|_| {},
@@ -981,21 +1019,22 @@ async fn step_log_distinguishes_a_lost_lease_from_concurrent_tool_time(leases: L
 async fn keepalive_drop_holds_run_drain_until_blocked_child_cleans_up_and_guards_successor(
 	leases: Leases,
 ) {
-	use aidash_application::task_group::RunDrains;
-
 	let leases = Arc::new(leases);
 	let run = leases.run;
-	let run_drain = leases.run_drain(run);
+	let run_drains = leases.run_drains.clone();
 	let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
 	let (cleanup_done_tx, cleanup_done_rx) = tokio::sync::oneshot::channel();
 	let (release_tx, release_rx) = tokio::sync::oneshot::channel();
 
+	let admitted = run_drains.try_claim_run(run, 1, Uuid::nil()).await.unwrap();
+	let active_sup = admitted.supervisor().clone();
 	let work_leases = leases.clone();
 	let mut parent = Box::pin(OutsideTx::with_owner(OutsideTx::with_root(
 		|_| {},
 		async move |outside| {
 			keepalive(
 				outside,
+				admitted,
 				aidash_application::ports::execution::worker::noop_task_scope(),
 				async move {
 					let hold = aidash_application::task_group::current_disposal_hold()
@@ -1023,10 +1062,9 @@ async fn keepalive_drop_holds_run_drain_until_blocked_child_cleans_up_and_guards
 	}
 	drop(parent);
 
-	let active_sup = run_drain.lock().await.clone();
 	assert!(active_sup.active_count() >= 1);
 
-	let mut next_gen = Box::pin(RunDrains::drain_and_advance(&run_drain));
+	let mut next_gen = Box::pin(run_drains.try_claim_run(run, 2, Uuid::new_v4()));
 	assert!(
 		tokio::time::timeout(Duration::from_millis(100), &mut next_gen)
 			.await
@@ -1035,28 +1073,28 @@ async fn keepalive_drop_holds_run_drain_until_blocked_child_cleans_up_and_guards
 	);
 
 	release_tx.send(()).unwrap();
-	let next_sup = tokio::time::timeout(Duration::from_secs(2), next_gen)
+	let next_admitted = tokio::time::timeout(Duration::from_secs(2), next_gen)
 		.await
-		.expect("next generation advances once DisposalHold drops");
+		.expect("next generation advances once DisposalHold drops")
+		.expect("strictly newer revision must be admitted");
 	cleanup_done_rx.await.unwrap();
 	assert_eq!(active_sup.active_count(), 0);
-	assert!(!next_sup.same_instance(&active_sup));
+	assert!(!next_admitted.supervisor().same_instance(&active_sup));
 
-	// Late exit from the prior generation must not seal its successor.
-	RunDrains::drain_if_current(&run_drain, &active_sup).await;
-	assert!(!run_drain.lock().await.is_draining());
+	assert!(active_sup.is_draining());
+	assert!(!next_admitted.supervisor().is_draining());
 }
 
 #[rstest]
 #[tokio::test]
 async fn keepalive_returns_lost_when_drain_and_advance_cancels_active_generation(leases: Leases) {
-	use aidash_application::task_group::RunDrains;
-
 	let leases = Arc::new(leases);
 	let run = leases.run;
-	let run_drain = leases.run_drain(run);
+	let run_drains = leases.run_drains.clone();
 	let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
 	let work_leases = leases.clone();
+	let admitted = run_drains.try_claim_run(run, 1, Uuid::nil()).await.unwrap();
+	let previous = admitted.supervisor().clone();
 
 	let old_keepalive = tokio::spawn(async move {
 		OutsideTx::with_owner(OutsideTx::with_root(
@@ -1064,6 +1102,7 @@ async fn keepalive_returns_lost_when_drain_and_advance_cancels_active_generation
 			async move |outside| {
 				keepalive(
 					outside,
+					admitted,
 					aidash_application::ports::execution::worker::noop_task_scope(),
 					async move {
 						let _ = entered_tx.send(());
@@ -1081,9 +1120,11 @@ async fn keepalive_returns_lost_when_drain_and_advance_cancels_active_generation
 	});
 
 	entered_rx.await.unwrap();
-	let previous = run_drain.lock().await.clone();
-	let next = RunDrains::drain_and_advance(&run_drain).await;
-	assert!(!next.same_instance(&previous));
+	let next = run_drains
+		.try_claim_run(run, 2, Uuid::new_v4())
+		.await
+		.expect("strictly newer revision must overtake prior generation");
+	assert!(!next.supervisor().same_instance(&previous));
 	assert_eq!(previous.active_count(), 0);
 
 	let outcome = tokio::time::timeout(Duration::from_secs(2), old_keepalive)
@@ -1099,6 +1140,7 @@ async fn keepalive_returns_lost_when_drain_and_advance_cancels_active_generation
 async fn keepalive_propagates_genuine_child_panic_even_under_supervisor(leases: Leases) {
 	let leases = Arc::new(leases);
 	let run = leases.run;
+	let admitted = leases.try_claim_run(run, 1, Uuid::nil()).await.unwrap();
 
 	let handle = tokio::spawn(async move {
 		OutsideTx::with_owner(OutsideTx::with_root(
@@ -1106,6 +1148,7 @@ async fn keepalive_propagates_genuine_child_panic_even_under_supervisor(leases: 
 			async move |outside| {
 				keepalive(
 					outside,
+					admitted,
 					aidash_application::ports::execution::worker::noop_task_scope(),
 					async move {
 						panic!("keepalive child exploded");
