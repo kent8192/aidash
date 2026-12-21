@@ -77,6 +77,10 @@ def configure_pod(manifest, record):
     manifest['metadata']['labels'].update({'aidash-journal': 'true', 'aidash-profile': profile})
     worker, collector = manifest['spec']['containers']
     worker['command'] = ['python', '-I', '/opt/aidash/isolated_worker.py', profile]
+    # The sandbox's HTTP health server on 7070 does not run here; its startup
+    # probe would kill a document job that outlives the probe window.
+    worker.pop('livenessProbe', None)
+    worker.pop('startupProbe', None)
     if profile == DOCUMENT:
         worker['command'].extend(document_command(record['document'])[0])
         for env in collector['env']:
@@ -257,13 +261,23 @@ def dispatch(handler, path):
     if post and path == JOBS:
         with runner.lock:
             return submit(runner, body)
-    match = re.fullmatch(JOBS + r'/([0-9a-f-]+)(/ack|/files/([^/]+))?', path)
+    match = re.fullmatch(JOBS + r'/([0-9a-f-]+)(/ack|/cancel|/files/([^/]+))?', path)
     if match:
         op = identity(match[1])
         with runner.lock:
             record = runner.get(op)
             if record.get('profile') != DOCUMENT:
                 raise Rejected(404, 'unknown document job')
+            if post and match[2] == '/cancel':
+                # An upload the caller abandoned settles here: it never ran,
+                # so its staged input goes and activity becomes idle. A
+                # running job is stopped by its reconciler.
+                fields(body)
+                waiting = record['status'] == 'awaiting_files'
+                runner.cancel(op)
+                if waiting:
+                    runner.drop_inputs(op)
+                return receipt(runner.get(op))
             result = receipt(record)
         if handler.command == 'GET' and not match[2]:
             return result
@@ -273,8 +287,12 @@ def dispatch(handler, path):
             fields(body, 'result_digest')
             if body['result_digest'] != record['result_digest']:
                 raise Rejected(409, 'document receipt mismatch')
+            # The first acknowledgement clears the saved output, so a retry
+            # proves the output it acknowledged, not what is left now.
+            proof = (record.get('acknowledged_output_digest') if record.get('acknowledged')
+                     else runner.output_digest(record))
             # `acknowledge` takes the lock itself and releases it around harvest I/O.
-            runner.acknowledge(op, record['digest'], runner.output_digest(record))
+            runner.acknowledge(op, record['digest'], proof)
             return {'acknowledged': True}
         if handler.command == 'GET' and match[3]:
             for file in result.get('files', []):
