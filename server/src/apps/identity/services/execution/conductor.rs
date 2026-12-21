@@ -1336,6 +1336,12 @@ pub(super) async fn invoke(
 		));
 	}
 	if op == "goal_propose" {
+		aidash_domain::tool::conductor::validate_goal_propose_arguments(run, &input).map_err(
+			|error| match error {
+				aidash_domain::Error::Invalid(message) => Error::Invalid(message),
+				other => other.into(),
+			},
+		)?;
 		let goal = input["goal"]
 			.as_str()
 			.ok_or_else(|| Error::Invalid("A Goal is required".into()))?;
