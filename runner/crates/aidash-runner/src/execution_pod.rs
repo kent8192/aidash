@@ -460,12 +460,11 @@ impl Controller {
 					.await
 					.is_err()
 				{
-					let _ = self
-						.remove_pod(
-							&json!({"scratch_space_id": r["scratch_space_id"], "pod_uid": uid}),
-							false,
-						)
-						.await;
+					let _ = Box::pin(self.remove_pod(
+						&json!({"scratch_space_id": r["scratch_space_id"], "pod_uid": uid}),
+						false,
+					))
+					.await;
 				}
 			}
 			if r["background"] == false

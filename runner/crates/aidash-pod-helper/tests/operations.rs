@@ -1,6 +1,9 @@
-use aidash_runner_protocol::canonical::{receipt_wire, sign_receipt};
+use aidash_runner_protocol::canonical::receipt_wire;
 use serde_json::Value;
 use std::process::Command;
+
+#[path = "../src/receipt.rs"]
+mod receipt;
 
 #[test]
 fn proof_fixtures() {
@@ -9,7 +12,7 @@ fn proof_fixtures() {
 	for row in fixture["proofs"].as_array().unwrap() {
 		assert_eq!(receipt_wire(&row["result"]), row["wire"]);
 		assert_eq!(
-			sign_receipt(&row["result"], row["key"].as_str().unwrap().as_bytes()),
+			receipt::sign_receipt(&row["result"], row["key"].as_str().unwrap().as_bytes()),
 			row["auth"]
 		);
 	}

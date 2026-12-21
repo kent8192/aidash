@@ -452,7 +452,8 @@ impl Controller {
 				let mut line = canonical_json(
 					&json!({"permission_answer": {"id": request_id, "answer": answer}}),
 					false,
-				);
+				)
+				.into_bytes();
 				line.push(b'\n');
 				if tx.send(line).is_err() {
 					entry["state"] = json!("closed");
@@ -934,6 +935,7 @@ impl Jobs {
 			)?;
 		}
 		let timeout = job["timeout_seconds"].as_u64().ok_or_else(bad)? + 15;
+		let is_prompt = job["request"]["operation"] == "prompt";
 		let (command, payload) = if job["request"]["operation"] == "authenticate" {
 			(sign_in(rust), json!({"job":job}))
 		} else {
@@ -947,7 +949,6 @@ impl Jobs {
 				job,
 			)
 		};
-		let is_prompt = job["request"]["operation"] == "prompt";
 		let mut stdin_bytes = serde_json::to_vec(&payload).map_err(io)?;
 		if is_prompt {
 			stdin_bytes.push(b'\n');

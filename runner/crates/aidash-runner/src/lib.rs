@@ -31,6 +31,7 @@ pub struct Handshake {
 	pub acp: AcpManifest,
 }
 
+#[derive(Debug)]
 pub struct Failure(pub StatusCode, pub Box<Refusal>);
 impl IntoResponse for Failure {
 	fn into_response(self) -> Response {

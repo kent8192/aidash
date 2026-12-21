@@ -1,5 +1,5 @@
 use super::*;
-use aidash_runner_protocol::canonical::sign_receipt;
+use crate::receipt::sign_receipt;
 use operations::{base, claim, path, start};
 use std::{
 	io::BufRead,

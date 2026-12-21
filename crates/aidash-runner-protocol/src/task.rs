@@ -400,6 +400,52 @@ pub struct Versions {
 	pub inherited: Option<Uuid>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CheckpointObservation {
+	pub local: bool,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub digest: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub bytes: Option<u64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub versions: Option<Versions>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct LayerChunk {
+	pub data: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct LayerManifest {
+	pub entries: Vec<LayerEntry>,
+	pub next: Option<u64>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct LayerEntry {
+	pub path: String,
+	pub kind: String,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub size: Option<u64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub offset: Option<u64>,
+	pub metadata: Metadata,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Metadata {
+	pub mode: u32,
+	pub uid: u32,
+	pub gid: u32,
+	pub ctime_ns: Option<i64>,
+	pub mtime: serde_json::Number,
+	pub symlink: Option<String>,
+	pub hardlink: Option<String>,
+	pub fifo: bool,
+	pub xattrs: std::collections::BTreeMap<String, String>,
+}
+
 /// `pods/stop` and `pods/delete`: the Space and the generation to end.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PodLifecycle {

@@ -54,6 +54,7 @@ mod files;
 mod mcp;
 mod network;
 mod operations;
+mod receipt;
 mod supervise;
 
 fn pod(expected: &str) -> Result<()> {

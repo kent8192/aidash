@@ -4,7 +4,7 @@ mod cluster;
 #[path = "control/external.rs"]
 mod external;
 use aidash_runner::{Auth, Controller, serve};
-use aidash_runner_protocol::{CommandResult, control::Refusal, task::LeaseReport};
+use aidash_runner_protocol::{CommandResult, control::Refusal, task::ObservationPoll};
 use cluster::Cluster;
 use serde_json::{Value, json};
 use std::{
@@ -953,11 +953,30 @@ async fn incompatible_live_peer_refuses_new_work() {
 }
 
 #[test]
-fn lease_and_terminal_response_fixtures_preserve_wire_fields() {
+fn observation_and_terminal_response_fixtures_preserve_wire_fields() {
 	let cases = responses();
-	let leases: LeaseReport = serde_json::from_value(wire(&cases[6])).unwrap();
-	assert_eq!(serde_json::to_value(leases).unwrap(), wire(&cases[6]));
-	for case in &cases[36..] {
+	let observations: Vec<_> = cases
+		.iter()
+		.filter(|case| case["path"] == "/v3/task-pods/observations")
+		.collect();
+	assert!(!observations.is_empty());
+	for case in observations {
+		let original = wire(case);
+		let poll: ObservationPoll = serde_json::from_value(original.clone()).unwrap();
+		assert_eq!(serde_json::to_value(poll).unwrap(), original);
+	}
+	let commands: Vec<_> = cases
+		.iter()
+		.filter(|case| {
+			case["path"].as_str().is_some_and(|p| {
+				p.ends_with("/commands/submit")
+					|| p.ends_with("/commands/result")
+					|| p.ends_with("/python/cell")
+			})
+		})
+		.collect();
+	assert!(!commands.is_empty());
+	for case in commands {
 		let original = wire(case);
 		let encoded = match case["status"].as_u64().unwrap() {
 			200 => json!(serde_json::from_value::<CommandResult>(original.clone()).unwrap()),
