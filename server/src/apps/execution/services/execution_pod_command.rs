@@ -193,19 +193,80 @@ async fn try_place(
 			.begin(&TenancyScope::tenant(&tenant)?)
 			.await?;
 	}
-	let Some(binding) = task_pods::place(store, &mut tx, &tenant, id, task, &settings).await?
-	else {
-		// Commit any pool retirement or successful PVC expansion before waiting.
-		let error = crate::apps::execution::repositories::operations::pods::capacity_wait(
-			&mut tx, &tenant, id, task, &settings, policy, None,
+	let mut prepared = None;
+	let mut force_upload = false;
+	let mut attempts = 0usize;
+	let binding = loop {
+		let attempt = task_pods::try_place_step(
+			store,
+			&mut tx,
+			&tenant,
+			id,
+			task,
+			&settings,
+			prepared.as_ref(),
 		)
-		.await?;
-		tx.commit().await?;
-		task_pods::outbox::wake();
-		return match error {
-			Error::TaskPodCapacityPending(pending) => Ok(Err(pending)),
-			error => Err(error),
-		};
+		.await;
+		match attempt {
+			Ok(task_pods::PlaceAttempt::Placed(binding)) => break binding,
+			Ok(task_pods::PlaceAttempt::Wait(_)) => {
+				// Commit any pool retirement or successful PVC expansion before waiting.
+				let error = crate::apps::execution::repositories::operations::pods::capacity_wait(
+					&mut tx, &tenant, id, task, &settings, policy, None,
+				)
+				.await?;
+				tx.commit().await?;
+				task_pods::outbox::wake();
+				return match error {
+					Error::TaskPodCapacityPending(pending) => Ok(Err(pending)),
+					error => Err(error),
+				};
+			}
+			Ok(task_pods::PlaceAttempt::Materialize(plan)) => {
+				tx.rollback().await?;
+				if attempts >= task_pods::fold::MAX_MATERIALIZE_ATTEMPTS {
+					return Err(Error::Conflict(
+						"source checkpoint changed repeatedly during placement".into(),
+					));
+				}
+				attempts += 1;
+				let reuse = prepared
+					.take()
+					.filter(|p: &task_pods::fold::MaterializedSnapshot| {
+						p.plan.matches(&plan) && !force_upload
+					});
+				prepared = Some(match reuse {
+					Some(existing) => existing,
+					None => {
+						Box::pin(task_pods::fold::materialize_snapshot(
+							store,
+							&plan,
+							force_upload,
+						))
+						.await?
+					}
+				});
+				force_upload = false;
+				tx = store
+					.control_pool
+					.begin(&TenancyScope::tenant(&tenant)?)
+					.await?;
+			}
+			Err(error)
+				if task_pods::bases::is_missing_blob(&error)
+					&& attempts < task_pods::fold::MAX_MATERIALIZE_ATTEMPTS =>
+			{
+				tx.rollback().await?;
+				attempts += 1;
+				prepared = None;
+				force_upload = true;
+				tx = store
+					.control_pool
+					.begin(&TenancyScope::tenant(&tenant)?)
+					.await?;
+			}
+			Err(error) => return Err(error),
+		}
 	};
 	settings.use_task_placement(&binding);
 	tx.commit().await?;

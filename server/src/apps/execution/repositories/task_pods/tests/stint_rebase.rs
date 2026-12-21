@@ -499,10 +499,9 @@ async fn child_waits_once_then_mounts_the_saved_parent_copy(#[future] database: 
 	}
 	assert!(calls.lock().unwrap().is_empty());
 	rig.dispatch().await;
-	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	let placed = try_place(
+	let placed = try_place_owned(
 		&rig.store,
-		&mut tx,
+		&rig.scope,
 		"acme",
 		rig.space,
 		child.id,
@@ -511,7 +510,6 @@ async fn child_waits_once_then_mounts_the_saved_parent_copy(#[future] database: 
 	.await
 	.unwrap()
 	.unwrap();
-	tx.commit().await.unwrap();
 	let files = fold::load_base(
 		&rig.store,
 		"acme",

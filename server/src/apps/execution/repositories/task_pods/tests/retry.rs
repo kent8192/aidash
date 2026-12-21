@@ -236,11 +236,20 @@ async fn a_retried_task_continues_the_failed_attempts_tree(#[future] database: D
 	// The Topology re-apply creates `retry`; its Layer must carry the tree.
 	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
 	let current = base(&f.store, &mut tx, "acme", space).await.unwrap();
-	let (space_ancestor, version, inherited, notice) =
-		fold::child_base(&mut f.lock(&mut tx).await, "acme", space, retry.id, current)
-			.await
-			.unwrap()
-			.unwrap();
+	let (space_ancestor, version, inherited, notice) = match fold::child_base(
+		&mut f.lock(&mut tx).await,
+		"acme",
+		space,
+		retry.id,
+		current,
+		None,
+	)
+	.await
+	.unwrap()
+	{
+		fold::ChildBaseOutcome::Ready(Ok(base)) => base,
+		_ => panic!("expected ready child base"),
+	};
 	assert!(
 		notice.is_some_and(|notice| notice.contains("previous attempt")),
 		"the retry states where its tree came from"
@@ -292,11 +301,20 @@ async fn a_retry_without_a_surviving_layer_says_so(#[future] database: DatabaseF
 
 	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
 	let current = base(&f.store, &mut tx, "acme", space).await.unwrap();
-	let (_, version, inherited, notice) =
-		fold::child_base(&mut f.lock(&mut tx).await, "acme", space, retry.id, current)
-			.await
-			.unwrap()
-			.unwrap();
+	let (_, version, inherited, notice) = match fold::child_base(
+		&mut f.lock(&mut tx).await,
+		"acme",
+		space,
+		retry.id,
+		current,
+		None,
+	)
+	.await
+	.unwrap()
+	{
+		fold::ChildBaseOutcome::Ready(Ok(base)) => base,
+		_ => panic!("expected ready child base"),
+	};
 	let notice = notice.expect("the retry states that its tree is gone");
 	assert!(notice.contains(&failed.id.to_string()), "{notice}");
 	assert!(notice.contains("starts from an empty base"), "{notice}");
@@ -353,16 +371,20 @@ async fn a_host_owned_item_pins_its_input_for_later_participants(
 	record_layer_source(&mut tx, "acme", item.id, feeder.id)
 		.await
 		.unwrap();
-	let (first_ancestor, first, _, _) = fold::child_base(
+	let (first_ancestor, first, _, _) = match fold::child_base(
 		&mut f.lock(&mut tx).await,
 		"acme",
 		space,
 		reader.id,
 		lower.clone(),
+		None,
 	)
 	.await
 	.unwrap()
-	.unwrap();
+	{
+		fold::ChildBaseOutcome::Ready(Ok(base)) => base,
+		_ => panic!("expected ready child base"),
+	};
 	assert_eq!(first.id, initial.id);
 	assert_eq!(first_ancestor, lower.id);
 	let newer_digest = store_blob(&f.store, &mut tx, b"updated input").await;
@@ -382,16 +404,20 @@ async fn a_host_owned_item_pins_its_input_for_later_participants(
 		.save_with_executor(&mut *tx, &source)
 		.await
 		.unwrap();
-	let (second_ancestor, second, _, _) = fold::child_base(
+	let (second_ancestor, second, _, _) = match fold::child_base(
 		&mut f.lock(&mut tx).await,
 		"acme",
 		space,
 		reviewer.id,
 		newer,
+		None,
 	)
 	.await
 	.unwrap()
-	.unwrap();
+	{
+		fold::ChildBaseOutcome::Ready(Ok(base)) => base,
+		_ => panic!("expected ready child base"),
+	};
 	assert_eq!(first.id, second.id);
 	assert_eq!(first_ancestor, second_ancestor);
 	tx.commit().await.unwrap();
@@ -485,11 +511,20 @@ async fn released_item_participant_retry_recovers_predecessor_tree_and_inherited
 	assert!(!hand_over(&mut tx, first.id, second.id).await.unwrap());
 
 	let ancestor_id = lower.id;
-	let (ancestor, version, restored_inherited, notice) =
-		fold::child_base(&mut f.lock(&mut tx).await, "acme", space, second.id, lower)
-			.await
-			.unwrap()
-			.unwrap();
+	let (ancestor, version, restored_inherited, notice) = match fold::child_base(
+		&mut f.lock(&mut tx).await,
+		"acme",
+		space,
+		second.id,
+		lower,
+		None,
+	)
+	.await
+	.unwrap()
+	{
+		fold::ChildBaseOutcome::Ready(Ok(base)) => base,
+		_ => panic!("expected ready child base"),
+	};
 	assert_eq!(ancestor, ancestor_id);
 	assert_eq!(
 		restored_inherited.as_ref().map(|v| v.id),
@@ -551,29 +586,37 @@ async fn host_owned_item_preserves_inherited_layout_for_all_item_children(
 		.await
 		.unwrap();
 
-	let (_, reader_base, reader_inherited, _) = fold::child_base(
+	let (_, reader_base, reader_inherited, _) = match fold::child_base(
 		&mut f.lock(&mut tx).await,
 		"acme",
 		space,
 		reader.id,
 		lower.clone(),
+		None,
 	)
 	.await
 	.unwrap()
-	.unwrap();
+	{
+		fold::ChildBaseOutcome::Ready(Ok(base)) => base,
+		_ => panic!("expected ready child base"),
+	};
 	assert_eq!(reader_base.id, feeder_tree.id);
 	assert_eq!(reader_inherited.as_ref().map(|v| v.id), Some(inherited.id));
 
-	let (_, reviewer_base, reviewer_inherited, _) = fold::child_base(
+	let (_, reviewer_base, reviewer_inherited, _) = match fold::child_base(
 		&mut f.lock(&mut tx).await,
 		"acme",
 		space,
 		reviewer.id,
 		lower,
+		None,
 	)
 	.await
 	.unwrap()
-	.unwrap();
+	{
+		fold::ChildBaseOutcome::Ready(Ok(base)) => base,
+		_ => panic!("expected ready child base"),
+	};
 	assert_eq!(reviewer_base.id, feeder_tree.id);
 	assert_eq!(
 		reviewer_inherited.as_ref().map(|v| v.id),
@@ -654,16 +697,20 @@ async fn item_modifying_unfolded_feeder_files_folds_without_false_conflict(
 			.await
 			.unwrap();
 
-		let (_, pinned_base, _, _) = fold::child_base(
+		let (_, pinned_base, _, _) = match fold::child_base(
 			&mut f.lock(&mut tx).await,
 			"acme",
 			space,
 			reader.id,
 			s0.clone(),
+			None,
 		)
 		.await
 		.unwrap()
-		.unwrap();
+		{
+			fold::ChildBaseOutcome::Ready(Ok(base)) => base,
+			_ => panic!("expected ready child base"),
+		};
 		assert_eq!(pinned_base.id, feeder_tree.id);
 
 		let reader_shared = store_blob(&f.store, &mut tx, b"line 1\nreader edit\n").await;

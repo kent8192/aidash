@@ -169,31 +169,42 @@ impl Step {
 			(stint, self.tenant.as_deref(), self.guard.as_ref())
 			&& self.run.recovery.task_layer_stint != Some(stint)
 		{
-			mount_with_capacity_release(
-				guard,
-				&self.federation.store,
-				self.run.task_id,
-				tenant,
-				true,
-			)
-			.await?;
-			for instruction in
-				super::task_pods::stint::start(&self.federation.store, &self.run, tenant, stint)
-					.await?
-			{
+			let notices = guard
+				.outside_transaction(&self.federation.store, async {
+					mount_with_capacity_release(
+						guard,
+						&self.federation.store,
+						self.run.task_id,
+						tenant,
+						true,
+					)
+					.await
+					.map_err(NativeError::from)?;
+					let notices = super::task_pods::stint::start(
+						&self.federation.store,
+						&self.run,
+						tenant,
+						stint,
+					)
+					.await?;
+					mount_with_capacity_release(
+						guard,
+						&self.federation.store,
+						self.run.task_id,
+						tenant,
+						false,
+					)
+					.await
+					.map_err(NativeError::from)?;
+					Ok(notices)
+				})
+				.await?;
+			for instruction in notices {
 				use aidash_domain::context::ContextEvent;
 				self.run
 					.context
 					.push(ContextEvent::TaskLayerNotice { stint, instruction });
 			}
-			mount_with_capacity_release(
-				guard,
-				&self.federation.store,
-				self.run.task_id,
-				tenant,
-				false,
-			)
-			.await?;
 			self.run.recovery.task_layer_stint = Some(stint);
 		}
 		Ok(())

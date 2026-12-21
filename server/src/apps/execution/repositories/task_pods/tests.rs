@@ -1189,6 +1189,7 @@ async fn stow(
 }
 
 mod adaptive_storage;
+mod checkpoint_out_of_tx;
 mod final_completion;
 mod machines;
 mod ported_lease_isolation;

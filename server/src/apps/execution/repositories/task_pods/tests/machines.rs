@@ -90,6 +90,25 @@ impl Rig {
 		}
 	}
 
+	pub(super) fn enable_admission(
+		&mut self,
+		blobs: Arc<dyn aidash_application::ports::blob_store::BlobStore>,
+	) {
+		let mut profile = (*self.store.capabilities.0).clone();
+		profile.admission = true;
+		let mut runtime = crate::capabilities::Runtime::new(profile)
+			.unwrap()
+			.with_blob_store(blobs);
+		if let Some(fixture) = &self._transport {
+			runtime = runtime.with_runner_tls(fixture.tls());
+		}
+		self.store.capabilities = runtime;
+		self.store = self
+			.store
+			.clone()
+			.with_cache_salt(Some(crate::tenant_roots::cache_salt()));
+	}
+
 	pub(super) async fn task(&self) -> Uuid {
 		running(&self.store, &self.scope, self.thread, None)
 			.await
@@ -99,10 +118,9 @@ impl Rig {
 	/// Place `task` through the production path; the Layer and its Pod row
 	/// come from the seam.
 	pub(super) async fn place(&self, task: Uuid) -> (Uuid, TaskPlacement) {
-		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
-		let placed = place(
+		let placed = place_owned(
 			&self.store,
-			&mut tx,
+			&self.scope,
 			"acme",
 			self.space,
 			task,
@@ -111,7 +129,6 @@ impl Rig {
 		.await
 		.unwrap()
 		.expect("an empty Space fits one Task Pod");
-		tx.commit().await.unwrap();
 		let layer = self.layer_of(task).await;
 		(layer, placed)
 	}

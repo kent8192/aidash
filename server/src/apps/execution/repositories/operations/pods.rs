@@ -137,69 +137,112 @@ async fn context(
 		.ok_or_else(|| NativeError::Conflict("RUNTIME_UNAVAILABLE: no isolated runner".into()))?
 		.image;
 	let mut settings = pod_settings(space, tenant, policy, image)?;
-	let mut placement_tx = store
-		.control_pool
-		.begin(&TenancyScope::tenant(tenant)?)
-		.await?;
-	// The Runner sizes the Pod's requests from this; an existing Pod gets the
-	// current policy even though only a new placement stores the capacity.
-	let effective = crate::apps::identity::repositories::execution_settings::task_pod_capacity(
-		&mut *placement_tx,
-		tenant,
-		&policy.task_pods,
-	)
-	.await?;
-	settings.task_reservation = effective.reservation;
-	let binding = if allocate {
-		settings.task_capacity = Some(effective.capacity);
-		let attempt = task_pods::place_for_tool(
-			store,
-			&mut placement_tx,
+	let mut prepared: Option<task_pods::fold::MaterializedSnapshot> = None;
+	let mut force_upload = false;
+	let mut attempts = 0usize;
+	let binding = loop {
+		let mut placement_tx = store
+			.control_pool
+			.begin(&TenancyScope::tenant(tenant)?)
+			.await?;
+		// The Runner sizes the Pod's requests from this; an existing Pod gets the
+		// current policy even though only a new placement stores the capacity.
+		let effective = crate::apps::identity::repositories::execution_settings::task_pod_capacity(
+			&mut *placement_tx,
 			tenant,
-			space.id,
-			task,
-			&mut settings,
+			&policy.task_pods,
 		)
-		.await;
-		match attempt {
-			Ok(Ok(placed)) => placed,
-			Ok(Err(wait)) => {
-				// A confirmed shortage belongs to the transaction that saw the
-				// complete budget. A busy acquisition must leave no such record.
-				let pressure = matches!(wait, PlacementWait::Budget | PlacementWait::Cluster(_));
-				let pending = match capacity_wait_with_live(
-					&mut placement_tx,
-					tenant,
-					space.id,
-					task,
-					&settings,
-					policy,
-					wait,
-					&std::collections::HashSet::new(),
-				)
-				.await
-				{
-					Ok(pending) => pending,
-					Err(error) => return abort_placement(placement_tx, space.id, error).await,
-				};
-				placement_tx.commit().await?;
-				// Reclamation can require another Space or an external snapshot.
-				// The independent pass rediscovers committed waits after a crash.
-				if pressure && matches!(pending, NativeError::TaskPodCapacityPending(_)) {
-					task_pods::wait_release::notify();
+		.await?;
+		settings.task_reservation = effective.reservation;
+		let binding = if allocate {
+			settings.task_capacity = Some(effective.capacity);
+			let attempt = task_pods::place_for_tool_step(
+				store,
+				&mut placement_tx,
+				tenant,
+				space.id,
+				task,
+				&mut settings,
+				prepared.as_ref(),
+			)
+			.await;
+			match attempt {
+				Ok(task_pods::PlaceAttempt::Placed(placed)) => placed,
+				Ok(task_pods::PlaceAttempt::Wait(wait)) => {
+					// A confirmed shortage belongs to the transaction that saw the
+					// complete budget. A busy acquisition must leave no such record.
+					let pressure =
+						matches!(wait, PlacementWait::Budget | PlacementWait::Cluster(_));
+					let pending = match capacity_wait_with_live(
+						&mut placement_tx,
+						tenant,
+						space.id,
+						task,
+						&settings,
+						policy,
+						wait,
+						&std::collections::HashSet::new(),
+					)
+					.await
+					{
+						Ok(pending) => pending,
+						Err(error) => return abort_placement(placement_tx, space.id, error).await,
+					};
+					placement_tx.commit().await?;
+					// Reclamation can require another Space or an external snapshot.
+					// The independent pass rediscovers committed waits after a crash.
+					if pressure && matches!(pending, NativeError::TaskPodCapacityPending(_)) {
+						task_pods::wait_release::notify();
+					}
+					return Err(pending);
 				}
-				return Err(pending);
+				Ok(task_pods::PlaceAttempt::Materialize(plan)) => {
+					placement_tx.rollback().await?;
+					if attempts >= task_pods::fold::MAX_MATERIALIZE_ATTEMPTS {
+						return Err(NativeError::Conflict(
+							"source checkpoint changed repeatedly during placement".into(),
+						));
+					}
+					attempts += 1;
+					let reuse = prepared
+						.take()
+						.filter(|p| p.plan.matches(&plan) && !force_upload);
+					prepared = Some(match reuse {
+						Some(existing) => existing,
+						None => {
+							Box::pin(task_pods::fold::materialize_snapshot(
+								store,
+								&plan,
+								force_upload,
+							))
+							.await?
+						}
+					});
+					force_upload = false;
+					continue;
+				}
+				Err(error)
+					if task_pods::bases::is_missing_blob(&error)
+						&& attempts < task_pods::fold::MAX_MATERIALIZE_ATTEMPTS =>
+				{
+					placement_tx.rollback().await?;
+					attempts += 1;
+					prepared = None;
+					force_upload = true;
+					continue;
+				}
+				Err(error) => return abort_placement(placement_tx, space.id, error).await,
 			}
-			Err(error) => return abort_placement(placement_tx, space.id, error).await,
-		}
-	} else {
-		task_pods::existing(&mut *placement_tx, space.id, task).await?
+		} else {
+			task_pods::existing(&mut *placement_tx, space.id, task).await?
+		};
+		// The requested capacity is used only to select a new placement. Compare
+		// the placed settings on both dispatch and settlement.
+		settings.task_capacity = None;
+		settings.use_task_placement(&binding);
+		placement_tx.commit().await?;
+		break binding;
 	};
-	// The requested capacity is used only to select a new placement. Compare
-	// the placed settings on both dispatch and settlement.
-	settings.task_capacity = None;
-	settings.use_task_placement(&binding);
-	placement_tx.commit().await?;
 	// The outbox sends the Pod's `EnsurePod`; a command waits for the server
 	// to see it Running in its prepared step (#1731), not here, where the
 	// caller holds the Scratch Space.
@@ -322,13 +365,14 @@ pub(crate) async fn recheck_attachment_space(
 	Ok(())
 }
 
-pub(crate) async fn context_for_tool(
+/// Authorize and snapshot the Run's Scratch Space under `access`, without
+/// opening a placement transaction or contacting the Runner.
+pub(crate) async fn prepare_tool_space(
 	store: &Store,
 	access: &mut Access,
 	run: &RunMetadata,
-	allocate: bool,
 	denied: fn(Uuid, &'static str) -> Error,
-) -> Result<Option<PodContext>> {
+) -> Result<Option<(ScratchOperatorPolicy, ScratchSpace, String)>> {
 	if store.capabilities.0.runner.is_none() {
 		return Ok(None);
 	}
@@ -354,8 +398,36 @@ pub(crate) async fn context_for_tool(
 			"the Scratch Space belongs to a different Node",
 		));
 	}
+	Ok(Some((policy, space, tenant)))
+}
+
+/// Resolve and (when `allocate` is true) place the Execution Pod without
+/// borrowing any caller `Access` transaction (#2101, ADR 0220 / ADR 0224).
+pub(crate) async fn resolve_context(
+	store: &Store,
+	policy: &ScratchOperatorPolicy,
+	space: &ScratchSpace,
+	tenant: &str,
+	run: Uuid,
+	task: Uuid,
+	allocate: bool,
+) -> Result<PodContext> {
+	Ok(context(store, policy, space, tenant, run, task, allocate).await?)
+}
+
+pub(crate) async fn context_for_tool(
+	store: &Store,
+	access: &mut Access,
+	run: &RunMetadata,
+	allocate: bool,
+	denied: fn(Uuid, &'static str) -> Error,
+) -> Result<Option<PodContext>> {
+	let Some((policy, space, tenant)) = prepare_tool_space(store, access, run, denied).await?
+	else {
+		return Ok(None);
+	};
 	Ok(Some(
-		context(
+		resolve_context(
 			store,
 			&policy,
 			&space,

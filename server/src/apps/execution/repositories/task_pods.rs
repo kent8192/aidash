@@ -383,9 +383,101 @@ pub(crate) async fn place(
 	task: Uuid,
 	settings: &ExecutionPodSettings,
 ) -> Result<Option<TaskPlacement>> {
-	Ok(try_place(store, tx, tenant, space, task, settings)
+	match try_place_step(store, tx, tenant, space, task, settings, None).await? {
+		PlaceAttempt::Placed(placed) => Ok(Some(placed)),
+		PlaceAttempt::Wait(_) => Ok(None),
+		PlaceAttempt::Materialize(_) => Err(Error::TransactionPending),
+	}
+}
+
+/// Place a Task Pod while owning the short placement transactions so any saved
+/// checkpoint download, tar extraction, and blob upload run outside every DB
+/// transaction and lock (#2101, ADR 0220).
+pub(crate) async fn try_place_owned(
+	store: &Store,
+	scope: &aidash_application::tenancy::TenancyScope,
+	tenant: &str,
+	space: Uuid,
+	task: Uuid,
+	settings: &ExecutionPodSettings,
+) -> Result<std::result::Result<TaskPlacement, PlacementWait>> {
+	let mut prepared: Option<fold::MaterializedSnapshot> = None;
+	let mut force_upload = false;
+	let mut attempts = 0usize;
+	loop {
+		let mut tx = store.control_pool.begin(scope).await?;
+		match try_place_step(
+			store,
+			&mut tx,
+			tenant,
+			space,
+			task,
+			settings,
+			prepared.as_ref(),
+		)
+		.await
+		{
+			Ok(PlaceAttempt::Placed(placed)) => {
+				tx.commit().await?;
+				return Ok(Ok(placed));
+			}
+			Ok(PlaceAttempt::Wait(wait)) => {
+				tx.commit().await?;
+				return Ok(Err(wait));
+			}
+			Ok(PlaceAttempt::Materialize(plan)) => {
+				tx.rollback().await?;
+				if attempts >= fold::MAX_MATERIALIZE_ATTEMPTS {
+					return Err(Error::Conflict(
+						"source checkpoint changed repeatedly during placement".into(),
+					));
+				}
+				attempts += 1;
+				let reuse = prepared
+					.take()
+					.filter(|p| p.plan.matches(&plan) && !force_upload);
+				prepared = Some(match reuse {
+					Some(existing) => existing,
+					None => {
+						Box::pin(fold::materialize_snapshot(store, &plan, force_upload)).await?
+					}
+				});
+				force_upload = false;
+			}
+			Err(err)
+				if bases::is_missing_blob(&err) && attempts < fold::MAX_MATERIALIZE_ATTEMPTS =>
+			{
+				tx.rollback().await?;
+				attempts += 1;
+				prepared = None;
+				force_upload = true;
+			}
+			Err(err) => return Err(err),
+		}
+	}
+}
+
+#[cfg(test)]
+pub(crate) async fn place_owned(
+	store: &Store,
+	scope: &aidash_application::tenancy::TenancyScope,
+	tenant: &str,
+	space: Uuid,
+	task: Uuid,
+	settings: &ExecutionPodSettings,
+) -> Result<Option<TaskPlacement>> {
+	Ok(try_place_owned(store, scope, tenant, space, task, settings)
 		.await?
 		.ok())
+}
+
+/// Result of one transactional placement attempt.
+pub(crate) enum PlaceAttempt {
+	Placed(TaskPlacement),
+	Wait(PlacementWait),
+	/// Roll back the placement transaction, materialize `plan` outside all DB
+	/// transactions and locks, then retry (#2101, ADR 0220).
+	Materialize(Box<fold::MaterializationPlan>),
 }
 
 /// An expected placement delay. Only resource shortages can benefit from
@@ -404,15 +496,17 @@ enum PlacementMode {
 }
 
 /// Called only in a dedicated placement transaction. Keep visibility checks,
-/// admission, commit and subsequent credential issuance outside this boundary.
-pub(super) async fn place_for_tool(
+/// admission, commit, out-of-transaction checkpoint materialization, and
+/// subsequent credential issuance outside this boundary.
+pub(super) async fn place_for_tool_step(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	tenant: &str,
 	space: Uuid,
 	task: Uuid,
 	settings: &mut ExecutionPodSettings,
-) -> Result<std::result::Result<TaskPlacement, PlacementWait>> {
+	prepared: Option<&fold::MaterializedSnapshot>,
+) -> Result<PlaceAttempt> {
 	use reinhardt::core::exception::{DatabaseError, DatabaseErrorKind};
 	// A foreign key, unique index or nested write can still acquire a lock
 	// implicitly. Bound those waits for this transaction only (ADR 0113).
@@ -430,6 +524,7 @@ pub(super) async fn place_for_tool(
 		PlacementMode::Tool {
 			capacity: cluster::cached(store),
 		},
+		prepared,
 	))
 	.await;
 	// Nonblocking advisory refusals have the same allocation semantics as NOWAIT.
@@ -450,6 +545,7 @@ pub(super) async fn place_for_tool(
 /// finishes before the caller records the wait. The Layer machine decides
 /// whether the Task gets a Pod (`Place`); this function decides whether the
 /// Space has room for it.
+#[cfg(test)]
 pub(crate) async fn try_place(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
@@ -458,6 +554,22 @@ pub(crate) async fn try_place(
 	task: Uuid,
 	settings: &ExecutionPodSettings,
 ) -> Result<std::result::Result<TaskPlacement, PlacementWait>> {
+	match try_place_step(store, tx, tenant, space, task, settings, None).await? {
+		PlaceAttempt::Placed(placed) => Ok(Ok(placed)),
+		PlaceAttempt::Wait(wait) => Ok(Err(wait)),
+		PlaceAttempt::Materialize(_) => Err(Error::TransactionPending),
+	}
+}
+
+pub(crate) async fn try_place_step(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	space: Uuid,
+	task: Uuid,
+	settings: &ExecutionPodSettings,
+	prepared: Option<&fold::MaterializedSnapshot>,
+) -> Result<PlaceAttempt> {
 	allocate(
 		store,
 		tx,
@@ -466,10 +578,12 @@ pub(crate) async fn try_place(
 		task,
 		&mut settings.clone(),
 		PlacementMode::Maintenance,
+		prepared,
 	)
 	.await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn allocate(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
@@ -478,7 +592,8 @@ async fn allocate(
 	task: Uuid,
 	settings: &mut ExecutionPodSettings,
 	mode: PlacementMode,
-) -> Result<std::result::Result<TaskPlacement, PlacementWait>> {
+	prepared: Option<&fold::MaterializedSnapshot>,
+) -> Result<PlaceAttempt> {
 	let blobs = store.capabilities.blob_store().await?;
 	let mut locked = Locked::borrow(tx, tenant, space)
 		.await?
@@ -494,7 +609,7 @@ async fn allocate(
 				.get()
 				.map(|r| r.config.scratch_policy.task_pods.clone()),
 		);
-	place_locked(&mut locked, tenant, space, task, settings, mode).await
+	place_locked(&mut locked, tenant, space, task, settings, mode, prepared).await
 }
 
 async fn place_locked(
@@ -504,7 +619,8 @@ async fn place_locked(
 	task: Uuid,
 	settings: &mut ExecutionPodSettings,
 	mode: PlacementMode,
-) -> Result<std::result::Result<TaskPlacement, PlacementWait>> {
+	prepared: Option<&fold::MaterializedSnapshot>,
+) -> Result<PlaceAttempt> {
 	let blobs = locked.blob_arc()?;
 	let tx = locked.tx();
 	let now = lifecycle::clock(Utc::now());
@@ -565,7 +681,7 @@ async fn place_locked(
 			}
 			// The volume is being saved, verified or deleted; the Task gets a
 			// Pod once the Layer is Active or Stowed again.
-			_ => return Ok(Err(PlacementWait::Checkpoint)),
+			_ => return Ok(PlaceAttempt::Wait(PlacementWait::Checkpoint)),
 		}
 	}
 	// A Pod whose lease ran out is Lost before it is reused.
@@ -597,17 +713,21 @@ async fn place_locked(
 		&& live(pod)
 	{
 		if pod.state == PodState::Draining.as_str() {
-			return Ok(Err(PlacementWait::Checkpoint));
+			return Ok(PlaceAttempt::Wait(PlacementWait::Checkpoint));
 		}
 		// A Pod the node cannot schedule or grow holds new commands under the
 		// capacity deadline (#1503 decision 9).
 		if blocked {
-			return Ok(Err(PlacementWait::Budget));
+			return Ok(PlaceAttempt::Wait(PlacementWait::Budget));
 		}
 		// Already placed: the Pod is starting or running.
 		let version = stint::version(tx, found.layer.base_version_id).await?;
 		waits::clear_placement_wait(tx, task).await?;
-		return Ok(Ok(to_binding(pod, &found.layer, version)?));
+		return Ok(PlaceAttempt::Placed(to_binding(
+			pod,
+			&found.layer,
+			version,
+		)?));
 	}
 	let mut size = settings.task_capacity.unwrap_or_default();
 	let mut sizing = None;
@@ -627,7 +747,7 @@ async fn place_locked(
 			settings.task_capacity = Some(size);
 		}
 		if storage::under_pressure(&mut **locked.tx(), space).await? {
-			return Ok(Err(PlacementWait::Budget));
+			return Ok(PlaceAttempt::Wait(PlacementWait::Budget));
 		}
 		warm.storage_bytes = target.warm;
 		sizing = Some(target);
@@ -655,14 +775,14 @@ async fn place_locked(
 		} = mode
 		&& let Some(reason) = cluster::refusal(reading.free, size.storage_bytes)
 	{
-		return Ok(Err(PlacementWait::Cluster(reason)));
+		return Ok(PlaceAttempt::Wait(PlacementWait::Cluster(reason)));
 	}
 	let budget = settings.capacity();
 	// An evicted Pod is not recreated until its capacity wait clears (#1503
 	// decision 10), and a Task whose Pods keep ending soon waits out a backoff
 	// before the next placement (#1503 decision 12).
 	if blocked {
-		return Ok(Err(PlacementWait::Budget));
+		return Ok(PlaceAttempt::Wait(PlacementWait::Budget));
 	}
 	if existing.is_some_and(|pod| pod.next_placement_at.is_some_and(|at| at > now)) {
 		waits::record_reported(
@@ -673,7 +793,7 @@ async fn place_locked(
 			"The Task's Pod is waiting out the backoff between consecutive placements after it ended early.",
 		)
 		.await?;
-		return Ok(Err(PlacementWait::Budget));
+		return Ok(PlaceAttempt::Wait(PlacementWait::Budget));
 	}
 	let start = settings
 		.task_reservation
@@ -701,7 +821,7 @@ async fn place_locked(
 	let fits = if let Some(p) = existing {
 		// Reusing the row would overwrite the old charge before its retirement.
 		if retiring(p) {
-			return Ok(Err(PlacementWait::Budget));
+			return Ok(PlaceAttempt::Wait(PlacementWait::Budget));
 		}
 		// A retained volume is already in `occupied`; only the Pod's requests
 		// are new.
@@ -726,7 +846,7 @@ async fn place_locked(
 		{
 			lifecycle::retire_warm(tx, spare.id, now).await?;
 		}
-		return Ok(Err(PlacementWait::Budget));
+		return Ok(PlaceAttempt::Wait(PlacementWait::Budget));
 	}
 	let mut rows = match rows {
 		Some(mut found) => {
@@ -742,9 +862,14 @@ async fn place_locked(
 			let waiting = stint::pending_for(tx, space, task).await?;
 			let version = base_with(blobs.as_ref(), tx, tenant, space).await?;
 			let (space_ancestor_id, version, inherited, retry_notice) =
-				match fold::child_base(locked, tenant, space, task, version).await? {
-					Ok(base) => base,
-					Err(wait) => return Ok(Err(wait)),
+				match fold::child_base(locked, tenant, space, task, version, prepared).await? {
+					fold::ChildBaseOutcome::Ready(Ok(base)) => base,
+					fold::ChildBaseOutcome::Ready(Err(wait)) => {
+						return Ok(PlaceAttempt::Wait(wait));
+					}
+					fold::ChildBaseOutcome::NeedsMaterialization(plan) => {
+						return Ok(PlaceAttempt::Materialize(plan));
+					}
 				};
 			let tx = locked.tx();
 			let mut l = new_layer(
@@ -784,7 +909,7 @@ async fn place_locked(
 		(Some(pod), _) => pod.id,
 		(None, Some(spare)) => {
 			if !lifecycle::adopt_warm(tx, &mut rows, spare.id).await? {
-				return Ok(Err(PlacementWait::Budget));
+				return Ok(PlaceAttempt::Wait(PlacementWait::Budget));
 			}
 			spare.id
 		}
@@ -831,7 +956,11 @@ async fn place_locked(
 		.ok_or_else(|| Error::Conflict("Task Pod missing after placement".into()))?;
 	let version = stint::version(tx, applied.rows.layer.base_version_id).await?;
 	waits::clear_placement_wait(tx, task).await?;
-	Ok(Ok(to_binding(pod, &applied.rows.layer, version)?))
+	Ok(PlaceAttempt::Placed(to_binding(
+		pod,
+		&applied.rows.layer,
+		version,
+	)?))
 }
 
 /// Whether the server saw the placed Pod run (#1731 contract: a command
@@ -1182,7 +1311,7 @@ pub(crate) async fn volume_placement(
 	pinned_placement(tx, &pod).await
 }
 
-mod bases;
+pub(crate) mod bases;
 pub(crate) mod cluster;
 pub(crate) mod events;
 pub(crate) mod fold;

@@ -189,18 +189,96 @@ pub(super) async fn version(
 	version_with(blobs.as_ref(), tx, tenant, space, manifest, current).await
 }
 
-pub(super) async fn version_with(
+pub(crate) fn is_missing_blob(error: &Error) -> bool {
+	match error {
+		Error::Conflict(msg) => msg == "the stored snapshot disappeared",
+		Error::NotFound(msg) => msg == "Space Base file blob",
+		_ => false,
+	}
+}
+
+/// Look up already-registered `core_blobs` sizes for `digests` in a short
+/// read-only transaction that commits before any external upload runs.
+pub(super) async fn existing_sizes(
+	store: &Store,
+	tenant: &str,
+	digests: impl IntoIterator<Item = Digest>,
+) -> Result<std::collections::HashMap<Digest, u64>> {
+	let keys: Vec<String> = digests
+		.into_iter()
+		.map(|d| d.to_string())
+		.collect::<BTreeSet<_>>()
+		.into_iter()
+		.collect();
+	let mut sizes = std::collections::HashMap::new();
+	if keys.is_empty() {
+		return Ok(sizes);
+	}
+	let mut tx = store
+		.control_pool
+		.begin(&TenancyScope::tenant(tenant)?)
+		.await?;
+	for batch in keys.chunks(512) {
+		let rows = crate::database::native::query(
+			&Query::select()
+				.columns(["digest", "size"])
+				.from("core_blobs")
+				.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+				.and_where(Expr::col("digest").is_in(batch.iter().cloned()))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut *tx)
+		.await?;
+		for row in rows {
+			let hash: String = row.try_get("digest")?;
+			let size: i64 = row.try_get("size")?;
+			if size >= 0
+				&& let Ok(parsed) = hash.parse()
+			{
+				sizes.insert(parsed, size as u64);
+			}
+		}
+	}
+	tx.commit().await?;
+	Ok(sizes)
+}
+
+pub(super) struct PreparedVersion {
+	pub digest: Digest,
+	pub length: u64,
+	pub bytes: Vec<u8>,
+	pub members: BTreeSet<String>,
+}
+
+impl PreparedVersion {
+	pub(super) fn from_manifest(manifest: &SpaceBaseManifest) -> Self {
+		let bytes = manifest.canonical_bytes();
+		let digest = Digest::from_bytes(Sha256::digest(&bytes).into());
+		let length = bytes.len() as u64;
+		let members: BTreeSet<_> = manifest.files().map(|(_, d)| d.to_string()).collect();
+		Self {
+			digest,
+			length,
+			bytes,
+			members,
+		}
+	}
+}
+
+/// Register a Space Base version whose manifest and member blobs were already
+/// published outside the database transaction (#2101, ADR 0220). Performs no
+/// `put_if_absent` I/O while holding locks.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn register_version_with(
 	blobs: &dyn BlobStore,
 	tx: &mut Transaction,
 	tenant: &str,
 	space: Uuid,
-	manifest: &SpaceBaseManifest,
+	digest: Digest,
+	length: u64,
+	members: BTreeSet<String>,
 	current: bool,
 ) -> Result<SpaceBaseVersion> {
-	let bytes = manifest.canonical_bytes();
-	let digest = Digest::from_bytes(Sha256::digest(&bytes).into());
-	let length = bytes.len() as u64;
-	let members: BTreeSet<_> = manifest.files().map(|(_, d)| d.to_string()).collect();
 	let mut locks = members.clone();
 	locks.insert(digest.to_string());
 	for hash in locks {
@@ -212,16 +290,49 @@ pub(super) async fn version_with(
 			return Err(Error::NotFound("Space Base file blob".into()));
 		}
 	}
+	register_content_with(blobs, tx, tenant, digest, length).await?;
+	record_version(tx, tenant, space, digest, length, members, current).await
+}
+
+pub(super) async fn version_with(
+	blobs: &dyn BlobStore,
+	tx: &mut Transaction,
+	tenant: &str,
+	space: Uuid,
+	manifest: &SpaceBaseManifest,
+	current: bool,
+) -> Result<SpaceBaseVersion> {
+	let prepared = PreparedVersion::from_manifest(manifest);
+	let mut locks = prepared.members.clone();
+	locks.insert(prepared.digest.to_string());
+	for hash in locks {
+		let d = hash
+			.parse()
+			.map_err(|_| Error::Invalid("invalid digest".into()))?;
+		lock_content(tx, tenant, d).await?;
+		if prepared.members.contains(&hash) && !blobs.exists(tenant, d).await? {
+			return Err(Error::NotFound("Space Base file blob".into()));
+		}
+	}
 	store_content_with(
 		blobs,
 		tx,
 		tenant,
-		digest,
-		length,
-		Box::pin(std::io::Cursor::new(bytes)),
+		prepared.digest,
+		prepared.length,
+		Box::pin(std::io::Cursor::new(prepared.bytes)),
 	)
 	.await?;
-	record_version(tx, tenant, space, digest, length, members, current).await
+	record_version(
+		tx,
+		tenant,
+		space,
+		prepared.digest,
+		prepared.length,
+		prepared.members,
+		current,
+	)
+	.await
 }
 
 async fn record_version(

@@ -1,7 +1,6 @@
 //! Incorporate newer Space and completed child versions only at Stint boundaries.
 use super::{
 	fold::{Files, Loaded},
-	snapshot::Snapshot,
 	*,
 };
 use crate::database::native::Transaction;
@@ -429,6 +428,12 @@ pub(crate) async fn start(
 	start_task(store, run.task_id, tenant, stint).await
 }
 
+enum StartOutcome {
+	Done(Vec<String>),
+	PrepareEffective(Box<fold::EffectiveWorkPlan>),
+	MeasureCheckpoint(Digest),
+}
+
 pub(super) async fn start_task(
 	store: &Store,
 	task_id: Uuid,
@@ -436,31 +441,88 @@ pub(super) async fn start_task(
 	stint: Uuid,
 ) -> Result<Vec<String>> {
 	let scope = TenancyScope::tenant(tenant)?;
-	let mut tx = store.control_pool.begin(&scope).await?;
-	let Some(layer) = TaskLayer::objects()
-		.filter(TaskLayer::field_task_id().eq(task_id))
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(DbError::from)?
-		.pop()
-	else {
-		return Ok(Vec::new());
-	};
-	if inspection::task_info(&mut *tx, task_id, true)
-		.await?
-		.is_some_and(|(_, s)| s.is_terminal())
-	{
-		return Ok(Vec::new());
-	}
-	let space = layer.scratch_space_id;
-	locks::space(&mut *tx, tenant, space).await?;
-	locks::layers(&mut *tx, space, task_id, true).await?;
 	let blobs = store.capabilities.blob_store().await?;
-	let mut locked = Locked::space(tx, tenant, space).await?.with_blobs(blobs);
-	let notices = start_locked(&mut locked, tenant, space, &layer, stint).await?;
-	locked.commit().await?;
-	outbox::wake();
-	Ok(notices)
+	let mut prepared_effective: Option<fold::PreparedEffectiveWork> = None;
+	let mut precomputed_checkpoint: Option<(Digest, Option<i64>)> = None;
+	let mut force_upload = false;
+	let mut attempts = 0usize;
+	loop {
+		let mut tx = store.control_pool.begin(&scope).await?;
+		let Some(layer) = TaskLayer::objects()
+			.filter(TaskLayer::field_task_id().eq(task_id))
+			.all_with_executor(&mut *tx)
+			.await
+			.map_err(DbError::from)?
+			.pop()
+		else {
+			return Ok(Vec::new());
+		};
+		if inspection::task_info(&mut *tx, task_id, true)
+			.await?
+			.is_some_and(|(_, s)| s.is_terminal())
+		{
+			return Ok(Vec::new());
+		}
+		let space = layer.scratch_space_id;
+		locks::space(&mut *tx, tenant, space).await?;
+		locks::layers(&mut *tx, space, task_id, true).await?;
+		let mut locked = Locked::space(tx, tenant, space)
+			.await?
+			.with_blobs(blobs.clone());
+		match start_locked(
+			&mut locked,
+			tenant,
+			space,
+			&layer,
+			stint,
+			prepared_effective.as_ref(),
+			precomputed_checkpoint,
+		)
+		.await
+		{
+			Ok(StartOutcome::Done(notices)) => {
+				locked.commit().await?;
+				outbox::wake();
+				return Ok(notices);
+			}
+			Ok(StartOutcome::PrepareEffective(plan)) => {
+				drop(locked);
+				if attempts >= fold::MAX_MATERIALIZE_ATTEMPTS {
+					return Err(Error::TransactionPending);
+				}
+				attempts += 1;
+				let reuse = prepared_effective
+					.take()
+					.filter(|p| p.plan.matches(&plan) && !force_upload);
+				prepared_effective = Some(match reuse {
+					Some(existing) => existing,
+					None => {
+						Box::pin(fold::prepare_effective_work(store, &plan, force_upload)).await?
+					}
+				});
+				force_upload = false;
+			}
+			Ok(StartOutcome::MeasureCheckpoint(digest)) => {
+				drop(locked);
+				if attempts >= fold::MAX_MATERIALIZE_ATTEMPTS {
+					return Err(Error::TransactionPending);
+				}
+				attempts += 1;
+				let measured =
+					fold::measure_checkpoint_restore_bytes(blobs.as_ref(), tenant, digest).await?;
+				precomputed_checkpoint = Some((digest, measured));
+			}
+			Err(err)
+				if bases::is_missing_blob(&err) && attempts < fold::MAX_MATERIALIZE_ATTEMPTS =>
+			{
+				drop(locked);
+				attempts += 1;
+				prepared_effective = None;
+				force_upload = true;
+			}
+			Err(err) => return Err(err),
+		}
+	}
 }
 
 async fn start_locked(
@@ -469,7 +531,9 @@ async fn start_locked(
 	space: Uuid,
 	expected: &TaskLayer,
 	stint: Uuid,
-) -> Result<Vec<String>> {
+	prepared_effective: Option<&fold::PreparedEffectiveWork>,
+	precomputed_checkpoint: Option<(Digest, Option<i64>)>,
+) -> Result<StartOutcome> {
 	let owned = locked.blob_arc()?;
 	let blobs = owned.as_ref();
 	let tx = locked.tx();
@@ -494,10 +558,10 @@ async fn start_locked(
 		.pop()
 		.ok_or(Error::TransactionPending)?;
 	if layer.last_stint_id == Some(stint) {
-		return notices(&layer);
+		return Ok(StartOutcome::Done(notices(&layer)?));
 	}
 	if pod.is_none() && layer.has_volume {
-		return Ok(Vec::new());
+		return Ok(StartOutcome::Done(Vec::new()));
 	}
 	let current = base_with(blobs, tx, tenant, space).await?;
 	let previous = layer.space_ancestor_id.unwrap_or(layer.base_version_id);
@@ -516,13 +580,16 @@ async fn start_locked(
 			fold::request_copy_if_needed(tx, &layer).await?;
 			notices.push(RUNNER_PIN_NOTICE.into());
 			None
-		} else if let Some(snapshot) = Snapshot::saved_of(owned.clone(), &mut **tx, &layer).await? {
+		} else if let Some(digest) = snapshot::saved_copy(&mut **tx, &layer).await? {
 			kept_upper = true;
+			let binding = snapshot::stored_placement(&mut **tx, &layer).await?;
 			let pending_patch = fold::uninstalled_patch(&layer)?;
-			Some(
-				fold::effective_work_with(blobs, tx, tenant, &snapshot, pending_patch.as_ref())
-					.await?,
-			)
+			let plan =
+				fold::EffectiveWorkPlan::from_layer(tenant, &layer, digest, binding, pending_patch);
+			let Some(prepared) = prepared_effective.filter(|p| p.plan.matches(&plan)) else {
+				return Ok(StartOutcome::PrepareEffective(Box::new(plan)));
+			};
+			Some(fold::register_effective_work(blobs, tx, tenant, prepared).await?)
 		} else if layer.has_volume && layer.claim_uid.is_some() {
 			fold::request_copy_if_needed(tx, &layer).await?;
 			notices.push(RUNNER_PIN_NOTICE.into());
@@ -601,8 +668,19 @@ async fn start_locked(
 					patch(blobs, tx, &mut layer, next_patch).await?;
 				}
 				if !layer.has_volume {
-					layer.restore_bytes =
-						fold::compute_restore_bytes_with(blobs, tx, tenant, &layer).await?;
+					if let Some(digest) = fold::restore_checkpoint_digest(tx, &layer).await?
+						&& !precomputed_checkpoint.is_some_and(|(pre, _)| pre == digest)
+					{
+						return Ok(StartOutcome::MeasureCheckpoint(digest));
+					}
+					layer.restore_bytes = fold::compute_restore_bytes_with(
+						blobs,
+						tx,
+						tenant,
+						&layer,
+						precomputed_checkpoint,
+					)
+					.await?;
 				}
 			}
 		}
@@ -614,7 +692,7 @@ async fn start_locked(
 		.await
 		.map_err(DbError::from)?;
 	bases::collect_versions(&mut **tx, space).await?;
-	Ok(notices)
+	Ok(StartOutcome::Done(notices))
 }
 
 /// The work of a Layer whose upper was not kept (no Pod, or Stowed without a

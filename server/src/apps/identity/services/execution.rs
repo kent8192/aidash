@@ -3675,6 +3675,30 @@ impl Guard {
 			agent: entry.agent,
 		})
 	}
+	/// Commit and release this Guard's `Access` transaction around work that
+	/// opens its own transactions or calls external services (ADR 0220 / 0224),
+	/// rejoining afterwards on success.
+	pub(crate) async fn outside_transaction<F, T>(&self, store: &Store, work: F) -> Result<T>
+	where
+		F: std::future::Future<Output = Result<T>>,
+	{
+		let mut lease = self.access.write().await;
+		let was_active = lease.tx.is_active();
+		let suspended = if was_active {
+			lease.suspend().await
+		} else {
+			Ok(())
+		};
+		drop(lease);
+		suspended?;
+		let output = work.await;
+		if output.is_ok() && was_active {
+			let mut lease = self.access.write().await;
+			lease.rejoin(store).await?;
+		}
+		output
+	}
+
 	pub(crate) async fn mount_task_layer(
 		&self,
 		store: &Store,
@@ -3682,26 +3706,59 @@ impl Guard {
 		first: bool,
 	) -> Result<()> {
 		use crate::apps::execution::repositories::{operations::pods, task_pods::stint};
-		if !stint::needs_mount(
-			store,
-			tenant,
-			self.scratch_space_id,
-			self.run.task_id,
-			first,
-		)
-		.await?
-		{
-			return Ok(());
-		}
-		let pod = pods::tool_context(store, &mut *self.access.write().await, &self.run.metadata())
+		self.outside_transaction(store, async {
+			if !stint::needs_mount(
+				store,
+				tenant,
+				self.scratch_space_id,
+				self.run.task_id,
+				first,
+			)
 			.await?
-			.ok_or(Error::Forbidden)?;
-		let fence = pod.runtime.execution_fence().ok_or(Error::Forbidden)?;
-		aidash_application::capabilities::pod::try_ensure_staged(&*pod.runtime, &pod.settings)
-			.await
-			.map_err(Error::from)?;
-		stint::mounted(store, tenant, fence).await?;
-		Ok(())
+			{
+				return Ok(());
+			}
+			let mut lease = self.access.write().await;
+			let rejoined = lease.rejoin(store).await;
+			if let Err(error) = rejoined {
+				if lease.tx.is_active() {
+					let _ = lease.suspend().await;
+				}
+				return Err(error);
+			}
+			let prepared =
+				pods::prepare_tool_space(store, &mut lease, &self.run.metadata(), |_, _| {
+					aidash_application::Error::Forbidden
+				})
+				.await;
+			let suspended = if lease.tx.is_active() {
+				lease.suspend().await
+			} else {
+				Ok(())
+			};
+			drop(lease);
+			suspended?;
+			let Some((policy, space, tenant_name)) = prepared? else {
+				return Err(Error::Forbidden);
+			};
+			let pod = Box::pin(pods::resolve_context(
+				store,
+				&policy,
+				&space,
+				&tenant_name,
+				self.run.id,
+				self.run.task_id,
+				true,
+			))
+			.await?;
+			let fence = pod.runtime.execution_fence().ok_or(Error::Forbidden)?;
+			aidash_application::capabilities::pod::try_ensure_staged(&*pod.runtime, &pod.settings)
+				.await
+				.map_err(Error::from)?;
+			stint::mounted(store, tenant, fence).await?;
+			Ok(())
+		})
+		.await
 	}
 	pub async fn suspend(&self) -> Result<()> {
 		let mut access = self.access.write().await;
