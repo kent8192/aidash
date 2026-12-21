@@ -88,6 +88,7 @@ pub async fn record_run_aidash_read(
 pub(super) enum AppSource {
 	Node,
 	NodeAdminister,
+	Thread(Uuid),
 	Viewer(String),
 	Decision {
 		id: Uuid,

@@ -814,6 +814,7 @@ pub async fn list_tasks(
 						Expr::col("thread_id").is_in(thread_ids.iter().copied().map(Expr::value)),
 					)
 					.order_by(Alias::new("created_at"), Order::Desc)
+					.order_by(Alias::new("id"), Order::Asc)
 					.to_string(PostgresQueryBuilder);
 				let tasks: Vec<Task> = crate::database::query_as(&task_sql)
 					.fetch_all(&mut **access.tx)
@@ -865,10 +866,20 @@ pub async fn list_tasks(
 						updated_at: updated_at.to_rfc3339(),
 					});
 				}
-				let (page, sources) =
-					page_with_sources(items, &params, |item| (item.thread_id, item.id))?;
+				let (page, sources) = page_with_sources(items, &params, |item| {
+					(item.node.clone(), item.thread_id, item.id)
+				})?;
 				if let Some(run_id) = run_id {
-					for (thread, id) in sources {
+					for (node, thread, id) in sources {
+						record_source(
+							access.tx.as_mut(),
+							&tenant,
+							run_id,
+							Some(&node),
+							"tasks",
+							AppSource::Thread(thread),
+						)
+						.await?;
 						AuthorizationRunRead::record_sources(
 							access.tx.as_mut(),
 							run_id,
@@ -1004,6 +1015,7 @@ pub async fn list_runs(
 					.and_where(Expr::col("tenant").eq(tenant.clone()))
 					.and_where(Expr::col("node").is_in(node_names.iter().cloned().map(Expr::value)))
 					.order_by(Alias::new("created_at"), Order::Desc)
+					.order_by(Alias::new("id"), Order::Asc)
 					.to_string(PostgresQueryBuilder);
 				let all_runs: Vec<RunMetadata> = crate::database::query_as(&run_sql)
 					.fetch_all(&mut **access.tx)
@@ -1061,10 +1073,20 @@ pub async fn list_runs(
 						outputs,
 					));
 				}
-				let (page, sources) =
-					page_with_sources(items, &params, |item| (item.thread_id, item.id))?;
+				let (page, sources) = page_with_sources(items, &params, |item| {
+					(item.node.clone(), item.thread_id, item.id)
+				})?;
 				if let Some(caller_run_id) = caller_run_id {
-					for (thread, id) in sources {
+					for (node, thread, id) in sources {
+						record_source(
+							access.tx.as_mut(),
+							&tenant,
+							caller_run_id,
+							Some(&node),
+							"runs",
+							AppSource::Thread(thread),
+						)
+						.await?;
 						AuthorizationRunRead::record_sources(
 							access.tx.as_mut(),
 							caller_run_id,
@@ -3014,12 +3036,13 @@ pub async fn load_run_for_version(
 		let (cost_nanocredits, unpriced_calls) = costs.get(&run.id).copied().unwrap_or((0, 0));
 		let outputs = outputs_by_run.remove(&run.id).unwrap_or_default();
 		if let Some(caller_run_id) = caller_run_id {
-			record_run_aidash_read(
+			record_source(
 				access.tx.as_mut(),
 				&tenant,
 				caller_run_id,
 				Some(run.node.as_str()),
 				AidashDataKind::Runs.as_str(),
+				AppSource::Thread(run.thread_id),
 			)
 			.await?;
 			AuthorizationRunRead::record_sources(
@@ -3440,6 +3463,11 @@ pub(super) async fn sources_visible(
 				};
 				let resource = access.node_resource(&NodeName::parse(&name)?).await?;
 				if !access.decide(&resource, NODE_ADMINISTER).await? {
+					return Ok(false);
+				}
+			}
+			AppSource::Thread(thread) => {
+				if !access.allowed(thread, "thread.read").await? {
 					return Ok(false);
 				}
 			}

@@ -803,7 +803,7 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 	// V3: Read recorded in `app_run_reads`.
 	let app_reads = env
 		.count(&format!(
-			"SELECT count(*) FROM app_run_reads WHERE run_id = '{}' AND node = '{alpha}' AND kind = 'tasks'",
+			"SELECT count(*) FROM app_run_reads WHERE run_id = '{}' AND node = '{alpha}' AND kind = 'tasks' AND source='\"node\"'",
 			run_beta.id
 		))
 		.await;
@@ -1637,7 +1637,9 @@ async fn omitted_metadata_pages_do_not_become_resource_dependencies(
 			.unwrap();
 	assert!(!sources.is_empty());
 	assert!(
-		sources.iter().all(|source| source == r#""node""#),
+		sources
+			.iter()
+			.all(|source| source == r#""node""# || source.contains("\"thread\"")),
 		"{sources:?}"
 	);
 	// An explicitly requested total reveals the matching set even with
@@ -1646,4 +1648,70 @@ async fn omitted_metadata_pages_do_not_become_resource_dependencies(
 		graphql_token(&env, &token, "{ decisions(limit:0) { total } }", json!({})).await;
 	assert_eq!(count["data"]["decisions"]["total"], 1, "{count}");
 	assert_eq!(env.count(&format!("SELECT count(*) FROM app_run_reads WHERE run_id='{}' AND kind='decisions' AND source LIKE '%decision%'",consumer.id)).await,1);
+}
+
+#[rstest]
+#[tokio::test]
+async fn off_page_thread_revocation_affects_selected_totals_only(
+	#[from(database)] database: DatabaseFuture,
+) {
+	let env = TestEnv::new(database.await).await;
+	let tenant = "acme";
+	let (node, auth) = env
+		.seed_tenant_with_policy(tenant, two_node_policy(tenant, None))
+		.await;
+	let alice = env.browser_person(&auth, tenant, "alice").await;
+	let (thread_a, a) = env.seed_run(tenant, &node, &alice).await;
+	let (thread_b, b) = env.seed_run(tenant, &node, &alice).await;
+	let (_, items) = env.seed_run(tenant, &node, &alice).await;
+	let (_, total) = env.seed_run(tenant, &node, &alice).await;
+	let (_, both) = env.seed_run(tenant, &node, &alice).await;
+	let variables = json!({"filter":{"condition":{"field":"id","op":"in","value_type":"text","values":[a.task_id,b.task_id]}}});
+	let mut delivered = None;
+	for (consumer, selection) in [
+		(&items, "items { id }"),
+		(&total, "total"),
+		(&both, "total items { id }"),
+	] {
+		let query =
+			format!("query($filter: JSON!) {{ tasks(filter:$filter,limit:1) {{ {selection} }} }}");
+		let (_, page) = graphql_token(
+			&env,
+			&script_run_token(&env, &alice, consumer),
+			&query,
+			variables.clone(),
+		)
+		.await;
+		assert!(page["errors"].is_null(), "{page}");
+		let result = &page["data"]["tasks"];
+		if consumer.id != items.id {
+			assert_eq!(result["total"], 2);
+		}
+		if consumer.id != total.id {
+			let task: Uuid = serde_json::from_value(result["items"][0]["id"].clone()).unwrap();
+			if let Some(first) = delivered {
+				assert_eq!(first, task);
+			}
+			delivered = Some(task);
+		}
+	}
+	let off_page = if delivered.unwrap() == a.task_id {
+		thread_b
+	} else {
+		thread_a
+	};
+	let mut policy = two_node_policy(tenant, None);
+	policy["policies"].as_array_mut().unwrap().push(json!({"id":"deny-thread","effect":"deny","subjects":{"ids":["alice"]},"actions":["thread.read"],"resources":{"kinds":["thread"],"ids":[off_page]}}));
+	env.replace_policy(&auth, tenant, policy).await;
+	let result = env
+		.graphql(&alice, "{ runs { items { id } } }", json!({}))
+		.await;
+	let visible = result["data"]["runs"]["items"].as_array().unwrap();
+	for (id, expected) in [(items.id, true), (total.id, false), (both.id, false)] {
+		assert_eq!(
+			visible.iter().any(|run| run["id"] == id.to_string()),
+			expected,
+			"{result}"
+		);
+	}
 }
