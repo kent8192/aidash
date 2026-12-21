@@ -50,6 +50,33 @@ async fn fixture() -> (Server, RunnerHttp, fixture::Fixture) {
 			get(|| async { (StatusCode::NOT_FOUND, Json(json!({"error":"missing"}))) }),
 		)
 		.route(
+			"/v2/document-jobs/{id}",
+			get(|| async {
+				(
+					StatusCode::NOT_FOUND,
+					Json(json!({"code":"request_rejected","message":"operation unavailable"})),
+				)
+			}),
+		)
+		.route(
+			"/v2/document-jobs/{id}/{action}",
+			post(|| async {
+				(
+					StatusCode::NOT_FOUND,
+					Json(json!({"code":"request_rejected","message":"operation unavailable"})),
+				)
+			}),
+		)
+		.route(
+			"/v3/external-agent-jobs/{id}/inputs/{name}",
+			post(|| async {
+				(
+					StatusCode::CONFLICT,
+					Json(json!({"code":"request_rejected","message":"FILE_CHANGED"})),
+				)
+			}),
+		)
+		.route(
 			"/v1/operations",
 			get(|| async { (StatusCode::NOT_FOUND, Json(json!({"error":"missing"}))) }),
 		)
@@ -183,6 +210,39 @@ async fn a_missing_operation_is_distinct_from_a_missing_collection() {
 	assert!(
 		matches!(client.request("GET","/v1/operations",None).await,Err(Error::Upstream(message)) if message.to_string()=="runner 404: \"missing\"")
 	);
+}
+#[rstest]
+#[tokio::test]
+async fn v2_and_v3_rejections_are_read_from_their_message() {
+	let (_server, client, _keys) = fixture().await;
+	let absent = json!({"status":"absent"});
+	assert_eq!(
+		client
+			.request("GET", "/v2/document-jobs/one", None)
+			.await
+			.unwrap(),
+		absent
+	);
+	assert_eq!(
+		client
+			.request("POST", "/v2/document-jobs/one/cancel", Some(&json!({})))
+			.await
+			.unwrap(),
+		absent
+	);
+	// Acknowledging a missing job is an error, not an absence.
+	assert!(matches!(
+		client
+			.request("POST", "/v2/document-jobs/one/ack", Some(&json!({})))
+			.await,
+		Err(Error::Upstream(_))
+	));
+	assert!(matches!(
+		client
+			.request("POST", "/v3/external-agent-jobs/one/inputs/file", Some(&json!({})))
+			.await,
+		Err(Error::Conflict(code)) if code == "FILE_CHANGED"
+	));
 }
 #[rstest]
 #[case::bad_request(400)]

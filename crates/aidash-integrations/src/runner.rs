@@ -52,6 +52,14 @@ impl RunnerHttp {
 		Ok((status, value))
 	}
 }
+/// The text of a Runner rejection. `/v1` routes answer `{"error"}`; `/v2`
+/// and `/v3` routes answer `{"code","message"}`.
+fn rejection(value: &Value) -> Option<&str> {
+	value["message"]
+		.as_str()
+		.or_else(|| value["error"].as_str())
+}
+
 #[async_trait]
 impl RunnerTransport for RunnerHttp {
 	async fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
@@ -73,7 +81,7 @@ impl RunnerTransport for RunnerHttp {
 		if status == reqwest::StatusCode::NOT_FOUND
 			&& (path.starts_with("/v1/operations/")
 				|| (path.starts_with("/v2/document-jobs/")
-					&& value["error"] == "operation unavailable"
+					&& rejection(&value) == Some("operation unavailable")
 					&& (method == "GET" || path.ends_with("/cancel")))
 				|| method == "GET" && path.starts_with("/v3/external-agent-jobs/"))
 		{
@@ -83,7 +91,7 @@ impl RunnerTransport for RunnerHttp {
 			&& method == "POST"
 			&& path.starts_with("/v3/external-agent-jobs/")
 			&& path.contains("/inputs/")
-			&& value["error"] == "FILE_CHANGED"
+			&& rejection(&value) == Some("FILE_CHANGED")
 		{
 			return Err(Error::Conflict("FILE_CHANGED".into()));
 		}

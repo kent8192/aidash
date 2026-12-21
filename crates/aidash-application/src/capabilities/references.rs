@@ -641,10 +641,29 @@ pub async fn sweep(repository: &dyn ReferenceRepository, cursor: &mut Cursor) ->
 		} else {
 			json!({"digest":data["runner_digest"]})
 		};
-		if let Ok(reply) = repository
-			.request("POST", &format!("{path}/ack"), Some(proof))
-			.await && reply["acknowledged"] == true
+		let mut acknowledged = matches!(
+			repository.request("POST", &format!("{path}/ack"), Some(proof)).await,
+			Ok(reply) if reply["acknowledged"] == true
+		);
+		if !acknowledged
+			&& isolated
+			&& let Ok(observed) = repository.request("GET", &path, None).await
+			&& let Ok(receipt) = extraction::verify(operation, observed)
+			&& let Some(digest) = receipt["result_digest"].as_str()
+			&& Some(digest) != data["result_digest"].as_str()
 		{
+			// Acknowledging a stopped job may harvest output it had not yet
+			// collected, which changes its result digest. The settled Reference
+			// keeps no output from an uncertain job, so the refreshed receipt
+			// is acknowledged as it stands.
+			acknowledged = matches!(
+				repository
+					.request("POST", &format!("{path}/ack"), Some(extraction::proof(digest)))
+					.await,
+				Ok(reply) if reply["acknowledged"] == true
+			);
+		}
+		if acknowledged {
 			repository.acknowledge(id).await?;
 		}
 	}
