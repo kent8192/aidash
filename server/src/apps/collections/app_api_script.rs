@@ -971,7 +971,7 @@ pub async fn generate_with_model(
 		instructions: input.instructions.unwrap_or_default(),
 		context: ModelContext::native_data(&input.input.0),
 		tools: Vec::new(),
-		max_output_tokens,
+		max_output_tokens: Some(max_output_tokens),
 		response_format: input.schema.as_ref().map(|s| s.0.clone()),
 		..Default::default()
 	};

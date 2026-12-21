@@ -1585,6 +1585,11 @@
                 "description": "Automatically recorded with provenance, without an assertion of truth.",
                 "enum": ["recorded"],
                 "type": "string"
+              },
+              {
+                "description": "Only a host-confirmed human amendment can confer this state.",
+                "enum": ["verified"],
+                "type": "string"
               }
             ]
           }
@@ -1870,6 +1875,16 @@
                 "format": "uuid",
                 "type": "string"
               },
+              "intervention": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/InterventionSummary"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "phase": {
                 "$ref": "#/components/schemas/RemoteExecutionPhase"
               },
@@ -1898,6 +1913,16 @@
                   }
                 ],
                 "description": "Details of a `summary_allowance_exhausted` pause. Omitted when absent\nor when the Run is not paused for that reason."
+              },
+              "wait_resolver": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/WaitResolverSummary"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": [
@@ -1934,6 +1959,26 @@
             ],
             "type": "string"
           },
+          "ControlSource": {
+            "description": "The kind of actor that last changed a Run's control. It is shown to anyone\nwho can see the Run; the person and the reason are not.",
+            "oneOf": [
+              {
+                "description": "A Tenant Subject, or the Run's creation.",
+                "enum": ["tenant"],
+                "type": "string"
+              },
+              {
+                "description": "A Deployment Administrator's Safety Stop.",
+                "enum": ["deployment_administrator"],
+                "type": "string"
+              },
+              {
+                "description": "Aidash itself, such as the pause for an identity status outage.",
+                "enum": ["system"],
+                "type": "string"
+              }
+            ]
+          },
           "CurrentWait": {
             "additionalProperties": false,
             "description": "What a Run waits for, with the sentence the Run's own readers see.",
@@ -1968,6 +2013,98 @@
               }
             },
             "required": ["call", "tool", "kind"],
+            "type": "object"
+          },
+          "FailureTarget": {
+            "enum": ["FAILED", "QUEUE_LIMIT", "CANCELLED"],
+            "type": "string"
+          },
+          "HumanWaitKind": {
+            "description": "Which `human_requests` flow backs a [`WaitResolver::HumanRequest`].",
+            "enum": ["question", "reconciliation", "home_approval"],
+            "type": "string"
+          },
+          "IdentityAutoRecoveryKind": {
+            "description": "Automatic recovery mechanisms that may hold a Run `PAUSED` without opening\na `run_interventions` row (ADR 0132, ADR 0227 \u00a73).",
+            "oneOf": [
+              {
+                "description": "The deployment's identity status refresher is actively retrying the origin.",
+                "enum": ["identity_refresh"],
+                "type": "string"
+              },
+              {
+                "description": "An explicit opt-in account restoration is actively eligible to resume the Run.",
+                "enum": ["account_recovery"],
+                "type": "string"
+              }
+            ]
+          },
+          "InterventionKind": {
+            "enum": [
+              "context_unreducible",
+              "summary_allowance_exhausted",
+              "context_recovery",
+              "repeat_pause",
+              "authority_pause",
+              "media_route",
+              "outage_exhausted",
+              "external_agent_allowance",
+              "semantic_recovery",
+              "manual_pause",
+              "safety_stop",
+              "budget_stop",
+              "account_suspended",
+              "identity_status_unavailable",
+              "identity_disabled"
+            ],
+            "type": "string"
+          },
+          "InterventionProtection": {
+            "enum": ["none", "human", "safety", "budget"],
+            "type": "string"
+          },
+          "InterventionResolver": {
+            "enum": [
+              "run_control",
+              "budget_authority",
+              "send_input",
+              "conductor",
+              "decline_call",
+              "recompact",
+              "account_administrator"
+            ],
+            "type": "string"
+          },
+          "InterventionSummary": {
+            "description": "The only representation for lists, other Nodes and team notices.",
+            "properties": {
+              "intervention_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/InterventionKind"
+              },
+              "origin": {
+                "$ref": "#/components/schemas/ControlSource"
+              },
+              "protection": {
+                "$ref": "#/components/schemas/InterventionProtection"
+              },
+              "resolvers": {
+                "items": {
+                  "$ref": "#/components/schemas/InterventionResolver"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "intervention_id",
+              "kind",
+              "origin",
+              "protection",
+              "resolvers"
+            ],
             "type": "object"
           },
           "RefusalKind": {
@@ -2204,6 +2341,31 @@
               }
             ]
           },
+          "TimerWaitKind": {
+            "description": "Which timer-driven mechanism wakes a [`WaitResolver::Timer`].",
+            "oneOf": [
+              {
+                "enum": [
+                  "outage",
+                  "timer",
+                  "external_agent_allowance",
+                  "retry",
+                  "placement_capacity"
+                ],
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "failure_delivery": {
+                    "$ref": "#/components/schemas/FailureTarget"
+                  }
+                },
+                "required": ["failure_delivery"],
+                "type": "object"
+              }
+            ]
+          },
           "TransientError": {
             "description": "The fixed code of a failure the Run tried again after. The API shows\nonly the code: the failure's text can name things a reader of the Run\nmay not see.",
             "enum": [
@@ -2316,6 +2478,132 @@
                 "description": "The Card Writer has yet to end the Run and settle the work it held\n(Settle Wait, ADR 0222). No worker runs the Run meanwhile.",
                 "enum": ["settle"],
                 "type": "string"
+              }
+            ]
+          },
+          "WaitResolverSummary": {
+            "description": "Content-free resolver projection safe for lists, WaitGraph and cross-Node views.",
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["timer"],
+                    "type": "string"
+                  },
+                  "timer": {
+                    "$ref": "#/components/schemas/TimerWaitKind"
+                  },
+                  "wake_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "wake_at", "timer"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "answer_by": {
+                    "format": "date-time",
+                    "type": ["string", "null"]
+                  },
+                  "human": {
+                    "$ref": "#/components/schemas/HumanWaitKind"
+                  },
+                  "kind": {
+                    "enum": ["human_request"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "human"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["capability_approval"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["operation"],
+                    "type": "string"
+                  },
+                  "wake_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "wake_at"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["activation_watch"],
+                    "type": "string"
+                  },
+                  "team_wait": {
+                    "type": "boolean"
+                  },
+                  "wake_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "wake_at", "team_wait"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["card_settle"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "intervention": {
+                    "$ref": "#/components/schemas/InterventionKind"
+                  },
+                  "kind": {
+                    "enum": ["intervention"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "intervention"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["identity_auto_recovery"],
+                    "type": "string"
+                  },
+                  "recovery": {
+                    "$ref": "#/components/schemas/IdentityAutoRecoveryKind"
+                  }
+                },
+                "required": ["kind", "recovery"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["tenant_deletion"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
               }
             ]
           }
@@ -2376,6 +2664,16 @@
                 "format": "uuid",
                 "type": "string"
               },
+              "intervention": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/InterventionSummary"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "phase": {
                 "$ref": "#/components/schemas/RemoteExecutionPhase"
               },
@@ -2404,6 +2702,16 @@
                   }
                 ],
                 "description": "Details of a `summary_allowance_exhausted` pause. Omitted when absent\nor when the Run is not paused for that reason."
+              },
+              "wait_resolver": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/WaitResolverSummary"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": [
@@ -2440,6 +2748,26 @@
             ],
             "type": "string"
           },
+          "ControlSource": {
+            "description": "The kind of actor that last changed a Run's control. It is shown to anyone\nwho can see the Run; the person and the reason are not.",
+            "oneOf": [
+              {
+                "description": "A Tenant Subject, or the Run's creation.",
+                "enum": ["tenant"],
+                "type": "string"
+              },
+              {
+                "description": "A Deployment Administrator's Safety Stop.",
+                "enum": ["deployment_administrator"],
+                "type": "string"
+              },
+              {
+                "description": "Aidash itself, such as the pause for an identity status outage.",
+                "enum": ["system"],
+                "type": "string"
+              }
+            ]
+          },
           "CurrentWait": {
             "additionalProperties": false,
             "description": "What a Run waits for, with the sentence the Run's own readers see.",
@@ -2474,6 +2802,98 @@
               }
             },
             "required": ["call", "tool", "kind"],
+            "type": "object"
+          },
+          "FailureTarget": {
+            "enum": ["FAILED", "QUEUE_LIMIT", "CANCELLED"],
+            "type": "string"
+          },
+          "HumanWaitKind": {
+            "description": "Which `human_requests` flow backs a [`WaitResolver::HumanRequest`].",
+            "enum": ["question", "reconciliation", "home_approval"],
+            "type": "string"
+          },
+          "IdentityAutoRecoveryKind": {
+            "description": "Automatic recovery mechanisms that may hold a Run `PAUSED` without opening\na `run_interventions` row (ADR 0132, ADR 0227 \u00a73).",
+            "oneOf": [
+              {
+                "description": "The deployment's identity status refresher is actively retrying the origin.",
+                "enum": ["identity_refresh"],
+                "type": "string"
+              },
+              {
+                "description": "An explicit opt-in account restoration is actively eligible to resume the Run.",
+                "enum": ["account_recovery"],
+                "type": "string"
+              }
+            ]
+          },
+          "InterventionKind": {
+            "enum": [
+              "context_unreducible",
+              "summary_allowance_exhausted",
+              "context_recovery",
+              "repeat_pause",
+              "authority_pause",
+              "media_route",
+              "outage_exhausted",
+              "external_agent_allowance",
+              "semantic_recovery",
+              "manual_pause",
+              "safety_stop",
+              "budget_stop",
+              "account_suspended",
+              "identity_status_unavailable",
+              "identity_disabled"
+            ],
+            "type": "string"
+          },
+          "InterventionProtection": {
+            "enum": ["none", "human", "safety", "budget"],
+            "type": "string"
+          },
+          "InterventionResolver": {
+            "enum": [
+              "run_control",
+              "budget_authority",
+              "send_input",
+              "conductor",
+              "decline_call",
+              "recompact",
+              "account_administrator"
+            ],
+            "type": "string"
+          },
+          "InterventionSummary": {
+            "description": "The only representation for lists, other Nodes and team notices.",
+            "properties": {
+              "intervention_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/InterventionKind"
+              },
+              "origin": {
+                "$ref": "#/components/schemas/ControlSource"
+              },
+              "protection": {
+                "$ref": "#/components/schemas/InterventionProtection"
+              },
+              "resolvers": {
+                "items": {
+                  "$ref": "#/components/schemas/InterventionResolver"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "intervention_id",
+              "kind",
+              "origin",
+              "protection",
+              "resolvers"
+            ],
             "type": "object"
           },
           "RefusalKind": {
@@ -2710,6 +3130,31 @@
               }
             ]
           },
+          "TimerWaitKind": {
+            "description": "Which timer-driven mechanism wakes a [`WaitResolver::Timer`].",
+            "oneOf": [
+              {
+                "enum": [
+                  "outage",
+                  "timer",
+                  "external_agent_allowance",
+                  "retry",
+                  "placement_capacity"
+                ],
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "failure_delivery": {
+                    "$ref": "#/components/schemas/FailureTarget"
+                  }
+                },
+                "required": ["failure_delivery"],
+                "type": "object"
+              }
+            ]
+          },
           "TransientError": {
             "description": "The fixed code of a failure the Run tried again after. The API shows\nonly the code: the failure's text can name things a reader of the Run\nmay not see.",
             "enum": [
@@ -2822,6 +3267,132 @@
                 "description": "The Card Writer has yet to end the Run and settle the work it held\n(Settle Wait, ADR 0222). No worker runs the Run meanwhile.",
                 "enum": ["settle"],
                 "type": "string"
+              }
+            ]
+          },
+          "WaitResolverSummary": {
+            "description": "Content-free resolver projection safe for lists, WaitGraph and cross-Node views.",
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["timer"],
+                    "type": "string"
+                  },
+                  "timer": {
+                    "$ref": "#/components/schemas/TimerWaitKind"
+                  },
+                  "wake_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "wake_at", "timer"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "answer_by": {
+                    "format": "date-time",
+                    "type": ["string", "null"]
+                  },
+                  "human": {
+                    "$ref": "#/components/schemas/HumanWaitKind"
+                  },
+                  "kind": {
+                    "enum": ["human_request"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "human"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["capability_approval"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["operation"],
+                    "type": "string"
+                  },
+                  "wake_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "wake_at"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["activation_watch"],
+                    "type": "string"
+                  },
+                  "team_wait": {
+                    "type": "boolean"
+                  },
+                  "wake_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "wake_at", "team_wait"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["card_settle"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "intervention": {
+                    "$ref": "#/components/schemas/InterventionKind"
+                  },
+                  "kind": {
+                    "enum": ["intervention"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "intervention"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["identity_auto_recovery"],
+                    "type": "string"
+                  },
+                  "recovery": {
+                    "$ref": "#/components/schemas/IdentityAutoRecoveryKind"
+                  }
+                },
+                "required": ["kind", "recovery"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["tenant_deletion"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
               }
             ]
           }
@@ -2917,6 +3488,16 @@
                 "format": "uuid",
                 "type": "string"
               },
+              "intervention": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/InterventionSummary"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "phase": {
                 "$ref": "#/components/schemas/RemoteExecutionPhase"
               },
@@ -2945,6 +3526,16 @@
                   }
                 ],
                 "description": "Details of a `summary_allowance_exhausted` pause. Omitted when absent\nor when the Run is not paused for that reason."
+              },
+              "wait_resolver": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/WaitResolverSummary"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": [
@@ -2981,6 +3572,26 @@
             ],
             "type": "string"
           },
+          "ControlSource": {
+            "description": "The kind of actor that last changed a Run's control. It is shown to anyone\nwho can see the Run; the person and the reason are not.",
+            "oneOf": [
+              {
+                "description": "A Tenant Subject, or the Run's creation.",
+                "enum": ["tenant"],
+                "type": "string"
+              },
+              {
+                "description": "A Deployment Administrator's Safety Stop.",
+                "enum": ["deployment_administrator"],
+                "type": "string"
+              },
+              {
+                "description": "Aidash itself, such as the pause for an identity status outage.",
+                "enum": ["system"],
+                "type": "string"
+              }
+            ]
+          },
           "CurrentWait": {
             "additionalProperties": false,
             "description": "What a Run waits for, with the sentence the Run's own readers see.",
@@ -3015,6 +3626,98 @@
               }
             },
             "required": ["call", "tool", "kind"],
+            "type": "object"
+          },
+          "FailureTarget": {
+            "enum": ["FAILED", "QUEUE_LIMIT", "CANCELLED"],
+            "type": "string"
+          },
+          "HumanWaitKind": {
+            "description": "Which `human_requests` flow backs a [`WaitResolver::HumanRequest`].",
+            "enum": ["question", "reconciliation", "home_approval"],
+            "type": "string"
+          },
+          "IdentityAutoRecoveryKind": {
+            "description": "Automatic recovery mechanisms that may hold a Run `PAUSED` without opening\na `run_interventions` row (ADR 0132, ADR 0227 \u00a73).",
+            "oneOf": [
+              {
+                "description": "The deployment's identity status refresher is actively retrying the origin.",
+                "enum": ["identity_refresh"],
+                "type": "string"
+              },
+              {
+                "description": "An explicit opt-in account restoration is actively eligible to resume the Run.",
+                "enum": ["account_recovery"],
+                "type": "string"
+              }
+            ]
+          },
+          "InterventionKind": {
+            "enum": [
+              "context_unreducible",
+              "summary_allowance_exhausted",
+              "context_recovery",
+              "repeat_pause",
+              "authority_pause",
+              "media_route",
+              "outage_exhausted",
+              "external_agent_allowance",
+              "semantic_recovery",
+              "manual_pause",
+              "safety_stop",
+              "budget_stop",
+              "account_suspended",
+              "identity_status_unavailable",
+              "identity_disabled"
+            ],
+            "type": "string"
+          },
+          "InterventionProtection": {
+            "enum": ["none", "human", "safety", "budget"],
+            "type": "string"
+          },
+          "InterventionResolver": {
+            "enum": [
+              "run_control",
+              "budget_authority",
+              "send_input",
+              "conductor",
+              "decline_call",
+              "recompact",
+              "account_administrator"
+            ],
+            "type": "string"
+          },
+          "InterventionSummary": {
+            "description": "The only representation for lists, other Nodes and team notices.",
+            "properties": {
+              "intervention_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/InterventionKind"
+              },
+              "origin": {
+                "$ref": "#/components/schemas/ControlSource"
+              },
+              "protection": {
+                "$ref": "#/components/schemas/InterventionProtection"
+              },
+              "resolvers": {
+                "items": {
+                  "$ref": "#/components/schemas/InterventionResolver"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "intervention_id",
+              "kind",
+              "origin",
+              "protection",
+              "resolvers"
+            ],
             "type": "object"
           },
           "RefusalKind": {
@@ -3251,6 +3954,31 @@
               }
             ]
           },
+          "TimerWaitKind": {
+            "description": "Which timer-driven mechanism wakes a [`WaitResolver::Timer`].",
+            "oneOf": [
+              {
+                "enum": [
+                  "outage",
+                  "timer",
+                  "external_agent_allowance",
+                  "retry",
+                  "placement_capacity"
+                ],
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "failure_delivery": {
+                    "$ref": "#/components/schemas/FailureTarget"
+                  }
+                },
+                "required": ["failure_delivery"],
+                "type": "object"
+              }
+            ]
+          },
           "TransientError": {
             "description": "The fixed code of a failure the Run tried again after. The API shows\nonly the code: the failure's text can name things a reader of the Run\nmay not see.",
             "enum": [
@@ -3365,6 +4093,132 @@
                 "type": "string"
               }
             ]
+          },
+          "WaitResolverSummary": {
+            "description": "Content-free resolver projection safe for lists, WaitGraph and cross-Node views.",
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["timer"],
+                    "type": "string"
+                  },
+                  "timer": {
+                    "$ref": "#/components/schemas/TimerWaitKind"
+                  },
+                  "wake_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "wake_at", "timer"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "answer_by": {
+                    "format": "date-time",
+                    "type": ["string", "null"]
+                  },
+                  "human": {
+                    "$ref": "#/components/schemas/HumanWaitKind"
+                  },
+                  "kind": {
+                    "enum": ["human_request"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "human"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["capability_approval"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["operation"],
+                    "type": "string"
+                  },
+                  "wake_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "wake_at"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["activation_watch"],
+                    "type": "string"
+                  },
+                  "team_wait": {
+                    "type": "boolean"
+                  },
+                  "wake_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "wake_at", "team_wait"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["card_settle"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "intervention": {
+                    "$ref": "#/components/schemas/InterventionKind"
+                  },
+                  "kind": {
+                    "enum": ["intervention"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "intervention"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["identity_auto_recovery"],
+                    "type": "string"
+                  },
+                  "recovery": {
+                    "$ref": "#/components/schemas/IdentityAutoRecoveryKind"
+                  }
+                },
+                "required": ["kind", "recovery"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["tenant_deletion"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              }
+            ]
           }
         },
         "schema": {
@@ -3449,6 +4303,26 @@
             ],
             "type": "string"
           },
+          "ControlSource": {
+            "description": "The kind of actor that last changed a Run's control. It is shown to anyone\nwho can see the Run; the person and the reason are not.",
+            "oneOf": [
+              {
+                "description": "A Tenant Subject, or the Run's creation.",
+                "enum": ["tenant"],
+                "type": "string"
+              },
+              {
+                "description": "A Deployment Administrator's Safety Stop.",
+                "enum": ["deployment_administrator"],
+                "type": "string"
+              },
+              {
+                "description": "Aidash itself, such as the pause for an identity status outage.",
+                "enum": ["system"],
+                "type": "string"
+              }
+            ]
+          },
           "CurrentWait": {
             "additionalProperties": false,
             "description": "What a Run waits for, with the sentence the Run's own readers see.",
@@ -3483,6 +4357,98 @@
               }
             },
             "required": ["call", "tool", "kind"],
+            "type": "object"
+          },
+          "FailureTarget": {
+            "enum": ["FAILED", "QUEUE_LIMIT", "CANCELLED"],
+            "type": "string"
+          },
+          "HumanWaitKind": {
+            "description": "Which `human_requests` flow backs a [`WaitResolver::HumanRequest`].",
+            "enum": ["question", "reconciliation", "home_approval"],
+            "type": "string"
+          },
+          "IdentityAutoRecoveryKind": {
+            "description": "Automatic recovery mechanisms that may hold a Run `PAUSED` without opening\na `run_interventions` row (ADR 0132, ADR 0227 \u00a73).",
+            "oneOf": [
+              {
+                "description": "The deployment's identity status refresher is actively retrying the origin.",
+                "enum": ["identity_refresh"],
+                "type": "string"
+              },
+              {
+                "description": "An explicit opt-in account restoration is actively eligible to resume the Run.",
+                "enum": ["account_recovery"],
+                "type": "string"
+              }
+            ]
+          },
+          "InterventionKind": {
+            "enum": [
+              "context_unreducible",
+              "summary_allowance_exhausted",
+              "context_recovery",
+              "repeat_pause",
+              "authority_pause",
+              "media_route",
+              "outage_exhausted",
+              "external_agent_allowance",
+              "semantic_recovery",
+              "manual_pause",
+              "safety_stop",
+              "budget_stop",
+              "account_suspended",
+              "identity_status_unavailable",
+              "identity_disabled"
+            ],
+            "type": "string"
+          },
+          "InterventionProtection": {
+            "enum": ["none", "human", "safety", "budget"],
+            "type": "string"
+          },
+          "InterventionResolver": {
+            "enum": [
+              "run_control",
+              "budget_authority",
+              "send_input",
+              "conductor",
+              "decline_call",
+              "recompact",
+              "account_administrator"
+            ],
+            "type": "string"
+          },
+          "InterventionSummary": {
+            "description": "The only representation for lists, other Nodes and team notices.",
+            "properties": {
+              "intervention_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/InterventionKind"
+              },
+              "origin": {
+                "$ref": "#/components/schemas/ControlSource"
+              },
+              "protection": {
+                "$ref": "#/components/schemas/InterventionProtection"
+              },
+              "resolvers": {
+                "items": {
+                  "$ref": "#/components/schemas/InterventionResolver"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "intervention_id",
+              "kind",
+              "origin",
+              "protection",
+              "resolvers"
+            ],
             "type": "object"
           },
           "RefusalKind": {
@@ -3549,6 +4515,16 @@
                 "format": "uuid",
                 "type": "string"
               },
+              "intervention": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/InterventionSummary"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "phase": {
                 "$ref": "#/components/schemas/RemoteExecutionPhase"
               },
@@ -3576,6 +4552,16 @@
                   }
                 ],
                 "description": "Details of a `summary_allowance_exhausted` pause, present only while paused for it."
+              },
+              "wait_resolver": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/WaitResolverSummary"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": [
@@ -3799,6 +4785,31 @@
               }
             ]
           },
+          "TimerWaitKind": {
+            "description": "Which timer-driven mechanism wakes a [`WaitResolver::Timer`].",
+            "oneOf": [
+              {
+                "enum": [
+                  "outage",
+                  "timer",
+                  "external_agent_allowance",
+                  "retry",
+                  "placement_capacity"
+                ],
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "failure_delivery": {
+                    "$ref": "#/components/schemas/FailureTarget"
+                  }
+                },
+                "required": ["failure_delivery"],
+                "type": "object"
+              }
+            ]
+          },
           "TransientError": {
             "description": "The fixed code of a failure the Run tried again after. The API shows\nonly the code: the failure's text can name things a reader of the Run\nmay not see.",
             "enum": [
@@ -3913,6 +4924,132 @@
                 "type": "string"
               }
             ]
+          },
+          "WaitResolverSummary": {
+            "description": "Content-free resolver projection safe for lists, WaitGraph and cross-Node views.",
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["timer"],
+                    "type": "string"
+                  },
+                  "timer": {
+                    "$ref": "#/components/schemas/TimerWaitKind"
+                  },
+                  "wake_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "wake_at", "timer"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "answer_by": {
+                    "format": "date-time",
+                    "type": ["string", "null"]
+                  },
+                  "human": {
+                    "$ref": "#/components/schemas/HumanWaitKind"
+                  },
+                  "kind": {
+                    "enum": ["human_request"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "human"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["capability_approval"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["operation"],
+                    "type": "string"
+                  },
+                  "wake_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "wake_at"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["activation_watch"],
+                    "type": "string"
+                  },
+                  "team_wait": {
+                    "type": "boolean"
+                  },
+                  "wake_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "wake_at", "team_wait"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["card_settle"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "intervention": {
+                    "$ref": "#/components/schemas/InterventionKind"
+                  },
+                  "kind": {
+                    "enum": ["intervention"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "intervention"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["identity_auto_recovery"],
+                    "type": "string"
+                  },
+                  "recovery": {
+                    "$ref": "#/components/schemas/IdentityAutoRecoveryKind"
+                  }
+                },
+                "required": ["kind", "recovery"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["tenant_deletion"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              }
+            ]
           }
         },
         "schema": {
@@ -3998,6 +5135,26 @@
             ],
             "type": "string"
           },
+          "ControlSource": {
+            "description": "The kind of actor that last changed a Run's control. It is shown to anyone\nwho can see the Run; the person and the reason are not.",
+            "oneOf": [
+              {
+                "description": "A Tenant Subject, or the Run's creation.",
+                "enum": ["tenant"],
+                "type": "string"
+              },
+              {
+                "description": "A Deployment Administrator's Safety Stop.",
+                "enum": ["deployment_administrator"],
+                "type": "string"
+              },
+              {
+                "description": "Aidash itself, such as the pause for an identity status outage.",
+                "enum": ["system"],
+                "type": "string"
+              }
+            ]
+          },
           "CurrentWait": {
             "additionalProperties": false,
             "description": "What a Run waits for, with the sentence the Run's own readers see.",
@@ -4047,6 +5204,10 @@
             },
             "required": ["id", "version"],
             "type": "object"
+          },
+          "FailureTarget": {
+            "enum": ["FAILED", "QUEUE_LIMIT", "CANCELLED"],
+            "type": "string"
           },
           "GenerationAncestor": {
             "additionalProperties": false,
@@ -4131,6 +5292,94 @@
               "prompt",
               "response",
               "created_at"
+            ],
+            "type": "object"
+          },
+          "HumanWaitKind": {
+            "description": "Which `human_requests` flow backs a [`WaitResolver::HumanRequest`].",
+            "enum": ["question", "reconciliation", "home_approval"],
+            "type": "string"
+          },
+          "IdentityAutoRecoveryKind": {
+            "description": "Automatic recovery mechanisms that may hold a Run `PAUSED` without opening\na `run_interventions` row (ADR 0132, ADR 0227 \u00a73).",
+            "oneOf": [
+              {
+                "description": "The deployment's identity status refresher is actively retrying the origin.",
+                "enum": ["identity_refresh"],
+                "type": "string"
+              },
+              {
+                "description": "An explicit opt-in account restoration is actively eligible to resume the Run.",
+                "enum": ["account_recovery"],
+                "type": "string"
+              }
+            ]
+          },
+          "InterventionKind": {
+            "enum": [
+              "context_unreducible",
+              "summary_allowance_exhausted",
+              "context_recovery",
+              "repeat_pause",
+              "authority_pause",
+              "media_route",
+              "outage_exhausted",
+              "external_agent_allowance",
+              "semantic_recovery",
+              "manual_pause",
+              "safety_stop",
+              "budget_stop",
+              "account_suspended",
+              "identity_status_unavailable",
+              "identity_disabled"
+            ],
+            "type": "string"
+          },
+          "InterventionProtection": {
+            "enum": ["none", "human", "safety", "budget"],
+            "type": "string"
+          },
+          "InterventionResolver": {
+            "enum": [
+              "run_control",
+              "budget_authority",
+              "send_input",
+              "conductor",
+              "decline_call",
+              "recompact",
+              "account_administrator"
+            ],
+            "type": "string"
+          },
+          "InterventionSummary": {
+            "description": "The only representation for lists, other Nodes and team notices.",
+            "properties": {
+              "intervention_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/InterventionKind"
+              },
+              "origin": {
+                "$ref": "#/components/schemas/ControlSource"
+              },
+              "protection": {
+                "$ref": "#/components/schemas/InterventionProtection"
+              },
+              "resolvers": {
+                "items": {
+                  "$ref": "#/components/schemas/InterventionResolver"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "intervention_id",
+              "kind",
+              "origin",
+              "protection",
+              "resolvers"
             ],
             "type": "object"
           },
@@ -4376,6 +5625,16 @@
                 "format": "uuid",
                 "type": "string"
               },
+              "intervention": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/InterventionSummary"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "phase": {
                 "$ref": "#/components/schemas/RemoteExecutionPhase"
               },
@@ -4403,6 +5662,16 @@
                   }
                 ],
                 "description": "Details of a `summary_allowance_exhausted` pause, present only while paused for it."
+              },
+              "wait_resolver": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/WaitResolverSummary"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": [
@@ -4884,6 +6153,31 @@
               }
             ]
           },
+          "TimerWaitKind": {
+            "description": "Which timer-driven mechanism wakes a [`WaitResolver::Timer`].",
+            "oneOf": [
+              {
+                "enum": [
+                  "outage",
+                  "timer",
+                  "external_agent_allowance",
+                  "retry",
+                  "placement_capacity"
+                ],
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "failure_delivery": {
+                    "$ref": "#/components/schemas/FailureTarget"
+                  }
+                },
+                "required": ["failure_delivery"],
+                "type": "object"
+              }
+            ]
+          },
           "TransientError": {
             "description": "The fixed code of a failure the Run tried again after. The API shows\nonly the code: the failure's text can name things a reader of the Run\nmay not see.",
             "enum": [
@@ -4998,6 +6292,132 @@
                 "type": "string"
               }
             ]
+          },
+          "WaitResolverSummary": {
+            "description": "Content-free resolver projection safe for lists, WaitGraph and cross-Node views.",
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["timer"],
+                    "type": "string"
+                  },
+                  "timer": {
+                    "$ref": "#/components/schemas/TimerWaitKind"
+                  },
+                  "wake_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "wake_at", "timer"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "answer_by": {
+                    "format": "date-time",
+                    "type": ["string", "null"]
+                  },
+                  "human": {
+                    "$ref": "#/components/schemas/HumanWaitKind"
+                  },
+                  "kind": {
+                    "enum": ["human_request"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "human"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["capability_approval"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["operation"],
+                    "type": "string"
+                  },
+                  "wake_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "wake_at"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["activation_watch"],
+                    "type": "string"
+                  },
+                  "team_wait": {
+                    "type": "boolean"
+                  },
+                  "wake_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "wake_at", "team_wait"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["card_settle"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "intervention": {
+                    "$ref": "#/components/schemas/InterventionKind"
+                  },
+                  "kind": {
+                    "enum": ["intervention"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "intervention"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["identity_auto_recovery"],
+                    "type": "string"
+                  },
+                  "recovery": {
+                    "$ref": "#/components/schemas/IdentityAutoRecoveryKind"
+                  }
+                },
+                "required": ["kind", "recovery"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["tenant_deletion"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              }
+            ]
           }
         },
         "schema": {
@@ -5043,6 +6463,26 @@
             ],
             "type": "string"
           },
+          "ControlSource": {
+            "description": "The kind of actor that last changed a Run's control. It is shown to anyone\nwho can see the Run; the person and the reason are not.",
+            "oneOf": [
+              {
+                "description": "A Tenant Subject, or the Run's creation.",
+                "enum": ["tenant"],
+                "type": "string"
+              },
+              {
+                "description": "A Deployment Administrator's Safety Stop.",
+                "enum": ["deployment_administrator"],
+                "type": "string"
+              },
+              {
+                "description": "Aidash itself, such as the pause for an identity status outage.",
+                "enum": ["system"],
+                "type": "string"
+              }
+            ]
+          },
           "CurrentWait": {
             "additionalProperties": false,
             "description": "What a Run waits for, with the sentence the Run's own readers see.",
@@ -5077,6 +6517,98 @@
               }
             },
             "required": ["call", "tool", "kind"],
+            "type": "object"
+          },
+          "FailureTarget": {
+            "enum": ["FAILED", "QUEUE_LIMIT", "CANCELLED"],
+            "type": "string"
+          },
+          "HumanWaitKind": {
+            "description": "Which `human_requests` flow backs a [`WaitResolver::HumanRequest`].",
+            "enum": ["question", "reconciliation", "home_approval"],
+            "type": "string"
+          },
+          "IdentityAutoRecoveryKind": {
+            "description": "Automatic recovery mechanisms that may hold a Run `PAUSED` without opening\na `run_interventions` row (ADR 0132, ADR 0227 \u00a73).",
+            "oneOf": [
+              {
+                "description": "The deployment's identity status refresher is actively retrying the origin.",
+                "enum": ["identity_refresh"],
+                "type": "string"
+              },
+              {
+                "description": "An explicit opt-in account restoration is actively eligible to resume the Run.",
+                "enum": ["account_recovery"],
+                "type": "string"
+              }
+            ]
+          },
+          "InterventionKind": {
+            "enum": [
+              "context_unreducible",
+              "summary_allowance_exhausted",
+              "context_recovery",
+              "repeat_pause",
+              "authority_pause",
+              "media_route",
+              "outage_exhausted",
+              "external_agent_allowance",
+              "semantic_recovery",
+              "manual_pause",
+              "safety_stop",
+              "budget_stop",
+              "account_suspended",
+              "identity_status_unavailable",
+              "identity_disabled"
+            ],
+            "type": "string"
+          },
+          "InterventionProtection": {
+            "enum": ["none", "human", "safety", "budget"],
+            "type": "string"
+          },
+          "InterventionResolver": {
+            "enum": [
+              "run_control",
+              "budget_authority",
+              "send_input",
+              "conductor",
+              "decline_call",
+              "recompact",
+              "account_administrator"
+            ],
+            "type": "string"
+          },
+          "InterventionSummary": {
+            "description": "The only representation for lists, other Nodes and team notices.",
+            "properties": {
+              "intervention_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/InterventionKind"
+              },
+              "origin": {
+                "$ref": "#/components/schemas/ControlSource"
+              },
+              "protection": {
+                "$ref": "#/components/schemas/InterventionProtection"
+              },
+              "resolvers": {
+                "items": {
+                  "$ref": "#/components/schemas/InterventionResolver"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "intervention_id",
+              "kind",
+              "origin",
+              "protection",
+              "resolvers"
+            ],
             "type": "object"
           },
           "RefusalKind": {
@@ -5143,6 +6675,16 @@
                 "format": "uuid",
                 "type": "string"
               },
+              "intervention": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/InterventionSummary"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "phase": {
                 "$ref": "#/components/schemas/RemoteExecutionPhase"
               },
@@ -5170,6 +6712,16 @@
                   }
                 ],
                 "description": "Details of a `summary_allowance_exhausted` pause, present only while paused for it."
+              },
+              "wait_resolver": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/WaitResolverSummary"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": [
@@ -5393,6 +6945,31 @@
               }
             ]
           },
+          "TimerWaitKind": {
+            "description": "Which timer-driven mechanism wakes a [`WaitResolver::Timer`].",
+            "oneOf": [
+              {
+                "enum": [
+                  "outage",
+                  "timer",
+                  "external_agent_allowance",
+                  "retry",
+                  "placement_capacity"
+                ],
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "failure_delivery": {
+                    "$ref": "#/components/schemas/FailureTarget"
+                  }
+                },
+                "required": ["failure_delivery"],
+                "type": "object"
+              }
+            ]
+          },
           "TransientError": {
             "description": "The fixed code of a failure the Run tried again after. The API shows\nonly the code: the failure's text can name things a reader of the Run\nmay not see.",
             "enum": [
@@ -5505,6 +7082,132 @@
                 "description": "The Card Writer has yet to end the Run and settle the work it held\n(Settle Wait, ADR 0222). No worker runs the Run meanwhile.",
                 "enum": ["settle"],
                 "type": "string"
+              }
+            ]
+          },
+          "WaitResolverSummary": {
+            "description": "Content-free resolver projection safe for lists, WaitGraph and cross-Node views.",
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["timer"],
+                    "type": "string"
+                  },
+                  "timer": {
+                    "$ref": "#/components/schemas/TimerWaitKind"
+                  },
+                  "wake_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "wake_at", "timer"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "answer_by": {
+                    "format": "date-time",
+                    "type": ["string", "null"]
+                  },
+                  "human": {
+                    "$ref": "#/components/schemas/HumanWaitKind"
+                  },
+                  "kind": {
+                    "enum": ["human_request"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "human"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["capability_approval"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["operation"],
+                    "type": "string"
+                  },
+                  "wake_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "wake_at"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["activation_watch"],
+                    "type": "string"
+                  },
+                  "team_wait": {
+                    "type": "boolean"
+                  },
+                  "wake_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "wake_at", "team_wait"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["card_settle"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "intervention": {
+                    "$ref": "#/components/schemas/InterventionKind"
+                  },
+                  "kind": {
+                    "enum": ["intervention"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "intervention"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["identity_auto_recovery"],
+                    "type": "string"
+                  },
+                  "recovery": {
+                    "$ref": "#/components/schemas/IdentityAutoRecoveryKind"
+                  }
+                },
+                "required": ["kind", "recovery"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["tenant_deletion"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
               }
             ]
           }
@@ -25684,6 +27387,11 @@
                 "description": "Automatically recorded with provenance, without an assertion of truth.",
                 "enum": ["recorded"],
                 "type": "string"
+              },
+              {
+                "description": "Only a host-confirmed human amendment can confer this state.",
+                "enum": ["verified"],
+                "type": "string"
               }
             ]
           }
@@ -31852,6 +33560,74 @@
             "required": ["method", "params"],
             "type": "object"
           },
+          "InterventionKind": {
+            "enum": [
+              "context_unreducible",
+              "summary_allowance_exhausted",
+              "context_recovery",
+              "repeat_pause",
+              "authority_pause",
+              "media_route",
+              "outage_exhausted",
+              "external_agent_allowance",
+              "semantic_recovery",
+              "manual_pause",
+              "safety_stop",
+              "budget_stop",
+              "account_suspended",
+              "identity_status_unavailable",
+              "identity_disabled"
+            ],
+            "type": "string"
+          },
+          "InterventionProtection": {
+            "enum": ["none", "human", "safety", "budget"],
+            "type": "string"
+          },
+          "InterventionResolver": {
+            "enum": [
+              "run_control",
+              "budget_authority",
+              "send_input",
+              "conductor",
+              "decline_call",
+              "recompact",
+              "account_administrator"
+            ],
+            "type": "string"
+          },
+          "InterventionSummary": {
+            "description": "The only representation for lists, other Nodes and team notices.",
+            "properties": {
+              "intervention_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/InterventionKind"
+              },
+              "origin": {
+                "$ref": "#/components/schemas/ControlSource"
+              },
+              "protection": {
+                "$ref": "#/components/schemas/InterventionProtection"
+              },
+              "resolvers": {
+                "items": {
+                  "$ref": "#/components/schemas/InterventionResolver"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "intervention_id",
+              "kind",
+              "origin",
+              "protection",
+              "resolvers"
+            ],
+            "type": "object"
+          },
           "Lacking": {
             "description": "Which side lacks a tool a remote Run called.",
             "properties": {
@@ -32148,14 +33924,83 @@
             "required": ["service", "started_at"],
             "type": "object"
           },
+          "PageImageOrigin": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "entry_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["drive"],
+                    "type": "string"
+                  },
+                  "node": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "node", "path", "entry_id"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "enum": ["reference"],
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "path"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "enum": ["reference_document"],
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "source": {
+                    "$ref": "#/components/schemas/ReferenceDocumentSource"
+                  }
+                },
+                "required": ["kind", "path", "source"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "attachment": {
+                    "$ref": "#/components/schemas/ThreadAttachmentSelection"
+                  },
+                  "filename": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["thread_attachment"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "filename", "attachment"],
+                "type": "object"
+              }
+            ]
+          },
           "PageImageSelection": {
-            "additionalProperties": false,
-            "description": "An image selected with file_read, keyed by its digest and source location.",
             "properties": {
-              "drive_entry": {
-                "description": "The Drive entry the page was drawn from; none for a Reference file.\nThe inference that uses the page checks the source is still readable.",
-                "format": "uuid",
-                "type": ["string", "null"]
+              "origin": {
+                "$ref": "#/components/schemas/PageImageOrigin"
               },
               "page": {
                 "format": "uint32",
@@ -32163,37 +34008,10 @@
                 "type": "integer"
               },
               "page_image": {
-                "description": "SHA-256 of the PNG.",
                 "type": "string"
-              },
-              "reference_document": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/ReferenceDocumentSource"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "The Agent version whose Reference Documents the page was drawn from.\nOnly Runs of that version may use it (#1168 decision 15)."
               },
               "source_digest": {
-                "description": "SHA-256 of the document the page was drawn from.",
                 "type": "string"
-              },
-              "source_path": {
-                "description": "The path of the document the page belongs to, as the Agent sees it.",
-                "type": "string"
-              },
-              "thread_attachment": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/ThreadAttachmentSelection"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "visual": {
                 "anyOf": [
@@ -32206,7 +34024,7 @@
                 ]
               }
             },
-            "required": ["page_image", "page", "source_path", "source_digest"],
+            "required": ["origin", "page_image", "page", "source_digest"],
             "type": "object"
           },
           "Parameters": {
@@ -32498,6 +34316,10 @@
                   "$ref": "#/components/schemas/UnassignedTask"
                 },
                 "type": "array"
+              },
+              "egress_budget_paused": {
+                "description": "Only an Egress hard limit stops background traffic during a pause.",
+                "type": "boolean"
               },
               "handoff_task": {
                 "description": "The single Entry Point Task whose return may wake this Conductor.",
@@ -33087,6 +34909,16 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": ["integer", "null"]
+              },
+              "intervention": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/InterventionSummary"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "lease_owner": {
                 "description": "The worker that holds the Run. Its lease clock is kept apart, so\nrenewing it does not write the Run (#1847).",
@@ -36883,6 +38715,74 @@
             ],
             "type": "object"
           },
+          "InterventionKind": {
+            "enum": [
+              "context_unreducible",
+              "summary_allowance_exhausted",
+              "context_recovery",
+              "repeat_pause",
+              "authority_pause",
+              "media_route",
+              "outage_exhausted",
+              "external_agent_allowance",
+              "semantic_recovery",
+              "manual_pause",
+              "safety_stop",
+              "budget_stop",
+              "account_suspended",
+              "identity_status_unavailable",
+              "identity_disabled"
+            ],
+            "type": "string"
+          },
+          "InterventionProtection": {
+            "enum": ["none", "human", "safety", "budget"],
+            "type": "string"
+          },
+          "InterventionResolver": {
+            "enum": [
+              "run_control",
+              "budget_authority",
+              "send_input",
+              "conductor",
+              "decline_call",
+              "recompact",
+              "account_administrator"
+            ],
+            "type": "string"
+          },
+          "InterventionSummary": {
+            "description": "The only representation for lists, other Nodes and team notices.",
+            "properties": {
+              "intervention_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/InterventionKind"
+              },
+              "origin": {
+                "$ref": "#/components/schemas/ControlSource"
+              },
+              "protection": {
+                "$ref": "#/components/schemas/InterventionProtection"
+              },
+              "resolvers": {
+                "items": {
+                  "$ref": "#/components/schemas/InterventionResolver"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "intervention_id",
+              "kind",
+              "origin",
+              "protection",
+              "resolvers"
+            ],
+            "type": "object"
+          },
           "Invocation": {
             "properties": {
               "created_at": {
@@ -37237,7 +39137,8 @@
               "reopen_judge",
               "memory_role",
               "workbench_test",
-              "mcp_sampling"
+              "mcp_sampling",
+              "script_tool"
             ],
             "type": "string"
           },
@@ -37462,14 +39363,83 @@
               }
             ]
           },
+          "PageImageOrigin": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "entry_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["drive"],
+                    "type": "string"
+                  },
+                  "node": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "node", "path", "entry_id"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "enum": ["reference"],
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "path"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "enum": ["reference_document"],
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "source": {
+                    "$ref": "#/components/schemas/ReferenceDocumentSource"
+                  }
+                },
+                "required": ["kind", "path", "source"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "attachment": {
+                    "$ref": "#/components/schemas/ThreadAttachmentSelection"
+                  },
+                  "filename": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["thread_attachment"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "filename", "attachment"],
+                "type": "object"
+              }
+            ]
+          },
           "PageImageSelection": {
-            "additionalProperties": false,
-            "description": "An image selected with file_read, keyed by its digest and source location.",
             "properties": {
-              "drive_entry": {
-                "description": "The Drive entry the page was drawn from; none for a Reference file.\nThe inference that uses the page checks the source is still readable.",
-                "format": "uuid",
-                "type": ["string", "null"]
+              "origin": {
+                "$ref": "#/components/schemas/PageImageOrigin"
               },
               "page": {
                 "format": "uint32",
@@ -37477,37 +39447,10 @@
                 "type": "integer"
               },
               "page_image": {
-                "description": "SHA-256 of the PNG.",
                 "type": "string"
-              },
-              "reference_document": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/ReferenceDocumentSource"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "The Agent version whose Reference Documents the page was drawn from.\nOnly Runs of that version may use it (#1168 decision 15)."
               },
               "source_digest": {
-                "description": "SHA-256 of the document the page was drawn from.",
                 "type": "string"
-              },
-              "source_path": {
-                "description": "The path of the document the page belongs to, as the Agent sees it.",
-                "type": "string"
-              },
-              "thread_attachment": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/ThreadAttachmentSelection"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "visual": {
                 "anyOf": [
@@ -37520,7 +39463,7 @@
                 ]
               }
             },
-            "required": ["page_image", "page", "source_path", "source_digest"],
+            "required": ["origin", "page_image", "page", "source_digest"],
             "type": "object"
           },
           "Parameters": {
@@ -38075,6 +40018,10 @@
                   "$ref": "#/components/schemas/UnassignedTask"
                 },
                 "type": "array"
+              },
+              "egress_budget_paused": {
+                "description": "Only an Egress hard limit stops background traffic during a pause.",
+                "type": "boolean"
               },
               "handoff_task": {
                 "description": "The single Entry Point Task whose return may wake this Conductor.",
@@ -38807,6 +40754,19 @@
                   "$ref": "#/components/schemas/EgressWait"
                 },
                 "type": "array"
+              },
+              "intervention": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/InterventionSummary"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "intervention_detail": {
+                "type": ["string", "null"]
               },
               "invocations": {
                 "items": {
@@ -41346,7 +43306,7 @@
                 "type": "string"
               },
               "verification": {
-                "$ref": "#/components/schemas/Verification"
+                "$ref": "#/components/schemas/ModelVerification"
               }
             },
             "required": [
@@ -41916,6 +43876,11 @@
             "required": ["question", "automatic_refresh"],
             "type": "object"
           },
+          "ModelVerification": {
+            "description": "Writable verification vocabulary. Use this type at model input boundaries.",
+            "enum": ["unverified", "recorded", "supported", "contradicted"],
+            "type": "string"
+          },
           "Outcome2": {
             "oneOf": [
               {
@@ -42328,20 +44293,6 @@
               "dependent_runs"
             ],
             "type": "object"
-          },
-          "Verification": {
-            "description": "Verification is separate from admission and model confidence.",
-            "oneOf": [
-              {
-                "enum": ["unverified", "supported", "contradicted"],
-                "type": "string"
-              },
-              {
-                "description": "Automatically recorded with provenance, without an assertion of truth.",
-                "enum": ["recorded"],
-                "type": "string"
-              }
-            ]
           }
         },
         "schema": {
@@ -42512,7 +44463,7 @@
                 "type": "string"
               },
               "verification": {
-                "$ref": "#/components/schemas/Verification"
+                "$ref": "#/components/schemas/ModelVerification"
               }
             },
             "required": [
@@ -42907,6 +44858,11 @@
             "required": ["question", "automatic_refresh"],
             "type": "object"
           },
+          "ModelVerification": {
+            "description": "Writable verification vocabulary. Use this type at model input boundaries.",
+            "enum": ["unverified", "recorded", "supported", "contradicted"],
+            "type": "string"
+          },
           "TimeRange": {
             "additionalProperties": false,
             "properties": {
@@ -43008,20 +44964,6 @@
               "stale"
             ],
             "type": "object"
-          },
-          "Verification": {
-            "description": "Verification is separate from admission and model confidence.",
-            "oneOf": [
-              {
-                "enum": ["unverified", "supported", "contradicted"],
-                "type": "string"
-              },
-              {
-                "description": "Automatically recorded with provenance, without an assertion of truth.",
-                "enum": ["recorded"],
-                "type": "string"
-              }
-            ]
           }
         },
         "schema": {
@@ -43116,7 +45058,7 @@
                 "type": "string"
               },
               "verification": {
-                "$ref": "#/components/schemas/Verification"
+                "$ref": "#/components/schemas/ModelVerification"
               }
             },
             "required": [
@@ -43491,6 +45433,11 @@
             "required": ["question", "automatic_refresh"],
             "type": "object"
           },
+          "ModelVerification": {
+            "description": "Writable verification vocabulary. Use this type at model input boundaries.",
+            "enum": ["unverified", "recorded", "supported", "contradicted"],
+            "type": "string"
+          },
           "Mutated": {
             "description": "One Unit as a mutation returned it, with every field of [`Unit`].\n`unchanged` marks a correction identical to the current revision (#127\ndecision 2): the revision stayed, no history was recorded and no Run that\nread the Unit stopped.",
             "properties": {
@@ -43559,20 +45506,6 @@
             },
             "required": ["start", "end"],
             "type": "object"
-          },
-          "Verification": {
-            "description": "Verification is separate from admission and model confidence.",
-            "oneOf": [
-              {
-                "enum": ["unverified", "supported", "contradicted"],
-                "type": "string"
-              },
-              {
-                "description": "Automatically recorded with provenance, without an assertion of truth.",
-                "enum": ["recorded"],
-                "type": "string"
-              }
-            ]
           }
         },
         "schema": {
@@ -44898,7 +46831,8 @@
               "reopen_judge",
               "memory_role",
               "workbench_test",
-              "mcp_sampling"
+              "mcp_sampling",
+              "script_tool"
             ],
             "type": "string"
           },
@@ -53393,6 +55327,74 @@
             "required": ["method", "params"],
             "type": "object"
           },
+          "InterventionKind": {
+            "enum": [
+              "context_unreducible",
+              "summary_allowance_exhausted",
+              "context_recovery",
+              "repeat_pause",
+              "authority_pause",
+              "media_route",
+              "outage_exhausted",
+              "external_agent_allowance",
+              "semantic_recovery",
+              "manual_pause",
+              "safety_stop",
+              "budget_stop",
+              "account_suspended",
+              "identity_status_unavailable",
+              "identity_disabled"
+            ],
+            "type": "string"
+          },
+          "InterventionProtection": {
+            "enum": ["none", "human", "safety", "budget"],
+            "type": "string"
+          },
+          "InterventionResolver": {
+            "enum": [
+              "run_control",
+              "budget_authority",
+              "send_input",
+              "conductor",
+              "decline_call",
+              "recompact",
+              "account_administrator"
+            ],
+            "type": "string"
+          },
+          "InterventionSummary": {
+            "description": "The only representation for lists, other Nodes and team notices.",
+            "properties": {
+              "intervention_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/InterventionKind"
+              },
+              "origin": {
+                "$ref": "#/components/schemas/ControlSource"
+              },
+              "protection": {
+                "$ref": "#/components/schemas/InterventionProtection"
+              },
+              "resolvers": {
+                "items": {
+                  "$ref": "#/components/schemas/InterventionResolver"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "intervention_id",
+              "kind",
+              "origin",
+              "protection",
+              "resolvers"
+            ],
+            "type": "object"
+          },
           "Lacking": {
             "description": "Which side lacks a tool a remote Run called.",
             "properties": {
@@ -53559,14 +55561,83 @@
             "required": ["service", "started_at"],
             "type": "object"
           },
+          "PageImageOrigin": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "entry_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["drive"],
+                    "type": "string"
+                  },
+                  "node": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "node", "path", "entry_id"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "enum": ["reference"],
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "path"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "enum": ["reference_document"],
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "source": {
+                    "$ref": "#/components/schemas/ReferenceDocumentSource"
+                  }
+                },
+                "required": ["kind", "path", "source"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "attachment": {
+                    "$ref": "#/components/schemas/ThreadAttachmentSelection"
+                  },
+                  "filename": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["thread_attachment"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "filename", "attachment"],
+                "type": "object"
+              }
+            ]
+          },
           "PageImageSelection": {
-            "additionalProperties": false,
-            "description": "An image selected with file_read, keyed by its digest and source location.",
             "properties": {
-              "drive_entry": {
-                "description": "The Drive entry the page was drawn from; none for a Reference file.\nThe inference that uses the page checks the source is still readable.",
-                "format": "uuid",
-                "type": ["string", "null"]
+              "origin": {
+                "$ref": "#/components/schemas/PageImageOrigin"
               },
               "page": {
                 "format": "uint32",
@@ -53574,37 +55645,10 @@
                 "type": "integer"
               },
               "page_image": {
-                "description": "SHA-256 of the PNG.",
                 "type": "string"
-              },
-              "reference_document": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/ReferenceDocumentSource"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "The Agent version whose Reference Documents the page was drawn from.\nOnly Runs of that version may use it (#1168 decision 15)."
               },
               "source_digest": {
-                "description": "SHA-256 of the document the page was drawn from.",
                 "type": "string"
-              },
-              "source_path": {
-                "description": "The path of the document the page belongs to, as the Agent sees it.",
-                "type": "string"
-              },
-              "thread_attachment": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/ThreadAttachmentSelection"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "visual": {
                 "anyOf": [
@@ -53617,7 +55661,7 @@
                 ]
               }
             },
-            "required": ["page_image", "page", "source_path", "source_digest"],
+            "required": ["origin", "page_image", "page", "source_digest"],
             "type": "object"
           },
           "PausedCall": {
@@ -53878,6 +55922,10 @@
                   "$ref": "#/components/schemas/UnassignedTask"
                 },
                 "type": "array"
+              },
+              "egress_budget_paused": {
+                "description": "Only an Egress hard limit stops background traffic during a pause.",
+                "type": "boolean"
               },
               "handoff_task": {
                 "description": "The single Entry Point Task whose return may wake this Conductor.",
@@ -54455,6 +56503,16 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": ["integer", "null"]
+              },
+              "intervention": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/InterventionSummary"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "lease_owner": {
                 "description": "The worker that holds the Run. Its lease clock is kept apart, so\nrenewing it does not write the Run (#1847).",
@@ -57627,6 +59685,26 @@
             ],
             "type": "string"
           },
+          "ControlSource": {
+            "description": "The kind of actor that last changed a Run's control. It is shown to anyone\nwho can see the Run; the person and the reason are not.",
+            "oneOf": [
+              {
+                "description": "A Tenant Subject, or the Run's creation.",
+                "enum": ["tenant"],
+                "type": "string"
+              },
+              {
+                "description": "A Deployment Administrator's Safety Stop.",
+                "enum": ["deployment_administrator"],
+                "type": "string"
+              },
+              {
+                "description": "Aidash itself, such as the pause for an identity status outage.",
+                "enum": ["system"],
+                "type": "string"
+              }
+            ]
+          },
           "CurrentWait": {
             "additionalProperties": false,
             "description": "What a Run waits for, with the sentence the Run's own readers see.",
@@ -57661,6 +59739,98 @@
               }
             },
             "required": ["call", "tool", "kind"],
+            "type": "object"
+          },
+          "FailureTarget": {
+            "enum": ["FAILED", "QUEUE_LIMIT", "CANCELLED"],
+            "type": "string"
+          },
+          "HumanWaitKind": {
+            "description": "Which `human_requests` flow backs a [`WaitResolver::HumanRequest`].",
+            "enum": ["question", "reconciliation", "home_approval"],
+            "type": "string"
+          },
+          "IdentityAutoRecoveryKind": {
+            "description": "Automatic recovery mechanisms that may hold a Run `PAUSED` without opening\na `run_interventions` row (ADR 0132, ADR 0227 \u00a73).",
+            "oneOf": [
+              {
+                "description": "The deployment's identity status refresher is actively retrying the origin.",
+                "enum": ["identity_refresh"],
+                "type": "string"
+              },
+              {
+                "description": "An explicit opt-in account restoration is actively eligible to resume the Run.",
+                "enum": ["account_recovery"],
+                "type": "string"
+              }
+            ]
+          },
+          "InterventionKind": {
+            "enum": [
+              "context_unreducible",
+              "summary_allowance_exhausted",
+              "context_recovery",
+              "repeat_pause",
+              "authority_pause",
+              "media_route",
+              "outage_exhausted",
+              "external_agent_allowance",
+              "semantic_recovery",
+              "manual_pause",
+              "safety_stop",
+              "budget_stop",
+              "account_suspended",
+              "identity_status_unavailable",
+              "identity_disabled"
+            ],
+            "type": "string"
+          },
+          "InterventionProtection": {
+            "enum": ["none", "human", "safety", "budget"],
+            "type": "string"
+          },
+          "InterventionResolver": {
+            "enum": [
+              "run_control",
+              "budget_authority",
+              "send_input",
+              "conductor",
+              "decline_call",
+              "recompact",
+              "account_administrator"
+            ],
+            "type": "string"
+          },
+          "InterventionSummary": {
+            "description": "The only representation for lists, other Nodes and team notices.",
+            "properties": {
+              "intervention_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/InterventionKind"
+              },
+              "origin": {
+                "$ref": "#/components/schemas/ControlSource"
+              },
+              "protection": {
+                "$ref": "#/components/schemas/InterventionProtection"
+              },
+              "resolvers": {
+                "items": {
+                  "$ref": "#/components/schemas/InterventionResolver"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "intervention_id",
+              "kind",
+              "origin",
+              "protection",
+              "resolvers"
+            ],
             "type": "object"
           },
           "RefusalKind": {
@@ -57727,6 +59897,16 @@
                 "format": "uuid",
                 "type": "string"
               },
+              "intervention": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/InterventionSummary"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "phase": {
                 "$ref": "#/components/schemas/RemoteExecutionPhase"
               },
@@ -57754,6 +59934,16 @@
                   }
                 ],
                 "description": "Details of a `summary_allowance_exhausted` pause, present only while paused for it."
+              },
+              "wait_resolver": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/WaitResolverSummary"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": [
@@ -57977,6 +60167,31 @@
               }
             ]
           },
+          "TimerWaitKind": {
+            "description": "Which timer-driven mechanism wakes a [`WaitResolver::Timer`].",
+            "oneOf": [
+              {
+                "enum": [
+                  "outage",
+                  "timer",
+                  "external_agent_allowance",
+                  "retry",
+                  "placement_capacity"
+                ],
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "failure_delivery": {
+                    "$ref": "#/components/schemas/FailureTarget"
+                  }
+                },
+                "required": ["failure_delivery"],
+                "type": "object"
+              }
+            ]
+          },
           "TransientError": {
             "description": "The fixed code of a failure the Run tried again after. The API shows\nonly the code: the failure's text can name things a reader of the Run\nmay not see.",
             "enum": [
@@ -58091,6 +60306,132 @@
                 "type": "string"
               }
             ]
+          },
+          "WaitResolverSummary": {
+            "description": "Content-free resolver projection safe for lists, WaitGraph and cross-Node views.",
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["timer"],
+                    "type": "string"
+                  },
+                  "timer": {
+                    "$ref": "#/components/schemas/TimerWaitKind"
+                  },
+                  "wake_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "wake_at", "timer"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "answer_by": {
+                    "format": "date-time",
+                    "type": ["string", "null"]
+                  },
+                  "human": {
+                    "$ref": "#/components/schemas/HumanWaitKind"
+                  },
+                  "kind": {
+                    "enum": ["human_request"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "human"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["capability_approval"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["operation"],
+                    "type": "string"
+                  },
+                  "wake_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "wake_at"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["activation_watch"],
+                    "type": "string"
+                  },
+                  "team_wait": {
+                    "type": "boolean"
+                  },
+                  "wake_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "wake_at", "team_wait"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["card_settle"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "intervention": {
+                    "$ref": "#/components/schemas/InterventionKind"
+                  },
+                  "kind": {
+                    "enum": ["intervention"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "intervention"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["identity_auto_recovery"],
+                    "type": "string"
+                  },
+                  "recovery": {
+                    "$ref": "#/components/schemas/IdentityAutoRecoveryKind"
+                  }
+                },
+                "required": ["kind", "recovery"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["tenant_deletion"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              }
+            ]
           }
         },
         "schema": {
@@ -58149,6 +60490,16 @@
                 "format": "uuid",
                 "type": "string"
               },
+              "intervention": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/InterventionSummary"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "phase": {
                 "$ref": "#/components/schemas/RemoteExecutionPhase"
               },
@@ -58177,6 +60528,16 @@
                   }
                 ],
                 "description": "Details of a `summary_allowance_exhausted` pause. Omitted when absent\nor when the Run is not paused for that reason."
+              },
+              "wait_resolver": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/WaitResolverSummary"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": [
@@ -58212,6 +60573,26 @@
               "refused"
             ],
             "type": "string"
+          },
+          "ControlSource": {
+            "description": "The kind of actor that last changed a Run's control. It is shown to anyone\nwho can see the Run; the person and the reason are not.",
+            "oneOf": [
+              {
+                "description": "A Tenant Subject, or the Run's creation.",
+                "enum": ["tenant"],
+                "type": "string"
+              },
+              {
+                "description": "A Deployment Administrator's Safety Stop.",
+                "enum": ["deployment_administrator"],
+                "type": "string"
+              },
+              {
+                "description": "Aidash itself, such as the pause for an identity status outage.",
+                "enum": ["system"],
+                "type": "string"
+              }
+            ]
           },
           "CurrentWait": {
             "additionalProperties": false,
@@ -58263,6 +60644,98 @@
               }
             },
             "required": ["activation", "tool", "kind"],
+            "type": "object"
+          },
+          "FailureTarget": {
+            "enum": ["FAILED", "QUEUE_LIMIT", "CANCELLED"],
+            "type": "string"
+          },
+          "HumanWaitKind": {
+            "description": "Which `human_requests` flow backs a [`WaitResolver::HumanRequest`].",
+            "enum": ["question", "reconciliation", "home_approval"],
+            "type": "string"
+          },
+          "IdentityAutoRecoveryKind": {
+            "description": "Automatic recovery mechanisms that may hold a Run `PAUSED` without opening\na `run_interventions` row (ADR 0132, ADR 0227 \u00a73).",
+            "oneOf": [
+              {
+                "description": "The deployment's identity status refresher is actively retrying the origin.",
+                "enum": ["identity_refresh"],
+                "type": "string"
+              },
+              {
+                "description": "An explicit opt-in account restoration is actively eligible to resume the Run.",
+                "enum": ["account_recovery"],
+                "type": "string"
+              }
+            ]
+          },
+          "InterventionKind": {
+            "enum": [
+              "context_unreducible",
+              "summary_allowance_exhausted",
+              "context_recovery",
+              "repeat_pause",
+              "authority_pause",
+              "media_route",
+              "outage_exhausted",
+              "external_agent_allowance",
+              "semantic_recovery",
+              "manual_pause",
+              "safety_stop",
+              "budget_stop",
+              "account_suspended",
+              "identity_status_unavailable",
+              "identity_disabled"
+            ],
+            "type": "string"
+          },
+          "InterventionProtection": {
+            "enum": ["none", "human", "safety", "budget"],
+            "type": "string"
+          },
+          "InterventionResolver": {
+            "enum": [
+              "run_control",
+              "budget_authority",
+              "send_input",
+              "conductor",
+              "decline_call",
+              "recompact",
+              "account_administrator"
+            ],
+            "type": "string"
+          },
+          "InterventionSummary": {
+            "description": "The only representation for lists, other Nodes and team notices.",
+            "properties": {
+              "intervention_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/InterventionKind"
+              },
+              "origin": {
+                "$ref": "#/components/schemas/ControlSource"
+              },
+              "protection": {
+                "$ref": "#/components/schemas/InterventionProtection"
+              },
+              "resolvers": {
+                "items": {
+                  "$ref": "#/components/schemas/InterventionResolver"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "intervention_id",
+              "kind",
+              "origin",
+              "protection",
+              "resolvers"
+            ],
             "type": "object"
           },
           "RefusalKind": {
@@ -58499,6 +60972,31 @@
               }
             ]
           },
+          "TimerWaitKind": {
+            "description": "Which timer-driven mechanism wakes a [`WaitResolver::Timer`].",
+            "oneOf": [
+              {
+                "enum": [
+                  "outage",
+                  "timer",
+                  "external_agent_allowance",
+                  "retry",
+                  "placement_capacity"
+                ],
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "failure_delivery": {
+                    "$ref": "#/components/schemas/FailureTarget"
+                  }
+                },
+                "required": ["failure_delivery"],
+                "type": "object"
+              }
+            ]
+          },
           "TransientError": {
             "description": "The fixed code of a failure the Run tried again after. The API shows\nonly the code: the failure's text can name things a reader of the Run\nmay not see.",
             "enum": [
@@ -58611,6 +61109,132 @@
                 "description": "The Card Writer has yet to end the Run and settle the work it held\n(Settle Wait, ADR 0222). No worker runs the Run meanwhile.",
                 "enum": ["settle"],
                 "type": "string"
+              }
+            ]
+          },
+          "WaitResolverSummary": {
+            "description": "Content-free resolver projection safe for lists, WaitGraph and cross-Node views.",
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["timer"],
+                    "type": "string"
+                  },
+                  "timer": {
+                    "$ref": "#/components/schemas/TimerWaitKind"
+                  },
+                  "wake_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "wake_at", "timer"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "answer_by": {
+                    "format": "date-time",
+                    "type": ["string", "null"]
+                  },
+                  "human": {
+                    "$ref": "#/components/schemas/HumanWaitKind"
+                  },
+                  "kind": {
+                    "enum": ["human_request"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "human"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["capability_approval"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["operation"],
+                    "type": "string"
+                  },
+                  "wake_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "wake_at"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["activation_watch"],
+                    "type": "string"
+                  },
+                  "team_wait": {
+                    "type": "boolean"
+                  },
+                  "wake_at": {
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "wake_at", "team_wait"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["card_settle"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "intervention": {
+                    "$ref": "#/components/schemas/InterventionKind"
+                  },
+                  "kind": {
+                    "enum": ["intervention"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "intervention"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["identity_auto_recovery"],
+                    "type": "string"
+                  },
+                  "recovery": {
+                    "$ref": "#/components/schemas/IdentityAutoRecoveryKind"
+                  }
+                },
+                "required": ["kind", "recovery"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["tenant_deletion"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
               }
             ]
           }
@@ -59374,6 +61998,74 @@
             "required": ["method", "params"],
             "type": "object"
           },
+          "InterventionKind": {
+            "enum": [
+              "context_unreducible",
+              "summary_allowance_exhausted",
+              "context_recovery",
+              "repeat_pause",
+              "authority_pause",
+              "media_route",
+              "outage_exhausted",
+              "external_agent_allowance",
+              "semantic_recovery",
+              "manual_pause",
+              "safety_stop",
+              "budget_stop",
+              "account_suspended",
+              "identity_status_unavailable",
+              "identity_disabled"
+            ],
+            "type": "string"
+          },
+          "InterventionProtection": {
+            "enum": ["none", "human", "safety", "budget"],
+            "type": "string"
+          },
+          "InterventionResolver": {
+            "enum": [
+              "run_control",
+              "budget_authority",
+              "send_input",
+              "conductor",
+              "decline_call",
+              "recompact",
+              "account_administrator"
+            ],
+            "type": "string"
+          },
+          "InterventionSummary": {
+            "description": "The only representation for lists, other Nodes and team notices.",
+            "properties": {
+              "intervention_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/InterventionKind"
+              },
+              "origin": {
+                "$ref": "#/components/schemas/ControlSource"
+              },
+              "protection": {
+                "$ref": "#/components/schemas/InterventionProtection"
+              },
+              "resolvers": {
+                "items": {
+                  "$ref": "#/components/schemas/InterventionResolver"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "intervention_id",
+              "kind",
+              "origin",
+              "protection",
+              "resolvers"
+            ],
+            "type": "object"
+          },
           "Lacking": {
             "description": "Which side lacks a tool a remote Run called.",
             "properties": {
@@ -59540,14 +62232,83 @@
             "required": ["service", "started_at"],
             "type": "object"
           },
+          "PageImageOrigin": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "entry_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["drive"],
+                    "type": "string"
+                  },
+                  "node": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "node", "path", "entry_id"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "enum": ["reference"],
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "path"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "enum": ["reference_document"],
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "source": {
+                    "$ref": "#/components/schemas/ReferenceDocumentSource"
+                  }
+                },
+                "required": ["kind", "path", "source"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "attachment": {
+                    "$ref": "#/components/schemas/ThreadAttachmentSelection"
+                  },
+                  "filename": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["thread_attachment"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "filename", "attachment"],
+                "type": "object"
+              }
+            ]
+          },
           "PageImageSelection": {
-            "additionalProperties": false,
-            "description": "An image selected with file_read, keyed by its digest and source location.",
             "properties": {
-              "drive_entry": {
-                "description": "The Drive entry the page was drawn from; none for a Reference file.\nThe inference that uses the page checks the source is still readable.",
-                "format": "uuid",
-                "type": ["string", "null"]
+              "origin": {
+                "$ref": "#/components/schemas/PageImageOrigin"
               },
               "page": {
                 "format": "uint32",
@@ -59555,37 +62316,10 @@
                 "type": "integer"
               },
               "page_image": {
-                "description": "SHA-256 of the PNG.",
                 "type": "string"
-              },
-              "reference_document": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/ReferenceDocumentSource"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "The Agent version whose Reference Documents the page was drawn from.\nOnly Runs of that version may use it (#1168 decision 15)."
               },
               "source_digest": {
-                "description": "SHA-256 of the document the page was drawn from.",
                 "type": "string"
-              },
-              "source_path": {
-                "description": "The path of the document the page belongs to, as the Agent sees it.",
-                "type": "string"
-              },
-              "thread_attachment": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/ThreadAttachmentSelection"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
               },
               "visual": {
                 "anyOf": [
@@ -59598,7 +62332,7 @@
                 ]
               }
             },
-            "required": ["page_image", "page", "source_path", "source_digest"],
+            "required": ["origin", "page_image", "page", "source_digest"],
             "type": "object"
           },
           "PausedCall": {
@@ -59859,6 +62593,10 @@
                   "$ref": "#/components/schemas/UnassignedTask"
                 },
                 "type": "array"
+              },
+              "egress_budget_paused": {
+                "description": "Only an Egress hard limit stops background traffic during a pause.",
+                "type": "boolean"
               },
               "handoff_task": {
                 "description": "The single Entry Point Task whose return may wake this Conductor.",
@@ -60436,6 +63174,16 @@
                 "format": "uint64",
                 "minimum": 0,
                 "type": ["integer", "null"]
+              },
+              "intervention": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/InterventionSummary"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "lease_owner": {
                 "description": "The worker that holds the Run. Its lease clock is kept apart, so\nrenewing it does not write the Run (#1847).",
@@ -62371,7 +65119,7 @@
           },
           "Language": {
             "description": "The language a script is written in.",
-            "enum": ["python", "shell"],
+            "enum": ["python", "shell", "typescript"],
             "type": "string"
           },
           "Script": {
@@ -62877,7 +65625,7 @@
           },
           "Language": {
             "description": "The language a script is written in.",
-            "enum": ["python", "shell"],
+            "enum": ["python", "shell", "typescript"],
             "type": "string"
           },
           "Script": {
@@ -63380,7 +66128,7 @@
           },
           "Language": {
             "description": "The language a script is written in.",
-            "enum": ["python", "shell"],
+            "enum": ["python", "shell", "typescript"],
             "type": "string"
           },
           "Script": {
@@ -64078,7 +66826,7 @@
           },
           "Language": {
             "description": "The language a script is written in.",
-            "enum": ["python", "shell"],
+            "enum": ["python", "shell", "typescript"],
             "type": "string"
           },
           "Role2": {
@@ -64709,7 +67457,7 @@
           },
           "Language": {
             "description": "The language a script is written in.",
-            "enum": ["python", "shell"],
+            "enum": ["python", "shell", "typescript"],
             "type": "string"
           },
           "Script": {
@@ -65212,7 +67960,7 @@
           },
           "Language": {
             "description": "The language a script is written in.",
-            "enum": ["python", "shell"],
+            "enum": ["python", "shell", "typescript"],
             "type": "string"
           },
           "Script": {
@@ -65715,7 +68463,7 @@
           },
           "Language": {
             "description": "The language a script is written in.",
-            "enum": ["python", "shell"],
+            "enum": ["python", "shell", "typescript"],
             "type": "string"
           },
           "Script": {
@@ -66218,7 +68966,7 @@
           },
           "Language": {
             "description": "The language a script is written in.",
-            "enum": ["python", "shell"],
+            "enum": ["python", "shell", "typescript"],
             "type": "string"
           },
           "Script": {
@@ -69197,7 +71945,7 @@
           },
           "Language": {
             "description": "The language a script is written in.",
-            "enum": ["python", "shell"],
+            "enum": ["python", "shell", "typescript"],
             "type": "string"
           },
           "Script": {
@@ -69661,7 +72409,7 @@
           },
           "Language": {
             "description": "The language a script is written in.",
-            "enum": ["python", "shell"],
+            "enum": ["python", "shell", "typescript"],
             "type": "string"
           },
           "Script": {
@@ -70271,7 +73019,7 @@
           },
           "Language": {
             "description": "The language a script is written in.",
-            "enum": ["python", "shell"],
+            "enum": ["python", "shell", "typescript"],
             "type": "string"
           },
           "Script": {
@@ -70816,7 +73564,7 @@
           },
           "Language": {
             "description": "The language a script is written in.",
-            "enum": ["python", "shell"],
+            "enum": ["python", "shell", "typescript"],
             "type": "string"
           },
           "Script": {
@@ -73908,6 +76656,26 @@
     "responses": {
       "200": {
         "definitions": {
+          "ControlSource": {
+            "description": "The kind of actor that last changed a Run's control. It is shown to anyone\nwho can see the Run; the person and the reason are not.",
+            "oneOf": [
+              {
+                "description": "A Tenant Subject, or the Run's creation.",
+                "enum": ["tenant"],
+                "type": "string"
+              },
+              {
+                "description": "A Deployment Administrator's Safety Stop.",
+                "enum": ["deployment_administrator"],
+                "type": "string"
+              },
+              {
+                "description": "Aidash itself, such as the pause for an identity status outage.",
+                "enum": ["system"],
+                "type": "string"
+              }
+            ]
+          },
           "Departure": {
             "additionalProperties": false,
             "description": "One place where the Task Plan departs from a Playbook.",
@@ -73962,6 +76730,74 @@
               }
             },
             "required": ["key", "playbook", "description", "seat"],
+            "type": "object"
+          },
+          "InterventionKind": {
+            "enum": [
+              "context_unreducible",
+              "summary_allowance_exhausted",
+              "context_recovery",
+              "repeat_pause",
+              "authority_pause",
+              "media_route",
+              "outage_exhausted",
+              "external_agent_allowance",
+              "semantic_recovery",
+              "manual_pause",
+              "safety_stop",
+              "budget_stop",
+              "account_suspended",
+              "identity_status_unavailable",
+              "identity_disabled"
+            ],
+            "type": "string"
+          },
+          "InterventionProtection": {
+            "enum": ["none", "human", "safety", "budget"],
+            "type": "string"
+          },
+          "InterventionResolver": {
+            "enum": [
+              "run_control",
+              "budget_authority",
+              "send_input",
+              "conductor",
+              "decline_call",
+              "recompact",
+              "account_administrator"
+            ],
+            "type": "string"
+          },
+          "InterventionSummary": {
+            "description": "The only representation for lists, other Nodes and team notices.",
+            "properties": {
+              "intervention_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/InterventionKind"
+              },
+              "origin": {
+                "$ref": "#/components/schemas/ControlSource"
+              },
+              "protection": {
+                "$ref": "#/components/schemas/InterventionProtection"
+              },
+              "resolvers": {
+                "items": {
+                  "$ref": "#/components/schemas/InterventionResolver"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "intervention_id",
+              "kind",
+              "origin",
+              "protection",
+              "resolvers"
+            ],
             "type": "object"
           },
           "Kanban": {
@@ -74036,6 +76872,13 @@
               "from_another_node": {
                 "default": false,
                 "type": "boolean"
+              },
+              "interventions": {
+                "description": "Only content-free summaries cross the Card boundary.",
+                "items": {
+                  "$ref": "#/components/schemas/InterventionSummary"
+                },
+                "type": "array"
               },
               "last_changed_at": {
                 "format": "date-time",
@@ -74754,9 +77597,7 @@
                     "type": "string"
                   },
                   "source": {
-                    "maxLength": 1024,
-                    "minLength": 1,
-                    "type": "string"
+                    "$ref": "#/components/schemas/EvidenceSource"
                   }
                 },
                 "required": ["kind", "source", "page", "participant"],
@@ -74784,9 +77625,7 @@
                     "type": "array"
                   },
                   "source": {
-                    "maxLength": 1024,
-                    "minLength": 1,
-                    "type": "string"
+                    "$ref": "#/components/schemas/EvidenceSource"
                   }
                 },
                 "required": ["kind", "source", "page", "participants"],
@@ -74806,9 +77645,7 @@
                     "type": "string"
                   },
                   "operation": {
-                    "maxLength": 64,
-                    "minLength": 1,
-                    "type": "string"
+                    "$ref": "#/components/schemas/HandoffOperation"
                   },
                   "to": {
                     "maxLength": 256,
@@ -74818,6 +77655,17 @@
                 },
                 "required": ["kind", "from", "to", "operation"],
                 "type": "object"
+              }
+            ]
+          },
+          "EvidenceSource": {
+            "anyOf": [
+              {
+                "enum": ["$input"],
+                "type": "string"
+              },
+              {
+                "$ref": "#/components/schemas/MediaSourceRef"
               }
             ]
           },
@@ -74859,6 +77707,10 @@
             },
             "required": ["key", "playbook", "description", "seat"],
             "type": "object"
+          },
+          "HandoffOperation": {
+            "enum": ["ask", "pass", "back_pass", "work_return"],
+            "type": "string"
           },
           "Judgment": {
             "additionalProperties": false,
@@ -74935,7 +77787,6 @@
                 "items": {
                   "$ref": "#/components/schemas/EvidenceRequirement"
                 },
-                "maxItems": 64,
                 "type": "array"
               },
               "members": {
@@ -75053,6 +77904,69 @@
             },
             "required": ["attempts", "item_id", "wave", "status", "output_dir"],
             "type": "object"
+          },
+          "MediaSourceRef": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "enum": ["drive"],
+                    "type": "string"
+                  },
+                  "node": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "node", "path"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "enum": ["reference"],
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "path"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "enum": ["reference_document"],
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "path"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "filename": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["thread_attachment"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "filename"],
+                "type": "object"
+              }
+            ]
           },
           "ParticipantKind": {
             "enum": ["agent", "external_agent", "person", "node"],
@@ -75203,6 +78117,16 @@
               }
             ]
           },
+          "QueueItemInputValue": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MediaSourceRef"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          },
           "QueueItemSpec": {
             "additionalProperties": false,
             "properties": {
@@ -75213,12 +78137,11 @@
                 "items": {
                   "$ref": "#/components/schemas/EvidenceRequirement"
                 },
-                "maxItems": 64,
                 "type": "array"
               },
               "inputs": {
                 "items": {
-                  "type": "string"
+                  "$ref": "#/components/schemas/QueueItemInputValue"
                 },
                 "type": "array"
               },
@@ -76504,9 +79427,7 @@
                     "type": "string"
                   },
                   "source": {
-                    "maxLength": 1024,
-                    "minLength": 1,
-                    "type": "string"
+                    "$ref": "#/components/schemas/EvidenceSource"
                   }
                 },
                 "required": ["kind", "source", "page", "participant"],
@@ -76534,9 +79455,7 @@
                     "type": "array"
                   },
                   "source": {
-                    "maxLength": 1024,
-                    "minLength": 1,
-                    "type": "string"
+                    "$ref": "#/components/schemas/EvidenceSource"
                   }
                 },
                 "required": ["kind", "source", "page", "participants"],
@@ -76556,9 +79475,7 @@
                     "type": "string"
                   },
                   "operation": {
-                    "maxLength": 64,
-                    "minLength": 1,
-                    "type": "string"
+                    "$ref": "#/components/schemas/HandoffOperation"
                   },
                   "to": {
                     "maxLength": 256,
@@ -76568,6 +79485,17 @@
                 },
                 "required": ["kind", "from", "to", "operation"],
                 "type": "object"
+              }
+            ]
+          },
+          "EvidenceSource": {
+            "anyOf": [
+              {
+                "enum": ["$input"],
+                "type": "string"
+              },
+              {
+                "$ref": "#/components/schemas/MediaSourceRef"
               }
             ]
           },
@@ -76609,6 +79537,10 @@
             },
             "required": ["key", "playbook", "description", "seat"],
             "type": "object"
+          },
+          "HandoffOperation": {
+            "enum": ["ask", "pass", "back_pass", "work_return"],
+            "type": "string"
           },
           "HistoryPage": {
             "properties": {
@@ -76707,7 +79639,6 @@
                 "items": {
                   "$ref": "#/components/schemas/EvidenceRequirement"
                 },
-                "maxItems": 64,
                 "type": "array"
               },
               "members": {
@@ -76868,6 +79799,69 @@
             ],
             "type": "object"
           },
+          "MediaSourceRef": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "enum": ["drive"],
+                    "type": "string"
+                  },
+                  "node": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "node", "path"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "enum": ["reference"],
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "path"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "enum": ["reference_document"],
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "path"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "filename": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": ["thread_attachment"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "filename"],
+                "type": "object"
+              }
+            ]
+          },
           "ParticipantKind": {
             "enum": ["agent", "external_agent", "person", "node"],
             "type": "string"
@@ -77017,6 +80011,16 @@
               }
             ]
           },
+          "QueueItemInputValue": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MediaSourceRef"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          },
           "QueueItemSpec": {
             "additionalProperties": false,
             "properties": {
@@ -77027,12 +80031,11 @@
                 "items": {
                   "$ref": "#/components/schemas/EvidenceRequirement"
                 },
-                "maxItems": 64,
                 "type": "array"
               },
               "inputs": {
                 "items": {
-                  "type": "string"
+                  "$ref": "#/components/schemas/QueueItemInputValue"
                 },
                 "type": "array"
               },
@@ -79367,6 +82370,9 @@
                 },
                 "type": "array"
               },
+              "dreaming": {
+                "$ref": "#/components/schemas/View"
+              },
               "duty_id": {
                 "format": "uuid",
                 "type": ["string", "null"]
@@ -79390,6 +82396,7 @@
               }
             },
             "required": [
+              "dreaming",
               "node",
               "revision",
               "selection",
@@ -79496,6 +82503,62 @@
               }
             },
             "required": ["extraction_agent", "consolidation_agent", "route"],
+            "type": "object"
+          },
+          "View": {
+            "properties": {
+              "daily_calls": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "deferred": {
+                "type": ["string", "null"]
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "node_revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "remaining": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "route": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Route"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "tenant_default_revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "tenant_revision": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "enabled",
+              "revision",
+              "route",
+              "daily_calls",
+              "remaining",
+              "deferred",
+              "node_revision",
+              "tenant_revision",
+              "tenant_default_revision"
+            ],
             "type": "object"
           }
         },
@@ -79594,6 +82657,9 @@
                 },
                 "type": "array"
               },
+              "dreaming": {
+                "$ref": "#/components/schemas/View"
+              },
               "duty_id": {
                 "format": "uuid",
                 "type": ["string", "null"]
@@ -79617,6 +82683,7 @@
               }
             },
             "required": [
+              "dreaming",
               "node",
               "revision",
               "selection",
@@ -79724,6 +82791,62 @@
             },
             "required": ["extraction_agent", "consolidation_agent", "route"],
             "type": "object"
+          },
+          "View": {
+            "properties": {
+              "daily_calls": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "deferred": {
+                "type": ["string", "null"]
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "node_revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "remaining": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "route": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Route"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "tenant_default_revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "tenant_revision": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "enabled",
+              "revision",
+              "route",
+              "daily_calls",
+              "remaining",
+              "deferred",
+              "node_revision",
+              "tenant_revision",
+              "tenant_default_revision"
+            ],
+            "type": "object"
           }
         },
         "schema": {
@@ -79743,6 +82866,26 @@
     "responses": {
       "200": {
         "definitions": {
+          "ControlSource": {
+            "description": "The kind of actor that last changed a Run's control. It is shown to anyone\nwho can see the Run; the person and the reason are not.",
+            "oneOf": [
+              {
+                "description": "A Tenant Subject, or the Run's creation.",
+                "enum": ["tenant"],
+                "type": "string"
+              },
+              {
+                "description": "A Deployment Administrator's Safety Stop.",
+                "enum": ["deployment_administrator"],
+                "type": "string"
+              },
+              {
+                "description": "Aidash itself, such as the pause for an identity status outage.",
+                "enum": ["system"],
+                "type": "string"
+              }
+            ]
+          },
           "Departure": {
             "additionalProperties": false,
             "description": "One place where the Task Plan departs from a Playbook.",
@@ -79797,6 +82940,74 @@
               }
             },
             "required": ["key", "playbook", "description", "seat"],
+            "type": "object"
+          },
+          "InterventionKind": {
+            "enum": [
+              "context_unreducible",
+              "summary_allowance_exhausted",
+              "context_recovery",
+              "repeat_pause",
+              "authority_pause",
+              "media_route",
+              "outage_exhausted",
+              "external_agent_allowance",
+              "semantic_recovery",
+              "manual_pause",
+              "safety_stop",
+              "budget_stop",
+              "account_suspended",
+              "identity_status_unavailable",
+              "identity_disabled"
+            ],
+            "type": "string"
+          },
+          "InterventionProtection": {
+            "enum": ["none", "human", "safety", "budget"],
+            "type": "string"
+          },
+          "InterventionResolver": {
+            "enum": [
+              "run_control",
+              "budget_authority",
+              "send_input",
+              "conductor",
+              "decline_call",
+              "recompact",
+              "account_administrator"
+            ],
+            "type": "string"
+          },
+          "InterventionSummary": {
+            "description": "The only representation for lists, other Nodes and team notices.",
+            "properties": {
+              "intervention_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/InterventionKind"
+              },
+              "origin": {
+                "$ref": "#/components/schemas/ControlSource"
+              },
+              "protection": {
+                "$ref": "#/components/schemas/InterventionProtection"
+              },
+              "resolvers": {
+                "items": {
+                  "$ref": "#/components/schemas/InterventionResolver"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "intervention_id",
+              "kind",
+              "origin",
+              "protection",
+              "resolvers"
+            ],
             "type": "object"
           },
           "KanbanColumn": {
@@ -79951,6 +83162,13 @@
               "from_another_node": {
                 "default": false,
                 "type": "boolean"
+              },
+              "interventions": {
+                "description": "Only content-free summaries cross the Card boundary.",
+                "items": {
+                  "$ref": "#/components/schemas/InterventionSummary"
+                },
+                "type": "array"
               },
               "last_changed_at": {
                 "format": "date-time",
@@ -83489,5 +86707,1002 @@
     },
     "source": "server/src/apps/identity/views/tenant_administration.rs",
     "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "memory-grants-list",
+    "path": "/api/memory/grants",
+    "query_parameters": ["include_revoked", "run_id", "thread_id"],
+    "responses": {
+      "200": {
+        "definitions": {
+          "GrantListResponse": {
+            "properties": {
+              "grants": {
+                "items": {
+                  "$ref": "#/components/schemas/SharingGrantView"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["grants"],
+            "type": "object"
+          },
+          "SharingGrantView": {
+            "properties": {
+              "document_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "grant_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "granted_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "granted_by": {
+                "type": "string"
+              },
+              "node": {
+                "type": ["string", "null"]
+              },
+              "origin_run_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "revoked_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "scope_kind": {
+                "type": "string"
+              },
+              "source_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "source_kind": {
+                "type": ["string", "null"]
+              },
+              "source_revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "thread_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "title": {
+                "type": ["string", "null"]
+              }
+            },
+            "required": [
+              "grant_id",
+              "source_id",
+              "source_revision",
+              "source_kind",
+              "origin_run_id",
+              "thread_id",
+              "scope_kind",
+              "node",
+              "document_id",
+              "title",
+              "granted_by",
+              "granted_at",
+              "revoked_at"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/GrantListResponse"
+        }
+      }
+    },
+    "source": "server/src/apps/knowledge/views/memory.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "script-tool-effects",
+    "path": "/api/registry/{id}/{version}/script/effects",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
+          "ScriptEffectsResponse": {
+            "description": "Response body describing a Script tool version's Declared Effects and schemas.",
+            "properties": {
+              "bundled_app": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EntityRef"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "declared_effects": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "dependencies": {
+                "items": {
+                  "$ref": "#/components/schemas/ScriptToolDependency"
+                },
+                "type": "array"
+              },
+              "id": {
+                "type": "string"
+              },
+              "image": {
+                "type": ["string", "null"]
+              },
+              "input_schema": {},
+              "language": {
+                "$ref": "#/components/schemas/ScriptLanguage"
+              },
+              "output_schema": {},
+              "pure": {
+                "type": "boolean"
+              },
+              "replay": {
+                "$ref": "#/components/schemas/ScriptReplay"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "version",
+              "language",
+              "replay",
+              "declared_effects",
+              "pure",
+              "bundled_app",
+              "image",
+              "input_schema",
+              "output_schema",
+              "dependencies"
+            ],
+            "type": "object"
+          },
+          "ScriptLanguage": {
+            "description": "Supported implementation languages for Script tools (#1657 d2, d31).",
+            "enum": ["python", "shell", "typescript"],
+            "type": "string"
+          },
+          "ScriptReplay": {
+            "description": "Replay safety declared for a Script tool version (ADR 0106, #1657 d1).",
+            "enum": ["read_only", "idempotent", "unsafe"],
+            "type": "string"
+          },
+          "ScriptToolDependency": {
+            "description": "Pinned dependency lock bundle stored at registration time.",
+            "properties": {
+              "bundle_blob_ref": {
+                "type": "string"
+              },
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "ecosystem": {
+                "type": "string"
+              },
+              "lock_digest": {
+                "type": "string"
+              },
+              "tenant": {
+                "type": "string"
+              },
+              "tool_id": {
+                "type": "string"
+              },
+              "tool_version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "tenant",
+              "tool_id",
+              "tool_version",
+              "ecosystem",
+              "lock_digest",
+              "bundle_blob_ref",
+              "created_at"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/ScriptEffectsResponse"
+        }
+      }
+    },
+    "source": "server/src/apps/registry/views/script_tools.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "script-tool-invocations",
+    "path": "/api/registry/{id}/{version}/script/invocations",
+    "query_parameters": ["limit", "offset"],
+    "responses": {
+      "200": {
+        "definitions": {
+          "InvocationRecord": {
+            "description": "Stored audit record for one Script tool invocation.",
+            "properties": {
+              "caller_kind": {
+                "type": "string"
+              },
+              "duty_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "ended_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "error": {
+                "type": ["string", "null"]
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "idempotency_key": {
+                "type": ["string", "null"]
+              },
+              "image_digest": {
+                "type": "string"
+              },
+              "logs": {},
+              "node": {
+                "type": "string"
+              },
+              "replay": {
+                "$ref": "#/components/schemas/ScriptReplay"
+              },
+              "run_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "started_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "status": {
+                "$ref": "#/components/schemas/InvocationStatus"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "tenant": {
+                "type": "string"
+              },
+              "tool_id": {
+                "type": "string"
+              },
+              "tool_version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "tenant",
+              "node",
+              "tool_id",
+              "tool_version",
+              "run_id",
+              "task_id",
+              "duty_id",
+              "caller_kind",
+              "image_digest",
+              "idempotency_key",
+              "replay",
+              "status",
+              "error",
+              "logs",
+              "started_at",
+              "ended_at"
+            ],
+            "type": "object"
+          },
+          "InvocationStatus": {
+            "description": "Lifecycle state of one Script tool invocation (ADR 0106).",
+            "enum": [
+              "running",
+              "succeeded",
+              "failed",
+              "cancelled",
+              "uncertain"
+            ],
+            "type": "string"
+          },
+          "ScriptInvocationsResponse": {
+            "description": "Response body listing invocation audit records.",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "invocations": {
+                "items": {
+                  "$ref": "#/components/schemas/InvocationRecord"
+                },
+                "type": "array"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version", "invocations"],
+            "type": "object"
+          },
+          "ScriptReplay": {
+            "description": "Replay safety declared for a Script tool version (ADR 0106, #1657 d1).",
+            "enum": ["read_only", "idempotent", "unsafe"],
+            "type": "string"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/ScriptInvocationsResponse"
+        }
+      }
+    },
+    "source": "server/src/apps/registry/views/script_tools.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "script-tool-tests",
+    "path": "/api/registry/{id}/{version}/script/tests",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "ScriptTestsResponse": {
+            "description": "Response body listing deterministic example test receipts.",
+            "properties": {
+              "all_passed": {
+                "type": "boolean"
+              },
+              "id": {
+                "type": "string"
+              },
+              "tests": {
+                "items": {
+                  "$ref": "#/components/schemas/ScriptToolTestReceipt"
+                },
+                "type": "array"
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": ["id", "version", "all_passed", "tests"],
+            "type": "object"
+          },
+          "ScriptToolTestReceipt": {
+            "description": "Deterministic example test receipt stored for a Script tool version.",
+            "properties": {
+              "error": {
+                "type": ["string", "null"]
+              },
+              "name": {
+                "type": "string"
+              },
+              "output_digest": {
+                "type": ["string", "null"]
+              },
+              "passed": {
+                "type": "boolean"
+              },
+              "ran_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "tenant": {
+                "type": "string"
+              },
+              "tool_id": {
+                "type": "string"
+              },
+              "tool_version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "tenant",
+              "tool_id",
+              "tool_version",
+              "name",
+              "passed",
+              "output_digest",
+              "error",
+              "ran_at"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/ScriptTestsResponse"
+        }
+      }
+    },
+    "source": "server/src/apps/registry/views/script_tools.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "POST",
+    "name": "memory-grant-unshare",
+    "path": "/api/memory/grants/{grant}/unshare",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "UnshareResult": {
+            "properties": {
+              "grant_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "node": {
+                "type": ["string", "null"]
+              },
+              "rebuild_status": {
+                "type": "string"
+              },
+              "rebuilt_topics": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "revoked_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "scope_kind": {
+                "type": "string"
+              },
+              "source_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "source_revision": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "grant_id",
+              "source_id",
+              "source_revision",
+              "scope_kind",
+              "node",
+              "revoked_at",
+              "rebuilt_topics",
+              "rebuild_status"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/UnshareResult"
+        }
+      }
+    },
+    "source": "server/src/apps/knowledge/views/memory.rs",
+    "uuid_parameters": ["grant"]
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "script-tool-try",
+    "path": "/api/registry/{id}/{version}/script/try",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
+          "ScriptReplay": {
+            "description": "Replay safety declared for a Script tool version (ADR 0106, #1657 d1).",
+            "enum": ["read_only", "idempotent", "unsafe"],
+            "type": "string"
+          },
+          "TryScriptToolResponse": {
+            "description": "Response body for a direct \"try it\" Script tool dispatch.",
+            "properties": {
+              "agent": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "deduplicated": {
+                "type": "boolean"
+              },
+              "error": {
+                "type": ["string", "null"]
+              },
+              "image_digest": {
+                "type": "string"
+              },
+              "invocation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "logs": {},
+              "replay": {
+                "$ref": "#/components/schemas/ScriptReplay"
+              },
+              "status": {
+                "type": "string"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "thread_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "tool": {
+                "$ref": "#/components/schemas/EntityRef"
+              }
+            },
+            "required": [
+              "invocation_id",
+              "status",
+              "deduplicated",
+              "tool",
+              "agent",
+              "task_id",
+              "thread_id",
+              "replay",
+              "image_digest",
+              "error",
+              "logs"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/TryScriptToolResponse"
+        }
+      },
+      "202": {
+        "definitions": {
+          "EntityRef": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "version": {
+                "default": "latest",
+                "description": "Omit to select the newest stable version usable at the admission boundary.",
+                "type": "string"
+              }
+            },
+            "required": ["id", "version"],
+            "type": "object"
+          },
+          "ScriptReplay": {
+            "description": "Replay safety declared for a Script tool version (ADR 0106, #1657 d1).",
+            "enum": ["read_only", "idempotent", "unsafe"],
+            "type": "string"
+          },
+          "TryScriptToolResponse": {
+            "description": "Response body for a direct \"try it\" Script tool dispatch.",
+            "properties": {
+              "agent": {
+                "$ref": "#/components/schemas/EntityRef"
+              },
+              "deduplicated": {
+                "type": "boolean"
+              },
+              "error": {
+                "type": ["string", "null"]
+              },
+              "image_digest": {
+                "type": "string"
+              },
+              "invocation_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "logs": {},
+              "replay": {
+                "$ref": "#/components/schemas/ScriptReplay"
+              },
+              "status": {
+                "type": "string"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "thread_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "tool": {
+                "$ref": "#/components/schemas/EntityRef"
+              }
+            },
+            "required": [
+              "invocation_id",
+              "status",
+              "deduplicated",
+              "tool",
+              "agent",
+              "task_id",
+              "thread_id",
+              "replay",
+              "image_digest",
+              "error",
+              "logs"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/TryScriptToolResponse"
+        }
+      }
+    },
+    "source": "server/src/apps/registry/views/script_tools.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "memory-promotion-create",
+    "path": "/api/threads/{thread}/memory/promotions",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "NodeName": {
+            "description": "The identifier Aidash assigns to a Node, in the same form as a Tenant name:\n`<adjective>-<noun>-<8 random characters>`. Unique within its Deployment,\nnever changed and never reused.",
+            "type": "string"
+          },
+          "PromotionResult": {
+            "properties": {
+              "document_id": {
+                "format": "uuid",
+                "type": ["string", "null"]
+              },
+              "grant_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "granted_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "granted_by": {
+                "type": "string"
+              },
+              "reused": {
+                "type": "boolean"
+              },
+              "source_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "source_revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "synthesis_status": {
+                "type": "string"
+              },
+              "synthesized_topics": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "target": {
+                "$ref": "#/components/schemas/PromotionTarget"
+              },
+              "target_node": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/NodeName"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "topic": {
+                "type": "string"
+              },
+              "virtual_path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "grant_id",
+              "source_id",
+              "source_revision",
+              "document_id",
+              "virtual_path",
+              "topic",
+              "target",
+              "target_node",
+              "granted_by",
+              "granted_at",
+              "reused",
+              "synthesized_topics",
+              "synthesis_status"
+            ],
+            "type": "object"
+          },
+          "PromotionTarget": {
+            "description": "Destination scope for an opt-in Episode Promotion.\nDefaults to the source Run/Thread's Node.",
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["node"],
+                    "type": "string"
+                  },
+                  "node": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/NodeName"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": ["kind", "node"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["tenant"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/PromotionResult"
+        }
+      }
+    },
+    "source": "server/src/apps/knowledge/views/memory.rs",
+    "uuid_parameters": ["thread"]
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "memory-promotion-preview",
+    "path": "/api/threads/{thread}/memory/promotions/preview",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "NodeName": {
+            "description": "The identifier Aidash assigns to a Node, in the same form as a Tenant name:\n`<adjective>-<noun>-<8 random characters>`. Unique within its Deployment,\nnever changed and never reused.",
+            "type": "string"
+          },
+          "PromotionBlockReason": {
+            "description": "Content-free refusal reasons returned when direct Episode Promotion is blocked.\nNever leaks restricted source titles, paths, or bodies.",
+            "enum": [
+              "not_completed",
+              "not_personal_owner",
+              "remote_grant_run",
+              "duty_thread",
+              "shared_or_multi_party_thread",
+              "derived_card_thread",
+              "cross_thread_read",
+              "drive_read_dependency",
+              "memory_document_restricted",
+              "memory_document_scope_exceeds_target",
+              "memory_document_source_unavailable",
+              "legacy_memory_read",
+              "semantic_read",
+              "remote_read_dependency",
+              "external_call_dependency",
+              "app_data_read",
+              "source_revoked_or_restricted",
+              "transitive_run_dependency"
+            ],
+            "type": "string"
+          },
+          "PromotionPreview": {
+            "properties": {
+              "blocked_messages": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "blocked_reasons": {
+                "items": {
+                  "$ref": "#/components/schemas/PromotionBlockReason"
+                },
+                "type": "array"
+              },
+              "markdown": {
+                "type": "string"
+              },
+              "phase1_ready": {
+                "type": "boolean"
+              },
+              "promotable": {
+                "type": "boolean"
+              },
+              "source": {
+                "$ref": "#/components/schemas/PromotionSource"
+              },
+              "source_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "source_revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "target": {
+                "$ref": "#/components/schemas/PromotionTarget"
+              },
+              "target_node": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/NodeName"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "title": {
+                "type": "string"
+              },
+              "topic": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "source_id",
+              "source_revision",
+              "target",
+              "target_node",
+              "title",
+              "markdown",
+              "topic",
+              "phase1_ready",
+              "promotable",
+              "blocked_reasons",
+              "blocked_messages"
+            ],
+            "type": "object"
+          },
+          "PromotionSource": {
+            "description": "Completed personal Run or Deliverable eligible for opt-in Episode Promotion.",
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["run"],
+                    "type": "string"
+                  },
+                  "run_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "run_id"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["deliverable"],
+                    "type": "string"
+                  },
+                  "message_id": {
+                    "format": "uuid",
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "message_id"],
+                "type": "object"
+              }
+            ]
+          },
+          "PromotionTarget": {
+            "description": "Destination scope for an opt-in Episode Promotion.\nDefaults to the source Run/Thread's Node.",
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["node"],
+                    "type": "string"
+                  },
+                  "node": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/NodeName"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": ["kind", "node"],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "enum": ["tenant"],
+                    "type": "string"
+                  }
+                },
+                "required": ["kind"],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/PromotionPreview"
+        }
+      }
+    },
+    "source": "server/src/apps/knowledge/views/memory.rs",
+    "uuid_parameters": ["thread"]
   }
 ]
