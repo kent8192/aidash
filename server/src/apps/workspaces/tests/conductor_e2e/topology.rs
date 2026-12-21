@@ -4068,7 +4068,7 @@ async fn a_conductor_notice_reaches_a_busy_conductor_once_the_row_is_free(
 		&scenario.token,
 		"PUT",
 		&format!("/api/threads/{card_id}/queues/reviews/limit"),
-		json!({"expected_revision":0,"max_concurrency":1,"why_limit":"Share one source reader."}),
+		json!({"expected_revision":0,"max_concurrency":2,"why_limit":"Run both reviews concurrently."}),
 	)
 	.await;
 	assert_eq!(status, 200, "{result}");
@@ -4100,33 +4100,104 @@ async fn a_conductor_notice_reaches_a_busy_conductor_once_the_row_is_free(
 				break;
 			}
 			Ok(Ok(true)) => {}
-			Ok(Ok(false)) => tokio::time::sleep(Duration::from_millis(200)).await,
+			Ok(Ok(false)) => {
+				let reviewed_both = {
+					let requests = scenario.requests.lock().unwrap();
+					let messages: Vec<String> = requests
+						.iter()
+						.map(|request| request["messages"].to_string())
+						.collect();
+					messages.iter().any(|m| m.contains("Draft from lead-a."))
+						&& messages.iter().any(|m| m.contains("Draft from lead-b."))
+				};
+				if reviewed_both {
+					break;
+				}
+				tokio::time::sleep(Duration::from_millis(200)).await;
+			}
 			Ok(Err(error)) => escaped.push(error.to_string()),
 		}
-		let queue = &review_queue(&scenario, &card_id).await["work_queues"][0];
-		if queue["completed"] == 2 {
-			break;
-		}
 	}
-	let while_held = review_queue(&scenario, &card_id).await["work_queues"][0].clone();
-	let reached = conductor_queue_deliveries(&scenario, &card_id, "reviews").await;
-	holder.rollback().await.unwrap();
-	assert!(
-		!blocked,
-		"a worker step waited on the held Conductor row: {while_held}"
-	);
+	assert!(!blocked, "a worker step waited on the held Conductor row");
 	assert!(
 		escaped.is_empty(),
 		"a refusal escaped a worker step: {escaped:?}"
 	);
+	let before_settle = review_queue(&scenario, &card_id).await["work_queues"][0].clone();
+	assert_eq!(
+		before_settle["total"], 2,
+		"both items must be enqueued while Conductor row is held: {before_settle}"
+	);
+	assert!(
+		before_settle["items"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.all(|item| item["child_task_id"].is_string()),
+		"both distinct items must have started while Conductor row is held: {before_settle}"
+	);
+	{
+		let requests = scenario.requests.lock().unwrap();
+		let messages: Vec<String> = requests
+			.iter()
+			.map(|request| request["messages"].to_string())
+			.collect();
+		assert!(
+			messages.iter().any(|m| m.contains("Draft from lead-a."))
+				&& messages.iter().any(|m| m.contains("Draft from lead-b.")),
+			"both reviewers must have run before releasing the Conductor lock"
+		);
+	}
+
+	// Induce and assert the exact busy-Conductor 55P03 refusal while the Run
+	// row is still locked, then verify the ordinary evaluation pass swallows
+	// that transient refusal without blocking or losing either item (ADR 0215).
+	let card_uuid = Uuid::parse_str(&card_id).unwrap();
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let contention = tokio::time::timeout(
+		Duration::from_secs(10),
+		Box::pin(
+			aidash_server::authorization::services::execution::testing::work_queue_settle_ready_items(
+				&scenario.runtime,
+				&scope,
+				card_uuid,
+				true,
+			),
+		),
+	)
+	.await
+	.expect("settlement waited on the held Conductor row")
+	.expect_err("settlement must refuse with 55P03 while Conductor row is held");
+	assert!(
+		contention.has_database_code("55P03"),
+		"expected 55P03 lock_not_available on busy Conductor Run, got: {contention:?}"
+	);
+	tokio::time::timeout(
+		Duration::from_secs(10),
+		aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass(
+			&scenario.runtime,
+			Utc::now(),
+		),
+	)
+	.await
+	.expect("evaluation pass waited on the held Conductor row")
+	.unwrap();
+
+	let while_held = review_queue(&scenario, &card_id).await["work_queues"][0].clone();
+	let reached = conductor_queue_deliveries(&scenario, &card_id, "reviews").await;
+	holder.rollback().await.unwrap();
 	assert!(
 		reached.is_empty(),
 		"delivered to Conductor through a held row: {reached:?}"
 	);
 	assert_eq!(
-		(&while_held["failed"], &while_held["cancelled"]),
-		(&json!(0), &json!(0)),
-		"a busy Conductor lost a review: {while_held}"
+		(
+			&while_held["completed"],
+			&while_held["failed"],
+			&while_held["cancelled"],
+		),
+		(&json!(0), &json!(0), &json!(0)),
+		"a busy Conductor lost or prematurely settled a review: {while_held}"
 	);
 
 	// The ordinary owner retry delivers each held Conductor notice once.
