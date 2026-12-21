@@ -28,7 +28,7 @@ pub struct Handshake {
 	pub acp: AcpManifest,
 }
 
-pub struct Failure(pub StatusCode, pub Refusal);
+pub struct Failure(pub StatusCode, pub Box<Refusal>);
 impl IntoResponse for Failure {
 	fn into_response(self) -> Response {
 		let code = serde_json::json!(self.1.code);
@@ -127,9 +127,13 @@ fn routes(p: Plane) -> Router {
 	] {
 		app = app.route(path, any(dispatch).layer(DefaultBodyLimit::max(16 << 20)));
 	}
-	app.fallback(|| async { StatusCode::NOT_FOUND })
-		.layer(axum::middleware::from_fn(boundary))
-		.with_state(p)
+	app.route(
+		"/v2/document-jobs",
+		post(dispatch).layer(DefaultBodyLimit::max(23 << 20)),
+	)
+	.fallback(|| async { StatusCode::NOT_FOUND })
+	.layer(axum::middleware::from_fn(boundary))
+	.with_state(p)
 }
 
 async fn boundary(req: Request, next: axum::middleware::Next) -> Response {
@@ -162,3 +166,42 @@ async fn boundary(req: Request, next: axum::middleware::Next) -> Response {
 	.await
 	.unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
+
+mod admission;
+mod allocation;
+mod base_transfer;
+mod controller;
+mod execution_pod;
+mod external_agent;
+mod guest;
+mod isolated;
+mod journal;
+mod task_pods;
+use aidash_runner_protocol::ExecutionPodErrorCode;
+pub use controller::Controller;
+
+fn refusal(status: StatusCode, code: ExecutionPodErrorCode, message: &str) -> Failure {
+	Failure(
+		status,
+		Box::new(Refusal {
+			code,
+			message: message.into(),
+			detail: None,
+		}),
+	)
+}
+fn bad() -> Failure {
+	refusal(
+		StatusCode::BAD_REQUEST,
+		ExecutionPodErrorCode::InvalidRequest,
+		"Invalid Runner request",
+	)
+}
+fn unavailable() -> Failure {
+	refusal(
+		StatusCode::SERVICE_UNAVAILABLE,
+		ExecutionPodErrorCode::PodUnavailable,
+		"Runner evidence unavailable",
+	)
+}
+pub use controller::runner_manifest;

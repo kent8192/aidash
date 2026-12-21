@@ -112,11 +112,11 @@ impl ControlPlane for Controller {
 		if parts.uri.path() == "/v2/refuse" {
 			return Err(Failure(
 				axum::http::StatusCode::CONFLICT,
-				Refusal {
+				Box::new(Refusal {
 					code: aidash_runner_protocol::error::ExecutionPodErrorCode::StaleGeneration,
 					message: "placement retired".into(),
 					detail: None,
-				},
+				}),
 			));
 		}
 		if (parts.uri.path() == "/v2/document-jobs"
