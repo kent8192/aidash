@@ -3307,4 +3307,134 @@ mod tests {
 		});
 		drop(supervisors);
 	}
+
+	async fn try_exclusive_gate_lock(owner_url: &str) -> bool {
+		let mut conn = sqlx::PgConnection::connect(owner_url).await.unwrap();
+		sqlx::query("BEGIN").execute(&mut conn).await.unwrap();
+		let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+			.bind(crate::database::visibility::GATE_KEY)
+			.fetch_one(&mut conn)
+			.await
+			.unwrap();
+		sqlx::query("ROLLBACK").execute(&mut conn).await.unwrap();
+		acquired
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn cancelled_child_during_visibility_check_in_retains_hold_until_rollback(
+		#[future] database: DatabaseFixture,
+	) {
+		let db = database.await;
+		let _serial = test_lock().await;
+		let scope = db.tenant("acme").await;
+		let raw_pool = db.pool().await;
+		let proxy = crate::database::native::tests::DelayProxy::start(&db.url).await;
+		let proxied_pool = crate::database::native::Pool::from(
+			crate::database::runtime::connect(&proxy.url, 4)
+				.await
+				.unwrap()
+				.into_postgres()
+				.unwrap(),
+		);
+		let supervisor = aidash_application::task_group::DrainSupervisor::new(1);
+		let baseline = in_flight_count();
+		let epoch_ready = Arc::new(tokio::sync::Notify::new());
+		let child_epoch_ready = Arc::clone(&epoch_ready);
+		let proceed = Arc::new(tokio::sync::Notify::new());
+		let child_proceed = Arc::clone(&proceed);
+		let begin_entered = Arc::new(tokio::sync::Notify::new());
+		let child_begin_entered = Arc::clone(&begin_entered);
+
+		let child_raw_pool = raw_pool.clone();
+		let child: std::pin::Pin<Box<dyn Future<Output = crate::Result<()>> + Send + 'static>> =
+			Box::pin(async move {
+				let _epoch = crate::database::visibility::VisibilityEpoch::begin_on_pool(
+					&child_raw_pool,
+					"wave8_cancel_open",
+				)
+				.await?;
+				child_epoch_ready.notify_one();
+				child_proceed.notified().await;
+				child_begin_entered.notify_one();
+				// Blocks inside `Bounded::start -> visibility::check_in -> gate_row()`
+				// after acquiring the shared GATE_KEY advisory lock, before `stage_events`
+				// or `begin()` returns.
+				let _tx = proxied_pool.begin(&scope).await?;
+				Ok(())
+			});
+
+		let mut parent = Box::pin(crate::database::provider_io::join_isolated_under(
+			&supervisor,
+			[child],
+		));
+		assert!(futures_util::poll!(&mut parent).is_pending());
+		tokio::time::timeout(Duration::from_secs(5), epoch_ready.notified())
+			.await
+			.expect("child must open VisibilityEpoch before gate block");
+
+		// Hold ACCESS EXCLUSIVE on public.atomic_gate so `visibility::check_in`
+		// acquires the shared GATE_KEY advisory lock and then blocks reading the row.
+		let mut blocker = db.owner_connection.begin().await.unwrap();
+		blocker
+			.execute(
+				"LOCK TABLE public.atomic_gate IN ACCESS EXCLUSIVE MODE",
+				vec![],
+			)
+			.await
+			.unwrap();
+		proceed.notify_one();
+		tokio::time::timeout(Duration::from_secs(5), begin_entered.notified())
+			.await
+			.expect("child must enter proxied_pool.begin()");
+
+		tokio::time::timeout(Duration::from_secs(5), async {
+			while try_exclusive_gate_lock(&db.owner_url).await {
+				tokio::time::sleep(Duration::from_millis(15)).await;
+			}
+		})
+		.await
+		.expect("visibility::check_in must acquire the shared GATE_KEY lock while blocked");
+
+		// Pause physical rollback bytes on the wire and cancel the child right
+		// inside `visibility::check_in`, before `begin()` ever returns.
+		let pause = proxy.pause().await;
+		drop(parent);
+		blocker.rollback().await.unwrap();
+
+		tokio::time::timeout(Duration::from_secs(2), async {
+			while in_flight_count() == baseline {
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.expect("cancelling during visibility::check_in must register IN_FLIGHT hold");
+		assert_eq!(in_flight_count(), baseline + 1);
+		assert!(
+			!try_exclusive_gate_lock(&db.owner_url).await,
+			"shared visibility-gate lock must stay held while rollback is paused on the wire"
+		);
+
+		let mut drain = Box::pin(supervisor.abort_and_drain());
+		assert!(
+			tokio::time::timeout(Duration::from_millis(250), &mut drain)
+				.await
+				.is_err(),
+			"abort_and_drain must stay pending until visibility::check_in rollback finishes"
+		);
+		assert_eq!(supervisor.active_count(), 1);
+
+		drop(pause);
+		let drained = tokio::time::timeout(Duration::from_secs(5), drain)
+			.await
+			.expect("drain must complete once physical rollback finishes");
+		assert_eq!(supervisor.next_generation(drained).unwrap().generation(), 2);
+		assert_eq!(supervisor.active_count(), 0);
+		assert_eq!(in_flight_count(), baseline);
+		assert!(
+			try_exclusive_gate_lock(&db.owner_url).await,
+			"shared visibility-gate lock must release immediately after drain"
+		);
+		raw_pool.close().await;
+	}
 }

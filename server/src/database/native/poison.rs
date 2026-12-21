@@ -150,8 +150,15 @@ fn framework(error: crate::Error) -> FrameworkError {
 
 impl Remembering {
 	pub(in crate::database) fn new(inner: Box<dyn TransactionExecutor>) -> Self {
+		Self::new_with_disposal(inner, None)
+	}
+
+	pub(in crate::database) fn new_with_disposal(
+		inner: Box<dyn TransactionExecutor>,
+		disposal: Option<crate::database::disposal::PendingDisposal>,
+	) -> Self {
 		Self {
-			disposal: None,
+			disposal,
 			inner,
 			publication_started: None,
 			status: Default::default(),
@@ -171,10 +178,11 @@ impl Remembering {
 		&mut self,
 		mode: Mode,
 		probe_options: &Arc<sqlx::postgres::PgConnectOptions>,
+		already_identified: bool,
 	) -> Result<()> {
 		use reinhardt::db::orm::execution::convert_values;
 		use reinhardt::query::{PostgresQueryBuilder, Query, QueryStatementBuilder};
-		if crate::database::disposal::should_track() {
+		if !already_identified && crate::database::disposal::should_track() {
 			// Identify the physical backend instead of a session GUC because
 			// PostgreSQL reverts `set_config(..., false)` on ROLLBACK.
 			let mut select = Query::select();
