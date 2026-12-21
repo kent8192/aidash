@@ -7,7 +7,9 @@ The Runner journal keeps the execution controllers' operations only.
 """
 
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 import re
 import subprocess
 import sys
@@ -15,6 +17,7 @@ import time
 from pathlib import Path
 from uuid import UUID, uuid5
 
+from helper_protocol import BINARY, execution_container, release, rust_pod, verify_pod
 from runner_log import get_logger
 
 log = get_logger('task_pods')
@@ -232,7 +235,8 @@ class TaskBackend:
                             lease_expires_at=deadline, now=int(now),
                         )
                 guard = base_command(
-                    'fenced-exec', json.dumps(self.binding, sort_keys=True), str(deadline)
+                    'fenced-exec', json.dumps(self.binding, sort_keys=True), str(deadline),
+                    static=arguments[split] == BINARY,
                 )
                 arguments = arguments[:split] + guard + arguments[split:]
         return arguments, bundle
@@ -330,6 +334,13 @@ class TaskPods:
         self.infeasible_seen = set()
         self.storage_samples = {}
         self.storage_lock = threading.Lock()
+        # Keep helper manifest verification off the observation/watch path and key
+        # cached results to the exact Pod incarnation and helper release.
+        self.helper_verify_lock = threading.Lock()
+        self.helper_verifications = {}
+        self.helper_verify_futures = {}
+        self.helper_verify_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix='helper-verify')
+        self.helper_verify_timeout = 10
         self.watch = TaskPodWatch(runner)
 
     # Leases -----------------------------------------------------------------
@@ -1701,6 +1712,74 @@ class TaskPods:
                 return 'resize_deferred'
         return None
 
+    def _helper_verification_key(self, pod, config):
+        meta = pod.get('metadata', {})
+        container = execution_container(pod)
+        statuses = pod.get('status', {}).get('containerStatuses', [])
+        status = next((c for c in statuses if c.get('name') == 'execution'), {})
+        required = config.get('required_helper_capabilities', ())
+        required_key = tuple(sorted(required)) if isinstance(required, (list, tuple, set, frozenset)) else str(required)
+        return (
+            meta.get('name'),
+            meta.get('uid'),
+            container.get('image'),
+            status.get('image') or '',
+            status.get('imageID') or '',
+            rust_pod(pod),
+            config.get('helper_image'),
+            config.get('helper_base_abi', os.getenv('AIDASH_HELPER_BASE_ABI', 'python')),
+            required_key,
+        )
+
+    def _run_helper_verification(self, key, pod, config):
+        state = ('error', 'helper verification aborted')
+        try:
+            verify_pod(self.runner, config, pod, timeout=self.helper_verify_timeout)
+            state = ('verified', None)
+        except Exception as error:
+            log.warning('Task Pod helper verification failed: ' + str(error))
+            kind = 'refused' if isinstance(error, ValueError) and not isinstance(error, json.JSONDecodeError) else 'error'
+            state = (kind, str(error))
+        finally:
+            with self.helper_verify_lock:
+                self.helper_verifications[key] = state
+                self.helper_verify_futures.pop(key, None)
+
+    def helper_verification_status(self, pod, config):
+        """Return non-blocking incarnation-bound helper verification status."""
+        if not rust_pod(pod):
+            try:
+                verify_pod(self.runner, config, pod)
+                return 'verified', None
+            except Exception as error:
+                log.warning('Task Pod helper verification failed: ' + str(error))
+                kind = 'refused' if isinstance(error, ValueError) and not isinstance(error, json.JSONDecodeError) else 'error'
+                return kind, str(error)
+        key = self._helper_verification_key(pod, config)
+        with self.helper_verify_lock:
+            state = self.helper_verifications.get(key)
+            if state is not None and state[0] == 'verified':
+                return state
+            existing = self.helper_verify_futures.get(key)
+            if existing is None or existing.done():
+                self.helper_verify_futures[key] = self.helper_verify_pool.submit(
+                    self._run_helper_verification, key, pod, dict(config))
+            return state if state is not None else ('pending', None)
+
+    def wait_helper_verifications(self, timeout=5.0):
+        """Wait for currently scheduled helper verification jobs (used in tests)."""
+        with self.helper_verify_lock:
+            futures = list(self.helper_verify_futures.values())
+        for future in futures:
+            future.result(timeout=timeout)
+
+    def _prune_helper_verifications(self, present):
+        with self.helper_verify_lock:
+            stale = [key for key in self.helper_verifications
+                     if present.get(key[0]) != key[1]]
+            for key in stale:
+                self.helper_verifications.pop(key, None)
+
     def service(self, live, now=None):
         """Apply D13 (readiness deadline) and D4-D6 (resize) each tick."""
         now = time.time() if now is None else now
@@ -2013,6 +2092,7 @@ def select_image_source(runner, config):
     from uuid import uuid4
 
     name = 'aidash-image-probe-' + uuid4().hex[:16]
+    static = release(config)[0] == 'rust'
     image = config['helper_image']
     probe = {
         'apiVersion': 'v1',
@@ -2031,7 +2111,7 @@ def select_image_source(runner, config):
                 {
                     'name': 'probe',
                     'image': image,
-                    'command': [
+                    'command': [BINARY, 'probe', 'image-volume', '/image'] if static else [
                         'python3',
                         '-I',
                         '-c',
@@ -2174,6 +2254,11 @@ def prepare_node_cache(backend, config, pod_name, settings, check_startup):
             requested_pod_generation=settings['placement']['pod_generation'],
             pod_uid=pod['metadata']['uid'],
         )
+    from execution_pod import ExecutionPodError
+    try:
+        verify_pod(backend.runner, config, pod)
+    except (ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as error:
+        raise ExecutionPodError('admission_unverified', str(error)) from error
     node = pod['spec']['nodeName']
     args = guard_on_node(backend, node)
     binding = settings['placement']

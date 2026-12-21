@@ -9,18 +9,17 @@
 Each action prints one JSON document to stdout and never echoes the storage state or the token
 anywhere else. Errors are short messages on stderr with exit status 1.
 """
-import importlib.util
 import json
 import os
 import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from mcp_bridge import load_mcp_session  # noqa: E402
 import tabs  # noqa: E402
 import tokens  # noqa: E402
 
 LIMIT = 4 * 1048576
-SESSION_MODULE = os.environ.get('AIDASH_MCP_SESSION_MODULE', '/.aidash-helpers/mcp_session.py')
 STATE_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'state.mjs')
 
 
@@ -60,13 +59,6 @@ def status(run_id):
 
 def cdp_port(run_id):
     return status(run_id)['cdp_port']
-
-
-def load_mcp_session():
-    spec = importlib.util.spec_from_file_location('aidash_mcp_session', SESSION_MODULE)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 def tool_result(message):

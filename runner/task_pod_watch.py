@@ -451,6 +451,11 @@ class TaskPodWatch:
         with self.lock:
             claims = {(item.get('metadata') or {}).get('name'): item
                       for item in self.objects['volumes'].values()}
+            task_pods = getattr(self.runner, 'task_pods', None)
+            if task_pods is not None and hasattr(task_pods, '_prune_helper_verifications'):
+                present = {(pod.get('metadata') or {}).get('name'): (pod.get('metadata') or {}).get('uid')
+                           for pod in self.objects['pods'].values()}
+                task_pods._prune_helper_verifications(present)
             pods = []
             for pod in self.objects['pods'].values():
                 row = self._pod_row(pod, claims)
@@ -472,6 +477,7 @@ class TaskPodWatch:
                 'nodes': sorted(nodes, key=_row_order)}
 
     def _pod_row(self, pod, claims):
+        from helper_protocol import LEGACY_HELPER_PROTOCOL, protocol_supported
         from task_pods import TaskPods
 
         if self._excluded(pod) or ended(pod):
@@ -487,6 +493,17 @@ class TaskPodWatch:
         else:
             ready = any(c.get('type') == 'Ready' and c.get('status') == 'True'
                         for c in status.get('conditions') or [])
+        ready = ready and not meta.get('deletionTimestamp')
+        if ready and not protocol_supported((meta.get('annotations') or {}).get(
+                'aidash.run/helper-protocol', LEGACY_HELPER_PROTOCOL)):
+            ready = False
+        if ready:
+            task_pods = getattr(self.runner, 'task_pods', None)
+            execution_pods = getattr(self.runner, 'execution_pods', None)
+            if task_pods is not None and execution_pods is not None and hasattr(task_pods, 'helper_verification_status'):
+                verification, _ = task_pods.helper_verification_status(pod, execution_pods.config)
+                if verification != 'verified':
+                    ready = False
         claim = claims.get(claim_name_of(pod))
         return {
             'pod_id': pod_id,
@@ -495,7 +512,7 @@ class TaskPodWatch:
             'task_generation': task_generation,
             'uid': meta.get('uid'),
             'node': (pod.get('spec') or {}).get('nodeName'),
-            'ready': ready and not meta.get('deletionTimestamp'),
+            'ready': ready,
             'claim_uid': ((claim or {}).get('metadata') or {}).get('uid'),
             'reservation': TaskPods._reservation_reading(pod),
             'capacity': TaskPods._capacity_reading(pod),

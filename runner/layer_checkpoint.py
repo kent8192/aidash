@@ -240,7 +240,9 @@ def archive_command(controller, name, stint, action="read-layer"):
     manifest = json.dumps(binding, sort_keys=True)
     reader = 'layer-read-' + stint
     claim = controller.config['claim_name']
+    from helper_protocol import BINARY, release
     config = controller.config
+    static = release(config)[0] == 'rust'
     claim_obj = controller._get('pvc', claim)
     if claim_obj is None:
         # The Layer bytes are already gone (for example an operator deleted the
@@ -278,7 +280,7 @@ def archive_command(controller, name, stint, action="read-layer"):
                 {
                     'name': 'reader',
                     'image': config['helper_image'],
-                    'command': ['sleep', '1850'],
+                    'command': [BINARY, 'checkpoint', 'wait', '1850'] if static else ['sleep', '1850'],
                     'env': [{'name': 'AIDASH_CHECKPOINT_PLACEMENT', 'value': manifest}],
                     'resources': {'limits': {'cpu': '250m', 'memory': '128Mi'}},
                     'securityContext': {
@@ -304,7 +306,9 @@ def archive_command(controller, name, stint, action="read-layer"):
             volume.get('persistentVolumeClaim', {}).get('readOnly') is True
             for volume in old.get('spec', {}).get('volumes', []) if volume.get('name') == 'layer'
         )
-        if old['metadata'].get('annotations', {}).get(
+        containers = old.get('spec', {}).get('containers', [])
+        stale_base = containers and containers[0].get('image') != config['helper_image']
+        if stale_base or old['metadata'].get('annotations', {}).get(
             'aidash.run/task-placement'
         ) != manifest or old.get('status', {}).get('phase') in ('Failed', 'Succeeded') or legacy_claim_mount:
             backend.kube(['delete', 'pod', reader, '--wait=true'])
@@ -323,9 +327,7 @@ def archive_command(controller, name, stint, action="read-layer"):
                 '-c',
                 'reader',
                 '--',
-                'python3',
-                '-I',
-                '/opt/aidash/layer_checkpoint.py',
+                *([BINARY, 'checkpoint'] if static else ['python3', '-I', '/opt/aidash/layer_checkpoint.py']),
                 action,
                 manifest,
                 str(int(time.time()) + READER_START_SECONDS),

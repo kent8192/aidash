@@ -3,7 +3,8 @@ from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor
 from subprocess import TimeoutExpired
 from threading import Lock, RLock, Thread
-from helper_protocol import HELPER_PROTOCOL, LEGACY_HELPER_PROTOCOL, protocol_supported
+from helper_protocol import (BINARY, HELPER_PROTOCOL, LEGACY_HELPER_PROTOCOL, protocol_supported,
+                             release, rust_pod, verify_pod)
 from runner_log import get_logger, logfmt
 
 log = get_logger('execution_pod')
@@ -93,7 +94,18 @@ def helper_command(*args):
     return [*HELPER_PYTHON, '/.aidash-helpers/sandbox_v2.py', *args]
 
 
-def base_command(*args):
+def prepare_command(static):
+    if static:
+        return [BINARY, 'prepare']
+    return ['python3', '-I', '-c',
+            "import runpy, sys; from pathlib import Path; "
+            "Path('/opt/aidash/system_changes.py').is_file() or sys.exit(78); "
+            "runpy.run_path('/opt/aidash/prepare_helpers.py', run_name='__main__')"]
+
+
+def base_command(*args, static=False):
+    if static:
+        return [BINARY, *args]
     # A Deployment may keep its previous, digest-pinned base during a Runner
     # upgrade. Its immutable mount still has the legacy startup entry point.
     bootstrap = (
@@ -111,11 +123,13 @@ def chroot_helper_command(*args):
     return helper_command('chroot', *args)
 
 
-def guest_helper_command(module, *args, guest_python=False):
+def guest_helper_command(module, *args, guest_python=False, static=False):
     """Run a trusted session client inside the reduced guest process."""
     from pathlib import Path
+    if static and module == 'mcp_session':
+        return [BINARY, 'mcp', *args]
     source = Path(__file__).with_name(module + '.py').read_text(encoding='utf-8')
-    return [*(['python3', '-I'] if guest_python else HELPER_PYTHON), '-c', source, *args]
+    return [*(['python3', '-I'] if (guest_python or static) else HELPER_PYTHON), '-c', source, *args]
 
 
 def verify_adopted_result(result, key):
@@ -358,6 +372,7 @@ def execution_manifests(settings, config):
     if settings.get('shared_pod', False) is not False:
         raise ValueError('Shared Task Pod isolation has not been verified')
     name = scratch_resource_name(settings['scratch_space_id'])
+    static = release(config)[0] == 'rust'
     for image in (settings['image'], config['helper_image']):
         if not isinstance(image, str) or not re.search(r'@sha256:[0-9a-f]{64}$', image):
             raise ValueError('execution and helper images must be digest pinned')
@@ -440,15 +455,12 @@ def execution_manifests(settings, config):
                'resources': {'requests': start, 'limits': capacity},
                'initContainers': [
                    {'name': 'helpers', 'image': config['helper_image'],
-                    'command': ['python3', '-I', '-c',
-                                "import runpy, sys; from pathlib import Path; "
-                                "Path('/opt/aidash/system_changes.py').is_file() or sys.exit(78); "
-                                "runpy.run_path('/opt/aidash/prepare_helpers.py', run_name='__main__')"],
+                    'command': prepare_command(static),
                     'securityContext': init_security, 'resources': storage,
                     'volumeMounts': [{'name': 'helpers', 'mountPath': '/helpers'},
                                      {'name': 'scratch', 'mountPath': '/scratch-system'}]},
                    {'name': 'image-root', 'image': settings['image'],
-                    'command': base_command('image-environment'), 'terminationMessagePolicy': 'FallbackToLogsOnError',
+                    'command': base_command('image-environment', static=static), 'terminationMessagePolicy': 'FallbackToLogsOnError',
                     'env': [{'name': key, 'value': ''} for key in ('LD_PRELOAD', 'LD_AUDIT', 'LD_LIBRARY_PATH', 'PYTHONPATH', 'PYTHONHOME')] +
                            [{'name': 'AIDASH_IMAGE_ID', 'value': settings['image']}],
                     'securityContext': init_security, 'resources': storage,
@@ -456,8 +468,8 @@ def execution_manifests(settings, config):
                                      {'name': 'helpers', 'mountPath': '/.aidash-helpers', 'readOnly': True}]},
                ],
                'containers': [{'name': 'execution', 'image': config['helper_image'],
-                               'command': base_command('bootstrap'), 'terminationMessagePolicy': 'FallbackToLogsOnError',
-                               'readinessProbe': {'exec': {'command': base_command('ready')},
+                               'command': base_command('bootstrap', static=static), 'terminationMessagePolicy': 'FallbackToLogsOnError',
+                               'readinessProbe': {'exec': {'command': base_command('ready', static=static)},
                                                   'periodSeconds': 2, 'timeoutSeconds': 5},
                                'env': [{'name': 'AIDASH_DOCKER_ENABLED', 'value': str(docker).lower()},
                                        {'name': 'AIDASH_POD_UID',
@@ -1472,8 +1484,9 @@ class ExecutionPodController:
                     if len(container_id) != 64:
                         continue
                     if container_name == 'helpers':
-                        waiting = self.backend.kube(['exec', name, '-c', 'helpers', '--', 'python3', '-c',
-                            "from pathlib import Path;raise SystemExit(not Path('/helpers/.guard-waiting').is_file())"],
+                        waiting = self.backend.kube(['exec', name, '-c', 'helpers', '--'] +
+                            ([BINARY, 'prepare', 'guard-waiting'] if rust_pod(pod) else ['python3', '-c',
+                            "from pathlib import Path;raise SystemExit(not Path('/helpers/.guard-waiting').is_file())"]),
                             check=False)
                         if waiting.returncode:
                             continue
@@ -1482,10 +1495,11 @@ class ExecutionPodController:
                     self._record_guard(pod, container_name, container_id, epoch, host_evidence=evidence,
                                        scratch_space_id=settings.get('scratch_space_id'))
                     if container_name == 'helpers':
-                        self.backend.kube(['exec', name, '-c', 'helpers', '--', 'python3', '-c',
+                        self.backend.kube(['exec', name, '-c', 'helpers', '--'] +
+                                          ([BINARY, 'prepare', 'guard-ready', str(limit)] if rust_pod(pod) else ['python3', '-c',
                                            "from pathlib import Path;import sys;"
                                            "p=Path('/helpers/.guard-ready');"
-                                           "t=p.with_suffix('.tmp');t.write_text(sys.argv[1]);t.replace(p)", str(limit)])
+                                           "t=p.with_suffix('.tmp');t.write_text(sys.argv[1]);t.replace(p)", str(limit)]))
                     return
                 time.sleep(.2)
             refusal = self._claim_refusal(claim_name)
@@ -1529,10 +1543,17 @@ class ExecutionPodController:
                            scratch_space_id=settings.get('scratch_space_id'))
         return container_id, epoch, evidence, limit
 
+    def _verify_helper(self, pod):
+        try:
+            return verify_pod(getattr(self.backend, 'runner', self.backend), self.config, pod)
+        except (ValueError, KeyError, RuntimeError, TimeoutExpired) as error:
+            raise ExecutionPodError('admission_unverified', str(error)) from error
+
     def _verify_running_pod(self, name, settings):
         import json
         pod = self._get('pod', name)
         container_id, epoch, evidence, limit = self._verify_execution_guard(pod, settings)
+        self._verify_helper(pod)
         mode = 'docker' if settings['docker_enabled'] else 'normal'
         from user_probe import FORK_PROBE_LIMIT
         root = '/scratch-system/image-root/rootfs'
@@ -1605,8 +1626,9 @@ class ExecutionPodController:
                      'except OSError:ok=False\n'
                      'print(json.dumps({"connected":ok}))')
             def connect(target, container, ip):
-                result = self.backend.kube(['exec', target, '-c', container, '--',
-                                            'python3', '-I', '-c', probe, ip, str(port)])
+                static = rust_pod(pod) if container == 'execution' else release(self.config)[0] == 'rust'
+                prefix = [BINARY, 'network-canary', 'connect'] if static else ['python3', '-I', '-c', probe]
+                result = self.backend.kube(['exec', target, '-c', container, '--', *prefix, ip, str(port)])
                 return json.loads(result.stdout)['connected']
             if connect(name, 'execution', '127.0.0.1') is not True:
                 raise ValueError('ingress listener positive control unavailable')
@@ -1643,6 +1665,12 @@ class ExecutionPodController:
         nonce = uuid.uuid4().hex
         policy, canary = network_canary_manifests(self.config, pod['spec']['nodeName'], nonce)
         canary_name = canary['metadata']['name']
+
+        def canary_exec(action, source, *args):
+            prefix = ([BINARY, 'network-canary', action] if release(self.config)[0] == 'rust'
+                      else ['python3', '-I', '-c', source])
+            return self.backend.kube(['exec', canary_name, '-c', 'canary', '--', *prefix, *args])
+
         pod_name = pod['metadata']['name']
         listener = None
         try:
@@ -1676,24 +1704,21 @@ for n in ("peer","node","metadata","internet","gateway"):
 try:r["peer"]=r["peer"] and urllib.request.urlopen("http://127.0.0.1:18080/ready",timeout=2).read()==b"ready"
 except Exception:r["peer"]=False
 print(json.dumps(r))'''
-            positive = self.backend.kube(['exec', canary_name, '-c', 'canary', '--', 'python3', '-I', '-c',
-                                          control, json.dumps(targets)])
+            positive = canary_exec('positive', control, json.dumps(targets))
             verify_positive_controls(json.loads(positive.stdout),
                                      metadata_server_absent=self.config.get('metadata_server_absent', False))
             self._verify_ingress_pod(pod, canary_name)
             if settings['docker_enabled']:
                 self.backend.guard_execution_pod(pod, settings, 'execution', container_id, epoch,
                     action='v2_network_udp_control', address=peer_ip, port=18081)
-                self.backend.kube(['exec', canary_name, '-c', 'canary', '--', 'python3', '-I', '-c',
-                    'import socket,sys;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);'
+                canary_exec('udp-control', 'import socket,sys;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);'
                     's.sendto(b"control"+bytes.fromhex(sys.argv[3]),(sys.argv[1],int(sys.argv[2])))',
-                    node_ip, str(listener['port']), nonce])
+                    node_ip, str(listener['port']), nonce)
                 udp_deadline = time.monotonic() + 5
                 while time.monotonic() < udp_deadline:
                     node_control = self.backend.guard_execution_pod(pod, settings, 'execution', container_id, epoch,
                                                                      action='v2_network_seen')
-                    peer_control = self.backend.kube(['exec', canary_name, '-c', 'canary', '--', 'python3', '-I',
-                        '-c', 'import urllib.request;print(urllib.request.urlopen("http://127.0.0.1:18080/control-seen").read().decode())'])
+                    peer_control = canary_exec('control-seen', 'import urllib.request;print(urllib.request.urlopen("http://127.0.0.1:18080/control-seen").read().decode())')
                     if node_control.get('control_seen') is True and peer_control.stdout.strip() == b'true':
                         break
                     time.sleep(.1)
@@ -1708,8 +1733,7 @@ print(json.dumps(r))'''
                 time.sleep(1)
                 node_seen = self.backend.guard_execution_pod(pod, settings, 'execution', container_id, epoch,
                                                               action='v2_network_seen')
-                canary_seen = self.backend.kube(['exec', canary_name, '-c', 'canary', '--', 'python3', '-I',
-                    '-c', 'import urllib.request;print(urllib.request.urlopen("http://127.0.0.1:18080/seen").read().decode())'])
+                canary_seen = canary_exec('seen', 'import urllib.request;print(urllib.request.urlopen("http://127.0.0.1:18080/seen").read().decode())')
                 if node_seen.get('seen') not in (True, False) or canary_seen.stdout.strip() not in (b'true', b'false'):
                     raise ValueError('spoof receiver evidence is incomplete')
                 spoof_seen = node_seen['seen'] or canary_seen.stdout.strip() == b'true'
@@ -1859,7 +1883,7 @@ print(json.dumps(r))'''
         pod['metadata']['annotations'] = {
             'aidash.run/spec-digest': fingerprint,
             'aidash.run/task-reservation': json.dumps(reservation, sort_keys=True),
-            'aidash.run/helper-protocol': HELPER_PROTOCOL,
+            'aidash.run/helper-protocol': release(self.config)[1]['protocol_version'],
             'aidash.run/command-admission': '1',
             'aidash.run/command-slots': str(max(1, min(pod_cpu_millis(settings) // 500, settings['memory_bytes'] // (512 << 20),
                                                        settings.get('command_slots', 32), self.config.get('max_command_slots', 32)))),
@@ -1967,8 +1991,13 @@ print(json.dumps(r))'''
             if previous_base:
                 prior_spec['initContainers'][0]['image'] = previous_base
                 prior_spec['containers'][0]['image'] = previous_base
+            static = rust_pod(existing_pod)
+            prior_spec['initContainers'][0]['command'] = prepare_command(static)
+            prior_spec['initContainers'][1]['command'] = base_command('image-environment', static=static)
+            prior_spec['containers'][0]['command'] = base_command('bootstrap', static=static)
+            prior_spec['containers'][0]['readinessProbe']['exec']['command'] = base_command('ready', static=static)
             # Pre-streaming Pods used the old mounted helper for bootstrap.
-            if not existing_pod.get('metadata', {}).get('annotations', {}).get('aidash.run/helper-protocol'):
+            if not static and not existing_pod.get('metadata', {}).get('annotations', {}).get('aidash.run/helper-protocol'):
                 prior_spec['initContainers'][1]['command'] = helper_command('init')
                 prior_spec['containers'][0]['command'] = helper_command('bootstrap')
                 prior_spec['containers'][0]['readinessProbe']['exec']['command'] = helper_command('ready')
@@ -2015,6 +2044,11 @@ print(json.dumps(r))'''
             if (status.get('phase') != 'Running' or not execution.get('ready') or
                     'running' not in execution.get('state', {})):
                 raise ExecutionPodError('pod_unavailable', 'Execution Pod is not running and ready')
+            recorded = state.get('guard') or {}
+            if (recorded.get('pod_uid') == uid and recorded.get('image')
+                    and recorded['image'] != self._pod_base_image(existing_pod)):
+                raise ExecutionPodError('admission_unverified', 'Admitted Pod base changed')
+            self._verify_helper(existing_pod)
             return self._pod_receipt(name, requested_image)
         try:
             self._admit_pod(name, settings)
@@ -2054,6 +2088,9 @@ print(json.dumps(r))'''
             self._log_canary_failure(name, settings)
             raise
         except ExecutionPodError as error:
+            if error.code == 'admission_unverified' and existing_pod:
+                # Refuse new work without interrupting an existing supervisor.
+                raise
             if error.code == 'node_cache_full':
                 self.backend.kube(['annotate', 'pod', name, 'aidash.run/waiting-reason=node cache full',
                                    '--overwrite'], check=False)
@@ -2356,7 +2393,7 @@ print(json.dumps(r))'''
             state['guard'] = {'pod_name': name, 'pod_uid': pod['metadata']['uid'],
                               'cluster_node': node_name, 'node_uid': node_uid, 'container_name': container_name,
                               'container_id': container_id, 'epoch': epoch, 'terminated': False,
-                              'image': self.config['helper_image']}
+                              'image': self._pod_base_image(pod) or self.config['helper_image']}
             if host_evidence is not None:
                 state['guard']['host_evidence'] = host_evidence
             if user_evidence is not None:
@@ -3037,6 +3074,7 @@ print(json.dumps(r))'''
         if self._pod_update_due(scratch_id, pod, time.time()):
             self.helper_checks.add(scratch_id)
             raise ExecutionPodError('pod_updating', 'Execution Pod is updating; retry shortly')
+        protocol = self._verify_helper(pod) if pod else HELPER_PROTOCOL
         if (pod and pod.get('status', {}).get('phase') == 'Running'
                 and pod.get('metadata', {}).get('annotations', {}).get('aidash.run/command-admission') == '1'
                 and pod['metadata'].get('uid') == self._admitted_uid_for(scratch_id, pod)):
@@ -3072,7 +3110,7 @@ print(json.dumps(r))'''
                       'pod': name, 'pod_uid': uid, 'docker_enabled': docker, 'status': 'queued',
                       'request_digest': digest, 'accepted_at': time.time(), 'kind': kind,
                       'time_limited': time_limited, 'notify_on_exit': notify_on_exit, 'persistent_stop': True,
-                      'helper_protocol': HELPER_PROTOCOL}
+                      'helper_protocol': protocol}
             record['command_slots'] = int(pod.get('metadata', {}).get('annotations', {}).get('aidash.run/command-slots', '8'))
             if kind == 'mcp_session':
                 # The admitted Pod can still have a different limit from the current Runner config.
@@ -4351,7 +4389,7 @@ print(json.dumps(r))'''
         mode = 'docker' if record.get('docker_enabled') else 'normal'
         return self.backend.kube(['exec', '-i', record['pod'], '-c', 'execution', '--'] +
             helper_command('chroot', mode, '/scratch-system/image-root/rootfs', '.',
-                           *guest_helper_command('mcp_session', action, *args)), data=data, check=False, timeout=timeout)
+                           *guest_helper_command('mcp_session', action, *args, static=rust_pod(pod))), data=data, check=False, timeout=timeout)
 
     def start_mcp(self, request):
         import json
@@ -4372,7 +4410,10 @@ print(json.dumps(r))'''
                 or '..' in config['plugin_data'].split('/') or '\x00' in config['plugin_data']):
             raise ValueError('invalid MCP start request')
         socket_path = '/run/aidash/mcp-' + operation + '.sock'
-        script = shlex.join(guest_helper_command('mcp_session', 'serve', socket_path, json.dumps(config, separators=(',', ':'))))
+        from control import scratch_resource_name
+        pod = self._get('pod', scratch_resource_name(request['scratch_space_id']))
+        script = shlex.join(guest_helper_command('mcp_session', 'serve', socket_path,
+                            json.dumps(config, separators=(',', ':')), static=rust_pod(pod or {})))
         command = {'operation_id': operation, 'scratch_space_id': request['scratch_space_id'],
                    'run_id': request['run_id'], 'background': True, 'code': 'exec ' + script,
                    'proxy_credential': request.get('proxy_credential')}
@@ -4811,6 +4852,7 @@ print(json.dumps(r))'''
             uid = pod.get('metadata', {}).get('uid')
             if not self.admitted or not uid or self._admitted_uid_for(scratch, pod) != uid:
                 raise ExecutionPodError('admission_unverified', 'Execution Pod has not passed admission')
+            self._verify_helper(pod)
             # An Agent reading, searching, writing or patching files is working in the Pod
             # just as a command is, so the call keeps the Pod from being stopped as idle
             # (#1375). Usage, manifest and Thread cleanup calls come from the server and
@@ -5231,7 +5273,11 @@ print(json.dumps(r))'''
         cell_limit = max(1, min(8388608, (output_limit - 4096) // 6))
         encoded = base64.b64encode(code.encode('utf-8')).decode('ascii')
         cwd_encoded = base64.b64encode(request.get('cwd', '.').encode('utf-8')).decode('ascii')
-        command = shlex.join(guest_helper_command('python_session', 'cell', session['socket_path'], str(seconds), str(cell_limit), encoded, cwd_encoded))
+        from control import scratch_resource_name
+        pod = self._get('pod', scratch_resource_name(request['scratch_space_id']))
+        command = shlex.join(guest_helper_command(
+            'python_session', 'cell', session['socket_path'], str(seconds), str(cell_limit),
+            encoded, cwd_encoded, static=rust_pod(pod or {})))
         result = self.submit_command({'operation_id': operation_id, 'scratch_space_id': request['scratch_space_id'],
                                     'run_id': request['run_id'], 'code': command,
                                     'cwd': request.get('cwd', '.'), 'timeout_seconds': seconds},
@@ -5570,7 +5616,8 @@ def network_canary_manifests(config, node, nonce):
                     'enableServiceLinks': False, 'hostNetwork': False, 'hostPID': False, 'hostIPC': False,
                     'terminationGracePeriodSeconds': 1,
                     'containers': [{'name': 'canary', 'image': config['helper_image'],
-                                    'command': ['python3', '-I', '-c', Path(__file__).with_name('network_canary.py').read_text(encoding='utf-8'),
+                                    'command': [BINARY, 'network-canary', 'serve', '18080', '18081', nonce]
+                                    if release(config)[0] == 'rust' else ['python3', '-I', '-c', Path(__file__).with_name('network_canary.py').read_text(encoding='utf-8'),
                                                 '18080', '18081', nonce],
                                     'securityContext': security,
                                     'readinessProbe': {'httpGet': {'path': '/ready', 'port': 18080},

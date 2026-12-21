@@ -431,10 +431,9 @@ class Runner(AllocationJournal):
             self.kube(["delete", "pod", self.pod_name(operation), "--wait=false"] +
                       (["--force", "--grace-period=0"] if stopped else []), check=False)
 
-    @staticmethod
-    def prepare_helper_exec(arguments):
-        from helper_transport import prepare_helper_exec
-        return prepare_helper_exec(arguments)
+    def prepare_helper_exec(self, arguments):
+        from helper_transport import dispatch
+        return dispatch(arguments, self.kube_json)
 
     def kube(self, arguments, data=None, timeout=45, check=True):
         arguments, bundle = self.prepare_helper_exec(arguments)
@@ -566,11 +565,13 @@ class Runner(AllocationJournal):
         if not config.get('enabled'):
             self.execution_pods.admission_error = 'Execution Pods are disabled'
             return
+        from helper_protocol import release
         from task_layer import EMPTY_MANIFEST
         from task_pods import allocation_key, select_image_source
         try:
             # Finish retiring the previous probe before allocating any new resources.
             self._cleanup_admission_probe()
+            release(config)
             config['resolved_image_source'] = select_image_source(self, config)
             self.execution_pods.sweep_canaries()
             if config.get('allow_docker'):
@@ -1137,8 +1138,22 @@ class Runner(AllocationJournal):
         area = str(uuid.UUID(hex=name[8:40]))
         entries = pod['spec']['initContainers'] if container_name == 'helpers' else pod['spec']['containers']
         image = next(item['image'] for item in entries if item['name'] == container_name)
+        if container_name == 'helpers' and not any(
+                c['name'] == 'execution' and c['image'] == image for c in pod['spec']['containers']):
+            raise ValueError('Execution Pod init and execution images differ')
         if image != self.execution_pods.config['helper_image']:
-            raise ValueError('Execution Pod helper image differs from the verified image')
+            # Only a durable guard for this exact incarnation can authorize
+            # a previously configured digest. Never trust Pod annotations alone.
+            from task_pods import allocation_key
+            binding, marker = self.task_pods._bound_pod(pod)
+            if not binding:
+                raise ValueError('Execution Pod has no recorded placement')
+            path = marker.parent / allocation_key(binding) / 'execution-v2-spaces' / (name + '.json')
+            guard = json.loads(path.read_bytes()).get('guard') or {}
+            if (guard.get('terminated') or guard.get('pod_uid') != pod['metadata']['uid']
+                    or guard.get('image') != image or guard.get('epoch') != epoch
+                    or guard.get('cluster_node') != pod['spec']['nodeName']):
+                raise ValueError('Execution Pod helper image differs from the verified image')
         record = {'operation_id': area, 'area_id': area, 'pod_uid': pod['metadata']['uid'],
                   'container_id': container_id, 'epoch': epoch, 'image': image,
                   'cluster_node': pod['spec']['nodeName']}
@@ -1952,8 +1967,13 @@ class Handler(BaseHTTPRequestHandler):
                 return rows[0]
             return dict(scratch_space_id=space, pod_uid=None, cause=None, asked=None, detail=None)
         if self.command == 'GET' and path in ('/v3/health', '/v2/health'):
-            return {'protocol': 'aidash-runner/3', 'verified': runner.execution_pods.admitted,
-                    'error': getattr(runner.execution_pods, 'admission_error', None)}
+            from helper_protocol import health
+            info = health(runner.execution_pods.config)
+            release_error = info.get('helper_release_error')
+            error = getattr(runner.execution_pods, 'admission_error', None) or release_error
+            verified = bool(runner.execution_pods.admitted) and not release_error
+            return {'protocol': 'aidash-runner/3', 'verified': verified,
+                    'error': error, **info}
         if self.command == 'GET' and path == '/v3/task-pods/observations':
             # The server's poll of the Runner observations (#1731). `boot` is
             # the Runner start it last saw; `after` its cursor in that start.
