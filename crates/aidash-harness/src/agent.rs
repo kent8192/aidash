@@ -4865,24 +4865,27 @@ connection: None,
 						let ThreadEvents { mut events, dropped } = store.workspace_events(run, cursor).await?;
 						let mut returned = None;
                         let team_was_out = run.recovery.team_wait;
-                        if run.recovery.team_wait {
-                            let failed = events.iter().any(|event| run.recovery.team_tasks.contains(&event.task_id)
-                                && matches!(event.status.as_str(), "COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED" | "BLOCKED"));
+                        let handoff_ready = run.recovery.handoff_task
+                            .is_some_and(|child| events.iter().any(|event| event.ends_wait_for(child)));
+                        if team_was_out {
+                            let member_ready = run.recovery.team_tasks.iter()
+                                .any(|&member| events.iter().any(|event| event.ends_wait_for(member)));
                             let duty = events.iter().any(|event| event.duty_event.is_some());
                             let waking = || inputs.iter().filter(|msg| msg.seq > observed && msg.wakes_team());
-                            let wake = failed || duty || waking().next().is_some();
+                            let task_ready = member_ready || handoff_ready;
+                            let wake = task_ready || duty || waking().next().is_some();
                             // A person's message wakes the Conductor once; the team is still
                             // out, so later waits keep watching only for its return, as a
                             // one-Participant hand-over always did (#1271 decision 16, #1384).
                             let person_only = run.agent_id == aidash_domain::tool::conductor::ID
-                                && wake && !failed && !duty && waking().all(|msg| !msg.is_data);
+                                && wake && !task_ready && !duty && waking().all(|msg| !msg.is_data);
                             if person_only {
                                 let latest = events.last().map_or(cursor, |e| e.generation);
                                 events.clear();
                                 run.recovery.thread_event_cursor = Some(latest);
                             }
                             // The first ceiling stays (#1418 decision 4). The cursor stays too:
-                            // only a terminal team event or a Duty event can end this wait, so
+                            // only a watched result or a Duty event can end this wait, so
                             // moving it would only change the saved state and activate the Run
                             // again. At the ceiling the model wakes with the times.
                             if !wake && chrono::Utc::now() < wake_at {
@@ -4899,25 +4902,32 @@ connection: None,
                                 store.save_run(run, token, "execution.waiting_for_team").await?;
                                 return Ok(());
                             }
-                            if !person_only {
+                            // A handoff alone leaves the team outstanding, just as a
+                            // member result alone leaves a different handoff outstanding.
+                            let handoff_only = handoff_ready && !member_ready && !duty;
+                            if !person_only && !handoff_only {
                                 run.recovery.team_wait = false;
                                 run.recovery.team_tasks.clear();
                             }
                         }
 						if let Some(child) = run.recovery.handoff_task {
-							let latest = events.last().map_or(cursor, |e| e.generation);
-							events.retain(|event| event.duty_event.is_some() || event.task_id == child && matches!(event.status.as_str(),"COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED" | "BLOCKED"));
-							let person_input = inputs.iter().any(|msg| msg.seq > observed && msg.wakes_team());
-							if !person_input && events.is_empty() {
-								if let ResumeState::ToolCall(state) = &mut resume {
-									state.included_input_seq = inputs.last().map_or(observed,|last| last.seq.max(observed));
+							// A team wake already selected its members. Filtering again for
+							// a single handoff would discard the result and advance past it.
+							if !team_was_out {
+								let latest = events.last().map_or(cursor, |e| e.generation);
+								events.retain(|event| event.duty_event.is_some() || event.ends_wait_for(child));
+								let person_input = inputs.iter().any(|msg| msg.seq > observed && msg.wakes_team());
+								if !person_input && events.is_empty() {
+									if let ResumeState::ToolCall(state) = &mut resume {
+										state.included_input_seq = inputs.last().map_or(observed,|last| last.seq.max(observed));
+									}
+									run.recovery.thread_event_cursor = Some(latest);
+									run.state = RunState::Waiting(Box::new(WaitingState::TaskWait { wake_at:chrono::Utc::now()+chrono::Duration::hours(1), cursor:latest, resume }));
+									store.save_run(run,token,"execution.waiting_for_handoff").await?;
+									return Ok(());
 								}
-								run.recovery.thread_event_cursor = Some(latest);
-								run.state = RunState::Waiting(Box::new(WaitingState::TaskWait { wake_at:chrono::Utc::now()+chrono::Duration::hours(1), cursor:latest, resume }));
-								store.save_run(run,token,"execution.waiting_for_handoff").await?;
-								return Ok(());
 							}
-							if events.iter().any(|event| event.task_id == child && event.duty_event.is_none()) {
+							if handoff_ready {
 								returned = home.handoff_answer(child).await?.map(|answer| json!({"kind":"work_return","task_id":child,"answer":answer}));
 								run.recovery.handoff_task = None;
 							}

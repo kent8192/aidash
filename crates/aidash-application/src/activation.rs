@@ -67,7 +67,6 @@ pub async fn due(
 	else {
 		return Ok(Some(now));
 	};
-	let retry_at = recovery.retry.map(|r| r.at).filter(|d| *d > now);
 	let due = match &state {
 		RunState::Waiting(wait) => {
 			if let WaitingState::TaskWait {
@@ -83,7 +82,8 @@ pub async fn due(
 				};
 				// A team wait ends only for what can end it (#1418 decision 4): moving the
 				// read cursor past other events never schedules the Run again.
-				let input = if recovery.team_wait {
+				let watched = recovery.watched_tasks();
+				let input = if watched.is_some() {
 					scope.team_input_after(m.id, observed).await?
 				} else {
 					scope.input_after(m.id, observed).await?
@@ -93,10 +93,8 @@ pub async fn due(
 				} else if !m.is_local(node) {
 					Some((*wake_at).min(m.updated_at + recovery.home_poll.delay()))
 				} else {
-					let event = if recovery.team_wait {
-						scope
-							.team_event_after(m.id, *cursor, &recovery.team_tasks)
-							.await?
+					let event = if let Some(tasks) = watched {
+						scope.team_event_after(m.id, *cursor, &tasks).await?
 					} else {
 						scope.thread_event_after(m.id, *cursor).await?
 					};
@@ -167,6 +165,7 @@ pub async fn due(
 	} else {
 		due
 	};
+	let retry_at = recovery.retry.map(|r| r.at).filter(|d| *d > now);
 	let mut due = due.map(|d| retry_at.map_or(d, |r| d.max(r)));
 	if let (Some(at), Some(wait)) = (due, recovery.placement) {
 		let at = at.max(wait.due());

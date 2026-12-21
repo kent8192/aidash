@@ -308,6 +308,77 @@ impl<E: Executor> Scope<E> {
 	}
 }
 
+/// Matches `run_activations` rows whose `reason = 'duty_event:<uuid>'` can be
+/// returned by `duty_events::event` for the same Run and tenant. The regex
+/// guard inside `CASE` keeps `::uuid` from evaluating on malformed text.
+pub(crate) fn deliverable_duty_event_condition() -> SimpleExpr {
+	let reason = Expr::col((Alias::new("run_activations"), Alias::new("reason")));
+	let event_id = SimpleExpr::FunctionCall(
+		"substr".into_iden(),
+		vec![reason.clone().into(), Expr::value(12_i32).into()],
+	)
+	.cast_as("uuid");
+	let plan_wait = Query::select()
+		.expr(Expr::value(1_i32))
+		.from(Alias::new("duty_plan_waits"))
+		.and_where(
+			Expr::col((Alias::new("duty_plan_waits"), Alias::new("tenant")))
+				.equals((Alias::new("run_activations"), Alias::new("tenant"))),
+		)
+		.and_where(
+			Expr::col((Alias::new("duty_plan_waits"), Alias::new("run_id")))
+				.equals((Alias::new("run_activations"), Alias::new("run_id"))),
+		)
+		.and_where(
+			Expr::col((Alias::new("duty_plan_waits"), Alias::new("event_id")))
+				.equals((Alias::new("duty_events"), Alias::new("id"))),
+		)
+		.to_owned();
+	let event = Query::select()
+		.expr(Expr::value(1_i32))
+		.from(Alias::new("duty_events"))
+		.and_where(Expr::col((Alias::new("duty_events"), Alias::new("id"))).eq(event_id))
+		.and_where(
+			Expr::col((Alias::new("duty_events"), Alias::new("tenant")))
+				.equals((Alias::new("run_activations"), Alias::new("tenant"))),
+		)
+		.cond_where(
+			Condition::any()
+				.add(
+					Expr::col((Alias::new("duty_events"), Alias::new("run_id")))
+						.equals((Alias::new("run_activations"), Alias::new("run_id"))),
+				)
+				.add(Expr::exists(plan_wait)),
+		)
+		.to_owned();
+	Expr::case()
+		.when(
+			reason.binary(
+				BinOper::Matches,
+				Expr::value(
+					"^duty_event:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+				),
+			),
+			Expr::exists(event),
+		)
+		.else_result(Expr::value(false))
+		.into()
+}
+
+pub(crate) fn terminal_task_reasons(task: Uuid) -> [String; 5] {
+	aidash_application::ports::execution::ThreadEvent::WAIT_ENDING_STATUSES
+		.map(|status| format!("thread_task:{task}:{status}"))
+}
+
+/// Both the scheduler and the worker use this filter for the watched Tasks.
+pub(crate) fn team_wait_event_condition(tasks: &[Uuid]) -> Condition {
+	let mut reasons = Condition::any().add(deliverable_duty_event_condition());
+	for &task in tasks {
+		reasons = reasons.add(Expr::col("reason").is_in(terminal_task_reasons(task)));
+	}
+	reasons
+}
+
 #[async_trait]
 impl<E: Executor> SchedulingScope for Scope<E> {
 	fn capabilities(&self) -> &[PersistedCapability] {
@@ -521,15 +592,7 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 		cursor: i64,
 		tasks: &[Uuid],
 	) -> aidash_application::Result<Option<DateTime<Utc>>> {
-		// Terminal statuses the harness treats as ending a team wait.
-		const ENDING: [&str; 5] = ["COMPLETED", "FAILED", "CANCELLED", "ABANDONED", "BLOCKED"];
-		let mut reasons = Condition::any().add(Expr::col("reason").like("duty_event:%"));
-		for task in tasks {
-			for status in ENDING {
-				reasons =
-					reasons.add(Expr::col("reason").eq(format!("thread_task:{task}:{status}")));
-			}
-		}
+		let reasons = team_wait_event_condition(tasks);
 		let (sql, values) = Query::select()
 			.column(Alias::new("created_at"))
 			.from(Alias::new("run_activations"))
@@ -566,8 +629,11 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 			.and_where(Expr::col("generation").gt(Expr::value(cursor)))
 			.cond_where(
 				Condition::any()
-					.add(Expr::col("reason").like("thread_task:%"))
-					.add(Expr::col("reason").like("duty_event:%")),
+					.add(
+						Expr::col((Alias::new("run_activations"), Alias::new("reason")))
+							.like("thread_task:%"),
+					)
+					.add(deliverable_duty_event_condition()),
 			)
 			.order_by(Alias::new("generation"), Order::Asc)
 			.limit(1)
