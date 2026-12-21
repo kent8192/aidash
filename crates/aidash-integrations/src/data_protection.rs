@@ -57,7 +57,7 @@ pub async fn zdr_routes(
 				provider_tools: vec![],
 				model: model.into(),
 				operations: vec![Operation::Discovery],
-				max_output_tokens: 1,
+				max_output_tokens: Some(1),
 				cache_breakpoints: false,
 				call: None,
 				hosts: vec![],

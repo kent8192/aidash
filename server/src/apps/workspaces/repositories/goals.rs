@@ -54,6 +54,45 @@ pub(crate) async fn task(tx: &mut dyn TransactionExecutor, id: Uuid, lock: bool)
 		.ok_or(Error::Forbidden)
 }
 
+/// A member's status, outcome and completion belong to the same attempt.
+/// Read all three in one statement, including Tasks without a completion.
+pub(crate) async fn member_attempts(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	ids: std::collections::BTreeSet<Uuid>,
+) -> Result<std::collections::BTreeMap<Uuid, (Task, Option<Uuid>)>> {
+	use crate::database::{Record as _, TASK_COLUMNS};
+	let mut attempts = std::collections::BTreeMap::new();
+	if ids.is_empty() {
+		return Ok(attempts);
+	}
+	let query = Query::select()
+		.columns(TASK_COLUMNS.iter().map(|column| ("tasks", *column)))
+		.expr_as(Expr::col(("messages", "id")), Alias::new("completion_id"))
+		.from("tasks")
+		.left_join(
+			"messages",
+			Expr::col(("messages", "thread_id"))
+				.equals(("tasks", "thread_id"))
+				.and(Expr::col(("messages", "tenant")).equals(("tasks", "tenant")))
+				.and(Expr::col(("messages", "idempotency_key")).equals(("tasks", "completion_key")))
+				.and(Expr::col(("messages", "completion")).is_not_null()),
+		)
+		.and_where(Expr::col(("tasks", "tenant")).eq(Expr::value(tenant)))
+		.and_where(Expr::col(("tasks", "id")).is_in(ids.into_iter().map(Expr::value)))
+		.to_string(PostgresQueryBuilder);
+	for row in native::query(&query).fetch_all(tx).await? {
+		let task = Task::decode(&row)?;
+		let completion = if task.status.is_terminal() {
+			row.try_get("completion_id")?
+		} else {
+			None
+		};
+		attempts.insert(task.id, (task, completion));
+	}
+	Ok(attempts)
+}
+
 /// Match the Task's current attempt. A reopened Task has no completion key.
 pub(crate) async fn completion_message_id(
 	tx: &mut dyn TransactionExecutor,
@@ -201,20 +240,6 @@ pub(crate) async fn change(
 	}
 	if task.created_by != actor {
 		return Err(Error::Forbidden);
-	}
-	if input.goal != task.goal && input.goal.is_some() {
-		use crate::apps::identity::repositories::goal_judge;
-		let tenant: String = native::query_scalar(
-			&Query::select()
-				.column(Alias::new("tenant"))
-				.from(Alias::new("tasks"))
-				.and_where(Expr::col("id").eq(Expr::value(task.id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_one(&mut *tx)
-		.await?;
-		let working = working_model(tx, task).await?;
-		goal_judge::validate_window(tx, &tenant, input.goal.as_deref(), working.as_ref()).await?;
 	}
 	let retry = input.resume
 		&& task.status == TaskStatus::Running
@@ -389,6 +414,9 @@ pub(crate) async fn restart(
 	run.context.goal_transcript = None;
 	run.context.goal_judging = Default::default();
 	run.state = RunState::Thinking(ThinkingState::default());
+	// The Run goes on with the edited goal: it neither waits nor has ended (#1848).
+	run.causes.current_wait = None;
+	run.causes.terminal_cause = None;
 	let next = run.step.saturating_add(1);
 	let changed = native::query(
 		&Query::update()
@@ -401,51 +429,30 @@ pub(crate) async fn restart(
 				Expr::value(serde_json::to_value(&run.context)?),
 			)
 			.value_expr(Alias::new("control"), Expr::value("ACTIVE"))
-			.value_expr(Alias::new("error"), Expr::value(None::<String>))
+			.value_expr(
+				Alias::new("causes"),
+				Expr::value(serde_json::to_value(&run.causes)?),
+			)
 			.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
 			.and_where(Expr::col("id").eq(Expr::value(run.id)))
 			.and_where(Expr::col("revision").eq(run.revision))
 			.to_string(PostgresQueryBuilder),
 	)
-	.execute(tx)
+	.execute(&mut *tx)
 	.await?;
 	if changed.rows_affected() != 1 {
 		return Err(Error::Conflict("Execution changed".into()));
 	}
+	crate::apps::execution::repositories::interventions::transition(
+		tx,
+		run.id,
+		aidash_domain::intervention::Recovery::Automatic,
+		"",
+	)
+	.await?
+	.defer_to_sweep();
 	run.step = next;
 	run.revision += 1;
 	run.control = aidash_domain::RunControl::Active;
-	run.error = None;
 	Ok(run)
-}
-
-async fn working_model(
-	tx: &mut dyn TransactionExecutor,
-	task: &Task,
-) -> Result<Option<aidash_domain::registry::EntityRef>> {
-	if let Some(selection) = &task.task_model {
-		return Ok(Some(selection.model.clone()));
-	}
-	let context: Option<Value> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("context"))
-			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("task_id").eq(Expr::value(task.id)))
-			.order_by(Alias::new("created_at"), reinhardt::query::Order::Desc)
-			.limit(1)
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(tx)
-	.await?;
-	let Some(context) = context else {
-		return Ok(None);
-	};
-	let selected = context["binding_snapshot"].clone();
-	if selected.is_null() {
-		return Ok(None);
-	}
-	let snapshot: aidash_domain::registry::bindings::BindingSnapshot =
-		serde_json::from_value(selected)?;
-	let config = aidash_domain::registry::AgentConfig::from_snapshot(&snapshot)?;
-	Ok(config.model)
 }

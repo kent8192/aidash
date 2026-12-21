@@ -20,6 +20,8 @@ struct State {
 	entered: Notify,
 	release: Notify,
 	connecting: Notify,
+	recover_delay: Duration,
+	first_scan: Option<Arc<tokio::sync::Barrier>>,
 }
 #[derive(Clone)]
 struct Repository(Arc<State>);
@@ -46,9 +48,8 @@ fn repository() -> Repository {
 			ledger_worker_ready: true,
 			control_revision: 0,
 			control_source: Default::default(),
-			error: None,
+			causes: Default::default(),
 			lease_owner: None,
-			lease_until: None,
 			updated_at: now,
 		})),
 		recoveries: AtomicUsize::new(0),
@@ -58,6 +59,8 @@ fn repository() -> Repository {
 		entered: Notify::new(),
 		release: Notify::new(),
 		connecting: Notify::new(),
+		first_scan: None,
+		recover_delay: Duration::ZERO,
 	}))
 }
 struct Visibility(Arc<State>);
@@ -98,7 +101,16 @@ impl ActivationRepository for Repository {
 	async fn recover(&self) -> Result<Option<(Run, Uuid)>> {
 		// A recovery claim must not overlap a fetch from the same finite slot.
 		assert_eq!(self.0.pulls.load(Ordering::Acquire), 0);
-		self.0.recoveries.fetch_add(1, Ordering::AcqRel);
+		if self.0.recoveries.fetch_add(1, Ordering::AcqRel) == 0
+			&& let Some(barrier) = &self.0.first_scan
+		{
+			barrier.wait().await;
+			barrier.wait().await;
+			return Ok(None);
+		}
+		if !self.0.recover_delay.is_zero() {
+			tokio::time::sleep(self.0.recover_delay).await;
+		}
 		Ok(self
 			.0
 			.run
@@ -254,7 +266,7 @@ fn contended_every(start: Instant, every: Duration, total: Duration) -> Vec<Inst
 }
 
 #[test]
-fn contention_that_keeps_returning_warns_once_after_thirty_seconds() {
+fn contention_that_keeps_returning_warns_after_one_minute() {
 	// Arrange: a deferred delivery returns after 250 ms and the worker sleeps
 	// 100 ms, so a contended pass comes about every 350 ms with idle passes
 	// (which record nothing) between them.
@@ -262,7 +274,7 @@ fn contention_that_keeps_returning_warns_once_after_thirty_seconds() {
 	let mut contention = Contention::default();
 
 	// Act
-	let warned = contended_every(start, Duration::from_millis(350), Duration::from_secs(60))
+	let warned = contended_every(start, Duration::from_millis(350), Duration::from_secs(90))
 		.into_iter()
 		.filter(|at| contention.contended(*at))
 		.map(|at| at - start)
@@ -271,7 +283,7 @@ fn contention_that_keeps_returning_warns_once_after_thirty_seconds() {
 	// Assert
 	assert_eq!(warned.len(), 1, "{warned:?}");
 	assert!(
-		(Duration::from_secs(30)..Duration::from_secs(31)).contains(&warned[0]),
+		(Duration::from_secs(60)..Duration::from_secs(61)).contains(&warned[0]),
 		"{warned:?}"
 	);
 }
@@ -297,7 +309,7 @@ fn a_new_contention_after_a_silence_warns_again() {
 	// Arrange: the first contention warns.
 	let start = Instant::now();
 	let mut contention = Contention::default();
-	let first = contended_every(start, Duration::from_secs(1), Duration::from_secs(31));
+	let first = contended_every(start, Duration::from_secs(1), Duration::from_secs(61));
 	assert_eq!(
 		first
 			.into_iter()
@@ -308,7 +320,7 @@ fn a_new_contention_after_a_silence_warns_again() {
 
 	// Act: a second one begins after a silence.
 	let later = start + Duration::from_secs(120);
-	let second = contended_every(later, Duration::from_secs(1), Duration::from_secs(31))
+	let second = contended_every(later, Duration::from_secs(1), Duration::from_secs(61))
 		.into_iter()
 		.filter(|at| contention.contended(*at))
 		.count();
@@ -319,21 +331,185 @@ fn a_new_contention_after_a_silence_warns_again() {
 
 #[test]
 fn a_delivery_that_went_through_ends_the_contention() {
-	// Arrange: 20 seconds of contention.
+	// Arrange: 40 seconds of contention.
 	let start = Instant::now();
 	let mut contention = Contention::default();
-	for at in contended_every(start, Duration::from_secs(1), Duration::from_secs(20)) {
+	for at in contended_every(start, Duration::from_secs(1), Duration::from_secs(40)) {
 		assert!(!contention.contended(at));
 	}
 
-	// Act: a claim succeeds, then the lock is contended again for 20 seconds.
+	// Act: a claim succeeds, then the lock is contended again for 40 seconds.
 	contention.clear();
-	let resumed = start + Duration::from_secs(21);
-	let warned = contended_every(resumed, Duration::from_secs(1), Duration::from_secs(20))
+	let resumed = start + Duration::from_secs(41);
+	let warned = contended_every(resumed, Duration::from_secs(1), Duration::from_secs(40))
 		.into_iter()
 		.filter(|at| contention.contended(*at))
 		.count();
 
-	// Assert: neither stretch alone reached 30 seconds.
+	// Assert: neither stretch alone reached one minute.
 	assert_eq!(warned, 0);
+}
+
+#[rstest]
+fn a_delayed_pull_failure_cannot_retire_a_replacement(repository: Repository) {
+	let runtime = driver(&repository);
+	let transport =
+		|| -> Arc<dyn ActivationTransport> { Arc::new(Transport(repository.0.clone())) };
+	let first = transport();
+	let replacement = transport();
+	runtime.install(first.clone());
+	assert!(runtime.first_failure(&first));
+	assert!(!runtime.first_failure(&first));
+	runtime.install(replacement.clone());
+	assert!(!runtime.first_failure(&first));
+	assert!(!runtime.failed.load(Ordering::Acquire));
+	assert!(runtime.first_failure(&replacement));
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn idle_worker_slots_share_one_recovery_scan_per_cadence(repository: Repository) {
+	// Arrange: no due Run and no broker (fallback cadence = 1s) with 4 worker slots.
+	*repository.0.run.lock().unwrap() = None;
+	let runtime = Runtime::new(
+		Arc::new(repository.clone()),
+		Arc::new(Connector(repository.0.clone())),
+		Settings {
+			recovery: Duration::from_secs(5),
+			fallback: Duration::from_secs(1),
+			status: Duration::from_secs(30),
+			test_pause_file: None,
+			test_after_ack_pause_file: None,
+		},
+		true,
+	);
+	let (stop, stopping) = watch::channel(false);
+	let mut tasks = JoinSet::new();
+	for _ in 0..4 {
+		tasks.spawn(
+			runtime
+				.clone()
+				.worker(Arc::new(repository.clone()), stopping.clone()),
+		);
+	}
+
+	// Act: let all 4 slots run for 900ms (within one fallback cadence).
+	for _ in 0..9 {
+		tokio::task::yield_now().await;
+		tokio::time::advance(Duration::from_millis(100)).await;
+	}
+	let first_window = repository.0.recoveries.load(Ordering::Acquire);
+
+	// Act: cross the next 1s fallback boundary.
+	for _ in 0..3 {
+		tokio::task::yield_now().await;
+		tokio::time::advance(Duration::from_millis(100)).await;
+	}
+	let second_window = repository.0.recoveries.load(Ordering::Acquire);
+
+	stop.send_replace(true);
+	while let Some(result) = tasks.join_next().await {
+		result.unwrap().unwrap();
+	}
+
+	// Assert: all 4 slots together issue one empty recovery scan per cadence, not 4.
+	assert_eq!(first_window, 1, "4 idle slots must share the startup scan");
+	assert_eq!(
+		second_window, 2,
+		"4 idle slots must share the next fallback scan"
+	);
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn slow_idle_scan_waits_a_full_cadence_after_completion() {
+	// Arrange: an empty scan that lasts as long as the fallback cadence (1s).
+	let mut state = State {
+		run: Mutex::new(None),
+		recoveries: AtomicUsize::new(0),
+		visibility: AtomicUsize::new(0),
+		pulls: AtomicUsize::new(0),
+		peak_pulls: AtomicUsize::new(0),
+		entered: Notify::new(),
+		release: Notify::new(),
+		connecting: Notify::new(),
+		first_scan: None,
+		recover_delay: Duration::from_secs(1),
+	};
+	let _ = &mut state;
+	let repository = Repository(Arc::new(state));
+	let runtime = Runtime::new(
+		Arc::new(repository.clone()),
+		Arc::new(Connector(repository.0.clone())),
+		Settings {
+			recovery: Duration::from_secs(5),
+			fallback: Duration::from_secs(1),
+			status: Duration::from_secs(30),
+			test_pause_file: None,
+			test_after_ack_pause_file: None,
+		},
+		true,
+	);
+	let (stop, stopping) = watch::channel(false);
+	let mut tasks = JoinSet::new();
+	tasks.spawn(
+		runtime
+			.clone()
+			.worker(Arc::new(repository.clone()), stopping),
+	);
+
+	// Act: let the first 1s scan finish, then advance 500ms (< cadence).
+	for _ in 0..15 {
+		tokio::task::yield_now().await;
+		tokio::time::advance(Duration::from_millis(100)).await;
+	}
+	let after_completion = repository.0.recoveries.load(Ordering::Acquire);
+
+	stop.send_replace(true);
+	while let Some(result) = tasks.join_next().await {
+		result.unwrap().unwrap();
+	}
+
+	// Assert: the next scan waits a full cadence after the slow scan finishes.
+	assert_eq!(after_completion, 1);
+}
+
+#[rstest]
+#[case(false)]
+#[case(true)]
+#[tokio::test]
+async fn refused_slots_preserve_owner(mut repository: Repository, #[case] cancel: bool) {
+	let barrier = Arc::new(tokio::sync::Barrier::new(2));
+	Arc::get_mut(&mut repository.0).unwrap().first_scan = Some(barrier.clone());
+	let runtime = driver(&repository);
+	let owner = tokio::spawn({
+		let runtime = runtime.clone();
+
+		async move {
+			let guard = runtime.try_start_recovery(Duration::ZERO).unwrap();
+			assert!(runtime.repository.recover().await.unwrap().is_none());
+			guard.finish_idle();
+		}
+	});
+	barrier.wait().await;
+	for _ in 0..2 {
+		let slot = runtime.clone();
+		assert!(
+			tokio::spawn(async move { slot.try_start_recovery(Duration::ZERO).is_none() })
+				.await
+				.unwrap()
+		);
+	}
+	assert_eq!(repository.0.recoveries.load(Ordering::Acquire), 1);
+	assert!(runtime.recovery_window(Duration::ZERO).1);
+	if cancel {
+		owner.abort();
+		assert!(owner.await.unwrap_err().is_cancelled());
+	} else {
+		barrier.wait().await;
+		owner.await.unwrap();
+	}
+	let guard = runtime.try_start_recovery(Duration::ZERO).unwrap();
+	assert!(runtime.repository.recover().await.unwrap().is_some());
+	guard.finish_claimed();
 }

@@ -1,4 +1,4 @@
-"""Sandboxed execution wrapper for registered Script tools (#1657).
+r"""Sandboxed execution wrapper for registered Script tools (#1657).
 
 Runs Python (`python3 -I`), shell (`/bin/sh`), and TypeScript/Deno scripts with:
 - Duty-script framing (`\\x1eaidash-duty-script-output\\n` / `\\x1eaidash-duty-script-error `),

@@ -175,7 +175,14 @@ async fn node_purge_pruned_source_keeps_descendant_admission_federated(
 	.await
 	.unwrap();
 	store
-		.record_output_in(&mut tx, Some(source), thread, "task", parent)
+		.record_output_in_to(
+			&mut tx,
+			Some(source),
+			thread,
+			"task",
+			parent,
+			aidash_domain::provenance::Audience::Thread(thread),
+		)
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
@@ -281,7 +288,14 @@ async fn node_purge_pruned_source_keeps_descendant_admission_federated(
 		if pruned && scenario == "home" {
 			assert!(
 				store
-					.record_output_in(&mut access.tx, Some(source), thread, "task", parent)
+					.record_output_in_to(
+						&mut access.tx,
+						Some(source),
+						thread,
+						"task",
+						parent,
+						aidash_domain::provenance::Audience::Thread(thread),
+					)
 					.await
 					.is_err(),
 				"store output writer also rejects missing live source"

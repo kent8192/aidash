@@ -56,8 +56,6 @@ export function zdrRefusal(
   return null;
 }
 
-/** The server's closed list of Token Encodings. */
-
 /** A bundled vendor logo, or a one-letter mark; never fetched (#1173). */
 function VendorLogo({
   vendor,

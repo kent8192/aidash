@@ -40,9 +40,9 @@ def main():
         raise ValueError('incomplete helper frame')
     sources = json.loads(zlib.decompress(data))
     sys.meta_path.insert(0, Bundle(sources))
-    filename = '/.aidash-helpers/<streamed>/sandbox_v2.py'
+    filename = '/.aidash-helpers/<streamed>/network_probe.py'
     sys.argv[0] = filename
-    exec(compile(sources['sandbox_v2'], filename, 'exec'), {'__name__': '__main__', '__file__': filename})
+    exec(compile(sources['network_probe'], filename, 'exec'), {'__name__': '__main__', '__file__': filename})
 
 
 if __name__ == '__main__':

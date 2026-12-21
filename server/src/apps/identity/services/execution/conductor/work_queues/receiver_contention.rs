@@ -152,3 +152,156 @@ async fn queue_notice_yields_to_a_busy_receiver_and_retries_once_per_key(
 	}
 	check.commit().await.unwrap();
 }
+
+/// #1847, #1906: a Run's worker holds its Run row through a step. A sender
+/// waits only for the Run's inbox head, so a team notice and a member's
+/// result both reach a Run whose row is held, without waiting for it. Runs
+/// created before the input ledger (the fixture above) still need the row
+/// once to mark them ledger-ready, and are refused instead of waiting.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_ready_receiver_takes_notices_and_member_results_while_its_row_is_held(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	db.tenant("acme").await;
+	let store = Store::from_pool(
+		db.connection.clone().into_postgres().unwrap(),
+		DeploymentId::parse("aidash://queue-lock").unwrap(),
+	)
+	.await
+	.unwrap();
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	let thread = store
+		.create_thread(&scope, "alice", "Work Queue")
+		.await
+		.unwrap();
+	let creator = receiver(&store, &scope, &thread, "collect").await;
+	let member = receiver(&store, &scope, &thread, "review").await;
+	let mut tx = store.pool.begin(&scope).await.unwrap();
+	crate::database::native::query(&format!(
+		"UPDATE task_executions SET ledger_worker_ready = true WHERE id IN ('{creator}', '{member}')"
+	))
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let member = store.run(&scope, member).await.unwrap().metadata();
+	let mut holder = store.pool.begin(&scope).await.unwrap();
+	RunInput::locked_run(&mut *holder, creator).await.unwrap();
+
+	let notice = format!("{TEAM_NOTICE_PREFIX}{creator}:wq:pages:1");
+	let mut tx = store.pool.begin(&scope).await.unwrap();
+	timeout(Duration::from_secs(5), async {
+		notify_run_caused(&store, &mut tx, creator, "ready", notice.clone(), None)
+			.await
+			.unwrap();
+		store
+			.accept_member_message_in(&mut *tx, creator, &member, "Reviewed.", "result-1", 1 << 20)
+			.await
+			.unwrap();
+	})
+	.await
+	.expect("a sender waited for the receiver's Run row");
+	tx.commit().await.unwrap();
+	holder.rollback().await.unwrap();
+
+	let mut check = store.pool.begin(&scope).await.unwrap();
+	let inputs = RunInput::for_run(&mut *check, creator).await.unwrap();
+	assert_eq!(inputs.len(), 2, "{inputs:?}");
+	assert!(inputs.iter().any(|input| input.idempotency_key == notice));
+	assert!(inputs.iter().any(|input| input.content == "Reviewed."));
+	check.commit().await.unwrap();
+}
+
+#[rstest::rstest]
+#[case::creator(true)]
+#[case::subnode(false)]
+#[tokio::test]
+async fn queue_locks_yield_to_the_creator_or_a_writable_thread(
+	#[future] database: DatabaseFixture,
+	#[case] hold_creator: bool,
+) {
+	use crate::apps::{
+		execution::{models::subnodes::SubnodeRecord, repositories::subnodes::require_writable},
+		identity::repositories::subnodes::lock_for_queue,
+	};
+	use aidash_domain::{
+		registry::EntityRef,
+		subnodes::{State, Subnode, SubnodeId},
+	};
+	let db = database.await;
+	db.tenant("acme").await;
+	let store = Store::from_pool(
+		db.connection.clone().into_postgres().unwrap(),
+		DeploymentId::parse("aidash://queue-lock").unwrap(),
+	)
+	.await
+	.unwrap();
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	let root = store
+		.create_thread(&scope, "alice", "Work Queue")
+		.await
+		.unwrap();
+	let thread = store
+		.create_thread(&scope, "alice", "Subnode")
+		.await
+		.unwrap();
+	let creator = receiver(&store, &scope, &root, "leader").await;
+	let run = store.run(&scope, creator).await.unwrap();
+	let subnode = Subnode {
+		id: SubnodeId(Uuid::new_v4()),
+		tenant: "acme".into(),
+		node: format!("{}/{}", store.deployment, root.node),
+		creator_run_id: creator,
+		creator_task_id: run.task_id,
+		creator_agent: EntityRef {
+			id: "leader".into(),
+			version: "1".into(),
+		},
+		leader: None,
+		members: vec![],
+		allowance: Default::default(),
+		thread_id: thread.id,
+		title: None,
+		state: State::Active,
+		created_at: chrono::Utc::now(),
+		ended_at: None,
+		ended_reason: None,
+	};
+	let mut seed = store.pool.begin(&scope).await.unwrap();
+	SubnodeRecord::insert_active(&mut *seed, &subnode, "queue-lock", "queue-lock")
+		.await
+		.unwrap();
+	seed.commit().await.unwrap();
+
+	let mut holder = store.pool.begin(&scope).await.unwrap();
+	if hold_creator {
+		RunInput::locked_run(&mut *holder, creator).await.unwrap();
+	} else {
+		// The Tool holds exactly this SHARE lock during placement (#1746).
+		require_writable(&mut *holder, thread.id).await.unwrap();
+	}
+	let mut dispatch = store.pool.begin(&scope).await.unwrap();
+	let error = timeout(
+		Duration::from_secs(5),
+		lock_for_queue(&mut *dispatch, "acme", subnode.id),
+	)
+	.await
+	.expect("dispatch waited on its caller")
+	.unwrap_err();
+	assert!(
+		error.has_database_code("55P03") && error.is_transient_database(),
+		"{error:?}"
+	);
+	dispatch.rollback().await.unwrap();
+	holder.rollback().await.unwrap();
+
+	let mut retry = store.pool.begin(&scope).await.unwrap();
+	let locked = lock_for_queue(&mut *retry, "acme", subnode.id)
+		.await
+		.unwrap();
+	assert_eq!(locked.creator_run_id, creator);
+	assert_eq!(locked.thread_id, thread.id);
+	retry.commit().await.unwrap();
+}

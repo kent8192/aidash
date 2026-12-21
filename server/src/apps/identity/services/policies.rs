@@ -46,7 +46,8 @@ use crate::apps::identity::serializers::policies::{
 	CatalogApprovalRequestView, CatalogImpactQuery, CatalogInput, CatalogMailPreference,
 	CatalogPendingCount, CatalogRequestDecline, CatalogRequestInput, CatalogRequestNextAction,
 	CatalogRequestPage, CatalogRequestReview, CatalogReviewQuery, CatalogReviewResult,
-	CredentialInput, CredentialPage, CredentialRevocation, PolicyReplacement, PolicyWarning,
+	CredentialInput, CredentialPage, CredentialRevocation, DecisionPage, PolicyReplacement,
+	PolicyWarning,
 };
 use aidash_application::authorization::catalog::review::{
 	ApprovalReview, ApprovalReviewSubmission, ReviewItem,
@@ -2516,13 +2517,13 @@ impl PolicyAdministration {
 		actor: Actor,
 		origin: Option<BrowserOrigin>,
 		tenant: String,
-		page: AuthorizationPage,
+		page: DecisionPage,
 	) -> Result<Vec<Value>> {
 		let f = self.runtime.clone();
 		self.administrations()
 			.run(actor, origin, &tenant, async |administrator| {
 				administrator
-					.decisions(&f.store.pool, page.after, page.limit)
+					.decisions(&f.store.pool, page.after, page.limit, page.include_counts)
 					.await
 			})
 			.await

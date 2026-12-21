@@ -11,6 +11,10 @@ pub struct Harness {
 }
 impl Harness {
 	pub async fn worker_once(&self) -> Result<bool> {
+		// `pg_stat_activity` names a step's sessions `<process>/step` (#1823).
+		crate::database::labels::work("step", self.step_once()).await
+	}
+	async fn step_once(&self) -> Result<bool> {
 		let leases = crate::bootstrap::worker_leases(&self.federation.store);
 		let terminal = crate::bootstrap::terminal_repository(&self.federation);
 		if aidash_harness::execution::failure_once(
@@ -27,9 +31,10 @@ impl Harness {
 		}
 		// Admitted before the claim, so a step never waits for connections
 		// while it holds a Run (ADR 0153).
-		let _admitted = self.federation.store.step_admission.admit().await;
+		let mut admitted = self.federation.store.step_admission.admit().await;
 		let visibility = VisibilityEpoch::begin_for(&self.federation.store, "step").await?;
 		let token = Uuid::new_v4();
+		let started = tokio::time::Instant::now();
 		let Some(run) = self
 			.federation
 			.store
@@ -38,7 +43,18 @@ impl Harness {
 		else {
 			return Ok(false);
 		};
-		self.advance_leased(run, token, visibility).await
+		// Charge the step's working memory to the claimed Run's Tenant, so fair
+		// admission compares Tenants rather than one shared slot label (ADR 0246).
+		if let Ok(aidash_application::tenancy::TenancyScope::Tenant(tenant)) =
+			self.federation.store.run_tenancy(run.id).await
+		{
+			admitted.assign_tenant(tenant.to_string());
+		}
+		aidash_harness::execution::timings::with_lease(
+			started.elapsed(),
+			self.advance_leased(run, token, visibility),
+		)
+		.await
 	}
 
 	/// The caller has committed the lease and, for notifications, its disposition.
@@ -60,12 +76,16 @@ impl Harness {
 			.store
 			.pool
 			.operation(&tenancy, || {
-				aidash_harness::execution::advance(
-					scope,
-					&leases,
-					token,
-					self.federation.config.lease_seconds,
-				)
+				crate::authorization::access::audit_worker_step(async {
+					aidash_harness::execution::advance(
+						scope,
+						&leases,
+						token,
+						self.federation.config.lease_seconds,
+					)
+					.await
+					.map_err(Into::into)
+				})
 			})
 			.await?;
 		Ok(true)
@@ -122,30 +142,36 @@ pub(crate) async fn wait_for_inference_interruption(
 	id: Uuid,
 	included_input_seq: i64,
 ) -> Result<InferenceInterruption> {
-	loop {
-		// Polled beside the step: it must not swallow the step's one Stale
-		// report (ADR 0153).
-		match crate::database::visibility::exempt(inference_interruption(
-			store,
-			scope,
-			id,
-			included_input_seq,
-		))
-		.await
-		{
-			Ok(Some(interruption)) => return Ok(interruption),
-			Ok(None) => {}
-			Err(error) => {
-				tracing::warn!(
-					run_id = %id,
-					tenant = scope.tenant_name().map_or("", |tenant| tenant.as_str()),
-					%error,
-					"inference interruption poll failed; retrying"
-				)
+	let store = store.clone();
+	let scope = scope.clone();
+	crate::database::provider_io::isolated_task(async move {
+		loop {
+			// Polled beside the step: it must not swallow the step's one Stale
+			// report (ADR 0153) or count against the step task's open
+			// transactions (ADR 0224, #1967).
+			match crate::database::visibility::exempt(inference_interruption(
+				&store,
+				&scope,
+				id,
+				included_input_seq,
+			))
+			.await
+			{
+				Ok(Some(interruption)) => return Ok(interruption),
+				Ok(None) => {}
+				Err(error) => {
+					tracing::warn!(
+						run_id = %id,
+						tenant = scope.tenant_name().map_or("", |tenant| tenant.as_str()),
+						%error,
+						"inference interruption poll failed; retrying"
+					)
+				}
 			}
+			tokio::time::sleep(INTERRUPTION_POLL).await;
 		}
-		tokio::time::sleep(INTERRUPTION_POLL).await;
-	}
+	})
+	.await
 }
 
 const INTERRUPTION_POLL: std::time::Duration = std::time::Duration::from_millis(250);

@@ -173,12 +173,29 @@ async fn dispatch(
 		if writes {
 			subnodes::require_writable(access.tx.native_mut(), run.thread_id).await?;
 		}
-		service::invoke(&f.store, &mut access, &run, name, input, &key).await
+		service::invoke(&f.store, &mut access, &run, name, input.clone(), &key, None).await
 	}
 	.await;
 	let policy_revision = access.snapshot.revision;
 	let request = match access.finish(result).await? {
 		Invocation::Complete(output) => return Ok(*output),
+		Invocation::Page(plan) => {
+			let drawn = plan.execute(&f.store).await?;
+			let (mut access, run) = run_access(&f, actor, id).await?;
+			let result = async {
+				if access.snapshot.revision != policy_revision {
+					return Err(Error::Forbidden);
+				}
+				match service::invoke(&f.store, &mut access, &run, name, input, &key, Some(drawn))
+					.await?
+				{
+					Invocation::Complete(output) => Ok(*output),
+					_ => Err(Error::Conflict("FILE_CHANGED".into())),
+				}
+			}
+			.await;
+			return access.finish(result).await;
+		}
 		Invocation::Pod(request) => request,
 	};
 	let ran = request.execute(&run.metadata()).await;

@@ -30,6 +30,7 @@ import {
   itemJoinParticipants,
   itemJudgmentState,
   latestEvidenceCheck,
+  queueWaitReason,
   resolveSelectedItem,
   resolveSelectedQueue,
   sortedItemHistory,
@@ -229,7 +230,7 @@ function WorkQueueItemDetails({
         </p>
         {item.wait_reason && (
           <p>
-            {t("wqWaitReason")}: {item.wait_reason}
+            {t("wqWaitReason")}: {queueWaitReason(t, item.wait_reason)}
           </p>
         )}
         {judgmentState?.status === "held" && (
@@ -325,7 +326,8 @@ function WorkQueueItemDetails({
                 )}
                 {participant.wait_reason && (
                   <span className="text-muted-foreground">
-                    {t("wqWaitReason")}: {participant.wait_reason}
+                    {t("wqWaitReason")}:{" "}
+                    {queueWaitReason(t, participant.wait_reason)}
                   </span>
                 )}
               </li>
@@ -356,7 +358,9 @@ function WorkQueueItemDetails({
                     <small>
                       {translateItemLabel(t, "wqStatus_", member.status)}
                     </small>
-                    {member.wait_reason && <span>{member.wait_reason}</span>}
+                    {member.wait_reason && (
+                      <span>{queueWaitReason(t, member.wait_reason)}</span>
+                    )}
                   </>
                 )
               );
@@ -679,10 +683,24 @@ export function TopologyPicture({
               {t("wqJudgmentHold")}: {judgmentHoldCount}
             </p>
           )}
-          {queueSummary?.circuit_broken && (
+          {queueSummary?.breaker_hold ? (
             <p className="text-xs text-destructive" role="alert">
-              {t("wqCircuitBroken")}
+              {t("wqBreakerHold")} · {queueSummary.breaker_hold.reason} ·{" "}
+              {t("wqBreakerHeldItems")}:{" "}
+              {queueSummary.breaker_hold.failed_items.join(", ")} ·{" "}
+              {queueSummary.breaker_hold.person_required
+                ? t("wqBreakerPersonRequired")
+                : t("wqBreakerConductorResumes").replace(
+                    "{count}",
+                    String(queueSummary.breaker_hold.conductor_resumes_left),
+                  )}
             </p>
+          ) : (
+            queueSummary?.circuit_broken && (
+              <p className="text-xs text-destructive" role="alert">
+                {t("wqCircuitBroken")}
+              </p>
+            )
           )}
           {queueSummary?.sign_in_hold && (
             <p className="text-xs text-destructive" role="alert">
@@ -769,7 +787,8 @@ export function TopologyPicture({
                     </div>
                     {item.wait_reason && (
                       <p className="text-muted-foreground">
-                        {t("wqWaitReason")}: {item.wait_reason}
+                        {t("wqWaitReason")}:{" "}
+                        {queueWaitReason(t, item.wait_reason)}
                       </p>
                     )}
                     {judgmentState?.status === "held" &&

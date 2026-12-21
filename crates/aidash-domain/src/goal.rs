@@ -6,24 +6,18 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub mod budget;
 pub mod evidence;
+pub mod machine;
+pub mod scope;
+pub mod settlement;
 
+pub const MAX_GOAL_CHARACTERS: usize = 4_000;
 pub const MAX_REASON_CHARACTERS: usize = 2_000;
 
 pub fn validate_goal(goal: Option<&str>) -> Result<()> {
 	if goal.is_some_and(|goal| goal.trim().is_empty()) {
 		return Err(Error::Invalid("Goal must contain text".into()));
-	}
-	Ok(())
-}
-
-pub fn validate_goal_window(goal: &str, context_window: usize) -> Result<()> {
-	let limit = context_window / 10;
-	let estimate = crate::context::estimated_tokens(goal);
-	if estimate > limit {
-		return Err(Error::Invalid(format!(
-			"Goal estimates at {estimate} tokens, exceeding the judge model limit of {limit} tokens (10% of its context window)"
-		)));
 	}
 	Ok(())
 }
@@ -162,9 +156,9 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn goal_limit_uses_the_token_estimate_and_model_window() {
-		assert!(validate_goal_window("界", 30).is_ok());
-		assert!(validate_goal_window("界", 29).is_err());
+	fn goals_are_independent_of_model_windows() {
+		assert!(validate_goal(Some(" ")).is_err());
+		assert!(validate_goal(Some(&"界".repeat(40000))).is_ok());
 		assert!(validate_goal(None).is_ok());
 	}
 

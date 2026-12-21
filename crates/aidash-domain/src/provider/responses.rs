@@ -38,7 +38,7 @@ pub fn input_body(request: &ModelRequest, parts: impl Iterator<Item = Value>) ->
 
 /// Reserve the larger media framing. The estimate includes namespaced tools
 /// and provider activity so it can cover either Responses transport.
-pub(crate) fn estimate_input_body(
+pub(crate) fn projection_input_body(
 	request: &ModelRequest,
 	parts: impl Iterator<Item = Value> + Clone,
 ) -> Result<Value> {
@@ -165,6 +165,18 @@ fn build(
 		body["text"] = json!({"format":text_format(format)?});
 	}
 	Ok(body)
+}
+
+pub(crate) fn tool_list_value(specs: &[super::ToolSpec], namespaced: bool) -> Value {
+	tool_list(specs, namespaced)
+}
+
+pub(crate) fn additional_tools_value(specs: &[super::ToolSpec], namespaced: bool) -> Value {
+	additional_tools(specs, namespaced)
+}
+
+pub(crate) fn text_format_value(format: &Value) -> Result<Value> {
+	text_format(format)
 }
 
 /// Function tools in the Responses shape, in the Aidash namespace for the
