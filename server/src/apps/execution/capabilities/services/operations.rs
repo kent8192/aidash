@@ -15,8 +15,11 @@ pub(in crate::apps::execution) async fn request_files(
 /// Includes Task Pod lease renewal and Stint-end checkpoints. Production
 /// supervises the same loops separately in bootstrap.
 pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> Result<()> {
-	use super::reclamation::{IsolatedLoop, join_isolated};
+	use super::reclamation::{IsolatedLoop, join_isolated_under};
 	use aidash_application::ports::capabilities::processing::CapabilityBackgroundJobs as _;
+
+	let supervisor = aidash_application::task_group::DrainSupervisor::new(1);
+	let reclamation_supervisor = supervisor.clone();
 
 	let execution_store = store.clone();
 	let execution_stopping = stopping.clone();
@@ -34,62 +37,67 @@ pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> 
 	let network_stopping = stopping.clone();
 	let references_store = store.clone();
 	let references_stopping = stopping.clone();
-	join_isolated([
-		Box::pin(async move {
-			let repository = crate::bootstrap::operation_processing_repository(&execution_store);
-			let runner = crate::bootstrap::runner_transport(&execution_store);
-			aidash_runtime::capabilities::execution_loop(&repository, &runner, execution_stopping)
+	join_isolated_under(
+		&supervisor,
+		[
+			Box::pin(async move {
+				let repository =
+					crate::bootstrap::operation_processing_repository(&execution_store);
+				let runner = crate::bootstrap::runner_transport(&execution_store);
+				aidash_runtime::capabilities::execution_loop(
+					&repository,
+					&runner,
+					execution_stopping,
+				)
 				.await
 				.map_err(crate::Error::from)
-		}) as IsolatedLoop,
-		Box::pin(async move {
-			let repository = crate::bootstrap::operation_processing_repository(&recheck_store);
-			aidash_runtime::capabilities::read_recheck_loop(&repository, recheck_stopping)
+			}) as IsolatedLoop,
+			Box::pin(async move {
+				let repository = crate::bootstrap::operation_processing_repository(&recheck_store);
+				aidash_runtime::capabilities::read_recheck_loop(&repository, recheck_stopping)
+					.await
+					.map_err(crate::Error::from)
+			}),
+			Box::pin(async move {
+				read_recheck_maintenance(&maintenance_store, maintenance_stopping)
+					.await
+					.map_err(crate::Error::from)
+			}),
+			Box::pin(async move {
+				crate::apps::execution::repositories::placement::watch_releases(
+					&placement_store,
+					placement_stopping,
+				)
 				.await
 				.map_err(crate::Error::from)
-		}),
-		Box::pin(async move {
-			read_recheck_maintenance(&maintenance_store, maintenance_stopping)
-				.await
-				.map_err(crate::Error::from)
-		}),
-		Box::pin(async move {
-			crate::apps::execution::repositories::placement::watch_releases(
-				&placement_store,
-				placement_stopping,
-			)
-			.await
-			.map_err(crate::Error::from)
-		}),
-		Box::pin(async move {
-			task_pod_leases(&leases_store, leases_stopping)
-				.await
-				.map_err(crate::Error::from)
-		}),
-		Box::pin(async move {
-			task_layer_checkpoints(&checkpoints_store, checkpoints_stopping)
-				.await
-				.map_err(crate::Error::from)
-		}),
-		Box::pin(async move {
-			crate::bootstrap::capability_background_jobs(&network_store)
-				.network(network_stopping)
-				.await
-				.map_err(crate::Error::from)
-		}),
-		Box::pin(async move {
-			crate::bootstrap::capability_background_jobs(&references_store)
-				.references(references_stopping)
-				.await
-				.map_err(crate::Error::from)
-		}),
-		Box::pin(async move {
-			crate::bootstrap::capability_background_jobs(&store)
-				.reclamation(stopping)
-				.await
-				.map_err(crate::Error::from)
-		}),
-	])
+			}),
+			Box::pin(async move {
+				task_pod_leases(&leases_store, leases_stopping)
+					.await
+					.map_err(crate::Error::from)
+			}),
+			Box::pin(async move {
+				task_layer_checkpoints(&checkpoints_store, checkpoints_stopping)
+					.await
+					.map_err(crate::Error::from)
+			}),
+			Box::pin(async move {
+				crate::bootstrap::capability_background_jobs(&network_store)
+					.network(network_stopping)
+					.await
+					.map_err(crate::Error::from)
+			}),
+			Box::pin(async move {
+				crate::bootstrap::capability_background_jobs(&references_store)
+					.references(references_stopping)
+					.await
+					.map_err(crate::Error::from)
+			}),
+			Box::pin(async move {
+				super::reclamation::run_under(store, stopping, reclamation_supervisor).await
+			}),
+		],
+	)
 	.await
 }
 

@@ -124,7 +124,9 @@ pub struct TaskCancelled {
 	pub detail: String,
 }
 
-/// Per-child isolation context inherited explicitly by a spawned task.
+/// Per-child isolation context inherited explicitly by a non-cancellable
+/// spawned task. Cooperative async cleanup requires the `*_cancellable`
+/// overloads that deliver [`CancelSignal`].
 #[derive(Debug, Clone, Default)]
 pub struct ChildContext {
 	pub expected_visibility_epoch: Option<ExpectedVisibilityEpoch>,
@@ -145,16 +147,11 @@ impl ChildContext {
 		self.cleanup = CleanupOwner::AbortUnder(supervisor);
 		self
 	}
-
-	pub fn await_under(mut self, supervisor: DrainSupervisor) -> Self {
-		self.cleanup = CleanupOwner::AwaitUnder(supervisor);
-		self
-	}
 }
 
 /// Handle to a single isolated child task. Dropping it before [`Self::join`]
-/// finishes aborts the child (or signals cooperative cancellation for
-/// [`CleanupOwner::AwaitUnder`]).
+/// finishes aborts the child (or signals cooperative cancellation when spawned
+/// via [`try_spawn_isolated_cancellable`]).
 pub struct IsolatedHandle<T> {
 	handle: JoinHandle<IsolatedOutput<T>>,
 	abort: AbortHandle,
@@ -229,10 +226,13 @@ struct RegisteredChild {
 	supervisor: Option<(DrainSupervisor, u64)>,
 }
 
-fn register_child(cleanup: &CleanupOwner) -> Result<RegisteredChild, DrainError> {
-	let await_cleanup = cleanup.policy() == CancelPolicy::AwaitCleanup;
-	if let Some(supervisor) = cleanup.supervisor() {
-		let (id, lease, cancel_tx, cancel_signal) = supervisor.register(cleanup.policy())?;
+fn register_child(
+	supervisor: Option<&DrainSupervisor>,
+	policy: CancelPolicy,
+) -> Result<RegisteredChild, DrainError> {
+	let await_cleanup = policy == CancelPolicy::AwaitCleanup;
+	if let Some(supervisor) = supervisor {
+		let (id, lease, cancel_tx, cancel_signal) = supervisor.register(policy)?;
 		Ok(RegisteredChild {
 			lease: Some(lease),
 			cancel_tx,
@@ -241,6 +241,11 @@ fn register_child(cleanup: &CleanupOwner) -> Result<RegisteredChild, DrainError>
 			supervisor: Some((supervisor.clone(), id)),
 		})
 	} else {
+		debug_assert_eq!(
+			policy,
+			CancelPolicy::AbortTask,
+			"cooperative cleanup requires a surviving DrainSupervisor"
+		);
 		let (cancel_tx, cancel_signal) = CancelSignal::pair();
 		Ok(RegisteredChild {
 			lease: None,
@@ -252,25 +257,41 @@ fn register_child(cleanup: &CleanupOwner) -> Result<RegisteredChild, DrainError>
 	}
 }
 
+/// Owns the boxed child future and its supervisor lease in declaration order.
+/// Even if Tokio aborts the task before its first poll, `future` (including
+/// any guards captured by `work`) drops completely before `_lease` releases
+/// the drain barrier.
+struct LeaseGuardFuture<F> {
+	future: Pin<Box<F>>,
+	_lease: Option<drain::ChildLease>,
+}
+
+impl<F: Future> Future for LeaseGuardFuture<F> {
+	type Output = F::Output;
+
+	fn poll(
+		mut self: Pin<&mut Self>,
+		cx: &mut std::task::Context<'_>,
+	) -> std::task::Poll<Self::Output> {
+		self.future.as_mut().poll(cx)
+	}
+}
+
 async fn run_child_body<T>(
-	lease: Option<drain::ChildLease>,
 	check: fn(&'static str),
 	expected: Option<ExpectedVisibilityEpoch>,
 	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
 	+ Send
 	+ 'static,
 ) -> IsolatedOutput<T> {
-	// Declared first so reverse drop order releases the supervisor drain lease
-	// only after transactions, OutsideTx root, and task-local scopes drop.
-	let _lease = lease;
-	let run = async move {
+	let run = OutsideTx::with_owner(async move {
 		let (value, refusal_note) =
 			refusal_note::scoped(OutsideTx::with_root(check, async move |outside| {
 				work(outside).await
 			}))
 			.await;
 		(value, refusal_note)
-	};
+	});
 	let ((value, refusal_note), visibility_stale) = match expected {
 		Some(epoch) => visibility::scope_expected_epoch(epoch, run).await,
 		None => (run.await, false),
@@ -284,7 +305,9 @@ async fn run_child_body<T>(
 
 fn spawn_inner<T>(
 	check: fn(&'static str),
-	context: ChildContext,
+	expected: Option<ExpectedVisibilityEpoch>,
+	supervisor: Option<&DrainSupervisor>,
+	policy: CancelPolicy,
 	work: impl for<'a> FnOnce(
 		&'a mut OutsideTx,
 		CancelSignal,
@@ -296,16 +319,16 @@ where
 	T: Send + 'static,
 {
 	let span = tracing::Span::current();
-	let registered = register_child(&context.cleanup)?;
+	let registered = register_child(supervisor, policy)?;
 	let cancel_signal = registered.cancel_signal;
 	let supervisor = registered.supervisor.clone();
-	let future = run_child_body(
-		registered.lease,
-		check,
-		context.expected_visibility_epoch,
-		move |outside| work(outside, cancel_signal),
-	)
-	.instrument(span);
+	let future = LeaseGuardFuture {
+		future: Box::pin(
+			run_child_body(check, expected, move |outside| work(outside, cancel_signal))
+				.instrument(span),
+		),
+		_lease: registered.lease,
+	};
 	let handle = tokio::spawn(future);
 	let abort = handle.abort_handle();
 	if let Some((sup, id)) = &supervisor {
@@ -331,7 +354,9 @@ where
 	outside.assert_current_task("spawn_isolated");
 	spawn_inner(
 		outside.root_check(),
-		ChildContext::default(),
+		None,
+		None,
+		CancelPolicy::AbortTask,
 		move |_child, _cancel| Box::pin(work),
 	)
 	.expect("default cleanup owner has no supervisor")
@@ -351,7 +376,9 @@ where
 	outside.assert_current_task("spawn_isolated_with_epoch");
 	spawn_inner(
 		outside.root_check(),
-		ChildContext::new().with_expected_epoch(expected),
+		Some(expected),
+		None,
+		CancelPolicy::AbortTask,
 		move |_child, _cancel| Box::pin(work),
 	)
 	.expect("default cleanup owner has no supervisor")
@@ -371,14 +398,16 @@ where
 	outside.assert_current_task("spawn_isolated_root");
 	spawn_inner(
 		outside.root_check(),
-		ChildContext::default(),
+		None,
+		None,
+		CancelPolicy::AbortTask,
 		move |child, _cancel| work(child),
 	)
 	.expect("default cleanup owner has no supervisor")
 }
 
 /// Spawn an isolated child task with explicit Visibility Epoch and surviving
-/// cleanup owner registration.
+/// abort-cleanup owner registration.
 pub fn try_spawn_isolated_with_context<F>(
 	outside: &mut OutsideTx,
 	context: ChildContext,
@@ -389,9 +418,13 @@ where
 	F::Output: Send + 'static,
 {
 	outside.assert_current_task("try_spawn_isolated_with_context");
-	spawn_inner(outside.root_check(), context, move |_child, _cancel| {
-		Box::pin(work)
-	})
+	spawn_inner(
+		outside.root_check(),
+		context.expected_visibility_epoch,
+		context.cleanup.supervisor(),
+		CancelPolicy::AbortTask,
+		move |_child, _cancel| Box::pin(work),
+	)
 }
 
 /// Spawn an isolated child task registered for cooperative async cleanup under
@@ -408,33 +441,37 @@ where
 	F::Output: Send + 'static,
 {
 	outside.assert_current_task("try_spawn_isolated_cancellable");
-	let mut context = ChildContext::new().await_under(supervisor);
-	if let Some(epoch) = expected {
-		context = context.with_expected_epoch(epoch);
-	}
-	spawn_inner(outside.root_check(), context, move |_child, cancel| {
-		Box::pin(work(cancel))
-	})
+	spawn_inner(
+		outside.root_check(),
+		expected,
+		Some(&supervisor),
+		CancelPolicy::AwaitCleanup,
+		move |_child, cancel| Box::pin(work(cancel)),
+	)
 }
 
-/// Adapter-only entry point for independent database-poll tasks that do not yet
-/// carry a caller-owned `&mut OutsideTx` (#1967, pre-PR 4/5 transition).
-/// `scripts/static_checks.py` restricts calls to approved boundary adapters.
-pub fn try_spawn_independent_root<F>(
+/// Adapter-only entry point for independent database-poll and nested group
+/// coordinator tasks that do not yet carry a caller-owned `&mut OutsideTx`
+/// (#1928, #1967, pre-PR 4/5 transition). `scripts/static_checks.py` restricts
+/// calls to approved boundary adapters.
+pub fn try_spawn_independent_root<T>(
 	check: fn(&'static str),
 	cleanup: CleanupOwner,
 	expected: Option<ExpectedVisibilityEpoch>,
-	work: F,
-) -> Result<IsolatedHandle<F::Output>, DrainError>
+	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
+	+ Send
+	+ 'static,
+) -> Result<IsolatedHandle<T>, DrainError>
 where
-	F: Future + Send + 'static,
-	F::Output: Send + 'static,
+	T: Send + 'static,
 {
-	let context = ChildContext {
-		expected_visibility_epoch: expected,
-		cleanup,
-	};
-	spawn_inner(check, context, move |_child, _cancel| Box::pin(work))
+	spawn_inner(
+		check,
+		expected,
+		cleanup.supervisor(),
+		CancelPolicy::AbortTask,
+		move |child, _cancel| work(child),
+	)
 }
 
 struct ChildRecord {
@@ -480,7 +517,9 @@ impl<T: 'static> TaskGroup<T> {
 	fn push_inner(
 		&mut self,
 		check: fn(&'static str),
-		context: ChildContext,
+		expected: Option<ExpectedVisibilityEpoch>,
+		supervisor: Option<&DrainSupervisor>,
+		policy: CancelPolicy,
 		work: impl for<'a> FnOnce(
 			&'a mut OutsideTx,
 			CancelSignal,
@@ -493,20 +532,22 @@ impl<T: 'static> TaskGroup<T> {
 	{
 		let index = self.children.len();
 		let span = tracing::Span::current();
-		let registered = register_child(&context.cleanup)?;
+		let registered = register_child(supervisor, policy)?;
 		let cancel_signal = registered.cancel_signal;
 		let supervisor = registered.supervisor.clone();
-		let future = async move {
-			let output = run_child_body(
-				registered.lease,
-				check,
-				context.expected_visibility_epoch,
-				move |outside| work(outside, cancel_signal),
-			)
-			.await;
-			(index, output)
-		}
-		.instrument(span);
+		let future = LeaseGuardFuture {
+			future: Box::pin(
+				async move {
+					let output = run_child_body(check, expected, move |outside| {
+						work(outside, cancel_signal)
+					})
+					.await;
+					(index, output)
+				}
+				.instrument(span),
+			),
+			_lease: registered.lease,
+		};
 		let abort = self.tasks.spawn(future);
 		if let Some((sup, id)) = &supervisor {
 			sup.attach_abort(*id, abort.clone());
@@ -530,7 +571,9 @@ impl<T: 'static> TaskGroup<T> {
 		outside.assert_current_task("TaskGroup::spawn");
 		self.push_inner(
 			outside.root_check(),
-			ChildContext::default(),
+			None,
+			None,
+			CancelPolicy::AbortTask,
 			move |_child, _cancel| Box::pin(work),
 		)
 		.expect("default cleanup owner has no supervisor")
@@ -551,7 +594,9 @@ impl<T: 'static> TaskGroup<T> {
 		outside.assert_current_task("TaskGroup::spawn_with_epoch");
 		self.push_inner(
 			outside.root_check(),
-			ChildContext::new().with_expected_epoch(expected),
+			Some(expected),
+			None,
+			CancelPolicy::AbortTask,
 			move |_child, _cancel| Box::pin(work),
 		)
 		.expect("default cleanup owner has no supervisor")
@@ -572,14 +617,16 @@ impl<T: 'static> TaskGroup<T> {
 		outside.assert_current_task("TaskGroup::spawn_root");
 		self.push_inner(
 			outside.root_check(),
-			ChildContext::default(),
+			None,
+			None,
+			CancelPolicy::AbortTask,
 			move |child, _cancel| work(child),
 		)
 		.expect("default cleanup owner has no supervisor")
 	}
 
 	/// Spawn an isolated child task with explicit Visibility Epoch and surviving
-	/// cleanup owner registration.
+	/// abort-cleanup owner registration.
 	pub fn try_spawn_with_context<F>(
 		&mut self,
 		outside: &mut OutsideTx,
@@ -591,9 +638,13 @@ impl<T: 'static> TaskGroup<T> {
 		T: Send + 'static,
 	{
 		outside.assert_current_task("TaskGroup::try_spawn_with_context");
-		self.push_inner(outside.root_check(), context, move |_child, _cancel| {
-			Box::pin(work)
-		})
+		self.push_inner(
+			outside.root_check(),
+			context.expected_visibility_epoch,
+			context.cleanup.supervisor(),
+			CancelPolicy::AbortTask,
+			move |_child, _cancel| Box::pin(work),
+		)
 	}
 
 	/// Spawn an isolated child task with cooperative async cleanup registered
@@ -610,13 +661,13 @@ impl<T: 'static> TaskGroup<T> {
 		T: Send + 'static,
 	{
 		outside.assert_current_task("TaskGroup::try_spawn_cancellable");
-		let mut context = ChildContext::new().await_under(supervisor);
-		if let Some(epoch) = expected {
-			context = context.with_expected_epoch(epoch);
-		}
-		self.push_inner(outside.root_check(), context, move |_child, cancel| {
-			Box::pin(work(cancel))
-		})
+		self.push_inner(
+			outside.root_check(),
+			expected,
+			Some(&supervisor),
+			CancelPolicy::AwaitCleanup,
+			move |_child, cancel| Box::pin(work(cancel)),
+		)
 	}
 
 	fn cancel_remaining(&mut self) {

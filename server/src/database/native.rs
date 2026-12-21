@@ -230,11 +230,10 @@ impl Pool {
 		scope: &TenancyScope,
 		work: impl for<'t> AsyncFnOnce(&'t mut Transaction) -> Result<T>,
 	) -> Result<T> {
-		outside
-			.exclusive_disposing("Pool::scoped_with", async || {
-				self.scoped_disposing(scope, work).await
-			})
-			.await
+		with_disposal_fence(outside, "Pool::scoped_with", async || {
+			self.scoped_disposing(scope, work).await
+		})
+		.await
 	}
 	/// Capability-bound version of [`Self::atomic`] for ADR 0234 callers.
 	pub async fn atomic_with<T>(
@@ -243,16 +242,15 @@ impl Pool {
 		scope: &TenancyScope,
 		work: impl for<'t> AsyncFnOnce(&'t mut AtomicTransaction) -> Result<T>,
 	) -> Result<T> {
-		outside
-			.exclusive_disposing("Pool::atomic_with", async || {
-				let result = self.atomic(scope, work).await;
-				let disposed = result
-					.as_ref()
-					.err()
-					.is_none_or(|error| !is_unconfirmed_disposal(error));
-				(result, disposed)
-			})
-			.await
+		with_disposal_fence(outside, "Pool::atomic_with", async || {
+			let result = self.atomic(scope, work).await;
+			let disposed = result
+				.as_ref()
+				.err()
+				.is_none_or(|error| !is_unconfirmed_disposal(error));
+			(result, disposed)
+		})
+		.await
 	}
 	/// Capability-bound version of [`Self::atomic_write`] for ADR 0234 callers.
 	pub async fn atomic_write_with<T>(
@@ -261,16 +259,15 @@ impl Pool {
 		scope: &TenancyScope,
 		work: impl for<'t> AsyncFnOnce(&'t mut AtomicTransaction) -> Result<T>,
 	) -> Result<T> {
-		outside
-			.exclusive_disposing("Pool::atomic_write_with", async || {
-				let result = self.atomic_write(scope, work).await;
-				let disposed = result
-					.as_ref()
-					.err()
-					.is_none_or(|error| !is_unconfirmed_disposal(error));
-				(result, disposed)
-			})
-			.await
+		with_disposal_fence(outside, "Pool::atomic_write_with", async || {
+			let result = self.atomic_write(scope, work).await;
+			let disposed = result
+				.as_ref()
+				.err()
+				.is_none_or(|error| !is_unconfirmed_disposal(error));
+			(result, disposed)
+		})
+		.await
 	}
 	/// Run `work` in a transaction opened in `scope`, committing when it
 	/// succeeds. An error rolls the transaction back.
@@ -740,26 +737,60 @@ impl<T: TransactionExecutor + ?Sized> Executor for &mut T {
 	}
 }
 
-fn is_unconfirmed_disposal(error: &Error) -> bool {
+async fn with_disposal_fence<T>(
+	outside: &mut OutsideTx,
+	operation: &'static str,
+	work: impl AsyncFnOnce() -> (Result<T>, bool),
+) -> Result<T> {
+	let fence = outside.disposal_fence(operation);
+	let slot = Arc::new(std::sync::Mutex::new(Some(fence)));
+	let remaining = slot.clone();
+	outside
+		.exclusive_disposing_checked(
+			operation,
+			move || {
+				remaining
+					.lock()
+					.unwrap_or_else(std::sync::PoisonError::into_inner)
+					.is_some()
+			},
+			async || super::disposal::scope(slot, work).await,
+		)
+		.await
+}
+
+pub(super) fn is_unconfirmed_disposal_framework(
+	framework: &reinhardt::core::exception::Error,
+) -> bool {
+	framework.database_error().is_some_and(|db| {
+		if matches!(
+			db.code(),
+			Some("event_rollback_unconfirmed" | super::limits::UNCONFIRMED_ROLLBACK_CODE)
+		) {
+			return true;
+		}
+		if matches!(
+			db.code(),
+			Some(super::fair_share::POOL_BUSY_CODE | super::limits::CONNECTIONS_EXHAUSTED_CODE)
+		) {
+			return false;
+		}
+		matches!(
+			db.kind(),
+			reinhardt::core::exception::DatabaseErrorKind::Connection
+				| reinhardt::core::exception::DatabaseErrorKind::Timeout
+		)
+	})
+}
+
+pub(super) fn is_unconfirmed_disposal(error: &Error) -> bool {
 	if error.has_database_code("event_rollback_unconfirmed")
 		|| error.has_database_code(super::limits::UNCONFIRMED_ROLLBACK_CODE)
 	{
 		return true;
 	}
 	match error {
-		Error::Framework(framework) => framework.database_error().is_some_and(|db| {
-			if matches!(
-				db.code(),
-				Some(super::fair_share::POOL_BUSY_CODE | super::limits::CONNECTIONS_EXHAUSTED_CODE)
-			) {
-				return false;
-			}
-			matches!(
-				db.kind(),
-				reinhardt::core::exception::DatabaseErrorKind::Connection
-					| reinhardt::core::exception::DatabaseErrorKind::Timeout
-			)
-		}),
+		Error::Framework(framework) => is_unconfirmed_disposal_framework(framework),
 		_ => false,
 	}
 }
@@ -814,11 +845,7 @@ impl InScope<'_> {
 			}
 		};
 		match self.outside.take() {
-			Some(outside) => {
-				outside
-					.exclusive_disposing("Pool::in_scope_with", exec)
-					.await
-			}
+			Some(outside) => with_disposal_fence(outside, "Pool::in_scope_with", exec).await,
 			None => exec().await.0,
 		}
 	}

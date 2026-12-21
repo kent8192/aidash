@@ -56,6 +56,9 @@ impl Drop for Locks {
 }
 
 pub(in crate::database) struct Remembering {
+	// Declared before `inner` so an unconfirmed disposal fence is registered
+	// before dropping the connection spawns SQLx's `after_release` hook.
+	disposal: Option<crate::database::disposal::PendingDisposal>,
 	inner: Box<dyn TransactionExecutor>,
 	publication_started: Option<std::time::Instant>,
 	status: Status,
@@ -148,6 +151,7 @@ fn framework(error: crate::Error) -> FrameworkError {
 impl Remembering {
 	pub(in crate::database) fn new(inner: Box<dyn TransactionExecutor>) -> Self {
 		Self {
+			disposal: None,
 			inner,
 			publication_started: None,
 			status: Default::default(),
@@ -166,13 +170,35 @@ impl Remembering {
 	pub(in crate::database) async fn stage_events(&mut self, mode: Mode) -> Result<()> {
 		use reinhardt::db::orm::execution::convert_values;
 		use reinhardt::query::{PostgresQueryBuilder, Query, QueryStatementBuilder};
-		let (sql, values) = Query::select()
-			.expr(crate::database::scope::set_config(
+		if crate::database::disposal::has_slot() {
+			// Identify the physical backend instead of a session GUC because
+			// PostgreSQL reverts `set_config(..., false)` on ROLLBACK.
+			let mut select = Query::select();
+			select.expr(crate::database::scope::set_config(
 				SETTING,
 				mode.marker().into(),
-			))
-			.build(PostgresQueryBuilder);
-		self.inner.execute(&sql, convert_values(values)).await?;
+			));
+			crate::database::disposal::select_backend_identity(&mut select);
+			let (sql, values) = select.build(PostgresQueryBuilder);
+			let row = self.inner.fetch_one(&sql, convert_values(values)).await?;
+			let system_id = row.get::<i64>("system_id").map_err(FrameworkError::from)?;
+			let backend_pid = row
+				.get::<i32>("backend_pid")
+				.map_err(FrameworkError::from)?;
+			let key = crate::database::disposal::BackendKey {
+				system_id,
+				backend_pid,
+			};
+			self.disposal = crate::database::disposal::take_slot(key);
+		} else {
+			let (sql, values) = Query::select()
+				.expr(crate::database::scope::set_config(
+					SETTING,
+					mode.marker().into(),
+				))
+				.build(PostgresQueryBuilder);
+			self.inner.execute(&sql, convert_values(values)).await?;
+		}
 		self.publication_started = Some(std::time::Instant::now());
 		Ok(())
 	}
@@ -186,6 +212,10 @@ impl Remembering {
 		};
 		let mut publication = Publication::default();
 		if let Err(cause) = publication.flush(self.inner.as_mut(), started).await {
+			let mut disposal = self.disposal.take();
+			if let Some(d) = disposal.as_mut() {
+				d.register_before_terminal();
+			}
 			let rollback = self.inner.rollback().await;
 			publication.aborted(&cause, rollback.is_ok());
 			if let Err(error) = rollback {
@@ -200,9 +230,31 @@ impl Remembering {
 				.with_source(cause)
 				.into());
 			}
+			if let Some(d) = disposal.as_mut() {
+				d.confirm();
+			}
 			return Err(cause);
 		}
-		publication.committed(self.inner.commit().await)
+		let mut disposal = self.disposal.take();
+		if let Some(d) = disposal.as_mut() {
+			d.register_before_terminal();
+		}
+		let result = self.inner.commit().await;
+		match &result {
+			Ok(()) => {
+				if let Some(d) = disposal.as_mut() {
+					d.confirm();
+				}
+			}
+			Err(error) => {
+				if !crate::database::native::is_unconfirmed_disposal_framework(error)
+					&& let Some(d) = disposal.as_mut()
+				{
+					d.confirm();
+				}
+			}
+		}
+		publication.committed(result)
 	}
 
 	pub(super) fn mark(&mut self) -> SavepointMark {
@@ -221,14 +273,21 @@ impl Remembering {
 
 	// Native, erased and both ORM entry points terminate here. No durable
 	// pre-commit work is safe once a statement has failed or been cancelled.
-	pub(super) async fn finish(self: Box<Self>) -> crate::Result<()> {
+	pub(super) async fn finish(mut self: Box<Self>) -> crate::Result<()> {
 		let prepared = self.prepare().await;
 		if let Err(cause) = prepared {
+			let mut disposal = self.disposal.take();
+			if let Some(d) = disposal.as_mut() {
+				d.register_before_terminal();
+			}
 			if let Err(error) = self.inner.rollback().await {
 				tracing::warn!(%error, "rolling back an aborted transaction failed");
 				return Err(
 					crate::database::limits::unconfirmed_rollback_with(cause, error).into(),
 				);
+			}
+			if let Some(d) = disposal.as_mut() {
+				d.confirm();
 			}
 			return Err(cause);
 		}
@@ -513,11 +572,20 @@ impl TransactionExecutor for Remembering {
 	async fn commit(self: Box<Self>) -> Result<()> {
 		self.finish().await.map_err(framework)
 	}
-	async fn rollback(self: Box<Self>) -> Result<()> {
-		self.inner
-			.rollback()
-			.await
-			.map_err(crate::database::limits::unconfirmed_rollback)
+	async fn rollback(mut self: Box<Self>) -> Result<()> {
+		let mut disposal = self.disposal.take();
+		if let Some(d) = disposal.as_mut() {
+			d.register_before_terminal();
+		}
+		match self.inner.rollback().await {
+			Ok(()) => {
+				if let Some(d) = disposal.as_mut() {
+					d.confirm();
+				}
+				Ok(())
+			}
+			Err(error) => Err(crate::database::limits::unconfirmed_rollback(error)),
+		}
 	}
 	async fn savepoint(&mut self, name: &str) -> Result<()> {
 		self.status.start()?;

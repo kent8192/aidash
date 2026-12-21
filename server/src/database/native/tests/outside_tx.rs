@@ -1,6 +1,6 @@
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
-use crate::database::{dispatch_provider, provider_io::open, run_root};
+use crate::database::{dispatch_provider, provider_io::open, run_owner, run_root};
 use aidash_application::tenancy::TEST_FIXTURE;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, LockBehavior, LockType, PostgresQueryBuilder, Query as Statement,
@@ -47,7 +47,7 @@ async fn locks_end_before_provider_dispatch(#[future] database: DatabaseFixture)
 		assert_eq!(observed, input);
 		format!("{input} confirmed")
 	});
-	let task = run_root(async move |outside| {
+	let task = run_owner(run_root(async move |outside| {
 		let label: String = pool
 			.scoped_with(outside, &TEST_FIXTURE, async |tx| {
 				assert_eq!(open(), 1);
@@ -70,7 +70,7 @@ async fn locks_end_before_provider_dispatch(#[future] database: DatabaseFixture)
 			.await?;
 		assert_eq!(open(), 0);
 		Ok::<_, Error>(stored)
-	});
+	}));
 	assert_eq!(
 		tokio::spawn(task).await.unwrap().unwrap(),
 		"Default confirmed"
@@ -190,23 +190,26 @@ async fn failed_scope_disposes_and_cancelled_scope_poisons_until_rollback_comple
 	let observer = db.pool().await;
 
 	// Error return awaits rollback synchronously and leaves the root usable.
-	run_root(async |outside| {
-		let result: Result<()> = direct_pool
-			.scoped_with(outside, &TEST_FIXTURE, async |tx| {
-				write(tx, "discard").await?;
-				assert_eq!(open(), 1);
-				Err(Error::Conflict("abort".into()))
-			})
-			.await;
-		assert!(matches!(result, Err(Error::Conflict(reason)) if reason == "abort"));
-		assert_eq!(open(), 0);
-		let label: String = query_scalar(&lock_label())
-			.scalar_one(observer.in_scope(&TEST_FIXTURE))
-			.await
-			.unwrap();
-		assert_eq!(label, "Default");
-		let dispatched = dispatch_provider(outside, async || 1_u8).await;
-		assert_eq!(dispatched, 1);
+	run_owner(async {
+		run_root(async |outside| {
+			let result: Result<()> = direct_pool
+				.scoped_with(outside, &TEST_FIXTURE, async |tx| {
+					write(tx, "discard").await?;
+					assert_eq!(open(), 1);
+					Err(Error::Conflict("abort".into()))
+				})
+				.await;
+			assert!(matches!(result, Err(Error::Conflict(reason)) if reason == "abort"));
+			assert_eq!(open(), 0);
+			let label: String = query_scalar(&lock_label())
+				.scalar_one(observer.in_scope(&TEST_FIXTURE))
+				.await
+				.unwrap();
+			assert_eq!(label, "Default");
+			let dispatched = dispatch_provider(outside, async || 1_u8).await;
+			assert_eq!(dispatched, 1);
+		})
+		.await;
 	})
 	.await;
 
@@ -221,149 +224,164 @@ async fn failed_scope_disposes_and_cancelled_scope_poisons_until_rollback_comple
 	);
 
 	let pause = tokio::sync::Mutex::new(None);
-	run_root(async |outside| {
-		let (ready, written) = tokio::sync::oneshot::channel();
-		let mut operation =
-			Box::pin(
-				proxied_pool.scoped_with(outside, &TEST_FIXTURE, async move |tx| {
-					write(tx, "discard").await?;
-					assert_eq!(open(), 1);
-					ready.send(()).unwrap();
-					std::future::pending::<()>().await;
-					Ok(())
-				}),
+	run_owner(async {
+		run_root(async |outside| {
+			let (ready, written) = tokio::sync::oneshot::channel();
+			let mut operation =
+				Box::pin(
+					proxied_pool.scoped_with(outside, &TEST_FIXTURE, async move |tx| {
+						write(tx, "discard").await?;
+						assert_eq!(open(), 1);
+						ready.send(()).unwrap();
+						std::future::pending::<()>().await;
+						Ok(())
+					}),
+				);
+			tokio::select! {
+				result = &mut operation => panic!("unexpected completion {result:?}"),
+				result = written => result.unwrap(),
+			}
+
+			// Pause forwarding before dropping the future so SQLx's rollback cannot
+			// reach PostgreSQL yet.
+			*pause.lock().await = Some(proxy.pause().await);
+			drop(operation);
+			assert_eq!(open(), 0);
+
+			let lock_error = query_scalar::<String>(&lock_label())
+				.scalar_one(observer.in_scope(&TEST_FIXTURE))
+				.await
+				.expect_err("row lock must remain held while rollback is delayed");
+			assert!(
+				lock_error.has_database_code("55P03"),
+				"expected lock_not_available (55P03), got {lock_error:?}"
 			);
-		tokio::select! {
-			result = &mut operation => panic!("unexpected completion {result:?}"),
-			result = written => result.unwrap(),
-		}
 
-		// Pause forwarding before dropping the future so SQLx's rollback cannot
-		// reach PostgreSQL yet.
-		*pause.lock().await = Some(proxy.pause().await);
-		drop(operation);
-		assert_eq!(open(), 0);
+			let provider_started = Arc::new(AtomicBool::new(false));
+			let started = provider_started.clone();
+			let attempted_dispatch =
+				AssertUnwindSafe(dispatch_provider(outside, async move || {
+					started.store(true, Ordering::SeqCst);
+				}))
+				.catch_unwind()
+				.await;
+			assert_poisoned(attempted_dispatch, "Pool::scoped_with");
+			assert!(
+				!provider_started.load(Ordering::SeqCst),
+				"provider dispatch must not start after cancellation with unconfirmed disposal"
+			);
 
-		let lock_error = query_scalar::<String>(&lock_label())
+			assert_poisoned(
+				std::panic::catch_unwind(AssertUnwindSafe(|| {
+					outside.assert_current_task("after cancel");
+				})),
+				"Pool::scoped_with",
+			);
+			assert_poisoned(
+				AssertUnwindSafe(async {
+					let _ = proxied_pool
+						.scoped_with(outside, &TEST_FIXTURE, async |_| Ok(()))
+						.await;
+				})
+				.catch_unwind()
+				.await,
+				"Pool::scoped_with",
+			);
+			assert_poisoned(
+				AssertUnwindSafe(async {
+					let _ = proxied_pool
+						.atomic_with(outside, &TEST_FIXTURE, async |_| Ok(()))
+						.await;
+				})
+				.catch_unwind()
+				.await,
+				"Pool::scoped_with",
+			);
+			assert_poisoned(
+				AssertUnwindSafe(async {
+					let _ = proxied_pool
+						.atomic_write_with(outside, &TEST_FIXTURE, async |_| Ok(()))
+						.await;
+				})
+				.catch_unwind()
+				.await,
+				"Pool::scoped_with",
+			);
+			assert_poisoned(
+				std::panic::catch_unwind(AssertUnwindSafe(|| {
+					let _ = proxied_pool.in_scope_with(outside, &TEST_FIXTURE);
+				})),
+				"Pool::scoped_with",
+			);
+
+			let still_locked = query_scalar::<String>(&lock_label())
+				.scalar_one(observer.in_scope(&TEST_FIXTURE))
+				.await
+				.expect_err("row lock must still be held before proxy release");
+			assert!(
+				still_locked.has_database_code("55P03"),
+				"expected lock_not_available (55P03), got {still_locked:?}"
+			);
+		})
+		.await;
+
+		// Return from the first root with rollback still paused; another root on
+		// the same task must stay fenced until disposal is confirmed.
+		assert_eq!(crate::database::disposal::in_flight_count(), 1);
+		let after_return_locked = query_scalar::<String>(&lock_label())
 			.scalar_one(observer.in_scope(&TEST_FIXTURE))
 			.await
-			.expect_err("row lock must remain held while rollback is delayed");
+			.expect_err("row lock must still be held after first root returns");
 		assert!(
-			lock_error.has_database_code("55P03"),
-			"expected lock_not_available (55P03), got {lock_error:?}"
+			after_return_locked.has_database_code("55P03"),
+			"expected lock_not_available (55P03), got {after_return_locked:?}"
 		);
-
-		let provider_started = Arc::new(AtomicBool::new(false));
-		let started = provider_started.clone();
-		let attempted_dispatch = AssertUnwindSafe(dispatch_provider(outside, async move || {
-			started.store(true, Ordering::SeqCst);
+		let second_provider_started = Arc::new(AtomicBool::new(false));
+		let started = second_provider_started.clone();
+		let second_root = AssertUnwindSafe(run_root(async move |outside| {
+			dispatch_provider(outside, async move || {
+				started.store(true, Ordering::SeqCst);
+			})
+			.await;
 		}))
 		.catch_unwind()
 		.await;
-		assert_poisoned(attempted_dispatch, "Pool::scoped_with");
+		assert_poisoned(second_root, "Pool::scoped_with");
 		assert!(
-			!provider_started.load(Ordering::SeqCst),
-			"provider dispatch must not start after cancellation with unconfirmed disposal"
+			!second_provider_started.load(Ordering::SeqCst),
+			"a second root on the poisoned task must not start provider dispatch"
 		);
 
-		assert_poisoned(
-			std::panic::catch_unwind(AssertUnwindSafe(|| {
-				outside.assert_current_task("after cancel");
-			})),
-			"Pool::scoped_with",
-		);
-		assert_poisoned(
-			AssertUnwindSafe(async {
-				let _ = proxied_pool
-					.scoped_with(outside, &TEST_FIXTURE, async |_| Ok(()))
+		drop(pause.into_inner());
+		let label = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+			loop {
+				let locked = query_scalar::<String>(&lock_label())
+					.scalar_one(observer.in_scope(&TEST_FIXTURE))
 					.await;
-			})
-			.catch_unwind()
-			.await,
-			"Pool::scoped_with",
-		);
-		assert_poisoned(
-			AssertUnwindSafe(async {
-				let _ = proxied_pool
-					.atomic_with(outside, &TEST_FIXTURE, async |_| Ok(()))
-					.await;
-			})
-			.catch_unwind()
-			.await,
-			"Pool::scoped_with",
-		);
-		assert_poisoned(
-			AssertUnwindSafe(async {
-				let _ = proxied_pool
-					.atomic_write_with(outside, &TEST_FIXTURE, async |_| Ok(()))
-					.await;
-			})
-			.catch_unwind()
-			.await,
-			"Pool::scoped_with",
-		);
-		assert_poisoned(
-			std::panic::catch_unwind(AssertUnwindSafe(|| {
-				let _ = proxied_pool.in_scope_with(outside, &TEST_FIXTURE);
-			})),
-			"Pool::scoped_with",
-		);
-
-		let still_locked = query_scalar::<String>(&lock_label())
-			.scalar_one(observer.in_scope(&TEST_FIXTURE))
-			.await
-			.expect_err("row lock must still be held before proxy release");
-		assert!(
-			still_locked.has_database_code("55P03"),
-			"expected lock_not_available (55P03), got {still_locked:?}"
-		);
-	})
-	.await;
-
-	// Return from the first root with rollback still paused; another root on
-	// the same task must stay fenced until disposal is confirmed.
-	let after_return_locked = query_scalar::<String>(&lock_label())
-		.scalar_one(observer.in_scope(&TEST_FIXTURE))
-		.await
-		.expect_err("row lock must still be held after first root returns");
-	assert!(
-		after_return_locked.has_database_code("55P03"),
-		"expected lock_not_available (55P03), got {after_return_locked:?}"
-	);
-	let second_provider_started = Arc::new(AtomicBool::new(false));
-	let started = second_provider_started.clone();
-	let second_root = AssertUnwindSafe(run_root(async move |outside| {
-		dispatch_provider(outside, async move || {
-			started.store(true, Ordering::SeqCst);
-		})
-		.await;
-	}))
-	.catch_unwind()
-	.await;
-	assert_poisoned(second_root, "Pool::scoped_with");
-	assert!(
-		!second_provider_started.load(Ordering::SeqCst),
-		"a second root on the poisoned task must not start provider dispatch"
-	);
-
-	drop(pause.into_inner());
-	let label = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-		loop {
-			match query_scalar::<String>(&lock_label())
-				.scalar_one(observer.in_scope(&TEST_FIXTURE))
-				.await
-			{
-				Ok(label) => return label,
-				Err(error) if error.has_database_code("55P03") => {
-					tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+				match locked {
+					Ok(label) if crate::database::disposal::in_flight_count() == 0 => {
+						return label;
+					}
+					Ok(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+					Err(error) if error.has_database_code("55P03") => {
+						tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+					}
+					Err(error) => panic!("unexpected NOWAIT error after release: {error:?}"),
 				}
-				Err(error) => panic!("unexpected NOWAIT error after release: {error:?}"),
 			}
-		}
+		})
+		.await
+		.expect("physical rollback and after_release must clear the lock and fence");
+		assert_eq!(label, "Default");
+		assert_eq!(crate::database::disposal::in_flight_count(), 0);
+
+		// Once physical disposal completes, a subsequent root on the same owner
+		// proceeds even before the owner scope tears down.
+		let recovered =
+			run_root(async |outside| dispatch_provider(outside, async || 9_u8).await).await;
+		assert_eq!(recovered, 9);
 	})
-	.await
-	.expect("physical rollback must release the row lock after delay clears");
-	assert_eq!(label, "Default");
+	.await;
 	proxied_pool.close().await;
 }
 
@@ -386,7 +404,7 @@ async fn client_deadline_keeps_root_poisoned(
 		.await
 		.with_deadline(std::time::Duration::from_millis(50));
 
-	let result = tokio::spawn(async move {
+	let result = tokio::spawn(run_owner(async move {
 		run_root(async |outside| {
 			match expected_op {
 				"Pool::scoped_with" => {
@@ -395,7 +413,7 @@ async fn client_deadline_keeps_root_poisoned(
 							let _ = query_scalar::<String>(&lock_label())
 								.scalar_one(&mut **tx)
 								.await?;
-							let timeout = query("SELECT pg_sleep(5)").execute(&mut **tx).await;
+							let timeout = query("SELECT pg_sleep(1)").execute(&mut **tx).await;
 							assert!(timeout.is_err(), "expected client deadline timeout");
 							// Swallowing the timeout must not disarm poisoning because
 							// BoundedTransaction::rollback cannot confirm disposal.
@@ -405,7 +423,7 @@ async fn client_deadline_keeps_root_poisoned(
 					assert!(matches!(outcome, Err(Error::Conflict(_))));
 				}
 				"Pool::in_scope_with" => {
-					let outcome = query("SELECT pg_sleep(5)")
+					let outcome = query("SELECT pg_sleep(1)")
 						.execute(pool.in_scope_with(outside, &TEST_FIXTURE))
 						.await;
 					assert!(outcome.is_err(), "expected client deadline timeout");
@@ -436,7 +454,20 @@ async fn client_deadline_keeps_root_poisoned(
 		.await;
 		assert_poisoned(next_root, expected_op);
 		assert!(!started.load(Ordering::SeqCst));
-	})
+
+		// After the timed-out session finishes and `after_release` clears the
+		// token, the in-flight disposal registry drains cleanly.
+		tokio::time::timeout(std::time::Duration::from_secs(5), async {
+			while crate::database::disposal::in_flight_count() > 0 {
+				tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.expect("after_release must clear the in-flight disposal fence");
+		let recovered =
+			run_root(async |outside| dispatch_provider(outside, async || 3_u8).await).await;
+		assert_eq!(recovered, 3);
+	}))
 	.await;
 	result.unwrap();
 }
@@ -458,81 +489,93 @@ async fn cancelled_atomic_and_in_scope_operations_poison_the_root(
 	db.tenant("boundary").await;
 	let pool = db.pool().await;
 
-	run_root(async |outside| {
-		match expected_op {
-			"Pool::atomic_with" => {
-				let (ready, entered) = tokio::sync::oneshot::channel();
-				let mut op = Box::pin(pool.atomic_with(outside, &TEST_FIXTURE, async move |_| {
-					ready.send(()).unwrap();
-					std::future::pending::<()>().await;
-					Ok(())
-				}));
-				tokio::select! {
-					result = &mut op => panic!("unexpected completion {result:?}"),
-					result = entered => result.unwrap(),
-				}
-				drop(op);
-			}
-			"Pool::atomic_write_with" => {
-				let (ready, entered) = tokio::sync::oneshot::channel();
-				let mut op =
-					Box::pin(
-						pool.atomic_write_with(outside, &TEST_FIXTURE, async move |_| {
+	run_owner(async {
+		run_root(async |outside| {
+			match expected_op {
+				"Pool::atomic_with" => {
+					let (ready, entered) = tokio::sync::oneshot::channel();
+					let mut op =
+						Box::pin(pool.atomic_with(outside, &TEST_FIXTURE, async move |_| {
 							ready.send(()).unwrap();
 							std::future::pending::<()>().await;
 							Ok(())
-						}),
-					);
-				tokio::select! {
-					result = &mut op => panic!("unexpected completion {result:?}"),
-					result = entered => result.unwrap(),
+						}));
+					tokio::select! {
+						result = &mut op => panic!("unexpected completion {result:?}"),
+						result = entered => result.unwrap(),
+					}
+					drop(op);
 				}
-				drop(op);
+				"Pool::atomic_write_with" => {
+					let (ready, entered) = tokio::sync::oneshot::channel();
+					let mut op =
+						Box::pin(
+							pool.atomic_write_with(outside, &TEST_FIXTURE, async move |_| {
+								ready.send(()).unwrap();
+								std::future::pending::<()>().await;
+								Ok(())
+							}),
+						);
+					tokio::select! {
+						result = &mut op => panic!("unexpected completion {result:?}"),
+						result = entered => result.unwrap(),
+					}
+					drop(op);
+				}
+				"Pool::in_scope_with" => {
+					let holder_pool = db.pool().await;
+					let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+					let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+					let holder = tokio::spawn(async move {
+						let mut tx = holder_pool.begin(&TEST_FIXTURE).await.unwrap();
+						query_scalar::<String>(&lock_label())
+							.scalar_one(&mut *tx)
+							.await
+							.unwrap();
+						locked_tx.send(()).unwrap();
+						let _ = release_rx.await;
+						tx.rollback().await.unwrap();
+					});
+					locked_rx.await.unwrap();
+					let blocking = Statement::select()
+						.column("label")
+						.from("nodes")
+						.and_where(Expr::col("tenant").eq("boundary"))
+						.lock(LockType::Update)
+						.to_string(PostgresQueryBuilder);
+					let mut op = Box::pin(
+						query_scalar::<String>(&blocking)
+							.scalar_one(pool.in_scope_with(outside, &TEST_FIXTURE)),
+					);
+					assert!(futures_util::poll!(&mut op).is_pending());
+					drop(op);
+					let _ = release_tx.send(());
+					holder.await.unwrap();
+				}
+				other => panic!("unexpected case {other}"),
 			}
-			"Pool::in_scope_with" => {
-				let holder_pool = db.pool().await;
-				let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
-				let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-				let holder = tokio::spawn(async move {
-					let mut tx = holder_pool.begin(&TEST_FIXTURE).await.unwrap();
-					query_scalar::<String>(&lock_label())
-						.scalar_one(&mut *tx)
-						.await
-						.unwrap();
-					locked_tx.send(()).unwrap();
-					let _ = release_rx.await;
-					tx.rollback().await.unwrap();
-				});
-				locked_rx.await.unwrap();
-				let blocking = Statement::select()
-					.column("label")
-					.from("nodes")
-					.and_where(Expr::col("tenant").eq("boundary"))
-					.lock(LockType::Update)
-					.to_string(PostgresQueryBuilder);
-				let mut op = Box::pin(
-					query_scalar::<String>(&blocking)
-						.scalar_one(pool.in_scope_with(outside, &TEST_FIXTURE)),
-				);
-				assert!(futures_util::poll!(&mut op).is_pending());
-				drop(op);
-				let _ = release_tx.send(());
-				holder.await.unwrap();
-			}
-			other => panic!("unexpected case {other}"),
-		}
-		assert_eq!(open(), 0);
-		let started = Arc::new(AtomicBool::new(false));
-		let flag = started.clone();
-		let attempt = AssertUnwindSafe(dispatch_provider(outside, async move || {
-			flag.store(true, Ordering::SeqCst);
-		}))
-		.catch_unwind()
+			assert_eq!(open(), 0);
+			let started = Arc::new(AtomicBool::new(false));
+			let flag = started.clone();
+			let attempt = AssertUnwindSafe(dispatch_provider(outside, async move || {
+				flag.store(true, Ordering::SeqCst);
+			}))
+			.catch_unwind()
+			.await;
+			assert_poisoned(attempt, expected_op);
+			assert!(!started.load(Ordering::SeqCst));
+		})
 		.await;
-		assert_poisoned(attempt, expected_op);
-		assert!(!started.load(Ordering::SeqCst));
+		tokio::time::timeout(std::time::Duration::from_secs(5), async {
+			while crate::database::disposal::in_flight_count() > 0 {
+				tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.expect("after_release must clear cancelled disposal fence");
 	})
 	.await;
+	assert_eq!(crate::database::disposal::in_flight_count(), 0);
 }
 
 #[rstest]
@@ -542,7 +585,7 @@ async fn failing_in_scope_with_rolls_back_and_keeps_root_usable(
 ) {
 	let db = database.await;
 	let pool = db.pool().await;
-	run_root(async |outside| {
+	run_owner(run_root(async |outside| {
 		let error = query("SELEC 1")
 			.execute(pool.in_scope_with(outside, &TEST_FIXTURE))
 			.await
@@ -551,7 +594,7 @@ async fn failing_in_scope_with_rolls_back_and_keeps_root_usable(
 		assert_eq!(open(), 0);
 		let dispatched = dispatch_provider(outside, async || 7_u8).await;
 		assert_eq!(dispatched, 7);
-	})
+	}))
 	.await;
 }
 
@@ -631,39 +674,42 @@ async fn orm_and_direct_owners_share_the_same_guard(#[future] database: Database
 	use std::panic::AssertUnwindSafe;
 	let db = database.await;
 	let pool = db.pool().await;
-	run_root(async |outside| {
-		pool.atomic_with(outside, &TEST_FIXTURE, async |_| {
+	run_owner(async {
+		run_root(async |outside| {
+			pool.atomic_with(outside, &TEST_FIXTURE, async |_| {
+				assert_eq!(open(), 1);
+				Ok(())
+			})
+			.await
+			.unwrap();
+			assert_eq!(open(), 0);
+			pool.atomic_write_with(outside, &TEST_FIXTURE, async |_| {
+				assert_eq!(open(), 1);
+				Ok(())
+			})
+			.await
+			.unwrap();
+			assert_eq!(open(), 0);
+			let owner = pool.connection().begin().await.unwrap();
 			assert_eq!(open(), 1);
-			Ok(())
+			let dispatch = dispatch_provider(outside, async || ());
+			assert!(AssertUnwindSafe(dispatch).catch_unwind().await.is_err());
+			owner.rollback().await.unwrap();
+			assert_eq!(open(), 0);
 		})
-		.await
-		.unwrap();
-		assert_eq!(open(), 0);
-		pool.atomic_write_with(outside, &TEST_FIXTURE, async |_| {
-			assert_eq!(open(), 1);
-			Ok(())
-		})
-		.await
-		.unwrap();
-		assert_eq!(open(), 0);
-		let owner = pool.connection().begin().await.unwrap();
+		.await;
+		let owner = pool.begin_serializable(&TEST_FIXTURE).await.unwrap();
 		assert_eq!(open(), 1);
-		let dispatch = dispatch_provider(outside, async || ());
-		assert!(AssertUnwindSafe(dispatch).catch_unwind().await.is_err());
+		assert!(
+			AssertUnwindSafe(run_root(async |_| ()))
+				.catch_unwind()
+				.await
+				.is_err()
+		);
 		owner.rollback().await.unwrap();
 		assert_eq!(open(), 0);
 	})
 	.await;
-	let owner = pool.begin_serializable(&TEST_FIXTURE).await.unwrap();
-	assert_eq!(open(), 1);
-	assert!(
-		AssertUnwindSafe(run_root(async |_| ()))
-			.catch_unwind()
-			.await
-			.is_err()
-	);
-	owner.rollback().await.unwrap();
-	assert_eq!(open(), 0);
 }
 
 #[rstest]
@@ -677,7 +723,7 @@ async fn a_live_root_rejects_duplicates_and_cross_task_checkout(
 	let pool = db.pool().await;
 	let (started, committed) = tokio::sync::oneshot::channel();
 	let (resume, suspended) = tokio::sync::oneshot::channel();
-	let mut root = Box::pin(run_root(async move |outside| {
+	let mut root = Box::pin(run_owner(run_root(async move |outside| {
 		let duplicate = run_root(async |_| ());
 		assert!(AssertUnwindSafe(duplicate).catch_unwind().await.is_err());
 		pool.scoped_with(outside, &TEST_FIXTURE, async |_| Ok(()))
@@ -688,7 +734,7 @@ async fn a_live_root_rejects_duplicates_and_cross_task_checkout(
 		pool.scoped_with(outside, &TEST_FIXTURE, async |_| Ok(()))
 			.await
 			.unwrap();
-	}));
+	})));
 	// Poll through the first commit here, then move the suspended future.
 	tokio::select! {
 		() = &mut root => panic!("root returned before resumption"),
@@ -703,4 +749,26 @@ async fn a_live_root_rejects_duplicates_and_cross_task_checkout(
 			.contains("OutsideTx crossed tasks")
 	);
 	assert_eq!(open(), 0);
+}
+
+#[tokio::test]
+async fn owner_teardown_reclaims_orphaned_disposal_fence() {
+	let baseline = crate::database::disposal::in_flight_count();
+	run_owner(run_root(async |outside| {
+		let fence = outside.disposal_fence("orphaned op");
+		let slot = Arc::new(std::sync::Mutex::new(Some(fence)));
+		crate::database::disposal::scope(slot, async || {
+			let pending =
+				crate::database::disposal::take_slot(crate::database::disposal::BackendKey {
+					system_id: 1,
+					backend_pid: 42,
+				})
+				.expect("slot must hold the fence");
+			drop(pending);
+			assert_eq!(crate::database::disposal::in_flight_count(), baseline + 1);
+		})
+		.await;
+	}))
+	.await;
+	assert_eq!(crate::database::disposal::in_flight_count(), baseline);
 }

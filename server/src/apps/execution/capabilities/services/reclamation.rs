@@ -9,9 +9,19 @@ pub(super) type IsolatedLoop = Pin<Box<dyn Future<Output = Result<()>> + Send + 
 /// ADR 0234, #1928). If any loop fails or panics, or if this future is dropped,
 /// sibling tasks are aborted and joined before returning.
 pub(super) async fn join_isolated(loops: impl IntoIterator<Item = IsolatedLoop>) -> Result<()> {
+	let supervisor = aidash_application::task_group::DrainSupervisor::new(1);
+	join_isolated_under(&supervisor, loops).await
+}
+
+/// Like [`join_isolated`], registering the coordinator and every loop with a
+/// caller-owned surviving [`aidash_application::task_group::DrainSupervisor`].
+pub(super) async fn join_isolated_under(
+	supervisor: &aidash_application::task_group::DrainSupervisor,
+	loops: impl IntoIterator<Item = IsolatedLoop>,
+) -> Result<()> {
 	use aidash_application::task_group::TaskGroupError;
 
-	match crate::database::provider_io::join_isolated(loops).await {
+	match crate::database::provider_io::join_isolated_under(supervisor, loops).await {
 		Ok(_) => Ok(()),
 		Err(TaskGroupError::Failed(failure)) => {
 			failure.apply_refusal_note();
@@ -24,34 +34,46 @@ pub(super) async fn join_isolated(loops: impl IntoIterator<Item = IsolatedLoop>)
 }
 
 pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> Result<()> {
+	let supervisor = aidash_application::task_group::DrainSupervisor::new(1);
+	run_under(store, stopping, supervisor).await
+}
+
+pub(super) async fn run_under(
+	store: Store,
+	stopping: tokio::sync::watch::Receiver<bool>,
+	supervisor: aidash_application::task_group::DrainSupervisor,
+) -> Result<()> {
 	let reclamation_store = store.clone();
 	let reclamation_stopping = stopping.clone();
 	let drives_store = store.clone();
 	let drives_stopping = stopping.clone();
 	let uploads_store = store.clone();
 	let uploads_stopping = stopping.clone();
-	join_isolated([
-		Box::pin(async move {
-			aidash_runtime::reclamation::run(
-				&crate::bootstrap::reclamation_repository(&reclamation_store),
-				&crate::bootstrap::runner_transport(&reclamation_store),
-				reclamation_stopping,
-			)
-			.await
-			.map_err(crate::Error::from)
-		}) as IsolatedLoop,
-		Box::pin(crate::apps::drives::maintenance::run(
-			drives_store,
-			drives_stopping,
-		)),
-		Box::pin(crate::apps::uploads::maintenance::run(
-			uploads_store,
-			uploads_stopping,
-		)),
-		Box::pin(crate::apps::registry::services::reference_documents::run(
-			store, stopping,
-		)),
-	])
+	join_isolated_under(
+		&supervisor,
+		[
+			Box::pin(async move {
+				aidash_runtime::reclamation::run(
+					&crate::bootstrap::reclamation_repository(&reclamation_store),
+					&crate::bootstrap::runner_transport(&reclamation_store),
+					reclamation_stopping,
+				)
+				.await
+				.map_err(crate::Error::from)
+			}) as IsolatedLoop,
+			Box::pin(crate::apps::drives::maintenance::run(
+				drives_store,
+				drives_stopping,
+			)),
+			Box::pin(crate::apps::uploads::maintenance::run(
+				uploads_store,
+				uploads_stopping,
+			)),
+			Box::pin(crate::apps::registry::services::reference_documents::run(
+				store, stopping,
+			)),
+		],
+	)
 	.await
 }
 
@@ -192,5 +214,130 @@ mod tests {
 
 		check_lock.notify_one();
 		observer_task.await.unwrap();
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn join_isolated_supports_nested_groups_without_duplicate_root(
+		#[future] database: DatabaseFixture,
+	) {
+		let db = database.await;
+		let pool = db.pool().await;
+		let supervisor = aidash_application::task_group::DrainSupervisor::new(1);
+		let nested_ran = Arc::new(AtomicBool::new(false));
+		let nested_flag = Arc::clone(&nested_ran);
+		let outer_pool = pool.clone();
+
+		join_isolated_under(
+			&supervisor,
+			[
+				Box::pin(async move {
+					// Simulate operations::run invoking reclamation::run -> join_isolated
+					// from inside an already-rooted child loop.
+					join_isolated([Box::pin(async move {
+						let tx = outer_pool.connection().begin().await?;
+						nested_flag.store(true, Ordering::SeqCst);
+						tx.rollback().await?;
+						Ok(())
+					}) as IsolatedLoop])
+					.await
+				}) as IsolatedLoop,
+				Box::pin(async move {
+					let tx = pool.connection().begin().await?;
+					tx.rollback().await?;
+					Ok(())
+				}),
+			],
+		)
+		.await
+		.expect("nested join_isolated must not panic with duplicate OutsideTx root");
+		assert!(nested_ran.load(Ordering::SeqCst));
+		let drained = supervisor.abort_and_drain().await;
+		assert_eq!(drained.generation(), 1);
+		assert_eq!(supervisor.active_count(), 0);
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn join_isolated_under_fences_recovery_until_cancelled_child_drops_lock(
+		#[future] database: DatabaseFixture,
+	) {
+		use crate::database::native;
+		use reinhardt::query::{
+			Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		};
+
+		let db = database.await;
+		let scope = db.tenant("acme").await;
+		let pool = db.pool().await;
+		let supervisor = aidash_application::task_group::DrainSupervisor::new(1);
+		let started = Arc::new(Notify::new());
+		let child_started = Arc::clone(&started);
+		let dropped = Arc::new(AtomicBool::new(false));
+		let child_dropped = Arc::clone(&dropped);
+
+		struct DropFlag(Arc<AtomicBool>);
+		impl Drop for DropFlag {
+			fn drop(&mut self) {
+				self.0.store(true, Ordering::SeqCst);
+			}
+		}
+
+		let mut parent = Box::pin(join_isolated_under(
+			&supervisor,
+			[Box::pin(async move {
+				let _flag = DropFlag(child_dropped);
+				let mut tx = pool.begin(&scope).await?;
+				let update = Query::update()
+					.table(Alias::new("nodes"))
+					.value_expr(Alias::new("label"), Expr::value("Uncommitted"))
+					.and_where(Expr::col("tenant").eq("acme"))
+					.and_where(Expr::col("is_default").eq(true))
+					.to_string(PostgresQueryBuilder);
+				assert_eq!(
+					native::query(&update)
+						.execute(&mut *tx)
+						.await?
+						.rows_affected(),
+					1
+				);
+				child_started.notify_one();
+				std::future::pending::<Result<()>>().await
+			}) as IsolatedLoop],
+		));
+
+		assert!(futures_util::poll!(&mut parent).is_pending());
+		started.notified().await;
+
+		// Cancel parent future: surviving supervisor must abort, drain, and fence
+		// next generation until the child has dropped its transaction.
+		drop(parent);
+		let drained = tokio::time::timeout(
+			std::time::Duration::from_secs(5),
+			supervisor.abort_and_drain(),
+		)
+		.await
+		.expect("supervisor must drain cancelled child");
+		assert!(dropped.load(Ordering::SeqCst));
+		let next = supervisor.next_generation(drained).unwrap();
+		assert_eq!(next.generation(), 2);
+
+		let mut observer = db.begin_in(&db.tenant("acme").await).await;
+		let lock = Query::select()
+			.column(Alias::new("label"))
+			.from(Alias::new("nodes"))
+			.and_where(Expr::col("tenant").eq("acme"))
+			.and_where(Expr::col("is_default").eq(true))
+			.lock_exclusive()
+			.to_string(PostgresQueryBuilder);
+		let label = tokio::time::timeout(
+			std::time::Duration::from_secs(5),
+			native::query_scalar::<String>(&lock).scalar_one(&mut *observer),
+		)
+		.await
+		.expect("cancelled child still holds row lock after drain")
+		.unwrap();
+		assert_eq!(label, "Default");
+		observer.rollback().await.unwrap();
 	}
 }
