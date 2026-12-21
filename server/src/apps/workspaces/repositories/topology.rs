@@ -769,6 +769,22 @@ pub(crate) async fn read(access: &mut Access, id: Uuid) -> Result<CardTopology> 
 			.collect();
 		super::topology_history::filter_current_queues_for_card(access, id, &mut card.work_queues)
 			.await?;
+		if card.work_queues.iter().any(|q| q.breaker_hold.is_some())
+			&& !crate::authorization::execution::conductor::work_queues::conductor_may_resume(
+				&mut access.tx,
+				saved.runtime.conductor,
+			)
+			.await?
+		{
+			for hold in card
+				.work_queues
+				.iter_mut()
+				.filter_map(|q| q.breaker_hold.as_mut())
+			{
+				hold.conductor_resumes_left = 0;
+				hold.person_required = true;
+			}
+		}
 		card.thread_ids = Some(links);
 		card.topology = Some(TeamDocument {
 			revision: saved.revision,
