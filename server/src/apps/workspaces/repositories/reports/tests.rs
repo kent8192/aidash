@@ -45,10 +45,12 @@ fn queue_topology_doc(item_count: usize) -> serde_json::Value {
 		.collect();
 	json!({
 		"participants": [
+			{"id": "feeder", "agent": "research@1.0.0", "why": "Submits queue items"},
 			{"id": "worker", "agent": "research@1.0.0", "why": "Runs queue items"},
 			{"id": "collector", "agent": "research@1.0.0", "why": "Collects queue outputs"}
 		],
 		"threads": [
+			{"id": "intake", "participants": ["feeder", "worker"], "writers": ["feeder"], "ask": [], "pass": [["feeder", "worker"]], "why": "Feed queue items."},
 			{"id": "exit", "participants": ["worker", "collector"], "writers": ["worker", "collector"], "ask": [], "pass": [["worker", "collector"]], "why": "Deliver outputs."}
 		],
 		"load_balancing": [{
@@ -58,9 +60,9 @@ fn queue_topology_doc(item_count: usize) -> serde_json::Value {
 			"completion_criteria": "All items settled",
 			"why": "PR 4 reporting test"
 		}],
-		"entry_points": ["worker"],
+		"entry_points": ["feeder"],
 		"exit_points": ["collector"],
-		"why_entry_exit": "Queue items flow from worker to collector."
+		"why_entry_exit": "Queue items flow from feeder through worker to collector."
 	})
 }
 
@@ -110,6 +112,41 @@ async fn seed_child_task(
 		.unwrap();
 	set_task_status(tx, task.id, status).await;
 	task.id
+}
+
+async fn update_run_state(
+	tx: &mut crate::database::native::Transaction,
+	run_id: Uuid,
+	control: RunControl,
+	waiting_approval: bool,
+) {
+	let phase = if waiting_approval {
+		"WAITING"
+	} else {
+		"THINKING"
+	};
+	let pending = if waiting_approval {
+		json!({"state_version": 1, "data": {"reason": "approval"}, "recovery": {"retry": null, "lease_recoveries": 0}})
+	} else {
+		json!({"state_version": 1, "data": {}, "recovery": {"retry": null, "lease_recoveries": 0}})
+	};
+	let control_str = match control {
+		RunControl::Active => "ACTIVE",
+		RunControl::Paused => "PAUSED",
+		RunControl::Cancelled => "CANCELLED",
+	};
+	native::query(
+		&Query::update()
+			.table(Alias::new("task_executions"))
+			.value(Alias::new("phase"), phase)
+			.value(Alias::new("control"), control_str)
+			.value(Alias::new("pending"), pending)
+			.and_where(Expr::col("id").eq(Expr::value(run_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **tx)
+	.await
+	.unwrap();
 }
 
 async fn seed_run(
@@ -760,17 +797,9 @@ async fn kanban_column_precedence_matches_report_snapshot(#[future] database: Da
 	let (_planning, _planning_run) = env.seed_conducted_card(&mut tx, "Planning").await;
 
 	// 2. YourTurn beats Stuck: failed root with waiting approval run
-	let (your_turn, your_turn_run) = env.seed_conducted_card(&mut tx, "YourTurn").await;
+	let (_your_turn, your_turn_run) = env.seed_conducted_card(&mut tx, "YourTurn").await;
 	set_task_status(&mut tx, your_turn_run.task_id, TaskStatus::Failed).await;
-	seed_run(
-		&env,
-		&mut tx,
-		your_turn,
-		your_turn_run.task_id,
-		RunControl::Paused,
-		true,
-	)
-	.await;
+	update_run_state(&mut tx, your_turn_run.id, RunControl::Paused, true).await;
 
 	// 3. Doing: direct thread (not conducted), running
 	let (doing, doing_run) = env.seed_conducted_card(&mut tx, "Doing").await;
@@ -787,16 +816,8 @@ async fn kanban_column_precedence_matches_report_snapshot(#[future] database: Da
 	set_task_status(&mut tx, doing_run.task_id, TaskStatus::Running).await;
 
 	// 4. Stuck: conducted, paused root run
-	let (stuck, stuck_run) = env.seed_conducted_card(&mut tx, "Stuck").await;
-	seed_run(
-		&env,
-		&mut tx,
-		stuck,
-		stuck_run.task_id,
-		RunControl::Paused,
-		false,
-	)
-	.await;
+	let (_stuck, stuck_run) = env.seed_conducted_card(&mut tx, "Stuck").await;
+	update_run_state(&mut tx, stuck_run.id, RunControl::Paused, false).await;
 
 	// 5. Ended beats YourTurn and Stuck: closed thread
 	let (ended, ended_run) = env.seed_conducted_card(&mut tx, "Ended").await;
