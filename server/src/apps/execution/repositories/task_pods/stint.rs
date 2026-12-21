@@ -453,7 +453,14 @@ pub(super) async fn start_task(
 		return Ok(Vec::new());
 	}
 	let space = layer.scratch_space_id;
-	locks::space(&mut *tx, tenant, space).await?;
+	locks::space(&mut *tx, tenant, space)
+		.await
+		.map_err(|error| match error {
+			Error::TransactionPending => Error::PlacementContention(
+				aidash_application::PlacementContention::new(space, error),
+			),
+			other => other,
+		})?;
 	locks::layers(&mut *tx, space, task_id, true).await?;
 	let blobs = store.capabilities.blob_store().await?;
 	let mut locked = Locked::space(tx, tenant, space).await?.with_blobs(blobs);
