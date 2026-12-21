@@ -380,3 +380,15 @@ def test_permanent_control_routes(tmp_path):
     reply = exchange(runner, f'/v1/allocations/{uid}/ack', proof)
     assert json.loads(reply['wire']) == dict(proof, allocation_id=uid, acknowledged=True)
     assert not json.loads(exchange(runner, '/v1/allocations/receipts')['wire'])['receipts']
+
+
+def test_guest_capabilities_match_runner_dispatch():
+    import subprocess
+    from acp_test_binary import acp_binary
+    from external_agent_jobs import require_acp_capabilities
+    from sandbox_test_binary import sandbox_binary
+
+    require_acp_capabilities(subprocess.run([acp_binary(), '--capabilities'], capture_output=True, timeout=5))
+    manifest = json.loads(subprocess.check_output([sandbox_binary(), '--capabilities'], timeout=5))
+    assert manifest['protocol_version'] == '1.0.0'
+    assert {'browser', 'render', 'overlay'} <= set(manifest['capabilities'])

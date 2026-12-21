@@ -1,198 +1,42 @@
-"""Contracts for the Agent Browser: proxy credential injection, handover tokens, the tab cap,
-the Runner's browser endpoints and the Pod's shared-memory and handover-port wiring."""
-import asyncio
-import base64
+"""Runner browser dispatch, handovers and Pod wiring."""
 import json
-import os
-import stat
-import sys
-import tempfile
-import unittest
 from pathlib import Path
+import subprocess
+import tempfile
 from types import SimpleNamespace
+import unittest
+from uuid import uuid4
 
-sys.path.insert(0, str(Path(__file__).resolve().parent / 'browser'))
-
-import proxy  # noqa: E402
-import tabs  # noqa: E402
-import tokens  # noqa: E402
-import ctl  # noqa: E402
-import session  # noqa: E402
-
-from execution_pod import (ExecutionPodController, ExecutionPodError,  # noqa: E402
+import execution_pod
+from sandbox_test_binary import sandbox_binary
+from execution_pod import (ExecutionPodController, ExecutionPodError,
                            preview_ingress_from_legacy, v2_preview_ingress)
 
-from task_pod_fixtures import execution_manifests  # noqa: E402
+from task_pod_fixtures import execution_manifests
 
-AUTH = proxy.basic_credential('secret-cred')
 RUN = 'a1b2c3d4-0000-4000-8000-000000000001'
 OPERATION = '11111111-1111-4111-8111-111111111111'
 
 
-class ProxyHeaderTest(unittest.TestCase):
-    def test_connect_gets_the_gateway_credential_and_keeps_the_target(self):
-        head = b'CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nUser-Agent: x\r\n\r\n'
-        out = proxy.rewrite_head(head, AUTH)
-        self.assertTrue(out.startswith(b'CONNECT example.com:443 HTTP/1.1\r\n'))
-        self.assertIn(b'Proxy-Authorization: Basic ' + base64.b64encode(b'aidash:secret-cred') + b'\r\n', out)
-        self.assertNotIn(b'Connection: close', out)
-        self.assertTrue(out.endswith(b'\r\n\r\n'))
+def test_browser_control_dispatch(monkeypatch):
+    session_cmd = execution_pod.browser_command('session')
+    assert session_cmd[:2] == ('/bin/sh', '-c')
+    assert '/opt/aidash/aidash-sandbox-tools browser session' in session_cmd[2]
+    monkeypatch.setattr(execution_pod, 'SANDBOX_TOOLS', sandbox_binary())
+    run = str(uuid4())
 
-    def test_a_client_supplied_credential_is_replaced(self):
-        head = (b'GET http://example.com/ HTTP/1.1\r\nproxy-authorization: Basic Zm9vOmJhcg==\r\n'
-                b'Proxy-Connection: keep-alive\r\nConnection: keep-alive\r\n\r\n')
-        out = proxy.rewrite_head(head, AUTH)
-        self.assertEqual(out.lower().count(b'proxy-authorization'), 1)
-        self.assertNotIn(b'Zm9vOmJhcg', out)
-        self.assertNotIn(b'keep-alive', out)
-        # A plain request must not let a later request reuse the connection without the credential.
-        self.assertIn(b'Connection: close\r\n', out)
+    def ctl(action, request=None):
+        return subprocess.run([*execution_pod.browser_command('ctl'), action, run],
+                              input=json.dumps(request).encode(), capture_output=True, timeout=5)
 
-    def test_malformed_heads_are_refused(self):
-        for head in (b'GET / HTTP/1.1\r\n', b'BAD\r\n\r\n'):
-            with self.subTest(head=head), self.assertRaises(ValueError):
-                proxy.rewrite_head(head, AUTH)
-
-    def test_the_relay_adds_the_credential_before_the_gateway_sees_the_request(self):
-        async def scenario():
-            seen = []
-
-            async def gateway(reader, writer):
-                seen.append(await reader.readuntil(b'\r\n\r\n'))
-                writer.write(b'HTTP/1.1 200 Connection Established\r\n\r\npong')
-                await writer.drain()
-                writer.close()
-
-            upstream = await asyncio.start_server(gateway, '127.0.0.1', 0)
-            port = upstream.sockets[0].getsockname()[1]
-            local = await proxy.start(('127.0.0.1', port), 'secret-cred')
-            local_port = local.sockets[0].getsockname()[1]
-            reader, writer = await asyncio.open_connection('127.0.0.1', local_port)
-            writer.write(b'CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n')
-            await writer.drain()
-            reply = await asyncio.wait_for(reader.read(), 5)
-            writer.close()
-            local.close()
-            upstream.close()
-            return seen, reply
-
-        seen, reply = asyncio.run(scenario())
-        self.assertIn(b'Proxy-Authorization: Basic ' + base64.b64encode(b'aidash:secret-cred'), seen[0])
-        self.assertTrue(reply.endswith(b'pong'))
-
-    def test_an_unreachable_gateway_answers_502(self):
-        async def scenario():
-            local = await proxy.start(('127.0.0.1', 1), 'secret-cred')
-            reader, writer = await asyncio.open_connection('127.0.0.1', local.sockets[0].getsockname()[1])
-            writer.write(b'CONNECT example.com:443 HTTP/1.1\r\n\r\n')
-            reply = await asyncio.wait_for(reader.read(), 5)
-            writer.close()
-            local.close()
-            return reply
-
-        self.assertTrue(asyncio.run(scenario()).startswith(b'HTTP/1.1 502'))
-
-
-class TokenFileTest(unittest.TestCase):
-    def test_token_maps_to_the_runs_vnc_port_and_is_private(self):
-        with tempfile.TemporaryDirectory() as root:
-            token = tokens.new_token()
-            path = tokens.write_token(RUN, token, 5901, token_dir=root + '/tokens')
-            self.assertEqual(Path(path).read_text(), token + ': 127.0.0.1:5901\n')
-            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
-            self.assertEqual(stat.S_IMODE(os.stat(root + '/tokens').st_mode), 0o700)
-            tokens.write_token(RUN, token, 5902, token_dir=root + '/tokens')  # replaced, not appended
-            self.assertEqual(Path(path).read_text(), token + ': 127.0.0.1:5902\n')
-
-    def test_removal_revokes_and_is_idempotent(self):
-        with tempfile.TemporaryDirectory() as root:
-            path = tokens.write_token(RUN, tokens.new_token(), 5901, token_dir=root)
-            tokens.remove_token(RUN, token_dir=root)
-            tokens.remove_token(RUN, token_dir=root)
-            self.assertFalse(os.path.exists(path))
-
-    def test_tokens_are_long_random_and_validated(self):
-        self.assertNotEqual(tokens.new_token(), tokens.new_token())
-        self.assertRegex(tokens.new_token(), tokens.TOKEN_PATTERN)
-        with tempfile.TemporaryDirectory() as root:
-            for token, port in (('short', 5900), ('x' * 40 + ' ', 5900), (tokens.new_token(), 80)):
-                with self.subTest(token=token[:6], port=port), self.assertRaises(ValueError):
-                    tokens.write_token(RUN, token, port, token_dir=root)
-
-    def test_run_ids_cannot_escape_the_token_directory(self):
-        for run in ('../x', 'a/b', '', 'a' * 65, None):
-            with self.subTest(run=run), self.assertRaises(ValueError):
-                tokens.token_path(run)
-
-
-class TabCapTest(unittest.TestCase):
-    def test_under_the_cap_nothing_closes(self):
-        self.assertEqual(tabs.cap_tabs([], ['a', 'b']), (['a', 'b'], []))
-
-    def test_the_newest_tabs_above_the_cap_close_and_the_oldest_stay(self):
-        known = ['a', 'b', 'c', 'd', 'e']
-        order, close = tabs.cap_tabs(known, ['e', 'c', 'a', 'b', 'd', 'f', 'g'])
-        self.assertEqual(close, ['f', 'g'])
-        self.assertEqual(order, known)
-
-    def test_closed_tabs_leave_the_order_and_new_ones_append(self):
-        self.assertEqual(tabs.cap_tabs(['a', 'b', 'c'], ['c', 'a', 'z']), (['a', 'c', 'z'], []))
-
-    def test_notice_names_the_limit(self):
-        self.assertIn('at most 5 tabs per Run', tabs.notice(1))
-        self.assertIn('Closed 2 newest tabs', tabs.notice(2))
-
-    def test_close_page_rejects_odd_ids(self):
-        with self.assertRaises(ValueError):
-            tabs.close_page(9300, '../json/version')
-
-
-class SessionHelperTest(unittest.TestCase):
-    def test_gateway_and_credential_come_from_the_run_proxy_variable(self):
-        self.assertEqual(session.gateway_from_environment({'HTTPS_PROXY': 'http://aidash:tok_1@10.0.0.5:3128'}),
-                         (('10.0.0.5', 3128), 'tok_1'))
-        with self.assertRaises(RuntimeError):
-            session.gateway_from_environment({'HTTPS_PROXY': 'http://other:tok@10.0.0.5:3128'})
-        with self.assertRaises(RuntimeError):
-            session.gateway_from_environment({})
-
-    def test_slots_are_distinct_and_reclaimed_when_their_process_is_gone(self):
-        with tempfile.TemporaryDirectory() as root:
-            first = session.allocate_slot(root)
-            os.mkdir(os.path.join(root, 'slots', '1'))
-            Path(root, 'slots', '1', 'pid').write_text('2147483000')  # no such process
-            self.assertEqual((first, session.allocate_slot(root)), (0, 1))
-            session.release_slot(0, root)
-            self.assertEqual(session.allocate_slot(root), 0)
-
-    def test_ports_follow_the_slot(self):
-        self.assertEqual(session.ports(3), {'display': ':103', 'cdp': 9303, 'vnc': 5903})
-
-    def test_request_validation(self):
-        good = {'token': tokens.new_token(), 'handover_port': 6080, 'storage_state': {'cookies': [], 'origins': []}}
-        self.assertIs(session.validate_request(good), good)
-        for bad in ({**good, 'token': 'x'}, {**good, 'handover_port': 80}, {**good, 'storage_state': []}):
-            with self.subTest(bad=list(bad)), self.assertRaises(ValueError):
-                session.validate_request(bad)
-
-    def test_a_lost_mcp_answer_is_not_reported_as_a_tool_error(self):
-        # The bridge's RuntimeError (timeout, broken stream) must make ctl exit non-zero, so the
-        # Runner reports the outcome unknown instead of an ordinary tool error.
-        def lost(*_):
-            raise RuntimeError('MCP call timed out; session closed')
-        original = ctl.load_mcp_session
-        ctl.load_mcp_session = lambda: SimpleNamespace(call=lost)
-        try:
-            with self.assertRaises(RuntimeError):
-                ctl.call(RUN, 5, {'tool': 'browser_click', 'arguments': {}})
-        finally:
-            ctl.load_mcp_session = original
-
-    def test_the_mcp_result_is_flattened_and_errors_are_flagged(self):
-        self.assertEqual(ctl.tool_result({'result': {'content': [{'type': 'text', 'text': 'ok'}]}}),
-                         {'content': [{'type': 'text', 'text': 'ok'}], 'is_error': False})
-        self.assertTrue(ctl.tool_result({'result': {'content': [], 'isError': True}})['is_error'])
-        self.assertTrue(ctl.tool_result({'error': {'message': 'boom'}})['is_error'])
+    try:
+        assert ctl('prepare', {'token': 'invalid', 'handover_port': 6080}).returncode != 0
+        result = ctl('prepare', {'token': 'a' * 43, 'handover_port': 6080, 'storage_state': {}})
+        result.check_returncode()
+        assert json.loads(result.stdout) == {'prepared': True}
+        assert not result.stderr
+    finally:
+        assert json.loads(ctl('cleanup').stdout) == {'cleaned': True}
 
 
 class FakeBackend:
@@ -280,6 +124,78 @@ class BrowserEndpointTest(unittest.TestCase):
             pods._stop_run = lambda *a, **k: {'stopped': True}
             self.assertEqual(pods.stop_sessions('space-1', RUN), {'stopped': True})
             self.assertFalse((pods.backend.root / 'browser-runs' / (RUN + '.json')).exists())
+
+    def test_missing_browser_binary_fails_without_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pods = controller(tmp)
+            link(pods, RECORD)
+            calls = []
+
+            def missing(arguments, **kwargs):
+                calls.append(arguments)
+                return SimpleNamespace(returncode=127, stdout=b'', stderr=b'not found')
+
+            pods.backend.kube = missing
+            with self.assertRaises(ExecutionPodError) as caught:
+                pods.call_browser({'run_id': RUN, 'tool': 'browser_snapshot', 'arguments': {}})
+            self.assertEqual(caught.exception.code, 'browser_call_failed')
+            [command] = calls
+            self.assertEqual(command[-4:-1], ['browser', 'call', RUN])
+
+    def test_incumbent_python_browser_survives_controller_replacement_for_export_and_stop(self):
+        # Simulate an incumbent Pod running the legacy Python browser wrapper without aidash-sandbox-tools.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            legacy_dir = root / 'legacy-browser'
+            legacy_dir.mkdir()
+            invocations = root / 'invocations.log'
+            (legacy_dir / 'ctl.py').write_text(
+                'import json, sys\n'
+                f'open({str(invocations)!r}, "a").write(" ".join(sys.argv[1:]) + "\\n")\n'
+                'action = sys.argv[1]\n'
+                'if action == "state":\n'
+                '    print(json.dumps({"storage_state": {"cookies": [{"name": "s", "value": "v"}]}}))\n'
+                'elif action == "cleanup":\n'
+                '    print(json.dumps({"cleaned": True}))\n'
+                'elif action == "call":\n'
+                '    sys.exit(1)\n'
+            )
+            orig_tools, orig_dir = execution_pod.SANDBOX_TOOLS, execution_pod.BROWSER_DIR
+            execution_pod.SANDBOX_TOOLS = str(root / 'missing-sandbox-tools')
+            execution_pod.BROWSER_DIR = str(legacy_dir)
+            try:
+                # Fresh controller instance replaces the prior controller while the incumbent Pod stays alive.
+                pods = controller(tmp)
+                link(pods, RECORD)
+                kube_calls = []
+
+                def exec_in_guest(arguments, data=None, timeout=45, check=True):
+                    kube_calls.append(arguments)
+                    idx = arguments.index('/bin/sh')
+                    result = subprocess.run(arguments[idx:], input=data, capture_output=True, timeout=5)
+                    return SimpleNamespace(returncode=result.returncode, stdout=result.stdout, stderr=result.stderr)
+
+                pods.backend.kube = exec_in_guest
+                stopped = []
+                pods.stop_background = lambda op: stopped.append(op)
+
+                # Failing tool call on incumbent Pod must not retry or duplicate the call.
+                with self.assertRaises(ExecutionPodError) as caught:
+                    pods.call_browser({'run_id': RUN, 'tool': 'browser_click', 'arguments': {}})
+                self.assertEqual(caught.exception.code, 'browser_call_failed')
+                self.assertEqual(len(kube_calls), 1)
+                self.assertEqual(invocations.read_text().splitlines(), [f'call {RUN} 120'])
+
+                # Storage state export and browser stop/cleanup both work against the incumbent Python wrapper.
+                exported = pods.browser_state(RUN)
+                self.assertEqual(exported, {'storage_state': {'cookies': [{'name': 's', 'value': 'v'}]}})
+                final_state = pods.stop_browser(RUN)
+                self.assertEqual(final_state, {'storage_state': {'cookies': [{'name': 's', 'value': 'v'}]}})
+                self.assertEqual(stopped, [OPERATION])
+                self.assertIn(f'cleanup {RUN}', invocations.read_text().splitlines())
+            finally:
+                execution_pod.SANDBOX_TOOLS = orig_tools
+                execution_pod.BROWSER_DIR = orig_dir
 
     def test_call_returns_content_and_error_flag_through_ctl(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -427,9 +343,18 @@ class PodWiringTest(unittest.TestCase):
 
 
 class McpBridgeTest(unittest.TestCase):
+    @staticmethod
+    def _load_mcp_bridge():
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            'mcp_bridge', Path(__file__).resolve().with_name('browser') / 'mcp_bridge.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
     def test_static_helper_cli_and_rejection_without_capability(self):
         from unittest.mock import patch
-        import mcp_bridge
+        mcp_bridge = self._load_mcp_bridge()
         with tempfile.TemporaryDirectory() as directory:
             binary = Path(directory) / 'aidash-pod-helper'
             manifest = Path(directory) / 'manifest.json'
@@ -444,17 +369,20 @@ print(json.dumps({'message': {'result': {'content': [
             with patch.object(mcp_bridge, 'BINARY', str(binary)), patch.object(mcp_bridge, 'MANIFEST', str(manifest)):
                 manifest.write_text('{"protocol_version":"2.1.0","capabilities":["mcp_session"]}')
                 self.assertEqual(mcp_bridge.command(), [str(binary), 'mcp'])
-                result = ctl.call(RUN, 10, {'tool': 'browser_snapshot'})
-                self.assertEqual(result['content'], [{'type': 'text', 'text': 'browser_snapshot'}])
+                reply = mcp_bridge.load_mcp_session().call(
+                    's', {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                          'params': {'name': 'browser_snapshot', 'arguments': {}}}, 10)
+                self.assertEqual(reply['result']['content'], [{'type': 'text', 'text': 'browser_snapshot'}])
                 manifest.write_text('{"protocol_version":"2.1.0","capabilities":[]}')
                 with self.assertRaisesRegex(ValueError, 'capability'):
-                    ctl.load_mcp_session()
+                    mcp_bridge.load_mcp_session()
 
     def test_legacy_missing_mount_uses_packaged_bridge_for_serve_and_call(self):
-        import subprocess
+        import os
+        import sys
         import time
         from unittest.mock import patch
-        import mcp_bridge
+        mcp_bridge = self._load_mcp_bridge()
 
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, AIDASH_MCP_SESSION_MODULE='/missing'):
             argv = mcp_bridge.command()
@@ -470,11 +398,16 @@ for line in sys.stdin:
             config = dict(command=[sys.executable, '-c', server], install='', env={}, plugin_data='.')
             process = subprocess.Popen([sys.executable, '-I', argv[-1], 'serve', path, json.dumps(config)], cwd=directory)
             try:
+                module = mcp_bridge.load_mcp_session()
                 deadline = time.monotonic() + 5
-                while not os.path.exists(path) and time.monotonic() < deadline and process.poll() is None:
+                while time.monotonic() < deadline and process.poll() is None:
+                    try:
+                        if os.path.exists(path) and module.ping(path):
+                            break
+                    except (FileNotFoundError, ConnectionRefusedError):
+                        pass
                     time.sleep(.02)
-                session.Browser.initialize_mcp(path)
-                response = ctl.load_mcp_session().call(path, dict(jsonrpc='2.0', id=2, method='tools/list'), 5)
+                response = module.call(path, dict(jsonrpc='2.0', id=2, method='tools/list'), 5)
                 self.assertEqual(response['result'], 'tools/list')
             finally:
                 process.terminate()

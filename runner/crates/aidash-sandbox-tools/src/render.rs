@@ -10,11 +10,20 @@ use std::{
 use tokio::time::timeout;
 
 const PAGE: u64 = 30;
+// Debug builds can use a temporary sandbox layout for the Runner integration tests.
+fn sandbox_path(path: &str) -> std::path::PathBuf {
+	#[cfg(debug_assertions)]
+	if let Some(root) = std::env::var_os("AIDASH_TEST_SANDBOX_ROOT") {
+		return Path::new(&root).join(path.trim_start_matches('/'));
+	}
+	path.into()
+}
+
 pub async fn run(args: &[&str]) -> Value {
 	match render(
 		args,
-		Path::new("/references/original"),
-		Path::new("/work/page.png"),
+		&sandbox_path("/references/original"),
+		&sandbox_path("/work/page.png"),
 	)
 	.await
 	{
@@ -85,7 +94,8 @@ async fn render(args: &[&str], path: &Path, out: &Path) -> Result<Value> {
 	let exported = tmp.path().join("document.pdf");
 	let mut cmd = Command::new("/usr/bin/python3");
 	cmd.env("HOME", tmp.path())
-		.args(["-I", "/opt/aidash/render_office.py"])
+		.arg("-I")
+		.arg(sandbox_path("/opt/aidash/render_office.py"))
 		.arg(source)
 		.arg(&exported)
 		.args([kind, &page.to_string(), &visual.to_string()]);

@@ -34,61 +34,56 @@ const probe = spawnSync(acp, ["--capabilities"], {
   encoding: "utf8",
   timeout: 5000,
 });
-const legacy = probe.status === 1 && !probe.stdout.trim();
-if (!legacy) {
-  assert.equal(probe.status, 0);
-  const { protocol_version, capabilities } = JSON.parse(probe.stdout);
-  assert.match(protocol_version, /^1(?:\.(?:0|[1-9][0-9]*)){2}$/);
-  assert.ok(protocol_version.split(".").every((n) => Number(n) <= 0xffffffff));
-  assert.ok(
-    Array.isArray(capabilities) &&
-      capabilities.every((c) => typeof c === "string"),
-  );
-  for (const name of ["account_sign_in", "job_files", "acp_process"]) {
-    assert.ok(capabilities.includes(name));
-  }
-  assert.equal(
-    fs.existsSync("/usr/bin/python3"),
-    false,
-    "python3 must not ship in the ACP image",
-  );
-  const sample = Buffer.from("acp-smoke-file");
-  const digest = crypto.createHash("sha256").update(sample).digest("hex");
-  const staged = spawnSync(
-    acp,
-    ["files", "stage", "smoke/input.txt", String(sample.length), digest],
-    {
-      input: sample,
-      timeout: 5000,
-    },
-  );
-  assert.equal(staged.status, 0, "stage failed inside ACP image");
-  const manifestOut = spawnSync(acp, ["files", "manifest"], {
-    encoding: "utf8",
-    timeout: 5000,
-  });
-  assert.equal(manifestOut.status, 0, "manifest failed inside ACP image");
-  const entries = JSON.parse(manifestOut.stdout);
-  assert.equal(entries.length, 1);
-  assert.equal(entries[0].path, "smoke/input.txt");
-  assert.equal(entries[0].digest, digest);
-  const fetched = spawnSync(
-    acp,
-    ["files", "fetch", "smoke/input.txt", String(sample.length), digest],
-    {
-      timeout: 5000,
-    },
-  );
-  assert.equal(fetched.status, 0, "fetch failed inside ACP image");
-  assert.deepEqual(fetched.stdout, sample);
-  fs.rmSync("/work/smoke", { recursive: true, force: true });
+assert.equal(probe.status, 0);
+const { protocol_version, capabilities } = JSON.parse(probe.stdout);
+assert.match(protocol_version, /^1(?:\.(?:0|[1-9][0-9]*)){2}$/);
+assert.ok(protocol_version.split(".").every((n) => Number(n) <= 0xffffffff));
+assert.ok(
+  Array.isArray(capabilities) &&
+    capabilities.every((c) => typeof c === "string"),
+);
+for (const name of ["account_sign_in", "job_files", "acp_process"]) {
+  assert.ok(capabilities.includes(name));
 }
-const [program, helper] = legacy
-  ? ["/usr/bin/python3", "/opt/aidash/account_sign_in.py"]
-  : [acp, "account-sign-in"];
+assert.equal(
+  fs.existsSync("/usr/bin/python3"),
+  false,
+  "python3 must not ship in the ACP image",
+);
+const sample = Buffer.from("acp-smoke-file");
+const digest = crypto.createHash("sha256").update(sample).digest("hex");
+const staged = spawnSync(
+  acp,
+  ["files", "stage", "smoke/input.txt", String(sample.length), digest],
+  {
+    input: sample,
+    timeout: 5000,
+  },
+);
+assert.equal(staged.status, 0, "stage failed inside ACP image");
+const manifestOut = spawnSync(acp, ["files", "manifest"], {
+  encoding: "utf8",
+  timeout: 5000,
+});
+assert.equal(manifestOut.status, 0, "manifest failed inside ACP image");
+const entries = JSON.parse(manifestOut.stdout);
+assert.equal(entries.length, 1);
+assert.equal(entries[0].path, "smoke/input.txt");
+assert.equal(entries[0].digest, digest);
+const fetched = spawnSync(
+  acp,
+  ["files", "fetch", "smoke/input.txt", String(sample.length), digest],
+  {
+    timeout: 5000,
+  },
+);
+assert.equal(fetched.status, 0, "fetch failed inside ACP image");
+assert.deepEqual(fetched.stdout, sample);
+fs.rmSync("/work/smoke", { recursive: true, force: true });
+const helper = "account-sign-in";
 
 function runHelper(arg, input) {
-  return spawnSync(program, [helper, arg], {
+  return spawnSync(acp, [helper, arg], {
     input: input === undefined ? undefined : JSON.stringify(input),
     encoding: "utf8",
     timeout: 5000,
@@ -110,7 +105,7 @@ async function waitForChallenge(worker) {
 }
 
 async function exercise(harness) {
-  const worker = spawn(program, [helper], {
+  const worker = spawn(acp, [helper], {
     env: {
       ...process.env,
       AIDASH_ACP_HTTPS_PROXY: "http://192.0.2.20:3128",

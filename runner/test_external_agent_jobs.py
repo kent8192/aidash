@@ -15,7 +15,6 @@ import pytest
 
 from acp_test_binary import acp_binary
 from handler_fixture import Handler
-import external_agent_files
 from external_agent_jobs import ExternalAgentJobs
 from runner_journal import save
 
@@ -30,7 +29,7 @@ class Kubernetes:
 
     def __init__(self, root):
         self.root = root
-        self.binary = None
+        self.binary = acp_binary()
         self.capabilities = None
         self.pods = {}
         self.claims = {}
@@ -83,7 +82,7 @@ class Kubernetes:
                 if self.binary:
                     return subprocess.run([self.binary, '--capabilities'], capture_output=True, check=True)
                 return SimpleNamespace(returncode=1, stdout=b'')
-            helper = 'account-sign-in' if self.binary else '/opt/aidash/account_sign_in.py'
+            helper = 'account-sign-in'
             if args[1] != '-i':
                 assert args[1] in self.pods and args[-2:] == [helper, '--read-challenge']
                 if self.challenge_delivered:
@@ -103,11 +102,8 @@ class Kubernetes:
                 self.delivered_callbacks.append(payload['callback_url'])
                 self.challenge_delivered = True
                 return SimpleNamespace(returncode=0, stdout=b'{"delivered":true}', stderr=b'')
-            if self.binary and args[-1] == 'manifest':
+            if args[-1] == 'manifest':
                 return self.run_files(args)
-            if args[-2:] == ['/opt/aidash/external_agent_files.py', 'manifest']:
-                reply = json.dumps(external_agent_files.workspace_manifest(self.work)).encode()
-                return SimpleNamespace(returncode=0, stdout=reply, stderr=b'')
             for path, contents in self.generated.items():
                 target = self.work / path
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -147,16 +143,7 @@ class Kubernetes:
                 raise subprocess.CalledProcessError(result.returncode, args)
             destination.write(result.stdout)
             return
-        if self.binary:
-            return self.run_files(args, source, destination)
-        action, path, size, digest = args[-4:]
-        if action == 'stage':
-            with external_agent_files.workspace_file(self.work, path, create=True) as target:
-                assert external_agent_files.copy_exact(source, target, int(size)) == digest
-        else:
-            assert action == 'fetch'
-            with external_agent_files.workspace_file(self.work, path) as stream:
-                assert external_agent_files.copy_exact(stream, destination, int(size)) == digest
+        return self.run_files(args, source, destination)
 
     def kube_stream(self, args, request, destination, relay, timeout=45):
         """The streaming helper: the job line, then permission frames and answers."""
@@ -395,13 +382,17 @@ def test_stop_before_delivery_fences_a_delayed_dispatch(runner_endpoint):
 
 
 @pytest.mark.parametrize('version,caps', [
+    (None, None),
     ('2.0.0', ['account_sign_in', 'job_files', 'acp_process']),
     ('1.0.0-rc1', ['account_sign_in', 'job_files', 'acp_process']),
     ('1.0.0', ['account_sign_in', 'acp_process']),
 ])
 def test_incompatible_image_fails_before_dispatch(runner_endpoint, version, caps):
     kube, request = runner_endpoint
-    kube.capabilities = {'protocol_version': version, 'capabilities': caps}
+    if version is None:
+        kube.binary = None
+    else:
+        kube.capabilities = {'protocol_version': version, 'capabilities': caps}
     item = job()
     assert request('POST', '', item)[0] == 200
     finished = terminal(lambda: request('GET', '/' + item['operation_id'])[1])
@@ -409,11 +400,8 @@ def test_incompatible_image_fails_before_dispatch(runner_endpoint, version, caps
     assert not kube.executions and not kube.pods
 
 
-@pytest.mark.parametrize('rust', [False, True])
-def test_authentication_challenge_relays_one_use_loopback_callback(runner_endpoint, rust):
+def test_authentication_challenge_relays_one_use_loopback_callback(runner_endpoint):
     kube, request = runner_endpoint
-    if rust:
-        kube.binary = acp_binary()
     kube.pause = True
     item = job()
     item['job']['request'] = {'operation': 'authenticate'}
@@ -435,8 +423,7 @@ def test_authentication_challenge_relays_one_use_loopback_callback(runner_endpoi
     status, observed = request('GET', path + '/auth')
     assert status == 200 and observed == challenge
     [(argv, delivered)] = kube.executions
-    assert argv[-2:] == (['/usr/local/bin/aidash-acp', 'account-sign-in'] if rust else
-                          ['/usr/bin/python3', '/opt/aidash/account_sign_in.py'])
+    assert argv[-2:] == ['/usr/local/bin/aidash-acp', 'account-sign-in']
     assert delivered == {'job': item['job']}
     assert 'aidash-external-agent-screen' not in next(iter(kube.pods.values()))['metadata']['labels']
     assert request('POST', path + '/auth/callback', {'callback_url': 'http://127.0.0.1:1455/auth/callback?code=wrong&state=bad'})[0] == 400
@@ -451,11 +438,8 @@ def test_authentication_challenge_relays_one_use_loopback_callback(runner_endpoi
 
 
 
-@pytest.mark.parametrize('rust', [False, True])
-def test_files_are_verified_before_dispatch_and_artifacts_remain_until_ack(runner_endpoint, rust):
+def test_files_are_verified_before_dispatch_and_artifacts_remain_until_ack(runner_endpoint):
     kube, request = runner_endpoint
-    if rust:
-        kube.binary = acp_binary()
     item = job()
     path = '/' + item['operation_id']
     source = b'versioned input'
