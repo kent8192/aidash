@@ -22,14 +22,16 @@ the host renders a keyed Ask as `[request_id: <id>]\n<body>` for a Thread
 or Notice. A header quoted in the body grants no return address. Handoffs
 and historical plain Asks keep their original text.
 
-A Participant may omit the ID only when exactly one logical reply target
-is ready. Branches of the same Ask that rejoin share an address. A Handoff
-and an Ask count separately. An explicit ID selects only its own Ask.
-Reject stale, unknown and ambiguous targets before consuming work. When
-the only ready target is a historical plain Ask, refuse a supplied ID and
-tell the Participant to omit it. These rules govern admission. Replay
-keeps the recorded outcome of a historical implicit return, which answered
-every plain Ask and Handoff its holder held.
+While a keyed Ask is ready, a Participant may omit the ID only when
+exactly one logical reply target is ready. Branches of the same Ask that
+rejoin share an address. A Handoff and an Ask count separately. An
+explicit ID selects only its own Ask. Reject stale, unknown and ambiguous
+targets before consuming work. When the ready Asks are all plain (during
+phase 1 of the upgrade, or Asks admitted before it), no ID can select one:
+refuse a supplied ID and tell the Participant to omit it, and let an
+omitted ID answer every plain Ask and Handoff its holder holds, as before.
+Replay keeps the recorded outcome of a historical implicit return in the
+same way.
 
 ## Delivery and evidence
 
@@ -51,6 +53,9 @@ from historical message content.
    and nullable delivery records to every API, Worker and recovery process
    with `[deployment] keyed_asks_enabled = false` (the default). Keep the
    previous unkeyed Ask and legacy delivery writers during this phase.
+   Recovery links a legacy delivery by its keys alone: an initial notice
+   names the asker's operation, from which the request ID and the original
+   post's key are derived, and a redelivery key names the request.
 2. Once every reader understands the new records, set
    `[deployment] keyed_asks_enabled = true` to enable keyed admissions and
    structured delivery writes together. Retain old tool pins and the dual

@@ -113,8 +113,8 @@ impl Piece {
 #[derive(Debug, PartialEq, Eq)]
 pub enum ReadyReplyTargets {
 	Empty,
-	/// No Ask carries the supplied ID; the one ready target is a historical
-	/// plain Ask, which has no ID to copy.
+	/// No Ask carries the supplied ID, and the ready Asks are plain ones,
+	/// which have no ID to copy.
 	Unkeyed,
 	One,
 	Multiple,
@@ -134,7 +134,7 @@ impl ReplyRefusal {
 				"No matching request is ready for this return. Check the current Ask header [request_id: ...]. Copy only its identifier into request_id and retry work_return with question set to null. Each new Ask has its own identifier."
 			}
 			Self::Unkeyed => {
-				"The request waiting for this reply was sent before request IDs and has none. Retry work_return with both request_id and question set to null."
+				"The request waiting for this reply has no request ID. Retry work_return with both request_id and question set to null."
 			}
 			Self::Ambiguous => "Multiple requests are waiting for a reply; specify request_id.",
 		}
@@ -155,15 +155,25 @@ pub fn resolve_reply<'a>(
 			)
 		})
 		.count();
+	// Only plain Asks (and Handoffs) are ready: no ID exists to copy.
 	let unkeyed = || {
-		ready.len() == 1
-			&& matches!(
-				ready.first(),
-				Some(PieceOrigin::Ask {
+		ready.iter().any(|origin| {
+			matches!(
+				origin,
+				PieceOrigin::Ask {
 					request_id: None,
 					..
-				})
+				}
 			)
+		}) && !ready.iter().any(|origin| {
+			matches!(
+				origin,
+				PieceOrigin::Ask {
+					request_id: Some(_),
+					..
+				}
+			)
+		})
 	};
 	let ready = match matches {
 		0 if provided.is_some() && unkeyed() => Unkeyed,
@@ -1397,10 +1407,10 @@ impl Work {
 				&& p.queue_item.is_none()
 				&& p.node_task == task
 		};
-		// Replay shares this path. Before keyed Asks, one implicit return
-		// answered every plain Ask and Handoff it held, so only a keyed Ask
-		// makes an omitted ID ambiguous here. Admission applies the stricter
-		// `resolve_reply` first (Subnode Journal `decide`, Work Queue returns).
+		// Replay shares this path. Without keyed Asks, one implicit return
+		// answers every plain Ask and Handoff it holds, so only a keyed Ask
+		// makes an omitted ID ambiguous here. Admission also checks a supplied
+		// ID with `resolve_reply` first (Subnode Journal `decide`, Work Queue returns).
 		if task.is_none()
 			&& request_id.is_none()
 			&& self.ready_origins(from, None).any(|origin| {

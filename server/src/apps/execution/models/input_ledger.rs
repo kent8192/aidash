@@ -821,7 +821,7 @@ impl RunInput {
 	pub(crate) async fn ask_deliveries(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
-	) -> Result<Vec<(String, Option<serde_json::Value>)>> {
+	) -> Result<Vec<(String, Option<serde_json::Value>, Uuid)>> {
 		Ok(Self::objects()
 			.filter(Self::field_run_id().eq(run))
 			.all_with_executor(tx)
@@ -829,11 +829,12 @@ impl RunInput {
 			.map_err(FrameworkError::from)?
 			.into_iter()
 			.filter(|r| {
-				r.message_id.is_some()
-					&& (r.ask_delivery.is_some()
-						|| r.idempotency_key.starts_with(TEAM_NOTICE_PREFIX))
+				r.ask_delivery.is_some() || r.idempotency_key.starts_with(TEAM_NOTICE_PREFIX)
 			})
-			.map(|r| (r.idempotency_key, r.ask_delivery.map(|v| v.0)))
+			.filter_map(|r| {
+				let message = r.message_id?;
+				Some((r.idempotency_key, r.ask_delivery.map(|v| v.0), message))
+			})
 			.collect())
 	}
 }

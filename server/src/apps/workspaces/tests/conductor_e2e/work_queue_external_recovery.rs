@@ -367,6 +367,23 @@ fn ask_request_id(item: &Value) -> Option<String> {
 	})
 }
 
+/// Recovery never refused to redeliver an Ask the expert's live Run received.
+/// The queue history keeps every refusal, so checking at the end covers each
+/// recheck of the scenario, with structured delivery records or (phase 1 of
+/// ADR 0239) legacy ones linked by their keys.
+async fn assert_no_redelivery_refusal(scenario: &Scenario, items: &[&str]) {
+	let card = scenario.card().await;
+	for item_id in items {
+		let item = item_record(&card, PAGES_QUEUE, item_id);
+		assert!(
+			!item["history"].as_array().is_some_and(|events| events
+				.iter()
+				.any(|event| event["operation"] == "expert_redelivery_refused")),
+			"a delivered Ask must stay verifiable: {item}"
+		);
+	}
+}
+
 fn deliver_event_count(item: &Value, recipient: &str) -> usize {
 	item["history"]
 		.as_array()
@@ -1879,6 +1896,8 @@ async fn outside_expert_answers_one_ask_and_ends_leaving_open_ask_blocked_withou
 		!p2_prompts[0].contains("Finished reviewing p1.")
 			&& !p2_prompts[0].contains("Expert reply for p1.")
 	);
+	drop(guard);
+	assert_no_redelivery_refusal(&scenario, &["p1", "p2"]).await;
 }
 
 /// #1607:
@@ -1886,17 +1905,22 @@ async fn outside_expert_answers_one_ask_and_ends_leaving_open_ask_blocked_withou
 /// without answering any request, alongside unaffected sibling `p3_ok`.
 /// Both open requests are flagged separately, survive a fresh `Federation` restart without
 /// synthesizing replies or duplicate answers, and keep `p3_ok` intact.
+/// Runs in both phases of the ADR 0239 upgrade: phase 1 writes only legacy
+/// delivery rows, phase 2 structured ones.
 #[rstest::rstest]
+#[case::phase_one(false)]
+#[case::phase_two(true)]
 #[tokio::test]
 async fn outside_expert_multiple_unanswered_asks_flagged_separately_across_restart(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
+	#[case] keyed_asks: bool,
 ) {
 	let doc = consult_topology();
 	let state = Arc::new(Mutex::new(OutsideExpertScenarioState::default()));
 	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
-	scenario.runtime.store.set_keyed_asks(true);
+	scenario.runtime.store.set_keyed_asks(keyed_asks);
 
 	let known = ["feeder", "reader", "expert", "collector"]
 		.map(String::from)
@@ -2070,7 +2094,8 @@ async fn outside_expert_multiple_unanswered_asks_flagged_separately_across_resta
 					&& r["source"].is_string()
 					&& r["task"].is_string())
 				.count(),
-			1
+			usize::from(keyed_asks),
+			"structured delivery records are written only in phase 2"
 		);
 	}
 
@@ -2178,6 +2203,8 @@ async fn outside_expert_multiple_unanswered_asks_flagged_separately_across_resta
 			"{item_id} must never receive a synthesized reply"
 		);
 	}
+	drop(guard);
+	assert_no_redelivery_refusal(&scenario, &["p1", "p2"]).await;
 }
 
 /// #1607:

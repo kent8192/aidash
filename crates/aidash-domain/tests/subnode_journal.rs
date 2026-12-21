@@ -2070,7 +2070,7 @@ fn refusal(s: &State, change: Change) -> Refusal {
 }
 
 #[test]
-fn a_historical_implicit_return_to_several_plain_asks_still_replays() {
+fn an_implicit_return_answers_every_plain_ask_at_admission_and_on_replay() {
 	let (mut s, mut events) = two_asker_team();
 	events.push(plain_ask(&mut s, "a"));
 	events.push(plain_ask(&mut s, "c"));
@@ -2079,13 +2079,21 @@ fn a_historical_implicit_return_to_several_plain_asks_still_replays() {
 			.held_requests("b")
 			.iter()
 			.all(|held| held.request_id.is_none()),
-		"historical Asks carry no ID"
+		"plain Asks carry no ID"
 	);
-	// A new implicit return cannot tell the two addresses apart.
+	// No ID can select one of them: a guess is told to omit it and consumes nothing.
 	assert_eq!(
-		refusal(&s, answered(None)),
-		Refusal::Invalid(topology::team::ReplyRefusal::Ambiguous.message().into())
+		refusal(&s, answered(Some("req-guessed"))),
+		Refusal::Invalid(topology::team::ReplyRefusal::Unkeyed.message().into())
 	);
+	assert_eq!(s.work.held_requests("b").len(), 2);
+	// Phase 1 admits only plain Asks, so a new implicit return keeps the
+	// historical rule and answers both instead of leaving them unanswerable.
+	let mut admitted = s.clone();
+	accept(&mut admitted, answered(None));
+	assert!(admitted.work.held_requests("b").is_empty());
+	assert!(admitted.work.waiting_for("a").is_empty());
+	assert!(admitted.work.waiting_for("c").is_empty());
 	// The previous binary accepted one implicit return for both Asks.
 	let cmd = command(&s, answered(None));
 	events.push(Event {

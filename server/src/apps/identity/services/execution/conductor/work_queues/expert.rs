@@ -1080,6 +1080,42 @@ impl DeliveryProof {
 	}
 }
 
+/// The source of a delivery the legacy writer left without a structured record:
+/// every delivery before ADR 0239 and, during phase 1 of its upgrade, every new one.
+/// Only keys link it to the Ask, never message content. An initial notice
+/// `wq-ext-ask:<operation>:<index>` names the asker's operation, whose request ID
+/// is `ask_request_id(asker Run, operation)` and whose Thread post is keyed
+/// `wq-ask-post:<operation>:<link>`. A redelivery key names the request and
+/// carries the original post as its message.
+#[allow(clippy::too_many_arguments)]
+fn legacy_source(
+	key: &str,
+	message: Uuid,
+	queue: &str,
+	item: &str,
+	req: &OpenRequest,
+	run: Uuid,
+	askers: &[Uuid],
+	link: Option<Uuid>,
+) -> Option<Uuid> {
+	if key == redeliver_key(queue, item, &req.request_id, run) {
+		return Some(message);
+	}
+	let rest = key.strip_prefix(&format!("{TEAM_NOTICE_PREFIX}wq-ext-ask:"))?;
+	if rest.starts_with("v2:") {
+		return None;
+	}
+	let (operation, index) = rest.rsplit_once(':')?;
+	index.parse::<usize>().ok()?;
+	let link = link?;
+	askers
+		.iter()
+		.any(|asker| {
+			aidash_domain::topology::team::ask_request_id(*asker, operation) == req.request_id
+		})
+		.then(|| Message::keyed_id(link, &format!("wq-ask-post:{operation}:{link}")))
+}
+
 async fn delivery_proof(
 	tx: &mut dyn TransactionExecutor,
 	task: Uuid,
@@ -1087,16 +1123,25 @@ async fn delivery_proof(
 	queue: &str,
 	item: &str,
 	req: &OpenRequest,
+	link: Option<Uuid>,
 ) -> Result<DeliveryProof> {
 	let mut proof = DeliveryProof::default();
+	let askers: Vec<Uuid> = load_task_runs(tx, req.asker_task)
+		.await?
+		.into_iter()
+		.map(|run| run.id)
+		.collect();
 	for run in load_task_runs(tx, task).await? {
-		for (key, data) in RunInput::ask_deliveries(tx, run.id).await? {
+		for (key, data, message) in RunInput::ask_deliveries(tx, run.id).await? {
 			if let Some(data) = data {
 				let delivery: AskDelivery = serde_json::from_value(data)?;
 				proof.observe(&delivery, run.id == current, queue, item, req, task);
-			} else if key.starts_with(&format!("{TEAM_NOTICE_PREFIX}wq-ext-ask:"))
-				|| key == redeliver_key(queue, item, &req.request_id, run.id)
+			} else if let Some(source) =
+				legacy_source(&key, message, queue, item, req, run.id, &askers, link)
 			{
+				proof.sources.insert(source);
+				proof.received |= run.id == current;
+			} else if key.starts_with(&format!("{TEAM_NOTICE_PREFIX}wq-ext-ask:")) {
 				proof.legacy = true;
 			}
 		}
@@ -1385,6 +1430,7 @@ async fn recheck_inner(
 			&queue_name,
 			&item_id,
 			&req,
+			link,
 		)
 		.await?;
 		let received = proof.status() == EvidenceStatus::Verified;
@@ -1800,6 +1846,55 @@ mod tests {
 		}
 	}
 
+	#[test]
+	fn a_legacy_delivery_is_linked_by_its_keys_never_by_its_content() {
+		// Arrange: the phase-1 writer keys the notice and the Thread post by the
+		// asker's operation, and the request ID is derived from the same pair.
+		let asker = Uuid::new_v4();
+		let run = Uuid::new_v4();
+		let link = Uuid::new_v4();
+		let message = Uuid::new_v4();
+		let exec = sample_exec("i", "a", Uuid::new_v4(), "b", "unused");
+		let mut req = exec.open_requests[0].clone();
+		req.request_id = aidash_domain::topology::team::ask_request_id(asker, "op:7");
+		let notice = format!("{TEAM_NOTICE_PREFIX}wq-ext-ask:op:7:0");
+		let post = Message::keyed_id(link, &format!("wq-ask-post:op:7:{link}"));
+		let source = |key: &str, askers: &[Uuid], link| {
+			legacy_source(key, message, "q", "i", &req, run, askers, link)
+		};
+
+		// Act + Assert: the initial notice names the original post.
+		assert_eq!(source(&notice, &[asker], Some(link)), Some(post));
+		// Another asker's operation, a missing link or a structured key never links.
+		assert_eq!(source(&notice, &[Uuid::new_v4()], Some(link)), None);
+		assert_eq!(source(&notice, &[asker], None), None);
+		assert_eq!(
+			source(
+				&format!("{TEAM_NOTICE_PREFIX}wq-ext-ask:v2:{{}}"),
+				&[asker],
+				Some(link)
+			),
+			None
+		);
+		assert_eq!(
+			source(
+				&format!("{TEAM_NOTICE_PREFIX}wq-ext-ask:op:7:x"),
+				&[asker],
+				Some(link)
+			),
+			None
+		);
+		// A legacy redelivery to this Run carries the original post as its message.
+		let redelivered = redeliver_key("q", "i", &req.request_id, run);
+		assert_eq!(source(&redelivered, &[], None), Some(message));
+		let other_run = redeliver_key("q", "i", &req.request_id, Uuid::new_v4());
+		assert_eq!(source(&other_run, &[asker], Some(link)), None);
+		// A reminder never establishes delivery.
+		assert_eq!(
+			source(&reminder_key(run, &req.request_id), &[asker], Some(link)),
+			None
+		);
+	}
 	#[test]
 	fn delivery_uses_the_input_record_across_restarts_and_ignores_reminders() {
 		let task = Uuid::new_v4();

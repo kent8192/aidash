@@ -910,7 +910,11 @@ pub fn decide_with(
 		next.apply_transition(&event)
 			.and_then(|outcome| {
 				// Replay accepts historical implicit returns (`Work::answer_held`).
-				// A new participant return may omit its ID only for one logical target.
+				// A new participant return may omit its ID only for one logical target
+				// while a keyed Ask is ready. Without one (phase 1 of the ADR 0239
+				// upgrade, or plain Asks admitted before it) no ID exists to select a
+				// target, so an omission keeps the historical rule and answers every
+				// plain Ask and Handoff held; a supplied ID is still checked.
 				// Task-bound Node completions (`node_task: Some(_)`) identify their
 				// delivered batch by Task via `Work::answer_node`, so they stay exempt.
 				if let Change::Routed(Route::Answered {
@@ -920,11 +924,20 @@ pub fn decide_with(
 					..
 				}) = &event.change
 				{
-					super::team::resolve_reply(
-						request_id.as_deref(),
-						state.work.ready_origins(from, None),
-					)
-					.map_err(routing::route_refusal)?;
+					let ready: Vec<_> = state.work.ready_origins(from, None).collect();
+					let keyed = ready.iter().any(|origin| {
+						matches!(
+							origin,
+							super::team::PieceOrigin::Ask {
+								request_id: Some(_),
+								..
+							}
+						)
+					});
+					if request_id.is_some() || keyed {
+						super::team::resolve_reply(request_id.as_deref(), ready)
+							.map_err(routing::route_refusal)?;
+					}
 				}
 				Ok(outcome)
 			})
