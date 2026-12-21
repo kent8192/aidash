@@ -154,6 +154,33 @@ impl PendingReviews {
 		f: &Federation,
 		request: &ApprovalRequest,
 	) -> Result<Option<&ApprovalReview>> {
+		Ok(self
+			.current(access, f, request)
+			.await?
+			.filter(|review| !review.ready && review.items.iter().any(ReviewItem::awaits_approver)))
+	}
+
+	/// A recorded approval pointer still requires a readable, unchanged
+	/// closure and approval authority over a visible item, even after fulfilment.
+	pub(crate) async fn pointer_visible(
+		&mut self,
+		access: &mut Access,
+		f: &Federation,
+		request: &ApprovalRequest,
+	) -> Result<bool> {
+		Ok(request.state != RequestState::Stale
+			&& self
+				.current(access, f, request)
+				.await?
+				.is_some_and(|review| review.items.iter().any(|item| item.can_approve)))
+	}
+
+	async fn current(
+		&mut self,
+		access: &mut Access,
+		f: &Federation,
+		request: &ApprovalRequest,
+	) -> Result<Option<&ApprovalReview>> {
 		let key = (
 			request.node.as_str().to_owned(),
 			request.root.id.clone(),
@@ -186,10 +213,7 @@ impl PendingReviews {
 				}
 			}
 		};
-		Ok((request.closure_digest == review.closure_digest
-			&& !review.ready
-			&& review.items.iter().any(ReviewItem::awaits_approver))
-		.then_some(&*review))
+		Ok((request.closure_digest == review.closure_digest).then_some(&*review))
 	}
 }
 

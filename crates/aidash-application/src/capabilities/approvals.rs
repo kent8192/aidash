@@ -465,6 +465,26 @@ fn decides(
 	}
 }
 
+fn receives_request(scope: &dyn ApprovalScope, record: &Record, targets: &[Resource]) -> bool {
+	let principal = scope.principal();
+	(record.data["requester_only"] != true || principal == record.owner)
+		&& decides(scope, principal, &record.owner, targets)
+}
+
+/// Current authority to read the original request pointer. A decision removes
+/// it from the inbox but does not change who would receive that request today.
+/// This grants no access to a later decision or its outcome (ADR 0135).
+pub async fn request_pointer_visible(
+	scope: &mut dyn ApprovalScope,
+	record: &Record,
+) -> Result<bool> {
+	match targets_of(scope, record).await {
+		Ok(Some(targets)) => Ok(receives_request(scope, record, &targets)),
+		Ok(None) | Err(Error::NotFound(_) | Error::Forbidden) => Ok(false),
+		Err(error) => Err(error),
+	}
+}
+
 /// What the current principal may do with an approval record or Run grant.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Reader {
@@ -498,8 +518,7 @@ pub async fn reader(scope: &mut dyn ApprovalScope, record: &Record) -> Result<Re
 		// Run grant (ADR 0135).
 		eligible_for_all(scope, &principal, &record.owner, &targets)
 	} else if record.state == "pending" {
-		(record.data["requester_only"] != true || principal == record.owner)
-			&& decides(scope, &principal, &record.owner, &targets)
+		receives_request(scope, record, &targets)
 	} else {
 		// A decided approval leaves the lists of the approvers who did not
 		// decide it (ADR 0135); only who decided or gave it keeps it, while

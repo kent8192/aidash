@@ -1667,7 +1667,9 @@ pub async fn list_decisions(
 					.iter()
 					.map(|n| n.name.as_str().to_owned())
 					.collect();
-				let items = visible_decisions(access, &allowed_nodes, None, Some(&runtime)).await?;
+				let items =
+					decision_sources(access, &allowed_nodes, DecisionRead::Inbox, Some(&runtime))
+						.await?;
 				if let Some(run) = caller_run_id {
 					for item in &items {
 						record_source(
@@ -1691,7 +1693,19 @@ pub async fn list_decisions(
 	.await
 }
 
-async fn decision_run(access: &mut Access, id: Uuid) -> Result<Option<RunMetadata>> {
+/// Inbox membership depends on state. Rechecking a pointer already read
+/// depends on the reader's current authority over that same source.
+#[derive(Clone, Copy)]
+enum DecisionRead<'a> {
+	Inbox,
+	Recorded(&'a BTreeSet<Uuid>),
+}
+
+async fn decision_run(
+	access: &mut Access,
+	id: Uuid,
+	read: DecisionRead<'_>,
+) -> Result<Option<RunMetadata>> {
 	let query = Query::select()
 		.columns(
 			crate::database::RUN_METADATA_COLUMNS
@@ -1702,18 +1716,20 @@ async fn decision_run(access: &mut Access, id: Uuid) -> Result<Option<RunMetadat
 		.from(Alias::new("task_executions"))
 		.and_where(Expr::col("tenant").eq(access.identity.tenant.clone()))
 		.and_where(Expr::col("id").eq(Expr::value(id)))
-		.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
-		.and_where(Expr::col("control").ne("CANCELLED"))
 		.to_string(PostgresQueryBuilder);
-	crate::database::query_as(&query)
+	let run: Option<RunMetadata> = crate::database::query_as(&query)
 		.fetch_optional(&mut **access.tx)
-		.await
+		.await?;
+	Ok(run.filter(|run| {
+		matches!(read, DecisionRead::Recorded(_))
+			|| (!run.phase.is_terminal() && run.control != aidash_domain::RunControl::Cancelled)
+	}))
 }
 
-async fn visible_decisions(
+async fn decision_sources(
 	access: &mut Access,
 	allowed_nodes: &BTreeSet<String>,
-	selected: Option<&BTreeSet<Uuid>>,
+	read: DecisionRead<'_>,
 	runtime: Option<&Federation>,
 ) -> Result<Vec<AidashDecisionItem>> {
 	let tenant = access.identity.tenant.clone();
@@ -1761,7 +1777,13 @@ async fn visible_decisions(
 						.equals((Alias::new("h"), Alias::new("thread_id"))),
 				)
 				.and_where(Expr::col((Alias::new("h"), Alias::new("tenant"))).eq(tenant.clone()))
-				.and_where(Expr::col((Alias::new("h"), Alias::new("response"))).is_null())
+				.and_where(match read {
+					DecisionRead::Inbox => {
+						Expr::col((Alias::new("h"), Alias::new("response"))).is_null()
+					}
+					DecisionRead::Recorded(ids) => Expr::col((Alias::new("h"), Alias::new("id")))
+						.is_in(ids.iter().copied().map(Expr::value)),
+				})
 				.and_where(Expr::col((Alias::new("t"), Alias::new("deleted_at"))).is_null())
 				.and_where(
 					Expr::col((Alias::new("t"), Alias::new("node")))
@@ -1783,9 +1805,6 @@ async fn visible_decisions(
 			}
 			let id: Uuid = row.try_get("id")?;
 			let thread_id: Uuid = row.try_get("thread_id")?;
-			if selected.is_some_and(|ids| !ids.contains(&id)) {
-				continue;
-			}
 			let Some(request) = crate::apps::execution::models::HumanRequest::read_in(
 				access.tx.as_mut(),
 				id,
@@ -1796,13 +1815,13 @@ async fn visible_decisions(
 				continue;
 			};
 			if request.thread_id != thread_id
-				|| request.response.is_some()
+				|| (matches!(read, DecisionRead::Inbox) && request.response.is_some())
 				|| !access.allowed(thread_id, "thread.read").await?
 				|| !access.human_visible(&request).await?
 			{
 				continue;
 			}
-			let Some(run) = decision_run(access, request.run_id).await? else {
+			let Some(run) = decision_run(access, request.run_id, read).await? else {
 				continue;
 			};
 			if run.thread_id != thread_id
@@ -1854,8 +1873,14 @@ async fn visible_decisions(
 				.from(Alias::new("core_records"))
 				.and_where(Expr::col("tenant").eq(tenant.clone()))
 				.and_where(Expr::col("kind").is_in(["tool_call", "sampling"]))
-				.and_where(Expr::col("state").eq("pending"))
-				.and_where(Expr::col("expires_at").gt(Expr::value(now)))
+				.and_where(match read {
+					DecisionRead::Inbox => Expr::col("state")
+						.eq("pending")
+						.and(Expr::col("expires_at").gt(Expr::value(now))),
+					DecisionRead::Recorded(ids) => {
+						Expr::col("id").is_in(ids.iter().copied().map(Expr::value))
+					}
+				})
 				.to_string(PostgresQueryBuilder),
 		)
 		.fetch_all(&mut **access.tx)
@@ -1879,13 +1904,10 @@ async fn visible_decisions(
 				.and_then(Value::as_str)
 				.and_then(|s| DateTime::parse_from_rfc3339(s).ok())
 				.map_or(now, |dt| dt.with_timezone(&Utc));
-			if selected.is_some_and(|ids| !ids.contains(&row.id)) {
-				continue;
-			}
 			let Ok(run_id) = serde_json::from_value::<Uuid>(row.data["run_id"].clone()) else {
 				continue;
 			};
-			let Some(run) = decision_run(access, run_id).await? else {
+			let Some(run) = decision_run(access, run_id, read).await? else {
 				continue;
 			};
 			let node = run.node.as_str().to_owned();
@@ -1893,9 +1915,9 @@ async fn visible_decisions(
 				continue;
 			}
 			let previous_context = access.context.clone();
-			let reader = cap_approvals::reader(access, &row).await;
+			let visible = cap_approvals::request_pointer_visible(access, &row).await;
 			access.context = previous_context;
-			if !reader?.approver {
+			if !visible? {
 				continue;
 			}
 			let card_number: Option<i64> = native::query_scalar(
@@ -1938,19 +1960,32 @@ async fn visible_decisions(
 			let node = NodeName::parse(name)?;
 			let mut offset = 0;
 			loop {
-				let rows = catalog_requests::open_page(
-					&mut access.tx,
-					&tenant,
-					Some(&node),
-					offset,
-					BATCH,
-				)
-				.await?;
+				let rows = match read {
+					DecisionRead::Inbox => {
+						catalog_requests::open_page(
+							&mut access.tx,
+							&tenant,
+							Some(&node),
+							offset,
+							BATCH,
+						)
+						.await?
+					}
+					DecisionRead::Recorded(ids) => {
+						catalog_requests::recorded(&mut access.tx, &tenant, &node, ids).await?
+					}
+				};
 				let count = rows.len() as u64;
 				for request in rows {
-					if selected.is_some_and(|ids| !ids.contains(&request.id))
-						|| reviews.pending(access, runtime, &request).await?.is_none()
-					{
+					let visible = match read {
+						DecisionRead::Inbox => {
+							reviews.pending(access, runtime, &request).await?.is_some()
+						}
+						DecisionRead::Recorded(_) => {
+							reviews.pointer_visible(access, runtime, &request).await?
+						}
+					};
+					if !visible {
 						continue;
 					}
 					let id = request.id;
@@ -1970,7 +2005,7 @@ async fn visible_decisions(
 						),
 					});
 				}
-				if count < BATCH {
+				if matches!(read, DecisionRead::Recorded(_)) || count < BATCH {
 					break;
 				}
 				offset += count;
@@ -1978,22 +2013,34 @@ async fn visible_decisions(
 		}
 	}
 
-	// Source 5: Duties awaiting takeover (`Halt::RequesterLeft`), strictly scoped to allowed_nodes.
+	// Source 5: Taking over clears successor and makes them the requester.
+	// Reassignment before takeover removes the former successor's access.
 	if !allowed_nodes.is_empty() {
 		let duties =
 			duty_repo::list(access.tx.as_mut(), &tenant, duty_repo::Filter::Tenant).await?;
-		let halted: Vec<_> = duties
+		let candidates: Vec<_> = duties
 			.into_iter()
-			.filter(|d| d.halt == Some(Halt::RequesterLeft))
-			.filter(|d| d.successor.as_deref() == Some(viewer.as_str()))
+			.filter(|d| {
+				let successor = d.halt == Some(Halt::RequesterLeft)
+					&& d.successor.as_deref() == Some(viewer.as_str());
+				match read {
+					DecisionRead::Inbox => successor,
+					DecisionRead::Recorded(ids) => {
+						ids.contains(&d.id)
+							&& (successor
+								|| (d.halt != Some(Halt::RequesterLeft) && d.requester == viewer))
+					}
+				}
+			})
 			.collect();
-		if !halted.is_empty() {
-			let thread_ids: Vec<Uuid> = halted.iter().map(|d| d.thread_id).collect();
+		if !candidates.is_empty() {
+			let thread_ids: Vec<Uuid> = candidates.iter().map(|d| d.thread_id).collect();
 			let tn_rows = native::query(
 				&Query::select()
 					.columns(["id", "node"].map(Alias::new))
 					.from(Alias::new("threads"))
 					.and_where(Expr::col("tenant").eq(tenant.clone()))
+					.and_where(Expr::col("deleted_at").is_null())
 					.and_where(Expr::col("id").is_in(thread_ids.into_iter().map(Expr::value)))
 					.to_string(PostgresQueryBuilder),
 			)
@@ -2003,7 +2050,7 @@ async fn visible_decisions(
 			for row in tn_rows {
 				thread_nodes.insert(row.try_get("id")?, row.try_get("node")?);
 			}
-			for duty in halted {
+			for duty in candidates {
 				let Some(node) = thread_nodes.get(&duty.thread_id).cloned() else {
 					continue;
 				};
@@ -2789,45 +2836,86 @@ pub async fn load_evidence_drive_versions(
 		return Ok(Vec::new());
 	}
 	let result = async {
-		let node_res = match access.node_resource(&node_name).await {
-			Ok(res) => res,
-			Err(Error::NotFound(_)) => return Ok(Vec::new()),
-			Err(err) => return Err(err),
-		};
-		if !access.decide(&node_res, NODE_READ).await? {
-			return Ok(Vec::new());
-		}
-		record_app_read(
-			access.tx.as_mut(),
-			&tenant,
-			policy_revision,
-			&subject,
-			scope.app_version_id,
-			AidashDataKind::Drive.as_str(),
-			node_name.as_str(),
-			true,
-			None,
+		// The Record's Placement does not establish authority over a cited Drive.
+		let owners = native::query(
+			&Query::select()
+				.column((Alias::new("v"), Alias::new("id")))
+				.column((Alias::new("d"), Alias::new("node")))
+				.from_as(Alias::new("drive_versions"), Alias::new("v"))
+				.join(
+					JoinType::InnerJoin,
+					TableRef::table_alias(Alias::new("drives"), Alias::new("d")),
+					Expr::col((Alias::new("v"), Alias::new("drive_id")))
+						.equals((Alias::new("d"), Alias::new("id"))),
+				)
+				.and_where(Expr::col((Alias::new("v"), Alias::new("tenant"))).eq(tenant.clone()))
+				.and_where(Expr::col((Alias::new("d"), Alias::new("tenant"))).eq(tenant.clone()))
+				.and_where(
+					Expr::col((Alias::new("v"), Alias::new("id")))
+						.is_in(ids.into_iter().map(Expr::value)),
+				)
+				.to_string(PostgresQueryBuilder),
 		)
+		.fetch_all(&mut **access.tx)
 		.await?;
-		let (drive, grant) = match drive_repo::drive(&mut access, &node_name, false).await {
-			Ok(pair) => pair,
-			Err(Error::Forbidden | Error::NotFound(_)) => return Ok(Vec::new()),
-			Err(error) => return Err(error),
-		};
-		let out =
-			visible_versions_for_drive(&mut access, &drive, &grant, Some(&ids), caller_run_id)
-				.await?;
-		if let Some(run_id) = caller_run_id
-			&& !out.is_empty()
-		{
-			record_run_aidash_read(
+		let mut by_node = BTreeMap::<String, Vec<Uuid>>::new();
+		for row in owners {
+			by_node
+				.entry(row.try_get("node")?)
+				.or_default()
+				.push(row.try_get("id")?);
+		}
+		let mut out = Vec::new();
+		for local in load_local_nodes(&mut access).await? {
+			let source = local.name;
+			let Some(ids) = by_node.remove(source.as_str()) else {
+				continue;
+			};
+			if !scope.allows_node(&source) {
+				continue;
+			}
+			let resource = match access.node_resource(&source).await {
+				Ok(resource) => resource,
+				Err(Error::NotFound(_)) => continue,
+				Err(err) => return Err(err),
+			};
+			if !access.decide(&resource, NODE_READ).await? {
+				continue;
+			}
+			let (drive, grant) = match drive_repo::drive(&mut access, &source, false).await {
+				Ok(pair) => pair,
+				Err(Error::Forbidden | Error::NotFound(_)) => continue,
+				Err(error) => return Err(error),
+			};
+			let visible =
+				visible_versions_for_drive(&mut access, &drive, &grant, Some(&ids), caller_run_id)
+					.await?;
+			if visible.is_empty() {
+				continue;
+			}
+			record_app_read(
 				access.tx.as_mut(),
 				&tenant,
-				run_id,
-				Some(node_name.as_str()),
+				policy_revision,
+				&subject,
+				scope.app_version_id,
 				AidashDataKind::Drive.as_str(),
+				source.as_str(),
+				true,
+				None,
 			)
 			.await?;
+			if let Some(run_id) = caller_run_id {
+				record_run_aidash_read(
+					access.tx.as_mut(),
+					&tenant,
+					run_id,
+					Some(source.as_str()),
+					AidashDataKind::Drive.as_str(),
+				)
+				.await?;
+			}
+			out.extend(visible);
 		}
 		Ok(out)
 	}
@@ -3113,7 +3201,14 @@ pub(super) async fn sources_visible(
 	if !decisions.is_empty() {
 		let ids = decisions.iter().map(|(_, id, _)| *id).collect();
 		let runtime = access.wire.as_ref().and_then(|wire| wire.runtime.clone());
-		for item in visible_decisions(access, nodes, Some(&ids), runtime.as_ref()).await? {
+		for item in decision_sources(
+			access,
+			nodes,
+			DecisionRead::Recorded(&ids),
+			runtime.as_ref(),
+		)
+		.await?
+		{
 			decisions.remove(&(item.node, item.id, item.kind));
 		}
 		if !decisions.is_empty() {

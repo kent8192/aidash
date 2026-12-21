@@ -263,6 +263,15 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 	let (_thread_beta, _run_beta) = env.seed_run(tenant, &beta, &alice).await;
 	let (_drive_id, drive_version_id, _entry_id) =
 		seed_drive_file(&env, tenant, &alpha, "notes.txt", b"hello drive", &alice).await;
+	let (_, beta_version, _) = seed_drive_file(
+		&env,
+		tenant,
+		&beta,
+		"cross.txt",
+		b"cross-node evidence",
+		&alice,
+	)
+	.await;
 	let duty_id = env
 		.seed_duty(tenant, thread_alpha, &alice, "Nightly digest", "Summarize.")
 		.await;
@@ -337,7 +346,7 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 			}"#,
 			json!({
 				"node": alpha,
-				"evidence": [{ "kind": "drive_version", "drive_version_id": drive_version_id }]
+				"evidence": [{ "kind": "drive_version", "drive_version_id": drive_version_id },{ "kind":"drive_version", "drive_version_id":beta_version }]
 			}),
 		)
 		.await;
@@ -368,7 +377,7 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 	assert!(alice_all["errors"].is_null(), "{alice_all}");
 	assert_eq!(alice_all["data"]["tasks"]["total"], 2);
 	assert_eq!(alice_all["data"]["runs"]["total"], 2);
-	assert_eq!(alice_all["data"]["drive"]["total"], 1);
+	assert_eq!(alice_all["data"]["drive"]["total"], 2);
 	assert_eq!(alice_all["data"]["duties"]["total"], 1);
 	let firings = alice_all["data"]["duties"]["items"][0]["firings"]
 		.as_array()
@@ -448,8 +457,15 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 	let ev_versions = alice_all["data"]["recordVersions"][0]["evidenceDriveVersions"]
 		.as_array()
 		.unwrap();
-	assert_eq!(ev_versions.len(), 1, "{alice_all}");
-	assert_eq!(ev_versions[0]["id"], drive_version_id.to_string());
+	assert_eq!(ev_versions.len(), 2, "{alice_all}");
+	for (node, id) in [(&alpha, drive_version_id), (&beta, beta_version)] {
+		assert!(
+			ev_versions
+				.iter()
+				.any(|item| item["node"] == node.as_str() && item["id"] == id.to_string()),
+			"{ev_versions:?}"
+		);
+	}
 
 	// Second user (`bob`) with access only to `alpha` sees fewer rows and no catalog approval request.
 	let bob_view = env
@@ -592,6 +608,11 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 		assert!(!scoped["data"][kind.as_str()].is_null(), "{scoped}");
 	}
 	assert_eq!(scoped["data"]["runs"]["total"], 1);
+	let scoped_versions = scoped["data"]["recordVersions"][0]["evidenceDriveVersions"]
+		.as_array()
+		.unwrap();
+	assert_eq!(scoped_versions.len(), 1, "{scoped}");
+	assert_eq!(scoped_versions[0]["id"], drive_version_id.to_string());
 	let (st, body) = graphql_token(
 		&env,
 		&alpha_token,
@@ -1204,6 +1225,123 @@ async fn catalog_decisions_include_dependency_only_approvals_until_the_dependenc
 	assert_eq!(after["data"]["decisions"]["total"], 0, "{after}");
 }
 
+fn script_run_token(env: &TestEnv, owner: &BrowserPerson, run: &aidash_domain::Run) -> String {
+	scope_token::mint(
+		&env.federation,
+		&AppTokenClaims {
+			tenant: owner.identity.tenant.clone(),
+			subject: owner.identity.subject.clone(),
+			caller_kind: AppCallerKind::ScriptRun,
+			app_version_id: None,
+			placement: None,
+			placement_settings: json!({}),
+			declared_effects: all_aidash_effects(),
+			run_id: Some(run.id),
+			run_task_id: Some(run.task_id),
+			duty_id: None,
+			script_tool_version: Some("tool@1".into()),
+			exp: future_exp(),
+		},
+	)
+	.unwrap()
+}
+
+#[rstest]
+#[tokio::test]
+async fn decision_reads_survive_answers_and_takeover_but_not_lost_authority(
+	#[from(database)] database: DatabaseFuture,
+) {
+	let env = TestEnv::new(database.await).await;
+	let tenant = "acme";
+	let (node, auth) = env
+		.seed_tenant_with_policy(tenant, two_node_policy(tenant, None))
+		.await;
+	let alice = env.browser_person(&auth, tenant, "alice").await;
+	let bob = env.browser_person(&auth, tenant, "bob").await;
+	let (thread, producer) = env.seed_run(tenant, &node, &alice).await;
+	let (_, consumer) = env.seed_run(tenant, &node, &alice).await;
+	for kind in ["APPROVAL_REQUIRED", "MCP_ELICITATION"] {
+		sqlx::query("INSERT INTO human_requests (id, tenant, thread_id, run_id, kind, prompt, request_key, created_at, participant_recipient) VALUES ($1,$2,$3,$4,$5,'Private question',$6,now(),'alice')")
+			.bind(Uuid::new_v4()).bind(tenant).bind(thread).bind(producer.id).bind(kind).bind(Uuid::new_v4().to_string()).execute(env.driver()).await.unwrap();
+	}
+	let sampling = Uuid::new_v4();
+	let tool = Uuid::new_v4();
+	for (id, kind, data) in [
+		(
+			sampling,
+			"sampling",
+			json!({"run_id":producer.id,"targets":["sampling:demo"],
+			"sampling_target":{"agent":"fixture","plugin":"demo","server":"demo","digest":"digest","origin":"https://example.org"},
+			"created_at":Utc::now()}),
+		),
+		(
+			tool,
+			"tool_call",
+			json!({"run_id":producer.id,"targets":["tool:demo@1.0.0#invoke"],
+			"tool":"demo","version":"1.0.0","operation":"invoke","created_at":Utc::now()}),
+		),
+	] {
+		sqlx::query("INSERT INTO core_records (id,tenant,owner,kind,state,revision,data,expires_at) VALUES ($1,$2,'alice',$3,'pending',1,$4,now()+interval '5 minutes')")
+			.bind(id).bind(tenant).bind(kind).bind(data).execute(env.driver()).await.unwrap();
+	}
+	let duty = env
+		.seed_duty(tenant, thread, &bob, "Digest", "Summarize")
+		.await;
+	sqlx::query(
+		"UPDATE duties SET halt = 'requester_left', halted_at = now(), successor = 'alice' WHERE id = $1",
+	)
+	.bind(duty)
+	.execute(env.driver())
+	.await
+	.unwrap();
+
+	let (_, listed) = graphql_token(
+		&env,
+		&script_run_token(&env, &alice, &consumer),
+		"{ decisions { total } }",
+		json!({}),
+	)
+	.await;
+	assert_eq!(listed["data"]["decisions"]["total"], 5, "{listed}");
+	sqlx::query("UPDATE human_requests SET response = '{\"answered\":true}'::jsonb, answered_by = 'alice' WHERE run_id = $1")
+		.bind(producer.id).execute(env.driver()).await.unwrap();
+	sqlx::query("UPDATE core_records SET state = 'approved', data = data || '{\"decided_by\":\"alice\"}'::jsonb WHERE id IN ($1, $2)")
+		.bind(sampling).bind(tool).execute(env.driver()).await.unwrap();
+	sqlx::query("UPDATE duties SET halt = 'paused', requester = 'alice', successor = NULL, credential_id = $2 WHERE id = $1")
+		.bind(duty).bind(alice.identity.credential_id).execute(env.driver()).await.unwrap();
+
+	let query = "{ decisions { total } runs { items { id } } }";
+	let after = env.graphql(&alice, query, json!({})).await;
+	assert_eq!(after["data"]["decisions"]["total"], 0, "{after}");
+	assert!(
+		after["data"]["runs"]["items"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|row| row["id"] == consumer.id.to_string()),
+		"{after}"
+	);
+
+	// Either lost permission alone must hide the consumer's outputs.
+	for action in ["human.read", "capability.approve"] {
+		let mut policy = two_node_policy(tenant, None);
+		policy["policies"].as_array_mut().unwrap().push(
+			json!({"id":"deny-source","effect":"deny","subjects":{"ids":["alice"]},
+		"actions":[action],"resources":{"kinds":["*"]}}),
+		);
+		env.replace_policy(&auth, tenant, policy).await;
+		let denied = env.graphql(&alice, query, json!({})).await;
+		assert!(
+			!denied["data"]["runs"]["items"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.any(|row| row["id"] == consumer.id.to_string()),
+			"{action}: {denied}"
+		);
+	}
+}
+
 #[rstest]
 #[tokio::test]
 async fn budget_and_decision_reads_require_current_eligibility_even_with_node_read(
@@ -1225,24 +1363,7 @@ async fn budget_and_decision_reads_require_current_eligibility_even_with_node_re
 		("decisions", "query { decisions { items { id } } }"),
 	] {
 		let (_, run) = env.seed_run(tenant, &node, &alice).await;
-		let token = scope_token::mint(
-			&env.federation,
-			&AppTokenClaims {
-				tenant: tenant.into(),
-				subject: "alice".into(),
-				caller_kind: AppCallerKind::ScriptRun,
-				app_version_id: None,
-				placement: None,
-				placement_settings: json!({}),
-				declared_effects: all_aidash_effects(),
-				run_id: Some(run.id),
-				run_task_id: Some(run.task_id),
-				duty_id: None,
-				script_tool_version: Some("tool@1".into()),
-				exp: future_exp(),
-			},
-		)
-		.unwrap();
+		let token = script_run_token(&env, &alice, &run);
 		let (_, result) = graphql_token(&env, &token, query, json!({})).await;
 		let field = if kind == "settings" {
 			"budgets"
@@ -1275,6 +1396,24 @@ async fn budget_and_decision_reads_require_current_eligibility_even_with_node_re
 			);
 		}
 		if kind == "decisions" {
+			sqlx::query("UPDATE catalog_approval_requests SET state = 'withdrawn', decided_by = 'alice', revision = revision + 1 WHERE id = $1")
+				.bind(cat_req_id).execute(env.driver()).await.unwrap();
+			let resolved = env
+				.graphql(
+					&alice,
+					"{ decisions { total } runs { items { id } } }",
+					json!({}),
+				)
+				.await;
+			assert_eq!(resolved["data"]["decisions"]["total"], 0, "{resolved}");
+			assert!(
+				resolved["data"]["runs"]["items"]
+					.as_array()
+					.unwrap()
+					.iter()
+					.any(|row| row["id"] == run.id.to_string()),
+				"{resolved}"
+			);
 			sqlx::query(
 				"UPDATE catalog_approval_requests SET closure_digest = 'sha256:00' WHERE id = $1",
 			)
