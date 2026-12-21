@@ -336,6 +336,72 @@ pub(super) async fn require_deliverable_source(
 	Ok(())
 }
 
+/// A decision is not a standing grant. Context comes only from observed
+/// inputs and non-OAuth action receipts of the same visible Run.
+async fn approval_context(
+	lease: &mut Lease<'_>,
+	run: &Run,
+	response: &Value,
+	tool: Option<&str>,
+) -> Result<aidash_domain::memory::dreaming::Rationale> {
+	let ids: Vec<uuid::Uuid> = native::query_scalar(
+		&Query::select()
+			.column("message_id")
+			.from("run_inputs")
+			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+			.and_where(Expr::col("message_id").is_not_null())
+			.and_where(Expr::col("seq").lte(run.observed_input_seq))
+			.order_by("seq", Order::Desc)
+			.limit(8)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut **lease.tx())
+	.await?;
+	let mut corrections = vec![];
+	for id in ids {
+		if !super::memory_reads::is_correction(lease, run.thread_id, id, 32).await? {
+			continue;
+		}
+		let mut disclosure = super::disclosure::Disclosure { lease };
+		if let Some(message) = disclosure.message(id, run.thread_id).await?
+			&& disclosure.message_visible(&message).await?
+		{
+			corrections.push(
+				json!({"message":id,"correction":message.content.chars().take(512).collect::<String>()}),
+			);
+		}
+	}
+	let mut actions = vec![];
+	for row in native::query(
+		&Query::select()
+			.columns(["tool", "status"])
+			.from("invocations")
+			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+			.and_where(Expr::col("connection_id").is_null())
+			.order_by("created_at", Order::Desc)
+			.order_by("idempotency_key", Order::Asc)
+			.limit(8)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut **lease.tx())
+	.await?
+	{
+		actions.push(
+			json!({"action":row.try_get::<String>("tool")?,"outcome":row.try_get::<String>("status")?}),
+		);
+	}
+	let context = (!actions.is_empty() || !corrections.is_empty()).then(|| {
+		format!(
+			"Possible context for {}: {}. This does not establish the approver's intent.",
+			tool.unwrap_or("the decision"),
+			json!({"corrections":corrections,"actions":actions,"outcome":run.phase()})
+		)
+	});
+	Ok(aidash_domain::memory::dreaming::Rationale::approval(
+		response, context,
+	))
+}
+
 pub(super) async fn human_response(
 	lease: &mut Lease<'_>,
 	thread: uuid::Uuid,
@@ -390,13 +456,15 @@ pub(super) async fn human_response(
 				.ok_or(Error::Forbidden)?;
 			let prompt: Value = serde_json::from_str(&record.prompt).unwrap_or_default();
 			let tool = prompt.get("tool").and_then(Value::as_str);
+			let rationale = approval_context(lease, &run, response, tool).await?;
 			json!({
-				"kind": "historical_approval_decision",
-				"tool": tool,
-				"approved": approved,
-				"created_at": record.created_at,
-				"instruction": "Record this as a past decision. Current authorization is evaluated separately."
-			})
+						   "kind": "historical_approval_decision",
+			"rationale":rationale,
+						   "tool": tool,
+						   "approved": approved,
+						   "created_at": record.created_at,
+						   "instruction": "Record this as a past decision. Current authorization is evaluated separately."
+					   })
 		}
 		"QUESTION" | "CONFIRMATION" | "INFORMATION_REQUEST" => {
 			let answer = response
@@ -411,10 +479,35 @@ pub(super) async fn human_response(
 	Ok((record, serde_json::to_string(&input)?))
 }
 
+/// The immutable Drive member is checked again in the publishing lease.
+pub(super) struct DriveText {
+	file: aidash_domain::drive::FileEvidence,
+	text: Option<String>,
+}
+
+pub(super) async fn drive_text(
+	store: &crate::store::Store,
+	mut lease: Lease<'_>,
+	thread: uuid::Uuid,
+	proof: &aidash_domain::drive::FileEvidence,
+	max_bytes: usize,
+) -> Result<DriveText> {
+	let access = lease.access().ok_or(Error::Forbidden)?;
+	let tenant = access.identity.tenant.clone();
+	let node = access.thread_node(thread).await?;
+	let (_, file) = crate::apps::drives::repository::memory_file(access, &node, proof).await?;
+	lease.finish(Ok(())).await?;
+	let text = crate::apps::drives::index::memory_text(store, &tenant, &file, max_bytes).await?;
+	Ok(DriveText {
+		file: proof.clone(),
+		text,
+	})
+}
+
 /// Resolve the same revision the job selected. Preserve successful empty
 /// sources without sending an empty request to a provider.
-pub(crate) async fn versioned_text(
-	store: &crate::store::Store,
+pub(super) async fn versioned_text(
+	prepared: Option<DriveText>,
 	lease: &mut Lease<'_>,
 	bank: &Bank,
 	source: &Evidence,
@@ -527,9 +620,11 @@ pub(crate) async fn versioned_text(
 		Evidence::DriveFile { file } => {
 			let access = lease.access().ok_or(Error::Forbidden)?;
 			let node = access.thread_node(bank.thread).await?;
-			let (_, file) =
-				crate::apps::drives::repository::memory_file(access, &node, file).await?;
-			crate::apps::drives::index::memory_text(store, &bank.tenant, &file, max_bytes).await
+			crate::apps::drives::repository::memory_file(access, &node, file).await?;
+			let prepared = prepared
+				.filter(|read| &read.file == file)
+				.ok_or(Error::Forbidden)?;
+			Ok(prepared.text)
 		}
 		_ => Err(Error::Invalid(
 			"memory input needs a versioned source".into(),

@@ -10,8 +10,8 @@ use aidash_application::{Result, ports::capabilities::thread_lifecycle::ThreadSc
 use aidash_domain::capabilities::thread_lifecycle::DeleteThread;
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait as _, LockType, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder as _, SimpleExpr,
+	Alias, Condition, Expr, ExprTrait as _, LockBehavior, LockType, Order, PostgresQueryBuilder,
+	Query, QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -140,9 +140,36 @@ impl ThreadScope for Scope<'_> {
 			.map_err(Into::into)
 	}
 	async fn lock_for_deletion(&mut self, thread: Uuid) -> Result<()> {
-		crate::apps::workspaces::models::Thread::lock_for_deletion(&mut *self.access.tx, thread)
-			.await
-			.map_err(Into::into)
+		// Serialization has already taken the Tenant sharing lock. Reserve
+		// the Card and then its trigger targets without waiting under it.
+		let root = crate::database::native::query_scalar::<Uuid>(
+			&Query::select()
+				.column("id")
+				.from("threads")
+				.and_where(Expr::col("id").eq(Expr::value(thread)))
+				.and_where(Expr::col("deleted_at").is_null())
+				.lock(LockType::Update)
+				.lock_behavior(LockBehavior::Nowait)
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut **self.access.tx)
+		.await?;
+		if root.is_none() {
+			return Err(NativeError::NotFound("thread".into()).into());
+		}
+		crate::database::native::query_scalar::<Uuid>(
+			&Query::select()
+				.column("id")
+				.from("threads")
+				.and_where(Expr::col("card_thread_id").eq(Expr::value(thread)))
+				.order_by("id", Order::Asc)
+				.lock(LockType::Update)
+				.lock_behavior(LockBehavior::Nowait)
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_all(&mut **self.access.tx)
+		.await?;
+		Ok(())
 	}
 	async fn mark_deleted(&mut self, thread: Uuid) -> Result<()> {
 		// Mark the Card first. Its trigger propagates the tombstone and its
@@ -168,6 +195,19 @@ impl ThreadScope for Scope<'_> {
 		Ok(())
 	}
 	async fn delete_attachments(&mut self, thread: Uuid) -> Result<()> {
+		let ids = crate::database::native::query_scalar::<Uuid>(
+			&card_threads(thread).to_string(PostgresQueryBuilder),
+		)
+		.scalar_all(&mut **self.access.tx)
+		.await?;
+		crate::apps::knowledge::repositories::memory_documents::phase2::delete_inputs(
+			self.access.tx.native_mut(),
+			&self.access.identity.tenant,
+			&ids,
+			false,
+		)
+		.await?;
+
 		let affected = card_threads(thread);
 		// Indexed images leave their own Thread index with their attachments.
 		let images = Query::select()
@@ -212,6 +252,15 @@ impl ThreadScope for Scope<'_> {
 	async fn stop_work(&mut self, thread: Uuid) -> Result<()> {
 		let store = self.store;
 		let result: NativeResult<()> = async {
+			use super::store::finalization;
+			let tasks = finalization::active(
+				&mut **self.access.tx,
+				Expr::col("thread_id").eq(Expr::value(thread)),
+			)
+			.await?;
+			for task in &tasks {
+				finalization::run_inboxes(&mut **self.access.tx, task.id).await?;
+			}
 			let terminal = ["COMPLETED", "FAILED", "CANCELLED"];
 			let runs: Vec<Uuid> = crate::database::native::query_scalar(
 				&Query::select()
@@ -221,6 +270,7 @@ impl ThreadScope for Scope<'_> {
 					.and_where(Expr::col(Alias::new("phase")).is_not_in(terminal))
 					.order_by(Alias::new("id"), Order::Asc)
 					.lock(LockType::Update)
+					.lock_behavior(LockBehavior::Nowait)
 					.to_string(PostgresQueryBuilder),
 			)
 			.scalar_all(&mut **self.access.tx)
@@ -229,6 +279,9 @@ impl ThreadScope for Scope<'_> {
 			// lock, as a Node's cancellation does.
 			for run in &runs {
 				super::subnodes::lock_for_end(&mut **self.access.tx, *run).await?;
+			}
+			for task in &tasks {
+				finalization::after_runs(&mut **self.access.tx, task).await?;
 			}
 			for run in runs {
 				// A creator's cascade may
@@ -250,7 +303,14 @@ impl ThreadScope for Scope<'_> {
 				)
 				.scalar_one(&mut **self.access.tx)
 				.await?;
-				if open {
+				if open
+					&& !super::subnodes::protected_child(
+						&mut **self.access.tx,
+						run,
+						aidash_domain::ControlSource::Tenant,
+					)
+					.await?
+				{
 					store
 						.control_in_as(
 							&mut **self.access.tx,
@@ -261,31 +321,18 @@ impl ThreadScope for Scope<'_> {
 						.await?;
 				}
 			}
-			let tasks: Vec<(Uuid, i64, Option<String>)> = crate::database::native::query_as(
-				&Query::select()
-					.columns(["id", "revision", "owner"].map(Alias::new))
-					.from(Alias::new("tasks"))
-					.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(thread)))
-					.and_where(Expr::col(Alias::new("status")).is_not_in([
-						"COMPLETED",
-						"FAILED",
-						"CANCELLED",
-						"ABANDONED",
-					]))
-					.order_by(Alias::new("id"), Order::Asc)
-					.lock(LockType::Update)
-					.to_string(PostgresQueryBuilder),
-			)
-			.columns(&["id", "revision", "owner"])
-			.fetch_all(&mut **self.access.tx)
-			.await?;
-			for (task, revision, owner) in tasks {
+			for task in tasks {
+				if super::interventions::task_protected(&mut **self.access.tx, task.id, true)
+					.await?
+				{
+					continue;
+				}
 				store
 					.transition_in(
 						&mut self.access.tx,
-						task,
-						revision,
-						owner.as_deref().unwrap_or("thread-deletion"),
+						task.id,
+						task.revision,
+						task.owner.as_deref().unwrap_or("thread-deletion"),
 						aidash_domain::TaskStatus::Cancelled,
 					)
 					.await?;

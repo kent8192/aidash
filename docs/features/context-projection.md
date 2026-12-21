@@ -158,7 +158,7 @@ Registration writes `explicit` on a new model whose ID is in the table, on OpenR
 | `openai/gpt-5.6`, `openai/gpt-6`           | Those, one on the previous step's position, and `prompt_cache_options: {"mode": "explicit"}`. |
 | Anything else, such as Gemini and DeepSeek | No markers. These routes cache on their own, Gemini unevenly.                                 |
 
-A breakpoint is `{"type":"ephemeral"}`. `system` becomes a single text block that starts with the Tenant Cache Salt. The volatile part and media parts are never marked. Run-message catch-up and media-deferral steps narrow or clear the tools, which precede the cached prefix, so they carry no breakpoints. Request estimates always count the breakpoint framing, so turning caching on never changes a fitting or compaction decision.
+A breakpoint is `{"type":"ephemeral"}`. `system` becomes a single text block that starts with the Tenant Cache Salt. The volatile part and media parts are never marked. Run-message catch-up and media-deferral steps narrow or clear the tools, which precede the cached prefix, so they carry no breakpoints. The fallback byte count includes breakpoint framing regardless of cache settings. Provider-reported input normally anchors the next compaction check (ADR 0245).
 
 `prompt_cache: explicit` requires a model that declares `cache_mode: explicit` for a listed ID. Registration, publication, installation and each inference check this pairing. An opt-in is never dropped silently, and no other route ever receives `cache_control`.
 

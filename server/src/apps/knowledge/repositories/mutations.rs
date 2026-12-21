@@ -119,6 +119,87 @@ pub(crate) struct Entries<'a, 'scope> {
 	pub lease: &'a mut Lease<'scope>,
 }
 
+pub(super) async fn check_memory_pins(
+	tx: &mut dyn TransactionExecutor,
+	thread: Uuid,
+	proposed: &IndexingSpec,
+) -> Result<()> {
+	// The Thread lock serializes index generations with bank policy pins.
+	// Include empty banks: their next projection and recall must remain usable.
+	let mut after = Uuid::nil();
+	let mut checked = std::collections::BTreeSet::new();
+	loop {
+		let rows = crate::database::native::query(
+			&Query::select()
+				.columns([
+					("s", "bank_id"),
+					("s", "provider_id"),
+					("s", "provider_version"),
+					("memory_banks", "tenant"),
+				])
+				.from_as(Alias::new("memory_bank_settings"), Alias::new("s"))
+				.inner_join(
+					Alias::new("memory_banks"),
+					Expr::col(("s", "bank_id")).equals(("memory_banks", "id")),
+				)
+				.and_where(Expr::col(("memory_banks", "thread_id")).eq(Expr::value(thread)))
+				.and_where(Expr::col(("s", "bank_id")).gt(Expr::value(after)))
+				.order_by(("s", "bank_id"), Order::Asc)
+				.limit(256)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut *tx)
+		.await?;
+		if rows.is_empty() {
+			break;
+		}
+		for row in rows {
+			after = row.try_get("bank_id")?;
+			let reference = (
+				row.try_get::<String>("tenant")?,
+				row.try_get::<String>("provider_id")?,
+				row.try_get::<String>("provider_version")?,
+			);
+			if !checked.insert(reference.clone()) {
+				continue;
+			}
+			let provider = crate::apps::registry::models::Definition::read_of(
+				&mut *tx,
+				&reference.0,
+				&reference.1,
+				&reference.2,
+			)
+			.await?;
+			let config: aidash_domain::memory::ProviderConfig =
+				serde_json::from_value(provider.config)?;
+			let Some(role) = &config.policy.embedding else {
+				continue;
+			};
+			if !proposed.enabled {
+				return Err(aidash_application::Error::Conflict(
+					"Thread index must remain enabled for pinned memory banks".into(),
+				));
+			}
+			let embedding = crate::apps::registry::models::Definition::read_of(
+				&mut *tx,
+				&reference.0,
+				&role.id,
+				&role.version,
+			)
+			.await?;
+			let embedding: aidash_domain::semantic::EmbeddingConfig =
+				serde_json::from_value(embedding.config)?;
+			if proposed.embedding != embedding {
+				return Err(aidash_application::Error::Conflict(
+					"Thread index embedding differs from a pinned memory bank policy".into(),
+				));
+			}
+		}
+	}
+
+	Ok(())
+}
+
 #[async_trait]
 impl SemanticConfigurationRepository for NativeConfiguration {
 	fn validate(&self, spec: &IndexingSpec) -> Result<()> {
@@ -192,79 +273,8 @@ impl SemanticConfigurationSession for Configuration {
 		spec: Value,
 		collection: &str,
 	) -> Result<Index> {
-		// The Thread lock serializes index generations with bank policy pins.
-		// Include empty banks: their next projection and recall must remain usable.
 		let proposed: IndexingSpec = serde_json::from_value(spec.clone())?;
-		let mut after = Uuid::nil();
-		let mut checked = std::collections::BTreeSet::new();
-		loop {
-			let rows = crate::database::native::query(
-				&Query::select()
-					.columns([
-						("s", "bank_id"),
-						("s", "provider_id"),
-						("s", "provider_version"),
-						("memory_banks", "tenant"),
-					])
-					.from_as(Alias::new("memory_bank_settings"), Alias::new("s"))
-					.inner_join(
-						Alias::new("memory_banks"),
-						Expr::col(("s", "bank_id")).equals(("memory_banks", "id")),
-					)
-					.and_where(Expr::col(("memory_banks", "thread_id")).eq(Expr::value(thread)))
-					.and_where(Expr::col(("s", "bank_id")).gt(Expr::value(after)))
-					.order_by(("s", "bank_id"), Order::Asc)
-					.limit(256)
-					.to_string(PostgresQueryBuilder),
-			)
-			.fetch_all(self.tx()?)
-			.await?;
-			if rows.is_empty() {
-				break;
-			}
-			for row in rows {
-				after = row.try_get("bank_id")?;
-				let reference = (
-					row.try_get::<String>("tenant")?,
-					row.try_get::<String>("provider_id")?,
-					row.try_get::<String>("provider_version")?,
-				);
-				if !checked.insert(reference.clone()) {
-					continue;
-				}
-				let provider = crate::apps::registry::models::Definition::read_of(
-					self.tx()?,
-					&reference.0,
-					&reference.1,
-					&reference.2,
-				)
-				.await?;
-				let config: aidash_domain::memory::ProviderConfig =
-					serde_json::from_value(provider.config)?;
-				let Some(role) = &config.policy.embedding else {
-					continue;
-				};
-				if !proposed.enabled {
-					return Err(aidash_application::Error::Conflict(
-						"Thread index must remain enabled for pinned memory banks".into(),
-					));
-				}
-				let embedding = crate::apps::registry::models::Definition::read_of(
-					self.tx()?,
-					&reference.0,
-					&role.id,
-					&role.version,
-				)
-				.await?;
-				let embedding: aidash_domain::semantic::EmbeddingConfig =
-					serde_json::from_value(embedding.config)?;
-				if proposed.embedding != embedding {
-					return Err(aidash_application::Error::Conflict(
-						"Thread index embedding differs from a pinned memory bank policy".into(),
-					));
-				}
-			}
-		}
+		check_memory_pins(self.tx()?, thread, &proposed).await?;
 		Ok(SemanticIndexe::replace_generation(
 			self.tx()?,
 			thread,

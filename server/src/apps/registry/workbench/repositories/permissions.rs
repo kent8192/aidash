@@ -97,6 +97,17 @@ impl PermissionScope for Scope {
 		.map_err(Into::into)
 	}
 	async fn catalog_enabled(&mut self, tenant: &str, entry: &EntityRef) -> Result<Option<bool>> {
+		if let Some(expected) =
+			crate::bootstrap::system_declaration(&self.node, &entry.id, &entry.version)?
+			&& crate::apps::identity::repositories::execution_settings::tool_disabled(
+				self.tx.as_mut(),
+				tenant,
+				&expected,
+			)
+			.await?
+		{
+			return Ok(Some(false));
+		}
 		if aidash_application::registry::system::builtin_reference(entry) {
 			crate::apps::registry::repositories::bindings::system_definition(
 				&mut *self.tx,

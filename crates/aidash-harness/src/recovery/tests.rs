@@ -75,14 +75,14 @@ impl ExecutionRecoveryStore for Repository {
 		run: &Run,
 		token: Uuid,
 		reason: &str,
-		event: &str,
+		event: aidash_application::recovery::Pause,
 		refusal: Option<&AuthorityRefusal>,
 	) -> Result<()> {
 		assert_eq!(token, self.token);
 		*self.run.lock().unwrap() = Some(run.clone());
 		self.writes.lock().unwrap().push(match refusal {
-			Some(refusal) => Write::Refused(reason.into(), event.into(), refusal.clone()),
-			None => Write::Pause(reason.into(), event.into()),
+			Some(refusal) => Write::Refused(reason.into(), event.event().into(), refusal.clone()),
+			None => Write::Pause(reason.into(), event.event().into()),
 		});
 		Ok(())
 	}
@@ -130,9 +130,8 @@ fn repository(now: DateTime<Utc>) -> Repository {
 			ledger_worker_ready: true,
 			control_revision: 0,
 			control_source: Default::default(),
-			error: None,
+			causes: Default::default(),
 			lease_owner: Some(token),
-			lease_until: Some(now + chrono::Duration::seconds(60)),
 			updated_at: now,
 		})),
 	}
@@ -151,7 +150,11 @@ async fn pending_semantic_operations_do_not_consume_retry_allowance(
 		.as_mut()
 		.unwrap()
 		.recovery
-		.retry = Some(RetryState { count: 2, at: now });
+		.retry = Some(RetryState {
+		count: 2,
+		at: now,
+		waits: 0,
+	});
 	// Act
 	let metric = recover(
 		&repository,
@@ -188,7 +191,11 @@ async fn a_repeated_pending_replay_backs_off_without_consuming_retry_allowance(
 		let mut run = repository.run.lock().unwrap();
 		let recovery = &mut run.as_mut().unwrap().recovery;
 		recovery.semantic_reason = Some(SemanticFailure::Pending);
-		recovery.retry = Some(RetryState { count: 2, at: now });
+		recovery.retry = Some(RetryState {
+			count: 2,
+			at: now,
+			waits: 0,
+		});
 	}
 	// Act
 	let metric = recover(
@@ -221,7 +228,11 @@ async fn exhausted_semantic_retries_enter_outage_wait(repository: Repository, no
 		.as_mut()
 		.unwrap()
 		.recovery
-		.retry = Some(RetryState { count: 5, at: now });
+		.retry = Some(RetryState {
+		count: 5,
+		at: now,
+		waits: 0,
+	});
 	recover(
 		&repository,
 		repository.token,
@@ -599,7 +610,11 @@ async fn repeated_stale_retrievals_pause_after_the_bounded_retries(
 		.as_mut()
 		.unwrap()
 		.recovery
-		.retry = Some(RetryState { count: 5, at: now });
+		.retry = Some(RetryState {
+		count: 5,
+		at: now,
+		waits: 0,
+	});
 	recover(
 		&repository,
 		repository.token,
@@ -637,7 +652,11 @@ async fn typed_context_failures_pause_without_scheduling_a_retry(
 		.as_mut()
 		.unwrap()
 		.recovery
-		.retry = Some(RetryState { count: 1, at: now });
+		.retry = Some(RetryState {
+		count: 1,
+		at: now,
+		waits: 0,
+	});
 	// Act
 	let retry = recover(
 		&repository,
@@ -1484,7 +1503,11 @@ async fn waiting_for_resources_spends_no_retry_allowance(
 	// Arrange
 	{
 		let mut run = repository.run.lock().unwrap();
-		run.as_mut().unwrap().recovery.retry = Some(RetryState { count: 2, at: now });
+		run.as_mut().unwrap().recovery.retry = Some(RetryState {
+			count: 2,
+			at: now,
+			waits: 0,
+		});
 	}
 	// Act
 	for _ in 0..8 {
@@ -1508,7 +1531,89 @@ async fn waiting_for_resources_spends_no_retry_allowance(
 	let run = repository.run.lock().unwrap();
 	let retry = run.as_ref().unwrap().recovery.retry.as_ref().unwrap();
 	assert_eq!(retry.count, 2);
-	assert_eq!(retry.at, now + chrono::Duration::seconds(1));
+	if capacity {
+		assert_eq!(retry.at, now + chrono::Duration::seconds(1));
+		assert_eq!(retry.waits, 0);
+	} else {
+		// #1847: the eighth consecutive database wait backs off 30 s ± 50%.
+		assert_eq!(retry.waits, 8);
+		let delay = retry.at - now;
+		assert!(
+			delay >= chrono::Duration::seconds(15) && delay <= chrono::Duration::seconds(45),
+			"{delay}"
+		);
+	}
+}
+
+/// #1847: consecutive database waits back off from 1 to 30 seconds, each
+/// shortened by up to half and never lengthened.
+#[rstest]
+#[case::first_wait_shortest(1, 0, 500)]
+#[case::first_wait_longest(1, 500, 1000)]
+#[case::first_wait_never_passes_a_second(1, 1000, 999)]
+#[case::third_wait(3, 500, 4000)]
+#[case::sixth_wait(6, 500, 30000)]
+#[case::later_waits_stay_at_thirty(40, 500, 30000)]
+#[case::zero_counts_as_first(0, 500, 1000)]
+fn database_waits_back_off_with_jitter(
+	#[case] waits: u32,
+	#[case] entropy: u128,
+	#[case] milliseconds: i64,
+) {
+	assert_eq!(
+		database_wait_delay(waits, entropy),
+		chrono::Duration::milliseconds(milliseconds)
+	);
+}
+
+/// #1847: any retry that does not wait for the database starts the count again.
+#[rstest]
+#[case::deferred(ExecutionFailure::Deferred)]
+#[case::capacity(ExecutionFailure::TaskPodCapacityPending(aidash_application::CapacityPending {
+	reason: "storage 0.0 GiB free".into(),
+	waited_seconds: 0,
+}))]
+#[tokio::test]
+async fn another_kind_of_retry_resets_database_waits(
+	repository: Repository,
+	now: DateTime<Utc>,
+	#[case] interruption: ExecutionFailure,
+) {
+	// Arrange
+	for _ in 0..3 {
+		recover(
+			&repository,
+			repository.token,
+			ExecutionFailure::DatabaseUnavailable,
+			now,
+		)
+		.await
+		.unwrap();
+	}
+	// Act
+	let deferred = matches!(interruption, ExecutionFailure::Deferred);
+	recover(&repository, repository.token, interruption, now)
+		.await
+		.unwrap();
+	if deferred {
+		let saved = repository.run.lock().unwrap();
+		let retry = saved.as_ref().unwrap().recovery.retry.as_ref().unwrap();
+		assert_eq!(retry.waits, 0);
+		assert_eq!(retry.at - now, chrono::Duration::seconds(1));
+	}
+	recover(
+		&repository,
+		repository.token,
+		ExecutionFailure::DatabaseUnavailable,
+		now,
+	)
+	.await
+	.unwrap();
+	// Assert
+	let run = repository.run.lock().unwrap();
+	let retry = run.as_ref().unwrap().recovery.retry.as_ref().unwrap();
+	assert_eq!(retry.waits, 1);
+	assert!(retry.at - now <= chrono::Duration::milliseconds(1500));
 }
 
 /// #728: the Run shows why it waits, not the error of an earlier step.
@@ -1518,7 +1623,11 @@ async fn waiting_on_the_database_says_so(repository: Repository, now: DateTime<U
 	// Arrange
 	{
 		let mut run = repository.run.lock().unwrap();
-		run.as_mut().unwrap().error = Some("an earlier step failed".into());
+		run.as_mut().unwrap().causes.wait(
+			aidash_domain::run_state::WaitKind::Provider,
+			"an earlier step failed",
+			Some(aidash_domain::run_state::TransientError::Provider),
+		);
 	}
 	// Act
 	recover(
@@ -1531,10 +1640,19 @@ async fn waiting_on_the_database_says_so(repository: Repository, now: DateTime<U
 	.unwrap();
 	// Assert
 	let run = repository.run.lock().unwrap();
+	let causes = &run.as_ref().unwrap().causes;
 	assert_eq!(
-		run.as_ref().unwrap().error.as_deref(),
-		Some("the database is temporarily unavailable")
+		causes.current_wait,
+		Some(aidash_domain::run_state::CurrentWait {
+			kind: aidash_domain::run_state::WaitKind::Database,
+			detail: "the database is temporarily unavailable".into(),
+		})
 	);
+	assert_eq!(
+		causes.last_transient_error,
+		Some(aidash_domain::run_state::TransientError::Database)
+	);
+	assert_eq!(causes.terminal_cause, None);
 }
 
 #[rstest]
@@ -1592,4 +1710,196 @@ async fn another_runs_throttle_retries_no_sooner_than_retry_after_and_counts_att
 	let retry = run.as_ref().unwrap().recovery.retry.as_ref().unwrap();
 	assert_eq!(retry.count, 1);
 	assert_eq!(retry.at, now + chrono::Duration::seconds(20));
+}
+
+#[rstest]
+#[tokio::test]
+async fn tool_retry_follows_outage_cadence_past_five_retries_and_pauses_after_24h(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	let mut current_time = now;
+	for (count, expected_secs) in [
+		(1_u32, 2_i64),
+		(2, 4),
+		(3, 8),
+		(4, 16),
+		(5, 32),
+		(6, 300),
+		(7, 300),
+	] {
+		let retrying = recover(
+			&repository,
+			repository.token,
+			ExecutionFailure::ToolRetry {
+				count,
+				retry_after: None,
+				message: "peer silent".into(),
+			},
+			current_time,
+		)
+		.await
+		.unwrap();
+		assert!(
+			retrying,
+			"attempt {count} must continue past 5 short retries"
+		);
+		let run = repository.run.lock().unwrap();
+		let run = run.as_ref().unwrap();
+		let retry = run.recovery.retry.as_ref().unwrap();
+		assert_eq!(retry.count, count);
+		let min_at = current_time + chrono::Duration::milliseconds(expected_secs * 800);
+		let max_at = current_time + chrono::Duration::milliseconds(expected_secs * 1200);
+		assert!(
+			retry.at >= min_at && retry.at <= max_at,
+			"attempt {count}: retry.at {} outside [{min_at}, {max_at}]",
+			retry.at
+		);
+		assert_eq!(
+			run.recovery.outage.as_ref().map(|o| o.started_at),
+			Some(now),
+			"outage started_at stays anchored across retries"
+		);
+		current_time = retry.at;
+	}
+
+	// Retry-After longer than jittered backoff is respected.
+	let retry_after_now = now + chrono::Duration::hours(1);
+	let retrying = recover(
+		&repository,
+		repository.token,
+		ExecutionFailure::ToolRetry {
+			count: 8,
+			retry_after: Some(std::time::Duration::from_secs(600)),
+			message: "peer silent".into(),
+		},
+		retry_after_now,
+	)
+	.await
+	.unwrap();
+	assert!(retrying);
+	{
+		let run = repository.run.lock().unwrap();
+		let retry = run.as_ref().unwrap().recovery.retry.as_ref().unwrap();
+		assert!(retry.at >= retry_after_now + chrono::Duration::seconds(600));
+	}
+
+	// Reaching the 24-hour outage bound pauses the Run instead of retrying forever.
+	let at_bound = now + aidash_domain::run_state::OUTAGE_BOUND - chrono::Duration::seconds(10);
+	let paused = !recover(
+		&repository,
+		repository.token,
+		ExecutionFailure::ToolRetry {
+			count: 9,
+			retry_after: None,
+			message: "peer silent".into(),
+		},
+		at_bound,
+	)
+	.await
+	.unwrap();
+	assert!(paused, "exceeding 24h OUTAGE_BOUND must pause the Run");
+	let writes = repository.writes.lock().unwrap();
+	assert_eq!(
+		writes.last(),
+		Some(&Write::Pause(
+			"peer silent".into(),
+			"execution.service_unavailable".into()
+		))
+	);
+}
+
+#[rstest]
+#[case::failed(RunControl::Active, FailureTarget::Failed)]
+#[case::cancelled(RunControl::Cancelled, FailureTarget::Failed)]
+#[tokio::test]
+async fn a_declared_could_not_survives_a_database_failure_and_a_cancel(
+	repository: Repository,
+	now: DateTime<Utc>,
+	#[case] control: RunControl,
+	#[case] target: FailureTarget,
+) {
+	// Arrange: the Agent declared could_not, then the save that would have
+	// ended the Run hit a database failure no wait can fix, so the stored Run
+	// has the declaration and no cause yet (#1848).
+	let reason = "the source files are encrypted";
+	{
+		let mut run = repository.run.lock().unwrap();
+		let run = run.as_mut().unwrap();
+		run.control = control;
+		run.context.task_outcome = Some(aidash_domain::goal::OutcomeDeclaration {
+			outcome: aidash_domain::goal::TaskOutcome::CouldNot,
+			reason: Some(reason.into()),
+		});
+	}
+
+	// Act
+	let retry = recover(
+		&repository,
+		repository.token,
+		ExecutionFailure::Database("duplicate key value violates unique constraint".into()),
+		now,
+	)
+	.await
+	.unwrap();
+
+	// Assert: the Run delivers the failure, still ended by the declaration.
+	assert!(!retry);
+	let run = repository.run.lock().unwrap();
+	let run = run.as_ref().unwrap();
+	assert!(
+		matches!(&run.state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::FailureDelivery { target: delivered, .. } if *delivered == target)),
+		"{:?}",
+		run.state
+	);
+	assert_eq!(
+		run.causes.ended_by(),
+		Some(aidash_domain::run_state::TerminalKind::CouldNot)
+	);
+	assert_eq!(run.causes.end_detail(), Some(reason));
+	assert_eq!(
+		run.causes.current_wait.as_ref().map(|wait| wait.kind),
+		Some(aidash_domain::run_state::WaitKind::Delivery)
+	);
+	// A restart reads the cause back from what the save wrote.
+	let saved = run.worker_snapshot("execution.failure_pending").unwrap();
+	assert_eq!(
+		saved.causes.ended_by(),
+		Some(aidash_domain::run_state::TerminalKind::CouldNot)
+	);
+	assert_eq!(
+		*repository.writes.lock().unwrap(),
+		[Write::Save("execution.failure_pending".into())]
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_database_failure_ends_the_run_with_its_own_text(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	// Act
+	recover(
+		&repository,
+		repository.token,
+		ExecutionFailure::Database("duplicate key value violates unique constraint".into()),
+		now,
+	)
+	.await
+	.unwrap();
+
+	// Assert: a genuine database failure is kept, not turned into a wait.
+	let run = repository.run.lock().unwrap();
+	let causes = &run.as_ref().unwrap().causes;
+	assert_eq!(
+		causes.ended_by(),
+		Some(aidash_domain::run_state::TerminalKind::DatabaseError)
+	);
+	assert!(
+		causes
+			.end_detail()
+			.is_some_and(|detail| detail.contains("duplicate key value")),
+		"{causes:?}"
+	);
 }

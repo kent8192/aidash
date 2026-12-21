@@ -1,12 +1,16 @@
 use super::super::evidence::{MAX_COMMAND_CHARS, MAX_EVIDENCE_REQUIREMENTS};
 use super::*;
+use crate::topology::{EvidenceSource, HandoffOperation, QueueItemInputValue};
+fn book() -> crate::media::MediaSourceRef {
+	crate::media::MediaSourceRef::drive("able-oak-abcd1234", "books/book.pdf").unwrap()
+}
 use serde_json::json;
 
 fn spec(id: &str, evidence_requirements: Vec<EvidenceRequirement>) -> QueueItemSpec {
 	QueueItemSpec {
 		item_id: id.into(),
 		instruction: format!("Process {id}"),
-		inputs: vec!["books/book.pdf".into()],
+		inputs: vec![QueueItemInputValue::Media(book())],
 		completion_criteria: None,
 		evidence_requirements,
 	}
@@ -78,19 +82,19 @@ fn evidence_requirements_round_trip_and_schema_match_serde() {
 			participant: None,
 		},
 		EvidenceRequirement::PageImage {
-			source: "books/book.pdf".into(),
+			source: EvidenceSource::Bound(book()),
 			page: 1,
 			participant: "reader_a".into(),
 		},
 		EvidenceRequirement::IndependentReading {
-			source: "books/book.pdf".into(),
+			source: EvidenceSource::Bound(book()),
 			page: 1,
 			participants: vec!["reader_a".into(), "reader_b".into()],
 		},
 		EvidenceRequirement::Handoff {
 			from: "reader_a".into(),
 			to: "merger".into(),
-			operation: "pass".into(),
+			operation: HandoffOperation::Pass,
 		},
 	];
 	let encoded = serde_json::to_value(&doc).unwrap();
@@ -108,11 +112,11 @@ fn evidence_requirements_round_trip_and_schema_match_serde() {
 	);
 	assert_eq!(
 		items[3],
-		json!({"kind": "page_image", "source": "books/book.pdf", "page": 1, "participant": "reader_a"})
+		json!({"kind": "page_image", "source": {"kind":"drive","node":"able-oak-abcd1234","path":"books/book.pdf"}, "page": 1, "participant": "reader_a"})
 	);
 	assert_eq!(
 		items[4],
-		json!({"kind": "independent_reading", "source": "books/book.pdf", "page": 1, "participants": ["reader_a", "reader_b"]})
+		json!({"kind": "independent_reading", "source": {"kind":"drive","node":"able-oak-abcd1234","path":"books/book.pdf"}, "page": 1, "participants": ["reader_a", "reader_b"]})
 	);
 	assert_eq!(
 		items[5],
@@ -160,7 +164,7 @@ fn effective_evidence_adds_and_deduplicates_without_removing_queue_checks() {
 	let mut lb = ocr_parallel_doc().load_balancing.pop().unwrap();
 	lb.evidence_requirements = vec![
 		EvidenceRequirement::IndependentReading {
-			source: "books/book.pdf".into(),
+			source: EvidenceSource::Bound(book()),
 			page: 1,
 			participants: vec!["reader_a".into(), "reader_b".into()],
 		},
@@ -174,7 +178,7 @@ fn effective_evidence_adds_and_deduplicates_without_removing_queue_checks() {
 		vec![
 			// Reordered independent reading readers and whitespace-padded command deduplicate.
 			EvidenceRequirement::IndependentReading {
-				source: "books/book.pdf".into(),
+				source: EvidenceSource::Bound(book()),
 				page: 1,
 				participants: vec!["reader_b".into(), "reader_a".into()],
 			},
@@ -194,12 +198,12 @@ fn effective_evidence_adds_and_deduplicates_without_removing_queue_checks() {
 		],
 	);
 
-	let effective = lb.effective_evidence(&item);
+	let effective = lb.effective_evidence(&item).unwrap();
 	assert_eq!(
 		effective,
 		vec![
 			EvidenceRequirement::IndependentReading {
-				source: "books/book.pdf".into(),
+				source: EvidenceSource::Bound(book()),
 				page: 1,
 				participants: vec!["reader_a".into(), "reader_b".into()],
 			},
@@ -247,12 +251,18 @@ fn bounded_and_safe_fields_reject_unsafe_paths_commands_pages_and_limits() {
 				participant: Some("reader_a".into()),
 			},
 			EvidenceRequirement::PageImage {
-				source: unsafe_path.into(),
+				source: EvidenceSource::Bound(crate::media::MediaSourceRef::Drive {
+					node: "able-oak-abcd1234".into(),
+					path: unsafe_path.into(),
+				}),
 				page: 1,
 				participant: "reader_a".into(),
 			},
 			EvidenceRequirement::IndependentReading {
-				source: unsafe_path.into(),
+				source: EvidenceSource::Bound(crate::media::MediaSourceRef::Drive {
+					node: "able-oak-abcd1234".into(),
+					path: unsafe_path.into(),
+				}),
 				page: 1,
 				participants: vec!["reader_a".into(), "reader_b".into()],
 			},
@@ -288,7 +298,7 @@ fn bounded_and_safe_fields_reject_unsafe_paths_commands_pages_and_limits() {
 	let zero_page = spec(
 		"p1",
 		vec![EvidenceRequirement::PageImage {
-			source: "books/book.pdf".into(),
+			source: EvidenceSource::Bound(book()),
 			page: 0,
 			participant: "reader_a".into(),
 		}],
@@ -298,7 +308,7 @@ fn bounded_and_safe_fields_reject_unsafe_paths_commands_pages_and_limits() {
 	let dup_readers = spec(
 		"p1",
 		vec![EvidenceRequirement::IndependentReading {
-			source: "books/book.pdf".into(),
+			source: EvidenceSource::Bound(book()),
 			page: 1,
 			participants: vec!["reader_a".into(), "reader_a".into()],
 		}],
@@ -308,7 +318,7 @@ fn bounded_and_safe_fields_reject_unsafe_paths_commands_pages_and_limits() {
 	let one_reader = spec(
 		"p1",
 		vec![EvidenceRequirement::IndependentReading {
-			source: "books/book.pdf".into(),
+			source: EvidenceSource::Bound(book()),
 			page: 1,
 			participants: vec!["reader_a".into()],
 		}],
@@ -383,27 +393,27 @@ fn participants_and_declared_routes_are_validated_for_queue_items() {
 		EvidenceRequirement::Handoff {
 			from: "reader".into(),
 			to: "reviewer".into(),
-			operation: "ask".into(),
+			operation: HandoffOperation::Ask,
 		},
 		EvidenceRequirement::Handoff {
 			from: "reviewer".into(),
 			to: "reader".into(),
-			operation: "work_return".into(),
+			operation: HandoffOperation::WorkReturn,
 		},
 		EvidenceRequirement::Handoff {
 			from: "specialist".into(),
 			to: "reader".into(),
-			operation: "work_return".into(),
+			operation: HandoffOperation::WorkReturn,
 		},
 		EvidenceRequirement::Handoff {
 			from: "feeder".into(),
 			to: "reader".into(),
-			operation: "pass".into(),
+			operation: HandoffOperation::Pass,
 		},
 		EvidenceRequirement::Handoff {
 			from: "reader".into(),
 			to: "collector".into(),
-			operation: "pass".into(),
+			operation: HandoffOperation::Pass,
 		},
 	] {
 		assert!(
@@ -428,34 +438,29 @@ fn participants_and_declared_routes_are_validated_for_queue_items() {
 			participant: Some("human".into()),
 		},
 		EvidenceRequirement::PageImage {
-			source: "books/book.pdf".into(),
+			source: EvidenceSource::Bound(book()),
 			page: 1,
 			participant: "collector".into(),
 		},
 		EvidenceRequirement::Handoff {
 			from: "reader".into(),
 			to: "collector".into(),
-			operation: "ask".into(),
+			operation: HandoffOperation::Ask,
 		},
 		EvidenceRequirement::Handoff {
 			from: "reader".into(),
 			to: "collector".into(),
-			operation: "work_return".into(),
+			operation: HandoffOperation::WorkReturn,
 		},
 		EvidenceRequirement::Handoff {
 			from: "reader".into(),
 			to: "collector".into(),
-			operation: "back_pass".into(),
-		},
-		EvidenceRequirement::Handoff {
-			from: "reader".into(),
-			to: "reviewer".into(),
-			operation: "return".into(),
+			operation: HandoffOperation::BackPass,
 		},
 		EvidenceRequirement::Handoff {
 			from: "collector".into(),
 			to: "human".into(),
-			operation: "pass".into(),
+			operation: HandoffOperation::Pass,
 		},
 	] {
 		assert!(
@@ -515,7 +520,7 @@ fn participants_and_declared_routes_are_validated_for_queue_items() {
 					vec![EvidenceRequirement::Handoff {
 						from: "rev".into(),
 						to: "ocr".into(),
-						operation: "back_pass".into(),
+						operation: HandoffOperation::BackPass,
 					}],
 				),
 			)
@@ -526,7 +531,7 @@ fn participants_and_declared_routes_are_validated_for_queue_items() {
 #[test]
 fn independent_reading_requires_guaranteed_entry_and_pass_reachability_from_all_origins() {
 	let independent = EvidenceRequirement::IndependentReading {
-		source: "books/book.pdf".into(),
+		source: EvidenceSource::Bound(book()),
 		page: 1,
 		participants: vec!["reader_a".into(), "reader_b".into()],
 	};
@@ -577,7 +582,7 @@ fn independent_reading_requires_guaranteed_entry_and_pass_reachability_from_all_
 	// 3. Optional Ask-only route to reviewer is rejected in both Topology validation and dynamic item validation.
 	let mut ask_only = ocr_ask_doc();
 	let ask_req = EvidenceRequirement::IndependentReading {
-		source: "books/book.pdf".into(),
+		source: EvidenceSource::Bound(book()),
 		page: 1,
 		participants: vec!["reader".into(), "reviewer".into()],
 	};
@@ -674,18 +679,73 @@ fn playbook_page_selector_binds_to_exactly_one_item_input() {
 	doc.load_balancing[0]
 		.evidence_requirements
 		.push(EvidenceRequirement::IndependentReading {
-			source: "$input".into(),
+			source: EvidenceSource::Input,
 			page: 3,
 			participants: vec!["reader_a".into(), "reader_b".into()],
 		});
 	let lb = &doc.load_balancing[0];
 	let mut item = spec("p3", vec![]);
+	item.inputs = vec![QueueItemInputValue::Text("books/book.pdf".into())];
+	assert!(lb.validate_item_evidence(&doc, &item).is_err());
+	item.inputs = vec![QueueItemInputValue::Media(book())];
 	lb.validate_item_evidence(&doc, &item).unwrap();
+	let mut duplicate = lb.evidence_requirements.last().unwrap().clone();
+	if let EvidenceRequirement::IndependentReading { source, .. } = &mut duplicate {
+		*source = EvidenceSource::Bound(book())
+	}
+	item.evidence_requirements.push(duplicate);
+	assert_eq!(lb.effective_evidence(&item).unwrap().len(), 1);
 	assert!(
-		matches!(&lb.effective_evidence(&item)[0],EvidenceRequirement::IndependentReading{source,page:3,..} if source=="books/book.pdf")
+		matches!(&lb.effective_evidence(&item).unwrap()[0],EvidenceRequirement::IndependentReading{source,page:3,..} if source==&EvidenceSource::Bound(book()))
 	);
-	item.inputs.push("books/other.pdf".into());
+	item.evidence_requirements
+		.extend(
+			(1..MAX_EVIDENCE_REQUIREMENTS).map(|i| EvidenceRequirement::File {
+				path: format!("out-{i}"),
+				participant: None,
+			}),
+		);
+	lb.validate_item_evidence(&doc, &item).unwrap();
+	assert_eq!(
+		lb.effective_evidence(&item).unwrap().len(),
+		MAX_EVIDENCE_REQUIREMENTS
+	);
+	item.inputs.push(QueueItemInputValue::Media(book()));
 	assert!(lb.validate_item_evidence(&doc, &item).is_err());
 	item.inputs.clear();
 	assert!(lb.validate_item_evidence(&doc, &item).is_err());
+}
+
+#[test]
+fn media_selectors_are_structured_and_independent_readers_need_openable_targets() {
+	let doc = ocr_parallel_doc();
+	let lb = &doc.load_balancing[0];
+	for target in [
+		json!({"kind":"reference","path":"book.pdf"}),
+		json!({"kind":"reference_document","path":"book.pdf"}),
+		json!({"kind":"thread_attachment","filename":"book.pdf"}),
+	] {
+		let req:EvidenceRequirement=serde_json::from_value(json!({"kind":"independent_reading","source":target,"page":1,"participants":["reader_a","reader_b"]})).unwrap();
+		assert!(
+			lb.validate_item_evidence(&doc, &spec("item", vec![req]))
+				.unwrap_err()
+				.contains("Drive")
+		);
+	}
+	assert!(serde_json::from_value::<HandoffOperation>(json!("return")).is_err());
+	assert_eq!(
+		serde_json::from_value::<EvidenceSource>(json!("$input")).unwrap(),
+		EvidenceSource::Input
+	);
+	let drive = json!({"kind":"drive","node":"able-oak-abcd1234","path":"/books/book.pdf/"});
+	assert_eq!(
+		serde_json::from_value::<EvidenceSource>(drive).unwrap(),
+		EvidenceSource::Bound(book())
+	);
+	for bad in [
+		json!({"kind":"drive","node":"n","path":"a.pdf"}),
+		json!({"kind":"reference","path":"///"}),
+	] {
+		assert!(serde_json::from_value::<QueueItemInputValue>(bad).is_err());
+	}
 }

@@ -513,7 +513,7 @@ impl SelectionFailure {
 mod tests;
 
 mod projection;
-pub use projection::declared_present;
+pub use projection::{declared_present, skill_source};
 pub(crate) use projection::{fit as fit_declared, project};
 
 impl SelectionEvidence {

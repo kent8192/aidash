@@ -1118,6 +1118,47 @@ async fn native_context_is_explicit_and_skill_sources_cannot_omit_support() {
 	}
 }
 
+#[tokio::test]
+async fn a_bundle_published_with_the_digest_skill_loader_resolves_to_the_loader_by_skill_id() {
+	let mut catalog = Catalog::new();
+	let mut loader = entry(
+		"aidash.skill_load",
+		"tool",
+		serde_json::to_value(core_descriptor(NODE, "skill_load").unwrap()).unwrap(),
+	);
+	loader.version = "1.0.0".into();
+	catalog.insert(loader);
+	let mut published = QualifiedRef::builtin(NODE, "skill_load");
+	published.version = "1.0.0".into();
+	let bundle = catalog.bundle("skills", vec![published]);
+	let mut config = agent_config();
+	config.remove_default.push("skill_load".into());
+	config.bindings.push(Binding {
+		kind: BindingKind::Bundle,
+		target: bundle,
+		alias: None,
+		narrow: Narrowing::default(),
+		members: vec![],
+		exposure: None,
+	});
+	let saved = snapshot(&mut catalog, &config, false).await.unwrap();
+	saved.validate().unwrap();
+	let bound = |operation: &str| {
+		saved
+			.bindings
+			.iter()
+			.find(|binding| binding.alias.as_deref() == Some(operation))
+			.map(|binding| binding.identity.clone())
+	};
+	for operation in ["skill_list", "skill_load"] {
+		assert_eq!(
+			bound(operation),
+			Some(QualifiedRef::builtin(NODE, operation)),
+			"{operation}"
+		);
+	}
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn deferred_skill_sources_require_exposure_support_with_canonical_aliases(
@@ -1446,6 +1487,7 @@ use std::sync::{
 	atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 struct Live {
+	disable_lookup: AtomicBool,
 	available: AtomicBool,
 	authorized: AtomicBool,
 	invocations: Arc<AtomicUsize>,
@@ -1453,6 +1495,7 @@ struct Live {
 impl Live {
 	fn new() -> Self {
 		Self {
+			disable_lookup: AtomicBool::new(false),
 			available: AtomicBool::new(true),
 			authorized: AtomicBool::new(true),
 			invocations: Arc::new(AtomicUsize::new(0)),
@@ -1486,7 +1529,14 @@ impl ProviderSet for Live {
 }
 #[async_trait]
 impl BindingAuthority for Live {
-	async fn check(&self, _: &Run, _: &ResolvedBinding) -> Result<()> {
+	async fn check(&self, _: &Run, binding: &ResolvedBinding) -> Result<()> {
+		if self.disable_lookup.load(Ordering::SeqCst)
+			&& aidash_domain::tool::preinstalled::disabled(
+				&binding.identity.id,
+				&["aidash.memory_lookup".into()],
+			) {
+			return Err(Error::Forbidden);
+		}
 		if self.authorized.load(Ordering::SeqCst) {
 			Ok(())
 		} else {
@@ -1546,9 +1596,8 @@ async fn bound_run(config: &AgentBindings) -> Run {
 		ledger_worker_ready: false,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: None,
-		lease_until: None,
 		updated_at: chrono::Utc::now(),
 	};
 	run.bind(saved).unwrap();
@@ -2244,9 +2293,8 @@ fn snapshot_run(saved: BindingSnapshot) -> Run {
 		ledger_worker_ready: false,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: None,
-		lease_until: None,
 		updated_at: chrono::Utc::now(),
 	};
 	run.bind(saved).unwrap();
@@ -2678,11 +2726,10 @@ async fn provider_tools_bind_pinned_caps_and_only_loaded_tools_reach_requests() 
 	let budget = aidash_domain::context::RequestBudget {
 		instructions: "Test",
 		tools: &specs,
-		reply_room: 100,
+
 		window: 100000,
 		projection: &projection,
 		input_format: Default::default(),
-		estimate: Default::default(),
 	};
 	let request = budget.request(&context, &json!({}));
 	assert!(request.tools.is_empty());
@@ -2856,6 +2903,9 @@ async fn conductor_snapshot_has_only_its_operations_and_no_memory_provider() {
 	let [guide, agent] = conductor::definitions(NODE).unwrap();
 	let mut catalog = Catalog::new();
 	catalog.insert(guide);
+	for op in ["memory_list", "memory_read", "memory_grep", "memory_amend"] {
+		catalog.core(op);
+	}
 	let page = aidash_domain::registry::bindings::builtin_agents::page_target(NODE);
 	let mut reader = entry(
 		&page.id,
@@ -2891,6 +2941,26 @@ async fn conductor_snapshot_has_only_its_operations_and_no_memory_provider() {
 			.bindings
 			.iter()
 			.any(|binding| binding.identity == page && binding.excluded_reason.is_none())
+	);
+	for op in ["memory_list", "memory_read", "memory_grep"] {
+		let lookup = snapshot
+			.bindings
+			.iter()
+			.find(|binding| binding.alias.as_deref() == Some(op))
+			.unwrap();
+		assert!(
+			lookup
+				.narrow
+				.apply(&mut json!({"scope":"personal"}))
+				.is_err()
+		);
+		assert!(lookup.narrow.apply(&mut json!({"scope":"node"})).is_ok());
+	}
+	assert!(
+		!snapshot
+			.bindings
+			.iter()
+			.any(|binding| binding.identity.id == "aidash.memory_amend")
 	);
 	for binding in snapshot.bindings {
 		assert_ne!(binding.definition.kind, "memory");
@@ -2956,4 +3026,82 @@ async fn admitted_runs_keep_cached_history_across_summary_refresh_and_restart() 
 		old["messages"][1]["content"][1],
 		before["messages"][3]["content"][0]
 	);
+}
+
+#[tokio::test]
+async fn preinstalled_memory_switch_rechecks_an_already_admitted_call() {
+	let run = bound_run(&agent_config()).await;
+	let live = Arc::new(Live::new());
+	let resolver = execution::PinnedResolver {
+		providers: live.clone(),
+		authority: live.clone(),
+		sessions: None,
+	};
+	let tools = resolver.tools(&run).await.unwrap();
+	let read = &tools["memory_recall"];
+	let input = read.admit(&run, json!({"query":"project"})).await.unwrap();
+	live.authorized.store(false, Ordering::SeqCst);
+	assert!(matches!(
+		read.dispatch(&run, input, "loaded").await,
+		Err(Error::Forbidden)
+	));
+	assert_eq!(live.invocations.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn preinstalled_lookup_disappears_from_discovery_and_loaded_aliases_stop_dispatching() {
+	use aidash_domain::exposure::{self, BindingExposure, ExposurePolicy};
+	let mut config = agent_config();
+	config.exposure = Some(ExposurePolicy::Deferred(Default::default()));
+	let mut catalog = Catalog::new();
+	let mut aliased = Binding::tool(catalog.core("memory_read"));
+	aliased.alias = Some("notes_read".into());
+	aliased.exposure = Some(BindingExposure::Eager);
+	config.bindings.push(aliased);
+	for op in ["memory_list", "memory_grep", "memory_amend"] {
+		catalog.core(op);
+	}
+	let run = snapshot_run(snapshot(&mut catalog, &config, false).await.unwrap());
+	let live = Arc::new(Live::new());
+	let resolver = execution::PinnedResolver {
+		providers: live.clone(),
+		authority: live.clone(),
+		sessions: None,
+	};
+	let tools = resolver.tools(&run).await.unwrap();
+	let discover = |tools: &crate::ports::execution::Tools| {
+		let specs = tools
+			.iter()
+			.map(|(name, tool)| (name.clone(), tool.specification()))
+			.collect();
+		exposure::catalog(
+			run.context.binding_snapshot.as_ref().unwrap(),
+			&specs,
+			&[],
+			None,
+		)
+		.unwrap()
+	};
+	assert!(
+		discover(&tools)
+			.iter()
+			.any(|cap| cap.alias == "notes_read" && !cap.eager)
+	);
+	let read = &tools["notes_read"];
+	let input = read
+		.admit(&run, json!({"scope":"node","path":"topic"}))
+		.await
+		.unwrap();
+	live.disable_lookup.store(true, Ordering::SeqCst);
+	assert!(matches!(
+		read.dispatch(&run, input, "lookup").await,
+		Err(Error::Forbidden)
+	));
+	assert_eq!(live.invocations.load(Ordering::SeqCst), 0);
+	let visible = discover(&resolver.tools(&run).await.unwrap());
+	assert!(visible.iter().any(|cap| cap.alias == "memory_amend"));
+	assert!(!visible.iter().any(|cap| matches!(
+		cap.alias.as_str(),
+		"notes_read" | "memory_list" | "memory_grep" | "memory_recall" | "memory_reflect"
+	)));
 }

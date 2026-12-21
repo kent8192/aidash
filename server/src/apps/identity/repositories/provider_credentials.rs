@@ -88,6 +88,27 @@ impl Repository for NativeRepository {
 		rows.into_iter().map(contract).collect()
 	}
 }
+/// Page metadata under the caller's live policy and credential lease.
+/// This is a single ordered read. Mutations retain the repository's
+/// exclusive Tenant lock across their read, change and lifecycle event.
+pub(crate) async fn list_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	offset: usize,
+	limit: usize,
+) -> Result<Vec<ProviderCredential>> {
+	let rows = Record::objects()
+		.filter(Record::field_tenant().eq(tenant))
+		.order_by(&["created_at", "id"])
+		.offset(offset)
+		.limit(limit.clamp(1, 200))
+		.all_with_executor(tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)
+		.map_err(crate::Error::from)?;
+	rows.into_iter().map(contract).collect()
+}
+
 #[async_trait]
 impl Scope for NativeScope {
 	async fn get(&mut self, id: Uuid) -> Result<ProviderCredential> {
@@ -105,16 +126,7 @@ impl Scope for NativeScope {
 		)
 	}
 	async fn list(&mut self, offset: usize, limit: usize) -> Result<Vec<ProviderCredential>> {
-		let rows = Record::objects()
-			.filter(Record::field_tenant().eq(&self.tenant))
-			.order_by(&["created_at", "id"])
-			.offset(offset)
-			.limit(limit.clamp(1, 200))
-			.all_with_executor(self.tx.as_mut())
-			.await
-			.map_err(reinhardt::core::exception::Error::from)
-			.map_err(crate::Error::from)?;
-		rows.into_iter().map(contract).collect()
+		list_in(self.tx.as_mut(), &self.tenant, offset, limit).await
 	}
 	async fn count(&mut self) -> Result<usize> {
 		Ok(Record::objects()
@@ -599,6 +611,28 @@ pub(crate) async fn pinned_credential_id(
 	}
 }
 
+/// Check the account approved for this Run, including key rotations. Never
+/// use a replacement binding or send credential metadata to another Node.
+pub(crate) async fn delivery_credential(
+	store: &crate::store::Store,
+	tenant: &str,
+	run: Uuid,
+) -> crate::Result<Option<(Uuid, i64)>> {
+	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+	let mut tx = store.control_pool.begin(&scope).await?;
+	let provider = aidash_domain::provider_credentials::Provider::Openrouter.id();
+	let pin = match pinned_credential_id(tx.as_mut(), tenant, run, provider).await? {
+		Some(id) => {
+			let record = credential_for_provider(tx.as_mut(), tenant, provider, id).await?;
+			record.require_active()?;
+			Some((id, record.revision))
+		}
+		None => None,
+	};
+	tx.commit().await?;
+	Ok(pin)
+}
+
 pub struct AdmittedAccess {
 	pub store: crate::store::Store,
 }
@@ -642,6 +676,8 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 		if context.observation.is_some() {
 			return Err(Error::Forbidden);
 		}
+		// A provider request follows; no transaction of this task may wait on it.
+		crate::database::provider_io::require_no_transaction("provider credential resolve");
 		use aidash_application::provider_access::Source;
 		let policy = self.permit_source(context, endpoint, source).await?;
 		if let Source::Plan { provider } = source {

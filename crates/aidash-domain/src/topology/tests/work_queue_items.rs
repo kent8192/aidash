@@ -207,6 +207,42 @@ fn independent_items_isolate_ocr_asks_and_deliver_on_opposite_reply_order() {
 }
 
 #[test]
+fn a_work_queue_ask_stored_with_its_header_is_delivered_with_one() {
+	let doc = flow(
+		&["lead", "r1", "r2", "expert"],
+		&["lead"],
+		&["r1", "r2"],
+		&[("r1", "expert"), ("r2", "expert")],
+		&[("lead", "r1"), ("lead", "r2")],
+	);
+	let mut work = Work::default();
+	work.handoff(&doc, "start").unwrap();
+	work.pass(&doc, "lead", "branch", None, 32).unwrap();
+	let delivered = |notices: Vec<team::Notice>| {
+		notices
+			.into_iter()
+			.flat_map(|notice| notice.messages)
+			.collect::<Vec<_>>()
+	};
+	// The previous Work Queue writer stored the rendered header itself.
+	let stored = work
+		.ask_request(
+			&doc,
+			"r1",
+			"link-0",
+			"expert",
+			"[request_id: req-1]\nq1",
+			"req-1",
+		)
+		.unwrap();
+	assert_eq!(delivered(stored), ["[request_id: req-1]\nq1"]);
+	let current = work
+		.ask_request(&doc, "r2", "link-1", "expert", "q2", "req-2")
+		.unwrap();
+	assert_eq!(delivered(current), ["[request_id: req-2]\nq2"]);
+}
+
+#[test]
 fn shared_outside_expert_requires_request_id_and_routes_opposite_reply_order() {
 	let mut doc = flow(
 		&["lead", "r1", "r2", "expert"],

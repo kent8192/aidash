@@ -23,6 +23,23 @@ pub struct OffloadBatch {
 	pub ranges: Vec<JournalRange>,
 }
 
+impl OffloadBatch {
+	/// A recovery pass can collect both old and brand new results. Never
+	/// exempt submitted history merely because it shares a batch with intake.
+	pub fn record_compaction(&self, context: &mut Context, changed_older_history: bool) {
+		context.compactions = context.compactions.saturating_add(1);
+		if !changed_older_history
+			&& !self.ranges.is_empty()
+			&& self
+				.ranges
+				.iter()
+				.all(|range| range.from_seq > context.journal.inferred_through)
+		{
+			context.intake_compactions = context.intake_compactions.saturating_add(1);
+		}
+	}
+}
+
 /// Register a delivered Journal Query or fallback result on the Run's durable
 /// context. The caller persists the updated context with the delivered result;
 /// repeated reads set `summary_pending` and make the next request carry a notice.
@@ -174,10 +191,15 @@ fn replace_at(
 	latest_state: Option<usize>,
 	batch: &mut OffloadBatch,
 ) -> bool {
+	let compact_results = context.cache_features().tool_results;
 	let entry = &mut context.history[index];
+	// A marker removes the media anchor. Wait until delivery or explicit
+	// omission has been decided before replacing a media-bearing result.
 	if matches!(
 		entry.event,
-		ContextEvent::Evidence { .. } | ContextEvent::StepState { .. }
+		ContextEvent::Evidence { .. }
+			| ContextEvent::StepState { .. }
+			| ContextEvent::Tool { media: Some(_), .. }
 	) && entry.seq > context.journal.inferred_through
 	{
 		return false;
@@ -227,7 +249,7 @@ fn replace_at(
 		}
 		return replaced;
 	}
-	let ContextEvent::Tool { result, .. } = &mut entry.event else {
+	let ContextEvent::Tool { call, result, .. } = &mut entry.event else {
 		return false;
 	};
 	if is_marker(result)
@@ -236,7 +258,11 @@ fn replace_at(
 	{
 		return false;
 	}
-	let replacement = marker(entry.seq, result);
+	let replacement = if compact_results {
+		aidash_domain::projection::tool_results::compact_marker(entry.seq, &call.name, result)
+	} else {
+		marker(entry.seq, result)
+	};
 	if replacement.to_string().len() >= result.to_string().len() {
 		return false;
 	}
@@ -376,7 +402,7 @@ pub fn intake(context: &mut Context, window: usize, first_seq: u64, step: u32) -
 		return batch;
 	}
 	let share = window / 4;
-	let estimate = context.estimate.current();
+
 	let turns = aidash_domain::projection::native::model_turns(&context.history);
 	let mut groups =
 		std::collections::BTreeMap::<(Option<usize>, usize), Vec<(usize, usize)>>::new();
@@ -391,7 +417,7 @@ pub fn intake(context: &mut Context, window: usize, first_seq: u64, step: u32) -
 				Some(turn) => (Some(turn), 0),
 				None => (None, index),
 			};
-			let tokens = estimate.tokens_for_bytes(result.to_string().len());
+			let tokens = result.to_string().len();
 			groups.entry(key).or_default().push((tokens, index));
 		}
 	}
@@ -488,7 +514,7 @@ pub(super) fn batch_with_changes(
 			break;
 		}
 		let bytes = serde_json::to_string(&context.history[index].event).expect("history is JSON");
-		let tokens = context.estimate.current().tokens_for_bytes(bytes.len());
+		let tokens = bytes.len();
 		if protected_size.saturating_add(tokens) > tail_limit {
 			break;
 		}
@@ -769,8 +795,15 @@ mod tests {
 		assert!(
 			matches!(&context.history[1].event, ContextEvent::Tool { call, result, .. } if call.id == "large" && is_marker(result))
 		);
-		let restored: Context =
+		range.record_compaction(&mut context, false);
+		assert_eq!(context.compactions, 1);
+		assert_eq!(context.prefix_rewrites(), 0);
+		let mut restored: Context =
 			serde_json::from_value(serde_json::to_value(context).unwrap()).unwrap();
+		assert_eq!(restored.prefix_rewrites(), 0);
+		restored.journal.inferred_through = 2;
+		range.record_compaction(&mut restored, false);
+		assert_eq!(restored.prefix_rewrites(), 1);
 		assert!(aidash_domain::context::journal_query::offloaded_any(
 			&restored
 		));
@@ -993,14 +1026,14 @@ mod tests {
 		for id in &ids {
 			context.push(ContextEvent::tool(call(id), json!("x".repeat(4000))));
 		}
-		let estimate = context.estimate.current();
+
 		let tokens = |context: &Context| -> Vec<usize> {
 			context
 				.history
 				.iter()
 				.filter_map(|entry| match &entry.event {
 					ContextEvent::Tool { result, .. } if !is_marker(result) => {
-						Some(estimate.tokens_for_bytes(result.to_string().len()))
+						Some(result.to_string().len())
 					}
 					_ => None,
 				})
@@ -1030,17 +1063,6 @@ mod tests {
 			json!({"contract":"aidash.context.offloaded-result/1","padding":"x".repeat(10_000)}),
 		));
 		assert_eq!(intake(&mut context, 1000, 1, 0).ranges.len(), 1);
-	}
-
-	#[test]
-	fn intake_uses_the_pinned_calibrated_estimate() {
-		let mut context = Context::default();
-		context.push(ContextEvent::tool(call("read"), json!("x".repeat(1000))));
-		context.estimate.snapshot =
-			Some(aidash_domain::provider::estimate::EstimateSnapshot::calibrated(1, 100_000, 20));
-		assert!(intake(&mut context, 1000, 1, 1).ranges.is_empty());
-		context.estimate.snapshot = None;
-		assert_eq!(intake(&mut context, 1000, 1, 1).ranges.len(), 1);
 	}
 
 	#[test]

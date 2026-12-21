@@ -13,7 +13,7 @@ use aidash_domain::{
 };
 use serde_json::json;
 // An unusable mapped credential denies authority without challenging the authenticated caller.
-fn authority_error(error: Error) -> Error {
+pub fn authority_error(error: Error) -> Error {
 	match error {
 		Error::Unauthorized => Error::Forbidden,
 		other => other,
@@ -75,7 +75,7 @@ pub async fn access<R: MappingRepository>(
 				.begin_subject(&admitted.tenant, subject, exclusive)
 				.await
 				.map_err(authority_error)?;
-			described(scope, &admitted.sender, "tenant", subject)
+			same_tenant(scope, &admitted.sender, subject)
 		}
 		Acting::Mapped { subject, .. } => {
 			mapped(
@@ -111,17 +111,42 @@ pub async fn mapped<R: MappingRepository>(
 		.credential_subject(&mapping)
 		.await?
 		.ok_or(Error::Forbidden)?;
-	let mut scope = repository
+	let scope = repository
 		.begin_access(&mapping, &local_subject, exclusive)
 		.await
 		.map_err(authority_error)?;
-	if scope.current(tenant, node, source, subject).await?.as_ref() != Some(&mapping) {
+	check_mapping(
+		scope,
+		repository.deployment(),
+		tenant,
+		node,
+		source,
+		subject,
+		&mapping,
+	)
+	.await
+}
+
+pub fn same_tenant<A: MappingAccess>(scope: A, source: &NodeAddress, subject: &str) -> Result<A> {
+	described(scope, source, "tenant", subject)
+}
+
+pub async fn check_mapping<A: MappingAccess>(
+	mut scope: A,
+	deployment: &aidash_domain::nodes::DeploymentId,
+	tenant: &TenantName,
+	node: &NodeName,
+	source: &NodeAddress,
+	subject: &str,
+	mapping: &Mapping,
+) -> Result<A> {
+	if scope.current(tenant, node, source, subject).await?.as_ref() != Some(mapping) {
 		return Err(Error::Forbidden);
 	}
 	if !scope.registered(tenant, node, source).await? {
 		return Err(Error::Forbidden);
 	}
-	let source_scope = if source.deployment == *repository.deployment() {
+	let source_scope = if source.deployment == *deployment {
 		"deployment"
 	} else {
 		"remote"

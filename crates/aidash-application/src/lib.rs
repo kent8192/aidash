@@ -46,8 +46,35 @@ pub mod tenant_secrets;
 pub mod upstream;
 pub mod usage;
 pub mod web_request;
+pub mod worker_budget;
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// A required placement resource was busy before this Pod could be used.
+/// A retry needs a new authorization boundary. The caller must still reconcile
+/// any other effects already issued for the invocation or its siblings.
+#[derive(Debug, thiserror::Error)]
+#[error("Task Pod placement is busy")]
+pub struct PlacementContention {
+	pub space: uuid::Uuid,
+	#[source]
+	source: Box<dyn std::error::Error + Send + Sync>,
+}
+
+impl PlacementContention {
+	pub fn new(space: uuid::Uuid, source: impl std::error::Error + Send + Sync + 'static) -> Self {
+		Self {
+			space,
+			source: Box::new(source),
+		}
+	}
+}
+
+impl From<PlacementContention> for Error {
+	fn from(contention: PlacementContention) -> Self {
+		Self::TemporaryDatabase(Box::new(contention))
+	}
+}
 
 /// Errors at the use-case boundary contain no transport or database types.
 #[derive(Debug, thiserror::Error)]
@@ -73,6 +100,11 @@ pub enum Error {
 	QueueLimit,
 	#[error("Waiting for Task Pod capacity: {}", .0.reason)]
 	TaskPodCapacityPending(CapacityPending),
+	/// The Task's completion was accepted and left to its Card Writer, which
+	/// settles the work the Task held and ends the Run (Settle Wait, ADR
+	/// 0222). The worker no longer holds the Run and stops here.
+	#[error("SETTLING")]
+	Settling,
 	/// Someone else decided the approval first (ADR 0135). Only a person who
 	/// may decide it now is told who and how.
 	#[error("APPROVAL_ALREADY_DECIDED")]
@@ -198,6 +230,8 @@ pub enum Error {
 	/// (ADR 0129).
 	#[error("native memory is closed until its last write is reconciled; it reopens by itself")]
 	MemoryClosed,
+	#[error("journal_expired")]
+	JournalExpired,
 	/// A Budget that covers the Run is at its Hard Limit (#1012). `stop`
 	/// pauses the Run for a person; otherwise it sleeps until the Budget has
 	/// room again.
@@ -234,9 +268,14 @@ pub enum Error {
 	/// transport and never answered by a Provider Credential.
 	#[error("{0}")]
 	Plan(#[from] aidash_domain::plan_connections::Failure),
-	/// Provider-proven Context Overflow. Only this enters compact-and-retry.
+	/// A provider-proven input overflow may require a Summary.
 	#[error("the provider reported that the request exceeded its context window")]
 	ContextOverflow,
+	#[error("The Enterprise Broker rejected the request body before sending it to the provider")]
+	BrokerRequestBodyTooLarge,
+	/// A payload-size rejection requires fewer bytes and skips the Summary Stage.
+	#[error("{reason}")]
+	ProviderInputTooLarge { status: u16, reason: String },
 	/// A stored Binding snapshot pins a retired Projection Version or Harness Contract.
 	#[error("PROJECTION_RETIRED: {0}")]
 	ProjectionRetired(String),
@@ -256,6 +295,9 @@ pub enum Error {
 	/// Another transaction holds the Run row during an activation claim.
 	#[error("Run row lock contended")]
 	RunLockContended,
+	/// An activation delivery must retry the exact obligation after rollback.
+	#[error("Activation obligation busy")]
+	ActivationObligationBusy,
 	/// The Tenant Secret broker could not serve the call. A person cannot repair
 	/// this: the message names no broker reason, only the Deployment Administrator-side fault
 	/// and the correlation the broker logged.
@@ -282,6 +324,18 @@ pub enum Error {
 }
 
 impl Error {
+	/// Only the placement owner can identify the resource that caused a wait.
+	pub fn placement_contention(&self) -> Option<&PlacementContention> {
+		match self {
+			Self::TemporaryDatabase(source) => source.downcast_ref(),
+			_ => None,
+		}
+	}
+
+	pub fn is_placement_contention(&self) -> bool {
+		self.placement_contention().is_some()
+	}
+
 	/// An outside call failed, a Runner refused, or a local failure occurred
 	/// that recovery treats the same way (ADR 0196).
 	pub fn is_external(&self) -> bool {
@@ -346,6 +400,12 @@ impl Error {
 		}
 	}
 
+	/// Admission and request encoding can both stop a call before provider I/O.
+	pub fn provider_dispatch_blocked(&self) -> bool {
+		matches!(self, Self::Port(source) if source.is::<recovery::ProviderAdmissionWait>()
+			|| source.is::<ports::cache::PrefixViolation>())
+	}
+
 	/// The provider's refusal to take the request now (#1403).
 	pub fn provider_throttle(&self) -> Option<&recovery::ProviderThrottle> {
 		match self {
@@ -354,9 +414,23 @@ impl Error {
 		}
 	}
 
+	/// Pre-inference size refusals release the reservation and carry no usage.
+	pub fn input_rejection(&self) -> Option<aidash_domain::context::recovery::InputRejection> {
+		use aidash_domain::context::recovery::InputRejection;
+		match self {
+			Self::ProviderInputTooLarge { .. } => Some(InputRejection::ProviderInputTooLarge),
+			Self::BrokerRequestBodyTooLarge => Some(InputRejection::BrokerRequestBodyTooLarge),
+			Self::ContextOverflow => Some(InputRejection::ContextOverflow),
+			_ => None,
+		}
+	}
+
 	/// The provider answered with a refusal, including a Throttle.
 	pub fn provider_refused(&self) -> bool {
-		matches!(self, Self::ProviderRejected { .. }) || self.provider_throttle().is_some()
+		matches!(
+			self,
+			Self::ProviderRejected { .. } | Self::ProviderInputTooLarge { .. }
+		) || self.provider_throttle().is_some()
 	}
 
 	/// Billable usage of a completed provider call, including a terminal one.

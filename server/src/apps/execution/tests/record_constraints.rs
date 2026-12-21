@@ -200,6 +200,8 @@ async fn update_run_state(
 /// #1242: `wire_api` (ADR 0103), `reasoning_passback` (#942) and
 /// `provider_max_output_tokens` are ModelConfig fields, so PostgreSQL must
 /// admit them with values the domain accepts and refuse any other value.
+/// ADR 0245 (registry 0129): a Keyless endpoint may leave the provider output
+/// maximum unknown, while a catalog-backed provider must still store it.
 #[rstest::rstest]
 #[tokio::test]
 async fn registry_admits_model_wire_api_reasoning_passback_and_provider_output_limit(
@@ -218,13 +220,10 @@ async fn registry_admits_model_wire_api_reasoning_passback_and_provider_output_l
 		("reasoning_passback", json!(true)),
 		("provider_max_output_tokens", json!(1)),
 		("provider_max_output_tokens", json!(4_294_967_295_u64)),
+		// The fixture is a Keyless (`openai_compatible`) model.
+		("provider_max_output_tokens", Value::Null),
 	];
 	let refused = [
-		(
-			"provider_max_output_tokens",
-			Value::Null,
-			"registry_model_output_spec",
-		),
 		("wire_api", json!("completions"), "registry_model_wire_api"),
 		("wire_api", json!(true), "registry_model_wire_api"),
 		(
@@ -279,6 +278,15 @@ async fn registry_admits_model_wire_api_reasoning_passback_and_provider_output_l
 		entry["config"][field] = value;
 		check_rejected(insert_entry(pool, &entry).await, constraint);
 	}
+	// A catalog-backed provider cannot leave the fetched output maximum unknown.
+	let mut catalog = good.clone();
+	catalog["version"] = json!("1.4.0");
+	catalog["config"]["provider"] = json!("openrouter");
+	catalog["config"]["provider_max_output_tokens"] = Value::Null;
+	check_rejected(
+		insert_entry(pool, &catalog).await,
+		"registry_model_output_spec",
+	);
 	// All three together, as an OpenRouter Responses model declares them.
 	let mut combined = good.clone();
 	combined["version"] = json!("1.3.0");
@@ -324,6 +332,46 @@ async fn reversing_model_config_keys_refuses_stored_wire_api_as_the_owner(
 		error
 			.message()
 			.starts_with("registry 0096_model_config_keys cannot be reversed: 1 Definitions"),
+		"{error}"
+	);
+}
+
+/// ADR 0245: reversing registry 0129 as the migration owner must see every
+/// Tenant's models. A stored Keyless model without the provider output maximum
+/// refuses the rollback with SQLSTATE 55000 before the old constraint returns.
+#[rstest::rstest]
+#[tokio::test]
+async fn reversing_keyless_output_refuses_models_without_the_maximum_as_the_owner(
+	#[future(awt)]
+	#[from(common::runtime)]
+	fixture: common::RuntimeFixture,
+) {
+	// Arrange: a Tenant's Keyless model leaves the maximum unknown.
+	let (f, _url, _schema) = fixture.parts();
+	let pool = f.store.pool.fixture_driver();
+	let mut entry = serde_json::to_value(model()).unwrap();
+	entry["config"]["provider_max_output_tokens"] = Value::Null;
+	insert_entry(pool, &entry).await.unwrap();
+	let owner = sqlx::PgPool::connect(fixture.owner_url()).await.unwrap();
+	let mut tx = owner.begin().await.unwrap();
+
+	// Act: the reverse SQL runs in one transaction, as the atomic migration does.
+	let error = sqlx::raw_sql(include_str!(
+		"../../../../migrations/registry/sql/backward/0129_keyless_output.sql"
+	))
+	.execute(&mut *tx)
+	.await
+	.unwrap_err();
+	tx.rollback().await.unwrap();
+	owner.close().await;
+
+	// Assert: the guard counted the row and refused before any DDL ran.
+	let error = error.as_database_error().expect("a database error");
+	assert_eq!(error.code().as_deref(), Some("55000"), "{error}");
+	assert!(
+		error
+			.message()
+			.starts_with("registry 0129_keyless_output cannot be reversed: 1 Definitions"),
 		"{error}"
 	);
 }
@@ -734,16 +782,8 @@ async fn thread_task_and_run_constraints_preserve_local_and_remote_boundaries(
 		.await,
 		"task_executions_counters",
 	);
-	check_rejected(
-		update(
-			f.store.pool.fixture_driver(),
-			"task_executions",
-			"lease_owner",
-			Expr::cust("gen_random_uuid()"),
-		)
-		.await,
-		"task_executions_lease",
-	);
+	// The lease clock left the Run row in execution 0311, and with it
+	// `task_executions_lease`; `run_leases_until_finite` covers the clock.
 	cleanup(f, &url, &schema).await;
 }
 
@@ -1742,16 +1782,14 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 	)
 	.await
 	.unwrap();
+	// The lease clock lives in run_leases (#1847); it still rejects a
+	// deadline that never comes or has always passed.
 	let lease_deadline_update = |deadline: &str| {
-		Query::update()
-			.table(Alias::new("task_executions"))
-			.value_expr(Alias::new("lease_owner"), Expr::cust("gen_random_uuid()"))
-			.value_expr(
-				Alias::new("lease_until"),
-				Expr::cust(format!("'{deadline}'::timestamptz")),
-			)
-			.and_where(Expr::col(Alias::new("id")).eq(Expr::cust("$1")))
-			.to_string(PostgresQueryBuilder)
+		format!(
+			"INSERT INTO run_leases (run_id, tenant, owner, until) \
+			 SELECT id, tenant, gen_random_uuid(), '{deadline}'::timestamptz FROM task_executions WHERE id = $1 \
+			 ON CONFLICT (run_id) DO UPDATE SET until = EXCLUDED.until"
+		)
 	};
 	for deadline in ["infinity", "-infinity"] {
 		check_rejected(
@@ -1760,7 +1798,7 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 				.execute(f.store.pool.fixture_driver())
 				.await
 				.map(|_| ()),
-			"task_executions_lease",
+			"run_leases_until_finite",
 		);
 	}
 	sqlx::query(&lease_deadline_update("2030-01-01 00:00:00+00"))
@@ -1768,6 +1806,15 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 		.execute(f.store.pool.fixture_driver())
 		.await
 		.unwrap();
+	// A Run's causes stay an object: JSON `null` would not decode (#1848).
+	check_rejected(
+		sqlx::query("UPDATE task_executions SET causes = 'null'::jsonb WHERE id = $1")
+			.bind(run.id)
+			.execute(f.store.pool.fixture_driver())
+			.await
+			.map(|_| ()),
+		"task_executions_causes_object",
+	);
 	cleanup(f, &url, &schema).await;
 }
 

@@ -1,5 +1,5 @@
 //! Selective writes on the caller's native transaction.
-use super::{Message, Task, Thread};
+use super::{Task, Thread};
 use crate::apps::workspaces::serializers::entities::{
 	Message as MessageContract, Task as TaskContract, Thread as ThreadContract,
 };
@@ -147,14 +147,17 @@ impl Task {
 			.ok_or_else(|| Error::Conflict("task has no owner".into()))?;
 		let completion =
 			aidash_domain::deliverable::Completion::new(task.id, key, text.to_owned(), None);
-		let message = Message::append_completion(
+		let audience =
+			crate::store::Store::resolve_task_audience(tx, task.id, task.thread_id).await?;
+		let message = super::Message::publish_completion(
 			tx,
 			task,
 			sender,
 			key,
-			None,
+			super::Publisher::System,
 			&completion,
 			&Default::default(),
+			audience,
 		)
 		.await?;
 		// Do not rewrite topology columns: graph writers take a separate lock.

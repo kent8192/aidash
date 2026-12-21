@@ -74,7 +74,7 @@ impl ContextSourceProvider for NativeContribution<'_> {
 		if serde_json::to_vec(&batch)?.len() > request.max_bytes {
 			if request.declaration.required_home {
 				return Err(aidash_application::Error::Context(
-					aidash_domain::context::recovery::Failure::ContextUnreducible,
+					aidash_domain::context::recovery::Failure::SourceTooLarge,
 				));
 			}
 			return Ok(SourceBatch {
@@ -902,7 +902,19 @@ impl Environment<'_> {
 								resource: format!("skill:{}", item.metadata.skill_id),
 								revision_digest: item.metadata.digest.clone(),
 							};
-							let detail=declaration.tools.detail.as_ref().map(|tool|DetailRoute{tool:tool.clone(),arguments:json!({"skill_id":item.metadata.skill_id,"digest":item.metadata.digest,"path":"SKILL.md","offset":0,"max_chars":2048}),revision:item.metadata.digest.clone()});
+							let detail =
+								declaration.tools.detail.as_ref().map(|tool| DetailRoute {
+									tool: tool.clone(),
+									arguments: json!(
+										aidash_domain::capabilities::skills::SkillDetailArguments {
+											skill_id: item.metadata.skill_id,
+											path: "SKILL.md".into(),
+											offset: Some(0),
+											max_chars: Some(2048),
+										}
+									),
+									revision: item.metadata.digest.clone(),
+								});
 							fragments.push(Fragment {
 								pointer: format!("/@text/{offset}/{end}"),
 								candidate: SourceCandidate {
@@ -1051,7 +1063,7 @@ fn fragment_batches(fragments: &[Fragment], max_bytes: usize) -> Result<Vec<Vec<
 		};
 		if serde_json::to_vec(&singleton)?.len() > max_bytes {
 			return Err(aidash_application::Error::Context(
-				aidash_domain::context::recovery::Failure::ContextUnreducible,
+				aidash_domain::context::recovery::Failure::SourceTooLarge,
 			));
 		}
 		let mut proposed = current.clone();
@@ -1066,7 +1078,7 @@ fn fragment_batches(fragments: &[Fragment], max_bytes: usize) -> Result<Vec<Vec<
 		if proposed.len() > MAX_CANDIDATES || serde_json::to_vec(&batch)?.len() > max_bytes {
 			if current.is_empty() {
 				return Err(aidash_application::Error::Context(
-					aidash_domain::context::recovery::Failure::ContextUnreducible,
+					aidash_domain::context::recovery::Failure::SourceTooLarge,
 				));
 			}
 			batches.push(std::mem::take(&mut current));
@@ -1168,7 +1180,7 @@ mod tests {
 			assert!(matches!(
 				fragment_batches(&fragments, 1024),
 				Err(aidash_application::Error::Context(
-					aidash_domain::context::recovery::Failure::ContextUnreducible
+					aidash_domain::context::recovery::Failure::SourceTooLarge
 				))
 			));
 		}
