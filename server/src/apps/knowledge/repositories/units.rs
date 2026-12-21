@@ -18,17 +18,25 @@ fn run_digest_matches(run: &aidash_domain::Run, digest: &str) -> Result<bool> {
 	if content_digest(&current) == digest {
 		return Ok(true);
 	}
-	if run.lease_owner.is_some() || run.lease_until.is_some() || run.causes != Default::default() {
+	if run.lease_owner.is_some() {
 		return Ok(false);
 	}
 	let updated = serde_json::to_string(&run.updated_at)?;
 	let causes = serde_json::to_string(&run.causes)?;
-	let suffix = format!(
-		r#","causes":{causes},"lease_owner":null,"lease_until":null,"updated_at":{updated}}}"#
-	);
+	let suffix = format!(r#","causes":{causes},"lease_owner":null,"updated_at":{updated}}}"#);
 	let Some(prefix) = current.strip_suffix(&suffix) else {
 		return Ok(false);
 	};
+	// 0310 retained the clock on the Run. Completed Runs had no lease.
+	let with_clock = format!(
+		r#"{prefix},"causes":{causes},"lease_owner":null,"lease_until":null,"updated_at":{updated}}}"#
+	);
+	if content_digest(&with_clock) == digest {
+		return Ok(true);
+	}
+	if run.causes != Default::default() {
+		return Ok(false);
+	}
 	let old = format!(
 		r#"{prefix},"error":null,"lease_owner":null,"lease_until":null,"updated_at":{updated}}}"#
 	);
