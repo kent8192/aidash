@@ -54,6 +54,7 @@ fn valid_leaf_owners_resolve_the_chain() {
 		ProgressOwner::AwaitingRunEndConfirmation,
 		ProgressOwner::Runnable,
 		ProgressOwner::Terminal,
+		ProgressOwner::RemoteUnconfirmed,
 		ProgressOwner::Resolver(WaitResolverSummary::Intervention {
 			intervention: intervention::Kind::ManualPause,
 		}),
