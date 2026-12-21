@@ -350,8 +350,7 @@ pub async fn admit_app_api(
 			.scalar_optional(&mut *tx)
 			.await?
 			.flatten();
-			let records_only =
-				DeclaredEffects::new([DeclaredEffect::RecordsRead, DeclaredEffect::RecordsWrite]);
+			let records_only = DeclaredEffects::new([DeclaredEffect::RecordsRead]);
 			(
 				node,
 				Some(task_id),

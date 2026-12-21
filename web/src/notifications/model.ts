@@ -231,14 +231,16 @@ export class NoticeStore {
       .map((item) => current.get(item.id)!);
     for (const item of fresh) {
       if (!item.quiet) this.pendingToast.set(item.id, item);
-      // Already-read app notices reuse `quiet` and stay read, while quiet
-      // Duty completions still mark the bell unread without toasting (#557).
-      if (!(item.quiet && item.target.kind === "app")) this.unread.add(item.id);
+      this.unread.add(item.id);
     }
+    const stillUnread = (id: string) => {
+      const item = current.get(id);
+      return !!item && !(item.target.kind === "app" && item.quiet);
+    };
     this.pendingToast = new Map(
-      [...this.pendingToast].filter(([id]) => current.has(id)),
+      [...this.pendingToast].filter(([id]) => stillUnread(id)),
     );
-    this.unread = new Set([...this.unread].filter((id) => current.has(id)));
+    this.unread = new Set([...this.unread].filter(stillUnread));
     // Capability approvals wait on a person as human requests do.
     this.publish(
       [...current.values()].filter(
