@@ -490,3 +490,64 @@ def test_python_cell_uses_guest_python_on_rust_pod(tmp_path):
             assert '/.aidash-helpers/loader' not in code
         else:
             assert '/.aidash-helpers/loader' in code
+
+
+def test_helper_verification_recovers_after_prestart_oserror_while_sibling_renews(tmp_path):
+    from test_contract_fixtures import make_runner
+    from test_task_pod_service import live_pod
+
+    runner = make_runner(tmp_path)
+    runner.execution_pods.config.update(RUST)
+    flaky_binding = dict(BINDING, pod_id='33333333-3333-4333-8333-333333333331',
+                         layer_id='33333333-3333-4333-8333-333333333332',
+                         task_id='33333333-3333-4333-8333-333333333333',
+                         scratch_space_id='33333333-3333-4333-8333-333333333334')
+    healthy_binding = dict(BINDING, pod_id='44444444-4444-4444-8444-444444444441',
+                           layer_id='44444444-4444-4444-8444-444444444442',
+                           task_id='44444444-4444-4444-8444-444444444443',
+                           scratch_space_id='44444444-4444-4444-8444-444444444444')
+    _, launched = running(RUST)
+    flaky_pod = live_pod(flaky_binding)
+    flaky_pod['metadata']['uid'] = 'flaky-uid-1'
+    flaky_pod['spec']['containers'] = launched['spec']['containers']
+    flaky_pod['status']['containerStatuses'] = launched['status']['containerStatuses']
+    healthy_pod = live_pod(healthy_binding)
+    healthy_pod['metadata']['uid'] = 'healthy-uid-2'
+    healthy_pod['spec']['containers'] = launched['spec']['containers']
+    healthy_pod['status']['containerStatuses'] = launched['status']['containerStatuses']
+    for binding in (flaky_binding, healthy_binding):
+        runner.task_pods.controller(binding)
+        save(runner.task_pods.root / binding['pod_id'] / 'placement.json', binding)
+
+    flaky_name = flaky_pod['metadata']['name']
+    healthy_name = healthy_pod['metadata']['name']
+    pods_by_name = {flaky_name: flaky_pod, healthy_name: healthy_pod}
+    attempts = {'flaky': 0}
+
+    def fake_kube(args, **kwargs):
+        if args[1] == flaky_name:
+            attempts['flaky'] += 1
+            if attempts['flaky'] == 1:
+                raise OSError(24, 'Too many open files')
+        return SimpleNamespace(returncode=0, stdout=json.dumps(PEER))
+
+    runner.kube = Mock(side_effect=fake_kube)
+    runner.kube_json = Mock(side_effect=lambda args: pods_by_name[args[2]])
+
+    # First renewal triggers initial verification: flaky fails with pre-start OSError, healthy succeeds.
+    first = {r['pod_id']: r['ready'] for r in runner.task_pods.renewals({'items': [flaky_pod, healthy_pod]})['pods']}
+    assert first == {flaky_binding['pod_id']: False, healthy_binding['pod_id']: False}
+    runner.task_pods.wait_helper_verifications()
+    assert runner.task_pods.helper_verify_futures == {}
+
+    # Second renewal keeps flaky fail-closed while queuing a retry on the same Pod UID; healthy renews ready.
+    second = {r['pod_id']: r['ready'] for r in runner.task_pods.renewals({'items': [flaky_pod, healthy_pod]})['pods']}
+    assert second == {flaky_binding['pod_id']: False, healthy_binding['pod_id']: True}
+    runner.task_pods.wait_helper_verifications()
+    assert runner.task_pods.helper_verify_futures == {}
+
+    # Third renewal observes the recovered verification for the same Pod UID alongside the healthy sibling.
+    third = {r['pod_id']: r['ready'] for r in runner.task_pods.renewals({'items': [flaky_pod, healthy_pod]})['pods']}
+    assert third == {flaky_binding['pod_id']: True, healthy_binding['pod_id']: True}
+    assert attempts['flaky'] == 2
+    assert (runner.task_pods.root / flaky_binding['pod_id'] / allocation_key(flaky_binding)).exists()

@@ -1564,16 +1564,18 @@ class TaskPods:
         )
 
     def _run_helper_verification(self, key, pod, config):
+        state = ('error', 'helper verification aborted')
         try:
             verify_pod(self.runner, config, pod, timeout=self.helper_verify_timeout)
             state = ('verified', None)
-        except (ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as error:
+        except Exception as error:
             log.warning('Task Pod helper verification failed: ' + str(error))
             kind = 'refused' if isinstance(error, ValueError) and not isinstance(error, json.JSONDecodeError) else 'error'
             state = (kind, str(error))
-        with self.helper_verify_lock:
-            self.helper_verifications[key] = state
-            self.helper_verify_futures.pop(key, None)
+        finally:
+            with self.helper_verify_lock:
+                self.helper_verifications[key] = state
+                self.helper_verify_futures.pop(key, None)
 
     def helper_verification_status(self, pod, config):
         """Return non-blocking incarnation-bound helper verification status."""
@@ -1581,7 +1583,7 @@ class TaskPods:
             try:
                 verify_pod(self.runner, config, pod)
                 return 'verified', None
-            except (ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as error:
+            except Exception as error:
                 log.warning('Task Pod helper verification failed: ' + str(error))
                 kind = 'refused' if isinstance(error, ValueError) and not isinstance(error, json.JSONDecodeError) else 'error'
                 return kind, str(error)
@@ -1590,7 +1592,8 @@ class TaskPods:
             state = self.helper_verifications.get(key)
             if state is not None and state[0] == 'verified':
                 return state
-            if key not in self.helper_verify_futures:
+            existing = self.helper_verify_futures.get(key)
+            if existing is None or existing.done():
                 self.helper_verify_futures[key] = self.helper_verify_pool.submit(
                     self._run_helper_verification, key, pod, dict(config))
             return state if state is not None else ('pending', None)
