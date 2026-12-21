@@ -297,6 +297,7 @@ pub(crate) async fn drain(store: &Store, scope: &TenancyScope, card: Uuid) -> Ve
 			async |tx| step(store, tx, card, &mut selected).await,
 		)
 		.await;
+		crate::database::sweep::record("settle_card", card, &result);
 		match result {
 			Ok(Step::Idle) => break,
 			Ok(Step::Done(thread, ended)) => {

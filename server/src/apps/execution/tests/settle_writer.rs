@@ -479,3 +479,46 @@ async fn a_pause_before_give_up_withdraws_authority(#[future(awt)] database: Dat
 		0
 	);
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_busy_card_yields_to_an_independent_card(#[future(awt)] database: DatabaseFixture) {
+	let waiting = Waiting::new(database).await;
+	let store = &waiting.store;
+	let scope = &waiting.scope;
+	let busy = waiting.thread.id;
+	let other = store
+		.create_thread(scope, "alice", "Independent Card")
+		.await
+		.unwrap();
+	let task = running(store, scope, other.id, None).await;
+	leave_request(
+		&waiting._database,
+		other.id,
+		&task,
+		&Completion::new(task.id, "other", "done".into(), None),
+		json!({"current_wait":{"kind":"settle","detail":"Settling"}}),
+	)
+	.await;
+	let mut holder = store.pool.begin(scope).await.unwrap();
+	assert!(settle::CardHead::lock(&mut *holder, busy).await.unwrap());
+	for _ in 0..2 {
+		let pass = crate::database::sweep::bounded(settle::drain(store, scope, busy));
+		assert!(
+			tokio::time::timeout(std::time::Duration::from_secs(5), pass)
+				.await
+				.unwrap()
+				.is_empty()
+		);
+	}
+	assert!(waiting.scalar::<bool>("SELECT attempts = 0 AND failures = 0 AND last_error IS NULL FROM settle_requests WHERE run_id = $1").await);
+	assert_eq!(
+		crate::database::sweep::bounded(settle::drain(store, scope, other.id)).await,
+		[other.id]
+	);
+	holder.rollback().await.unwrap();
+	assert_eq!(
+		crate::database::sweep::bounded(settle::drain(store, scope, busy)).await,
+		[busy]
+	);
+}
