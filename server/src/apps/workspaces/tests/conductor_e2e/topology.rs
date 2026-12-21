@@ -3227,14 +3227,22 @@ async fn a_queued_reviewer_that_could_not_choose_fails_without_passing(
 	}
 }
 
-const REVIEW_FAILURE: &str = "The review source is missing.";
+const REVIEW_FAILURES: [&str; 5] = [
+	"The first review source is missing.",
+	"The second review source is missing.",
+	"The third review source is missing.",
+	"The fourth review source is missing.",
+	"The fifth review source is missing.",
+];
 const REVIEWERS: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
 
 /// Six leads each pass a draft to their own reviewer in the Task Plan Task
 /// `review`. The queue runs one review at a time and the first five could not
-/// be done, so the breaker holds the sixth (#1849). Returns the Scenario and
-/// the Task's Card once the hold leaves the sixth review pending.
-async fn reviews_in_breaker_hold(fixture: &common::ApplicationFixture) -> (Scenario, String) {
+/// be done, so the breaker holds the sixth (#1849). Returns the Scenario, the
+/// Task's Card and each held failure's item ID mapped to its distinct error.
+async fn reviews_in_breaker_hold(
+	fixture: &common::ApplicationFixture,
+) -> (Scenario, String, BTreeMap<String, String>) {
 	// One Pass to several entries now starts one item. Six independent
 	// drafts must each submit their own Pass to exercise the breaker.
 	let leads = ["lead-a", "lead-b", "lead-c", "lead-d", "lead-e", "lead-f"];
@@ -3274,11 +3282,11 @@ async fn reviews_in_breaker_hold(fixture: &common::ApplicationFixture) -> (Scena
 		],
 	)
 	.await;
-	let failures = (0..5).flat_map(|_| {
+	let failures = REVIEW_FAILURES.into_iter().flat_map(|reason| {
 		[
 			call(
 				"task_outcome",
-				json!({"outcome":"could_not","reason":REVIEW_FAILURE}),
+				json!({"outcome":"could_not","reason":reason}),
 			),
 			say("I could not review the draft."),
 		]
@@ -3344,10 +3352,38 @@ async fn reviews_in_breaker_hold(fixture: &common::ApplicationFixture) -> (Scena
 		"{queue}"
 	);
 	let hold = &queue["breaker_hold"];
-	assert_eq!(hold["failed_items"].as_array().unwrap().len(), 5, "{hold}");
+	let held_ids: BTreeSet<String> = hold["failed_items"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|id| id.as_str().unwrap().to_owned())
+		.collect();
+	assert_eq!(held_ids.len(), 5, "{hold}");
 	assert_eq!(hold["conductor_resumes_left"], 2, "{hold}");
 	assert_eq!(hold["person_required"], false, "{hold}");
-	(scenario, card_id)
+	let held_errors: BTreeMap<String, String> = queue["items"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|item| item["status"] == "failed")
+		.map(|item| {
+			(
+				item["item_id"].as_str().unwrap().to_owned(),
+				item["error"].as_str().unwrap().to_owned(),
+			)
+		})
+		.collect();
+	assert_eq!(
+		held_errors.keys().cloned().collect::<BTreeSet<_>>(),
+		held_ids,
+		"{queue}"
+	);
+	assert_eq!(
+		held_errors.values().cloned().collect::<BTreeSet<_>>(),
+		REVIEW_FAILURES.into_iter().map(str::to_owned).collect(),
+		"{queue}"
+	);
+	(scenario, card_id, held_errors)
 }
 
 #[rstest::rstest]
@@ -3357,7 +3393,7 @@ async fn the_breaker_holds_the_sixth_review_until_a_person_closes_the_queue(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let (scenario, card_id) = reviews_in_breaker_hold(&fixture).await;
+	let (scenario, card_id, held_errors) = reviews_in_breaker_hold(&fixture).await;
 	let card_id = card_id.as_str();
 	// A person closes it: the held failures become final and the sixth review
 	// is cancelled without starting its Task.
@@ -3399,15 +3435,20 @@ async fn the_breaker_holds_the_sixth_review_until_a_person_closes_the_queue(
 		.map(|item| item["wave"].as_str().unwrap())
 		.collect();
 	assert_eq!(waves.len(), 6);
+	let mut failed_after = BTreeMap::new();
 	for item in items {
 		if item["status"] == "cancelled" {
 			assert!(item["child_task_id"].is_null(), "{item}");
 		} else {
 			assert_eq!(item["status"], "failed", "{item}");
 			assert!(item["child_task_id"].is_string(), "{item}");
-			assert_eq!(item["error"], REVIEW_FAILURE);
+			failed_after.insert(
+				item["item_id"].as_str().unwrap().to_owned(),
+				item["error"].as_str().unwrap().to_owned(),
+			);
 		}
 	}
+	assert_eq!(failed_after, held_errors, "{queue}");
 	assert_eq!(
 		root["task_plan"]["activity"][0]["queue"],
 		json!({"done":6,"completed":0,"failed":5,"cancelled":1,"running":0,"left":0}),
@@ -3455,7 +3496,7 @@ async fn a_task_plan_stop_during_a_breaker_hold_ends_each_review_with_its_own_re
 	fixture: common::ApplicationFixture,
 ) {
 	use aidash_server::authorization::services::execution::StepAuthority;
-	let (scenario, card_id) = reviews_in_breaker_hold(&fixture).await;
+	let (scenario, card_id, held_errors) = reviews_in_breaker_hold(&fixture).await;
 	// The Conductor heard of each failure once, as it happened.
 	let told = conductor_notices(&scenario, "wq-item-fail").await;
 	assert_eq!(told.len(), 5, "{told:?}");
@@ -3513,13 +3554,25 @@ async fn a_task_plan_stop_during_a_breaker_hold_ends_each_review_with_its_own_re
 		(&json!(5), &json!(1), &json!(0), &json!(0)),
 		"{queue}"
 	);
+	let mut failed_after = BTreeMap::new();
+	let mut cancelled_after = Vec::new();
 	for item in queue["items"].as_array().unwrap() {
+		let item_id = item["item_id"].as_str().unwrap().to_owned();
+		let error = item["error"].as_str().unwrap().to_owned();
 		match item["status"].as_str() {
-			Some("failed") => assert_eq!(item["error"], REVIEW_FAILURE, "{item}"),
-			Some("cancelled") => assert_eq!(item["error"], reason, "{item}"),
+			Some("failed") => {
+				failed_after.insert(item_id, error);
+			}
+			Some("cancelled") => {
+				cancelled_after.push((item_id, error));
+			}
 			other => panic!("an item ended {other:?}: {item}"),
 		}
 	}
+	assert_eq!(failed_after, held_errors, "{queue}");
+	assert_eq!(cancelled_after.len(), 1, "{queue}");
+	assert!(!held_errors.contains_key(&cancelled_after[0].0), "{queue}");
+	assert_eq!(cancelled_after[0].1, reason, "{queue}");
 }
 
 /// A Task Plan whose leads each pass a draft to their own reviewer in the
