@@ -338,17 +338,19 @@ pub(crate) async fn change(
 	let sql = Query::insert()
 		.into_table(Alias::new(TABLE))
 		.columns(["tenant", "active", "pending", "revision", "next_attempt"].map(Alias::new))
-		.values_panic([
-			Expr::value(tenant),
-			Expr::value(serde_json::to_value(active)?),
-			Expr::value(pending),
+		.values_expr(vec![
+			Expr::value(tenant).into(),
+			Expr::value(serde_json::to_value(active)?).into(),
+			Expr::value(pending).into(),
 			Expr::value(
 				current.revision.checked_add(1).ok_or_else(|| {
 					Error::Conflict("embedding settings revision exhausted".into())
 				})?,
-			),
-			Expr::current_timestamp(),
+			)
+			.into(),
+			Expr::current_timestamp().into(),
 		])
+		.expect("one value per settings column")
 		.on_conflict(
 			OnConflict::column(Alias::new("tenant"))
 				.update_columns(["active", "pending", "revision", "next_attempt"].map(Alias::new))

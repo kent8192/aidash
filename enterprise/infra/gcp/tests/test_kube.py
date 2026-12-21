@@ -430,7 +430,7 @@ class WildcardTlsTests(unittest.TestCase):
         output = dict(OUTPUT, hostname=RANDOM_HOST)
         settings = {"gcip": {"dashboard": {"gcip": {"project_id": PROJECT}}}, "provider": None}
         rendered = subprocess.check_output([
-            "helm", "template", "env", str(kube.ENV_CHART), "--namespace", "aidash-pr-2", "-f", "-",
+            "helm", "template", "--kube-version", "1.37.0", "env", str(kube.ENV_CHART), "--namespace", "aidash-pr-2", "-f", "-",
         ], input=json.dumps(kube.env_values("pr-2", output, release, settings)).encode())
         objects = [obj for obj in yaml.safe_load_all(rendered) if obj]
         pod = next(obj for obj in objects if obj["kind"] == "Deployment")["spec"]["template"]["spec"]
@@ -620,7 +620,7 @@ class SealAndMigrationTests(unittest.TestCase):
         values = kube.app_values(self.cluster, "test", output, release, "a" * 40, settings)
         self.assertEqual(values["deployment"]["settings"], descriptor)
         rendered = subprocess.check_output([
-            "helm", "template", "app", str(kube.APP_CHART), "--namespace", "aidash-test", "-f", "-",
+            "helm", "template", "--kube-version", "1.37.0", "app", str(kube.APP_CHART), "--namespace", "aidash-test", "-f", "-",
         ], input=json.dumps(values).encode())
         objects = [obj for obj in yaml.safe_load_all(rendered) if obj]
         self.workloads(edge=0, writers=0)
@@ -666,7 +666,7 @@ class SealAndMigrationTests(unittest.TestCase):
             (kube.APP_CHART, "app", values),
             (kube.ENV_CHART, "env", kube.env_values("test", output, full_release, {"provider": None, "gcip": None})),
         ):
-            manifest = subprocess.check_output(["helm", "template", name, str(chart), "-f", "-"], input=json.dumps(chart_values).encode())
+            manifest = subprocess.check_output(["helm", "template", "--kube-version", "1.37.0", name, str(chart), "-f", "-"], input=json.dumps(chart_values).encode())
             rendered.extend(obj for obj in yaml.safe_load_all(manifest) if obj)
         ingress = next(obj for obj in rendered if obj["kind"] == "NetworkPolicy" and obj["metadata"]["name"].endswith("-dependencies"))["spec"]["ingress"]
         for job in (obj for obj in rendered if obj["kind"] == "CronJob" and "-memory-" in obj["metadata"]["name"]):
@@ -713,7 +713,7 @@ class SealAndMigrationTests(unittest.TestCase):
         values = kube.app_values(self.cluster, "develop", output, release, "a" * 40, {"provider": provider("develop"), "gcip": None})
         self.assertEqual(values["execution"]["egress"], {"enabled": True, "clusterIP": "10.48.0.200",
                                                        "ipGroups": {}, "suspended": True})
-        manifest = subprocess.check_output(["helm", "template", "app", str(kube.APP_CHART), "-f", "-"], input=json.dumps(values).encode())
+        manifest = subprocess.check_output(["helm", "template", "--kube-version", "1.37.0", "app", str(kube.APP_CHART), "-f", "-"], input=json.dumps(values).encode())
         service = next(obj for obj in yaml.safe_load_all(manifest) if obj and obj["kind"] == "Service" and obj["metadata"]["name"] == "app-egress")
         self.assertEqual(service["spec"]["clusterIP"], "10.48.0.200")
         # Preview Environments run no broker, so they have no reserved address either.
@@ -973,7 +973,7 @@ class MemoryScheduleTests(unittest.TestCase):
             upgrade(namespace, name, chart, values)
             if chart == kube.APP_CHART:
                 # Use the actual chart's schedules, including upgrade resets.
-                manifest = subprocess.check_output(["helm", "template", name, str(chart), "--namespace", namespace, "-f", "-"],
+                manifest = subprocess.check_output(["helm", "template", "--kube-version", "1.37.0", name, str(chart), "--namespace", namespace, "-f", "-"],
                                                    input=json.dumps(values).encode())
                 for obj in yaml.safe_load_all(manifest):
                     if obj and obj["kind"] == "CronJob":

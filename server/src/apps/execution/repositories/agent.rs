@@ -521,9 +521,16 @@ impl ExecutionStore for RunStore {
 		attempt: InferenceAttemptId,
 		batch: &[InferenceProgress],
 	) -> Result<()> {
-		Store::append_inference_progress(&self.store, &self.scope, run.id, token, attempt, batch)
-			.await
-			.map_err(Into::into)
+		let store = self.store.clone();
+		let scope = self.scope.clone();
+		let run_id = run.id;
+		let batch = batch.to_vec();
+		crate::database::provider_io::isolated_task(async move {
+			Store::append_inference_progress(&store, &scope, run_id, token, attempt, &batch)
+				.await
+				.map_err(Into::into)
+		})
+		.await
 	}
 	async fn finish_inference(
 		&self,
@@ -1126,7 +1133,16 @@ impl ExecutionVisibility for Visibility<'_> {
 		self.visibility.resume(self.store).await.map_err(Into::into)
 	}
 }
+#[cfg(test)]
+#[path = "../tests/agent_recheck.rs"]
+mod recheck_tests;
+
 struct Authority<'a> {
+	// The worker suspends or resumes after selecting the provider. Wait
+	// for the aborted recheck to drop its transaction before proceeding.
+	recheck: Arc<tokio::sync::Mutex<()>>,
+	#[cfg(test)]
+	rechecked: Option<Arc<tokio::sync::Notify>>,
 	guard: &'a Guard,
 	federation: &'a Federation,
 }
@@ -1293,20 +1309,48 @@ impl ExecutionAuthority for Authority<'_> {
 			.map_err(Into::into)
 	}
 	async fn suspend(&self) -> Result<()> {
+		let _idle = self.recheck.lock().await;
 		self.guard.suspend().await.map_err(Into::into)
 	}
 	/// Hold the authority boundary only for this check so the provider call
 	/// stays suspended, whether or not the Run may still infer.
 	async fn recheck_inference(&self) -> Result<()> {
-		let authorized = match self.guard.resume(self.federation).await {
-			Ok(()) => self.guard.inference_after_resume().await,
-			Err(error) => Err(error),
-		};
-		let suspended = self.guard.suspend().await;
-		authorized?;
-		suspended.map_err(Into::into)
+		#[cfg(test)]
+		let rechecked = self.rechecked.clone();
+		let completion = self.recheck.clone().lock_owned().await;
+		let isolated = self.guard.for_inference_recheck().await;
+		let federation = self.federation.clone();
+		let (result, note) = crate::database::provider_io::isolated_task(
+			aidash_application::authorization::refusal_note::scoped(async move {
+				// Reverse drop order also applies when Tokio cancels this future.
+				let _completion = completion;
+				let guard = isolated;
+				let authorized = match guard.resume(&federation).await {
+					Ok(()) => guard.inference_after_resume().await,
+					Err(error) => Err(error),
+				};
+				#[cfg(test)]
+				if authorized.is_ok()
+					&& let Some(latch) = rechecked
+				{
+					assert!(guard.transaction_active().await);
+					assert_eq!(crate::database::provider_io::open(), 1);
+					latch.notify_one();
+					std::future::pending::<()>().await;
+				}
+				let suspended = guard.suspend().await;
+				authorized?;
+				suspended.map_err(Into::into)
+			}),
+		)
+		.await;
+		if let Some(note) = note {
+			aidash_application::authorization::refusal_note::set(note);
+		}
+		result
 	}
 	async fn resume(&self) -> Result<()> {
+		let _idle = self.recheck.lock().await;
 		self.guard.resume(self.federation).await.map_err(Into::into)
 	}
 	fn is_remote(&self) -> bool {
@@ -1412,7 +1456,13 @@ impl<'a> Environment<'a> {
 		let scope = guard.map_or(TenancyScope::NoTenant, |guard| guard.tenancy().clone());
 		Self {
 			federation,
-			authority: guard.map(|guard| Authority { guard, federation }),
+			authority: guard.map(|guard| Authority {
+				recheck: Default::default(),
+				guard,
+				federation,
+				#[cfg(test)]
+				rechecked: None,
+			}),
 			step_run: run.clone(),
 			run_store: federation.store.for_run(scope),
 		}

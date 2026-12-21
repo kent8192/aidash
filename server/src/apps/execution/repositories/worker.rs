@@ -45,13 +45,17 @@ impl WorkerLeases for Leases {
 			.ok_or_else(|| Error::Conflict("worker lease lost".into()))
 	}
 	async fn renew(&self, run: Uuid, token: Uuid, seconds: i32) -> Result<bool> {
-		self.store
-			.renew_lease(&claimed(), run, token, seconds)
-			.await
-			.map_err(|error| {
-				self.store.recovery_cursors.outage.note(&error, seconds);
-				error.into()
-			})
+		let store = self.store.clone();
+		crate::database::provider_io::isolated_task(async move {
+			store
+				.renew_lease(&claimed(), run, token, seconds)
+				.await
+				.map_err(|error| {
+					store.recovery_cursors.outage.note(&error, seconds);
+					error.into()
+				})
+		})
+		.await
 	}
 	fn transient(&self, error: &Error) -> bool {
 		matches!(
@@ -61,12 +65,17 @@ impl WorkerLeases for Leases {
 	}
 	async fn control(&self, run: Uuid) -> Result<RunControl> {
 		// A cancellation poll beside the step: it must not swallow the step's
-		// one Stale report (ADR 0153).
-		crate::database::visibility::exempt(self.store.pool.atomic(&claimed(), async |tx| {
-			super::super::models::Run::committed_control(tx, run).await
-		}))
+		// one Stale report (ADR 0153) or count against the step task's open
+		// transactions (ADR 0224, #1967).
+		let store = self.store.clone();
+		crate::database::provider_io::isolated_task(async move {
+			crate::database::visibility::exempt(store.pool.atomic(&claimed(), async |tx| {
+				super::super::models::Run::committed_control(tx, run).await
+			}))
+			.await
+			.map_err(Into::into)
+		})
 		.await
-		.map_err(Into::into)
 	}
 }
 

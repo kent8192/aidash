@@ -221,6 +221,8 @@ pub(crate) async fn enter(
 				Expr::value(true).into(),
 			],
 		));
+	} else if let Some(name) = super::labels::transaction_name() {
+		select.expr(name);
 	}
 	if super::sweep::active() {
 		// The shortest positive PostgreSQL lock timeout. Zero disables it.

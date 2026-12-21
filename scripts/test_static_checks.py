@@ -212,11 +212,11 @@ class RunnerCodeTests(unittest.TestCase):
     def test_a_new_refusal_needs_a_typed_consumer(self):
         tree = Tree()
         self.addCleanup(tree.cleanup)
-        tree.write("crates/aidash-application/src/ports/capabilities/execution_pod.rs",
+        tree.write("crates/aidash-runner-protocol/src/error.rs",
                    '"busy" => Self::Busy,')
-        tree.write("runner/api.py", 'raise ExecutionPodError("busy", "wait")')
+        tree.write("runner/crates/aidash-runner/src/api.rs", 'let _ = fail("busy");')
         self.assertEqual(static_checks.check_runner_codes(tree.root), [])
-        tree.write("runner/api.py", 'raise ExecutionPodError("changed", "wait")')
+        tree.write("runner/crates/aidash-runner/src/api.rs", 'let _ = fail("changed");')
         self.assertIn("changed", static_checks.check_runner_codes(tree.root)[0])
 
 
@@ -303,6 +303,101 @@ class LifecycleSeamTests(unittest.TestCase):
         self.addCleanup(tree.cleanup)
         tree.write(self.REPOSITORY, "layer.state = x;").commit()
         self.assertEqual(static_checks.check_lifecycle_seam(tree.root), [])
+
+
+class ProviderIoOutsideTransactionsTests(unittest.TestCase):
+    def check(self, source, path="crates/aidash-application/src/memory.rs"):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(path, source)
+        return static_checks.check_provider_io_outside_transactions(tree.root, frozenset())
+
+    def test_rejects_a_scope_held_across_an_extraction_helper(self):
+        errors = self.check(
+            """
+            impl Engine<'_> {
+                async fn extract(&self, text: &str) -> Result<Admitted> {
+                    self.models.extract(text).await
+                }
+                async fn learn_evidence(&self, scope: &mut dyn MemoryScope, text: &str) -> Result<()> {
+                    scope.current(bank, evidence).await?;
+                    let extracted = self.extract(text).await?;
+                    scope.propose(bank, extracted).await
+                }
+            }
+            """
+        )
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("learn_evidence", errors[0])
+
+    def test_rejects_an_embedding_between_reads_of_the_scopes_lease(self):
+        errors = self.check(
+            """
+            impl Scope<'_, '_> {
+                async fn search(&mut self, text: &str) -> Result<Vec<Uuid>> {
+                    let index = SemanticIndexe::locked(&mut **self.lease.tx(), thread, false).await?;
+                    let embedded = self.models.embed(model, text, allowance).await?;
+                    self.query_points(&index, &embedded).await
+                }
+            }
+            """,
+            path="server/src/apps/knowledge/repositories/memory_scope.rs",
+        )
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("search", errors[0])
+
+    def test_a_call_after_leaving_the_database_passes(self):
+        errors = self.check(
+            """
+            impl Engine<'_> {
+                async fn extract(&self, text: &str) -> Result<Admitted> {
+                    self.models.extract(text).await
+                }
+                async fn learn_evidence(&self, scope: &mut dyn MemoryScope, text: &str) -> Result<()> {
+                    scope.current(bank, evidence).await?;
+                    scope.leave().await?;
+                    let extracted = self.extract(text).await?;
+                    scope.reenter().await?;
+                    scope.propose(bank, extracted).await
+                }
+            }
+            """
+        )
+        self.assertEqual(errors, [])
+
+    def test_a_second_call_after_coming_back_is_rejected(self):
+        errors = self.check(
+            """
+            async fn consolidate(scope: &mut dyn MemoryScope) -> Result<()> {
+                scope.leave().await?;
+                let first = models.consolidate(a).await?;
+                scope.reenter().await?;
+                let second = models.derive(b).await?;
+                Ok(())
+            }
+            """
+        )
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("models.derive(", errors[0])
+
+    def test_a_listed_path_is_skipped(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "crates/aidash-application/src/memory.rs",
+            """
+            async fn recall_in(scope: &mut dyn MemoryScope) -> Result<()> {
+                models.rerank(a).await
+            }
+            """,
+        )
+        self.assertEqual(
+            static_checks.check_provider_io_outside_transactions(
+                tree.root,
+                frozenset({("crates/aidash-application/src/memory.rs", "recall_in")}),
+            ),
+            [],
+        )
 
 
 class RunnerOutsideLocksTests(unittest.TestCase):
@@ -513,6 +608,27 @@ class RunnerOutsideLocksTests(unittest.TestCase):
         self.assertIn("with_raw_sql", errors[0])
 
 
+class RunnerIdentityTests(unittest.TestCase):
+    def test_a_request_with_a_run_credential_is_digested_without_it(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        contract = "crates/aidash-runner-protocol/src/canonical.rs"
+        canonical = (static_checks.ROOT / contract).read_text()
+        tree.write(contract, canonical)
+        runner_canonical = "runner/crates/aidash-runner/src/canonical.rs"
+        runner_canonical_text = (static_checks.ROOT / runner_canonical).read_text()
+        tree.write(runner_canonical, runner_canonical_text)
+        source = "runner/crates/aidash-runner/src/"
+        for name, function in (("guest.rs", "python"), ("execution_pod.rs", "submit_internal")):
+            tree.write(source + name, f"fn {function}() {{\n let digest = request_identity(&request);\n}}")
+        self.assertEqual(static_checks.check_runner_identity(tree.root), [])
+        tree.write(contract, canonical.replace("proxy_credential", "other"))
+        self.assertIn("proxy_credential", static_checks.check_runner_identity(tree.root)[0])
+        tree.write(contract, canonical)
+        tree.write(source + "guest.rs", "fn python() {\n let digest = Sha256::digest(request);\n}")
+        self.assertIn("guest.rs", static_checks.check_runner_identity(tree.root)[0])
+
+
 class MigrationTests(unittest.TestCase):
     def tree(self, head="0002_b", count=1, probe="0003", parent="0002_b"):
         tree = Tree()
@@ -678,8 +794,47 @@ class BoundaryTests(unittest.TestCase):
         tree.write("server/Cargo.toml", manifest("aidash-server", "aidash-harness", "aidash-runtime", "reinhardt", "axum"))
         return tree
 
+    def test_runner_members_resolve_their_own_workspace_and_privilege_boundaries(self):
+        tree = self.tree()
+        tree.write("runner/Cargo.toml", '[workspace.dependencies]\nclient = { package = "kube", version = "1" }')
+        tree.write("runner/crates/control/Cargo.toml", manifest("aidash-runner", "axum", "kube"))
+        tree.write("runner/crates/common/Cargo.toml", manifest("common", "aidash-runner-protocol"))
+        tree.write("runner/crates/helper/Cargo.toml", manifest("aidash-pod-helper", "common"))
+        tree.write("runner/crates/guard/Cargo.toml", manifest("aidash-node-guard", "common"))
+        self.assertEqual(static_checks.check_boundaries(tree.root), [])
+        tree.write("runner/crates/common/Cargo.toml", manifest("common", "hyper", "k8s-openapi",
+                   dev=["reqwest"], renamed=("web", "axum"))
+                   + "[target.'cfg(unix)'.build-dependencies]\nclient.workspace = true\n")
+        errors = static_checks.check_boundaries(tree.root)
+        self.assertEqual(len(errors), 7)
+        for crate, deps in [("aidash-pod-helper", ["axum", "kube", "hyper", "k8s-openapi", "reqwest"]),
+                            ("aidash-node-guard", ["axum", "kube"])]:
+            for dep in deps:
+                self.assertIn(f"{crate} -> common -> {dep}", "\n".join(errors))
+
+    def test_every_runner_member_rejects_server_layers_and_persistence(self):
+        tree = self.tree()
+        deps = ["reinhardt-web", "sqlx", "sea-orm", "aidash-server", "aidash-domain",
+                "aidash-application", "aidash-harness", "aidash-runtime", "aidash-integrations"]
+        tree.write("runner/crates/tools/Cargo.toml", manifest("aidash-sandbox-tools", *deps))
+        errors = static_checks.check_boundaries(tree.root)
+        self.assertEqual(len(errors), len(deps))
+        for dep in deps:
+            self.assertIn(f"aidash-sandbox-tools must not depend on {dep}", "\n".join(errors))
+
     def test_the_current_layering_passes(self):
         self.assertEqual(static_checks.check_boundaries(self.tree().root), [])
+
+    def test_protocol_allowlist_includes_target_and_workspace_aliases(self):
+        name = "aidash-runner-protocol"
+        tree = self.tree(**{name: manifest(name, "serde_json", "sha2", "aidash-domain", dev=["tokio"])
+                            + "[target.'cfg(unix)'.build-dependencies]\nserde.workspace = true\n"})
+        tree.write("Cargo.toml", '[workspace.dependencies]\nserde = { package = "kube", version = "1" }')
+        errors = static_checks.check_boundaries(tree.root)
+        # ADR 0236 allows only serde, serde_json, uuid and thiserror; digests live in the application.
+        self.assertEqual(len(errors), 4)
+        for dependency in ("aidash-domain", "sha2", "tokio", "kube"):
+            self.assertIn(f"{name} must not depend on {dependency}", " ".join(errors))
 
     def test_domain_may_not_use_a_web_framework(self):
         errors = static_checks.check_boundaries(self.tree(**{"aidash-domain": manifest("aidash-domain", "reqwest")}).root)

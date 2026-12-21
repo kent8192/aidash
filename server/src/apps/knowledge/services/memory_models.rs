@@ -57,6 +57,7 @@ pub(crate) struct Models {
 	agent_model: Option<EntityRef>,
 	agent_entry: Option<Entry>,
 	ordinal: AtomicUsize,
+	refreshed_observation_sources: bool,
 	thread_index_fallback: AtomicBool,
 }
 pub(crate) struct Reservation {
@@ -72,7 +73,31 @@ enum Prepared<T> {
 #[derive(Clone, Copy)]
 enum ModelStep {
 	Required,
+	Recall,
 	ThreadIndexEmbedding,
+}
+
+impl ModelStep {
+	fn for_role(role: MemoryRole) -> Self {
+		match role {
+			MemoryRole::Rerank | MemoryRole::Reflect => Self::Recall,
+			_ => Self::Required,
+		}
+	}
+
+	/// A refreshed snapshot may change the candidate Units without changing
+	/// the outer operation. Only identical requests share answers and call IDs.
+	fn same_request(self, observation: bool, recorded: &str, requested: &str) -> Result<bool> {
+		if recorded == requested {
+			Ok(true)
+		} else if observation || matches!(self, Self::Recall) {
+			Ok(false)
+		} else {
+			Err(Error::Conflict(
+				"memory model request changed during replay".into(),
+			))
+		}
+	}
 }
 
 fn model_operation_capacity() -> Error {
@@ -512,6 +537,7 @@ impl Models {
 			agent_model,
 			agent_entry,
 			ordinal: AtomicUsize::new(0),
+			refreshed_observation_sources: false,
 			thread_index_fallback: AtomicBool::new(false),
 		})
 	}
@@ -663,6 +689,10 @@ impl Models {
 			.find(|e| e.id == reference.id && e.version == reference.version && e.kind == kind)
 			.ok_or(Error::Forbidden)
 	}
+	pub(crate) fn allow_refreshed_observation_sources(&mut self) {
+		self.refreshed_observation_sources = true;
+	}
+
 	/// Persist the attempt and call count before dispatch so a retry can identify prior work.
 	async fn prepare<T: DeserializeOwned>(
 		&self,
@@ -673,7 +703,7 @@ impl Models {
 		if allowance.calls == 0 {
 			return Err(match step {
 				ModelStep::ThreadIndexEmbedding => Error::SemanticUnavailable,
-				ModelStep::Required => {
+				ModelStep::Required | ModelStep::Recall => {
 					Error::Invalid("memory request exceeds its model allowance".into())
 				}
 			});
@@ -683,7 +713,7 @@ impl Models {
 		let source_run_ids = serde_json::to_value(&self.inference.lock().await.runs)?;
 		let next_required = self.ordinal.load(Ordering::SeqCst) as i32;
 		let (ordinal, thread_index_fallback) = match step {
-			ModelStep::Required => {
+			ModelStep::Required | ModelStep::Recall => {
 				let ordinal = self.ordinal.fetch_add(1, Ordering::SeqCst);
 				if ordinal >= self.policy.bounds.max_model_calls {
 					return Err(Error::Invalid("memory call limit exhausted".into()));
@@ -803,6 +833,8 @@ impl Models {
 				"memory operation ID was reused with different input".into(),
 			));
 		}
+		// Observation and recall may rebuild their candidates. Live attempts and
+		// outage limits still cover the entire ordinal across all source revisions.
 		let attempts = native::query(
 			&Query::select()
 				.column(reinhardt::query::ColumnRef::Asterisk)
@@ -843,40 +875,47 @@ impl Models {
 				return Ok(Prepared::SkipOnReplay);
 			}
 		}
-		if let Some(last) = last {
-			if last.try_get::<String>("digest")? != digest {
-				return Err(Error::Conflict(
-					"memory model request changed during replay".into(),
-				));
-			}
-			if last_state.as_deref() == Some("purged")
+		let now = Utc::now();
+		let mut prior_attempts = Vec::new();
+		let mut cached = None;
+		for attempt in &attempts {
+			let matches_request = step.same_request(
+				self.refreshed_observation_sources,
+				&attempt.try_get::<String>("digest")?,
+				&digest,
+			)?;
+			let state = attempt.try_get::<String>("state")?;
+			if state == "purged"
 				|| op.try_get::<chrono::DateTime<Utc>>("created_at")?
 					+ Duration::days(i64::from(self.policy.retention.model_result_days))
-					<= Utc::now()
+					<= now
 			{
 				return Err(Error::Conflict(
 					"memory model result expired or was purged; use a new operation".into(),
 				));
 			}
-			if last_state.as_deref() == Some("complete") {
-				let output: Value = last.try_get("output")?;
-				tx.commit().await?;
-				return Ok(Prepared::Cached(serde_json::from_value(output)?));
-			}
-			// At most one live call. An expired attempt remains fully charged.
-			// Until its deadline passes the attempt may still answer, so a Run
-			// replaying it waits as `Pending`, which spends none of its outage
-			// retries (#233); only the next failed attempt counts as one.
-			if last.try_get::<chrono::DateTime<Utc>>("created_at")?
-				+ Duration::seconds(i64::from(self.policy.bounds.max_call_seconds) + 1)
-				> Utc::now()
+			if state == "pending"
+				&& attempt.try_get::<chrono::DateTime<Utc>>("created_at")?
+					+ Duration::seconds(i64::from(self.policy.bounds.max_call_seconds) + 1)
+					> now
 			{
 				return Err(Error::RemoteSemantic(
 					crate::semantic::remote::Failure::Pending,
 				));
 			}
+			if matches_request {
+				// Only the same request can reopen its logical model call or reuse its answer.
+				prior_attempts.push(attempt.try_get("id")?);
+				if state == "complete" && cached.is_none() {
+					cached = Some(attempt.try_get::<Value>("output")?);
+				}
+			}
 		}
-		// Every earlier attempt failed or expired, so the operation's own retry
+		if let Some(output) = cached {
+			tx.commit().await?;
+			return Ok(Prepared::Cached(serde_json::from_value(output)?));
+		}
+		// Without a matching answer, the operation's own retry
 		// ledger ends the outage retries: a Run pauses as `RetriesExhausted`
 		// instead of failing its Task (#233). Only the current Retry Cycle's
 		// attempts count, so an authorized manual retry gets a fresh ledger
@@ -960,10 +999,6 @@ impl Models {
 		.execute(&mut *tx)
 		.await?;
 		tx.commit().await?;
-		let prior_attempts = attempts
-			.iter()
-			.map(|attempt| attempt.try_get("id"))
-			.collect::<std::result::Result<Vec<_>, _>>()?;
 		Ok(Prepared::Reserved(Reservation { id, prior_attempts }))
 	}
 	pub async fn settle<T: Serialize>(
@@ -1198,7 +1233,7 @@ impl Models {
 		}
 		let replay_key = aidash_domain::registry::rules::digest(&identity);
 		let reservation = match self
-			.prepare::<T>(ModelStep::Required, &identity, allowance)
+			.prepare::<T>(ModelStep::for_role(role), &identity, allowance)
 			.await?
 		{
 			Prepared::Cached(output) => return Ok(output),
@@ -1273,6 +1308,7 @@ impl Models {
 			Some(role),
 		)
 		.await;
+		crate::database::provider_io::require_no_transaction("memory model call");
 		let response = tokio::time::timeout(
 			std::time::Duration::from_secs(u64::from(self.policy.bounds.max_call_seconds)),
 			observation.infer(&self.store,&scope,&mut model_call,provider.as_ref(),request),
@@ -1490,6 +1526,7 @@ impl Models {
 			}),
 		);
 		transport.embedding.dispatch = self.embedding_dispatch.clone();
+		crate::database::provider_io::require_no_transaction("memory embedding call");
 		let output = tokio::time::timeout(
 			std::time::Duration::from_secs(u64::from(self.policy.bounds.max_call_seconds)),
 			transport.embed(config, aidash_domain::semantic::EmbeddingInput::Text(text)),
@@ -1652,5 +1689,39 @@ impl MemoryModels for Models {
 		match config {
 			TokenizerConfig::Utf8UpperBound => Ok(envelope.len()),
 		}
+	}
+}
+
+#[cfg(test)]
+mod replay_tests {
+	use super::*;
+
+	#[test]
+	fn refreshed_recall_distinguishes_corrected_candidates_from_replays() {
+		let candidate = |revision| {
+			aidash_domain::registry::rules::digest(
+				&json!({"query":"Kestrel","units":[{"id":Uuid::nil(),"revision":revision}]}),
+			)
+		};
+		for role in [MemoryRole::Rerank, MemoryRole::Reflect] {
+			let step = ModelStep::for_role(role);
+			assert!(
+				step.same_request(false, &candidate(1), &candidate(1))
+					.unwrap()
+			);
+			assert!(
+				!step
+					.same_request(false, &candidate(1), &candidate(2))
+					.unwrap()
+			);
+		}
+		assert!(matches!(
+			ModelStep::for_role(MemoryRole::Extract).same_request(
+				false,
+				&candidate(1),
+				&candidate(2)
+			),
+			Err(Error::Conflict(_))
+		));
 	}
 }

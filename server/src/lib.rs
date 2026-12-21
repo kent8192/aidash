@@ -1,6 +1,6 @@
 //! Aidash backend, implemented by Reinhardt applications.
-// The Conductor settlement chain (`judge::settle_ready_items`) nests about 130
-// future layouts deep, past rustc's default query depth of 128. The limit is
+// The Conductor settlement chain (`judge::settle_ready_items`) and nested remote
+// command futures exceed rustc's default query depth of 128. The limit is
 // compile-time bookkeeping only; prefer boxing a future at a module boundary
 // before raising it again.
 #![recursion_limit = "256"]

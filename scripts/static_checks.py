@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
 """
 
 import argparse
@@ -229,7 +229,7 @@ FORBIDDEN = {
 }
 
 
-def dependencies_of(manifest):
+def dependencies_of(manifest, workspace):
     """Every package a manifest names, across normal, dev, build and target tables."""
     data = tomllib.loads(manifest.read_text())
     tables = [data.get(kind, {}) for kind in ("dependencies", "dev-dependencies", "build-dependencies")]
@@ -238,31 +238,58 @@ def dependencies_of(manifest):
     names = set()
     for table in tables:
         for key, spec in table.items():
+            if isinstance(spec, dict) and spec.get("workspace"):
+                spec = workspace.get(key, spec)
             names.add(spec.get("package", key) if isinstance(spec, dict) else key)
     return data.get("package", {}).get("name"), names
 
 
-def forbidden(package, banned):
+def forbidden(package, banned, frameworks):
     return package in banned or any(
-        package == framework or package.startswith(framework + "-") for framework in FRAMEWORKS
+        package == framework or package.startswith(framework + "-") for framework in frameworks
     )
 
 
 def check_boundaries(root):
+    root_manifest = root / "Cargo.toml"
+    root_data = tomllib.loads(root_manifest.read_text()) if root_manifest.exists() else {}
+    workspace = root_data.get("workspace", {}).get("dependencies", {})
     graph = {}
     for manifest in [*sorted((root / "crates").glob("*/Cargo.toml")), root / "server" / "Cargo.toml"]:
         if manifest.exists():
-            name, names = dependencies_of(manifest)
+            name, names = dependencies_of(manifest, workspace)
             graph[name] = names
     errors = []
-    for crate, banned in FORBIDDEN.items():
+    allowed = {"serde", "serde_json", "uuid", "thiserror"}
+    for dependency in sorted(graph.get("aidash-runner-protocol", set()) - allowed):
+        errors.append(f"aidash-runner-protocol must not depend on {dependency} (ADR 0236)")
+    rules = {name: (banned, FRAMEWORKS) for name, banned in FORBIDDEN.items()}
+    runner = root / "runner"
+    manifest = runner / "Cargo.toml"
+    data = tomllib.loads(manifest.read_text()) if manifest.exists() else {}
+    shared = data.get("workspace", {}).get("dependencies", {})
+    restricted = {
+        "aidash-pod-helper": ("kube", "k8s-openapi", "axum", "hyper", "reqwest"),
+        "aidash-node-guard": ("axum", "kube"),
+    }
+    for manifest in sorted((runner / "crates").glob("*/Cargo.toml")):
+        name, names = dependencies_of(manifest, shared)
+        if name in graph:
+            errors.append(f"{manifest}: duplicate workspace package {name}")
+            continue
+        graph[name] = names
+        rules[name] = (
+            OUTER + ("aidash-domain", "aidash-application", "aidash-harness"),
+            ("reinhardt", "sqlx", "sea-orm", "sea_orm") + restricted.get(name, ()),
+        )
+    for crate, (banned, frameworks) in rules.items():
         # Walk the workspace crates this one reaches, so a path through
         # another workspace crate counts too.
         stack, seen = [(crate, [crate])], {crate}
         while stack:
             current, path = stack.pop()
             for dependency in sorted(graph.get(current, ())):
-                if forbidden(dependency, banned):
+                if forbidden(dependency, banned, frameworks):
                     errors.append(
                         f"{crate} must not depend on {dependency} (AGENTS.md crate boundaries): "
                         + " -> ".join([*path, dependency])
@@ -389,18 +416,22 @@ def check_markers(root):
 
 
 def check_runner_codes(root):
-    """Every literal Runner refusal must hit an exhaustively classified Rust variant."""
-    contract = root / "crates/aidash-application/src/ports/capabilities/execution_pod.rs"
-    known = set(re.findall(r'"([a-z_0-9]+)"\s*=> Self::', contract.read_text()))
+    """Every Runner refusal must have a typed wire mapping (ADR 0236)."""
+    contract = root / "crates/aidash-runner-protocol/src/error.rs"
+    mapping = dict(re.findall(r'"([a-z_0-9]+)"\s*=> Self::(\w+)', contract.read_text()))
     errors = []
-    for path in sorted((root / "runner").glob("*.py")):
-        if path.name.startswith("test"):
-            continue
-        for node in ast.walk(ast.parse(path.read_text())):
-            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                    and node.func.id in {"ExecutionPodError", "PodStartupWait"} and node.args
-                    and isinstance(node.args[0], ast.Constant) and node.args[0].value not in known):
-                errors.append(f"{path.relative_to(root)}:{node.lineno}: classify the Runner code {node.args[0].value!r}")
+    source = root / "runner/crates/aidash-runner/src"
+    for path in sorted(source.rglob("*.rs")):
+        text = path.read_text()
+        for match in re.finditer(r'\bfail\(\s*"([^"]+)"', text):
+            if match[1] not in mapping:
+                line = text.count("\n", 0, match.start()) + 1
+                errors.append(f"{path.relative_to(root)}:{line}: classify the Runner code {match[1]}")
+        for match in re.finditer(r'\b(?:Code|ExecutionPodErrorCode)::(\w+)', text):
+            variant = match[1]
+            if variant not in mapping.values():
+                line = text.count("\n", 0, match.start()) + 1
+                errors.append(f"{path.relative_to(root)}:{line}: classify the Runner code {variant}")
     return errors
 
 
@@ -520,7 +551,31 @@ def check_lifecycle_seam(root):
     return errors
 
 
-FLATTENED =re.compile(r"^\s*External\(\s*String\s*\)\s*,")
+def check_runner_identity(root):
+    """Rotated proxy credentials must not cause command conflicts on resend (#1822)."""
+    contract = root / "crates/aidash-runner-protocol/src/canonical.rs"
+    canonical = contract.read_text()
+    runner_canonical = root / "runner/crates/aidash-runner/src/canonical.rs"
+    runner_canonical_text = runner_canonical.read_text()
+    errors = []
+    for path, text, function, expression in (
+        (contract, canonical, "request_wire", r'excluding\(\s*\w+,\s*"proxy_credential",\s*true\s*\)'),
+        (runner_canonical, runner_canonical_text, "request_identity", r'Sha256::digest\(\s*request_wire\('),
+    ):
+        body = re.search(rf"fn {function}\b[^{{]*{{([^}}]*)}}", text)
+        if not body or not re.search(expression, body[1]):
+            errors.append(f"{path.relative_to(root)}: exclude proxy_credential from {function} (#1822)")
+    source = root / "runner/crates/aidash-runner/src"
+    for name, function in (("execution_pod.rs", "submit_internal"), ("guest.rs", "python")):
+        path = source / name
+        text = path.read_text()
+        body = re.search(rf"(?ms)^([ \t]*)[^\n]*?\bfn {function}\(.*?^\1}}", text)
+        if not body or not re.search(r'let\s+\w+\s*=\s*request_identity\(', body[0]):
+            errors.append(f"{path.relative_to(root)}: digest a command with request_identity (#1822)")
+    return errors
+
+
+FLATTENED = re.compile(r"^\s*External\(\s*String\s*\)\s*,")
 
 
 def check_flattened_errors(root):
@@ -1066,6 +1121,27 @@ RUNNER_CALL_TOKENS = re.compile(
     r"|\bquiesce_layer\b|\.\s*request\s*\(|\bRunnerTransport\s*::\s*request\b"
 )
 RUNNER_FORBIDDEN_PORT_METHOD = re.compile(r"\bfn\s+(request|health)\b")
+# ADR 0224 (#1823): no model or embedding provider call while a transaction is
+# open. A function that takes a transaction, a lease or a memory scope, or
+# takes a lock, may call a provider only between leaving the database and
+# coming back.
+PROVIDER_CALL_TOKENS = re.compile(
+    r"\bmodels\s*\.\s*(?:extract|consolidate|derive|rerank|reflect|closing)\s*\("
+    r"|\.\s*(?:embed|embed_thread_index)\s*\("
+    r"|\bobservation\s*\.\s*infer\s*\("
+)
+PROVIDER_LOCK_PARAM_TYPES = re.compile(
+    r"\b(?:Access|AccessTransaction|Locked|Transaction|TransactionExecutor|Lease|MemoryScope"
+    r"|SemanticRetrievalSession|SemanticIndexingSession)\b"
+)
+PROVIDER_HELD_TOKENS = re.compile(r"\bself\s*\.\s*lease\b|\blease\s*\.\s*tx\s*\(")
+PROVIDER_LEAVE = re.compile(r"\.\s*(?:leave|go_away)\s*\(")
+PROVIDER_REENTER = re.compile(r"\.\s*(?:reenter|come_back)\s*\(")
+# Paths allowed to call a provider inside their transaction. #1823's second
+# PR moved every listed path out, so it is empty; a new entry needs an ADR
+# 0224 known exception and the runtime marker in
+# server/src/database/provider_io.rs.
+PROVIDER_IO_KNOWN_EXCEPTIONS: frozenset[tuple[str, str]] = frozenset()
 RUST_FN_HEADER = re.compile(
     r"(?m)^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+|unsafe\s+|const\s+)*fn\s+([a-zA-Z_]\w*)"
 )
@@ -1283,7 +1359,11 @@ def _iter_rust_functions(with_strings, without_strings):
         )
 
 
-def check_runner_outside_locks(root, known_exceptions=RUNNER_OUTSIDE_LOCKS_KNOWN_EXCEPTIONS):
+def check_runner_outside_locks(
+    root,
+    known_exceptions=RUNNER_OUTSIDE_LOCKS_KNOWN_EXCEPTIONS,
+    provider_exceptions=None,
+):
     errors = []
     for scan_rel in RUNNER_OUTSIDE_LOCKS_SCAN_ROOTS:
         scan_dir = root / scan_rel
@@ -1355,6 +1435,78 @@ def check_runner_outside_locks(root, known_exceptions=RUNNER_OUTSIDE_LOCKS_KNOWN
             errors.append(
                 f"{rel_port}: {trait_name} must not declare `{bad.group(1)}` on lock/reconciliation port"
             )
+    errors.extend(
+        check_provider_io_outside_transactions(
+            root,
+            PROVIDER_IO_KNOWN_EXCEPTIONS if provider_exceptions is None else provider_exceptions,
+        )
+    )
+    return errors
+
+
+def _away_at(body, position):
+    """Whether `position` lies after a leave with no return to the database since."""
+    left = max((m.start() for m in PROVIDER_LEAVE.finditer(body, 0, position)), default=-1)
+    back = max((m.start() for m in PROVIDER_REENTER.finditer(body, 0, position)), default=-1)
+    return left > back
+
+
+def check_provider_io_outside_transactions(root, known_exceptions=PROVIDER_IO_KNOWN_EXCEPTIONS):
+    """ADR 0224: a function holding a transaction calls no provider.
+
+    A call counts when the function takes a transaction, lease or memory scope,
+    takes a lock, or uses its scope's lease, unless the function left the
+    database (`leave`) before the call and has not come back since. Calling a
+    local helper that makes such a call unbracketed counts as a call.
+    """
+    errors = []
+    for scan_rel in RUNNER_OUTSIDE_LOCKS_SCAN_ROOTS:
+        scan_dir = root / scan_rel
+        if not scan_dir.exists():
+            continue
+        for path in sorted(scan_dir.rglob("*.rs")):
+            rel_path = path.relative_to(root)
+            if "tests" in rel_path.parts[:-1] or rel_path.name == "tests.rs" or rel_path.name.endswith("_tests.rs"):
+                continue
+            raw = path.read_text()
+            if not PROVIDER_CALL_TOKENS.search(raw):
+                continue
+            rel = rel_path.as_posix()
+            with_strings, without_strings = _strip_test_items(*_scan_rust_lex(raw))
+            functions = list(_iter_rust_functions(with_strings, without_strings))
+            helpers = {
+                name
+                for name, _, _, _, body in functions
+                if any(not _away_at(body, m.start()) for m in PROVIDER_CALL_TOKENS.finditer(body))
+            }
+            helper_call = (
+                re.compile(r"(?<![\w:])(?:self\s*\.\s*)?(?:" + "|".join(sorted(helpers)) + r")\s*\(")
+                if helpers else None
+            )
+            for fn_name, start_line, sig, body_ws, body_wo in functions:
+                if (rel, fn_name) in known_exceptions:
+                    continue
+                holds = (
+                    PROVIDER_LOCK_PARAM_TYPES.search(sig.partition("->")[0])
+                    or LOCK_TAKE_CALLS.search(body_ws)
+                    or PROVIDER_HELD_TOKENS.search(body_wo)
+                )
+                if not holds:
+                    continue
+                calls = list(PROVIDER_CALL_TOKENS.finditer(body_wo))
+                if helper_call:
+                    calls += [
+                        m for m in helper_call.finditer(body_wo)
+                        if not re.match(r"\s*fn\b", body_wo[max(0, m.start() - 4):m.start()])
+                    ]
+                for call in sorted(calls, key=lambda m: m.start()):
+                    if _away_at(body_wo, call.start()):
+                        continue
+                    token = re.sub(r"\s+", "", call.group(0))
+                    errors.append(
+                        f"{rel}:{start_line}: {fn_name} must not call a provider ({token}) while holding a transaction; leave the database first (ADR 0224)"
+                    )
+                    break
     return errors
 
 
@@ -1808,6 +1960,7 @@ CHECKS = {
     "runner-task-pod-state": check_runner_task_pod_state,
     "lifecycle-seam": check_lifecycle_seam,
     "runner-outside-locks": check_runner_outside_locks,
+    "runner-identity": check_runner_identity,
     "flattened-errors": check_flattened_errors,
     "migrations": check_migrations,
     "boundaries": check_boundaries,

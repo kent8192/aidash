@@ -8,7 +8,7 @@
 // checkpoint the database decided on.
 //
 // The CHECK constraints refuse every combination of columns the reducer never
-// returns. No backfill: rig databases are recreated. The ORM state is in
+// returns. The ORM state is in
 // 0302_task_layer_state_machines_state.
 use reinhardt::db::migrations::prelude::*;
 
@@ -291,6 +291,12 @@ pub(super) fn migration() -> Migration {
 	                    ((digest IS NOT NULL) = (state IN ('saved','uploaded')))"
 					.into(),
 			},
+		})
+		// Backfill under the migration owner's RLS exemption before validation.
+		// The old check accepts saved and pending on rollback.
+		.add_operation(Operation::RunSQL {
+			sql: include_str!("sql/forward/0301_checkpoint_upgrade.sql").into(),
+			reverse_sql: Some(include_str!("sql/backward/0301_checkpoint_upgrade.sql").into()),
 		})
 		.add_operation(Operation::AddConstraintDefinition {
 			table: "execution_layer_checkpoints".into(),

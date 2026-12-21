@@ -3374,6 +3374,109 @@ async fn run_message_replay_keeps_one_exact_publisher(
 
 #[rstest]
 #[tokio::test]
+async fn thread_admission_waits_for_a_concurrent_post(#[future] database: DatabaseFixture) {
+	use crate::apps::identity::services::run_inputs;
+	use aidash_domain::provenance::{Audience, Content, ContentKind, Publication};
+	let fx = fixture(database.await, 0).await;
+	let scope = TenancyScope::tenant("acme").unwrap();
+	let mut writer = fx.store.pool.begin(&scope).await.unwrap();
+	let mut reader = fx.store.pool.begin(&scope).await.unwrap();
+	let id = Uuid::new_v4();
+	let audience = Audience::Thread(fx.thread);
+	// The event stream exists. Neither transaction can see the other's insert.
+	let run = Uuid::new_v4();
+	let pending = aidash_domain::run_state::encode(
+		&aidash_domain::run_state::RunState::Ready(Default::default()),
+		&Default::default(),
+	)
+	.unwrap();
+	crate::database::native::query(
+		&Query::insert()
+			.into_table(Alias::new("task_executions"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"task_id",
+					"thread_id",
+					"node",
+					"home_node",
+					"agent_id",
+					"agent_version",
+					"phase",
+					"control",
+					"pending",
+				]
+				.map(Alias::new),
+			)
+			.values_panic([
+				Expr::value(run),
+				Expr::value("acme"),
+				Expr::value(Uuid::new_v4()),
+				Expr::value(fx.thread),
+				Expr::value(aidash_domain::nodes::NodeName::derived("acme").to_string()),
+				Expr::value(DEPLOYMENT),
+				Expr::value("reader"),
+				Expr::value("1"),
+				Expr::value("READY"),
+				Expr::value("ACTIVE"),
+				Expr::value(pending),
+			])
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *reader)
+	.await
+	.unwrap();
+	crate::database::native::query(
+		&Query::insert()
+			.into_table(Alias::new("messages"))
+			.columns(["id", "tenant", "thread_id", "sender", "content"].map(Alias::new))
+			.values_panic([
+				Expr::value(id),
+				Expr::value("acme"),
+				Expr::value(fx.thread),
+				Expr::value("reader"),
+				Expr::value("concurrent post"),
+			])
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *writer)
+	.await
+	.unwrap();
+	let edges = run_inputs::publish(
+		&mut *writer,
+		fx.thread,
+		&Publication {
+			content: Content::new(ContentKind::Message, id),
+			audience,
+			producer: None,
+			subnode_handoff: false,
+		},
+	)
+	.await
+	.unwrap();
+	assert!(edges.is_empty());
+	let audiences = BTreeSet::from([audience]);
+	{
+		let admission = run_inputs::admit(&mut *reader, run, &audiences);
+		tokio::pin!(admission);
+		assert!(
+			tokio::time::timeout(Duration::from_millis(200), &mut admission)
+				.await
+				.is_err()
+		);
+		writer.commit().await.unwrap();
+		tokio::time::timeout(Duration::from_secs(5), admission)
+			.await
+			.unwrap()
+			.unwrap();
+	}
+	reader.commit().await.unwrap();
+	assert_eq!(recipients_of(&fx, "message", id).await, vec![run]);
+}
+
+#[rstest]
+#[tokio::test]
 async fn remote_post_reaches_only_the_task_origin_even_after_thread_admission(
 	#[future] database: DatabaseFixture,
 ) {

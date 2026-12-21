@@ -37,10 +37,13 @@ pub struct PodContext {
 	pub admission: Option<Arc<dyn PodAdmission>>,
 	/// Recomputed from the Scratch Space's current settings, never stored.
 	pub settings: ExecutionPodSettings,
-	/// An egress credential issued for this Run and Scratch Space (ADR 0136).
+	/// The Run Credential for this Run and Scratch Space (ADR 0136). A server
+	/// process reuses one per Run, but another process or a later call may
+	/// carry another, so it never identifies a command (#1822).
 	pub credential: Option<EgressCredential>,
 	/// The Run's Agent Browser credential (ADR 0163): the same Run, but every
-	/// host the Deployment and Tenant allow. Only the browser process gets it.
+	/// host the Deployment and Tenant allow. Only the browser process gets it;
+	/// empty in every other context (#1822).
 	pub browser_credential: String,
 }
 impl PodContext {

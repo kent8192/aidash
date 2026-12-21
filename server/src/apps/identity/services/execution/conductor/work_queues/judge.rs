@@ -461,6 +461,7 @@ pub(super) async fn drive_settlement(
 	nonblocking_lock: bool,
 	mut deferred: Option<Error>,
 ) -> Result<()> {
+	crate::database::provider_io::require_no_transaction("work queue settlement");
 	let creator_run_id = match active_subnode_creator(f, scope, root_thread_id).await {
 		Ok(Some(id)) => id,
 		Ok(None) => return deferred.map_or(Ok(()), Err),

@@ -70,6 +70,10 @@ pub(in crate::database) struct Remembering {
 	operation: &'static str,
 	/// Counts this transaction against the flow that opened it until it ends.
 	_held: crate::database::held::Held,
+	/// Counts this transaction toward its task's open transactions until it
+	/// commits, rolls back or drops (ADR 0224). It travels with the executor,
+	/// so an executor moved out by `into_executor` stays counted.
+	held: Option<crate::database::provider_io::Held>,
 }
 
 #[derive(Default)]
@@ -182,6 +186,7 @@ impl Remembering {
 			opened: std::time::Instant::now(),
 			operation: crate::database::contention::current(),
 			_held: crate::database::held::Held::open(),
+			held: None,
 		}
 	}
 
@@ -194,6 +199,11 @@ impl Remembering {
 	) {
 		self.status.application_name = application_name;
 		self.status.sampler = Some((pool, scope));
+	}
+
+	/// Start counting this transaction for the task that opened it.
+	pub(in crate::database) fn hold(&mut self) {
+		self.held = Some(crate::database::provider_io::Held::enter());
 	}
 
 	/// Bind the writer policy to this PostgreSQL transaction before lending
