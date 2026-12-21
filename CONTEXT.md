@@ -1561,7 +1561,7 @@ A copy of a Task Layer's changes captured for a particular Stint, relative to th
 _Avoid_: Fold, Space Base
 
 **Checkpoint Tree** (#2101, #1903, ADR 0239):
-An immutable, content-addressed file tree and layout derived from a Task Layer checkpoint so child Tasks, retries, Folds, Stint Rebases and inspections can read it without unpacking the archive again.
+An immutable, content-addressed representation of a Task Layer checkpoint's upper changes, effective file tree, layout and restore footprint, derived once so child Tasks, retries, Folds, Stint Rebases, Stowed reads and inspections need not unpack the archive again.
 _Avoid_: materialized checkpoint, inherited version, recovered tree, saved snapshot
 
 **Runner archive** (#1710):
