@@ -354,9 +354,15 @@ def dispatch(handler, path):
                 raise Rejected(404, 'unknown document job')
             if post and match[2] == '/cancel':
                 # A received job follows its own record; the intent body only
-                # matters when the operation is absent.
+                # matters when the operation is absent. An upload the caller
+                # abandoned settles here: it never ran, so its staged input
+                # goes and activity becomes idle. A running job is stopped by
+                # its reconciler.
                 fields(body, *(('instance', 'job') if body else ()))
+                waiting = record['status'] == 'awaiting_files'
                 runner.cancel(op)
+                if waiting:
+                    runner.drop_inputs(op)
                 return receipt(runner.get(op))
             result = receipt(record)
         if handler.command == 'GET' and not match[2]:
@@ -367,8 +373,12 @@ def dispatch(handler, path):
             fields(body, 'result_digest')
             if body['result_digest'] != record['result_digest']:
                 raise Rejected(409, 'document receipt mismatch')
+            # The first acknowledgement clears the saved output, so a retry
+            # proves the output it acknowledged, not what is left now.
+            proof = (record.get('acknowledged_output_digest') if record.get('acknowledged')
+                     else runner.output_digest(record))
             # `acknowledge` takes the lock itself and releases it around harvest I/O.
-            runner.acknowledge(op, record['digest'], runner.output_digest(record))
+            runner.acknowledge(op, record['digest'], proof)
             return {'acknowledged': True}
         if handler.command == 'GET' and match[3]:
             for file in result.get('files', []):

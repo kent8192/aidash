@@ -51,6 +51,93 @@ async fn a_receipt_that_cannot_be_read_does_not_hold_back_the_rest_of_the_batch(
 	assert_eq!(*repository.acknowledged.lock().unwrap(), [readable]);
 }
 
+/// A Runner whose first acknowledgement of a stopped Document job harvests
+/// output it had not collected, which changes the job's result digest.
+struct Harvesting {
+	operation: Uuid,
+	digest: Mutex<&'static str>,
+	calls: Mutex<Vec<(String, String, Option<Value>)>>,
+	acknowledged: Mutex<Vec<Uuid>>,
+}
+#[async_trait]
+impl ReferenceRepository for Harvesting {
+	async fn snapshot(&self, _: Uuid) -> Result<Record> {
+		unreachable!("no active reference work")
+	}
+	async fn begin(&self, _: &Record) -> Result<Box<dyn ReferenceScope + '_>> {
+		unreachable!("no active reference work")
+	}
+	async fn active(&self, _: Uuid) -> Result<Vec<Uuid>> {
+		Ok(vec![])
+	}
+	async fn receipts(&self, _: Uuid) -> Result<Vec<(Uuid, Value)>> {
+		Ok(vec![(
+			Uuid::from_u128(1),
+			json!({"operation_id": self.operation, "document_job": {}, "result_digest": "a".repeat(64)}),
+		)])
+	}
+	async fn acknowledge(&self, id: Uuid) -> Result<()> {
+		self.acknowledged.lock().unwrap().push(id);
+		Ok(())
+	}
+	async fn request(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
+		self.calls
+			.lock()
+			.unwrap()
+			.push((method.into(), path.into(), body.clone()));
+		let mut digest = self.digest.lock().unwrap();
+		if method == "GET" {
+			return Ok(
+				json!({"profile": "document", "operation_id": self.operation,
+				"status": "uncertain", "termination_confirmed": true, "writer_frozen": false,
+				"acknowledged": false, "result_digest": digest.repeat(64), "stdout": "",
+				"truncated": true, "files": [], "error": null}),
+			);
+		}
+		if body != Some(json!({"result_digest": digest.repeat(64)})) {
+			return Err(Error::Conflict("document receipt mismatch".into()));
+		}
+		if *digest == "a" {
+			*digest = "b";
+			return Err(Error::Conflict(
+				"harvested output must be persisted before acknowledgement".into(),
+			));
+		}
+		Ok(json!({"acknowledged": true}))
+	}
+}
+
+#[tokio::test]
+async fn a_receipt_changed_by_harvest_at_acknowledgement_is_refreshed_and_acknowledged() {
+	// Arrange
+	let operation = Uuid::from_u128(3);
+	let repository = Harvesting {
+		operation,
+		digest: Mutex::new("a"),
+		calls: Mutex::default(),
+		acknowledged: Mutex::default(),
+	};
+	// Act
+	sweep(&repository, &mut Cursor::default()).await.unwrap();
+	// Assert
+	let path = format!("/v2/document-jobs/{operation}");
+	let ack = |digest: &str| {
+		(
+			"POST".to_string(),
+			format!("{path}/ack"),
+			Some(json!({"result_digest": digest.repeat(64)})),
+		)
+	};
+	assert_eq!(
+		*repository.calls.lock().unwrap(),
+		[ack("a"), ("GET".to_string(), path.clone(), None), ack("b")]
+	);
+	assert_eq!(
+		*repository.acknowledged.lock().unwrap(),
+		[Uuid::from_u128(1)]
+	);
+}
+
 /// A scope for one Reference whose uploader is "alice". `principal` is the
 /// caller and `granted` the actions the Tenant's policy gives that caller on it.
 struct One {
