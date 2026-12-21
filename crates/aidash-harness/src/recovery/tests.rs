@@ -1568,8 +1568,17 @@ fn database_waits_back_off_with_jitter(
 
 /// #1847: any retry that does not wait for the database starts the count again.
 #[rstest]
+#[case::deferred(ExecutionFailure::Deferred)]
+#[case::capacity(ExecutionFailure::TaskPodCapacityPending(aidash_application::CapacityPending {
+	reason: "storage 0.0 GiB free".into(),
+	waited_seconds: 0,
+}))]
 #[tokio::test]
-async fn another_kind_of_retry_resets_database_waits(repository: Repository, now: DateTime<Utc>) {
+async fn another_kind_of_retry_resets_database_waits(
+	repository: Repository,
+	now: DateTime<Utc>,
+	#[case] interruption: ExecutionFailure,
+) {
 	// Arrange
 	for _ in 0..3 {
 		recover(
@@ -1582,17 +1591,9 @@ async fn another_kind_of_retry_resets_database_waits(repository: Repository, now
 		.unwrap();
 	}
 	// Act
-	recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::TaskPodCapacityPending(aidash_application::CapacityPending {
-			reason: "storage 0.0 GiB free".into(),
-			waited_seconds: 0,
-		}),
-		now,
-	)
-	.await
-	.unwrap();
+	recover(&repository, repository.token, interruption, now)
+		.await
+		.unwrap();
 	recover(
 		&repository,
 		repository.token,
