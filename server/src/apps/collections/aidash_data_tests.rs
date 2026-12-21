@@ -1608,22 +1608,18 @@ async fn omitted_metadata_pages_do_not_become_resource_dependencies(
 	let token = script_run_token(&env, &alice, &consumer);
 	let (_, result) = graphql_token(&env, &token,
 		"query($filter: JSON!) {
-			runs(filter:$filter, offset:1, limit:1) { total items { id } }
-			duties(offset:1) { total items { id } }
-			decisions(offset:1) { total items { id } }
-			spend(offset:1) { total items { id } }
+			runs(filter:$filter, offset:1, limit:1) { items { id } }
+			duties(offset:1) { items { id } }
+			decisions(offset:1) { items { id } }
+			spend(offset:1) { items { id } }
 			settings { nodes { name } }
 		}",json!({"filter":{"condition":{"field":"id","op":"in","value_type":"text","values":[first.id,second.id]}}})
 	).await;
 	assert!(result["errors"].is_null(), "{result}");
 	for field in ["duties", "decisions", "spend"] {
-		assert_eq!(
-			result["data"][field],
-			json!({"total":1,"items":[]}),
-			"{result}"
-		);
+		assert_eq!(result["data"][field], json!({"items":[]}), "{result}");
 	}
-	assert_eq!(result["data"]["runs"]["total"], 2, "{result}");
+
 	let journal: Vec<Uuid> = sqlx::query_scalar(
 		"SELECT resource_id FROM authorization_run_reads WHERE run_id=$1 AND resource_kind='run'",
 	)
@@ -1644,4 +1640,10 @@ async fn omitted_metadata_pages_do_not_become_resource_dependencies(
 		sources.iter().all(|source| source == r#""node""#),
 		"{sources:?}"
 	);
+	// An explicitly requested total reveals the matching set even with
+	// an empty page. The decision itself must then remain readable.
+	let (_, count) =
+		graphql_token(&env, &token, "{ decisions(limit:0) { total } }", json!({})).await;
+	assert_eq!(count["data"]["decisions"]["total"], 1, "{count}");
+	assert_eq!(env.count(&format!("SELECT count(*) FROM app_run_reads WHERE run_id='{}' AND kind='decisions' AND source LIKE '%decision%'",consumer.id)).await,1);
 }

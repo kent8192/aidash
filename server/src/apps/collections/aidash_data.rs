@@ -153,6 +153,8 @@ pub async fn record_drive_entry_read(
 /// Common query parameters mirroring Records search vocabulary (#1866 d8).
 #[derive(Debug, Clone, Default)]
 pub struct AidashQueryParams {
+	pub include_total: bool,
+	pub include_items: bool,
 	pub node: Option<String>,
 	pub filter: Option<FilterExpr>,
 	pub sort: Vec<SortSpec>,
@@ -444,6 +446,16 @@ fn filter_sort_page<T: Serialize>(
 	items: Vec<T>,
 	params: &AidashQueryParams,
 ) -> Result<TypedPage<T>> {
+	Ok(page_with_sources(items, params, |_| ())?.0)
+}
+
+/// A selected total depends on every match. Without it, only the selected
+/// items on this page contribute to the response.
+fn page_with_sources<T: Serialize, K>(
+	items: Vec<T>,
+	params: &AidashQueryParams,
+	source: impl Fn(&T) -> K,
+) -> Result<(TypedPage<T>, Vec<K>)> {
 	let mut paired: Vec<(T, Value)> = items
 		.into_iter()
 		.map(|item| {
@@ -474,18 +486,33 @@ fn filter_sort_page<T: Serialize>(
 		.unwrap_or(DEFAULT_PAGE_LIMIT)
 		.min(MAX_METADATA_PAGE);
 	let offset = params.offset.unwrap_or(0);
+	let sources = if params.include_total {
+		paired.iter().map(|(item, _)| source(item)).collect()
+	} else if params.include_items {
+		paired
+			.iter()
+			.skip(offset)
+			.take(limit)
+			.map(|(item, _)| source(item))
+			.collect()
+	} else {
+		vec![]
+	};
 	let paged = paired
 		.into_iter()
 		.skip(offset)
 		.take(limit)
 		.map(|(item, _)| item)
 		.collect();
-	Ok(TypedPage {
-		items: paged,
-		total,
-		limit,
-		offset,
-	})
+	Ok((
+		TypedPage {
+			items: paged,
+			total,
+			limit,
+			offset,
+		},
+		sources,
+	))
 }
 
 #[derive(Debug, Clone)]
@@ -838,14 +865,15 @@ pub async fn list_tasks(
 						updated_at: updated_at.to_rfc3339(),
 					});
 				}
-				let page = filter_sort_page(items, &params)?;
+				let (page, sources) =
+					page_with_sources(items, &params, |item| (item.thread_id, item.id))?;
 				if let Some(run_id) = run_id {
-					for item in &page.items {
+					for (thread, id) in sources {
 						AuthorizationRunRead::record_sources(
 							access.tx.as_mut(),
 							run_id,
-							item.thread_id,
-							&[("task".to_owned(), item.id)],
+							thread,
+							&[("task".to_owned(), id)],
 						)
 						.await?;
 					}
@@ -1033,14 +1061,15 @@ pub async fn list_runs(
 						outputs,
 					));
 				}
-				let page = filter_sort_page(items, &params)?;
+				let (page, sources) =
+					page_with_sources(items, &params, |item| (item.thread_id, item.id))?;
 				if let Some(caller_run_id) = caller_run_id {
-					for run in &page.items {
+					for (thread, id) in sources {
 						AuthorizationRunRead::record_sources(
 							access.tx.as_mut(),
 							caller_run_id,
-							run.thread_id,
-							&[("run".to_owned(), run.id)],
+							thread,
+							&[("run".to_owned(), id)],
 						)
 						.await?;
 					}
@@ -1847,16 +1876,17 @@ pub async fn list_duties(
 						firings: firings_by_duty.remove(&duty.id).unwrap_or_default(),
 					});
 				}
-				let page = filter_sort_page(items, &params)?;
+				let (page, sources) =
+					page_with_sources(items, &params, |item| (item.node.clone(), item.id))?;
 				if let Some(run) = caller_run_id {
-					for item in &page.items {
+					for (node, id) in sources {
 						record_source(
 							access.tx.as_mut(),
 							&tenant,
 							run,
-							Some(&item.node),
+							Some(&node),
 							"duties",
-							AppSource::Duty(item.id),
+							AppSource::Duty(id),
 						)
 						.await?;
 					}
@@ -1895,19 +1925,18 @@ pub async fn list_decisions(
 				let items =
 					decision_sources(access, &allowed_nodes, DecisionRead::Inbox, Some(&runtime))
 						.await?;
-				let page = filter_sort_page(items, &params)?;
+				let (page, sources) = page_with_sources(items, &params, |item| {
+					(item.node.clone(), item.id, item.kind.clone())
+				})?;
 				if let Some(run) = caller_run_id {
-					for item in &page.items {
+					for (node, id, kind) in sources {
 						record_source(
 							access.tx.as_mut(),
 							&access.identity.tenant,
 							run,
-							item.node.as_deref(),
+							node.as_deref(),
 							"decisions",
-							AppSource::Decision {
-								id: item.id,
-								kind: item.kind.clone(),
-							},
+							AppSource::Decision { id, kind },
 						)
 						.await?;
 					}
@@ -2494,15 +2523,10 @@ pub async fn list_spend(
 			let params = params.clone();
 			Box::pin(async move {
 				let items = visible_budgets(access, readable, node_scoped).await?;
-				let page = filter_sort_page(items, &params)?;
+				let (page, sources) = page_with_sources(items, &params, |item| item.id)?;
 				if let Some(run) = caller_run_id {
-					record_budget_reads(
-						access,
-						run,
-						AidashDataKind::Spend,
-						page.items.iter().map(|item| item.id),
-					)
-					.await?;
+					record_budget_reads(access, run, AidashDataKind::Spend, sources.into_iter())
+						.await?;
 				}
 				Ok(page)
 			})
