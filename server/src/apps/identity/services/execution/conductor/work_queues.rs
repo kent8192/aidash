@@ -7709,6 +7709,7 @@ mod tests {
 			subnode: None,
 			stream: None,
 			state: Default::default(),
+			pending_stop_effects: false,
 			runtime: teams::Runtime::default(),
 		};
 		sync_queues(&doc, &limits(Some(2)), &mut saved.runtime).unwrap();
@@ -8637,6 +8638,7 @@ mod tests {
 			subnode: None,
 			stream: None,
 			state: Default::default(),
+			pending_stop_effects: false,
 			runtime: teams::Runtime::default(),
 		};
 		sync_queues(&doc, &limits(Some(2)), &mut state.runtime).unwrap();
@@ -8718,6 +8720,7 @@ mod tests {
 			subnode: None,
 			stream: None,
 			state: Default::default(),
+			pending_stop_effects: false,
 			runtime: teams::Runtime::default(),
 		};
 		sync_queues(&doc_v1, &limits(Some(2)), &mut saved.runtime).unwrap();
@@ -8986,6 +8989,7 @@ mod tests {
 			subnode: None,
 			stream: None,
 			state: Default::default(),
+			pending_stop_effects: false,
 			runtime: teams::Runtime::default(),
 		};
 		sync_queues(&doc, &limits(Some(2)), &mut saved.runtime).unwrap();

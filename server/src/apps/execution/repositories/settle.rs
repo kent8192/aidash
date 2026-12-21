@@ -21,9 +21,11 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// Requests one turn of the Card Writer handles before it lets go, so one
-/// busy Card cannot hold a sweep forever.
+/// busy Card cannot hold a sweep forever. Stop effects keep their own reserved
+/// slice of the 30 s turn so a contended Settle Request cannot starve them.
 const TURN_REQUESTS: usize = 64;
-const TURN_TIME: Duration = Duration::from_secs(30);
+const REQUEST_TURN_TIME: Duration = Duration::from_secs(20);
+const EFFECT_TURN_TIME: Duration = Duration::from_secs(10);
 /// Failures retrying cannot fix before the Run ends as Settle failed.
 const GIVE_UP_AFTER: i32 = 3;
 const FIRST_BACKOFF: Duration = Duration::from_millis(50);
@@ -269,7 +271,7 @@ struct Ended {
 /// Whether a failed try may succeed by itself. Contention, a pending
 /// transaction and a busy sweep or policy clear on their own; anything else
 /// counts toward giving up.
-fn retryable(error: &Error) -> bool {
+pub(crate) fn retryable(error: &Error) -> bool {
 	error.is_transient_database()
 		|| crate::apps::execution::models::subnode_journal::batch::conflicted(error)
 		|| matches!(
@@ -282,14 +284,26 @@ fn retryable(error: &Error) -> bool {
 }
 
 /// The Card Writer for `card`: settles its waiting requests in arrival
-/// order until none is left or its turn ends. Returns the Threads whose
+/// order until none is left or its turn ends, then drains queued stop effects
+/// within their own reserved slice of the turn. Returns the Threads whose
 /// Tasks ended, for the caller to dispatch their next work.
 pub(crate) async fn drain(store: &Store, scope: &TenancyScope, card: Uuid) -> Vec<Uuid> {
+	drain_with_budgets(store, scope, card, REQUEST_TURN_TIME, EFFECT_TURN_TIME).await
+}
+
+async fn drain_with_budgets(
+	store: &Store,
+	scope: &TenancyScope,
+	card: Uuid,
+	request_budget: Duration,
+	effect_budget: Duration,
+) -> Vec<Uuid> {
 	let started = Instant::now();
 	let mut threads = Vec::new();
 	let mut backoff = FIRST_BACKOFF;
 	let mut warned = None;
-	while threads.len() < TURN_REQUESTS && started.elapsed() < TURN_TIME {
+	let mut effects_applied = 0;
+	while threads.len() < TURN_REQUESTS && started.elapsed() < request_budget {
 		let mut selected = None;
 		let result = crate::apps::execution::models::subnode_journal::batch::transaction!(
 			&store.pool,
@@ -338,12 +352,205 @@ pub(crate) async fn drain(store: &Store, scope: &TenancyScope, card: Uuid) -> Ve
 				if crate::database::sweep::active() && transient {
 					break;
 				}
-				tokio::time::sleep(jittered(backoff)).await;
+				// Interleave one ready stop effect while the Settle Request
+				// backs off so settlement contention does not delay cancellation.
+				if effects_applied < TURN_REQUESTS
+					&& try_one_effect(store, scope, card).await == EffectProgress::Applied
+				{
+					effects_applied += 1;
+				}
+				let remaining = request_budget.saturating_sub(started.elapsed());
+				if remaining.is_zero() {
+					break;
+				}
+				tokio::time::sleep(jittered(backoff).min(remaining)).await;
 				backoff = (backoff * 2).min(MAX_BACKOFF);
 			}
 		}
 	}
+	drain_effects(store, scope, card, effect_budget, effects_applied).await;
 	threads
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EffectProgress {
+	Idle,
+	Applied,
+	Failed { transient: bool },
+}
+
+async fn try_one_effect(store: &Store, scope: &TenancyScope, card: Uuid) -> EffectProgress {
+	let mut attempted = None;
+	let result = crate::apps::execution::models::subnode_journal::batch::transaction!(
+		&store.pool,
+		scope,
+		async |tx| {
+			attempted = None;
+			effect_step(store, tx, card, &mut attempted).await
+		},
+	)
+	.await;
+	crate::database::sweep::record("settle_card_effect", card, &result);
+	match result {
+		Ok(false) => EffectProgress::Idle,
+		Ok(true) => EffectProgress::Applied,
+		Err(error) => {
+			let transient = retryable(&error);
+			if let Some(effect_id) = attempted
+				&& let Err(record) =
+					effect_failed(store, scope, card, effect_id, &error, transient).await
+			{
+				tracing::warn!(%card, %effect_id, error = %record, "recording a stop effect failure failed");
+			}
+			if !transient {
+				tracing::warn!(%card, ?attempted, %error, "a stop effect failed");
+			}
+			EffectProgress::Failed { transient }
+		}
+	}
+}
+
+/// Applies `card`'s queued stop effects, one per transaction, in the order
+/// their stop emitted them (#1847, ADR 0222), within its own reserved turn
+/// budget. A busy member makes the writer back off and try again: it waits
+/// its turn instead of refusing.
+async fn drain_effects(
+	store: &Store,
+	scope: &TenancyScope,
+	card: Uuid,
+	budget: Duration,
+	mut applied: usize,
+) {
+	let started = Instant::now();
+	let mut backoff = FIRST_BACKOFF;
+	while applied < TURN_REQUESTS && started.elapsed() < budget {
+		match try_one_effect(store, scope, card).await {
+			EffectProgress::Idle => break,
+			EffectProgress::Applied => {
+				applied += 1;
+				backoff = FIRST_BACKOFF;
+			}
+			EffectProgress::Failed { transient } => {
+				if crate::database::sweep::active() && transient {
+					break;
+				}
+				let remaining = budget.saturating_sub(started.elapsed());
+				if remaining.is_zero() {
+					break;
+				}
+				tokio::time::sleep(jittered(backoff).min(remaining)).await;
+				backoff = (backoff * 2).min(MAX_BACKOFF);
+			}
+		}
+	}
+}
+
+/// The oldest queued effect of `card`, applied under the Card's head lock.
+/// Records the attempted effect ID in `attempted` before decoding or applying
+/// so failure accounting after rollback targets that exact row. Returns
+/// whether there was one.
+async fn effect_step(
+	store: &Store,
+	tx: &mut native::Transaction,
+	card: Uuid,
+	attempted: &mut Option<Uuid>,
+) -> Result<bool> {
+	CardHead::lock(&mut **tx, card).await?;
+	let row = native::query(
+		&oldest_effect(card)
+			.columns([Alias::new("id"), Alias::new("effect")])
+			.lock(LockType::Update)
+			.lock_behavior(LockBehavior::SkipLocked)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **tx)
+	.await?;
+	let Some(row) = row else {
+		return Ok(false);
+	};
+	let id: Uuid = row.try_get("id")?;
+	*attempted = Some(id);
+	let effect: aidash_domain::topology::journal::Effect =
+		serde_json::from_value(row.try_get("effect")?)?;
+	crate::authorization::execution::conductor::journal::effects::apply_effects(
+		&mut **tx,
+		store,
+		std::slice::from_ref(&effect),
+	)
+	.await?;
+	forget_effect(&mut **tx, id).await?;
+	Ok(true)
+}
+
+fn oldest_effect(card: Uuid) -> reinhardt::query::SelectStatement {
+	Query::select()
+		.from(Alias::new("card_effects"))
+		.and_where(Expr::col("card_id").eq(Expr::value(card)))
+		.and_where(Expr::col("failed_at").is_null())
+		.order_by(Alias::new("created_at"), Order::Asc)
+		.order_by(Alias::new("position"), Order::Asc)
+		.order_by(Alias::new("id"), Order::Asc)
+		.limit(1)
+		.to_owned()
+}
+
+/// Drops a queued stop effect once it is applied.
+pub(crate) async fn forget_effect(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	id: Uuid,
+) -> Result<()> {
+	native::query(
+		&Query::delete()
+			.from_table(Alias::new("card_effects"))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(tx)
+	.await?;
+	Ok(())
+}
+
+/// Counts a failed try against the exact queued effect `effect_id` under the
+/// Card Writer fence. If a competing writer already applied and deleted
+/// `effect_id` before accounting ran, this is a no-op and never charges a
+/// later healthy effect. After [`GIVE_UP_AFTER`] failures retrying cannot fix,
+/// the row stops blocking the Card and stays for diagnosis.
+async fn effect_failed(
+	store: &Store,
+	scope: &TenancyScope,
+	card: Uuid,
+	effect_id: Uuid,
+	error: &Error,
+	transient: bool,
+) -> Result<()> {
+	let text: String = error.to_string().chars().take(512).collect();
+	let counter = if transient { "attempts" } else { "failures" };
+	let mut update = Query::update();
+	update
+		.table(Alias::new("card_effects"))
+		.value_expr(Alias::new(counter), Expr::cust(format!("{counter} + 1")))
+		.value(Alias::new("last_error"), text)
+		.and_where(Expr::col("id").eq(Expr::value(effect_id)))
+		.and_where(Expr::col("card_id").eq(Expr::value(card)))
+		.and_where(Expr::col("failed_at").is_null());
+	if !transient {
+		update.value_expr(
+			Alias::new("failed_at"),
+			Expr::cust(format!(
+				"CASE WHEN failures + 1 >= {GIVE_UP_AFTER} THEN CURRENT_TIMESTAMP END"
+			)),
+		);
+	}
+	let mut tx = store.pool.begin(scope).await?;
+	if !CardHead::lock(&mut *tx, card).await? {
+		tx.rollback().await?;
+		return Ok(());
+	}
+	native::query(&update.to_string(PostgresQueryBuilder))
+		.execute(&mut *tx)
+		.await?;
+	tx.commit().await?;
+	Ok(())
 }
 
 /// What `Store::save_run` does after its commit, for a Run the Card Writer
@@ -714,24 +921,29 @@ async fn abandon_request(
 	.await
 }
 
-/// Cards with requests waiting, across Tenants, for the sweep.
+/// Cards with requests or stop effects waiting, across Tenants, for the
+/// sweep.
 pub(crate) async fn waiting(store: &Store) -> Result<Vec<(String, Uuid)>> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::SettleSweep);
 	let mut tx = store.pool.begin(&scope).await?;
-	let rows = native::query(
-		&Query::select()
-			.distinct()
-			.columns([Alias::new("tenant"), Alias::new("card_id")])
-			.from(Alias::new("settle_requests"))
-			.and_where(Expr::col("failed_at").is_null())
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_all(&mut *tx)
-	.await?;
+	let mut cards = std::collections::BTreeSet::new();
+	for table in ["settle_requests", "card_effects"] {
+		let rows = native::query(
+			&Query::select()
+				.distinct()
+				.columns([Alias::new("tenant"), Alias::new("card_id")])
+				.from(Alias::new(table))
+				.and_where(Expr::col("failed_at").is_null())
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut *tx)
+		.await?;
+		for row in rows {
+			cards.insert((row.try_get("tenant")?, row.try_get("card_id")?));
+		}
+	}
 	tx.commit().await?;
-	rows.into_iter()
-		.map(|row| Ok((row.try_get("tenant")?, row.try_get("card_id")?)))
-		.collect()
+	Ok(cards.into_iter().collect())
 }
 
 /// Runs the Card Writer for `card` now, off the worker's request, and
@@ -799,3 +1011,45 @@ pub(crate) async fn sweep(
 #[cfg(test)]
 #[path = "../tests/settle_writer.rs"]
 mod settle_writer;
+
+#[cfg(test)]
+pub(crate) async fn drain_for_test(
+	store: &Store,
+	scope: &TenancyScope,
+	card: Uuid,
+	request_budget: Duration,
+	effect_budget: Duration,
+) -> Vec<Uuid> {
+	drain_with_budgets(store, scope, card, request_budget, effect_budget).await
+}
+
+#[cfg(test)]
+pub(crate) async fn effect_step_for_test(
+	store: &Store,
+	scope: &TenancyScope,
+	card: Uuid,
+) -> (Result<bool>, Option<Uuid>) {
+	let mut attempted = None;
+	let result = crate::apps::execution::models::subnode_journal::batch::transaction!(
+		&store.pool,
+		scope,
+		async |tx| {
+			attempted = None;
+			effect_step(store, tx, card, &mut attempted).await
+		},
+	)
+	.await;
+	(result, attempted)
+}
+
+#[cfg(test)]
+pub(crate) async fn effect_failed_for_test(
+	store: &Store,
+	scope: &TenancyScope,
+	card: Uuid,
+	effect_id: Uuid,
+	error: &Error,
+	transient: bool,
+) -> Result<()> {
+	effect_failed(store, scope, card, effect_id, error, transient).await
+}

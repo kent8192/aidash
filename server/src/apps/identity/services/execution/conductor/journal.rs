@@ -404,7 +404,43 @@ pub(super) async fn load_batch(
 			result.insert(id, saved_from_state(stream, state, physical)?);
 		}
 	}
+	let stopped: Vec<Uuid> = result
+		.iter()
+		.filter_map(|(&id, team)| {
+			team.as_ref()
+				.is_some_and(|saved| saved.state.stopped.is_some())
+				.then_some(id)
+		})
+		.collect();
+	if !stopped.is_empty() {
+		let pending = cards_with_pending_stop_effects(tx, &stopped).await?;
+		for id in pending {
+			if let Some(Some(saved)) = result.get_mut(&id) {
+				saved.pending_stop_effects = true;
+			}
+		}
+	}
 	Ok(result)
+}
+
+async fn cards_with_pending_stop_effects(
+	tx: &mut dyn TransactionExecutor,
+	cards: &[Uuid],
+) -> Result<BTreeSet<Uuid>> {
+	if cards.is_empty() {
+		return Ok(BTreeSet::new());
+	}
+	let rows: Vec<Uuid> = native::query_scalar(
+		&Query::select()
+			.distinct()
+			.column(Alias::new("card_id"))
+			.from(Alias::new("card_effects"))
+			.and_where(Expr::col("card_id").is_in(cards.iter().copied().map(Expr::value)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut *tx)
+	.await?;
+	Ok(rows.into_iter().collect())
 }
 
 /// Read one Subnode Journal using the cross-request cache.
@@ -423,7 +459,15 @@ pub(crate) async fn read_cached(
 pub(crate) async fn read(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<Option<Saved>> {
 	let stream = stream(tx, thread).await?;
 	let rows = stream.rows(tx).await?;
-	reconstruct(stream, rows)
+	let mut saved = reconstruct(stream, rows)?;
+	if let Some(team) = saved.as_mut()
+		&& team.state.stopped.is_some()
+	{
+		team.pending_stop_effects = !cards_with_pending_stop_effects(tx, &[thread])
+			.await?
+			.is_empty();
+	}
+	Ok(saved)
 }
 
 /// Resolve the Card trace once for sibling Subnodes. Restore each distinct
@@ -484,6 +528,18 @@ pub(super) async fn read_many(
 			let team = reconstruct(stream, rows.remove(&id).unwrap_or_default())?
 				.ok_or_else(|| Error::NotFound("Subnode Journal".into()))?;
 			teams.insert(id, team);
+		}
+	}
+	let stopped: Vec<Uuid> = teams
+		.iter()
+		.filter_map(|(&id, team)| team.state.stopped.is_some().then_some(id))
+		.collect();
+	if !stopped.is_empty() {
+		let pending = cards_with_pending_stop_effects(tx, &stopped).await?;
+		for id in pending {
+			if let Some(team) = teams.get_mut(&id) {
+				team.pending_stop_effects = true;
+			}
 		}
 	}
 	Ok(teams)
@@ -599,6 +655,7 @@ fn saved_from_state(
 		runtime,
 		stream: Some(stream),
 		state,
+		pending_stop_effects: false,
 	}))
 }
 
@@ -855,8 +912,25 @@ impl Saved {
 		let (event, notices, effects) = self
 			.append_raw(tx, change, key, sender_task, at, EffectPolicy::Return)
 			.await?;
-		if !effects.is_empty() {
-			effects::apply_effects(tx, store, &effects).await?;
+		if effects.is_empty() {
+			return Ok((event, notices));
+		}
+		// A stop of the whole team reaches every member; a busy one leaves
+		// its effect to the Card Writer instead of failing the stop (#1847).
+		let team_stop = matches!(
+			event.change,
+			Change::Stopped {
+				scope: journal::Stop::Subnode | journal::Stop::Parent | journal::Stop::Orphaned(_),
+				..
+			}
+		);
+		match self.stream.as_ref().filter(|_| team_stop) {
+			Some(stream) => {
+				if effects::queue_and_apply_free(tx, store, stream.subnode, &effects).await? {
+					self.pending_stop_effects = true;
+				}
+			}
+			None => effects::apply_effects(tx, store, &effects).await?,
 		}
 		Ok((event, notices))
 	}
@@ -1283,6 +1357,7 @@ mod tests {
 			subnode: None,
 			stream: None,
 			state: Default::default(),
+			pending_stop_effects: false,
 			runtime: teams::Runtime::default(),
 		};
 		work_queues::sync_queues(&doc, &BTreeMap::new(), &mut saved.runtime).unwrap();
@@ -1465,6 +1540,7 @@ mod tests {
 			subnode: Some(aidash_domain::subnodes::SubnodeId(card.id)),
 			stream: Some(stream.clone()),
 			state: Default::default(),
+			pending_stop_effects: false,
 			runtime: teams::Runtime::default(),
 		};
 		let binding = ParticipantBinding {

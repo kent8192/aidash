@@ -285,7 +285,7 @@ fn refresh(state: &mut State, teams: &Teams) {
 			// Orphaned Work failed the team; its other work is being stopped (ADR 0216).
 			Execution::Failed
 		} else if team.state.stopped.is_some() {
-			if team.state.is_stop_settled() {
+			if team.is_stop_settled() {
 				Execution::Stopped
 			} else {
 				Execution::Stopping

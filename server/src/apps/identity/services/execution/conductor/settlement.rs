@@ -628,6 +628,7 @@ mod tests {
 			subnode: None,
 			stream: Some(journal::stream(&mut *tx, card.id).await.unwrap()),
 			state: Default::default(),
+			pending_stop_effects: false,
 			runtime: teams::Runtime::default(),
 		};
 		team.change(
@@ -794,6 +795,7 @@ mod tests {
 			subnode: Some(SubnodeId(card.id)),
 			stream: Some(stream),
 			state: Default::default(),
+			pending_stop_effects: false,
 			runtime: teams::Runtime::default(),
 		};
 		team.append_in(
@@ -1092,6 +1094,7 @@ mod tests {
 			subnode: Some(SubnodeId(card.id)),
 			stream: Some(stream),
 			state: Default::default(),
+			pending_stop_effects: false,
 			runtime: teams::Runtime::default(),
 		};
 		team.append_in(

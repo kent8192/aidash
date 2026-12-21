@@ -9,8 +9,7 @@ use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Model as _, execution::convert_values};
 use reinhardt::model;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockBehavior, LockType, OnConflict, PostgresQueryBuilder, Query,
-	QueryStatementBuilder,
+	Alias, Expr, ExprTrait, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -54,11 +53,12 @@ impl CardHead {
 			== 1)
 	}
 
-	/// Like [`Self::lock`], but refuses (55P03) instead of waiting. For
-	/// paths that may already hold a Run a Card writer waits for, such as a
-	/// parent cancellation, until #1847's PR 5 moves stops to the Card
-	/// Writer. `false` when the Card's Thread does not exist or was deleted.
+	/// Like [`Self::lock`], but refuses (55P03) instead of waiting. Tests
+	/// use it to show a Card is busy; every writer waits its turn (ADR
+	/// 0222). `false` when the Card's Thread does not exist or was deleted.
+	#[cfg(test)]
 	pub(crate) async fn lock_nowait(tx: &mut dyn TransactionExecutor, card: Uuid) -> Result<bool> {
+		use reinhardt::query::{LockBehavior, LockType};
 		let source = Query::select()
 			.column(Alias::new("id"))
 			.column(Alias::new("tenant"))

@@ -164,7 +164,7 @@ pub(crate) async fn team_running(access: &mut Access, thread: Uuid) -> Result<bo
 		return Ok(false);
 	};
 	if team.state.stopped.is_some() {
-		return Ok(!team.state.is_stop_settled());
+		return Ok(!team.is_stop_settled());
 	}
 	if !team.is_team() && team.runtime.node_tasks.is_empty() {
 		return Ok(false);
@@ -226,11 +226,12 @@ pub(crate) async fn stop_thread_and_planned_subnodes(
 	threads.sort_unstable();
 	threads.dedup();
 	// Card heads come before Thread rows on every path (ADR 0222), so take
-	// them first, in id order, before the Thread rows below. Without
-	// waiting, as for the Thread rows: this may hold the Conductor's Run,
-	// which a Card writer can be waiting for (until PR 5).
+	// them first, in id order, before the Thread rows below. A stop waits
+	// its turn for each Card: the Card Writer takes no Conductor Run row
+	// (only inbox heads), so holding the Conductor's Run here cannot close
+	// a cycle, and the stop's effects no longer need every member at once.
 	for thread in &threads {
-		crate::apps::execution::models::CardHead::lock_nowait(&mut *tx, *thread).await?;
+		crate::apps::execution::models::CardHead::lock(&mut *tx, *thread).await?;
 	}
 	// Do not close one queue and then wait for a sibling's Card while
 	// holding the Conductor's Run or a pending Journal change.

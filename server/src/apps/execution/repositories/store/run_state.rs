@@ -65,6 +65,47 @@ pub(crate) fn run_unblocked() -> Condition {
 	Condition::all().add(Expr::col(a("control")).eq(Expr::value("CANCELLED")))
 }
 
+const FAILURE_DELIVERY_SAVEPOINT: &str = "failure_delivery_candidate";
+const FAILURE_DELIVERY_LIMIT: u64 = 128;
+
+fn failure_delivery_base() -> reinhardt::query::SelectStatement {
+	Query::select()
+		.from(a("task_executions"))
+		.and_where(Expr::col(a("phase")).eq(reinhardt::query::Expr::value("WAITING")))
+		.and_where(Expr::col(a("control")).ne(reinhardt::query::Expr::value("PAUSED")))
+		.and_where(Expr::col(a("revision")).lt(reinhardt::query::Expr::value(i64::MAX - 2)))
+		.and_where(Expr::cust(
+			"pending -> 'data' ->> 'reason' = 'failure_delivery'",
+		))
+		.and_where(crate::apps::execution::models::RunLease::open(
+			"task_executions",
+		))
+		.to_owned()
+}
+
+/// Unlocked page of `failure_delivery` candidates so future `wake_at` rows
+/// never hold `FOR UPDATE` locks while decoded and skipped (#2001).
+pub(crate) fn failure_delivery_page(cursor: RecoveryCursor) -> reinhardt::query::SelectStatement {
+	let mut query = failure_delivery_base();
+	query
+		.column(reinhardt::query::ColumnRef::Asterisk)
+		.order_by(a("updated_at"), reinhardt::query::Order::Asc)
+		.order_by(a("id"), reinhardt::query::Order::Asc)
+		.limit(FAILURE_DELIVERY_LIMIT);
+	if let Some((at, id)) = cursor {
+		query.and_where(
+			reinhardt::query::Condition::any()
+				.add(Expr::col(a("updated_at")).gt(reinhardt::query::Expr::value(at)))
+				.add(
+					reinhardt::query::Condition::all()
+						.add(Expr::col(a("updated_at")).eq(reinhardt::query::Expr::value(at)))
+						.add(Expr::col(a("id")).gt(reinhardt::query::Expr::value(id))),
+				),
+		);
+	}
+	query
+}
+
 impl Store {
 	pub(crate) async fn claim_failure_delivery(
 		&self,
@@ -82,101 +123,124 @@ impl Store {
 		)
 		.scalar_one(&mut *tx)
 		.await?;
-		let mut query = Query::select()
-			.column(reinhardt::query::ColumnRef::Asterisk)
-			.from(a("task_executions"))
-			.and_where(Expr::col(a("phase")).eq(reinhardt::query::Expr::value("WAITING")))
-			.and_where(Expr::col(a("control")).ne(reinhardt::query::Expr::value("PAUSED")))
-			.and_where(Expr::col(a("revision")).lt(reinhardt::query::Expr::value(i64::MAX - 2)))
-			.and_where(Expr::cust(
-				"pending -> 'data' ->> 'reason' = 'failure_delivery'",
-			))
-			.and_where(crate::apps::execution::models::RunLease::open(
-				"task_executions",
-			))
-			.order_by(a("updated_at"), reinhardt::query::Order::Asc)
-			.order_by(a("id"), reinhardt::query::Order::Asc)
-			.limit(128)
-			.lock(reinhardt::query::LockType::Update)
-			.lock_behavior(reinhardt::query::LockBehavior::SkipLocked)
-			.to_owned();
-		if let Some((at, id)) = *cursor {
-			query.and_where(
-				reinhardt::query::Condition::any()
-					.add(Expr::col(a("updated_at")).gt(reinhardt::query::Expr::value(at)))
-					.add(
-						reinhardt::query::Condition::all()
-							.add(Expr::col(a("updated_at")).eq(reinhardt::query::Expr::value(at)))
-							.add(Expr::col(a("id")).gt(reinhardt::query::Expr::value(id))),
-					),
-			);
-		}
-		let rows: Vec<RawRun> =
-			aidash_server::database::query_as(&query.to_string(PostgresQueryBuilder))
-				.fetch_all(&mut *tx)
-				.await?;
-		let more = rows.len() == 128;
-		for raw in rows {
-			*cursor = Some((raw.updated_at, raw.id));
-			let Ok((RunState::Waiting(wait), _)) =
-				crate::domain::run_state::decode(raw.phase, raw.pending.clone())
-			else {
-				continue;
-			};
-			let WaitingState::FailureDelivery {
-				target, wake_at, ..
-			} = *wait
-			else {
-				continue;
-			};
-			if wake_at > now && raw.control != RunControl::Cancelled {
-				continue;
-			}
-			// The lease row first: a renewal that won since the scan keeps the
-			// Run, and nothing is written (#1847).
-			if !crate::apps::execution::models::RunLease::take(tx.as_mut(), raw.id, worker, seconds)
-				.await?
-			{
-				continue;
-			}
-			// A saved disposition precedes later control changes. Cancellation
-			// stops new execution; it cannot replace an undelivered failure.
-			let metadata: Option<RunMetadata> = aidash_server::database::query_as(
-				&Query::update()
-					.table(a("task_executions"))
-					.value(a("lease_owner"), worker)
-					.value_expr(
-						a("revision"),
-						Expr::col(a("revision")).add(reinhardt::query::Expr::value(1)),
-					)
-					.value(a("ledger_worker_ready"), true)
-					.and_where(Expr::col(a("id")).eq(reinhardt::query::Expr::value(raw.id)))
-					.and_where(
-						Expr::col(a("revision")).eq(reinhardt::query::Expr::value(raw.revision)),
-					)
-					.and_where(Expr::cust(
-						"set_config('aidash.input_ledger_worker','true',true)='true'",
-					))
-					.returning_all()
-					.to_string(PostgresQueryBuilder),
+		let mut seen = std::collections::HashSet::new();
+		loop {
+			let rows: Vec<RawRun> = aidash_server::database::query_as(
+				&failure_delivery_page(*cursor).to_string(PostgresQueryBuilder),
 			)
-			.fetch_optional(&mut *tx)
+			.fetch_all(&mut *tx)
 			.await?;
-			if let Some(metadata) = metadata {
-				tx.commit().await?;
-				return Ok(Some(FailureDelivery { metadata, target }));
+			if rows.is_empty() {
+				*cursor = None;
+				break;
 			}
-			// The scan holds this Run's row lock, so its revision cannot have
-			// moved. Roll back rather than delete the lease row just taken: it
-			// held the previous worker's expired lease, which that worker may
-			// still renew (#786).
-			return Err(Error::Conflict(format!(
-				"failure delivery claim lost Run {} under its row lock",
-				raw.id
-			)));
-		}
-		if !more {
-			*cursor = None;
+			let more = rows.len() == FAILURE_DELIVERY_LIMIT as usize;
+			let mut fresh = false;
+			let mut skipped = 0usize;
+			for raw in rows {
+				if !seen.insert(raw.id) {
+					continue;
+				}
+				fresh = true;
+				*cursor = Some((raw.updated_at, raw.id));
+				let Ok((RunState::Waiting(wait), _)) =
+					crate::domain::run_state::decode(raw.phase, raw.pending.clone())
+				else {
+					continue;
+				};
+				let WaitingState::FailureDelivery {
+					target, wake_at, ..
+				} = *wait
+				else {
+					continue;
+				};
+				if wake_at > now && raw.control != RunControl::Cancelled {
+					continue;
+				}
+				// Lock only the single due candidate and re-check its eligibility and
+				// revision; wrap in a savepoint so a lost `RunLease::take` releases the
+				// row lock immediately before scanning subsequent candidates.
+				tx.savepoint(FAILURE_DELIVERY_SAVEPOINT).await?;
+				let locked: Option<Uuid> = aidash_server::database::native::query_scalar(
+					&failure_delivery_base()
+						.column(a("id"))
+						.and_where(Expr::col(a("id")).eq(reinhardt::query::Expr::value(raw.id)))
+						.and_where(
+							Expr::col(a("revision"))
+								.eq(reinhardt::query::Expr::value(raw.revision)),
+						)
+						.lock(reinhardt::query::LockType::Update)
+						.lock_behavior(reinhardt::query::LockBehavior::SkipLocked)
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_optional(&mut *tx)
+				.await?;
+				if locked.is_none() {
+					tx.rollback_to_savepoint(FAILURE_DELIVERY_SAVEPOINT).await?;
+					tx.release_savepoint(FAILURE_DELIVERY_SAVEPOINT).await?;
+					skipped += 1;
+					continue;
+				}
+				// The lease row first: a renewal that won since the scan keeps the
+				// Run, and nothing is written (#1847).
+				if !crate::apps::execution::models::RunLease::take(
+					tx.as_mut(),
+					raw.id,
+					worker,
+					seconds,
+				)
+				.await?
+				{
+					tx.rollback_to_savepoint(FAILURE_DELIVERY_SAVEPOINT).await?;
+					tx.release_savepoint(FAILURE_DELIVERY_SAVEPOINT).await?;
+					skipped += 1;
+					continue;
+				}
+				tx.release_savepoint(FAILURE_DELIVERY_SAVEPOINT).await?;
+				// A saved disposition precedes later control changes. Cancellation
+				// stops new execution; it cannot replace an undelivered failure.
+				let metadata: Option<RunMetadata> = aidash_server::database::query_as(
+					&Query::update()
+						.table(a("task_executions"))
+						.value(a("lease_owner"), worker)
+						.value_expr(
+							a("revision"),
+							Expr::col(a("revision")).add(reinhardt::query::Expr::value(1)),
+						)
+						.value(a("ledger_worker_ready"), true)
+						.and_where(Expr::col(a("id")).eq(reinhardt::query::Expr::value(raw.id)))
+						.and_where(
+							Expr::col(a("revision"))
+								.eq(reinhardt::query::Expr::value(raw.revision)),
+						)
+						.and_where(Expr::cust(
+							"set_config('aidash.input_ledger_worker','true',true)='true'",
+						))
+						.returning_all()
+						.to_string(PostgresQueryBuilder),
+				)
+				.fetch_optional(&mut *tx)
+				.await?;
+				if let Some(metadata) = metadata {
+					tx.commit().await?;
+					return Ok(Some(FailureDelivery { metadata, target }));
+				}
+				// The lock above holds this Run's row at `raw.revision`, so its revision
+				// cannot have moved. Roll back rather than delete the lease row just
+				// taken: it held the previous worker's expired lease, which that worker
+				// may still renew (#786).
+				return Err(Error::Conflict(format!(
+					"failure delivery claim lost Run {} under its row lock",
+					raw.id
+				)));
+			}
+			if !fresh || !more {
+				*cursor = None;
+				break;
+			}
+			if skipped == 0 {
+				break;
+			}
 		}
 		tx.commit().await?;
 		Ok(None)
