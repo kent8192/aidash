@@ -133,6 +133,11 @@ ADDITIONS = {
     ("GET", "/api/registry/{id}/{version}/script/tests"): ("script-tool-tests", "registry/script_tools"),
     ("GET", "/api/registry/{id}/{version}/script/invocations"): ("script-tool-invocations", "registry/script_tools"),
     ("POST", "/api/registry/{id}/{version}/script/try"): ("script-tool-try", "registry/script_tools"),
+    # Upstream memory promotion/grant routes (develop/0.1.0 31a5eace4f) missing catalog annotations.
+    ("POST", "/api/threads/{thread}/memory/promotions/preview"): ("memory-promotion-preview", "server/src/apps/knowledge/views/memory.rs"),
+    ("POST", "/api/threads/{thread}/memory/promotions"): ("memory-promotion-create", "server/src/apps/knowledge/views/memory.rs"),
+    ("GET", "/api/memory/grants"): ("memory-grants-list", "server/src/apps/knowledge/views/memory.rs"),
+    ("POST", "/api/memory/grants/{grant}/unshare"): ("memory-grant-unshare", "server/src/apps/knowledge/views/memory.rs"),
 }
 # An existing method/path whose stale catalog spelling predates both normal
 # native exports. This migration is exact; arbitrary name drift still fails.
