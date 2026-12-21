@@ -80,6 +80,11 @@ pub enum ProgressOwner {
 	DeferredBusyRetry,
 	AwaitingRunEndConfirmation,
 	Terminal,
+	/// No Run is bound to this node. It progresses only through what it
+	/// waits on, so it is unresolvable only as a leaf.
+	Unbound,
+	/// The node's bound Run or owner is affirmatively lost. Outgoing waits
+	/// cannot substitute for it: nothing would consume their result.
 	Missing,
 }
 
@@ -144,12 +149,14 @@ impl WaitGraph {
 		}
 		let mut next = BTreeMap::<&WaitNode, Option<&WaitEdge>>::new();
 		for node in self.nodes.keys().chain(incoming.keys().copied()) {
-			if waiters.contains(node) {
-				continue;
-			}
-			if self.owner(node) == Some(&ProgressOwner::Missing)
-				|| (self.owner(node).is_none() && !matches!(node, WaitNode::Request { .. }))
-			{
+			let seed = match self.owner(node) {
+				Some(ProgressOwner::Missing) => true,
+				Some(ProgressOwner::Unbound) | None => {
+					!waiters.contains(node) && !matches!(node, WaitNode::Request { .. })
+				}
+				Some(_) => false,
+			};
+			if seed {
 				next.insert(node, None);
 			}
 		}
