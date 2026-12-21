@@ -19,8 +19,9 @@ OPERATION = '11111111-1111-4111-8111-111111111111'
 
 
 def test_browser_control_dispatch(monkeypatch):
-    assert execution_pod.browser_command('session') == (
-        '/opt/aidash/aidash-sandbox-tools', 'browser', 'session')
+    session_cmd = execution_pod.browser_command('session')
+    assert session_cmd[:2] == ('/bin/sh', '-c')
+    assert '/opt/aidash/aidash-sandbox-tools browser session' in session_cmd[2]
     monkeypatch.setattr(execution_pod, 'SANDBOX_TOOLS', sandbox_binary())
     run = str(uuid4())
 
@@ -139,7 +140,62 @@ class BrowserEndpointTest(unittest.TestCase):
                 pods.call_browser({'run_id': RUN, 'tool': 'browser_snapshot', 'arguments': {}})
             self.assertEqual(caught.exception.code, 'browser_call_failed')
             [command] = calls
-            self.assertEqual(command[-6:-1], ['/opt/aidash/aidash-sandbox-tools', 'browser', 'ctl', 'call', RUN])
+            self.assertEqual(command[-4:-1], ['browser', 'call', RUN])
+
+    def test_incumbent_python_browser_survives_controller_replacement_for_export_and_stop(self):
+        # Simulate an incumbent Pod running the legacy Python browser wrapper without aidash-sandbox-tools.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            legacy_dir = root / 'legacy-browser'
+            legacy_dir.mkdir()
+            invocations = root / 'invocations.log'
+            (legacy_dir / 'ctl.py').write_text(
+                'import json, sys\n'
+                f'open({str(invocations)!r}, "a").write(" ".join(sys.argv[1:]) + "\\n")\n'
+                'action = sys.argv[1]\n'
+                'if action == "state":\n'
+                '    print(json.dumps({"storage_state": {"cookies": [{"name": "s", "value": "v"}]}}))\n'
+                'elif action == "cleanup":\n'
+                '    print(json.dumps({"cleaned": True}))\n'
+                'elif action == "call":\n'
+                '    sys.exit(1)\n'
+            )
+            orig_tools, orig_dir = execution_pod.SANDBOX_TOOLS, execution_pod.BROWSER_DIR
+            execution_pod.SANDBOX_TOOLS = str(root / 'missing-sandbox-tools')
+            execution_pod.BROWSER_DIR = str(legacy_dir)
+            try:
+                # Fresh controller instance replaces the prior controller while the incumbent Pod stays alive.
+                pods = controller(tmp)
+                link(pods, RECORD)
+                kube_calls = []
+
+                def exec_in_guest(arguments, data=None, timeout=45, check=True):
+                    kube_calls.append(arguments)
+                    idx = arguments.index('/bin/sh')
+                    result = subprocess.run(arguments[idx:], input=data, capture_output=True, timeout=5)
+                    return SimpleNamespace(returncode=result.returncode, stdout=result.stdout, stderr=result.stderr)
+
+                pods.backend.kube = exec_in_guest
+                stopped = []
+                pods.stop_background = lambda op: stopped.append(op)
+
+                # Failing tool call on incumbent Pod must not retry or duplicate the call.
+                with self.assertRaises(ExecutionPodError) as caught:
+                    pods.call_browser({'run_id': RUN, 'tool': 'browser_click', 'arguments': {}})
+                self.assertEqual(caught.exception.code, 'browser_call_failed')
+                self.assertEqual(len(kube_calls), 1)
+                self.assertEqual(invocations.read_text().splitlines(), [f'call {RUN} 120'])
+
+                # Storage state export and browser stop/cleanup both work against the incumbent Python wrapper.
+                exported = pods.browser_state(RUN)
+                self.assertEqual(exported, {'storage_state': {'cookies': [{'name': 's', 'value': 'v'}]}})
+                final_state = pods.stop_browser(RUN)
+                self.assertEqual(final_state, {'storage_state': {'cookies': [{'name': 's', 'value': 'v'}]}})
+                self.assertEqual(stopped, [OPERATION])
+                self.assertIn(f'cleanup {RUN}', invocations.read_text().splitlines())
+            finally:
+                execution_pod.SANDBOX_TOOLS = orig_tools
+                execution_pod.BROWSER_DIR = orig_dir
 
     def test_call_returns_content_and_error_flag_through_ctl(self):
         with tempfile.TemporaryDirectory() as tmp:

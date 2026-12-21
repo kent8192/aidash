@@ -75,11 +75,18 @@ def background_end_pending(record):
 PYTHON_STOP_SECONDS = 60
 RUN_SESSION_KINDS = frozenset(("python_session", "python_cell", "mcp_session"))
 BROWSER_SHM_BYTES = 512 << 20
+# Incumbent Pods retained across a Runner upgrade may still hold the legacy Python wrapper.
+BROWSER_DIR = '/opt/aidash/browser'
 SANDBOX_TOOLS = '/opt/aidash/aidash-sandbox-tools'
 
 
 def browser_command(action):
-    return (SANDBOX_TOOLS, 'browser', action)
+    # Select once inside the guest so incumbent Python browser Pods keep state export
+    # and cleanup working during drain without retrying a possibly completed call.
+    return ('/bin/sh', '-c',
+            f'if [ -x {SANDBOX_TOOLS} ]; then exec {SANDBOX_TOOLS} browser {action} "$@"; '
+            f'elif [ -f {BROWSER_DIR}/{action}.py ]; then exec python3 -I {BROWSER_DIR}/{action}.py "$@"; '
+            'else exit 127; fi', 'browser')
 
 
 HELPER_PYTHON = ['/.aidash-helpers/loader', '--library-path',

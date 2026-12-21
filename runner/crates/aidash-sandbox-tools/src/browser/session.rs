@@ -256,21 +256,7 @@ impl Children {
 			"--cdp-endpoint", format!("http://127.0.0.1:{cdp}"), "--output-dir", dir.join("out")]
 		});
 		self.spawn("mcp", bridge()?.args(["serve", &sock, &config.to_string()]))?;
-		self.wait(30, async || Path::new(&sock).exists()).await?;
-		let init = json!({
-			"jsonrpc":"2.0", "id":1, "method":"initialize",
-			"params":{"protocolVersion":"2025-06-18", "capabilities":{},
-			"clientInfo":{"name":"aidash-agent-browser","version":"1"}}
-		});
-		if mcp(run, init, 60).await?.get("result").is_none() {
-			return Err("MCP initialization failed".into());
-		}
-		mcp(
-			run,
-			json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
-			10,
-		)
-		.await?;
+		initialize_mcp(self, &sock, bridge).await?;
 		tokens::write(run, token, vnc)?;
 		report("ready")?;
 		let mut renewed = Instant::now();
@@ -284,6 +270,43 @@ impl Children {
 			}
 		}
 	}
+}
+
+async fn initialize_mcp(
+	children: &mut Children,
+	sock: &str,
+	mut make_bridge: impl FnMut() -> Result<Command>,
+) -> Result<()> {
+	// bind publishes the socket before listen. Poll only the non-mutating readiness
+	// command across both bridge ABIs, then send initialize exactly once.
+	children
+		.wait(30, async || {
+			let Ok(mut cmd) = make_bridge() else {
+				return false;
+			};
+			ping_bridge(&mut cmd, sock).await
+		})
+		.await?;
+	let init = json!({
+		"jsonrpc":"2.0", "id":1, "method":"initialize",
+		"params":{"protocolVersion":"2025-06-18", "capabilities":{},
+		"clientInfo":{"name":"aidash-agent-browser","version":"1"}}
+	});
+	if mcp_with(&mut make_bridge()?, sock, init, 60)
+		.await?
+		.get("result")
+		.is_none()
+	{
+		return Err("MCP initialization failed".into());
+	}
+	mcp_with(
+		&mut make_bridge()?,
+		sock,
+		json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+		10,
+	)
+	.await?;
+	Ok(())
 }
 
 pub async fn run(run: &str, dir: &Path) -> Result<()> {
@@ -319,4 +342,57 @@ fn slots_reclaim_on_close() {
 	assert_eq!(allocate(tmp.path()).unwrap().0, 1);
 	drop(lock);
 	assert_eq!(allocate(tmp.path()).unwrap().0, 0);
+}
+
+#[tokio::test]
+async fn delayed_listener_readiness_retries_ping_and_initializes_once() {
+	use std::os::unix::fs::PermissionsExt;
+	let tmp = tempfile::tempdir().unwrap();
+	let script = tmp.path().join("bridge.sh");
+	let count = tmp.path().join("pings");
+	let calls = tmp.path().join("calls");
+	fs::write(
+		&script,
+		format!(
+			"#!/bin/sh\nif [ \"$1\" = ping ]; then\n  n=$(cat \"{}\" 2>/dev/null || echo 0)\n  n=$((n + 1))\n  echo \"$n\" > \"{}\"\n  [ \"$n\" -ge 3 ] || exit 1\n  printf '{{\"ready\":true}}\\n'\n  exit 0\nfi\nif [ \"$1\" = call ]; then\n  read -r line\n  echo \"$line\" >> \"{}\"\n  printf '{{\"message\":{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{}}}}}}\\n'\n  exit 0\nfi\nexit 1\n",
+			count.display(),
+			count.display(),
+			calls.display(),
+		),
+	)
+	.unwrap();
+	fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+	let mut children = Children::default();
+	initialize_mcp(&mut children, "/tmp/unused.sock", || Ok(command(&script)))
+		.await
+		.unwrap();
+	assert_eq!(fs::read_to_string(&count).unwrap().trim(), "3");
+	let logged = fs::read_to_string(&calls).unwrap();
+	assert_eq!(logged.matches("\"initialize\"").count(), 1);
+	assert_eq!(logged.matches("\"notifications/initialized\"").count(), 1);
+}
+
+#[tokio::test]
+async fn lost_initialize_reply_does_not_retry_initialize() {
+	use std::os::unix::fs::PermissionsExt;
+	let tmp = tempfile::tempdir().unwrap();
+	let script = tmp.path().join("bridge.sh");
+	let calls = tmp.path().join("calls");
+	fs::write(
+		&script,
+		format!(
+			"#!/bin/sh\nif [ \"$1\" = ping ]; then\n  printf '{{\"ready\":true}}\\n'\n  exit 0\nfi\nif [ \"$1\" = call ]; then\n  read -r line\n  echo \"$line\" >> \"{}\"\n  exit 1\nfi\nexit 1\n",
+			calls.display(),
+		),
+	)
+	.unwrap();
+	fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+	let mut children = Children::default();
+	assert!(
+		initialize_mcp(&mut children, "/tmp/unused.sock", || Ok(command(&script)))
+			.await
+			.is_err()
+	);
+	let logged = fs::read_to_string(&calls).unwrap();
+	assert_eq!(logged.matches("\"initialize\"").count(), 1);
 }
