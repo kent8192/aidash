@@ -112,7 +112,7 @@ fn app_caller_scope_enforces_declared_effects_and_inline_script_records_only() {
 
 	let inline = AppCallerScope::inline_script(Uuid::now_v7(), None, None);
 	assert!(inline.require_records_read().is_ok());
-	assert!(inline.require_records_write().is_ok());
+	assert!(inline.require_records_write().is_err());
 	assert!(inline.require_notify().is_err());
 	for kind in AidashDataKind::ALL {
 		assert!(inline.require_aidash(kind).is_err());
@@ -127,6 +127,7 @@ fn app_caller_scope_enforces_declared_effects_and_inline_script_records_only() {
 		placement: None,
 		placement_settings: json!({}),
 		declared_effects: DeclaredEffects::new([
+			DeclaredEffect::RecordsWrite,
 			DeclaredEffect::Aidash(AidashDataKind::Tasks),
 			DeclaredEffect::Notify,
 		]),
@@ -139,6 +140,8 @@ fn app_caller_scope_enforces_declared_effects_and_inline_script_records_only() {
 	.into_scope();
 	assert!(forged.require_aidash(AidashDataKind::Tasks).is_err());
 	assert!(forged.require_notify().is_err());
+	assert!(forged.require_records_read().is_ok());
+	assert!(forged.require_records_write().is_err());
 
 	let scoped = AppTokenClaims {
 		tenant: "acme".into(),

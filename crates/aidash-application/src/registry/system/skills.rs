@@ -88,7 +88,9 @@ pub fn definitions() -> Result<Vec<Entry>> {
 
 /// Pinned version and SHA-256 digest of the Track 2D `configuring-apps-and-scripts`
 /// files (`SKILL.md` plus sorted chapter files, each framed as `<name>\0<bytes>\0`).
+#[cfg(test)]
 pub const CONFIGURING_APPS_AND_SCRIPTS_DIGEST_VERSION: &str = "1.0.0";
+#[cfg(test)]
 pub const CONFIGURING_APPS_AND_SCRIPTS_DIGEST: &str =
 	"9eb31750f1081614c729fad4531d8904ab095b2265d39597efd461031ffc6d61";
 

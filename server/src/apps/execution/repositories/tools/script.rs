@@ -67,7 +67,7 @@ fn validate_script_kind(kind: &'static str) -> Result<()> {
 
 /// Issues a fresh per-command credential stored only as a SHA-256 digest in
 /// `workload_egress_credentials`, **explicitly bypassing** `#1822` `RunCredentials`.
-pub(crate) async fn issue_command_credential(
+pub async fn issue_command_credential(
 	store: &Store,
 	request: CommandCredentialRequest<'_>,
 ) -> Result<String> {
@@ -105,11 +105,7 @@ pub(crate) async fn issue_command_credential(
 }
 
 /// Revokes a single per-command credential by its raw token digest on command exit/cancel.
-pub(crate) async fn revoke_command_credential(
-	store: &Store,
-	tenant: &str,
-	token: &str,
-) -> Result<bool> {
+pub async fn revoke_command_credential(store: &Store, tenant: &str, token: &str) -> Result<bool> {
 	let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes()));
 	let mut tx = store.pool.begin(&TenancyScope::tenant(tenant)?).await?;
 	let affected = native::query(
@@ -129,13 +125,12 @@ pub(crate) async fn revoke_command_credential(
 	Ok(affected > 0)
 }
 
-/// Revokes all script command credentials bound to `invocation_id` on command exit/cancel.
-pub(crate) async fn revoke_invocation_credentials(
-	store: &Store,
+/// Revokes all script command credentials bound to `invocation_id` inside an existing transaction.
+pub(crate) async fn revoke_invocation_credentials_in(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	tenant: &str,
 	invocation_id: Uuid,
 ) -> Result<u64> {
-	let mut tx = store.pool.begin(&TenancyScope::tenant(tenant)?).await?;
 	let affected = native::query(
 		&Query::delete()
 			.from_table(Alias::new("workload_egress_credentials"))
@@ -149,6 +144,17 @@ pub(crate) async fn revoke_invocation_credentials(
 	.execute(&mut *tx)
 	.await?
 	.rows_affected();
+	Ok(affected)
+}
+
+/// Revokes all script command credentials bound to `invocation_id` on command exit/cancel.
+pub async fn revoke_invocation_credentials(
+	store: &Store,
+	tenant: &str,
+	invocation_id: Uuid,
+) -> Result<u64> {
+	let mut tx = store.pool.begin(&TenancyScope::tenant(tenant)?).await?;
+	let affected = revoke_invocation_credentials_in(tx.as_mut(), tenant, invocation_id).await?;
 	tx.commit().await?;
 	Ok(affected)
 }
@@ -214,7 +220,7 @@ fn bounded_expiry(credential_expires: Option<i64>) -> DateTime<Utc> {
 /// credentials with `Error::Forbidden`. Only active `SCRIPT_COMMAND` and
 /// `INLINE_SCRIPT` credentials are admitted, receiving a short-lived signed
 /// [`AppTokenClaims`] bearer token under 512 bytes.
-pub(crate) async fn admit_app_api(
+pub async fn admit_app_api(
 	store: &Store,
 	signing_key: &[u8],
 	credential: &str,
@@ -335,7 +341,7 @@ pub(crate) async fn admit_app_api(
 			let task_id: Uuid = run_row.try_get("task_id")?;
 			let duty_id: Option<Uuid> = native::query_scalar(
 				&Query::select()
-					.column(Alias::new("duty_id"))
+					.column(Alias::new("started_by_duty"))
 					.from(Alias::new("tasks"))
 					.and_where(Expr::col("tenant").eq(Expr::value(tenant.as_str())))
 					.and_where(Expr::col("id").eq(Expr::value(task_id)))
@@ -344,8 +350,7 @@ pub(crate) async fn admit_app_api(
 			.scalar_optional(&mut *tx)
 			.await?
 			.flatten();
-			let records_only =
-				DeclaredEffects::new([DeclaredEffect::RecordsRead, DeclaredEffect::RecordsWrite]);
+			let records_only = DeclaredEffects::new([DeclaredEffect::RecordsRead]);
 			(
 				node,
 				Some(task_id),

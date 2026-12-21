@@ -80,16 +80,63 @@ pub async fn record_run_aidash_read(
 	node: Option<&str>,
 	kind: &str,
 ) -> Result<()> {
+	record_source(tx, tenant, run_id, node, kind, AppSource::Node).await
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum AppSource {
+	Node,
+	NodeAdminister,
+	Viewer(String),
+	Decision {
+		id: Uuid,
+		kind: String,
+	},
+	Budget(Uuid),
+	Duty(Uuid),
+	DriveVersion(Uuid),
+	DriveSnapshot {
+		id: Uuid,
+		version: i64,
+		visibility: String,
+	},
+	Agent {
+		id: String,
+		version: String,
+	},
+}
+
+pub(super) async fn record_source(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	run_id: Uuid,
+	node: Option<&str>,
+	kind: &str,
+	source: AppSource,
+) -> Result<()> {
 	let mut query = Query::insert();
 	query
 		.into_table(Alias::new("app_run_reads"))
-		.columns(["id", "tenant", "run_id", "node", "kind", "created_at"].map(Alias::new))
+		.columns(
+			[
+				"id",
+				"tenant",
+				"run_id",
+				"node",
+				"kind",
+				"source",
+				"created_at",
+			]
+			.map(Alias::new),
+		)
 		.values_panic([
 			IntoValue::into_value(Uuid::now_v7()),
 			IntoValue::into_value(tenant),
 			IntoValue::into_value(run_id),
 			IntoValue::into_value(node),
 			IntoValue::into_value(kind),
+			IntoValue::into_value(serde_json::to_string(&source)?),
 			IntoValue::into_value(Utc::now()),
 		])
 		.on_conflict(OnConflict::new().do_nothing());
@@ -101,17 +148,13 @@ pub async fn record_run_aidash_read(
 }
 
 /// Re-checks every Aidash data read recorded under `run` against the current reader (#1866 d4, d14).
-///
-/// Returns `false` if any Node read recorded for `run` is deleted, missing, or no longer
-/// readable (`node.read`) by the caller.
 pub(crate) async fn app_reads_visible(access: &mut Access, run_id: Uuid) -> Result<bool> {
 	let tenant = access.identity.tenant.clone();
 	let (sql, values) = Query::select()
-		.column(Alias::new("node"))
+		.columns(["node", "source"].map(Alias::new))
 		.from(Alias::new("app_run_reads"))
 		.and_where(Expr::col("tenant").eq(Expr::value(&tenant)))
 		.and_where(Expr::col("run_id").eq(Expr::value(run_id)))
-		.and_where(Expr::col("node").is_not_null())
 		.build(PostgresQueryBuilder);
 	let rows = access
 		.tx
@@ -119,14 +162,29 @@ pub(crate) async fn app_reads_visible(access: &mut Access, run_id: Uuid) -> Resu
 		.await
 		.map_err(framework)?;
 	let mut nodes = std::collections::BTreeSet::new();
+	let mut sources = std::collections::BTreeSet::new();
 	for row in rows {
 		let data = reinhardt::db::orm::QueryRow::from_backend_row(row).data;
-		if let Some(node) = data.get("node").and_then(serde_json::Value::as_str) {
-			nodes.insert(node.to_owned());
+		let node = data
+			.get("node")
+			.and_then(serde_json::Value::as_str)
+			.map(str::to_owned);
+		if let Some(name) = &node {
+			nodes.insert(name.clone());
+		}
+		let Some(source) = data
+			.get("source")
+			.and_then(serde_json::Value::as_str)
+			.and_then(|raw| serde_json::from_str::<AppSource>(raw).ok())
+		else {
+			return Ok(false);
+		};
+		if source != AppSource::Node {
+			sources.insert((node, source));
 		}
 	}
-	for node in nodes {
-		let Ok(node_name) = NodeName::parse(&node) else {
+	for node in &nodes {
+		let Ok(node_name) = NodeName::parse(node) else {
 			return Ok(false);
 		};
 		let resource = match access.node_resource(&node_name).await {
@@ -138,5 +196,5 @@ pub(crate) async fn app_reads_visible(access: &mut Access, run_id: Uuid) -> Resu
 			return Ok(false);
 		}
 	}
-	Ok(true)
+	super::aidash_data::sources_visible(access, &nodes, sources).await
 }

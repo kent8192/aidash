@@ -203,6 +203,8 @@ type Search = {
   tenant?: string;
   node?: string;
   request?: string;
+  approval?: string;
+  duty?: string;
 };
 type BrowserSession = {
   id: string;
@@ -636,6 +638,13 @@ function Dashboard({
     enabled: connected && subjectTenant !== null,
   });
   const [queueOpen, setQueueOpen] = useState(false);
+  const [dismissedApproval, setDismissedApproval] = useState<string>();
+  const approval =
+    route.section === "trust" ? location.search.approval : undefined;
+  const linkedApproval =
+    approval && approval !== dismissedApproval
+      ? inbox.pending?.find((item) => item.id === approval)
+      : undefined;
   const discovery = useQuery({
     ...discoveryQuery(current),
     enabled: connected && !nodes.pending,
@@ -1351,9 +1360,25 @@ function Dashboard({
             error: humanPages.error,
             load: humanPages.loadMore,
           }}
-          inbox={inbox}
-          queueOpen={queueOpen}
-          setQueueOpen={setQueueOpen}
+          inbox={
+            linkedApproval
+              ? {
+                  ...inbox,
+                  pending: [
+                    linkedApproval,
+                    ...(inbox.pending ?? []).filter(
+                      (item) => item.id !== linkedApproval.id,
+                    ),
+                  ],
+                }
+              : inbox
+          }
+          queueOpen={queueOpen || !!linkedApproval}
+          setQueueOpen={(open) => {
+            if (!open && linkedApproval)
+              setDismissedApproval(linkedApproval.id);
+            setQueueOpen(open);
+          }}
           selectDecision={({ request, node }) =>
             visit({
               kind: "human",
@@ -1774,6 +1799,8 @@ const rootRoute = createRootRoute({
     tenant: typeof search.tenant === "string" ? search.tenant : undefined,
     node: typeof search.node === "string" ? search.node : undefined,
     request: typeof search.request === "string" ? search.request : undefined,
+    approval: typeof search.approval === "string" ? search.approval : undefined,
+    duty: typeof search.duty === "string" ? search.duty : undefined,
   }),
 });
 const indexRoute = createRoute({ getParentRoute: () => rootRoute, path: "/" });

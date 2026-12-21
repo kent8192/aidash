@@ -6,7 +6,8 @@
 
 use super::super::repositories::script_tools::{
 	InvocationRecord, NewInvocation, ScriptToolDependency, ScriptToolTestReceipt,
-	StartInvocationOutcome, list_dependencies, list_invocations, list_tests, start_invocation,
+	StartInvocationOutcome, all_tests_passed, list_dependencies, list_invocations, list_tests,
+	start_invocation,
 };
 use crate::authorization::{access::Access, catalog, identity::Actor};
 use crate::federation::Federation;
@@ -21,6 +22,7 @@ use aidash_domain::tool::providers::ToolDescriptor;
 use aidash_domain::tool::script::{ScriptLanguage, ScriptReplay, parse_declared_effects};
 use chrono::Utc;
 use reinhardt::http::ViewResult;
+use reinhardt::query::{ExprTrait, QueryStatementBuilder};
 use reinhardt::{Path, Query, Response, StatusCode, get, post};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -220,7 +222,7 @@ pub async fn tests(
 			let entry = catalog::entry(&mut access, &reference, "registry.read").await?;
 			let _ = extract_script_definition(&entry)?;
 			let receipts = list_tests(&mut **access.tx, &tenant, &id, &version).await?;
-			let all_passed = !receipts.is_empty() && receipts.iter().all(|receipt| receipt.passed);
+			let all_passed = all_tests_passed(&receipts);
 			Ok(ScriptTestsResponse {
 				id,
 				version,
@@ -400,7 +402,7 @@ pub async fn try_script(
 							"script_invocation_id": record.id,
 							"script_tool_id": id,
 							"script_tool_version": version,
-							"output_schema": def.output_schema,
+							"script_output_schema": def.output_schema,
 						}),
 						dependencies: vec![],
 						parent_id: None,

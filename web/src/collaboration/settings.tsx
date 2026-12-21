@@ -858,6 +858,7 @@ export function Configuration({
                 data={data}
                 key={`${data.node.id}:${data.access.tenant}:${data.access.subject}`}
                 scope={{ kind: "mine" }}
+                initialDuty={link.get("duty")}
                 administrator={can("duty.administer")}
               />
             ) : (

@@ -62,6 +62,7 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("run_id", FieldType::Uuid).with_not_null(true),
 				ColumnDefinition::new("node", FieldType::Text),
 				ColumnDefinition::new("kind", FieldType::Text).with_not_null(true),
+				ColumnDefinition::new("source", FieldType::Text).with_not_null(true),
 				ColumnDefinition::new("created_at", FieldType::TimestampTz).with_not_null(true),
 			],
 			constraints: vec![
@@ -95,6 +96,7 @@ pub(super) fn migration() -> Migration {
 				"tenant".into(),
 				"run_id".into(),
 				"kind".into(),
+				"source".into(),
 				"node".into(),
 			],
 			unique: true,
@@ -108,7 +110,12 @@ pub(super) fn migration() -> Migration {
 		.add_operation(Operation::CreateNamedIndex {
 			table: "app_run_reads".into(),
 			name: "app_run_reads_unique_tenant".into(),
-			columns: vec!["tenant".into(), "run_id".into(), "kind".into()],
+			columns: vec![
+				"tenant".into(),
+				"run_id".into(),
+				"kind".into(),
+				"source".into(),
+			],
 			unique: true,
 			index_type: Some(IndexType::BTree),
 			where_clause: Some("(node IS NULL)".into()),

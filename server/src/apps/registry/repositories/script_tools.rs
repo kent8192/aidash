@@ -413,14 +413,8 @@ pub(crate) async fn list_tests(
 }
 
 /// Returns true only when at least one example test receipt exists and all passed.
-pub(crate) async fn all_tests_passed(
-	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	tool_id: &str,
-	tool_version: &str,
-) -> Result<bool> {
-	let receipts = list_tests(tx, tenant, tool_id, tool_version).await?;
-	Ok(!receipts.is_empty() && receipts.iter().all(|receipt| receipt.passed))
+pub(crate) fn all_tests_passed(receipts: &[ScriptToolTestReceipt]) -> bool {
+	!receipts.is_empty() && receipts.iter().all(|receipt| receipt.passed)
 }
 
 async fn lock_idempotency_key(
@@ -591,41 +585,6 @@ pub(crate) async fn list_invocations(
 	.iter()
 	.map(invocation_from_row)
 	.collect()
-}
-
-/// Updates the recorded runtime `image_digest` for an active invocation before
-/// or as execution begins (for example, once the Execution Pod reports its digest).
-pub(crate) async fn update_image_digest(
-	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	id: Uuid,
-	image_digest: &str,
-) -> Result<InvocationRecord> {
-	if image_digest.trim().is_empty() || image_digest.contains('\0') {
-		return Err(Error::Invalid(
-			"image_digest must be non-empty without NUL".into(),
-		));
-	}
-	let affected = native::query(
-		&Query::update()
-			.table(Alias::new("script_tool_invocations"))
-			.value_expr(Alias::new("image_digest"), Expr::value(image_digest))
-			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.and_where(Expr::col("status").eq(Expr::value(InvocationStatus::Running.as_str())))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await?
-	.rows_affected();
-	if affected == 0 {
-		return Err(Error::Conflict(format!(
-			"invocation {id} is missing or no longer running"
-		)));
-	}
-	get_invocation(tx, tenant, id)
-		.await?
-		.ok_or_else(|| Error::NotFound(format!("script tool invocation {id}")))
 }
 
 /// Transitions a `running` invocation into a terminal status (`succeeded`,

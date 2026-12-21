@@ -63,6 +63,8 @@ pub struct AppRunReadRow {
 	pub node: Option<String>,
 	#[field(field_type = "text")]
 	pub kind: String,
+	#[field(field_type = "text")]
+	pub source: String,
 	#[field]
 	pub created_at: DateTime<Utc>,
 }
