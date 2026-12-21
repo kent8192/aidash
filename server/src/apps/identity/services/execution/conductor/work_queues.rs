@@ -45,7 +45,7 @@ use aidash_domain::topology::journal::{
 	Refusal as JournalRefusal, Route,
 };
 use aidash_domain::{
-	Run, Task, TaskStatus,
+	Run, Task, TaskStatus, TeamActionOutcome, ToolOutcome, WorkReturnOutcome,
 	budgets::Gate,
 	deliverable::Completion,
 	goal::{TaskOutcome, Verdict},
@@ -1582,11 +1582,11 @@ pub(crate) async fn enqueue(
 		"enqueued": added.len(),
 		"dispatched": dispatched.len(),
 		"child_tasks": dispatched,
-		"team_wait": is_final,
 	});
-	if is_final {
-		response["wait_seconds"] = json!(3600);
-	}
+	ToolOutcome::TeamAction(TeamActionOutcome::Enqueued {
+		final_wave: is_final,
+	})
+	.write_receipt(&mut response);
 	Ok(response)
 }
 
@@ -3916,7 +3916,7 @@ async fn participate_in_item_inner(
 			}
 			deliver_pending_item_work(access, f, state, run, &queue_name, &item_id).await?;
 		}
-		return Ok(json!(receipt));
+		return Ok(ToolOutcome::IndependentReading(receipt).receipt());
 	}
 	let text = input
 		.get(if op == "topology_request" {
@@ -3945,7 +3945,7 @@ async fn participate_in_item_inner(
 		&& let Some(question) = input.get("question").filter(|value| !value.is_null())
 	{
 		let mut output = super::nodes::reply(access, run, question, text, None).await?;
-		output["team_wait"] = json!(true);
+		ToolOutcome::TeamAction(TeamActionOutcome::NodeQuestionAnswered).write_receipt(&mut output);
 		output["status"] = json!("returned");
 		journal_item_participant_updated(
 			&f.store,
@@ -3985,10 +3985,9 @@ async fn participate_in_item_inner(
 			)
 			.await?;
 		}
-		return Ok(json!(aidash_domain::TeamWaitReceipt::action(
-			Some("requested"),
-			true
-		)));
+		let mut output = ToolOutcome::TeamAction(TeamActionOutcome::TopologyRequested).receipt();
+		output["status"] = json!("requested");
+		return Ok(output);
 	}
 
 	// A link belongs to one execution, even when two items name the same Thread.
@@ -4292,7 +4291,8 @@ async fn participate_in_item_inner(
 				None
 			};
 			deliver_pending_item_work(access, f, state, run, &queue_name, &item_id).await?;
-			let mut out = json!(aidash_domain::TeamWaitReceipt::action(Some("asked"), true));
+			let mut out = ToolOutcome::TeamAction(TeamActionOutcome::Asked).receipt();
+			out["status"] = json!("asked");
 			out["request_id"] = json!(req_id);
 			if let Some(job_id) = drive_job {
 				out["drive_archive"] = json!({"job_id": job_id, "status": "pending"});
@@ -4311,10 +4311,9 @@ async fn participate_in_item_inner(
 						record_progress_output(prog, origin, who, text.to_owned());
 					});
 				}
-				return Ok(json!({
-					"status": "continued",
-					"team_wait": false,
-				}));
+				let mut out = ToolOutcome::WorkReturn(WorkReturnOutcome::Continued).receipt();
+				out["status"] = json!("continued");
+				return Ok(out);
 			}
 
 			let req_id = input
@@ -4469,10 +4468,10 @@ async fn participate_in_item_inner(
 				None
 			};
 			deliver_pending_item_work(access, f, state, run, &queue_name, &item_id).await?;
-			let mut out = json!(aidash_domain::TeamWaitReceipt {
-				wait_seconds: Some(3600),
-				..aidash_domain::TeamWaitReceipt::action(Some("returned"), !more)
-			});
+			// A Participant that still holds requests goes on at once (ADR 0240
+			// defect #7); only one with nothing left parks on its team.
+			let mut out = ToolOutcome::WorkReturn(WorkReturnOutcome::returned(more)).receipt();
+			out["status"] = json!("returned");
 			if let Some(job_id) = drive_job {
 				out["drive_archive"] = json!({"job_id": job_id, "status": "pending"});
 			}
@@ -4753,7 +4752,9 @@ async fn participate_in_item_inner(
 				None
 			};
 			deliver_pending_item_work(access, f, state, run, &queue_name, &item_id).await?;
-			let mut out = json!(aidash_domain::TeamWaitReceipt::action(Some("passed"), true));
+			let mut out =
+				ToolOutcome::TeamAction(TeamActionOutcome::Passed { holds_more: false }).receipt();
+			out["status"] = json!("passed");
 			if let Some(job_id) = drive_job {
 				out["drive_archive"] = json!({"job_id": job_id, "status": "pending"});
 			}
@@ -4825,10 +4826,9 @@ async fn participate_in_item_inner(
 					.ok_or(Error::Forbidden)?;
 			}
 			deliver_pending_item_work(access, f, state, run, &queue_name, &item_id).await?;
-			Ok(json!({
-				"status": "noted",
-				"team_wait": false,
-			}))
+			let mut out = ToolOutcome::TeamAction(TeamActionOutcome::Noted).receipt();
+			out["status"] = json!("noted");
+			Ok(out)
 		}
 		_ => Err(Error::Forbidden),
 	}
@@ -4843,7 +4843,7 @@ pub(super) async fn answer_external_item_request(
 	who: &str,
 	target: &teams::ExternalItemTarget,
 	text: &str,
-) -> Result<Value> {
+) -> Result<(Value, WorkReturnOutcome)> {
 	let id = &target.request_id;
 	let doc = state
 		.runtime
@@ -4894,14 +4894,13 @@ pub(super) async fn answer_external_item_request(
 	deliver_pending_item_work(access, f, state, run, &target.queue, &target.item).await?;
 	let more = !state.runtime.work.held_requests(who).is_empty()
 		|| holds_external_item_request(&state.runtime, who);
-	Ok(reply_result(id, more))
+	let outcome = WorkReturnOutcome::returned(more);
+	Ok((reply_result(id, outcome), outcome))
 }
 
-fn reply_result(request_id: &str, more: bool) -> Value {
-	let mut output = json!(aidash_domain::TeamWaitReceipt::action(
-		Some("returned"),
-		!more
-	));
+fn reply_result(request_id: &str, outcome: WorkReturnOutcome) -> Value {
+	let mut output = ToolOutcome::WorkReturn(outcome).receipt();
+	output["status"] = json!("returned");
 	output["sent"] = json!(true);
 	output["request_id"] = json!(request_id);
 	output

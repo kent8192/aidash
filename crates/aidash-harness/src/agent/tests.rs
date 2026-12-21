@@ -6504,6 +6504,50 @@ fn team_wait_never_infers_acceptance(
 	);
 }
 
+/// ADR 0240 defect #7: a `work_return` that answers one request while the
+/// Participant still holds more goes on at once. Neither the typed receipt nor
+/// the legacy `team_wait: false` + `wait_seconds: 3600` override parks it in a
+/// 300 or 3600 second Task Wait.
+#[rstest]
+#[case::typed(ToolOutcome::WorkReturn(WorkReturnOutcome::MoreHeldWork).receipt())]
+#[case::legacy_override(json!({"team_wait": false, "wait_seconds": 3600}))]
+#[tokio::test]
+async fn work_return_with_more_held_work_continues_without_waiting(
+	mut fixture: Fixture,
+	#[case] mut receipt: Value,
+) {
+	receipt["status"] = json!("returned");
+	let tool = Scripted::new(
+		ToolSpec {
+			name: "work_return".into(),
+			description: "Team action".into(),
+			parameters: json!({"type":"object"}),
+		},
+		"work_return",
+	);
+	*tool.outputs.lock().unwrap() = [receipt.clone()].into();
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.custom
+		.insert("work_return".into(), tool.clone());
+	respond(
+		&mut fixture.run,
+		vec![call(
+			"call-1",
+			"work_return",
+			json!({"content": "first answer"}),
+		)],
+	);
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(tool.invocations(), 1);
+	assert_ne!(fixture.run.phase(), RunPhase::Waiting, "{receipt}");
+	assert!(!fixture.run.recovery.team_wait);
+	assert!(fixture.run.context.events().any(|event| matches!(
+		event,
+		ContextEvent::Tool { call, .. } if call.name == "work_return"
+	)));
+}
+
 #[rstest]
 #[case::return_deadline("work_return", "returned", false)]
 #[case::pass_before_deadline("pass", "passed", true)]
@@ -6523,7 +6567,13 @@ async fn team_wait_reports_the_committed_action_and_wake_reason(
 		},
 		name,
 	);
-	let mut receipt = json!(TeamWaitReceipt::action(Some(status), true));
+	let outcome = match name {
+		"work_return" => ToolOutcome::WorkReturn(WorkReturnOutcome::ReturnedIdle),
+		"pass" => ToolOutcome::TeamAction(TeamActionOutcome::Passed { holds_more: false }),
+		_ => ToolOutcome::TeamAction(TeamActionOutcome::Asked),
+	};
+	let mut receipt = outcome.receipt();
+	receipt["status"] = json!(status);
 	receipt["private"] = json!("not for replay");
 
 	*tool.outputs.lock().unwrap() = [receipt].into();
@@ -9459,7 +9509,8 @@ async fn handoff_waits_for_its_entry_point_without_inference(
 ) {
 	let child = Uuid::new_v4();
 	let handoff = Scripted::core_descriptor(operation);
-	*handoff.outputs.lock().unwrap() = [HandoffReceipt::Single { task_id: child }.output()].into();
+	*handoff.outputs.lock().unwrap() =
+		[ToolOutcome::Handoff(HandoffOutcome::Single { task_id: child }).receipt()].into();
 	let backend = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	backend.custom.insert(operation.into(), handoff);
 	if operation == "goal_propose" {

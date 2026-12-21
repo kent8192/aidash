@@ -1019,6 +1019,37 @@ def check_conductor_queue_writes(root):
     return errors
 
 
+HOST_RECEIPT_CONTINUATION_KEY = re.compile(r'"(?:team_wait|wait_seconds)"')
+
+
+def check_host_receipt_continuations(root):
+    """Host tool receipts announce continuations only through typed domain outcomes (ADR 0240 §4).
+
+    A raw `"team_wait"` / `"wait_seconds"` key in a conductor receipt builder let a
+    handler contradict itself (`team_wait: false` with `wait_seconds: 3600`, or
+    `wait_seconds: 0`) and park a Participant that still had work (defects #7, #8).
+    Receipts must come from `ToolOutcome::receipt` / `write_receipt`. Tool-call
+    arguments outside the conductor (such as the harness's operation polling with
+    `wait_seconds: 0`) are not receipts and stay out of scope.
+    """
+    sources = list(_conductor_production_sources(root))
+    parent = root / f"{CONDUCTOR_DIR}.rs"
+    if parent.exists():
+        sources.append(("", _strip_cfg_test_items(_strip_comments(parent.read_text()))))
+    errors = []
+    for rel, cleaned in sources:
+        if rel.endswith("_tests.rs") or "/tests/" in f"/{rel}":
+            continue
+        name = f"{CONDUCTOR_DIR}/{rel}" if rel else f"{CONDUCTOR_DIR}.rs"
+        for match in HOST_RECEIPT_CONTINUATION_KEY.finditer(cleaned):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{name}:{line}: do not write {match.group()} into a host tool receipt; derive it "
+                "from a typed aidash_domain::ToolOutcome (receipt / write_receipt) (ADR 0240 §4)"
+            )
+    return errors
+
+
 def check_conductor_task_sql(root):
     """Task status under conductor/ must not be updated via raw SQL or SeaQuery (#1732)."""
     errors = []
@@ -2114,6 +2145,7 @@ CHECKS = {
     "conductor-queue-writes": check_conductor_queue_writes,
     "conductor-task-sql": check_conductor_task_sql,
     "conductor-effect-applier": check_conductor_effect_applier,
+    "host-receipt-continuations": check_host_receipt_continuations,
 
 
     "journal-replay": check_journal_replay,

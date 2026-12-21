@@ -5,6 +5,7 @@ use aidash_domain::{
 	entities::*,
 	model::ModelConfig,
 	tool::{Continuation, ResultFitting, ToolContract, ToolUseMode, builtin_contract},
+	wait::{BoundedWaitSeconds, ToolContinuation, WaitReceipt},
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -948,59 +949,62 @@ pub fn response_epoch(revision: i64, step: i32) -> i64 {
 	revision.saturating_add(i64::from(step)).saturating_add(1)
 }
 
-pub enum FrameworkResult {
-	Ordinary,
-	Approval(Uuid),
-	Human(Uuid),
-	Wait(i64),
-	Operation { id: Uuid, seconds: i64 },
-}
-
-impl FrameworkResult {
-	pub fn decode(contract: &ToolContract, output: &Value, input: &Value) -> Result<Self> {
-		#[derive(serde::Deserialize)]
-		struct ApprovalView {
-			approval_id: Uuid,
+/// Read what a tool result directs the Run to do next (ADR 0240 §4).
+///
+/// An approval the call raised always wins. Otherwise the contract's declared
+/// continuation decides; a `Continuation::Wait` result is read under the
+/// `receipt` contract of the call, so a team receipt can never become a Task
+/// Wait and no receipt without a positive wait length suspends the Run.
+pub fn decode_continuation(
+	contract: &ToolContract,
+	output: &Value,
+	input: &Value,
+	receipt: WaitReceipt,
+) -> Result<ToolContinuation> {
+	#[derive(serde::Deserialize)]
+	struct ApprovalView {
+		approval_id: Uuid,
+	}
+	#[derive(serde::Deserialize)]
+	struct HumanView {
+		human_request_id: Option<Uuid>,
+	}
+	#[derive(serde::Deserialize)]
+	#[serde(rename_all = "snake_case")]
+	enum FrameworkStatus {
+		ApprovalRequired,
+		#[serde(other)]
+		Other,
+	}
+	let status = output
+		.get("status")
+		.cloned()
+		.and_then(|value| serde_json::from_value::<FrameworkStatus>(value).ok());
+	if matches!(status, Some(FrameworkStatus::ApprovalRequired)) {
+		let view: ApprovalView = serde_json::from_value(output.clone())
+			.map_err(|_| Error::Invalid("approval result is missing a valid ID".into()))?;
+		return Ok(ToolContinuation::AwaitApproval {
+			approval_id: view.approval_id,
+		});
+	}
+	match contract.behavior.continuation {
+		Continuation::Human => {
+			let view: HumanView = serde_json::from_value(output.clone())?;
+			Ok(view
+				.human_request_id
+				.map_or(ToolContinuation::Continue, |request_id| {
+					ToolContinuation::AwaitHuman { request_id }
+				}))
 		}
-		#[derive(serde::Deserialize)]
-		struct HumanView {
-			human_request_id: Option<Uuid>,
-		}
-		#[derive(serde::Deserialize)]
-		struct WaitView {
-			wait_seconds: Option<i64>,
-		}
-		#[derive(serde::Deserialize)]
-		#[serde(rename_all = "snake_case")]
-		enum FrameworkStatus {
-			ApprovalRequired,
-			#[serde(other)]
-			Other,
-		}
-		let status = output
-			.get("status")
-			.cloned()
-			.and_then(|value| serde_json::from_value::<FrameworkStatus>(value).ok());
-		if matches!(status, Some(FrameworkStatus::ApprovalRequired)) {
-			let view: ApprovalView = serde_json::from_value(output.clone())
-				.map_err(|_| Error::Invalid("approval result is missing a valid ID".into()))?;
-			return Ok(Self::Approval(view.approval_id));
-		}
-		match contract.behavior.continuation {
-			Continuation::Human => {
-				let view: HumanView = serde_json::from_value(output.clone())?;
-				Ok(view.human_request_id.map_or(Self::Ordinary, Self::Human))
-			}
-			Continuation::Wait => {
-				let view: WaitView = serde_json::from_value(output.clone())?;
-				Ok(view.wait_seconds.map_or(Self::Ordinary, Self::Wait))
-			}
-			Continuation::Operation => {
-				let active = matches!(
-					output["status"].as_str(),
-					Some("prepared" | "submitted" | "running" | "cancelling")
-				);
-				let default_wait = if contract.authorization.requirements.contains(
+		Continuation::Wait => ToolContinuation::decode_wait_receipt(receipt, output)
+			.map_err(|error| Error::Invalid(error.to_string())),
+		Continuation::Operation => {
+			let active = matches!(
+				output["status"].as_str(),
+				Some("prepared" | "submitted" | "running" | "cancelling")
+			);
+			let default_wait =
+				if contract.authorization.requirements.contains(
 					&aidash_domain::tool::AuthorizationRequirement::ExternalAgentDirection,
 				) {
 					5
@@ -1009,25 +1013,26 @@ impl FrameworkResult {
 				} else {
 					300
 				};
-				let seconds = i64::try_from(
-					input["wait_seconds"]
-						.as_u64()
-						.unwrap_or(default_wait)
-						.min(3600),
-				)
-				.expect("bounded wait");
-				if active && seconds > 0 {
-					let id =
-						serde_json::from_value(output["operation_id"].clone()).map_err(|_| {
+			let seconds = input["wait_seconds"]
+				.as_u64()
+				.unwrap_or(default_wait)
+				.min(3600);
+			match BoundedWaitSeconds::try_new(seconds) {
+				// Zero seconds asks not to wait for the command at all.
+				Ok(poll_after) if active => {
+					let operation_id = serde_json::from_value(output["operation_id"].clone())
+						.map_err(|_| {
 							Error::Invalid("operation result is missing a valid ID".into())
 						})?;
-					Ok(Self::Operation { id, seconds })
-				} else {
-					Ok(Self::Ordinary)
+					Ok(ToolContinuation::AwaitOperation {
+						operation_id,
+						poll_after,
+					})
 				}
+				_ => Ok(ToolContinuation::Continue),
 			}
-			_ => Ok(Self::Ordinary),
 		}
+		_ => Ok(ToolContinuation::Continue),
 	}
 }
 /// Return a complete UTF-8 prefix, including one character when the byte quota is tiny.

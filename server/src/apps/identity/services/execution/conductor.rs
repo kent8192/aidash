@@ -1186,10 +1186,15 @@ impl WorkerAuthority {
 		}
 		if !failed_dispatches.is_empty() {
 			output["dispatch_failures"] = json!(failed_dispatches);
-			output["team_wait"] = json!(false);
-			if let Some(output) = output.as_object_mut() {
-				output.remove("wait_seconds");
+			// The caller stays awake to handle the failed dispatches.
+			if participant {
+				aidash_domain::ToolOutcome::TeamAction(
+					aidash_domain::TeamActionOutcome::DispatchFailed,
+				)
+			} else {
+				aidash_domain::ToolOutcome::Handoff(aidash_domain::HandoffOutcome::DispatchFailed)
 			}
+			.write_receipt(&mut output);
 		}
 		if participant && matches!(op, "pass" | "work_return") {
 			// The tool receipt is already committed. Release the authority
@@ -1691,16 +1696,18 @@ async fn team_operation(
 		if let Some(state) = saved(access, run.thread_id).await?
 			&& state.is_team()
 		{
-			output["team_tasks"] = json!(
-				state
+			// Answering a Node's question from a team waits on the whole team.
+			aidash_domain::ToolOutcome::Handoff(aidash_domain::HandoffOutcome::Team {
+				tasks: state
 					.runtime
 					.members
 					.values()
 					.map(|m| m.task)
 					.chain(state.runtime.node_tasks.keys().copied())
-					.collect::<Vec<_>>()
-			);
-			output["team_wait"] = json!(true);
+					.collect(),
+				wait_tasks: None,
+			})
+			.write_receipt(&mut output);
 		}
 		return record_receipt(access, run, op, &input, key, output).await;
 	}

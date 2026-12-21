@@ -8,7 +8,7 @@ use aidash_domain::topology::journal::{
 	AppliedTopology, Change as JournalChange, ParticipantBinding, Route,
 };
 use aidash_domain::{
-	Task,
+	HandoffOutcome, Task, TeamActionOutcome, ToolContinuation, ToolOutcome, WorkReturnOutcome,
 	federation::execution::node_handoff::ConfirmedInput,
 	role_prompts::{Participant as RoleSeat, Pinned as RolePrompt, Position},
 	topology::team::{Notice, Work},
@@ -565,8 +565,11 @@ async fn conduct_inner(
 		// Nodes and host notices (including the final source manifest).
 		team_tasks.extend(queue_tasks);
 		team_tasks.extend(state.runtime.node_tasks.keys().copied());
-		let mut result =
-			aidash_domain::HandoffReceipt::team_with_wait_tasks(team_tasks, wait_tasks).output();
+		let mut result = ToolOutcome::Handoff(HandoffOutcome::Team {
+			tasks: team_tasks,
+			wait_tasks: Some(wait_tasks),
+		})
+		.receipt();
 		result["dispatch"] = json!(dispatch);
 		record_work(access, f, &state, run, "Work handed to the Entry Points").await?;
 		return super::record_receipt(access, run, op, input, key, result).await;
@@ -1342,10 +1345,10 @@ pub(super) async fn start_script(
 		messages: vec![description.to_owned()],
 	};
 	deliver(access, f, state, run, task, key, vec![notice], None, &[]).await?;
-	Ok(aidash_domain::HandoffReceipt::Single {
+	Ok(ToolOutcome::Handoff(HandoffOutcome::Single {
 		task_id: member_task,
-	}
-	.output())
+	})
+	.receipt())
 }
 
 struct FileExchange {
@@ -2438,7 +2441,7 @@ async fn participate_external_item_reply(
 		.get(&target.queue)
 		.and_then(|q| q.state.items.get(&target.item))
 		.and_then(|r| r.child_task_id);
-	let mut output = if files.is_empty() {
+	let (mut output, returned) = if files.is_empty() {
 		if let Some(link_thread) = target.link_thread {
 			let audience = item_task_id
 				.map(aidash_domain::provenance::Audience::Item)
@@ -2679,13 +2682,12 @@ async fn participate_external_item_reply(
 
 		let more = !state.runtime.work.held_requests(who).is_empty()
 			|| work_queues::holds_external_item_request(&state.runtime, who);
-		let mut out = json!(aidash_domain::TeamWaitReceipt::action(
-			Some("returned"),
-			!more
-		));
+		let returned = WorkReturnOutcome::returned(more);
+		let mut out = ToolOutcome::WorkReturn(returned).receipt();
+		out["status"] = json!("returned");
 		out["sent"] = json!(true);
 		out["request_id"] = json!(target.request_id);
-		out
+		(out, returned)
 	};
 
 	if !board_readers.is_empty()
@@ -2753,7 +2755,7 @@ async fn participate_external_item_reply(
 		output["drive_archive"] = json!({"job_id": job, "status": "pending"});
 	}
 
-	let returned_flag = output["team_wait"] == true;
+	let returned_flag = returned == WorkReturnOutcome::ReturnedIdle;
 	update_member_returned(state, who, run.task_id, returned_flag);
 	if returned_flag && state.state.members.contains_key(who) && !state.state.work.unfinished(who) {
 		state
@@ -2784,10 +2786,7 @@ async fn participate_external_item_reply(
 	};
 	if settled {
 		output["team_settled"] = json!(true);
-		if let Some(obj) = output.as_object_mut() {
-			obj.remove("team_wait");
-			obj.remove("wait_seconds");
-		}
+		ToolOutcome::TeamAction(TeamActionOutcome::TeamSettled).write_receipt(&mut output);
 	}
 	Ok(output)
 }
@@ -3031,7 +3030,8 @@ async fn participate_inner(
 			send_refusal(reason)
 		} else {
 			let mut output = nodes::reply(access, run, question, text, Some(&event)).await?;
-			output["team_wait"] = json!(true);
+			ToolOutcome::TeamAction(TeamActionOutcome::NodeQuestionAnswered)
+				.write_receipt(&mut output);
 			output["status"] = json!("returned");
 			notify_send_hold(access, f, &mut state, &event).await?;
 			output
@@ -3111,8 +3111,7 @@ async fn participate_inner(
 			notify_send_hold(access, f, &mut state, &event).await?;
 		}
 		if review["status"] != "refused" {
-			review["team_wait"] = json!(true);
-			review["wait_seconds"] = json!(3600);
+			ToolOutcome::TeamAction(TeamActionOutcome::PlanProposed).write_receipt(&mut review);
 		}
 		SubnodeOperationReceipt::save(
 			&mut **access.tx,
@@ -3787,23 +3786,41 @@ async fn participate_inner(
 	}
 	// Ask and Topology Request leave the current piece with its holder.
 	// The holder must wait for the answer even though the piece is still held.
-	let mut result = if team_settled {
-		json!({"sent":true,"team_settled":true,"dispatch":dispatch})
-	} else if matches!(op, "ask" | "topology_request")
-		|| (!continue_work && !more_requests && matches!(op, "pass" | "work_return"))
-	{
-		let status = match op {
+	let outcome = if team_settled {
+		ToolOutcome::TeamAction(TeamActionOutcome::TeamSettled)
+	} else {
+		match op {
+			"ask" => ToolOutcome::TeamAction(TeamActionOutcome::Asked),
+			"topology_request" => ToolOutcome::TeamAction(TeamActionOutcome::TopologyRequested),
+			"work_return" if continue_work => ToolOutcome::WorkReturn(WorkReturnOutcome::Continued),
+			"work_return" => ToolOutcome::WorkReturn(WorkReturnOutcome::returned(more_requests)),
+			"pass" => ToolOutcome::TeamAction(TeamActionOutcome::Passed {
+				holds_more: more_requests,
+			}),
+			"write_note" => ToolOutcome::TeamAction(TeamActionOutcome::Noted),
+			_ => return Err(Error::Forbidden),
+		}
+	};
+	let waits = outcome.continuation() != ToolContinuation::Continue;
+	let mut result = if waits {
+		json!({})
+	} else {
+		json!({"sent":true})
+	};
+	if team_settled {
+		result["team_settled"] = json!(true);
+	}
+	outcome.write_receipt(&mut result);
+	if waits
+		&& let Some(status) = match op {
 			"work_return" => Some("returned"),
 			"pass" => Some("passed"),
 			"ask" => Some("asked"),
 			_ => None,
-		};
-		let mut receipt = json!(aidash_domain::TeamWaitReceipt::action(status, true));
-		receipt["dispatch"] = json!(dispatch);
-		receipt
-	} else {
-		json!({"sent":true,"dispatch":dispatch})
-	};
+		} {
+		result["status"] = json!(status);
+	}
+	result["dispatch"] = json!(dispatch);
 	if let Some(id) = ask_id {
 		result["request_id"] = json!(id);
 	}

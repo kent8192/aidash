@@ -1102,7 +1102,19 @@ pub(crate) async fn start_with(
 	{
 		conductor::set_participant_mode(access, thread, mode).await?;
 	}
-	serde_json::from_value::<aidash_domain::HandoffReceipt>(handoff)?.install(&mut run.recovery)?;
+	// A Duty start always hands work off; its Run waits on what it handed.
+	match aidash_domain::ToolContinuation::decode_wait_receipt(
+		aidash_domain::WaitReceipt::ConductorHandoff,
+		&handoff,
+	)
+	.map_err(|error| Error::Invalid(error.to_string()))?
+	{
+		continuation @ (aidash_domain::ToolContinuation::AwaitTeam(_)
+		| aidash_domain::ToolContinuation::AwaitSingleHandoff { .. }) => {
+			continuation.install(&mut run.recovery)
+		}
+		_ => return Err(Error::Invalid("expected a team or handoff wait".into())),
+	}
 	run.suspend(|resume| WaitingState::TaskWait {
 		wake_at: Utc::now() + Duration::hours(1),
 		cursor: 0,

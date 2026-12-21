@@ -18,7 +18,7 @@ use aidash_domain::threads::playbooks::{
 };
 use aidash_domain::topology::work_queue::QueueItemStatus;
 use aidash_domain::{
-	Message, Task,
+	HandoffOutcome, Message, Task, ToolOutcome,
 	topology::task_plan::{
 		ActivePlan, Change, Confirmation, DutyObservation, Execution, Operation, PlannedTask,
 		TaskDependency,
@@ -1522,17 +1522,14 @@ pub(super) async fn confirm(
 	// The host commits the next as-written Tasks in the same transaction.
 	let committed = commit_playbook_tasks(access, f, run, "confirm").await?;
 	let mut output = json!({"version":input.message});
-	for key in [
-		"revision",
-		"team_tasks",
-		"team_wait",
-		"wait_seconds",
-		"dispatch",
-	] {
+	for key in ["revision", "team_tasks", "dispatch"] {
 		if let Some(value) = committed.get(key) {
 			output[key] = value.clone();
 		}
 	}
+	// Confirming reports the committed Tasks' handoff as its own.
+	ToolOutcome::forward_handoff(&committed, &mut output)
+		.map_err(|error| Error::Conflict(error.to_string()))?;
 	Ok(output)
 }
 
@@ -2090,7 +2087,11 @@ async fn apply_next_group(
 				after_effect: false,
 			});
 		}
-		let mut response = aidash_domain::HandoffReceipt::team(tasks).output();
+		let mut response = ToolOutcome::Handoff(HandoffOutcome::Team {
+			tasks: tasks.into_iter().collect(),
+			wait_tasks: None,
+		})
+		.receipt();
 		response["revision"] = json!(state.plan.revision);
 		response["violations"] = json!([]);
 		if !recoveries.all.is_empty() {
@@ -2396,12 +2397,17 @@ async fn apply_next_group(
 	let current =
 		super::journal::read_many(&mut **access.tx, active_cards(&state).collect()).await?;
 	let team_tasks = active_team_tasks(&state, &current);
-	let mut result =
-		if wait_for_team && (!team_tasks.is_empty() || unsettled_queues(&state, &current)) {
-			aidash_domain::HandoffReceipt::team(team_tasks).output()
-		} else {
-			json!({"team_tasks":team_tasks})
-		};
+	let outcome = if wait_for_team && (!team_tasks.is_empty() || unsettled_queues(&state, &current))
+	{
+		HandoffOutcome::Team {
+			tasks: team_tasks.iter().copied().collect(),
+			wait_tasks: None,
+		}
+	} else {
+		HandoffOutcome::Committed
+	};
+	let mut result = json!({"team_tasks":team_tasks});
+	ToolOutcome::Handoff(outcome).write_receipt(&mut result);
 	result["revision"] = json!(state.plan.revision);
 	result["violations"] = json!([]);
 	if !dispatch.is_empty() {
@@ -2890,7 +2896,11 @@ pub(super) async fn observe(
 	let team_tasks = active_team_tasks(&state, &teams);
 	let now = chrono::Utc::now();
 	let activity = task_activities(&teams, &state, now)?;
-	let mut result = aidash_domain::HandoffReceipt::team(team_tasks).output();
+	let mut result = ToolOutcome::Handoff(HandoffOutcome::Team {
+		tasks: team_tasks.into_iter().collect(),
+		wait_tasks: None,
+	})
+	.receipt();
 	result["wait_id"] = json!(id);
 	result["now"] = json!(now);
 	result["activity"] = json!(activity);

@@ -107,4 +107,7 @@ pub mod egress;
 pub mod workload;
 
 pub mod wait;
-pub use wait::{HandoffReceipt, TeamWaitReceipt, WaitContinuation, WaitFilter};
+pub use wait::{
+	BoundedWaitSeconds, HandoffOutcome, TeamActionOutcome, TeamWaitCause, ToolContinuation,
+	ToolOutcome, WaitContinuation, WaitFilter, WaitReceipt, WorkReturnOutcome,
+};

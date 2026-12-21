@@ -1104,6 +1104,73 @@ class LockWaitTests(unittest.TestCase):
         self.assertIn("missing task_info", "\n".join(check(tree.root)))
 
 
+class HostReceiptContinuationTests(unittest.TestCase):
+    """ADR 0240 §4: conductor receipts announce continuations only via typed outcomes."""
+
+    BASE = static_checks.CONDUCTOR_DIR
+
+    def tree(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        return tree
+
+    def test_rejects_raw_team_wait_and_wait_seconds_receipt_keys(self):
+        for relative, snippet in (
+            (
+                f"{self.BASE}/work_queues.rs",
+                'fn r(more: bool) -> Value { json!({"status": "returned", "team_wait": !more, "wait_seconds": 3600}) }\n',
+            ),
+            (
+                f"{self.BASE}/work_queues/readings.rs",
+                'fn r(out: &mut Value) { out["wait_seconds"] = json!(0); }\n',
+            ),
+            (
+                f"{self.BASE}/teams.rs",
+                'fn r(out: &mut Value) { out.as_object_mut().unwrap().remove("team_wait"); }\n',
+            ),
+            (
+                f"{self.BASE}.rs",
+                'fn r(out: &mut Value) { out["team_wait"] = json!(false); }\n',
+            ),
+        ):
+            with self.subTest(relative=relative):
+                tree = self.tree()
+                tree.write(relative, snippet)
+                errors = static_checks.check_host_receipt_continuations(tree.root)
+                self.assertTrue(errors, relative)
+                self.assertTrue(all(relative in error and "ADR 0240" in error for error in errors), errors)
+
+    def test_allows_typed_receipts_comments_tests_and_tool_call_arguments(self):
+        tree = self.tree()
+        tree.write(
+            f"{self.BASE}/work_queues.rs",
+            textwrap.dedent(
+                """\
+                fn returned(more: bool) -> Value {
+                    // A comment may name "team_wait" and "wait_seconds".
+                    let mut out = ToolOutcome::WorkReturn(WorkReturnOutcome::returned(more)).receipt();
+                    out["status"] = json!("returned");
+                    out
+                }
+                #[cfg(test)]
+                mod tests {
+                    fn shape(out: &Value) { assert!(out.get("wait_seconds").is_none()); }
+                }
+                """
+            ),
+        )
+        tree.write(
+            f"{self.BASE}.rs",
+            'fn failed(out: &mut Value) { ToolOutcome::Handoff(HandoffOutcome::DispatchFailed).write_receipt(out); }\n',
+        )
+        # Tool-call arguments outside the conductor are not receipts.
+        tree.write(
+            "crates/aidash-harness/src/agent.rs",
+            'fn poll(id: Uuid) -> Value { json!({"operation_id": id, "wait_seconds": 0}) }\n',
+        )
+        self.assertEqual(static_checks.check_host_receipt_continuations(tree.root), [])
+
+
 class ConductorJournalTests(unittest.TestCase):
     BASE = static_checks.CONDUCTOR_DIR
 

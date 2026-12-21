@@ -239,17 +239,27 @@ impl Executor<'_> {
 			None => timings::tool(tool.invoke(run, call.arguments.clone(), &key)).await?,
 		};
 		let framework = if resumed {
-			FrameworkResult::Ordinary
+			ToolContinuation::Continue
 		} else {
-			FrameworkResult::decode(&contract, &output, &call.arguments)?
+			decode_continuation(
+				&contract,
+				&output,
+				&call.arguments,
+				wait_receipt(run, &call),
+			)?
 		};
 		match framework {
-			FrameworkResult::Operation { id, seconds } => {
-				return self.wait_for_operation(run, token, id, seconds).await;
+			ToolContinuation::AwaitOperation {
+				operation_id,
+				poll_after,
+			} => {
+				return self
+					.wait_for_operation(run, token, operation_id, poll_after)
+					.await;
 			}
 			// An approval raised inside the call waits for its person; the call
 			// then runs again under the approval's own key.
-			FrameworkResult::Approval(approval_id) => {
+			ToolContinuation::AwaitApproval { approval_id } => {
 				let mut resume = run.state.tool()?.clone();
 				resume.approval = Some(approval_id);
 				run.state = RunState::Waiting(Box::new(WaitingState::Approval {
@@ -264,18 +274,23 @@ impl Executor<'_> {
 					)
 					.await;
 			}
-			FrameworkResult::Human(_) | FrameworkResult::Wait(_) => {
+			ToolContinuation::AwaitHuman { .. }
+			| ToolContinuation::AwaitTaskWait { .. }
+			| ToolContinuation::AwaitSingleHandoff { .. }
+			| ToolContinuation::AwaitTeam(_) => {
 				return Err(Error::Invalid(
 					"a Duty script call cannot wait for a person or for Tasks".into(),
 				));
 			}
-			FrameworkResult::Ordinary => {}
+			ToolContinuation::Continue => {}
 		}
 		// Woken at its ceiling while the command still runs: wait again.
 		if resumed && active(&output) {
 			let id = serde_json::from_value(output["operation_id"].clone())
 				.map_err(|_| Error::Invalid("operation result is missing a valid ID".into()))?;
-			return self.wait_for_operation(run, token, id, 300).await;
+			return self
+				.wait_for_operation(run, token, id, BoundedWaitSeconds::clamped(300))
+				.await;
 		}
 		let output = if journaled.status == "COMPLETED" {
 			output
@@ -328,12 +343,12 @@ impl Executor<'_> {
 		run: &mut Run,
 		token: Uuid,
 		operation_id: Uuid,
-		seconds: i64,
+		poll_after: BoundedWaitSeconds,
 	) -> Result<()> {
 		// The operation's end wakes the Run; the wake time is only a ceiling.
 		run.state = RunState::Waiting(Box::new(WaitingState::Operation {
 			operation_id,
-			wake_at: chrono::Utc::now() + chrono::Duration::seconds(seconds),
+			wake_at: chrono::Utc::now() + poll_after.duration(),
 			resume: Box::new(run.state.tool()?.clone()),
 		}));
 		self.environment

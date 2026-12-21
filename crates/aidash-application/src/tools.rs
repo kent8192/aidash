@@ -1070,9 +1070,12 @@ impl Builtin {
 						.map_err(|error| Error::Invalid(error.to_string()))?;
 					ctx.operations.book_trigger(trigger).await?;
 				}
-				Ok(
-					json!({"wait_seconds":input["seconds"].as_u64().unwrap_or(300).clamp(1,aidash_domain::run_state::MAX_WAIT_SECONDS)}),
-				)
+				// The model's wish is clamped into a valid wait; no wait is zero.
+				let duration = input["seconds"].as_u64().map_or(
+					aidash_domain::BoundedWaitSeconds::TASK_WAIT_DEFAULT,
+					aidash_domain::BoundedWaitSeconds::clamped,
+				);
+				Ok(aidash_domain::ToolOutcome::TaskWait { duration }.receipt())
 			}
 			"memory_mutate" => {
 				let mut input: MemoryMutationInput = parse_memory_arguments(&self.schema, &input)?;

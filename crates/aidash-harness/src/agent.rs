@@ -95,16 +95,27 @@ fn team_action_status(
 	if invocation.status != "COMPLETED" || invocation.agent_refusal {
 		return None;
 	}
-	let receipt: TeamWaitReceipt = serde_json::from_value(invocation.result.clone()?).ok()?;
-	if !receipt.team_wait {
+	let receipt = invocation.result.as_ref()?;
+	if ToolContinuation::decode_wait_receipt(WaitReceipt::TeamAction, receipt).ok()?
+		!= ToolContinuation::AwaitTeam(TeamWaitCause::Participant)
+	{
 		return None;
 	}
-	match (name.as_str(), receipt.status.as_deref()?) {
+	match (name.as_str(), receipt.get("status")?.as_str()?) {
 		("builtin:work_return", "returned") => Some("returned"),
 		("builtin:pass", "passed") => Some("passed"),
 		("builtin:ask", "asked") => Some("asked"),
 		_ => None,
 	}
+}
+
+/// The receipt contract of a call's `Continuation::Wait` result. Only the
+/// Conductor's own calls can attest to a handoff.
+fn wait_receipt(run: &Run, call: &aidash_domain::provider::ToolCall) -> WaitReceipt {
+	WaitReceipt::for_call(
+		run.agent_id == aidash_domain::tool::conductor::ID,
+		&call.name,
+	)
 }
 
 /// The tool whose effect just ended.
@@ -757,8 +768,8 @@ impl<'a> Executor<'a> {
 				.behavior
 				.model_media_selection(&call.arguments, &output)?
 				.is_some() || !matches!(
-				FrameworkResult::decode(&contract, &output, &call.arguments)?,
-				FrameworkResult::Ordinary
+				decode_continuation(&contract, &output, &call.arguments, wait_receipt(run, call))?,
+				ToolContinuation::Continue
 			) {
 				return Err(Error::Conflict(
 					"batched call produced a continuation or model media".into(),
@@ -4536,8 +4547,8 @@ connection: None,
 					&& !resumed_operation
 					&& run.state.tool()?.approval.is_some_and(|approval| {
 						matches!(
-							FrameworkResult::decode(&contract, &output, &call.arguments),
-							Ok(FrameworkResult::Approval(id)) if id == approval
+							decode_continuation(&contract, &output, &call.arguments, wait_receipt(run, call)),
+							Ok(ToolContinuation::AwaitApproval { approval_id }) if approval_id == approval
 						)
 					});
                 let output = if !reraised && invocation.status != "COMPLETED" && run.state.tool()?.connection.as_ref().is_none_or(|state|state.cause.is_none()) {
@@ -4546,21 +4557,23 @@ connection: None,
                 let Some(output) = tool_step!(*call, self.connection_result(
 					run, token, connections::RefusedCall { call, tool: tool.as_ref(), guard, key: &key }, output,
 				)) else { return Ok(()) };
-				match independent_reading::work_return_outcome(
+				if let Some(receipt) = independent_reading::trusted_receipt(
 					run,
 					tool.as_ref(),
 					&output,
 					resumed_operation,
 				) {
-					independent_reading::WorkReturnOutcome::NotApplicable => {}
-					independent_reading::WorkReturnOutcome::Released => {
+					if receipt == aidash_domain::media::IndependentReadingReceipt::AllReleased {
 						run.context.independent_pages.clear();
 						context.independent_pages.clear();
 					}
-					independent_reading::WorkReturnOutcome::TeamWait(seconds) => {
-						run.recovery.team_wait = true;
+					// More pages or a release goes on at once; only waiting for
+					// peers parks the reader (ADR 0240 defect #8).
+					let continuation = ToolOutcome::IndependentReading(receipt).continuation();
+					if let Some(wake_after) = continuation.wake_after() {
+						continuation.install(&mut run.recovery);
 						run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
-							wake_at: chrono::Utc::now() + chrono::Duration::seconds(seconds),
+							wake_at: chrono::Utc::now() + wake_after.duration(),
 							cursor: run.recovery.thread_event_cursor.unwrap_or(0),
 							resume: ResumeState::ToolCall(Box::new(run.state.tool()?.clone())),
 						}));
@@ -4578,38 +4591,31 @@ connection: None,
 					&& contract.behavior.continuation == Continuation::Wait;
 				let external_job = contract.authorization.requirements.contains(&aidash_domain::tool::AuthorizationRequirement::ExternalAgentDirection);
 				let framework = if resumed_operation || (contract.behavior.tenant_tool_call() && !goal_wait && !external_job) {
-					FrameworkResult::Ordinary
+					ToolContinuation::Continue
 				} else {
-					FrameworkResult::decode(&contract, &output, &call.arguments)?
+					decode_continuation(&contract, &output, &call.arguments, wait_receipt(run, call))?
 				};
 				if !home.local()
-					&& !matches!(framework, FrameworkResult::Approval(id) if Some(id) == run.state.tool()?.approval)
+					&& !matches!(framework, ToolContinuation::AwaitApproval { approval_id } if Some(approval_id) == run.state.tool()?.approval)
 				{
 					run.recovery.home_poll.observe(true);
 				}
 				// The operation's end wakes the Run, so the wait is not cut at the
 				// command's deadline: saving its files comes after the stop, and a
 				// poll between the two would otherwise return at once every time.
-				if let FrameworkResult::Operation { id, seconds } = framework {
+				if let ToolContinuation::AwaitOperation { operation_id, poll_after } = framework {
 					run.state = RunState::Waiting(Box::new(WaitingState::Operation {
-						operation_id: id,
-						wake_at: chrono::Utc::now() + chrono::Duration::seconds(seconds),
+						operation_id,
+						wake_at: chrono::Utc::now() + poll_after.duration(),
 						resume: Box::new(run.state.tool()?.clone()),
 					}));
 					store.save_run(run, token, RunEventKind::WaitingForOperation).await?;
 					return Ok(());
 				}
-				if let FrameworkResult::Wait(seconds) = framework && !resumed_operation {
-					let handoff = run.agent_id == aidash_domain::tool::conductor::ID && matches!(call.name.as_str(), "work_handoff" | "goal_propose" | "task_plan_apply" | "task_plan_observe");
-					let seconds = if handoff {
-						serde_json::from_value::<HandoffReceipt>(output.clone())?.install(&mut run.recovery)?;
-						3600
-					} else if aidash_domain::topology::team::TOOLS.contains(&call.name.as_str())
-						&& serde_json::from_value::<TeamWaitReceipt>(output.clone())?.team_wait
-					{
-						run.recovery.team_wait = true;
-						3600
-					} else if call.arguments.get("seconds").is_none() {
+				// Only a thread wait suspends here. A team receipt is read as a team
+				// wait or as going on, never as a Task Wait (ADR 0240 defects #7, #8).
+				let thread_wait = match &framework {
+					ToolContinuation::AwaitTaskWait { .. } if call.arguments.get("seconds").is_none() => {
 						// An Unassigned Task is not unfinished work: nobody is on it.
 						let pending = if home.local() {
 							store.unfinished_owned_tasks(run).await? > 0
@@ -4617,24 +4623,32 @@ connection: None,
 							let children = home.child_summary(run.task_id).await?;
 							children.open_tasks > children.unassigned.len() as u64
 						};
-						if pending { 3600 } else { 300 }
-					} else {
-						seconds.clamp(1, aidash_domain::run_state::MAX_WAIT_SECONDS as i64)
-					};
+						Some(if pending { BoundedWaitSeconds::TEAM_CEILING } else { BoundedWaitSeconds::TASK_WAIT_DEFAULT })
+					}
+					ToolContinuation::AwaitTaskWait { .. }
+					| ToolContinuation::AwaitSingleHandoff { .. }
+					| ToolContinuation::AwaitTeam(_) => framework.wake_after(),
+					ToolContinuation::Continue
+					| ToolContinuation::AwaitApproval { .. }
+					| ToolContinuation::AwaitHuman { .. }
+					| ToolContinuation::AwaitOperation { .. } => None,
+				};
+				if let Some(wake_after) = thread_wait && !resumed_operation {
+					framework.install(&mut run.recovery);
 					run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
-						wake_at: chrono::Utc::now() + chrono::Duration::seconds(seconds),
+						wake_at: chrono::Utc::now() + wake_after.duration(),
 						cursor: run.recovery.thread_event_cursor.unwrap_or(0),
 						resume: ResumeState::ToolCall(Box::new(run.state.tool()?.clone())),
 					}));
 					store.save_run(run, token, RunEventKind::WaitingForThread).await?;
 					return Ok(());
 				}
-                if contract.behavior.connection_request && let FrameworkResult::Human(request) = framework {
+                if contract.behavior.connection_request && let ToolContinuation::AwaitHuman { request_id: request } = framework {
                     return self.builtin_connection_wait(run, token, call, request, &key, guard).await;
                 }
 				// An approval raised inside the call is not its result. The Run waits,
 				// then makes the same call again under the approval's own key.
-				if let FrameworkResult::Approval(approval_id) = framework {
+				if let ToolContinuation::AwaitApproval { approval_id } = framework {
 					if let Some(guard) = guard {
 						let pending = approval::PendingCall { call, tool: tool.as_ref(), contract: &contract, instructions: &agent.instructions };
 						match tool_step!(*call, self.judge_approval(run, token, guard, &pending, approval_id)) {
@@ -4724,7 +4738,7 @@ connection: None,
 				progress.workspace_observation_plan = None;
 				progress.advance(cursor + 1);
 				match framework {
-					FrameworkResult::Human(request_id) => {
+					ToolContinuation::AwaitHuman { request_id } => {
 						// Only a model's question of a person on this Node has an
 						// Answer Deadline; the person's settings are read now. A Browser
 						// Handover waits as long as its tool announced, whatever they say.
@@ -4745,9 +4759,11 @@ connection: None,
 							resume: ResumeState::Thinking(ThinkingState::default()),
 						}));
 					}
-					FrameworkResult::Wait(_) => unreachable!("thread wait suspended above"),
+					ToolContinuation::AwaitTaskWait { .. }
+					| ToolContinuation::AwaitSingleHandoff { .. }
+					| ToolContinuation::AwaitTeam(_) => unreachable!("thread wait suspended above"),
 					// An approval returned above, before the call was recorded.
-					FrameworkResult::Ordinary | FrameworkResult::Approval(_) | FrameworkResult::Operation { .. } => {}
+					ToolContinuation::Continue | ToolContinuation::AwaitApproval { .. } | ToolContinuation::AwaitOperation { .. } => {}
 				}
 				home.report(
 					&format!("{key}:tool"),
