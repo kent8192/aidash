@@ -146,3 +146,60 @@ fn truncated_snapshot_cannot_replace_upper() {
 	);
 	assert_eq!(fs::read_to_string(keep).unwrap(), "preserved");
 }
+
+#[test]
+fn restore_preserves_nested_tree_metadata_and_pre_epoch_fractional_mtimes() {
+	let temp = tempfile::tempdir().unwrap();
+	let root = temp.path().canonicalize().unwrap();
+	let nested = root.join("upper/work/a/b/c");
+	fs::create_dir_all(&nested).unwrap();
+	let neg = nested.join("pre_epoch");
+	let pos = nested.join("post_epoch");
+	fs::write(&neg, b"neg-data").unwrap();
+	fs::write(&pos, b"pos-data").unwrap();
+	fs::hard_link(&neg, nested.join("pre_epoch_link")).unwrap();
+	xattr::set(&neg, "user.meta", b"ok").unwrap();
+	let neg_ts = filetime::FileTime::from_unix_time(-1, 500_000_000);
+	let pos_ts = filetime::FileTime::from_unix_time(1_700_000_000, 250_000_000);
+	filetime::set_file_times(&neg, neg_ts, neg_ts).unwrap();
+	filetime::set_file_times(&pos, pos_ts, pos_ts).unwrap();
+
+	let archive = root.join("nested.tar");
+	run(&["checkpoint", "create", path(&root), path(&archive)]);
+	let manifest: Value =
+		serde_json::from_slice(&run(&["checkpoint", "manifest", path(&archive), "0"])).unwrap();
+	let entries = manifest["entries"].as_array().unwrap();
+	let neg_entry = entries
+		.iter()
+		.find(|e| e["path"] == "work/a/b/c/pre_epoch")
+		.unwrap();
+	let pos_entry = entries
+		.iter()
+		.find(|e| e["path"] == "work/a/b/c/post_epoch")
+		.unwrap();
+	assert!((neg_entry["metadata"]["mtime"].as_f64().unwrap() - (-0.5)).abs() < 1e-6);
+	assert!((pos_entry["metadata"]["mtime"].as_f64().unwrap() - 1_700_000_000.25).abs() < 1e-6);
+
+	// Replace upper with a distinct prior tree, then atomically restore.
+	fs::remove_dir_all(root.join("upper")).unwrap();
+	fs::create_dir_all(root.join("upper/work")).unwrap();
+	fs::write(root.join("upper/work/old"), b"prior").unwrap();
+	run(&["checkpoint", "restore", path(&root), path(&archive)]);
+	assert!(!root.join("upper/work/old").exists());
+	assert_eq!(fs::read(&neg).unwrap(), b"neg-data");
+	assert_eq!(
+		neg.metadata().unwrap().ino(),
+		nested.join("pre_epoch_link").metadata().unwrap().ino()
+	);
+	assert_eq!(xattr::get(&neg, "user.meta").unwrap().unwrap(), b"ok");
+	let restored_neg = neg.metadata().unwrap();
+	assert_eq!(
+		(restored_neg.mtime(), restored_neg.mtime_nsec()),
+		(-1, 500_000_000)
+	);
+	let restored_pos = pos.metadata().unwrap();
+	assert_eq!(
+		(restored_pos.mtime(), restored_pos.mtime_nsec()),
+		(1_700_000_000, 250_000_000)
+	);
+}
