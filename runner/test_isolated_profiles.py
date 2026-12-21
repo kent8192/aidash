@@ -156,6 +156,13 @@ def test_journal_session_refresh_proof_and_invalidation(service, tmp_path, monke
         assert base64.b64decode(result['stdout']) == str(seq).encode()
         assert not call('/v1/activity')['busy']
         call('/v1/operations/' + op, status=404)
+        assert call(path)['live']
+        assert call(query, {k: v for k, v in request.items() if k != 'chunk'}) == result
+        if seq == 1:
+            ack = dict(operation_id=op, result_digest=result['result_digest'])
+            call(path + '/ack', dict(ack, result_digest='bad'), 409)
+            assert call(path + '/ack', ack)['acknowledged']
+            assert call(path + '/ack', ack)['acknowledged']
     runner.update(op, stdout='YmFk')
     call(query, request, 409)
     runner.proven = False
@@ -260,6 +267,19 @@ def test_corrupt_upload_never_runs_or_pins_activity(service):
     runner.start.assert_not_called()
 
 
+def test_cancel_partial_document_before_start(service):
+    runner, call = service
+    limits = call(JOBS + '/limits')
+    body = dict(job(), **limits, seconds=18900, operation=dict(kind='extract', mode=18870),
+                chunk=dict(data=encoded(b'bo'), offset=0))
+    assert call(JOBS, body)['status'] == 'awaiting_files'
+    path = JOBS + '/' + body['operation_id']
+    receipt = call(path + '/cancel', {})
+    assert receipt['termination_confirmed'] and receipt['status'] == 'cancelled'
+    assert call(path + '/ack', dict(result_digest=receipt['result_digest']))['acknowledged']
+    runner.start.assert_not_called()
+
+
 def test_held_journal_stop_releases_the_runner_lock(service):
     runner, call = service
     stops = {}
@@ -312,7 +332,7 @@ def test_stopped_journal_evaluation_reports_its_diagnostic(frozen, stopped, show
         assert reply['error']['code'] == 'SESSION_LOST'
         assert base64.b64decode(reply['stdout']) == b'partial'
     else:
-        assert 'stdout' not in reply and 'error' not in reply
+        assert 'stdout' not in reply and reply.get('error') is None
 
 
 def test_isolated_worker_waits_for_a_late_collector_listener():
@@ -357,6 +377,66 @@ def test_isolated_worker_gives_up_at_the_connect_deadline():
     with pytest.raises(ConnectionRefusedError):
         collector_stream(address, seconds=.3)
     assert .3 <= time.monotonic() - started < 2
+
+
+def committed(body):
+    """The intent the server persists before sending: no chunk, no tenant."""
+    return {key: value for key, value in body.items() if key != 'chunk'} | {'usage_tenant': ''}
+
+
+def test_cancel_settles_an_intent_that_never_arrived(service):
+    runner, call = service
+    body = dict(job(), chunk=dict(data=encoded(b'book'), offset=0))
+    op = body['operation_id']
+    path = JOBS + '/' + op
+    call(path + '/cancel', {}, 404)
+    # Another Runner instance's journal says nothing about the operation.
+    call(path + '/cancel', dict(instance=identifier(), job=committed(body)), 404)
+    assert not runner.path(op).exists()
+    refusal = dict(instance=runner.instance, job=committed(body))
+    receipt = call(path + '/cancel', refusal)
+    assert receipt['status'] == 'cancelled' and receipt['termination_confirmed']
+    assert len(receipt['result_digest']) == 64
+    assert call(path + '/cancel', refusal) == receipt
+    assert not call('/v1/activity')['busy']
+    # The delayed submission of the same intent is answered, never started.
+    assert call(JOBS, body) == receipt
+    call(JOBS, dict(body, seconds=11), 409)
+    runner.start.assert_not_called()
+    assert call(path + '/ack', dict(result_digest=receipt['result_digest']))['acknowledged']
+    assert call(JOBS, body)['acknowledged']
+    runner.start.assert_not_called()
+
+
+def test_cancel_of_a_received_job_follows_its_record(service):
+    runner, call = service
+    body = dict(job(), chunk=dict(data=encoded(b'bo'), offset=0))
+    assert call(JOBS, body)['status'] == 'awaiting_files'
+    path = JOBS + '/' + body['operation_id']
+    receipt = call(path + '/cancel', dict(instance=runner.instance, job=committed(body)))
+    assert receipt['status'] == 'cancelled' and 'refused_intent' not in runner.get(body['operation_id'])
+    runner.start.assert_not_called()
+
+
+def test_one_shot_document_record_goes_after_acknowledgement(service):
+    runner, call = service
+    call(JOBS, dict(job(), release_on_ack=False), 400)
+    body = dict(job(), release_on_ack=True, chunk=dict(data=encoded(b'bo'), offset=0))
+    op = body['operation_id']
+    assert call(JOBS, body)['status'] == 'awaiting_files'
+    assert runner.get(op)['release_on_ack'] is True
+    path = JOBS + '/' + op
+    receipt = call(path + '/cancel', {})
+    assert call(path + '/ack', dict(result_digest=receipt['result_digest']))['acknowledged']
+    assert not runner.path(op).exists()
+    # A Reference job without the flag keeps its record for retried acknowledgements.
+    kept = dict(job(), chunk=dict(data=encoded(b'bo'), offset=0))
+    assert call(JOBS, kept)['status'] == 'awaiting_files'
+    path = JOBS + '/' + kept['operation_id']
+    receipt = call(path + '/cancel', {})
+    assert call(path + '/ack', dict(result_digest=receipt['result_digest']))['acknowledged']
+    assert call(path + '/ack', dict(result_digest=receipt['result_digest']))['acknowledged']
+    assert runner.path(kept['operation_id']).exists()
 
 
 def test_an_abandoned_upload_is_cancelled_and_its_input_dropped(service):

@@ -8,6 +8,7 @@ import base64
 import hashlib
 import json
 import re
+import time
 import uuid
 from urllib.parse import parse_qs, urlsplit
 
@@ -111,7 +112,7 @@ def receipt(record):
     stopped = record.get('termination_confirmed') is True
     reply = dict(profile=record['profile'], operation_id=record['operation_id'],
                  status=record['status'], writer_frozen=frozen, termination_confirmed=stopped,
-                 acknowledged=record.get('acknowledged', False))
+                 acknowledged=record.get('acknowledged', False), error=None)
     if record.get('result_digest') and not reply['acknowledged']:
         if result_digest(record) != record['result_digest']:
             raise Rejected(409, 'isolated result changed')
@@ -162,7 +163,15 @@ def session(runner, sid, body, stop):
     # The node-guard terminate RPC may take tens of seconds. Run it without the
     # Runner lock so activity, unrelated stops and other journal updates
     # continue. An unconfirmed stop raises, and the caller retries it.
-    return runner.stop_session(sid, body['instance'])
+    stopped = runner.stop_session(sid, body['instance'])
+    # A discarded cell will never be adopted by the caller. Release its
+    # payload only after stop proof, including on a retried stop.
+    if stopped.get('termination_confirmed') and area.exists():
+        with runner.lock:
+            last = runner.get(json.loads(area.read_bytes())['operation_id'])
+        if last.get('session_id') == sid and not last.get('acknowledged'):
+            runner.acknowledge(last['operation_id'], last['digest'], runner.output_digest(last))
+    return stopped
 
 
 def submit(runner, body, sid=None):
@@ -186,8 +195,10 @@ def submit(runner, body, sid=None):
         request.update(area_id=body['run_id'], epoch=body['epoch'], kind='journal',
                        runner_instance=body['instance'], session_id=sid, code=body['code'])
     else:
-        fields(body, *common, 'operation', 'output_bytes', 'disk_bytes')
-        require(body['profile'] == DOCUMENT and source['path'] == 'original')
+        once = ('release_on_ack',) if 'release_on_ack' in body else ()
+        fields(body, *common, 'operation', 'output_bytes', 'disk_bytes', *once)
+        require(body['profile'] == DOCUMENT and source['path'] == 'original'
+                and body.get('release_on_ack', True) is True)
         output, disk = body['output_bytes'], body['disk_bytes']
         # The original is staged on node disk (checked by `accept`), not in the
         # memory-backed working quota, so its size is not capped by `disk`.
@@ -196,6 +207,9 @@ def submit(runner, body, sid=None):
         _, outputs = document_command(body['operation'])
         metadata.update(document=body['operation'], output_bytes=output, disk_bytes=disk)
         request.update(area_id=op, epoch=1, kind=DOCUMENT, code='', outputs=outputs)
+        if once:
+            # A one-shot job's record and files go once its result is acknowledged.
+            request['release_on_ack'] = True
     request['files'] = [dict(source, file_id=op, scope='journal' if sid else 'references')]
     if chunk is not None:
         fields(chunk, 'data', 'offset')
@@ -205,6 +219,11 @@ def submit(runner, body, sid=None):
                 and offset + len(data) <= source['size'])
     if runner.path(op).exists():
         record = runner.get(op)
+        if record.get('refused_intent') is not None:
+            # Cancelled before it arrived: answer the refusal, never start.
+            if sid or record['refused_intent'] != intent_digest(body):
+                raise Rejected(409, 'isolated operation conflict')
+            return receipt(record)
         if (record.get('profile') != body['profile'] or record.get('session_id') != sid
                 or record['digest'] != request['digest']):
             raise Rejected(409, 'isolated operation conflict')
@@ -232,6 +251,37 @@ def submit(runner, body, sid=None):
     return receipt(record)
 
 
+def intent_digest(job):
+    """The immutable document intent. The chunk is transport framing and the
+    transport supplies the billing tenant on each send."""
+    return digest({key: value for key, value in job.items() if key not in ('chunk', 'usage_tenant')})
+
+
+def refuse_document(runner, op, body):
+    """Settle the cancellation of a document job the Runner never received.
+
+    The server commits the intent before sending it, so a lost or delayed
+    submission may still arrive. Under the Runner lock, record a cancelled
+    outcome bound to the exact intent, so that submission is answered with
+    this outcome and never starts. Another Runner instance has another
+    journal, whose silence proves nothing, so its cancellation stays absent.
+    Called with the Runner lock held and the operation absent."""
+    fields(body, 'instance', 'job')
+    job = body['job']
+    require(isinstance(job, dict) and job.get('profile') == DOCUMENT and job.get('operation_id') == op)
+    if body['instance'] != runner.instance:
+        raise Rejected(404, 'operation unavailable')
+    refused = intent_digest(job)
+    record = dict(operation_id=op, profile=DOCUMENT, digest=refused, refused_intent=refused,
+                  wire_digest=None, status='cancelled', request={}, created_at=time.time(),
+                  cancel_requested=True, termination_confirmed=True, writer_frozen=False,
+                  stdout='', truncated=False, files=[], error=None, executed=False)
+    record['result_digest'] = result_digest(record)
+    save(runner.path(op), record)
+    runner.aggregate.track(op, record)
+    return receipt(record)
+
+
 def dispatch(handler, path):
     runner = handler.server.runner
     post = handler.command == 'POST'
@@ -256,6 +306,27 @@ def dispatch(handler, path):
     match = re.fullmatch(SESSIONS + r'/([0-9a-f-]+)/(query|stop)', path)
     if post and match:
         return session(runner, match[1], body, match[2] == 'stop')
+    match = re.fullmatch(SESSIONS + r'/([0-9a-f-]+)(/ack)?', path)
+    if match and binding_path(runner, match[1]).exists():
+        sid = match[1]
+        if handler.command == 'GET' and not match[2]:
+            # Reads the Pod and asks the node guard.
+            return runner.session(sid)
+        if post and match[2]:
+            fields(body, 'operation_id', 'result_digest')
+            op = identity(body['operation_id'])
+            with runner.lock:
+                record = runner.get(op)
+                if (record.get('profile') != JOURNAL or record.get('session_id') != sid
+                        or not record.get('writer_frozen') or not record.get('result_digest')
+                        or body['result_digest'] != record['result_digest']):
+                    raise Rejected(409, 'Journal receipt mismatch')
+                receipt(record)
+            runner.acknowledge(op, record['digest'])
+            return {'acknowledged': True}
+    if handler.command == 'GET' and path == JOBS + '/limits':
+        return dict(output_bytes=min(runner.config['output_bytes'], 0xffffffff),
+                    disk_bytes=min(runner.config['working_bytes'], 0xffffffff))
     if post and path == JOBS:
         with runner.lock:
             return submit(runner, body)
@@ -263,14 +334,18 @@ def dispatch(handler, path):
     if match:
         op = identity(match[1])
         with runner.lock:
+            if post and match[2] == '/cancel' and body and not runner.path(op).exists():
+                return refuse_document(runner, op, body)
             record = runner.get(op)
             if record.get('profile') != DOCUMENT:
                 raise Rejected(404, 'unknown document job')
             if post and match[2] == '/cancel':
-                # An upload the caller abandoned settles here: it never ran,
-                # so its staged input goes and activity becomes idle. A
-                # running job is stopped by its reconciler.
-                fields(body)
+                # A received job follows its own record; the intent body only
+                # matters when the operation is absent. An upload the caller
+                # abandoned settles here: it never ran, so its staged input
+                # goes and activity becomes idle. A running job is stopped by
+                # its reconciler.
+                fields(body, *(('instance', 'job') if body else ()))
                 waiting = record['status'] == 'awaiting_files'
                 runner.cancel(op)
                 if waiting:

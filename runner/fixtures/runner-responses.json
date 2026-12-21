@@ -245,6 +245,21 @@
     "wire": "{\"operation_id\":\"00000000-0000-0000-0000-00000000000e\",\"status\":\"accepted\"}"
   },
   {
+    "path": "/v2/journal-eval/sessions",
+    "status": 200,
+    "wire": "{\"session_id\":\"00000000-0000-0000-0000-00000000001f\",\"run_id\":\"00000000-0000-0000-0000-000000000002\",\"instance\":\"00000000-0000-0000-0000-000000000010\"}"
+  },
+  {
+    "path": "/v2/journal-eval/sessions/00000000-0000-0000-0000-00000000001f/query",
+    "status": 200,
+    "wire": "{\"profile\":\"journal_eval\",\"operation_id\":\"00000000-0000-0000-0000-000000000020\",\"status\":\"accepted\",\"writer_frozen\":false,\"termination_confirmed\":false,\"acknowledged\":false,\"error\":null}"
+  },
+  {
+    "path": "/v2/document-jobs",
+    "status": 200,
+    "wire": "{\"profile\":\"document\",\"operation_id\":\"00000000-0000-0000-0000-000000000021\",\"status\":\"accepted\",\"writer_frozen\":false,\"termination_confirmed\":false,\"acknowledged\":false,\"error\":null}"
+  },
+  {
     "path": "/v3/task-pods/observations",
     "status": 200,
     "wire": "{\"boot\":\"00000000-0000-0000-0000-000000000014\",\"next\":2,\"observed_at\":1800000000,\"settled_at\":1800000000,\"complete\":true,\"snapshot\":{\"pods\":[{\"pod_id\":\"00000000-0000-0000-0000-000000000005\",\"task_layer_id\":\"00000000-0000-0000-0000-000000000006\",\"pod_generation\":1,\"task_generation\":1,\"uid\":\"00000000-0000-0000-0000-000000000012\",\"node\":\"node\",\"ready\":true,\"claim_uid\":\"00000000-0000-0000-0000-000000000015\",\"reservation\":{\"cpu_millis\":250,\"memory_bytes\":536870912},\"capacity\":null}],\"volumes\":[{\"task_layer_id\":\"00000000-0000-0000-0000-000000000006\",\"claim_uid\":\"00000000-0000-0000-0000-000000000015\",\"bytes\":10737418240}],\"nodes\":[{\"name\":\"node\",\"uid\":\"00000000-0000-0000-0000-000000000016\",\"boot_id\":\"00000000-0000-0000-0000-000000000017\"}]},\"observations\":[{\"pod_id\":null,\"task_layer_id\":null,\"pod_generation\":null,\"task_generation\":null,\"observed_at\":\"2027-01-15T08:00:00Z\",\"kind\":\"node_gone\",\"node\":\"node-a\",\"uid\":null,\"boot_id\":null},{\"pod_id\":null,\"task_layer_id\":\"00000000-0000-0000-0000-000000000006\",\"pod_generation\":null,\"task_generation\":1,\"observed_at\":\"2027-01-15T08:00:00Z\",\"kind\":\"volume_resized\",\"bytes\":10737418240}],\"warm_pool_size\":2}"

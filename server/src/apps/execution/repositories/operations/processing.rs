@@ -17,6 +17,17 @@ use reinhardt::query::{
 use serde_json::Value;
 use uuid::Uuid;
 
+fn non_pod() -> SimpleExpr {
+	let runtime = Expr::col("input").binary(
+		reinhardt::query::BinOper::PgOperator(reinhardt::query::types::PgBinOper::JsonGetByIndex),
+		Expr::value("runtime"),
+	);
+	runtime
+		.clone()
+		.is_null()
+		.or(runtime.ne(Expr::value(serde_json::json!("pod"))))
+}
+
 /// The capability worker reaches every Tenant's operations and work areas.
 const MAINTENANCE: TenancyScope =
 	TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
@@ -58,7 +69,7 @@ impl OperationProcessingRepository for Repository<'_> {
 						"cancelling",
 					]))
 					// Pod operations have their own sweep and never reach `/v1` (#745).
-					.and_where(Expr::cust("COALESCE(input->>'runtime', '') <> 'pod'"))
+					.and_where(non_pod())
 					.order_by(Alias::new("updated_at"), Order::Asc)
 					.limit(16)
 					.to_string(PostgresQueryBuilder),
@@ -84,6 +95,7 @@ impl OperationProcessingRepository for Repository<'_> {
 					&Query::select()
 						.columns(["id", "digest", "runner_instance", "state", "kind"].map(Alias::new))
 						.from(Alias::new("core_operations"))
+						.and_where(non_pod())
 						// Ordinary uncertain reconciliation historically omitted the
 						// ACK flag. Its stopped receipts still need output adoption.
 						.and_where(

@@ -37,7 +37,7 @@ fn round_trip<T: Serialize + DeserializeOwned>(value: &Value) -> Value {
 fn server_requests() {
 	let cases = fixture!("server-requests");
 	let requests = cases.as_array().unwrap();
-	assert_eq!(requests.len(), 37);
+	assert_eq!(requests.len(), 40);
 	for case in requests {
 		let body = &case["body"];
 		let encode: fn(&Value) -> Value = match route(case) {
@@ -70,6 +70,9 @@ fn server_requests() {
 			"/v1/allocations/{id}/ack" => round_trip::<AllocationAck>,
 			"/v3/legacy-spaces/purge" => round_trip::<SpaceRequest>,
 			"/v3/external-agent-jobs" => round_trip::<JobRequest>,
+			"/v2/journal-eval/sessions" => round_trip::<CreateJournalSession>,
+			path if path.ends_with("/query") => round_trip::<JournalQuery>,
+			"/v2/document-jobs" => round_trip::<DocumentJob>,
 			path => panic!("unhandled request {path}"),
 		};
 		assert_eq!(encode(body), *body, "{}", route(case));
@@ -80,7 +83,7 @@ fn server_requests() {
 fn runner_responses() {
 	let cases = fixture!("runner-responses");
 	let replies = cases.as_array().unwrap();
-	assert_eq!(replies.len(), 52);
+	assert_eq!(replies.len(), 55);
 	let mut streams = 0;
 	for case in replies {
 		if let Some(stream) = case.get("stream") {
@@ -136,6 +139,10 @@ fn runner_responses() {
 			"layer/prune-chunk" | "layer/prune" => round_trip::<bool>,
 			"pods/stop" | "pods/delete" => round_trip::<PodEnded>,
 			"/v3/legacy-spaces/purge" => round_trip::<Deleted>,
+			"/v2/journal-eval/sessions" => round_trip::<JournalSession>,
+			path if path.ends_with("/query") || path == "/v2/document-jobs" => {
+				round_trip::<IsolatedReceipt>
+			}
 			path => panic!("unhandled response {path}"),
 		};
 		let mut encoded = encode(&body);

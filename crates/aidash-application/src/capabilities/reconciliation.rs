@@ -7,12 +7,12 @@ use crate::{
 	},
 };
 use aidash_domain::capabilities::operations::{
-	MountedFile, lost_area_state,
-	reconciliation::{Area, Limits, Snapshot},
-	request_validation_failure, undelivered_refusal,
+	lost_area_state,
+	reconciliation::{Limits, Snapshot},
+	undelivered_refusal,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use serde_json::{Value, json};
+use serde_json::json;
 use uuid::Uuid;
 
 pub async fn drive(
@@ -56,36 +56,6 @@ pub(crate) fn state_matches(
 		&& current.epoch == expected.epoch
 		&& current.runner_instance == expected.runner_instance
 		&& current.result == expected.result
-}
-
-fn build_dispatch_request(operation: &Snapshot, area: &Area, files: &[MountedFile]) -> Value {
-	let files = files
-		.iter()
-		.map(|file| {
-			json!({
-				"file_id": file.file_id,
-				"path": file.path,
-				"digest": file.digest,
-				"scope": file.scope,
-				"size": file.size
-			})
-		})
-		.collect::<Vec<_>>();
-	let mut input = json!({
-		"operation_id": operation.id,
-		"area_id": area.id,
-		"epoch": operation.epoch,
-		"digest": operation.digest,
-		"kind": match operation.kind.as_str() { "code_interpreter" => "python", _ => "shell" },
-		"code": operation.input["command"],
-		"seconds": operation.input["seconds"],
-		"files": files,
-		"usage_tenant": operation.tenant,
-	});
-	if operation.kind == "code_interpreter" {
-		input["session_id"] = operation.input["session_id"].clone();
-	}
-	input
 }
 
 async fn validate_and_authorize(
@@ -161,7 +131,7 @@ async fn reconcile(
 	let mut scope = repository.begin(snapshot).await?;
 	let mut send = None;
 	let outcome = async {
-		let Some((loaded, limits, current_cancelling)) =
+		let Some((loaded, _, current_cancelling)) =
 			validate_and_authorize(&mut *scope, id, snapshot.run_id).await?
 		else {
 			return Ok(());
@@ -178,36 +148,16 @@ async fn reconcile(
 				.await?;
 			return scope.persist(&operation).await;
 		}
-		let prepared = operation.state == "prepared";
-		// Older pending rows only recorded the intent. Freeze their body once too.
-		if prepared
-			|| (!cancelling
-				&& operation.result["dispatch_pending"] == true
-				&& operation.result["dispatch_request"].is_null())
-		{
-			let files = scope.dispatch_files(&operation).await?;
-			if let Some((code, message)) = request_validation_failure(limits.working_bytes, &files)
-			{
-				operation.state = "failed".into();
-				operation.result = json!({
-					"error":{"code":code,"message":message},
-					"termination_confirmed":true,
-					"effects_may_have_occurred":false,
-					"runner_acknowledged":true
-				});
-				scope.set_area("active").await?;
-				return scope.persist(&operation).await;
-			}
-			// The dispatching phase stays visible to the existing submitted-operation
-			// sweep and cancellation protocol until acceptance replaces this result.
-			let input = build_dispatch_request(&operation, &loaded.area, &files);
-			operation.runner_instance = Some(instance.into());
-			operation.state = "submitted".into();
-			operation.result = json!({"dispatch_pending":true,"dispatch_request":input});
-			scope.persist(&operation).await?;
-			if prepared {
-				return Ok(());
-			}
+		// Pod commands and external jobs have their own admission paths. A
+		// remaining generic row can only be drained, never submitted or started.
+		if operation.state == "prepared" {
+			operation.state = "failed".into();
+			operation.result = json!({"error":{"code":"EXECUTION_PATH_REMOVED"},"termination_confirmed":true,"effects_may_have_occurred":false,"runner_acknowledged":true});
+			scope.set_area("active").await?;
+			return scope.persist(&operation).await;
+		}
+		if operation.runner_instance.is_none() {
+			return Err(Error::Forbidden);
 		}
 		send = Some(operation);
 		Ok(())
@@ -218,7 +168,9 @@ async fn reconcile(
 		return Ok(());
 	};
 
-	let observed = if cancelling {
+	// An undelivered generic dispatch is only ever drained, never sent.
+	let draining = cancelling || expected.result["dispatch_pending"] == true;
+	let observed = if draining {
 		let refusal = undelivered_refusal(
 			&expected.result,
 			&expected.digest,
@@ -231,16 +183,6 @@ async fn reconcile(
 				refusal.as_ref(),
 			)
 			.await?
-	} else if expected.result["dispatch_pending"] == true {
-		let mut request = expected.result["dispatch_request"].clone();
-		if request["operation_id"] != json!(id) || request["digest"] != expected.digest {
-			return Err(Error::Conflict("IDEMPOTENCY_CONFLICT".into()));
-		}
-		// JSONB may reorder object keys between the initial commit and a retry.
-		request.sort_all_objects();
-		runner
-			.request("POST", "/v1/operations", Some(&request))
-			.await?
 	} else {
 		runner
 			.request("GET", &format!("/v1/operations/{id}"), None)
@@ -251,14 +193,6 @@ async fn reconcile(
 		&& *observed_id != json!(id)
 	{
 		return Err(Error::Conflict("IDEMPOTENCY_CONFLICT".into()));
-	}
-	if observed["status"] == "awaiting_files" {
-		if cancelling || !Box::pin(upload_inputs(repository, runner, &expected)).await? {
-			return Ok(());
-		}
-		runner
-			.request("POST", &format!("/v1/operations/{id}/start"), None)
-			.await?;
 	}
 
 	let mut scope = repository.begin(snapshot).await?;
@@ -273,13 +207,12 @@ async fn reconcile(
 		if !state_matches(&operation, &expected, current_cancelling, cancelling) {
 			return Ok(());
 		}
-		if cancelling {
+		if draining {
 			operation.state = "cancelling".into();
 		}
 		match observed["status"].as_str() {
 			Some("awaiting_files") => {
-				operation.state = "submitted".into();
-				operation.result = json!({});
+				operation.state = "cancelling".into();
 			}
 			Some("absent") => {
 				operation.state = "uncertain".into();
@@ -382,97 +315,6 @@ async fn reconcile(
 	}
 	.await;
 	scope.finish(outcome).await
-}
-
-async fn upload_inputs(
-	repository: &dyn OperationReconciliationRepository,
-	runner: &dyn RunnerTransport,
-	expected: &Snapshot,
-) -> Result<bool> {
-	let id = expected.id;
-	let mut scope = repository.begin(expected).await?;
-	let mut files = None;
-	let outcome = async {
-		let Some((loaded, _, current_cancelling)) =
-			validate_and_authorize(&mut *scope, id, expected.run_id).await?
-		else {
-			return Ok(());
-		};
-		if !state_matches(&loaded.operation, expected, current_cancelling, false) {
-			return Ok(());
-		}
-		let current = scope.upload_files(&loaded.operation).await?;
-		if let Some(request) = expected.result.get("dispatch_request") {
-			let manifest = build_dispatch_request(&loaded.operation, &loaded.area, &current);
-			if manifest["files"] != request["files"] {
-				return Err(Error::Conflict("FILE_CHANGED".into()));
-			}
-		}
-		files = Some(current);
-		Ok(())
-	}
-	.await;
-	scope.finish(outcome).await?;
-	let Some(files) = files else {
-		return Ok(false);
-	};
-
-	for file in files {
-		let mut offset = 0;
-		loop {
-			let mut scope = repository.begin(expected).await?;
-			let mut chunk = None;
-			let outcome = async {
-				let Some((loaded, _, current_cancelling)) =
-					validate_and_authorize(&mut *scope, id, expected.run_id).await?
-				else {
-					return Ok(());
-				};
-				if !state_matches(&loaded.operation, expected, current_cancelling, false) {
-					return Ok(());
-				}
-				chunk = Some(scope.read_chunk(&file, offset).await?);
-				Ok(())
-			}
-			.await;
-			scope.finish(outcome).await?;
-			let Some(bytes) = chunk else {
-				return Ok(false);
-			};
-			let length = bytes.len() as u64;
-			if (length == 0 && offset < file.size) || length > file.size - offset {
-				return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
-			}
-			runner
-				.request(
-					"POST",
-					&format!(
-						"/v1/operations/{id}/inputs/{}?offset={offset}",
-						file.file_id
-					),
-					Some(&json!({"data": STANDARD.encode(bytes)})),
-				)
-				.await?;
-			offset += length;
-			if offset == file.size {
-				break;
-			}
-		}
-	}
-	// The last upload may also have raced a cancellation.
-	let mut scope = repository.begin(expected).await?;
-	let mut start = false;
-	let outcome = async {
-		if let Some((loaded, _, cancelling)) =
-			validate_and_authorize(&mut *scope, id, expected.run_id).await?
-		{
-			start = state_matches(&loaded.operation, expected, cancelling, false);
-		}
-		Ok(())
-	}
-	.await;
-	scope.finish(outcome).await?;
-	Ok(start)
 }
 
 #[cfg(test)]

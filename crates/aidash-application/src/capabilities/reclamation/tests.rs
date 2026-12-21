@@ -170,19 +170,32 @@ impl RunnerTransport for Repository {
 			"Runner called while ReclamationScope is open"
 		);
 		state.calls.push(path.into());
+		let isolated = path.starts_with("/v2/document-jobs/");
 		if path.ends_with("/ack") {
-			assert_eq!(
-				body.unwrap()["digest"],
-				aidash_domain::registry::rules::digest(&json!([
-					"extract/1",
-					state.record.id,
-					file()
-				]))
-			);
+			if isolated {
+				assert_eq!(body.unwrap(), &json!({"result_digest":"proof"}));
+			} else {
+				assert_eq!(
+					body.unwrap()["digest"],
+					aidash_domain::registry::rules::digest(&json!([
+						"extract/1",
+						state.record.id,
+						file()
+					]))
+				);
+			}
 			Ok(json!({"acknowledged":true}))
 		} else {
 			assert!(path.ends_with("/cancel"));
-			assert!(body.is_none());
+			if isolated {
+				// The exact committed intent and its Runner instance.
+				assert_eq!(
+					body.unwrap(),
+					&json!({"instance":state.record.data["instance"],"job":state.record.data["document_job"]})
+				);
+			} else {
+				assert!(body.is_none());
+			}
 			Ok(state.observed.clone())
 		}
 	}
@@ -389,6 +402,46 @@ async fn committed_but_undispatched_absence_needs_no_runner_acknowledgement(
 	);
 	assert_eq!(state.record.data["runner_released"], true);
 	assert_eq!(state.record.data["dispatch_pending"], false);
+	assert!(state.record.data["original"].is_null());
+	assert_eq!(state.scopes, 0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_undispatched_isolated_intent_settles_through_a_bound_cancellation(
+	repository: Repository,
+) {
+	reference(&repository);
+	let operation = Uuid::from_u128(3);
+	{
+		let mut state = repository.0.lock().unwrap();
+		state.record.data.as_object_mut().unwrap().remove("chunks");
+		state.record.data["instance"] = json!(Uuid::from_u128(9));
+		state.record.data["dispatch_pending"] = json!(true);
+		state.record.data["document_job"] = json!({"profile":"document","operation_id":operation,
+			"usage_tenant":"","operation":{"kind":"extract","mode":30},
+			"input":{"path":"original","size":1,"digest":"a".repeat(64)},
+			"seconds":60,"output_bytes":1024,"disk_bytes":4096});
+		// The Runner recorded the cancellation for the absent operation.
+		state.observed = json!({"profile":"document","operation_id":operation,"status":"cancelled",
+			"termination_confirmed":true,"writer_frozen":false,"acknowledged":false,
+			"result_digest":"proof","stdout":"","truncated":false,"files":[],"error":null});
+	}
+	reclaim(&repository, &repository, Uuid::from_u128(1))
+		.await
+		.unwrap();
+	let state = repository.0.lock().unwrap();
+	let cancel = format!("/v2/document-jobs/{operation}/cancel");
+	let ack = format!("/v2/document-jobs/{operation}/ack");
+	assert_eq!(
+		state
+			.calls
+			.iter()
+			.filter(|path| [&cancel, &ack].contains(path))
+			.collect::<Vec<_>>(),
+		[&cancel, &ack]
+	);
+	assert_eq!(state.record.data["runner_released"], true);
 	assert!(state.record.data["original"].is_null());
 	assert_eq!(state.scopes, 0);
 }

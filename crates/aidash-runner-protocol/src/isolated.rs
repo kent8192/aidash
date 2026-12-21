@@ -190,6 +190,26 @@ pub struct DocumentJob {
 	pub output_bytes: NonZeroU32,
 	/// Maximum original size and capacity of the separate output volume.
 	pub disk_bytes: NonZeroU32,
+	/// Remove the Runner's record once the result is acknowledged. Only a
+	/// one-shot job sets it; a Reference job keeps its record so a retried
+	/// acknowledgement or cancellation still finds it.
+	#[serde(default, skip_serializing_if = "is_false")]
+	pub release_on_ack: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+	!*value
+}
+
+/// Cancel a committed document intent the Runner may never have received.
+/// For an absent operation the Runner records a cancelled outcome bound to
+/// this exact intent and Runner instance, so a delayed submission of the
+/// same intent is answered with that outcome and never starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelDocumentJob {
+	pub instance: Uuid,
+	pub job: DocumentJob,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -282,6 +302,23 @@ mod tests {
 			invalid[key] = bad;
 			assert!(from_value::<DocumentJob>(invalid).is_err());
 		}
+		let mut once = body.clone();
+		once["release_on_ack"] = json!(true);
+		assert!(
+			from_value::<DocumentJob>(once.clone())
+				.unwrap()
+				.release_on_ack
+		);
+		assert_eq!(
+			to_value(from_value::<DocumentJob>(once.clone()).unwrap()).unwrap(),
+			once
+		);
+		let cancel = json!({"instance":Uuid::nil(),"job":body});
+		assert_eq!(
+			to_value(from_value::<CancelDocumentJob>(cancel.clone()).unwrap()).unwrap(),
+			cancel
+		);
+		assert!(from_value::<CancelDocumentJob>(json!({"job":body})).is_err());
 		body["input"]["path"] = json!("../original");
 		assert!(from_value::<DocumentJob>(body).is_err());
 		for name in ["", "..", "/tmp/a", "a/b", "a\\b", "a%2fb", "a\0b"] {

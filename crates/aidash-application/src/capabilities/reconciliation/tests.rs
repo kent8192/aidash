@@ -389,9 +389,7 @@ async fn run(repository: &Repository) -> Result<()> {
 }
 #[rstest]
 #[tokio::test]
-async fn a_prepared_operation_journals_submission_before_dispatching_to_another_process(
-	repository: Repository,
-) {
+async fn a_prepared_generic_operation_cannot_start(repository: Repository) {
 	{
 		let mut trace = repository.0.lock().unwrap();
 		trace.operation.state = "prepared".into();
@@ -399,34 +397,15 @@ async fn a_prepared_operation_journals_submission_before_dispatching_to_another_
 	}
 	run(&repository).await.unwrap();
 	let trace = repository.0.lock().unwrap();
-	assert_eq!(
-		trace.calls,
-		vec![
-			"snapshot",
-			"begin",
-			"load",
-			"configuration",
-			"require:shell",
-			"finish",
-			"drop",
-			"request:GET:/v1/health",
-			"begin",
-			"load",
-			"configuration",
-			"require:shell",
-			"dispatch_files",
-			"persist",
-			"finish",
-			"drop"
-		]
-	);
 	assert_eq!(trace.saved.len(), 1);
-	assert_eq!(trace.saved[0].state, "submitted");
-	assert_eq!(trace.saved[0].runner_instance.as_deref(), Some("runner"));
-	assert_eq!(trace.saved[0].result["dispatch_pending"], true);
-	assert_eq!(
-		trace.saved[0].result["dispatch_request"]["operation_id"],
-		json!(Uuid::from_u128(1))
+	assert_eq!(trace.saved[0].state, "failed");
+	assert_eq!(trace.saved[0].result["runner_acknowledged"], true);
+	// Only the identity read reaches the Runner; nothing is dispatched.
+	assert!(
+		!trace
+			.calls
+			.iter()
+			.any(|call| call.starts_with("request:") && call != "request:GET:/v1/health")
 	);
 	assert!(trace.events.is_empty());
 	assert!(trace.commit);
@@ -600,9 +579,7 @@ async fn running_preview_keeps_a_standalone_invalid_initial_byte(repository: Rep
 
 #[rstest]
 #[tokio::test]
-async fn a_pending_dispatch_uploads_the_existing_inputs_before_start_and_records_the_observed_result(
-	repository: Repository,
-) {
+async fn a_pending_legacy_dispatch_can_only_be_cancelled(repository: Repository) {
 	{
 		let mut trace = repository.0.lock().unwrap();
 		trace.operation.result = json!({"dispatch_pending":true});
@@ -610,27 +587,11 @@ async fn a_pending_dispatch_uploads_the_existing_inputs_before_start_and_records
 	}
 	run(&repository).await.unwrap();
 	let trace = repository.0.lock().unwrap();
-	let dispatch = trace
-		.calls
-		.iter()
-		.position(|call| call == "request:POST:/v1/operations")
-		.unwrap();
-	let upload = trace
-		.calls
-		.iter()
-		.position(|call| call == "upload_files")
-		.unwrap();
-	let start = trace
-		.calls
-		.iter()
-		.position(|call| call.ends_with("/start"))
-		.unwrap();
-	assert!(dispatch < upload && upload < start);
-	assert_eq!(trace.saved[0].state, "submitted");
-	assert_eq!(trace.saved[0].result["dispatch_pending"], true);
-	assert!(trace.saved[0].result["dispatch_request"].is_object());
-	assert_eq!(trace.saved[1].state, "submitted");
-	assert_eq!(trace.saved[1].result, json!({}));
+	assert!(trace.calls.iter().any(|call| call.ends_with("/cancel")));
+	assert!(!trace.calls.iter().any(|call| call.ends_with("/start")
+		|| call.contains("/inputs/")
+		|| call == "request:POST:/v1/operations"));
+	assert_eq!(trace.saved[0].state, "cancelling");
 }
 #[rstest]
 #[tokio::test]
@@ -766,11 +727,7 @@ async fn a_resent_operation_the_runner_already_refused_ends_without_effects(
 	}
 	run(&repository).await.unwrap();
 	let trace = repository.0.lock().unwrap();
-	assert!(
-		trace
-			.calls
-			.contains(&"request:POST:/v1/operations".to_owned())
-	);
+	assert!(trace.calls.iter().any(|call| call.ends_with("/cancel")));
 	assert!(!trace.calls.iter().any(|call| call.ends_with("/start")));
 	assert!(!trace.calls.contains(&"upload_files".to_owned()));
 	let saved = trace.saved.last().unwrap();
@@ -859,7 +816,7 @@ async fn a_pending_cancel_the_runner_cannot_prove_stays_uncertain(
 }
 #[rstest]
 #[tokio::test]
-async fn short_input_reads_stop_before_starting_the_runner(repository: Repository) {
+async fn legacy_staging_is_never_resumed(repository: Repository) {
 	{
 		let mut trace = repository.0.lock().unwrap();
 		trace.observed = json!({"status":"awaiting_files"});
@@ -873,12 +830,15 @@ async fn short_input_reads_stop_before_starting_the_runner(repository: Repositor
 			provenance: json!({}),
 		}];
 	}
-	assert!(
-		matches!(run(&repository).await,Err(Error::Conflict(message)) if message=="OBJECT_INTEGRITY")
-	);
+	run(&repository).await.unwrap();
 	let trace = repository.0.lock().unwrap();
-	assert!(!trace.calls.iter().any(|call| call.ends_with("/start")));
-	assert!(trace.saved.is_empty());
+	assert!(
+		!trace
+			.calls
+			.iter()
+			.any(|call| call.ends_with("/start") || call == "upload_files")
+	);
+	assert_eq!(trace.saved[0].state, "cancelling");
 }
 #[rstest]
 #[tokio::test]
@@ -1567,56 +1527,6 @@ async fn external_agent_permission_requests_are_answered_by_the_persons_decision
 		.flat_map(|answer| [json!({"answer": answer}), json!({"answer": answer})])
 		.collect();
 	assert_eq!(trace.bodies, expected);
-}
-
-#[rstest]
-#[tokio::test]
-async fn retried_operation_dispatch_sends_byte_identical_request_across_passes(
-	repository: Repository,
-) {
-	{
-		let mut trace = repository.0.lock().unwrap();
-		trace.operation.state = "prepared".into();
-		trace.operation.runner_instance = None;
-		trace.files = vec![MountedFile {
-			file_id: Uuid::from_u128(11),
-			path: "a.txt".into(),
-			digest: "d".repeat(64),
-			size: 5,
-			media_type: "text/plain".into(),
-			scope: FileScope::Working,
-			provenance: json!({}),
-		}];
-	}
-	// Pass 1 commits submitted + dispatch_pending + dispatch_request.
-	run(&repository).await.unwrap();
-	// Simulate mounted files changing in DB before dispatch; dispatch must still
-	// send the committed dispatch_request byte-for-byte. Also simulate a crash
-	// after POST /v1/operations succeeded on the Runner by returning an error
-	// on the apply scope's persist, then retrying.
-	{
-		let mut trace = repository.0.lock().unwrap();
-		trace.files.clear();
-		trace.observed = json!({"operation_id":Uuid::from_u128(1),"status":"accepted"});
-		trace.failure = Some(("persist".into(), false));
-	}
-	assert!(run(&repository).await.is_err());
-	{
-		let mut trace = repository.0.lock().unwrap();
-		trace.failure = None;
-		// Runner answers an idempotent retry with the existing accepted record.
-		trace.observed = json!({"operation_id":Uuid::from_u128(1),"status":"running","stdout":""});
-	}
-	run(&repository).await.unwrap();
-	let trace = repository.0.lock().unwrap();
-	assert_eq!(trace.bodies.len(), 2);
-	assert_eq!(trace.bodies[0]["files"][0]["path"], "a.txt");
-	assert_eq!(trace.bodies[0]["usage_tenant"], "tenant");
-	assert_eq!(
-		serde_json::to_vec(&trace.bodies[0]).unwrap(),
-		serde_json::to_vec(&trace.bodies[1]).unwrap()
-	);
-	assert_eq!(trace.operation.state, "running");
 }
 
 #[rstest]

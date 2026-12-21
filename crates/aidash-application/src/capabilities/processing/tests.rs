@@ -592,3 +592,15 @@ async fn pending_evidence_does_not_delay_the_next_page_of_a_scan(repository: Rep
 	assert_eq!(repository.0.lock().unwrap().allocation_scans, 2);
 	assert!(cursor.allocation_retry_at.is_none());
 }
+
+#[rstest]
+#[tokio::test]
+async fn an_unbound_receipt_never_contacts_the_legacy_journal(repository: Repository) {
+	repository.0.lock().unwrap().rows[0][0].2 = None;
+	acknowledge(&repository, &mut ReceiptCursor::default())
+		.await
+		.unwrap();
+	let trace = repository.0.lock().unwrap();
+	assert_eq!(trace.calls, ["receipts", "GET:/v1/health"]);
+	assert!(trace.marked.is_empty());
+}

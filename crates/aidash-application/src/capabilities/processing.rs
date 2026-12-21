@@ -83,6 +83,11 @@ pub async fn acknowledge(
 			}
 			continue;
 		}
+		// Only generic core_operations with a recorded Runner binding
+		// can own a legacy receipt. Profile jobs use separate records.
+		if receipt.runner_instance.is_none() {
+			continue;
+		}
 		let mut ack = json!({"digest":receipt.digest});
 		let mut uncertain = receipt.uncertain;
 		if !uncertain && !lost {
@@ -93,7 +98,7 @@ pub async fn acknowledge(
 			if repository
 				.runner_request("POST", &path, Some(ack.clone()))
 				.await
-				.is_ok()
+				.is_ok_and(|reply| reply["acknowledged"] == true)
 			{
 				repository.mark_acknowledged(receipt.id).await?;
 				continue;

@@ -20,6 +20,7 @@ struct PendingReferenceRelease {
 	operation: Uuid,
 	dispatch_pending: bool,
 	original: Value,
+	document_job: Value,
 }
 
 fn reference_removing(record: &Record, expired: bool) -> bool {
@@ -46,6 +47,7 @@ fn pending_reference_release(
 		operation,
 		dispatch_pending: record.data["dispatch_pending"] == true,
 		original: record.data["original"].clone(),
+		document_job: record.data["document_job"].clone(),
 	}))
 }
 
@@ -71,18 +73,38 @@ pub async fn reclaim(
 		return Ok(());
 	};
 
+	let isolated = pending.document_job.is_object();
+	let path = super::extraction::path(pending.operation, isolated);
+	let body = if isolated {
+		Some(super::extraction::cancel_body(&json!({
+			"instance": pending.instance,
+			"document_job": pending.document_job,
+		}))?)
+	} else {
+		None
+	};
 	let observed = runner
-		.request(
-			"POST",
-			&format!("/v1/operations/{}/cancel", pending.operation),
-			None,
-		)
+		.request("POST", &format!("{path}/cancel"), body.as_ref())
 		.await?;
 	let undispatched_absent = observed["status"] == "absent" && pending.dispatch_pending;
 	if observed["termination_confirmed"] != true && !undispatched_absent {
 		return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
 	}
-	if !undispatched_absent {
+	if !undispatched_absent && isolated {
+		if observed["acknowledged"] != true {
+			let receipt = super::extraction::verify(pending.operation, observed)?;
+			let proof = super::extraction::proof(
+				receipt["result_digest"].as_str().ok_or(Error::Forbidden)?,
+			);
+			if runner
+				.request("POST", &format!("{path}/ack"), Some(&proof))
+				.await?["acknowledged"]
+				!= true
+			{
+				return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
+			}
+		}
+	} else if !undispatched_absent {
 		let original: FileEntry = serde_json::from_value(pending.original.clone())?;
 		let digest = aidash_domain::registry::rules::digest(&json!(["extract/1", id, original]));
 		runner

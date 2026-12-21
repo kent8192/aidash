@@ -346,6 +346,59 @@ async fn server_requests() {
 		)
 		.await
 		.unwrap();
+	use aidash_application::capabilities::journal_query::runner::{Cell, create, submit};
+	let instance = id(16).to_string();
+	let session = create(&client, id(2), &instance).await.unwrap();
+	assert_eq!(session, id(31));
+	submit(
+		&client,
+		&Cell {
+			operation: id(32),
+			area: id(2),
+			session,
+			runner_instance: &instance,
+			epoch: 1,
+			tenant: "fixture",
+			code: "journal()",
+			seconds: 10,
+			export: b"a",
+		}
+		.prepare(),
+	)
+	.await
+	.unwrap();
+	use aidash_runner_protocol::isolated::*;
+	let job = DocumentJob {
+		profile: DocumentProfile::Document,
+		operation_id: id(33),
+		usage_tenant: "fixture".into(),
+		operation: DocumentOperation::Extract {
+			mode: ExtractMode::Action(ExtractAction::Count),
+		},
+		input: IsolatedInput {
+			path: DocumentPath::Original,
+			size: 1,
+			digest: "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb".into(),
+		},
+		chunk: Some(InputChunk {
+			offset: 0,
+			data: "YQ==".into(),
+		}),
+		seconds: 10.try_into().unwrap(),
+		output_bytes: 1024.try_into().unwrap(),
+		disk_bytes: 4096.try_into().unwrap(),
+		release_on_ack: false,
+	};
+	let reply = client
+		.request("POST", "/v2/document-jobs", Some(&json!(job)))
+		.await
+		.unwrap();
+	assert_eq!(
+		serde_json::from_value::<IsolatedReceipt>(reply)
+			.unwrap()
+			.operation_id,
+		id(33)
+	);
 	server.abort();
 	let path = fixtures().join("server-requests.json");
 	let bytes = serde_json::to_string_pretty(&*captured.lock().unwrap()).unwrap() + "\n";
@@ -459,6 +512,18 @@ fn runner_responses() {
 			path
 		};
 		match route {
+			"/v2/journal-eval/sessions" => assert_eq!(
+				serde_json::from_str::<aidash_runner_protocol::JournalSession>(wire)
+					.unwrap()
+					.session_id,
+				Uuid::from_u128(31)
+			),
+			path if path.ends_with("/query") || path == "/v2/document-jobs" => assert_eq!(
+				serde_json::from_str::<aidash_runner_protocol::IsolatedReceipt>(wire)
+					.unwrap()
+					.status,
+				"accepted"
+			),
 			"/v1/health" => assert!(
 				HealthProfile {
 					image: "runner".into(),
