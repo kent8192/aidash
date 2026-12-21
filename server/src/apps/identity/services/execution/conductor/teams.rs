@@ -1847,7 +1847,10 @@ pub(super) async fn deliver_queue_notice(
 			state.cause(),
 		)
 		.await?;
-		work_queues::expert::AskDelivery::bind_initial(&mut **tx, run, &key, member.task).await?;
+		if store.keyed_asks_enabled() {
+			work_queues::expert::AskDelivery::bind_initial(&mut **tx, run, &key, member.task)
+				.await?;
+		}
 		None
 	} else {
 		let message = Message::publish_message(
@@ -3161,7 +3164,8 @@ async fn participate_inner(
 	let request_key = format!("team-request:{key}");
 	let request =
 		(op == "topology_request").then(|| Message::keyed_id(run.thread_id, &request_key));
-	let ask_id = (op == "ask").then(|| ask_request_id(run.id, &key));
+	let ask_id =
+		(op == "ask" && f.store.keyed_asks_enabled()).then(|| ask_request_id(run.id, &key));
 	let mut post_body = text.to_owned();
 	let route = match op {
 		"ask" => {
@@ -3336,12 +3340,15 @@ async fn participate_inner(
 		_ => return Err(Error::Forbidden),
 	};
 	let (event, mut notices) = state
-		.append(
+		.append_with_policy(
 			&mut **access.tx,
 			JournalChange::Routed(route),
 			key.clone(),
 			Some(run.task_id),
 			chrono::Utc::now(),
+			topology::journal::AdmissionPolicy {
+				keyed_asks: f.store.keyed_asks_enabled(),
+			},
 		)
 		.await?;
 	if let JournalChange::Refused(reason) = &event.change {
@@ -3468,10 +3475,14 @@ async fn participate_inner(
 	}
 	if let Some(link) = link {
 		let recipients = if op == "ask" {
+			let committed_ask_id = match &event.change {
+				JournalChange::Routed(Route::Asked { request_id, .. }) => request_id.as_deref(),
+				_ => ask_id.as_deref(),
+			};
 			post_body = topology::team::PieceOrigin::Ask {
 				asker: &who,
 				thread: Some(written),
-				request_id: ask_id.as_deref(),
+				request_id: committed_ask_id,
 			}
 			.render(text);
 			vec![content(&input, "to")?.into()]
@@ -4123,7 +4134,10 @@ pub(crate) async fn generated(
 		.fetch_one(&mut **access.tx)
 		.await?;
 		admit_notice(access, f, id, &message, &key).await?;
-		work_queues::expert::AskDelivery::bind_initial(&mut **access.tx, id, &key, task).await?;
+		if f.store.keyed_asks_enabled() {
+			work_queues::expert::AskDelivery::bind_initial(&mut **access.tx, id, &key, task)
+				.await?;
+		}
 	}
 	state
 		.change(

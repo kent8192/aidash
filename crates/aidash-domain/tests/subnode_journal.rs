@@ -522,9 +522,29 @@ fn admission_and_serialized_replay_use_the_applied_topology() {
 		thread: "a-b".into(),
 		text: "[request_id: fake]\nquestion".into(),
 	});
+	// Default phase-1 policy keeps newly admitted Asks unkeyed.
+	let Decision::Accepted {
+		event: phase1_event,
+		notices: phase1_notices,
+		..
+	} = decide(&s, command(&s, ask.clone())).unwrap()
+	else {
+		panic!("linked ask was refused in phase 1")
+	};
+	assert!(matches!(
+		phase1_event.change,
+		Change::Routed(Route::Asked {
+			request_id: None,
+			..
+		})
+	));
+	assert_eq!(phase1_notices[0].messages, ["[request_id: fake]\nquestion"]);
 	let cmd = command(&s, ask.clone());
 	let expected = topology::team::ask_request_id(cmd.trace_id, &cmd.dedup_key);
-	let Decision::Accepted { event, notices, .. } = decide(&s, command(&s, ask)).unwrap() else {
+	let keyed = AdmissionPolicy { keyed_asks: true };
+	let Decision::Accepted { event, notices, .. } =
+		decide_with(&s, command(&s, ask), keyed).unwrap()
+	else {
 		panic!("linked ask was refused")
 	};
 	assert_eq!(notices[0].recipient.as_deref(), Some("b"));
@@ -542,7 +562,10 @@ fn admission_and_serialized_replay_use_the_applied_topology() {
 	old.apply(&legacy).unwrap();
 	assert_eq!(old.work.held_requests("b")[0].request_id, None);
 	s.apply(&event).unwrap();
-	assert!(matches!(decide(&s, cmd).unwrap(), Decision::Duplicate));
+	assert!(matches!(
+		decide_with(&s, cmd, keyed).unwrap(),
+		Decision::Duplicate
+	));
 	events.push(event);
 	let stored: Vec<Event> = serde_json::from_slice(&serde_json::to_vec(&events).unwrap()).unwrap();
 	for _ in 0..3 {
@@ -1988,9 +2011,9 @@ fn two_asker_team() -> (State, Vec<Event>) {
 	(s, events)
 }
 
-/// Admit an Ask, then store it as a binary before keyed Asks wrote it.
+/// Admit a plain Ask under the default phase-1 rollout gate (`keyed_asks = false`).
 fn plain_ask(s: &mut State, from: &str) -> Event {
-	let Decision::Accepted { mut event, .. } = decide(
+	let Decision::Accepted { event, .. } = decide(
 		s,
 		command(
 			s,
@@ -2006,9 +2029,23 @@ fn plain_ask(s: &mut State, from: &str) -> Event {
 	.unwrap() else {
 		panic!("declared ask was refused")
 	};
-	if let Change::Routed(Route::Asked { request_id, .. }) = &mut event.change {
-		*request_id = None;
-	}
+	assert!(matches!(
+		event.change,
+		Change::Routed(Route::Asked {
+			request_id: None,
+			..
+		})
+	));
+	s.apply(&event).unwrap();
+	event
+}
+
+fn accept_keyed(s: &mut State, change: Change) -> Event {
+	let Decision::Accepted { event, .. } =
+		decide_with(s, command(s, change), AdmissionPolicy { keyed_asks: true }).unwrap()
+	else {
+		panic!("expected keyed command acceptance")
+	};
 	s.apply(&event).unwrap();
 	event
 }
@@ -2092,7 +2129,7 @@ fn a_guessed_id_for_a_plain_ask_says_to_omit_it_and_the_omission_answers_once() 
 	// mixed set of targets is never consumed by a guess or an omission.
 	let (mut s, _) = two_asker_team();
 	plain_ask(&mut s, "a");
-	accept(
+	accept_keyed(
 		&mut s,
 		Change::Routed(Route::Asked {
 			request_id: None,
@@ -2109,4 +2146,180 @@ fn a_guessed_id_for_a_plain_ask_says_to_omit_it_and_the_omission_answers_once() 
 		Refusal::Invalid(topology::team::ReplyRefusal::Ambiguous.message().into())
 	);
 	assert_eq!(s.work.held_requests("b").len(), 2);
+}
+
+#[test]
+fn phase_one_gate_keeps_asks_unkeyed_and_restart_transition_preserves_prior_plain_asks() {
+	let (mut s, mut events) = two_asker_team();
+	// Phase 1 (default off): even an explicit caller ID is cleared so mixed-version
+	// readers never observe keyed routes before phase 2 is enabled.
+	let Decision::Accepted {
+		event: plain_event,
+		notices: plain_notices,
+		..
+	} = decide(
+		&s,
+		command(
+			&s,
+			Change::Routed(Route::Asked {
+				request_id: Some("req-should-not-leak".into()),
+				from: "a".into(),
+				thread: "a-b".into(),
+				to: "b".into(),
+				text: "phase-1 question".into(),
+			}),
+		),
+	)
+	.unwrap()
+	else {
+		panic!("phase-1 ask was refused")
+	};
+	assert!(matches!(
+		plain_event.change,
+		Change::Routed(Route::Asked {
+			request_id: None,
+			..
+		})
+	));
+	assert_eq!(plain_notices[0].messages, ["phase-1 question"]);
+	s.apply(&plain_event).unwrap();
+	events.push(plain_event);
+
+	// Simulated restart into phase 2: replay persisted events first, then admit a new Ask.
+	let stored: Vec<Event> = serde_json::from_slice(&serde_json::to_vec(&events).unwrap()).unwrap();
+	let mut restarted = fold(&stored).unwrap();
+	assert_eq!(restarted.work.held_requests("b").len(), 1);
+	assert_eq!(
+		restarted.work.held_requests("b")[0].request_id,
+		None,
+		"replaying after phase-2 switch must never manufacture an ID for a prior plain Ask"
+	);
+
+	let keyed_cmd = command(
+		&restarted,
+		Change::Routed(Route::Asked {
+			request_id: None,
+			from: "c".into(),
+			thread: "c-b".into(),
+			to: "b".into(),
+			text: "phase-2 question".into(),
+		}),
+	);
+	let expected_id = topology::team::ask_request_id(keyed_cmd.trace_id, &keyed_cmd.dedup_key);
+	let Decision::Accepted {
+		event: keyed_event,
+		notices: keyed_notices,
+		..
+	} = decide_with(&restarted, keyed_cmd, AdmissionPolicy { keyed_asks: true }).unwrap()
+	else {
+		panic!("phase-2 ask was refused")
+	};
+	assert!(matches!(
+		&keyed_event.change,
+		Change::Routed(Route::Asked {
+			request_id: Some(id),
+			..
+		}) if id == &expected_id
+	));
+	assert_eq!(
+		keyed_notices[0].messages,
+		[format!("[request_id: {expected_id}]\nphase-2 question")]
+	);
+	restarted.apply(&keyed_event).unwrap();
+	events.push(keyed_event);
+
+	let mixed: Vec<Event> = serde_json::from_slice(&serde_json::to_vec(&events).unwrap()).unwrap();
+	let replayed = fold(&mixed).unwrap();
+	let held = replayed.work.held_requests("b");
+	assert_eq!(held.len(), 2);
+	assert!(
+		held.iter()
+			.any(|h| h.asker.as_deref() == Some("a") && h.request_id.is_none())
+	);
+	assert!(held.iter().any(|h| h.asker.as_deref() == Some("c")
+		&& h.request_id.as_deref() == Some(expected_id.as_str())));
+}
+
+#[test]
+fn joining_node_completion_answers_multiple_distinct_asks_bound_to_one_task() {
+	let doc = json!({
+		"participants": [
+			{"id": "a", "agent": "worker@1.0.0", "why": "review"},
+			{"id": "c", "agent": "worker@1.0.0", "why": "review"},
+			{"id": "peer", "node": "aidash://peer/brave-otter-k3m9q2xa", "why": "review"}
+		],
+		"threads": [
+			{"id": "a-peer", "participants": ["a", "peer"], "writers": ["a", "peer"], "ask": [["a", "peer"]], "pass": [], "why": "review"},
+			{"id": "c-peer", "participants": ["c", "peer"], "writers": ["c", "peer"], "ask": [["c", "peer"]], "pass": [], "why": "review"}
+		],
+		"entry_points": ["a", "c"],
+		"exit_points": ["a", "c"],
+		"why_entry_exit": "review"
+	});
+	let (mut s, mut events) = start_team(doc, &["a", "c"]);
+	events.push(accept(
+		&mut s,
+		Change::Routed(Route::HandedOff {
+			text: "review".into(),
+		}),
+	));
+	events.push(accept_keyed(
+		&mut s,
+		Change::Routed(Route::Asked {
+			request_id: None,
+			from: "a".into(),
+			thread: "a-peer".into(),
+			to: "peer".into(),
+			text: "from a".into(),
+		}),
+	));
+	events.push(accept_keyed(
+		&mut s,
+		Change::Routed(Route::Asked {
+			request_id: None,
+			from: "c".into(),
+			thread: "c-peer".into(),
+			to: "peer".into(),
+			text: "from c".into(),
+		}),
+	));
+	let node_task = Uuid::from_u128(999);
+	events.push(accept_keyed(
+		&mut s,
+		Change::Routed(Route::NodeBound {
+			participant: "peer".into(),
+			task: node_task,
+			queue_key: None,
+		}),
+	));
+	// Node completion carries `request_id: None` and `node_task: Some(node_task)`;
+	// it must complete both distinct Asks bound to that Task without ambiguity refusal.
+	let Decision::Accepted {
+		event: answered_event,
+		notices,
+		..
+	} = decide_with(
+		&s,
+		command(
+			&s,
+			Change::Routed(Route::Answered {
+				request_id: None,
+				from: "peer".into(),
+				node_task: Some(node_task),
+				text: "combined answer".into(),
+			}),
+		),
+		AdmissionPolicy { keyed_asks: true },
+	)
+	.unwrap()
+	else {
+		panic!("task-bound Node completion for multiple joined Asks must be accepted")
+	};
+	s.apply(&answered_event).unwrap();
+	events.push(answered_event);
+	assert!(s.work.waiting_for("a").is_empty());
+	assert!(s.work.waiting_for("c").is_empty());
+	assert!(notices.iter().any(|n| n.recipient.as_deref() == Some("a")));
+	assert!(notices.iter().any(|n| n.recipient.as_deref() == Some("c")));
+	assert_eq!(value(&fold(&events).unwrap()), value(&s));
 }

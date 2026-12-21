@@ -185,6 +185,9 @@ pub struct Store {
 	pub(crate) silent_nodes:
 		std::sync::Arc<crate::apps::federation::remote::services::wire::SilentNodes>,
 	pub(crate) role_prompts: std::sync::Arc<std::sync::atomic::AtomicBool>,
+	/// Phase-2 rollout gate for keyed Ask admissions and structured `ask_delivery`
+	/// writes (ADR 0239). Defaults to `false` (phase 1 reader-first rollout).
+	pub(crate) keyed_asks: std::sync::Arc<std::sync::atomic::AtomicBool>,
 	pub(crate) journal_cache: std::sync::Arc<crate::cache::JournalCache>,
 }
 
@@ -693,6 +696,7 @@ impl Store {
 			role_prompts: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
 				role_prompts_enabled(),
 			)),
+			keyed_asks: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
 			journal_cache,
 		}
 		.with_memory_recovery(memory_recovery))
@@ -781,6 +785,24 @@ impl Store {
 	pub fn set_role_prompts(&self, enabled: bool) {
 		self.role_prompts
 			.store(enabled, std::sync::atomic::Ordering::Relaxed);
+	}
+
+	/// Configure the ADR 0239 phase-2 keyed Ask rollout switch from `[deployment]`.
+	pub fn with_keyed_asks(mut self, enabled: bool) -> Self {
+		self.keyed_asks = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(enabled));
+		self
+	}
+
+	/// Toggle the ADR 0239 phase-2 keyed Ask switch across clones of this Store.
+	pub fn set_keyed_asks(&self, enabled: bool) {
+		self.keyed_asks
+			.store(enabled, std::sync::atomic::Ordering::Relaxed);
+	}
+
+	/// Whether phase-2 keyed Ask admissions and structured `ask_delivery` writes
+	/// are enabled (ADR 0239). Readers always accept both legacy and new formats.
+	pub fn keyed_asks_enabled(&self) -> bool {
+		self.keyed_asks.load(std::sync::atomic::Ordering::Relaxed)
 	}
 
 	pub fn with_preview(mut self, domain: Option<String>, pod_port: Option<u16>) -> Self {
@@ -925,6 +947,7 @@ impl Store {
 			grant_peer_cache: self.grant_peer_cache.clone(),
 			silent_nodes: self.silent_nodes.clone(),
 			role_prompts: self.role_prompts.clone(),
+			keyed_asks: self.keyed_asks.clone(),
 			journal_cache: self.journal_cache.clone(),
 		})
 	}
@@ -1011,6 +1034,7 @@ impl Store {
 			grant_peer_cache: self.grant_peer_cache.clone(),
 			silent_nodes: self.silent_nodes.clone(),
 			role_prompts: self.role_prompts.clone(),
+			keyed_asks: self.keyed_asks.clone(),
 			journal_cache: self.journal_cache.clone(),
 		})
 	}

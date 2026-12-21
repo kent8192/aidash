@@ -768,10 +768,11 @@ async fn request_missing_replies_inner(
 			.as_ref()
 			.map(|(seq, dedup, trace)| (*seq, dedup.as_str(), *trace));
 		notify_run_caused(store, tx, run.id, &content, key.clone(), cause).await?;
-		if RunInput::for_run(&mut **tx, run.id)
-			.await?
-			.iter()
-			.any(|input| input.idempotency_key == key)
+		if store.keyed_asks_enabled()
+			&& RunInput::for_run(&mut **tx, run.id)
+				.await?
+				.iter()
+				.any(|input| input.idempotency_key == key)
 		{
 			AskDelivery {
 				queue: item.queue.clone(),
@@ -1463,16 +1464,18 @@ async fn recheck_inner(
 					limit,
 				)
 				.await?;
-				let mut delivery = AskDelivery::initial(
-					&queue_name,
-					&item_id,
-					&req.request_id,
-					&req.target,
-					target_task_id,
-					ask_msg.id,
-				);
-				delivery.delivery_kind = DeliveryKind::Redeliver;
-				delivery.record(&mut **access.tx, new_run_id, &key).await?;
+				if f.store.keyed_asks_enabled() {
+					let mut delivery = AskDelivery::initial(
+						&queue_name,
+						&item_id,
+						&req.request_id,
+						&req.target,
+						target_task_id,
+						ask_msg.id,
+					);
+					delivery.delivery_kind = DeliveryKind::Redeliver;
+					delivery.record(&mut **access.tx, new_run_id, &key).await?;
+				}
 				crate::apps::identity::services::run_inputs::publish(
 					&mut **access.tx,
 					ask_msg.thread_id,

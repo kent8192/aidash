@@ -853,9 +853,26 @@ pub enum Decision {
 	Duplicate,
 }
 
+/// Compatibility switch for two-phase keyed Ask rollout (ADR 0239).
+/// Defaults to phase 1 (`keyed_asks = false`): readers accept both keyed and
+/// legacy plain Asks while new admissions stay unkeyed until phase 2 is enabled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AdmissionPolicy {
+	pub keyed_asks: bool,
+}
+
 /// The Topology is the last resolved document in state, or the document
 /// supplied by TopologyApplied. Refusals are appendable at the current head.
 pub fn decide(state: &State, command: Command) -> Result<Decision, Refusal> {
+	decide_with(state, command, AdmissionPolicy::default())
+}
+
+/// Decide a command under an explicit admission policy (ADR 0239).
+pub fn decide_with(
+	state: &State,
+	command: Command,
+	policy: AdmissionPolicy,
+) -> Result<Decision, Refusal> {
 	state.check_identity(command.trace_id, &command.dedup_key)?;
 	if state.seen.contains_key(&command.dedup_key) {
 		return Ok(Decision::Duplicate);
@@ -875,9 +892,16 @@ pub fn decide(state: &State, command: Command) -> Result<Decision, Refusal> {
 		additional_send_holds: vec![],
 	};
 	// Admission only. Historical events without a key stay unkeyed in append.
+	// Phase-1 rollout (`keyed_asks = false`) keeps new admissions unkeyed so
+	// mixed-version readers never observe keyed routes before every reader is upgraded.
 	if let Change::Routed(Route::Asked { request_id, .. }) = &mut event.change {
-		request_id
-			.get_or_insert_with(|| super::team::ask_request_id(event.trace_id, &event.dedup_key));
+		if policy.keyed_asks {
+			request_id.get_or_insert_with(|| {
+				super::team::ask_request_id(event.trace_id, &event.dedup_key)
+			});
+		} else {
+			*request_id = None;
+		}
 	}
 	let result = if state.sequence != command.expected_sequence {
 		Err(Refusal::StaleHolder)
@@ -886,17 +910,19 @@ pub fn decide(state: &State, command: Command) -> Result<Decision, Refusal> {
 		next.apply_transition(&event)
 			.and_then(|outcome| {
 				// Replay accepts historical implicit returns (`Work::answer_held`).
-				// A new return may omit its ID only for one logical target.
+				// A new participant return may omit its ID only for one logical target.
+				// Task-bound Node completions (`node_task: Some(_)`) identify their
+				// delivered batch by Task via `Work::answer_node`, so they stay exempt.
 				if let Change::Routed(Route::Answered {
 					from,
 					request_id,
-					node_task,
+					node_task: None,
 					..
 				}) = &event.change
 				{
 					super::team::resolve_reply(
 						request_id.as_deref(),
-						state.work.ready_origins(from, *node_task),
+						state.work.ready_origins(from, None),
 					)
 					.map_err(routing::route_refusal)?;
 				}

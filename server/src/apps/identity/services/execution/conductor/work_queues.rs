@@ -4068,6 +4068,12 @@ async fn participate_in_item_inner(
 			} else {
 				OpenRequestKind::ExternalMember
 			};
+			let keyed_asks = f.store.keyed_asks_enabled();
+			let ask_body = if keyed_asks {
+				text
+			} else {
+				delivered_text.as_str()
+			};
 			let notices = state
 				.runtime
 				.queues
@@ -4076,7 +4082,7 @@ async fn participate_in_item_inner(
 					q.update_progress(&item_id, |prog| -> Result<Vec<Notice>> {
 						let notices = prog
 							.work
-							.ask_request(&pinned_doc, who, written, to, text, &req_id)
+							.ask_request(&pinned_doc, who, written, to, ask_body, &req_id)
 							.map_err(|e| Error::Refused(e.into()))?;
 						prog.open_requests.push(OpenRequest {
 							request_id: req_id.clone(),
@@ -4180,26 +4186,34 @@ async fn participate_in_item_inner(
 							});
 						}
 					} else {
-						let member = state
-							.runtime
-							.members
-							.get(to)
-							.or_else(|| state.runtime.draining_members.get(to))
-							.ok_or(Error::Forbidden)?;
-						let delivery = expert::AskDelivery::initial(
-							&queue_name,
-							&item_id,
-							&req_id,
-							to,
-							member.task,
-							post.id,
-						);
+						let notice_key = if keyed_asks {
+							let member = state
+								.runtime
+								.members
+								.get(to)
+								.or_else(|| state.runtime.draining_members.get(to))
+								.ok_or(Error::Forbidden)?;
+							expert::AskDelivery::initial(
+								&queue_name,
+								&item_id,
+								&req_id,
+								to,
+								member.task,
+								post.id,
+							)
+							.pending_key()?
+						} else {
+							format!(
+								"{}wq-ext-ask:{key}:{idx}",
+								aidash_domain::run_input::TEAM_NOTICE_PREFIX
+							)
+						};
 						teams::deliver_queue_notice(
 							&f.store,
 							access.tx.native_mut(),
 							state,
 							notice,
-							delivery.pending_key()?,
+							notice_key,
 							Some(run.id),
 						)
 						.await?;

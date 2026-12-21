@@ -48,8 +48,10 @@ from historical message content.
 ## Upgrade
 
 1. Apply execution migration 0310. Deploy readers that accept missing IDs
-   and nullable delivery records to every API, Worker and recovery process.
-   Keep the previous writers during this phase.
-2. Once every reader understands the new records, enable keyed admissions
-   and structured delivery writes together. Retain old tool pins and the
-   dual readers. Never backfill IDs for previously delivered plain Asks.
+   and nullable delivery records to every API, Worker and recovery process
+   with `[deployment] keyed_asks_enabled = false` (the default). Keep the
+   previous unkeyed Ask and legacy delivery writers during this phase.
+2. Once every reader understands the new records, set
+   `[deployment] keyed_asks_enabled = true` to enable keyed admissions and
+   structured delivery writes together. Retain old tool pins and the dual
+   readers. Never backfill IDs for previously delivered plain Asks.
