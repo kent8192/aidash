@@ -109,6 +109,33 @@ async fn upstream(State(state): State<Arc<ProviderState>>, request: Request) -> 
 				.unwrap();
 		}
 		Some("huge") => return Response::new(Body::from(vec![b'x'; 1_048_577])),
+		Some(mode @ ("stream_context" | "stream_choice" | "responses_context")) => {
+			let failure = match mode {
+				"stream_context" => format!(
+					"data: {{\"error\":{{\"code\":400,\"message\":\"This model's maximum context length is 8192 tokens {CANARY}\"}},\"usage\":{{\"prompt_tokens\":4,\"completion_tokens\":2,\"total_tokens\":6}}}}\n\n"
+				),
+				"stream_choice" => format!(
+					"data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"partial\"}},\"finish_reason\":\"error\",\"error\":{{\"code\":502,\"message\":\"upstream {CANARY}\",\"metadata\":{{\"error_type\":\"provider_unavailable\",\"raw\":\"{CANARY}\"}}}}}}]}}\n\n"
+				),
+				_ => format!(
+					"event: response.failed\r\ndata: {{\"type\":\"response.failed\",\"response\":{{\"status\":\"failed\",\"error\":{{\"code\":\"invalid_prompt\",\"message\":\"Prompt rejected {CANARY}\"}},\"error_type\":\"context_length_exceeded\",\"usage\":{{\"input_tokens\":7,\"output_tokens\":0}}}}}}\r\n\r\n"
+				),
+			};
+			// Split the failure across chunks to exercise line framing.
+			let (head, tail) = failure.split_at(failure.len() / 2);
+			let chunks = [
+				"data: {\"choices\":[{\"delta\":{\"content\":\"early\"}}]}\n\n".to_owned(),
+				head.to_owned(),
+				tail.to_owned(),
+			];
+			let stream = futures_util::stream::iter(
+				chunks.map(|chunk| Ok::<_, std::io::Error>(Bytes::from(chunk))),
+			);
+			return Response::builder()
+				.header(header::CONTENT_TYPE, "text/event-stream")
+				.body(Body::from_stream(stream))
+				.unwrap();
+		}
 		_ => {}
 	}
 	if value.get("stream") == Some(&Value::Bool(true)) {
@@ -1482,6 +1509,70 @@ async fn sanitized_errors_and_audits_omit_canary_and_disconnects_are_audited() {
 		serde_json::from_str::<Value>(&logs[2]).unwrap()["status"],
 		499
 	);
+}
+
+/// ADR 0227: a provider failure on an open stream reaches the Worker only as
+/// machine codes and a typed class. Earlier output and usage survive.
+#[tokio::test]
+async fn streamed_failures_are_classified_without_exposing_provider_errors() {
+	let f = Fixture::new().await;
+	for (mode, code, kind) in [
+		("stream_context", json!(400), "context_length_exceeded"),
+		("stream_choice", json!(502), "provider_unavailable"),
+		(
+			"responses_context",
+			json!("invalid_prompt"),
+			"context_length_exceeded",
+		),
+	] {
+		let mut request = chat();
+		request["stream"] = json!(true);
+		request["test"] = json!(mode);
+		let response = f
+			.request(&f.claims(), "POST", "/api/v1/chat/completions", request)
+			.await;
+		assert_eq!(response.status(), 200, "{mode}");
+		let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+		let text = String::from_utf8(bytes.to_vec()).unwrap();
+		assert!(!text.contains(CANARY), "{mode}: {text}");
+		assert!(text.contains("early"), "{mode}: {text}");
+		let events: Vec<Value> = text
+			.lines()
+			.filter_map(|line| line.trim_end_matches('\r').strip_prefix("data: "))
+			.filter_map(|data| serde_json::from_str(data).ok())
+			.collect();
+		let error = match mode {
+			"stream_context" => {
+				let failure = &events[1];
+				assert_eq!(failure["usage"]["total_tokens"], 6);
+				failure["error"].clone()
+			}
+			"stream_choice" => {
+				let choice = &events[1]["choices"][0];
+				assert_eq!(choice["delta"]["content"], "partial");
+				assert_eq!(choice["finish_reason"], "error");
+				choice["error"].clone()
+			}
+			_ => {
+				let failed = &events[1]["response"];
+				assert_eq!(events[1]["type"], "response.failed");
+				assert_eq!(failed["status"], "failed");
+				assert_eq!(failed["error_type"], kind);
+				assert_eq!(failed["usage"]["input_tokens"], 7);
+				assert!(text.contains("event: response.failed\r\n"), "{text}");
+				failed["error"].clone()
+			}
+		};
+		assert_eq!(
+			error,
+			json!({"code": code, "message": "upstream rejected the request", "metadata": {"error_type": kind}}),
+			"{mode}"
+		);
+	}
+	let logs = f.logs.0.lock().unwrap();
+	assert!(logs.iter().all(|line| !line.contains(CANARY)));
+	let first: Value = serde_json::from_str(&logs[0]).unwrap();
+	assert_eq!(first["usage"]["total_tokens"], 6);
 }
 
 #[tokio::test]

@@ -651,20 +651,19 @@ async fn a_source_checkpoint_is_durable_and_keeps_the_lease(
 	// Assert: the saved revision is adopted, the lease still admits the step's
 	// next save, and a reload sees recovery.
 	assert_eq!(run.revision, revision + 1);
-	assert_eq!(run.recovery.degraded.outage, false);
+	assert!(!run.recovery.degraded.outage);
 	f.store
 		.save_run(&TEST_FIXTURE, &run, worker, "execution.sources_observed")
 		.await
 		.unwrap();
-	assert_eq!(
-		f.store
+	assert!(
+		!f.store
 			.run(&TEST_FIXTURE, run.id)
 			.await
 			.unwrap()
 			.recovery
 			.degraded
-			.outage,
-		false
+			.outage
 	);
 	f.store
 		.release_lease(&TEST_FIXTURE, run.id, worker)

@@ -1078,6 +1078,9 @@ fn input_too_large(status: u16, body: Option<&Value>) -> Option<String> {
 				.and_then(|b| b.pointer("/error/code"))
 				.and_then(Value::as_str)
 				== Some("provider_input_too_large"))
+		|| body
+			.and_then(openrouter_error_type)
+			.is_some_and(|kind| matches!(kind, "payload_too_large" | "image_too_large"))
 	{
 		return Some(provider_message(body).unwrap_or_else(|| format!("HTTP {status}")));
 	}
@@ -1132,7 +1135,24 @@ pub(crate) fn provider_input_too_large(provider: &str, model: &str, message: &st
 
 /// Provider-proven Context Overflow, as reported by OpenRouter ("This endpoint's
 /// maximum context length is N tokens...") or relayed upstream wording.
+/// OpenRouter's canonical refusal type. Chat places it in `error.metadata`,
+/// and a failed Responses object carries it beside `error`. Protocol-native
+/// codes and messages are best effort, so this type is checked first.
+/// <https://openrouter.ai/docs/api_reference/errors-and-debugging#typed-error-codes>
+pub(crate) fn openrouter_error_type(body: &Value) -> Option<&str> {
+	[
+		"/error/metadata/error_type",
+		"/error_type",
+		"/response/error_type",
+	]
+	.iter()
+	.find_map(|pointer| body.pointer(pointer).and_then(Value::as_str))
+}
+
 fn context_overflow(body: &Value) -> bool {
+	if openrouter_error_type(body) == Some("context_length_exceeded") {
+		return true;
+	}
 	const PATTERNS: [&str; 5] = [
 		"maximum context length",
 		"context_length_exceeded",

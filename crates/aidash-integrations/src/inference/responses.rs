@@ -644,10 +644,14 @@ fn parse_response(body: &[u8]) -> Result<ModelResponse> {
 	let cost = super::provider_cost(body);
 	match value["status"].as_str() {
 		Some("incomplete") => incomplete(&value, cost, true),
-		Some("failed") => Err(openrouter_stream_failure(value.get("error"))),
-		_ if value.get("error").is_some_and(Value::is_object) => {
-			Err(openrouter_stream_failure(value.get("error")))
-		}
+		Some("failed") => Err(openrouter_stream_failure(
+			value.get("error"),
+			value.get("error_type"),
+		)),
+		_ if value.get("error").is_some_and(Value::is_object) => Err(openrouter_stream_failure(
+			value.get("error"),
+			value.get("error_type"),
+		)),
 		_ => completed_with_cost(&value, cost, true),
 	}
 }
@@ -973,14 +977,14 @@ impl<'a> Assembler<'a> {
 			Some("response.failed") => {
 				let error = event.pointer("/response/error").cloned();
 				self.finished = Some(Err(if self.openrouter {
-					openrouter_stream_failure(error.as_ref())
+					openrouter_stream_failure(error.as_ref(), event.pointer("/response/error_type"))
 				} else {
 					stream_failure(error.as_ref())
 				}));
 			}
 			Some("error") => {
 				self.finished = Some(Err(if self.openrouter {
-					openrouter_stream_failure(event.get("error").or(Some(&event)))
+					openrouter_stream_failure(event.get("error").or(Some(&event)), None)
 				} else {
 					stream_failure(
 						event
@@ -1069,8 +1073,27 @@ fn stream_failure(error: Option<&Value>) -> Error {
 /// An OpenRouter failure that arrived after the stream opened. It is mapped
 /// like a rejected request, but nothing is replayed because progress was
 /// already shown.
-fn openrouter_stream_failure(error: Option<&Value>) -> Error {
-	let body = error.map(|error| json!({"error": error}));
+fn openrouter_stream_failure(error: Option<&Value>, error_type: Option<&Value>) -> Error {
+	let mut body = error.map(|error| json!({"error": error}));
+	// A failed Responses object carries OpenRouter's canonical `error_type`
+	// beside `error`. Move it where Chat places it so both wires classify alike.
+	if let Some(kind) = error_type.filter(|kind| kind.is_string()) {
+		let body = body.get_or_insert_with(|| json!({"error": {}}));
+		if let Some(error) = body["error"].as_object_mut() {
+			match error
+				.entry("metadata")
+				.or_insert_with(|| json!({}))
+				.as_object_mut()
+			{
+				Some(metadata) => {
+					metadata.entry("error_type").or_insert_with(|| kind.clone());
+				}
+				None => {
+					error.insert("metadata".into(), json!({"error_type": kind}));
+				}
+			}
+		}
+	}
 	let code = error.and_then(|error| error.get("code"));
 	// An explicit HTTP-equivalent code takes precedence over message heuristics,
 	// just as it does for Chat Completions and pre-stream HTTP rejections.
@@ -1078,12 +1101,18 @@ fn openrouter_stream_failure(error: Option<&Value>) -> Error {
 		.and_then(Value::as_u64)
 		.and_then(|code| u16::try_from(code).ok())
 		.filter(|code| (400..=599).contains(code))
-		.unwrap_or_else(|| match code.and_then(Value::as_str) {
-			Some("rate_limit_exceeded") => 429,
-			Some(code) if code.ends_with("_unavailable") => 503,
-			_ if body.as_ref().is_some_and(super::context_overflow) => 400,
-			_ => 502,
-		});
+		.unwrap_or_else(
+			|| match body.as_ref().and_then(super::openrouter_error_type) {
+				Some("context_length_exceeded") => 400,
+				Some("payload_too_large") => 413,
+				_ => match code.and_then(Value::as_str) {
+					Some("rate_limit_exceeded") => 429,
+					Some(code) if code.ends_with("_unavailable") => 503,
+					_ if body.as_ref().is_some_and(super::context_overflow) => 400,
+					_ => 502,
+				},
+			},
+		);
 	// A failure inside an open stream names no model, so it keeps the plain mapping.
 	super::stream_rejection(status, body.as_ref(), true)
 }
