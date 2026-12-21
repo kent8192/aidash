@@ -975,9 +975,7 @@ async fn execute(
 				let proof = Evidence::Run {
 					id: *run,
 					revision: *revision,
-					digest: aidash_domain::semantic::indexing::content_digest(
-						&serde_json::to_string(&record)?,
-					),
+					digest: super::units::run_proof_digest(&record)?,
 				};
 				let (text, evidence) =
 					super::learning::input(scope.lease, bank, &proof, &policy.bounds).await?;

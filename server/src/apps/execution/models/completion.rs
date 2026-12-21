@@ -25,7 +25,7 @@ impl Run {
 			.ok_or_else(|| Error::Conflict("run unavailable".into()))?;
 		let (sql, values) = Query::select()
 			.expr_as(
-				Expr::cust(super::RunLease::live_now_sql(Self::table_name())),
+				super::RunLease::live_now(Self::table_name()),
 				Alias::new("leased"),
 			)
 			.from(Alias::new(Self::table_name()))

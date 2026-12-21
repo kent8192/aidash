@@ -11,3 +11,21 @@ WHERE COALESCE(
 -- check (execution/0003, renamed by 0150).
 CREATE INDEX dashboard_status_waiting_task_executions ON public.task_executions (id)
     WHERE control = 'PAUSED' AND error = 'identity status unavailable';
+
+-- Older receivers compare the entire retained Activation. Its error was
+-- either null or the fixed sentence, including when no Run survived purge.
+-- Some partial histories have not installed identity/0064 yet.
+DO $receipts$
+BEGIN
+    IF to_regclass('public.authorization_remote_terminal_receipts') IS NOT NULL THEN
+        UPDATE public.authorization_remote_terminal_receipts AS receipt
+        SET activation = (activation - 'causes') || jsonb_build_object(
+            'error', CASE WHEN COALESCE(
+                (SELECT run.error IS NOT NULL FROM public.task_executions AS run
+                 WHERE run.id = receipt.id AND run.tenant = receipt.tenant),
+                activation #>> '{causes,terminal_cause,kind}' IS NOT NULL
+            ) THEN 'Remote execution requires attention.' END)
+        WHERE activation ? 'causes' AND NOT (activation ? 'error');
+    END IF;
+END
+$receipts$;
