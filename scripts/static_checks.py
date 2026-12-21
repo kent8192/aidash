@@ -229,7 +229,7 @@ FORBIDDEN = {
 }
 
 
-def dependencies_of(manifest):
+def dependencies_of(manifest, workspace):
     """Every package a manifest names, across normal, dev, build and target tables."""
     data = tomllib.loads(manifest.read_text())
     tables = [data.get(kind, {}) for kind in ("dependencies", "dev-dependencies", "build-dependencies")]
@@ -238,6 +238,8 @@ def dependencies_of(manifest):
     names = set()
     for table in tables:
         for key, spec in table.items():
+            if isinstance(spec, dict) and spec.get("workspace"):
+                spec = workspace.get(key, spec)
             names.add(spec.get("package", key) if isinstance(spec, dict) else key)
     return data.get("package", {}).get("name"), names
 
@@ -249,12 +251,18 @@ def forbidden(package, banned):
 
 
 def check_boundaries(root):
+    root_manifest = root / "Cargo.toml"
+    root_data = tomllib.loads(root_manifest.read_text()) if root_manifest.exists() else {}
+    workspace = root_data.get("workspace", {}).get("dependencies", {})
     graph = {}
     for manifest in [*sorted((root / "crates").glob("*/Cargo.toml")), root / "server" / "Cargo.toml"]:
         if manifest.exists():
-            name, names = dependencies_of(manifest)
+            name, names = dependencies_of(manifest, workspace)
             graph[name] = names
     errors = []
+    allowed = {"serde", "serde_json", "uuid", "thiserror"}
+    for dependency in sorted(graph.get("aidash-runner-protocol", set()) - allowed):
+        errors.append(f"aidash-runner-protocol must not depend on {dependency} (ADR 0236)")
     for crate, banned in FORBIDDEN.items():
         # Walk the workspace crates this one reaches, so a path through
         # another workspace crate counts too.
@@ -390,7 +398,7 @@ def check_markers(root):
 
 def check_runner_codes(root):
     """Every literal Runner refusal must hit an exhaustively classified Rust variant."""
-    contract = root / "crates/aidash-application/src/ports/capabilities/execution_pod.rs"
+    contract = root / "crates/aidash-runner-protocol/src/error.rs"
     known = set(re.findall(r'"([a-z_0-9]+)"\s*=> Self::', contract.read_text()))
     errors = []
     for path in sorted((root / "runner").glob("*.py")):

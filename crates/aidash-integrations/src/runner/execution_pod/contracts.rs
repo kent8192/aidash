@@ -11,6 +11,7 @@ use aidash_application::{
 	scratch::space_base::TaskPlacement,
 };
 use aidash_domain::scratch::lifecycle::CheckpointKey;
+use aidash_runner_protocol::canonical::canonical_json;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, extract::OriginalUri, routing::post};
 use std::num::NonZeroU64;
@@ -376,26 +377,6 @@ fn load(name: &str) -> Value {
 	serde_json::from_slice(&std::fs::read(fixtures().join(name)).unwrap()).unwrap()
 }
 
-// Python's sort_keys=True, separators=(',', ':') and ensure_ascii default.
-// Supplementary characters become a pair of lowercase UTF-16 escapes.
-fn canonical(mut value: Value, ascii: bool) -> String {
-	use std::fmt::Write;
-	value.sort_all_objects();
-	let text = serde_json::to_string(&value).unwrap();
-	if !ascii {
-		return text;
-	}
-	let mut escaped = String::new();
-	for unit in text.encode_utf16() {
-		if unit >= 127 {
-			write!(escaped, "\\u{unit:04x}").unwrap();
-		} else {
-			escaped.push(char::from(unit as u8));
-		}
-	}
-	escaped
-}
-
 #[test]
 fn wire_parity() {
 	use hmac::{Hmac, Mac};
@@ -406,7 +387,7 @@ fn wire_parity() {
 	for case in identities {
 		let mut request = case["request"].clone();
 		request.as_object_mut().unwrap().remove("proxy_credential");
-		let wire = canonical(request, true);
+		let wire = canonical_json(&request, true);
 		assert_eq!(wire, case["wire"]);
 		assert_eq!(format!("{:x}", Sha256::digest(wire)), case["sha256"]);
 	}
@@ -419,7 +400,7 @@ fn wire_parity() {
 			.len()
 	);
 	for case in proofs {
-		let wire = canonical(case["result"].clone(), true);
+		let wire = canonical_json(&case["result"], true);
 		assert_eq!(wire, case["wire"]);
 		let mut mac =
 			Hmac::<Sha256>::new_from_slice(case["key"].as_str().unwrap().as_bytes()).unwrap();
@@ -427,11 +408,11 @@ fn wire_parity() {
 		assert_eq!(format!("{:x}", mac.finalize().into_bytes()), case["auth"]);
 	}
 	let allocation = &vectors["allocation"];
-	let wire = canonical(allocation["receipt"].clone(), false);
+	let wire = canonical_json(&allocation["receipt"], false);
 	assert_eq!(wire, allocation["wire"]);
 	assert_eq!(format!("{:x}", Sha256::digest(wire)), allocation["sha256"]);
 	let journal = &vectors["journal"];
-	let saved = canonical(journal["record"].clone(), true);
+	let saved = canonical_json(&journal["record"], true);
 	let dir = tempfile::tempdir().unwrap();
 	let path = dir.path().join("record.json");
 	std::fs::write(&path, &saved).unwrap();

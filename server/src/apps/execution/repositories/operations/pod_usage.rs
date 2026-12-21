@@ -9,17 +9,9 @@ use aidash_application::{
 	usage::PodTime,
 };
 use async_trait::async_trait;
-use serde::Deserialize;
 use uuid::Uuid;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Page {
-	instance: Uuid,
-	receipts: Vec<AllocationReceipt>,
-	next_after: String,
-	pending_evidence: u64,
-}
+use aidash_application::ports::capabilities::execution_pod::control::ReceiptPage as Page;
 #[async_trait]
 impl PodUsageRepository for Repository<'_> {
 	async fn pending_allocations(&self, after: Option<Uuid>) -> Result<AllocationPage> {
