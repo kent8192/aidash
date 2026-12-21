@@ -748,7 +748,7 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 
 	let (_thread_alpha, run_alpha) = env.seed_run(tenant, &alpha, &alice).await;
 	let (_thread_beta, run_beta) = env.seed_run(tenant, &beta, &alice).await;
-	let (_drive_id, _drive_ver_id, drive_entry_id) = seed_drive_file(
+	let (drive_id, _drive_ver_id, drive_entry_id) = seed_drive_file(
 		&env,
 		tenant,
 		&beta,
@@ -808,26 +808,42 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 		.await;
 	assert_eq!(app_reads, 1);
 
-	// Reading Drive under `run_beta` records the entry in `drive_run_reads`
-	// (projected as `"drive_file"` by `AuthorizationRunRead::for_run`).
-	let (_st, drive_read) = graphql_token(
-		&env,
-		&run_token,
-		r#"query($n: String!) { drive(node: $n) { files { id path } total } }"#,
-		json!({ "n": beta }),
-	)
-	.await;
-	assert!(drive_read["errors"].is_null(), "{drive_read}");
-	let drive_dep_count = env
-		.count(&format!(
-			"SELECT count(*) FROM drive_run_reads WHERE run_id = '{}' AND entry_id = '{drive_entry_id}'",
-			run_beta.id
-		))
-		.await;
-	assert_eq!(
-		drive_dep_count, 1,
-		"Drive reads under a Run must record drive_run_reads provenance"
-	);
+	// Two full batches plus one row. Only the delivered file and version
+	// become dependencies of each page, even though total covers all rows.
+	sqlx::query("UPDATE drives SET head=201 WHERE id=$1")
+		.bind(drive_id)
+		.execute(env.driver())
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO drive_versions (id,tenant,drive_id,version,author,created_at,change_count)
+		SELECT gen_random_uuid(),tenant,drive_id,n,author,now(),1 FROM drive_versions CROSS JOIN generate_series(2,201) n WHERE drive_id=$1 AND version=1")
+	.bind(drive_id).execute(env.driver()).await.unwrap();
+	sqlx::query("INSERT INTO drive_entries (id,tenant,drive_id,path,digest,size,media_type,added_in_version,indexed)
+		SELECT gen_random_uuid(),tenant,drive_id,'z-'||lpad(n::text,3,'0'),digest,size,media_type,n,false FROM drive_entries CROSS JOIN generate_series(2,201) n WHERE id=$1")
+	.bind(drive_entry_id).execute(env.driver()).await.unwrap();
+	for (offset, path, version) in [(0, "secret.txt", 201), (1, "z-002", 200)] {
+		let (status, page)=graphql_token(&env,&run_token,
+			r#"query($n:String!,$start:Int!){ drive(node:$n,limit:1,offset:$start){files{path} versions{version} total} }"#,
+			json!({"n":beta,"start":offset})).await;
+		assert_eq!(status, 200);
+		assert_eq!(
+			page["data"]["drive"],
+			json!({"files":[{"path":path}],"versions":[{"version":version}],"total":201}),
+			"{page}"
+		);
+		for query in [
+			format!(
+				"SELECT count(*) FROM drive_run_reads WHERE run_id='{}'",
+				run_beta.id
+			),
+			format!(
+				"SELECT count(*) FROM app_run_reads WHERE run_id='{}' AND kind='drive' AND source<>'\"node\"'",
+				run_beta.id
+			),
+		] {
+			assert_eq!(env.count(&query).await, offset + 1);
+		}
+	}
 
 	// Before revocation, `bob` sees `run_beta`'s output.
 	let before = env

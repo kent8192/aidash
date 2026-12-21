@@ -1052,6 +1052,50 @@ pub async fn list_runs(
 	.await
 }
 
+/// Count the authorized snapshot without loading its files. Only publications
+/// produced under a Run need the recursive authorization walk.
+async fn readable_snapshot_count(
+	access: &mut Access,
+	drive: &drive_repo::Drive,
+	tenant: &str,
+	query: &mut reinhardt::query::SelectStatement,
+) -> Result<usize> {
+	let versions = Query::select()
+		.column(Alias::new("added_in_version"))
+		.from_subquery(query.clone(), Alias::new("snapshot"))
+		.to_owned();
+	let producers = native::query(
+		&Query::select()
+			.columns(["version", "run_id"].map(Alias::new))
+			.from(Alias::new("drive_versions"))
+			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(Expr::col("drive_id").eq(Expr::value(drive.id)))
+			.and_where(Expr::col("run_id").is_not_null())
+			.and_where(Expr::col("version").in_subquery(versions))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut **access.tx)
+	.await?;
+	let mut denied = Vec::<i64>::new();
+	for row in producers {
+		if !access.run_reads_visible(row.try_get("run_id")?).await? {
+			denied.push(row.try_get("version")?);
+		}
+	}
+	if !denied.is_empty() {
+		query.and_where(Expr::col("added_in_version").is_not_in(denied));
+	}
+	let count: i64 = native::query_scalar(
+		&Query::select()
+			.expr(reinhardt::query::Func::count(Expr::col("id").into()))
+			.from_subquery(query.clone(), Alias::new("readable_snapshot"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut **access.tx)
+	.await?;
+	usize::try_from(count).map_err(|_| Error::Invalid("invalid Drive count".into()))
+}
+
 /// Lists Drive file metadata and versions across readable in-scope local Nodes (`aidash:drive`).
 pub async fn list_drive(
 	f: &Federation,
@@ -1074,7 +1118,41 @@ pub async fn list_drive(
 				let tenant = access.identity.tenant.clone();
 				let mut file_items = Vec::new();
 				let mut version_items = Vec::new();
-				let mut read_entries = Vec::new();
+				let limit = params
+					.limit
+					.unwrap_or(DEFAULT_PAGE_LIMIT)
+					.min(MAX_METADATA_PAGE);
+				let start = params.offset.unwrap_or_default();
+				let mut file_total = 0;
+				let mut path = None;
+				let direct_filter = match &params.filter {
+					None => true,
+					Some(FilterExpr::Condition(c))
+						if c.field.as_str() == "path"
+							&& c.op == aidash_domain::collections::LookupOp::Exact
+							&& c.value_type == Some(FieldValueType::Text) =>
+					{
+						path = c.value.as_ref().and_then(Value::as_str);
+						path.is_some()
+					}
+					_ => false,
+				};
+				let path_order = match params.sort.as_slice() {
+					[] => Some(Order::Asc),
+					[spec]
+						if readable.len() == 1
+							&& spec.field.as_str() == "path"
+							&& spec.value_type == FieldValueType::Text =>
+					{
+						Some(if spec.direction == SortDirection::Desc {
+							Order::Desc
+						} else {
+							Order::Asc
+						})
+					}
+					_ => None,
+				};
+				let direct = direct_filter && path_order.is_some();
 				for node in readable {
 					let (drive, grant) = match drive_repo::drive(access, &node.name, false).await {
 						Ok(pair) => pair,
@@ -1088,13 +1166,31 @@ pub async fn list_drive(
 						Err(err) => return Err(err),
 					};
 					drive_repo::readable(&mut query, &grant);
+					let (mut offset, mut remaining) = if direct {
+						if let Some(path) = path {
+							query.and_where(Expr::col("path").eq(path.to_owned()));
+						}
+						let offset = start.saturating_sub(file_total);
+						let count =
+							readable_snapshot_count(access, &drive, &tenant, &mut query).await?;
+						file_total += count;
+						(
+							offset as u64,
+							limit
+								.saturating_sub(file_items.len())
+								.min(count.saturating_sub(offset)),
+						)
+					} else {
+						(0, usize::MAX)
+					};
 					query
-						.order_by(Alias::new("path"), Order::Asc)
+						.order_by(Alias::new("path"), path_order.unwrap_or(Order::Asc))
 						.order_by(Alias::new("id"), Order::Asc);
 					let mut visible_versions: BTreeMap<i64, bool> = BTreeMap::new();
-					let mut offset = 0u64;
-					loop {
-						query.limit(HISTORY_BATCH as u64).offset(offset);
+					while remaining > 0 {
+						query
+							.limit(remaining.min(HISTORY_BATCH) as u64)
+							.offset(offset);
 						let entries =
 							drive_repo::rows::<drive_repo::Entry>(access.tx.as_mut(), &query)
 								.await?;
@@ -1115,7 +1211,7 @@ pub async fn list_drive(
 							if !visible {
 								continue;
 							}
-							read_entries.push(entry.id);
+
 							let encoded_path = percent_encode_query(&entry.file.path);
 							file_items.push(AidashDriveFileItem {
 								id: entry.id,
@@ -1139,25 +1235,48 @@ pub async fn list_drive(
 							break;
 						}
 						offset += count as u64;
+						remaining = remaining.saturating_sub(count);
 					}
-					version_items.extend(
-						visible_versions_for_drive(access, &drive, &grant, None, caller_run_id)
-							.await?,
-					);
+					// A path condition cannot match a Drive Version, which has no path.
+					if path.is_none() {
+						let take = if direct {
+							Some(
+								start
+									.saturating_add(limit)
+									.saturating_sub(version_items.len()),
+							)
+						} else {
+							None
+						};
+						version_items.extend(
+							visible_versions_for_drive(access, &drive, &grant, None, take).await?,
+						);
+					}
 				}
+				let page = if direct {
+					TypedPage {
+						items: file_items,
+						total: file_total,
+						limit,
+						offset: start,
+					}
+				} else {
+					filter_sort_page(file_items, &params)?
+				};
+				let versions = filter_sort_page(version_items, &params)?.items;
 				if let Some(run_id) = caller_run_id {
-					for entry_id in read_entries {
-						record_drive_entry_read(access.tx.as_mut(), &tenant, run_id, entry_id)
+					for entry in &page.items {
+						record_drive_entry_read(access.tx.as_mut(), &tenant, run_id, entry.id)
 							.await?;
 					}
+					record_version_reads(access, &tenant, run_id, &versions).await?;
 				}
-				let page = filter_sort_page(file_items, &params)?;
 				Ok(AidashDriveResult {
 					files: page.items,
 					total: page.total,
 					limit: page.limit,
 					offset: page.offset,
-					versions: filter_sort_page(version_items, &params)?.items,
+					versions,
 				})
 			})
 		},
@@ -2888,8 +3007,7 @@ pub async fn load_evidence_drive_versions(
 				Err(error) => return Err(error),
 			};
 			let visible =
-				visible_versions_for_drive(&mut access, &drive, &grant, Some(&ids), caller_run_id)
-					.await?;
+				visible_versions_for_drive(&mut access, &drive, &grant, Some(&ids), None).await?;
 			if visible.is_empty() {
 				continue;
 			}
@@ -2906,6 +3024,7 @@ pub async fn load_evidence_drive_versions(
 			)
 			.await?;
 			if let Some(run_id) = caller_run_id {
+				record_version_reads(&mut access, &tenant, run_id, &visible).await?;
 				record_run_aidash_read(
 					access.tx.as_mut(),
 					&tenant,
@@ -2931,12 +3050,32 @@ pub async fn load_evidence_drive_versions(
 	}
 }
 
+async fn record_version_reads(
+	access: &mut Access,
+	tenant: &str,
+	run_id: Uuid,
+	versions: &[AidashDriveVersionItem],
+) -> Result<()> {
+	for item in versions {
+		record_source(
+			access.tx.as_mut(),
+			tenant,
+			run_id,
+			Some(&item.node),
+			"drive",
+			AppSource::DriveVersion(item.id),
+		)
+		.await?;
+	}
+	Ok(())
+}
+
 async fn visible_versions_for_drive(
 	access: &mut Access,
 	drive: &drive_repo::Drive,
 	grant: &drive_repo::Grant,
 	ids: Option<&[Uuid]>,
-	caller_run_id: Option<Uuid>,
+	take: Option<usize>,
 ) -> Result<Vec<AidashDriveVersionItem>> {
 	let mut query = Query::select();
 	query
@@ -2948,18 +3087,28 @@ async fn visible_versions_for_drive(
 	if let Some(ids) = ids {
 		query.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)));
 	}
-	if let Some(counts) =
-		drive_repo::readable_version_counts(access.tx.as_mut(), drive, grant).await?
-	{
-		if counts.is_empty() {
-			return Ok(Vec::new());
-		}
-		query.and_where(Expr::col("version").is_in(counts.keys().copied()));
+	if !grant.administrator {
+		let mut paths = Query::select();
+		paths
+			.column(Alias::new("id"))
+			.from(Alias::new("drive_entries"))
+			.and_where(Expr::col("tenant").eq(grant.tenant.clone()))
+			.and_where(Expr::col("drive_id").eq(Expr::value(drive.id)))
+			.and_where(
+				Expr::col("added_in_version")
+					.equals((Alias::new("drive_versions"), Alias::new("version")))
+					.or(Expr::col("removed_in_version")
+						.equals((Alias::new("drive_versions"), Alias::new("version")))),
+			);
+		drive_repo::readable(&mut paths, grant);
+		query.and_where(Expr::exists(paths));
 	}
 	let mut out = Vec::new();
 	let mut offset = 0u64;
-	loop {
-		query.limit(HISTORY_BATCH as u64).offset(offset);
+	let take = take.unwrap_or(usize::MAX);
+	while out.len() < take {
+		let batch = (take - out.len()).min(HISTORY_BATCH);
+		query.limit(batch as u64).offset(offset);
 		let rows = native::query(&query.to_string(PostgresQueryBuilder))
 			.fetch_all(&mut **access.tx)
 			.await?;
@@ -2971,17 +3120,6 @@ async fn visible_versions_for_drive(
 			}
 			let id: Uuid = row.try_get("id")?;
 			let created_at: DateTime<Utc> = row.try_get("created_at")?;
-			if let Some(run_id) = caller_run_id {
-				record_source(
-					access.tx.as_mut(),
-					&grant.tenant,
-					run_id,
-					Some(&drive.node),
-					"drive",
-					AppSource::DriveVersion(id),
-				)
-				.await?;
-			}
 			out.push(AidashDriveVersionItem {
 				id,
 				drive_id: drive.id,
@@ -2992,7 +3130,7 @@ async fn visible_versions_for_drive(
 				created_at: created_at.to_rfc3339(),
 			});
 		}
-		if count < HISTORY_BATCH {
+		if count < batch {
 			break;
 		}
 		offset += count as u64;
