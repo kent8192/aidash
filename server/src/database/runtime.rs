@@ -176,15 +176,9 @@ async fn run_after_release(
 			let mut select = Query::select();
 			super::disposal::select_backend_identity(&mut select);
 			let lookup = select.to_string(PostgresQueryBuilder);
-			let (system_id, backend_pid, backend_start): (i64, i32, String) =
+			let row: super::disposal::BackendIdentityRow =
 				sqlx::query_as(&lookup).fetch_one(&mut *connection).await?;
-			disposal_identity = Some((
-				super::disposal::BackendKey {
-					system_id,
-					backend_pid,
-				},
-				backend_start,
-			));
+			disposal_identity = Some(row.into_identity());
 		}
 		#[cfg(test)]
 		if let Some(hook) = hook
@@ -207,11 +201,11 @@ async fn run_after_release(
 		Ok(()) => super::workload::reusable(connection, age).await,
 		Err(error) => Err(error),
 	};
-	if let Some((key, backend_start)) = disposal_identity {
+	if let Some(identity) = disposal_identity {
 		if matches!(reusable, Ok(true)) {
-			super::disposal::confirm_identity(key, &backend_start);
+			super::disposal::confirm_identity(&identity);
 		} else {
-			super::disposal::await_backend_termination(key, &backend_start);
+			super::disposal::await_backend_termination(&identity);
 		}
 	}
 	#[cfg(test)]
