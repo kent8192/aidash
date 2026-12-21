@@ -18,6 +18,7 @@ JOURNAL = 'journal_eval'
 DOCUMENT = 'document'
 SESSIONS = '/v2/journal-eval/sessions'
 JOBS = '/v2/document-jobs'
+SANDBOX_TOOLS = '/opt/aidash/aidash-sandbox-tools'
 
 
 def require(condition, message='invalid isolated profile request'):
@@ -57,7 +58,7 @@ def document_command(operation):
         require(len(options) <= 8192)
         if kind == 'render':
             encoded = base64.urlsafe_b64encode(options.encode()).decode().rstrip('=')
-            return python + ['/opt/aidash/render.py', page, encoded], ['page.png']
+            return [SANDBOX_TOOLS, 'render', page, encoded], ['page.png']
         fmt = operation['format']
         require(fmt in ('docx', 'xlsx', 'pptx'))
         return ['/usr/bin/python3', '-I', '/opt/aidash/render_office.py', '/references/original',

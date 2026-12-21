@@ -53,4 +53,10 @@ elif sys.argv[1] == 'document':
         os.dup2(stream.fileno(), 1)
         os.dup2(stream.fileno(), 2)
     os.environ['AIDASH_ISOLATED_DOCUMENT'] = '1'
-    os.execv(sys.argv[2], sys.argv[2:])
+    argv = list(sys.argv[2:])
+    tools = '/opt/aidash/aidash-sandbox-tools'
+    if argv[:3] == ['/usr/local/bin/python', '-I', '/opt/aidash/render.py'] and os.access(tools, os.X_OK):
+        argv = [tools, 'render', *argv[3:]]
+    elif argv[:2] == [tools, 'render'] and not os.access(tools, os.X_OK):
+        argv = ['/usr/local/bin/python', '-I', '/opt/aidash/render.py', *argv[2:]]
+    os.execv(argv[0], argv)

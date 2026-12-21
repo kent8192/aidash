@@ -81,7 +81,14 @@ RUN_SESSION_KINDS = frozenset(("python_session", "python_cell", "mcp_session"))
 BROWSER_SHM_BYTES = 512 << 20
 # The browser control script and its supervisor ship in the sandbox image (runner/Dockerfile).
 BROWSER_DIR = '/opt/aidash/browser'
-BROWSER_CTL = ('python3', '-I', BROWSER_DIR + '/ctl.py')
+SANDBOX_TOOLS = '/opt/aidash/aidash-sandbox-tools'
+
+
+def browser_command(action):
+    # Select inside the guest. Never retry a possibly completed call.
+    return ('/bin/sh', '-c',
+            f'if [ -x {SANDBOX_TOOLS} ]; then exec {SANDBOX_TOOLS} browser {action} "$@"; fi; '
+            f'exec python3 -I {BROWSER_DIR}/{action}.py "$@"', 'browser')
 
 
 HELPER_PYTHON = ['/.aidash-helpers/loader', '--library-path',
@@ -4525,7 +4532,7 @@ print(json.dumps(r))'''
         return self.stop_run(scratch_space_id, run_id, kinds=('mcp_session',))
 
     # --- Agent Browser (ADR 0163): one headed Chromium per Run, supervised inside the Pod by
-    # browser/session.py as the Run's `mcp_session` command, so a Run stop ends it like any MCP session.
+    # the browser supervisor as the Run's `mcp_session` command, so a Run stop ends it like any MCP session.
 
     def _browser_runs_path(self, run_id):
         import re
@@ -4552,14 +4559,14 @@ print(json.dumps(r))'''
         return record
 
     def _browser_exec(self, record, action, *args, data=None, timeout=15):
-        """Run browser/ctl.py inside the Pod's command root, as every Run command does."""
+        """Run browser control inside the Pod's command root, as every Run command does."""
         pod = self._get('pod', record['pod'])
         if not pod or pod.get('metadata', {}).get('uid') != record.get('pod_uid'):
             raise ExecutionPodError('pod_interrupted', 'The original Execution Pod is unavailable')
         mode = 'docker' if record.get('docker_enabled') else 'normal'
         return self.backend.kube(['exec', '-i', record['pod'], '-c', 'execution', '--'] +
             helper_command('chroot', mode, '/scratch-system/image-root/rootfs', '.',
-                           *BROWSER_CTL, action, record['run_id'], *args), data=data, check=False, timeout=timeout)
+                           *browser_command('ctl'), action, record['run_id'], *args), data=data, check=False, timeout=timeout)
 
     def start_browser(self, request):
         import re
@@ -4607,7 +4614,7 @@ print(json.dumps(r))'''
         # Only this Runner knows the token before the Pod does; the Pod learns it with the state.
         token = secrets.token_urlsafe(32)
         command = {'operation_id': operation, 'scratch_space_id': scratch, 'run_id': run_id, 'background': True,
-                   'code': 'exec ' + shlex.join(('python3', '-I', BROWSER_DIR + '/session.py', run_id)),
+                   'code': 'exec ' + shlex.join((*browser_command('session'), run_id)),
                    'proxy_credential': credential}
         self.submit_command(command, kind='mcp_session')
         from control import save

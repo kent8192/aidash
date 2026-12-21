@@ -1,3 +1,14 @@
+FROM rust:1.96-bookworm AS tools
+WORKDIR /build
+COPY crates/aidash-runner-protocol/ crates/aidash-runner-protocol/
+COPY runner/ runner/
+# Supply the protocol crate's inherited metadata without copying the server workspace.
+RUN sed -e 's|^members = .*|members = ["crates/aidash-runner-protocol"]|' \
+        -e '/^aidash-runner-protocol =/c serde = { version = "1", features = ["derive"] }' \
+        runner/Cargo.toml > Cargo.toml
+ARG CARGO_BUILD_JOBS=2
+RUN cargo build --manifest-path runner/Cargo.toml --locked --release -p aidash-sandbox-tools
+
 FROM python:3.13-slim-bookworm@sha256:2325bb286ec344af3e5898cc224b5844e2707ac6e26b1632516fd3edc84a5e26
 ARG TARGETARCH
 # Official release artifacts, pinned by version and SHA-256 (per architecture).
@@ -42,7 +53,7 @@ RUN set -eux; \
     npm ci --omit=dev --ignore-scripts --no-audit --no-fund; \
     ./node_modules/.bin/playwright install --with-deps --no-shell chromium; \
     rm -rf "${PLAYWRIGHT_BROWSERS_PATH}"/ffmpeg-*; \
-    apt-get install -y --no-install-recommends xvfb x11vnc websockify novnc; \
+    apt-get install -y --no-install-recommends xvfb x11vnc websockify novnc python3-requests; \
     rm -rf /var/lib/apt/lists/* /root/.npm /tmp/*
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 ENV UV_PYTHON_DOWNLOADS=never UV_PYTHON=/usr/local/bin/python
@@ -67,6 +78,7 @@ RUN set -eux; \
     rm /tmp/anthropic-office-skills.tar.gz
 COPY runner/mcp_session.py /opt/aidash/
 COPY runner/helper_protocol.py runner/browser/mcp_bridge.py runner/browser/ctl.py runner/browser/session.py runner/browser/proxy.py runner/browser/tokens.py runner/browser/tabs.py runner/browser/state.mjs /opt/aidash/browser/
+COPY --from=tools /build/runner/target/release/aidash-sandbox-tools /opt/aidash/aidash-sandbox-tools
 # Accept probe.py or admission_probe.py from the selected sandbox source.
 COPY runner/[ap]*robe.py /opt/aidash/
 RUN cd /opt/aidash && mkdir -p ipython/profile_default/security ipython/profile_default/startup ipython/profile_default/log ipython/profile_default/pid

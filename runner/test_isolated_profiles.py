@@ -191,13 +191,53 @@ def test_invalid_document_never_starts(service, change):
 def test_document_command_allowlist():
     for operation, script in [
         (dict(kind='extract', mode='count'), 'extract'),
-        (dict(kind='render', page=1, options={}), 'render'),
         (dict(kind='render_office', page=1, options={}, format='docx'), 'render_office'),
         (dict(kind='documents', action='create', output='report.pdf'), 'documents'),
     ]:
         argv, _ = document_command(operation)
         assert argv[1:3] == ['-I', '/opt/aidash/' + script + '.py']
         assert '-c' not in argv
+    render_argv, render_outputs = document_command(dict(kind='render', page=2, options={'visual': {'sheet': 'S1'}}))
+    assert render_argv[:3] == ['/opt/aidash/aidash-sandbox-tools', 'render', '2']
+    assert len(render_argv) == 4 and render_outputs == ['page.png']
+    assert '-c' not in render_argv
+
+
+def test_document_render_job_uses_sandbox_tools_through_ack(service):
+    import hashlib
+
+    runner, call = service
+    pdf = b'%PDF-1.4\n'
+    body = dict(
+        job(),
+        input=dict(path='original', size=len(pdf), digest=hashlib.sha256(pdf).hexdigest()),
+        operation=dict(kind='render', page=1, options={'text_only': False}),
+        output_bytes=4096,
+    )
+    op = body['operation_id']
+    path = JOBS + '/' + op
+    assert call(JOBS, dict(body, chunk=dict(data=encoded(pdf), offset=0)))['status'] == 'accepted'
+    execution, _ = worker(runner, op)
+    assert execution['command'][:5] == [
+        'python', '-I', '/opt/aidash/isolated_worker.py', 'document', '/opt/aidash/aidash-sandbox-tools',
+    ]
+    assert execution['command'][5:7] == ['render', '1']
+    assert '/opt/aidash/render.py' not in execution['command']
+    pod = test_serve.pod(identifier())
+    pod['metadata']['annotations'] = {'aidash/digest': runner.get(op)['wire_digest']}
+    pod['status']['containerStatuses'][0]['state'] = {'terminated': {'exitCode': 0}}
+    runner.pod = Mock(return_value=pod)
+    runner.update(op, executed=True, status='running', container_id='abc', started_at=1, stdout='')
+    runner.guard = Mock(return_value={'termination_confirmed': True})
+    runner.exec_collector = Mock(side_effect=[
+        SimpleNamespace(stdout=b'{"stdout":"eyJzdGF0ZSI6Im9rIn0=","truncated":false}'),
+        SimpleNamespace(stdout=b'\x89PNG', returncode=0),
+    ])
+    runner._reconcile_shell_once(op)
+    result = call(path)
+    assert result['termination_confirmed'] is True
+    assert [f['path'] for f in result['files']] == ['page.png']
+    assert call(path + '/ack', dict(result_digest=result['result_digest'])) == {'acknowledged': True}
 
 
 @pytest.mark.parametrize('limit', [3, 4096])

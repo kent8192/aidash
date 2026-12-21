@@ -112,7 +112,11 @@ with tempfile.TemporaryDirectory(prefix='aidash-install-') as temporary:
         json.dump(report, file, sort_keys=True)
         file.flush()
         os.fsync(file.fileno())
-    publish(pending, overlay)
+    tools = Path('/opt/aidash/aidash-sandbox-tools')
+    if os.access(tools, os.X_OK):
+        subprocess.run([tools, 'overlay', pending, overlay], check=True)
+    else:
+        publish(pending, overlay)
     if pending.exists():
         shutil.rmtree(pending)
     print(json.dumps(report, sort_keys=True))
