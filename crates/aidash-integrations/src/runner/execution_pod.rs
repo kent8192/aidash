@@ -1008,3 +1008,6 @@ mod timeout_tests {
 		}
 	}
 }
+
+#[cfg(test)]
+mod contracts;

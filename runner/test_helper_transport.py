@@ -32,6 +32,30 @@ def local_imports(module):
 
 
 class HelperBundleTest(unittest.TestCase):
+    def test_import_every_streamed_module_in_isolation(self):
+        from execution_pod import helper_command
+
+        _, frame = prepare_helper_exec(['exec', 'pod', '--', *helper_command('protocol')])
+        # Load the shipped finder without invoking the Linux-only prctl entry point.
+        program = (ROOT / 'helper_launcher.py').read_text(encoding='utf-8')
+        probe = """
+import importlib
+header = sys.stdin.buffer.readline()
+data = sys.stdin.buffer.read()
+assert header == b'AIDASH-HELPER/1 %d\\n' % len(data)
+loader = Bundle(json.loads(zlib.decompress(data)))
+sys.meta_path.insert(0, loader)
+for name in sys.argv[1:]:
+    assert importlib.import_module(name).__loader__ is loader, name
+"""
+        with tempfile.TemporaryDirectory() as empty:
+            result = subprocess.run(
+                [sys.executable, '-I', '-S', '-c',
+                 f"__name__ = 'probe'\n{program}\n{probe}", *MODULES],
+                cwd=empty, input=frame, capture_output=True, timeout=10,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+
     @unittest.skipUnless(sys.platform == 'linux', 'requires Linux prctl')
     def test_stream_launches_helper_without_a_mounted_program(self):
         from execution_pod import helper_command
