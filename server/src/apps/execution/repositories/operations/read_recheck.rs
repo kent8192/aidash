@@ -439,7 +439,7 @@ impl ReadRecheckRepository for Repository<'_> {
 			Ok(true) => Ok(Outcome::Allowed),
 			Ok(false) => Ok(Outcome::Unconfirmed),
 			Err(
-				Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
+				Error::Forbidden(_)
 				| Error::Unauthorized
 				| Error::CredentialForbidden(_)
 				| Error::AccountSuspended { .. }

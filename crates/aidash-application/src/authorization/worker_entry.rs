@@ -9,7 +9,7 @@ use aidash_domain::{Run, RunControl, RunMetadata, registry::AgentConfig};
 /// A Scratch Space authority denial is a named, fail-closed worker refusal.
 pub fn scratch_refusal(error: Error) -> Error {
 	match error {
-		Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
+		Error::Forbidden(_)
 		| Error::Unauthorized
 		| Error::NotFound(_)
 		| Error::Domain(aidash_domain::Error::Invalid(_)) => {

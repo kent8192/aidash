@@ -1453,7 +1453,7 @@ async fn source_read(
 		let nested = access.read_block.take();
 		match result {
 			Ok(()) => continue,
-			Err(Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified))
+			Err(Error::Forbidden(_))
 				if matches!(
 					nested,
 					Some(ReadBlock::Memory {

@@ -79,7 +79,7 @@ pub(super) async fn schedule(store: &Store) -> Result<()> {
 		match result {
 			Ok(())
 			| Err(
-				Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
+				Error::Forbidden(_)
 				| Error::CredentialForbidden(_)
 				| Error::Conflict(_)
 				| Error::BudgetExhausted { .. },
@@ -129,7 +129,7 @@ async fn scan(store: &Store, row: &native::Row) -> Result<()> {
 		match memory_learning::authorize_duty(store, &mut access, &node, &consolidation).await {
 			Ok(_) => resume_consolidation(&mut access, &consolidation).await?,
 			Err(
-				Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
+				Error::Forbidden(_)
 				| Error::CredentialForbidden(_)
 				| Error::BudgetExhausted { .. }
 				| Error::Plan(_),
@@ -159,7 +159,7 @@ async fn scan(store: &Store, row: &native::Row) -> Result<()> {
 		match enqueue_source(store, &identity, &node, thread, &pin, kind).await {
 			Ok(())
 			| Err(
-				Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
+				Error::Forbidden(_)
 				| Error::CredentialForbidden(_)
 				| Error::Conflict(_)
 				| Error::BudgetExhausted { .. },

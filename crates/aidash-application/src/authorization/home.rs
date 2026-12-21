@@ -830,7 +830,7 @@ fn refused_after_effect(by_tool: bool, what: &str, error: Error) -> Error {
 		Error::RemoteExecutionRefused(reason) => {
 			after_effect(by_tool, &format!("{what}: {reason}"))
 		}
-		Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
+		Error::Forbidden(_)
 		| Error::Unauthorized
 		| Error::NotFound(_)
 		| Error::Upstream(_)
