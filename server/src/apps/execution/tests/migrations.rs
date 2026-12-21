@@ -1195,10 +1195,9 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
 	assert_eq!(head("registry"), ["0136_app_kind_and_tools"]);
 	assert_eq!(
-		head("registry"),
-		["0131_merge_registry_tools_and_keyless_output"]
+		head("identity"),
+		["0187_merge_cache_placement_and_time_zones"]
 	);
-	assert_eq!(head("identity"), ["0187_merge_cache_placement_and_time_zones"]);
 	assert_eq!(head("execution"), ["0325_app_previews_state"]);
 	assert_eq!(head("knowledge"), ["0082_merge_drive_and_tenant_dreaming"]);
 	assert_eq!(head("workspaces"), ["0157_tenant_apps_state"]);
