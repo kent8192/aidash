@@ -360,6 +360,18 @@ _Avoid_: orphan Task, unstarted child, undelegated Task
 One attempt by one agent version at one Task. Authority, budgets, cancellation and recovery all apply per Run. A Task can have several Runs, such as a follow-up after new input or a delegated attempt elsewhere. A Run is not tied to any container: the place its commands execute outlives it.
 _Avoid_: session, job, execution (unqualified), container, Sprint (considered and rejected in #1271)
 
+**Current Wait** (#1848):
+What a Run is waiting for right now, such as a busy record, a reply or its Settle. It is shown while the Run waits and cleared when the Run moves on.
+_Avoid_: error, status (unqualified)
+
+**Last Transient Error** (#1848):
+The most recent failure that Aidash retries on its own, such as a busy database record, shown as a fixed code. It never explains why a Run ended.
+_Avoid_: error (unqualified), failure reason
+
+**Terminal Cause** (#1848):
+Why a Run ended: the Agent's declared outcome (`could_not` or an impossible Goal), a harness failure, a budget stop, a cancellation, Orphaned Work, a failed Settle, or a database failure that retrying cannot fix. A declaration the Agent made before a later cancellation stays the cause. A failure no Completion Message describes keeps its own words in the Run's details; lists and other Nodes show only which cause it was.
+_Avoid_: error, last error, failure reason
+
 **Sandboxed**:
 The tier of tools that act outside Aidash (shell, code, package installs, outbound requests, patches, file sharing). They are built-in definitions, yet each needs a Catalog Approval before a Tenant uses it, through which the Tenant decides where they may be used. The stdio MCP servers of Agent Plugins are Sandboxed too, enabled by approving one built-in group rather than as definitions of their own. They run in an Execution Pod from the Deployment's Runner; the Deployment sets the limits, and a Deployment without a Runner offers none.
 _Avoid_: Host tier (its former name), host tools
@@ -1461,6 +1473,18 @@ _Avoid_: Finished (requires every Task and Run to have ended), pause
 **Settle** (ADRs 0209, 0216 and 0218):
 To record the terminal or parked outcome of a Work Queue Item or held piece of work and end the Runs of that attempt.
 _Avoid_: Finish, close (closing a queue stops new intake)
+
+**Settle Wait** (#1847, #1848; ADR 0222):
+The state of a Run whose Agent has finished but whose Settle has not happened yet. No worker holds it, it accepts no new input and its Terminal Cause is already fixed. It still counts as live: its Task stays open and its work is not orphaned until the Card Writer ends the Run, ends the Task and Settles, all at once.
+_Avoid_: finished, settling (as a Run status), pending
+
+**Settle Request** (#1847; ADR 0222):
+What a finishing Run leaves for the Card Writer, asking it to Settle the Run's held work. It names who asked and with what authority. If that authority has been withdrawn by the time the Card Writer handles it, the work becomes Orphaned Work. Stops and cancellations inside a Card are requested the same way.
+_Avoid_: settlement job, settle event
+
+**Card Writer** (#1847; ADR 0222):
+Whoever currently holds the right to change one Card's team state. It handles that Card's Settle Requests one at a time, in the order they arrived. Other changes to the team state wait their turn instead of failing.
+_Avoid_: Conductor (the Agent that plans the Card), leader, owner (unqualified)
 
 **Finished** (ADRs 0197 and 0218):
 The state of a Subnode or Task Plan entry once no work remains, all Work Queue Items are terminal, no Item Task or Participant Task has a live Run, no Participant is waiting for a reply, and all requested stops are confirmed.

@@ -122,7 +122,9 @@ impl Step {
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("id").eq(Expr::value(self.run.id)))
 			.and_where(Expr::col("lease_owner").eq(Expr::value(token)))
-			.and_where(Expr::col("lease_until").gt(Expr::current_timestamp()))
+			.and_where(crate::apps::execution::models::RunLease::live(
+				"task_executions",
+			))
 			.and_where(Expr::col("control").eq("ACTIVE"))
 			.and_where(Expr::exists(open).not())
 			.lock(reinhardt::query::LockType::NoKeyUpdate)
@@ -648,6 +650,8 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		NativeError::SweepBusy(_)
 		| NativeError::TransactionPending
 		| NativeError::StaleInference
+		// The harness stops on Settling; the Card Writer ends the Run.
+		| NativeError::Settling
 		| NativeError::PolicyBusy { .. } => ExecutionFailure::Deferred,
 		NativeError::ToolRetry {
 			message,
@@ -725,6 +729,13 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		| NativeError::Io(_) => {
 			if error.is_transient_database() {
 				ExecutionFailure::DatabaseUnavailable
+			} else if match error {
+				NativeError::Database(sqlx::Error::Database(_)) => true,
+				NativeError::Framework(framework) => framework.database_error().is_some(),
+				_ => false,
+			} {
+				// Waiting cannot fix it; it ends the Run as a database error (#1848).
+				ExecutionFailure::Database(error.to_string())
 			} else {
 				ExecutionFailure::Other(error.to_string())
 			}

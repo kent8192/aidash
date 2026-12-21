@@ -12,8 +12,9 @@ use aidash_domain::{
 	federation::execution::{
 		Described, Description,
 		admission::{
-			Activation, Admission, InspectInput, Message, MessageReceipt, RemoteExecutionControl,
-			RemoteExecutionControlState, RemoteExecutionPhase, ToolAskTarget,
+			Activation, Admission, InspectInput, Message, MessageReceipt, REMOTE_WAIT_SENTENCE,
+			RemoteExecutionControl, RemoteExecutionControlState, RemoteExecutionPhase,
+			ToolAskTarget,
 		},
 	},
 	nodes::NodeName,
@@ -483,7 +484,7 @@ pub async fn activate<R: PeerAdmissionRepository>(
 			semantic_reason: run.recovery.semantic_reason,
 			context_reason: run.recovery.context_reason,
 			summary_exhaustion: summary_exhaustion(run.control, run.phase(), Some(&run.recovery)),
-			error: run.error,
+			causes: run.causes.redact(REMOTE_WAIT_SENTENCE),
 			declinable_call: None,
 		})
 	}
@@ -528,13 +529,9 @@ pub async fn status<R: PeerAdmissionRepository>(
 			.as_ref()
 			.and_then(|r| summary_exhaustion(r.control, r.phase(), r.recovery.as_ref())),
 		declinable_call: run.as_ref().and_then(|r| r.declinable_call.clone()),
-		error: run.and_then(|r| {
-			r.error
-				.as_ref()
-				.map(|_| {
-					"Remote execution requires attention. Review current authority and retry controls.".into()
-				})
-		}),
+		causes: run
+			.map(|r| r.causes.redact(REMOTE_WAIT_SENTENCE))
+			.unwrap_or_default(),
 	}))
 }
 pub async fn control<R: PeerAdmissionRepository>(
@@ -610,10 +607,7 @@ pub async fn control<R: PeerAdmissionRepository>(
 		context_reason: run.recovery.as_ref().and_then(|r| r.context_reason),
 		summary_exhaustion: summary_exhaustion(run.control, run.phase(), run.recovery.as_ref()),
 		declinable_call: run.declinable_call.clone(),
-		error: run
-			.error
-			.clone()
-			.map(|_| "Remote execution requires attention.".into()),
+		causes: run.causes.redact(REMOTE_WAIT_SENTENCE),
 	})
 }
 /// The Home declines the call a Run is paused on. The receiver checks the record, the grant and
@@ -665,10 +659,7 @@ pub async fn decline_call<R: PeerAdmissionRepository>(
 			context_reason: run.recovery.as_ref().and_then(|r| r.context_reason),
 			summary_exhaustion: summary_exhaustion(run.control, run.phase(), run.recovery.as_ref()),
 			declinable_call: None,
-			error: run
-				.error
-				.clone()
-				.map(|_| "Remote execution requires attention.".into()),
+			causes: run.causes.redact(REMOTE_WAIT_SENTENCE),
 		},
 		tool: declined.tool,
 		kind: declined.kind,

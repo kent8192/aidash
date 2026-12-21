@@ -124,9 +124,8 @@ impl Scope {
 				ledger_worker_ready: true,
 				control_revision: 0,
 				control_source: Default::default(),
-				error: None,
+				causes: Default::default(),
 				lease_owner: Some(Uuid::nil()),
-				lease_until: None,
 				updated_at: chrono::Utc::now(),
 			},
 		}
@@ -541,9 +540,8 @@ async fn terminal_delivery_drains_a_burst_without_per_run_sleep(leases: Leases) 
 			ledger_worker_ready: true,
 			control_revision: 0,
 			control_source: Default::default(),
-			error: None,
+			causes: Default::default(),
 			lease_owner: None,
-			lease_until: None,
 			updated_at: chrono::Utc::now(),
 		})
 		.collect();

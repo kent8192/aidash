@@ -1193,6 +1193,7 @@ class AdmissionTests(unittest.TestCase):
         self.assertIn("GRANT pg_read_all_stats TO aidash_observer;", sql)
         self.assertIn("NOSUPERUSER", sql)
         granted = next(line for line in sql.splitlines() if line.startswith("GRANT SELECT ON TABLE"))
+        self.assertIn("run_leases", granted)
         self.assertEqual(granted, "GRANT SELECT ON TABLE " + ", ".join(kube.OBSERVER_TABLES) + " TO aidash_observer;")
         self.assertNotIn("GRANT ALL", sql)
 

@@ -202,6 +202,7 @@ impl<'a> Wire<'a> {
 			generation: self.probe.generation,
 			media_epoch: self.probe.media_epoch,
 			fallback: self.probe.fallback,
+			public_skill_sources: true,
 		};
 		let evidence = match &self.probe.previous {
 			Previous::First => Evidence {
@@ -793,11 +794,14 @@ pub(super) fn encode(
 			verified_position(&old.snapshot, &diagnostic, body, request, probe, &key, keys);
 	}
 	if diagnostic.evidence.violation || diagnostic.evidence.cause == Cause::UnexpectedRouting {
-		debug_assert!(
-			!probe.strict,
-			"pinned Native prefix contract violated in {:?}",
-			diagnostic.evidence.divergence
-		);
+		// Reject this attempt in development without unwinding the worker.
+		// The harness still needs the witness and the pre-dispatch outcome.
+		if cfg!(debug_assertions) && probe.strict {
+			let failure =
+				aidash_application::ports::cache::PrefixViolation(diagnostic.evidence.divergence);
+			probe.offer(diagnostic);
+			return Err(crate::Error::Port(Box::new(failure)));
+		}
 		tracing::warn!(section = ?diagnostic.evidence.divergence, "Native prefix changed unexpectedly");
 	}
 	probe.offer(diagnostic);
@@ -832,7 +836,7 @@ mod tests {
 		)
 	}
 
-	fn observe(probe: &CacheProbe, request: &ModelRequest, body: &Value) -> Diagnostic {
+	fn encode_fixture(probe: &CacheProbe, request: &ModelRequest, body: &Value) -> Result<Vec<u8>> {
 		let keys = CacheSaltKeys::new(
 			&[
 				CacheSaltKey {
@@ -847,7 +851,7 @@ mod tests {
 			2,
 		)
 		.unwrap();
-		let bytes = encode(
+		encode(
 			body,
 			request,
 			"fixture",
@@ -855,7 +859,10 @@ mod tests {
 			Some(&keys),
 			probe,
 		)
-		.unwrap();
+	}
+
+	fn observe(probe: &CacheProbe, request: &ModelRequest, body: &Value) -> Diagnostic {
+		let bytes = encode_fixture(probe, request, body).unwrap();
 		assert_eq!(bytes, serde_json::to_vec(body).unwrap());
 		let diagnostic = probe.take().unwrap();
 		let serialized = serde_json::to_string(&diagnostic).unwrap();
@@ -1086,6 +1093,7 @@ mod tests {
 		// Change exactly one input at a time. A reported cache miss by
 		// itself cannot tell which of these transformations occurred.
 		for section in [
+			Section::Instructions,
 			Section::CapabilityIndex,
 			Section::Skills,
 			Section::Tools,
@@ -1094,6 +1102,9 @@ mod tests {
 			let mut probe = third();
 			let mut changed = body.clone();
 			match section {
+				Section::Instructions => {
+					changed[array][0]["content"] = json!("rewritten\nindex A\nskill A")
+				}
 				Section::CapabilityIndex => {
 					probe.index = "index B".into();
 					changed[array][0]["content"] = json!("contract\nindex B\nskill A");
@@ -1110,6 +1121,28 @@ mod tests {
 			assert!(evidence.violation);
 			assert_eq!(evidence.divergence, Some(section));
 			assert_eq!(evidence.required_bytes, appended.evidence.required_bytes);
+
+			// Pinned routes fail the dispatch in development only. Both builds
+			// keep the same violation for settlement, including its denominator.
+			probe.strict = true;
+			let result = encode_fixture(&probe, &request, &changed);
+			if cfg!(debug_assertions) {
+				let error = result.unwrap_err();
+				assert!(error.provider_dispatch_blocked());
+				let crate::Error::Port(source) = error else {
+					panic!("expected a dispatch refusal")
+				};
+				let failure = source
+					.downcast_ref::<aidash_application::ports::cache::PrefixViolation>()
+					.unwrap();
+				assert_eq!(failure.0, Some(section));
+			} else {
+				assert_eq!(result.unwrap(), serde_json::to_vec(&changed).unwrap());
+			}
+			let pinned = probe.take().unwrap().evidence;
+			assert!(pinned.violation);
+			assert_eq!(pinned.divergence, Some(section));
+			assert_eq!(pinned.required_bytes, evidence.required_bytes);
 		}
 	}
 
@@ -1307,6 +1340,64 @@ mod tests {
 	}
 
 	#[rstest]
+	fn a_pre_2014_skill_envelope_rebuilds_once_without_its_integrity_pins() {
+		use aidash_domain::projection::{
+			ProjectionVersion,
+			native::{Envelope, NativeContext, Source, Trust},
+		};
+		let request = ModelRequest {
+			context: ModelContext::Native(NativeContext {
+				revision: ProjectionVersion::NativeV5,
+				standalone: false,
+				attachments: vec![Envelope {
+					source: Source::ContextSource,
+					provenance: json!({}),
+					revision: None,
+					trust: Trust::Data,
+					content: json!("summary"),
+				}],
+				history: vec![],
+				run_message_summary: None,
+				volatile: "{}".into(),
+				harness: None,
+			}),
+			..Default::default()
+		};
+		// The same persisted Run-volatility Skill contribution, as the previous
+		// binary and this one render it into the stable initial context.
+		let identity = json!({"source":"aidash://node/aidash.pdf","item":"registry_skills/aidash.pdf","range":null});
+		let mut pinned = identity.clone();
+		pinned["revision"] = json!("sha256:pin");
+		let legacy = json!({"context_sources":[{"provenance":{"identity":pinned,
+			"fetched_digest":"sha256:fetched","content_digest":"sha256:content"},"content":"summary"}]});
+		let public =
+			json!({"context_sources":[{"provenance":{"identity":identity},"content":"summary"}]});
+		let turn = |previous: Option<Snapshot>, rebuild, initial: &Value, text| {
+			let mut p = probe("tenant-a", 1, previous);
+			p.rebuild = rebuild;
+			let body = json!({"messages":[{"role":"system","content":"secret-instructions"},
+				{"role":"user","content":initial.to_string()},{"role":"user","content":text}]});
+			observe(&p, &request, &body)
+		};
+		let mut old = turn(None, false, &legacy, "private-history").snapshot;
+		old.public_skill_sources = false;
+		// Re-rendering without a recorded reason is the reported violation.
+		let unplanned = turn(Some(old.clone()), false, &public, "private-history");
+		assert!(unplanned.evidence.violation);
+		assert_eq!(unplanned.evidence.cause, Cause::UnexpectedHistory);
+		assert_eq!(unplanned.evidence.divergence, Some(Section::History));
+		let rebased = turn(Some(old), true, &public, "private-history");
+		assert!(!rebased.evidence.violation);
+		assert_eq!(rebased.evidence.cause, Cause::CompatibilityFallback);
+		assert!(rebased.snapshot.public_skill_sources);
+		// The next unchanged turn keeps the whole prefix without another rebuild.
+		let next = turn(Some(rebased.snapshot), false, &public, "private-history");
+		assert!(!next.evidence.violation);
+		assert_eq!(next.evidence.cause, Cause::NewInput);
+		assert!(next.evidence.identical_input);
+	}
+
+	#[rstest]
 	fn exact_first_divergence_uses_only_an_authenticated_reconstruction() {
 		let request = ModelRequest {
 			instructions: "contract".into(),
@@ -1378,21 +1469,6 @@ mod tests {
 		assert!(!declared.evidence.violation);
 	}
 
-	#[cfg(debug_assertions)]
-	#[rstest]
-	#[should_panic(expected = "pinned Native prefix contract violated")]
-	fn a_pinned_unexpected_prefix_change_stops_a_development_dispatch() {
-		let request = ModelRequest {
-			instructions: "contract".into(),
-			..Default::default()
-		};
-		let mut body = request.input_body();
-		let first = observe(&probe("tenant-a", 1, None), &request, &body);
-		let mut next = probe("tenant-a", 1, Some(first.snapshot));
-		next.strict = true;
-		body["messages"][0]["content"] = json!("rewritten");
-		observe(&next, &request, &body);
-	}
 	#[rstest]
 	#[case(InputFormat::Chat, "messages", "system", "content", "image_url")]
 	#[case(InputFormat::Responses, "input", "developer", "content", "input_image")]

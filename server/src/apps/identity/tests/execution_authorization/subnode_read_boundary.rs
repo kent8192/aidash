@@ -77,7 +77,7 @@ impl SubnodeRig {
 				let stopped = self.f.store.run(&TEST_FIXTURE, run).await.unwrap();
 				panic!(
 					"{call_id} has no result: control {:?}, error {:?}",
-					stopped.control, stopped.error
+					stopped.control, stopped.causes
 				)
 			}
 		}
@@ -576,7 +576,7 @@ async fn creator_delegates_in_the_same_step_as_giving_its_subnode_a_task(
 			.unwrap_or_else(|| {
 				panic!(
 					"{call} has no result: control {:?}, error {:?}",
-					stopped.control, stopped.error
+					stopped.control, stopped.causes
 				)
 			});
 		assert!(result.get("error").is_none(), "{call}: {result}");

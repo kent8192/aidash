@@ -233,6 +233,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	),
 	("workspaces", "0144_thread_card_relation"),
 	("workspaces", "0145_drop_task_plan_node_stops"),
+	("workspaces", "0146_scratch_space_heartbeats"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("execution", "0150_task_executions"),
@@ -339,6 +340,14 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0304_cache_retention"),
 	("execution", "0309_merge_placement_and_cache"),
 	("execution", "0310_merge_task_pod_base_update"),
+	("execution", "0310_run_causes"),
+	("execution", "0311_run_leases"),
+	("execution", "0312_run_inbox_heads"),
+	("execution", "0313_card_heads"),
+	("execution", "0314_settle_requests"),
+	("execution", "0315_trigger_locks"),
+	("execution", "0316_card_effects"),
+	("execution", "0318_merge_runner_and_card_writer"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -491,6 +500,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	),
 	("workspaces", "0144_thread_card_relation"),
 	("workspaces", "0145_drop_task_plan_node_stops"),
+	("workspaces", "0146_scratch_space_heartbeats"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("execution", "0150_task_executions"),
@@ -597,6 +607,14 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0304_cache_retention"),
 	("execution", "0309_merge_placement_and_cache"),
 	("execution", "0310_merge_task_pod_base_update"),
+	("execution", "0310_run_causes"),
+	("execution", "0311_run_leases"),
+	("execution", "0312_run_inbox_heads"),
+	("execution", "0313_card_heads"),
+	("execution", "0314_settle_requests"),
+	("execution", "0315_trigger_locks"),
+	("execution", "0316_card_effects"),
+	("execution", "0318_merge_runner_and_card_writer"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -676,6 +694,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0182_run_inputs"),
 	("identity", "0183_run_inputs_keys"),
 	("identity", "0184_merge_decisions_and_inputs"),
+	("identity", "0185_cache_placement"),
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
@@ -717,6 +736,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	),
 	("workspaces", "0144_thread_card_relation"),
 	("workspaces", "0145_drop_task_plan_node_stops"),
+	("workspaces", "0146_scratch_space_heartbeats"),
 	("workspaces", "0069_task_goals"),
 	("workspaces", "0070_completion_messages"),
 ];
@@ -796,6 +816,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	),
 	("workspaces", "0144_thread_card_relation"),
 	("workspaces", "0145_drop_task_plan_node_stops"),
+	("workspaces", "0146_scratch_space_heartbeats"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
@@ -871,6 +892,14 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0304_cache_retention"),
 	("execution", "0309_merge_placement_and_cache"),
 	("execution", "0310_merge_task_pod_base_update"),
+	("execution", "0310_run_causes"),
+	("execution", "0311_run_leases"),
+	("execution", "0312_run_inbox_heads"),
+	("execution", "0313_card_heads"),
+	("execution", "0314_settle_requests"),
+	("execution", "0315_trigger_locks"),
+	("execution", "0316_card_effects"),
+	("execution", "0318_merge_runner_and_card_writer"),
 ];
 
 /// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each
@@ -1071,10 +1100,10 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 		head("registry"),
 		["0128_merge_topology_and_external_agent_descriptor"]
 	);
-	assert_eq!(head("identity"), ["0184_merge_decisions_and_inputs"]);
-	assert_eq!(head("execution"), ["0310_merge_task_pod_base_update"]);
+	assert_eq!(head("identity"), ["0185_cache_placement"]);
+	assert_eq!(head("execution"), ["0318_merge_runner_and_card_writer"]);
 	assert_eq!(head("knowledge"), ["0078_drive_index_staging_state"]);
-	assert_eq!(head("workspaces"), ["0145_drop_task_plan_node_stops"]);
+	assert_eq!(head("workspaces"), ["0146_scratch_space_heartbeats"]);
 	assert_eq!(
 		head("marketplace"),
 		["0013_merge_topology_and_model_relations"]
@@ -2405,15 +2434,12 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0311_policy_probe")
+		.get_migration("execution", "0319_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![(
-			"execution".to_owned(),
-			"0310_merge_task_pod_base_update".to_owned()
-		)]
+		vec![("execution".to_owned(), "0318_merge_runner_and_card_writer".to_owned())]
 	);
 	assert!(generated.operations.is_empty());
 }
@@ -2544,6 +2570,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			),
 			("workspaces", "0144_thread_card_relation"),
 			("workspaces", "0145_drop_task_plan_node_stops"),
+			("workspaces", "0146_scratch_space_heartbeats"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
 			("execution", "0150_task_executions"),
@@ -2650,6 +2677,14 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_merge_task_pod_base_update"),
+			("execution", "0310_run_causes"),
+			("execution", "0311_run_leases"),
+			("execution", "0312_run_inbox_heads"),
+			("execution", "0313_card_heads"),
+			("execution", "0314_settle_requests"),
+			("execution", "0315_trigger_locks"),
+			("execution", "0316_card_effects"),
+			("execution", "0318_merge_runner_and_card_writer"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -2876,7 +2911,7 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 		generated.dependencies,
 		vec![(
 			"workspaces".to_owned(),
-			"0145_drop_task_plan_node_stops".to_owned()
+			"0146_scratch_space_heartbeats".to_owned()
 		)]
 	);
 	assert_eq!(generated.operations.len(), 1);
@@ -4801,6 +4836,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			),
 			("workspaces", "0144_thread_card_relation"),
 			("workspaces", "0145_drop_task_plan_node_stops"),
+			("workspaces", "0146_scratch_space_heartbeats"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
 			("execution", "0150_task_executions"),
@@ -4907,6 +4943,14 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_merge_task_pod_base_update"),
+			("execution", "0310_run_causes"),
+			("execution", "0311_run_leases"),
+			("execution", "0312_run_inbox_heads"),
+			("execution", "0313_card_heads"),
+			("execution", "0314_settle_requests"),
+			("execution", "0315_trigger_locks"),
+			("execution", "0316_card_effects"),
+			("execution", "0318_merge_runner_and_card_writer"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8294,6 +8338,14 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_merge_task_pod_base_update"),
+			("execution", "0310_run_causes"),
+			("execution", "0311_run_leases"),
+			("execution", "0312_run_inbox_heads"),
+			("execution", "0313_card_heads"),
+			("execution", "0314_settle_requests"),
+			("execution", "0315_trigger_locks"),
+			("execution", "0316_card_effects"),
+			("execution", "0318_merge_runner_and_card_writer"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8369,6 +8421,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			),
 			("workspaces", "0144_thread_card_relation"),
 			("workspaces", "0145_drop_task_plan_node_stops"),
+			("workspaces", "0146_scratch_space_heartbeats"),
 		])
 		.await;
 	fixture.tenant_root("scratch-upgrade").await;
@@ -8551,6 +8604,14 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_merge_task_pod_base_update"),
+			("execution", "0310_run_causes"),
+			("execution", "0311_run_leases"),
+			("execution", "0312_run_inbox_heads"),
+			("execution", "0313_card_heads"),
+			("execution", "0314_settle_requests"),
+			("execution", "0315_trigger_locks"),
+			("execution", "0316_card_effects"),
+			("execution", "0318_merge_runner_and_card_writer"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8626,6 +8687,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			),
 			("workspaces", "0144_thread_card_relation"),
 			("workspaces", "0145_drop_task_plan_node_stops"),
+			("workspaces", "0146_scratch_space_heartbeats"),
 		])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
@@ -8816,6 +8878,14 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_merge_task_pod_base_update"),
+			("execution", "0310_run_causes"),
+			("execution", "0311_run_leases"),
+			("execution", "0312_run_inbox_heads"),
+			("execution", "0313_card_heads"),
+			("execution", "0314_settle_requests"),
+			("execution", "0315_trigger_locks"),
+			("execution", "0316_card_effects"),
+			("execution", "0318_merge_runner_and_card_writer"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8891,6 +8961,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			),
 			("workspaces", "0144_thread_card_relation"),
 			("workspaces", "0145_drop_task_plan_node_stops"),
+			("workspaces", "0146_scratch_space_heartbeats"),
 		])
 		.await;
 	fixture.tenant_root("scratch-workspace-upgrade").await;
@@ -9078,6 +9149,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			),
 			("workspaces", "0144_thread_card_relation"),
 			("workspaces", "0145_drop_task_plan_node_stops"),
+			("workspaces", "0146_scratch_space_heartbeats"),
 		])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
@@ -9543,6 +9615,14 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_merge_task_pod_base_update"),
+			("execution", "0310_run_causes"),
+			("execution", "0311_run_leases"),
+			("execution", "0312_run_inbox_heads"),
+			("execution", "0313_card_heads"),
+			("execution", "0314_settle_requests"),
+			("execution", "0315_trigger_locks"),
+			("execution", "0316_card_effects"),
+			("execution", "0318_merge_runner_and_card_writer"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -9716,6 +9796,14 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_merge_task_pod_base_update"),
+			("execution", "0310_run_causes"),
+			("execution", "0311_run_leases"),
+			("execution", "0312_run_inbox_heads"),
+			("execution", "0313_card_heads"),
+			("execution", "0314_settle_requests"),
+			("execution", "0315_trigger_locks"),
+			("execution", "0316_card_effects"),
+			("execution", "0318_merge_runner_and_card_writer"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -9866,6 +9954,14 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_merge_task_pod_base_update"),
+			("execution", "0310_run_causes"),
+			("execution", "0311_run_leases"),
+			("execution", "0312_run_inbox_heads"),
+			("execution", "0313_card_heads"),
+			("execution", "0314_settle_requests"),
+			("execution", "0315_trigger_locks"),
+			("execution", "0316_card_effects"),
+			("execution", "0318_merge_runner_and_card_writer"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -10016,6 +10112,14 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_merge_task_pod_base_update"),
+			("execution", "0310_run_causes"),
+			("execution", "0311_run_leases"),
+			("execution", "0312_run_inbox_heads"),
+			("execution", "0313_card_heads"),
+			("execution", "0314_settle_requests"),
+			("execution", "0315_trigger_locks"),
+			("execution", "0316_card_effects"),
+			("execution", "0318_merge_runner_and_card_writer"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -10278,6 +10382,14 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_merge_task_pod_base_update"),
+			("execution", "0310_run_causes"),
+			("execution", "0311_run_leases"),
+			("execution", "0312_run_inbox_heads"),
+			("execution", "0313_card_heads"),
+			("execution", "0314_settle_requests"),
+			("execution", "0315_trigger_locks"),
+			("execution", "0316_card_effects"),
+			("execution", "0318_merge_runner_and_card_writer"),
 		])
 		.await;
 
@@ -10455,6 +10567,14 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_merge_task_pod_base_update"),
+			("execution", "0310_run_causes"),
+			("execution", "0311_run_leases"),
+			("execution", "0312_run_inbox_heads"),
+			("execution", "0313_card_heads"),
+			("execution", "0314_settle_requests"),
+			("execution", "0315_trigger_locks"),
+			("execution", "0316_card_effects"),
+			("execution", "0318_merge_runner_and_card_writer"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -11170,6 +11290,14 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_merge_task_pod_base_update"),
+			("execution", "0310_run_causes"),
+			("execution", "0311_run_leases"),
+			("execution", "0312_run_inbox_heads"),
+			("execution", "0313_card_heads"),
+			("execution", "0314_settle_requests"),
+			("execution", "0315_trigger_locks"),
+			("execution", "0316_card_effects"),
+			("execution", "0318_merge_runner_and_card_writer"),
 		])
 		.await;
 	let tenant = "call-owner";
@@ -12943,6 +13071,401 @@ async fn placement_downgrade_requires_drain_and_old_command_submission_is_fenced
 		.await
 		.unwrap();
 	rollback.rollback().await.unwrap();
+}
+
+/// #1847: the lease clocks live workers hold move to `run_leases` with their
+/// owners, expired ones included, so a claim still charges the Lease Recovery
+/// it owes. Rolling back puts each clock back on its Run.
+#[rstest]
+#[tokio::test]
+async fn run_leases_carry_over_lease_clocks_and_reverse(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_excluding(&[("execution", "0311_run_leases")])
+		.await;
+	// The copied leases root at their Tenant (run_leases_tenant_fkey).
+	fixture.tenant_root("acme").await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	// Postgres keeps microseconds; compare what it can store.
+	let now = chrono::SubsecRound::trunc_subsecs(chrono::Utc::now(), 6);
+	let rows = [
+		Some(now + chrono::Duration::minutes(5)),
+		Some(now - chrono::Duration::minutes(5)),
+		None,
+	]
+	.map(|until| (Uuid::new_v4(), until.map(|until| (Uuid::new_v4(), until))));
+	// Seed beside the Run triggers, which need a Task and a Thread this
+	// history does not otherwise create.
+	let mut seed = pool.begin().await.unwrap();
+	sqlx::query("SET LOCAL session_replication_role = replica")
+		.execute(&mut *seed)
+		.await
+		.unwrap();
+	for &(id, lease) in &rows {
+		let insert = Query::insert()
+			.into_table(Alias::new("task_executions"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"task_id",
+					"thread_id",
+					"node",
+					"home_node",
+					"agent_id",
+					"agent_version",
+					"phase",
+					"control",
+					"control_source",
+					"context",
+					"pending",
+					"lease_owner",
+					"lease_until",
+				]
+				.map(Alias::new),
+			)
+			.values_panic::<_, reinhardt::query::Value>([
+				id.into(),
+				"acme".into(),
+				Uuid::new_v4().into(),
+				Uuid::new_v4().into(),
+				"acme".into(),
+				"aidash://migration/acme".into(),
+				"agent".into(),
+				"1".into(),
+				"THINKING".into(),
+				"ACTIVE".into(),
+				"tenant".into(),
+				json!([]).into(),
+				json!({}).into(),
+				reinhardt::query::Value::Uuid(lease.map(|(owner, _)| Box::new(owner))),
+				// An untyped literal; the column casts it to timestamptz.
+				reinhardt::query::Value::String(
+					lease.map(|(_, until)| Box::new(until.to_rfc3339())),
+				),
+			])
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&insert).execute(&mut *seed).await.unwrap();
+	}
+	seed.commit().await.unwrap();
+
+	fixture.migrate().await;
+
+	let leases: BTreeMap<Uuid, (Uuid, chrono::DateTime<chrono::Utc>)> =
+		sqlx::query_as::<_, (Uuid, Uuid, chrono::DateTime<chrono::Utc>)>(
+			"SELECT run_id, owner, until FROM run_leases",
+		)
+		.fetch_all(&pool)
+		.await
+		.unwrap()
+		.into_iter()
+		.map(|(run, owner, until)| (run, (owner, until)))
+		.collect();
+	let expected: BTreeMap<_, _> = rows
+		.iter()
+		.filter_map(|&(id, lease)| lease.map(|lease| (id, lease)))
+		.collect();
+	// Postgres keeps microseconds; compare at that precision.
+	let micros = |leases: &BTreeMap<Uuid, (Uuid, chrono::DateTime<chrono::Utc>)>| {
+		leases
+			.iter()
+			.map(|(run, (owner, until))| (*run, *owner, until.timestamp_micros()))
+			.collect::<Vec<_>>()
+	};
+	assert_eq!(micros(&leases), micros(&expected));
+
+	let history =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.all_migrations()
+			.await
+			.unwrap();
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
+		.with_migration_history(history.clone());
+	executor
+		.rollback_migrations(&[migration_in(&history, "execution", "0318_merge_runner_and_card_writer")])
+		.await
+		.unwrap();
+	// 0316 depends on 0315, so it goes back first.
+	executor
+		.rollback_migrations(&[migration_in(&history, "execution", "0316_card_effects")])
+		.await
+		.unwrap();
+	// 0315 depends on 0314, so it goes back first.
+	executor
+		.rollback_migrations(&[migration_in(&history, "execution", "0315_trigger_locks")])
+		.await
+		.unwrap();
+	// 0314 depends on 0313, so it goes back first.
+	executor
+		.rollback_migrations(&[migration_in(&history, "execution", "0314_settle_requests")])
+		.await
+		.unwrap();
+	// 0313 depends on 0312, so it goes back first.
+	executor
+		.rollback_migrations(&[migration_in(&history, "execution", "0313_card_heads")])
+		.await
+		.unwrap();
+	// 0312 depends on 0311, so it goes back first.
+	executor
+		.rollback_migrations(&[migration_in(&history, "execution", "0312_run_inbox_heads")])
+		.await
+		.unwrap();
+	executor
+		.rollback_migrations(&[migration_in(&history, "execution", "0311_run_leases")])
+		.await
+		.unwrap();
+	for &(id, lease) in &rows {
+		let restored: (Option<Uuid>, Option<chrono::DateTime<chrono::Utc>>) =
+			sqlx::query_as("SELECT lease_owner, lease_until FROM task_executions WHERE id = $1")
+				.bind(id)
+				.fetch_one(&pool)
+				.await
+				.unwrap();
+		assert_eq!(
+			(restored.0, restored.1.map(|until| until.timestamp_micros())),
+			(
+				lease.map(|(owner, _)| owner),
+				lease.map(|(_, until)| until.timestamp_micros())
+			),
+		);
+	}
+}
+
+/// A Run paused or ended before #1848 keeps its reason in `causes`, so a
+/// resumed Deployment still finds Runs paused by a Budget, a tenant deletion
+/// or an identity check. Rolling back puts the text back in `error`.
+#[rstest]
+#[tokio::test]
+async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_excluding(&[("execution", "0310_run_causes")])
+		.await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let budget = "Egress Budget Hard Limit reached; raise the limit, then resume the Run";
+	let rows = [
+		("PAUSED", "WAITING", Some(budget)),
+		("PAUSED", "READY", Some("tenant deleted")),
+		("PAUSED", "READY", Some("identity status unavailable")),
+		("ACTIVE", "FAILED", Some("duplicate key value")),
+		("CANCELLED", "CANCELLED", Some("tenant deleted")),
+		("ACTIVE", "THINKING", Some("provider timed out")),
+		("ACTIVE", "READY", Some("execution.queued")),
+		("ACTIVE", "COMPLETED", None),
+		("ACTIVE", "WAITING", Some("saved failure")),
+		(
+			"ACTIVE",
+			"COMPLETED",
+			Some(
+				"Tool submit did not record its outcome before the Run moved on and may have partly happened.",
+			),
+		),
+	]
+	.map(|(control, phase, error)| (Uuid::new_v4(), control, phase, error));
+	// Seed beside the Run triggers, which need a Task and a Thread this
+	// history does not otherwise create.
+	let mut seed = pool.begin().await.unwrap();
+	sqlx::query("SET LOCAL session_replication_role = replica")
+		.execute(&mut *seed)
+		.await
+		.unwrap();
+	for &(id, control, phase, error) in &rows {
+		let insert = Query::insert()
+			.into_table(Alias::new("task_executions"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"task_id",
+					"thread_id",
+					"node",
+					"home_node",
+					"agent_id",
+					"agent_version",
+					"phase",
+					"control",
+					"control_source",
+					"context",
+					"pending",
+					"error",
+				]
+				.map(Alias::new),
+			)
+			.values_panic::<_, reinhardt::query::Value>([
+				id.into(),
+				"acme".into(),
+				Uuid::new_v4().into(),
+				Uuid::new_v4().into(),
+				"acme".into(),
+				"aidash://migration/acme".into(),
+				"agent".into(),
+				"1".into(),
+				phase.into(),
+				control.into(),
+				"tenant".into(),
+				json!([]).into(),
+				if phase == "WAITING" && control == "ACTIVE" {
+					json!({"state_version":1,"data":{"reason":"failure_delivery","target":"FAILED","wake_at":"2030-01-01T00:00:00Z","last_delivery_error":null},"recovery":{}})
+				} else {json!({})}.into(),
+				reinhardt::query::Value::String(error.map(|text| Box::new(text.to_owned()))).into(),
+			])
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&insert).execute(&mut *seed).await.unwrap();
+	}
+	for (run, tool, safe) in [
+		(rows[9].0, "submit", false),
+		(rows[9].0, "read", true),
+		(rows[2].0, "publish", false),
+	] {
+		sqlx::query("INSERT INTO invocations (idempotency_key, run_id, tool, input, status, replay_safe, tenant) VALUES ($1, $2, $3, '{}', 'UNRECORDED', $4, 'acme')")
+			.bind(format!("{run}:{tool}")).bind(run).bind(tool).bind(safe)
+			.execute(&mut *seed).await.unwrap();
+	}
+	seed.commit().await.unwrap();
+
+	fixture.migrate().await;
+
+	let causes = |id: Uuid| {
+		let pool = pool.clone();
+		async move {
+			let select = Query::select()
+				.column(Alias::new("causes"))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
+				.to_string(PostgresQueryBuilder);
+			sqlx::query_scalar::<_, serde_json::Value>(&select)
+				.fetch_one(&pool)
+				.await
+				.unwrap()
+		}
+	};
+	let wait = |kind: &str, detail: &str| json!({"current_wait": {"kind": kind, "detail": detail}});
+	let end =
+		|kind: &str, detail: &str| json!({"terminal_cause": {"kind": kind, "detail": detail}});
+	let expected = [
+		wait("budget", budget),
+		wait("person", "tenant deleted"),
+		json!({"current_wait":{"kind":"identity_status","detail":"identity status unavailable"},
+			"unrecorded_calls":[{"tool":"publish","moved_on":true}]}),
+		end("harness_failure", "duplicate key value"),
+		end("cancelled", "tenant deleted"),
+		// A Run that is not paused gets its wait from its next worker.
+		json!({}),
+		json!({}),
+		json!({}),
+		json!({"current_wait":{"kind":"delivery","detail":"saved failure"},"terminal_cause":{"kind":"harness_failure","detail":"saved failure"}}),
+		json!({"unrecorded_calls":[{"tool":"submit","moved_on":true}]}),
+	];
+	for ((id, control, phase, _), expected) in rows.iter().zip(expected) {
+		assert_eq!(causes(*id).await, expected, "{control} {phase}");
+	}
+
+	// Persist the same redacted Activation as the terminal receipt writer.
+	use aidash_domain::federation::execution::admission::{
+		Activation, REMOTE_WAIT_SENTENCE, RemoteExecutionControlState, RemoteExecutionPhase,
+	};
+	let id = rows[3].0;
+	let grant_id = Uuid::new_v4();
+	let activation = Activation {
+		grant_id,
+		admission_id: id,
+		run_id: id,
+		phase: RemoteExecutionPhase::Failed,
+		control: RemoteExecutionControlState::Active,
+		causes: serde_json::from_value::<aidash_domain::run_state::RunCauses>(causes(id).await)
+			.unwrap()
+			.redact(REMOTE_WAIT_SENTENCE),
+		semantic_reason: None,
+		context_reason: None,
+		summary_exhaustion: None,
+		declinable_call: None,
+	};
+	let mut seed = pool.begin().await.unwrap();
+	sqlx::query("SET LOCAL session_replication_role = replica")
+		.execute(&mut *seed)
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO authorization_remote_terminal_receipts (id,tenant,node,source_node,grant_id,activation) SELECT id,tenant,node,home_node,$2,$3 FROM task_executions WHERE id=$1")
+		.bind(id).bind(grant_id).bind(json!(activation)).execute(&mut *seed).await.unwrap();
+	seed.commit().await.unwrap();
+
+	let history =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.all_migrations()
+			.await
+			.unwrap();
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
+		.with_migration_history(history.clone());
+	executor
+		.rollback_migrations(&[migration_in(&history, "execution", "0318_merge_runner_and_card_writer")])
+		.await
+		.unwrap();
+	// 0316 depends on 0315, so it goes back first.
+	executor
+		.rollback_migrations(&[migration_in(&history, "execution", "0316_card_effects")])
+		.await
+		.unwrap();
+	// 0315 depends on 0314, so it goes back first.
+	executor
+		.rollback_migrations(&[migration_in(&history, "execution", "0315_trigger_locks")])
+		.await
+		.unwrap();
+	// 0314 depends on 0313, so it goes back first.
+	executor
+		.rollback_migrations(&[migration_in(&history, "execution", "0314_settle_requests")])
+		.await
+		.unwrap();
+	// 0313 depends on 0312, so it goes back first.
+	executor
+		.rollback_migrations(&[migration_in(&history, "execution", "0313_card_heads")])
+		.await
+		.unwrap();
+	// 0312 depends on 0311, so it goes back first.
+	executor
+		.rollback_migrations(&[migration_in(&history, "execution", "0312_run_inbox_heads")])
+		.await
+		.unwrap();
+	// 0311 depends on 0310, so it goes back first.
+	executor
+		.rollback_migrations(&[migration_in(&history, "execution", "0311_run_leases")])
+		.await
+		.unwrap();
+	executor
+		.rollback_migrations(&[migration_in(&history, "execution", "0310_run_causes")])
+		.await
+		.unwrap();
+	let receipt: Value = sqlx::query_scalar(
+		"SELECT activation FROM authorization_remote_terminal_receipts WHERE id=$1",
+	)
+	.bind(id)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(
+		receipt,
+		json!({"grant_id":grant_id,"admission_id":id,"run_id":id,
+		"phase":"FAILED","control":"ACTIVE","semantic_reason":null,"error":REMOTE_WAIT_SENTENCE})
+	);
+	// The previous identity recovery predicate and the unsafe call must both survive.
+	let warning: String = sqlx::query_scalar(
+		"SELECT i.tool FROM task_executions r JOIN invocations i ON (i.tenant, i.run_id) = (r.tenant, r.id)
+		 WHERE r.id=$1 AND r.control='PAUSED' AND r.error='identity status unavailable'
+		 AND i.status='UNRECORDED' AND NOT i.replay_safe",
+	).bind(rows[2].0).fetch_one(&pool).await.unwrap();
+	assert_eq!(warning, "publish");
+	for &(id, control, phase, error) in rows[..5].iter().chain(&rows[9..]) {
+		let select = Query::select()
+			.column(Alias::new("error"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
+			.to_string(PostgresQueryBuilder);
+		let restored: Option<String> = sqlx::query_scalar(&select).fetch_one(&pool).await.unwrap();
+		assert_eq!(restored.as_deref(), error, "{control} {phase}");
+	}
 }
 
 #[rstest]

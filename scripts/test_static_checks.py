@@ -1007,6 +1007,28 @@ class FlattenedErrorTests(unittest.TestCase):
         self.assertEqual(static_checks.check_flattened_errors(tree.root), [])
 
 
+class TransientRetryTests(unittest.TestCase):
+    def tree(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        return tree
+
+    def test_a_new_in_place_wait_must_use_the_retry_helper(self):
+        tree = self.tree().write(
+            "server/src/apps/new.rs", "if error.is_transient_database() { sleep(one_second).await; }\n"
+        ).commit()
+        [error] = static_checks.check_transient_retries(tree.root)
+        self.assertTrue(error.startswith("server/src/apps/new.rs:"), error)
+        self.assertIn("crate::database::retry", error)
+
+    def test_tests_and_reviewed_callers_pass(self):
+        tree = self.tree()
+        tree.write("server/src/apps/new/tests.rs", "assert!(error.is_transient_database());\n")
+        tree.write("server/src/error.rs", "is_transient_database is_transient_database is_transient_database\n")
+        tree.commit()
+        self.assertEqual(static_checks.check_transient_retries(tree.root), [])
+
+
 class RouteGuardTests(unittest.TestCase):
     def tree(self, routes):
         tree = Tree()

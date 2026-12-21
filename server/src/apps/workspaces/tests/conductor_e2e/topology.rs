@@ -321,7 +321,7 @@ async fn until_phase(scenario: &Scenario, phase: RunPhase) -> Run {
 			!run.phase().is_terminal(),
 			"{:?}: {:?}",
 			run.phase(),
-			run.error
+			run.causes
 		);
 		tick(&worker).await;
 	}
@@ -1365,6 +1365,119 @@ async fn a_participant_that_could_not_do_its_work_wakes_the_conductor(
 	assert!(
 		script_is_consumed(&scenario),
 		"the failed Participant never woke the Conductor"
+	);
+	let run = scenario.until(RunPhase::Waiting).await;
+	assert!(!run.recovery.team_wait, "the Conductor is awake and asking");
+}
+
+/// #1847, ADR 0222: a team member that ends with `could_not` while another
+/// writer holds its Card no longer waits for the Card or fails. Its Run
+/// leaves a Settle Request and waits; once the Card is free, the Card Writer
+/// ends the Task and the Run and the Conductor wakes as before.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_member_that_could_not_settles_through_the_card_writer_while_its_card_is_busy(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let topology = star_team(&["b"], "The hub checks with b.");
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("topology_apply", json!({"document":topology.to_string()})),
+			call("work_handoff", json!({"instruction":"Check the report."})),
+			ask_user("A Participant could not do its work; how should I proceed?"),
+		],
+	)
+	.await;
+	script_participants(
+		&scenario,
+		vec![(
+			"a",
+			vec![
+				call(
+					"task_outcome",
+					json!({"outcome":"could_not","reason":"The source is missing."}),
+				),
+				say("I could not check the report."),
+			],
+		)],
+		vec![],
+	);
+	scenario.advance_until(|run| run.recovery.team_wait).await;
+	let driver = scenario.runtime.store.pool.fixture_driver();
+	// Another Card writer holds every Card until the member has asked.
+	let mut holder = driver.begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *holder)
+		.await
+		.unwrap();
+	let held = sqlx::query(
+		"INSERT INTO card_heads (card_id, tenant) \
+		 SELECT id, tenant FROM threads WHERE id IN \
+		 (SELECT card_thread_id FROM threads WHERE card_thread_id IS NOT NULL) \
+		 ON CONFLICT (card_id) DO UPDATE SET tenant = EXCLUDED.tenant",
+	)
+	.execute(&mut *holder)
+	.await
+	.unwrap()
+	.rows_affected();
+	assert!(held > 0, "the team has a Card");
+	// Only the right to write the Card (ADR 0222). The Card's Thread row
+	// stays free: the Task triggers still lock it until #1847's PR 4, and the
+	// member's own Task writes must not wait for this writer.
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	let count = |sql: &'static str| async move {
+		sqlx::query_scalar::<_, i64>(sql)
+			.fetch_one(driver)
+			.await
+			.unwrap()
+	};
+	let mut asked = false;
+	for _ in 0..200 {
+		let ticked = tokio::time::timeout(std::time::Duration::from_secs(30), tick(&worker)).await;
+		assert!(ticked.is_ok(), "a worker waited for the busy Card");
+		if count("SELECT count(*) FROM settle_requests").await > 0 {
+			asked = true;
+			break;
+		}
+	}
+	assert!(asked, "the member never left a Settle Request");
+	assert_eq!(
+		count(
+			"SELECT count(*) FROM task_executions te JOIN settle_requests sr ON sr.run_id = te.id \
+			 WHERE te.lease_owner IS NULL AND te.causes->'current_wait'->>'kind' = 'settle' \
+			 AND te.phase NOT IN ('COMPLETED','FAILED','CANCELLED')"
+		)
+		.await,
+		1,
+		"the member's Run waits for its Card, held by no worker"
+	);
+	holder.rollback().await.unwrap();
+	for _ in 0..200 {
+		if script_is_consumed(&scenario) {
+			break;
+		}
+		tick(&worker).await;
+	}
+	assert!(
+		script_is_consumed(&scenario),
+		"the failed Participant never woke the Conductor"
+	);
+	assert_eq!(count("SELECT count(*) FROM settle_requests").await, 0);
+	assert_eq!(
+		count(
+			"SELECT count(*) FROM events WHERE data->>'settled_by' = 'card_writer' \
+			 AND kind IN ('execution.completed','execution.failed')"
+		)
+		.await,
+		1,
+		"the Card Writer ended the member's Run"
 	);
 	let run = scenario.until(RunPhase::Waiting).await;
 	assert!(!run.recovery.team_wait, "the Conductor is awake and asking");

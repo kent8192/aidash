@@ -227,7 +227,7 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 				current.control,
 				aidash_domain::RunControl::Active,
 				"coordinator paused before creating child: {:?}",
-				current.error
+				current.causes
 			);
 			let tasks = f
 				.store
@@ -259,7 +259,7 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 				current.control,
 				aidash_domain::RunControl::Active,
 				"coordinator paused before delegating: {:?}",
-				current.error
+				current.causes
 			);
 			if let Some(run) = f
 				.store
@@ -296,7 +296,7 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 				current.control,
 				aidash_domain::RunControl::Active,
 				"member paused before tool calls: {:?}",
-				current.error
+				current.causes
 			);
 			if current.phase().as_str() == "TOOL_CALL" {
 				break;
@@ -542,7 +542,7 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 			return;
 		}
 		assert_eq!(
-			settled.error.as_deref(),
+			settled.causes.wait_detail(),
 			Some("step admission: run.read was denied")
 		);
 		assert!(
@@ -558,9 +558,14 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 		settled.control,
 		aidash_domain::RunControl::Active,
 		"member paused: {:?}",
-		settled.error
+		settled.causes
 	);
-	assert_eq!(settled.phase().as_str(), "COMPLETED", "{:?}", settled.error);
+	assert_eq!(
+		settled.phase().as_str(),
+		"COMPLETED",
+		"{:?}",
+		settled.causes
+	);
 	assert!(
 		state.member_calls.load(Ordering::SeqCst) >= 2,
 		"both calls must reach the model continuation"

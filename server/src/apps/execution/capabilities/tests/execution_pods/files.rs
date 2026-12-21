@@ -109,7 +109,7 @@ async fn task_outcome_attaches_a_file_from_a_cold_pod(#[future] pod: Pod) {
 		current.phase(),
 		aidash_server::domain::RunPhase::Completed,
 		"{:?}",
-		current.error
+		current.causes
 	);
 	assert_eq!(
 		result_of(&tool_results(&current), "task_outcome")["outcome"],
@@ -412,7 +412,7 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 								} => Some((&call.name, result)),
 								_ => None,
 							});
-							(&run.agent_id, run.phase(), &run.error, tool)
+							(&run.agent_id, run.phase(), &run.causes, tool)
 						})
 						.collect::<Vec<_>>()
 				);
@@ -641,7 +641,7 @@ async fn participant_tool_result(
 			tokio::time::Instant::now() < deadline,
 			"{agent} never completed {name}: {:?}",
 			runs.iter()
-				.map(|run| (&run.agent_id, run.phase(), &run.error))
+				.map(|run| (&run.agent_id, run.phase(), &run.causes))
 				.collect::<Vec<_>>()
 		);
 		if !harness.worker_once().await.unwrap() {
@@ -783,7 +783,7 @@ async fn conducted_skill_author(p: &Pod, bind_skill: bool) -> aidash_server::har
 			tokio::time::Instant::now() < deadline,
 			"Conducted Runs stalled: {:?}",
 			runs.iter()
-				.map(|run| (&run.agent_id, run.phase(), &run.error))
+				.map(|run| (&run.agent_id, run.phase(), &run.causes))
 				.collect::<Vec<_>>()
 		);
 		if !harness.worker_once().await.unwrap() {

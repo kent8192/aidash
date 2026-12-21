@@ -11,18 +11,33 @@ pub fn retains_lease(event: &str) -> bool {
 			| "execution.semantic_recovered"
 			| "execution.estimate_pinned"
 			| "execution.plugin_tools_pinned"
+			| "execution.skill_rendering_pinned"
 			| "execution.mcp_checkpoint"
 			| "execution.memory_notice"
 			| "execution.unassigned_tasks_abandoned"
 			| "context.summary_revoked"
 	)
 }
-pub struct WorkerSnapshot<'a> {
+pub struct WorkerSnapshot {
 	pub pending: Value,
-	pub error: Option<&'a str>,
+	pub causes: super::RunCauses,
+}
+/// Saves that leave the Run waiting, so its Current Wait stays (#1848).
+fn waits(event: &str) -> bool {
+	matches!(
+		event,
+		"execution.retrying"
+			| "execution.semantic_retrying"
+			| "execution.decider_retrying"
+			| "execution.node_retrying"
+			| "execution.outage_waiting"
+			| "execution.failure_pending"
+			| "execution.repeat_paused"
+			| "execution.failure_deferred_for_connection"
+	)
 }
 impl Run {
-	pub fn worker_snapshot(&self, event: &str) -> Result<WorkerSnapshot<'_>> {
+	pub fn worker_snapshot(&self, event: &str) -> Result<WorkerSnapshot> {
 		let mut recovery = self.recovery.clone();
 		let retrying = matches!(
 			event,
@@ -66,12 +81,13 @@ impl Run {
 			recovery.placement = None;
 		}
 		let pending = encode(&self.state, &recovery)?;
-		let error = if retrying || matches!(event, "execution.failed" | "execution.repeat_paused") {
-			self.error.as_deref()
-		} else {
-			None
-		};
-		Ok(WorkerSnapshot { pending, error })
+		// The Last Transient Error and the Terminal Cause are kept as they are:
+		// a failed save shows why the Run ended, never the last retry (#1848).
+		let mut causes = self.causes.clone();
+		if !waits(event) {
+			causes.current_wait = None;
+		}
+		Ok(WorkerSnapshot { pending, causes })
 	}
 }
 #[cfg(test)]

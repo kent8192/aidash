@@ -309,7 +309,7 @@ impl Executor<'_> {
 			});
 		}
 		run.recovery.connection_wait = None;
-		run.error = None;
+		run.causes.current_wait = None;
 		Ok(true)
 	}
 }

@@ -562,7 +562,7 @@ impl Scenario {
 				!run.phase().is_terminal(),
 				"{:?}: {:?}",
 				run.phase(),
-				run.error
+				run.causes
 			);
 			tick(&worker).await;
 		}
@@ -2603,7 +2603,7 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 				!receiving.phase().is_terminal(),
 				"the asking member receives the Node's final result: {:?}, {:?}, inbox {inbox:?}",
 				receiving.phase(),
-				receiving.error,
+				receiving.causes,
 			);
 			// Completion can make several sequential peer requests in one step.
 			// Other coverage tests can keep the runner busy during those requests,
@@ -5882,7 +5882,7 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 			panic!(
 				"the first worker's command never ran: {state:?} {:?} {last:?} {:?}",
 				run.phase(),
-				run.error
+				run.causes
 			);
 		}
 		tick(&worker).await;
@@ -5935,7 +5935,7 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 			!run.phase().is_terminal(),
 			"{:?}: {:?}",
 			run.phase(),
-			run.error
+			run.causes
 		);
 		assert!(
 			tokio::time::Instant::now() < deadline,

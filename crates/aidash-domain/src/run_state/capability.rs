@@ -51,6 +51,9 @@ pub enum PersistedCapability {
 	OutageRetryState,
 	/// An external delegation waits for a subscription reset or new input.
 	ExternalAgentAllowanceWait,
+	/// A provider saw this Run's Skill source envelopes without their integrity
+	/// pins (#2014), so a Worker that renders them pinned must not resume it.
+	PublicSkillRendering,
 }
 impl PersistedCapability {
 	pub const ALL: &'static [Self] = &[
@@ -66,6 +69,7 @@ impl PersistedCapability {
 		Self::OutageWait,
 		Self::OutageRetryState,
 		Self::ExternalAgentAllowanceWait,
+		Self::PublicSkillRendering,
 	];
 
 	/// What this build can load. A worker only leases Runs whose state needs a subset.
@@ -86,6 +90,7 @@ impl PersistedCapability {
 			Self::OutageWait => "outage_wait",
 			Self::OutageRetryState => "outage_retry_state",
 			Self::ExternalAgentAllowanceWait => "external_agent_allowance_wait",
+			Self::PublicSkillRendering => "public_skill_rendering",
 		}
 	}
 }
@@ -163,6 +168,10 @@ impl RecoveryState {
 					|| self.connection_wait.is_some()
 					|| !self.connection_refusals.is_empty())
 				.then_some(PersistedCapability::ConnectionWait),
+			)
+			.chain(
+				self.public_skill_rendering
+					.then_some(PersistedCapability::PublicSkillRendering),
 			)
 	}
 }

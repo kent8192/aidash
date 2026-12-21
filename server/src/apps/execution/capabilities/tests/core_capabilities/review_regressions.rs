@@ -486,7 +486,7 @@ async fn cached_skill_context_rechecks_descriptor_authority_before_model_retry(
 	// withdrawal is a Tenant policy deny, so the check is `policy`, not
 	// Catalog Approval.
 	assert_eq!(
-		blocked.error.as_deref(),
+		blocked.causes.wait_detail(),
 		Some("skill_list: tool.invoke was denied")
 	);
 	assert_eq!(

@@ -231,14 +231,16 @@ impl StatusRecovery for Recovery {
 				Run::objects()
 					.filter(Run::field_id().eq(run))
 					.filter(Run::field_control().eq(RunControl::Paused))
-					.filter(Run::field_error().eq(Some("account_suspended".to_owned())))
 			};
 			let paused_run = suspended()
 				.all_with_executor(access.tx.native_mut())
 				.await
 				.map_err(reinhardt::core::exception::Error::from)
 				.map_err(crate::Error::from)?
-				.pop();
+				.pop()
+				.filter(|paused| {
+					paused.paused_for(aidash_domain::run_state::WaitKind::AccountSuspended)
+				});
 			if let Some(paused_run) = paused_run {
 				let Some(epoch) =
 					paused_run.pending.0["recovery"]["account_suspension_epoch"].as_u64()
@@ -319,7 +321,9 @@ impl StatusRecovery for Recovery {
 					recovery.remove("account_suspension_epoch");
 				}
 				row.control = RunControl::Active;
-				row.error = None;
+				if let Some(causes) = row.causes.0.as_object_mut() {
+					causes.remove("current_wait");
+				}
 				row.revision += 1;
 				row.updated_at = Utc::now();
 				Run::objects()
@@ -343,12 +347,29 @@ impl StatusRecovery for Recovery {
 				use reinhardt::query::{
 					Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 				};
+				// A disabled identity does not come back by itself: a person decides (#1848).
 				let update = Query::update()
 					.table(Alias::new("task_executions"))
-					.value(Alias::new("error"), "external identity disabled")
+					.value_expr(
+						Alias::new("causes"),
+						reinhardt::query::SimpleExpr::CustomWithExpr(
+							"jsonb_set(causes, '{current_wait}', ?::jsonb, true)".to_owned(),
+							vec![
+								Expr::value(serde_json::to_value(
+									aidash_domain::run_state::CurrentWait {
+										kind: aidash_domain::run_state::WaitKind::Person,
+										detail: "external identity disabled".to_owned(),
+									},
+								)?)
+								.into(),
+							],
+						),
+					)
 					.and_where(Expr::col("id").eq(Expr::value(run)))
 					.and_where(Expr::col("control").eq(Expr::value("PAUSED")))
-					.and_where(Expr::col("error").eq(Expr::value("identity status unavailable")))
+					.and_where(Expr::cust(
+						"causes->'current_wait'->>'kind' = 'identity_status'",
+					))
 					.to_string(PostgresQueryBuilder);
 				crate::database::native::query(&update)
 					.execute(&mut **access.tx)

@@ -30,6 +30,18 @@ pub struct ThreadEvent {
 	pub duty_event: Option<serde_json::Value>,
 }
 
+impl ThreadEvent {
+	/// Task statuses that end a team or handoff wait (#2008).
+	pub const WAIT_ENDING_STATUSES: [&'static str; 5] =
+		["COMPLETED", "FAILED", "CANCELLED", "ABANDONED", "BLOCKED"];
+
+	pub fn ends_wait_for(&self, task: Uuid) -> bool {
+		self.duty_event.is_none()
+			&& self.task_id == task
+			&& Self::WAIT_ENDING_STATUSES.contains(&self.status.as_str())
+	}
+}
+
 /// The Thread task changes a waiting Run is told about.
 #[derive(Debug, Clone, Default)]
 pub struct ThreadEvents {
@@ -251,6 +263,13 @@ pub trait ExecutionStore: Send + Sync {
 	/// lease, before the step relies on it, so a resumed step reuses it.
 	async fn pin_estimate(&self, run: &mut Run, token: Uuid) -> Result<()> {
 		self.save_run(run, token, "execution.estimate_pinned").await
+	}
+	/// Persist `RecoveryState::public_skill_rendering` without ending the
+	/// worker's lease, before a provider sees a Skill envelope without its pins,
+	/// so a Worker that renders them pinned can no longer lease the Run.
+	async fn pin_skill_rendering(&self, run: &mut Run, token: Uuid) -> Result<()> {
+		self.save_run(run, token, "execution.skill_rendering_pinned")
+			.await
 	}
 	/// Persist the plugin tools the Run just pinned without ending the worker's
 	/// lease, so a recovered Run never lists its servers again (ADR 0073).
@@ -894,6 +913,15 @@ pub trait ExecutionEnvironment: Send + Sync {
 	/// The process's Tool Parallelism ceiling. `None` keeps every call sequential.
 	fn tool_slots(&self) -> Option<&ToolSlots> {
 		None
+	}
+	/// Run one call of a Tool Batch. One task polls every call of a batch; an
+	/// environment that tracks open transactions per flow of work gives each
+	/// call a flow of its own (#1847, ADR 0220). The default runs it as is.
+	fn tool_call<'a>(
+		&self,
+		call: futures_util::future::BoxFuture<'a, ()>,
+	) -> futures_util::future::BoxFuture<'a, ()> {
+		call
 	}
 	async fn collect_deliverable(
 		&self,

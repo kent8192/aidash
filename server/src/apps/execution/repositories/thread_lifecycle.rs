@@ -246,7 +246,7 @@ impl ThreadScope for Scope<'_> {
 			)
 			.await?;
 			for task in &tasks {
-				finalization::runs(&mut **self.access.tx, task.id).await?;
+				finalization::run_inboxes(&mut **self.access.tx, task.id).await?;
 			}
 			let terminal = ["COMPLETED", "FAILED", "CANCELLED"];
 			let runs: Vec<Uuid> = crate::database::native::query_scalar(

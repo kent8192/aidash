@@ -871,7 +871,6 @@ async fn record_capacity(
 #[cfg(test)]
 mod tests {
 	use super::*;
-
 	/// The polls the Python Runner answers in `runner/fixtures/` (#1730): every
 	/// field and event parses, the cursor advances only past new events, and a
 	/// stale or future reply renews nothing.
