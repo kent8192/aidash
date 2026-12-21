@@ -2956,7 +2956,7 @@ impl<'a> Executor<'a> {
 							key.seq.saturating_mul(1 << 16).saturating_add(key.index as u64));
 						probe.omissions = std::mem::take(&mut media_replay.omissions);
 						probe.journal_tools = journal_tools;
-						probe.rebuild = compatibility_rebuild;
+						probe.rebuild |= compatibility_rebuild;
 						probe.strict = cache_features.rendering;
 					}
 					let provider = async {

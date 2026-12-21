@@ -16,7 +16,7 @@ pub(crate) struct Projection {
 
 // Revision and integrity pins stay in SourceContribution. Fit the request
 // against the same public identity that the provider actually receives.
-fn skill_source(item: &SourceContribution) -> bool {
+pub fn skill_source(item: &SourceContribution) -> bool {
 	let name = &item.identity.item;
 	name.starts_with("skills/")
 		|| name.starts_with("registry_skills/")
