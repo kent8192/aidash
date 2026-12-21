@@ -20,9 +20,7 @@ CREATE POLICY tenant_isolation ON public.run_leases AS PERMISSIVE FOR ALL TO PUB
     USING ((SELECT public.aidash_deployment_scope()) OR tenant = (SELECT public.aidash_scope_tenant()))
     WITH CHECK ((SELECT public.aidash_deployment_scope()) OR tenant = (SELECT public.aidash_scope_tenant()));
 
-INSERT INTO public.run_leases (run_id, tenant, owner, until)
-SELECT id, tenant, lease_owner, lease_until FROM public.task_executions
-WHERE lease_owner IS NOT NULL AND lease_until IS NOT NULL;
+INSERT INTO "public"."run_leases" ("run_id", "tenant", "owner", "until") SELECT "id", "tenant", "lease_owner", "lease_until" FROM "public"."task_executions" WHERE "lease_owner" IS NOT NULL AND "lease_until" IS NOT NULL;
 
 ALTER TABLE public.task_executions DROP CONSTRAINT task_executions_lease;
 
