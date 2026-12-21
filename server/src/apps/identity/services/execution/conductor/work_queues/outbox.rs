@@ -2991,16 +2991,39 @@ mod tests {
 		#[future] database: DatabaseFixture,
 	) {
 		let fx = OutboxFixture::new(database.await).await;
+		let item_thread = fx.create_thread("ItemThread").await;
 		let conductor_thread = fx.create_thread("ConductorThread").await;
+		let (item_task, _) = fx
+			.seed_member_run(item_thread, "item", SeedState::Live)
+			.await;
 		let (_, conductor_run) = fx
 			.seed_member_run(conductor_thread, "conductor", SeedState::Live)
 			.await;
 		let mut saved = empty_saved(collector_topology(), Some(conductor_run));
-		let notice = || Notice {
-			recipient: None,
-			messages: vec!["page 1 done".into()],
-		};
-		let key = format!("{TEAM_NOTICE_PREFIX}queue:pages:p1:0");
+		add_completed_item(
+			&mut saved,
+			"pages",
+			"worker",
+			"p1",
+			"w1",
+			item_task,
+			"collector",
+		);
+		{
+			let exec = saved
+				.runtime
+				.queues
+				.get_mut("pages")
+				.unwrap()
+				.executions
+				.get_mut("p1")
+				.unwrap();
+			exec.deliveries.clear();
+			exec.pending_notices.push(PendingItemNotice {
+				recipient: None,
+				messages: vec!["page 1 done".into()],
+			});
+		}
 
 		let mut holder = fx.store.pool.begin(&fx.scope).await.unwrap();
 		RunInput::locked_run(&mut *holder, conductor_run)
@@ -3010,38 +3033,40 @@ mod tests {
 		let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
 		let err = tokio::time::timeout(
 			std::time::Duration::from_secs(5),
-			try_deliver_conductor_notice(
-				&fx.store,
-				access.tx.native_mut(),
-				&mut saved,
-				fx.card_id,
-				notice(),
-				&key,
-			),
+			reconcile(&mut access, &fx.store, fx.card_id, &mut saved),
 		)
 		.await
-		.expect("outbox waited on a busy Conductor Run")
+		.expect("outbox reconcile waited on a busy Conductor Run")
 		.unwrap_err();
 		assert!(
 			err.has_database_code("55P03") && err.is_transient_database(),
 			"{err:?}"
 		);
 		let _ = access.finish(Err::<(), _>(err)).await;
+		{
+			let q = &saved.runtime.queues["pages"];
+			assert_eq!(q.state.items["p1"].status, QueueItemStatus::Completed);
+			let exec = &q.executions["p1"];
+			assert_eq!(exec.phase, ItemPhase::Completed);
+			assert_eq!(exec.pending_notices.len(), 1);
+		}
 		holder.rollback().await.unwrap();
 
 		let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
-		let blocker = try_deliver_conductor_notice(
-			&fx.store,
-			access.tx.native_mut(),
-			&mut saved,
-			fx.card_id,
-			notice(),
-			&key,
-		)
-		.await
-		.unwrap();
-		assert_eq!(blocker, None);
+		let changed = reconcile(&mut access, &fx.store, fx.card_id, &mut saved)
+			.await
+			.unwrap();
+		assert!(changed);
 		assert_eq!(run_input_count(&mut **access.tx, conductor_run).await, 1);
+
+		let repeated = reconcile(&mut access, &fx.store, fx.card_id, &mut saved)
+			.await
+			.unwrap();
+		assert!(!repeated);
+		assert_eq!(run_input_count(&mut **access.tx, conductor_run).await, 1);
+		let exec = &saved.runtime.queues["pages"].executions["p1"];
+		assert_eq!(exec.phase, ItemPhase::Completed);
+		assert!(exec.pending_notices.is_empty());
 		access.finish(Ok(())).await.unwrap();
 	}
 }
