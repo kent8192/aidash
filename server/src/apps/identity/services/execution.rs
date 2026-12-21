@@ -26,7 +26,7 @@ use uuid::Uuid;
 /// retried either ([`after_effect`]).
 fn authority_gone_after_effect(error: Error) -> Error {
 	match error {
-		Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
+		Error::Forbidden(_)
 		| Error::Unauthorized
 		| Error::CredentialForbidden(_)
 		| Error::CredentialUnauthorized(_) => {

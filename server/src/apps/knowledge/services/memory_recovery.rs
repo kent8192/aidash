@@ -593,7 +593,7 @@ async fn finish(
 				match validate_writer(store, &unit, policy).await {
 					Ok(()) => continue,
 					Err(
-						Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
+						Error::Forbidden(_)
 						| Error::Unauthorized
 						| Error::Conflict(_)
 						| Error::Invalid(_),
