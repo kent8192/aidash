@@ -354,19 +354,18 @@ async fn queue_progress_and_report_separate_failed_fold_conflict_and_cancelled(
 	)
 	.await;
 
-	let mut item_tasks = BTreeMap::new();
-	for i in 1..=5 {
+	// Dispatch and settle sequentially so we stay within the initial AIMD concurrency limit (4).
+	for i in 1..=4 {
 		let item_id = format!("item-{i}");
 		let tid = seed_child_task(
 			&env,
 			&mut tx,
-			subnode_thread.id,
+			card_thread,
 			root_run.task_id,
 			&item_id,
 			TaskStatus::Running,
 		)
 		.await;
-		item_tasks.insert(item_id.clone(), tid);
 		append_event(
 			&stream,
 			&mut tx,
@@ -376,16 +375,12 @@ async fn queue_progress_and_report_separate_failed_fold_conflict_and_cancelled(
 			&format!("q1902:dispatch:{i}"),
 			Change::ItemDispatched {
 				queue: "ocr".into(),
-				item: item_id,
+				item: item_id.clone(),
 				task: tid,
 				budget_refused: false,
 			},
 		)
 		.await;
-	}
-	for i in 1..=4 {
-		let item_id = format!("item-{i}");
-		let tid = item_tasks[&item_id];
 		append_event(
 			&stream,
 			&mut tx,
@@ -403,7 +398,30 @@ async fn queue_progress_and_report_separate_failed_fold_conflict_and_cancelled(
 		.await;
 		set_task_status(&mut tx, tid, TaskStatus::Failed).await;
 	}
-	let fold_tid = item_tasks["item-5"];
+	let fold_tid = seed_child_task(
+		&env,
+		&mut tx,
+		card_thread,
+		root_run.task_id,
+		"item-5",
+		TaskStatus::Running,
+	)
+	.await;
+	append_event(
+		&stream,
+		&mut tx,
+		&mut seq,
+		card_thread,
+		now,
+		"q1902:dispatch:5",
+		Change::ItemDispatched {
+			queue: "ocr".into(),
+			item: "item-5".into(),
+			task: fold_tid,
+			budget_refused: false,
+		},
+	)
+	.await;
 	append_event(
 		&stream,
 		&mut tx,
