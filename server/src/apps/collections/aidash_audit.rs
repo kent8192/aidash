@@ -99,7 +99,9 @@ pub(super) enum AppSource {
 	DriveSnapshot {
 		id: Uuid,
 		version: i64,
-		visibility: String,
+		private_owner: Option<String>,
+		requires_admin: bool,
+		producers: Vec<Uuid>,
 	},
 	Agent {
 		id: String,

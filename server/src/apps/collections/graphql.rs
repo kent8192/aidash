@@ -1427,10 +1427,20 @@ impl QueryRoot {
 	) -> async_graphql::Result<AidashDriveObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
 		let params = parse_aidash_params(node, filter, sort, limit, offset)?;
-		let value =
-			aidash_data::list_drive(&gql.federation, &gql.identity, &gql.scope, &params, version)
-				.await
-				.map_err(map_app_error)?;
+		let value = aidash_data::list_drive(
+			&gql.federation,
+			&gql.identity,
+			&gql.scope,
+			&params,
+			version,
+			aidash_data::DriveSelection {
+				files: ctx.look_ahead().field("files").exists(),
+				versions: ctx.look_ahead().field("versions").exists(),
+				total: ctx.look_ahead().field("total").exists(),
+			},
+		)
+		.await
+		.map_err(map_app_error)?;
 		Ok(AidashDriveObject::from(value))
 	}
 
@@ -1445,9 +1455,15 @@ impl QueryRoot {
 	) -> async_graphql::Result<AidashPeopleObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
 		let params = parse_aidash_params(node, filter, sort, limit, offset)?;
-		let value = aidash_data::list_people(&gql.federation, &gql.identity, &gql.scope, &params)
-			.await
-			.map_err(map_app_error)?;
+		let value = aidash_data::list_people(
+			&gql.federation,
+			&gql.identity,
+			&gql.scope,
+			&params,
+			ctx.look_ahead().field("agents").exists(),
+		)
+		.await
+		.map_err(map_app_error)?;
 		Ok(AidashPeopleObject::from(value))
 	}
 
@@ -1524,6 +1540,10 @@ impl QueryRoot {
 			&gql.scope,
 			node.as_deref(),
 			gql.request_locale.as_deref(),
+			aidash_data::SettingsSelection {
+				viewer: ctx.look_ahead().field("viewer").exists(),
+				budgets: ctx.look_ahead().field("budgets").exists(),
+			},
 		)
 		.await
 		.map_err(map_app_error)?;

@@ -803,7 +803,6 @@ pub async fn list_tasks(
 				}
 
 				let mut items = Vec::new();
-				let mut recorded = Vec::new();
 				for task in tasks {
 					let Some(thread) = threads.get(&task.thread_id) else {
 						continue;
@@ -838,22 +837,20 @@ pub async fn list_tasks(
 						created_at: task.created_at.to_rfc3339(),
 						updated_at: updated_at.to_rfc3339(),
 					});
-					if run_id.is_some() {
-						recorded.push((task.thread_id, task.id));
-					}
 				}
+				let page = filter_sort_page(items, &params)?;
 				if let Some(run_id) = run_id {
-					for (thread_id, task_id) in recorded {
+					for item in &page.items {
 						AuthorizationRunRead::record_sources(
 							access.tx.as_mut(),
 							run_id,
-							thread_id,
-							&[("task".to_owned(), task_id)],
+							item.thread_id,
+							&[("task".to_owned(), item.id)],
 						)
 						.await?;
 					}
 				}
-				filter_sort_page(items, &params)
+				Ok(page)
 			})
 		},
 	)
@@ -1035,7 +1032,10 @@ pub async fn list_runs(
 						outputs_visible,
 						outputs,
 					));
-					if let Some(caller_run_id) = caller_run_id {
+				}
+				let page = filter_sort_page(items, &params)?;
+				if let Some(caller_run_id) = caller_run_id {
+					for run in &page.items {
 						AuthorizationRunRead::record_sources(
 							access.tx.as_mut(),
 							caller_run_id,
@@ -1045,7 +1045,7 @@ pub async fn list_runs(
 						.await?;
 					}
 				}
-				filter_sort_page(items, &params)
+				Ok(page)
 			})
 		},
 	)
@@ -1059,7 +1059,7 @@ async fn readable_snapshot_count(
 	drive: &drive_repo::Drive,
 	grant: &drive_repo::Grant,
 	query: &mut reinhardt::query::SelectStatement,
-) -> Result<(usize, String)> {
+) -> Result<(usize, BTreeMap<i64, Uuid>)> {
 	let tenant = &grant.tenant;
 	let versions = Query::select()
 		.column(Alias::new("added_in_version"))
@@ -1098,33 +1098,53 @@ async fn readable_snapshot_count(
 	)
 	.scalar_one(&mut **access.tx)
 	.await?;
-	// Equal counts need not represent the same publishers or private paths.
-	// Keep one immutable snapshot dependency, independent of page size.
-	let private = Query::select()
-		.column(Alias::new("id"))
+	Ok((
+		usize::try_from(count).map_err(|_| Error::Invalid("invalid Drive count".into()))?,
+		visible,
+	))
+}
+
+/// Capture only the private path authority used by this snapshot. Later access
+/// to additional files must not make an earlier output disappear.
+async fn private_scope(
+	access: &mut Access,
+	query: &reinhardt::query::SelectStatement,
+) -> Result<(Option<String>, bool)> {
+	let mut paths = Query::select();
+	paths
+		.column(Alias::new("path"))
 		.from_subquery(query.clone(), Alias::new("readable_paths"))
 		.and_where(Expr::col("path").like("private/%"))
-		.to_owned();
-	let has_private: bool = native::query_scalar(
+		.limit(1);
+	let path: Option<String> = native::query_scalar(&paths.to_string(PostgresQueryBuilder))
+		.scalar_optional(&mut **access.tx)
+		.await?;
+	let Some(path) = path else {
+		return Ok((None, false));
+	};
+	let Some(owner) = path
+		.strip_prefix("private/")
+		.and_then(|tail| tail.split_once('/'))
+		.map(|(owner, _)| owner.to_owned())
+	else {
+		return Ok((None, true));
+	};
+	let escaped = drive_repo::escape_like(&owner);
+	paths.and_where(Expr::col("path").not_like(format!("private/{escaped}/%")));
+	let multiple: bool = native::query_scalar(
 		&Query::select()
-			.expr(Expr::exists(private))
+			.expr(Expr::exists(paths))
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_one(&mut **access.tx)
 	.await?;
-	let private_scope = has_private.then(|| {
-		if grant.administrator {
-			json!({"admin":true})
-		} else {
-			json!({"person":grant.person})
-		}
-	});
-	let visibility =
-		aidash_domain::registry::rules::digest(&json!([count, visible, private_scope]));
-	Ok((
-		usize::try_from(count).map_err(|_| Error::Invalid("invalid Drive count".into()))?,
-		visibility,
-	))
+	Ok((Some(owner), multiple))
+}
+
+pub struct DriveSelection {
+	pub files: bool,
+	pub versions: bool,
+	pub total: bool,
 }
 
 /// Lists Drive file metadata and versions across readable in-scope local Nodes (`aidash:drive`).
@@ -1134,6 +1154,7 @@ pub async fn list_drive(
 	scope: &AppCallerScope,
 	params: &AidashQueryParams,
 	version: Option<i64>,
+	selection: DriveSelection,
 ) -> Result<AidashDriveResult> {
 	let caller_run_id = scope.run_id;
 	let params = params.clone();
@@ -1197,37 +1218,14 @@ pub async fn list_drive(
 						Err(err) => return Err(err),
 					};
 					drive_repo::readable(&mut query, &grant);
-					let (count, visibility) =
-						readable_snapshot_count(access, &drive, &grant, &mut query).await?;
-					if let Some(run_id) = caller_run_id {
-						record_source(
-							access.tx.as_mut(),
-							&tenant,
-							run_id,
-							Some(&drive.node),
-							"drive",
-							AppSource::DriveSnapshot {
-								id: drive.id,
-								version: target_version,
-								visibility,
-							},
-						)
-						.await?;
+					if let Some(path) = path {
+						query.and_where(Expr::col("path").eq(path.to_owned()));
 					}
+					let (count, producers) =
+						readable_snapshot_count(access, &drive, &grant, &mut query).await?;
+					let first_file = file_items.len();
+					let scope_query = query.clone();
 					let (mut offset, mut remaining) = if direct {
-						let count = if let Some(path) = path {
-							query.and_where(Expr::col("path").eq(path.to_owned()));
-							let found: bool = native::query_scalar(
-								&Query::select()
-									.expr(Expr::exists(query.clone()))
-									.to_string(PostgresQueryBuilder),
-							)
-							.scalar_one(&mut **access.tx)
-							.await?;
-							usize::from(found)
-						} else {
-							count
-						};
 						let offset = start.saturating_sub(file_total);
 						file_total += count;
 						(
@@ -1242,7 +1240,7 @@ pub async fn list_drive(
 					query
 						.order_by(Alias::new("path"), path_order.unwrap_or(Order::Asc))
 						.order_by(Alias::new("id"), Order::Asc);
-					while remaining > 0 {
+					while remaining > 0 && (selection.files || (!direct && selection.total)) {
 						query
 							.limit(remaining.min(HISTORY_BATCH) as u64)
 							.offset(offset);
@@ -1277,8 +1275,70 @@ pub async fn list_drive(
 						offset += count as u64;
 						remaining = remaining.saturating_sub(count);
 					}
+					if let Some(run_id) = caller_run_id
+						&& selection.total
+					{
+						let mut scope_query = scope_query;
+						let producers: Vec<Uuid> = if direct || params.filter.is_none() {
+							producers
+								.into_values()
+								.collect::<BTreeSet<_>>()
+								.into_iter()
+								.collect()
+						} else {
+							let mut matching = Vec::new();
+							let mut required = BTreeSet::new();
+							for file in &file_items[first_file..] {
+								let value = serde_json::to_value(file)?;
+								if params
+									.filter
+									.as_ref()
+									.is_some_and(|filter| matches_filter(&value, filter))
+								{
+									matching.push(file.id);
+									if let Some(run) = producers.get(&file.version) {
+										required.insert(*run);
+									}
+								}
+							}
+							if !matching.is_empty() {
+								scope_query.and_where(
+									Expr::col("id").is_in(matching.into_iter().map(Expr::value)),
+								);
+							} else {
+								scope_query.and_where(Expr::val(false));
+							}
+							required.into_iter().collect()
+						};
+						let (private_owner, requires_admin) =
+							private_scope(access, &scope_query).await?;
+						// Keep each indexed source small and coalesce repeated publications
+						// from one Run. A snapshot without a producer still needs its Drive grant.
+						let mut chunks = producers.chunks(32);
+						loop {
+							let chunk = chunks.next().unwrap_or_default();
+							record_source(
+								access.tx.as_mut(),
+								&tenant,
+								run_id,
+								Some(&drive.node),
+								"drive",
+								AppSource::DriveSnapshot {
+									id: drive.id,
+									version: target_version,
+									private_owner: private_owner.clone(),
+									requires_admin,
+									producers: chunk.to_vec(),
+								},
+							)
+							.await?;
+							if chunks.len() == 0 {
+								break;
+							}
+						}
+					}
 					// A path condition cannot match a Drive Version, which has no path.
-					if path.is_none() {
+					if selection.versions && path.is_none() {
 						let take = if direct {
 							Some(
 								start
@@ -1305,7 +1365,7 @@ pub async fn list_drive(
 				};
 				let versions = filter_sort_page(version_items, &params)?.items;
 				if let Some(run_id) = caller_run_id {
-					for entry in &page.items {
+					for entry in page.items.iter().filter(|_| selection.files) {
 						record_drive_entry_read(access.tx.as_mut(), &tenant, run_id, entry.id)
 							.await?;
 					}
@@ -1343,6 +1403,7 @@ pub async fn list_people(
 	identity: &SubjectIdentity,
 	scope: &AppCallerScope,
 	params: &AidashQueryParams,
+	include_agents: bool,
 ) -> Result<AidashPeopleResult> {
 	let caller_run_id = scope.run_id;
 	let params = params.clone();
@@ -1474,9 +1535,15 @@ pub async fn list_people(
 					.iter()
 					.map(|n| n.name.as_str().to_owned())
 					.collect();
-				let agent_items = visible_agents(access, &nodes).await?;
+				member_items.sort_by(|a, b| a.subject.cmp(&b.subject));
+				let members = filter_sort_page(member_items, &params)?.items;
+				let agents = if include_agents {
+					filter_sort_page(visible_agents(access, &nodes).await?, &params)?.items
+				} else {
+					Vec::new()
+				};
 				if let Some(run) = caller_run_id {
-					for item in &agent_items {
+					for item in &agents {
 						record_source(
 							access.tx.as_mut(),
 							&tenant,
@@ -1491,11 +1558,7 @@ pub async fn list_people(
 						.await?;
 					}
 				}
-				member_items.sort_by(|a, b| a.subject.cmp(&b.subject));
-				Ok(AidashPeopleResult {
-					members: filter_sort_page(member_items, &params)?.items,
-					agents: filter_sort_page(agent_items, &params)?.items,
-				})
+				Ok(AidashPeopleResult { members, agents })
 			})
 		},
 	)
@@ -1566,17 +1629,6 @@ pub async fn list_duties(
 					}
 					if !duty_visible(access, &d, &allowed_nodes).await? {
 						continue;
-					}
-					if let Some(run) = caller_run_id {
-						record_source(
-							access.tx.as_mut(),
-							&tenant,
-							run,
-							Some(&node),
-							"duties",
-							AppSource::Duty(d.id),
-						)
-						.await?;
 					}
 					visible_duties.push((d, node));
 				}
@@ -1795,7 +1847,21 @@ pub async fn list_duties(
 						firings: firings_by_duty.remove(&duty.id).unwrap_or_default(),
 					});
 				}
-				filter_sort_page(items, &params)
+				let page = filter_sort_page(items, &params)?;
+				if let Some(run) = caller_run_id {
+					for item in &page.items {
+						record_source(
+							access.tx.as_mut(),
+							&tenant,
+							run,
+							Some(&item.node),
+							"duties",
+							AppSource::Duty(item.id),
+						)
+						.await?;
+					}
+				}
+				Ok(page)
 			})
 		},
 	)
@@ -1829,8 +1895,9 @@ pub async fn list_decisions(
 				let items =
 					decision_sources(access, &allowed_nodes, DecisionRead::Inbox, Some(&runtime))
 						.await?;
+				let page = filter_sort_page(items, &params)?;
 				if let Some(run) = caller_run_id {
-					for item in &items {
+					for item in &page.items {
 						record_source(
 							access.tx.as_mut(),
 							&access.identity.tenant,
@@ -1845,7 +1912,7 @@ pub async fn list_decisions(
 						.await?;
 					}
 				}
-				filter_sort_page(items, &params)
+				Ok(page)
 			})
 		},
 	)
@@ -2336,8 +2403,6 @@ async fn visible_budgets(
 	access: &mut Access,
 	readable: &[LocalNodeInfo],
 	node_scoped: bool,
-	caller_run_id: Option<Uuid>,
-	kind: AidashDataKind,
 ) -> Result<Vec<AidashBudgetStandingItem>> {
 	use aidash_domain::budgets::Scope;
 	let tenant = access.identity.tenant.clone();
@@ -2348,17 +2413,6 @@ async fn visible_budgets(
 		.map(|n| n.name.as_str().to_owned())
 		.collect();
 	for budget in permitted_budgets(access, &names, node_scoped).await? {
-		if let Some(run) = caller_run_id {
-			record_source(
-				access.tx.as_mut(),
-				&tenant,
-				run,
-				None,
-				kind.as_str(),
-				AppSource::Budget(budget.id),
-			)
-			.await?;
-		}
 		let (spent, unpriced) = budget_repo::spent(access.tx.as_mut(), &budget, now).await?;
 		let (scope_kind, scope_ref) = match &budget.definition.scope {
 			Scope::Tenant => ("tenant", tenant.clone()),
@@ -2396,6 +2450,26 @@ async fn visible_budgets(
 	Ok(out)
 }
 
+async fn record_budget_reads(
+	access: &mut Access,
+	run: Uuid,
+	kind: AidashDataKind,
+	ids: impl Iterator<Item = Uuid> + Send,
+) -> Result<()> {
+	for id in ids {
+		record_source(
+			access.tx.as_mut(),
+			&access.identity.tenant,
+			run,
+			None,
+			kind.as_str(),
+			AppSource::Budget(id),
+		)
+		.await?;
+	}
+	Ok(())
+}
+
 fn is_node_scoped(scope: &AppCallerScope, requested_node: Option<&str>) -> bool {
 	requested_node.is_some() || matches!(scope.placement, Some(PlacementScope::Node { .. }))
 }
@@ -2419,19 +2493,28 @@ pub async fn list_spend(
 		|access, readable| {
 			let params = params.clone();
 			Box::pin(async move {
-				let items = visible_budgets(
-					access,
-					readable,
-					node_scoped,
-					caller_run_id,
-					AidashDataKind::Spend,
-				)
-				.await?;
-				filter_sort_page(items, &params)
+				let items = visible_budgets(access, readable, node_scoped).await?;
+				let page = filter_sort_page(items, &params)?;
+				if let Some(run) = caller_run_id {
+					record_budget_reads(
+						access,
+						run,
+						AidashDataKind::Spend,
+						page.items.iter().map(|item| item.id),
+					)
+					.await?;
+				}
+				Ok(page)
 			})
 		},
 	)
 	.await
+}
+
+#[derive(Clone, Copy)]
+pub struct SettingsSelection {
+	pub viewer: bool,
+	pub budgets: bool,
 }
 
 /// Returns strictly allowlisted viewer, Tenant, Node, and Budget settings (`aidash:settings`).
@@ -2442,6 +2525,7 @@ pub async fn get_settings(
 	scope: &AppCallerScope,
 	requested_node: Option<&str>,
 	request_locale: Option<&str>,
+	selection: SettingsSelection,
 ) -> Result<AidashSettingsResult> {
 	let locale = request_locale.map(str::to_owned);
 	let caller_run_id = scope.run_id;
@@ -2456,17 +2540,6 @@ pub async fn get_settings(
 			Box::pin(async move {
 				let tenant = access.identity.tenant.clone();
 				let viewer = access.identity.subject.clone();
-				if let Some(run) = caller_run_id {
-					record_source(
-						access.tx.as_mut(),
-						&tenant,
-						run,
-						None,
-						"settings",
-						AppSource::Viewer(viewer.clone()),
-					)
-					.await?;
-				}
 				let tenant_label: Option<String> = native::query_scalar(
 					&Query::select()
 						.column(Alias::new("label"))
@@ -2534,14 +2607,11 @@ pub async fn get_settings(
 						default_time_zone: "UTC".to_owned(),
 					})
 					.collect();
-				let budgets: Vec<AidashSettingsBudget> = visible_budgets(
-					access,
-					readable,
-					node_scoped,
-					caller_run_id,
-					AidashDataKind::Settings,
-				)
-				.await?
+				let budgets: Vec<AidashSettingsBudget> = if selection.budgets {
+					visible_budgets(access, readable, node_scoped).await?
+				} else {
+					Vec::new()
+				}
 				.into_iter()
 				.map(|b| AidashSettingsBudget {
 					id: b.id,
@@ -2552,6 +2622,26 @@ pub async fn get_settings(
 					hard_limit_nanocredits: b.hard_limit_nanocredits,
 				})
 				.collect();
+				if let Some(run) = caller_run_id {
+					if selection.viewer {
+						record_source(
+							access.tx.as_mut(),
+							&tenant,
+							run,
+							None,
+							"settings",
+							AppSource::Viewer(viewer.clone()),
+						)
+						.await?;
+					}
+					record_budget_reads(
+						access,
+						run,
+						AidashDataKind::Settings,
+						budgets.iter().map(|item| item.id),
+					)
+					.await?;
+				}
 				Ok(AidashSettingsResult {
 					viewer: AidashSettingsViewer {
 						subject: viewer,
@@ -3352,7 +3442,9 @@ pub(super) async fn sources_visible(
 			AppSource::DriveSnapshot {
 				id,
 				version,
-				visibility,
+				private_owner,
+				requires_admin,
+				producers,
 			} => {
 				let Some(name) = node else {
 					return Ok(false);
@@ -3366,12 +3458,15 @@ pub(super) async fn sources_visible(
 				if drive.id != id || version > drive.head {
 					return Ok(false);
 				}
-				let mut query = drive_repo::snapshot(&drive, &tenant, version)?;
-				drive_repo::readable(&mut query, &grant);
-				let (_, current) =
-					Box::pin(readable_snapshot_count(access, &drive, &grant, &mut query)).await?;
-				if current != visibility {
+				if !grant.administrator
+					&& (requires_admin || private_owner.is_some_and(|owner| owner != grant.person))
+				{
 					return Ok(false);
+				}
+				for producer in producers {
+					if !Box::pin(access.run_reads_visible(producer)).await? {
+						return Ok(false);
+					}
 				}
 			}
 			AppSource::DriveVersion(id) => {
