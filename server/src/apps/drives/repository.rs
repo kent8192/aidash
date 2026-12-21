@@ -249,7 +249,7 @@ pub(crate) fn readable(query: &mut SelectStatement, grant: &Grant) {
 	}
 }
 
-pub(super) fn escape_like(path: &str) -> String {
+pub(crate) fn escape_like(path: &str) -> String {
 	path.replace('\\', "\\\\")
 		.replace('%', "\\%")
 		.replace('_', "\\_")
