@@ -207,8 +207,10 @@ def submit(runner, body, sid=None):
         require(body['profile'] == DOCUMENT and source['path'] == 'original'
                 and body.get('release_on_ack', True) is True)
         output, disk = body['output_bytes'], body['disk_bytes']
+        # The original is staged on node disk (checked by `accept`), not in the
+        # memory-backed working quota, so its size is not capped by `disk`.
         require(positive(output) and positive(disk) and output <= runner.config['output_bytes']
-                and disk <= runner.config['working_bytes'] and source['size'] <= disk)
+                and disk <= runner.config['working_bytes'])
         _, outputs = document_command(body['operation'])
         metadata.update(document=body['operation'], output_bytes=output, disk_bytes=disk)
         request.update(area_id=op, epoch=1, kind=DOCUMENT, code='', outputs=outputs)
