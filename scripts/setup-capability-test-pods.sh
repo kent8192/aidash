@@ -8,7 +8,7 @@ export KUBECONFIG="$state/private/kubeconfig"
 group=${cluster//-/_}
 image="docker.io/library/aidash-pod-base:$cluster"
 docker buildx build --target pod-base --load --provenance=false --metadata-file "$state/helper.json" \
-  -t "$image" -f runner/control.Dockerfile runner
+  -t "$image" -f runner/control.Dockerfile .
 digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$state/helper.json")
 helper="docker.io/library/aidash-pod-base@$digest"
 kind load docker-image --name "$cluster" "$image"

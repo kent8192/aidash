@@ -30,12 +30,12 @@ SOURCE_BUILDS = {
     # Aidash's Environments run the Enterprise build (ADR 0032).
     "app": ("enterprise/Dockerfile", ".", ["--target", "runtime"]),
     "postgres": ("deploy/postgres/Dockerfile", ".", []),
-    "sandbox": ("runner/Dockerfile", "runner", []),
+    "sandbox": ("runner/Dockerfile", ".", []),
 }
 TRUSTED_BUILDS = {
     "nats": ("deploy/nats/Dockerfile", ".", []),
     "observer": ("enterprise/infra/gcp/observer/Dockerfile", "enterprise/infra/gcp/observer", []),
-    "control": ("runner/control.Dockerfile", "runner", []),
+    "control": ("runner/control.Dockerfile", ".", []),
     "edge": ("enterprise/infra/gcp/helm/environment/edge.Dockerfile", "enterprise/infra/gcp/helm/environment", []),
 }
 

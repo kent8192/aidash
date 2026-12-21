@@ -420,10 +420,11 @@ Enable `execution.createNamespaces`, `execution.runtimeClass.create`,
 `execution.installer.enabled`, `execution.guard.enabled` and
 `execution.runner.enabled` for the complete profile. Every component is disabled
 by default. `execution.sandboxImage` must contain an immutable digest. Build it
-with `runner/Dockerfile`. Build the trusted image with:
+with `docker buildx build -f runner/Dockerfile .`. Build both trusted targets from the repository root:
 
 ```sh
-docker buildx build -f runner/control.Dockerfile -t your-registry/aidash-runner:0.1.0 runner\ndocker buildx build -f runner/control.Dockerfile --target pod-base -t your-registry/aidash-pod-base:0.1.0 runner
+docker buildx build -f runner/control.Dockerfile -t your-registry/aidash-runner:0.1.0 .
+docker buildx build -f runner/control.Dockerfile --target pod-base -t your-registry/aidash-pod-base:0.1.0 .
 ```
 
 Set **separate** `execution.runner.image`, `execution.guard.image` and
@@ -440,8 +441,8 @@ The only verified GCP profile is GKE Standard on Ubuntu/containerd N2 pools with
 upstream gVisor; GKE Sandbox and Autopilot are excluded. The installer installs
 only the release archive bundled in its image at build time, pinned by version and
 SHA-256 in `runner/gvisor.json`; it never downloads at install time, so a new
-Cluster Node needs only its image registry. Keep `execution.gvisor` equal to that
-pin: a version the image does not bundle fails before any host change. The
+Cluster Node needs only its image registry. The installer selects the SHA-256 for x86_64 or aarch64 on each node.
+Keep `execution.gvisor.version` equal to the bundled version because a version the image does not bundle fails before any host change. The
 installer checks the archive SHA-256, validates all archive paths and regular files, writes
 every binary (including `gvisor-bin`), verifies a receipt against installed file
 hashes, registers containerd's version-2 `runsc` runtime, and restarts containerd

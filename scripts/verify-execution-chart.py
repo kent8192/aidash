@@ -61,14 +61,13 @@ nodes:
         run(kube + ['-n', 'kube-system', 'rollout', 'status', 'daemonset/cilium', '--timeout=240s'])
         cluster_node = args.name + '-control-plane'
         run(kube + ['label', 'node', cluster_node, 'aidash.run/local-test=' + args.name])
-        arch = run(['docker', 'exec', cluster_node, 'uname', '-m'], capture=True).decode().strip()
         ctr = run(['docker', 'exec', cluster_node, 'sh', '-c', 'command -v ctr'], capture=True).decode().strip()
         images = {}
         for role, dockerfile in (('control', 'control.Dockerfile'), ('sandbox', 'Dockerfile')):
             tag = f'docker.io/library/aidash155-{role}:{args.name}'
             metadata = directory / (role + '-image.json')
             run(['docker', 'buildx', 'build', '--load', '--provenance=false', '--metadata-file', metadata,
-                 '-t', tag, '-f', ROOT / 'runner' / dockerfile, ROOT / 'runner'])
+                 '-t', tag, '-f', ROOT / 'runner' / dockerfile, ROOT])
             digest = json.loads(metadata.read_bytes())['containerimage.digest']
             run(['kind', 'load', 'docker-image', '--name', args.name, tag])
             image = tag.split(':')[0] + '@' + digest
@@ -97,7 +96,6 @@ nodes:
                   'environment': {'nodeSelector': {'aidash.run/local-test': args.name}},
                   'execution': {'createNamespaces': True, 'runtimeClass': {'create': True},
                                 'paths': {'ctr': ctr},
-                                'gvisor': {'sha256': setup.HASHES[arch]},
                                 'sandboxImage': images['sandbox'],
                                 'installer': {'enabled': True, 'image': images['control']},
                                 'guard': {'enabled': True, 'image': images['control']},

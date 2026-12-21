@@ -244,9 +244,9 @@ def dependencies_of(manifest, workspace):
     return data.get("package", {}).get("name"), names
 
 
-def forbidden(package, banned):
+def forbidden(package, banned, frameworks):
     return package in banned or any(
-        package == framework or package.startswith(framework + "-") for framework in FRAMEWORKS
+        package == framework or package.startswith(framework + "-") for framework in frameworks
     )
 
 
@@ -263,14 +263,33 @@ def check_boundaries(root):
     allowed = {"serde", "serde_json", "uuid", "thiserror"}
     for dependency in sorted(graph.get("aidash-runner-protocol", set()) - allowed):
         errors.append(f"aidash-runner-protocol must not depend on {dependency} (ADR 0236)")
-    for crate, banned in FORBIDDEN.items():
+    rules = {name: (banned, FRAMEWORKS) for name, banned in FORBIDDEN.items()}
+    runner = root / "runner"
+    manifest = runner / "Cargo.toml"
+    data = tomllib.loads(manifest.read_text()) if manifest.exists() else {}
+    shared = data.get("workspace", {}).get("dependencies", {})
+    restricted = {
+        "aidash-pod-helper": ("kube", "k8s-openapi", "axum", "hyper", "reqwest"),
+        "aidash-node-guard": ("axum", "kube"),
+    }
+    for manifest in sorted((runner / "crates").glob("*/Cargo.toml")):
+        name, names = dependencies_of(manifest, shared)
+        if name in graph:
+            errors.append(f"{manifest}: duplicate workspace package {name}")
+            continue
+        graph[name] = names
+        rules[name] = (
+            OUTER + ("aidash-domain", "aidash-application", "aidash-harness"),
+            ("reinhardt", "sqlx", "sea-orm", "sea_orm") + restricted.get(name, ()),
+        )
+    for crate, (banned, frameworks) in rules.items():
         # Walk the workspace crates this one reaches, so a path through
         # another workspace crate counts too.
         stack, seen = [(crate, [crate])], {crate}
         while stack:
             current, path = stack.pop()
             for dependency in sorted(graph.get(current, ())):
-                if forbidden(dependency, banned):
+                if forbidden(dependency, banned, frameworks):
                     errors.append(
                         f"{crate} must not depend on {dependency} (AGENTS.md crate boundaries): "
                         + " -> ".join([*path, dependency])

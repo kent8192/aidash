@@ -5,9 +5,9 @@
 # archive snapshot at exact versions. Update them together in a reviewed change.
 FROM python:3.13-slim-bookworm@sha256:2325bb286ec344af3e5898cc224b5844e2707ac6e26b1632516fd3edc84a5e26 AS pod-base
 RUN python3 -c "import ctypes; ctypes.CDLL('libseccomp.so.2')"
-COPY prepare_helpers.py pod_base.py task_layer.py layer_checkpoint.py system_changes.py helper_launcher.py /opt/aidash/
+COPY runner/prepare_helpers.py runner/pod_base.py runner/task_layer.py runner/layer_checkpoint.py runner/system_changes.py runner/helper_launcher.py /opt/aidash/
 
-FROM pod-base AS control
+FROM python:3.13-slim-bookworm@sha256:2325bb286ec344af3e5898cc224b5844e2707ac6e26b1632516fd3edc84a5e26 AS control
 ARG TARGETARCH
 ARG KUBECTL_VERSION=v1.37.0
 ARG DEBIAN_SNAPSHOT=20261001T000000Z
@@ -30,7 +30,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 # The pinned gVisor release ships in the image, verified against gvisor.json, so
 # a new or recreated Cluster Node installs it without reaching Google's release
 # bucket (#394). Only these two files invalidate the downloaded layer.
-COPY gvisor.json gvisor_installer.py /opt/aidash/
+COPY runner/gvisor.json runner/gvisor_installer.py /opt/aidash/
 RUN python3 -I /opt/aidash/gvisor_installer.py bundle "${TARGETARCH}"
-COPY runner_log.py workload_tls.py workload_enrol.py control.py external_agent_jobs.py external_agent_files.py node_guard.py node_cache.py base_transfer.py allocation_usage.py runner_journal.py task_pods.py task_pod_watch.py task_pod_reservation.py execution_pod.py sandbox_v2.py system_changes.py helper_protocol.py helper_transport.py fold_scope.py python_session.py mcp_session.py files_v2.py network_probe.py network_canary.py user_probe.py /opt/aidash/
+COPY runner/prepare_helpers.py runner/pod_base.py runner/task_layer.py runner/layer_checkpoint.py runner/helper_launcher.py runner/runner_log.py runner/workload_tls.py runner/workload_enrol.py runner/control.py runner/external_agent_jobs.py runner/external_agent_files.py runner/node_guard.py runner/node_cache.py runner/base_transfer.py runner/allocation_usage.py runner/runner_journal.py runner/task_pods.py runner/task_pod_watch.py runner/task_pod_reservation.py runner/execution_pod.py runner/sandbox_v2.py runner/system_changes.py runner/helper_protocol.py runner/helper_transport.py runner/fold_scope.py runner/python_session.py runner/mcp_session.py runner/files_v2.py runner/network_probe.py runner/network_canary.py runner/user_probe.py /opt/aidash/
 ENTRYPOINT ["python3", "-I", "/opt/aidash/control.py"]

@@ -82,6 +82,8 @@ class AppImageTests(unittest.TestCase):
                 command = self.build(kind).call_args_list[0].args[0]
                 self.assertEqual(command[command.index("--file") + 1],
                                  str(images.ROOT / dockerfile))
+                if kind == "control":
+                    self.assertEqual(command[-1], str(images.ROOT))
                 self.assertTrue(Path(command[-1]).is_relative_to(images.ROOT))
                 self.assertFalse(Path(command[-1]).is_relative_to(self.source))
 
@@ -89,7 +91,7 @@ class AppImageTests(unittest.TestCase):
         (self.source / "runner").mkdir()
         (self.source / "runner/probe.py").write_text('PROTOCOL = "aidash-admission-probe/2"\n')
         command = self.build("sandbox").call_args_list[0].args[0]
-        self.assertEqual(command[-1], str(self.source / "runner"))
+        self.assertEqual(command[-1], str(self.source))
 
     def test_sandbox_with_another_probe_contract_is_rejected_before_build(self):
         # The trusted Runner refuses any other evidence contract at startup, so an

@@ -240,7 +240,6 @@ class ChartsTest(unittest.TestCase):
         # chart pin that differs from runner/gvisor.json can never install.
         values = yaml.safe_load((ROOT / self.aidash / 'values.yaml').read_text())['execution']['gvisor']
         self.assertEqual(values['version'], GVISOR['version'])
-        self.assertEqual(values['sha256'], GVISOR['sha256']['x86_64'])
 
     def test_execution_is_opt_in(self):
         objects = render(self.aidash, self.base)
@@ -1036,6 +1035,8 @@ class ChartsTest(unittest.TestCase):
             self.assertTrue(pod['hostPID'])
             self.assertFalse(pod['hostNetwork'])
             self.assertEqual(pod['containers'][0]['image'], 'trusted-' + role + DIGEST)
+        installer = select(objects, 'DaemonSet', '-installer')['spec']['template']['spec']['containers'][0]
+        self.assertNotIn('AIDASH_GVISOR_SHA', {entry['name'] for entry in installer['env']})
         # The Runner may exec into every Pod of the guard namespace. The privileged
         # installer, which mounts the host root, must live where it has no rights.
         installer_namespace = 'fixture-installer'
