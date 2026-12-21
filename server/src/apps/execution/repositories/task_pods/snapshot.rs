@@ -631,6 +631,26 @@ pub(super) fn read_tar_members(
 	Ok(entries)
 }
 
+/// Compute the SHA-256 digest of one file slice in a verified tar archive without
+/// copying it to a second temporary file.
+pub(super) fn hash_tar_file(
+	mut tar_file: &std::fs::File,
+	offset: u64,
+	size: u64,
+) -> Result<Digest> {
+	tar_file.seek(SeekFrom::Start(offset))?;
+	let mut sha = Sha256::new();
+	let mut remaining = size;
+	let mut buf = vec![0u8; 64 * 1024];
+	while remaining > 0 {
+		let want = (remaining as usize).min(buf.len());
+		tar_file.read_exact(&mut buf[..want])?;
+		sha.update(&buf[..want]);
+		remaining -= want as u64;
+	}
+	Ok(Digest::from_bytes(sha.finalize().into()))
+}
+
 /// Extract one file slice from a verified tar file into a temporary file and return its digest.
 pub(super) fn extract_tar_file(
 	mut tar_file: &std::fs::File,

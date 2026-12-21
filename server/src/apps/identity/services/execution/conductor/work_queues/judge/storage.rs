@@ -8,7 +8,10 @@ use crate::apps::execution::{
 	},
 	repositories::task_pods::{
 		self,
-		view::{TaskLayerFileLookup, task_layer_file_stat},
+		view::{
+			SavedCopyClassification, SavedCopyPlan, TaskLayerFileLookup, classify_saved_copy,
+			read_saved_copy_files, task_layer_file_stat,
+		},
 	},
 };
 use crate::apps::identity::services::execution::conductor::Federation;
@@ -75,6 +78,68 @@ pub(super) struct LivePodTarget {
 	rel: String,
 }
 
+pub(super) struct SavedCopyTarget {
+	plan: SavedCopyPlan,
+	rel: String,
+}
+
+#[derive(Default)]
+pub(super) struct StorageTargets {
+	live_pods: Vec<LivePodTarget>,
+	saved_copies: Vec<SavedCopyTarget>,
+}
+
+impl StorageTargets {
+	pub(super) fn extend(&mut self, other: Self) {
+		self.live_pods.extend(other.live_pods);
+		self.saved_copies.extend(other.saved_copies);
+	}
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct SavedCopyGroupKey {
+	tenant: String,
+	space: Uuid,
+	layer: Uuid,
+	task: Uuid,
+	task_generation: i64,
+	checkpoint_digest: String,
+	base_version_id: Uuid,
+	patch_version_id: Option<Uuid>,
+	inherited_version_id: Option<Uuid>,
+}
+
+impl SavedCopyGroupKey {
+	fn new(plan: &SavedCopyPlan) -> Self {
+		Self {
+			tenant: plan.tenant.clone(),
+			space: plan.scratch_space_id,
+			layer: plan.layer_id,
+			task: plan.task_id,
+			task_generation: plan.task_generation,
+			checkpoint_digest: plan.checkpoint_digest.to_string(),
+			base_version_id: plan.base_version_id,
+			patch_version_id: plan.patch_version_id,
+			inherited_version_id: plan.inherited_version_id,
+		}
+	}
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct SavedCopyKey {
+	group: SavedCopyGroupKey,
+	path: String,
+}
+
+impl SavedCopyKey {
+	fn new(plan: &SavedCopyPlan, path: &str) -> Self {
+		Self {
+			group: SavedCopyGroupKey::new(plan),
+			path: path.to_owned(),
+		}
+	}
+}
+
 // This is read-only evidence, never a Task Layer transition. A new placement
 // cannot use an old Pod's answer, even when generation numbers coincide.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -105,6 +170,7 @@ impl ManifestKey {
 #[derive(Default)]
 pub(super) struct LivePodManifests {
 	entries: BTreeMap<ManifestKey, StorageProbe>,
+	saved_copies: BTreeMap<SavedCopyKey, StorageProbe>,
 }
 
 impl LivePodManifests {
@@ -117,6 +183,15 @@ impl LivePodManifests {
 	) -> StorageProbe {
 		self.entries
 			.get(&ManifestKey::new(binding, path))
+			.cloned()
+			.unwrap_or(StorageProbe::Stale)
+	}
+
+	/// A missing answer for the current saved checkpoint plan invalidates this
+	/// judgment so the caller prefetches the updated snapshot outside locks.
+	fn probe_saved_copy(&self, plan: &SavedCopyPlan, path: &str) -> StorageProbe {
+		self.saved_copies
+			.get(&SavedCopyKey::new(plan, path))
 			.cloned()
 			.unwrap_or(StorageProbe::Stale)
 	}
@@ -319,17 +394,48 @@ async fn load_pod_and_layer(
 	Ok((pod, layer))
 }
 
-pub(super) async fn plan_live_pod_targets(
+fn is_saved_copy_candidate(layer: &TaskLayer) -> bool {
+	layer.has_volume
+		&& !layer.lost
+		&& !layer.fold_pending
+		&& layer.result_version_id.is_none()
+		&& layer.retained_version_id.is_none()
+		&& layer.last_stint_id.is_some()
+		&& layer.state != LayerState::Unsaved.as_str()
+		&& layer.state != LayerState::Released.as_str()
+		&& layer.state != LayerState::Recovering.as_str()
+}
+
+fn map_layer_lookup(lookup: TaskLayerFileLookup) -> StorageProbe {
+	match lookup {
+		TaskLayerFileLookup::Found {
+			version,
+			sha256,
+			size,
+		} => StorageProbe::Found(VerifiedFile {
+			version,
+			sha256,
+			size,
+			source: "task_layer",
+		}),
+		TaskLayerFileLookup::Missing => StorageProbe::Missing,
+		TaskLayerFileLookup::Pending => StorageProbe::Stale,
+		TaskLayerFileLookup::Unavailable => StorageProbe::Unavailable,
+	}
+}
+
+pub(super) async fn plan_storage_targets(
 	f: &Federation,
 	access: &mut Access,
 	run: &Run,
 	paths: &[String],
-) -> Result<Vec<LivePodTarget>> {
-	if paths.is_empty() || f.store.capabilities.0.runner.is_none() {
-		return Ok(Vec::new());
+) -> Result<StorageTargets> {
+	let mut targets = StorageTargets::default();
+	if paths.is_empty() {
+		return Ok(targets);
 	}
 	let Some(space_id) = verify_access(f, access, run).await? else {
-		return Ok(Vec::new());
+		return Ok(targets);
 	};
 	let tenant = access.identity.tenant.clone();
 	let (pod, layer) = load_pod_and_layer(access, &tenant, space_id, run.task_id).await?;
@@ -337,27 +443,53 @@ pub(super) async fn plan_live_pod_targets(
 		.as_ref()
 		.is_some_and(|l| l.discarded || l.discarded_at.is_some() || l.thread_deleted)
 	{
-		return Ok(Vec::new());
+		return Ok(targets);
 	}
-	if !pod.is_some_and(|p| matches!(p.state.as_str(), "running" | "provisioning")) {
-		return Ok(Vec::new());
-	}
-	let binding = match task_pods::existing(&mut **access.tx, space_id, run.task_id).await {
-		Ok(binding) => binding,
-		Err(Error::NotFound(_) | Error::Conflict(_) | Error::Forbidden | Error::Unavailable(_)) => {
-			return Ok(Vec::new());
-		}
-		Err(error) => return Err(error),
-	};
 	let mut seen = std::collections::BTreeSet::new();
-	let mut targets = Vec::new();
+	if pod
+		.as_ref()
+		.is_some_and(|p| matches!(p.state.as_str(), "running" | "provisioning"))
+	{
+		if f.store.capabilities.0.runner.is_none() {
+			return Ok(targets);
+		}
+		let binding = match task_pods::existing(&mut **access.tx, space_id, run.task_id).await {
+			Ok(binding) => binding,
+			Err(
+				Error::NotFound(_) | Error::Conflict(_) | Error::Forbidden | Error::Unavailable(_),
+			) => return Ok(targets),
+			Err(error) => return Err(error),
+		};
+		for raw in paths {
+			if let Some(rel) = normalize_work_path(raw)
+				&& seen.insert(rel.clone())
+			{
+				targets.live_pods.push(LivePodTarget {
+					tenant: tenant.clone(),
+					binding: binding.clone(),
+					rel,
+				});
+			}
+		}
+		return Ok(targets);
+	}
+	if pod.as_ref().is_some_and(|p| p.state == "draining") {
+		return Ok(targets);
+	}
+	let Some(layer) = layer.as_ref().filter(|l| is_saved_copy_candidate(l)) else {
+		return Ok(targets);
+	};
+	let SavedCopyClassification::Ready(plan) =
+		classify_saved_copy(access.tx.native_mut(), layer).await?
+	else {
+		return Ok(targets);
+	};
 	for raw in paths {
 		if let Some(rel) = normalize_work_path(raw)
 			&& seen.insert(rel.clone())
 		{
-			targets.push(LivePodTarget {
-				tenant: tenant.clone(),
-				binding: binding.clone(),
+			targets.saved_copies.push(SavedCopyTarget {
+				plan: plan.clone(),
 				rel,
 			});
 		}
@@ -365,15 +497,41 @@ pub(super) async fn plan_live_pod_targets(
 	Ok(targets)
 }
 
-pub(super) async fn fetch_live_pod_manifests(
+pub(super) async fn fetch_storage_manifests(
 	f: &Federation,
-	targets: Vec<LivePodTarget>,
+	targets: StorageTargets,
 ) -> Result<LivePodManifests> {
 	let mut manifests = LivePodManifests::default();
-	for target in targets {
+	for target in targets.live_pods {
 		let key = ManifestKey::new(&target.binding, &target.rel);
 		if let std::collections::btree_map::Entry::Vacant(entry) = manifests.entries.entry(key) {
 			entry.insert(inspect_live_pod(f, target).await?);
+		}
+	}
+	let mut grouped: BTreeMap<SavedCopyGroupKey, (SavedCopyPlan, Vec<String>)> = BTreeMap::new();
+	for target in targets.saved_copies {
+		let group_key = SavedCopyGroupKey::new(&target.plan);
+		let (_, rels) = grouped
+			.entry(group_key)
+			.or_insert_with(|| (target.plan, Vec::new()));
+		if !rels.contains(&target.rel) {
+			rels.push(target.rel);
+		}
+	}
+	for (group_key, (plan, rels)) in grouped {
+		let results = read_saved_copy_files(&f.store, &plan, &rels).await?;
+		for rel in rels {
+			let lookup = results
+				.get(&rel)
+				.cloned()
+				.unwrap_or(TaskLayerFileLookup::Unavailable);
+			manifests.saved_copies.insert(
+				SavedCopyKey {
+					group: group_key.clone(),
+					path: rel,
+				},
+				map_layer_lookup(lookup),
+			);
 		}
 	}
 	Ok(manifests)
@@ -429,21 +587,18 @@ async fn inspect_work_file(
 	{
 		return Ok(StorageProbe::Stale);
 	}
-	match task_layer_file_stat(&f.store, access.tx.native_mut(), &tenant, layer, rel).await? {
-		TaskLayerFileLookup::Found {
-			version,
-			sha256,
-			size,
-		} => Ok(StorageProbe::Found(VerifiedFile {
-			version,
-			sha256,
-			size,
-			source: "task_layer",
-		})),
-		TaskLayerFileLookup::Missing => Ok(StorageProbe::Missing),
-		TaskLayerFileLookup::Pending => Ok(StorageProbe::Stale),
-		TaskLayerFileLookup::Unavailable => Ok(StorageProbe::Unavailable),
+	if is_saved_copy_candidate(layer) {
+		return Ok(
+			match classify_saved_copy(access.tx.native_mut(), layer).await? {
+				SavedCopyClassification::Ready(plan) => manifests.probe_saved_copy(&plan, rel),
+				SavedCopyClassification::Pending => StorageProbe::Stale,
+				SavedCopyClassification::Unavailable => StorageProbe::Unavailable,
+			},
+		);
 	}
+	Ok(map_layer_lookup(
+		task_layer_file_stat(&f.store, access.tx.native_mut(), &tenant, layer, rel).await?,
+	))
 }
 
 async fn inspect_live_pod(f: &Federation, target: LivePodTarget) -> Result<StorageProbe> {

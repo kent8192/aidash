@@ -377,10 +377,419 @@ pub(crate) enum TaskLayerFileLookup {
 		size: u64,
 	},
 	Missing,
-	/// A non-discarded, non-`unsaved` Task Layer with a volume and active
-	/// history is still waiting for its checkpoint or Fold version to commit.
+	/// A non-discarded, non-`unsaved` Task Layer has a finite in-flight transition
+	/// (Fold completion, queued pod/checkpoint/verify command, queued stint-end
+	/// event, or pending/retrying checkpoint).
 	Pending,
 	Unavailable,
+}
+
+/// Immutable inputs captured inside a database transaction for reading a
+/// stopped [`TaskLayer`]'s newest saved checkpoint archive outside locks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SavedCopyPlan {
+	pub(crate) tenant: String,
+	pub(crate) scratch_space_id: Uuid,
+	pub(crate) layer_id: Uuid,
+	pub(crate) task_id: Uuid,
+	pub(crate) task_generation: i64,
+	pub(crate) checkpoint_digest: Digest,
+	pub(crate) base_version_id: Uuid,
+	pub(crate) base_manifest: String,
+	pub(crate) base_manifest_bytes: u64,
+	pub(crate) patch_version_id: Option<Uuid>,
+	pub(crate) inherited_version_id: Option<Uuid>,
+	inherited: Option<aidash_application::scratch::space_base::LayerPatch>,
+	uninstalled_patch: Option<aidash_application::scratch::space_base::LayerPatch>,
+}
+
+/// Outcome of classifying a stopped volume [`TaskLayer`]'s checkpoint state
+/// without performing blob-store I/O.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SavedCopyClassification {
+	/// Saved copy is settled and ready to read outside database transactions.
+	Ready(SavedCopyPlan),
+	/// A finite stop/checkpoint/copy/stint-end transition is still in flight.
+	Pending,
+	/// Neither an in-flight transition nor a usable saved copy exists.
+	Unavailable,
+}
+
+async fn has_pending_transition(
+	tx: &mut crate::database::native::Transaction,
+	layer: &TaskLayer,
+) -> Result<bool> {
+	use crate::apps::execution::models::task_pods::{
+		LayerCheckpoint, LayerStintEnd, TaskLayerCommand,
+	};
+	use aidash_domain::scratch::lifecycle::{CheckpointState, Command};
+
+	let commands = TaskLayerCommand::objects()
+		.filter(TaskLayerCommand::field_layer_id().eq(Some(layer.id)))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?;
+	for row in commands {
+		let command: Command = serde_json::from_value(row.command.0)?;
+		if matches!(
+			command,
+			Command::StopPod { .. }
+				| Command::IdleStop { .. }
+				| Command::DeletePod { .. }
+				| Command::TakeSnapshot { .. }
+				| Command::VerifyCopy { .. }
+		) {
+			return Ok(true);
+		}
+	}
+	let pending_stint_end = LayerStintEnd::objects()
+		.filter(LayerStintEnd::field_layer_id().eq(layer.id))
+		.limit(1)
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?;
+	if !pending_stint_end.is_empty() {
+		return Ok(true);
+	}
+	let checkpoints = LayerCheckpoint::objects()
+		.filter(LayerCheckpoint::field_layer_id().eq(layer.id))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?;
+	Ok(checkpoints.iter().any(|cp| {
+		cp.state == CheckpointState::Pending.as_str()
+			|| (cp.state == CheckpointState::Lost.as_str() && cp.retry_at.is_some())
+	}))
+}
+
+/// Classify a stopped volume [`TaskLayer`] whose `result_version_id` and
+/// `retained_version_id` are unset and `fold_pending` is false.
+pub(crate) async fn classify_saved_copy(
+	tx: &mut crate::database::native::Transaction,
+	layer: &TaskLayer,
+) -> Result<SavedCopyClassification> {
+	use crate::apps::execution::models::task_pods::LayerCheckpoint;
+	use aidash_application::scratch::space_base::LayerPatch;
+	use aidash_domain::scratch::lifecycle::CheckpointState;
+
+	if has_pending_transition(tx, layer).await? {
+		return Ok(SavedCopyClassification::Pending);
+	}
+	let checkpoints = LayerCheckpoint::objects()
+		.filter(LayerCheckpoint::field_layer_id().eq(layer.id))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?;
+	let Some(newest_saved) = checkpoints
+		.iter()
+		.filter(|cp| cp.state == CheckpointState::Saved.as_str() && cp.digest.is_some())
+		.max_by_key(|cp| cp.position)
+	else {
+		return Ok(SavedCopyClassification::Unavailable);
+	};
+	// Do not serve an older saved copy when `last_stint_id` points to a newer
+	// stint whose checkpoint is missing, unretried-lost, or corrupt.
+	if let Some(stint_id) = layer.last_stint_id {
+		let stint_cp = checkpoints
+			.iter()
+			.find(|cp| cp.kind == "stint" && cp.stint_id == Some(stint_id));
+		match stint_cp {
+			Some(cp) if cp.state == CheckpointState::Saved.as_str() && cp.digest.is_some() => {}
+			Some(cp) if newest_saved.position > cp.position => {}
+			_ => return Ok(SavedCopyClassification::Unavailable),
+		}
+	}
+	let Some(digest_str) = newest_saved.digest.as_deref() else {
+		return Ok(SavedCopyClassification::Unavailable);
+	};
+	let Ok(checkpoint_digest) = digest_str.parse::<Digest>() else {
+		return Ok(SavedCopyClassification::Unavailable);
+	};
+	let base_version = match stint::version(tx, layer.base_version_id).await {
+		Ok(version) => version,
+		Err(Error::NotFound(_)) => return Ok(SavedCopyClassification::Unavailable),
+		Err(error) => return Err(error),
+	};
+	let Ok(inherited) = layer
+		.inherited_snapshot
+		.as_ref()
+		.map(|v| serde_json::from_value::<LayerPatch>(v.0.clone()))
+		.transpose()
+	else {
+		return Ok(SavedCopyClassification::Unavailable);
+	};
+	let Ok(uninstalled_patch) = fold::uninstalled_patch(layer) else {
+		return Ok(SavedCopyClassification::Unavailable);
+	};
+	Ok(SavedCopyClassification::Ready(SavedCopyPlan {
+		tenant: layer.tenant.clone(),
+		scratch_space_id: layer.scratch_space_id,
+		layer_id: layer.id,
+		task_id: layer.task_id,
+		task_generation: layer.task_generation,
+		checkpoint_digest,
+		base_version_id: layer.base_version_id,
+		base_manifest: base_version.digest,
+		base_manifest_bytes: base_version.manifest_bytes as u64,
+		patch_version_id: layer.patch_version_id,
+		inherited_version_id: layer.inherited_version_id,
+		inherited,
+		uninstalled_patch,
+	}))
+}
+
+async fn load_lower_overlay(
+	blobs: &dyn aidash_application::ports::blob_store::BlobStore,
+	plan: &SavedCopyPlan,
+	entries: &BTreeMap<String, snapshot::Entry>,
+) -> Result<
+	Option<(
+		fold::Files,
+		std::collections::BTreeSet<String>,
+		std::collections::BTreeSet<String>,
+	)>,
+> {
+	let mut files = match fold::load_base_with(
+		blobs,
+		&plan.tenant,
+		&plan.base_manifest,
+		plan.base_manifest_bytes,
+	)
+	.await
+	{
+		Ok(files) => files,
+		Err(Error::NotFound(_) | Error::Conflict(_) | Error::Invalid(_)) => return Ok(None),
+		Err(error) => return Err(error),
+	};
+	let mut patched_paths = std::collections::BTreeSet::new();
+	if !entries.keys().any(|p| !p.is_empty())
+		&& let Some(patch) = &plan.uninstalled_patch
+	{
+		let patch_manifest =
+			match fold::load_base_with(blobs, &plan.tenant, &patch.digest, patch.manifest_bytes)
+				.await
+			{
+				Ok(manifest) => manifest,
+				Err(Error::NotFound(_) | Error::Conflict(_) | Error::Invalid(_)) => {
+					return Ok(None);
+				}
+				Err(error) => return Err(error),
+			};
+		if let Some(paths_digest) = patch_manifest.get("paths.json") {
+			let raw = match fold::blob_with(
+				blobs,
+				&plan.tenant,
+				*paths_digest,
+				aidash_domain::scratch::fold::MAX_BYTES,
+			)
+			.await
+			{
+				Ok(bytes) => bytes,
+				Err(Error::NotFound(_) | Error::Conflict(_) | Error::Invalid(_)) => {
+					return Ok(None);
+				}
+				Err(error) => return Err(error),
+			};
+			let Ok(changes) = serde_json::from_slice::<BTreeMap<String, Option<String>>>(&raw)
+			else {
+				return Ok(None);
+			};
+			for (path, digest) in changes {
+				match digest {
+					Some(digest) => {
+						let Ok(parsed) = digest.parse::<Digest>() else {
+							return Ok(None);
+						};
+						files.insert(path.clone(), parsed);
+						patched_paths.insert(path);
+					}
+					None => {
+						files.remove(&path);
+						patched_paths.remove(&path);
+					}
+				}
+			}
+		}
+	}
+	let mut special = std::collections::BTreeSet::new();
+	if let Some(inherited) = &plan.inherited {
+		let manifest = match fold::load_base_with(
+			blobs,
+			&plan.tenant,
+			&inherited.digest,
+			inherited.manifest_bytes,
+		)
+		.await
+		{
+			Ok(manifest) => manifest,
+			Err(Error::NotFound(_) | Error::Conflict(_) | Error::Invalid(_)) => return Ok(None),
+			Err(error) => return Err(error),
+		};
+		let Some(layout) = manifest.get("layout.json") else {
+			return Ok(None);
+		};
+		let raw = match fold::blob_with(
+			blobs,
+			&plan.tenant,
+			*layout,
+			aidash_domain::scratch::fold::MAX_BYTES,
+		)
+		.await
+		{
+			Ok(bytes) => bytes,
+			Err(Error::NotFound(_) | Error::Conflict(_) | Error::Invalid(_)) => return Ok(None),
+			Err(error) => return Err(error),
+		};
+		let Ok(meta) = serde_json::from_slice::<BTreeMap<String, Value>>(&raw) else {
+			return Ok(None);
+		};
+		for (path, item) in meta {
+			if let Some(p) = fold::work_path(&path)
+				&& !entries.contains_key(p)
+				&& !fold::hidden(&entries, p)
+				&& matches!(
+					item["kind"].as_str(),
+					Some("opaque" | "symlink" | "fifo" | "deleted")
+				) {
+				special.insert(p.to_owned());
+			}
+		}
+	}
+	Ok(Some((files, patched_paths, special)))
+}
+
+/// Read file metadata for `paths` from a stopped [`TaskLayer`]'s saved
+/// checkpoint archive and lower layers without holding any database transaction
+/// or writing blobs (ADR 0211, ADR 0224, #1735).
+pub(crate) async fn read_saved_copy_files(
+	store: &Store,
+	plan: &SavedCopyPlan,
+	paths: &[String],
+) -> Result<BTreeMap<String, TaskLayerFileLookup>> {
+	let mut out = BTreeMap::new();
+	if paths.is_empty() {
+		return Ok(out);
+	}
+	let blobs = store.capabilities.blob_store().await?;
+	let (total_len, tar_file) = match snapshot::download_verified_blob(
+		blobs.as_ref(),
+		&plan.tenant,
+		plan.checkpoint_digest,
+	)
+	.await
+	{
+		Ok(downloaded) => downloaded,
+		Err(Error::NotFound(_) | Error::Conflict(_) | Error::Invalid(_)) => {
+			for path in paths {
+				out.insert(path.clone(), TaskLayerFileLookup::Unavailable);
+			}
+			return Ok(out);
+		}
+		Err(error) => return Err(error),
+	};
+	let members = match snapshot::read_tar_members(&tar_file, total_len) {
+		Ok(members) => members,
+		Err(Error::Invalid(_)) => {
+			for path in paths {
+				out.insert(path.clone(), TaskLayerFileLookup::Unavailable);
+			}
+			return Ok(out);
+		}
+		Err(error) => return Err(error),
+	};
+	let entries: BTreeMap<String, snapshot::Entry> = members
+		.into_iter()
+		.filter_map(|(path, member)| fold::work_path(&path).map(|p| (p.to_owned(), member.entry)))
+		.collect();
+
+	let mut need_lower = Vec::new();
+	for path in paths {
+		if fold::hidden(&entries, path) {
+			out.insert(path.clone(), TaskLayerFileLookup::Missing);
+			continue;
+		}
+		match entries.get(path) {
+			Some(snapshot::Entry::File { offset, size }) => {
+				if offset.checked_add(*size).is_none_or(|end| end > total_len) {
+					out.insert(path.clone(), TaskLayerFileLookup::Unavailable);
+					continue;
+				}
+				let digest = match snapshot::hash_tar_file(&tar_file, *offset, *size) {
+					Ok(digest) => digest,
+					Err(Error::Invalid(_)) => {
+						out.insert(path.clone(), TaskLayerFileLookup::Unavailable);
+						continue;
+					}
+					Err(error) => return Err(error),
+				};
+				let sha256 = digest.to_string();
+				out.insert(
+					path.clone(),
+					TaskLayerFileLookup::Found {
+						version: format!("checkpoint:{}:{sha256}", plan.checkpoint_digest),
+						sha256,
+						size: *size,
+					},
+				);
+			}
+			Some(
+				snapshot::Entry::Deleted
+				| snapshot::Entry::Opaque
+				| snapshot::Entry::Directory
+				| snapshot::Entry::Unsupported,
+			) => {
+				out.insert(path.clone(), TaskLayerFileLookup::Missing);
+			}
+			None => need_lower.push(path.clone()),
+		}
+	}
+	if need_lower.is_empty() {
+		return Ok(out);
+	}
+	let Some((files, patched_paths, special)) =
+		load_lower_overlay(blobs.as_ref(), plan, &entries).await?
+	else {
+		for path in need_lower {
+			out.insert(path, TaskLayerFileLookup::Unavailable);
+		}
+		return Ok(out);
+	};
+	for path in need_lower {
+		if special.contains(&path) {
+			out.insert(path, TaskLayerFileLookup::Missing);
+			continue;
+		}
+		let Some(&digest) = files.get(&path) else {
+			out.insert(path, TaskLayerFileLookup::Missing);
+			continue;
+		};
+		let size = match snapshot::stream_verified_blob(blobs.as_ref(), &plan.tenant, digest).await
+		{
+			Ok(size) => size,
+			Err(Error::NotFound(_) | Error::Conflict(_)) => {
+				out.insert(path, TaskLayerFileLookup::Unavailable);
+				continue;
+			}
+			Err(error) => return Err(error),
+		};
+		let sha256 = digest.to_string();
+		let version_id = if patched_paths.contains(&path) {
+			plan.uninstalled_patch
+				.as_ref()
+				.map_or(plan.base_version_id, |patch| patch.id)
+		} else {
+			plan.base_version_id
+		};
+		out.insert(
+			path,
+			TaskLayerFileLookup::Found {
+				version: format!("{version_id}:{sha256}"),
+				sha256,
+				size,
+			},
+		);
+	}
+	Ok(out)
 }
 
 async fn blob_sizes(
@@ -513,6 +922,13 @@ pub(crate) async fn task_layer_file_stat(
 		&& layer.inherited_version_id.is_none()
 		&& layer.has_volume
 	{
+		if !layer.lost
+			&& layer.state != LayerState::Released.as_str()
+			&& layer.state != LayerState::Recovering.as_str()
+			&& has_pending_transition(tx, layer).await?
+		{
+			return Ok(TaskLayerFileLookup::Pending);
+		}
 		return Ok(TaskLayerFileLookup::Missing);
 	}
 	if layer.has_volume
@@ -521,7 +937,15 @@ pub(crate) async fn task_layer_file_stat(
 		&& layer.state != LayerState::Released.as_str()
 		&& layer.state != LayerState::Recovering.as_str()
 	{
-		return Ok(TaskLayerFileLookup::Pending);
+		return match classify_saved_copy(tx, layer).await? {
+			SavedCopyClassification::Pending => Ok(TaskLayerFileLookup::Pending),
+			// Standalone callers hold an open database transaction and must not
+			// stream checkpoint archives here; two-phase callers resolve `Ready`
+			// outside locks via `read_saved_copy_files`.
+			SavedCopyClassification::Ready(_) | SavedCopyClassification::Unavailable => {
+				Ok(TaskLayerFileLookup::Unavailable)
+			}
+		};
 	}
 	Ok(TaskLayerFileLookup::Unavailable)
 }

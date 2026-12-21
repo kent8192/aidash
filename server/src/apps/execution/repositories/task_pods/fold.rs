@@ -96,7 +96,7 @@ impl ContentLoader for Loaded {
 	}
 }
 
-fn work_path(path: &str) -> Option<&str> {
+pub(super) fn work_path(path: &str) -> Option<&str> {
 	if path == "work" {
 		Some("")
 	} else {
@@ -104,7 +104,7 @@ fn work_path(path: &str) -> Option<&str> {
 	}
 }
 
-fn hidden(entries: &BTreeMap<String, Entry>, path: &str) -> bool {
+pub(super) fn hidden(entries: &BTreeMap<String, Entry>, path: &str) -> bool {
 	if matches!(
 		entries.get(""),
 		Some(Entry::Opaque | Entry::Deleted | Entry::Unsupported | Entry::File { .. })

@@ -3831,6 +3831,80 @@ mod tests {
 		};
 		assert_eq!(candidate.output_dir, "/work/queues/pages/p1/");
 
+		let stint_id = layer.last_stint_id.unwrap();
+		{
+			use crate::apps::execution::models::task_pods::LayerCheckpoint;
+			use aidash_domain::scratch::lifecycle::CheckpointState;
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			let now_stint = Utc::now();
+			crate::database::native::query(
+				&Query::insert()
+					.into_table(Alias::new("stints"))
+					.columns(
+						[
+							"id",
+							"tenant",
+							"run_id",
+							"agent_id",
+							"agent_version",
+							"node",
+							"started_at",
+							"ended_at",
+							"end_reason",
+						]
+						.map(Alias::new),
+					)
+					.values_panic::<_, reinhardt::query::Value>([
+						stint_id.into(),
+						"acme".into(),
+						reader_run.id.into(),
+						agent.id.clone().into(),
+						agent.version.clone().into(),
+						reader_run.node.to_string().into(),
+						now_stint.into(),
+						now_stint.into(),
+						"stopped".into(),
+					])
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+			crate::database::native::query(
+				&Query::delete()
+					.from_table(Alias::new("execution_layer_stint_ends"))
+					.and_where(Expr::col("layer_id").eq(Expr::value(layer.id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+			let pending_cp = LayerCheckpoint::build()
+				.id(stint_id)
+				.tenant("acme")
+				.scratch_space_id(space_id)
+				.layer(layer.id)
+				.pod_id(Some(pod.id))
+				.pod_generation(Some(pod.generation))
+				.task_generation(layer.task_generation)
+				.ended_at(now_stint)
+				.retry_at(Some(now_stint + chrono::Duration::minutes(30)))
+				.state(CheckpointState::Pending.as_str().to_owned())
+				.digest(None)
+				.kind("stint")
+				.stint_id(Some(stint_id))
+				.final_generation(None)
+				.position(1)
+				.requested(true)
+				.attempts(0)
+				.finish();
+			LayerCheckpoint::objects()
+				.insert_with_executor(&mut *tx, &pending_cp)
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+		}
+
 		// Both draining and stopped while checkpoint is pending must defer cleanly via Decision::Changed.
 		for pod_state in ["draining", "stopped"] {
 			let mut tx = store.pool.begin(&scope).await.unwrap();
@@ -4012,6 +4086,838 @@ mod tests {
 			assert!(
 				matches!(held, Decision::Hold(READ_HOLD)),
 				"expected Judgment Hold for {label}, got {held:?}"
+			);
+		}
+	}
+
+	fn tar_entry(path: &str, typeflag: u8, linkname: &str, data: &[u8]) -> Vec<u8> {
+		let mut out = Vec::new();
+		let mut header = [0u8; 512];
+		header[..path.len()].copy_from_slice(path.as_bytes());
+		let mode = if typeflag == b'5' {
+			b"0000755\0"
+		} else if typeflag == b'2' {
+			b"0000777\0"
+		} else {
+			b"0000644\0"
+		};
+		header[100..108].copy_from_slice(mode);
+		header[108..116].copy_from_slice(b"0000000\0");
+		header[116..124].copy_from_slice(b"0000000\0");
+		header[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+		header[136..148].copy_from_slice(b"00000000000\0");
+		header[148..156].fill(b' ');
+		header[156] = typeflag;
+		if !linkname.is_empty() {
+			header[157..157 + linkname.len()].copy_from_slice(linkname.as_bytes());
+		}
+		header[257..263].copy_from_slice(b"ustar\0");
+		header[263..265].copy_from_slice(b"00");
+		if typeflag == b'3' {
+			header[329..337].copy_from_slice(b"0000000\0");
+			header[337..345].copy_from_slice(b"0000000\0");
+		}
+		let sum: u32 = header.iter().map(|b| u32::from(*b)).sum();
+		header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+		out.extend_from_slice(&header);
+		if !data.is_empty() {
+			out.extend_from_slice(data);
+			out.resize(out.len().next_multiple_of(512), 0);
+		}
+		out
+	}
+
+	async fn check_path_with_prefetch(
+		fed: &Federation,
+		scope: &TenancyScope,
+		candidate: &JudgeCandidate,
+		run: &Run,
+		path: &str,
+		participant_read: bool,
+	) -> storage::Check {
+		let manifests = Box::pin(evidence::prefetch(fed, scope, candidate))
+			.await
+			.unwrap();
+		let creator = fed
+			.store
+			.run(scope, candidate.creator_run_id)
+			.await
+			.unwrap();
+		let mut access = super::super::pass_access(&fed.store, &creator, true)
+			.await
+			.unwrap()
+			.unwrap();
+		let result = Box::pin(storage::check(
+			fed,
+			&mut access,
+			run,
+			path,
+			participant_read,
+			&manifests,
+		))
+		.await;
+		access.finish(result).await.unwrap()
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn judge_reads_stopped_active_layer_saved_checkpoint_without_livelock(
+		#[future] database: DatabaseFixture,
+	) {
+		Box::pin(run_stopped_checkpoint_livelock_regression(database.await)).await;
+	}
+
+	async fn run_stopped_checkpoint_livelock_regression(database: DatabaseFixture) {
+		use crate::apps::execution::{
+			models::task_pods::{
+				LayerCheckpoint, LayerStintEnd, TaskLayer, TaskLayerCommand, TaskPod,
+			},
+			repositories::task_pods,
+		};
+		use aidash_application::ports::{
+			blob_store::BlobStore as _, capabilities::execution_pod::ExecutionPodSettings,
+		};
+		use aidash_domain::{
+			capabilities::Digest,
+			context::ContextEvent,
+			provider::ToolCall,
+			scratch::{
+				lifecycle::{CheckpointKey, CheckpointState, Command, LayerState},
+				space_base::SpaceBaseManifest,
+			},
+			topology::EvidenceRequirement,
+		};
+		use reinhardt::db::orm::Model as _;
+		use sha2::{Digest as _, Sha256};
+
+		let JudgePair {
+			mut fed,
+			scope,
+			card,
+			creator,
+			first,
+			mut access,
+			mut saved,
+			..
+		} = Box::pin(two_items_ready_for_judgment(&database)).await;
+		let blobs = tempfile::tempdir().unwrap();
+		let blob_store = std::sync::Arc::new(
+			aidash_integrations::blob_store::LocalBlobStore::new(blobs.path()).unwrap(),
+		);
+		fed.store.capabilities = fed
+			.store
+			.capabilities
+			.clone()
+			.with_blob_store(blob_store.clone());
+		let store = &fed.store;
+		let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+		let agent = fed.registry.get(&acme, "worker", "1.0.0").await.unwrap();
+
+		let reader_task = store
+			.create_task_in(
+				&mut access.tx,
+				card,
+				&crate::domain::NewTask {
+					task_model: None,
+					title: "pages/p1/reader".into(),
+					description: "reader".into(),
+					goal: None,
+					requirements: json!({}),
+					dependencies: vec![],
+					parent_id: Some(first),
+				},
+				"alice",
+				Some("reader-stopped-checkpoint"),
+			)
+			.await
+			.unwrap();
+		let space_id: Uuid = crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("scratch_space_id"))
+				.from(Alias::new("threads"))
+				.and_where(Expr::col("id").eq(Expr::value(card)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut **access.tx)
+		.await
+		.unwrap();
+		let settings = ExecutionPodSettings {
+			fallback_images: Vec::new(),
+			command_slots: 8,
+			scratch_space_id: space_id.to_string(),
+			image: format!("host/image@sha256:{}", "a".repeat(64)),
+			cpu: 1,
+			cpu_millis: None,
+			task_capacity: None,
+			task_reservation: Default::default(),
+			memory_bytes: 2 << 30,
+			capacity_bytes: 40 << 30,
+			docker_enabled: false,
+			tenant_id: Some("acme".into()),
+		};
+		let placed = Box::pin(task_pods::place(
+			store,
+			access.tx.native_mut(),
+			"acme",
+			space_id,
+			reader_task.id,
+			&settings,
+		))
+		.await
+		.unwrap()
+		.unwrap();
+		access.finish(Ok(())).await.unwrap();
+
+		let reader_run = Box::pin(crate::tenant_roots::local_run(
+			store,
+			&scope,
+			&reader_task,
+			&agent,
+		))
+		.await;
+		let part_body = b"transcribed page text from saved checkpoint";
+		let part_path = "queues/pages/p1/part.md";
+		let part_digest = Digest::from_bytes(Sha256::digest(part_body).into());
+		let base_body = b"inherited base page text";
+		let base_path = "queues/pages/p1/base.md";
+		let base_digest = Digest::from_bytes(Sha256::digest(base_body).into());
+		let deleted_path = "queues/pages/p1/deleted.md";
+		let link_path = "queues/pages/p1/link.md";
+		let dir_path = "queues/pages/p1/dir";
+
+		let mut tar_bytes = Vec::new();
+		tar_bytes.extend_from_slice(&tar_entry(
+			"./work/queues/pages/p1/part.md",
+			b'0',
+			"",
+			part_body,
+		));
+		tar_bytes.extend_from_slice(&tar_entry(
+			"./work/queues/pages/p1/deleted.md",
+			b'3',
+			"",
+			&[],
+		));
+		tar_bytes.extend_from_slice(&tar_entry(
+			"./work/queues/pages/p1/link.md",
+			b'2',
+			"part.md",
+			&[],
+		));
+		tar_bytes.extend_from_slice(&tar_entry("./work/queues/pages/p1/dir/", b'5', "", &[]));
+		tar_bytes.resize(tar_bytes.len() + 1024, 0);
+		let cp_digest = Digest::from_bytes(Sha256::digest(&tar_bytes).into());
+		let cp_id = Uuid::new_v4();
+
+		blob_store
+			.put_if_absent(
+				"acme",
+				base_digest,
+				base_body.len() as u64,
+				Box::pin(std::io::Cursor::new(base_body.to_vec())),
+			)
+			.await
+			.unwrap();
+		blob_store
+			.put_if_absent(
+				"acme",
+				cp_digest,
+				tar_bytes.len() as u64,
+				Box::pin(std::io::Cursor::new(tar_bytes.clone())),
+			)
+			.await
+			.unwrap();
+
+		let mut base_files = BTreeMap::new();
+		base_files.insert(base_path.to_owned(), base_digest);
+		base_files.insert(deleted_path.to_owned(), base_digest);
+		base_files.insert(link_path.to_owned(), base_digest);
+		base_files.insert(dir_path.to_owned(), base_digest);
+		let base_manifest = SpaceBaseManifest::new(base_files).unwrap();
+		let base_manifest_bytes = base_manifest.canonical_bytes();
+		let base_manifest_digest = Digest::from_bytes(Sha256::digest(&base_manifest_bytes).into());
+		blob_store
+			.put_if_absent(
+				"acme",
+				base_manifest_digest,
+				base_manifest_bytes.len() as u64,
+				Box::pin(std::io::Cursor::new(base_manifest_bytes.clone())),
+			)
+			.await
+			.unwrap();
+
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		for (digest, size) in [
+			(base_digest, base_body.len() as i64),
+			(base_manifest_digest, base_manifest_bytes.len() as i64),
+			(cp_digest, tar_bytes.len() as i64),
+		] {
+			crate::database::native::query(
+				&Query::insert()
+					.into_table(Alias::new("core_blobs"))
+					.columns(["tenant", "digest", "size"].map(Alias::new))
+					.values_panic::<_, reinhardt::query::Value>([
+						"acme".into(),
+						digest.to_string().into(),
+						size.into(),
+					])
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+		}
+		let base_version_id = Uuid::new_v4();
+		crate::database::native::query(
+			&Query::insert()
+				.into_table(Alias::new("execution_space_base_versions"))
+				.columns(
+					[
+						"id",
+						"tenant",
+						"scratch_space_id",
+						"digest",
+						"manifest_bytes",
+						"is_current",
+						"created_at",
+					]
+					.map(Alias::new),
+				)
+				.values_panic::<_, reinhardt::query::Value>([
+					base_version_id.into(),
+					"acme".into(),
+					space_id.into(),
+					base_manifest_digest.to_string().into(),
+					(base_manifest_bytes.len() as i64).into(),
+					false.into(),
+					Utc::now().into(),
+				])
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+
+		let mut run_context = reader_run.context.clone();
+		run_context.push(ContextEvent::Tool {
+			call: ToolCall {
+				id: "read-part".into(),
+				name: "file_read".into(),
+				arguments: json!({"path": part_path}),
+			},
+			result: json!({
+				"path": part_path,
+				"content": "transcribed page text from saved checkpoint",
+				"encoding": "utf-8",
+				"size": part_body.len(),
+				"truncated": false,
+				"digest": part_digest.to_string(),
+				"read": {"source": "own_task_layer", "task": reader_task.id},
+			}),
+			media: None,
+		});
+		let context_value = serde_json::to_value(&run_context).unwrap();
+		let (update_sql, update_values) = Query::update()
+			.table(Alias::new("task_executions"))
+			.value_expr(Alias::new("context"), Expr::value(context_value))
+			.and_where(Expr::col("id").eq(Expr::value(reader_run.id)))
+			.build(PostgresQueryBuilder);
+		tx.execute(
+			&update_sql,
+			reinhardt::db::orm::execution::convert_values(update_values),
+		)
+		.await
+		.unwrap();
+		crate::apps::execution::repositories::context_journal::append(
+			&mut tx,
+			reader_run.id,
+			&run_context,
+		)
+		.await
+		.unwrap();
+
+		let mut layer = TaskLayer::objects()
+			.filter(TaskLayer::field_id().eq(placed.layer_id))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap();
+		layer.base_version_id = base_version_id;
+		layer.has_volume = true;
+		layer.task_ended = false;
+		layer.fold_pending = false;
+		layer.last_stint_id = Some(cp_id);
+		layer.stint_delta = Some(cp_digest.to_string());
+		layer.result_version_id = None;
+		layer.retained_version_id = None;
+		layer.discarded = false;
+		layer.discarded_at = None;
+		layer.lost = false;
+		layer.thread_deleted = false;
+		layer.state = LayerState::Active.as_str().to_owned();
+		TaskLayer::objects()
+			.save_with_executor(&mut *tx, &layer)
+			.await
+			.unwrap();
+
+		let mut pod = TaskPod::objects()
+			.filter(TaskPod::field_task_id().eq(Some(reader_task.id)))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap();
+		pod.state = "stopped".into();
+		TaskPod::objects()
+			.save_with_executor(&mut *tx, &pod)
+			.await
+			.unwrap();
+
+		let now_stint = Utc::now();
+		crate::database::native::query(
+			&Query::insert()
+				.into_table(Alias::new("stints"))
+				.columns(
+					[
+						"id",
+						"tenant",
+						"run_id",
+						"agent_id",
+						"agent_version",
+						"node",
+						"started_at",
+						"ended_at",
+						"end_reason",
+					]
+					.map(Alias::new),
+				)
+				.values_panic::<_, reinhardt::query::Value>([
+					cp_id.into(),
+					"acme".into(),
+					reader_run.id.into(),
+					agent.id.clone().into(),
+					agent.version.clone().into(),
+					reader_run.node.to_string().into(),
+					now_stint.into(),
+					now_stint.into(),
+					"stopped".into(),
+				])
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		crate::database::native::query(
+			&Query::delete()
+				.from_table(Alias::new("execution_layer_stint_ends"))
+				.and_where(Expr::col("layer_id").eq(Expr::value(layer.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+
+		let cp = LayerCheckpoint::build()
+			.id(cp_id)
+			.tenant("acme")
+			.scratch_space_id(space_id)
+			.layer(layer.id)
+			.pod_id(Some(pod.id))
+			.pod_generation(Some(pod.generation))
+			.task_generation(layer.task_generation)
+			.ended_at(Utc::now())
+			.retry_at(None)
+			.state(CheckpointState::Saved.as_str().to_owned())
+			.digest(Some(cp_digest.to_string()))
+			.kind("stint")
+			.stint_id(Some(cp_id))
+			.final_generation(None)
+			.position(1)
+			.requested(false)
+			.attempts(0)
+			.finish();
+		LayerCheckpoint::objects()
+			.insert_with_executor(&mut *tx, &cp)
+			.await
+			.unwrap();
+
+		let now = Utc::now();
+		saved
+			.append(
+				&mut *tx,
+				JournalChange::ItemParticipantBound {
+					queue: "pages".into(),
+					item: "p1".into(),
+					attempt: 1,
+					participant: "reader".into(),
+					task: reader_task.id,
+					run: Some(reader_run.id),
+				},
+				"bind-reader-stopped-cp".into(),
+				None,
+				now,
+			)
+			.await
+			.unwrap();
+		saved
+			.append(
+				&mut *tx,
+				JournalChange::ItemParticipantUpdated {
+					queue: "pages".into(),
+					item: "p1".into(),
+					attempt: 1,
+					participant: "reader".into(),
+					status: ItemParticipantStatus::Completed,
+					wait_reason: None,
+				},
+				"complete-reader-stopped-cp".into(),
+				None,
+				now,
+			)
+			.await
+			.unwrap();
+		let mut q_rt = sync_queue(&mut saved, "pages").unwrap().clone();
+		q_rt.update_progress("p1", |prog| {
+			prog.evidence_requirements = vec![
+				EvidenceRequirement::File {
+					path: "part.md".into(),
+					participant: Some("reader".into()),
+				},
+				EvidenceRequirement::ReadBack {
+					path: "part.md".into(),
+					participant: Some("reader".into()),
+				},
+			];
+		});
+		saved.runtime.queues.insert("pages".into(), q_rt);
+		persist_state_in_tx(&mut *tx, card, &mut saved)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+
+		let candidate = {
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			let mut loaded = super::super::super::journal::read(&mut *tx, card)
+				.await
+				.unwrap()
+				.unwrap();
+			let picked =
+				next_judge_candidate(&mut tx, &mut loaded, creator, card, &BTreeSet::new())
+					.await
+					.unwrap()
+					.unwrap();
+			tx.commit().await.unwrap();
+			picked
+		};
+		let reader_run = store.run(&scope, reader_run.id).await.unwrap();
+
+		// 1. Steady stopped active layer with saved checkpoint resolves directly to Verdict::Met.
+		let (decision, snapshot) = Box::pin(judge_item(&fed, &scope, &candidate, true))
+			.await
+			.unwrap();
+		assert!(
+			matches!(
+				decision,
+				Decision::Verdict(Judgment {
+					verdict: Verdict::Met,
+					..
+				})
+			),
+			"expected Verdict::Met from saved checkpoint tar, got {decision:?}"
+		);
+		let snap = snapshot.expect("snapshot must be populated");
+		let verified_read_backs = snap.data["aidash_item_evidence"]["verified_read_backs"]
+			.as_array()
+			.unwrap();
+		assert_eq!(verified_read_backs.len(), 1);
+		assert_eq!(
+			verified_read_backs[0]["file"]["digest"],
+			part_digest.to_string()
+		);
+		assert_eq!(verified_read_backs[0]["file"]["size"], part_body.len());
+
+		// Also verify observed-path check (no structured File/ReadBack requirement) succeeds.
+		let mut observed_only = candidate.clone();
+		observed_only.exec.evidence_requirements.clear();
+		let (obs_decision, obs_snap) = Box::pin(judge_item(&fed, &scope, &observed_only, true))
+			.await
+			.unwrap();
+		assert!(matches!(
+			obs_decision,
+			Decision::Verdict(Judgment {
+				verdict: Verdict::Met,
+				..
+			})
+		));
+		assert_eq!(
+			obs_snap.unwrap().data["aidash_item_evidence"]["verified_read_backs"]
+				.as_array()
+				.unwrap()
+				.len(),
+			1
+		);
+
+		// 2. Deleted (whiteout), symlink, directory, and absent paths return Check::Missing.
+		for missing_path in [
+			deleted_path,
+			link_path,
+			dir_path,
+			"queues/pages/p1/missing.md",
+		] {
+			let mut req_candidate = candidate.clone();
+			req_candidate.exec.evidence_requirements = vec![EvidenceRequirement::File {
+				path: missing_path
+					.strip_prefix("queues/pages/p1/")
+					.unwrap()
+					.to_owned(),
+				participant: Some("reader".into()),
+			}];
+			assert_eq!(
+				check_path_with_prefetch(
+					&fed,
+					&scope,
+					&req_candidate,
+					&reader_run,
+					missing_path,
+					false,
+				)
+				.await,
+				storage::Check::Missing,
+				"expected Missing for {missing_path}"
+			);
+		}
+
+		// 3. Regular file only in base_version_id remains Check::Verified.
+		let mut base_candidate = candidate.clone();
+		base_candidate.exec.evidence_requirements = vec![EvidenceRequirement::File {
+			path: "base.md".into(),
+			participant: Some("reader".into()),
+		}];
+		match check_path_with_prefetch(&fed, &scope, &base_candidate, &reader_run, base_path, false)
+			.await
+		{
+			storage::Check::Verified(meta) => {
+				assert_eq!(meta["digest"], base_digest.to_string());
+				assert_eq!(meta["size"], base_body.len());
+			}
+			other => panic!("expected Verified for base.md, got {other:?}"),
+		}
+
+		// 4. Genuine in-flight transitions still defer with Check::Stale / Decision::Changed.
+		// 4a. pod.state = "draining"
+		{
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			pod.state = "draining".into();
+			TaskPod::objects()
+				.save_with_executor(&mut *tx, &pod)
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+			assert_eq!(
+				check_path_with_prefetch(&fed, &scope, &candidate, &reader_run, part_path, false)
+					.await,
+				storage::Check::Stale
+			);
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			pod.state = "stopped".into();
+			TaskPod::objects()
+				.save_with_executor(&mut *tx, &pod)
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+		}
+		// 4b. fold_pending = true
+		{
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			let mut folding = layer.clone();
+			folding.fold_pending = true;
+			TaskLayer::objects()
+				.save_with_executor(&mut *tx, &folding)
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+			assert_eq!(
+				check_path_with_prefetch(&fed, &scope, &candidate, &reader_run, part_path, false)
+					.await,
+				storage::Check::Stale
+			);
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			TaskLayer::objects()
+				.save_with_executor(&mut *tx, &layer)
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+		}
+		// 4c. Pending checkpoint row
+		{
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			let mut pending_cp = cp.clone();
+			pending_cp.state = CheckpointState::Pending.as_str().to_owned();
+			pending_cp.digest = None;
+			pending_cp.requested = true;
+			pending_cp.retry_at = Some(Utc::now() + chrono::Duration::minutes(30));
+			LayerCheckpoint::objects()
+				.save_with_executor(&mut *tx, &pending_cp)
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+			assert_eq!(
+				check_path_with_prefetch(&fed, &scope, &candidate, &reader_run, part_path, false)
+					.await,
+				storage::Check::Stale
+			);
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			LayerCheckpoint::objects()
+				.save_with_executor(&mut *tx, &cp)
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+		}
+		// 4d. Pending TakeSnapshot command
+		{
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			let cmd = TaskLayerCommand::build()
+				.id(Uuid::new_v4())
+				.tenant("acme")
+				.scratch_space_id(space_id)
+				.layer_id(Some(layer.id))
+				.pod_id(Some(pod.id))
+				.command(reinhardt::db::orm::Json(
+					serde_json::to_value(Command::TakeSnapshot {
+						checkpoint: CheckpointKey::Copy(Uuid::new_v4()),
+						task_generation: std::num::NonZeroU64::new(layer.task_generation as u64)
+							.unwrap(),
+					})
+					.unwrap(),
+				))
+				.attempts(0)
+				.next_attempt_at(Utc::now())
+				.created_at(Utc::now())
+				.finish();
+			TaskLayerCommand::objects()
+				.insert_with_executor(&mut *tx, &cmd)
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+			assert_eq!(
+				check_path_with_prefetch(&fed, &scope, &candidate, &reader_run, part_path, false)
+					.await,
+				storage::Check::Stale
+			);
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			TaskLayerCommand::objects()
+				.delete_with_executor(&mut *tx, cmd.id)
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+		}
+		// 4e. Queued LayerStintEnd not yet converted to a checkpoint
+		{
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			let stint_end_id = Uuid::new_v4();
+			let now_stint = Utc::now();
+			crate::database::native::query(
+				&Query::insert()
+					.into_table(Alias::new("stints"))
+					.columns(
+						[
+							"id",
+							"tenant",
+							"run_id",
+							"agent_id",
+							"agent_version",
+							"node",
+							"started_at",
+							"ended_at",
+							"end_reason",
+						]
+						.map(Alias::new),
+					)
+					.values_panic::<_, reinhardt::query::Value>([
+						stint_end_id.into(),
+						"acme".into(),
+						reader_run.id.into(),
+						agent.id.clone().into(),
+						agent.version.clone().into(),
+						reader_run.node.to_string().into(),
+						now_stint.into(),
+						now_stint.into(),
+						"stopped".into(),
+					])
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut *tx)
+			.await
+			.unwrap();
+			let existing_end = LayerStintEnd::objects()
+				.filter(LayerStintEnd::field_id().eq(stint_end_id))
+				.all_with_executor(&mut *tx)
+				.await
+				.unwrap();
+			if existing_end.is_empty() {
+				let stint_end = LayerStintEnd::build()
+					.id(stint_end_id)
+					.tenant("acme")
+					.scratch_space_id(space_id)
+					.layer_id(layer.id)
+					.ended_at(now_stint)
+					.finish();
+				LayerStintEnd::objects()
+					.insert_with_executor(&mut *tx, &stint_end)
+					.await
+					.unwrap();
+			}
+			tx.commit().await.unwrap();
+			assert_eq!(
+				check_path_with_prefetch(&fed, &scope, &candidate, &reader_run, part_path, false)
+					.await,
+				storage::Check::Stale
+			);
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			LayerStintEnd::objects()
+				.delete_with_executor(&mut *tx, stint_end_id)
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+		}
+
+		// 5. Broken stopped active layer with no in-flight transition and no usable saved copy
+		//    must return Check::Unavailable / Judgment Hold instead of looping Pending forever.
+		{
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			let mut newer_missing = layer.clone();
+			newer_missing.last_stint_id = Some(Uuid::new_v4());
+			TaskLayer::objects()
+				.save_with_executor(&mut *tx, &newer_missing)
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+			assert_eq!(
+				check_path_with_prefetch(&fed, &scope, &candidate, &reader_run, part_path, false)
+					.await,
+				storage::Check::Unavailable,
+				"missing checkpoint row for newer last_stint_id must not serve stale older checkpoint or loop Pending"
+			);
+
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			LayerCheckpoint::objects()
+				.delete_with_executor(&mut *tx, cp.id)
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+			assert_eq!(
+				check_path_with_prefetch(&fed, &scope, &candidate, &reader_run, part_path, false)
+					.await,
+				storage::Check::Unavailable,
+				"stopped active layer with no saved copy and no pending transition must return Unavailable"
+			);
+			let (held, _) = Box::pin(judge_item(&fed, &scope, &candidate, true))
+				.await
+				.unwrap();
+			assert!(
+				matches!(held, Decision::Hold(READ_HOLD)),
+				"expected Judgment Hold for broken stopped layer, got {held:?}"
 			);
 		}
 	}

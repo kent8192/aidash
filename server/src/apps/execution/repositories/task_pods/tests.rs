@@ -1884,8 +1884,140 @@ async fn task_layer_file_stat_defers_checkpoint_pending_and_holds_unreadable_lay
 		view::TaskLayerFileLookup::Missing
 	);
 
-	// Checkpoint pending: has volume, stint ran, result_version_id not committed yet.
-	layer.last_stint_id = Some(Uuid::new_v4());
+	// Broken stopped active layer: has volume and last_stint_id, but no
+	// checkpoint row, command, or stint-end event -> Unavailable (never livelock Pending).
+	let broken_stint_id = Uuid::new_v4();
+	layer.last_stint_id = Some(broken_stint_id);
+	assert_eq!(
+		view::task_layer_file_stat(&store, &mut tx, "acme", &layer, "queues/pages/p1/part.md")
+			.await
+			.unwrap(),
+		view::TaskLayerFileLookup::Unavailable
+	);
+
+	// Checkpoint pending: real pending checkpoint row defers in Active and Saving.
+	let (stint_id, run_id, node): (Uuid, Uuid, String) = {
+		use reinhardt::query::{
+			Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+		};
+		let node: String = crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("node"))
+				.from(Alias::new("threads"))
+				.and_where(Expr::col("id").eq(Expr::value(thread.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut *tx)
+		.await
+		.unwrap();
+		let home = format!("aidash://test/{node}");
+		let run_id = Uuid::new_v4();
+		let (sql, values) = Query::insert()
+			.into_table(Alias::new("task_executions"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"task_id",
+					"thread_id",
+					"node",
+					"home_node",
+					"agent_id",
+					"agent_version",
+					"phase",
+					"control",
+					"pending",
+				]
+				.map(Alias::new),
+			)
+			.values_panic([
+				Expr::value(run_id),
+				Expr::value("acme"),
+				Expr::value(worker.id),
+				Expr::value(thread.id),
+				Expr::value(node.clone()),
+				Expr::value(home),
+				Expr::value("agent"),
+				Expr::value("1"),
+				Expr::value("FAILED"),
+				Expr::value("ACTIVE"),
+				Expr::value(serde_json::json!({"data": {}, "state_version": 1})),
+			])
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
+			.await
+			.unwrap();
+		let stint_id = Uuid::new_v4();
+		let now_stint = Utc::now();
+		crate::database::native::query(
+			&Query::insert()
+				.into_table(Alias::new("stints"))
+				.columns(
+					[
+						"id",
+						"tenant",
+						"run_id",
+						"agent_id",
+						"agent_version",
+						"node",
+						"started_at",
+						"ended_at",
+						"end_reason",
+					]
+					.map(Alias::new),
+				)
+				.values_panic::<_, reinhardt::query::Value>([
+					stint_id.into(),
+					"acme".into(),
+					run_id.into(),
+					"agent".into(),
+					"1".into(),
+					node.clone().into(),
+					now_stint.into(),
+					now_stint.into(),
+					"stopped".into(),
+				])
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		crate::database::native::query(
+			&Query::delete()
+				.from_table(Alias::new("execution_layer_stint_ends"))
+				.and_where(Expr::col("layer_id").eq(Expr::value(layer.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		(stint_id, run_id, node)
+	};
+	let _ = (run_id, node);
+	let pending_cp = crate::apps::execution::models::task_pods::LayerCheckpoint::build()
+		.id(stint_id)
+		.tenant("acme")
+		.scratch_space_id(space)
+		.layer(layer.id)
+		.pod_id(None)
+		.pod_generation(None)
+		.task_generation(layer.task_generation)
+		.ended_at(Utc::now())
+		.retry_at(Some(Utc::now() + chrono::Duration::minutes(30)))
+		.state(aidash_domain::scratch::lifecycle::CheckpointState::Pending.as_str())
+		.digest(None)
+		.kind("stint")
+		.stint_id(Some(stint_id))
+		.final_generation(None)
+		.position(1)
+		.requested(true)
+		.attempts(0)
+		.finish();
+	crate::apps::execution::models::task_pods::LayerCheckpoint::objects()
+		.insert_with_executor(&mut *tx, &pending_cp)
+		.await
+		.unwrap();
+	layer.last_stint_id = Some(stint_id);
 	for state in [LayerState::Active, LayerState::Saving] {
 		layer.state = state.as_str().to_owned();
 		let pending =
@@ -1898,6 +2030,218 @@ async fn task_layer_file_stat_defers_checkpoint_pending_and_holds_unreadable_lay
 			"checkpoint-pending layer in state {state:?} must return Pending"
 		);
 	}
+
+	// Saved checkpoint with no pending transition: standalone task_layer_file_stat returns
+	// Unavailable (never Pending / never reads tar inside TX), while classify_saved_copy +
+	// read_saved_copy_files resolve tar members, uninstalled_patch, and inherited specials.
+	let patch_body = b"from uninstalled patch";
+	let patch_digest = Digest::from_bytes(Sha256::digest(patch_body).into());
+	bases::store_content_with(
+		blob_store.as_ref(),
+		&mut tx,
+		"acme",
+		patch_digest,
+		patch_body.len() as u64,
+		Box::pin(std::io::Cursor::new(patch_body.to_vec())),
+	)
+	.await
+	.unwrap();
+	let patch_paths_bytes = serde_json::to_vec(&serde_json::json!({
+		"queues/pages/p1/patched.md": patch_digest.to_string(),
+	}))
+	.unwrap();
+	let patch_paths_digest = Digest::from_bytes(Sha256::digest(&patch_paths_bytes).into());
+	bases::store_content_with(
+		blob_store.as_ref(),
+		&mut tx,
+		"acme",
+		patch_paths_digest,
+		patch_paths_bytes.len() as u64,
+		Box::pin(std::io::Cursor::new(patch_paths_bytes)),
+	)
+	.await
+	.unwrap();
+	let patch_manifest = aidash_domain::scratch::space_base::SpaceBaseManifest::new(
+		std::collections::BTreeMap::from([("paths.json".to_owned(), patch_paths_digest)]),
+	)
+	.unwrap();
+	let patch_version = bases::version_with(
+		blob_store.as_ref(),
+		&mut tx,
+		"acme",
+		space,
+		&patch_manifest,
+		false,
+	)
+	.await
+	.unwrap();
+
+	let inherited_layout_bytes = serde_json::to_vec(&serde_json::json!({
+		"work/queues/pages/p1/inherited_link.md": {"kind": "symlink"},
+	}))
+	.unwrap();
+	let inherited_layout_digest =
+		Digest::from_bytes(Sha256::digest(&inherited_layout_bytes).into());
+	bases::store_content_with(
+		blob_store.as_ref(),
+		&mut tx,
+		"acme",
+		inherited_layout_digest,
+		inherited_layout_bytes.len() as u64,
+		Box::pin(std::io::Cursor::new(inherited_layout_bytes)),
+	)
+	.await
+	.unwrap();
+	let inherited_manifest = aidash_domain::scratch::space_base::SpaceBaseManifest::new(
+		std::collections::BTreeMap::from([("layout.json".to_owned(), inherited_layout_digest)]),
+	)
+	.unwrap();
+	let inherited_version = bases::version_with(
+		blob_store.as_ref(),
+		&mut tx,
+		"acme",
+		space,
+		&inherited_manifest,
+		false,
+	)
+	.await
+	.unwrap();
+
+	let mut base_files = std::collections::BTreeMap::new();
+	base_files.insert("queues/pages/p1/inherited_link.md".to_owned(), digest);
+	base_files.insert("queues/pages/p1/base_only.md".to_owned(), digest);
+	let base_manifest =
+		aidash_domain::scratch::space_base::SpaceBaseManifest::new(base_files).unwrap();
+	let base_version = bases::version_with(
+		blob_store.as_ref(),
+		&mut tx,
+		"acme",
+		space,
+		&base_manifest,
+		false,
+	)
+	.await
+	.unwrap();
+
+	let empty_tar = tar(&[]);
+	let empty_tar_digest = Digest::from_bytes(Sha256::digest(&empty_tar).into());
+	bases::store_content_with(
+		blob_store.as_ref(),
+		&mut tx,
+		"acme",
+		empty_tar_digest,
+		empty_tar.len() as u64,
+		Box::pin(std::io::Cursor::new(empty_tar)),
+	)
+	.await
+	.unwrap();
+	let mut saved_cp = pending_cp.clone();
+	saved_cp.state = aidash_domain::scratch::lifecycle::CheckpointState::Saved
+		.as_str()
+		.to_owned();
+	saved_cp.digest = Some(empty_tar_digest.to_string());
+	saved_cp.requested = false;
+	saved_cp.retry_at = None;
+	crate::apps::execution::models::task_pods::LayerCheckpoint::objects()
+		.save_with_executor(&mut *tx, &saved_cp)
+		.await
+		.unwrap();
+
+	layer.state = LayerState::Active.as_str().to_owned();
+	layer.base_version_id = base_version.id;
+	layer.patch_version_id = Some(patch_version.id);
+	layer.boot_patch = Some(reinhardt::db::orm::Json(serde_json::json!({
+		"id": patch_version.id,
+		"digest": patch_version.digest,
+		"manifest_bytes": patch_version.manifest_bytes,
+		"installed": false,
+	})));
+	layer.inherited_version_id = Some(inherited_version.id);
+	layer.inherited_snapshot = Some(reinhardt::db::orm::Json(serde_json::json!({
+		"id": inherited_version.id,
+		"digest": inherited_version.digest,
+		"manifest_bytes": inherited_version.manifest_bytes,
+	})));
+	assert_eq!(
+		view::task_layer_file_stat(
+			&store,
+			&mut tx,
+			"acme",
+			&layer,
+			"queues/pages/p1/patched.md"
+		)
+		.await
+		.unwrap(),
+		view::TaskLayerFileLookup::Unavailable
+	);
+	let plan = match view::classify_saved_copy(&mut tx, &layer).await.unwrap() {
+		view::SavedCopyClassification::Ready(plan) => plan,
+		other => panic!("expected Ready(plan), got {other:?}"),
+	};
+	let resolved = view::read_saved_copy_files(
+		&store,
+		&plan,
+		&[
+			"queues/pages/p1/patched.md".into(),
+			"queues/pages/p1/inherited_link.md".into(),
+			"queues/pages/p1/base_only.md".into(),
+		],
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		resolved["queues/pages/p1/patched.md"],
+		view::TaskLayerFileLookup::Found {
+			version: format!("{}:{patch_digest}", patch_version.id),
+			sha256: patch_digest.to_string(),
+			size: patch_body.len() as u64,
+		}
+	);
+	assert_eq!(
+		resolved["queues/pages/p1/inherited_link.md"],
+		view::TaskLayerFileLookup::Missing
+	);
+	assert_eq!(
+		resolved["queues/pages/p1/base_only.md"],
+		view::TaskLayerFileLookup::Found {
+			version: format!("{}:{digest}", base_version.id),
+			sha256: digest.to_string(),
+			size: body.len() as u64,
+		}
+	);
+
+	// Corrupt checkpoint archive (bad tar header checksum) resolves to Unavailable
+	// instead of crashing or looping Pending.
+	let mut corrupt = vec![b'x'; 512];
+	corrupt.resize(1536, 0);
+	let corrupt_digest = Digest::from_bytes(Sha256::digest(&corrupt).into());
+	bases::store_content_with(
+		blob_store.as_ref(),
+		&mut tx,
+		"acme",
+		corrupt_digest,
+		corrupt.len() as u64,
+		Box::pin(std::io::Cursor::new(corrupt)),
+	)
+	.await
+	.unwrap();
+	let mut corrupt_plan = plan;
+	corrupt_plan.checkpoint_digest = corrupt_digest;
+	assert_eq!(
+		view::read_saved_copy_files(
+			&store,
+			&corrupt_plan,
+			&["queues/pages/p1/patched.md".into()]
+		)
+		.await
+		.unwrap()["queues/pages/p1/patched.md"],
+		view::TaskLayerFileLookup::Unavailable
+	);
+	// Restore pending checkpoint for the remaining assertions below.
+	crate::apps::execution::models::task_pods::LayerCheckpoint::objects()
+		.save_with_executor(&mut *tx, &pending_cp)
+		.await
+		.unwrap();
 
 	// Unreadable / discarded / unsaved / lost / deleted / released states stay Unavailable.
 	layer.state = LayerState::Active.as_str().to_owned();

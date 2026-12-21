@@ -165,15 +165,13 @@ fn absolute_path(c: &JudgeCandidate, path: &str) -> String {
 	}
 }
 
-/// Prefetch live Pod file manifests outside any database transaction or judge lock.
+/// Prefetch live Pod file manifests and stopped-layer saved checkpoint copies
+/// outside any database transaction or judge lock.
 pub(super) async fn prefetch(
 	f: &Federation,
 	scope: &TenancyScope,
 	c: &JudgeCandidate,
 ) -> Result<storage::LivePodManifests> {
-	if f.store.capabilities.0.runner.is_none() {
-		return Ok(storage::LivePodManifests::default());
-	}
 	let mut runs = BTreeMap::new();
 	for (name, p) in &c.exec.participants {
 		let source = p.source().ok_or(Error::Forbidden)?;
@@ -211,17 +209,17 @@ pub(super) async fn prefetch(
 			.await?
 			.ok_or(Error::Forbidden)?;
 	let plan_result = async {
-		let mut targets = Vec::new();
+		let mut targets = storage::StorageTargets::default();
 		for (name, paths) in &paths_by_run {
 			if let Some(run) = runs.get(name) {
-				targets.extend(storage::plan_live_pod_targets(f, &mut access, run, paths).await?);
+				targets.extend(storage::plan_storage_targets(f, &mut access, run, paths).await?);
 			}
 		}
 		Ok(targets)
 	}
 	.await;
 	let targets = access.finish(plan_result).await?;
-	storage::fetch_live_pod_manifests(f, targets).await
+	storage::fetch_storage_manifests(f, targets).await
 }
 
 /// Never combine the readers' permissions. A fresh access transaction rechecks transitive
