@@ -260,7 +260,7 @@ def check_boundaries(root):
             name, names = dependencies_of(manifest, workspace)
             graph[name] = names
     errors = []
-    allowed = {"serde", "serde_json", "uuid", "thiserror", "sha2", "hmac", "hex"}
+    allowed = {"serde", "serde_json", "uuid", "thiserror"}
     for dependency in sorted(graph.get("aidash-runner-protocol", set()) - allowed):
         errors.append(f"aidash-runner-protocol must not depend on {dependency} (ADR 0236)")
     for crate, banned in FORBIDDEN.items():

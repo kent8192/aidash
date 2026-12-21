@@ -800,8 +800,9 @@ class BoundaryTests(unittest.TestCase):
                             + "[target.'cfg(unix)'.build-dependencies]\nserde.workspace = true\n"})
         tree.write("Cargo.toml", '[workspace.dependencies]\nserde = { package = "kube", version = "1" }')
         errors = static_checks.check_boundaries(tree.root)
-        self.assertEqual(len(errors), 3)
-        for dependency in ("aidash-domain", "tokio", "kube"):
+        # ADR 0236 allows only serde, serde_json, uuid and thiserror; digests live in the application.
+        self.assertEqual(len(errors), 4)
+        for dependency in ("aidash-domain", "sha2", "tokio", "kube"):
             self.assertIn(f"{name} must not depend on {dependency}", " ".join(errors))
 
     def test_domain_may_not_use_a_web_framework(self):
