@@ -169,21 +169,17 @@ impl Remembering {
 	/// on ROLLBACK TO, including nested ORM and erased executor savepoints.
 	pub(in crate::database) async fn stage_events(&mut self, mode: Mode) -> Result<()> {
 		use reinhardt::db::orm::execution::convert_values;
-		use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+		use reinhardt::query::{PostgresQueryBuilder, Query, QueryStatementBuilder};
 		if crate::database::disposal::has_slot() {
 			// Identify the physical backend instead of a session GUC because
 			// PostgreSQL reverts `set_config(..., false)` on ROLLBACK.
-			let (sql, values) = Query::select()
-				.expr(crate::database::scope::set_config(
-					SETTING,
-					mode.marker().into(),
-				))
-				.expr_as(
-					Expr::cust("(SELECT system_identifier FROM pg_control_system())"),
-					Alias::new("system_id"),
-				)
-				.expr_as(Expr::cust("pg_backend_pid()"), Alias::new("backend_pid"))
-				.build(PostgresQueryBuilder);
+			let mut select = Query::select();
+			select.expr(crate::database::scope::set_config(
+				SETTING,
+				mode.marker().into(),
+			));
+			crate::database::disposal::select_backend_identity(&mut select);
+			let (sql, values) = select.build(PostgresQueryBuilder);
 			let row = self.inner.fetch_one(&sql, convert_values(values)).await?;
 			let system_id = row.get::<i64>("system_id").map_err(FrameworkError::from)?;
 			let backend_pid = row

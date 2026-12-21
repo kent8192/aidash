@@ -24,12 +24,26 @@ tokio::task_local! {
 }
 
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 static IN_FLIGHT: LazyLock<Mutex<HashMap<BackendKey, Entry>>> = LazyLock::new(Default::default);
 static HAS_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 struct Entry {
+	generation: u64,
 	owner_id: Option<u64>,
 	fence: DisposalFence,
+}
+
+/// Append the physical backend identity columns to `select` through Reinhardt Query
+/// so `stage_events` and `after_release` share the same projection and column names.
+pub(super) fn select_backend_identity(select: &mut reinhardt::query::SelectStatement) {
+	use reinhardt::query::{Alias, Expr};
+	select
+		.expr_as(
+			Expr::cust("(SELECT system_identifier FROM pg_control_system())"),
+			Alias::new("system_id"),
+		)
+		.expr_as(Expr::cust("pg_backend_pid()"), Alias::new("backend_pid"));
 }
 
 fn lock_in_flight() -> std::sync::MutexGuard<'static, HashMap<BackendKey, Entry>> {
@@ -95,8 +109,10 @@ pub(super) fn take_slot(key: BackendKey) -> Option<PendingDisposal> {
 		.ok()
 		.flatten()?;
 	let owner_id = ACTIVE_OWNER.try_with(|id| *id).ok();
+	let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
 	Some(PendingDisposal {
 		key,
+		generation,
 		owner_id,
 		state: PendingState::Local(fence),
 	})
@@ -111,6 +127,23 @@ pub(super) fn confirm(key: BackendKey) {
 	let removed = {
 		let mut map = lock_in_flight();
 		let removed = map.remove(&key);
+		update_flag(&map);
+		removed
+	};
+	if let Some(entry) = removed {
+		entry.fence.confirm();
+	}
+}
+
+/// Confirm only the specific checkout generation so a late confirmation from a
+/// prior transaction cannot clear a newer fence registered on the same backend.
+fn confirm_generation(key: BackendKey, generation: u64) {
+	let removed = {
+		let mut map = lock_in_flight();
+		let matches = map
+			.get(&key)
+			.is_some_and(|entry| entry.generation == generation);
+		let removed = matches.then(|| map.remove(&key)).flatten();
 		update_flag(&map);
 		removed
 	};
@@ -138,6 +171,11 @@ pub(super) fn in_flight_count() -> usize {
 	lock_in_flight().len()
 }
 
+#[cfg(test)]
+fn has_entry(key: BackendKey) -> bool {
+	lock_in_flight().contains_key(&key)
+}
+
 enum PendingState {
 	Local(DisposalFence),
 	Registered,
@@ -148,23 +186,20 @@ enum PendingState {
 /// disposal or hands it to `IN_FLIGHT` for `after_release` cleanup.
 pub(in crate::database) struct PendingDisposal {
 	key: BackendKey,
+	generation: u64,
 	owner_id: Option<u64>,
 	state: PendingState,
 }
 
 impl PendingDisposal {
-	/// Register the fence before awaiting a terminal `commit`/`rollback` so a
-	/// cancellation racing with `after_release` cannot drop the entry after
-	/// `after_release` already ran.
-	pub(super) fn register_before_terminal(&mut self) {
-		if let PendingState::Local(mut fence) =
-			std::mem::replace(&mut self.state, PendingState::Registered)
-		{
+	fn register(&mut self, next: PendingState) {
+		if let PendingState::Local(mut fence) = std::mem::replace(&mut self.state, next) {
 			fence.activate();
 			let mut map = lock_in_flight();
 			map.insert(
 				self.key,
 				Entry {
+					generation: self.generation,
 					owner_id: self.owner_id,
 					fence,
 				},
@@ -173,10 +208,17 @@ impl PendingDisposal {
 		}
 	}
 
+	/// Register the fence before awaiting a terminal `commit`/`rollback` so a
+	/// cancellation racing with `after_release` cannot drop the entry after
+	/// `after_release` already ran.
+	pub(super) fn register_before_terminal(&mut self) {
+		self.register(PendingState::Registered);
+	}
+
 	pub(super) fn confirm(&mut self) {
 		match std::mem::replace(&mut self.state, PendingState::Confirmed) {
 			PendingState::Local(fence) => fence.confirm(),
-			PendingState::Registered => confirm(self.key),
+			PendingState::Registered => confirm_generation(self.key, self.generation),
 			PendingState::Confirmed => {}
 		}
 	}
@@ -184,20 +226,7 @@ impl PendingDisposal {
 
 impl Drop for PendingDisposal {
 	fn drop(&mut self) {
-		if let PendingState::Local(mut fence) =
-			std::mem::replace(&mut self.state, PendingState::Confirmed)
-		{
-			fence.activate();
-			let mut map = lock_in_flight();
-			map.insert(
-				self.key,
-				Entry {
-					owner_id: self.owner_id,
-					fence,
-				},
-			);
-			update_flag(&map);
-		}
+		self.register(PendingState::Confirmed);
 	}
 }
 
@@ -205,4 +234,112 @@ impl Drop for PendingDisposal {
 #[allow(dead_code)]
 fn _assert_scope_send<F: Future + Send>(future: F) -> impl Future<Output = F::Output> + Send {
 	future
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::database::{dispatch_provider, run_owner, run_root};
+	use futures_util::FutureExt;
+	use std::panic::AssertUnwindSafe;
+
+	#[tokio::test]
+	async fn late_confirmation_from_prior_generation_keeps_reused_backend_fenced() {
+		let backend = BackendKey {
+			system_id: 900_001,
+			backend_pid: 42,
+		};
+
+		// Owner A registers its disposal before terminal await; simulate SQLx's
+		// spawned `after_release` clearing A and returning the backend before A
+		// resumes `PendingDisposal::confirm`.
+		let mut pending_a = run_owner(run_root(async |outside| {
+			let fence = outside.disposal_fence("tx A");
+			let slot = Arc::new(Mutex::new(Some(fence)));
+			let mut pending = scope(slot, async || {
+				take_slot(backend).expect("slot must hold A's fence")
+			})
+			.await;
+			pending.register_before_terminal();
+			assert!(has_entry(backend));
+
+			confirm(backend);
+			assert!(!has_entry(backend));
+			let dispatched = dispatch_provider(outside, async || 1_u8).await;
+			assert_eq!(dispatched, 1);
+			pending
+		}))
+		.await;
+
+		// Owner B reuses the same physical backend and holds an unconfirmed
+		// rollback fence.
+		let (b_registered_tx, b_registered_rx) = tokio::sync::oneshot::channel();
+		let (a_confirmed_tx, a_confirmed_rx) = tokio::sync::oneshot::channel();
+		let b_task = tokio::spawn(run_owner(async move {
+			let _pending_b = run_root(async |outside| {
+				let fence = outside.disposal_fence("held B rollback");
+				let slot = Arc::new(Mutex::new(Some(fence)));
+				let mut pending = scope(slot, async || {
+					take_slot(backend).expect("slot must hold B's fence")
+				})
+				.await;
+				pending.register_before_terminal();
+				pending
+			})
+			.await;
+			assert!(has_entry(backend));
+			b_registered_tx.send(()).unwrap();
+			a_confirmed_rx.await.unwrap();
+
+			// A's late confirmation must leave B's fence intact.
+			assert!(has_entry(backend));
+			let started = Arc::new(AtomicBool::new(false));
+			let flag = started.clone();
+			let attempt = AssertUnwindSafe(run_root(async move |outside| {
+				dispatch_provider(outside, async move || {
+					flag.store(true, Ordering::SeqCst);
+				})
+				.await;
+			}))
+			.catch_unwind()
+			.await;
+			let panic = attempt.expect_err("B must stay fenced after A's late confirm");
+			let message = panic
+				.downcast_ref::<String>()
+				.map(String::as_str)
+				.or_else(|| panic.downcast_ref::<&str>().copied())
+				.expect("string panic payload");
+			assert!(
+				message.contains("unconfirmed disposal of held B rollback"),
+				"unexpected panic message: {message}"
+			);
+			assert!(!started.load(Ordering::SeqCst));
+
+			// Once B's own physical disposal is acknowledged, B can proceed.
+			confirm(backend);
+			assert!(!has_entry(backend));
+			let recovered =
+				run_root(async |outside| dispatch_provider(outside, async || 2_u8).await).await;
+			assert_eq!(recovered, 2);
+		}));
+
+		b_registered_rx.await.unwrap();
+		pending_a.confirm();
+		a_confirmed_tx.send(()).unwrap();
+		b_task.await.unwrap();
+		assert!(!has_entry(backend));
+	}
+
+	#[test]
+	fn backend_identity_query_uses_reinhardt_query() {
+		use reinhardt::query::{PostgresQueryBuilder, Query, QueryStatementBuilder};
+		let mut select = Query::select();
+		select_backend_identity(&mut select);
+		let sql = select.to_string(PostgresQueryBuilder);
+		assert!(sql.starts_with("SELECT "), "{sql}");
+		assert!(sql.contains("pg_control_system()"), "{sql}");
+		assert!(sql.contains("system_id"), "{sql}");
+		assert!(sql.contains("pg_backend_pid()"), "{sql}");
+		assert!(sql.contains("backend_pid"), "{sql}");
+	}
 }
