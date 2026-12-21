@@ -695,6 +695,31 @@ def startup_problem(pod, events):
     return None
 
 
+def _is_rust_helper_pod(pod):
+    spec = pod.get('spec', {})
+    execution = next((c for c in spec.get('containers', []) if c.get('name') == 'execution'), {})
+    if execution.get('command', [])[:1] == ['/.aidash-helpers/aidash-pod-helper']:
+        return True
+    helpers = next((c for c in spec.get('initContainers', []) if c.get('name') == 'helpers'), {})
+    return helpers.get('command', [])[:1] == ['/opt/aidash/aidash-pod-helper']
+
+
+def _helper_waiting_command(pod):
+    if _is_rust_helper_pod(pod):
+        return ['/opt/aidash/aidash-pod-helper', 'prepare', 'guard-waiting']
+    return ['python3', '-c',
+            "from pathlib import Path;raise SystemExit(not Path('/helpers/.guard-waiting').is_file())"]
+
+
+def _helper_ready_command(pod, limit):
+    if _is_rust_helper_pod(pod):
+        return ['/opt/aidash/aidash-pod-helper', 'prepare', 'guard-ready', str(limit)]
+    return ['python3', '-c',
+            "from pathlib import Path;import sys;"
+            "p=Path('/helpers/.guard-ready');"
+            "t=p.with_suffix('.tmp');t.write_text(sys.argv[1]);t.replace(p)", str(limit)]
+
+
 class ExecutionPodController:
     """Serialize scratch Pod and persistent claim creation on the control node."""
 
@@ -1279,8 +1304,8 @@ class ExecutionPodController:
                     if len(container_id) != 64:
                         continue
                     if container_name == 'helpers':
-                        waiting = self.backend.kube(['exec', name, '-c', 'helpers', '--', 'python3', '-c',
-                            "from pathlib import Path;raise SystemExit(not Path('/helpers/.guard-waiting').is_file())"],
+                        waiting = self.backend.kube(
+                            ['exec', name, '-c', 'helpers', '--'] + _helper_waiting_command(pod),
                             check=False)
                         if waiting.returncode:
                             continue
@@ -1294,10 +1319,8 @@ class ExecutionPodController:
                         if receipt.get('ready') is not True:
                             raise ExecutionPodError('admission_unverified', 'Missing guard receipt')
                     elif container_name == 'helpers':
-                        self.backend.kube(['exec', name, '-c', 'helpers', '--', 'python3', '-c',
-                                           "from pathlib import Path;import sys;"
-                                           "p=Path('/helpers/.guard-ready');"
-                                           "t=p.with_suffix('.tmp');t.write_text(sys.argv[1]);t.replace(p)", str(limit)])
+                        self.backend.kube(
+                            ['exec', name, '-c', 'helpers', '--'] + _helper_ready_command(pod, limit))
                     return
                 time.sleep(.2)
             refusal = self._claim_refusal(name)

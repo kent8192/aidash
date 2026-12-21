@@ -4685,6 +4685,89 @@ class AdmissionGateOrderTest(unittest.TestCase):
         controller._admit_pod('scratch-' + 'a' * 48, {'scratch_space_id': 'scratch'})
         self.assertEqual(events, ['waiting', 'guard', 'release'])
 
+    def test_admit_pod_compatibility_matrix_records_evidence_before_readiness(self):
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from execution_pod import ExecutionPodController
+
+        test_case = self
+
+        def verify_pair(pod_abi, guard_abi):
+            events = []
+            exec_cmds = []
+            spec = {'nodeName': 'node-1'}
+            if pod_abi == 'rust':
+                spec['initContainers'] = [{'name': 'helpers', 'command': ['/opt/aidash/aidash-pod-helper', 'prepare']}]
+                spec['containers'] = [{'name': 'execution', 'command': ['/.aidash-helpers/aidash-pod-helper', 'bootstrap']}]
+            else:
+                spec['initContainers'] = [{'name': 'helpers', 'command': ['python3', '-I', '-c', 'pass']}]
+                spec['containers'] = [{'name': 'execution', 'command': ['/.aidash-helpers/python3', '/.aidash-helpers/pod_base.py']}]
+            pod = {
+                'metadata': {'uid': 'pod-uid', 'annotations': {'aidash.run/epoch': '1'}},
+                'spec': spec,
+                'status': {'initContainerStatuses': [
+                    {'name': 'helpers', 'containerID': 'containerd://' + 'a' * 64, 'state': {'running': {}}}]},
+            }
+
+            class Backend:
+                def kube(self, args, data=None, **_kwargs):
+                    if args[0] == 'get':
+                        if args[1] == 'pvc':
+                            value = {'metadata': {'uid': 'claim'}, 'spec': {'volumeName': 'pv'}}
+                        elif args[1] == 'pv':
+                            value = {'metadata': {'uid': 'volume', 'finalizers': ['external-provisioner.volume.kubernetes.io/finalizer']},
+                                     'spec': {'claimRef': {'uid': 'claim'}, 'persistentVolumeReclaimPolicy': 'Delete'}}
+                        else:
+                            value = pod
+                        return SimpleNamespace(stdout=json.dumps(value).encode(), returncode=0)
+                    cmd = args[args.index('--') + 1:]
+                    exec_cmds.append(cmd)
+                    if pod_abi == 'rust':
+                        test_case.assertNotIn('python3', cmd)
+                    if cmd == ['/opt/aidash/aidash-pod-helper', 'prepare', 'guard-waiting'] or '.guard-waiting' in cmd[-1]:
+                        events.append('waiting')
+                    else:
+                        events.append('exec_ready')
+                    return SimpleNamespace(stdout=b'', returncode=0)
+
+                def guard_execution_pod(self, *_args, **kwargs):
+                    if kwargs.get('action') == 'v2_ready':
+                        events.append(('v2_ready', kwargs.get('guest_processes')))
+                        return {'ready': True}
+                    events.append('guard')
+                    evidence = dict(host_tasks=448, guest_processes=128, swap_bytes=0)
+                    if guard_abi == 'rust':
+                        evidence['guard_generation'] = 1
+                    return evidence
+
+            def record_guard(*_a, **_kw):
+                events.append('record_guard')
+
+            controller = ExecutionPodController(Backend(), {'processes': 128}, admitted=True)
+            controller._record_guard = Mock(side_effect=record_guard)
+            controller._record_volume = Mock()
+            controller._admit_pod('scratch-' + 'a' * 48, {'scratch_space_id': 'scratch'})
+
+            if guard_abi == 'rust':
+                test_case.assertEqual(events, ['waiting', 'guard', 'record_guard', ('v2_ready', 128)])
+                test_case.assertEqual(len(exec_cmds), 1)
+            else:
+                test_case.assertEqual(events, ['waiting', 'guard', 'record_guard', 'exec_ready'])
+                test_case.assertEqual(len(exec_cmds), 2)
+                if pod_abi == 'rust':
+                    test_case.assertEqual(exec_cmds[0], ['/opt/aidash/aidash-pod-helper', 'prepare', 'guard-waiting'])
+                    test_case.assertEqual(exec_cmds[1], ['/opt/aidash/aidash-pod-helper', 'prepare', 'guard-ready', '128'])
+                else:
+                    test_case.assertEqual(exec_cmds[0][0], 'python3')
+                    test_case.assertEqual(exec_cmds[1][0], 'python3')
+                    test_case.assertEqual(exec_cmds[1][-1], '128')
+
+        for pod_abi in ('python', 'rust'):
+            for guard_abi in ('python', 'rust'):
+                with self.subTest(pod_abi=pod_abi, guard_abi=guard_abi):
+                    verify_pair(pod_abi, guard_abi)
+
     def test_network_evidence_requires_gateway_and_denies_all_other_targets(self):
         from execution_pod import verify_network_probe
         report = {'gateway': True, 'peer': False, 'node': False, 'metadata': False,
