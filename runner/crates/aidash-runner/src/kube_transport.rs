@@ -69,6 +69,21 @@ pub trait KubeTransport: Send + Sync {
 	async fn delete_claim(&self, _name: &str, _uid: &str) -> Result<()> {
 		anyhow::bail!("claim deletion unavailable")
 	}
+	async fn patch_claim(&self, _name: &str, _patch: Value) -> Result<PersistentVolumeClaim> {
+		anyhow::bail!("claim patch unavailable")
+	}
+	async fn list_claims(&self, _labels: &str) -> Result<Vec<PersistentVolumeClaim>> {
+		Ok(vec![])
+	}
+	async fn get_storage_class(&self, _name: &str) -> Result<Option<Value>> {
+		Ok(None)
+	}
+	async fn list_csi_storage_capacities(&self) -> Result<Vec<Value>> {
+		Ok(vec![])
+	}
+	async fn list_nodes(&self) -> Result<Vec<Value>> {
+		Ok(vec![])
+	}
 	async fn apply_policy(&self, _policy: &NetworkPolicy) -> Result<()> {
 		anyhow::bail!("network policy unavailable")
 	}
@@ -93,6 +108,19 @@ pub trait KubeTransport: Send + Sync {
 			};
 		}
 		self.exec(request).await
+	}
+	/// Run an exec keeping stdin open so caller answers can be relayed while reading stdout lines.
+	async fn exec_interactive(
+		&self,
+		request: Exec,
+		on_line: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+		_answers: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+	) -> Execution {
+		let result = self.exec(request).await;
+		for line in result.stdout.data.split_inclusive(|&b| b == b'\n') {
+			on_line(line.to_vec());
+		}
+		result
 	}
 }
 
@@ -151,6 +179,47 @@ impl KubeTransport for Pods {
 			Err(kube::Error::Api(s)) if s.code == 404 => Ok(()),
 			result => result.map(|_| ()).map_err(Into::into),
 		}
+	}
+	async fn patch_claim(&self, name: &str, patch: Value) -> Result<PersistentVolumeClaim> {
+		Ok(
+			Api::<PersistentVolumeClaim>::namespaced(self.1.clone(), &self.2)
+				.patch(name, &Default::default(), &Patch::Merge(patch))
+				.await?,
+		)
+	}
+	async fn list_claims(&self, labels: &str) -> Result<Vec<PersistentVolumeClaim>> {
+		Ok(
+			Api::<PersistentVolumeClaim>::namespaced(self.1.clone(), &self.2)
+				.list(&ListParams::default().labels(labels))
+				.await?
+				.items,
+		)
+	}
+	async fn get_storage_class(&self, name: &str) -> Result<Option<Value>> {
+		let api: Api<k8s_openapi::api::storage::v1::StorageClass> = Api::all(self.1.clone());
+		Ok(api
+			.get_opt(name)
+			.await?
+			.map(serde_json::to_value)
+			.transpose()?)
+	}
+	async fn list_csi_storage_capacities(&self) -> Result<Vec<Value>> {
+		let api: Api<k8s_openapi::api::storage::v1::CSIStorageCapacity> = Api::all(self.1.clone());
+		api.list(&Default::default())
+			.await?
+			.items
+			.into_iter()
+			.map(|item| Ok(serde_json::to_value(item)?))
+			.collect()
+	}
+	async fn list_nodes(&self) -> Result<Vec<Value>> {
+		let api: Api<k8s_openapi::api::core::v1::Node> = Api::all(self.1.clone());
+		api.list(&Default::default())
+			.await?
+			.items
+			.into_iter()
+			.map(|item| Ok(serde_json::to_value(item)?))
+			.collect()
 	}
 	async fn apply_policy(&self, policy: &NetworkPolicy) -> Result<()> {
 		Api::<NetworkPolicy>::namespaced(self.1.clone(), &self.2)
@@ -275,6 +344,80 @@ impl KubeTransport for Pods {
 				(&mut stdout, &mut stderr),
 			)
 			.await
+		})
+		.await;
+		if let Some(p) = process {
+			p.abort();
+		}
+		let outcome = match result {
+			Ok(Ok(status)) => Outcome::Remote(Box::new(status)),
+			Ok(Err(error)) => Outcome::Unknown(error.to_string()),
+			Err(_) => Outcome::Unknown("exec deadline elapsed".into()),
+		};
+		Execution {
+			stdout,
+			stderr,
+			outcome,
+		}
+	}
+	async fn exec_interactive(
+		&self,
+		request: Exec,
+		on_line: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+		mut answers: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+	) -> Execution {
+		let params = AttachParams::default()
+			.container(request.container)
+			.stdin(true)
+			.stdout(true)
+			.stderr(true);
+		let mut stdout = Output::default();
+		let mut stderr = Output::default();
+		let mut process = None;
+		let result = timeout(request.deadline, async {
+			let p = process.insert(self.0.exec(&request.pod, request.command, &params).await?);
+			let mut stdin = p.stdin().context("no stdin")?;
+			let out = p.stdout().context("no stdout")?;
+			let err = p.stderr().context("no stderr")?;
+			let status = p.take_status().context("no status channel")?;
+			stdin.write_all(&request.input).await?;
+			stdin.flush().await?;
+			let send = async {
+				while let Some(msg) = answers.recv().await {
+					if stdin.write_all(&msg).await.is_err() || stdin.flush().await.is_err() {
+						break;
+					}
+				}
+				let _ = stdin.shutdown().await;
+			};
+			let read_lines = async {
+				let mut reader = tokio::io::BufReader::new(out);
+				let mut line = Vec::new();
+				loop {
+					line.clear();
+					let n = tokio::io::AsyncBufReadExt::read_until(&mut reader, b'\n', &mut line)
+						.await?;
+					if n == 0 {
+						return Ok::<_, std::io::Error>(());
+					}
+					on_line(line.clone());
+					let keep = n.min(request.cap.saturating_sub(stdout.data.len()));
+					stdout.data.extend_from_slice(&line[..keep]);
+					stdout.truncated |= keep < n;
+				}
+			};
+			let wait = async {
+				tokio::pin!(status);
+				tokio::select! {
+					remote = &mut status => remote,
+					_ = send => status.await,
+				}
+			};
+			let (remote, out_res, err_res) =
+				tokio::join!(wait, read_lines, drain(err, request.cap, &mut stderr));
+			out_res?;
+			err_res?;
+			remote.context("exec disconnected without remote status")
 		})
 		.await;
 		if let Some(p) = process {

@@ -34,6 +34,7 @@ type ProfileQueue = tokio::sync::mpsc::UnboundedSender<(String, bool)>;
 pub(crate) struct State {
 	profiles: Mutex<HashMap<String, ProfileQueue>>,
 	gateways: Mutex<HashMap<String, Value>>,
+	permission_senders: Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>,
 }
 #[derive(Clone)]
 struct Jobs {
@@ -79,6 +80,75 @@ fn terminal(r: &Value) -> bool {
 		Some("cancelled" | "failed" | "completed" | "uncertain")
 	)
 }
+fn valid_permission_id(s: &str) -> bool {
+	(1..=64).contains(&s.len())
+		&& s.bytes()
+			.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+fn permission_frame(line: &[u8]) -> Option<Value> {
+	if !line.starts_with(b"{\"permission_request\":") {
+		return None;
+	}
+	let parsed: Value = serde_json::from_slice(line).ok()?;
+	let frame = parsed.get("permission_request")?.as_object()?;
+	let id = frame.get("id")?.as_str()?;
+	if !valid_permission_id(id) {
+		return None;
+	}
+	let kind = match frame.get("kind") {
+		None | Some(Value::Null) => Value::Null,
+		Some(Value::String(s)) if s.len() <= 64 => Value::String(s.clone()),
+		_ => return None,
+	};
+	let title = match frame.get("title") {
+		None | Some(Value::Null) => Value::Null,
+		Some(Value::String(s)) if s.len() <= 1024 => Value::String(s.clone()),
+		_ => return None,
+	};
+	let locations = match frame.get("locations") {
+		None => vec![],
+		Some(Value::Array(items))
+			if items.len() <= 16
+				&& items
+					.iter()
+					.all(|v| v.as_str().is_some_and(|s| s.len() <= 4096)) =>
+		{
+			items.clone()
+		}
+		_ => return None,
+	};
+	let wait = frame.get("wait_seconds")?.as_u64()?;
+	if wait > 3600 {
+		return None;
+	}
+	Some(json!({
+		"id": id,
+		"kind": kind,
+		"title": title,
+		"locations": locations,
+		"wait_seconds": wait,
+	}))
+}
+fn parse_final_reply(stdout: &[u8]) -> Option<Value> {
+	let mut receipt = None;
+	for line in stdout.split(|&b| b == b'\n') {
+		if line.is_empty() || line.starts_with(b"{\"permission_request\":") {
+			continue;
+		}
+		let Ok(frame) = serde_json::from_slice::<Value>(line) else {
+			return None;
+		};
+		if frame.is_object() && frame["status"].is_string() {
+			if receipt.is_some() {
+				return None;
+			}
+			receipt = Some(frame);
+		} else if receipt.is_some() {
+			return None;
+		}
+	}
+	receipt
+}
 fn public(r: &Value) -> Response {
 	let mut v = json!({});
 	for k in [
@@ -91,6 +161,18 @@ fn public(r: &Value) -> Response {
 	] {
 		if let Some(x) = r.get(k) {
 			v[k] = x.clone();
+		}
+	}
+	if !terminal(r)
+		&& let Some(entries) = r.get("permissions").and_then(Value::as_array)
+	{
+		let pending: Vec<Value> = entries
+			.iter()
+			.filter(|entry| entry["state"] == "pending")
+			.cloned()
+			.collect();
+		if !pending.is_empty() {
+			v["permissions"] = Value::Array(pending);
 		}
 	}
 	Json(v).into_response()
@@ -343,6 +425,43 @@ impl Controller {
 			("GET", ["auth"]) | ("POST", ["auth", "callback"]) => {
 				drop(guard);
 				return jobs.auth(&r, method, &body).await;
+			}
+			("POST", ["permissions", request_id]) if valid_permission_id(request_id) => {
+				if body.is_empty() || body.len() > 4096 {
+					return Err(status(StatusCode::PAYLOAD_TOO_LARGE));
+				}
+				let payload: Value = serde_json::from_slice(&body).map_err(|_| bad())?;
+				let answer = payload["answer"]
+					.as_str()
+					.filter(|s| matches!(*s, "allow_once" | "reject_once"))
+					.ok_or_else(bad)?;
+				let entries = r
+					.get_mut("permissions")
+					.and_then(Value::as_array_mut)
+					.ok_or_else(conflict)?;
+				let entry = entries
+					.iter_mut()
+					.find(|e| e["id"] == *request_id && e["state"] == "pending")
+					.ok_or_else(conflict)?;
+				let sender = jobs.state.permission_senders.lock().await.get(id).cloned();
+				let Some(tx) = sender else {
+					entry["state"] = json!("closed");
+					jobs.write(&r)?;
+					return Err(conflict());
+				};
+				let mut line = canonical_json(
+					&json!({"permission_answer": {"id": request_id, "answer": answer}}),
+					false,
+				);
+				line.push(b'\n');
+				if tx.send(line).is_err() {
+					entry["state"] = json!("closed");
+					jobs.write(&r)?;
+					return Err(conflict());
+				}
+				entry["state"] = json!("answered");
+				entry["answer"] = json!(answer);
+				jobs.write(&r)?;
 			}
 			("POST", ["inputs", file]) | ("GET", ["artifacts", file]) => {
 				let offset = p
@@ -828,13 +947,12 @@ impl Jobs {
 				job,
 			)
 		};
-		let req = exec(
-			r,
-			command,
-			serde_json::to_vec(&payload).map_err(io)?,
-			8 << 20,
-			timeout,
-		)?;
+		let is_prompt = job["request"]["operation"] == "prompt";
+		let mut stdin_bytes = serde_json::to_vec(&payload).map_err(io)?;
+		if is_prompt {
+			stdin_bytes.push(b'\n');
+		}
+		let req = exec(r, command, stdin_bytes, 8 << 20, timeout)?;
 		{
 			let _guard = self.lock.lock().await;
 			let mut current = self.read(id)?;
@@ -845,11 +963,68 @@ impl Jobs {
 			current["status"] = json!("dispatching");
 			self.write(&current)?;
 		}
-		let reply: Value =
-			serde_json::from_slice(&success(self.kube.exec(req).await)?).map_err(io)?;
-		if !reply["status"].is_string() {
-			return Err(unavailable());
-		}
+		let raw = if is_prompt {
+			let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+			self.state
+				.permission_senders
+				.lock()
+				.await
+				.insert(id.to_owned(), tx);
+			let jobs_ref = self.clone();
+			let op_id = id.to_owned();
+			let handle = tokio::runtime::Handle::current();
+			let on_line: Arc<dyn Fn(Vec<u8>) + Send + Sync> = Arc::new(move |line: Vec<u8>| {
+				if let Some(mut frame) = permission_frame(&line) {
+					let jobs = jobs_ref.clone();
+					let op = op_id.clone();
+					handle.spawn(async move {
+						let _guard = jobs.lock.lock().await;
+						let Ok(mut current) = jobs.read(&op) else {
+							return;
+						};
+						let entries = current.as_object_mut().and_then(|o| {
+							o.entry("permissions")
+								.or_insert_with(|| Value::Array(vec![]))
+								.as_array_mut()
+						});
+						let Some(entries) = entries else {
+							return;
+						};
+						if entries.len() >= 256 || entries.iter().any(|e| e["id"] == frame["id"]) {
+							return;
+						}
+						frame["state"] = json!("pending");
+						frame["raised_at"] = json!(now());
+						entries.push(frame);
+						let _ = jobs.write(&current);
+					});
+				}
+			});
+			let exec_res = self.kube.exec_interactive(req, on_line, rx).await;
+			self.state.permission_senders.lock().await.remove(id);
+			{
+				let _guard = self.lock.lock().await;
+				if let Ok(mut current) = self.read(id)
+					&& let Some(entries) =
+						current.get_mut("permissions").and_then(Value::as_array_mut)
+				{
+					let mut changed = false;
+					for entry in entries.iter_mut() {
+						if entry["state"] == "pending" {
+							entry["state"] = json!("closed");
+							changed = true;
+						}
+					}
+					if changed {
+						let _ = self.write(&current);
+					}
+				}
+			}
+			success(exec_res)?
+		} else {
+			success(self.kube.exec(req).await)?
+		};
+		let reply = parse_final_reply(&raw).ok_or_else(unavailable)?;
 		let mut outcome = json!({"status":"completed","reply":reply});
 		if reply["status"] == "stopped" && reply["reason"] != "cancelled" {
 			match self.collect(r, id, rust).await {

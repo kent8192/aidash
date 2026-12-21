@@ -63,12 +63,25 @@ impl Drop for Server {
 }
 impl Server {
 	async fn start(cluster: &Cluster, root: &Path) -> Self {
+		Self::start_with(cluster, root, json!({})).await
+	}
+	async fn start_with(cluster: &Cluster, root: &Path, overrides: Value) -> Self {
 		let image = requests()[0]["body"]["image"].clone();
-		let cfg = json!({"runtime_class":"runsc","image":"runner","maximum_seconds":60,"node_guard":{"namespace":"guard","selector":"app=node-guard"},
+		let mut cfg = json!({"runtime_class":"runsc","image":"runner","maximum_seconds":60,"node_guard":{"namespace":"guard","selector":"app=node-guard"},
         "cpu":2,"host_tasks":512,"processes":128,"memory_bytes":2147483648_u64,"working_bytes":4096,"temporary_bytes":4096,
         "namespace":"sandbox","preview_port":8080,"handover_port":8080,"proxy_endpoint":"http://192.0.2.20:3128","pod_image":image,"helper_image":image,
         "storage_class":"csi","proxy_namespace":"app","proxy_selector":{"app":"proxy"},"preview_namespace":"app","preview_selector":{"app":"preview"},"resolved_image_source":"imageVolume",
         "external_agent_jobs":{"image":image,"storage_class":"csi","proxy_ip":"192.0.2.20","proxy_port":3128}});
+		if let Some(map) = overrides.as_object() {
+			let target = cfg.as_object_mut().unwrap();
+			for (k, v) in map {
+				if v.is_null() {
+					target.remove(k);
+				} else {
+					target.insert(k.clone(), v.clone());
+				}
+			}
+		}
 		let controller = Arc::new(Controller::new(Arc::new(cluster.clone()), root.into(), cfg));
 		controller.initialize().await.unwrap();
 		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -343,37 +356,147 @@ async fn admission_failure_keeps_accepted_commands_visible() {
 
 #[tokio::test]
 async fn isolated_profiles_and_external_jobs() {
+	use base64::{Engine, engine::general_purpose::STANDARD};
+	use sha2::{Digest, Sha256};
+
 	let root = tempfile::tempdir().unwrap();
-	let server = Server::start(&Cluster::default(), root.path()).await;
+	let server = Server::start_with(
+		&Cluster::default(),
+		root.path(),
+		json!({"working_bytes": 32_u64 << 20, "output_bytes": 8_u64 << 20}),
+	)
+	.await;
 	let run = Uuid::new_v4();
 	let sessions = "/v2/journal-eval/sessions";
-	let session = server.call(sessions, Some(&json!({"run_id":run}))).await;
+	let session = server
+		.call(
+			sessions,
+			Some(&json!({"profile":"journal_eval","run_id":run})),
+		)
+		.await;
 	let id = session["session_id"].as_str().unwrap();
-	let query = json!({"run_id":run,"journal":[{"role":"user"}],"code":"print(len(journal()))"});
+	let instance = session["instance"].as_str().unwrap();
+	let journal_bytes = b"{\"role\":\"user\"}\n";
+	let journal_digest = hex::encode(Sha256::digest(journal_bytes));
+	let qop = Uuid::new_v4();
+	let query = json!({
+		"profile": "journal_eval",
+		"run_id": run,
+		"instance": instance,
+		"operation_id": qop,
+		"usage_tenant": "tenant-a",
+		"epoch": 1,
+		"seconds": 10,
+		"code": "print(len(journal()))",
+		"input": {"path": "journal.jsonl", "size": journal_bytes.len(), "digest": journal_digest},
+		"chunk": {"offset": 0, "data": STANDARD.encode(journal_bytes)},
+	});
 	let reply = server
 		.call(&format!("{sessions}/{id}/query"), Some(&query))
 		.await;
 	assert_eq!(reply["writer_frozen"], true);
 	assert_eq!(reply["termination_confirmed"], true);
 	assert_eq!(reply["stdout"], "MQo=");
+	let q_digest = reply["result_digest"].as_str().unwrap().to_owned();
+	// Polling without chunk returns same receipt without re-executing.
+	let mut poll = query.clone();
+	poll.as_object_mut().unwrap().remove("chunk");
+	assert_eq!(
+		server
+			.call(&format!("{sessions}/{id}/query"), Some(&poll))
+			.await["result_digest"],
+		q_digest
+	);
+	assert_eq!(
+		server
+			.call(
+				&format!("{sessions}/{id}/ack"),
+				Some(&json!({"operation_id": qop, "result_digest": q_digest})),
+			)
+			.await["acknowledged"],
+		true
+	);
 	let stopped = server
-		.call(&format!("{sessions}/{id}/stop"), Some(&json!({})))
+		.call(
+			&format!("{sessions}/{id}/stop"),
+			Some(&json!({"run_id": run, "instance": instance})),
+		)
 		.await;
-	assert_eq!(stopped["status"], "stopped");
+	assert_eq!(stopped["termination_confirmed"], true);
+
+	// Document processing: multi-chunk > 16 MiB upload, file read-back, ACK.
 	let docs = "/v2/document-jobs";
-	let job = Uuid::new_v4();
-	let submission = json!({"job_id":job,"kind":"count","input":"YQ=="});
-	let result = server.call(docs, Some(&submission)).await;
-	assert_eq!(result["termination_confirmed"], true);
-	assert_eq!(result["summary"]["units"], 1);
-	assert_eq!(server.call(&format!("{docs}/{job}"), None).await, result);
+	let limits = server.call(&format!("{docs}/limits"), None).await;
+	assert_eq!(limits["disk_bytes"], 32_u64 << 20);
+	let doc_op = Uuid::new_v4();
+	let total_bytes: usize = (16 << 20) + 1024;
+	let payload = vec![b'x'; total_bytes];
+	let doc_digest = hex::encode(Sha256::digest(&payload));
+	let mut final_receipt = Value::Null;
+	let chunk_size: usize = 1 << 20;
+	let mut offset = 0usize;
+	while offset < total_bytes {
+		let end = (offset + chunk_size).min(total_bytes);
+		let submission = json!({
+			"profile": "document",
+			"operation_id": doc_op,
+			"usage_tenant": "tenant-a",
+			"seconds": 60,
+			"output_bytes": 1 << 20,
+			"disk_bytes": 24 << 20,
+			"operation": {"kind": "extract", "mode": "count"},
+			"input": {"path": "original", "size": total_bytes, "digest": doc_digest},
+			"chunk": {"offset": offset, "data": STANDARD.encode(&payload[offset..end])},
+		});
+		final_receipt = server.call(docs, Some(&submission)).await;
+		if end < total_bytes {
+			assert_eq!(final_receipt["status"], "awaiting_files");
+		}
+		offset = end;
+	}
+	assert_eq!(final_receipt["status"], "completed");
+	assert_eq!(final_receipt["termination_confirmed"], true);
+	let doc_result_digest = final_receipt["result_digest"].as_str().unwrap().to_owned();
+	assert_eq!(
+		server.call(&format!("{docs}/{doc_op}"), None).await["result_digest"],
+		doc_result_digest
+	);
+	let file_chunk = server
+		.call(
+			&format!("{docs}/{doc_op}/files/extracted.txt?offset=0"),
+			None,
+		)
+		.await;
+	assert_eq!(file_chunk["data"], "MS4w");
 	let ack = server
-		.call(&format!("{docs}/{job}/ack"), Some(&json!({})))
+		.call(
+			&format!("{docs}/{doc_op}/ack"),
+			Some(&json!({"result_digest": doc_result_digest})),
+		)
 		.await;
 	assert_eq!(ack["acknowledged"], true);
-	let render = json!({"job_id":Uuid::new_v4(),"kind":"render","input":"YQ==","page":1});
+	let render_op = Uuid::new_v4();
+	let render_digest = hex::encode(Sha256::digest(b"a"));
+	let render = json!({
+		"profile": "document",
+		"operation_id": render_op,
+		"usage_tenant": "tenant-a",
+		"seconds": 60,
+		"output_bytes": 1 << 20,
+		"disk_bytes": 4 << 20,
+		"operation": {"kind": "render", "page": 1, "options": {}},
+		"input": {"path": "original", "size": 1, "digest": render_digest},
+		"chunk": {"offset": 0, "data": "YQ=="},
+	});
 	let rendered = server.call(docs, Some(&render)).await;
-	assert_eq!(rendered["summary"]["state"], "unsupported");
+	assert_eq!(rendered["status"], "completed");
+	let rendered_stdout: Value = serde_json::from_slice(
+		&STANDARD
+			.decode(rendered["stdout"].as_str().unwrap())
+			.unwrap(),
+	)
+	.unwrap();
+	assert_eq!(rendered_stdout["state"], "unsupported");
 	let jobs = "/v3/external-agent-jobs";
 	assert_eq!(server.call(jobs, None).await["verified"], true);
 	let submission = &requests()[29]["body"];
@@ -382,6 +505,315 @@ async fn isolated_profiles_and_external_jobs() {
 	let id = accepted["operation_id"].as_str().unwrap();
 	let job = server.call(&format!("{jobs}/{id}"), None).await;
 	assert_eq!(job["operation_id"], id);
+}
+
+#[tokio::test]
+async fn document_cancel_fences_in_flight_publication_and_survives_restart() {
+	use base64::{Engine, engine::general_purpose::STANDARD};
+	use sha2::{Digest, Sha256};
+
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let gate = Arc::new(tokio::sync::Notify::new());
+	*cluster.block_doc_exec.lock().unwrap() = Some(gate.clone());
+	let server = Server::start_with(
+		&cluster,
+		root.path(),
+		json!({"working_bytes": 16_u64 << 20, "output_bytes": 4_u64 << 20}),
+	)
+	.await;
+	let doc_op = Uuid::new_v4();
+	let data = b"document-content";
+	let digest = hex::encode(Sha256::digest(data));
+	let submission = json!({
+		"profile": "document",
+		"operation_id": doc_op,
+		"usage_tenant": "tenant-a",
+		"seconds": 60,
+		"output_bytes": 1 << 20,
+		"disk_bytes": 8 << 20,
+		"operation": {"kind": "extract", "mode": "count"},
+		"input": {"path": "original", "size": data.len(), "digest": digest},
+		"chunk": {"offset": 0, "data": STANDARD.encode(data)},
+	});
+	let addr = server.0;
+	let submit_task = tokio::spawn(async move {
+		let mut conn = TcpStream::connect(addr).await.unwrap();
+		let body = submission.to_string();
+		let req = format!(
+			"POST /v2/document-jobs HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+			body.len()
+		);
+		conn.write_all(req.as_bytes()).await.unwrap();
+		let mut raw = String::new();
+		let _ = conn.read_to_string(&mut raw).await;
+		raw
+	});
+	// Wait for the isolated pod to be created and running.
+	timeout(Duration::from_secs(5), async {
+		loop {
+			if aidash_runner::kube_transport::KubeTransport::get(
+				&cluster,
+				&format!("operation-{doc_op}"),
+			)
+			.await
+			.unwrap()
+			.is_some()
+			{
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.unwrap();
+	let cancelled = server
+		.call(
+			&format!("/v2/document-jobs/{doc_op}/cancel"),
+			Some(&json!({})),
+		)
+		.await;
+	assert_eq!(cancelled["status"], "cancelled");
+	assert_eq!(cancelled["termination_confirmed"], true);
+	assert!(cancelled.get("result_digest").is_none());
+	// Release the blocked worker; late completion must stay fenced as cancelled.
+	gate.notify_waiters();
+	let _ = timeout(Duration::from_secs(5), submit_task).await.unwrap();
+	let after = server
+		.call(&format!("/v2/document-jobs/{doc_op}"), None)
+		.await;
+	assert_eq!(after["status"], "cancelled");
+	assert!(after.get("files").is_none());
+	assert!(after.get("result_digest").is_none());
+	// Repeat cancel idempotently after restart.
+	drop(server);
+	let restarted = Server::start_with(
+		&cluster,
+		root.path(),
+		json!({"working_bytes": 16_u64 << 20, "output_bytes": 4_u64 << 20}),
+	)
+	.await;
+	let again = restarted
+		.call(
+			&format!("/v2/document-jobs/{doc_op}/cancel"),
+			Some(&json!({})),
+		)
+		.await;
+	assert_eq!(again["status"], "cancelled");
+	assert_eq!(again["termination_confirmed"], true);
+}
+
+#[tokio::test]
+async fn image_source_resolution_auto_and_node_cache() {
+	let ensure_case = requests()[0].clone();
+	// 1. Explicit nodeCache without resolved_image_source: sends source:"nodeCache" to pin and runs image.
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let server = Server::start_with(
+		&cluster,
+		root.path(),
+		json!({"resolved_image_source": null, "image_source": "nodeCache"}),
+	)
+	.await;
+	server
+		.call(
+			ensure_case["path"].as_str().unwrap(),
+			Some(&ensure_case["body"]),
+		)
+		.await;
+	let pin_req = cluster
+		.guard_requests
+		.lock()
+		.unwrap()
+		.iter()
+		.find(|v| v.get("source").is_some())
+		.cloned()
+		.expect("missing node-cache pin request");
+	assert_eq!(pin_req["source"], "nodeCache");
+	assert!(
+		cluster
+			.commands
+			.lock()
+			.unwrap()
+			.iter()
+			.any(|c| c.ends_with(&["node-cache".into(), "image".into()]))
+	);
+
+	// 2. image_source=auto with failing image probe falls back to nodeCache.
+	let root2 = tempfile::tempdir().unwrap();
+	let cluster2 = Cluster::default();
+	cluster2.fail_image_probe.store(true, Ordering::SeqCst);
+	let server2 = Server::start_with(
+		&cluster2,
+		root2.path(),
+		json!({"resolved_image_source": null, "image_source": "auto"}),
+	)
+	.await;
+	server2
+		.call(
+			ensure_case["path"].as_str().unwrap(),
+			Some(&ensure_case["body"]),
+		)
+		.await;
+	let pin_req2 = cluster2
+		.guard_requests
+		.lock()
+		.unwrap()
+		.iter()
+		.find(|v| v.get("source").is_some())
+		.cloned()
+		.expect("missing auto fallback pin request");
+	assert_eq!(pin_req2["source"], "nodeCache");
+
+	// 3. image_source=imageVolume with failing probe keeps admission closed.
+	let root3 = tempfile::tempdir().unwrap();
+	let cluster3 = Cluster::default();
+	cluster3.fail_image_probe.store(true, Ordering::SeqCst);
+	let server3 = Server::start_with(
+		&cluster3,
+		root3.path(),
+		json!({"resolved_image_source": null, "image_source": "imageVolume"}),
+	)
+	.await;
+	assert_eq!(server3.call("/v3/health", None).await["verified"], false);
+}
+
+#[tokio::test]
+async fn storage_capacity_and_task_pod_expand_endpoints() {
+	use sha2::{Digest, Sha256};
+
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let server = Server::start(&cluster, root.path()).await;
+	let ensure_case = &requests()[0];
+	let ensured = server
+		.call(
+			ensure_case["path"].as_str().unwrap(),
+			Some(&ensure_case["body"]),
+		)
+		.await;
+	let cap = server.call("/v2/storage-capacity", None).await;
+	assert_eq!(cap["adaptive"], true);
+	assert_eq!(cap["largest_free_bytes"], 10_u64 << 30);
+	assert!(cap["layers"].is_array());
+
+	let claim_name = ensured["claim"].as_str().unwrap();
+	let claim = aidash_runner::kube_transport::KubeTransport::get_claim(&cluster, claim_name)
+		.await
+		.unwrap()
+		.unwrap();
+	let claim_uid = claim.metadata.uid.clone().unwrap();
+	let placement = &ensure_case["body"]["placement"];
+	let descriptor = json!({
+		"attributes": {},
+		"driver": "pd.csi.storage.gke.io",
+		"storage_class": "csi",
+		"topology": [],
+	});
+	let digest = &hex::encode(Sha256::digest(
+		aidash_runner_protocol::canonical::canonical_json(&descriptor, true),
+	))[..16];
+	let pool_id = format!("csi:pd.csi.storage.gke.io:cluster:{digest}");
+	let expand_body = json!({
+		"pod_id": placement["pod_id"],
+		"generation": placement["pod_generation"],
+		"layer_id": placement["layer_id"],
+		"claim_uid": claim_uid,
+		"pool_id": pool_id,
+		"target_bytes": 8_u64 << 30,
+	});
+	let expanded = server
+		.call("/v3/task-pods/expand", Some(&expand_body))
+		.await;
+	assert_eq!(expanded["requested_bytes"], 8_u64 << 30);
+	assert_eq!(expanded["provisioned_bytes"], 8_u64 << 30);
+	// Idempotent replay succeeds.
+	assert_eq!(
+		server
+			.call("/v3/task-pods/expand", Some(&expand_body))
+			.await["requested_bytes"],
+		8_u64 << 30
+	);
+	// Shrinking fails with stale_generation.
+	let mut shrink = expand_body.clone();
+	shrink["target_bytes"] = json!(2_u64 << 30);
+	let (status, refusal) = server.exchange("/v3/task-pods/expand", Some(&shrink)).await;
+	assert_eq!(status, 409);
+	assert_eq!(refusal["code"], "stale_generation");
+}
+
+#[tokio::test]
+async fn python_cell_stop_terminates_interpreter_and_falls_back_to_pod_stop() {
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let server = Server::start(&cluster, root.path()).await;
+	let cases = requests();
+	// Ensure pod (0), python/start (find index), python/cell (find index)
+	server
+		.call(cases[0]["path"].as_str().unwrap(), Some(&cases[0]["body"]))
+		.await;
+	let py_start = cases
+		.iter()
+		.find(|c| c["path"].as_str().unwrap().ends_with("/python/start"))
+		.unwrap();
+	let session = server
+		.call(py_start["path"].as_str().unwrap(), Some(&py_start["body"]))
+		.await;
+	let session_id = session["operation_id"].as_str().unwrap().to_owned();
+	let py_cell = cases
+		.iter()
+		.find(|c| c["path"].as_str().unwrap().ends_with("/python/cell"))
+		.unwrap();
+	let cell = server
+		.call(py_cell["path"].as_str().unwrap(), Some(&py_cell["body"]))
+		.await;
+	let cell_id = cell["operation_id"].as_str().unwrap().to_owned();
+	let stop_path = cases[2]["path"]
+		.as_str()
+		.unwrap()
+		.replace("/result", "/stop");
+	let mut stop_body = cases[2]["body"].clone();
+	stop_body["operation_id"] = json!(cell_id);
+	server.call(&stop_path, Some(&stop_body)).await;
+	// Stopping the python_cell must also have issued `stop` for the persistent session interpreter!
+	assert!(
+		cluster
+			.commands
+			.lock()
+			.unwrap()
+			.iter()
+			.any(|cmd| cmd.get(1).map(String::as_str) == Some("stop")
+				&& cmd.get(2).map(String::as_str) == Some(session_id.as_str())),
+		"expected interpreter stop for {session_id}"
+	);
+
+	// Second case: when interpreter termination cannot be confirmed, fall back to stopping the Pod.
+	let root2 = tempfile::tempdir().unwrap();
+	let cluster2 = Cluster::default();
+	let server2 = Server::start(&cluster2, root2.path()).await;
+	let ensured2 = server2
+		.call(cases[0]["path"].as_str().unwrap(), Some(&cases[0]["body"]))
+		.await;
+	let pod_name = ensured2["pod"].as_str().unwrap().to_owned();
+	let session2 = server2
+		.call(py_start["path"].as_str().unwrap(), Some(&py_start["body"]))
+		.await;
+	let session2_id = session2["operation_id"].as_str().unwrap().to_owned();
+	let cell2 = server2
+		.call(py_cell["path"].as_str().unwrap(), Some(&py_cell["body"]))
+		.await;
+	let cell2_id = cell2["operation_id"].as_str().unwrap().to_owned();
+	*cluster2.fail_stop_for.lock().unwrap() = Some(session2_id);
+	let mut stop_body2 = cases[2]["body"].clone();
+	stop_body2["operation_id"] = json!(cell2_id);
+	let _ = server2.exchange(&stop_path, Some(&stop_body2)).await;
+	assert!(
+		aidash_runner::kube_transport::KubeTransport::get(&cluster2, &pod_name)
+			.await
+			.unwrap()
+			.is_none(),
+		"expected Pod {pod_name} to be stopped when interpreter termination is unconfirmed"
+	);
 }
 
 #[tokio::test]
@@ -400,7 +832,7 @@ async fn incompatible_live_peer_refuses_new_work() {
 		let status = server
 			.exchange(
 				"/v2/journal-eval/sessions",
-				Some(&json!({"run_id":Uuid::new_v4()})),
+				Some(&json!({"profile":"journal_eval","run_id":Uuid::new_v4()})),
 			)
 			.await
 			.0;

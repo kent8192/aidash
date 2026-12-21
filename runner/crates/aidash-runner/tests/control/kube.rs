@@ -26,8 +26,14 @@ pub struct Cluster {
 	pods: Arc<Mutex<HashMap<String, Pod>>>,
 	claims: Arc<Mutex<HashMap<String, PersistentVolumeClaim>>>,
 	pub fail_probe: Arc<AtomicBool>,
+	pub fail_image_probe: Arc<AtomicBool>,
+	pub fail_stop_for: Arc<Mutex<Option<String>>>,
+	pub block_doc_exec: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
+	pub interactive_permission: Arc<AtomicBool>,
+	pub received_permission_answers: Arc<Mutex<Vec<String>>>,
 	pub incompatible_peer: Option<&'static str>,
 	pub commands: Arc<Mutex<Vec<Vec<String>>>>,
+	pub guard_requests: Arc<Mutex<Vec<Value>>>,
 	port_busy: Arc<AtomicBool>,
 }
 impl Cluster {
@@ -62,7 +68,17 @@ impl KubeTransport for Cluster {
 		Some(Arc::new(self.clone()))
 	}
 	async fn create(&self, pod: &Pod) -> Result<Pod> {
-		let p = ready(pod.clone());
+		let mut p = ready(pod.clone());
+		if p.name_any().starts_with("aidash-image-probe-") {
+			let phase = if self.fail_image_probe.load(Ordering::SeqCst) {
+				"Failed"
+			} else {
+				"Succeeded"
+			};
+			if let Some(st) = p.status.as_mut() {
+				st.phase = Some(phase.into());
+			}
+		}
 		let mut pods = self.pods.lock().unwrap();
 		anyhow::ensure!(!pods.contains_key(&p.name_any()));
 		pods.insert(p.name_any(), p.clone());
@@ -120,18 +136,76 @@ impl KubeTransport for Cluster {
 			return Ok(None);
 		};
 		Ok(Some(serde_json::from_value(
-			json!({"metadata":{"name":name},"spec":{"claimRef":{"name":pvc.metadata.name,"uid":pvc.metadata.uid,"namespace":"sandbox"}}}),
+			json!({"metadata":{"name":name},"spec":{"storageClassName":"csi","csi":{"driver":"pd.csi.storage.gke.io","volumeHandle":name},"claimRef":{"name":pvc.metadata.name,"uid":pvc.metadata.uid,"namespace":"sandbox"}}}),
 		)?))
 	}
 	async fn get_claim(&self, name: &str) -> Result<Option<PersistentVolumeClaim>> {
 		Ok(self.claims.lock().unwrap().get(name).cloned())
 	}
+	async fn list_claims(&self, _: &str) -> Result<Vec<PersistentVolumeClaim>> {
+		Ok(self.claims.lock().unwrap().values().cloned().collect())
+	}
 	async fn create_claim(&self, p: &PersistentVolumeClaim) -> Result<PersistentVolumeClaim> {
 		let mut p = p.clone();
 		p.metadata.uid = Some(uuid::Uuid::new_v4().to_string());
+		p.metadata.resource_version = Some("1".into());
 		p.spec.get_or_insert_default().volume_name = p.metadata.uid.clone();
+		let req = p
+			.spec
+			.as_ref()
+			.and_then(|s| s.resources.as_ref())
+			.and_then(|r| r.requests.as_ref())
+			.cloned();
+		let st = p.status.get_or_insert_default();
+		st.phase = Some("Bound".into());
+		st.capacity = req;
 		self.claims.lock().unwrap().insert(p.name_any(), p.clone());
 		Ok(p)
+	}
+	async fn patch_claim(&self, name: &str, patch: Value) -> Result<PersistentVolumeClaim> {
+		let mut claims = self.claims.lock().unwrap();
+		let claim = claims
+			.get_mut(name)
+			.ok_or_else(|| anyhow::anyhow!("missing claim"))?;
+		if let Some(storage) = patch["spec"]["resources"]["requests"]["storage"].as_str() {
+			let qty = k8s_openapi::apimachinery::pkg::api::resource::Quantity(storage.into());
+			claim
+				.spec
+				.get_or_insert_default()
+				.resources
+				.get_or_insert_default()
+				.requests
+				.get_or_insert_default()
+				.insert("storage".into(), qty.clone());
+			claim
+				.status
+				.get_or_insert_default()
+				.capacity
+				.get_or_insert_default()
+				.insert("storage".into(), qty);
+		}
+		Ok(claim.clone())
+	}
+	async fn get_storage_class(&self, name: &str) -> Result<Option<Value>> {
+		if name == "csi" {
+			return Ok(Some(json!({
+				"metadata": {"name": "csi"},
+				"provisioner": "pd.csi.storage.gke.io",
+				"allowVolumeExpansion": true,
+			})));
+		}
+		Ok(None)
+	}
+	async fn list_csi_storage_capacities(&self) -> Result<Vec<Value>> {
+		Ok(vec![json!({
+			"storageClassName": "csi",
+			"capacity": "10Gi",
+		})])
+	}
+	async fn list_nodes(&self) -> Result<Vec<Value>> {
+		Ok(vec![
+			json!({"metadata": {"name": "test", "labels": {"kubernetes.io/hostname": "test"}}}),
+		])
 	}
 	async fn delete_claim(&self, name: &str, uid: &str) -> Result<()> {
 		let mut claims = self.claims.lock().unwrap();
@@ -172,8 +246,13 @@ impl KubeTransport for Cluster {
 		} else if cmd == "/opt/aidash/aidash-sandbox-tools --capabilities" {
 			json!({"protocol_version":"1.0.0","capabilities":["browser","render","overlay"]})
 		} else if cmd.contains("node-guard") {
+			self.guard_requests.lock().unwrap().push(payload.clone());
 			match payload["action"].as_str() {
 				Some("v2_limits") => json!({"host_tasks":448,"guest_processes":128,"swap_bytes":0}),
+				Some("v2_ready") => json!({"ready":true}),
+				Some("v2_storage_usage") => {
+					json!({"capacity_bytes":4294967296_u64,"used_bytes":1073741824_u64,"available_bytes":3221225472_u64})
+				}
 				Some("limits") => {
 					payload["swap_bytes"] = json!(0);
 					payload
@@ -209,7 +288,11 @@ impl KubeTransport for Cluster {
 		} else if cmd.contains("/opt/aidash/aidash-sandbox-tools render 1 ") {
 			json!({"state":"unsupported"})
 		} else if cmd.contains("extract.py") {
-			json!({"state":"ready","units":1})
+			let gate = self.block_doc_exec.lock().unwrap().clone();
+			if let Some(notify) = gate {
+				notify.notified().await;
+			}
+			json!({"state":"ready","units":1,"output":"extracted.txt"})
 		} else if cmd.contains("image-status") {
 			json!({"image_changed":false})
 		} else if !cmd.contains("aidash-acp") && r.command.get(1).is_some_and(|s| s == "files") {
@@ -257,21 +340,57 @@ impl KubeTransport for Cluster {
 		} else if r.command.get(1).is_some_and(|s| s == "result") {
 			let id = &r.command[2];
 			if let Some((run, key, true)) = self.proofs.lock().unwrap().get(id) {
-				let mut result = json!({"operation_id":id,"run_id":run,"status":"stopped","stdout":"","stderr":"","exit_code":143,"truncated":false});
-				result["auth"] = json!(aidash_runner_protocol::canonical::sign_receipt(
-					&result,
-					key.as_bytes()
-				));
-				result
+				if self.fail_stop_for.lock().unwrap().as_deref() == Some(id.as_str()) {
+					let mut result =
+						json!({"operation_id":id,"run_id":run,"status":"termination_unconfirmed"});
+					result["auth"] = json!(aidash_runner_protocol::canonical::sign_receipt(
+						&result,
+						key.as_bytes()
+					));
+					result
+				} else {
+					let mut result = json!({"operation_id":id,"run_id":run,"status":"stopped","stdout":"","stderr":"","exit_code":143,"truncated":false});
+					result["auth"] = json!(aidash_runner_protocol::canonical::sign_receipt(
+						&result,
+						key.as_bytes()
+					));
+					result
+				}
 			} else {
 				json!({"status":"running"})
 			}
-		} else if cmd.contains("request['journal']") {
+		} else if cmd.contains("lines=[json.loads") {
 			return output(b"1\n".to_vec());
 		} else {
 			json!({})
 		};
 		output(serde_json::to_vec(&result).unwrap())
+	}
+	async fn exec_interactive(
+		&self,
+		r: Exec,
+		on_line: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+		mut answers: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+	) -> Execution {
+		if !self.interactive_permission.load(Ordering::SeqCst) {
+			return self.exec(r).await;
+		}
+		self.commands.lock().unwrap().push(r.command.clone());
+		let perm = b"{\"permission_request\":{\"id\":\"perm-1\",\"kind\":\"exec\",\"title\":\"Run test\",\"locations\":[\"/work/a\"],\"wait_seconds\":30}}\n".to_vec();
+		on_line(perm.clone());
+		let answer = tokio::time::timeout(Duration::from_secs(5), answers.recv())
+			.await
+			.ok()
+			.flatten();
+		let mut stdout = perm;
+		if let Some(ans) = answer {
+			let text = String::from_utf8_lossy(&ans).trim().to_owned();
+			self.received_permission_answers.lock().unwrap().push(text);
+			stdout.extend_from_slice(b"{\"status\":\"stopped\",\"reason\":\"end_turn\"}\n");
+		} else {
+			stdout.extend_from_slice(b"{\"status\":\"failed\",\"reason\":\"timeout\"}\n");
+		}
+		output(stdout)
 	}
 }
 fn output(data: Vec<u8>) -> Execution {

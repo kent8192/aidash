@@ -15,10 +15,19 @@ use uuid::Uuid;
 
 pub(crate) enum Profile {
 	Admission,
-	Query(Vec<u8>),
+	Query {
+		code: String,
+		input_path: std::path::PathBuf,
+		seconds: u64,
+	},
 	Document {
-		original: Vec<u8>,
+		input_path: std::path::PathBuf,
 		args: Vec<String>,
+		outputs: Vec<String>,
+		output_bytes: u64,
+		disk_bytes: u64,
+		seconds: u64,
+		output_dir: std::path::PathBuf,
 	},
 }
 
@@ -31,7 +40,7 @@ fn ready(p: &Pod) -> bool {
 }
 
 fn manifest(config: &V, id: Uuid, profile: &Profile) -> Result<Pod> {
-	let journal = matches!(profile, Profile::Query(_));
+	let journal = matches!(profile, Profile::Query { .. });
 	let security = json!({"allowPrivilegeEscalation":false,"readOnlyRootFilesystem":true,
     "runAsNonRoot":true,"runAsUser":10000,"runAsGroup":10000,
     "capabilities":{"drop":["ALL"]},"seccompProfile":{"type":"RuntimeDefault"}});
@@ -39,23 +48,40 @@ fn manifest(config: &V, id: Uuid, profile: &Profile) -> Result<Pod> {
 		json!({"cpu":config["cpu"].to_string(),"memory":config["memory_bytes"].to_string()});
 	let mut labels =
 		json!({"aidash-sandbox":"true","aidash-area":id.to_string(),"aidash-isolated":"true"});
-	if journal {
-		labels["aidash-journal"] = json!("true");
+	match profile {
+		Profile::Query { .. } => {
+			labels["aidash-journal"] = json!("true");
+			labels["aidash-profile"] = json!("journal_eval");
+		}
+		Profile::Document { .. } => {
+			labels["aidash-journal"] = json!("true");
+			labels["aidash-profile"] = json!("document");
+		}
+		Profile::Admission => {}
 	}
 	let mut volumes = vec![];
 	let mut mounts = vec![];
+	let doc_disk = match profile {
+		Profile::Document { disk_bytes, .. } => Some(*disk_bytes),
+		_ => None,
+	};
 	for (name, path, key) in [
 		("work", "/work", "working_bytes"),
 		("temp", "/tmp", "temporary_bytes"),
 	] {
-		volumes.push(
-			json!({"name":name,"emptyDir":{"medium":"Memory","sizeLimit":config[key].to_string()}}),
-		);
+		let size = if name == "work" {
+			doc_disk
+				.map(|d| d.to_string())
+				.unwrap_or_else(|| config[key].to_string())
+		} else {
+			config[key].to_string()
+		};
+		volumes.push(json!({"name":name,"emptyDir":{"medium":"Memory","sizeLimit":size}}));
 		mounts.push(json!({"name":name,"mountPath":path,"readOnly":journal}));
 	}
 	let mut containers = vec![];
-	if matches!(profile, Profile::Document { .. }) {
-		volumes.push(json!({"name":"references","emptyDir":{"sizeLimit":"16Mi"}}));
+	if let Profile::Document { disk_bytes, .. } = profile {
+		volumes.push(json!({"name":"references","emptyDir":{"sizeLimit":disk_bytes.to_string()}}));
 		mounts.push(json!({"name":"references","mountPath":"/references","readOnly":true}));
 		containers.push(json!({"name":"stage","image":config["image"],"command":["sleep","720"],
             "securityContext":security,"volumeMounts":[{"name":"references","mountPath":"/references"}],
@@ -349,24 +375,12 @@ impl Controller {
 			"resource evidence mismatch"
 		);
 		let kube = self.kube.as_ref();
-		// Apply the same hard process ceiling to the native renderer and the
-		// isolated Python entry points before replacing the launcher.
-		let launch = match &profile {
-			Profile::Document { args, .. }
-				if args.first().is_some_and(|s| s == crate::SANDBOX_TOOLS) =>
-			{
-				"os.execv(sys.argv[2],sys.argv[2:])"
-			}
-			_ => "os.execv(sys.executable,[sys.executable,'-I','-B']+sys.argv[2:])",
-		};
 		let mut command = vec![
 			"python3".into(),
 			"-I".into(),
 			"-B".into(),
 			"-c".into(),
-			format!(
-				"import os,sys,resource; n=int(sys.argv[1]); resource.setrlimit(resource.RLIMIT_NPROC,(n,n)); {launch}"
-			),
+			"import os,sys,resource; n=int(sys.argv[1]); resource.setrlimit(resource.RLIMIT_NPROC,(n,n)); os.execv(sys.executable,[sys.executable,'-I','-B']+sys.argv[2:])".into(),
 			processes.to_string(),
 		];
 		match profile {
@@ -381,52 +395,138 @@ impl Controller {
 				verify_freeze(kube, name, guard).await?;
 				Ok(limits)
 			}
-			Profile::Query(payload) => {
-				command.extend(["-c".into(),"import json,sys; request=json.load(sys.stdin); exec(request['code'],{'journal':lambda: request['journal']})".into()]);
-				let stdout =
-					execute(kube, name, "execution", command, payload, 1 << 20, 60).await?;
+			Profile::Query {
+				code,
+				input_path,
+				seconds,
+			} => {
+				let output_cap = cfg["output_bytes"].as_u64().unwrap_or(1 << 20) as usize;
+				command.extend([
+					"-c".into(),
+					"import json,sys; lines=[json.loads(l) for l in sys.stdin if l.strip()]; exec(sys.argv[1],{'journal':lambda: lines})".into(),
+					code,
+				]);
+				let file = tokio::fs::File::open(&input_path).await?;
+				let exec_res = kube
+					.exec_stream(
+						Exec {
+							pod: name.into(),
+							container: "execution".into(),
+							command,
+							input: vec![],
+							cap: output_cap,
+							deadline: Duration::from_secs(seconds.clamp(1, 600)),
+						},
+						Box::new(file),
+					)
+					.await;
+				ensure!(
+					matches!(exec_res.outcome, Outcome::Remote(s) if s.status.as_deref() == Some("Success")),
+					"journal evaluation execution unconfirmed"
+				);
 				guard.freeze().await?;
-				Ok(
-					json!({"status":"completed","stdout":STANDARD.encode(stdout),"writer_frozen":true,"termination_confirmed":true}),
-				)
+				Ok(json!({
+					"status": "completed",
+					"stdout": STANDARD.encode(&exec_res.stdout.data),
+					"truncated": exec_res.stdout.truncated,
+					"writer_frozen": true,
+					"termination_confirmed": true,
+					"files": [],
+				}))
 			}
-			Profile::Document { original, args } => {
-				execute(
+			Profile::Document {
+				input_path,
+				args,
+				outputs,
+				output_bytes,
+				seconds,
+				output_dir,
+				..
+			} => {
+				let file = tokio::fs::File::open(&input_path).await?;
+				let staged = kube
+					.exec_stream(
+						Exec {
+							pod: name.into(),
+							container: "stage".into(),
+							command: vec![
+								"sh".into(),
+								"-c".into(),
+								"cat > /references/original".into(),
+							],
+							input: vec![],
+							cap: 1024,
+							deadline: Duration::from_secs(120),
+						},
+						Box::new(file),
+					)
+					.await;
+				ensure!(
+					matches!(staged.outcome, Outcome::Remote(s) if s.status.as_deref() == Some("Success")),
+					"document input staging unconfirmed"
+				);
+				let mut doc_cmd = vec![
+					"python3".into(),
+					"-I".into(),
+					"-B".into(),
+					"-c".into(),
+					"import os,sys,resource; n=int(sys.argv[1]); resource.setrlimit(resource.RLIMIT_NPROC,(n,n)); os.execvp(sys.argv[2],sys.argv[2:])".into(),
+					processes.to_string(),
+				];
+				doc_cmd.extend(args);
+				let stdout = execute(
 					kube,
 					name,
-					"stage",
-					vec![
-						"sh".into(),
-						"-c".into(),
-						"cat > /references/original".into(),
-					],
-					original,
-					1024,
-					45,
+					"execution",
+					doc_cmd,
+					vec![],
+					usize::try_from(output_bytes)?.min(8 << 20),
+					seconds.clamp(1, 600),
 				)
 				.await?;
-				command.extend(args);
-				let stdout =
-					execute(kube, name, "execution", command, vec![], 1 << 20, 600).await?;
 				guard.freeze().await?;
-				let summary: V = serde_json::from_slice(&stdout)?;
-				ensure!(summary["state"].is_string(), "document result");
-				let mut budget = usize::try_from(resources.working_bytes)?.min(64 << 20);
-				let mut files = json!({});
-				for key in ["output", "outline"] {
-					if let Some(path) = summary[key].as_str() {
-						ensure!(
-							matches!(path, "page.png" | "outline.json" | "extracted.txt"),
-							"unexpected output file"
-						);
-						let data = guard.read(path, budget).await?;
-						budget -= data.len();
-						files[path] = json!(STANDARD.encode(data));
+				let mut budget =
+					usize::try_from(output_bytes)?.min(usize::try_from(resources.working_bytes)?);
+				crate::journal::mkdir(&output_dir)?;
+				let mut saved_files = Vec::new();
+				let mut candidates: Vec<String> = Vec::new();
+				if let Ok(summary) = serde_json::from_slice::<V>(&stdout) {
+					for key in ["output", "outline"] {
+						if let Some(p) = summary[key].as_str()
+							&& outputs.iter().any(|o| o == p)
+							&& !candidates.iter().any(|c| c == p)
+						{
+							candidates.push(p.to_owned());
+						}
 					}
 				}
-				Ok(
-					json!({"status":"completed","summary":summary,"files":files,"termination_confirmed":true}),
-				)
+				if candidates.is_empty() {
+					candidates = outputs;
+				}
+				use sha2::{Digest, Sha256};
+				for rel in candidates {
+					let Ok(data) = guard.read(&rel, budget).await else {
+						continue;
+					};
+					budget = budget.saturating_sub(data.len());
+					let object_id = Uuid::new_v4().to_string();
+					let file_digest = hex::encode(Sha256::digest(&data));
+					std::fs::write(output_dir.join(&object_id), &data)?;
+					saved_files.push(json!({
+						"path": rel,
+						"size": data.len(),
+						"digest": file_digest,
+						"object_id": object_id,
+					}));
+				}
+				Ok(json!({
+					"status": "completed",
+					"stdout": STANDARD.encode(&stdout),
+					"truncated": false,
+					"writer_frozen": true,
+					"termination_confirmed": true,
+					"files": saved_files,
+				}))
 			}
 		}
 	}
@@ -484,7 +584,15 @@ mod tests {
 	#[test]
 	fn journal_pod_has_no_writable_mount_or_host_authority() -> Result<()> {
 		let cfg = json!({"image":"runner","runtime_class":"runsc","cpu":1,"memory_bytes":1073741824,"working_bytes":4096,"temporary_bytes":4096});
-		let pod = manifest(&cfg, Uuid::new_v4(), &Profile::Query(vec![]))?;
+		let pod = manifest(
+			&cfg,
+			Uuid::new_v4(),
+			&Profile::Query {
+				code: String::new(),
+				input_path: std::path::PathBuf::new(),
+				seconds: 10,
+			},
+		)?;
 		let pod = serde_json::to_value(pod)?;
 		assert_eq!(pod["metadata"]["labels"]["aidash-journal"], "true");
 		let spec = &pod["spec"];

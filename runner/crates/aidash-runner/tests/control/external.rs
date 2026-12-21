@@ -98,3 +98,72 @@ async fn cancellation_fences_delayed_jobs() {
 	);
 	assert_eq!(server.call(JOBS, Some(&req)).await["status"], "cancelled");
 }
+
+#[tokio::test]
+async fn interactive_acp_permission_relay_delivers_answer_and_settles_completed() {
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	cluster
+		.interactive_permission
+		.store(true, std::sync::atomic::Ordering::SeqCst);
+	let server = Server::start(&cluster, root.path()).await;
+	let mut req = requests()[29]["body"].clone();
+	req["operation_id"] = json!(Uuid::new_v4());
+	req["job"]["permission_wait_seconds"] = json!(30);
+	let id = req["operation_id"].as_str().unwrap().to_owned();
+	let path = format!("{JOBS}/{id}");
+	assert_eq!(server.call(JOBS, Some(&req)).await["status"], "accepted");
+	// Wait until pending permission request appears on GET /v3/external-agent-jobs/{id}.
+	timeout(Duration::from_secs(5), async {
+		loop {
+			let job = server.call(&path, None).await;
+			if job["permissions"].as_array().is_some_and(|arr| {
+				arr.iter()
+					.any(|p| p["id"] == "perm-1" && p["state"] == "pending")
+			}) {
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.unwrap();
+	// Answer permission request.
+	let answered = server
+		.call(
+			&format!("{path}/permissions/perm-1"),
+			Some(&json!({"answer": "allow_once"})),
+		)
+		.await;
+	assert!(answered.get("permissions").is_none());
+	// Answering again conflicts.
+	assert_eq!(
+		server
+			.exchange(
+				&format!("{path}/permissions/perm-1"),
+				Some(&json!({"answer": "allow_once"})),
+			)
+			.await
+			.0,
+		409
+	);
+	// Job settles cleanly as completed (not uncertain) with the final reply separated from permission frames.
+	timeout(Duration::from_secs(5), async {
+		loop {
+			let job = server.call(&path, None).await;
+			if job["status"] == "completed" {
+				assert_eq!(job["reply"]["status"], "stopped");
+				assert_eq!(job["reply"]["reason"], "end_turn");
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.unwrap();
+	let sent = cluster.received_permission_answers.lock().unwrap();
+	assert_eq!(
+		sent.as_slice(),
+		&[r#"{"permission_answer":{"answer":"allow_once","id":"perm-1"}}"#]
+	);
+}

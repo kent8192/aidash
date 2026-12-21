@@ -107,6 +107,8 @@ fn routes(p: Plane) -> Router {
 		.route("/v3/{*path}", any(dispatch))
 		.layer(DefaultBodyLimit::max(2 << 20));
 	for path in [
+		"/v2/document-jobs",
+		"/v2/journal-eval/sessions/{id}/query",
 		"/v2/mcp/call",
 		"/v2/browser/call",
 		"/v3/tasks/{task}/mcp/call",
