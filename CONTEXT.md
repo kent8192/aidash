@@ -364,6 +364,10 @@ _Avoid_: session, job, execution (unqualified), container, Sprint (considered an
 What a Run is waiting for right now, such as a busy record, a reply or its Settle. It is shown while the Run waits and cleared when the Run moves on.
 _Avoid_: error, status (unqualified)
 
+**Intervention** (#1934):
+Work that cannot continue until someone acts. Aidash shows what is preventing progress, who can act and what they can do. An Intervention stays open until the problem is resolved or another decision replaces it.
+_Avoid_: blocker (unqualified), attention, stall, silent pause
+
 **Last Transient Error** (#1848):
 The most recent failure that Aidash retries on its own, such as a busy database record, shown as a fixed code. It never explains why a Run ended.
 _Avoid_: error (unqualified), failure reason
@@ -1482,8 +1486,8 @@ _Avoid_: finished, settling (as a Run status), pending
 What a finishing Run leaves for the Card Writer, asking it to Settle the Run's held work. It names who asked and with what authority. If that authority has been withdrawn by the time the Card Writer handles it, the work becomes Orphaned Work. Stops and cancellations inside a Card are requested the same way.
 _Avoid_: settlement job, settle event
 
-**Card Writer** (#1847; ADR 0222):
-Whoever currently holds the right to change one Card's team state. It handles that Card's Settle Requests one at a time, in the order they arrived. Other changes to the team state wait their turn instead of failing.
+**Card Writer** (#1847, #1934; ADR 0222):
+Whoever currently holds the right to change one Card's team state. It handles Settle Requests, stops and Interventions one at a time. Other changes to the team state wait their turn.
 _Avoid_: Conductor (the Agent that plans the Card), leader, owner (unqualified)
 
 **Finished** (ADRs 0197 and 0218):
