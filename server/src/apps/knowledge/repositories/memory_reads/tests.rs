@@ -772,6 +772,7 @@ async fn a_consumer_judges_a_recalled_fact_by_its_sources(
 
 #[rstest]
 #[case::at_limit(&[InvocationStatus::Completed, InvocationStatus::Completed], 3, None)]
+#[case::before_run_causes(&[], 3, None)]
 #[case::over_limit(&[InvocationStatus::Completed, InvocationStatus::Completed], 2, Some((Failure::Authority, MemoryCause::Bound)))]
 #[case::incomplete(&[InvocationStatus::Started], 2, Some((Failure::Invalidated, MemoryCause::Unavailable)))]
 #[tokio::test]
@@ -815,12 +816,18 @@ async fn run_effects_distinguish_exhausted_visits_from_incomplete_work(
 			.unwrap();
 	}
 	let mut lease = Lease::begin(&store, &actor, thread).await.unwrap();
+	let mut encoded = serde_json::to_string(&run).unwrap();
+	if effects.is_empty() {
+		encoded = encoded.replace(
+			r#""causes":{"current_wait":null,"last_transient_error":null,"terminal_cause":null}"#,
+			r#""error":null"#,
+		);
+		assert!(encoded.contains(r#""error":null,"lease_owner":null"#));
+	}
 	let evidence = Evidence::Run {
 		id: producer,
 		revision: run.revision,
-		digest: aidash_domain::semantic::indexing::content_digest(
-			&serde_json::to_string(&run).unwrap(),
-		),
+		digest: aidash_domain::semantic::indexing::content_digest(&encoded),
 	};
 	let fact = restore_fact(&mut lease, &bank, vec![evidence]).await;
 	lease.finish(Ok(())).await.unwrap();

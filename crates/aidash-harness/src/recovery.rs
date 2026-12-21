@@ -778,7 +778,14 @@ pub async fn recover(
 			.save(&current, token, "execution.failure_deferred_for_connection")
 			.await?;
 	} else {
-		let target = if current.control == RunControl::Cancelled {
+		// A could_not the Agent declared before this failure stays the cause,
+		// even if the save that would have recorded it is what failed.
+		if let Some(declared) = TerminalCause::declared(current.context.task_outcome.as_ref()) {
+			current.causes.end(declared);
+		}
+		let target = if current.causes.ended_by() == Some(TerminalKind::CouldNot) {
+			FailureTarget::Failed
+		} else if current.control == RunControl::Cancelled {
 			FailureTarget::Cancelled
 		} else if matches!(failure, ExecutionFailure::QueueLimit) {
 			FailureTarget::QueueLimit
@@ -797,11 +804,6 @@ pub async fn recover(
 			wake_at: now,
 			last_delivery_error: None,
 		}));
-		// A could_not the Agent declared before this failure stays the cause,
-		// even if the save that would have recorded it is what failed.
-		if let Some(declared) = TerminalCause::declared(current.context.task_outcome.as_ref()) {
-			current.causes.end(declared);
-		}
 		current.causes.end(match ending {
 			TerminalKind::Cancelled => TerminalCause::new(ending),
 			_ => TerminalCause::failed(ending, failure.message()),

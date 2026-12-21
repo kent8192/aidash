@@ -13097,6 +13097,7 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 		("ACTIVE", "THINKING", Some("provider timed out")),
 		("ACTIVE", "READY", Some("execution.queued")),
 		("ACTIVE", "COMPLETED", None),
+		("ACTIVE", "WAITING", Some("saved failure")),
 	]
 	.map(|(control, phase, error)| (Uuid::new_v4(), control, phase, error));
 	// Seed beside the Run triggers, which need a Task and a Thread this
@@ -13141,7 +13142,9 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 				control.into(),
 				"tenant".into(),
 				json!([]).into(),
-				json!({}).into(),
+				if phase == "WAITING" && control == "ACTIVE" {
+					json!({"state_version":1,"data":{"reason":"failure_delivery","target":"FAILED","wake_at":"2030-01-01T00:00:00Z","last_delivery_error":null},"recovery":{}})
+				} else {json!({})}.into(),
 				reinhardt::query::Value::String(error.map(|text| Box::new(text.to_owned()))).into(),
 			])
 			.to_string(PostgresQueryBuilder);
@@ -13178,10 +13181,40 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 		json!({}),
 		json!({}),
 		json!({}),
+		json!({"current_wait":{"kind":"delivery","detail":"saved failure"},"terminal_cause":{"kind":"harness_failure","detail":"saved failure"}}),
 	];
 	for ((id, control, phase, _), expected) in rows.iter().zip(expected) {
 		assert_eq!(causes(*id).await, expected, "{control} {phase}");
 	}
+
+	// Persist the same redacted Activation as the terminal receipt writer.
+	use aidash_domain::federation::execution::admission::{
+		Activation, REMOTE_WAIT_SENTENCE, RemoteExecutionControlState, RemoteExecutionPhase,
+	};
+	let id = rows[3].0;
+	let grant_id = Uuid::new_v4();
+	let activation = Activation {
+		grant_id,
+		admission_id: id,
+		run_id: id,
+		phase: RemoteExecutionPhase::Failed,
+		control: RemoteExecutionControlState::Active,
+		causes: serde_json::from_value::<aidash_domain::run_state::RunCauses>(causes(id).await)
+			.unwrap()
+			.redact(REMOTE_WAIT_SENTENCE),
+		semantic_reason: None,
+		context_reason: None,
+		summary_exhaustion: None,
+		declinable_call: None,
+	};
+	let mut seed = pool.begin().await.unwrap();
+	sqlx::query("SET LOCAL session_replication_role = replica")
+		.execute(&mut *seed)
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO authorization_remote_terminal_receipts (id,tenant,node,source_node,grant_id,activation) SELECT id,tenant,node,home_node,$2,$3 FROM task_executions WHERE id=$1")
+		.bind(id).bind(grant_id).bind(json!(activation)).execute(&mut *seed).await.unwrap();
+	seed.commit().await.unwrap();
 
 	let history =
 		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
@@ -13199,6 +13232,18 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 		.rollback_migrations(&[migration_in(&history, "execution", "0310_run_causes")])
 		.await
 		.unwrap();
+	let receipt: Value = sqlx::query_scalar(
+		"SELECT activation FROM authorization_remote_terminal_receipts WHERE id=$1",
+	)
+	.bind(id)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(
+		receipt,
+		json!({"grant_id":grant_id,"admission_id":id,"run_id":id,
+		"phase":"FAILED","control":"ACTIVE","semantic_reason":null,"error":REMOTE_WAIT_SENTENCE})
+	);
 	for &(id, control, phase, error) in &rows[..5] {
 		let select = Query::select()
 			.column(Alias::new("error"))
