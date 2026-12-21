@@ -32,7 +32,7 @@ const PILOT_TAINT_NAMESPACE: Uuid = Uuid::from_u128(0x2075_003b_0000_7000_8000_0
 /// Result of reading settled deliverable bytes outside any DB transaction under
 /// the intended consumer's authority (never host-admin BlobStore reads).
 #[derive(Debug, Clone)]
-pub(crate) enum PilotReadOutcome {
+pub enum PilotReadOutcome {
 	/// Consumer read the exact deliverable bytes under consumer authority.
 	Bytes(Vec<u8>),
 	/// Confirmed missing expected deliverable output (repairable, no taint).
@@ -47,7 +47,7 @@ pub(crate) enum PilotReadOutcome {
 /// Port executing consumer-authority byte reads strictly outside open DB
 /// transactions (ADR 0219 / ADR 0234 / ADR 0238 Section 4).
 #[async_trait::async_trait]
-pub(crate) trait ConsumerAuthorityReader: Send + Sync {
+pub trait ConsumerAuthorityReader: Send + Sync {
 	async fn read_under_consumer_authority(
 		&self,
 		deliverable_id: DeliverableId,
@@ -58,7 +58,7 @@ pub(crate) trait ConsumerAuthorityReader: Send + Sync {
 
 /// Production Drive reader enforcing the intended consumer's `Access` grant in
 /// a short read transaction, closing it before reading bytes from BlobStore.
-pub(crate) struct DriveConsumerAuthorityReader {
+pub struct DriveConsumerAuthorityReader {
 	store: Store,
 	consumer_identity: SubjectIdentity,
 	node: NodeName,
@@ -67,7 +67,7 @@ pub(crate) struct DriveConsumerAuthorityReader {
 }
 
 impl DriveConsumerAuthorityReader {
-	pub(crate) fn new(
+	pub fn new(
 		store: Store,
 		consumer_identity: SubjectIdentity,
 		node: NodeName,
@@ -180,7 +180,7 @@ impl ConsumerAuthorityReader for DriveConsumerAuthorityReader {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct PilotVerificationRequest {
+pub struct PilotVerificationRequest {
 	pub root_thread_id: Uuid,
 	pub queue_name: String,
 	pub item_id: String,
@@ -192,7 +192,7 @@ pub(crate) struct PilotVerificationRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum PilotVerificationStepResult {
+pub enum PilotVerificationStepResult {
 	Verified {
 		receipt: ConsumerReceipt,
 	},
@@ -289,7 +289,7 @@ pub(crate) async fn notify_pilot_progress_if_needed(
 /// Verify one settled pilot deliverable outside any DB transaction under
 /// consumer authority, then re-check `config_generation` and commit in a short
 /// write transaction (ADR 0219, ADR 0234, ADR 0238 Section 4).
-pub(crate) async fn verify_pilot_delivery_outside_tx(
+pub async fn verify_pilot_delivery_outside_tx(
 	f: &Federation,
 	identity: &SubjectIdentity,
 	request: &PilotVerificationRequest,
@@ -741,7 +741,7 @@ pub(crate) async fn verify_pilot_delivery_outside_tx(
 /// Record an explicit Conductor Pilot Gate waiver bound to the live
 /// `config_generation` with a validated [`NonEmptyReason`].
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn waive_pilot_gate(
+pub async fn waive_pilot_gate(
 	f: &Federation,
 	identity: &SubjectIdentity,
 	root_thread_id: Uuid,

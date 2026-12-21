@@ -707,3 +707,209 @@ async fn conducted_hub_near_budget_stores_reference_only_idempotently_and_maps_r
 		BoundaryFailure::Context(ContextFailureCode::RecipientInputLimit)
 	);
 }
+
+#[rstest]
+#[tokio::test]
+async fn drive_consumer_authority_reader_handles_missing_and_authorized_files(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	std::thread::Builder::new()
+		.stack_size(16 * 1024 * 1024)
+		.spawn(move || {
+			tokio::runtime::Builder::new_current_thread()
+				.enable_all()
+				.build()
+				.unwrap()
+				.block_on(async move {
+					use aidash_application::ports::blob_store::BlobStore as _;
+					use aidash_integrations::blob_store::LocalBlobStore;
+					use reinhardt::db::{
+						backends::TransactionExecutor as _, orm::execution::convert_values,
+					};
+
+					let mut env = FixtureEnv::new(&database, "pilot-drive-reader").await;
+					let tempdir = tempfile::tempdir().unwrap();
+					let blobs = Arc::new(LocalBlobStore::new(tempdir.path()).unwrap());
+					env.store.capabilities = env
+						.store
+						.capabilities
+						.clone()
+						.with_blob_store(blobs.clone());
+
+					let expected_bytes = b"authorized drive deliverable bytes";
+					let streamed = blobs
+						.put_stream(
+							&env.tenant,
+							Box::pin(std::io::Cursor::new(expected_bytes.to_vec())),
+						)
+						.await
+						.unwrap();
+					assert_eq!(streamed.size, expected_bytes.len() as u64);
+
+					let (
+						f,
+						card_thread,
+						root_task,
+						deliverable_id,
+						_expected_digest,
+						config_gen,
+						delivery_id,
+					) = seed_pilot_card(&env, expected_bytes, 15).await;
+
+					// Seed Drive, version 1 (no run_id so consumer read passes producer_readable),
+					// and one entry at "out/result.txt" while leaving "out/missing.txt" absent.
+					let now = Utc::now();
+					let drive_id = Uuid::new_v4();
+					let mut tx = env.begin().await;
+					let (sql, values) = Query::insert()
+						.into_table(Alias::new("drives"))
+						.columns(["id", "tenant", "node", "closed", "head"].map(Alias::new))
+						.values_panic([
+							reinhardt::query::Value::from(drive_id),
+							env.tenant.clone().into(),
+							env.node.as_str().into(),
+							false.into(),
+							1_i64.into(),
+						])
+						.build(PostgresQueryBuilder);
+					tx.execute(&sql, convert_values(values)).await.unwrap();
+					let (sql, values) = Query::insert()
+						.into_table(Alias::new("drive_versions"))
+						.columns(
+							[
+								"id",
+								"tenant",
+								"drive_id",
+								"version",
+								"author",
+								"created_at",
+								"change_count",
+							]
+							.map(Alias::new),
+						)
+						.values_panic([
+							reinhardt::query::Value::from(Uuid::new_v4()),
+							env.tenant.clone().into(),
+							drive_id.into(),
+							1_i64.into(),
+							"alice".into(),
+							now.into(),
+							1_i64.into(),
+						])
+						.build(PostgresQueryBuilder);
+					tx.execute(&sql, convert_values(values)).await.unwrap();
+					let (sql, values) = Query::insert()
+						.into_table(Alias::new("drive_entries"))
+						.columns(
+							[
+								"id",
+								"tenant",
+								"drive_id",
+								"path",
+								"digest",
+								"size",
+								"media_type",
+								"added_in_version",
+								"indexed",
+							]
+							.map(Alias::new),
+						)
+						.values_panic([
+							reinhardt::query::Value::from(Uuid::new_v4()),
+							env.tenant.clone().into(),
+							drive_id.into(),
+							"out/result.txt".into(),
+							streamed.digest.to_string().into(),
+							(expected_bytes.len() as i64).into(),
+							"text/plain".into(),
+							1_i64.into(),
+							false.into(),
+						])
+						.build(PostgresQueryBuilder);
+					tx.execute(&sql, convert_values(values)).await.unwrap();
+					tx.commit().await.unwrap();
+
+					let authority = VerificationAuthority::IntendedConsumerRole {
+						role: "collector".into(),
+					};
+
+					// 1. Missing Drive path -> MissingExpectedOutput -> RepairableFailure (no taint).
+					let missing_reader = DriveConsumerAuthorityReader::new(
+						env.store.clone(),
+						env.bob.clone(),
+						env.node.clone(),
+						"out/missing.txt",
+						Some(1),
+					);
+					let missing = verify_pilot_delivery_outside_tx(
+						&f,
+						&env.bob,
+						&PilotVerificationRequest {
+							root_thread_id: card_thread,
+							queue_name: "bulk-ocr".into(),
+							item_id: "item-0001".into(),
+							delivery_ref: Some(delivery_id),
+							deliverable_id,
+							expected_config_generation: config_gen,
+							authority: authority.clone(),
+							now,
+						},
+						&missing_reader,
+					)
+					.await
+					.unwrap();
+					assert!(matches!(
+						missing,
+						PilotVerificationStepResult::RepairableFailure {
+							attempts: 1,
+							taint_recorded: false,
+							intervention: None,
+						}
+					));
+					{
+						let mut tx = env.begin().await;
+						let graph = lineage::load_graph_in(tx.as_mut(), &env.tenant, root_task)
+							.await
+							.unwrap();
+						assert!(
+							graph.taints().is_empty(),
+							"MissingExpectedOutput must not record Deliverable Taint"
+						);
+					}
+
+					// 2. Authorized Drive file read -> Bytes -> Verified with ConsumerVerified binding.
+					let ok_reader = DriveConsumerAuthorityReader::new(
+						env.store.clone(),
+						env.bob.clone(),
+						env.node.clone(),
+						"out/result.txt",
+						Some(1),
+					);
+					let verified = verify_pilot_delivery_outside_tx(
+						&f,
+						&env.bob,
+						&PilotVerificationRequest {
+							root_thread_id: card_thread,
+							queue_name: "bulk-ocr".into(),
+							item_id: "item-0001".into(),
+							delivery_ref: Some(delivery_id),
+							deliverable_id,
+							expected_config_generation: config_gen,
+							authority,
+							now: now + Duration::seconds(1),
+						},
+						&ok_reader,
+					)
+					.await
+					.unwrap();
+					assert!(matches!(
+						verified,
+						PilotVerificationStepResult::Verified { .. }
+					));
+				});
+		})
+		.unwrap()
+		.join()
+		.unwrap();
+}

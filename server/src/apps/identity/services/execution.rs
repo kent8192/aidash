@@ -68,6 +68,16 @@ pub mod taint {
 		access.finish(result).await
 	}
 }
+
+/// Public Pilot Gate consumer-authority verification and waiver entry points
+/// (ADR 0238 Section 4, #1846, #1849).
+pub mod pilot {
+	pub use super::conductor::work_queues::pilot::{
+		ConsumerAuthorityReader, DriveConsumerAuthorityReader, PilotReadOutcome,
+		PilotVerificationRequest, PilotVerificationStepResult, verify_pilot_delivery_outside_tx,
+		waive_pilot_gate,
+	};
+}
 use super::{access::Access, catalog, identity::SubjectIdentity};
 use crate::apps::identity::repositories::execution::Grant;
 use crate::{

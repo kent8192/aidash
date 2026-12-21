@@ -444,7 +444,7 @@ pub(crate) async fn apply_replace_in(
 /// Record a confirmed SHA-256 digest mismatch taint against one
 /// [`DeliverableId`] idempotently by `source_event_id` (ADR 0238 Section 4).
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn record_digest_mismatch_taint_in(
+pub async fn record_digest_mismatch_taint_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	root_task_id: Uuid,
@@ -479,7 +479,7 @@ pub(crate) async fn record_digest_mismatch_taint_in(
 
 /// Resolve immutable settled Deliverable references directly from
 /// `workspace_deliverable_lineage_events` without volatile scratch reads (#1344).
-pub(crate) async fn resolve_settled_deliverable_refs_in(
+pub async fn resolve_settled_deliverable_refs_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	root_task_id: Uuid,
