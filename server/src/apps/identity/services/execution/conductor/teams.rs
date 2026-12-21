@@ -1565,10 +1565,13 @@ async fn deliver(
 	Ok(dispatch)
 }
 
-/// Nothing is left to do in the team: no participant holds unfinished work and
-/// its Work Queues are settled. A Running Task Plan entry reads Finished then.
+/// Nothing is left to do in the team: no participant holds unfinished work,
+/// its Work Queues are settled, and no Conductor Request it routed still owes
+/// a decision or a delivery (ADR 0240). A Running Task Plan entry reads
+/// Finished then.
 pub(super) fn is_settled(state: &Saved) -> bool {
 	work_queues::settled(&state.document, &state.runtime)
+		&& !state.state.has_outstanding_conductor_requests()
 		&& state.runtime.pending_nodes.is_empty()
 		&& state.state.pending_nodes.is_empty()
 		&& state.runtime.work.is_empty()
@@ -3080,6 +3083,7 @@ async fn participate_inner(
 						from: who.clone(),
 						proposal,
 						reason: text.into(),
+						request_id: None,
 					}),
 					key.clone(),
 					Some(run.task_id),
@@ -3368,6 +3372,8 @@ async fn participate_inner(
 			from: who.clone(),
 			message: request.ok_or(Error::Forbidden)?,
 			reason: text.into(),
+			request_id: None,
+			item: None,
 		},
 		_ => return Err(Error::Forbidden),
 	};
@@ -3380,6 +3386,7 @@ async fn participate_inner(
 			chrono::Utc::now(),
 			topology::journal::AdmissionPolicy {
 				keyed_asks: f.store.keyed_asks_enabled(),
+				..Default::default()
 			},
 		)
 		.await?;

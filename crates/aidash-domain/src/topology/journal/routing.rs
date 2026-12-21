@@ -14,6 +14,25 @@ impl State {
 				}
 				&self.queue_item(queue, item)?.entry
 			}
+			// An item-internal Participant writes only under its item attempt
+			// (ADR 0240 §1), never under the Subnode's own members.
+			Change::Routed(
+				Route::TopologyRequested {
+					from,
+					item: Some(scope),
+					..
+				}
+				| Route::ConductorAsked {
+					from,
+					item: Some(scope),
+					..
+				},
+			) => {
+				if self.stopped.is_some() {
+					return Err(Refusal::Stopped);
+				}
+				return self.authorize_item_sender(scope, from, event.sender_task);
+			}
 			Change::Routed(Route::PersonNote { from: Some(id), .. }) => {
 				return if event.sender_task.is_none()
 					&& self.document()?.participants.iter().any(
@@ -31,6 +50,7 @@ impl State {
 				| Route::Progress { from, .. }
 				| Route::PlanProposed { from, .. }
 				| Route::TopologyRequested { from, .. }
+				| Route::ConductorAsked { from, .. }
 				| Route::Answered {
 					from,
 					node_task: None,
@@ -53,8 +73,31 @@ impl State {
 			.iter()
 			.find(|p| p.id() == id)
 			.ok_or(Refusal::Unlinked)?;
+		// A route carrying a Conductor Request is scoped to its origin seat: a
+		// member writes it as itself, an item Participant under its item
+		// attempt (handled above). A person asks only through Topology
+		// Requests, since a Conductor Question comes from a Participant Run.
+		let carries_request = matches!(
+			&event.change,
+			Change::Routed(
+				Route::ConductorAsked { .. }
+					| Route::TopologyRequested {
+						request_id: Some(_),
+						..
+					} | Route::PlanProposed {
+					request_id: Some(_),
+					..
+				}
+			)
+		);
 		if matches!(participant, Participant::Person { .. }) {
-			return Ok(());
+			return if matches!(event.change, Change::Routed(Route::ConductorAsked { .. })) {
+				Err(Refusal::Invalid(
+					"Only a Participant asks a Conductor Question".into(),
+				))
+			} else {
+				Ok(())
+			};
 		}
 		let task = event.sender_task.ok_or(Refusal::StaleHolder)?;
 		if self
@@ -64,6 +107,9 @@ impl State {
 		{
 			return Ok(());
 		}
+		if carries_request {
+			return Err(Refusal::StaleHolder);
+		}
 		let current = self.queues.values().any(|queue| {
 			queue.state.items.values().any(|item| {
 				item.entry == *id
@@ -72,6 +118,47 @@ impl State {
 			})
 		});
 		current.then_some(()).ok_or(Refusal::StaleHolder)
+	}
+
+	/// The sender is the running item attempt's entry Task, or the live Task
+	/// bound to that seat inside the attempt.
+	fn authorize_item_sender(
+		&self,
+		scope: &ItemScope,
+		from: &str,
+		sender: Option<Uuid>,
+	) -> Result<(), Refusal> {
+		let task = sender.ok_or(Refusal::StaleHolder)?;
+		let queue = self.queues.get(&scope.queue).ok_or(Refusal::UnknownQueue)?;
+		if queue.state.stopped {
+			return Err(Refusal::Stopped);
+		}
+		let row = queue
+			.state
+			.items
+			.get(&scope.item)
+			.ok_or(Refusal::UnknownItem)?;
+		if row.status != QueueItemStatus::Running || row.attempts != scope.attempt {
+			return Err(Refusal::StaleHolder);
+		}
+		if row.entry == from && row.child_task_id == Some(task) {
+			return Ok(());
+		}
+		let seat = queue
+			.attempts
+			.get(&scope.item)
+			.and_then(|attempts| attempts.get(&scope.attempt))
+			.and_then(|attempt| attempt.participants.get(from));
+		let live = match seat {
+			Some(seat) => seat.task == task && !seat.ended && !seat.status.is_terminal(),
+			// A legacy snapshot binds seats only in the execution.
+			None => queue
+				.executions
+				.get(&scope.item)
+				.and_then(|exec| exec.participants.get(from))
+				.is_some_and(|seat| seat.task == task && !seat.status.is_terminal()),
+		};
+		live.then_some(()).ok_or(Refusal::StaleHolder)
 	}
 
 	pub(super) fn replace(
@@ -190,10 +277,15 @@ impl State {
 	) -> Result<Vec<Notice>, Refusal> {
 		let doc = &self.topology.as_ref().ok_or(Refusal::Unlinked)?.document;
 		let from = match route {
-			Route::HandedOff { .. } | Route::PersonNote { .. } => None,
+			Route::HandedOff { .. }
+			| Route::PersonNote { .. }
+			// Sender authorization already checked the item seat.
+			| Route::TopologyRequested { item: Some(_), .. }
+			| Route::ConductorAsked { item: Some(_), .. } => None,
 			Route::Progress { from, .. }
 			| Route::PlanProposed { from, .. }
 			| Route::TopologyRequested { from, .. }
+			| Route::ConductorAsked { from, .. }
 			| Route::Asked { from, .. }
 			| Route::Passed { from, .. }
 			| Route::Answered { from, .. }
@@ -253,6 +345,7 @@ impl State {
 				from,
 				proposal,
 				reason,
+				..
 			} => Ok(vec![Notice {
 				recipient: None,
 				messages: vec![format!(
@@ -263,10 +356,38 @@ impl State {
 				from,
 				message,
 				reason,
+				item,
+				..
 			} => Ok(vec![Notice {
 				recipient: None,
-				messages: vec![format!("Topology Request {message} from {from}: {reason}")],
+				messages: vec![match item {
+					None => format!("Topology Request {message} from {from}: {reason}"),
+					Some(scope) => format!(
+						"Topology Request {message} from {from} in {}/{} attempt {}: {reason}",
+						scope.queue, scope.item, scope.attempt
+					),
+				}],
 			}]),
+			Route::ConductorAsked {
+				from,
+				request_id,
+				text,
+				item,
+			} => {
+				if text.trim().is_empty() {
+					return Err(invalid("Write the question for the Conductor"));
+				}
+				Ok(vec![Notice {
+					recipient: None,
+					messages: vec![match item {
+						None => format!("Conductor Question {request_id} from {from}: {text}"),
+						Some(scope) => format!(
+							"Conductor Question {request_id} from {from} in {}/{} attempt {}: {text}",
+							scope.queue, scope.item, scope.attempt
+						),
+					}],
+				}])
+			}
 			Route::NoteRead { participant, .. } => {
 				if self.work.unfinished(participant) {
 					return Err(invalid("Participant still has work to return"));
@@ -353,8 +474,12 @@ impl State {
 					if let Some(m) = self.members.get_mut(from) {
 						m.returned = true;
 					}
+					let awaiting = self.members_awaiting_conductor();
 					for (id, m) in &mut self.members {
-						if m.waiting_for_reply && self.work.waiting_for(id).is_empty() {
+						if m.waiting_for_reply
+							&& self.work.waiting_for(id).is_empty()
+							&& !awaiting.contains(&(id.clone(), m.task))
+						{
 							m.waiting_for_reply = false;
 						}
 					}

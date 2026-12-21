@@ -110,6 +110,9 @@ fn send(change: &Change) -> Option<(&str, &'static str, &str, Option<String>)> {
 		Change::Routed(Route::TopologyRequested { from, reason, .. }) => {
 			(from, "topology_request", reason, None)
 		}
+		Change::Routed(Route::ConductorAsked { from, text, .. }) => {
+			(from, "conductor_question", text, None)
+		}
 		Change::NodeQuestionAnswered {
 			from,
 			question,
@@ -133,7 +136,10 @@ impl State {
 		self.authorize_sender(event)?;
 		if matches!(
 			event.change,
-			Change::WorkMigrated { .. } | Change::MemberRestarted { .. } | Change::NodeMigration(_)
+			Change::WorkMigrated { .. }
+				| Change::MemberRestarted { .. }
+				| Change::NodeMigration(_)
+				| Change::ConductorRequestStaged { .. }
 		) && event.sender_task.is_some()
 		{
 			return Err(Refusal::StaleHolder);
@@ -153,6 +159,9 @@ impl State {
 			return Err(Refusal::SendHeld);
 		}
 		let (notices, effects) = self.transition(&event.change, event.at)?;
+		// A held send was refused above, so it never opens a request.
+		self.open_conductor_request(event)?;
+		self.close_ended_conductor_requests();
 		// A queued pass reaches its recipients only after a successful verdict.
 		// Compare the submitted text, excluding the generated manifest.
 		let delivered = if let Change::QueueDelivered { queue, item, .. } = &event.change {

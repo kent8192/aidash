@@ -374,6 +374,7 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 				from: "lead".into(),
 				proposal: Uuid::new_v4(),
 				reason: "Review the same proposal".into(),
+				request_id: None,
 			})
 		};
 		let repeated_hold = script.len() as u64 + 3;
@@ -435,6 +436,7 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 					from: "lead".into(),
 					proposal: Uuid::new_v4(),
 					reason: "Review the plan".into(),
+					request_id: None,
 				}),
 			),
 			(None, handoff()),
@@ -1329,7 +1331,10 @@ async fn keyed_asks_rollout_gate_controls_persisted_ids_and_restart_transition(
 			&mut *tx,
 			keyed_cmd,
 			None,
-			AdmissionPolicy { keyed_asks: true },
+			AdmissionPolicy {
+				keyed_asks: true,
+				..Default::default()
+			},
 		)
 		.await
 		.unwrap()

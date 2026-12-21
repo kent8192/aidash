@@ -1,6 +1,7 @@
 //! The event stream of one Subnode (ADR 0197). The storage key scopes every
 //! sequence to that Subnode. A Card supplies the trace across all its streams.
 use super::{QueueItemSpec, Topology, team::Work, work_queue::*};
+use crate::conductor_request::{ConductorRequestId, ConductorRequestKind, ItemScope, RequestStage};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -71,20 +72,42 @@ pub enum Route {
 		named: Vec<String>,
 		text: String,
 	},
+	/// A Task Plan proposal under review. `request_id` links the Conductor
+	/// Request that only the Proposal's own transitions close (ADR 0240 §3).
+	/// Events written before the Conductor Request contract have none.
 	PlanProposed {
 		from: String,
 		proposal: Uuid,
 		reason: String,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		request_id: Option<ConductorRequestId>,
 	},
 	Progress {
 		from: String,
 		result: String,
 		text: String,
 	},
+	/// A Topology Request (ADR 0240 §1). `request_id` names the blocking
+	/// Conductor Request the host admitted; events written before that
+	/// contract have none and never open one on replay. `item` scopes a
+	/// sender inside a Work Queue item attempt.
 	TopologyRequested {
 		from: String,
 		message: Uuid,
 		reason: String,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		request_id: Option<ConductorRequestId>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		item: Option<ItemScope>,
+	},
+	/// A Conductor Question (`conductor_ask`, ADR 0240 §1). It exists only
+	/// under the Conductor Request contract, so it always names its request.
+	ConductorAsked {
+		from: String,
+		request_id: ConductorRequestId,
+		text: String,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		item: Option<ItemScope>,
 	},
 	NoteRead {
 		participant: String,
@@ -436,6 +459,12 @@ pub enum Change {
 		kind: EndKind,
 		id: Uuid,
 	},
+	/// The Card Writer mirrors a Conductor Request's lifecycle stage into the
+	/// Subnode that routed it (ADR 0240 §1). Host-only.
+	ConductorRequestStaged {
+		request_id: ConductorRequestId,
+		stage: RequestStage,
+	},
 	Refused(Refusal),
 }
 
@@ -569,6 +598,10 @@ pub enum Refusal {
 	DuplicateTask,
 	Ended,
 	UnresolvedVersion,
+	/// No Conductor Request with this ID was routed through this Subnode.
+	UnknownConductorRequest,
+	/// A blocking Conductor Request or its delivery is still owed (ADR 0240).
+	ConductorRequestsOpen,
 	Invalid(String),
 }
 
@@ -839,6 +872,10 @@ pub struct State {
 	lifted: BTreeSet<String>,
 	#[serde(default)]
 	last_hold: u64,
+	/// Conductor Requests this Subnode routed, mirroring the Card ledger's
+	/// stage (ADR 0240 §1). Rebuilt from the Journal on replay.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub conductor_requests: BTreeMap<ConductorRequestId, ConductorRequestRef>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -849,11 +886,13 @@ pub struct CostAttribution {
 	pub model: crate::registry::EntityRef,
 }
 
+mod conductor_requests;
 mod effects;
 mod lifecycle;
 mod queues;
 mod routing;
 mod send_hold;
+pub use conductor_requests::ConductorRequestRef;
 pub use effects::Effect;
 use send_hold::SendCount;
 pub use send_hold::{HoldReason, LiftBy, SendHold};
@@ -886,12 +925,19 @@ pub enum Decision {
 	Duplicate,
 }
 
-/// Compatibility switch for two-phase keyed Ask rollout (ADR 0239).
-/// Defaults to phase 1 (`keyed_asks = false`): readers accept both keyed and
-/// legacy plain Asks while new admissions stay unkeyed until phase 2 is enabled.
+/// Compatibility switches for two-phase rollouts. Both default to phase 1:
+/// readers accept the new shapes while new admissions keep writing the old
+/// ones until the writer is activated.
+///
+/// - `keyed_asks` (ADR 0239): admit keyed Asks.
+/// - `conductor_requests` (ADR 0240 §8): admit routes that carry a Conductor
+///   Request ID, Conductor Questions, Work Queue item senders and stage
+///   records. Until then a Topology Request or Proposal is admitted without
+///   an ID, exactly as before.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AdmissionPolicy {
 	pub keyed_asks: bool,
+	pub conductor_requests: bool,
 }
 
 /// The Topology is the last resolved document in state, or the document
@@ -936,8 +982,11 @@ pub fn decide_with(
 			*request_id = None;
 		}
 	}
+	let admitted = conductor_requests::admit(&mut event.change, policy);
 	let result = if state.sequence != command.expected_sequence {
 		Err(Refusal::StaleHolder)
+	} else if let Err(reason) = admitted {
+		Err(reason)
 	} else {
 		let mut next = state.clone();
 		next.apply_transition(&event)
@@ -1095,6 +1144,7 @@ impl State {
 			&& self.ends_unconfirmed.is_empty()
 			&& self.deferred_stops.is_empty()
 			&& !self.has_waiting_for_reply()
+			&& !self.has_outstanding_conductor_requests()
 	}
 
 	pub fn unconfirmed_ends(&self) -> &[UnconfirmedEnd] {
@@ -1273,6 +1323,8 @@ impl State {
 				m.receives_node_inputs = false;
 				m.waiting_for_reply = false;
 				m.pending.clear();
+				// The same seat continues the same work, so its requests follow it.
+				self.reassign_conductor_requests(participant, *previous, *task);
 				self.member_runs.insert(
 					*run,
 					RunRecord {
@@ -1396,6 +1448,10 @@ impl State {
 			}
 			// Only progress can carry metadata past a stop (ADR 0218).
 			ItemsAdvanced(progress) => self.advance_items(progress, now)?,
+			// A stopped Subnode still records how its requests closed.
+			ConductorRequestStaged { request_id, stage } => {
+				self.stage_conductor_request(*request_id, stage)?;
+			}
 			_ if self.stopped.is_some() => return Err(Refusal::Stopped),
 			WorkMigrated { record, document } => {
 				if self.topology.is_none()
@@ -1469,6 +1525,10 @@ impl State {
 			ParticipantLeft { participant } => {
 				if self.work.unfinished(participant) {
 					return Err(Refusal::Invalid("Participant has unfinished work".into()));
+				}
+				// Leaving would close a request implicitly; resolve or stop it first.
+				if self.member_awaits_conductor(participant) {
+					return Err(Refusal::ConductorRequestsOpen);
 				}
 				self.inactive_participants.insert(participant.clone());
 				self.clear_send_history(participant);
@@ -1873,12 +1933,16 @@ impl State {
 			}
 			record.ended_phase = Some(phase);
 			self.confirm_end(EndKind::Run, run);
+			let awaiting = self.members_awaiting_conductor();
 			for (id, member) in &mut self.members {
 				if member.task == task && member.run == Some(run) {
 					member.run_ended = true;
+					// A Run that ends while its Conductor Request is outstanding
+					// is waiting for a reply, like one with an open Ask.
 					if phase == crate::RunPhase::Completed
 						&& !member.stopped && self.stopped.is_none()
-						&& !self.work.waiting_for(id).is_empty()
+						&& (!self.work.waiting_for(id).is_empty()
+							|| awaiting.contains(&(id.clone(), task)))
 					{
 						member.waiting_for_reply = true;
 					}
@@ -1942,6 +2006,12 @@ impl State {
 			.get(&item_id)
 			.map(|exec| exec.open_requests.clone())
 			.unwrap_or_default();
+		let awaiting_conductor = conductor_requests::item_seats_awaiting(
+			&self.conductor_requests,
+			&q_name,
+			&item_id,
+			attempt_num,
+		);
 		for (seat, part) in &mut attempt_rec.participants {
 			if part.task == task && part.run == Some(run) {
 				// Failure delivery can classify the seat before acknowledging its Run.
@@ -1951,7 +2021,8 @@ impl State {
 				}
 				let has_open_ask = open_requests
 					.iter()
-					.any(|req| req.asker == *seat && req.asker_task == task);
+					.any(|req| req.asker == *seat && req.asker_task == task)
+					|| awaiting_conductor.contains(&(seat.clone(), task));
 				if phase == crate::RunPhase::Completed && !stopped && !item_terminal && has_open_ask
 				{
 					part.waiting_for_reply = true;

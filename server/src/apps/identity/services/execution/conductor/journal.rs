@@ -915,6 +915,7 @@ impl Saved {
 				EffectPolicy::Return,
 				journal::AdmissionPolicy {
 					keyed_asks: store.keyed_asks_enabled(),
+					..Default::default()
 				},
 			)
 			.await?;

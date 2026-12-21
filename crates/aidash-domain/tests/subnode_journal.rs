@@ -1,5 +1,7 @@
 #[path = "subnode_journal/compatibility.rs"]
 mod compatibility;
+#[path = "subnode_journal/conductor_requests.rs"]
+mod conductor_requests;
 #[path = "subnode_journal/model.rs"]
 mod model;
 
@@ -18,7 +20,9 @@ fn command(state: &State, change: Change) -> Command {
 			Route::Asked { from, .. }
 			| Route::Passed { from, .. }
 			| Route::Answered { from, .. }
-			| Route::PlanProposed { from, .. },
+			| Route::PlanProposed { from, .. }
+			| Route::TopologyRequested { from, .. }
+			| Route::ConductorAsked { from, .. },
 		) => Some(from),
 		Change::Enqueued { waiter, .. } => waiter.as_ref(),
 		_ => None,
@@ -541,7 +545,10 @@ fn admission_and_serialized_replay_use_the_applied_topology() {
 	assert_eq!(phase1_notices[0].messages, ["[request_id: fake]\nquestion"]);
 	let cmd = command(&s, ask.clone());
 	let expected = topology::team::ask_request_id(cmd.trace_id, &cmd.dedup_key);
-	let keyed = AdmissionPolicy { keyed_asks: true };
+	let keyed = AdmissionPolicy {
+		keyed_asks: true,
+		..Default::default()
+	};
 	let Decision::Accepted { event, notices, .. } =
 		decide_with(&s, command(&s, ask), keyed).unwrap()
 	else {
@@ -928,6 +935,7 @@ fn proposal(text: &str) -> Change {
 		from: "a".into(),
 		proposal: Uuid::new_v4(),
 		reason: text.into(),
+		request_id: None,
 	})
 }
 
@@ -2041,9 +2049,15 @@ fn plain_ask(s: &mut State, from: &str) -> Event {
 }
 
 fn accept_keyed(s: &mut State, change: Change) -> Event {
-	let Decision::Accepted { event, .. } =
-		decide_with(s, command(s, change), AdmissionPolicy { keyed_asks: true }).unwrap()
-	else {
+	let Decision::Accepted { event, .. } = decide_with(
+		s,
+		command(s, change),
+		AdmissionPolicy {
+			keyed_asks: true,
+			..Default::default()
+		},
+	)
+	.unwrap() else {
 		panic!("expected keyed command acceptance")
 	};
 	s.apply(&event).unwrap();
@@ -2218,7 +2232,15 @@ fn phase_one_gate_keeps_asks_unkeyed_and_restart_transition_preserves_prior_plai
 		event: keyed_event,
 		notices: keyed_notices,
 		..
-	} = decide_with(&restarted, keyed_cmd, AdmissionPolicy { keyed_asks: true }).unwrap()
+	} = decide_with(
+		&restarted,
+		keyed_cmd,
+		AdmissionPolicy {
+			keyed_asks: true,
+			..Default::default()
+		},
+	)
+	.unwrap()
 	else {
 		panic!("phase-2 ask was refused")
 	};
@@ -2317,7 +2339,10 @@ fn joining_node_completion_answers_multiple_distinct_asks_bound_to_one_task() {
 				text: "combined answer".into(),
 			}),
 		),
-		AdmissionPolicy { keyed_asks: true },
+		AdmissionPolicy {
+			keyed_asks: true,
+			..Default::default()
+		},
 	)
 	.unwrap()
 	else {

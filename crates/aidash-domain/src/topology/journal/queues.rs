@@ -744,6 +744,14 @@ impl State {
 		outcome: &Outcome,
 		now: DateTime<Utc>,
 	) -> Result<Vec<Effect>, Refusal> {
+		// Completing the item would strand a Participant still waiting on the
+		// Conductor (ADR 0240). Any other outcome ends the attempt, which
+		// closes its requests as origin-ended.
+		if matches!(outcome, Outcome::Completed { .. })
+			&& self.item_awaits_conductor(queue_name, item)
+		{
+			return Err(Refusal::ConductorRequestsOpen);
+		}
 		let q = self
 			.queues
 			.get_mut(queue_name)

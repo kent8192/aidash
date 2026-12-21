@@ -141,7 +141,7 @@ pub struct ItemSourceLink {
 }
 
 /// A seat can be replaced without replacing the Item Task.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ItemSource {
 	pub task: Uuid,
 	pub run: Uuid,
