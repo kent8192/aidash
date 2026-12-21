@@ -201,7 +201,7 @@ async fn pending_checkpoint_waits_without_capacity_pressure_and_resumes_once_sto
 		let waited = try_place(&rig.store, &mut tx, "acme", rig.space, task, &rig.settings)
 			.await
 			.unwrap();
-		assert!(matches!(waited, Err(PlacementWait::Checkpoint)));
+		assert!(matches!(waited, Err(PlacementWait::Checkpoint(None))));
 
 		let err = capacity_wait_with_live(
 			&mut tx,
@@ -210,7 +210,7 @@ async fn pending_checkpoint_waits_without_capacity_pressure_and_resumes_once_sto
 			task,
 			&rig.settings,
 			&ScratchOperatorPolicy::default(),
-			PlacementWait::Checkpoint,
+			PlacementWait::Checkpoint(None),
 			&HashSet::new(),
 		)
 		.await

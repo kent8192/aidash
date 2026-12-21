@@ -394,7 +394,9 @@ pub(crate) async fn place(
 pub(crate) enum PlacementWait {
 	Budget,
 	Cluster(String),
-	Checkpoint,
+	/// The Task waits for a checkpoint: the copy it asked another Layer for,
+	/// when it knows which one (ADR 0239 §3c), or its own Layer's save.
+	Checkpoint(Option<Uuid>),
 }
 
 #[derive(Clone, Copy)]
@@ -565,7 +567,7 @@ async fn place_locked(
 			}
 			// The volume is being saved, verified or deleted; the Task gets a
 			// Pod once the Layer is Active or Stowed again.
-			_ => return Ok(Err(PlacementWait::Checkpoint)),
+			_ => return Ok(Err(PlacementWait::Checkpoint(None))),
 		}
 	}
 	// A Pod whose lease ran out is Lost before it is reused.
@@ -597,7 +599,7 @@ async fn place_locked(
 		&& live(pod)
 	{
 		if pod.state == PodState::Draining.as_str() {
-			return Ok(Err(PlacementWait::Checkpoint));
+			return Ok(Err(PlacementWait::Checkpoint(None)));
 		}
 		// A Pod the node cannot schedule or grow holds new commands under the
 		// capacity deadline (#1503 decision 9).
@@ -1189,6 +1191,7 @@ pub(crate) mod fold;
 pub(crate) mod inspection;
 pub(crate) mod lifecycle;
 mod locks;
+pub(crate) mod materialize;
 pub(crate) use locks::lock_for_finalization;
 pub(crate) mod locked;
 pub(super) async fn try_lock_space(

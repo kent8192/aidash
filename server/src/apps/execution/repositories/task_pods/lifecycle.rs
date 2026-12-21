@@ -11,9 +11,10 @@ use super::*;
 use crate::apps::execution::models::task_pods::{LayerCheckpoint, TaskLayerCommand};
 use crate::database::native::Transaction;
 use aidash_domain::scratch::lifecycle::{
-	self, Checkpoint, CheckpointKey, CheckpointState, Command, Event, Ignored, Incarnation, Layer,
-	LayerState, ObservationKind, Outcome, Phase, Pod, PodState, Purpose, Slot, Step, Storage,
-	StorageState,
+	self, Checkpoint, CheckpointKey, CheckpointState, CheckpointTree, Command, Event, Ignored,
+	Incarnation, Layer, LayerState, Materialization, MaterializationError,
+	MaterializationErrorKind, MaterializationState, ObservationKind, Outcome, Phase, Pod, PodState,
+	Purpose, Slot, Step, Storage, StorageState,
 };
 use chrono::SubsecRound as _;
 use reinhardt::db::orm::Json;
@@ -104,14 +105,70 @@ fn key_of(row: &LayerCheckpoint) -> Result<CheckpointKey> {
 	}
 }
 
+fn materialization_of(row: &LayerCheckpoint) -> Result<Materialization> {
+	let state = MaterializationState::parse(&row.materialization_state)
+		.ok_or_else(|| invalid("materialization state"))?;
+	let error = match (
+		&row.materialization_error_kind,
+		&row.materialization_error_detail,
+	) {
+		(Some(kind), Some(detail)) => Some(MaterializationError {
+			kind: MaterializationErrorKind::parse(kind)
+				.ok_or_else(|| invalid("materialization error"))?,
+			detail: detail.clone(),
+		}),
+		(None, None) => None,
+		_ => return Err(invalid("materialization error")),
+	};
+	let bytes = |value: Option<i64>| {
+		value
+			.map(|n| u64::try_from(n).map_err(|_| invalid("Checkpoint Tree footprint")))
+			.transpose()
+	};
+	let tree = match (
+		row.output_upper_manifest_version_id,
+		row.output_effective_work_version_id,
+		row.output_inherited_layout_version_id,
+		bytes(row.retained_bytes)?,
+		bytes(row.restore_uncompressed_bytes)?,
+	) {
+		(
+			Some(upper_manifest),
+			Some(effective_work),
+			Some(inherited_layout),
+			Some(retained_bytes),
+			Some(restore_bytes),
+		) => Some(CheckpointTree {
+			upper_manifest,
+			effective_work,
+			inherited_layout,
+			retained_bytes,
+			restore_bytes,
+		}),
+		(None, None, None, None, None) => None,
+		_ => return Err(invalid("Checkpoint Tree")),
+	};
+	Ok(Materialization {
+		state,
+		attempts: u32::try_from(row.materialization_attempts)
+			.map_err(|_| invalid("materialization attempts"))?,
+		error,
+		requested_at: row.materialization_requested_at,
+		updated_at: row.materialization_updated_at,
+		tree,
+	})
+}
+
 fn checkpoint_of(row: &LayerCheckpoint) -> Result<Checkpoint> {
 	Ok(Checkpoint {
+		id: Some(row.id),
 		key: key_of(row)?,
 		state: CheckpointState::parse(&row.state).ok_or_else(|| invalid("checkpoint state"))?,
 		digest: row.digest.clone(),
 		attempts: u32::try_from(row.attempts).map_err(|_| invalid("checkpoint attempts"))?,
 		requested: row.requested,
 		retry_at: row.retry_at,
+		materialization: materialization_of(row)?,
 	})
 }
 
@@ -156,6 +213,10 @@ pub(super) fn wipe_receipt_slot(rows: &Rows) -> Result<Slot> {
 	let mut slot = slot_of(rows)?;
 	if let Some(pod) = &mut slot.pod {
 		pod.lease_expires_at = None;
+	}
+	// A Checkpoint Tree publishing during the wipe changes no copy.
+	for checkpoint in &mut slot.checkpoints {
+		checkpoint.materialization = Materialization::default();
 	}
 	Ok(slot)
 }
@@ -268,6 +329,7 @@ fn write_checkpoint(
 	row.requested = checkpoint.requested;
 	row.retry_at = checkpoint.retry_at;
 	row.position = i64::try_from(position).map_err(|_| invalid("checkpoint position"))?;
+	write_materialization(row, &checkpoint.materialization)?;
 	match checkpoint.key {
 		CheckpointKey::Stint(stint) => {
 			row.kind = "stint".into();
@@ -285,6 +347,23 @@ fn write_checkpoint(
 			row.final_generation = Some(int(generation)?);
 		}
 	}
+	Ok(())
+}
+
+fn write_materialization(row: &mut LayerCheckpoint, m: &Materialization) -> Result<()> {
+	let bytes = |n: u64| i64::try_from(n).map_err(|_| invalid("Checkpoint Tree footprint"));
+	row.materialization_state = m.state.as_str().to_owned();
+	row.materialization_attempts =
+		i32::try_from(m.attempts).map_err(|_| invalid("materialization attempts"))?;
+	row.materialization_error_kind = m.error.as_ref().map(|e| e.kind.as_str().to_owned());
+	row.materialization_error_detail = m.error.as_ref().map(|e| e.detail.clone());
+	row.materialization_requested_at = m.requested_at;
+	row.materialization_updated_at = m.updated_at;
+	row.output_upper_manifest_version_id = m.tree.map(|t| t.upper_manifest);
+	row.output_effective_work_version_id = m.tree.map(|t| t.effective_work);
+	row.output_inherited_layout_version_id = m.tree.map(|t| t.inherited_layout);
+	row.retained_bytes = m.tree.map(|t| bytes(t.retained_bytes)).transpose()?;
+	row.restore_uncompressed_bytes = m.tree.map(|t| bytes(t.restore_bytes)).transpose()?;
 	Ok(())
 }
 
@@ -542,11 +621,11 @@ async fn store(
 			}
 			None => {
 				let pod = rows.pod.as_ref();
-				let id = match checkpoint.key {
+				let id = checkpoint.id.unwrap_or_else(|| match checkpoint.key {
 					CheckpointKey::Stint(stint) => stint,
 					CheckpointKey::Copy(id) => id,
 					CheckpointKey::Final(_) => Uuid::new_v4(),
-				};
+				});
 				let mut row = LayerCheckpoint::build()
 					.id(id)
 					.tenant(rows.layer.tenant.clone())
@@ -565,6 +644,24 @@ async fn store(
 					.position(0)
 					.requested(false)
 					.attempts(0)
+					.input_base_version_id(None)
+					.input_inherited_version_id(None)
+					.input_patch_provenance(None)
+					.space_ancestor_id(None)
+					.capture_task_generation(None)
+					.derivation_format_version(None)
+					.archive_bytes(None)
+					.materialization_state(String::new())
+					.materialization_attempts(0)
+					.materialization_error_kind(None)
+					.materialization_error_detail(None)
+					.materialization_requested_at(None)
+					.materialization_updated_at(None)
+					.output_upper_manifest_version_id(None)
+					.output_effective_work_version_id(None)
+					.output_inherited_layout_version_id(None)
+					.retained_bytes(None)
+					.restore_uncompressed_bytes(None)
 					.finish();
 				write_checkpoint(&mut row, checkpoint, position)?;
 				LayerCheckpoint::objects()
@@ -658,6 +755,18 @@ pub(crate) async fn apply_rows(
 	}
 	// Always store: the caller may have changed attached data on the rows.
 	let mut rows = store(tx, rows, &step, now).await?;
+	// The seam names a new Stint or final copy with its row id; the returned
+	// slot carries that id, as the rows give it back.
+	let mut step = step;
+	for checkpoint in step.slot.checkpoints.iter_mut() {
+		if checkpoint.id.is_none() {
+			checkpoint.id = rows
+				.checkpoints
+				.iter()
+				.find(|row| key_of(row).is_ok_and(|key| key == checkpoint.key))
+				.map(|row| row.id);
+		}
+	}
 	for command in &step.commands {
 		rows = carry_out(tx, rows, command, now).await?;
 	}
@@ -764,6 +873,14 @@ async fn carry_out(
 					.map_err(DbError::from)?;
 			}
 		}
+		Command::MaterializeCheckpoint { checkpoint_id } => {
+			let attempts = rows
+				.checkpoints
+				.iter()
+				.find(|row| row.id == *checkpoint_id)
+				.map_or(0, |row| row.materialization_attempts);
+			queue_materialize(tx, &rows.layer, *checkpoint_id, attempts, now).await?;
+		}
 		Command::EnsurePod { .. }
 		| Command::StopPod { .. }
 		| Command::IdleStop { .. }
@@ -814,6 +931,138 @@ async fn queue(
 		.attempts(0)
 		.next_attempt_at(now)
 		.created_at(now)
+		.command_kind(LIFECYCLE_COMMANDS.to_owned())
+		.checkpoint_id(None)
+		.claim_token(None)
+		.claim_expires_at(None)
+		.finish();
+	TaskLayerCommand::objects()
+		.insert_with_executor(&mut *tx, &row)
+		.await
+		.map_err(DbError::from)?;
+	Ok(())
+}
+
+/// The inputs a snapshot was asked against, fixed on its checkpoint when
+/// the snapshot is saved (ADR 0239 §2b). The Materializer derives the
+/// Checkpoint Tree from these, never from the live Layer, which a Stint
+/// Rebase or a patch install may change before it runs.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Capture {
+	pub base: Uuid,
+	pub inherited: Option<Uuid>,
+	pub space_ancestor: Option<Uuid>,
+	/// The patch version and the boot patch as they were, never the patch
+	/// a consumer would apply at read time.
+	pub patch: serde_json::Value,
+	pub task_generation: NonZeroU64,
+}
+
+impl Capture {
+	pub(crate) fn of(layer: &TaskLayer, task_generation: NonZeroU64) -> Self {
+		Self {
+			base: layer.base_version_id,
+			inherited: layer.inherited_version_id,
+			space_ancestor: layer.space_ancestor_id,
+			patch: serde_json::json!({
+				"patch_version_id": layer.patch_version_id,
+				"boot_patch": layer.boot_patch.as_ref().map(|patch| patch.0.clone()),
+			}),
+			task_generation,
+		}
+	}
+}
+
+/// Fix the capture provenance of the checkpoint `key` whose snapshot the
+/// step just saved: every accepted upload is a new archive, so its inputs
+/// replace any earlier ones. Provenance is not lifecycle state; the
+/// Materializer reads it and a legacy row without it cannot be derived.
+pub(crate) async fn record_capture(
+	tx: &mut dyn TransactionExecutor,
+	rows: &mut Rows,
+	key: CheckpointKey,
+	capture: &Capture,
+	archive_bytes: u64,
+) -> Result<()> {
+	let Some(row) = rows
+		.checkpoints
+		.iter_mut()
+		.find(|row| key_of(row).is_ok_and(|k| k == key))
+	else {
+		return Ok(());
+	};
+	row.input_base_version_id = Some(capture.base);
+	row.input_inherited_version_id = capture.inherited;
+	row.space_ancestor_id = capture.space_ancestor;
+	row.input_patch_provenance = Some(Json(capture.patch.clone()));
+	row.capture_task_generation = Some(int(capture.task_generation)?);
+	row.derivation_format_version = Some(
+		i32::try_from(lifecycle::DERIVATION_FORMAT).map_err(|_| invalid("derivation format"))?,
+	);
+	row.archive_bytes = Some(i64::try_from(archive_bytes).map_err(|_| invalid("archive size"))?);
+	LayerCheckpoint::objects()
+		.save_with_executor(&mut *tx, row)
+		.await
+		.map_err(DbError::from)?;
+	Ok(())
+}
+
+/// The kind of the commands the Layer outbox runs.
+pub(crate) const LIFECYCLE_COMMANDS: &str = "lifecycle";
+/// The kind of the commands only the dedicated Materializer runs.
+pub(crate) const MATERIALIZE_COMMANDS: &str = "materialize_checkpoint";
+
+/// Record a checkpoint's materialize command for the Materializer (ADR 0239
+/// §3b). It belongs to the Layer but to no Pod, so a Pod stop or replacement
+/// never drops it. One command per checkpoint: a repeated request after a
+/// counted failure reschedules the existing row after its backoff and ends
+/// the claim of the worker that failed, which can then neither renew nor
+/// publish.
+async fn queue_materialize(
+	tx: &mut dyn TransactionExecutor,
+	layer: &TaskLayer,
+	checkpoint: Uuid,
+	attempts: i32,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	let due = match u32::try_from(attempts) {
+		Ok(attempts) if attempts > 0 => now + lifecycle::materialize_backoff(attempts),
+		_ => now,
+	};
+	let existing = TaskLayerCommand::objects()
+		.filter(TaskLayerCommand::field_checkpoint_id().eq(Some(checkpoint)))
+		.filter(TaskLayerCommand::field_command_kind().eq(MATERIALIZE_COMMANDS.to_owned()))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(DbError::from)?
+		.pop();
+	if let Some(mut row) = existing {
+		row.next_attempt_at = due;
+		row.claim_token = None;
+		row.claim_expires_at = None;
+		TaskLayerCommand::objects()
+			.save_with_executor(&mut *tx, &row)
+			.await
+			.map_err(DbError::from)?;
+		return Ok(());
+	}
+	let command = Command::MaterializeCheckpoint {
+		checkpoint_id: checkpoint,
+	};
+	let row = TaskLayerCommand::build()
+		.id(Uuid::new_v4())
+		.tenant(layer.tenant.clone())
+		.scratch_space_id(layer.scratch_space_id)
+		.layer_id(Some(layer.id))
+		.pod_id(None)
+		.command(Json(serde_json::to_value(&command)?))
+		.attempts(0)
+		.next_attempt_at(due)
+		.created_at(now)
+		.command_kind(MATERIALIZE_COMMANDS.to_owned())
+		.checkpoint_id(Some(checkpoint))
+		.claim_token(None)
+		.claim_expires_at(None)
 		.finish();
 	TaskLayerCommand::objects()
 		.insert_with_executor(&mut *tx, &row)

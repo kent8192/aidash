@@ -877,6 +877,25 @@ impl RuntimeTasks {
 				)
 				.await
 			});
+			// The Checkpoint Tree Materializer runs beside, never inside, the
+			// Layer outbox (ADR 0239 §3b).
+			{
+				use crate::apps::execution::repositories::task_pods::materialize;
+				for _ in 0..materialize::WORKERS {
+					let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
+					tasks.spawn_service("Checkpoint Tree materializer", async move {
+						materialize::worker(&store, stopping).await
+					});
+				}
+				let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
+				tasks.spawn_service("Checkpoint Tree claim heartbeat", async move {
+					materialize::heartbeat(&store, stopping).await
+				});
+				let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
+				tasks.spawn_service("Checkpoint Tree maintenance", async move {
+					materialize::maintenance(&store, stopping).await
+				});
+			}
 		}
 		let retention = recovery_runtime.store.clone();
 		let audit_retention_days = federation.config.tenancy.audit_retention_days;

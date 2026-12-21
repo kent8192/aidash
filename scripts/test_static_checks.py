@@ -285,6 +285,17 @@ class LifecycleSeamTests(unittest.TestCase):
         self.assertIn("store.rs:3: do not update `execution_task_layers.has_volume`", text)
         self.assertIn("`execution_task_pods.ready` in SQL", text)
 
+    def test_a_checkpoint_tree_write_outside_the_seam_fails(self):
+        update = """Query::update().table("execution_layer_checkpoints")
+            .value("output_effective_work_version_id", id).to_string(PostgresQueryBuilder);"""
+        errors = static_checks.check_lifecycle_seam(
+            self.tree("row.materialization_state = \"ready\".into();", update).root
+        )
+        self.assertEqual(len(errors), 2, errors)
+        text = "\n".join(errors)
+        self.assertIn("do not set `materialization_state`", text)
+        self.assertIn("execution_layer_checkpoints.output_effective_work_version_id", text)
+
     def test_writes_after_test_modules_and_alias_columns_are_checked(self):
         repository = """
             #[cfg(test)] mod tests;

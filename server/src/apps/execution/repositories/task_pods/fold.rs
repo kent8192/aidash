@@ -11,6 +11,7 @@ use aidash_domain::{
 	Task,
 	capabilities::Digest,
 	merge::{self, ContentLoader, Resolution},
+	scratch::lifecycle::CheckpointState,
 };
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeSet;
@@ -782,15 +783,29 @@ async fn finish_complete(
 	Ok(())
 }
 
-pub(super) async fn request_copy_if_needed(tx: &mut Transaction, layer: &TaskLayer) -> Result<()> {
-	lifecycle::apply(
+/// Ask `layer` for an on-demand copy and name the checkpoint that answers
+/// it: the new copy, or the capture already in flight that the request
+/// coalesced into. `None` when the Layer cannot be asked (ADR 0239 §3c).
+pub(super) async fn request_copy_if_needed(
+	tx: &mut Transaction,
+	layer: &TaskLayer,
+) -> Result<Option<Uuid>> {
+	let applied = lifecycle::apply(
 		tx,
 		layer.id,
 		&Event::CopyNeeded { id: Uuid::new_v4() },
 		Utc::now(),
 	)
 	.await?;
-	Ok(())
+	Ok(applied.and_then(|applied| {
+		applied
+			.rows
+			.checkpoints
+			.iter()
+			.rev()
+			.find(|row| row.state == CheckpointState::Pending.as_str() && row.requested)
+			.map(|row| row.id)
+	}))
 }
 
 type ChildBase = std::result::Result<
@@ -905,8 +920,8 @@ pub(super) async fn child_base(
 				)));
 			}
 			if layer.has_volume && layer.claim_uid.is_some() && !layer.discarded && !layer.lost {
-				request_copy_if_needed(tx, &layer).await?;
-				return Ok(Err(PlacementWait::Checkpoint));
+				let pinned = request_copy_if_needed(tx, &layer).await?;
+				return Ok(Err(PlacementWait::Checkpoint(pinned)));
 			}
 			if let Some(version) =
 				recovered_version_with(blobs.as_ref(), tx, tenant, space, &layer).await?
@@ -1053,8 +1068,8 @@ async fn snapshot_of(
 				)));
 			}
 			if source_layer.has_volume && source_layer.claim_uid.is_some() && !source_layer.lost {
-				request_copy_if_needed(tx, source_layer).await?;
-				return Ok(Err(PlacementWait::Checkpoint));
+				let pinned = request_copy_if_needed(tx, source_layer).await?;
+				return Ok(Err(PlacementWait::Checkpoint(pinned)));
 			}
 		}
 	}
@@ -1361,17 +1376,31 @@ async fn load_initial_release_state_with(
 	tenant: &str,
 	binding: &TaskPlacement,
 ) -> Result<(Files, BTreeMap<String, serde_json::Value>)> {
-	let work = load_base_with(
+	load_release_inputs_with(
 		blobs,
 		tenant,
-		&binding.base_manifest,
-		binding.manifest_bytes,
+		(&binding.base_manifest, binding.manifest_bytes),
+		binding
+			.inherited
+			.as_ref()
+			.map(|inherited| (inherited.digest.as_str(), inherited.manifest_bytes)),
 	)
-	.await?;
+	.await
+}
+
+/// The work files of a base manifest and the layout of an inherited
+/// snapshot version, each given as `(manifest digest, manifest bytes)`: the
+/// physical inputs a capture derives from (ADR 0239 §2b).
+pub(super) async fn load_release_inputs_with(
+	blobs: &dyn BlobStore,
+	tenant: &str,
+	base: (&str, u64),
+	inherited: Option<(&str, u64)>,
+) -> Result<(Files, BTreeMap<String, serde_json::Value>)> {
+	let work = load_base_with(blobs, tenant, base.0, base.1).await?;
 	let mut layout = BTreeMap::new();
-	if let Some(inherited) = &binding.inherited {
-		let members =
-			load_base_with(blobs, tenant, &inherited.digest, inherited.manifest_bytes).await?;
+	if let Some((digest, bytes)) = inherited {
+		let members = load_base_with(blobs, tenant, digest, bytes).await?;
 		let id = members
 			.get("layout.json")
 			.ok_or_else(|| Error::Invalid("missing child snapshot layout".into()))?;
@@ -1416,6 +1445,19 @@ async fn apply_uninstalled_patch_with(
 	Ok(())
 }
 
+/// What a release does with a member no restore can recreate.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Unrepresentable {
+	/// Refuse the whole release, as a live hand-off must.
+	Refuse,
+	/// Record it as `unsupported`: a Checkpoint Tree keeps every physical
+	/// member, and the readers that restore it refuse the path (ADR 0239 §2b).
+	Record,
+}
+
+/// The layout kind of a member a Checkpoint Tree records but cannot restore.
+pub(super) const UNSUPPORTED_KIND: &str = "unsupported";
+
 fn finish_layout_member(
 	p: &str,
 	member_entry: Entry,
@@ -1423,6 +1465,7 @@ fn finish_layout_member(
 	file_digest: Option<Digest>,
 	work: &mut Files,
 	layout: &mut BTreeMap<String, serde_json::Value>,
+	unrepresentable: Unrepresentable,
 ) -> Result<()> {
 	let kind = match member_entry {
 		Entry::File { .. } => {
@@ -1446,15 +1489,17 @@ fn finish_layout_member(
 		Entry::Deleted => "deleted",
 		Entry::Unsupported if meta["symlink"].is_string() => "symlink",
 		Entry::Unsupported if meta["fifo"] == true => "fifo",
-		Entry::Unsupported => {
-			return Err(Error::Conflict(format!(
-				"Child snapshot cannot represent {p}"
-			)));
-		}
+		Entry::Unsupported if unrepresentable == Unrepresentable::Record => UNSUPPORTED_KIND,
+		Entry::Unsupported => return Err(cannot_represent(p)),
 	};
 	meta["kind"] = serde_json::json!(kind);
 	layout.insert(p.to_owned(), meta);
 	Ok(())
+}
+
+/// The refusal of a member no restore can recreate.
+pub(super) fn cannot_represent(path: &str) -> Error {
+	Error::Conflict(format!("Child snapshot cannot represent {path}"))
 }
 
 pub(super) fn uninstalled_patch(
@@ -1487,13 +1532,26 @@ pub(super) async fn acquire_release_from_snapshot_with(
 	{
 		apply_uninstalled_patch_with(blobs, tenant, patch, &mut work, &mut layout).await?;
 	}
+	let spool = snapshot.spool().await?;
+	derive_release(spool, members, work, layout, Unrepresentable::Refuse).await
+}
+
+/// Lay one archive's members over the work files and layout it was captured
+/// on: the single derivation behind a live release and a Checkpoint Tree
+/// (ADR 0239 §2b). Each distinct file range is hashed once.
+pub(super) async fn derive_release(
+	spool: VerifiedSpool,
+	members: BTreeMap<String, super::snapshot::Member>,
+	mut work: Files,
+	mut layout: BTreeMap<String, serde_json::Value>,
+	unrepresentable: Unrepresentable,
+) -> Result<AcquiredRelease> {
 	let entries: BTreeMap<_, _> = members.iter().map(|(p, m)| (p.clone(), m.entry)).collect();
 	layout.retain(|p, _| !hidden(&entries, p) && !entries.contains_key(p));
 	work.retain(|p, _| {
 		let key = format!("work/{p}");
 		!hidden(&entries, &key) && !entries.contains_key(&key)
 	});
-	let spool = snapshot.spool().await?;
 	// Hardlinks share a range: each distinct range is hashed once.
 	let digests = spool
 		.digests(members.values().filter_map(|member| match member.entry {
@@ -1522,6 +1580,7 @@ pub(super) async fn acquire_release_from_snapshot_with(
 			file_digest,
 			&mut work,
 			&mut layout,
+			unrepresentable,
 		)?;
 	}
 	Ok(AcquiredRelease {

@@ -28,6 +28,11 @@ pub struct SpaceBaseVersion {
 	pub is_current: bool,
 	#[field]
 	pub created_at: DateTime<Utc>,
+	/// The checkpoint whose Checkpoint Tree is still building this version
+	/// (ADR 0239 §3b). Nothing but its Materializer may use it until the
+	/// tree is published; `None` once published.
+	#[field(null = true)]
+	pub constructing_for: Option<Uuid>,
 }
 
 #[model(app_label = "execution", table_name = "execution_space_base_blobs")]
@@ -355,6 +360,52 @@ pub struct LayerCheckpoint {
 	/// Counted failures.
 	#[field]
 	pub attempts: i32,
+	/// Capture provenance, fixed when the copy is saved (ADR 0239 §2b): the
+	/// inputs its Checkpoint Tree derives from. `None` on rows saved before
+	/// provenance was recorded.
+	#[field(null = true)]
+	pub input_base_version_id: Option<Uuid>,
+	#[field(null = true)]
+	pub input_inherited_version_id: Option<Uuid>,
+	/// The Layer's patch version and boot patch when the copy was asked for.
+	#[field(null = true)]
+	pub input_patch_provenance: Option<Json<Value>>,
+	#[field(null = true)]
+	pub space_ancestor_id: Option<Uuid>,
+	#[field(null = true)]
+	pub capture_task_generation: Option<i64>,
+	#[field(null = true)]
+	pub derivation_format_version: Option<i32>,
+	#[field(null = true)]
+	pub archive_bytes: Option<i64>,
+	/// not_requested, pending, ready, quota_blocked or failed. Written only
+	/// by `task_pods::lifecycle` with a value `lifecycle::next` returned.
+	#[field(field_type = "text")]
+	pub materialization_state: String,
+	/// Counted archive failures of the materialization.
+	#[field]
+	pub materialization_attempts: i32,
+	#[field(field_type = "text", null = true)]
+	pub materialization_error_kind: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub materialization_error_detail: Option<String>,
+	#[field(null = true)]
+	pub materialization_requested_at: Option<DateTime<Utc>>,
+	#[field(null = true)]
+	pub materialization_updated_at: Option<DateTime<Utc>>,
+	/// The published Checkpoint Tree, present exactly when `ready`.
+	#[field(null = true)]
+	pub output_upper_manifest_version_id: Option<Uuid>,
+	#[field(null = true)]
+	pub output_effective_work_version_id: Option<Uuid>,
+	#[field(null = true)]
+	pub output_inherited_layout_version_id: Option<Uuid>,
+	/// Bytes of the distinct file blobs the archive contributed.
+	#[field(null = true)]
+	pub retained_bytes: Option<i64>,
+	/// Uncompressed bytes a restore writes, each hardlinked range once.
+	#[field(null = true)]
+	pub restore_uncompressed_bytes: Option<i64>,
 }
 
 /// A command the server repeats until the Runner, or the blob store, answers
@@ -382,6 +433,18 @@ pub struct TaskLayerCommand {
 	pub next_attempt_at: DateTime<Utc>,
 	#[field]
 	pub created_at: DateTime<Utc>,
+	/// `lifecycle` for the Layer outbox, `materialize_checkpoint` for the
+	/// dedicated Materializer (ADR 0239 §3b).
+	#[field(field_type = "text")]
+	pub command_kind: String,
+	/// The checkpoint a materialize command derives.
+	#[field(null = true)]
+	pub checkpoint_id: Option<Uuid>,
+	/// The Materializer's heartbeat-renewed claim.
+	#[field(null = true)]
+	pub claim_token: Option<Uuid>,
+	#[field(null = true)]
+	pub claim_expires_at: Option<DateTime<Utc>>,
 }
 
 /// A Stint that ended and is waiting to become a `StintEnded` event (#1731).
@@ -436,6 +499,13 @@ pub struct LayerCapture {
 	pub base_version_id: Option<Uuid>,
 	#[field(null = true)]
 	pub inherited_version_id: Option<Uuid>,
+	/// The Space ancestor the capture was taken under; pinned with the
+	/// lowers so a checkpoint can name it (ADR 0239 §2b).
+	#[field(null = true)]
+	pub space_ancestor_id: Option<Uuid>,
+	/// The patch version the capture provenance names, pinned likewise.
+	#[field(null = true)]
+	pub patch_version_id: Option<Uuid>,
 	#[field]
 	pub captured_at: DateTime<Utc>,
 }

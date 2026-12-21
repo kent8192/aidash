@@ -3,7 +3,10 @@
 use super::super::super::models::task_pods::{TaskLayer, TaskPod};
 use crate::{Result, database::native::Transaction};
 use aidash_application::ports::capabilities::execution_pod::ExecutionPodSettings;
-use aidash_domain::scratch::{execution_pod::PodCapacity, lifecycle::LayerState};
+use aidash_domain::scratch::{
+	execution_pod::PodCapacity,
+	lifecycle::{CheckpointState, LayerState, MaterializationState},
+};
 use chrono::{DateTime, Utc};
 use reinhardt::{
 	core::exception::Error as DbError,
@@ -18,6 +21,10 @@ use uuid::Uuid;
 
 /// Holders named in a reason; the rest are counted.
 const NAMED_HOLDERS: usize = 10;
+
+/// `execution_task_capacity_waits.category` values.
+const CAPACITY_CATEGORY: &str = "capacity";
+const CHECKPOINT_CATEGORY: &str = "checkpoint";
 
 /// Why a Task waits for room for its Task Pod. The kind keeps a stronger
 /// reason from being overwritten by a later, weaker placement attempt (#1503).
@@ -55,6 +62,16 @@ impl WaitKind {
 			Self::Backoff => "backoff",
 			Self::Returned => "returned",
 			Self::Storage => "storage",
+		}
+	}
+
+	/// The capacity deadline governs only shortages. A Task waiting for its
+	/// own checkpoint, or its Checkpoint Tree, waits on progress instead
+	/// (ADR 0239 §3c).
+	pub(crate) const fn category(self) -> &'static str {
+		match self {
+			Self::Checkpoint => CHECKPOINT_CATEGORY,
+			_ => CAPACITY_CATEGORY,
 		}
 	}
 
@@ -102,6 +119,14 @@ struct StoredWait {
 	since: DateTime<Utc>,
 }
 
+/// A wait keeps its start while its category holds; a change between a
+/// capacity shortage and a checkpoint wait starts the clock afresh.
+fn kept_since(existing: Option<&StoredWait>, kind: WaitKind, now: DateTime<Utc>) -> DateTime<Utc> {
+	existing
+		.filter(|wait| wait.kind.category() == kind.category())
+		.map_or(now, |wait| wait.since)
+}
+
 pub(super) fn gib(bytes: u64) -> String {
 	let tenths = bytes.saturating_mul(10) / (1 << 30);
 	format!("{}.{} GiB", tenths / 10, tenths % 10)
@@ -128,6 +153,8 @@ async fn current(tx: &mut Transaction, task: Uuid) -> Result<Option<StoredWait>>
 	}))
 }
 
+/// Writes the wait whole: every caller computes `since` with `kept_since`
+/// (or carries one it read), and only a checkpoint wait names a checkpoint.
 async fn upsert(
 	tx: &mut Transaction,
 	tenant: &str,
@@ -136,20 +163,46 @@ async fn upsert(
 	kind: WaitKind,
 	reason: &str,
 ) -> Result<()> {
+	upsert_pinned(tx, tenant, task, since, kind, reason, None).await
+}
+
+async fn upsert_pinned(
+	tx: &mut Transaction,
+	tenant: &str,
+	task: Uuid,
+	since: DateTime<Utc>,
+	kind: WaitKind,
+	reason: &str,
+	checkpoint: Option<Uuid>,
+) -> Result<()> {
+	debug_assert!(checkpoint.is_none() || kind == WaitKind::Checkpoint);
 	crate::database::native::query(
 		&Query::insert()
 			.into_table(Alias::new("execution_task_capacity_waits"))
-			.columns(["task_id", "tenant", "since", "reason", "kind"].map(Alias::new))
+			.columns(
+				[
+					"task_id",
+					"tenant",
+					"since",
+					"reason",
+					"kind",
+					"category",
+					"checkpoint_id",
+				]
+				.map(Alias::new),
+			)
 			.values_panic([
 				Expr::value(task),
 				Expr::value(tenant.to_owned()),
 				Expr::value(since),
 				Expr::value(reason.to_owned()),
 				Expr::value(kind.as_str().to_owned()),
+				Expr::value(kind.category().to_owned()),
+				Expr::value(checkpoint),
 			])
 			.on_conflict(
 				OnConflict::columns(["task_id"])
-					.update_columns(["reason", "kind"])
+					.update_columns(["since", "reason", "kind", "category", "checkpoint_id"])
 					.to_owned(),
 			)
 			.to_string(PostgresQueryBuilder),
@@ -229,11 +282,7 @@ pub(crate) async fn record_with_live(
 		});
 	}
 	if kind == WaitKind::Checkpoint {
-		let since = existing.map_or_else(Utc::now, |wait| wait.since);
-		let reason =
-			"The Task's Pod cannot be placed until its Task Layer checkpoint is saved.".to_owned();
-		upsert(tx, tenant, task, since, kind, &reason).await?;
-		return Ok(CapacityWait { since, reason });
+		return record_checkpoint(tx, tenant, task, None).await;
 	}
 	let now = Utc::now();
 	let pods = TaskPod::objects()
@@ -276,9 +325,84 @@ pub(crate) async fn record_with_live(
 			describe_with_live(&pods, task, settings, &details, &unsaved, live_blocked)
 		}
 	};
-	let since = existing.map_or(now, |wait| wait.since);
+	let since = kept_since(existing.as_ref(), kind, now);
 	upsert(tx, tenant, task, since, kind, &reason).await?;
 	Ok(CapacityWait { since, reason })
+}
+
+/// Record that `task` waits for a checkpoint: the one it pinned, when it
+/// asked for a copy, or its own Layer's save. Run in the placement
+/// transaction, which holds the Space lock.
+pub(crate) async fn record_checkpoint(
+	tx: &mut Transaction,
+	tenant: &str,
+	task: Uuid,
+	checkpoint: Option<Uuid>,
+) -> Result<CapacityWait> {
+	let existing = current(tx, task).await?;
+	if let Some(existing) = existing.as_ref().filter(|wait| wait.kind.holds()) {
+		return Ok(CapacityWait {
+			since: existing.since,
+			reason: existing.reason.clone(),
+		});
+	}
+	let since = kept_since(existing.as_ref(), WaitKind::Checkpoint, Utc::now());
+	let reason =
+		"The Task's Pod cannot be placed until its Task Layer checkpoint is saved.".to_owned();
+	upsert_pinned(
+		tx,
+		tenant,
+		task,
+		since,
+		WaitKind::Checkpoint,
+		&reason,
+		checkpoint,
+	)
+	.await?;
+	Ok(CapacityWait { since, reason })
+}
+
+/// Whether the checkpoint `task` pinned is still on its way: its capture is
+/// outstanding, or it is saved and its Checkpoint Tree is being built. Such a
+/// wait ends on progress, not on the capacity deadline (ADR 0239 §3c); an
+/// unpinned one, or one whose checkpoint stopped, keeps the deadline.
+pub(crate) async fn checkpoint_progressing(tx: &mut Transaction, task: Uuid) -> Result<bool> {
+	let progressing = crate::database::native::query_scalar::<i32>(
+		&Query::select()
+			.expr(Expr::value(1))
+			.from("execution_task_capacity_waits")
+			.inner_join(
+				"execution_layer_checkpoints",
+				Expr::col(("execution_layer_checkpoints", "id"))
+					.equals(("execution_task_capacity_waits", "checkpoint_id")),
+			)
+			.and_where(
+				Expr::col(("execution_task_capacity_waits", "task_id")).eq(Expr::value(task)),
+			)
+			.and_where(
+				Expr::col(("execution_task_capacity_waits", "category")).eq(CHECKPOINT_CATEGORY),
+			)
+			.cond_where(
+				reinhardt::query::Condition::any()
+					.add(
+						Expr::col(("execution_layer_checkpoints", "state"))
+							.eq(CheckpointState::Pending.as_str())
+							.and(Expr::col(("execution_layer_checkpoints", "requested")).eq(true)),
+					)
+					.add(
+						Expr::col(("execution_layer_checkpoints", "state"))
+							.eq(CheckpointState::Saved.as_str())
+							.and(
+								Expr::col(("execution_layer_checkpoints", "materialization_state"))
+									.eq(MaterializationState::Pending.as_str()),
+							),
+					),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?;
+	Ok(progressing.is_some())
 }
 
 fn preserves_existing_on_report(existing: WaitKind, incoming: WaitKind) -> bool {
@@ -313,13 +437,13 @@ pub(crate) async fn record_reported(
 	{
 		return Ok(());
 	}
-	let since = existing.map_or(now, |wait| wait.since);
+	let since = kept_since(existing.as_ref(), kind, now);
 	upsert(tx, tenant, task, since, kind, reason).await
 }
 
 /// Record or refresh a Task Layer storage write hold wait for `task`.
 ///
-/// Preserves the existing `WaitKind::Storage` wait's `since` timestamp so
+/// Preserves the start of the capacity wait it refreshes or replaces so
 /// work queues and notices keep the full wait duration, and never overwrites
 /// `WaitKind::Returned`.
 pub(crate) async fn record_storage(
@@ -339,10 +463,9 @@ pub(crate) async fn record_storage(
 			reason: returned.reason.clone(),
 		});
 	}
-	let since = existing
-		.as_ref()
-		.filter(|wait| wait.kind == WaitKind::Storage)
-		.map_or(now, |wait| wait.since);
+	// A Storage hold keeps its start; so does any capacity wait it replaces,
+	// as it always has.
+	let since = kept_since(existing.as_ref(), WaitKind::Storage, now);
 	upsert(tx, tenant, task, since, WaitKind::Storage, reason).await?;
 	Ok(CapacityWait {
 		since,

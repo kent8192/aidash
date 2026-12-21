@@ -1,7 +1,6 @@
 //! Immutable Space Base versions share the blob publication lock with garbage collection.
 use super::*;
 use crate::apps::execution::capabilities::services::core::Runtime;
-use crate::apps::execution::models::task_pods::SpaceBaseBlob;
 use crate::database::native::Transaction;
 use aidash_application::{
 	ports::blob_store::{BlobReader, BlobStore},
@@ -9,6 +8,7 @@ use aidash_application::{
 	tenancy::TenancyScope,
 };
 use aidash_domain::capabilities::Digest;
+use aidash_domain::scratch::lifecycle::MaterializationState;
 use reinhardt::query::{
 	Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _, SimpleExpr,
 };
@@ -195,10 +195,19 @@ async fn record_version(
 		.map_err(DbError::from)?
 		.pop();
 	if let Some(row) = version.as_mut() {
-		if !current || row.is_current {
+		// A Checkpoint Tree under construction owns a row with this digest
+		// whose members may be incomplete (ADR 0239 §2b). Its manifest is
+		// stored and every member is verified above, so complete it here; the
+		// Materializer then adopts the finalized row.
+		let completed = row.constructing_for.is_some();
+		if completed {
+			insert_members(&mut **tx, tenant, space, row, members).await?;
+			row.constructing_for = None;
+		}
+		if !completed && (!current || row.is_current) {
 			return Ok(row.clone());
 		}
-		row.is_current = true;
+		row.is_current |= current;
 		SpaceBaseVersion::objects()
 			.save_with_executor(&mut **tx, row)
 			.await
@@ -213,25 +222,56 @@ async fn record_version(
 		.manifest_bytes(length as i64)
 		.is_current(current)
 		.created_at(Utc::now())
+		.constructing_for(None)
 		.finish();
 	SpaceBaseVersion::objects()
 		.insert_with_executor(&mut **tx, &version)
 		.await
 		.map_err(DbError::from)?;
-	for hash in members {
-		let blob = SpaceBaseBlob::build()
-			.id(Uuid::new_v4())
-			.tenant(tenant.to_owned())
-			.scratch_space_id(space)
-			.version(&version)
-			.digest(hash)
-			.finish();
-		SpaceBaseBlob::objects()
-			.insert_with_executor(&mut **tx, &blob)
-			.await
-			.map_err(DbError::from)?;
-	}
+	insert_members(&mut **tx, tenant, space, &version, members).await?;
 	Ok(version)
+}
+
+/// Records each member once. A version under construction may already hold
+/// some of them, and `(version_id, digest)` is unique.
+pub(super) async fn insert_members(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	space: Uuid,
+	version: &SpaceBaseVersion,
+	members: BTreeSet<String>,
+) -> Result<()> {
+	if members.is_empty() {
+		return Ok(());
+	}
+	let mut insert = Query::insert();
+	insert.into_table("execution_space_base_blobs").columns([
+		"id",
+		"tenant",
+		"scratch_space_id",
+		"version_id",
+		"digest",
+	]);
+	for hash in members {
+		insert
+			.values(vec![
+				Uuid::new_v4().into(),
+				tenant.to_owned().into(),
+				space.into(),
+				version.id.into(),
+				hash.into(),
+			])
+			.map_err(Error::Invalid)?;
+	}
+	insert.on_conflict(
+		reinhardt::query::OnConflict::columns(["version_id", "digest"])
+			.do_nothing()
+			.to_owned(),
+	);
+	crate::database::native::query(&insert.to_string(PostgresQueryBuilder))
+		.execute(tx)
+		.await?;
+	Ok(())
 }
 
 #[async_trait::async_trait]
@@ -344,10 +384,75 @@ fn unreferenced_version_filter(space: Uuid) -> reinhardt::query::DeleteStatement
 						.or(
 							Expr::col(("execution_layer_captures", "inherited_version_id"))
 								.equals(("execution_space_base_versions", "id")),
-						),
+						)
+						// What a snapshot's capture provenance will name
+						// while it streams (ADR 0239 §2b).
+						.or(Expr::col(("execution_layer_captures", "space_ancestor_id"))
+							.equals(("execution_space_base_versions", "id")))
+						.or(Expr::col(("execution_layer_captures", "patch_version_id"))
+							.equals(("execution_space_base_versions", "id"))),
 				)
 				.to_owned(),
-		));
+		))
+		// Checkpoint Trees pin their capture inputs and published outputs
+		// (ADR 0239 §2b). The patch provenance is JSON, so it has no foreign
+		// key and must be named here.
+		.and_where(Expr::not_exists(
+			Query::select()
+				.expr(Expr::value(1))
+				.from("execution_layer_checkpoints")
+				.and_where(
+					Expr::col(("execution_layer_checkpoints", "tenant"))
+						.equals(("execution_space_base_versions", "tenant")),
+				)
+				.and_where(
+					Expr::col(("execution_layer_checkpoints", "scratch_space_id"))
+						.equals(("execution_space_base_versions", "scratch_space_id")),
+				)
+				.and_where(
+					[
+						"input_base_version_id",
+						"input_inherited_version_id",
+						"space_ancestor_id",
+						"output_upper_manifest_version_id",
+						"output_effective_work_version_id",
+						"output_inherited_layout_version_id",
+					]
+					.into_iter()
+					.map(|column| {
+						SimpleExpr::from(
+							Expr::col(("execution_layer_checkpoints", column))
+								.equals(("execution_space_base_versions", "id")),
+						)
+					})
+					.fold(
+						SimpleExpr::from(Expr::cust(
+							"(execution_layer_checkpoints.input_patch_provenance \
+							 ->> 'patch_version_id')::uuid = execution_space_base_versions.id",
+						)),
+						|any, pinned| any.or(pinned),
+					),
+				)
+				.to_owned(),
+		))
+		// A version under construction survives only while its tree is still
+		// pending; an abandoned one is collected with its members.
+		.and_where(
+			Expr::col("constructing_for").is_null().or(Expr::not_exists(
+				Query::select()
+					.expr(Expr::value(1))
+					.from("execution_layer_checkpoints")
+					.and_where(
+						Expr::col(("execution_layer_checkpoints", "id"))
+							.equals(("execution_space_base_versions", "constructing_for")),
+					)
+					.and_where(
+						Expr::col(("execution_layer_checkpoints", "materialization_state"))
+							.eq(MaterializationState::Pending.as_str()),
+					)
+					.to_owned(),
+			)),
+		);
 	stmt
 }
 

@@ -23,9 +23,9 @@ mod budget;
 mod offload;
 mod spool;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
-pub(super) use offload::{RangeReader, VerifiedSpool};
+pub(super) use offload::{RangeReader, SpoolPermit, VerifiedSpool};
 
 #[derive(Clone, Copy, Deserialize, Debug, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -334,6 +334,31 @@ pub(super) async fn spool_verified_blob(
 	digest: Digest,
 ) -> Result<VerifiedSpool> {
 	spool_blob(budget::shared(), blobs, tenant, digest).await
+}
+
+/// Reserve spool bytes from the process archive budget before claiming the
+/// work that needs them (ADR 0239 §3b).
+pub(super) async fn spool_permit(bytes: u64) -> Result<SpoolPermit> {
+	SpoolPermit::reserve(budget::shared(), bytes).await
+}
+
+/// The largest archive one spool may hold.
+pub(super) fn spool_capacity() -> u64 {
+	budget::shared().spool_capacity()
+}
+
+/// Spool a durable archive blob into `permit`, verifying its digest.
+pub(super) async fn spool_reserved_blob(
+	permit: SpoolPermit,
+	blobs: &dyn BlobStore,
+	tenant: &str,
+	digest: Digest,
+) -> Result<VerifiedSpool> {
+	let reader = blobs
+		.get(tenant, digest, None)
+		.await?
+		.ok_or_else(|| Error::NotFound(format!("missing Task Layer archive {digest}")))?;
+	VerifiedSpool::fill_reserved(permit, reader, Some(digest)).await
 }
 
 async fn spool_blob(

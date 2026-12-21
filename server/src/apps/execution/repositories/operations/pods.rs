@@ -1226,27 +1226,36 @@ pub(crate) async fn capacity_wait_with_live(
 	live_blocked: &std::collections::HashSet<Uuid>,
 ) -> NativeResult<NativeError> {
 	use crate::apps::execution::repositories::task_pods::waits::{self, WaitKind};
-	let (kind, cluster) = match wait {
-		PlacementWait::Budget => (WaitKind::Budget, None),
-		PlacementWait::Cluster(reason) => (WaitKind::Cluster, Some(reason)),
-		PlacementWait::Checkpoint => (WaitKind::Checkpoint, None),
+	let (kind, cluster, pinned) = match wait {
+		PlacementWait::Budget => (WaitKind::Budget, None, None),
+		PlacementWait::Cluster(reason) => (WaitKind::Cluster, Some(reason), None),
+		PlacementWait::Checkpoint(pinned) => (WaitKind::Checkpoint, None, pinned),
 	};
-	let wait = waits::record_with_live(
-		tx,
-		tenant,
-		space,
-		task,
-		settings,
-		cluster,
-		kind,
-		live_blocked,
-	)
-	.await?;
+	let wait = if kind == WaitKind::Checkpoint {
+		waits::record_checkpoint(tx, tenant, task, pinned).await?
+	} else {
+		waits::record_with_live(
+			tx,
+			tenant,
+			space,
+			task,
+			settings,
+			cluster,
+			kind,
+			live_blocked,
+		)
+		.await?
+	};
 	let waited = (chrono::Utc::now() - wait.since)
 		.to_std()
 		.unwrap_or_default();
 	let limit = policy.task_pods.capacity_wait();
-	if waited >= limit {
+	// A pinned checkpoint that is still being captured or built is progress,
+	// not a shortage: its waiter is not bounced (ADR 0239 §3c). The wait's
+	// clock restarted when it became a checkpoint wait, so the deadline
+	// applies afresh once that checkpoint stops.
+	let progressing = pinned.is_some() && waits::checkpoint_progressing(tx, task).await?;
+	if waited >= limit && !progressing {
 		let keep_alive =
 			waits::storage_wait(tx, task).await?.is_some() || work_begun(tx, task).await?;
 		if keep_alive {

@@ -22,7 +22,13 @@ fn sha(bytes: &[u8]) -> Digest {
 }
 
 /// Append one ustar member as the Runner writes it.
-fn member(out: &mut Vec<u8>, path: &str, typeflag: u8, data: &[u8], link: &str) {
+pub(in super::super) fn member(
+	out: &mut Vec<u8>,
+	path: &str,
+	typeflag: u8,
+	data: &[u8],
+	link: &str,
+) {
 	let mut header = [0u8; 512];
 	header[..path.len()].copy_from_slice(path.as_bytes());
 	header[100..108].copy_from_slice(b"0000644\0");
@@ -44,7 +50,8 @@ fn member(out: &mut Vec<u8>, path: &str, typeflag: u8, data: &[u8], link: &str) 
 	out.resize(out.len().next_multiple_of(512), 0);
 }
 
-fn finish(mut out: Vec<u8>) -> Vec<u8> {
+/// End an archive.
+pub(in super::super) fn finish(mut out: Vec<u8>) -> Vec<u8> {
 	out.resize(out.len() + 1024, 0);
 	out
 }

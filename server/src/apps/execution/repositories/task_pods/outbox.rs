@@ -84,6 +84,9 @@ enum Answer {
 		/// The staging reservation that protects the published object until
 		/// the answer's transaction promotes it (ADR 0239 §1b).
 		reservations: staging::Reservations,
+		/// The inputs the snapshot was asked against: a Stint Rebase can
+		/// move the live Layer before the answer arrives (ADR 0239 §2b).
+		capture: lifecycle::Capture,
 	},
 }
 
@@ -110,7 +113,10 @@ async fn run_due(store: &Store, layer: Option<Uuid>) -> Result<()> {
 	use futures_util::{StreamExt as _, stream};
 	let _pass = sweep::Pass::start("layer_outbox");
 	let mut due = Query::select();
+	// Materialize commands run only on the dedicated Materializer (ADR 0239
+	// §3b): neither this pass nor `run_layer_now` may wait on one.
 	due.from_as("execution_task_layer_commands", "c")
+		.and_where(Expr::col("command_kind").eq(Expr::value(lifecycle::LIFECYCLE_COMMANDS)))
 		.and_where(Expr::col("next_attempt_at").lte(Expr::value(Utc::now())));
 	if let Some(layer) = layer {
 		due.and_where(Expr::col("layer_id").eq(Expr::value(layer)));
@@ -356,6 +362,8 @@ struct Settled {
 	poll: bool,
 	fold_layer: Option<Uuid>,
 	promoted: bool,
+	/// The step queued a Checkpoint Tree materialization.
+	materialize: bool,
 }
 
 impl Settled {
@@ -366,6 +374,9 @@ impl Settled {
 		}
 		if self.poll {
 			super::observations::wake();
+		}
+		if self.materialize {
+			super::materialize::wake();
 		}
 		if let Some(layer) = self.fold_layer {
 			super::fold::complete_pending(store, layer).await?;
@@ -380,6 +391,7 @@ async fn settle(store: &Store, row: &TaskLayerCommand, outcome: Outcome) -> Resu
 		poll: false,
 		fold_layer: None,
 		promoted: false,
+		materialize: false,
 	};
 	let mut tx = store.control_pool.begin(&scope()).await?;
 	let Some(mut current) = owned(&mut *tx, row).await? else {
@@ -393,7 +405,10 @@ async fn settle(store: &Store, row: &TaskLayerCommand, outcome: Outcome) -> Resu
 					settled.fold_layer = Some(*layer);
 				}
 				settled.poll = matches!(&answer, Answer::Ensured(..) | Answer::WarmEnsured(..));
-				(settled.released, settled.promoted) = answer_with(&mut tx, answer).await?;
+				let answered = answer_with(&mut tx, answer).await?;
+				settled.released = answered.released;
+				settled.promoted = answered.promoted;
+				settled.materialize = answered.materialize;
 			}
 			forget(&mut tx, row.id).await?;
 		}
@@ -422,13 +437,10 @@ async fn forget(tx: &mut crate::database::native::Transaction, id: Uuid) -> Resu
 /// reservation is promoted to a Tenant blob at its storage generation, with
 /// its capture provenance, in the transaction that records
 /// `snapshot_uploaded` (ADR 0239 §1b step 4).
-/// Returns whether the reducer returned the reservation of capacity (wake
-/// capacity waiters only after its transaction committed) and whether the
-/// snapshot's staging reservation was promoted.
 async fn answer_with(
 	tx: &mut crate::database::native::Transaction,
 	answer: Answer,
-) -> Result<(bool, bool)> {
+) -> Result<Answered> {
 	let now = Utc::now();
 	match answer {
 		Answer::Ensured(layer, generation) => {
@@ -438,10 +450,14 @@ async fn answer_with(
 			lifecycle::record_warm_ensured(tx, pod, generation, now).await?
 		}
 		Answer::Layer(layer, event) => {
-			let released = lifecycle::apply(tx, layer, &event, now)
-				.await?
-				.is_some_and(|applied| applied.step.commands.contains(&Command::ReturnReservation));
-			return Ok((released, false));
+			let Some(applied) = lifecycle::apply(tx, layer, &event, now).await? else {
+				return Ok(Answered::default());
+			};
+			return Ok(Answered {
+				released: applied.step.commands.contains(&Command::ReturnReservation),
+				promoted: false,
+				materialize: materializes(&applied),
+			});
 		}
 		Answer::Warm(pod, generation, kind) => {
 			lifecycle::apply_warm(tx, pod, Some((generation, &kind)), now).await?;
@@ -453,9 +469,10 @@ async fn answer_with(
 			digest,
 			bytes,
 			reservations,
+			capture,
 		} => {
 			let Some(rows) = lifecycle::load(tx, layer).await? else {
-				return Ok((false, false));
+				return Ok(Answered::default());
 			};
 			let hash = digest.to_string();
 			let observation = Observation {
@@ -473,8 +490,11 @@ async fn answer_with(
 			let mut applied =
 				lifecycle::apply_rows(tx, rows, &Event::Observed(observation), now).await?;
 			if applied.step.ignored.is_none() {
+				// A deferred tree request starts once its checkpoint is saved.
+				let materialize = materializes(&applied);
 				let rows = &mut applied.rows;
 				staging::promote(tx, &reservations).await?;
+				lifecycle::record_capture(tx, rows, checkpoint, &capture, bytes).await?;
 				preservation::captured(tx, rows, checkpoint, &hash).await?;
 				rows.layer.restore_bytes = Some(i64::try_from(bytes).unwrap_or(i64::MAX));
 				if matches!(checkpoint, CheckpointKey::Stint(_)) {
@@ -484,11 +504,32 @@ async fn answer_with(
 					.save_with_executor(&mut **tx, &rows.layer)
 					.await
 					.map_err(DbError::from)?;
-				return Ok((false, true));
+				return Ok(Answered {
+					released: false,
+					promoted: true,
+					materialize,
+				});
 			}
 		}
 	}
-	Ok((false, false))
+	Ok(Answered::default())
+}
+
+/// What an applied answer leaves to do after its transaction commits.
+#[derive(Default)]
+struct Answered {
+	/// The reducer returned the reservation of capacity: wake capacity
+	/// waiters.
+	released: bool,
+	/// The snapshot's staging reservation was promoted.
+	promoted: bool,
+	/// The step queued a Checkpoint Tree materialization: wake the
+	/// Materializer.
+	materialize: bool,
+}
+
+fn materializes(applied: &lifecycle::Applied) -> bool {
+	applied.step.commands.iter().any(Command::materializes)
 }
 
 /// What a command needs from the database, read without the Space lock.
@@ -778,12 +819,13 @@ async fn run_layer(
 				CheckpointKey::Copy(id) => json!({ "of": "stint", "id": id }),
 				_ => json!(checkpoint),
 			};
+			let capture = lifecycle::Capture::of(&current.layer, *task_generation);
 			let body = json!({
 				"checkpoint": wire_checkpoint,
 				"task_generation": task_generation,
 				"versions": {
-					"base": current.layer.base_version_id,
-					"inherited": current.layer.inherited_version_id,
+					"base": capture.base,
+					"inherited": capture.inherited,
 				},
 			});
 			let runner = crate::bootstrap::operation_runner(store)?;
@@ -839,6 +881,7 @@ async fn run_layer(
 				digest,
 				bytes,
 				reservations,
+				capture,
 			})))
 		}
 		Command::DeleteVolume { claim_uid } => {
@@ -953,6 +996,9 @@ async fn run_layer(
 				},
 			))))
 		}
+		// Never here: `run_due` selects lifecycle commands only. Repeat rather
+		// than forget, so a checkpoint's tree is never dropped.
+		Command::MaterializeCheckpoint { .. } => Ok(Outcome::Repeat(backoff(row.attempts))),
 		// Server-only commands run inside `lifecycle::apply`.
 		_ => Ok(Outcome::Obsolete),
 	}
@@ -1254,6 +1300,8 @@ async fn run_warm(store: &Store, row: &TaskLayerCommand, command: &Command) -> R
 				_ => Ok(Outcome::Repeat(backoff(row.attempts))),
 			}
 		}
+		// A Warm Pod has no checkpoint; `run_due` never selects one anyway.
+		Command::MaterializeCheckpoint { .. } => Ok(Outcome::Repeat(backoff(row.attempts))),
 		_ => Ok(Outcome::Obsolete),
 	}
 }

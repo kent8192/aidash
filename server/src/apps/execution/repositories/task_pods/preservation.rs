@@ -43,6 +43,8 @@ fn record(
 		.digest(digest)
 		.base_version_id(Some(layer.base_version_id))
 		.inherited_version_id(layer.inherited_version_id)
+		.space_ancestor_id(layer.space_ancestor_id)
+		.patch_version_id(layer.patch_version_id)
 		.captured_at(Utc::now())
 		.finish())
 }
@@ -58,6 +60,8 @@ async fn remember(
 			&& c.kind == capture.kind
 			&& c.base_version_id == capture.base_version_id
 			&& c.inherited_version_id == capture.inherited_version_id
+			&& c.space_ancestor_id == capture.space_ancestor_id
+			&& c.patch_version_id == capture.patch_version_id
 	}) {
 		return Ok(());
 	}
@@ -78,8 +82,15 @@ fn capture_id(layer: &TaskLayer, checkpoint: CheckpointKey) -> Uuid {
 	}
 }
 
-/// Pin the exact lowers before the Runner starts writing a snapshot. A failed
-/// upload or a process restart must not let a later rebase collect them.
+/// Pin the exact lowers, Space ancestor and patch version before the Runner
+/// starts writing a snapshot. A failed upload, a process restart or a rebase
+/// while the snapshot streams must not collect what its capture provenance
+/// names.
+///
+/// `layer` was read without a lock, so a rebase may already have moved it
+/// and collected what it named. Every collector holds the Space lock; under
+/// it the Layer must still name the same versions, or the snapshot is asked
+/// again from a fresh read.
 pub(super) async fn pin_inputs(
 	store: &Store,
 	layer: &TaskLayer,
@@ -91,6 +102,24 @@ pub(super) async fn pin_inputs(
 			&layer.tenant,
 		)?)
 		.await?;
+	locks::space(&mut *tx, &layer.tenant, layer.scratch_space_id).await?;
+	let unchanged = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(layer.id))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+		.is_some_and(|now| {
+			now.base_version_id == layer.base_version_id
+				&& now.inherited_version_id == layer.inherited_version_id
+				&& now.space_ancestor_id == layer.space_ancestor_id
+				&& now.patch_version_id == layer.patch_version_id
+		});
+	if !unchanged {
+		return Err(Error::Conflict(
+			"the Task Layer moved before its snapshot inputs were pinned".into(),
+		));
+	}
 	let mut rows = history(&mut tx, layer).await?;
 	let capture = record(layer, layer.id, fence, "inputs", None)?;
 	remember(&mut tx, &mut rows, capture).await?;

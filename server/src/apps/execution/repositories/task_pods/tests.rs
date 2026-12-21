@@ -1190,7 +1190,7 @@ async fn stow(
 
 mod adaptive_storage;
 mod final_completion;
-mod machines;
+pub(super) mod machines;
 mod ported_lease_isolation;
 mod ported_missing_volumes;
 mod ported_unsaved_layers;

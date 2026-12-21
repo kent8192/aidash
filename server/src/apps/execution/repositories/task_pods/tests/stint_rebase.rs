@@ -494,7 +494,7 @@ async fn child_waits_once_then_mounts_the_saved_parent_copy(#[future] database: 
 		)
 		.await
 		.unwrap();
-		assert!(matches!(result, Err(PlacementWait::Checkpoint)));
+		assert!(matches!(result, Err(PlacementWait::Checkpoint(_))));
 		tx.commit().await.unwrap();
 	}
 	assert!(calls.lock().unwrap().is_empty());

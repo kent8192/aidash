@@ -338,6 +338,8 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0304_cache_retention"),
 	("execution", "0309_merge_placement_and_cache"),
 	("execution", "0310_blob_deletion_fencing"),
+	("execution", "0311_checkpoint_trees"),
+	("execution", "0312_checkpoint_trees_state"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -595,6 +597,8 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0304_cache_retention"),
 	("execution", "0309_merge_placement_and_cache"),
 	("execution", "0310_blob_deletion_fencing"),
+	("execution", "0311_checkpoint_trees"),
+	("execution", "0312_checkpoint_trees_state"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -868,6 +872,8 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0304_cache_retention"),
 	("execution", "0309_merge_placement_and_cache"),
 	("execution", "0310_blob_deletion_fencing"),
+	("execution", "0311_checkpoint_trees"),
+	("execution", "0312_checkpoint_trees_state"),
 ];
 
 /// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each
@@ -1069,7 +1075,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 		["0128_merge_topology_and_external_agent_descriptor"]
 	);
 	assert_eq!(head("identity"), ["0184_merge_decisions_and_inputs"]);
-	assert_eq!(head("execution"), ["0310_blob_deletion_fencing"]);
+	assert_eq!(head("execution"), ["0312_checkpoint_trees_state"]);
 	assert_eq!(head("knowledge"), ["0078_drive_index_staging_state"]);
 	assert_eq!(head("workspaces"), ["0145_drop_task_plan_node_stops"]);
 	assert_eq!(
@@ -1087,7 +1093,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		184
+		185
 	);
 	let tables = migrations
 		.iter()
@@ -2402,14 +2408,14 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0311_policy_probe")
+		.get_migration("execution", "0313_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
 		vec![(
 			"execution".to_owned(),
-			"0310_blob_deletion_fencing".to_owned()
+			"0312_checkpoint_trees_state".to_owned()
 		)]
 	);
 	assert!(generated.operations.is_empty());
@@ -2646,6 +2652,8 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_blob_deletion_fencing"),
+			("execution", "0311_checkpoint_trees"),
+			("execution", "0312_checkpoint_trees_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -3244,7 +3252,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		184
+		185
 	);
 }
 
@@ -4558,6 +4566,191 @@ async fn blob_deletion_fencing_round_trips_and_refuses_an_undrained_downgrade(
 	assert!(after > 0);
 }
 
+/// ADR 0239: 0311 adds capture provenance, Checkpoint Tree outputs,
+/// versions under construction, materialize commands and pinned checkpoint
+/// waits. Its CHECKs refuse inconsistent trees and commands; reversal refuses
+/// an undrained materialize command or version under construction (an older
+/// binary cannot parse the one and would publish the other) and otherwise
+/// round-trips.
+#[rstest]
+#[tokio::test]
+async fn checkpoint_trees_refuse_inconsistent_rows_and_an_undrained_downgrade(
+	#[future] fresh_database: MigrationFixture,
+) {
+	// Arrange
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	fixture.tenant_root("acme").await;
+	let space = fixture.scratch_space("acme").await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let migration =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.get_migration("execution", "0311_checkpoint_trees")
+			.await
+			.unwrap();
+	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
+	let (layer, base, task, thread, checkpoint) = (
+		Uuid::new_v4(),
+		Uuid::new_v4(),
+		Uuid::new_v4(),
+		Uuid::new_v4(),
+		Uuid::new_v4(),
+	);
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO threads (id,tenant,node,title,revision,scratch_space_id,created_by) VALUES ($1,'acme',$2,'Trees',1,$3,'alice')").bind(thread).bind(&node).bind(space).execute(&mut *tx).await.unwrap();
+	sqlx::query("INSERT INTO tasks (id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,'acme',$2,'Trees','Fixture','COMPLETED',1,'alice')").bind(task).bind(thread).execute(&mut *tx).await.unwrap();
+	sqlx::query("INSERT INTO execution_space_base_versions (id,tenant,scratch_space_id,digest,manifest_bytes,is_current,created_at) VALUES ($1,'acme',$2,$3,0,true,now())").bind(base).bind(space).bind(format!("sha256:{}","ab".repeat(32))).execute(&mut *tx).await.unwrap();
+	sqlx::query("INSERT INTO execution_task_layers (id,tenant,scratch_space_id,task_id,task_generation,base_version_id,storage_bytes,last_active_at) VALUES ($1,'acme',$2,$3,1,$4,21474836480,now())").bind(layer).bind(space).bind(task).bind(base).execute(&mut *tx).await.unwrap();
+	sqlx::query("INSERT INTO execution_layer_checkpoints (id,tenant,scratch_space_id,layer_id,task_generation,ended_at,state,digest,kind,position,input_base_version_id,derivation_format_version,archive_bytes,capture_task_generation) VALUES ($1,'acme',$2,$3,1,now(),'saved',$4,'copy',1,$5,1,10,1)").bind(checkpoint).bind(space).bind(layer).bind(format!("sha256:{}","cd".repeat(32))).bind(base).execute(&mut *tx).await.unwrap();
+	tx.commit().await.unwrap();
+	let refused = |statement: &'static str, guard: &'static str| {
+		let pool = pool.clone();
+		async move {
+			let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+				.await
+				.unwrap();
+			let error = sqlx::query(statement)
+				.bind(checkpoint)
+				.bind(space)
+				.bind(layer)
+				.execute(&mut *tx)
+				.await
+				.unwrap_err();
+			assert!(error.to_string().contains(guard), "{guard}: {error}");
+		}
+	};
+
+	// Act + Assert: inconsistent trees, versions and commands are refused.
+	refused(
+		"UPDATE execution_layer_checkpoints SET materialization_state = 'ready' WHERE id = $1 AND scratch_space_id = $2 AND layer_id = $3",
+		"execution_layer_checkpoints_materialization_ready",
+	)
+	.await;
+	refused(
+		"UPDATE execution_layer_checkpoints SET materialization_error_kind = 'archive' WHERE id = $1 AND scratch_space_id = $2 AND layer_id = $3",
+		"execution_layer_checkpoints_materialization_error",
+	)
+	.await;
+	refused(
+		"UPDATE execution_layer_checkpoints SET state = 'missing', digest = NULL, materialization_state = 'pending' WHERE id = $1 AND scratch_space_id = $2 AND layer_id = $3",
+		"execution_layer_checkpoints_materialization_",
+	)
+	.await;
+	refused(
+		"UPDATE execution_space_base_versions SET constructing_for = $1 WHERE scratch_space_id = $2 AND is_current AND $3::uuid IS NOT NULL",
+		"execution_space_base_versions_constructing",
+	)
+	.await;
+	refused(
+		"INSERT INTO execution_task_layer_commands (id,tenant,scratch_space_id,layer_id,command,attempts,next_attempt_at,created_at,command_kind) VALUES (gen_random_uuid(),'acme',$2,$3,'{\"MaterializeCheckpoint\":{\"checkpoint_id\":\"00000000-0000-0000-0000-000000000000\"}}',0,now(),now(),'materialize_checkpoint') RETURNING $1::uuid",
+		"execution_task_layer_commands_kind",
+	)
+	.await;
+	refused(
+		"INSERT INTO execution_task_layer_commands (id,tenant,scratch_space_id,layer_id,command,attempts,next_attempt_at,created_at,claim_token,claim_expires_at) VALUES (gen_random_uuid(),'acme',$2,$3,'\"ForgetLayer\"',0,now(),now(),$1,now())",
+		"execution_task_layer_commands_kind",
+	)
+	.await;
+
+	// A queued materialize command and a version under construction each
+	// refuse the downgrade without changing anything.
+	let command = format!(
+		"INSERT INTO execution_task_layer_commands (id,tenant,scratch_space_id,layer_id,command,attempts,next_attempt_at,created_at,command_kind,checkpoint_id) VALUES (gen_random_uuid(),'acme',$2,$3,'{{\"MaterializeCheckpoint\":{{\"checkpoint_id\":\"{checkpoint}\"}}}}',0,now(),now(),'materialize_checkpoint',$1)"
+	);
+	let undrained = [
+		(
+			command,
+			"DELETE FROM execution_task_layer_commands WHERE checkpoint_id = $1 AND scratch_space_id = $2 AND layer_id = $3".to_owned(),
+			"checkpoint_trees_commands_require_drain",
+		),
+		(
+			"INSERT INTO execution_space_base_versions (id,tenant,scratch_space_id,digest,manifest_bytes,is_current,created_at,constructing_for) SELECT gen_random_uuid(),'acme',$2,'sha256:' || repeat('ef', 32),0,false,now(),$1 WHERE $3::uuid IS NOT NULL".to_owned(),
+			"DELETE FROM execution_space_base_versions WHERE constructing_for = $1 AND scratch_space_id = $2 AND $3::uuid IS NOT NULL".to_owned(),
+			"checkpoint_trees_versions_require_drain",
+		),
+	];
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone());
+	for (insert, delete, guard) in &undrained {
+		for statement in [insert, delete] {
+			if statement == delete {
+				let before = recorded_keys(&fixture.connection).await;
+				let error = executor
+					.rollback_migrations(std::slice::from_ref(&migration))
+					.await
+					.unwrap_err();
+				assert!(error.to_string().contains(guard), "{guard}: {error}");
+				assert_eq!(recorded_keys(&fixture.connection).await, before);
+			}
+			let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+				.await
+				.unwrap();
+			sqlx::query(statement)
+				.bind(checkpoint)
+				.bind(space)
+				.bind(layer)
+				.execute(&mut *tx)
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+		}
+	}
+
+	// Drained, the migration reverses and applies again.
+	executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	let present = |table: &'static str, column: &'static str| {
+		let pool = pool.clone();
+		async move {
+			sqlx::query_scalar::<_, bool>(
+				"SELECT EXISTS (SELECT 1 FROM information_schema.columns \
+				 WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2)",
+			)
+			.bind(table)
+			.bind(column)
+			.fetch_one(&pool)
+			.await
+			.unwrap()
+		}
+	};
+	let columns = [
+		("execution_layer_checkpoints", "input_base_version_id"),
+		("execution_layer_checkpoints", "materialization_state"),
+		(
+			"execution_layer_checkpoints",
+			"output_effective_work_version_id",
+		),
+		("execution_space_base_versions", "constructing_for"),
+		("execution_task_layer_commands", "command_kind"),
+		("execution_task_layer_commands", "claim_token"),
+		("execution_task_capacity_waits", "category"),
+		("execution_task_capacity_waits", "checkpoint_id"),
+		("execution_layer_captures", "space_ancestor_id"),
+		("execution_layer_captures", "patch_version_id"),
+	];
+	for (table, column) in columns {
+		assert!(!present(table, column).await, "{table}.{column}");
+	}
+	executor.apply_migrations(&[migration]).await.unwrap();
+	for (table, column) in columns {
+		assert!(present(table, column).await, "{table}.{column}");
+	}
+	let state: String = sqlx::query_scalar(
+		"SELECT materialization_state FROM execution_layer_checkpoints WHERE id = $1",
+	)
+	.bind(checkpoint)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(
+		state, "not_requested",
+		"existing checkpoints start unrequested"
+	);
+}
+
 #[rstest]
 #[tokio::test]
 async fn complete_baseline_reverses_and_reapplies_through_the_management_graph(
@@ -5112,6 +5305,8 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_blob_deletion_fencing"),
+			("execution", "0311_checkpoint_trees"),
+			("execution", "0312_checkpoint_trees_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8498,6 +8693,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_blob_deletion_fencing"),
+			("execution", "0311_checkpoint_trees"),
+			("execution", "0312_checkpoint_trees_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8754,6 +8951,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_blob_deletion_fencing"),
+			("execution", "0311_checkpoint_trees"),
+			("execution", "0312_checkpoint_trees_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -9018,6 +9217,8 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_blob_deletion_fencing"),
+			("execution", "0311_checkpoint_trees"),
+			("execution", "0312_checkpoint_trees_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -9744,6 +9945,8 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_blob_deletion_fencing"),
+			("execution", "0311_checkpoint_trees"),
+			("execution", "0312_checkpoint_trees_state"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -9916,6 +10119,8 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_blob_deletion_fencing"),
+			("execution", "0311_checkpoint_trees"),
+			("execution", "0312_checkpoint_trees_state"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -10065,6 +10270,8 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_blob_deletion_fencing"),
+			("execution", "0311_checkpoint_trees"),
+			("execution", "0312_checkpoint_trees_state"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -10214,6 +10421,8 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_blob_deletion_fencing"),
+			("execution", "0311_checkpoint_trees"),
+			("execution", "0312_checkpoint_trees_state"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -10475,6 +10684,8 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_blob_deletion_fencing"),
+			("execution", "0311_checkpoint_trees"),
+			("execution", "0312_checkpoint_trees_state"),
 		])
 		.await;
 
@@ -10651,6 +10862,8 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_blob_deletion_fencing"),
+			("execution", "0311_checkpoint_trees"),
+			("execution", "0312_checkpoint_trees_state"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -11365,6 +11578,8 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_blob_deletion_fencing"),
+			("execution", "0311_checkpoint_trees"),
+			("execution", "0312_checkpoint_trees_state"),
 		])
 		.await;
 	let tenant = "call-owner";

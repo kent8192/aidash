@@ -1,6 +1,8 @@
 use super::*;
 use chrono::Duration;
 
+mod materialization;
+
 const POD: Uuid = Uuid::from_u128(1);
 const TASK: Uuid = Uuid::from_u128(2);
 const LAYER: Uuid = Uuid::from_u128(3);
@@ -49,6 +51,19 @@ impl Script {
 		let step = next(&self.slot, &event, at(now)).expect("allowed");
 		self.slot = step.slot;
 		self.commands = step.commands;
+		// The seam names a new Stint or final copy with its row id.
+		for (index, checkpoint) in self.slot.checkpoints.iter_mut().enumerate() {
+			if checkpoint.id.is_none() {
+				checkpoint.id = Some(Uuid::from_u128(
+					0xc0de_0000 + now as u128 * 64 + index as u128,
+				));
+			}
+		}
+		// The database CHECKs on `execution_layer_checkpoints` hold after
+		// every step the seam would store.
+		for checkpoint in &self.slot.checkpoints {
+			assert!(checkpoint.consistent(), "{checkpoint:?} after {event:?}");
+		}
 		step.ignored
 	}
 

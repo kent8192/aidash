@@ -103,18 +103,70 @@ pub(in super::super) struct VerifiedSpool {
 	digests: Arc<Mutex<HashMap<(u64, u64), Digest>>>,
 }
 
+/// Spool bytes reserved before the work that spools them was claimed
+/// (ADR 0239 §3b): a worker never holds a claim while waiting for budget.
+pub(in super::super) struct SpoolPermit {
+	bytes: u64,
+	lease: BudgetLease,
+	budget: Arc<dyn ArchiveBudget>,
+}
+
+impl SpoolPermit {
+	/// Reserve `bytes` of the process spool budget, waiting a bounded time.
+	pub(in super::super) async fn reserve(
+		budget: Arc<dyn ArchiveBudget>,
+		bytes: u64,
+	) -> Result<Self> {
+		let lease = budget.reserve_spool(bytes).await?;
+		Ok(Self {
+			bytes,
+			lease,
+			budget,
+		})
+	}
+
+	pub(in super::super) fn bytes(&self) -> u64 {
+		self.bytes
+	}
+}
+
 impl VerifiedSpool {
 	/// Spool `reader` to its end, checking its SHA-256 against `expected`
 	/// when given.
 	pub(in super::super) async fn fill(
 		budget: Arc<dyn ArchiveBudget>,
+		reader: impl AsyncRead + Unpin,
+		expected: Option<Digest>,
+	) -> Result<Self> {
+		Self::fill_from(budget, Reservation::default(), None, reader, expected).await
+	}
+
+	/// [`VerifiedSpool::fill`] into the bytes `permit` reserved. An archive
+	/// longer than the permit is refused: its recorded size was wrong.
+	pub(in super::super) async fn fill_reserved(
+		permit: SpoolPermit,
+		reader: impl AsyncRead + Unpin,
+		expected: Option<Digest>,
+	) -> Result<Self> {
+		let limit = permit.bytes;
+		let reservation = Reservation {
+			bytes: permit.bytes,
+			leases: vec![permit.lease],
+		};
+		Self::fill_from(permit.budget, reservation, Some(limit), reader, expected).await
+	}
+
+	async fn fill_from(
+		budget: Arc<dyn ArchiveBudget>,
+		reservation: Reservation,
+		limit: Option<u64>,
 		mut reader: impl AsyncRead + Unpin,
 		expected: Option<Digest>,
 	) -> Result<Self> {
 		let file = offload(budget.clone(), spool::create).await?;
 		let shared = Arc::new(SpoolFile {
 			file,
-			reservation: Mutex::new(Reservation::default()),
+			reservation: Mutex::new(reservation),
 		});
 		let mut sha = Sha256::new();
 		let mut buf = vec![0u8; CHUNK];
@@ -124,7 +176,15 @@ impl VerifiedSpool {
 			if read == 0 {
 				break;
 			}
-			shared.reserve(budget.as_ref(), read as u64).await?;
+			match limit {
+				Some(limit) if len + read as u64 > limit => {
+					return Err(Error::Conflict(format!(
+						"Task Layer archive is longer than its recorded {limit} bytes"
+					)));
+				}
+				Some(_) => {}
+				None => shared.reserve(budget.as_ref(), read as u64).await?,
+			}
 			let target = shared.clone();
 			let offset = len;
 			(buf, sha) = offload(budget.clone(), move || {
@@ -151,7 +211,6 @@ impl VerifiedSpool {
 		})
 	}
 
-	#[cfg(test)]
 	pub(in super::super) fn len(&self) -> u64 {
 		self.len
 	}

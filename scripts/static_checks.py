@@ -466,6 +466,14 @@ STATE_COLUMNS = (
     "lost", "restore", "phase", "phase_since", "warned", "storage_phase", "storage_target", "storage_held",
     "storage_clear_since", "generation", "retiring", "ready", "ready_since", "lease_expires_at", "stop_at",
     "ensured_at", "requested", "retry_at",
+    # Checkpoint Tree materialization (ADR 0239 §3a): every transition goes
+    # through `lifecycle::next`. The checkpoint's `retained_bytes` is left out
+    # because a Task Layer column shares the name; it is only ever written
+    # with the output versions listed here.
+    "materialization_state", "materialization_attempts", "materialization_error_kind",
+    "materialization_error_detail", "materialization_requested_at", "materialization_updated_at",
+    "output_upper_manifest_version_id", "output_effective_work_version_id",
+    "output_inherited_layout_version_id", "restore_uncompressed_bytes",
 )
 # Rows of the three models are named like this in the repository; a field of
 # another struct (the storage sampler's `self.generation`) is not a row.

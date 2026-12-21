@@ -292,7 +292,7 @@ async fn child_task_placement_waits_for_parent_take_snapshot_then_places_from_sa
 			.await
 			.unwrap();
 		assert!(
-			matches!(waited, Err(PlacementWait::Checkpoint)),
+			matches!(waited, Err(PlacementWait::Checkpoint(Some(_)))),
 			"child placement when parent has no saved copy must return PlacementWait::Checkpoint"
 		);
 		tx.commit().await.unwrap();

@@ -1509,3 +1509,35 @@ reverse-only preconditions. Before reversing, stop staging writers and let
 collection finish: the downgrade refuses while any staging reservation,
 generation-keyed catalogue row or deleting marker remains, because an older
 binary reads only legacy keys and knows no markers.
+
+`execution/0311_checkpoint_trees` (after `execution/0310_blob_deletion_fencing`)
+and its state-only companion `execution/0312_checkpoint_trees_state` add
+Checkpoint Trees (ADR 0239, #2101, #1903). A saved checkpoint records
+its fixed capture provenance (input base and inherited versions, Space
+ancestor, patch provenance as JSON, capture Task generation, derivation
+format and archive size) and its materialization (state, counted attempts,
+error, request and update times, the three published versions and the
+retained and restore byte counts). CHECKs tie the states together: a ready
+tree names all three versions and both byte counts, only a saved checkpoint
+has an in-flight or published tree, and an error kind always comes with
+its detail. Tenant-scoped foreign keys pin every input and output version.
+`execution_space_base_versions.constructing_for` names the checkpoint whose
+tree is still building a version; the version collector keeps such a row
+only while that tree is pending. Layer commands gain `command_kind`
+(`lifecycle` or `materialize_checkpoint`), a cascading `checkpoint_id` and a
+claim token and expiry, so the Layer outbox never runs a materialize command
+and the dedicated Materializer claims at most one per checkpoint. A
+snapshot's input pin in `execution_layer_captures` also records the Space
+ancestor and patch version, so a rebase while the snapshot streams cannot
+collect a version its capture provenance is about to name. Capacity
+waits gain a `category` and the checkpoint they wait for, so a capacity
+deadline never bounces a wait whose checkpoint is still being captured or
+materialized. Typed operations create every column, constraint and index.
+Raw SQL is used only to backfill existing checkpoint waits into the
+`checkpoint` category, which is a data change, and for the reverse-only
+drain checks. This release only answers requests for trees; consumers
+start requesting them once every server runs it (ADR 0239 rollout). Before
+reversing, stop the
+Materializer and let it drain: the downgrade refuses while any materialize
+command or version under construction remains, because an older binary
+cannot parse the command and would read the version as published.
