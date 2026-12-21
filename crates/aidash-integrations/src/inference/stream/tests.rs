@@ -293,6 +293,33 @@ fn streamed_rejections_require_context_evidence_for_recovery(
 	}
 }
 
+/// OpenRouter's canonical `error_type` alone separates an input context
+/// refusal and a payload refusal from other failures, whatever the message.
+#[rstest::rstest]
+#[case::context(400, "context_length_exceeded", Some(true))]
+#[case::payload(400, "payload_too_large", Some(false))]
+#[case::other(400, "invalid_request", None)]
+fn streamed_typed_rejections_need_no_provider_prose(
+	#[case] status: u16,
+	#[case] kind: &str,
+	#[case] overflow: Option<bool>,
+) {
+	let error = json!({"error": {"code": status, "message": "Provider returned error",
+		"metadata": {"error_type": kind}}});
+	let (result, _) = assemble(&sse(&[error], true), 4096, 1_048_576);
+	match overflow {
+		Some(true) => assert!(matches!(result, Err(Error::ContextOverflow)), "{result:?}"),
+		Some(false) => assert!(
+			matches!(result, Err(Error::ProviderInputTooLarge { .. })),
+			"{result:?}"
+		),
+		None => assert!(
+			matches!(result, Err(Error::ProviderRejected { .. })),
+			"{result:?}"
+		),
+	}
+}
+
 #[rstest::rstest]
 fn mid_stream_errors_are_sanitized_provider_rejections() {
 	// Arrange

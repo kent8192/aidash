@@ -383,6 +383,7 @@ fn other_unexpected_finish_reasons_remain_external() {
 #[case::message(400, json!({"error":{"message":"context_length_exceeded"}}))]
 #[case::anthropic(400, json!({"error":{"code":400,"message":"Provider returned error","metadata":{"raw":"prompt is too long: 210000 tokens > 200000 maximum"}}}))]
 #[case::payload_too_large(413, json!({"error":{"message":"prompt is too long"}}))]
+#[case::openrouter_type(400, json!({"error":{"code":400,"message":"Provider returned error","metadata":{"error_type":"context_length_exceeded"}}}))]
 fn provider_proven_overflow_is_typed(#[case] status: u16, #[case] body: Value) {
 	for byok in [false, true] {
 		assert!(matches!(
@@ -390,6 +391,20 @@ fn provider_proven_overflow_is_typed(#[case] status: u16, #[case] body: Value) {
 			Error::ContextOverflow
 		));
 	}
+}
+/// The Credential Broker relays only the classification, so OpenRouter's
+/// canonical type must classify there without relying on provider prose.
+#[rstest::rstest]
+#[case::context(400, "context_length_exceeded", Some("provider_context_overflow"))]
+#[case::payload(413, "payload_too_large", Some("provider_payload_too_large"))]
+#[case::other(400, "invalid_request", None)]
+fn broker_classifies_openrouter_typed_refusals(
+	#[case] status: u16,
+	#[case] kind: &str,
+	#[case] expected: Option<&str>,
+) {
+	let body = json!({"error":{"code":status,"message":"Provider returned error","metadata":{"error_type":kind}}});
+	assert_eq!(input_rejection_code(status, Some(&body)), expected);
 }
 /// The model a rejected call was sent to, with or without a Provider Credential.
 fn rejecting_model(byok: bool) -> ModelConfig {

@@ -190,11 +190,21 @@ impl InputShape {
 		let smaller = self.compactions > previous.compactions
 			&& self.text_bytes < previous.text_bytes
 			&& self.projection != previous.projection;
+		// A shorter admitted human Run Message prefix is a real reduction even
+		// when it drops only a text message after the last attachment.
+		let shorter_human = previous.human_through.is_some_and(|before| {
+			self.human_through.is_none_or(|now| now < before)
+				&& self.media.len() <= previous.media.len()
+				&& self.media_bytes <= previous.media_bytes
+				&& (self.text_bytes < previous.text_bytes
+					|| self.media_bytes < previous.media_bytes)
+		});
 		if rejection.cause.is_payload() {
 			(fewer && self.media_bytes < previous.media_bytes)
 				|| (smaller && self.media_bytes <= previous.media_bytes)
+				|| shorter_human
 		} else {
-			fewer || (smaller && self.media.len() <= previous.media.len())
+			fewer || (smaller && self.media.len() <= previous.media.len()) || shorter_human
 		}
 	}
 }
@@ -341,5 +351,43 @@ mod tests {
 		)
 		.unwrap();
 		assert!(state.is_initial());
+	}
+
+	#[test]
+	fn a_shorter_human_prefix_is_a_reduction_but_the_same_prefix_is_not() {
+		let previous = InputShape {
+			projection: "both".into(),
+			text_bytes: 200,
+			media_bytes: 1024,
+			human_through: Some(2),
+			..Default::default()
+		};
+		for cause in [
+			InputRejection::ContextOverflow,
+			InputRejection::ProviderInputTooLarge,
+		] {
+			let rejection = RejectedInput {
+				cause,
+				shape: previous.clone(),
+			};
+			// The image-bearing first message alone, without the trailing text.
+			let shorter = InputShape {
+				projection: "first".into(),
+				text_bytes: 150,
+				human_through: None,
+				..previous.clone()
+			};
+			assert!(shorter.reduced_from(&rejection), "{cause:?}");
+			let same = InputShape {
+				projection: "again".into(),
+				..previous.clone()
+			};
+			assert!(!same.reduced_from(&rejection), "{cause:?}");
+			let heavier = InputShape {
+				media_bytes: 2048,
+				..shorter.clone()
+			};
+			assert!(!heavier.reduced_from(&rejection), "{cause:?}");
+		}
 	}
 }

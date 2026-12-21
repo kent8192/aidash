@@ -109,6 +109,71 @@ async fn upstream(State(state): State<Arc<ProviderState>>, request: Request) -> 
 				.unwrap();
 		}
 		Some("huge") => return Response::new(Body::from(vec![b'x'; 1_048_577])),
+		Some(
+			mode @ ("stream_multiline" | "stream_malformed" | "stream_oversized"
+			| "stream_ordinary"),
+		) => {
+			let events = match mode {
+				// A failure whose JSON spans two `data:` lines, with provider
+				// text in a comment and in a non-token field.
+				"stream_multiline" => format!(
+					": {CANARY}\nid: {CANARY} trace\nevent: response.failed\ndata: {{\"type\":\"response.failed\",\"response\":{{\"status\":\"failed\",\ndata: \"error\":{{\"code\":\"invalid_prompt\",\"message\":\"Prompt rejected {CANARY}\"}},\"error_type\":\"context_length_exceeded\"}}}}\n\n"
+				),
+				"stream_malformed" => {
+					format!("data: {{\"error\":{{\"message\":\"request too large {CANARY}\"\n\n")
+				}
+				"stream_oversized" => format!(
+					"data: {{\"error\":{{\"code\":413,\"message\":\"{CANARY} {}\"}}}}\n\n",
+					"x".repeat(1024 * 1024)
+				),
+				_ => ": OPENROUTER PROCESSING\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"more\"}}]}\n\ndata: {\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2,\"total_tokens\":6}}\n\ndata: [DONE]\n\n".to_owned(),
+			};
+			let mut chunks =
+				vec!["data: {\"choices\":[{\"delta\":{\"content\":\"early\"}}]}\n\n".to_owned()];
+			// Split every event across small chunks to exercise event framing.
+			chunks.extend(
+				events
+					.as_bytes()
+					.chunks(7)
+					.map(|chunk| String::from_utf8_lossy(chunk).into_owned()),
+			);
+			let stream = futures_util::stream::iter(
+				chunks
+					.into_iter()
+					.map(|chunk| Ok::<_, std::io::Error>(Bytes::from(chunk))),
+			);
+			return Response::builder()
+				.header(header::CONTENT_TYPE, "text/event-stream")
+				.body(Body::from_stream(stream))
+				.unwrap();
+		}
+		Some(mode @ ("stream_context" | "stream_choice" | "responses_context")) => {
+			let failure = match mode {
+				"stream_context" => format!(
+					"data: {{\"error\":{{\"code\":400,\"message\":\"This model's maximum context length is 8192 tokens {CANARY}\"}},\"usage\":{{\"prompt_tokens\":4,\"completion_tokens\":2,\"total_tokens\":6}}}}\n\n"
+				),
+				"stream_choice" => format!(
+					"data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"partial\"}},\"finish_reason\":\"error\",\"error\":{{\"code\":502,\"message\":\"upstream {CANARY}\",\"metadata\":{{\"error_type\":\"provider_unavailable\",\"raw\":\"{CANARY}\"}}}}}}]}}\n\n"
+				),
+				_ => format!(
+					"event: response.failed\r\ndata: {{\"type\":\"response.failed\",\"response\":{{\"status\":\"failed\",\"error\":{{\"code\":\"invalid_prompt\",\"message\":\"Prompt rejected {CANARY}\"}},\"error_type\":\"context_length_exceeded\",\"usage\":{{\"input_tokens\":7,\"output_tokens\":0}}}}}}\r\n\r\n"
+				),
+			};
+			// Split the failure across chunks to exercise line framing.
+			let (head, tail) = failure.split_at(failure.len() / 2);
+			let chunks = [
+				"data: {\"choices\":[{\"delta\":{\"content\":\"early\"}}]}\n\n".to_owned(),
+				head.to_owned(),
+				tail.to_owned(),
+			];
+			let stream = futures_util::stream::iter(
+				chunks.map(|chunk| Ok::<_, std::io::Error>(Bytes::from(chunk))),
+			);
+			return Response::builder()
+				.header(header::CONTENT_TYPE, "text/event-stream")
+				.body(Body::from_stream(stream))
+				.unwrap();
+		}
 		_ => {}
 	}
 	if value.get("stream") == Some(&Value::Bool(true)) {
@@ -1482,6 +1547,162 @@ async fn sanitized_errors_and_audits_omit_canary_and_disconnects_are_audited() {
 		serde_json::from_str::<Value>(&logs[2]).unwrap()["status"],
 		499
 	);
+}
+
+/// ADR 0227: a provider failure on an open stream reaches the Worker only as
+/// machine codes and a typed class. Earlier output and usage survive.
+#[tokio::test]
+async fn streamed_failures_are_classified_without_exposing_provider_errors() {
+	let f = Fixture::new().await;
+	for (mode, code, kind) in [
+		("stream_context", json!(400), "context_length_exceeded"),
+		("stream_choice", json!(502), "provider_unavailable"),
+		(
+			"responses_context",
+			json!("invalid_prompt"),
+			"context_length_exceeded",
+		),
+	] {
+		let mut request = chat();
+		request["stream"] = json!(true);
+		request["test"] = json!(mode);
+		let response = f
+			.request(&f.claims(), "POST", "/api/v1/chat/completions", request)
+			.await;
+		assert_eq!(response.status(), 200, "{mode}");
+		let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+		let text = String::from_utf8(bytes.to_vec()).unwrap();
+		assert!(!text.contains(CANARY), "{mode}: {text}");
+		assert!(text.contains("early"), "{mode}: {text}");
+		let events: Vec<Value> = text
+			.lines()
+			.filter_map(|line| line.trim_end_matches('\r').strip_prefix("data: "))
+			.filter_map(|data| serde_json::from_str(data).ok())
+			.collect();
+		let error = match mode {
+			"stream_context" => {
+				let failure = &events[1];
+				assert_eq!(failure["usage"]["total_tokens"], 6);
+				failure["error"].clone()
+			}
+			"stream_choice" => {
+				let choice = &events[1]["choices"][0];
+				assert_eq!(choice["delta"]["content"], "partial");
+				assert_eq!(choice["finish_reason"], "error");
+				choice["error"].clone()
+			}
+			_ => {
+				let failed = &events[1]["response"];
+				assert_eq!(events[1]["type"], "response.failed");
+				assert_eq!(failed["status"], "failed");
+				assert_eq!(failed["error_type"], kind);
+				assert_eq!(failed["usage"]["input_tokens"], 7);
+				assert!(text.contains("event: response.failed\r\n"), "{text}");
+				failed["error"].clone()
+			}
+		};
+		assert_eq!(
+			error,
+			json!({"code": code, "message": "upstream rejected the request", "metadata": {"error_type": kind}}),
+			"{mode}"
+		);
+	}
+	let logs = f.logs.0.lock().unwrap();
+	assert!(logs.iter().all(|line| !line.contains(CANARY)));
+	let first: Value = serde_json::from_str(&logs[0]).unwrap();
+	assert_eq!(first["usage"]["total_tokens"], 6);
+}
+
+/// ADR 0227 § 3: the Broker inspects whole SSE events, so a failure split
+/// across `data:` lines is still rewritten, and an event it cannot inspect
+/// (malformed or over the budget) ends the stream with a failure that is never
+/// read as a proven input-size refusal. Ordinary output and usage survive.
+#[tokio::test]
+async fn uninspectable_stream_events_fail_closed() {
+	let f = Fixture::new().await;
+	for mode in [
+		"stream_multiline",
+		"stream_malformed",
+		"stream_oversized",
+		"stream_ordinary",
+	] {
+		let mut request = chat();
+		request["stream"] = json!(true);
+		request["test"] = json!(mode);
+		let response = f
+			.request(&f.claims(), "POST", "/api/v1/chat/completions", request)
+			.await;
+		assert_eq!(response.status(), 200, "{mode}");
+		// An uninspectable event ends the stream with an error after the safe
+		// failure, so collect the frames that arrived before it.
+		let mut body = response.into_body().into_data_stream();
+		let mut bytes = Vec::new();
+		let mut ended_with_error = false;
+		while let Some(frame) = body.next().await {
+			match frame {
+				Ok(frame) => bytes.extend_from_slice(&frame),
+				Err(_) => {
+					ended_with_error = true;
+					break;
+				}
+			}
+		}
+		assert_eq!(
+			ended_with_error,
+			matches!(mode, "stream_malformed" | "stream_oversized"),
+			"{mode}"
+		);
+		let text = String::from_utf8(bytes).unwrap();
+		assert!(!text.contains(CANARY), "{mode}: {text}");
+		assert!(
+			text.starts_with("data: {\"choices\":[{\"delta\":{\"content\":\"early\"}}]}\n\n"),
+			"{mode}"
+		);
+		let events: Vec<Value> = text
+			.lines()
+			.filter_map(|line| line.strip_prefix("data: "))
+			.filter_map(|data| serde_json::from_str(data).ok())
+			.collect();
+		match mode {
+			"stream_multiline" => {
+				let failed = &events[1]["response"];
+				assert_eq!(events[1]["type"], "response.failed");
+				assert_eq!(failed["error_type"], "context_length_exceeded");
+				assert_eq!(failed["error"]["message"], "upstream rejected the request");
+				assert!(
+					text.contains("\n:\nevent: response.failed\ndata: "),
+					"{text}"
+				);
+				assert!(!text.contains("id:"), "{text}");
+			}
+			"stream_malformed" | "stream_oversized" => {
+				assert_eq!(events.len(), 2, "{mode}: {text}");
+				let error = &events[1]["error"];
+				assert_eq!(
+					events[1],
+					json!({"type": "error", "error": {"code": 502, "message": "upstream rejected the request"}}),
+					"{mode}"
+				);
+				// The Worker's classifier never reads it as an input-size refusal.
+				assert_eq!(
+					aidash_integrations::inference::input_rejection_code(
+						502,
+						Some(&json!({"error": error}))
+					),
+					None,
+					"{mode}"
+				);
+			}
+			_ => {
+				assert_eq!(events[1]["choices"][0]["delta"]["content"], "more");
+				assert_eq!(events[2]["usage"]["total_tokens"], 6);
+				assert!(text.contains(":\n\n"), "{text}");
+				assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
+			}
+		}
+	}
+	let logs = f.logs.0.lock().unwrap();
+	assert!(logs.iter().all(|line| !line.contains(CANARY)));
 }
 
 #[tokio::test]

@@ -1255,6 +1255,74 @@ async fn human_attachments_are_deferred_as_whole_messages_after_a_payload_reject
 	assert!(run.context.media_replay.omitted.is_empty());
 }
 
+/// ADR 0227: the recorded boundary is the last Run Message the rejected
+/// request carried, here a text-only message after the attachment, so the
+/// retry halves the human batch and the text arrives once afterward.
+#[tokio::test]
+async fn a_rejected_attachment_and_trailing_text_retry_the_attachment_alone() {
+	let (mut run, backend) = fixture_run(vec![]);
+	let id = add_message(&backend, 1);
+	backend.0.human_images.lock().unwrap().insert(
+		id,
+		MediaReference {
+			selection: ModelMedia::ThreadAttachment(
+				aidash_domain::media::ThreadAttachmentSelection {
+					attachment_id: Uuid::new_v4(),
+					message_id: id,
+					expected_digest: "fixture".into(),
+					wav: false,
+				},
+			),
+			name: "human-1.png".into(),
+			audio: false,
+		},
+	);
+	add_message(&backend, 2);
+	backend
+		.0
+		.infer_outcomes
+		.lock()
+		.unwrap()
+		.push_back(Err(Error::ContextOverflow));
+	let token = run.lease_owner.unwrap();
+	for _ in 0..2 {
+		Executor::new(&backend)
+			.advance(&mut run, token, &mut NoVisibility)
+			.await
+			.unwrap();
+	}
+	assert_eq!(run.context.media_inferred_seq, 1);
+	assert_eq!(run.observed_input_seq, 1);
+	assert!(run.state.tool().unwrap().deferred_human_media);
+	for _ in 0..5 {
+		Executor::new(&backend)
+			.advance(&mut run, token, &mut NoVisibility)
+			.await
+			.unwrap();
+		if run.observed_input_seq == 2 {
+			break;
+		}
+	}
+	assert_eq!(run.observed_input_seq, 2);
+	let requests = backend.0.requests.lock().unwrap();
+	let text = |req: &ModelRequest| {
+		serde_json::to_string(&req.context)
+			.unwrap()
+			.matches("See message 2")
+			.count()
+	};
+	let images = |req: &ModelRequest| {
+		req.content_parts
+			.iter()
+			.filter(|p| matches!(p, ContentPart::Image { bytes, .. } if bytes.len() == 1024))
+			.count()
+	};
+	assert_eq!((images(&requests[0]), text(&requests[0])), (1, 1));
+	assert_eq!((images(&requests[1]), text(&requests[1])), (1, 0));
+	assert_eq!(text(&requests[2]), 1);
+	assert!(run.context.media_replay.omitted.is_empty());
+}
+
 #[tokio::test]
 async fn new_input_resets_recovery_and_keeps_the_full_pending_selection() {
 	let (mut run, backend) = twenty_pages();

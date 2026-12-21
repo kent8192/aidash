@@ -547,6 +547,42 @@ fn streamed_context_overflow_keeps_its_classification(#[case] event: Value) {
 	assert!(matches!(result, Err(Error::ContextOverflow)), "{result:?}");
 }
 
+/// OpenRouter puts its canonical `error_type` on the failed Responses object
+/// and collapses the native code, so the type alone decides the class.
+#[rstest::rstest]
+#[case::context("context_length_exceeded", Some(true))]
+#[case::payload("payload_too_large", Some(false))]
+#[case::other("server", None)]
+fn openrouter_typed_responses_failures_need_no_provider_prose(
+	#[case] kind: &str,
+	#[case] overflow: Option<bool>,
+) {
+	let failed = json!({"status":"failed","error":{"code":"server_error","message":"Provider returned error"},"error_type":kind});
+	let stream = sse(&[json!({"type":"response.failed","response":failed})]);
+	let recorder = Recorder::default();
+	let mut assembler = Assembler::openrouter(&recorder, MAX_RESPONSE_BYTES);
+	let streamed = assembler
+		.push(stream.as_bytes())
+		.and_then(|_| assembler.finish());
+	let whole = parse_response(failed.to_string().as_bytes());
+	for result in [streamed, whole] {
+		match overflow {
+			Some(true) => assert!(matches!(result, Err(Error::ContextOverflow)), "{result:?}"),
+			Some(false) => assert!(
+				matches!(result, Err(Error::ProviderInputTooLarge { .. })),
+				"{result:?}"
+			),
+			None => assert!(
+				!matches!(
+					result,
+					Err(Error::ContextOverflow | Error::ProviderInputTooLarge { .. })
+				),
+				"{result:?}"
+			),
+		}
+	}
+}
+
 #[test]
 fn unavailable_plan_usage_after_the_stream_opened_is_transient() {
 	let stream = sse(&[

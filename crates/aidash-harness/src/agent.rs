@@ -2516,17 +2516,24 @@ impl<'a> Executor<'a> {
 					&mut request,
 				))
 				.await?;
+				// Record the last Run Message this request actually carries, which
+				// may be a text-only message after the last attachment, so a
+				// rejection can halve the admitted human batch (ADR 0227).
+				let human_through = media
+					.through_seq
+					.filter(|_| !media.human_references.is_empty())
+					.filter(|through| {
+						new_messages
+							.iter()
+							.take_while(|(seq, _)| seq <= through)
+							.count() > 1
+					});
 				let planning = planning::Projection::measure(
 					&request,
 					&context,
 					&model_cfg,
 					&selection,
-					media
-						.human_references
-						.iter()
-						.map(|(seq, _)| *seq)
-						.max()
-						.filter(|_| new_messages.len() > 1),
+					human_through,
 				);
 				let threshold = model_cfg.compaction_threshold();
 				if context.ineffective_summary.as_ref() == Some(&planning.shape.projection)
