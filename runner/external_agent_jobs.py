@@ -10,9 +10,9 @@ import subprocess
 import tempfile
 import threading
 import time
+import unicodedata
 from urllib.parse import urlsplit
 
-import external_agent_files as files
 from runner_journal import Rejected, identity, save, sync_directory
 
 HARNESS = {'claude_code', 'codex', 'antigravity'}
@@ -30,7 +30,75 @@ HISTORY_METHODS = {'session/prompt', 'session/update', 'session/request_permissi
                    'terminal/kill', 'terminal/release'}
 LABEL = 'aidash-external-agent'
 ADAPTERS = '/opt/aidash/adapters/node_modules/.bin'
-SIGN_IN_SCRIPT = '/opt/aidash/account_sign_in.py'
+ACP = '/usr/local/bin/aidash-acp'
+SIGN_IN = (ACP, 'account-sign-in')
+CHUNK_BYTES = 4 << 20
+WORK_BYTES = 1 << 30
+MAX_FILES = 1024
+
+
+def valid_path(path):
+    if not isinstance(path, str) or '\\' in path:
+        return False
+    try:
+        size = len(path.encode())
+        return (size <= 1024 and all(p not in ('', '.', '..') and len(p.encode()) <= 255 for p in path.split('/'))
+                and not any(unicodedata.category(c) == 'Cc' for c in path))
+    except UnicodeError:
+        return False
+
+
+def validate_manifest(files):
+    if not isinstance(files, list) or len(files) > MAX_FILES:
+        raise Rejected(400, 'invalid External Agent file manifest')
+    seen, paths, total = set(), set(), 0
+    for entry in files:
+        if (not isinstance(entry, dict) or entry.keys() != {'id', 'path', 'size', 'digest'}
+                or not isinstance(entry['id'], str) or not valid_path(entry['path'])
+                or type(entry['size']) is not int or not 0 <= entry['size'] <= WORK_BYTES
+                or not isinstance(entry['digest'], str) or not re.fullmatch('[0-9a-f]{64}', entry['digest'])):
+            raise Rejected(400, 'invalid External Agent file')
+        file_id = identity(entry['id'])
+        path = entry['path']
+        if file_id in seen or path in paths:
+            raise Rejected(400, 'duplicate External Agent file')
+        seen.add(file_id)
+        paths.add(path)
+        total += entry['size']
+    for path in paths:
+        components = path.split('/')
+        if any('/'.join(components[:depth]) in paths for depth in range(1, len(components))):
+            raise Rejected(400, 'External Agent paths overlap')
+    if total > WORK_BYTES:
+        raise Rejected(413, 'External Agent workspace byte limit')
+    return total
+
+
+def write_chunk(path, offset, data, size):
+    if not 0 <= offset <= size or len(data) > CHUNK_BYTES or offset + len(data) > size:
+        raise Rejected(400, 'invalid External Agent chunk range')
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with os.fdopen(os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_CREAT, 0o600), 'r+b') as stream:
+        current = os.fstat(stream.fileno()).st_size
+        stream.seek(offset)
+        if offset < current:
+            if stream.read(len(data)) != data:
+                raise Rejected(409, 'FILE_CHANGED')
+        elif offset == current:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        else:
+            raise Rejected(409, 'missing preceding External Agent chunk')
+    return offset + len(data)
+
+
+def verify_file(path, entry):
+    with path.open('rb') as stream:
+        if os.fstat(stream.fileno()).st_size != entry['size']:
+            raise Rejected(409, 'External Agent file size mismatch')
+        if hashlib.file_digest(stream, 'sha256').hexdigest() != entry['digest']:
+            raise Rejected(409, 'External Agent file digest mismatch')
 
 
 def canonical(value):
@@ -199,7 +267,7 @@ def validate_request(request, gateway_origin=None):
     selected = request.get('files', [])
     if selected and call['operation'] != 'prompt':
         raise Rejected(400, 'materials require an External Agent prompt')
-    files.manifest(selected)
+    validate_manifest(selected)
     # The trusted server supplies a person identifier. The caller has no say in
     # the claim name or which provider profile a job can mount.
     profile_key = hashlib.sha256(canonical([profile, harness])).hexdigest()
@@ -261,6 +329,20 @@ class PermissionRelay:
                 entry['state'] = 'closed'
             if waiting:
                 self.jobs.write(record)
+
+
+def require_acp_capabilities(probe):
+    if probe.returncode == 0:
+        manifest = json.loads(probe.stdout)
+        if isinstance(manifest, dict):
+            caps = manifest.get('capabilities')
+            version = manifest.get('protocol_version')
+            if (isinstance(version, str) and re.fullmatch(r'1(?:\.(?:0|[1-9][0-9]*)){2}', version)
+                    and all(int(n) <= 0xffffffff for n in version.split('.'))
+                    and isinstance(caps, list) and all(isinstance(c, str) for c in caps)
+                    and {'account_sign_in', 'job_files', 'acp_process'}.issubset(caps)):
+                return
+    raise RuntimeError('Incompatible ACP job image')
 
 
 class ExternalAgentJobs:
@@ -444,7 +526,7 @@ class ExternalAgentJobs:
             existed = path.exists()
             if data and (not existed or offset >= path.stat().st_size):
                 self.runner.require_disk(len(data))
-            received = files.write_chunk(path, offset, data, entry['size'])
+            received = write_chunk(path, offset, data, entry['size'])
             if not existed:
                 sync_directory(path.parent)
                 sync_directory(self.root)
@@ -462,7 +544,7 @@ class ExternalAgentJobs:
                 path = self.file_dir(operation, 'inputs') / entry['id']
                 if not path.is_file():
                     raise Rejected(409, 'External Agent input is incomplete')
-                files.verify(path, entry)
+                verify_file(path, entry)
             record.update(status='accepted', accepted_at=time.time())
             self.write(record)
             self.start(record)
@@ -479,7 +561,7 @@ class ExternalAgentJobs:
                 raise Rejected(400, 'invalid External Agent artifact offset')
             with (self.file_dir(operation, 'artifacts') / file_id).open('rb') as stream:
                 stream.seek(offset)
-                data = stream.read(files.CHUNK_BYTES)
+                data = stream.read(CHUNK_BYTES)
             return {'data': base64.b64encode(data).decode(), 'offset': offset,
                     'size': entry['size'], 'digest': entry['digest']}
 
@@ -499,12 +581,12 @@ class ExternalAgentJobs:
         metadata = pod.get('metadata', {})
         if metadata.get('annotations', {}).get('aidash/digest') != record['digest']:
             raise Rejected(404, 'External Agent sign-in unavailable')
-        return operation, name, record
+        return operation, name
 
     def auth_challenge(self, operation):
-        operation, name, _ = self._active_auth_pod(operation)
+        operation, name = self._active_auth_pod(operation)
         probe = self.runner.kube(
-            ['exec', name, '-c', 'acp', '--', '/usr/bin/python3', SIGN_IN_SCRIPT, '--read-challenge'],
+            ['exec', name, '-c', 'acp', '--', *SIGN_IN, '--read-challenge'],
             timeout=5, check=False,
         )
         if probe.returncode == 2:
@@ -524,9 +606,9 @@ class ExternalAgentJobs:
     def deliver_auth_callback(self, operation, callback_url):
         if not isinstance(callback_url, str) or not 0 < len(callback_url) <= 8192:
             raise Rejected(400, 'invalid External Agent callback URL')
-        _, name, _ = self._active_auth_pod(operation)
+        _, name = self._active_auth_pod(operation)
         result = self.runner.kube(
-            ['exec', '-i', name, '-c', 'acp', '--', '/usr/bin/python3', SIGN_IN_SCRIPT, '--deliver-callback'],
+            ['exec', '-i', name, '-c', 'acp', '--', *SIGN_IN, '--deliver-callback'],
             canonical({'callback_url': callback_url}), timeout=15, check=False,
         )
         if result.returncode == 1:
@@ -715,8 +797,7 @@ class ExternalAgentJobs:
 
     @staticmethod
     def file_helper(name, action, entry=None):
-        command = ['exec', '-i', name, '-c', 'acp', '--', '/usr/bin/python3',
-                   '/opt/aidash/external_agent_files.py', action]
+        command = ['exec', '-i', name, '-c', 'acp', '--', ACP, 'files', action]
         if entry is not None:
             command.extend((entry['path'], str(entry['size']), entry['digest']))
         return command
@@ -732,7 +813,7 @@ class ExternalAgentJobs:
         if len(result.stdout) > 2 * MAX_REQUEST:
             raise Rejected(413, 'External Agent artifact manifest size limit')
         observed = json.loads(result.stdout)
-        files.manifest(observed)
+        validate_manifest(observed)
         inputs = {entry['path']: entry['digest'] for entry in record.get('files', [])}
         artifacts = [entry for entry in observed if inputs.get(entry['path']) != entry['digest']]
         if not artifacts:
@@ -746,7 +827,7 @@ class ExternalAgentJobs:
                 self.runner.kube_file(self.file_helper(name, 'fetch', entry), destination=stream, timeout=90)
                 stream.flush()
                 os.fsync(stream.fileno())
-            files.verify(target, entry)
+            verify_file(target, entry)
         sync_directory(directory)
         sync_directory(self.root)
         return artifacts
@@ -764,6 +845,9 @@ class ExternalAgentJobs:
         pod = self.runner.kube_json(['get', 'pod', name, '-o', 'json'])
         if pod['metadata'].get('annotations', {}).get('aidash/digest') != record['digest']:
             raise RuntimeError('External Agent Pod identity mismatch')
+        # Negotiate with this Pod, including queued jobs pinned before a rollback.
+        require_acp_capabilities(self.runner.kube(
+            ['exec', name, '-c', 'acp', '--', ACP, '--capabilities'], timeout=5, check=False))
         self.stage(name, record)
         with self.lock:
             record = self.read(operation)
@@ -777,10 +861,10 @@ class ExternalAgentJobs:
             job['gateway'] = gateway
         request = job
         if job['request']['operation'] == 'authenticate':
-            command += ['/usr/bin/python3', SIGN_IN_SCRIPT]
+            command += SIGN_IN
             request = {'job': job}
         else:
-            command += ['/usr/local/bin/aidash-acp', ADAPTERS, '/profile', '/work']
+            command += [ACP, ADAPTERS, '/profile', '/work']
         timeout = job['timeout_seconds'] + 15
         if job['request']['operation'] in HISTORY_JOBS:
             path = self.history_path(operation)

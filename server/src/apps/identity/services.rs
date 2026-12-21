@@ -35,6 +35,7 @@ pub mod provider_authorizations;
 pub mod provider_credential_command;
 pub mod provider_credentials;
 pub(crate) mod receiving_keys;
+pub(crate) mod run_inputs;
 pub mod secret_store_recovery;
 pub mod sign_in;
 pub mod subject_credential_command;

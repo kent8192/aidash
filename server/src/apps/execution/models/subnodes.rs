@@ -66,6 +66,7 @@ impl SubnodeRecord {
 		tenant: &str,
 		run: Uuid,
 	) -> crate::Result<Vec<(Uuid, bool)>> {
+		use reinhardt::query::{Condition, JoinType, TableRef};
 		let own = Query::select()
 			.column(Alias::new("thread_id"))
 			.from(Alias::new("authorization_execution"))
@@ -80,12 +81,36 @@ impl SubnodeRecord {
 				.and_where(
 					Expr::col("creator_run_id")
 						.eq(Expr::value(run))
-						.or(Expr::col("thread_id").in_subquery(own)),
+						.or(Expr::col("thread_id").in_subquery(own.clone())),
 				)
 				.union_all(
 					super::RunInput::delivered_inputs(run)
 						.column(("messages", "thread_id"))
 						.expr(Expr::val(true))
+						.distinct()
+						.to_owned(),
+				)
+				// A private link can be outside the inherited lease. Open it for
+				// proof only when this Run actually read a delivered message.
+				.union_all(
+					Query::select()
+						.column(("r", "thread_id"))
+						.expr(Expr::val(true))
+						.from_as("authorization_run_reads", "r")
+						.join(
+							JoinType::InnerJoin,
+							TableRef::table_alias(Alias::new("authorization_run_inputs"), Alias::new("i")),
+							Condition::all()
+								.add(Expr::col(("i", "tenant")).equals(("r", "tenant")))
+								.add(Expr::col(("i", "run_id")).equals(("r", "run_id")))
+								.add(Expr::col(("i", "thread_id")).equals(("r", "thread_id")))
+								.add(Expr::col(("i", "resource_kind")).equals(("r", "resource_kind")))
+								.add(Expr::col(("i", "resource_id")).equals(("r", "resource_id"))),
+						)
+						.and_where(Expr::col(("r", "tenant")).eq(tenant))
+						.and_where(Expr::col(("r", "run_id")).eq(Expr::value(run)))
+						.and_where(Expr::col(("r", "resource_kind")).eq("message"))
+						.and_where(Expr::col(("r", "thread_id")).not_in_subquery(own))
 						.distinct()
 						.to_owned(),
 				)

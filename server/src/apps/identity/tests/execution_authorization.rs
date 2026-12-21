@@ -9659,16 +9659,27 @@ async fn node_deletion_waits_for_a_subnode_write_before_publishing_run_controls(
 		.await
 		.unwrap();
 	// A member's write keeps this shared lock until its event is published.
-	let mut write = f.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query("SELECT id FROM subnodes WHERE id = $1 FOR SHARE")
-		.bind(subnode.subnode)
-		.fetch_one(&mut *write)
-		.await
-		.unwrap();
-	let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-		.fetch_one(&mut *write)
-		.await
-		.unwrap();
+	let mut write = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	use reinhardt::query::{LockType, PostgresQueryBuilder, Query};
+	aidash_server::database::native::query_scalar::<Uuid>(
+		&Query::select()
+			.column("id")
+			.from("subnodes")
+			.and_where(Expr::col("id").eq(Expr::value(subnode.subnode)))
+			.lock(LockType::Share)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *write)
+	.await
+	.unwrap();
+	let holder = aidash_server::database::native::query_scalar::<i32>(
+		&Query::select()
+			.expr(Expr::cust("pg_backend_pid()"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *write)
+	.await
+	.unwrap();
 	let path = format!("/api/tenants/acme/nodes/{node}/deletion");
 	let end = tokio::spawn(async move {
 		browser
@@ -9683,20 +9694,15 @@ async fn node_deletion_waits_for_a_subnode_write_before_publishing_run_controls(
 	)
 	.await;
 	assert!(!end.is_finished(), "deletion must wait for the write");
-	let published = sqlx::query("SELECT pg_advisory_xact_lock(71003201)")
-		.execute(&mut *write)
-		.await;
-	assert!(
-		published.is_ok(),
-		"the write must not deadlock: {published:?}"
-	);
-	sqlx::query("INSERT INTO events (id, tenant, node, thread_id, kind, data) VALUES ($1, 'acme', $2, $3, 'message.created', '{}')")
-		.bind(Uuid::new_v4())
-		.bind(rig.node.node.as_str())
-		.bind(subnode.thread)
-		.execute(&mut *write)
+	f.store
+		.event(
+			&mut write,
+			Some(subnode.thread),
+			"message.created",
+			json!({}),
+		)
 		.await
-		.unwrap();
+		.expect("the member event must not deadlock");
 	write.commit().await.unwrap();
 	let (status, body) = end.await.unwrap();
 	assert_eq!(

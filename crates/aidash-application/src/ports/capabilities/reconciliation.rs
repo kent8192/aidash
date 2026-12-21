@@ -7,6 +7,7 @@ use aidash_domain::{
 		operations::{
 			MountedFile,
 			reconciliation::{Area, Limits, Snapshot},
+			runner::HealthProfile,
 		},
 	},
 };
@@ -49,6 +50,24 @@ pub trait OperationReconciliationRepository: Send + Sync {
 		snapshot: &Snapshot,
 	) -> Result<Box<dyn OperationReconciliationScope + '_>>;
 	async fn withdraw(&self, snapshot: &Snapshot) -> Result<()>;
+	fn health_profile(&self) -> Result<HealthProfile>;
+	async fn read_external_material(
+		&self,
+		_snapshot: &Snapshot,
+		_source: &crate::external_agent::ResolvedMaterial,
+		_offset: u64,
+	) -> Result<Vec<u8>> {
+		Err(crate::Error::Forbidden)
+	}
+	async fn retain_external_artifacts(
+		&self,
+		_snapshot: &Snapshot,
+		_runner: &dyn super::runner::RunnerTransport,
+		_job: Uuid,
+		_files: &[crate::external_agent::TransferFile],
+	) -> Result<Value> {
+		Err(crate::Error::Forbidden)
+	}
 }
 #[async_trait]
 pub trait OperationReconciliationScope: Send {
@@ -59,26 +78,10 @@ pub trait OperationReconciliationScope: Send {
 	async fn require_builtin(&mut self, kind: &str) -> Result<()>;
 	async fn set_area(&mut self, state: &str) -> Result<()>;
 	async fn persist(&mut self, operation: &Snapshot) -> Result<()>;
-	async fn health(&mut self, cancelling: bool, python: bool) -> Result<Value>;
-	async fn request(&mut self, method: &str, path: &str, body: Option<Value>) -> Result<Value>;
 	async fn dispatch_files(&mut self, operation: &Snapshot) -> Result<Vec<MountedFile>>;
 	async fn upload_files(&mut self, operation: &Snapshot) -> Result<Vec<MountedFile>>;
 	async fn read_chunk(&mut self, file: &MountedFile, offset: u64) -> Result<Vec<u8>>;
 	async fn event(&mut self, data: Value) -> Result<()>;
-	async fn read_external_material(
-		&mut self,
-		_source: &crate::external_agent::ResolvedMaterial,
-		_offset: u64,
-	) -> Result<Vec<u8>> {
-		Err(crate::Error::Forbidden)
-	}
-	async fn retain_external_artifacts(
-		&mut self,
-		_job: Uuid,
-		_files: &[crate::external_agent::TransferFile],
-	) -> Result<Value> {
-		Err(crate::Error::Forbidden)
-	}
 	async fn record_external_agent_history(
 		&mut self,
 		_run: Uuid,

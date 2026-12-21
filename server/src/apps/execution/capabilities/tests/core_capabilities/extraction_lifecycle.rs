@@ -43,7 +43,7 @@ pub(super) async fn runner(
 
 #[rstest::fixture]
 fn extraction_lifecycle_fixture(
-	#[default("failed")] case: &'static str,
+	#[default("malformed")] case: &'static str,
 	#[future] runtime_fixture: CoreFixture,
 ) -> impl std::future::Future<Output = ExtractionFixture> {
 	let runtime_fixture = Box::pin(runtime_fixture);
@@ -82,10 +82,8 @@ fn extraction_lifecycle_fixture(
 		}
 		.unwrap();
 		let operation: Uuid = serde_json::from_value(data["operation_id"].clone()).unwrap();
-		let original = data["original"].clone();
 		let original_file: Uuid =
 			serde_json::from_value(data["original"]["file_id"].clone()).unwrap();
-		let digest = aidash_server::registry::digest(&json!(["extract/1", id, original]));
 		let disabled = case.starts_with("disabled");
 		let mut expected_runner = "absent";
 		if case != "disabled_undispatched" {
@@ -93,25 +91,22 @@ fn extraction_lifecycle_fixture(
 			data["instance"] = health["instance"].clone();
 			let undispatched = matches!(case, "disabled_intent" | "revoked_intent");
 			data["dispatch_pending"] = json!(undispatched);
+			let staged = matches!(case, "cancelled" | "disabled_staged");
+			let input = if staged || undispatched {
+				ORIGINAL
+			} else {
+				b"PK-invalid archive".as_slice()
+			};
+			let mut job = json!({"profile":"document","operation_id":operation,"usage_tenant":"acme","operation":{"kind":"extract","mode":"all"},"seconds":40,"disk_bytes":1048576,"output_bytes":65536,"input":{"path":"original","size":input.len(),"digest":aidash_server::capabilities::objects::digest(input)}});
+			data["document_job"] = job.clone();
 			if !undispatched {
-				let staged = matches!(case, "cancelled" | "disabled_staged");
-				let files = if staged {
-					json!([{"file_id":original["file_id"],"path":"original","scope":"references","size":original["size"],"digest":original["digest"]}])
+				if staged {
+					job["chunk"] = json!({"offset":0,"data":""});
 				} else {
-					json!([])
-				};
-				let code = if case == "truncated" {
-					r#"python -I -c 'print("x" * (9 << 20))'"#
-				} else if case == "malformed" {
-					"printf null"
-				} else if case == "failed" {
-					"exit 7"
-				} else {
-					"sleep 30; printf must-not-complete"
-				};
-				// Inject a real runner failure or leave its real input staging open.
-				// The database models the already committed extraction intent.
-				let observed = runner(&c, reqwest::Method::POST, "/v1/operations", Some(json!({"operation_id":operation,"area_id":id,"epoch":1,"digest":digest,"usage_tenant":"acme","kind":"shell","code":code,"seconds":40,"files":files}))).await;
+					job["chunk"] = json!({"offset":0,"data":STANDARD.encode(input)});
+				}
+				let observed =
+					runner(&c, reqwest::Method::POST, "/v2/document-jobs", Some(job)).await;
 				if staged {
 					assert_eq!(observed["status"], "awaiting_files");
 				}
@@ -119,43 +114,13 @@ fn extraction_lifecycle_fixture(
 					let cancelled = runner(
 						&c,
 						reqwest::Method::POST,
-						&format!("/v1/operations/{operation}/cancel"),
-						None,
+						&format!("/v2/document-jobs/{operation}/cancel"),
+						Some(json!({})),
 					)
 					.await;
 					assert_eq!(cancelled["status"], "cancelled");
 				}
-				if !staged {
-					let wanted = if matches!(case, "truncated" | "malformed") {
-						"completed"
-					} else if case == "failed" {
-						"failed"
-					} else {
-						"running"
-					};
-					let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
-					loop {
-						let observed = runner(
-							&c,
-							reqwest::Method::GET,
-							&format!("/v1/operations/{operation}"),
-							None,
-						)
-						.await;
-						if observed["status"] == wanted {
-							break;
-						}
-						assert!(tokio::time::Instant::now() < deadline, "{observed}");
-						tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-					}
-				}
-				expected_runner = if matches!(case, "truncated" | "malformed") {
-					"completed"
-				} else if case == "failed" {
-					"failed"
-				} else {
-					"cancelled"
-				};
+				expected_runner = if staged { "cancelled" } else { "completed" };
 			}
 			{
 				let query_bind_1 = id;
@@ -208,8 +173,8 @@ fn extraction_lifecycle_fixture(
 			path,
 			operation,
 			original_file,
-			expected: if case == "truncated" {
-				"extraction_failed"
+			expected: if case == "malformed" {
+				"malformed"
 			} else if disabled {
 				"admission_disabled"
 			} else {
@@ -279,7 +244,7 @@ async fn revoked_undispatched_extraction_intent_releases_its_original_object(
 		runner(
 			&f.c,
 			reqwest::Method::GET,
-			&format!("/v1/operations/{}", f.operation),
+			&format!("/v2/document-jobs/{}", f.operation),
 			None
 		)
 		.await["status"],
@@ -291,14 +256,11 @@ async fn revoked_undispatched_extraction_intent_releases_its_original_object(
 }
 
 #[rstest::rstest]
-#[case("failed")]
-#[case("cancelled")]
-#[case("truncated")]
 #[case("malformed")]
+#[case("cancelled")]
 #[case("disabled_undispatched")]
 #[case("disabled_intent")]
 #[case("disabled_staged")]
-#[case("disabled_running")]
 #[tokio::test]
 async fn extraction_releases_terminal_runner_payloads_and_rollback_starts_no_new_parser(
 	#[case] case: &'static str,
@@ -325,7 +287,7 @@ async fn extraction_releases_terminal_runner_payloads_and_rollback_starts_no_new
 		let observed = runner(
 			&f.c,
 			reqwest::Method::GET,
-			&format!("/v1/operations/{}", f.operation),
+			&format!("/v2/document-jobs/{}", f.operation),
 			None,
 		)
 		.await;
@@ -335,9 +297,7 @@ async fn extraction_releases_terminal_runner_payloads_and_rollback_starts_no_new
 		}
 		if observed["acknowledged"] == true {
 			assert_eq!(observed["termination_confirmed"], true);
-			assert_eq!(observed["stdout"], "");
-			assert_eq!(observed["files"], json!([]));
-			assert_eq!(observed["displays"], json!([]));
+			assert!(observed.get("stdout").is_none() && observed.get("files").is_none());
 			break;
 		}
 		assert!(

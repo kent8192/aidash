@@ -5,7 +5,16 @@ services:
   postgres:
     image: aidash-postgres:17-pg-jsonschema-0.3.4
     # Two Nodes run separate server/worker and framework/store pools.
-    command: ["-c", "max_connections=400"]
+    # Lock waits over one second reach the log, naming the holder (#1823).
+    command:
+      [
+        "-c",
+        "max_connections=400",
+        "-c",
+        "log_lock_waits=on",
+        "-c",
+        "deadlock_timeout=1s",
+      ]
     build:
       context: .
       dockerfile: deploy/postgres/Dockerfile

@@ -1,4 +1,5 @@
 //! Channel persistence ports on the existing policy and credential lease.
+use crate::apps::workspaces::models::Publisher;
 use crate::{
 	apps::workspaces::{
 		access::Lease,
@@ -61,6 +62,7 @@ pub(crate) struct NativeChannels<'a> {
 	pub(crate) lease: &'a mut Lease,
 	pub(crate) federation: Option<&'a crate::federation::Federation>,
 	pub(crate) run_id: Option<Uuid>,
+	pub(crate) remote_post: Option<crate::store::RemotePost<'a>>,
 	pub(crate) inserted: bool,
 	/// The Agent writing for `run_id`. Its Run holds the lease in the name of the
 	/// person who started it, who is not the sender of what the Agent writes.
@@ -182,7 +184,7 @@ impl ChannelScope for NativeChannels<'_> {
 		key: &str,
 	) -> Result<Message> {
 		if super::conducted::closed(self.lease.tx(), thread).await? {
-			if self.run_id.is_some() {
+			if self.run_id.is_some() || self.remote_post.is_some() {
 				return Err(aidash_application::Error::Conflict(
 					"thread is closed".into(),
 				));
@@ -200,18 +202,39 @@ impl ChannelScope for NativeChannels<'_> {
 		if self.run_id.is_none() {
 			super::scratch::require_thread_space(self.lease.tx().as_mut(), thread).await?;
 		}
+		if let Some(post) = self.remote_post {
+			let (message, inserted) = self
+				.store
+				.remote_message_in(self.lease.tx(), thread, sender, content, key, post)
+				.await?;
+			self.inserted = inserted;
+			return Ok(message);
+		}
 		if let Some(run) = self.run_id {
-			let message = MessageRecord::append_in(
+			let audience =
+				Store::resolve_run_audience(self.lease.tx().as_mut(), Some(run), thread).await?;
+			let message = crate::apps::workspaces::models::Message::publish_message(
 				self.lease.tx().as_mut(),
-				thread,
-				sender,
-				content,
-				key,
-				Some(run),
+				crate::apps::workspaces::models::NewMessage {
+					thread,
+					sender,
+					content,
+					key: Some(key),
+					publisher: Publisher::Run(run),
+					cause: None,
+				},
+				audience,
 			)
 			.await?;
 			self.store
-				.record_output_in(self.lease.tx(), Some(run), thread, "message", message.id)
+				.record_output_in_to(
+					self.lease.tx(),
+					Some(run),
+					thread,
+					"message",
+					message.id,
+					audience,
+				)
 				.await?;
 			return Ok(message);
 		}

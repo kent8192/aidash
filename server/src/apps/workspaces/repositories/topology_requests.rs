@@ -11,7 +11,7 @@ use aidash_domain::{
 	topology::migration::{Mode, Plan},
 };
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, QueryStatementBuilder,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -345,16 +345,19 @@ pub(crate) async fn migration_mode_at(
 	thread: Uuid,
 	sequence: Option<i64>,
 ) -> Result<Mode> {
-	let mut query = Query::select();
+	let mut query =
+		crate::apps::execution::models::event_records::readable(&mut **access.tx).await?;
 	query
 		.column(Alias::new("data"))
-		.from(Alias::new("events"))
 		.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 		.and_where(Expr::col("kind").eq(MIGRATION_MODE_EVENT_KIND));
 	if let Some(seq) = sequence {
 		query.and_where(Expr::col("sequence").lte(seq));
 	}
-	query.order_by(Alias::new("sequence"), Order::Desc).limit(1);
+	query
+		.order_by("sequence", Order::Desc)
+		.order_by("ordinal", Order::Desc)
+		.limit(1);
 	let data: Option<Value> =
 		crate::database::native::query_scalar(&query.to_string(PostgresQueryBuilder))
 			.scalar_optional(&mut **access.tx)
@@ -393,9 +396,9 @@ async fn requested_event_data(
 	request: Uuid,
 ) -> Result<Option<Value>> {
 	crate::database::native::query_scalar(
-		&Query::select()
+		&crate::apps::execution::models::event_records::readable(&mut **access.tx)
+			.await?
 			.column(Alias::new("data"))
-			.from(Alias::new("events"))
 			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 			.and_where(Expr::col("kind").eq("topology.requested"))
 			.and_where(Expr::cust("data ->> 'message_id'").eq(request.to_string()))
@@ -765,6 +768,7 @@ mod tests {
 		database::native,
 	};
 	use aidash_domain::topology::migration::{PieceRef, Record as MigrationRecord};
+	use reinhardt::query::Query;
 	use rstest::rstest;
 
 	fn sample_move_plan(id: &str, source: &str, holder: &str) -> Value {
