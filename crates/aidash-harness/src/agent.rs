@@ -1032,6 +1032,15 @@ impl<'a> Executor<'a> {
 		let Some(allowance) = fitting.policy.summary_allowance() else {
 			return Err(unavailable());
 		};
+		// The summary renders the same Skill envelopes as the main request. Saved
+		// before the attempt records its base revision.
+		cache::pin_public_skill_rendering(
+			store,
+			run,
+			token,
+			cache::renders_skill_envelopes(&plan.pruned),
+		)
+		.await?;
 		// Thread records other than messages are filtered one by one, and a
 		// summary rechecks only message sources: they stay verbatim instead.
 		aidash_application::context::retain_summarizable_turns(&mut plan.absorbed, |event| {
@@ -1362,6 +1371,8 @@ impl<'a> Executor<'a> {
 					probe.compactions = plan.pruned.prefix_rewrites();
 					probe.generation = u64::from(plan.pruned.exposure.head_generation);
 					probe.fallback = plan.pruned.exposure.fallback;
+					// The continuation repeats the main request's Run attachments.
+					probe.rebuild = cache::skill_rendering_changed(&probe.previous, &plan.pruned);
 					HistoryWindow::ContinuedSummary { through: last.seq }
 				} else {
 					HistoryWindow::StandaloneSummary
@@ -2903,6 +2914,8 @@ impl<'a> Executor<'a> {
 				let withhold_progress = context.execution_summary.is_some();
 				let mut plan_retry = aidash_application::model_calls::PlanRetry::default();
 				let mut media_replay = media_replay;
+				// Fence pinned renderers off before any provider sees the public envelopes.
+				cache::pin_public_skill_rendering(store, run, token, cache::renders_skill_envelopes(isolated_delivery_context)).await?;
 				let (inference, attempt, reservation, progress, started, resumed, recorded) = loop {
 					// Each provider call is a new Inference Attempt. Its Usage Record is
 					// durable before provider I/O and is keyed apart from the lease; its
@@ -2975,7 +2988,8 @@ impl<'a> Executor<'a> {
 							key.seq.saturating_mul(1 << 16).saturating_add(key.index as u64));
 						probe.omissions = std::mem::take(&mut media_replay.omissions);
 						probe.journal_tools = journal_tools;
-						probe.rebuild = compatibility_rebuild;
+						probe.rebuild = compatibility_rebuild
+							|| cache::skill_rendering_changed(&probe.previous, &run.context);
 						probe.strict = cache_features.rendering;
 					}
 					let provider = async {

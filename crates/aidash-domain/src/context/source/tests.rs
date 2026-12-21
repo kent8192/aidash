@@ -311,3 +311,37 @@ fn final_budget_drops_optional_envelopes_without_treating_equal_history_as_deliv
 		);
 	}
 }
+
+#[test]
+fn skill_projection_keeps_revision_pins_and_legacy_route_digests_private() {
+	for slot in ["skills", "registry_skills"] {
+		let mut item = placed(
+			&format!("{slot}/guide"),
+			json!("guide"),
+			slot,
+			"",
+			Some(Volatility::Run),
+		);
+		let id = Uuid::new_v4();
+		item.identity.revision = "private-pin".into();
+		item.detail = Some(DetailRoute {
+			tool: QualifiedRef::builtin("aidash://node", "skill_read"),
+			revision: item.identity.revision.clone(),
+			arguments: json!({"skill_id":id,"digest":"private-pin","path":"SKILL.md","offset":0,"max_chars":2048}),
+		});
+		let mut context = crate::context::Context::default();
+		context.source_contributions.push(item);
+		let projected = projection::project(&context, &json!({}));
+		let envelope = json!(projected.run[0]);
+		assert_eq!(
+			envelope["provenance"]["detail"]["arguments"]["skill_id"],
+			json!(id)
+		);
+		assert!(!envelope.to_string().contains("private-pin"));
+		assert!(!envelope.to_string().contains("digest"));
+		assert_eq!(
+			context.source_contributions[0].identity.revision,
+			"private-pin"
+		);
+	}
+}

@@ -11,6 +11,7 @@ pub fn retains_lease(event: &str) -> bool {
 			| "execution.semantic_recovered"
 			| "execution.estimate_pinned"
 			| "execution.plugin_tools_pinned"
+			| "execution.skill_rendering_pinned"
 			| "execution.mcp_checkpoint"
 			| "execution.memory_notice"
 			| "execution.unassigned_tasks_abandoned"

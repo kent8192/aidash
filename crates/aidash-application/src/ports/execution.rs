@@ -264,6 +264,13 @@ pub trait ExecutionStore: Send + Sync {
 	async fn pin_estimate(&self, run: &mut Run, token: Uuid) -> Result<()> {
 		self.save_run(run, token, "execution.estimate_pinned").await
 	}
+	/// Persist `RecoveryState::public_skill_rendering` without ending the
+	/// worker's lease, before a provider sees a Skill envelope without its pins,
+	/// so a Worker that renders them pinned can no longer lease the Run.
+	async fn pin_skill_rendering(&self, run: &mut Run, token: Uuid) -> Result<()> {
+		self.save_run(run, token, "execution.skill_rendering_pinned")
+			.await
+	}
 	/// Persist the plugin tools the Run just pinned without ending the worker's
 	/// lease, so a recovered Run never lists its servers again (ADR 0073).
 	async fn pin_plugin_tools(&self, run: &mut Run, token: Uuid) -> Result<()> {

@@ -23,6 +23,7 @@ use aidash_domain::registry::bindings::{
 };
 use aidash_domain::registry::{EntityRef, Entry, rules};
 use aidash_domain::run_input::RunInput;
+use aidash_domain::run_state::{PersistedCapability, StateRequirements};
 use aidash_domain::tool::providers::core_descriptor;
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
@@ -111,6 +112,8 @@ struct State {
 	conversation_memory: bool,
 	source_receipts: bool,
 	source_volatility: Option<context::source::Volatility>,
+	/// The cache witness of the previous request, when one is stored.
+	previous_witness: Mutex<Option<aidash_domain::provider::cache::Snapshot>>,
 	deny_source: bool,
 	deny_source_after_dispatch: bool,
 	memory_value: Mutex<Value>,
@@ -446,6 +449,25 @@ fn unexpected(operation: &str) -> ! {
 
 #[async_trait]
 impl ExecutionStore for Backend {
+	async fn previous_cache_request(
+		&self,
+		_: &Run,
+		_: Uuid,
+		_: aidash_domain::provider::usage::UsagePurpose,
+		_: Option<aidash_domain::model_call::Purpose>,
+	) -> Result<aidash_domain::provider::cache::Previous> {
+		use aidash_domain::provider::cache::{Baseline, Previous};
+		Ok(match self.0.previous_witness.lock().unwrap().clone() {
+			Some(snapshot) => Previous::Known(Box::new(Baseline {
+				attempt: Uuid::nil(),
+				elapsed_ms: 0,
+				snapshot,
+				input: None,
+				output: None,
+			})),
+			None => Previous::Gap,
+		})
+	}
 	async fn held_work_revision(&self, _: &Run) -> Result<Option<u64>> {
 		Ok(*self.0.held_work_revision.lock().unwrap())
 	}
@@ -1937,6 +1959,7 @@ fn fixture() -> Fixture {
 		conversation_memory: false,
 		source_receipts: false,
 		source_volatility: None,
+		previous_witness: Mutex::new(None),
 		deny_source: false,
 		deny_source_after_dispatch: false,
 		memory_value: Mutex::new(json!({"fact":"observed"})),
@@ -8695,6 +8718,171 @@ async fn fetched_sources_gain_delivery_only_after_an_accepted_exact_request(
 	let usage = canonical.backend.0.usage.lock().unwrap();
 	assert_eq!(receipt.accepted_inference, usage.last().unwrap().0.attempt);
 	assert_ne!(receipt.accepted_inference, usage.first().unwrap().0.attempt);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_pre_2014_witness_rebuilds_the_run_skill_envelope_once_before_dispatch(
+	mut canonical: Fixture,
+) {
+	use aidash_domain::provider::cache::Snapshot;
+	let text = "Release Skill summary rendered from its persisted contribution";
+	let mut contribution =
+		context::source::SourceContribution::from(context::source::SourceCandidate {
+			identity: context::source::CandidateIdentity {
+				source: QualifiedRef::builtin("aidash://node", "aidash.pdf"),
+				item: "registry_skills/aidash.pdf".into(),
+				revision: "sha256:pinned-release".into(),
+				range: None,
+			},
+			content: json!(text),
+			preview: text.into(),
+			provenance: vec![],
+			dependencies: vec![],
+			completeness: context::source::Completeness::Complete,
+			detail: None,
+			mandatory: false,
+		});
+	contribution.placement = Some(context::source::SourcePlacement {
+		slot: "registry_skills".into(),
+		pointer: String::new(),
+		volatility: Some(context::source::Volatility::Run),
+	});
+	canonical
+		.run
+		.context
+		.source_contributions
+		.push(contribution);
+	// The accepted request before the upgrade sealed the pinned rendering.
+	*canonical.backend.0.previous_witness.lock().unwrap() = Some(Snapshot::default());
+	assert!(advance_sources(&mut canonical).await.is_err());
+	{
+		let requests = canonical.backend.0.requests.lock().unwrap();
+		let sent = serde_json::to_string(&requests[0].context).unwrap();
+		assert!(sent.contains(text));
+		assert!(!sent.contains("sha256:pinned-release"));
+	}
+	assert_eq!(count(&canonical, "provider.compatibility_rebuild"), 1);
+	// Rollback boundary: before the provider saw the public envelope, the Run
+	// was saved requiring a Worker that renders it without pins.
+	assert_eq!(pinned_skill_rendering_saves(&canonical), 1);
+	let pending = canonical
+		.run
+		.worker_snapshot("execution.skill_rendering_pinned")
+		.unwrap()
+		.pending;
+	let requires = StateRequirements::from_pending(&pending).unwrap();
+	assert_eq!(
+		requires.unmet(PINNED_SKILL_WORKER),
+		["public_skill_rendering"]
+	);
+	assert!(requires.unmet(PersistedCapability::supported()).is_empty());
+
+	// That request's witness records the public rendering.
+	assert!(
+		canonical
+			.run
+			.context
+			.source_contributions
+			.iter()
+			.any(|item| item.identity.item == "registry_skills/aidash.pdf")
+	);
+	*canonical.backend.0.previous_witness.lock().unwrap() = Some(Snapshot {
+		public_skill_sources: true,
+		..Default::default()
+	});
+	canonical.run.step += 1;
+	assert!(advance_sources(&mut canonical).await.is_err());
+	assert_eq!(count(&canonical, "provider.infer"), 2);
+	assert_eq!(count(&canonical, "provider.compatibility_rebuild"), 1);
+	assert_eq!(pinned_skill_rendering_saves(&canonical), 1);
+	assert!(canonical.run.recovery.public_skill_rendering);
+}
+
+/// Every capability except the one Workers built before #2014 lack.
+const PINNED_SKILL_WORKER: &[PersistedCapability] = &[
+	PersistedCapability::PlacementWait,
+	PersistedCapability::ToolBatchState,
+	PersistedCapability::DegradedContext,
+	PersistedCapability::McpCallState,
+	PersistedCapability::McpSentRound,
+	PersistedCapability::ConnectionWait,
+	PersistedCapability::EventWait,
+	PersistedCapability::UnassignedAbandonment,
+	PersistedCapability::EarlyUnassignedAbandonment,
+	PersistedCapability::OutageWait,
+	PersistedCapability::OutageRetryState,
+	PersistedCapability::ExternalAgentAllowanceWait,
+];
+
+fn pinned_skill_rendering_saves(fixture: &Fixture) -> usize {
+	fixture
+		.backend
+		.0
+		.writes
+		.lock()
+		.unwrap()
+		.iter()
+		.filter(|(event, saved)| {
+			event == "execution.skill_rendering_pinned" && saved.recovery.public_skill_rendering
+		})
+		.count()
+}
+
+/// The marker is durable before dispatch: if it cannot be saved, no provider
+/// sees the public envelope. A Run without Skill sources never needs it.
+#[rstest]
+#[tokio::test]
+async fn a_public_skill_envelope_is_never_sent_before_its_rollback_marker_is_saved(
+	mut canonical: Fixture,
+) {
+	assert!(advance_sources(&mut canonical).await.is_err());
+	assert_eq!(count(&canonical, "provider.infer"), 1);
+	assert_eq!(pinned_skill_rendering_saves(&canonical), 0);
+	assert!(!canonical.run.recovery.public_skill_rendering);
+
+	let mut contribution =
+		context::source::SourceContribution::from(context::source::SourceCandidate {
+			identity: context::source::CandidateIdentity {
+				source: QualifiedRef::builtin("aidash://node", "aidash.pdf"),
+				item: "registry_skills/aidash.pdf".into(),
+				revision: "sha256:pinned-release".into(),
+				range: None,
+			},
+			content: json!("Release Skill summary"),
+			preview: "Release Skill summary".into(),
+			provenance: vec![],
+			dependencies: vec![],
+			completeness: context::source::Completeness::Complete,
+			detail: None,
+			mandatory: false,
+		});
+	contribution.placement = Some(context::source::SourcePlacement {
+		slot: "registry_skills".into(),
+		pointer: String::new(),
+		volatility: Some(context::source::Volatility::Run),
+	});
+	canonical
+		.run
+		.context
+		.source_contributions
+		.push(contribution);
+	*canonical.backend.0.failing_save.lock().unwrap() = Some("execution.skill_rendering_pinned");
+	canonical.run.step += 1;
+	assert!(advance_sources(&mut canonical).await.is_err());
+	assert_eq!(count(&canonical, "provider.infer"), 1);
+	assert!(
+		canonical
+			.backend
+			.0
+			.requests
+			.lock()
+			.unwrap()
+			.iter()
+			.all(|request| !serde_json::to_string(&request.context)
+				.unwrap()
+				.contains("Release Skill summary"))
+	);
 }
 
 #[rstest]

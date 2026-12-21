@@ -202,6 +202,7 @@ impl<'a> Wire<'a> {
 			generation: self.probe.generation,
 			media_epoch: self.probe.media_epoch,
 			fallback: self.probe.fallback,
+			public_skill_sources: true,
 		};
 		let evidence = match &self.probe.previous {
 			Previous::First => Evidence {
@@ -1336,6 +1337,64 @@ mod tests {
 		let changed = observe(&next, &request, &request.input_body());
 		assert!(changed.evidence.violation);
 		assert_eq!(changed.evidence.cause, Cause::UnexpectedHead);
+	}
+
+	#[rstest]
+	fn a_pre_2014_skill_envelope_rebuilds_once_without_its_integrity_pins() {
+		use aidash_domain::projection::{
+			ProjectionVersion,
+			native::{Envelope, NativeContext, Source, Trust},
+		};
+		let request = ModelRequest {
+			context: ModelContext::Native(NativeContext {
+				revision: ProjectionVersion::NativeV5,
+				standalone: false,
+				attachments: vec![Envelope {
+					source: Source::ContextSource,
+					provenance: json!({}),
+					revision: None,
+					trust: Trust::Data,
+					content: json!("summary"),
+				}],
+				history: vec![],
+				run_message_summary: None,
+				volatile: "{}".into(),
+				harness: None,
+			}),
+			..Default::default()
+		};
+		// The same persisted Run-volatility Skill contribution, as the previous
+		// binary and this one render it into the stable initial context.
+		let identity = json!({"source":"aidash://node/aidash.pdf","item":"registry_skills/aidash.pdf","range":null});
+		let mut pinned = identity.clone();
+		pinned["revision"] = json!("sha256:pin");
+		let legacy = json!({"context_sources":[{"provenance":{"identity":pinned,
+			"fetched_digest":"sha256:fetched","content_digest":"sha256:content"},"content":"summary"}]});
+		let public =
+			json!({"context_sources":[{"provenance":{"identity":identity},"content":"summary"}]});
+		let turn = |previous: Option<Snapshot>, rebuild, initial: &Value, text| {
+			let mut p = probe("tenant-a", 1, previous);
+			p.rebuild = rebuild;
+			let body = json!({"messages":[{"role":"system","content":"secret-instructions"},
+				{"role":"user","content":initial.to_string()},{"role":"user","content":text}]});
+			observe(&p, &request, &body)
+		};
+		let mut old = turn(None, false, &legacy, "private-history").snapshot;
+		old.public_skill_sources = false;
+		// Re-rendering without a recorded reason is the reported violation.
+		let unplanned = turn(Some(old.clone()), false, &public, "private-history");
+		assert!(unplanned.evidence.violation);
+		assert_eq!(unplanned.evidence.cause, Cause::UnexpectedHistory);
+		assert_eq!(unplanned.evidence.divergence, Some(Section::History));
+		let rebased = turn(Some(old), true, &public, "private-history");
+		assert!(!rebased.evidence.violation);
+		assert_eq!(rebased.evidence.cause, Cause::CompatibilityFallback);
+		assert!(rebased.snapshot.public_skill_sources);
+		// The next unchanged turn keeps the whole prefix without another rebuild.
+		let next = turn(Some(rebased.snapshot), false, &public, "private-history");
+		assert!(!next.evidence.violation);
+		assert_eq!(next.evidence.cause, Cause::NewInput);
+		assert!(next.evidence.identical_input);
 	}
 
 	#[rstest]
