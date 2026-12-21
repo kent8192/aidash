@@ -1,4 +1,4 @@
-"""Trusted Jupyter client in the collector's separate PID/filesystem namespace.
+"""Journal-only Jupyter client in the sidecar's separate PID/filesystem namespace.
 
 Only node-guard may create requests in /tmp/cells. Kernel messages are untrusted
 results. A cell becoming idle is NOT proof that background writers stopped;
@@ -10,8 +10,6 @@ import os
 from pathlib import Path
 import queue
 import time
-import sys
-sys.path.insert(0, "/opt/aidash")
 from jupyter_client import BlockingKernelClient
 
 
@@ -59,7 +57,6 @@ def serve():
                     client = None
                     break
             output = bytearray()
-            displays = []
             truncated = False
             failure = None
             # Durable in this live Pod before sending an effectful execute.
@@ -91,17 +88,6 @@ def serve():
                             remaining = max(0, limit - len(output))
                             output.extend(chunk[:remaining])
                             truncated |= len(chunk) > remaining
-                        encoded = data.get('image/png')
-                        if isinstance(encoded, str):
-                            try:
-                                image = base64.b64decode(encoded, validate=True)
-                                total = sum(len(d['data']) * 3 // 4 for d in displays)
-                                if len(displays) < 16 and total + len(image) <= limit and image.startswith(b'\x89PNG\r\n\x1a\n'):
-                                    displays.append({'mime': 'image/png', 'data': encoded})
-                                else:
-                                    truncated = True
-                            except ValueError:
-                                truncated = True
                     elif kind == 'status' and content.get('execution_state') == 'idle':
                         break
                     if time.monotonic() - last_preview > .5:
@@ -111,7 +97,7 @@ def serve():
                                           'stdout_offset': offset, 'truncated': truncated})
                         last_preview = time.monotonic()
                 save(result_path, {'status': 'failed' if failure else 'completed', 'digest': incoming['digest'],
-                                  'stdout': base64.b64encode(output).decode(), 'displays': displays,
+                                  'stdout': base64.b64encode(output).decode(), 'displays': [],
                                   'truncated': truncated, 'error': failure, 'exit_code': 1 if failure else 0})
             except Exception as error:
                 save(result_path, {'status': 'uncertain', 'digest': incoming['digest'],

@@ -70,7 +70,8 @@ COPY runner/helper_protocol.py runner/browser/mcp_bridge.py runner/browser/ctl.p
 # Accept probe.py or admission_probe.py from the selected sandbox source.
 COPY runner/[ap]*robe.py /opt/aidash/
 RUN cd /opt/aidash && mkdir -p ipython/profile_default/security ipython/profile_default/startup ipython/profile_default/log ipython/profile_default/pid
-COPY runner/isolated_worker.py runner/sandbox.py runner/collector.py runner/kernel.py runner/journal_access.py runner/python_cells.py runner/extract.py runner/documents.py runner/render.py runner/render_office.py runner/install.py runner/overlay.py /opt/aidash/
+COPY runner/isolated_worker.py runner/profile_io.py runner/journal_access.py runner/journal_client.py runner/extract.py runner/documents.py runner/render.py runner/render_office.py runner/install.py runner/overlay.py /opt/aidash/
 WORKDIR /work
 USER 10000:10000
-ENTRYPOINT ["python", "-I", "/opt/aidash/sandbox.py"]
+# Task Pods, admission and isolated profiles supply their own command.
+CMD ["/bin/false"]

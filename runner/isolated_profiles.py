@@ -12,7 +12,7 @@ import time
 import uuid
 from urllib.parse import parse_qs, urlsplit
 
-from runner_journal import Rejected, identity, save
+from runner_journal import SIDECAR, Rejected, identity, save
 
 JOURNAL = 'journal_eval'
 DOCUMENT = 'document'
@@ -71,15 +71,22 @@ def document_command(operation):
     return python + ['/opt/aidash/documents.py', action, '/references/original', output], [output]
 
 
+def worker_command(record):
+    profile = record['profile']
+    require(profile in (DOCUMENT, JOURNAL))
+    argv = ['python', '-I', '/opt/aidash/isolated_worker.py', profile]
+    if profile == DOCUMENT:
+        argv.extend(document_command(record['document'])[0])
+    return argv
+
+
 def configure_pod(manifest, record):
     profile = record['profile']
     # Both selectors are required by aidash-journal-deny. The journal
     # label also excludes these Pods from preview and gateway allow rules.
     manifest['metadata']['labels'].update({'aidash-journal': 'true', 'aidash-profile': profile})
     worker, collector = manifest['spec']['containers']
-    worker['command'] = ['python', '-I', '/opt/aidash/isolated_worker.py', profile]
     if profile == DOCUMENT:
-        worker['command'].extend(document_command(record['document'])[0])
         for env in collector['env']:
             if env['name'] == 'AIDASH_OUTPUT_BYTES':
                 env['value'] = str(record['output_bytes'])
@@ -275,15 +282,23 @@ def refuse_document(runner, op, body):
     record = dict(operation_id=op, profile=DOCUMENT, digest=refused, refused_intent=refused,
                   wire_digest=None, status='cancelled', request={}, created_at=time.time(),
                   cancel_requested=True, termination_confirmed=True, writer_frozen=False,
-                  stdout='', truncated=False, files=[], error=None, executed=False)
+                  stdout='', truncated=False, files=[], error=None, executed=False, sidecar=SIDECAR)
     record['result_digest'] = result_digest(record)
     save(runner.path(op), record)
     runner.aggregate.track(op, record)
     return receipt(record)
 
 
+DRAIN_FIRST = 'Drain work from before the isolated-profile cutover on the previous Runner first'
+
+
 def dispatch(handler, path):
     runner = handler.server.runner
+    # A pre-cutover session or job binds the same names but an old Pod sidecar.
+    # Until the previous Runner drains it, every route here could stop, harvest
+    # or acknowledge it through the wrong protocol (ADR 0237).
+    if runner.cutover_pending:
+        raise Rejected(503, DRAIN_FIRST)
     post = handler.command == 'POST'
     if post:
         size = int(handler.headers.get('Content-Length', '0'))
@@ -338,7 +353,11 @@ def dispatch(handler, path):
                 return refuse_document(runner, op, body)
             record = runner.get(op)
             if record.get('profile') != DOCUMENT:
-                raise Rejected(404, 'unknown document job')
+                # A drained pre-cutover operation answers like one never
+                # received, so the server settles its Reference row; anything
+                # else under this ID is not a Document job.
+                raise Rejected(404, 'operation unavailable' if runner.drained_legacy(record)
+                               else 'unknown document job')
             if post and match[2] == '/cancel':
                 # A received job follows its own record; the intent body only
                 # matters when the operation is absent. An upload the caller

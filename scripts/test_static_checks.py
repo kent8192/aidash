@@ -617,7 +617,7 @@ class RunnerIdentityTests(unittest.TestCase):
                   "    digest = {}\n")
         tree.write("runner/api.py", submit.format("request_identity(request)"))
         # A request without a Run Credential may bind every field.
-        tree.write("runner/sandbox.py", "def accept(request):\n"
+        tree.write("runner/isolated_worker.py", "def accept(request):\n"
                    "    return hashlib.sha256(json.dumps(request).encode()).hexdigest()\n")
         tree.write("runner/test_api.py", submit.format("hashlib.sha256(json.dumps(request).encode())"))
         self.assertEqual(static_checks.check_runner_identity(tree.root), [])

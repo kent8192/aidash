@@ -27,7 +27,8 @@ class ResourceLimitsTest(unittest.TestCase):
         for mounted in (0, 24637, 130000, 6299709, (1 << 30) - 1):
             with self.subTest(mounted=mounted):
                 record = dict(operation_id='fixture', area_id='fixture-area', epoch=1,
-                              wire_digest='fixture-digest', request=dict(kind='shell', files=[
+                              profile='document', document=dict(kind='extract', mode='all'), output_bytes=1024,
+                              wire_digest='fixture-digest', request=dict(kind='document', files=[
                                   dict(scope='received', size=mounted),
                                   dict(scope='references', size=mounted),
                                   dict(scope='working', size=1024)]))

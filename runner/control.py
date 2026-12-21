@@ -27,7 +27,7 @@ import uuid
 # supplies its journal helpers; sandbox paths and environment imports stay excluded.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from allocation_usage import AllocationJournal, FINALIZER
-from runner_journal import Rejected, identity, save, sync_directory
+from runner_journal import SIDECAR, Rejected, identity, save, sync_directory
 import isolated_profiles as profiles
 import runner_log
 import workload_tls
@@ -46,7 +46,6 @@ TERMINAL = {"completed", "cancelled", "failed", "uncertain"}
 # capabilities::extraction.
 DOCUMENT_START_SECONDS = 120
 PAGE_SECONDS = 30
-DOCUMENT_COMMAND = re.compile(r"python -I /opt/aidash/(extract\.py( --count| [1-9][0-9]*)?|render\.py [1-9][0-9]*( [A-Za-z0-9_-]{1,2048})?)")
 # Staged originals live on the Runner's state volume and in a disk-backed
 # sandbox volume, never in memory; a stage that would pass this share of that
 # volume is refused by name, like an Execution Pod command (runner_disk_full).
@@ -152,6 +151,33 @@ def settled(record):
     return record['status'] in TERMINAL and bool(record.get('termination_confirmed') or record.get('writer_frozen'))
 
 
+def pre_cutover(record):
+    """Unfinished work a Runner before the isolated-profile cutover journaled.
+
+    This Runner cannot stop, harvest or acknowledge it: the legacy operation
+    and session routes are gone, and its profile Pods run the old
+    `collector.py` sidecar. An undelivered-cancel refusal ran nothing and holds
+    nothing, and startup itself retires the old admission probes."""
+    if record.get('sidecar') == SIDECAR or record.get('admission_probe'):
+        return False
+    if record.get('profile'):
+        # Done once stopped, harvested and any result acknowledged.
+        return (not settled(record) or bool(record.get('executed') and not record.get('output_harvested'))
+                or bool(record.get('result_digest') and not record.get('acknowledged')))
+    if not record.get('executed') and not record.get('request') and record['status'] in TERMINAL:
+        return False
+    return not settled(record) or not record.get('acknowledged')
+
+
+def drained_legacy(record):
+    """A legacy operation the previous Runner finished and released: stopped
+    and acknowledged, or an undelivered-cancel refusal. No remaining route can
+    start, stop or serve it, so for the server it is as absent as one this
+    journal never held."""
+    return (record.get('sidecar') != SIDECAR and not record.get('profile') and not record.get('admission_probe')
+            and settled(record) and not pre_cutover(record))
+
+
 class ActivityAggregate:
     """Aggregate of the operation journal for /v1/activity.
 
@@ -179,6 +205,9 @@ class Runner(AllocationJournal):
     # no new work. Dispatched commands retain their watchers and stop paths.
     proven = False
     _pending_admission_probe = None
+    # Journal file names from before the isolated-profile cutover that startup
+    # found unfinished; this Runner leaves them to the previous one.
+    cutover_pending = ()
 
     def __init__(self, config):
         self.config = config
@@ -232,7 +261,11 @@ class Runner(AllocationJournal):
             self.retire_admission_pods()
         except Exception as failure:
             log.warning(f"Admission Pod retirement failed: {failure}")
-        self.verify_admission()
+        self.cutover_pending = self.pre_cutover_work()
+        if self.cutover_pending:
+            self.refuse_before_drain()
+        else:
+            self.verify_admission()
         try:
             self.retire_admission_probes()
         except Exception as failure:
@@ -274,6 +307,38 @@ class Runner(AllocationJournal):
             self.execution_pods.admission_error = 'Runner isolation proof failed: ' + detail
             log.warning(f"Deployment Administrator: isolation proof failed, so new work is refused: {detail}")
 
+    def drained_legacy(self, record):
+        return drained_legacy(record)
+
+    def pre_cutover_work(self):
+        """Journal entries the previous Runner must drain before this one may
+        admit work (ADR 0237): unfinished pre-cutover operations and receipts,
+        and sessions whose Pod runs the old sidecar and is not yet stopped."""
+        pending = [path.name for path in self.operation_files() if pre_cutover(json.loads(path.read_bytes()))]
+        for path in self.root.glob("session-*.json"):
+            session = json.loads(path.read_bytes())
+            if session.get("termination_confirmed") is True:
+                continue
+            owner = self.path(identity(session.get("pod_operation") or session["operation_id"]))
+            if owner.exists() and json.loads(owner.read_bytes()).get("sidecar") == SIDECAR:
+                continue
+            pending.append(path.name)
+        return sorted(pending)
+
+    def refuse_before_drain(self):
+        """Refuse all new work and leave pre-cutover entries untouched, so that
+        rolling back to the previous Runner can still stop, harvest and
+        acknowledge them. Activity keeps counting them, so the Cell is not
+        stopped as idle. Restart after the drain to admit work again."""
+        self.execution_pods.admitted = False
+        self.proven = self.verified = self.python_verified = False
+        self.probe = None
+        shown = ", ".join(self.cutover_pending[:5])
+        more = len(self.cutover_pending) - 5
+        error = (profiles.DRAIN_FIRST + ": " + shown + (f" and {more} more" if more > 0 else ""))
+        self.execution_pods.admission_error = error
+        log.warning("Deployment Administrator: " + error)
+
     def operation_files(self):
         for path in self.root.glob("*.json"):
             if not path.name.startswith(("area-", "session-")):
@@ -288,6 +353,8 @@ class Runner(AllocationJournal):
             record = json.loads(path.read_bytes())
             with self.lock:
                 self.aggregate.track(path.stem, record)
+            if path.name in self.cutover_pending:
+                continue  # Only the previous Runner can supervise it.
             if record.get('output_harvested') and record['status'] in TERMINAL:
                 self.allocation_harvested(record, idle=record['status'] != 'uncertain' and record.get('writer_frozen') is True)
             if (resume or record.get("executed")) and record["status"] not in TERMINAL and record["status"] != "awaiting_files":
@@ -313,6 +380,8 @@ class Runner(AllocationJournal):
         for path in self.operation_files():
             try:
                 record = json.loads(path.read_bytes())
+                if path.name in self.cutover_pending:
+                    continue
                 if self.release_collected(record):
                     continue
                 if record.get('startup_cleanup_pending'):
@@ -815,7 +884,7 @@ while True:
             raise Rejected(503, "runner isolation is not proven; new work is refused")
         kind = request.get("kind")
         optional = ({"session_id", "usage_tenant"} | ({"runner_instance"} if kind == "journal" else set())
-                    | ({"outputs", "work_units", "release_on_ack"} if kind in ("shell", profiles.DOCUMENT) else set()))
+                    | ({"outputs", "release_on_ack"} if kind == profiles.DOCUMENT else set()))
         if set(request) - optional != {"operation_id", "area_id", "epoch", "digest", "kind", "code", "seconds", "files"}:
             raise Rejected(400, "invalid runner contract")
         if (not isinstance(request.get("usage_tenant"), str) or not request["usage_tenant"] or len(request["usage_tenant"].encode()) > 255):
@@ -823,22 +892,21 @@ while True:
         operation, area = identity(request["operation_id"]), identity(request["area_id"])
         if kind == "journal" and request.get("runner_instance") != self.instance:
             raise Rejected(409, "Journal Query runner instance changed")
-        # Agent commands, Python cells and Live previews run in Execution Pods
-        # through /v2 (#745). "shell" stays for Reference extraction.
-        allowed = ("shell", "journal") if isolated is None else ("journal", profiles.DOCUMENT)
-        if kind not in allowed or not isinstance(request["code"], str):
+        if (not isolated or kind not in ("journal", profiles.DOCUMENT)
+                or isolated["profile"] != (profiles.JOURNAL if kind == "journal" else profiles.DOCUMENT)
+                or not isinstance(request["code"], str)):
             raise Rejected(400, "invalid command kind")
         # Half of Linux MAX_ARG_STRLEN (128 KiB), as the server's COMMAND_BYTES (#1168).
         if len(request["code"].encode()) > COMMAND_BYTES:
             raise Rejected(400, "command byte limit")
-        # A shell operation may name files it writes under /work for the caller
-        # to fetch in parts after it ends: extracted text and page images (#1168).
         outputs = request.get("outputs", [])
         if (not isinstance(outputs, list) or len(outputs) > 4 or len(set(outputs)) != len(outputs)
                 or not all(isinstance(name, str) and OUTPUT_NAME.fullmatch(name) for name in outputs)):
             raise Rejected(400, "invalid output names")
         if not isinstance(request["epoch"], int) or request["epoch"] < 1:
             raise Rejected(400, "invalid epoch")
+        if request.get("release_on_ack", False) is not True and "release_on_ack" in request:
+            raise Rejected(400, "invalid release flag")
         maximum = self.config["maximum_seconds"]
         # Fixed document programs retain the page budget from the server.
         if kind == profiles.DOCUMENT:
@@ -848,26 +916,15 @@ while True:
                 maximum = max(maximum, mode + PAGE_SECONDS)
             elif action['kind'] in ('extract', 'render'):
                 maximum = max(maximum, DOCUMENT_START_SECONDS + PAGE_SECONDS)
-        units = request.get("work_units")
-        if units is not None:
-            # Only the fixed extractor and renderer over one staged document may
-            # ask for time by their pages; any other command keeps the maximum.
-            if (type(units) is not int or units < 0 or not DOCUMENT_COMMAND.fullmatch(request["code"])
-                    or [f.get("scope") for f in request["files"]] != ["references"]):
-                raise Rejected(400, "invalid work units")
-            # A document operation is allowed the time its declared work needs.
-            maximum = max(maximum, DOCUMENT_START_SECONDS + units * PAGE_SECONDS)
         if not isinstance(request["seconds"], int) or not 1 <= request["seconds"] <= maximum:
             raise Rejected(400, "operation time limit")
-        if request.get("release_on_ack", False) is not True and "release_on_ack" in request:
-            raise Rejected(400, "invalid release flag")
         session = None
         if request["kind"] == "journal":
             if not self.config.get("node_guard"):
                 raise Rejected(409, "PYTHON_RUNTIME_UNAVAILABLE")
             sid = identity(request.get("session_id"))
             session_path = self.root / ("session-" + sid + ".json")
-            if profiles.binding_path(self, sid).exists() != bool(isolated):
+            if not profiles.binding_path(self, sid).exists():
                 raise Rejected(409, "Journal session profile mismatch")
             if session_path.exists():
                 session = json.loads(session_path.read_bytes())
@@ -876,47 +933,28 @@ while True:
                         or session.get("kind", "python") != kind
                         or session["manifest"] != self.file_identity(fixed_files)):
                     raise Rejected(409, "SESSION_RESET: incompatible live environment")
-        if kind == "journal" and (len(request["files"]) != 1 or request["files"][0].get("scope") != "journal" or request["files"][0].get("path") != "journal.jsonl"):
-            raise Rejected(400, "Journal Query requires one journal input")
-        size = 0
-        mounted = 0
-        staged = 0
-        identities = set()
-        for file in request["files"]:
-            if set(file) != {"file_id", "path", "scope", "size", "digest"}:
-                raise Rejected(400, "invalid file contract")
-            identity(file["file_id"])
-            if (file["file_id"] in identities or file["scope"] not in (("journal",) if kind == "journal" else ("working", "references", "received"))
-                    or not isinstance(file["size"], int) or file["size"] < 0
-                    or not re.fullmatch(r"[0-9a-f]{64}", file["digest"])):
-                raise Rejected(400, "invalid input manifest")
-            identities.add(file["file_id"])
-            if file["scope"] == "references":
-                # A document is staged on disk, not in the memory-backed area.
-                staged += file["size"]
-                continue
-            size += file["size"]
-            if file["scope"] != "working":
-                mounted += file["size"]
-        if size > self.config["working_bytes"]:
+        files = request["files"]
+        expected = ("journal", "journal.jsonl") if kind == "journal" else ("references", "original")
+        if len(files) != 1 or (files[0].get("scope"), files[0].get("path")) != expected:
+            raise Rejected(400, "invalid isolated input")
+        file = files[0]
+        if set(file) != {"file_id", "path", "scope", "size", "digest"}:
+            raise Rejected(400, "invalid file contract")
+        identity(file["file_id"])
+        if (type(file["size"]) is not int or file["size"] < 0
+                or not re.fullmatch(r"[0-9a-f]{64}", file["digest"])):
+            raise Rejected(400, "invalid input manifest")
+        if kind == "journal" and file["size"] >= self.config["working_bytes"]:
             raise Rejected(413, "working quota")
-        if staged:
-            self.require_disk(staged)
-        if self.config["working_bytes"] - mounted <= 0:
-            raise Rejected(413, "working quota has no writable space")
+        if kind == profiles.DOCUMENT and file["size"]:
+            self.require_disk(file["size"])
         # The transport digest binds the complete request independently of the
         # opaque caller digest (which binds its authenticated public request).
         wire_digest = hashlib.sha256(json.dumps(request, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         with self.lock:
             if self.path(operation).exists():
                 old = self.get(operation)
-                # A refusal (`refuse_undelivered`) was never sent a request, so it has no
-                # transport digest. A send of the same intent is answered with the refusal:
-                # a caller whose cancel reply was lost sends again, and only this record
-                # lets it settle. Nothing starts. Another intent is a conflict.
-                same = (old["digest"] == request["digest"] if old["wire_digest"] is None
-                        else old["wire_digest"] == wire_digest)
-                if not same or old.get('profile') != (isolated or {}).get('profile'):
+                if old["wire_digest"] != wire_digest or old.get("profile") != isolated["profile"]:
                     raise Rejected(409, "IDEMPOTENCY_CONFLICT")
                 return self.public(old)
             pods = self.kube_json(["get", "pods", "-l", "aidash-area=" + area, "-o", "json"])["items"]
@@ -937,10 +975,11 @@ while True:
                     raise Rejected(409, "AREA_BUSY: previous writer has not been confirmed stopped")
             record = {"operation_id": operation, "area_id": area, "epoch": request["epoch"],
                       "image": self.config['image'],
-                      "digest": request["digest"], "wire_digest": wire_digest, "status": "awaiting_files" if request["files"] and (not session or kind == "journal") else "accepted",
+                      "digest": request["digest"], "wire_digest": wire_digest, "status": "awaiting_files",
                       "request": request, "created_at": time.time(), "cancel_requested": False,
                       "termination_confirmed": False, "stdout": "", "truncated": False,
-                      "files": [], "error": None, "executed": False,
+                      "files": [], "error": None, "executed": False, "sidecar": SIDECAR,
+                      # A one-shot document's record goes after acknowledgement.
                       "release_on_ack": request.get("release_on_ack") is True}
             if request["kind"] == "journal":
                 record["session_id"] = sid
@@ -948,15 +987,12 @@ while True:
                     record["pod_operation"] = session["pod_operation"]
                     record["pod_uid"] = session["pod_uid"]
                     record["container_id"] = session["container_id"]
-            if isolated:
-                record.update(isolated)
+            record.update(isolated)
             save(self.path(operation), record)
             if session:
                 self.begin_allocation_work(record)
             self.aggregate.track(operation, record)
             save(area_path, {"epoch": request["epoch"], "operation_id": operation})
-            if not request["files"] or (session and kind != "journal"):
-                self.start(operation)
             return self.public(record)
 
     def require_disk(self, incoming):
@@ -1108,11 +1144,13 @@ while True:
         with self.lock:
             if operation not in self.active:
                 record = self.get(operation)
-                if record['request']['kind'] in ('python', 'journal') and record.get('pod_uid'):
+                if record.get('profile') not in (profiles.JOURNAL, profiles.DOCUMENT):
+                    # Keep unconfirmed pre-cutover writers visible to activity.
+                    return
+                if record['profile'] == profiles.JOURNAL and record.get('pod_uid'):
                     self.begin_allocation_work(record)
                 self.active.add(operation)
-                kind = record["request"]["kind"]
-                target = {"python": self.reconcile_python, "journal": self.reconcile_python}.get(kind, self.reconcile)
+                target = self.reconcile_python if record['profile'] == profiles.JOURNAL else self.reconcile
                 threading.Thread(target=target, args=(operation,), daemon=True).start()
 
     def pod_name(self, operation):
@@ -1159,7 +1197,9 @@ while True:
             worker_mounts.append({"name": "journal", "mountPath": "/journal", "readOnly": True})
         collector_mounts = [{"name": m["name"], "mountPath": m["mountPath"]} for m in worker_mounts if m["name"] != "temp"]
         collector_mounts.append({"name": "control-temp", "mountPath": "/tmp"})
-        worker = container("execution", ["python", "-I", "/opt/aidash/sandbox.py"], profile["cpu"], profile["memory_bytes"], worker_mounts)
+        worker = container("execution", profiles.worker_command(record), profile["cpu"], profile["memory_bytes"], worker_mounts)
+        # `profile_io.py` answers /health on the Pod's shared port 7070 and fails
+        # it at the deadline or on cancellation; this probe stops the worker.
         worker["livenessProbe"] = {"httpGet": {"path": "/health", "port": 7070}, "periodSeconds": 1,
                                    "timeoutSeconds": 1, "failureThreshold": 1, "terminationGracePeriodSeconds": 1}
         worker["startupProbe"] = {"httpGet": {"path": "/health", "port": 7070}, "periodSeconds": 1,
@@ -1167,7 +1207,7 @@ while True:
         if record["request"]["kind"] in ("python", "journal"):
             worker.pop("livenessProbe")
             worker.pop("startupProbe")
-        collector = container("collector", ["python", "-I", "/opt/aidash/collector.py", "serve"], "250m", "256Mi", collector_mounts)
+        collector = container("collector", ["python", "-I", "/opt/aidash/profile_io.py", "serve", record["profile"]], "250m", "256Mi", collector_mounts)
         collector["env"].append({"name": "AIDASH_OUTPUT_BYTES", "value": str(profile["output_bytes"])})
         volumes = [{"name": name, "emptyDir": {"medium": "Memory", "sizeLimit": str(size)}} for name, size in (
             ("work", self.writable_bytes(record)),
@@ -1185,7 +1225,7 @@ while True:
         if record["request"]["kind"] == "journal":
             labels["aidash-journal"] = "true"
         manifest = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": self.pod_name(record["operation_id"]),
-                "finalizers": [] if record.get("admission_probe") else [FINALIZER],
+                "finalizers": [FINALIZER],
                 "labels": labels, "annotations": {"aidash/digest": record["wire_digest"],
                 "aidash/epoch": str(record["epoch"]), "aidash/area": record["area_id"]}},
                 "spec": {"runtimeClassName": profile["runtime_class"], "restartPolicy": "Never",
@@ -1198,9 +1238,7 @@ while True:
                          "tolerations": profile.get('tolerations', []),
                          "terminationGracePeriodSeconds": 1, "containers": [worker, collector], "volumes": volumes}}
 
-        if record.get('profile'):
-            return profiles.configure_pod(manifest, record)
-        return manifest
+        return profiles.configure_pod(manifest, record)
 
     def pod(self, operation):
         for _ in range(ALLOCATION_OBSERVATION_ATTEMPTS):
@@ -1234,9 +1272,15 @@ while True:
         # Leave evidence unchanged; the next poll can try the provider again.
         return pod
 
+    def profile_input(self, record):
+        request = record["request"]
+        return dict(kind=request["kind"], digest=request["digest"], files=request["files"],
+                    seconds=request["seconds"], working_bytes=self.config["working_bytes"],
+                    processes=self.config["processes"])
+
     def exec_collector(self, operation, action, data=None, timeout=45, check=True):
         return self.kube(["exec", "-i", self.pod_name(operation), "-c", "collector", "--",
-                          "python", "-I", "/opt/aidash/collector.py", *action], data=data, timeout=timeout, check=check)
+                          "python", "-I", "/opt/aidash/profile_io.py", *action], data=data, timeout=timeout, check=check)
 
     @staticmethod
     def file_identity(files):
@@ -1577,7 +1621,7 @@ while True:
                             offset += len(data)
                             if not data:
                                 break
-                payload = dict({k:v for k,v in record["request"].items() if k != "usage_tenant"}, working_bytes=self.config["working_bytes"], processes=self.config["processes"])
+                payload = self.profile_input(record)
                 self.exec_collector(pod_operation, ["hydrate"], json.dumps(payload).encode())
             elif prepared["digest"] != record["request"]["digest"]:
                 raise StartupIdentityMismatch("Python input identity changed")
@@ -1697,7 +1741,7 @@ while True:
             self.close_allocation(record)
 
     def harvest_outputs(self, record):
-        """Copy the files a shell operation declared from its stopped sandbox,
+        """Copy the declared document outputs from its stopped sandbox,
         in parts, before Kubernetes resources are collected. A file the command
         did not write is left out; the caller reads its own summary to tell."""
         operation = record["operation_id"]
@@ -1953,7 +1997,7 @@ while True:
                                      cluster_node=pod['spec']['nodeName'], image=pod['spec']['containers'][0]['image'])
                 limits = self.guard(record, 'limits', **self.execution_limits(record))
                 self.update(operation, resource_evidence=limits)
-                payload = dict({k:v for k,v in record["request"].items() if k != "usage_tenant"}, working_bytes=self.config["working_bytes"], processes=self.config["processes"])
+                payload = self.profile_input(record)
                 prepared = json.loads(self.exec_collector(operation, ["prepared"]).stdout)
                 if prepared["digest"] is None:
                     for file in record["request"]["files"]:
@@ -2059,37 +2103,12 @@ while True:
                 raise RuntimeError("sandbox termination not confirmed after deadline")
             time.sleep(0.25)
 
-    def refuse_undelivered(self, operation, refusal):
-        """Record that an operation the caller has not seen delivered will never run.
-
-        The caller cannot tell an unsent operation from a send it gave up on: `accept`
-        may still be waiting for this lock, or listing Pods under it, long after the
-        caller's timeout. This takes the same lock, so either `accept` recorded the
-        operation first and this is an ordinary cancel, or this record stands and
-        `accept` starts nothing and answers the send with this record. Another instance
-        has another journal, whose silence proves nothing about the operation, so its
-        cancel stays absent."""
-        if (set(refusal) != {"digest", "instance"} or not isinstance(refusal["instance"], str)
-                or not isinstance(refusal["digest"], str) or not refusal["digest"]):
-            raise Rejected(400, "invalid cancel refusal")
-        with self.lock:
-            if refusal["instance"] != self.instance or self.path(operation).exists():
-                return
-            record = {"operation_id": operation, "digest": refusal["digest"], "wire_digest": None,
-                      "status": "cancelled", "request": {}, "created_at": time.time(), "cancel_requested": True,
-                      "termination_confirmed": True, "stdout": "", "truncated": False,
-                      "files": [], "error": None, "executed": False}
-            save(self.path(operation), record)
-            self.aggregate.track(operation, record)
-
-    def cancel(self, operation, refusal=None):
+    def cancel(self, operation):
         # One decision under one lock. `commit_inputs` starts the command under this
         # lock, so a cancel that read `awaiting_files` and let go before writing
         # `cancelled` could be overtaken by that start, and its reply would say
         # "never ran" about a command that did.
         with self.lock:
-            if refusal is not None:
-                self.refuse_undelivered(operation, refusal)
             record = self.get(operation)
             if record["status"] == "awaiting_files":
                 record = self.update(operation, status="cancelled", cancel_requested=True, termination_confirmed=True)
@@ -2105,6 +2124,11 @@ while True:
         the aggregate only: no journal file is opened and the lock is held for two reads."""
         with self.lock:
             busy, completed = len(self.aggregate.unsettled), self.aggregate.last_completed
+            # Undrained pre-cutover work keeps the Cell up for the rollback that
+            # finishes it, even where its operation already counts as settled
+            # (awaiting harvest or acknowledgement) or is a session file.
+            busy += sum(1 for name in self.cutover_pending
+                        if name.removesuffix('.json') not in self.aggregate.unsettled)
         jobs = getattr(self, 'external_agent_jobs', None)
         if jobs:
             active, last = jobs.activity()
@@ -2210,11 +2234,6 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError('object required')
             self.request_context = runner_log.request_context(urlsplit(self.path).path, request)
             return runner.task_pods.request(task_route[1], path, request, self.dispatch_pod)
-        if self.command == "POST" and path == "/v1/operations":
-            size = int(self.headers.get("Content-Length", "0"))
-            if not 0 < size <= 8 * 1048576:
-                raise Rejected(413, "runner request limit")
-            return runner.accept(json.loads(self.rfile.read(size)))
         if self.command == "GET" and path == "/v1/allocations/receipts":
             query = parse_qs(urlsplit(self.path).query)
             return runner.allocation_receipts(query.get('after', [''])[0], int(query.get('limit', ['16'])[0]))
@@ -2225,59 +2244,6 @@ class Handler(BaseHTTPRequestHandler):
                 raise Rejected(400, 'invalid allocation acknowledgement')
             receipt = json.loads(self.rfile.read(size))
             return runner.acknowledge_allocation(allocation_match[1], receipt['instance'], receipt['digest'])
-        parts = path.split("/")
-        if len(parts) in (4, 5, 6) and parts[1:3] == ["v1", "operations"]:
-            operation = identity(parts[3])
-            # Only an undelivered cancellation may address an absent ID.
-            # Never let a concurrent isolated admission fill an absent read.
-            if parts[4:] != ['cancel'] and runner.get(operation).get('profile'):
-                raise Rejected(404, 'operation unavailable')
-        if len(parts) == 6 and parts[1:3] == ["v1", "operations"]:
-            operation = identity(parts[3])
-            offset = int(parse_qs(urlsplit(self.path).query).get("offset", ["0"])[0])
-            if self.command == "POST" and parts[4] == "inputs":
-                size = int(self.headers.get("Content-Length", "0"))
-                if not 0 < size <= 6 * 1048576:
-                    raise Rejected(413, "chunk request limit")
-                data = base64.b64decode(json.loads(self.rfile.read(size))["data"], validate=True)
-                return runner.input_chunk(operation, parts[5], offset, data)
-            if self.command == "GET" and parts[4] == "files":
-                return runner.output_chunk(operation, parts[5], offset)
-        if len(parts) in (4, 5) and parts[1:3] == ["v1", "operations"]:
-            operation = identity(parts[3])
-            if self.command == "GET" and len(parts) == 4:
-                return runner.public(runner.get(operation))
-            if self.command == "POST" and parts[4:] == ["cancel"]:
-                size = int(self.headers.get("Content-Length", "0"))
-                if size > 256:
-                    raise Rejected(413, "cancel request limit")
-                refusal = json.loads(self.rfile.read(size)) if size else None
-                with runner.lock:
-                    if runner.path(operation).exists() and runner.get(operation).get('profile'):
-                        raise Rejected(404, 'operation unavailable')
-                    return runner.cancel(operation, refusal)
-            if self.command == "POST" and parts[4:] == ["start"]:
-                return runner.commit_inputs(operation)
-            if self.command == "POST" and parts[4:] == ["ack"]:
-                size = int(self.headers.get("Content-Length", "0"))
-                if not 0 < size <= 256:
-                    raise Rejected(400, "invalid receipt")
-                body = json.loads(self.rfile.read(size))
-                return runner.acknowledge(operation, body["digest"], body.get("output_digest"))
-        session_match = re.fullmatch(r"/v1/sessions/([0-9a-f-]+)(/stop)?", path)
-        if session_match:
-            if profiles.binding_path(runner, session_match[1]).exists():
-                raise Rejected(404, 'session unavailable')
-            if self.command == "GET" and not session_match[2]:
-                return runner.session(session_match[1])
-            if self.command == "POST" and session_match[2]:
-                size = int(self.headers.get("Content-Length", "0"))
-                if not 0 <= size <= 256:
-                    raise Rejected(413, "session stop request limit")
-                body = json.loads(self.rfile.read(size)) if size else None
-                if body is not None and (not isinstance(body, dict) or set(body) not in (set(), {"instance"}) or ("instance" in body and not isinstance(body["instance"], str))):
-                    raise Rejected(400, "invalid session stop request")
-                return runner.stop_session(session_match[1], body.get("instance") if body else None)
         if self.command == "GET" and path == "/v1/health":
             return {"protocol": "aidash-runner/1", "runtime_class": runner.config["runtime_class"],
                     "image": runner.config["image"], "maximum_seconds": runner.config["maximum_seconds"],

@@ -35,9 +35,6 @@ pub trait OutputSink: Send {
 /// and the place the bytes go.
 #[async_trait]
 pub trait OutputTransfer: Send {
-	fn legacy_output(&self) -> bool {
-		false
-	}
 	async fn request(&mut self, method: &str, path: &str, body: Option<Value>) -> Result<Value>;
 	async fn begin(&mut self, size: u64) -> Result<()>;
 	async fn write(&mut self, bytes: &[u8]) -> Result<()>;
@@ -117,15 +114,11 @@ async fn fetch_part(
 	file: &OutputFile,
 	offset: u64,
 ) -> Result<Vec<u8>> {
-	let (root, name) = if transfer.legacy_output() {
-		("/v1/operations", &file.object_id)
-	} else {
-		(JOBS, &file.path)
-	};
+	let name = &file.path;
 	let part = transfer
 		.request(
 			"GET",
-			&format!("{root}/{operation}/files/{name}?offset={offset}"),
+			&format!("{JOBS}/{operation}/files/{name}?offset={offset}"),
 			None,
 		)
 		.await?;
@@ -273,12 +266,8 @@ fn terminal(observed: &Value) -> bool {
 	) && observed["termination_confirmed"] == true
 }
 
-pub(super) fn path(id: Uuid, isolated: bool) -> String {
-	if isolated {
-		format!("{JOBS}/{id}")
-	} else {
-		format!("/v1/operations/{id}")
-	}
+pub(super) fn path(id: Uuid) -> String {
+	format!("{JOBS}/{id}")
 }
 pub(super) const JOBS: &str = "/v2/document-jobs";
 pub(super) fn positive(n: u64) -> Result<std::num::NonZeroU32> {

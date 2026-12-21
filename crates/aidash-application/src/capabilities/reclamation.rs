@@ -73,25 +73,29 @@ pub async fn reclaim(
 		return Ok(());
 	};
 
-	let isolated = pending.document_job.is_object();
-	let path = super::extraction::path(pending.operation, isolated);
-	let body = if isolated {
-		Some(super::extraction::cancel_body(&json!({
+	let path = super::extraction::path(pending.operation);
+	let mut undispatched_absent = false;
+	if !pending.document_job.is_object() {
+		// A row from before the isolated-profile cutover (ADR 0237). No Runner
+		// route can start it any more, so an absence this Runner verifies
+		// settles it; work the Runner still holds, or a Runner refusing until
+		// its drain, keeps the row and its bytes.
+		if runner.request("GET", &path, None).await?["status"] != "absent" {
+			return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
+		}
+	} else {
+		let body = super::extraction::cancel_body(&json!({
 			"instance": pending.instance,
 			"document_job": pending.document_job,
-		}))?)
-	} else {
-		None
-	};
-	let observed = runner
-		.request("POST", &format!("{path}/cancel"), body.as_ref())
-		.await?;
-	let undispatched_absent = observed["status"] == "absent" && pending.dispatch_pending;
-	if observed["termination_confirmed"] != true && !undispatched_absent {
-		return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
-	}
-	if !undispatched_absent && isolated {
-		if observed["acknowledged"] != true {
+		}))?;
+		let observed = runner
+			.request("POST", &format!("{path}/cancel"), Some(&body))
+			.await?;
+		undispatched_absent = observed["status"] == "absent" && pending.dispatch_pending;
+		if observed["termination_confirmed"] != true && !undispatched_absent {
+			return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
+		}
+		if !undispatched_absent && observed["acknowledged"] != true {
 			let receipt = super::extraction::verify(pending.operation, observed)?;
 			let proof = super::extraction::proof(
 				receipt["result_digest"].as_str().ok_or(Error::Forbidden)?,
@@ -104,16 +108,6 @@ pub async fn reclaim(
 				return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
 			}
 		}
-	} else if !undispatched_absent {
-		let original: FileEntry = serde_json::from_value(pending.original.clone())?;
-		let digest = aidash_domain::registry::rules::digest(&json!(["extract/1", id, original]));
-		runner
-			.request(
-				"POST",
-				&format!("/v1/operations/{}/ack", pending.operation),
-				Some(&json!({"digest": digest})),
-			)
-			.await?;
 	}
 
 	let mut scope = repository.begin().await?;

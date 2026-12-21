@@ -30,13 +30,13 @@ fn record_id(run: Uuid) -> Uuid {
 
 async fn acknowledge_runner(
 	transport: &dyn RunnerTransport,
-	operation: &str,
+	sid: Uuid,
 	proof: Value,
 ) -> Result<()> {
 	let reply = transport
 		.request(
 			"POST",
-			&format!("/v1/operations/{operation}/ack"),
+			&format!("{}/{sid}/ack", isolated::SESSIONS),
 			Some(&proof),
 		)
 		.await?;
@@ -136,22 +136,16 @@ async fn send_receipt(transport: &dyn RunnerTransport, record: &Record) -> Resul
 	let operation = record.data["operation_id"]
 		.as_str()
 		.ok_or(Error::Forbidden)?;
-	let digest = record.data["digest"].as_str().ok_or(Error::Forbidden)?;
 	if record.data["profile"] != "journal_eval" {
-		return acknowledge_runner(transport, operation, json!({"digest":digest})).await;
+		return Err(Error::Forbidden);
 	}
 	let sid: Uuid = serde_json::from_value(record.data["session_id"].clone())?;
-	let reply = transport
-		.request(
-			"POST",
-			&format!("{}/{sid}/ack", isolated::SESSIONS),
-			Some(&json!({"operation_id":operation,"result_digest":record.data["result_digest"]})),
-		)
-		.await?;
-	if reply["acknowledged"] != true {
-		return Err(Error::Conflict("JOURNAL_RECEIPT_UNCONFIRMED".into()));
-	}
-	Ok(())
+	acknowledge_runner(
+		transport,
+		sid,
+		json!({"operation_id":operation,"result_digest":record.data["result_digest"]}),
+	)
+	.await
 }
 
 /// The admission port stages changes on a detached copy. Only a fresh
@@ -193,13 +187,7 @@ impl JournalSessions for Admission<'_> {
 			DISCARDED => return Ok(true),
 			_ => {}
 		}
-		stop_session(
-			self.transport,
-			&self.record,
-			session,
-			self.record.data["receipt_pending"] == true,
-		)
-		.await
+		stop_session(self.transport, &self.record, session).await
 	}
 	async fn save(&mut self, run: Uuid, session: &Session) -> Result<()> {
 		if run != self.run {
@@ -225,60 +213,11 @@ async fn stop_session(
 	transport: &dyn RunnerTransport,
 	record: &Record,
 	session: Uuid,
-	acknowledge: bool,
 ) -> Result<bool> {
-	if record.data["profile"] == "journal_eval" {
-		return isolated::stop(transport, session, &record.data).await;
-	}
-	let mut cancelled = None;
-	if record.data["pending"] == true {
-		let operation = record.data["operation_id"]
-			.as_str()
-			.ok_or(Error::Forbidden)?;
-		let digest = record.data["digest"].as_str().ok_or(Error::Forbidden)?;
-		let instance = record.data["runner_instance"]
-			.as_str()
-			.ok_or(Error::Forbidden)?;
-		let observed = transport
-			.request(
-				"POST",
-				&format!("/v1/operations/{operation}/cancel"),
-				Some(&json!({"digest":digest,"instance":instance})),
-			)
-			.await?;
-		if observed["termination_confirmed"] != true && observed["writer_frozen"] != true {
-			return Ok(false);
-		}
-		cancelled = Some(observed);
-	}
-	let expected = record.data["runner_instance"]
-		.as_str()
-		.map(|instance| json!({"instance":instance}));
-	let stopped = transport
-		.request(
-			"POST",
-			&format!("/v1/sessions/{session}/stop"),
-			expected.as_ref(),
-		)
-		.await?;
-	if stopped["termination_confirmed"] != true {
+	if record.data["profile"] != "journal_eval" {
 		return Ok(false);
 	}
-	if cancelled.is_some() || acknowledge {
-		let operation = record.data["operation_id"]
-			.as_str()
-			.ok_or(Error::Forbidden)?;
-		let digest = record.data["digest"].as_str().ok_or(Error::Forbidden)?;
-		let mut proof = json!({"digest":digest});
-		if let Some(output_digest) = cancelled
-			.as_ref()
-			.and_then(|observed| observed["output_digest"].as_str())
-		{
-			proof["output_digest"] = json!(output_digest);
-		}
-		acknowledge_runner(transport, operation, proof).await?;
-	}
-	Ok(true)
+	isolated::stop(transport, session, &record.data).await
 }
 
 /// Bytes of cell text a result may carry within the Deployment's output
@@ -616,7 +555,7 @@ async fn finish_discard(transport: &dyn RunnerTransport, record: &mut Record) ->
 	record.data["runner_instance"]
 		.as_str()
 		.ok_or(Error::Forbidden)?;
-	if !stop_session(transport, record, session, true).await? {
+	if !stop_session(transport, record, session).await? {
 		return Err(Error::Conflict("JOURNAL_TERMINATION_UNCONFIRMED".into()));
 	}
 	record.data["pending"] = json!(false);
@@ -640,14 +579,7 @@ async fn reset_failed(
 	}
 	access.finish(Ok(())).await?;
 	let session = serde_json::from_value(expected.data["session_id"].clone())?;
-	if !stop_session(
-		transport,
-		&expected,
-		session,
-		expected.data["receipt_pending"] == true,
-	)
-	.await?
-	{
+	if !stop_session(transport, &expected, session).await? {
 		return Ok(false);
 	}
 	let mut access = authorized(store, run).await?;
@@ -802,14 +734,7 @@ async fn recover(
 	} else if expected.state != DISCARDED {
 		if let Some(session) = expected.data["session_id"].as_str() {
 			let session = Uuid::parse_str(session).map_err(|_| Error::Forbidden)?;
-			if !stop_session(
-				transport,
-				&expected,
-				session,
-				expected.data["operation_id"].is_string(),
-			)
-			.await?
-			{
+			if !stop_session(transport, &expected, session).await? {
 				return Err(Error::Conflict("JOURNAL_TERMINATION_UNCONFIRMED".into()));
 			}
 		} else if expected.data["operation_id"].is_string() || expected.data["pending"] == true {
@@ -871,16 +796,24 @@ mod tests {
 
 	#[tokio::test]
 	async fn absent_runner_operation_is_not_an_acknowledgement() {
-		let proof = json!({"digest":"intent"});
+		let proof = json!({"operation_id":Uuid::new_v4(),"result_digest":"intent"});
 		assert!(
-			acknowledge_runner(&Transport(json!({"status":"absent"})), "op", proof.clone())
-				.await
-				.is_err()
+			acknowledge_runner(
+				&Transport(json!({"status":"absent"})),
+				Uuid::new_v4(),
+				proof.clone()
+			)
+			.await
+			.is_err()
 		);
 		assert!(
-			acknowledge_runner(&Transport(json!({"acknowledged":true})), "op", proof)
-				.await
-				.is_ok()
+			acknowledge_runner(
+				&Transport(json!({"acknowledged":true})),
+				Uuid::new_v4(),
+				proof
+			)
+			.await
+			.is_ok()
 		);
 	}
 }

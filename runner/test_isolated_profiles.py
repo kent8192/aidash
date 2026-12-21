@@ -12,11 +12,11 @@ import uuid
 import pytest
 
 import test_serve
-import collector
+import profile_io as collector
 import journal_access
-from control import ActivityAggregate, Rejected, save
+from control import ActivityAggregate, Rejected, pre_cutover, save
 from handler_fixture import Handler
-from isolated_profiles import JOBS, SESSIONS, document_command, result_digest
+from isolated_profiles import DRAIN_FIRST, JOBS, SESSIONS, document_command, result_digest
 
 
 def identifier():
@@ -280,6 +280,37 @@ def test_cancel_partial_document_before_start(service):
     runner.start.assert_not_called()
 
 
+def test_retired_routes_cannot_create_or_stop_work(service):
+    runner, call = service
+    for prefix in ('/v1/operations', '/v1/sessions'):
+        call(prefix, {}, status=404)
+        call(prefix + '/' + identifier(), status=404)
+        for action in ('cancel', 'ack', 'stop', 'start'):
+            call(prefix + '/' + identifier() + '/' + action, {}, status=404)
+    runner.start.assert_not_called()
+    assert not list(runner.operation_files())
+
+
+def test_document_listener_publishes_only_after_listen(monkeypatch):
+    import socket
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory(dir='/tmp') as root:
+        directory = Path(root)
+        endpoint = directory / 'output.sock'
+        activate = collector.OutputServer.server_activate
+
+        def before_listen(server):
+            assert not endpoint.exists()
+            activate(server)
+
+        monkeypatch.setattr(collector.OutputServer, 'server_activate', before_listen)
+        with collector.document_listener(directory), socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(1)
+            client.connect(str(endpoint))
+
+
 def test_held_journal_stop_releases_the_runner_lock(service):
     runner, call = service
     stops = {}
@@ -335,50 +366,6 @@ def test_stopped_journal_evaluation_reports_its_diagnostic(frozen, stopped, show
         assert 'stdout' not in reply and reply.get('error') is None
 
 
-def test_isolated_worker_waits_for_a_late_collector_listener():
-    import socket
-    import time
-    from isolated_worker import collector_stream
-
-    with socket.socket() as probe:
-        probe.bind(('127.0.0.1', 0))
-        address = probe.getsockname()
-    ready = threading.Event()
-
-    def listen_late():
-        time.sleep(.3)
-        with socket.socket() as listener:
-            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            listener.bind(address)
-            listener.listen(1)
-            connection, _ = listener.accept()
-            with connection:
-                connection.sendall(b'R')
-                ready.wait(5)
-    thread = threading.Thread(target=listen_late)
-    thread.start()
-    try:
-        with collector_stream(address, seconds=5) as stream:
-            assert stream.gettimeout() is None
-    finally:
-        ready.set()
-        thread.join()
-
-
-def test_isolated_worker_gives_up_at_the_connect_deadline():
-    import socket
-    import time
-    from isolated_worker import collector_stream
-
-    with socket.socket() as probe:
-        probe.bind(('127.0.0.1', 0))
-        address = probe.getsockname()
-    started = time.monotonic()
-    with pytest.raises(ConnectionRefusedError):
-        collector_stream(address, seconds=.3)
-    assert .3 <= time.monotonic() - started < 2
-
-
 def committed(body):
     """The intent the server persists before sending: no chunk, no tenant."""
     return {key: value for key, value in body.items() if key != 'chunk'} | {'usage_tenant': ''}
@@ -392,6 +379,13 @@ def test_cancel_settles_an_intent_that_never_arrived(service):
     call(path + '/cancel', {}, 404)
     # Another Runner instance's journal says nothing about the operation.
     call(path + '/cancel', dict(instance=identifier(), job=committed(body)), 404)
+    # A malformed refusal records nothing: a partial body, another operation's
+    # intent, an intent of another profile or an unexpected field.
+    for malformed in (dict(instance=runner.instance), dict(job=committed(body)),
+                      dict(instance=runner.instance, job=dict(committed(body), operation_id=identifier())),
+                      dict(instance=runner.instance, job=dict(committed(body), profile='journal_eval')),
+                      dict(instance=runner.instance, job=committed(body), extra=True)):
+        call(path + '/cancel', malformed, 400)
     assert not runner.path(op).exists()
     refusal = dict(instance=runner.instance, job=committed(body))
     receipt = call(path + '/cancel', refusal)
@@ -399,6 +393,8 @@ def test_cancel_settles_an_intent_that_never_arrived(service):
     assert len(receipt['result_digest']) == 64
     assert call(path + '/cancel', refusal) == receipt
     assert not call('/v1/activity')['busy']
+    # The refusal is this Runner's own record, so its next start does not wait for a drain.
+    assert not pre_cutover(json.loads(runner.path(op).read_bytes()))
     # The delayed submission of the same intent is answered, never started.
     assert call(JOBS, body) == receipt
     call(JOBS, dict(body, seconds=11), 409)
@@ -437,6 +433,34 @@ def test_one_shot_document_record_goes_after_acknowledgement(service):
     assert call(path + '/ack', dict(result_digest=receipt['result_digest']))['acknowledged']
     assert call(path + '/ack', dict(result_digest=receipt['result_digest']))['acknowledged']
     assert runner.path(kept['operation_id']).exists()
+
+
+def test_routes_wait_while_pre_cutover_work_is_undrained(service):
+    runner, call = service
+    op, sid = identifier(), identifier()
+    # A finished pre-cutover Document job whose output is still in the old sidecar.
+    record = dict(operation_id=op, profile='document', digest='a' * 64, status='completed', executed=True,
+                  termination_confirmed=True, writer_frozen=True, output_harvested=False, stdout='',
+                  truncated=False, files=[], error=None)
+    record['result_digest'] = result_digest(record)
+    save(runner.path(op), record)
+    save(runner.root / ('journal-' + sid + '.binding'), dict(session_id=sid, run_id=identifier(),
+                                                            instance=runner.instance))
+    before = sorted((path.name, path.read_bytes()) for path in runner.root.iterdir() if path.is_file())
+    runner.cutover_pending = [op + '.json']
+    for method in ('cancel', 'acknowledge', 'stop_session', 'session', 'exec_collector', 'guard'):
+        setattr(runner, method, Mock(side_effect=AssertionError(method + ' reached pre-cutover work')))
+    path = JOBS + '/' + op
+    for route, body in [(path, None), (path + '/ack', dict(result_digest=record['result_digest'])), (path + '/cancel', {}),
+                        (path + '/cancel', dict(instance=runner.instance, job=job())),
+                        (path + '/files/out.txt', None), (JOBS, job()),
+                        (SESSIONS + '/' + sid, None),
+                        (SESSIONS + '/' + sid + '/stop', dict(run_id=identifier(), instance=runner.instance))]:
+        reply = call(route, body, 503)
+        assert reply['message'] == DRAIN_FIRST
+    assert sorted((path.name, path.read_bytes()) for path in runner.root.iterdir() if path.is_file()) == before
+    runner.cutover_pending = ()
+    assert call(path)['status'] == 'completed'
 
 
 def test_an_abandoned_upload_is_cancelled_and_its_input_dropped(service):
@@ -489,3 +513,25 @@ def test_an_original_larger_than_the_working_quota_is_staged_on_disk(service):
     runner.require_disk.side_effect = [None, Rejected(507, 'runner_disk_full')]
     call(JOBS, full, 507)
     assert not runner.path(full['operation_id']).exists() or runner.get(full['operation_id'])['status'] != 'accepted'
+
+
+@pytest.mark.parametrize('legacy, message', [
+    # Stopped and acknowledged on the previous Runner, or an undelivered-cancel refusal.
+    (dict(status='completed', executed=True, termination_confirmed=True, acknowledged=True,
+          request={}), 'operation unavailable'),
+    (dict(status='cancelled', executed=False, termination_confirmed=True, request={}), 'operation unavailable'),
+    # Not drained: still running, or finished but never acknowledged.
+    (dict(status='running', executed=True, termination_confirmed=False, request={'kind': 'shell'}),
+     'unknown document job'),
+    (dict(status='completed', executed=True, termination_confirmed=True, request={'kind': 'shell'}),
+     'unknown document job'),
+])
+def test_a_drained_legacy_operation_reads_as_absent(service, legacy, message):
+    runner, call = service
+    op = identifier()
+    save(runner.path(op), dict(legacy, operation_id=op))
+    for route, body in [(JOBS + '/' + op, None), (JOBS + '/' + op + '/cancel', {})]:
+        assert call(route, body, 404)['message'] == message
+    # This Runner's own records never read as drained legacy work.
+    assert not runner.drained_legacy(dict(legacy, operation_id=op, sidecar='aidash-profile-io/1'))
+    call(JOBS + '/' + identifier(), None, 404)
