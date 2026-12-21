@@ -432,7 +432,7 @@ fn inv04_evidence_change_authority_revocation_or_cancellation_retains_cost_and_c
 	assert!(matches!(
 		revoked.state,
 		JudgmentState::Hold {
-			preserved_verdict: Some(_),
+			preserved_verdict: None,
 			..
 		}
 	));
@@ -564,6 +564,46 @@ fn inv05_pod_teardown_during_post_verdict_reverification_keeps_settled_receipt_i
 		}
 	));
 	assert_eq!(budget.total(), 0);
+	assert!(matches!(
+		&revoked.state,
+		JudgmentState::Hold {
+			preserved_verdict: None,
+			..
+		}
+	));
+	let restored = GoalJudgmentMachine::transition(
+		policy,
+		&revoked.state,
+		&mut budget,
+		JudgmentEvent::Reevaluate {
+			new_key: key.clone(),
+		},
+	);
+	assert!(matches!(
+		restored.decision,
+		JudgmentDecision::InvalidateVerdict {
+			retain_cost: true,
+			consume_round: false,
+			..
+		}
+	));
+	let replay = GoalJudgmentMachine::transition(
+		policy,
+		&restored.state,
+		&mut budget,
+		ready_evidence("v1", "p1"),
+	);
+	assert_eq!(replay.state, restored.state);
+	let fresh = queue_key(Uuid::from_u128(50), 1, 2, 2, 1, "v1");
+	let resumed = GoalJudgmentMachine::transition(
+		policy,
+		&restored.state,
+		&mut budget,
+		JudgmentEvent::Reevaluate {
+			new_key: fresh.clone(),
+		},
+	);
+	assert_eq!(resumed.state, GoalJudgmentMachine::start(fresh));
 	// Also verify that a receipt arriving during a pre-verdict EvidenceWait is preserved immediately.
 	let pre_wait = GoalJudgmentMachine::transition(
 		policy,

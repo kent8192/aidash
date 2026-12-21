@@ -473,6 +473,10 @@ fn handle_reevaluate(
 	if new_key == *current {
 		return match state {
 			JudgmentState::Hold {
+				cause: HoldCause::AuthorityRevoked,
+				..
+			} => invalidate(current.clone(), None),
+			JudgmentState::Hold {
 				preserved_verdict: Some(verdict),
 				..
 			} => recheck(current, verdict.clone()),
@@ -864,6 +868,8 @@ fn enter_hold(
 	cause: HoldCause,
 	preserved_verdict: Option<RecordedVerdict>,
 ) -> JudgmentTransition {
+	// Revocation invalidates adoption even if access later returns (ADR 0211).
+	let preserved_verdict = preserved_verdict.filter(|_| cause != HoldCause::AuthorityRevoked);
 	let owner = match &key.subject {
 		JudgmentSubject::StandaloneRun { run_id } => {
 			RecoveryOwner::RunIntervention { run_id: *run_id }
