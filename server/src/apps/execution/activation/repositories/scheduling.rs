@@ -316,6 +316,12 @@ const TEAM_WAIT_ENDING_STATUSES: [&str; 5] =
 /// returned by `duty_events::event` for the same Run and tenant. The regex
 /// guard inside `CASE` keeps `::uuid` from evaluating on malformed text.
 pub(crate) fn deliverable_duty_event_condition() -> SimpleExpr {
+	let reason = Expr::col((Alias::new("run_activations"), Alias::new("reason")));
+	let event_id = SimpleExpr::FunctionCall(
+		"substr".into_iden(),
+		vec![reason.clone().into(), Expr::value(12_i32).into()],
+	)
+	.cast_as("uuid");
 	let plan_wait = Query::select()
 		.expr(Expr::value(1_i32))
 		.from(Alias::new("duty_plan_waits"))
@@ -335,11 +341,7 @@ pub(crate) fn deliverable_duty_event_condition() -> SimpleExpr {
 	let event = Query::select()
 		.expr(Expr::value(1_i32))
 		.from(Alias::new("duty_events"))
-		.and_where(
-			Expr::col((Alias::new("duty_events"), Alias::new("id"))).eq(Expr::cust(
-				"SUBSTRING(run_activations.reason FROM 12)::uuid",
-			)),
-		)
+		.and_where(Expr::col((Alias::new("duty_events"), Alias::new("id"))).eq(event_id))
 		.and_where(
 			Expr::col((Alias::new("duty_events"), Alias::new("tenant")))
 				.equals((Alias::new("run_activations"), Alias::new("tenant"))),
@@ -355,8 +357,11 @@ pub(crate) fn deliverable_duty_event_condition() -> SimpleExpr {
 		.to_owned();
 	Expr::case()
 		.when(
-			Expr::cust(
-				"run_activations.reason ~ '^duty_event:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'",
+			reason.binary(
+				BinOper::Matches,
+				Expr::value(
+					"^duty_event:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+				),
 			),
 			Expr::exists(event),
 		)

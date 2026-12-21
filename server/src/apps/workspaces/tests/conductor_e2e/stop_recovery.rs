@@ -557,6 +557,85 @@ async fn an_active_task_plan_refuses_team_work_and_a_local_stop_ends_its_member(
 
 // --- #1441 through the real worker ---
 
+/// The watched cancellation precedes 58 unrelated cancellations (#2008).
+#[rstest::rstest]
+#[tokio::test]
+async fn team_wait_events_wake_the_conductor_once_past_the_window(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_server::database::native::query_scalar;
+	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+
+	let (scenario, child) = handed_over(&fixture, vec![]).await;
+	let store = &scenario.runtime.store;
+	let before = conductor(&scenario).await;
+	let (_, cursor) = task_wait(&before).unwrap();
+	assert!(before.recovery.team_tasks.contains(&child));
+	assert!(store.lease_run(Uuid::new_v4(), 30).await.unwrap().is_none());
+
+	// Publish the activation burst while both the member and the Conductor are parked.
+	// The scheduler coalesces notifications for two seconds.
+	let created_at = Utc::now() - Span::seconds(5);
+	let mut insert = Query::insert();
+	insert
+		.into_table(Alias::new("run_activations"))
+		.columns(["run_id", "run_revision", "reason", "tenant", "created_at"].map(Alias::new))
+		.returning_col(Alias::new("generation"));
+	for task in std::iter::once(child).chain((0..58).map(|_| Uuid::new_v4())) {
+		insert.values_panic([
+			Expr::value(before.id),
+			Expr::value(before.revision),
+			Expr::value(format!("thread_task:{task}:CANCELLED")),
+			Expr::value("acme"),
+			Expr::value(created_at),
+		]);
+	}
+	let generations = query_scalar::<i64>(&insert.to_string(PostgresQueryBuilder))
+		.scalar_all(store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	assert_eq!(generations.len(), 59);
+	let watched = *generations.iter().min().unwrap();
+	assert!(watched > cursor as i64);
+
+	assert!(worker(&scenario).worker_once().await.unwrap());
+	let resumed = conductor(&scenario).await;
+	assert!(
+		!resumed.recovery.team_wait,
+		"the first lease must end the wait"
+	);
+	assert_eq!(resumed.recovery.thread_event_cursor, Some(watched));
+	let wake = resumed.state.tool().unwrap().wait_result.as_ref().unwrap();
+	assert_eq!(wake["reason"], "thread_event");
+	assert_eq!(wake["dropped_changes"], 0);
+	assert_eq!(wake["changes"].as_array().unwrap().len(), 1);
+	assert_eq!(wake["changes"][0]["task_id"], json!(child));
+	assert_eq!(wake["changes"][0]["status"], "CANCELLED");
+
+	// Re-arm the same watch at the cursor saved by the worker. Neither the
+	// consumed event nor the newer siblings should make another lease due.
+	let token = Uuid::new_v4();
+	let mut next = store.lease_run(token, 30).await.unwrap().unwrap();
+	assert_eq!(next.id, before.id);
+	next.recovery.team_wait = true;
+	next.recovery.team_tasks = before.recovery.team_tasks;
+	next.state = before.state;
+	let RunState::Waiting(wait) = &mut next.state else {
+		panic!("expected a wait")
+	};
+	let WaitingState::TaskWait { cursor, .. } = wait.as_mut() else {
+		panic!("expected a Task wait")
+	};
+	*cursor = next.recovery.thread_event_cursor.unwrap();
+	store
+		.save_run(&TEST_FIXTURE, &next, token, "execution.waiting_for_team")
+		.await
+		.unwrap();
+	assert!(store.lease_run(Uuid::new_v4(), 30).await.unwrap().is_none());
+}
+
 /// A team wait that resumes without news is not scheduled again: the first
 /// `wake_at` and cursor stay, no activation row is added, and the Conductor
 /// asks the model nothing while its member waits for a person (ADR 0195).

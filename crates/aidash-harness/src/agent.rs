@@ -4905,17 +4905,21 @@ connection: None,
                             }
                         }
 						if let Some(child) = run.recovery.handoff_task {
-							let latest = events.last().map_or(cursor, |e| e.generation);
-							events.retain(|event| event.duty_event.is_some() || event.task_id == child && matches!(event.status.as_str(),"COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED" | "BLOCKED"));
-							let person_input = inputs.iter().any(|msg| msg.seq > observed && msg.wakes_team());
-							if !person_input && events.is_empty() {
-								if let ResumeState::ToolCall(state) = &mut resume {
-									state.included_input_seq = inputs.last().map_or(observed,|last| last.seq.max(observed));
+							// A team wake already selected its members. Filtering again for
+							// a single handoff would discard the result and advance past it.
+							if !team_was_out {
+								let latest = events.last().map_or(cursor, |e| e.generation);
+								events.retain(|event| event.duty_event.is_some() || event.task_id == child && matches!(event.status.as_str(),"COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED" | "BLOCKED"));
+								let person_input = inputs.iter().any(|msg| msg.seq > observed && msg.wakes_team());
+								if !person_input && events.is_empty() {
+									if let ResumeState::ToolCall(state) = &mut resume {
+										state.included_input_seq = inputs.last().map_or(observed,|last| last.seq.max(observed));
+									}
+									run.recovery.thread_event_cursor = Some(latest);
+									run.state = RunState::Waiting(Box::new(WaitingState::TaskWait { wake_at:chrono::Utc::now()+chrono::Duration::hours(1), cursor:latest, resume }));
+									store.save_run(run,token,"execution.waiting_for_handoff").await?;
+									return Ok(());
 								}
-								run.recovery.thread_event_cursor = Some(latest);
-								run.state = RunState::Waiting(Box::new(WaitingState::TaskWait { wake_at:chrono::Utc::now()+chrono::Duration::hours(1), cursor:latest, resume }));
-								store.save_run(run,token,"execution.waiting_for_handoff").await?;
-								return Ok(());
 							}
 							if events.iter().any(|event| event.task_id == child && event.duty_event.is_none()) {
 								returned = home.handoff_answer(child).await?.map(|answer| json!({"kind":"work_return","task_id":child,"answer":answer}));

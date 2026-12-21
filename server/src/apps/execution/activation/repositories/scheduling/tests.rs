@@ -75,7 +75,7 @@ fn team_wait_event_condition_includes_terminal_statuses_and_deliverable_duty_eve
 		.from(Alias::new("run_activations"))
 		.cond_where(team_wait_event_condition(&[member]))
 		.to_string(PostgresQueryBuilder);
-	for status in TEAM_WAIT_ENDING_STATUSES {
+	for status in ["COMPLETED", "FAILED", "CANCELLED", "ABANDONED", "BLOCKED"] {
 		assert!(
 			sql.contains(&format!("thread_task:{member}:{status}")),
 			"missing {status} in {sql}"
@@ -83,10 +83,6 @@ fn team_wait_event_condition_includes_terminal_statuses_and_deliverable_duty_eve
 	}
 	assert!(sql.contains("duty_events"), "{sql}");
 	assert!(sql.contains("duty_plan_waits"), "{sql}");
-	assert!(
-		sql.contains("SUBSTRING(run_activations.reason FROM 12)::uuid"),
-		"{sql}"
-	);
 	assert!(sql.contains("CASE WHEN"), "{sql}");
 
 	let empty_sql = Query::select()

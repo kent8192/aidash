@@ -16,7 +16,7 @@ use chrono::{Duration, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Model, execution::convert_values};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoValue, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, Func, IntoValue, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	SimpleExpr,
 };
 use rstest::rstest;
@@ -94,7 +94,10 @@ impl Harness {
 		let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
 		let (sql, values) = Query::select()
 			.expr_as(
-				Expr::cust("COALESCE(MAX(generation), 0)"),
+				Func::coalesce(vec![
+					Func::max(Expr::col("generation").into()),
+					Expr::value(0_i64).into(),
+				]),
 				Alias::new("generation"),
 			)
 			.from(Alias::new("run_activations"))
@@ -427,16 +430,6 @@ impl Harness {
 	}
 }
 
-fn team_wait_wakes(run: &Run, events: &ThreadEvents) -> bool {
-	events.events.iter().any(|event| {
-		run.recovery.team_tasks.contains(&event.task_id)
-			&& matches!(
-				event.status.as_str(),
-				"COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED" | "BLOCKED"
-			)
-	}) || events.events.iter().any(|event| event.duty_event.is_some())
-}
-
 #[rstest]
 #[tokio::test]
 async fn team_wait_workspace_events_keeps_member_terminal_events_past_window(
@@ -480,10 +473,6 @@ async fn team_wait_workspace_events_keeps_member_terminal_events_past_window(
 			(gen_a, member_a, "CANCELLED"),
 			(gen_b, member_b, "CANCELLED"),
 		]
-	);
-	assert!(
-		team_wait_wakes(&h.decoded, &events),
-		"team_wait must wake on the first pass instead of livelocking"
 	);
 }
 
@@ -553,7 +542,6 @@ async fn team_wait_with_empty_team_tasks_ignores_thread_task_events(
 	assert_eq!(events.events.len(), 1);
 	assert_eq!(events.events[0].generation, duty_gen);
 	assert!(events.events[0].duty_event.is_some());
-	assert!(team_wait_wakes(&h.decoded, &events));
 }
 
 #[rstest]
@@ -589,7 +577,6 @@ async fn team_wait_takes_precedence_when_handoff_task_is_also_set(
 			.collect::<Vec<_>>(),
 		vec![(member_gen, member, "FAILED")]
 	);
-	assert!(team_wait_wakes(&h.decoded, &events));
 }
 
 #[rstest]
