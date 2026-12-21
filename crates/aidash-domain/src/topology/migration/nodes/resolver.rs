@@ -13,7 +13,6 @@ pub enum CoordinatorWaitResolver {
 	ParticipantReadiness {
 		pending_nodes: BTreeSet<NodeAddress>,
 	},
-	FinalGovernanceChecks,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,6 +24,9 @@ pub enum CoordinatorActivity {
 
 impl CoordinatorRecord {
 	/// A durable decision ends coordination even if a participant missed delivery.
+	/// Once every Node is ready the local coordinator must decide: it runs the
+	/// final checks inline and records Commit or Abort with the decision, so no
+	/// separate event exists to wait for.
 	pub fn activity(&self) -> CoordinatorActivity {
 		match self.decision {
 			CoordinatorDecision::Committed { .. } | CoordinatorDecision::Aborted { .. } => {
@@ -45,14 +47,12 @@ impl CoordinatorRecord {
 				}
 			}
 		}
-		if !pending_nodes.is_empty() {
+		if pending_nodes.is_empty() {
+			CoordinatorActivity::Runnable
+		} else {
 			CoordinatorActivity::Suspended(CoordinatorWaitResolver::ParticipantReadiness {
 				pending_nodes,
 			})
-		} else if !self.final_checks_passed {
-			CoordinatorActivity::Suspended(CoordinatorWaitResolver::FinalGovernanceChecks)
-		} else {
-			CoordinatorActivity::Runnable
 		}
 	}
 

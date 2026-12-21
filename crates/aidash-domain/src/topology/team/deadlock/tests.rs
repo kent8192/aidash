@@ -54,6 +54,7 @@ fn valid_leaf_owners_resolve_the_chain() {
 		ProgressOwner::AwaitingRunEndConfirmation,
 		ProgressOwner::Runnable,
 		ProgressOwner::Terminal,
+		ProgressOwner::RemoteUnconfirmed,
 		ProgressOwner::Resolver(WaitResolverSummary::Intervention {
 			intervention: intervention::Kind::ManualPause,
 		}),
@@ -100,4 +101,70 @@ fn cycles_coexist_with_a_noncyclic_unregistered_leaf() {
 	assert_eq!(waits[0].path, graph.edges()[2..4]);
 	assert_eq!(waits[0].reason, UnresolvableReason::UnregisteredLeaf);
 	assert_eq!(graph.find_cycles(), cycles);
+}
+
+/// downstream -Ask-> A -Ask-> runnable B, built from real Topology Work.
+fn retained_ask_chain() -> WaitGraph {
+	let thread = |from: &str, to: &str| {
+		serde_json::json!({
+			"id": format!("{from}-{to}"), "participants": [from, to], "writers": [from, to],
+			"pass": [], "ask": [[from, to]], "why": "Ask for help"
+		})
+	};
+	let participants = ["downstream", "a", "b"]
+		.map(|id| serde_json::json!({"id": id, "agent": "worker@1.0.0", "why": "Handle work"}));
+	let raw = serde_json::json!({
+		"participants": participants,
+		"threads": [thread("downstream", "a"), thread("a", "b")],
+		"entry_points": ["downstream"], "exit_points": ["downstream"],
+		"why_entry_exit": "Answer the Conductor"
+	});
+	let doc = crate::topology::parse(&raw.to_string(), &crate::topology::ALL_PARTICIPANTS).unwrap();
+	let mut work = Work::default();
+	work.handoff(&doc, "Start").unwrap();
+	work.ask_request(&doc, "downstream", "downstream-a", "a", "Help", "r1")
+		.unwrap();
+	work.ask_request(&doc, "a", "a-b", "b", "Help", "r2")
+		.unwrap();
+	let mut graph = WaitGraph::default();
+	graph.add_team_work(&doc, &work);
+	for name in ["downstream", "b"] {
+		graph.register_node(seat(name), ProgressOwner::Runnable);
+	}
+	graph
+}
+
+#[test]
+fn retained_ask_cannot_substitute_for_a_lost_run() {
+	let mut graph = retained_ask_chain();
+	let cycles = graph.find_cycles();
+	assert!(cycles.is_empty());
+	graph.register_node(seat("a"), ProgressOwner::Missing);
+	let waits = graph.find_unresolvable_waits();
+	let reported: BTreeSet<_> = waits.iter().map(|w| w.node.clone()).collect();
+	assert!(reported.contains(&seat("a")), "{waits:?}");
+	assert!(reported.contains(&seat("downstream")), "{waits:?}");
+	assert!(!reported.contains(&seat("b")), "{waits:?}");
+	assert!(
+		waits.iter().all(
+			|w| w.terminal_blocker == seat("a") && w.reason == UnresolvableReason::MissingOwner
+		)
+	);
+	// Diagnostics never become cycle cancellation.
+	assert_eq!(graph.find_cycles(), cycles);
+	graph.register_node(seat("a"), ProgressOwner::Runnable);
+	assert!(graph.find_unresolvable_waits().is_empty());
+}
+
+#[test]
+fn an_unbound_waiter_is_owned_by_its_blockers() {
+	let mut graph = retained_ask_chain();
+	graph.register_node(seat("a"), ProgressOwner::Unbound);
+	assert!(graph.find_unresolvable_waits().is_empty());
+	graph.register_node(seat("b"), ProgressOwner::Unbound);
+	let waits = graph.find_unresolvable_waits();
+	for name in ["downstream", "a", "b"] {
+		assert!(waits.iter().any(|w| w.node == seat(name)), "{waits:?}");
+	}
+	assert!(waits.iter().all(|w| w.terminal_blocker == seat("b")));
 }

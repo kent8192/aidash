@@ -154,7 +154,25 @@ pub enum ItemWaitResolver {
 		judge_until: Option<DateTime<Utc>>,
 		generation: u64,
 	},
+	/// No attempt holds the item. The next judge pass reserves a generation.
 	ReadyToJudge {
+		generation: u64,
+	},
+	/// A judge pass holds a bounded lease on this generation.
+	JudgeLeased {
+		generation: u64,
+		until: DateTime<Utc>,
+	},
+	/// The lease expired with no durable receipt. The original dispatch may
+	/// still have reached the provider, so only same-attempt reconciliation
+	/// may proceed. This is never an invitation to call the provider again.
+	JudgeDispatchUnknown {
+		generation: u64,
+		lease_expired_at: DateTime<Utc>,
+	},
+	/// A durable receipt for this generation exists. The judge pass settles
+	/// from it without another provider call.
+	JudgeReceiptRecorded {
 		generation: u64,
 	},
 	AwaitingFold,
@@ -179,7 +197,8 @@ pub enum ItemActivity {
 }
 
 impl WorkQueueState {
-	/// Snapshot-only view, as for [Self::admission_wait_at].
+	/// Snapshot-only view, as for [Self::admission_wait_at]. A judge receipt
+	/// is likewise an external observation, so none is assumed.
 	pub fn item_activity(
 		&self,
 		item: &QueueItemRecord,
@@ -187,15 +206,19 @@ impl WorkQueueState {
 		runs: &BTreeMap<Uuid, WaitResolverSummary>,
 		now: DateTime<Utc>,
 	) -> ItemActivity {
-		self.item_activity_with_admission(item, exec, runs, snapshot_admission(now))
+		self.item_activity_with_admission(item, exec, runs, snapshot_admission(now), None)
 	}
 
+	/// `judge_receipt` is the generation of a durable judge receipt replayed
+	/// for the item's current attempt. A receipt for another generation is a
+	/// late reply and settles nothing.
 	pub fn item_activity_with_admission(
 		&self,
 		item: &QueueItemRecord,
 		exec: Option<&ItemExecution>,
 		runs: &BTreeMap<Uuid, WaitResolverSummary>,
 		admission: DispatchAdmission,
+		judge_receipt: Option<u64>,
 	) -> ItemActivity {
 		use ItemActivity::{Runnable, Suspended, Terminal};
 		use ItemWaitResolver as Wait;
@@ -244,9 +267,11 @@ impl WorkQueueState {
 		match exec.phase {
 			ItemPhase::Pending => admission_activity(),
 			ItemPhase::Running if item.status == Pending => admission_activity(),
+			// The Conductor's transition pass owns this item next.
+			ItemPhase::Running if !self.stopped && exec.transition_due() => Runnable,
 			ItemPhase::Running => exec.running_activity(runs),
 			ItemPhase::WaitingForRecovery => Suspended(Wait::AwaitingRecovery),
-			ItemPhase::ReadyToJudge => Suspended(Wait::ReadyToJudge { generation }),
+			ItemPhase::ReadyToJudge => Suspended(exec.judge_wait(judge_receipt, admission.now)),
 			ItemPhase::AwaitingFold => Suspended(Wait::AwaitingFold),
 			ItemPhase::ReadyForCrossQueue => Suspended(match &exec.pending_cross_queue {
 				Some(pass) => Wait::PendingCrossQueue {
@@ -266,6 +291,22 @@ impl WorkQueueState {
 }
 
 impl ItemExecution {
+	/// The same lease and receipt evidence the judge pass uses to pick a candidate.
+	fn judge_wait(&self, receipt: Option<u64>, now: DateTime<Utc>) -> ItemWaitResolver {
+		let generation = self.judge_generation;
+		match self.judge_until {
+			_ if receipt == Some(generation) => {
+				ItemWaitResolver::JudgeReceiptRecorded { generation }
+			}
+			None => ItemWaitResolver::ReadyToJudge { generation },
+			Some(until) if now < until => ItemWaitResolver::JudgeLeased { generation, until },
+			Some(lease_expired_at) => ItemWaitResolver::JudgeDispatchUnknown {
+				generation,
+				lease_expired_at,
+			},
+		}
+	}
+
 	fn running_activity(&self, runs: &BTreeMap<Uuid, WaitResolverSummary>) -> ItemActivity {
 		let mut waits = BTreeMap::new();
 		for (name, participant) in &self.participants {
