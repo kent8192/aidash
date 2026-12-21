@@ -5605,14 +5605,11 @@ fn validate_call_arguments(
 	let specification = tool.specification();
 	check_call_arguments(&call.name, &specification.parameters, &call.arguments)?;
 	if is_conductor_goal_propose(run, call, &tool.contract().identity) {
-		aidash_domain::tool::conductor::validate_goal_propose_arguments(
-			&specification.parameters,
-			&call.arguments,
-		)
-		.map_err(|error| match error {
-			aidash_domain::Error::Invalid(message) => Error::Invalid(message),
-			other => other.into(),
-		})?;
+		aidash_domain::tool::conductor::validate_goal_propose_arguments(run, &call.arguments)
+			.map_err(|error| match error {
+				aidash_domain::Error::Invalid(message) => Error::Invalid(message),
+				other => other.into(),
+			})?;
 	}
 	Ok(())
 }

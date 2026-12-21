@@ -653,7 +653,11 @@ impl Builtin {
 		}
 		let schema = conductor::invocation_schema(self, ctx.run);
 		if self.name == "goal_propose" {
-			conductor::validate_goal_propose(schema, &input)?;
+			aidash_domain::tool::conductor::validate_goal_propose_arguments(ctx.run, &input)
+				.map_err(|error| match error {
+					aidash_domain::Error::Invalid(message) => Error::Invalid(message),
+					other => other.into(),
+				})?;
 		}
 		arguments::omit_optional_placeholders(schema, &mut input);
 		validate_arguments(schema, &input)?;

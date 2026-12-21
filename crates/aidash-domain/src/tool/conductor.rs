@@ -314,122 +314,70 @@ pub fn permits(agent: &str, version: &str, operation: &str) -> bool {
 
 /// Argument rules for one version of the Conductor's `goal_propose` tool (#1312).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GoalProposeMode {
-	/// Legacy `saved_topology` (`1.0.0` unconstrained and `1.1.0` nullable schemas).
-	LegacySavedTopology,
-	/// Playbooks requiring an exact SemVer `version` (`1.2.0` / Conductor `0.1.7`).
+enum GoalProposeMode {
+	SavedTopology { allow_latest: bool },
 	PlaybooksExactVersion,
-	/// Playbooks allowing omitted `version`, `"latest"`, or exact SemVer (`1.3.0+`).
-	PlaybooksOptionalVersion { allow_null_version: bool },
+	PlaybooksOptionalVersion,
 }
 
 impl GoalProposeMode {
-	/// Determine the `goal_propose` contract from a Conductor version.
-	pub fn from_conductor_version(agent_version: &str) -> Self {
+	fn pinned(agent_version: &str, tool_version: Option<&str>) -> Self {
 		if !uses_playbooks(agent_version) {
-			Self::LegacySavedTopology
+			// Only the original 1.0.0 declaration allowed a non-exact selector.
+			Self::SavedTopology {
+				allow_latest: tool_version == Some("1.0.0"),
+			}
 		} else if agent_version == PLAYBOOK_VERSION {
 			Self::PlaybooksExactVersion
 		} else {
-			Self::PlaybooksOptionalVersion {
-				allow_null_version: false,
-			}
-		}
-	}
-
-	/// Infer the `goal_propose` contract from its tool parameter schema,
-	/// including nullable wrappers produced for strict providers.
-	/// Returns `None` when the schema declares neither `playbooks` nor `saved_topology`.
-	pub fn from_schema(schema: &serde_json::Value) -> Option<Self> {
-		let properties = schema.get("properties")?.as_object()?;
-		if let Some(playbooks) = properties.get("playbooks") {
-			let array_schema = unwrap_non_null_branch(playbooks);
-			let items_schema = array_schema.get("items").map(unwrap_non_null_branch);
-			let requires_version = items_schema
-				.and_then(|items| items.get("required"))
-				.and_then(serde_json::Value::as_array)
-				.is_some_and(|required| required.iter().any(|field| field == "version"));
-			if requires_version {
-				Some(Self::PlaybooksExactVersion)
-			} else {
-				let allow_null_version = items_schema
-					.and_then(|items| items.get("properties"))
-					.and_then(|props| props.get("version"))
-					.is_some_and(schema_allows_null);
-				Some(Self::PlaybooksOptionalVersion { allow_null_version })
-			}
-		} else if properties.contains_key("saved_topology") {
-			Some(Self::LegacySavedTopology)
-		} else {
-			None
+			Self::PlaybooksOptionalVersion
 		}
 	}
 }
 
-/// Validate `goal_propose` arguments against the tool schema the model was shown,
-/// even when that schema omits field constraints (`1.0.0`) or fails to compile (#1312).
+/// The Run pins the selection contract even if the provider schema cannot compile.
 pub fn validate_goal_propose_arguments(
-	schema: &serde_json::Value,
+	run: &crate::Run,
 	input: &serde_json::Value,
 ) -> crate::Result<()> {
-	let allow_null_playbooks = schema
-		.get("properties")
-		.and_then(|props| props.get("playbooks"))
-		.is_some_and(schema_allows_null);
-	validate_goal_propose_inner(
-		GoalProposeMode::from_schema(schema),
-		allow_null_playbooks,
+	let tool_version = run
+		.context
+		.binding_snapshot
+		.as_ref()
+		.and_then(|snapshot| {
+			snapshot.bindings.iter().find(|binding| {
+				binding.excluded_reason.is_none()
+					&& binding.identity.id == "aidash.goal_propose"
+					&& binding.definition.config["operation"] == "goal_propose"
+			})
+		})
+		.map(|binding| binding.identity.version.as_str());
+	validate_goal_propose_with_mode(
+		GoalProposeMode::pinned(&run.agent_version, tool_version),
 		input,
 	)
 }
 
-/// Validate `goal_propose` arguments against an explicit tool mode (#1312).
-pub fn validate_goal_propose_with_mode(
+fn validate_goal_propose_with_mode(
 	mode: GoalProposeMode,
-	allow_null_playbooks: bool,
-	input: &serde_json::Value,
-) -> crate::Result<()> {
-	validate_goal_propose_inner(Some(mode), allow_null_playbooks, input)
-}
-
-fn validate_goal_propose_inner(
-	mode: Option<GoalProposeMode>,
-	allow_null_playbooks: bool,
 	input: &serde_json::Value,
 ) -> crate::Result<()> {
 	use crate::Error;
 	let object = input
 		.as_object()
 		.ok_or_else(|| Error::Invalid("invalid arguments: /: expected object".into()))?;
-	match mode {
-		Some(GoalProposeMode::LegacySavedTopology) => {
-			if object.contains_key("playbooks") {
-				return Err(Error::Invalid(
-					"invalid arguments: /playbooks: unexpected property; use saved_topology or omit it".into(),
-				));
-			}
-			reject_unexpected_properties(object, "/", &["goal", "saved_topology"])?;
+	let (allowed, unexpected) = match mode {
+		GoalProposeMode::SavedTopology { .. } => ("saved_topology", "playbooks"),
+		GoalProposeMode::PlaybooksExactVersion | GoalProposeMode::PlaybooksOptionalVersion => {
+			("playbooks", "saved_topology")
 		}
-		Some(
-			GoalProposeMode::PlaybooksExactVersion
-			| GoalProposeMode::PlaybooksOptionalVersion { .. },
-		) => {
-			if object.contains_key("saved_topology") {
-				return Err(Error::Invalid(
-					"invalid arguments: /saved_topology: unexpected property; use playbooks or omit it".into(),
-				));
-			}
-			reject_unexpected_properties(object, "/", &["goal", "playbooks"])?;
-		}
-		None => {
-			if object.contains_key("saved_topology") && object.contains_key("playbooks") {
-				return Err(Error::Invalid(
-					"invalid arguments: /: saved_topology and playbooks cannot be combined".into(),
-				));
-			}
-			reject_unexpected_properties(object, "/", &["goal", "saved_topology", "playbooks"])?;
-		}
+	};
+	if object.contains_key(unexpected) {
+		return Err(Error::Invalid(format!(
+			"invalid arguments: /{unexpected}: unexpected property; use {allowed} or omit it"
+		)));
 	}
+	reject_unexpected_properties(object, "/", &["goal", allowed])?;
 	match object.get("goal") {
 		Some(serde_json::Value::String(goal)) => {
 			if crate::goal::validate_goal(Some(goal)).is_err() {
@@ -455,35 +403,32 @@ fn validate_goal_propose_inner(
 			));
 		}
 	}
-	if let Some(saved_topology) = object.get("saved_topology") {
-		validate_saved_topology(saved_topology)?;
+	let Some(selector) = object.get(allowed).filter(|v| !v.is_null()) else {
+		return Ok(());
+	};
+	match mode {
+		GoalProposeMode::SavedTopology { allow_latest } => {
+			validate_saved_topology(selector, allow_latest)
+		}
+		GoalProposeMode::PlaybooksExactVersion => validate_playbooks(selector, true),
+		GoalProposeMode::PlaybooksOptionalVersion => validate_playbooks(selector, false),
 	}
-	if let Some(playbooks) = object.get("playbooks") {
-		let playbook_mode = match mode {
-			Some(
-				exact_or_optional @ (GoalProposeMode::PlaybooksExactVersion
-				| GoalProposeMode::PlaybooksOptionalVersion { .. }),
-			) => exact_or_optional,
-			None => GoalProposeMode::PlaybooksOptionalVersion {
-				allow_null_version: false,
-			},
-			Some(GoalProposeMode::LegacySavedTopology) => unreachable!("rejected above"),
-		};
-		validate_playbooks(playbooks, playbook_mode, allow_null_playbooks)?;
-	}
-	Ok(())
 }
 
-fn validate_saved_topology(value: &serde_json::Value) -> crate::Result<()> {
+fn validate_saved_topology(value: &serde_json::Value, allow_latest: bool) -> crate::Result<()> {
 	use crate::Error;
-	if value.is_null() {
-		return Ok(());
-	}
 	let object = value.as_object().ok_or_else(|| {
 		Error::Invalid("invalid arguments: /saved_topology: expected object or null".into())
 	})?;
 	reject_unexpected_properties(object, "/saved_topology", &["id", "version"])?;
 	validate_entity_id(object.get("id"), "/saved_topology", "id")?;
+	if allow_latest
+		&& object
+			.get("version")
+			.is_some_and(|v| v == crate::registry::LATEST)
+	{
+		return Ok(());
+	}
 	validate_exact_semver(
 		object.get("version"),
 		"/saved_topology",
@@ -491,26 +436,10 @@ fn validate_saved_topology(value: &serde_json::Value) -> crate::Result<()> {
 	)
 }
 
-fn validate_playbooks(
-	value: &serde_json::Value,
-	mode: GoalProposeMode,
-	allow_null_playbooks: bool,
-) -> crate::Result<()> {
+fn validate_playbooks(value: &serde_json::Value, exact: bool) -> crate::Result<()> {
 	use crate::Error;
-	if value.is_null() {
-		if allow_null_playbooks {
-			return Ok(());
-		}
-		return Err(Error::Invalid(
-			"invalid arguments: /playbooks: expected array".into(),
-		));
-	}
 	let items = value.as_array().ok_or_else(|| {
-		Error::Invalid(if allow_null_playbooks {
-			"invalid arguments: /playbooks: expected array or null".into()
-		} else {
-			"invalid arguments: /playbooks: expected array".into()
-		})
+		Error::Invalid("invalid arguments: /playbooks: expected array or null".into())
 	})?;
 	if items.len() > crate::threads::playbooks::MAX_ITEMS {
 		return Err(Error::Invalid(format!(
@@ -525,45 +454,19 @@ fn validate_playbooks(
 			.ok_or_else(|| Error::Invalid(format!("invalid arguments: {path}: expected object")))?;
 		reject_unexpected_properties(object, &path, &["id", "version"])?;
 		validate_entity_id(object.get("id"), &path, "id")?;
-		match (mode, object.get("version")) {
-			(GoalProposeMode::PlaybooksExactVersion, version) => {
-				validate_exact_semver(
-					version,
-					&path,
-					"expected an exact semantic version such as 1.2.3",
-				)?;
-			}
-			(GoalProposeMode::PlaybooksOptionalVersion { .. }, None) => {}
-			(
-				GoalProposeMode::PlaybooksOptionalVersion {
-					allow_null_version: true,
-				},
-				Some(serde_json::Value::Null),
-			) => {}
-			(
-				GoalProposeMode::PlaybooksOptionalVersion { .. },
-				Some(serde_json::Value::String(v)),
-			) if v == crate::registry::LATEST || semver::Version::parse(v).is_ok() => {}
-			(
-				GoalProposeMode::PlaybooksOptionalVersion { .. },
-				Some(serde_json::Value::String(_)),
-			) => {
-				return Err(Error::Invalid(format!(
-					"invalid arguments: {path}/version: expected latest or an exact semantic version such as 1.2.3"
-				)));
-			}
-			(GoalProposeMode::PlaybooksOptionalVersion { allow_null_version }, Some(_)) => {
-				let expected = if allow_null_version {
-					"string or null"
-				} else {
-					"string"
-				};
-				return Err(Error::Invalid(format!(
-					"invalid arguments: {path}/version: expected {expected}"
-				)));
-			}
-			(GoalProposeMode::LegacySavedTopology, _) => unreachable!("playbooks mode only"),
+		let version = object.get("version");
+		if !exact && version.is_none_or(|v| v.is_null() || v == crate::registry::LATEST) {
+			continue;
 		}
+		validate_exact_semver(
+			version,
+			&path,
+			if exact {
+				"expected an exact semantic version such as 1.2.3"
+			} else {
+				"expected latest or an exact semantic version such as 1.2.3"
+			},
+		)?;
 	}
 	Ok(())
 }
@@ -633,34 +536,6 @@ fn is_valid_entity_id(id: &str) -> bool {
 	let mut bytes = id.bytes();
 	bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
 		&& bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
-fn schema_allows_null(schema: &serde_json::Value) -> bool {
-	schema.get("type") == Some(&serde_json::Value::String("null".into()))
-		|| schema
-			.get("type")
-			.and_then(serde_json::Value::as_array)
-			.is_some_and(|types| types.iter().any(|kind| kind == "null"))
-		|| schema
-			.get("anyOf")
-			.and_then(serde_json::Value::as_array)
-			.is_some_and(|branches| branches.iter().any(schema_allows_null))
-		|| schema
-			.get("oneOf")
-			.and_then(serde_json::Value::as_array)
-			.is_some_and(|branches| branches.iter().any(schema_allows_null))
-}
-
-fn unwrap_non_null_branch(schema: &serde_json::Value) -> &serde_json::Value {
-	for keyword in ["anyOf", "oneOf"] {
-		if let Some(branches) = schema.get(keyword).and_then(serde_json::Value::as_array)
-			&& let Some(branch) = branches.iter().find(|branch| {
-				branch.get("type") != Some(&serde_json::Value::String("null".into()))
-			}) {
-			return branch;
-		}
-	}
-	schema
 }
 
 /// A Preinstalled binding must be read-only for every call the descriptor
@@ -854,118 +729,21 @@ mod tests {
 	fn goal_propose_validator_enforces_version_aware_semantic_rules() {
 		use serde_json::json;
 
-		let legacy_1_0_0 = json!({
-			"type": "object",
-			"properties": {
-				"goal": {"type": "string", "minLength": 1, "maxLength": 4000},
-				"saved_topology": {
-					"type": "object",
-					"properties": {"id": {"type": "string"}, "version": {"type": "string"}},
-					"required": ["id", "version"],
-					"additionalProperties": false
-				}
-			},
-			"required": ["goal"],
-			"additionalProperties": false
-		});
-		let legacy_1_1_0 = json!({
-			"type": "object",
-			"properties": {
-				"goal": {"type": "string", "minLength": 1, "maxLength": 4000},
-				"saved_topology": {
-					"anyOf": [
-						{
-							"type": "object",
-							"properties": {
-								"id": {"type": "string", "minLength": 1, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
-								"version": {"type": "string", "minLength": 1, "pattern": "^[0-9]+[.][0-9]+[.][0-9]+"}
-							},
-							"required": ["id", "version"],
-							"additionalProperties": false
-						},
-						{"type": "null"}
-					]
-				}
-			},
-			"required": ["goal"],
-			"additionalProperties": false
-		});
-		let playbooks_1_2_0 = json!({
-			"type": "object",
-			"properties": {
-				"goal": {"type": "string", "minLength": 1, "maxLength": 4000},
-				"playbooks": {
-					"type": "array",
-					"maxItems": 3,
-					"items": {
-						"type": "object",
-						"properties": {
-							"id": {"type": "string", "minLength": 1, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"},
-							"version": {"type": "string", "minLength": 1, "pattern": "^[0-9]+[.][0-9]+[.][0-9]+"}
-						},
-						"required": ["id", "version"],
-						"additionalProperties": false
-					}
-				}
-			},
-			"required": ["goal"],
-			"additionalProperties": false
-		});
-		let playbooks_1_3_0_decl = json!({
-			"type": "object",
-			"properties": {
-				"goal": {"type": "string", "minLength": 1, "maxLength": 4000},
-				"playbooks": {
-					"type": "array",
-					"maxItems": 3,
-					"items": {
-						"type": "object",
-						"properties": {
-							"id": {"type": "string", "minLength": 1},
-							"version": {"type": "string", "minLength": 1}
-						},
-						"required": ["id"],
-						"additionalProperties": false
-					}
-				}
-			},
-			"required": ["goal"],
-			"additionalProperties": false
-		});
-		let playbooks_1_3_0_spec = json!({
-			"type": "object",
-			"properties": {
-				"goal": {"type": "string", "minLength": 1, "maxLength": 4000},
-				"playbooks": {
-					"anyOf": [
-						{
-							"type": "array",
-							"maxItems": 3,
-							"items": {
-								"type": "object",
-								"properties": {
-									"id": {"type": "string", "minLength": 1},
-									"version": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}]}
-								},
-								"required": ["id"],
-								"additionalProperties": false
-							}
-						},
-						{"type": "null"}
-					]
-				}
-			},
-			"required": ["goal"],
-			"additionalProperties": false
-		});
-		let uncompilable_legacy = json!({
-			"type": "no-such-type",
-			"properties": {"goal": {"type": "string"}, "saved_topology": {"type": "object"}}
-		});
-		let uncompilable_bare = json!({"type": "no-such-type"});
-
-		// Legacy 1.0.0, 1.1.0, and uncompilable legacy schemas.
-		for schema in [&legacy_1_0_0, &legacy_1_1_0, &uncompilable_legacy] {
+		let legacy = GoalProposeMode::pinned(REGISTRY_VERSION, Some("1.0.0"));
+		let nullable = GoalProposeMode::pinned(REGISTRY_VERSION, Some("1.1.0"));
+		let exact = GoalProposeMode::pinned(PLAYBOOK_VERSION, Some("1.2.0"));
+		let current = GoalProposeMode::pinned(VERSION, Some("1.3.0"));
+		let latest = json!({"goal":"Check.", "saved_topology":{"id":"review","version":"latest"}});
+		assert!(validate_goal_propose_with_mode(legacy, &latest).is_ok());
+		assert!(validate_goal_propose_with_mode(nullable, &latest).is_err());
+		assert!(
+			validate_goal_propose_with_mode(
+				GoalProposeMode::pinned(REGISTRY_VERSION, None),
+				&latest
+			)
+			.is_err()
+		);
+		for mode in [legacy, nullable] {
 			for valid in [
 				json!({"goal": "Check the report."}),
 				json!({"goal": "界".repeat(crate::goal::MAX_GOAL_CHARACTERS)}),
@@ -974,8 +752,8 @@ mod tests {
 				json!({"goal": "Check the report.", "saved_topology": {"id": "review", "version": "2.0.0-rc.1+build.7"}}),
 			] {
 				assert!(
-					validate_goal_propose_arguments(schema, &valid).is_ok(),
-					"{schema} rejected {valid}"
+					validate_goal_propose_with_mode(mode, &valid).is_ok(),
+					"{mode:?} rejected {valid}"
 				);
 			}
 			for invalid in [
@@ -992,34 +770,33 @@ mod tests {
 				json!({"goal": "Check.", "saved_topology": {"id": "   ", "version": "1.2.3"}}),
 				json!({"goal": "Check.", "saved_topology": {"id": ".hidden", "version": "1.2.3"}}),
 				json!({"goal": "Check.", "saved_topology": {"id": "review", "version": "   "}}),
-				json!({"goal": "Check.", "saved_topology": {"id": "review", "version": "latest"}}),
 				json!({"goal": "Check.", "saved_topology": {"id": "review", "version": "1.2.3foo"}}),
 				json!({"goal": "Check.", "saved_topology": {"id": "review"}}),
 				json!({"goal": "Check.", "saved_topology": {"version": "1.2.3"}}),
 				json!({"goal": "Check.", "saved_topology": {"id": "review", "version": "1.2.3", "extra": 1}}),
 			] {
 				assert!(
-					validate_goal_propose_arguments(schema, &invalid).is_err(),
-					"{schema} accepted {invalid}"
+					validate_goal_propose_with_mode(mode, &invalid).is_err(),
+					"{mode:?} accepted {invalid}"
 				);
 			}
 		}
 
-		// Playbooks 1.2.0 requires exact SemVer version and rejects null playbooks.
+		// An optional selection may be null, but each 1.2.0 reference must be exact.
 		for valid in [
 			json!({"goal": "Check."}),
+			json!({"goal": "Check.", "playbooks": null}),
 			json!({"goal": "Check.", "playbooks": []}),
 			json!({"goal": "Check.", "playbooks": [{"id": "review", "version": "1.2.3"}]}),
 		] {
 			assert!(
-				validate_goal_propose_arguments(&playbooks_1_2_0, &valid).is_ok(),
+				validate_goal_propose_with_mode(exact, &valid).is_ok(),
 				"{valid}"
 			);
 		}
 		for invalid in [
 			json!({"goal": "   "}),
 			json!({"goal": "Check.", "saved_topology": null}),
-			json!({"goal": "Check.", "playbooks": null}),
 			json!({"goal": "Check.", "playbooks": [{"id": "review"}]}),
 			json!({"goal": "Check.", "playbooks": [{"id": "review", "version": null}]}),
 			json!({"goal": "Check.", "playbooks": [{"id": "review", "version": ""}]}),
@@ -1035,50 +812,23 @@ mod tests {
 			]}),
 		] {
 			assert!(
-				validate_goal_propose_arguments(&playbooks_1_2_0, &invalid).is_err(),
+				validate_goal_propose_with_mode(exact, &invalid).is_err(),
 				"{invalid}"
 			);
 		}
 
-		// Playbooks 1.3.0+ allows omitted, latest, exact SemVer, and null only when schema permits it.
+		// Strict provider placeholders are allowed for optional fields.
 		for valid in [
 			json!({"goal": "Check."}),
 			json!({"goal": "Check.", "playbooks": []}),
 			json!({"goal": "Check.", "playbooks": [{"id": "review"}]}),
 			json!({"goal": "Check.", "playbooks": [{"id": "review", "version": "latest"}]}),
 			json!({"goal": "Check.", "playbooks": [{"id": "review", "version": "2.0.0-rc.1+build.7"}]}),
+			json!({"goal": "Check.", "playbooks": null}),
+			json!({"goal": "Check.", "playbooks": [{"id": "review", "version": null}]}),
 		] {
-			assert!(validate_goal_propose_arguments(&playbooks_1_3_0_decl, &valid).is_ok());
-			assert!(validate_goal_propose_arguments(&playbooks_1_3_0_spec, &valid).is_ok());
+			assert!(validate_goal_propose_with_mode(current, &valid).is_ok());
 		}
-		assert!(
-			validate_goal_propose_arguments(
-				&playbooks_1_3_0_decl,
-				&json!({"goal": "Check.", "playbooks": null})
-			)
-			.is_err()
-		);
-		assert!(
-			validate_goal_propose_arguments(
-				&playbooks_1_3_0_spec,
-				&json!({"goal": "Check.", "playbooks": null})
-			)
-			.is_ok()
-		);
-		assert!(
-			validate_goal_propose_arguments(
-				&playbooks_1_3_0_decl,
-				&json!({"goal": "Check.", "playbooks": [{"id": "review", "version": null}]})
-			)
-			.is_err()
-		);
-		assert!(
-			validate_goal_propose_arguments(
-				&playbooks_1_3_0_spec,
-				&json!({"goal": "Check.", "playbooks": [{"id": "review", "version": null}]})
-			)
-			.is_ok()
-		);
 		for invalid in [
 			json!({"goal": "Check.", "saved_topology": {"id": "review", "version": "1.2.3"}}),
 			json!({"goal": "Check.", "playbooks": [{"id": "review", "version": ""}]}),
@@ -1088,51 +838,9 @@ mod tests {
 			json!({"goal": "Check.", "playbooks": [{"id": "", "version": "latest"}]}),
 		] {
 			assert!(
-				validate_goal_propose_arguments(&playbooks_1_3_0_spec, &invalid).is_err(),
+				validate_goal_propose_with_mode(current, &invalid).is_err(),
 				"{invalid}"
 			);
 		}
-
-		// Bare uncompilable schema still rejects blank goals, combined keys, and malformed refs.
-		assert!(
-			validate_goal_propose_arguments(&uncompilable_bare, &json!({"goal": "Check."})).is_ok()
-		);
-		for invalid in [
-			json!({"goal": "   "}),
-			json!({"goal": "Check.", "saved_topology": {"id": "", "version": ""}}),
-			json!({"goal": "Check.", "playbooks": [{"id": "", "version": ""}]}),
-			json!({"goal": "Check.", "saved_topology": null, "playbooks": []}),
-		] {
-			assert!(
-				validate_goal_propose_arguments(&uncompilable_bare, &invalid).is_err(),
-				"{invalid}"
-			);
-		}
-
-		// Mode resolution from Conductor versions.
-		assert_eq!(
-			GoalProposeMode::from_conductor_version(REGISTRY_VERSION),
-			GoalProposeMode::LegacySavedTopology
-		);
-		assert_eq!(
-			GoalProposeMode::from_conductor_version(PLAYBOOK_VERSION),
-			GoalProposeMode::PlaybooksExactVersion
-		);
-		assert_eq!(
-			GoalProposeMode::from_conductor_version(VERSION),
-			GoalProposeMode::PlaybooksOptionalVersion {
-				allow_null_version: false
-			}
-		);
-		assert!(
-			validate_goal_propose_with_mode(
-				GoalProposeMode::PlaybooksOptionalVersion {
-					allow_null_version: false
-				},
-				true,
-				&json!({"goal": "Check.", "playbooks": null})
-			)
-			.is_ok()
-		);
 	}
 }

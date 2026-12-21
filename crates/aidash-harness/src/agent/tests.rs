@@ -5618,8 +5618,6 @@ impl Scripted {
 			keys: Mutex::new(vec![]),
 		})
 	}
-	/// A core capability bound through its descriptor, as a deferred-exposure
-	/// Run binds it.
 	/// A core capability bound through its descriptor, with the given schema.
 	fn core_descriptor_with_schema(operation: &str, parameters: Value) -> Arc<Self> {
 		let contract = core_descriptor(NODE, operation)
@@ -9319,6 +9317,54 @@ async fn handoff_waits_for_its_entry_point_without_inference(
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
 }
 
+fn pinned_goal_propose(run: &mut Run, schema_kind: &str, schema: Value) -> Arc<Scripted> {
+	use aidash_domain::tool::conductor::{ID, PLAYBOOK_VERSION, REGISTRY_VERSION, VERSION};
+	let (agent, version) = match schema_kind {
+		"legacy_1_0_0" => (REGISTRY_VERSION, "1.0.0"),
+		"legacy_1_1_0" | "uncompilable_legacy" => (REGISTRY_VERSION, "1.1.0"),
+		"uncompilable_exact" => (PLAYBOOK_VERSION, "1.2.0"),
+		_ => (VERSION, "1.3.0"),
+	};
+	run.agent_id = ID.into();
+	run.agent_version = agent.into();
+	let mut identity = QualifiedRef::builtin(NODE, "goal_propose");
+	identity.version = version.into();
+	let descriptor = core_descriptor(NODE, "goal_propose").unwrap();
+	let mut snapshot = DeferredSnapshot::default();
+	snapshot.bind(
+		identity.clone(),
+		"tool",
+		"Goal",
+		json!(descriptor),
+		Some("goal_propose"),
+		BindingOrigin::Explicit,
+	);
+	snapshot.bindings[0].definition.schema = schema.clone();
+	let mut snapshot = snapshot.snapshot();
+	snapshot.agent.id = ID.into();
+	snapshot.agent.version = agent.into();
+	let definition = snapshot.definitions.last_mut().unwrap();
+	definition.identity = snapshot.agent.clone();
+	definition.definition.id = ID.into();
+	definition.definition.version = agent.into();
+	definition
+		.definition
+		.config
+		.as_object_mut()
+		.unwrap()
+		.remove("exposure");
+	run.context.binding_snapshot = Some(Box::new(snapshot));
+	Scripted::bound(
+		&descriptor,
+		identity,
+		ToolSpec {
+			name: "goal_propose".into(),
+			description: "Goal".into(),
+			parameters: schema,
+		},
+	)
+}
+
 /// #1312: incomplete or blank `goal_propose` calls are rejected before a
 /// capability approval request is created, including under pinned 1.0.0 and
 /// uncompilable schemas, and a valid follow-up call still reaches approval.
@@ -9347,8 +9393,26 @@ async fn handoff_waits_for_its_entry_point_without_inference(
 	json!({"goal":"Check the report."}),
 	"/goal"
 )]
-#[case::uncompilable_empty_saved_topology(
+#[case::uncompilable_current_rejects_legacy(
 	"uncompilable",
+	json!({"goal":"Check.","saved_topology":{"id":"review","version":"1.2.3"}}),
+	json!({"goal":"Check.","playbooks":[{"id":"review"}]}),
+	"/saved_topology"
+)]
+#[case::uncompilable_legacy_rejects_current(
+	"uncompilable_legacy",
+	json!({"goal":"Check.","playbooks":[{"id":"review","version":"1.2.3"}]}),
+	json!({"goal":"Check.","saved_topology":{"id":"review","version":"1.2.3"}}),
+	"/playbooks"
+)]
+#[case::uncompilable_exact_rejects_implicit(
+	"uncompilable_exact",
+	json!({"goal":"Check.","playbooks":[{"id":"review"}]}),
+	json!({"goal":"Check.","playbooks":[{"id":"review","version":"1.2.3"}]}),
+	"/playbooks/0"
+)]
+#[case::uncompilable_empty_saved_topology(
+	"uncompilable_legacy",
 	json!({"goal":"Check the report.","saved_topology":{"id":"","version":""}}),
 	json!({"goal":"Check the report.","saved_topology":null}),
 	"/saved_topology"
@@ -9400,7 +9464,9 @@ async fn goal_propose_rejects_invalid_arguments_before_approval_and_recovers(
 			.unwrap();
 			spec["parameters"].clone()
 		}
-		"uncompilable" => json!({"type":"no-such-type"}),
+		"uncompilable" | "uncompilable_legacy" | "uncompilable_exact" => {
+			json!({"type":"no-such-type"})
+		}
 		"current_1_3_0" => {
 			aidash_application::tools::builtins()["goal_propose"]
 				.specification()
@@ -9409,7 +9475,7 @@ async fn goal_propose_rejects_invalid_arguments_before_approval_and_recovers(
 		other => unreachable!("unknown schema kind: {other}"),
 	};
 	let child = Uuid::new_v4();
-	let tool = Scripted::core_descriptor_with_schema("goal_propose", schema);
+	let tool = pinned_goal_propose(&mut fixture.run, schema_kind, schema);
 	*tool.outputs.lock().unwrap() = [json!({"task_id":child,"wait_seconds":3600})].into();
 	let backend = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	backend.custom.insert("goal_propose".into(), tool.clone());
@@ -9420,8 +9486,6 @@ async fn goal_propose_rejects_invalid_arguments_before_approval_and_recovers(
 		.get_mut()
 		.unwrap()
 		.push_back(ToolCallApproval::Approved { approval_id: None });
-	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
-	fixture.run.agent_version = aidash_domain::tool::conductor::VERSION.into();
 
 	// Turn 1: invalid call must be refused before any approval request.
 	respond(
@@ -9470,6 +9534,10 @@ async fn goal_propose_rejects_invalid_arguments_before_approval_and_recovers(
 }
 
 #[rstest]
+#[case::legacy_latest(
+	"legacy_1_0_0",
+	json!({"goal":"Check the report.","saved_topology":{"id":"review","version":"latest"}})
+)]
 #[case::legacy_saved_topology(
 	"legacy_1_0_0",
 	json!({"goal":"Check the report.","saved_topology":{"id":"review","version":"1.2.3"}})
@@ -9508,7 +9576,7 @@ async fn goal_propose_with_valid_reference_still_requests_approval(
 		other => unreachable!("unknown schema kind: {other}"),
 	};
 	let child = Uuid::new_v4();
-	let tool = Scripted::core_descriptor_with_schema("goal_propose", schema);
+	let tool = pinned_goal_propose(&mut fixture.run, schema_kind, schema);
 	*tool.outputs.lock().unwrap() = [json!({"task_id":child,"wait_seconds":3600})].into();
 	let backend = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	backend.custom.insert("goal_propose".into(), tool.clone());
@@ -9519,8 +9587,6 @@ async fn goal_propose_with_valid_reference_still_requests_approval(
 		.get_mut()
 		.unwrap()
 		.push_back(ToolCallApproval::Approved { approval_id: None });
-	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
-	fixture.run.agent_version = aidash_domain::tool::conductor::VERSION.into();
 
 	respond(
 		&mut fixture.run,

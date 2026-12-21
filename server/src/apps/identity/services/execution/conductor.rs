@@ -1336,14 +1336,12 @@ pub(super) async fn invoke(
 		));
 	}
 	if op == "goal_propose" {
-		let mode = aidash_domain::tool::conductor::GoalProposeMode::from_conductor_version(
-			&run.agent_version,
-		);
-		aidash_domain::tool::conductor::validate_goal_propose_with_mode(mode, true, &input)
-			.map_err(|error| match error {
+		aidash_domain::tool::conductor::validate_goal_propose_arguments(run, &input).map_err(
+			|error| match error {
 				aidash_domain::Error::Invalid(message) => Error::Invalid(message),
 				other => other.into(),
-			})?;
+			},
+		)?;
 		let goal = input["goal"]
 			.as_str()
 			.ok_or_else(|| Error::Invalid("A Goal is required".into()))?;

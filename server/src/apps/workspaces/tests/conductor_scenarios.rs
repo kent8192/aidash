@@ -633,6 +633,10 @@ impl Scenario {
 	}
 	/// A migrated Run keeps the declaration and tool closure of its own release.
 	async fn pin_conductor(&self, version: &str) {
+		self.pin_conductor_tools(version, None).await;
+	}
+
+	async fn pin_conductor_tools(&self, version: &str, goal_version: Option<&str>) {
 		use aidash_application::{
 			ports::registry::DefinitionLookup,
 			registry::bindings::{catalog::LookupCatalog, resolve_with_model},
@@ -673,7 +677,17 @@ impl Scenario {
 		assert_eq!(agent.id, aidash_domain::tool::conductor::ID);
 		agent.version = version.into();
 		let mut lookup = Lookup(&self.runtime.registry);
-		let entry = lookup.definition(&agent.id, version).await.unwrap();
+		let mut entry = lookup.definition(&agent.id, version).await.unwrap();
+		if let Some(pin) = goal_version {
+			let goal = entry.config["bindings"]
+				.as_array_mut()
+				.unwrap()
+				.iter_mut()
+				.find(|binding| binding["target"]["id"] == "aidash.goal_propose")
+				.unwrap();
+			goal["target"]["version"] = json!(pin);
+			entry.normalize_agent(store.deployment.as_str()).unwrap();
+		}
 		let snapshot = resolve_with_model(
 			&mut LookupCatalog {
 				definitions: &mut lookup,
