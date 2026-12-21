@@ -1916,6 +1916,226 @@ class TaskIsolationTests(unittest.TestCase):
         self.assertIn("server/src/e.rs: missing site", joined)
 
 
+
+SNAPSHOT_DIR = "server/src/apps/execution/repositories/task_pods/snapshot"
+SNAPSHOT_PARENT = "server/src/apps/execution/repositories/task_pods/snapshot.rs"
+
+
+def blocking_engine(tree, offload_body=None, parent=None, archive=None):
+    """Seed a minimal private blocking archive engine that passes the check."""
+    tree.write(
+        SNAPSHOT_PARENT,
+        parent
+        or (
+            "mod archive;\nmod offload;\nmod spool;\n"
+            "pub(super) async fn members(s: &offload::Spool) -> Result<()> { s.members().await }\n"
+        ),
+    )
+    tree.write(
+        f"{SNAPSHOT_DIR}/archive.rs",
+        archive or "pub(super) fn read_members(file: &std::fs::File) -> Result<()> { Ok(()) }\n",
+    )
+    tree.write(
+        f"{SNAPSHOT_DIR}/spool.rs",
+        "pub(super) fn create() -> Result<std::fs::File> { Ok(tempfile::tempfile()?) }\n",
+    )
+    tree.write(
+        f"{SNAPSHOT_DIR}/offload.rs",
+        "use super::{archive, spool};\n"
+        "pub(super) async fn offload<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {\n"
+        "  tokio::task::spawn_blocking(work).await.unwrap()\n"
+        "}\n"
+        + (
+            offload_body
+            or (
+                "impl Spool {\n"
+                "  pub(super) async fn members(&self) -> Result<()> {\n"
+                "    let file = offload(spool::create).await?;\n"
+                "    offload(move || archive::read_members(&file)).await\n"
+                "  }\n"
+                "}\n"
+            )
+        ),
+    )
+    return tree
+
+
+class BlockingIoTests(unittest.TestCase):
+    def check(self, tree, allowlist=None):
+        return "\n".join(static_checks.check_blocking_io(tree.root, allowlist=allowlist))
+
+    def test_rejects_synchronous_file_io_in_async_code(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/bad.rs",
+            "use std::fs;\n"
+            "use std::fs::{File, OpenOptions as Options};\n"
+            "use tempfile::{NamedTempFile, tempdir};\n"
+            "async fn run(path: &Path) -> Result<()> {\n"
+            "  std::fs::read(path)?;\n"
+            "  fs::create_dir_all(path)?;\n"
+            "  File::open(path)?;\n"
+            "  Options::new().open(path)?;\n"
+            "  tempfile::tempfile()?;\n"
+            "  NamedTempFile::new_in(path)?;\n"
+            "  tempdir()?;\n"
+            "  let later = async move { std::fs::remove_file(path) };\n"
+            "  let closure = async |p: &Path| { std::fs::File::create(p) };\n"
+            "  Ok(())\n"
+            "}\n",
+        )
+        errors = self.check(tree, allowlist={})
+        for line in (5, 6, 7, 8, 9, 10, 11, 12, 13):
+            self.assertIn(f"server/src/bad.rs:{line}: synchronous file I/O", errors)
+        self.assertIn("inside async code at run", errors)
+
+    def test_allows_spawn_blocking_sync_fns_async_fs_and_types(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "crates/aidash-harness/src/good.rs",
+            "fn sync_helper(path: &Path) -> std::io::Result<Vec<u8>> { std::fs::read(path) }\n"
+            "async fn run(path: PathBuf, file: std::fs::File) -> Result<()> {\n"
+            "  let owned = path.clone();\n"
+            "  tokio::task::spawn_blocking(move || std::fs::read(owned)).await??;\n"
+            "  tokio::task::spawn_blocking(move || {\n"
+            "    let f = tempfile::tempfile()?;\n"
+            "    std::fs::remove_file(&path)\n"
+            "  }).await??;\n"
+            "  tokio::fs::read(\"x\").await?;\n"
+            "  let _held: Option<std::fs::File> = Some(file);\n"
+            "  // std::fs::read(path) in a comment\n"
+            "  let _text = \"std::fs::read(path)\";\n"
+            "  Ok(())\n"
+            "}\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "  #[tokio::test]\n"
+            "  async fn t() { std::fs::write(\"x\", b\"\").unwrap(); }\n"
+            "}\n",
+        )
+        tree.write(
+            "server/src/apps/x/tests.rs",
+            "async fn t() { std::fs::read(\"x\").unwrap(); }\n",
+        )
+        self.assertEqual(self.check(tree, allowlist={}), "")
+
+    def test_allowlist_needs_category_and_exact_counts_and_rejects_stale(self):
+        import json
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/boot.rs",
+            "async fn start() { std::fs::canonicalize(\"a\").unwrap(); std::fs::read(\"b\").unwrap(); }\n",
+        )
+        tree.write(
+            static_checks.BLOCKING_IO_ALLOWLIST_FILE,
+            json.dumps({
+                "schema_version": 1,
+                "entries": [
+                    {"path": "server/src/boot.rs", "site": "start", "count": 1, "category": "startup", "reason": "boot"},
+                    {"path": "server/src/gone.rs", "site": "f", "count": 1, "category": "legacy-followup", "reason": "moved"},
+                    {"path": "server/src/x.rs", "site": "f", "count": 1, "category": "whenever", "reason": "bad"},
+                    {"path": "server/src/y.rs", "site": "f", "count": 0, "category": "startup", "reason": "zero"},
+                    {"path": "server/src/z.rs", "site": "f", "count": 1, "category": "startup", "reason": " "},
+                    {"path": "server/src/apps/execution/repositories/task_pods/fold.rs", "site": "f", "count": 1, "category": "legacy-followup", "reason": "never"},
+                    {"path": "crates/aidash-harness/src/execution.rs", "site": "keepalive", "count": 1, "category": "startup", "reason": "never"},
+                ],
+            }),
+        )
+        errors = self.check(tree)
+        self.assertIn("new blocking-io allowlist count at start (allowed 1, found 2)", errors)
+        self.assertIn("server/src/gone.rs: stale blocking-io allowlist entry at f", errors)
+        self.assertIn("category must be one of legacy-followup, startup", errors)
+        self.assertIn("count must be >= 1", errors)
+        self.assertIn("missing reason", errors)
+        self.assertIn("task_pods/fold.rs cannot be allowlisted", errors)
+        self.assertIn("aidash-harness/src/execution.rs cannot be allowlisted", errors)
+
+        tree.write(
+            "server/src/boot.rs",
+            "async fn start() { std::fs::canonicalize(\"a\").unwrap(); }\n",
+        )
+        tree.write(
+            static_checks.BLOCKING_IO_ALLOWLIST_FILE,
+            json.dumps({"entries": [
+                {"path": "server/src/boot.rs", "site": "start", "count": 1, "category": "startup", "reason": "boot"},
+            ]}),
+        )
+        self.assertEqual(self.check(tree), "")
+        tree.write(
+            "server/src/boot.rs",
+            "async fn started() { std::fs::canonicalize(\"a\").unwrap(); }\n",
+        )
+        moved = self.check(tree)
+        self.assertIn("stale blocking-io allowlist entry at start", moved)
+        self.assertIn("server/src/boot.rs:1: synchronous file I/O", moved)
+
+    def test_private_engine_reachable_only_through_spawn_blocking(self):
+        tree = blocking_engine(Tree())
+        self.addCleanup(tree.cleanup)
+        self.assertEqual(self.check(tree, allowlist={}), "")
+
+    def test_rejects_engine_calls_outside_spawn_blocking(self):
+        tree = blocking_engine(
+            Tree(),
+            offload_body=(
+                "impl Spool {\n"
+                "  pub(super) async fn members(&self) -> Result<()> {\n"
+                "    let file = spool::create()?;\n"
+                "    archive::read_members(&file)\n"
+                "  }\n"
+                "}\n"
+            ),
+        )
+        self.addCleanup(tree.cleanup)
+        errors = self.check(tree, allowlist={})
+        self.assertIn("offload.rs:7: spool::create runs outside spawn_blocking", errors)
+        self.assertIn("offload.rs:8: archive::read_members runs outside spawn_blocking", errors)
+
+    def test_rejects_public_modules_imports_async_and_outside_callers(self):
+        tree = blocking_engine(
+            Tree(),
+            parent=(
+                "pub(crate) mod archive;\nmod offload;\nmod spool;\n"
+                "use archive::read_members;\n"
+                "fn direct(file: &std::fs::File) { archive::read_members(file); }\n"
+            ),
+            archive=(
+                "pub(crate) fn read_members(file: &std::fs::File) -> Result<()> { Ok(()) }\n"
+                "pub(super) async fn sneaky() {}\n"
+                "struct Parser;\n"
+                "impl Parser { pub(super) fn parse(&self) {} }\n"
+            ),
+        )
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/apps/execution/repositories/task_pods/fold.rs",
+            "fn f() { super::snapshot::archive::read_members(file); }\n",
+        )
+        errors = self.check(tree, allowlist={})
+        self.assertIn("snapshot.rs:1: blocking module archive must stay private", errors)
+        self.assertIn("snapshot.rs:4: import from a blocking archive module", errors)
+        self.assertIn("snapshot.rs:5: archive::read_members is reachable only from", errors)
+        self.assertIn("archive.rs:1: blocking archive item must be private or pub(super)", errors)
+        self.assertIn("archive.rs:2: blocking archive module must stay synchronous", errors)
+        self.assertIn("archive.rs:4: blocking archive operations must be free functions", errors)
+        self.assertIn("fold.rs:1: snapshot::archive is the private blocking archive engine", errors)
+
+    def test_offload_helper_must_use_spawn_blocking(self):
+        tree = blocking_engine(Tree())
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            f"{SNAPSHOT_DIR}/offload.rs",
+            "use super::{archive, spool};\n"
+            "pub(super) async fn offload<T>(work: impl FnOnce() -> Result<T>) -> Result<T> { work() }\n"
+            "async fn members() -> Result<()> { offload(move || archive::read_members(&f)).await }\n",
+        )
+        errors = self.check(tree, allowlist={})
+        self.assertIn("approved offload helper offload must run its work in spawn_blocking", errors)
+
+
 class CommandTests(unittest.TestCase):
     def test_the_repository_passes_every_check(self):
         self.assertEqual(static_checks.main(["all", "--root", str(ROOT)]), 0)

@@ -15,11 +15,11 @@ impl Harness {
 		crate::database::labels::work("step", self.step_once()).await
 	}
 	async fn step_once(&self) -> Result<bool> {
-		let leases = crate::bootstrap::worker_leases(&self.federation.store);
+		let leases = Arc::new(crate::bootstrap::worker_leases(&self.federation.store));
 		let terminal = crate::bootstrap::terminal_repository(&self.federation);
 		if aidash_harness::execution::failure_once(
 			&terminal,
-			&leases,
+			leases,
 			self.federation.config.lease_seconds,
 		)
 		.await?
@@ -64,7 +64,7 @@ impl Harness {
 			.await
 			.unwrap_or_else(|_| crate::apps::execution::repositories::worker::claimed());
 		let scope = crate::bootstrap::worker_step(&self.federation, run, visibility);
-		let leases = crate::bootstrap::worker_leases(&self.federation.store);
+		let leases = Arc::new(crate::bootstrap::worker_leases(&self.federation.store));
 		self.federation
 			.store
 			.pool
@@ -72,7 +72,7 @@ impl Harness {
 				crate::authorization::access::audit_worker_step(async {
 					aidash_harness::execution::advance(
 						scope,
-						&leases,
+						leases.clone(),
 						token,
 						self.federation.config.lease_seconds,
 					)

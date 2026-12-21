@@ -204,11 +204,11 @@
     },
     {
       "path": "crates/aidash-harness/src/execution.rs",
-      "site": "keepalive",
-      "kind": "mux",
+      "site": "keepalive_under",
+      "kind": "independent-root",
       "count": 1,
       "stage": "PR 4",
-      "reason": "Provisional baseline; migrated with WorkerAuthority and Conductor in Stack PR 4."
+      "reason": "Isolated worker lease heartbeat under a DrainSupervisor cleanup owner (ADR 0239 section 4); the harness has no caller-owned &mut OutsideTx until WorkerAuthority threads one in Stack PR 4."
     },
     {
       "path": "crates/aidash-harness/src/execution.rs",

@@ -1,6 +1,6 @@
 //! Return eligible upper entries to the current Space Base at Task completion.
 use super::{
-	snapshot::{Entry, SavedSnapshot, Snapshot},
+	snapshot::{Entry, SavedSnapshot, Snapshot, VerifiedSpool},
 	*,
 };
 use crate::database::native::Transaction;
@@ -143,13 +143,10 @@ async fn ignore_rules_with(
 		} else {
 			match entries.get(path) {
 				Some(Entry::File { offset, size }) if *size <= 1 << 20 => {
-					let (_, mut f) = snapshot
+					snapshot
 						.ok_or(Error::Forbidden)?
-						.file(*offset, *size)
-						.await?;
-					let mut bytes = Vec::new();
-					f.read_to_end(&mut bytes).await?;
-					bytes
+						.read(*offset, *size)
+						.await?
 				}
 				Some(Entry::File { .. }) => {
 					return Err(Error::Invalid("Task .gitignore exceeds 1 MiB".into()));
@@ -350,18 +347,16 @@ async fn publish_with(
 					report.push_str(&format!("\nFold conflict: {p} (plugin_data_too_large)"));
 					continue;
 				}
-				let (d, mut f) = snapshot.ok_or(Error::Forbidden)?.file(offset, size).await?;
+				let upper = snapshot.ok_or(Error::Forbidden)?;
+				let d = upper.digest(offset, size).await?;
 				if scope.plugin_data(&p) {
-					let mut bytes = Vec::new();
-					f.read_to_end(&mut bytes).await?;
+					let bytes = upper.read(offset, size).await?;
 					if aidash_domain::agent_plugin::stdio_session::unpack_data(&bytes).is_none() {
 						report.push_str(&format!("\nFold conflict: {p} (invalid_plugin_data)"));
 						continue;
 					}
-					use tokio::io::AsyncSeekExt as _;
-					f.rewind().await?;
 				}
-				input = Some((size, f));
+				input = Some((upper, offset, size));
 				Some(d)
 			}
 			Change::Upper(Entry::Deleted) => None,
@@ -383,10 +378,8 @@ async fn publish_with(
 					.0
 					.insert(d.to_string(), blob_with(blobs, tenant, d, MAX_BYTES).await?);
 			}
-			let bytes = if let Some((_, file)) = &mut input {
-				let mut bytes = Vec::new();
-				file.read_to_end(&mut bytes).await?;
-				bytes
+			let bytes = if let Some((upper, offset, size)) = input {
+				upper.read(offset, size).await?
 			} else {
 				blob_with(blobs, tenant, o, MAX_BYTES).await?
 			};
@@ -426,8 +419,9 @@ async fn publish_with(
 		match result {
 			Resolution::TakeOurs => {
 				if let Some(d) = ours {
-					if let Some((size, file)) = input {
-						bases::store_content_with(blobs, tx, tenant, d, size, Box::pin(file))
+					if let Some((upper, offset, size)) = input {
+						let reader = upper.reader(offset, size).await?;
+						bases::store_content_with(blobs, tx, tenant, d, size, Box::pin(reader))
 							.await?;
 					}
 					current.insert(p, d);
@@ -1344,15 +1338,21 @@ pub(super) async fn recovered_version_with(
 	))
 }
 
+/// One distinct file of an acquired release: its range in the release's
+/// single archive spool.
 pub(super) struct AcquiredBlob {
 	pub digest: Digest,
+	pub offset: u64,
 	pub size: u64,
-	pub file: std::fs::File,
 }
 
+/// A release read from one verified archive spool (ADR 0239 section 4). Its
+/// files are ranges of that spool, one per distinct digest; nothing holds a
+/// file descriptor per file.
 pub(super) struct AcquiredRelease {
 	pub work: Files,
 	pub layout: BTreeMap<String, serde_json::Value>,
+	pub spool: VerifiedSpool,
 	pub files: std::collections::HashMap<Digest, AcquiredBlob>,
 }
 
@@ -1493,16 +1493,23 @@ pub(super) async fn acquire_release_from_snapshot_with(
 		let key = format!("work/{p}");
 		!hidden(&entries, &key) && !entries.contains_key(&key)
 	});
+	let spool = snapshot.spool().await?;
+	// Hardlinks share a range: each distinct range is hashed once.
+	let digests = spool
+		.digests(members.values().filter_map(|member| match member.entry {
+			Entry::File { offset, size } => Some((offset, size)),
+			_ => None,
+		}))
+		.await?;
 	let mut files = std::collections::HashMap::new();
 	for (p, member) in members {
 		aidash_domain::registry::rules::validate_path(&p)?;
 		let file_digest = if let Entry::File { offset, size } = member.entry {
-			let (d, f) = snapshot.file(offset, size).await?;
-			let std_file = f.into_std().await;
+			let d = digests[&(offset, size)];
 			files.entry(d).or_insert(AcquiredBlob {
 				digest: d,
+				offset,
 				size,
-				file: std_file,
 			});
 			Some(d)
 		} else {
@@ -1520,6 +1527,7 @@ pub(super) async fn acquire_release_from_snapshot_with(
 	Ok(AcquiredRelease {
 		work,
 		layout,
+		spool,
 		files,
 	})
 }
@@ -1533,17 +1541,15 @@ pub(super) async fn persist_acquired_release_with(
 	space: Uuid,
 	acquired: AcquiredRelease,
 ) -> Result<(Files, SpaceBaseVersion)> {
-	use std::io::{Seek as _, SeekFrom};
-	for (_, mut blob_item) in acquired.files {
-		blob_item.file.seek(SeekFrom::Start(0))?;
-		let file = tokio::fs::File::from_std(blob_item.file);
+	for blob_item in acquired.files.values() {
+		let reader = acquired.spool.reader(blob_item.offset, blob_item.size)?;
 		bases::store_content_with(
 			blobs,
 			tx,
 			tenant,
 			blob_item.digest,
 			blob_item.size,
-			Box::pin(file),
+			Box::pin(reader),
 		)
 		.await?;
 	}
@@ -1867,10 +1873,8 @@ pub(crate) async fn compute_restore_bytes_with(
 		.and_then(|s| s.parse::<Digest>().ok())
 	};
 	if let Some(digest) = checkpoint_digest {
-		if let Ok((tar_len, tar_file)) =
-			snapshot::download_verified_blob(blobs, tenant, digest).await
-		{
-			let bytes = snapshot::tar_uncompressed_bytes(&tar_file, tar_len)?;
+		if let Ok(spool) = snapshot::spool_verified_blob(blobs, tenant, digest).await {
+			let bytes = spool.restore_bytes().await?;
 			return i64::try_from(bytes)
 				.map(Some)
 				.map_err(|_| Error::Invalid("restore size overflow".into()));
@@ -2021,11 +2025,23 @@ pub(super) async fn effective_work_with(
 			.map(|(p, _)| p.clone()),
 	);
 	files.retain(|p, _| !hidden(&entries, p) && !entries.contains_key(p));
+	// Hardlinks share a range: each distinct range is hashed once and each
+	// distinct digest stored once.
+	let digests = snapshot
+		.digests(entries.values().filter_map(|entry| match *entry {
+			Entry::File { offset, size } => Some((offset, size)),
+			_ => None,
+		}))
+		.await?;
+	let mut stored = std::collections::HashSet::new();
 	for (p, entry) in entries {
 		if let Entry::File { offset, size } = entry {
 			aidash_domain::registry::rules::validate_path(&p)?;
-			let (digest, input) = snapshot.file(offset, size).await?;
-			bases::store_content_with(blobs, tx, tenant, digest, size, Box::pin(input)).await?;
+			let digest = digests[&(offset, size)];
+			if stored.insert(digest) {
+				let input = snapshot.reader(offset, size).await?;
+				bases::store_content_with(blobs, tx, tenant, digest, size, Box::pin(input)).await?;
+			}
 			files.insert(p, digest);
 		}
 	}

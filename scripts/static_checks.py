@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|outside-tx-roots|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|outside-tx-roots|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
 """
 
 import argparse
@@ -2545,6 +2545,405 @@ def check_task_isolation(root, allowlist=None):
     return errors
 
 
+
+BLOCKING_IO_ALLOWLIST_FILE = "scripts/blocking_io_allowlist.json"
+BLOCKING_IO_SCAN_ROOTS = (
+    "server/src",
+    "crates/aidash-application/src",
+    "crates/aidash-harness/src",
+    "crates/aidash-runtime/src",
+    "crates/aidash-integrations/src",
+)
+BLOCKING_IO_PREFILTER = re.compile(r"\bfs\b|\btempfile\b")
+BLOCKING_IO_CATEGORIES = frozenset({"startup", "legacy-followup"})
+# Paths that must isolate all blocking file I/O structurally; the allowlist
+# may never approve a site here (ADR 0239).
+BLOCKING_IO_NO_ALLOWLIST = (
+    "server/src/apps/execution/repositories/task_pods.rs",
+    "server/src/apps/execution/repositories/task_pods/",
+    "crates/aidash-harness/src/execution.rs",
+    "crates/aidash-harness/src/execution/",
+)
+# Synchronous filesystem entry points by origin. A call through any of these
+# names inside an async context blocks a runtime worker thread (ADR 0239).
+BLOCKING_IO_TYPES = {
+    ("std", "fs"): frozenset({"File", "OpenOptions", "DirBuilder"}),
+    ("tempfile",): frozenset({"NamedTempFile", "TempDir", "Builder", "SpooledTempFile"}),
+}
+BLOCKING_IO_FUNCTIONS = {
+    ("std", "fs"): None,  # every free function in std::fs performs I/O
+    ("tempfile",): frozenset({"tempfile", "tempfile_in", "tempdir", "tempdir_in", "spooled_tempfile"}),
+}
+BLOCKING_IO_USE = re.compile(r"\buse\s+(::\s*)?([^;]+);")
+BLOCKING_IO_ASYNC_BLOCK = re.compile(r"\basync(?:\s+move)?\s*$")
+BLOCKING_IO_ASYNC_CLOSURE = re.compile(r"\basync\s+(?:move\s+)?\|[^|]*\|\s*(?:->[^{]*)?$")
+BLOCKING_IO_FN_HEADER = re.compile(
+    r"^(?:pub(?:\([^)]*\))?\s+)?(?:default\s+)?(?:const\s+)?(async\s+)?(?:unsafe\s+)?"
+    r"(?:extern\s+(?:\"[^\"]*\"\s+)?)?fn\s+[a-zA-Z_]\w*\b"
+)
+BLOCKING_WRAPPER_CALL = re.compile(r"(?<![\w.])(?:tokio\s*::\s*task\s*::\s*|task\s*::\s*)?spawn_blocking\s*\(")
+
+# The private blocking archive engine (ADR 0239 section 4): synchronous tar
+# parsing and positioned spool I/O live only in BLOCKING_ARCHIVE_MODULES and
+# are reachable only through closures handed to spawn_blocking (or a named
+# offload helper that itself calls spawn_blocking) in the wrapper module.
+BLOCKING_ARCHIVE_DIR = "server/src/apps/execution/repositories/task_pods/snapshot"
+BLOCKING_ARCHIVE_PARENT = "server/src/apps/execution/repositories/task_pods/snapshot.rs"
+BLOCKING_ARCHIVE_MODULES = ("archive", "spool")
+BLOCKING_ARCHIVE_WRAPPER = f"{BLOCKING_ARCHIVE_DIR}/offload.rs"
+BLOCKING_ARCHIVE_HELPERS = ("offload",)
+
+
+def _expand_use_tree(tree, prefix=()):
+    """Yield (path_tuple, local_name) pairs for one Rust use tree."""
+    tree = tree.strip()
+    depth = 0
+    for index, ch in enumerate(tree):
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        elif ch == ":" and depth == 0 and tree[index : index + 2] == "::":
+            head = tree[:index].strip()
+            rest = tree[index + 2 :].strip()
+            yield from _expand_use_tree(rest, prefix + ((head,) if head else ()))
+            return
+    if tree.startswith("{") and tree.endswith("}"):
+        inner = tree[1:-1]
+        depth = 0
+        start = 0
+        for index, ch in enumerate(inner):
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                yield from _expand_use_tree(inner[start:index], prefix)
+                start = index + 1
+        if inner[start:].strip():
+            yield from _expand_use_tree(inner[start:], prefix)
+        return
+    alias = re.match(r"^(\w+|\*)(?:\s+as\s+(\w+))?$", tree)
+    if not alias:
+        return
+    name, local = alias.group(1), alias.group(2)
+    if name == "self":
+        if prefix:
+            yield prefix, local or prefix[-1]
+        return
+    if name == "*":
+        yield prefix + ("*",), "*"
+        return
+    yield prefix + (name,), local or name
+
+
+def _blocking_io_names(code):
+    """Map local names to the blocking std::fs / tempfile items they import."""
+    modules, types, functions = set(), set(), set()
+    for match in BLOCKING_IO_USE.finditer(code):
+        for path, local in _expand_use_tree(match.group(2)):
+            if path and path[0] in ("crate", "self", "super"):
+                continue
+            for origin in BLOCKING_IO_TYPES:
+                width = len(origin)
+                if tuple(path[:width]) != origin:
+                    continue
+                if len(path) == width:
+                    modules.add(local)
+                elif len(path) == width + 1:
+                    item = path[width]
+                    if item in BLOCKING_IO_TYPES[origin]:
+                        types.add(local)
+                    elif item == "*":
+                        types.update(BLOCKING_IO_TYPES[origin])
+                        if BLOCKING_IO_FUNCTIONS[origin]:
+                            functions.update(BLOCKING_IO_FUNCTIONS[origin])
+                    elif item[:1].islower() and (
+                        BLOCKING_IO_FUNCTIONS[origin] is None or item in BLOCKING_IO_FUNCTIONS[origin]
+                    ):
+                        functions.add(local)
+    return modules, types, functions
+
+
+def _blocking_io_call_re(code):
+    modules, types, functions = _blocking_io_names(code)
+    std_types = "|".join(sorted(BLOCKING_IO_TYPES[("std", "fs")]))
+    temp_types = "|".join(sorted(BLOCKING_IO_TYPES[("tempfile",)]))
+    temp_functions = "|".join(sorted(BLOCKING_IO_FUNCTIONS[("tempfile",)]))
+    alternatives = [
+        rf"(?<![\w:])(?:::\s*)?std\s*::\s*fs\s*::\s*(?:[a-z_]\w*\s*\(|(?:{std_types})\s*::\s*[a-z_]\w*\s*\()",
+        rf"(?<![\w:])(?:::\s*)?tempfile\s*::\s*(?:(?:{temp_functions})\s*\(|(?:{temp_types})\s*::\s*[a-z_]\w*\s*\()",
+    ]
+    if modules - {"tempfile"}:
+        names = "|".join(sorted(map(re.escape, modules - {"tempfile"})))
+        alternatives.append(
+            rf"(?<![\w:])(?:{names})\s*::\s*(?:[a-z_]\w*\s*\(|[A-Z]\w*\s*::\s*[a-z_]\w*\s*\()"
+        )
+    if types:
+        names = "|".join(sorted(map(re.escape, types)))
+        alternatives.append(rf"(?<![\w:])(?:{names})\s*::\s*[a-z_]\w*\s*\(")
+    if functions:
+        names = "|".join(sorted(map(re.escape, functions)))
+        alternatives.append(rf"(?<![\w:.])(?:{names})\s*\(")
+    return re.compile("|".join(alternatives))
+
+
+def _balanced_end(text, open_index, opener, closer):
+    depth = 0
+    for index in range(open_index, len(text)):
+        if text[index] == opener:
+            depth += 1
+        elif text[index] == closer:
+            depth -= 1
+            if depth == 0:
+                return index + 1
+    return len(text)
+
+
+def _execution_context_spans(wo, wrapper_calls=BLOCKING_WRAPPER_CALL):
+    """Return [(kind, start, end)] where kind is async, sync or blocking.
+
+    `async fn` bodies, `async` blocks and async closures run on a runtime
+    worker; plain `fn` bodies do not; arguments of `spawn_blocking(` (and
+    approved offload helpers) run on the blocking pool.
+    """
+    spans = []
+    segment_start = 0
+    for index, ch in enumerate(wo):
+        if ch in ";}":
+            segment_start = index + 1
+        elif ch == "{":
+            header = _strip_rust_attributes(wo[segment_start:index])
+            kind = None
+            fn = BLOCKING_IO_FN_HEADER.match(header)
+            if fn:
+                kind = "async" if fn.group(1) else "sync"
+            elif BLOCKING_IO_ASYNC_BLOCK.search(header) or BLOCKING_IO_ASYNC_CLOSURE.search(header):
+                kind = "async"
+            if kind:
+                spans.append((kind, index, _balanced_end(wo, index, "{", "}")))
+            segment_start = index + 1
+    for match in wrapper_calls.finditer(wo):
+        open_paren = match.end() - 1
+        spans.append(("blocking", open_paren, _balanced_end(wo, open_paren, "(", ")")))
+    return spans
+
+
+def _innermost_kind(spans, offset):
+    best = None
+    for kind, start, end in spans:
+        if start <= offset < end and (best is None or end - start < best[1]):
+            best = (kind, end - start)
+    return best[0] if best else None
+
+
+def _load_blocking_io_allowlist(root):
+    path = root / BLOCKING_IO_ALLOWLIST_FILE
+    if not path.is_file():
+        return {}, []
+    data = json.loads(path.read_text())
+    errors = []
+    entries = {}
+    for idx, item in enumerate(data.get("entries", [])):
+        rel, site, count, category, reason = (
+            item.get(key) for key in ("path", "site", "count", "category", "reason")
+        )
+        if not isinstance(rel, str) or not rel.strip():
+            errors.append(f"{BLOCKING_IO_ALLOWLIST_FILE}: entry {idx} missing valid path")
+            continue
+        if any(rel == prefix or (prefix.endswith("/") and rel.startswith(prefix)) for prefix in BLOCKING_IO_NO_ALLOWLIST):
+            errors.append(
+                f"{BLOCKING_IO_ALLOWLIST_FILE}: {rel} cannot be allowlisted; isolate its blocking I/O "
+                "behind spawn_blocking (ADR 0239)"
+            )
+            continue
+        if category not in BLOCKING_IO_CATEGORIES:
+            errors.append(
+                f"{BLOCKING_IO_ALLOWLIST_FILE}: {rel} ({site}): category must be one of "
+                f"{', '.join(sorted(BLOCKING_IO_CATEGORIES))}"
+            )
+            continue
+        if not isinstance(site, str) or not site.strip():
+            errors.append(f"{BLOCKING_IO_ALLOWLIST_FILE}: {rel}: missing site")
+            continue
+        if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+            errors.append(f"{BLOCKING_IO_ALLOWLIST_FILE}: {rel} ({site}): count must be >= 1")
+            continue
+        if not isinstance(reason, str) or not reason.strip():
+            errors.append(f"{BLOCKING_IO_ALLOWLIST_FILE}: {rel} ({site}): missing reason")
+            continue
+        if (rel, site) in entries:
+            errors.append(f"{BLOCKING_IO_ALLOWLIST_FILE}: duplicate entry for {rel} ({site})")
+            continue
+        entries[(rel, site)] = item
+    return entries, errors
+
+
+def _scan_blocking_io_hits(wo):
+    """Return {site: [(line, snippet)]} for synchronous file I/O in async contexts."""
+    pattern = _blocking_io_call_re(wo)
+    raw = list(pattern.finditer(wo))
+    if not raw:
+        return {}
+    contexts = _execution_context_spans(wo)
+    scopes = _item_scope_spans(wo)
+    hits = collections.defaultdict(list)
+    for match in raw:
+        if _innermost_kind(contexts, match.start()) != "async":
+            continue
+        site = _enclosing_site(scopes, match.start())
+        line = wo.count("\n", 0, match.start()) + 1
+        hits[site].append((line, re.sub(r"\s+", " ", match.group(0))))
+    return hits
+
+
+def _check_blocking_archive_boundary(root):
+    """Keep blocking archive helpers private and offloaded (ADR 0239 section 4)."""
+    errors = []
+    module_re = "|".join(BLOCKING_ARCHIVE_MODULES)
+    parent = root / BLOCKING_ARCHIVE_PARENT
+    module_files = {
+        f"{BLOCKING_ARCHIVE_DIR}/{name}.rs": root / BLOCKING_ARCHIVE_DIR / f"{name}.rs"
+        for name in BLOCKING_ARCHIVE_MODULES
+    }
+    if not any(path.is_file() for path in module_files.values()):
+        return errors
+
+    def code_of(path):
+        ws, wo = _scan_rust_lex(path.read_text())
+        return _strip_test_items(ws, wo)[1]
+
+    if parent.is_file():
+        parent_code = code_of(parent)
+        for match in re.finditer(rf"\bpub(?:\s*\([^)]*\))?\s+mod\s+({module_re})\b", parent_code):
+            line = parent_code.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{BLOCKING_ARCHIVE_PARENT}:{line}: blocking module {match.group(1)} must stay private "
+                "(ADR 0239)"
+            )
+    for rel, path in module_files.items():
+        if not path.is_file():
+            continue
+        code = code_of(path)
+        for match in re.finditer(r"\basync\b|\.\s*await\b", code):
+            line = code.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{rel}:{line}: blocking archive module must stay synchronous; "
+                "put async wrappers in the offload module (ADR 0239)"
+            )
+        for match in re.finditer(r"\bpub\s*(?:\(\s*(?:crate|in\b[^)]*)\s*\))?\s+(?:fn|mod|use|static|struct|enum|trait|type|const)\b", code):
+            line = code.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{rel}:{line}: blocking archive item must be private or pub(super) (ADR 0239)"
+            )
+        scopes = _item_scope_spans(code)
+        for match in re.finditer(r"\bpub\s*(?:\([^)]*\))?\s+(?:(?:const|unsafe)\s+)*fn\b", code):
+            if _enclosing_site(scopes, match.start()).split("::")[-1].startswith("impl "):
+                line = code.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{rel}:{line}: blocking archive operations must be free functions, not methods, "
+                    "so every call site stays visible to this check (ADR 0239)"
+                )
+
+    path_re = re.compile(rf"(?<![\w])(?:(?:self|super)\s*::\s*)*({module_re})\s*::\s*([A-Za-z_]\w*)")
+    # Importing the module itself is fine; importing its items or renaming it
+    # would hide calls from this check.
+    use_re = re.compile(rf"\buse\s+[^;]*\b(?:{module_re})\s*(?:::|as\b)[^;]*;")
+    wrapper_re = re.compile(
+        r"(?<![\w.])(?:(?:tokio\s*::\s*)?task\s*::\s*)?(?:spawn_blocking|"
+        + "|".join(BLOCKING_ARCHIVE_HELPERS)
+        + r")\s*\("
+    )
+    for rel, path in rust_files_under(root, "server/src/apps/execution/repositories/task_pods"):
+        if rel in module_files or is_test_rs(rel):
+            continue
+        code = code_of(path)
+        in_subtree = rel == BLOCKING_ARCHIVE_PARENT or rel.startswith(BLOCKING_ARCHIVE_DIR + "/")
+        if not in_subtree:
+            for match in re.finditer(rf"\bsnapshot\s*::\s*({module_re})\b", code):
+                line = code.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{rel}:{line}: snapshot::{match.group(1)} is the private blocking archive engine; "
+                    "use the async Snapshot API (ADR 0239)"
+                )
+            continue
+        for match in use_re.finditer(code):
+            line = code.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{rel}:{line}: import from a blocking archive module; call it by qualified path "
+                "inside spawn_blocking so this check can see the call (ADR 0239)"
+            )
+        spans = (
+            _execution_context_spans(code, wrapper_re) if rel == BLOCKING_ARCHIVE_WRAPPER else []
+        )
+        for match in path_re.finditer(code):
+            module, item = match.group(1), match.group(2)
+            line = code.count("\n", 0, match.start()) + 1
+            if rel != BLOCKING_ARCHIVE_WRAPPER:
+                errors.append(
+                    f"{rel}:{line}: {module}::{item} is reachable only from {BLOCKING_ARCHIVE_WRAPPER} "
+                    "(ADR 0239)"
+                )
+            elif item[:1].islower() and _innermost_kind(spans, match.start()) != "blocking":
+                errors.append(
+                    f"{rel}:{line}: {module}::{item} runs outside spawn_blocking; wrap it in "
+                    f"spawn_blocking or {', '.join(BLOCKING_ARCHIVE_HELPERS)} (ADR 0239)"
+                )
+        if rel == BLOCKING_ARCHIVE_WRAPPER:
+            for helper in BLOCKING_ARCHIVE_HELPERS:
+                definition = re.search(rf"\bfn\s+{helper}\b[^{{;]*\{{", code)
+                if not definition:
+                    errors.append(f"{rel}: approved offload helper {helper} is not defined here (ADR 0239)")
+                    continue
+                body = code[definition.end() - 1 : _balanced_end(code, definition.end() - 1, "{", "}")]
+                if not BLOCKING_WRAPPER_CALL.search(body):
+                    errors.append(
+                        f"{rel}: approved offload helper {helper} must run its work in spawn_blocking (ADR 0239)"
+                    )
+    return errors
+
+
+def check_blocking_io(root, allowlist=None):
+    """Forbid synchronous file I/O on async runtime workers (ADR 0239 section 4)."""
+    errors = _check_blocking_archive_boundary(root)
+    if allowlist is None:
+        allowlist, load_errors = _load_blocking_io_allowlist(root)
+        errors.extend(load_errors)
+    matched = set()
+    for rel, path in rust_files_under(root, *BLOCKING_IO_SCAN_ROOTS):
+        if is_test_rs(rel):
+            continue
+        raw = path.read_text()
+        if not BLOCKING_IO_PREFILTER.search(raw):
+            continue
+        ws, wo = _scan_rust_lex(raw)
+        _, wo = _strip_test_items(ws, wo)
+        for site, items in sorted(_scan_blocking_io_hits(wo).items()):
+            entry = allowlist.get((rel, site))
+            if entry is None:
+                for line, snippet in items:
+                    errors.append(
+                        f"{rel}:{line}: synchronous file I/O ({snippet}) inside async code at {site}; "
+                        "move it into tokio::task::spawn_blocking or use tokio::fs (ADR 0239)"
+                    )
+                continue
+            matched.add((rel, site))
+            if len(items) != entry["count"]:
+                locations = ", ".join(f"L{line} ({snippet})" for line, snippet in items[:8])
+                verdict = "new" if len(items) > entry["count"] else "stale"
+                errors.append(
+                    f"{rel}: {verdict} blocking-io allowlist count at {site} (allowed {entry['count']}, "
+                    f"found {len(items)}): {locations}; update {BLOCKING_IO_ALLOWLIST_FILE} (ADR 0239)"
+                )
+    for (rel, site), entry in sorted(allowlist.items()):
+        if (rel, site) not in matched:
+            errors.append(
+                f"{rel}: stale blocking-io allowlist entry at {site} (allowed {entry['count']}, found 0); "
+                f"remove it from {BLOCKING_IO_ALLOWLIST_FILE} (ADR 0239)"
+            )
+    return errors
+
+
 CHECKS = {
     "auxiliary-audit": check_auxiliary_audit,
     "event-writers": check_event_writers,
@@ -2568,6 +2967,7 @@ CHECKS = {
     "lifecycle-seam": check_lifecycle_seam,
     "runner-outside-locks": check_runner_outside_locks,
     "task-isolation": check_task_isolation,
+    "blocking-io": check_blocking_io,
     "runner-identity": check_runner_identity,
     "flattened-errors": check_flattened_errors,
     "migrations": check_migrations,

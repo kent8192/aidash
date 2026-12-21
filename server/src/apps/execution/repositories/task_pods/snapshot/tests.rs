@@ -1,0 +1,267 @@
+//! The blocking archive engine: one spool per archive, positioned range reads,
+//! hardlink dedup and budget ownership across cancellation (ADR 0239 section 4).
+use super::budget::{ArchiveBudget as _, SemaphoreBudget};
+use super::offload::offload;
+use super::{Entry, VerifiedSpool};
+use crate::Error;
+use aidash_domain::capabilities::Digest;
+use sha2::{Digest as _, Sha256};
+use std::{sync::Arc, time::Duration};
+use tokio::io::AsyncReadExt as _;
+
+fn budget(spool_bytes: u64, blocking_ops: usize) -> Arc<SemaphoreBudget> {
+	Arc::new(SemaphoreBudget::new(
+		spool_bytes,
+		blocking_ops,
+		Duration::from_millis(50),
+	))
+}
+
+fn sha(bytes: &[u8]) -> Digest {
+	Digest::from_bytes(Sha256::digest(bytes).into())
+}
+
+/// Append one ustar member as the Runner writes it.
+fn member(out: &mut Vec<u8>, path: &str, typeflag: u8, data: &[u8], link: &str) {
+	let mut header = [0u8; 512];
+	header[..path.len()].copy_from_slice(path.as_bytes());
+	header[100..108].copy_from_slice(b"0000644\0");
+	header[108..116].copy_from_slice(b"0000000\0");
+	header[116..124].copy_from_slice(b"0000000\0");
+	header[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+	header[136..148].copy_from_slice(b"00000000000\0");
+	header[156] = typeflag;
+	header[157..157 + link.len()].copy_from_slice(link.as_bytes());
+	header[257..263].copy_from_slice(b"ustar\0");
+	header[263..265].copy_from_slice(b"00");
+	header[329..337].copy_from_slice(b"0000000\0");
+	header[337..345].copy_from_slice(b"0000000\0");
+	header[148..156].fill(b' ');
+	let sum: u32 = header.iter().map(|b| u32::from(*b)).sum();
+	header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+	out.extend_from_slice(&header);
+	out.extend_from_slice(data);
+	out.resize(out.len().next_multiple_of(512), 0);
+}
+
+fn finish(mut out: Vec<u8>) -> Vec<u8> {
+	out.resize(out.len() + 1024, 0);
+	out
+}
+
+/// A file, a hardlink to it, a directory and a whiteout.
+fn linked_archive() -> Vec<u8> {
+	let mut out = Vec::new();
+	member(&mut out, "work/a.txt", b'0', b"alpha", "");
+	member(&mut out, "work/link", b'1', b"", "work/a.txt");
+	member(&mut out, "work/dir/", b'5', b"", "");
+	member(&mut out, "work/gone", b'3', b"", "");
+	member(&mut out, "work/b.txt", b'0', b"bravo!", "");
+	finish(out)
+}
+
+async fn spooled(budget: &Arc<SemaphoreBudget>, bytes: &[u8]) -> crate::Result<VerifiedSpool> {
+	VerifiedSpool::fill(budget.clone(), bytes, Some(sha(bytes))).await
+}
+
+#[tokio::test]
+async fn one_spool_parses_members_and_shares_hardlinked_ranges() {
+	// Arrange
+	let budget = budget(1 << 20, 2);
+	let archive = linked_archive();
+	// Act
+	let spool = spooled(&budget, &archive).await.unwrap();
+	let members = spool.members().await.unwrap();
+	// Assert
+	assert_eq!(spool.len(), archive.len() as u64);
+	let file = Entry::File {
+		offset: 512,
+		size: 5,
+	};
+	assert_eq!(members["work/a.txt"].entry, file);
+	assert_eq!(members["work/link"].entry, file);
+	assert_eq!(members["work/link"].metadata["hardlink"], "work/a.txt");
+	assert_eq!(members["work/dir"].entry, Entry::Directory);
+	assert_eq!(members["work/gone"].entry, Entry::Deleted);
+	assert_eq!(members.len(), 5);
+}
+
+#[tokio::test]
+async fn hardlinked_ranges_hash_once_and_restore_once() {
+	let budget = budget(1 << 20, 2);
+	let spool = spooled(&budget, &linked_archive()).await.unwrap();
+	let members = spool.members().await.unwrap();
+	let ranges = members.values().filter_map(|m| match m.entry {
+		Entry::File { offset, size } => Some((offset, size)),
+		_ => None,
+	});
+	let digests = spool.digests(ranges).await.unwrap();
+	// Three file members name two distinct ranges.
+	assert_eq!(digests.len(), 2);
+	assert_eq!(digests[&(512, 5)], sha(b"alpha"));
+	assert_eq!(spool.digest(512, 5).await.unwrap(), sha(b"alpha"));
+	let Entry::File { offset, size } = members["work/b.txt"].entry else {
+		panic!("b.txt is a file");
+	};
+	assert_eq!(digests[&(offset, size)], sha(b"bravo!"));
+	// The hardlink's bytes are written once by a restore.
+	assert_eq!(spool.restore_bytes().await.unwrap(), 5 + 6);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_range_readers_never_share_a_cursor() {
+	// Arrange: members larger than one read chunk, read at the same time.
+	let contents: Vec<Vec<u8>> = (0..3u8)
+		.map(|seed| {
+			(0..(5 << 19) + usize::from(seed) * 7)
+				.map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+				.collect()
+		})
+		.collect();
+	let mut out = Vec::new();
+	for (i, data) in contents.iter().enumerate() {
+		member(&mut out, &format!("work/f{i}"), b'0', data, "");
+	}
+	let archive = finish(out);
+	let budget = budget(16 << 20, 2);
+	let spool = spooled(&budget, &archive).await.unwrap();
+	let members = spool.members().await.unwrap();
+	let range = |i: usize| match members[&format!("work/f{i}")].entry {
+		Entry::File { offset, size } => (offset, size),
+		_ => panic!("f{i} is a file"),
+	};
+	// Act
+	let read = |i: usize| {
+		let (offset, size) = range(i);
+		let mut reader = spool.reader(offset, size).unwrap();
+		async move {
+			let mut bytes = Vec::new();
+			reader.read_to_end(&mut bytes).await.unwrap();
+			bytes
+		}
+	};
+	let (first, second, third, whole) = tokio::join!(read(0), read(1), read(2), async {
+		let (offset, size) = range(1);
+		spool.read(offset, size).await.unwrap()
+	});
+	// Assert
+	assert_eq!(first, contents[0]);
+	assert_eq!(second, contents[1]);
+	assert_eq!(third, contents[2]);
+	assert_eq!(whole, contents[1]);
+	assert!(matches!(
+		spool.reader(spool.len() - 1, 2),
+		Err(Error::Invalid(_))
+	));
+}
+
+#[tokio::test]
+async fn a_tampered_archive_is_a_conflict() {
+	let budget = budget(1 << 20, 1);
+	let archive = linked_archive();
+	let error = VerifiedSpool::fill(budget.clone(), &archive[..], Some(sha(b"other")))
+		.await
+		.err()
+		.unwrap();
+	assert!(matches!(error, Error::Conflict(_)), "{error}");
+	assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[tokio::test]
+async fn an_archive_larger_than_the_budget_is_refused_at_once() {
+	let archive = linked_archive();
+	let budget = budget(archive.len() as u64 - 1, 1);
+	let error = spooled(&budget, &archive).await.err().unwrap();
+	assert!(
+		matches!(&error, Error::Unavailable(message) if message.contains("exceeds")),
+		"{error}"
+	);
+	assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[tokio::test]
+async fn a_full_budget_is_retryable_once_another_spool_ends() {
+	// Arrange: the first spool holds most of the budget.
+	let archive = linked_archive();
+	let budget = budget(archive.len() as u64 + 512, 1);
+	let held = spooled(&budget, &archive).await.unwrap();
+	assert_eq!(budget.reserved_bytes(), archive.len() as u64);
+	// Act + Assert: a second spool cannot fit and says so as retryable.
+	let error = spooled(&budget, &archive).await.err().unwrap();
+	assert!(
+		matches!(&error, Error::Unavailable(message) if message.contains("exhausted")),
+		"{error}"
+	);
+	drop(held);
+	assert_eq!(budget.reserved_bytes(), 0);
+	spooled(&budget, &archive).await.unwrap();
+}
+
+#[tokio::test]
+async fn reservations_wider_than_one_semaphore_acquisition_hold_exact_bytes() {
+	// Arrange: a budget wider than u32::MAX permits; permits are counts, so
+	// nothing of this size is allocated.
+	let gib = 1u64 << 30;
+	let budget = budget(6 * gib, 1);
+	let small = budget.reserve_spool(gib).await.unwrap();
+	// Act + Assert: a reservation that does not fit times out as retryable and
+	// returns the chunks it had already taken.
+	let error = budget.reserve_spool(5 * gib + 1).await.err().unwrap();
+	assert!(
+		matches!(&error, Error::Unavailable(message) if message.contains("exhausted")),
+		"{error}"
+	);
+	assert_eq!(budget.reserved_bytes(), gib);
+	// Act + Assert: one that fits holds exactly its bytes until dropped.
+	let large = budget.reserve_spool(5 * gib).await.unwrap();
+	assert_eq!(budget.reserved_bytes(), 6 * gib);
+	drop((small, large));
+	assert_eq!(budget.reserved_bytes(), 0);
+	let whole = budget.reserve_spool(6 * gib).await.unwrap();
+	assert_eq!(budget.reserved_bytes(), 6 * gib);
+	drop(whole);
+	// Act + Assert: more than the whole budget is refused at once.
+	let error = budget.reserve_spool(6 * gib + 1).await.err().unwrap();
+	assert!(
+		matches!(&error, Error::Unavailable(message) if message.contains("more than")),
+		"{error}"
+	);
+	assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_caller_leaves_the_budget_with_the_running_blocking_work() {
+	// Arrange: a spool and a blocking operation that holds it.
+	let budget = budget(1 << 20, 1);
+	let spool = spooled(&budget, &linked_archive()).await.unwrap();
+	let reserved = budget.reserved_bytes();
+	assert!(reserved > 0);
+	let (started, running) = std::sync::mpsc::channel();
+	let (release, released) = std::sync::mpsc::channel::<()>();
+	let kept = spool.clone();
+	let caller = tokio::spawn(offload(budget.clone(), move || {
+		let _kept = kept;
+		started.send(()).unwrap();
+		released.recv().unwrap();
+		Ok(())
+	}));
+	tokio::task::spawn_blocking(move || running.recv().unwrap())
+		.await
+		.unwrap();
+	// Act: the caller goes away and drops its own spool handle.
+	caller.abort();
+	assert!(caller.await.unwrap_err().is_cancelled());
+	drop(spool);
+	// Assert: the running closure still owns the slot, the reservation and
+	// the file until it exits.
+	assert_eq!(budget.busy_slots(), 1);
+	assert_eq!(budget.reserved_bytes(), reserved);
+	release.send(()).unwrap();
+	tokio::time::timeout(Duration::from_secs(5), async {
+		while budget.busy_slots() != 0 || budget.reserved_bytes() != 0 {
+			tokio::time::sleep(Duration::from_millis(5)).await;
+		}
+	})
+	.await
+	.expect("the budget returns once the blocking work exits");
+}
