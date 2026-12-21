@@ -33,10 +33,6 @@ impl NonEmptyGoal {
 	pub fn into_inner(self) -> String {
 		self.0
 	}
-
-	pub fn validate_window(&self, context_window: usize) -> Result<()> {
-		super::validate_goal_window(&self.0, context_window)
-	}
 }
 
 impl AsRef<str> for NonEmptyGoal {
@@ -302,10 +298,6 @@ impl GoalScope {
 		}
 	}
 
-	pub fn validate_window(&self, context_window: usize) -> Result<()> {
-		self.criteria().validate_window(context_window)
-	}
-
 	/// Structured payload separating item boundaries from shared queue criteria.
 	pub fn judge_payload(&self) -> Value {
 		match self {
@@ -383,8 +375,6 @@ mod tests {
 		assert!(NonEmptyGoal::new("   \n\t ").is_err());
 		let goal = NonEmptyGoal::new("  ship report  ").unwrap();
 		assert_eq!(goal.as_str(), "ship report");
-		assert!(goal.validate_window(110).is_ok());
-		assert!(goal.validate_window(109).is_err());
 	}
 
 	#[test]

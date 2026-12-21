@@ -1252,14 +1252,6 @@ impl<'a> Executor<'a> {
 							.provider_route
 							.as_ref()
 							.map(|route| route.tag.clone()),
-						estimate: request.request_estimate(),
-						shadow_estimates: diagnostic_estimates(
-							&request,
-							&model_cfg,
-							request.context.projection_version(),
-							run.step,
-						),
-						calibration_sample: false,
 						cache_identity: request.cache_identity(),
 					},
 				)
@@ -3150,14 +3142,33 @@ impl<'a> Executor<'a> {
 						again.content_parts.clear();
 						again.media_anchors.clear();
 						let mut refreshed = Box::pin(resolve_model_input_media(
-							self.environment, guard, if run_message_catchup { &[] } else { &selected_media },
-							&new_messages, media_headroom, &model_cfg,
-						)).await?;
-						let anchors = media_history::bind_new(&mut context, &selected_media, &mut refreshed, &mut again);
+							self.environment,
+							guard,
+							if run_message_catchup {
+								&[]
+							} else {
+								&selected_media
+							},
+							&new_messages,
+							&model_cfg,
+						))
+						.await?;
+						let anchors = media_history::bind_new(
+							&mut context,
+							&selected_media,
+							&mut refreshed,
+							&mut again,
+							prefix,
+							&model_cfg,
+						);
 						media_replay = Box::pin(media_history::replay(
-							isolated_replay.as_ref().unwrap_or(&context), guard, &model_cfg,
-							&anchors, replay_headroom, &mut again,
-						)).await?;
+							isolated_replay.as_ref().unwrap_or(&context),
+							guard,
+							&model_cfg,
+							&anchors,
+							&mut again,
+						))
+						.await?;
 						if again.inference_digest() != original {
 							return Err(Error::Forbidden);
 						}

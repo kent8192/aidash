@@ -769,6 +769,67 @@ fn verified_position(
 	}
 }
 
+/// Observe cache-prefix diagnostics for a streaming [`WireBody`] without
+/// materializing binary media payloads in memory (ADR 0246).
+pub(super) fn observe_wire_body(
+	wire_body: &aidash_domain::provider::wire::WireBody,
+	parts: &[aidash_domain::provider::ContentPart],
+	request: &ModelRequest,
+	provider: &str,
+	session: Option<&str>,
+	keys: Option<&CacheSaltKeys>,
+	progress: &dyn InferenceProgressSink,
+) -> Result<()> {
+	let Some(probe) = progress.cache_probe() else {
+		return Ok(());
+	};
+	if keys
+		.and_then(|k| k.diagnostic_key(&probe.scope).ok())
+		.is_none()
+	{
+		return Ok(());
+	}
+	use aidash_domain::provider::{ContentPart, wire::WireSegment};
+	use sha2::Digest as _;
+	let mut buf = Vec::new();
+	for segment in &wire_body.segments {
+		match segment {
+			WireSegment::Bytes(bytes) => buf.extend_from_slice(bytes),
+			WireSegment::MediaBase64 { index } => {
+				let Some(part) = parts.get(*index) else {
+					return Err(crate::Error::Invalid(
+						"missing media part for wire slot".into(),
+					));
+				};
+				let token = match part {
+					ContentPart::Handle(handle) => {
+						format!("aidash:handle:{}:{}", handle.sha256, handle.size_bytes)
+					}
+					ContentPart::Image { bytes, .. } | ContentPart::Audio { bytes, .. } => {
+						format!("aidash:raw:{:x}:{}", Sha256::digest(bytes), bytes.len())
+					}
+					ContentPart::EncodedImage { base64, .. } => {
+						format!(
+							"aidash:b64:{:x}:{}",
+							Sha256::digest(base64.as_bytes()),
+							base64.len()
+						)
+					}
+					ContentPart::Text(_) => {
+						return Err(crate::Error::Invalid(
+							"wire media slot points to text".into(),
+						));
+					}
+				};
+				buf.extend_from_slice(token.as_bytes());
+			}
+		}
+	}
+	let body: Value = serde_json::from_slice(&buf)?;
+	let _ = encode(&body, request, provider, session, keys, progress)?;
+	Ok(())
+}
+
 pub(super) fn encode(
 	body: &Value,
 	request: &ModelRequest,

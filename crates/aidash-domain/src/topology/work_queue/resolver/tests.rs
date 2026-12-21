@@ -83,7 +83,7 @@ fn releasing_overlapping_gates_exposes_the_next_dispatch_condition() {
 	q.stopped = true;
 	q.circuit_breaker.hold = Some(crate::topology::work_queue::BreakerHold {
 		reason: "test breaker hold".into(),
-		failed_items: vec!["other".into()],
+		failed_items: std::collections::BTreeSet::from(["other".into()]),
 	});
 	let until = NOW + chrono::Duration::seconds(1);
 	q.scaler.dispatch_hold_until = Some(until);

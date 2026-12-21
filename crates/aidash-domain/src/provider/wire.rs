@@ -1140,13 +1140,12 @@ mod tests {
 							reference: crate::media::MediaReference {
 								selection: ModelMedia::PageImage(PageImageSelection {
 									visual: None,
-									thread_attachment: None,
 									page_image: sha.clone(),
 									page: 1,
-									source_path: "doc.pdf".into(),
 									source_digest: sha.clone(),
-									drive_entry: None,
-									reference_document: None,
+									origin: crate::media::PageImageOrigin::Reference {
+										path: "doc.pdf".into(),
+									},
 								}),
 								name: "Page 1".into(),
 								audio: false,
@@ -1173,13 +1172,12 @@ mod tests {
 					source: MediaSource::BlobStore {
 						selection: ModelMedia::PageImage(PageImageSelection {
 							visual: None,
-							thread_attachment: None,
 							page_image: sha.clone(),
 							page: 1,
-							source_path: "doc.pdf".into(),
 							source_digest: sha,
-							drive_entry: None,
-							reference_document: None,
+							origin: crate::media::PageImageOrigin::Reference {
+								path: "doc.pdf".into(),
+							},
 						}),
 						immutable_verified: true,
 					},
