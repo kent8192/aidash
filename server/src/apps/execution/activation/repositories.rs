@@ -122,9 +122,19 @@ impl ActivationRepository for Repository {
 		sequence: u64,
 		stream: Option<DateTime<Utc>>,
 	) -> aidash_application::Result<()> {
-		durable::published(&self.harness.federation.store, row, token, sequence, stream)
-			.await
-			.map_err(error)
+		crate::database::sweep::attempt(
+			"activation_publish_ack",
+			row.id,
+			durable::published(&self.harness.federation.store, row, token, sequence, stream),
+		)
+		.await
+		.map_err(|e| {
+			if crate::database::sweep::busy(&e) {
+				aidash_application::Error::ActivationObligationBusy
+			} else {
+				error(e)
+			}
+		})
 	}
 	async fn quarantine(
 		&self,
@@ -216,11 +226,18 @@ impl ClaimScope for scheduling::Scope<Box<dyn TransactionExecutor>> {
 			.from(Alias::new("run_activations"))
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.lock(LockType::Update)
+			.lock_behavior(LockBehavior::Nowait)
 			.build(PostgresQueryBuilder);
-		self.tx
+		let result = self
+			.tx
 			.fetch_optional(&sql, convert_values(values))
 			.await
-			.map_err(Error::from)?
+			.map_err(Error::from);
+		crate::database::sweep::record("activation_obligation", id, &result);
+		if result.as_ref().is_err_and(crate::database::sweep::busy) {
+			return Err(aidash_application::Error::ActivationObligationBusy);
+		}
+		result?
 			.map(|row| durable::obligation(QueryRow::from_backend_row(row).data))
 			.transpose()
 			.map_err(error)

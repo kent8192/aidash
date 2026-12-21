@@ -1,0 +1,626 @@
+//! Exercise the same attachment service the HTTP route calls, including
+//! credential checks, policy locks, real PNG decoding and durable publication.
+use super::*;
+use crate::{
+	apps::execution::test_database::{DatabaseFixture, database},
+	authorization::Authorization,
+	database::native,
+};
+use aidash_application::ports::blob_store::{BlobReader, BlobStore, PutResult};
+use aidash_domain::capabilities::Digest;
+use reinhardt::query::{
+	Alias, Expr, ExprTrait, LockBehavior, LockType, PostgresQueryBuilder, Query,
+	QueryStatementBuilder,
+};
+use std::{
+	sync::{
+		Arc,
+		atomic::{AtomicUsize, Ordering},
+	},
+	time::Duration,
+};
+use tokio::sync::{Notify, oneshot};
+
+#[path = "../../../execution/tests/support/tus.rs"]
+mod tus;
+
+const PNG: &[u8] = include_bytes!("../../../execution/tests/support/media/pixel.png");
+const BROKEN: &[u8] = b"\x89PNG\r\n\x1a\nbroken";
+const WAIT: Duration = Duration::from_secs(10);
+
+struct Paused<'a> {
+	request: std::pin::Pin<Box<dyn Future<Output = Result<ChannelAttachment>> + 'a>>,
+	resume: std::sync::mpsc::Sender<()>,
+	done: oneshot::Receiver<()>,
+}
+
+impl Paused<'_> {
+	async fn resume(self) -> Result<ChannelAttachment> {
+		self.resume.send(()).unwrap();
+		self.done.await.unwrap();
+		self.request.await
+	}
+}
+
+struct Upload {
+	channels: Channels,
+	thread: Uuid,
+	id: Uuid,
+	authorization: Authorization,
+}
+
+impl Upload {
+	async fn new(db: &DatabaseFixture, bytes: &[u8]) -> Self {
+		Self::prepare(db, bytes, None).await
+	}
+
+	async fn prepare(db: &DatabaseFixture, bytes: &[u8], replacement: Option<&[u8]>) -> Self {
+		let context =
+			reinhardt::InjectionContext::builder(reinhardt::SingletonScope::new()).build();
+		let settings = crate::egress_tests::settings::settings_for(&db.url);
+		let mut runtime = crate::bootstrap::initialize(&context, &settings, db.connection.clone())
+			.await
+			.unwrap();
+		let mut profile = (*runtime.store.capabilities.0).clone();
+		profile.storage = db.recovery_directory.path().join("png-objects");
+		runtime.store.capabilities = crate::capabilities::Runtime::new(profile).unwrap();
+		context.set_singleton(runtime.clone());
+		let scope = crate::tenant_roots::tenant_scope(&runtime.store, "acme").await;
+		let token = crate::tenant_roots::subject_credential(&runtime.store, "acme", "alice").await;
+		let authorization = Authorization {
+			pool: runtime.store.pool.clone(),
+		};
+		let actor = authorization.authenticate(&token).await.unwrap();
+		let thread = runtime
+			.store
+			.create_thread(&scope, "alice", "Private PNG")
+			.await
+			.unwrap()
+			.id;
+		let router = crate::routes()
+			.with_di_context(Arc::new(context))
+			.into_server();
+		let server = reinhardt::test::fixtures::server::test_server_guard(router).await;
+		let client = reinhardt::test::api_client_from_url(&server.url);
+		client
+			.set_header("Authorization", &format!("Bearer {token}"))
+			.await
+			.unwrap();
+		let id = tus::tus_upload(&client, "private.png", "image/png", bytes)
+			.await
+			.parse()
+			.unwrap();
+		if let Some(other) = replacement {
+			// Keep a real assembled blob of the same length for a version race.
+			tus::tus_upload(&client, "other.png", "image/png", other).await;
+		}
+		Self {
+			channels: Channels { runtime, actor },
+			thread,
+			id,
+			authorization,
+		}
+	}
+
+	fn input(&self) -> ChannelAttachmentFromUpload {
+		ChannelAttachmentFromUpload {
+			upload_id: self.id,
+			description: Some("private image".into()),
+		}
+	}
+
+	async fn attach(&self) -> Result<ChannelAttachment> {
+		self.channels.attach_upload(self.thread, self.input()).await
+	}
+
+	async fn pause(&self) -> Paused<'_> {
+		let (started, entered) = oneshot::channel();
+		let (resume, wait) = std::sync::mpsc::channel();
+		let (finished, done) = oneshot::channel();
+		let mut request = Box::pin(attachments::DECODE_PAUSE.scope(
+			std::cell::Cell::new(Some(Box::new(move || {
+				started.send(()).unwrap();
+				wait.recv_timeout(WAIT + WAIT).expect("resume decoder");
+				finished
+			}))),
+			self.attach(),
+		));
+		tokio::select! {
+			early = &mut request => panic!("attachment did not reach the decoder: {early:?}"),
+			entered = tokio::time::timeout(WAIT, entered) => entered.unwrap().unwrap(),
+		}
+		Paused {
+			request,
+			resume,
+			done,
+		}
+	}
+
+	async fn assert_unpublished(&self, db: &DatabaseFixture) {
+		let mut tx = db.begin_fixture().await;
+		let upload = Query::select()
+			.column(Alias::new("claim"))
+			.from(Alias::new("core_tus_uploads"))
+			.and_where(Expr::col("id").eq(Expr::value(self.id)))
+			.to_string(PostgresQueryBuilder);
+		let claim: Option<String> = native::query_scalar(&upload)
+			.scalar_one(&mut *tx)
+			.await
+			.unwrap();
+		assert_eq!(claim, None);
+		let attachments = Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("channel_attachments"))
+			.and_where(Expr::col("thread_id").eq(Expr::value(self.thread)))
+			.to_string(PostgresQueryBuilder);
+		assert!(
+			native::query(&attachments)
+				.fetch_all(&mut *tx)
+				.await
+				.unwrap()
+				.is_empty()
+		);
+		let objects = Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("core_objects"))
+			.and_where(Expr::col("tenant").eq("acme"))
+			.and_where(Expr::col("kind").eq("thread_attachment"))
+			.to_string(PostgresQueryBuilder);
+		assert!(
+			native::query(&objects)
+				.fetch_all(&mut *tx)
+				.await
+				.unwrap()
+				.is_empty()
+		);
+		tx.commit().await.unwrap();
+	}
+
+	async fn assert_published(&self, db: &DatabaseFixture, id: Uuid) {
+		let mut tx = db.begin_fixture().await;
+		let sql = Query::select()
+			.columns(["id", "idempotency_key", "sha256", "width", "height"].map(Alias::new))
+			.from(Alias::new("channel_attachments"))
+			.and_where(Expr::col("thread_id").eq(Expr::value(self.thread)))
+			.to_string(PostgresQueryBuilder);
+		let rows = native::query(&sql).fetch_all(&mut *tx).await.unwrap();
+		assert_eq!(rows.len(), 1);
+		let row = &rows[0];
+		assert_eq!(row.try_get::<Uuid>("id").unwrap(), id);
+		assert_eq!(row.try_get::<Uuid>("idempotency_key").unwrap(), self.id);
+		assert_eq!(
+			row.try_get::<String>("sha256").unwrap(),
+			crate::capabilities::objects::digest(PNG)
+		);
+		assert_eq!(row.try_get::<i32>("width").unwrap(), 1);
+		assert_eq!(row.try_get::<i32>("height").unwrap(), 1);
+		tx.commit().await.unwrap();
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn png_decode_allows_credential_revocation_without_publishing(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let upload = Box::pin(Upload::new(&db, PNG)).await;
+	let Actor::Subject(identity) = &upload.channels.actor else {
+		unreachable!()
+	};
+	let paused = upload.pause().await;
+	let revoked = tokio::time::timeout(
+		WAIT,
+		upload
+			.authorization
+			.revoke_credential("acme", identity.credential_id),
+	)
+	.await;
+	let result = paused.resume().await;
+	revoked
+		.expect("the Authority Change must commit while the decoder is paused")
+		.unwrap();
+	assert!(
+		matches!(
+			result,
+			Err(Error::CredentialUnauthorized(
+				crate::error::CredentialReason::Revoked
+			))
+		),
+		"{result:?}"
+	);
+	upload.assert_unpublished(&db).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn policy_denial_hides_even_a_decoder_refusal(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let upload = Box::pin(Upload::new(&db, BROKEN)).await;
+	let mut policy = upload.authorization.snapshot("acme").await.unwrap();
+	policy.bundle.policies.push(
+		serde_json::from_value(serde_json::json!({
+			"id":"deny-attachments", "effect":"deny", "subjects":{"ids":["alice"]},
+			"actions":["message.create"], "resources":{"kinds":["thread"]}
+		}))
+		.unwrap(),
+	);
+	let paused = upload.pause().await;
+	let changed = tokio::time::timeout(
+		WAIT,
+		upload.authorization.replace(
+			"acme",
+			policy.revision,
+			policy.bundle,
+			"deployment_administrator",
+		),
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	let result = paused.resume().await;
+	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	upload.assert_unpublished(&db).await;
+	let decisions = upload
+		.authorization
+		.decisions("acme", 0, 200)
+		.await
+		.unwrap();
+	assert!(decisions.iter().any(|row| {
+		row["revision"] == changed.revision
+			&& row["subject"] == "alice"
+			&& row["action"] == "message.create"
+			&& row["resource_id"] == upload.thread.to_string()
+			&& row["decision"]["reason"] == "explicit_deny"
+	}));
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn an_allow_at_a_new_generation_requires_fresh_measurements(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let upload = Box::pin(Upload::new(&db, PNG)).await;
+	let mut policy = upload.authorization.snapshot("acme").await.unwrap();
+	policy.bundle.policies[0].id = "replacement".into();
+	let paused = upload.pause().await;
+	let changed = tokio::time::timeout(
+		WAIT,
+		upload.authorization.replace(
+			"acme",
+			policy.revision,
+			policy.bundle,
+			"deployment_administrator",
+		),
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	assert_eq!(changed.revision, policy.revision + 1);
+	let result = paused.resume().await;
+	assert!(
+		matches!(&result, Err(Error::Conflict(reason)) if reason == "attachment authority changed"),
+		"{result:?}"
+	);
+	upload.assert_unpublished(&db).await;
+	let fresh = upload.attach().await.unwrap();
+	upload.assert_published(&db, fresh.id).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_different_blob_of_the_same_length_invalidates_the_decode(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let mut replacement = BROKEN.to_vec();
+	replacement.resize(PNG.len(), 0);
+	let digest = crate::capabilities::objects::digest(&replacement);
+	let upload = Box::pin(Upload::prepare(&db, PNG, Some(&replacement))).await;
+	let paused = upload.pause().await;
+	let mut tx = db.begin_fixture().await;
+	// Inject a new assembled version without changing the owner, filename,
+	// media type, length, upload id, policy or Thread.
+	let update = Query::update()
+		.table(Alias::new("core_tus_uploads"))
+		.value(Alias::new("digest"), digest.clone())
+		.value(Alias::new("sha256"), digest)
+		.and_where(Expr::col("id").eq(Expr::value(upload.id)))
+		.to_string(PostgresQueryBuilder);
+	let written = tokio::time::timeout(WAIT, native::query(&update).execute(&mut *tx))
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(written.rows_affected(), 1);
+	tx.commit().await.unwrap();
+	let result = paused.resume().await;
+	assert!(
+		matches!(&result, Err(Error::Conflict(reason)) if reason == "attachment upload changed"),
+		"{result:?}"
+	);
+	upload.assert_unpublished(&db).await;
+	assert!(
+		matches!(upload.attach().await, Err(Error::Invalid(reason)) if reason == "MEDIA_UNDECODABLE")
+	);
+	upload.assert_unpublished(&db).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn unavailable_authority_store_withholds_the_result(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let mut upload = Box::pin(Upload::new(&db, BROKEN)).await;
+	// A dedicated pool can disappear between checks without impairing
+	// independent observations of committed state on the fixture connection.
+	upload.channels.runtime.store.pool = db.pool().await;
+	let paused = upload.pause().await;
+	tokio::time::timeout(WAIT, upload.channels.runtime.store.pool.close())
+		.await
+		.unwrap();
+	let error = paused.resume().await.unwrap_err();
+	assert!(error.is_transient_database(), "{error:?}");
+	upload.assert_unpublished(&db).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_busy_upload_cannot_supply_a_version_check(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let upload = Box::pin(Upload::new(&db, PNG)).await;
+	let paused = upload.pause().await;
+	let mut tx = db.begin_fixture().await;
+	let hold = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("core_tus_uploads"))
+		.and_where(Expr::col("id").eq(Expr::value(upload.id)))
+		.lock(LockType::Update)
+		.lock_behavior(LockBehavior::Nowait)
+		.to_string(PostgresQueryBuilder);
+	native::query(&hold).fetch_one(&mut *tx).await.unwrap();
+	let result = tokio::time::timeout(WAIT, paused.resume()).await.unwrap();
+	tx.rollback().await.unwrap();
+	assert!(
+		matches!(&result, Err(Error::Conflict(reason)) if reason.starts_with("UPLOAD_BUSY")),
+		"{result:?}"
+	);
+	upload.assert_unpublished(&db).await;
+	let fresh = upload.attach().await.unwrap();
+	upload.assert_published(&db, fresh.id).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn cancelled_request_cannot_publish_from_the_blocking_worker(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let upload = Box::pin(Upload::new(&db, PNG)).await;
+	let Paused {
+		request,
+		resume,
+		done,
+	} = upload.pause().await;
+	drop(request);
+	resume.send(()).unwrap();
+	tokio::time::timeout(WAIT, done).await.unwrap().unwrap();
+	upload.assert_unpublished(&db).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn an_already_finished_decode_cannot_outlive_its_deadline(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let upload = Box::pin(Upload::new(&db, PNG)).await;
+	let Paused {
+		request,
+		resume,
+		done,
+	} = upload.pause().await;
+	resume.send(()).unwrap();
+	done.await.unwrap();
+	tokio::time::pause();
+	tokio::time::advance(Duration::from_secs(21)).await;
+	let result = request.await;
+	tokio::time::resume();
+	assert!(
+		matches!(result, Err(Error::MediaDecodeTimeout)),
+		"{result:?}"
+	);
+	upload.assert_unpublished(&db).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn concurrent_claim_replays_the_committed_attachment_once(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let upload = Box::pin(Upload::new(&db, PNG)).await;
+	let Paused {
+		request,
+		resume,
+		done,
+	} = upload.pause().await;
+	// Free the decoder slot even on a single-core host. Leave the first
+	// request unpolled until the second has committed the claim.
+	resume.send(()).unwrap();
+	done.await.unwrap();
+	let winner = upload.attach().await.unwrap();
+	assert_eq!(request.await.unwrap().id, winner.id);
+	upload.assert_published(&db, winner.id).await;
+}
+
+/// Intercept the actual BlobStore boundary after tus assembly. A full read
+/// can be remote even on the original Cell.
+struct ObservedBlobs {
+	inner: Arc<dyn BlobStore>,
+	calls: AtomicUsize,
+	reading: Notify,
+	resume: Notify,
+}
+
+#[async_trait::async_trait]
+impl BlobStore for ObservedBlobs {
+	async fn get(
+		&self,
+		tenant: &str,
+		digest: Digest,
+		range: Option<std::ops::Range<u64>>,
+	) -> aidash_application::Result<Option<BlobReader>> {
+		let call = self.calls.fetch_add(1, Ordering::SeqCst);
+		if range.is_none() && call == 1 {
+			self.reading.notify_one();
+			self.resume.notified().await;
+		}
+		self.inner.get(tenant, digest, range).await
+	}
+
+	async fn put_if_absent(
+		&self,
+		tenant: &str,
+		digest: Digest,
+		size: u64,
+		input: BlobReader,
+	) -> aidash_application::Result<PutResult> {
+		self.calls.fetch_add(1, Ordering::SeqCst);
+		self.inner.put_if_absent(tenant, digest, size, input).await
+	}
+
+	async fn exists(&self, tenant: &str, digest: Digest) -> aidash_application::Result<bool> {
+		self.calls.fetch_add(1, Ordering::SeqCst);
+		self.inner.exists(tenant, digest).await
+	}
+
+	async fn delete(&self, tenant: &str, digest: Digest) -> aidash_application::Result<()> {
+		self.calls.fetch_add(1, Ordering::SeqCst);
+		self.inner.delete(tenant, digest).await
+	}
+
+	async fn delete_tenant(&self, tenant: &str) -> aidash_application::Result<()> {
+		self.calls.fetch_add(1, Ordering::SeqCst);
+		self.inner.delete_tenant(tenant).await
+	}
+}
+
+async fn try_policy_lock(db: &DatabaseFixture) -> Result<i64> {
+	let mut tx = db.begin_fixture().await;
+	let policy = Query::select()
+		.column(Alias::new("revision"))
+		.from(Alias::new("authorization_bundles"))
+		.and_where(Expr::col("tenant").eq("acme"))
+		.lock(LockType::Update)
+		.lock_behavior(LockBehavior::Nowait)
+		.to_string(PostgresQueryBuilder);
+	let result = native::query_scalar(&policy).scalar_one(&mut *tx).await;
+	tx.rollback().await.unwrap();
+	result
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn blob_io_is_protected_and_only_private_decoding_releases_the_policy(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let mut upload = Box::pin(Upload::new(&db, PNG)).await;
+	let caps = &mut upload.channels.runtime.store.capabilities;
+	let blobs = Arc::new(ObservedBlobs {
+		inner: caps.blob_store().await.unwrap(),
+		calls: AtomicUsize::new(0),
+		reading: Notify::new(),
+		resume: Notify::new(),
+	});
+	*caps = caps.clone().with_blob_store(blobs.clone());
+	let mut starting = Box::pin(upload.pause());
+	tokio::select! {
+		_ = &mut starting => panic!("worker started before the full read"),
+		entered = tokio::time::timeout(WAIT, blobs.reading.notified()) => entered.unwrap(),
+	}
+	let error = try_policy_lock(&db).await.unwrap_err();
+	assert!(error.has_database_code("55P03"), "{error:?}");
+	blobs.resume.notify_one();
+	let paused = starting.await;
+	assert_eq!(try_policy_lock(&db).await.unwrap(), 1);
+	assert_eq!(blobs.calls.load(Ordering::SeqCst), 2);
+	upload.assert_unpublished(&db).await;
+	let attachment = paused.resume().await.unwrap();
+	assert_eq!(attachment.description.as_deref(), Some("private image"));
+	assert_eq!(upload.attach().await.unwrap().id, attachment.id);
+	upload.assert_published(&db, attachment.id).await;
+	assert_eq!(
+		blobs.calls.load(Ordering::SeqCst),
+		2,
+		"only prefix and full read"
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn recheck_and_adoption_rollback_together_under_the_policy_lock(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let upload = Box::pin(Upload::new(&db, PNG)).await;
+	let input = upload.input();
+	let open = || upload.channels.open(upload.thread, "message.create", true);
+	let (runtime, mut read, guard) = open().await.unwrap();
+	let step = attachments::from_upload(
+		&runtime.store,
+		&mut read,
+		None,
+		upload.thread,
+		&input,
+		guard.original_home,
+	)
+	.await
+	.unwrap();
+	let attachments::UploadStep::Decoding(job) = step else {
+		panic!("eligible PNG was adopted inside the read");
+	};
+	let decoded = job.measure(read).await.unwrap();
+	assert_eq!(try_policy_lock(&db).await.unwrap(), 1);
+	let (runtime, mut adoption, _guard) = open().await.unwrap();
+	let attachment = decoded
+		.attach(&runtime.store, &mut adoption, upload.thread, &input)
+		.await
+		.unwrap();
+	assert_eq!(attachment.filename, "private.png");
+	let error = try_policy_lock(&db).await.unwrap_err();
+	assert!(error.has_database_code("55P03"), "{error:?}");
+	upload.assert_unpublished(&db).await;
+	// Simulate a later failure in the protected action after object adoption.
+	let aborted = adoption.finish::<()>(Err(Error::Forbidden)).await;
+	assert!(matches!(aborted, Err(Error::Forbidden)));
+	upload.assert_unpublished(&db).await;
+	let fresh = upload.attach().await.unwrap();
+	upload.assert_published(&db, fresh.id).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn delegated_user_keeps_authority_through_decoding(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let upload = Box::pin(Upload::new(&db, PNG)).await;
+	let mut policy = upload.authorization.snapshot("acme").await.unwrap();
+	let subjects = &mut policy.bundle.subjects;
+	subjects.insert("parent".into(), subjects["alice"].clone());
+	subjects.get_mut("alice").unwrap().delegated_by = Some("parent".into());
+	upload
+		.authorization
+		.replace(
+			"acme",
+			policy.revision,
+			policy.bundle,
+			"deployment_administrator",
+		)
+		.await
+		.unwrap();
+	let paused = upload.pause().await;
+	let error = try_policy_lock(&db).await.unwrap_err();
+	assert!(error.has_database_code("55P03"), "{error:?}");
+	let attached = paused.resume().await.unwrap();
+	upload.assert_published(&db, attached.id).await;
+}

@@ -2,9 +2,15 @@
 use crate::{
 	Error, Result,
 	capabilities::{files, pod::files as scratch},
-	ports::capabilities::{files::FileScopePort, reconciliation::OperationReconciliationScope},
+	ports::capabilities::{
+		files::FileScopePort, pod_operations::PodContext,
+		reconciliation::OperationReconciliationRepository, runner::RunnerTransport,
+	},
 };
-use aidash_domain::{RunMetadata, external_agent::Material, registry::rules::validate_path};
+use aidash_domain::{
+	RunMetadata, capabilities::operations::reconciliation::Snapshot, external_agent::Material,
+	registry::rules::validate_path,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -100,12 +106,23 @@ async fn mounted(
 	Ok(file)
 }
 
-pub async fn read_part(
+pub enum MaterialPartPlan {
+	Ready(Vec<u8>),
+	Scratch {
+		pod: Box<PodContext>,
+		path: String,
+		expected_digest: String,
+		size: u64,
+		offset: u64,
+	},
+}
+
+pub async fn prepare_part(
 	scope: &mut dyn FileScopePort,
 	run: &RunMetadata,
 	material: &ResolvedMaterial,
 	offset: u64,
-) -> Result<Vec<u8>> {
+) -> Result<MaterialPartPlan> {
 	let area = scope.for_run(run).await?;
 	scope.authorize(&area, "file.read").await?;
 	let size = material.file.size;
@@ -120,28 +137,52 @@ pub async fn read_part(
 				return Err(Error::Conflict("FILE_CHANGED".into()));
 			}
 			if remaining == 0 {
-				return Ok(Vec::new());
+				return Ok(MaterialPartPlan::Ready(Vec::new()));
 			}
 			let limit = remaining.min(4 << 20);
-			if file.scope == aidash_domain::capabilities::operations::FileScope::ReferenceDocuments
+			let bytes = if file.scope
+				== aidash_domain::capabilities::operations::FileScope::ReferenceDocuments
 			{
-				scope.reference_document_range(&file, offset, limit).await
+				scope.reference_document_range(&file, offset, limit).await?
 			} else {
 				scope
 					.open_ranges(&file)
 					.await?
 					.read_range(offset, limit)
-					.await
-			}
+					.await?
+			};
+			Ok(MaterialPartPlan::Ready(bytes))
 		}
 		Material::Scratch {
 			path,
 			expected_digest,
 		} => {
 			let pod = scope.recheck_pod(run).await?.ok_or_else(unavailable)?;
+			Ok(MaterialPartPlan::Scratch {
+				pod: Box::new(pod),
+				path: path.clone(),
+				expected_digest: expected_digest.clone(),
+				size,
+				offset,
+			})
+		}
+	}
+}
+
+pub async fn finish_part(plan: MaterialPartPlan) -> Result<Vec<u8>> {
+	match plan {
+		MaterialPartPlan::Ready(bytes) => Ok(bytes),
+		MaterialPartPlan::Scratch {
+			pod,
+			path,
+			expected_digest,
+			size,
+			offset,
+		} => {
+			let remaining = size.saturating_sub(offset);
 			if remaining == 0 {
-				let file = scratch::snapshot_file(&pod, path).await?;
-				if file.sha256 != *expected_digest || file.size != size {
+				let file = scratch::snapshot_file(&pod, &path).await?;
+				if file.sha256 != expected_digest || file.size != size {
 					return Err(Error::Conflict("FILE_CHANGED".into()));
 				}
 				return Ok(Vec::new());
@@ -149,9 +190,9 @@ pub async fn read_part(
 			scratch::read_part(
 				&pod,
 				&crate::ports::capabilities::execution_pod::ManifestFile {
-					path: path.clone(),
+					path,
 					size,
-					sha256: expected_digest.clone(),
+					sha256: expected_digest,
 				},
 				offset,
 			)
@@ -161,7 +202,9 @@ pub async fn read_part(
 }
 
 pub(super) async fn upload(
-	scope: &mut dyn OperationReconciliationScope,
+	repository: &dyn OperationReconciliationRepository,
+	runner: &dyn RunnerTransport,
+	snapshot: &Snapshot,
 	job_path: &str,
 	materials: &[ResolvedMaterial],
 ) -> Result<()> {
@@ -170,7 +213,9 @@ pub(super) async fn upload(
 		let mut digest = Sha256::new();
 		let mut offset = 0;
 		loop {
-			let bytes = scope.read_external_material(material, offset).await?;
+			let bytes = repository
+				.read_external_material(snapshot, material, offset)
+				.await?;
 			let length = bytes.len() as u64;
 			if (length == 0 && offset < file.size)
 				|| length > file.size - offset
@@ -180,8 +225,12 @@ pub(super) async fn upload(
 			}
 			digest.update(&bytes);
 			let path = format!("{job_path}/inputs/{}?offset={offset}", file.id);
-			scope
-				.request("POST", &path, Some(json!({"data": STANDARD.encode(bytes)})))
+			runner
+				.request(
+					"POST",
+					&path,
+					Some(&json!({"data": STANDARD.encode(bytes)})),
+				)
 				.await?;
 			offset += length;
 			if offset == file.size {

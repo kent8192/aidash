@@ -19,3 +19,32 @@ Decided on 2026-11-07 (#768). An Authority Change returns only once nothing admi
 - A subject no policy could allow the action takes the ordinary lock instead, so its refusal stalls nobody. `PolicyBundle::may_allow` ignores resources and conditions, except that a deny which holds for every resource and under every condition ends the question, so it can only err towards waiting. It is decided on a read taken before the lock, so the lock checks it again: if the policy it locked now allows the action, the change answers `409` as for a stale revision instead of replacing the policy under a shared lock.
 - Each entrance costs one more statement. A waiting request still keeps its HTTP admission permit and a waiting Run its worker slot, so one Tenant's wait can delay others by up to the limit. #800 measures this.
 - Amends ADR 0010.
+
+## Amendment on 2026-12-16 for work in progress
+
+An Authority Change can succeed while a private calculation is finishing.
+The calculation must already have begun using only authorized inputs in
+memory. It may sort a list locally. It cannot fetch more data, write shared
+state, log contents, contact a service, incur charges or disclose a result.
+A read-only tool that sends arguments elsewhere still needs protection.
+
+End the protected read before the calculation. Respect cancellation and
+time limits. Before adopting or disclosing its result, check the subject,
+authority, dependencies and input versions under the same protection that
+covers that use. Discard stale or revoked results. Withhold the result if
+verification is unavailable. This can waste computation, but a slow local
+calculation no longer delays withdrawal.
+
+An executor can replace a long authority lock only if it enforces a grant
+generation, prevents new work under a retiring generation and confirms
+that earlier executions have ended. Otherwise retain the lock. A check at
+adoption cannot undo an external action. The admission exceptions for
+peers and Live preview Egress above confer no permission to use stale data.
+
+For a [Tool Batch](0010-tool-batches-share-one-authority-lease.md) using such a grant, freeze unsent calls during
+withdrawal. Wait for calls already in flight before applying the change.
+If the wait exceeds its limit, return Policy Busy and apply nothing.
+Recheck authority before sending remaining calls or disclosing saved
+results. Preserve completed records and adopt the batch together in call
+order under the existing refusal rules. A stop or a check of admitted work
+can still proceed.
