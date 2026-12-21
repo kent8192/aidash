@@ -37,7 +37,7 @@ pub struct ResponsesProvider {
 	pub access: Arc<dyn ProviderAccess>,
 	pub context: Context,
 	pub cache_salt: Option<CacheSaltKeys>,
-	/// Optional opener for streaming [`aidash_domain::media::MediaHandle`] parts (ADR 0228).
+	/// Optional opener for streaming [`aidash_domain::media::MediaHandle`] parts (ADR 0246).
 	pub media_opener: Option<Arc<dyn aidash_application::ports::execution::media::MediaOpener>>,
 }
 
@@ -235,7 +235,7 @@ pub(crate) fn request_body(
 /// `instructions` before `input` anyway, so for them only the message
 /// wrapper changes. A body without an `input` array keeps them top-level
 /// rather than losing them.
-fn lead_with_instructions(body: &mut Value, text: &str) {
+pub(super) fn lead_with_instructions(body: &mut Value, text: &str) {
 	let moved = match body["input"].as_array_mut() {
 		Some(items) => {
 			if !text.is_empty() {
@@ -256,7 +256,7 @@ fn lead_with_instructions(body: &mut Value, text: &str) {
 /// resending it would be rejected; it is left out of every request alike, so
 /// the cached prefix stays stable. Other Responses routes resend items as
 /// received (#942).
-fn drop_unreplayable_reasoning(body: &mut Value) {
+pub(super) fn drop_unreplayable_reasoning(body: &mut Value) {
 	if let Some(items) = body["input"].as_array_mut() {
 		items.retain(|item| {
 			item["type"] != "reasoning"
@@ -313,7 +313,22 @@ impl ModelProvider for ResponsesProvider {
 		request: ModelRequest,
 		progress: &dyn InferenceProgressSink,
 	) -> Result<ModelResponse> {
-		let deadline = self.config.request_timeout()?;
+		aidash_application::model_calls::PlanRetry::unmetered(self, request, progress).await
+	}
+
+	async fn infer_attempt(
+		&self,
+		mut request: ModelRequest,
+		progress: &dyn InferenceProgressSink,
+		retry: &mut aidash_application::model_calls::PlanRetry,
+	) -> Result<ModelResponse> {
+		let timeout = self.config.request_timeout()?;
+		let now = std::time::Instant::now();
+		let until = retry.deadline().unwrap_or_else(|| now + timeout);
+		let deadline = until.saturating_duration_since(now);
+		if deadline.is_zero() {
+			return Err(Error::InferenceStalled);
+		}
 		let stall = self.config.stream_stall_timeout()?;
 		tokio::time::timeout(deadline, async {
 			request.validate()?;
@@ -330,7 +345,8 @@ impl ModelProvider for ResponsesProvider {
 					&self.context,
 					&request.provider_tools,
 				)?;
-				self.infer_plan(&request, progress, deadline, stall).await
+				self.infer_plan(&mut request, progress, until, stall, retry)
+					.await
 			} else {
 				self.infer_openrouter(&request, progress, deadline, stall)
 					.await
@@ -352,10 +368,11 @@ impl ResponsesProvider {
 	/// OpenAI's plan Responses API, with the Plan Connection refresh rules.
 	async fn infer_plan(
 		&self,
-		request: &ModelRequest,
+		request: &mut ModelRequest,
 		progress: &dyn InferenceProgressSink,
-		deadline: std::time::Duration,
+		until: std::time::Instant,
 		stall: std::time::Duration,
+		retry: &mut aidash_application::model_calls::PlanRetry,
 	) -> Result<ModelResponse> {
 		for part in &request.content_parts {
 			let modality = match part {
@@ -413,7 +430,7 @@ impl ResponsesProvider {
 		// OpenAI may reject an access token that has not expired; one
 		// forced refresh may follow before the owner is asked to reconnect.
 		// On retry, rebuild lightweight segments and reopen every MediaHandle
-		// after rechecking authority (ADR 0228 — no buffered body retained).
+		// after rechecking authority (ADR 0246 — no buffered body retained).
 		for attempt in 0..2 {
 			let (wire_body, parts_ref): (aidash_domain::provider::wire::WireBody, &[ContentPart]) =
 				match &replayed {
@@ -596,7 +613,7 @@ impl ResponsesProvider {
 			&request.provider_tools,
 		)?;
 		// Clone only the small provider_tools metadata vector — never clone the
-		// full ModelRequest/history/media (ADR 0228).
+		// full ModelRequest/history/media (ADR 0246).
 		let mut provider_tools = request.provider_tools.clone();
 		for tool in &mut provider_tools {
 			if tool.tool_type == "openrouter:shell" {

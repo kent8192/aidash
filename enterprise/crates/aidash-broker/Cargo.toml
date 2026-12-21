@@ -55,6 +55,6 @@ aidash-integrations = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
 # HTTP fakes for adapter tests come from reinhardt-test's msw (Issue #1127).
-reinhardt-test = { git = "https://github.com/kent8192/reinhardt-web", rev = "b1941d9c2239319ce8cd93c1638b2fcee614fc27", default-features = false, features = [
+reinhardt-test = { git = "https://github.com/kent8192/reinhardt-web", rev = "4660a68ed59bd790103feca71786b834fe0a762e", default-features = false, features = [
   "msw",
 ] }

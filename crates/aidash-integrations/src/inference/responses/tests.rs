@@ -1127,8 +1127,11 @@ async fn native_streamed_tool_steps_resume_with_the_complete_observable_history(
 	assert!(!format!("{progress:?}").contains("opaque-reasoning-replayed"));
 }
 
+#[rstest::rstest]
 #[tokio::test]
-async fn rejected_access_tokens_are_refreshed_once_and_retried() {
+async fn rejected_access_tokens_are_refreshed_once_and_retried(
+	#[values(false, true)] metered: bool,
+) {
 	let calls = Arc::new(Mutex::new(Vec::<String>::new()));
 	let history = calls.clone();
 	let app = Router::new().route(
@@ -1150,10 +1153,26 @@ async fn rejected_access_tokens_are_refreshed_once_and_retried() {
 	);
 	let (url, _server) = serve(app).await;
 	let (refreshed, access) = provider(&url, true);
-	let result = refreshed
-		.infer(request(), &Recorder::default())
-		.await
-		.unwrap();
+	let progress = Recorder::default();
+	let result = if metered {
+		let mut retry = aidash_application::model_calls::PlanRetry::default();
+		assert!(matches!(
+			refreshed
+				.infer_attempt(request(), &progress, &mut retry)
+				.await,
+			Err(Error::ProviderRejected { status: 401, .. })
+		));
+		assert_eq!(calls.lock().unwrap().len(), 1);
+		let again = retry.take().unwrap();
+		let response = refreshed
+			.infer_attempt(again, &progress, &mut retry)
+			.await
+			.unwrap();
+		assert!(retry.take().is_none());
+		response
+	} else {
+		refreshed.infer(request(), &progress).await.unwrap()
+	};
 	assert_eq!(result.text, "ok");
 	assert_eq!(
 		calls.lock().unwrap().as_slice(),

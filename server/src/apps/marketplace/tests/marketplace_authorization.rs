@@ -998,6 +998,45 @@ async fn live_redistribution_consent_retains_local_copies_and_export_bytes(
 	common::cleanup(f, &url, &schema).await;
 }
 
+// Both an immediate INSERT and a staged writer need ROW EXCLUSIVE on events.
+// LOCK TABLE is a fixture synchronization command without a Query builder.
+async fn event_barrier(tx: &mut sqlx::PgConnection) {
+	sqlx::query("LOCK TABLE public.events IN SHARE MODE")
+		.execute(tx)
+		.await
+		.unwrap();
+}
+
+async fn wait_for_event_writer(f: &Federation, barrier: &mut sqlx::PgConnection) {
+	use reinhardt::query::{Expr, PostgresQueryBuilder, Query};
+	let holder: i32 = sqlx::query_scalar(&catalog_wait::pid_query())
+		.fetch_one(barrier)
+		.await
+		.unwrap();
+	let sql = Query::select()
+		.expr(Expr::cust("count(*)"))
+		.from("pg_locks")
+		.and_where(Expr::cust(
+			"NOT granted AND mode = 'RowExclusiveLock' AND relation = 'public.events'::regclass",
+		))
+		.and_where(SimpleExpr::CustomWithExpr(
+			"? = ANY(pg_blocking_pids(pid))".into(),
+			vec![Expr::value(holder).into()],
+		))
+		.to_string(PostgresQueryBuilder);
+	tokio::time::timeout(std::time::Duration::from_secs(5), async {
+		while sqlx::query_scalar::<_, i64>(&sql)
+			.fetch_one(f.store.pool.fixture_driver())
+			.await
+			.unwrap() == 0
+		{
+			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+		}
+	})
+	.await
+	.expect("no event writer waiting on this barrier");
+}
+
 /// Finds the waiter by its database: a Deployment Scope relabels
 /// `application_name` for the transaction's duration.
 async fn wait_for_lock(f: &Federation, schema: &str, pattern: &str) {
@@ -1169,14 +1208,7 @@ async fn audience_revocation_and_install_commit_have_a_durable_order(
 		200
 	);
 	let mut barrier = f.store.pool.fixture_driver().begin().await.unwrap();
-	sqlx::query(
-		&Query::select()
-			.expr(Expr::cust("pg_advisory_xact_lock(71003201)"))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *barrier)
-	.await
-	.unwrap();
+	event_barrier(&mut barrier).await;
 	let (app2, b2, package2) = (app.clone(), b.clone(), package.clone());
 	let allowed =
 		tokio::spawn(
@@ -1185,7 +1217,7 @@ async fn audience_revocation_and_install_commit_have_a_durable_order(
 	environment
 		.bounded(
 			stage("reach the event barrier"),
-			wait_for_lock(&f, &schema, "%71003201%"),
+			wait_for_event_writer(&f, &mut barrier),
 		)
 		.await;
 	let (app2, a2) = (app.clone(), a.clone());
@@ -2019,7 +2051,63 @@ async fn response_handoff_releases_locks_before_body_drain_and_rechecks_event_re
 	assert!(frame.contains("marketplace.published"), "{frame}");
 	assert!(frame.contains(key), "{frame}");
 	assert!(!frame.contains("marketplace.audit"), "{frame}");
+	let cursor: i64 = frame
+		.lines()
+		.find_map(|line| line.strip_prefix("id: "))
+		.unwrap()
+		.parse()
+		.unwrap();
 	drop(readable);
+
+	// Disconnect in the middle of the recipient batch. The browser cursor
+	// must identify the first copy, even when other Tenants interleave.
+	let copies = f
+		.store
+		.events(
+			&aidash_application::tenancy::TenancyScope::tenant("b").unwrap(),
+			0,
+			None,
+			1000,
+		)
+		.await
+		.unwrap()
+		.into_iter()
+		.filter(|event| {
+			event.data["key"] == key
+				&& matches!(
+					event.kind.as_str(),
+					"marketplace.published" | "marketplace.distribution_changed"
+				)
+		})
+		.collect::<Vec<_>>();
+	assert_eq!(copies.len(), 2);
+	assert_eq!(cursor, copies[0].sequence);
+	assert!(frame.contains(&copies[0].id.to_string()), "{frame}");
+	let mut reconnect = get("/api/events/stream?after=0");
+	reconnect
+		.headers_mut()
+		.insert("last-event-id", cursor.to_string().parse().unwrap());
+	let mut resumed = app.clone().native_oneshot(reconnect).await.unwrap();
+	assert_eq!(resumed.status, 200);
+	let mut resumed = resumed.take_stream_body().unwrap();
+	let chunk = tokio::time::timeout(std::time::Duration::from_secs(3), resumed.next())
+		.await
+		.expect("recipient cursor skipped the second copy")
+		.unwrap()
+		.unwrap();
+	let data = String::from_utf8_lossy(&chunk);
+	assert_eq!(
+		data.lines()
+			.find_map(|line| line.strip_prefix("id: "))
+			.unwrap()
+			.parse::<i64>()
+			.unwrap(),
+		copies[1].sequence
+	);
+	assert!(data.contains(&copies[1].id.to_string()), "{data}");
+	assert!(data.contains("marketplace.distribution_changed"), "{data}");
+	assert!(!data.contains("marketplace.audit"), "{data}");
+	drop(resumed);
 	// Do not poll either body until the distribution has been withdrawn.
 	let response = app
 		.clone()
@@ -2307,12 +2395,10 @@ async fn live_dependency_and_consent_leases_order_installation_with_revocation(
 		);
 	}
 	let mut barrier = f.store.pool.fixture_driver().begin().await.unwrap();
-	if installation_wins || boundary == "consent" {
-		let lock = if installation_wins {
-			"pg_advisory_xact_lock(71003201)"
-		} else {
-			"pg_advisory_xact_lock(74003201)"
-		};
+	if installation_wins {
+		event_barrier(&mut barrier).await;
+	} else if boundary == "consent" {
+		let lock = "pg_advisory_xact_lock(74003201)";
 		sqlx::query(
 			&Query::select()
 				.expr(Expr::cust(lock))
@@ -2369,7 +2455,7 @@ async fn live_dependency_and_consent_leases_order_installation_with_revocation(
 			async move { install(&app2, &c2, &package2, &install_input(&package2)).await },
 		);
 	if installation_wins {
-		wait_for_lock(&f, &schema, "%71003201%").await;
+		wait_for_event_writer(&f, &mut barrier).await;
 	} else if boundary == "consent" {
 		wait_for_lock(&f, &schema, "%74003201%").await;
 	} else {
@@ -2794,7 +2880,7 @@ async fn marketplace_event_polling_bounds_candidates_and_advances_past_denials(
 			.await
 			.unwrap();
 	}
-	let mut denied_cursor = after;
+	let mut denied_id = None;
 	for i in 0..4097 {
 		let event = f
 			.store
@@ -2807,10 +2893,16 @@ async fn marketplace_event_polling_bounds_candidates_and_advances_past_denials(
 			.await
 			.unwrap();
 		if i == 4095 {
-			denied_cursor = event.sequence;
+			denied_id = Some(event);
 		}
 	}
 	tx.commit().await.unwrap();
+	let denied_cursor = f
+		.store
+		.committed_event(&scope_a, denied_id.unwrap())
+		.await
+		.unwrap()
+		.sequence;
 	// A state snapshot must release its authority lease after bounded work,
 	// even when older visible events exist behind thousands of denials.
 	let state = request(&app, &a, "GET", "/api/state", Value::Null).await;
@@ -2828,6 +2920,7 @@ async fn marketplace_event_polling_bounds_candidates_and_advances_past_denials(
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
+	let visible = f.store.committed_event(&scope_a, visible).await.unwrap();
 	let response = app
 		.clone()
 		.native_oneshot(
@@ -3148,14 +3241,12 @@ async fn browser_authority_is_ordered_with_pending_marketplace_requests(
 	};
 	let mut barrier = f.store.pool.fixture_driver().begin().await.unwrap();
 	let wait_at_commit = mutation_wins || revocation == "expiry";
-	if wait_at_commit {
+	if wait_at_commit && operation != "administration" {
+		event_barrier(&mut barrier).await;
+	} else if wait_at_commit {
 		sqlx::query(
 			&Query::select()
-				.expr(Expr::cust(if operation == "administration" {
-					"pg_advisory_xact_lock(74003201)"
-				} else {
-					"pg_advisory_xact_lock(71003201)"
-				}))
+				.expr(Expr::cust("pg_advisory_xact_lock(74003201)"))
 				.to_string(PostgresQueryBuilder),
 		)
 		.execute(&mut *barrier)
@@ -3188,22 +3279,22 @@ async fn browser_authority_is_ordered_with_pending_marketplace_requests(
 	let request = cookie_request(method, &path, input);
 	let app2 = app.clone();
 	let installing = tokio::spawn(async move { app2.native_oneshot(request).await.unwrap() });
-	wait_for_lock(
-		&f,
-		&schema,
-		if wait_at_commit {
-			if operation == "administration" {
+	if wait_at_commit && operation != "administration" {
+		wait_for_event_writer(&f, &mut barrier).await;
+	} else {
+		wait_for_lock(
+			&f,
+			&schema,
+			if wait_at_commit {
 				"%74003201%"
+			} else if revocation == "deployment_administrator_grant" {
+				"%dashboard_deployment_administrator_grants%"
 			} else {
-				"%71003201%"
-			}
-		} else if revocation == "deployment_administrator_grant" {
-			"%dashboard_deployment_administrator_grants%"
-		} else {
-			"%dashboard_sessions%"
-		},
-	)
-	.await;
+				"%dashboard_sessions%"
+			},
+		)
+		.await;
+	}
 	let revoking = if mutation_wins {
 		let task = if revocation == "deployment_administrator_grant" {
 			let pool = f.store.pool.fixture_driver().clone();

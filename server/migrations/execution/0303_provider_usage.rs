@@ -1,6 +1,6 @@
 // reinhardt-migration-source: 1
 //! Preserve historical usage, including estimate fields, without synthesizing
-//! new estimates (ADR 0227). Usage written after this migration leaves the
+//! new estimates (ADR 0245). Usage written after this migration leaves the
 //! estimate columns NULL, and the calibration sample table is removed.
 //!
 //! The model state changes live in `0304_provider_usage_state`. The physical

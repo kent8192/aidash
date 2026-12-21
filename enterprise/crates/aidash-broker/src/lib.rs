@@ -875,7 +875,7 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 			total = total.saturating_add(chunk.len()); if total > limit { completed = false; break; }
 			if sse {
 				// Buffer one SSE event and relay it when its blank line arrives,
-				// after a failure event is rewritten (ADR 0227 § 3). The response
+				// after a failure event is rewritten (ADR 0245 § 3). The response
 				// `limit` bounds the buffer: an event cut off by it, or one whose
 				// data is not JSON, is replaced by a safe uncertain failure.
 				let mut out = Vec::with_capacity(chunk.len());
@@ -1019,7 +1019,7 @@ fn relay_sse_event(event: &[u8], out: &mut Vec<u8>, recorded: &mut Option<Value>
 /// A provider failure on an open stream (a Chat `error` chunk, or a Responses
 /// `response.failed` or `error` event) keeps its machine codes and usage, never
 /// provider prose. A size or context refusal carries OpenRouter's canonical
-/// `error_type`, derived by the Worker's own classifier (ADR 0227).
+/// `error_type`, derived by the Worker's own classifier (ADR 0245).
 fn sanitized_failure(value: &Value) -> Option<Value> {
 	match value.get("type").and_then(Value::as_str) {
 		Some("response.failed") => {

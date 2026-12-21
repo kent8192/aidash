@@ -346,7 +346,7 @@ fn failed_review_releases_its_slot_and_reports_once_without_a_pass() {
 		now: chrono::Utc::now(),
 	};
 	assert_eq!(queue.next_dispatch_batch(admit()), ["first"]);
-	queue.bind_child_task("first", uuid::Uuid::from_u128(1));
+	queue.bind_child_task("first", uuid::Uuid::from_u128(1), None);
 	assert!(queue.next_dispatch_batch(admit()).is_empty());
 	queue.record_logical_failure("first", "No source.".into());
 	let manifest = serde_json::to_string(&queue.manifest(&queue.items["first"].wave)).unwrap();

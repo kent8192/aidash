@@ -902,7 +902,19 @@ impl Environment<'_> {
 								resource: format!("skill:{}", item.metadata.skill_id),
 								revision_digest: item.metadata.digest.clone(),
 							};
-							let detail=declaration.tools.detail.as_ref().map(|tool|DetailRoute{tool:tool.clone(),arguments:json!({"skill_id":item.metadata.skill_id,"digest":item.metadata.digest,"path":"SKILL.md","offset":0,"max_chars":2048}),revision:item.metadata.digest.clone()});
+							let detail =
+								declaration.tools.detail.as_ref().map(|tool| DetailRoute {
+									tool: tool.clone(),
+									arguments: json!(
+										aidash_domain::capabilities::skills::SkillDetailArguments {
+											skill_id: item.metadata.skill_id,
+											path: "SKILL.md".into(),
+											offset: Some(0),
+											max_chars: Some(2048),
+										}
+									),
+									revision: item.metadata.digest.clone(),
+								});
 							fragments.push(Fragment {
 								pointer: format!("/@text/{offset}/{end}"),
 								candidate: SourceCandidate {

@@ -1,6 +1,6 @@
 //! Immutable Tenant-owned blobs backed by an object store.
 use crate::{Error, Result};
-use aidash_application::ports::blob_store::{BlobReader, BlobStore, PutResult};
+use aidash_application::ports::blob_store::{BlobReader, BlobStore, PutResult, StreamedBlob};
 use aidash_application::upstream::Service;
 use aidash_domain::capabilities::Digest;
 use async_trait::async_trait;
@@ -35,7 +35,7 @@ impl ObjectBlobStore {
 	}
 
 	/// Opt in to direct one-pass streaming only when the backend guarantees
-	/// immutable version integrity on read (ADR 0228).
+	/// immutable version integrity on read (ADR 0246).
 	pub fn with_immutable_verified(mut self, verified: bool) -> Self {
 		self.immutable_verified = verified;
 		self
@@ -104,7 +104,7 @@ impl BlobStore for ObjectBlobStore {
 		match self.store.head(&destination).await {
 			Ok(meta) if meta.size == size => {
 				// Never short-circuit AlreadyPresent on size match alone: verify
-				// the stored object's SHA-256 so corruption/tampering cannot pass (ADR 0228).
+				// the stored object's SHA-256 so corruption/tampering cannot pass (ADR 0246).
 				self.verify_existing(&destination, digest, size).await?;
 				return Ok(PutResult::AlreadyPresent);
 			}
@@ -182,6 +182,48 @@ impl BlobStore for ObjectBlobStore {
 		};
 		cleanup.map_err(external)?;
 		result
+	}
+	async fn put_stream(&self, tenant: &str, mut input: BlobReader) -> Result<StreamedBlob> {
+		// Hash while uploading to a temporary object, then publish it under the
+		// digest it turned out to have (#1731: no staging on local disk).
+		let tenant_hash = format!("{:x}", Sha256::digest(tenant.as_bytes()));
+		let temp = ObjectPath::from(format!("temporary/{tenant_hash}/{}", uuid::Uuid::new_v4()));
+		let upload = self.store.put_multipart(&temp).await.map_err(external)?;
+		let mut upload = WriteMultipart::new(upload);
+		let mut hash = Sha256::new();
+		let mut size = 0u64;
+		let mut buffer = vec![0; 64 * 1024];
+		loop {
+			let n = match input.read(&mut buffer).await {
+				Ok(n) => n,
+				Err(e) => {
+					let _ = upload.abort().await;
+					return Err(external(e));
+				}
+			};
+			if n == 0 {
+				break;
+			}
+			size += n as u64;
+			hash.update(&buffer[..n]);
+			if let Err(e) = upload.wait_for_capacity(2).await {
+				let _ = upload.abort().await;
+				return Err(external(e));
+			}
+			upload.write(&buffer[..n]);
+		}
+		upload.finish().await.map_err(external)?;
+		let digest = Digest::from_bytes(hash.finalize().into());
+		let destination = Self::path(tenant, digest);
+		let copy = self.store.copy_if_not_exists(&temp, &destination).await;
+		let cleanup = self.store.delete(&temp).await;
+		let put = match copy {
+			Ok(()) => PutResult::Inserted,
+			Err(object_store::Error::AlreadyExists { .. }) => PutResult::AlreadyPresent,
+			Err(e) => return Err(external(e)),
+		};
+		cleanup.map_err(external)?;
+		Ok(StreamedBlob { digest, size, put })
 	}
 	async fn get(
 		&self,
@@ -263,6 +305,9 @@ impl BlobStore for LocalBlobStore {
 	) -> Result<PutResult> {
 		self.0.put_if_absent(tenant, digest, size, input).await
 	}
+	async fn put_stream(&self, tenant: &str, input: BlobReader) -> Result<StreamedBlob> {
+		self.0.put_stream(tenant, input).await
+	}
 	async fn get(
 		&self,
 		tenant: &str,
@@ -282,7 +327,7 @@ impl BlobStore for LocalBlobStore {
 	}
 	fn guarantees_immutable_read_integrity(&self) -> bool {
 		// Local POSIX filesystems lack immutable read-time integrity guarantees,
-		// so reads spool and verify SHA-256 + exact length before egress (ADR 0228).
+		// so reads spool and verify SHA-256 + exact length before egress (ADR 0246).
 		false
 	}
 }
@@ -341,6 +386,20 @@ mod tests {
 		assert_eq!(output, b"bc");
 		store.delete("one", digest).await.unwrap();
 		assert!(!store.exists("one", digest).await.unwrap());
+		// A stream is published under the digest it turned out to have.
+		let streamed = store
+			.put_stream("one", Box::pin(std::io::Cursor::new(b"abc")))
+			.await
+			.unwrap();
+		assert_eq!((streamed.digest, streamed.size), (digest, 3));
+		assert_eq!(streamed.put, PutResult::Inserted);
+		assert!(store.exists("one", digest).await.unwrap());
+		let again = store
+			.put_stream("one", Box::pin(std::io::Cursor::new(b"abc")))
+			.await
+			.unwrap();
+		assert_eq!(again.put, PutResult::AlreadyPresent);
+		store.delete("one", digest).await.unwrap();
 	}
 	#[tokio::test]
 	async fn disk_contract() {

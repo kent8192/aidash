@@ -83,6 +83,9 @@ pub fn management_commands() -> reinhardt::commands::CommandRegistry {
 	registry.register_capability(Box::new(
 		crate::apps::identity::services::embedding_settings_command::Command,
 	));
+	registry.register_capability(Box::new(
+		crate::authorization::execution::conductor::work_queues::judge::command::Command,
+	));
 	registry
 }
 
@@ -210,6 +213,13 @@ async fn initialize_as(
 	let mut store = store
 		.with_dashboard_policy(config.dashboard_policy())
 		.with_cache_salt(cache_salt)
+		.with_journal_cache(Arc::new(
+			crate::cache::JournalCache::from_config(&crate::cache::CacheConfig::from_settings(
+				&settings.cache,
+				&settings.journal_cache,
+			)?)
+			.await,
+		))
 		.with_keyless_origins(settings.keyless_endpoints.origins()?)
 		.with_hosted_model_origins(settings.deployment.hosted_origins()?)
 		.with_egress(aidash_integrations::federation::Egress {
@@ -511,7 +521,21 @@ impl RuntimeTasks {
 				);
 			}
 			tasks.spawn_service("event bus", runtime_task(EventBus::run(federation.clone())));
+			tasks.spawn_service(
+				"marketplace audience delivery",
+				runtime_task(crate::marketplace::resume_deliveries(
+					federation.store.clone(),
+					receiver.clone(),
+				)),
+			);
 		}
+		tasks.spawn_service(
+			"card writer sweep",
+			runtime_task(crate::apps::execution::repositories::settle::sweep(
+				federation.clone(),
+				receiver.clone(),
+			)),
+		);
 		if let Some(provider_credentials) = federation.store.provider_credentials.clone() {
 			let mut stopping = receiver.clone();
 			let connections = event_streams
@@ -622,7 +646,8 @@ impl RuntimeTasks {
 			let (jobs, stopping) = (store.clone(), receiver.clone());
 			tasks.spawn_service("capabilities.execution", async move {
 				let repository = operation_processing_repository(&jobs);
-				aidash_runtime::capabilities::execution_loop(&repository, stopping).await
+				let runner = runner_transport(&jobs);
+				aidash_runtime::capabilities::execution_loop(&repository, &runner, stopping).await
 			});
 			let (jobs, stopping) = (store.clone(), receiver.clone());
 			tasks.spawn_service("capabilities.read_recheck", async move {
@@ -779,8 +804,34 @@ impl RuntimeTasks {
 				},
 			)),
 		);
+		let journal_reconcile = recovery_runtime.clone();
+		tasks.spawn_service(
+			"subnode-journal-reconcile",
+			runtime_task(watched_loop::run(
+				"subnode-journal-reconcile",
+				crate::authorization::execution::conductor::journal::reconcile::RECONCILE_INTERVAL,
+				move |_| {
+					let runtime = journal_reconcile.clone();
+					async move {
+						if let Err(error) =
+							crate::authorization::execution::conductor::journal::reconcile::reconcile(
+								&runtime,
+							)
+							.await
+						{
+							tracing::warn!(%error, "Subnode Journal reconcile failed");
+						}
+					}
+				},
+			)),
+		);
 		if recovery_runtime.store.capabilities.0.runner.is_some() {
 			let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
+			let (observer, shutdown) = (store.clone(), stopping.clone());
+			tasks.spawn_service("Task Pod placement", async move {
+				crate::apps::execution::repositories::placement::watch_releases(&observer, shutdown)
+					.await
+			});
 			tasks.spawn_service("Task Pod leases", async move {
 				crate::apps::execution::capabilities::services::operations::task_pod_leases(
 					&store, stopping,
@@ -871,6 +922,11 @@ impl RuntimeTasks {
 							{
 								tracing::warn!(%error,"Thread retention sweep failed");
 							}
+							if let Err(error) =
+								crate::apps::collections::maintenance::sweep(&retention).await
+							{
+								tracing::warn!(%error, "Collection retention sweep failed");
+							}
 							if let Err(error) = crate::apps::identity::services::node_purge::sweep(
 								&retention,
 								audit_retention_days,
@@ -896,6 +952,16 @@ impl RuntimeTasks {
 								Ok(_) => break,
 								Err(error) => {
 									tracing::warn!(%error, "orphaned inference attempt closure failed");
+									break;
+								}
+							}
+						}
+						for _ in 0..16 {
+							match retention.prune_cache_diagnostics(chrono::Utc::now()).await {
+								Ok(pruned) if pruned > 0 => continue,
+								Ok(_) => break,
+								Err(_) => {
+									tracing::warn!("cache evidence retention cleanup failed");
 									break;
 								}
 							}
@@ -1126,6 +1192,7 @@ pub fn semantic_transport(
 	crate::apps::knowledge::repositories::postgres_vector::Transport {
 		pool: store.pool.clone(),
 		embedding: aidash_integrations::semantic::SemanticClient {
+			dispatch: None,
 			clients: store.provider_clients.clone(),
 			access: keyless_provider_access(store),
 			context: Default::default(),
@@ -1261,10 +1328,10 @@ pub(crate) fn validate_disabled_preinstalled_tools(
 		aidash_application::registry::system::pinned_declarations(&registry_validation(), node)?
 			.filter(aidash_application::registry::system::is_preinstalled)
 			.collect::<Vec<_>>();
-	for id in &ids {
-		if !entries.iter().any(|entry| {
-			entry.id == *id && aidash_application::registry::system::is_preinstalled(entry)
-		}) {
+	for id in &mut ids {
+		if let Some(group) = aidash_domain::tool::preinstalled::MemoryGroup::switch(id) {
+			*id = group.id().into();
+		} else if !entries.iter().any(|entry| entry.id == *id) {
 			return Err(Error::Invalid(format!("unknown Preinstalled tool {id}")));
 		}
 	}
@@ -1282,6 +1349,27 @@ pub(crate) fn preinstalled_tool_options(
 		aidash_application::registry::system::pinned_declarations(&registry_validation(), node)?
 			.filter(aidash_application::registry::system::is_preinstalled)
 	{
+		if let Some(group) = aidash_domain::tool::preinstalled::MemoryGroup::switch(&entry.id) {
+			use aidash_domain::tool::preinstalled::MemoryGroup;
+			let (name, description) = match group {
+				MemoryGroup::Lookup => (
+					"Memory Lookup",
+					"List, search and read Memory documents. Also controls initial indexes and semantic search.",
+				),
+				MemoryGroup::Edit => (
+					"Memory Edit",
+					"Amend Memory documents. Dreaming is controlled separately.",
+				),
+			};
+			options
+				.entry(group.id().into())
+				.or_insert_with(|| PreinstalledTool {
+					id: group.id().into(),
+					name: name.into(),
+					description: description.into(),
+				});
+			continue;
+		}
 		if entry.id == "provider.openrouter.experimental__search_models" {
 			continue;
 		}
@@ -1372,6 +1460,16 @@ impl aidash_application::ports::registry::CoreToolCatalog for NativeCoreToolCata
 				.available(&descriptor.provider)
 				.map_err(Into::into);
 		}
+		if matches!(
+			descriptor.preinstalled(),
+			Some(aidash_domain::tool::preinstalled::Preinstalled::Internal(_))
+		) && !crate::tool::builtins().contains_key(&descriptor.operation)
+		{
+			return Err(aidash_application::Error::Invalid(format!(
+				"PROVIDER_UNAVAILABLE: {}",
+				descriptor.operation
+			)));
+		}
 		if descriptor.tier != ToolTier::Sandboxed {
 			return Ok(());
 		}
@@ -1406,6 +1504,11 @@ impl aidash_application::ports::registry::CoreToolCatalog for NativeCoreToolCata
 		&self,
 	) -> std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> {
 		crate::capabilities::tools::pre_scratch_specifications()
+	}
+	fn digest_skill_specifications(
+		&self,
+	) -> std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> {
+		crate::capabilities::tools::digest_skill_specifications()
 	}
 
 	fn specifications(
@@ -1465,6 +1568,7 @@ pub(crate) fn channel_scope<'a>(
 		lease,
 		federation: None,
 		run_id: None,
+		remote_post: None,
 		inserted: false,
 		agent: None,
 	}
@@ -2359,6 +2463,8 @@ pub(crate) fn remote_command_scope<'a>(
 }
 
 pub(crate) fn operation_runner(store: &Store) -> Result<aidash_integrations::runner::RunnerHttp> {
+	// ADR 0219: the server never calls the runner while a transaction is open.
+	crate::database::held::check_released("runner_call");
 	let runner = store.capabilities.0.runner.as_ref().ok_or_else(|| {
 		crate::Error::Conflict("RUNTIME_UNAVAILABLE: no isolated runner configured".into())
 	})?;
@@ -2368,6 +2474,28 @@ pub(crate) fn operation_runner(store: &Store) -> Result<aidash_integrations::run
 		endpoint: runner.endpoint.clone(),
 		tls: store.capabilities.runner_tls(),
 	})
+}
+
+pub(crate) struct StoreRunner<'a> {
+	store: &'a Store,
+}
+
+#[async_trait::async_trait]
+impl aidash_application::ports::capabilities::runner::RunnerTransport for StoreRunner<'_> {
+	async fn request(
+		&self,
+		method: &str,
+		path: &str,
+		body: Option<&serde_json::Value>,
+	) -> aidash_application::Result<serde_json::Value> {
+		operation_runner(self.store)?
+			.request(method, path, body)
+			.await
+	}
+}
+
+pub(crate) fn runner_transport(store: &Store) -> StoreRunner<'_> {
+	StoreRunner { store }
 }
 pub(crate) fn runner_health_profile(
 	store: &Store,
@@ -2499,7 +2627,13 @@ pub(crate) fn file_scope<'a>(
 	access: &'a mut crate::authorization::access::Access,
 	run: Option<&'a crate::domain::Run>,
 ) -> crate::apps::execution::repositories::files::Scope<'a> {
-	crate::apps::execution::repositories::files::Scope { store, access, run }
+	crate::apps::execution::repositories::files::Scope {
+		store,
+		access,
+		run,
+		draw: None,
+		drawn: None,
+	}
 }
 
 pub(crate) fn capability_configuration_scope<'a>(
@@ -2823,7 +2957,9 @@ impl aidash_application::ports::registry::workbench::sandbox::admission::Sandbox
 				"Workbench tests do not support Tenant Provider Credentials".into(),
 			));
 		}
-		let provider = aidash_integrations::inference::provider(
+		// Unsalted Workbench requests retain their original wire format.
+		// Supply keys for a private diagnostic MAC on the executing Node.
+		let provider = aidash_integrations::inference::salted_provider(
 			self.clients.clone(),
 			model.clone(),
 			self.keyless.clone(),
@@ -2831,6 +2967,7 @@ impl aidash_application::ports::registry::workbench::sandbox::admission::Sandbox
 				tenant: tenant.to_owned(),
 				..Default::default()
 			},
+			self.store.cache_salt.clone(),
 		)?;
 		Ok(Arc::new(
 			crate::apps::execution::repositories::model_calls::WorkbenchProvider {
@@ -2870,6 +3007,7 @@ pub(crate) fn activation_scheduling_scope(
 		tx,
 		capabilities: aidash_domain::run_state::PersistedCapability::supported(),
 		holds_recoveries,
+		candidate_savepoint: false,
 	}
 }
 

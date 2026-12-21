@@ -172,7 +172,6 @@ async function core(page: Page) {
               name: "Analyze",
               description: "Read the CSV",
               origin: "upload:analysis/SKILL.md",
-              digest: "skill-digest",
             },
           ],
           next_cursor: null,
@@ -577,6 +576,19 @@ test("progressive Skills and denied approval show actionable state", async ({
   await expect(
     page.getByText("print('must not execute')", { exact: true }),
   ).toBeVisible();
+  // A pinned Skill is selected by its ID alone; the panel never sends a digest (#1844).
+  expect(
+    calls
+      .filter((c) => /\/skills\/(load|read)$/.test(c.path))
+      .map((c) => c.body.skill_id),
+  ).toEqual(["direct-one", "direct-one"]);
+  expect(
+    calls.filter(
+      (c) =>
+        /\/skills\/(load|read)$/.test(c.path) &&
+        ("digest" in c.body || "expected_digest" in c.body),
+    ),
+  ).toHaveLength(0);
   expect(calls.filter((c) => /\/(shell|python)$/.test(c.path))).toHaveLength(0);
   await expect(
     page.getByText("Blocked: no eligible approver", { exact: false }),
@@ -1127,5 +1139,39 @@ test("a generated image uses its Run and command download endpoint", async ({
     "/api/executions/run-0/core-operations/display-operation/files/display-one/download",
     "/api/executions/run-0/core-operations/display-operation/files/display-one/download",
   ]);
+  expect(errors).toEqual([]);
+});
+
+test("an App API approval link opens the eligible approver's queue at the requested card", async ({
+  page,
+}) => {
+  const { errors } = await core(page);
+  await page.route("**/api/capabilities/approvals**", (route) =>
+    route.fulfill({
+      json: {
+        items: [
+          toolApproval("another"),
+          toolApproval("requested", {
+            call: {
+              id: "call-1",
+              name: "lookup_account",
+              arguments: { id: "linked approval" },
+            },
+          }),
+        ],
+        next_cursor: null,
+      },
+    }),
+  );
+  await page.goto("/trust?approval=requested");
+  const queue = page.getByRole("region", { name: "Approvals awaiting you" });
+  await expect(queue.getByRole("article").first()).toContainText(
+    "linked approval",
+  );
+  await page.keyboard.press("Escape");
+  await expect(queue).toBeHidden();
+  await page.goto("/trust?approval=not-eligible");
+  await expect(page.getByRole("button", { name: /Decisions/ })).toBeVisible();
+  await expect(queue).toBeHidden();
   expect(errors).toEqual([]);
 });

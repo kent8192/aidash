@@ -30,6 +30,18 @@ pub struct ThreadEvent {
 	pub duty_event: Option<serde_json::Value>,
 }
 
+impl ThreadEvent {
+	/// Task statuses that end a team or handoff wait (#2008).
+	pub const WAIT_ENDING_STATUSES: [&'static str; 5] =
+		["COMPLETED", "FAILED", "CANCELLED", "ABANDONED", "BLOCKED"];
+
+	pub fn ends_wait_for(&self, task: Uuid) -> bool {
+		self.duty_event.is_none()
+			&& self.task_id == task
+			&& Self::WAIT_ENDING_STATUSES.contains(&self.status.as_str())
+	}
+}
+
 /// The Thread task changes a waiting Run is told about.
 #[derive(Debug, Clone, Default)]
 pub struct ThreadEvents {
@@ -132,10 +144,17 @@ pub enum InferenceInterruption {
 	Superseded,
 }
 
-/// Work Queue progress of one Task Plan Task.
+/// Work Queue progress of one Task Plan Task. `done` counts every item that
+/// ended; `completed`, `failed` and `cancelled` say how (#1902).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct QueueProgress {
 	pub done: u32,
+	#[serde(default)]
+	pub completed: u32,
+	#[serde(default)]
+	pub failed: u32,
+	#[serde(default)]
+	pub cancelled: u32,
 	pub running: u32,
 	pub left: u32,
 }
@@ -247,6 +266,13 @@ pub trait ExecutionStore: Send + Sync {
 		self.save_run(run, token, "execution.semantic_recovered")
 			.await
 	}
+	/// Persist `RecoveryState::public_skill_rendering` without ending the
+	/// worker's lease, before a provider sees a Skill envelope without its pins,
+	/// so a Worker that renders them pinned can no longer lease the Run.
+	async fn pin_skill_rendering(&self, run: &mut Run, token: Uuid) -> Result<()> {
+		self.save_run(run, token, "execution.skill_rendering_pinned")
+			.await
+	}
 	/// Persist the plugin tools the Run just pinned without ending the worker's
 	/// lease, so a recovered Run never lists its servers again (ADR 0073).
 	async fn pin_plugin_tools(&self, run: &mut Run, token: Uuid) -> Result<()> {
@@ -313,6 +339,13 @@ pub trait ExecutionStore: Send + Sync {
 		input: &Value,
 		replay_safe: bool,
 	) -> Result<InvocationOutcome>;
+	/// A placement attempt stopped before dispatch. Preserve that proof for
+	/// crash recovery without spending a Tool delivery retry.
+	async fn invocation_unplaced(&self, _run: &Run, _token: Uuid, _key: &str) -> Result<()> {
+		Err(crate::Error::Invalid(
+			"placement journal unavailable".into(),
+		))
+	}
 	/// Record an undelivered attempt under the lease. The operation stays pending
 	/// until it succeeds or its Run stops.
 	async fn invocation_not_delivered(&self, _run: &Run, _token: Uuid, _key: &str) -> Result<u32> {
@@ -404,6 +437,25 @@ pub trait ExecutionStore: Send + Sync {
 		token: Uuid,
 		dispatch: &UsageDispatch,
 	) -> Result<()>;
+	/// Best-effort diagnostic reads and writes use a different transaction
+	/// from dispatch and settlement. A missing adapter cannot certify a hit.
+	async fn previous_cache_request(
+		&self,
+		_run: &Run,
+		_attempt: Uuid,
+		_purpose: aidash_domain::provider::usage::UsagePurpose,
+		_role: Option<aidash_domain::model_call::Purpose>,
+	) -> Result<aidash_domain::provider::cache::Previous> {
+		Ok(aidash_domain::provider::cache::Previous::Gap)
+	}
+	async fn record_cache_diagnostic(
+		&self,
+		_run: &Run,
+		_attempt: Uuid,
+		_diagnostic: &aidash_domain::provider::cache::Diagnostic,
+	) -> Result<()> {
+		Ok(())
+	}
 	/// Complete a dispatched Usage Record at most once. A record already marked
 	/// unknown by a later dispatch stays unchanged.
 	async fn complete_usage_record(
@@ -853,10 +905,19 @@ pub trait ExecutionEnvironment: Send + Sync {
 	fn tool_slots(&self) -> Option<&ToolSlots> {
 		None
 	}
-	/// Process-wide disk-backed worker spool (ADR 0228). Defaults to disabled
+	/// Process-wide disk-backed worker spool (ADR 0246). Defaults to disabled
 	/// so tests without a configured spool fall back cleanly to the Journal.
 	fn worker_spool(&self) -> Arc<crate::worker_budget::WorkerSpool> {
 		crate::worker_budget::WorkerSpool::disabled()
+	}
+	/// Run one call of a Tool Batch. One task polls every call of a batch; an
+	/// environment that tracks open transactions per flow of work gives each
+	/// call a flow of its own (#1847, ADR 0220). The default runs it as is.
+	fn tool_call<'a>(
+		&self,
+		call: futures_util::future::BoxFuture<'a, ()>,
+	) -> futures_util::future::BoxFuture<'a, ()> {
+		call
 	}
 	async fn collect_deliverable(
 		&self,

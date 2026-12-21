@@ -5,6 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+pub mod cache;
 pub mod reasoning;
 pub mod responses;
 pub mod usage;
@@ -417,7 +418,7 @@ impl ModelResponse {
 #[derive(Debug, Clone)]
 pub enum ContentPart {
 	Text(String),
-	/// Lightweight, reopenable handle streamed directly at HTTP dispatch (ADR 0228).
+	/// Lightweight, reopenable handle streamed directly at HTTP dispatch (ADR 0246).
 	Handle(Box<crate::media::MediaHandle>),
 	Image {
 		media_type: String,
@@ -567,7 +568,7 @@ impl ContentPart {
 		}
 	}
 
-	/// Decoded media byte size used for request payload-shape tracking (ADR 0227),
+	/// Decoded media byte size used for request payload-shape tracking (ADR 0245),
 	/// distinct from worker heap usage ([`Self::memory_bytes`]).
 	pub fn payload_bytes(&self) -> u64 {
 		match self {

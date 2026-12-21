@@ -200,7 +200,7 @@ pub struct RenderedWav {
 }
 
 /// Transcode audio from a file on disk directly to a disk-backed WAV spool file
-/// (never holding the full uncompressed PCM WAV in worker RAM, ADR 0228).
+/// (never holding the full uncompressed PCM WAV in worker RAM, ADR 0246).
 pub fn render_wav_to_spool(
 	media_type: &str,
 	input_path: &std::path::Path,

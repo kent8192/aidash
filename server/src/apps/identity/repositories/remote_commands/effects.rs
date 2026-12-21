@@ -35,11 +35,9 @@ impl Scope<'_> {
 		) {
 			return Err(crate::Error::Forbidden);
 		}
-		let sender = self
-			.runtime
-			.store
-			.run(&self.access.tenancy()?, asking)
-			.await?;
+		let sender =
+			crate::apps::execution::models::RunInput::read_run(&mut **self.access.tx, asking)
+				.await?;
 		let limit = self.runtime.run_message_limit(&sender).await?;
 		let key = format!(
 			"{}{grant}:{}",
@@ -325,6 +323,14 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 							.transition_in(&mut self.access.tx, task.id, revision, owner, next)
 							.await?
 					};
+					if reason == Some(aidash_domain::goal::TaskOutcome::CouldNot.as_str()) {
+						crate::authorization::execution::conductor::settlement::could_not(
+							&mut **self.access.tx,
+							&mut value,
+							None,
+						)
+						.await?;
+					}
 					if next.is_terminal() {
 						crate::authorization::execution::conductor::settlement::failed(
 							store,
@@ -480,15 +486,21 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 							)
 							.await?
 					} else {
+						aidash_domain::nonempty(content, "message")?;
 						store
-							.message_in(
+							.remote_message_in(
 								&mut self.access.tx,
 								task.thread_id,
 								owner,
 								content,
-								Some(key),
+								key,
+								crate::store::RemotePost {
+									task: task.id,
+									attachments: &[],
+								},
 							)
 							.await?
+							.0
 					};
 					let id = value.id;
 					(json!(value), Some(id))
@@ -713,6 +725,36 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 		}
 		.await;
 		result.map_err(Into::into)
+	}
+	async fn memory_lookup(
+		&mut self,
+		grant: Uuid,
+		operation: &str,
+		mut input: Value,
+	) -> Result<Value> {
+		let pin = self.bindings.ok_or(aidash_application::Error::Forbidden)?;
+		let binding = pin.operation(operation)?;
+		let agent = pin
+			.definitions
+			.iter()
+			.find(|entry| entry.identity == pin.agent)
+			.ok_or(aidash_application::Error::Forbidden)?;
+		let config: aidash_domain::registry::bindings::AgentBindings =
+			serde_json::from_value(agent.definition.config.clone())?;
+		if config.excludes_memory_tool(&pin.agent, &binding.identity.id) {
+			return Err(aidash_application::Error::Forbidden);
+		}
+		binding.narrow.apply(&mut input)?;
+		let (request, ere) = aidash_domain::memory::lookup::Lookup::parse(operation, input)?;
+		let data = crate::apps::knowledge::services::memory_lookup::remote(
+			&self.runtime.store,
+			self.access,
+			grant,
+			request,
+			ere,
+		)
+		.await?;
+		Ok(serde_json::to_value(data)?)
 	}
 	async fn memory_recall(
 		&mut self,

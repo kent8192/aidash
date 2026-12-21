@@ -1,5 +1,5 @@
 // reinhardt-migration-source: 1
-//! ADR 0227: a Keyless model may leave the provider output maximum unknown.
+//! ADR 0245: a Keyless model may leave the provider output maximum unknown.
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {

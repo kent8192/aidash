@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 /// The first 12 bytes of a legacy DB-inline attachment, enough for the magic
 /// header check; the full bytes are spooled and verified before egress
-/// (ADR 0228). Built with Reinhardt Query, without raw SQL.
+/// (ADR 0246). Built with Reinhardt Query, without raw SQL.
 fn inline_header() -> reinhardt::query::SimpleExpr {
 	use reinhardt::query::IntoIden as _;
 	reinhardt::query::SimpleExpr::FunctionCall(
@@ -29,7 +29,7 @@ fn inline_header() -> reinhardt::query::SimpleExpr {
 pub(crate) mod handle_opener;
 
 /// Read at most the first `MEDIA_HEADER_BYTES` (12 bytes) from a `BlobStore`
-/// object for magic-header signature validation without loading the whole file (ADR 0228).
+/// object for magic-header signature validation without loading the whole file (ADR 0246).
 async fn read_blob_header(
 	store: &Store,
 	tenant: &str,
@@ -355,7 +355,7 @@ impl MediaAttachments for ScopedMedia<'_> {
 					)
 				} else {
 					// Legacy DB-inline attachment: read only the 12-byte magic header for
-					// metadata validation; full bytes are spooled & verified pre-egress (ADR 0228).
+					// metadata validation; full bytes are spooled & verified pre-egress (ADR 0246).
 					let inline: Option<Vec<u8>> = crate::database::native::query_scalar(
 						&Query::select()
 							.expr(inline_header())
@@ -456,13 +456,13 @@ impl MediaAttachments for ScopedMedia<'_> {
 			}
 			// Spool source audio to disk-backed worker spool, transcode straight to
 			// a second disk-backed WAV spool file, then stream into BlobStore in
-			// 64 KiB chunks (zero full PCM WAV in worker RAM, ADR 0228).
+			// 64 KiB chunks (zero full PCM WAV in worker RAM, ADR 0246).
 			let tenant = self.access.identity.tenant.clone();
 			let spool = self.store.step_admission.spool();
 			let source_size = u64::try_from(meta.size_bytes)
 				.map_err(|_| crate::Error::Conflict("OBJECT_INTEGRITY".into()))?;
 			// Non-blocking reservation: never block waiting on spool capacity
-			// while holding `self.access.tx` (ADR 0228).
+			// while holding `self.access.tx` (ADR 0246).
 			let source_spool = spool
 				.try_create(&tenant, source_size, "audio_transcode_input")
 				.map_err(aidash_application::Error::from)?;
@@ -1109,7 +1109,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 				.await?
 				.ok_or_else(|| aidash_application::Error::NotFound("Execution Pod".into()))?;
 				// Inspect only metadata + first 12 bytes during selection; full
-				// bytes spool & verify SHA-256 before egress (ADR 0228).
+				// bytes spool & verify SHA-256 before egress (ADR 0246).
 				let (file, head) = aidash_application::capabilities::pod::files::read_header(
 					&pod,
 					&scratch_sel.scratch_path,
@@ -1451,7 +1451,9 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 			.lease
 			.as_mut()
 			.ok_or(aidash_application::Error::Forbidden)?;
-		if let Some(attachment) = &selection.thread_attachment {
+		if let aidash_domain::media::PageImageOrigin::ThreadAttachment { attachment, .. } =
+			&selection.origin
+		{
 			if !self
 				.run
 				.context
@@ -1477,7 +1479,9 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 			}
 		}
 		// A Drive page is shown only while its source stays visible to the Run.
-		if let Some(entry) = selection.drive_entry
+		if let aidash_domain::media::PageImageOrigin::Drive {
+			entry_id: entry, ..
+		} = selection.origin
 			&& !crate::apps::drives::repository::source_visible(access, entry).await?
 		{
 			return Err(aidash_application::Error::Forbidden);

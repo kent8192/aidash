@@ -1551,7 +1551,7 @@ async fn sanitized_errors_and_audits_omit_canary_and_disconnects_are_audited() {
 	);
 }
 
-/// ADR 0227: a provider failure on an open stream reaches the Worker only as
+/// ADR 0245: a provider failure on an open stream reaches the Worker only as
 /// machine codes and a typed class. Earlier output and usage survive.
 #[tokio::test]
 async fn streamed_failures_are_classified_without_exposing_provider_errors() {
@@ -1615,7 +1615,7 @@ async fn streamed_failures_are_classified_without_exposing_provider_errors() {
 	assert_eq!(first["usage"]["total_tokens"], 6);
 }
 
-/// ADR 0227 § 3: the Broker inspects whole SSE events, so a failure split
+/// ADR 0245 § 3: the Broker inspects whole SSE events, so a failure split
 /// across `data:` lines is still rewritten, and an event it cannot inspect
 /// (malformed or over the budget) ends the stream with a failure that is never
 /// read as a proven input-size refusal. Ordinary output and usage survive.

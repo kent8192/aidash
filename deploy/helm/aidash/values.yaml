@@ -104,7 +104,7 @@ server:
   # Optional role-scoped override of existingSecret.
   existingSecret: ""
   replicas: 1
-  # ADR 0228 disk spool for WAV renditions of uncached compressed audio, made
+  # ADR 0246 disk spool for WAV renditions of uncached compressed audio, made
   # while admitting a Run message. Same rules as worker.spool.
   spool:
     enabled: true
@@ -123,9 +123,9 @@ worker:
     annotations: {}
   existingSecret: ""
   # Upper bound. Step Admission narrows concurrency to the Work pool (ADR 0153)
-  # and the process-wide working-memory budget (ADR 0228).
+  # and the process-wide working-memory budget (ADR 0246).
   slots: 64
-  # ADR 0228 in-flight media and Closing Extraction files, private to each Pod.
+  # ADR 0246 in-flight media and Closing Extraction files, private to each Pod.
   # The chart always uses a disk-backed emptyDir, separate from /tmp.
   spool:
     enabled: true
@@ -163,7 +163,7 @@ worker:
   resources:
     # 2Gi spool + 64Mi /tmp + 960Mi for logs and the writable layer per Pod.
     requests: { cpu: 100m, memory: 128Mi, ephemeral-storage: 3Gi }
-    # ADR 0228 keeps the 1Gi worker memory ceiling while media streams from disk.
+    # ADR 0246 keeps the 1Gi worker memory ceiling while media streams from disk.
     limits: { cpu: "2", memory: 1Gi, ephemeral-storage: 3Gi }
 frontend:
   # Disable when the application image serves the web bundle itself.
@@ -234,6 +234,10 @@ execution:
     enabled: false
     # Digest-pinned image built with --target pod-base.
     helperImage: ""
+    # Set to "rust" alongside a Rust pod-base digest. Leaving this empty preserves
+    # unchanged A1 Python image pins on upgrade until an atomic image+ABI cutover.
+    helperBaseAbi: ""
+    helperManifest: {}
     baseApplyImmediately: false
     storageProfile: auto
     imageSource: auto
@@ -259,8 +263,8 @@ execution:
       namespace: ""
       podSelector: {}
   gvisor:
+    # The installer selects the bundled SHA-256 by node architecture (runner/gvisor.json).
     version: "20260921.0"
-    sha256: "3dd478770dd751d09c257ba14d739b179348a36c5f2d9e954b773f5f90bff646"
     # Admission: set to the verified version; the RuntimeClass requires it, and the
     # installer withdraws it while replacing a runtime so no new sandbox starts.
     label: aidash.run/gvisor

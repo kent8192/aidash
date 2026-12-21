@@ -216,7 +216,7 @@ A coordinator's final response remains gated while a child is unresolved. A Tena
 
 Context recovery works on the model-visible Context Projection and keeps the original events in the Context Journal. It does not invoke a compaction Decider (ADR 0125).
 
-Under ADR 0227 the registered context window is a planning reference. The
+Under ADR 0245 the registered context window is a planning reference. The
 worker uses the last accepted provider input count plus the newly projected
 messages, tool exchanges, Exposure Entries and media. It counts replayed
 reasoning once. Without a usable count or after a prefix, model, route or
@@ -277,8 +277,13 @@ summary, because earlier projection changes may already have removed
 events. Message-read and inference coverage, semantic and authorization read
 journals, and pending execution state are kept outside the projection, so
 compaction cannot make an unread source look read or forget a revoked
-dependency. The journal is internal; it is deleted with its Run and is not
-exposed through the public API. The inspection API returns each history event
+dependency. The journal is internal. Its lifecycle and highest committed sequence
+survive removal of the raw events (ADR 0243). Terminal Runs close the journal.
+Active Runs, unfinished Subnode ranges and unsettled Work Queue checks retain
+their evidence. For an Expired or Erased journal, Journal Query, journal_search
+and journal_read return a non-retryable `journal_expired` error. Execution
+inspection returns HTTP 410 with code `journal_expired` when provider activity
+is no longer available. For retained events the inspection API returns each history event
 with its `seq`, the `journal` cursor and any `execution_summary`.
 
 Every Agent uses Context Recovery. An immutable `context_policy` can override

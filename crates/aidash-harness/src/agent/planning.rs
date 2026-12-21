@@ -1,4 +1,4 @@
-//! ADR 0227. A measurement is reusable only for an unchanged prefix.
+//! ADR 0245. A measurement is reusable only for an unchanged prefix.
 use super::media_history::Selection;
 use aidash_domain::{
 	context::{

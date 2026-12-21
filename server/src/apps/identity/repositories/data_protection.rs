@@ -10,7 +10,7 @@ use reinhardt::db::{
 	orm::{Model, execution::convert_values},
 };
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 	types::{BinOper, PgBinOper},
 };
 
@@ -402,6 +402,14 @@ pub(crate) async fn record_plan_connection(store: &Store, context: &Context) -> 
 	let Some(run) = context.run else {
 		return Err(Error::Forbidden);
 	};
+	crate::database::labels::work(
+		"plan_disclosure",
+		record_plan_disclosure(store, context, run),
+	)
+	.await
+}
+
+async fn record_plan_disclosure(store: &Store, context: &Context, run: uuid::Uuid) -> Result<()> {
 	let scope = store.run_tenancy(run).await?;
 	let mut tx = store
 		.control_pool
@@ -409,12 +417,21 @@ pub(crate) async fn record_plan_connection(store: &Store, context: &Context) -> 
 		.await?
 		.into_executor()
 		.await?;
-	// Serialize concurrent calls of the same Run so the disclosure is recorded once.
+	// Serialize concurrent calls of the same Run so the disclosure is recorded
+	// once. A lock on the Run row would wait behind any session holding that
+	// row, such as a memory job's foreign-key check, while this call runs
+	// inside the provider request that session may be waiting for (#1823).
+	let (sql, values) = Query::select()
+		.expr(SimpleExpr::CustomWithExpr(
+			"pg_advisory_xact_lock(hashtextextended(?, 0))".into(),
+			vec![Expr::value(format!("plan-disclosure:{run}")).into()],
+		))
+		.build(PostgresQueryBuilder);
+	tx.execute(&sql, convert_values(values)).await?;
 	let (sql, values) = Query::select()
 		.columns(["id", "task_id", "thread_id", "home_node", "node"].map(Alias::new))
 		.from(Alias::new("task_executions"))
 		.and_where(Expr::col("id").eq(Expr::value(run)))
-		.lock(reinhardt::query::LockType::Update)
 		.build(PostgresQueryBuilder);
 	let row = tx
 		.fetch_optional(&sql, convert_values(values))
@@ -433,9 +450,9 @@ pub(crate) async fn record_plan_connection(store: &Store, context: &Context) -> 
 		.get("node")
 		.map_err(reinhardt::core::exception::Error::from)?;
 	let local = aidash_domain::nodes::is_home(&home, store.deployment.as_str(), &node);
-	let (sql, values) = Query::select()
+	let (sql, values) = crate::apps::execution::models::event_records::readable(tx.as_mut())
+		.await?
 		.column(Alias::new("id"))
-		.from(Alias::new("events"))
 		.and_where(Expr::col("kind").eq(Expr::value("execution.plan_connection_used")))
 		.and_where(
 			Expr::col("data")

@@ -3,12 +3,13 @@ use crate::{Error, Result};
 use aidash_application::ports::memory::MemoryRecovery;
 use aidash_domain::memory::{
 	Unit,
+	documents::SourceRevocationKind,
 	recovery::{Fence, Ledger},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
-	fs::{File, OpenOptions},
+	fs::{File, OpenOptions, TryLockError},
 	io::{Read, Write},
 	path::{Path, PathBuf},
 };
@@ -73,6 +74,17 @@ impl FileRecovery {
 		}
 		let file = self.lock_file()?;
 		file.try_lock().map_err(|_| Error::SemanticUnavailable)?;
+		Ok(file)
+	}
+	// A serving transaction may already hold SQL locks. Competing with
+	// restore or another publication must release them before retry. The
+	// management paths can still wait before taking database ownership.
+	fn serving_lock(&self) -> Result<File> {
+		let file = self.lock_file()?;
+		file.try_lock().map_err(|error| match error {
+			TryLockError::WouldBlock => Error::MemoryClosed,
+			TryLockError::Error(error) => storage_error(error),
+		})?;
 		Ok(file)
 	}
 	pub fn load(&self) -> Result<Ledger> {
@@ -220,9 +232,7 @@ impl MemoryRecovery for FileRecovery {
 		// they end by themselves (ADR 0083), so they answer `MemoryClosed`
 		// and a Run waits for them (ADR 0129). A ledger that cannot be read is
 		// not something time fixes.
-		let _guard = self
-			.lock()
-			.map_err(|_| aidash_application::Error::MemoryClosed)?;
+		let _guard = self.serving_lock()?;
 		let ledger = self
 			.load_locked()
 			.map_err(|_| aidash_application::Error::SemanticUnavailable)?;
@@ -233,14 +243,49 @@ impl MemoryRecovery for FileRecovery {
 		}
 		Ok(())
 	}
+	fn withdrawals(
+		&self,
+		source: uuid::Uuid,
+	) -> aidash_application::Result<Vec<SourceRevocationKind>> {
+		let _guard = self.lock()?;
+		let mut ledger = self.load_locked()?;
+		self.require_publication(ledger.epoch)?;
+		if ledger.restoring {
+			return Err(aidash_application::Error::MemoryClosed);
+		}
+		Ok(ledger.withdrawals.remove(&source).unwrap_or_default())
+	}
+	async fn withdraw(
+		&self,
+		source: uuid::Uuid,
+		prior: &[SourceRevocationKind],
+		kind: &SourceRevocationKind,
+	) -> aidash_application::Result<()> {
+		let _guard = self.waiting_lock().await?;
+		let mut ledger = self.load_locked()?;
+		self.require_publication(ledger.epoch)?;
+		if ledger.restoring {
+			return Err(aidash_application::Error::MemoryClosed);
+		}
+		let log = ledger.withdrawals.entry(source).or_default();
+		if log.as_slice() != prior {
+			// Retry of an uncertain SQL commit can only replay the identical operation.
+			if log.split_last() == Some((kind, prior)) {
+				return Ok(());
+			}
+			return Err(aidash_application::Error::MemoryClosed);
+		}
+		log.push(kind.clone());
+		ledger.validate(&self.home)?;
+		atomic_write(&self.directory.join("ledger.cbor"), &ledger)?;
+		Ok(())
+	}
 	fn epoch(&self) -> aidash_application::Result<uuid::Uuid> {
 		let _guard = self.lock()?;
 		Ok(self.load_locked()?.epoch)
 	}
 	fn require_current(&self, unit: &Unit) -> aidash_application::Result<()> {
-		let _guard = self
-			.lock()
-			.map_err(|_| aidash_application::Error::MemoryClosed)?;
+		let _guard = self.serving_lock()?;
 		let ledger = self
 			.load_locked()
 			.map_err(|_| aidash_application::Error::SemanticUnavailable)?;
@@ -262,8 +307,9 @@ impl MemoryRecovery for FileRecovery {
 		Ok(())
 	}
 	async fn observe_many(&self, units: &[Unit]) -> aidash_application::Result<()> {
+		let guard = self.serving_lock()?;
+		let held = std::time::Instant::now();
 		let result: Result<()> = async {
-			let _guard = self.waiting_lock().await?;
 			let ledger = self.load_locked()?;
 			self.require_publication(ledger.epoch)
 				.map_err(|_| Error::MemoryClosed)?;
@@ -273,6 +319,14 @@ impl MemoryRecovery for FileRecovery {
 			self.publish_locked(&ledger, units).await
 		}
 		.await;
+		drop(guard);
+		tracing::debug!(
+			target: "aidash::memory_recovery",
+			ledger_hold_us = held.elapsed().as_micros() as u64,
+			units = units.len(),
+			published = result.is_ok(),
+			"memory publication finished"
+		);
 		result.map_err(Into::into)
 	}
 }
@@ -349,11 +403,17 @@ pub(crate) fn atomic_write<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 	file.write_all(&Sha256::digest(&data))
 		.map_err(storage_error)?;
 	file.write_all(&data).map_err(storage_error)?;
+	let sync = std::time::Instant::now();
 	file.sync_all().map_err(storage_error)?;
 	std::fs::rename(&temporary, path).map_err(storage_error)?;
 	File::open(parent)
 		.and_then(|directory| directory.sync_all())
 		.map_err(storage_error)?;
 	drop(pending);
+	tracing::debug!(
+		target: "aidash::memory_recovery",
+		sync_rename_us = sync.elapsed().as_micros() as u64,
+		"synced recovery file and directory"
+	);
 	Ok(())
 }

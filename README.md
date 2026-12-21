@@ -364,6 +364,16 @@ Nodes of one Tenant reach each other under the Tenant's policy (`node.use`) and 
 
 `manage server` runs the API, outbox publisher and domain-event consumer. All roles publish durable Run activations, while only `manage worker` and `manage serve` pull from the shared activation consumer. Workers run without the management HTTP listener. `AIDASH_WORKER_SLOTS` (default 64) is an upper bound on execution slots; how many steps run at once comes from Step Admission against the Work database pool, and startup logs it (ADR 0153). Set `AIDASH_PROBE_LISTEN` to enable the separate health probe listener. `manage serve` runs both roles. Provision the activation stream once with `aidash activation-provision` using NATS operator credentials and the same Node/namespace settings; runtime credentials do not create it by default. Broker outages retain database recovery. See [worker activation operations](docs/operations/worker-activation.md) for permissions, deadlines, diagnostics and verification. To exercise recovery, stop a **worker** process while leaving its server, PostgreSQL and NATS running, then restart it with the same configuration. The lease expires after 30 seconds. Task and run IDs remain stable.
 
+The `worker step timings` log records the lease claim (`lease_ms`) and the
+subsequent step (`step_ms`) separately. The claim excludes broker idle time
+and acknowledgement. Within a step, compare `context_build_ms`,
+`read_recheck_ms`, `model_call_ms` and `tool_call_ms`. Overlapping calls
+of the same kind count once toward elapsed time. Different phases can overlap
+and leave other work unmeasured, so their sum can differ from `step_ms`.
+Use `model_calls` and `tool_calls` to distinguish fast calls from no calls.
+A step without a model call includes `no_model_reason`. The Run and Tenant
+are on the worker span. The timings contain no prompts or tool arguments.
+
 ## Tools and coordination
 
 Every Agent retains `workspace_read` and `human_request`. The other Built-in tools are included by default and can be removed through `remove_default`. Cluster coordinators must retain `task_create`, `task_delegate` and `agent_discover`. The model's final text completes its task and publishes a final artifact. A coordinator must wait for its subtasks and synthesize their artifacts. Unresolved children require an explicit, audited abandonment before the parent can finish.

@@ -1,4 +1,4 @@
-//! Process-wide working-memory and disk-spool budgets (ADR 0228, ADR 0146, ADR 0153).
+//! Process-wide working-memory and disk-spool budgets (ADR 0246, ADR 0146, ADR 0153).
 //!
 //! Protects 1 GiB / 64-slot worker pods from concurrent OOM and `/tmp` exhaustion:
 //! - [`WorkingMemoryBudget`] bounds non-streaming working memory across all worker
@@ -32,7 +32,7 @@ pub const SPOOL_FILE_PREFIX: &str = "aidash-spool-";
 /// Sized for safe metadata loading and baseline step context inside a 1 GiB pod
 /// while leaving headroom for runtime overhead, streaming buffers (~128 KiB per
 /// active media stream target hypothesis), and concurrent auxiliary calls.
-/// Concrete values should be tuned from live cgroup/RSS measurements (ADR 0228).
+/// Concrete values should be tuned from live cgroup/RSS measurements (ADR 0246).
 pub const STEP_INITIAL_MEMORY_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Default process-wide working-memory budget (512 MiB) when neither
@@ -225,7 +225,7 @@ impl BudgetState {
 }
 
 /// Process-wide working-memory budget shared by Step Admission, auxiliary calls,
-/// streaming buffers, SSE assembly, and worker background jobs (ADR 0228).
+/// streaming buffers, SSE assembly, and worker background jobs (ADR 0246).
 #[derive(Debug)]
 pub struct WorkingMemoryBudget {
 	ceiling_bytes: u64,
@@ -654,7 +654,7 @@ fn detect_default_working_memory_bytes() -> u64 {
 }
 
 /// Process-wide disk-backed spool volume budget (`AIDASH_WORKER_SPOOL_DIR` &
-/// `AIDASH_WORKER_SPOOL_MAX_BYTES`, ADR 0228).
+/// `AIDASH_WORKER_SPOOL_MAX_BYTES`, ADR 0246).
 #[derive(Debug)]
 pub struct WorkerSpool {
 	dir: Option<PathBuf>,
@@ -1141,7 +1141,7 @@ pub struct CapturedSpoolRequest {
 }
 
 impl CapturedSpoolRequest {
-	/// Cross-worker Closing Extraction prefix lifetime (ADR 0126 / ADR 0228).
+	/// Cross-worker Closing Extraction prefix lifetime (ADR 0126 / ADR 0246).
 	pub const TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 	pub fn is_expired(&self, now: Instant) -> bool {

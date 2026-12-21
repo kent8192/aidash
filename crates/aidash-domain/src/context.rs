@@ -130,6 +130,9 @@ pub struct Context {
 		skip_serializing_if = "crate::projection::ProjectionVersion::is_original_native"
 	)]
 	pub native_revision: crate::projection::ProjectionVersion,
+	/// Immutable, local execution policy pinned alongside the rendering (ADR 0203).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub cache_pin: Option<crate::projection::rollout::Pin>,
 	/// Installed before activation and retained through every execution boundary.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub binding_snapshot: Option<Box<crate::registry::bindings::BindingSnapshot>>,
@@ -167,7 +170,10 @@ pub struct Context {
 	/// Source `(path, page)` pairs whose first reading must remain isolated
 	/// until the work queue releases this Participant (ADR 0211).
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
-	pub independent_pages: Vec<(String, u32)>,
+	pub independent_pages: Vec<(crate::media::MediaSourceRef, u32)>,
+	/// Unqualified pre-upgrade assignments remain isolated until the host resolves them.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub unresolved_independent_pages: Vec<(String, u32)>,
 	pub history: Vec<HistoryEntry>,
 	#[serde(default)]
 	pub journal: JournalCursor,
@@ -188,6 +194,10 @@ pub struct Context {
 	pub ineffective_summary: Option<String>,
 	pub usage: Option<ContextUsage>,
 	pub compactions: u32,
+	/// Intake is counted as a compaction for recovery, even if the result
+	/// has never been sent. Such an append cannot exempt an earlier prefix.
+	#[serde(default, skip_serializing_if = "is_zero_u32")]
+	pub intake_compactions: u32,
 	// Execution proof stays out of provider context and survives Jev history
 	// compaction, which may remove the tool events that established it.
 	pub message_read_coverage: BTreeMap<uuid::Uuid, MessageReadCoverage>,
@@ -247,6 +257,8 @@ struct StoredContext {
 	#[serde(default)]
 	native_revision: crate::projection::ProjectionVersion,
 	#[serde(default)]
+	cache_pin: Option<crate::projection::rollout::Pin>,
+	#[serde(default)]
 	binding_snapshot: Option<Box<crate::registry::bindings::BindingSnapshot>>,
 	#[serde(default)]
 	execution_summary: Option<Box<summary::ExecutionSummary>>,
@@ -270,7 +282,9 @@ struct StoredContext {
 	#[serde(default)]
 	accepted_page_images: Vec<crate::media::PageImageSelection>,
 	#[serde(default)]
-	independent_pages: Vec<(String, u32)>,
+	independent_pages: Vec<(crate::topology::EvidenceSource, u32)>,
+	#[serde(default)]
+	unresolved_independent_pages: Vec<(String, u32)>,
 	history: Vec<StoredHistory>,
 	#[serde(default)]
 	journal: Option<JournalCursor>,
@@ -292,6 +306,8 @@ struct StoredContext {
 	_legacy_estimate: Option<serde::de::IgnoredAny>,
 	usage: Option<ContextUsage>,
 	compactions: u32,
+	#[serde(default)]
+	intake_compactions: u32,
 	message_read_coverage: BTreeMap<uuid::Uuid, MessageReadCoverage>,
 	message_inference_coverage: BTreeMap<uuid::Uuid, MessageReadCoverage>,
 	#[serde(default)]
@@ -331,6 +347,20 @@ impl<'de> Deserialize<'de> for Context {
 	) -> std::result::Result<Self, D::Error> {
 		use serde::de::Error as _;
 		let stored = StoredContext::deserialize(deserializer)?;
+		use crate::projection::ProjectionVersion::{Native, NativeV4, NativeV5};
+		let valid = match (stored.native_revision, stored.cache_pin) {
+			(Native | NativeV4, None) => true,
+			(NativeV5, Some(pin)) => pin.features.rendering,
+			(NativeV4, Some(pin)) => {
+				!pin.task_state && !pin.features.rendering && pin.features != Default::default()
+			}
+			_ => false,
+		};
+		if !valid || stored.cache_pin.is_some_and(|pin| !pin.features.valid()) {
+			return Err(D::Error::custom(
+				"Native cache settings disagree with the pinned rendering",
+			));
+		}
 		let legacy = stored
 			.history
 			.iter()
@@ -386,12 +416,29 @@ impl<'de> Deserialize<'de> for Context {
 				));
 			}
 		};
+		let mut independent_pages = Vec::new();
+		let mut unresolved_independent_pages = stored.unresolved_independent_pages;
+		for (source, page) in stored.independent_pages {
+			use crate::topology::EvidenceSource;
+			match source {
+				EvidenceSource::Bound(target) => independent_pages.push((target, page)),
+				EvidenceSource::LegacyUnqualified(path) => {
+					if let Some(drive) = crate::media::MediaSourceRef::legacy_drive(&path) {
+						independent_pages.push((drive, page));
+					} else {
+						unresolved_independent_pages.push((path, page));
+					}
+				}
+				EvidenceSource::Input => return Err(D::Error::custom("unbound independent page")),
+			}
+		}
 		Ok(Self {
 			source_observation: stored.source_observation,
 			source_contributions: stored.source_contributions,
 			source_deliveries: stored.source_deliveries,
 			source_selections: stored.source_selections,
 			native_revision: stored.native_revision,
+			cache_pin: stored.cache_pin,
 			binding_snapshot: stored.binding_snapshot,
 			legacy_summary: stored.legacy_summary.unwrap_or_default(),
 			execution_summary: stored.execution_summary,
@@ -402,7 +449,8 @@ impl<'de> Deserialize<'de> for Context {
 			media_inferred_seq: stored.media_inferred_seq,
 			media_replay: stored.media_replay,
 			accepted_page_images: stored.accepted_page_images,
-			independent_pages: stored.independent_pages,
+			independent_pages,
+			unresolved_independent_pages,
 			history,
 			journal,
 			offload_reads: stored.offload_reads,
@@ -413,6 +461,7 @@ impl<'de> Deserialize<'de> for Context {
 			ineffective_summary: stored.ineffective_summary,
 			usage: stored.usage,
 			compactions: stored.compactions,
+			intake_compactions: stored.intake_compactions,
 			message_read_coverage: stored.message_read_coverage,
 			message_inference_coverage: stored.message_inference_coverage,
 			exposure: stored.exposure,
@@ -431,6 +480,10 @@ impl<'de> Deserialize<'de> for Context {
 }
 
 impl Context {
+	pub fn prefix_rewrites(&self) -> u64 {
+		u64::from(self.compactions.saturating_sub(self.intake_compactions))
+	}
+
 	/// Install a new Run's immutable rendering policy with its capabilities.
 	/// Loading or rechecking an existing binding never calls this.
 	pub fn admitted(
@@ -519,7 +572,7 @@ impl Context {
 
 	/// Whether this Run is currently confined to isolated first reading (ADR 0211).
 	pub fn is_independent_reading(&self) -> bool {
-		!self.independent_pages.is_empty()
+		!self.independent_pages.is_empty() || !self.unresolved_independent_pages.is_empty()
 	}
 
 	/// Whether `name` refers to `file_read` or `work_return` (never a provider tool)
@@ -1362,6 +1415,7 @@ pub mod sources;
 
 pub mod journal_export;
 pub mod journal_query;
+pub mod lifecycle;
 pub mod policy;
 pub mod recovery;
 pub mod summary;
@@ -1431,16 +1485,30 @@ mod independent_reading_tests {
 		let serialized = serde_json::to_value(&default).unwrap();
 		assert!(serialized.get("independent_pages").is_none());
 
-		let active = Context {
-			independent_pages: vec![("docs/scan.pdf".into(), 2)],
-			..Default::default()
-		};
-		assert!(active.is_independent_reading());
-		let stored = serde_json::to_value(&active).unwrap();
-		assert_eq!(stored["independent_pages"], json!([["docs/scan.pdf", 2]]));
-
+		let mut stored = serialized;
+		stored["independent_pages"] = json!([
+			["docs/scan.pdf", 2],
+			["Drive able-oak-abcd1234:/docs/book.pdf", 3]
+		]);
 		let decoded: Context = serde_json::from_value(stored).unwrap();
-		assert_eq!(decoded.independent_pages, vec![("docs/scan.pdf".into(), 2)]);
+		assert!(decoded.is_independent_reading());
+		assert_eq!(
+			decoded.unresolved_independent_pages,
+			vec![("docs/scan.pdf".into(), 2)]
+		);
+		assert_eq!(
+			decoded.independent_pages,
+			vec![(
+				crate::media::MediaSourceRef::drive("able-oak-abcd1234", "docs/book.pdf").unwrap(),
+				3
+			)]
+		);
+		let again: Context = serde_json::from_value(json!(decoded)).unwrap();
+		assert_eq!(again.independent_pages, decoded.independent_pages);
+		assert_eq!(
+			again.unresolved_independent_pages,
+			decoded.unresolved_independent_pages
+		);
 	}
 
 	#[test]
@@ -1465,7 +1533,10 @@ mod independent_reading_tests {
 			version: "1.0.0".into(),
 		};
 		let mut context = Context {
-			independent_pages: vec![("docs/scan.pdf".into(), 1)],
+			independent_pages: vec![(
+				crate::media::MediaSourceRef::drive("able-oak-abcd1234", "docs/scan.pdf").unwrap(),
+				1,
+			)],
 			legacy_summary: "prior reader summary".into(),
 			run_message_summary: "other participant said hi".into(),
 			run_message_summary_seq: 3,

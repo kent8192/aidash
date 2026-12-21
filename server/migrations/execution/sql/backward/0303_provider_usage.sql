@@ -1,6 +1,6 @@
 SET LOCAL aidash.scope = 'deployment';
 -- Rollback precondition: every Usage Record still carries its Request Estimate.
--- Records written after ADR 0227 have none, and restoring NOT NULL would
+-- Records written after ADR 0245 have none, and restoring NOT NULL would
 -- require synthesizing estimates or deleting billing rows. This read-only
 -- guard refuses the rollback instead. inference_usage forces row-level
 -- security (0043), so the owner counts every Tenant's records only inside

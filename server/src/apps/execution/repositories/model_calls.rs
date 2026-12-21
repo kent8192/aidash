@@ -196,6 +196,11 @@ pub(crate) struct Auxiliary<'a> {
 pub(crate) struct Attempt {
 	pub id: Uuid,
 	pub call: Uuid,
+	pub run: Option<Uuid>,
+	pub purpose: Purpose,
+	tenant: String,
+	deadline: chrono::DateTime<chrono::Utc>,
+	usage: UsageDispatch,
 }
 
 pub(crate) async fn start_auxiliary(
@@ -244,23 +249,72 @@ pub(crate) async fn start_auxiliary(
 			.map(|route| route.tag.clone()),
 		cache_identity: request.cache_identity(),
 	};
-	InferenceUsage::insert_dispatch(tx, owner.tenant.clone(), run, Some(call), &usage).await?;
 	let deadline = chrono::Utc::now()
 		+ chrono::TimeDelta::from_std(timeout)
 			.map_err(|_| Error::Invalid("model call timeout is out of range".into()))?
 		+ chrono::TimeDelta::minutes(1);
-	native::query(
-		&Query::update()
-			.table(Alias::new("inference_usage"))
-			.value_expr(Alias::new("recovery_after"), Expr::value(deadline))
-			.value_expr("auxiliary_deployment", Expr::value(deployment.as_str()))
-			.and_where(Expr::col("attempt_id").eq(Expr::value(id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await?;
+	let attempt = Attempt {
+		id,
+		call,
+		run,
+		purpose,
+		tenant: owner.tenant.clone(),
+		deadline,
+		usage,
+	};
+	attempt.insert(tx, deployment).await?;
+	Ok(attempt)
+}
 
-	Ok(Attempt { id, call })
+impl Attempt {
+	async fn insert(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		deployment: &DeploymentId,
+	) -> Result<()> {
+		let id = self.usage.attempt;
+		let deadline = self.deadline;
+		InferenceUsage::insert_dispatch(
+			tx,
+			self.tenant.clone(),
+			self.run,
+			Some(self.call),
+			&self.usage,
+		)
+		.await?;
+		native::query(
+			&Query::update()
+				.table(Alias::new("inference_usage"))
+				.value_expr(Alias::new("recovery_after"), Expr::value(deadline))
+				.value_expr("auxiliary_deployment", Expr::value(deployment.as_str()))
+				.and_where(Expr::col("attempt_id").eq(Expr::value(id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await?;
+
+		Ok(())
+	}
+
+	pub(super) async fn retry(&mut self, store: &Store, scope: &TenancyScope) -> Result<()> {
+		let next = Uuid::new_v4();
+		self.usage.attempt = next;
+		self.usage.lease = next;
+		store
+			.control_pool
+			.atomic(scope, async |tx| {
+				let refused = UsageOutcome::Rejected {
+					class: "provider_refused".into(),
+				};
+				if !InferenceUsage::write_completion(tx, self.id, &refused).await? {
+					return Err(Error::Conflict("Plan attempt already settled".into()));
+				}
+				self.insert(tx, &store.deployment).await
+			})
+			.await?;
+		self.id = next;
+		Ok(())
+	}
 }
 
 /// Resume the same logical call while allocating a new physical attempt.
@@ -447,7 +501,7 @@ impl aidash_application::ports::ModelProvider for WorkbenchProvider {
 		use chrono::Utc;
 
 		let scope = TenancyScope::tenant(&self.tenant)?;
-		let (attempt, charge) = self
+		let (mut attempt, charge) = self
 			.store
 			.control_pool
 			.atomic(&scope, async |tx| {
@@ -481,9 +535,18 @@ impl aidash_application::ports::ModelProvider for WorkbenchProvider {
 				Ok((attempt, charge))
 			})
 			.await?;
+		let mut observation =
+			super::cache::Observation::new(&self.store, &scope, progress, &attempt, &request, None)
+				.await;
 		let result = tokio::time::timeout(
 			WORKBENCH_MODEL_TIMEOUT,
-			self.provider.infer(request, progress),
+			observation.infer(
+				&self.store,
+				&scope,
+				&mut attempt,
+				self.provider.as_ref(),
+				request,
+			),
 		)
 		.await
 		.unwrap_or_else(|_| {
@@ -494,6 +557,9 @@ impl aidash_application::ports::ModelProvider for WorkbenchProvider {
 			))
 		});
 		let usage = model_calls::usage(&result);
+		observation
+			.record(&self.store, &scope, reported(&usage))
+			.await;
 		self.store
 			.control_pool
 			.atomic(&scope, async |tx| {

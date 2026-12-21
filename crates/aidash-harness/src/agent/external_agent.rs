@@ -58,8 +58,13 @@ impl Executor<'_> {
 			.get_for_run(run, &agent.model.id, &agent.model.version)
 			.await?;
 		let config = run_model_config(run, entry.config)?;
-
-		let (request, evidence) = findings_request(run.id, &config, &evidence);
+		let cache_scope = if run.context.cache_features().model_calls {
+			Some(self.environment.cache_scope(run).await?)
+		} else {
+			None
+		};
+		let (mut request, evidence) = findings_request(run.id, &config, &evidence);
+		request.cache_scope = cache_scope;
 		let (findings, _) = self
 			.infer_auxiliary(
 				run,
@@ -69,6 +74,7 @@ impl Executor<'_> {
 					reference: &agent.model,
 					config,
 					request,
+					window: None,
 					purpose: Purpose::MemoryRole,
 					harness_contract: agent.harness_contract,
 					retry_key: Some(format!("external-agent-findings:{}", target.exchange_id)),

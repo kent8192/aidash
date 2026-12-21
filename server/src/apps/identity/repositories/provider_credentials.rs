@@ -88,6 +88,27 @@ impl Repository for NativeRepository {
 		rows.into_iter().map(contract).collect()
 	}
 }
+/// Page metadata under the caller's live policy and credential lease.
+/// This is a single ordered read. Mutations retain the repository's
+/// exclusive Tenant lock across their read, change and lifecycle event.
+pub(crate) async fn list_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	offset: usize,
+	limit: usize,
+) -> Result<Vec<ProviderCredential>> {
+	let rows = Record::objects()
+		.filter(Record::field_tenant().eq(tenant))
+		.order_by(&["created_at", "id"])
+		.offset(offset)
+		.limit(limit.clamp(1, 200))
+		.all_with_executor(tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)
+		.map_err(crate::Error::from)?;
+	rows.into_iter().map(contract).collect()
+}
+
 #[async_trait]
 impl Scope for NativeScope {
 	async fn get(&mut self, id: Uuid) -> Result<ProviderCredential> {
@@ -105,16 +126,7 @@ impl Scope for NativeScope {
 		)
 	}
 	async fn list(&mut self, offset: usize, limit: usize) -> Result<Vec<ProviderCredential>> {
-		let rows = Record::objects()
-			.filter(Record::field_tenant().eq(&self.tenant))
-			.order_by(&["created_at", "id"])
-			.offset(offset)
-			.limit(limit.clamp(1, 200))
-			.all_with_executor(self.tx.as_mut())
-			.await
-			.map_err(reinhardt::core::exception::Error::from)
-			.map_err(crate::Error::from)?;
-		rows.into_iter().map(contract).collect()
+		list_in(self.tx.as_mut(), &self.tenant, offset, limit).await
 	}
 	async fn count(&mut self) -> Result<usize> {
 		Ok(Record::objects()
@@ -664,6 +676,8 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 		if context.observation.is_some() {
 			return Err(Error::Forbidden);
 		}
+		// A provider request follows; no transaction of this task may wait on it.
+		crate::database::provider_io::require_no_transaction("provider credential resolve");
 		use aidash_application::provider_access::Source;
 		let policy = self.permit_source(context, endpoint, source).await?;
 		if let Source::Plan { provider } = source {

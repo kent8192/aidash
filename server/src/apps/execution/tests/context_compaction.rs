@@ -1,7 +1,7 @@
 //! Provider-driven compaction on long Runs against an msw model provider: arrival
 //! offload, the ~70% batch, the Summary Stage on the Agent's own model, repeated
 //! Journal reads, provider overflow recovery and reported usage
-//! (ADR 0010-staged, 0125, 0227).
+//! (ADR 0010-staged, 0125, 0245).
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 #[path = "support/fixtures.rs"]
 mod common;
@@ -298,7 +298,7 @@ impl LongRun {
 				run.phase(),
 				run.control,
 				run.state,
-				run.error
+				run.causes
 			);
 			worker.worker_once().await.unwrap();
 		}
@@ -326,7 +326,7 @@ impl LongRun {
 			run.recovery.context_reason,
 			Some(expected),
 			"{:?}",
-			run.error
+			run.causes
 		);
 		run
 	}

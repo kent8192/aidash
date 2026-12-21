@@ -1,7 +1,7 @@
 SET LOCAL aidash.scope = 'deployment';
 -- Rollback precondition: every model Definition stores a provider output
 -- maximum. The restored registry_model_output_spec rejects Keyless models
--- that leave it unknown (ADR 0227), so this read-only guard refuses the
+-- that leave it unknown (ADR 0245), so this read-only guard refuses the
 -- rollback instead of leaving rows the constraint no longer accepts.
 -- registry forces row-level security (0037), so the owner counts every
 -- Tenant's Definitions only inside the Deployment Scope.

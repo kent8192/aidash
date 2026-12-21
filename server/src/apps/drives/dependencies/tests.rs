@@ -141,7 +141,7 @@ impl Fixture {
 			.await
 			.unwrap();
 		let result = db::publish_checked(
-			access.tx.as_mut(),
+			access.tx.native_mut(),
 			&drive,
 			&grant,
 			&PublishBase::Paths(BTreeMap::from([(path.into(), base)])),
@@ -435,4 +435,77 @@ async fn pinned_reads_reject_recreation_absence_and_prefix_phantoms(
 		f.read(&seed, "result", false, false).await["status"],
 		"absent"
 	);
+}
+
+/// An absent file has no private work to dispatch. A page selector alone
+/// must not commit the step's transaction or require another Run grant.
+#[rstest::rstest]
+#[tokio::test]
+async fn absent_drive_page_keeps_the_original_step_lease(
+	#[from(test_database::database)] database: test_database::DatabaseFuture,
+) {
+	use crate::{apps::identity::services::execution::WorkerAuthority, database::native};
+	use reinhardt::query::{LockBehavior, LockType};
+	use std::sync::Arc;
+	use tokio::sync::RwLock;
+
+	let f = Fixture::new(database.await).await;
+	let seed = f.run().await;
+	let version = published(
+		f.publish(
+			&seed,
+			BaseVersion::New(NewFile::New),
+			"existing",
+			Some("a"),
+			Uuid::new_v4(),
+		)
+		.await,
+	);
+	let reader = f.run().await;
+	let mut lease = Access::begin(&f.store, &f.identity).await.unwrap();
+	// Use an unrelated row as a transaction marker. Reacquiring the same
+	// policy after an early commit would not recover this lock.
+	let marker = Query::select()
+		.column(Alias::new("size"))
+		.from(Alias::new("core_blobs"))
+		.and_where(Expr::col("tenant").eq("acme"))
+		.and_where(Expr::col("digest").eq("b".repeat(64)))
+		.lock(LockType::Update)
+		.lock_behavior(LockBehavior::Nowait)
+		.to_string(PostgresQueryBuilder);
+	let size: i64 = native::query_scalar(&marker)
+		.scalar_one(lease.tx.native_mut())
+		.await
+		.unwrap();
+	assert_eq!(size, 1);
+	let lease = Arc::new(RwLock::new(lease));
+	let worker = WorkerAuthority::with_local_lease(lease.clone());
+	let result = worker
+		.drive_tool(
+			&f.store,
+			&reader,
+			"file_read",
+			json!({"drive":{"node": f.node, "path":"missing.pdf"}, "representation":"page_image", "page":1}),
+			"absent-page",
+		)
+		.await;
+	let mut observer = f.database.begin_fixture().await;
+	let held: Result<i64> = native::query_scalar(&marker)
+		.scalar_one(&mut *observer)
+		.await;
+	observer.rollback().await.unwrap();
+	let error = held.unwrap_err();
+	assert!(error.has_database_code("55P03"), "{error:?}");
+	assert_eq!(
+		result.unwrap(),
+		json!({"status":"absent", "path":"missing.pdf", "version":version})
+	);
+	lease.write().await.suspend().await.unwrap();
+	let mut observer = f.database.begin_fixture().await;
+	let size: i64 = native::query_scalar(&marker)
+		.scalar_one(&mut *observer)
+		.await
+		.unwrap();
+	assert_eq!(size, 1);
+	observer.rollback().await.unwrap();
 }

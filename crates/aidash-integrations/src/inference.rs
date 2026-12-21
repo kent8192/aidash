@@ -18,6 +18,7 @@ use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use std::sync::Arc;
 
+mod cache;
 pub mod cache_salt;
 pub use cache_salt::{CacheSaltKey, CacheSaltKeys};
 mod provider_activity;
@@ -31,7 +32,7 @@ pub struct OpenRouterProvider {
 	pub context: Context,
 	/// This node's Cache Salt Keys; `None` rejects every salted request.
 	pub cache_salt: Option<CacheSaltKeys>,
-	/// Optional opener for streaming [`aidash_domain::media::MediaHandle`] parts (ADR 0228).
+	/// Optional opener for streaming [`aidash_domain::media::MediaHandle`] parts (ADR 0246).
 	pub media_opener: Option<Arc<dyn aidash_application::ports::execution::media::MediaOpener>>,
 }
 
@@ -465,7 +466,7 @@ pub fn salted_provider(
 	salted_provider_with_media(clients, config, access, context, cache_salt, None)
 }
 
-/// A salted provider wired with a [`MediaOpener`] for streaming media handles (ADR 0228).
+/// A salted provider wired with a [`MediaOpener`] for streaming media handles (ADR 0246).
 pub fn salted_provider_with_media(
 	clients: crate::keyless::Clients,
 	config: ModelConfig,

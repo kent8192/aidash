@@ -10,6 +10,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+aidash-runner-protocol.workspace = true
 x509-parser = "0.18"
 rcgen = { version = "0.14", optional = true }
 tokio-rustls = { version = "0.26", features = ["ring"], optional = true }
@@ -150,6 +151,6 @@ tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
 flate2 = "1"
 # HTTP fakes for adapter tests come from reinhardt-test's msw (Issue #1127).
-reinhardt-test = { git = "https://github.com/kent8192/reinhardt-web", rev = "b1941d9c2239319ce8cd93c1638b2fcee614fc27", default-features = false, features = [
+reinhardt-test = { git = "https://github.com/kent8192/reinhardt-web", rev = "4660a68ed59bd790103feca71786b834fe0a762e", default-features = false, features = [
   "msw",
 ] }

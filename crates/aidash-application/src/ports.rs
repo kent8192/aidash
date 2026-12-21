@@ -1,4 +1,5 @@
 //! Ports describe atomic business operations, not database query syntax.
+pub mod cache;
 use crate::tenancy::TenancyScope;
 use crate::{Result, authorization::Snapshot};
 use aidash_domain::policy::{Decision, Evaluation, PolicyBundle};
@@ -49,7 +50,7 @@ pub trait ModelCatalog: Send + Sync {
 }
 
 /// Sink receiving streamed request bytes for disk-backed Closing Extraction
-/// capture (ADR 0228). Implementations never retain the request body in RAM.
+/// capture (ADR 0246). Implementations never retain the request body in RAM.
 pub trait RequestCaptureSink: Send {
 	fn write_chunk(&mut self, bytes: &[u8]) -> Result<()>;
 	fn finish(self: Box<Self>) -> Result<()>;
@@ -59,6 +60,10 @@ pub trait RequestCaptureSink: Send {
 /// Receives sanitized Inference Progress while an adapter streams. `offer`
 /// never blocks inference; implementations coalesce or drop under pressure.
 pub trait InferenceProgressSink: Send + Sync {
+	/// Present only for an instrumented Native inference.
+	fn cache_probe(&self) -> Option<&cache::CacheProbe> {
+		None
+	}
 	fn offer(&self, progress: aidash_domain::provider::progress::InferenceProgress);
 
 	/// Optional capture of the body sent by the provider adapter. No transport
@@ -72,7 +77,7 @@ pub trait InferenceProgressSink: Send + Sync {
 	) {
 	}
 	/// Begin streaming a text-only Closing Extraction capture straight to disk
-	/// (ADR 0228). Returns `None` when disabled or when the disk spool is full
+	/// (ADR 0246). Returns `None` when disabled or when the disk spool is full
 	/// (spool exhaustion never fails ordinary inference).
 	fn begin_request_capture(
 		&self,
@@ -122,6 +127,18 @@ pub trait ModelProvider: Send + Sync {
 		request: aidash_domain::provider::ModelRequest,
 		progress: &dyn InferenceProgressSink,
 	) -> Result<aidash_domain::provider::ModelResponse>;
+
+	/// Issue at most one provider request for an admitted Inference Attempt.
+	/// A refreshed Plan credential returns the unsatisfied request to the
+	/// caller for a fresh admission after settling the refused attempt.
+	async fn infer_attempt(
+		&self,
+		request: aidash_domain::provider::ModelRequest,
+		progress: &dyn InferenceProgressSink,
+		_retry: &mut crate::model_calls::PlanRetry,
+	) -> Result<aidash_domain::provider::ModelResponse> {
+		self.infer(request, progress).await
+	}
 }
 
 /// Resolve a named credential at use time so rotation does not require a restart.
@@ -222,7 +239,7 @@ pub trait ExecutionRecoveryStore: Send + Sync {
 		run: &aidash_domain::Run,
 		token: uuid::Uuid,
 		reason: &str,
-		event: &str,
+		event: crate::recovery::Pause,
 		refusal: Option<&aidash_domain::tool::AuthorityRefusal>,
 	) -> Result<()>;
 	async fn pause_semantic(

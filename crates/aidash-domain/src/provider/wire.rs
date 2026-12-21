@@ -1,5 +1,5 @@
 //! Single-source streaming wire-body framing for Chat Completions,
-//! ChatGPT Plan Responses, and OpenRouter Responses (ADR 0228).
+//! ChatGPT Plan Responses, and OpenRouter Responses (ADR 0246).
 //!
 //! Emits ordered [`WireSegment`]s with exact UTF-8 JSON bytes around typed
 //! media slots, so `Content-Length` and the streamed HTTP body are always

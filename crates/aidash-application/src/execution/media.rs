@@ -309,7 +309,7 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 					return Err(Error::Invalid("run media input size changed".into()));
 				}
 				// Validate only the 12-byte magic header signature and metadata
-				// without loading full attachment bytes into worker memory (ADR 0228).
+				// without loading full attachment bytes into worker memory (ADR 0246).
 				aidash_domain::provider::validate_media_header(&meta.media_type, &meta.header)?;
 				if !aidash_domain::media::valid_sha256_hex(&meta.sha256) {
 					return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
@@ -381,7 +381,7 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 		let attachments = scope.attachments(thread, *id).await?;
 		// Admit whole messages. Image count and route limits apply to the
 		// combined, rendered batch. Media bytes stream under the process-wide
-		// working-memory budget rather than per-step MEDIA_MEMORY_BYTES (ADR 0228).
+		// working-memory budget rather than per-step MEDIA_MEMORY_BYTES (ADR 0246).
 		let old_len = accepted.len();
 		for attachment in attachments {
 			if attachment.size_bytes != attachment.content.len() as i64 {
@@ -540,7 +540,7 @@ fn select_renditions(
 /// current execution authority. A request of page images alone, the Run's own
 /// evidence, needs no file access (ADR 0053).
 ///
-/// Per-step `MEDIA_MEMORY_BYTES` (256 MiB) is retired under ADR 0228: media
+/// Per-step `MEDIA_MEMORY_BYTES` (256 MiB) is retired under ADR 0246: media
 /// stream from reopenable [`aidash_domain::media::MediaHandle`]s under the
 /// process-wide working-memory and disk-spool budgets.
 pub async fn selected(
@@ -559,7 +559,7 @@ pub async fn selected(
 		|| selections.iter().any(|selection| {
 			matches!(selection, ModelMedia::File(_))
 				|| matches!(selection, ModelMedia::PageImage(page)
-					if page.drive_entry.is_none() && page.reference_document.is_none())
+					if matches!(page.origin,aidash_domain::media::PageImageOrigin::Reference{..}))
 		}) {
 		scope.current_files().await?
 	} else {
@@ -633,23 +633,23 @@ pub async fn selected(
 				// The page shows a Reference file only while the Run can still
 				// read it, and a Reference Document only to Runs of its Agent
 				// version; a Drive source is checked by the scope (#1168).
-				let readable = match (&selection.reference_document, selection.drive_entry) {
-					(Some(source), _) => {
+				use aidash_domain::media::PageImageOrigin::*;
+				let readable = match &selection.origin {
+					ReferenceDocument { source, .. } => {
 						scope
 							.reference_document_readable(source, &selection.source_digest)
 							.await?
 					}
-					(None, Some(_)) => true,
-					(None, None) if selection.thread_attachment.is_some() => true,
-					(None, None) => files
+					Drive { .. } | ThreadAttachment { .. } => true,
+					Reference { path } => files
 						.iter()
-						.any(|file| file.digest == selection.source_digest),
+						.any(|file| file.path == *path && file.digest == selection.source_digest),
 				};
 				if !readable {
 					return Err(Error::NotFound("file unavailable".into()));
 				}
 				let bytes = scope.page_image(selection).await?;
-				let path = &selection.source_path;
+				let path = selection.origin.source_ref();
 				let page = selection.page;
 				let label = match selection.visual.as_ref() {
 					Some(visual) if let Some(sheet) = &visual.sheet => match &visual.cell_range {
@@ -695,7 +695,7 @@ pub fn limits(model: &ModelConfig) -> MediaLimits {
 		images: model
 			.max_images_per_request
 			.map_or(usize::MAX, |cap| cap as usize),
-		// Per-step MEDIA_MEMORY_BYTES (256 MiB) is retired by ADR 0228;
+		// Per-step MEDIA_MEMORY_BYTES (256 MiB) is retired by ADR 0246;
 		// streaming memory is bounded process-wide by WorkingMemoryBudget.
 		bytes: usize::MAX,
 	}

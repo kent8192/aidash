@@ -1,5 +1,5 @@
 //! Reopenable `MediaOpener` backed by `BlobStore`, DB, Execution Pod, and the
-//! disk-backed worker spool (`AIDASH_WORKER_SPOOL_DIR`, ADR 0228).
+//! disk-backed worker spool (`AIDASH_WORKER_SPOOL_DIR`, ADR 0246).
 //!
 //! Enforces H6 per storage source:
 //! - Direct 1-pass streaming is allowed ONLY when

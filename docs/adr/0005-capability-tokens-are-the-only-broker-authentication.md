@@ -26,7 +26,7 @@ Implemented in #151: bootstrap tags broker service accounts and an IAM deny poli
 
 ## Amendment (2026-12-19, #1933)
 
-[ADR 0227](0227-provider-responses-are-the-only-context-and-output-limits.md) updates Broker Capability Token output limits **for generative inference (`Chat` / `Responses`) only** and adds normalized rejection classification:
+[ADR 0245](0245-provider-responses-are-the-only-context-and-output-limits.md) updates Broker Capability Token output limits **for generative inference (`Chat` / `Responses`) only** and adds normalized rejection classification:
 
 | Operation                               | Output-limit claim & wire rule                                                                                                                                                                                                      |
 | --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

@@ -4,6 +4,8 @@ status: accepted
 
 # Compaction offloads to the Context Journal, and no model decides what is kept
 
+Amended by ADR 0221 (2026-12-15, #1733): a summary is the Run's own output; its provenance is the Run Inputs of the sources it shows, and no source outside them is rechecked.
+
 Decided on 2026-11-10 for #850. A live comparison of 340 Runs on 2026-11-07 found that a compaction Decider did not raise task completion. Jev with `compaction.keep/1`, the built-in configuration, passed 29 % of four recovery tasks. Recency with `compaction.fit/1` passed 69 %, Jev with `fit/1` 63 %, Clef with `fit/1` 61 % and a fixed rule 54 %. The same window on the `calibrated` estimator passed 11 of 12 Runs without compacting at all, because `bytes` counted about 4.6 times the provider-reported tokens. No surveyed harness defaults to an external pruning judge, and summaries alone lose recall that a retrievable original keeps (MemGPT, Hermes, LongMemEval).
 
 We removed compaction from the decision layer and rebuilt it in four layers. Nothing leaves the Context Journal:
@@ -105,7 +107,7 @@ For example, assume a provider maximum output of 128,000 tokens, no media or ove
 
 ## Amendment (2026-12-19, #1933)
 
-[ADR 0227](0227-provider-responses-are-the-only-context-and-output-limits.md) retires Reply Room, the Reply Room table above, Summary Stage output-limit addition (`fit_output`) and inference Request Estimates:
+[ADR 0245](0245-provider-responses-are-the-only-context-and-output-limits.md) retires Reply Room, the Reply Room table above, Summary Stage output-limit addition (`fit_output`) and inference Request Estimates:
 
 - Registered Context Window is a local planning reference (never blocking dispatch); Compaction Threshold (`Automatic = min(400_000, window)`, `Maximum = window`, `Custom = 1..=window`) is a soft input-token trigger firing when planned input `> threshold` (targeting `offload_target = 70%` without dropping protected items or repeating futile auto-summaries on an unchanged projection).
 - Proactive compaction anchors on optional `reported.input_tokens` plus newly added projection delta (lightweight fallback when absent/invalidated) and falls through to ordinary inference if no candidate exists.

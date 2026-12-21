@@ -208,7 +208,7 @@ pub enum ReasoningEffort {
 #[serde(deny_unknown_fields)]
 pub struct MediaRouteEvidence {
 	/// Administrator's time-bounded verification that the OpenRouter account
-	/// and this route honor the context-compression opt-out (ADR 0227).
+	/// and this route honor the context-compression opt-out (ADR 0245).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub compression_opt_out: Option<String>,
 	/// A leaf endpoint tag: no other endpoint tag may be nested under it.

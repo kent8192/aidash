@@ -1,4 +1,4 @@
-//! Lightweight, reopenable media handle carried in `ModelRequest` (ADR 0228).
+//! Lightweight, reopenable media handle carried in `ModelRequest` (ADR 0246).
 //!
 //! Replaces raw `Vec<u8>` and full base64 `String` payloads inside inference
 //! requests so worker heap usage is decoupled from media file size.
@@ -40,7 +40,7 @@ pub enum MediaSource {
 	///
 	/// Direct one-pass streaming is allowed ONLY when `immutable_verified` is
 	/// `true`, meaning the backing store guarantees immutable object identity,
-	/// Tenant isolation, exact length, and verified SHA-256 on read (ADR 0228).
+	/// Tenant isolation, exact length, and verified SHA-256 on read (ADR 0246).
 	BlobStore {
 		selection: ModelMedia,
 		#[serde(default)]
@@ -112,7 +112,7 @@ impl MediaHandle {
 		encoded_base64_len(self.size_bytes)
 	}
 
-	/// Whether ADR 0228 requires copying to the disk-backed worker spool and
+	/// Whether ADR 0246 requires copying to the disk-backed worker spool and
 	/// verifying exact byte length and SHA-256 BEFORE sending any byte upstream.
 	pub fn requires_pre_egress_spool(&self) -> bool {
 		!matches!(

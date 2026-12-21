@@ -951,13 +951,12 @@ fn a_text_only_model_gets_the_description_of_an_image_not_an_error(mut model: Mo
 fn page(source_digest: String) -> ModelMedia {
 	ModelMedia::PageImage(aidash_domain::media::PageImageSelection {
 		visual: None,
-		thread_attachment: None,
 		page_image: "c".repeat(64),
 		page: 3,
-		source_path: "references/book.pdf".into(),
+		origin: aidash_domain::media::PageImageOrigin::Reference {
+			path: "references/book.pdf".into(),
+		},
 		source_digest,
-		drive_entry: None,
-		reference_document: None,
 	})
 }
 
@@ -965,6 +964,7 @@ fn page(source_digest: String) -> ModelMedia {
 #[tokio::test]
 async fn a_page_image_of_a_bound_reference_is_sent_as_a_labelled_png(mut file_scope: FileScope) {
 	let source = file_scope.files[0].digest.clone();
+	file_scope.files[0].path = "references/book.pdf".into();
 	let output = selected(&mut file_scope, &[page(source)]).await.unwrap();
 	assert_eq!(
 		parts(&output),
@@ -983,18 +983,24 @@ async fn a_reference_document_page_is_sent_only_to_runs_of_its_agent_version(
 	let ModelMedia::PageImage(mut page) = page("b".repeat(64)) else {
 		unreachable!()
 	};
-	page.reference_document = Some(aidash_domain::media::ReferenceDocumentSource {
-		agent_id: "other".into(),
-		agent_version: "1.0.0".into(),
-	});
+	page.origin = aidash_domain::media::PageImageOrigin::ReferenceDocument {
+		path: "references/book.pdf".into(),
+		source: aidash_domain::media::ReferenceDocumentSource {
+			agent_id: "other".into(),
+			agent_version: "1.0.0".into(),
+		},
+	};
 	let error = selected(&mut file_scope, &[ModelMedia::PageImage(page.clone())])
 		.await
 		.unwrap_err();
 	assert!(matches!(error, Error::NotFound(_)), "{error:?}");
-	page.reference_document = Some(aidash_domain::media::ReferenceDocumentSource {
-		agent_id: "research".into(),
-		agent_version: "1.0.0".into(),
-	});
+	page.origin = aidash_domain::media::PageImageOrigin::ReferenceDocument {
+		path: "references/book.pdf".into(),
+		source: aidash_domain::media::ReferenceDocumentSource {
+			agent_id: "research".into(),
+			agent_version: "1.0.0".into(),
+		},
+	};
 	// The right Agent version, but a page of an original none of its
 	// Reference Documents has.
 	let mut foreign = page.clone();
@@ -1049,7 +1055,7 @@ async fn per_step_media_memory_bytes_cap_is_retired_under_streaming_handles(
 	file_scope.files[0].size = 256 * 1024 * 1024 + 1;
 	let selections = [selection(&file_scope, id(1))];
 
-	// Act: per-step MEDIA_MEMORY_BYTES is retired by ADR 0228.
+	// Act: per-step MEDIA_MEMORY_BYTES is retired by ADR 0246.
 	let parts = selected(&mut file_scope, &selections).await.unwrap();
 
 	// Assert: selection succeeds without MEDIA_MEMORY refusal.

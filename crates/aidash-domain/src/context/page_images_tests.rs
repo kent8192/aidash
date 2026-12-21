@@ -13,13 +13,10 @@ use serde_json::json;
 fn page(path: &str, page: u32, source_digest: &str, page_image: &str) -> PageImageSelection {
 	PageImageSelection {
 		visual: None,
-		thread_attachment: None,
 		page_image: page_image.into(),
 		page,
-		source_path: path.into(),
+		origin: crate::media::PageImageOrigin::Reference { path: path.into() },
 		source_digest: source_digest.into(),
-		drive_entry: None,
-		reference_document: None,
 	}
 }
 
@@ -31,12 +28,16 @@ fn push_page_tool(context: &mut Context, call_id: &str, selection: PageImageSele
 		calls: vec![call_id.into()],
 		reasoning: None,
 	});
-	let name = format!("Page {} of {}", selection.page, selection.source_path);
+	let name = format!(
+		"Page {} of {}",
+		selection.page,
+		selection.origin.source_ref()
+	);
 	context.push(ContextEvent::Tool {
 		call: ToolCall {
 			id: call_id.into(),
 			name: "file_read".into(),
-			arguments: json!({"path": selection.source_path, "page": selection.page, "representation": "page_image"}),
+			arguments: json!({"path": selection.origin.source_ref(), "page": selection.page, "representation": "page_image"}),
 		},
 		result: json!({"status": "completed"}),
 		media: Some(Box::new(MediaReference {

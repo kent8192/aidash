@@ -6,7 +6,7 @@ status: proposed
 
 Proposed on 2026-12-19 for [#1958](https://github.com/kent8192/aidash/issues/1958)
 and its [M4 review](https://github.com/kent8192/aidash/issues/1958#issuecomment-7863856235).
-This specifies Layer 2 of [ADR 0228](0228-worker-inference-streams-media-under-a-process-wide-memory-budget.md).
+This specifies Layer 2 of [ADR 0246](0246-worker-inference-streams-media-under-a-process-wide-memory-budget.md).
 
 ## Decision
 
@@ -21,7 +21,7 @@ Otherwise prefer inline. Stage only when the exact encoded request exceeds
 a documented transport limit or the provider explicitly rejects its size.
 Use the same approved route. Never change provider, model, grant or
 protection level to make the item fit. A file still consumes model context.
-Keep [ADR 0227](0227-provider-responses-are-the-only-context-and-output-limits.md)'s
+Keep [ADR 0245](0245-provider-responses-are-the-only-context-and-output-limits.md)'s
 recovery budget and distinction between payload, Broker and context errors.
 Neither a token estimate nor an upload failure proves Context Overflow.
 
@@ -97,7 +97,7 @@ Pin a single endpoint for file use and disable upstream fallbacks.
    distinguishes processing, ready, missing, failed and unknown. Only the
    wire encoder resolves Ready into a media part. Stream directly from
    `BlobStore` only with immutable, verified reads. Otherwise verify length
-   and SHA-256 in ADR 0228's disk spool before egress, including DB-inline
+   and SHA-256 in ADR 0246's disk spool before egress, including DB-inline
    and transcoded inputs. Use bounded chunks, exact lengths and verified
    offsets. Abort on short reads. Separate upload stall and processing
    deadlines and release buffers before waiting.
@@ -231,7 +231,7 @@ outcomes follow ordinary inference recovery. Never re-upload past source
 retention expiry or substitute a changed version.
 
 If neither authorized representation works, record **Media Omission** with
-the reason in place for optional Agent media. Preserve ADR 0227's ordered
+the reason in place for optional Agent media. Preserve ADR 0245's ordered
 prefix, reread guard and permanent omission through pending reconstruction.
 Human-sent media retain Deferred Media and delivery guarantees. A forbidden
 Run or route still stops, and unavailable authority waits for confirmation.

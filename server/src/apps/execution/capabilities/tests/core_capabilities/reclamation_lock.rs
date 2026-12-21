@@ -96,3 +96,94 @@ async fn locked_blob_does_not_stop_reclamation_of_other_blobs(
 		"a publisher-locked blob prevented other garbage collection"
 	);
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn recovering_an_orphan_preserves_another_writers_uncatalogued_bytes(
+	#[future] capability_fixture: CoreFixture,
+	worker_control: WorkerControl,
+) {
+	use reinhardt::query::SimpleExpr;
+	let c = Box::pin(capability_fixture).await;
+	let pool = c.f.store.pool.fixture_driver();
+	let bytes = b"verified but not yet published";
+	let hash = aidash_server::capabilities::objects::digest(bytes);
+	let path = super::lifecycle_tests::blob_path(&c, &hash);
+	tokio::fs::create_dir_all(path.parent().unwrap())
+		.await
+		.unwrap();
+	tokio::fs::write(&path, bytes).await.unwrap();
+	let intents = c.root.join(".intents");
+	tokio::fs::create_dir_all(&intents).await.unwrap();
+	let live = Uuid::new_v4();
+	let dead = Uuid::new_v4();
+	let mut owner = pool.begin().await.unwrap();
+	sqlx::query(
+		&Query::select()
+			.expr(SimpleExpr::CustomWithExpr(
+				"pg_advisory_xact_lock(hashtextextended(?, 0))".into(),
+				vec![Expr::value(format!("core-object:{live}")).into()],
+			))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *owner)
+	.await
+	.unwrap();
+	for id in [live, dead] {
+		sqlx::query(
+			&Query::insert()
+				.into_table("core_blob_uploads")
+				.columns(["id", "tenant", "size", "digest"])
+				.values_panic([
+					reinhardt::query::Value::from(id),
+					"acme".into(),
+					(bytes.len() as i64).into(),
+					hash.clone().into(),
+				])
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(pool)
+		.await
+		.unwrap();
+		tokio::fs::write(
+			intents.join(id.to_string()),
+			json!({"tenant":"acme","id":id,"digest":hash}).to_string(),
+		)
+		.await
+		.unwrap();
+	}
+	let worker = tokio::spawn(aidash_server::capabilities::reclamation::run(
+		c.f.store.clone(),
+		worker_control.receiver,
+	));
+	let swept = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+		while tokio::fs::try_exists(intents.join(dead.to_string()))
+			.await
+			.unwrap()
+		{
+			tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+		}
+	})
+	.await;
+	worker_control.stop.send(true).unwrap();
+	worker.await.unwrap().unwrap();
+	let remaining = tokio::fs::read(path).await;
+	let owners: Vec<Uuid> = sqlx::query_scalar(
+		&Query::select()
+			.column("id")
+			.from("core_blob_uploads")
+			.and_where(Expr::col("digest").eq(hash))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(pool)
+	.await
+	.unwrap();
+	owner.rollback().await.unwrap();
+	c.close().await;
+	swept.expect("the stopped writer was never reaped");
+	assert_eq!(owners, [live]);
+	assert_eq!(
+		remaining.expect("GC deleted the live writer's bytes"),
+		bytes
+	);
+}

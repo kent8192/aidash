@@ -1,4 +1,4 @@
-//! Step Admission (ADR 0153, ADR 0228).
+//! Step Admission (ADR 0153, ADR 0246).
 //!
 //! A worker step holds several Work connections at once (the Run authority lease,
 //! the step's data connection, and one extra per batched tool call beyond the

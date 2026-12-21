@@ -49,7 +49,7 @@ pub struct OpenedMedia {
 	pub _guard: Option<Box<dyn Send + Sync>>,
 }
 
-/// Reopens [`MediaHandle`]s at HTTP dispatch and on retry after rechecking authority (ADR 0228).
+/// Reopens [`MediaHandle`]s at HTTP dispatch and on retry after rechecking authority (ADR 0246).
 #[async_trait]
 pub trait MediaOpener: Send + Sync {
 	/// Recheck current execution authority for `handle` on initial send, 401 retry,
@@ -112,7 +112,7 @@ pub trait AuthorizedMediaScope: MediaAttachments {
 pub trait SelectedMediaScope: Send {
 	async fn current_files(&mut self) -> Result<Vec<aidash_domain::media::SelectedFile>>;
 	/// Resolve a single selection to a lightweight [`MediaHandle`] by validating
-	/// authority, metadata, and the first 12 header bytes only (ADR 0228).
+	/// authority, metadata, and the first 12 header bytes only (ADR 0246).
 	async fn resolve_handle(
 		&mut self,
 		_selection: &aidash_domain::media::ModelMedia,

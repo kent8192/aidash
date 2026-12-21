@@ -27,6 +27,18 @@ const card = (
   requester: "Alice",
   open_questions: 2,
   open_approvals: 1,
+  interventions:
+    column === "doing"
+      ? [
+          {
+            intervention_id: "cba3193b-2dc8-458c-8493-e46bb3dadc80",
+            kind: "context_unreducible",
+            origin: "system",
+            protection: "none",
+            resolvers: ["run_control", "conductor"],
+          },
+        ]
+      : [],
   tasks_by_status: { RUNNING: 3 },
   last_changed_at: "2026-09-22T10:00:00Z",
   closed_at: null,
@@ -82,6 +94,7 @@ test("five named columns show Card facts and page independently", async ({
     "Requester · Alice",
     "Open questions · 2",
     "Open approvals · 1",
+    "Open interventions · 1",
     "Running 3",
   ])
     await expect(doing).toContainText(text);

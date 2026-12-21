@@ -1,4 +1,4 @@
-//! Only provider-reported tokens populate new Usage Records (ADR 0227).
+//! Only provider-reported tokens populate new Usage Records (ADR 0245).
 use super::*;
 
 /// Main Usage Records of one Run: estimator, estimate, byte basis and reported input.

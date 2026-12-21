@@ -208,7 +208,7 @@ impl ForeignSourceAuthority for Source<'_> {
 fn run() -> RunMetadata {
 	serde_json::from_value(json!({"id":Uuid::from_u128(1),"task_id":Uuid::from_u128(2),"thread_id":Uuid::from_u128(3),
         "node":"brave-otter-k3m9q2xa","home_node":"aidash://home","agent_id":"a","agent_version":"1.0.0","phase":"THINKING","control":"ACTIVE",
-        "step":0,"revision":1,"observed_input_seq":0,"ledger_worker_ready":false,"error":null,"lease_owner":null,"lease_until":null,"updated_at":"2026-10-03T00:00:00Z"})).unwrap()
+        "step":0,"revision":1,"observed_input_seq":0,"ledger_worker_ready":false,"error":null,"lease_owner":null,"updated_at":"2026-10-03T00:00:00Z"})).unwrap()
 }
 #[fixture]
 fn scope(run: RunMetadata) -> Scope {

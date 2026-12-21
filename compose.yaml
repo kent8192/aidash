@@ -5,7 +5,16 @@ services:
   postgres:
     image: aidash-postgres:17-pg-jsonschema-0.3.4
     # Two Nodes run separate server/worker and framework/store pools.
-    command: ["-c", "max_connections=400"]
+    # Lock waits over one second reach the log, naming the holder (#1823).
+    command:
+      [
+        "-c",
+        "max_connections=400",
+        "-c",
+        "log_lock_waits=on",
+        "-c",
+        "deadlock_timeout=1s",
+      ]
     build:
       context: .
       dockerfile: deploy/postgres/Dockerfile
@@ -152,7 +161,7 @@ services:
       AIDASH_MEMORY_RECOVERY_DIR: /var/lib/aidash/memory-recovery
       AIDASH_PROVIDER_CREDENTIAL_SETTINGS: /run/aidash/provider-credentials.json
       AIDASH_CAPABILITY_PROFILE: /run/aidash/capability-profile.json
-      # ADR 0228 disk spool (WAV renditions while admitting Run messages).
+      # ADR 0246 disk spool (WAV renditions while admitting Run messages).
       AIDASH_WORKER_SPOOL_DIR: /var/lib/aidash/spool
       AIDASH_WORKER_SPOOL_MAX_BYTES: "1073741824"
     configs:
@@ -217,7 +226,7 @@ services:
       AIDASH_MEMORY_RECOVERY_DIR: /var/lib/aidash/memory-recovery
       AIDASH_PROVIDER_CREDENTIAL_SETTINGS: /run/aidash/provider-credentials.json
       AIDASH_CAPABILITY_PROFILE: /run/aidash/capability-profile.json
-      # ADR 0228 disk spool (in-flight media and Closing Extraction).
+      # ADR 0246 disk spool (in-flight media and Closing Extraction).
       AIDASH_WORKER_SPOOL_DIR: /var/lib/aidash/spool
       AIDASH_WORKER_SPOOL_MAX_BYTES: "2147483648"
     configs:

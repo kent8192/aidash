@@ -99,7 +99,7 @@ pub async fn request(
 	let mut data = json!({"run_id":run.id,"agent_id":run.agent_id,"agent_version":run.agent_version,
 		"requester":scope.principal(),"credential_id":scope.credential(),"subjects":scope.subjects(),
 		"targets":[destination],"action":SAMPLE_UNAPPROVED,"operation":"sampling/createMessage",
-		"sampling_target":request.target,"sampling":request.request,"include_context":"none",
+		"created_at":Utc::now(),"sampling_target":request.target,"sampling":request.request,"include_context":"none",
 		"digest":digest,"invocation_key":request.key,"policy_revision":scope.policy_revision(),
 		"approver":given,"grant_id":grant.map(|grant| grant.id),"ordinary":direct});
 	advice.record(&mut data);

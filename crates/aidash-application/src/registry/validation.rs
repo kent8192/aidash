@@ -257,6 +257,11 @@ impl DefinitionValidation {
 	) -> std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> {
 		self.core_tools.pre_scratch_specifications()
 	}
+	pub fn digest_skill_node_specifications(
+		&self,
+	) -> std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> {
+		self.core_tools.digest_skill_specifications()
+	}
 	pub fn node_specifications(
 		&self,
 	) -> std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> {

@@ -1,11 +1,13 @@
 //! Display-only Inference Progress of one attempt. Offers never block or fail
 //! the provider call; stored batches stay within the per-item bound.
 //! Closing Extraction request capture streams text-only wire bytes directly to
-//! the disk-backed worker spool (ADR 0228) — zero RAM retention of up to 16 MiB
+//! the disk-backed worker spool (ADR 0246) — zero RAM retention of up to 16 MiB
 //! per slot, auto-deleted on completion, abort, expiry, or drop.
 use aidash_application::{
 	Result,
-	ports::{InferenceProgressSink, RequestCaptureSink, execution::ExecutionStore},
+	ports::{
+		InferenceProgressSink, RequestCaptureSink, cache::CacheProbe, execution::ExecutionStore,
+	},
 	worker_budget::{CapturedSpoolRequest, SpoolCapture, WorkerSpool},
 };
 use aidash_domain::{
@@ -81,6 +83,7 @@ pub(super) struct ProgressBuffer {
 	withhold_text: bool,
 	pending: Mutex<Pending>,
 	capture: Option<Arc<SpoolCaptureState>>,
+	pub(super) cache: Option<CacheProbe>,
 	wake: Notify,
 }
 
@@ -108,13 +111,14 @@ impl ProgressBuffer {
 			withhold_text,
 			pending: Mutex::new(Pending::default()),
 			capture: None,
+			cache: None,
 			wake: Notify::new(),
 		}
 	}
 
 	/// Enable zero-RAM disk-backed Closing Extraction capture when opted in.
 	/// Spool exhaustion or a disabled spool silently skips capture so ordinary
-	/// inference never fails (ADR 0228).
+	/// inference never fails (ADR 0246).
 	pub(super) fn with_spool_capture(
 		mut self,
 		capture: bool,
@@ -255,6 +259,10 @@ impl InferenceProgressSink for ProgressBuffer {
 			writer,
 			slot: state.clone(),
 		}))
+	}
+
+	fn cache_probe(&self) -> Option<&CacheProbe> {
+		self.cache.as_ref()
 	}
 
 	fn offer_request(

@@ -2,6 +2,7 @@
 
 use super::*;
 use aidash_application::ports::execution::completion::GOAL_JUDGE_PROMPT;
+use aidash_domain::provider::cache::HistoryWindow;
 use aidash_domain::{
 	goal::{
 		Judgment, OutcomeDeclaration, Verdict, VerdictRecord,
@@ -246,7 +247,18 @@ impl Executor<'_> {
 			run.context.goal_transcript.as_ref().ok_or_else(|| {
 				Error::Invalid("The working model transcript is unavailable".into())
 			})?;
-		let request = judge_request(goal, transcript, answer, &config, evidence)?;
+		let cache = if run.context.cache_features().model_calls {
+			Some(JudgeCache {
+				scope: self.environment.cache_scope(run).await?,
+				run: run.id,
+				explicit: agent.prompt_cache == PromptCache::Explicit
+					&& config.accepts_cache_breakpoints(),
+			})
+		} else {
+			None
+		};
+		let (request, window) =
+			build_judge_request(goal, transcript, answer, &config, evidence, cache.as_ref())?;
 		let (judgment, cost_nanocredits) = self
 			.infer_auxiliary(
 				run,
@@ -256,6 +268,7 @@ impl Executor<'_> {
 					reference: &reference,
 					config,
 					request,
+					window,
 					purpose: Purpose::GoalJudge,
 					harness_contract: agent.harness_contract,
 					retry_key: None,
@@ -296,7 +309,78 @@ impl std::io::Write for EscapedStringCountWriter {
 /// prevents the request from fitting, while retaining the command and exit code.
 ///
 /// Measures candidate sizes via borrowed slices without cloning `transcript`
-/// per candidate; clones `transcript` at most once for the winning request (ADR 0228).
+/// per candidate; clones `transcript` at most once for the winning request (ADR 0246).
+pub(super) struct JudgeCache {
+	pub scope: aidash_domain::projection::CacheScope,
+	pub run: Uuid,
+	pub explicit: bool,
+}
+
+/// Transfer evidence as quoted data. The judge never inherits a system
+/// instruction, tool, assistant role or provider activity from the worker.
+/// Corrections extend the quoted transcript. Fresh facts and the current
+/// proposed answer belong after it, including when commands were shortened.
+fn independent_transcript(
+	goal: &str,
+	mut transcript: ModelContext,
+	answer: &str,
+	deliverable: &Value,
+	commands: &[Value],
+	omitted: usize,
+	omitted_attachments: usize,
+) -> ModelContext {
+	use aidash_domain::projection::native::{
+		Envelope, NativeContext, NativeMessage, Source, Trust,
+	};
+	let quote = |scope: &str, content: Value| Envelope {
+		source: Source::Evidence,
+		provenance: json!({"scope":scope}),
+		revision: None,
+		trust: Trust::Data,
+		content,
+	};
+	let attachments = vec![quote("goal", json!({"goal":goal}))];
+	let mut history = Vec::new();
+	if let ModelContext::Native(native) = &mut transcript {
+		if !native.attachments.is_empty() {
+			// The working transcript may be shortened or folded. Its quoted
+			// attachments move with it, leaving the Goal protected throughout.
+			history.push(NativeMessage::Data {
+				envelope: quote(
+					"transcript_attachments",
+					json!(std::mem::take(&mut native.attachments)),
+				),
+				media: Vec::new(),
+			});
+		}
+		for entry in std::mem::take(&mut native.history) {
+			history.push(NativeMessage::Data {
+				envelope: quote("transcript_item", json!(entry)),
+				media: Vec::new(),
+			});
+		}
+	}
+	let mut current = json!({
+		"aidash_deliverable_record":deliverable,
+		"aidash_captured_shell_results":commands,
+		"transcript":{"context":transcript,"answer":answer}
+	});
+	if omitted > 0 || omitted_attachments > 0 {
+		current["omitted_earlier_messages"] = json!(omitted);
+		current["omitted_attachments"] = json!(omitted_attachments);
+	}
+	ModelContext::Native(NativeContext {
+		revision: ProjectionVersion::NativeV5,
+		standalone: false,
+		attachments,
+		history,
+		run_message_summary: None,
+		volatile: current.to_string(),
+		harness: None,
+	})
+}
+
+#[cfg(test)]
 pub(super) fn judge_request(
 	goal: &str,
 	transcript: &ModelContext,
@@ -304,6 +388,23 @@ pub(super) fn judge_request(
 	config: &ModelConfig,
 	evidence: &Evidence,
 ) -> Result<ModelRequest> {
+	build_judge_request(goal, transcript, answer, config, evidence, None)
+		.map(|(request, _)| request)
+}
+
+/// The judge's request. A long Run's transcript may not fit the judge model's window, so the
+/// oldest history messages are left out first, then the Run-stable attachments; the judge
+/// receives as many recent turns as fit, sees the answer, and is told how many
+/// messages were left out. Captured command output is shortened if it still
+/// prevents the request from fitting, while retaining the command and exit code.
+pub(super) fn build_judge_request(
+	goal: &str,
+	transcript: &ModelContext,
+	answer: &str,
+	config: &ModelConfig,
+	evidence: &Evidence,
+	cache: Option<&JudgeCache>,
+) -> Result<(ModelRequest, Option<HistoryWindow>)> {
 	let deliverable = evidence.deliverable_block()?;
 	let commands = evidence.command_block();
 	let input_format = InputFormat::for_model(config);
@@ -322,6 +423,31 @@ pub(super) fn judge_request(
 				native.attachments.clear();
 			}
 		}
+		if let Some(cache) = cache {
+			return (
+				ModelRequest {
+					instructions: GOAL_JUDGE_PROMPT.into(),
+					context: independent_transcript(
+						goal,
+						transcript,
+						answer,
+						&deliverable,
+						cmds,
+						omitted,
+						omitted_attachments,
+					),
+					cache_scope: Some(cache.scope.clone()),
+					routing_run: Some(cache.run),
+					cache_breakpoints: cache.explicit,
+					input_format,
+					..Default::default()
+				},
+				Some(HistoryWindow::Goal {
+					messages: omitted as u64,
+					attachments: omitted_attachments as u64,
+				}),
+			);
+		}
 		let mut data = json!({
 			"goal": goal,
 			"aidash_deliverable_record": deliverable,
@@ -332,12 +458,15 @@ pub(super) fn judge_request(
 			data["omitted_earlier_messages"] = json!(omitted);
 			data["omitted_attachments"] = json!(omitted_attachments);
 		}
-		ModelRequest {
-			instructions: GOAL_JUDGE_PROMPT.into(),
-			context: ModelContext::native_data(&data),
-			input_format,
-			..Default::default()
-		}
+		(
+			ModelRequest {
+				instructions: GOAL_JUDGE_PROMPT.into(),
+				context: ModelContext::native_data(&data),
+				input_format,
+				..Default::default()
+			},
+			None,
+		)
 	};
 
 	// Constant wire framing overhead outside `native.volatile` (measured once with empty data).

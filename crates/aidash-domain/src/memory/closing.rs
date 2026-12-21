@@ -121,7 +121,7 @@ impl WireRequest {
 		};
 		messages.push(appended);
 		// Older captures carry a top-level output limit. It applied to the
-		// previous turn, never to Closing Extraction (ADR 0227). Keep all
+		// previous turn, never to Closing Extraction (ADR 0245). Keep all
 		// nested tool policy and model-visible input intact.
 		let fields = body
 			.as_object_mut()

@@ -207,7 +207,7 @@ pub fn assert_cancelled(run: &Run) {
 		aidash_domain::RunPhase::Cancelled,
 		"the Run must end as cancelled, not failed or paused: control {:?}, error {:?}",
 		run.control,
-		run.error
+		run.causes
 	);
 	assert_eq!(run.control, aidash_domain::RunControl::Cancelled);
 }

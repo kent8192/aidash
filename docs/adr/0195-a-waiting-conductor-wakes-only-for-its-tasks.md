@@ -4,6 +4,8 @@ status: accepted
 
 # 0195. A waiting Conductor wakes only for changes to its Tasks, and a member that returns its work ends its Task
 
+Amended in #1902 (2026-12-18): Work Queue progress also counts the completed, failed and cancelled items, so `done` no longer hides how the items ended.
+
 Decided on 2026-12-09 in the #1418 grilling (decisions 2 to 5 and 8). Builds on [ADR 0177](0177-tasks-choose-their-own-topologies-and-declare-dependencies.md) and [ADR 0193](0193-work-queues-separate-dynamic-parallelism-from-topology-and-agents.md).
 
 On the OCR verification rig (runs 7 and 8) a Conductor that waited for its team was woken 5 to 11 times a minute by `handoff` and `run_transition` activations, with nothing new to read. Each wake ended in a status sentence, the Harness judged the Goal `NotYet` and started the next turn at once, and the Conductor could not tell how much time had passed. After three minutes it decided that a Work Queue Task was stuck, stopped it and planned a replacement for work that was still running. It did this four times for one step. In run 8 the opposite fault appeared: a Card finished through `work_return`, but the Conductor's wait never woke, because the member's Task stayed RUNNING in a one-hour team wait while the plan read the Task Finished.

@@ -1,6 +1,6 @@
 //! Streaming HTTP inference request serializer with incremental base64,
 //! single-source `Content-Length`, pre-egress integrity checks, upload stall
-//! separation, and zero-RAM Closing Extraction tee-to-spool (ADR 0228).
+//! separation, and zero-RAM Closing Extraction tee-to-spool (ADR 0246).
 use crate::{Error, Result};
 use aidash_application::ports::{
 	RequestCaptureSink,

@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use aidash_application::{
 	Error, Result,
 	execution::media,
+	ports::cache::MediaOmissions,
 	ports::execution::{ExecutionAuthority, MediaRequest},
 };
 use aidash_domain::{
@@ -19,7 +20,9 @@ use super::ResolvedMedia;
 
 pub(super) fn reference(selection: ModelMedia, parts: &[ContentPart]) -> MediaReference {
 	let name = match &selection {
-		ModelMedia::PageImage(page) => format!("Page {} of {}", page.page, page.source_path),
+		ModelMedia::PageImage(page) => {
+			format!("Page {} of {}", page.page, page.origin.source_ref())
+		}
 		_ => parts
 			.iter()
 			.rev()
@@ -216,14 +219,20 @@ fn place(
 	}
 }
 
+pub(super) struct Replay {
+	pub state: MediaReplay,
+	pub omissions: MediaOmissions,
+}
+
 pub(super) async fn replay(
 	context: &Context,
 	guard: Option<&dyn ExecutionAuthority>,
 	model: &ModelConfig,
 	selection: &Selection,
 	request: &mut ModelRequest,
-) -> Result<MediaReplay> {
+) -> Result<Replay> {
 	let pending = &selection.pending;
+	let mut omissions = MediaOmissions::default();
 	let mut replay = context.media_replay.clone();
 	let anchors = context
 		.history
@@ -260,6 +269,20 @@ pub(super) async fn replay(
 	let new = media::cost(&request.content_parts);
 	limits.images = limits.images.saturating_sub(new.images);
 	limits.bytes = limits.bytes.saturating_sub(new.bytes);
+	// The pilot budget applies only to retained history. New selections
+	// have already been admitted against the route and the full window.
+	let mut image_history =
+		context
+			.cache_features()
+			.images
+			.map(|cap| aidash_domain::media::MediaLimits {
+				tokens: model
+					.context_window
+					.saturating_sub(request.max_output_tokens as usize)
+					.min(headroom) / 10,
+				images: cap.count(),
+				bytes: usize::MAX,
+			});
 	let mut resolved: Vec<(MediaKey, Vec<ContentPart>)> = Vec::new();
 	for (index, (anchor, sequence)) in residents.iter().enumerate() {
 		let reference = &anchor.reference;
@@ -269,6 +292,7 @@ pub(super) async fn replay(
 				.iter()
 				.any(|kind| kind == reference.modality());
 		let parts = if unsupported {
+			omissions.unsupported.push(anchor.key);
 			vec![reference.omission(MediaOmission::Unsupported)]
 		} else {
 			let admitted = request
@@ -302,10 +326,12 @@ pub(super) async fn replay(
 						}
 						parts
 					} else {
+						omissions.unsupported.push(anchor.key);
 						vec![reference.omission(MediaOmission::Unsupported)]
 					}
 				}
 				Err(Error::Invalid(reason)) if reason.starts_with("this model cannot read") => {
+					omissions.unsupported.push(anchor.key);
 					vec![reference.omission(MediaOmission::Unsupported)]
 				}
 				Ok(_)
@@ -315,6 +341,7 @@ pub(super) async fn replay(
 					| Error::Unauthorized
 					| Error::AuthorityRefused(_),
 				) => {
+					omissions.unavailable.push(anchor.key);
 					vec![reference.omission(MediaOmission::Unavailable)]
 				}
 				Err(error) => return Err(error),
@@ -346,7 +373,10 @@ pub(super) async fn replay(
 			place(request, Some(key), parts);
 		}
 	}
-	Ok(replay)
+	Ok(Replay {
+		state: replay,
+		omissions,
+	})
 }
 
 pub(super) fn accepted_page_images(request: &ModelRequest) -> Vec<PageImageSelection> {

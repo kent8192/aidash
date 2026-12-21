@@ -3,6 +3,7 @@ pub mod accounts;
 pub mod authorization;
 pub mod browser;
 pub mod catalog;
+pub mod collections;
 pub mod connection_calls;
 pub mod connection_wait;
 pub mod context;
@@ -49,6 +50,32 @@ pub mod worker_budget;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// A required placement resource was busy before this Pod could be used.
+/// A retry needs a new authorization boundary. The caller must still reconcile
+/// any other effects already issued for the invocation or its siblings.
+#[derive(Debug, thiserror::Error)]
+#[error("Task Pod placement is busy")]
+pub struct PlacementContention {
+	pub space: uuid::Uuid,
+	#[source]
+	source: Box<dyn std::error::Error + Send + Sync>,
+}
+
+impl PlacementContention {
+	pub fn new(space: uuid::Uuid, source: impl std::error::Error + Send + Sync + 'static) -> Self {
+		Self {
+			space,
+			source: Box::new(source),
+		}
+	}
+}
+
+impl From<PlacementContention> for Error {
+	fn from(contention: PlacementContention) -> Self {
+		Self::TemporaryDatabase(Box::new(contention))
+	}
+}
+
 /// Errors at the use-case boundary contain no transport or database types.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -73,6 +100,11 @@ pub enum Error {
 	QueueLimit,
 	#[error("Waiting for Task Pod capacity: {}", .0.reason)]
 	TaskPodCapacityPending(CapacityPending),
+	/// The Task's completion was accepted and left to its Card Writer, which
+	/// settles the work the Task held and ends the Run (Settle Wait, ADR
+	/// 0222). The worker no longer holds the Run and stops here.
+	#[error("SETTLING")]
+	Settling,
 	/// Someone else decided the approval first (ADR 0135). Only a person who
 	/// may decide it now is told who and how.
 	#[error("APPROVAL_ALREADY_DECIDED")]
@@ -198,6 +230,8 @@ pub enum Error {
 	/// (ADR 0129).
 	#[error("native memory is closed until its last write is reconciled; it reopens by itself")]
 	MemoryClosed,
+	#[error("journal_expired")]
+	JournalExpired,
 	/// A Budget that covers the Run is at its Hard Limit (#1012). `stop`
 	/// pauses the Run for a person; otherwise it sleeps until the Budget has
 	/// room again.
@@ -261,6 +295,9 @@ pub enum Error {
 	/// Another transaction holds the Run row during an activation claim.
 	#[error("Run row lock contended")]
 	RunLockContended,
+	/// An activation delivery must retry the exact obligation after rollback.
+	#[error("Activation obligation busy")]
+	ActivationObligationBusy,
 	/// The Tenant Secret broker could not serve the call. A person cannot repair
 	/// this: the message names no broker reason, only the Deployment Administrator-side fault
 	/// and the correlation the broker logged.
@@ -287,6 +324,18 @@ pub enum Error {
 }
 
 impl Error {
+	/// Only the placement owner can identify the resource that caused a wait.
+	pub fn placement_contention(&self) -> Option<&PlacementContention> {
+		match self {
+			Self::TemporaryDatabase(source) => source.downcast_ref(),
+			_ => None,
+		}
+	}
+
+	pub fn is_placement_contention(&self) -> bool {
+		self.placement_contention().is_some()
+	}
+
 	/// An outside call failed, a Runner refused, or a local failure occurred
 	/// that recovery treats the same way (ADR 0196).
 	pub fn is_external(&self) -> bool {
@@ -349,6 +398,12 @@ impl Error {
 			}
 			_ => false,
 		}
+	}
+
+	/// Admission and request encoding can both stop a call before provider I/O.
+	pub fn provider_dispatch_blocked(&self) -> bool {
+		matches!(self, Self::Port(source) if source.is::<recovery::ProviderAdmissionWait>()
+			|| source.is::<ports::cache::PrefixViolation>())
 	}
 
 	/// The provider's refusal to take the request now (#1403).

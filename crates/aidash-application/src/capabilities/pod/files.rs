@@ -242,7 +242,7 @@ pub async fn manifest_page(
 
 /// Read only the manifest metadata and first `header_bytes` (e.g. 12 bytes for
 /// magic signature validation) of a Scratch Space file without downloading the
-/// whole file into worker RAM (ADR 0228).
+/// whole file into worker RAM (ADR 0246).
 pub async fn read_header(
 	context: &PodContext,
 	path: &str,

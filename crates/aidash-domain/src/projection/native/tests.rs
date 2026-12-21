@@ -1606,13 +1606,12 @@ fn page_images_replay_at_their_tool_result_in_all_transports() {
 	*media = Some(Box::new(MediaReference {
 		selection: ModelMedia::PageImage(PageImageSelection {
 			visual: None,
-			thread_attachment: None,
 			page_image: "a".repeat(64),
 			page: 12,
-			source_path: "books/x.pdf".into(),
+			origin: crate::media::PageImageOrigin::Reference {
+				path: "books/x.pdf".into(),
+			},
 			source_digest: "b".repeat(64),
-			drive_entry: None,
-			reference_document: None,
 		}),
 		name: "Page 12 of books/x.pdf".into(),
 		audio: false,
@@ -2076,5 +2075,109 @@ fn continuation_keeps_only_folded_turns_then_message_data_and_its_own_instructio
 		messages[5]["content"][1]
 			.to_string()
 			.contains("Fold these turns")
+	);
+}
+
+#[rstest::rstest]
+fn cache_policy_keeps_authorized_state_in_history_and_refreshes_only_the_tail() {
+	use crate::projection::{
+		ProjectionVersion,
+		rollout::{Features, Pin},
+	};
+	let mut run = Context {
+		native_revision: ProjectionVersion::NativeV5,
+		cache_pin: Some(Pin {
+			features: Features {
+				rendering: true,
+				..Default::default()
+			},
+			task_state: false,
+			salt_version: 1,
+		}),
+		..Default::default()
+	};
+	let mut pinned = json!({
+		"agent_state":{"phase":"working"},
+		"deferred_thread_read":"reference".repeat(128),
+		"deferred_skill_read":"completed-on-next-step",
+		"current_services":{"mcp_connections_pending":["old-connection"]},
+		"clock":1,"remaining_budget":400
+	});
+	let first = request_messages(&mut run, &pinned);
+	pinned["agent_state"]["phase"] = json!("waiting");
+	pinned
+		.as_object_mut()
+		.unwrap()
+		.remove("deferred_skill_read");
+	pinned["current_services"] = json!({"external_services":[]});
+	pinned["clock"] = json!(4);
+	pinned["remaining_budget"] = json!(100);
+	let second = request_messages(&mut run, &pinned);
+	assert_eq!(&first[..first.len() - 1], &second[..first.len() - 1]);
+	assert!(
+		!serde_json::to_string(&second)
+			.unwrap()
+			.contains("old-connection")
+	);
+	let native = native_context(&run, &pinned);
+	let NativeMessage::StepState { state, .. } = native.history.last().unwrap() else {
+		panic!("missing state");
+	};
+	assert_eq!(state.provenance["scope"], "step_delta");
+	assert_eq!(state.content["changed"]["agent_state"]["phase"], "waiting");
+	assert_eq!(state.content["removed"], json!(["deferred_skill_read"]));
+	// When compaction drops the base the projection must supply the full state.
+	run.history.remove(0);
+	let rebuilt = native_context(&run, &pinned);
+	let NativeMessage::StepState { state, .. } = rebuilt.history.last().unwrap() else {
+		panic!("missing state");
+	};
+	assert_eq!(
+		state.content["deferred_thread_read"],
+		pinned["deferred_thread_read"]
+	);
+}
+
+#[test]
+fn accepting_a_goal_appends_task_state_without_rewriting_the_first_message() {
+	use crate::projection::{
+		ProjectionVersion,
+		rollout::{Features, Pin},
+	};
+	let mut run = Context {
+		native_revision: ProjectionVersion::NativeV5,
+		cache_pin: Some(Pin {
+			features: Features {
+				rendering: true,
+				..Default::default()
+			},
+			task_state: true,
+			salt_version: 1,
+		}),
+		..Default::default()
+	};
+	let mut pinned = json!({"task":{"id":"task-1","description":"Read the books","revision":1,"status":"RUNNING"}});
+	let first = request_messages(&mut run, &pinned);
+	run.push(assistant(1, "Propose a goal", &[]));
+	pinned["task"]["goal"] = json!("Produce a verified index");
+	pinned["task"]["revision"] = json!(2);
+	let before = request_messages_unrecorded(&run, &pinned);
+	let second = request_messages(&mut run, &pinned);
+	assert_eq!(before, second);
+	assert_eq!(first, second[..first.len()]);
+	let native = native_context(&run, &pinned);
+	let task = &native.attachments[0];
+	assert_eq!(task.content["description"], "Read the books");
+	assert!(task.content.get("goal").is_none());
+	let NativeMessage::StepState { state, .. } = native.history.last().unwrap() else {
+		panic!("missing goal update")
+	};
+	assert_eq!(state.content["task"]["goal"], "Produce a verified index");
+	assert_eq!(state.content["task"]["revision"], 2);
+	let mut legacy = run.clone();
+	legacy.cache_pin.as_mut().unwrap().task_state = false;
+	assert_eq!(
+		native_context(&legacy, &pinned).attachments[0].content,
+		pinned["task"]
 	);
 }

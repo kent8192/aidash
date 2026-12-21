@@ -63,7 +63,7 @@ spec:
 {{- mulf (trimSuffix $unit $quantity | float64) (get $scales $unit | default 1) -}}
 {{- end -}}
 
-{{- /* ADR 0228. The Pod limit covers both disk emptyDirs and container logs.
+{{- /* ADR 0246. The Pod limit covers both disk emptyDirs and container logs.
 The server spools too: it renders WAV for uncached compressed audio when a Run
 admits a message. Return the process budget as decimal bytes, or zero when
 spooling is off. Takes the role name and its values. */ -}}

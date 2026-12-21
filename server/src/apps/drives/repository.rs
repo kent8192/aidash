@@ -24,7 +24,7 @@ pub(super) fn col(name: &str) -> Expr {
 	Expr::col(Alias::new(name))
 }
 
-pub(super) async fn rows<T: DeserializeOwned>(
+pub(crate) async fn rows<T: DeserializeOwned>(
 	tx: &mut dyn TransactionExecutor,
 	query: &SelectStatement,
 ) -> Result<Vec<T>> {
@@ -143,7 +143,7 @@ pub struct Drive {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct Grant {
+pub(crate) struct Grant {
 	pub tenant: String,
 	pub person: String,
 	pub administrator: bool,
@@ -172,7 +172,7 @@ pub(super) async fn grant(access: &mut Access, node: &NodeName) -> Result<Grant>
 	})
 }
 
-pub(super) async fn drive(
+pub(crate) async fn drive(
 	access: &mut Access,
 	node: &NodeName,
 	write: bool,
@@ -214,7 +214,7 @@ pub(super) async fn by_node(
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub(super) struct Entry {
+pub(crate) struct Entry {
 	pub id: Uuid,
 	#[serde(flatten)]
 	pub file: File,
@@ -222,7 +222,7 @@ pub(super) struct Entry {
 	pub indexed: bool,
 }
 
-pub(super) fn snapshot(drive: &Drive, tenant: &str, version: i64) -> Result<SelectStatement> {
+pub(crate) fn snapshot(drive: &Drive, tenant: &str, version: i64) -> Result<SelectStatement> {
 	if !(0..=drive.head).contains(&version) {
 		return Err(Error::NotFound("Drive version not found".into()));
 	}
@@ -238,7 +238,7 @@ pub(super) fn snapshot(drive: &Drive, tenant: &str, version: i64) -> Result<Sele
 	Ok(query)
 }
 
-pub(super) fn readable(query: &mut SelectStatement, grant: &Grant) {
+pub(crate) fn readable(query: &mut SelectStatement, grant: &Grant) {
 	if !grant.administrator {
 		query.cond_where(Condition::any().add(col("path").not_like("private/%")).add(
 			col("path").like(format!(
@@ -249,13 +249,13 @@ pub(super) fn readable(query: &mut SelectStatement, grant: &Grant) {
 	}
 }
 
-pub(super) fn escape_like(path: &str) -> String {
+pub(crate) fn escape_like(path: &str) -> String {
 	path.replace('\\', "\\\\")
 		.replace('%', "\\%")
 		.replace('_', "\\_")
 }
 
-pub(super) async fn file(
+pub(crate) async fn file(
 	access: &mut Access,
 	drive: &Drive,
 	grant: &Grant,
@@ -289,25 +289,37 @@ pub(super) async fn find_file(
 	Ok(Some(entry))
 }
 
-pub(super) async fn versions(
+pub(crate) async fn readable_version_counts(
+	tx: &mut dyn TransactionExecutor,
+	drive: &Drive,
+	grant: &Grant,
+) -> Result<Option<BTreeMap<i64, i64>>> {
+	if grant.administrator {
+		return Ok(None);
+	}
+
+	// Joining through readable paths keeps private-only publications and
+	// their author and Task identifiers out of this person's history.
+	let mut entries = entries_query(drive, &grant.tenant);
+	readable(&mut entries, grant);
+	let entries = rows::<Entry>(tx, &entries).await?;
+	let mut counts = BTreeMap::new();
+	for entry in entries {
+		*counts.entry(entry.file.added_in_version).or_insert(0_i64) += 1;
+		if let Some(version) = entry.removed_in_version {
+			*counts.entry(version).or_insert(0_i64) += 1;
+		}
+	}
+	Ok(Some(counts))
+}
+
+pub(crate) async fn versions(
 	tx: &mut dyn TransactionExecutor,
 	drive: &Drive,
 	grant: &Grant,
 	limit: u64,
 ) -> Result<Vec<Version>> {
-	if !grant.administrator {
-		// Joining through readable paths keeps private-only publications and
-		// their author and Task identifiers out of this person's history.
-		let mut entries = entries_query(drive, &grant.tenant);
-		readable(&mut entries, grant);
-		let entries = rows::<Entry>(tx, &entries).await?;
-		let mut counts = BTreeMap::new();
-		for entry in entries {
-			*counts.entry(entry.file.added_in_version).or_insert(0_i64) += 1;
-			if let Some(version) = entry.removed_in_version {
-				*counts.entry(version).or_insert(0_i64) += 1;
-			}
-		}
+	if let Some(counts) = readable_version_counts(tx, drive, grant).await? {
 		if counts.is_empty() {
 			return Ok(vec![]);
 		}
@@ -364,8 +376,32 @@ struct ManifestDelta {
 	current: BTreeMap<String, PathState>,
 }
 
-pub(super) async fn publish(
+/// Look up the result without falling through to a new publication. The
+/// caller checks the current grant and binds the operation to its input.
+pub(super) async fn publication_receipt(
 	tx: &mut dyn TransactionExecutor,
+	drive: &Drive,
+	tenant: &str,
+	operation: Uuid,
+) -> Result<Option<Publication>> {
+	#[derive(Deserialize)]
+	struct Receipt {
+		version: i64,
+	}
+	let mut query = select("drive_versions", tenant);
+	query
+		.and_where(col("drive_id").eq(Expr::value(drive.id)))
+		.and_where(col("operation_id").eq(Expr::value(operation)));
+	let Some(receipt) = rows::<Receipt>(tx, &query).await?.pop() else {
+		return Ok(None);
+	};
+	Ok(Some(Publication::Published {
+		version: version_ref(tx, tenant, drive.id, receipt.version).await?,
+	}))
+}
+
+pub(super) async fn publish(
+	tx: &mut crate::database::native::Transaction,
 	drive: &Drive,
 	grant: &Grant,
 	base: &PublishBase,
@@ -376,7 +412,7 @@ pub(super) async fn publish(
 }
 
 pub(super) async fn publish_checked(
-	tx: &mut dyn TransactionExecutor,
+	tx: &mut crate::database::native::Transaction,
 	drive: &Drive,
 	grant: &Grant,
 	base: &PublishBase,
@@ -397,22 +433,12 @@ pub(super) async fn publish_checked(
 		}
 	}
 	let tenant = &grant.tenant;
-	if let Some(operation) = provenance.operation_id {
-		#[derive(Deserialize)]
-		struct Receipt {
-			version: i64,
-		}
-		let mut query = select("drive_versions", tenant);
-		query
-			.and_where(col("drive_id").eq(Expr::value(drive.id)))
-			.and_where(col("operation_id").eq(Expr::value(operation)));
-		if let Some(receipt) = rows::<Receipt>(tx, &query).await?.pop() {
-			return Ok(Publication::Published {
-				version: version_ref(tx, tenant, drive.id, receipt.version).await?,
-			});
-		}
+	if let Some(operation) = provenance.operation_id
+		&& let Some(receipt) = publication_receipt(&mut **tx, drive, tenant, operation).await?
+	{
+		return Ok(receipt);
 	}
-	let current = path_states(tx, drive, tenant, &changes).await?;
+	let current = path_states(&mut **tx, drive, tenant, &changes).await?;
 	let conflicts = aidash_application::drive::conflicts(drive.head, base, &current, &changes);
 	if !conflicts.is_empty() || !evidence.is_empty() {
 		let paths = conflicts
@@ -423,8 +449,29 @@ pub(super) async fn publish_checked(
 			.collect();
 		return Ok(Publication::Conflict { paths, evidence });
 	}
+	let trash = changes
+		.iter()
+		.filter_map(|c| match c {
+			Change::Trash { path } => Some(path.as_str()),
+			_ => None,
+		})
+		.collect::<Vec<_>>();
+	if !trash.is_empty() {
+		let query = entries_query(drive, tenant)
+			.and_where(col("path").is_in(trash))
+			.to_owned();
+		let ids = rows::<Entry>(&mut **tx, &query)
+			.await?
+			.into_iter()
+			.map(|e| e.id)
+			.collect::<Vec<_>>();
+		crate::apps::knowledge::repositories::memory_documents::phase2::delete_inputs(
+			tx, tenant, &ids, true,
+		)
+		.await?;
+	}
 	let delta = ManifestDelta { changes, current };
-	let version = write_manifest(tx, drive, tenant, delta, provenance).await?;
+	let version = write_manifest(&mut **tx, drive, tenant, delta, provenance).await?;
 	Ok(Publication::Published { version })
 }
 
@@ -794,7 +841,7 @@ pub(super) async fn producer_run(
 		.and_then(|row| row.run_id))
 }
 
-pub(super) fn producer_readable<'a>(
+pub(crate) fn producer_readable<'a>(
 	access: &'a mut Access,
 	tenant: &'a str,
 	drive: Uuid,
@@ -936,51 +983,121 @@ pub(crate) async fn memory_file(
 	Ok((origin, entry.file))
 }
 
-/// The current reader's authority is checked again for every recorded entry.
+/// The manifest and the exact publication that introduced a recorded file.
+/// A missing publication must not look like a publication with no producer.
+#[derive(Clone, Deserialize)]
+pub(crate) struct DriveSource {
+	pub(crate) id: Uuid,
+	path: String,
+	node: String,
+	closed: bool,
+	label: String,
+	is_default: bool,
+	run_id: Option<Uuid>,
+}
+
+pub(crate) async fn load_sources(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	files: &[Uuid],
+) -> Result<Vec<DriveSource>> {
+	let entry = |name: &str| (Alias::new("drive_entries"), Alias::new(name));
+	let drive = |name: &str| (Alias::new("drives"), Alias::new(name));
+	let version = |name: &str| (Alias::new("drive_versions"), Alias::new(name));
+	let node = |name: &str| (Alias::new("nodes"), Alias::new(name));
+	let query = Query::select()
+		.columns([
+			entry("id"),
+			entry("path"),
+			drive("node"),
+			drive("closed"),
+			node("label"),
+			node("is_default"),
+			version("run_id"),
+		])
+		.from(Alias::new("drive_entries"))
+		.inner_join(
+			Alias::new("drives"),
+			Condition::all()
+				.add(Expr::col(entry("tenant")).equals(drive("tenant")))
+				.add(Expr::col(entry("drive_id")).equals(drive("id"))),
+		)
+		.inner_join(
+			Alias::new("drive_versions"),
+			Condition::all()
+				.add(Expr::col(entry("tenant")).equals(version("tenant")))
+				.add(Expr::col(entry("drive_id")).equals(version("drive_id")))
+				.add(Expr::col(entry("added_in_version")).equals(version("version"))),
+		)
+		.inner_join(
+			Alias::new("nodes"),
+			Condition::all()
+				.add(Expr::col(drive("tenant")).equals(node("tenant")))
+				.add(Expr::col(drive("node")).equals(node("name"))),
+		)
+		.and_where(crate::apps::identity::repositories::nodes::live_condition())
+		.and_where(Expr::col(entry("tenant")).eq(tenant))
+		.and_where(Expr::col(entry("id")).is_in(files.iter().copied().map(Expr::value)))
+		.to_owned();
+	rows(tx, &query).await
+}
+
 pub(crate) async fn source_visible(access: &mut Access, file: Uuid) -> Result<bool> {
-	#[derive(Deserialize)]
-	struct Parent {
-		drive_id: Uuid,
-		path: String,
-		added_in_version: i64,
-	}
-	let tenant = access.identity.tenant.clone();
-	let query = select("drive_entries", &tenant)
-		.and_where(col("id").eq(Expr::value(file)))
-		.to_owned();
-	let Some(entry) = rows::<Parent>(access.tx.as_mut(), &query).await?.pop() else {
-		return Ok(false);
+	let entry = match access.walk_drive_source(file).or_else(|| {
+		access
+			.plan_sources()
+			.and_then(|plan| plan.files.get(&file).cloned())
+			.map(Some)
+	}) {
+		Some(loaded) => loaded,
+		None => load_sources(access.tx.as_mut(), &access.identity.tenant, &[file])
+			.await?
+			.pop(),
 	};
-	let query = select("drives", &tenant)
-		.and_where(col("id").eq(Expr::value(entry.drive_id)))
-		.to_owned();
-	let Some(drive) = rows::<Drive>(access.tx.as_mut(), &query).await?.pop() else {
-		return Ok(false);
-	};
-	let node = NodeName::parse(&drive.node)?;
-	match grant(access, &node).await {
-		Ok(grant) if grant.authority().reads(drive.closed, &entry.path) => {
-			producer_readable(access, &tenant, drive.id, entry.added_in_version).await
-		}
-		Ok(_) => Ok(false),
-		Err(Error::NotFound(_) | Error::Forbidden) => Ok(false),
+	let Some(entry) = entry else { return Ok(false) };
+	let node = NodeName::parse(&entry.node)?;
+	let resource = access.resource(
+		"node",
+		node.as_str(),
+		crate::apps::identity::repositories::nodes::policy_attributes(
+			&entry.label,
+			entry.is_default,
+		),
+	);
+	match access
+		.drive_source_readable(&resource, entry.closed, &entry.path)
+		.await
+	{
+		Ok(true) => match entry.run_id {
+			Some(run) => Box::pin(access.run_reads_visible(run)).await,
+			None => Ok(true),
+		},
+		Ok(false) | Err(Error::NotFound(_) | Error::Forbidden) => Ok(false),
 		Err(error) => Err(error),
 	}
 }
 
-pub(super) async fn record_reads(
+pub(crate) async fn record_reads(
 	access: &mut Access,
 	run: &aidash_domain::Run,
 	entries: impl IntoIterator<Item = Uuid>,
 ) -> Result<()> {
 	use reinhardt::query::OnConflict;
 	let tenant = access.identity.tenant.clone();
-	let mut entries = entries
+	let entries: Vec<_> = entries
 		.into_iter()
 		.collect::<BTreeSet<_>>()
 		.into_iter()
-		.peekable();
-	while entries.peek().is_some() {
+		.collect();
+	crate::apps::identity::services::run_inputs::publish_drive_files(
+		access.tx.as_mut(),
+		&tenant,
+		run.thread_id,
+		run.id,
+		&entries,
+	)
+	.await?;
+	for chunk in entries.chunks(1000) {
 		let mut query = Query::insert();
 		query
 			.into_table(Alias::new("drive_run_reads"))
@@ -990,7 +1107,7 @@ pub(super) async fn record_reads(
 					.do_nothing()
 					.to_owned(),
 			);
-		for entry in entries.by_ref().take(1000) {
+		for &entry in chunk {
 			query.values_panic::<_, Value>([
 				Uuid::new_v4().into(),
 				tenant.clone().into(),
@@ -1116,7 +1233,7 @@ pub(crate) async fn publish_test_file(access: &mut Access) -> drive::FileEvidenc
 	.unwrap();
 	let path = "rotation.txt";
 	let publication = publish(
-		access.tx.as_mut(),
+		access.tx.native_mut(),
 		&drive,
 		&grant,
 		&PublishBase::New(drive::NewFile::New),
