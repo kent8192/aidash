@@ -3,6 +3,71 @@ pub(crate) mod conductor;
 #[doc(hidden)]
 #[path = "execution/testing.rs"]
 pub mod testing;
+
+/// Public Deliverable Taint dispute, confirmation, and waiver entry points
+/// scoped to a caller `SubjectIdentity` (ADR 0238 Sections 3 & 5.5, #1510).
+pub mod taint {
+	use super::{Access, Result, Store, SubjectIdentity, conductor};
+	use aidash_domain::settlement::{NonEmptyReason, TaintDispute, TaintRecord, TaintWaiver};
+	use uuid::Uuid;
+
+	pub async fn record_taint_dispute(
+		store: &Store,
+		identity: &SubjectIdentity,
+		root_thread_id: Uuid,
+		conductor_run_id: Option<Uuid>,
+		dispute: TaintDispute,
+	) -> Result<bool> {
+		let mut access = Access::begin(store, identity).await?;
+		let result = conductor::plan::record_taint_dispute(
+			&mut access,
+			store,
+			root_thread_id,
+			conductor_run_id,
+			dispute,
+		)
+		.await;
+		access.finish(result).await
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	pub async fn confirm_taint_dispute(
+		store: &Store,
+		identity: &SubjectIdentity,
+		root_thread_id: Uuid,
+		conductor_run_id: Option<Uuid>,
+		source_event_id: Uuid,
+		dispute_id: Uuid,
+		confirmed_by: &str,
+		reason: NonEmptyReason,
+	) -> Result<TaintRecord> {
+		let mut access = Access::begin(store, identity).await?;
+		let result = conductor::plan::confirm_taint_dispute(
+			&mut access,
+			store,
+			root_thread_id,
+			conductor_run_id,
+			source_event_id,
+			dispute_id,
+			confirmed_by,
+			reason,
+		)
+		.await;
+		access.finish(result).await
+	}
+
+	pub async fn record_taint_waivers(
+		store: &Store,
+		identity: &SubjectIdentity,
+		root_thread_id: Uuid,
+		waivers: &[TaintWaiver],
+	) -> Result<()> {
+		let mut access = Access::begin(store, identity).await?;
+		let result =
+			conductor::plan::record_taint_waivers(&mut access, root_thread_id, waivers).await;
+		access.finish(result).await
+	}
+}
 use super::{access::Access, catalog, identity::SubjectIdentity};
 use crate::apps::identity::repositories::execution::Grant;
 use crate::{

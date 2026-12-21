@@ -223,7 +223,7 @@ pub(crate) async fn load_graph_in(
 	Ok(graph)
 }
 
-pub(crate) async fn record_produced_in(
+pub async fn record_produced_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	root_task_id: Uuid,
@@ -243,7 +243,7 @@ pub(crate) async fn record_produced_in(
 	Ok(())
 }
 
-pub(crate) async fn record_binding_in(
+pub async fn record_binding_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	root_task_id: Uuid,
@@ -266,7 +266,7 @@ pub(crate) async fn record_binding_in(
 	Ok(())
 }
 
-pub(crate) async fn record_confirmed_result_in(
+pub async fn record_confirmed_result_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	root_task_id: Uuid,
@@ -315,7 +315,7 @@ pub(crate) async fn record_consumed_input_in(
 	Ok(())
 }
 
-pub(crate) async fn record_derivation_in(
+pub async fn record_derivation_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	root_task_id: Uuid,
@@ -346,7 +346,7 @@ pub(crate) async fn record_derivation_in(
 	Ok(())
 }
 
-pub(crate) async fn record_dispute_in(
+pub async fn record_dispute_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	root_task_id: Uuid,
@@ -368,7 +368,7 @@ pub(crate) async fn record_dispute_in(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn confirm_dispute_in(
+pub async fn confirm_dispute_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	root_task_id: Uuid,
@@ -568,7 +568,7 @@ pub(crate) async fn apply_correction_request_in(
 	Ok(created)
 }
 
-pub(crate) async fn record_waivers_in(
+pub async fn record_waivers_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	root_task_id: Uuid,
@@ -596,7 +596,7 @@ pub(crate) async fn record_waivers_in(
 	Ok(())
 }
 
-pub(crate) async fn verify_unblocked_dispatch_in(
+pub async fn verify_unblocked_dispatch_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	root_task_id: Uuid,
@@ -616,7 +616,7 @@ pub(crate) async fn verify_unblocked_dispatch_in(
 	))
 }
 
-pub(crate) async fn verify_deliverable_reuse_in(
+pub async fn verify_deliverable_reuse_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	root_task_id: Uuid,

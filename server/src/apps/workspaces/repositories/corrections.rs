@@ -184,3 +184,20 @@ pub(crate) async fn create_closed_root_correction(
 	}
 	Ok((new_thread_id, task, taints))
 }
+
+/// Public service entry point opening a viewer-scoped authorization transaction
+/// for a closed-Root human Correction Request (ADR 0173, ADR 0238, #1510).
+pub async fn submit_closed_root_correction(
+	store: &Store,
+	identity: &crate::authorization::identity::SubjectIdentity,
+	scratch_policy: &crate::config::ScratchOperatorPolicy,
+	request: &ClosedRootCorrectionRequest,
+	input: NewTask,
+	key: Option<&str>,
+) -> Result<(Uuid, Task, Vec<(Uuid, TaintRecord)>)> {
+	let mut access = Access::begin(store, identity).await?;
+	let result =
+		create_closed_root_correction(&mut access, store, scratch_policy, request, input, key)
+			.await;
+	access.finish(result).await
+}
