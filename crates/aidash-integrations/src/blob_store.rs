@@ -22,10 +22,44 @@ fn external(e: impl std::fmt::Display) -> Error {
 /// for interrupted processes.
 pub struct ObjectBlobStore {
 	store: Arc<dyn ObjectStore>,
+	/// True only when the underlying object store guarantees immutable object
+	/// version, Tenant isolation, exact length, and verified SHA-256 on read.
+	immutable_verified: bool,
 }
 impl ObjectBlobStore {
 	pub fn new(store: Arc<dyn ObjectStore>) -> Self {
-		Self { store }
+		Self {
+			store,
+			immutable_verified: false,
+		}
+	}
+
+	/// Opt in to direct one-pass streaming only when the backend guarantees
+	/// immutable version integrity on read (ADR 0228).
+	pub fn with_immutable_verified(mut self, verified: bool) -> Self {
+		self.immutable_verified = verified;
+		self
+	}
+
+	async fn verify_existing(&self, path: &ObjectPath, digest: Digest, size: u64) -> Result<()> {
+		let value = self.store.get(path).await.map_err(|error| match error {
+			object_store::Error::NotFound { .. } => Error::Conflict("OBJECT_INTEGRITY".into()),
+			other => external(other),
+		})?;
+		let mut stream = value.into_stream();
+		let mut hash = Sha256::new();
+		let mut count = 0u64;
+		while let Some(chunk) = stream.try_next().await.map_err(external)? {
+			count = count
+				.checked_add(chunk.len() as u64)
+				.filter(|&n| n <= size)
+				.ok_or_else(|| Error::Conflict("OBJECT_INTEGRITY".into()))?;
+			hash.update(&chunk);
+		}
+		if count != size || hash.finalize().as_slice() != digest.as_bytes() {
+			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+		}
+		Ok(())
 	}
 
 	/// Uses standard AWS credential and endpoint environment configuration.
@@ -68,7 +102,12 @@ impl BlobStore for ObjectBlobStore {
 	) -> Result<PutResult> {
 		let destination = Self::path(tenant, digest);
 		match self.store.head(&destination).await {
-			Ok(meta) if meta.size == size => return Ok(PutResult::AlreadyPresent),
+			Ok(meta) if meta.size == size => {
+				// Never short-circuit AlreadyPresent on size match alone: verify
+				// the stored object's SHA-256 so corruption/tampering cannot pass (ADR 0228).
+				self.verify_existing(&destination, digest, size).await?;
+				return Ok(PutResult::AlreadyPresent);
+			}
 			Ok(_) => return Err(Error::Conflict("OBJECT_INTEGRITY".into())),
 			Err(object_store::Error::NotFound { .. }) => {}
 			Err(error) => return Err(external(error)),
@@ -200,6 +239,9 @@ impl BlobStore for ObjectBlobStore {
 		}
 		Ok(())
 	}
+	fn guarantees_immutable_read_integrity(&self) -> bool {
+		self.immutable_verified
+	}
 }
 
 pub struct LocalBlobStore(ObjectBlobStore);
@@ -237,6 +279,11 @@ impl BlobStore for LocalBlobStore {
 	}
 	async fn delete_tenant(&self, tenant: &str) -> Result<()> {
 		self.0.delete_tenant(tenant).await
+	}
+	fn guarantees_immutable_read_integrity(&self) -> bool {
+		// Local POSIX filesystems lack immutable read-time integrity guarantees,
+		// so reads spool and verify SHA-256 + exact length before egress (ADR 0228).
+		false
 	}
 }
 
@@ -355,5 +402,22 @@ mod tests {
 			object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap(),
 		))
 		.await;
+	}
+
+	#[tokio::test]
+	async fn put_if_absent_rejects_corrupted_same_size_existing_object() {
+		let backend = Arc::new(object_store::memory::InMemory::new());
+		let store = ObjectBlobStore::new(backend.clone());
+		assert!(!store.guarantees_immutable_read_integrity());
+		let digest: Digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+			.parse()
+			.unwrap();
+		let path = ObjectBlobStore::path("one", digest);
+		backend.put(&path, b"xyz".to_vec().into()).await.unwrap();
+		let err = store
+			.put_if_absent("one", digest, 3, Box::pin(std::io::Cursor::new(b"abc")))
+			.await
+			.unwrap_err();
+		assert!(matches!(err, Error::Conflict(ref c) if c == "OBJECT_INTEGRITY"));
 	}
 }

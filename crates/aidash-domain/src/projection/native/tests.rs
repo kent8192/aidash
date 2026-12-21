@@ -1616,6 +1616,8 @@ fn page_images_replay_at_their_tool_result_in_all_transports() {
 		}),
 		name: "Page 12 of books/x.pdf".into(),
 		audio: false,
+		unavailable: false,
+		format: None,
 	}));
 	let key = run.history[1].media().next().unwrap().key;
 	let build = |run: &Context| ModelRequest {
@@ -1706,6 +1708,8 @@ fn run_message_attachment_stays_inside_its_evidence_message() {
 				}),
 				name: "capture.png".into(),
 				audio: false,
+				unavailable: false,
+				format: None,
 			},
 		)],
 	);

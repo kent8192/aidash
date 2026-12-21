@@ -274,6 +274,7 @@ async fn http_claim_persists_owner_authority_for_native_streams_and_disconnect_s
 			..Default::default()
 		},
 		cache_salt: fixture.f.store.cache_salt.clone(),
+		media_opener: None,
 	};
 	let progress = Progress::default();
 	let response = provider

@@ -544,7 +544,25 @@
       "properties": { "existingSecret": { "type": "string" } },
       "additionalProperties": false
     },
-    "server": { "$ref": "#/definitions/role" },
+    "server": {
+      "allOf": [
+        { "$ref": "#/definitions/role" },
+        {
+          "type": "object",
+          "required": ["spool"],
+          "properties": {
+            "spool": { "$ref": "#/definitions/spool" },
+            "resources": {
+              "type": "object",
+              "properties": {
+                "requests": { "$ref": "#/definitions/workerResources" },
+                "limits": { "$ref": "#/definitions/workerResources" }
+              }
+            }
+          }
+        }
+      ]
+    },
     "worker": {
       "allOf": [
         { "$ref": "#/definitions/role" },
@@ -553,23 +571,7 @@
           "required": ["slots", "spool"],
           "properties": {
             "slots": { "type": "integer", "minimum": 1, "maximum": 64 },
-            "spool": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["enabled", "path", "sizeLimit"],
-              "properties": {
-                "enabled": { "type": "boolean" },
-                "path": {
-                  "type": "string",
-                  "pattern": "^(/[A-Za-z0-9_-][A-Za-z0-9_.-]*)+$"
-                },
-                "sizeLimit": {
-                  "type": "string",
-                  "pattern": "^[1-9][0-9]*(Ki|Mi|Gi|Ti)$"
-                },
-                "maxBytes": { "type": ["integer", "null"], "minimum": 1 }
-              }
-            },
+            "spool": { "$ref": "#/definitions/spool" },
             "resources": {
               "type": "object",
               "properties": {
@@ -656,6 +658,23 @@
     }
   },
   "definitions": {
+    "spool": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "path", "sizeLimit"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "path": {
+          "type": "string",
+          "pattern": "^(/[A-Za-z0-9_-][A-Za-z0-9_.-]*)+$"
+        },
+        "sizeLimit": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*(Ki|Mi|Gi|Ti)$"
+        },
+        "maxBytes": { "type": ["integer", "null"], "minimum": 1 }
+      }
+    },
     "workerResources": {
       "type": "object",
       "required": ["ephemeral-storage"],

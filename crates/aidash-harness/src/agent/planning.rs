@@ -130,7 +130,7 @@ impl Projection {
 				.content_parts
 				.iter()
 				.filter(|p| p.route_format().is_some())
-				.map(|p| p.memory_bytes())
+				.map(|p| usize::try_from(p.payload_bytes()).unwrap_or(usize::MAX))
 				.fold(0, usize::saturating_add),
 			selected: selection.delivered.len(),
 			older: media

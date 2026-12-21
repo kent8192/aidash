@@ -205,6 +205,11 @@ fn parts(parts: &[ContentPart]) -> Vec<Value> {
 				media_type, base64, ..
 			} => json!({"image":media_type,"base64":base64}),
 			ContentPart::Audio { format, bytes } => json!({"audio":format,"bytes":bytes}),
+			ContentPart::Handle(handle) => json!({
+				"handle": handle.sha256,
+				"media_type": handle.media_type,
+				"size_bytes": handle.size_bytes,
+			}),
 		})
 		.collect()
 }
@@ -1037,22 +1042,18 @@ fn conversion_plans_choose_among_formats_not_files() {
 
 #[rstest]
 #[tokio::test]
-async fn selected_media_past_worker_memory_are_refused_before_they_are_read(
+async fn per_step_media_memory_bytes_cap_is_retired_under_streaming_handles(
 	mut file_scope: FileScope,
 ) {
-	// Arrange: a file declared larger than one inference may hold.
-	file_scope.files[0].size = MEDIA_MEMORY_BYTES + 1;
+	// Arrange: a file declared larger than the retired 256 MiB per-step limit.
+	file_scope.files[0].size = 256 * 1024 * 1024 + 1;
 	let selections = [selection(&file_scope, id(1))];
 
-	// Act
-	let error = selected(&mut file_scope, &selections).await.err().unwrap();
+	// Act: per-step MEDIA_MEMORY_BYTES is retired by ADR 0228.
+	let parts = selected(&mut file_scope, &selections).await.unwrap();
 
-	// Assert
-	assert!(
-		matches!(&error, Error::Invalid(message) if message.starts_with("MEDIA_MEMORY")),
-		"{error:?}"
-	);
-	assert_eq!(file_scope.calls, vec![("snapshot", Uuid::nil())]);
+	// Assert: selection succeeds without MEDIA_MEMORY refusal.
+	assert_eq!(parts.len(), 2);
 }
 
 #[rstest]

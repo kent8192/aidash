@@ -1,17 +1,23 @@
-//! Step Admission (ADR 0153).
+//! Step Admission (ADR 0153, ADR 0228).
 //!
-//! A worker step holds several Work connections at once: the Run authority
-//! lease, the step's own data connection, and one more for each tool call of a
-//! Tool Batch beyond the first. If every slot claimed a Run and then asked for
-//! those connections, slots holding some would wait for slots holding others,
-//! and the wait would end in `Pool timed out`. So a slot waits here, before it
-//! claims anything, until the Work pool can give its step every connection it
-//! may hold. A step that cannot be admitted waits; it never starts and then
-//! fails for lack of a connection.
+//! A worker step holds several Work connections at once (the Run authority lease,
+//! the step's data connection, and one extra per batched tool call beyond the
+//! first) AND non-streaming working memory (context decoding, tool results,
+//! streaming buffers, SSE assembly, auxiliary calls, and background jobs).
 //!
-//! What is left of the Work pool after the steps' share serves everything else
-//! that borrows from it briefly: requests, the outbox, claims, lease renewals
-//! and interruption polls.
+//! To prevent hold-and-wait deadlocks:
+//! - A slot waits here, holding NO DB connections or authority locks, until BOTH
+//!   an initial working-memory permit ([`WorkingMemoryBudget`]) and the full Work
+//!   pool connection weight are available.
+//! - If one pool is free and the other is busy, the acquired permit is dropped
+//!   before waiting on the busy pool (zero hold-and-wait).
+//! - Once admitted, callers holding DB connections or authority locks MUST never
+//!   block waiting for additional memory or spool permits; they use
+//!   [`StepPermitGuard::try_escalate_memory`] and release-and-readmit instead.
+use aidash_application::worker_budget::{
+	BudgetRefusal, DEFAULT_WORKING_MEMORY_BYTES, MemoryPermit, STEP_INITIAL_MEMORY_BYTES,
+	WorkerSpool, WorkingMemoryBudget,
+};
 use std::{sync::Arc, time::Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -19,32 +25,109 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 const HEADROOM_PERCENT: usize = 30;
 const MINIMUM_HEADROOM: usize = 3;
 
+/// Held for the lifetime of an admitted step. Dropping it releases both the
+/// Work pool connection weight and the working-memory permit atomically, even
+/// on cancellation, timeout, panic, or lease loss.
+#[derive(Debug)]
+pub struct StepPermitGuard {
+	_work: OwnedSemaphorePermit,
+	memory: MemoryPermit,
+}
+
+impl StepPermitGuard {
+	/// Assign the pre-claim working-memory permit to the claimed Tenant for
+	/// fair anti-starvation tracking.
+	pub fn assign_tenant(&mut self, tenant: String) {
+		self.memory.assign_tenant(tenant);
+	}
+
+	/// Borrow bytes from this step's permit for an auxiliary call without
+	/// double-permitting.
+	pub fn try_sub_allocate_memory(
+		&self,
+		bytes: u64,
+	) -> Option<aidash_application::worker_budget::MemorySubPermit> {
+		self.memory.try_sub_allocate(bytes)
+	}
+
+	/// Non-blocking escalation safe while holding DB connections or authority locks.
+	/// On `NeedsReleaseAndReadmit`, drop held resources and re-admit via [`StepAdmission`].
+	pub fn try_escalate_memory(
+		&mut self,
+		admission: &StepAdmission,
+		target_bytes: u64,
+		reason: &'static str,
+	) -> Result<(), BudgetRefusal> {
+		admission
+			.memory
+			.try_grow(&mut self.memory, target_bytes, reason)
+	}
+
+	pub fn memory_bytes(&self) -> u64 {
+		self.memory.total_bytes()
+	}
+}
+
 #[derive(Debug)]
 pub struct StepAdmission {
 	permits: Arc<Semaphore>,
+	memory: Arc<WorkingMemoryBudget>,
+	spool: Arc<WorkerSpool>,
 	/// Work connections one step may hold at once.
 	weight: u32,
-	/// Steps that can run at once.
+	/// Steps admitted by the Work pool alone.
+	work_steps: usize,
+	/// Initial working-memory reservation per admitted step.
+	step_memory_bytes: u64,
+	/// Steps that can run at once under BOTH the Work pool and working-memory budget.
 	steps: usize,
 }
 
 impl StepAdmission {
 	/// Admission for a Work pool of `work` connections and a process Tool
-	/// Parallelism ceiling of `tool_parallelism`.
+	/// Parallelism ceiling of `tool_parallelism`, using the default process-wide
+	/// working-memory budget and a disabled spool.
 	pub fn new(work: usize, tool_parallelism: usize) -> Self {
+		Self::with_budgets(
+			work,
+			tool_parallelism,
+			WorkingMemoryBudget::new(DEFAULT_WORKING_MEMORY_BYTES),
+			WorkerSpool::disabled(),
+		)
+	}
+
+	/// Admission sharing explicit process-wide working-memory and disk-spool budgets.
+	pub fn with_budgets(
+		work: usize,
+		tool_parallelism: usize,
+		memory: Arc<WorkingMemoryBudget>,
+		spool: Arc<WorkerSpool>,
+	) -> Self {
 		let weight = step_weight(tool_parallelism);
 		let available = work.saturating_sub(headroom(work)).max(weight);
-		let steps = available / weight;
+		let work_steps = available / weight;
+		let step_memory_bytes = STEP_INITIAL_MEMORY_BYTES.min(memory.ceiling_bytes());
+		let memory_steps = memory.step_capacity(step_memory_bytes).max(1);
+		let steps = work_steps.min(memory_steps);
 		Self {
-			permits: Arc::new(Semaphore::new(steps * weight)),
+			permits: Arc::new(Semaphore::new(work_steps * weight)),
+			memory,
+			spool,
 			weight: weight as u32,
+			work_steps,
+			step_memory_bytes,
 			steps,
 		}
 	}
 
-	/// How many steps can run at once.
+	/// How many steps can run at once under both the Work pool and memory budget.
 	pub fn steps(&self) -> usize {
 		self.steps
+	}
+
+	/// How many steps the Work pool alone admits (ADR 0153).
+	pub fn work_steps(&self) -> usize {
+		self.work_steps
 	}
 
 	/// Work connections one step may hold at once.
@@ -52,19 +135,116 @@ impl StepAdmission {
 		self.weight
 	}
 
-	/// Wait until a step can be admitted. The permit is held until the step and
-	/// anything it claimed have finished.
-	pub async fn admit(&self) -> OwnedSemaphorePermit {
-		let started = Instant::now();
-		let permit = self
-			.permits
-			.clone()
-			.acquire_many_owned(self.weight)
+	pub fn step_memory_bytes(&self) -> u64 {
+		self.step_memory_bytes
+	}
+
+	pub fn memory(&self) -> &Arc<WorkingMemoryBudget> {
+		&self.memory
+	}
+
+	pub fn spool(&self) -> &Arc<WorkerSpool> {
+		&self.spool
+	}
+
+	/// Wait (holding NO DB connections or authority locks) until a step can be
+	/// admitted under both the working-memory budget and the Work pool.
+	pub async fn admit(&self) -> StepPermitGuard {
+		self.admit_for("__worker_slot__", self.step_memory_bytes)
 			.await
-			.expect("the step admission semaphore is never closed");
-		metrics::histogram!("aidash_step_admission_wait_seconds")
-			.record(started.elapsed().as_secs_f64());
-		permit
+			.expect("default step memory reservation never exceeds process ceiling")
+	}
+
+	/// Admit a step for a known `tenant` and explicit `memory_bytes` reservation
+	/// (used on initial admission and release-and-readmit escalation).
+	/// Fails fast if `memory_bytes` exceeds the process-wide working-memory ceiling.
+	pub async fn admit_for(
+		&self,
+		tenant: &str,
+		memory_bytes: u64,
+	) -> Result<StepPermitGuard, BudgetRefusal> {
+		let started = Instant::now();
+		if memory_bytes > self.memory.ceiling_bytes() {
+			metrics::counter!("aidash_worker_memory_refusals_total", "reason" => "exceeds_ceiling")
+				.increment(1);
+			return Err(BudgetRefusal::ExceedsCeiling {
+				resource: "worker_working_memory",
+				requested: memory_bytes,
+				ceiling: self.memory.ceiling_bytes(),
+			});
+		}
+		if aidash_application::worker_budget::is_holding_lock() {
+			return Err(BudgetRefusal::NeedsReleaseAndReadmit {
+				resource: "worker_working_memory",
+				requested: memory_bytes,
+				used: self.memory.snapshot().used_bytes,
+				ceiling: self.memory.ceiling_bytes(),
+				reason: "step",
+			});
+		}
+		let mut wait_reason = "none";
+		loop {
+			// Wait on the fair FIFO Work-pool semaphore while holding NO memory permit.
+			// Never drop-and-re-try a FIFO semaphore permit when other waiters exist:
+			// dropping passes the permit straight to the next waiter and starves
+			// `try_acquire_many_owned` in a busy livelock ring.
+			let work_started = Instant::now();
+			let work_permit = self
+				.permits
+				.clone()
+				.acquire_many_owned(self.weight)
+				.await
+				.expect("the step admission semaphore is never closed");
+			if work_started.elapsed().as_millis() > 0 {
+				wait_reason = "work_pool";
+			}
+			// Zero hold-and-wait: attempt non-blocking memory acquisition while
+			// holding `work_permit`, and drop `work_permit` immediately if memory
+			// is saturated.
+			match self.memory.try_acquire_probe(tenant, memory_bytes, "step") {
+				Ok(memory_permit) => {
+					metrics::histogram!(
+						"aidash_step_admission_wait_seconds",
+						"reason" => wait_reason
+					)
+					.record(started.elapsed().as_secs_f64());
+					return Ok(StepPermitGuard {
+						_work: work_permit,
+						memory: memory_permit,
+					});
+				}
+				Err(BudgetRefusal::Exhausted { .. }) => {
+					drop(work_permit);
+					wait_reason = "working_memory";
+					let memory_permit = self.memory.acquire(tenant, memory_bytes, "step").await?;
+					match self.permits.clone().try_acquire_many_owned(self.weight) {
+						Ok(work_permit) => {
+							metrics::histogram!(
+								"aidash_step_admission_wait_seconds",
+								"reason" => wait_reason
+							)
+							.record(started.elapsed().as_secs_f64());
+							return Ok(StepPermitGuard {
+								_work: work_permit,
+								memory: memory_permit,
+							});
+						}
+						Err(_) => {
+							drop(memory_permit);
+							wait_reason = "work_pool";
+							// Both pools are simultaneously contended; pause briefly
+							// before re-entering the FIFO Work-pool queue so waiters
+							// cannot spin-loop against each other.
+							tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+						}
+					}
+				}
+				Err(other) => {
+					drop(work_permit);
+					return Err(other);
+				}
+			}
+		}
 	}
 }
 
@@ -122,5 +302,175 @@ mod tests {
 			.await
 			.expect("admitted once a step finished")
 			.unwrap();
+	}
+
+	#[tokio::test]
+	async fn step_admission_bounds_memory_and_never_deadlocks_on_release_and_readmit() {
+		let memory = WorkingMemoryBudget::new(8 * 1024 * 1024);
+		let spool = WorkerSpool::disabled();
+		let admission = Arc::new(StepAdmission::with_budgets(47, 1, memory.clone(), spool));
+		assert_eq!(admission.steps(), 2);
+
+		let first = admission.admit_for("t1", 4 * 1024 * 1024).await.unwrap();
+		let mut second = admission.admit_for("t2", 4 * 1024 * 1024).await.unwrap();
+
+		// Escalating while holding a lock refuses immediately instead of deadlocking.
+		let err = aidash_application::worker_budget::with_held_lock(async {
+			second.try_escalate_memory(&admission, 8 * 1024 * 1024, "large_decode")
+		})
+		.await
+		.unwrap_err();
+		assert!(matches!(err, BudgetRefusal::NeedsReleaseAndReadmit { .. }));
+
+		// Single request exceeding the process ceiling fails fast.
+		let oversized = admission
+			.admit_for("t2", 16 * 1024 * 1024)
+			.await
+			.unwrap_err();
+		assert!(matches!(oversized, BudgetRefusal::ExceedsCeiling { .. }));
+
+		// Release-and-readmit succeeds cleanly once capacity frees up.
+		drop(second);
+		drop(first);
+		let escalated = admission.admit_for("t2", 8 * 1024 * 1024).await.unwrap();
+		assert_eq!(escalated.memory_bytes(), 8 * 1024 * 1024);
+		drop(escalated);
+		assert_eq!(memory.snapshot().used_bytes, 0);
+	}
+
+	#[tokio::test]
+	async fn many_concurrent_slots_make_progress_without_semaphore_probe_livelock() {
+		let admission = Arc::new(StepAdmission::new(8, 1));
+		assert_eq!(admission.work_steps(), 2);
+
+		// Hold both Work-pool slots while 16 additional slots queue up (mimicking
+		// worker_count=64 > work_steps in production).
+		let first = admission.admit().await;
+		let second = admission.admit().await;
+
+		let mut tasks = Vec::new();
+		for _ in 0..16 {
+			let admission = admission.clone();
+			tasks.push(tokio::spawn(async move {
+				let permit = admission.admit().await;
+				tokio::task::yield_now().await;
+				drop(permit);
+			}));
+		}
+		tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+		drop(first);
+		drop(second);
+
+		tokio::time::timeout(std::time::Duration::from_secs(2), async {
+			for task in tasks {
+				task.await.unwrap();
+			}
+		})
+		.await
+		.expect("all queued worker slots must be admitted without semaphore probe livelock");
+		assert_eq!(admission.memory().snapshot().used_bytes, 0);
+	}
+
+	/// #1957 H8: force each fallback branch. A waiter whose memory probe fails
+	/// waits for memory holding no Work; once memory frees while Work is taken,
+	/// its second probe fails and it waits for Work holding no memory. Releasing
+	/// both admits it, and a cancelled waiter leaks nothing.
+	#[tokio::test]
+	async fn the_combined_fallback_never_holds_one_resource_while_waiting_for_the_other() {
+		const MIB: u64 = 1024 * 1024;
+		let memory = WorkingMemoryBudget::new(8 * MIB);
+		let admission = Arc::new(StepAdmission::with_budgets(
+			8,
+			1,
+			memory.clone(),
+			WorkerSpool::disabled(),
+		));
+		let all_work = admission.weight * admission.work_steps as u32;
+		let idle = || std::time::Duration::from_millis(30);
+
+		// Memory is held outside admission; Work is free.
+		let memory_blocker = memory.try_acquire("other", 8 * MIB, "test").unwrap();
+		let waiter = {
+			let admission = admission.clone();
+			tokio::spawn(async move { admission.admit_for("t1", 4 * MIB).await })
+		};
+		tokio::time::sleep(idle()).await;
+		assert!(!waiter.is_finished());
+		assert_eq!(
+			admission.permits.available_permits(),
+			all_work as usize,
+			"a waiter for memory must not hold Work"
+		);
+
+		// Take all Work, then free memory: the waiter's next probe for Work fails.
+		let work_blocker = admission
+			.permits
+			.clone()
+			.acquire_many_owned(all_work)
+			.await
+			.unwrap();
+		drop(memory_blocker);
+		tokio::time::sleep(idle()).await;
+		assert!(!waiter.is_finished());
+		assert_eq!(
+			memory.snapshot().used_bytes,
+			0,
+			"a waiter for Work must not hold memory"
+		);
+
+		// A second waiter is cancelled while blocked and leaks nothing.
+		let cancelled = {
+			let admission = admission.clone();
+			tokio::spawn(async move { admission.admit_for("t2", 4 * MIB).await })
+		};
+		tokio::time::sleep(idle()).await;
+		cancelled.abort();
+		let _ = cancelled.await;
+
+		drop(work_blocker);
+		let admitted = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+			.await
+			.expect("admitted once both resources are free")
+			.unwrap()
+			.unwrap();
+		assert_eq!(admitted.memory_bytes(), 4 * MIB);
+		drop(admitted);
+		assert_eq!(memory.snapshot().used_bytes, 0);
+		assert_eq!(admission.permits.available_permits(), all_work as usize);
+	}
+
+	#[tokio::test]
+	async fn simultaneous_memory_and_work_pool_contention_makes_progress_without_deadlock() {
+		let memory = WorkingMemoryBudget::new(8 * 1024 * 1024);
+		let spool = WorkerSpool::disabled();
+		let admission = Arc::new(StepAdmission::with_budgets(8, 1, memory.clone(), spool));
+		assert_eq!(admission.work_steps(), 2);
+		assert_eq!(admission.steps(), 2);
+
+		let first = admission.admit_for("t1", 4 * 1024 * 1024).await.unwrap();
+		let second = admission.admit_for("t2", 4 * 1024 * 1024).await.unwrap();
+
+		let mut tasks = Vec::new();
+		for i in 0..12 {
+			let admission = admission.clone();
+			let tenant = format!("t{}", i % 3);
+			tasks.push(tokio::spawn(async move {
+				let permit = admission.admit_for(&tenant, 4 * 1024 * 1024).await.unwrap();
+				tokio::task::yield_now().await;
+				drop(permit);
+			}));
+		}
+		tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+		drop(first);
+		drop(second);
+
+		tokio::time::timeout(std::time::Duration::from_secs(3), async {
+			for task in tasks {
+				task.await.unwrap();
+			}
+		})
+		.await
+		.expect("all waiters must complete under simultaneous memory and work-pool contention");
+		assert_eq!(memory.snapshot().used_bytes, 0);
 	}
 }

@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 pub mod reasoning;
 pub mod responses;
 pub mod usage;
+pub mod wire;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ToolSpec {
@@ -416,6 +417,8 @@ impl ModelResponse {
 #[derive(Debug, Clone)]
 pub enum ContentPart {
 	Text(String),
+	/// Lightweight, reopenable handle streamed directly at HTTP dispatch (ADR 0228).
+	Handle(Box<crate::media::MediaHandle>),
 	Image {
 		media_type: String,
 		bytes: Vec<u8>,
@@ -558,15 +561,27 @@ impl ContentPart {
 
 	pub fn memory_bytes(&self) -> usize {
 		match self {
-			Self::Text(_) => 0,
+			Self::Text(_) | Self::Handle(_) => 0,
 			Self::Image { bytes, .. } | Self::Audio { bytes, .. } => bytes.len(),
 			Self::EncodedImage { base64, .. } => base64.len(),
+		}
+	}
+
+	/// Decoded media byte size used for request payload-shape tracking (ADR 0227),
+	/// distinct from worker heap usage ([`Self::memory_bytes`]).
+	pub fn payload_bytes(&self) -> u64 {
+		match self {
+			Self::Text(_) => 0,
+			Self::Handle(handle) => handle.size_bytes,
+			Self::Image { bytes, .. } | Self::Audio { bytes, .. } => bytes.len() as u64,
+			Self::EncodedImage { size, .. } => *size as u64,
 		}
 	}
 
 	pub fn route_format(&self) -> Option<&str> {
 		match self {
 			Self::Text(_) => None,
+			Self::Handle(handle) => handle.route_format(),
 			Self::Image { media_type, .. } | Self::EncodedImage { media_type, .. } => {
 				Some(media_type)
 			}
@@ -575,12 +590,17 @@ impl ContentPart {
 	}
 
 	pub fn is_image(&self) -> bool {
-		matches!(self, Self::Image { .. } | Self::EncodedImage { .. })
+		match self {
+			Self::Handle(handle) => handle.is_image(),
+			Self::Image { .. } | Self::EncodedImage { .. } => true,
+			Self::Text(_) | Self::Audio { .. } => false,
+		}
 	}
 
 	fn openrouter(&self) -> Value {
 		match self {
 			Self::Text(text) => json!({"type":"text","text":text}),
+			Self::Handle(_) => self.part_frame(),
 			Self::Image { media_type, bytes } => {
 				json!({"type":"image_url","image_url":{"url":format!("data:{media_type};base64,{}",base64::engine::general_purpose::STANDARD.encode(bytes))}})
 			}
@@ -600,6 +620,13 @@ impl ContentPart {
 	fn part_frame(&self) -> Value {
 		match self {
 			Self::Text(_) => self.openrouter(),
+			Self::Handle(handle) if handle.is_image() => {
+				json!({"type":"image_url","image_url":{"url":format!("data:{};base64,", handle.media_type)}})
+			}
+			Self::Handle(handle) => {
+				let format = Self::format_for_media_type(&handle.media_type).unwrap_or("wav");
+				json!({"type":"input_audio","input_audio":{"data":"","format":format}})
+			}
 			Self::Image { media_type, .. } | Self::EncodedImage { media_type, .. } => {
 				json!({"type":"image_url","image_url":{"url":format!("data:{media_type};base64,")}})
 			}
@@ -612,41 +639,59 @@ impl ContentPart {
 	fn validate(&self) -> Result<()> {
 		match self {
 			Self::Text(_) => Ok(()),
+			Self::Handle(handle) => handle.validate_metadata(),
 			Self::Image { media_type, bytes } => validate_image(media_type, bytes),
 			// Its signature was checked as it was read.
 			Self::EncodedImage { .. } => Ok(()),
-			Self::Audio { format, bytes } => {
-				let valid = match format.as_str() {
-					"wav" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE"),
-					"mp3" => {
-						bytes.starts_with(b"ID3")
-							|| bytes.get(..4).is_some_and(|header| {
-								header[0] == 0xff
-							&& header[1] & 0xe0 == 0xe0 // 11-bit sync word
-							&& (header[1] >> 3) & 0x03 != 0x01 // reserved version
-							&& (header[1] >> 1) & 0x03 == 0x01 // Layer III
-							&& header[2] >> 4 != 0x0f // reserved bitrate
-							&& (header[2] >> 2) & 0x03 != 0x03 // reserved sample rate
-							})
-					}
-					"m4a" => bytes.get(4..8) == Some(b"ftyp"),
-					"aac" => bytes
-						.get(..2)
-						.is_some_and(|header| header[0] == 0xff && header[1] & 0xf6 == 0xf0),
-					"ogg" => bytes.starts_with(b"OggS"),
-					"webm" => bytes.starts_with(b"\x1a\x45\xdf\xa3"),
-					"flac" => bytes.starts_with(b"fLaC"),
-					_ => false,
-				};
-				if !valid {
-					return Err(Error::Invalid(
-						"audio format does not match a supported file signature".into(),
-					));
-				}
-				Ok(())
-			}
+			Self::Audio { format, bytes } => validate_audio_format(format, bytes),
 		}
 	}
+}
+
+/// Number of leading bytes needed to validate every supported image or audio signature.
+pub const MEDIA_HEADER_BYTES: usize = IMAGE_SIGNATURE_BYTES;
+
+/// Validate the first bytes (up to [`MEDIA_HEADER_BYTES`]) of a declared image
+/// or audio MIME type without reading the full file.
+pub fn validate_media_header(media_type: &str, head: &[u8]) -> Result<()> {
+	match ContentPart::modality_for_media_type(media_type)? {
+		"image" => validate_image(media_type, head),
+		_ => {
+			let format = ContentPart::format_for_media_type(media_type)?;
+			validate_audio_format(format, head)
+		}
+	}
+}
+
+fn validate_audio_format(format: &str, bytes: &[u8]) -> Result<()> {
+	let valid = match format {
+		"wav" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE"),
+		"mp3" => {
+			bytes.starts_with(b"ID3")
+				|| bytes.get(..4).is_some_and(|header| {
+					header[0] == 0xff
+						&& header[1] & 0xe0 == 0xe0 // 11-bit sync word
+						&& (header[1] >> 3) & 0x03 != 0x01 // reserved version
+						&& (header[1] >> 1) & 0x03 == 0x01 // Layer III
+						&& header[2] >> 4 != 0x0f // reserved bitrate
+						&& (header[2] >> 2) & 0x03 != 0x03 // reserved sample rate
+				})
+		}
+		"m4a" => bytes.get(4..8) == Some(b"ftyp"),
+		"aac" => bytes
+			.get(..2)
+			.is_some_and(|header| header[0] == 0xff && header[1] & 0xf6 == 0xf0),
+		"ogg" => bytes.starts_with(b"OggS"),
+		"webm" => bytes.starts_with(b"\x1a\x45\xdf\xa3"),
+		"flac" => bytes.starts_with(b"fLaC"),
+		_ => false,
+	};
+	if !valid {
+		return Err(Error::Invalid(
+			"audio format does not match a supported file signature".into(),
+		));
+	}
+	Ok(())
 }
 
 /// Validate a declared image MIME type against the supported file signatures.
@@ -827,9 +872,15 @@ impl ModelRequest {
 
 	/// UTF-8 projection size, excluding binary payloads and output capacity.
 	pub fn projection_bytes(&self) -> usize {
-		self.projection_frame(&self.content_parts)
-			.map(|body| body.to_string().len())
-			.unwrap_or(usize::MAX)
+		let Ok(body) = self.projection_frame(&self.content_parts) else {
+			return usize::MAX;
+		};
+		let mut count = crate::digest::CountWriter::new();
+		if crate::digest::write_canonical_value(&mut count, &body).is_ok() {
+			count.count()
+		} else {
+			usize::MAX
+		}
 	}
 
 	pub fn validate(&self) -> Result<()> {
@@ -859,7 +910,90 @@ impl ModelRequest {
 	}
 }
 
+impl ModelContext {
+	/// Stream canonical sorted-key JSON matching `serde_json::to_value(self)` without
+	/// materializing a `Value` DOM for the full history array.
+	pub(crate) fn write_canonical_json(&self, writer: &mut impl std::io::Write) -> Result<()> {
+		use crate::digest::{CanonicalObject, write_canonical_slice};
+		match self {
+			Self::Native(native) => {
+				let mut obj = CanonicalObject::begin(writer)?;
+				obj.field_with("attachments", |w| {
+					write_canonical_slice(w, &native.attachments)
+				})?;
+				if let Some(harness) = &native.harness {
+					obj.field_str("harness", harness)?;
+				}
+				obj.field_with("history", |w| write_canonical_slice(w, &native.history))?;
+				if !native.revision.is_original_native() {
+					obj.field_json("revision", &native.revision)?;
+				}
+				if let Some(summary) = &native.run_message_summary {
+					obj.field_json("run_message_summary", summary)?;
+				}
+				if native.standalone {
+					obj.field_bool("standalone", true)?;
+				}
+				obj.field_str("volatile", &native.volatile)?;
+				obj.finish()
+			}
+			Self::Sampling(sampling) => {
+				let mut obj = CanonicalObject::begin(writer)?;
+				obj.field_with("sampling_messages", |w| {
+					write_canonical_slice(w, &sampling.sampling_messages)
+				})?;
+				obj.finish()
+			}
+		}
+	}
+}
+
 impl ModelRequest {
+	/// Stream canonical sorted-key JSON matching `serde_json::to_value(self)` without
+	/// materializing a full `serde_json::Value` DOM.
+	pub(crate) fn write_canonical_json(&self, writer: &mut impl std::io::Write) -> Result<()> {
+		use crate::digest::{CanonicalObject, write_canonical_slice};
+		let mut obj = CanonicalObject::begin(writer)?;
+		if self.cache_breakpoints {
+			obj.field_bool("cache_breakpoints", true)?;
+		}
+		if let Some(scope) = &self.cache_scope {
+			obj.field_json("cache_scope", scope)?;
+		}
+		obj.field_with("context", |w| self.context.write_canonical_json(w))?;
+		if self.in_history_exposure {
+			obj.field_bool("in_history_exposure", true)?;
+		}
+		if !self.input_format.is_chat() {
+			obj.field_json("input_format", &self.input_format)?;
+		}
+		obj.field_str("instructions", &self.instructions)?;
+		if let Some(cap) = self.max_output_tokens {
+			obj.field_u64("max_output_tokens", u64::from(cap))?;
+		}
+		if !self.provider_tools.is_empty() {
+			obj.field_with("provider_tools", |w| {
+				write_canonical_slice(w, &self.provider_tools)
+			})?;
+		}
+		if let Some(format) = &self.response_format {
+			obj.field_json("response_format", format)?;
+		}
+		if self.tool_choice_none {
+			obj.field_bool("tool_choice_none", true)?;
+		}
+		obj.field_with("tools", |w| write_canonical_slice(w, &self.tools))?;
+		obj.finish()
+	}
+
+	/// Canonical digest of this request's serialized metadata without materializing
+	/// a `serde_json::Value` DOM (matches `registry::rules::digest(&serde_json::to_value(self)?)`).
+	pub fn source_request_digest(&self) -> Result<String> {
+		let mut writer = crate::digest::Sha256Writer::new();
+		self.write_canonical_json(&mut writer)?;
+		Ok(writer.finish_prefixed())
+	}
+
 	/// Identity of the fixed head of a salted request's Stable Prefix: its
 	/// Projection Version, Tenant, Cache Salt Key version, `system` and tool
 	/// definitions. It changes exactly when a provider can no longer reuse a
@@ -870,24 +1004,32 @@ impl ModelRequest {
 	/// `None` for an unsalted request.
 	pub fn cache_identity(&self) -> Option<String> {
 		let scope = self.cache_scope.as_ref()?;
-		let mut identity = json!({
-			"projection_version": self.context.projection_version(),
-			"tenant": scope.tenant,
-			"key_version": scope.key_version,
-			"instructions": self.instructions,
-			"tools": self.tools,
-		});
-		if !self.provider_tools.is_empty() {
-			identity["provider_tools"] = json!(self.provider_tools);
+		let mut writer = crate::digest::Sha256Writer::new();
+		let mut obj = crate::digest::CanonicalObject::begin(&mut writer).ok()?;
+		if self.in_history_exposure {
+			obj.field_bool("in_history_exposure", true).ok()?;
 		}
 		if !self.input_format.is_chat() {
-			identity["input_format"] = json!(self.input_format);
+			obj.field_json("input_format", &self.input_format).ok()?;
 		}
-		// The head of an in-history Run is laid out differently on the wire.
-		if self.in_history_exposure {
-			identity["in_history_exposure"] = json!(true);
+		obj.field_str("instructions", &self.instructions).ok()?;
+		obj.field_u64("key_version", u64::from(scope.key_version))
+			.ok()?;
+		obj.field_json("projection_version", &self.context.projection_version())
+			.ok()?;
+		if !self.provider_tools.is_empty() {
+			obj.field_with("provider_tools", |w| {
+				crate::digest::write_canonical_slice(w, &self.provider_tools)
+			})
+			.ok()?;
 		}
-		Some(crate::registry::rules::digest(&identity))
+		obj.field_str("tenant", &scope.tenant).ok()?;
+		obj.field_with("tools", |w| {
+			crate::digest::write_canonical_slice(w, &self.tools)
+		})
+		.ok()?;
+		obj.finish().ok()?;
+		Some(writer.finish_prefixed())
 	}
 
 	/// Canonical model-visible input before transport-specific controls.
@@ -898,34 +1040,82 @@ impl ModelRequest {
 		}
 	}
 
-	/// Bind the exact request metadata and ordered media hashes without persisting media bytes.
+	/// Bind the exact request metadata and ordered media hashes without persisting
+	/// media bytes or materializing a `serde_json::Value` DOM.
 	pub fn inference_digest(&self) -> String {
-		use sha2::{Digest, Sha256};
-		let media = self
-			.content_parts
-			.iter()
-			.map(|part| match part {
-				ContentPart::Text(text) => {
-					json!({"text":format!("{:x}",Sha256::digest(text.as_bytes()))})
+		use std::io::Write as _;
+		let mut writer = crate::digest::Sha256Writer::new();
+		let result: Result<()> = (|| {
+			let mut obj = crate::digest::CanonicalObject::begin(&mut writer)?;
+			obj.field_with("media", |w| {
+				w.write_all(b"[")
+					.map_err(|e| Error::Invalid(e.to_string()))?;
+				for (i, part) in self.content_parts.iter().enumerate() {
+					if i > 0 {
+						w.write_all(b",")
+							.map_err(|e| Error::Invalid(e.to_string()))?;
+					}
+					let mut item = crate::digest::CanonicalObject::begin(w)?;
+					match part {
+						ContentPart::Text(text) => {
+							item.field_str(
+								"text",
+								&crate::digest::raw_hex_sha256(text.as_bytes()),
+							)?;
+						}
+						ContentPart::Handle(handle) if handle.is_image() => {
+							item.field_str("digest", &handle.sha256)?;
+							item.field_str("media_type", &handle.media_type)?;
+						}
+						ContentPart::Handle(handle) => {
+							let format = ContentPart::format_for_media_type(&handle.media_type)
+								.unwrap_or("wav");
+							item.field_str("digest", &handle.sha256)?;
+							item.field_str("format", format)?;
+						}
+						ContentPart::Image { media_type, bytes } => {
+							item.field_str("digest", &crate::digest::raw_hex_sha256(bytes))?;
+							item.field_str("media_type", media_type)?;
+						}
+						// The same digest the bytes would have, so a cached request
+						// keys alike either way.
+						ContentPart::EncodedImage {
+							media_type, sha256, ..
+						} => {
+							item.field_str("digest", sha256)?;
+							item.field_str("media_type", media_type)?;
+						}
+						ContentPart::Audio { format, bytes } => {
+							item.field_str("digest", &crate::digest::raw_hex_sha256(bytes))?;
+							item.field_str("format", format)?;
+						}
+					}
+					item.finish()?;
 				}
-				ContentPart::Image { media_type, bytes } => {
-					json!({"media_type":media_type,"digest":format!("{:x}",Sha256::digest(bytes))})
-				}
-				// The same digest the bytes would have, so a cached request
-				// keys alike either way.
-				ContentPart::EncodedImage {
-					media_type, sha256, ..
-				} => json!({"media_type":media_type,"digest":sha256}),
-				ContentPart::Audio { format, bytes } => {
-					json!({"format":format,"digest":format!("{:x}",Sha256::digest(bytes))})
-				}
-			})
-			.collect::<Vec<_>>();
-		let mut identity = json!({"request":self,"media":media});
-		if !self.media_anchors.is_empty() {
-			identity["media_anchors"] = json!(self.media_anchors.iter().collect::<Vec<_>>());
-		}
-		crate::registry::rules::digest(&identity)
+				w.write_all(b"]").map_err(|e| Error::Invalid(e.to_string()))
+			})?;
+			if !self.media_anchors.is_empty() {
+				obj.field_with("media_anchors", |w| {
+					w.write_all(b"[")
+						.map_err(|e| Error::Invalid(e.to_string()))?;
+					for (i, entry) in self.media_anchors.iter().enumerate() {
+						if i > 0 {
+							w.write_all(b",")
+								.map_err(|e| Error::Invalid(e.to_string()))?;
+						}
+						crate::digest::write_canonical_serialize(w, &entry)?;
+					}
+					w.write_all(b"]").map_err(|e| Error::Invalid(e.to_string()))
+				})?;
+			}
+			obj.field_with("request", |w| self.write_canonical_json(w))?;
+			obj.finish()
+		})();
+		debug_assert!(
+			result.is_ok(),
+			"streaming inference_digest failed: {result:?}"
+		);
+		writer.finish_prefixed()
 	}
 }
 

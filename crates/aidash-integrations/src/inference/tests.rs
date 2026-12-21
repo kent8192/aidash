@@ -756,6 +756,7 @@ mod exact_routes {
 			access: Arc::new(permitting(&endpoint)),
 			context: Default::default(),
 			cache_salt: None,
+			media_opener: None,
 		};
 		let request = ModelRequest {
 			instructions: "inspect".into(),
@@ -926,6 +927,7 @@ mod exact_routes {
 			access: Arc::new(permitting(&endpoint)),
 			context: Default::default(),
 			cache_salt: None,
+			media_opener: None,
 		};
 		let request = ModelRequest {
 			instructions: "inspect".into(),

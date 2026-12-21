@@ -63,6 +63,8 @@ fn stale_response_requeues_media_and_restores_its_inference_marker() {
 				selection: serde_json::from_value(selection.clone()).unwrap(),
 				name: selection["expected_digest"].as_str().unwrap().into(),
 				audio: false,
+				unavailable: false,
+				format: None,
 			})),
 		});
 	}

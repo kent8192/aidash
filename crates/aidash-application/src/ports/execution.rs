@@ -853,6 +853,11 @@ pub trait ExecutionEnvironment: Send + Sync {
 	fn tool_slots(&self) -> Option<&ToolSlots> {
 		None
 	}
+	/// Process-wide disk-backed worker spool (ADR 0228). Defaults to disabled
+	/// so tests without a configured spool fall back cleanly to the Journal.
+	fn worker_spool(&self) -> Arc<crate::worker_budget::WorkerSpool> {
+		crate::worker_budget::WorkerSpool::disabled()
+	}
 	async fn collect_deliverable(
 		&self,
 		_run: &Run,

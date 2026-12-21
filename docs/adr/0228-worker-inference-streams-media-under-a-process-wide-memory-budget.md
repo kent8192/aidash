@@ -51,4 +51,4 @@ Workers run in 1 GiB pods with up to 64 concurrent slots (`deploy/helm/aidash/va
 
 - Worker heap usage for media transmission decouples from media file size (target hypothesis: $O(1)$ per active upload, to be verified on live 64-slot 1 GiB pods), unblocking video, high-resolution images and long audio.
 - Enterprise Broker's 16 MiB inference body cap remains an explicit Broker-side limit (surfaced via ADR 0227's normalized rejection class) until #1959 lands.
-- Helm charts must provision a dedicated disk-backed worker spool volume with explicit `ephemeral-storage` requests and limits rather than memory-backed `emptyDir`.
+- Helm charts must provision a dedicated disk-backed worker spool volume with explicit `ephemeral-storage` requests and limits rather than memory-backed `emptyDir`. The server gets its own private spool on the same terms, because admitting a Run message renders a WAV rendition of uncached compressed audio there.

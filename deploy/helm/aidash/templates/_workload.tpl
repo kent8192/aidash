@@ -64,28 +64,31 @@ spec:
 {{- end -}}
 
 {{- /* ADR 0228. The Pod limit covers both disk emptyDirs and container logs.
-Return the process budget as decimal bytes, or zero when spooling is off. */ -}}
-{{- define "aidash.workerSpoolBytes" -}}
-{{- $resources := .worker.resources -}}
+The server spools too: it renders WAV for uncached compressed audio when a Run
+admits a message. Return the process budget as decimal bytes, or zero when
+spooling is off. Takes the role name and its values. */ -}}
+{{- define "aidash.spoolBytes" -}}
+{{- $role := .role -}}
+{{- $resources := .settings.resources -}}
 {{- $requested := index $resources.requests "ephemeral-storage" -}}
 {{- $maximum := index $resources.limits "ephemeral-storage" -}}
-{{- $request := include "aidash.quantityBytes" (dict "name" "worker.resources.requests.ephemeral-storage" "value" $requested) | float64 -}}
-{{- $limit := include "aidash.quantityBytes" (dict "name" "worker.resources.limits.ephemeral-storage" "value" $maximum) | float64 -}}
+{{- $request := include "aidash.quantityBytes" (dict "name" (printf "%s.resources.requests.ephemeral-storage" $role) "value" $requested) | float64 -}}
+{{- $limit := include "aidash.quantityBytes" (dict "name" (printf "%s.resources.limits.ephemeral-storage" $role) "value" $maximum) | float64 -}}
 {{- if or (le $request 0.0) (gt $request $limit) -}}
-  {{- fail (printf "worker ephemeral-storage request %v must be positive and at most the limit %v" $requested $maximum) -}}
+  {{- fail (printf "%s ephemeral-storage request %v must be positive and at most the limit %v" $role $requested $maximum) -}}
 {{- end -}}
-{{- $spool := .worker.spool -}}
+{{- $spool := .settings.spool -}}
 {{- $size := 0 -}}
 {{- $budget := 0 -}}
 {{- if $spool.enabled -}}
-  {{- $size = include "aidash.quantityBytes" (dict "name" "worker.spool.sizeLimit" "value" $spool.sizeLimit) | float64 | int64 -}}
+  {{- $size = include "aidash.quantityBytes" (dict "name" (printf "%s.spool.sizeLimit" $role) "value" $spool.sizeLimit) | float64 | int64 -}}
   {{- $budget = $spool.maxBytes | default $size | int64 -}}
   {{- if or (lt $budget 1) (gt $budget $size) -}}
-    {{- fail (printf "worker.spool.maxBytes (%d) must be positive and fit within worker.spool.sizeLimit (%s)" $budget $spool.sizeLimit) -}}
+    {{- fail (printf "%s.spool.maxBytes (%d) must be positive and fit within %s.spool.sizeLimit (%s)" $role $budget $role $spool.sizeLimit) -}}
   {{- end -}}
 {{- end -}}
 {{- if le $limit (addf $size (mulf .tmpMiB 1048576)) -}}
-  {{- fail (printf "worker.resources.limits.ephemeral-storage (%v) must leave room for logs beyond the spool (%d bytes) and /tmp (%dMi)" $maximum $size .tmpMiB) -}}
+  {{- fail (printf "%s.resources.limits.ephemeral-storage (%v) must leave room for logs beyond the spool (%d bytes) and /tmp (%dMi)" $role $maximum $size .tmpMiB) -}}
 {{- end -}}
 {{- $budget -}}
 {{- end -}}

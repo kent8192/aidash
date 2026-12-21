@@ -11,6 +11,7 @@ pub mod data_protection;
 pub mod decision;
 pub mod deliverable;
 pub mod deployment;
+pub mod digest;
 pub mod drive;
 pub mod duties;
 pub mod entities;

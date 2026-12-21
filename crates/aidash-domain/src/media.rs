@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub mod handle;
+pub use handle::{MediaHandle, MediaRendition, MediaSource, encoded_base64_len, valid_sha256_hex};
+
 /// Metadata disclosed with a visible Thread message; attachment bytes are never included.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ThreadAttachment {
@@ -281,6 +284,12 @@ pub struct MediaReference {
 	pub name: String,
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub audio: bool,
+	/// The selection resolved to an omission notice only and takes no media capacity.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub unavailable: bool,
+	/// The route format the selection resolved to, cached for batch rendition routing.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub format: Option<String>,
 }
 
 #[derive(
@@ -429,6 +438,8 @@ mod history_tests {
 			),
 			name: "Page 12 of books/x.pdf".into(),
 			audio: false,
+			unavailable: false,
+			format: None,
 		};
 		let scratch = MediaReference {
 			selection: ModelMedia::ScratchImage(ScratchImageSelection {
@@ -437,6 +448,8 @@ mod history_tests {
 			}),
 			name: "plots/a.png".into(),
 			audio: false,
+			unavailable: false,
+			format: None,
 		};
 		assert_eq!(
 			scratch.omission_text(MediaOmission::Limit),

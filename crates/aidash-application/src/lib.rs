@@ -45,6 +45,7 @@ pub mod tenant_secrets;
 pub mod upstream;
 pub mod usage;
 pub mod web_request;
+pub mod worker_budget;
 
 pub type Result<T> = std::result::Result<T, Error>;
 

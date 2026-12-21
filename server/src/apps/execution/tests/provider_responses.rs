@@ -94,6 +94,7 @@ fn plan(
 		access: access.clone(),
 		context: Default::default(),
 		cache_salt: None,
+		media_opener: None,
 	};
 	(provider, access)
 }
