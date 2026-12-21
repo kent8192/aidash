@@ -13217,9 +13217,13 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 			.to_string(PostgresQueryBuilder);
 		sqlx::query(&insert).execute(&mut *seed).await.unwrap();
 	}
-	for (tool, safe) in [("submit", false), ("read", true)] {
+	for (run, tool, safe) in [
+		(rows[9].0, "submit", false),
+		(rows[9].0, "read", true),
+		(rows[2].0, "publish", false),
+	] {
 		sqlx::query("INSERT INTO invocations (idempotency_key, run_id, tool, input, status, replay_safe, tenant) VALUES ($1, $2, $3, '{}', 'UNRECORDED', $4, 'acme')")
-			.bind(format!("{}:{tool}", rows[9].0)).bind(rows[9].0).bind(tool).bind(safe)
+			.bind(format!("{run}:{tool}")).bind(run).bind(tool).bind(safe)
 			.execute(&mut *seed).await.unwrap();
 	}
 	seed.commit().await.unwrap();
@@ -13246,7 +13250,8 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 	let expected = [
 		wait("budget", budget),
 		wait("person", "tenant deleted"),
-		wait("identity_status", "identity status unavailable"),
+		json!({"current_wait":{"kind":"identity_status","detail":"identity status unavailable"},
+			"unrecorded_calls":[{"tool":"publish","moved_on":true}]}),
 		end("harness_failure", "duplicate key value"),
 		end("cancelled", "tenant deleted"),
 		// A Run that is not paused gets its wait from its next worker.
@@ -13332,6 +13337,13 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 		json!({"grant_id":grant_id,"admission_id":id,"run_id":id,
 		"phase":"FAILED","control":"ACTIVE","semantic_reason":null,"error":REMOTE_WAIT_SENTENCE})
 	);
+	// The previous identity recovery predicate and the unsafe call must both survive.
+	let warning: String = sqlx::query_scalar(
+		"SELECT i.tool FROM task_executions r JOIN invocations i ON (i.tenant, i.run_id) = (r.tenant, r.id)
+		 WHERE r.id=$1 AND r.control='PAUSED' AND r.error='identity status unavailable'
+		 AND i.status='UNRECORDED' AND NOT i.replay_safe",
+	).bind(rows[2].0).fetch_one(&pool).await.unwrap();
+	assert_eq!(warning, "publish");
 	for &(id, control, phase, error) in rows[..5].iter().chain(&rows[9..]) {
 		let select = Query::select()
 			.column(Alias::new("error"))
