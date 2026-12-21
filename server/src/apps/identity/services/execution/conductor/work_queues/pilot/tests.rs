@@ -779,7 +779,7 @@ async fn drive_consumer_authority_reader_handles_missing_and_authorized_files(
 								.value_expr(Alias::new("closed"), Expr::value(false))
 								.value_expr(Alias::new("head"), Expr::value(next_version))
 								.and_where(Expr::col("tenant").eq(env.tenant.as_str()))
-								.and_where(Expr::col("id").eq(row.id))
+								.and_where(Expr::col("id").eq(Expr::value(row.id)))
 								.build(PostgresQueryBuilder);
 							tx.execute(&sql, convert_values(values)).await.unwrap();
 							(row.id, next_version)
