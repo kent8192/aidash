@@ -617,51 +617,59 @@ impl<'a> Executor<'a> {
 			dispatch.push((offset, tool, input, fixable[offset]));
 		}
 		let slots = self.environment.tool_slots();
+		let environment = self.environment;
 		let admitted: &Run = run;
 		let keys = &keys;
 		let calls_in_flight =
 			dispatch
 				.into_iter()
 				.map(|(offset, tool, input, mut rejected)| async move {
-					let key = &keys[offset];
-					// The slot covers every database connection of the call,
-					// including the one that records its result.
-					let _permit = match slots {
-						Some(slots) => Some(slots.acquire().await?),
-						None => None,
+					let mut finished = None;
+					let call = async {
+						let key = &keys[offset];
+						// The slot covers every database connection of the call,
+						// including the one that records its result.
+						let _permit = match slots {
+							Some(slots) => Some(slots.acquire().await?),
+							None => None,
+						};
+						let output = match input {
+							Err(message) => json!({"error":message}),
+							Ok(input) => {
+								let outcome = refusal_note::scoped(timings::tool(
+									tool.dispatch(admitted, input, key),
+								))
+								.await;
+								rejected = agent_fixable(&outcome.0);
+								Self::tool_delivery_result(
+									store,
+									admitted,
+									token,
+									key,
+									DeliveredTool {
+										name: &calls[cursor + offset].name,
+										arguments: &calls[cursor + offset].arguments,
+										index: cursor + offset,
+										replay_safe: true,
+									},
+									outcome,
+								)
+								.await?
+							}
+						};
+						let mut output = output;
+						// A tool result is display text; a NUL in provider or shell
+						// output must never reach `jsonb` (#1373).
+						aidash_domain::provider::strip_nul(&mut output);
+						let output = store
+							.finish_tool_result(admitted, token, key, &output, rejected)
+							.await?;
+						Ok((offset, output, rejected))
 					};
-					let output = match input {
-						Err(message) => json!({"error":message}),
-						Ok(input) => {
-							let outcome = refusal_note::scoped(timings::tool(
-								tool.dispatch(admitted, input, key),
-							))
-							.await;
-							rejected = agent_fixable(&outcome.0);
-							Self::tool_delivery_result(
-								store,
-								admitted,
-								token,
-								key,
-								DeliveredTool {
-									name: &calls[cursor + offset].name,
-									arguments: &calls[cursor + offset].arguments,
-									index: cursor + offset,
-									replay_safe: true,
-								},
-								outcome,
-							)
-							.await?
-						}
-					};
-					let mut output = output;
-					// A tool result is display text; a NUL in provider or shell
-					// output must never reach `jsonb` (#1373).
-					aidash_domain::provider::strip_nul(&mut output);
-					let output = store
-						.finish_tool_result(admitted, token, key, &output, rejected)
-						.await?;
-					Ok((offset, output, rejected))
+					environment
+						.tool_call(Box::pin(async { finished = Some(call.await) }))
+						.await;
+					finished.expect("a Tool Batch call runs to completion")
 				});
 		// Read-only calls may be dropped on cancellation; nothing is adopted and
 		// the next step observes the cancelled Run. A newer input never

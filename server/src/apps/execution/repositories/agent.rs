@@ -1579,6 +1579,12 @@ impl ExecutionEnvironment for Environment<'_> {
 	fn tool_slots(&self) -> Option<&ToolSlots> {
 		Some(&self.federation.store.tool_slots)
 	}
+	fn tool_call<'a>(
+		&self,
+		call: futures_util::future::BoxFuture<'a, ()>,
+	) -> futures_util::future::BoxFuture<'a, ()> {
+		Box::pin(crate::database::held::flow(call))
+	}
 	async fn collect_deliverable(
 		&self,
 		run: &Run,

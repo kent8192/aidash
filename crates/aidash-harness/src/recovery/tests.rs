@@ -151,7 +151,11 @@ async fn pending_semantic_operations_do_not_consume_retry_allowance(
 		.as_mut()
 		.unwrap()
 		.recovery
-		.retry = Some(RetryState { count: 2, at: now });
+		.retry = Some(RetryState {
+		count: 2,
+		at: now,
+		waits: 0,
+	});
 	// Act
 	let metric = recover(
 		&repository,
@@ -188,7 +192,11 @@ async fn a_repeated_pending_replay_backs_off_without_consuming_retry_allowance(
 		let mut run = repository.run.lock().unwrap();
 		let recovery = &mut run.as_mut().unwrap().recovery;
 		recovery.semantic_reason = Some(SemanticFailure::Pending);
-		recovery.retry = Some(RetryState { count: 2, at: now });
+		recovery.retry = Some(RetryState {
+			count: 2,
+			at: now,
+			waits: 0,
+		});
 	}
 	// Act
 	let metric = recover(
@@ -221,7 +229,11 @@ async fn exhausted_semantic_retries_enter_outage_wait(repository: Repository, no
 		.as_mut()
 		.unwrap()
 		.recovery
-		.retry = Some(RetryState { count: 5, at: now });
+		.retry = Some(RetryState {
+		count: 5,
+		at: now,
+		waits: 0,
+	});
 	recover(
 		&repository,
 		repository.token,
@@ -599,7 +611,11 @@ async fn repeated_stale_retrievals_pause_after_the_bounded_retries(
 		.as_mut()
 		.unwrap()
 		.recovery
-		.retry = Some(RetryState { count: 5, at: now });
+		.retry = Some(RetryState {
+		count: 5,
+		at: now,
+		waits: 0,
+	});
 	recover(
 		&repository,
 		repository.token,
@@ -637,7 +653,11 @@ async fn typed_context_failures_pause_without_scheduling_a_retry(
 		.as_mut()
 		.unwrap()
 		.recovery
-		.retry = Some(RetryState { count: 1, at: now });
+		.retry = Some(RetryState {
+		count: 1,
+		at: now,
+		waits: 0,
+	});
 	// Act
 	let retry = recover(
 		&repository,
@@ -1484,7 +1504,11 @@ async fn waiting_for_resources_spends_no_retry_allowance(
 	// Arrange
 	{
 		let mut run = repository.run.lock().unwrap();
-		run.as_mut().unwrap().recovery.retry = Some(RetryState { count: 2, at: now });
+		run.as_mut().unwrap().recovery.retry = Some(RetryState {
+			count: 2,
+			at: now,
+			waits: 0,
+		});
 	}
 	// Act
 	for _ in 0..8 {
@@ -1508,7 +1532,89 @@ async fn waiting_for_resources_spends_no_retry_allowance(
 	let run = repository.run.lock().unwrap();
 	let retry = run.as_ref().unwrap().recovery.retry.as_ref().unwrap();
 	assert_eq!(retry.count, 2);
-	assert_eq!(retry.at, now + chrono::Duration::seconds(1));
+	if capacity {
+		assert_eq!(retry.at, now + chrono::Duration::seconds(1));
+		assert_eq!(retry.waits, 0);
+	} else {
+		// #1847: the eighth consecutive database wait backs off 30 s ± 50%.
+		assert_eq!(retry.waits, 8);
+		let delay = retry.at - now;
+		assert!(
+			delay >= chrono::Duration::seconds(15) && delay <= chrono::Duration::seconds(45),
+			"{delay}"
+		);
+	}
+}
+
+/// #1847: consecutive database waits back off from 1 to 30 seconds, each
+/// shortened by up to half and never lengthened.
+#[rstest]
+#[case::first_wait_shortest(1, 0, 500)]
+#[case::first_wait_longest(1, 500, 1000)]
+#[case::first_wait_never_passes_a_second(1, 1000, 999)]
+#[case::third_wait(3, 500, 4000)]
+#[case::sixth_wait(6, 500, 30000)]
+#[case::later_waits_stay_at_thirty(40, 500, 30000)]
+#[case::zero_counts_as_first(0, 500, 1000)]
+fn database_waits_back_off_with_jitter(
+	#[case] waits: u32,
+	#[case] entropy: u128,
+	#[case] milliseconds: i64,
+) {
+	assert_eq!(
+		database_wait_delay(waits, entropy),
+		chrono::Duration::milliseconds(milliseconds)
+	);
+}
+
+/// #1847: any retry that does not wait for the database starts the count again.
+#[rstest]
+#[case::deferred(ExecutionFailure::Deferred)]
+#[case::capacity(ExecutionFailure::TaskPodCapacityPending(aidash_application::CapacityPending {
+	reason: "storage 0.0 GiB free".into(),
+	waited_seconds: 0,
+}))]
+#[tokio::test]
+async fn another_kind_of_retry_resets_database_waits(
+	repository: Repository,
+	now: DateTime<Utc>,
+	#[case] interruption: ExecutionFailure,
+) {
+	// Arrange
+	for _ in 0..3 {
+		recover(
+			&repository,
+			repository.token,
+			ExecutionFailure::DatabaseUnavailable,
+			now,
+		)
+		.await
+		.unwrap();
+	}
+	// Act
+	let deferred = matches!(interruption, ExecutionFailure::Deferred);
+	recover(&repository, repository.token, interruption, now)
+		.await
+		.unwrap();
+	if deferred {
+		let saved = repository.run.lock().unwrap();
+		let retry = saved.as_ref().unwrap().recovery.retry.as_ref().unwrap();
+		assert_eq!(retry.waits, 0);
+		assert_eq!(retry.at - now, chrono::Duration::seconds(1));
+	}
+	recover(
+		&repository,
+		repository.token,
+		ExecutionFailure::DatabaseUnavailable,
+		now,
+	)
+	.await
+	.unwrap();
+	// Assert
+	let run = repository.run.lock().unwrap();
+	let retry = run.as_ref().unwrap().recovery.retry.as_ref().unwrap();
+	assert_eq!(retry.waits, 1);
+	assert!(retry.at - now <= chrono::Duration::milliseconds(1500));
 }
 
 /// #728: the Run shows why it waits, not the error of an earlier step.

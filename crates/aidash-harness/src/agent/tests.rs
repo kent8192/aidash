@@ -2360,6 +2360,7 @@ async fn inference_failure_after_outage_wake_gets_its_first_retry(
 		fixture.run.recovery.retry = Some(aidash_domain::RetryState {
 			count: OUTAGE_RETRIES,
 			at: now,
+			waits: 0,
 		});
 	}
 	backend
@@ -2389,6 +2390,7 @@ async fn inference_failure_after_outage_wake_gets_its_first_retry(
 		waiting.recovery.retry = Some(aidash_domain::RetryState {
 			count: OUTAGE_RETRIES,
 			at: now,
+			waits: 0,
 		});
 		backend.persist(&waiting, "fixture.saved", None).unwrap();
 	}

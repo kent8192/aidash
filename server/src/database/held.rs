@@ -11,10 +11,10 @@
 //! that hold a transaction directly.
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 tokio::task_local! {
-	static FLOW: u64;
+	static FLOW: Lineage;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -23,10 +23,32 @@ enum Flow {
 	Scoped(u64),
 }
 
+/// A flow run through [`flow`] and the flows it runs inside, outermost
+/// first. A transaction its outer flows hold is held for it too: the outer
+/// flow waits for it before it can end that transaction.
+#[derive(Clone)]
+struct Lineage {
+	id: u64,
+	outer: Arc<[Flow]>,
+}
+
 fn current() -> Option<Flow> {
-	FLOW.try_with(|id| Flow::Scoped(*id))
+	FLOW.try_with(|lineage| Flow::Scoped(lineage.id))
 		.ok()
 		.or_else(|| tokio::task::try_id().map(Flow::Task))
+}
+
+/// The running flow and every flow it runs inside.
+fn lineage() -> Vec<Flow> {
+	match FLOW.try_with(Lineage::clone) {
+		Ok(lineage) => lineage
+			.outer
+			.iter()
+			.copied()
+			.chain([Flow::Scoped(lineage.id)])
+			.collect(),
+		Err(_) => tokio::task::try_id().map(Flow::Task).into_iter().collect(),
+	}
 }
 
 fn open_counts() -> std::sync::MutexGuard<'static, HashMap<Flow, u32>> {
@@ -37,18 +59,16 @@ fn open_counts() -> std::sync::MutexGuard<'static, HashMap<Flow, u32>> {
 }
 
 /// Run `work` as a flow of its own, so the transactions it opens are not
-/// mistaken for those of other futures polled by the same task. Boxed and
+/// mistaken for those of other futures polled by the same task. It still
+/// sees the transactions of the flow it runs inside. Boxed and
 /// not an `async fn`, like [`super::contention::operation`].
-#[cfg_attr(
-	not(test),
-	expect(
-		dead_code,
-		reason = "#1847 PR 1b runs each joined tool call in its own flow"
-	)
-)]
 pub(crate) fn flow<F: Future>(work: F) -> impl Future<Output = F::Output> {
 	static NEXT: AtomicU64 = AtomicU64::new(0);
-	FLOW.scope(NEXT.fetch_add(1, Ordering::Relaxed), Box::pin(work))
+	let lineage = Lineage {
+		id: NEXT.fetch_add(1, Ordering::Relaxed),
+		outer: lineage().into(),
+	};
+	FLOW.scope(lineage, Box::pin(work))
 }
 
 /// One open transaction of a flow, released when dropped.
@@ -80,7 +100,11 @@ impl Drop for Held {
 }
 
 fn holds() -> bool {
-	current().is_some_and(|flow| open_counts().get(&flow).is_some_and(|count| *count > 0))
+	let lineage = lineage();
+	let open = open_counts();
+	lineage
+		.iter()
+		.any(|flow| open.get(flow).is_some_and(|count| *count > 0))
 }
 
 /// Before opening a transaction: report a flow that already holds one,
