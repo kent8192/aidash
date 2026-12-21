@@ -10,7 +10,9 @@ pub(super) type IsolatedLoop = Pin<Box<dyn Future<Output = Result<()>> + Send + 
 /// sibling tasks are aborted and joined before returning.
 pub(super) async fn join_isolated(loops: impl IntoIterator<Item = IsolatedLoop>) -> Result<()> {
 	let supervisor = aidash_application::task_group::DrainSupervisor::new(1);
-	join_isolated_under(&supervisor, loops).await
+	let result = join_isolated_under(&supervisor, loops).await;
+	supervisor.abort_and_drain().await;
+	result
 }
 
 /// Like [`join_isolated`], registering the coordinator and every loop with a
@@ -35,7 +37,9 @@ pub(super) async fn join_isolated_under(
 
 pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> Result<()> {
 	let supervisor = aidash_application::task_group::DrainSupervisor::new(1);
-	run_under(store, stopping, supervisor).await
+	let result = run_under(store, stopping, supervisor.clone()).await;
+	supervisor.abort_and_drain().await;
+	result
 }
 
 pub(super) async fn run_under(
@@ -141,6 +145,8 @@ mod tests {
 			}
 		}
 		let db = database.await;
+		let _serial = crate::database::disposal::test_lock().await;
+		let baseline = crate::database::disposal::in_flight_count();
 		let scope = db.tenant("acme").await;
 		let pool = db.pool().await;
 		// Reserve a different backend on its own task so the caller running
@@ -214,6 +220,7 @@ mod tests {
 
 		check_lock.notify_one();
 		observer_task.await.unwrap();
+		assert_eq!(crate::database::disposal::in_flight_count(), baseline);
 	}
 
 	#[rstest::rstest]
@@ -222,6 +229,7 @@ mod tests {
 		#[future] database: DatabaseFixture,
 	) {
 		let db = database.await;
+		let _serial = crate::database::disposal::test_lock().await;
 		let pool = db.pool().await;
 		let supervisor = aidash_application::task_group::DrainSupervisor::new(1);
 		let nested_ran = Arc::new(AtomicBool::new(false));
@@ -269,6 +277,7 @@ mod tests {
 		};
 
 		let db = database.await;
+		let _serial = crate::database::disposal::test_lock().await;
 		let scope = db.tenant("acme").await;
 		let proxy = native::tests::DelayProxy::start(&db.url).await;
 		let proxied_pool = native::Pool::from(

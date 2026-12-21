@@ -31,6 +31,7 @@ async fn write(tx: &mut Transaction, label: &str) -> Result<()> {
 #[tokio::test]
 async fn locks_end_before_provider_dispatch(#[future] database: DatabaseFixture) {
 	let db = database.await;
+	let _serial = crate::database::disposal::test_lock().await;
 	db.tenant("boundary").await;
 	let pool = db.pool().await;
 	let observer = db.pool().await;
@@ -185,6 +186,7 @@ async fn failed_scope_disposes_and_cancelled_scope_poisons_until_rollback_comple
 	use std::sync::atomic::{AtomicBool, Ordering};
 
 	let db = database.await;
+	let _serial = crate::database::disposal::test_lock().await;
 	db.tenant("boundary").await;
 	let direct_pool = db.pool().await;
 	let observer = db.pool().await;
@@ -398,6 +400,7 @@ async fn client_deadline_keeps_root_poisoned(
 	use std::sync::atomic::{AtomicBool, Ordering};
 
 	let db = database.await;
+	let _serial = crate::database::disposal::test_lock().await;
 	db.tenant("boundary").await;
 	let pool = db
 		.pool()
@@ -486,6 +489,7 @@ async fn cancelled_atomic_and_in_scope_operations_poison_the_root(
 	use std::sync::atomic::{AtomicBool, Ordering};
 
 	let db = database.await;
+	let _serial = crate::database::disposal::test_lock().await;
 	db.tenant("boundary").await;
 	let pool = db.pool().await;
 
@@ -584,6 +588,7 @@ async fn failing_in_scope_with_rolls_back_and_keeps_root_usable(
 	#[future] database: DatabaseFixture,
 ) {
 	let db = database.await;
+	let _serial = crate::database::disposal::test_lock().await;
 	let pool = db.pool().await;
 	run_owner(run_root(async |outside| {
 		let error = query("SELEC 1")
@@ -673,6 +678,7 @@ async fn orm_and_direct_owners_share_the_same_guard(#[future] database: Database
 	use futures_util::FutureExt;
 	use std::panic::AssertUnwindSafe;
 	let db = database.await;
+	let _serial = crate::database::disposal::test_lock().await;
 	let pool = db.pool().await;
 	run_owner(async {
 		run_root(async |outside| {
@@ -720,6 +726,7 @@ async fn a_live_root_rejects_duplicates_and_cross_task_checkout(
 	use futures_util::FutureExt;
 	use std::panic::AssertUnwindSafe;
 	let db = database.await;
+	let _serial = crate::database::disposal::test_lock().await;
 	let pool = db.pool().await;
 	let (started, committed) = tokio::sync::oneshot::channel();
 	let (resume, suspended) = tokio::sync::oneshot::channel();
@@ -753,6 +760,7 @@ async fn a_live_root_rejects_duplicates_and_cross_task_checkout(
 
 #[tokio::test]
 async fn owner_teardown_reclaims_orphaned_disposal_fence() {
+	let _serial = crate::database::disposal::test_lock().await;
 	let baseline = crate::database::disposal::in_flight_count();
 	run_owner(run_root(async |outside| {
 		let fence = outside.disposal_fence("orphaned op");

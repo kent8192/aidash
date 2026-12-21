@@ -37,7 +37,7 @@ pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> 
 	let network_stopping = stopping.clone();
 	let references_store = store.clone();
 	let references_stopping = stopping.clone();
-	join_isolated_under(
+	let result = join_isolated_under(
 		&supervisor,
 		[
 			Box::pin(async move {
@@ -98,7 +98,9 @@ pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> 
 			}),
 		],
 	)
-	.await
+	.await;
+	supervisor.abort_and_drain().await;
+	result
 }
 
 pub(crate) async fn read_recheck_maintenance(
