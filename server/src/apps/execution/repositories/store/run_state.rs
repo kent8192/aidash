@@ -268,14 +268,17 @@ impl Store {
 			));
 		}
 		crate::apps::execution::models::RunLease::release(tx.as_mut(), m.id, worker).await?;
+		let mut wakes = super::super::interventions::PostCommitWakes::empty();
 		if state.phase().is_terminal() {
-			super::super::interventions::transition(
-				&mut *tx,
-				m.id,
-				aidash_domain::intervention::Recovery::Automatic,
-				"",
-			)
-			.await?;
+			wakes.extend(
+				super::super::interventions::transition(
+					&mut *tx,
+					m.id,
+					aidash_domain::intervention::Recovery::Automatic,
+					"",
+				)
+				.await?,
+			);
 			// Before the first event; see `lock_end`.
 			crate::apps::execution::repositories::subnodes::lock_for_end(&mut tx, m.id).await?;
 			InferenceUsage::abandon_at_end(tx.as_mut(), m.id).await?;
@@ -323,6 +326,7 @@ impl Store {
 			Vec::new()
 		};
 		tx.commit().await?;
+		wakes.deliver(self);
 		crate::apps::execution::repositories::inference::record_interruptions(&closed);
 		Ok(())
 	}

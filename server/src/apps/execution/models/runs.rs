@@ -183,12 +183,17 @@ impl Run {
 				),
 				"external identity disabled",
 			)
-			.await?;
+			.await?
+			.defer_to_sweep();
 		}
 		Ok(())
 	}
 
-	pub(crate) fn resume_recovery(&self) -> Result<aidash_domain::intervention::Recovery> {
+	pub(crate) async fn resume_recovery(
+		&self,
+		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+		deployment: &str,
+	) -> Result<aidash_domain::intervention::Recovery> {
 		if self.phase != RunPhase::Waiting {
 			return Ok(aidash_domain::intervention::Recovery::Automatic);
 		}
@@ -196,6 +201,13 @@ impl Run {
 			aidash_domain::RunPhase::Waiting,
 			self.pending.0.clone(),
 		)?;
+		crate::apps::execution::repositories::interventions::verify_wait_backing(
+			tx,
+			self.id,
+			&state,
+			aidash_domain::nodes::is_home(&self.home_node, deployment, &self.node),
+		)
+		.await?;
 		Ok(aidash_domain::intervention::Recovery::waiting(&state))
 	}
 
@@ -204,6 +216,7 @@ impl Run {
 		db: &crate::database::native::Pool,
 		scope: &aidash_application::tenancy::TenancyScope,
 		id: Uuid,
+		deployment: &str,
 	) -> Result<bool> {
 		db.atomic(scope, async |tx| {
 			let row = Self::objects()
@@ -224,9 +237,10 @@ impl Run {
 			row.revision += 1;
 			row.updated_at = Utc::now();
 			Self::objects().update_with_conn(tx, &row).await?;
-			let recovery = row.resume_recovery()?;
+			let recovery = row.resume_recovery(tx, deployment).await?;
 			crate::apps::execution::repositories::interventions::transition(tx, id, recovery, "")
-				.await?;
+				.await?
+				.defer_to_sweep();
 			Ok(true)
 		})
 		.await

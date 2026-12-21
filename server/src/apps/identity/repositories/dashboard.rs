@@ -329,14 +329,17 @@ impl StatusRecovery for Recovery {
 					.await
 					.map_err(reinhardt::core::exception::Error::from)
 					.map_err(crate::Error::from)?;
-				let recovery = row.resume_recovery()?;
+				let recovery = row
+					.resume_recovery(&mut **access.tx, self.federation.store.deployment.as_str())
+					.await?;
 				crate::apps::execution::repositories::interventions::transition(
 					&mut **access.tx,
 					run,
 					recovery,
 					"",
 				)
-				.await?;
+				.await?
+				.defer_to_sweep();
 				return access.finish(Ok(true)).await.map_err(Into::into);
 			}
 		}
@@ -362,7 +365,13 @@ impl StatusRecovery for Recovery {
 			Err(error) => return Err(error.into()),
 		}
 		let scope = TenancyScope::tenant(&subject.tenant)?;
-		let changed = Run::resume_identity_pause(pool, &scope, run).await;
+		let changed = Run::resume_identity_pause(
+			pool,
+			&scope,
+			run,
+			self.federation.store.deployment.as_str(),
+		)
+		.await;
 		access.finish(changed).await.map_err(Into::into)
 	}
 	async fn restore(&mut self, identity: Uuid, started: DateTime<Utc>) -> Result<()> {

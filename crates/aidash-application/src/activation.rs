@@ -80,7 +80,12 @@ pub async fn due(
 		lease_owner: m.lease_owner,
 	};
 	let scheduling = slot.scheduling();
-	let retry_at = slot.recovery.retry.as_ref().map(|r| r.at).filter(|d| *d > now);
+	let retry_at = slot
+		.recovery
+		.retry
+		.as_ref()
+		.map(|r| r.at)
+		.filter(|d| *d > now);
 	let due = match scheduling {
 		aidash_domain::run_state::SchedulingContract::CardWriter { .. }
 		| aidash_domain::run_state::SchedulingContract::None => return Ok(None),

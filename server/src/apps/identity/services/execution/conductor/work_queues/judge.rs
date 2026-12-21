@@ -546,25 +546,6 @@ async fn advance_under_lock(
 	.await
 }
 
-fn ready_phase(exec: &ItemExecution) -> Option<ItemPhase> {
-	if exec.phase != ItemPhase::Running
-		|| !exec.work.is_empty()
-		|| !exec.open_requests.is_empty()
-		|| exec.participants.values().any(|p| {
-			matches!(
-				p.status,
-				ItemParticipantStatus::Working | ItemParticipantStatus::RetryPending
-			)
-		}) {
-		return None;
-	}
-	Some(if exec.pending_cross_queue.is_some() {
-		ItemPhase::ReadyForCrossQueue
-	} else {
-		ItemPhase::ReadyToJudge
-	})
-}
-
 fn select_transition_targets(state: &Saved) -> Vec<ItemKey> {
 	state
 		.runtime
@@ -575,14 +556,7 @@ fn select_transition_targets(state: &Saved) -> Vec<ItemKey> {
 			rt.executions
 				.iter()
 				.filter(|(_, exec)| match exec.phase {
-					ItemPhase::Running => {
-						!exec.pending_notices.is_empty()
-							|| ready_phase(exec).is_some()
-							|| exec
-								.participants
-								.values()
-								.any(|p| p.status == ItemParticipantStatus::RetryPending)
-					}
+					ItemPhase::Running => exec.transition_due(),
 					ItemPhase::ReadyForCrossQueue => exec.pending_cross_queue.is_some(),
 					_ => false,
 				})
@@ -646,7 +620,7 @@ async fn process_item_transition(
 			.queues
 			.get(queue_name)
 			.and_then(|q| q.executions.get(item_id))
-			.and_then(ready_phase);
+			.and_then(ItemExecution::ready_phase);
 		if let Some(next_phase) = ready_phase {
 			journal_item_phase(
 				&f.store,

@@ -428,7 +428,11 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 	.await
 	.unwrap();
 	for id in [run, outage] {
-		assert!(!Run::resume_identity_pause(&pool, &scope, id).await.unwrap());
+		assert!(
+			!Run::resume_identity_pause(&pool, &scope, id, "aidash://fixture")
+				.await
+				.unwrap()
+		);
 	}
 	let rows = pool
 		.atomic(&all_tenants, async |tx| {

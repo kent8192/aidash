@@ -268,7 +268,8 @@ pub(crate) async fn cancel_open(
 			aidash_domain::intervention::Recovery::Automatic,
 			"",
 		)
-		.await?;
+		.await?
+		.defer_to_sweep();
 	}
 	Ok(())
 }

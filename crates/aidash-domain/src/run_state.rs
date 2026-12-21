@@ -269,7 +269,7 @@ impl ResumeState {
 	}
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, schemars::JsonSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum FailureTarget {
 	Failed,
@@ -633,6 +633,9 @@ impl HomePollBackoff {
 pub struct RecoveryState {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub wait_continuation: Option<crate::WaitContinuation>,
+	/// Only an Egress hard limit stops background traffic during a pause.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub egress_budget_paused: bool,
 	/// No change to the Run phase or its admitted Queue slot.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub placement: Option<PlacementWait>,
@@ -920,6 +923,7 @@ pub fn decode(phase: RunPhase, pending: Value) -> Result<(RunState, RecoveryStat
 	Ok((state, recovery))
 }
 
+/// Decode the Tenant Deletion owner alongside the worker continuation.
 pub fn decode_with_deletion(
 	phase: RunPhase,
 	mut pending: Value,
@@ -1105,3 +1109,8 @@ impl Run {
 }
 
 pub mod persistence;
+pub mod resolver;
+pub use resolver::{
+	ActivationWatchKind, AllowanceWait, HumanWaitKind, IdentityAutoRecoveryKind, PauseOwner,
+	RunActivity, RunControlState, TimerWaitKind, WaitResolver, WaitResolverSummary,
+};

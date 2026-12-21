@@ -690,7 +690,7 @@ impl Store {
 		.await?;
 		let through = through
 			.ok_or_else(|| Error::Conflict("compaction attempt is no longer open".into()))?;
-		let (_, closed) = self
+		let (_, closed, wakes) = self
 			.save_run_in(
 				&mut tx,
 				run,
@@ -709,6 +709,7 @@ impl Store {
 			));
 		}
 		tx.commit().await?;
+		wakes.deliver(self);
 		super::inference::record_interruptions(&closed);
 		Ok(())
 	}

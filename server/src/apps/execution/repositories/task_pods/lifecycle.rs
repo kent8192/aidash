@@ -112,6 +112,11 @@ fn checkpoint_of(row: &LayerCheckpoint) -> Result<Checkpoint> {
 		attempts: u32::try_from(row.attempts).map_err(|_| invalid("checkpoint attempts"))?,
 		requested: row.requested,
 		retry_at: row.retry_at,
+		// The row's provenance moves only when a step sends a new request.
+		request_generation: row
+			.requested
+			.then(|| generation(row.task_generation))
+			.transpose()?,
 	})
 }
 

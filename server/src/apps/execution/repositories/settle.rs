@@ -672,9 +672,12 @@ async fn step(store: &Store, tx: &mut native::Transaction, card: Uuid) -> Result
 		},
 		chrono::Utc::now(),
 	)?;
-	let (saved, closed) = store
+	let (saved, closed, wakes) = store
 		.save_run_transition(tx, &run, RunFence::Settle(request.request_id), transition)
 		.await?;
+	// Card Writer is already running on this Card; any resolution notice is
+	// picked up on the Card Writer's next intervention turn.
+	wakes.defer_to_sweep();
 	forget(tx, request.run_id).await?;
 	Ok(Step::Done(
 		task.thread_id,
@@ -811,9 +814,10 @@ async fn abandon_request(
 				},
 				chrono::Utc::now(),
 			)?;
-			let (saved, closed) = store
+			let (saved, closed, wakes) = store
 				.save_run_transition(tx, &run, RunFence::Settle(request.request_id), transition)
 				.await?;
+			wakes.defer_to_sweep();
 			Ok(Some(Ended {
 				before,
 				saved,
