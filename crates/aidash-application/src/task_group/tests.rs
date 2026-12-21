@@ -688,3 +688,76 @@ async fn disposal_hold_keeps_drain_barrier_held_after_child_drops() {
 	let next = supervisor.next_generation(drained).unwrap();
 	assert_eq!(next.generation(), 5);
 }
+
+#[tokio::test]
+async fn join_first_unless_draining_returns_none_on_supervisor_cancel_and_propagates_sibling_panic()
+{
+	let supervisor = DrainSupervisor::new(1);
+	let started = Arc::new(Notify::new());
+	let sup_child = supervisor.clone();
+	let child_started = Arc::clone(&started);
+
+	let task = tokio::spawn(OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			let mut group = TaskGroup::new();
+			group
+				.try_spawn_with_context(
+					outside,
+					ChildContext::new().abort_under(sup_child),
+					async move {
+						child_started.notify_one();
+						std::future::pending::<()>().await;
+					},
+				)
+				.unwrap();
+			group.join_first_unless_draining().await
+		},
+	)));
+	started.notified().await;
+	supervisor.abort_and_drain().await;
+	let result = tokio::time::timeout(Duration::from_secs(2), task)
+		.await
+		.expect("join_first_unless_draining must exit on supervisor cancel")
+		.expect("supervisor cancel must not panic");
+	assert!(result.is_none());
+
+	let supervisor = DrainSupervisor::new(2);
+	let ready = Arc::new(Notify::new());
+	let release_panic = Arc::new(Notify::new());
+	let sup_a = supervisor.clone();
+	let sup_b = supervisor.clone();
+	let ready_b = Arc::clone(&ready);
+	let release_b = Arc::clone(&release_panic);
+
+	let task = tokio::spawn(OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			let mut group = TaskGroup::new();
+			group
+				.try_spawn_with_context(outside, ChildContext::new().abort_under(sup_a), async {
+					std::future::pending::<()>().await;
+				})
+				.unwrap();
+			group
+				.try_spawn_cancellable(outside, sup_b, None, move |mut cancel| async move {
+					ready_b.notify_one();
+					cancel.cancelled().await;
+					release_b.notified().await;
+					panic!("sibling panic during drain");
+				})
+				.unwrap();
+			group.join_first_unless_draining().await
+		},
+	)));
+	ready.notified().await;
+	supervisor.request_cancel_all();
+	release_panic.notify_one();
+	let join_err = tokio::time::timeout(Duration::from_secs(2), task)
+		.await
+		.expect("group must finish draining sibling panic")
+		.expect_err(
+			"sibling panic must propagate even when another child was supervisor-cancelled",
+		);
+	assert!(join_err.is_panic());
+}

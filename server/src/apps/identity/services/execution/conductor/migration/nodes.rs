@@ -772,53 +772,65 @@ pub(crate) async fn handle_reread(
 	admitted: Admitted,
 	req: domain::RereadRequest,
 ) -> Result<domain::RereadResponse> {
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		handle_reread_with(outside, f, admitted, req).await
+	}))
+	.await
+}
+
+/// [`handle_reread`] under a caller-owned [`aidash_application::OutsideTx`] root
+/// (used by HTTP handlers via [`handle_reread`] and by isolated in-process peer
+/// dispatch in `federation::remote::services::local`).
+pub(crate) async fn handle_reread_with(
+	outside: &mut aidash_application::OutsideTx,
+	f: Federation,
+	admitted: Admitted,
+	req: domain::RereadRequest,
+) -> Result<domain::RereadResponse> {
 	if !matches!(admitted.acting, Acting::Node) {
 		return Err(Error::Forbidden);
 	}
 	let scope = TenancyScope::Tenant(admitted.tenant.clone());
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		f.store
-			.pool
-			.scoped_with(outside, &scope, async |tx| {
-				Authorization::load_with_mode(&mut *tx, admitted.tenant.as_str(), true).await?;
-				crate::transactions::gate::read_in(&mut *tx).await?;
-				if !peer_registration_allows(
-					&mut **tx,
-					&f.config.deployment,
-					admitted.tenant.as_str(),
-					admitted.receiver.node.as_str(),
-					&admitted.sender,
-				)
-				.await?
-				{
-					return Err(Error::Forbidden);
-				}
-				let subnode = resolve_migration_subnode(
-					&mut **tx,
-					admitted.tenant.as_str(),
-					admitted.receiver.node.as_str(),
-					COORD_KEY_PREFIX,
-					&req.migration_id,
-				)
-				.await?;
-				let (_, state) = load_journal_state(&mut **tx, subnode).await?;
-				let record = state
-					.node_migrations
-					.coordinator
-					.get(&req.migration_id)
-					.ok_or_else(|| Error::NotFound("Multi-Node migration".into()))?;
-				let outcome = record
-					.reread(&admitted.sender, &req.plan_digest)
-					.map_err(|_| Error::Forbidden)?;
-				Ok(domain::RereadResponse {
-					migration_id: req.migration_id,
-					plan_digest: req.plan_digest,
-					outcome,
-				})
+	f.store
+		.pool
+		.scoped_with(outside, &scope, async |tx| {
+			Authorization::load_with_mode(&mut *tx, admitted.tenant.as_str(), true).await?;
+			crate::transactions::gate::read_in(&mut *tx).await?;
+			if !peer_registration_allows(
+				&mut **tx,
+				&f.config.deployment,
+				admitted.tenant.as_str(),
+				admitted.receiver.node.as_str(),
+				&admitted.sender,
+			)
+			.await?
+			{
+				return Err(Error::Forbidden);
+			}
+			let subnode = resolve_migration_subnode(
+				&mut **tx,
+				admitted.tenant.as_str(),
+				admitted.receiver.node.as_str(),
+				COORD_KEY_PREFIX,
+				&req.migration_id,
+			)
+			.await?;
+			let (_, state) = load_journal_state(&mut **tx, subnode).await?;
+			let record = state
+				.node_migrations
+				.coordinator
+				.get(&req.migration_id)
+				.ok_or_else(|| Error::NotFound("Multi-Node migration".into()))?;
+			let outcome = record
+				.reread(&admitted.sender, &req.plan_digest)
+				.map_err(|_| Error::Forbidden)?;
+			Ok(domain::RereadResponse {
+				migration_id: req.migration_id,
+				plan_digest: req.plan_digest,
+				outcome,
 			})
-			.await
-	}))
-	.await
+		})
+		.await
 }
 
 /// A prepared participant may miss the post-commit delivery. Read only
@@ -2418,5 +2430,153 @@ mod tests {
 			confirmed.readiness,
 			domain::NodeReadiness::Ready { .. }
 		));
+	}
+
+	#[rstest::rstest]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn reconcile_rereads_same_deployment_coordinator_over_local_wire_without_nested_root(
+		#[future] database: DatabaseFixture,
+	) {
+		let database = database.await;
+		database.tenant("acme").await;
+		let pool = database.connection.clone().into_postgres().unwrap();
+		let store =
+			crate::store::Store::from_pool(pool, DeploymentId::parse("aidash://journal").unwrap())
+				.await
+				.unwrap();
+		let fed = database.federation(store.clone()).bind_in_process();
+		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+		let coord_thread = store.create_thread(&scope, "alice", "Coord").await.unwrap();
+		let part_thread = store.create_thread(&scope, "alice", "Part").await.unwrap();
+		let part_node = part_thread.node.clone();
+		let coord_node_record = store
+			.pool
+			.atomic(&scope, async |tx| {
+				crate::apps::identity::repositories::nodes::create(
+					tx,
+					"acme",
+					"Coordinator",
+					false,
+					crate::apps::identity::repositories::tenants::Creator::HostAccess,
+				)
+				.await
+			})
+			.await
+			.unwrap();
+		let coord_node = coord_node_record.name;
+		let coord_addr = NodeAddress {
+			deployment: fed.config.deployment.clone(),
+			node: coord_node.clone(),
+		};
+		let part_addr = NodeAddress {
+			deployment: fed.config.deployment.clone(),
+			node: part_node.clone(),
+		};
+		let home_task_id = Uuid::new_v4();
+		let grant_id = Uuid::new_v4();
+		let admission_id = Uuid::new_v4();
+		let migration_id = "mig-local-wire-1";
+		let plan_digest = "digest-local-wire-1";
+
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		Authorization::load_with_mode(&mut tx, "acme", true)
+			.await
+			.unwrap();
+		crate::transactions::gate::read_in(&mut tx).await.unwrap();
+		let (sql, values) = Query::update()
+			.table(Alias::new("threads"))
+			.value(Alias::new("node"), Expr::value(coord_node.as_str()))
+			.and_where(Expr::col("id").eq(Expr::value(coord_thread.id)))
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
+			.await
+			.unwrap();
+		insert_admission(
+			&mut *tx,
+			"acme",
+			part_node.as_str(),
+			&coord_addr,
+			admission_id,
+			grant_id,
+			home_task_id,
+			part_thread.id,
+			handoff_description(&coord_addr, &part_addr),
+			true,
+		)
+		.await;
+		let share = domain::NodeShare {
+			pieces: BTreeSet::from(["piece-1".into()]),
+			stop_tasks: BTreeSet::from([home_task_id]),
+			requires_confirmation: false,
+			estimated_cost_nanocredits: 0,
+		};
+		let prep = prepare_participant_in(
+			&mut *tx,
+			"acme",
+			part_node.as_str(),
+			&coord_addr,
+			&domain::PrepareRequest {
+				migration_id: migration_id.into(),
+				coordinator: coord_addr.clone(),
+				participant: part_addr.clone(),
+				plan_digest: plan_digest.into(),
+				subnode: Some(part_thread.id),
+				grant_id: Some(grant_id),
+				task_id: Some(home_task_id),
+				share: share.clone(),
+			},
+		)
+		.await
+		.unwrap();
+		assert!(matches!(
+			prep.readiness,
+			domain::NodeReadiness::Ready { .. }
+		));
+		start_coordination_in(
+			&mut *tx,
+			"acme",
+			coord_node.as_str(),
+			coord_thread.id,
+			domain::CoordinationStart {
+				migration_id: migration_id.into(),
+				coordinator: coord_addr.clone(),
+				from_revision: 1,
+				plan_digest: plan_digest.into(),
+				shares: BTreeMap::from([(part_addr.clone(), share)]),
+			},
+		)
+		.await
+		.unwrap();
+		record_migration_readiness_in(
+			&mut *tx,
+			coord_thread.id,
+			migration_id,
+			&part_addr,
+			plan_digest,
+			prep.readiness,
+		)
+		.await
+		.unwrap();
+		finalize_coordination_in(&mut *tx, coord_thread.id, migration_id, true, None)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+
+		// Exercises reconcile (OutsideTx root) -> reread_from_coordinator -> Wire::local
+		// -> local::call -> local::dispatch -> try_isolated_root -> handle_reread_with.
+		reconcile(&fed, &scope).await.unwrap();
+
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		let (_, state) = load_journal_state(&mut *tx, part_thread.id).await.unwrap();
+		tx.rollback().await.unwrap();
+		let record = state
+			.node_migrations
+			.participant
+			.get(migration_id)
+			.expect("participant migration record must remain persisted");
+		assert!(
+			record.can_execute_committed_work(false),
+			"expected participant to apply committed outcome via Wire::local, got {record:?}"
+		);
 	}
 }

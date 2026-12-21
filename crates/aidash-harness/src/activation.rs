@@ -548,7 +548,10 @@ where
 			None
 		});
 	}
-	group.join_first().await.value
+	group
+		.join_first_unless_draining()
+		.await
+		.and_then(|output| output.value)
 }
 #[cfg(test)]
 mod tests;

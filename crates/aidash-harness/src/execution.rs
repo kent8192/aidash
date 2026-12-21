@@ -133,7 +133,10 @@ where
 		RunDrains::drain_if_current(&run_drain, &supervisor).await;
 		return Ok(Completion::Lost);
 	}
-	let winner = group.join_first().await;
+	let Some(winner) = group.join_first_unless_draining().await else {
+		RunDrains::drain_if_current(&run_drain, &supervisor).await;
+		return Ok(Completion::Lost);
+	};
 	RunDrains::drain_if_current(&run_drain, &supervisor).await;
 	winner.apply_refusal_note();
 	match winner.value {
