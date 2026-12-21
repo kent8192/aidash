@@ -1,7 +1,47 @@
 //! The Python and Rust guards share the lock, pins, and install journal during rollout.
 use super::*;
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, io::BufRead};
+use std::{collections::HashSet, fmt, io::BufRead};
+
+#[derive(Debug)]
+pub struct CacheFull(String);
+
+impl fmt::Display for CacheFull {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		write!(f, "node cache full: {}", self.0)
+	}
+}
+
+impl std::error::Error for CacheFull {}
+
+fn run_copy(cmd: &mut Command, seconds: u64) -> Result<()> {
+	let mut err = tempfile::tempfile()?;
+	let mut child = cmd
+		.stdin(Stdio::null())
+		.stdout(Stdio::null())
+		.stderr(err.try_clone()?)
+		.spawn()?;
+	let Some(status) = child.wait_timeout(Duration::from_secs(seconds))? else {
+		let _ = child.kill();
+		child.wait()?;
+		bail!("cache copy timed out")
+	};
+	if !status.success() {
+		err.rewind()?;
+		let mut reader = io::BufReader::new(err);
+		let mut line = Vec::new();
+		while reader.read_until(b'\n', &mut line)? > 0 {
+			let text = String::from_utf8_lossy(&line);
+			let lower = text.to_ascii_lowercase();
+			if lower.contains("no space left on device") || lower.contains("disk quota exceeded") {
+				return Err(CacheFull(text.trim().to_owned()).into());
+			}
+			line.clear();
+		}
+		bail!("cache copy failed ({status})")
+	}
+	Ok(())
+}
 
 fn hash(bytes: &[u8]) -> String {
 	hex::encode(Sha256::digest(bytes))
@@ -265,6 +305,15 @@ impl Cache {
 		}
 		result
 	}
+	fn copy_image_into(
+		&self,
+		size: u64,
+		mut copy_cmd: Command,
+		timeout_seconds: u64,
+	) -> Result<()> {
+		self.reserve(size, size, &[])?;
+		run_copy(&mut copy_cmd, timeout_seconds)
+	}
 	fn image(&self, image: &str) -> Result<()> {
 		self.install(&image_key(image)?, |stage| {
 			let source = self.mkdir(".image-source")?;
@@ -286,18 +335,17 @@ impl Cache {
 			run(images().args(["mount", image]).arg(&source), 300)?;
 			let copied = (|| -> Result<()> {
 				let size = allocated(&source, true)?;
-				self.reserve(size, size, &[])?;
-				run(
-					host_command()
-						.args(["cp", "-a", "--"])
-						.arg(source.join("."))
-						.arg(stage),
-					1200,
-				)?;
-				Ok(())
+				let mut copy_cmd = host_command();
+				copy_cmd
+					.args(["cp", "-a", "--"])
+					.arg(source.join("."))
+					.arg(stage);
+				self.copy_image_into(size, copy_cmd, 1200)
 			})();
-			unmount()?;
-			copied
+			let unmounted = unmount();
+			copied?;
+			unmounted?;
+			Ok(())
 		})
 	}
 	fn space(&self, key: &str, manifest: &V, stream: &mut impl Read) -> Result<()> {
@@ -398,5 +446,67 @@ pub fn execute(op: &str) -> Result<()> {
 			Ok(())
 		}
 		_ => bail!("unknown cache command"),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn copy_capacity_refusal_after_reserve_returns_typed_cache_full_and_exit_75() {
+		let tmp = tempfile::tempdir().unwrap();
+		let cache = Cache::open(tmp.path().to_path_buf(), 64 << 20).unwrap();
+		let key = format!("images/{}/rootfs", "a".repeat(64));
+
+		for (label, script) in [
+			(
+				"enospc_after_large_stderr",
+				"i=0; while [ $i -lt 300 ]; do echo 'cp: warning noise line 012345678901234567890123456789' >&2; i=$((i+1)); done; echo 'cp: error writing foo: No space left on device' >&2; exit 1",
+			),
+			(
+				"edquot",
+				"echo 'cp: error writing bar: Disk quota exceeded' >&2; exit 1",
+			),
+		] {
+			let err = cache
+				.install(&key, |_stage| {
+					let mut cmd = Command::new("/bin/sh");
+					cmd.args(["-c", script]);
+					cache.copy_image_into(1024, cmd, 30)
+				})
+				.expect_err(label);
+			assert!(
+				err.downcast_ref::<CacheFull>().is_some(),
+				"{label}: expected CacheFull, got {err:#}"
+			);
+			assert_eq!(
+				exit_status_for_error(&["node-cache", "image"], &err),
+				75,
+				"{label}: expected exit 75"
+			);
+			assert!(!cache.exists(&key).unwrap(), "{label}: must not publish");
+			assert!(!tmp.path().join(".installing").exists());
+		}
+
+		let other_err = cache
+			.install(&key, |_stage| {
+				let mut cmd = Command::new("/bin/sh");
+				cmd.args([
+					"-c",
+					"echo 'cp: cannot open source: Permission denied' >&2; exit 1",
+				]);
+				cache.copy_image_into(1024, cmd, 30)
+			})
+			.expect_err("permission denied");
+		assert!(
+			other_err.downcast_ref::<CacheFull>().is_none(),
+			"non-capacity failure must not map to CacheFull"
+		);
+		assert_eq!(
+			exit_status_for_error(&["node-cache", "image"], &other_err),
+			1
+		);
+		assert!(!cache.exists(&key).unwrap());
 	}
 }
