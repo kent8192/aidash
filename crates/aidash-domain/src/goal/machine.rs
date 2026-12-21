@@ -34,7 +34,7 @@ pub enum HoldCause {
 	MissingRecoveryOwner,
 	CapabilityMismatch,
 	ContextOverflow,
-	SettlementAmbiguous,
+	SettlementAmbiguous { attempt_index: u8 },
 	JudgeFailureLimitReached,
 }
 
@@ -129,6 +129,8 @@ pub enum JudgmentState {
 	},
 	AwaitingSettlement {
 		key: LogicalJudgmentKey,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		expected_attempt: Option<u8>,
 	},
 	VerdictReady {
 		key: LogicalJudgmentKey,
@@ -220,7 +222,7 @@ impl JudgmentState {
 		match self {
 			Self::PendingEvidence { key }
 			| Self::EvidenceWait { key, .. }
-			| Self::AwaitingSettlement { key }
+			| Self::AwaitingSettlement { key, .. }
 			| Self::VerdictReady { key, .. }
 			| Self::PostVerdictEvidenceWait { key, .. }
 			| Self::Hold { key, .. }
@@ -374,8 +376,17 @@ impl GoalJudgmentMachine {
 			JudgmentState::EvidenceWait { key, prerequisite } => {
 				handle_evidence_wait(policy, key, prerequisite, budget, event)
 			}
-			JudgmentState::AwaitingSettlement { key } => {
-				handle_awaiting_settlement(policy, key, budget, event)
+			JudgmentState::AwaitingSettlement {
+				key,
+				expected_attempt,
+			} => {
+				if let (Some(expected), JudgmentEvent::SettlementObserved(_, observation)) =
+					(expected_attempt, &event)
+					&& observation.attempt_index() != Some(*expected)
+				{
+					return noop(state);
+				}
+				handle_awaiting_settlement(policy, key, budget, event, state)
 			}
 			JudgmentState::VerdictReady { key, verdict } => {
 				handle_verdict_ready(policy, key, verdict, budget, event)
@@ -387,11 +398,17 @@ impl GoalJudgmentMachine {
 			} => handle_post_verdict_wait(policy, key, verdict, prerequisite, budget, event),
 			JudgmentState::Hold {
 				key,
-				cause: HoldCause::SettlementAmbiguous,
+				cause: HoldCause::SettlementAmbiguous { attempt_index },
 				..
-			} => match event {
-				JudgmentEvent::SettlementObserved(_, SettlementObservation::VerdictRecorded(_)) => {
-					handle_awaiting_settlement(policy, key, budget, event)
+			} => match &event {
+				JudgmentEvent::SettlementObserved(_, observation)
+					if observation.attempt_index() == Some(*attempt_index)
+						&& !matches!(
+							observation,
+							SettlementObservation::InFlightUnknown { .. }
+						) =>
+				{
+					handle_awaiting_settlement(policy, key, budget, event, state)
 				}
 				_ => noop(state),
 			},
@@ -487,7 +504,7 @@ fn handle_reevaluate(
 				..
 			} => recheck(current, verdict.clone()),
 			JudgmentState::Hold {
-				cause: HoldCause::SettlementAmbiguous,
+				cause: HoldCause::SettlementAmbiguous { .. },
 				..
 			} => JudgmentTransition {
 				state: state.clone(),
@@ -603,7 +620,10 @@ fn apply_evidence_before_verdict(
 				invalidate(key.clone(), Some(validity))
 			} else {
 				JudgmentTransition {
-					state: JudgmentState::AwaitingSettlement { key: key.clone() },
+					state: JudgmentState::AwaitingSettlement {
+						key: key.clone(),
+						expected_attempt: None,
+					},
 					decision: JudgmentDecision::CheckSettlement,
 				}
 			}
@@ -616,6 +636,7 @@ fn handle_awaiting_settlement(
 	key: &LogicalJudgmentKey,
 	budget: &mut NotYetBudget,
 	event: JudgmentEvent,
+	current: &JudgmentState,
 ) -> JudgmentTransition {
 	if key.goal_revision != budget.goal_revision() {
 		return invalidate(key.clone(), None);
@@ -630,18 +651,26 @@ fn handle_awaiting_settlement(
 			match reconcile_settlement(&obs, policy.max_parse_attempts) {
 				SettlementDirective::AuthorizeDispatch { next_attempt_index } => {
 					JudgmentTransition {
-						state: JudgmentState::AwaitingSettlement { key: key.clone() },
+						state: JudgmentState::AwaitingSettlement {
+							key: key.clone(),
+							expected_attempt: Some(next_attempt_index),
+						},
 						decision: JudgmentDecision::AuthorizeDispatch { next_attempt_index },
 					}
 				}
-				SettlementDirective::RequireIntervention { .. } => {
-					enter_hold(key.clone(), HoldCause::SettlementAmbiguous, None)
-				}
+				SettlementDirective::RequireIntervention { attempt_index } => enter_hold(
+					key.clone(),
+					HoldCause::SettlementAmbiguous { attempt_index },
+					None,
+				),
 				SettlementDirective::RetryParse {
 					next_attempt_index,
 					detail,
 				} => JudgmentTransition {
-					state: JudgmentState::AwaitingSettlement { key: key.clone() },
+					state: JudgmentState::AwaitingSettlement {
+						key: key.clone(),
+						expected_attempt: Some(next_attempt_index),
+					},
 					decision: JudgmentDecision::RetryParse {
 						next_attempt_index,
 						detail,
@@ -651,7 +680,10 @@ fn handle_awaiting_settlement(
 					next_attempt_index,
 					kind,
 				} => JudgmentTransition {
-					state: JudgmentState::AwaitingSettlement { key: key.clone() },
+					state: JudgmentState::AwaitingSettlement {
+						key: key.clone(),
+						expected_attempt: Some(next_attempt_index),
+					},
 					decision: JudgmentDecision::RetryProviderFailure {
 						next_attempt_index,
 						kind,
@@ -685,7 +717,7 @@ fn handle_awaiting_settlement(
 				post_verdict: false,
 			},
 		},
-		_ => noop(&JudgmentState::AwaitingSettlement { key: key.clone() }),
+		_ => noop(current),
 	}
 }
 

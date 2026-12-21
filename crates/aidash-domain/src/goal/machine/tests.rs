@@ -167,7 +167,7 @@ fn inv01_crash_between_provider_response_and_receipt_prevents_auto_resend_and_re
 	assert_eq!(
 		t3.decision,
 		JudgmentDecision::EnterHold {
-			cause: HoldCause::SettlementAmbiguous,
+			cause: HoldCause::SettlementAmbiguous { attempt_index: 0 },
 			owner: RecoveryOwner::RunIntervention { run_id },
 		}
 	);
@@ -195,9 +195,9 @@ fn inv01_crash_between_provider_response_and_receipt_prevents_auto_resend_and_re
 	assert_eq!(
 		q2.decision,
 		JudgmentDecision::EnterHold {
-			cause: HoldCause::SettlementAmbiguous,
+			cause: HoldCause::SettlementAmbiguous { attempt_index: 0 },
 			owner: RecoveryOwner::ItemJournalHold {
-				cause: HoldCause::SettlementAmbiguous,
+				cause: HoldCause::SettlementAmbiguous { attempt_index: 0 },
 			},
 		}
 	);
@@ -210,6 +210,103 @@ fn inv01_crash_between_provider_response_and_receipt_prevents_auto_resend_and_re
 		JudgmentEvent::SettlementObserved(key.clone(), SettlementObservation::NotStarted),
 	);
 	assert_eq!(retry.decision, JudgmentDecision::NoOp);
+}
+
+#[test]
+fn ambiguous_hold_reconciles_only_confirmed_outcomes_for_the_held_attempt() {
+	let policy = JudgmentPolicy::standalone();
+	let key = standalone_key(Uuid::from_u128(7), 1, 1, "v1");
+	let mut budget = NotYetBudget::standalone(GoalRevision(1));
+	let awaiting = GoalJudgmentMachine::transition(
+		policy,
+		&GoalJudgmentMachine::start(key.clone()),
+		&mut budget,
+		ready_evidence("v1", "p1"),
+	);
+	let mut observe = |state: &JudgmentState, obs| {
+		GoalJudgmentMachine::transition(
+			policy,
+			state,
+			&mut budget,
+			JudgmentEvent::SettlementObserved(key.clone(), obs),
+		)
+	};
+	let held = observe(
+		&awaiting.state,
+		SettlementObservation::InFlightUnknown { attempt_index: 0 },
+	)
+	.state;
+	for stale in [
+		SettlementObservation::NotStarted,
+		SettlementObservation::InFlightUnknown { attempt_index: 0 },
+		SettlementObservation::MalformedResponse {
+			attempt_index: 1,
+			detail: "unrelated".into(),
+		},
+	] {
+		let ignored = observe(&held, stale);
+		assert_eq!(ignored.state, held);
+		assert_eq!(ignored.decision, JudgmentDecision::NoOp);
+	}
+	let malformed = SettlementObservation::MalformedResponse {
+		attempt_index: 0,
+		detail: "missing JSON".into(),
+	};
+	let retry = observe(&held, malformed.clone());
+	assert!(matches!(
+		retry.decision,
+		JudgmentDecision::RetryParse {
+			next_attempt_index: 1,
+			..
+		}
+	));
+	assert_eq!(
+		observe(&retry.state, malformed).decision,
+		JudgmentDecision::NoOp
+	);
+	assert_eq!(
+		observe(&retry.state, SettlementObservation::NotStarted).decision,
+		JudgmentDecision::NoOp
+	);
+	let provider = |kind| SettlementObservation::ProviderFailure {
+		attempt_index: 0,
+		kind,
+		retryable: true,
+	};
+	assert!(matches!(
+		observe(&held, provider(ProviderFailureKind::Outage)).decision,
+		JudgmentDecision::RetryProviderFailure {
+			next_attempt_index: 1,
+			..
+		}
+	));
+	assert!(matches!(
+		observe(&held, provider(ProviderFailureKind::Refused)).decision,
+		JudgmentDecision::Settle {
+			outcome: TerminalJudgment::Failed { .. },
+			..
+		}
+	));
+	assert!(matches!(
+		observe(
+			&held,
+			SettlementObservation::ContextOverflow { attempt_index: 0 }
+		)
+		.decision,
+		JudgmentDecision::EnterHold {
+			cause: HoldCause::ContextOverflow,
+			..
+		}
+	));
+	assert!(matches!(
+		observe(
+			&held,
+			SettlementObservation::VerdictRecorded(recorded(Verdict::Met, "ok", &key, 0))
+		)
+		.decision,
+		JudgmentDecision::RecheckEvidence { .. }
+	));
+	assert_eq!(budget.total(), 0);
 }
 
 #[test]

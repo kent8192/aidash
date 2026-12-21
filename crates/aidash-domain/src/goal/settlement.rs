@@ -140,6 +140,19 @@ pub enum SettlementObservation {
 	ContextOverflow { attempt_index: u8 },
 }
 
+impl SettlementObservation {
+	pub(super) fn attempt_index(&self) -> Option<u8> {
+		match self {
+			Self::NotStarted => None,
+			Self::VerdictRecorded(receipt) => Some(receipt.attempt_index),
+			Self::InFlightUnknown { attempt_index }
+			| Self::MalformedResponse { attempt_index, .. }
+			| Self::ProviderFailure { attempt_index, .. }
+			| Self::ContextOverflow { attempt_index } => Some(*attempt_index),
+		}
+	}
+}
+
 /// Action permitted after inspecting durable settlement state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettlementDirective {
