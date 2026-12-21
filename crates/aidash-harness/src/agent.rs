@@ -1350,6 +1350,8 @@ impl<'a> Executor<'a> {
 					probe.compactions = plan.pruned.prefix_rewrites();
 					probe.generation = u64::from(plan.pruned.exposure.head_generation);
 					probe.fallback = plan.pruned.exposure.fallback;
+					// The continuation repeats the main request's Run attachments.
+					probe.rebuild = cache::skill_rendering_changed(&probe.previous, &plan.pruned);
 					HistoryWindow::ContinuedSummary { through: last.seq }
 				} else {
 					HistoryWindow::StandaloneSummary
@@ -2956,7 +2958,8 @@ impl<'a> Executor<'a> {
 							key.seq.saturating_mul(1 << 16).saturating_add(key.index as u64));
 						probe.omissions = std::mem::take(&mut media_replay.omissions);
 						probe.journal_tools = journal_tools;
-						probe.rebuild |= compatibility_rebuild;
+						probe.rebuild = compatibility_rebuild
+							|| cache::skill_rendering_changed(&probe.previous, &run.context);
 						probe.strict = cache_features.rendering;
 					}
 					let provider = async {

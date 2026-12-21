@@ -55,9 +55,7 @@ pub(super) async fn prepare(
 		store.previous_cache_request(run, attempt, purpose, role),
 	)
 	.await;
-	let rebase = skill_rendering_changed(&previous, &run.context);
 	let mut probe = CacheProbe::new(scope, previous);
-	probe.rebuild = rebase;
 	if purpose == UsagePurpose::Main {
 		probe.compactions = run.context.prefix_rewrites();
 		probe.generation = u64::from(run.context.exposure.head_generation);
@@ -70,7 +68,8 @@ pub(super) async fn prepare(
 /// with its integrity pins, and this binary re-renders the same persisted
 /// contribution without them (ADR 0203: rebuild safely when only cache
 /// continuity is lost). Rebuild once; this request's witness then records the
-/// public rendering, so an unchanged next turn compares normally.
+/// public rendering, so an unchanged next turn compares normally. Only chains
+/// that send the Run attachments call this; MCP sampling sends none.
 pub(super) fn skill_rendering_changed(previous: &Previous, ctx: &Context) -> bool {
 	matches!(previous, Previous::Known(old) if !old.snapshot.public_skill_sources)
 		&& ctx.source_contributions.iter().any(|item| {
