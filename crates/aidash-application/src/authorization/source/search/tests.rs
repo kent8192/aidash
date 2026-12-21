@@ -324,13 +324,13 @@ impl SemanticRetrievalSession for EmptyRetrieval {
 	async fn digest(&mut self, _: Uuid) -> Result<String> {
 		panic!("unexpected digest effect in disclosure scenario")
 	}
-	async fn embed(
+	async fn prepare_embed(
 		&mut self,
 		_: Uuid,
 		_: &EmbeddingConfig,
 		_: &str,
 		_: Option<Uuid>,
-	) -> Result<Vec<f32>> {
+	) -> Result<Box<dyn crate::ports::semantic::embedding::PendingEmbedding>> {
 		panic!("unexpected embed effect in disclosure scenario")
 	}
 }

@@ -10,7 +10,7 @@ use aidash_server::{
 	harness::Harness,
 };
 use reinhardt::query::{
-	Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
 use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 use serde_json::{Value, json};
@@ -61,7 +61,8 @@ async fn provider(answer: Arc<Mutex<Answer>>) -> MockServiceWorker {
 }
 
 struct Scenario {
-	_fixture: common::ApplicationFixture,
+	fixture: common::ApplicationFixture,
+	token: String,
 	f: Federation,
 	url: String,
 	schema: String,
@@ -91,7 +92,8 @@ impl Scenario {
 			federation: f.for_workers().await.unwrap(),
 		};
 		Self {
-			_fixture: fixture,
+			fixture,
+			token,
 			f,
 			url,
 			schema,
@@ -168,6 +170,85 @@ impl Scenario {
 	async fn cleanup(self) {
 		common::cleanup(self.f, &self.url, &self.schema).await;
 	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_worker_without_the_pinned_salt_cannot_start_an_attempt(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_domain::projection::rollout::{Features, Route};
+	use aidash_integrations::inference::{CacheSaltKey, CacheSaltKeys};
+	let mut s = Scenario::new(fixture, Answer::Complete).await;
+	// Persist a real admission under v1, then let a worker with only v2
+	// recover it. No request can bear the admitted Tenant salt on that Node.
+	let store = &s.f.store;
+	let owner = uuid::Uuid::new_v4();
+	let mut admitted = store.lease_run(owner, 120).await.unwrap().unwrap();
+	let model = admitted
+		.context
+		.binding_snapshot
+		.as_ref()
+		.unwrap()
+		.inherited_model()
+		.unwrap()
+		.model
+		.clone();
+	admitted.context.pin_native_cache(
+		&[Route {
+			model,
+			features: Features {
+				rendering: true,
+				model_calls: true,
+				..Default::default()
+			},
+		}],
+		1,
+	);
+	assert_eq!(admitted.context.cache_pin.unwrap().salt_version, 1);
+	store
+		.save_run(&TEST_FIXTURE, &admitted, owner, "execution.fixture")
+		.await
+		.unwrap();
+	store
+		.release_lease(&TEST_FIXTURE, admitted.id, owner)
+		.await
+		.unwrap();
+	s.worker.federation.store.cache_salt = Some(
+		CacheSaltKeys::new(
+			&[CacheSaltKey {
+				version: 2,
+				secret: "replacement-key".into(),
+			}],
+			2,
+		)
+		.unwrap(),
+	);
+	let recovered = s.settle().await;
+	assert_eq!(recovered.id, admitted.id);
+	assert_eq!(recovered.context.cache_pin, admitted.context.cache_pin);
+	assert_eq!(s.sent(), 0);
+	let attempts = Query::select()
+		.column("attempt_id")
+		.from("inference_usage")
+		.and_where(Expr::col("run_id").eq(Expr::value(admitted.id)))
+		.to_string(PostgresQueryBuilder);
+	let attempts = sqlx::query_scalar::<_, uuid::Uuid>(&attempts)
+		.fetch_all(store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert!(attempts.is_empty(), "recorded unsent attempts {attempts:?}");
+	assert!(
+		recovered
+			.error
+			.as_deref()
+			.is_some_and(|reason| reason.contains("Cache Salt Key v1")),
+		"{:?}",
+		recovered.error
+	);
+	s.cleanup().await;
 }
 
 /// Failures outside a shared Provider outage retry the same step five times,
@@ -299,6 +380,77 @@ async fn a_shared_provider_outage_retries_until_the_bound(
 	assert_eq!(s.sent(), 7);
 	assert_eq!(run.control.as_str(), "PAUSED", "{run:?}");
 	assert!(run.lease_owner.is_none());
+	s.cleanup().await;
+}
+
+/// The first Run reaches the provider. The second waits behind the same
+/// Retry-After and must not contribute a fictitious cache miss or unknown.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_local_provider_wait_does_not_count_as_a_dispatch(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let s = Scenario::new(fixture, Answer::Limited).await;
+	let first = s.step_to(1).await;
+	assert!(matches!(first.state, RunState::Waiting(_)));
+	let task = common::start_agent_on_node(
+		&s.fixture.application,
+		&s.token,
+		"acme",
+		"Wait for the same provider",
+		"Reply",
+		None,
+		"research",
+	)
+	.await;
+	let mut parked = None;
+	for _ in 0..5 {
+		s.worker.worker_once().await.unwrap();
+		let runs = s.f.store.runs(&TEST_FIXTURE).await.unwrap();
+		if let Some(run) = runs.iter().find(|run| run.task_id == task)
+			&& let RunState::Waiting(wait) = &run.state
+			&& matches!(wait.as_ref(), WaitingState::Outage { service, .. } if service == "Provider")
+		{
+			parked = Some(run.id);
+			break;
+		}
+	}
+	let second = parked.expect("a second Run waited behind the closed gate");
+	assert_eq!(s.sent(), 1);
+	let query = Query::select()
+		.columns(
+			[
+				"run_id",
+				"outcome",
+				"rejection_class",
+				"input_tokens",
+				"cache_read_tokens",
+			]
+			.map(Alias::new),
+		)
+		.from("inference_usage")
+		.and_where(Expr::col("purpose").eq(Expr::value("main")))
+		.to_string(PostgresQueryBuilder);
+	type Attempt = (uuid::Uuid, String, Option<String>, Option<i64>, Option<i64>);
+	let attempts = sqlx::query_as::<_, Attempt>(&query)
+		.fetch_all(s.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(attempts.len(), 2);
+	let sent = attempts.iter().find(|a| a.0 == first.id).unwrap();
+	assert_ne!(sent.2.as_deref(), Some("not_dispatched"));
+	assert!(
+		attempts.contains(&(
+			second,
+			"rejected".into(),
+			Some("not_dispatched".into()),
+			None,
+			None
+		)),
+		"{attempts:?}"
+	);
 	s.cleanup().await;
 }
 
@@ -474,7 +626,8 @@ async fn responses_runs_pass_reasoning_back_under_one_opaque_session_id(
 		sse(&[
 			json!({"type":"response.reasoning_summary_text.delta","delta":"thinking"}),
 			json!({"type":"response.completed","response":{"status":"completed","output":output,
-				"usage":{"input_tokens":5,"output_tokens":3}}}),
+				"usage":{"input_tokens":if replayed { 8 } else { 5 }, "output_tokens":3,
+					"input_tokens_details":{"cached_tokens": if replayed { 4 } else { 0 }}}}}),
 		])
 	}));
 	server.handle(rest::post("/effect").respond(MockResponse::json(json!({"ok":true}))));
@@ -540,6 +693,26 @@ async fn responses_runs_pass_reasoning_back_under_one_opaque_session_id(
 		.collect();
 	assert_eq!(requests.len(), 2, "{requests:?}");
 	assert!(requests.iter().all(|body| body["stream"] == true));
+	// The provider reports five input and three output tokens on turn one.
+	// Turn two compares against the settled five, even after a tool result.
+	let sql = Query::select()
+		.columns(["attempt_id", "body"].map(Alias::new))
+		.from(Alias::new("cache_diagnostics"))
+		.and_where(Expr::col("run_id").eq(Expr::value(runs[0].id)))
+		.to_string(PostgresQueryBuilder);
+	let pairs: Vec<(uuid::Uuid, Value)> = sqlx::query_as(&sql)
+		.fetch_all(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(pairs.len(), 2);
+	let (initial, _) = pairs
+		.iter()
+		.find(|(_, d)| d["evidence"]["cause"] == "initial")
+		.unwrap();
+	let (_, next) = pairs.iter().find(|(id, _)| id != initial).unwrap();
+	assert_eq!(next["evidence"]["previous"], json!(initial));
+	assert_eq!(next["evidence"]["previous_input_tokens"], 5);
+	assert_eq!(next["evidence"]["uncertain_output_tokens"], 3);
 	let input = requests[1]["input"].as_array().unwrap();
 	let position = |kind: &str| {
 		input

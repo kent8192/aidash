@@ -9,6 +9,8 @@ import socket
 
 
 FORK_PROBE_LIMIT = 64
+# Enough to reach the volume's data blocks, small next to the 5 GiB admission volume.
+STORAGE_PROBE_BYTES = 16 << 20
 
 
 def process_limit_locked(soft, hard):
@@ -38,6 +40,34 @@ def write_status(path):
 
 def writable(path):
     return write_status(path) == 'writable'
+
+
+def storage_probe(path, size=STORAGE_PROBE_BYTES):
+    """Write, fsync and read back `size` bytes on the Task Layer volume (#1832)."""
+    import hashlib
+    written, read = hashlib.sha256(), hashlib.sha256()
+    try:
+        with open(path, 'xb') as target:
+            for offset in range(0, size, 1 << 20):
+                chunk = os.urandom(min(1 << 20, size - offset))
+                written.update(chunk)
+                target.write(chunk)
+            target.flush()
+            os.fsync(target.fileno())
+        with open(path, 'rb') as source:
+            while chunk := source.read(1 << 20):
+                read.update(chunk)
+    except OSError as error:
+        return {'storage_bytes': size, 'storage_verified': False,
+                'storage_error': errno.errorcode.get(error.errno, str(error))}
+    finally:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+    verified = written.digest() == read.digest()
+    return {'storage_bytes': size, 'storage_verified': verified,
+            'storage_error': None if verified else 'read-back mismatch'}
 
 
 def fork_denied_within(target):

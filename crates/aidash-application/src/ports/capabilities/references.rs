@@ -51,12 +51,25 @@ pub trait ReferenceScope: Send {
 	}
 	async fn write_original(&mut self, bytes: &[u8]) -> Result<()>;
 	async fn finish_original(&mut self, digest: &str) -> Result<(Uuid, String)>;
-	async fn verified_health(&mut self) -> Result<Value>;
-	async fn request(&mut self, method: &str, path: &str, body: Option<Value>) -> Result<Value>;
 	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()>;
 }
+/// Private, bounded-memory staging between Runner download and publication.
+pub trait StagedText:
+	Sync + crate::capabilities::extraction::OutputSink + crate::capabilities::extraction::OriginalSource
+{
+}
+impl<
+	T: Sync
+		+ crate::capabilities::extraction::OutputSink
+		+ crate::capabilities::extraction::OriginalSource,
+> StagedText for T
+{
+}
+
 #[async_trait]
 pub trait ReferenceRepository: Send + Sync {
+	fn stage_text(&self) -> Result<Box<dyn StagedText>>;
+	async fn verified_health(&self) -> Result<Value>;
 	async fn snapshot(&self, id: Uuid) -> Result<Record>;
 	async fn begin(&self, record: &Record) -> Result<Box<dyn ReferenceScope + '_>>;
 	async fn active(&self, after: Uuid) -> Result<Vec<Uuid>>;

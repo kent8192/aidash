@@ -1,4 +1,4 @@
-"""Runner fixtures shared by `/v1` operation tests. Live previews moved to Execution Pods (#745)."""
+"""Runner fixtures shared by isolated profile tests. Live previews moved to Execution Pods (#745)."""
 import os
 import tempfile
 import threading
@@ -44,11 +44,11 @@ class ServeAcceptTest(unittest.TestCase):
         return runner
 
 
-    def test_agent_commands_cells_and_previews_are_refused_on_v1(self):
+    def test_unprofiled_commands_are_refused(self):
         # They run in Execution Pods through /v2 (#745).
         with tempfile.TemporaryDirectory() as root:
             runner = self.runner(root)
-            for kind, extra in (("python", {"session_id": str(uuid.uuid4())}), ("serve", {"port": 3000})):
+            for kind, extra in (("shell", {}), ("python", {"session_id": str(uuid.uuid4())}), ("serve", {"port": 3000})):
                 request = {"operation_id": str(uuid.uuid4()), "area_id": str(uuid.uuid4()), "epoch": 1,
                            "digest": "fixture", "usage_tenant": "acme", "kind": kind, "code": "x",
                            "seconds": 60, "files": [], **extra}
@@ -67,14 +67,15 @@ class ServeManifestTest(unittest.TestCase):
                          "output_bytes": 1 << 20}
         return runner
 
-    def record(self, kind="shell", port=3000):
+    def record(self, kind="document", port=3000):
         return {"operation_id": str(uuid.uuid4()), "area_id": str(uuid.uuid4()),
-                "epoch": 1, "wire_digest": "digest",
+                "epoch": 1, "wire_digest": "digest", "profile": "journal_eval" if kind == "journal" else "document",
+                "document": {"kind": "extract", "mode": "all"}, "output_bytes": 1024,
                 "request": {"kind": kind, "port": port, "files": [], "code": "serve"}}
 
-    def test_a_shell_pod_declares_no_preview_port(self):
+    def test_a_document_pod_declares_no_preview_port(self):
         with tempfile.TemporaryDirectory() as root:
-            manifest = self.runner(root).manifest(self.record("shell"))
+            manifest = self.runner(root).manifest(self.record("document"))
             worker = manifest["spec"]["containers"][0]
             self.assertNotIn("ports", worker)
             self.assertNotIn("readinessProbe", worker)

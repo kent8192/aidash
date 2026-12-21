@@ -2,7 +2,6 @@ import contextlib
 import io
 import logging
 import json
-import base64
 from pathlib import Path
 import subprocess
 import tempfile
@@ -64,40 +63,6 @@ class GuardTransportTest(unittest.TestCase):
                 self.runner.guard(self.record, 'status')
             run.assert_not_called()
 
-    def test_isolation_admission_requires_guest_capacity_and_separate_host_ceiling(self):
-        self.runner.config.update(working_bytes=4096, temporary_bytes=4096, processes=128, host_tasks=512)
-        self.runner.accept = Mock()
-        report = {'protocol': 'aidash-admission-probe/2', 'kernel': '4.19.0-gvisor', 'uid': 10000, 'process_limit': 128,
-                  'physical_page_size': 4096, 'egress_denied': {'metadata': True},
-                  'guest_capacity_verified': 112}
-        record = {'status': 'completed', 'resource_evidence': {'host_tasks': 512, 'processes': 128}}
-        for capacity, host_tasks, passes in ((112, 512, True), (40, 512, False), (112, 128, False)):
-            with self.subTest(capacity=capacity, host_tasks=host_tasks):
-                report['guest_capacity_verified'] = capacity
-                record['resource_evidence']['host_tasks'] = host_tasks
-                record['stdout'] = base64.b64encode(json.dumps(report).encode()).decode()
-                self.runner.get = Mock(return_value=record)
-                if passes:
-                    self.runner.verify_isolation()
-                    self.assertTrue(self.runner.verified)
-                else:
-                    with self.assertRaisesRegex(RuntimeError, 'does not match'):
-                        self.runner.verify_isolation()
-        # A sandbox image built from a source with another probe contract (e.g. one
-        # that counted exited children) is refused, never read as evidence.
-        for protocol in (None, 'aidash-admission-probe/1'):
-            with self.subTest(protocol=protocol):
-                stale = dict(report, guest_capacity_verified=112)
-                if protocol is None:
-                    del stale['protocol']
-                else:
-                    stale['protocol'] = protocol
-                record['resource_evidence']['host_tasks'] = 512
-                record['stdout'] = base64.b64encode(json.dumps(stale).encode()).decode()
-                self.runner.get = Mock(return_value=record)
-                with self.assertRaisesRegex(RuntimeError, 'aidash-admission-probe/2'):
-                    self.runner.verify_isolation()
-
     def test_activity_keeps_pending_and_unproven_journals_busy(self):
         records = [
             {'status': 'awaiting_files'}, {'status': 'running'},
@@ -155,14 +120,17 @@ class NamespaceTest(unittest.TestCase):
                   'image': 'sandbox@sha256:' + 'a' * 64, 'kubectl': 'kubectl', 'runtime_class': 'runsc'}
         # Stop at the first cluster call: everything before it is local validation.
         with (patch.dict('os.environ', {'AIDASH_TEST_RUNNER_TOKEN': 't' * 32}),
-              patch.object(Runner, 'kube_json', side_effect=RuntimeError('validated'))):
-            Runner(config)
+              patch.object(Runner, 'kube_json', side_effect=RuntimeError('validated')),
+              patch('threading.Thread.start')):
+            return Runner(config)
 
     def test_dedicated_namespace_is_any_rfc1123_label(self):
         # The chart accepts any Kubernetes namespace, including one character.
         for namespace in ('a', '7', 'ab', 'a-b', 'x' * 63):
-            with self.subTest(namespace=namespace), self.assertRaisesRegex(RuntimeError, 'validated'):
-                self.construct(namespace)
+            with self.subTest(namespace=namespace):
+                runner = self.construct(namespace)
+                self.assertFalse(runner.proven)
+                self.assertIn('validated', runner.execution_pods.admission_error)
         for namespace in ('', '-a', 'a-', 'A', 'a_b', 'x' * 64):
             with self.subTest(namespace=namespace), self.assertRaisesRegex(ValueError, 'namespace'):
                 self.construct(namespace)
@@ -182,12 +150,11 @@ class StartupTest(unittest.TestCase):
 
         def prove(runner):
             isolation(runner)
-            runner.verified, runner.probe = True, {'protocol': 'aidash-admission-probe/2'}
+            return {'protocol': 'aidash-admission-probe/2'}
 
         def freeze_writer(runner):
             steps.append('freeze')
             freeze(runner)
-            runner.python_verified = True
 
         with (patch.dict('os.environ', {'AIDASH_TEST_RUNNER_TOKEN': 't' * 32}),
               patch.object(Runner, 'kube_json', return_value={'handler': 'runsc'}),
@@ -269,10 +236,8 @@ class StartupTest(unittest.TestCase):
             with self.assertRaises(Rejected) as error:
                 refused()
             self.assertEqual(error.exception.args[0], 503)
-        # Only the Runner's own admission probe runs without the proof.
-        with self.assertRaises(Rejected) as error:
+        with self.assertRaises(TypeError):
             runner.accept({}, admission_probe=True)
-        self.assertEqual(error.exception.args[0], 400)
         # A stop, a status read and an acknowledgement stay available.
         operation = '5a7b1cb4-4c5e-4c44-9c05-0d3b4f6d3a10'
         save(runner.path(operation), {'operation_id': operation, 'status': 'running', 'request': {'kind': 'shell'},

@@ -2,7 +2,7 @@
 
 use crate::{
 	Error, Result,
-	apps::{drives, identity::models::AuthorizationRunRead},
+	apps::drives,
 	authorization::{
 		access::Access,
 		execution::{WorkerAuthority, access_for_run},
@@ -670,11 +670,11 @@ async fn shell_result(
 		return Ok(None);
 	};
 	if operation.run_id != run.id {
-		AuthorizationRunRead::record_sources(
+		crate::apps::identity::services::run_inputs::record_run_read(
 			&mut **access.tx,
 			run.id,
 			evidence_runs[&operation.run_id],
-			&[("run".into(), operation.run_id)],
+			operation.run_id,
 		)
 		.await?;
 	}
@@ -769,6 +769,8 @@ async fn shell_observation(
 		}
 	}
 	let mut scope = super::files::Scope {
+		draw: None,
+		drawn: None,
 		store: Some(store),
 		access,
 		run: Some(run),

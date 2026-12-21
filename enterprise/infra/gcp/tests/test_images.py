@@ -89,9 +89,25 @@ class AppImageTests(unittest.TestCase):
 
     def test_sandbox_context_is_the_deployed_source(self):
         (self.source / "runner").mkdir()
-        (self.source / "runner/probe.py").write_text('PROTOCOL = "aidash-admission-probe/2"\n')
-        command = self.build("sandbox").call_args_list[0].args[0]
-        self.assertEqual(command[-1], str(self.source))
+        for name in ("probe.py", "admission_probe.py"):
+            with self.subTest(name=name):
+                probe = self.source / "runner" / name
+                probe.write_text('PROTOCOL = "aidash-admission-probe/2"\n')
+                command = self.build("sandbox").call_args_list[0].args[0]
+                self.assertEqual(command[-1], str(self.source))
+                self.docker.reset_mock()
+                probe.unlink()
+
+    def test_stale_standalone_probe_cannot_hide_behind_legacy_contract(self):
+        runner = self.source / "runner"
+        runner.mkdir()
+        (runner / "probe.py").write_text('PROTOCOL = "aidash-admission-probe/2"\n')
+        (runner / "admission_probe.py").write_text(
+            '# "aidash-admission-probe/2"\nPROTOCOL = "aidash-admission-probe/1"\n'
+        )
+        with self.assertRaisesRegex(SystemExit, "admission probe"):
+            self.build("sandbox")
+        self.docker.assert_not_called()
 
     def test_sandbox_with_another_probe_contract_is_rejected_before_build(self):
         # The trusted Runner refuses any other evidence contract at startup, so an
