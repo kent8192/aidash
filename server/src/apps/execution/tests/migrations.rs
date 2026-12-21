@@ -13098,6 +13098,13 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 		("ACTIVE", "READY", Some("execution.queued")),
 		("ACTIVE", "COMPLETED", None),
 		("ACTIVE", "WAITING", Some("saved failure")),
+		(
+			"ACTIVE",
+			"COMPLETED",
+			Some(
+				"Tool submit did not record its outcome before the Run moved on and may have partly happened.",
+			),
+		),
 	]
 	.map(|(control, phase, error)| (Uuid::new_v4(), control, phase, error));
 	// Seed beside the Run triggers, which need a Task and a Thread this
@@ -13150,6 +13157,11 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 			.to_string(PostgresQueryBuilder);
 		sqlx::query(&insert).execute(&mut *seed).await.unwrap();
 	}
+	for (tool, safe) in [("submit", false), ("read", true)] {
+		sqlx::query("INSERT INTO invocations (idempotency_key, run_id, tool, input, status, replay_safe, tenant) VALUES ($1, $2, $3, '{}', 'UNRECORDED', $4, 'acme')")
+			.bind(format!("{}:{tool}", rows[9].0)).bind(rows[9].0).bind(tool).bind(safe)
+			.execute(&mut *seed).await.unwrap();
+	}
 	seed.commit().await.unwrap();
 
 	fixture.migrate().await;
@@ -13182,6 +13194,7 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 		json!({}),
 		json!({}),
 		json!({"current_wait":{"kind":"delivery","detail":"saved failure"},"terminal_cause":{"kind":"harness_failure","detail":"saved failure"}}),
+		json!({"unrecorded_calls":[{"tool":"submit","moved_on":true}]}),
 	];
 	for ((id, control, phase, _), expected) in rows.iter().zip(expected) {
 		assert_eq!(causes(*id).await, expected, "{control} {phase}");
@@ -13244,7 +13257,7 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 		json!({"grant_id":grant_id,"admission_id":id,"run_id":id,
 		"phase":"FAILED","control":"ACTIVE","semantic_reason":null,"error":REMOTE_WAIT_SENTENCE})
 	);
-	for &(id, control, phase, error) in &rows[..5] {
+	for &(id, control, phase, error) in rows[..5].iter().chain(&rows[9..]) {
 		let select = Query::select()
 			.column(Alias::new("error"))
 			.from(Alias::new("task_executions"))
