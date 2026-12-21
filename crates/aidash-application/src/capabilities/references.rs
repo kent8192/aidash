@@ -641,33 +641,60 @@ pub async fn sweep(repository: &dyn ReferenceRepository, cursor: &mut Cursor) ->
 		} else {
 			json!({"digest":data["runner_digest"]})
 		};
-		let mut acknowledged = matches!(
+		let acknowledged = matches!(
 			repository.request("POST", &format!("{path}/ack"), Some(proof)).await,
 			Ok(reply) if reply["acknowledged"] == true
-		);
-		if !acknowledged
-			&& isolated
-			&& let Ok(observed) = repository.request("GET", &path, None).await
-			&& let Ok(receipt) = extraction::verify(operation, observed)
-			&& let Some(digest) = receipt["result_digest"].as_str()
-			&& Some(digest) != data["result_digest"].as_str()
-		{
-			// Acknowledging a stopped job may harvest output it had not yet
-			// collected, which changes its result digest. The settled Reference
-			// keeps no output from an uncertain job, so the refreshed receipt
-			// is acknowledged as it stands.
-			acknowledged = matches!(
-				repository
-					.request("POST", &format!("{path}/ack"), Some(extraction::proof(digest)))
-					.await,
-				Ok(reply) if reply["acknowledged"] == true
-			);
-		}
+		) || (isolated
+			&& reacknowledge(repository, operation, &path, data["result_digest"].as_str()).await);
 		if acknowledged {
 			repository.acknowledge(id).await?;
 		}
 	}
 	Ok(())
+}
+
+/// Recovers a Document receipt whose persisted proof the Runner refused.
+///
+/// Acknowledging a stopped job may harvest output it had not yet collected,
+/// which changes its result digest. The settled Reference keeps no output from
+/// an uncertain job, so the refreshed receipt is acknowledged as it stands. A
+/// receipt of this same operation that is already acknowledged, with its stop
+/// confirmed, means an earlier pass acknowledged the refreshed receipt and
+/// lost the reply, so it is done.
+async fn reacknowledge(
+	repository: &dyn ReferenceRepository,
+	operation: Uuid,
+	path: &str,
+	persisted: Option<&str>,
+) -> bool {
+	use aidash_runner_protocol::isolated::{IsolatedProfile, IsolatedReceipt};
+	let Ok(observed) = repository.request("GET", path, None).await else {
+		return false;
+	};
+	let Ok(receipt) = serde_json::from_value::<IsolatedReceipt>(observed) else {
+		return false;
+	};
+	if receipt.operation_id != operation
+		|| receipt.profile != IsolatedProfile::Document
+		|| !receipt.termination_confirmed
+	{
+		return false;
+	}
+	if receipt.acknowledged {
+		return true;
+	}
+	let Some(digest) = receipt
+		.result_digest
+		.filter(|digest| Some(digest.as_str()) != persisted)
+	else {
+		return false;
+	};
+	matches!(
+		repository
+			.request("POST", &format!("{path}/ack"), Some(extraction::proof(&digest)))
+			.await,
+		Ok(reply) if reply["acknowledged"] == true
+	)
 }
 
 #[cfg(test)]
