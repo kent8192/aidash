@@ -32,7 +32,6 @@ use uuid::Uuid;
 struct CardCandidate {
 	id: Uuid,
 	created_by: String,
-	card_number: i64,
 	closed_at: Option<chrono::DateTime<chrono::Utc>>,
 	conducted: bool,
 	has_team: bool,
@@ -40,7 +39,6 @@ struct CardCandidate {
 crate::native_record!(CardCandidate {
 	id,
 	created_by,
-	card_number,
 	closed_at,
 	conducted,
 	has_team
@@ -74,7 +72,7 @@ pub(crate) async fn node_report(access: &mut Access, node: NodeName) -> Result<R
 	access.use_node(node.clone()).await?;
 	let candidates: Vec<CardCandidate> = native::query_as(
 		&Query::select()
-			.columns(["id", "created_by", "card_number", "closed_at", "conducted"].map(Alias::new))
+			.columns(["id", "created_by", "closed_at", "conducted"].map(Alias::new))
 			.expr_as(
 				Expr::exists(
 					Query::select()
