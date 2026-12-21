@@ -2133,8 +2133,74 @@ def check_wait_resolvers(root):
     return errors
 
 
+HARNESS_SRC = "crates/aidash-harness/src"
+TASK_WAIT_LITERAL = re.compile(r"\bWaitingState\s*::\s*TaskWait\s*\{")
+
+
+def _closing_brace(source, open_index):
+    """Index of the `}` closing the `{` at `open_index`, skipping string literals."""
+    depth, i, n = 0, open_index, len(source)
+    while i < n:
+        ch = source[i]
+        if ch == '"':
+            i += 1
+            while i < n and source[i] != '"':
+                i += 2 if source[i] == "\\" else 1
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return n
+
+
+def _task_wait_constructions(source):
+    """Offsets of `WaitingState::TaskWait { .. }` written as a value, not a pattern.
+
+    A pattern ends its fields with a rest `..`, or is followed by `=>`, `|`, a match
+    guard `if`, or the single `=` of a `let` / `if let` destructuring.
+    """
+    for match in TASK_WAIT_LITERAL.finditer(source):
+        close = _closing_brace(source, match.end() - 1)
+        fields = source[match.end() : close].rstrip()
+        after = source[close + 1 :].lstrip()
+        if fields.endswith(".."):
+            continue
+        if after.startswith("=>") or (after.startswith("|") and not after.startswith("||")):
+            continue
+        if re.match(r"if\b", after) or (after.startswith("=") and not after.startswith("==")):
+            continue
+        yield match.start()
+
+
+def check_task_wait_entry(root):
+    """The harness enters a Task Wait only through the Run state machine (#2098, ADR 0226 §3).
+
+    A direct `WaitingState::TaskWait { .. }` assignment bypassed `machine::next`, so the
+    wait's event, its Task Plan team wait and the clearing its save owes lived in nine
+    hand-written copies. `RunEvent::EnterTaskWait` owns them. Patterns that read a Task
+    Wait, tests and the domain's own state machine stay allowed.
+    """
+    errors = []
+    for rel, path in rust_files_under(root, HARNESS_SRC):
+        if is_test_rs(rel):
+            continue
+        source = _strip_cfg_test_items(_strip_comments(path.read_text()))
+        for start in _task_wait_constructions(source):
+            line = source.count("\n", 0, start) + 1
+            errors.append(
+                f"{rel}:{line}: do not construct WaitingState::TaskWait in the harness; enter it "
+                "with RunEvent::EnterTaskWait through aidash_domain::run_state::machine::next "
+                "(ADR 0226 §3, #2098)"
+            )
+    return errors
+
+
 CHECKS = {
     "run-fsm-guards": check_run_fsm_guards,
+    "task-wait-entry": check_task_wait_entry,
     "interventions": check_interventions,
     "wait-resolvers": check_wait_resolvers,
     "auxiliary-audit": check_auxiliary_audit,

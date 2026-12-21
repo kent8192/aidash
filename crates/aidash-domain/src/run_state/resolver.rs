@@ -4,7 +4,9 @@
 //! concrete, typed [`WaitResolver`] naming the mechanism that can advance or
 //! terminate it. A `Paused` Run without a [`PauseOwner`] is unrepresentable.
 use super::{ApprovalRef, FailureTarget, RecoveryState, RunState, WaitingState};
-use crate::{Error, Result, Run, RunControl, RunPhase, intervention};
+use crate::{
+	Error, Result, Run, RunControl, RunPhase, conductor_request::ConductorRequestId, intervention,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -132,8 +134,19 @@ pub enum HumanWaitKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "watch", rename_all = "snake_case")]
 pub enum ActivationWatchKind {
-	TaskWait { cursor: i64, team_wait: bool },
+	TaskWait {
+		cursor: i64,
+		team_wait: bool,
+	},
 	Dependencies,
+	/// A `task_plan_observe` wait on a registered Duty observation. The Duty
+	/// fires on its own schedule, so unlike a plain `task_wait` it wakes the
+	/// Run without anybody else acting. Only an explicit registration makes a
+	/// watch this kind; a `task_wait` without one stays a generic watch.
+	DutyObservation {
+		observation: Uuid,
+		cursor: i64,
+	},
 }
 
 /// Concrete mechanism responsible for advancing or terminating a suspended Run.
@@ -176,6 +189,17 @@ pub enum WaitResolver {
 	TenantDeletion {
 		deletion_id: Uuid,
 	},
+	/// A Participant waits for the Conductor to decide its open Conductor
+	/// Request (ADR 0240 §2). Only the Conductor moves it on.
+	AwaitingConductorDecision {
+		request_id: ConductorRequestId,
+	},
+	/// The Conductor decided the Participant's request and the host owes the
+	/// reply: the durable `PendingDelivery` record is the resolver until the
+	/// reply reaches the Participant's authorized Run (ADR 0240 §2).
+	PendingConductorDelivery {
+		request_id: ConductorRequestId,
+	},
 }
 
 /// Content-free resolver projection safe for lists, WaitGraph and cross-Node views.
@@ -195,9 +219,15 @@ pub enum WaitResolverSummary {
 	Operation {
 		wake_at: DateTime<Utc>,
 	},
+	/// A generic activation watch: a `task_wait` (its 1-hour ceiling
+	/// included) or Task Plan dependencies.
 	ActivationWatch {
 		wake_at: DateTime<Utc>,
 		team_wait: bool,
+	},
+	/// A watch on a registered Duty observation (`task_plan_observe`).
+	DutyObservation {
+		wake_at: DateTime<Utc>,
 	},
 	CardSettle,
 	Intervention {
@@ -207,6 +237,8 @@ pub enum WaitResolverSummary {
 		recovery: IdentityAutoRecoveryKind,
 	},
 	TenantDeletion,
+	AwaitingConductorDecision,
+	PendingConductorDelivery,
 }
 
 impl WaitResolver {
@@ -305,12 +337,40 @@ impl WaitResolver {
 	}
 
 	/// Whether progress depends on a human or Conductor decision rather than an
-	/// automatic timer, operation or scheduled recovery loop.
+	/// automatic timer, operation, scheduled recovery loop or host delivery.
 	pub fn requires_decision(&self) -> bool {
-		matches!(
-			self,
-			Self::Intervention { .. } | Self::HumanRequest { .. } | Self::CapabilityApproval { .. }
-		)
+		match self {
+			Self::Intervention { .. }
+			| Self::HumanRequest { .. }
+			| Self::CapabilityApproval { .. }
+			| Self::AwaitingConductorDecision { .. } => true,
+			Self::Timer { .. }
+			| Self::Operation { .. }
+			| Self::ActivationWatch { .. }
+			| Self::CardSettle { .. }
+			| Self::IdentityAutoRecovery { .. }
+			| Self::TenantDeletion { .. }
+			| Self::PendingConductorDelivery { .. } => false,
+		}
+	}
+
+	/// The same watch, backed by the registered Duty observation
+	/// `observation` (`task_plan_observe`). Only a `task_wait` watch can be;
+	/// every other resolver is returned unchanged.
+	pub fn observing_duty(self, observation: Uuid) -> Self {
+		match self {
+			Self::ActivationWatch {
+				wake_at,
+				watch: ActivationWatchKind::TaskWait { cursor, .. },
+			} => Self::ActivationWatch {
+				wake_at,
+				watch: ActivationWatchKind::DutyObservation {
+					observation,
+					cursor,
+				},
+			},
+			other => other,
+		}
 	}
 
 	/// Content-free projection safe to expose across Nodes, lists and WaitGraph.
@@ -328,15 +388,20 @@ impl WaitResolver {
 			},
 			Self::CapabilityApproval { .. } => WaitResolverSummary::CapabilityApproval,
 			Self::Operation { wake_at, .. } => WaitResolverSummary::Operation { wake_at: *wake_at },
-			Self::ActivationWatch { wake_at, watch } => WaitResolverSummary::ActivationWatch {
-				wake_at: *wake_at,
-				team_wait: matches!(
-					watch,
-					ActivationWatchKind::TaskWait {
-						team_wait: true,
-						..
+			Self::ActivationWatch { wake_at, watch } => match watch {
+				ActivationWatchKind::TaskWait { team_wait, .. } => {
+					WaitResolverSummary::ActivationWatch {
+						wake_at: *wake_at,
+						team_wait: *team_wait,
 					}
-				),
+				}
+				ActivationWatchKind::Dependencies => WaitResolverSummary::ActivationWatch {
+					wake_at: *wake_at,
+					team_wait: false,
+				},
+				ActivationWatchKind::DutyObservation { .. } => {
+					WaitResolverSummary::DutyObservation { wake_at: *wake_at }
+				}
 			},
 			Self::CardSettle { .. } => WaitResolverSummary::CardSettle,
 			Self::Intervention { intervention } => WaitResolverSummary::Intervention {
@@ -346,6 +411,10 @@ impl WaitResolver {
 				recovery: *recovery,
 			},
 			Self::TenantDeletion { .. } => WaitResolverSummary::TenantDeletion,
+			Self::AwaitingConductorDecision { .. } => {
+				WaitResolverSummary::AwaitingConductorDecision
+			}
+			Self::PendingConductorDelivery { .. } => WaitResolverSummary::PendingConductorDelivery,
 		}
 	}
 }

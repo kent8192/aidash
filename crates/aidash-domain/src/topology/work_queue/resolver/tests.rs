@@ -361,10 +361,7 @@ fn running_item_waits_only_when_no_participant_can_advance() {
 		)])))
 	);
 	let mut graph = WaitGraph::default();
-	let node = WaitNode::QueueItem {
-		queue: "q".into(),
-		item_id: "i".into(),
-	};
+	let node = WaitNode::queue_item("q", "i");
 	graph.register_node(node.clone(), (&waiting).into());
 	assert_eq!(graph.owner(&node), Some(&ProgressOwner::WorkQueueWait));
 	assert!(graph.find_unresolvable_waits().is_empty());

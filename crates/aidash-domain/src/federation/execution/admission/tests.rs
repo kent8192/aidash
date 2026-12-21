@@ -537,14 +537,8 @@ fn remote_waits_and_cancellation_delivery_follow_run_precedence() {
 fn home_dependent_on(remote: ProgressOwner) -> crate::topology::team::deadlock::WaitGraph {
 	use crate::topology::team::deadlock::{WaitGraph, WaitNode};
 	let mut graph = WaitGraph::default();
-	let home = WaitNode::ItemParticipant {
-		queue: "pages".into(),
-		item_id: "p1".into(),
-		participant: "reader".into(),
-	};
-	let node = WaitNode::TeamParticipant {
-		participant: "remote".into(),
-	};
+	let home = WaitNode::item_participant("pages", "p1", "reader");
+	let node = WaitNode::team("remote");
 	graph.register_node(home.clone(), ProgressOwner::Runnable);
 	graph.add_request_wait(home, "ask-remote", node.clone(), "reader waiting on remote");
 	graph.register_node(node, remote);

@@ -8,7 +8,19 @@ use uuid::Uuid;
 /// derived from the local Card and the host admission key. The host mints it
 /// once at admission, so retrying the same admission yields the same ID and
 /// never opens a second request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+	Clone,
+	Copy,
+	Debug,
+	PartialEq,
+	Eq,
+	PartialOrd,
+	Ord,
+	Hash,
+	Serialize,
+	Deserialize,
+	schemars::JsonSchema,
+)]
 #[serde(transparent)]
 pub struct ConductorRequestId(Uuid);
 

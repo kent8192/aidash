@@ -551,3 +551,196 @@ fn event_names_format_one_way_without_duplicating_settle_stint_end() {
 		&["settle_wait"]
 	);
 }
+
+fn task_wait_causes() -> Vec<TaskWaitCause> {
+	vec![
+		TaskWaitCause::HeldForChildren,
+		TaskWaitCause::ConductorAnswered,
+		TaskWaitCause::TaskPlanRunning {
+			wait_tasks: vec![Uuid::from_u128(7), Uuid::from_u128(8)],
+		},
+		TaskWaitCause::ThreadActivity,
+		TaskWaitCause::TeamStillOut,
+		TaskWaitCause::HandoffStillOut,
+		TaskWaitCause::NothingChanged,
+		TaskWaitCause::ChildrenStillRunning,
+		TaskWaitCause::NextPage,
+	]
+}
+
+/// A slot in the middle of a step, with state the save of a wait clears.
+fn thinking_slot() -> RunSlot {
+	let mut slot = initial_slot();
+	slot.state = RunState::Thinking(ThinkingState::default());
+	slot.step = 4;
+	slot.recovery.thread_event_cursor = Some(11);
+	// Everything a saved step clears is set, so each clearing is observed.
+	slot.recovery.retry = Some(RetryState {
+		count: 2,
+		at: now(),
+		waits: 1,
+	});
+	slot.recovery.decider_retry = 2;
+	slot.recovery.node_retry = 1;
+	slot.recovery.outage = Some(OutageTracking {
+		service: "Search".into(),
+		started_at: now(),
+		short_retries_exhausted: false,
+	});
+	slot.recovery.lease_recoveries = 3;
+	slot.recovery.placement = Some(crate::run_state::PlacementWait {
+		space: Uuid::from_u128(0x5a),
+		operation: "start".into(),
+		ticket: Uuid::from_u128(0x5b),
+		since: now(),
+		retry_at: now(),
+		collisions: 1,
+		warned_at: None,
+		released_at: None,
+	});
+	slot.causes.wait(WaitKind::Database, "busy", None);
+	slot
+}
+
+fn same_slot(left: &RunSlot, right: &RunSlot) {
+	assert_eq!(
+		serde_json::to_value(&left.state).unwrap(),
+		serde_json::to_value(&right.state).unwrap()
+	);
+	assert_eq!(
+		serde_json::to_value(&left.recovery).unwrap(),
+		serde_json::to_value(&right.recovery).unwrap()
+	);
+	assert_eq!(
+		serde_json::to_value(&left.causes).unwrap(),
+		serde_json::to_value(&right.causes).unwrap()
+	);
+	assert_eq!(left.control, right.control);
+	assert_eq!(left.step, right.step);
+	assert_eq!(left.observed_input_seq, right.observed_input_seq);
+	assert_eq!(left.lease_owner, right.lease_owner);
+}
+
+#[test]
+fn entering_a_task_wait_matches_assigning_it_and_saving_its_event() {
+	let expected_kinds = [
+		RunEventKind::Waiting,
+		RunEventKind::WaitingForHandoff,
+		RunEventKind::WaitingForTeam,
+		RunEventKind::WaitingForThread,
+		RunEventKind::WaitingForTeam,
+		RunEventKind::WaitingForHandoff,
+		RunEventKind::WaitingForThread,
+		RunEventKind::WaitingForThread,
+		RunEventKind::Resumed,
+	];
+	for (cause, kind) in task_wait_causes().into_iter().zip(expected_kinds) {
+		assert_eq!(cause.event_kind(), kind, "{cause:?}");
+		let resume = ResumeState::Thinking(ThinkingState::default());
+		let wake_at = now() + chrono::Duration::hours(1);
+		let entered = next(
+			thinking_slot(),
+			RunEvent::EnterTaskWait(TaskWaitEntry {
+				wake_at,
+				cursor: 11,
+				resume: resume.clone(),
+				cause: cause.clone(),
+			}),
+			now(),
+		)
+		.unwrap();
+
+		// The harness's former direct assignment, then the save of the event.
+		let mut assigned = thinking_slot();
+		if let TaskWaitCause::TaskPlanRunning { wait_tasks } = &cause {
+			assigned.recovery.team_wait = true;
+			assigned.recovery.team_tasks = wait_tasks.clone();
+		}
+		assigned.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+			wake_at,
+			cursor: 11,
+			resume,
+		}));
+		let saved = next(assigned, RunEvent::StepSaved { kind }, now()).unwrap();
+
+		same_slot(&entered.slot, &saved.slot);
+		assert_eq!(entered.effects, saved.effects, "{cause:?}");
+		assert_eq!(entered.effects.event_kind, kind);
+		let fresh = thinking_slot();
+		assert!(fresh.recovery.retry.is_some() && fresh.recovery.outage.is_some());
+		assert!(fresh.recovery.placement.is_some() && fresh.causes.current_wait.is_some());
+		assert!(fresh.lease_owner.is_some());
+		assert!(saved.slot.recovery.retry.is_none());
+		assert!(saved.slot.recovery.outage.is_none());
+		assert!(saved.slot.recovery.placement.is_none());
+		assert!(saved.slot.causes.current_wait.is_none());
+		assert_eq!(saved.slot.lease_owner, None);
+
+		// The store saves the entered Run under the same event, so applying
+		// the step save again changes nothing: the harness and the store
+		// together act exactly like the former assignment and one save.
+		let resaved = next(entered.slot.clone(), RunEvent::StepSaved { kind }, now()).unwrap();
+		same_slot(&resaved.slot, &saved.slot);
+		assert_eq!(resaved.effects, saved.effects, "{cause:?}");
+		assert!(matches!(
+			&entered.slot.state,
+			RunState::Waiting(wait) if matches!(
+				wait.as_ref(),
+				WaitingState::TaskWait { wake_at: at, cursor: 11, .. } if *at == wake_at
+			)
+		));
+	}
+}
+
+#[test]
+fn a_task_plan_wait_records_its_team_tasks() {
+	let wait_tasks = vec![Uuid::from_u128(7)];
+	let entered = next(
+		thinking_slot(),
+		RunEvent::EnterTaskWait(TaskWaitEntry {
+			wake_at: now(),
+			cursor: 0,
+			resume: ResumeState::Thinking(ThinkingState::default()),
+			cause: TaskWaitCause::TaskPlanRunning {
+				wait_tasks: wait_tasks.clone(),
+			},
+		}),
+		now(),
+	)
+	.unwrap();
+	assert!(entered.slot.recovery.team_wait);
+	assert_eq!(entered.slot.recovery.team_tasks, wait_tasks);
+	// Other causes leave the team wait as the harness installed it.
+	let entered = next(
+		thinking_slot(),
+		RunEvent::EnterTaskWait(TaskWaitEntry {
+			wake_at: now(),
+			cursor: 0,
+			resume: ResumeState::Thinking(ThinkingState::default()),
+			cause: TaskWaitCause::ThreadActivity,
+		}),
+		now(),
+	)
+	.unwrap();
+	assert!(!entered.slot.recovery.team_wait);
+	assert!(entered.slot.recovery.team_tasks.is_empty());
+}
+
+#[test]
+fn an_ended_run_never_enters_a_task_wait() {
+	let mut slot = thinking_slot();
+	slot.state = RunState::Completed(TerminalState {});
+	assert!(
+		next(
+			slot,
+			RunEvent::EnterTaskWait(TaskWaitEntry {
+				wake_at: now(),
+				cursor: 0,
+				resume: ResumeState::Thinking(ThinkingState::default()),
+				cause: TaskWaitCause::ThreadActivity,
+			}),
+			now(),
+		)
+		.is_err()
+	);
+}

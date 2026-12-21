@@ -615,6 +615,12 @@ fn a_reply_for_a_run_that_ended_stays_pending_until_a_successor_run() {
 		entry.participant_wait_commit(&reader),
 		WaitCommit::ParkOnPendingDelivery
 	);
+	assert_eq!(
+		entry.participant_wait_resolver(&reader),
+		Some(crate::run_state::WaitResolver::PendingConductorDelivery {
+			request_id: id("q1")
+		})
+	);
 	// The sweep finds no live Run and keeps the delivery owed.
 	assert_eq!(
 		ledger
@@ -822,6 +828,22 @@ fn a_participant_never_waits_on_a_reply_that_already_reached_it() {
 			.participant_wait_commit(&reader),
 		WaitCommit::Wait
 	);
+	let resolver = ledger
+		.request(id("q1"))
+		.unwrap()
+		.participant_wait_resolver(&reader)
+		.expect("an open request owns the Participant's wait");
+	assert_eq!(
+		resolver,
+		crate::run_state::WaitResolver::AwaitingConductorDecision {
+			request_id: id("q1")
+		}
+	);
+	assert!(resolver.requires_decision());
+	assert_eq!(
+		resolver.summary(),
+		crate::run_state::WaitResolverSummary::AwaitingConductorDecision
+	);
 	// Reverse race: the reply was delivered before the Run committed its wait.
 	ledger.apply(answer("q1")).unwrap();
 	assert_eq!(
@@ -830,6 +852,13 @@ fn a_participant_never_waits_on_a_reply_that_already_reached_it() {
 			.unwrap()
 			.participant_wait_commit(&reader),
 		WaitCommit::AlreadyDelivered
+	);
+	assert_eq!(
+		ledger
+			.request(id("q1"))
+			.unwrap()
+			.participant_wait_resolver(&reader),
+		None
 	);
 	let other_seat = RecipientSeat {
 		participant: "b".into(),
@@ -861,6 +890,13 @@ fn a_participant_never_waits_on_a_reply_that_already_reached_it() {
 			.unwrap()
 			.participant_wait_commit(&reader),
 		WaitCommit::Closed(TerminalClosure::Cancelled)
+	);
+	assert_eq!(
+		ledger
+			.request(id("q2"))
+			.unwrap()
+			.participant_wait_resolver(&reader),
+		None
 	);
 }
 

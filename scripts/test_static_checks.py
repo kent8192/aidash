@@ -1681,6 +1681,81 @@ class RunFsmGuardTests(unittest.TestCase):
                 self.assertTrue(any(expected in err for err in errors), errors)
 
 
+class TaskWaitEntryTests(unittest.TestCase):
+    """#2098: the harness enters a Task Wait only through `RunEvent::EnterTaskWait`."""
+
+    AGENT = "crates/aidash-harness/src/agent.rs"
+
+    def tree(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        return tree
+
+    def test_rejects_direct_constructions(self):
+        for snippet in (
+            # The shorthand of the former wake path.
+            "fn f() {\n    run.state = RunState::Waiting(Box::new(WaitingState::TaskWait { wake_at, cursor, resume }));\n}\n",
+            # Nested braces and calls inside the fields.
+            textwrap.dedent(
+                """\
+                fn f() {
+                    run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+                        wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
+                        cursor: run.recovery.thread_event_cursor.unwrap_or(0),
+                        resume: ResumeState::ToolCall(Box::new(State { x: "}" }.clone())),
+                    }));
+                }
+                """
+            ),
+            # A returned value, and functional update syntax.
+            "fn f() -> RunState {\n    RunState::Waiting(Box::new(WaitingState::TaskWait { cursor: 2, ..previous }))\n}\n",
+        ):
+            with self.subTest(snippet=snippet):
+                tree = self.tree()
+                tree.write(self.AGENT, snippet)
+                errors = static_checks.check_task_wait_entry(tree.root)
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn(f"{self.AGENT}:2:", errors[0])
+                self.assertIn("RunEvent::EnterTaskWait", errors[0])
+
+    def test_allows_patterns_comments_tests_and_the_state_machine(self):
+        tree = self.tree()
+        tree.write(
+            self.AGENT,
+            textwrap.dedent(
+                """\
+                fn wake(waiting: WaitingState, state: &RunState) {
+                    // WaitingState::TaskWait { wake_at, cursor, resume } is entered via next().
+                    match waiting {
+                        WaitingState::TaskWait { wake_at, cursor, mut resume } => {}
+                        WaitingState::TaskWait { resume, .. } if resume.is_tool() => {}
+                        WaitingState::TaskWait { wake_at, cursor, resume }
+                        | WaitingState::Timer { wake_at, cursor, resume } => {}
+                        _ => {}
+                    }
+                    let waiting = matches!(state, RunState::Waiting(w) if matches!(w.as_ref(), WaitingState::TaskWait { .. }));
+                    let WaitingState::TaskWait { wake_at, .. } = waiting else { return };
+                    if let WaitingState::TaskWait { wake_at, cursor, resume } = waiting {}
+                    let entry = TaskWaitEntry { wake_at, cursor, resume, cause: TaskWaitCause::NextPage };
+                }
+                #[cfg(test)]
+                mod tests {
+                    fn fixture() { let _ = WaitingState::TaskWait { wake_at, cursor, resume }; }
+                }
+                """
+            ),
+        )
+        for test_file in (
+            "crates/aidash-harness/src/agent/tests.rs",
+            "crates/aidash-harness/src/agent/tests/unassigned.rs",
+            "crates/aidash-harness/src/agent/page_image_tests.rs",
+            # The domain's state machine is where a Task Wait is built.
+            "crates/aidash-domain/src/run_state/machine.rs",
+        ):
+            tree.write(test_file, "fn f() { let _ = WaitingState::TaskWait { wake_at, cursor, resume }; }\n")
+        self.assertEqual(static_checks.check_task_wait_entry(tree.root), [])
+
+
 class WaitResolverTests(unittest.TestCase):
     def test_direct_pause_revision_is_checked_per_statement(self):
         tree = Tree()

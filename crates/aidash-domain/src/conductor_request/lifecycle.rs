@@ -306,4 +306,24 @@ impl ConductorRequest {
 			},
 		}
 	}
+
+	/// The resolver of `reader`'s wait on this request, if it may wait at all:
+	/// the Conductor's decision while the request is open, or the host's
+	/// pending delivery once it is decided (ADR 0240 §2, §6). A reply that
+	/// already reached the Run, a formal closure or a foreign reader gives none.
+	pub fn participant_wait_resolver(
+		&self,
+		reader: &ReaderRun<'_>,
+	) -> Option<crate::run_state::WaitResolver> {
+		use crate::run_state::WaitResolver;
+		match self.participant_wait_commit(reader) {
+			WaitCommit::Wait => Some(WaitResolver::AwaitingConductorDecision {
+				request_id: self.id,
+			}),
+			WaitCommit::ParkOnPendingDelivery => Some(WaitResolver::PendingConductorDelivery {
+				request_id: self.id,
+			}),
+			WaitCommit::AlreadyDelivered | WaitCommit::Closed(_) | WaitCommit::NotRecipient => None,
+		}
+	}
 }

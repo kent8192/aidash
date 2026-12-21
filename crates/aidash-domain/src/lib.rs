@@ -7,6 +7,7 @@ pub mod budgets;
 pub mod capacity;
 pub mod catalog;
 pub mod conductor_request;
+pub mod conductor_wait;
 pub mod context;
 pub mod data_protection;
 pub mod decision;

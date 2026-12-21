@@ -579,6 +579,59 @@ pub enum RunEvent {
 	},
 	/// Restore a Run from `WaitingState::Outage` to its saved `ResumeState`.
 	OutageWake,
+	/// Suspend the Run in a Task Wait (`WaitingState::TaskWait`). The only way
+	/// the harness enters one.
+	EnterTaskWait(TaskWaitEntry),
+}
+
+/// A Task Wait the harness observed the Run must enter.
+#[derive(Debug, Clone)]
+pub struct TaskWaitEntry {
+	pub wake_at: DateTime<Utc>,
+	/// The Thread event cursor the wait reads from.
+	pub cursor: i64,
+	pub resume: ResumeState,
+	pub cause: TaskWaitCause,
+}
+
+/// Why the Run enters a Task Wait. Each cause is saved under its own event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskWaitCause {
+	/// A parent answered while its children still run, and waits for them.
+	HeldForChildren,
+	/// A Conductor answered the person while its hand-over or team is out,
+	/// and sleeps again (#1271 decision 16, #1384).
+	ConductorAnswered,
+	/// The Conductor's Task Plan still has work running: it waits on
+	/// `wait_tasks` and its team instead of being judged (#1418).
+	TaskPlanRunning { wait_tasks: Vec<Uuid> },
+	/// A tool result suspends the Run on Thread activity: `task_wait`, a
+	/// team or hand-over receipt, or an independent reader awaiting peers.
+	ThreadActivity,
+	/// A wake found the team still out: keep waiting on it.
+	TeamStillOut,
+	/// A wake found the hand-over still out: keep waiting on it.
+	HandoffStillOut,
+	/// A wake found nothing new before the wait's deadline.
+	NothingChanged,
+	/// A parent's children can still change: wait again without a model call.
+	ChildrenStillRunning,
+	/// A wake read one page of Thread events and more remain.
+	NextPage,
+}
+
+impl TaskWaitCause {
+	pub const fn event_kind(&self) -> RunEventKind {
+		match self {
+			Self::HeldForChildren => RunEventKind::Waiting,
+			Self::ConductorAnswered | Self::HandoffStillOut => RunEventKind::WaitingForHandoff,
+			Self::TaskPlanRunning { .. } | Self::TeamStillOut => RunEventKind::WaitingForTeam,
+			Self::ThreadActivity | Self::NothingChanged | Self::ChildrenStillRunning => {
+				RunEventKind::WaitingForThread
+			}
+			Self::NextPage => RunEventKind::Resumed,
+		}
+	}
 }
 
 #[cfg(test)]
@@ -638,7 +691,29 @@ pub fn next(mut slot: RunSlot, event: RunEvent, now: DateTime<Utc>) -> Result<Ru
 			slot.state = resume.clone().into_state();
 			apply_step_saved(slot, RunEventKind::OutageResumed)
 		}
+		RunEvent::EnterTaskWait(entry) => apply_enter_task_wait(slot, entry),
 	}
+}
+
+fn apply_enter_task_wait(mut slot: RunSlot, entry: TaskWaitEntry) -> Result<RunTransition> {
+	ensure_non_terminal(&slot)?;
+	let TaskWaitEntry {
+		wake_at,
+		cursor,
+		resume,
+		cause,
+	} = entry;
+	let kind = cause.event_kind();
+	if let TaskWaitCause::TaskPlanRunning { wait_tasks } = cause {
+		slot.recovery.team_wait = true;
+		slot.recovery.team_tasks = wait_tasks;
+	}
+	slot.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+		wake_at,
+		cursor,
+		resume,
+	}));
+	apply_step_saved(slot, kind)
 }
 
 /// Evaluate an outage wait against its 24-hour bound without mutating `slot`

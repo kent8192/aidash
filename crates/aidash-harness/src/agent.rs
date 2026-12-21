@@ -11,6 +11,7 @@ use aidash_application::{
 	ports::execution::*,
 	tools::check_call_arguments,
 };
+use aidash_domain::run_state::{TaskWaitCause, TaskWaitEntry};
 use aidash_domain::{
 	approval_rules::ApprovalMode,
 	context::{self, Context, ContextEvent, ContextUsage},
@@ -918,7 +919,7 @@ impl<'a> Executor<'a> {
 					.await?;
 			}
 		}
-		match &decision {
+		let event = match &decision {
 			Decision::AskAboutFailed | Decision::AskAboutUnassigned(_) => {
 				if let Some(guard) = guard {
 					guard.action("human.request", "run", run.id).await?;
@@ -942,17 +943,20 @@ impl<'a> Executor<'a> {
 					answer_by: None,
 					resume: ResumeState::Thinking(ThinkingState::default()),
 				}));
+				RunEventKind::Waiting
 			}
 			_ => {
-				run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+				let entry = TaskWaitEntry {
 					wake_at: chrono::Utc::now() + children_ceiling(store, home, run).await?,
 					cursor: run.recovery.thread_event_cursor.unwrap_or(0),
 					resume: ResumeState::Thinking(ThinkingState::default()),
-				}));
+					cause: TaskWaitCause::HeldForChildren,
+				};
+				enter_task_wait(run, entry)?
 			}
-		}
+		};
 		run.step += 1;
-		store.save_run(run, token, RunEventKind::Waiting).await?;
+		store.save_run(run, token, event).await?;
 		Ok(())
 	}
 	async fn publish_model_text(
@@ -3746,12 +3750,14 @@ connection: None,
 								self.publish_model_text(home.as_ref(), guard, run, token, &result.text).await?;
 							}
 							run.step += 1;
-							run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+							let entry = TaskWaitEntry {
 								wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
 								cursor: run.recovery.thread_event_cursor.unwrap_or(0),
 								resume: ResumeState::Thinking(ThinkingState::default()),
-							}));
-							store.save_run(run, token, RunEventKind::WaitingForHandoff).await?;
+								cause: TaskWaitCause::ConductorAnswered,
+							};
+							let event = enter_task_wait(run, entry)?;
+							store.save_run(run, token, event).await?;
 							return Ok(());
 						}
 						let children = home.child_summary(run.task_id).await?;
@@ -3856,15 +3862,17 @@ connection: None,
 								if !result.text.is_empty() {
 									self.publish_model_text(home.as_ref(), guard, run, token, &result.text).await?;
 								}
-								run.recovery.team_wait = true;
-								run.recovery.team_tasks = activity.wait_tasks;
 								run.step += 1;
-								run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+								let entry = TaskWaitEntry {
 									wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
 									cursor: run.recovery.thread_event_cursor.unwrap_or(0),
 									resume: ResumeState::Thinking(ThinkingState::default()),
-								}));
-								store.save_run(run, token, RunEventKind::WaitingForTeam).await?;
+									cause: TaskWaitCause::TaskPlanRunning {
+										wait_tasks: activity.wait_tasks,
+									},
+								};
+								let event = enter_task_wait(run, entry)?;
+								store.save_run(run, token, event).await?;
 								return Ok(());
 							}
 							if !activity.not_started.is_empty() && !run.recovery.plan_not_started_told {
@@ -4572,14 +4580,14 @@ connection: None,
 					let continuation = ToolOutcome::IndependentReading(receipt).continuation();
 					if let Some(wake_after) = continuation.wake_after() {
 						continuation.install(&mut run.recovery);
-						run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+						let entry = TaskWaitEntry {
 							wake_at: chrono::Utc::now() + wake_after.duration(),
 							cursor: run.recovery.thread_event_cursor.unwrap_or(0),
 							resume: ResumeState::ToolCall(Box::new(run.state.tool()?.clone())),
-						}));
-						store
-							.save_run(run, token, RunEventKind::WaitingForThread)
-							.await?;
+							cause: TaskWaitCause::ThreadActivity,
+						};
+						let event = enter_task_wait(run, entry)?;
+						store.save_run(run, token, event).await?;
 						return Ok(());
 					}
 				}
@@ -4635,12 +4643,14 @@ connection: None,
 				};
 				if let Some(wake_after) = thread_wait && !resumed_operation {
 					framework.install(&mut run.recovery);
-					run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+					let entry = TaskWaitEntry {
 						wake_at: chrono::Utc::now() + wake_after.duration(),
 						cursor: run.recovery.thread_event_cursor.unwrap_or(0),
 						resume: ResumeState::ToolCall(Box::new(run.state.tool()?.clone())),
-					}));
-					store.save_run(run, token, RunEventKind::WaitingForThread).await?;
+						cause: TaskWaitCause::ThreadActivity,
+					};
+					let event = enter_task_wait(run, entry)?;
+					store.save_run(run, token, event).await?;
 					return Ok(());
 				}
                 if contract.behavior.connection_request && let ToolContinuation::AwaitHuman { request_id: request } = framework {
@@ -4936,22 +4946,21 @@ connection: None,
 							} else {
 								chrono::Utc::now() + chrono::Duration::hours(1)
 							};
-							run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
-								wake_at,
-								cursor,
-								resume,
-							}));
-							store
-								.save_run(
-									run,
-									token,
-									if team_was_out {
-										RunEventKind::WaitingForTeam
-									} else {
-										RunEventKind::WaitingForHandoff
-									},
-								)
-								.await?;
+							let cause = if team_was_out {
+								TaskWaitCause::TeamStillOut
+							} else {
+								TaskWaitCause::HandoffStillOut
+							};
+							let event = enter_task_wait(
+								run,
+								TaskWaitEntry {
+									wake_at,
+									cursor,
+									resume,
+									cause,
+								},
+							)?;
+							store.save_run(run, token, event).await?;
 							return Ok(());
 						}
 						match &filter {
@@ -4990,8 +4999,9 @@ connection: None,
 						}
 						if !continuing && !input && events.is_empty() && !remote_changed && chrono::Utc::now() < wake_at {
 							if let Some(summary) = remote { run.recovery.remote_task_fingerprint = Some(summary.fingerprint()); }
-							run.state = RunState::Waiting(Box::new(WaitingState::TaskWait { wake_at, cursor, resume }));
-							store.save_run(run, token, RunEventKind::WaitingForThread).await?;
+							let cause = TaskWaitCause::NothingChanged;
+							let event = enter_task_wait(run, TaskWaitEntry { wake_at, cursor, resume, cause })?;
+							store.save_run(run, token, event).await?;
 							return Ok(());
 						}
 						// One read of the children serves the ceiling check and the wake result.
@@ -5008,12 +5018,14 @@ connection: None,
 								)
 							{
 								if let Some(summary) = &remote { run.recovery.remote_task_fingerprint = Some(summary.fingerprint()); }
-								run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+								let entry = TaskWaitEntry {
 									wake_at: chrono::Utc::now() + children_ceiling(store, home.as_ref(), run).await?,
 									cursor,
 									resume,
-								}));
-								store.save_run(run, token, RunEventKind::WaitingForThread).await?;
+									cause: TaskWaitCause::ChildrenStillRunning,
+								};
+								let event = enter_task_wait(run, entry)?;
+								store.save_run(run, token, event).await?;
 								return Ok(());
 							}
 						}
@@ -5068,11 +5080,15 @@ connection: None,
 						}
 						run.recovery.home_poll.observe(true);
 						if has_more {
-							RunState::Waiting(Box::new(WaitingState::TaskWait {
+							// Saved under `Resumed` with the other wakes below.
+							let entry = TaskWaitEntry {
 								wake_at,
 								cursor: next_cursor,
 								resume,
-							}))
+								cause: TaskWaitCause::NextPage,
+							};
+							enter_task_wait(run, entry)?;
+							run.state.clone()
 						} else {
 							resume.into_state()
 						}
@@ -5240,6 +5256,20 @@ async fn children_ceiling(
 			chrono::Duration::minutes(5)
 		},
 	)
+}
+
+/// Enter a Task Wait through the Run state machine (ADR 0226 §3), the only
+/// way the harness suspends a Run on one, and return the event to save it
+/// under. A direct `WaitingState::TaskWait` assignment is refused by
+/// `scripts/static_checks.py`.
+fn enter_task_wait(run: &mut Run, entry: TaskWaitEntry) -> Result<RunEventKind> {
+	let transition = aidash_domain::run_state::machine::next(
+		aidash_domain::run_state::RunSlot::from_run(run),
+		aidash_domain::run_state::RunEvent::EnterTaskWait(entry),
+		chrono::Utc::now(),
+	)?;
+	transition.slot.apply_to_run(run);
+	Ok(transition.effects.event_kind)
 }
 
 /// Answer a model's question on the system's behalf because its person's

@@ -821,7 +821,7 @@ fn runtime_and_cross_boundary_deadlock_detection_catches_cycles_without_false_po
 	graph.add_item_work(&cross_doc, "ocr", "p1", &members, &p1);
 	graph.add_item_work(&cross_doc, "ocr", "p2", &members, &p2);
 
-	let cycles = graph.find_cycles();
+	let cycles = graph.find_actual_work_cycles();
 	assert_eq!(cycles.len(), 1, "{cycles:?}");
 	let affected = affected_items(&cycles);
 	assert_eq!(affected, BTreeSet::from([("ocr".into(), "p1".into())]));
@@ -833,7 +833,7 @@ fn runtime_and_cross_boundary_deadlock_detection_catches_cycles_without_false_po
 	// Task dependency cycle & would_close_cycle check.
 	let mut task_graph = WaitGraph::default();
 	task_graph.add_task_dependency("task-a", "task-b");
-	assert!(task_graph.find_cycles().is_empty());
+	assert!(task_graph.find_actual_work_cycles().is_empty());
 	let closing = WaitEdge {
 		waiter: WaitNode::Task {
 			task_id: "task-b".into(),
@@ -847,6 +847,114 @@ fn runtime_and_cross_boundary_deadlock_detection_catches_cycles_without_false_po
 	let cycle = task_graph.would_close_cycle(closing).unwrap();
 	assert_eq!(cycle.len(), 2);
 	assert!(format_cycle(&cycle).contains("task task-b"));
+}
+
+/// The parent team waits on reader's item `p1`, whose reader asks the
+/// parent's collector (`req-1`), which joins on the reader: a cross-boundary
+/// cycle. `p2` runs cleanly.
+fn cross_boundary_cycle() -> (Topology, Work, Work, Work) {
+	let mut doc = flow(
+		&["feeder", "side", "reader", "collector"],
+		&["feeder"],
+		&["collector"],
+		&[("reader", "collector")],
+		&[
+			("feeder", "side"),
+			("feeder", "reader"),
+			("side", "collector"),
+			("reader", "collector"),
+		],
+	);
+	doc.load_balancing = vec![LoadBalancing {
+		acceptance: None,
+		queue: "ocr".into(),
+		members: vec!["reader".into()],
+		source: None,
+		scaling: None,
+		completion_criteria: "Read.".into(),
+		evidence_requirements: vec![],
+		why: "Queue.".into(),
+	}];
+	let reader = BTreeSet::from(["reader".to_string()]);
+	let mut parent = Work::default();
+	parent.handoff(&doc, "go").unwrap();
+	parent.pass(&doc, "feeder", "go", None, 32).unwrap();
+	parent.pass(&doc, "side", "side done", None, 32).unwrap();
+	parent.bind_queue("reader", "p1").unwrap();
+	let mut p1 = Work::default();
+	p1.start_item(&doc, &reader, "page 1").unwrap();
+	p1.ask_request(&doc, "reader", "link-0", "collector", "help", "req-1")
+		.unwrap();
+	let mut p2 = Work::default();
+	p2.start_item(&doc, &reader, "page 2").unwrap();
+	(doc, parent, p1, p2)
+}
+
+#[test]
+fn a_card_wide_graph_keeps_same_named_subnodes_and_attempts_apart() {
+	const FIRST: uuid::Uuid = uuid::Uuid::from_u128(0x51);
+	const SECOND: uuid::Uuid = uuid::Uuid::from_u128(0x52);
+	let (doc, parent, p1, p2) = cross_boundary_cycle();
+	let members = BTreeSet::from(["reader".to_string()]);
+
+	// Unqualified, the two Subnodes' same-named nodes merge into one cycle.
+	let mut merged = WaitGraph::default();
+	for _ in 0..2 {
+		merged.add_team_work(&doc, &parent);
+		merged.add_item_work(&doc, "ocr", "p1", &members, &p1);
+	}
+	assert_eq!(merged.find_actual_work_cycles().len(), 1);
+
+	// Card-wide, each Subnode keeps its own cycle, Keyed Ask and item attempt.
+	let mut graph = WaitGraph::default();
+	for (subnode, attempt) in [(FIRST, 1), (SECOND, 2)] {
+		graph.add_team_work_in_subnode(subnode, &doc, &parent);
+		graph.add_item_work_in_subnode(subnode, &doc, "ocr", "p1", attempt, &members, &p1);
+		graph.add_item_work_in_subnode(subnode, &doc, "ocr", "p2", attempt, &members, &p2);
+	}
+	for edge in graph.edges() {
+		assert!(
+			edge.waiter.subnode().is_some() && edge.waiter.subnode() == edge.blocker.subnode(),
+			"{edge:?}"
+		);
+		for node in [&edge.waiter, &edge.blocker] {
+			if let WaitNode::ItemParticipant { attempt, .. } = node {
+				let expected = if node.subnode() == Some(FIRST) { 1 } else { 2 };
+				assert_eq!(*attempt, Some(expected), "{node:?}");
+			}
+		}
+	}
+	let cycles = graph.find_actual_work_cycles();
+	assert_eq!(cycles.len(), 2, "{cycles:?}");
+	let mut seen = BTreeSet::new();
+	for cycle in &cycles {
+		let subnodes: BTreeSet<_> = cycle
+			.iter()
+			.flat_map(|edge| [edge.waiter.subnode(), edge.blocker.subnode()])
+			.collect();
+		assert_eq!(subnodes.len(), 1, "{cycle:?}");
+		let subnode = subnodes.into_iter().next().flatten().unwrap();
+		seen.insert(subnode);
+		assert!(
+			cycle.iter().any(|edge| edge.blocker
+				== WaitNode::Request {
+					subnode: Some(subnode),
+					request_id: "req-1".into(),
+				}),
+			"{cycle:?}"
+		);
+		let summary = format_cycle(cycle);
+		assert!(
+			summary.contains(&format!("in subnode {subnode}")),
+			"{summary}"
+		);
+		assert!(summary.contains("attempt"), "{summary}");
+	}
+	assert_eq!(seen, BTreeSet::from([FIRST, SECOND]));
+	assert_eq!(
+		affected_items(&cycles),
+		BTreeSet::from([("ocr".into(), "p1".into())])
+	);
 }
 
 #[test]
