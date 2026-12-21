@@ -2434,13 +2434,19 @@ impl WorkerAuthority {
 			}
 		}
 		let (pod, working_directory) = accepted?;
-		let dispatched = match aidash_application::capabilities::pod::previews::start(
-			&pod,
-			pending.id,
-			run.id,
-			&input.command,
-			pending.port,
-			working_directory,
+		let dispatched = match crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				aidash_application::capabilities::pod::previews::start(
+					outside,
+					&pod,
+					pending.id,
+					run.id,
+					&input.command,
+					pending.port,
+					working_directory,
+				)
+				.await
+			}),
 		)
 		.await
 		{
@@ -3840,6 +3846,7 @@ impl Guard {
 	}
 	pub(crate) async fn mount_task_layer(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		store: &Store,
 		tenant: &str,
 		first: bool,
@@ -3860,9 +3867,13 @@ impl Guard {
 			.await?
 			.ok_or(Error::Forbidden)?;
 		let fence = pod.runtime.execution_fence().ok_or(Error::Forbidden)?;
-		aidash_application::capabilities::pod::try_ensure_staged(&*pod.runtime, &pod.settings)
-			.await
-			.map_err(Error::from)?;
+		aidash_application::capabilities::pod::try_ensure_staged(
+			outside,
+			&*pod.runtime,
+			&pod.settings,
+		)
+		.await
+		.map_err(Error::from)?;
 		stint::mounted(store, tenant, fence).await?;
 		Ok(())
 	}

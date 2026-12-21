@@ -463,15 +463,22 @@ async fn cloud_mint_routes_chat_media_discovery_embeddings_and_early_streaming()
 	.await
 	.unwrap();
 	assert_eq!(embedding.vector, vec![1.0, 0.0]);
-	let access = c
-		.access
-		.resolve(
-			&c.scoped(CallOperation::Chat),
-			Provider::Openrouter.base_url(),
-			&AccessSource::Tenant {
-				provider: "openrouter".into(),
+	let access =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				c.access
+					.resolve(
+						outside,
+						&c.scoped(CallOperation::Chat),
+						Provider::Openrouter.base_url(),
+						&AccessSource::Tenant {
+							provider: "openrouter".into(),
+						},
+					)
+					.await
 			},
-		)
+		))
 		.await
 		.unwrap();
 	let mut body = chat();
@@ -564,9 +571,15 @@ async fn mint_rechecks_metadata_and_run_pin_but_maintenance_uses_current_local_b
 			_ => unreachable!(),
 		}
 		c.repo.rows.lock().unwrap().insert(id, record);
-		let error = c
-			.access
-			.resolve(&context, Provider::Openrouter.base_url(), &source)
+		let error =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					c.access
+						.resolve(outside, &context, Provider::Openrouter.base_url(), &source)
+						.await
+				},
+			))
 			.await
 			.unwrap_err();
 		assert!(!error.to_string().contains(CANARY));
@@ -586,10 +599,16 @@ async fn mint_rechecks_metadata_and_run_pin_but_maintenance_uses_current_local_b
 		provider_credential_id: Some(other),
 		revision: 1,
 	}];
-	c.access
-		.resolve(&context, Provider::Openrouter.base_url(), &source)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			c.access
+				.resolve(outside, &context, Provider::Openrouter.base_url(), &source)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	assert_eq!(
 		c.signer.claims.lock().unwrap().last().unwrap().credential,
 		id
@@ -599,10 +618,16 @@ async fn mint_rechecks_metadata_and_run_pin_but_maintenance_uses_current_local_b
 		.lock()
 		.unwrap()
 		.insert(id, row(id, "tenant-a", "2"));
-	c.access
-		.resolve(&context, Provider::Openrouter.base_url(), &source)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			c.access
+				.resolve(outside, &context, Provider::Openrouter.base_url(), &source)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	assert_eq!(c.signer.claims.lock().unwrap().last().unwrap().version, "2");
 	for purpose in [
 		MaintenancePurpose::MemoryIndexing,
@@ -615,10 +640,21 @@ async fn mint_rechecks_metadata_and_run_pin_but_maintenance_uses_current_local_b
 		maintenance.maintenance = Some(purpose);
 		// Maintenance carries no Run pin; it follows the current local binding.
 		maintenance.provider_credential_id = None;
-		c.access
-			.resolve(&maintenance, Provider::Openrouter.base_url(), &source)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				c.access
+					.resolve(
+						outside,
+						&maintenance,
+						Provider::Openrouter.base_url(),
+						&source,
+					)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 		assert_eq!(
 			c.signer.claims.lock().unwrap().last().unwrap().credential,
 			other
@@ -645,10 +681,16 @@ async fn mint_rechecks_metadata_and_run_pin_but_maintenance_uses_current_local_b
 	mapped.maintenance = Some(MaintenancePurpose::MemoryRetrieval);
 	mapped.provider_credential_id = None;
 	mapped.tenant = "mapped-local".into();
-	c.access
-		.resolve(&mapped, Provider::Openrouter.base_url(), &source)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			c.access
+				.resolve(outside, &mapped, Provider::Openrouter.base_url(), &source)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	assert_eq!(
 		c.signer.claims.lock().unwrap().last().unwrap().tenant,
 		"mapped-local"
@@ -698,15 +740,22 @@ async fn an_observer_discovery_token_cannot_send_a_decision() {
 	inference.call = Some(Uuid::from_u128(43));
 	inference.max_output_tokens = 0;
 	inference.hosts = vec!["vendor".into()];
-	let access = c
-		.access
-		.resolve(
-			&context,
-			Provider::Openrouter.base_url(),
-			&AccessSource::Tenant {
-				provider: "openrouter".into(),
+	let access =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				c.access
+					.resolve(
+						outside,
+						&context,
+						Provider::Openrouter.base_url(),
+						&AccessSource::Tenant {
+							provider: "openrouter".into(),
+						},
+					)
+					.await
 			},
-		)
+		))
 		.await
 		.unwrap();
 	let client = reqwest::Client::new();
@@ -754,9 +803,15 @@ async fn an_independent_observer_mints_and_relays_its_exact_decision_attempt() {
 	let source = AccessSource::Tenant {
 		provider: "openrouter".into(),
 	};
-	let access = c
-		.access
-		.resolve(&context, Provider::Openrouter.base_url(), &source)
+	let access =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				c.access
+					.resolve(outside, &context, Provider::Openrouter.base_url(), &source)
+					.await
+			},
+		))
 		.await
 		.unwrap();
 	let response = reqwest::Client::new()
@@ -796,10 +851,15 @@ async fn an_independent_observer_mints_and_relays_its_exact_decision_attempt() {
 			_ => unreachable!(),
 		}
 		assert!(
-			c.access
-				.resolve(&invalid, Provider::Openrouter.base_url(), &source)
-				.await
-				.is_err(),
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| c
+					.access
+					.resolve(outside, &invalid, Provider::Openrouter.base_url(), &source)
+					.await
+			))
+			.await
+			.is_err(),
 			"change {change}"
 		);
 	}
@@ -837,16 +897,23 @@ async fn reference_maintenance_mints_only_the_embedding_operation() {
 	let mut context = c.scoped(CallOperation::Embeddings);
 	context.run = None;
 	context.maintenance = Some(MaintenancePurpose::ReferenceIndexing);
-	c.access
-		.resolve(
-			&context,
-			Provider::Openrouter.base_url(),
-			&AccessSource::Tenant {
-				provider: "openrouter".into(),
-			},
-		)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			c.access
+				.resolve(
+					outside,
+					&context,
+					Provider::Openrouter.base_url(),
+					&AccessSource::Tenant {
+						provider: "openrouter".into(),
+					},
+				)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	let claim = c.signer.claims.lock().unwrap().last().unwrap().clone();
 	assert_eq!(
 		serde_json::to_value(claim.sub).unwrap(),

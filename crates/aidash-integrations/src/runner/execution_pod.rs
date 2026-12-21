@@ -147,8 +147,9 @@ fn aggregate(path: &str, mut replies: Vec<Value>) -> Result<Value> {
 ///     body: &serde_json::Value,
 ///     placement: &TaskPlacement,
 /// ) {
-///     let _stream: SnapshotStream<'_> = runner.snapshot_stream(outside, body, placement).await.unwrap();
+///     let stream: SnapshotStream<'_> = runner.snapshot_stream(outside, body, placement).await.unwrap();
 ///     outside.exclusive(async || {}).await;
+///     drop(stream);
 /// }
 /// ```
 pub struct SnapshotStream<'a> {

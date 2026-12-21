@@ -293,7 +293,15 @@ async fn configured_oauth_refreshes_once_for_external_service_and_http_tool(
 		.await
 		.unwrap();
 	assert_eq!(service.status(), 200, "{}", service.text().await.unwrap());
-	let tool_result = tool.invoke(&context, json!({}), "oauth-test").await;
+	let tool_result =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				tool.invoke(outside, &context, json!({}), "oauth-test")
+					.await
+			},
+		))
+		.await;
 	assert_eq!(tool_result.unwrap(), json!({"ok":true}));
 	connection.invalidate(&owner, &resource).await.unwrap();
 	let refused = client
@@ -308,8 +316,14 @@ async fn configured_oauth_refreshes_once_for_external_service_and_http_tool(
 		failure,
 		json!({"error":"connection_required","resource":resource,"hint":hint})
 	);
-	let tool_error = tool
-		.invoke(&context, json!({}), "oauth-reconnect")
+	let tool_error =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				tool.invoke(outside, &context, json!({}), "oauth-reconnect")
+					.await
+			},
+		))
 		.await
 		.unwrap_err();
 	assert!(tool_error.to_string().contains(&hint), "{tool_error}");

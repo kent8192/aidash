@@ -123,8 +123,15 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 			max_output_tokens: 64,
 			..Default::default()
 		};
-		let response = model
-			.infer(request, &aidash_application::ports::NoProgress)
+		let response =
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					model
+						.infer(outside, request, &aidash_application::ports::NoProgress)
+						.await
+				},
+			))
 			.await
 			.unwrap();
 		assert_eq!(response.text, "Done");

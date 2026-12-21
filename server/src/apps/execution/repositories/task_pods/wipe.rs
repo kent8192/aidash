@@ -193,7 +193,6 @@ pub(crate) async fn wipe_thread(
 		discard_deleted(store, wipe).await?;
 	}
 	let current = bases::remove_thread(store, wipe).await?;
-	let mut receipts = Vec::new();
 	let reader = crate::bootstrap::operation_runner(store)?;
 	let external =
 		|error: aidash_application::ports::capabilities::execution_pod::ExecutionPodError| {
@@ -201,19 +200,23 @@ pub(crate) async fn wipe_thread(
 		};
 	// Every Layer that holds a volume or a copy is checked, whatever its
 	// state; one that cannot be cleared now keeps the wipe from completing.
-	let mut blocked = None;
-	for candidate in wipe_candidates(store, tenant, space).await? {
-		let status = match &candidate.placement {
-			Some(placement) => {
-				let probe = reader
-					.thread_wipe_probe(placement, thread, ticket)
-					.await
-					.map_err(external)?;
-				if probe.status.wiped {
-					candidate.confirm(&probe, ticket)?;
-				}
-				probe.status
-			}
+	let (receipts, blocked) = crate::database::provider_io::run_owner(
+		crate::database::provider_io::run_root(
+			async |outside| -> Result<(Vec<WipeCandidate>, Option<Error>)> {
+				let mut receipts = Vec::new();
+				let mut blocked = None;
+				for candidate in wipe_candidates(store, tenant, space).await? {
+					let status = match &candidate.placement {
+						Some(placement) => {
+							let probe = reader
+								.thread_wipe_probe(outside, placement, thread, ticket)
+								.await
+								.map_err(external)?;
+							if probe.status.wiped {
+								candidate.confirm(&probe, ticket)?;
+							}
+							probe.status
+						}
 			// Nothing to ask: a volume without a Pod row counts as present
 			// and unwiped, and a Layer without one answers like an absent claim.
 			None => aidash_integrations::runner::ThreadWipeStatus {
@@ -308,7 +311,7 @@ pub(crate) async fn wipe_thread(
 		tx.commit().await?;
 		await_running(store, &binding).await?;
 		let writer = bound_runner(store, tenant, binding.clone()).await?;
-		aidash_application::capabilities::pod::try_ensure_staged(&writer, &settings)
+		aidash_application::capabilities::pod::try_ensure_staged(outside, &writer, &settings)
 			.await
 			.map_err(external)?;
 		// Every remote phase runs without a database owner. A superseded
@@ -317,18 +320,18 @@ pub(crate) async fn wipe_thread(
 		// A later wipe between this check and dispatch changes the receipt,
 		// so the Runner must compare it again under its placement lock.
 		let probe = reader
-			.thread_wipe_probe(&binding, thread, ticket)
+			.thread_wipe_probe(outside, &binding, thread, ticket)
 			.await
 			.map_err(external)?;
 		let target = wipe.target(store, &binding).await?;
 		let expected = target.confirm(&probe, ticket)?;
 		if !probe.status.wiped {
 			writer
-				.wipe_thread_layer(&settings, thread, ticket, expected)
+				.wipe_thread_layer(outside, &settings, thread, ticket, expected)
 				.await
 				.map_err(external)?;
 			let after = reader
-				.thread_wipe_probe(&binding, thread, ticket)
+				.thread_wipe_probe(outside, &binding, thread, ticket)
 				.await
 				.map_err(external)?;
 			target.confirm(&after, ticket)?;
@@ -338,6 +341,11 @@ pub(crate) async fn wipe_thread(
 		}
 		receipts.push(target);
 	}
+				Ok((receipts, blocked))
+			},
+		),
+	)
+	.await?;
 	if let Some(error) = blocked {
 		return Err(error);
 	}

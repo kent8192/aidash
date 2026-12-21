@@ -1295,36 +1295,48 @@ async fn thread_embedding_credential_is_pinned_with_environment_model_admission(
 	// Resolution reaches the deliberately unbound broker, proving it found the
 	// admitted embedding pin rather than failing at the Env-only Agent closure.
 	assert!(
-		access
-			.resolve(&context, Provider::Openrouter.base_url(), &source)
-			.await
-			.unwrap_err()
-			.to_string()
-			.contains("credential broker not configured")
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.resolve(outside, &context, Provider::Openrouter.base_url(), &source)
+				.await
+		))
+		.await
+		.unwrap_err()
+		.to_string()
+		.contains("credential broker not configured")
 	);
 	service
 		.bind("beta", Provider::Openrouter, None, 1, "actor")
 		.await
 		.unwrap();
 	assert!(
-		access
-			.resolve(&context, Provider::Openrouter.base_url(), &source)
-			.await
-			.unwrap_err()
-			.to_string()
-			.contains("credential broker not configured")
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.resolve(outside, &context, Provider::Openrouter.base_url(), &source)
+				.await
+		))
+		.await
+		.unwrap_err()
+		.to_string()
+		.contains("credential broker not configured")
 	);
 	service
 		.revoke("beta", credential.id, credential.revision, "actor")
 		.await
 		.unwrap();
 	assert!(
-		access
-			.resolve(&context, Provider::Openrouter.base_url(), &source)
-			.await
-			.unwrap_err()
-			.to_string()
-			.contains("not active")
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.resolve(outside, &context, Provider::Openrouter.base_url(), &source)
+				.await
+		))
+		.await
+		.unwrap_err()
+		.to_string()
+		.contains("not active")
 	);
 }
 
@@ -1576,27 +1588,57 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 		observation: None,
 	};
 	assert!(
-		access
-			.resolve(&maintenance, Provider::Openrouter.base_url(), &source)
-			.await
-			.unwrap_err()
-			.to_string()
-			.contains("maintenance purpose")
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.resolve(
+					outside,
+					&maintenance,
+					Provider::Openrouter.base_url(),
+					&source
+				)
+				.await
+		))
+		.await
+		.unwrap_err()
+		.to_string()
+		.contains("maintenance purpose")
 	);
 	maintenance.maintenance =
 		Some(aidash_application::provider_access::MaintenancePurpose::MemoryIndexing);
 	// Another Tenant's ID differs from this Tenant's binding and is refused.
 	assert!(matches!(
-		access
-			.resolve(&maintenance, Provider::Openrouter.base_url(), &source)
-			.await
-			.unwrap_err(),
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.resolve(
+					outside,
+					&maintenance,
+					Provider::Openrouter.base_url(),
+					&source
+				)
+				.await
+		))
+		.await
+		.unwrap_err(),
 		aidash_application::Error::Forbidden
 	));
 	// This Tenant's own pin reaches the credential broker.
 	maintenance.provider_credential_id = Some(b.id);
-	let error = access
-		.resolve(&maintenance, Provider::Openrouter.base_url(), &source)
+	let error =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				access
+					.resolve(
+						outside,
+						&maintenance,
+						Provider::Openrouter.base_url(),
+						&source,
+					)
+					.await
+			},
+		))
 		.await
 		.unwrap_err()
 		.to_string();
@@ -1607,34 +1649,47 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 	// Without a pin, maintenance follows the Tenant's current binding.
 	maintenance.provider_credential_id = None;
 	assert!(
-		access
-			.resolve(&maintenance, Provider::Openrouter.base_url(), &source)
-			.await
-			.unwrap_err()
-			.to_string()
-			.contains("credential broker not configured")
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.resolve(
+					outside,
+					&maintenance,
+					Provider::Openrouter.base_url(),
+					&source
+				)
+				.await
+		))
+		.await
+		.unwrap_err()
+		.to_string()
+		.contains("credential broker not configured")
 	);
 	assert!(
-		access
-			.resolve(&context, Provider::Openrouter.base_url(), &source)
-			.await
-			.unwrap_err()
-			.to_string()
-			.contains("credential broker not configured")
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.resolve(outside, &context, Provider::Openrouter.base_url(), &source)
+				.await
+		))
+		.await
+		.unwrap_err()
+		.to_string()
+		.contains("credential broker not configured")
 	);
 	let mut unconfigured = AdmittedAccess {
 		store: f.runtime.store.clone(),
 	};
 	unconfigured.store.provider_credentials = None;
 	assert!(matches!(
-		unconfigured.check(&context, Provider::Openrouter.base_url(), &source).await,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(|_| {}, async |outside| unconfigured.check(outside, &context, Provider::Openrouter.base_url(), &source).await)).await,
 		Err(aidash_application::Error::Invalid(message)) if message == "Secret Store is not configured"
 	));
 	context.tenant = "alpha".into();
 	// Row-level policies hide beta's pin from alpha, even without a Secret Store.
 	for resolver in [&access, &unconfigured] {
 		assert!(matches!(
-			resolver.resolve(&context, Provider::Openrouter.base_url(), &source).await,
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(|_| {}, async |outside| resolver.resolve(outside, &context, Provider::Openrouter.base_url(), &source).await)).await,
 			Err(aidash_application::Error::ProviderUnbound { provider }) if provider == "openrouter"
 		));
 	}
@@ -1651,12 +1706,16 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 		.unwrap()
 		.provider_credential;
 	assert!(
-		access
-			.resolve(&context, Provider::Openrouter.base_url(), &source)
-			.await
-			.unwrap_err()
-			.to_string()
-			.contains("credential broker not configured")
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.resolve(outside, &context, Provider::Openrouter.base_url(), &source)
+				.await
+		))
+		.await
+		.unwrap_err()
+		.to_string()
+		.contains("credential broker not configured")
 	);
 	let replacement = service
 		.create(
@@ -1735,23 +1794,36 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 		hosts: vec![],
 	});
 	assert_eq!(
-		enabled
-			.resolve(&scoped, Provider::Openrouter.base_url(), &source)
-			.await
-			.unwrap()
-			.endpoint,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				enabled
+					.resolve(outside, &scoped, Provider::Openrouter.base_url(), &source)
+					.await
+			},
+		))
+		.await
+		.unwrap()
+		.endpoint,
 		"https://broker.test/api/v1"
 	);
 	let mut scoped_maintenance = maintenance.clone();
 	scoped_maintenance.inference = scoped.inference.clone();
-	enabled
-		.resolve(
-			&scoped_maintenance,
-			Provider::Openrouter.base_url(),
-			&source,
-		)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			enabled
+				.resolve(
+					outside,
+					&scoped_maintenance,
+					Provider::Openrouter.base_url(),
+					&source,
+				)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	let mut metadata = service.repository.begin("beta").await.unwrap();
 	let current = metadata.get(b.id).await.unwrap();
 	let current_pin = current.require_active().unwrap().to_owned();
@@ -1776,20 +1848,33 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 		.unwrap();
 	// Maintenance sees the current replacement, while the Run retains revoked B.
 	assert!(
-		access
-			.resolve(&maintenance, Provider::Openrouter.base_url(), &source)
-			.await
-			.unwrap_err()
-			.to_string()
-			.contains("credential broker not configured")
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.resolve(
+					outside,
+					&maintenance,
+					Provider::Openrouter.base_url(),
+					&source
+				)
+				.await
+		))
+		.await
+		.unwrap_err()
+		.to_string()
+		.contains("credential broker not configured")
 	);
 	assert!(
-		access
-			.resolve(&context, Provider::Openrouter.base_url(), &source)
-			.await
-			.unwrap_err()
-			.to_string()
-			.contains("not active")
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.resolve(outside, &context, Provider::Openrouter.base_url(), &source)
+				.await
+		))
+		.await
+		.unwrap_err()
+		.to_string()
+		.contains("not active")
 	);
 	let mut tx = f
 		.database
@@ -2046,12 +2131,16 @@ async fn postgres_store_service_lifecycle_resolves_pins_and_never_leaks_canary(
 		provider: "openrouter".into(),
 	};
 	assert_eq!(
-		access
-			.resolve(&context, Provider::Openrouter.base_url(), &source)
-			.await
-			.unwrap()
-			.bearer
-			.expose_secret(),
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.resolve(outside, &context, Provider::Openrouter.base_url(), &source)
+				.await
+		))
+		.await
+		.unwrap()
+		.bearer
+		.expose_secret(),
 		canary
 	);
 	assert!(store.read("beta", &resource, &old).await.is_err());
@@ -2085,22 +2174,30 @@ async fn postgres_store_service_lifecycle_resolves_pins_and_never_leaks_canary(
 	assert_eq!(store.versions("alpha", &resource).await.unwrap(), versions);
 	assert!(store.read("alpha", &resource, &old).await.is_err());
 	assert_eq!(
-		access
-			.resolve(&context, Provider::Openrouter.base_url(), &source)
-			.await
-			.unwrap()
-			.bearer
-			.expose_secret(),
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.resolve(outside, &context, Provider::Openrouter.base_url(), &source)
+				.await
+		))
+		.await
+		.unwrap()
+		.bearer
+		.expose_secret(),
 		"replacement-provider-key-157"
 	);
 	// Scan all persisted rows while ciphertext exists, not only after deletion.
 	let mut persisted = all_database_text(&f).await;
 	service.revoke("alpha", row.id, 3, "actor").await.unwrap();
 	assert!(
-		access
-			.resolve(&context, Provider::Openrouter.base_url(), &source)
-			.await
-			.is_err()
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.resolve(outside, &context, Provider::Openrouter.base_url(), &source)
+				.await
+		))
+		.await
+		.is_err()
 	);
 	assert!(
 		store

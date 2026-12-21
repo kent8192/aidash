@@ -72,12 +72,12 @@ fn embedding_model_missing(status: u16, body: Option<&Value>, raw: Option<&[u8]>
 pub struct PreparedEmbedding {
 	call: reqwest::RequestBuilder,
 	config: EmbeddingConfig,
-	data_protection: aidash_domain::data_protection::Decision,
+	data_protection: aidash_domain::data_protection::DataProtection,
 }
 
 impl PreparedEmbedding {
 	/// The data-protection decision resolved before sending.
-	pub fn data_protection(&self) -> &aidash_domain::data_protection::Decision {
+	pub fn data_protection(&self) -> &aidash_domain::data_protection::DataProtection {
 		&self.data_protection
 	}
 

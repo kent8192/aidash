@@ -153,38 +153,47 @@ async fn openrouter_enforces_zdr_and_preserves_reasoning_tools_and_usage(
 		let max_output_tokens = model_config.provider_max_output_tokens;
 		let model = fixture_provider(client.clone(), model_config).unwrap();
 		for with_tools in [true, false] {
-			let response = model
-				.infer(
-					ModelRequest {
-						provider_tools: vec![],
-						instructions: "Follow the task".into(),
-						context: json!({"task":"Read notes"}).into(),
-						tools: if with_tools {
-							vec![ToolSpec {
-								name: "read".into(),
-								description: "Read notes".into(),
-								parameters: json!({"type":"object","properties":{"path":{"type":"string"}}}),
-							}]
-						} else {
-							vec![]
-						},
-						max_output_tokens,
-						response_format: None,
-						media_anchors: Default::default(),
-						content_parts: vec![],
-						cache_scope: None,
-						cache_breakpoints: false,
-						tool_choice_none: false,
-						in_history_exposure: false,
-						routing_run: None,
-						disable_provider_transforms: false,
-						input_format: Default::default(),
-						estimate: Default::default(),
+			let response = aidash_application::OutsideTx::with_owner(
+				aidash_application::OutsideTx::with_root(
+					|_| {},
+					async |outside| {
+						model
+							.infer(
+								outside,
+								ModelRequest {
+									provider_tools: vec![],
+									instructions: "Follow the task".into(),
+									context: json!({"task":"Read notes"}).into(),
+									tools: if with_tools {
+										vec![ToolSpec {
+											name: "read".into(),
+											description: "Read notes".into(),
+											parameters: json!({"type":"object","properties":{"path":{"type":"string"}}}),
+										}]
+									} else {
+										vec![]
+									},
+									max_output_tokens,
+									response_format: None,
+									media_anchors: Default::default(),
+									content_parts: vec![],
+									cache_scope: None,
+									cache_breakpoints: false,
+									tool_choice_none: false,
+									in_history_exposure: false,
+									routing_run: None,
+									disable_provider_transforms: false,
+									input_format: Default::default(),
+									estimate: Default::default(),
+								},
+								&NoProgress,
+							)
+							.await
 					},
-					&NoProgress,
-				)
-				.await
-				.unwrap();
+				),
+			)
+			.await
+			.unwrap();
 			let request = fixture.received.recv().await.unwrap();
 			assert_eq!(request["model"], "vendor/fixture-model");
 			assert_eq!(request["messages"][0]["content"], "Follow the task");
@@ -260,10 +269,16 @@ async fn openrouter_sends_cache_control_only_to_opted_in_explicit_routes(
 	explicit.cache_mode = Some(CacheMode::Explicit);
 	let model = fixture_provider(http_client.clone(), explicit).unwrap();
 
-	model
-		.infer(request_for_step(true), &NoProgress)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			model
+				.infer(outside, request_for_step(true), &NoProgress)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	let request = fixture.received.recv().await.unwrap();
 	let ephemeral = json!({"type":"ephemeral"});
 	assert_eq!(
@@ -280,10 +295,16 @@ async fn openrouter_sends_cache_control_only_to_opted_in_explicit_routes(
 	assert!(!request["messages"][2].to_string().contains("cache_control"));
 	assert_eq!(request["provider"]["zdr"], true);
 
-	model
-		.infer(request_for_step(false), &NoProgress)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			model
+				.infer(outside, request_for_step(false), &NoProgress)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	let request = fixture.received.recv().await.unwrap();
 	assert!(!request.to_string().contains("cache_control"));
 
@@ -291,10 +312,14 @@ async fn openrouter_sends_cache_control_only_to_opted_in_explicit_routes(
 	automatic.cache_mode = Some(CacheMode::Automatic);
 	let model = fixture_provider(http_client, automatic).unwrap();
 	assert!(
-		model
-			.infer(request_for_step(true), &NoProgress)
-			.await
-			.is_err()
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| model
+				.infer(outside, request_for_step(true), &NoProgress)
+				.await
+		))
+		.await
+		.is_err()
 	);
 	assert!(
 		fixture.received.try_recv().is_err(),
@@ -330,39 +355,47 @@ async fn openrouter_sends_ordered_native_image_and_audio_parts(
 	let model = fixture_provider(http_client.clone(), model_config).unwrap();
 	let image = b"\x89PNG\r\n\x1a\nimage".to_vec();
 	let audio = b"RIFF\0\0\0\0WAVEaudio".to_vec();
-	let response = model
-		.infer(
-			ModelRequest {
-				provider_tools: vec![],
-				instructions: "Inspect the media".into(),
-				context: json!({"run_message":"Describe the attachment"}).into(),
-				tools: vec![],
-				max_output_tokens: 512,
-				response_format: None,
-				media_anchors: Default::default(),
-				content_parts: vec![
-					ContentPart::Text("first attachment".into()),
-					ContentPart::Image {
-						media_type: "image/png".into(),
-						bytes: image,
-					},
-					ContentPart::Text("second attachment".into()),
-					ContentPart::Audio {
-						format: "wav".into(),
-						bytes: audio,
-					},
-				],
-				cache_scope: None,
-				cache_breakpoints: false,
-				tool_choice_none: false,
-				in_history_exposure: false,
-				routing_run: None,
-				disable_provider_transforms: false,
-				input_format: Default::default(),
-				estimate: Default::default(),
+	let response =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				model
+					.infer(
+						outside,
+						ModelRequest {
+							provider_tools: vec![],
+							instructions: "Inspect the media".into(),
+							context: json!({"run_message":"Describe the attachment"}).into(),
+							tools: vec![],
+							max_output_tokens: 512,
+							response_format: None,
+							media_anchors: Default::default(),
+							content_parts: vec![
+								ContentPart::Text("first attachment".into()),
+								ContentPart::Image {
+									media_type: "image/png".into(),
+									bytes: image,
+								},
+								ContentPart::Text("second attachment".into()),
+								ContentPart::Audio {
+									format: "wav".into(),
+									bytes: audio,
+								},
+							],
+							cache_scope: None,
+							cache_breakpoints: false,
+							tool_choice_none: false,
+							in_history_exposure: false,
+							routing_run: None,
+							disable_provider_transforms: false,
+							input_format: Default::default(),
+							estimate: Default::default(),
+						},
+						&NoProgress,
+					)
+					.await
 			},
-			&NoProgress,
-		)
+		))
 		.await
 		.unwrap();
 	assert_eq!(response.text, "I saw and heard the input");
@@ -448,30 +481,38 @@ async fn media_route_lookup_obeys_the_total_inference_deadline(
 	let model = fixture_provider(http_client.clone(), model_config).unwrap();
 	let result = tokio::time::timeout(
 		Duration::from_secs(3),
-		model.infer(
-			ModelRequest {
-				provider_tools: vec![],
-				instructions: String::new(),
-				context: json!({}).into(),
-				tools: vec![],
-				max_output_tokens: 128,
-				response_format: None,
-				media_anchors: Default::default(),
-				content_parts: vec![ContentPart::Image {
-					media_type: "image/png".into(),
-					bytes: b"\x89PNG\r\n\x1a\nfixture".to_vec(),
-				}],
-				cache_scope: None,
-				cache_breakpoints: false,
-				tool_choice_none: false,
-				in_history_exposure: false,
-				routing_run: None,
-				disable_provider_transforms: false,
-				input_format: Default::default(),
-				estimate: Default::default(),
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				model
+					.infer(
+						outside,
+						ModelRequest {
+							provider_tools: vec![],
+							instructions: String::new(),
+							context: json!({}).into(),
+							tools: vec![],
+							max_output_tokens: 128,
+							response_format: None,
+							media_anchors: Default::default(),
+							content_parts: vec![ContentPart::Image {
+								media_type: "image/png".into(),
+								bytes: b"\x89PNG\r\n\x1a\nfixture".to_vec(),
+							}],
+							cache_scope: None,
+							cache_breakpoints: false,
+							tool_choice_none: false,
+							in_history_exposure: false,
+							routing_run: None,
+							disable_provider_transforms: false,
+							input_format: Default::default(),
+							estimate: Default::default(),
+						},
+						&NoProgress,
+					)
+					.await
 			},
-			&NoProgress,
-		),
+		)),
 	)
 	.await
 	.expect("the configured inference deadline was exceeded");
@@ -580,30 +621,35 @@ async fn unavailable_zdr_endpoint_does_not_retry_without_zdr(
 	)
 	.unwrap();
 	assert!(
-		model
-			.infer(
-				ModelRequest {
-					provider_tools: vec![],
-					instructions: "test".into(),
-					context: json!({}).into(),
-					tools: vec![],
-					max_output_tokens: 512,
-					response_format: None,
-					media_anchors: Default::default(),
-					content_parts: vec![],
-					cache_scope: None,
-					cache_breakpoints: false,
-					tool_choice_none: false,
-					in_history_exposure: false,
-					routing_run: None,
-					disable_provider_transforms: false,
-					input_format: Default::default(),
-					estimate: Default::default(),
-				},
-				&NoProgress,
-			)
-			.await
-			.is_err()
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| model
+				.infer(
+					outside,
+					ModelRequest {
+						provider_tools: vec![],
+						instructions: "test".into(),
+						context: json!({}).into(),
+						tools: vec![],
+						max_output_tokens: 512,
+						response_format: None,
+						media_anchors: Default::default(),
+						content_parts: vec![],
+						cache_scope: None,
+						cache_breakpoints: false,
+						tool_choice_none: false,
+						in_history_exposure: false,
+						routing_run: None,
+						disable_provider_transforms: false,
+						input_format: Default::default(),
+						estimate: Default::default(),
+					},
+					&NoProgress,
+				)
+				.await
+		))
+		.await
+		.is_err()
 	);
 	assert_eq!(
 		fixture.received.recv().await.unwrap()["provider"]["zdr"],
@@ -624,28 +670,36 @@ async fn upstream_media_rejection_keeps_its_status_and_safe_reason(
 ) {
 	let endpoint = server.url.clone();
 	let model = fixture_provider(http_client.clone(), config("openrouter", endpoint)).unwrap();
-	let error = model
-		.infer(
-			ModelRequest {
-				provider_tools: vec![],
-				instructions: "test".into(),
-				context: json!({}).into(),
-				tools: vec![],
-				max_output_tokens: 512,
-				response_format: None,
-				media_anchors: Default::default(),
-				content_parts: vec![],
-				cache_scope: None,
-				cache_breakpoints: false,
-				tool_choice_none: false,
-				in_history_exposure: false,
-				routing_run: None,
-				disable_provider_transforms: false,
-				input_format: Default::default(),
-				estimate: Default::default(),
+	let error =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				model
+					.infer(
+						outside,
+						ModelRequest {
+							provider_tools: vec![],
+							instructions: "test".into(),
+							context: json!({}).into(),
+							tools: vec![],
+							max_output_tokens: 512,
+							response_format: None,
+							media_anchors: Default::default(),
+							content_parts: vec![],
+							cache_scope: None,
+							cache_breakpoints: false,
+							tool_choice_none: false,
+							in_history_exposure: false,
+							routing_run: None,
+							disable_provider_transforms: false,
+							input_format: Default::default(),
+							estimate: Default::default(),
+						},
+						&NoProgress,
+					)
+					.await
 			},
-			&NoProgress,
-		)
+		))
 		.await
 		.unwrap_err();
 	assert!(
@@ -667,28 +721,36 @@ async fn upstream_errors_cannot_echo_unrecognized_media_or_secret_data(
 ) {
 	let endpoint = server.url.clone();
 	let model = fixture_provider(http_client.clone(), config("openrouter", endpoint)).unwrap();
-	let error = model
-		.infer(
-			ModelRequest {
-				provider_tools: vec![],
-				instructions: "test".into(),
-				context: json!({}).into(),
-				tools: vec![],
-				max_output_tokens: 512,
-				response_format: None,
-				media_anchors: Default::default(),
-				content_parts: vec![],
-				cache_scope: None,
-				cache_breakpoints: false,
-				tool_choice_none: false,
-				in_history_exposure: false,
-				routing_run: None,
-				disable_provider_transforms: false,
-				input_format: Default::default(),
-				estimate: Default::default(),
+	let error =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				model
+					.infer(
+						outside,
+						ModelRequest {
+							provider_tools: vec![],
+							instructions: "test".into(),
+							context: json!({}).into(),
+							tools: vec![],
+							max_output_tokens: 512,
+							response_format: None,
+							media_anchors: Default::default(),
+							content_parts: vec![],
+							cache_scope: None,
+							cache_breakpoints: false,
+							tool_choice_none: false,
+							in_history_exposure: false,
+							routing_run: None,
+							disable_provider_transforms: false,
+							input_format: Default::default(),
+							estimate: Default::default(),
+						},
+						&NoProgress,
+					)
+					.await
 			},
-			&NoProgress,
-		)
+		))
 		.await
 		.unwrap_err();
 	assert!(matches!(
@@ -818,28 +880,36 @@ async fn keyless_inference_to_an_unpermitted_private_origin_sends_nothing(
 	)
 	.unwrap();
 	// Act
-	let result = model
-		.infer(
-			ModelRequest {
-				provider_tools: vec![],
-				instructions: "Follow the task".into(),
-				context: json!({"task":"Read notes"}).into(),
-				tools: vec![],
-				max_output_tokens: 64,
-				response_format: None,
-				media_anchors: Default::default(),
-				content_parts: vec![],
-				cache_scope: None,
-				cache_breakpoints: false,
-				tool_choice_none: false,
-				in_history_exposure: false,
-				routing_run: None,
-				disable_provider_transforms: false,
-				input_format: Default::default(),
-				estimate: Default::default(),
+	let result =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				model
+					.infer(
+						outside,
+						ModelRequest {
+							provider_tools: vec![],
+							instructions: "Follow the task".into(),
+							context: json!({"task":"Read notes"}).into(),
+							tools: vec![],
+							max_output_tokens: 64,
+							response_format: None,
+							media_anchors: Default::default(),
+							content_parts: vec![],
+							cache_scope: None,
+							cache_breakpoints: false,
+							tool_choice_none: false,
+							in_history_exposure: false,
+							routing_run: None,
+							disable_provider_transforms: false,
+							input_format: Default::default(),
+							estimate: Default::default(),
+						},
+						&NoProgress,
+					)
+					.await
 			},
-			&NoProgress,
-		)
+		))
 		.await;
 	// Assert
 	assert!(matches!(result, Err(aidash_application::Error::Forbidden)));

@@ -230,11 +230,13 @@ async fn verified_media_routes(
 	}
 	// Reject expired evidence before spending a catalog round trip.
 	evidence_candidates(config, &formats, chrono::Utc::now())?;
+	let protection =
+		crate::data_protection::context(outside, access, &discovery_context(context, config))
+			.await?;
 	let access = access
 		.resolve(
 			outside,
-			&crate::data_protection::context(outside, access, &discovery_context(context, config))
-				.await?,
+			&protection,
 			&config.endpoint,
 			&Source::configured(&config.provider_credential, &None),
 		)

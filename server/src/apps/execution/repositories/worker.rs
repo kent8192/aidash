@@ -131,7 +131,11 @@ pub(crate) struct Step {
 impl Step {
 	/// A lease is only a scheduling claim. Open the Stint after entry
 	/// authorizes a runnable phase and confirms its turn in the Working Area.
-	async fn open_stint(&mut self, token: Uuid) -> Result<()> {
+	async fn open_stint(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		token: Uuid,
+	) -> Result<()> {
 		use reinhardt::query::{
 			Alias, Expr, ExprTrait as _, OnConflict, PostgresQueryBuilder, Query,
 			QueryStatementBuilder as _,
@@ -207,6 +211,7 @@ impl Step {
 			&& self.run.recovery.task_layer_stint != Some(stint)
 		{
 			mount_with_capacity_release(
+				outside,
 				guard,
 				&self.federation.store,
 				self.run.task_id,
@@ -224,6 +229,7 @@ impl Step {
 					.push(ContextEvent::TaskLayerNotice { stint, instruction });
 			}
 			mount_with_capacity_release(
+				outside,
 				guard,
 				&self.federation.store,
 				self.run.task_id,
@@ -238,6 +244,7 @@ impl Step {
 }
 
 async fn mount_with_capacity_release(
+	outside: &mut aidash_application::OutsideTx,
 	guard: &Guard,
 	store: &Store,
 	task_id: Uuid,
@@ -245,7 +252,7 @@ async fn mount_with_capacity_release(
 	first: bool,
 ) -> Result<()> {
 	use aidash_application::ports::capabilities::execution_pod::ExecutionPodErrorCode;
-	match guard.mount_task_layer(store, tenant, first).await {
+	match guard.mount_task_layer(outside, store, tenant, first).await {
 		Ok(()) => Ok(()),
 		Err(error)
 			if matches!(
@@ -263,7 +270,7 @@ async fn mount_with_capacity_release(
 			.await? =>
 		{
 			guard
-				.mount_task_layer(store, tenant, first)
+				.mount_task_layer(outside, store, tenant, first)
 				.await
 				.map_err(Into::into)
 		}
@@ -383,7 +390,7 @@ impl WorkerStep for Step {
 				)));
 			}
 		}
-		self.open_stint(token).await?;
+		self.open_stint(outside, token).await?;
 		let environment = crate::bootstrap::execution_environment(
 			&self.federation,
 			self.guard.as_ref(),

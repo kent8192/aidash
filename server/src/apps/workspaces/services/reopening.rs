@@ -334,9 +334,15 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 			None,
 		)
 		.await;
-		let response = tokio::time::timeout(
-			timeout,
-			observation.infer(&f.store,&scope,&mut receipt,provider.as_ref(),request),
+		let store = &f.store;
+		let response = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				tokio::time::timeout(
+					timeout,
+					observation.infer(outside, store, &scope, &mut receipt, provider.as_ref(), request),
+				)
+				.await
+			}),
 		)
 		.await
 		.map_err(|_| aidash_application::Error::SemanticUnavailable)

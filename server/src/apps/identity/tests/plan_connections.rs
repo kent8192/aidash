@@ -1619,7 +1619,12 @@ async fn connections_serve_only_the_identity_that_connected_them(
 		provider: "chatgpt".into(),
 	};
 	let endpoint = Provider::Chatgpt.base_url();
-	access.check(&context, endpoint, &source).await.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| access.check(outside, &context, endpoint, &source).await,
+	))
+	.await
+	.unwrap();
 
 	set_disabled(&f, "plan-connection-alice", true).await;
 	assert_eq!(
@@ -1637,7 +1642,11 @@ async fn connections_serve_only_the_identity_that_connected_them(
 	));
 	// A Run admitted before is stopped at its next call as well.
 	assert!(matches!(
-		access.resolve(&context, endpoint, &source).await,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access.resolve(outside, &context, endpoint, &source).await
+		))
+		.await,
 		Err(Error::Plan(Failure::NotConnected))
 	));
 	// Identity Disablement only paused it.
@@ -1718,11 +1727,23 @@ async fn runs_admitted_for_another_identity_never_use_a_reconnection(
 		pin
 	);
 	assert!(matches!(
-		access.check(&context(admitted), endpoint, &source).await,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.check(outside, &context(admitted), endpoint, &source)
+				.await
+		))
+		.await,
 		Err(Error::Plan(Failure::NotConnected))
 	));
 	assert!(matches!(
-		access.resolve(&context(admitted), endpoint, &source).await,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.resolve(outside, &context(admitted), endpoint, &source)
+				.await
+		))
+		.await,
 		Err(Error::Plan(Failure::NotConnected))
 	));
 	assert!(matches!(
@@ -1737,8 +1758,15 @@ async fn runs_admitted_for_another_identity_never_use_a_reconnection(
 	// A Run admitted for B uses B's tokens.
 	let current = Uuid::new_v4();
 	admit_alice(&f, &snapshot, current).await.unwrap();
-	let resolved = access
-		.resolve(&context(current), endpoint, &source)
+	let resolved =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				access
+					.resolve(outside, &context(current), endpoint, &source)
+					.await
+			},
+		))
 		.await
 		.unwrap();
 	assert_eq!(resolved.bearer.expose_secret(), "plan-access-2");
@@ -1786,13 +1814,30 @@ async fn plan_disclosure_skips_run_readers_and_is_recorded_once_under_a_race(
 		provider: "chatgpt".into(),
 	};
 	let endpoint = Provider::Chatgpt.base_url();
-	let (first, second) = tokio::time::timeout(
-		std::time::Duration::from_secs(20),
-		futures_util::future::join(
-			access.resolve(&call, endpoint, &source),
-			access.resolve(&call, endpoint, &source),
+	let first_access = AdmittedAccess {
+		store: f.store.clone(),
+	};
+	let first_call = call.clone();
+	let first_source = source.clone();
+	let first_task = tokio::spawn(aidash_application::OutsideTx::with_owner(
+		aidash_application::OutsideTx::with_root(
+			|_| {},
+			async move |outside| {
+				first_access
+					.resolve(outside, &first_call, endpoint, &first_source)
+					.await
+			},
 		),
-	)
+	));
+	let second_task = tokio::spawn(aidash_application::OutsideTx::with_owner(
+		aidash_application::OutsideTx::with_root(
+			|_| {},
+			async move |outside| access.resolve(outside, &call, endpoint, &source).await,
+		),
+	));
+	let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+		(first_task.await.unwrap(), second_task.await.unwrap())
+	})
 	.await
 	.expect("a Plan call does not wait for a reader of its Run");
 	assert_eq!(first.unwrap().bearer.expose_secret(), "plan-access-1");
@@ -1965,8 +2010,19 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 		provider: "chatgpt".into(),
 	};
 	let endpoint = Provider::Chatgpt.base_url();
-	access.check(&context, endpoint, &source).await.unwrap();
-	let resolved = access.resolve(&context, endpoint, &source).await.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| access.check(outside, &context, endpoint, &source).await,
+	))
+	.await
+	.unwrap();
+	let resolved =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access.resolve(outside, &context, endpoint, &source).await,
+		))
+		.await
+		.unwrap();
 	assert_eq!(resolved.bearer.expose_secret(), "plan-access-1");
 	// The same pinned Run after a restart with a different Deployment policy or Store.
 	for (has_store, reason) in [
@@ -2003,7 +2059,7 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 		drop(tx);
 		let access = AdmittedAccess { store };
 		assert!(
-			matches!(access.resolve(&context, endpoint, &source).await, Err(Error::Plan(Failure::Unavailable(actual))) if actual == reason)
+			matches!(aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(|_| {}, async |outside| access.resolve(outside, &context, endpoint, &source).await)).await, Err(Error::Plan(Failure::Unavailable(actual))) if actual == reason)
 		);
 	}
 	// A rejected access token forces one refresh.
@@ -2016,7 +2072,13 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 			.await
 			.unwrap()
 	);
-	let resolved = access.resolve(&context, endpoint, &source).await.unwrap();
+	let resolved =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access.resolve(outside, &context, endpoint, &source).await,
+		))
+		.await
+		.unwrap();
 	assert_eq!(resolved.bearer.expose_secret(), "plan-access-101");
 	{
 		use aidash_server::apps::execution::models::Event;
@@ -2084,7 +2146,13 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 				})
 				.await
 				.unwrap();
-			let result = access.resolve(&other, endpoint, &source).await;
+			let result = aidash_application::OutsideTx::with_owner(
+				aidash_application::OutsideTx::with_root(
+					|_| {},
+					async |outside| access.resolve(outside, &other, endpoint, &source).await,
+				),
+			)
+			.await;
 			if forbid {
 				assert!(
 					result
@@ -2131,14 +2199,27 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 		..Context::default()
 	};
 	assert!(matches!(
-		access.resolve(&maintenance, endpoint, &source).await,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access
+				.resolve(outside, &maintenance, endpoint, &source)
+				.await
+		))
+		.await,
 		Err(Error::Plan(Failure::NotAdmitted))
 	));
 	let unpinned = Context {
 		run: Some(Uuid::new_v4()),
 		..context.clone()
 	};
-	assert!(access.resolve(&unpinned, endpoint, &source).await.is_err());
+	assert!(
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access.resolve(outside, &unpinned, endpoint, &source).await
+		))
+		.await
+		.is_err()
+	);
 
 	// Disconnecting deletes the pin, so the admitted Run fails at its next call.
 	let status = json_body(
@@ -2165,7 +2246,11 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 	.await;
 	assert_eq!(disconnected.status(), 200);
 	assert!(matches!(
-		access.resolve(&context, endpoint, &source).await,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| access.resolve(outside, &context, endpoint, &source).await
+		))
+		.await,
 		Err(Error::Plan(Failure::NotConnected))
 	));
 	// A remote admission contributes the strictest policy instead of refusing the Run.
@@ -2199,14 +2284,24 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 			.await
 			.unwrap();
 		let strict = aidash_domain::data_protection::DataProtection::strictest();
-		assert_eq!(access.data_protection(&context).await.unwrap(), strict);
+		assert_eq!(
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| access.data_protection(outside, &context).await
+			))
+			.await
+			.unwrap(),
+			strict
+		);
 		assert!(
-			access
-				.check(&context, endpoint, &source)
-				.await
-				.unwrap_err()
-				.to_string()
-				.contains("forbids ChatGPT subscriptions")
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| access.check(outside, &context, endpoint, &source).await
+			))
+			.await
+			.unwrap_err()
+			.to_string()
+			.contains("forbids ChatGPT subscriptions")
 		);
 		// A task materialized as a remote output has the same unknown source
 		// policy, independently of an incoming Run admission receipt.
@@ -2257,7 +2352,15 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 			})
 			.await
 			.unwrap();
-		assert_eq!(access.data_protection(&context).await.unwrap(), strict);
+		assert_eq!(
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| access.data_protection(outside, &context).await
+			))
+			.await
+			.unwrap(),
+			strict
+		);
 	}
 	fixture.cleanup().await;
 }

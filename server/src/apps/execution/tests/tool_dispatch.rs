@@ -157,7 +157,11 @@ impl Dispatch {
 			)
 			.await
 			.unwrap();
-		tool.invoke(&self.context, input, key).await
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| tool.invoke(outside, &self.context, input, key).await,
+		))
+		.await
 	}
 
 	/// The invocation row of `key`, as JSON.

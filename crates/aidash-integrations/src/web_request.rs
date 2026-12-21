@@ -15,11 +15,12 @@ pub const MAX_REDIRECTS: usize = 10;
 /// use aidash_application::OutsideTx;
 /// use aidash_integrations::web_request::{WebResponse, send};
 /// async fn bad(outside: &mut OutsideTx) {
-///     let _response: WebResponse<'_> =
+///     let response: WebResponse<'_> =
 ///         send(outside, "GET", "https://example.com", None, |_, _| async { Ok(()) })
 ///             .await
 ///             .unwrap();
 ///     outside.exclusive(async || {}).await;
+///     drop(response);
 /// }
 /// ```
 pub struct WebResponse<'a> {

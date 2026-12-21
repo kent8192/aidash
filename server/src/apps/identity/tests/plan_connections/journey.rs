@@ -76,15 +76,26 @@ impl ProviderAccess for LocalResponses {
 		access.endpoint.clone_from(&self.endpoint);
 		Ok(access)
 	}
-	async fn check(&self, context: &Context, endpoint: &str, source: &Source) -> Result<()> {
-		self.admitted.check(context, endpoint, source).await
+	async fn check(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		context: &Context,
+		endpoint: &str,
+		source: &Source,
+	) -> Result<()> {
+		self.admitted
+			.check(outside, context, endpoint, source)
+			.await
 	}
 	async fn plan_rejected(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		context: &Context,
 		disposition: aidash_domain::plan_connections::Disposition,
 	) -> Result<bool> {
-		self.admitted.plan_rejected(context, disposition).await
+		self.admitted
+			.plan_rejected(outside, context, disposition)
+			.await
 	}
 }
 
@@ -285,8 +296,15 @@ async fn http_claim_persists_owner_authority_for_native_streams_and_disconnect_s
 		cache_salt: fixture.f.store.cache_salt.clone(),
 	};
 	let progress = Progress::default();
-	let response = provider
-		.infer(projected_request(&run), &progress)
+	let response =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				provider
+					.infer(outside, projected_request(&run), &progress)
+					.await
+			},
+		))
 		.await
 		.unwrap();
 	assert_eq!(
@@ -337,8 +355,15 @@ async fn http_claim_persists_owner_authority_for_native_streams_and_disconnect_s
 	assert!(journal.contains("journey-call-a") && journal.contains("journey-call-b"));
 	assert!(!journal.contains("journey-opaque-reasoning"));
 	let next_request = projected_request(&resumed);
-	let response = provider
-		.infer(next_request.clone(), &progress)
+	let response =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				provider
+					.infer(outside, next_request.clone(), &progress)
+					.await
+			},
+		))
 		.await
 		.unwrap();
 	assert_eq!(response.text, "Both files inspected.");
@@ -411,7 +436,11 @@ async fn http_claim_persists_owner_authority_for_native_streams_and_disconnect_s
 	.await;
 	assert_eq!(disconnected.status(), 200, "{}", json_body(&disconnected));
 	assert!(matches!(
-		provider.infer(next_request, &progress).await,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| provider.infer(outside, next_request, &progress).await
+		))
+		.await,
 		Err(Error::Plan(Failure::NotConnected))
 	));
 	assert_eq!(

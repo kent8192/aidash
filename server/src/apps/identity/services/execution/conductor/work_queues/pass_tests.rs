@@ -1095,7 +1095,11 @@ async fn verify_cancelled_worker_step_and_bridge_fence_next_generation(database:
 		async fn admit(&mut self) -> aidash_application::Result<()> {
 			Ok(())
 		}
-		async fn invoke(&mut self, _: Uuid) -> aidash_application::Result<()> {
+		async fn invoke(
+			&mut self,
+			_: &mut aidash_application::OutsideTx,
+			_: Uuid,
+		) -> aidash_application::Result<()> {
 			match &mut self.behavior {
 				StepBehavior::HoldBridgeLock {
 					store,

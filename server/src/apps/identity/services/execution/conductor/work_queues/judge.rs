@@ -1117,22 +1117,20 @@ async fn run_item_goal_judge(
 		let timeout = prepared.timeout;
 		let store = &f.store;
 		let prepared_scope = &prepared.scope;
-		let response = crate::database::dispatch_provider(outside, async || {
-			tokio::time::timeout(
-				timeout,
-				observation.infer(
-					store,
-					prepared_scope,
-					&mut prepared.receipt,
-					provider.as_ref(),
-					prepared.request,
-				),
-			)
-			.await
-			.map_err(|_| aidash_application::Error::SemanticUnavailable)
-			.and_then(|r| r.and_then(aidash_application::model_calls::require_parsed_arguments))
-		})
-		.await;
+		let response = tokio::time::timeout(
+			timeout,
+			observation.infer(
+				outside,
+				store,
+				prepared_scope,
+				&mut prepared.receipt,
+				provider.as_ref(),
+				prepared.request,
+			),
+		)
+		.await
+		.map_err(|_| aidash_application::Error::SemanticUnavailable)
+		.and_then(|r| r.and_then(aidash_application::model_calls::require_parsed_arguments));
 
 		let observed = match &response {
 			Ok(r) => Some(r),

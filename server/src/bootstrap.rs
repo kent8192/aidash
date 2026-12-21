@@ -646,7 +646,18 @@ impl RuntimeTasks {
 			tasks.spawn_service("capabilities.execution", async move {
 				let repository = operation_processing_repository(&jobs);
 				let runner = runner_transport(&jobs);
-				aidash_runtime::capabilities::execution_loop(&repository, &runner, stopping).await
+				crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+					async move |outside| {
+						aidash_runtime::capabilities::execution_loop(
+							outside,
+							&repository,
+							&runner,
+							stopping,
+						)
+						.await
+					},
+				))
+				.await
 			});
 			let (jobs, stopping) = (store.clone(), receiver.clone());
 			tasks.spawn_service("capabilities.read_recheck", async move {
@@ -2529,8 +2540,10 @@ impl aidash_application::ports::capabilities::processing::CapabilityBackgroundJo
 
 pub(crate) fn outbound_repository(
 	store: &Store,
-) -> crate::apps::execution::repositories::outbound::Repository<'_> {
-	crate::apps::execution::repositories::outbound::Repository { store }
+) -> crate::apps::execution::repositories::outbound::Repository {
+	crate::apps::execution::repositories::outbound::Repository {
+		store: store.clone(),
+	}
 }
 pub(crate) fn outbound_transport() -> aidash_integrations::outbound::OutboundHttp {
 	aidash_integrations::outbound::OutboundHttp

@@ -687,29 +687,6 @@ impl<T: 'static> TaskGroup<T> {
 		)
 	}
 
-	/// Spawn an isolated child task receiving its own `&mut OutsideTx` and
-	/// registered under a surviving abort-cleanup owner.
-	pub fn try_spawn_root_with_context(
-		&mut self,
-		outside: &mut OutsideTx,
-		context: ChildContext,
-		work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
-		+ Send
-		+ 'static,
-	) -> Result<usize, DrainError>
-	where
-		T: Send + 'static,
-	{
-		outside.assert_current_task("TaskGroup::try_spawn_root_with_context");
-		self.push_inner(
-			outside.root_check(),
-			context.expected_visibility_epoch,
-			context.cleanup.supervisor(),
-			CancelPolicy::AbortTask,
-			move |child, _cancel| work(child),
-		)
-	}
-
 	/// Spawn an isolated child task with cooperative async cleanup registered
 	/// under `supervisor`.
 	pub fn try_spawn_cancellable<F>(

@@ -29,8 +29,8 @@ use uuid::Uuid;
 /// The outbound loop reaches every Tenant's capability operations.
 const MAINTENANCE: TenancyScope =
 	TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
-pub(crate) struct Repository<'a> {
-	pub(crate) store: &'a Store,
+pub(crate) struct Repository {
+	pub(crate) store: Store,
 }
 struct Scope<'a> {
 	store: &'a Store,
@@ -38,7 +38,7 @@ struct Scope<'a> {
 }
 
 #[async_trait]
-impl OutboundRepository for Repository<'_> {
+impl OutboundRepository for Repository {
 	fn fetch_policy(&self) -> FetchPolicy {
 		FetchPolicy {
 			origins: self.store.capabilities.0.outbound_origins.clone(),
@@ -113,9 +113,9 @@ impl OutboundRepository for Repository<'_> {
 			tenant: record.tenant.clone(),
 			subject: record.owner.clone(),
 		};
-		let access = Access::begin(self.store, &identity).await?;
+		let access = Access::begin(&self.store, &identity).await?;
 		Ok(Box::new(Scope {
-			store: self.store,
+			store: &self.store,
 			access,
 		}))
 	}

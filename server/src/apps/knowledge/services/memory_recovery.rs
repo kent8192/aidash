@@ -779,9 +779,17 @@ async fn finish(
 	// remain conservatively charged; a failed rebuild keeps the gate closed.
 	let indexing = crate::bootstrap::semantic_indexing_repository(store);
 	let transport = crate::bootstrap::semantic_transport(store);
-	for unit in &contents {
-		aidash_application::semantic::process(&indexing, &transport, unit.id).await?;
-	}
+	let units: Vec<_> = contents.iter().map(|unit| unit.id).collect();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| -> Result<()> {
+			for unit_id in units {
+				aidash_application::semantic::process(outside, &indexing, &transport, unit_id)
+					.await?;
+			}
+			Ok(())
+		},
+	))
+	.await?;
 	let mut lease = Lease::deployment(store, DeploymentScopeReason::MemoryRecovery).await?;
 	let contents = selected(&mut lease, bank, policy.retention.max_unit_records).await?;
 	lease.finish(Ok(())).await?;

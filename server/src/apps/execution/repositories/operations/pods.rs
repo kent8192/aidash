@@ -432,9 +432,14 @@ pub(crate) async fn run_space(
 /// error so callers can tell it from an unconfirmed stop (#781).
 pub(crate) async fn stop_preview(store: &Store, preview: Uuid) -> NativeResult<bool> {
 	let runner = crate::bootstrap::operation_runner(store)?;
-	aidash_application::capabilities::pod::previews::stop(&runner, preview)
-		.await
-		.map_err(NativeError::from)?;
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			aidash_application::capabilities::pod::previews::stop(outside, &runner, preview)
+				.await
+				.map_err(NativeError::from)
+		},
+	))
+	.await?;
 	Ok(true)
 }
 
