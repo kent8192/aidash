@@ -228,7 +228,9 @@ pub struct Activation {
 pub enum RemoteActivity {
 	Runnable,
 	Suspended(WaitResolverSummary),
-	/// A peer reported a stop without identifying its owner.
+	/// A peer reported a stop without identifying its owner: an older peer,
+	/// or a continuation the peer could not read. This is no evidence that
+	/// the owner is absent, so polling continues.
 	SuspendedLegacyPeer,
 	Terminal {
 		phase: RemoteExecutionPhase,
@@ -261,13 +263,14 @@ impl Activation {
 		match self.activity() {
 			RemoteActivity::Terminal { .. } => ProgressOwner::Terminal,
 			RemoteActivity::Runnable => ProgressOwner::Runnable,
-			RemoteActivity::SuspendedLegacyPeer => ProgressOwner::Missing,
-			RemoteActivity::Suspended(_)
+			RemoteActivity::SuspendedLegacyPeer => ProgressOwner::RemoteUnconfirmed,
+			// Only the protected Intervention itself is a human stop. A Tenant
+			// Deletion or Card settlement retains the Intervention but owns the Run.
+			RemoteActivity::Suspended(WaitResolverSummary::Intervention { intervention })
 				if self.control == RemoteExecutionControlState::Paused
-					&& self
-						.intervention
-						.as_ref()
-						.is_some_and(|summary| summary.protection.protects(false)) =>
+					&& self.intervention.as_ref().is_some_and(|summary| {
+						summary.kind == intervention && summary.protection.protects(false)
+					}) =>
 			{
 				ProgressOwner::HumanProtectedStop
 			}
