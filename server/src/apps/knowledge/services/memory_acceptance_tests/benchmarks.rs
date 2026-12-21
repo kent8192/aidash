@@ -19,6 +19,36 @@ use std::{collections::BTreeSet, time::Instant};
 
 async fn seed_corpus_in_postgres(f: &Fixture, corpus: &Corpus) {
 	let driver = f.driver();
+	// Ensure every node referenced by the generated benchmark corpus exists in `nodes`.
+	let mut corpus_nodes = BTreeSet::new();
+	for topic in &corpus.topics {
+		if let MemoryScope::Node(n) = &topic.scope {
+			corpus_nodes.insert(n.as_str().to_owned());
+		}
+	}
+	for (scope, _, _, _) in &corpus.indexes {
+		if let MemoryScope::Node(n) = scope {
+			corpus_nodes.insert(n.as_str().to_owned());
+		}
+	}
+	for node in corpus_nodes {
+		sqlx::query(
+			"INSERT INTO node_names (name,tenant,created_at) VALUES ($1,$2,clock_timestamp()) ON CONFLICT DO NOTHING",
+		)
+		.bind(&node)
+		.bind(TENANT)
+		.execute(driver)
+		.await
+		.unwrap();
+		sqlx::query(
+			"INSERT INTO nodes (name,tenant,label,is_default,created_at,created_by_kind) VALUES ($1,$2,$1,false,clock_timestamp(),'deployment_administrator') ON CONFLICT DO NOTHING",
+		)
+		.bind(&node)
+		.bind(TENANT)
+		.execute(driver)
+		.await
+		.unwrap();
+	}
 	// Seed glossary synonyms for PGroonga `pgroonga_query_expand`.
 	for entry in &corpus.glossary {
 		let key = aidash_domain::registry::rules::digest(&json!([TENANT, entry.term]));

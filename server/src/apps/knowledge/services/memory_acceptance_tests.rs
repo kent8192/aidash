@@ -139,8 +139,8 @@ impl Fixture {
 			"id": format!("agent-{agent_id}-{version}-allow"),
 			"effect": "allow",
 			"subjects": {"ids": [subject]},
-			"actions": ["node.read", "node.use", "thread.read", "run.read", "memory.read", "memory.write"],
-			"resources": {"kinds": ["node", "tenant", "thread", "run", "memory"]}
+			"actions": ["node.read", "node.use", "thread.read", "task.read", "run.read", "message.read", "memory.read", "memory.write"],
+			"resources": {"kinds": ["node", "tenant", "thread", "task", "run", "message", "memory"]}
 		}));
 		self.set_policy(rev, doc).await;
 	}
@@ -186,13 +186,15 @@ impl Fixture {
 		} else {
 			"RUNNING"
 		};
+		let task_owner = (task_status == "RUNNING").then_some(owner.subject.as_str());
 		sqlx::query(
-			"INSERT INTO tasks (id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,$2,$3,'Acceptance task','Acceptance task',$4,1,$5)",
+			"INSERT INTO tasks (id,tenant,thread_id,title,description,status,owner,revision,created_by) VALUES ($1,$2,$3,'Acceptance task','Acceptance task',$4,$5,1,$6)",
 		)
 		.bind(task_id)
 		.bind(TENANT)
 		.bind(thread)
 		.bind(task_status)
+		.bind(task_owner)
 		.bind(&owner.subject)
 		.execute(driver)
 		.await
@@ -269,7 +271,7 @@ impl Fixture {
 				TaskStatus::Running
 			},
 			requirements: json!({}),
-			owner: None,
+			owner: task_owner.map(str::to_owned),
 			created_by: owner.subject.clone(),
 			dependencies: vec![],
 			parent_id: None,
@@ -517,6 +519,30 @@ pub(crate) async fn setup(db: DatabaseFixture, storage_dir: Option<PathBuf>) -> 
 		.await
 		.unwrap();
 	}
+	let mut admin_actions: Vec<&str> =
+		aidash_domain::identity::tenant_administration::ADMINISTRATION_ACTIONS.to_vec();
+	admin_actions.extend([
+		"node.read",
+		"node.use",
+		"node.administer",
+		"thread.create",
+		"memory.read",
+		"memory.write",
+	]);
+	let own_thread_policy = |id: &str, subject: &str| {
+		json!({
+			"id": id,
+			"effect": "allow",
+			"subjects": {"ids": [subject]},
+			"actions": ["thread.read", "task.read", "run.read", "message.read", "memory.read"],
+			"resources": {"kinds": ["thread", "task", "run", "message", "memory"]},
+			"condition": {
+				"op": "eq",
+				"left": {"source": "resource", "path": "/owner"},
+				"right": {"source": "literal", "value": subject}
+			}
+		})
+	};
 	let policy = json!({
 		"tenant": TENANT,
 		"subjects": {
@@ -526,10 +552,10 @@ pub(crate) async fn setup(db: DatabaseFixture, storage_dir: Option<PathBuf>) -> 
 		},
 		"policies": [
 			{
-				"id": "admin-all",
+				"id": "admin-tenant-admin",
 				"effect": "allow",
 				"subjects": {"ids": ["admin"]},
-				"actions": ["*"],
+				"actions": admin_actions,
 				"resources": {"kinds": ["*"]}
 			},
 			{
@@ -539,20 +565,9 @@ pub(crate) async fn setup(db: DatabaseFixture, storage_dir: Option<PathBuf>) -> 
 				"actions": ["node.read", "node.use", "thread.create", "memory.read", "memory.write"],
 				"resources": {"kinds": ["node", "tenant", "memory"]}
 			},
-			{
-				"id": "alice-threads",
-				"effect": "allow",
-				"subjects": {"ids": ["alice"]},
-				"actions": ["thread.read", "run.read"],
-				"resources": {"kinds": ["thread", "run"]}
-			},
-			{
-				"id": "bob-threads",
-				"effect": "allow",
-				"subjects": {"ids": ["bob"]},
-				"actions": ["thread.read", "run.read"],
-				"resources": {"kinds": ["thread", "run"]}
-			}
+			own_thread_policy("alice-threads", "alice"),
+			own_thread_policy("bob-threads", "bob"),
+			own_thread_policy("admin-threads", "admin")
 		]
 	});
 	Authorization {

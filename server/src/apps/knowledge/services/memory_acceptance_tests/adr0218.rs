@@ -52,20 +52,42 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 async fn set_private_thread_policy(f: &Fixture) {
 	let (rev, mut doc) = f.policy_revision_and_doc().await;
+	let mut admin_actions: Vec<&str> =
+		aidash_domain::identity::tenant_administration::ADMINISTRATION_ACTIONS.to_vec();
+	admin_actions.extend([
+		"node.read",
+		"node.use",
+		"node.administer",
+		"thread.create",
+		"memory.read",
+		"memory.write",
+	]);
 	doc["policies"] = json!([
 		{
-			"id": "admin-all",
+			"id": "admin-tenant-admin",
 			"effect": "allow",
 			"subjects": {"ids": ["admin"]},
-			"actions": ["*"],
+			"actions": admin_actions,
 			"resources": {"kinds": ["*"]}
+		},
+		{
+			"id": "alice-node-use",
+			"effect": "allow",
+			"subjects": {"ids": ["alice"]},
+			"actions": ["node.read", "node.use", "thread.create", "memory.read", "memory.write"],
+			"resources": {"kinds": ["node", "tenant", "memory"]}
 		},
 		{
 			"id": "alice-private",
 			"effect": "allow",
 			"subjects": {"ids": ["alice"]},
-			"actions": ["node.read", "node.use", "thread.create", "thread.read", "run.read", "memory.read", "memory.write"],
-			"resources": {"kinds": ["node", "tenant", "thread", "run", "memory"]}
+			"actions": ["thread.read", "task.read", "run.read", "message.read", "memory.read"],
+			"resources": {"kinds": ["thread", "task", "run", "message", "memory"]},
+			"condition": {
+				"op": "eq",
+				"left": {"source": "resource", "path": "/owner"},
+				"right": {"source": "literal", "value": "alice"}
+			}
 		},
 		{
 			"id": "bob-node-only",
@@ -237,8 +259,41 @@ async fn adr0218_02_admin_run_restricted_hr_drive_and_thread_blocked_for_amend_a
 			false,
 		)
 		.await;
-	// Record a restricted HR Drive file read in `drive_run_reads` (how Drive reads persist).
+	// Record a real cross-node HR Drive file read in `drive_run_reads` (readable by Admin
+	// for `run_visible`, yet blocked from escalating into node_a or Tenant memory).
+	let (drive_id, drive_ver): (Uuid, i64) = sqlx::query_as(
+		"UPDATE drives SET head = head + 1 WHERE tenant=$1 AND node=$2 RETURNING id, head",
+	)
+	.bind(TENANT)
+	.bind(f.node_b.as_str())
+	.fetch_one(f.driver())
+	.await
+	.unwrap();
+	let drive_digest = "b".repeat(64);
+	sqlx::query("INSERT INTO core_blobs (tenant, digest, size) VALUES ($1,$2,16)")
+		.bind(TENANT)
+		.bind(&drive_digest)
+		.execute(f.driver())
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO drive_versions (id, tenant, drive_id, version, author, created_at, change_count) VALUES ($1,$2,$3,$4,'admin',clock_timestamp(),1)")
+		.bind(Uuid::new_v4())
+		.bind(TENANT)
+		.bind(drive_id)
+		.bind(drive_ver)
+		.execute(f.driver())
+		.await
+		.unwrap();
 	let entry_id = Uuid::new_v4();
+	sqlx::query("INSERT INTO drive_entries (id, tenant, drive_id, path, digest, size, media_type, added_in_version, indexed) VALUES ($1,$2,$3,'docs/hr-secret.md',$4,16,'text/markdown',$5,false)")
+		.bind(entry_id)
+		.bind(TENANT)
+		.bind(drive_id)
+		.bind(&drive_digest)
+		.bind(drive_ver)
+		.execute(f.driver())
+		.await
+		.unwrap();
 	sqlx::query(
 		"INSERT INTO drive_run_reads (id, tenant, thread_id, run_id, entry_id) VALUES ($1,$2,$3,$4,$5)",
 	)
@@ -342,7 +397,11 @@ async fn adr0218_03_collaborative_conductor_share_intended_omit_personal_and_per
 	set_private_thread_policy(&f).await;
 	let src_a = f.insert_source("tenant", "run", 1, json!({})).await;
 	let src_b = f.insert_source("tenant", "run", 1, json!({})).await;
-	let tenant_body = format!("- alpha: {}\n- beta: {}", "a".repeat(300), "b".repeat(500));
+	let tenant_body = format!(
+		"- alpha: {}\n- beta: {}",
+		"a".repeat(1400),
+		"b".repeat(1400)
+	);
 	f.insert_document(
 		&MemoryScope::Tenant,
 		TENANT_INDEX_PATH,
@@ -380,6 +439,8 @@ async fn adr0218_03_collaborative_conductor_share_intended_omit_personal_and_per
 		.unwrap()
 		.unwrap();
 	assert!(!collab_l0.content.to_string().contains("alice-secret"));
+	assert!(collab_l0.content.to_string().contains("alpha"));
+	assert!(!collab_l0.content.to_string().contains("beta"));
 	assert!(
 		collab_l0.content["total_tokens"].as_u64().unwrap() as usize <= IndexAllocation::MAX_TOKENS
 	);
@@ -953,11 +1014,14 @@ async fn adr0218_08_large_run_early_offloaded_fact_extracted_via_parallel_journa
 	.await
 	.unwrap();
 	assert_eq!(
-		sqlx::query_scalar::<_, String>("SELECT status FROM memory_sources WHERE id = $1")
-			.bind(src_id)
-			.fetch_one(f.driver())
+		MemorySource::objects()
+			.filter(MemorySource::field_id().eq(src_id))
+			.all_with_executor(&mut **lease.tx())
 			.await
-			.unwrap(),
+			.unwrap()
+			.pop()
+			.unwrap()
+			.status,
 		"partial"
 	);
 	src.publish(&mut lease, &bank, merged, 1, 2, &Rationale::default())
@@ -1033,6 +1097,51 @@ async fn adr0218_09_disabling_memory_lookup_stops_l0_lookup_and_semantic_search(
 	.bind(TENANT)
 	.bind(&run.home_node)
 	.bind(run.thread_id)
+	.execute(f.driver())
+	.await
+	.unwrap();
+	let model_meta = json!({
+		"id": "fixture-model",
+		"version": "1.0.0",
+		"kind": "model",
+		"name": {"en": "Fixture Model"},
+		"description": {"en": "Acceptance"},
+		"config": {
+			"provider": "openrouter",
+			"model_id": "fixture",
+			"endpoint": "https://example.com/v1",
+			"context_window": 32768,
+			"provider_max_output_tokens": 4096,
+			"modalities": ["text"],
+			"cost": {}
+		}
+	});
+	sqlx::query(
+		"INSERT INTO registry (tenant,id,version,kind,metadata) VALUES ($1,'fixture-model','1.0.0','model',$2) ON CONFLICT DO NOTHING",
+	)
+	.bind(TENANT)
+	.bind(&model_meta)
+	.execute(f.driver())
+	.await
+	.unwrap();
+	let agent_meta = json!({
+		"id": "lookup-agent",
+		"version": "1.0.0",
+		"kind": "agent",
+		"name": {"en": "Lookup Agent"},
+		"description": {"en": "Acceptance"},
+		"config": {
+			"model": {"id": "fixture-model", "version": "1.0.0"},
+			"instructions": "Work",
+			"bindings": [],
+			"remove_default": []
+		}
+	});
+	sqlx::query(
+		"INSERT INTO registry (tenant,id,version,kind,metadata) VALUES ($1,'lookup-agent','1.0.0','agent',$2) ON CONFLICT DO NOTHING",
+	)
+	.bind(TENANT)
+	.bind(&agent_meta)
 	.execute(f.driver())
 	.await
 	.unwrap();
@@ -1582,6 +1691,16 @@ async fn adr0218_15_backup_restore_after_erasure_and_unshare_blocked_by_external
 	);
 	tx.commit().await.unwrap();
 
+	let (_, _, fresh_run, fresh_task) = f
+		.create_run_with_agent(
+			&f.alice,
+			&f.node_a,
+			"restore-agent",
+			"1.0.0",
+			"READY",
+			false,
+		)
+		.await;
 	for (op, input) in [
 		(
 			"memory_read",
@@ -1591,18 +1710,21 @@ async fn adr0218_15_backup_restore_after_erasure_and_unshare_blocked_by_external
 	] {
 		let (req, ere) = Lookup::parse(op, input).unwrap();
 		assert!(matches!(
-			local(&f.store, &run, req, ere).await,
+			local(&f.store, &fresh_run, req, ere).await,
 			Err(Error::Forbidden)
 		));
 	}
 	let (grep_req, ere) =
 		Lookup::parse("memory_grep", json!({"scope": "node", "query": "unshared"})).unwrap();
-	let Data::Grep(page) = local(&f.store, &run, grep_req, ere).await.unwrap() else {
+	let Data::Grep(page) = local(&f.store, &fresh_run, grep_req, ere).await.unwrap() else {
 		panic!("expected Data::Grep");
 	};
 	assert!(page.entries.is_empty());
 
-	let l0_after = start_l0(&f.store, &run, &task).await.unwrap().unwrap();
+	let l0_after = start_l0(&f.store, &fresh_run, &fresh_task)
+		.await
+		.unwrap()
+		.unwrap();
 	assert!(!l0_after.content.to_string().contains("erased-item"));
 
 	let mut access = Access::begin(&f.store, &f.alice).await.unwrap();
@@ -1641,12 +1763,6 @@ async fn adr0218_extra_duty_generation_rotation_and_remote_grant_partition_isola
 	.execute(f.driver())
 	.await
 	.unwrap();
-	sqlx::query("UPDATE authorization_threads SET duty_id = $2 WHERE thread_id = $1")
-		.bind(duty_thread_1)
-		.bind(duty_id)
-		.execute(f.driver())
-		.await
-		.unwrap();
 	f.insert_document(
 		&MemoryScope::Personal(PersonalOwner::Duty {
 			duty_id,

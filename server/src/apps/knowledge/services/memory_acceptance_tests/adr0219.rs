@@ -190,9 +190,15 @@ async fn adr0219_five_state_lifecycle_active_closed_archived_expired_and_erased(
 		f.store
 			.context_journal(&f.tenancy(), cancelled_run, 1, 10)
 			.await,
-		Err(Error::JournalExpired)
+		Err(Error::Unavailable(_))
 	));
 	f.store.sweep_context_journals().await.unwrap();
+	assert!(matches!(
+		f.store
+			.context_journal(&f.tenancy(), cancelled_run, 1, 10)
+			.await,
+		Err(Error::JournalExpired)
+	));
 	let (state, digest_opt, last_seq): (String, Option<String>, i64) = sqlx::query_as(
 		"SELECT journal_state, archive_digest, last_seq FROM run_context_journals WHERE run_id = $1",
 	)
