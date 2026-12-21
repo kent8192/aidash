@@ -1,109 +1,94 @@
 #!/usr/bin/env python3
-"""Controller lifecycle regressions independent of cluster availability."""
-import importlib.util
+"""Smoke test the Rust commands and local mTLS launcher without a Kubernetes cluster."""
+import argparse
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
-import os
 from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
 import tempfile
-import unittest
-from unittest.mock import patch
-import uuid
+from threading import Thread
+import time
+import urllib.error
 
-spec = importlib.util.spec_from_file_location("controller", Path(__file__).resolve().parents[1] / "runner/control.py")
-controller = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(controller)
+from workload_fixture import certificates, client
 
-
-class ControllerLifecycle(unittest.TestCase):
-    def setUp(self):
-        directory = tempfile.TemporaryDirectory(prefix="aidash-controller-test-")
-        self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
-        self.events = []
-        self.operation = str(uuid.uuid4())
-        self.config = dict(journal=str(self.root), token_env="AIDASH_CONTROLLER_TEST_TOKEN",
-                           namespace="test-runner", image="fixture@sha256:" + "a" * 64,
-                           kubectl="unused", kubeconfig="unused", runtime_class="gvisor", node_guard=True,
-                           cpu=1, memory_bytes=1 << 28, working_bytes=1 << 20,
-                           temporary_bytes=1 << 20, output_bytes=4096)
-        self.env = patch.dict(os.environ, AIDASH_CONTROLLER_TEST_TOKEN="fixture-token-" + "0" * 32)
-        self.env.start()
-        self.addCleanup(self.env.stop)
-        controller.save(self.root / f"{self.operation}.json", dict(operation_id=self.operation, status="accepted"))
-
-    def start_controller(self, failure=None):
-        events = self.events
-
-        class FixtureRunner(controller.Runner):
-            def allocation_loop(self):
-                # This fixture has no provider Pods; receipt lifecycle has its own owner.
-                return
-
-            def kube_json(self, arguments, data=None):
-                return {"handler": "runsc"}
-
-            def ensure_network_policy(self):
-                events.append("policy")
-
-            def ensure_v2_network_policy(self):
-                pass
-
-            def verify_isolation(self):
-                events.append("isolation")
-                if failure == "isolation":
-                    raise RuntimeError("isolation rejected")
-                self.verified = True
-
-            def verify_freeze(self):
-                events.append("freeze")
-                if failure == "freeze":
-                    raise RuntimeError("freeze rejected")
-                self.python_verified = True
-
-            def start(self, operation):
-                events.append(("start", operation, self.verified, self.python_verified))
-
-        runner = FixtureRunner.__new__(FixtureRunner)
-        self.addCleanup(lambda: runner.owner.close())
-        with patch("threading.Thread.start"):
-            runner.__init__(self.config)
-        return runner
-
-    def test_recovery_waits_for_both_admission_checks(self):
-        self.start_controller()
-        self.assertEqual(self.events, ["policy", "isolation", "freeze", ("start", self.operation, True, True)])
-
-    def test_failed_isolation_starts_no_journaled_work(self):
-        self.assertFalse(self.start_controller("isolation").proven)
-        self.assertEqual(self.events, ["policy", "isolation"])
-
-    def test_failed_freeze_starts_no_journaled_work(self):
-        self.assertFalse(self.start_controller("freeze").proven)
-        self.assertEqual(self.events, ["policy", "isolation", "freeze"])
-
-    def test_acknowledgement_releases_all_copied_payloads_and_is_idempotent(self):
-        runner = self.start_controller()
-        for status in ("completed", "cancelled", "failed"):
-            with self.subTest(status=status):
-                operation = str(uuid.uuid4())
-                digest = "immutable-input-digest"
-                controller.save(runner.path(operation), dict(operation_id=operation, digest=digest, status=status,
-                    request={"code": "untrusted"}, stdout="large-output", files=[{"object_id": "original"}],
-                    displays=[{"data": "copied-image-bytes"}]))
-                for suffix in (".inputs", ".files"):
-                    directory = self.root / (operation + suffix)
-                    directory.mkdir()
-                    (directory / "payload").write_bytes(b"copied original or output")
-                result = runner.acknowledge(operation, digest)
-                stored = json.loads(runner.path(operation).read_text())
-                self.assertTrue(stored["acknowledged"])
-                for key, empty in (("request", {}), ("stdout", ""), ("files", []), ("displays", [])):
-                    self.assertEqual(stored[key], empty)
-                self.assertEqual(stored["status"], status)
-                self.assertEqual(runner.acknowledge(operation, digest), result)
-                self.assertFalse((self.root / (operation + ".inputs")).exists())
-                self.assertFalse((self.root / (operation + ".files")).exists())
+ROOT = Path(__file__).resolve().parents[1]
 
 
-if __name__ == "__main__":
-    unittest.main()
+def smoke(binaries, directory):
+    for name, required in [('aidash-runner', 'activity'), ('aidash-node-guard', 'gvisor-installer')]:
+        version = subprocess.check_output([binaries / name, '--version'], text=True)
+        manifest = json.loads(subprocess.check_output([binaries / name, '--capabilities']))
+        assert version.startswith(name + ' ') and required in manifest['capabilities']
+        print(version.strip(), manifest['protocol_version'])
+
+    certificates(directory)
+    shutil.copy2(binaries / 'aidash-runner', directory / 'aidash-runner')
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        port = listener.getsockname()[1]
+    # Refuse Kubernetes requests immediately, without using a real cluster.
+    # Admission must close while health and activity stay available over mTLS.
+    class Unavailable(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_error(403)
+
+        def log_message(self, *args):
+            pass
+
+    with HTTPServer(('127.0.0.1', 0), Unavailable) as unavailable:
+        Thread(target=unavailable.serve_forever, daemon=True).start()
+        endpoint = f'http://127.0.0.1:{unavailable.server_port}'
+        kube = directory / 'kubeconfig'
+        kube.write_text(json.dumps({
+            'apiVersion': 'v1', 'kind': 'Config', 'current-context': 'local',
+            'contexts': [{'name': 'local', 'context': {'cluster': 'local', 'user': 'test'}}],
+            'clusters': [{'name': 'local', 'cluster': {'server': endpoint}}],
+            'users': [{'name': 'test', 'user': {}}],
+        }))
+        journal = directory / 'journal'
+        profile = {'image': 'fixture', 'namespace': 'test', 'listen_host': '127.0.0.1',
+                   'listen_port': port, 'journal': str(journal), 'kubeconfig': str(kube)}
+        (directory / 'runner-profile.json').write_text(json.dumps({'runner': profile}))
+        caller = client(directory / 'server')
+
+        def get(path):
+            url = f'https://runner.default.workload.aidash.internal:{port}/v1/{path}'
+            with caller.open(url, timeout=5) as response:
+                return json.load(response)
+
+        with subprocess.Popen([sys.executable, ROOT / 'scripts/start-capability-runner.py', directory]) as runner:
+            try:
+                deadline = time.monotonic() + 30
+                while True:
+                    try:
+                        health = get('health')
+                        break
+                    except urllib.error.URLError as error:
+                        if (not isinstance(error.reason, ConnectionRefusedError)
+                                or runner.poll() is not None or time.monotonic() >= deadline):
+                            raise
+                        time.sleep(0.1)
+                assert health['verified'] is False
+                assert health['instance'] == json.loads((journal / 'instance').read_text())
+                assert get('activity')['protocol'] == 'aidash-runner-activity/1'
+            finally:
+                runner.terminate()
+                unavailable.shutdown()
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--bin-dir', type=Path)
+    args = parser.parse_args()
+    if not args.bin_dir:
+        manifest = ROOT / 'runner/Cargo.toml'
+        subprocess.run(['cargo', 'test', '--manifest-path', manifest, '--locked'], check=True)
+        metadata = subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1',
+                                            '--manifest-path', manifest])
+        args.bin_dir = Path(json.loads(metadata)['target_directory']) / 'debug'
+    with tempfile.TemporaryDirectory() as tmp:
+        smoke(args.bin_dir.resolve(), Path(tmp).resolve())

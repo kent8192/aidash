@@ -105,7 +105,7 @@ pub struct File {
 	pub digest: String,
 }
 
-// The file ID also identifies the staging path. Match runner_journal.identity
+// The file ID also identifies the staging path. Require canonical IDs
 // without depending on storage or accepting alternative UUID spellings.
 fn canonical_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Uuid, D::Error> {
 	use serde::de::Error;

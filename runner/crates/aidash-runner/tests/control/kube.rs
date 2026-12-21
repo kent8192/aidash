@@ -290,6 +290,8 @@ impl KubeTransport for Cluster {
 			json!({"uid":0,"kernel":"gVisor","no_new_privs":1,"caps":{"CapInh":0,"CapPrm":0,"CapEff":0,"CapBnd":0,"CapAmb":0},"process_limit":if r.command.last().unwrap()=="user"{[128,128]}else{[64,64]},"process_limit_locked":true,"process_limit_unraiseable":true,"fork_denied":true,"raw_socket":false,"system_absent":true,"user_namespace_blocked":true,"proc_root_blocked":true,"service_account_absent":true,"root_writable":true,"helpers_read_only":true})
 		} else if cmd.contains("probe.py") {
 			json!({"protocol":"aidash-admission-probe/2","kernel":"gVisor","python":"3.12.0","uid":10000,"process_limit":128,"physical_page_size":4096,"service_account_absent":true,"host_sockets_absent":true,"root_read_only":true,"egress_denied":{"1.1.1.1":!self.fail_probe.load(Ordering::SeqCst),"169.254.169.254":true},"environment":[],"disk_enforced":{"/work":true,"/tmp":true},"guest_capacity_target":112,"guest_capacity_verified":112,"fork_probe_limit":8,"fork_denied":true,"fork_error":"EAGAIN","children_before_limit":7,"base_packages":{"ipykernel":"1","numpy":"1","pandas":"1","matplotlib":"1","openpyxl":"1","pypdf":"1"}})
+		} else if cmd.contains("/opt/aidash/aidash-sandbox-tools render 1 ") {
+			json!({"state":"unsupported"})
 		} else if cmd.contains("extract.py") {
 			let gate = self.block_doc_exec.lock().unwrap().clone();
 			if let Some(notify) = gate {
@@ -321,7 +323,7 @@ impl KubeTransport for Cluster {
 			json!({"result":result})
 		} else if cmd.contains("port-check") {
 			json!({"ready":self.port_busy.load(Ordering::SeqCst)})
-		} else if cmd.contains("ctl.py") {
+		} else if cmd.contains("/opt/aidash/aidash-sandbox-tools browser ctl ") {
 			json!({"state":"ready","display":":1","content":[],"is_error":false,"storage_state":{"cookies":[],"origins":[]}})
 		} else if cmd.contains(" mcp ") {
 			json!({"ready":true,"message":{"jsonrpc":"2.0","id":1,"result":{}}})
@@ -346,14 +348,14 @@ impl KubeTransport for Cluster {
 				if self.fail_stop_for.lock().unwrap().as_deref() == Some(id.as_str()) {
 					let mut result =
 						json!({"operation_id":id,"run_id":run,"status":"termination_unconfirmed"});
-					result["auth"] = json!(aidash_runner_protocol::canonical::sign_receipt(
+					result["auth"] = json!(aidash_runner::canonical::sign_receipt(
 						&result,
 						key.as_bytes()
 					));
 					result
 				} else {
 					let mut result = json!({"operation_id":id,"run_id":run,"status":"stopped","stdout":"","stderr":"","exit_code":143,"truncated":false});
-					result["auth"] = json!(aidash_runner_protocol::canonical::sign_receipt(
+					result["auth"] = json!(aidash_runner::canonical::sign_receipt(
 						&result,
 						key.as_bytes()
 					));

@@ -1,21 +1,17 @@
-"""Stream a Task Layer's upper directory to the server at Stint end; the Runner keeps no copy."""
+"""Stream a Task Layer's upper directory to the trusted Runner journal at Stint end."""
 
-from contextlib import contextmanager
 import base64
 import fcntl
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
 import shutil
 import stat
-import subprocess
 import sys
 import tarfile
-import tempfile
 import time
-from uuid import UUID, uuid5
+from uuid import UUID
 
 
 def _version(info):
@@ -159,183 +155,134 @@ def archive(root, output, *, allow_uninitialized=False):
         os.close(parent)
 
 
-def _claim_labels_match(claim, binding):
-    labels = (claim.get('metadata') or {}).get('labels') or {}
-    if 'aidash.run/task-layer' in labels and labels['aidash.run/task-layer'] != binding['layer_id']:
-        return False
-    if 'aidash.run/scratch-space' in labels and labels['aidash.run/scratch-space'] != binding['scratch_space_id']:
-        return False
-    return True
+def _parse_versions(value):
+    if not isinstance(value, dict) or set(value) != {'base', 'inherited'}:
+        raise ValueError('invalid checkpoint versions')
+    base = value['base']
+    inherited = value['inherited']
+    if not isinstance(base, str) or str(UUID(base)) != base:
+        raise ValueError('invalid checkpoint base version')
+    if inherited is not None and (not isinstance(inherited, str) or str(UUID(inherited)) != inherited):
+        raise ValueError('invalid checkpoint inherited version')
+    return {'base': base, 'inherited': inherited}
 
 
-def verify_claim(controller, claim, *, pv=None):
-    """Check a Task Layer claim against the placement and its bound volume.
-
-    Nothing is recorded: the claim and volume UIDs in Kubernetes are the
-    identity, and the server names the claim it expects (#1731).
-    """
-    from execution_pod import ExecutionPodError
-
-    binding = getattr(controller.backend, 'binding', None)
-    if not isinstance(binding, dict):
-        # Only a Task Layer claim has a placement to compare.
-        return None
-    meta = claim.get('metadata') or {}
-    status = claim.get('status') or {}
-    claim_uid = meta.get('uid')
-    volume_name = (claim.get('spec') or {}).get('volumeName')
-    if not _claim_labels_match(claim, binding):
-        raise ExecutionPodError('unconfirmed_layer_volume', 'Task Layer claim labels do not match placement')
-    if (not isinstance(claim_uid, str) or not claim_uid or status.get('phase') == 'Lost'
-            or not isinstance(volume_name, str) or not volume_name):
-        raise ExecutionPodError('unconfirmed_layer_volume', 'Task Layer claim identity is incomplete')
-    if pv is None:
-        pv = controller._get('pv', volume_name)
-    if pv is not None and ((pv.get('spec') or {}).get('claimRef') or {}).get('uid') != claim_uid:
-        raise ExecutionPodError('unconfirmed_layer_volume', 'Task Layer backing volume does not match claim')
-    return {'claim_uid': claim_uid, 'volume_name': volume_name,
-            'volume_uid': ((pv or {}).get('metadata') or {}).get('uid')}
-
-
-def _pod_uses_layer(pod, claim_name, layer_id, expected_names):
-    meta = pod.get('metadata') or {}
-    labels = meta.get('labels') or {}
-    if meta.get('name') in expected_names:
-        return True
-    if labels.get('aidash.run/task-layer') == layer_id or labels.get('aidash.run/layer-pruner') == layer_id:
-        return True
-    for volume in (pod.get('spec') or {}).get('volumes') or []:
-        if isinstance(volume, dict) and (volume.get('persistentVolumeClaim') or {}).get('claimName') == claim_name:
-            return True
-    return False
-
-
-# A reader exec must start this soon after the Runner checked the claim's
-# Task generation; the reader refuses a later start.
-READER_START_SECONDS = 60
-
-
-@contextmanager
-def archive_command(controller, name, stint, action="read-layer"):
-    from execution_pod import ExecutionPodError, base_command
-
-    backend = controller.backend
-    writable = action == 'prune-layer'
-    if writable:
-        # A lost generation may still have a differently named Pod on the same PVC.
-        owners = backend.kube_json(['get', 'pods', '-l',
-                                    'aidash.run/task-layer=' + backend.binding['layer_id'], '-o', 'json'])
-        if owners['items']:
-            raise ValueError('Task Layer still has an execution writer')
-    if controller._get('pod', name):
-        if action != 'read-layer':
-            raise ValueError('offline Task Layer is still mounted')
-        args = ['exec', name, '-c', 'execution', '--'] + base_command('checkpoint-layer')
-        yield backend.prepare_helper_exec(args)
-        return
-
-    # Once idle, the Task has only its PVC. A trusted read-only Pod can still
-    # export the upper on the PVC's node without recreating an execution writer.
-    binding = backend.binding
-    manifest = json.dumps(binding, sort_keys=True)
-    reader = 'layer-read-' + stint
-    claim = controller.config['claim_name']
-    from helper_protocol import IMAGE_BINARY, release
-    config = controller.config
-    static = release(config)[0] == 'rust'
-    claim_obj = controller._get('pvc', claim)
-    if claim_obj is None:
-        # The Layer bytes are already gone (for example an operator deleted the
-        # claim). A reader on the missing claim would stay Pending forever and
-        # make the caller retry the same prune; report the loss as its own code.
-        if controller._get('pod', reader):
-            backend.kube(['delete', 'pod', reader, '--ignore-not-found', '--wait=false'])
-        raise ExecutionPodError('layer_gone', 'Task Layer volume no longer exists')
-    if writable:
-        from task_pods import TaskPods
-
-        # Recheck the claim actually selected for the writable mount.
-        TaskPods._check_claim(binding, claim_obj)
-    if writable or claim_obj.get('spec', {}).get('volumeName'):
-        verify_claim(controller, claim_obj)
-    spec = {
-        'apiVersion': 'v1',
-        'kind': 'Pod',
-        'metadata': {
-            'name': reader,
-            'labels': {'aidash-sandbox': 'true', 'aidash.run/checkpoint': stint},
-            'annotations': {'aidash.run/task-placement': manifest},
-        },
-        'spec': {
-            'runtimeClassName': config['runtime_class'],
-            'restartPolicy': 'Never',
-            'activeDeadlineSeconds': 1860,
-            'automountServiceAccountToken': False,
-            'nodeSelector': config.get('node_selector', {}),
-            'tolerations': config.get('tolerations', []),
-            'volumes': [
-                {'name': 'layer', 'persistentVolumeClaim': {'claimName': claim}}
-            ],
-            'containers': [
-                {
-                    'name': 'reader',
-                    'image': config['helper_image'],
-                    'command': [IMAGE_BINARY, 'checkpoint', 'wait', '1850'] if static else ['sleep', '1850'],
-                    'env': [{'name': 'AIDASH_CHECKPOINT_PLACEMENT', 'value': manifest}],
-                    'resources': {'limits': {'cpu': '250m', 'memory': '128Mi'}},
-                    'securityContext': {
-                        'runAsUser': 0,
-                        'readOnlyRootFilesystem': True,
-                        'allowPrivilegeEscalation': False,
-                        'capabilities': {'drop': ['ALL'], 'add': ['DAC_OVERRIDE', 'FOWNER'] if writable else ['DAC_READ_SEARCH']},
-                    },
-                    'volumeMounts': [
-                        {'name': 'layer', 'mountPath': '/task-layer', 'readOnly': not writable}
-                    ],
-                }
-            ],
-        },
-    }
-    if writable:
-        spec['metadata']['labels']['aidash.run/layer-pruner'] = binding['layer_id']
-    old = controller._get('pod', reader)
-    if old:
-        if old['metadata'].get('labels', {}).get('aidash.run/checkpoint') != stint:
-            raise ValueError('checkpoint reader identity differs')
-        legacy_claim_mount = any(
-            volume.get('persistentVolumeClaim', {}).get('readOnly') is True
-            for volume in old.get('spec', {}).get('volumes', []) if volume.get('name') == 'layer'
-        )
-        containers = old.get('spec', {}).get('containers', [])
-        stale_base = containers and containers[0].get('image') != config['helper_image']
-        if stale_base or old['metadata'].get('annotations', {}).get(
-            'aidash.run/task-placement'
-        ) != manifest or old.get('status', {}).get('phase') in ('Failed', 'Succeeded') or legacy_claim_mount:
-            backend.kube(['delete', 'pod', reader, '--wait=true'])
-            old = None
-    if not old:
-        backend.kube(['create', '-f', '-'], json.dumps(spec).encode())
+def _inspect_regular_file(path, *, read_bytes=False):
     try:
-        backend.kube(
-            ['wait', '--for=condition=Ready', 'pod/' + reader, '--timeout=120s'], timeout=125
-        )
-        yield (
-            [
-                'exec',
-                '-i',
-                reader,
-                '-c',
-                'reader',
-                '--',
-                *([IMAGE_BINARY, 'checkpoint'] if static else ['python3', '-I', '/opt/aidash/layer_checkpoint.py']),
-                action,
-                manifest,
-                str(int(time.time()) + READER_START_SECONDS),
-            ],
-            b'',
-        )
-    finally:
-        backend.kube(['delete', 'pod', reader, '--ignore-not-found', '--wait=true'])
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None, None
+    with os.fdopen(fd, 'rb') as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('checkpoint archive path is not a regular file')
+        # Preserve oversized markers as opaque chunks without parsing them.
+        if read_bytes and info.st_size <= 1 << 20:
+            raw = source.read((1 << 20) + 1)
+            return {'digest': hashlib.sha256(raw).hexdigest(), 'bytes': len(raw)}, raw
+        digest_hex = hashlib.file_digest(source, 'sha256').hexdigest()
+        return {'digest': digest_hex, 'bytes': info.st_size}, None
+
+
+def inspect_archive_state(directory, layer_id, stint):
+    try:
+        info = directory.lstat()
+    except FileNotFoundError:
+        return {'data': None, 'marker': None, 'verified': False, 'versions': None}
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError('invalid checkpoints directory')
+    data, _ = _inspect_regular_file(directory / (stint + '.tar'))
+    marker, raw_marker = _inspect_regular_file(directory / (stint + '.json'), read_bytes=True)
+    verified = False
+    versions = None
+    if data is not None and marker is not None and raw_marker is not None:
+        try:
+            parsed = json.loads(raw_marker.decode('utf-8'))
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            parsed = None
+        if isinstance(parsed, dict) and 'versions' in parsed:
+            try:
+                versions = _parse_versions(parsed['versions'])
+            except ValueError:
+                parsed = None
+                versions = None
+        if (isinstance(parsed, dict)
+                and parsed.get('local') is True
+                and type(parsed.get('bytes')) is int
+                and parsed['bytes'] == data['bytes']
+                and isinstance(parsed.get('digest'), str)
+                and parsed['digest'] == data['digest']
+                and parsed.get('layer_id') == layer_id
+                and parsed.get('stint_id') == stint):
+            verified = True
+        else:
+            versions = None
+    return {'data': data, 'marker': marker, 'verified': verified, 'versions': versions}
+
+
+def read_archive_chunk(target, offset, limit):
+    """One base64 chunk of a checkpoint file, never following a link."""
+    fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, 'rb') as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('checkpoint path is not a regular file')
+        if type(offset) is not int or not 0 <= offset <= info.st_size:
+            raise ValueError('invalid checkpoint offset')
+        if type(limit) is not int or not 1 <= limit <= 1 << 20:
+            raise ValueError('invalid checkpoint chunk size')
+        source.seek(offset)
+        return base64.b64encode(source.read(limit)).decode('ascii')
+
+
+def manifest_page(data, offset):
+    """Return upper entries and immutable byte ranges in the verified snapshot."""
+    if type(offset) is not int or not 0 <= offset <= data.stat().st_size:
+        raise ValueError('invalid snapshot offset')
+    entries = []
+    with data.open('rb') as source:
+        source.seek(offset)
+        if not source.read(512).strip(b'\0'):
+            return {'entries': [], 'next': None}
+        source.seek(offset)
+        # A page always starts at the first header (including PAX extensions).
+        with tarfile.open(fileobj=source, mode='r:') as tar:
+            for member in tar:
+                path = member.name.removeprefix('./')
+                if path == '.':
+                    continue
+                if not path or any(p in ('', '.', '..') for p in path.split('/')):
+                    raise ValueError('invalid layer member path')
+                entry = {'path': path}
+                if member.isfile():
+                    entry.update(kind='file', size=member.size, offset=member.offset_data)
+                elif member.islnk() and 'AIDASH.file_offset' in member.pax_headers:
+                    pos = int(member.pax_headers['AIDASH.file_offset'])
+                    size = int(member.pax_headers['AIDASH.file_size'])
+                    if not 0 <= pos <= pos + size <= member.offset:
+                        raise ValueError('invalid hard link snapshot range')
+                    entry.update(kind='file', offset=pos, size=size)
+                elif member.ischr() and (member.devmajor, member.devminor) == (0, 0):
+                    entry['kind'] = 'deleted'
+                elif member.isdir():
+                    opaque = any(member.pax_headers.get('AIDASH.xattr.' + prefix + '.overlay.opaque') == 'eQ=='
+                                 for prefix in ('trusted', 'user'))
+                    entry['kind'] = 'opaque' if opaque else 'directory'
+                else:
+                    entry['kind'] = 'unsupported'
+                entry['metadata'] = {
+                    'mode': member.mode, 'uid': member.uid, 'gid': member.gid,
+                    'ctime_ns': int(member.pax_headers.get('AIDASH.ctime_ns', '0')) or None,
+                    'mtime': member.mtime, 'symlink': member.linkname if member.issym() else None,
+                    'hardlink': member.linkname.removeprefix('./') if member.islnk() else None,
+                    'fifo': member.isfifo(),
+                    'xattrs': {key.removeprefix('AIDASH.xattr.'): val for key, val in member.pax_headers.items()
+                               if key.startswith('AIDASH.xattr.user.') and not key.startswith('AIDASH.xattr.user.overlay.')},
+                }
+                entries.append(entry)
+                if len(entries) == 512:
+                    return {'entries': entries, 'next': tar.offset}
+    return {'entries': entries, 'next': None}
 
 
 REGENERABLE = frozenset(('node_modules', 'target', '.venv', '__pycache__', 'dist', 'build', '.cache'))
@@ -400,214 +347,6 @@ def prune_layer(volume, receipt):
         visit(upper, '')
     finally:
         os.close(upper)
-
-
-def offline_operation(controller, route, request):
-    from control import scratch_resource_name
-    from execution_pod import ExecutionPodError
-
-    backend = controller.backend
-    binding = backend.binding
-    action = 'prune-layer' if route == '/v2/layer/prune' else 'usage-layer'
-    if route == '/v2/layer/prune':
-        if 'confirm_missing' in request and type(request['confirm_missing']) is not bool:
-            raise ValueError('invalid confirm_missing flag')
-        if request.get('confirm_missing') is True:
-            allowed_keys = {'confirm_missing', 'scratch_space_id', '_expected_pod_names'}
-            if 'digest' in request or set(request) - allowed_keys:
-                raise ValueError('confirm_missing request must not include digest or extra fields')
-            pods = backend.kube_json(['get', 'pods', '-o', 'json'])
-            meta_list = (pods.get('metadata') or {}) if isinstance(pods, dict) else {}
-            if (not isinstance(pods, dict)
-                    or not isinstance(pods.get('items'), list)
-                    or meta_list.get('continue')
-                    or meta_list.get('remainingItemCount')):
-                raise RuntimeError('incomplete Task Pod list during confirm_missing')
-            claim_name = controller.config['claim_name']
-            expected_names = set(
-                request.get('_expected_pod_names') or (scratch_resource_name(request['scratch_space_id']),)
-            )
-            if any(_pod_uses_layer(pod, claim_name, binding['layer_id'], expected_names) for pod in pods['items']):
-                raise ValueError('Task Layer still has a Pod or reader using its volume')
-            if controller._get('pod', scratch_resource_name(request['scratch_space_id'])):
-                raise ValueError('Task Pod must stop before pruning')
-            claim = controller._get('pvc', claim_name)
-            if claim is None:
-                raise ExecutionPodError('layer_gone', 'Task Layer volume no longer exists')
-            raise ExecutionPodError('layer_present', 'Task Layer volume still exists')
-    ident = str(uuid5(UUID(binding['layer_id']), action + str(binding['task_generation'])))
-    try:
-        return _offline_operation(controller, backend, action, ident, request)
-    except Exception as error:
-        # The volume is gone, so it holds no bytes; usage is zero rather than stale.
-        if action == 'usage-layer' and isinstance(error, ExecutionPodError) and error.code == 'layer_gone':
-            return {'bytes': 0}
-        raise
-
-
-def _offline_operation(controller, backend, action, ident, request):
-    from control import scratch_resource_name
-    from base_transfer import active_transfer
-    from node_cache import digest
-
-    binding = backend.binding
-    name = scratch_resource_name(request['scratch_space_id'])
-    with archive_command(controller, name, ident, action) as (args, _):
-        if action == 'prune-layer':
-            folder = backend.runner.task_pods.staging(binding)
-            with active_transfer(folder), (folder / digest(request['digest'])).open('rb') as receipt:
-                result = subprocess.run(backend.command + args, env=backend.environment,
-                                        stdin=receipt, capture_output=True, timeout=1800, check=True)
-        else:
-            result = subprocess.run(backend.command + args, env=backend.environment,
-                                    capture_output=True, timeout=60, check=True)
-    return json.loads(result.stdout)
-
-
-def never_bound(backend, claim):
-    """A Pending first consumer has no upper to archive.
-
-    Kubernetes marks a claim bind-completed once it binds and never unmarks
-    it; a claim that lost its volume is Lost, not Pending.
-    """
-    meta = claim.get('metadata') or {}
-    labels = meta.get('labels') or {}
-    binding = backend.binding
-    return not (claim.get('status', {}).get('phase') != 'Pending'
-                or claim.get('spec', {}).get('volumeName')
-                or meta.get('deletionTimestamp')
-                or 'pv.kubernetes.io/bind-completed' in (meta.get('annotations') or {})
-                or labels.get('aidash.run/task-layer') != binding['layer_id']
-                or labels.get('aidash.run/scratch-space') != binding['scratch_space_id'])
-
-
-def checkpoint(controller, route, request):
-    """The Task Layer routes the execution controller serves: prune, usage and quiesce."""
-    if route in ('/v2/layer/prune', '/v2/layer/usage'):
-        return offline_operation(controller, route, request)
-    if route == '/v2/layer/quiesce':
-        space = request['scratch_space_id']
-        now = time.time()
-        with controller._space_lock(space):
-            controller._ensure_journal_index()
-            with controller.lock:
-                active = controller.foreground_jobs.get(space, 0)
-                viewed = any(end > now for end in controller.viewers.get(space, {}).values())
-            if active or viewed or controller._background_hold(space, now):
-                return {'quiescent': False}
-            controller.stop(space, reason='stint_rebase')
-            return {'quiescent': True}
-    raise ValueError('unknown Task Layer route')
-
-
-STREAM_CHUNK = 1 << 20
-STREAM_SECONDS = 1800
-
-
-def empty_archive():
-    """What `archive` writes for an upper that was never created."""
-    buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode='w|', format=tarfile.PAX_FORMAT):
-        pass
-    return buffer.getvalue()
-
-
-class ArchiveStream:
-    """A Task Layer archive the Runner sends as it reads it, never staging a copy (#1731).
-
-    `chunks` yields the archive bytes and raises if the read fails after the
-    first byte; the response then ends without its last chunk, so the server
-    never takes a cut archive for a whole one.
-    """
-
-    content_type = 'application/x-tar'
-
-    def __init__(self, chunks, stack=None):
-        self.chunks = chunks
-        self._stack = stack
-
-    def close(self):
-        close = getattr(self.chunks, 'close', None)
-        try:
-            if close is not None:
-                close()
-        finally:
-            # Closing an unstarted generator skips its finally block.
-            if self._stack is not None:
-                self._stack.close()
-
-
-def stream_archive(controller, name, ident):
-    """Open the archive of the Task Layer upper; every refusal comes before the first byte."""
-    from contextlib import ExitStack
-    import threading
-    from execution_pod import ExecutionPodError
-
-    backend = controller.backend
-    claim = controller._get('pvc', controller.config['claim_name'])
-    if claim is None or (claim.get('metadata') or {}).get('deletionTimestamp'):
-        raise ExecutionPodError('layer_gone', 'Task Layer volume no longer exists')
-    if not claim.get('spec', {}).get('volumeName'):
-        if never_bound(backend, claim):
-            # Leave WaitForFirstConsumer intact for the next Pod to bind.
-            return ArchiveStream(iter([empty_archive()]))
-        raise ValueError('Task Layer volume unavailable')
-    verify_claim(controller, claim)
-    stack = ExitStack()
-    try:
-        args, bundle = stack.enter_context(archive_command(controller, name, ident))
-        errors = stack.enter_context(tempfile.TemporaryFile())
-        process = subprocess.Popen(backend.command + args, env=backend.environment,
-                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors)
-        stack.callback(process.stdout.close)
-        stack.callback(process.wait)
-        stack.callback(process.kill)
-        timer = threading.Timer(STREAM_SECONDS, process.kill)
-        timer.daemon = True
-        timer.start()
-        stack.callback(timer.cancel)
-
-        def feed():
-            try:
-                process.stdin.write(bundle or b'')
-            except OSError:
-                pass
-            finally:
-                try:
-                    process.stdin.close()
-                except OSError:
-                    pass
-
-        threading.Thread(target=feed, daemon=True, name='layer-archive-input').start()
-
-        def failed():
-            errors.seek(0)
-            detail = errors.read()[-2000:].decode(errors='replace').strip()
-            return RuntimeError('Task Layer archive read failed (exit %s)%s' % (
-                process.returncode, ': ' + detail if detail else ''))
-
-        first = process.stdout.read1(STREAM_CHUNK)
-        if not first:
-            process.wait()
-            raise failed()
-    except BaseException:
-        stack.close()
-        raise
-
-    def chunks():
-        try:
-            yield first
-            while True:
-                data = process.stdout.read1(STREAM_CHUNK)
-                if not data:
-                    break
-                yield data
-            if process.wait() != 0:
-                raise failed()
-        finally:
-            stack.close()
-
-    return ArchiveStream(chunks(), stack)
 
 
 if __name__ == '__main__':

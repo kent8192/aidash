@@ -30,8 +30,7 @@ pub const PAGE_IMAGE_DPI: u32 = 150;
 pub const PAGE_SECONDS: u64 = 30;
 /// Added to a document operation's time for opening the document and reading
 /// its outline once the sandbox runs. The Runner allows the same value
-/// (`DOCUMENT_START_SECONDS` in runner/control.py) and bounds sandbox start-up
-/// separately, so the operation's time follows its pages only.
+/// and bounds sandbox start-up separately, so only page processing counts.
 pub const DOCUMENT_START_SECONDS: u64 = 120;
 /// Time kept back from the operation's time for the extractor to write its
 /// summary after its own budget ends, so pages it had no time for are named

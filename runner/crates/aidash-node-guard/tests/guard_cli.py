@@ -1,4 +1,4 @@
-"""Exercise stdin, host commands, filesystem and Python Runner as separate processes."""
+"""Exercise stdin, host commands, filesystem as separate processes."""
 import hashlib
 import json
 import os
@@ -9,10 +9,6 @@ import tempfile
 import time
 import unittest
 import uuid
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
-from control import Runner
-import base_transfer
 
 BINARY = os.environ['AIDASH_NODE_GUARD_BINARY']
 
@@ -58,11 +54,16 @@ esac
                           AIDASH_GUARD_LEGACY_STATE=str(root / 'old'),
                           AIDASH_KUBELET_PODS=str(root), AIDASH_RUNSC_ROOT=str(root),
                           AIDASH_CTR_BINARY=str(root / 'ctr'), AIDASH_RUNSC_BINARY=str(root / 'runsc'))
-        self.runner = object.__new__(Runner)
-        self.runner.config = {'node_guard': ['must-use-native']}
 
     def call(self, action, **kwargs):
-        return self.runner.guard(self.record, action, **kwargs)
+        request = dict(self.record, action=action)
+        request.update(kwargs)
+        result = subprocess.run([BINARY], input=json.dumps(request).encode(),
+                                capture_output=True, timeout=45)
+        value = json.loads(result.stdout)
+        if result.returncode:
+            raise RuntimeError(value['error'])
+        return value
 
     def test_lifecycle(self):
         self.assertEqual(self.call('validate')['status'], 'running')
@@ -93,24 +94,19 @@ esac
         for key, bad in [('image', 'other'), ('container_id', '-'+self.cid), ('pod_uid', '../'),
                          ('area_id', 'x'), ('epoch', True), ('image', 'image; false')]:
             with self.assertRaises(RuntimeError):
-                self.runner.guard(dict(self.record, **{key: bad}), 'validate')
+                self.call('validate', **{key: bad})
 
     def test_stream_from_runner(self):
         blob = b'payload' * 200000
         checksum = hashlib.sha256(blob).hexdigest()
         manifest = json.dumps({'dir/item': checksum}).encode()
         version = hashlib.sha256(manifest).hexdigest()
-        (self.root / checksum).write_bytes(blob)
-        (self.root / version).write_bytes(manifest)
         cache = self.root / 'cache'
-        self.runner.environment = dict(os.environ, AIDASH_NODE_CACHE=str(cache),
-                                       AIDASH_NODE_CACHE_BYTES=str(32 << 20))
-        args, native = base_transfer.guard_command([], ['legacy'], 'node-cache',
-                                                   self.runner.environment)
-        self.assertTrue(native)
+        env = dict(os.environ, AIDASH_NODE_CACHE=str(cache), AIDASH_NODE_CACHE_BYTES=str(32 << 20))
+        header = dict(space=self.area, version=version, manifest_bytes=len(manifest))
+        frame = json.dumps(header).encode() + b'\n' + manifest + len(blob).to_bytes(8, 'big') + blob
         for _ in range(2):
-            base_transfer.send_version(self.runner, args, dict(space=self.area, version=version),
-                                       self.root)
+            subprocess.run([BINARY, 'node-cache', 'space'], env=env, input=frame, check=True)
             self.assertEqual((cache / 'spaces' / self.area / version / 'work/dir/item').read_bytes(), blob)
 
     def test_result_budget(self):

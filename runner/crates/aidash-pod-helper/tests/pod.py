@@ -5,6 +5,7 @@ at /scratch-system/scratch and python:3.13-slim with networking disabled.
 """
 import base64
 import hashlib
+import hmac
 import json
 import sys
 from pathlib import Path
@@ -14,9 +15,17 @@ import subprocess
 import time
 import uuid
 
-from execution_pod import verify_adopted_result
 from helper_protocol import validate_manifest
-from files_v2 import FileService
+
+
+def verify_adopted_result(result, key):
+    auth = result.get('auth')
+    if not isinstance(auth, str):
+        return False
+    payload = {k: v for k, v in result.items() if k != 'auth'}
+    canonical = json.dumps(payload, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()
+    expected = hmac.new(key, canonical, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(auth, expected)
 
 state = Path('/scratch-system')
 root = state / 'image-root/rootfs'
@@ -60,7 +69,6 @@ def files(op, **q):
 
 
 def test_files():
-    service = FileService(scratch, state / 'file-writes')
     assert scratch.stat().st_dev != state.stat().st_dev
     dest = scratch / 'sample'
     dest.write_bytes(b'original')
@@ -75,43 +83,40 @@ def test_files():
     (scratch / '.gitignore').write_text('*.log\n')
     (scratch / 'ignored.log').write_text('abc')
     (scratch / 'kept.log').write_text('abc')
-    for op, request in [('read', dict(path='sample', offset=2, limit=3)),
-                        ('usage', {}),
-                        ('manifest', dict(ignore_files=['.gitignore'], include=['kept.log'], exclude=[])),
-                        ('search', dict(path='.', glob='s*', pattern='^a(?=bc)', regex=True, max_results=1))]:
-        expected = getattr(service, op)(request)
-        assert files(op, **request) == {'result': expected}, op
-        if op == 'search':
-            assert expected['next'] == {'path': 'sample', 'line': 1}
-            request.update(after=expected['next'], regex=False, pattern='abc')
-            assert files(op, **request)['result'] == service.search(request)
+    read_res = files('read', path='sample', offset=2, limit=3)['result']
+    assert base64.b64decode(read_res['data']) == b'c\na'
+    assert files('usage')['result']['files'] >= 1
+    manifest_res = files('manifest', ignore_files=['.gitignore'], include=['kept.log'], exclude=[])['result']
+    manifest_paths = {entry['path'] for entry in manifest_res['files']}
+    assert 'kept.log' in manifest_paths and 'ignored.log' not in manifest_paths
+    search_res = files('search', path='.', glob='s*', pattern='^a(?=bc)', regex=True, max_results=1)['result']
+    assert search_res['next'] == {'path': 'sample', 'line': 1}
     patch = dict(claim_id=str(uuid.uuid4()), run_id='東京', apply=True,
                  patch='*** Begin Patch\n*** Update File: sample\n@@\n-abc\n+new\n*** End Patch')
     assert files('patch', **patch, dry_run=True)['result']['changed'] == ['sample']
     assert dest.read_bytes() == b'abc\nabc\n'
-    assert files('patch', **patch)['result'] == service.patch(dict(patch, apply=False))
+    assert files('patch', **patch)['result']['changed'] == ['sample']
     assert dest.read_bytes() == b'new\nabc\n'
     assert files('patch', **dict(patch, apply=False))['result']['changed'] == ['sample']
     assert files('patch', **dict(patch, claim_id=str(uuid.uuid4()), patch=patch['patch'].replace(
         'sample', 'alias/a')))['error']['code'] == 'invalid_path'
-    # Split a Japanese character across the 131076-byte search buffer boundary and compare both pages.
+    # Split a Japanese character across the 131076-byte search buffer boundary and verify both pages.
     jp_file = scratch / 'boundary.txt'
     jp_file.write_bytes(b'a' * 131075 + 'あ\n目標1\n目標2\n'.encode())
     first_query = dict(path='boundary.txt', pattern='目標', regex=False, max_results=1)
-    first_expected = service.search(first_query)
     first_actual = files('search', **first_query)['result']
-    assert first_actual == first_expected
+    assert len(first_actual['matches']) == 1 and '目標1' in first_actual['matches'][0]['text']
     second_query = dict(first_query, after=first_actual['next'])
-    assert files('search', **second_query)['result'] == service.search(second_query)
+    second_actual = files('search', **second_query)['result']
+    assert len(second_actual['matches']) == 1 and '目標2' in second_actual['matches'][0]['text']
     jp_file.unlink()
-    # Non-ASCII patch over 2 MiB on the wire when JSON-escaped must apply identically across ABIs.
+    # Non-ASCII patch over 2 MiB on the wire when JSON-escaped must apply cleanly.
     big_text = 'あ' * 400_000
     big_patch = dict(claim_id=str(uuid.uuid4()), run_id='東京', apply=True,
                      patch=f'*** Begin Patch\n*** Add File: big.txt\n+{big_text}\n*** End Patch')
     assert len(json.dumps(big_patch).encode()) > 2 * 1048576
     assert files('patch', **big_patch)['result'] == {'changed': ['big.txt']}
     assert (scratch / 'big.txt').read_text() == big_text + '\n'
-    assert service.patch(dict(big_patch, apply=False)) == {'changed': ['big.txt']}
     assert files('patch', **dict(big_patch, apply=False))['result'] == {'changed': ['big.txt']}
     (scratch / 'big.txt').unlink()
     thread = str(uuid.uuid4())

@@ -112,8 +112,8 @@ class AppImageTests(unittest.TestCase):
     def test_sandbox_with_another_probe_contract_is_rejected_before_build(self):
         # The trusted Runner refuses any other evidence contract at startup, so an
         # older source would leave the Environment gated after a full rollout.
-        self.assertIn(f'PROBE_PROTOCOL = "{images.SANDBOX_PROBE_PROTOCOL}"',
-                      (images.ROOT / "runner/control.py").read_text())
+        self.assertIn(f'report["protocol"] == "{images.SANDBOX_PROBE_PROTOCOL}"',
+                      (images.ROOT / "runner/crates/aidash-runner/src/admission.rs").read_text())
         (self.source / "runner").mkdir()
         for content in (None, "report = {}\n", 'PROTOCOL = "aidash-admission-probe/1"\n'):
             with self.subTest(content=content):

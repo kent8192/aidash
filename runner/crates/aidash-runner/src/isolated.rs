@@ -53,6 +53,23 @@ fn settlement_hooks() -> &'static std::sync::Mutex<std::collections::HashMap<Uui
 }
 
 #[cfg(test)]
+fn verify_hooks() -> &'static std::sync::Mutex<std::collections::HashMap<Uuid, SettlementHook>> {
+	static HOOKS: std::sync::OnceLock<
+		std::sync::Mutex<std::collections::HashMap<Uuid, SettlementHook>>,
+	> = std::sync::OnceLock::new();
+	HOOKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(test)]
+async fn maybe_pause_during_verify(op: Uuid) {
+	let hook = verify_hooks().lock().unwrap().remove(&op);
+	if let Some((entered, release)) = hook {
+		let _ = entered.send(());
+		let _ = release.await;
+	}
+}
+
+#[cfg(test)]
 async fn maybe_pause_before_final_lock(op: Uuid) {
 	let hook = settlement_hooks().lock().unwrap().remove(&op);
 	if let Some((entered, release)) = hook {
@@ -532,7 +549,10 @@ impl Controller {
 					continue;
 				}
 				let mut record = read(&path)?;
-				if matches!(record["status"].as_str(), Some("running" | "cancelling")) {
+				if matches!(
+					record["status"].as_str(),
+					Some("verifying" | "running" | "cancelling")
+				) {
 					let retired = if let Some(op) = record["operation_id"]
 						.as_str()
 						.and_then(|s| Uuid::parse_str(s).ok())
@@ -810,7 +830,7 @@ impl Controller {
 				initial
 			};
 
-			let mut ready_to_run = false;
+			let mut needs_verify = false;
 			if record["status"] == "awaiting_files"
 				&& let Some((offset, data)) = parsed_chunk
 			{
@@ -825,28 +845,69 @@ impl Controller {
 					}
 				})?;
 				if offset + data.len() as u64 == input_size {
-					if let Err(err) = verify_input_digest(&input_path, input_size, &input_digest) {
-						record["status"] = json!("cancelled");
-						record["cancel"] = json!(true);
-						record["termination_confirmed"] = json!(true);
-						record["stdout"] = json!("");
-						record["truncated"] = json!(false);
-						record["files"] = json!([]);
-						record["error"] = V::Null;
-						record["completed_at"] = json!(now());
-						record["result_digest"] = json!(result_digest(&record));
-						persist(&record_path, &record)?;
-						self.drop_isolated_files(op);
-						return Err(err);
-					}
-					record["status"] = json!("running");
+					// Claim the staged input under lock, then verify its SHA-256
+					// outside `isolated_lock` so unrelated cancels/reads/ACKs proceed.
+					record["status"] = json!("verifying");
 					persist(&record_path, &record)?;
-					ready_to_run = true;
+					needs_verify = true;
 				}
 			}
-			if !ready_to_run {
+			if !needs_verify {
 				return json_reply(receipt(&record)?);
 			}
+		}
+
+		#[cfg(test)]
+		maybe_pause_during_verify(op).await;
+
+		let verify_path = input_path.clone();
+		let verify_digest = input_digest.clone();
+		let verified = tokio::task::spawn_blocking(move || {
+			verify_input_digest(&verify_path, input_size, &verify_digest)
+		})
+		.await
+		.map_err(|_| unavailable())?;
+
+		{
+			let _guard = self.isolated_lock.lock().await;
+			let mut record = read(&record_path).map_err(|_| unavailable())?;
+			if record["cancel"] == true {
+				if record["status"] == "cancelled" && record["termination_confirmed"] == true {
+					return json_reply(receipt(&record)?);
+				}
+				self.drop_isolated_files(op);
+				record["status"] = json!("cancelled");
+				record["termination_confirmed"] = json!(true);
+				record["writer_frozen"] = json!(false);
+				record["stdout"] = json!("");
+				record["truncated"] = json!(false);
+				record["files"] = json!([]);
+				record["error"] = V::Null;
+				record["completed_at"] = json!(now());
+				record["result_digest"] = json!(result_digest(&record));
+				persist(&record_path, &record)?;
+				return json_reply(receipt(&record)?);
+			}
+			if let Err(err) = verified {
+				record["status"] = json!("cancelled");
+				record["cancel"] = json!(true);
+				record["termination_confirmed"] = json!(true);
+				record["writer_frozen"] = json!(false);
+				record["stdout"] = json!("");
+				record["truncated"] = json!(false);
+				record["files"] = json!([]);
+				record["error"] = V::Null;
+				record["completed_at"] = json!(now());
+				record["result_digest"] = json!(result_digest(&record));
+				persist(&record_path, &record)?;
+				self.drop_isolated_files(op);
+				return Err(err);
+			}
+			if record["status"] != "verifying" {
+				return json_reply(receipt(&record)?);
+			}
+			record["status"] = json!("running");
+			persist(&record_path, &record)?;
 		}
 
 		let exec_profile = if let Some((args, outputs, output_bytes, disk_bytes)) = doc_spec {
@@ -1085,7 +1146,10 @@ impl Controller {
 						let qpath = root.join(format!("query-{op}.json"));
 						if let Ok(mut q) = read(&qpath) {
 							q["cancel"] = json!(true);
-							if matches!(q["status"].as_str(), Some("awaiting_files" | "running")) {
+							if matches!(
+								q["status"].as_str(),
+								Some("awaiting_files" | "verifying" | "running")
+							) {
 								q["status"] = json!("cancelling");
 							}
 							persist(&qpath, &q)?;
@@ -1108,7 +1172,7 @@ impl Controller {
 						q["termination_confirmed"] = json!(true);
 						if matches!(
 							q["status"].as_str(),
-							Some("awaiting_files" | "running" | "cancelling")
+							Some("awaiting_files" | "verifying" | "running" | "cancelling")
 						) {
 							q["status"] = json!("cancelled");
 						}
@@ -1225,7 +1289,7 @@ impl Controller {
 							record["cancel"] = json!(true);
 							if matches!(
 								record["status"].as_str(),
-								Some("awaiting_files" | "running")
+								Some("awaiting_files" | "verifying" | "running")
 							) {
 								record["status"] = json!("cancelling");
 							}
@@ -1576,5 +1640,161 @@ mod tests {
 			response_json(controller.isolated(&get_req, Bytes::new()).await.unwrap()).await;
 		assert_eq!(get_status, StatusCode::OK);
 		assert_eq!(get_receipt, cancel_receipt);
+	}
+
+	#[tokio::test]
+	async fn verify_input_digest_runs_outside_isolated_lock_and_fences_cancel() {
+		let root = tempfile::tempdir().unwrap();
+		let kube = RaceKube::default();
+		let cfg = json!({
+			"runtime_class": "runsc",
+			"image": "runner",
+			"node_guard": {"namespace": "guard", "selector": "app=node-guard"},
+			"cpu": 2,
+			"host_tasks": 512,
+			"processes": 128,
+			"memory_bytes": 2147483648_u64,
+			"working_bytes": 4096,
+			"temporary_bytes": 4096,
+			"output_bytes": 4096,
+		});
+		let controller = Arc::new(Controller::new(
+			Arc::new(kube.clone()),
+			root.path().into(),
+			cfg,
+		));
+		controller.initialize().await.unwrap();
+
+		let op_a = Uuid::new_v4();
+		let payload_a = vec![b'X'; 8192];
+		let body_a = json!({
+			"profile": "document",
+			"operation_id": op_a,
+			"usage_tenant": "tenant",
+			"seconds": 30,
+			"output_bytes": 1024,
+			"disk_bytes": 2048,
+			"operation": {"kind": "extract", "mode": "count"},
+			"input": {
+				"path": "original",
+				"size": payload_a.len(),
+				"digest": hex::encode(Sha256::digest(&payload_a)),
+			},
+			"chunk": {"offset": 0, "data": STANDARD.encode(&payload_a)},
+		});
+
+		let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+		let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+		verify_hooks()
+			.lock()
+			.unwrap()
+			.insert(op_a, (entered_tx, release_rx));
+
+		let ctrl_a = Arc::clone(&controller);
+		let worker_a = tokio::spawn(async move {
+			let resp = ctrl_a.submit_isolated(body_a, None).await.unwrap();
+			response_json(resp).await
+		});
+
+		// Wait until job A is parked in full-file digest verification outside isolated_lock.
+		entered_rx.await.unwrap();
+
+		// Unrelated job B can stage, cancel, and ACK while job A is verifying!
+		let op_b = Uuid::new_v4();
+		let payload_b = b"unrelated-doc";
+		let body_b = json!({
+			"profile": "document",
+			"operation_id": op_b,
+			"usage_tenant": "tenant",
+			"seconds": 30,
+			"output_bytes": 1024,
+			"disk_bytes": 2048,
+			"operation": {"kind": "extract", "mode": "count"},
+			"input": {
+				"path": "original",
+				"size": payload_b.len(),
+				"digest": hex::encode(Sha256::digest(payload_b)),
+			},
+			"chunk": {"offset": 0, "data": STANDARD.encode(&payload_b[..4])},
+		});
+		let (b_stage_status, b_stage) = tokio::time::timeout(Duration::from_secs(3), async {
+			response_json(controller.submit_isolated(body_b, None).await.unwrap()).await
+		})
+		.await
+		.expect("unrelated job blocked by job A digest verification");
+		assert_eq!(b_stage_status, StatusCode::OK);
+		assert_eq!(b_stage["status"], "awaiting_files");
+
+		let cancel_b_req = axum::http::Request::builder()
+			.method(Method::POST)
+			.uri(format!("/v2/document-jobs/{op_b}/cancel"))
+			.body(())
+			.unwrap()
+			.into_parts()
+			.0;
+		let (b_cancel_status, b_cancel) = tokio::time::timeout(Duration::from_secs(3), async {
+			response_json(
+				controller
+					.isolated(&cancel_b_req, Bytes::from_static(b"{}"))
+					.await
+					.unwrap(),
+			)
+			.await
+		})
+		.await
+		.expect("unrelated cancel blocked by job A digest verification");
+		assert_eq!(b_cancel_status, StatusCode::OK);
+		assert_eq!(b_cancel["status"], "cancelled");
+		assert_eq!(b_cancel["termination_confirmed"], true);
+
+		let ack_b_req = axum::http::Request::builder()
+			.method(Method::POST)
+			.uri(format!("/v2/document-jobs/{op_b}/ack"))
+			.body(())
+			.unwrap()
+			.into_parts()
+			.0;
+		let ack_b_body =
+			Bytes::from(json!({"result_digest": b_cancel["result_digest"]}).to_string());
+		let (b_ack_status, b_ack) = tokio::time::timeout(Duration::from_secs(3), async {
+			response_json(controller.isolated(&ack_b_req, ack_b_body).await.unwrap()).await
+		})
+		.await
+		.expect("unrelated ACK blocked by job A digest verification");
+		assert_eq!(b_ack_status, StatusCode::OK);
+		assert_eq!(b_ack["acknowledged"], true);
+
+		// Cancel job A while its verifier is still parked.
+		let cancel_a_req = axum::http::Request::builder()
+			.method(Method::POST)
+			.uri(format!("/v2/document-jobs/{op_a}/cancel"))
+			.body(())
+			.unwrap()
+			.into_parts()
+			.0;
+		let (a_cancel_status, a_cancel) = response_json(
+			controller
+				.isolated(&cancel_a_req, Bytes::from_static(b"{}"))
+				.await
+				.unwrap(),
+		)
+		.await;
+		assert_eq!(a_cancel_status, StatusCode::OK);
+		assert_eq!(a_cancel["status"], "cancelled");
+		assert_eq!(a_cancel["termination_confirmed"], true);
+
+		// Resume job A's verifier: it must NOT dispatch a Pod and must preserve the cancelled receipt.
+		let _ = release_tx.send(());
+		let (a_worker_status, a_worker) = worker_a.await.unwrap();
+		assert_eq!(a_worker_status, StatusCode::OK);
+		assert_eq!(a_worker, a_cancel);
+		assert!(
+			!kube
+				.pods
+				.lock()
+				.unwrap()
+				.contains_key(&format!("operation-{op_a}")),
+			"cancelled job must not dispatch after paused verification"
+		);
 	}
 }

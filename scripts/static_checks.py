@@ -416,18 +416,22 @@ def check_markers(root):
 
 
 def check_runner_codes(root):
-    """Every literal Runner refusal must hit an exhaustively classified Rust variant."""
+    """Every Runner refusal must have a typed wire mapping (ADR 0236)."""
     contract = root / "crates/aidash-runner-protocol/src/error.rs"
-    known = set(re.findall(r'"([a-z_0-9]+)"\s*=> Self::', contract.read_text()))
+    mapping = dict(re.findall(r'"([a-z_0-9]+)"\s*=> Self::(\w+)', contract.read_text()))
     errors = []
-    for path in sorted((root / "runner").glob("*.py")):
-        if path.name.startswith("test"):
-            continue
-        for node in ast.walk(ast.parse(path.read_text())):
-            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                    and node.func.id in {"ExecutionPodError", "PodStartupWait"} and node.args
-                    and isinstance(node.args[0], ast.Constant) and node.args[0].value not in known):
-                errors.append(f"{path.relative_to(root)}:{node.lineno}: classify the Runner code {node.args[0].value!r}")
+    source = root / "runner/crates/aidash-runner/src"
+    for path in sorted(source.rglob("*.rs")):
+        text = path.read_text()
+        for match in re.finditer(r'\bfail\(\s*"([^"]+)"', text):
+            if match[1] not in mapping:
+                line = text.count("\n", 0, match.start()) + 1
+                errors.append(f"{path.relative_to(root)}:{line}: classify the Runner code {match[1]}")
+        for match in re.finditer(r'\b(?:Code|ExecutionPodErrorCode)::(\w+)', text):
+            variant = match[1]
+            if variant not in mapping.values():
+                line = text.count("\n", 0, match.start()) + 1
+                errors.append(f"{path.relative_to(root)}:{line}: classify the Runner code {variant}")
     return errors
 
 
@@ -548,32 +552,26 @@ def check_lifecycle_seam(root):
 
 
 def check_runner_identity(root):
-    """A Runner request digest must leave out the Run Credential (#1822).
-
-    The server issues a new Run Credential for each send, so a resend after a
-    lost reply differs only there. Hashing the whole request turned such a
-    resend into `command_conflict` and a failed command. A function that
-    reads `proxy_credential` from its request is checked; requests without
-    one may still bind every field.
-    """
+    """Rotated proxy credentials must not cause command conflicts on resend (#1822)."""
+    contract = root / "crates/aidash-runner-protocol/src/canonical.rs"
+    canonical = contract.read_text()
+    runner_canonical = root / "runner/crates/aidash-runner/src/canonical.rs"
+    runner_canonical_text = runner_canonical.read_text()
     errors = []
-    for path in sorted((root / "runner").glob("*.py")):
-        if path.name.startswith("test"):
-            continue
-        for function in ast.walk(ast.parse(path.read_text())):
-            if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)) or not any(
-                    isinstance(node, ast.Constant) and node.value == "proxy_credential" for node in ast.walk(function)):
-                continue
-            for digest in ast.walk(function):
-                if not (isinstance(digest, ast.Call) and isinstance(digest.func, ast.Attribute)
-                        and digest.func.attr.startswith("sha")):
-                    continue
-                for node in ast.walk(digest):
-                    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                            and node.func.attr == "dumps" and node.args
-                            and isinstance(node.args[0], ast.Name) and node.args[0].id == "request"):
-                        errors.append(f"{path.relative_to(root)}:{node.lineno}: digest a command with "
-                                      "request_identity(request); the Run Credential changes on every resend (#1822)")
+    for path, text, function, expression in (
+        (contract, canonical, "request_wire", r'excluding\(\s*\w+,\s*"proxy_credential",\s*true\s*\)'),
+        (runner_canonical, runner_canonical_text, "request_identity", r'Sha256::digest\(\s*request_wire\('),
+    ):
+        body = re.search(rf"fn {function}\b[^{{]*{{([^}}]*)}}", text)
+        if not body or not re.search(expression, body[1]):
+            errors.append(f"{path.relative_to(root)}: exclude proxy_credential from {function} (#1822)")
+    source = root / "runner/crates/aidash-runner/src"
+    for name, function in (("execution_pod.rs", "submit_internal"), ("guest.rs", "python")):
+        path = source / name
+        text = path.read_text()
+        body = re.search(rf"(?ms)^([ \t]*)[^\n]*?\bfn {function}\(.*?^\1}}", text)
+        if not body or not re.search(r'let\s+\w+\s*=\s*request_identity\(', body[0]):
+            errors.append(f"{path.relative_to(root)}: digest a command with request_identity (#1822)")
     return errors
 
 

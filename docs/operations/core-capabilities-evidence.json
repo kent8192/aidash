@@ -394,7 +394,7 @@
           "source": "server/src/apps/execution/capabilities/services/limits.rs"
         }
       ],
-      "admission_probe": "runner/probe.py and runner/node_guard.py: executed in the pinned gVisor image; verify direct egress, metadata, host sockets, filesystem, non-root, resource ceilings and physical writer freeze/termination."
+      "admission_probe": "runner/probe.py and runner/crates/aidash-node-guard: executed in the pinned gVisor image; verify direct egress, metadata, host sockets, filesystem, non-root, resource ceilings and physical writer freeze/termination."
     },
     "AT18": {
       "description": "Runner startup, Shell, Python and package-build processes contain no inherited infrastructure/service secrets. Agent code cannot call the privileged runner control API or bypass egress policy.",
@@ -412,7 +412,7 @@
           "source": "server/src/apps/execution/capabilities/tests/core_capabilities/network.rs"
         }
       ],
-      "admission_probe": "runner/probe.py and runner/node_guard.py: executed in the pinned gVisor image; verify direct egress, metadata, host sockets, filesystem, non-root, resource ceilings and physical writer freeze/termination."
+      "admission_probe": "runner/probe.py and runner/crates/aidash-node-guard: executed in the pinned gVisor image; verify direct egress, metadata, host sockets, filesystem, non-root, resource ceilings and physical writer freeze/termination."
     },
     "AT19": {
       "description": "A permitted Agent-initiated share completes without unnecessary human approval and records explicit sender, recipient, files and authority. Denied disclosure/receipt is blocked.",

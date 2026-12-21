@@ -1,4 +1,5 @@
 //! Runner control HTTP boundary. Controllers own admission, journals and operation lifetimes.
+pub mod canonical;
 pub mod kube_transport;
 mod listener;
 pub mod telemetry;
@@ -16,6 +17,8 @@ use axum::{
 use serde::Serialize;
 use std::{collections::HashMap, sync::Arc};
 use uuid::Uuid;
+
+const SANDBOX_TOOLS: &str = "/opt/aidash/aidash-sandbox-tools";
 
 #[derive(Serialize)]
 pub struct Handshake {

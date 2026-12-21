@@ -22,17 +22,6 @@ def image_copy_sources(repository, source):
 def local_imports(module):
     """Local imports at startup and inside functions that run in the Pod."""
     tree = ast.parse((ROOT / (module + '.py')).read_text(encoding='utf-8'))
-    if module == 'execution_pod':
-        # The host builds manifests and controls the Pod. Class bodies and
-        # function defaults still execute when the Pod imports this module.
-        for node in tree.body:
-            if isinstance(node, ast.FunctionDef) and node.name == 'execution_manifests':
-                node.body = []
-            if isinstance(node, ast.ClassDef) and node.name == 'ExecutionPodController':
-                for method in node.body:
-                    if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        method.body = []
-
     names = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -42,10 +31,12 @@ def local_imports(module):
     return {name for name in names if (ROOT / (name + '.py')).is_file()}
 
 
+def helper_command(*args):
+    return ['python3', '-I', '-B', '-u', '-S', '/.aidash-helpers/network_probe.py', *args]
+
+
 class HelperBundleTest(unittest.TestCase):
     def test_import_every_streamed_module_in_isolation(self):
-        from execution_pod import helper_command
-
         _, frame = prepare_helper_exec(['exec', 'pod', '--', *helper_command('protocol')])
         # Load the shipped finder without invoking the Linux-only prctl entry point.
         program = (ROOT / 'helper_launcher.py').read_text(encoding='utf-8')
@@ -69,9 +60,6 @@ for name in sys.argv[1:]:
 
     @unittest.skipUnless(sys.platform == 'linux', 'requires Linux prctl')
     def test_stream_launches_helper_without_a_mounted_program(self):
-        from execution_pod import helper_command
-        from helper_protocol import HELPER_PROTOCOL
-
         def run(*args):
             command, bundle = prepare_helper_exec(
                 ['exec', 'pod', '-c', 'execution', '--', *helper_command(*args)]
@@ -85,9 +73,11 @@ for name in sys.argv[1:]:
             self.assertEqual(reply.returncode, 0, reply.stderr.decode())
             return json.loads(reply.stdout)
 
-        self.assertEqual(run('protocol')['version'], HELPER_PROTOCOL)
-        status = run('image-status', 'image@sha256:' + 'a' * 64)
-        self.assertIsInstance(status['image_changed'], bool)
+        targets = {key: {'address': '127.0.0.1', 'port': 1}
+                   for key in ('gateway', 'peer', 'node', 'metadata', 'internet')}
+        report = run('normal', json.dumps(targets))
+        self.assertEqual(set(report), {*targets, 'raw_sent'})
+        self.assertFalse(report['raw_sent'])
 
     def test_the_bundle_contains_every_local_module_it_imports(self):
         # A missing module fails only inside the Execution Pod, where the
@@ -106,7 +96,8 @@ for name in sys.argv[1:]:
                 if line.startswith('COPY --from='):
                     self.assertIn(line, (
                         'COPY --from=helper-builder /aidash-pod-helper /opt/aidash/aidash-pod-helper',
-                        'COPY --from=guard-build /build/runner/target/release/aidash-node-guard /opt/aidash/aidash-node-guard',
+                        'COPY --from=control-build /build/runner/target/release/aidash-node-guard /opt/aidash/aidash-node-guard',
+                        'COPY --from=control-build /build/runner/target/release/aidash-runner /opt/aidash/aidash-runner',
                         'COPY --from=tools /build/runner/target/release/aidash-sandbox-tools /opt/aidash/aidash-sandbox-tools',
                     ))
                 elif line.startswith('COPY '):
@@ -135,7 +126,7 @@ for name in sys.argv[1:]:
                     self.assertEqual(image_copy_sources(repository, "runner/no*.py"), [sources / "no*.py"])
                     probe.unlink()
 
-    def test_control_image_copies_all_helper_modules(self):
+    def test_control_image_keeps_only_enrolment_python(self):
         dockerfile = (ROOT / 'control.Dockerfile').read_text(encoding='utf-8')
         stages = {}
         bases = {}
@@ -151,11 +142,17 @@ for name in sys.argv[1:]:
 
         self.assertRegex(bases['control'], r'^python:.*@sha256:[0-9a-f]{64}$')
         self.assertRegex(bases['helper-builder'], r'^rust:.*@sha256:[0-9a-f]{64}$')
-        self.assertRegex(bases['guard-build'], r'^rust:.*@sha256:[0-9a-f]{64}$')
+        self.assertRegex(bases['control-build'], r'^rust:.*@sha256:[0-9a-f]{64}$')
         self.assertEqual(bases['pod-base'], 'scratch')
         self.assertEqual(stages['pod-base'], {'--from=helper-builder', '/aidash-pod-helper'})
-        required = {module + '.py' for module in MODULES}
-        self.assertFalse(required - stages['control'])
+        self.assertEqual(
+            {item for item in stages['control'] if not item.startswith('--from=') and not item.startswith('/build/')},
+            {'gvisor.json', 'workload_enrol.py'},
+        )
+        for name in ('aidash-node-guard', 'aidash-runner'):
+            self.assertIn(f'COPY --from=control-build /build/runner/target/release/{name} /opt/aidash/{name}', dockerfile)
+        self.assertIn('ENTRYPOINT ["/opt/aidash/aidash-runner"]', dockerfile)
+        self.assertIn('RUN /opt/aidash/aidash-node-guard gvisor-installer bundle "${TARGETARCH}"', dockerfile)
 
 
 if __name__ == '__main__':

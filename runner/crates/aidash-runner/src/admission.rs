@@ -326,10 +326,7 @@ impl Controller {
 					self.kube.as_ref(),
 					name,
 					"execution",
-					vec![
-						"/opt/aidash/aidash-sandbox-tools".into(),
-						"--capabilities".into(),
-					],
+					vec![crate::SANDBOX_TOOLS.into(), "--capabilities".into()],
 					vec![],
 					16384,
 					10,
@@ -384,8 +381,14 @@ impl Controller {
 			"resource evidence mismatch"
 		);
 		let kube = self.kube.as_ref();
-		let mut command=vec!["python3".into(),"-I".into(),"-B".into(),"-c".into(),
-            "import os,sys,resource; n=int(sys.argv[1]); resource.setrlimit(resource.RLIMIT_NPROC,(n,n)); os.execv(sys.executable,[sys.executable,'-I','-B']+sys.argv[2:])".into(),processes.to_string()];
+		let mut command = vec![
+			"python3".into(),
+			"-I".into(),
+			"-B".into(),
+			"-c".into(),
+			"import os,sys,resource; n=int(sys.argv[1]); resource.setrlimit(resource.RLIMIT_NPROC,(n,n)); os.execv(sys.executable,[sys.executable,'-I','-B']+sys.argv[2:])".into(),
+			processes.to_string(),
+		];
 		match profile {
 			Profile::Admission => {
 				command.extend([

@@ -4,6 +4,7 @@ mod cluster;
 #[path = "control/external.rs"]
 mod external;
 use aidash_runner::{Auth, Controller, serve};
+use aidash_runner_protocol::{CommandResult, control::Refusal, task::LeaseReport};
 use cluster::Cluster;
 use serde_json::{Value, json};
 use std::{
@@ -147,6 +148,7 @@ async fn server_requests_through_tcp() {
 	let cases = requests();
 	let expected = responses();
 	assert_eq!(cases.len(), 30);
+	assert_eq!(expected.len(), 42);
 	let submit = cases[1]["path"].as_str().unwrap().to_owned();
 	let secret = "do-not-persist-this-rotated-credential";
 	let mut python_session = Value::Null;
@@ -155,7 +157,7 @@ async fn server_requests_through_tcp() {
 		let reference = &expected[if i == 0 { 5 } else { i + 6 }];
 		assert_eq!(reference["path"], path);
 		let mut want = wire(reference);
-		// Mirror the independent checkpoint observations in test_contract_fixtures.py.
+		// Reproduce the independent checkpoint observations in the frozen response corpus.
 		let pod = wire(&expected[5]);
 		let name = pod["pod"].as_str().unwrap();
 		if path.ends_with("/layer/checkpoint") {
@@ -257,8 +259,11 @@ async fn health_and_allocation_ack() {
 	fs::write(root.path().join(format!("allocations/{id}.json")),json!({"allocation_id":id,"runner_instance":page["instance"],"receipt":receipt,"released":true}).to_string()).unwrap();
 	let server = Server::start(&Cluster::default(), root.path()).await;
 	assert_eq!(server.call("/v1/health", None).await, wire(&expected[0]));
-	for path in ["/v2/health", "/v3/health"] {
-		let h = server.call(path, None).await;
+	for case in &expected[1..=2] {
+		let h = server.call(case["path"].as_str().unwrap(), None).await;
+		for (key, value) in wire(case).as_object().unwrap() {
+			assert_eq!(h[key], *value);
+		}
 		assert_eq!(h["verified"], true);
 		assert_eq!(h["protocol"], "aidash-runner/3");
 		for key in ["runner", "helper", "sandbox", "acp", "node_guard"] {
@@ -267,8 +272,10 @@ async fn health_and_allocation_ack() {
 		}
 	}
 	let activity = server.call("/v1/activity", None).await;
-	assert_eq!(activity["protocol"], "aidash-runner-activity/1");
-	assert_eq!(activity["busy"], false);
+	let mut idle = wire(&expected[3]);
+	assert!(activity["last_work_completed"].is_number());
+	idle["last_work_completed"] = activity["last_work_completed"].clone();
+	assert_eq!(activity, idle);
 	let path = "/v1/allocations/receipts";
 	assert_eq!(server.call(path, None).await, page);
 	let ack = json!({"instance":page["instance"],"digest":receipt["digest"]});
@@ -468,7 +475,28 @@ async fn isolated_profiles_and_external_jobs() {
 		)
 		.await;
 	assert_eq!(ack["acknowledged"], true);
-
+	let render_op = Uuid::new_v4();
+	let render_digest = hex::encode(Sha256::digest(b"a"));
+	let render = json!({
+		"profile": "document",
+		"operation_id": render_op,
+		"usage_tenant": "tenant-a",
+		"seconds": 60,
+		"output_bytes": 1 << 20,
+		"disk_bytes": 4 << 20,
+		"operation": {"kind": "render", "page": 1, "options": {}},
+		"input": {"path": "original", "size": 1, "digest": render_digest},
+		"chunk": {"offset": 0, "data": "YQ=="},
+	});
+	let rendered = server.call(docs, Some(&render)).await;
+	assert_eq!(rendered["status"], "completed");
+	let rendered_stdout: Value = serde_json::from_slice(
+		&STANDARD
+			.decode(rendered["stdout"].as_str().unwrap())
+			.unwrap(),
+	)
+	.unwrap();
+	assert_eq!(rendered_stdout["state"], "unsupported");
 	let jobs = "/v3/external-agent-jobs";
 	assert_eq!(server.call(jobs, None).await["verified"], true);
 	let submission = &requests()[29]["body"];
@@ -921,6 +949,24 @@ async fn incompatible_live_peer_refuses_new_work() {
 				.flatten()
 				.any(|v| v.ends_with("probe.py"))
 		);
+	}
+}
+
+#[test]
+fn lease_and_terminal_response_fixtures_preserve_wire_fields() {
+	let cases = responses();
+	let leases: LeaseReport = serde_json::from_value(wire(&cases[6])).unwrap();
+	assert_eq!(serde_json::to_value(leases).unwrap(), wire(&cases[6]));
+	for case in &cases[36..] {
+		let original = wire(case);
+		let encoded = match case["status"].as_u64().unwrap() {
+			200 => json!(serde_json::from_value::<CommandResult>(original.clone()).unwrap()),
+			409 => json!(serde_json::from_value::<Refusal>(original.clone()).unwrap()),
+			status => panic!("unexpected command result status {status}"),
+		};
+		for (key, value) in original.as_object().unwrap() {
+			assert_eq!(encoded.get(key), Some(value));
+		}
 	}
 }
 
@@ -1466,4 +1512,99 @@ async fn preview_stop_before_start_durably_refuses_delayed_start() {
 		.await;
 	assert_eq!(start_status, 409);
 	assert_eq!(start_reply["code"], "command_refused");
+}
+
+#[tokio::test]
+async fn task_pod_observations_renews_leases_persists_base_deadline_and_reports_pod_gone() {
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	let server = Server::start(&cluster, root.path()).await;
+	let ensure_case = &requests()[0];
+	let ensured = server
+		.call(
+			ensure_case["path"].as_str().unwrap(),
+			Some(&ensure_case["body"]),
+		)
+		.await;
+	let pod_name = ensured["pod"].as_str().unwrap().to_owned();
+	let pod_id = ensure_case["body"]["placement"]["pod_id"]
+		.as_str()
+		.unwrap()
+		.to_owned();
+	let pod_gen = ensure_case["body"]["placement"]["pod_generation"]
+		.as_u64()
+		.unwrap();
+
+	// Poll /v3/task-pods/observations on initial boot.
+	let poll1 = server
+		.call(
+			"/v3/task-pods/observations?boot=00000000-0000-0000-0000-000000000000&after=0",
+			None,
+		)
+		.await;
+	let boot = poll1["boot"].as_str().unwrap().to_owned();
+	assert_eq!(poll1["complete"], true);
+	let pods = poll1["snapshot"]["pods"].as_array().unwrap();
+	assert_eq!(pods.len(), 1);
+	assert_eq!(pods[0]["pod_id"], pod_id);
+	assert_eq!(pods[0]["pod_generation"], pod_gen);
+	assert_eq!(pods[0]["ready"], true);
+	assert!(pods[0]["claim_uid"].as_str().is_some());
+	assert!(poll1["observed_at"].as_i64().is_some());
+	assert!(poll1["settled_at"].as_i64().is_some());
+
+	// Switching configured helper_image triggers base update_pending with a persisted UID-bound deadline.
+	drop(server);
+	let new_helper = format!("base@sha256:{}", "f".repeat(64));
+	let restarted1 = Server::start_with(
+		&cluster,
+		root.path(),
+		json!({"helper_image": new_helper.clone()}),
+	)
+	.await;
+	let poll2 = restarted1
+		.call(
+			&format!("/v3/task-pods/observations?boot={boot}&after=0"),
+			None,
+		)
+		.await;
+	let pod2 = &poll2["snapshot"]["pods"][0];
+	assert_eq!(pod2["base"]["update_pending"], true);
+	let first_detected = pod2["base"]["first_update_detected_at"].as_i64().unwrap();
+	let deadline = pod2["base"]["update_deadline"].as_i64().unwrap();
+	assert_eq!(deadline, first_detected + 86_400);
+
+	// Persisted deadline survives another Runner restart for the same Pod UID.
+	drop(restarted1);
+	let restarted2 =
+		Server::start_with(&cluster, root.path(), json!({"helper_image": new_helper})).await;
+	let poll3 = restarted2
+		.call(
+			"/v3/task-pods/observations?boot=00000000-0000-0000-0000-000000000000&after=0",
+			None,
+		)
+		.await;
+	let boot3 = poll3["boot"].as_str().unwrap().to_owned();
+	let next3 = poll3["next"].as_u64().unwrap();
+	assert_eq!(
+		poll3["snapshot"]["pods"][0]["base"]["update_deadline"],
+		deadline
+	);
+
+	// Evicting the Pod causes the next observations poll to emit pod_gone.
+	cluster.evict(&pod_name);
+	let poll4 = restarted2
+		.call(
+			&format!("/v3/task-pods/observations?boot={boot3}&after={next3}"),
+			None,
+		)
+		.await;
+	assert!(poll4["snapshot"]["pods"].as_array().unwrap().is_empty());
+	let events = poll4["observations"].as_array().unwrap();
+	assert!(
+		events
+			.iter()
+			.any(|e| e["kind"] == "pod_gone" && e["pod_id"] == pod_id),
+		"expected pod_gone observation after eviction, got {events:?}"
+	);
 }
