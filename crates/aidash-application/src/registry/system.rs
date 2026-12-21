@@ -79,6 +79,7 @@ pub fn operations() -> impl Iterator<Item = &'static str> {
 		.chain(NODE_TOOLS.iter().copied())
 		.chain(NOTIFY_TOOLS.iter().copied())
 		.chain(EVENT_TOOLS.iter().copied())
+		.chain(COLLECTION_TOOLS.iter().copied())
 		.chain(aidash_domain::tool::configurator::TOOLS.iter().copied())
 		.chain(aidash_domain::tool::conductor::TOOLS.iter().copied())
 		// The pinned 0.1.3/0.1.4 Conductors still bind `topology_search`.
@@ -102,6 +103,15 @@ pub const NOTIFY_TOOLS: &[&str] = &["duty_notify"];
 /// Topic & Delayed Event tools under `core.duties@1` (#1656). Bound
 /// explicitly so `DEFAULT_TOOLS` and saved Agents stay untouched.
 pub const EVENT_TOOLS: &[&str] = &["event_emit", "event_cancel"];
+
+/// Versioned Collection tools under `core.collections@1` (#1655). Bound
+/// explicitly so `DEFAULT_TOOLS` and saved Agents stay untouched.
+pub const COLLECTION_TOOLS: &[&str] = &[
+	"collection_create",
+	"collection_rule_set",
+	"record_query",
+	"record_write",
+];
 
 /// The `core.nodes@1` operations (#1012, ADR 0143). An Agent definition binds
 /// them explicitly, like the Subnode tools: they are not default tools, so

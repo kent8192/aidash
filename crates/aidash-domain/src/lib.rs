@@ -1,11 +1,13 @@
 //! Business models, authorization rules, and state invariants.
 pub mod accounts;
 pub mod agent_plugin;
+pub mod app_api;
 pub mod approval_rules;
 pub mod browser;
 pub mod budgets;
 pub mod capacity;
 pub mod catalog;
+pub mod collections;
 pub mod context;
 pub mod data_protection;
 pub mod decision;

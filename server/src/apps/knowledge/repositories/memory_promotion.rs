@@ -825,6 +825,23 @@ pub(crate) async fn inspect_run_dependencies(
 		{
 			blocked.insert(PromotionBlockReason::ExternalCallDependency);
 		}
+
+		// 9. App API Aidash data reads (fail-closed across personal -> Node/Tenant promotion).
+		let has_app_read = native::query_scalar::<Uuid>(
+			&Query::select()
+				.column("id")
+				.from("app_run_reads")
+				.and_where(Expr::col("tenant").eq(tenant))
+				.and_where(Expr::col("run_id").eq(Expr::value(cur_run_id)))
+				.limit(1)
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut **tx)
+		.await?
+		.is_some();
+		if has_app_read {
+			blocked.insert(PromotionBlockReason::AppDataRead);
+		}
 	}
 
 	Ok(DependencyReport {

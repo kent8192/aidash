@@ -71,6 +71,7 @@ reinhardt = { workspace = true, features = [
   "client-router",
   "api",
   "commands-contract",
+  "graphql",
 ] }
 clap = { version = "4", features = ["derive"] }
 http = "1"
@@ -90,6 +91,7 @@ chrono = { version = "0.4", features = ["serde"] }
 rust_decimal = "1"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 
+async-graphql.workspace = true
 async-trait = "0.1.89"
 async-nats = "0.46"
 async-stream = "0.3"
@@ -155,7 +157,7 @@ opentelemetry-proto = { version = "0.33", default-features = false, features = [
 prost = "0.14"
 # Keep the framework browser-fixture feature and locked test dependency versions
 # aligned with the standalone Pages projects in the Enterprise workspace.
-reinhardt-test = { git = "https://github.com/kent8192/reinhardt-web", rev = "b1941d9c2239319ce8cd93c1638b2fcee614fc27", default-features = false, features = [
+reinhardt-test = { git = "https://github.com/kent8192/reinhardt-web", rev = "4660a68ed59bd790103feca71786b834fe0a762e", default-features = false, features = [
   "e2e",
   "msw",
 ] }

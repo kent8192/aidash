@@ -1,5 +1,49 @@
 # Aidash native migration history
 
+For #1866, `workspaces/0150_app_aidash_data` creates `app_notifications`,
+`app_run_reads` (referencing `task_executions(tenant, id)`) and
+`app_read_audit` (with partial unique indexes that coalesce allowed reads
+per policy revision while recording every denial) after
+`workspaces/0149_collections_state`, using only typed Reinhardt operations.
+
+`workspaces/0151_app_aidash_data_row_level_security` enables and forces the
+`tenant_isolation` row-level security policy (`FOR ALL TO PUBLIC`, scoped by
+`public.aidash_deployment_scope()` or `tenant = public.aidash_scope_tenant()`)
+on all three tables. Reinhardt has no typed operation for PostgreSQL
+row-level security policies, so the forward and reverse DDL live in SQL assets
+under `workspaces/sql/`. `workspaces/0152_app_aidash_data_state` registers ORM
+migration state for the three tables (including the `app_run_reads_run_fkey`
+relation) without issuing DDL.
+
+For #1655, `workspaces/0147_collections` adds the five versioned collection
+tables (`collections`, `collection_rules`, `collection_records`,
+`collection_record_versions` and `collection_unique_values`) after
+`workspaces/0144_thread_card_relation`, extends `duty_triggers` with nullable
+`collection_name` and `filter_json` plus a partial `data_change` lookup
+index, and updates `duty_triggers_kind_check` and `duty_events_source_check`
+to admit `data_change`. It uses only typed Reinhardt operations.
+
+`workspaces/0148_collections_row_level_security` enables and forces the
+`tenant_isolation` row-level security policy (`FOR ALL TO PUBLIC`, scoped by
+`public.aidash_deployment_scope()` or `tenant = public.aidash_scope_tenant()`)
+on all five collection tables. Reinhardt has no typed operation for PostgreSQL
+row-level security policies, so the forward and reverse DDL live in SQL assets
+under `workspaces/sql/`. `workspaces/0149_collections_state` registers ORM
+migration state for the five tables and the two new `duty_triggers` columns
+without issuing DDL.
+
+`registry/0130_collection_tools` backs up and replaces
+`public.aidash_descriptor_is_valid(jsonb)` after
+`registry/0129_queue_resume_tool` to allow the four
+`core.collections@1` built-in operations (`collection_create`,
+`collection_rule_set`, `record_query` and `record_write`, with matching
+`default_alias`) and reject those operation names under other providers.
+Reinhardt has no typed operation for PostgreSQL function bodies, so the
+forward and reverse DDL live in SQL assets under `registry/sql/`. The reverse
+migration switches to `aidash.scope = 'deployment'` to scan all Tenants and
+refuses reversal (SQLSTATE `55000`) while any registered tool declares
+`core.collections@1` or one of those four operations.
+
 For #1849, `registry/0129_queue_resume_tool` extends the PostgreSQL descriptor
 validator after `registry/0129_internal_preinstalled_tools`.
 The registered `queue_resume` operation uses the Conductor provider and the

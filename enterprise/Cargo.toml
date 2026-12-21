@@ -24,7 +24,7 @@ aidash-capability = { path = "../crates/aidash-capability" }
 aidash-server = { path = "../server" }
 aidash-gcp = { path = "crates/aidash-gcp", default-features = false }
 aidash-broker = { path = "crates/aidash-broker" }
-reinhardt = { git = "https://github.com/kent8192/reinhardt-web", rev = "b1941d9c2239319ce8cd93c1638b2fcee614fc27", package = "reinhardt-web", default-features = false }
+reinhardt = { git = "https://github.com/kent8192/reinhardt-web", rev = "4660a68ed59bd790103feca71786b834fe0a762e", package = "reinhardt-web", default-features = false }
 async-trait = "0.1.89"
 chrono = { version = "0.4", features = ["serde"] }
 futures-util = "0.3"

@@ -24,7 +24,7 @@ pub(super) fn col(name: &str) -> Expr {
 	Expr::col(Alias::new(name))
 }
 
-pub(super) async fn rows<T: DeserializeOwned>(
+pub(crate) async fn rows<T: DeserializeOwned>(
 	tx: &mut dyn TransactionExecutor,
 	query: &SelectStatement,
 ) -> Result<Vec<T>> {
@@ -143,7 +143,7 @@ pub struct Drive {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct Grant {
+pub(crate) struct Grant {
 	pub tenant: String,
 	pub person: String,
 	pub administrator: bool,
@@ -172,7 +172,7 @@ pub(super) async fn grant(access: &mut Access, node: &NodeName) -> Result<Grant>
 	})
 }
 
-pub(super) async fn drive(
+pub(crate) async fn drive(
 	access: &mut Access,
 	node: &NodeName,
 	write: bool,
@@ -214,7 +214,7 @@ pub(super) async fn by_node(
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub(super) struct Entry {
+pub(crate) struct Entry {
 	pub id: Uuid,
 	#[serde(flatten)]
 	pub file: File,
@@ -222,7 +222,7 @@ pub(super) struct Entry {
 	pub indexed: bool,
 }
 
-pub(super) fn snapshot(drive: &Drive, tenant: &str, version: i64) -> Result<SelectStatement> {
+pub(crate) fn snapshot(drive: &Drive, tenant: &str, version: i64) -> Result<SelectStatement> {
 	if !(0..=drive.head).contains(&version) {
 		return Err(Error::NotFound("Drive version not found".into()));
 	}
@@ -238,7 +238,7 @@ pub(super) fn snapshot(drive: &Drive, tenant: &str, version: i64) -> Result<Sele
 	Ok(query)
 }
 
-pub(super) fn readable(query: &mut SelectStatement, grant: &Grant) {
+pub(crate) fn readable(query: &mut SelectStatement, grant: &Grant) {
 	if !grant.administrator {
 		query.cond_where(Condition::any().add(col("path").not_like("private/%")).add(
 			col("path").like(format!(
@@ -249,13 +249,13 @@ pub(super) fn readable(query: &mut SelectStatement, grant: &Grant) {
 	}
 }
 
-pub(super) fn escape_like(path: &str) -> String {
+pub(crate) fn escape_like(path: &str) -> String {
 	path.replace('\\', "\\\\")
 		.replace('%', "\\%")
 		.replace('_', "\\_")
 }
 
-pub(super) async fn file(
+pub(crate) async fn file(
 	access: &mut Access,
 	drive: &Drive,
 	grant: &Grant,
@@ -289,25 +289,37 @@ pub(super) async fn find_file(
 	Ok(Some(entry))
 }
 
-pub(super) async fn versions(
+pub(crate) async fn readable_version_counts(
+	tx: &mut dyn TransactionExecutor,
+	drive: &Drive,
+	grant: &Grant,
+) -> Result<Option<BTreeMap<i64, i64>>> {
+	if grant.administrator {
+		return Ok(None);
+	}
+
+	// Joining through readable paths keeps private-only publications and
+	// their author and Task identifiers out of this person's history.
+	let mut entries = entries_query(drive, &grant.tenant);
+	readable(&mut entries, grant);
+	let entries = rows::<Entry>(tx, &entries).await?;
+	let mut counts = BTreeMap::new();
+	for entry in entries {
+		*counts.entry(entry.file.added_in_version).or_insert(0_i64) += 1;
+		if let Some(version) = entry.removed_in_version {
+			*counts.entry(version).or_insert(0_i64) += 1;
+		}
+	}
+	Ok(Some(counts))
+}
+
+pub(crate) async fn versions(
 	tx: &mut dyn TransactionExecutor,
 	drive: &Drive,
 	grant: &Grant,
 	limit: u64,
 ) -> Result<Vec<Version>> {
-	if !grant.administrator {
-		// Joining through readable paths keeps private-only publications and
-		// their author and Task identifiers out of this person's history.
-		let mut entries = entries_query(drive, &grant.tenant);
-		readable(&mut entries, grant);
-		let entries = rows::<Entry>(tx, &entries).await?;
-		let mut counts = BTreeMap::new();
-		for entry in entries {
-			*counts.entry(entry.file.added_in_version).or_insert(0_i64) += 1;
-			if let Some(version) = entry.removed_in_version {
-				*counts.entry(version).or_insert(0_i64) += 1;
-			}
-		}
+	if let Some(counts) = readable_version_counts(tx, drive, grant).await? {
 		if counts.is_empty() {
 			return Ok(vec![]);
 		}
@@ -829,7 +841,7 @@ pub(super) async fn producer_run(
 		.and_then(|row| row.run_id))
 }
 
-pub(super) fn producer_readable<'a>(
+pub(crate) fn producer_readable<'a>(
 	access: &'a mut Access,
 	tenant: &'a str,
 	drive: Uuid,

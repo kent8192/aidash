@@ -1248,6 +1248,9 @@ impl Builtin {
 			| "skill_asset_read" => exposure::invoke(self.name, ctx, input).await,
 			"duty_create" | "duty_list" | "duty_update" | "duty_delete" | "duty_notify"
 			| "event_emit" | "event_cancel" => ctx.operations.duty(key, self.name, input).await,
+			"collection_create" | "collection_rule_set" | "record_query" | "record_write" => {
+				ctx.operations.collection(key, self.name, input).await
+			}
 			op if aidash_domain::tool::conductor::tools_for(&ctx.run.agent_version)
 				.contains(&op)
 				|| aidash_domain::tool::conductor::TASK_PLAN_TOOLS.contains(&op)
@@ -1568,6 +1571,42 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 				.expect("declared builtin"),
 			description: "Cancel a pending Delayed Event identified by topic, key, and optional Node name (defaulting to the Run's Node).",
 			schema: json!(schemars::schema_for!(crate::duties::tool::EventCancel)),
+		},
+		Builtin {
+			name: "collection_create",
+			contract: aidash_domain::tool::builtin_contract("collection_create")
+				.expect("declared builtin"),
+			description: "Create a versioned collection of structured JSON records on a Node in this Tenant. Optionally set retention_days for version history.",
+			schema: json!(schemars::schema_for!(
+				crate::collections::CollectionCreateInput
+			)),
+		},
+		Builtin {
+			name: "collection_rule_set",
+			contract: aidash_domain::tool::builtin_contract("collection_rule_set")
+				.expect("declared builtin"),
+			description: "Add or remove a schema/integrity rule (unique, required, type, or reference) on a collection, or list existing records that violate a rule.",
+			schema: json!(schemars::schema_for!(
+				crate::collections::CollectionRuleSetInput
+			)),
+		},
+		Builtin {
+			name: "record_query",
+			contract: aidash_domain::tool::builtin_contract("record_query")
+				.expect("declared builtin"),
+			description: "Query records, version history, or aggregations in a versioned collection on a Node. Non-null filter, sort, group_by, and aggregate clauses require an explicit value_type.",
+			schema: json!(schemars::schema_for!(crate::collections::RecordQueryInput)),
+		},
+		Builtin {
+			name: "record_write",
+			contract: aidash_domain::tool::builtin_contract("record_write")
+				.expect("declared builtin"),
+			description: "Insert, merge-patch update, soft-delete, restore, or atomically batch records in a versioned collection. Updates and deletes require expected_version; optional evidence references may be attached.",
+			schema: {
+				let mut schema = json!(schemars::schema_for!(crate::collections::RecordWriteInput));
+				schema["type"] = json!("object");
+				schema
+			},
 		},
 		Builtin {
 			name: "connection_request",
