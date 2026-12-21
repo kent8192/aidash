@@ -910,3 +910,18 @@ async fn recorded_file_and_unsourced_support_still_require_the_bank_thread(
 		(None, None)
 	);
 }
+
+#[test]
+fn unknown_tool_effects_disqualify_otherwise_clean_memory_evidence() {
+	use aidash_domain::run_state::{RunCauses, TransientError, UnrecordedCall};
+	let mut causes = RunCauses {
+		last_transient_error: Some(TransientError::Delivery),
+		..Default::default()
+	};
+	assert!(units::clean_evidence(&causes));
+	causes.unrecorded_calls.push(UnrecordedCall {
+		tool: "workspace_write".into(),
+		moved_on: false,
+	});
+	assert!(!units::clean_evidence(&causes));
+}

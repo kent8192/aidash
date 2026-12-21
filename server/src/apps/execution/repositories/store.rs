@@ -4303,7 +4303,9 @@ impl Store {
 		use aidash_domain::run_state::{TerminalCause, TerminalKind};
 		let mut causes = saved.causes.clone();
 		causes.current_wait = None;
-		if phase != "COMPLETED" {
+		if phase == "COMPLETED" {
+			causes.terminal_cause = None;
+		} else {
 			let fallback = if phase == "FAILED" {
 				TerminalKind::HarnessFailure
 			} else {

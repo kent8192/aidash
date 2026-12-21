@@ -278,8 +278,11 @@ async fn a_new_input_that_discards_a_response_closes_only_unfinished_calls(
 }
 
 #[rstest]
+#[case::retry(false)]
+#[case::already_completed(true)]
 #[tokio::test]
-async fn failed_delivery_updates_the_wait_without_replacing_the_declared_cause(
+async fn failure_delivery_reconciles_the_authoritative_outcome(
+	#[case] completed: bool,
 	#[future] database: DatabaseFixture,
 	run: Record,
 ) {
@@ -288,9 +291,11 @@ async fn failed_delivery_updates_the_wait_without_replacing_the_declared_cause(
 	let mut saved = world.run().await;
 	let cause = TerminalCause::failed(TerminalKind::CouldNot, "unreadable page");
 	saved.causes.end(cause.clone());
-	saved
-		.causes
-		.wait(WaitKind::Delivery, "original failure", None);
+	saved.causes.wait(
+		WaitKind::Delivery,
+		"original failure",
+		Some(TransientError::Provider),
+	);
 	saved.state = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
 		target: FailureTarget::Failed,
 		wake_at: Utc::now() - Duration::seconds(1),
@@ -313,6 +318,23 @@ async fn failed_delivery_updates_the_wait_without_replacing_the_declared_cause(
 		.await
 		.unwrap()
 		.unwrap();
+	if completed {
+		world
+			.store
+			.finish_failure_delivery(&TEST_FIXTURE, &delivery, worker, Ok(TaskStatus::Completed))
+			.await
+			.unwrap();
+		let ended = world.run().await;
+		assert!(matches!(ended.state, RunState::Completed(_)));
+		assert!(ended.causes.current_wait.is_none());
+		assert!(ended.causes.terminal_cause.is_none());
+		assert_eq!(
+			ended.causes.last_transient_error,
+			Some(TransientError::Provider)
+		);
+		assert_eq!(ended.causes.unrecorded_calls, unrecorded(false));
+		return;
+	}
 	let error = crate::Error::Conflict("delivery target busy".into());
 	let detail = error.to_string();
 	world

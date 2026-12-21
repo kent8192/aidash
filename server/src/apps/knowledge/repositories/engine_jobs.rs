@@ -968,7 +968,7 @@ async fn execute(
 					|| !matches!(
 						record.state,
 						aidash_domain::run_state::RunState::Completed(_)
-					) || record.causes.terminal_cause.is_some()
+					) || !super::units::clean_evidence(&record.causes)
 				{
 					return Err(Error::Conflict("Run is not eligible for learning".into()));
 				}

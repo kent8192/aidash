@@ -53,6 +53,14 @@ pub(super) fn run_digest_matches(run: &aidash_domain::Run, digest: &str) -> Resu
 	Ok(content_digest(&proof_snapshot(run, &current)?) == digest)
 }
 
+/// A recovered transient error alone does not disqualify a completed Run.
+/// An unsafe call with unknown effects does, even after invocation retention.
+pub(super) fn clean_evidence(causes: &aidash_domain::run_state::RunCauses) -> bool {
+	causes.terminal_cause.is_none()
+		&& causes.current_wait.is_none()
+		&& causes.unrecorded_calls.is_empty()
+}
+
 fn run_memory_visible(reader: Option<Uuid>, run: Uuid, terminal: bool) -> bool {
 	terminal || reader.is_none_or(|reader| reader == run)
 }
@@ -765,8 +773,7 @@ pub(crate) fn sources_in_reader<'a>(
 						.fetch_one(&mut **lease.tx())
 						.await?;
 						// A Run that waited or ended without its goal is not clean evidence.
-						if run.causes.terminal_cause.is_some() || run.causes.current_wait.is_some()
-						{
+						if !clean_evidence(&run.causes) {
 							return Err(Error::Conflict(
 								"memory Run evidence has a failed outcome".into(),
 							));
