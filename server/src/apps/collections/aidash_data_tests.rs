@@ -878,6 +878,8 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 		.iter()
 		.map(|f| f["name"].as_str().unwrap())
 		.collect();
+	// Stage 2 (#1657) adds `runAgent` for Script-tool Agent delegation; it is
+	// not an Aidash-data mutation on Runs.
 	for forbidden in [
 		"task", "run", "drive", "person", "people", "duty", "duties", "decision", "spend",
 		"setting",
@@ -885,6 +887,7 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 		assert!(
 			mutation_names
 				.iter()
+				.filter(|m| **m != "runAgent")
 				.all(|m| !m.to_lowercase().contains(forbidden)),
 			"unexpected Aidash data mutation in schema: {mutation_names:?}"
 		);

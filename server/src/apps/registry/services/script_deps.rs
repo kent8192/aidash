@@ -159,7 +159,9 @@ pub fn validate_artifact(language: ScriptLanguage, artifact: &DependencyArtifact
 			artifact.name, artifact.version, artifact.filename
 		)));
 	}
-	if PYTHON_ECOSYSTEMS.contains(&ecosystem) && is_non_pure_python_wheel(&artifact.filename) {
+	if PYTHON_ECOSYSTEMS.contains(&ecosystem.as_str())
+		&& is_non_pure_python_wheel(&artifact.filename)
+	{
 		return Err(Error::Unprocessable(format!(
 			"Python dependency '{}@{}' wheel '{}' contains platform-specific native code absent from the base image",
 			artifact.name, artifact.version, artifact.filename
@@ -178,7 +180,7 @@ pub fn validate_artifact(language: ScriptLanguage, artifact: &DependencyArtifact
 				artifact.name, artifact.version
 			)));
 		}
-		if DENO_ECOSYSTEMS.contains(&ecosystem) {
+		if DENO_ECOSYSTEMS.contains(&ecosystem.as_str()) {
 			let lower = entry.to_ascii_lowercase();
 			if lower.ends_with("binding.gyp") || lower.ends_with(".gypi") {
 				return Err(Error::Unprocessable(format!(
@@ -187,7 +189,7 @@ pub fn validate_artifact(language: ScriptLanguage, artifact: &DependencyArtifact
 				)));
 			}
 		}
-		if PYTHON_ECOSYSTEMS.contains(&ecosystem) {
+		if PYTHON_ECOSYSTEMS.contains(&ecosystem.as_str()) {
 			let lower = entry.to_ascii_lowercase();
 			if lower.ends_with(".c")
 				|| lower.ends_with(".cc")
@@ -275,7 +277,7 @@ pub fn validate_dependencies(
 				dep.name
 			)));
 		}
-		if PYTHON_ECOSYSTEMS.contains(&ecosystem)
+		if PYTHON_ECOSYSTEMS.contains(&ecosystem.as_str())
 			&& dep.sha256.is_none()
 			&& !is_in_base_image(&ecosystem, &dep.name)
 		{
@@ -284,7 +286,7 @@ pub fn validate_dependencies(
 				dep.name, dep.version
 			)));
 		}
-		if DENO_ECOSYSTEMS.contains(&ecosystem)
+		if DENO_ECOSYSTEMS.contains(&ecosystem.as_str())
 			&& dep.integrity.is_none()
 			&& dep.sha256.is_none()
 			&& !is_in_base_image(&ecosystem, &dep.name)
