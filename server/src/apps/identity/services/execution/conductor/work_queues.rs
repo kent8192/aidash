@@ -1935,7 +1935,7 @@ async fn dispatch_queue_batch_at(
 			queue_name,
 			&primary_entry,
 			&item_id,
-			output_dir,
+			&output_dir,
 			spec,
 			criteria,
 			&doc_json,
@@ -3170,7 +3170,7 @@ fn finalize_items<'a>(
 	root_thread_id: Uuid,
 	queue_name: &'a str,
 	items: &'a [String],
-	reported: Option<&'a str>,
+	reported: &'a [&'a str],
 ) -> futures_util::future::BoxFuture<'a, Result<()>> {
 	Box::pin(async move {
 		// Each wave, and whether settled bound work already carried its manifest.
@@ -3226,7 +3226,7 @@ fn finalize_items<'a>(
 			.await?;
 		}
 		for (wave, carried) in waves {
-			if reported == Some(wave.as_str()) {
+			if reported.contains(&wave.as_str()) {
 				continue;
 			}
 			let Some(manifest) = state
@@ -3348,7 +3348,7 @@ pub(crate) async fn fail_item_in_tx(
 	if state.stream.is_none() {
 		return Err(Error::Internal("Missing Subnode stream".into()));
 	}
-	let (wave_id, waiter_name, is_already_terminal) = {
+	let (wave_id, waiter_name, item_task_id, is_already_terminal) = {
 		let Some(queue_rt) = state.runtime.queues.get(queue_name) else {
 			state.runtime.work.drop_bound_item(item_id);
 			return Ok(());
@@ -3374,6 +3374,7 @@ pub(crate) async fn fail_item_in_tx(
 		(
 			rec.map(|r| r.wave.clone()).unwrap_or_default(),
 			waiter,
+			rec.and_then(|r| r.child_task_id),
 			already,
 		)
 	};
@@ -3544,7 +3545,7 @@ pub(crate) async fn fail_item_in_tx(
 		root_thread_id,
 		queue_name,
 		&released,
-		Some(&wave_id),
+		&[wave_id.as_str()],
 	)
 	.await?;
 	if held {
@@ -3697,7 +3698,7 @@ pub(crate) async fn cancel_item_in_tx(
 		root_thread_id,
 		queue_name,
 		&released,
-		Some(&wave_id),
+		&[wave_id.as_str()],
 	)
 	.await
 }
@@ -6500,6 +6501,7 @@ async fn settle_in_tx_inner(
 			}
 		}
 		let released = released_failures(&state, &queue_name, &held_before);
+		let reported_waves: Vec<&str> = seen_waves.iter().map(String::as_str).collect();
 		finalize_items(
 			store,
 			tx,
@@ -6507,7 +6509,7 @@ async fn settle_in_tx_inner(
 			root_thread_id,
 			&queue_name,
 			&released,
-			Some(&wave),
+			&reported_waves,
 		)
 		.await?;
 		teams::complete_draining_members(store, tx, &mut state).await?;
@@ -6779,7 +6781,7 @@ async fn settle_in_tx_inner(
 			root_thread_id,
 			&queue_name,
 			&released,
-			Some(&wave),
+			&[wave.as_str()],
 		)
 		.await?;
 		maybe_finish_card_in_tx(store, tx, root_thread_id, &mut state).await?;
@@ -6979,7 +6981,7 @@ async fn settle_in_tx_inner(
 		root_thread_id,
 		&queue_name,
 		&released,
-		Some(&wave),
+		&[wave.as_str()],
 	)
 	.await?;
 
@@ -7980,7 +7982,7 @@ pub(crate) async fn close_queue(
 		.await?;
 	let queue_rt = sync_queue(state, queue_name)?;
 	emit_queue_gauges(&queue_rt.state);
-	finalize_items(store, tx, state, root_thread_id, queue_name, &ended, None).await?;
+	finalize_items(store, tx, state, root_thread_id, queue_name, &ended, &[]).await?;
 	persist_state_in_tx(&mut **tx, root_thread_id, state).await?;
 	Ok(state.runtime.queues[queue_name].summary())
 }

@@ -16,7 +16,8 @@ use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::deliverable::Completion;
 use aidash_domain::run_state::{TerminalCause, TerminalKind};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, LockBehavior, LockType, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder,
 };
 use std::time::{Duration, Instant};
 use uuid::Uuid;

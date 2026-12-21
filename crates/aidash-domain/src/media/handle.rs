@@ -162,13 +162,12 @@ mod tests {
 	fn only_verified_immutable_blob_store_skips_pre_egress_spool() {
 		let selection = ModelMedia::PageImage(PageImageSelection {
 			visual: None,
-			thread_attachment: None,
 			page_image: "a".repeat(64),
 			page: 1,
-			source_path: "doc.pdf".into(),
 			source_digest: "b".repeat(64),
-			drive_entry: None,
-			reference_document: None,
+			origin: crate::media::PageImageOrigin::Reference {
+				path: "doc.pdf".into(),
+			},
 		});
 		let handle = |source| MediaHandle {
 			media_type: "image/png".into(),

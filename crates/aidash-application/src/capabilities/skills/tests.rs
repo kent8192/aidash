@@ -451,6 +451,7 @@ mod exposure {
 					rendering: true,
 					..Default::default()
 				},
+				task_state: false,
 				salt_version: 1,
 			}),
 			..Default::default()

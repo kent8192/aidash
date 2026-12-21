@@ -720,13 +720,12 @@ mod tests {
 					selection: aidash_domain::media::ModelMedia::PageImage(
 						aidash_domain::media::PageImageSelection {
 							visual: None,
-							thread_attachment: None,
 							page_image: sha.clone(),
 							page: 1,
-							source_path: "doc.pdf".into(),
 							source_digest: sha,
-							drive_entry: None,
-							reference_document: None,
+							origin: aidash_domain::media::PageImageOrigin::Reference {
+								path: "doc.pdf".into(),
+							},
 						},
 					),
 					// Unverified, so it must be spooled before egress.
@@ -844,13 +843,12 @@ mod tests {
 				selection: aidash_domain::media::ModelMedia::PageImage(
 					aidash_domain::media::PageImageSelection {
 						visual: None,
-						thread_attachment: None,
 						page_image: sha.clone(),
 						page: 1,
-						source_path: "doc.pdf".into(),
 						source_digest: sha.clone(),
-						drive_entry: None,
-						reference_document: None,
+						origin: aidash_domain::media::PageImageOrigin::Reference {
+							path: "doc.pdf".into(),
+						},
 					},
 				),
 				immutable_verified: true,
