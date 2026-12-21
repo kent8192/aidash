@@ -3335,9 +3335,9 @@ impl Store {
 						reinhardt::query::ColumnRef::Asterisk,
 					))
 					.from(reinhardt::query::Alias::new("task_executions"))
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id = ? AND EXISTS (SELECT 1 FROM run_leases WHERE run_leases.run_id = task_executions.id AND run_leases.until > CURRENT_TIMESTAMP))".to_owned(),
-						vec![Expr::value(query_bind_1.to_owned()).into()],
+					.and_where(Expr::col("id").eq(Expr::value(query_bind_1)))
+					.and_where(crate::apps::execution::models::RunLease::live(
+						"task_executions",
 					))
 					.lock(reinhardt::query::LockType::NoKeyUpdate)
 					.to_string(reinhardt::query::PostgresQueryBuilder),
@@ -3409,13 +3409,12 @@ impl Store {
 				Alias::new("context"),
 				Expr::value(serde_json::to_value(&current.context)?),
 			);
-			update.and_where(SimpleExpr::CustomWithExpr(
-				"(id = ? AND lease_owner = ? AND EXISTS (SELECT 1 FROM run_leases WHERE run_leases.run_id = task_executions.id AND run_leases.until > CURRENT_TIMESTAMP))".to_owned(),
-				vec![
-					Expr::value(query_bind_1.to_owned()).into(),
-					Expr::value(query_bind_2.to_owned()).into(),
-				],
-			));
+			update
+				.and_where(Expr::col("id").eq(Expr::value(query_bind_1)))
+				.and_where(Expr::col("lease_owner").eq(Expr::value(query_bind_2)))
+				.and_where(crate::apps::execution::models::RunLease::live(
+					"task_executions",
+				));
 			crate::database::native::query(
 				&update.to_string(reinhardt::query::PostgresQueryBuilder),
 			)
@@ -3967,7 +3966,10 @@ impl Store {
 		let safe_context = run.context.clone();
 		let saved: Run = { let query_bind_1 = run.id; let query_bind_2 = worker; let query_bind_3 = run.phase(); let query_bind_4 = &safe_context; let query_bind_5 = &pending; let query_bind_6 = run.step; let query_bind_7 = &causes; let query_bind_8 = kind != "model.completed"; let query_bind_9 = run.observed_input_seq; aidash_server::database::query_as(&reinhardt::query::Query::update()
 				.table(reinhardt::query::Alias::new("task_executions")).value_expr(reinhardt::query::Alias::new("phase"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_3.as_str()).into()])).value_expr(reinhardt::query::Alias::new("context"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(serde_json::to_value(query_bind_4)?).into()])).value_expr(reinhardt::query::Alias::new("pending"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_5.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("step"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_6.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("causes"), SimpleExpr::CustomWithExpr("((?::jsonb - 'unrecorded_calls') || jsonb_strip_nulls(jsonb_build_object('unrecorded_calls', causes->'unrecorded_calls')))".to_owned(), vec![Expr::value(query_bind_7.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("revision"), reinhardt::query::Expr::cust("revision + 1")).value_expr(reinhardt::query::Alias::new("observed_input_seq"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_9.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("updated_at"), reinhardt::query::Expr::cust("CURRENT_TIMESTAMP")).value_expr(reinhardt::query::Alias::new("lease_owner"), reinhardt::query::Expr::cust(if retain_lease { "lease_owner" } else { "NULL" }))
-				.and_where(SimpleExpr::CustomWithExpr("(id = ? AND lease_owner = ? AND EXISTS (SELECT 1 FROM run_leases WHERE run_leases.run_id = task_executions.id AND run_leases.until > CURRENT_TIMESTAMP) AND (? OR control <> 'CANCELLED'))".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into(), Expr::value(query_bind_2.to_owned()).into(), Expr::value(query_bind_8.to_owned()).into()]))
+				.and_where(Expr::col("id").eq(Expr::value(query_bind_1)))
+				.and_where(Expr::col("lease_owner").eq(Expr::value(query_bind_2)))
+				.and_where(crate::apps::execution::models::RunLease::live("task_executions"))
+				.and_where(Expr::value(query_bind_8).or(Expr::col("control").ne(Expr::value("CANCELLED"))))
 				.returning_all()
 				.to_string(reinhardt::query::PostgresQueryBuilder))
 		.fetch_optional(&mut **tx)
@@ -4158,11 +4160,16 @@ impl Store {
 					reinhardt::query::Expr::col(reinhardt::query::Alias::new("id")),
 				))
 				.from(reinhardt::query::Alias::new("task_executions"))
-				.and_where(SimpleExpr::CustomWithExpr("(id = ? AND lease_owner = ? AND EXISTS (SELECT 1 FROM run_leases WHERE run_leases.run_id = task_executions.id AND run_leases.until > clock_timestamp()) AND control = 'CANCELLED')".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into(), Expr::value(query_bind_2.to_owned()).into()]))
+				.and_where(Expr::col("id").eq(Expr::value(query_bind_1)))
+				.and_where(Expr::col("lease_owner").eq(Expr::value(query_bind_2)))
+				.and_where(crate::apps::execution::models::RunLease::live_now(
+					"task_executions",
+				))
+				.and_where(Expr::col("control").eq(Expr::value("CANCELLED")))
 				.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
-                .and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
-                .lock(reinhardt::query::LockType::Update)
-                .lock_behavior(reinhardt::query::LockBehavior::Nowait)
+				.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
+				.lock(reinhardt::query::LockType::Update)
+				.lock_behavior(reinhardt::query::LockBehavior::Nowait)
 				.to_string(reinhardt::query::PostgresQueryBuilder);
 			crate::database::contention::row(
 				"task_executions",
@@ -4357,13 +4364,12 @@ impl Store {
 						reinhardt::query::Alias::new("lease_owner"),
 						reinhardt::query::Expr::cust("NULL"),
 					)
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id = ? AND lease_owner = ? AND EXISTS (SELECT 1 FROM run_leases WHERE run_leases.run_id = task_executions.id AND run_leases.until > clock_timestamp()) AND control = 'CANCELLED')".to_owned(),
-						vec![
-							Expr::value(query_bind_1.to_owned()).into(),
-							Expr::value(query_bind_2.to_owned()).into(),
-						],
+					.and_where(Expr::col("id").eq(Expr::value(query_bind_1)))
+					.and_where(Expr::col("lease_owner").eq(Expr::value(query_bind_2)))
+					.and_where(crate::apps::execution::models::RunLease::live_now(
+						"task_executions",
 					))
+					.and_where(Expr::col("control").eq(Expr::value("CANCELLED")))
 					.to_string(reinhardt::query::PostgresQueryBuilder),
 			)
 			.execute(&mut *tx)
@@ -4862,13 +4868,10 @@ impl Store {
 						reinhardt::query::Alias::new("phase"),
 						reinhardt::query::Expr::cust("'WAITING'"),
 					)
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id = ? AND lease_owner = ? AND EXISTS (SELECT 1 FROM run_leases WHERE run_leases.run_id = task_executions.id AND run_leases.until > CURRENT_TIMESTAMP))"
-							.to_owned(),
-						vec![
-							Expr::value(query_bind_1.to_owned()).into(),
-							Expr::value(query_bind_2.to_owned()).into(),
-						],
+					.and_where(Expr::col("id").eq(Expr::value(query_bind_1)))
+					.and_where(Expr::col("lease_owner").eq(Expr::value(query_bind_2)))
+					.and_where(crate::apps::execution::models::RunLease::live(
+						"task_executions",
 					))
 					.to_string(reinhardt::query::PostgresQueryBuilder),
 			)
@@ -5181,13 +5184,10 @@ impl Store {
 						reinhardt::query::Alias::new("updated_at"),
 						reinhardt::query::Expr::cust("CURRENT_TIMESTAMP"),
 					)
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id = ? AND lease_owner = ? AND EXISTS (SELECT 1 FROM run_leases WHERE run_leases.run_id = task_executions.id AND run_leases.until > CURRENT_TIMESTAMP))"
-							.to_owned(),
-						vec![
-							Expr::value(query_bind_1.to_owned()).into(),
-							Expr::value(query_bind_2.to_owned()).into(),
-						],
+					.and_where(Expr::col("id").eq(Expr::value(query_bind_1)))
+					.and_where(Expr::col("lease_owner").eq(Expr::value(query_bind_2)))
+					.and_where(crate::apps::execution::models::RunLease::live(
+						"task_executions",
 					))
 					.and_where(
 						reinhardt::query::Expr::col(reinhardt::query::Alias::new("phase"))
@@ -6492,7 +6492,9 @@ impl Store {
 				.table(reinhardt::query::Alias::new("task_executions")).value_expr(reinhardt::query::Alias::new("pending"), pending).value_expr(reinhardt::query::Alias::new("control"), reinhardt::query::Expr::cust(
 						"CASE WHEN control = 'CANCELLED' THEN control ELSE 'PAUSED' END",
 					)).value_expr(reinhardt::query::Alias::new("causes"), SimpleExpr::CustomWithExpr("(CASE WHEN control = 'PAUSED' AND (causes->'current_wait'->>'kind') IS DISTINCT FROM 'identity_status' THEN causes ELSE jsonb_set(causes, '{current_wait}', ?::jsonb, true) END)".to_owned(), vec![Expr::value(query_bind_3.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("revision"), reinhardt::query::Expr::cust("revision + 1")).value_expr(reinhardt::query::Alias::new("updated_at"), reinhardt::query::Expr::cust("CURRENT_TIMESTAMP")).value_expr(reinhardt::query::Alias::new("lease_owner"), reinhardt::query::Expr::cust("NULL"))
-				.and_where(SimpleExpr::CustomWithExpr("(id = ? AND lease_owner = ? AND EXISTS (SELECT 1 FROM run_leases WHERE run_leases.run_id = task_executions.id AND run_leases.until > CURRENT_TIMESTAMP))".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into(), Expr::value(query_bind_2.to_owned()).into()]))
+				.and_where(Expr::col("id").eq(Expr::value(query_bind_1)))
+				.and_where(Expr::col("lease_owner").eq(Expr::value(query_bind_2)))
+				.and_where(crate::apps::execution::models::RunLease::live("task_executions"))
 				.to_string(reinhardt::query::PostgresQueryBuilder))
 		.execute(&mut *tx)
 		.await? }
