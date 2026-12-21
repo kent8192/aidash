@@ -1,4 +1,3 @@
--- Reinhardt cannot express forced RLS or Tenant policies.
 ALTER TABLE public.memory_document_reads ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.memory_document_reads FORCE ROW LEVEL SECURITY;
 CREATE POLICY tenant_isolation ON public.memory_document_reads AS PERMISSIVE FOR ALL TO PUBLIC

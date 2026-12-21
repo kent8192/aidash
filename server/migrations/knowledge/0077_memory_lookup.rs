@@ -118,6 +118,7 @@ pub(super) fn migration() -> Migration {
 			interleave_in_parent: None,
 			partition: None,
 		})
+		// Reinhardt cannot express forced RLS or Tenant policies.
 		.add_operation(Operation::RunSQL {
 			sql: include_str!("sql/forward/0077_memory_lookup.sql").into(),
 			reverse_sql: Some(include_str!("sql/backward/0077_memory_lookup.sql").into()),
