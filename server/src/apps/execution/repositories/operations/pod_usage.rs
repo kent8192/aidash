@@ -111,6 +111,11 @@ fn runner_response_fixture() {
 	assert!(
 		aidash_application::ports::capabilities::runner::allocation_acknowledged(receipt, &ack)
 	);
+	let mut stale = ack.clone();
+	stale["digest"] = serde_json::json!("0".repeat(64));
+	assert!(
+		!aidash_application::ports::capabilities::runner::allocation_acknowledged(receipt, &stale)
+	);
 	let relisted: Page = serde_json::from_str(
 		cases
 			.as_array()
