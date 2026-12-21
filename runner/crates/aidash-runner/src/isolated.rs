@@ -354,19 +354,31 @@ impl Controller {
 				}
 				let mut record = read(&path)?;
 				if matches!(record["status"].as_str(), Some("running" | "cancelling")) {
-					if let Some(op) = record["operation_id"]
+					let retired = if let Some(op) = record["operation_id"]
 						.as_str()
 						.and_then(|s| Uuid::parse_str(s).ok())
 					{
-						let _ = self.retire_isolated(op).await;
-					}
-					record["status"] = json!(if record["cancel"] == true {
-						"cancelled"
+						self.retire_isolated(op).await.is_ok()
 					} else {
-						"failed"
-					});
-					record["termination_confirmed"] = json!(true);
-					record["completed_at"] = json!(now());
+						true
+					};
+					if retired {
+						if let Some(op) = record["operation_id"]
+							.as_str()
+							.and_then(|s| Uuid::parse_str(s).ok())
+						{
+							self.drop_isolated_files(op);
+						}
+						record["status"] = json!(if record["cancel"] == true {
+							"cancelled"
+						} else {
+							"failed"
+						});
+						record["termination_confirmed"] = json!(true);
+						record["completed_at"] = json!(now());
+					} else {
+						record["termination_confirmed"] = json!(false);
+					}
 					save(&path, &record)?;
 				}
 			}
@@ -641,31 +653,62 @@ impl Controller {
 			}
 		};
 		let outcome = match self.ephemeral(op, exec_profile).await {
-			Ok(value) => value,
+			Ok(value) => Some(value),
 			Err(_) => {
-				let _ = self.retire_isolated(op).await;
-				json!({
-					"status": "failed",
-					"stdout": "",
-					"truncated": false,
-					"writer_frozen": false,
-					"termination_confirmed": true,
-					"files": [],
-					"error": "isolated execution failed",
-				})
+				let retired = self.retire_isolated(op).await.is_ok();
+				if retired {
+					Some(json!({
+						"status": "failed",
+						"stdout": "",
+						"truncated": false,
+						"writer_frozen": false,
+						"termination_confirmed": true,
+						"files": [],
+						"error": "isolated execution failed",
+					}))
+				} else {
+					None
+				}
 			}
+		};
+		let cancelled_in_flight = {
+			let _guard = self.isolated_lock.lock().await;
+			read(&record_path).map_err(|_| unavailable())?["cancel"] == true
+		};
+		let cancel_retired = if cancelled_in_flight {
+			self.retire_isolated(op).await.is_ok()
+		} else {
+			false
 		};
 		let _guard = self.isolated_lock.lock().await;
 		let mut current = read(&record_path).map_err(|_| unavailable())?;
 		// Fence publication: if cancel won while the worker was executing,
 		// discard outputs and never publish a late successful artifact.
+		// Never claim termination_confirmed or delete staged files until retirement succeeds.
 		if current["cancel"] == true {
-			let _ = self.retire_isolated(op).await;
-			self.drop_isolated_files(op);
-			current["status"] = json!("cancelled");
-			current["termination_confirmed"] = json!(true);
 			current["writer_frozen"] = json!(false);
-			current["completed_at"] = json!(now());
+			if let Some(obj) = current.as_object_mut() {
+				obj.remove("files");
+				obj.remove("stdout");
+				obj.remove("result_digest");
+			}
+			if cancel_retired {
+				self.drop_isolated_files(op);
+				current["status"] = json!("cancelled");
+				current["termination_confirmed"] = json!(true);
+				current["completed_at"] = json!(now());
+			} else {
+				current["status"] = json!("cancelling");
+				current["termination_confirmed"] = json!(false);
+			}
+			persist(&record_path, &current)?;
+			return json_reply(receipt(&current)?);
+		}
+		let Some(outcome) = outcome else {
+			// Execution failed and retirement could not be confirmed: keep pending/unconfirmed
+			// and preserve staged files until retirement succeeds.
+			current["termination_confirmed"] = json!(false);
+			current["writer_frozen"] = json!(false);
 			if let Some(obj) = current.as_object_mut() {
 				obj.remove("files");
 				obj.remove("stdout");
@@ -673,7 +716,7 @@ impl Controller {
 			}
 			persist(&record_path, &current)?;
 			return json_reply(receipt(&current)?);
-		}
+		};
 		for key in [
 			"status",
 			"stdout",
