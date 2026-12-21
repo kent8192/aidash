@@ -1537,9 +1537,6 @@ class OutsideTxRootsTests(unittest.TestCase):
             "use aidash_application::OutsideTx;\n"
             "pub async fn run_root<T>(work: T) {\n"
             "    OutsideTx::with_root(require_closed, work).await\n"
-            "}\n"
-            "pub(crate) async fn join_isolated() {\n"
-            "    run_root(async |_| {}).await\n"
             "}\n",
         )
         tree.write("server/src/database.rs", "pub use provider_io::{dispatch as dispatch_provider, run_root};\n")
@@ -1633,7 +1630,6 @@ class OutsideTxRootsTests(unittest.TestCase):
         errors = static_checks.check_outside_tx_roots(
             tree.root,
             run_root_sites={
-                ("server/src/database/provider_io.rs", "join_isolated"): 1,
                 ("server/src/apps/gone.rs", "run"): 1,
             },
             check_stale=True,
@@ -1793,8 +1789,9 @@ class TaskIsolationTests(unittest.TestCase):
             "}\n",
         )
         allowlist = {
-            ("server/src/allowed.rs", "mux"): {
+            ("server/src/allowed.rs", "f", "mux"): {
                 "path": "server/src/allowed.rs",
+                "site": "f",
                 "kind": "mux",
                 "count": 1,
                 "stage": "permanent",
@@ -1803,7 +1800,7 @@ class TaskIsolationTests(unittest.TestCase):
         }
         self.assertEqual(static_checks.check_task_isolation(tree.root, allowlist=allowlist), [])
 
-        # Adding a second mux in the same file fails.
+        # Adding a second mux in the same function fails.
         tree.write(
             "server/src/allowed.rs",
             "async fn f() {\n"
@@ -1813,23 +1810,84 @@ class TaskIsolationTests(unittest.TestCase):
             "}\n",
         )
         errors = static_checks.check_task_isolation(tree.root, allowlist=allowlist)
-        self.assertTrue(any("new mux violation (allowed 1, found 2)" in e for e in errors), errors)
+        self.assertTrue(any("new mux violation at f (allowed 1, found 2)" in e for e in errors), errors)
 
         # Reducing hits below allowed count fails as stale.
-        allowlist[("server/src/allowed.rs", "mux")]["count"] = 3
+        allowlist[("server/src/allowed.rs", "f", "mux")]["count"] = 3
         errors = static_checks.check_task_isolation(tree.root, allowlist=allowlist)
-        self.assertTrue(any("stale allowlist entry for mux (allowed 3, found 2)" in e for e in errors), errors)
+        self.assertTrue(any("stale allowlist entry for mux at f (allowed 3, found 2)" in e for e in errors), errors)
 
         # Missing file or zero hits fails as stale.
-        allowlist[("server/src/ghost.rs", "raw-spawn")] = {
+        allowlist[("server/src/ghost.rs", "retired", "raw-spawn")] = {
             "path": "server/src/ghost.rs",
+            "site": "retired",
             "kind": "raw-spawn",
             "count": 1,
             "stage": "PR 7",
             "reason": "Retired file.",
         }
         errors = static_checks.check_task_isolation(tree.root, allowlist=allowlist)
-        self.assertTrue(any("server/src/ghost.rs: stale allowlist entry for raw-spawn" in e for e in errors), errors)
+        self.assertTrue(any("server/src/ghost.rs: stale allowlist entry for raw-spawn at retired" in e for e in errors), errors)
+
+    def test_same_file_equal_count_site_replacement_is_rejected(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/moved.rs",
+            "struct S;\n"
+            "impl S {\n"
+            "  async fn approved_fn(&self) {\n"
+            "    let _ = 1;\n"
+            "  }\n"
+            "  async fn other_fn(&self) {\n"
+            "    // allow-same-task-mux: tries to reuse approved_fn budget\n"
+            "    tokio::select! { _ = a() => {} }\n"
+            "  }\n"
+            "}\n",
+        )
+        allowlist = {
+            ("server/src/moved.rs", "impl S::approved_fn", "mux"): {
+                "path": "server/src/moved.rs",
+                "site": "impl S::approved_fn",
+                "kind": "mux",
+                "count": 1,
+                "stage": "PR 7",
+                "reason": "Approved only in approved_fn.",
+            }
+        }
+        errors = static_checks.check_task_isolation(tree.root, allowlist=allowlist)
+        joined = "\n".join(errors)
+        self.assertIn("stale allowlist entry for mux at impl S::approved_fn (allowed 1, found 0)", joined)
+        self.assertIn("forbidden mux (tokio::select!) at impl S::other_fn outside approved sites", joined)
+        self.assertIn("allow-same-task-mux comment alone cannot approve unallowlisted mux site at impl S::other_fn", joined)
+
+    def test_rejects_locked_and_borrowed_joinset_field_spawns(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "crates/aidash-runtime/src/locked_joinset.rs",
+            "struct Runner {\n"
+            "  tasks: Mutex<JoinSet<()>>,\n"
+            "  rw: RwLock<tokio::task::JoinSet<()>>,\n"
+            "  cell: RefCell<JoinSet<()>>,\n"
+            "}\n"
+            "impl Runner {\n"
+            "  async fn start(&self) -> Result<(), Box<dyn std::error::Error>> {\n"
+            "    self.tasks.lock().unwrap().spawn(async {});\n"
+            "    self.tasks.lock().await.spawn(async {});\n"
+            "    self.tasks.lock().expect(\"poisoned\").spawn(async {});\n"
+            "    self.rw.write().unwrap().spawn(async {});\n"
+            "    self.cell.borrow_mut().spawn(async {});\n"
+            "    let local = Mutex::new(JoinSet::new());\n"
+            "    local.lock().unwrap().spawn(async {});\n"
+            "    Ok(())\n"
+            "  }\n"
+            "}\n",
+        )
+        errors = static_checks.check_task_isolation(tree.root, allowlist={})
+        joined = "\n".join(errors)
+        for line in (8, 9, 10, 11, 12, 14):
+            self.assertIn(f"locked_joinset.rs:{line}: forbidden raw-spawn", joined)
 
     def test_invalid_allowlist_entries_are_rejected(self):
         import json
@@ -1838,13 +1896,14 @@ class TaskIsolationTests(unittest.TestCase):
         tree.write(
             static_checks.TASK_ISOLATION_ALLOWLIST_FILE,
             json.dumps({
-                "schema_version": 1,
+                "schema_version": 2,
                 "entries": [
-                    {"path": "server/src/a.rs", "kind": "unknown-kind", "count": 1, "stage": "PR 7", "reason": "bad"},
-                    {"path": "server/src/b.rs", "kind": "mux", "count": 0, "stage": "PR 7", "reason": "zero"},
-                    {"path": "server/src/c.rs", "kind": "mux", "count": 1, "stage": "PR 7", "reason": "  "},
-                    {"path": "server/src/d.rs", "kind": "mux", "count": 1, "stage": "PR 7", "reason": "one"},
-                    {"path": "server/src/d.rs", "kind": "mux", "count": 1, "stage": "PR 7", "reason": "dup"},
+                    {"path": "server/src/a.rs", "site": "f", "kind": "unknown-kind", "count": 1, "stage": "PR 7", "reason": "bad"},
+                    {"path": "server/src/b.rs", "site": "f", "kind": "mux", "count": 0, "stage": "PR 7", "reason": "zero"},
+                    {"path": "server/src/c.rs", "site": "f", "kind": "mux", "count": 1, "stage": "PR 7", "reason": "  "},
+                    {"path": "server/src/d.rs", "site": "f", "kind": "mux", "count": 1, "stage": "PR 7", "reason": "one"},
+                    {"path": "server/src/d.rs", "site": "f", "kind": "mux", "count": 1, "stage": "PR 7", "reason": "dup"},
+                    {"path": "server/src/e.rs", "kind": "mux", "count": 1, "stage": "PR 7", "reason": "missing site"},
                 ],
             }),
         )
@@ -1853,7 +1912,8 @@ class TaskIsolationTests(unittest.TestCase):
         self.assertIn("invalid kind 'unknown-kind'", joined)
         self.assertIn("count must be >= 1", joined)
         self.assertIn("missing reason", joined)
-        self.assertIn("duplicate entry for server/src/d.rs (mux)", joined)
+        self.assertIn("duplicate entry for server/src/d.rs (f, mux)", joined)
+        self.assertIn("server/src/e.rs: missing site", joined)
 
 
 class CommandTests(unittest.TestCase):

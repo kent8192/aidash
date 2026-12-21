@@ -17,9 +17,12 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 	let database = database.await;
 	let context = reinhardt::InjectionContext::builder(reinhardt::SingletonScope::new()).build();
 	let settings = settings::settings_for(&database.url);
-	let f = crate::bootstrap::initialize(&context, &settings, database.connection.clone())
+	let mut f = crate::bootstrap::initialize(&context, &settings, database.connection.clone())
 		.await
 		.unwrap();
+	let mut profile = (*f.store.capabilities.0).clone();
+	profile.admission = true;
+	f.store.capabilities = crate::capabilities::Runtime::new(profile).unwrap();
 	let tenant = tenant_roots::tenant_scope(&f.store, "acme").await;
 	let thread = f
 		.store

@@ -8,6 +8,8 @@ use std::{
 };
 use tokio::{sync::watch, task::AbortHandle};
 
+static NEXT_SUPERVISOR_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Whether an isolated child is hard-aborted on cancellation or allowed to run
 /// its cooperative async cleanup before releasing its supervisor lease.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -22,9 +24,9 @@ pub enum CancelPolicy {
 	AwaitCleanup,
 }
 
-/// Optional surviving cleanup owner attached to an isolated child task.
-/// Cooperative async cleanup requires a supervisor so the enclosing owner can
-/// await completion even when the spawning parent is cancelled.
+/// Optional surviving cleanup owner attached to a non-cancellable isolated
+/// child task. Cooperative async cleanup requires the cancellable overloads
+/// that deliver [`CancelSignal`] to the child closure.
 #[derive(Debug, Clone, Default)]
 pub enum CleanupOwner {
 	/// Abort on parent drop with no external drain handle.
@@ -33,35 +35,31 @@ pub enum CleanupOwner {
 	/// Register with `supervisor` and hard-abort on cancellation; the barrier
 	/// waits until unwinding and `Drop` finish.
 	AbortUnder(DrainSupervisor),
-	/// Register with `supervisor`, signal cooperative cancellation, and detach
-	/// on parent drop so async cleanup finishes before the barrier releases.
-	AwaitUnder(DrainSupervisor),
 }
 
 impl CleanupOwner {
 	pub(super) fn supervisor(&self) -> Option<&DrainSupervisor> {
 		match self {
 			Self::None => None,
-			Self::AbortUnder(supervisor) | Self::AwaitUnder(supervisor) => Some(supervisor),
-		}
-	}
-
-	pub(super) fn policy(&self) -> CancelPolicy {
-		match self {
-			Self::None | Self::AbortUnder(_) => CancelPolicy::AbortTask,
-			Self::AwaitUnder(_) => CancelPolicy::AwaitCleanup,
+			Self::AbortUnder(supervisor) => Some(supervisor),
 		}
 	}
 }
 
-/// Proof that every child registered under `generation` has completed cleanup
-/// and released its [`ChildLease`].
+/// Proof that every child registered under `supervisor_id` generation
+/// `generation` has completed cleanup, released its [`ChildLease`], and that
+/// admission for that generation is sealed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DrainedGeneration {
+	supervisor_id: u64,
 	generation: u64,
 }
 
 impl DrainedGeneration {
+	pub fn supervisor_id(self) -> u64 {
+		self.supervisor_id
+	}
+
 	pub fn generation(self) -> u64 {
 		self.generation
 	}
@@ -71,14 +69,21 @@ impl DrainedGeneration {
 pub enum DrainError {
 	#[error("supervisor generation {generation} is draining and refuses new children")]
 	Draining { generation: u64 },
+	#[error("drain fence supervisor mismatch: expected {expected}, got {actual}")]
+	SupervisorMismatch { expected: u64, actual: u64 },
 	#[error("drain fence generation mismatch: expected {expected}, got {actual}")]
 	GenerationMismatch { expected: u64, actual: u64 },
+	#[error("supervisor generation {generation} is not sealed and drained")]
+	NotDrained { generation: u64 },
+	#[error("supervisor generation {generation} already advanced to its single successor")]
+	AlreadyAdvanced { generation: u64 },
 	#[error("supervisor generation overflow")]
 	GenerationOverflow,
 }
 
-/// Cooperative cancellation signal passed to children registered with
-/// [`CleanupOwner::AwaitUnder`].
+/// Cooperative cancellation signal passed to children registered through the
+/// cancellable overloads (`try_spawn_isolated_cancellable`,
+/// `TaskGroup::try_spawn_cancellable`).
 #[derive(Debug, Clone)]
 pub struct CancelSignal {
 	receiver: watch::Receiver<bool>,
@@ -120,10 +125,12 @@ struct Entry {
 
 struct Inner {
 	sealed: bool,
+	advanced: bool,
 	entries: HashMap<u64, Entry>,
 }
 
 struct DrainState {
+	supervisor_id: u64,
 	generation: u64,
 	next_id: AtomicU64,
 	inner: Mutex<Inner>,
@@ -147,8 +154,8 @@ impl DrainState {
 	}
 }
 
-/// Lease held inside the outermost scope of a spawned child task.
-/// Dropping it marks the child's cleanup complete.
+/// Lease held as the final field of `LeaseGuardFuture` so it drops only after
+/// the child future and any captured guards drop, even before the first poll.
 pub(super) struct ChildLease {
 	state: Arc<DrainState>,
 	id: u64,
@@ -162,12 +169,12 @@ impl Drop for ChildLease {
 
 /// Surviving cleanup owner that outlives a cancelled parent future.
 ///
-/// Register isolated children via [`CleanupOwner::AbortUnder`] or
-/// [`CleanupOwner::AwaitUnder`]. When a parent is cancelled or withdrawn,
-/// [`Self::abort_and_drain`] seals this generation against new admissions,
-/// cancels or aborts every admitted child, and waits until every child has
-/// finished rollback and dropped its lease before returning
-/// [`DrainedGeneration`].
+/// Register non-cancellable children via [`CleanupOwner::AbortUnder`] or
+/// cooperative children via the `*_cancellable` spawn overloads. When a parent
+/// is cancelled or withdrawn, [`Self::abort_and_drain`] or [`Self::drain`]
+/// seals this generation against new admissions and waits until every admitted
+/// child completes rollback and drops its lease before issuing a
+/// [`DrainedGeneration`] proof bound to this supervisor instance.
 #[derive(Clone)]
 pub struct DrainSupervisor {
 	state: Arc<DrainState>,
@@ -177,6 +184,7 @@ impl std::fmt::Debug for DrainSupervisor {
 	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		formatter
 			.debug_struct("DrainSupervisor")
+			.field("supervisor_id", &self.state.supervisor_id)
 			.field("generation", &self.state.generation)
 			.field("active_count", &self.active_count())
 			.field("draining", &self.is_draining())
@@ -185,20 +193,27 @@ impl std::fmt::Debug for DrainSupervisor {
 }
 
 impl DrainSupervisor {
-	/// Create a new open supervisor generation.
+	/// Create a new open supervisor generation with a unique instance identity.
 	pub fn new(generation: u64) -> Self {
+		let supervisor_id = NEXT_SUPERVISOR_ID.fetch_add(1, Ordering::Relaxed);
 		let (active_tx, _) = watch::channel(0);
 		Self {
 			state: Arc::new(DrainState {
+				supervisor_id,
 				generation,
 				next_id: AtomicU64::new(1),
 				inner: Mutex::new(Inner {
 					sealed: false,
+					advanced: false,
 					entries: HashMap::new(),
 				}),
 				active_tx,
 			}),
 		}
+	}
+
+	pub fn supervisor_id(&self) -> u64 {
+		self.state.supervisor_id
 	}
 
 	pub fn generation(&self) -> u64 {
@@ -327,21 +342,32 @@ impl DrainSupervisor {
 		}
 	}
 
-	/// Wait until every currently admitted child finishes cleanup and drops its
-	/// lease. Call [`Self::request_cancel_all`] or [`Self::abort_and_drain`] to
-	/// seal admission and stop active work.
+	/// Wait until every admitted child finishes cleanup and drops its lease,
+	/// then atomically seal admission before returning the proof so no later
+	/// admission can slip past the fence.
 	pub async fn drain(&self) -> DrainedGeneration {
 		let mut rx = self.state.active_tx.subscribe();
 		loop {
 			if *rx.borrow_and_update() == 0 {
-				return DrainedGeneration {
-					generation: self.state.generation,
-				};
+				let mut inner = self.state.lock();
+				if inner.entries.is_empty() {
+					inner.sealed = true;
+					return DrainedGeneration {
+						supervisor_id: self.state.supervisor_id,
+						generation: self.state.generation,
+					};
+				}
+				continue;
 			}
 			if rx.changed().await.is_err() {
-				return DrainedGeneration {
-					generation: self.state.generation,
-				};
+				let mut inner = self.state.lock();
+				if inner.entries.is_empty() {
+					inner.sealed = true;
+					return DrainedGeneration {
+						supervisor_id: self.state.supervisor_id,
+						generation: self.state.generation,
+					};
+				}
 			}
 		}
 	}
@@ -361,13 +387,30 @@ impl DrainSupervisor {
 		self.drain().await
 	}
 
-	/// Advance to the next generation only after proving this generation has
-	/// drained completely.
+	/// Advance to the single successor generation only after proving this exact
+	/// supervisor instance has sealed admission and drained completely.
 	pub fn next_generation(&self, drained: DrainedGeneration) -> Result<Self, DrainError> {
+		let mut inner = self.state.lock();
+		if drained.supervisor_id != self.state.supervisor_id {
+			return Err(DrainError::SupervisorMismatch {
+				expected: self.state.supervisor_id,
+				actual: drained.supervisor_id,
+			});
+		}
 		if drained.generation != self.state.generation {
 			return Err(DrainError::GenerationMismatch {
 				expected: self.state.generation,
 				actual: drained.generation,
+			});
+		}
+		if !inner.sealed || !inner.entries.is_empty() {
+			return Err(DrainError::NotDrained {
+				generation: self.state.generation,
+			});
+		}
+		if inner.advanced {
+			return Err(DrainError::AlreadyAdvanced {
+				generation: self.state.generation,
 			});
 		}
 		let next = self
@@ -375,6 +418,7 @@ impl DrainSupervisor {
 			.generation
 			.checked_add(1)
 			.ok_or(DrainError::GenerationOverflow)?;
+		inner.advanced = true;
 		Ok(Self::new(next))
 	}
 }

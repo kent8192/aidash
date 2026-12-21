@@ -24,7 +24,7 @@ async fn spawn_isolated_uses_a_distinct_root_and_blocks_exception_inheritance() 
 
 		let output = FAKE_EXCEPTION
 			.scope("legacy-exception", async {
-				OutsideTx::with_root(check, async move |outside| {
+				OutsideTx::with_owner(OutsideTx::with_root(check, async move |outside| {
 					spawn_isolated_root(outside, move |child| {
 						Box::pin(async move {
 							let child_task = tokio::task::id();
@@ -38,7 +38,7 @@ async fn spawn_isolated_uses_a_distinct_root_and_blocks_exception_inheritance() 
 					})
 					.join()
 					.await
-				})
+				}))
 				.await
 			})
 			.await;
@@ -58,7 +58,7 @@ async fn collect_all_orders_results_and_merges_refusal_notes_in_call_order() {
 
 	let merged = refusal_note::within(async {
 		refusal_note::set(Note::new(RefusalCheck::Policy, Some("parent.initial")));
-		let outputs = OutsideTx::with_root(
+		let outputs = OutsideTx::with_owner(OutsideTx::with_root(
 			|_| {},
 			async move |outside| {
 				let mut group = TaskGroup::new();
@@ -76,7 +76,7 @@ async fn collect_all_orders_results_and_merges_refusal_notes_in_call_order() {
 				});
 				group.join_all_ordered().await
 			},
-		)
+		))
 		.await;
 
 		let values: Vec<_> = outputs.iter().map(|out| out.value).collect();
@@ -95,7 +95,7 @@ async fn collect_all_orders_results_and_merges_refusal_notes_in_call_order() {
 
 #[tokio::test]
 async fn expected_visibility_epoch_reports_staleness_even_when_swallowed_and_refuses_adoption() {
-	let outputs = OutsideTx::with_root(
+	let outputs = OutsideTx::with_owner(OutsideTx::with_root(
 		|_| {},
 		async move |outside| {
 			let mut group = TaskGroup::new();
@@ -128,7 +128,7 @@ async fn expected_visibility_epoch_reports_staleness_even_when_swallowed_and_ref
 			});
 			group.join_all_ordered().await
 		},
-	)
+	))
 	.await;
 
 	assert!(!outputs[0].visibility_stale);
@@ -155,7 +155,7 @@ async fn fail_fast_aborts_siblings_and_waits_for_cleanup_before_returning_error(
 		}
 	}
 
-	let result = OutsideTx::with_root(
+	let result = OutsideTx::with_owner(OutsideTx::with_root(
 		|_| {},
 		async |outside| {
 			let mut group: TaskGroup<Result<(), &'static str>> = TaskGroup::new();
@@ -178,7 +178,7 @@ async fn fail_fast_aborts_siblings_and_waits_for_cleanup_before_returning_error(
 			});
 			group.join_fail_fast().await
 		},
-	)
+	))
 	.await;
 
 	let TaskGroupError::Failed(failed) = result.unwrap_err() else {
@@ -209,7 +209,7 @@ async fn panic_waits_for_sibling_cleanup_before_resume_unwind() {
 		}
 	}
 
-	let outcome = AssertUnwindSafe(OutsideTx::with_root(
+	let outcome = AssertUnwindSafe(OutsideTx::with_owner(OutsideTx::with_root(
 		|_| {},
 		async |outside| {
 			let mut group = TaskGroup::new();
@@ -227,7 +227,7 @@ async fn panic_waits_for_sibling_cleanup_before_resume_unwind() {
 			});
 			group.join_all_ordered().await
 		},
-	))
+	)))
 	.catch_unwind()
 	.await;
 
@@ -252,7 +252,7 @@ async fn cancelled_parent_keeps_drain_barrier_until_delayed_async_cleanup_finish
 	let started = Arc::clone(&child_started);
 	let rollback_gate = Arc::clone(&allow_rollback);
 	let rollback_flag = Arc::clone(&rollback_done);
-	let mut parent = Box::pin(OutsideTx::with_root(
+	let mut parent = Box::pin(OutsideTx::with_owner(OutsideTx::with_root(
 		|_| {},
 		async move |outside| {
 			let mut group: TaskGroup<()> = TaskGroup::new();
@@ -272,7 +272,7 @@ async fn cancelled_parent_keeps_drain_barrier_until_delayed_async_cleanup_finish
 				.unwrap();
 			group.join_all_ordered().await;
 		},
-	));
+	)));
 
 	assert!(futures_util::poll!(&mut parent).is_pending());
 	child_started.notified().await;
@@ -345,7 +345,7 @@ async fn cancelled_parent_with_abort_under_waits_for_delayed_drop_before_releasi
 	let ds = Arc::clone(&drop_started);
 	let rd = Arc::clone(&release_drop);
 	let df = Arc::clone(&drop_finished);
-	let mut parent_future = Box::pin(OutsideTx::with_root(
+	let mut parent_future = Box::pin(OutsideTx::with_owner(OutsideTx::with_root(
 		|_| {},
 		async move |outside| {
 			let mut group: TaskGroup<()> = TaskGroup::new();
@@ -366,7 +366,7 @@ async fn cancelled_parent_with_abort_under_waits_for_delayed_drop_before_releasi
 				.unwrap();
 			group.join_all_ordered().await;
 		},
-	));
+	)));
 
 	assert!(futures_util::poll!(&mut parent_future).is_pending());
 	child_started.notified().await;
@@ -385,14 +385,217 @@ async fn cancelled_parent_with_abort_under_waits_for_delayed_drop_before_releasi
 	assert_eq!(drained.generation(), 5);
 	assert!(drop_finished.load(Ordering::SeqCst));
 
-	let wrong_fence = DrainSupervisor::new(9).next_generation(drained);
+	let other_supervisor = DrainSupervisor::new(9);
+	let wrong_fence = other_supervisor.next_generation(drained);
 	assert_eq!(
 		wrong_fence.unwrap_err(),
-		DrainError::GenerationMismatch {
-			expected: 9,
-			actual: 5
+		DrainError::SupervisorMismatch {
+			expected: other_supervisor.supervisor_id(),
+			actual: supervisor.supervisor_id(),
 		}
 	);
+}
+
+#[tokio::test]
+async fn drain_proof_binds_supervisor_seals_idle_and_advances_once() {
+	// (a) Proof from supervisor A is rejected by supervisor B at the same generation number.
+	let sup_a = DrainSupervisor::new(1);
+	let sup_b = DrainSupervisor::new(1);
+	let proof_a = sup_a.drain().await;
+	assert_eq!(
+		sup_b.next_generation(proof_a).unwrap_err(),
+		DrainError::SupervisorMismatch {
+			expected: sup_b.supervisor_id(),
+			actual: sup_a.supervisor_id(),
+		}
+	);
+	// (b) Idle drain() seals admission immediately so subsequent admission is refused.
+	assert!(sup_a.is_draining());
+	assert!(matches!(
+		sup_a.register(CancelPolicy::AbortTask),
+		Err(DrainError::Draining { generation: 1 })
+	));
+	assert_eq!(sup_b.drain().await.supervisor_id(), sup_b.supervisor_id());
+
+	// (c) Concurrent next_generation calls from one generation succeed exactly once.
+	let mut handles = Vec::new();
+	for _ in 0..8 {
+		let cloned = sup_a.clone();
+		handles.push(tokio::spawn(async move { cloned.next_generation(proof_a) }));
+	}
+	let mut succeeded = 0;
+	let mut already_advanced = 0;
+	for handle in handles {
+		match handle.await.unwrap() {
+			Ok(next) => {
+				assert_eq!(next.generation(), 2);
+				assert_ne!(next.supervisor_id(), sup_a.supervisor_id());
+				succeeded += 1;
+			}
+			Err(DrainError::AlreadyAdvanced { generation: 1 }) => already_advanced += 1,
+			Err(other) => panic!("unexpected error: {other:?}"),
+		}
+	}
+	assert_eq!(succeeded, 1);
+	assert_eq!(already_advanced, 7);
+}
+
+#[tokio::test]
+async fn abort_before_first_poll_holds_drain_barrier_until_captured_guard_drops() {
+	let supervisor = DrainSupervisor::new(3);
+	let polled = Arc::new(AtomicBool::new(false));
+	let drop_finished = Arc::new(AtomicBool::new(false));
+	let drain_finished_while_dropping = Arc::new(AtomicBool::new(false));
+
+	struct Guard {
+		supervisor: DrainSupervisor,
+		finished: Arc<AtomicBool>,
+		drain_saw_zero_early: Arc<AtomicBool>,
+	}
+	impl Drop for Guard {
+		fn drop(&mut self) {
+			std::thread::sleep(Duration::from_millis(60));
+			if self.supervisor.active_count() == 0 {
+				self.drain_saw_zero_early.store(true, Ordering::SeqCst);
+			}
+			self.finished.store(true, Ordering::SeqCst);
+		}
+	}
+
+	let sup_child = supervisor.clone();
+	let sup_guard = supervisor.clone();
+	let polled_child = Arc::clone(&polled);
+	let finished_guard = Arc::clone(&drop_finished);
+	let waiter_finished_ref = Arc::clone(&drop_finished);
+	let early_flag = Arc::clone(&drain_finished_while_dropping);
+
+	// Register first while this current_thread task has not yielded, so the waiter
+	// is guaranteed to observe active_count == 1 and the child stays unpolled.
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			let captured = Guard {
+				supervisor: sup_guard,
+				finished: finished_guard,
+				drain_saw_zero_early: early_flag,
+			};
+			let handle = try_spawn_isolated_with_context(
+				outside,
+				ChildContext::new().abort_under(sup_child),
+				async move {
+					let _captured = captured;
+					polled_child.store(true, Ordering::SeqCst);
+				},
+			)
+			.unwrap();
+			assert_eq!(supervisor.active_count(), 1);
+
+			let sup_waiter = supervisor.clone();
+			let (drain_started_tx, drain_started_rx) = std::sync::mpsc::channel();
+			let (drained_tx, drained_rx) = tokio::sync::oneshot::channel();
+			let waiter = std::thread::spawn(move || {
+				let rt = tokio::runtime::Builder::new_current_thread()
+					.enable_all()
+					.build()
+					.unwrap();
+				rt.block_on(async move {
+					drain_started_tx.send(()).unwrap();
+					let drained = sup_waiter.drain().await;
+					assert!(
+						waiter_finished_ref.load(Ordering::SeqCst),
+						"drain returned before unpolled child's captured guard finished dropping"
+					);
+					let _ = drained_tx.send(drained);
+				})
+			});
+			drain_started_rx.recv().unwrap();
+
+			// Drop immediately without yielding: the spawned task is aborted before its first poll.
+			drop(handle);
+			let drained = tokio::time::timeout(Duration::from_secs(5), drained_rx)
+				.await
+				.expect("supervisor drain must finish after unpolled child drops")
+				.unwrap();
+			waiter.join().unwrap();
+			assert_eq!(drained.generation(), 3);
+			assert_eq!(drained.supervisor_id(), supervisor.supervisor_id());
+		},
+	))
+	.await;
+
+	assert!(
+		!polled.load(Ordering::SeqCst),
+		"child should not have been polled"
+	);
+	assert!(drop_finished.load(Ordering::SeqCst));
+	assert!(!drain_finished_while_dropping.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn non_cancellable_apis_drain_pending_children_without_force_abort() {
+	let sup1 = DrainSupervisor::new(1);
+	let sup2 = DrainSupervisor::new(1);
+	let sup3 = DrainSupervisor::new(1);
+
+	let s1 = sup1.clone();
+	let s2 = sup2.clone();
+	let s3 = sup3.clone();
+	let started1 = Arc::new(Notify::new());
+	let started2 = Arc::new(Notify::new());
+	let started3 = Arc::new(Notify::new());
+	let st1 = Arc::clone(&started1);
+	let st2 = Arc::clone(&started2);
+	let st3 = Arc::clone(&started3);
+
+	let mut parent = Box::pin(OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			let _h1 = try_spawn_isolated_with_context(
+				outside,
+				ChildContext::new().abort_under(s1),
+				async move {
+					st1.notify_one();
+					std::future::pending::<()>().await;
+				},
+			)
+			.unwrap();
+			let mut group = TaskGroup::new();
+			group
+				.try_spawn_with_context(outside, ChildContext::new().abort_under(s2), async move {
+					st2.notify_one();
+					std::future::pending::<()>().await;
+				})
+				.unwrap();
+			let _h3 = try_spawn_independent_root(
+				|_| {},
+				CleanupOwner::AbortUnder(s3),
+				None,
+				move |_child| {
+					Box::pin(async move {
+						st3.notify_one();
+						std::future::pending::<()>().await;
+					})
+				},
+			)
+			.unwrap();
+			std::future::pending::<()>().await;
+		},
+	)));
+
+	assert!(futures_util::poll!(&mut parent).is_pending());
+	started1.notified().await;
+	started2.notified().await;
+	started3.notified().await;
+
+	// Normal abort_and_drain (NOT force_abort_and_drain) must finish promptly for all three.
+	for sup in [&sup1, &sup2, &sup3] {
+		let drained = tokio::time::timeout(Duration::from_secs(2), sup.abort_and_drain())
+			.await
+			.expect("non-cancellable child must abort and drain without force_abort");
+		assert_eq!(drained.supervisor_id(), sup.supervisor_id());
+		assert_eq!(sup.active_count(), 0);
+	}
+	drop(parent);
 }
 
 #[tokio::test]
@@ -410,7 +613,7 @@ async fn force_abort_and_drain_terminates_stuck_await_cleanup_child() {
 	let sup = supervisor.clone();
 	let child_started = Arc::clone(&started);
 	let child_dropped = Arc::clone(&dropped);
-	let mut parent = Box::pin(OutsideTx::with_root(
+	let mut parent = Box::pin(OutsideTx::with_owner(OutsideTx::with_root(
 		|_| {},
 		async move |outside| {
 			let mut group: TaskGroup<()> = TaskGroup::new();
@@ -423,7 +626,7 @@ async fn force_abort_and_drain_terminates_stuck_await_cleanup_child() {
 				.unwrap();
 			group.join_all_ordered().await;
 		},
-	));
+	)));
 
 	assert!(futures_util::poll!(&mut parent).is_pending());
 	started.notified().await;
