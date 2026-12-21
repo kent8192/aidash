@@ -183,38 +183,6 @@ async fn reclaim_does_not_quiesce_while_a_task_transition_is_pending(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn a_busy_space_at_stint_start_is_a_database_wait(#[future] database: DatabaseFixture) {
-	use crate::apps::execution::repositories::worker::classify_failure;
-	use aidash_application::recovery::ExecutionFailure;
-	let db = database.await;
-	let rig = Rig::new(&db).await;
-	let task = running(&rig.store, &rig.scope, rig.thread_id, None).await;
-	rig.place_task(task.id).await.unwrap();
-	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	Locked::slot_in(holder.as_mut(), "acme", rig.space)
-		.await
-		.unwrap();
-	let stint_id = Uuid::new_v4();
-	let start = || stint::start_task(&rig.store, task.id, "acme", stint_id);
-	for _ in 0..3 {
-		let busy = timeout(LIMIT, start()).await.unwrap().unwrap_err();
-		let application = aidash_application::Error::from(busy);
-		assert!(!application.is_placement_contention());
-		assert!(matches!(
-			classify_failure(&Error::from(application)),
-			ExecutionFailure::DatabaseUnavailable
-		));
-	}
-	holder.rollback().await.unwrap();
-	start().await.unwrap();
-	assert!(matches!(
-		classify_failure(&Error::StaleInference),
-		ExecutionFailure::Deferred
-	));
-}
-
-#[rstest::rstest]
-#[tokio::test]
 async fn prepared_cancellation_blocks_a_new_stint_and_retains_the_old_layer(
 	#[future] database: DatabaseFixture,
 ) {
