@@ -104,10 +104,12 @@ pub(super) fn pool_backend_with_deadline(
 	deadline: Option<Duration>,
 ) -> Arc<Bounded> {
 	let size = pool.options().get_max_connections() as usize;
+	let connect_options = pool.connect_options();
 	// Always wrapped, even with no deadline or name: the Visibility Epoch
 	// check (ADR 0153) lives here.
 	Arc::new(Bounded {
 		inner: PostgresBackend::new(pool),
+		connect_options,
 		active: Arc::default(),
 		deadline,
 		name,
@@ -364,6 +366,7 @@ macro_rules! checked {
 
 pub(super) struct Bounded {
 	inner: PostgresBackend,
+	connect_options: Arc<PgConnectOptions>,
 	active: Arc<AtomicUsize>,
 	deadline: Option<Duration>,
 	name: Option<&'static str>,
@@ -489,7 +492,10 @@ impl Bounded {
 			return Err(error);
 		}
 		let mut owner = Box::new(Remembering::new(Box::new(tx)));
-		if let Err(error) = owner.stage_events(self.publication).await {
+		if let Err(error) = owner
+			.stage_events(self.publication, &self.connect_options)
+			.await
+		{
 			if let Err(rollback_error) = owner.rollback().await {
 				tracing::warn!(%rollback_error, "rolling back after event staging failed");
 				return Err(unconfirmed_rollback_with(error, rollback_error));

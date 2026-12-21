@@ -4627,6 +4627,14 @@
       "reason": "Provisional baseline; migrated with Cross-Cell coordinator in Stack PR 7."
     },
     {
+      "path": "server/src/database/disposal.rs",
+      "site": "spawn_watcher_if_needed",
+      "kind": "raw-spawn",
+      "count": 1,
+      "stage": "PR 3",
+      "reason": "Spawns a DB-only backend termination watcher (no provider I/O, no transaction) when a DisposalHold entry outlives or skips after_release (ADR 0234)."
+    },
+    {
       "path": "server/src/database/native.rs",
       "site": "impl InScope::run_one",
       "kind": "tx-owner",
