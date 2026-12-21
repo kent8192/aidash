@@ -158,15 +158,22 @@ pub(crate) async fn visible(
 			},
 		};
 		if !allowed
-			|| !db::active(&mut **access.tx, &tenant, &scope, id, revision).await?
-			|| !db::authorized(
+			|| !db::active(
 				&mut **access.tx,
 				&tenant,
-				&access.subjects,
 				&scope,
-				&sources,
+				id,
+				revision,
+				!sources.is_empty(),
 			)
-			.await?
+			.await? || !db::authorized(
+			&mut **access.tx,
+			&tenant,
+			&access.subjects,
+			&scope,
+			&sources,
+		)
+		.await?
 		{
 			return Ok(false);
 		}

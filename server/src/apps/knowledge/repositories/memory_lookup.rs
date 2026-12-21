@@ -30,11 +30,10 @@ impl Reader {
 	}
 }
 
-fn scoped(tenant: &str, scope: &MemoryScope) -> SelectStatement {
+fn scoped_all(tenant: &str, scope: &MemoryScope) -> SelectStatement {
 	let mut q = Query::select();
 	q.from(Alias::new("memory_documents"))
-		.and_where(Expr::col("tenant").eq(tenant))
-		.and_where(Expr::col("revoked").eq(false));
+		.and_where(Expr::col("tenant").eq(tenant));
 	let kind = match scope {
 		MemoryScope::Tenant => "tenant",
 		MemoryScope::Node(node) => {
@@ -65,6 +64,12 @@ fn scoped(tenant: &str, scope: &MemoryScope) -> SelectStatement {
 		}
 	};
 	q.and_where(Expr::col("scope_kind").eq(kind));
+	q
+}
+
+fn scoped(tenant: &str, scope: &MemoryScope) -> SelectStatement {
+	let mut q = scoped_all(tenant, scope);
+	q.and_where(Expr::col("revoked").eq(false));
 	q
 }
 
@@ -411,10 +416,11 @@ pub(crate) async fn active(
 	scope: &MemoryScope,
 	id: Uuid,
 	revision: i64,
+	per_entry_provenance: bool,
 ) -> Result<bool> {
-	Ok(native::query(
-		&scoped(tenant, scope)
-			.column(Alias::new("id"))
+	let Some(row) = native::query(
+		&scoped_all(tenant, scope)
+			.columns(["doc_kind", "revoked"].map(Alias::new))
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.and_where(Expr::col("revision").gte(revision))
 			.lock(LockType::Share)
@@ -422,7 +428,19 @@ pub(crate) async fn active(
 	)
 	.fetch_optional(tx)
 	.await?
-	.is_some())
+	else {
+		return Ok(false);
+	};
+	let revoked: bool = row.try_get("revoked")?;
+	if !revoked {
+		return Ok(true);
+	}
+	// An L0 INDEX document carries per-delivered-entry provenance (checked by
+	// `authorized` immediately after). Rotating or revoking the shared INDEX
+	// container when an unrelated entry is withdrawn must not poison Runs whose
+	// delivered entries remain authorized (ADR 0217 / ADR 0218).
+	let doc_kind: String = row.try_get("doc_kind")?;
+	Ok(doc_kind == "index" && per_entry_provenance)
 }
 
 pub(crate) async fn run_thread(tx: &mut Tx, tenant: &str, run: Uuid) -> Result<Uuid> {
