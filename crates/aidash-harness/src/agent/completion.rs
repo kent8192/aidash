@@ -370,7 +370,7 @@ fn independent_transcript(
 		current["omitted_attachments"] = json!(omitted_attachments);
 	}
 	ModelContext::Native(NativeContext {
-		revision: ProjectionVersion::NativeV5,
+		revision: aidash_domain::projection::ProjectionVersion::NativeV5,
 		standalone: false,
 		attachments,
 		history,

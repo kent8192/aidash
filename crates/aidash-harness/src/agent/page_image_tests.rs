@@ -991,7 +991,7 @@ fn twenty_pages() -> (Run, HarnessBackend) {
 			call: ToolCall {
 				id: format!("read-{}", p.page),
 				name: "file_read".into(),
-				arguments: json!({"path":p.source_path,"page":p.page,"representation":"page_image"}),
+				arguments: json!({"path":p.origin.source_ref().to_string(),"page":p.page,"representation":"page_image"}),
 			},
 			result: json!({"status":"completed","metadata":"x".repeat(1300)}),
 			media: Some(Box::new(MediaReference {
