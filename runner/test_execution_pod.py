@@ -166,7 +166,7 @@ class FullDiskRegressionTest(unittest.TestCase):
         settings = {'scratch_space_id': 's', 'image': 'image@sha256:' + 'a' * 64,
                     'cpu': 1, 'cpu_millis': 750, 'memory_bytes': 2 << 30,
                     'capacity_bytes': 8 << 30, 'docker_enabled': False}
-        config = {'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64, 'namespace': 'sandbox'}
+        config = {'helper_base_abi': 'rust', 'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64, 'namespace': 'sandbox'}
         claim, pod = execution_manifests(settings, config)
         # The reservation lives at Pod level; container requests would pin it.
         self.assertEqual(pod['spec']['resources']['requests'],
@@ -211,7 +211,7 @@ class FullDiskRegressionTest(unittest.TestCase):
         from task_pod_fixtures import execution_manifests
         settings = {'scratch_space_id': 's', 'image': 'image@sha256:' + 'a' * 64, 'cpu': 2,
                     'memory_bytes': 2 << 30, 'capacity_bytes': 2 << 30, 'docker_enabled': False}
-        config = {'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64, 'namespace': 'sandbox'}
+        config = {'helper_base_abi': 'rust', 'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64, 'namespace': 'sandbox'}
         _, pod = execution_manifests(settings, config)
         mount = next(item for item in pod['spec']['containers'][0]['volumeMounts']
                      if item['mountPath'] == '/scratch-system/operations')
@@ -473,7 +473,7 @@ class StartupStorageRegressionTest(unittest.TestCase):
         from task_pod_fixtures import execution_manifests
         settings = {'scratch_space_id': 's', 'image': 'image@sha256:' + 'a' * 64, 'cpu': 2,
                     'memory_bytes': 2 << 30, 'capacity_bytes': 2 << 30, 'docker_enabled': False}
-        config = {'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64, 'namespace': 'sandbox'}
+        config = {'helper_base_abi': 'rust', 'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64, 'namespace': 'sandbox'}
         _, pod = execution_manifests(settings, config)
         spec = pod['spec']
         execution = spec['containers'][0]
@@ -767,7 +767,7 @@ class ExecutionPodControllerTest(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         backend.root = Path(temporary.name)
-        config = {'runtime_class': 'aidash-gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64,
+        config = {'helper_base_abi': 'python', 'runtime_class': 'aidash-gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64,
                   'namespace': 'aidash-sandbox', 'proxy_endpoint': 'http://10.0.0.8:8888',
                   'proxy_namespace': 'gateway', 'proxy_selector': {'app': 'gateway'}}
         settings = {'scratch_space_id': 'id', 'image': 'image@sha256:' + 'a' * 64, 'cpu': 2,
@@ -922,7 +922,7 @@ class ExecutionPodHttpTest(unittest.TestCase):
         from execution_pod import ExecutionPodController, ExecutionPodError, execution_manifests
         from task_pod_fixtures import settings_for_task
 
-        config = {'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64,
+        config = {'helper_base_abi': 'python', 'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64,
                   'namespace': 'sandbox', 'resolved_image_source': 'imageVolume'}
         settings = settings_for_task(
             {'scratch_space_id': 'id', 'image': 'image@sha256:' + 'a' * 64, 'cpu': 2,
@@ -3529,7 +3529,7 @@ class LongRunningBackgroundTest(unittest.TestCase):
         self.pod = {'metadata': {'uid': 'original', 'annotations': {'aidash.run/helper-protocol': '2.0.0'}},
                     'spec': {'containers': [{'name': 'execution', 'image': 'original-base'}]},
                     'status': {'phase': 'Running'}}
-        self.controller = ExecutionPodController(self, {'helper_image': 'original-base'}, admitted=True)
+        self.controller = ExecutionPodController(self, {'helper_base_abi': 'python', 'helper_image': 'original-base'}, admitted=True)
 
     def kube(self, args, data=None, **kwargs):
         import json
@@ -3780,7 +3780,7 @@ class HelperUpdateTest(unittest.TestCase):
         from execution_pod import ExecutionPodController, ExecutionPodError
         settings = {'scratch_space_id': 's', 'image': 'image@sha256:' + 'a' * 64, 'cpu': 2,
                     'memory_bytes': 2 << 30, 'capacity_bytes': 2 << 30, 'docker_enabled': False}
-        config = {'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64, 'namespace': 'sandbox'}
+        config = {'helper_base_abi': 'rust', 'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64, 'namespace': 'sandbox'}
         pod = {'metadata': {'uid': 'uid'}, 'status': {'phase': 'Running'},
                'spec': {'containers': [{'name': 'execution', 'image': 'old'}]}}
         claim = {'spec': {'resources': {'requests': {'storage': str(2 << 30)}}}}
@@ -4275,10 +4275,10 @@ class BootstrapReadinessRegressionTest(unittest.TestCase):
         from task_pod_fixtures import execution_manifests
         settings = {'scratch_space_id': 's', 'image': 'image@sha256:' + 'a' * 64, 'cpu': 2,
                     'memory_bytes': 2 << 30, 'capacity_bytes': 2 << 30, 'docker_enabled': False}
-        config = {'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64, 'namespace': 'sandbox'}
+        config = {'helper_base_abi': 'rust', 'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64, 'namespace': 'sandbox'}
         _, pod = execution_manifests(settings, config)
         probe = pod['spec']['containers'][0]['readinessProbe']
-        self.assertEqual(probe['exec']['command'], base_command('ready'))
+        self.assertEqual(probe['exec']['command'], base_command('ready', static=True))
 
 
 class GuardV2IdentityTest(unittest.TestCase):
@@ -4532,6 +4532,58 @@ class RootAdmissionTest(unittest.TestCase):
                 with self.assertRaisesRegex(ExecutionPodError, 'process ceiling is not enforced'):
                     controller._verify_running_pod('pod', {'docker_enabled': False})
 
+    def test_startup_admission_requires_a_verified_storage_write(self):
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from execution_pod import ExecutionPodController, ExecutionPodError
+        from user_probe import FORK_PROBE_LIMIT
+
+        pod = {'metadata': {'uid': 'uid', 'annotations': {'aidash.run/epoch': '1'}},
+               'status': {'containerStatuses': [
+                   {'name': 'execution', 'state': {'running': {}}, 'containerID': 'a' * 64}]}}
+        user = {'uid': 0, 'kernel': 'gvisor', 'no_new_privs': 1,
+                'caps': {name: 0 for name in ('CapInh', 'CapPrm', 'CapEff', 'CapBnd', 'CapAmb')},
+                'process_limit': [FORK_PROBE_LIMIT, FORK_PROBE_LIMIT], 'fork_denied': True,
+                'process_limit_locked': True, 'process_limit_unraiseable': True,
+                'system_absent': True, 'user_namespace_blocked': True, 'proc_root_blocked': True,
+                'service_account_absent': True, 'raw_socket': False,
+                'root_writable': True, 'helpers_read_only': True}
+        settings = {'docker_enabled': False, '_admission': True}
+
+        def admit(storage):
+            backend = Mock()
+            backend.guard_execution_pod.return_value = {
+                'host_tasks': 64 + FORK_PROBE_LIMIT * 3, 'guest_processes': FORK_PROBE_LIMIT, 'swap_bytes': 0}
+            backend.kube.side_effect = [SimpleNamespace(stdout=json.dumps(report)) for report in (user, storage)]
+            controller = ExecutionPodController(backend, {})
+            controller._get = Mock(return_value=pod)
+            controller._record_guard = Mock()
+            controller._verify_network_pod = Mock()
+            return controller, backend
+
+        controller, backend = admit({'storage_bytes': 16 << 20, 'storage_verified': True, 'storage_error': None})
+        self.assertEqual(controller._verify_running_pod('pod', settings), 'uid')
+        self.assertEqual([call.args[0][-1] for call in backend.kube.call_args_list], ['user', 'storage'])
+        controller, _ = admit({'storage_bytes': 16 << 20, 'storage_verified': False, 'storage_error': 'EIO'})
+        with self.assertRaisesRegex(ExecutionPodError, 'storage write probe failed: EIO'):
+            controller._verify_running_pod('pod', settings)
+
+    def test_storage_probe_reports_a_failed_flush_and_leaves_no_file(self):
+        import errno
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from user_probe import storage_probe
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'probe'
+            self.assertEqual(storage_probe(str(path), 3 << 20),
+                             {'storage_bytes': 3 << 20, 'storage_verified': True, 'storage_error': None})
+            self.assertFalse(path.exists())
+            with patch('user_probe.os.fsync', side_effect=OSError(errno.EIO, 'I/O error')):
+                self.assertEqual(storage_probe(str(path), 1 << 20)['storage_error'], 'EIO')
+            self.assertFalse(path.exists())
+
     def test_guard_allows_only_same_sentry_to_transition_from_init_to_execution(self):
         import json
         import tempfile
@@ -4684,6 +4736,53 @@ class AdmissionGateOrderTest(unittest.TestCase):
         controller._record_volume = Mock()
         controller._admit_pod('scratch-' + 'a' * 48, {'scratch_space_id': 'scratch'})
         self.assertEqual(events, ['waiting', 'guard', 'release'])
+
+    def unprovisioned_admission(self, selected_at):
+        """Admit a Pod whose claim gets a node at `selected_at` and is never bound (#1832)."""
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from execution_pod import ExecutionPodController
+        clock = [0.0]
+
+        class Backend:
+            def kube(self, args, data=None, **_kwargs):
+                if args[:2] == ['get', 'pvc']:
+                    annotations = {'volume.kubernetes.io/selected-node': 'node-1'} if clock[0] >= selected_at else {}
+                    value = {'metadata': {'uid': 'claim', 'annotations': annotations}, 'spec': {}}
+                elif args[:2] == ['get', 'events']:
+                    value = {'items': []}
+                else:
+                    value = {'metadata': {'uid': 'pod-uid', 'annotations': {'aidash.run/epoch': '1'}},
+                             'spec': {}, 'status': {'phase': 'Pending'}}
+                return SimpleNamespace(stdout=json.dumps(value).encode(), returncode=0)
+
+        controller = ExecutionPodController(Backend(), {'claim_name': 'task-layer-1'}, admitted=True)
+        controller._check_startup_problem = Mock()
+        with patch('time.monotonic', side_effect=lambda: clock[0]), \
+             patch('time.sleep', side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)):
+            try:
+                controller._admit_pod('scratch-' + 'a' * 48, {'scratch_space_id': 'scratch', 'capacity_bytes': 1 << 30})
+            except Exception as error:
+                return error, clock[0]
+        raise AssertionError('admission passed without a volume')
+
+    def test_a_claim_unbound_120_seconds_after_node_selection_names_the_storage(self):
+        from execution_pod import ExecutionPodError
+        error, elapsed = self.unprovisioned_admission(selected_at=30)
+        self.assertIsInstance(error, ExecutionPodError)
+        self.assertEqual(error.code, 'volume_unprovisionable')
+        self.assertIn('node-1', error.message)
+        self.assertIn('120 s', error.message)
+        self.assertGreaterEqual(elapsed, 150)
+        self.assertLess(elapsed, 160)
+
+    def test_the_storage_clock_starts_at_node_selection(self):
+        from execution_pod import PodStartupWait
+        # Selected at 200 s, the 120 s limit would end after the 300 s gate.
+        error, _ = self.unprovisioned_admission(selected_at=200)
+        self.assertIsInstance(error, PodStartupWait)
+        self.assertEqual(error.code, 'startup_timeout')
 
     def test_network_evidence_requires_gateway_and_denies_all_other_targets(self):
         from execution_pod import verify_network_probe
@@ -4936,6 +5035,27 @@ class StartupAdmissionTest(unittest.TestCase):
         self.assertEqual(runner.execution_pods.ensure.call_count, 3)
         self.assertEqual(runner.execution_pods.delete.call_count, 3)
 
+    def test_unprovisionable_storage_waits_for_the_backoff_instead_of_quick_retries(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from control import Runner
+        from execution_pod import ExecutionPodError
+        runner = object.__new__(Runner)
+        runner.config = {'image': 'image@sha256:' + 'a' * 64}
+        failure = ExecutionPodError('volume_unprovisionable', 'no volume 120 s after node node-1 was selected')
+        runner.execution_pods = SimpleNamespace(config={'enabled': True, 'image_source': 'nodeCache'},
+            admitted=False, sweep_canaries=Mock(), ensure=Mock(side_effect=failure), delete=Mock())
+        runner.task_pods = Mock()
+        runner.task_pods.deadlines = {}
+        runner.task_pods.controller.return_value = runner.execution_pods
+        runner.proven = True  # Activation follows a passed isolation proof (#1944).
+        with patch('control.time.sleep'):
+            runner.activate_execution_pods()
+        self.assertFalse(runner.execution_pods.admitted)
+        self.assertIn('node node-1', runner.execution_pods.admission_error)
+        self.assertEqual(runner.execution_pods.ensure.call_count, 1)
+        self.assertEqual(runner.execution_pods.delete.call_count, 1)
+
     def test_a_transient_start_failure_is_retried(self):
         from types import SimpleNamespace
         from unittest.mock import Mock, patch
@@ -5051,7 +5171,15 @@ class StartupAdmissionTest(unittest.TestCase):
 
         runner = self.admission_runner('imageVolume')
         runner.kube = Mock(return_value=SimpleNamespace(returncode=0, stdout=b''))
-        runner.kube_json = Mock(side_effect=[{'status': {'phase': phase}} for phase in ('Failed', 'Succeeded')])
+        phases = iter(('Failed', 'Succeeded'))
+
+        def kube_json(arguments):
+            # The probe Pod's phases; the pool reads the Pods labelled with its row.
+            if arguments[:2] == ['get', 'pods']:
+                return {'items': []}
+            return {'status': {'phase': next(phases)}}
+
+        runner.kube_json = Mock(side_effect=kube_json)
         runner.activate_execution_pods()
         self.assertIn('ImageVolume probe failed', runner.execution_pods.admission_error)
 
@@ -5513,14 +5641,14 @@ class ReviewRegressionTest(unittest.TestCase):
     def test_init_only_mounts_system_subpath(self):
         from task_pod_fixtures import execution_manifests
         settings = {'scratch_space_id':'s','image':'image@sha256:'+'a'*64,'cpu':2,'memory_bytes':2<<30,'capacity_bytes':2<<30,'docker_enabled':False}
-        config = {'runtime_class':'aidash-gvisor','helper_image':'helper@sha256:'+'b'*64,'namespace':'sandbox'}
+        config = {'helper_base_abi':'rust','runtime_class':'aidash-gvisor','helper_image':'helper@sha256:'+'b'*64,'namespace':'sandbox'}
         _, pod = execution_manifests(settings, config)
         image = next(item for item in pod['spec']['initContainers'] if item['name'] == 'image-root')
         self.assertEqual({m['name'] for m in image['volumeMounts']}, {'helpers', 'image-env'})
         self.assertIn('image-environment', image['command'])
         blanked = {item['name'] for item in image['env'] if item['value'] == ''}
         self.assertLessEqual({'LD_PRELOAD', 'LD_AUDIT', 'LD_LIBRARY_PATH', 'PYTHONPATH', 'PYTHONHOME'}, blanked)
-        self.assertIn('-I', image['command'])
+        self.assertEqual(image['command'], ['/.aidash-helpers/aidash-pod-helper', 'image-environment'])
         env = {item['name']:item['value'] for item in image['env']}
         for name in ('LD_PRELOAD','LD_LIBRARY_PATH','PYTHONPATH','PYTHONHOME'):
             self.assertEqual(env[name], '')

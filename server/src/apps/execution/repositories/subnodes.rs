@@ -60,6 +60,7 @@ async fn lock_control(
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("id").eq(Expr::value(run)))
 			.lock(lock)
+			.lock_behavior(reinhardt::query::LockBehavior::Nowait)
 			.to_string(PostgresQueryBuilder),
 	)
 	.columns(&["control", "control_source"])
@@ -172,6 +173,7 @@ impl EndScope for NativeCascade<'_> {
 			.and_where(Expr::col("state").eq("active"))
 			.order_by(Alias::new("id"), Order::Asc)
 			.lock(LockType::Update)
+			.lock_behavior(reinhardt::query::LockBehavior::Nowait)
 			.build(PostgresQueryBuilder);
 		let rows = self
 			.tx
@@ -236,7 +238,8 @@ impl EndScope for NativeCascade<'_> {
 			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 			.and_where(controllable.clone().or(creates_subnodes))
 			.order_by(Alias::new("id"), Order::Asc)
-			.lock(LockType::NoKeyUpdate);
+			.lock(LockType::NoKeyUpdate)
+			.lock_behavior(reinhardt::query::LockBehavior::Nowait);
 		if resuming {
 			// The receipt holds the revision immediately before the stop.
 			let direct_pause = Expr::exists(

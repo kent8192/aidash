@@ -42,6 +42,7 @@ pub mod generation_remote_intents;
 
 pub mod generation_remote_usage;
 
+pub(crate) mod cache;
 mod inference_usage;
 pub(crate) use inference_usage::InferenceUsage;
 pub(crate) mod estimate_calibration;

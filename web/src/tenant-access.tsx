@@ -2,6 +2,7 @@ import { Button } from "./components/ui/button";
 import { useI18n } from "./ui";
 import { DataProtectionSettings } from "./data-protection";
 import { StandingInstructionsSettings } from "./standing-instructions";
+import { CacheDiagnostics } from "./cache-diagnostics";
 import { BudgetSettings } from "./budgets";
 import { OrgChartPanel } from "./org-chart";
 import { TenantEmbeddingSettings } from "./tenant-embedding-settings";
@@ -66,6 +67,9 @@ export function TenantAccess({
           overview.isError ? undefined : overview.data?.model_call_usage
         }
       />
+      {!overview.isError && overview.data?.model_call_usage != null && (
+        <CacheDiagnostics key={`cache-${tenant}`} tenant={tenant} />
+      )}
       <OrgChartPanel key={`org-chart-${tenant}`} tenant={tenant} />
       <ExecutionSettings
         key={`execution-${tenant}`}

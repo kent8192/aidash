@@ -1,12 +1,13 @@
 """Freeze both sides of the Runner boundary before switching implementations."""
+import base64
 import io
 import json
 import os
 from pathlib import Path
-import tarfile
 from threading import RLock
 from types import SimpleNamespace
 from unittest.mock import Mock
+from urllib.parse import urlsplit
 from uuid import UUID
 
 import allocation_usage
@@ -19,6 +20,7 @@ from files_v2 import FileService
 from handler_fixture import Handler
 from runner_journal import save
 from sandbox_v2 import sign_result
+from task_pod_fixtures import FakeKube
 from task_pods import TaskPods
 
 FIXTURES = Path(__file__).parent / 'fixtures'
@@ -99,9 +101,22 @@ def exchange(runner, path, body=None, expected=200):
     handler.send_header = Mock()
     handler.end_headers = Mock()
     handler.respond()
-    result = handler.wfile.getvalue().decode()
+    raw = handler.wfile.getvalue()
+    # Record the route without the query, as the server's transport sends it.
+    route = urlsplit(path).path
+    if ('Transfer-Encoding', 'chunked') in [call.args for call in handler.send_header.call_args_list]:
+        # A streamed Task Layer archive: record its bytes, not the chunk framing.
+        body, rest = b'', raw
+        while True:
+            size, rest = rest.split(b'\r\n', 1)
+            if not int(size, 16):
+                break
+            body, rest = body + rest[:int(size, 16)], rest[int(size, 16) + 2:]
+        assert handler.send_response.call_args.args == (expected,), path
+        return dict(path=route, status=expected, stream=base64.b64encode(body).decode())
+    result = raw.decode()
     assert handler.send_response.call_args.args == (expected,), (path, result)
-    return dict(path=path, status=expected, wire=result)
+    return dict(path=route, status=expected, wire=result)
 
 
 def guard_limits(root):
@@ -141,13 +156,14 @@ def make_runner(root):
     runner.aggregate = SimpleNamespace(unsettled=set(), last_completed=42)
     allocation = receipt()
     allocation['digest'] = allocation_usage.digest(allocation)
-    save(root / (allocation['allocation_id'] + '.json'), dict(receipt=allocation))
+    save(root / (allocation['allocation_id'] + '.json'),
+         dict(receipt=allocation, runner_instance=runner.instance))
     runner.allocation_pending = [allocation['allocation_id']]
     runner.allocation_incomplete = []
     runner.confirm_allocation_instance = Mock()
     runner.execution_pods = SimpleNamespace(
         admitted=True, delete=lambda space: {'deleted': space == identifier(1)},
-        config=dict(helper_image='helper@sha256:' + 'a' * 64, namespace='sandbox', preview_port=8080,
+        config=dict(helper_base_abi='python', helper_image='helper@sha256:' + 'a' * 64, namespace='sandbox', preview_port=8080,
                     preview_namespace='app', preview_selector={'app.kubernetes.io/instance': 'test',
                                                                'app.kubernetes.io/component': 'preview'},
                     runtime_class='runsc', resolved_image_source='imageVolume',
@@ -159,15 +175,30 @@ def make_runner(root):
         image='worker@sha256:' + 'b' * 64, storage_class='csi',
         proxy_ip='192.0.2.20', proxy_port=3128))
     runner.external_agent_jobs.start = Mock()
+    # Task Pods read Kubernetes directly (#1731); an in-memory cluster answers.
+    runner.cluster = FakeKube(root / 'cluster', config=runner.execution_pods.config, auto_ready=True)
+    runner.kube, runner.kube_json = runner.cluster.kube, runner.cluster.kube_json
     runner.task_pods = TaskPods(runner)
     return runner
+
+
+def named_claim(cluster, binding, uid, *, bound=True):
+    """The Task Layer claim with the UID the server recorded, and its volume when bound."""
+    claim = cluster.claim(binding, bound=bound)
+    claim['metadata']['uid'] = uid
+    if bound:
+        volume = cluster.objects['volumes'][claim['spec']['volumeName']]
+        volume['spec']['claimRef']['uid'] = uid
+        # A CSI-provisioned volume carries the provisioner's deletion finalizer.
+        volume['metadata']['finalizers'] = ['external-provisioner.volume.kubernetes.io/finalizer']
+    return claim
 
 
 def prepare_controller(runner, binding):
     controller = runner.task_pods.controller(binding)
     root = controller.backend.root
     scratch = root / 'scratch'
-    scratch.mkdir()
+    scratch.mkdir(parents=True)
     files = FileService(scratch, root / 'state')
     controller.file_operation = lambda action, body: getattr(files, action)(body)
 
@@ -211,8 +242,6 @@ def prepare_controller(runner, binding):
 
 
 def test_server_requests_and_runner_responses(tmp_path, monkeypatch):
-    from test_task_pod_service import live_pod
-
     monkeypatch.setattr('time.time', lambda: 1800000000)
     runner = make_runner(tmp_path)
     requests = json.loads((FIXTURES / 'server-requests.json').read_bytes())
@@ -226,36 +255,107 @@ def test_server_requests_and_runner_responses(tmp_path, monkeypatch):
         if path.endswith('/previews/start'):
             controller._get.return_value = dict(metadata=dict(uid=identifier(18)),
                                                 status=dict(phase='Running', podIP='10.0.0.1'))
-        if path.endswith('/layer/checkpoint'):
-            controller._get.return_value = dict(status=dict(phase='Pending'), metadata=dict(labels={
-                'aidash.run/task-layer': binding['layer_id'],
-                'aidash.run/scratch-space': binding['scratch_space_id']}))
-        if path.endswith('/layer/manifest'):
-            archive = controller.backend.root.parent / 'checkpoints' / (body['stint_id'] + '.tar')
-            with tarfile.open(archive, 'w') as tar:
-                tar.addfile(tarfile.TarInfo('a'))
+        if path.endswith('/layer/quiesce'):
+            # No Pod remains from the preview; the controller reads claims from the cluster.
+            controller._get = Mock(side_effect=lambda kind, name: runner.cluster.claims.get(name)
+                                   if kind == 'pvc' else None)
+            # A volume that never bound: its snapshot is the empty archive.
+            named_claim(runner.cluster, binding, identifier(21), bound=False)
+        if path.endswith('/pods/ensure') and 'claim_uid' in body:
+            # The outbox names the claim it already holds; the cluster has it.
+            named_claim(runner.cluster, binding, body['claim_uid'])
+            # The next generation gets its own controller, staged like the first.
+            prepare_controller(runner, body['placement'])
         if path.endswith('/layer/prune'):
             controller._get.return_value = None
             monkeypatch.setattr('layer_checkpoint.offline_operation',
                                 lambda c, route, req: (runner.task_pods.staging(binding) / req['digest']).is_file())
         responses.append(exchange(runner, path, body))
-        if path.endswith('/pods/ensure'):
-            pod = live_pod(binding)
-            pod['metadata']['uid'] = identifier(18)
-            runner.task_pods.last_renewals = runner.task_pods.renewals({'items': [pod]})
-            assert runner.task_pods.last_renewals['pods'][0]['ready']
-            responses.append(exchange(runner, '/v3/task-pods/leases'))
+        if path.endswith('/commands/result'):
+            # Every terminal state and two refusals, while this generation still runs.
+            responses.extend(result_variants(runner, controller, case))
+        if path.endswith('/pods/ensure') and 'claim_uid' in body:
+            # The Pod the outbox asked for is running now; its controller reads
+            # and patches the cluster from here on.
+            runner.cluster.pod(body['placement'])
+            running = runner.task_pods.controller(body['placement'])
+            running._get, running.backend.kube = runner.task_pods._get, runner.cluster.kube
+        if path.endswith('/ack'):
+            acknowledged = json.loads(responses[-1]['wire'])
+            assert acknowledged == dict(allocation_id=path.split('/')[3], acknowledged=True, **body)
+            # The acknowledged receipt is no longer listed, and a stale identity is refused.
+            responses.append(exchange(runner, '/v1/allocations/receipts'))
+            assert json.loads(responses[-1]['wire'])['receipts'] == []
+            refused = exchange(runner, path, dict(body, digest='0' * 64), expected=409)
+            assert json.loads(refused['wire']) == {'error': 'allocation receipt identity mismatch'}
 
-    result = next(case for case in requests if case['path'].endswith('/commands/result'))
+    responses.extend(observation_polls(runner, binding))
+    # Preserve the original wire bytes, including order and whitespace.
+    # Only the negotiated extension may follow the frozen health fields.
+    for response in responses[1:3]:
+        wire, separator, extension = response['wire'].partition(',"protocol_version":')
+        assert separator
+        assert json.loads('{' + separator[1:] + extension) == {
+            'protocol_version': '1.0.0', 'capabilities': ['dual_base', 'helper_manifest'],
+            'helper_protocol_version': '2.1.0', 'pod_base_abi': 'python',
+            'pod_base_protocol_version': '2.1.0',
+            'pod_base_capabilities': ['bootstrap', 'checkpoint', 'files', 'guest-exec', 'mcp_session',
+                                      'network-canary', 'prepare', 'probe', 'stop', 'supervise'],
+            'node_guard_capabilities': [], 'sandbox_capabilities': [], 'acp_capabilities': [],
+            'node_guard_protocol_version': None, 'sandbox_protocol_version': None, 'acp_protocol_version': None,
+        }
+        response['wire'] = wire + '}'
+    check_fixture('runner-responses.json', responses)
+
+
+def result_variants(runner, controller, result):
     journal = controller._command_path(identifier(3))
     record = json.loads(journal.read_bytes())
+    answers = []
     for status, fields in [('completed', dict(exit_code=0, stdout='AP8=', stderr='', truncated=False)),
                            ('failed', dict(error_code='startup_failed', message='failed')),
                            ('timed_out', dict(stop_reason='timeout')),
                            ('interrupted', dict(outcome='unknown'))]:
         save(journal, dict(record, status=status, **fields))
-        responses.append(exchange(runner, **result))
+        answers.append(exchange(runner, **result))
+    save(journal, record)
+    command_result = controller.command_result
     for code in ('invalid_request', 'future_runner_error'):
         controller.command_result = Mock(side_effect=ExecutionPodError(code, 'example'))
-        responses.append(exchange(runner, **result, expected=409))
-    check_fixture('runner-responses.json', responses)
+        answers.append(exchange(runner, **result, expected=409))
+    controller.command_result = command_result
+    return answers
+
+
+def observation_polls(runner, binding):
+    """The server's observation polls (#1731): a fresh cursor, one new event, then nothing new."""
+    from task_pod_watch import layer_labels
+    from test_task_pod_service import live_pod
+
+    watch = runner.task_pods.watch
+    watch.boot = identifier(20)
+    claim_name = 'task-layer-' + binding['layer_id']
+    pod = live_pod(binding)
+    pod['metadata']['uid'] = identifier(18)
+    pod['spec']['volumes'] = [{'name': 'scratch', 'persistentVolumeClaim': {'claimName': claim_name}}]
+    claim = {'metadata': {'name': claim_name, 'uid': identifier(21), 'labels': layer_labels(binding),
+                          'resourceVersion': '1'},
+             'status': {'phase': 'Bound', 'capacity': {'storage': str(10 << 30)}}}
+    node = {'metadata': {'name': 'node', 'uid': identifier(22)},
+            'status': {'nodeInfo': {'bootID': identifier(23)}}}
+    for kind, items in (('pods', [pod]), ('volumes', [claim]), ('nodes', [node])):
+        watch.replace(kind, items)
+    route = '/v3/task-pods/observations?boot={}&after={}'
+    first = exchange(runner, route.format(identifier(0), 0))
+    report = json.loads(first['wire'])
+    assert report['boot'] == watch.boot and report['complete']
+    assert [row['claim_uid'] for row in report['snapshot']['pods']] == [identifier(21)]
+    grown = dict(claim, metadata=dict(claim['metadata'], resourceVersion='2'),
+                 status=dict(claim['status'], capacity={'storage': str(20 << 30)}))
+    watch.apply('volumes', 'MODIFIED', grown)
+    second = exchange(runner, route.format(watch.boot, report['next']))
+    events = json.loads(second['wire'])['observations']
+    assert [event['kind'] for event in events] == ['volume_resized']
+    third = exchange(runner, route.format(watch.boot, json.loads(second['wire'])['next']))
+    assert json.loads(third['wire'])['observations'] == []
+    return [first, second, third]

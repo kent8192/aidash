@@ -1745,6 +1745,79 @@ async fn runs_admitted_for_another_identity_never_use_a_reconnection(
 	fixture.cleanup().await;
 }
 
+/// #1823, ADR 0224: a Plan call records its disclosure without waiting for a
+/// transaction that reads the Run row, as a memory job's evidence check did,
+/// and two calls that race on one Run record it once.
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plan_disclosure_skips_run_readers_and_is_recorded_once_under_a_race(
+	#[from(parts)] parts: Parts,
+	#[future(awt)]
+	#[from(plan_application)]
+	#[with(parts.clone())]
+	application: common::ApplicationFixture,
+) {
+	use aidash_server::apps::execution::models::Event;
+	use reinhardt::db::orm::Model;
+	let fixture = Fixture::new(application, parts);
+	let f = fixture.f.clone();
+	let snapshot = snapshot(&f).await;
+	let (_, context) = map(&fixture, "browser-a", "alice").await;
+	connect(&fixture, "browser-a", &context).await;
+	let run = Uuid::new_v4();
+	admit_alice(&f, &snapshot, run).await.unwrap();
+	let mut reader = f.store.pool.fixture_driver().begin().await.unwrap();
+	let read: Option<i32> =
+		sqlx::query_scalar("SELECT 1 FROM task_executions WHERE id = $1 FOR KEY SHARE")
+			.bind(run)
+			.fetch_optional(&mut *reader)
+			.await
+			.unwrap();
+	assert!(read.is_some(), "the reader holds the Run row");
+	let access = AdmittedAccess {
+		store: f.store.clone(),
+	};
+	let call = Context {
+		tenant: "alpha".into(),
+		run: Some(run),
+		..Context::default()
+	};
+	let source = Source::Plan {
+		provider: "chatgpt".into(),
+	};
+	let endpoint = Provider::Chatgpt.base_url();
+	let (first, second) = tokio::time::timeout(
+		std::time::Duration::from_secs(20),
+		futures_util::future::join(
+			access.resolve(&call, endpoint, &source),
+			access.resolve(&call, endpoint, &source),
+		),
+	)
+	.await
+	.expect("a Plan call does not wait for a reader of its Run");
+	assert_eq!(first.unwrap().bearer.expose_secret(), "plan-access-1");
+	assert_eq!(second.unwrap().bearer.expose_secret(), "plan-access-1");
+	reader.rollback().await.unwrap();
+	let recorded = f
+		.store
+		.pool
+		.atomic(&TenancyScope::tenant("alpha").unwrap(), async |tx| {
+			let events = Event::objects()
+				.filter(Event::field_kind().eq("execution.plan_connection_used".to_owned()))
+				.all_with_executor(tx)
+				.await
+				.map_err(reinhardt::core::exception::Error::from)?;
+			Ok(events
+				.iter()
+				.filter(|event| event.data.0["run_id"] == json!(run))
+				.count())
+		})
+		.await
+		.unwrap();
+	assert_eq!(recorded, 1, "one disclosure record per Run");
+	fixture.cleanup().await;
+}
+
 /// The Binding snapshot of an Agent whose model is served by Plan Connections.
 async fn snapshot(f: &Federation) -> aidash_domain::registry::bindings::BindingSnapshot {
 	let model: aidash_server::registry::Entry = serde_json::from_value(json!({"id":"plan-model","version":"1.0.0","kind":"model","name":{"en":"Plan model"},"description":{"en":"Plan model"},"config":{"provider":"chatgpt","model_id":"gpt-5.5","endpoint":"https://api.openai.com/v1","plan_connection":"chatgpt","context_window":128000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{}}})).unwrap();
@@ -2235,6 +2308,8 @@ async fn without_a_postgres_store_plan_status_explains_the_refusal(
 
 #[path = "plan_connections/journey.rs"]
 mod journey;
+#[path = "plan_connections/offload.rs"]
+mod offload;
 
 /// Interrupts the caller at the real Store commit boundary, without returning
 /// an error to the service (which would exercise its graceful cleanup instead).
