@@ -307,8 +307,8 @@ pub(super) fn unconfirmed_rollback_with(
 
 async fn timed<T>(
 	deadline: impl Into<Option<Duration>>,
-	work: impl Future<Output = DriverResult<T>>,
-) -> std::result::Result<DriverResult<T>, tokio::time::error::Elapsed> {
+	work: impl Future<Output = T>,
+) -> std::result::Result<T, tokio::time::error::Elapsed> {
 	match deadline.into() {
 		Some(deadline) if UNLIMITED.try_with(|_| ()).is_err() => {
 			tokio::time::timeout(deadline, work).await
@@ -449,6 +449,23 @@ fn map_sqlx_error(error: sqlx::Error) -> reinhardt::core::exception::Error {
 	}
 }
 
+#[cfg(test)]
+pub(super) struct TestBeginPause {
+	pub(super) entered: Arc<tokio::sync::Notify>,
+	pub(super) proceed: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(test)]
+static BEGIN_PAUSE: std::sync::LazyLock<std::sync::Mutex<Option<TestBeginPause>>> =
+	std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+pub(super) fn pause_next_begin(pause: TestBeginPause) {
+	*BEGIN_PAUSE
+		.lock()
+		.unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pause);
+}
+
 struct Guarded<F> {
 	// Declared before `future` so cancellation inserts `disposal` into
 	// `IN_FLIGHT` before dropping `conn` triggers SQLx's rollback/after_release.
@@ -548,10 +565,30 @@ impl Bounded {
 		})
 		.await?;
 		let identity = row.into_identity();
-		let disposal = super::disposal::take_slot_with_probe(
+		let mut disposal = super::disposal::take_slot_with_probe(
 			identity,
 			Some(Arc::clone(&self.connect_options)),
 		);
+
+		#[cfg(test)]
+		{
+			let pause = BEGIN_PAUSE
+				.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner)
+				.take();
+			if let Some(pause) = pause {
+				pause.entered.notify_one();
+				pause.proceed.notified().await;
+			}
+		}
+
+		// Mark `begin_pending` before issuing `BEGIN` so either a deadline
+		// timeout or outer cancellation (where SQLx's `transaction_depth` is
+		// still 0 and `Rollback::drop` queues nothing) causes `after_release`
+		// to roll back any orphaned `BEGIN` before returning the connection.
+		if let Some(d) = disposal.as_mut() {
+			d.mark_begin_pending();
+		}
 
 		let statement = isolation.map(|level| {
 			std::borrow::Cow::Owned(format!(
@@ -559,23 +596,36 @@ impl Bounded {
 				level.to_sql(DatabaseType::Postgres)
 			))
 		});
+		// Own the connection-bearing future *outside* `tokio::time::timeout` so
+		// `Elapsed` lets us call `register_before_terminal()` before dropping
+		// `conn` can trigger SQLx's background `run_after_release` hook.
 		let mut guarded = Guarded {
 			disposal,
-			future: Box::pin(bounded(self.deadline, async move {
-				sqlx::Transaction::begin(conn, statement)
-					.await
-					.map_err(map_sqlx_error)
-			})),
+			future: Box::pin(sqlx::Transaction::begin(conn, statement)),
 		};
-		let tx = match (&mut guarded.future).await {
-			Ok(tx) => tx,
-			Err(error) => {
+		let tx = match timed(self.deadline, &mut guarded.future).await {
+			Ok(Ok(tx)) => {
+				if let Some(d) = guarded.disposal.as_mut() {
+					d.clear_begin_pending();
+				}
+				tx
+			}
+			Ok(Err(sqlx_error)) => {
+				let error = map_sqlx_error(sqlx_error);
 				if !super::native::is_unconfirmed_disposal_framework(&error)
 					&& let Some(mut disposal) = guarded.disposal.take()
 				{
 					disposal.confirm();
+				} else if let Some(d) = guarded.disposal.as_mut() {
+					d.register_before_terminal();
 				}
 				return Err(named_acquire_error(self.name, self.size, error));
+			}
+			Err(_elapsed) => {
+				if let Some(d) = guarded.disposal.as_mut() {
+					d.register_before_terminal();
+				}
+				return Err(named_acquire_error(self.name, self.size, unanswered()));
 			}
 		};
 		let inner: Box<dyn TransactionExecutor> =

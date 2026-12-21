@@ -178,7 +178,11 @@ async fn run_after_release(
 			let lookup = select.to_string(PostgresQueryBuilder);
 			let row: super::disposal::BackendIdentityRow =
 				sqlx::query_as(&lookup).fetch_one(&mut *connection).await?;
-			disposal_identity = Some(row.into_identity());
+			let identity = row.into_identity();
+			if super::disposal::needs_rollback(&identity) {
+				connection.execute("ROLLBACK").await?;
+			}
+			disposal_identity = Some(identity);
 		}
 		#[cfg(test)]
 		if let Some(hook) = hook
