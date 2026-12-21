@@ -94,6 +94,26 @@ def test_files():
     assert files('patch', **dict(patch, apply=False))['result']['changed'] == ['sample']
     assert files('patch', **dict(patch, claim_id=str(uuid.uuid4()), patch=patch['patch'].replace(
         'sample', 'alias/a')))['error']['code'] == 'invalid_path'
+    # Split a Japanese character across the 131076-byte search buffer boundary and compare both pages.
+    jp_file = scratch / 'boundary.txt'
+    jp_file.write_bytes(b'a' * 131075 + 'あ\n目標1\n目標2\n'.encode())
+    first_query = dict(path='boundary.txt', pattern='目標', regex=False, max_results=1)
+    first_expected = service.search(first_query)
+    first_actual = files('search', **first_query)['result']
+    assert first_actual == first_expected
+    second_query = dict(first_query, after=first_actual['next'])
+    assert files('search', **second_query)['result'] == service.search(second_query)
+    jp_file.unlink()
+    # Non-ASCII patch over 2 MiB on the wire when JSON-escaped must apply identically across ABIs.
+    big_text = 'あ' * 400_000
+    big_patch = dict(claim_id=str(uuid.uuid4()), run_id='東京', apply=True,
+                     patch=f'*** Begin Patch\n*** Add File: big.txt\n+{big_text}\n*** End Patch')
+    assert len(json.dumps(big_patch).encode()) > 2 * 1048576
+    assert files('patch', **big_patch)['result'] == {'changed': ['big.txt']}
+    assert (scratch / 'big.txt').read_text() == big_text + '\n'
+    assert service.patch(dict(big_patch, apply=False)) == {'changed': ['big.txt']}
+    assert files('patch', **dict(big_patch, apply=False))['result'] == {'changed': ['big.txt']}
+    (scratch / 'big.txt').unlink()
     thread = str(uuid.uuid4())
     folder = scratch / 'threads' / thread
     folder.mkdir(parents=True)

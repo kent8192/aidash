@@ -470,6 +470,10 @@ pub fn run(args: &[&str]) -> Result<()> {
 		ensure!((1..=86400).contains(&n), "invalid command timeout");
 		Some(Duration::from_secs(n))
 	};
+	#[cfg(target_os = "linux")]
+	if *mode == "docker" || options.contains(&"proof-stdin") || options.contains(&"proxy-stdin") {
+		check(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) })?;
+	}
 	let token = (*mode == "docker" && *kind != "background")
 		.then(key)
 		.transpose()?;

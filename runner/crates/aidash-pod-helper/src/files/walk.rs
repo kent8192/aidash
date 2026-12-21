@@ -168,7 +168,8 @@ fn text(f: &mut File, start: Instant) -> Result<bool> {
 			f.rewind()?;
 			return Ok(left == 0);
 		}
-		let data = &b[..n + left];
+		let total = n + left;
+		let data = &b[..total];
 		if data.contains(&0) {
 			return Ok(false);
 		}
@@ -176,8 +177,9 @@ fn text(f: &mut File, start: Instant) -> Result<bool> {
 			if e.error_len().is_some() {
 				return Ok(false);
 			}
-			left = data.len() - e.valid_up_to();
-			b.copy_within(e.valid_up_to()..n + left, 0)
+			let valid = e.valid_up_to();
+			left = total - valid;
+			b.copy_within(valid..total, 0)
 		} else {
 			left = 0
 		}

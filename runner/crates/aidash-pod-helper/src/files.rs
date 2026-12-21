@@ -314,7 +314,10 @@ pub fn run(op: &str, uid: &str) -> Result<()> {
 			.read(true)
 			.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
 			.open(state.join("scratch"))?;
-		dispatch(&root, &state.join("file-writes"), op, &input(2 * MB)?)
+		// Patch payloads can exceed 2 MiB on the wire (e.g. JSON-escaped non-ASCII text);
+		// align patch admission with the 16 MiB PATCH contract while keeping other ops at 2 MiB.
+		let stdin_limit = if op == "patch" { 16 * MB } else { 2 * MB };
+		dispatch(&root, &state.join("file-writes"), op, &input(stdin_limit)?)
 	})();
 	if bounded {
 		unsafe {
@@ -403,6 +406,42 @@ mod tests {
 			"patch_receipt_unavailable"
 		);
 		assert_eq!(fs::read(temp.path().join("a"))?, b"old");
+		Ok(())
+	}
+	#[test]
+	fn search_handles_multibyte_utf8_across_read_buffer_boundary() -> Result<()> {
+		let temp = tempfile::tempdir()?;
+		let d = File::open(temp.path())?;
+		// Split both 2-byte ('é') and 3-byte Japanese ('あ') characters across byte 131076.
+		let mut content = vec![b'x'; 131075];
+		content.extend_from_slice("é\n日本語テスト\n".as_bytes());
+		fs::write(temp.path().join("accent.txt"), &content)?;
+		let mut jp = vec![b'a'; 131075];
+		jp.extend_from_slice("あ\n目標行1\n目標行2\n".as_bytes());
+		fs::write(temp.path().join("jp.txt"), &jp)?;
+		let first = walk::list(
+			&d,
+			"search",
+			&json!({"pattern":"目標行","regex":false,"max_results":1}),
+		)?;
+		assert_eq!(first["matches"].as_array().unwrap().len(), 1);
+		assert_eq!(first["matches"][0]["path"], "jp.txt");
+		assert_eq!(first["matches"][0]["text"], "目標行1");
+		assert_eq!(first["truncated"], true);
+		let second = walk::list(
+			&d,
+			"search",
+			&json!({"pattern":"目標行","regex":false,"max_results":1,"after":first["next"]}),
+		)?;
+		assert_eq!(second["matches"].as_array().unwrap().len(), 1);
+		assert_eq!(second["matches"][0]["text"], "目標行2");
+		assert_eq!(second["truncated"], false);
+		let accent = walk::list(
+			&d,
+			"search",
+			&json!({"pattern":"日本語","regex":false,"max_results":5}),
+		)?;
+		assert_eq!(accent["matches"][0]["path"], "accent.txt");
 		Ok(())
 	}
 }

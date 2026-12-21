@@ -94,6 +94,8 @@ fn get(route: &str) -> Result<String> {
 		.to_owned())
 }
 fn ingress() -> Result<()> {
+	#[cfg(target_os = "linux")]
+	check(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) })?;
 	let server = TcpListener::bind(("0.0.0.0", 0))?;
 	println!("{}", json!({"port":server.local_addr()?.port()}));
 	io::stdout().flush()?;
