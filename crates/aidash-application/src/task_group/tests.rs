@@ -637,3 +637,54 @@ async fn force_abort_and_drain_terminates_stuck_await_cleanup_child() {
 	assert_eq!(drained.generation(), 10);
 	assert!(dropped.load(Ordering::SeqCst));
 }
+
+#[tokio::test]
+async fn disposal_hold_keeps_drain_barrier_held_after_child_drops() {
+	assert!(!has_disposal_hold());
+	assert!(current_disposal_hold().is_none());
+
+	let supervisor = DrainSupervisor::new(4);
+	let (hold_tx, hold_rx) = tokio::sync::oneshot::channel();
+	let sup_child = supervisor.clone();
+
+	let mut parent = Box::pin(OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			let handle = try_spawn_isolated_with_context(
+				outside,
+				ChildContext::new().abort_under(sup_child),
+				async move {
+					assert!(has_disposal_hold());
+					let hold = current_disposal_hold().expect("active child must expose hold");
+					hold_tx.send(hold).unwrap();
+					std::future::pending::<()>().await;
+				},
+			)
+			.unwrap();
+			let _ = handle.join().await;
+		},
+	)));
+
+	assert!(futures_util::poll!(&mut parent).is_pending());
+	let hold = hold_rx.await.unwrap();
+	// Drop the parent and child completely while the external DisposalHold stays alive.
+	drop(parent);
+
+	let mut drain = Box::pin(supervisor.abort_and_drain());
+	assert!(
+		tokio::time::timeout(Duration::from_millis(80), &mut drain)
+			.await
+			.is_err(),
+		"drain must stay blocked while an external DisposalHold is alive"
+	);
+	assert_eq!(supervisor.active_count(), 1);
+
+	drop(hold);
+	let drained = tokio::time::timeout(Duration::from_secs(2), drain)
+		.await
+		.expect("drain must complete once the final DisposalHold drops");
+	assert_eq!(drained.generation(), 4);
+	assert_eq!(supervisor.active_count(), 0);
+	let next = supervisor.next_generation(drained).unwrap();
+	assert_eq!(next.generation(), 5);
+}

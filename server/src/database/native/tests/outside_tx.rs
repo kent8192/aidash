@@ -77,14 +77,14 @@ async fn locks_end_before_provider_dispatch(#[future] database: DatabaseFixture)
 	);
 }
 
-struct DelayProxy {
-	url: String,
+pub(crate) struct DelayProxy {
+	pub(crate) url: String,
 	gate: Arc<tokio::sync::Mutex<()>>,
 	tasks: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
 }
 
 impl DelayProxy {
-	async fn start(upstream_url: &str) -> Self {
+	pub(crate) async fn start(upstream_url: &str) -> Self {
 		use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 		let mut parsed = reqwest::Url::parse(upstream_url).unwrap();
@@ -146,7 +146,7 @@ impl DelayProxy {
 		}
 	}
 
-	async fn pause(&self) -> tokio::sync::OwnedMutexGuard<()> {
+	pub(crate) async fn pause(&self) -> tokio::sync::OwnedMutexGuard<()> {
 		self.gate.clone().lock_owned().await
 	}
 }

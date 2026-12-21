@@ -146,26 +146,12 @@ where
 }
 
 /// Run independent background loops through [`TaskGroup`] fail-fast mode on a
-/// dedicated coordinator root (ADR 0220, ADR 0224, ADR 0234, #1928). Giving
-/// the coordinator its own task root prevents `duplicate OutsideTx root` when
-/// maintenance groups nest (such as `operations::run` invoking
-/// `reclamation::run`).
-pub(crate) async fn join_isolated<T, E>(
-	loops: impl IntoIterator<
-		Item = Pin<Box<dyn Future<Output = std::result::Result<T, E>> + Send + 'static>>,
-	>,
-) -> std::result::Result<Vec<IsolatedOutput<T>>, TaskGroupError<E>>
-where
-	T: Send + 'static,
-	E: Send + 'static,
-{
-	let supervisor = DrainSupervisor::new(1);
-	join_isolated_under(&supervisor, loops).await
-}
-
-/// Run independent background loops registered with a surviving
-/// [`DrainSupervisor`] so parent cancellation fences recovery until the
-/// coordinator and every admitted child loop finish disposal (ADR 0234).
+/// dedicated coordinator root (ADR 0220, ADR 0224, ADR 0234, #1928) registered
+/// with a surviving [`DrainSupervisor`] so parent cancellation fences recovery
+/// until the coordinator and every admitted child loop finish physical
+/// disposal. Giving the coordinator its own task root prevents
+/// `duplicate OutsideTx root` when maintenance groups nest (such as
+/// `operations::run` invoking `reclamation::run`).
 pub(crate) async fn join_isolated_under<T, E>(
 	supervisor: &DrainSupervisor,
 	loops: impl IntoIterator<

@@ -154,17 +154,76 @@ impl DrainState {
 	}
 }
 
-/// Lease held as the final field of `LeaseGuardFuture` so it drops only after
-/// the child future and any captured guards drop, even before the first poll.
-pub(super) struct ChildLease {
+struct LeaseInner {
 	state: Arc<DrainState>,
 	id: u64,
 }
 
-impl Drop for ChildLease {
+impl Drop for LeaseInner {
 	fn drop(&mut self) {
 		self.state.remove(self.id);
 	}
+}
+
+/// Reference-counted lease held by a spawned child task and any in-flight
+/// physical database disposals started by that child. Dropping the final
+/// handle releases the child's slot in [`DrainSupervisor`].
+#[derive(Clone)]
+pub struct DisposalHold {
+	_inner: Arc<LeaseInner>,
+}
+
+impl std::fmt::Debug for DisposalHold {
+	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		formatter
+			.debug_struct("DisposalHold")
+			.field("supervisor_id", &self._inner.state.supervisor_id)
+			.field("generation", &self._inner.state.generation)
+			.field("child_id", &self._inner.id)
+			.finish()
+	}
+}
+
+/// Lease held as the final field of `LeaseGuardFuture` so it drops only after
+/// the child future and any captured guards drop, even before the first poll.
+/// Physical disposal holders may clone a [`DisposalHold`] through
+/// [`current_disposal_hold`] to keep the drain barrier held until backend
+/// rollback acknowledgement completes.
+pub(super) struct ChildLease {
+	inner: Arc<LeaseInner>,
+}
+
+impl ChildLease {
+	pub(super) fn hold(&self) -> DisposalHold {
+		DisposalHold {
+			_inner: Arc::clone(&self.inner),
+		}
+	}
+}
+
+tokio::task_local! {
+	static ACTIVE_HOLD: DisposalHold;
+}
+
+pub(super) async fn with_active_hold<F: std::future::Future>(
+	hold: Option<DisposalHold>,
+	work: F,
+) -> F::Output {
+	match hold {
+		Some(hold) => ACTIVE_HOLD.scope(hold, work).await,
+		None => work.await,
+	}
+}
+
+/// Returns `true` when the current task runs under a [`DrainSupervisor`] lease.
+pub fn has_disposal_hold() -> bool {
+	ACTIVE_HOLD.try_with(|_| ()).is_ok()
+}
+
+/// Clone the current child task's [`DisposalHold`] so an in-flight physical
+/// disposal keeps the supervisor barrier held after the child future drops.
+pub fn current_disposal_hold() -> Option<DisposalHold> {
+	ACTIVE_HOLD.try_with(Clone::clone).ok()
 }
 
 /// Surviving cleanup owner that outlives a cancelled parent future.
@@ -254,8 +313,10 @@ impl DrainSupervisor {
 		);
 		self.state.active_tx.send_replace(inner.entries.len());
 		let lease = ChildLease {
-			state: Arc::clone(&self.state),
-			id,
+			inner: Arc::new(LeaseInner {
+				state: Arc::clone(&self.state),
+				id,
+			}),
 		};
 		Ok((id, lease, cancel_tx, cancel_signal))
 	}

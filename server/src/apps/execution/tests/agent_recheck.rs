@@ -1,7 +1,6 @@
 use super::{Environment, ExecutionAuthority, ExecutionEnvironment, Guard, ModelRequest};
 use crate::{
 	apps::execution::test_database::{DatabaseFixture, database},
-	authorization::Authorization,
 	database::provider_io,
 	egress_tests::settings,
 	tenant_roots,
@@ -15,9 +14,13 @@ use tokio::{sync::Notify, time::timeout};
 #[tokio::test]
 async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFixture) {
 	let database = database.await;
+	let proxy = crate::database::native::tests::DelayProxy::start(&database.url).await;
+	let proxied_connection = crate::database::runtime::connect(&proxy.url, 8)
+		.await
+		.unwrap();
 	let context = reinhardt::InjectionContext::builder(reinhardt::SingletonScope::new()).build();
-	let settings = settings::settings_for(&database.url);
-	let mut f = crate::bootstrap::initialize(&context, &settings, database.connection.clone())
+	let settings = settings::settings_for(&proxy.url);
+	let mut f = crate::bootstrap::initialize(&context, &settings, proxied_connection)
 		.await
 		.unwrap();
 	let mut profile = (*f.store.capabilities.0).clone();
@@ -104,9 +107,13 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 	authority.suspend().await.unwrap();
 
 	// Complete the provider only after real resume and inference authorization,
-	// while the recheck still holds the policy row FOR SHARE.
+	// while the recheck still holds the policy row FOR SHARE, and pause physical
+	// rollback bytes on the wire before cancelling the recheck.
 	let rechecked = Arc::new(Notify::new());
 	authority.rechecked = Some(rechecked.clone());
+	let baseline = crate::database::disposal::in_flight_count();
+	let pause_slot = Arc::new(tokio::sync::Mutex::new(None));
+	let provider_pause = Arc::clone(&pause_slot);
 	let provider = async {
 		rechecked.notified().await;
 		assert_eq!(provider_io::open(), 0);
@@ -121,8 +128,14 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 			.await
 			.unwrap();
 		assert_eq!(response.text, "Done");
+		*provider_pause.lock().await = Some(proxy.pause().await);
 	};
 	timeout(Duration::from_secs(30), async {
+		use reinhardt::query::{
+			Alias, Expr, ExprTrait, LockBehavior, LockType, PostgresQueryBuilder, Query,
+			QueryStatementBuilder,
+		};
+
 		tokio::select! {
 			result = authority.recheck_inference() => panic!("recheck finished before provider: {result:?}"),
 			() = provider => {}
@@ -131,14 +144,77 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 			!guard.transaction_active().await,
 			"caller must stay suspended"
 		);
-		authority.suspend().await.unwrap();
-		assert_eq!(provider_io::open(), 0);
 
-		// A task-local count alone cannot detect a leaked child transaction.
+		timeout(Duration::from_secs(2), async {
+			while crate::database::disposal::in_flight_count() == baseline {
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.expect("cancelled recheck transaction must register its physical disposal hold");
+
+		// A task-local count alone cannot detect a leaked child transaction or
+		// an unconfirmed physical rollback.
+		let nowait_policy = Query::select()
+			.column(Alias::new("tenant"))
+			.from(Alias::new("authorization_bundles"))
+			.and_where(Expr::col("tenant").eq("acme"))
+			.lock(LockType::Update)
+			.lock_behavior(LockBehavior::Nowait)
+			.to_string(PostgresQueryBuilder);
 		let mut observer = database.begin_in(&tenant).await;
-		Authorization::load_with_mode(&mut observer, "acme", true)
+		let locked = crate::database::native::query_scalar::<String>(&nowait_policy)
+			.scalar_one(&mut *observer)
 			.await
+			.expect_err("policy row lock must remain held while rollback is paused");
+		observer.rollback().await.unwrap();
+		assert!(
+			locked.has_database_code("55P03"),
+			"expected lock_not_available (55P03), got {locked:?}"
+		);
+
+		// Clone the DrainSupervisor before polling suspend() because drain_recheck
+		// holds the recheck_drain mutex while awaiting abort_and_drain().
+		let recheck_supervisor = authority.recheck_drain.lock().await.clone();
+		let mut suspend = Box::pin(authority.suspend());
+		assert!(
+			timeout(Duration::from_millis(200), &mut suspend)
+				.await
+				.is_err(),
+			"authority.suspend must remain fenced while recheck rollback is paused"
+		);
+		assert_eq!(recheck_supervisor.active_count(), 1);
+		let mut observer = database.begin_in(&tenant).await;
+		let still_locked = crate::database::native::query_scalar::<String>(&nowait_policy)
+			.scalar_one(&mut *observer)
+			.await
+			.expect_err("policy row lock must still be held before proxy release");
+		observer.rollback().await.unwrap();
+		assert!(
+			still_locked.has_database_code("55P03"),
+			"expected lock_not_available (55P03), got {still_locked:?}"
+		);
+
+		drop(pause_slot.lock().await.take());
+		timeout(Duration::from_secs(5), suspend)
+			.await
+			.expect("authority.suspend must finish once physical rollback completes")
 			.unwrap();
+		assert_eq!(provider_io::open(), 0);
+		assert_eq!(recheck_supervisor.active_count(), 0);
+		assert_eq!(crate::database::disposal::in_flight_count(), baseline);
+
+		// Use a fresh transaction so Remembering does not replay the prior 55P03.
+		let mut observer = database.begin_in(&tenant).await;
+		let tenant_locked = timeout(
+			Duration::from_secs(1),
+			crate::database::native::query_scalar::<String>(&nowait_policy)
+				.scalar_one(&mut *observer),
+		)
+		.await
+		.expect("NOWAIT policy lock must succeed immediately after suspend drains")
+		.unwrap();
+		assert_eq!(tenant_locked, "acme");
 		observer.rollback().await.unwrap();
 		authority.resume().await.unwrap();
 		authority.inference().await.unwrap();

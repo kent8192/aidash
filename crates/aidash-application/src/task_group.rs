@@ -40,7 +40,8 @@ pub mod drain;
 pub mod visibility;
 
 pub use drain::{
-	CancelPolicy, CancelSignal, CleanupOwner, DrainError, DrainSupervisor, DrainedGeneration,
+	CancelPolicy, CancelSignal, CleanupOwner, DisposalHold, DrainError, DrainSupervisor,
+	DrainedGeneration, current_disposal_hold, has_disposal_hold,
 };
 pub use visibility::{
 	ExpectedVisibilityEpoch, StaleAdoption, StaleVisibilityEpoch, adopt_fresh, adopt_fresh_ordered,
@@ -322,10 +323,14 @@ where
 	let registered = register_child(supervisor, policy)?;
 	let cancel_signal = registered.cancel_signal;
 	let supervisor = registered.supervisor.clone();
+	let hold = registered.lease.as_ref().map(drain::ChildLease::hold);
 	let future = LeaseGuardFuture {
 		future: Box::pin(
-			run_child_body(check, expected, move |outside| work(outside, cancel_signal))
-				.instrument(span),
+			drain::with_active_hold(
+				hold,
+				run_child_body(check, expected, move |outside| work(outside, cancel_signal)),
+			)
+			.instrument(span),
 		),
 		_lease: registered.lease,
 	};
@@ -535,15 +540,16 @@ impl<T: 'static> TaskGroup<T> {
 		let registered = register_child(supervisor, policy)?;
 		let cancel_signal = registered.cancel_signal;
 		let supervisor = registered.supervisor.clone();
+		let hold = registered.lease.as_ref().map(drain::ChildLease::hold);
 		let future = LeaseGuardFuture {
 			future: Box::pin(
-				async move {
+				drain::with_active_hold(hold, async move {
 					let output = run_child_body(check, expected, move |outside| {
 						work(outside, cancel_signal)
 					})
 					.await;
 					(index, output)
-				}
+				})
 				.instrument(span),
 			),
 			_lease: registered.lease,
