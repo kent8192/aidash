@@ -199,6 +199,7 @@ async fn a_busy_space_at_stint_start_is_a_database_wait(#[future] database: Data
 	for _ in 0..3 {
 		let busy = timeout(LIMIT, start()).await.unwrap().unwrap_err();
 		let application = aidash_application::Error::from(busy);
+		assert!(!application.is_placement_contention());
 		assert!(matches!(
 			classify_failure(&Error::from(application)),
 			ExecutionFailure::DatabaseUnavailable
