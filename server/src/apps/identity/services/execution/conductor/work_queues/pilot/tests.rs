@@ -827,6 +827,16 @@ async fn drive_consumer_authority_reader_handles_missing_and_authorized_files(
 						.build(PostgresQueryBuilder);
 					tx.execute(&sql, convert_values(values)).await.unwrap();
 					let (sql, values) = Query::insert()
+						.into_table(Alias::new("core_blobs"))
+						.columns(["tenant", "digest", "size"].map(Alias::new))
+						.values_panic([
+							reinhardt::query::Value::from(env.tenant.clone()),
+							streamed.digest.to_string().into(),
+							(expected_bytes.len() as i64).into(),
+						])
+						.build(PostgresQueryBuilder);
+					tx.execute(&sql, convert_values(values)).await.unwrap();
+					let (sql, values) = Query::insert()
 						.into_table(Alias::new("drive_entries"))
 						.columns(
 							[
