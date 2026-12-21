@@ -91,7 +91,14 @@ impl Piece {
 	}
 	fn take_delivery(&mut self) -> String {
 		let body = std::mem::take(&mut self.message);
-		self.origin().render(&body)
+		// Work Queue progress stored before keyed Asks kept the rendered
+		// header in the message. Deliver it once.
+		let header = self.origin().render("");
+		if !header.is_empty() && body.starts_with(&header) {
+			body
+		} else {
+			self.origin().render(&body)
+		}
 	}
 
 	/// Delivered work a Node notice can bind, as in `Work::bind_node`.
