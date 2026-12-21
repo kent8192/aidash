@@ -28,9 +28,6 @@ use serde_json::Value;
 use std::sync::Arc;
 use uuid::Uuid;
 
-/// How many of a Run's newest Thread task changes one wake reports.
-const THREAD_EVENT_WINDOW: u64 = 32;
-
 #[async_trait]
 impl ExecutionStore for RunStore {
 	async fn duty_script(&self, run: &Run) -> Result<aidash_domain::duties::scripts::TaskScript> {
@@ -120,47 +117,66 @@ impl ExecutionStore for RunStore {
 		tx.commit().await?;
 		Ok(activity)
 	}
-	async fn workspace_events(&self, run: &Run, after: i64) -> Result<ThreadEvents> {
+	async fn wait_events(&self, run: &Run, after: i64, filter: &WaitFilter) -> Result<WaitEvents> {
 		use reinhardt::db::orm::execution::convert_values;
 		use reinhardt::query::{
-			Alias, Expr, ExprTrait, Func, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+			Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 		};
-		let task_events = match run.recovery.handoff_task {
-			Some(task) => format!("thread_task:{task}:%"),
-			None => "thread_task:%".to_owned(),
+		// Read eligibility, payloads and current completion records from one snapshot.
+		let mut tx = self.store.pool.begin_serializable(&self.scope).await?;
+		let upper_bound_gen = if let Some(page) = &run.recovery.wait_continuation {
+			page.upper_bound_gen
+		} else {
+			let (sql, values) = super::wait_events::matching(run.id, after, filter)
+				.column(Alias::new("generation"))
+				.order_by(Alias::new("generation"), Order::Desc)
+				.limit(1)
+				.build(PostgresQueryBuilder);
+			match tx
+				.fetch_optional(&sql, convert_values(values))
+				.await
+				.map_err(crate::Error::from)?
+			{
+				Some(row) => row
+					.get("generation")
+					.map_err(reinhardt::core::exception::Error::from)
+					.map_err(crate::Error::from)?,
+				None => after,
+			}
 		};
-		let reasons = reinhardt::query::Condition::any()
-			.add(Expr::col("reason").like(task_events))
-			.add(Expr::col("reason").like("duty_event:%"));
-		let mut query = Query::select();
-		query
-			.columns([Alias::new("generation"), Alias::new("reason")])
-			.from(Alias::new("run_activations"))
-			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
-			.and_where(Expr::col("generation").gt(Expr::value(after)))
-			.cond_where(reasons.clone());
-		let (sql, values) = query
-			.order_by(Alias::new("generation"), Order::Desc)
-			.limit(THREAD_EVENT_WINDOW)
-			.build(PostgresQueryBuilder);
-		let mut tx = self.store.pool.begin(&self.scope).await?;
-		let rows = tx
-			.fetch_all(&sql, convert_values(values))
-			.await
-			.map_err(crate::Error::from)?;
-		let mut events = Vec::with_capacity(rows.len());
-		// A Task may be reopened and fail again before this wake. Only its
-		// newest activation can refer to the Task's current completion key.
-		let mut seen = std::collections::BTreeSet::new();
-		for row in rows {
-			let generation: i64 = row
-				.get("generation")
-				.map_err(reinhardt::core::exception::Error::from)
+		let mut page = super::wait_events::Page::default();
+		let mut next_cursor = after;
+		'scan: while next_cursor < upper_bound_gen {
+			let (sql, values) = super::wait_events::matching(run.id, next_cursor, filter)
+				.columns([Alias::new("generation"), Alias::new("reason")])
+				.and_where(Expr::col("generation").lte(Expr::value(upper_bound_gen)))
+				.order_by(Alias::new("generation"), Order::Asc)
+				.limit(64)
+				.build(PostgresQueryBuilder);
+			let rows = tx
+				.fetch_all(&sql, convert_values(values))
+				.await
 				.map_err(crate::Error::from)?;
-			let reason: String = row
-				.get("reason")
-				.map_err(reinhardt::core::exception::Error::from)
-				.map_err(crate::Error::from)?;
+			if rows.is_empty() {
+				break;
+			}
+			for row in rows {
+				let generation = row
+					.get("generation")
+					.map_err(reinhardt::core::exception::Error::from)
+					.map_err(crate::Error::from)?;
+				let reason = row
+					.get("reason")
+					.map_err(reinhardt::core::exception::Error::from)
+					.map_err(crate::Error::from)?;
+				if !page.accept(generation, reason) {
+					break 'scan;
+				}
+				next_cursor = generation;
+			}
+		}
+		let mut events = Vec::new();
+		for (generation, reason) in page.entries {
 			if let Some(event) =
 				crate::apps::workspaces::repositories::duty_events::event_of_activation(&reason)
 			{
@@ -168,35 +184,54 @@ impl ExecutionStore for RunStore {
 					&mut *tx, run.id, event,
 				)
 				.await?;
-				if let Some((event, kind)) = delivered {
-					let mut duty_event = serde_json::json!({
-						"kind": "duty_event",
-						"event_id": event.id,
-						"trigger_id": event.trigger_id,
-						"trigger": kind,
-						"received_at": event.received_at,
-						"payload": event.payload,
-					});
-					// What the Duty's Router handed this Task, data like the
-					// event itself (#1011 D3).
-					if let Some(aidash_domain::duties::scripts::RouterAction::Deliver {
-						input,
-						..
-					}) = &event.router
-					{
-						duty_event["input"] = serde_json::json!(input);
-					}
-					events.push(ThreadEvent {
-						generation,
-						task_id: Uuid::nil(),
-						thread_id: None,
-						completion_message_id: None,
-						status: "duty_event".into(),
-						outcome: None,
-						outcome_reason: None,
-						duty_event: Some(duty_event),
-					});
+				let (event, kind) = delivered.ok_or_else(|| {
+					aidash_application::Error::Conflict(
+						"scheduled Duty delivery is unavailable".into(),
+					)
+				})?;
+				let mut duty_event = serde_json::json!({
+					"kind": "duty_event",
+					"event_id": event.id,
+					"trigger_id": event.trigger_id,
+					"trigger": kind,
+					"received_at": event.received_at,
+					"payload": event.payload,
+				});
+				// What the Duty's Router handed this Task, data like the
+				// event itself (#1011 D3).
+				if let Some(aidash_domain::duties::scripts::RouterAction::Deliver {
+					input, ..
+				}) = &event.router
+				{
+					duty_event["input"] = serde_json::json!(input);
 				}
+				events.push(ThreadEvent {
+					generation,
+					task_id: Uuid::nil(),
+					thread_id: None,
+					completion_message_id: None,
+					status: "duty_event".into(),
+					outcome: None,
+					outcome_reason: None,
+					duty_event: Some(duty_event),
+				});
+				continue;
+			}
+			if let Some((label, task)) = reason.split_once(':')
+				&& context::recovery::Failure::TASK_INTERVENTIONS.contains(&label)
+			{
+				events.push(ThreadEvent {
+					generation,
+					task_id: Uuid::parse_str(task).map_err(|_| {
+						aidash_application::Error::Invalid("invalid intervention task".into())
+					})?,
+					status: label.into(),
+					thread_id: None,
+					completion_message_id: None,
+					outcome: None,
+					outcome_reason: None,
+					duty_event: None,
+				});
 				continue;
 			}
 			let (id, status) = reason
@@ -209,11 +244,27 @@ impl ExecutionStore for RunStore {
 				.map_err(|_| aidash_application::Error::Invalid("invalid thread task".into()))?;
 			let task =
 				crate::apps::workspaces::repositories::goals::task(&mut *tx, task_id, false).await;
-			let newest = seen.insert(task_id);
+			let newest = if task
+				.as_ref()
+				.is_ok_and(|task| task.status.as_str() == status && task.status.is_terminal())
+			{
+				let (sql, values) = Query::select()
+					.expr(Expr::value(1))
+					.from(Alias::new("run_activations"))
+					.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+					.and_where(Expr::col("generation").gt(Expr::value(generation)))
+					.and_where(Expr::col("reason").like(format!(r"thread\_task:{task_id}:%")))
+					.limit(1)
+					.build(PostgresQueryBuilder);
+				tx.fetch_optional(&sql, convert_values(values))
+					.await
+					.map_err(crate::Error::from)?
+					.is_none()
+			} else {
+				false
+			};
 			let (thread_id, completion_message_id, outcome, outcome_reason) = match task {
-				Ok(task)
-					if newest && task.status.as_str() == status && task.status.is_terminal() =>
-				{
+				Ok(task) if newest => {
 					let message =
 						crate::apps::workspaces::repositories::goals::completion_message_id(
 							&mut *tx, &task,
@@ -241,38 +292,13 @@ impl ExecutionStore for RunStore {
 				duty_event: None,
 			});
 		}
-		events.reverse();
-		// The window holds the newest events, and the caller moves its cursor to
-		// the newest one it got. Whatever lies between the cursor and the oldest
-		// event returned is never delivered, so count exactly that: an event
-		// committed since the first query is newer and comes with the next wake.
-		let mut dropped = 0;
-		if events.len() as u64 == THREAD_EVENT_WINDOW
-			&& let Some(oldest) = events.first()
-		{
-			let (sql, values) = Query::select()
-				.expr_as(
-					Func::count(Expr::col("generation").into()),
-					Alias::new("dropped"),
-				)
-				.from(Alias::new("run_activations"))
-				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
-				.and_where(Expr::col("generation").gt(Expr::value(after)))
-				.and_where(Expr::col("generation").lt(Expr::value(oldest.generation)))
-				.cond_where(reasons)
-				.build(PostgresQueryBuilder);
-			let row = tx
-				.fetch_one(&sql, convert_values(values))
-				.await
-				.map_err(crate::Error::from)?;
-			let count: i64 = row
-				.get("dropped")
-				.map_err(reinhardt::core::exception::Error::from)
-				.map_err(crate::Error::from)?;
-			dropped = u64::try_from(count).unwrap_or_default();
-		}
 		tx.commit().await?;
-		Ok(ThreadEvents { events, dropped })
+		Ok(WaitEvents {
+			events,
+			next_cursor,
+			has_more: page.has_more,
+			upper_bound_gen,
+		})
 	}
 	async fn observe_sources(&self, run: &mut Run, token: Uuid) -> Result<()> {
 		*run = Store::save_run(

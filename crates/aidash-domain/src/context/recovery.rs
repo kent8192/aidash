@@ -43,6 +43,7 @@ pub enum Failure {
 }
 
 impl Failure {
+	pub const TASK_INTERVENTIONS: &[&str] = &["context_unreducible", "context_retry_exhausted"];
 	/// Stable event and metric label.
 	pub fn label(self) -> &'static str {
 		match self {

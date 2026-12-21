@@ -104,3 +104,6 @@ pub mod activation;
 pub mod egress;
 
 pub mod workload;
+
+pub mod wait;
+pub use wait::{HandoffReceipt, TeamWaitReceipt, WaitContinuation, WaitFilter};

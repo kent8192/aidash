@@ -540,7 +540,9 @@ async fn conduct_inner(
 		// Nodes and host notices (including the final source manifest).
 		team_tasks.extend(queue_tasks);
 		team_tasks.extend(state.runtime.node_tasks.keys().copied());
-		let result = json!({"team_wait":true,"dispatch":dispatch,"team_tasks":team_tasks,"team_wait_tasks":wait_tasks,"wait_seconds":3600});
+		let mut result =
+			aidash_domain::HandoffReceipt::team_with_wait_tasks(team_tasks, wait_tasks).output();
+		result["dispatch"] = json!(dispatch);
 		record_work(access, f, &state, run, "Work handed to the Entry Points").await?;
 		return super::record_receipt(access, run, op, input, key, result).await;
 	}
@@ -1310,7 +1312,10 @@ pub(super) async fn start_script(
 		messages: vec![description.to_owned()],
 	};
 	deliver(access, f, state, run, task, key, vec![notice], None, &[]).await?;
-	Ok(json!({"task_id":member_task,"wait_seconds":3600}))
+	Ok(aidash_domain::HandoffReceipt::Single {
+		task_id: member_task,
+	}
+	.output())
 }
 
 struct FileExchange {
@@ -2632,15 +2637,12 @@ async fn participate_external_item_reply(
 
 		let more = !state.runtime.work.held_requests(who).is_empty()
 			|| work_queues::holds_external_item_request(&state.runtime, who);
-		let mut out = json!({
-			"status": "returned",
-			"sent": true,
-			"request_id": target.request_id,
-			"team_wait": !more,
-		});
-		if !more {
-			out["wait_seconds"] = json!(3600);
-		}
+		let mut out = json!(aidash_domain::TeamWaitReceipt::action(
+			Some("returned"),
+			!more
+		));
+		out["sent"] = json!(true);
+		out["request_id"] = json!(target.request_id);
 		out
 	};
 
@@ -2986,6 +2988,7 @@ async fn participate_inner(
 		} else {
 			let mut output = nodes::reply(access, run, question, text, Some(&event)).await?;
 			output["team_wait"] = json!(true);
+			output["status"] = json!("returned");
 			notify_send_hold(access, f, &mut state, &event).await?;
 			output
 		};
@@ -3725,7 +3728,15 @@ async fn participate_inner(
 	} else if matches!(op, "ask" | "topology_request")
 		|| (!continue_work && !more_requests && matches!(op, "pass" | "work_return"))
 	{
-		json!({"team_wait":true,"wait_seconds":3600,"dispatch":dispatch})
+		let status = match op {
+			"work_return" => Some("returned"),
+			"pass" => Some("passed"),
+			"ask" => Some("asked"),
+			_ => None,
+		};
+		let mut receipt = json!(aidash_domain::TeamWaitReceipt::action(status, true));
+		receipt["dispatch"] = json!(dispatch);
+		receipt
 	} else {
 		json!({"sent":true,"dispatch":dispatch})
 	};

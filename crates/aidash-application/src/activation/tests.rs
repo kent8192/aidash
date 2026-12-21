@@ -190,6 +190,7 @@ async fn thread_wait_selects_input_or_a_coalesced_task_event(
 #[case::team_event(Some(2), Some(5), 5)]
 #[tokio::test]
 async fn a_team_wait_is_due_only_for_events_that_can_end_it(
+	#[values(true, false)] team: bool,
 	now: DateTime<Utc>,
 	repository: Repository,
 	#[case] thread_event_in: Option<i64>,
@@ -199,7 +200,8 @@ async fn a_team_wait_is_due_only_for_events_that_can_end_it(
 	let mut row = raw(now);
 	row.metadata.phase = RunPhase::Waiting;
 	let recovery = aidash_domain::run_state::RecoveryState {
-		team_wait: true,
+		team_wait: team,
+		handoff_task: Some(Uuid::from_u128(10)),
 		team_tasks: vec![Uuid::from_u128(9)],
 		..Default::default()
 	};
@@ -531,23 +533,29 @@ impl SchedulingScope for Scope {
 		self.state.record("answered");
 		Ok(self.state.answered.load(Ordering::Acquire))
 	}
-	async fn input_after(&mut self, _: Uuid, seq: i64) -> Result<bool> {
+	async fn input_after(
+		&mut self,
+		_: Uuid,
+		seq: i64,
+		_: aidash_domain::run_input::InputWakeFilter,
+	) -> Result<bool> {
 		self.state.record(format!("input_after:{seq}"));
 		Ok(self.state.input.load(Ordering::Acquire))
 	}
 	async fn operation_finished(&mut self, _: Uuid, _: Uuid) -> Result<bool> {
 		Ok(self.state.operation_done.load(Ordering::Acquire))
 	}
-	async fn thread_event_after(&mut self, _: Uuid, _: i64) -> Result<Option<DateTime<Utc>>> {
-		Ok(*self.state.thread_event.lock().unwrap())
-	}
-	async fn team_event_after(
+	async fn next_wait_event(
 		&mut self,
 		_: Uuid,
 		_: i64,
-		_: &[Uuid],
+		filter: &aidash_domain::WaitFilter,
 	) -> Result<Option<DateTime<Utc>>> {
-		Ok(*self.state.team_event.lock().unwrap())
+		Ok(if filter.tasks().is_none() {
+			*self.state.thread_event.lock().unwrap()
+		} else {
+			*self.state.team_event.lock().unwrap()
+		})
 	}
 	async fn approval(&mut self, _: Uuid) -> Result<Option<Approval>> {
 		self.state.record("approval");

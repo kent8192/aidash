@@ -578,6 +578,8 @@ impl HomePollBackoff {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RecoveryState {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub wait_continuation: Option<crate::WaitContinuation>,
 	/// No change to the Run phase or its admitted Queue slot.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub placement: Option<PlacementWait>,

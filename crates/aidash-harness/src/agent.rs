@@ -92,11 +92,11 @@ fn team_action_status(
 	if invocation.status != "COMPLETED" || invocation.agent_refusal {
 		return None;
 	}
-	let receipt = invocation.result.as_ref()?;
-	if receipt["team_wait"] != true {
+	let receipt: TeamWaitReceipt = serde_json::from_value(invocation.result.clone()?).ok()?;
+	if !receipt.team_wait {
 		return None;
 	}
-	match (name.as_str(), receipt["status"].as_str()?) {
+	match (name.as_str(), receipt.status.as_deref()?) {
 		("builtin:work_return", "returned") => Some("returned"),
 		("builtin:pass", "passed") => Some("passed"),
 		("builtin:ask", "asked") => Some("asked"),
@@ -3375,18 +3375,15 @@ connection: None,
 					// answered first: the response is discarded, but the decision is not.
 					let mut context = run.context.clone();
 					let pending = run.state.tool()?;
-					// A Host Return is new input, but the completed plan wait already
-					// advanced the event cursor. Keep its changes without running any
-					// remaining calls from the superseded turn.
-					if run.agent_id == aidash_domain::tool::conductor::ID
-						&& let Some(call) = pending.response.tool_calls.get(pending.cursor)
-						&& matches!(call.name.as_str(), "task_plan_apply" | "task_plan_observe")
-						&& let Some(wake) = &pending.wait_result
+					// Preserve every page whose cursor was advanced before this correction.
+					if let Some(call) = pending.response.tool_calls.get(pending.cursor)
+                        && let Some(wake) = &pending.wait_result
+                        && wake.get("reason").is_some()
 						&& wake["changes"].as_array().is_some_and(|changes| !changes.is_empty())
 					{
 						context.push(ContextEvent::tool(call.clone(), json!({
 							"reason":wake["reason"], "changes":wake["changes"],
-							"dropped_changes":wake["dropped_changes"]
+							"has_more":wake["has_more"].as_bool().unwrap_or(false)
 						})));
 					// The operation was admitted before the correction. Its poll
 					// already ran under the Run's authority. Keep that outcome at
@@ -4528,23 +4525,26 @@ connection: None,
 				}
 				if let FrameworkResult::Wait(seconds) = framework && !resumed_operation {
 					let handoff = run.agent_id == aidash_domain::tool::conductor::ID && matches!(call.name.as_str(), "work_handoff" | "goal_propose" | "task_plan_apply" | "task_plan_observe");
-					let seconds = if output["team_wait"] == true && (handoff || aidash_domain::topology::team::TOOLS.contains(&call.name.as_str())) {
-                        run.recovery.team_wait = true;
-                        if handoff {
-                            run.recovery.team_tasks = serde_json::from_value(output.get("team_wait_tasks").unwrap_or(&output["team_tasks"]).clone())?;
-                        }
-                        3600
-                    } else if handoff {
-						run.recovery.handoff_task = Some(serde_json::from_value(output["task_id"].clone())?);
+					let seconds = if handoff {
+						serde_json::from_value::<HandoffReceipt>(output.clone())?.install(&mut run.recovery)?;
+						3600
+					} else if aidash_domain::topology::team::TOOLS.contains(&call.name.as_str())
+						&& serde_json::from_value::<TeamWaitReceipt>(output.clone())?.team_wait
+					{
+						run.recovery.team_wait = true;
 						3600
 					} else if call.arguments.get("seconds").is_none() {
 						// An Unassigned Task is not unfinished work: nobody is on it.
-						let pending = if home.local() { store.unfinished_owned_tasks(run).await? > 0 } else {
+						let pending = if home.local() {
+							store.unfinished_owned_tasks(run).await? > 0
+						} else {
 							let children = home.child_summary(run.task_id).await?;
 							children.open_tasks > children.unassigned.len() as u64
 						};
 						if pending { 3600 } else { 300 }
-					} else { seconds.clamp(1, aidash_domain::run_state::MAX_WAIT_SECONDS as i64) };
+					} else {
+						seconds.clamp(1, aidash_domain::run_state::MAX_WAIT_SECONDS as i64)
+					};
 					run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
 						wake_at: chrono::Utc::now() + chrono::Duration::seconds(seconds),
 						cursor: run.recovery.thread_event_cursor.unwrap_or(0),
@@ -4801,79 +4801,103 @@ connection: None,
 				run.state = match waiting {
 					WaitingState::Dependencies { resume, .. } => RunState::Ready(resume),
 					WaitingState::TaskWait { wake_at, cursor, mut resume } => {
-						let inputs=store.run_inputs(run.id).await?;
-                        let observed = match &resume { ResumeState::ToolCall(state) => state.included_input_seq, _ => run.observed_input_seq };
-						let input = inputs.last().is_some_and(|input| input.seq > observed);
-						let ThreadEvents { mut events, dropped } = store.workspace_events(run, cursor).await?;
+						let inputs = store.run_inputs(run.id).await?;
+						let observed = match &resume {
+							ResumeState::ToolCall(state) => state.included_input_seq,
+							_ => run.observed_input_seq,
+						};
+						let filter = WaitFilter::from_recovery(&run.recovery);
+						let continuing = run.recovery.wait_continuation.is_some();
+						let cursor = run
+							.recovery
+							.wait_continuation
+							.as_ref()
+							.map_or(cursor, |page| page.next_cursor);
+						let waking = || {
+							inputs.iter().filter(|msg| {
+								msg.seq > observed
+									&& (filter.inputs() == aidash_domain::run_input::InputWakeFilter::Any
+										|| msg.wakes_team())
+							})
+						};
+						let input = waking().next().is_some();
+						let WaitEvents {
+							events,
+							next_cursor,
+							has_more,
+							upper_bound_gen,
+						} = store.wait_events(run, cursor, &filter).await?;
 						let mut returned = None;
-                        let team_was_out = run.recovery.team_wait;
-                        if run.recovery.team_wait {
-                            let failed = events.iter().any(|event| run.recovery.team_tasks.contains(&event.task_id)
-                                && matches!(event.status.as_str(), "COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED" | "BLOCKED"));
-                            let duty = events.iter().any(|event| event.duty_event.is_some());
-                            let waking = || inputs.iter().filter(|msg| msg.seq > observed && msg.wakes_team());
-                            let wake = failed || duty || waking().next().is_some();
-                            // A person's message wakes the Conductor once; the team is still
-                            // out, so later waits keep watching only for its return, as a
-                            // one-Participant hand-over always did (#1271 decision 16, #1384).
-                            let person_only = run.agent_id == aidash_domain::tool::conductor::ID
-                                && wake && !failed && !duty && waking().all(|msg| !msg.is_data);
-                            if person_only {
-                                let latest = events.last().map_or(cursor, |e| e.generation);
-                                events.clear();
-                                run.recovery.thread_event_cursor = Some(latest);
-                            }
-                            // The first ceiling stays (#1418 decision 4). The cursor stays too:
-                            // only a terminal team event or a Duty event can end this wait, so
-                            // moving it would only change the saved state and activate the Run
-                            // again. At the ceiling the model wakes with the times.
-                            if !wake && chrono::Utc::now() < wake_at {
-                                let scanned = inputs.last().map_or(observed, |last| last.seq.max(observed));
-                                if let ResumeState::ToolCall(state) = &mut resume {
-                                    state.included_input_seq = scanned;
-                                }
-                                run.observed_input_seq = run.observed_input_seq.max(scanned);
-                                run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
-                                    wake_at,
-                                    cursor,
-                                    resume,
-                                }));
-                                store.save_run(run, token, "execution.waiting_for_team").await?;
-                                return Ok(());
-                            }
-                            if !person_only {
-                                run.recovery.team_wait = false;
-                                run.recovery.team_tasks.clear();
-                            }
-                        }
-						if let Some(child) = run.recovery.handoff_task {
-							let latest = events.last().map_or(cursor, |e| e.generation);
-							events.retain(|event| event.duty_event.is_some() || event.task_id == child && matches!(event.status.as_str(),"COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED" | "BLOCKED"));
-							let person_input = inputs.iter().any(|msg| msg.seq > observed && msg.wakes_team());
-							if !person_input && events.is_empty() {
-								if let ResumeState::ToolCall(state) = &mut resume {
-									state.included_input_seq = inputs.last().map_or(observed,|last| last.seq.max(observed));
-								}
-								run.recovery.thread_event_cursor = Some(latest);
-								run.state = RunState::Waiting(Box::new(WaitingState::TaskWait { wake_at:chrono::Utc::now()+chrono::Duration::hours(1), cursor:latest, resume }));
-								store.save_run(run,token,"execution.waiting_for_handoff").await?;
-								return Ok(());
+						let team_was_out = matches!(filter, WaitFilter::TeamTasks { .. });
+						if filter.tasks().is_some()
+							&& !continuing
+							&& !input
+							&& events.is_empty()
+							&& (!team_was_out || chrono::Utc::now() < wake_at)
+						{
+							let scanned = inputs.last().map_or(observed, |msg| msg.seq.max(observed));
+							if let ResumeState::ToolCall(state) = &mut resume {
+								state.included_input_seq = scanned;
 							}
-							if events.iter().any(|event| event.task_id == child && event.duty_event.is_none()) {
-								returned = home.handoff_answer(child).await?.map(|answer| json!({"kind":"work_return","task_id":child,"answer":answer}));
+							run.observed_input_seq = run.observed_input_seq.max(scanned);
+							let wake_at = if team_was_out {
+								wake_at
+							} else {
+								chrono::Utc::now() + chrono::Duration::hours(1)
+							};
+							run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+								wake_at,
+								cursor,
+								resume,
+							}));
+							store
+								.save_run(
+									run,
+									token,
+									if team_was_out {
+										"execution.waiting_for_team"
+									} else {
+										"execution.waiting_for_handoff"
+									},
+								)
+								.await?;
+							return Ok(());
+						}
+						match &filter {
+							WaitFilter::TeamTasks { .. } if !has_more => {
+								let person_only = !continuing
+									&& run.agent_id == aidash_domain::tool::conductor::ID
+									&& events.is_empty()
+									&& input && waking().all(|msg| !msg.is_data);
+								if !person_only {
+									run.recovery.team_wait = false;
+									run.recovery.team_tasks.clear();
+								}
+							}
+							WaitFilter::HandoffTask { task }
+								if run.recovery.handoff_task == Some(*task)
+									&& events.iter().any(|event| {
+										event.task_id == *task && WaitFilter::ENDING.contains(&event.status.as_str())
+									}) =>
+							{
+								returned = home
+									.handoff_answer(*task)
+									.await?
+									.map(|answer| json!({"kind":"work_return","task_id":task,"answer":answer}));
 								run.recovery.handoff_task = None;
 							}
-							// A person's message or a Duty event wakes the Conductor once; the
-							// hand-over is still out, so later waits keep watching only for its
-							// return and its answer still arrives as a work return (#1271
-							// decision 16).
+							_ => {}
 						}
-						let remote = if !home.local() { Some(home.child_summary(run.task_id).await?) } else { None };
+						let remote = if !home.local() {
+							Some(home.child_summary(run.task_id).await?)
+						} else {
+							None
+						};
 						let remote_changed = remote.as_ref().is_some_and(|summary| run.recovery.remote_task_fingerprint.as_ref().is_some_and(|previous| *previous != summary.fingerprint()));
 						if !home.local() {
 							run.recovery.home_poll.observe(input || !events.is_empty() || remote_changed);
 						}
-						if !input && events.is_empty() && !remote_changed && chrono::Utc::now() < wake_at {
+						if !continuing && !input && events.is_empty() && !remote_changed && chrono::Utc::now() < wake_at {
 							if let Some(summary) = remote { run.recovery.remote_task_fingerprint = Some(summary.fingerprint()); }
 							run.state = RunState::Waiting(Box::new(WaitingState::TaskWait { wake_at, cursor, resume }));
 							store.save_run(run, token, "execution.waiting_for_thread").await?;
@@ -4884,7 +4908,7 @@ connection: None,
 						// The ceiling of the internal wait: the model answered while children
 						// were running and nothing has changed since. If they can still
 						// change, wait again without a model call or a step.
-						if !team_was_out && matches!(resume, ResumeState::Thinking(_)) && !input && events.is_empty() && !remote_changed {
+						if !continuing && !team_was_out && matches!(resume, ResumeState::Thinking(_)) && !input && events.is_empty() && !remote_changed {
 							if children.is_none() { children = Some(home.child_summary(run.task_id).await?); }
 							if let Some(summary) = &children
 								&& matches!(
@@ -4902,14 +4926,17 @@ connection: None,
 								return Ok(());
 							}
 						}
-						if let Some(last) = events.last() { run.recovery.thread_event_cursor = Some(last.generation); }
+						run.recovery.thread_event_cursor = Some(next_cursor);
+						run.recovery.wait_continuation = has_more.then_some(WaitContinuation {
+							filter,
+							next_cursor,
+							upper_bound_gen,
+						});
 						// A booked Duty event comes as data, like every tool result (#1011).
-						let mut changes = if home.local() { events.iter().map(|event| event.duty_event.clone().unwrap_or_else(|| json!({"task_id":event.task_id,"thread_id":event.thread_id,"completion_message_id":event.completion_message_id,"status":event.status,"outcome":event.outcome,"outcome_reason":event.outcome_reason}))).collect::<Vec<_>>() } else { Vec::new() };
-						// A Conductor that answered a person mid-hand-over resumes thinking, not
-						// inside `work_handoff`, so what woke it (its work return or a Duty
-						// event) comes as evidence instead.
-						let thinking_changes = matches!(resume, ResumeState::Thinking(_)) && (team_was_out || returned.is_some() || (run.agent_id == aidash_domain::tool::conductor::ID && run.recovery.handoff_task.is_some()));
-						if let Some(result) = returned { changes.push(result); }
+						let mut changes = events.iter().filter(|event| home.local() || event.duty_event.is_some() || context::recovery::Failure::TASK_INTERVENTIONS.contains(&event.status.as_str())).map(|event| event.duty_event.clone().unwrap_or_else(|| json!({"task_id":event.task_id,"thread_id":event.thread_id,"completion_message_id":event.completion_message_id,"status":event.status,"outcome":event.outcome,"outcome_reason":event.outcome_reason}))).collect::<Vec<_>>();
+						if let Some(result) = returned {
+							changes.push(result);
+						}
 						if remote_changed {
 							changes.push(json!({"kind":"terminal_tasks_changed"}));
 							if let Some(summary) = &remote {
@@ -4924,18 +4951,22 @@ connection: None,
 							if children.is_none() { children = Some(home.child_summary(run.task_id).await?); }
 							children.as_ref().map(|summary| summary.unassigned.iter().take(unassigned::LIST_LIMIT).map(|task| json!({"id":task.id,"title":task.title})).collect::<Vec<_>>()).unwrap_or_default()
 						} else { Vec::new() };
-						// A remote Home reports no per-Task changes, so none were left out.
-						let dropped = if home.local() { dropped } else { 0 };
 						// How long each Task Plan Task has run and how long since it changed, so a
 						// quiet wake is not read as a stall (#1418 decision 6).
 						let task_plan = if home.local() { store.task_plan_activity(run).await? } else { None };
 						if let ResumeState::ToolCall(state) = &mut resume {
-							let mut result = json!({"reason":reason,"changes":changes,"dropped_changes":dropped,"open_tasks":open_tasks});
+                            // Keep prior pages in order. Only the final page answers the call.
+                            if continuing && let Some(previous) = state.wait_result.take() {
+                                run.context.push(ContextEvent::Evidence {
+                                    items: vec![context::EvidenceItem::new("thread_events", None, false, previous)],
+                                });
+                            }
+							let mut result = json!({"reason":reason,"changes":changes,"has_more":has_more,"open_tasks":open_tasks});
 							if let Some(plan) = &task_plan { result["task_plan"] = json!(plan); }
 							// Tasks nobody will run, so the model can hand them over or let them go.
 							if !unassigned_tasks.is_empty() { result["unassigned_tasks"] = json!(unassigned_tasks); }
 							state.wait_result = Some(result);
-						} else if (thinking_changes || matches!(resume, ResumeState::Ready(_))) && (!changes.is_empty() || task_plan.is_some()) {
+						} else if !changes.is_empty() || task_plan.is_some() {
 							let payload = match &task_plan {
 								Some(plan) => json!({"reason":reason,"changes":changes,"task_plan":plan}),
 								None => json!(changes),
@@ -4945,7 +4976,15 @@ connection: None,
 							});
 						}
 						run.recovery.home_poll.observe(true);
-						resume.into_state()
+						if has_more {
+							RunState::Waiting(Box::new(WaitingState::TaskWait {
+								wake_at,
+								cursor: next_cursor,
+								resume,
+							}))
+						} else {
+							resume.into_state()
+						}
 					}
 					WaitingState::Outage { service, resume, .. } => {
 						crate::recovery::restore_outage_wait(run, &service);

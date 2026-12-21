@@ -209,3 +209,4 @@ pub(crate) mod subnodes;
 
 /// Scope egress persistence adapter, composed with live Scratch Space authority.
 pub mod scope_egress;
+pub(crate) mod wait_events;

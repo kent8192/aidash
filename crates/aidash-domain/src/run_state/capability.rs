@@ -41,6 +41,8 @@ pub enum PersistedCapability {
 	ConnectionWait,
 	/// A Run can suspend on a durable operation or thread event.
 	EventWait,
+	/// An ascending wait page is still being drained.
+	WaitContinuation,
 	/// A saved completion names the Unassigned Tasks it abandons (#772).
 	UnassignedAbandonment,
 	/// Early abandonments must survive waits and worker recovery (#818).
@@ -61,6 +63,7 @@ impl PersistedCapability {
 		Self::McpSentRound,
 		Self::ConnectionWait,
 		Self::EventWait,
+		Self::WaitContinuation,
 		Self::UnassignedAbandonment,
 		Self::EarlyUnassignedAbandonment,
 		Self::OutageWait,
@@ -80,6 +83,7 @@ impl PersistedCapability {
 			Self::McpCallState => "mcp_call_state",
 			Self::McpSentRound => "mcp_sent_round",
 			Self::ConnectionWait => "connection_wait",
+			Self::WaitContinuation => "wait_continuation",
 			Self::EventWait => "event_wait",
 			Self::UnassignedAbandonment => "unassigned_abandonment",
 			Self::EarlyUnassignedAbandonment => "early_unassigned_abandonment",
@@ -138,6 +142,11 @@ impl RecoveryState {
 					.as_ref()
 					.filter(|outage| outage.short_retries_exhausted)
 					.map(|_| PersistedCapability::OutageRetryState),
+			)
+			.chain(
+				self.wait_continuation
+					.as_ref()
+					.map(|_| PersistedCapability::WaitContinuation),
 			)
 			.chain(
 				self.placement

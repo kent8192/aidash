@@ -39,9 +39,7 @@ pub struct RunInput {
 
 impl RunInput {
 	pub fn wakes_team(&self) -> bool {
-		!self.is_data
-			|| self.idempotency_key.starts_with(TEAM_NOTICE_PREFIX)
-			|| self.idempotency_key.starts_with(NODE_QUESTION_PREFIX)
+		RunInputKind::classify(&self.idempotency_key).wakes(InputWakeFilter::TeamOrHandoff)
 	}
 
 	pub fn is_channel_message(&self) -> bool {
@@ -89,3 +87,39 @@ pub mod remote;
 
 #[cfg(test)]
 mod tests;
+
+pub const BACKGROUND_EXIT_PREFIX: &str = "background_exit:";
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputWakeFilter {
+	Any,
+	TeamOrHandoff,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunInputKind {
+	Instruction,
+	Notice,
+	Passive,
+}
+impl RunInputKind {
+	pub const PREFIXES: &[(&str, Self)] = &[
+		(SUBNODE_RESULT_PREFIX, Self::Passive),
+		(TEAM_CONTEXT_PREFIX, Self::Passive),
+		(BACKGROUND_EXIT_PREFIX, Self::Passive),
+		(NODE_QUESTION_PREFIX, Self::Notice),
+		(TEAM_NOTICE_PREFIX, Self::Notice),
+		(CHANNEL_MESSAGE_PREFIX, Self::Instruction),
+		(THREAD_CONTINUATION_PREFIX, Self::Instruction),
+	];
+	pub fn classify(key: &str) -> Self {
+		Self::PREFIXES
+			.iter()
+			.find_map(|(prefix, kind)| key.starts_with(prefix).then_some(*kind))
+			.unwrap_or(Self::Instruction)
+	}
+	pub fn is_data(self) -> bool {
+		self != Self::Instruction
+	}
+	pub fn wakes(self, filter: InputWakeFilter) -> bool {
+		filter == InputWakeFilter::Any || self != Self::Passive
+	}
+}

@@ -32,12 +32,11 @@ pub struct ThreadEvent {
 
 /// The Thread task changes a waiting Run is told about.
 #[derive(Debug, Clone, Default)]
-pub struct ThreadEvents {
-	/// The newest changes, oldest first. The store bounds how many it returns.
+pub struct WaitEvents {
 	pub events: Vec<ThreadEvent>,
-	/// How many older changes the bound left out. The Run's cursor moves past
-	/// them, so only this count tells the Agent that it was not told of them.
-	pub dropped: u64,
+	pub next_cursor: i64,
+	pub has_more: bool,
+	pub upper_bound_gen: i64,
 }
 
 /// Validated projection of the registered agent configuration used by execution.
@@ -178,7 +177,7 @@ pub trait ExecutionStore: Send + Sync {
 		Ok(None)
 	}
 	/// Thread task changes after the Run's durable cursor, in generation order.
-	async fn workspace_events(&self, run: &Run, after: i64) -> Result<ThreadEvents>;
+	async fn wait_events(&self, run: &Run, after: i64, filter: &WaitFilter) -> Result<WaitEvents>;
 	/// Number of locally created or delegated Tasks that remain unfinished.
 	async fn unfinished_owned_tasks(&self, run: &Run) -> Result<u64>;
 	/// Saving `model.completed` also closes the Run's pending Inference Attempt as

@@ -680,8 +680,13 @@ mod tests {
 
 	#[async_trait]
 	impl ExecutionStore for TestBackend {
-		async fn workspace_events(&self, _: &Run, _: i64) -> Result<ThreadEvents> {
-			Ok(ThreadEvents::default())
+		async fn wait_events(
+			&self,
+			_: &Run,
+			_: i64,
+			_: &aidash_domain::WaitFilter,
+		) -> Result<WaitEvents> {
+			Ok(WaitEvents::default())
 		}
 		async fn unfinished_owned_tasks(&self, _: &Run) -> Result<u64> {
 			Ok(0)

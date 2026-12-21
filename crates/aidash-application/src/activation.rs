@@ -65,7 +65,7 @@ pub async fn due(
 	else {
 		return Ok(Some(now));
 	};
-	let retry_at = recovery.retry.map(|r| r.at).filter(|d| *d > now);
+	let retry_at = recovery.retry.as_ref().map(|r| r.at).filter(|d| *d > now);
 	let due = match &state {
 		RunState::Waiting(wait) => {
 			if let WaitingState::TaskWait {
@@ -81,23 +81,15 @@ pub async fn due(
 				};
 				// A team wait ends only for what can end it (#1418 decision 4): moving the
 				// read cursor past other events never schedules the Run again.
-				let input = if recovery.team_wait {
-					scope.team_input_after(m.id, observed).await?
-				} else {
-					scope.input_after(m.id, observed).await?
-				};
-				if input {
+				let filter = aidash_domain::WaitFilter::from_recovery(&recovery);
+				if recovery.wait_continuation.is_some()
+					|| scope.input_after(m.id, observed, filter.inputs()).await?
+				{
 					Some(now)
 				} else if !m.is_local(node) {
 					Some((*wake_at).min(m.updated_at + recovery.home_poll.delay()))
 				} else {
-					let event = if recovery.team_wait {
-						scope
-							.team_event_after(m.id, *cursor, &recovery.team_tasks)
-							.await?
-					} else {
-						scope.thread_event_after(m.id, *cursor).await?
-					};
+					let event = scope.next_wait_event(m.id, *cursor, &filter).await?;
 					Some(event.unwrap_or(*wake_at).min(*wake_at))
 				}
 			} else if let WaitingState::Operation {
@@ -106,8 +98,13 @@ pub async fn due(
 				wake_at,
 			} = wait.as_ref()
 			{
-				if scope.input_after(m.id, resume.included_input_seq).await?
-					|| scope.operation_finished(m.id, *operation_id).await?
+				if scope
+					.input_after(
+						m.id,
+						resume.included_input_seq,
+						aidash_domain::run_input::InputWakeFilter::Any,
+					)
+					.await? || scope.operation_finished(m.id, *operation_id).await?
 				{
 					Some(now)
 				} else {
@@ -115,7 +112,14 @@ pub async fn due(
 				}
 			} else if let WaitingState::ExternalAgentAllowance { resets_at, resume } = wait.as_ref()
 			{
-				if scope.input_after(m.id, resume.included_input_seq).await? {
+				if scope
+					.input_after(
+						m.id,
+						resume.included_input_seq,
+						aidash_domain::run_input::InputWakeFilter::Any,
+					)
+					.await?
+				{
 					Some(now)
 				} else {
 					*resets_at
