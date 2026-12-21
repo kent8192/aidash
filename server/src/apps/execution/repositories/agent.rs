@@ -124,26 +124,78 @@ impl ExecutionStore for RunStore {
 		use crate::apps::execution::activation::repositories::scheduling;
 		use reinhardt::db::orm::execution::convert_values;
 		use reinhardt::query::{
-			Alias, Expr, ExprTrait, Func, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+			Alias, Expr, ExprTrait, Func, IntoIden, Order, PostgresQueryBuilder, Query,
+			QueryStatementBuilder, SimpleExpr,
 		};
-		let reasons = if let Some(tasks) = run.recovery.watched_tasks() {
-			scheduling::team_wait_event_condition(&tasks)
+		let watched = run.recovery.watched_tasks();
+		let reasons = if let Some(tasks) = watched.as_deref() {
+			scheduling::team_wait_event_condition(tasks)
 		} else {
 			reinhardt::query::Condition::any()
 				.add(Expr::col("reason").like("thread_task:%"))
 				.add(scheduling::deliverable_duty_event_condition())
 		};
-		let mut query = Query::select();
-		query
-			.columns([Alias::new("generation"), Alias::new("reason")])
-			.from(Alias::new("run_activations"))
-			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
-			.and_where(Expr::col("generation").gt(Expr::value(after)))
-			.cond_where(reasons.clone());
-		let (sql, values) = query
-			.order_by(Alias::new("generation"), Order::Desc)
-			.limit(THREAD_EVENT_WINDOW)
-			.build(PostgresQueryBuilder);
+		// When waiting on watched Tasks, keep only the newest terminal
+		// activation per Task before taking the window so repeated transitions
+		// of one Task (such as a reopened handoff) cannot crowd out another
+		// watched member and advance the cursor past it (#2008).
+		let deduped = watched.is_some().then(|| {
+			let reason = Expr::col((Alias::new("run_activations"), Alias::new("reason")));
+			let dedup_key: SimpleExpr = Expr::case()
+				.when(
+					reason.clone().like("thread_task:%"),
+					SimpleExpr::FunctionCall(
+						"substr".into_iden(),
+						vec![
+							reason.into(),
+							Expr::value(1_i32).into(),
+							Expr::value(48_i32).into(),
+						],
+					),
+				)
+				.else_result(
+					SimpleExpr::from(Expr::col((
+						Alias::new("run_activations"),
+						Alias::new("generation"),
+					)))
+					.cast_as("text"),
+				)
+				.into();
+			let mut eligible = Query::select();
+			eligible
+				.columns([Alias::new("generation"), Alias::new("reason")])
+				.expr_as(dedup_key, Alias::new("dedup_key"))
+				.from(Alias::new("run_activations"))
+				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+				.and_where(Expr::col("generation").gt(Expr::value(after)))
+				.cond_where(reasons.clone());
+			let mut latest = Query::select();
+			latest
+				.distinct_on([Alias::new("dedup_key")])
+				.columns([Alias::new("generation"), Alias::new("reason")])
+				.from_subquery(eligible, Alias::new("eligible"))
+				.order_by(Alias::new("dedup_key"), Order::Asc)
+				.order_by(Alias::new("generation"), Order::Desc);
+			latest
+		});
+		let (sql, values) = if let Some(source) = deduped.clone() {
+			Query::select()
+				.columns([Alias::new("generation"), Alias::new("reason")])
+				.from_subquery(source, Alias::new("latest"))
+				.order_by(Alias::new("generation"), Order::Desc)
+				.limit(THREAD_EVENT_WINDOW)
+				.build(PostgresQueryBuilder)
+		} else {
+			Query::select()
+				.columns([Alias::new("generation"), Alias::new("reason")])
+				.from(Alias::new("run_activations"))
+				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+				.and_where(Expr::col("generation").gt(Expr::value(after)))
+				.cond_where(reasons.clone())
+				.order_by(Alias::new("generation"), Order::Desc)
+				.limit(THREAD_EVENT_WINDOW)
+				.build(PostgresQueryBuilder)
+		};
 		let mut tx = self.store.pool.begin(&self.scope).await?;
 		let rows = tx
 			.fetch_all(&sql, convert_values(values))
@@ -281,17 +333,28 @@ impl ExecutionStore for RunStore {
 		// displaces exactly one event, so the number dropped is unchanged.
 		let mut dropped = 0;
 		if window_full && let Some(oldest) = oldest_generation {
-			let (sql, values) = Query::select()
-				.expr_as(
-					Func::count(Expr::col("generation").into()),
-					Alias::new("dropped"),
-				)
-				.from(Alias::new("run_activations"))
-				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
-				.and_where(Expr::col("generation").gt(Expr::value(after)))
-				.and_where(Expr::col("generation").lt(Expr::value(oldest)))
-				.cond_where(reasons)
-				.build(PostgresQueryBuilder);
+			let (sql, values) = if let Some(source) = deduped {
+				Query::select()
+					.expr_as(
+						Func::count(Expr::col("generation").into()),
+						Alias::new("dropped"),
+					)
+					.from_subquery(source, Alias::new("latest"))
+					.and_where(Expr::col("generation").lt(Expr::value(oldest)))
+					.build(PostgresQueryBuilder)
+			} else {
+				Query::select()
+					.expr_as(
+						Func::count(Expr::col("generation").into()),
+						Alias::new("dropped"),
+					)
+					.from(Alias::new("run_activations"))
+					.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+					.and_where(Expr::col("generation").gt(Expr::value(after)))
+					.and_where(Expr::col("generation").lt(Expr::value(oldest)))
+					.cond_where(reasons)
+					.build(PostgresQueryBuilder)
+			};
 			let row = tx
 				.fetch_one(&sql, convert_values(values))
 				.await

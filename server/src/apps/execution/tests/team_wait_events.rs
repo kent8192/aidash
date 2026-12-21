@@ -643,6 +643,41 @@ async fn a_full_team_window_keeps_the_pending_handoff_and_counts_the_displaced_m
 }
 
 #[rstest]
+#[tokio::test]
+async fn a_handoff_burst_does_not_crowd_out_an_older_watched_member(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	let member = Uuid::new_v4();
+	let handoff = Uuid::new_v4();
+	let h = Harness::new(database.await, run, true, vec![member], Some(handoff)).await;
+	let member_gen = h
+		.push_activation(&format!("thread_task:{member}:FAILED"))
+		.await;
+	for _ in 0..34 {
+		h.push_activation(&format!("thread_task:{handoff}:FAILED"))
+			.await;
+	}
+	let handoff_gen = h
+		.push_activation(&format!("thread_task:{handoff}:COMPLETED"))
+		.await;
+
+	let events = h.workspace_events().await;
+	assert_eq!(events.dropped, 0);
+	assert_eq!(
+		events
+			.events
+			.iter()
+			.map(|event| (event.generation, event.task_id, event.status.as_str()))
+			.collect::<Vec<_>>(),
+		vec![
+			(member_gen, member, "FAILED"),
+			(handoff_gen, handoff, "COMPLETED"),
+		]
+	);
+}
+
+#[rstest]
 #[case::team_wait(true)]
 #[case::thread_wait(false)]
 #[tokio::test]

@@ -678,6 +678,112 @@ async fn team_wait_events_wake_the_conductor_once_past_the_window(
 	assert!(store.lease_run(Uuid::new_v4(), 30).await.unwrap().is_none());
 }
 
+/// Repeated terminal activations of a pending handoff must not fill the window
+/// ahead of an older watched member and let `handoff_only` advance past it (#2008).
+#[rstest::rstest]
+#[tokio::test]
+async fn older_member_survives_a_handoff_burst_and_both_deliver_once(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_server::database::native::query_scalar;
+	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+
+	let (scenario, child) = handed_over(&fixture, vec![]).await;
+	let store = &scenario.runtime.store;
+	let member = Uuid::new_v4();
+	let pending = common::fixture_json_set(
+		Expr::col("pending").into(),
+		&["recovery", "handoff_task"],
+		json!(child),
+	);
+	let pending = common::fixture_json_set(pending, &["recovery", "team_tasks"], json!([member]));
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	common::update_fixture_pending(&mut tx, scenario.run, pending).await;
+	tx.commit().await.unwrap();
+
+	let before = conductor(&scenario).await;
+	let (_, cursor) = task_wait(&before).unwrap();
+	assert!(before.recovery.team_wait);
+	assert_eq!(before.recovery.team_tasks, [member]);
+	assert_eq!(before.recovery.handoff_task, Some(child));
+
+	let created_at = Utc::now() - Span::seconds(5);
+	let mut insert = Query::insert();
+	insert
+		.into_table(Alias::new("run_activations"))
+		.columns(["run_id", "run_revision", "reason", "tenant", "created_at"].map(Alias::new))
+		.returning_col(Alias::new("generation"));
+	insert.values_panic([
+		Expr::value(before.id),
+		Expr::value(before.revision),
+		Expr::value(format!("thread_task:{member}:CANCELLED")),
+		Expr::value("acme"),
+		Expr::value(created_at),
+	]);
+	for status in std::iter::repeat_n("FAILED", 34).chain(std::iter::once("COMPLETED")) {
+		insert.values_panic([
+			Expr::value(before.id),
+			Expr::value(before.revision),
+			Expr::value(format!("thread_task:{child}:{status}")),
+			Expr::value("acme"),
+			Expr::value(created_at),
+		]);
+	}
+	let mut generations = query_scalar::<i64>(&insert.to_string(PostgresQueryBuilder))
+		.scalar_all(store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	assert_eq!(generations.len(), 36);
+	generations.sort_unstable();
+	assert!(generations[0] > cursor as i64);
+	let last_handoff = *generations.last().unwrap();
+
+	assert!(worker(&scenario).worker_once().await.unwrap());
+	let resumed = conductor(&scenario).await;
+	assert!(
+		!resumed.recovery.team_wait,
+		"the older watched member must not be left waiting behind the handoff burst"
+	);
+	assert!(resumed.recovery.team_tasks.is_empty());
+	assert_eq!(resumed.recovery.handoff_task, None);
+	assert_eq!(resumed.recovery.thread_event_cursor, Some(last_handoff));
+	let wake = resumed.state.tool().unwrap().wait_result.as_ref().unwrap();
+	assert_eq!(wake["reason"], "thread_event");
+	assert_eq!(wake["dropped_changes"], 0);
+	let changes = wake["changes"].as_array().unwrap();
+	assert_eq!(changes.len(), 2, "{wake}");
+	assert_eq!(changes[0]["task_id"], json!(member));
+	assert_eq!(changes[0]["status"], "CANCELLED");
+	assert_eq!(changes[1]["task_id"], json!(child));
+	assert_eq!(changes[1]["status"], "COMPLETED");
+
+	// A fresh Worker at the saved cursor sees no pending member or duplicate delivery.
+	let token = Uuid::new_v4();
+	let mut next = store.lease_run(token, 30).await.unwrap().unwrap();
+	assert_eq!(next.id, before.id);
+	next.recovery.team_wait = true;
+	next.recovery.team_tasks = before.recovery.team_tasks;
+	next.recovery.handoff_task = before.recovery.handoff_task;
+	next.state = before.state;
+	let RunState::Waiting(wait) = &mut next.state else {
+		panic!("expected a wait")
+	};
+	let WaitingState::TaskWait { cursor, .. } = wait.as_mut() else {
+		panic!("expected a Task wait")
+	};
+	*cursor = next.recovery.thread_event_cursor.unwrap();
+	let saved = store
+		.save_run(&TEST_FIXTURE, &next, token, "execution.waiting_for_team")
+		.await
+		.unwrap();
+	let restarted = worker(&scenario);
+	assert!(!restarted.worker_once().await.unwrap());
+	assert_eq!(conductor(&scenario).await.revision, saved.revision);
+	assert!(store.lease_run(Uuid::new_v4(), 30).await.unwrap().is_none());
+}
+
 /// A team wait that resumes without news is not scheduled again: the first
 /// `wake_at` and cursor stay, no activation row is added, and the Conductor
 /// asks the model nothing while its member waits for a person (ADR 0195).
