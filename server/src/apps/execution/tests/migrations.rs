@@ -1104,7 +1104,10 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 		["0128_merge_topology_and_external_agent_descriptor"]
 	);
 	assert_eq!(head("identity"), ["0185_cache_placement"]);
-	assert_eq!(head("execution"), ["0319_merge_ask_delivery_and_settle_wait"]);
+	assert_eq!(
+		head("execution"),
+		["0319_merge_ask_delivery_and_settle_wait"]
+	);
 	assert_eq!(head("knowledge"), ["0078_drive_index_staging_state"]);
 	assert_eq!(head("workspaces"), ["0146_scratch_space_heartbeats"]);
 	assert_eq!(
@@ -13281,6 +13284,7 @@ async fn ask_delivery_column_roundtrips(#[future] fresh_database: MigrationFixtu
 				.unwrap();
 		}
 	}
+}
 
 /// #1847: the lease clocks live workers hold move to `run_leases` with their
 /// owners, expired ones included, so a claim still charges the Lease Recovery

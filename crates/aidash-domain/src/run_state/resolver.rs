@@ -287,6 +287,10 @@ impl WaitResolver {
 				wake_at: *wake_at,
 				watch: ActivationWatchKind::Dependencies,
 			},
+			// Settle Wait is owned by the Card Writer's Settle Request (ADR 0222).
+			WaitingState::Settle { request_id, .. } => Self::CardSettle {
+				request_id: Some(*request_id),
+			},
 		}
 	}
 
