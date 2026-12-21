@@ -5019,6 +5019,7 @@ class StartupAdmissionTest(unittest.TestCase):
         from unittest.mock import Mock, patch
         from control import Runner
         runner = object.__new__(Runner)
+        runner.proven = True
         runner.config = {'image': 'image@sha256:' + 'a' * 64, 'cpu': 2, 'memory_bytes': 2 << 30}
         runner.execution_pods = SimpleNamespace(config={'enabled': True, 'helper_image': 'helper@sha256:' + 'b' * 64},
             admitted=False, sweep_canaries=Mock(), ensure=Mock(side_effect=RuntimeError('network probe failed')), delete=Mock())
@@ -5047,6 +5048,7 @@ class StartupAdmissionTest(unittest.TestCase):
         runner.task_pods = Mock()
         runner.task_pods.deadlines = {}
         runner.task_pods.controller.return_value = runner.execution_pods
+        runner.proven = True  # Activation follows a passed isolation proof (#1944).
         with patch('control.time.sleep'):
             runner.activate_execution_pods()
         self.assertFalse(runner.execution_pods.admitted)
@@ -5059,6 +5061,7 @@ class StartupAdmissionTest(unittest.TestCase):
         from unittest.mock import Mock, patch
         from control import Runner
         runner = object.__new__(Runner)
+        runner.proven = True
         runner.config = {'image': 'image@sha256:' + 'a' * 64, 'cpu': 2, 'memory_bytes': 2 << 30}
         runner.execution_pods = SimpleNamespace(config={'enabled': True, 'helper_image': 'helper@sha256:' + 'b' * 64},
             admitted=False, sweep_canaries=Mock(),
@@ -5082,6 +5085,7 @@ class StartupAdmissionTest(unittest.TestCase):
         from execution_pod import PodStartupWait
 
         runner = object.__new__(Runner)
+        runner.proven = True
         runner.config = {'image': 'image@sha256:' + 'a' * 64}
         runner.execution_pods = SimpleNamespace(
             config={'enabled': True, 'image_source': 'nodeCache'}, admitted=False, sweep_canaries=Mock(),
@@ -5111,6 +5115,7 @@ class StartupAdmissionTest(unittest.TestCase):
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         runner = object.__new__(Runner)
+        runner.proven = True
         runner.root = Path(folder.name)
         runner.command, runner.environment = [], {}
         runner.config = {'image': 'image@sha256:' + 'a' * 64}
@@ -5263,6 +5268,7 @@ class StartupAdmissionTest(unittest.TestCase):
         from execution_pod import ExecutionPodError
 
         runner = object.__new__(Runner)
+        runner.proven = True
         runner.config = {'image': 'image@sha256:' + 'a' * 64}
         runner.execution_pods = SimpleNamespace(config={'enabled': True, 'image_source': 'nodeCache'},
                                                 admitted=False, sweep_canaries=Mock())
@@ -5285,6 +5291,7 @@ class StartupAdmissionTest(unittest.TestCase):
         from control import Runner
 
         runner = object.__new__(Runner)
+        runner.proven = True
         runner.config = {'image': 'image@sha256:' + 'a' * 64}
         runner.execution_pods = SimpleNamespace(config={'enabled': True, 'image_source': 'nodeCache'},
                                                 admitted=False, sweep_canaries=Mock())
@@ -5312,6 +5319,7 @@ class StartupAdmissionTest(unittest.TestCase):
         from control import Runner
 
         runner = object.__new__(Runner)
+        runner.proven = True
         runner.execution_pods = SimpleNamespace(config={'enabled': False}, admitted=False)
         runner.activate_execution_pods()
         self.assertEqual(runner.execution_pods.admission_error, 'Execution Pods are disabled')
@@ -5326,6 +5334,7 @@ class StartupAdmissionTest(unittest.TestCase):
         from unittest.mock import Mock
         from control import Runner
         runner = object.__new__(Runner)
+        runner.proven = True
         runner.config = {'image': 'image@sha256:' + 'a' * 64, 'cpu': 2, 'memory_bytes': 2 << 30}
         runner.execution_pods = SimpleNamespace(config={'enabled': True, 'helper_image': 'helper@sha256:' + 'b' * 64},
             admitted=False, sweep_canaries=Mock(), ensure=Mock(), delete=Mock())

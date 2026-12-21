@@ -627,6 +627,7 @@ class NoJournalTest(Cluster):
         runner.terminate_execution_pod = cluster.terminate_execution_pod
         runner.execution_pods = ExecutionPodController(runner, dict(cluster.execution_pods.config), admitted=False)
         runner.task_pods = TaskPods(runner)
+        runner.proven = True  # Activation follows a passed isolation proof (#1944).
 
         with self._run_real_pod_patches(cluster), patch('task_pods.select_image_source', return_value='imageVolume'):
             runner.activate_execution_pods()
