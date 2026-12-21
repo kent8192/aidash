@@ -1592,9 +1592,16 @@ async fn another_kind_of_retry_resets_database_waits(
 		.unwrap();
 	}
 	// Act
+	let deferred = matches!(interruption, ExecutionFailure::Deferred);
 	recover(&repository, repository.token, interruption, now)
 		.await
 		.unwrap();
+	if deferred {
+		let saved = repository.run.lock().unwrap();
+		let retry = saved.as_ref().unwrap().recovery.retry.as_ref().unwrap();
+		assert_eq!(retry.waits, 0);
+		assert_eq!(retry.at - now, chrono::Duration::seconds(1));
+	}
 	recover(
 		&repository,
 		repository.token,
