@@ -145,7 +145,7 @@ fn inv01_crash_between_provider_response_and_receipt_prevents_auto_resend_and_re
 		JudgmentPolicy::standalone(),
 		&t1.state,
 		&mut budget,
-		JudgmentEvent::SettlementObserved(SettlementObservation::NotStarted),
+		JudgmentEvent::SettlementObserved(key.clone(), SettlementObservation::NotStarted),
 	);
 	assert_eq!(
 		t2.decision,
@@ -159,9 +159,10 @@ fn inv01_crash_between_provider_response_and_receipt_prevents_auto_resend_and_re
 		JudgmentPolicy::standalone(),
 		&t2.state,
 		&mut budget,
-		JudgmentEvent::SettlementObserved(SettlementObservation::InFlightUnknown {
-			attempt_index: 0,
-		}),
+		JudgmentEvent::SettlementObserved(
+			key.clone(),
+			SettlementObservation::InFlightUnknown { attempt_index: 0 },
+		),
 	);
 	assert_eq!(
 		t3.decision,
@@ -186,9 +187,10 @@ fn inv01_crash_between_provider_response_and_receipt_prevents_auto_resend_and_re
 		JudgmentPolicy::work_queue_item(),
 		&q1.state,
 		&mut q_budget,
-		JudgmentEvent::SettlementObserved(SettlementObservation::InFlightUnknown {
-			attempt_index: 0,
-		}),
+		JudgmentEvent::SettlementObserved(
+			q1.state.key().clone(),
+			SettlementObservation::InFlightUnknown { attempt_index: 0 },
+		),
 	);
 	assert_eq!(
 		q2.decision,
@@ -205,9 +207,75 @@ fn inv01_crash_between_provider_response_and_receipt_prevents_auto_resend_and_re
 		JudgmentPolicy::standalone(),
 		&t3.state,
 		&mut budget,
-		JudgmentEvent::SettlementObserved(SettlementObservation::NotStarted),
+		JudgmentEvent::SettlementObserved(key.clone(), SettlementObservation::NotStarted),
 	);
 	assert_eq!(retry.decision, JudgmentDecision::NoOp);
+}
+
+#[test]
+fn delayed_settlement_results_cannot_dispatch_or_retry_another_epoch() {
+	let policy = JudgmentPolicy::standalone();
+	let previous = standalone_key(Uuid::from_u128(9), 1, 1, "v1");
+	let mut budget = NotYetBudget::standalone(GoalRevision(1));
+	let ready = GoalJudgmentMachine::transition(
+		policy,
+		&GoalJudgmentMachine::start(previous.clone()),
+		&mut budget,
+		ready_evidence("v1", "p1"),
+	);
+	let current = standalone_key(Uuid::from_u128(9), 2, 1, "v1");
+	let next = GoalJudgmentMachine::transition(
+		policy,
+		&ready.state,
+		&mut budget,
+		JudgmentEvent::Reevaluate {
+			new_key: current.clone(),
+		},
+	);
+	let checking = GoalJudgmentMachine::transition(
+		policy,
+		&next.state,
+		&mut budget,
+		ready_evidence("v1", "p1"),
+	);
+	assert_eq!(checking.decision, JudgmentDecision::CheckSettlement);
+	for stale in [
+		SettlementObservation::NotStarted,
+		SettlementObservation::InFlightUnknown { attempt_index: 0 },
+		SettlementObservation::MalformedResponse {
+			attempt_index: 0,
+			detail: "stale".into(),
+		},
+		SettlementObservation::ProviderFailure {
+			attempt_index: 0,
+			kind: ProviderFailureKind::Refused,
+			retryable: true,
+		},
+		SettlementObservation::ContextOverflow { attempt_index: 0 },
+		SettlementObservation::VerdictRecorded(recorded(Verdict::Met, "old", &previous, 0)),
+	] {
+		let result = GoalJudgmentMachine::transition(
+			policy,
+			&checking.state,
+			&mut budget,
+			JudgmentEvent::SettlementObserved(previous.clone(), stale),
+		);
+		assert_eq!(result.state, checking.state);
+		assert_eq!(result.decision, JudgmentDecision::NoOp);
+	}
+	let matched = GoalJudgmentMachine::transition(
+		policy,
+		&checking.state,
+		&mut budget,
+		JudgmentEvent::SettlementObserved(current, SettlementObservation::NotStarted),
+	);
+	assert_eq!(
+		matched.decision,
+		JudgmentDecision::AuthorizeDispatch {
+			next_attempt_index: 0
+		}
+	);
+	assert_eq!(budget.total(), 0);
 }
 
 #[test]
@@ -228,10 +296,13 @@ fn inv02_crash_after_first_malformed_json_retries_parse_once_then_fails_judgment
 		JudgmentPolicy::standalone(),
 		&awaiting,
 		&mut budget,
-		JudgmentEvent::SettlementObserved(SettlementObservation::MalformedResponse {
-			attempt_index: 0,
-			detail: "truncated json".into(),
-		}),
+		JudgmentEvent::SettlementObserved(
+			key.clone(),
+			SettlementObservation::MalformedResponse {
+				attempt_index: 0,
+				detail: "truncated json".into(),
+			},
+		),
 	);
 	assert_eq!(
 		first.decision,
@@ -250,10 +321,13 @@ fn inv02_crash_after_first_malformed_json_retries_parse_once_then_fails_judgment
 		JudgmentPolicy::standalone(),
 		&first.state,
 		&mut budget,
-		JudgmentEvent::SettlementObserved(SettlementObservation::MalformedResponse {
-			attempt_index: 1,
-			detail: "still not json".into(),
-		}),
+		JudgmentEvent::SettlementObserved(
+			key.clone(),
+			SettlementObservation::MalformedResponse {
+				attempt_index: 1,
+				detail: "still not json".into(),
+			},
+		),
 	);
 	assert!(matches!(
 		second.decision,
@@ -279,7 +353,7 @@ fn inv03_crash_after_receipt_storage_replays_apply_only_with_zero_repeat_model_c
 		policy,
 		&awaiting.state,
 		&mut budget,
-		JudgmentEvent::SettlementObserved(SettlementObservation::NotStarted),
+		JudgmentEvent::SettlementObserved(key.clone(), SettlementObservation::NotStarted),
 	);
 	if matches!(
 		dispatch.decision,
@@ -304,7 +378,10 @@ fn inv03_crash_after_receipt_storage_replays_apply_only_with_zero_repeat_model_c
 		policy,
 		&recovered_awaiting.state,
 		&mut budget,
-		JudgmentEvent::SettlementObserved(SettlementObservation::VerdictRecorded(receipt.clone())),
+		JudgmentEvent::SettlementObserved(
+			key.clone(),
+			SettlementObservation::VerdictRecorded(receipt.clone()),
+		),
 	);
 	assert_eq!(
 		recovered_receipt.decision,
@@ -411,7 +488,10 @@ fn inv04_evidence_change_authority_revocation_or_cancellation_retains_cost_and_c
 		policy,
 		&awaiting,
 		&mut budget,
-		JudgmentEvent::SettlementObserved(SettlementObservation::VerdictRecorded(verdict.clone())),
+		JudgmentEvent::SettlementObserved(
+			key.clone(),
+			SettlementObservation::VerdictRecorded(verdict.clone()),
+		),
 	)
 	.state;
 	let revoked = GoalJudgmentMachine::transition(
@@ -496,7 +576,10 @@ fn inv05_pod_teardown_during_post_verdict_reverification_keeps_settled_receipt_i
 		policy,
 		&awaiting,
 		&mut budget,
-		JudgmentEvent::SettlementObserved(SettlementObservation::VerdictRecorded(receipt.clone())),
+		JudgmentEvent::SettlementObserved(
+			key.clone(),
+			SettlementObservation::VerdictRecorded(receipt.clone()),
+		),
 	)
 	.state;
 
@@ -618,7 +701,10 @@ fn inv05_pod_teardown_during_post_verdict_reverification_keeps_settled_receipt_i
 		policy,
 		&pre_wait,
 		&mut budget,
-		JudgmentEvent::SettlementObserved(SettlementObservation::VerdictRecorded(receipt.clone())),
+		JudgmentEvent::SettlementObserved(
+			pre_wait.key().clone(),
+			SettlementObservation::VerdictRecorded(receipt.clone()),
+		),
 	);
 	assert!(matches!(
 		&promoted.state,
@@ -813,12 +899,10 @@ fn inv08_judgment_hold_at_concurrency_one_releases_slot_without_double_admission
 		policy,
 		&awaiting_b,
 		&mut budget_b,
-		JudgmentEvent::SettlementObserved(SettlementObservation::VerdictRecorded(recorded(
-			Verdict::Met,
-			"ok",
-			&key_b,
-			0,
-		))),
+		JudgmentEvent::SettlementObserved(
+			key_b.clone(),
+			SettlementObservation::VerdictRecorded(recorded(Verdict::Met, "ok", &key_b, 0)),
+		),
 	)
 	.state;
 	let settled_b = GoalJudgmentMachine::transition(
@@ -978,9 +1062,15 @@ fn inv09_duplicate_not_yet_counts_once_and_replayed_human_answer_grants_no_extra
 				policy,
 				&checking.state,
 				&mut budget,
-				JudgmentEvent::SettlementObserved(SettlementObservation::VerdictRecorded(
-					recorded(Verdict::NotYet, "old", pending.key(), 0),
-				)),
+				JudgmentEvent::SettlementObserved(
+					pending.key().clone(),
+					SettlementObservation::VerdictRecorded(recorded(
+						Verdict::NotYet,
+						"old",
+						pending.key(),
+						0,
+					)),
+				),
 			);
 			assert_eq!(stale.state, checking.state);
 			let state7 = JudgmentState::VerdictReady {
@@ -1309,7 +1399,10 @@ fn inv12_historical_journal_replay_and_mixed_version_reads_preserve_outcomes_and
 		JudgmentPolicy::standalone(),
 		&awaiting,
 		&mut migrated,
-		JudgmentEvent::SettlementObserved(SettlementObservation::VerdictRecorded(unproven)),
+		JudgmentEvent::SettlementObserved(
+			current_key.clone(),
+			SettlementObservation::VerdictRecorded(unproven),
+		),
 	);
 	assert_eq!(
 		out.decision,
@@ -1466,15 +1559,15 @@ proptest! {
 					})
 				}
 				Step::SettleNotStarted => {
-					JudgmentEvent::SettlementObserved(SettlementObservation::NotStarted)
+					JudgmentEvent::SettlementObserved(state.key().clone(), SettlementObservation::NotStarted)
 				}
 				Step::SettleUnknown => {
-					JudgmentEvent::SettlementObserved(SettlementObservation::InFlightUnknown {
+					JudgmentEvent::SettlementObserved(state.key().clone(), SettlementObservation::InFlightUnknown {
 						attempt_index: 0,
 					})
 				}
 				Step::SettleMalformed { attempt_index } => {
-					JudgmentEvent::SettlementObserved(SettlementObservation::MalformedResponse {
+					JudgmentEvent::SettlementObserved(state.key().clone(), SettlementObservation::MalformedResponse {
 						attempt_index,
 						detail: "bad".into(),
 					})
@@ -1485,7 +1578,7 @@ proptest! {
 						1 => Verdict::NotYet,
 						_ => Verdict::Impossible,
 					};
-					JudgmentEvent::SettlementObserved(SettlementObservation::VerdictRecorded(
+					JudgmentEvent::SettlementObserved(state.key().clone(), SettlementObservation::VerdictRecorded(
 						recorded(v, "reason", &LogicalJudgmentKey {
 	   validity: validity(&format!("v{validity_tag}")),
 	   ..state.key().clone()
@@ -1493,7 +1586,7 @@ proptest! {
 					))
 				}
 				Step::SettleOverflow => {
-					JudgmentEvent::SettlementObserved(SettlementObservation::ContextOverflow {
+					JudgmentEvent::SettlementObserved(state.key().clone(), SettlementObservation::ContextOverflow {
 						attempt_index: 0,
 					})
 				}
@@ -1526,13 +1619,13 @@ proptest! {
 				(&prev_state, &event),
 				(
 					JudgmentState::AwaitingSettlement { .. },
-					JudgmentEvent::SettlementObserved(
+					JudgmentEvent::SettlementObserved(_,
 						SettlementObservation::InFlightUnknown { .. }
 							| SettlementObservation::VerdictRecorded(_),
 					),
 				) | (
 					JudgmentState::EvidenceWait { .. },
-					JudgmentEvent::SettlementObserved(SettlementObservation::VerdictRecorded(_)),
+					JudgmentEvent::SettlementObserved(_, SettlementObservation::VerdictRecorded(_)),
 				)
 			);
 			if locked_now {

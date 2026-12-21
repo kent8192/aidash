@@ -236,7 +236,8 @@ impl JudgmentState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JudgmentEvent {
 	EvidenceObserved(EvidenceObservation),
-	SettlementObserved(SettlementObservation),
+	/// The key identifies the durable lookup, including proofs of absence.
+	SettlementObserved(LogicalJudgmentKey, SettlementObservation),
 	/// Evaluator sweep rediscovery signaling an awaited prerequisite settled.
 	PrerequisiteSettled,
 	Cancelled {
@@ -317,12 +318,17 @@ impl GoalJudgmentMachine {
 		budget: &mut NotYetBudget,
 		event: JudgmentEvent,
 	) -> JudgmentTransition {
-		if let JudgmentEvent::SettlementObserved(SettlementObservation::VerdictRecorded(receipt)) =
-			&event && (receipt.key.subject != state.key().subject
-			|| receipt.key.response_epoch != state.key().response_epoch
-			|| receipt.key.goal_revision != state.key().goal_revision)
-		{
-			return noop(state);
+		if let JudgmentEvent::SettlementObserved(lookup_key, observation) = &event {
+			if lookup_key != state.key() {
+				return noop(state);
+			}
+			if let SettlementObservation::VerdictRecorded(receipt) = observation
+				&& (receipt.key.subject != lookup_key.subject
+					|| receipt.key.response_epoch != lookup_key.response_epoch
+					|| receipt.key.goal_revision != lookup_key.goal_revision)
+			{
+				return noop(state);
+			}
 		}
 		if matches!(state, JudgmentState::Cancelled { .. }) {
 			return noop(state);
@@ -384,7 +390,7 @@ impl GoalJudgmentMachine {
 				cause: HoldCause::SettlementAmbiguous,
 				..
 			} => match event {
-				JudgmentEvent::SettlementObserved(SettlementObservation::VerdictRecorded(_)) => {
+				JudgmentEvent::SettlementObserved(_, SettlementObservation::VerdictRecorded(_)) => {
 					handle_awaiting_settlement(policy, key, budget, event)
 				}
 				_ => noop(state),
@@ -544,7 +550,7 @@ fn handle_evidence_wait(
 			apply_evidence_before_verdict(policy, &current, key, budget, obs)
 		}
 		// Preserve a receipt that settles while waiting for an upstream prerequisite.
-		JudgmentEvent::SettlementObserved(SettlementObservation::VerdictRecorded(verdict)) => {
+		JudgmentEvent::SettlementObserved(_, SettlementObservation::VerdictRecorded(verdict)) => {
 			if verdict.key != *key {
 				invalidate(key.clone(), Some(verdict.key.validity))
 			} else {
@@ -615,7 +621,7 @@ fn handle_awaiting_settlement(
 		return invalidate(key.clone(), None);
 	}
 	match event {
-		JudgmentEvent::SettlementObserved(obs) => {
+		JudgmentEvent::SettlementObserved(_, obs) => {
 			if let SettlementObservation::VerdictRecorded(verdict) = &obs
 				&& verdict.key != *key
 			{
