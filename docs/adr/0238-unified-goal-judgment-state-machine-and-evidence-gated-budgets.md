@@ -296,7 +296,10 @@ ADR 0226 model testing.
    re-charge and leads to recovery or an explicit Intervention.
 2. A crash after settling a first malformed JSON response and before sending
    the second runs the permitted parse retry once. A second malformed response
-   ends as a judgment failure.
+   ends as a judgment failure. If a prerequisite blocks evidence after
+   retry 1 is authorized, the wait and subsequent evidence check retain
+   attempt 1. A late `NotStarted` result or attempt 0 receipt cannot
+   authorize a send or settle the judgment. Only attempt 1 can progress.
 3. A crash after receipt storage and before Journal application retries only
    application of that verdict, with zero repeat Model Calls.
 4. Evidence changes, authority revocation, or cancellation during judgment or

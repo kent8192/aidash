@@ -113,7 +113,7 @@ pub struct RecordedVerdict {
 	pub attempt_index: u8,
 	pub judgment: Judgment,
 	pub source: VerdictSource,
-	pub validity: JudgmentValidityFingerprint,
+	pub key: LogicalJudgmentKey,
 	#[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
 	pub targets: BTreeSet<String>,
 }
@@ -140,6 +140,19 @@ pub enum SettlementObservation {
 	ContextOverflow { attempt_index: u8 },
 }
 
+impl SettlementObservation {
+	pub(super) fn attempt_index(&self) -> Option<u8> {
+		match self {
+			Self::NotStarted => None,
+			Self::VerdictRecorded(receipt) => Some(receipt.attempt_index),
+			Self::InFlightUnknown { attempt_index }
+			| Self::MalformedResponse { attempt_index, .. }
+			| Self::ProviderFailure { attempt_index, .. }
+			| Self::ContextOverflow { attempt_index } => Some(*attempt_index),
+		}
+	}
+}
+
 /// Action permitted after inspecting durable settlement state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettlementDirective {
@@ -157,7 +170,7 @@ pub enum SettlementDirective {
 		attempt_index: u8,
 		reason: String,
 	},
-	ApplyRecorded(RecordedVerdict),
+	RecheckRecorded(RecordedVerdict),
 	RetryProviderFailure {
 		next_attempt_index: u8,
 		kind: ProviderFailureKind,
@@ -198,7 +211,7 @@ pub fn reconcile_settlement(
 			},
 		},
 		SettlementObservation::VerdictRecorded(verdict) => {
-			SettlementDirective::ApplyRecorded(verdict.clone())
+			SettlementDirective::RecheckRecorded(verdict.clone())
 		}
 		SettlementObservation::ProviderFailure {
 			attempt_index,
@@ -312,7 +325,7 @@ mod tests {
 			source: VerdictSource::Model {
 				call_id: Some(Uuid::from_u128(7)),
 			},
-			validity: JudgmentValidityFingerprint::parse("v1").unwrap(),
+			key: sample_key(Uuid::from_u128(1), 1, 1, "v1"),
 			targets: BTreeSet::new(),
 		};
 		assert_eq!(
@@ -320,7 +333,7 @@ mod tests {
 				&SettlementObservation::VerdictRecorded(recorded.clone()),
 				DEFAULT_MAX_PARSE_ATTEMPTS
 			),
-			SettlementDirective::ApplyRecorded(recorded)
+			SettlementDirective::RecheckRecorded(recorded)
 		);
 		let provider_failure = SettlementObservation::ProviderFailure {
 			attempt_index: 0,

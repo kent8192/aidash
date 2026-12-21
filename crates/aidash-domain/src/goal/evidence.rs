@@ -150,12 +150,11 @@ impl ProgressEvidenceFingerprint {
 		Self(finalize_hex(hasher))
 	}
 
-	pub(crate) fn for_confirmed_output_gap(reason: &str, targets: &BTreeSet<String>) -> Self {
+	pub(crate) fn for_confirmed_output_gap(targets: &BTreeSet<String>) -> Self {
 		let mut hasher = Sha256::new();
 		feed_bytes(&mut hasher, b"aidash-confirmed-output-gap-v1");
 		if targets.is_empty() {
 			hasher.update([0]);
-			feed_str(&mut hasher, reason);
 		} else {
 			hasher.update([1]);
 			feed_u64(&mut hasher, targets.len() as u64);
@@ -244,7 +243,7 @@ pub enum UnverifiableCause {
 
 /// Six-state evidence decision matrix (ADR 0238).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", content = "observation", rename_all = "snake_case")]
 pub enum EvidenceObservation {
 	PrerequisiteInProgress(EvidencePrerequisiteRef),
 	ConfirmedOutputGap {
@@ -548,47 +547,32 @@ fn feed_evidence_full(
 fn feed_progress_evidence(hasher: &mut Sha256, input: &ProgressFingerprintInput<'_>) {
 	if let Some(evidence) = input.evidence {
 		hasher.update([1]);
-		feed_deliverables(hasher, evidence, input.attachment_digests);
-		// Deduplicate to the newest outcome per destination and omit timestamps
-		// so repeated identical failures never advance progress.
-		let mut latest_by_dest: BTreeMap<&str, Option<(&str, &str)>> = BTreeMap::new();
-		for attempt in &evidence.publishes {
-			latest_by_dest
-				.entry(&attempt.destination)
-				.or_insert_with(|| {
-					attempt
-						.failure
-						.as_ref()
-						.map(|f| (f.code.as_str(), f.message.as_str()))
-				});
-		}
-		feed_u64(hasher, latest_by_dest.len() as u64);
-		for (destination, failure) in latest_by_dest {
-			feed_str(hasher, destination);
-			match failure {
-				Some((code, message)) => {
-					hasher.update([1]);
-					feed_str(hasher, code);
-					feed_str(hasher, message);
-				}
-				None => hasher.update([0]),
+		let mut current = BTreeMap::new();
+		for file in &evidence.files {
+			let entry = current.entry(&file.path).or_insert(file);
+			if file.version > entry.version {
+				*entry = file;
 			}
+		}
+		feed_u64(hasher, current.len() as u64);
+		for (path, file) in current {
+			feed_str(hasher, path);
+			feed_str(hasher, &file.digest);
 		}
 		feed_commands(hasher, &evidence.commands);
 	} else {
 		hasher.update([0]);
-		let mut digests: Vec<_> = input.attachment_digests.iter().collect();
-		digests.sort();
-		feed_u64(hasher, digests.len() as u64);
-		for digest in digests {
-			feed_str(hasher, &digest.name);
-			feed_u64(hasher, digest.bytes);
-			feed_str(hasher, &digest.content_digest);
-		}
 	}
-
+	let digests: BTreeSet<_> = input.attachment_digests.iter().collect();
+	feed_u64(hasher, digests.len() as u64);
+	for digest in digests {
+		feed_str(hasher, &digest.name);
+		feed_u64(hasher, digest.bytes);
+		feed_str(hasher, &digest.content_digest);
+	}
 	let mut reads: Vec<_> = input.verified_reads.iter().collect();
 	reads.sort();
+	reads.dedup();
 	feed_u64(hasher, reads.len() as u64);
 	for read in reads {
 		feed_str(hasher, &read.path);
@@ -597,6 +581,7 @@ fn feed_progress_evidence(hasher: &mut Sha256, input: &ProgressFingerprintInput<
 
 	let mut pubs: Vec<_> = input.verified_publications.iter().collect();
 	pubs.sort();
+	pubs.dedup();
 	feed_u64(hasher, pubs.len() as u64);
 	for publication in pubs {
 		feed_str(hasher, &publication.destination);
