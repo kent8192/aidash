@@ -178,12 +178,6 @@ fn run(cmd: &mut Command, seconds: u64) -> Result<Vec<u8>> {
 		bail!("host command timed out")
 	};
 	if !status.success() {
-		err.rewind()?;
-		let mut msg = String::new();
-		let _ = err.take(8192).read_to_string(&mut msg);
-		if msg.contains("No space left on device") || msg.contains("Disk quota exceeded") {
-			return Err(io::Error::from_raw_os_error(libc::ENOSPC).into());
-		}
 		bail!("host command failed ({status})")
 	}
 	out.rewind()?;
@@ -219,9 +213,21 @@ fn dispatch(args: &[&str]) -> Result<()> {
 	}
 	Ok(())
 }
+pub(crate) fn exit_status_for_error(args: &[&str], e: &anyhow::Error) -> u8 {
+	if args.first().is_some_and(|a| *a == "node-cache")
+		&& (e.downcast_ref::<cache::CacheFull>().is_some()
+			|| e.downcast_ref::<io::Error>()
+				.is_some_and(|e| matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT))))
+	{
+		75
+	} else {
+		1
+	}
+}
 fn main() -> ExitCode {
 	let args: Vec<_> = env::args().skip(1).collect();
-	match dispatch(&args.iter().map(String::as_str).collect::<Vec<_>>()) {
+	let arg_refs: Vec<_> = args.iter().map(String::as_str).collect();
+	match dispatch(&arg_refs) {
 		Ok(()) => ExitCode::SUCCESS,
 		Err(e) => {
 			if args.is_empty() {
@@ -232,14 +238,7 @@ fn main() -> ExitCode {
 			} else {
 				eprintln!("{e:#}")
 			}
-			if args.first().is_some_and(|a| a == "node-cache")
-				&& e.downcast_ref::<io::Error>()
-					.is_some_and(|e| matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)))
-			{
-				ExitCode::from(75)
-			} else {
-				ExitCode::FAILURE
-			}
+			ExitCode::from(exit_status_for_error(&arg_refs, &e))
 		}
 	}
 }
