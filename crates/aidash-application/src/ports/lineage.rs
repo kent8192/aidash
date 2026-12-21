@@ -66,6 +66,7 @@ pub trait LineageRepository: Send + Sync {
 	) -> Result<()>;
 
 	/// Promote an open dispute to a confirmed Deliverable Taint.
+	#[allow(clippy::too_many_arguments)]
 	async fn confirm_dispute(
 		&self,
 		scope: &TenancyScope,
@@ -78,6 +79,7 @@ pub trait LineageRepository: Send + Sync {
 	) -> Result<TaintRecord>;
 
 	/// Apply Conductor `Replace`. Empty `invalidate_deliverables` records zero taints.
+	#[allow(clippy::too_many_arguments)]
 	async fn apply_replace(
 		&self,
 		scope: &TenancyScope,
@@ -90,6 +92,7 @@ pub trait LineageRepository: Send + Sync {
 	) -> Result<Vec<TaintRecord>>;
 
 	/// Apply a human Correction Request against exact `(drive_id, version, path)` bindings.
+	#[allow(clippy::too_many_arguments)]
 	async fn apply_correction_request(
 		&self,
 		scope: &TenancyScope,
