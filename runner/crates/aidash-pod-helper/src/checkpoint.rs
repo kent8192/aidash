@@ -30,6 +30,12 @@ pub fn lease(volume: &Path, exclusive: bool) -> Result<OwnedFd> {
 fn ctime(m: &fs::Metadata) -> i64 {
 	m.ctime() * 1_000_000_000 + m.ctime_nsec()
 }
+fn format_pax_mtime(sec: i64, nsec: i64) -> String {
+	let total = i128::from(sec) * 1_000_000_000 + i128::from(nsec);
+	let sign = if total < 0 { "-" } else { "" };
+	let abs = total.unsigned_abs();
+	format!("{sign}{}.{:09}", abs / 1_000_000_000, abs % 1_000_000_000)
+}
 fn version(m: &fs::Metadata) -> (u64, u64, i64, u64) {
 	(m.dev(), m.ino(), ctime(m), m.len())
 }
@@ -92,10 +98,7 @@ impl Walk {
 			let mut attrs = BTreeMap::from([
 				("path".to_string(), path.to_string()),
 				("AIDASH.ctime_ns".into(), ctime(&m).to_string()),
-				(
-					"mtime".into(),
-					format!("{}.{:09}", m.mtime(), m.mtime_nsec()),
-				),
+				("mtime".into(), format_pax_mtime(m.mtime(), m.mtime_nsec())),
 			]);
 			let mut body = false;
 			if m.is_file() {
@@ -464,11 +467,24 @@ pub fn metadata(p: &Path, item: &Value, inherited: bool) -> Result<()> {
 		}
 	}
 	let stamp = item["mtime"].as_f64().context("invalid timestamp")?;
-	let ts = filetime::FileTime::from_unix_time(
-		stamp.floor() as i64,
-		((stamp - stamp.floor()) * 1e9) as u32,
-	);
+	let mut secs = stamp.floor() as i64;
+	let mut nanos = ((stamp - stamp.floor()) * 1e9).round() as u32;
+	if nanos >= 1_000_000_000 {
+		secs = secs.saturating_add(1);
+		nanos = 0;
+	}
+	let ts = filetime::FileTime::from_unix_time(secs, nanos);
 	filetime::set_symlink_file_times(p, ts, ts)?;
+	Ok(())
+}
+fn sync_dirs_bottom_up(root: &Path) -> Result<()> {
+	for entry in fs::read_dir(root)? {
+		let entry = entry?;
+		if entry.file_type()?.is_dir() {
+			sync_dirs_bottom_up(&entry.path())?;
+		}
+	}
+	open(root)?.sync_all()?;
 	Ok(())
 }
 fn restore(volume: &Path, file: &Path) -> Result<()> {
@@ -517,6 +533,7 @@ fn restore(volume: &Path, file: &Path) -> Result<()> {
 			dirs.push((p, meta));
 			continue;
 		}
+		let mut opened = None;
 		if t.is_file() {
 			ensure!(
 				e.raw_file_position()
@@ -526,7 +543,7 @@ fn restore(volume: &Path, file: &Path) -> Result<()> {
 			);
 			let mut f = File::create_new(&p)?;
 			ensure!(io::copy(&mut e, &mut f)? == e.size(), "short member");
-			f.sync_all()?;
+			opened = Some(f);
 		} else if t.is_hard_link() {
 			let first = e.link_name()?.context("missing hardlink")?;
 			let first = first.strip_prefix(".").unwrap_or(&first);
@@ -548,13 +565,19 @@ fn restore(volume: &Path, file: &Path) -> Result<()> {
 			bail!("unsupported layer device")
 		}
 		metadata(&p, &meta, false)?;
+		if let Some(f) = opened {
+			f.sync_all()?;
+		}
 	}
 	for (p, meta) in dirs.into_iter().rev() {
-		metadata(&p, &meta, false)?
+		let dir_fd = open(&p)?;
+		metadata(&p, &meta, false)?;
+		dir_fd.sync_all()?;
 	}
 	publish_tree(stage, volume, "upper")
 }
 pub fn publish_tree(stage: tempfile::TempDir, volume: &Path, name: &str) -> Result<()> {
+	sync_dirs_bottom_up(stage.path())?;
 	let dest = volume.join(name);
 	if dest.try_exists()? {
 		directory(&dest)?;
@@ -584,4 +607,21 @@ pub fn publish_tree(stage: tempfile::TempDir, volume: &Path, name: &str) -> Resu
 	}
 	File::open(volume)?.sync_all()?;
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn pax_mtime_preserves_signed_pre_epoch_fractions() {
+		assert_eq!(format_pax_mtime(-1, 500_000_000), "-0.500000000");
+		assert_eq!(format_pax_mtime(-2, 750_000_000), "-1.250000000");
+		assert_eq!(format_pax_mtime(-1, 0), "-1.000000000");
+		assert_eq!(format_pax_mtime(0, 0), "0.000000000");
+		assert_eq!(
+			format_pax_mtime(1_700_000_000, 250_000_000),
+			"1700000000.250000000"
+		);
+	}
 }

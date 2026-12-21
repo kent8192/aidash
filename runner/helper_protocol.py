@@ -49,12 +49,21 @@ def streamed_manifest():
 
 
 def release(config):
-    abi = config.get('helper_base_abi', os.getenv('AIDASH_HELPER_BASE_ABI', 'rust'))
-    if abi not in ('python', 'rust'):
-        raise ValueError('unknown helper base ABI')
+    explicit_abi = config.get('helper_base_abi') or os.getenv('AIDASH_HELPER_BASE_ABI')
     manifest = config.get('helper_manifest')
     if manifest is None and os.getenv('AIDASH_HELPER_MANIFEST'):
         manifest = json.loads(os.environ['AIDASH_HELPER_MANIFEST'])
+    if explicit_abi:
+        abi = explicit_abi
+    elif manifest is not None:
+        abi = 'rust'
+    elif config.get('helper_image'):
+        # Do not reinterpret an unchanged A1 Python image pin that omits helper_base_abi.
+        abi = 'python'
+    else:
+        abi = 'rust'
+    if abi not in ('python', 'rust'):
+        raise ValueError('unknown helper base ABI')
     if manifest is None and abi == 'rust':
         # The default release is built alongside this Runner. Check the image
         # against this advertisement in the container acceptance test.
@@ -69,16 +78,23 @@ def release(config):
 
 
 def health(config):
-    abi, manifest = release(config)
     # The URL version is independent of the wire protocol. Legacy peers
     # have no SemVer evidence. Never infer it from the Runner version.
-    return dict(protocol_version='1.0.0', capabilities=['dual_base', 'helper_manifest'],
-                helper_protocol_version=HELPER_PROTOCOL, pod_base_abi=abi,
-                pod_base_protocol_version=manifest['protocol_version'],
-                pod_base_capabilities=manifest['capabilities'],
+    base = dict(protocol_version='1.0.0', capabilities=['dual_base', 'helper_manifest'],
+                helper_protocol_version=HELPER_PROTOCOL,
                 node_guard_capabilities=[], sandbox_capabilities=[], acp_capabilities=[],
                 node_guard_protocol_version=None, sandbox_protocol_version=None,
                 acp_protocol_version=None)
+    try:
+        abi, manifest = release(config)
+    except (ValueError, json.JSONDecodeError) as error:
+        return dict(base, capabilities=[],
+                    pod_base_abi=config.get('helper_base_abi', os.getenv('AIDASH_HELPER_BASE_ABI')),
+                    pod_base_protocol_version=None, pod_base_capabilities=[],
+                    helper_release_error=str(error))
+    return dict(base, pod_base_abi=abi,
+                pod_base_protocol_version=manifest['protocol_version'],
+                pod_base_capabilities=manifest['capabilities'])
 
 
 def execution_container(pod):
@@ -90,7 +106,67 @@ def rust_pod(pod):
     return execution_container(pod).get('command', [])[:1] == [BINARY]
 
 
-def verify_pod(runner, config, pod):
+_DIGEST_RE = re.compile(r'sha256:[0-9a-f]{64}$')
+
+
+def _strip_runtime_scheme(ref):
+    for prefix in ('containerd://', 'docker-pullable://', 'docker://'):
+        if ref.startswith(prefix):
+            return ref[len(prefix):]
+    return ref
+
+
+def _extract_digest(ref):
+    if not isinstance(ref, str) or not ref:
+        return ''
+    cleaned = _strip_runtime_scheme(ref)
+    candidate = cleaned.split('@')[-1]
+    return candidate if _DIGEST_RE.fullmatch(candidate) else ''
+
+
+def _image_repo(ref):
+    if not isinstance(ref, str) or '@' not in ref:
+        return ''
+    return _strip_runtime_scheme(ref).split('@', 1)[0]
+
+
+def _allowed_resolved_digests(config, image, spec_digest):
+    mapping = config.get('helper_image_digests')
+    if mapping is None and os.getenv('AIDASH_HELPER_IMAGE_DIGESTS'):
+        mapping = json.loads(os.environ['AIDASH_HELPER_IMAGE_DIGESTS'])
+    if isinstance(mapping, dict):
+        entry = mapping.get(image, mapping.get(spec_digest))
+        if isinstance(entry, (list, tuple, set, frozenset)):
+            return {d for d in (_extract_digest(item) for item in entry) if d}
+        return None
+    if isinstance(mapping, (list, tuple, set, frozenset)) and image == config.get('helper_image'):
+        return {d for d in (_extract_digest(item) for item in mapping) if d}
+    return None
+
+
+def _image_identity_matches(config, image, status):
+    spec_digest = _extract_digest(image)
+    raw_id = status.get('imageID') or ''
+    digest = _extract_digest(raw_id)
+    if not spec_digest or not digest:
+        return False
+    allowed = _allowed_resolved_digests(config, image, spec_digest)
+    if allowed is not None:
+        return digest == spec_digest or digest in allowed
+    if digest == spec_digest:
+        return True
+    # Multi-platform OCI index digests resolve in containerd to a platform manifest digest
+    # in status.imageID while status.image retains the pulled PodSpec reference.
+    status_image = status.get('image') or ''
+    if _extract_digest(status_image) != spec_digest:
+        return False
+    id_repo = _image_repo(raw_id)
+    if id_repo and id_repo not in {_image_repo(image), _image_repo(status_image)}:
+        return False
+    return True
+
+
+def verify_pod(runner, config, pod, *, timeout=None):
     """Inspect the immutable mount before work, never gate recovery on negotiation."""
     container = execution_container(pod)
     image = container.get('image')
@@ -99,11 +175,11 @@ def verify_pod(runner, config, pod):
         raise ValueError('helper launch ABI mismatch')
     statuses = pod.get('status', {}).get('containerStatuses', [])
     status = next((c for c in statuses if c['name'] == 'execution'), {})
-    digest = (status.get('imageID') or '').split('@')[-1].removeprefix('containerd://')
-    if rust_pod(pod) or digest:
+    raw_id = status.get('imageID') or ''
+    if rust_pod(pod) or raw_id:
         if not meta.get('uid') or not re.search(r'@sha256:[0-9a-f]{64}$', image or ''):
             raise ValueError('missing helper identity')
-        if digest != image.split('@')[-1]:
+        if not _image_identity_matches(config, image, status):
             raise ValueError('helper image digest mismatch')
     if not rust_pod(pod):
         # Legacy bootstrap versions are checked separately from streamed operations.
@@ -111,7 +187,8 @@ def verify_pod(runner, config, pod):
         return HELPER_PROTOCOL
     name = meta['name']
     # The no-argument manifest subcommand exports /.aidash-helpers/manifest.json.
-    result = runner.kube(['exec', name, '-c', 'execution', '--', BINARY, 'manifest'])
+    kube_kwargs = {'timeout': timeout} if timeout is not None else {}
+    result = runner.kube(['exec', name, '-c', 'execution', '--', BINARY, 'manifest'], **kube_kwargs)
     peer = validate_manifest(json.loads(result.stdout))
     validate_manifest(peer, config.get('required_helper_capabilities', ()))
     current = runner.kube_json(['get', 'pod', name, '-o', 'json'])

@@ -166,7 +166,7 @@ class FullDiskRegressionTest(unittest.TestCase):
         settings = {'scratch_space_id': 's', 'image': 'image@sha256:' + 'a' * 64,
                     'cpu': 1, 'cpu_millis': 750, 'memory_bytes': 2 << 30,
                     'capacity_bytes': 8 << 30, 'docker_enabled': False}
-        config = {'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64, 'namespace': 'sandbox'}
+        config = {'helper_base_abi': 'rust', 'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64, 'namespace': 'sandbox'}
         claim, pod = execution_manifests(settings, config)
         # The reservation lives at Pod level; container requests would pin it.
         self.assertEqual(pod['spec']['resources']['requests'],
@@ -211,7 +211,7 @@ class FullDiskRegressionTest(unittest.TestCase):
         from task_pod_fixtures import execution_manifests
         settings = {'scratch_space_id': 's', 'image': 'image@sha256:' + 'a' * 64, 'cpu': 2,
                     'memory_bytes': 2 << 30, 'capacity_bytes': 2 << 30, 'docker_enabled': False}
-        config = {'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64, 'namespace': 'sandbox'}
+        config = {'helper_base_abi': 'rust', 'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64, 'namespace': 'sandbox'}
         _, pod = execution_manifests(settings, config)
         mount = next(item for item in pod['spec']['containers'][0]['volumeMounts']
                      if item['mountPath'] == '/scratch-system/operations')
@@ -473,7 +473,7 @@ class StartupStorageRegressionTest(unittest.TestCase):
         from task_pod_fixtures import execution_manifests
         settings = {'scratch_space_id': 's', 'image': 'image@sha256:' + 'a' * 64, 'cpu': 2,
                     'memory_bytes': 2 << 30, 'capacity_bytes': 2 << 30, 'docker_enabled': False}
-        config = {'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64, 'namespace': 'sandbox'}
+        config = {'helper_base_abi': 'rust', 'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64, 'namespace': 'sandbox'}
         _, pod = execution_manifests(settings, config)
         spec = pod['spec']
         execution = spec['containers'][0]
@@ -3780,7 +3780,7 @@ class HelperUpdateTest(unittest.TestCase):
         from execution_pod import ExecutionPodController, ExecutionPodError
         settings = {'scratch_space_id': 's', 'image': 'image@sha256:' + 'a' * 64, 'cpu': 2,
                     'memory_bytes': 2 << 30, 'capacity_bytes': 2 << 30, 'docker_enabled': False}
-        config = {'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64, 'namespace': 'sandbox'}
+        config = {'helper_base_abi': 'rust', 'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64, 'namespace': 'sandbox'}
         pod = {'metadata': {'uid': 'uid'}, 'status': {'phase': 'Running'},
                'spec': {'containers': [{'name': 'execution', 'image': 'old'}]}}
         claim = {'spec': {'resources': {'requests': {'storage': str(2 << 30)}}}}
@@ -4275,7 +4275,7 @@ class BootstrapReadinessRegressionTest(unittest.TestCase):
         from task_pod_fixtures import execution_manifests
         settings = {'scratch_space_id': 's', 'image': 'image@sha256:' + 'a' * 64, 'cpu': 2,
                     'memory_bytes': 2 << 30, 'capacity_bytes': 2 << 30, 'docker_enabled': False}
-        config = {'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64, 'namespace': 'sandbox'}
+        config = {'helper_base_abi': 'rust', 'runtime_class': 'gvisor', 'helper_image': 'helper@sha256:' + 'b' * 64, 'namespace': 'sandbox'}
         _, pod = execution_manifests(settings, config)
         probe = pod['spec']['containers'][0]['readinessProbe']
         self.assertEqual(probe['exec']['command'], base_command('ready', static=True))
@@ -5505,7 +5505,7 @@ class ReviewRegressionTest(unittest.TestCase):
     def test_init_only_mounts_system_subpath(self):
         from task_pod_fixtures import execution_manifests
         settings = {'scratch_space_id':'s','image':'image@sha256:'+'a'*64,'cpu':2,'memory_bytes':2<<30,'capacity_bytes':2<<30,'docker_enabled':False}
-        config = {'runtime_class':'aidash-gvisor','helper_image':'helper@sha256:'+'b'*64,'namespace':'sandbox'}
+        config = {'helper_base_abi':'rust','runtime_class':'aidash-gvisor','helper_image':'helper@sha256:'+'b'*64,'namespace':'sandbox'}
         _, pod = execution_manifests(settings, config)
         image = next(item for item in pod['spec']['initContainers'] if item['name'] == 'image-root')
         self.assertEqual({m['name'] for m in image['volumeMounts']}, {'helpers', 'image-env'})

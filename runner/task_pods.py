@@ -1,7 +1,9 @@
 """Placement for the server-owned, version 3 Task Pod protocol."""
 
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 import re
 import stat
 import subprocess
@@ -11,7 +13,8 @@ import time
 from pathlib import Path
 from uuid import UUID
 
-from helper_protocol import BINARY, IMAGE_BINARY, LEGACY_HELPER_PROTOCOL, protocol_supported, release, verify_pod
+from helper_protocol import (BINARY, IMAGE_BINARY, LEGACY_HELPER_PROTOCOL, execution_container,
+                             protocol_supported, release, rust_pod, verify_pod)
 from runner_log import get_logger
 
 log = get_logger('task_pods')
@@ -333,6 +336,13 @@ class TaskPods:
         self.infeasible_seen = set()
         self.storage_samples = {}
         self.storage_lock = threading.Lock()
+        # Keep helper manifest verification off the lease-renewal thread and key
+        # cached results to the exact Pod incarnation and helper release.
+        self.helper_verify_lock = threading.Lock()
+        self.helper_verifications = {}
+        self.helper_verify_futures = {}
+        self.helper_verify_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix='helper-verify')
+        self.helper_verify_timeout = 10
 
     def confirm(self, key, deadline):
         from execution_pod import stale_generation
@@ -1491,7 +1501,6 @@ class TaskPods:
 
     def base_observation(self, binding, pod, compatible):
         from control import scratch_resource_name
-        from helper_protocol import execution_container
 
         status = next((c for c in pod['status'].get('containerStatuses', [])
                        if c['name'] == 'execution'), {})
@@ -1535,6 +1544,70 @@ class TaskPods:
                     update_pending=pending, first_update_detected_at=first, update_deadline=deadline,
                     immediate_update_requested=config.get('base_apply_immediately', False),
                     live_processes=processes)
+    def _helper_verification_key(self, pod, config):
+        meta = pod.get('metadata', {})
+        container = execution_container(pod)
+        statuses = pod.get('status', {}).get('containerStatuses', [])
+        status = next((c for c in statuses if c.get('name') == 'execution'), {})
+        required = config.get('required_helper_capabilities', ())
+        required_key = tuple(sorted(required)) if isinstance(required, (list, tuple, set, frozenset)) else str(required)
+        return (
+            meta.get('name'),
+            meta.get('uid'),
+            container.get('image'),
+            status.get('image') or '',
+            status.get('imageID') or '',
+            rust_pod(pod),
+            config.get('helper_image'),
+            config.get('helper_base_abi') or os.getenv('AIDASH_HELPER_BASE_ABI') or '',
+            required_key,
+        )
+
+    def _run_helper_verification(self, key, pod, config):
+        try:
+            verify_pod(self.runner, config, pod, timeout=self.helper_verify_timeout)
+            state = ('verified', None)
+        except (ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as error:
+            log.warning('Task Pod helper verification failed: ' + str(error))
+            kind = 'refused' if isinstance(error, ValueError) and not isinstance(error, json.JSONDecodeError) else 'error'
+            state = (kind, str(error))
+        with self.helper_verify_lock:
+            self.helper_verifications[key] = state
+            self.helper_verify_futures.pop(key, None)
+
+    def helper_verification_status(self, pod, config):
+        """Return non-blocking incarnation-bound helper verification status."""
+        if not rust_pod(pod):
+            try:
+                verify_pod(self.runner, config, pod)
+                return 'verified', None
+            except (ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as error:
+                log.warning('Task Pod helper verification failed: ' + str(error))
+                kind = 'refused' if isinstance(error, ValueError) and not isinstance(error, json.JSONDecodeError) else 'error'
+                return kind, str(error)
+        key = self._helper_verification_key(pod, config)
+        with self.helper_verify_lock:
+            state = self.helper_verifications.get(key)
+            if state is not None and state[0] == 'verified':
+                return state
+            if key not in self.helper_verify_futures:
+                self.helper_verify_futures[key] = self.helper_verify_pool.submit(
+                    self._run_helper_verification, key, pod, dict(config))
+            return state if state is not None else ('pending', None)
+
+    def wait_helper_verifications(self, timeout=5.0):
+        """Wait for currently scheduled helper verification jobs (used in tests)."""
+        with self.helper_verify_lock:
+            futures = list(self.helper_verify_futures.values())
+        for future in futures:
+            future.result(timeout=timeout)
+
+    def _prune_helper_verifications(self, present):
+        with self.helper_verify_lock:
+            stale = [key for key in self.helper_verifications
+                     if present.get(key[0]) != key[1]]
+            for key in stale:
+                self.helper_verifications.pop(key, None)
 
     def renewals(self, live=None):
         """Generate a renewal only for the observed, non-terminating Pod incarnation."""
@@ -1546,6 +1619,7 @@ class TaskPods:
         items = [pod for pod in live.get('items', []) if isinstance(pod, dict)]
         present = {pod.get('metadata', {}).get('name'): pod.get('metadata', {}).get('uid')
                    for pod in items}
+        self._prune_helper_verifications(present)
         rows = []
         for pod in items:
             meta = pod.get('metadata', {})
@@ -1570,12 +1644,10 @@ class TaskPods:
                     'aidash.run/helper-protocol', LEGACY_HELPER_PROTOCOL)):
                 ready = False
             if ready:
-                try:
-                    verify_pod(self.runner, self.runner.execution_pods.config, pod)
-                except (ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as error:
-                    log.warning('Task Pod helper verification failed: ' + str(error))
-                    # A transport failure blocks admission but proves no incompatibility.
-                    checked = isinstance(error, ValueError) and not isinstance(error, json.JSONDecodeError)
+                status, _ = self.helper_verification_status(pod, self.runner.execution_pods.config)
+                if status != 'verified':
+                    # Pending/transport failures block admission but prove no incompatibility.
+                    checked = status == 'refused'
                     ready = False
             row = {
                 'pod_id': binding['pod_id'],

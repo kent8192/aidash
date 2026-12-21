@@ -5,11 +5,11 @@ Set the digest-pinned `helper_image` and the corresponding launch metadata
 together. These settings apply to new launches. Existing Pods retain their
 own ABI until replacement.
 
-| Execution Pod setting          | Environment fallback     | Value                                                                                    |
-| ------------------------------ | ------------------------ | ---------------------------------------------------------------------------------------- |
-| `helper_base_abi`              | `AIDASH_HELPER_BASE_ABI` | `rust` (default) or `python`                                                             |
-| `helper_manifest`              | `AIDASH_HELPER_MANIFEST` | JSON object from the release's `aidash-pod-helper manifest`, override for other releases |
-| `required_helper_capabilities` |                          | Additional required names, checked against both peers                                    |
+| Execution Pod setting          | Environment fallback     | Value                                                                                                        |
+| ------------------------------ | ------------------------ | ------------------------------------------------------------------------------------------------------------ |
+| `helper_base_abi`              | `AIDASH_HELPER_BASE_ABI` | `rust` or `python` (unset preserves an existing undeclared `helper_image` pin on `python`; `rust` otherwise) |
+| `helper_manifest`              | `AIDASH_HELPER_MANIFEST` | JSON object from the release's `aidash-pod-helper manifest`, override for other releases                     |
+| `required_helper_capabilities` |                          | Additional required names, checked against both peers                                                        |
 
 The Python Runner supplies the streamed manifest locally. The static base
 must provide the operation families in `helper_protocol.CAPABILITIES`.

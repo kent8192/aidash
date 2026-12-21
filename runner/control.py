@@ -565,11 +565,13 @@ class Runner(AllocationJournal):
         if not config.get('enabled'):
             self.execution_pods.admission_error = 'Execution Pods are disabled'
             return
+        from helper_protocol import release
         from task_layer import EMPTY_MANIFEST
         from task_pods import allocation_key, select_image_source
         try:
             # Finish retiring the previous probe before allocating any new resources.
             self._cleanup_admission_probe()
+            release(config)
             config['resolved_image_source'] = select_image_source(self, config)
             self.execution_pods.sweep_canaries()
             if config.get('allow_docker'):
@@ -1965,10 +1967,13 @@ class Handler(BaseHTTPRequestHandler):
             observations = [dict(row['base'], generation=row['generation'], pod_id=row['pod_id'])
                             for row in getattr(runner.task_pods, 'last_renewals', {}).get('pods', [])
                             if 'base' in row]
-            return {'protocol': 'aidash-runner/3', 'verified': runner.execution_pods.admitted,
+            info = health(runner.execution_pods.config)
+            release_error = info.get('helper_release_error')
+            error = getattr(runner.execution_pods, 'admission_error', None) or release_error
+            verified = bool(runner.execution_pods.admitted) and not release_error
+            return {'protocol': 'aidash-runner/3', 'verified': verified,
                     **({'pod_bases': observations} if observations else {}),
-                    'error': getattr(runner.execution_pods, 'admission_error', None),
-                    **health(runner.execution_pods.config)}
+                    'error': error, **info}
         if self.command == 'GET' and path == '/v3/task-pods/leases':
             return runner.task_pods.last_renewals
         if self.command == 'POST' and path == '/v3/task-pods/leases/confirm':
