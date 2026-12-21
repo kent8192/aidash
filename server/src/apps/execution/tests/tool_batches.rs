@@ -2143,6 +2143,153 @@ async fn job_claim(pool: &sqlx::PgPool, job: Uuid) -> (String, Option<Uuid>) {
 		.unwrap()
 }
 
+/// #2079. Hold both jobs inside Claimed::read, then let only B reach
+/// MemoryModels::extract while A still owns its transaction.
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dreaming_sweep_isolates_provider_dispatch_from_a_sibling_read(
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+	#[future(awt)] scripted_model: ScriptedModel,
+) {
+	use reinhardt::query::{
+		Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+	};
+	async fn hold(
+		pool: &sqlx::PgPool,
+		thread: Uuid,
+	) -> (sqlx::Transaction<'static, sqlx::Postgres>, i32) {
+		let mut tx = pool.begin().await.unwrap();
+		let pid = sqlx::query_scalar(
+			&Query::select()
+				.expr(Expr::cust("pg_backend_pid()"))
+				.from("threads")
+				.and_where(Expr::col("id").eq(Expr::value(thread)))
+				.lock(LockType::NoKeyUpdate)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_one(&mut *tx)
+		.await
+		.unwrap();
+		(tx, pid)
+	}
+	async fn blocked(pool: &sqlx::PgPool, pid: i32) {
+		let query = Query::select()
+			.expr(Expr::value(1))
+			.from("pg_stat_activity")
+			.and_where(SimpleExpr::CustomWithExpr(
+				"? = ANY(pg_blocking_pids(pid))".into(),
+				vec![Expr::value(pid).into()],
+			))
+			.to_string(PostgresQueryBuilder);
+		while sqlx::query(&query)
+			.fetch_optional(pool)
+			.await
+			.unwrap()
+			.is_none()
+		{
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+	}
+	let b = Batching::new(runtime, scripted_model, 1).await;
+	let pool = b.f.store.pool.fixture_driver().clone();
+	let thread = async |id| b.f.store.task(&TEST_FIXTURE, id).await.unwrap().thread_id;
+	let a = thread(b.task).await;
+	let second = thread(b.new_task().await).await;
+	let stop = thread(b.new_task().await).await;
+	let duty = b.enable_hosted_memory(a).await;
+	let cursor: i64 = sqlx::query_scalar(
+		&Query::select()
+			.expr(Expr::cust("COALESCE(MAX(sequence), 0)"))
+			.from("events")
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	let scan = Query::update()
+		.table("memory_learning_enrollments")
+		.value("source_event_cursor", cursor)
+		.value("next_scan", chrono::Utc::now())
+		.and_where(Expr::col("duty_id").eq(Expr::value(duty)))
+		.to_string(PostgresQueryBuilder);
+	sqlx::query(&scan).execute(&pool).await.unwrap();
+	let first_text = "The alpha release uses the blue channel.";
+	let second_text = "The beta release uses the green channel.";
+	let first = post_memory_source(&b, &b.token, a, first_text).await;
+	let other = post_memory_source(&b, &b.token, second, second_text).await;
+	post_memory_source(&b, &b.token, stop, "End of discovery page.").await;
+
+	// Interrupt discovery at the third source after both target enqueues
+	// commit. The next sweep recovers the persisted jobs.
+	let mut sweeps = tokio::task::JoinSet::new();
+	let sweep = || {
+		let store = b.f.store.clone();
+		async move { aidash_server::semantic::worker::sweep(&store).await }
+	};
+	tokio::time::timeout(Duration::from_secs(60), async {
+		let (gate, pid) = hold(&pool, stop).await;
+		sweeps.spawn(sweep());
+		blocked(&pool, pid).await;
+		sweeps.shutdown().await;
+		gate.rollback().await.unwrap();
+		let jobs = Query::select()
+			.columns(["id", "input"])
+			.from("memory_engine_jobs")
+			.and_where(Expr::col("state").eq("pending"))
+			.to_string(PostgresQueryBuilder);
+		let rows: Vec<(Uuid, Value)> = sqlx::query_as(&jobs).fetch_all(&pool).await.unwrap();
+		let job = |source: Uuid| {
+			rows.iter()
+				.find(|(_, input)| input["source"]["id"] == json!(source))
+				.unwrap_or_else(|| panic!("missing queued message {source}: {rows:?}"))
+				.0
+		};
+		let a_job = job(first);
+		let b_job = job(other);
+		for text in [first_text, second_text] {
+			b.responses.lock().unwrap().push_back(json!({
+				"role":"assistant","content":json!({"facts":[],"causal":[]}).to_string(),
+				"when_request_contains":["versioned_source mode",text]
+			}));
+		}
+		let calls = |text: &str| {
+			b.requests
+				.lock()
+				.unwrap()
+				.iter()
+				.filter(|request| {
+					let body = request.to_string();
+					body.contains("versioned_source mode") && body.contains(text)
+				})
+				.count()
+		};
+		let (a_lock, a_pid) = hold(&pool, a).await;
+		let (b_lock, b_pid) = hold(&pool, second).await;
+		sweeps.spawn(sweep());
+		blocked(&pool, a_pid).await;
+		blocked(&pool, b_pid).await;
+		for id in [a_job, b_job] {
+			assert_eq!(job_claim(&pool, id).await.0, "running");
+		}
+		b_lock.rollback().await.unwrap();
+		while job_claim(&pool, b_job).await.0 == "running" {
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+		assert_eq!(job_claim(&pool, b_job).await.0, "complete");
+		assert_eq!((calls(first_text), calls(second_text)), (0, 1));
+		assert_eq!(job_claim(&pool, a_job).await.0, "running");
+		a_lock.rollback().await.unwrap();
+		sweeps.join_next().await.unwrap().unwrap().unwrap();
+		assert_eq!(job_claim(&pool, a_job).await.0, "complete");
+		assert_eq!((calls(first_text), calls(second_text)), (1, 1));
+	})
+	.await
+	.expect("the independent dispatch and both settlements must finish");
+	b.close().await;
+}
+
 /// #1823, ADR 0224: Closing Extraction holds no database transaction while
 /// its model answers, so a Run step can lock the Run and its Thread
 /// meanwhile. A worker that lost its claim during the call publishes nothing

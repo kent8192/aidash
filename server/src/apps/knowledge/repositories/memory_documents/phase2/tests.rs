@@ -1396,82 +1396,87 @@ async fn erasure_suspends_approved_definition_scrubs_registry_and_blocks_reappro
 	assert_eq!(versions[1].state, "drafted");
 }
 
-/// #2079: Phase 2 and candidate jobs dispatched via `synthesis::parallel` must
-/// run on isolated Tokio tasks so open transaction state never crosses jobs.
+/// Both callers must reach two independent PostgreSQL publication transactions
+/// before either topic can commit.
+#[rstest]
+#[case::dirty(false)]
+#[case::candidates(true)]
 #[tokio::test]
-async fn phase2_parallel_isolates_concurrent_jobs_from_open_transactions() {
-	use std::cell::Cell;
-	use std::collections::HashMap;
-	use std::sync::Mutex;
-	use tokio::sync::{Mutex as AsyncMutex, oneshot};
-
-	tokio::task_local! {
-		static OPEN_LOCAL: Cell<usize>;
-	}
-	let jobs = vec![
-		job(MemoryScope::Tenant, "topics/a.md"),
-		job(MemoryScope::Tenant, "topics/b.md"),
-	];
-	let open_by_task: Arc<Mutex<HashMap<Option<tokio::task::Id>, usize>>> = Default::default();
-	let (entered_tx, entered_rx) = oneshot::channel();
-	let (release_tx, release_rx) = oneshot::channel();
-	let entered_tx = Arc::new(AsyncMutex::new(Some(entered_tx)));
-	let entered_rx = Arc::new(AsyncMutex::new(Some(entered_rx)));
-	let release_tx = Arc::new(AsyncMutex::new(Some(release_tx)));
-	let release_rx = Arc::new(AsyncMutex::new(Some(release_rx)));
-	let parent_task = tokio::task::try_id();
-
-	let published = OPEN_LOCAL
-		.scope(Cell::new(0), async move {
-			parallel(jobs, move |job| {
-				let open_by_task = Arc::clone(&open_by_task);
-				let entered_tx = Arc::clone(&entered_tx);
-				let entered_rx = Arc::clone(&entered_rx);
-				let release_tx = Arc::clone(&release_tx);
-				let release_rx = Arc::clone(&release_rx);
-				Box::pin(async move {
-					let task_id = tokio::task::try_id();
-					if job.path == "topics/a.md" {
-						*open_by_task.lock().unwrap().entry(task_id).or_default() += 1;
-						let _ = OPEN_LOCAL.try_with(|c| c.set(c.get() + 1));
-						let _ = entered_tx.lock().await.take().unwrap().send(());
-						let release = release_rx.lock().await.take().unwrap();
-						tokio::time::timeout(std::time::Duration::from_secs(2), release)
-							.await
-							.unwrap()
-							.unwrap();
-						let _ = OPEN_LOCAL.try_with(|c| c.set(c.get() - 1));
-						*open_by_task.lock().unwrap().entry(task_id).or_default() -= 1;
-					} else {
-						let entered = entered_rx.lock().await.take().unwrap();
-						tokio::time::timeout(std::time::Duration::from_secs(2), entered)
-							.await
-							.unwrap()
-							.unwrap();
-						let open_local = OPEN_LOCAL.try_with(Cell::get).unwrap_or(0);
-						let open_task = open_by_task
-							.lock()
-							.unwrap()
-							.get(&task_id)
-							.copied()
-							.unwrap_or(0);
-						assert!(
-							open_local == 0 && open_task == 0,
-							"concurrent phase2 job saw open transaction (local={open_local}, by_task={open_task})"
-						);
-						let _ = release_tx.lock().await.take().unwrap().send(());
-					}
-					assert!(
-						task_id.is_some() && task_id != parent_task,
-						"expected isolated Tokio task (got {task_id:?}, parent={parent_task:?})"
-					);
-					Ok::<_, Error>(Attempt::Published)
-				})
-			})
+async fn phase2_dispatch_overlaps_topic_transactions(
+	#[future] database: DatabaseFixture,
+	#[case] candidates: bool,
+) {
+	use reinhardt::query::SimpleExpr;
+	use std::time::Duration;
+	let db = database.await;
+	let (pool, tenant) = setup(&db).await;
+	let mut seed = pool.begin(&tenant).await.unwrap();
+	seed_authorization_bundle(&mut seed).await;
+	enable_tenant_dreaming(&mut seed).await;
+	let topics = ["topics/alpha.md", "topics/beta.md"].map(|path| job(MemoryScope::Tenant, path));
+	for topic in &topics {
+		let source = typed_source(&mut seed, "tenant", false).await.unwrap();
+		episode(&mut seed, topic, [source].into(), "Keep the release log")
 			.await
-			.unwrap()
-		})
-		.await;
+			.unwrap();
+	}
+	seed.commit().await.unwrap();
 
-	assert_eq!(published, 2);
+	let mut gate = pool.begin(&tenant).await.unwrap();
+	for topic in &topics {
+		publish::lock(&mut gate, topic, &topic.path).await.unwrap();
+	}
+	let pid: i32 = native::query_scalar(
+		&Query::select()
+			.expr(Expr::cust("pg_backend_pid()"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *gate)
+	.await
+	.unwrap();
+	let waiting = Query::select()
+		.expr(Expr::cust("COUNT(*)"))
+		.from("pg_stat_activity")
+		.and_where(SimpleExpr::CustomWithExpr(
+			"? = ANY(pg_blocking_pids(pid))".into(),
+			vec![Expr::value(pid).into()],
+		))
+		.to_string(PostgresQueryBuilder);
+	let worker = pool.clone();
+	let mut tasks = tokio::task::JoinSet::new();
+	tasks.spawn(async move {
+		if candidates {
+			distill_tenant(&worker, TENANT)
+				.await
+				.unwrap()
+				.distilled_topics
+		} else {
+			sweep(&worker).await.unwrap()
+		}
+	});
+	tokio::time::timeout(Duration::from_secs(30), async {
+		while native::query_scalar::<i64>(&waiting)
+			.scalar_one(pool.in_scope(&tenant))
+			.await
+			.unwrap() != 2
+		{
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+		gate.commit().await.unwrap();
+		assert_eq!(tasks.join_next().await.unwrap().unwrap(), 2);
+	})
+	.await
+	.expect("both publication transactions must overlap and settle");
+
+	let mut read = pool.begin(&tenant).await.unwrap();
+	for topic in &topics {
+		assert!(
+			active(&mut read, topic)
+				.await
+				.unwrap()
+				.body
+				.contains("Keep the release log")
+		);
+	}
+	read.commit().await.unwrap();
 }

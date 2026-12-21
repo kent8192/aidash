@@ -1,7 +1,10 @@
 //! Partition the retained Journal without changing sequence identities.
 use aidash_domain::{context::HistoryEntry, memory::dreaming::Episode};
-use std::{ops::RangeInclusive, sync::Arc};
-use tokio::task::JoinSet;
+use std::{
+	ops::RangeInclusive,
+	sync::{Arc, LazyLock},
+};
+use tokio::{runtime::Handle, sync::watch, task::JoinSet};
 use tracing::Instrument;
 
 #[derive(Default, Debug, Clone)]
@@ -49,11 +52,54 @@ pub fn slices(entries: impl IntoIterator<Item = HistoryEntry>, limit: usize) -> 
 
 pub const PARALLELISM: usize = 3;
 
+// Only cancelled batches hold this process-local fence. A nested batch registers
+// its own drain during child disposal, before the outer join can complete.
+// PostgreSQL claims still fence ownership across processes.
+static DRAINING: LazyLock<watch::Sender<usize>> = LazyLock::new(|| watch::channel(0).0);
+
+struct Drain;
+
+impl Drop for Drain {
+	fn drop(&mut self) {
+		DRAINING.send_modify(|count| *count -= 1);
+	}
+}
+
+async fn wait_for_cleanup() {
+	DRAINING
+		.subscribe()
+		.wait_for(|count| *count == 0)
+		.await
+		.expect("the Dreaming cleanup sender is static");
+}
+
+struct Batch<T: Send + 'static> {
+	tasks: JoinSet<T>,
+	runtime: Handle,
+}
+
+impl<T: Send + 'static> Drop for Batch<T> {
+	fn drop(&mut self) {
+		if self.tasks.is_empty() {
+			return;
+		}
+		// Fence recovery synchronously, even if the parent is itself aborted.
+		// The runtime owns the drain until the last child has been disposed.
+		DRAINING.send_modify(|count| *count += 1);
+		let drain = Drain;
+		let mut tasks = std::mem::take(&mut self.tasks);
+		tasks.abort_all();
+		self.runtime.spawn(async move {
+			let _drain = drain;
+			while tasks.join_next().await.is_some() {}
+		});
+	}
+}
+
 /// Run up to `PARALLELISM` jobs concurrently, each on its own Tokio task so
-/// per-task state (such as open database transaction counters, ADR 0224) never
-/// collides across concurrent items. Results are returned in input order after
-/// every started task finishes. A task panic resumes unwinding and dropping
-/// the returned future aborts unfinished tasks.
+/// per-task transaction counters never collide (ADR 0224). Drain ordinary
+/// results in input order. On panic or cancellation abort and join siblings
+/// before propagating a panic or admitting the next batch.
 pub async fn run_parallel<T, F, Fut>(items: Vec<T>, execute: F) -> Vec<Fut::Output>
 where
 	T: Send + 'static,
@@ -65,29 +111,33 @@ where
 	let mut pending = items.into_iter().enumerate();
 	let execute = Arc::new(execute);
 	let span = tracing::Span::current();
-	let mut join_set = JoinSet::new();
-	for _ in 0..PARALLELISM.min(total) {
-		if let Some((index, item)) = pending.next() {
-			let execute = Arc::clone(&execute);
-			let span = span.clone();
-			join_set.spawn(async move { (index, execute(item).await) }.instrument(span));
-		}
-	}
+	let mut batch = Batch {
+		tasks: JoinSet::new(),
+		runtime: Handle::current(),
+	};
 	let mut results = (0..total).map(|_| None).collect::<Vec<_>>();
-	while let Some(joined) = join_set.join_next().await {
-		match joined {
-			Ok((index, output)) => {
-				results[index] = Some(output);
-				if let Some((next_index, next_item)) = pending.next() {
-					let execute = Arc::clone(&execute);
-					let span = span.clone();
-					join_set.spawn(
-						async move { (next_index, execute(next_item).await) }.instrument(span),
-					);
+	loop {
+		while batch.tasks.len() < PARALLELISM {
+			let Some((index, item)) = pending.next() else {
+				break;
+			};
+			wait_for_cleanup().await;
+			let execute = Arc::clone(&execute);
+			batch
+				.tasks
+				.spawn(async move { (index, execute(item).await) }.instrument(span.clone()));
+		}
+		match batch.tasks.join_next().await {
+			None => break,
+			Some(Ok((index, output))) => results[index] = Some(output),
+			Some(Err(error)) => {
+				drop(batch);
+				wait_for_cleanup().await;
+				if error.is_panic() {
+					std::panic::resume_unwind(error.into_panic());
 				}
+				panic!("isolated dreaming task cancelled unexpectedly: {error}");
 			}
-			Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-			Err(error) => panic!("isolated dreaming task cancelled unexpectedly: {error}"),
 		}
 	}
 	results
@@ -306,51 +356,91 @@ mod tests {
 		assert_eq!(finished.load(Ordering::SeqCst), 1);
 	}
 
-	#[tokio::test]
-	async fn run_parallel_aborts_pending_tasks_when_dropped() {
-		use tokio::sync::oneshot;
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn run_parallel_waits_for_disposal_before_panic_or_recovery() {
+		use std::{sync::mpsc, time::Duration};
+		use tokio::{sync::oneshot, time::timeout};
 
-		let (started_tx, started_rx) = oneshot::channel();
-		let (dropped_tx, dropped_rx) = oneshot::channel();
-		let started_tx = Arc::new(tokio::sync::Mutex::new(Some(started_tx)));
-		let dropped_tx = Arc::new(tokio::sync::Mutex::new(Some(dropped_tx)));
-
-		struct NotifyOnDrop(Option<oneshot::Sender<()>>);
-		impl Drop for NotifyOnDrop {
+		const LIMIT: Duration = Duration::from_secs(5);
+		struct DelayedRollback {
+			start: Option<oneshot::Sender<()>>,
+			release: mpsc::Receiver<()>,
+		}
+		impl Drop for DelayedRollback {
 			fn drop(&mut self) {
-				if let Some(tx) = self.0.take() {
-					let _ = tx.send(());
-				}
+				let _ = self.start.take().unwrap().send(());
+				let _ = self.release.recv_timeout(LIMIT);
 			}
 		}
 
-		let mut batch = Box::pin(run_parallel(vec![0_usize], move |_| {
-			let started_tx = Arc::clone(&started_tx);
-			let dropped_tx = Arc::clone(&dropped_tx);
-			async move {
-				let _guard = NotifyOnDrop(dropped_tx.lock().await.take());
-				let _ = started_tx.lock().await.take().unwrap().send(());
-				std::future::pending::<()>().await;
+		for panic in [false, true] {
+			let (started, ready) = oneshot::channel();
+			let (fail, failure) = oneshot::channel();
+			let (start, rolling_back) = oneshot::channel();
+			let (release, wait) = mpsc::channel();
+			let rollback = DelayedRollback {
+				start: Some(start),
+				release: wait,
+			};
+			let mut parent = tokio::spawn(run_parallel(
+				vec![Ok((started, rollback)), Err(failure)],
+				move |work| async move {
+					match work {
+						Ok((started, rollback)) => {
+							run_parallel(
+								vec![(started, rollback)],
+								|(started, rollback)| async move {
+									let _held = rollback;
+									started.send(()).unwrap();
+									std::future::pending::<()>().await;
+								},
+							)
+							.await;
+						}
+						Err(failure) => {
+							failure.await.unwrap();
+							panic!("worker panic");
+						}
+					}
+				},
+			));
+			timeout(LIMIT, ready).await.unwrap().unwrap();
+			if panic {
+				fail.send(()).unwrap();
+			} else {
+				parent.abort();
+				assert!(
+					timeout(LIMIT, &mut parent)
+						.await
+						.unwrap()
+						.unwrap_err()
+						.is_cancelled()
+				);
 			}
-		}));
+			timeout(LIMIT, rolling_back).await.unwrap().unwrap();
 
-		tokio::select! {
-			_ = &mut batch => panic!("task should stay pending"),
-			result = started_rx => result.unwrap(),
+			if panic {
+				assert!(
+					timeout(Duration::from_millis(100), &mut parent)
+						.await
+						.is_err()
+				);
+				release.send(()).unwrap();
+				let error = timeout(LIMIT, parent).await.unwrap().unwrap_err();
+				assert_eq!(
+					*error.into_panic().downcast::<&str>().unwrap(),
+					"worker panic"
+				);
+				continue;
+			}
+			let mut retry = Box::pin(run_parallel(vec![1], |item| async move { item }));
+			assert!(
+				timeout(Duration::from_millis(100), &mut retry)
+					.await
+					.is_err()
+			);
+			release.send(()).unwrap();
+			assert_eq!(timeout(LIMIT, retry).await.unwrap(), vec![1]);
 		}
-		drop(batch);
-		tokio::time::timeout(std::time::Duration::from_secs(2), dropped_rx)
-			.await
-			.expect("dropped run_parallel should abort spawned tasks")
-			.unwrap();
-	}
-
-	#[tokio::test]
-	#[should_panic(expected = "worker panic")]
-	async fn run_parallel_propagates_task_panic() {
-		let _ = run_parallel(vec![0_usize], |_| async move {
-			panic!("worker panic");
-		})
-		.await;
 	}
 }
