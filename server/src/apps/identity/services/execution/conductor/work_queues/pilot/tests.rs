@@ -757,23 +757,50 @@ async fn drive_consumer_authority_reader_handles_missing_and_authorized_files(
 						delivery_id,
 					) = seed_pilot_card(&env, expected_bytes, 15).await;
 
-					// Seed Drive, version 1 (no run_id so consumer read passes producer_readable),
-					// and one entry at "out/result.txt" while leaving "out/missing.txt" absent.
+					// Reuse the tenant Node's Drive (created on tenant setup) or insert one,
+					// seed a version with no run_id (so consumer read passes producer_readable),
+					// and add "out/result.txt" while leaving "out/missing.txt" absent.
 					let now = Utc::now();
-					let drive_id = Uuid::new_v4();
 					let mut tx = env.begin().await;
-					let (sql, values) = Query::insert()
-						.into_table(Alias::new("drives"))
-						.columns(["id", "tenant", "node", "closed", "head"].map(Alias::new))
-						.values_panic([
-							reinhardt::query::Value::from(drive_id),
-							env.tenant.clone().into(),
-							env.node.as_str().into(),
-							false.into(),
-							1_i64.into(),
-						])
-						.build(PostgresQueryBuilder);
-					tx.execute(&sql, convert_values(values)).await.unwrap();
+					use crate::apps::drives::models::DrivesRow;
+					use reinhardt::db::orm::Model as _;
+					let (drive_id, version) = match DrivesRow::objects()
+						.filter(DrivesRow::field_tenant().eq(env.tenant.clone()))
+						.filter(DrivesRow::field_node().eq(env.node.as_str().to_owned()))
+						.all_with_executor(tx.as_mut())
+						.await
+						.unwrap()
+						.pop()
+					{
+						Some(row) => {
+							let next_version = row.head + 1;
+							let (sql, values) = Query::update()
+								.table(Alias::new("drives"))
+								.value_expr(Alias::new("closed"), Expr::value(false))
+								.value_expr(Alias::new("head"), Expr::value(next_version))
+								.and_where(Expr::col("tenant").eq(env.tenant.as_str()))
+								.and_where(Expr::col("id").eq(row.id))
+								.build(PostgresQueryBuilder);
+							tx.execute(&sql, convert_values(values)).await.unwrap();
+							(row.id, next_version)
+						}
+						None => {
+							let id = Uuid::new_v4();
+							let (sql, values) = Query::insert()
+								.into_table(Alias::new("drives"))
+								.columns(["id", "tenant", "node", "closed", "head"].map(Alias::new))
+								.values_panic([
+									reinhardt::query::Value::from(id),
+									env.tenant.clone().into(),
+									env.node.as_str().into(),
+									false.into(),
+									1_i64.into(),
+								])
+								.build(PostgresQueryBuilder);
+							tx.execute(&sql, convert_values(values)).await.unwrap();
+							(id, 1_i64)
+						}
+					};
 					let (sql, values) = Query::insert()
 						.into_table(Alias::new("drive_versions"))
 						.columns(
@@ -792,7 +819,7 @@ async fn drive_consumer_authority_reader_handles_missing_and_authorized_files(
 							reinhardt::query::Value::from(Uuid::new_v4()),
 							env.tenant.clone().into(),
 							drive_id.into(),
-							1_i64.into(),
+							version.into(),
 							"alice".into(),
 							now.into(),
 							1_i64.into(),
@@ -823,7 +850,7 @@ async fn drive_consumer_authority_reader_handles_missing_and_authorized_files(
 							streamed.digest.to_string().into(),
 							(expected_bytes.len() as i64).into(),
 							"text/plain".into(),
-							1_i64.into(),
+							version.into(),
 							false.into(),
 						])
 						.build(PostgresQueryBuilder);
@@ -840,7 +867,7 @@ async fn drive_consumer_authority_reader_handles_missing_and_authorized_files(
 						env.bob.clone(),
 						env.node.clone(),
 						"out/missing.txt",
-						Some(1),
+						Some(version),
 					);
 					let missing = verify_pilot_delivery_outside_tx(
 						&f,
@@ -884,7 +911,7 @@ async fn drive_consumer_authority_reader_handles_missing_and_authorized_files(
 						env.bob.clone(),
 						env.node.clone(),
 						"out/result.txt",
-						Some(1),
+						Some(version),
 					);
 					let verified = verify_pilot_delivery_outside_tx(
 						&f,
