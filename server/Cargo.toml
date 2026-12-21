@@ -27,6 +27,8 @@ name = "local-dev-db"
 path = "src/bin/local-dev-db.rs"
 
 [dependencies]
+unicode-normalization = "0.1"
+redis = { version = "1", default-features = false, features = ["tokio-comp"] }
 rcgen = { version = "0.14", features = ["x509-parser"] }
 tokio-rustls = { version = "0.26", features = ["ring"] }
 x509-parser = { version = "0.18", features = ["verify"] }
@@ -61,6 +63,7 @@ reinhardt = { workspace = true, features = [
   "browsable-api",
   "websockets",
   "cache",
+  "redis-backend",
   "mail",
   "tasks",
   "conf",
@@ -539,3 +542,7 @@ path = "src/apps/registry/tests/domain_definitions.rs"
 [[test]]
 name = "domain_duties"
 path = "src/apps/workspaces/tests/domain_duties.rs"
+
+[[test]]
+name = "journal_hybrid_cache"
+path = "src/apps/workspaces/tests/journal_hybrid_cache.rs"

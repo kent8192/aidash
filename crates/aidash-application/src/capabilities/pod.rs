@@ -9,8 +9,8 @@ use crate::{
 	ports::capabilities::{
 		AcceptedOperation, OperationAdmissionScope,
 		execution_pod::{
-			CommandRequest, CommandResult, ExecutionPodError, ExecutionPodErrorCode, PodOutage,
-			RecoveryOwner, RunStopReason,
+			CommandRequest, CommandResult, ExecutionPodError, ExecutionPodErrorCode,
+			ExecutionPodErrorRecovery, PodOutage, RecoveryOwner, RunStopReason,
 		},
 		pod_operations::{PodContext, PodOperation, PodOperationRepository},
 	},
@@ -115,9 +115,9 @@ fn active(state: &str) -> bool {
 	matches!(state, "prepared" | "submitted" | "running" | "cancelling")
 }
 
-/// The request a Pod operation sends. Built the same way on every retry, so
-/// the Runner, which compares the whole body, accepts a repeat as the same
-/// command.
+/// The request a Pod operation sends. Built the same way on every retry
+/// except the Run Credential, which the Runner leaves out of a command's
+/// identity, so it accepts a repeat as the same command (#1822).
 pub fn command_request(operation: &PodOperation, context: &PodContext) -> Result<CommandRequest> {
 	let seconds = operation.input["seconds"]
 		.as_u64()
@@ -184,6 +184,7 @@ pub fn observe(operation: &PodOperation, reply: &CommandResult, now: f64) -> (St
 	object.remove("pod_admission_pending");
 	// The Runner admitted the command, so nothing is waited for any more.
 	object.remove("waiting_reason");
+	object.remove("placement_stale_since");
 	// The Runner's journal holds the output; there is no `/v1` receipt to ACK.
 	object.insert("runner_acknowledged".into(), json!(true));
 	object.insert("pod_status".into(), json!(status));
@@ -365,6 +366,7 @@ fn refused(operation: &PodOperation, code: &str, message: &str) -> Value {
 	object.remove("dispatch_pending");
 	object.remove("pod_admission_pending");
 	object.remove("waiting_reason");
+	object.remove("placement_stale_since");
 	object.insert("runner_acknowledged".into(), json!(true));
 	object.insert("termination_confirmed".into(), json!(true));
 	object.insert("effects_may_have_occurred".into(), json!(false));
@@ -446,15 +448,12 @@ async fn waiting_for_capacity(
 	reason: &str,
 ) -> Result<()> {
 	let mut result = operation.result.as_object().cloned().unwrap_or_default();
-	if result.get("waiting_reason").and_then(Value::as_str) != Some(reason) {
+	if result.contains_key("placement_wait")
+		|| result.get("waiting_reason").and_then(Value::as_str) != Some(reason)
+	{
 		result.insert("waiting_reason".into(), json!(reason));
 		repository
-			.save(
-				operation.id,
-				&operation.state,
-				&operation.state,
-				&Value::Object(result),
-			)
+			.save_attempt(operation, &operation.state, &Value::Object(result))
 			.await?;
 	}
 	Ok(())
@@ -470,10 +469,13 @@ async fn waiting_for_space_base(
 	const REASON: &str = "Space Base staging";
 	let mut result = operation.result.as_object().cloned().unwrap_or_default();
 	let had_clock = result.remove("placement_stale_since").is_some();
-	if had_clock || result.get("waiting_reason").and_then(Value::as_str) != Some(REASON) {
+	if had_clock
+		|| result.contains_key("placement_wait")
+		|| result.get("waiting_reason").and_then(Value::as_str) != Some(REASON)
+	{
 		result.insert("waiting_reason".into(), json!(REASON));
 		repository
-			.save(operation.id, "prepared", "prepared", &Value::Object(result))
+			.save_attempt(operation, "prepared", &Value::Object(result))
 			.await?;
 	}
 	Ok(())
@@ -495,9 +497,7 @@ async fn stale_placement(
 	let current = now();
 	match operation.result["placement_stale_since"].as_f64() {
 		Some(since) if current - since >= STALE_PLACEMENT_SECONDS => repository
-			.save(
-				operation.id,
-				&operation.state,
+			.save_attempt(operation,
 				"failed",
 				&refused(
 					operation,
@@ -507,15 +507,22 @@ async fn stale_placement(
 			)
 			.await
 			.map(|_| ()),
-		Some(_) => Ok(()),
-		None => {
+		Some(_) if operation.state == "prepared" && operation.result.get("placement_wait").is_none() => Ok(()),
+		_ => {
 			let mut result = operation.result.as_object().cloned().unwrap_or_default();
-			result.insert("placement_stale_since".into(), json!(current));
+			result
+				.entry("placement_stale_since")
+				.or_insert_with(|| json!(current));
+			for field in [
+				"dispatch_pending",
+				"runner_acknowledged",
+				"pod_admission_pending",
+				"execution_fence",
+			] {
+				result.remove(field);
+			}
 			repository
-				.save(
-					operation.id,
-					&operation.state,
-					&operation.state,
+				.save_attempt(operation, "prepared",
 					&Value::Object(result),
 				)
 				.await
@@ -524,10 +531,21 @@ async fn stale_placement(
 	}
 }
 
+/// Whether a submit could follow an earlier send of the same operation id.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dispatch {
+	/// The `prepared` → `submitted` save just won: nothing was sent before.
+	First,
+	/// `dispatch_pending` was already saved, so an earlier send may have
+	/// reached the Runner and lost its reply.
+	Resend,
+}
+
 async fn submit(
 	repository: &dyn PodOperationRepository,
 	operation: &PodOperation,
 	context: &PodContext,
+	dispatch: Dispatch,
 ) -> Result<()> {
 	let request = command_request(operation, context)?;
 	// A withdrawal or cancel may have moved the row since it was read; such a
@@ -571,6 +589,48 @@ async fn submit(
 				.await?;
 			Ok(())
 		}
+		// The Runner refuses a stale generation before it journals the command,
+		// so only a first send is known unsent and may move to a new placement.
+		// A resend may follow a send that ran and lost its reply; it polls the
+		// receipt below and ends uncertain if the generation moved.
+		Err(ExecutionPodError::Remote {
+			code: ExecutionPodErrorCode::StaleGeneration,
+			..
+		}) if dispatch == Dispatch::First => stale_placement(repository, &current).await,
+		Err(ExecutionPodError::Remote {
+			code: ExecutionPodErrorCode::CommandConflict,
+			..
+		}) => {
+			// The Runner already holds a request under this id, so an earlier
+			// send arrived and may have run. Its record decides, never "no
+			// effects" (#1822).
+			let (state, result) = match context.runtime.result(&operation.id.to_string()).await {
+				Ok(reply) => observe(operation, &reply, now()),
+				Err(_) => {
+					let mut result = operation.result.clone();
+					if !result.is_object() {
+						result = json!({});
+					}
+					let object = result.as_object_mut().expect("object result");
+					object.remove("dispatch_pending");
+					object.remove("pod_admission_pending");
+					object.insert("termination_confirmed".into(), json!(false));
+					object.insert("effects_may_have_occurred".into(), json!(true));
+					object.insert(
+						"error".into(),
+						error_value(
+							"EXECUTION_UNVERIFIED",
+							"The Runner already holds this command under a different request, and its record could not be read; its effects are unknown. Inspect the Scratch Space before running it again.",
+						),
+					);
+					("uncertain".into(), result)
+				}
+			};
+			repository
+				.save(operation.id, &operation.state, &state, &result)
+				.await?;
+			Ok(())
+		}
 		Err(ExecutionPodError::Remote { code, message, .. })
 			if !matches!(code.recovery_owner(), RecoveryOwner::Agent(_))
 				&& code != ExecutionPodErrorCode::SessionReset =>
@@ -584,6 +644,9 @@ async fn submit(
 					| ExecutionPodErrorCode::RunnerDiskFull
 					| ExecutionPodErrorCode::AdmissionUnverified
 					| ExecutionPodErrorCode::PodUpdating
+					| ExecutionPodErrorCode::SessionInterrupted
+					| ExecutionPodErrorCode::TerminationUnconfirmed
+					| ExecutionPodErrorCode::PurgeInProgress
 			);
 			if code == ExecutionPodErrorCode::QueueFull {
 				// Command Admission has its own deadline, starting at the first refusal.
@@ -684,7 +747,7 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 			let mut result = operation.result.clone();
 			result["run_stop_confirmed"] = json!(true);
 			repository
-				.save(operation.id, &operation.state, &operation.state, &result)
+				.save_attempt(&operation, &operation.state, &result)
 				.await?;
 		}
 		return Ok(());
@@ -709,7 +772,7 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 		};
 		result["termination_confirmed"] = json!(true);
 		repository
-			.save(operation.id, "prepared", "cancelled", &result)
+			.save_attempt(&operation, "cancelled", &result)
 			.await?;
 		return Ok(());
 	}
@@ -717,7 +780,16 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 		&& !operation.run_cancelled
 		&& !operation.admission_disabled
 		&& (operation.state == "prepared" || is_pre_dispatch_refused(&operation));
+	if operation.state == "prepared" && !repository.placement_ready(&operation).await? {
+		return Ok(());
+	}
 	let context = match repository.context(&operation).await {
+		Err(error) if operation.state == "prepared" && error.is_placement_contention() => {
+			let busy = error
+				.placement_contention()
+				.expect("typed placement failure");
+			return repository.defer_placement(&operation, busy.space).await;
+		}
 		Ok(context) => context,
 		Err(Error::TaskPodCapacityPending(pending)) if defer_for_capacity => {
 			return waiting_for_capacity(repository, &operation, &pending.reason).await;
@@ -732,9 +804,8 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 				.trim_start_matches(':')
 				.trim();
 			repository
-				.save(
-					operation.id,
-					"prepared",
+				.save_attempt(
+					&operation,
 					"failed",
 					&refused(&operation, "TASK_CAPACITY_EXHAUSTED", detail),
 				)
@@ -745,9 +816,8 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 			if operation.state == "prepared" =>
 		{
 			repository
-				.save(
-					operation.id,
-					"prepared",
+				.save_attempt(
+					&operation,
 					"failed",
 					&refused(
 						&operation,
@@ -768,9 +838,7 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 			{
 				if !matches!(reply.status.as_str(), "queued" | "running") {
 					let (state, result) = observe(&operation, &reply, now());
-					repository
-						.save(operation.id, &operation.state, &state, &result)
-						.await?;
+					repository.save_attempt(&operation, &state, &result).await?;
 				}
 				return Ok(());
 			}
@@ -784,7 +852,7 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 				"The Run's authority or its Scratch Space ended while this command was active; its effects are unknown.",
 			);
 			repository
-				.save(operation.id, &operation.state, "uncertain", &result)
+				.save_attempt(&operation, "uncertain", &result)
 				.await?;
 			return Ok(());
 		}
@@ -804,7 +872,7 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 			"The Task Pod generation changed while the command was in flight. Its effects are unknown.",
 		);
 		repository
-			.save(operation.id, &operation.state, "uncertain", &result)
+			.save_attempt(&operation, "uncertain", &result)
 			.await?;
 		return Ok(());
 	}
@@ -829,9 +897,8 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 						code: ExecutionPodErrorCode::SpaceBaseStagingStalled,
 						..
 					} => repository
-						.save(
-							operation.id,
-							"prepared",
+						.save_attempt(
+							&operation,
 							"failed",
 							&refused(
 								&operation,
@@ -850,9 +917,8 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 						if code == ExecutionPodErrorCode::AdmissionFailed =>
 					{
 						repository
-							.save(
-								operation.id,
-								"prepared",
+							.save_attempt(
+								&operation,
 								"failed",
 								&refused(&operation, &code.to_string(), &message),
 							)
@@ -869,9 +935,8 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 						})))
 					}
 					ExecutionPodError::Remote { code, message, .. } => repository
-						.save(
-							operation.id,
-							"prepared",
+						.save_attempt(
+							&operation,
 							"failed",
 							&refused(&operation, &code.to_string(), &message),
 						)
@@ -879,6 +944,20 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 						.map(|_| ()),
 					ExecutionPodError::Transport(error) => Err(error),
 				};
+			}
+			// A command runs only on a Pod the server saw Running (#1731). The
+			// Runner answered the ensure; the server's observation may lag it.
+			match context.runtime.started().await {
+				Ok(true) => {}
+				Ok(false) => {
+					return waiting_for_capacity(repository, &operation, "Task Pod starting").await;
+				}
+				Err(ExecutionPodError::Remote {
+					code: ExecutionPodErrorCode::StaleGeneration,
+					..
+				}) => return stale_placement(repository, &operation).await,
+				Err(ExecutionPodError::Transport(error)) => return Err(error),
+				Err(other) => return Err(tool_error(other)),
 			}
 			// Record the intent to send before sending, so a lost reply is
 			// retried with the same request rather than treated as never sent.
@@ -889,18 +968,14 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 			if let Some(fence) = context.runtime.execution_fence() {
 				pending["execution_fence"] = json!(fence);
 			}
-			pending
-				.as_object_mut()
-				.expect("object")
-				.remove("waiting_reason");
-			pending
-				.as_object_mut()
-				.expect("object")
-				.remove("placement_stale_since");
+			let fields = pending.as_object_mut().expect("object");
+			fields.remove("waiting_reason");
+			fields.remove("placement_wait");
+			fields.remove("placement_recheck");
 			pending["dispatch_pending"] = json!(true);
 			pending["runner_acknowledged"] = json!(true);
 			if !repository
-				.save(operation.id, "prepared", "submitted", &pending)
+				.save_attempt(&operation, "submitted", &pending)
 				.await?
 			{
 				return Ok(());
@@ -910,7 +985,7 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 				result: pending,
 				..operation
 			};
-			submit(repository, &submitted, &context).await
+			submit(repository, &submitted, &context, Dispatch::First).await
 		}
 		"submitted"
 			if dispatch_pending
@@ -949,7 +1024,7 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 					other => Err(tool_error(other)),
 				};
 			}
-			submit(repository, &operation, &context).await
+			submit(repository, &operation, &context, Dispatch::Resend).await
 		}
 		"cancelling" | "submitted" | "running" => {
 			// Admission turned off stops active work too (the rollback contract).

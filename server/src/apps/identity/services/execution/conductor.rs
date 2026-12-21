@@ -59,11 +59,18 @@ pub(crate) struct Saved {
 	stream: Option<crate::apps::execution::models::subnode_journal::Stream>,
 	#[serde(skip)]
 	pub(super) state: topology::journal::State,
+	/// True while `card_effects` still holds deferred stop effects for this Subnode.
+	#[serde(skip)]
+	pub(super) pending_stop_effects: bool,
 	#[serde(default)]
 	pub runtime: teams::Runtime,
 }
 
 impl Saved {
+	pub(crate) fn is_stop_settled(&self) -> bool {
+		self.state.is_stop_settled() && !self.pending_stop_effects
+	}
+
 	pub(crate) fn migration_signature(&self, id: &str) -> Option<&str> {
 		self.state
 			.migrations
@@ -269,7 +276,13 @@ fn takeover_reason(input: &Value) -> Result<&str> {
 }
 
 pub(crate) async fn saved(access: &mut Access, thread: Uuid) -> Result<Option<Saved>> {
-	journal::read(&mut **access.tx, thread).await
+	journal::read_cached(
+		&mut **access.tx,
+		thread,
+		&access.node_id,
+		&access.journal_cache,
+	)
+	.await
 }
 
 fn format_reference(reference: &EntityRef) -> String {
@@ -905,6 +918,10 @@ impl WorkerAuthority {
 				*access = fresh;
 				return result.map(|_| ());
 			}
+			if result.as_ref().is_err_and(Error::is_transient_database) {
+				let _ = tx.rollback_to_savepoint(savepoint).await;
+				return result.map(|_| ());
+			}
 			if result.is_err() {
 				tx.rollback_to_savepoint(savepoint).await?;
 			}
@@ -1035,6 +1052,11 @@ impl WorkerAuthority {
 				invoke(&mut access, f, local, op, input.clone(), key).await
 			};
 			let result = batch::finish(&mut **access.tx, result).await;
+			if participant && matches!(op, "pass" | "work_return") {
+				// These operations run the full Card pass below, after releasing
+				// the lease. Give a busy start only one try in this activation.
+				access.tx.queue_starts = None;
+			}
 			access.finish(result).await
 		})
 		.await;
@@ -1177,25 +1199,30 @@ impl WorkerAuthority {
 			}
 		}
 		if participant && matches!(op, "pass" | "work_return") {
-			// The tool receipt is already committed. Recovery must never turn a
+			// The tool receipt is already committed. Release the authority
+			// transaction before settling the queue, which may call the Goal
+			// Judge model provider (ADR 0224). Recovery must never turn a
 			// successful transfer into a retry of the originating operation.
 			let scope = lease.tenancy()?;
 			drop(lease);
-			if let Err(error) = Box::pin(work_queues::dispatch_pending_for_thread(
-				f,
-				&scope,
-				run.thread_id,
-			))
-			.await
-			{
-				tracing::warn!(task = %run.task_id, %error, "Work Queue settlement deferred until the next evaluation");
-			}
+			self.outside_transaction(&f.store, Some(run), async {
+				if let Err(error) = Box::pin(work_queues::dispatch_pending_for_thread(
+					f,
+					&scope,
+					run.thread_id,
+				))
+				.await
+				{
+					tracing::warn!(task = %run.task_id, %error, "Work Queue settlement deferred until the next evaluation");
+				}
+			})
+			.await?;
 		}
 		Ok(output)
 	}
 }
 
-async fn invoke(
+pub(super) async fn invoke(
 	access: &mut Access,
 	f: &Federation,
 	run: &Run,
@@ -1316,6 +1343,12 @@ async fn invoke(
 		));
 	}
 	if op == "goal_propose" {
+		aidash_domain::tool::conductor::validate_goal_propose_arguments(run, &input).map_err(
+			|error| match error {
+				aidash_domain::Error::Invalid(message) => Error::Invalid(message),
+				other => other.into(),
+			},
+		)?;
 		let goal = input["goal"]
 			.as_str()
 			.ok_or_else(|| Error::Invalid("A Goal is required".into()))?;
@@ -1451,7 +1484,7 @@ async fn invoke(
 		"task_plan_apply" => return plan::apply(access, f, run, input, key).await,
 		"task_plan_read" => {
 			return Ok(serde_json::to_value(
-				plan::view(access, run.thread_id).await?,
+				Box::pin(plan::view_for_conductor(access, run.thread_id)).await?,
 			)?);
 		}
 		"task_plan_confirm" => return plan::confirm(access, f, run, input).await,

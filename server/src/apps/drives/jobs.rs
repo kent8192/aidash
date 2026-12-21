@@ -1,8 +1,13 @@
 //! Scratch Space publication plans and resumable, digest-addressed transfers.
+mod ownership;
 mod reconcile;
+mod staging;
+#[cfg(test)]
+mod tests;
 use super::{dependencies, repository as db, tools::MAINTENANCE};
 use crate::apps::execution::repositories::capability_objects::{PendingObject, SealedObject};
 use crate::{Error, Result, authorization::access::Access, store::Store};
+use crate::{apps::execution::models::RunInput, database::sweep};
 use aidash_application::{
 	capabilities::pod::files as pod_files,
 	drive::Change,
@@ -19,12 +24,15 @@ use aidash_domain::{
 	nodes::{NodeAddress, NodeName},
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
+use ownership::Claim;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, BinOper, Expr, ExprTrait, LockType, Order, Query, SimpleExpr, types::PgBinOper,
+	Alias, BinOper, Expr, ExprTrait, LockBehavior, LockType, Order, Query, SimpleExpr,
+	types::PgBinOper,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use staging::Staging;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -72,7 +80,6 @@ struct Job {
 	plan: Plan,
 	state: String,
 	result: Option<String>,
-	#[serde(default)]
 	attempts: i64,
 }
 
@@ -90,7 +97,6 @@ pub(super) async fn publish(
 ) -> Result<Value> {
 	let tenant = access.identity.tenant.clone();
 	let operation = Uuid::new_v5(&run.id, format!("drive_publish:{key}").as_bytes());
-	let scope = TenancyScope::tenant(&tenant)?;
 	let node = publishing_node(&mut access, &run.metadata()).await?;
 	let (drive, grant) = db::drive(&mut access, &node, false).await?;
 	if !grant.may_request_work {
@@ -238,20 +244,25 @@ pub(super) async fn publish(
 	.await;
 	access.finish(result).await?;
 	if estimated_seconds <= 60 {
-		let mut tx = store.pool.begin(&scope).await?;
-		let job = load(tx.as_mut(), &tenant, operation)
-			.await?
-			.ok_or_else(|| Error::NotFound("Drive job disappeared".into()))?;
-		tx.commit().await?;
-		match process(store, job).await {
-			Ok(Some(result)) => return Ok(serde_json::to_value(result)?),
-			Ok(None) => {}
-			Err(error) if permanent_failure(&error) => {
-				mark_failed(store, &tenant, operation, &error).await?;
-				return Ok(failed_publication(operation, &error));
-			}
-			Err(error) => return Err(error),
+		if let Some(result) = process(store, &tenant, operation).await? {
+			return Ok(result);
 		}
+		// A competing publisher may have committed while the inline call
+		// was staging. Disclose only its saved result under current access.
+		let mut access = recheck(store, run).await?;
+		let result = async {
+			let job = load(access.tx.as_mut(), &tenant, operation)
+				.await?
+				.ok_or_else(|| Error::NotFound("Drive publication job not found".into()))?;
+			authorize(&mut access, run, &job).await?;
+			status_value(&mut access, &job).await
+		}
+		.await;
+		let mut value = access.finish(result).await?;
+		if value["status"] == "pending" {
+			value["estimated_seconds"] = json!(estimated_seconds);
+		}
+		return Ok(value);
 	}
 	Ok(json!({"status":"pending","job_id":operation,"estimated_seconds":estimated_seconds}))
 }
@@ -391,6 +402,7 @@ async fn publishing_node(access: &mut Access, run: &RunMetadata) -> Result<NodeN
 	let query = db::select("subnodes", &tenant)
 		.and_where(db::col("thread_id").eq(Expr::value(run.thread_id)))
 		.lock(LockType::Share)
+		.lock_behavior(LockBehavior::Nowait)
 		.to_owned();
 	let Some(row) = db::rows::<Subnode>(access.tx.as_mut(), &query).await?.pop() else {
 		return Ok(run.node.clone());
@@ -604,7 +616,7 @@ fn drive_version_join() -> SimpleExpr {
 }
 
 async fn report_exchange_issue(
-	store: &Store,
+	deployment: &str,
 	tx: &mut dyn TransactionExecutor,
 	job: &Job,
 ) -> Result<()> {
@@ -617,12 +629,15 @@ async fn report_exchange_issue(
 		&Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("tenant").eq(job.tenant.as_str()))
 			.and_where(Expr::col("task_id").eq(Expr::value(exchange.root)))
 			.and_where(Expr::col("agent_id").eq(Expr::value(aidash_domain::tool::conductor::ID)))
 			.and_where(Expr::col("control").eq("ACTIVE"))
 			.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
 			.order_by(Alias::new("created_at"), Order::Desc)
 			.limit(1)
+			.lock(LockType::NoKeyUpdate)
+			.lock_behavior(LockBehavior::Nowait)
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_optional(&mut *tx)
@@ -637,16 +652,7 @@ async fn report_exchange_issue(
 			"Node Drive archive {} needs attention. The original Thread Attachments remain available.",
 			job.id
 		);
-		crate::apps::execution::models::RunInput::admit(
-			tx,
-			store.deployment.as_str(),
-			run,
-			"system",
-			&text,
-			&key,
-			usize::MAX,
-		)
-		.await?;
+		RunInput::admit(tx, deployment, run, "system", &text, &key, usize::MAX).await?;
 	}
 	Ok(())
 }
@@ -654,10 +660,11 @@ async fn report_exchange_issue(
 async fn publish_exchange(
 	access: &mut Access,
 	run: &Run,
-	job: &Job,
+	owner: &Claim<'_>,
 	exchange: &Exchange,
 	node: &NodeName,
 ) -> Result<db::Publication> {
+	let job = owner.job;
 	if exchange.thread != run.thread_id || exchange.attachments.len() != job.plan.changes.len() {
 		return Err(Error::Forbidden);
 	}
@@ -677,8 +684,9 @@ async fn publish_exchange(
 	if drive.id != job.drive_id || grant.person != job.author || !grant.may_request_work {
 		return Err(Error::Forbidden);
 	}
-	let result = db::publish_checked(
-		access.tx.as_mut(),
+	owner.require(access.tx.as_mut()).await?;
+	db::publish_checked(
+		access.tx.native_mut(),
 		&drive,
 		&grant,
 		&job.plan.base,
@@ -692,22 +700,7 @@ async fn publish_exchange(
 		},
 		evidence,
 	)
-	.await?;
-	db::update(
-		access.tx.as_mut(),
-		"drive_jobs",
-		&job.tenant,
-		job.id,
-		[
-			("state", Expr::value("finished").into()),
-			(
-				"result",
-				Expr::value(serde_json::to_string(&result)?).into(),
-			),
-		],
-	)
-	.await?;
-	Ok(result)
+	.await
 }
 
 async fn recheck(store: &Store, run: &Run) -> Result<Access> {
@@ -822,105 +815,37 @@ async fn status_value(access: &mut Access, job: &Job) -> Result<Value> {
 }
 
 pub(super) async fn tick(store: &Store) -> Result<()> {
+	#[derive(Deserialize)]
+	struct Candidate {
+		tenant: String,
+		id: Uuid,
+	}
+
+	// These are independent hints. The tenant-scoped claim reloads the plan,
+	// attempt count and eligibility under the exact job lock.
 	let query = Query::select()
-		.expr(Expr::cust("*"))
+		.columns(["tenant", "id"].map(Alias::new))
 		.from(Alias::new("drive_jobs"))
 		.and_where(db::col("state").eq(Expr::value("pending")))
-		// A job whose copy keeps failing waits out its own backoff instead of
-		// taking a slot from newer jobs on every pass.
 		.and_where(db::due())
 		.order_by(Alias::new("created_at"), Order::Asc)
+		.order_by(Alias::new("id"), Order::Asc)
 		.limit(8)
+		.lock(LockType::NoKeyUpdate)
+		.lock_behavior(LockBehavior::SkipLocked)
 		.to_owned();
-	let mut tx = store.pool.begin(&MAINTENANCE).await?;
-	let jobs = db::rows::<Job>(tx.as_mut(), &query).await?;
-	tx.commit().await?;
+	let jobs = store
+		.pool
+		.atomic(&MAINTENANCE, async |tx| {
+			db::rows::<Candidate>(tx, &query).await
+		})
+		.await?;
 	for job in jobs {
-		let id = job.id;
-		let tenant = job.tenant.clone();
-		let attempts = job.attempts;
-		if let Err(error) = process(store, job).await {
-			if permanent_failure(&error) {
-				mark_failed(store, &tenant, id, &error).await?;
-			} else {
-				tracing::warn!(job = %id, %error, "Drive publication will retry");
-				if let Err(error) = defer(store, &tenant, id, attempts).await {
-					tracing::warn!(job = %id, %error, "Drive publication retry not recorded");
-				}
-			}
+		if let Err(error) = process(store, &job.tenant, job.id).await {
+			tracing::warn!(job = %job.id, %error, "Drive publication will retry");
 		}
 	}
 	Ok(())
-}
-
-async fn defer(store: &Store, tenant: &str, id: Uuid, attempts: i64) -> Result<()> {
-	let scope = TenancyScope::tenant(tenant)?;
-	store
-		.pool
-		.atomic(&scope, async |tx| {
-			db::defer(tx, "drive_jobs", tenant, id, attempts).await
-		})
-		.await
-}
-
-async fn mark_failed(store: &Store, tenant: &str, id: Uuid, error: &Error) -> Result<()> {
-	let mut tx = store
-		.control_pool
-		.begin(&TenancyScope::tenant(tenant)?)
-		.await?;
-	if !claim(tx.as_mut(), id).await? {
-		return Ok(());
-	}
-	let query = db::select("drive_jobs", tenant)
-		.and_where(db::col("id").eq(Expr::value(id)))
-		.and_where(db::col("state").eq(Expr::value("pending")))
-		.lock(LockType::Update)
-		.to_owned();
-	let Some(job) = db::rows::<Job>(tx.as_mut(), &query).await?.pop() else {
-		return Ok(());
-	};
-	report_exchange_issue(store, tx.as_mut(), &job).await?;
-	let result = failed_publication(id, error).to_string();
-	db::update(
-		tx.as_mut(),
-		"drive_jobs",
-		tenant,
-		id,
-		[
-			("state", Expr::value("failed").into()),
-			("result", Expr::value(result).into()),
-		],
-	)
-	.await?;
-	db::delete(
-		tx.as_mut(),
-		"drive_job_blobs",
-		tenant,
-		db::col("job_id").eq(Expr::value(id)),
-	)
-	.await?;
-	tx.commit().await?;
-	Ok(())
-}
-
-async fn claim(tx: &mut dyn TransactionExecutor, job: Uuid) -> Result<bool> {
-	#[derive(Deserialize)]
-	struct Lock {
-		acquired: bool,
-	}
-	let query = Query::select()
-		.expr_as(
-			SimpleExpr::CustomWithExpr(
-				"pg_try_advisory_xact_lock(hashtextextended(?, 0))".into(),
-				vec![Expr::value(format!("drive-job:{job}")).into()],
-			),
-			Alias::new("acquired"),
-		)
-		.to_owned();
-	Ok(db::rows::<Lock>(tx, &query)
-		.await?
-		.iter()
-		.any(|lock| lock.acquired))
 }
 
 /// A control change while a transactional publication was staging invalidates
@@ -936,170 +861,190 @@ async fn check_run_fence(tx: &mut dyn TransactionExecutor, job: &Job) -> Result<
 		.and_where(db::col("control_revision").eq(Expr::value(job.plan.control_revision)))
 		.and_where(db::col("phase").is_not_in(["FAILED", "CANCELLED"]))
 		.lock(LockType::Share)
+		.lock_behavior(LockBehavior::Nowait)
 		.to_owned();
 	if db::rows::<Value>(tx, &query).await?.is_empty() {
 		return Err(Error::Conflict(
 			"Drive publication Run authority changed".into(),
 		));
 	}
-	Ok(())
+	crate::apps::execution::repositories::node_cancellations::require_run_open(tx, job.run_id).await
 }
 
-fn process(
-	store: &Store,
-	job: Job,
-) -> futures_util::future::BoxFuture<'_, Result<Option<db::Publication>>> {
+fn source_fence(job: &Job) -> Result<aidash_domain::scratch::execution_pod::ExecutionFence> {
+	job.plan
+		.fence
+		.filter(|fence| fence.task_id == job.task_id)
+		.ok_or_else(|| Error::Conflict("Drive job has no Task generation".into()))
+}
+
+async fn lock_source(tx: &mut dyn TransactionExecutor, job: &Job) -> Result<()> {
+	crate::apps::execution::repositories::task_pods::lock_generation(
+		tx,
+		&job.tenant,
+		source_fence(job)?,
+	)
+	.await
+}
+
+fn process<'a>(
+	store: &'a Store,
+	tenant: &'a str,
+	id: Uuid,
+) -> futures_util::future::BoxFuture<'a, Result<Option<Value>>> {
 	Box::pin(async move {
-		let scope = TenancyScope::tenant(&job.tenant)?;
-		let mut lock = store.control_pool.begin(&scope).await?;
-		if !claim(lock.as_mut(), job.id).await? {
-			return Ok(None);
-		}
-		let Some(job) = load(lock.as_mut(), &job.tenant, job.id)
-			.await?
-			.filter(|job| job.state == "pending")
-		else {
-			return Ok(None);
-		};
-		let run = store.run(&scope, job.run_id).await?;
-		let mut access = recheck(store, &run).await?;
-		let node = publishing_node(&mut access, &run.metadata()).await?;
-		if node.as_str() != job.plan.node || access.identity.subject != job.author {
-			return access.finish(Err(Error::Forbidden)).await;
-		}
-		let (drive, grant) = db::drive(&mut access, &node, false).await?;
-		if drive.id != job.drive_id || !grant.may_request_work {
-			return access.finish(Err(Error::Forbidden)).await;
-		}
-		if let Some(exchange) = &job.plan.exchange {
-			let result = publish_exchange(&mut access, &run, &job, exchange, &node).await;
-			let result = match result {
-				Ok(publication @ db::Publication::Conflict { .. }) => {
-					report_exchange_issue(store, access.tx.as_mut(), &job)
-						.await
-						.map(|()| publication)
-				}
-				other => other,
+		let result = sweep::attempt("drive-publication", id, async {
+			let Some((job, until)) = ownership::claim(store, tenant, id).await? else {
+				return Ok(None);
 			};
-			let result = access.finish(result).await?;
-			lock.commit().await?;
-			return Ok(Some(result));
-		}
-		let context = pod(store, &mut access, &run.metadata()).await?;
-		access.finish(Ok(())).await?;
-		let fence = job
-			.plan
-			.fence
-			.filter(|fence| fence.task_id == job.task_id)
-			.ok_or_else(|| Error::Conflict("Drive job has no Task generation".into()))?;
-		if context.runtime.execution_fence() != Some(fence) {
-			return Err(Error::Conflict(
-				"Drive source Task generation changed".into(),
-			));
-		}
-		let mut digests = BTreeSet::new();
-		let files: Vec<_> = job
-			.plan
-			.files
-			.iter()
-			.filter(|file| digests.insert(file.sha256.clone()))
-			.collect();
-		for batch in files.chunks(100) {
-			stage_batch(store, &scope, &job, &context, batch).await?;
-		}
-		let mut prepared = reconcile::prepare(store, &run, &job).await?;
-		let mut access = recheck(store, &run).await?;
-		let current_node = publishing_node(&mut access, &run.metadata()).await?;
-		prepared.recheck_goal(&mut access, &run).await?;
-		crate::apps::execution::repositories::task_pods::lock_generation(
-			access.tx.as_mut(),
-			&job.tenant,
-			fence,
-		)
-		.await?;
-		if !job.plan.dependencies.is_empty() {
-			check_run_fence(access.tx.as_mut(), &job).await?;
-		}
-		let (drive, grant, mut evidence) =
-			dependencies::lock_and_validate(&mut access, &current_node, &job.plan.dependencies)
-				.await?;
-		let result = async {
-			if drive.id != job.drive_id || grant.person != job.author || !grant.may_request_work {
-				return Err(Error::Forbidden);
+			let mut owner = Claim::new(&job, until);
+			match execute(store, &mut owner).await {
+				Ok(result) => Ok(Some(result)),
+				Err(error) => owner.settle_error(store, error).await,
 			}
-			prepared
-				.revalidate(&mut access, &run, &drive, &grant)
-				.await?;
-			evidence.append(&mut prepared.evidence);
-			let mut result = db::publish_checked(
-				access.tx.as_mut(),
-				&drive,
-				&grant,
-				&prepared.base,
-				std::mem::take(&mut prepared.changes),
-				db::Provenance {
-					author: &job.author,
-					requester: &job.plan.requester,
-					task_id: Some(job.task_id),
-					run_id: Some(job.run_id),
-					operation_id: Some(job.id),
-				},
-				evidence,
-			)
-			.await?;
-			reconcile::describe_write_conflicts(&mut access, &drive, &grant, &job, &mut result)
-				.await?;
-			if matches!(result, db::Publication::Published { .. }) {
-				reconcile::save_keys(access.tx.as_mut(), &drive, &grant, &job.plan.csv_keys)
-					.await?;
-			}
-			db::update(
-				access.tx.as_mut(),
-				"drive_jobs",
-				&job.tenant,
-				job.id,
-				[
-					("state", Expr::value("finished").into()),
-					(
-						"result",
-						Expr::value(serde_json::to_string(&result)?).into(),
-					),
-				],
-			)
-			.await?;
-			if matches!(result, db::Publication::Published { .. }) {
-				db::delete(
-					access.tx.as_mut(),
-					"drive_job_blobs",
-					&job.tenant,
-					db::col("job_id").eq(Expr::value(job.id)),
-				)
-				.await?;
-			}
-			Ok(Some(result))
-		}
+		})
 		.await;
-		let result = access.finish(result).await?;
-		lock.commit().await?;
-		Ok(result)
+		match result {
+			Err(error) if sweep::busy(&error) => Ok(None),
+			other => other,
+		}
 	})
 }
 
+async fn execute(store: &Store, owner: &mut Claim<'_>) -> Result<Value> {
+	let job = owner.job;
+	let scope = TenancyScope::tenant(&job.tenant)?;
+	let run = store
+		.pool
+		.atomic(&scope, async |tx| {
+			let run = RunInput::read_run(tx, job.run_id).await?;
+			check_run_fence(tx, job).await?;
+			Ok(run)
+		})
+		.await?;
+	let mut access = recheck(store, &run).await?;
+	let admission = authorize(&mut access, &run, job).await;
+	let node = match admission {
+		Ok(node) => node,
+		Err(error) => return access.finish(Err(error)).await,
+	};
+	if let Some(exchange) = &job.plan.exchange {
+		let result = async {
+			let publication = publish_exchange(&mut access, &run, owner, exchange, &node).await?;
+			if matches!(publication, db::Publication::Conflict { .. }) {
+				report_exchange_issue(store.deployment.as_str(), access.tx.as_mut(), job).await?;
+			}
+			owner.published(access.tx.as_mut(), publication).await
+		}
+		.await;
+		return access.finish(result).await;
+	}
+	let admission = async {
+		let staging = Staging::admit(store, &run, &mut access).await?;
+		let context = pod(store, &mut access, &run.metadata()).await?;
+		Ok((staging, context))
+	}
+	.await;
+	let (staging, context) = access.finish(admission).await?;
+	if context.runtime.execution_fence() != Some(source_fence(job)?) {
+		return Err(Error::Conflict(
+			"Drive source Task generation changed".into(),
+		));
+	}
+	let mut digests = BTreeSet::new();
+	let files: Vec<_> = job
+		.plan
+		.files
+		.iter()
+		.filter(|&file| digests.insert(file.sha256.as_str()))
+		.collect();
+	for batch in files.chunks(100) {
+		stage_batch(&staging, owner, &context, batch).await?;
+	}
+	let mut prepared = reconcile::prepare(&staging, owner).await?;
+	let mut access = recheck(store, &run).await?;
+	let result = publish_prepared(&mut access, &run, owner, &mut prepared).await;
+	access.finish(result).await
+}
+
+async fn authorize(access: &mut Access, run: &Run, job: &Job) -> Result<NodeName> {
+	let node = publishing_node(access, &run.metadata()).await?;
+	if job.run_id != run.id
+		|| job.task_id != run.task_id
+		|| job.tenant != access.identity.tenant
+		|| node.as_str() != job.plan.node
+		|| access.identity.subject != job.author
+	{
+		return Err(Error::Forbidden);
+	}
+	let (drive, grant) = db::drive(access, &node, false).await?;
+	if drive.id != job.drive_id
+		|| !grant.may_request_work
+		|| job
+			.plan
+			.changes
+			.iter()
+			.any(|change| !grant.authority().writes(change.path()))
+	{
+		return Err(Error::Forbidden);
+	}
+	Ok(node)
+}
+
+async fn publish_prepared(
+	access: &mut Access,
+	run: &Run,
+	owner: &Claim<'_>,
+	prepared: &mut reconcile::Prepared,
+) -> Result<Value> {
+	let job = owner.job;
+	let current_node = publishing_node(access, &run.metadata()).await?;
+	if current_node.as_str() != job.plan.node {
+		return Err(Error::Forbidden);
+	}
+	prepared.recheck_goal(access, run).await?;
+	check_run_fence(access.tx.as_mut(), job).await?;
+	lock_source(access.tx.as_mut(), job).await?;
+	let (drive, grant, mut evidence) =
+		dependencies::lock_and_validate(access, &current_node, &job.plan.dependencies).await?;
+	if drive.id != job.drive_id || grant.person != job.author || !grant.may_request_work {
+		return Err(Error::Forbidden);
+	}
+	owner.require(access.tx.as_mut()).await?;
+	prepared.revalidate(access, run, &drive, &grant).await?;
+	evidence.append(&mut prepared.evidence);
+	let mut result = db::publish_checked(
+		access.tx.native_mut(),
+		&drive,
+		&grant,
+		&prepared.base,
+		std::mem::take(&mut prepared.changes),
+		db::Provenance {
+			author: &job.author,
+			requester: &job.plan.requester,
+			task_id: Some(job.task_id),
+			run_id: Some(job.run_id),
+			operation_id: Some(job.id),
+		},
+		evidence,
+	)
+	.await?;
+	reconcile::describe_write_conflicts(access, &drive, &grant, job, &mut result).await?;
+	if matches!(result, db::Publication::Published { .. }) {
+		reconcile::save_keys(access.tx.as_mut(), &drive, &grant, &job.plan.csv_keys).await?;
+	}
+	owner.published(access.tx.as_mut(), result).await
+}
+
 async fn stage_batch(
-	store: &Store,
-	scope: &TenancyScope,
-	job: &Job,
+	staging: &Staging<'_>,
+	owner: &mut Claim<'_>,
 	context: &PodContext,
 	files: &[&ManifestFile],
 ) -> Result<()> {
-	// Each batch holds one ownership transaction. Share the Scratch staging
-	// admission limit so object reservation and sealing still have a connection.
-	let _slot = store
-		.scratch_upload_slots
-		.acquire()
-		.await
-		.map_err(|error| Error::Internal(error.to_string()))?;
-	let mut tx = store.scratch_upload_pool.begin(scope).await?;
+	let job = owner.job;
+	let store = staging.store;
+	let (_slot, mut tx) = owner.during(store, staging.begin()).await?;
 	let query = db::select("drive_job_blobs", &job.tenant)
 		.and_where(db::col("job_id").eq(Expr::value(job.id)))
 		.and_where(db::col("digest").is_in(files.iter().map(|file| file.sha256.as_str())))
@@ -1117,7 +1062,7 @@ async fn stage_batch(
 	if files.is_empty() {
 		return Ok(());
 	}
-	let mut query = db::select("core_blobs", &job.tenant)
+	let query = db::select("core_blobs", &job.tenant)
 		.and_where(db::col("digest").is_in(files.iter().map(|file| file.sha256.as_str())))
 		.to_owned();
 	let existing: BTreeSet<_> = db::rows::<Digest>(tx.as_mut(), &query)
@@ -1125,42 +1070,25 @@ async fn stage_batch(
 		.into_iter()
 		.map(|row| row.digest)
 		.collect();
-	let mut uploads = FuturesUnordered::new();
-	for file in files.iter().filter(|file| !existing.contains(&file.sha256)) {
-		let pending = store
-			.capabilities
-			.begin_object_for(&mut tx, &job.tenant, None, "drive", file.size, true)
-			.await?;
-		uploads.push(upload(context, file, pending));
-	}
-	let mut sealed = Vec::with_capacity(uploads.len());
-	while let Some(result) = uploads.next().await {
-		sealed.push(result?);
-	}
-	// Pin reused objects only when recording references. A collected digest can
-	// be uploaded on the next attempt without changing the publication plan.
-	query.lock(LockType::Share);
-	if db::rows::<Digest>(tx.as_mut(), &query).await?.len() != files.len() {
-		return Err(Error::Internal("A reused Drive blob was collected".into()));
-	}
-	db::insert_batch(
-		tx.as_mut(),
-		"drive_job_blobs",
-		["id", "tenant", "job_id", "digest"],
-		files
-			.iter()
-			.map(|file| {
-				[
-					Uuid::new_v4().into(),
-					job.tenant.clone().into(),
-					job.id.into(),
-					file.sha256.clone().into(),
-				]
-			})
-			.collect(),
-	)
-	.await?;
-	tx.commit().await?;
+	let sealed = owner
+		.during(store, async {
+			let mut uploads = FuturesUnordered::new();
+			for file in files.iter().filter(|file| !existing.contains(&file.sha256)) {
+				let pending = store
+					.capabilities
+					.begin_object_for(&mut tx, &job.tenant, None, "drive", file.size, true)
+					.await?;
+				uploads.push(upload(context, file, pending));
+			}
+			let mut sealed = Vec::with_capacity(uploads.len());
+			while let Some(result) = uploads.next().await {
+				sealed.push(result?);
+			}
+			Ok(sealed)
+		})
+		.await?;
+	let digests: Vec<_> = files.iter().map(|file| file.sha256.as_str()).collect();
+	staging.adopt(tx, owner, &digests).await?;
 	drop(sealed);
 	Ok(())
 }

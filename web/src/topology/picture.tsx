@@ -30,6 +30,7 @@ import {
   itemJoinParticipants,
   itemJudgmentState,
   latestEvidenceCheck,
+  queueWaitReason,
   resolveSelectedItem,
   resolveSelectedQueue,
   sortedItemHistory,
@@ -229,7 +230,7 @@ function WorkQueueItemDetails({
         </p>
         {item.wait_reason && (
           <p>
-            {t("wqWaitReason")}: {item.wait_reason}
+            {t("wqWaitReason")}: {queueWaitReason(t, item.wait_reason)}
           </p>
         )}
         {judgmentState?.status === "held" && (
@@ -325,7 +326,8 @@ function WorkQueueItemDetails({
                 )}
                 {participant.wait_reason && (
                   <span className="text-muted-foreground">
-                    {t("wqWaitReason")}: {participant.wait_reason}
+                    {t("wqWaitReason")}:{" "}
+                    {queueWaitReason(t, participant.wait_reason)}
                   </span>
                 )}
               </li>
@@ -356,7 +358,9 @@ function WorkQueueItemDetails({
                     <small>
                       {translateItemLabel(t, "wqStatus_", member.status)}
                     </small>
-                    {member.wait_reason && <span>{member.wait_reason}</span>}
+                    {member.wait_reason && (
+                      <span>{queueWaitReason(t, member.wait_reason)}</span>
+                    )}
                   </>
                 )
               );
@@ -783,7 +787,8 @@ export function TopologyPicture({
                     </div>
                     {item.wait_reason && (
                       <p className="text-muted-foreground">
-                        {t("wqWaitReason")}: {item.wait_reason}
+                        {t("wqWaitReason")}:{" "}
+                        {queueWaitReason(t, item.wait_reason)}
                       </p>
                     )}
                     {judgmentState?.status === "held" &&

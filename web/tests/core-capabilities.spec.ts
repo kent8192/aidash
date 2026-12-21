@@ -172,7 +172,6 @@ async function core(page: Page) {
               name: "Analyze",
               description: "Read the CSV",
               origin: "upload:analysis/SKILL.md",
-              digest: "skill-digest",
             },
           ],
           next_cursor: null,
@@ -577,6 +576,19 @@ test("progressive Skills and denied approval show actionable state", async ({
   await expect(
     page.getByText("print('must not execute')", { exact: true }),
   ).toBeVisible();
+  // A pinned Skill is selected by its ID alone; the panel never sends a digest (#1844).
+  expect(
+    calls
+      .filter((c) => /\/skills\/(load|read)$/.test(c.path))
+      .map((c) => c.body.skill_id),
+  ).toEqual(["direct-one", "direct-one"]);
+  expect(
+    calls.filter(
+      (c) =>
+        /\/skills\/(load|read)$/.test(c.path) &&
+        ("digest" in c.body || "expected_digest" in c.body),
+    ),
+  ).toHaveLength(0);
   expect(calls.filter((c) => /\/(shell|python)$/.test(c.path))).toHaveLength(0);
   await expect(
     page.getByText("Blocked: no eligible approver", { exact: false }),

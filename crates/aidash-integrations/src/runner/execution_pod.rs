@@ -1,6 +1,7 @@
-use super::{MAX_RUNNER_RESPONSE_BYTES, PriorPod, RunnerHttp};
+use super::{MAX_RUNNER_RESPONSE_BYTES, RunnerHttp};
 use aidash_application::ports::capabilities::execution_pod::*;
 use aidash_application::upstream::Service;
+use aidash_runner_protocol::task::{BackgroundEnded, OperationRequest, Stopped, Usage};
 use async_trait::async_trait;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -12,11 +13,11 @@ const STOP_POLL: Duration = Duration::from_millis(300);
 
 fn pod_timeout(path: &str, body: &Value) -> Duration {
 	let seconds = match path {
-		// The preview start waits 60 s (runner/execution_pod.py:2638).
+		// The preview start waits 60 s.
 		"/v2/previews/start" => 75,
-		// The stdio process starts within a 300 s window (runner/execution_pod.py:2498).
+		// The stdio process starts within a 300 s window.
 		"/v2/mcp/start" => 315,
-		// The Runner gives the exchange timeout + 10 s (runner/execution_pod.py:2535).
+		// The Runner gives the exchange timeout + 10 s.
 		"/v2/mcp/call" => body
 			.get("timeout_seconds")
 			.and_then(Value::as_u64)
@@ -26,17 +27,55 @@ fn pod_timeout(path: &str, body: &Value) -> Duration {
 		"/v2/browser/start" => 120,
 		"/v2/browser/call" => 180,
 		"/v2/browser/state" | "/v2/browser/stop" => 60,
-		// These routes share the 60 s stop loop (runner/execution_pod.py:2287).
+		// These routes share the 60 s stop loop.
 		"/v2/runs/stop" | "/v2/mcp/stop_run" | "/v2/runs/stop_sessions" | "/v2/python/stop" => 75,
-		// Python start/cell cover Kubernetes lookup via kube() (runner/control.py:420).
+		// Python start/cell cover Kubernetes lookup via kube().
 		"/v2/python/start" | "/v2/python/cell" => 60,
-		// Pod creation includes the 1800 s readiness wait (runner/execution_pod.py:1017, ADR 0113).
+		// Pod creation includes the 1800 s readiness wait (ADR 0113).
 		"/v2/layer/checkpoint" | "/v2/layer/prune" | "/v2/files/usage" => 1900,
 		path if path.starts_with("/v2/pods/") => 1900,
-		// The default covers the 45 s kube() deadline (runner/control.py:420).
+		// The default covers the 45 s kube() deadline.
 		_ => 60,
 	};
 	Duration::from_secs(seconds)
+}
+
+/// The typed error of a Runner refusal.
+fn refusal(
+	path: &str,
+	status: u16,
+	value: &Value,
+	fence: Option<&aidash_domain::scratch::execution_pod::ExecutionFence>,
+	trace: Option<crate::telemetry::TraceParent>,
+) -> ExecutionPodError {
+	let code = value
+		.get("code")
+		.and_then(Value::as_str)
+		.unwrap_or("invalid_error_response");
+	let message = value
+		.get("message")
+		.and_then(Value::as_str)
+		.unwrap_or("Runner returned an invalid error response");
+	tracing::Span::current().record("status", status);
+	let call = RunnerCall {
+		route: path.to_owned(),
+		status,
+		task_id: fence.map(|f| f.task_id.to_string()),
+		pod_id: fence.map(|f| f.pod_id.to_string()),
+		pod_generation: fence.map(|f| f.pod_generation.get()),
+		task_generation: fence.map(|f| f.task_generation.get()),
+		trace_id: trace.map(|trace| trace.trace_id),
+		detail: value
+			.get("detail")
+			.filter(|detail| !detail.is_null())
+			.cloned(),
+	};
+	tracing::debug!(code, %call, "Runner refused a request");
+	ExecutionPodError::Remote {
+		code: code.into(),
+		message: message.into(),
+		call: Some(Box::new(call)),
+	}
 }
 
 fn aggregate(path: &str, mut replies: Vec<Value>) -> Result<Value> {
@@ -115,10 +154,6 @@ impl RunnerHttp {
 
 	/// Allocated bytes of the admitted Scratch Space volume, while its Pod is running.
 	pub async fn scratch_bytes(&self, scratch_space_id: uuid::Uuid) -> Result<u64> {
-		#[derive(serde::Deserialize)]
-		struct Usage {
-			bytes: u64,
-		}
 		let usage: Usage = self
 			.pod_call(
 				"/v2/files/usage",
@@ -136,11 +171,7 @@ impl RunnerHttp {
 		operation_id: &str,
 		pod_uid: Option<&str>,
 	) -> Result<bool> {
-		#[derive(serde::Deserialize)]
-		struct Evidence {
-			ended: bool,
-		}
-		let evidence: Evidence = self
+		let evidence: BackgroundEnded = self
 			.pod_call(
 				"/v2/background/ended",
 				&json!({
@@ -154,12 +185,7 @@ impl RunnerHttp {
 
 	/// Fence future starts and wait for this Run's Python and stdio sessions to stop.
 	pub async fn stop_sessions(&self, scratch_space_id: &str, run_id: &str) -> Result<()> {
-		#[derive(serde::Deserialize)]
-		struct Confirmation {
-			#[serde(rename = "stopped")]
-			_stopped: Vec<String>,
-		}
-		let _: Confirmation = self
+		let _: Stopped = self
 			.pod_call(
 				"/v2/runs/stop_sessions",
 				&json!({
@@ -225,6 +251,22 @@ impl RunnerHttp {
 		body: &Value,
 		binding: &aidash_application::scratch::space_base::TaskPlacement,
 	) -> Result<impl Future<Output = Result<Value>> + use<'a>> {
+		let (route, body, deadline, fence) = self.placement_request(path, body, binding).await?;
+		Ok(async move { self.pod_http(&route, &body, deadline, Some(&fence)).await })
+	}
+
+	/// The route, body and wait limit of a call at `binding`'s placement.
+	async fn placement_request(
+		&self,
+		path: &str,
+		body: &Value,
+		binding: &aidash_application::scratch::space_base::TaskPlacement,
+	) -> Result<(
+		String,
+		Value,
+		Duration,
+		aidash_domain::scratch::execution_pod::ExecutionFence,
+	)> {
 		let deadline = pod_timeout(path, body);
 		let mut body = body.clone();
 		let fields = body
@@ -248,8 +290,6 @@ impl RunnerHttp {
 						| "/v2/runs/stop" | "/v2/runs/stop_sessions"
 						| "/v2/background/ended"
 						| "/v2/layer/checkpoint"
-						| "/v2/layer/prior"
-						| "/v2/layer/read" | "/v2/layer/manifest"
 						| "/v2/layer/release"
 						| "/v2/layer/prune"
 						| "/v2/layer/prune-chunk"
@@ -267,7 +307,6 @@ impl RunnerHttp {
 						| "/v2/layer/quiesce"
 						| "/v2/layer/prune"
 						| "/v2/layer/prune-chunk"
-						| "/v2/layer/prior"
 				) {
 					fields.insert(
 						"confirmed_layer_owner".into(),
@@ -293,8 +332,7 @@ impl RunnerHttp {
 			binding.fence.task_id,
 			path.trim_start_matches("/v2/")
 		);
-		let fence = binding.fence;
-		Ok(async move { self.pod_http(&route, &body, deadline, Some(&fence)).await })
+		Ok((route, body, deadline, binding.fence))
 	}
 
 	/// One Runner request inside its own `runner.call` span, whose context the
@@ -351,37 +389,45 @@ impl RunnerHttp {
 			}))
 		})??;
 		if !status.is_success() {
-			let code = value
-				.get("code")
-				.and_then(Value::as_str)
-				.unwrap_or("invalid_error_response");
-			let message = value
-				.get("message")
-				.and_then(Value::as_str)
-				.unwrap_or("Runner returned an invalid error response");
-			tracing::Span::current().record("status", status.as_u16());
-			let call = RunnerCall {
-				route: path.to_owned(),
-				status: status.as_u16(),
-				task_id: fence.map(|f| f.task_id.to_string()),
-				pod_id: fence.map(|f| f.pod_id.to_string()),
-				pod_generation: fence.map(|f| f.pod_generation.get()),
-				task_generation: fence.map(|f| f.task_generation.get()),
-				trace_id: trace.map(|trace| trace.trace_id),
-				detail: value
-					.get("detail")
-					.filter(|detail| !detail.is_null())
-					.cloned(),
-			};
-			tracing::debug!(code, %call, "Runner refused a request");
-			return Err(ExecutionPodError::Remote {
-				code: code.into(),
-				message: message.into(),
-				call: Some(Box::new(call)),
-			});
+			return Err(refusal(path, status.as_u16(), &value, fence, trace));
 		}
 		tracing::Span::current().record("status", status.as_u16());
 		Ok(value)
+	}
+
+	/// A call whose answer is a byte stream, such as a Task Layer snapshot
+	/// (#1731): only the response head has a wait limit.
+	async fn pod_stream(
+		&self,
+		path: &str,
+		body: &Value,
+		deadline: Duration,
+		fence: &aidash_domain::scratch::execution_pod::ExecutionFence,
+	) -> Result<aidash_application::ports::blob_store::BlobReader> {
+		use futures_util::TryStreamExt as _;
+		let client = self.tls.client(&self.endpoint).await?;
+		let trace = crate::telemetry::traceparent();
+		let response = tokio::time::timeout(deadline, async {
+			let mut request = client.post(format!("{}{path}", self.endpoint.trim_end_matches('/')));
+			if let Some(trace) = &trace {
+				request = request.header("traceparent", &trace.header);
+			}
+			request.json(&body).send().await.map_err(crate::http_error)
+		})
+		.await
+		.map_err(|_| {
+			aidash_application::Error::Port(Box::new(RunnerTimeout {
+				route: path.to_owned(),
+				seconds: deadline.as_secs(),
+			}))
+		})??;
+		let status = response.status();
+		if !status.is_success() {
+			let value = crate::response::json(response, MAX_RUNNER_RESPONSE_BYTES).await?;
+			return Err(refusal(path, status.as_u16(), &value, Some(fence), trace));
+		}
+		let stream = response.bytes_stream().map_err(std::io::Error::other);
+		Ok(Box::pin(tokio_util::io::StreamReader::new(stream)))
 	}
 	/// Stop a Background process through `path` and wait until the Runner shows
 	/// it ended: a stop route answers `stopping` as soon as it signals the
@@ -389,7 +435,12 @@ impl RunnerHttp {
 	/// state (a preview's hold, a plugin's data) while it may still run.
 	async fn stop_confirmed(&self, path: &str, operation_id: &str) -> Result<()> {
 		let mut reply: CommandResult = self
-			.pod_call(path, &json!({"operation_id":operation_id}))
+			.pod_call(
+				path,
+				&OperationRequest {
+					operation_id: operation_id.to_owned(),
+				},
+			)
 			.await?;
 		let deadline = tokio::time::Instant::now() + STOP_CONFIRMATION;
 		loop {
@@ -465,12 +516,32 @@ impl ExecutionPodRuntime for RunnerHttp {
 		}
 		Ok(receipt)
 	}
+	async fn started(&self) -> Result<bool> {
+		use aidash_application::scratch::space_base::PodStart;
+		let (Some(directory), Some(bound)) = (&self.directory, &self.placement) else {
+			return Ok(true);
+		};
+		match directory.pod_start(&bound.placement).await? {
+			PodStart::Running => Ok(true),
+			PodStart::Starting => Ok(false),
+			PodStart::Replaced => Err(ExecutionPodError::Remote {
+				code: ExecutionPodErrorCode::StaleGeneration,
+				message: "The Task Pod was replaced before it started".into(),
+				call: None,
+			}),
+		}
+	}
 	async fn execute(&self, request: &CommandRequest) -> Result<CommandResult> {
 		self.pod_call("/v2/commands/submit", request).await
 	}
 	async fn result(&self, operation_id: &str) -> Result<CommandResult> {
-		self.pod_call("/v2/commands/result", &json!({"operation_id":operation_id}))
-			.await
+		self.pod_call(
+			"/v2/commands/result",
+			&OperationRequest {
+				operation_id: operation_id.to_owned(),
+			},
+		)
+		.await
 	}
 	async fn refuse_command(
 		&self,
@@ -493,8 +564,13 @@ impl ExecutionPodRuntime for RunnerHttp {
 		.await
 	}
 	async fn stop_command(&self, operation_id: &str) -> Result<CommandResult> {
-		self.pod_call("/v2/commands/stop", &json!({"operation_id":operation_id}))
-			.await
+		self.pod_call(
+			"/v2/commands/stop",
+			&OperationRequest {
+				operation_id: operation_id.to_owned(),
+			},
+		)
+		.await
 	}
 	async fn backgrounds(&self, scratch_space_id: &str) -> Result<BackgroundProcesses> {
 		self.pod_call(
@@ -504,8 +580,13 @@ impl ExecutionPodRuntime for RunnerHttp {
 		.await
 	}
 	async fn stop_background(&self, operation_id: &str) -> Result<CommandResult> {
-		self.pod_call("/v2/background/stop", &json!({"operation_id":operation_id}))
-			.await
+		self.pod_call(
+			"/v2/background/stop",
+			&OperationRequest {
+				operation_id: operation_id.to_owned(),
+			},
+		)
+		.await
 	}
 	async fn python_start(&self, request: &PythonStartRequest) -> Result<PythonSession> {
 		self.pod_call("/v2/python/start", request).await
@@ -516,10 +597,6 @@ impl ExecutionPodRuntime for RunnerHttp {
 		run_id: &str,
 		reason: RunStopReason,
 	) -> Result<Vec<String>> {
-		#[derive(serde::Deserialize)]
-		struct Stopped {
-			stopped: Vec<String>,
-		}
 		let result: Stopped = self
 			.pod_call(
 				"/v2/runs/stop",
@@ -715,21 +792,53 @@ impl RunnerHttp {
 	}
 }
 
+/// The Runner's answer about a Thread wipe on one Task Layer volume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+pub struct ThreadWipeStatus {
+	/// The volume exists and carries this ticket's wipe receipt.
+	pub wiped: bool,
+	pub volume: VolumePresence,
+}
+
+/// Whether the Task Layer's volume exists. An absent volume proves nothing
+/// about a wipe: a stored copy of the Layer may still hold the files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumePresence {
+	Present,
+	Absent,
+}
+
+/// A conditional clear is valid only for this exact volume and prior
+/// receipt. A missing precondition on a present volume is a legacy reply.
+#[derive(serde::Deserialize)]
+pub struct ThreadWipeProbe {
+	#[serde(flatten)]
+	pub status: ThreadWipeStatus,
+	pub precondition: Option<ThreadWipePrecondition>,
+}
+
+#[derive(serde::Deserialize)]
+pub struct ThreadWipePrecondition {
+	pub claim_uid: String,
+	pub receipt: Option<String>,
+}
+
 impl RunnerHttp {
-	pub async fn thread_wipe_confirmed(
+	pub async fn thread_wipe_probe(
 		&self,
 		binding: &aidash_application::scratch::space_base::TaskPlacement,
 		thread: uuid::Uuid,
 		ticket: &str,
-	) -> Result<bool> {
+	) -> Result<ThreadWipeProbe> {
 		let reply = self
 			.at_placement(
 				"/v2/files/clear-status",
-				&json!({"thread_id": thread, "wipe_ticket": ticket}),
+				&json!({"thread_id": thread, "wipe_ticket": ticket, "include_precondition": true}),
 				binding,
 			)
 			.await?;
-		reply.as_bool().ok_or_else(|| {
+		serde_json::from_value(reply).map_err(|_| {
 			aidash_application::Error::upstream(
 				Service::Runner,
 				"call Runner",
@@ -744,43 +853,17 @@ impl RunnerHttp {
 		settings: &ExecutionPodSettings,
 		thread: uuid::Uuid,
 		ticket: &str,
+		expected: &ThreadWipePrecondition,
 	) -> Result<()> {
 		self.pod_effect(
 			"/v2/files/clear-thread",
-			&json!({"settings":settings,"thread_id":thread,"wipe_ticket":ticket}),
-			"cleared",
-		)
-		.await
-	}
-
-	/// Checkpoint operations address the original Pod and Task generations throughout.
-	pub async fn checkpoint(
-		&self,
-		binding: &aidash_application::scratch::space_base::TaskPlacement,
-		stint: uuid::Uuid,
-		base: uuid::Uuid,
-		inherited: Option<uuid::Uuid>,
-	) -> Result<Value> {
-		self.at_placement(
-			"/v2/layer/checkpoint",
 			&json!({
-				"stint_id":stint, "versions":{"base":base,"inherited":inherited}
+				"settings": settings, "thread_id": thread,
+				"wipe_ticket": {
+					"ticket": ticket, "claim_uid": expected.claim_uid, "receipt": expected.receipt,
+				},
 			}),
-			binding,
-		)
-		.await
-	}
-
-	/// Inspect both sidecars even if the PVC vanished. Never start a reader.
-	pub async fn inspect_checkpoint(
-		&self,
-		binding: &aidash_application::scratch::space_base::TaskPlacement,
-		stint: uuid::Uuid,
-	) -> Result<Value> {
-		self.at_placement(
-			"/v2/layer/checkpoint",
-			&json!({"stint_id":stint,"inspect_only":true}),
-			binding,
+			"cleared",
 		)
 		.await
 	}
@@ -846,184 +929,41 @@ impl RunnerHttp {
 		Ok(reply["quiescent"] == true)
 	}
 
-	pub async fn layer_snapshot(
+	/// A Task Layer lifecycle command at the Task's placement (#1731 contract:
+	/// `ensure`, `stop` and `delete` of `/v3/tasks/{task}/pods/` and
+	/// `/v3/tasks/{task}/layer/release`). The binding carries the generations
+	/// the command is about and the placement and capacity the server holds.
+	pub async fn lifecycle_call(
 		&self,
+		path: &str,
+		body: &Value,
 		binding: &aidash_application::scratch::space_base::TaskPlacement,
-		snapshot: uuid::Uuid,
 	) -> Result<Value> {
-		let body = json!({"stint_id":snapshot, "snapshot":true});
-		let result = self
-			.at_placement("/v2/layer/checkpoint", &body, binding)
-			.await;
-		if matches!(
-			&result,
-			Err(ExecutionPodError::Remote {
-				code: ExecutionPodErrorCode::StaleGeneration,
-				..
-			})
-		) {
-			// The offline reader may take a lease interval to schedule. Revalidate the
-			// same placement and resume that exact reader instead of leaving it behind.
-			return self
-				.at_placement("/v2/layer/checkpoint", &body, binding)
-				.await;
-		}
-		result
+		self.at_placement(path, body, binding).await
 	}
 
-	pub async fn layer_manifest(
-		&self,
-		binding: &aidash_application::scratch::space_base::TaskPlacement,
-		snapshot: uuid::Uuid,
-		offset: u64,
-	) -> Result<Value> {
-		self.at_placement(
-			"/v2/layer/manifest",
-			&json!({"stint_id":snapshot, "offset":offset}),
-			binding,
-		)
-		.await
-	}
-
-	pub async fn checkpoint_chunk(
-		&self,
-		binding: &aidash_application::scratch::space_base::TaskPlacement,
-		stint: uuid::Uuid,
-		offset: u64,
-	) -> Result<Vec<u8>> {
-		self.layer_chunk(binding, stint, offset, 1 << 20).await
-	}
-
-	pub async fn layer_chunk(
-		&self,
-		binding: &aidash_application::scratch::space_base::TaskPlacement,
-		stint: uuid::Uuid,
-		offset: u64,
-		limit: u64,
-	) -> Result<Vec<u8>> {
-		self.read_capture(binding, stint, offset, limit, false)
+	/// `EnsurePod` at the bound placement (#1731): once the Space Base reached
+	/// the Runner, ask for the incarnation the body names.
+	pub async fn ensure_at_placement(&self, body: &Value) -> Result<Value> {
+		self.stage_base().await?;
+		let bound = self.placement.as_ref().ok_or_else(|| {
+			aidash_application::Error::Invalid("an EnsurePod needs a placement".into())
+		})?;
+		self.at_placement("/v2/pods/ensure", body, &bound.placement)
 			.await
 	}
 
-	pub async fn marker_chunk(
+	/// Take a snapshot of the Task Layer's volume: the response body is the
+	/// archive, streamed without staging on the Runner (#1731).
+	pub async fn snapshot_stream(
 		&self,
+		body: &Value,
 		binding: &aidash_application::scratch::space_base::TaskPlacement,
-		stint: uuid::Uuid,
-		offset: u64,
-	) -> Result<Vec<u8>> {
-		self.read_capture(binding, stint, offset, 1 << 20, true)
-			.await
-	}
-
-	async fn read_capture(
-		&self,
-		binding: &aidash_application::scratch::space_base::TaskPlacement,
-		stint: uuid::Uuid,
-		offset: u64,
-		limit: u64,
-		marker: bool,
-	) -> Result<Vec<u8>> {
-		use base64::{Engine as _, engine::general_purpose::STANDARD};
-		let r = self
-			.at_placement(
-				"/v2/layer/read",
-				&json!({"stint_id":stint,"offset":offset,"limit":limit,"marker":marker}),
-				binding,
-			)
+	) -> Result<aidash_application::ports::blob_store::BlobReader> {
+		let (route, body, deadline, fence) = self
+			.placement_request("/v2/layer/checkpoint", body, binding)
 			.await?;
-		STANDARD
-			.decode(r["data"].as_str().ok_or_else(|| {
-				aidash_application::Error::upstream(
-					Service::Runner,
-					"call Runner",
-					"missing checkpoint bytes",
-				)
-			})?)
-			.map_err(|_| {
-				aidash_application::Error::upstream(
-					Service::Runner,
-					"call Runner",
-					"invalid checkpoint encoding",
-				)
-				.into()
-			})
-	}
-
-	/// Inspect a replaced Pod's Runner archive of the same Task Layer (#1710).
-	/// The Runner answers `{"pod":"absent"}` when that Pod's folder is gone.
-	pub async fn inspect_prior_checkpoint(
-		&self,
-		binding: &aidash_application::scratch::space_base::TaskPlacement,
-		prior: PriorPod,
-		stint: uuid::Uuid,
-	) -> Result<Value> {
-		self.at_placement(
-			"/v2/layer/prior",
-			&json!({"action":"inspect","pod_id":prior.pod_id,"pod_generation":prior.pod_generation,"stint_id":stint}),
-			binding,
-		)
-		.await
-	}
-
-	/// One chunk of a replaced Pod's archive or its marker (#1710).
-	pub async fn prior_chunk(
-		&self,
-		binding: &aidash_application::scratch::space_base::TaskPlacement,
-		prior: PriorPod,
-		stint: uuid::Uuid,
-		offset: u64,
-		marker: bool,
-	) -> Result<Vec<u8>> {
-		use base64::{Engine as _, engine::general_purpose::STANDARD};
-		let r = self
-			.at_placement(
-				"/v2/layer/prior",
-				&json!({"action":"read","pod_id":prior.pod_id,"pod_generation":prior.pod_generation,"stint_id":stint,"offset":offset,"limit":1 << 20,"marker":marker}),
-				binding,
-			)
-			.await?;
-		let invalid = |detail: &str| -> ExecutionPodError {
-			aidash_application::Error::upstream(Service::Runner, "call Runner", detail).into()
-		};
-		STANDARD
-			.decode(
-				r["data"]
-					.as_str()
-					.ok_or_else(|| invalid("missing checkpoint bytes"))?,
-			)
-			.map_err(|_| invalid("invalid checkpoint encoding"))
-	}
-
-	pub async fn release_checkpoint(
-		&self,
-		binding: &aidash_application::scratch::space_base::TaskPlacement,
-		stint: uuid::Uuid,
-	) -> Result<()> {
-		self.prepare_checkpoint_release(binding, stint).await?.await
-	}
-
-	/// Validate the cleanup lease while the placement is still visible.
-	/// Poll the returned request only after committing the saved Layer.
-	pub async fn prepare_checkpoint_release<'a>(
-		&'a self,
-		binding: &aidash_application::scratch::space_base::TaskPlacement,
-		stint: uuid::Uuid,
-	) -> Result<impl Future<Output = Result<()>> + use<'a>> {
-		let request = self
-			.prepare_at_placement("/v2/layer/release", &json!({"stint_id":stint}), binding)
-			.await?;
-		Ok(async move {
-			let r = request.await?;
-			if r["released"] != true {
-				return Err(aidash_application::Error::upstream(
-					Service::Runner,
-					"call Runner",
-					"checkpoint cleanup unconfirmed",
-				)
-				.into());
-			}
-			Ok(())
-		})
+		self.pod_stream(&route, &body, deadline, &fence).await
 	}
 }
 
@@ -1072,3 +1012,6 @@ mod timeout_tests {
 		}
 	}
 }
+
+#[cfg(test)]
+mod contracts;

@@ -63,6 +63,7 @@ fn read(context: &mut Context, selection: ModelMedia) {
 	let epoch = context.history.len() as i64 + 1;
 	let id = format!("read-{epoch}");
 	let (tool, parts) = match &selection {
+		ModelMedia::PageImage(_) => ("file_read", Vec::new()),
 		ModelMedia::ScratchImage(image) => (
 			"file_read",
 			vec![ContentPart::Text(format!(
@@ -109,23 +110,40 @@ async fn infer_with_backend(
 	selections: &[ModelMedia],
 	backend: Backend,
 ) -> Result<Value> {
-	let mut batch =
-		resolve_model_input_media(&backend, Some(&backend), selections, &[], 128000, model).await?;
+	let (request, _) = prepare_media(context, model, selections, backend).await?;
+	Ok(request.input_body())
+}
+
+async fn prepare_media(
+	context: &mut Context,
+	model: &ModelConfig,
+	selections: &[ModelMedia],
+	backend: Backend,
+) -> Result<(ModelRequest, media_history::Replay)> {
+	let mut batch = resolve_model_input_media(
+		&backend,
+		Some(&backend),
+		selections,
+		&[],
+		model.context_window,
+		model,
+	)
+	.await?;
 	let mut request = ModelRequest {
 		context: ModelContext::Native(native_context(context, &Value::Null)),
 		..Default::default()
 	};
 	let pending = media_history::bind_new(context, selections, &mut batch, &mut request);
-	media_history::replay(
+	let replay = media_history::replay(
 		context,
 		Some(&backend),
 		model,
 		&pending,
-		128000,
+		model.context_window,
 		&mut request,
 	)
 	.await?;
-	Ok(request.input_body())
+	Ok((request, replay))
 }
 
 fn after_read<'a>(body: &'a Value, id: &str) -> &'a [Value] {
@@ -408,4 +426,341 @@ async fn same_named_human_attachments_keep_their_run_message_labels() {
 	assert_eq!(expected.len(), 4);
 	assert_ne!(expected[1], expected[3]);
 	assert_eq!(pairs(&replay), expected);
+}
+
+#[rstest]
+#[case::one(aidash_domain::projection::rollout::ImageCap::One, 512_000, 1)]
+#[case::two(aidash_domain::projection::rollout::ImageCap::Two, 512_000, 2)]
+#[case::four(aidash_domain::projection::rollout::ImageCap::Four, 512_000, 4)]
+#[case::eight(aidash_domain::projection::rollout::ImageCap::Eight, 512_000, 8)]
+#[case::token_bound_four(aidash_domain::projection::rollout::ImageCap::Four, 128_000, 2)]
+#[case::token_bound_eight(aidash_domain::projection::rollout::ImageCap::Eight, 128_000, 2)]
+#[tokio::test]
+async fn recent_image_limit_only_charges_older_selections(
+	#[case] cap: aidash_domain::projection::rollout::ImageCap,
+	#[case] window: usize,
+	#[case] retained: usize,
+) {
+	use aidash_domain::projection::rollout::{Features, Pin};
+	let mut context = Context {
+		native_revision: ProjectionVersion::NativeV4,
+		cache_pin: Some(Pin {
+			features: Features {
+				images: Some(cap),
+				..Default::default()
+			},
+			task_state: false,
+			salt_version: 1,
+		}),
+		..Default::default()
+	};
+	// Each image reserves 4096+ tokens plus its label and framing. In
+	// the smaller window the ten-percent limit binds before the count.
+	let mut route = model();
+	route.context_window = window;
+	for n in 0..retained + 2 {
+		read(&mut context, attachment(10 + n as u128));
+	}
+	let last = attachment(11 + retained as u128);
+	let body = inference(&mut context, &route, &[last], resolve)
+		.await
+		.unwrap();
+	let images = |v: &Value| v.to_string().matches("\"type\":\"image_url\"").count();
+	assert_eq!(images(&body), retained + 1);
+	assert_eq!(
+		after_read(&body, &format!("read-{}", 2 * retained + 3))[1]["type"],
+		"image_url"
+	);
+	let revoked = inference(&mut context, &route, &[], |_| Err(Error::Forbidden))
+		.await
+		.unwrap();
+	assert_eq!(images(&revoked), 0);
+	assert!(!revoked.to_string().contains("base64,"));
+}
+
+fn page_input(page: u32) -> (ModelMedia, ContentPart) {
+	use aidash_domain::{media::PageImageSelection, provider::EncodedImageBuilder};
+	let mut png = EncodedImageBuilder::new("image/png").unwrap();
+	png.push(b"\x89PNG\r\n\x1a\n").unwrap();
+	png.push(&page.to_be_bytes()).unwrap();
+	let part = png.finish().unwrap();
+	let ContentPart::EncodedImage { sha256, .. } = &part else {
+		unreachable!()
+	};
+	let selection = ModelMedia::PageImage(PageImageSelection {
+		visual: None,
+
+		page_image: sha256.clone(),
+		page,
+		origin: aidash_domain::media::PageImageOrigin::Drive {
+			node: "able-oak-abcd1234".into(),
+			path: "input/book.pdf".into(),
+			entry_id: Uuid::from_u128(7),
+		},
+		source_digest: "a".repeat(64),
+	});
+	(selection, part)
+}
+
+fn resolve_page(selections: &[ModelMedia]) -> Result<Vec<ContentPart>> {
+	let [ModelMedia::PageImage(page)] = selections else {
+		unreachable!()
+	};
+	let (version, part) = page_input(page.page);
+	if selections[0] != version {
+		return Err(Error::Forbidden);
+	}
+	Ok(vec![
+		ContentPart::Text(format!(
+			"Page {} of {}",
+			page.page,
+			page.origin.source_ref()
+		)),
+		part,
+	])
+}
+
+// A sliding cap rewrites an early item on every subsequent page. Count
+// actual changes in the encoded message array, including a worker restart.
+#[rstest::rstest]
+#[case::one("1", 512_000, 1, 23)]
+#[case::two("2", 512_000, 2, 22)]
+#[case::four("4", 512_000, 4, 10)]
+#[case::eight("8", 512_000, 8, 6)]
+#[case::three_fit_under_the_token_budget("4", 160_000, 3, 11)]
+#[case::token_limited("8", 128_000, 2, 22)]
+#[tokio::test]
+async fn sequential_pages_limit_prefix_rewrites_without_exceeding_the_image_budget(
+	#[case] cap: &str,
+	#[case] window: usize,
+	#[case] limit: usize,
+	#[case] batched_rewrites: usize,
+) {
+	let mut route = model();
+	route.context_window = window;
+	for batched in [false, true] {
+		let mut features = json!({"images":cap, "rendering":true});
+		if batched {
+			features["batch_image_eviction"] = json!(true);
+		}
+		let mut context = Context {
+			native_revision: ProjectionVersion::NativeV5,
+			cache_pin: Some(
+				serde_json::from_value(json!({
+					"features": features, "salt_version": 1,
+				}))
+				.unwrap(),
+			),
+			..Default::default()
+		};
+		let mut previous = vec![];
+		let mut rewrites = 0;
+		for page in 1..=25 {
+			if page == 13 {
+				context = serde_json::from_value(json!(context)).unwrap();
+			}
+			let (selection, _) = page_input(page);
+			read(&mut context, selection.clone());
+			let backend = fixture_with(|s| s.media_resolver = Some(resolve_page)).backend;
+			let (request, replay) = prepare_media(&mut context, &route, &[selection], backend)
+				.await
+				.unwrap();
+			let delivered = media_history::accepted_page_images(&request)
+				.into_iter()
+				.map(|value| value.page)
+				.collect::<Vec<_>>();
+			assert!(delivered.len() <= limit + 1);
+			assert!(delivered.len() >= if page > 1 { 2 } else { 1 });
+			assert_eq!(
+				delivered,
+				(page + 1 - delivered.len() as u32..=page).collect::<Vec<_>>()
+			);
+			let messages = request.input_body()["messages"].as_array().unwrap().clone();
+			let rewritten = !messages.starts_with(&previous);
+			assert_eq!(
+				rewritten,
+				context.media_replay.left_out_through != replay.state.left_out_through,
+				"page {page}"
+			);
+			rewrites += usize::from(rewritten);
+			previous = messages;
+			context.media_replay = replay.state;
+		}
+		assert_eq!(
+			rewrites,
+			if batched {
+				batched_rewrites
+			} else {
+				24 - limit
+			}
+		);
+		let revoked = inference(&mut context, &route, &[], |_| Err(Error::Forbidden))
+			.await
+			.unwrap();
+		assert!(!revoked.to_string().contains("base64,"));
+	}
+}
+
+#[tokio::test]
+async fn a_batch_at_the_image_cap_leaves_intervening_audio_in_place() {
+	use aidash_domain::projection::rollout::{Features, ImageCap, Pin};
+	let mut context = Context {
+		native_revision: ProjectionVersion::NativeV4,
+		cache_pin: Some(Pin {
+			features: Features {
+				images: Some(ImageCap::Four),
+				batch_image_eviction: true,
+				..Default::default()
+			},
+			task_state: false,
+			salt_version: 1,
+		}),
+		..Default::default()
+	};
+	let mut route = model();
+	route.context_window = 512_000;
+	for id in [10, 1, 11, 12, 13, 14] {
+		read(&mut context, attachment(id));
+	}
+	let body = inference(&mut context, &route, &[], resolve).await.unwrap();
+	assert_eq!(after_read(&body, "read-1").len(), 1);
+	assert_eq!(
+		after_read(&body, "read-3")[1]["input_audio"]["format"],
+		"wav"
+	);
+	assert_eq!(
+		body.to_string().matches("\"type\":\"image_url\"").count(),
+		4
+	);
+}
+
+#[tokio::test]
+async fn cache_image_pilot_compacts_pages_keeps_notes_and_rechecks_the_original_version() {
+	use aidash_domain::projection::rollout::{Features, ImageCap, Pin};
+	let mut context = Context {
+		native_revision: ProjectionVersion::NativeV5,
+		cache_pin: Some(Pin {
+			features: Features {
+				rendering: true,
+				images: Some(ImageCap::Four),
+				..Default::default()
+			},
+			task_state: false,
+			salt_version: 1,
+		}),
+		..Default::default()
+	};
+	let (page1, _) = page_input(1);
+	let (page2, _) = page_input(2);
+	read(&mut context, page1.clone());
+	let first = inference(
+		&mut context,
+		&model(),
+		std::slice::from_ref(&page1),
+		resolve_page,
+	)
+	.await
+	.unwrap();
+	read(&mut context, page2.clone());
+	let second = inference(&mut context, &model(), &[page2], resolve_page)
+		.await
+		.unwrap();
+	let first_pixels = &after_read(&first, "read-1")[1];
+	assert_eq!(after_read(&first, "read-1"), after_read(&second, "read-1"));
+	assert_ne!(first_pixels, &after_read(&second, "read-3")[1]);
+	context.push(ContextEvent::Assistant {
+		epoch: 5,
+		calls: vec![],
+		reasoning: None,
+		provider_activity: vec![],
+		text: "Note for page 2: the table continues from page 1.".into(),
+	});
+
+	let mut small = model();
+	small.context_window = 1_000;
+	let backend = fixture_with(|s| s.media_resolver = Some(resolve_page)).backend;
+	let mut request = ModelRequest {
+		context: ModelContext::Native(native_context(&context, &Value::Null)),
+		..Default::default()
+	};
+	let replay = media_history::replay(
+		&context,
+		Some(&backend),
+		&small,
+		&Default::default(),
+		small.context_window,
+		&mut request,
+	)
+	.await
+	.unwrap();
+	assert!(media_history::accepted_page_images(&request).is_empty());
+	assert!(replay.state.left_out_through.is_some());
+	context.media_replay = replay.state;
+	let mut context: Context = serde_json::from_value(json!(context)).unwrap();
+	// A larger window alone must never put old pixels back on the wire.
+	let compacted = inference(&mut context, &model(), &[], |_| {
+		panic!("a compacted source must not be reread")
+	})
+	.await
+	.unwrap();
+	for (id, page) in [("read-1", 1), ("read-3", 2)] {
+		let omission = after_read(&compacted, id);
+		assert_eq!(omission.len(), 1);
+		let label = omission[0]["text"].as_str().unwrap();
+		assert!(label.contains(&format!(
+			"Page {page} of Drive able-oak-abcd1234:input/book.pdf"
+		)));
+		assert!(label.contains("read the page again"));
+	}
+	assert!(compacted.to_string().contains("Note for page 2"));
+	assert!(!compacted.to_string().contains("base64,"));
+	read(&mut context, page1.clone());
+	let denied = inference(&mut context, &model(), std::slice::from_ref(&page1), |_| {
+		Err(Error::Forbidden)
+	})
+	.await;
+	assert!(matches!(denied, Err(Error::Forbidden)));
+	let reread = inference(&mut context, &model(), &[page1], resolve_page)
+		.await
+		.unwrap();
+	assert_eq!(&after_read(&reread, "read-6")[1], first_pixels);
+	assert_eq!(reread.to_string().matches("base64,").count(), 1);
+	let revoked = inference(&mut context, &model(), &[], |_| Err(Error::Forbidden))
+		.await
+		.unwrap();
+	assert!(!revoked.to_string().contains("base64,"));
+	assert!(
+		after_read(&revoked, "read-6")[0]["text"]
+			.as_str()
+			.unwrap()
+			.contains("no longer available")
+	);
+}
+
+#[tokio::test]
+async fn a_missing_image_source_changes_the_authorization_boundary() {
+	let mut context = Context::default();
+	read(&mut context, attachment(2));
+	let backend = fixture_with(|state| {
+		state.media_resolver = Some(|_| Err(Error::NotFound("expired version".into())));
+	})
+	.backend;
+	let mut request = ModelRequest {
+		context: ModelContext::Native(native_context(&context, &Value::Null)),
+		..Default::default()
+	};
+	let route = model();
+	let report = media_history::replay(
+		&context,
+		Some(&backend),
+		&route,
+		&Default::default(),
+		route.context_window,
+		&mut request,
+	)
+	.await
+	.unwrap();
+	assert!(!request.input_body().to_string().contains("base64,"));
+	assert_eq!(report.omissions.unavailable.len(), 1);
+	assert!(report.omissions.unsupported.is_empty());
 }

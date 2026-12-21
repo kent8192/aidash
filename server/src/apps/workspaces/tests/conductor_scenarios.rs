@@ -24,12 +24,16 @@ mod duty_handoff;
 mod playbook_authoring;
 #[path = "conductor_e2e/playbooks.rs"]
 mod playbooks;
+#[path = "conductor_e2e/run_inputs.rs"]
+mod run_inputs;
 #[path = "conductor_e2e/scaling.rs"]
 mod scaling;
 #[path = "conductor_e2e/stop_recovery.rs"]
 mod stop_recovery;
 #[path = "conductor_e2e/topology.rs"]
 mod topology;
+#[path = "conductor_e2e/unconfirmed_plan_reads.rs"]
+mod unconfirmed_plan_reads;
 #[path = "conductor_e2e/work_queue_external_recovery.rs"]
 mod work_queue_external_recovery;
 #[path = "conductor_e2e/work_queue_items.rs"]
@@ -604,7 +608,7 @@ impl Scenario {
 				!run.phase().is_terminal(),
 				"{:?}: {:?}",
 				run.phase(),
-				run.error
+				run.causes
 			);
 			tick(&worker).await;
 		}
@@ -675,6 +679,10 @@ impl Scenario {
 	}
 	/// A migrated Run keeps the declaration and tool closure of its own release.
 	async fn pin_conductor(&self, version: &str) {
+		self.pin_conductor_tools(version, None).await;
+	}
+
+	async fn pin_conductor_tools(&self, version: &str, goal_version: Option<&str>) {
 		use aidash_application::{
 			ports::registry::DefinitionLookup,
 			registry::bindings::{catalog::LookupCatalog, resolve_with_model},
@@ -715,7 +723,17 @@ impl Scenario {
 		assert_eq!(agent.id, aidash_domain::tool::conductor::ID);
 		agent.version = version.into();
 		let mut lookup = Lookup(&self.runtime.registry);
-		let entry = lookup.definition(&agent.id, version).await.unwrap();
+		let mut entry = lookup.definition(&agent.id, version).await.unwrap();
+		if let Some(pin) = goal_version {
+			let goal = entry.config["bindings"]
+				.as_array_mut()
+				.unwrap()
+				.iter_mut()
+				.find(|binding| binding["target"]["id"] == "aidash.goal_propose")
+				.unwrap();
+			goal["target"]["version"] = json!(pin);
+			entry.normalize_agent(store.deployment.as_str()).unwrap();
+		}
 		let snapshot = resolve_with_model(
 			&mut LookupCatalog {
 				definitions: &mut lookup,
@@ -751,6 +769,18 @@ impl Scenario {
 			aidash_server::database::scope::begin_fixture_deployment(store.pool.fixture_driver())
 				.await
 				.unwrap();
+		if goal_version.is_some() {
+			// Use Recheck compares the historical pin with the Catalog definition.
+			let historical = Query::update()
+				.table(Alias::new("registry"))
+				.value(Alias::new("metadata"), json!(entry))
+				.and_where(Expr::col(Alias::new("tenant")).eq("acme"))
+				.and_where(Expr::col(Alias::new("id")).eq(entry.id.clone()))
+				.and_where(Expr::col(Alias::new("version")).eq(version.to_owned()))
+				.to_string(PostgresQueryBuilder);
+			let changed = sqlx::query(&historical).execute(&mut *tx).await.unwrap();
+			assert_eq!(changed.rows_affected(), 1);
+		}
 		for statement in [delegation, claim, update] {
 			let changed = sqlx::query(&statement).execute(&mut *tx).await.unwrap();
 			assert_eq!(changed.rows_affected(), 1);
@@ -2619,7 +2649,7 @@ async fn node_handoff_requires_both_sides_and_keeps_the_receivers_card_private(
 				!receiving.phase().is_terminal(),
 				"the asking member receives the Node's final result: {:?}, {:?}, inbox {inbox:?}",
 				receiving.phase(),
-				receiving.error,
+				receiving.causes,
 			);
 			// Completion can make several sequential peer requests in one step.
 			// Other coverage tests can keep the runner busy during those requests,
@@ -5900,7 +5930,7 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 			panic!(
 				"the first worker's command never ran: {state:?} {:?} {last:?} {:?}",
 				run.phase(),
-				run.error
+				run.causes
 			);
 		}
 		tick(&worker).await;
@@ -5953,7 +5983,7 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(
 			!run.phase().is_terminal(),
 			"{:?}: {:?}",
 			run.phase(),
-			run.error
+			run.causes
 		);
 		assert!(
 			tokio::time::Instant::now() < deadline,

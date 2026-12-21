@@ -616,7 +616,24 @@ fn the_first_playbook_conductor_keeps_its_node_only_topology_schemas() {
 			(conductor::ASK_VERIFICATION_VERSION, "1.2.0", true),
 			(conductor::MIGRATION_VERSION, latest, true),
 			(conductor::SETTLEMENT_VERSION, latest, true),
-			(conductor::VERSION, latest, true),
+			(
+				conductor::MEDIA_EVIDENCE_VERSION,
+				if name == "task_plan_apply" {
+					"1.3.0"
+				} else {
+					"1.4.0"
+				},
+				true,
+			),
+			(
+				conductor::VERSION,
+				if name == "task_plan_apply" {
+					"1.3.0"
+				} else {
+					"1.4.0"
+				},
+				true,
+			),
 		] {
 			let conductor = &declarations[&format!("{}@{version}", conductor::ID)];
 			let binding = conductor.config["bindings"]
@@ -632,11 +649,12 @@ fn the_first_playbook_conductor_keeps_its_node_only_topology_schemas() {
 				&& matches!(
 					version,
 					conductor::VERSION
+						| conductor::MEDIA_EVIDENCE_VERSION
 						| conductor::SETTLEMENT_VERSION
 						| conductor::MIGRATION_VERSION
 				) {
 				assert!(entry.description["en"].contains("topology_check ($defs.Topology)"));
-				&declarations["aidash.topology_check@1.3.0"].description["en"]
+				&declarations[&format!("aidash.topology_check@{expected}")].description["en"]
 			} else {
 				&entry.description["en"]
 			};
@@ -698,6 +716,12 @@ fn playbook_versions_are_optional_only_in_the_new_registry_tools() {
 		),
 		(
 			conductor::SETTLEMENT_VERSION,
+			"1.1.0",
+			"1.3.0",
+			json!(["id"]),
+		),
+		(
+			conductor::MEDIA_EVIDENCE_VERSION,
 			"1.1.0",
 			"1.3.0",
 			json!(["id"]),
@@ -1774,17 +1798,19 @@ async fn topology_migration_tools_bump_to_1_3_0_and_preserve_prior_pinned_declar
 		.await
 		.unwrap();
 	assert!(plan_apply.schema["properties"].get("migration").is_none());
-	assert!(matches!(
-		writer.definition("aidash.task_plan_apply", "1.3.0").await,
-		Err(crate::Error::NotFound(_))
-	));
+	let typed = writer
+		.definition("aidash.task_plan_apply", "1.3.0")
+		.await
+		.unwrap();
+	assert!(typed.description["en"].contains("MediaSourceRef"));
+	assert!(!plan_apply.description["en"].contains("MediaSourceRef"));
 
 	let prior_conductor = writer
 		.definition(conductor::ID, conductor::ASK_VERIFICATION_VERSION)
 		.await
 		.unwrap();
 	let current_conductor = writer
-		.definition(conductor::ID, conductor::VERSION)
+		.definition(conductor::ID, conductor::SETTLEMENT_VERSION)
 		.await
 		.unwrap();
 	for id in ["aidash.topology_check", "aidash.topology_apply"] {

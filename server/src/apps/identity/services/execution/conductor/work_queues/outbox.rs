@@ -100,17 +100,24 @@ pub(super) fn collect_pending_recipients(exec: &ItemExecution, referenced: &mut 
 	}
 }
 
-/// Clears held outbox metadata when a Card or queue stops cleanly.
-pub(super) fn clear_on_stop(exec: &mut ItemExecution) {
-	exec.pending_notices.clear();
-	exec.files.clear();
-	exec.delivered_files.clear();
+/// Clears held outbox metadata on progress when a Card or queue stops cleanly.
+pub(super) fn clear_progress_on_stop(prog: &mut super::ItemExecutionProgress) {
+	prog.pending_notices.clear();
+	prog.files.clear();
+	prog.delivered_files.clear();
 	// Keep the history of actual deliveries and decisions. A stopped
 	// queue must never attempt to send an outstanding result again.
-	exec.deliveries.retain(|_, d| {
+	prog.deliveries.retain(|_, d| {
 		d.waiting_for_evidence = false;
 		d.delivered()
 	});
+}
+
+#[cfg(test)]
+pub(super) fn clear_on_stop(exec: &mut ItemExecution) {
+	let mut prog = super::ItemExecutionProgress::from_execution(exec);
+	clear_progress_on_stop(&mut prog);
+	prog.apply_to(exec);
 }
 
 /// Surfaces a non-sensitive delivery wait/blocker summary in Graph View without
@@ -493,7 +500,7 @@ async fn has_execution_grant(tx: &mut dyn TransactionExecutor, run_id: Uuid) -> 
 
 async fn verify_recipient_permissions(
 	store: &Store,
-	tx: &mut dyn TransactionExecutor,
+	tx: &mut native::Transaction,
 	state: &Saved,
 	queue_name: &str,
 	item_id: &str,
@@ -503,96 +510,99 @@ async fn verify_recipient_permissions(
 	let Some(q) = state.runtime.queues.get(queue_name) else {
 		return Ok(Some(BLOCKER_DENIED));
 	};
-	let mut reader = match super::super::super::proof_for_run(store, &run.metadata()).await {
-		Ok(Some(access)) => access,
-		Ok(None) | Err(Error::Forbidden | Error::NotFound(_)) => {
-			if has_execution_grant(tx, run.id).await? {
-				return Ok(Some(BLOCKER_GRANT_PENDING));
-			}
-			return Ok(Some(BLOCKER_DENIED));
+	match super::recipient::Recipient::Proof(tx)
+		.bind(store, run)
+		.await
+	{
+		Ok(Some(mut reader)) => {
+			let check = check_recipient(&mut reader, state, q, item_id, who, run)
+				.await
+				.map_err(|error| reader.named(error));
+			reader.finish_borrow().await?;
+			return check;
 		}
+		Ok(None) | Err(Error::Forbidden | Error::NotFound(_)) => {}
 		Err(err) => return Err(err),
-	};
+	}
+	Ok(Some(if has_execution_grant(&mut **tx, run.id).await? {
+		BLOCKER_GRANT_PENDING
+	} else {
+		BLOCKER_DENIED
+	}))
+}
 
-	let check = async {
-		let ctx =
-			deliveries::proof_context(&mut reader, q, &[item_id], Some(&state.runtime)).await?;
-		let prev = std::mem::replace(&mut reader.context, ctx);
-		let item_ok = deliveries::visible(&mut reader, q, item_id).await;
-		reader.context = prev;
-		if !item_ok? {
+async fn check_recipient(
+	reader: &mut Access,
+	state: &Saved,
+	q: &super::WorkQueueRuntime,
+	item_id: &str,
+	who: &str,
+	run: &Run,
+) -> Result<Option<&'static str>> {
+	let ctx = deliveries::proof_context(reader, q, &[item_id], Some(&state.runtime)).await?;
+	let prev = std::mem::replace(&mut reader.context, ctx);
+	let item_ok = deliveries::visible(reader, q, item_id).await;
+	reader.context = prev;
+	if !item_ok? {
+		return Ok(Some(BLOCKER_DENIED));
+	}
+	let exchanges = q
+		.executions
+		.get(item_id)
+		.and_then(|e| e.files.get(who))
+		.map(Vec::as_slice)
+		.unwrap_or(&[]);
+	for exchange in exchanges {
+		let attached = ChannelAttachment::objects()
+			.filter(ChannelAttachment::field_thread_id().eq(exchange.thread))
+			.filter(ChannelAttachment::field_message_key().eq(Some(exchange.source)))
+			.all_with_executor(&mut **reader.tx)
+			.await
+			.map_err(FrameworkError::from)?;
+		if attached.is_empty() {
 			return Ok(Some(BLOCKER_DENIED));
 		}
-		let exchanges = q
-			.executions
-			.get(item_id)
-			.and_then(|e| e.files.get(who))
-			.map(Vec::as_slice)
-			.unwrap_or(&[]);
-		for exchange in exchanges {
-			let attached = ChannelAttachment::objects()
-				.filter(ChannelAttachment::field_thread_id().eq(exchange.thread))
-				.filter(ChannelAttachment::field_message_key().eq(Some(exchange.source)))
-				.all_with_executor(&mut *tx)
-				.await
-				.map_err(FrameworkError::from)?;
-			if attached.is_empty() {
-				return Ok(Some(BLOCKER_DENIED));
-			}
-			let msg = Message::objects()
-				.filter(Message::field_id().eq(exchange.source))
-				.all_with_executor(&mut **reader.tx)
-				.await
-				.map_err(FrameworkError::from)?
-				.pop();
-			let Some(msg) = msg else {
-				let on_tx = !Message::objects()
-					.filter(Message::field_id().eq(exchange.source))
-					.all_with_executor(&mut *tx)
-					.await
-					.map_err(FrameworkError::from)?
-					.is_empty();
-				return Ok(Some(if on_tx {
-					BLOCKER_GRANT_PENDING
-				} else {
-					BLOCKER_DENIED
-				}));
-			};
-			let contract: crate::apps::workspaces::serializers::entities::Message = msg.into();
-			let mut proof_threads =
-				teams::delivery_proof_threads(&mut reader, exchange.thread).await?;
-			if let Some(existing) = reader.context["subnode_read_threads"].as_array() {
-				for val in existing {
-					if let Some(id) = val.as_str().and_then(|s| Uuid::parse_str(s).ok()) {
-						proof_threads.push(id);
-					}
+		let msg = Message::objects()
+			.filter(Message::field_id().eq(exchange.source))
+			.all_with_executor(&mut **reader.tx)
+			.await
+			.map_err(FrameworkError::from)?
+			.pop();
+		let Some(msg) = msg else {
+			// The proof and the writer now see the same pending Messages.
+			return Ok(Some(BLOCKER_DENIED));
+		};
+		let contract: crate::apps::workspaces::serializers::entities::Message = msg.into();
+		let mut proof_threads = teams::delivery_proof_threads(reader, exchange.thread).await?;
+		if let Some(existing) = reader.context["subnode_read_threads"].as_array() {
+			for val in existing {
+				if let Some(id) = val.as_str().and_then(|s| Uuid::parse_str(s).ok()) {
+					proof_threads.push(id);
 				}
 			}
-			let saved_ctx = std::mem::replace(
-				&mut reader.context,
-				json!({
-					"thread_id": run.thread_id,
-					"task_id": run.task_id,
-					"subnode_read_threads": proof_threads,
-				}),
-			);
-			let src_thread = reader.thread(exchange.thread).await?;
-			let can_read = reader.decide(&src_thread, "thread.read").await?
-				&& reader.message_visible(&contract).await?;
-			reader.context = saved_ctx;
-			if !can_read {
-				return Ok(Some(BLOCKER_DENIED));
-			}
 		}
-		Ok(None)
+		let saved_ctx = std::mem::replace(
+			&mut reader.context,
+			json!({
+				"thread_id": run.thread_id,
+				"task_id": run.task_id,
+				"subnode_read_threads": proof_threads,
+			}),
+		);
+		let src_thread = reader.thread(exchange.thread).await?;
+		let can_read = reader.decide(&src_thread, "thread.read").await?
+			&& reader.message_visible(&contract).await?;
+		reader.context = saved_ctx;
+		if !can_read {
+			return Ok(Some(BLOCKER_DENIED));
+		}
 	}
-	.await;
-	reader.finish(check).await
+	Ok(None)
 }
 
 async fn inspect_recipient(
 	store: &Store,
-	tx: &mut dyn TransactionExecutor,
+	tx: &mut native::Transaction,
 	state: &Saved,
 	queue_name: &str,
 	item_id: &str,
@@ -610,7 +620,7 @@ async fn inspect_recipient(
 			notify_conductor: true,
 		});
 	};
-	let task = match goals::task(&mut *tx, member.task, false).await {
+	let task = match goals::task(&mut **tx, member.task, false).await {
 		Ok(task) => task,
 		Err(Error::NotFound(_)) => {
 			return Ok(RecipientCheck::Hold {
@@ -632,8 +642,7 @@ async fn inspect_recipient(
 			notify_conductor: false,
 		});
 	};
-	// A busy recipient refuses at once and the owner retries (ADR 0215).
-	let run = match RunInput::queue_receiver(&mut *tx, run_id).await {
+	let run = match RunInput::inbox_receiver(&mut **tx, run_id).await {
 		Ok(run) => run,
 		Err(Error::NotFound(_)) => {
 			return Ok(RecipientCheck::Hold {
@@ -680,12 +689,12 @@ async fn inspect_recipient(
 }
 
 fn push_unique_event(
-	exec: &mut ItemExecution,
+	prog: &mut super::ItemExecutionProgress,
 	operation: &str,
 	to: Option<&str>,
 	error: Option<&str>,
 ) -> bool {
-	let already = exec.history.iter().rev().any(|e| {
+	let already = prog.history.iter().rev().any(|e| {
 		e.operation == operation
 			&& e.to.as_deref() == to
 			&& (error.is_none() || e.reason.as_deref() == error)
@@ -693,7 +702,8 @@ fn push_unique_event(
 	if already {
 		return false;
 	}
-	exec.push_event(
+	super::push_progress_event(
+		prog,
 		operation,
 		None,
 		to.map(str::to_owned),
@@ -713,49 +723,52 @@ fn hold_pending_notice(
 	messages: &[String],
 	blocker: &'static str,
 ) -> bool {
-	let Some(exec) = state
-		.runtime
-		.queues
-		.get_mut(queue_name)
-		.and_then(|q| q.executions.get_mut(item_id))
-	else {
+	let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) else {
 		return false;
 	};
-	let mut changed = false;
-	if !exec
-		.pending_notices
-		.iter()
-		.any(|p| p.recipient.as_deref() == recipient && p.messages == messages)
-	{
-		exec.pending_notices.push(PendingItemNotice {
-			recipient: recipient.map(str::to_owned),
-			messages: messages.to_vec(),
-		});
-		changed = true;
-	}
-	for d in exec.deliveries.values_mut() {
-		if recipient.is_some_and(|who| d.recipient == who)
-			&& !d.delivered()
-			&& !d.waiting_for_evidence
-		{
-			d.waiting_for_evidence = true;
-			changed = true;
-		}
-	}
-	if recipient.is_some() {
-		changed |= push_unique_event(exec, "delivery_blocked", recipient, Some(blocker));
-	}
-	changed
+	queue_rt
+		.update_progress(item_id, |prog| {
+			let mut changed = false;
+			if !prog
+				.pending_notices
+				.iter()
+				.any(|p| p.recipient.as_deref() == recipient && p.messages == messages)
+			{
+				prog.pending_notices.push(PendingItemNotice {
+					recipient: recipient.map(str::to_owned),
+					messages: messages.to_vec(),
+				});
+				changed = true;
+			}
+			for d in prog.deliveries.values_mut() {
+				if recipient.is_some_and(|who| d.recipient == who)
+					&& !d.delivered()
+					&& !d.waiting_for_evidence
+				{
+					d.waiting_for_evidence = true;
+					changed = true;
+				}
+			}
+			if recipient.is_some() {
+				changed |= push_unique_event(prog, "delivery_blocked", recipient, Some(blocker));
+			}
+			changed
+		})
+		.unwrap_or(false)
 }
 
-fn remove_pending_notice(exec: &mut ItemExecution, recipient: Option<&str>, messages: &[String]) {
-	let before = exec.pending_notices.len();
-	exec.pending_notices
+fn remove_pending_notice(
+	prog: &mut super::ItemExecutionProgress,
+	recipient: Option<&str>,
+	messages: &[String],
+) {
+	let before = prog.pending_notices.len();
+	prog.pending_notices
 		.retain(|p| !(p.recipient.as_deref() == recipient && p.messages == messages));
-	if exec.pending_notices.len() == before
+	if prog.pending_notices.len() == before
 		&& let Some(who) = recipient
 	{
-		exec.pending_notices
+		prog.pending_notices
 			.retain(|p| p.recipient.as_deref() != Some(who));
 	}
 }
@@ -769,17 +782,15 @@ fn bind_item_deliveries(
 	message: Uuid,
 ) {
 	let _ = runtime.work.take_released_results(who);
-	if let Some(exec) = runtime
-		.queues
-		.get_mut(queue_name)
-		.and_then(|q| q.executions.get_mut(item_id))
-	{
-		for d in exec.deliveries.values_mut() {
-			if d.recipient == who && !d.delivered() {
-				d.destination = Destination::Member { task, message };
-				d.waiting_for_evidence = false;
+	if let Some(queue_rt) = runtime.queues.get_mut(queue_name) {
+		queue_rt.update_progress(item_id, |prog| {
+			for d in prog.deliveries.values_mut() {
+				if d.recipient == who && !d.delivered() {
+					d.destination = Destination::Member { task, message };
+					d.waiting_for_evidence = false;
+				}
 			}
-		}
+		});
 	}
 }
 
@@ -864,7 +875,7 @@ async fn notify_conductor_blocker(
 			tx.release_savepoint("wq_outbox_blocker").await?;
 			Ok(())
 		}
-		Err(err) if batch::conflicted(&err) => {
+		Err(err) if batch::requires_rollback(&err) => {
 			let _ = tx.rollback_to_savepoint("wq_outbox_blocker").await;
 			Err(err)
 		}
@@ -886,6 +897,7 @@ struct MemberTarget {
 	task_id: Uuid,
 	thread_id: Uuid,
 	run_id: Uuid,
+	producer: Option<Uuid>,
 }
 
 async fn deliver_member_notice_with_attachments(
@@ -931,7 +943,7 @@ async fn deliver_member_notice_with_attachments(
 		for exchange in &exchanges {
 			files::deliver(store, tx, member.run_id, exchange, state.cause()).await?;
 		}
-		teams::deliver_queue_notice(store, tx, state, notice, key.clone()).await?;
+		teams::deliver_queue_notice(store, tx, state, notice, key.clone(), member.producer).await?;
 		Ok::<_, Error>(())
 	}
 	.await;
@@ -939,17 +951,15 @@ async fn deliver_member_notice_with_attachments(
 		Ok(()) => {
 			tx.release_savepoint("wq_outbox_deliver").await?;
 			if let Some(item) = target_scope.item_id {
-				if let Some(exec) = state
-					.runtime
-					.queues
-					.get_mut(target_scope.queue_name)
-					.and_then(|q| q.executions.get_mut(item))
-					&& let Some(sent) = exec.files.remove(&who)
-				{
-					exec.delivered_files
-						.entry(who.clone())
-						.or_default()
-						.extend(sent);
+				if let Some(queue_rt) = state.runtime.queues.get_mut(target_scope.queue_name) {
+					queue_rt.update_progress(item, |prog| {
+						if let Some(sent) = prog.files.remove(&who) {
+							prog.delivered_files
+								.entry(who.clone())
+								.or_default()
+								.extend(sent);
+						}
+					});
 				}
 				let msg_id = Message::keyed_id(member.thread_id, &key);
 				bind_item_deliveries(
@@ -992,12 +1002,12 @@ async fn try_deliver_conductor_notice(
 	root_thread_id: Uuid,
 	notice: Notice,
 	base_key: &str,
+	producer: Option<Uuid>,
 ) -> Result<Option<&'static str>> {
 	let Some(conductor) = state.runtime.conductor else {
 		return Ok(Some(BLOCKER_MISSING));
 	};
-	// A busy recipient refuses at once and the owner retries (ADR 0215).
-	let run = match RunInput::queue_receiver(&mut **tx, conductor).await {
+	let run = match RunInput::inbox_receiver(&mut **tx, conductor).await {
 		Ok(run) => run,
 		Err(Error::NotFound(_)) => return Ok(Some(BLOCKER_ENDED)),
 		Err(err) => return Err(err),
@@ -1019,6 +1029,7 @@ async fn try_deliver_conductor_notice(
 		state,
 		notice,
 		card_notice_key(root_thread_id, base_key),
+		producer,
 	)
 	.await;
 	match res {
@@ -1026,7 +1037,7 @@ async fn try_deliver_conductor_notice(
 			tx.release_savepoint("wq_outbox_conductor").await?;
 			Ok(None)
 		}
-		Err(err) if batch::conflicted(&err) => {
+		Err(err) if batch::requires_rollback(&err) => {
 			let _ = tx.rollback_to_savepoint("wq_outbox_conductor").await;
 			state.state = prior;
 			Err(err)
@@ -1096,6 +1107,7 @@ async fn process_one_item_notice(
 	let item_id = delivery_scope
 		.item_id
 		.ok_or_else(|| Error::Invalid("missing item_id".into()))?;
+	let producer = super::item_producer_run(state, queue_name, item_id);
 	let Some(who) = notice.recipient.clone() else {
 		let messages = notice.messages.clone();
 		return match try_deliver_conductor_notice(
@@ -1105,18 +1117,16 @@ async fn process_one_item_notice(
 			root_thread_id,
 			notice,
 			base_key,
+			producer,
 		)
 		.await?
 		{
 			None => {
-				if let Some(exec) = state
-					.runtime
-					.queues
-					.get_mut(queue_name)
-					.and_then(|q| q.executions.get_mut(item_id))
-				{
-					remove_pending_notice(exec, None, &messages);
-					push_unique_event(exec, "deliver", None, None);
+				if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
+					queue_rt.update_progress(item_id, |prog| {
+						remove_pending_notice(prog, None, &messages);
+						push_unique_event(prog, "deliver", None, None);
+					});
 				}
 				Ok(true)
 			}
@@ -1137,6 +1147,7 @@ async fn process_one_item_notice(
 			state,
 			notice,
 			card_notice_key(root_thread_id, base_key),
+			producer,
 		)
 		.await;
 		return match res {
@@ -1154,19 +1165,16 @@ async fn process_one_item_notice(
 
 	// Never deliver a duplicate when the ledger already confirms all deliveries for `who`.
 	if item_already_delivered_in_ledger(&mut **tx, state, queue_name, item_id, &who).await? {
-		if let Some(exec) = state
-			.runtime
-			.queues
-			.get_mut(queue_name)
-			.and_then(|q| q.executions.get_mut(item_id))
-		{
-			remove_pending_notice(exec, Some(&who), &notice.messages);
-			push_unique_event(exec, "deliver", Some(&who), None);
+		if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
+			queue_rt.update_progress(item_id, |prog| {
+				remove_pending_notice(prog, Some(&who), &notice.messages);
+				push_unique_event(prog, "deliver", Some(&who), None);
+			});
 		}
 		return Ok(true);
 	}
 
-	match inspect_recipient(store, &mut **tx, state, queue_name, item_id, &who).await? {
+	match inspect_recipient(store, tx, state, queue_name, item_id, &who).await? {
 		RecipientCheck::Ready {
 			task_id,
 			thread_id,
@@ -1184,23 +1192,21 @@ async fn process_one_item_notice(
 					task_id,
 					thread_id,
 					run_id: run.id,
+					producer,
 				},
 			)
 			.await
 			{
 				Ok(_) => {
-					if let Some(exec) = state
-						.runtime
-						.queues
-						.get_mut(queue_name)
-						.and_then(|q| q.executions.get_mut(item_id))
-					{
-						remove_pending_notice(exec, Some(&who), &messages);
-						push_unique_event(exec, "deliver", Some(&who), None);
+					if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
+						queue_rt.update_progress(item_id, |prog| {
+							remove_pending_notice(prog, Some(&who), &messages);
+							push_unique_event(prog, "deliver", Some(&who), None);
+						});
 					}
 					Ok(true)
 				}
-				Err(err) if batch::conflicted(&err) => Err(err),
+				Err(err) if batch::requires_rollback(&err) => Err(err),
 				Err(_) => {
 					let changed = hold_pending_notice(
 						state,
@@ -1379,17 +1385,25 @@ async fn deliver_or_defer_pass_notices_inner(
 			.await?;
 			continue;
 		}
+		let producer = super::item_producer_run(state, queue_name, item_id);
 		let Some(who) = notice.recipient.clone() else {
-			let _ =
-				try_deliver_conductor_notice(store, tx, state, root_thread_id, notice, &base_key)
-					.await?;
+			let _ = try_deliver_conductor_notice(
+				store,
+				tx,
+				state,
+				root_thread_id,
+				notice,
+				&base_key,
+				producer,
+			)
+			.await?;
 			continue;
 		};
 		if is_node_participant(state, &who) {
 			let prior = state.state.clone();
 			tx.savepoint("wq_outbox_node").await?;
 			let key = card_notice_key(root_thread_id, &base_key);
-			match teams::deliver_queue_notice(store, tx, state, notice, key).await {
+			match teams::deliver_queue_notice(store, tx, state, notice, key, producer).await {
 				Ok(()) => tx.release_savepoint("wq_outbox_node").await?,
 				Err(err) => {
 					let _ = tx.rollback_to_savepoint("wq_outbox_node").await;
@@ -1399,7 +1413,7 @@ async fn deliver_or_defer_pass_notices_inner(
 			}
 			continue;
 		}
-		match inspect_recipient(store, &mut **tx, state, queue_name, item_id, &who).await? {
+		match inspect_recipient(store, tx, state, queue_name, item_id, &who).await? {
 			RecipientCheck::Ready {
 				task_id,
 				thread_id,
@@ -1420,12 +1434,13 @@ async fn deliver_or_defer_pass_notices_inner(
 						task_id,
 						thread_id,
 						run_id: run.id,
+						producer,
 					},
 				)
 				.await
 				{
 					Ok(_) => {}
-					Err(err) if batch::conflicted(&err) => return Err(err),
+					Err(err) if batch::requires_rollback(&err) => return Err(err),
 					Err(_) => {
 						notify_conductor_blocker(
 							store,
@@ -1493,13 +1508,14 @@ async fn legacy_recovery_body(
 }
 
 fn ensure_legacy_waiting_delivery(
-	exec: &mut ItemExecution,
+	exec: &ItemExecution,
+	prog: &mut super::ItemExecutionProgress,
 	recipient: &str,
 	expected_task: Option<Uuid>,
 	ledger: &LedgerIndex,
 	item_id: &str,
 ) -> Option<(Uuid, Option<Uuid>)> {
-	if let Some((&id, d)) = exec
+	if let Some((&id, d)) = prog
 		.deliveries
 		.iter()
 		.find(|(_, d)| d.recipient == recipient)
@@ -1507,7 +1523,7 @@ fn ensure_legacy_waiting_delivery(
 		return match &d.destination {
 			Destination::Waiting => Some((id, None)),
 			Destination::Member { task, message } => {
-				if ledger.has_member(*task, *message) && !exec.files.contains_key(recipient) {
+				if ledger.has_member(*task, *message) && !prog.files.contains_key(recipient) {
 					None
 				} else {
 					Some((id, Some(*message)))
@@ -1517,7 +1533,7 @@ fn ensure_legacy_waiting_delivery(
 		};
 	}
 	if legacy_deliver_recipients(exec).contains(recipient)
-		&& (exec.files.contains_key(recipient)
+		&& (prog.files.contains_key(recipient)
 			|| !ledger.has_legacy_item_task(item_id, expected_task))
 	{
 		let id = Uuid::new_v4();
@@ -1526,7 +1542,7 @@ fn ensure_legacy_waiting_delivery(
 			deliveries::legacy_requests(exec, recipient),
 		);
 		delivery.waiting_for_evidence = true;
-		exec.deliveries.insert(id, delivery);
+		prog.deliveries.insert(id, delivery);
 		return Some((id, None));
 	}
 	None
@@ -1577,18 +1593,38 @@ async fn recover_legacy_item(
 		}
 		let expected_task = seat_member(&state.runtime, &recipient).map(|m| m.task);
 		let pair = {
-			let exec = state
+			let Some(exec_ro) = state
 				.runtime
 				.queues
-				.get_mut(queue_name)
-				.and_then(|q| q.executions.get_mut(item_id));
-			let Some(exec) = exec else {
+				.get(queue_name)
+				.and_then(|q| q.executions.get(item_id))
+				.cloned()
+			else {
 				continue;
 			};
-			let before = exec.deliveries.len();
-			let found =
-				ensure_legacy_waiting_delivery(exec, &recipient, expected_task, ledger, item_id);
-			if exec.deliveries.len() != before {
+			let Some((found, added)) =
+				state
+					.runtime
+					.queues
+					.get_mut(queue_name)
+					.and_then(|queue_rt| {
+						queue_rt.update_progress(item_id, |prog| {
+							let before = prog.deliveries.len();
+							let found = ensure_legacy_waiting_delivery(
+								&exec_ro,
+								prog,
+								&recipient,
+								expected_task,
+								ledger,
+								item_id,
+							);
+							(found, prog.deliveries.len() != before)
+						})
+					})
+			else {
+				continue;
+			};
+			if added {
 				changed = true;
 			}
 			found
@@ -1598,16 +1634,21 @@ async fn recover_legacy_item(
 		};
 		// Reset unverified Member binding back to Waiting while holding in outbox so
 		// independent verification never credits it prematurely.
-		if let Some(exec) = state
-			.runtime
-			.queues
-			.get_mut(queue_name)
-			.and_then(|q| q.executions.get_mut(item_id))
-			&& let Some(d) = exec.deliveries.get_mut(&delivery_id)
-			&& matches!(d.destination, Destination::Member { .. })
+		if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name)
+			&& queue_rt
+				.update_progress(item_id, |prog| {
+					if let Some(d) = prog.deliveries.get_mut(&delivery_id)
+						&& matches!(d.destination, Destination::Member { .. })
+					{
+						d.destination = Destination::Waiting;
+						d.waiting_for_evidence = true;
+						true
+					} else {
+						false
+					}
+				})
+				.unwrap_or(false)
 		{
-			d.destination = Destination::Waiting;
-			d.waiting_for_evidence = true;
 			changed = true;
 		}
 		let Some(body) =
@@ -1782,7 +1823,7 @@ async fn reconcile_inner(
 	Ok(changed)
 }
 
-/// Finds active open Cards whose journal items currently read `'completed'` and
+/// Finds active open Cards with terminal journal items that
 /// have not yet been audited at their latest subnode journal sequence since
 /// server start so legacy completed items missing a `run_inputs` row recover on
 /// restart without scanning already-audited Cards on every tick.
@@ -1815,7 +1856,12 @@ pub(super) async fn legacy_recovery_cards(
 				.expr(Expr::value(1))
 				.from(Alias::new("subnode_journal_items"))
 				.and_where(Expr::col("subnode").eq(Expr::col(("threads", "id"))))
-				.and_where(Expr::col("status").eq("completed"))
+				.and_where(Expr::col("status").is_in([
+					"completed",
+					"failed",
+					"cancelled",
+					"fold_conflict",
+				]))
 				.to_owned(),
 		))
 		.and_where(
@@ -2432,6 +2478,7 @@ mod tests {
 			subnode: None,
 			stream: None,
 			state: Default::default(),
+			pending_stop_effects: false,
 			runtime: teams::Runtime::default(),
 		};
 		saved.runtime.conductor = conductor;
@@ -2503,6 +2550,632 @@ mod tests {
 		.scalar_one(tx)
 		.await
 		.unwrap()
+	}
+
+	/// Deliver through the real ledger before the Collector places the result on hold.
+	async fn held_result(fx: &OutboxFixture) -> (Saved, Uuid, Uuid, Uuid) {
+		use aidash_domain::topology::work_queue::delivery::{Action, Decision, Reason};
+		let thread = fx.create_thread("Collector").await;
+		let (task, run) = fx
+			.seed_member_run(thread, "collector", SeedState::Live)
+			.await;
+		let (item, _) = fx
+			.seed_member_run(
+				fx.create_thread("Item").await,
+				"item",
+				SeedState::TerminalFailed,
+			)
+			.await;
+		let mut saved = empty_saved(collector_topology(), None);
+		saved
+			.runtime
+			.members
+			.insert("collector".into(), test_member(task, Some(run)));
+		let id = add_completed_item(&mut saved, "pages", "worker", "p1", "w1", item, "collector");
+		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+		deliver_or_defer_item_notices(
+			&fx.store,
+			&mut tx,
+			&mut saved,
+			fx.card_id,
+			"pages",
+			"p1",
+			vec![Notice {
+				recipient: Some("collector".into()),
+				messages: vec![format!("delivery_ref: {id}\npage 1 done")],
+			}],
+		)
+		.await
+		.unwrap();
+		assert_eq!(run_input_count(&mut *tx, run).await, 1);
+		tx.commit().await.unwrap();
+		saved
+			.runtime
+			.queues
+			.get_mut("pages")
+			.unwrap()
+			.update_progress("p1", |progress| {
+				let delivery = progress.deliveries.get_mut(&id).unwrap();
+				delivery.requests = Some(BTreeSet::new());
+				delivery
+					.decide(
+						0,
+						Decision {
+							decision: Action::Hold,
+							reason: Some(Reason::Access),
+							explanation: None,
+						},
+					)
+					.unwrap();
+			})
+			.unwrap();
+		(saved, run, thread, id)
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn borrowed_recheck_audits_the_denied_recipient_and_retries_after_policy_change(
+		#[future] database: DatabaseFixture,
+	) {
+		use crate::apps::identity::models::AuthorizationDecision;
+
+		let fx = OutboxFixture::new(database.await).await;
+		let f = fx._database.federation(fx.store.clone());
+		let (mut saved, run, thread, id) = held_result(&fx).await;
+		let auth = crate::authorization::Authorization {
+			pool: fx.store.pool.clone(),
+		};
+		let prior = auth.snapshot("acme").await.unwrap();
+		let mut policy = serde_json::to_value(&prior.bundle).unwrap();
+		policy["policies"].as_array_mut().unwrap().push(json!({
+			"id": "collector-denied", "effect": "deny", "subjects": {"ids":[fx.agent_subject]},
+			"actions":["thread.read"], "resources":{"kinds":["thread"]}
+		}));
+		let denied = auth
+			.replace(
+				"acme",
+				prior.revision,
+				serde_json::from_value(policy).unwrap(),
+				"deployment_administrator",
+			)
+			.await
+			.unwrap();
+
+		// The pass owner can read this Thread. The recipient's agent cannot.
+		let mut owner = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		let resource = owner.thread(thread).await.unwrap();
+		owner.require(&resource, "thread.read").await.unwrap();
+		native::borrowed(deliveries::recheck(
+			&mut owner,
+			&f,
+			&mut BTreeSet::new(),
+			&mut saved,
+		))
+		.await
+		.unwrap();
+		assert!(
+			saved.runtime.queues["pages"].executions["p1"].deliveries[&id].waiting_for_evidence
+		);
+		assert_eq!(owner.subjects, [fx.identity.subject.clone()]);
+		assert_eq!(owner.read_run, None);
+		assert_eq!(run_input_count(&mut **owner.tx, run).await, 1);
+		let error = owner
+			.finish::<()>(Err(Error::Conflict("abort pass".into())))
+			.await
+			.unwrap_err();
+		assert!(matches!(error, Error::Conflict(_)));
+
+		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+		let decisions = AuthorizationDecision::objects()
+			.filter(AuthorizationDecision::field_run_id().eq(Some(run)))
+			.filter(AuthorizationDecision::field_revision().eq(denied.revision))
+			.filter(AuthorizationDecision::field_subject().eq(fx.agent_subject.clone()))
+			.filter(AuthorizationDecision::field_action().eq("thread.read".to_owned()))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap();
+		assert_eq!(decisions.len(), 1);
+		assert_eq!(decisions[0].resource_id, thread.to_string());
+		assert_eq!(decisions[0].decision.0["allowed"], false);
+		tx.commit().await.unwrap();
+
+		auth.replace(
+			"acme",
+			denied.revision,
+			prior.bundle,
+			"deployment_administrator",
+		)
+		.await
+		.unwrap();
+		let mut owner = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		for _ in 0..2 {
+			native::borrowed(deliveries::recheck(
+				&mut owner,
+				&f,
+				&mut BTreeSet::new(),
+				&mut saved,
+			))
+			.await
+			.unwrap();
+		}
+		assert!(
+			!saved.runtime.queues["pages"].executions["p1"].deliveries[&id].waiting_for_evidence
+		);
+		owner.finish(Ok(())).await.unwrap();
+		let inputs = fx.store.run_inputs(&fx.scope, run).await.unwrap();
+		assert_eq!(inputs.len(), 2);
+		let notice: Value = serde_json::from_str(&inputs.last().unwrap().content).unwrap();
+		assert_eq!(
+			notice["delivery_updates"],
+			json!([{
+				"delivery_ref": id, "status":"verification_available", "version":1
+			}])
+		);
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn borrowed_recheck_rejects_a_revoked_recipient_credential(
+		#[future] database: DatabaseFixture,
+	) {
+		let fx = OutboxFixture::new(database.await).await;
+		let f = fx._database.federation(fx.store.clone());
+		let (mut saved, run, _, id) = held_result(&fx).await;
+		let auth = crate::authorization::Authorization {
+			pool: fx.store.pool.clone(),
+		};
+		let mut sender = fx.identity.clone();
+		sender.credential_id = auth
+			.issue_credential("acme", "alice", 3600, "deployment_administrator")
+			.await
+			.unwrap()
+			.credential
+			.id;
+		auth.revoke_credential("acme", fx.identity.credential_id)
+			.await
+			.unwrap();
+		let mut owner = Access::begin(&fx.store, &sender).await.unwrap();
+		let result = native::borrowed(deliveries::recheck(
+			&mut owner,
+			&f,
+			&mut BTreeSet::new(),
+			&mut saved,
+		))
+		.await;
+		let error = owner.finish(result).await.unwrap_err();
+		assert!(
+			matches!(
+				error,
+				Error::CredentialUnauthorized(crate::error::CredentialReason::Revoked)
+			),
+			"{error:?}"
+		);
+		assert!(
+			saved.runtime.queues["pages"].executions["p1"].deliveries[&id].waiting_for_evidence
+		);
+		assert_eq!(fx.store.run_inputs(&fx.scope, run).await.unwrap().len(), 1);
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn borrowed_recheck_yields_a_busy_grant_and_retries_after_release(
+		#[future] database: DatabaseFixture,
+	) {
+		let fx = OutboxFixture::new(database.await).await;
+		let f = fx._database.federation(fx.store.clone());
+		let (mut saved, run, _, id) = held_result(&fx).await;
+		let mut holder = fx.store.pool.begin(&fx.scope).await.unwrap();
+		native::query(
+			&Query::select()
+				.column(Alias::new("run_id"))
+				.from(Alias::new("authorization_execution"))
+				.and_where(Expr::col("run_id").eq(Expr::value(run)))
+				.lock(reinhardt::query::LockType::Update)
+				.lock_behavior(reinhardt::query::LockBehavior::Nowait)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_one(&mut *holder)
+		.await
+		.unwrap();
+
+		let mut owner = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		let result = tokio::time::timeout(
+			std::time::Duration::from_secs(5),
+			native::borrowed(deliveries::recheck(
+				&mut owner,
+				&f,
+				&mut BTreeSet::new(),
+				&mut saved,
+			)),
+		)
+		.await
+		.expect("the pass waited on the recipient grant");
+		let error = owner.finish(result).await.unwrap_err();
+		assert!(
+			error.has_database_code("55P03") && error.is_transient_database(),
+			"{error:?}"
+		);
+		assert!(
+			saved.runtime.queues["pages"].executions["p1"].deliveries[&id].waiting_for_evidence
+		);
+		assert_eq!(run_input_count(&mut *holder, run).await, 1);
+		holder.rollback().await.unwrap();
+
+		let mut owner = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		let result = native::borrowed(deliveries::recheck(
+			&mut owner,
+			&f,
+			&mut BTreeSet::new(),
+			&mut saved,
+		))
+		.await;
+		owner.finish(result).await.unwrap();
+		assert_eq!(fx.store.run_inputs(&fx.scope, run).await.unwrap().len(), 2);
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn an_unfinished_recipient_read_keeps_its_denial_and_cannot_commit(
+		#[future] database: DatabaseFixture,
+	) {
+		use super::super::recipient::Recipient;
+		use crate::apps::identity::models::AuthorizationDecision;
+
+		let fx = OutboxFixture::new(database.await).await;
+		let (_, run, thread, _) = held_result(&fx).await;
+		let auth = crate::authorization::Authorization {
+			pool: fx.store.pool.clone(),
+		};
+		let current = auth.snapshot("acme").await.unwrap();
+		let mut policy = serde_json::to_value(&current.bundle).unwrap();
+		policy["policies"].as_array_mut().unwrap().push(json!({
+			"id":"no-collector-events", "effect":"deny", "subjects":{"ids":[fx.agent_subject]},
+			"actions":["thread.events"], "resources":{"kinds":["thread"]}
+		}));
+		let denied = auth
+			.replace(
+				"acme",
+				current.revision,
+				serde_json::from_value(policy).unwrap(),
+				"deployment_administrator",
+			)
+			.await
+			.unwrap();
+		let mut owner = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		let record = RunInput::read_run(&mut **owner.tx, run).await.unwrap();
+		let mut retire = BTreeSet::new();
+		let mut reader =
+			native::borrowed(Recipient::Recheck(&mut owner, &mut retire).bind(&fx.store, &record))
+				.await
+				.unwrap()
+				.unwrap();
+		let resource = reader.thread(thread).await.unwrap();
+		assert!(matches!(
+			reader.require(&resource, "thread.events").await,
+			Err(Error::Forbidden)
+		));
+		// Abandon the proof before its normal finish_borrow boundary.
+		drop(reader);
+		let error = owner.finish(Ok(())).await.unwrap_err();
+		assert!(
+			format!("{error:?}").contains("cancelled before completion"),
+			"{error:?}"
+		);
+		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+		let decisions = AuthorizationDecision::objects()
+			.filter(AuthorizationDecision::field_run_id().eq(Some(run)))
+			.filter(AuthorizationDecision::field_revision().eq(denied.revision))
+			.filter(AuthorizationDecision::field_subject().eq(fx.agent_subject.clone()))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		assert_eq!(decisions.len(), 1);
+		assert_eq!(decisions[0].action, "thread.events");
+		assert_eq!(decisions[0].decision.0["allowed"], false);
+	}
+
+	struct PendingOrigin {
+		source: Uuid,
+		entered: tokio::sync::Notify,
+	}
+
+	#[async_trait::async_trait]
+	impl aidash_application::ports::accounts::Authority for PendingOrigin {
+		async fn validate_interactive(&self, _: Uuid, _: Uuid) -> aidash_application::Result<()> {
+			panic!("a recipient has no interactive session")
+		}
+		async fn validate_origin(&self, source: Uuid) -> aidash_application::Result<()> {
+			assert_eq!(source, self.source);
+			Ok(())
+		}
+		async fn origin_binding(
+			&self,
+			_: Uuid,
+		) -> aidash_application::Result<aidash_domain::accounts::DurableOrigin> {
+			panic!("an automatic retry must keep the saved origin")
+		}
+		async fn validate_bound_origin_within_t(
+			&self,
+			_: &aidash_domain::accounts::DurableOrigin,
+		) -> aidash_application::Result<()> {
+			panic!("delivery needs an online check")
+		}
+		async fn validate_bound_origin(
+			&self,
+			origin: &aidash_domain::accounts::DurableOrigin,
+		) -> aidash_application::Result<()> {
+			assert_eq!(origin.identity_id, self.source);
+			assert_eq!(origin.account_id, Some(self.source));
+			assert_eq!(origin.suspension_epoch, Some(3));
+			assert_eq!(origin.source_disable_epoch, Some(2));
+			self.entered.notify_one();
+			std::future::pending().await
+		}
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn cancelling_the_online_recipient_check_rolls_back_the_pass_prefix(
+		#[future] database: DatabaseFixture,
+	) {
+		use aidash_application::ports::authorization::dashboard::{AccountPolicy, Issuer};
+		use std::sync::Arc;
+
+		let mut fx = OutboxFixture::new(database.await).await;
+		let (mut saved, run, _, _) = held_result(&fx).await;
+		let source = Uuid::new_v4();
+		let mapping = Uuid::new_v4();
+		let issuer = "https://issuer.example.test";
+		let mut tx = fx._database.begin_fixture().await;
+		for insert in [
+			Query::insert()
+				.into_table(Alias::new("dashboard_identities"))
+				.columns(["id", "issuer", "subject", "last_valid_at"].map(Alias::new))
+				.values_panic([
+					Expr::value(source),
+					Expr::value(issuer),
+					Expr::value("alice"),
+					Expr::value(chrono::Utc::now()),
+				])
+				.to_string(PostgresQueryBuilder),
+			Query::insert()
+				.into_table(Alias::new("dashboard_mappings"))
+				.columns(
+					["id", "identity_id", "tenant", "subject", "credential_id"].map(Alias::new),
+				)
+				.values_panic([
+					Expr::value(mapping),
+					Expr::value(source),
+					Expr::value("acme"),
+					Expr::value("alice"),
+					Expr::value(fx.identity.credential_id),
+				])
+				.to_string(PostgresQueryBuilder),
+			Query::insert()
+				.into_table(Alias::new("dashboard_execution_origins"))
+				.columns(
+					[
+						"run_id",
+						"tenant",
+						"identity_id",
+						"mapping_id",
+						"account_id",
+						"suspension_epoch",
+						"source_disable_epoch",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					Expr::value(run),
+					Expr::value("acme"),
+					Expr::value(source),
+					Expr::value(mapping),
+					Expr::value(source),
+					Expr::value(3_i64),
+					Expr::value(2_i64),
+				])
+				.to_string(PostgresQueryBuilder),
+		] {
+			native::query(&insert).execute(&mut *tx).await.unwrap();
+		}
+		tx.commit().await.unwrap();
+		let authority = Arc::new(PendingOrigin {
+			source,
+			entered: tokio::sync::Notify::new(),
+		});
+		fx.store.pool = fx
+			.store
+			.pool
+			.clone()
+			.with_dashboard_policy(Some(AccountPolicy {
+				authority: Some(authority.clone()),
+				issuers: Arc::new(Issuer(issuer.into())),
+				personal_tenants: false,
+				demo_data: false,
+			}));
+		let f = fx._database.federation(fx.store.clone());
+		let mut owner = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		notify_run_caused(
+			&fx.store,
+			&mut owner.tx,
+			run,
+			"prefix",
+			format!("{TEAM_NOTICE_PREFIX}prefix:{run}"),
+			saved.cause(),
+		)
+		.await
+		.unwrap();
+		assert_eq!(run_input_count(&mut **owner.tx, run).await, 2);
+		let mut retire = BTreeSet::new();
+		tokio::select! {
+			result = native::borrowed(deliveries::recheck(&mut owner,&f,&mut retire,&mut saved)) => panic!("origin was bypassed: {result:?}"),
+			() = authority.entered.notified() => (),
+			() = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("the online check was never reached"),
+		}
+		let error = owner.finish(Ok(())).await.unwrap_err();
+		assert!(
+			format!("{error:?}").contains("cancelled before completion"),
+			"{error:?}"
+		);
+		assert_eq!(fx.store.run_inputs(&fx.scope, run).await.unwrap().len(), 1);
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn busy_second_receiver_rolls_back_both_notices_but_not_a_sibling(
+		#[future] database: DatabaseFixture,
+	) {
+		let fx = OutboxFixture::new(database.await).await;
+		let (task, first) = fx
+			.seed_member_run(
+				fx.create_thread("Collector").await,
+				"collector",
+				SeedState::Live,
+			)
+			.await;
+		let (_, second) = fx
+			.seed_member_run(
+				fx.create_thread("Conductor").await,
+				"conductor",
+				SeedState::Live,
+			)
+			.await;
+		let (item, _) = fx
+			.seed_member_run(
+				fx.create_thread("Item").await,
+				"item",
+				SeedState::TerminalFailed,
+			)
+			.await;
+		let snapshot = || {
+			let mut saved = empty_saved(collector_topology(), Some(second));
+			saved
+				.runtime
+				.members
+				.insert("collector".into(), test_member(task, Some(first)));
+			add_completed_item(&mut saved, "pages", "worker", "p1", "w1", item, "collector");
+			saved
+		};
+		let notices = || {
+			vec![
+				Notice {
+					recipient: Some("collector".into()),
+					messages: vec!["page one".into()],
+				},
+				Notice {
+					recipient: None,
+					messages: vec!["wave one".into()],
+				},
+			]
+		};
+		let mut holder = fx.store.pool.begin(&fx.scope).await.unwrap();
+		RunInput::locked_run(&mut *holder, second).await.unwrap();
+		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+		let mut saved = snapshot();
+		let error = tokio::time::timeout(
+			std::time::Duration::from_secs(5),
+			deliver_or_defer_item_notices(
+				&fx.store,
+				&mut tx,
+				&mut saved,
+				fx.card_id,
+				"pages",
+				"p1",
+				notices(),
+			),
+		)
+		.await
+		.expect("settlement waited for a busy Conductor")
+		.unwrap_err();
+		assert!(
+			error.has_database_code("55P03") && error.is_transient_database(),
+			"{error:?}"
+		);
+		assert!(
+			saved.runtime.queues["pages"].executions["p1"]
+				.deliveries
+				.values()
+				.all(Delivery::delivered)
+		);
+		tx.rollback().await.unwrap();
+		for run in [first, second] {
+			assert!(
+				fx.store
+					.run_inputs(&fx.scope, run)
+					.await
+					.unwrap()
+					.is_empty()
+			);
+		}
+
+		// Even the inner savepoint for a blocker notice must preserve 55P03.
+		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+		let error = notify_conductor_blocker(
+			&fx.store,
+			&mut tx,
+			&saved,
+			"pages",
+			Some("p1"),
+			Some("collector"),
+			BLOCKER_DENIED,
+		)
+		.await
+		.unwrap_err();
+		assert!(
+			error.has_database_code("55P03") && error.is_transient_database(),
+			"{error:?}"
+		);
+		tx.rollback().await.unwrap();
+
+		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+		notify_run_caused(
+			&fx.store,
+			&mut tx,
+			first,
+			"page two",
+			format!("{TEAM_NOTICE_PREFIX}queue:pages:p2:0"),
+			None,
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		holder.rollback().await.unwrap();
+		for _ in 0..2 {
+			let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+			let mut saved = snapshot();
+			deliver_or_defer_item_notices(
+				&fx.store,
+				&mut tx,
+				&mut saved,
+				fx.card_id,
+				"pages",
+				"p1",
+				notices(),
+			)
+			.await
+			.unwrap();
+			tx.commit().await.unwrap();
+		}
+		let inputs = fx.store.run_inputs(&fx.scope, first).await.unwrap();
+		assert_eq!(inputs.len(), 2);
+		assert_eq!(
+			inputs
+				.iter()
+				.filter(|input| input.content.contains("page one"))
+				.count(),
+			1
+		);
+		assert_eq!(
+			inputs
+				.iter()
+				.filter(|input| input.content == "page two")
+				.count(),
+			1
+		);
+		let inputs = fx.store.run_inputs(&fx.scope, second).await.unwrap();
+		assert_eq!(inputs.len(), 1);
+		assert!(inputs[0].content.contains("wave one"));
 	}
 
 	#[rstest::rstest]
@@ -2789,9 +3462,10 @@ mod tests {
 		//    and repeating `reconcile` is idempotent.
 		{
 			let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
-			let changed = reconcile(&mut access, &fx.store, fx.card_id, &mut saved)
-				.await
-				.unwrap();
+			let changed =
+				native::borrowed(reconcile(&mut access, &fx.store, fx.card_id, &mut saved))
+					.await
+					.unwrap();
 			assert!(changed);
 			assert_eq!(run_input_count(&mut **access.tx, live_run).await, 1);
 
@@ -2849,13 +3523,12 @@ mod tests {
 			};
 
 			let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
-			let _ = Message::append_caused(
+			let _ = Message::insert_fixture(
 				&mut **access.tx,
 				item_thread,
 				"system",
 				"legacy completion payload",
 				&super::super::item_completion_key(item_task, 1),
-				None,
 				None,
 			)
 			.await

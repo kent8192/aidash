@@ -190,16 +190,18 @@ impl SemanticRetrievalSession for Scope {
 		assert_eq!(thread, index().thread_id);
 		Ok(self.images.pop_front().unwrap_or(None))
 	}
-	async fn embed_image(
+	async fn prepare_embed_image(
 		&mut self,
 		_: Uuid,
 		_: &EmbeddingConfig,
 		_: &crate::ports::semantic::IndexImage,
 		_: Option<Uuid>,
-	) -> Result<Vec<f32>> {
+	) -> Result<Box<dyn crate::ports::semantic::embedding::PendingEmbedding>> {
 		self.touch("embed_image");
 		self.image_embedded = true;
-		Ok(vec![0.25, 0.75])
+		Ok(Box::new(crate::ports::semantic::embedding::Ready(Ok(
+			vec![0.25, 0.75],
+		))))
 	}
 	async fn attachment_seen(
 		&mut self,
@@ -226,19 +228,28 @@ impl SemanticRetrievalSession for Scope {
 		assert_eq!(point, entry().point_id);
 		Ok(self.digest.clone())
 	}
-	async fn embed(
+	async fn prepare_embed(
 		&mut self,
 		thread: Uuid,
 		config: &EmbeddingConfig,
 		text: &str,
 		run: Option<Uuid>,
-	) -> Result<Vec<f32>> {
+	) -> Result<Box<dyn crate::ports::semantic::embedding::PendingEmbedding>> {
 		self.touch("embed");
 		self.embedded = Some((thread, config.clone(), text.into(), run));
-		if let Some(failure) = self.embed_failure {
-			return Err(Error::RemoteSemantic(failure));
-		}
-		Ok(vec![0.25, 0.75])
+		let reply = match self.embed_failure {
+			Some(failure) => Err(Error::RemoteSemantic(failure)),
+			None => Ok(vec![0.25, 0.75]),
+		};
+		Ok(Box::new(crate::ports::semantic::embedding::Ready(reply)))
+	}
+	async fn leave(&mut self) -> Result<()> {
+		self.touch("leave");
+		Ok(())
+	}
+	async fn reenter(&mut self) -> Result<()> {
+		self.touch("reenter");
+		Ok(())
 	}
 }
 struct Vector {
@@ -699,6 +710,16 @@ async fn authorized_search_uses_current_source_bytes_and_same_scope_for_embeddin
 			"digest",
 			"present",
 			"embed",
+			// The query embedding runs away from the database (ADR 0224),
+			// and the candidates are read again before the vector query.
+			"leave",
+			"reenter",
+			"thread",
+			"index",
+			"candidates",
+			"permits",
+			"source",
+			"digest",
 			"query",
 			"permits",
 			"source"
@@ -904,9 +925,8 @@ fn run() -> aidash_domain::Run {
 		ledger_worker_ready: true,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: None,
-		lease_until: None,
 		updated_at: Utc::now(),
 	}
 }
@@ -1089,7 +1109,9 @@ async fn an_attachment_match_points_at_its_message_with_text_and_description() {
 	let (_, mut scope, vector) = fixture();
 	scope.rows[0].source = attachment_source();
 	let pointer = attachment_pointer(Some("A red shop front"));
-	scope.images = VecDeque::from([Some(pointer.clone()), Some(pointer)]);
+	// Read before the query embedding, again after it (ADR 0224), and once
+	// more for the result.
+	scope.images = VecDeque::from([Some(pointer.clone()), Some(pointer.clone()), Some(pointer)]);
 	scope.digest =
 		aidash_domain::semantic::indexing::image_digest("bytes-digest", Some("A red shop front"));
 
@@ -1124,7 +1146,7 @@ async fn an_attachment_point_from_before_a_description_edit_is_not_delivered() {
 	let (_, mut scope, vector) = fixture();
 	scope.rows[0].source = attachment_source();
 	let pointer = attachment_pointer(Some("A blue shop front"));
-	scope.images = VecDeque::from([Some(pointer.clone()), Some(pointer)]);
+	scope.images = VecDeque::from([Some(pointer.clone()), Some(pointer.clone()), Some(pointer)]);
 	scope.digest =
 		aidash_domain::semantic::indexing::image_digest("bytes-digest", Some("A red shop front"));
 

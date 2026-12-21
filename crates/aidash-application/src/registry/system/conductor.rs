@@ -4,9 +4,9 @@ use aidash_domain::registry::{
 	bindings::{QualifiedRef, builtin_agents},
 };
 pub use aidash_domain::tool::conductor::{
-	ASK_VERIFICATION_VERSION, DISCOVERY_VERSION, ID, INTAKE_VERSION, MIGRATION_VERSION,
-	PLAYBOOK_VERSION, QUEUE_SIZING_VERSION, REGISTRY_VERSION, SETTLEMENT_VERSION, THREADS_VERSION,
-	TOPOLOGY_VERSION, VERSION, WORK_QUEUE_ITEMS_VERSION,
+	ASK_VERIFICATION_VERSION, DISCOVERY_VERSION, ID, INTAKE_VERSION, MEDIA_EVIDENCE_VERSION,
+	MIGRATION_VERSION, PLAYBOOK_VERSION, QUEUE_SIZING_VERSION, REGISTRY_VERSION,
+	SETTLEMENT_VERSION, THREADS_VERSION, TOPOLOGY_VERSION, VERSION, WORK_QUEUE_ITEMS_VERSION,
 };
 use aidash_domain::{
 	exposure::ExposurePolicy,
@@ -19,8 +19,9 @@ pub const GUIDE: &str = "aidash.conducting-guide";
 
 /// Every pinned Conductor this release declares, newest first. Registry
 /// reads, startup seeding and Run-only subjects all use this list.
-pub(super) const INSTALLED: [&str; 12] = [
+pub(super) const INSTALLED: [&str; 13] = [
 	VERSION,
+	MEDIA_EVIDENCE_VERSION,
 	SETTLEMENT_VERSION,
 	MIGRATION_VERSION,
 	ASK_VERIFICATION_VERSION,
@@ -67,13 +68,17 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	let mut instructions = if matches!(
 		version,
 		VERSION
+			| MEDIA_EVIDENCE_VERSION
 			| SETTLEMENT_VERSION
 			| MIGRATION_VERSION
 			| ASK_VERIFICATION_VERSION
 			| WORK_QUEUE_ITEMS_VERSION
 	) {
 		let guide = include_str!("conducting-guide-0.1.10.txt");
-		if matches!(version, VERSION | SETTLEMENT_VERSION) {
+		if matches!(
+			version,
+			VERSION | MEDIA_EVIDENCE_VERSION | SETTLEMENT_VERSION
+		) {
 			// Held-work settlement follows the paragraph on returned work (ADR 0216).
 			let (before, after) = guide
 				.split_once(SETTLEMENT_ANCHOR)
@@ -163,17 +168,27 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	}
 	if matches!(
 		version,
-		VERSION | SETTLEMENT_VERSION | MIGRATION_VERSION | ASK_VERIFICATION_VERSION
+		VERSION
+			| MEDIA_EVIDENCE_VERSION
+			| SETTLEMENT_VERSION
+			| MIGRATION_VERSION
+			| ASK_VERIFICATION_VERSION
 	) {
 		instructions.push_str("\n## Check downstream acceptance\nUse queue_wave_read with the queue and the host-assigned wave ID. A completed item can have undecided, held or rejected deliveries. If a later Goal needs specific recipients to accept, declare load_balancing[].acceptance with recipients and optional require_evidence. Never put that condition in the sending item's completion criteria. Only the recipient can use queue_delivery_read and queue_delivery_decide. An answered Ask establishes routing, not correctness. Act on a blocked requirement by revising the plan.\n");
 	}
-	if matches!(version, VERSION | SETTLEMENT_VERSION | MIGRATION_VERSION) {
+	if matches!(
+		version,
+		VERSION | MEDIA_EVIDENCE_VERSION | SETTLEMENT_VERSION | MIGRATION_VERSION
+	) {
 		instructions.push_str(r#"
 ## Plan work migration across Topologies
 Reconsider the team on a material change, blocked work or repeated failure. Weigh handoff cost, time and quality. Let Work Queues scale first.
 Use topology_check to inspect work_pieces. Supply migration with a unique id, reason, new evidence and mappings. Repeat an id only for an identical retry. Map changed work only. Resolve select_holder with empty sources before applying explicit source IDs. Cover all units on splits, explain duplicates with overlap_reason, and give a retire_reason for empty destinations. Retirement never satisfies a Goal.
 Honor Graph View mappings and migration_mode. In automatic mode obtain approval for new rights, disclosures or irreversible loss. In approval_required mode obtain it for each change. Keep a fixed team until the requester permits a change. Only the requester can set approve_migration. Keep private material out of handoffs.
 "#);
+	}
+	if matches!(version, VERSION | MEDIA_EVIDENCE_VERSION) {
+		instructions.push_str("\nUse one structured media input per item for $input. Independent reading needs a drive source with node and path. Readers submit the same structured source and page privately.\n");
 	}
 	if version == VERSION {
 		instructions.push('\n');
@@ -194,7 +209,11 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 			// discoverable tool beside the Conductor's initial tool set.
 			schema_bytes: if matches!(
 				version,
-				VERSION | SETTLEMENT_VERSION | MIGRATION_VERSION | ASK_VERIFICATION_VERSION
+				VERSION
+					| MEDIA_EVIDENCE_VERSION
+					| SETTLEMENT_VERSION
+					| MIGRATION_VERSION
+					| ASK_VERIFICATION_VERSION
 			) {
 				56_000
 			} else if matches!(
@@ -212,6 +231,7 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 			skill_bytes: if matches!(
 				version,
 				VERSION
+					| MEDIA_EVIDENCE_VERSION
 					| SETTLEMENT_VERSION
 					| MIGRATION_VERSION
 					| ASK_VERIFICATION_VERSION
@@ -237,7 +257,11 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 	}
 	let wave_read: &[&str] = if matches!(
 		version,
-		VERSION | SETTLEMENT_VERSION | MIGRATION_VERSION | ASK_VERIFICATION_VERSION
+		VERSION
+			| MEDIA_EVIDENCE_VERSION
+			| SETTLEMENT_VERSION
+			| MIGRATION_VERSION
+			| ASK_VERIFICATION_VERSION
 	) {
 		&["queue_wave_read"]
 	} else {
@@ -255,7 +279,18 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 		.chain(breaker)
 	{
 		let mut target = QualifiedRef::builtin(node, name);
-		if matches!(version, VERSION | SETTLEMENT_VERSION | MIGRATION_VERSION) {
+		if name == "task_plan_apply"
+			&& matches!(
+				version,
+				SETTLEMENT_VERSION
+					| MIGRATION_VERSION
+					| ASK_VERIFICATION_VERSION
+					| WORK_QUEUE_ITEMS_VERSION
+					| DISCOVERY_VERSION
+			) {
+			target.version = "1.2.0".into();
+		}
+		if matches!(version, SETTLEMENT_VERSION | MIGRATION_VERSION) {
 			if matches!(name, "topology_check" | "topology_apply") {
 				target.version = "1.3.0".into();
 			}
@@ -275,7 +310,7 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 				}
 				_ => {}
 			}
-		} else {
+		} else if !matches!(version, VERSION | MEDIA_EVIDENCE_VERSION) {
 			match name {
 				"goal_propose" => target.version = "1.1.0".into(),
 				"topology_check" | "topology_apply" | "task_plan_apply" => {
@@ -387,7 +422,7 @@ mod tests {
 
 	#[test]
 	fn page_reading_is_deferred_and_the_existing_guide_stays_resident() {
-		let [guide, agent] = definitions("aidash://test").unwrap();
+		let [guide, agent] = definitions_for_version("aidash://test", SETTLEMENT_VERSION).unwrap();
 		let text = guide.config["instructions"].as_str().unwrap();
 		let [old, _] = definitions_for_version("aidash://test", WORK_QUEUE_ITEMS_VERSION).unwrap();
 		assert_eq!(
@@ -617,10 +652,13 @@ mod tests {
 		let mut expected = migration_agent.config.clone();
 		expected["bindings"][0]["target"]["version"] = json!(SETTLEMENT_VERSION);
 		assert_eq!(settlement_agent.config, expected);
+		let [media_evidence, media_evidence_agent] =
+			definitions_for_version(node, MEDIA_EVIDENCE_VERSION).unwrap();
+		assert_eq!(media_evidence.version, "0.1.14");
 		let [current, current_agent] = definitions(node).unwrap();
-		assert_eq!(current.version, "0.1.14");
-		// The current release only adds the Breaker Hold resume.
-		let mut expected = settlement_agent.config.clone();
+		assert_eq!(current.version, "0.1.15");
+		// The current release adds the Breaker Hold resume on top of 0.1.14.
+		let mut expected = media_evidence_agent.config.clone();
 		expected["bindings"][0]["target"]["version"] = json!(VERSION);
 		expected["bindings"].as_array_mut().unwrap().push(json!({
 			"kind":"tool","target":QualifiedRef::builtin(node, BREAKER_RESUME),

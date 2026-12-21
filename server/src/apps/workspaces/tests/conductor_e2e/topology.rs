@@ -321,7 +321,7 @@ async fn until_phase(scenario: &Scenario, phase: RunPhase) -> Run {
 			!run.phase().is_terminal(),
 			"{:?}: {:?}",
 			run.phase(),
-			run.error
+			run.causes
 		);
 		tick(&worker).await;
 	}
@@ -978,6 +978,54 @@ async fn the_conductor_cannot_replace_the_playbook_the_requester_chose(
 
 // -------------------------------------------------------- approvals and edits
 
+#[rstest::rstest]
+#[tokio::test]
+async fn goal_propose_1_0_0_latest_keeps_the_requesters_pin_after_approval(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let arguments = json!({"goal":"Check the report.","saved_topology":{"id":"report-team","version":"latest"}});
+	let scenario = Scenario::start(
+		&fixture,
+		false,
+		vec![call("goal_propose", arguments.clone())],
+		Start::Requester(document()),
+	)
+	.await;
+	scenario.pin_conductor_tools("0.1.5", Some("1.0.0")).await;
+	require_call_approval(&scenario).await;
+	let admin = common::BrowserMapping::new(&scenario.runtime, "acme", "alice").await;
+	let (status, mode) = admin
+		.send(
+			"PUT",
+			&format!("/api/threads/{}/approval-mode", scenario.thread),
+			json!({"mode":"manual"}),
+		)
+		.await;
+	assert_eq!(status, 200, "{mode}");
+	let waiting = scenario
+		.advance_until(|run| common::awaited_tool_call(run).is_some())
+		.await;
+	let (approval, pending) = common::awaited_tool_call(&waiting).unwrap();
+	assert_eq!(pending.name, "goal_propose");
+	assert_eq!(pending.arguments, arguments);
+	assert!(scenario.card().await["conductor"]["goal"]["goal"].is_null());
+	let (status, decided) =
+		common::decide_tool_call(&scenario.app, &scenario.token, approval, "allow_once").await;
+	assert_eq!(status, 200, "{decided}");
+	scenario.advance_until(|run| run.recovery.team_wait).await;
+	let card = scenario.card().await;
+	let books = &card["task_plan"]["playbooks"];
+	assert_eq!(books["use"], "as_written", "{card}");
+	assert_eq!(books["items"][0]["id"], "report-team", "{card}");
+	assert_eq!(books["items"][0]["version"], "1.0.0", "{card}");
+	assert_eq!(
+		card["topology"]["document"]["participants"],
+		document()["participants"]
+	);
+}
+
 /// The requester refuses the approval the Conductor's Goal needs: no Goal is
 /// written and no team is made. Allowing it once writes the Goal.
 #[rstest::rstest]
@@ -1317,6 +1365,119 @@ async fn a_participant_that_could_not_do_its_work_wakes_the_conductor(
 	assert!(
 		script_is_consumed(&scenario),
 		"the failed Participant never woke the Conductor"
+	);
+	let run = scenario.until(RunPhase::Waiting).await;
+	assert!(!run.recovery.team_wait, "the Conductor is awake and asking");
+}
+
+/// #1847, ADR 0222: a team member that ends with `could_not` while another
+/// writer holds its Card no longer waits for the Card or fails. Its Run
+/// leaves a Settle Request and waits; once the Card is free, the Card Writer
+/// ends the Task and the Run and the Conductor wakes as before.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_member_that_could_not_settles_through_the_card_writer_while_its_card_is_busy(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let topology = star_team(&["b"], "The hub checks with b.");
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("topology_apply", json!({"document":topology.to_string()})),
+			call("work_handoff", json!({"instruction":"Check the report."})),
+			ask_user("A Participant could not do its work; how should I proceed?"),
+		],
+	)
+	.await;
+	script_participants(
+		&scenario,
+		vec![(
+			"a",
+			vec![
+				call(
+					"task_outcome",
+					json!({"outcome":"could_not","reason":"The source is missing."}),
+				),
+				say("I could not check the report."),
+			],
+		)],
+		vec![],
+	);
+	scenario.advance_until(|run| run.recovery.team_wait).await;
+	let driver = scenario.runtime.store.pool.fixture_driver();
+	// Another Card writer holds every Card until the member has asked.
+	let mut holder = driver.begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *holder)
+		.await
+		.unwrap();
+	let held = sqlx::query(
+		"INSERT INTO card_heads (card_id, tenant) \
+		 SELECT id, tenant FROM threads WHERE id IN \
+		 (SELECT card_thread_id FROM threads WHERE card_thread_id IS NOT NULL) \
+		 ON CONFLICT (card_id) DO UPDATE SET tenant = EXCLUDED.tenant",
+	)
+	.execute(&mut *holder)
+	.await
+	.unwrap()
+	.rows_affected();
+	assert!(held > 0, "the team has a Card");
+	// Only the right to write the Card (ADR 0222). The Card's Thread row
+	// stays free: the Task triggers still lock it until #1847's PR 4, and the
+	// member's own Task writes must not wait for this writer.
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	let count = |sql: &'static str| async move {
+		sqlx::query_scalar::<_, i64>(sql)
+			.fetch_one(driver)
+			.await
+			.unwrap()
+	};
+	let mut asked = false;
+	for _ in 0..200 {
+		let ticked = tokio::time::timeout(std::time::Duration::from_secs(30), tick(&worker)).await;
+		assert!(ticked.is_ok(), "a worker waited for the busy Card");
+		if count("SELECT count(*) FROM settle_requests").await > 0 {
+			asked = true;
+			break;
+		}
+	}
+	assert!(asked, "the member never left a Settle Request");
+	assert_eq!(
+		count(
+			"SELECT count(*) FROM task_executions te JOIN settle_requests sr ON sr.run_id = te.id \
+			 WHERE te.lease_owner IS NULL AND te.causes->'current_wait'->>'kind' = 'settle' \
+			 AND te.phase NOT IN ('COMPLETED','FAILED','CANCELLED')"
+		)
+		.await,
+		1,
+		"the member's Run waits for its Card, held by no worker"
+	);
+	holder.rollback().await.unwrap();
+	for _ in 0..200 {
+		if script_is_consumed(&scenario) {
+			break;
+		}
+		tick(&worker).await;
+	}
+	assert!(
+		script_is_consumed(&scenario),
+		"the failed Participant never woke the Conductor"
+	);
+	assert_eq!(count("SELECT count(*) FROM settle_requests").await, 0);
+	assert_eq!(
+		count(
+			"SELECT count(*) FROM events WHERE data->>'settled_by' = 'card_writer' \
+			 AND kind IN ('execution.completed','execution.failed')"
+		)
+		.await,
+		1,
+		"the Card Writer ended the member's Run"
 	);
 	let run = scenario.until(RunPhase::Waiting).await;
 	assert!(!run.recovery.team_wait, "the Conductor is awake and asking");
@@ -3050,6 +3211,20 @@ async fn an_ask_reply_from_a_non_writer_is_relayed_by_the_host(
 	)
 	.await;
 	assert_eq!(status, 200, "{history}");
+	let ask = history["messages"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter_map(|m| m["message"]["content"].as_str())
+		.find(|body| body.ends_with("Check the amount."))
+		.unwrap();
+	let (header, body) = ask.split_once('\n').unwrap();
+	assert!(header.starts_with("[request_id: req-") && header.ends_with(']'));
+	assert_eq!(body, "Check the amount.");
+	assert!(scenario.requests.lock().unwrap().iter().any(|request| {
+		let messages = request["messages"].to_string();
+		messages.contains(header) && messages.contains(&format!("Your Participant id is {sender}."))
+	}));
 	let replies: Vec<_> = history["messages"]
 		.as_array()
 		.unwrap()

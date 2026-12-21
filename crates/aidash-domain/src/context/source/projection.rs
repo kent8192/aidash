@@ -2,6 +2,7 @@
 //! projection and complete-request fitting. Native defaults retain their layout.
 use super::*;
 use crate::{
+	capabilities::skills::SkillDetailArguments,
 	context::Context,
 	projection::native::{Envelope, Source, Trust},
 	provider::{ModelContext, ModelRequest},
@@ -13,11 +14,45 @@ pub(crate) struct Projection {
 	pub step: Vec<Envelope>,
 }
 
+// Revision and integrity pins stay in SourceContribution. Fit the request
+// against the same public identity that the provider actually receives.
+pub fn skill_source(item: &SourceContribution) -> bool {
+	let name = &item.identity.item;
+	name.starts_with("skills/")
+		|| name.starts_with("registry_skills/")
+		|| item
+			.placement
+			.as_ref()
+			.is_some_and(|p| matches!(p.slot.as_str(), "skills" | "registry_skills"))
+}
+
+fn public_identity(item: &SourceContribution) -> Value {
+	let id = &item.identity;
+	if skill_source(item) {
+		json!({"source":id.source,"item":id.item,"range":id.range})
+	} else {
+		json!(id)
+	}
+}
+
 fn declared_envelope(contribution: &SourceContribution) -> Envelope {
-	Envelope {
-		source: Source::ContextSource,
-		provenance: json!({
-			"identity": contribution.identity,
+	let identity = public_identity(contribution);
+	let provenance = if skill_source(contribution) {
+		// Persisted routes can still carry the old digest argument.
+		let detail = contribution.detail.as_ref().and_then(|route| {
+			let arguments =
+				serde_json::from_value::<SkillDetailArguments>(route.arguments.clone()).ok()?;
+			Some(json!({"tool": route.tool, "arguments": arguments}))
+		});
+		json!({
+			"identity": identity,
+			"detail": detail,
+			"placement": contribution.placement,
+			"completeness": contribution.completeness,
+		})
+	} else {
+		json!({
+			"identity": identity,
 			"sources": contribution.provenance,
 			"dependencies": contribution.dependencies,
 			"completeness": contribution.completeness,
@@ -25,7 +60,11 @@ fn declared_envelope(contribution: &SourceContribution) -> Envelope {
 			"placement": contribution.placement,
 			"fetched_digest": contribution.fetched_digest,
 			"content_digest": contribution.content_digest,
-		}),
+		})
+	};
+	Envelope {
+		source: Source::ContextSource,
+		provenance,
 		revision: None,
 		trust: Trust::Data,
 		content: contribution.content.clone(),
@@ -174,12 +213,12 @@ pub(crate) fn fit(request: &mut ModelRequest, contributions: &[SourceContributio
 	let mut selected = candidates
 		.iter()
 		.filter(|item| item.mandatory)
-		.map(|item| item.identity.key())
+		.map(|item| digest(&public_identity(item)))
 		.collect::<BTreeSet<_>>();
 	retain(request, &selected);
 	for item in candidates.into_iter().filter(|item| !item.mandatory) {
 		let mut proposal = selected.clone();
-		proposal.insert(item.identity.key());
+		proposal.insert(digest(&public_identity(item)));
 		let mut candidate = original.clone();
 		retain(&mut candidate, &proposal);
 		if candidate.estimated_total_tokens() <= window {

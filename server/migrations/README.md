@@ -1,11 +1,59 @@
 # Aidash native migration history
 
 For #1849, `registry/0129_queue_resume_tool` extends the PostgreSQL descriptor
-validator after `registry/0128_merge_topology_and_external_agent_descriptor`.
+validator after `registry/0129_internal_preinstalled_tools`.
 The registered `queue_resume` operation uses the Conductor provider and the
 existing task plan read contract. Reinhardt has no typed operation for
 PostgreSQL function bodies. The reverse migration checks every Tenant and
 refuses to remove the validator while any registered tool uses the operation.
+
+`execution/0310_merge_placement_and_journals` joins the placement and cache
+history with Context Journals. `knowledge/0082_merge_drive_and_tenant_dreaming`
+joins Drive index staging with Tenant Dreaming. Both preserve the migration
+identifiers on each branch and make no schema or data changes.
+
+For #1969, `registry/0129_internal_preinstalled_tools` extends the Registry
+descriptor validator to admit Internal Preinstalled Memory operations.
+Reinhardt has no typed operation for PostgreSQL function bodies. Reversal
+refuses to invalidate registered descriptors across Tenants.
+
+For #1673, `execution/0305_event_publication` prepares the optional event
+buffer on the writing PostgreSQL connection. Reinhardt has no DDL for a
+session-local table with `ON COMMIT DELETE ROWS` or its trigger functions.
+The server role needs temporary table privileges. The shared event table,
+identity and foreign keys stay intact. Drain staged writers and close their
+pooled sessions before reversal so no temporary trigger depends on the
+function being removed. Legacy writers use the existing placement rule.
+The event-specific guard checks the same atomic gate for both tables with a
+fixed search path. It permits Egress to publish with its existing event grants
+while keeping the gate inaccessible. The key guard covers the Worker's
+read-only Node directory. Neither guard resolves caller-provided relations.
+
+Before applying `execution/0306_upload_transfer_leases`, stop all upload
+writers and collectors across Cells. Drain pending writes and upgrade both
+roles together. An older collector can remove a digest still in use by a
+transfer. For rollback, stop new writes, reconcile uncertain outcomes and
+let a compatible collector finish or reclaim every transfer, including
+expired ones. Drain legacy intents before stopping that collector. Never
+delete reservations by hand. The migration uses PostgreSQL DDL for a
+column comment and a rollback-only check, which have no typed Reinhardt
+equivalents. The check runs under the table lock before any columns drop.
+If it fails, keep the current schema and complete recovery with a
+transfer-aware version.
+
+For #1267, `knowledge/0075_embedding_attempts` records an embedding dispatch
+before a provider can charge for it. `0076_embedding_attempts_state` supplies
+the model state. The physical migration uses PostgreSQL DDL for forced row
+security and a transactional downgrade check. Reinhardt does not express
+those operations. Declining a retry ends the request. It cannot prove that
+the earlier dispatch was free or that its reply will never arrive.
+
+Stop every old indexing process, including combined servers, **before**
+migrating any Cell. Check each Cell's migration ledger before restarting
+workers. Keep the binary and its migration tree together. An older image
+cannot start on this history. Downgrade refuses to discard unresolved heads,
+including decisions awaiting dispatch. Recover with a compatible image and
+preserve the attempt ledger. See the [operator steps](../README.md#rolling-out-embedding-retry-consent).
 
 For #1606, `registry/0126_queue_wave_read` extends the PostgreSQL descriptor
 validator after `registry/0125_playbook_definition_lock`. The registered
@@ -248,6 +296,14 @@ define the Node trigger, forced Tenant row policies and PostgreSQL validators
 because Reinhardt has no typed operations for them. Reversing the tool
 contract requires removing persisted Drive tool definitions and Agent
 configurations that remove the `drive_search` default.
+
+`knowledge/0077_drive_index_staging` and `0078_drive_index_staging_state`
+follow the paid embedding ledger. The private build owns pinned inputs
+and their passage batches through cascading Tenant-scoped foreign keys.
+The three pairs of SQL assets implement forced PostgreSQL row security,
+which Reinhardt cannot express. Existing published passages and requests
+stay in their original tables. Drain old workers before migration and
+keep the new ledger and staging tables together during recovery.
 
 `execution/0197_unorder_runs` through `0201_retire_area_holds` follow the Drive
 tool contract at `0196`. They retire the Working Area queue and file manifests
@@ -1424,3 +1480,38 @@ wrapper delegates every operation it does not own to the validator it
 replaced, so either order of application gives the same contract. The merge
 keeps both histories' names, so a database that already applied either side
 records nothing twice.
+
+`execution/0306_upload_transfer_leases` adds nullable fields to the physical
+reservation ledger from 0118. A transfer keeps its own UUID and deadline.
+The tus ID identifies the protected upload and survives termination until
+cleanup, so there is no cascading foreign key. Assemblies check the net
+charge when replacing their parts. Stop older writers and collectors before
+activation. Drain leased reservations before downgrading or reversing it.
+
+`workspaces/0145_drop_task_plan_node_stops` drops the `task_plan_node_stops` table (and its forced RLS policy in SQL forward/backward scripts), because remote Node stop tracking and 30-second reconciliation moved into the Subnode Journal (`EndKind::Node` in `ends_unconfirmed`, reconciled by `conductor/journal/reconcile.rs`) (#1732).
+
+`identity/0182_run_inputs` (after `identity/0181_merge_topology_and_model_relations`
+and `execution/0191_authorization_read_model_state`) creates
+`authorization_run_inputs` and `authorization_publications` (ADR 0221). SQL
+assets add the `walk` and `audience_scope` checks and the forced Tenant row
+policies, which Reinhardt has no typed operations for. `identity/0183_run_inputs_keys`
+is database-only and adds the Tenant references and the lookup indexes that
+the models do not declare. Rows written before these migrations get no Run
+Inputs (ADR 0221, decision 8); recreate rig databases.
+
+`identity/0184_merge_decisions_and_inputs` joins the decision count guards
+and Run Input keys. `execution/0309_merge_placement_and_cache` joins the
+placement wait fence and cache retention. Both are empty migrations. Keep
+the existing names on both sides so an upgrade from either branch can apply
+the missing dependencies once. Schedule a write pause for cache retention
+index creation on the usage ledger before restarting workers.
+
+`execution/0310_ask_delivery` adds nullable delivery metadata to Run Inputs.
+Apply it before deploying the readers in ADR 0239. Roll back writers and
+readers before reversing the column addition. Reversal loses delivery proof.
+
+`identity/0185_cache_placement` gives the server and worker the same
+Tenant-scoped placement digest for ADR 0116 cache keys. PostgreSQL function
+privileges and SECURITY DEFINER are outside Reinhardt's typed schema operations.
+Apply before starting the new binary. Old cache entries expire under their
+old keys. Roll the binaries back before dropping the function.

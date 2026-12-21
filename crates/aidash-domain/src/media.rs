@@ -67,29 +67,17 @@ pub enum ModelMedia {
 	PageImage(PageImageSelection),
 }
 
-/// An image selected with file_read, keyed by its digest and source location.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
+mod origin;
+pub use origin::*;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct PageImageSelection {
-	#[serde(default, skip_serializing_if = "Option::is_none")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub visual: Option<crate::capabilities::extraction::VisualOptions>,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub thread_attachment: Option<ThreadAttachmentSelection>,
-	/// SHA-256 of the PNG.
+	pub origin: PageImageOrigin,
 	pub page_image: String,
 	pub page: u32,
-	/// The path of the document the page belongs to, as the Agent sees it.
-	pub source_path: String,
-	/// SHA-256 of the document the page was drawn from.
 	pub source_digest: String,
-	/// The Drive entry the page was drawn from; none for a Reference file.
-	/// The inference that uses the page checks the source is still readable.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub drive_entry: Option<Uuid>,
-	/// The Agent version whose Reference Documents the page was drawn from.
-	/// Only Runs of that version may use it (#1168 decision 15).
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub reference_document: Option<ReferenceDocumentSource>,
 }
 
 /// The Agent version a Reference Document belongs to.
@@ -196,13 +184,12 @@ mod tests {
 	fn a_page_image_round_trips_as_itself_and_needs_image_modality() {
 		let page = ModelMedia::PageImage(PageImageSelection {
 			visual: None,
-			thread_attachment: None,
 			page_image: "a".repeat(64),
 			page: 12,
-			source_path: "references/book.pdf".into(),
+			origin: crate::media::PageImageOrigin::Reference {
+				path: "references/book.pdf".into(),
+			},
 			source_digest: "b".repeat(64),
-			drive_entry: None,
-			reference_document: None,
 		});
 		let stored = serde_json::to_value(&page).unwrap();
 		assert_eq!(serde_json::from_value::<ModelMedia>(stored).unwrap(), page);

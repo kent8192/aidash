@@ -308,6 +308,13 @@ impl InferenceUsage {
 		Self::abandon(tx, run, Some(lease), None).await
 	}
 
+	/// A terminal worker save relinquishes the last lease. There will be no
+	/// next claim to recover interrupted Run attempts. Keep late-report handling
+	/// identical to lease recovery and leave independent auxiliary calls alone.
+	pub(crate) async fn abandon_at_end(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<()> {
+		Self::abandon(tx, run, None, None).await
+	}
+
 	fn abandon_update() -> UpdateStatement {
 		Query::update()
 			.table(Alias::new(Self::table_name()))

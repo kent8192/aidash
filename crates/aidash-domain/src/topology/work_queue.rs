@@ -1,8 +1,14 @@
 //! Pure domain state machine for Work Queues, congestion-driven dynamic scaling,
 //! the Breaker Hold, per-item Item Output Folders, and ACP External Agent
-//! concurrency and Shared Outage contracts (ADR 0193, ADR 0222).
+//! concurrency and Shared Outage contracts (ADR 0193, ADR 0244).
 pub mod delivery;
 pub mod execution;
+pub mod resolver;
+
+pub use resolver::{
+	ItemActivity, ItemWaitResolver, ParticipantActivity, ParticipantWaitResolver,
+	QueueAdmissionWait,
+};
 
 use super::{QueueItemInput, QueueItemSpec};
 use chrono::{DateTime, Utc};
@@ -68,7 +74,7 @@ pub fn normalize_item(input: &QueueItemInput, index: usize) -> QueueItemSpec {
 			QueueItemSpec {
 				item_id,
 				instruction: format!("Process input: {value}"),
-				inputs: vec![value.clone()],
+				inputs: vec![super::QueueItemInputValue::Text(value.clone())],
 				completion_criteria: None,
 				evidence_requirements: vec![],
 			}
@@ -332,7 +338,7 @@ impl AimdScaler {
 /// Initial consecutive-failure circuit breaker.
 /// Trips only when zero items have succeeded and `threshold` consecutive
 /// logical failures occur. A trip holds dispatch instead of cancelling the
-/// queue: the Breaker Hold (#1849, ADR 0222).
+/// queue: the Breaker Hold (#1849, ADR 0244).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CircuitBreaker {
 	pub threshold: u32,
@@ -801,6 +807,12 @@ impl WorkQueueState {
 
 	/// Number of items currently runnable (used for K8s HPA metric `aidash_work_queue_runnable_items`).
 	pub fn runnable_count(&self) -> usize {
+		self.runnable_count_with_corrections(|_| false)
+	}
+
+	/// Count a waiting item when its Back Pass reply has arrived. The caller
+	/// owns the pending notices, which are separate from the queue state.
+	pub fn runnable_count_with_corrections(&self, ready: impl Fn(&str) -> bool) -> usize {
 		if self.stopped
 			|| self.circuit_breaker.hold.is_some()
 			|| self.sign_in_hold.is_some()
@@ -812,7 +824,7 @@ impl WorkQueueState {
 			.values()
 			.filter(|item| {
 				item.status == QueueItemStatus::Pending
-					&& !item.awaiting_correction
+					&& (!item.awaiting_correction || ready(&item.item_id))
 					&& !item.judgment_hold
 			})
 			.count()
@@ -847,23 +859,18 @@ impl WorkQueueState {
 		self.take_pending(admission, 1).pop()
 	}
 
+	/// Whether one item may occupy a slot, including a held judgment resuming
+	/// without selecting a new item or spending another attempt.
+	pub fn can_start(&self, admission: DispatchAdmission) -> bool {
+		self.available_slots(admission) != 0
+	}
+
+	pub(super) fn available_slots(&self, admission: DispatchAdmission) -> usize {
+		self.dispatch_slots(admission).unwrap_or_default()
+	}
+
 	fn take_pending(&mut self, admission: DispatchAdmission, maximum: usize) -> Vec<String> {
-		if self.stopped
-			|| self.circuit_breaker.hold.is_some()
-			|| self.sign_in_hold.is_some()
-			|| self.outage_hold.is_some()
-			|| admission.budget_refused
-			|| admission.capacity_waiting
-			|| self
-				.scaler
-				.dispatch_hold_until
-				.is_some_and(|until| admission.now < until)
-		{
-			return Vec::new();
-		}
-		let limit = self.scaler.effective_limit() as usize;
-		let running = self.running_count();
-		let slots = limit.saturating_sub(running);
+		let slots = self.available_slots(admission);
 		if slots == 0 {
 			return Vec::new();
 		}
@@ -1356,7 +1363,9 @@ mod tests {
 		QueueItemSpec {
 			item_id: id.into(),
 			instruction: format!("Analyze {id}"),
-			inputs: vec![format!("docs/{id}.pdf")],
+			inputs: vec![crate::topology::QueueItemInputValue::Text(format!(
+				"docs/{id}.pdf"
+			))],
 			completion_criteria: Some("Verified markdown report".into()),
 			evidence_requirements: vec![],
 		}

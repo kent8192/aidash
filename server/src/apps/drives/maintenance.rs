@@ -75,7 +75,7 @@ async fn retain_tenant(store: &Store, tenant: &str) -> Result<()> {
 	for drive in drives {
 		store
 			.pool
-			.atomic(&scope, async |tx| retain_drive(tx, tenant, drive.id).await)
+			.scoped(&scope, async |tx| retain_drive(tx, tenant, drive.id).await)
 			.await?;
 	}
 	store
@@ -85,7 +85,7 @@ async fn retain_tenant(store: &Store, tenant: &str) -> Result<()> {
 }
 
 async fn retain_drive(
-	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	native: &mut crate::database::native::Transaction,
 	tenant: &str,
 	drive: Uuid,
 ) -> Result<()> {
@@ -94,6 +94,7 @@ async fn retain_drive(
 		drive::{BaseVersion, PublishBase},
 		policy::SubjectKind,
 	};
+	let tx = &mut **native;
 	let snapshot = AuthorizationBundle::lock_snapshot(tx, tenant, false).await?;
 	let now = Utc::now();
 	#[derive(Deserialize)]
@@ -135,7 +136,7 @@ async fn retain_drive(
 				may_request_work: true,
 			};
 			db::publish(
-				tx,
+				native,
 				&drive,
 				&system,
 				&PublishBase::Paths(paths),
@@ -150,6 +151,7 @@ async fn retain_drive(
 			)
 			.await?;
 		}
+		let tx = &mut **native;
 		let historical = db::select("drive_entries", tenant)
 			.and_where(db::col("drive_id").eq(Expr::value(drive.id)))
 			.and_where(db::col("path").like("private/%"))
@@ -294,6 +296,8 @@ async fn retain_cache(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	tenant: &str,
 ) -> Result<()> {
+	index::retain(tx, tenant).await?;
+	crate::apps::knowledge::repositories::paid::retain_vectors(tx, tenant).await?;
 	// Passages belong to the Tenant's digest cache, so Node purge can
 	// remove one Drive without deleting embeddings another Drive still uses.
 	let referenced = Query::select()

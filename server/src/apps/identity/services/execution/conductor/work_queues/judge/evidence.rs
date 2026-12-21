@@ -3,14 +3,53 @@ use super::{
 	Access, Error, Federation, ItemExecution, JudgeCandidate, Result, Run, TenancyScope, goals,
 	json, packet, storage,
 };
-use crate::apps::execution::repositories::goal_evidence;
+use crate::apps::execution::{models::RunInput, repositories::goal_evidence};
 use aidash_domain::{
 	goal::{Judgment, Verdict},
 	registry::rules::digest,
 	topology::EvidenceRequirement as Requirement,
 };
+use aidash_domain::{
+	media::{MediaSourceRef, PageImageSelection},
+	topology::{EvidenceSource, HandoffOperation},
+};
 use serde_json::Value;
+
+#[derive(serde::Serialize)]
+struct AcceptedImage {
+	participant: String,
+	source: MediaSourceRef,
+	page: u32,
+	source_digest: String,
+	image_digest: String,
+	#[serde(skip)]
+	selection: PageImageSelection,
+}
+fn resolve(source: &EvidenceSource, page: u32, images: &[AcceptedImage]) -> Result<MediaSourceRef> {
+	match source {
+		EvidenceSource::Bound(target) => Ok(target.clone()),
+		EvidenceSource::Input => Err(Error::Forbidden),
+		EvidenceSource::LegacyUnqualified(path) => {
+			let drive = MediaSourceRef::legacy_drive(path);
+			let mut candidates = images.iter().filter(|i| {
+				i.page == page
+					&& drive.as_ref().map_or_else(
+						|| i.source.location() == path.trim_matches('/'),
+						|d| d == &i.source,
+					)
+			});
+			let first = candidates.next().ok_or(Error::Forbidden)?;
+			if candidates.any(|other| other.selection.origin != first.selection.origin) {
+				return Err(Error::Forbidden);
+			}
+			Ok(first.source.clone())
+		}
+	}
+}
+
 use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) const STALE_MANIFEST: &str = "STORAGE_MANIFEST_STALE";
 
 pub(super) struct Snapshot {
 	pub data: Value,
@@ -43,7 +82,12 @@ impl Snapshot {
 	}
 }
 
-fn handoff(exec: &ItemExecution, from: &str, to: &str, operation: &str) -> Option<Value> {
+fn handoff(
+	exec: &ItemExecution,
+	from: &str,
+	to: &str,
+	operation: &HandoffOperation,
+) -> Option<Value> {
 	let start = [from, to]
 		.into_iter()
 		.filter_map(|id| exec.participant_start.get(id))
@@ -51,11 +95,34 @@ fn handoff(exec: &ItemExecution, from: &str, to: &str, operation: &str) -> Optio
 		.copied()
 		.unwrap_or(0);
 	let eligible = |e: &&aidash_domain::topology::work_queue::QueueEvent| e.seq >= start;
-	let reply = matches!(operation, "work_return" | "return");
+	use HandoffOperation::*;
+	let reply = *operation == WorkReturn;
+	if reply && exec.phase == aidash_domain::topology::work_queue::execution::ItemPhase::Cancelled {
+		return None;
+	}
 	let ask = if reply {
 		let e = exec.history.iter().rev().filter(eligible).find(|e| {
-			e.operation == "ask" && e.from.as_deref() == Some(to) && e.to.as_deref() == Some(from)
+			e.operation == "ask"
+				&& e.from.as_deref() == Some(to)
+				&& (e.to.as_deref() == Some(from)
+					|| exec.history.iter().any(|r| {
+						r.seq > e.seq
+							&& r.request_id == e.request_id
+							&& r.from.as_deref() == Some(from)
+							&& r.to.as_deref() == Some(to)
+							&& matches!(r.operation.as_str(), "host_return" | "work_return")
+					}))
 		})?;
+		if let Some(doc) = &exec.document
+			&& !aidash_domain::topology::evidence::reply_route(
+				doc,
+				&exec.entries,
+				to,
+				e.to.as_deref()?,
+				from,
+			) {
+			return None;
+		}
 		Some((e.seq, e.request_id.as_deref()?))
 	} else {
 		None
@@ -70,12 +137,12 @@ fn handoff(exec: &ItemExecution, from: &str, to: &str, operation: &str) -> Optio
 					matches!(e.operation.as_str(), "work_return" | "host_return")
 						&& e.seq > seq && e.request_id.as_deref() == Some(id)
 				}
-				None if operation == "back_pass" => e.operation == "back_pass",
-				None if operation == "pass" => {
+				None if *operation == BackPass => e.operation == "back_pass",
+				None if *operation == Pass => {
 					e.operation == "pass"
 						|| (e.operation == "host_return" && e.request_id.is_none())
 				}
-				None => e.operation == operation && e.request_id.is_some(),
+				None => *operation == Ask && e.operation == "ask" && e.request_id.is_some(),
 			}
 	})?;
 	Some(
@@ -87,13 +154,7 @@ fn same_page(
 	a: &aidash_domain::media::PageImageSelection,
 	b: &aidash_domain::media::PageImageSelection,
 ) -> bool {
-	a.source_path == b.source_path
-		&& a.source_digest == b.source_digest
-		&& a.page == b.page
-		&& a.page_image == b.page_image
-		&& a.drive_entry == b.drive_entry
-		&& a.thread_attachment == b.thread_attachment
-		&& a.reference_document == b.reference_document
+	a == b
 }
 
 async fn submitted_file(
@@ -103,13 +164,14 @@ async fn submitted_file(
 	path: &str,
 	named: Option<&str>,
 	read: bool,
+	manifests: &storage::LivePodManifests,
 ) -> Result<Option<Value>> {
 	let mut verified = None;
 	for (name, run) in runs {
 		if named.is_some_and(|id| id != name) {
 			continue;
 		}
-		match storage::check(f, access, run, path, read && named.is_some()).await? {
+		match storage::check(f, access, run, path, read && named.is_some(), manifests).await? {
 			storage::Check::Verified(record) => {
 				if verified
 					.as_ref()
@@ -123,9 +185,102 @@ async fn submitted_file(
 			}
 			storage::Check::Missing | storage::Check::Unread => {}
 			storage::Check::Unavailable => return Err(Error::Forbidden),
+			storage::Check::Stale => return Err(Error::Conflict(STALE_MANIFEST.into())),
 		}
 	}
 	Ok(verified)
+}
+
+/// Use the same round-robin budget for planning and for the locked evidence packet.
+fn read_back_paths(
+	runs: &BTreeMap<String, Run>,
+	output_dir: &str,
+) -> (Vec<(String, String)>, usize) {
+	let mut observed: Vec<_> = runs
+		.iter()
+		.map(|(name, run)| (name, storage::observed_paths(run, output_dir).into_iter()))
+		.collect();
+	let mut remaining = observed.iter().map(|(_, paths)| paths.len()).sum::<usize>();
+	let mut selected = Vec::new();
+	while selected.len() < 8 && remaining > 0 {
+		for (name, paths) in &mut observed {
+			if selected.len() == 8 {
+				break;
+			}
+			if let Some(path) = paths.next() {
+				selected.push(((*name).clone(), path));
+				remaining -= 1;
+			}
+		}
+	}
+	(selected, remaining)
+}
+
+fn absolute_path(c: &JudgeCandidate, path: &str) -> String {
+	if path.starts_with('/') {
+		path.to_owned()
+	} else {
+		format!("{}{path}", c.output_dir)
+	}
+}
+
+/// Prefetch live Pod file manifests outside any database transaction or judge lock.
+pub(super) async fn prefetch(
+	f: &Federation,
+	scope: &TenancyScope,
+	c: &JudgeCandidate,
+) -> Result<storage::LivePodManifests> {
+	if f.store.capabilities.0.runner.is_none() {
+		return Ok(storage::LivePodManifests::default());
+	}
+	let mut runs = BTreeMap::new();
+	for (name, p) in &c.exec.participants {
+		let source = p.source().ok_or(Error::Forbidden)?;
+		let run = f.store.run(scope, source.run).await?;
+		if run.task_id != source.task || run.id != source.run {
+			return Err(Error::Forbidden);
+		}
+		runs.insert(name.clone(), run);
+	}
+	let mut paths_by_run: BTreeMap<String, Vec<String>> = BTreeMap::new();
+	for (name, path) in read_back_paths(&runs, &c.output_dir).0 {
+		paths_by_run.entry(name).or_default().push(path);
+	}
+	for requirement in &c.exec.evidence_requirements {
+		if let Requirement::File { path, participant }
+		| Requirement::ReadBack { path, participant } = requirement
+		{
+			let absolute = absolute_path(c, path);
+			for name in runs.keys() {
+				if participant.as_deref().is_none_or(|id| id == name) {
+					paths_by_run
+						.entry(name.clone())
+						.or_default()
+						.push(absolute.clone());
+				}
+			}
+		}
+	}
+	if paths_by_run.is_empty() {
+		return Ok(storage::LivePodManifests::default());
+	}
+	let creator = f.store.run(scope, c.creator_run_id).await?;
+	let mut access =
+		crate::authorization::execution::access_for_run(&f.store, &creator.metadata(), true)
+			.await?
+			.ok_or(Error::Forbidden)?;
+	let plan_result = async {
+		let mut targets = Vec::new();
+		for (name, paths) in &paths_by_run {
+			if let Some(run) = runs.get(name) {
+				targets.extend(storage::plan_live_pod_targets(f, &mut access, run, paths).await?);
+			}
+		}
+		Ok(targets)
+	}
+	.await;
+	let targets = access.finish(plan_result).await?;
+	storage::fetch_live_pod_manifests(f, targets).await
 }
 
 /// Never combine the readers' permissions. A fresh access transaction rechecks transitive
@@ -134,13 +289,15 @@ pub(super) async fn collect(
 	f: &Federation,
 	scope: &TenancyScope,
 	c: &JudgeCandidate,
+	nonblocking_lock: bool,
 ) -> Result<Snapshot> {
+	let manifests = prefetch(f, scope, c).await?;
 	let creator = f.store.run(scope, c.creator_run_id).await?;
-	let mut access =
-		crate::authorization::execution::access_for_run(&f.store, &creator.metadata(), true)
-			.await?
-			.ok_or(Error::Forbidden)?;
-	let result = assemble(f, scope, &mut access, c).await;
+	let mut access = super::super::pass_access(&f.store, &creator, nonblocking_lock)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	let result =
+		crate::database::native::borrowed(assemble(f, scope, &mut access, c, &manifests)).await;
 	access.finish(result).await
 }
 
@@ -149,6 +306,7 @@ pub(super) async fn assemble(
 	scope: &TenancyScope,
 	access: &mut Access,
 	c: &JudgeCandidate,
+	manifests: &storage::LivePodManifests,
 ) -> Result<Snapshot> {
 	let exec = &c.exec;
 	let mut runs = BTreeMap::new();
@@ -156,7 +314,6 @@ pub(super) async fn assemble(
 	let mut order = Vec::new();
 	let mut sources = Vec::new();
 	let mut images = Vec::new();
-	let mut observed = Vec::new();
 	for (name, p) in &exec.participants {
 		let source = p.source().ok_or(Error::Forbidden)?;
 		let task = goals::task(&mut **access.tx, source.task, false).await?;
@@ -167,7 +324,7 @@ pub(super) async fn assemble(
 		{
 			return Err(Error::Forbidden);
 		}
-		let run = f.store.run(scope, source.run).await?;
+		let run = RunInput::read_run(&mut **access.tx, source.run).await?;
 		if run.task_id != source.task
 			|| run.id != source.run
 			|| !run.is_local(f.store.deployment.as_str())
@@ -198,10 +355,20 @@ pub(super) async fn assemble(
 			json!({"participant":name,"task_id":source.task,"run_id":source.run,"attempt":source.attempt}),
 		);
 		for image in &run.context.accepted_page_images {
-			images.push(json!({"participant":name,"source":image.source_path,"page":image.page,"source_digest":image.source_digest,"image_digest":image.page_image}));
+			if let aidash_domain::media::PageImageOrigin::Drive { entry_id, .. } = image.origin
+				&& !crate::apps::drives::repository::source_visible(access, entry_id).await?
+			{
+				return Err(Error::Forbidden);
+			}
+			images.push(AcceptedImage {
+				participant: name.clone(),
+				source: image.origin.source_ref(),
+				page: image.page,
+				source_digest: image.source_digest.clone(),
+				image_digest: image.page_image.clone(),
+				selection: image.clone(),
+			});
 		}
-		let paths = storage::observed_paths(&run, &c.output_dir);
-		observed.push((name.clone(), paths.into_iter()));
 		records.push((name.clone(), record));
 		order.push(positions);
 		runs.insert(name.clone(), run);
@@ -221,7 +388,7 @@ pub(super) async fn assemble(
 			return Err(Error::Forbidden);
 		}
 		if let Some(source) = reply.run {
-			let run = f.store.run(scope, source).await?;
+			let run = RunInput::read_run(&mut **access.tx, source).await?;
 			if run.task_id != reply.task || !access.run_visible(run.metadata()).await? {
 				return Err(Error::Forbidden);
 			}
@@ -237,26 +404,20 @@ pub(super) async fn assemble(
 	// Preserve the existing queues' ability to prove a read-back without asking
 	// the model to infer a file requirement or shell command from written prose.
 	let mut read_backs = Vec::new();
-	let mut remaining = observed.iter().map(|(_, paths)| paths.len()).sum::<usize>();
-	let mut budget = 8usize;
-	while budget > 0 && remaining > 0 {
-		for (name, paths) in &mut observed {
-			if budget == 0 {
-				break;
+	let (paths, remaining) = read_back_paths(&runs, &c.output_dir);
+	for (name, path) in paths {
+		match storage::check(f, access, &runs[name.as_str()], &path, true, manifests).await {
+			Ok(storage::Check::Verified(file)) => {
+				read_backs.push(json!({"participant":name,"file":file}))
 			}
-			if let Some(path) = paths.next() {
-				budget -= 1;
-				remaining -= 1;
-				match storage::check(f, access, &runs[name.as_str()], &path, true).await {
-					Ok(storage::Check::Verified(file)) => {
-						read_backs.push(json!({"participant":name,"file":file}))
-					}
-					Ok(storage::Check::Missing | storage::Check::Unread) => {}
-					Ok(storage::Check::Unavailable)
-					| Err(Error::Forbidden | Error::NotFound(_)) => packet.omitted += 1,
-					Err(e) => return Err(e),
-				}
+			Ok(storage::Check::Missing | storage::Check::Unread) => {}
+			Ok(storage::Check::Stale) => {
+				return Err(Error::Conflict(STALE_MANIFEST.into()));
 			}
+			Ok(storage::Check::Unavailable) | Err(Error::Forbidden | Error::NotFound(_)) => {
+				packet.omitted += 1
+			}
+			Err(e) => return Err(e),
 		}
 	}
 	packet.omitted += remaining;
@@ -267,14 +428,17 @@ pub(super) async fn assemble(
 			Requirement::File { path, participant }
 			| Requirement::ReadBack { path, participant } => {
 				let read = matches!(requirement, Requirement::ReadBack { .. });
-				let absolute = if path.starts_with('/') {
-					path.clone()
-				} else {
-					format!("{}{path}", c.output_dir)
-				};
-				let record =
-					submitted_file(f, access, &runs, &absolute, participant.as_deref(), read)
-						.await?;
+				let absolute = absolute_path(c, path);
+				let record = submitted_file(
+					f,
+					access,
+					&runs,
+					&absolute,
+					participant.as_deref(),
+					read,
+					manifests,
+				)
+				.await?;
 				(
 					record,
 					participant.clone(),
@@ -292,18 +456,19 @@ pub(super) async fn assemble(
 			} => (
 				handoff(exec, from, to, operation),
 				Some(from.clone()),
-				format!("Complete the required {operation} from {from} to {to}."),
+				format!("Complete the required {operation:?} from {from} to {to}."),
 			),
 			Requirement::PageImage {
 				source,
 				page,
 				participant,
 			} => {
+				let source = resolve(source, *page, &images)?;
 				let image = images.iter().rev().find(|i| {
-					i["participant"] == *participant && i["source"] == *source && i["page"] == *page
+					i.participant == *participant && i.source == source && i.page == *page
 				});
 				(
-					image.cloned(),
+					image.map(|i| json!(i)),
 					Some(participant.clone()),
 					format!("Read {source} page {page} as an image."),
 				)
@@ -313,6 +478,7 @@ pub(super) async fn assemble(
 				page,
 				participants,
 			} => {
+				let source = resolve(source, *page, &images)?;
 				let mut original = None;
 				let mut ids = BTreeSet::new();
 				for id in participants {
@@ -322,7 +488,7 @@ pub(super) async fn assemble(
 						.iter()
 						.find(|r| {
 							r.participant == *id
-								&& r.image.source_path == *source
+								&& r.image.origin.source_ref() == source
 								&& r.image.page == *page && exec
 								.participants
 								.get(id)
@@ -385,7 +551,9 @@ mod tests {
 	#[test]
 	fn reply_is_bound_to_the_latest_ask_and_both_participant_attempts() {
 		let mut exec = ItemExecution::new("page", 1, BTreeSet::new());
-		let check = |exec: &ItemExecution| handoff(exec, "reviewer", "reader", "work_return");
+		let check = |exec: &ItemExecution| {
+			handoff(exec, "reviewer", "reader", &HandoffOperation::WorkReturn)
+		};
 		for (op, from, to, id, matched) in [
 			("ask", "reader", "reviewer", "old", false),
 			("work_return", "reviewer", "reader", "old", true),
@@ -406,6 +574,114 @@ mod tests {
 		}
 		exec.replace_participant("reviewer");
 		assert!(check(&exec).is_none());
-		assert!(handoff(&exec, "reader", "reviewer", "ask").is_none());
+		assert!(handoff(&exec, "reader", "reviewer", &HandoffOperation::Ask).is_none());
+	}
+
+	#[test]
+	fn legacy_resolution_requires_a_unique_authorized_origin() {
+		let req: Requirement = serde_json::from_value(
+			json!({"kind":"page_image","source":"books/a.pdf","page":1,"participant":"reader"}),
+		)
+		.unwrap();
+		let Requirement::PageImage { source, .. } = req else {
+			unreachable!()
+		};
+		let mut images = vec![];
+		for node in ["able-oak-abcd1234", "able-oak-abcd1235"] {
+			let selection:PageImageSelection=serde_json::from_value(json!({"source_path":format!("Drive {node}:/books/a.pdf/"),"drive_entry":uuid::Uuid::nil(),"page":1,"source_digest":"doc","page_image":"png"})).unwrap();
+			images.push(AcceptedImage {
+				participant: "reader".into(),
+				source: selection.origin.source_ref(),
+				page: 1,
+				source_digest: "doc".into(),
+				image_digest: "png".into(),
+				selection,
+			});
+			if images.len() == 1 {
+				assert_eq!(resolve(&source, 1, &images).unwrap(), images[0].source);
+			}
+		}
+		assert_ne!(images[0].source, images[1].source);
+		let err = resolve(&source, 1, &images).unwrap_err();
+		assert!(matches!(
+			super::super::unavailable(err),
+			Ok(super::super::Decision::Hold(_))
+		));
+		assert_eq!(
+			resolve(&EvidenceSource::Bound(images[0].source.clone()), 1, &images).unwrap(),
+			images[0].source
+		);
+	}
+	#[test]
+	fn same_page_includes_authority_version_and_visual() {
+		let image = |origin: Value| {
+			serde_json::from_value::<PageImageSelection>(
+				json!({"origin":origin,"page":1,"source_digest":"same","page_image":"png"}),
+			)
+			.unwrap()
+		};
+		let attachment = |id| {
+			image(
+				json!({"kind":"thread_attachment","filename":"same.pdf","attachment":{"attachment_id":id,"message_id":uuid::Uuid::nil(),"expected_digest":"same","wav":false}}),
+			)
+		};
+		assert!(!same_page(
+			&attachment(uuid::Uuid::new_v4()),
+			&attachment(uuid::Uuid::new_v4())
+		));
+		let doc = |version: &str| {
+			image(
+				json!({"kind":"reference_document","path":"same.pdf","source":{"agent_id":"reader","agent_version":version}}),
+			)
+		};
+		assert!(!same_page(&doc("1"), &doc("2")));
+		let original = image(
+			json!({"kind":"drive","node":"able-oak-abcd1234","path":"same.pdf","entry_id":uuid::Uuid::nil()}),
+		);
+		let mut updated = original.clone();
+		updated.source_digest = "changed".into();
+		assert!(!same_page(&original, &updated));
+		let mut sheet = original.clone();
+		sheet.visual = Some(aidash_domain::capabilities::extraction::VisualOptions {
+			sheet: Some("Revenue".into()),
+			cell_range: Some("A1:B2".into()),
+			..Default::default()
+		});
+		assert!(!same_page(&original, &sheet));
+	}
+	#[test]
+	fn forwarded_answer_and_mixed_pass_routes_are_distinct() {
+		let mut exec = ItemExecution::new("p", 1, BTreeSet::new());
+		for (op, from, to, id) in [
+			("ask", "a", "b", Some("id")),
+			("pass", "b", "c", None),
+			("back_pass", "b", "d", None),
+			("work_return", "c", "a", Some("id")),
+		] {
+			exec.push_event(
+				op,
+				Some(from.into()),
+				Some(to.into()),
+				None,
+				None,
+				id.map(str::to_owned),
+				None,
+			);
+		}
+		assert!(handoff(&exec, "c", "a", &HandoffOperation::WorkReturn).is_some());
+		assert!(handoff(&exec, "b", "c", &HandoffOperation::Pass).is_some());
+		assert!(handoff(&exec, "b", "d", &HandoffOperation::Pass).is_none());
+		assert!(handoff(&exec, "b", "d", &HandoffOperation::BackPass).is_some());
+		exec.phase = aidash_domain::topology::work_queue::execution::ItemPhase::Cancelled;
+		exec.push_event(
+			"work_return",
+			Some("c".into()),
+			Some("a".into()),
+			None,
+			None,
+			Some("id".into()),
+			None,
+		);
+		assert!(handoff(&exec, "c", "a", &HandoffOperation::WorkReturn).is_none());
 	}
 }

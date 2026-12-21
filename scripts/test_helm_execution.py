@@ -240,7 +240,6 @@ class ChartsTest(unittest.TestCase):
         # chart pin that differs from runner/gvisor.json can never install.
         values = yaml.safe_load((ROOT / self.aidash / 'values.yaml').read_text())['execution']['gvisor']
         self.assertEqual(values['version'], GVISOR['version'])
-        self.assertEqual(values['sha256'], GVISOR['sha256']['x86_64'])
 
     def test_execution_is_opt_in(self):
         objects = render(self.aidash, self.base)
@@ -588,6 +587,10 @@ class ChartsTest(unittest.TestCase):
         self.assertEqual(runner_profile['runner']['uncertain_retention_seconds'], 23)
         runner_container = select(objects, 'Deployment', '-execution-runner')['spec']['template']['spec']['containers'][0]
         self.assertIn('runner', runner_container['command'])
+        self.assertIn('/opt/aidash/workload_enrol.py', runner_container['command'])
+        self.assertEqual(runner_container['command'][-1], '--')
+        self.assertEqual(runner_container['args'], ['/opt/aidash/aidash-runner'])
+        self.assertEqual(runner_profile['runner']['node_guard']['command'], ['/opt/aidash/aidash-node-guard'])
         self.assertIn('/run/aidash/workload', [m['mountPath'] for m in runner_container['volumeMounts']])
         service = select(objects, 'Service', '-execution-runner')
         profiles = []
@@ -1003,13 +1006,17 @@ class ChartsTest(unittest.TestCase):
         self.assertEqual(settings['proxy_selector'], {'app': 'proxy'})
         self.assertTrue(settings['allow_docker'])
         rules = select(objects, 'Role', '-sandbox')['rules']
-        self.assertTrue(any('persistentvolumeclaims' in rule.get('resources', []) and
-                            {'get', 'create', 'delete', 'patch'} <= set(rule['verbs']) for rule in rules))
+        # The Runner watches labelled Task Pods and claims for its observations (#1731).
+        for resource in ('pods', 'persistentvolumeclaims'):
+            self.assertTrue(any(resource in rule.get('resources', []) and
+                                {'get', 'list', 'watch', 'create', 'delete', 'patch'} <= set(rule['verbs'])
+                                for rule in rules), resource)
         # The reservation controller resizes a running Task Pod in place (#1503).
         self.assertIn({'apiGroups': [''], 'resources': ['pods/resize'], 'verbs': ['patch']}, rules)
         runtime_rules = select(objects, 'ClusterRole', '-runtime')['rules']
-        # Listing Nodes provides the same-node CPU and memory pairs the autoscaler refusal reports.
-        self.assertIn({'apiGroups': [''], 'resources': ['nodes'], 'verbs': ['get', 'list']}, runtime_rules)
+        # Listing Nodes provides the same-node CPU and memory pairs the autoscaler refusal reports;
+        # watching them reports a deleted or rebooted node (#1731).
+        self.assertIn({'apiGroups': [''], 'resources': ['nodes'], 'verbs': ['get', 'list', 'watch']}, runtime_rules)
 
     def test_execution_privileges_scheduling_and_independent_trusted_images(self):
         execution = {'createNamespaces': True, 'sandboxImage': 'sandbox@sha256:' + 'a' * 64,
@@ -1019,19 +1026,28 @@ class ChartsTest(unittest.TestCase):
                      'installer': {'enabled': True, 'image': 'trusted-installer' + DIGEST}}
         objects = render(self.aidash, dict(self.base, execution=execution,
                                            environment={'nodeSelector': {'pool': 'execution'}}))
+        binary = '/opt/aidash/aidash-node-guard'
+        for role, args in [('-guard', ['watch']), ('-installer', ['gvisor-installer', 'install'])]:
+            container = select(objects, 'DaemonSet', role)['spec']['template']['spec']['containers'][0]
+            self.assertEqual(container['command'], [binary, *args])
+            if role == '-guard':
+                self.assertEqual(container['readinessProbe']['exec']['command'], [binary, 'ready'])
         runtime = select(objects, 'RuntimeClass', '-runsc')
         self.assertEqual(runtime['handler'], 'runsc')
         self.assertEqual(runtime['scheduling']['nodeSelector'], {'aidash.run/gvisor': GVISOR['version']})
         self.assertEqual(select(objects, 'Namespace', '-sandbox')['metadata']['labels']['pod-security.kubernetes.io/enforce'], 'restricted')
         rule = select(objects, 'ClusterRole', '-installer')['rules']
         self.assertEqual(rule, [{'apiGroups': [''], 'resources': ['nodes'], 'verbs': ['get', 'patch']}])
-        guard_role = select(objects, 'Role', '-guard')['rules']
-        self.assertEqual(guard_role[1], {'apiGroups': [''], 'resources': ['pods/exec'], 'verbs': ['create']})
+        for suffix in ('-sandbox', '-guard'):
+            rules = select(objects, 'Role', suffix)['rules']
+            self.assertIn({'apiGroups': [''], 'resources': ['pods/exec'], 'verbs': ['get', 'create']}, rules)
         for role in ('installer', 'guard'):
             pod = select(objects, 'DaemonSet', '-' + role)['spec']['template']['spec']
             self.assertTrue(pod['hostPID'])
             self.assertFalse(pod['hostNetwork'])
             self.assertEqual(pod['containers'][0]['image'], 'trusted-' + role + DIGEST)
+        installer = select(objects, 'DaemonSet', '-installer')['spec']['template']['spec']['containers'][0]
+        self.assertNotIn('AIDASH_GVISOR_SHA', {entry['name'] for entry in installer['env']})
         # The Runner may exec into every Pod of the guard namespace. The privileged
         # installer, which mounts the host root, must live where it has no rights.
         installer_namespace = 'fixture-installer'
@@ -1147,7 +1163,7 @@ class ChartsTest(unittest.TestCase):
             self.assertEqual(path, '/var/lib/aidash-node-guard/' + release)
             self.assertIn({'name': 'AIDASH_GUARD_STATE', 'value': path}, container['env'])
             self.assertIn({'name': 'state', 'mountPath': path}, container['volumeMounts'])
-            self.assertIn(path + '/watch.lock', '\n'.join(container['readinessProbe']['exec']['command']))
+            self.assertEqual(container['readinessProbe']['exec']['command'], ['/opt/aidash/aidash-node-guard', 'ready'])
             states.append(path)
         self.assertEqual(len(set(states)), 2)
         custom = dict(values, execution=dict(execution, paths={'guardState': '/srv/guard'}))

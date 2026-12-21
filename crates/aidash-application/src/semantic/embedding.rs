@@ -47,8 +47,31 @@ pub async fn invoke_input(
 	input: aidash_domain::semantic::EmbeddingInput<'_>,
 	origin: Origin,
 ) -> Result<Vec<f32>> {
+	let reservation = reserve_input(scope, thread, config, input, origin).await?;
+	call_input(provider, config, input, reservation).await
+}
+
+/// Validate the input and reserve its allowance under the caller's
+/// authority, in the caller's transaction.
+pub async fn reserve_input(
+	scope: &mut dyn SemanticEmbeddingScope,
+	thread: Uuid,
+	config: &EmbeddingConfig,
+	input: aidash_domain::semantic::EmbeddingInput<'_>,
+	origin: Origin,
+) -> Result<Option<Box<dyn EmbeddingAllowance>>> {
 	input.validate(config)?;
-	let reservation = scope.reserve(thread, config, input, origin).await?;
+	scope.reserve(thread, config, input, origin).await
+}
+
+/// Send a reserved embedding and settle its allowance. It takes no scope:
+/// the caller holds no transaction while it waits (ADR 0224).
+pub async fn call_input(
+	provider: &dyn EmbeddingProvider,
+	config: &EmbeddingConfig,
+	input: aidash_domain::semantic::EmbeddingInput<'_>,
+	reservation: Option<Box<dyn EmbeddingAllowance>>,
+) -> Result<Vec<f32>> {
 	let output = provider
 		.embed(config, input)
 		.await
