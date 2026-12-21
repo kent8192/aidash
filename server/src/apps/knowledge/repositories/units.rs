@@ -9,10 +9,37 @@ use reinhardt::query::{
 use serde_json::json;
 use uuid::Uuid;
 
-// Existing proofs hash ordered Run JSON. Only clean completed Runs with a
-// null error were eligible before 0310. Preserve every other byte, including
-// nested object order, when checking that historical representation.
-fn run_digest_matches(run: &aidash_domain::Run, digest: &str) -> Result<bool> {
+// Run evidence hashes ordered JSON. Retain the previous writer's bytes for
+// rollback. Match the exact final fields so nested payloads are never edited.
+fn proof_snapshot(run: &aidash_domain::Run, current: &str) -> Result<String> {
+	if run.lease_owner.is_some() {
+		return Err(Error::Conflict("completed Run still has a lease".into()));
+	}
+	let updated = serde_json::to_string(&run.updated_at)?;
+	let causes = serde_json::to_string(&run.causes)?;
+	let suffix = format!(r#","causes":{causes},"lease_owner":null,"updated_at":{updated}}}"#);
+	let prefix = current
+		.strip_suffix(&suffix)
+		.ok_or_else(|| Error::Conflict("unexpected Run proof format".into()))?;
+	let field = if run.causes == Default::default() {
+		// Before 0310 a successful Run always had a null error.
+		r#""error":null"#.to_owned()
+	} else {
+		// Never drop diagnostic fields that the legacy format cannot express.
+		format!(r#""causes":{causes}"#)
+	};
+	Ok(format!(
+		r#"{prefix},{field},"lease_owner":null,"lease_until":null,"updated_at":{updated}}}"#
+	))
+}
+
+pub(super) fn run_proof_digest(run: &aidash_domain::Run) -> Result<String> {
+	Ok(aidash_domain::semantic::indexing::content_digest(
+		&proof_snapshot(run, &serde_json::to_string(run)?)?,
+	))
+}
+
+pub(super) fn run_digest_matches(run: &aidash_domain::Run, digest: &str) -> Result<bool> {
 	use aidash_domain::semantic::indexing::content_digest;
 	let current = serde_json::to_string(run)?;
 	if content_digest(&current) == digest {
@@ -21,26 +48,17 @@ fn run_digest_matches(run: &aidash_domain::Run, digest: &str) -> Result<bool> {
 	if run.lease_owner.is_some() {
 		return Ok(false);
 	}
+	// 0310 also issued proofs using causes with the nullable lease clock.
 	let updated = serde_json::to_string(&run.updated_at)?;
-	let causes = serde_json::to_string(&run.causes)?;
-	let suffix = format!(r#","causes":{causes},"lease_owner":null,"updated_at":{updated}}}"#);
-	let Some(prefix) = current.strip_suffix(&suffix) else {
-		return Ok(false);
-	};
-	// 0310 retained the clock on the Run. Completed Runs had no lease.
-	let with_clock = format!(
-		r#"{prefix},"causes":{causes},"lease_owner":null,"lease_until":null,"updated_at":{updated}}}"#
-	);
-	if content_digest(&with_clock) == digest {
-		return Ok(true);
+	let suffix = format!(r#","lease_owner":null,"updated_at":{updated}}}"#);
+	if let Some(prefix) = current.strip_suffix(&suffix) {
+		let with_clock =
+			format!(r#"{prefix},"lease_owner":null,"lease_until":null,"updated_at":{updated}}}"#);
+		if content_digest(&with_clock) == digest {
+			return Ok(true);
+		}
 	}
-	if run.causes != Default::default() {
-		return Ok(false);
-	}
-	let old = format!(
-		r#"{prefix},"error":null,"lease_owner":null,"lease_until":null,"updated_at":{updated}}}"#
-	);
-	Ok(content_digest(&old) == digest)
+	Ok(content_digest(&proof_snapshot(run, &current)?) == digest)
 }
 
 fn run_memory_visible(reader: Option<Uuid>, run: Uuid, terminal: bool) -> bool {

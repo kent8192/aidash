@@ -832,6 +832,29 @@ async fn run_effects_distinguish_exhausted_visits_from_incomplete_work(
 		);
 		assert!(encoded.contains(r#""error":null,"lease_owner":null"#));
 	}
+	if effects.is_empty() {
+		let written = units::run_proof_digest(&run).unwrap();
+		// The rollback reader compares its own serialized Run byte for byte.
+		assert_eq!(
+			written,
+			aidash_domain::semantic::indexing::content_digest(&encoded)
+		);
+		let mut changed = run.clone();
+		changed.step += 1;
+		assert!(!units::run_digest_matches(&changed, &written).unwrap());
+		let mut retried = run.clone();
+		retried.causes.last_transient_error =
+			Some(aidash_domain::run_state::TransientError::Database);
+		let previous = serde_json::to_string(&retried).unwrap().replace(
+			r#""lease_owner":null,"updated_at":"#,
+			r#""lease_owner":null,"lease_until":null,"updated_at":"#,
+		);
+		assert_eq!(
+			units::run_proof_digest(&retried).unwrap(),
+			aidash_domain::semantic::indexing::content_digest(&previous)
+		);
+		assert!(!units::run_digest_matches(&retried, &written).unwrap());
+	}
 	let evidence = Evidence::Run {
 		id: producer,
 		revision: run.revision,
