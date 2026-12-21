@@ -43,6 +43,12 @@ Provider and domain-event permissions remain
 independent. Database readiness and the existing 20-second drain/30-second Pod
 termination grace period are unchanged; broker failure does not gate readiness.
 
+The chart provisions a [disk-backed spool](../../deploy/helm/aidash/README.md#worker-spool)
+for each worker Pod. Budget `3Gi` of ephemeral storage per replica with the
+default `2Gi` spool and `64Mi` temporary directory. Under [ADR 0228](../adr/0228-worker-inference-streams-media-under-a-process-wide-memory-budget.md),
+Step Admission also accounts for the process-wide working-memory budget
+within the `1Gi` memory limit. The 64 slots remain an upper bound.
+
 Provision using a NATS operator identity that can manage the exact activation stream
 and durable. Runtime publishers require the exact subject, stream-info API, and
 request/reply inbox access. Workers additionally require consumer-info and
