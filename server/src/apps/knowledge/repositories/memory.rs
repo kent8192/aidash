@@ -23,7 +23,6 @@ pub(crate) async fn source_invalidated(
 	thread: Uuid,
 	source: &Source,
 ) -> crate::Result<bool> {
-	use crate::Error;
 	Ok(match source {
 		Source::Memory { .. } => false,
 		// The Area gate may hide an image without deleting it. Image sources have
@@ -34,41 +33,8 @@ pub(crate) async fn source_invalidated(
 				.await?
 				.is_none()
 		}
-		Source::Unit { id } => {
-			let unit = match super::units::load(lease, *id, false).await {
-				Ok(Some(unit)) => unit,
-				Ok(None) | Err(Error::Conflict(_)) => return Ok(true),
-				Err(error) => return Err(error),
-			};
-			if unit.bank.thread != thread {
-				return Ok(false);
-			}
-			match super::units::authorize(lease, &unit.bank, "memory.read").await {
-				Ok(()) => {}
-				Err(Error::Forbidden) => return Ok(false),
-				Err(error) => return Err(error),
-			}
-			if !unit.visible() {
-				return Ok(true);
-			}
-			match super::units::unexpired(lease, &unit).await {
-				Ok(policy) => match super::units::current(
-					lease,
-					thread,
-					&unit.content.evidence,
-					policy.bounds.max_graph_visits,
-				)
-				.await
-				{
-					Ok(()) | Err(Error::Forbidden) => false,
-					Err(Error::Conflict(_)) => true,
-					Err(error) => return Err(error),
-				},
-				Err(Error::Forbidden) => false,
-				Err(Error::Conflict(_)) => true,
-				Err(error) => return Err(error),
-			}
-		}
+		// Legacy Hindsight `memory_units` were retired in ADR 0217/0218 Stage 4.
+		Source::Unit { .. } => true,
 	})
 }
 

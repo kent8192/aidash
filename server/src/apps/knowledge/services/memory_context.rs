@@ -1,5 +1,5 @@
 //! Every inference receives bounded Home memory with exact role and source provenance.
-use crate::apps::knowledge::repositories::{access::Lease, bindings};
+use crate::apps::knowledge::repositories::access::Lease;
 use crate::{
 	Error, Result,
 	domain::{Run, Task},
@@ -7,7 +7,7 @@ use crate::{
 	store::Store,
 };
 use aidash_domain::registry::EntityRef;
-use aidash_domain::{context::sources::RetrievalKey, memory::*, semantic::InputRead};
+use aidash_domain::{context::sources::RetrievalKey, memory::Bank, semantic::InputRead};
 use serde_json::{Value, json};
 
 /// Every declaration for the same exact bank/provider contributes its cap.
@@ -49,186 +49,21 @@ impl Context {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn retrieve(
 	store: &Store,
-	lease: &mut Lease<'_>,
+	_lease: &mut Lease<'_>,
 	run: &Run,
-	task: &Task,
-	inputs: &[(InputRead, String)],
+	_task: &Task,
+	_inputs: &[(InputRead, String)],
 	budget: usize,
-	agent: &AgentConfig,
-	key: Option<&RetrievalKey>,
+	_agent: &AgentConfig,
+	_key: Option<&RetrievalKey>,
 ) -> Result<Context> {
 	if !run.is_local(store.deployment.as_str()) {
 		return Err(Error::Forbidden);
 	}
-	// Built-in Memory recalls once at Run start, never per step (#852).
-	if agent.memory.as_ref().is_none_or(|memory| {
-		memory.id == aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
-	}) || !aidash_domain::tool::contract::AgentFlag::MemoryRead.permitted(agent)
-	{
-		return Ok(Context::status(bounded_status("disabled", budget)?));
-	}
-	let primary_automatic = !run
-		.context
-		.binding_snapshot
-		.as_ref()
-		.is_some_and(|snapshot| {
-			snapshot.bindings.iter().any(|binding| {
-				binding.excluded_reason.is_none()
-					&& binding.definition.kind == "memory"
-					&& agent.memory.as_ref() == Some(&binding.identity.local())
-					&& binding
-						.definition
-						.config
-						.get("context_source")
-						.and_then(|value| {
-							serde_json::from_value::<
-								aidash_domain::context::source::SourceDeclaration,
-							>(value.clone())
-							.ok()
-						})
-						.is_some_and(|declaration| {
-							matches!(
-								declaration.pin,
-								aidash_domain::context::source::PinPolicy::OnDemand
-							)
-						})
-			})
-		});
-	// This branch precedes bank binding, source authorization and provider I/O.
-	if !primary_automatic && agent.sources.is_empty() {
-		return Ok(Context::status(None));
-	}
-	crate::apps::execution::services::task_evidence::record(lease.tx(), run, task).await?;
-	let binding = bindings::load(lease.tx(), &run.metadata())
-		.await?
-		.ok_or_else(|| {
-			Error::Conflict("enabled memory requires a Home-issued participant".into())
-		})?;
-	if agent.memory.as_ref() != Some(&binding.provider) {
-		return Err(Error::Conflict("Run memory definition changed".into()));
-	}
-	let mut declared = if primary_automatic {
-		vec![(binding.bank.clone(), binding.provider.clone(), budget)]
-	} else {
-		vec![]
-	};
-	for reference in &agent.sources {
-		let entry = memory::definition(lease, &binding.bank.tenant, reference, "source").await?;
-		let source: SourceConfig = serde_json::from_value(entry.config.clone())?;
-		if let Some(access) = lease.access() {
-			access.track_registry(&[entry]).await?;
-		}
-		if source.max_tokens == 0 {
-			return Err(Error::Invalid(
-				"memory Source needs a finite token budget".into(),
-			));
-		}
-		let mut bank = binding.bank.clone();
-		if source.scope == SourceScope::Thread {
-			bank.participant = None;
-		}
-		declare_bank(&mut declared, bank, source.memory, source.max_tokens);
-	}
-	let query = aidash_application::execution::semantic_context::query_material(
-		run,
-		task,
-		inputs,
-		aidash_domain::context::source::MAX_SOURCE_BYTES,
-	)?
-	.text;
-	let boundary = match key {
-		Some(key) => serde_json::to_value(key)?,
-		None => {
-			json!({"task_revision":task.revision,"inputs":inputs.iter().map(|(read,_)|read).collect::<Vec<_>>(),"step":run.step,"run_revision":run.revision})
-		}
-	};
-	let mut delivered = Vec::new();
-	let mut envelope =
-		json!({"home":store.deployment,"binding":binding,"boundary":boundary,"banks":[]});
-	// UTF-8 bytes are the declared conservative tokenizer's token upper bound.
-	// Count wrappers, identity, roles and complete source envelopes as well.
-	for (ordinal, (bank, provider, declared_tokens)) in declared.into_iter().enumerate() {
-		memory::scope(store, lease, &bank, "memory.read").await?;
-		memory::bank_provider(lease, &bank, &provider).await?;
-		let policy = memory::policy(lease, &bank.tenant, &provider).await?;
-		let roles = json!({"extraction":policy.extraction,"derivation":policy.derivation,"reflection":policy.reflection,"embedding":policy.embedding,"reranker":policy.reranker,"tokenizer":policy.tokenizer});
-		let mut dependencies =
-			vec![memory::definition(lease, &bank.tenant, &provider, "memory").await?];
-		for (reference, kind) in policy.role_references() {
-			dependencies.push(memory::definition(lease, &bank.tenant, reference, kind).await?);
-		}
-		if let Some(access) = lease.access() {
-			access.track_memory_registry(&dependencies).await?;
-		}
-		let tokenizer: TokenizerConfig = serde_json::from_value(
-			memory::definition(lease, &bank.tenant, &policy.tokenizer, "tokenizer")
-				.await?
-				.config,
-		)?;
-		match tokenizer {
-			TokenizerConfig::Utf8UpperBound => {}
-		}
-		let placeholder =
-			json!({"bank":bank,"provider":provider,"roles":roles,"recall":{"status":"no_space"}});
-		let mut trial = envelope.clone();
-		trial["banks"]
-			.as_array_mut()
-			.unwrap()
-			.push(placeholder.clone());
-		let overhead = serde_json::to_vec(&trial)?.len();
-		if overhead > budget {
-			if ordinal == 0 {
-				return Ok(Context::status(bounded_status("no_space", budget)?));
-			}
-			break;
-		}
-		let available = budget - overhead;
-		let max_tokens = available
-			.min(declared_tokens)
-			.min(policy.bounds.max_context_tokens);
-		let recall = if max_tokens == 0 {
-			Recall::NoSpace
-		} else if repository::bank_id(lease, &bank, false).await?.is_none() {
-			Recall::Empty
-		} else {
-			let limited_query = RecallQuery {
-				text: bounded_query(&query, policy.bounds.max_input_bytes).to_owned(),
-				time: None,
-				kinds: vec![],
-				max_tokens,
-			};
-			let key = serde_json::to_string(
-				&json!({"purpose":"inference-memory","boundary":boundary,"provider":provider,"bank":bank,"query":limited_query}),
-			)?;
-			let result = memory::operate_staged(
-				store,
-				lease,
-				Operation {
-					operation_id: memory::request_id(run.id, &key)?,
-					provider: provider.clone(),
-					bank: bank.clone(),
-					action: Action::Recall {
-						query: limited_query,
-					},
-				},
-				Some(run.id),
-				&mut delivered,
-			)
-			.await?;
-			let Outcome::Recall(recall) = result else {
-				return Err(Error::SemanticUnavailable);
-			};
-			recall
-		};
-		let item = json!({"bank":bank,"provider":provider,"roles":roles,"recall":recall});
-		envelope["banks"].as_array_mut().unwrap().push(item);
-		if serde_json::to_vec(&envelope)?.len() > budget {
-			return Err(Error::SemanticUnavailable);
-		}
-	}
-	Ok(Context {
-		value: Some(envelope),
-	})
+	// Built-in Memory uses Run-start L0 injection and Memory Lookup; legacy
+	// per-step Hindsight recall and non-built-in memory providers were retired
+	// in ADR 0217/0218 Stage 4.
+	Ok(Context::status(bounded_status("disabled", budget)?))
 }
 
 /// Journal once after every Bank and the combined delivery envelope have succeeded.
@@ -270,16 +105,6 @@ pub(crate) fn combine(
 		return bounded_status("no_space", budget);
 	}
 	Ok(Some(output))
-}
-
-/// Truncate only the retrieval query; source identity and accepted-input revisions
-/// remain complete in the envelope. UTF-8 characters are never split.
-fn bounded_query(text: &str, limit: usize) -> &str {
-	let mut end = text.len().min(limit);
-	while !text.is_char_boundary(end) {
-		end -= 1;
-	}
-	&text[..end]
 }
 
 fn bounded_status(status: &str, budget: usize) -> Result<Option<Value>> {
@@ -445,7 +270,7 @@ mod tests;
 pub(crate) async fn recheck(
 	store: &Store,
 	lease: &mut Lease<'_>,
-	run: &Run,
+	_run: &Run,
 	observed: &Value,
 ) -> Result<()> {
 	let thread = observed.get("thread").unwrap_or(observed);

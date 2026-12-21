@@ -1,5 +1,6 @@
 //! Durable source lineage retains every origin's live authority and ancestor budget.
 use super::{Models, definition};
+use crate::apps::knowledge::repositories::access::Lease;
 use crate::{Error, Result, authorization::access::Access};
 use aidash_domain::{registry::EntityRef, semantic::EmbeddingConfig};
 use reinhardt::query::{

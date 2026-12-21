@@ -1,5 +1,8 @@
 //! Closing Extraction over the Run's retained and still authorized Journal.
-use super::{super::external_memory, *};
+use super::{
+	super::{external_memory, units},
+	*,
+};
 use aidash_application::ports::memory::Allowance;
 use aidash_domain::{
 	Run,

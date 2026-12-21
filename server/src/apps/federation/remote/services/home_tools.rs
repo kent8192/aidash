@@ -5,10 +5,7 @@
 //! the Home: the memory banks, the assignee's Node and the Thread all come from the grant.
 use super::runtime::Home;
 use crate::Result;
-use aidash_domain::{
-	HumanRequest,
-	memory::{Change, RecallQuery, Unit},
-};
+use aidash_domain::HumanRequest;
 use serde_json::{Value, json};
 use uuid::Uuid;
 

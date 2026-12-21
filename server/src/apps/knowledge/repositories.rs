@@ -7,6 +7,8 @@ pub(crate) mod disclosure;
 pub(crate) mod embedding;
 pub(crate) mod engine_jobs;
 pub(crate) mod external_memory;
+#[cfg(test)]
+use crate::apps::execution::test_database::DatabaseFixture;
 /// One copy of the native-memory fixture for every repository test module.
 #[cfg(test)]
 #[allow(dead_code)] // Shared fixture includes helpers used only by the integration binary.

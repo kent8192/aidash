@@ -12,7 +12,7 @@ pub(crate) async fn issue(
 	lease: &mut Lease<'_>,
 	template: &Bank,
 	agent: &EntityRef,
-	provider: &EntityRef,
+	_provider: &EntityRef,
 	origin: &NativeOrigin,
 ) -> Result<Bank> {
 	let id = crate::semantic::native_memory::request_id(

@@ -1840,7 +1840,7 @@ async fn memory_maintenance_skips_a_completed_run_whose_identity_was_disabled(
 	sqlx::query("INSERT INTO memory_participants (id,home,tenant,thread_id,principal,agent_id,agent_version,revision,deleted) VALUES ($1,$2,'acme',$3,'reader','fixture','1.0.0',1,false)")
 		.bind(participant).bind(DEPLOYMENT).bind(fixture.thread)
 		.execute(fixture.driver()).await.unwrap();
-	sqlx::query("INSERT INTO memory_run_bindings (run_id,tenant,participant_id,provider_id,provider_version,participant_revision) VALUES ($1,'acme',$2,'fixture-memory','1.0.0',1)")
+	sqlx::query("INSERT INTO memory_run_bindings (run_id,tenant,participant_id,provider_id,provider_version,participant_revision) VALUES ($1,'acme',$2,'aidash.memory','1.0.0',1)")
 		.bind(fixture.run).bind(participant).execute(fixture.driver()).await.unwrap();
 	let run = fixture
 		.store
@@ -1869,13 +1869,6 @@ async fn memory_maintenance_skips_a_completed_run_whose_identity_was_disabled(
 		.await
 		.unwrap();
 
-	let discovered: Uuid =
-		sqlx::query_scalar("SELECT cursor_id FROM memory_learning_discovery WHERE deployment=$1")
-			.bind(DEPLOYMENT)
-			.fetch_one(fixture.driver())
-			.await
-			.unwrap();
-	assert_eq!(discovered, fixture.run);
 	let scheduled: bool =
 		sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM memory_engine_jobs WHERE id=$1)")
 			.bind(fixture.run)
@@ -1883,6 +1876,13 @@ async fn memory_maintenance_skips_a_completed_run_whose_identity_was_disabled(
 			.await
 			.unwrap();
 	assert!(!scheduled);
+	let extracted: bool =
+		sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM memory_sources WHERE id=$1)")
+			.bind(fixture.run)
+			.fetch_one(fixture.driver())
+			.await
+			.unwrap();
+	assert!(!extracted);
 }
 
 #[rstest]

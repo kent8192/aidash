@@ -15,7 +15,6 @@ use crate::{
 				MemoryDocumentSource as Link, MemoryRevocationFence as Fence,
 				MemorySharingGrant as Grant, MemorySource as Source,
 			},
-			memory_records::MemoryRunRead,
 		},
 		workspaces::models::{DutyRecord, Message, Task, Thread},
 	},
@@ -398,13 +397,7 @@ pub(crate) async fn inputs(
 			}
 			inputs.direct(tx, tenant, "run", run).await?;
 			inputs.delivered(tx, tenant, subject, run, false).await?;
-			let legacy = MemoryRunRead::objects()
-				.filter(MemoryRunRead::field_run_id().eq(run))
-				.all_with_executor(tx)
-				.await
-				.map_err(FrameworkError::from)?;
-			if !legacy.is_empty()
-				|| !SemanticRunRead::for_run(tx, run).await?.is_empty()
+			if !SemanticRunRead::for_run(tx, run).await?.is_empty()
 				|| !AuthorizationRunRemoteRead::for_run(tx, run, true)
 					.await?
 					.is_empty()

@@ -18,9 +18,9 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		GrantListResponse, ListGrantsQuery, PromoteRequest, PromotionPreview,
 		PromotionPreviewRequest, PromotionResult, UnshareResult,
 	};
-	use super::super::services::native_memory::{CreateParticipant, Participant, ReadBank};
-	use super::super::services::native_memory::{Operation, Outcome, UpgradeParticipant};
-	use aidash_domain::memory::Mutation;
+	use super::super::services::native_memory::{
+		CreateParticipant, Participant, UpgradeParticipant,
+	};
 	contracts.path(document, views::memory::promotion_preview, &["Uuid"])?;
 	contracts.request::<_, PromotionPreviewRequest>(document, views::memory::promotion_preview)?;
 	contracts.response::<_, PromotionPreview>(
