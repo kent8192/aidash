@@ -289,6 +289,15 @@ impl State {
 						"Dispatch must start the first eligible queue item".into(),
 					));
 				}
+				// A new Task would raise the attempt and drop the participants while
+				// their Runs may still work. A live attempt continues by `Readmitted`.
+				if q.attempts
+					.get(item)
+					.and_then(|m| m.get(&q.state.items[item].attempts))
+					.is_some_and(|attempt| !attempt.item_task_ended)
+				{
+					return Err(Refusal::StaleHolder);
+				}
 				if !self.used_tasks.insert(*task) {
 					return Err(Refusal::DuplicateTask);
 				}
@@ -546,6 +555,7 @@ impl State {
 						run: *run,
 						status: execution::ItemParticipantStatus::Working,
 						wait_reason: None,
+						held_by_hold_id: None,
 						ended: false,
 						waiting_for_reply: false,
 					},
@@ -625,6 +635,7 @@ impl State {
 						part.waiting_for_reply = false;
 						part.status = execution::ItemParticipantStatus::Working;
 						part.wait_reason = None;
+						part.held_by_hold_id = None;
 						if let Some(exec_part) = q
 							.executions
 							.get_mut(item)
@@ -666,6 +677,7 @@ impl State {
 				part.wait_reason.clone_from(wait_reason);
 				part.ended = status.is_terminal();
 				if !matches!(status, execution::ItemParticipantStatus::Waiting) {
+					part.held_by_hold_id = None;
 					part.waiting_for_reply = false;
 				}
 				if let Some(exec_part) = q
@@ -762,33 +774,46 @@ impl State {
 						return Err(Refusal::StaleHolder);
 					}
 				}
-				let _ = q.state.open_profile_hold(hold.clone(), item.as_deref());
+				// The hold may be resolved before this event arrives. Opening it again
+				// would leave nobody to resolve it.
+				if q.state.profile_hold_is_late(hold) {
+					return Err(Refusal::StaleHolder);
+				}
+				let superseded = q
+					.state
+					.profile_holds
+					.iter()
+					.find(|open| open.profile == hold.profile && open.kind == hold.kind)
+					.map(|open| open.hold_id)
+					.filter(|open| *open != hold.hold_id);
+				let changed = q.state.open_profile_hold(hold.clone(), item.as_deref());
+				if changed && let Some(old) = superseded {
+					q.update_hold_waiters(old, |seat| {
+						seat.held_by_hold_id = Some(hold.hold_id);
+						seat.wait_reason = Some(hold.reason.clone());
+					});
+				}
 				if let Some(item_id) = item
-					&& q.state
-						.items
-						.get(item_id)
-						.is_some_and(|row| row.held_by_hold_id == Some(hold.hold_id))
+					&& let Some(row) = q.state.items.get(item_id)
+					&& row.held_by_hold_ids.contains(&hold.hold_id)
 				{
+					let current = row.attempts;
 					if let Some(exec) = q.executions.get_mut(item_id) {
 						exec.phase = execution::ItemPhase::WaitingForRecovery;
-						if let Some(seat) = participant
-							&& let Some(p) = exec.participants.get_mut(seat)
-							&& !p.status.is_terminal()
-						{
-							p.status = execution::ItemParticipantStatus::Waiting;
-							p.wait_reason = Some(hold.reason.clone());
-						}
 					}
-					if let (Some(att), Some(seat)) = (attempt, participant)
+					if let Some(seat) = participant
 						&& let Some(p) = q
 							.attempts
 							.get_mut(item_id)
-							.and_then(|m| m.get_mut(att))
+							.and_then(|m| m.get_mut(&current))
 							.and_then(|a| a.participants.get_mut(seat))
 						&& !p.status.is_terminal()
 					{
-						p.status = execution::ItemParticipantStatus::Waiting;
-						p.wait_reason = Some(hold.reason.clone());
+						p.held_by_hold_id = Some(hold.hold_id);
+						q.update_hold_waiters(hold.hold_id, |seat| {
+							seat.status = execution::ItemParticipantStatus::Waiting;
+							seat.wait_reason = Some(hold.reason.clone());
+						});
 					}
 				}
 			}
@@ -798,9 +823,6 @@ impl State {
 				profile,
 				kind,
 				resolution,
-				item,
-				attempt,
-				participant,
 				..
 			} => {
 				if q.state.profile_holds.iter().any(|h| {
@@ -813,93 +835,49 @@ impl State {
 				let effect = q
 					.state
 					.resolve_profile_hold(*hold_id, *hold_generation, resolution);
-				if effect.applied {
-					match resolution {
-						ProfileHoldResolution::Released { .. } => {
-							for released_id in &effect.released_items {
-								if let Some(exec) = q.executions.get_mut(released_id) {
-									exec.phase = execution::ItemPhase::Pending;
-									exec.last_error = None;
-									if Some(released_id.as_str()) == item.as_deref()
-										&& let Some(seat) = participant
-										&& let Some(p) = exec.participants.get_mut(seat)
-										&& p.status == execution::ItemParticipantStatus::Waiting
-									{
-										p.status = execution::ItemParticipantStatus::RetryPending;
-										p.wait_reason = None;
-									}
-								}
-							}
-							if let (Some(item_id), Some(att), Some(seat)) =
-								(item, attempt, participant)
-								&& effect.released_items.iter().any(|id| id == item_id)
-								&& let Some(p) = q
-									.attempts
-									.get_mut(item_id)
-									.and_then(|m| m.get_mut(att))
-									.and_then(|a| a.participants.get_mut(seat))
-								&& p.status == execution::ItemParticipantStatus::Waiting
-							{
-								p.status = execution::ItemParticipantStatus::RetryPending;
-								p.wait_reason = None;
+				if !effect.applied {
+					return Ok((vec![], vec![]));
+				}
+				match resolution {
+					ProfileHoldResolution::Released { .. } => {
+						q.update_hold_waiters(*hold_id, |seat| {
+							seat.status = execution::ItemParticipantStatus::RetryPending;
+							seat.wait_reason = None;
+							seat.held_by_hold_id = None;
+						});
+						// The phase stays `WaitingForRecovery` until `Readmitted`: the
+						// attempt continues under the document it started with.
+						for id in &effect.released_items {
+							if let Some(exec) = q.executions.get_mut(id) {
+								exec.last_error = None;
 							}
 						}
-						ProfileHoldResolution::Declined { reason } => {
-							for failed_id in &effect.failed_items {
-								if let Some(exec) = q.executions.get_mut(failed_id) {
-									exec.phase = execution::ItemPhase::Failed;
-									exec.last_error = Some(reason.clone());
-									if Some(failed_id.as_str()) == item.as_deref()
-										&& let Some(seat) = participant
-										&& let Some(p) = exec.participants.get_mut(seat)
-										&& !p.status.is_terminal()
-									{
-										p.status = execution::ItemParticipantStatus::Failed;
-										p.wait_reason = None;
-									}
-								}
-							}
-							if let (Some(item_id), Some(att), Some(seat)) =
-								(item, attempt, participant)
-								&& effect.failed_items.iter().any(|id| id == item_id)
-								&& let Some(p) = q
-									.attempts
-									.get_mut(item_id)
-									.and_then(|m| m.get_mut(att))
-									.and_then(|a| a.participants.get_mut(seat))
-								&& !p.status.is_terminal()
-							{
-								p.status = execution::ItemParticipantStatus::Failed;
-								p.wait_reason = None;
-								p.ended = true;
+					}
+					ProfileHoldResolution::Expired { reason } => {
+						q.update_hold_waiters(*hold_id, |seat| {
+							seat.wait_reason = Some(reason.clone());
+						});
+						for id in &effect.expired_items {
+							if let Some(exec) = q.executions.get_mut(id) {
+								exec.last_error = Some(reason.clone());
 							}
 						}
-						ProfileHoldResolution::Expired { reason } => {
-							for expired_id in &effect.expired_items {
-								if let Some(exec) = q.executions.get_mut(expired_id) {
-									exec.last_error = Some(reason.clone());
-									if Some(expired_id.as_str()) == item.as_deref()
-										&& let Some(seat) = participant
-										&& let Some(p) = exec.participants.get_mut(seat)
-										&& !p.status.is_terminal()
-									{
-										p.wait_reason = Some(reason.clone());
-									}
-								}
-							}
-							if let (Some(item_id), Some(att), Some(seat)) =
-								(item, attempt, participant)
-								&& effect.expired_items.iter().any(|id| id == item_id)
-								&& let Some(p) = q
-									.attempts
-									.get_mut(item_id)
-									.and_then(|m| m.get_mut(att))
-									.and_then(|a| a.participants.get_mut(seat))
-								&& !p.status.is_terminal()
-							{
-								p.wait_reason = Some(reason.clone());
-							}
+					}
+					ProfileHoldResolution::Declined { reason } => {
+						let failed: Vec<(String, u32)> = effect
+							.failed_items
+							.into_iter()
+							.map(|id| {
+								let attempt = q.state.items[&id].attempts;
+								(id, attempt)
+							})
+							.collect();
+						let outcome = Outcome::Failed(reason.clone());
+						let mut effects = Vec::new();
+						for (id, attempt) in failed {
+							effects.extend(self.finish_attempt(name, &id, attempt, &outcome, now)?);
 						}
+						return Ok((vec![], effects));
 					}
 				}
 			}
@@ -947,6 +925,23 @@ impl State {
 		if !matches!(outcome, Outcome::CapacityReturned) {
 			q.settled_trees.push((task, now));
 		}
+		self.finish_attempt(queue_name, item, attempt_num, outcome, now)
+	}
+
+	/// Close the seats and Runs of one attempt after its item took `outcome`.
+	/// The caller has already written the item's own status.
+	fn finish_attempt(
+		&mut self,
+		queue_name: &str,
+		item: &str,
+		attempt_num: u32,
+		outcome: &Outcome,
+		now: DateTime<Utc>,
+	) -> Result<Vec<Effect>, Refusal> {
+		let q = self
+			.queues
+			.get_mut(queue_name)
+			.ok_or(Refusal::UnknownQueue)?;
 		let mut effects = Vec::new();
 		let mut runs_to_cancel = Vec::new();
 		let is_logical_failure = matches!(outcome, Outcome::Failed(_) | Outcome::Conflict(_))
@@ -960,6 +955,7 @@ impl State {
 			.get_mut(item)
 			.and_then(|m| m.get_mut(&attempt_num))
 		{
+			let task = attempt_rec.item_task;
 			for (run, run_rec) in &attempt_rec.runs {
 				if run_rec.is_live() {
 					runs_to_cancel.push((*run, run_rec.task));
@@ -989,6 +985,7 @@ impl State {
 						part.status = execution::ItemParticipantStatus::Cancelled;
 						part.wait_reason = None;
 					}
+					part.held_by_hold_id = None;
 					part.ended = true;
 					part.waiting_for_reply = false;
 				} else if is_completed {
@@ -1058,6 +1055,39 @@ impl State {
 }
 
 impl Queue {
+	/// Change every participant that waits for `hold_id`, in the current attempt
+	/// of every item, and show the same status on the item's execution.
+	fn update_hold_waiters(
+		&mut self,
+		hold_id: Uuid,
+		mut update: impl FnMut(&mut AttemptParticipant),
+	) {
+		for (item, attempts) in &mut self.attempts {
+			let Some(attempt) = self
+				.state
+				.items
+				.get(item)
+				.and_then(|row| attempts.get_mut(&row.attempts))
+			else {
+				continue;
+			};
+			for (name, seat) in &mut attempt.participants {
+				if seat.held_by_hold_id != Some(hold_id) || seat.status.is_terminal() {
+					continue;
+				}
+				update(seat);
+				if let Some(shown) = self
+					.executions
+					.get_mut(item)
+					.and_then(|exec| exec.participants.get_mut(name))
+				{
+					shown.status = seat.status;
+					shown.wait_reason.clone_from(&seat.wait_reason);
+				}
+			}
+		}
+	}
+
 	fn correction_ready(&self, item: &str) -> bool {
 		self.executions.get(item).is_some_and(|exec| {
 			exec.phase == execution::ItemPhase::WaitingForCorrection

@@ -729,7 +729,7 @@ fn profile_hold_events_do_not_cancel_healthy_siblings_and_fence_stale_releases()
 	events.push(rel2);
 
 	let saved: Vec<Event> = serde_json::from_value(json!(events)).unwrap();
-	let replayed = fold(&saved).unwrap();
+	let mut replayed = fold(&saved).unwrap();
 	assert!(replayed.requires_lifecycle_writer());
 	assert!(replayed.queues["q"].state.profile_holds.is_empty());
 	assert_eq!(
@@ -743,6 +743,264 @@ fn profile_hold_events_do_not_cancel_healthy_siblings_and_fence_stale_releases()
 	assert!(replayed.current_attempt("q", "1").unwrap().runs[&healthy_run].is_live());
 	assert_eq!(
 		replayed.current_attempt("q", "0").unwrap().participants["d"].status,
+		ItemParticipantStatus::RetryPending
+	);
+	// The released attempt keeps its document until it takes a slot again.
+	assert_eq!(
+		replayed.queues["q"].executions["0"].phase,
+		ItemPhase::WaitingForRecovery
+	);
+	accept(&mut replayed, serde_json::from_value(readmit()).unwrap());
+	assert_eq!(
+		replayed.queues["q"].executions["0"].phase,
+		ItemPhase::Running
+	);
+}
+
+fn hold(
+	id: u128,
+	generation: u64,
+	kind: topology::work_queue::ProfileHoldKind,
+) -> topology::work_queue::ProfileHoldRecord {
+	topology::work_queue::ProfileHoldRecord {
+		hold_id: Uuid::from_u128(id),
+		profile: aidash_domain::external_agent::AcpProfileKey::new(
+			"tenant-a",
+			"alice",
+			aidash_domain::external_agent::Harness::ClaudeCode,
+		)
+		.unwrap(),
+		kind,
+		hold_generation: generation,
+		credential_generation: 0,
+		reason: format!("{kind:?} {generation}"),
+		resets_at: None,
+		expired: false,
+	}
+}
+
+fn open_hold(
+	hold: &topology::work_queue::ProfileHoldRecord,
+	item: usize,
+	participant: &str,
+) -> Change {
+	Change::ProfileHoldOpened {
+		queue: "q".into(),
+		hold: hold.clone(),
+		item: Some(item.to_string()),
+		attempt: Some(1),
+		participant: Some(participant.into()),
+	}
+}
+
+/// The event names one waiter. The others wait for the same hold.
+fn resolve_hold(
+	hold: &topology::work_queue::ProfileHoldRecord,
+	resolution: topology::work_queue::ProfileHoldResolution,
+) -> Change {
+	Change::ProfileHoldResolved {
+		queue: "q".into(),
+		hold_id: hold.hold_id,
+		hold_generation: hold.hold_generation,
+		profile: hold.profile.clone(),
+		kind: hold.kind,
+		resolution,
+		item: Some("0".into()),
+		attempt: Some(1),
+		participant: Some("d".into()),
+	}
+}
+
+fn seat_ids(item: usize, seat: &str) -> (Uuid, Uuid) {
+	let base = 5000 + 100 * item as u128 + u128::from(seat.as_bytes()[0]);
+	(Uuid::from_u128(base), Uuid::from_u128(base + 1000))
+}
+
+/// Items `0..items` run with seats `d` and `e`, each with a live Run.
+fn running_pairs(items: usize) -> (State, Vec<Event>) {
+	let mut doc = queue_topology(&["a", "c", "d"], "d");
+	doc["participants"]
+		.as_array_mut()
+		.unwrap()
+		.push(json!({"id":"e","agent":"worker@1.0.0","why":"review"}));
+	for (from, to) in [("a", "e"), ("e", "c")] {
+		doc["threads"].as_array_mut().unwrap().push(json!({
+			"id":format!("{from}-{to}"), "participants":[from,to], "writers":[from,to],
+			"ask":[], "pass":[[from,to]], "why":"review"
+		}));
+	}
+	doc["load_balancing"][0]["members"] = json!(["d", "e"]);
+	let (mut state, mut events) = start_team(doc, &["a", "c", "d", "e"]);
+	events.push(accept(&mut state, enqueue(0, items)));
+	for i in 0..items {
+		events.push(accept(&mut state, dispatch(i)));
+		for seat in ["d", "e"] {
+			let (task, run) = seat_ids(i, seat);
+			events.push(accept(
+				&mut state,
+				Change::ItemParticipantBound {
+					queue: "q".into(),
+					item: i.to_string(),
+					attempt: 1,
+					participant: seat.into(),
+					task,
+					run: Some(run),
+					external_agent: None,
+				},
+			));
+		}
+	}
+	(state, events)
+}
+
+fn seat_status(state: &State, item: usize, seat: &str) -> ItemParticipantStatus {
+	let item = item.to_string();
+	let attempt = state.current_attempt("q", &item).unwrap();
+	let status = attempt.participants[seat].status;
+	assert_eq!(
+		state.queues["q"].executions[&item].participants[seat].status, status,
+		"the execution shows another status for {item}/{seat}"
+	);
+	status
+}
+
+#[test]
+fn releasing_a_hold_wakes_every_participant_of_every_linked_item() {
+	use topology::work_queue::{ProfileHoldKind, ProfileHoldResolution};
+	let (mut state, mut events) = running_pairs(3);
+	let first = hold(31, 1, ProfileHoldKind::SignIn);
+	for (item, seat) in [(0, "d"), (0, "e"), (1, "d"), (1, "e")] {
+		events.push(accept(&mut state, open_hold(&first, item, seat)));
+		// The Run that hit the hold ends. Its seat keeps waiting.
+		let (task, run) = seat_ids(item, seat);
+		events.push(accept(
+			&mut state,
+			Change::RunEnded {
+				run,
+				task,
+				phase: aidash_domain::RunPhase::Failed,
+			},
+		));
+	}
+	// A newer generation, reported by one seat, takes over all four.
+	let second = hold(32, 2, ProfileHoldKind::SignIn);
+	events.push(accept(&mut state, open_hold(&second, 1, "e")));
+	for (item, seat) in [(0, "d"), (0, "e"), (1, "d"), (1, "e")] {
+		assert_eq!(
+			seat_status(&state, item, seat),
+			ItemParticipantStatus::Waiting
+		);
+	}
+	assert_eq!(state.queues["q"].state.items["2"].status, Status::Running);
+
+	// Seat e of item 1 also waits for the allowance of the same profile.
+	let outage = hold(33, 1, ProfileHoldKind::AllowanceOutage);
+	events.push(accept(&mut state, open_hold(&outage, 1, "e")));
+
+	let (released, effects) = accept_with_effects(
+		&mut state,
+		resolve_hold(
+			&second,
+			ProfileHoldResolution::Released {
+				credential_generation: 1,
+			},
+		),
+	);
+	events.push(released);
+	assert!(effects.is_empty());
+	for (item, seat) in [(0, "d"), (0, "e"), (1, "d")] {
+		assert_eq!(
+			seat_status(&state, item, seat),
+			ItemParticipantStatus::RetryPending
+		);
+	}
+	assert_eq!(seat_status(&state, 1, "e"), ItemParticipantStatus::Waiting);
+	let items = &state.queues["q"].state.items;
+	assert_eq!(items["0"].status, Status::Pending);
+	assert_eq!(items["1"].status, Status::WaitingOutage);
+
+	// The hold is gone, so an open that arrives late has nobody to resolve it.
+	for late in [&first, &second] {
+		let (event, reason) = step(&mut state, open_hold(late, 0, "d"));
+		events.push(event);
+		assert_eq!(reason, Some(Refusal::StaleHolder));
+	}
+	assert_eq!(state.queues["q"].state.items["0"].status, Status::Pending);
+	assert_eq!(json!(fold(&events).unwrap()), json!(state));
+}
+
+#[test]
+fn declining_a_hold_ends_every_linked_item_and_its_live_work() {
+	use topology::work_queue::{ProfileHoldKind, ProfileHoldResolution};
+	let (mut state, mut events) = running_pairs(3);
+	let declined = hold(41, 1, ProfileHoldKind::ApiKey);
+	for item in [0, 1] {
+		events.push(accept(&mut state, open_hold(&declined, item, "d")));
+	}
+	let (event, effects) = accept_with_effects(
+		&mut state,
+		resolve_hold(
+			&declined,
+			ProfileHoldResolution::Declined {
+				reason: "The requester declined.".into(),
+			},
+		),
+	);
+	events.push(event);
+	for item in [0, 1] {
+		assert!(effects.contains(&Effect::FailItemTask {
+			task: task(item, 1)
+		}));
+		for seat in ["d", "e"] {
+			let (task, run) = seat_ids(item, seat);
+			assert!(effects.contains(&Effect::CancelParticipantTask { task }));
+			assert!(effects.contains(&Effect::CancelRun { run }));
+			assert!(
+				state
+					.unconfirmed_ends()
+					.iter()
+					.any(|end| end.kind == EndKind::Run && end.id == run)
+			);
+		}
+		let id = item.to_string();
+		let queue = &state.queues["q"];
+		assert_eq!(queue.state.items[&id].status, Status::Failed);
+		assert_eq!(queue.executions[&id].phase, ItemPhase::Failed);
+		let attempt = state.current_attempt("q", &id).unwrap();
+		assert!(attempt.item_task_ended);
+		assert!(attempt.participants.values().all(|seat| seat.ended));
+	}
+	assert_eq!(effects.len(), 10);
+	// The unrelated item keeps running, and the breaker did not count this.
+	assert_eq!(state.queues["q"].state.items["2"].status, Status::Running);
+	assert!(state.current_attempt("q", "2").unwrap().has_live_runs());
+	assert_eq!(json!(fold(&events).unwrap()), json!(state));
+}
+
+#[test]
+fn a_released_item_with_a_live_sibling_continues_only_by_readmission() {
+	use topology::work_queue::{ProfileHoldKind, ProfileHoldResolution};
+	let (mut state, _) = running_pairs(1);
+	let hold = hold(51, 1, ProfileHoldKind::SignIn);
+	accept(&mut state, open_hold(&hold, 0, "d"));
+	accept(
+		&mut state,
+		resolve_hold(
+			&hold,
+			ProfileHoldResolution::Released {
+				credential_generation: 1,
+			},
+		),
+	);
+	let (_, reason) = step(&mut state, dispatch_with(0, task(0, 2), false));
+	assert_eq!(reason, Some(Refusal::StaleHolder));
+	let attempt = state.current_attempt("q", "0").unwrap();
+	assert_eq!(attempt.attempt, 1);
+	assert!(attempt.runs[&seat_ids(0, "e").1].is_live());
+	accept(&mut state, serde_json::from_value(readmit()).unwrap());
+	assert_eq!(seat_status(&state, 0, "e"), ItemParticipantStatus::Working);
+	assert_eq!(
+		seat_status(&state, 0, "d"),
 		ItemParticipantStatus::RetryPending
 	);
 }

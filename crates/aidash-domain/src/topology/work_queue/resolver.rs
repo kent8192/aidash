@@ -15,7 +15,6 @@ pub enum QueueAdmissionWait {
 	CircuitBreakerOpen,
 	SignInHold(SignInHold),
 	OutageHold(SharedOutageHold),
-	ProfileHold(ProfileHoldRecord),
 	BudgetRefused,
 	CapacityWaiting,
 	DispatchHoldUntil { until: DateTime<Utc> },
@@ -40,9 +39,6 @@ impl WorkQueueState {
 		}
 		if let Some(hold) = &self.outage_hold {
 			return Err(OutageHold(hold.clone()));
-		}
-		if let Some(hold) = self.profile_holds.first() {
-			return Err(ProfileHold(hold.clone()));
 		}
 		if admission.budget_refused {
 			return Err(BudgetRefused);
@@ -151,6 +147,8 @@ pub enum ItemWaitResolver {
 		profile: Option<String>,
 		resets_at: Option<DateTime<Utc>>,
 	},
+	/// Every profile hold this item still waits for. Other items keep running.
+	ProfileHolds(Vec<ProfileHoldRecord>),
 	ReconciliationRequired,
 	AwaitingCorrection,
 	AwaitingRecovery,
@@ -233,17 +231,14 @@ impl WorkQueueState {
 		match item.status {
 			Completed | Failed | FoldConflict | Cancelled => return Terminal,
 			NeedsReconciliation => return Suspended(Wait::ReconciliationRequired),
-			WaitingSignIn | WaitingApiKey | WaitingOutage if item.held_by_hold_id.is_some() => {
-				let hold = self
-					.profile_holds
-					.iter()
-					.find(|h| Some(h.hold_id) == item.held_by_hold_id);
-				return Suspended(match hold {
-					Some(hold) => {
-						Wait::QueueAdmission(QueueAdmissionWait::ProfileHold(hold.clone()))
-					}
-					None => Wait::AwaitingRecovery,
-				});
+			WaitingSignIn | WaitingApiKey | WaitingOutage if !item.held_by_hold_ids.is_empty() => {
+				return Suspended(Wait::ProfileHolds(
+					self.profile_holds
+						.iter()
+						.filter(|hold| item.held_by_hold_ids.contains(&hold.hold_id))
+						.cloned()
+						.collect(),
+				));
 			}
 			WaitingSignIn | WaitingApiKey => return Suspended(Wait::AwaitingRecovery),
 			WaitingOutage => {
@@ -283,7 +278,10 @@ impl WorkQueueState {
 		};
 		match exec.phase {
 			ItemPhase::Pending => admission_activity(),
-			ItemPhase::Running if item.status == Pending => admission_activity(),
+			// A released item keeps its recovery phase until it takes a slot.
+			ItemPhase::Running | ItemPhase::WaitingForRecovery if item.status == Pending => {
+				admission_activity()
+			}
 			// The Conductor's transition pass owns this item next.
 			ItemPhase::Running if !self.stopped && exec.transition_due() => Runnable,
 			ItemPhase::Running => exec.running_activity(runs),

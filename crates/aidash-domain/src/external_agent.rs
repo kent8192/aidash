@@ -135,11 +135,6 @@ fn validate_profile_segment(value: &str, field: &str) -> Result<()> {
 			"ACP profile {field} must be non-blank without surrounding whitespace or control characters."
 		)));
 	}
-	if matches!(value, "requester" | "external_agent") {
-		return Err(Error::Invalid(format!(
-			"ACP profile {field} must not use placeholder literal {value:?}."
-		)));
-	}
 	Ok(())
 }
 
@@ -156,7 +151,7 @@ fn encode_scope_segment(value: &str) -> String {
 }
 
 impl AcpProfileKey {
-	/// Construct and validate a profile key, rejecting blank or placeholder identifiers.
+	/// Construct and validate a profile key, rejecting blank identifiers and the placeholder pair.
 	pub fn new(
 		tenant: impl Into<String>,
 		requester_subject: impl Into<String>,
@@ -171,10 +166,19 @@ impl AcpProfileKey {
 		Ok(key)
 	}
 
-	/// Verify that tenant and requester subject are concrete, non-placeholder identifiers.
+	/// Verify that tenant and requester subject are concrete identifiers.
+	///
+	/// Only the exact pair older code wrote in place of a real profile is a
+	/// placeholder. Either word alone is a legal Tenant or subject name.
 	pub fn validate(&self) -> Result<()> {
 		validate_profile_segment(&self.tenant, "tenant")?;
 		validate_profile_segment(&self.requester_subject, "requester_subject")?;
+		if self.tenant == "requester" && self.requester_subject == "external_agent" {
+			return Err(Error::Invalid(
+				"ACP profile must not use the placeholder pair (\"requester\", \"external_agent\")."
+					.into(),
+			));
+		}
 		Ok(())
 	}
 
@@ -189,36 +193,77 @@ impl AcpProfileKey {
 	}
 }
 
+/// What is known about whether an Operation's prompt left the host (ADR 0252 §4).
+///
+/// A boolean cannot separate "proven not sent" from "not observed", and only
+/// the first one makes an automatic retry safe.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchProof {
+	/// The prompt was proven never queued, or the host refused to dispatch it.
+	ProvenUnqueued,
+	/// The Runner reported that it queued the prompt.
+	Queued,
+	/// No observation exists, for example because the Runner's reply was lost.
+	#[default]
+	Unknown,
+}
+
+impl DispatchProof {
+	/// Reads the Runner's `prompt_queued` fact. An absent fact proves nothing.
+	pub const fn from_observation(prompt_queued: Option<bool>) -> Self {
+		match prompt_queued {
+			Some(false) => Self::ProvenUnqueued,
+			Some(true) => Self::Queued,
+			None => Self::Unknown,
+		}
+	}
+}
+
 /// Closed Application/Domain signal mapped from Runner observations (ADR 0252).
+///
+/// Every variant carries its [`DispatchProof`], so a later stage cannot open a
+/// hold or retry the prompt without it. A signal stored before the field
+/// existed reads as [`DispatchProof::Unknown`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ExternalAgentSignal {
 	SignInRequired {
 		profile: AcpProfileKey,
 		credential_generation: u64,
+		#[serde(default)]
+		dispatch: DispatchProof,
 	},
 	ApiKeyRequired {
 		profile: AcpProfileKey,
 		secret_name: String,
 		reason: String,
+		#[serde(default)]
+		dispatch: DispatchProof,
 	},
 	ApiKeyRejected {
 		profile: AcpProfileKey,
 		secret_name: String,
 		owner_scope: SecretOwnerScope,
 		reason: String,
+		#[serde(default)]
+		dispatch: DispatchProof,
 	},
 	AllowanceExhausted {
 		profile: AcpProfileKey,
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		resets_at: Option<DateTime<Utc>>,
 		reason: String,
+		#[serde(default)]
+		dispatch: DispatchProof,
 	},
 	RateLimited {
 		profile: AcpProfileKey,
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		retry_after: Option<DateTime<Utc>>,
 		reason: String,
+		#[serde(default)]
+		dispatch: DispatchProof,
 	},
 	UnknownDisconnect {
 		profile: AcpProfileKey,
@@ -226,6 +271,8 @@ pub enum ExternalAgentSignal {
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		session_id: Option<String>,
 		detail: String,
+		#[serde(default)]
+		dispatch: DispatchProof,
 	},
 }
 
@@ -241,6 +288,64 @@ impl ExternalAgentSignal {
 			| Self::UnknownDisconnect { profile, .. } => profile,
 		}
 	}
+
+	/// What is known about whether the failed turn's prompt left the host.
+	pub const fn dispatch(&self) -> DispatchProof {
+		match self {
+			Self::SignInRequired { dispatch, .. }
+			| Self::ApiKeyRequired { dispatch, .. }
+			| Self::ApiKeyRejected { dispatch, .. }
+			| Self::AllowanceExhausted { dispatch, .. }
+			| Self::RateLimited { dispatch, .. }
+			| Self::UnknownDisconnect { dispatch, .. } => *dispatch,
+		}
+	}
+
+	/// Whether the failed turn may run again without a person's decision.
+	///
+	/// No External Agent Operation declares an idempotency guarantee today, so
+	/// the verdict rests on the dispatch proof alone.
+	pub fn replayability(&self) -> OperationReplayability {
+		evaluate_replayability(ReplayEvaluationInput {
+			failure: ReplayableFailureKind::from_signal(self),
+			dispatch: self.dispatch(),
+			idempotency_guaranteed: false,
+			side_effects_structurally_impossible: false,
+			history_complete: false,
+		})
+	}
+
+	/// The only way to choose between a hold, a retry and reconciliation.
+	///
+	/// Releasing a hold runs the turn again, so a hold needs the same proof as
+	/// a retry.
+	pub fn recovery(&self) -> SignalRecovery {
+		if !self.replayability().is_safe() {
+			return SignalRecovery::Reconcile;
+		}
+		match self {
+			Self::SignInRequired { .. } => SignalRecovery::Hold(ProfileHoldKind::SignIn),
+			Self::ApiKeyRequired { .. } => SignalRecovery::Hold(ProfileHoldKind::ApiKey),
+			Self::AllowanceExhausted { .. } => {
+				SignalRecovery::Hold(ProfileHoldKind::AllowanceOutage)
+			}
+			Self::RateLimited { .. } | Self::UnknownDisconnect { .. } => SignalRecovery::Retry,
+			Self::ApiKeyRejected { .. } => SignalRecovery::Fail,
+		}
+	}
+}
+
+/// How the host continues after an [`ExternalAgentSignal`] (ADR 0252 §4, §6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SignalRecovery {
+	/// Wait on the profile, then run the turn again.
+	Hold(ProfileHoldKind),
+	/// Run the turn again without a hold.
+	Retry,
+	/// The prompt may have had effects, so a person decides.
+	Reconcile,
+	/// Running the turn again cannot help until someone changes the profile.
+	Fail,
 }
 
 /// External Agent failure kinds governed by unified Operation replayability (ADR 0252).
@@ -249,20 +354,22 @@ impl ExternalAgentSignal {
 pub enum ReplayableFailureKind {
 	UnknownDisconnect,
 	SignInRequired,
+	ApiKeyRequired,
+	ApiKeyRejected,
 	AllowanceExhausted,
 	RateLimited,
 }
 
 impl ReplayableFailureKind {
-	/// Maps a signal into its replayability failure kind when applicable.
-	pub const fn from_signal(signal: &ExternalAgentSignal) -> Option<Self> {
+	/// Every signal has a failure kind, so none can skip the replay check.
+	pub const fn from_signal(signal: &ExternalAgentSignal) -> Self {
 		match signal {
-			ExternalAgentSignal::UnknownDisconnect { .. } => Some(Self::UnknownDisconnect),
-			ExternalAgentSignal::SignInRequired { .. } => Some(Self::SignInRequired),
-			ExternalAgentSignal::AllowanceExhausted { .. } => Some(Self::AllowanceExhausted),
-			ExternalAgentSignal::RateLimited { .. } => Some(Self::RateLimited),
-			ExternalAgentSignal::ApiKeyRequired { .. }
-			| ExternalAgentSignal::ApiKeyRejected { .. } => None,
+			ExternalAgentSignal::UnknownDisconnect { .. } => Self::UnknownDisconnect,
+			ExternalAgentSignal::SignInRequired { .. } => Self::SignInRequired,
+			ExternalAgentSignal::ApiKeyRequired { .. } => Self::ApiKeyRequired,
+			ExternalAgentSignal::ApiKeyRejected { .. } => Self::ApiKeyRejected,
+			ExternalAgentSignal::AllowanceExhausted { .. } => Self::AllowanceExhausted,
+			ExternalAgentSignal::RateLimited { .. } => Self::RateLimited,
 		}
 	}
 }
@@ -287,8 +394,8 @@ pub const RECONCILIATION_CHOICES: [ReconciliationChoice; 3] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ReplayEvaluationInput {
 	pub failure: ReplayableFailureKind,
-	/// Physical Runner fact: `false` only when the prompt was proven never queued.
-	pub prompt_queued: bool,
+	/// Physical Runner fact about whether the prompt left the host.
+	pub dispatch: DispatchProof,
 	/// True only when the delegated action is structurally idempotent across retry.
 	pub idempotency_guaranteed: bool,
 	/// True only when execution constraints make external side effects impossible.
@@ -320,13 +427,19 @@ pub enum OperationReplayability {
 	},
 }
 
+impl OperationReplayability {
+	pub const fn is_safe(&self) -> bool {
+		matches!(self, Self::SafeToAutoRetry { .. })
+	}
+}
+
 /// Classify whether an interrupted External Agent Operation may auto-retry.
 ///
 /// `input.history_complete` is intentionally never consulted as proof of safety:
 /// ADR 0187 treats `recover_history` as inspection evidence, never proof of zero
-/// external side effects.
+/// external side effects. [`DispatchProof::Unknown`] is treated like `Queued`.
 pub fn evaluate_replayability(input: ReplayEvaluationInput) -> OperationReplayability {
-	if !input.prompt_queued {
+	if input.dispatch == DispatchProof::ProvenUnqueued {
 		return OperationReplayability::SafeToAutoRetry {
 			reason: SafeRetryReason::PrePromptFailure,
 		};
@@ -620,14 +733,24 @@ mod tests {
 			("tenant-a", "   "),
 			(" tenant-a", "alice"),
 			("tenant-a", "alice\n"),
-			("requester", "alice"),
-			("tenant-a", "requester"),
-			("external_agent", "alice"),
-			("tenant-a", "external_agent"),
+			("requester", "external_agent"),
 		] {
 			assert!(
 				AcpProfileKey::new(tenant, subject, Harness::Codex).is_err(),
 				"expected rejection for ({tenant:?}, {subject:?})"
+			);
+		}
+		// Either word alone is an ordinary name; only the pair is a placeholder.
+		for (tenant, subject) in [
+			("requester", "alice"),
+			("tenant-a", "requester"),
+			("external_agent", "alice"),
+			("tenant-a", "external_agent"),
+			("external_agent", "requester"),
+		] {
+			assert!(
+				AcpProfileKey::new(tenant, subject, Harness::Codex).is_ok(),
+				"expected ({tenant:?}, {subject:?}) to be accepted"
 			);
 		}
 		let plain = sample_profile();
@@ -657,6 +780,7 @@ mod tests {
 				ExternalAgentSignal::SignInRequired {
 					profile: profile.clone(),
 					credential_generation: 3,
+					dispatch: DispatchProof::Queued,
 				},
 			),
 			(
@@ -665,6 +789,7 @@ mod tests {
 					profile: profile.clone(),
 					secret_name: CLAUDE_API_KEY_SECRET.into(),
 					reason: "missing key".into(),
+					dispatch: DispatchProof::Queued,
 				},
 			),
 			(
@@ -674,6 +799,7 @@ mod tests {
 					secret_name: CLAUDE_API_KEY_SECRET.into(),
 					owner_scope: SecretOwnerScope::Personal,
 					reason: "401 unauthorized".into(),
+					dispatch: DispatchProof::Queued,
 				},
 			),
 			(
@@ -682,6 +808,7 @@ mod tests {
 					profile: profile.clone(),
 					resets_at: Some(now),
 					reason: "quota exhausted".into(),
+					dispatch: DispatchProof::Queued,
 				},
 			),
 			(
@@ -690,6 +817,7 @@ mod tests {
 					profile: profile.clone(),
 					retry_after: Some(now),
 					reason: "429".into(),
+					dispatch: DispatchProof::Queued,
 				},
 			),
 			(
@@ -699,6 +827,7 @@ mod tests {
 					exchange_id,
 					session_id: Some("sess-1".into()),
 					detail: "eof".into(),
+					dispatch: DispatchProof::Queued,
 				},
 			),
 		];
@@ -706,40 +835,83 @@ mod tests {
 			assert_eq!(signal.profile(), &profile);
 			let json = serde_json::to_value(&signal).unwrap();
 			assert_eq!(json["kind"], expected_kind);
+			assert_eq!(json["dispatch"], "queued");
+			let mut stored = json.clone();
 			let decoded: ExternalAgentSignal = serde_json::from_value(json).unwrap();
 			assert_eq!(decoded, signal);
+			assert_eq!(decoded.recovery(), SignalRecovery::Reconcile);
+
+			// A signal stored without the proof must not look safe to replay.
+			stored.as_object_mut().unwrap().remove("dispatch");
+			let unproven: ExternalAgentSignal = serde_json::from_value(stored).unwrap();
+			assert_eq!(unproven.dispatch(), DispatchProof::Unknown);
+			assert_eq!(unproven.recovery(), SignalRecovery::Reconcile);
 		}
+	}
+
+	#[rstest]
+	#[case(None, DispatchProof::Unknown)]
+	#[case(Some(true), DispatchProof::Queued)]
+	#[case(Some(false), DispatchProof::ProvenUnqueued)]
+	fn a_missing_observation_is_not_proof(
+		#[case] observed: Option<bool>,
+		#[case] expected: DispatchProof,
+	) {
+		assert_eq!(DispatchProof::from_observation(observed), expected);
+	}
+
+	#[rstest]
+	#[case(
+		DispatchProof::ProvenUnqueued,
+		SignalRecovery::Hold(ProfileHoldKind::SignIn)
+	)]
+	#[case(DispatchProof::Queued, SignalRecovery::Reconcile)]
+	#[case(DispatchProof::Unknown, SignalRecovery::Reconcile)]
+	fn a_hold_opens_only_for_a_prompt_that_was_never_sent(
+		#[case] dispatch: DispatchProof,
+		#[case] expected: SignalRecovery,
+	) {
+		let signal = ExternalAgentSignal::SignInRequired {
+			profile: sample_profile(),
+			credential_generation: 1,
+			dispatch,
+		};
+		assert_eq!(signal.recovery(), expected);
 	}
 
 	#[rstest]
 	#[case(ReplayableFailureKind::UnknownDisconnect)]
 	#[case(ReplayableFailureKind::SignInRequired)]
+	#[case(ReplayableFailureKind::ApiKeyRequired)]
+	#[case(ReplayableFailureKind::ApiKeyRejected)]
 	#[case(ReplayableFailureKind::AllowanceExhausted)]
 	#[case(ReplayableFailureKind::RateLimited)]
 	fn replayability_never_treats_complete_history_as_proof_of_no_side_effects(
 		#[case] failure: ReplayableFailureKind,
 	) {
+		for dispatch in [DispatchProof::Queued, DispatchProof::Unknown] {
+			assert_eq!(
+				evaluate_replayability(ReplayEvaluationInput {
+					failure,
+					dispatch,
+					idempotency_guaranteed: false,
+					side_effects_structurally_impossible: false,
+					history_complete: true,
+				}),
+				OperationReplayability::RequiresHumanReconciliation {
+					failure,
+					choices: [
+						ReconciliationChoice::Retry,
+						ReconciliationChoice::AcceptPartial,
+						ReconciliationChoice::Fail,
+					],
+				}
+			);
+		}
 		assert_eq!(
 			evaluate_replayability(ReplayEvaluationInput {
 				failure,
-				prompt_queued: true,
-				idempotency_guaranteed: false,
-				side_effects_structurally_impossible: false,
-				history_complete: true,
-			}),
-			OperationReplayability::RequiresHumanReconciliation {
-				failure,
-				choices: [
-					ReconciliationChoice::Retry,
-					ReconciliationChoice::AcceptPartial,
-					ReconciliationChoice::Fail,
-				],
-			}
-		);
-		assert_eq!(
-			evaluate_replayability(ReplayEvaluationInput {
-				failure,
-				prompt_queued: false,
+				dispatch: DispatchProof::ProvenUnqueued,
 				idempotency_guaranteed: false,
 				side_effects_structurally_impossible: false,
 				history_complete: false,
@@ -751,7 +923,7 @@ mod tests {
 		assert_eq!(
 			evaluate_replayability(ReplayEvaluationInput {
 				failure,
-				prompt_queued: true,
+				dispatch: DispatchProof::Queued,
 				idempotency_guaranteed: true,
 				side_effects_structurally_impossible: false,
 				history_complete: false,
@@ -763,7 +935,7 @@ mod tests {
 		assert_eq!(
 			evaluate_replayability(ReplayEvaluationInput {
 				failure,
-				prompt_queued: true,
+				dispatch: DispatchProof::Queued,
 				idempotency_guaranteed: false,
 				side_effects_structurally_impossible: true,
 				history_complete: false,

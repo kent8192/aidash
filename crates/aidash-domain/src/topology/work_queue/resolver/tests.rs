@@ -2,7 +2,7 @@ use super::*;
 use crate::topology::{
 	team::deadlock::{WaitGraph, WaitNode},
 	work_queue::{
-		AcpProfileKey,
+		AcpProfileKey, ProfileHoldKind, ProfileHoldRecord, ProfileHoldResolution,
 		execution::{OpenRequest, OpenRequestKind, PendingCrossQueue, PendingItemNotice},
 	},
 };
@@ -266,6 +266,44 @@ fn phase_witnesses_advance_through_judgment_routing_and_fold() {
 		exec.phase = phase;
 		assert_eq!(observe(&exec), Terminal);
 	}
+}
+
+#[test]
+fn a_held_item_names_its_holds_and_a_released_one_asks_for_a_slot() {
+	let mut q = WorkQueueState::new("q", None);
+	q.items.insert("i".into(), record());
+	let hold = ProfileHoldRecord {
+		hold_id: Uuid::from_u128(1),
+		profile: from_value(json!({
+			"tenant":"tenant-a","requester_subject":"alice","harness":"claude_code"
+		}))
+		.unwrap(),
+		kind: ProfileHoldKind::SignIn,
+		hold_generation: 1,
+		credential_generation: 0,
+		reason: "sign in".into(),
+		resets_at: None,
+		expired: false,
+	};
+	assert!(q.open_profile_hold(hold.clone(), Some("i")));
+	let mut exec = execution();
+	exec.phase = ItemPhase::WaitingForRecovery;
+	assert_eq!(
+		activity(&q, &q.items["i"], Some(&exec)),
+		Suspended(Wait::ProfileHolds(vec![hold.clone()]))
+	);
+	// Another item is free to start.
+	let mut other = record();
+	other.item_id = "j".into();
+	assert_eq!(activity(&q, &other, None), Runnable);
+	q.resolve_profile_hold(
+		hold.hold_id,
+		1,
+		&ProfileHoldResolution::Released {
+			credential_generation: 1,
+		},
+	);
+	assert_eq!(activity(&q, &q.items["i"], Some(&exec)), Runnable);
 }
 
 #[test]

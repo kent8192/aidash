@@ -135,6 +135,7 @@ impl State {
 					run: p.run,
 					status: p.status,
 					wait_reason: p.wait_reason.clone(),
+					held_by_hold_id: None,
 					ended,
 					waiting_for_reply: false,
 				},

@@ -261,11 +261,13 @@ pub(super) fn check_topology(
 }
 
 /// Validate effective evidence requirements for a single item in `lb` against `doc`.
-/// Used by dynamic item admission paths (e.g. `queue_enqueue`).
+/// New items use [`ValidationMode::Admission`]. Items already stored in a queue
+/// use [`ValidationMode::Replay`], so a rule added later cannot reject them.
 pub(super) fn validate_item_evidence(
 	lb: &LoadBalancing,
 	doc: &Topology,
 	spec: &QueueItemSpec,
+	mode: ValidationMode,
 ) -> Result<(), String> {
 	let kinds: BTreeMap<&str, ParticipantKind> = doc
 		.participants
@@ -299,13 +301,7 @@ pub(super) fn validate_item_evidence(
 		.iter()
 		.flat_map(|entry| entry.members.iter().map(String::as_str))
 		.collect();
-	let ctx = QueueContext::new(
-		doc,
-		lb,
-		&kinds,
-		&all_queue_members,
-		ValidationMode::Admission,
-	);
+	let ctx = QueueContext::new(doc, lb, &kinds, &all_queue_members, mode);
 	validate_list_structure(
 		&lb.evidence_requirements,
 		"/evidence_requirements",

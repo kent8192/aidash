@@ -4,7 +4,11 @@
 //! concrete, typed [`WaitResolver`] naming the mechanism that can advance or
 //! terminate it. A `Paused` Run without a [`PauseOwner`] is unrepresentable.
 use super::{ApprovalRef, FailureTarget, RecoveryState, RunState, WaitingState};
-use crate::{Error, Result, Run, RunControl, RunPhase, intervention};
+use crate::{
+	Error, Result, Run, RunControl, RunPhase,
+	external_agent::{ProfileHoldKind, ProfileWaitSubscription},
+	intervention,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -176,6 +180,13 @@ pub enum WaitResolver {
 	TenantDeletion {
 		deletion_id: Uuid,
 	},
+	/// A subscription to a Coordinator-owned profile hold (ADR 0252 §6). The
+	/// hold outlives this Run, so cancelling the Run strands no other waiter.
+	ProfileHold {
+		hold_id: Uuid,
+		hold_generation: u64,
+		hold: ProfileHoldKind,
+	},
 }
 
 /// Content-free resolver projection safe for lists, WaitGraph and cross-Node views.
@@ -207,6 +218,19 @@ pub enum WaitResolverSummary {
 		recovery: IdentityAutoRecoveryKind,
 	},
 	TenantDeletion,
+	ProfileHold {
+		hold: ProfileHoldKind,
+	},
+}
+
+impl From<&ProfileWaitSubscription> for WaitResolver {
+	fn from(wait: &ProfileWaitSubscription) -> Self {
+		Self::ProfileHold {
+			hold_id: wait.hold_id,
+			hold_generation: wait.hold_generation,
+			hold: wait.kind,
+		}
+	}
 }
 
 impl WaitResolver {
@@ -301,11 +325,18 @@ impl WaitResolver {
 	}
 
 	/// Whether progress depends on a human or Conductor decision rather than an
-	/// automatic timer, operation or scheduled recovery loop.
+	/// automatic timer, operation or scheduled recovery loop. An allowance
+	/// outage ends by itself; a sign-in or a missing API key does not.
 	pub fn requires_decision(&self) -> bool {
 		matches!(
 			self,
-			Self::Intervention { .. } | Self::HumanRequest { .. } | Self::CapabilityApproval { .. }
+			Self::Intervention { .. }
+				| Self::HumanRequest { .. }
+				| Self::CapabilityApproval { .. }
+				| Self::ProfileHold {
+					hold: ProfileHoldKind::SignIn | ProfileHoldKind::ApiKey,
+					..
+				}
 		)
 	}
 
@@ -342,6 +373,7 @@ impl WaitResolver {
 				recovery: *recovery,
 			},
 			Self::TenantDeletion { .. } => WaitResolverSummary::TenantDeletion,
+			Self::ProfileHold { hold, .. } => WaitResolverSummary::ProfileHold { hold: *hold },
 		}
 	}
 }

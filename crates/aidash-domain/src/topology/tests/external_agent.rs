@@ -1,5 +1,5 @@
 use super::*;
-use crate::topology::evidence::EvidenceRequirement;
+use crate::topology::{EvidenceSource, HandoffOperation, evidence::EvidenceRequirement};
 use serde_json::json;
 
 fn ext(id: &str) -> Value {
@@ -218,14 +218,15 @@ fn admission_refuses_incompatible_evidence_requirements_for_external_agent_queue
 	}];
 	assert!(validate(&doc, &ALL_PARTICIPANTS).is_empty());
 
+	let book = crate::media::MediaSourceRef::drive("able-oak-abcd1234", "books/book.pdf").unwrap();
 	for req in [
 		EvidenceRequirement::IndependentReading {
-			source: "books/book.pdf".into(),
+			source: EvidenceSource::Bound(book.clone()),
 			page: 1,
 			participants: vec!["reader_a".into(), "reader_b".into()],
 		},
 		EvidenceRequirement::PageImage {
-			source: "books/book.pdf".into(),
+			source: EvidenceSource::Bound(book.clone()),
 			page: 1,
 			participant: "reader_b".into(),
 		},
@@ -240,7 +241,7 @@ fn admission_refuses_incompatible_evidence_requirements_for_external_agent_queue
 		EvidenceRequirement::Handoff {
 			from: "reader_b".into(),
 			to: "collector".into(),
-			operation: "ask".into(),
+			operation: HandoffOperation::Ask,
 		},
 	] {
 		let mut bad = doc.clone();
@@ -259,6 +260,22 @@ fn admission_refuses_incompatible_evidence_requirements_for_external_agent_queue
 			),
 			"replay must stay permissive for {req:?}"
 		);
+		// An item stored before the rule existed keeps running; a new one is refused.
+		let item = crate::topology::QueueItemSpec {
+			item_id: "p1".into(),
+			instruction: "Read page 1".into(),
+			inputs: vec![],
+			completion_criteria: None,
+			evidence_requirements: vec![req.clone()],
+		};
+		let queue = &doc.load_balancing[0];
+		let refused = |mode| {
+			queue
+				.validate_item_evidence(&doc, &item, mode)
+				.is_err_and(|error| error.contains("over ACP"))
+		};
+		assert!(refused(ValidationMode::Admission), "{req:?}");
+		assert!(!refused(ValidationMode::Replay), "{req:?}");
 	}
 
 	// An all-external queue cannot satisfy unattributed Command/ReadBack requirements.

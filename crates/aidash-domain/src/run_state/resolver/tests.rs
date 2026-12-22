@@ -485,10 +485,47 @@ impl ModelRun {
 			WaitResolver::HumanRequest { .. }
 			| WaitResolver::CapabilityApproval { .. }
 			| WaitResolver::Operation { .. }
-			| WaitResolver::ActivationWatch { .. } => {
+			| WaitResolver::ActivationWatch { .. }
+			| WaitResolver::ProfileHold { .. } => {
 				self.state = RunState::Thinking(ThinkingState::default());
 			}
 		}
+	}
+}
+
+#[test]
+fn a_profile_hold_names_its_coordinator_hold_and_hides_it_from_other_nodes() {
+	let hold_id = Uuid::from_u128(41);
+	for (kind, needs_person) in [
+		(ProfileHoldKind::SignIn, true),
+		(ProfileHoldKind::ApiKey, true),
+		(ProfileHoldKind::AllowanceOutage, false),
+	] {
+		let resolver = WaitResolver::from(&ProfileWaitSubscription {
+			hold_id,
+			profile: crate::external_agent::AcpProfileKey::new(
+				"acme",
+				"alice",
+				crate::external_agent::Harness::ClaudeCode,
+			)
+			.unwrap(),
+			kind,
+			hold_generation: 3,
+			credential_generation: 2,
+		});
+		assert_eq!(
+			resolver,
+			WaitResolver::ProfileHold {
+				hold_id,
+				hold_generation: 3,
+				hold: kind,
+			}
+		);
+		assert_eq!(resolver.requires_decision(), needs_person);
+		assert_eq!(
+			serde_json::to_value(resolver.summary()).unwrap(),
+			serde_json::json!({"kind": "profile_hold", "hold": kind})
+		);
 	}
 }
 

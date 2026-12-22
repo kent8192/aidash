@@ -549,6 +549,10 @@ pub struct AttemptParticipant {
 	pub status: execution::ItemParticipantStatus,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub wait_reason: Option<String>,
+	/// The profile hold this participant waits for. Resolving the hold wakes
+	/// every participant that names it, in every item.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub held_by_hold_id: Option<Uuid>,
 	#[serde(default)]
 	pub ended: bool,
 	/// True when this participant's Run completed with an open Ask (#1557).
@@ -1826,7 +1830,7 @@ impl State {
 				item.error = Some(reason.into());
 				item.awaiting_correction = false;
 				item.judgment_hold = false;
-				item.held_by_hold_id = None;
+				item.held_by_hold_ids.clear();
 			}
 			if let Some(attempts) = q.attempts.get_mut(item_id) {
 				for attempt_rec in attempts.values_mut() {
@@ -1845,6 +1849,7 @@ impl State {
 							part.status = execution::ItemParticipantStatus::Cancelled;
 							part.wait_reason = None;
 						}
+						part.held_by_hold_id = None;
 						part.ended = true;
 						part.waiting_for_reply = false;
 					}
@@ -1978,8 +1983,11 @@ impl State {
 		for (seat, part) in &mut attempt_rec.participants {
 			if part.task == task && part.run == Some(run) {
 				// Failure delivery can classify the seat before acknowledging its Run.
-				// The Run has ended, but the replacement is still due.
-				if part.status == execution::ItemParticipantStatus::RetryPending {
+				// The Run has ended, but the replacement is still due. A seat that
+				// waits for a profile hold gets its replacement once released.
+				if part.status == execution::ItemParticipantStatus::RetryPending
+					|| part.held_by_hold_id.is_some()
+				{
 					continue;
 				}
 				let has_open_ask = open_requests
