@@ -1,0 +1,396 @@
+/**
+ * The Report Duty's Router, driven the way a Duty drives it: a follow made on
+ * the shipped page, a topic Trigger naming it, and the follower's own token.
+ */
+
+import { createAppApiClient } from "./app_data.ts";
+import {
+  parseRouterInput,
+  type RouterAction,
+  type RouterInput,
+  routeReport,
+} from "./router.ts";
+import {
+  createFakeTenant,
+  type FakeAppApi,
+  type FakeCaller,
+  MEASURE_TOOL,
+  viaReports,
+} from "./testing/fake_app_api.ts";
+import {
+  addDuty,
+  addKgi,
+  addMeasurement,
+  addTask,
+  assert,
+  assertEquals,
+  assertIncludes,
+  visit,
+} from "./testing/harness.ts";
+import { buildReportRouter } from "./tools/build_report_router.ts";
+import { dueChecks } from "./tools/report_clock.ts";
+
+const script = (subject: string): FakeCaller => ({
+  subject,
+  scriptToolVersion: MEASURE_TOOL,
+});
+
+/** bob follows everything of theirs; `d-report` is their Report Duty. */
+async function reportDuty(
+  fields: Record<string, string | number> = { every_time: "true" },
+  seed: (api: FakeAppApi) => void = () => {},
+) {
+  const api = createFakeTenant();
+  const kgi = addKgi(api, "eng");
+  addMeasurement(api, "eng", kgi, 60, script("bob"));
+  addDuty(api, "d-work", "eng", "bob");
+  seed(api);
+  const page = await visit(api, "bob").post("/follows", {
+    name: "My Report",
+    mode: "all_followed",
+    ...fields,
+  });
+  assertEquals(page.status, 200);
+  const follow = api
+    .live("default", "follow")
+    .filter((r) => r.name === "My Report")[0].id;
+  addDuty(api, "d-report", "default", "bob", {
+    triggers: [
+      { id: "t-done", kind: "duty_completed", topic: null, everySeconds: null },
+      {
+        id: "t-topic",
+        kind: "topic",
+        topic: `reports.follow.${follow}`,
+        everySeconds: null,
+      },
+    ],
+  });
+  return { api, kgi, follow };
+}
+
+const COMPLETED = { id: "t-done", kind: "duty_completed" };
+const DELIVERED = { id: "t-topic", kind: "topic" };
+// A Watcher has no Trigger of its own, so its events carry the Duty's id.
+const DAILY = { id: "d-report", kind: "watcher" };
+
+function fire(
+  api: FakeAppApi,
+  trigger: RouterInput["trigger"] = COMPLETED,
+  subject = "bob",
+): Promise<RouterAction> {
+  return routeReport(
+    parseRouterInput(
+      JSON.stringify({ event: { task_id: "x" }, trigger, open_tasks: [] }),
+    ),
+    createAppApiClient({
+      apiUrl: "http://api.test/",
+      token: `router-${subject}`,
+      fetch: api.fetch,
+    }),
+    new Date(api.now),
+  );
+}
+
+async function refusal(work: Promise<unknown>): Promise<string> {
+  try {
+    await work;
+  } catch (err) {
+    return (err as Error).message;
+  }
+  throw new Error("expected a refusal");
+}
+
+Deno.test("an unchanged Report rings nothing and writes nothing", async () => {
+  const { api, follow } = await reportDuty();
+  assertEquals(await fire(api), { action: "drop" });
+  assertEquals(api.notices, []);
+  assertEquals(api.record(follow).versions.length, 1);
+});
+
+Deno.test(
+  "a change rings the follower's bell once, however often it is replayed",
+  async () => {
+    const { api, kgi } = await reportDuty();
+    addMeasurement(api, "eng", kgi, 5, script("bob"));
+    assertEquals(await fire(api), { action: "act" });
+    assertEquals(api.notices, [
+      {
+        subject: "bob",
+        title: "My Report: 1 change",
+        body: "KGI Throughput: 65 tasks",
+        link: "/nodes/default/apps/plc-reports",
+      },
+    ]);
+    assertEquals(await fire(api), { action: "drop" });
+    assertEquals(await fire(api), { action: "drop" });
+    assertEquals(api.notices.length, 1);
+  },
+);
+
+Deno.test(
+  "a finished Task of a followed Duty is news; another person's Duty is not",
+  async () => {
+    const { api } = await reportDuty({ every_time: "true" }, (api) => {
+      addDuty(api, "d-other", "eng", "dave");
+    });
+    addTask(api, "1", "eng", {
+      startedByDuty: "d-other",
+      endedAt: "2026-12-16T11:00:00Z",
+    });
+    assertEquals(await fire(api), { action: "drop" });
+    addTask(api, "2", "eng", {
+      startedByDuty: "d-work",
+      endedAt: "2026-12-16T11:00:00Z",
+    });
+    assertEquals(await fire(api), { action: "act" });
+    assertIncludes(api.notices[0].body, "Duty d-work: 1 finished Tasks");
+  },
+);
+
+Deno.test(
+  "a follow without a trusted baseline takes one and stays silent",
+  async () => {
+    const { api, follow, kgi } = await reportDuty();
+    // Someone else's idea of what was seen is not a baseline.
+    api.update(follow, { router: { seen: ["0:0"] } }, { subject: "dave" });
+    assertEquals(await fire(api), { action: "drop" });
+    assertEquals(api.notices, []);
+    addMeasurement(api, "eng", kgi, 1, script("bob"));
+    assertEquals(await fire(api), { action: "act" });
+    assertEquals(api.notices.length, 1);
+  },
+);
+
+Deno.test("two firings at once tell a change once", async () => {
+  const { api, kgi } = await reportDuty();
+  addMeasurement(api, "eng", kgi, 5, script("bob"));
+  const actions = await Promise.all([fire(api), fire(api)]);
+  assertEquals(actions.map((a) => a.action).sort(), ["act", "drop"]);
+  assertEquals(api.notices.length, 1);
+});
+
+Deno.test("a notice that failed is counted in the next one", async () => {
+  const { api, kgi } = await reportDuty();
+  addMeasurement(api, "eng", kgi, 5, script("bob"));
+  api.beforeRequest = (name) => {
+    if (name === "Reports_notify") throw new Error("the bell is down");
+  };
+  await refusal(fire(api));
+  api.beforeRequest = null;
+  assertEquals(await fire(api), { action: "act" });
+  assertEquals(api.notices[0].title, "My Report: 1 change");
+  assertEquals(api.notices[0].body, "1 from an earlier check");
+  assertEquals(await fire(api), { action: "drop" });
+});
+
+Deno.test(
+  "completions in one interval wait for one Delayed Event",
+  async () => {
+    const { api, kgi, follow } = await reportDuty({ batch_minutes: 30 });
+    addMeasurement(api, "eng", kgi, 5, script("bob"));
+    assertEquals(await fire(api), { action: "act" });
+    const opened = {
+      node: "default",
+      topic: `reports.follow.${follow}`,
+      payload: { follow_id: follow },
+      key: `reports-batch-${follow}`,
+      deliverAt: "2026-12-16T12:30:00.000Z",
+    };
+    assertEquals(api.events, [opened]);
+
+    api.now = new Date("2026-12-16T12:20:00Z");
+    addMeasurement(api, "eng", kgi, 5, script("bob"));
+    assertEquals(await fire(api), { action: "drop" });
+    assertEquals(api.events, [opened]);
+    assertEquals(api.notices, []);
+
+    api.now = new Date("2026-12-16T12:30:00Z");
+    assertEquals(await fire(api, DELIVERED), { action: "act" });
+    assertEquals(
+      api.notices.map((n) => n.body),
+      ["KGI Throughput: 70 tasks"],
+    );
+    // The same delivery again has nothing left to tell.
+    assertEquals(await fire(api, DELIVERED), { action: "drop" });
+
+    // The next completion opens the next interval.
+    api.now = new Date("2026-12-16T12:31:00Z");
+    assertEquals(await fire(api), { action: "act" });
+    assertEquals(api.events[0].deliverAt, "2026-12-16T13:01:00.000Z");
+  },
+);
+
+Deno.test(
+  "the daily check tells of a KGI behind its pace, once a day",
+  async () => {
+    const { api } = await reportDuty({ batch_minutes: 30 }, (api) => {
+      addKgi(api, "eng", { name: "Late", target: 1000 });
+      addMeasurement(
+        api,
+        "eng",
+        api.live("eng", "kgi").filter((r) => r.name === "Late")[0].id,
+        10,
+        script("bob"),
+      );
+    });
+    assertEquals(await fire(api, DAILY), { action: "act" });
+    assertEquals(api.notices.length, 1);
+    assertIncludes(api.notices[0].body, "Late is behind pace by");
+    assertEquals(await fire(api, DAILY), { action: "drop" });
+    api.now = new Date("2026-12-17T12:00:00Z");
+    assertEquals(await fire(api, DAILY), { action: "act" });
+    assertEquals(api.notices.length, 2);
+    assertEquals(api.events, []);
+  },
+);
+
+Deno.test(
+  "an ended follow, or one its owner did not write, tells nobody",
+  async () => {
+    const ended = await reportDuty();
+    await visit(ended.api, "bob").post(`/follows/${ended.follow}/end`, {
+      expected_version: 1,
+    });
+    addMeasurement(ended.api, "eng", ended.kgi, 5, script("bob"));
+    assertEquals(await fire(ended.api), { action: "drop" });
+
+    const taken = await reportDuty();
+    taken.api.update(taken.follow, { name: "Click here" }, { subject: "dave" });
+    addMeasurement(taken.api, "eng", taken.kgi, 5, script("bob"));
+    assertEquals(await fire(taken.api), { action: "drop" });
+    assertEquals([...ended.api.notices, ...taken.api.notices], []);
+  },
+);
+
+Deno.test(
+  "the Router works for the Duty's requester alone, on one follow",
+  async () => {
+    const { api } = await reportDuty();
+    assertIncludes(
+      await refusal(fire(api, COMPLETED, "dave")),
+      "own requester",
+    );
+    assertIncludes(
+      await refusal(fire(api, { id: "gone", kind: "topic" })),
+      "not in view",
+    );
+    addDuty(api, "d-plain", "eng", "bob", {
+      triggers: [
+        {
+          id: "t-plain",
+          kind: "duty_completed",
+          topic: null,
+          everySeconds: null,
+        },
+      ],
+    });
+    assertIncludes(
+      await refusal(fire(api, { id: "t-plain", kind: "duty_completed" })),
+      "exactly one",
+    );
+    assertEquals(api.notices, []);
+  },
+);
+
+Deno.test(
+  "what a follower may no longer read is not named in a notice",
+  async () => {
+    const { api, kgi } = await reportDuty({ every_time: "true" }, (api) => {
+      addKgi(
+        api,
+        "default",
+        { scope: "tenant", name: "Shared" },
+        viaReports("alice"),
+      );
+    });
+    addMeasurement(api, "eng", kgi, 5, script("bob"));
+    const bob = api.members.find((m) => m.subject === "bob");
+    assert(bob);
+    bob.nodeRoles = { default: "member" };
+    assertEquals(await fire(api), { action: "act" });
+    assertEquals(api.notices[0].body, "2 no longer in your Report");
+  },
+);
+
+Deno.test("input without a trigger is refused", () => {
+  for (const text of ["{}", "null", '{"trigger":{"id":1,"kind":"topic"}}']) {
+    let message = "";
+    try {
+      parseRouterInput(text);
+    } catch (err) {
+      message = (err as Error).message;
+    }
+    assertIncludes(message, "names no trigger");
+  }
+});
+
+Deno.test(
+  "the Watcher prints one event object a day's check can start from",
+  () => {
+    assertEquals(dueChecks(new Date("2026-12-16T00:00:00Z")), [
+      { kind: "daily_pace_check", at: "2026-12-16T00:00:00.000Z" },
+    ]);
+  },
+);
+
+Deno.test(
+  "the registered Router file is built from the shared modules",
+  async () => {
+    assertEquals(
+      await Deno.readTextFile(
+        new URL("./tools/report_router.ts", import.meta.url),
+      ),
+      await buildReportRouter(),
+      "run `deno run --allow-read --allow-write tools/build_report_router.ts`",
+    );
+  },
+);
+
+Deno.test(
+  "the registered Router file runs alone and prints one action",
+  async () => {
+    const { api, kgi } = await reportDuty();
+    // The subprocess has the real clock.
+    api.now = new Date();
+    addMeasurement(api, "eng", kgi, 5, script("bob"), api.now.toISOString());
+    const server = Deno.serve(
+      { port: 0, hostname: "127.0.0.1", onListen: () => {} },
+      (request) => api.fetch(request),
+    );
+    try {
+      const child = new Deno.Command(Deno.execPath(), {
+        args: [
+          "run",
+          "--no-config",
+          "--allow-net=127.0.0.1",
+          "--allow-env=AIDASH_API_URL,AIDASH_APP_TOKEN",
+          new URL("./tools/report_router.ts", import.meta.url).pathname,
+        ],
+        env: {
+          AIDASH_API_URL: `http://127.0.0.1:${server.addr.port}/`,
+          AIDASH_APP_TOKEN: "router-bob",
+        },
+        stdin: "piped",
+        stdout: "piped",
+        stderr: "piped",
+      }).spawn();
+      const writer = child.stdin.getWriter();
+      await writer.write(
+        new TextEncoder().encode(
+          JSON.stringify({ event: {}, trigger: COMPLETED, open_tasks: [] }),
+        ),
+      );
+      await writer.close();
+      const { stdout, stderr } = await child.output();
+      const text = new TextDecoder();
+      assertEquals(
+        text.decode(stdout),
+        '{"action":"act"}\n',
+        text.decode(stderr),
+      );
+      assertEquals(api.notices.length, 1);
+    } finally {
+      await server.shutdown();
+    }
+  },
+);

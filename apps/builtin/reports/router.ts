@@ -1,0 +1,314 @@
+/**
+ * The Report Duty's Router (#1868 d15-d18).
+ *
+ * On each firing it reads the follower's Report with the follower's own
+ * authority, compares it with the previous firing, and rings their bell only
+ * when something they follow changed. It asks no model and starts no Task: its
+ * answer to the Duty is always `drop` or `act`.
+ */
+
+import {
+  type AppApiClient,
+  AppApiError,
+  CONTEXT_QUERY,
+  loadReport,
+  managedCollection,
+  type RawContext,
+  type RawDuty,
+  readCollections,
+  readKind,
+  readOwnRecords,
+} from "./app_data.ts";
+import {
+  compareItems,
+  FOLLOW_TOPIC_PREFIX,
+  type FollowData,
+  followedItems,
+  followedKgis,
+  initialRouterState,
+  ownFollow,
+  type RouterState,
+} from "./follow.ts";
+import { DEFAULT_PLACEMENT_SETTINGS } from "./logic.ts";
+
+const MAX_LISTED_CHANGES = 6;
+const MAX_TITLE_CHARS = 120;
+const MAX_BODY_CHARS = 900;
+
+/** What a Duty hands its Router (`router_stdin` in `duties/scripts.rs`). */
+export interface RouterInput {
+  event: unknown;
+  trigger: { id: string; kind: string };
+  open_tasks: Array<{ task_id: string; title: string }>;
+}
+
+/** The two answers of `RouterAction` that start no Agent. */
+export interface RouterAction {
+  action: "act" | "drop";
+}
+
+const DROP: RouterAction = { action: "drop" };
+const ACT: RouterAction = { action: "act" };
+
+export function parseRouterInput(text: string): RouterInput {
+  const input = JSON.parse(text) as Partial<RouterInput> | null;
+  if (
+    typeof input?.trigger?.id !== "string" ||
+    typeof input.trigger.kind !== "string"
+  ) {
+    throw new Error("The Router's input names no trigger.");
+  }
+  return {
+    event: input.event ?? null,
+    trigger: input.trigger,
+    open_tasks: input.open_tasks ?? [],
+  };
+}
+
+function dateIn(timeZone: string, now: Date): string {
+  const options = {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  } as const;
+  try {
+    return new Intl.DateTimeFormat("en-CA", { ...options, timeZone }).format(
+      now,
+    );
+  } catch {
+    return new Intl.DateTimeFormat("en-CA", {
+      ...options,
+      timeZone: "UTC",
+    }).format(now);
+  }
+}
+
+function clip(text: string, limit: number): string {
+  // The server refuses control characters in a title.
+  const clean = [...text.replace(/\p{Cc}+/gu, " ").trim()];
+  return clean.length <= limit
+    ? clean.join("")
+    : `${clean.slice(0, limit - 1).join("")}…`;
+}
+
+/** The stored follow of this Duty, with what is needed to write it back. */
+interface StoredFollow {
+  id: string;
+  node: string;
+  collectionId: string;
+  version: number;
+  data: FollowData;
+}
+
+async function findFollow(
+  client: AppApiClient,
+  trigger: RouterInput["trigger"],
+): Promise<{ follow: StoredFollow | null; topicTriggerId: string }> {
+  const [{ me }, { settings }, duties] = await Promise.all([
+    client.graphql<{ me: { subject: string } }>("query Me { me { subject } }"),
+    client.graphql<RawContext>(CONTEXT_QUERY),
+    readKind<RawDuty>(client, "duties"),
+  ]);
+  // A Watcher's events carry the Duty's own id as their trigger.
+  const duty = duties.find(
+    (d) => d.id === trigger.id || d.triggers.some((t) => t.id === trigger.id),
+  );
+  if (!duty) throw new Error("The Duty of this trigger is not in view.");
+  if (duty.requester !== me.subject) {
+    throw new Error("A Report Duty acts only for its own requester.");
+  }
+  const topics = duty.triggers.filter((t) =>
+    t.topic?.startsWith(FOLLOW_TOPIC_PREFIX),
+  );
+  if (topics.length !== 1 || !topics[0].id || !topics[0].topic) {
+    throw new Error(
+      `A Report Duty needs exactly one "${FOLLOW_TOPIC_PREFIX}<follow>" topic Trigger.`,
+    );
+  }
+  const followId = topics[0].topic.slice(FOLLOW_TOPIC_PREFIX.length);
+  const node = settings.nodes.find((n) => n.isDefault)?.name ?? null;
+  const collection = managedCollection(
+    node ? await readCollections(client, [node]) : [],
+    node,
+    "follow",
+  );
+  const record = (await readOwnRecords(client, collection, me.subject)).find(
+    (r) => r.id === followId,
+  );
+  const data = record ? ownFollow(record, me.subject) : null;
+  return {
+    topicTriggerId: topics[0].id,
+    follow:
+      record && data && collection
+        ? {
+            id: record.id,
+            node: record.node,
+            collectionId: collection.id,
+            version: record.version,
+            data,
+          }
+        : null,
+  };
+}
+
+/** Writes the Router's state; returns false when another firing was faster. */
+async function saveState(
+  client: AppApiClient,
+  follow: StoredFollow,
+  router: RouterState,
+): Promise<boolean> {
+  try {
+    const { updateRecord } = await client.graphql<{
+      updateRecord: { version: number };
+    }>(
+      `mutation Reports_saveState($node: String!, $collection: ID, $id: ID!, $expected: Int!, $patch: JSON!) {
+        updateRecord(node: $node, collectionId: $collection, id: $id, expectedVersion: $expected, patch: $patch) {
+          version
+        }
+      }`,
+      {
+        node: follow.node,
+        collection: follow.collectionId,
+        id: follow.id,
+        expected: follow.version,
+        patch: { router },
+      },
+    );
+    follow.version = updateRecord.version;
+    follow.data.router = router;
+    return true;
+  } catch (err) {
+    if (err instanceof AppApiError && err.status === 409) return false;
+    throw err;
+  }
+}
+
+export async function routeReport(
+  input: RouterInput,
+  client: AppApiClient,
+  now: Date,
+): Promise<RouterAction> {
+  const { follow, topicTriggerId } = await findFollow(client, input.trigger);
+  // An ended follow, or one its owner did not write, tells nobody anything.
+  if (!follow || follow.data.status === "ended") return DROP;
+
+  const { data } = follow;
+  const delivery = input.trigger.id === topicTriggerId;
+  const daily = input.trigger.kind === "watcher";
+
+  if (!delivery && !daily && data.batchMinutes !== null) {
+    return await openBatch(client, follow, data.batchMinutes, now);
+  }
+
+  const loaded = await loadReport(client, {
+    now,
+    settings: DEFAULT_PLACEMENT_SETTINGS,
+  });
+  const before = data.router;
+  const compared = await compareItems(
+    before?.seen ?? null,
+    followedItems(data, loaded),
+  );
+
+  const today = dateIn(data.timeZone, now);
+  const behind =
+    daily && before?.lastPaceOn !== today
+      ? followedKgis(data, loaded).filter(
+          (k) =>
+            k.pace.status === "behind_pace" || k.pace.status === "over_pace",
+        )
+      : [];
+
+  const fresh = compared.changed.length + compared.gone + behind.length;
+  const untold = before?.untold ?? 0;
+  const batchDeliverAt = delivery ? null : (before?.batchDeliverAt ?? null);
+  const quiet = fresh === 0 && untold === 0;
+  if (quiet && before && batchDeliverAt === before.batchDeliverAt) return DROP;
+
+  // The new comparison is saved before the bell rings: two firings at once
+  // tell a change once, and a failed notice stays counted for the next one.
+  const saved = await saveState(client, follow, {
+    seen: compared.seen,
+    comparedAt: now.toISOString(),
+    batchDeliverAt,
+    lastPaceOn: behind.length > 0 ? today : (before?.lastPaceOn ?? null),
+    untold: untold + fresh,
+  });
+  if (!saved || quiet) return DROP;
+
+  const lines = [
+    ...behind.map(
+      (k) =>
+        `${k.name} is ${k.pace.status === "over_pace" ? "over" : "behind"} pace by ${Math.round((k.pace.deltaRatio ?? 0) * 100)}%`,
+    ),
+    ...compared.changed,
+    ...(compared.gone > 0 ? [`${compared.gone} no longer in your Report`] : []),
+    ...(untold > 0 ? [`${untold} from an earlier check`] : []),
+  ];
+  const shown = lines.slice(0, MAX_LISTED_CHANGES);
+  if (lines.length > shown.length) {
+    shown.push(`and ${lines.length - shown.length} more`);
+  }
+  const total = fresh + untold;
+  await client.graphql(
+    `mutation Reports_notify($title: String!, $body: String!, $link: String) {
+      notify(title: $title, body: $body, link: $link) { id }
+    }`,
+    {
+      title: clip(
+        `${data.name}: ${total} ${total === 1 ? "change" : "changes"}`,
+        MAX_TITLE_CHARS,
+      ),
+      body: clip(shown.join("; "), MAX_BODY_CHARS),
+      link: data.link,
+    },
+  );
+  await saveState(client, follow, {
+    ...(data.router as RouterState),
+    untold: 0,
+  });
+  return ACT;
+}
+
+/**
+ * Gathers Duty completions: the first one asks for a Delayed Event at the end
+ * of the interval, and those that follow wait for it without moving it.
+ */
+async function openBatch(
+  client: AppApiClient,
+  follow: StoredFollow,
+  minutes: number,
+  now: Date,
+): Promise<RouterAction> {
+  const before = follow.data.router;
+  if (
+    before?.batchDeliverAt &&
+    Date.parse(before.batchDeliverAt) > now.getTime()
+  ) {
+    return DROP;
+  }
+  const deliverAt = new Date(now.getTime() + minutes * 60_000).toISOString();
+  await client.graphql(
+    `mutation Reports_openBatch($node: String!, $topic: String!, $payload: JSON!, $key: String, $deliverAt: String) {
+      emitEvent(node: $node, topic: $topic, payload: $payload, key: $key, deliverAt: $deliverAt) { eventId }
+    }`,
+    {
+      node: follow.node,
+      topic: `${FOLLOW_TOPIC_PREFIX}${follow.id}`,
+      payload: { follow_id: follow.id },
+      key: `reports-batch-${follow.id}`,
+      deliverAt,
+    },
+  );
+  // Without an earlier firing there is nothing to compare with yet, so the
+  // Report as it stands becomes what the delivery compares with.
+  const state =
+    before ??
+    (await initialRouterState(
+      follow.data,
+      await loadReport(client, { now, settings: DEFAULT_PLACEMENT_SETTINGS }),
+      now,
+    ));
+  await saveState(client, follow, { ...state, batchDeliverAt: deliverAt });
+  return ACT;
+}

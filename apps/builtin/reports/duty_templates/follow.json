@@ -2,25 +2,50 @@
   "id": "reports.follow",
   "version": "1.0.0",
   "name": "Report Follow Duty",
-  "description": "Created in the Tenant's default Node. Runs the model-free report-router Script tool on Duty completion batches and daily KGI pace checks, delivering bell-only notices.",
+  "description": "Created in the Tenant's default Node for one follow. Its Router rings the follower's bell when something they follow changed; no model and no Agent Task.",
   "node_policy": "tenant_default",
+  "requester": "viewer",
   "script_tool": "aidash.reports.report-router@1.0.0",
+  "watcher_tool": "aidash.reports.report-clock@1.0.0",
   "uses_model": false,
+  "parameters": {
+    "required": [
+      "node",
+      "follow_id",
+      "name",
+      "scope",
+      "topic",
+      "trigger",
+      "batching",
+      "daily_check_seconds"
+    ],
+    "optional": ["batch_minutes", "trigger_duty_ids"],
+    "repeated": {
+      "trigger_duty_ids": "trigger_duty_ids, trigger_duty_ids_2, trigger_duty_ids_3, … each a comma-separated list"
+    }
+  },
   "triggers": [
     {
       "kind": "duty_completed",
+      "duty_ids_param": "trigger_duty_ids",
       "batching": {
-        "mode": "delayed_event",
-        "allow_every_time": true,
+        "mode_param": "batching",
+        "modes": ["delayed_event", "every_time"],
+        "minutes_param": "batch_minutes",
         "min_minutes": 1,
         "max_minutes": 10080,
         "default_minutes": 60
       }
     },
     {
-      "kind": "schedule",
-      "cron": "0 9 * * *",
-      "time_zone_source": "viewer.time_zone",
+      "kind": "topic",
+      "topic_param": "topic",
+      "allow_own_events": true,
+      "purpose": "batch_delivery"
+    },
+    {
+      "kind": "watcher",
+      "every_seconds_param": "daily_check_seconds",
       "purpose": "daily_pace_check",
       "default_pace_threshold_ratio": 0.2
     }
