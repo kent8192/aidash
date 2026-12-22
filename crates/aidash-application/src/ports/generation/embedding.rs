@@ -16,17 +16,22 @@ pub trait GenerationEmbeddingAuthority: Send {
 	fn catalog(&mut self) -> &mut dyn CatalogScope;
 }
 
-/// Dropping a session rolls back every provisional ancestor charge or report.
-#[async_trait]
-pub trait GenerationEmbeddingSession: Send {
-	async fn charge(&mut self, request: Uuid) -> Result<()>;
-	async fn reserve(&mut self, request: Uuid, attempt: &Attempt) -> Result<()>;
-	async fn report(&mut self, request: Uuid, attempt: Uuid, reported: Option<i64>) -> Result<()>;
-	async fn commit(self: Box<Self>) -> Result<()>;
-}
-
 #[async_trait]
 pub trait GenerationEmbeddingRepository: Send + Sync {
 	fn node_id(&self) -> &str;
-	async fn begin(&self) -> Result<Box<dyn GenerationEmbeddingSession>>;
+	/// Atomically charge and reserve every ancestor request, rolling back on error or drop.
+	async fn reserve_all(
+		&self,
+		outside: &mut crate::OutsideTx,
+		requests: &[Uuid],
+		attempt: &Attempt,
+	) -> Result<()>;
+	/// Atomically record reported usage for every ancestor request, rolling back on error or drop.
+	async fn report_all(
+		&self,
+		outside: &mut crate::OutsideTx,
+		requests: &[Uuid],
+		attempt: Uuid,
+		reported: Option<i64>,
+	) -> Result<()>;
 }

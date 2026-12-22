@@ -664,6 +664,7 @@ pub trait ExecutionHome: Send + Sync {
 	async fn report(&self, key: &str, kind: &str, data: Value) -> Result<()>;
 	async fn response_message(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		token: Uuid,
 		input_sequence: i64,
 		key: &str,
@@ -745,7 +746,11 @@ pub trait ExecutionTool: Send + Sync {
 }
 #[async_trait]
 pub trait InferenceReservation: Send {
-	async fn settle(self: Box<Self>, response: &ModelResponse) -> Result<()>;
+	async fn settle(
+		self: Box<Self>,
+		outside: &mut crate::OutsideTx,
+		response: &ModelResponse,
+	) -> Result<()>;
 	/// Release a reservation the provider never charged: its request never
 	/// left this node, or the provider proved a Context Overflow before any
 	/// usage. A local charge is refunded whole; a dispatch a remote Home

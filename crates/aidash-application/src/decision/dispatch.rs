@@ -334,7 +334,7 @@ impl DecisionGate<'_> {
 					.prepare(outside, record.route as usize, request, record.attempt)
 					.await?;
 				origin = Reason::JournalFailure;
-				let permit = match self.journal.reserve(record).await? {
+				let permit = match self.journal.reserve(outside, record).await? {
 					Reservation::Fresh(permit) => {
 						validate_permit(record, &permit, false)?;
 						permit
@@ -374,7 +374,7 @@ impl DecisionGate<'_> {
 				if let Err(error) = approval {
 					if self
 						.journal
-						.finish_attempt(&permit, None, AttemptStatus::NotDispatched)
+						.finish_attempt(outside, &permit, None, AttemptStatus::NotDispatched)
 						.await
 						.is_err()
 					{
@@ -435,6 +435,7 @@ impl DecisionGate<'_> {
 				if let Err(error) = self
 					.journal
 					.finish_reported_attempt(
+						outside,
 						&permit,
 						answers.as_ref(),
 						status,

@@ -136,6 +136,7 @@ pub(super) async fn python_targets(store: &Store) -> Result<Vec<Uuid>> {
 /// Try the idempotent Runner stop only after the terminal phase is durable.
 /// An unconfirmed stop leaves the targets intact for the next pass or process.
 pub(super) async fn stop_if_ended(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	tenant: &str,
 	run: Uuid,
@@ -157,67 +158,69 @@ pub(super) async fn stop_if_ended(
 		return Ok(());
 	}
 	let runner = crate::bootstrap::operation_runner(store)?;
-	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-		async |outside| runner.stop_sessions(outside, space, &run.to_string()).await,
-	))
-	.await
-	.map_err(Error::from)?;
+	runner
+		.stop_sessions(outside, space, &run.to_string())
+		.await
+		.map_err(Error::from)?;
 
-	let mut tx = store.pool.begin(&scope).await?;
-	crate::database::native::query(
-		&Query::update()
-			.table(Alias::new("task_executions"))
-			.value_expr(
-				Alias::new("stdio_session"),
-				Expr::value(Option::<Value>::None),
-			)
-			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-			.and_where(Expr::col("id").eq(Expr::value(run)))
-			.and_where(
-				Expr::col("stdio_session")
-					.binary(
-						BinOper::PgOperator(PgBinOper::JsonGetAsText),
-						Expr::value("space"),
+	store
+		.pool
+		.scoped_with(outside, &scope, async |tx| {
+			crate::database::native::query(
+				&Query::update()
+					.table(Alias::new("task_executions"))
+					.value_expr(
+						Alias::new("stdio_session"),
+						Expr::value(Option::<Value>::None),
 					)
-					.eq(space.to_owned()),
-			)
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await?;
-	crate::database::native::query(
-		&Query::update()
-			.table(Alias::new("core_operations"))
-			.value_expr(
-				Alias::new("result"),
-				Expr::col("result").binary(
-					BinOper::PgOperator(PgBinOper::Concatenate),
-					Expr::value(json!({"sessions_stopped": true})),
-				),
-			)
-			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.and_where(Expr::col("kind").eq(PYTHON))
-			.and_where(
-				Expr::col("input")
-					.binary(
-						BinOper::PgOperator(PgBinOper::JsonGetAsText),
-						Expr::value("runtime"),
+					.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+					.and_where(Expr::col("id").eq(Expr::value(run)))
+					.and_where(
+						Expr::col("stdio_session")
+							.binary(
+								BinOper::PgOperator(PgBinOper::JsonGetAsText),
+								Expr::value("space"),
+							)
+							.eq(space.to_owned()),
 					)
-					.eq("pod"),
+					.to_string(PostgresQueryBuilder),
 			)
-			.and_where(
-				Expr::col("input")
-					.binary(
-						BinOper::PgOperator(PgBinOper::JsonGetAsText),
-						Expr::value("scratch_space_id"),
+			.execute(&mut **tx)
+			.await?;
+			crate::database::native::query(
+				&Query::update()
+					.table(Alias::new("core_operations"))
+					.value_expr(
+						Alias::new("result"),
+						Expr::col("result").binary(
+							BinOper::PgOperator(PgBinOper::Concatenate),
+							Expr::value(json!({"sessions_stopped": true})),
+						),
 					)
-					.eq(space.to_owned()),
+					.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+					.and_where(Expr::col("run_id").eq(Expr::value(run)))
+					.and_where(Expr::col("kind").eq(PYTHON))
+					.and_where(
+						Expr::col("input")
+							.binary(
+								BinOper::PgOperator(PgBinOper::JsonGetAsText),
+								Expr::value("runtime"),
+							)
+							.eq("pod"),
+					)
+					.and_where(
+						Expr::col("input")
+							.binary(
+								BinOper::PgOperator(PgBinOper::JsonGetAsText),
+								Expr::value("scratch_space_id"),
+							)
+							.eq(space.to_owned()),
+					)
+					.to_string(PostgresQueryBuilder),
 			)
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await?;
-	tx.commit().await?;
-	Ok(())
+			.execute(&mut **tx)
+			.await?;
+			Ok(())
+		})
+		.await
 }

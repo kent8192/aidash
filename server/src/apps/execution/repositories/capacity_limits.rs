@@ -110,21 +110,24 @@ fn require_administrator(actor: &Actor) -> Result<()> {
 }
 
 /// The Deployment's row and every Tenant override.
-pub(crate) async fn list(store: &Store, actor: &Actor) -> Result<CapacityLimitsList> {
+pub(crate) async fn list(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	actor: &Actor,
+) -> Result<CapacityLimitsList> {
 	require_administrator(actor)?;
-	let mut tx = store
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::DeploymentAdministratorList);
+	let rows = store
 		.pool
-		.begin(&TenancyScope::Deployment(
-			DeploymentScopeReason::DeploymentAdministratorList,
-		))
+		.scoped_with(outside, &scope, async |tx| {
+			CoreCapacityLimits::objects()
+				.all()
+				.order_by(&["tenant"])
+				.all_with_executor(&mut **tx)
+				.await
+				.map_err(|error| Error::from(reinhardt::core::exception::Error::from(error)))
+		})
 		.await?;
-	let rows = CoreCapacityLimits::objects()
-		.all()
-		.order_by(&["tenant"])
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(reinhardt::core::exception::Error::from)?;
-	tx.commit().await?;
 	let mut deployment = CapacityLimitsRow {
 		tenant: None,
 		retained_bytes: None,
@@ -152,6 +155,7 @@ pub(crate) async fn list(store: &Store, actor: &Actor) -> Result<CapacityLimitsL
 
 /// Set the Deployment's row (`tenant` = `None`) or one Tenant's override.
 pub(crate) async fn set(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	actor: &Actor,
 	tenant: Option<&str>,
@@ -173,43 +177,47 @@ pub(crate) async fn set(
 		}
 		None => DEPLOYMENT_ROW,
 	};
-	let mut tx = store
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::DeploymentAdministration);
+	let model = store
 		.pool
-		.begin(&TenancyScope::Deployment(
-			DeploymentScopeReason::DeploymentAdministration,
-		))
+		.scoped_with(outside, &scope, async |tx| {
+			let stored = CoreCapacityLimits::objects()
+				.filter(CoreCapacityLimits::field_tenant().eq(key))
+				.select_for_update()
+				.all_with_executor(&mut **tx)
+				.await
+				.map_err(reinhardt::core::exception::Error::from)?
+				.pop();
+			if stored.as_ref().map_or(0, |row| row.revision) != input.expected_revision {
+				return Err(Error::Conflict("CAPACITY_LIMITS_REVISION_CHANGED".into()));
+			}
+			let model = CoreCapacityLimits::build()
+				.tenant(key.to_owned())
+				.retained_bytes(limits.retained_bytes.map(|bytes| bytes as i64))
+				.scratch_capacity_bytes(limits.scratch_capacity_bytes.map(|bytes| bytes as i64))
+				.completion_attachment_files(
+					limits.completion_attachment_files.map(|value| value as i64),
+				)
+				.completion_attachment_bytes(
+					limits.completion_attachment_bytes.map(|value| value as i64),
+				)
+				.revision(input.expected_revision + 1)
+				.updated_at(chrono::Utc::now())
+				.finish();
+			if stored.is_some() {
+				CoreCapacityLimits::objects()
+					.save_with_executor(&mut **tx, &model)
+					.await
+					.map_err(reinhardt::core::exception::Error::from)?;
+			} else {
+				CoreCapacityLimits::objects()
+					.insert_with_executor(&mut **tx, &model)
+					.await
+					.map_err(reinhardt::core::exception::Error::from)?;
+			}
+			Ok(model)
+		})
 		.await?;
-	let stored = CoreCapacityLimits::objects()
-		.filter(CoreCapacityLimits::field_tenant().eq(key))
-		.select_for_update()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(reinhardt::core::exception::Error::from)?
-		.pop();
-	if stored.as_ref().map_or(0, |row| row.revision) != input.expected_revision {
-		return Err(Error::Conflict("CAPACITY_LIMITS_REVISION_CHANGED".into()));
-	}
-	let model = CoreCapacityLimits::build()
-		.tenant(key.to_owned())
-		.retained_bytes(limits.retained_bytes.map(|bytes| bytes as i64))
-		.scratch_capacity_bytes(limits.scratch_capacity_bytes.map(|bytes| bytes as i64))
-		.completion_attachment_files(limits.completion_attachment_files.map(|value| value as i64))
-		.completion_attachment_bytes(limits.completion_attachment_bytes.map(|value| value as i64))
-		.revision(input.expected_revision + 1)
-		.updated_at(chrono::Utc::now())
-		.finish();
-	if stored.is_some() {
-		CoreCapacityLimits::objects()
-			.save_with_executor(&mut *tx, &model)
-			.await
-			.map_err(reinhardt::core::exception::Error::from)?;
-	} else {
-		CoreCapacityLimits::objects()
-			.insert_with_executor(&mut *tx, &model)
-			.await
-			.map_err(reinhardt::core::exception::Error::from)?;
-	}
-	tx.commit().await?;
 	tracing::info!(
 		tenant = tenant.unwrap_or("(deployment)"),
 		retained_bytes = ?limits.retained_bytes,
@@ -220,25 +228,29 @@ pub(crate) async fn set(
 }
 
 /// Remove one Tenant's override, so the Deployment's limits apply to it.
-pub(crate) async fn remove(store: &Store, actor: &Actor, tenant: &str) -> Result<()> {
+pub(crate) async fn remove(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	actor: &Actor,
+	tenant: &str,
+) -> Result<()> {
 	require_administrator(actor)?;
 	if tenant == DEPLOYMENT_ROW {
 		return Err(Error::Invalid("invalid tenant".into()));
 	}
-	let mut tx = store
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::DeploymentAdministration);
+	store
 		.pool
-		.begin(&TenancyScope::Deployment(
-			DeploymentScopeReason::DeploymentAdministration,
-		))
-		.await?;
-	crate::database::native::query(
-		&Query::delete()
-			.from_table(Alias::new("core_capacity_limits"))
-			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await?;
-	tx.commit().await?;
-	Ok(())
+		.scoped_with(outside, &scope, async |tx| {
+			crate::database::native::query(
+				&Query::delete()
+					.from_table(Alias::new("core_capacity_limits"))
+					.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut **tx)
+			.await?;
+			Ok(())
+		})
+		.await
 }

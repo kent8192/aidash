@@ -215,7 +215,7 @@ impl DecisionGate<'_> {
 			{
 				Ok(answered) => {
 					return self
-						.conclude(judged, &config, failed_routes, Ok(answered))
+						.conclude(outside, judged, &config, failed_routes, Ok(answered))
 						.await
 						.map(|evidence| Ruling::Decided(Box::new(evidence)));
 				}
@@ -258,13 +258,14 @@ impl DecisionGate<'_> {
 		) {
 			return Ok(Ruling::AllowanceSpent);
 		}
-		self.conclude(judged, &config, failed_routes, Err(unanswered))
+		self.conclude(outside, judged, &config, failed_routes, Err(unanswered))
 			.await
 			.map(|evidence| Ruling::Decided(Box::new(evidence)))
 	}
 
 	async fn conclude(
 		&self,
+		outside: &mut crate::OutsideTx,
 		judged: &Judgement<'_>,
 		config: &DeciderConfig,
 		failed_routes: Vec<u32>,
@@ -321,7 +322,7 @@ impl DecisionGate<'_> {
 			attempts,
 		};
 		evidence.validate()?;
-		self.journal.commit_approval(&evidence).await?;
+		self.journal.commit_approval(outside, &evidence).await?;
 		Ok(evidence)
 	}
 
@@ -356,7 +357,7 @@ impl DecisionGate<'_> {
 		)?;
 		let state_digest = digest(&built.state);
 		let id = dispatch::decision_id(input, &state_digest, 0, index);
-		let recovered = self.journal.recover(id, input.boundary).await?;
+		let recovered = self.journal.recover(outside, id, input.boundary).await?;
 		dispatch::validate_recovered_identity(
 			input,
 			id,

@@ -5,7 +5,7 @@ use crate::{
 		AcceptedOperation, OperationAdmissionScope,
 		reconciliation::{
 			ExternalAgentPermission, Loaded, OperationReconciliationRepository,
-			OperationReconciliationScope, PermissionVerdict,
+			OperationReconciliationScope, PermissionVerdict, in_scope,
 		},
 		runner::RunnerTransport,
 	},
@@ -405,22 +405,27 @@ impl Reply {
 use crate::capabilities::reconciliation::state_matches;
 
 async fn still_active(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn OperationReconciliationRepository,
 	expected: &Snapshot,
 ) -> Result<bool> {
-	let mut scope = repository.begin(expected).await?;
-	let mut active = false;
-	let outcome = async {
-		if let Some((loaded, cancelling)) =
-			authorize_scope(&mut *scope, expected.id, expected.run_id).await?
-		{
-			active = state_matches(&loaded.operation, expected, cancelling, false);
-		}
-		Ok(())
-	}
-	.await;
-	scope.finish(outcome).await?;
-	Ok(active)
+	in_scope(repository, outside, expected, move |scope, _| {
+		Box::pin(async move {
+			if let Some((loaded, cancelling)) =
+				authorize_scope(scope, expected.id, expected.run_id).await?
+			{
+				Ok(state_matches(
+					&loaded.operation,
+					expected,
+					cancelling,
+					false,
+				))
+			} else {
+				Ok(false)
+			}
+		})
+	})
+	.await
 }
 
 pub(super) async fn authorize_scope(
@@ -470,83 +475,83 @@ pub(crate) async fn reconcile(
 	snapshot: &Snapshot,
 	id: Uuid,
 ) -> Result<()> {
-	let mut scope = repository.begin(snapshot).await?;
-	let mut plan = ExternalAgentPlan::Done;
-	let read_outcome = async {
-		let Some((loaded, cancelling)) = authorize_scope(&mut *scope, id, snapshot.run_id).await?
-		else {
-			return Ok(());
-		};
-		let run = loaded.run;
-		let mut operation = loaded.operation;
-		let before = operation.state.clone();
-		if operation.state == "prepared" {
-			if cancelling {
-				settled(&mut operation, "cancelled", true);
-				return persist(&mut *scope, &operation, &before).await;
-			}
-			plan = ExternalAgentPlan::Prepared {
-				expected: operation,
+	let plan = in_scope(repository, outside, snapshot, move |scope, _| {
+		Box::pin(async move {
+			let Some((loaded, cancelling)) = authorize_scope(scope, id, snapshot.run_id).await?
+			else {
+				return Ok(ExternalAgentPlan::Done);
 			};
-			return Ok(());
-		}
-		let login = (!operation.result["login"].is_null())
-			.then(|| serde_json::from_value::<login::Login>(operation.result["login"].clone()))
-			.transpose()?;
-		let declined = if let Some(login) = &login
-			&& !cancelling
-			&& let Some(request) = login.request
-		{
-			scope.external_agent_sign_in_declined(request).await?
-		} else {
-			false
-		};
-		let replay = if login.is_none() {
-			replay::load(&operation.result)?
-		} else {
-			None
-		};
-		let claude_api_key_gateway = api_key_gateway_active(&*scope, &operation);
-		let mut gateway = None;
-		if let Some(recovery) = &replay {
-			if !recovery.submitted && !cancelling && claude_api_key_gateway {
-				match scope.external_agent_claude_gateway(operation.id).await {
-					Ok(found) => gateway = found,
-					Err(ref error) if is_secret_unavailable(error) => {}
+			let run = loaded.run;
+			let mut operation = loaded.operation;
+			let before = operation.state.clone();
+			if operation.state == "prepared" {
+				if cancelling {
+					settled(&mut operation, "cancelled", true);
+					persist(scope, &operation, &before).await?;
+					return Ok(ExternalAgentPlan::Done);
+				}
+				return Ok(ExternalAgentPlan::Prepared {
+					expected: operation,
+				});
+			}
+			let login = (!operation.result["login"].is_null())
+				.then(|| serde_json::from_value::<login::Login>(operation.result["login"].clone()))
+				.transpose()?;
+			let declined = if let Some(login) = &login
+				&& !cancelling
+				&& let Some(request) = login.request
+			{
+				scope.external_agent_sign_in_declined(request).await?
+			} else {
+				false
+			};
+			let replay = if login.is_none() {
+				replay::load(&operation.result)?
+			} else {
+				None
+			};
+			let claude_api_key_gateway = api_key_gateway_active(&*scope, &operation);
+			let mut gateway = None;
+			if let Some(recovery) = &replay {
+				if !recovery.submitted && !cancelling && claude_api_key_gateway {
+					match scope.external_agent_claude_gateway(operation.id).await {
+						Ok(found) => gateway = found,
+						Err(ref error) if is_secret_unavailable(error) => {}
+						Err(error) => return Err(error),
+					}
+				}
+			} else if login.is_none()
+				&& !cancelling
+				&& operation.result["dispatch_pending"] == true
+				&& claude_api_key_gateway
+			{
+				match scope.external_agent_claude_gateway(id).await {
+					Ok(Some(found)) => gateway = Some(found),
+					Ok(None) => {
+						api_key_required(&mut operation);
+						persist(scope, &operation, &before).await?;
+						return Ok(ExternalAgentPlan::Done);
+					}
+					Err(ref error) if is_secret_unavailable(error) => {
+						api_key_required(&mut operation);
+						persist(scope, &operation, &before).await?;
+						return Ok(ExternalAgentPlan::Done);
+					}
 					Err(error) => return Err(error),
 				}
 			}
-		} else if login.is_none()
-			&& !cancelling
-			&& operation.result["dispatch_pending"] == true
-			&& claude_api_key_gateway
-		{
-			match scope.external_agent_claude_gateway(id).await {
-				Ok(Some(found)) => gateway = Some(found),
-				Ok(None) => {
-					api_key_required(&mut operation);
-					return persist(&mut *scope, &operation, &before).await;
-				}
-				Err(ref error) if is_secret_unavailable(error) => {
-					api_key_required(&mut operation);
-					return persist(&mut *scope, &operation, &before).await;
-				}
-				Err(error) => return Err(error),
-			}
-		}
-		plan = ExternalAgentPlan::Active {
-			permission_wait: scope.external_agent_permission_wait_seconds(),
-			expected: operation,
-			run_id: run.id,
-			cancelling,
-			declined,
-			claude_api_key_gateway,
-			gateway,
-		};
-		Ok(())
-	}
-	.await;
-	scope.finish(read_outcome).await?;
+			Ok(ExternalAgentPlan::Active {
+				permission_wait: scope.external_agent_permission_wait_seconds(),
+				expected: operation,
+				run_id: run.id,
+				cancelling,
+				declined,
+				claude_api_key_gateway,
+				gateway,
+			})
+		})
+	})
+	.await?;
 
 	match plan {
 		ExternalAgentPlan::Done => Ok(()),
@@ -561,25 +566,25 @@ pub(crate) async fn reconcile(
 			}
 			let identity = runner.request(outside, "GET", "/v1/health", None).await?;
 			let runner_instance = instance(&identity)?.to_owned();
-			let mut scope = repository.begin(snapshot).await?;
-			let outcome = async {
-				let Some((loaded, current_cancelling)) =
-					authorize_scope(&mut *scope, id, snapshot.run_id).await?
-				else {
-					return Ok(());
-				};
-				let mut operation = loaded.operation;
-				if !state_matches(&operation, &expected, current_cancelling, false) {
-					return Ok(());
-				}
-				let before = operation.state.clone();
-				operation.runner_instance = Some(runner_instance);
-				operation.state = "submitted".into();
-				operation.result = json!({"dispatch_pending": true});
-				persist(&mut *scope, &operation, &before).await
-			}
-			.await;
-			scope.finish(outcome).await
+			in_scope(repository, outside, snapshot, move |scope, _| {
+				Box::pin(async move {
+					let Some((loaded, current_cancelling)) =
+						authorize_scope(scope, id, snapshot.run_id).await?
+					else {
+						return Ok(());
+					};
+					let mut operation = loaded.operation;
+					if !state_matches(&operation, &expected, current_cancelling, false) {
+						return Ok(());
+					}
+					let before = operation.state.clone();
+					operation.runner_instance = Some(runner_instance);
+					operation.state = "submitted".into();
+					operation.result = json!({"dispatch_pending": true});
+					persist(scope, &operation, &before).await
+				})
+			})
+			.await
 		}
 		ExternalAgentPlan::Active {
 			expected,
@@ -592,27 +597,27 @@ pub(crate) async fn reconcile(
 		} => {
 			let health = runner.request(outside, "GET", "/v1/health", None).await?;
 			if expected.runner_instance.as_deref() != Some(instance(&health)?) {
-				let mut scope = repository.begin(snapshot).await?;
-				let outcome = async {
-					let Some((loaded, current_cancelling)) =
-						authorize_scope(&mut *scope, id, snapshot.run_id).await?
-					else {
-						return Ok(());
-					};
-					let mut operation = loaded.operation;
-					if !state_matches(&operation, &expected, current_cancelling, cancelling) {
-						return Ok(());
-					}
-					let before = operation.state.clone();
-					if !replay::abandoned(&mut operation) {
-						settled(&mut operation, "uncertain", false);
-					}
-					persist(&mut *scope, &operation, &before).await
-				}
+				return in_scope(repository, outside, snapshot, move |scope, _| {
+					Box::pin(async move {
+						let Some((loaded, current_cancelling)) =
+							authorize_scope(scope, id, snapshot.run_id).await?
+						else {
+							return Ok(());
+						};
+						let mut operation = loaded.operation;
+						if !state_matches(&operation, &expected, current_cancelling, cancelling) {
+							return Ok(());
+						}
+						let before = operation.state.clone();
+						if !replay::abandoned(&mut operation) {
+							settled(&mut operation, "uncertain", false);
+						}
+						persist(scope, &operation, &before).await
+					})
+				})
 				.await;
-				return scope.finish(outcome).await;
 			}
-			if !cancelling && !still_active(repository, &expected).await? {
+			if !cancelling && !still_active(outside, repository, &expected).await? {
 				return Ok(());
 			}
 			if !expected.result["login"].is_null() {
@@ -747,148 +752,152 @@ pub(crate) async fn reconcile(
 				State::Cancelled | State::Failed | State::Uncertain | State::Absent => {}
 			}
 
-			let mut scope = repository.begin(snapshot).await?;
-			let outcome = async {
-				let Some((loaded, current_cancelling)) =
-					authorize_scope(&mut *scope, id, snapshot.run_id).await?
-				else {
-					return Ok(());
-				};
-				let mut operation = loaded.operation;
-				if !state_matches(&operation, &expected, current_cancelling, cancelling) {
-					return Ok(());
-				}
-				let before = operation.state.clone();
-				match observation.state {
-					State::AwaitingFiles => match staging_outcome.expect("staging outcome") {
-						StagingOutcome::Started => {
-							operation.state = "running".into();
-							operation.result = json!({});
-						}
-						StagingOutcome::FileChanged => {
-							settled(&mut operation, "failed", true);
-							operation.result["error"] = json!("FILE_CHANGED");
-						}
-					},
-					State::Completed => {
-						let reply = observation.reply.ok_or_else(|| {
-							Error::upstream(
-								crate::upstream::Service::Runner,
-								"read External Agent reply",
-								"missing ACP reply",
-							)
-						})?;
-						let mut result = reply.result(&operation);
-						if let Some(retained) = artifacts_outcome {
-							match retained {
-								Ok(artifacts) => result["artifacts"] = artifacts,
-								Err(Error::Invalid(message)) => {
-									result["artifacts_error"] = json!(message)
-								}
-								Err(Error::Conflict(message)) if message == "OBJECT_INTEGRITY" => {
-									result["artifacts_error"] =
-										json!("External Agent artifact integrity check failed");
-								}
-								Err(error) => return Err(error),
-							}
-						}
-						if let Some(error) = observation.artifacts_error {
-							result["artifacts_error"] = json!(error);
-						}
-						if !reply.records.is_empty() {
-							scope
-								.record_external_agent_history(run_id, id, reply.records)
-								.await?;
-						}
-						let disconnected =
-							matches!(reply.reason.as_deref(), Some("disconnected" | "timed_out"));
-						let recovering = !cancelling
-							&& disconnected
-							&& result["status"] == "uncertain"
-							&& replay::start(&mut result, reply.session.as_deref())?;
-						let claude_api_key_gateway = api_key_gateway_active(&*scope, &operation);
-						operation.state = match result["status"].as_str() {
-							Some("authentication_required") if claude_api_key_gateway => {
-								let missing = !reply.prompt_queued;
-								result["status"] = json!(if missing {
-									"anthropic_api_key_required"
-								} else {
-									"anthropic_api_key_rejected"
-								});
-								result["message"] = json!(if missing {
-									"Claude Code requires an active Tenant Secret named 'anthropic_api_key' permitting api.anthropic.com."
-								} else {
-									"Anthropic rejected the configured 'anthropic_api_key' Tenant Secret. Update the secret and try again."
-								});
-								"failed"
-							}
-							Some("authentication_required") if !cancelling && sign_in_allowed => {
-								result["login"] = serde_json::to_value(login::Login::new())?;
-								"running"
-							}
-							Some("authentication_required" | "allowance_exhausted") => "failed",
-							Some("uncertain") if recovering => "running",
-							Some(status) => status,
-							None => "failed",
-						}
-						.into();
-						operation.result = result;
+			in_scope(repository, outside, snapshot, move |scope, _| {
+				Box::pin(async move {
+					let Some((loaded, current_cancelling)) =
+						authorize_scope(scope, id, snapshot.run_id).await?
+					else {
+						return Ok(());
+					};
+					let mut operation = loaded.operation;
+					if !state_matches(&operation, &expected, current_cancelling, cancelling) {
+						return Ok(());
 					}
-					State::Cancelled => settled(&mut operation, "cancelled", true),
-					State::Failed => settled(&mut operation, "failed", true),
-					State::Uncertain => {
-						settled(&mut operation, "uncertain", true);
-						let mut session = None;
-						if let Some(reply) =
-							observation.reply.filter(|reply| !reply.records.is_empty())
-						{
-							let mut result = reply.result(&operation);
-							result["status"] = json!("uncertain");
-							result["effects_may_have_occurred"] = json!(true);
-							result["history_truncated"] = json!(true);
-							result["stop_reason"] = reply
-								.records
-								.iter()
-								.find(|record| {
-									record["source"] == "live"
-										&& record["method"] == "session/prompt"
-										&& record["payload"]["phase"] == "response"
-										&& reply
-											.session
-											.as_deref()
-											.is_some_and(|session| record["session_id"] == session)
-										&& record["payload"]["stopReason"].is_string()
-								})
-								.map_or(Value::Null, |record| {
-									record["payload"]["stopReason"].clone()
-								});
-							if !reply.prompt_queued {
-								result["prompt_queued"] = Value::Null;
+					let before = operation.state.clone();
+					match observation.state {
+						State::AwaitingFiles => match staging_outcome.expect("staging outcome") {
+							StagingOutcome::Started => {
+								operation.state = "running".into();
+								operation.result = json!({});
 							}
-							session = reply.session;
-							scope
-								.record_external_agent_history(run_id, id, reply.records)
-								.await?;
+							StagingOutcome::FileChanged => {
+								settled(&mut operation, "failed", true);
+								operation.result["error"] = json!("FILE_CHANGED");
+							}
+						},
+						State::Completed => {
+							let reply = observation.reply.ok_or_else(|| {
+								Error::upstream(
+									crate::upstream::Service::Runner,
+									"read External Agent reply",
+									"missing ACP reply",
+								)
+							})?;
+							let mut result = reply.result(&operation);
+							if let Some(retained) = artifacts_outcome {
+								match retained {
+									Ok(artifacts) => result["artifacts"] = artifacts,
+									Err(Error::Invalid(message)) => {
+										result["artifacts_error"] = json!(message)
+									}
+									Err(Error::Conflict(message))
+										if message == "OBJECT_INTEGRITY" =>
+									{
+										result["artifacts_error"] =
+											json!("External Agent artifact integrity check failed");
+									}
+									Err(error) => return Err(error),
+								}
+							}
+							if let Some(error) = observation.artifacts_error {
+								result["artifacts_error"] = json!(error);
+							}
+							if !reply.records.is_empty() {
+								scope
+									.record_external_agent_history(run_id, id, reply.records)
+									.await?;
+							}
+							let disconnected =
+								matches!(reply.reason.as_deref(), Some("disconnected" | "timed_out"));
+							let recovering = !cancelling
+								&& disconnected
+								&& result["status"] == "uncertain"
+								&& replay::start(&mut result, reply.session.as_deref())?;
+							let claude_api_key_gateway =
+								api_key_gateway_active(&*scope, &operation);
+							operation.state = match result["status"].as_str() {
+								Some("authentication_required") if claude_api_key_gateway => {
+									let missing = !reply.prompt_queued;
+									result["status"] = json!(if missing {
+										"anthropic_api_key_required"
+									} else {
+										"anthropic_api_key_rejected"
+									});
+									result["message"] = json!(if missing {
+										"Claude Code requires an active Tenant Secret named 'anthropic_api_key' permitting api.anthropic.com."
+									} else {
+										"Anthropic rejected the configured 'anthropic_api_key' Tenant Secret. Update the secret and try again."
+									});
+									"failed"
+								}
+								Some("authentication_required")
+									if !cancelling && sign_in_allowed =>
+								{
+									result["login"] = serde_json::to_value(login::Login::new())?;
+									"running"
+								}
+								Some("authentication_required" | "allowance_exhausted") => "failed",
+								Some("uncertain") if recovering => "running",
+								Some(status) => status,
+								None => "failed",
+							}
+							.into();
 							operation.result = result;
 						}
-						let known = session
-							.as_deref()
-							.or_else(|| operation.input["job"]["request"]["session"].as_str());
-						if !cancelling && replay::start(&mut operation.result, known)? {
-							operation.state = "running".into();
-							operation.result["status"] = json!("uncertain");
+						State::Cancelled => settled(&mut operation, "cancelled", true),
+						State::Failed => settled(&mut operation, "failed", true),
+						State::Uncertain => {
+							settled(&mut operation, "uncertain", true);
+							let mut session = None;
+							if let Some(reply) =
+								observation.reply.filter(|reply| !reply.records.is_empty())
+							{
+								let mut result = reply.result(&operation);
+								result["status"] = json!("uncertain");
+								result["effects_may_have_occurred"] = json!(true);
+								result["history_truncated"] = json!(true);
+								result["stop_reason"] = reply
+									.records
+									.iter()
+									.find(|record| {
+										record["source"] == "live"
+											&& record["method"] == "session/prompt"
+											&& record["payload"]["phase"] == "response"
+											&& reply.session.as_deref().is_some_and(|session| {
+												record["session_id"] == session
+											}) && record["payload"]["stopReason"].is_string()
+									})
+									.map_or(Value::Null, |record| {
+										record["payload"]["stopReason"].clone()
+									});
+								if !reply.prompt_queued {
+									result["prompt_queued"] = Value::Null;
+								}
+								session = reply.session;
+								scope
+									.record_external_agent_history(run_id, id, reply.records)
+									.await?;
+								operation.result = result;
+							}
+							let known = session
+								.as_deref()
+								.or_else(|| operation.input["job"]["request"]["session"].as_str());
+							if !cancelling && replay::start(&mut operation.result, known)? {
+								operation.state = "running".into();
+								operation.result["status"] = json!("uncertain");
+							}
+						}
+						State::Absent => settled(&mut operation, "uncertain", false),
+						State::Accepted | State::Starting | State::Dispatching | State::Retiring => {
+							operation.state =
+								if cancelling { "cancelling" } else { "running" }.into();
+							operation.result = json!({});
 						}
 					}
-					State::Absent => settled(&mut operation, "uncertain", false),
-					State::Accepted | State::Starting | State::Dispatching | State::Retiring => {
-						operation.state = if cancelling { "cancelling" } else { "running" }.into();
-						operation.result = json!({});
-					}
-				}
-				persist(&mut *scope, &operation, &before).await
-			}
-			.await;
-			scope.finish(outcome).await
+					persist(scope, &operation, &before).await
+				})
+			})
+			.await
 		}
 	}
 }
@@ -921,37 +930,34 @@ async fn answer_permissions(
 			locations: item.locations.clone(),
 			action: aidash_domain::external_agent::permission::action_of(item.kind.as_deref()),
 		};
-		let mut scope = repository.begin(snapshot).await?;
-		let mut verdict = PermissionVerdict::Reject;
-		let mut still_valid = false;
-		let outcome = async {
-			let Some((loaded, current_cancelling)) =
-				authorize_scope(&mut *scope, expected.id, snapshot.run_id).await?
-			else {
-				return Ok(());
-			};
-			if !state_matches(
-				&loaded.operation,
-				expected,
-				current_cancelling,
-				expected_cancelling,
-			) {
-				return Ok(());
-			}
-			still_valid = true;
-			verdict = match scope.external_agent_permission(request).await {
-				Ok(verdict) => verdict,
-				// Authority is gone or the Run ended: nothing is allowed.
-				Err(Error::Forbidden | Error::Conflict(_)) => PermissionVerdict::Reject,
-				Err(error) => return Err(error),
-			};
-			Ok(())
-		}
-		.await;
-		scope.finish(outcome).await?;
-		if !still_valid {
+		let verdict = in_scope(repository, outside, snapshot, move |scope, _| {
+			Box::pin(async move {
+				let Some((loaded, current_cancelling)) =
+					authorize_scope(scope, expected.id, snapshot.run_id).await?
+				else {
+					return Ok(None);
+				};
+				if !state_matches(
+					&loaded.operation,
+					expected,
+					current_cancelling,
+					expected_cancelling,
+				) {
+					return Ok(None);
+				}
+				let verdict = match scope.external_agent_permission(request).await {
+					Ok(verdict) => verdict,
+					// Authority is gone or the Run ended: nothing is allowed.
+					Err(Error::Forbidden | Error::Conflict(_)) => PermissionVerdict::Reject,
+					Err(error) => return Err(error),
+				};
+				Ok(Some(verdict))
+			})
+		})
+		.await?;
+		let Some(verdict) = verdict else {
 			return Ok(());
-		}
+		};
 		let answer = match verdict {
 			PermissionVerdict::Allow => permission::Answer::AllowOnce,
 			PermissionVerdict::Reject => permission::Answer::RejectOnce,

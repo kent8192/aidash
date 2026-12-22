@@ -623,7 +623,11 @@ async fn scope_purge_erases_a_daily_row_committed_while_purge_waits(
 
 	// Hold the same state lock as charge and write the day's first row. Keep
 	// the charge uncommitted until PostgreSQL reports purge waiting on it.
-	let mut charge = begin_timed(&store.pool, "acme").await.unwrap();
+	let mut charge = store
+		.pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
 	let _ = locked_state_now(&mut charge, &scope).await.unwrap();
 	let mut row = daily(&mut charge, &scope, day, "").await.unwrap();
 	row.received_bytes = 1;

@@ -350,6 +350,7 @@ pub trait ToolOperations: Send + Sync {
 	) -> Result<Value>;
 	async fn deliverable_note(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_key: &str,
 		_input: &aidash_domain::deliverable::OutsideVersion,
 	) -> Result<()> {

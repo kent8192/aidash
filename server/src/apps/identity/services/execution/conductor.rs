@@ -1036,7 +1036,7 @@ impl WorkerAuthority {
 			.await?;
 		}
 		let coordination = Box::pin(migration::nodes::coordinate_for_topology(
-			f, run, op, &input,
+			outside, f, run, op, &input,
 		))
 		.await?;
 		let mut slot = self.access.write().await;
@@ -1086,7 +1086,7 @@ impl WorkerAuthority {
 		.await;
 		if let Some(coordination) = coordination {
 			drop(slot);
-			Box::pin(migration::nodes::finish(f, run, coordination)).await?;
+			Box::pin(migration::nodes::finish(outside, f, run, coordination)).await?;
 			slot = self.access.write().await;
 			slot.active_mut()?.set_node(run.node.clone());
 		}

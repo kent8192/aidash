@@ -2246,9 +2246,22 @@ async fn a_sweep_pass_that_only_repeats_adds_no_rows_for_a_running_command(
 	};
 	let pass = async || {
 		let snapshot = repository.snapshot(operation).await.unwrap();
-		let mut scope = repository.begin(&snapshot).await.unwrap();
-		scope.load(operation, snapshot.run_id).await.unwrap();
-		scope.finish(Ok(())).await.unwrap();
+		let run_id = snapshot.run_id;
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				aidash_application::ports::capabilities::reconciliation::in_scope(
+					&repository,
+					outside,
+					&snapshot,
+					move |scope, _| {
+						Box::pin(async move { scope.load(operation, run_id).await.map(|_| ()) })
+					},
+				)
+				.await
+			},
+		))
+		.await
+		.unwrap();
 	};
 	let before = fixture.rows("true").await;
 	pass().await;
@@ -2994,12 +3007,18 @@ async fn refused_run_stop_is_recovered_after_restart_and_acknowledged_only_on_su
 		tls: secure.tls(),
 	};
 	let stop = || {
-		crate::apps::execution::repositories::operations::stop_pending_run_with_runner(
-			&fixture.store,
-			"acme",
-			fixture.run,
-			&runner,
-		)
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				crate::apps::execution::repositories::operations::stop_pending_run_with_runner(
+					outside,
+					&fixture.store,
+					"acme",
+					fixture.run,
+					&runner,
+				)
+				.await
+			},
+		))
 	};
 	assert!(stop().await.is_err());
 	let stopped_at: Option<chrono::DateTime<chrono::Utc>> =

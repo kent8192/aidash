@@ -653,7 +653,10 @@ impl StepAuthority {
 			command: command.to_owned(),
 			port,
 		};
-		self.0.live_preview_start(store, run, input).await
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| self.0.live_preview_start(outside, store, run, input).await,
+		))
+		.await
 	}
 }
 
@@ -1603,7 +1606,9 @@ impl WorkerAuthority {
 		}
 
 		if matches!(name, "live_preview_start" | "live_preview_stop") {
-			return self.live_preview_tool(store, run, name, input).await;
+			return self
+				.live_preview_tool(outside, store, run, name, input)
+				.await;
 		}
 		use crate::capabilities::service::Invocation;
 		if aidash_domain::tool::concurrency::pod_file_call(name, &input) {
@@ -2526,6 +2531,7 @@ impl WorkerAuthority {
 	/// transaction records the answer (ADR 0070).
 	async fn live_preview_tool(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		store: &Store,
 		run: &Run,
 		name: &str,
@@ -2561,7 +2567,10 @@ impl WorkerAuthority {
 				.await;
 				access.finish(result).await?
 			};
-			if previews::terminate(store, &stopped).await.unwrap_or(false) {
+			if previews::terminate(outside, store, &stopped)
+				.await
+				.unwrap_or(false)
+			{
 				let outer = self.access.read().await;
 				let mut access = Access::under_lease(outer.active_ref()?).await?;
 				let result = previews::settle(store, &mut access, run, domain, previous.id).await;
@@ -2582,13 +2591,14 @@ impl WorkerAuthority {
 			access.finish(result.map_err(Into::into)).await?
 		};
 		let input: aidash_application::preview::live::Start = serde_json::from_value(input)?;
-		self.live_preview_start(store, run, input).await
+		self.live_preview_start(outside, store, run, input).await
 	}
 
 	/// Start the Run's Live preview from a request that passed admission. Once
 	/// the Run's Subnode has ended neither the row nor the dispatch is written.
 	async fn live_preview_start(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		store: &Store,
 		run: &Run,
 		input: aidash_application::preview::live::Start,
@@ -2627,7 +2637,10 @@ impl WorkerAuthority {
 				.await;
 				access.finish(result).await?
 			};
-			if previews::terminate(store, &replaced).await.unwrap_or(false) {
+			if previews::terminate(outside, store, &replaced)
+				.await
+				.unwrap_or(false)
+			{
 				let outer = self.access.read().await;
 				let mut access = Access::under_lease(outer.active_ref()?).await?;
 				let result =
@@ -2715,19 +2728,14 @@ impl WorkerAuthority {
 			}
 		}
 		let (pod, working_directory) = accepted?;
-		let dispatched = match crate::database::provider_io::run_owner(
-			crate::database::provider_io::run_root(async |outside| {
-				aidash_application::capabilities::pod::previews::start(
-					outside,
-					&pod,
-					pending.id,
-					run.id,
-					&input.command,
-					pending.port,
-					working_directory,
-				)
-				.await
-			}),
+		let dispatched = match aidash_application::capabilities::pod::previews::start(
+			outside,
+			&pod,
+			pending.id,
+			run.id,
+			&input.command,
+			pending.port,
+			working_directory,
 		)
 		.await
 		{
@@ -2751,7 +2759,7 @@ impl WorkerAuthority {
 		let started = access.finish(result).await?;
 		drop(outer);
 		if started.status.state.is_stopped() {
-			let confirmed = match previews::terminate(store, &pending).await {
+			let confirmed = match previews::terminate(outside, store, &pending).await {
 				Ok(true) => true,
 				Ok(false) => {
 					tracing::warn!(preview_id = %pending.id, "live preview termination is not confirmed; the sweep will retry");

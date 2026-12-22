@@ -1023,6 +1023,7 @@ impl<'a> Executor<'a> {
 	#[allow(clippy::too_many_arguments)] // One decision needs the whole step's context.
 	async fn hold_for_children(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		home: &dyn ExecutionHome,
 		guard: Option<&dyn ExecutionAuthority>,
 		store: &dyn ExecutionStore,
@@ -1084,7 +1085,7 @@ impl<'a> Executor<'a> {
 		if !answer.delivered {
 			record_model_turn(run, answer.text, answer.calls)?;
 			if !answer.text.is_empty() {
-				self.publish_model_text(home, guard, run, token, answer.text)
+				self.publish_model_text(outside, home, guard, run, token, answer.text)
 					.await?;
 			}
 		}
@@ -1127,6 +1128,7 @@ impl<'a> Executor<'a> {
 	}
 	async fn publish_model_text(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		home: &dyn ExecutionHome,
 		guard: Option<&dyn ExecutionAuthority>,
 		run: &Run,
@@ -1142,6 +1144,7 @@ impl<'a> Executor<'a> {
 				.await?;
 		}
 		home.response_message(
+			outside,
 			worker,
 			run.included_input_seq(),
 			&format!("{}:{}:output", run.id, run.state.tool()?.response_epoch),
@@ -1664,7 +1667,7 @@ impl<'a> Executor<'a> {
 			let resumed = visibility.resume().await;
 			if let Some(reservation) = reservation {
 				if let Some(response) = settled_usage(&result) {
-					reservation.settle(response).await?;
+					reservation.settle(outside, response).await?;
 				} else if matches!(usage_outcome(&result), UsageOutcome::Rejected { .. }) {
 					reservation.abort().await?;
 				}
@@ -3529,7 +3532,7 @@ impl<'a> Executor<'a> {
 						// The shared gate can also prove no request left the Node.
 						if let Some(reservation) = reservation {
 							match error.terminal_usage() {
-								Some(response) => reservation.settle(response).await?,
+								Some(response) => reservation.settle(outside, response).await?,
 								None if error.provider_dispatch_blocked() || matches!(error, Error::ContextOverflow) => {
 									reservation.abort().await?
 								}
@@ -3566,7 +3569,7 @@ impl<'a> Executor<'a> {
 				// Provider usage is billable even when authorization changed
 				// or a transaction committed while its result was in flight.
 				if let Some(reservation) = reservation
-					&& let Err(error) = reservation.settle(&result).await
+					&& let Err(error) = reservation.settle(outside, &result).await
 				{
 					self.interrupt_inference(run, token, attempt, InterruptionReason::StreamError)
 						.await;
@@ -4018,7 +4021,7 @@ connection: None,
 					return Ok(());
 				}
 				if !run_message_catchup && !result.tool_calls.is_empty() && informed_response {
-					self.publish_model_text(home.as_ref(), guard, run, token, &result.text)
+					self.publish_model_text(outside, home.as_ref(), guard, run, token, &result.text)
 						.await?;
 				}
 				if cursor >= result.tool_calls.len() {
@@ -4064,7 +4067,7 @@ connection: None,
 						if run.agent_id == aidash_domain::tool::conductor::ID && (run.recovery.handoff_task.is_some() || run.recovery.team_wait) {
 							record_model_turn(run, &result.text, &[])?;
 							if !result.text.is_empty() {
-								self.publish_model_text(home.as_ref(), guard, run, token, &result.text).await?;
+								self.publish_model_text(outside, home.as_ref(), guard, run, token, &result.text).await?;
 							}
 							run.step += 1;
 							run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
@@ -4092,6 +4095,7 @@ connection: None,
 									delivered: false,
 								};
 								self.hold_for_children(
+									outside,
 									home.as_ref(),
 									guard,
 									store,
@@ -4175,7 +4179,7 @@ connection: None,
 							if !activity.wait_tasks.is_empty() || running {
 								record_model_turn(run, &result.text, &[])?;
 								if !result.text.is_empty() {
-									self.publish_model_text(home.as_ref(), guard, run, token, &result.text).await?;
+									self.publish_model_text(outside, home.as_ref(), guard, run, token, &result.text).await?;
 								}
 								run.recovery.team_wait = true;
 								run.recovery.team_tasks = activity.wait_tasks;
@@ -4322,6 +4326,7 @@ connection: None,
 											delivered: false,
 										};
 										self.hold_for_children(
+											outside,
 											home.as_ref(),
 											guard,
 											store,

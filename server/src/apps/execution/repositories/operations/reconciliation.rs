@@ -38,11 +38,11 @@ pub(crate) struct Repository<'a> {
 }
 struct Scope<'a> {
 	store: &'a Store,
-	access: Access,
+	access: &'a mut Access,
 	run: Option<Run>,
 	area: Option<NativeArea>,
 	external_agent_phase: Option<&'static str>,
-	external_agent_transition: Option<observations::Transition>,
+	external_agent_transition: &'a mut Option<observations::Transition>,
 }
 fn domain(operation: &Operation) -> Snapshot {
 	Snapshot {
@@ -114,26 +114,53 @@ impl OperationReconciliationRepository for Repository<'_> {
 		.await;
 		result.map_err(Into::into)
 	}
-	async fn begin(
-		&self,
-		snapshot: &Snapshot,
-	) -> Result<Box<dyn OperationReconciliationScope + '_>> {
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
+		snapshot: &'o Snapshot,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn OperationReconciliationScope,
+					aidash_application::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
 		let identity = SubjectIdentity {
 			http_session: None,
 			credential_id: snapshot.credential_id,
 			tenant: snapshot.tenant.clone(),
 			subject: snapshot.principal.clone(),
 		};
-		let mut access = Access::begin(self.store, &identity).await?;
-		access.subjects = serde_json::from_value(snapshot.subjects.clone())?;
-		Ok(Box::new(Scope {
-			store: self.store,
-			access,
-			run: None,
-			area: None,
-			external_agent_phase: None,
-			external_agent_transition: None,
-		}))
+		let subjects_value = snapshot.subjects.clone();
+		let store = self.store;
+		let fut =
+			Access::scoped_boxed_mode(outside, store, &identity, false, move |access, _within| {
+				Box::pin(async move {
+					access.subjects =
+						serde_json::from_value(subjects_value).map_err(crate::Error::from)?;
+					let mut transition = None;
+					let mut scope = Scope {
+						store,
+						access,
+						run: None,
+						area: None,
+						external_agent_phase: None,
+						external_agent_transition: &mut transition,
+					};
+					work(&mut scope, std::marker::PhantomData)
+						.await
+						.map_err(crate::Error::from)?;
+					Ok(transition)
+				})
+			});
+		Box::pin(async move {
+			if let Some(transition) = fut.await? {
+				transition.record();
+			}
+			Ok(())
+		})
 	}
 	async fn withdraw(
 		&self,
@@ -169,9 +196,9 @@ impl OperationReconciliationRepository for Repository<'_> {
 			tenant: snapshot.tenant.clone(),
 			subject: snapshot.principal.clone(),
 		};
-		let mut access = Access::begin(self.store, &identity).await?;
-		access.subjects = serde_json::from_value(snapshot.subjects.clone())?;
-		let plan = async {
+		let subjects: Vec<String> = serde_json::from_value(snapshot.subjects.clone())?;
+		let plan = Access::scoped(outside, self.store, &identity, async |access| {
+			access.subjects = subjects;
 			let mut check = access.rechecking(snapshot.run_id);
 			let run = check.run_for_continued_use(snapshot.run_id).await?;
 			crate::apps::execution::repositories::subnodes::require_writable(
@@ -181,16 +208,15 @@ impl OperationReconciliationRepository for Repository<'_> {
 			.await?;
 			drop(check);
 			aidash_application::external_agent::prepare_material_part(
-				&mut crate::bootstrap::file_scope(Some(self.store), &mut access, Some(&run)),
+				&mut crate::bootstrap::file_scope(Some(self.store), access, Some(&run)),
 				&run.metadata(),
 				material,
 				offset,
 			)
 			.await
 			.map_err(crate::Error::from)
-		}
-		.await;
-		let plan = access.finish(plan).await?;
+		})
+		.await?;
 		aidash_application::external_agent::finish_material_part(outside, plan).await
 	}
 	async fn retain_external_artifacts(
@@ -207,9 +233,9 @@ impl OperationReconciliationRepository for Repository<'_> {
 			tenant: snapshot.tenant.clone(),
 			subject: snapshot.principal.clone(),
 		};
-		let mut access = Access::begin(self.store, &identity).await?;
-		access.subjects = serde_json::from_value(snapshot.subjects.clone())?;
-		let pod_result = async {
+		let subjects: Vec<String> = serde_json::from_value(snapshot.subjects.clone())?;
+		let pod = Access::scoped(outside, self.store, &identity, async |access| {
+			access.subjects = subjects;
 			let mut check = access.rechecking(snapshot.run_id);
 			let run = check.run_for_continued_use(snapshot.run_id).await?;
 			crate::apps::execution::repositories::subnodes::require_writable(
@@ -219,7 +245,7 @@ impl OperationReconciliationRepository for Repository<'_> {
 			.await?;
 			let area = sessions::for_run(&mut check, &run).await?;
 			drop(check);
-			sessions::authorize(&mut access, &area, "file.write").await?;
+			sessions::authorize(access, &area, "file.write").await?;
 			let tenant = access.identity.tenant.clone();
 			crate::apps::execution::repositories::operations::pods::require_app_writable_storage(
 				self.store,
@@ -229,18 +255,16 @@ impl OperationReconciliationRepository for Repository<'_> {
 			.await?;
 			crate::apps::execution::repositories::operations::pods::tool_context(
 				self.store,
-				&mut access,
+				access,
 				&run.metadata(),
 			)
 			.await
-		}
-		.await;
-		let pod = access
-			.finish(pod_result.map_err(crate::Error::from))
-			.await?
-			.ok_or_else(|| {
-				aidash_application::Error::Conflict("Scratch Space is unavailable".into())
-			})?;
+			.map_err(crate::Error::from)
+		})
+		.await?
+		.ok_or_else(|| {
+			aidash_application::Error::Conflict("Scratch Space is unavailable".into())
+		})?;
 		super::external_agent_artifacts::retain(
 			outside,
 			runner,
@@ -286,7 +310,7 @@ impl OperationReconciliationScope for Scope<'_> {
 				"locations": request.locations, "job": request.job,
 			}),
 		};
-		let mut scope = crate::bootstrap::approval_scope(Some(self.store), &mut self.access);
+		let mut scope = crate::bootstrap::approval_scope(Some(self.store), self.access);
 		scope.run = Some(Box::new(run.clone()));
 		let outcome = tool_call(
 			&mut scope,
@@ -402,7 +426,7 @@ impl OperationReconciliationScope for Scope<'_> {
 	}
 	async fn set_area(&mut self, state: &str) -> Result<()> {
 		super::set_area(
-			&mut self.access,
+			self.access,
 			self.area.as_ref().unwrap().id,
 			state,
 			self.area.as_ref().unwrap().epoch,
@@ -411,11 +435,11 @@ impl OperationReconciliationScope for Scope<'_> {
 		.map_err(Into::into)
 	}
 	async fn persist(&mut self, operation: &Snapshot) -> Result<()> {
-		super::persist(&mut self.access, &native(operation)).await?;
+		super::persist(self.access, &native(operation)).await?;
 		if let Some(previous) = self.external_agent_phase {
 			let current = observations::phase(operation);
 			if current != previous {
-				self.external_agent_transition =
+				*self.external_agent_transition =
 					Some(observations::Transition::new(operation, previous, current));
 			}
 		}
@@ -423,7 +447,7 @@ impl OperationReconciliationScope for Scope<'_> {
 	}
 	async fn dispatch_files(&mut self, _operation: &Snapshot) -> Result<Vec<MountedFile>> {
 		let run = self.run.as_ref().expect("reconciliation scope loaded").id;
-		operations::request_files(&mut self.access, run)
+		operations::request_files(self.access, run)
 			.await
 			.map(|files| files.into_iter().map(Into::into).collect())
 			.map_err(Into::into)
@@ -434,7 +458,7 @@ impl OperationReconciliationScope for Scope<'_> {
 	async fn read_chunk(&mut self, file: &MountedFile, offset: u64) -> Result<Vec<u8>> {
 		self.store
 			.capabilities
-			.read_chunk(&mut self.access, &file.clone().into(), offset)
+			.read_chunk(self.access, &file.clone().into(), offset)
 			.await
 			.map_err(Into::into)
 	}
@@ -584,17 +608,5 @@ impl OperationReconciliationScope for Scope<'_> {
 			.await
 			.map(|_| ())
 			.map_err(Into::into)
-	}
-	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()> {
-		let Scope {
-			access,
-			external_agent_transition,
-			..
-		} = *self;
-		access.finish(result.map_err(Into::into)).await?;
-		if let Some(transition) = external_agent_transition {
-			transition.record();
-		}
-		Ok(())
 	}
 }

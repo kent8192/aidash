@@ -42,7 +42,7 @@ pub(super) async fn adopt(
 		} else {
 			Value::Null
 		};
-		scope.commit(proof, output).await?;
+		scope.commit(outside, proof, output).await?;
 		return Ok(Some(proof.to_owned()));
 	}
 	if observed["output_harvested"] != true {
@@ -98,6 +98,7 @@ pub(super) async fn adopt(
 	}
 	scope
 		.commit(
+			outside,
 			&proof,
 			json!({"output_file":output,"displays":displays,"truncated":observed["truncated"]}),
 		)

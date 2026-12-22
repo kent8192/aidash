@@ -163,15 +163,22 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 			.is_err(),
 		"peer-prefixed legacy output must be fenced too"
 	);
-	Home::new(f.clone(), leased.clone())
-		.response_message(
-			upgraded_worker,
-			f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap()[0].seq,
-			&output_key,
-			"response after observing the correction",
-		)
-		.await
-		.unwrap();
+	let seq = f.store.run_inputs(&TEST_FIXTURE, run.id).await.unwrap()[0].seq;
+	aidash_server::database::provider_io::run_owner(
+		aidash_server::database::provider_io::run_root(async |outside| {
+			Home::new(f.clone(), leased.clone())
+				.response_message(
+					outside,
+					upgraded_worker,
+					seq,
+					&output_key,
+					"response after observing the correction",
+				)
+				.await
+		}),
+	)
+	.await
+	.unwrap();
 	assert!(
 		f.store
 			.renew_lease(&TEST_FIXTURE, run.id, upgraded_worker, 30)
@@ -1342,19 +1349,20 @@ async fn a_new_input_discards_pending_tool_calls_without_advancing_the_step(
 		.await
 		.unwrap()
 		.unwrap();
-	Home::new(f.clone(), published.clone())
-		.response_message(
-			publish_worker,
-			0,
-			&format!(
-				"{}:{}:output",
-				run.id,
-				published.state.tool().unwrap().response_epoch
-			),
-			"stale tool output",
-		)
-		.await
-		.unwrap();
+	let output_key = format!(
+		"{}:{}:output",
+		run.id,
+		published.state.tool().unwrap().response_epoch
+	);
+	aidash_server::database::provider_io::run_owner(
+		aidash_server::database::provider_io::run_root(async |outside| {
+			Home::new(f.clone(), published.clone())
+				.response_message(outside, publish_worker, 0, &output_key, "stale tool output")
+				.await
+		}),
+	)
+	.await
+	.unwrap();
 	let (status, body) = common::post(
 		&app,
 		&token,
@@ -1397,15 +1405,22 @@ async fn a_new_input_discards_pending_tool_calls_without_advancing_the_step(
 		.last()
 		.unwrap()
 		.seq;
-	Home::new(f.clone(), corrected.clone())
-		.response_message(
-			corrected_worker,
-			corrected_seq,
-			&format!("{}:{}:output", run.id, corrected_output_epoch),
-			"corrected tool output",
-		)
-		.await
-		.expect("the corrected inference uses a fresh deterministic output key");
+	let corrected_output_key = format!("{}:{}:output", run.id, corrected_output_epoch);
+	aidash_server::database::provider_io::run_owner(
+		aidash_server::database::provider_io::run_root(async |outside| {
+			Home::new(f.clone(), corrected.clone())
+				.response_message(
+					outside,
+					corrected_worker,
+					corrected_seq,
+					&corrected_output_key,
+					"corrected tool output",
+				)
+				.await
+		}),
+	)
+	.await
+	.expect("the corrected inference uses a fresh deterministic output key");
 	assert!(
 		f.store
 			.snapshot(&TEST_FIXTURE, run.thread_id)
@@ -1691,15 +1706,22 @@ async fn effects_recheck_input_sequence_under_the_run_lock(
 	leased.state = aidash_server::domain::RunState::ToolCall(Box::new(common::tool_call(
 		json!({"included_input_seq":previously_observed}),
 	)));
+	let lost_lease_key = format!("{}:lost-lease-output", run.id);
 	assert!(matches!(
-		aidash_server::federation::Home::new(f.clone(), run.clone())
-			.response_message(
-				Uuid::new_v4(),
-				previously_observed,
-				&format!("{}:lost-lease-output", run.id),
-				"output after lease loss",
-			)
-			.await,
+		aidash_server::database::provider_io::run_owner(
+			aidash_server::database::provider_io::run_root(async |outside| {
+				aidash_server::federation::Home::new(f.clone(), run.clone())
+					.response_message(
+						outside,
+						Uuid::new_v4(),
+						previously_observed,
+						&lost_lease_key,
+						"output after lease loss",
+					)
+					.await
+			}),
+		)
+		.await,
 		Err(aidash_server::error::Error::Conflict(_))
 	));
 	assert!(matches!(
@@ -1716,15 +1738,22 @@ async fn effects_recheck_input_sequence_under_the_run_lock(
 			.await,
 		Err(aidash_server::error::Error::StaleInference)
 	));
+	let stale_output_key = format!("{}:stale-output", run.id);
 	assert!(matches!(
-		aidash_server::federation::Home::new(f.clone(), run.clone())
-			.response_message(
-				worker,
-				previously_observed,
-				&format!("{}:stale-output", run.id),
-				"stale model text",
-			)
-			.await,
+		aidash_server::database::provider_io::run_owner(
+			aidash_server::database::provider_io::run_root(async |outside| {
+				aidash_server::federation::Home::new(f.clone(), run.clone())
+					.response_message(
+						outside,
+						worker,
+						previously_observed,
+						&stale_output_key,
+						"stale model text",
+					)
+					.await
+			}),
+		)
+		.await,
 		Err(aidash_server::error::Error::StaleInference)
 	));
 	let stale_invocation_count: i64 = sqlx::query_scalar(
@@ -1753,15 +1782,22 @@ async fn effects_recheck_input_sequence_under_the_run_lock(
 		.last()
 		.unwrap()
 		.seq;
-	aidash_server::federation::Home::new(f.clone(), run.clone())
-		.response_message(
-			worker,
-			included_now,
-			&format!("{}:fresh-output", run.id),
-			"fresh response text",
-		)
-		.await
-		.unwrap();
+	let fresh_output_key = format!("{}:fresh-output", run.id);
+	aidash_server::database::provider_io::run_owner(
+		aidash_server::database::provider_io::run_root(async |outside| {
+			aidash_server::federation::Home::new(f.clone(), run.clone())
+				.response_message(
+					outside,
+					worker,
+					included_now,
+					&fresh_output_key,
+					"fresh response text",
+				)
+				.await
+		}),
+	)
+	.await
+	.unwrap();
 	assert!(
 		f.store
 			.snapshot(&TEST_FIXTURE, run.thread_id)

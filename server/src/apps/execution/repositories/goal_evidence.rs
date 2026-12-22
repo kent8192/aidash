@@ -47,15 +47,25 @@ pub(super) async fn collect(
 	};
 	if run.is_local(store.deployment.as_str()) {
 		let tenant = scope.tenant_name().ok_or(Error::Forbidden)?;
-		let mut tx = store.pool.begin(scope).await?;
-		evidence.publishes.extend(
-			drives::jobs::publication_attempts(&mut *tx, tenant.as_str(), run.task_id).await?,
-		);
+		let (publishes, files) = store
+			.pool
+			.scoped_with(outside, scope, async |tx| {
+				let publishes =
+					drives::jobs::publication_attempts(&mut **tx, tenant.as_str(), run.task_id)
+						.await?;
+				let files = if goal.is_some() {
+					drives::repository::published_files(&mut **tx, tenant.as_str(), run.task_id)
+						.await?
+				} else {
+					Vec::new()
+				};
+				Ok((publishes, files))
+			})
+			.await?;
+		evidence.publishes.extend(publishes);
 		if goal.is_some() {
-			evidence.files =
-				drives::repository::published_files(&mut *tx, tenant.as_str(), run.task_id).await?;
+			evidence.files = files;
 		}
-		tx.commit().await?;
 	}
 	evidence
 		.publishes

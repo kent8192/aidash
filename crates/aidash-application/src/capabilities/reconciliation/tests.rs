@@ -175,13 +175,38 @@ impl OperationReconciliationRepository for Repository {
 		self.call("snapshot")?;
 		Ok(self.0.lock().unwrap().operation.clone())
 	}
-	async fn begin(&self, _: &Snapshot) -> Result<Box<dyn OperationReconciliationScope + '_>> {
-		self.call("begin")?;
-		self.0.lock().unwrap().scopes += 1;
-		Ok(Box::new(Scope {
-			repository: self.clone(),
-			pending: None,
-		}))
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		_: &'o Snapshot,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn OperationReconciliationScope,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			outside.assert_current_task("OperationReconciliationRepository::with_scope");
+			self.call("begin")?;
+			self.0.lock().unwrap().scopes += 1;
+			let mut scope = Scope {
+				repository: self.clone(),
+				pending: None,
+			};
+			let result = work(&mut scope, std::marker::PhantomData).await;
+			self.call("finish")?;
+			let mut trace = self.0.lock().unwrap();
+			trace.commit = result.is_ok();
+			if result.is_ok()
+				&& let Some(operation) = &scope.pending
+			{
+				trace.operation = operation.clone();
+			}
+			result
+		})
 	}
 	async fn withdraw(&self, _outside: &mut crate::OutsideTx, snapshot: &Snapshot) -> Result<()> {
 		assert_eq!(snapshot.id, Uuid::from_u128(1));
@@ -377,17 +402,6 @@ impl OperationReconciliationScope for Scope {
 		self.repository.call("event")?;
 		self.repository.0.lock().unwrap().events.push(data);
 		Ok(())
-	}
-	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()> {
-		self.repository.call("finish")?;
-		let mut trace = self.repository.0.lock().unwrap();
-		trace.commit = result.is_ok();
-		if result.is_ok()
-			&& let Some(operation) = &self.pending
-		{
-			trace.operation = operation.clone();
-		}
-		result
 	}
 }
 

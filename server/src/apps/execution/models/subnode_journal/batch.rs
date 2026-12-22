@@ -91,30 +91,6 @@ macro_rules! retry {
 }
 pub(crate) use retry;
 
-macro_rules! transaction {
-	($pool:expr, $tenant:expr, async |$tx:ident| $body:expr $(,)?) => {
-		$crate::apps::execution::models::subnode_journal::batch::retry!(async {
-			use $crate::apps::execution::models::subnode_journal::batch;
-			let mut owner = $pool.begin($tenant).await?;
-			batch::begin(&mut *owner).await?;
-			let $tx = &mut owner;
-			let result: $crate::Result<_> = $crate::database::native::borrowed(async { $body }).await;
-			let value = match batch::finish(&mut *owner, result).await {
-				Ok(value) => value,
-				Err(cause) => {
-					if let Err(error) = owner.rollback().await {
-						tracing::warn!(%error, "rolling back a journal attempt failed");
-					}
-					return Err(cause);
-				}
-			};
-			owner.commit().await?;
-			Ok(value)
-		})
-	};
-}
-pub(crate) use transaction;
-
 macro_rules! transaction_with {
 	($outside:expr, $pool:expr, $tenant:expr, async |$tx:ident| $body:expr $(,)?) => {
 		$crate::apps::execution::models::subnode_journal::batch::retry!(async {

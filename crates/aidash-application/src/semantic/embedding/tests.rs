@@ -27,7 +27,11 @@ struct Allowance {
 }
 #[async_trait]
 impl EmbeddingAllowance for Allowance {
-	async fn settle(self: Box<Self>, tokens: Option<u64>) -> Result<()> {
+	async fn settle(
+		self: Box<Self>,
+		_outside: &mut crate::OutsideTx,
+		tokens: Option<u64>,
+	) -> Result<()> {
 		self.calls.lock().unwrap().push("settle");
 		self.reported.lock().unwrap().push(tokens);
 		if self.settlement_fails {

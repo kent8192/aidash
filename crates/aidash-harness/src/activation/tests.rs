@@ -92,10 +92,17 @@ impl ActivationRepository for Repository {
 		self.0.visibility.fetch_add(1, Ordering::AcqRel);
 		Ok(Box::new(Visibility(self.0.clone())))
 	}
-	async fn claim_scope(&self) -> Result<Box<dyn ClaimScope>> {
+	async fn claim_envelope(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &aidash_domain::activation::Envelope,
+	) -> Result<aidash_application::activation::Handoff> {
 		Err(unexpected())
 	}
-	async fn recover(&self) -> Result<Option<(Run, Uuid)>> {
+	async fn recover(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<Option<(Run, Uuid)>> {
 		// A recovery claim must not overlap a fetch from the same finite slot.
 		assert_eq!(self.0.pulls.load(Ordering::Acquire), 0);
 		self.0.recoveries.fetch_add(1, Ordering::AcqRel);

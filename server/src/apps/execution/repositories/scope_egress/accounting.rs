@@ -290,7 +290,12 @@ async fn similar_transfer(
 	Ok(!previous.is_empty())
 }
 
-pub(super) async fn observe_transfer(pool: &Pool, row: &ScopeConnection, now: DateTime<Utc>) {
+pub(super) async fn observe_transfer(
+	outside: &mut aidash_application::OutsideTx,
+	pool: &Pool,
+	row: &ScopeConnection,
+	now: DateTime<Utc>,
+) {
 	let Some(run) = row.run_id else {
 		return;
 	};
@@ -298,12 +303,9 @@ pub(super) async fn observe_transfer(pool: &Pool, row: &ScopeConnection, now: Da
 		return;
 	}
 	metrics::histogram!("aidash_egress_observed_transfer_sent_bytes").record(row.sent_bytes as f64);
-	let lookup = async {
-		let mut tx = super::begin_timed(pool, &row.tenant).await?;
-		let repeat = similar_transfer(&mut tx, row, run, now).await?;
-		tx.commit().await?;
-		Ok::<_, Error>(repeat)
-	};
+	let lookup = super::scoped_timed(outside, pool, &row.tenant, async |tx| {
+		similar_transfer(tx, row, run, now).await
+	});
 	// Observe after committing accounting, with a bounded read.
 	match tokio::time::timeout(std::time::Duration::from_secs(1), lookup).await {
 		Ok(Ok(true)) => {

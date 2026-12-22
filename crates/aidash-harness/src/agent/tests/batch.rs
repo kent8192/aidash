@@ -970,6 +970,7 @@ impl ExecutionHome for Bench {
 	}
 	async fn response_message(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_token: Uuid,
 		_input_sequence: i64,
 		_key: &str,

@@ -35,8 +35,20 @@ impl OperationReconciliationRepository for Repository {
 	async fn snapshot(&self, _: Uuid) -> Result<Snapshot> {
 		Err(Error::Unavailable("fixture has no operations".into()))
 	}
-	async fn begin(&self, _: &Snapshot) -> Result<Box<dyn OperationReconciliationScope + '_>> {
-		Err(Error::Forbidden)
+	fn with_scope<'o>(
+		&'o self,
+		_: &'o mut aidash_application::OutsideTx,
+		_: &'o Snapshot,
+		_: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn OperationReconciliationScope,
+					aidash_application::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async { Err(Error::Forbidden) })
 	}
 	async fn withdraw(&self, _: &mut aidash_application::OutsideTx, _: &Snapshot) -> Result<()> {
 		Err(Error::Forbidden)

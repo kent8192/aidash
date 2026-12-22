@@ -25,61 +25,64 @@ fn read_notes(row: &native::Row) -> Result<Notes> {
 impl Store {
 	pub(crate) async fn record_outside_version(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run: &Run,
 		key: &str,
 		input: &OutsideVersion,
 	) -> Result<()> {
 		input.validate()?;
-		let mut tx = self.pool.begin(scope).await?;
-		let rows = native::query(
-			&Query::select()
-				.columns(["id", "outside_versions"].map(Alias::new))
-				.from(Alias::new("task_executions"))
-				.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
-				.order_by(Alias::new("id"), Order::Asc)
-				.lock(LockType::Update)
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_all(&mut *tx)
-		.await?;
-		let mut total = 0;
-		let mut current = None;
-		for row in rows {
-			let notes = read_notes(&row)?;
-			total += notes.len();
-			if row.try_get::<Uuid>("id")? == run.id {
-				if let Some(previous) = notes.get(key) {
-					return if previous == input {
-						Ok(())
-					} else {
-						Err(Error::Conflict("Outside Version key reused".into()))
-					};
-				}
-				current = Some(notes);
-			}
-		}
-		if total >= MAX_OUTSIDE_VERSIONS {
-			return Err(Error::Invalid(
-				"A Task can record at most 64 Outside Versions".into(),
-			));
-		}
-		let mut notes = current.ok_or(Error::Forbidden)?;
-		notes.insert(key.to_owned(), input.clone());
-		native::query(
-			&Query::update()
-				.table(Alias::new("task_executions"))
-				.value_expr(
-					Alias::new("outside_versions"),
-					Expr::value(serde_json::to_value(notes)?),
+		self.pool
+			.scoped_with(outside, scope, async |tx| {
+				let rows = native::query(
+					&Query::select()
+						.columns(["id", "outside_versions"].map(Alias::new))
+						.from(Alias::new("task_executions"))
+						.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+						.order_by(Alias::new("id"), Order::Asc)
+						.lock(LockType::Update)
+						.to_string(PostgresQueryBuilder),
 				)
-				.and_where(Expr::col("id").eq(Expr::value(run.id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await?;
-		tx.commit().await?;
-		Ok(())
+				.fetch_all(&mut **tx)
+				.await?;
+				let mut total = 0;
+				let mut current = None;
+				for row in rows {
+					let notes = read_notes(&row)?;
+					total += notes.len();
+					if row.try_get::<Uuid>("id")? == run.id {
+						if let Some(previous) = notes.get(key) {
+							return if previous == input {
+								Ok(())
+							} else {
+								Err(Error::Conflict("Outside Version key reused".into()))
+							};
+						}
+						current = Some(notes);
+					}
+				}
+				if total >= MAX_OUTSIDE_VERSIONS {
+					return Err(Error::Invalid(
+						"A Task can record at most 64 Outside Versions".into(),
+					));
+				}
+				let mut notes = current.ok_or(Error::Forbidden)?;
+				notes.insert(key.to_owned(), input.clone());
+				native::query(
+					&Query::update()
+						.table(Alias::new("task_executions"))
+						.value_expr(
+							Alias::new("outside_versions"),
+							Expr::value(serde_json::to_value(notes)?),
+						)
+						.and_where(Expr::col("id").eq(Expr::value(run.id)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.execute(&mut **tx)
+				.await?;
+				Ok(())
+			})
+			.await
 	}
 
 	pub(crate) async fn outside_versions(

@@ -181,197 +181,205 @@ pub(crate) async fn reconcile_subnode(
 	// it on every pass made each live Subnode an Authority Change every 30 s,
 	// which waited on running work, was refused with POLICY_BUSY and paused the
 	// Tenant (#1732 E2E). Run-end backfill and warnings need only a shared read.
-	let exclusive = batch::transaction!(&f.store.pool, &scope, async |tx| {
-		crate::authorization::Authorization::load_with_mode(&mut *tx, &tenant, false).await?;
-		Ok(read(&mut **tx, subnode).await?.is_some_and(|saved| {
-			saved
-				.state
-				.ends_unconfirmed
-				.iter()
-				.any(|end| end.kind == EndKind::Node)
-		}))
-	})
-	.await?;
+	let (exclusive, (settled, post_seq, remote_stops)) = crate::database::provider_io::run_owner(
+		crate::database::provider_io::run_root(async |outside| {
+			let exclusive = batch::transaction_with!(outside, &f.store.pool, &scope, async |tx| {
+				crate::authorization::Authorization::load_with_mode(&mut *tx, &tenant, false)
+					.await?;
+				Ok(read(&mut **tx, subnode).await?.is_some_and(|saved| {
+					saved
+						.state
+						.ends_unconfirmed
+						.iter()
+						.any(|end| end.kind == EndKind::Node)
+				}))
+			})
+			.await?;
 
-	let (settled, post_seq, remote_stops) =
-		batch::transaction!(&f.store.pool, &scope, async |tx| {
-			crate::authorization::Authorization::load_with_mode(&mut *tx, &tenant, exclusive)
-				.await?;
-			crate::transactions::gate::read_in(&mut *tx).await?;
-			let Some(mut saved) = read(&mut **tx, subnode).await? else {
-				return Ok((true, 0_i64, Vec::new()));
-			};
+			let result = batch::transaction_with!(outside, &f.store.pool, &scope, async |tx| {
+				crate::authorization::Authorization::load_with_mode(&mut *tx, &tenant, exclusive)
+					.await?;
+				crate::transactions::gate::read_in(&mut *tx).await?;
+				let Some(mut saved) = read(&mut **tx, subnode).await? else {
+					return Ok((true, 0_i64, Vec::new()));
+				};
 
-			// 1. Backfill missing RunEnded events for live Journal runs and unconfirmed
-			// Run stops, and re-request Run cancellations that are still running.
-			let mut tracked_runs: BTreeMap<Uuid, Uuid> = BTreeMap::new();
-			for r in saved.state.member_runs.values().filter(|r| r.is_live()) {
-				tracked_runs.insert(r.run, r.task);
-			}
-			for q in saved.state.queues.values() {
-				for a in q.attempts.values().flatten().map(|(_, a)| a) {
-					for r in a.runs.values().filter(|r| r.is_live()) {
-						tracked_runs.insert(r.run, r.task);
+				// 1. Backfill missing RunEnded events for live Journal runs and unconfirmed
+				// Run stops, and re-request Run cancellations that are still running.
+				let mut tracked_runs: BTreeMap<Uuid, Uuid> = BTreeMap::new();
+				for r in saved.state.member_runs.values().filter(|r| r.is_live()) {
+					tracked_runs.insert(r.run, r.task);
+				}
+				for q in saved.state.queues.values() {
+					for a in q.attempts.values().flatten().map(|(_, a)| a) {
+						for r in a.runs.values().filter(|r| r.is_live()) {
+							tracked_runs.insert(r.run, r.task);
+						}
 					}
 				}
-			}
-			for end in saved
-				.state
-				.ends_unconfirmed
-				.iter()
-				.filter(|end| end.kind == EndKind::Run)
-			{
-				tracked_runs.entry(end.id).or_insert(end.task);
-			}
-
-			if !tracked_runs.is_empty() {
-				let run_ids: Vec<Uuid> = tracked_runs.keys().copied().collect();
-				let exec_rows: Vec<(Uuid, String, String)> = native::query_as(
-					&Query::select()
-						.columns(["id", "phase", "control"].map(Alias::new))
-						.from(Alias::new("task_executions"))
-						.and_where(Expr::col("id").is_in(run_ids.into_iter().map(Expr::value)))
-						.to_string(PostgresQueryBuilder),
-				)
-				.columns(&["id", "phase", "control"])
-				.fetch_all(&mut **tx)
-				.await?;
-				for (run, phase_str, control) in exec_rows {
-					let Some(&task) = tracked_runs.get(&run) else {
-						continue;
-					};
-					if let Some(phase) = terminal_run_phase(&phase_str) {
-						let key = format!("run-ended:{run}");
-						if !saved.state.seen.contains_key(&key) {
-							saved
-								.change(&mut **tx, Change::RunEnded { run, task, phase }, key)
-								.await?;
-						}
-					} else if saved.state.has_unconfirmed_run_end(run) && control != "CANCELLED" {
-						let current = RunInput::queue_receiver(&mut **tx, run).await?;
-						if current.phase().is_terminal()
-							|| current.control == aidash_domain::RunControl::Cancelled
-						{
-							continue;
-						}
-						f.store
-							.control_in_executor(&mut **tx, run, RunControlAction::Cancel)
-							.await?;
-					}
+				for end in saved
+					.state
+					.ends_unconfirmed
+					.iter()
+					.filter(|end| end.kind == EndKind::Run)
+				{
+					tracked_runs.entry(end.id).or_insert(end.task);
 				}
-			}
 
-			// 2. Emit one durable warning per unconfirmed end after 10 minutes.
-			let warn_after = chrono::Duration::minutes(WARN_AFTER_MINUTES);
-			let now = chrono::Utc::now();
-			let due_warnings: Vec<(EndKind, Uuid, Uuid, chrono::DateTime<chrono::Utc>)> = saved
-				.state
-				.ends_unconfirmed
-				.iter()
-				.filter(|end| !end.warned && now - end.requested_at >= warn_after)
-				.map(|end| (end.kind, end.id, end.task, end.requested_at))
-				.collect();
-			for (kind, id, task, requested_at) in due_warnings {
-				let kind_label = match kind {
-					EndKind::Node => "node",
-					EndKind::Run => "run",
-				};
-				tracing::warn!(
-					%subnode,
-					kind = kind_label,
-					%id,
-					%task,
-					%requested_at,
-					"Unconfirmed Subnode end still pending after 10 minutes"
-				);
-				saved
-					.change(
-						&mut **tx,
-						Change::EndWarningRecorded { kind, id },
-						format!("end-warn:{kind_label}:{id}:{}", requested_at.timestamp()),
-					)
-					.await?;
-			}
-
-			// 3. Reconcile unconfirmed EndKind::Node stops (cancelling unclaimed Open
-			// Tasks in-tx, confirming terminal Tasks without grants, and queueing
-			// remote stop_planned_grant RPCs outside this tx).
-			let node_ends: Vec<Uuid> = saved
-				.state
-				.ends_unconfirmed
-				.iter()
-				.filter(|end| end.kind == EndKind::Node)
-				.map(|end| end.id)
-				.collect();
-			let mut remote_stops = Vec::new();
-			let conductor = saved.runtime.conductor;
-			for task_id in node_ends {
-				let task: Option<Task> = crate::database::query_as(
-					&Query::select()
-						.column(ColumnRef::Asterisk)
-						.from(Alias::new("tasks"))
-						.and_where(Expr::col("id").eq(Expr::value(task_id)))
-						.lock(LockType::Update)
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_optional(&mut **tx)
-				.await?;
-				let Some(task) = task else {
-					confirm_node_stop(&mut **tx, &mut saved, task_id, conductor, "CANCELLED")
-						.await?;
-					continue;
-				};
-				let mut current_status = task.status;
-				if current_status == TaskStatus::Open {
-					super::effects::apply_effects(
-						&mut **tx,
-						&f.store,
-						&[aidash_domain::topology::journal::Effect::RequestNodeStop {
-							task: task.id,
-						}],
-					)
-					.await?;
-					current_status = TaskStatus::Cancelled;
-				}
-				let grants: Vec<Uuid> = if current_status == TaskStatus::Completed {
-					Vec::new()
-				} else {
-					native::query_scalar(
+				if !tracked_runs.is_empty() {
+					let run_ids: Vec<Uuid> = tracked_runs.keys().copied().collect();
+					let exec_rows: Vec<(Uuid, String, String)> = native::query_as(
 						&Query::select()
-							.column(Alias::new("id"))
-							.from(Alias::new("authorization_remote_grants"))
-							.and_where(Expr::col("task_id").eq(Expr::value(task_id)))
+							.columns(["id", "phase", "control"].map(Alias::new))
+							.from(Alias::new("task_executions"))
+							.and_where(Expr::col("id").is_in(run_ids.into_iter().map(Expr::value)))
 							.to_string(PostgresQueryBuilder),
 					)
-					.scalar_all(&mut **tx)
-					.await?
-				};
-				if grants.is_empty() {
-					if current_status.is_terminal() {
-						confirm_node_stop(
+					.columns(&["id", "phase", "control"])
+					.fetch_all(&mut **tx)
+					.await?;
+					for (run, phase_str, control) in exec_rows {
+						let Some(&task) = tracked_runs.get(&run) else {
+							continue;
+						};
+						if let Some(phase) = terminal_run_phase(&phase_str) {
+							let key = format!("run-ended:{run}");
+							if !saved.state.seen.contains_key(&key) {
+								saved
+									.change(&mut **tx, Change::RunEnded { run, task, phase }, key)
+									.await?;
+							}
+						} else if saved.state.has_unconfirmed_run_end(run) && control != "CANCELLED"
+						{
+							let current = RunInput::queue_receiver(&mut **tx, run).await?;
+							if current.phase().is_terminal()
+								|| current.control == aidash_domain::RunControl::Cancelled
+							{
+								continue;
+							}
+							f.store
+								.control_in_executor(&mut **tx, run, RunControlAction::Cancel)
+								.await?;
+						}
+					}
+				}
+
+				// 2. Emit one durable warning per unconfirmed end after 10 minutes.
+				let warn_after = chrono::Duration::minutes(WARN_AFTER_MINUTES);
+				let now = chrono::Utc::now();
+				let due_warnings: Vec<(EndKind, Uuid, Uuid, chrono::DateTime<chrono::Utc>)> = saved
+					.state
+					.ends_unconfirmed
+					.iter()
+					.filter(|end| !end.warned && now - end.requested_at >= warn_after)
+					.map(|end| (end.kind, end.id, end.task, end.requested_at))
+					.collect();
+				for (kind, id, task, requested_at) in due_warnings {
+					let kind_label = match kind {
+						EndKind::Node => "node",
+						EndKind::Run => "run",
+					};
+					tracing::warn!(
+						%subnode,
+						kind = kind_label,
+						%id,
+						%task,
+						%requested_at,
+						"Unconfirmed Subnode end still pending after 10 minutes"
+					);
+					saved
+						.change(
 							&mut **tx,
-							&mut saved,
-							task_id,
-							conductor,
-							current_status.as_str(),
+							Change::EndWarningRecorded { kind, id },
+							format!("end-warn:{kind_label}:{id}:{}", requested_at.timestamp()),
 						)
 						.await?;
-					}
-				} else {
-					remote_stops.push(PendingRemoteNodeStop {
-						task: task_id,
-						grants,
-						conductor,
-						is_terminal: current_status.is_terminal(),
-					});
 				}
-			}
 
-			let post_seq = i64::try_from(saved.state.sequence).unwrap_or(0);
-			let settled = saved.state.ends_unconfirmed.is_empty() && !saved.state.has_live_runs();
-			Ok((settled, post_seq, remote_stops))
-		})
-		.await?;
+				// 3. Reconcile unconfirmed EndKind::Node stops (cancelling unclaimed Open
+				// Tasks in-tx, confirming terminal Tasks without grants, and queueing
+				// remote stop_planned_grant RPCs outside this tx).
+				let node_ends: Vec<Uuid> = saved
+					.state
+					.ends_unconfirmed
+					.iter()
+					.filter(|end| end.kind == EndKind::Node)
+					.map(|end| end.id)
+					.collect();
+				let mut remote_stops = Vec::new();
+				let conductor = saved.runtime.conductor;
+				for task_id in node_ends {
+					let task: Option<Task> = crate::database::query_as(
+						&Query::select()
+							.column(ColumnRef::Asterisk)
+							.from(Alias::new("tasks"))
+							.and_where(Expr::col("id").eq(Expr::value(task_id)))
+							.lock(LockType::Update)
+							.to_string(PostgresQueryBuilder),
+					)
+					.fetch_optional(&mut **tx)
+					.await?;
+					let Some(task) = task else {
+						confirm_node_stop(&mut **tx, &mut saved, task_id, conductor, "CANCELLED")
+							.await?;
+						continue;
+					};
+					let mut current_status = task.status;
+					if current_status == TaskStatus::Open {
+						super::effects::apply_effects(
+							&mut **tx,
+							&f.store,
+							&[aidash_domain::topology::journal::Effect::RequestNodeStop {
+								task: task.id,
+							}],
+						)
+						.await?;
+						current_status = TaskStatus::Cancelled;
+					}
+					let grants: Vec<Uuid> = if current_status == TaskStatus::Completed {
+						Vec::new()
+					} else {
+						native::query_scalar(
+							&Query::select()
+								.column(Alias::new("id"))
+								.from(Alias::new("authorization_remote_grants"))
+								.and_where(Expr::col("task_id").eq(Expr::value(task_id)))
+								.to_string(PostgresQueryBuilder),
+						)
+						.scalar_all(&mut **tx)
+						.await?
+					};
+					if grants.is_empty() {
+						if current_status.is_terminal() {
+							confirm_node_stop(
+								&mut **tx,
+								&mut saved,
+								task_id,
+								conductor,
+								current_status.as_str(),
+							)
+							.await?;
+						}
+					} else {
+						remote_stops.push(PendingRemoteNodeStop {
+							task: task_id,
+							grants,
+							conductor,
+							is_terminal: current_status.is_terminal(),
+						});
+					}
+				}
+
+				let post_seq = i64::try_from(saved.state.sequence).unwrap_or(0);
+				let settled =
+					saved.state.ends_unconfirmed.is_empty() && !saved.state.has_live_runs();
+				Ok((settled, post_seq, remote_stops))
+			})
+			.await?;
+			Ok::<_, Error>((exclusive, result))
+		}),
+	)
+	.await?;
 
 	update_settled_cache(subnode, settled, post_seq);
 
@@ -394,34 +402,39 @@ pub(crate) async fn reconcile_subnode(
 		if !grants_settled {
 			continue;
 		}
-		let confirmed_settled = batch::transaction!(&f.store.pool, &scope, async |tx| {
-			let status: Option<String> = native::query_scalar(
-				&Query::select()
-					.column(Alias::new("status"))
-					.from(Alias::new("tasks"))
-					.and_where(Expr::col("id").eq(Expr::value(stop.task)))
-					.and_where(Expr::col("status").is_in([
-						"COMPLETED",
-						"FAILED",
-						"CANCELLED",
-						"ABANDONED",
-					]))
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_optional(&mut **tx)
-			.await?;
-			let Some(status) = status else {
-				return Ok(None);
-			};
-			let Some(mut saved) = read(&mut **tx, subnode).await? else {
-				return Ok(None);
-			};
-			confirm_node_stop(&mut **tx, &mut saved, stop.task, stop.conductor, &status).await?;
-			let seq = i64::try_from(saved.state.sequence).unwrap_or(0);
-			let is_settled =
-				saved.state.ends_unconfirmed.is_empty() && !saved.state.has_live_runs();
-			Ok(Some((is_settled, seq)))
-		})
+		let confirmed_settled = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				batch::transaction_with!(outside, &f.store.pool, &scope, async |tx| {
+					let status: Option<String> = native::query_scalar(
+						&Query::select()
+							.column(Alias::new("status"))
+							.from(Alias::new("tasks"))
+							.and_where(Expr::col("id").eq(Expr::value(stop.task)))
+							.and_where(Expr::col("status").is_in([
+								"COMPLETED",
+								"FAILED",
+								"CANCELLED",
+								"ABANDONED",
+							]))
+							.to_string(PostgresQueryBuilder),
+					)
+					.scalar_optional(&mut **tx)
+					.await?;
+					let Some(status) = status else {
+						return Ok(None);
+					};
+					let Some(mut saved) = read(&mut **tx, subnode).await? else {
+						return Ok(None);
+					};
+					confirm_node_stop(&mut **tx, &mut saved, stop.task, stop.conductor, &status)
+						.await?;
+					let seq = i64::try_from(saved.state.sequence).unwrap_or(0);
+					let is_settled =
+						saved.state.ends_unconfirmed.is_empty() && !saved.state.has_live_runs();
+					Ok(Some((is_settled, seq)))
+				})
+			}),
+		)
 		.await?;
 		if let Some((is_settled, seq)) = confirmed_settled {
 			clear_remote_stop_cache(stop.task);

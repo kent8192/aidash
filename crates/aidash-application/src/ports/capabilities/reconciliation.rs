@@ -1,5 +1,5 @@
 //! Each reconciliation scope owns one native authority transaction until finish.
-use crate::Result;
+use crate::{OutsideTx, Result, outside_tx::Within};
 use aidash_domain::{
 	RunMetadata,
 	capabilities::{
@@ -12,7 +12,9 @@ use aidash_domain::{
 	},
 };
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use serde_json::Value;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 /// A request of an External Agent harness for permission, as its Runner reports it.
 #[derive(Debug, Clone)]
@@ -45,10 +47,19 @@ pub struct Loaded {
 #[async_trait]
 pub trait OperationReconciliationRepository: Send + Sync {
 	async fn snapshot(&self, id: Uuid) -> Result<Snapshot>;
-	async fn begin(
-		&self,
-		snapshot: &Snapshot,
-	) -> Result<Box<dyn OperationReconciliationScope + '_>>;
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		snapshot: &'o Snapshot,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn OperationReconciliationScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>>;
 	async fn withdraw(&self, outside: &mut crate::OutsideTx, snapshot: &Snapshot) -> Result<()>;
 	fn health_profile(&self) -> Result<HealthProfile>;
 	async fn read_external_material(
@@ -70,6 +81,39 @@ pub trait OperationReconciliationRepository: Send + Sync {
 	) -> Result<Value> {
 		Err(crate::Error::Forbidden)
 	}
+}
+
+pub async fn in_scope<'o, T: Send + 'static>(
+	repository: &'o dyn OperationReconciliationRepository,
+	outside: &'o mut OutsideTx,
+	snapshot: &'o Snapshot,
+	work: impl for<'s> FnOnce(
+		&'s mut dyn OperationReconciliationScope,
+		Within<'s, 'o>,
+	) -> BoxFuture<'s, Result<T>>
+	+ Send
+	+ 'o,
+) -> Result<T> {
+	let slot = Arc::new(Mutex::new(None::<T>));
+	let slot_for_work = Arc::clone(&slot);
+	repository
+		.with_scope(
+			outside,
+			snapshot,
+			Box::new(move |scope, within| {
+				Box::pin(async move {
+					let value = work(scope, within).await?;
+					*slot_for_work.lock().expect("reconciliation scope slot") = Some(value);
+					Ok(())
+				})
+			}),
+		)
+		.await?;
+	Ok(slot
+		.lock()
+		.expect("reconciliation scope slot")
+		.take()
+		.expect("with_scope returned Ok without running closure"))
 }
 #[async_trait]
 pub trait OperationReconciliationScope: Send {
@@ -130,5 +174,4 @@ pub trait OperationReconciliationScope: Send {
 	fn external_agent_permission_wait_seconds(&self) -> Option<u64> {
 		None
 	}
-	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()>;
 }

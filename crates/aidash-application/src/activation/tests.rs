@@ -675,15 +675,6 @@ impl ClaimScope for Scope {
 		self.state.deferred.lock().unwrap().push(due);
 		Ok(())
 	}
-	async fn commit(mut self: Box<Self>) -> Result<()> {
-		self.state.record("commit");
-		if self.state.commit_error.load(Ordering::Acquire) {
-			return Err(crate::Error::TransactionPending);
-		}
-		self.committed = true;
-		self.state.committed.store(true, Ordering::Release);
-		Ok(())
-	}
 }
 struct Visibility(Arc<State>);
 impl Drop for Visibility {
@@ -717,14 +708,30 @@ impl ActivationRepository for Repository {
 		self.0.visibility.fetch_add(1, Ordering::AcqRel);
 		Ok(Box::new(Visibility(self.0.clone())))
 	}
-	async fn claim_scope(&self) -> Result<Box<dyn ClaimScope>> {
+	async fn claim_envelope(
+		&self,
+		_: &mut crate::OutsideTx,
+		envelope: &Envelope,
+	) -> Result<Handoff> {
 		self.0.record("scope");
-		Ok(Box::new(Scope {
+		let mut scope = Scope {
 			state: self.0.clone(),
 			committed: false,
-		}))
+		};
+		let handoff =
+			claim_with_scope(&mut scope, self.node_id(), self.lease_seconds(), envelope).await?;
+		if !matches!(handoff, Handoff::Invalid(_)) {
+			self.0.record("commit");
+			if self.0.commit_error.load(Ordering::Acquire) {
+				self.0.record("rollback");
+				return Err(crate::Error::TransactionPending);
+			}
+			scope.committed = true;
+			self.0.committed.store(true, Ordering::Release);
+		}
+		Ok(handoff)
 	}
-	async fn recover(&self) -> Result<Option<(Run, Uuid)>> {
+	async fn recover(&self, _: &mut crate::OutsideTx) -> Result<Option<(Run, Uuid)>> {
 		self.0.record("recover");
 		Ok(None)
 	}
@@ -841,9 +848,17 @@ async fn committed_lease_advances_even_when_ack_fails(
 	let mut message = delivery(&repository);
 	message.ack_error = ack_error;
 	// Act
-	let result = receive(&repository, &message, || repository.0.record("progress"))
-		.await
-		.unwrap();
+	let result = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			receive(outside, &repository, &message, || {
+				repository.0.record("progress")
+			})
+			.await
+		},
+	))
+	.await
+	.unwrap();
 	let (run, token, visibility) = result.claimed.unwrap();
 	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
 		|_| {},
@@ -872,9 +887,15 @@ async fn unknown_commit_is_nacked_without_ack_or_effect(repository: Repository) 
 	// Arrange
 	repository.0.commit_error.store(true, Ordering::Release);
 	// Act
-	let result = receive(&repository, &delivery(&repository), || {
-		repository.0.record("progress")
-	})
+	let result = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			receive(outside, &repository, &delivery(&repository), || {
+				repository.0.record("progress")
+			})
+			.await
+		},
+	))
 	.await;
 	// Assert
 	assert!(matches!(result, Err(crate::Error::TransactionPending)));
@@ -902,7 +923,16 @@ async fn quarantine_is_durable_before_term(repository: Repository, #[case] stora
 		.quarantine_error
 		.store(storage_failure, Ordering::Release);
 	// Act
-	let result = receive(&repository, &message, || repository.0.record("progress")).await;
+	let result = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			receive(outside, &repository, &message, || {
+				repository.0.record("progress")
+			})
+			.await
+		},
+	))
+	.await;
 	// Assert
 	assert_eq!(result.is_err(), storage_failure);
 	let events = repository.0.events.lock().unwrap();
@@ -934,9 +964,12 @@ async fn recorded_redelivery_never_releases_another_execution(
 		.unwrap()
 		.state = state.into();
 	// Act
-	let result = receive(&repository, &delivery(&repository), || {})
-		.await
-		.unwrap();
+	let result = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| receive(outside, &repository, &delivery(&repository), || {}).await,
+	))
+	.await
+	.unwrap();
 	// Assert
 	assert!(result.claimed.is_none());
 	assert!(result.progressed);
@@ -972,7 +1005,12 @@ async fn supersession_requires_a_newer_durable_obligation(repository: Repository
 		.as_ref()
 		.unwrap()
 		.envelope(repository.node_id());
-	let result = claim(&repository, &envelope).await.unwrap();
+	let result = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| claim(outside, &repository, &envelope).await,
+	))
+	.await
+	.unwrap();
 	// Assert
 	assert!(matches!(result, Handoff::Recorded));
 	let events = repository.0.events.lock().unwrap();
@@ -1419,7 +1457,12 @@ async fn a_notification_for_a_held_run_comes_back_after_the_hold(
 		.unwrap()
 		.envelope(repository.node_id());
 	// Act
-	let result = claim(&repository, &envelope).await.unwrap();
+	let result = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| claim(outside, &repository, &envelope).await,
+	))
+	.await
+	.unwrap();
 	// Assert
 	assert!(matches!(result, Handoff::Recorded));
 	assert!(
@@ -1445,7 +1488,16 @@ async fn sweep_busy_obligation_defers_without_ack_then_claims_the_same_delivery(
 	let message = delivery(&repository);
 	let id = repository.0.obligation.lock().unwrap().as_ref().unwrap().id;
 	*repository.0.busy_obligation.lock().unwrap() = Some(id);
-	let result = receive(&repository, &message, || panic!("no claim committed")).await;
+	let result = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			receive(outside, &repository, &message, || {
+				panic!("no claim committed")
+			})
+			.await
+		},
+	))
+	.await;
 	assert!(matches!(
 		result,
 		Err(crate::Error::ActivationObligationBusy)
@@ -1461,9 +1513,17 @@ async fn sweep_busy_obligation_defers_without_ack_then_claims_the_same_delivery(
 		);
 	}
 	*repository.0.busy_obligation.lock().unwrap() = None;
-	let retry = receive(&repository, &message, || repository.0.record("progress"))
-		.await
-		.unwrap();
+	let retry = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			receive(outside, &repository, &message, || {
+				repository.0.record("progress")
+			})
+			.await
+		},
+	))
+	.await
+	.unwrap();
 	assert!(retry.claimed.is_some());
 	let events = repository.0.events.lock().unwrap();
 	assert_eq!(events.iter().filter(|e| e.as_str() == "ack").count(), 1);

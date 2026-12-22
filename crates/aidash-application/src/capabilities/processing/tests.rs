@@ -50,7 +50,12 @@ impl crate::ports::capabilities::processing::ReceiptOutputScope for OutputScope<
 		let digest = aidash_domain::capabilities::transfer::receiver::chunk_digest(bytes);
 		Ok((Uuid::new_v4(), digest))
 	}
-	async fn commit(self: Box<Self>, proof: &str, output: Value) -> Result<()> {
+	async fn commit(
+		self: Box<Self>,
+		_outside: &mut crate::OutsideTx,
+		proof: &str,
+		output: Value,
+	) -> Result<()> {
 		self.0.0.lock().unwrap().adopted = Some((proof.into(), output));
 		Ok(())
 	}
@@ -102,8 +107,20 @@ impl OperationReconciliationRepository for Repository {
 			Err(Error::Internal("snapshot fixture unavailable".into()))
 		}
 	}
-	async fn begin(&self, _: &Snapshot) -> Result<Box<dyn OperationReconciliationScope + '_>> {
-		Err(Error::Forbidden)
+	fn with_scope<'o>(
+		&'o self,
+		_: &'o mut crate::OutsideTx,
+		_: &'o Snapshot,
+		_: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn OperationReconciliationScope,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async { Err(Error::Forbidden) })
 	}
 	async fn withdraw(&self, _outside: &mut crate::OutsideTx, _: &Snapshot) -> Result<()> {
 		self.0.lock().unwrap().calls.push("withdraw".into());

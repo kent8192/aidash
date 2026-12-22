@@ -562,29 +562,33 @@ pub(crate) async fn handle_prepare(
 		return Err(Error::Forbidden);
 	}
 	let scope = TenancyScope::Tenant(admitted.tenant.clone());
-	batch::transaction!(&f.store.pool, &scope, async |tx| {
-		Authorization::load_with_mode(&mut *tx, admitted.tenant.as_str(), true).await?;
-		crate::transactions::gate::read_in(&mut *tx).await?;
-		if !peer_registration_allows(
-			&mut **tx,
-			&f.config.deployment,
-			admitted.tenant.as_str(),
-			admitted.receiver.node.as_str(),
-			&admitted.sender,
-		)
-		.await?
-		{
-			return Err(Error::Forbidden);
-		}
-		prepare_participant_in(
-			&mut **tx,
-			admitted.tenant.as_str(),
-			admitted.receiver.node.as_str(),
-			&admitted.sender,
-			&req,
-		)
-		.await
-	})
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			batch::transaction_with!(outside, &f.store.pool, &scope, async |tx| {
+				Authorization::load_with_mode(&mut *tx, admitted.tenant.as_str(), true).await?;
+				crate::transactions::gate::read_in(&mut *tx).await?;
+				if !peer_registration_allows(
+					&mut **tx,
+					&f.config.deployment,
+					admitted.tenant.as_str(),
+					admitted.receiver.node.as_str(),
+					&admitted.sender,
+				)
+				.await?
+				{
+					return Err(Error::Forbidden);
+				}
+				prepare_participant_in(
+					&mut **tx,
+					admitted.tenant.as_str(),
+					admitted.receiver.node.as_str(),
+					&admitted.sender,
+					&req,
+				)
+				.await
+			})
+		},
+	))
 	.await
 }
 
@@ -671,37 +675,41 @@ pub(crate) async fn handle_apply_decision(
 		return Err(Error::Forbidden);
 	}
 	let scope = TenancyScope::Tenant(admitted.tenant.clone());
-	batch::transaction!(&f.store.pool, &scope, async |tx| {
-		Authorization::load_with_mode(&mut *tx, admitted.tenant.as_str(), true).await?;
-		crate::transactions::gate::read_in(&mut *tx).await?;
-		if !peer_registration_allows(
-			&mut **tx,
-			&f.config.deployment,
-			admitted.tenant.as_str(),
-			admitted.receiver.node.as_str(),
-			&admitted.sender,
-		)
-		.await?
-		{
-			return Err(Error::Forbidden);
-		}
-		let subnode = resolve_migration_subnode(
-			&mut **tx,
-			admitted.tenant.as_str(),
-			admitted.receiver.node.as_str(),
-			PART_KEY_PREFIX,
-			&req.migration_id,
-		)
-		.await?;
-		apply_participant_decision_in(
-			&mut **tx,
-			admitted.receiver.node.as_str(),
-			&admitted.sender,
-			subnode,
-			&req,
-		)
-		.await
-	})
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			batch::transaction_with!(outside, &f.store.pool, &scope, async |tx| {
+				Authorization::load_with_mode(&mut *tx, admitted.tenant.as_str(), true).await?;
+				crate::transactions::gate::read_in(&mut *tx).await?;
+				if !peer_registration_allows(
+					&mut **tx,
+					&f.config.deployment,
+					admitted.tenant.as_str(),
+					admitted.receiver.node.as_str(),
+					&admitted.sender,
+				)
+				.await?
+				{
+					return Err(Error::Forbidden);
+				}
+				let subnode = resolve_migration_subnode(
+					&mut **tx,
+					admitted.tenant.as_str(),
+					admitted.receiver.node.as_str(),
+					PART_KEY_PREFIX,
+					&req.migration_id,
+				)
+				.await?;
+				apply_participant_decision_in(
+					&mut **tx,
+					admitted.receiver.node.as_str(),
+					&admitted.sender,
+					subnode,
+					&req,
+				)
+				.await
+			})
+		},
+	))
 	.await
 }
 
@@ -1176,15 +1184,17 @@ fn coordination_metadata(
 /// Collect readiness without holding the transaction that applies the
 /// Topology. Only that transaction may commit the coordination decision.
 pub(in super::super) fn coordinate_for_topology<'a>(
+	outside: &'a mut aidash_application::OutsideTx,
 	f: &'a Federation,
 	run: &'a Run,
 	op: &'a str,
 	input: &'a Value,
 ) -> futures_util::future::BoxFuture<'a, Result<Option<Coordination>>> {
-	Box::pin(coordinate_for_topology_inner(f, run, op, input))
+	Box::pin(coordinate_for_topology_inner(outside, f, run, op, input))
 }
 
 async fn coordinate_for_topology_inner(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	run: &Run,
 	op: &str,
@@ -1341,6 +1351,7 @@ async fn coordinate_for_topology_inner(
 		));
 	}
 	let record = coordinate_migration(
+		outside,
 		f,
 		&coordination.tenant,
 		&run.node,
@@ -1360,6 +1371,7 @@ async fn coordinate_for_topology_inner(
 /// Execute the idempotent two-phase coordinator state machine for a prepared
 /// `CoordinationStart`. Holds no database transaction across Federation calls.
 pub(crate) async fn coordinate_migration(
+	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	tenant: &str,
 	local_node: &NodeName,
@@ -1371,7 +1383,7 @@ pub(crate) async fn coordinate_migration(
 	let migration_id = start.migration_id.clone();
 	let plan_digest = start.plan_digest.clone();
 	let scope = TenancyScope::tenant(tenant)?;
-	let initial = batch::transaction!(&f.store.pool, &scope, async |tx| {
+	let initial = batch::transaction_with!(outside, &f.store.pool, &scope, async |tx| {
 		Authorization::load_with_mode(&mut *tx, tenant, true).await?;
 		crate::transactions::gate::read_in(&mut *tx).await?;
 		start_coordination_in(
@@ -1430,7 +1442,7 @@ pub(crate) async fn coordinate_migration(
 			}
 		}
 
-		batch::transaction!(&f.store.pool, &scope, async |tx| {
+		batch::transaction_with!(outside, &f.store.pool, &scope, async |tx| {
 			Authorization::load_with_mode(&mut *tx, tenant, true).await?;
 			crate::transactions::gate::read_in(&mut *tx).await?;
 			let mut latest = initial.clone();
@@ -1521,18 +1533,24 @@ async fn deliver_outcome(
 /// A failed local transaction leaves no commit. Check the durable result
 /// before aborting, including after an ambiguous connection error.
 pub(in super::super) fn finish<'a>(
+	outside: &'a mut aidash_application::OutsideTx,
 	f: &'a Federation,
 	run: &'a Run,
 	coordination: Coordination,
 ) -> futures_util::future::BoxFuture<'a, Result<()>> {
-	Box::pin(finish_inner(f, run, coordination))
+	Box::pin(finish_inner(outside, f, run, coordination))
 }
 
-async fn finish_inner(f: &Federation, run: &Run, coordination: Coordination) -> Result<()> {
+async fn finish_inner(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	run: &Run,
+	coordination: Coordination,
+) -> Result<()> {
 	let tenant = &coordination.tenant;
 	let id = &coordination.migration_id;
 	let scope = TenancyScope::tenant(tenant)?;
-	let record = batch::transaction!(&f.store.pool, &scope, async |tx| {
+	let record = batch::transaction_with!(outside, &f.store.pool, &scope, async |tx| {
 		Authorization::load_with_mode(&mut *tx, tenant, true).await?;
 		crate::transactions::gate::read_in(&mut *tx).await?;
 		let (_, state) = load_journal_state(&mut **tx, run.thread_id).await?;

@@ -267,7 +267,8 @@ impl TenantAdministrations {
 		})
 		.await?;
 		let scope = TenancyScope::tenant(&tenant)?;
-		crate::apps::execution::models::subnode_journal::batch::transaction!(
+		crate::apps::execution::models::subnode_journal::batch::transaction_with!(
+			outside,
 			&f.store.pool,
 			&scope,
 			async |tx| {
@@ -282,7 +283,7 @@ impl TenantAdministrations {
 						.and_where(Expr::col("id").eq(Expr::value(root)))
 						.to_string(PostgresQueryBuilder),
 				)
-				.scalar_optional(&mut *tx)
+				.scalar_optional(&mut **tx)
 				.await?;
 				let Some(root_thread_id) = row else {
 					return Ok(());

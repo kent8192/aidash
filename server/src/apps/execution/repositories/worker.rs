@@ -367,22 +367,56 @@ impl WorkerStep for Step {
 				&[&self.run.home_node],
 				self.run.id,
 			);
-			let ticket = gate.admit(chrono::Duration::minutes(2)).await?;
+			let gate_admit = gate.clone();
+			let ticket = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move {
+					gate_admit
+						.admit(outside, chrono::Duration::minutes(2))
+						.await
+				})
+			})
+			.await
+			.map_err(|_| Error::Conflict("node is draining".into()))?
+			.value?;
 			let result = Guard::begin(&self.federation, &self.run).await;
 			match &result {
 				Err(NativeError::NodeUnreachable {
 					node,
 					after_effect: false,
 				}) if node == &self.run.home_node => {
-					if let Some(wait) = gate
-						.failed(ticket, "unavailable", chrono::Duration::zero())
-						.await?
+					if let Some(wait) =
+						crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+							Box::pin(async move {
+								gate.failed(
+									outside,
+									ticket,
+									"unavailable",
+									chrono::Duration::zero(),
+								)
+								.await
+							})
+						})
+						.await
+						.map_err(|_| Error::Conflict("node is draining".into()))?
+						.value?
 					{
 						return Err(Error::Port(Box::new(wait)));
 					}
 				}
-				Ok(_) => gate.answered(ticket).await,
-				_ => gate.yield_retry(ticket).await,
+				Ok(_) => {
+					crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+						Box::pin(async move { gate.answered(outside, ticket).await })
+					})
+					.await
+					.map_err(|_| Error::Conflict("node is draining".into()))?;
+				}
+				_ => {
+					crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+						Box::pin(async move { gate.yield_retry(outside, ticket).await })
+					})
+					.await
+					.map_err(|_| Error::Conflict("node is draining".into()))?;
+				}
 			}
 			result?
 		} else {

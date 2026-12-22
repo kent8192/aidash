@@ -121,11 +121,20 @@ async fn try_place(
 	bytes: Option<u64>,
 ) -> Result<std::result::Result<&'static str, aidash_application::CapacityPending>> {
 	let tenant = scratch::tenant_by_id(&store.pool, id).await?;
-	let mut tx = store.pool.begin(&TenancyScope::tenant(&tenant)?).await?;
-	let space = scratch::read(&mut *tx, &tenant, id)
-		.await?
-		.ok_or_else(|| Error::NotFound("Scratch Space".into()))?;
-	tx.commit().await?;
+	let scope = TenancyScope::tenant(&tenant)?;
+	let space = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			store
+				.pool
+				.scoped_with(outside, &scope, async |tx| {
+					scratch::read(&mut **tx, &tenant, id)
+						.await?
+						.ok_or_else(|| Error::NotFound("Scratch Space".into()))
+				})
+				.await
+		},
+	))
+	.await?;
 	let authority = ScratchAuthority::new(store.clone(), policy.clone());
 	// Recheck current state and Tenant/Node deletion using the gateway's authority.
 	authority
@@ -147,70 +156,87 @@ async fn try_place(
 	use reinhardt::db::orm::Model;
 	let mut settings = pod_settings(&space, &tenant, policy, image)?;
 	task_pods::cluster::largest_free_bytes(store).await;
-	let mut tx = store
-		.control_pool
-		.begin(&TenancyScope::tenant(&tenant)?)
-		.await?;
-	let effective = crate::apps::identity::repositories::execution_settings::task_pod_capacity(
-		&mut *tx,
-		&tenant,
-		&policy.task_pods,
-	)
-	.await?;
-	settings.task_capacity = Some(effective.capacity);
-	settings.task_reservation = effective.reservation;
-	let layers = TaskLayer::objects()
-		.filter(TaskLayer::field_scratch_space_id().eq(id))
-		.filter(TaskLayer::field_task_id().eq(task))
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(reinhardt::core::exception::Error::from)?;
-	if layers.is_empty() {
-		return Err(Error::NotFound("Task Layer in Scratch Space".into()));
-	}
-	if let Some(bytes) = bytes {
-		tx.commit().await?;
-		// The authorized Layer belongs to this Tenant. Its backing pool
-		// can also carry reservations from other Tenants.
-		let mut reservation = store
-			.control_pool
-			.begin(&TenancyScope::Deployment(
-				aidash_application::tenancy::DeploymentScopeReason::CapabilityMaintenance,
-			))
-			.await?;
-		task_pods::expand(
-			&mut reservation,
-			&tenant,
-			id,
-			task,
-			bytes,
-			settings.capacity_bytes,
-		)
-		.await?;
-		reservation.commit().await?;
-		tx = store
-			.control_pool
-			.begin(&TenancyScope::tenant(&tenant)?)
-			.await?;
-	}
-	let Some(binding) = task_pods::place(store, &mut tx, &tenant, id, task, &settings).await?
-	else {
-		// Commit any pool retirement or successful PVC expansion before waiting.
-		let error = crate::apps::execution::repositories::operations::pods::capacity_wait(
-			&mut tx, &tenant, id, task, &settings, policy, None,
-		)
-		.await?;
-		tx.commit().await?;
-		task_pods::outbox::wake();
-		return match error {
-			Error::TaskPodCapacityPending(pending) => Ok(Err(pending)),
-			error => Err(error),
-		};
-	};
-	settings.use_task_placement(&binding);
-	tx.commit().await?;
-	let runner = task_pods::bound_runner(store, &tenant, binding).await?;
-	ensure_output(&runner, &settings).await.map(Ok)
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			let effective = store
+				.control_pool
+				.scoped_with(outside, &scope, async |tx| {
+					let effective =
+						crate::apps::identity::repositories::execution_settings::task_pod_capacity(
+							&mut **tx,
+							&tenant,
+							&policy.task_pods,
+						)
+						.await?;
+					let layers = TaskLayer::objects()
+						.filter(TaskLayer::field_scratch_space_id().eq(id))
+						.filter(TaskLayer::field_task_id().eq(task))
+						.all_with_executor(&mut **tx)
+						.await
+						.map_err(reinhardt::core::exception::Error::from)?;
+					if layers.is_empty() {
+						return Err(Error::NotFound("Task Layer in Scratch Space".into()));
+					}
+					Ok(effective)
+				})
+				.await?;
+			settings.task_capacity = Some(effective.capacity);
+			settings.task_reservation = effective.reservation;
+			if let Some(bytes) = bytes {
+				// The authorized Layer belongs to this Tenant. Its backing pool
+				// can also carry reservations from other Tenants.
+				let maintenance = TenancyScope::Deployment(
+					aidash_application::tenancy::DeploymentScopeReason::CapabilityMaintenance,
+				);
+				store
+					.control_pool
+					.scoped_with(outside, &maintenance, async |reservation| {
+						task_pods::expand(
+							reservation,
+							&tenant,
+							id,
+							task,
+							bytes,
+							settings.capacity_bytes,
+						)
+						.await
+					})
+					.await?;
+			}
+			let placed = store
+				.control_pool
+				.scoped_with(outside, &scope, async |tx| {
+					match task_pods::place(store, tx, &tenant, id, task, &settings).await? {
+						Some(binding) => Ok(Ok(binding)),
+						None => {
+							// Commit any pool retirement or successful PVC expansion before waiting.
+							let error =
+								crate::apps::execution::repositories::operations::pods::capacity_wait(
+									tx, &tenant, id, task, &settings, policy, None,
+								)
+								.await?;
+							Ok(Err(error))
+						}
+					}
+				})
+				.await?;
+			let binding = match placed {
+				Ok(binding) => binding,
+				Err(Error::TaskPodCapacityPending(pending)) => {
+					task_pods::outbox::wake();
+					return Ok(Err(pending));
+				}
+				Err(error) => {
+					task_pods::outbox::wake();
+					return Err(error);
+				}
+			};
+			settings.use_task_placement(&binding);
+			let runner = task_pods::bound_runner(store, &tenant, binding).await?;
+			ensure_output(outside, &runner, &settings).await.map(Ok)
+		},
+	))
+	.await
 }
 
 pub(crate) fn pod_settings(
@@ -272,16 +298,13 @@ pub(crate) fn pod_settings(
 }
 
 async fn ensure_output(
+	outside: &mut aidash_application::OutsideTx,
 	runner: &impl ExecutionPodRuntime,
 	settings: &ExecutionPodSettings,
 ) -> Result<&'static str> {
 	// A Runner response or error can contain arbitrary text, including credentials.
 	// A successful ensure means the Pod is ready; print no Runner-supplied text.
-	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-		async |outside| runner.ensure(outside, settings).await,
-	))
-	.await
-	.map_err(|error| {
+	runner.ensure(outside, settings).await.map_err(|error| {
 		let code = match error {
 			ExecutionPodError::Remote {
 				code: ExecutionPodErrorCode::Unknown(_),

@@ -40,7 +40,8 @@ pub(crate) async fn post_web_traffic(
 	previous: u64,
 	cumulative: u64,
 ) -> Result<()> {
-	let mut tx = begin_timed(&store.pool, tenant).await?;
+	let store = store.clone();
+	let tenant = tenant.to_owned();
 	let now = Utc::now();
 	let traffic = Traffic {
 		prices: store.egress_prices,
@@ -49,11 +50,23 @@ pub(crate) async fn post_web_traffic(
 		cumulative: i64::try_from(cumulative).map_err(|_| Error::Forbidden)?,
 		day: now.date_naive(),
 	};
-	let stopped = traffic
-		.post_for_tenant(store, &mut tx, tenant, Some(run))
-		.await?
-		.stop;
-	tx.commit().await?;
+	// Called while `web_request::send` holds `&mut OutsideTx` on the parent task.
+	let (stopped, traffic) =
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				let stopped = scoped_timed(outside, &store.pool, &tenant, async |tx| {
+					Ok(traffic
+						.post_for_tenant(&store, tx, &tenant, Some(run))
+						.await?
+						.stop)
+				})
+				.await?;
+				Ok::<_, Error>((stopped, traffic))
+			})
+		})
+		.await
+		.map_err(|error| Error::Internal(error.to_string()))?
+		.value?;
 	traffic.observe(Some(run), now);
 	if stopped {
 		return Err(Error::Refused("egress_budget_exhausted".into()));
@@ -98,24 +111,31 @@ impl DurableScopes {
 		if self.initialized.lock().unwrap().contains(id) {
 			return Ok(());
 		}
-		let mut tx = begin_timed(&self.store.pool, &id.tenant).await?;
-		let (sql, values) = Query::insert()
-			.into_table(Alias::new("egress_scope_state"))
-			.columns(["scope_id", "tenant", "node"].map(Alias::new))
-			.values_panic([
-				IntoValue::into_value(id.scratch_space),
-				IntoValue::into_value(id.tenant.clone()),
-				IntoValue::into_value(id.node.clone()),
-			])
-			.on_conflict(
-				OnConflict::column(Alias::new("scope_id"))
-					.do_nothing()
-					.to_owned(),
-			)
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values)).await?;
-		let _ = locked_state_now(&mut tx, id).await?;
-		tx.commit().await?;
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				scoped_timed(outside, &self.store.pool, &id.tenant, async |tx| {
+					let (sql, values) = Query::insert()
+						.into_table(Alias::new("egress_scope_state"))
+						.columns(["scope_id", "tenant", "node"].map(Alias::new))
+						.values_panic([
+							IntoValue::into_value(id.scratch_space),
+							IntoValue::into_value(id.tenant.clone()),
+							IntoValue::into_value(id.node.clone()),
+						])
+						.on_conflict(
+							OnConflict::column(Alias::new("scope_id"))
+								.do_nothing()
+								.to_owned(),
+						)
+						.build(PostgresQueryBuilder);
+					tx.execute(&sql, convert_values(values)).await?;
+					let _ = locked_state_now(tx, id).await?;
+					Ok(())
+				})
+				.await
+			},
+		))
+		.await?;
 		let mut initialized = self.initialized.lock().unwrap();
 		initialized.insert(id.clone());
 		if initialized.len() > INITIALIZED_KEPT {
@@ -149,84 +169,89 @@ impl DurableScopes {
 		};
 		let id = current.as_ref().map_or(&settings.id, |current| &current.id);
 		let target = i64::try_from(bytes).map_err(|_| Error::Forbidden)?;
-		let mut tx = begin_timed(&self.store.pool, &id.tenant).await?;
-		let _ = locked_state(&mut tx, id, "debit").await?;
 		let now = Utc::now();
-		let mut traffic = None;
-		let bytes = if let Some(request) = request {
-			let mut row = RequestRecord::objects()
-				.filter(RequestRecord::field_id().eq(request))
-				.filter(RequestRecord::field_tenant().eq(id.tenant.clone()))
-				.select_for_update()
-				.all_with_executor(&mut *tx)
+		let (traffic, posted, exhausted) = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				scoped_timed(outside, &self.store.pool, &id.tenant, async |tx| {
+					let _ = locked_state(tx, id, "debit").await?;
+					let mut traffic = None;
+					let bytes = if let Some(request) = request {
+						let mut row = RequestRecord::objects()
+							.filter(RequestRecord::field_id().eq(request))
+							.filter(RequestRecord::field_tenant().eq(id.tenant.clone()))
+							.select_for_update()
+							.all_with_executor(&mut **tx)
+							.await
+							.map_err(reinhardt::core::exception::Error::from)?
+							.pop()
+							.ok_or(Error::Forbidden)?;
+						if Some(row.run_id) != settings.run_id {
+							return Err(Error::Forbidden);
+						}
+						let charged = match direction {
+							Direction::Sent => &mut row.scope_charged_sent,
+							Direction::Received => &mut row.scope_charged_received,
+						};
+						let previous = *charged;
+						let bytes = target.saturating_sub(previous).max(0);
+						traffic = Some(Traffic {
+							prices: self.prices,
+							direction,
+							previous,
+							cumulative: target,
+							day,
+						});
+						if bytes > 0 {
+							*charged = target;
+							RequestRecord::objects()
+								.save_with_executor(&mut **tx, &row)
+								.await
+								.map_err(reinhardt::core::exception::Error::from)?;
+						}
+						bytes
+					} else {
+						target
+					};
+					let mut total = daily(tx, id, day, "").await?;
+					let max = current
+						.as_ref()
+						.map_or(u64::MAX, |current| match direction {
+							Direction::Sent => current.budget.sent_bytes,
+							Direction::Received => current.budget.received_bytes,
+						});
+					let mut exhausted = charge_forwarded_row(&mut total, direction, bytes, max);
+					let service_row = if let Some((name, limits)) = service {
+						let mut row = daily(tx, id, day, name).await?;
+						let max = match (&current, direction) {
+							(None, _) => u64::MAX,
+							(Some(_), Direction::Sent) => limits.sent_bytes,
+							(Some(_), Direction::Received) => limits.received_bytes,
+						};
+						exhausted |= charge_forwarded_row(&mut row, direction, bytes, max);
+						Some(row)
+					} else {
+						None
+					};
+					ScopeDaily::objects()
+						.save_with_executor(&mut **tx, &total)
+						.await
+						.map_err(reinhardt::core::exception::Error::from)?;
+					if let Some(row) = service_row {
+						ScopeDaily::objects()
+							.save_with_executor(&mut **tx, &row)
+							.await
+							.map_err(reinhardt::core::exception::Error::from)?;
+					}
+					let mut posted = accounting::Posted::default();
+					if let Some(traffic) = &traffic {
+						posted = traffic.post(&self.store, tx, id, settings.run_id).await?;
+					}
+					Ok((traffic, posted, exhausted))
+				})
 				.await
-				.map_err(reinhardt::core::exception::Error::from)?
-				.pop()
-				.ok_or(Error::Forbidden)?;
-			if Some(row.run_id) != settings.run_id {
-				return Err(Error::Forbidden);
-			}
-			let charged = match direction {
-				Direction::Sent => &mut row.scope_charged_sent,
-				Direction::Received => &mut row.scope_charged_received,
-			};
-			let previous = *charged;
-			let bytes = target.saturating_sub(previous).max(0);
-			traffic = Some(Traffic {
-				prices: self.prices,
-				direction,
-				previous,
-				cumulative: target,
-				day,
-			});
-			if bytes > 0 {
-				*charged = target;
-				RequestRecord::objects()
-					.save_with_executor(&mut *tx, &row)
-					.await
-					.map_err(reinhardt::core::exception::Error::from)?;
-			}
-			bytes
-		} else {
-			target
-		};
-		let mut total = daily(&mut tx, id, day, "").await?;
-		let max = current
-			.as_ref()
-			.map_or(u64::MAX, |current| match direction {
-				Direction::Sent => current.budget.sent_bytes,
-				Direction::Received => current.budget.received_bytes,
-			});
-		let mut exhausted = charge_forwarded_row(&mut total, direction, bytes, max);
-		let service_row = if let Some((name, limits)) = service {
-			let mut row = daily(&mut tx, id, day, name).await?;
-			let max = match (&current, direction) {
-				(None, _) => u64::MAX,
-				(Some(_), Direction::Sent) => limits.sent_bytes,
-				(Some(_), Direction::Received) => limits.received_bytes,
-			};
-			exhausted |= charge_forwarded_row(&mut row, direction, bytes, max);
-			Some(row)
-		} else {
-			None
-		};
-		ScopeDaily::objects()
-			.save_with_executor(&mut *tx, &total)
-			.await
-			.map_err(reinhardt::core::exception::Error::from)?;
-		if let Some(row) = service_row {
-			ScopeDaily::objects()
-				.save_with_executor(&mut *tx, &row)
-				.await
-				.map_err(reinhardt::core::exception::Error::from)?;
-		}
-		let mut posted = accounting::Posted::default();
-		if let Some(traffic) = &traffic {
-			posted = traffic
-				.post(&self.store, &mut tx, id, settings.run_id)
-				.await?;
-		}
-		tx.commit().await?;
+			}),
+		)
+		.await?;
 		if let Some(traffic) = &traffic {
 			traffic.observe(settings.run_id, now);
 		}
@@ -253,43 +278,51 @@ impl DurableScopes {
 		service: Option<&str>,
 	) -> Result<()> {
 		let bytes = i64::try_from(bytes).map_err(|_| Error::Forbidden)?;
-		let mut tx = begin_timed(&self.store.pool, &id.tenant).await?;
-		let _ = locked_state(&mut tx, id, "refund").await?;
-		for name in [Some(""), service].into_iter().flatten() {
-			let mut row = daily(&mut tx, id, day, name).await?;
-			let counter = match direction {
-				Direction::Sent => &mut row.sent_bytes,
-				Direction::Received => &mut row.received_bytes,
-			};
-			*counter = counter
-				.checked_sub(bytes)
-				.filter(|v| *v >= 0)
-				.ok_or(Error::Forbidden)?;
-			ScopeDaily::objects()
-				.save_with_executor(&mut *tx, &row)
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				scoped_timed(outside, &self.store.pool, &id.tenant, async |tx| {
+					let _ = locked_state(tx, id, "refund").await?;
+					for name in [Some(""), service].into_iter().flatten() {
+						let mut row = daily(tx, id, day, name).await?;
+						let counter = match direction {
+							Direction::Sent => &mut row.sent_bytes,
+							Direction::Received => &mut row.received_bytes,
+						};
+						*counter = counter
+							.checked_sub(bytes)
+							.filter(|v| *v >= 0)
+							.ok_or(Error::Forbidden)?;
+						ScopeDaily::objects()
+							.save_with_executor(&mut **tx, &row)
+							.await
+							.map_err(reinhardt::core::exception::Error::from)?;
+					}
+					Ok(())
+				})
 				.await
-				.map_err(reinhardt::core::exception::Error::from)?;
-		}
-		tx.commit().await
+			},
+		))
+		.await
 	}
 }
 
-/// Opens a Tenant transaction for Scratch Space egress, recording how long that
-/// took: the wait for a pooled connection, `BEGIN` and the scope statement
-/// (#909). Every transaction of `DurableScopes` and `ScratchAuthority` opens
-/// here, admission and records as well as debits, so the histogram holds all
-/// of Scratch Space egress's waits on the pool. The operation route's egress
-/// store is not timed here.
-pub(super) async fn begin_timed(
+/// Runs `work` in a Tenant transaction for Scratch Space egress, recording how
+/// long opening it took: the wait for a pooled connection, `BEGIN` and the
+/// scope statement (#909).
+pub(super) async fn scoped_timed<T>(
+	outside: &mut aidash_application::OutsideTx,
 	pool: &crate::database::native::Pool,
 	tenant: &str,
-) -> Result<Transaction> {
+	work: impl for<'t> AsyncFnOnce(&'t mut Transaction) -> Result<T>,
+) -> Result<T> {
 	let scope = TenancyScope::tenant(tenant)?;
-	let _elapsed = Elapsed(
-		metrics::histogram!("aidash_egress_store_begin_seconds"),
-		std::time::Instant::now(),
-	);
-	pool.begin(&scope).await
+	let started = std::time::Instant::now();
+	pool.scoped_with(outside, &scope, async |tx| {
+		metrics::histogram!("aidash_egress_store_begin_seconds")
+			.record(started.elapsed().as_secs_f64());
+		work(tx).await
+	})
+	.await
 }
 
 /// Records the time since it was made when it is dropped, so that a wait the
@@ -521,28 +554,31 @@ impl EgressScopes for DurableScopes {
 	}
 	async fn admit_connection(&self, settings: &ScopeSettings) -> aidash_application::Result<()> {
 		let current = self.live(&settings.id).await?;
-		let result: Result<()> = async {
-			let mut tx = begin_timed(&self.store.pool, &current.id.tenant).await?;
-			// A revoked Run's credential opens no Host connection (ADR 0136).
-			if let Some(run_id) = settings.run_id {
-				let revoked = RunRevocation::objects()
-					.filter(RunRevocation::field_tenant().eq(settings.id.tenant.clone()))
-					.filter(RunRevocation::field_run_id().eq(run_id))
-					.all_with_executor(&mut *tx)
-					.await
-					.map_err(reinhardt::core::exception::Error::from)?;
-				if !revoked.is_empty() {
-					return Err(Error::Forbidden);
-				}
-				if accounting::refused(&mut tx, &settings.id, run_id).await? {
-					return Err(Error::Conflict("egress_budget_exhausted".into()));
-				}
-			}
-			check_budget(&mut tx, &current, None).await?;
-			tx.commit().await
-		}
-		.await;
-		result.map_err(application_error)
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				scoped_timed(outside, &self.store.pool, &current.id.tenant, async |tx| {
+					// A revoked Run's credential opens no Host connection (ADR 0136).
+					if let Some(run_id) = settings.run_id {
+						let revoked = RunRevocation::objects()
+							.filter(RunRevocation::field_tenant().eq(settings.id.tenant.clone()))
+							.filter(RunRevocation::field_run_id().eq(run_id))
+							.all_with_executor(&mut **tx)
+							.await
+							.map_err(reinhardt::core::exception::Error::from)?;
+						if !revoked.is_empty() {
+							return Err(Error::Forbidden);
+						}
+						if accounting::refused(tx, &settings.id, run_id).await? {
+							return Err(Error::Conflict("egress_budget_exhausted".into()));
+						}
+					}
+					check_budget(tx, &current, None).await
+				})
+				.await
+			},
+		))
+		.await
+		.map_err(application_error)
 	}
 	async fn check_active(
 		&self,
@@ -554,15 +590,19 @@ impl EgressScopes for DurableScopes {
 			return Err(aidash_application::Error::Forbidden);
 		}
 		if let Some(run) = settings.run_id {
-			let result: Result<()> = async {
-				let mut tx = begin_timed(&self.store.pool, &settings.id.tenant).await?;
-				if accounting::refused(&mut tx, &settings.id, run).await? {
-					return Err(Error::Conflict("egress_budget_exhausted".into()));
-				}
-				tx.commit().await
-			}
-			.await;
-			result.map_err(application_error)?;
+			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+				async |outside| {
+					scoped_timed(outside, &self.store.pool, &settings.id.tenant, async |tx| {
+						if accounting::refused(tx, &settings.id, run).await? {
+							return Err(Error::Conflict("egress_budget_exhausted".into()));
+						}
+						Ok(())
+					})
+					.await
+				},
+			))
+			.await
+			.map_err(application_error)?;
 		}
 		let mut current = self.live(&settings.id).await?;
 		current.run_id = authenticated.run_id;
@@ -585,38 +625,42 @@ impl EgressScopes for DurableScopes {
 	) -> aidash_application::Result<()> {
 		let current = self.live(&settings.id).await?;
 		let id = &current.id;
-		let result: Result<()> = async {
-			let target = i64::try_from(cumulative).map_err(|_| Error::Forbidden)?;
-			let mut tx = begin_timed(&self.store.pool, &id.tenant).await?;
-			let _ = locked_state(&mut tx, id, "debit").await?;
-			let mut row = locked_connection(&mut tx, settings, connection).await?;
-			let charged = match direction {
-				Direction::Sent => &mut row.charged_sent,
-				Direction::Received => &mut row.charged_received,
-			};
-			if target <= *charged {
-				return tx.commit().await;
-			}
-			let bytes = target - *charged;
-			*charged = target;
-			let mut total = daily(&mut tx, id, day, "").await?;
-			let max = match direction {
-				Direction::Sent => current.budget.sent_bytes,
-				Direction::Received => current.budget.received_bytes,
-			};
-			add(&mut total, direction, bytes, max)?;
-			ScopeDaily::objects()
-				.save_with_executor(&mut *tx, &total)
+		let target = i64::try_from(cumulative).map_err(|_| Error::Forbidden)?;
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				scoped_timed(outside, &self.store.pool, &id.tenant, async |tx| {
+					let _ = locked_state(tx, id, "debit").await?;
+					let mut row = locked_connection(tx, settings, connection).await?;
+					let charged = match direction {
+						Direction::Sent => &mut row.charged_sent,
+						Direction::Received => &mut row.charged_received,
+					};
+					if target <= *charged {
+						return Ok(());
+					}
+					let bytes = target - *charged;
+					*charged = target;
+					let mut total = daily(tx, id, day, "").await?;
+					let max = match direction {
+						Direction::Sent => current.budget.sent_bytes,
+						Direction::Received => current.budget.received_bytes,
+					};
+					add(&mut total, direction, bytes, max)?;
+					ScopeDaily::objects()
+						.save_with_executor(&mut **tx, &total)
+						.await
+						.map_err(reinhardt::core::exception::Error::from)?;
+					ScopeConnection::objects()
+						.save_with_executor(&mut **tx, &row)
+						.await
+						.map_err(reinhardt::core::exception::Error::from)?;
+					Ok(())
+				})
 				.await
-				.map_err(reinhardt::core::exception::Error::from)?;
-			ScopeConnection::objects()
-				.save_with_executor(&mut *tx, &row)
-				.await
-				.map_err(reinhardt::core::exception::Error::from)?;
-			tx.commit().await
-		}
-		.await;
-		result.map_err(application_error)
+			},
+		))
+		.await
+		.map_err(application_error)
 	}
 	async fn report_forwarded(
 		&self,
@@ -627,37 +671,44 @@ impl EgressScopes for DurableScopes {
 		day: NaiveDate,
 	) -> aidash_application::Result<()> {
 		let id = &settings.id;
-		let result: Result<()> = async {
-			let mut tx = begin_timed(&self.store.pool, &id.tenant).await?;
-			let mut row = locked_connection(&mut tx, settings, connection).await?;
-			let stored = match direction {
-				Direction::Sent => &mut row.sent_bytes,
-				Direction::Received => &mut row.received_bytes,
-			};
-			let actual = i64::try_from(cumulative).map_err(|_| Error::Forbidden)?;
-			let charged = match direction {
-				Direction::Sent => row.charged_sent,
-				Direction::Received => row.charged_received,
-			};
-			if actual > charged {
-				return Err(Error::Forbidden);
-			}
-			let traffic = Traffic {
-				prices: self.prices,
-				direction,
-				previous: *stored,
-				cumulative: actual,
-				day,
-			};
-			let posted = traffic.post(&self.store, &mut tx, id, row.run_id).await?;
-			if actual > *stored {
-				*stored = actual;
-				ScopeConnection::objects()
-					.save_with_executor(&mut *tx, &row)
-					.await
-					.map_err(reinhardt::core::exception::Error::from)?;
-			}
-			tx.commit().await?;
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				scoped_timed(outside, &self.store.pool, &id.tenant, async |tx| {
+					let mut row = locked_connection(tx, settings, connection).await?;
+					let stored = match direction {
+						Direction::Sent => &mut row.sent_bytes,
+						Direction::Received => &mut row.received_bytes,
+					};
+					let actual = i64::try_from(cumulative).map_err(|_| Error::Forbidden)?;
+					let charged = match direction {
+						Direction::Sent => row.charged_sent,
+						Direction::Received => row.charged_received,
+					};
+					if actual > charged {
+						return Err(Error::Forbidden);
+					}
+					let traffic = Traffic {
+						prices: self.prices,
+						direction,
+						previous: *stored,
+						cumulative: actual,
+						day,
+					};
+					let posted = traffic.post(&self.store, tx, id, row.run_id).await?;
+					if actual > *stored {
+						*stored = actual;
+						ScopeConnection::objects()
+							.save_with_executor(&mut **tx, &row)
+							.await
+							.map_err(reinhardt::core::exception::Error::from)?;
+					}
+					Ok((row, posted, traffic))
+				})
+				.await
+			},
+		))
+		.await
+		.map(|(row, posted, traffic)| {
 			traffic.observe(row.run_id, Utc::now());
 			if posted.paused
 				&& let Some(run) = row.run_id
@@ -669,9 +720,9 @@ impl EgressScopes for DurableScopes {
 				return Err(Error::Conflict("egress_budget_exhausted".into()));
 			}
 			Ok(())
-		}
-		.await;
-		result.map_err(application_error)
+		})
+		.and_then(|inner| inner)
+		.map_err(application_error)
 	}
 
 	async fn refund(
@@ -687,125 +738,138 @@ impl EgressScopes for DurableScopes {
 	}
 
 	async fn record(&self, record: ConnectionRecord) -> aidash_application::Result<()> {
-		let result: Result<()> = async {
-			let mut tx = begin_timed(&self.store.pool, &record.scope.tenant).await?;
-			let existing = ScopeConnection::objects()
-				.filter(ScopeConnection::field_id().eq(record.id))
-				.select_for_update()
-				.all_with_executor(&mut *tx)
-				.await
-				.map_err(reinhardt::core::exception::Error::from)?
-				.pop();
-			if existing.as_ref().is_some_and(|row| {
-				row.tenant != record.scope.tenant
-					|| row.node != record.scope.node
-					|| row.scope_id != record.scope.scratch_space
-					|| row.run_id != record.run_id
-			}) {
-				return Err(Error::Forbidden);
-			}
-			let now = Utc::now();
-			let totals = [
-				(
-					Direction::Sent,
-					record.sent_bytes,
-					existing.as_ref().map_or(0, |row| row.sent_bytes),
-				),
-				(
-					Direction::Received,
-					record.received_bytes,
-					existing.as_ref().map_or(0, |row| row.received_bytes),
-				),
-			]
-			.map(|(direction, bytes, previous)| -> Result<Traffic> {
-				Ok(Traffic {
-					prices: self.prices,
-					direction,
-					previous,
-					cumulative: i64::try_from(bytes)
-						.map_err(|_| Error::Forbidden)?
-						.max(previous),
-					day: now.date_naive(),
-				})
-			});
-			let [sent, received] = totals;
-			let (sent, received) = (sent?, received?);
-			let mut posted = accounting::Posted::default();
-			let observed = existing
-				.as_ref()
-				.is_some_and(|row| row.outcome == "unsettled")
-				&& record.outcome != "unsettled";
-			if observed {
-				posted |= sent
-					.post(&self.store, &mut tx, &record.scope, record.run_id)
-					.await?;
-				posted |= received
-					.post(&self.store, &mut tx, &record.scope, record.run_id)
-					.await?;
-			}
+		let result: Result<()> = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				let (observed, sent, row, now, posted) = scoped_timed(
+					outside,
+					&self.store.pool,
+					&record.scope.tenant,
+					async |tx| {
+						let existing = ScopeConnection::objects()
+							.filter(ScopeConnection::field_id().eq(record.id))
+							.select_for_update()
+							.all_with_executor(&mut **tx)
+							.await
+							.map_err(reinhardt::core::exception::Error::from)?
+							.pop();
+						if existing.as_ref().is_some_and(|row| {
+							row.tenant != record.scope.tenant
+								|| row.node != record.scope.node
+								|| row.scope_id != record.scope.scratch_space
+								|| row.run_id != record.run_id
+						}) {
+							return Err(Error::Forbidden);
+						}
+						let now = Utc::now();
+						let totals = [
+							(
+								Direction::Sent,
+								record.sent_bytes,
+								existing.as_ref().map_or(0, |row| row.sent_bytes),
+							),
+							(
+								Direction::Received,
+								record.received_bytes,
+								existing.as_ref().map_or(0, |row| row.received_bytes),
+							),
+						]
+						.map(|(direction, bytes, previous)| -> Result<Traffic> {
+							Ok(Traffic {
+								prices: self.prices,
+								direction,
+								previous,
+								cumulative: i64::try_from(bytes)
+									.map_err(|_| Error::Forbidden)?
+									.max(previous),
+								day: now.date_naive(),
+							})
+						});
+						let [sent, received] = totals;
+						let (sent, received) = (sent?, received?);
+						let mut posted = accounting::Posted::default();
+						let observed = existing
+							.as_ref()
+							.is_some_and(|row| row.outcome == "unsettled")
+							&& record.outcome != "unsettled";
+						if observed {
+							posted |= sent
+								.post(&self.store, tx, &record.scope, record.run_id)
+								.await?;
+							posted |= received
+								.post(&self.store, tx, &record.scope, record.run_id)
+								.await?;
+						}
 
-			let row = ScopeConnection::build()
-				.id(record.id)
-				.charged_sent(existing.as_ref().map_or(0, |row| row.charged_sent))
-				.charged_received(existing.as_ref().map_or(0, |row| row.charged_received))
-				.tenant(record.scope.tenant)
-				.node(record.scope.node)
-				.scope(record.scope.scratch_space)
-				.run_id(record.run_id)
-				.admission_ms(
-					record
-						.admission_ms
-						.map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
+						let row = ScopeConnection::build()
+							.id(record.id)
+							.charged_sent(existing.as_ref().map_or(0, |row| row.charged_sent))
+							.charged_received(
+								existing.as_ref().map_or(0, |row| row.charged_received),
+							)
+							.tenant(record.scope.tenant)
+							.node(record.scope.node)
+							.scope(record.scope.scratch_space)
+							.run_id(record.run_id)
+							.admission_ms(
+								record
+									.admission_ms
+									.map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
+							)
+							.settle_ms(
+								record
+									.settle_ms
+									.map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
+							)
+							.host(record.host)
+							.port(i32::from(record.port))
+							.sent_bytes(sent.cumulative)
+							.received_bytes(received.cumulative)
+							.duration_ms(
+								i64::try_from(record.duration_ms).map_err(|_| Error::Forbidden)?,
+							)
+							.outcome(record.outcome)
+							.error(record.error)
+							.wait_ms(
+								record
+									.wait_ms
+									.map(i64::try_from)
+									.transpose()
+									.map_err(|_| Error::Forbidden)?,
+							)
+							.created_at(
+								existing
+									.as_ref()
+									.map_or_else(Utc::now, |row| row.created_at),
+							)
+							.finish();
+						if existing.is_some() {
+							ScopeConnection::objects()
+								.save_with_executor(&mut **tx, &row)
+								.await
+								.map_err(reinhardt::core::exception::Error::from)?;
+						} else {
+							ScopeConnection::objects()
+								.insert_with_executor(&mut **tx, &row)
+								.await
+								.map_err(reinhardt::core::exception::Error::from)?;
+						}
+						Ok((observed, sent, row, now, posted))
+					},
 				)
-				.settle_ms(
-					record
-						.settle_ms
-						.map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
-				)
-				.host(record.host)
-				.port(i32::from(record.port))
-				.sent_bytes(sent.cumulative)
-				.received_bytes(received.cumulative)
-				.duration_ms(i64::try_from(record.duration_ms).map_err(|_| Error::Forbidden)?)
-				.outcome(record.outcome)
-				.error(record.error)
-				.wait_ms(
-					record
-						.wait_ms
-						.map(i64::try_from)
-						.transpose()
-						.map_err(|_| Error::Forbidden)?,
-				)
-				.created_at(
-					existing
-						.as_ref()
-						.map_or_else(Utc::now, |row| row.created_at),
-				)
-				.finish();
-			if existing.is_some() {
-				ScopeConnection::objects()
-					.save_with_executor(&mut *tx, &row)
-					.await
-					.map_err(reinhardt::core::exception::Error::from)?;
-			} else {
-				ScopeConnection::objects()
-					.insert_with_executor(&mut *tx, &row)
-					.await
-					.map_err(reinhardt::core::exception::Error::from)?;
-			}
-			tx.commit().await?;
-			if observed {
-				sent.observe(row.run_id, now);
-				accounting::observe_transfer(&self.store.pool, &row, now).await;
-			}
-			if posted.paused
-				&& let Some(run) = row.run_id
-			{
-				self.store
-					.run_control_committed(run, aidash_domain::entities::RunControl::Paused);
-			}
-			Ok(())
-		}
+				.await?;
+				if observed {
+					sent.observe(row.run_id, now);
+					accounting::observe_transfer(outside, &self.store.pool, &row, now).await;
+				}
+				if posted.paused
+					&& let Some(run) = row.run_id
+				{
+					self.store
+						.run_control_committed(run, aidash_domain::entities::RunControl::Paused);
+				}
+				Ok(())
+			}),
+		)
 		.await;
 		result.map_err(application_error)
 	}
@@ -820,32 +884,36 @@ impl EgressScopes for DurableScopes {
 		// Each Tenant is written on its own, so that one Tenant's failure (such
 		// as a scope whose Node was purged meanwhile) loses only its own counts.
 		let mut failed = None;
-		for (tenant, tallies) in by_tenant {
-			let result: Result<()> = async {
-				let mut tx = begin_timed(&self.store.pool, &tenant).await?;
-				for tally in tallies {
-					let row = ScopeRefusal::build()
-						.id(Uuid::new_v4())
-						.tenant(tally.scope.tenant)
-						.node(tally.scope.node)
-						.scope(tally.scope.scratch_space)
-						.minute(tally.minute)
-						.host(tally.host)
-						.reason(tally.reason)
-						.count(i64::try_from(tally.count).unwrap_or(i64::MAX))
-						.finish();
-					ScopeRefusal::objects()
-						.insert_with_executor(&mut *tx, &row)
-						.await
-						.map_err(reinhardt::core::exception::Error::from)?;
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				for (tenant, tallies) in by_tenant {
+					let result = scoped_timed(outside, &self.store.pool, &tenant, async |tx| {
+						for tally in tallies {
+							let row = ScopeRefusal::build()
+								.id(Uuid::new_v4())
+								.tenant(tally.scope.tenant)
+								.node(tally.scope.node)
+								.scope(tally.scope.scratch_space)
+								.minute(tally.minute)
+								.host(tally.host)
+								.reason(tally.reason)
+								.count(i64::try_from(tally.count).unwrap_or(i64::MAX))
+								.finish();
+							ScopeRefusal::objects()
+								.insert_with_executor(&mut **tx, &row)
+								.await
+								.map_err(reinhardt::core::exception::Error::from)?;
+						}
+						Ok(())
+					})
+					.await;
+					if let Err(error) = result {
+						failed.get_or_insert(application_error(error));
+					}
 				}
-				tx.commit().await
-			}
-			.await;
-			if let Err(error) = result {
-				failed.get_or_insert(application_error(error));
-			}
-		}
+			},
+		))
+		.await;
 		failed.map_or(Ok(()), Err)
 	}
 	async fn notify_many_hosts(
@@ -854,25 +922,29 @@ impl EgressScopes for DurableScopes {
 		hosts: usize,
 	) -> aidash_application::Result<()> {
 		tracing::warn!(tenant = %id.tenant, node = %id.node, scope = %id.scratch_space, hosts, "an Egress scope that may reach any host reached many hosts in a minute");
-		let result: Result<()> = async {
-			let mut tx = begin_timed(&self.store.pool, &id.tenant).await?;
-			let event = ScopeEvent::build()
-				.id(Uuid::new_v4())
-				.tenant(id.tenant.clone())
-				.node(id.node.clone())
-				.scope(id.scratch_space)
-				.kind("many_hosts".to_owned())
-				.created_at(Utc::now())
-				.delivered_at(None)
-				.finish();
-			ScopeEvent::objects()
-				.insert_with_executor(&mut *tx, &event)
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				scoped_timed(outside, &self.store.pool, &id.tenant, async |tx| {
+					let event = ScopeEvent::build()
+						.id(Uuid::new_v4())
+						.tenant(id.tenant.clone())
+						.node(id.node.clone())
+						.scope(id.scratch_space)
+						.kind("many_hosts".to_owned())
+						.created_at(Utc::now())
+						.delivered_at(None)
+						.finish();
+					ScopeEvent::objects()
+						.insert_with_executor(&mut **tx, &event)
+						.await
+						.map_err(reinhardt::core::exception::Error::from)?;
+					Ok(())
+				})
 				.await
-				.map_err(reinhardt::core::exception::Error::from)?;
-			tx.commit().await
-		}
-		.await;
-		result.map_err(application_error)
+			},
+		))
+		.await
+		.map_err(application_error)
 	}
 	async fn admit_external_agent_gateway(
 		&self,

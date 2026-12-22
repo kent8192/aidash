@@ -687,10 +687,22 @@ impl crate::store::Store {
 		token: Uuid,
 		attempt: InferenceAttemptId,
 	) -> Result<()> {
-		let mut tx = self.pool.begin(scope).await?;
-		fence(tx.as_mut(), run, token).await?;
-		let orphans = start(tx.as_mut(), self.deployment.as_str(), run, token, attempt).await?;
-		tx.commit().await?;
+		let store = self.clone();
+		let scope = scope.clone();
+		let orphans = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						fence(tx.as_mut(), run, token).await?;
+						start(tx.as_mut(), store.deployment.as_str(), run, token, attempt).await
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value?;
 		record_interruptions(&orphans);
 		Ok(())
 	}
@@ -703,10 +715,23 @@ impl crate::store::Store {
 		attempt: InferenceAttemptId,
 		batch: &[InferenceProgress],
 	) -> Result<()> {
-		let mut tx = self.pool.begin(scope).await?;
-		fence(tx.as_mut(), run, token).await?;
-		append(tx.as_mut(), run, attempt, batch).await?;
-		tx.commit().await
+		let store = self.clone();
+		let scope = scope.clone();
+		let batch = batch.to_vec();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						fence(tx.as_mut(), run, token).await?;
+						append(tx.as_mut(), run, attempt, &batch).await
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 
 	pub async fn finish_inference(
@@ -717,16 +742,36 @@ impl crate::store::Store {
 		attempt: InferenceAttemptId,
 		outcome: ProgressOutcome,
 	) -> Result<()> {
-		let mut tx = self.pool.begin(scope).await?;
-		fence(tx.as_mut(), run, token).await?;
-		finish(tx.as_mut(), self.deployment.as_str(), run, attempt, outcome).await?;
-		tx.commit().await
+		let store = self.clone();
+		let scope = scope.clone();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						fence(tx.as_mut(), run, token).await?;
+						finish(
+							tx.as_mut(),
+							store.deployment.as_str(),
+							run,
+							attempt,
+							outcome,
+						)
+						.await
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 
 	/// After a stale response rolls back, close its attempt as discarded under
 	/// the same lease. A lost lease leaves it to orphan closure.
 	pub(crate) async fn discard_stale_inference(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run: Uuid,
 		token: Uuid,
@@ -734,16 +779,19 @@ impl crate::store::Store {
 		// Bookkeeping for a response already found stale: it runs before the
 		// step acknowledges the Stale, and must not be refused for it (ADR 0153).
 		let result = crate::database::visibility::exempt(async {
-			let mut tx = self.pool.begin(scope).await?;
-			fence(tx.as_mut(), run, token).await?;
-			let closed = close_pending(
-				tx.as_mut(),
-				self.deployment.as_str(),
-				run,
-				Some(ProgressOutcome::Discarded),
-			)
-			.await?;
-			tx.commit().await?;
+			let closed = self
+				.pool
+				.scoped_with(outside, scope, async |tx| {
+					fence(tx.as_mut(), run, token).await?;
+					close_pending(
+						tx.as_mut(),
+						self.deployment.as_str(),
+						run,
+						Some(ProgressOutcome::Discarded),
+					)
+					.await
+				})
+				.await?;
 			record_interruptions(&closed);
 			Ok::<_, Error>(())
 		})
@@ -756,21 +804,40 @@ impl crate::store::Store {
 	/// One bounded pass closing attempts no worker can finish. Returns the
 	/// number of attempts closed.
 	pub async fn close_orphaned_inference(&self) -> Result<usize> {
-		let scope = &TenancyScope::Deployment(DeploymentScopeReason::Retention);
-		let mut tx = self.pool.begin(scope).await?;
-		let closed = close_orphans(tx.as_mut(), self.deployment.as_str()).await?;
-		tx.commit().await?;
+		let store = self.clone();
+		let scope = TenancyScope::Deployment(DeploymentScopeReason::Retention);
+		let closed = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						close_orphans(tx.as_mut(), store.deployment.as_str()).await
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value?;
 		record_interruptions(&closed);
 		Ok(closed.len() + super::model_calls::recover_auxiliary(self).await?)
 	}
 
 	/// One bounded retention pass. Returns the number of attempts pruned.
 	pub async fn prune_inference_progress(&self) -> Result<u64> {
-		let scope = &TenancyScope::Deployment(DeploymentScopeReason::Retention);
-		let mut tx = self.pool.begin(scope).await?;
-		let pruned = prune(tx.as_mut()).await?;
-		tx.commit().await?;
-		Ok(pruned)
+		let store = self.clone();
+		let scope = TenancyScope::Deployment(DeploymentScopeReason::Retention);
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| prune(tx.as_mut()).await)
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 
 	pub(crate) async fn inference_page(

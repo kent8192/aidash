@@ -92,99 +92,106 @@ impl ReceiptOutputScope for Scope<'_> {
 	}
 	async fn commit(
 		mut self: Box<Self>,
+		outside: &mut aidash_application::OutsideTx,
 		proof: &str,
 		output: Value,
 	) -> aidash_application::Result<()> {
 		let scope = TenancyScope::tenant(&self.operation.tenant)?;
-		let mut tx = self.store.pool.begin(&scope).await?;
-		crate::transactions::gate::read_in(&mut tx).await?;
-		let current: Operation = crate::database::native::query_as(
-			&Query::select()
-				.column(reinhardt::query::ColumnRef::Asterisk)
-				.from(Alias::new("core_operations"))
-				.and_where(Expr::col("id").eq(Expr::value(self.operation.id)))
-				.and_where(Expr::col("tenant").eq(Expr::value(self.operation.tenant.clone())))
-				.lock(LockType::Update)
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_one(&mut *tx)
-		.await?;
-		if !bound(
-			&current,
-			&Receipt {
-				id: self.operation.id,
-				digest: self.operation.digest.clone(),
-				runner_instance: self.operation.runner_instance.clone(),
-				uncertain: true,
-				external_agent: false,
-			},
-		) || current.area_id != self.operation.area_id
-			|| current.epoch != self.operation.epoch
-			|| current.generation != self.operation.generation
-		{
-			return Err(Error::Forbidden.into());
-		}
-		if current.result["stopped_output_digest"] == proof {
-			return Ok(()); // Already adopted: no second objects or quota charge.
-		}
-		if !current.result["stopped_output_digest"].is_null()
-			|| output.is_null()
-			|| proof.len() != 64
-			|| !proof.bytes().all(|b| b.is_ascii_hexdigit())
-		{
-			return Err(Error::Forbidden.into());
-		}
-		let objects = std::mem::take(&mut self.objects);
-		for (id, kind, size, digest, offset) in &objects {
-			self.spool
-				.seek(std::io::SeekFrom::Start(*offset))
-				.await
-				.map_err(Error::from)?;
-			let mut target = self
-				.store
-				.capabilities
-				.begin_object_in(
-					&mut tx,
-					&current.tenant,
-					*id,
-					Some(current.area_id),
-					kind,
-					*size,
+		self.store
+			.pool
+			.scoped_with(outside, &scope, async |tx| {
+				crate::transactions::gate::read_in(tx).await?;
+				let current: Operation = crate::database::native::query_as(
+					&Query::select()
+						.column(reinhardt::query::ColumnRef::Asterisk)
+						.from(Alias::new("core_operations"))
+						.and_where(Expr::col("id").eq(Expr::value(self.operation.id)))
+						.and_where(
+							Expr::col("tenant").eq(Expr::value(self.operation.tenant.clone())),
+						)
+						.lock(LockType::Update)
+						.to_string(PostgresQueryBuilder),
 				)
+				.fetch_one(&mut **tx)
 				.await?;
-			let mut buffer = vec![0; 65536];
-			let mut remaining = *size;
-			while remaining != 0 {
-				let length = remaining.min(buffer.len() as u64) as usize;
-				let read = self
-					.spool
-					.read(&mut buffer[..length])
-					.await
-					.map_err(Error::from)?;
-				if read == 0 {
-					return Err(Error::Conflict("OBJECT_INTEGRITY".into()).into());
+				if !bound(
+					&current,
+					&Receipt {
+						id: self.operation.id,
+						digest: self.operation.digest.clone(),
+						runner_instance: self.operation.runner_instance.clone(),
+						uncertain: true,
+						external_agent: false,
+					},
+				) || current.area_id != self.operation.area_id
+					|| current.epoch != self.operation.epoch
+					|| current.generation != self.operation.generation
+				{
+					return Err(Error::Forbidden);
 				}
-				remaining -= read as u64;
-				target.write_block(&buffer[..read]).await?;
-			}
-			target
-				.finish_in(tx.as_mut(), &current.tenant, Some(digest))
-				.await?;
-		}
+				if current.result["stopped_output_digest"] == proof {
+					return Ok(()); // Already adopted: no second objects or quota charge.
+				}
+				if !current.result["stopped_output_digest"].is_null()
+					|| output.is_null()
+					|| proof.len() != 64
+					|| !proof.bytes().all(|b| b.is_ascii_hexdigit())
+				{
+					return Err(Error::Forbidden);
+				}
+				let objects = std::mem::take(&mut self.objects);
+				for (id, kind, size, digest, offset) in &objects {
+					self.spool
+						.seek(std::io::SeekFrom::Start(*offset))
+						.await
+						.map_err(Error::from)?;
+					let mut target = self
+						.store
+						.capabilities
+						.begin_object_in(
+							tx,
+							&current.tenant,
+							*id,
+							Some(current.area_id),
+							kind,
+							*size,
+						)
+						.await?;
+					let mut buffer = vec![0; 65536];
+					let mut remaining = *size;
+					while remaining != 0 {
+						let length = remaining.min(buffer.len() as u64) as usize;
+						let read = self
+							.spool
+							.read(&mut buffer[..length])
+							.await
+							.map_err(Error::from)?;
+						if read == 0 {
+							return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+						}
+						remaining -= read as u64;
+						target.write_block(&buffer[..read]).await?;
+					}
+					target
+						.finish_in(tx.as_mut(), &current.tenant, Some(digest))
+						.await?;
+				}
 
-		let mut result = current.result;
-		result["stopped_output_digest"] = Value::String(proof.into());
-		result["stopped_output"] = output;
-		crate::database::native::query(
-			&Query::update()
-				.table(Alias::new("core_operations"))
-				.value(Alias::new("result"), result)
-				.and_where(Expr::col("id").eq(Expr::value(current.id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await?;
-		tx.commit().await?;
-		Ok(())
+				let mut result = current.result;
+				result["stopped_output_digest"] = Value::String(proof.into());
+				result["stopped_output"] = output;
+				crate::database::native::query(
+					&Query::update()
+						.table(Alias::new("core_operations"))
+						.value(Alias::new("result"), result)
+						.and_where(Expr::col("id").eq(Expr::value(current.id)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.execute(&mut **tx)
+				.await?;
+				Ok(())
+			})
+			.await
+			.map_err(Into::into)
 	}
 }

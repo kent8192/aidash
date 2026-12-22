@@ -29,51 +29,68 @@ pub(crate) async fn embed_before_registration(
 	let mut pinned: Option<Entry> = None;
 	let mut vectors = Vec::with_capacity(images.len());
 	for image in images {
-		let (entry, config, reservation) = crate::authorization::access::Access::scoped(
-			outside,
-			store,
-			identity,
-			async |access| {
-				let entry =
-					crate::authorization::catalog::entry(access, reference, "registry.read")
+		let (entry, config, thread, tenancy, approved) =
+			crate::authorization::access::Access::scoped(
+				outside,
+				store,
+				identity,
+				async |access| {
+					let entry =
+						crate::authorization::catalog::entry(access, reference, "registry.read")
+							.await?;
+					// Sending images to the provider is an invocation, independent of reading the entry.
+					crate::authorization::catalog::entry(access, reference, "embedding.invoke")
 						.await?;
-				// Sending images to the provider is an invocation, independent of reading the entry.
-				crate::authorization::catalog::entry(access, reference, "embedding.invoke").await?;
-				aidash_application::generation::embedding::require_reference_policy(
-					&mut crate::bootstrap::generation_embedding_authority_scope(access),
-					store.deployment.as_str(),
-					reference,
-				)
-				.await?;
-				if entry.kind != "embedding" {
-					return Err(Error::Invalid(
-						"reference images require an embedding definition".into(),
-					));
-				}
-				let config: EmbeddingConfig = serde_json::from_value(entry.config.clone())?;
-				let input = EmbeddingInput::Image {
-					media_type: &image.media_type,
-					bytes: &image.bytes,
-				};
-				input.validate(&config)?;
-				let jobs = crate::bootstrap::generation_embedding_authority_scope(access)
-					.requests(store.deployment.as_str())
+					aidash_application::generation::embedding::require_reference_policy(
+						&mut crate::bootstrap::generation_embedding_authority_scope(access),
+						store.deployment.as_str(),
+						reference,
+					)
 					.await?;
-				let thread = jobs.first().map(|job| job.thread_id).unwrap_or(Uuid::nil());
-				if jobs.iter().any(|job| job.thread_id != thread) {
-					return Err(Error::Forbidden);
-				}
-				let reservation = crate::generation::embedding::reserve_input(
-					access,
-					store,
-					thread,
-					&config,
-					input,
-					crate::generation::embedding::Origin::Reference,
-				)
-				.await?;
-				Ok((entry, config, reservation))
-			},
+					if entry.kind != "embedding" {
+						return Err(Error::Invalid(
+							"reference images require an embedding definition".into(),
+						));
+					}
+					let config: EmbeddingConfig = serde_json::from_value(entry.config.clone())?;
+					let input = EmbeddingInput::Image {
+						media_type: &image.media_type,
+						bytes: &image.bytes,
+					};
+					input.validate(&config)?;
+					let jobs = crate::bootstrap::generation_embedding_authority_scope(access)
+						.requests(store.deployment.as_str())
+						.await?;
+					let thread = jobs.first().map(|job| job.thread_id).unwrap_or(Uuid::nil());
+					if jobs.iter().any(|job| job.thread_id != thread) {
+						return Err(Error::Forbidden);
+					}
+					let tenancy = access.tenancy()?;
+					let approved = aidash_application::generation::embedding::authorize(
+						&mut crate::bootstrap::generation_embedding_authority_scope(access),
+						store.deployment.as_str(),
+						&config,
+					)
+					.await?
+					.into_iter()
+					.collect::<Vec<_>>();
+					Ok((entry, config, thread, tenancy, approved))
+				},
+			)
+			.await?;
+		let input = EmbeddingInput::Image {
+			media_type: &image.media_type,
+			bytes: &image.bytes,
+		};
+		let reservation = aidash_application::generation::embedding::reserve_approved(
+			outside,
+			approved,
+			std::sync::Arc::new(crate::bootstrap::generation_embedding_repository(
+				store, tenancy,
+			)),
+			thread,
+			input,
+			crate::generation::embedding::Origin::Reference,
 		)
 		.await?;
 		if pinned.as_ref().is_some_and(|previous| previous != &entry) {
@@ -98,7 +115,7 @@ pub(crate) async fn embed_before_registration(
 			)
 			.await?;
 		if let Some(reservation) = reservation {
-			reservation.settle(output.tokens).await?;
+			reservation.settle(outside, output.tokens).await?;
 		}
 		pinned = Some(entry);
 		vectors.push(output.vector);

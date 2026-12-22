@@ -284,29 +284,51 @@ impl Reservation {
 			match tokio::time::timeout(Duration::from_secs(30), &mut operation).await {
 				Ok(result) => return result,
 				Err(_) => {
-					let scope = TenancyScope::tenant(&self.tenant)?;
-					let mut tx = self.pool.begin(&scope).await?;
-					// A stalled stream must stop renewing once purge is due.
-					crate::apps::identity::models::AuthorizationBundle::lock_snapshot(
-						tx.as_mut(),
-						&self.tenant,
-						false,
-					)
-					.await?;
-					let renewed = native::query(
-						&Query::update()
-							.table(TABLE)
-							.value_expr("lease_until", deadline())
-							.and_where(self.owns())
-							.to_string(PostgresQueryBuilder),
-					)
-					.execute(&mut *tx)
-					.await?
-					.rows_affected();
-					if renewed != 1 {
-						return Err(changed());
-					}
-					tx.commit().await?;
+					let pool = self.pool.clone();
+					let tenant = self.tenant.clone();
+					let id = self.id;
+					let upload = self.upload;
+					let size = self.size;
+					let assembling = self.assembling;
+					crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+						Box::pin(async move {
+							let scope = TenancyScope::tenant(&tenant)?;
+							pool.scoped_with(outside, &scope, async |tx| {
+								// A stalled stream must stop renewing once purge is due.
+								crate::apps::identity::models::AuthorizationBundle::lock_snapshot(
+									tx.as_mut(),
+									&tenant,
+									false,
+								)
+								.await?;
+								let owns = Expr::col("id")
+									.eq(Expr::value(id))
+									.and(Expr::col("tenant").eq(tenant.as_str()))
+									.and(Expr::col("tus_id").eq(Expr::value(upload)))
+									.and(Expr::col("size").eq(size))
+									.and(Expr::col("assembling").eq(assembling))
+									.and(active());
+								let renewed = native::query(
+									&Query::update()
+										.table(TABLE)
+										.value_expr("lease_until", deadline())
+										.and_where(owns)
+										.to_string(PostgresQueryBuilder),
+								)
+								.execute(&mut **tx)
+								.await?
+								.rows_affected();
+								if renewed != 1 {
+									return Err(changed());
+								}
+								Ok(())
+							})
+							.await
+						})
+					})
+					.await
+					.map_err(|error| Error::Internal(error.to_string()))?
+					.value?;
 				}
 			}
 		}

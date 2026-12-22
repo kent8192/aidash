@@ -489,7 +489,7 @@ pub(crate) async fn execute(
 				"JOURNAL_OPERATION_PENDING",
 				"The Runner did not settle the Journal Query before the wait expired. No cell output is available. The kernel is being stopped.",
 			);
-			discard_operation(store, run.id, &admitted, Some(&output)).await?;
+			discard_operation(outside, store, run.id, &admitted, Some(&output)).await?;
 			return Ok(output);
 		}
 		tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -511,7 +511,7 @@ pub(crate) async fn execute(
 					"JOURNAL_TERMINATION_UNCONFIRMED",
 					"The Journal Query cell did not finish and its kernel is still being stopped. No cell output is available. Use another approach for now.",
 				);
-				discard_operation(store, run.id, &admitted, Some(&output)).await?;
+				discard_operation(outside, store, run.id, &admitted, Some(&output)).await?;
 				return Ok(output);
 			}
 			return Err(error);
@@ -529,7 +529,7 @@ pub(crate) async fn execute(
 		Err(error) => return Err(error),
 	};
 	if let Some(withdrawn) = withdrawn {
-		if discard_operation(store, run.id, &admitted, None).await? {
+		if discard_operation(outside, store, run.id, &admitted, None).await? {
 			recover(store, outside, &transport, record_id(run.id), run.id, false).await?;
 		}
 		return Err(withdrawn);
@@ -568,6 +568,7 @@ async fn lock_record(
 }
 
 async fn discard_operation(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	run: Uuid,
 	expected: &Record,
@@ -576,30 +577,33 @@ async fn discard_operation(
 	// The original Subject may already be suspended. Invalidate only the
 	// matching pending operation, and commit before contacting the Runner.
 	let id = record_id(run);
-	let mut tx = store.pool.begin(&MAINTENANCE).await?;
-	let Some(mut record) = lock_record(&mut tx, id).await? else {
-		return Ok(false);
-	};
-	if record.data["run"] != json!(run)
-		|| !unchanged(&record, expected)
-		|| record.data["pending"] != true
-		|| record.state != "ready"
-	{
-		return Ok(false);
-	}
-	record.state = DISCARD_PENDING.into();
-	if let Some(result) = call_result {
-		// Preserve the error across worker recovery and keep the operation
-		// fenced until reclamation confirms the kernel stopped.
-		record.data["fingerprint"] = json!("cell_abandoned");
-		record.data["discarded_call_result"] = result.clone();
-	} else {
-		record.data["fingerprint"] = json!("output_withdrawn");
-		record.data["pending"] = json!(false);
-	}
-	core_records::update_committed(&mut tx, &mut record).await?;
-	tx.commit().await?;
-	Ok(true)
+	store
+		.pool
+		.scoped_with(outside, &MAINTENANCE, async |tx| {
+			let Some(mut record) = lock_record(tx, id).await? else {
+				return Ok(false);
+			};
+			if record.data["run"] != json!(run)
+				|| !unchanged(&record, expected)
+				|| record.data["pending"] != true
+				|| record.state != "ready"
+			{
+				return Ok(false);
+			}
+			record.state = DISCARD_PENDING.into();
+			if let Some(result) = call_result {
+				// Preserve the error across worker recovery and keep the operation
+				// fenced until reclamation confirms the kernel stopped.
+				record.data["fingerprint"] = json!("cell_abandoned");
+				record.data["discarded_call_result"] = result.clone();
+			} else {
+				record.data["fingerprint"] = json!("output_withdrawn");
+				record.data["pending"] = json!(false);
+			}
+			core_records::update_committed(tx, &mut record).await?;
+			Ok(true)
+		})
+		.await
 }
 
 async fn finish_discard(
@@ -802,9 +806,12 @@ async fn recover(
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	};
-	let mut tx = store.pool.begin(&MAINTENANCE).await?;
-	let expected = cleanup_record(&mut tx, id, run, terminal).await?;
-	tx.commit().await?;
+	let expected = store
+		.pool
+		.scoped_with(outside, &MAINTENANCE, async |tx| {
+			cleanup_record(tx, id, run, terminal).await
+		})
+		.await?;
 	let Some(expected) = expected else {
 		return Ok(());
 	};
@@ -833,27 +840,30 @@ async fn recover(
 		}
 	}
 
-	let mut tx = store.pool.begin(&MAINTENANCE).await?;
-	let Some(current) = cleanup_record(&mut tx, id, run, terminal).await? else {
-		return Ok(());
-	};
-	if !unchanged(&current, &expected) {
-		return Ok(());
-	}
-	if terminal {
-		crate::database::native::query(
-			&Query::delete()
-				.from_table(Alias::new("core_records"))
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await?;
-	} else {
-		core_records::update_committed(&mut tx, &mut result).await?;
-	}
-	tx.commit().await?;
-	Ok(())
+	store
+		.pool
+		.scoped_with(outside, &MAINTENANCE, async |tx| {
+			let Some(current) = cleanup_record(tx, id, run, terminal).await? else {
+				return Ok(());
+			};
+			if !unchanged(&current, &expected) {
+				return Ok(());
+			}
+			if terminal {
+				crate::database::native::query(
+					&Query::delete()
+						.from_table(Alias::new("core_records"))
+						.and_where(Expr::col("id").eq(Expr::value(id)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.execute(&mut **tx)
+				.await?;
+			} else {
+				core_records::update_committed(tx, &mut result).await?;
+			}
+			Ok(())
+		})
+		.await
 }
 
 #[cfg(test)]

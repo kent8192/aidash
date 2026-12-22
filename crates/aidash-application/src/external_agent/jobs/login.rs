@@ -3,7 +3,8 @@ use super::{State, acknowledge, authorize_scope, persist, state_matches, verify_
 use crate::{
 	Error, Result,
 	ports::capabilities::{
-		reconciliation::OperationReconciliationRepository, runner::RunnerTransport,
+		reconciliation::{OperationReconciliationRepository, in_scope},
+		runner::RunnerTransport,
 	},
 };
 use aidash_domain::{
@@ -47,28 +48,29 @@ impl Login {
 	) -> Result<()> {
 		if let Some(signed_in) = self.completed {
 			acknowledge(outside, runner, self.job_id).await?;
-			let mut scope = repository.begin(snapshot).await?;
-			let outcome = async {
-				let Some((loaded, current_cancelling)) =
-					authorize_scope(&mut *scope, expected.id, snapshot.run_id).await?
-				else {
-					return Ok(());
-				};
-				let mut operation = loaded.operation;
-				if !state_matches(&operation, expected, current_cancelling, cancelling) {
-					return Ok(());
-				}
-				let before = operation.state.clone();
-				if !cancelling && let Some(request) = self.request {
-					scope
-						.close_external_agent_sign_in(request, signed_in)
-						.await?;
-				}
-				finish(&mut operation, signed_in, cancelling, true);
-				persist(&mut *scope, &operation, &before).await
-			}
+			let request_id = self.request;
+			return in_scope(repository, outside, snapshot, move |scope, _| {
+				Box::pin(async move {
+					let Some((loaded, current_cancelling)) =
+						authorize_scope(scope, expected.id, snapshot.run_id).await?
+					else {
+						return Ok(());
+					};
+					let mut operation = loaded.operation;
+					if !state_matches(&operation, expected, current_cancelling, cancelling) {
+						return Ok(());
+					}
+					let before = operation.state.clone();
+					if !cancelling && let Some(request) = request_id {
+						scope
+							.close_external_agent_sign_in(request, signed_in)
+							.await?;
+					}
+					finish(&mut operation, signed_in, cancelling, true);
+					persist(scope, &operation, &before).await
+				})
+			})
 			.await;
-			return scope.finish(outcome).await;
 		}
 		let path = format!("{JOBS_PATH}/{}", self.job_id);
 		let observed = if cancelling || declined {
@@ -128,33 +130,33 @@ impl Login {
 			}
 		}
 
-		let mut scope = repository.begin(snapshot).await?;
-		let outcome = async {
-			let Some((loaded, current_cancelling)) =
-				authorize_scope(&mut *scope, expected.id, snapshot.run_id).await?
-			else {
-				return Ok(());
-			};
-			let mut operation = loaded.operation;
-			if !state_matches(&operation, expected, current_cancelling, cancelling) {
-				return Ok(());
-			}
-			let before = operation.state.clone();
-			if matches!(observed.state, State::Absent) {
-				finish(&mut operation, false, cancelling, false);
-				return persist(&mut *scope, &operation, &before).await;
-			}
-			if let Some(harness_raw) = &open_sign_in_harness {
-				let request = scope
-					.open_external_agent_sign_in(operation.id, self.job_id, harness_raw)
-					.await?;
-				self.request = Some(request);
-			}
-			operation.result["login"] = serde_json::to_value(&self)?;
-			persist(&mut *scope, &operation, &before).await
-		}
-		.await;
-		scope.finish(outcome).await
+		in_scope(repository, outside, snapshot, move |scope, _| {
+			Box::pin(async move {
+				let Some((loaded, current_cancelling)) =
+					authorize_scope(scope, expected.id, snapshot.run_id).await?
+				else {
+					return Ok(());
+				};
+				let mut operation = loaded.operation;
+				if !state_matches(&operation, expected, current_cancelling, cancelling) {
+					return Ok(());
+				}
+				let before = operation.state.clone();
+				if matches!(observed.state, State::Absent) {
+					finish(&mut operation, false, cancelling, false);
+					return persist(scope, &operation, &before).await;
+				}
+				if let Some(harness_raw) = &open_sign_in_harness {
+					let request = scope
+						.open_external_agent_sign_in(operation.id, self.job_id, harness_raw)
+						.await?;
+					self.request = Some(request);
+				}
+				operation.result["login"] = serde_json::to_value(&self)?;
+				persist(scope, &operation, &before).await
+			})
+		})
+		.await
 	}
 }
 

@@ -59,15 +59,60 @@ fn repository() -> Repository {
 		observed: json!({"status":"cancelling","termination_confirmed":false}),
 	})))
 }
-#[async_trait]
-impl ReclamationRepository for Repository {
-	async fn begin(&self) -> Result<Box<dyn ReclamationScope + '_>> {
+impl Repository {
+	fn begin_scope(&self) -> Scope {
 		self.0.lock().unwrap().scopes += 1;
-		Ok(Box::new(Scope {
+		Scope {
 			state: self.0.clone(),
 			pending: None,
 			pending_erase: false,
-		}))
+		}
+	}
+}
+#[async_trait]
+impl ReclamationRepository for Repository {
+	async fn reclaim_or_prepare(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		id: Uuid,
+	) -> Result<Option<PendingReferenceRelease>> {
+		let mut scope = self.begin_scope();
+		let result = reclaim_or_prepare_in(&mut scope, id).await;
+		let (changed, release) = match result {
+			Ok((changed, release)) => {
+				scope.finish(Ok(changed)).await?;
+				(changed, release)
+			}
+			Err(error) => {
+				scope.finish(Err(error)).await?;
+				unreachable!()
+			}
+		};
+		let _ = changed;
+		Ok(release)
+	}
+	async fn finish_reference_release(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		id: Uuid,
+		pending: &PendingReferenceRelease,
+		undispatched_absent: bool,
+	) -> Result<()> {
+		let mut scope = self.begin_scope();
+		let result =
+			finish_reference_release_in(&mut scope, id, pending, undispatched_absent).await;
+		scope.finish(result).await
+	}
+	async fn reclaim_working(&self, _outside: &mut crate::OutsideTx, id: Uuid) -> Result<()> {
+		let mut scope = self.begin_scope();
+		let result = async {
+			if let Some(tenant) = scope.working_tenant(id).await? {
+				scope.erase(&tenant, id).await?;
+			}
+			Ok(true)
+		}
+		.await;
+		scope.finish(result).await
 	}
 	async fn retained(&self, _: Uuid) -> Result<Vec<Uuid>> {
 		Ok(vec![])
@@ -75,7 +120,7 @@ impl ReclamationRepository for Repository {
 	async fn working(&self, _: Uuid) -> Result<Vec<Uuid>> {
 		Ok(vec![])
 	}
-	async fn orphans(&self) -> Result<()> {
+	async fn orphans(&self, _outside: &mut crate::OutsideTx) -> Result<()> {
 		Ok(())
 	}
 	async fn expire_previews(&self) -> Result<()> {
@@ -138,7 +183,7 @@ impl ReclamationScope for Scope {
 		self.pending = Some(record.clone());
 		Ok(())
 	}
-	async fn finish(self: Box<Self>, result: Result<bool>) -> Result<()> {
+	async fn finish(self, result: Result<bool>) -> Result<()> {
 		let mut state = self.state.lock().unwrap();
 		match result {
 			Ok(true) => {

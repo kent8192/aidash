@@ -6,7 +6,8 @@ use super::{
 use crate::{
 	Result,
 	ports::capabilities::{
-		reconciliation::OperationReconciliationRepository, runner::RunnerTransport,
+		reconciliation::{OperationReconciliationRepository, in_scope},
+		runner::RunnerTransport,
 	},
 };
 use aidash_domain::{
@@ -83,23 +84,23 @@ impl Replay {
 	) -> Result<()> {
 		if self.received {
 			acknowledge(outside, runner, self.job_id).await?;
-			let mut scope = repository.begin(snapshot).await?;
-			let outcome = async {
-				let Some((loaded, current_cancelling)) =
-					authorize_scope(&mut *scope, expected.id, snapshot.run_id).await?
-				else {
-					return Ok(());
-				};
-				let mut operation = loaded.operation;
-				if !state_matches(&operation, expected, current_cancelling, cancelling) {
-					return Ok(());
-				}
-				let before = operation.state.clone();
-				finish(&mut operation);
-				persist(&mut *scope, &operation, &before).await
-			}
+			return in_scope(repository, outside, snapshot, move |scope, _| {
+				Box::pin(async move {
+					let Some((loaded, current_cancelling)) =
+						authorize_scope(scope, expected.id, snapshot.run_id).await?
+					else {
+						return Ok(());
+					};
+					let mut operation = loaded.operation;
+					if !state_matches(&operation, expected, current_cancelling, cancelling) {
+						return Ok(());
+					}
+					let before = operation.state.clone();
+					finish(&mut operation);
+					persist(scope, &operation, &before).await
+				})
+			})
 			.await;
-			return scope.finish(outcome).await;
 		}
 		let path = format!("{JOBS_PATH}/{}", self.job_id);
 		let observed = if cancelling {
@@ -127,54 +128,58 @@ impl Replay {
 		let observed = verify_observation(self.job_id, observed)?;
 		self.submitted = true;
 
-		let mut scope = repository.begin(snapshot).await?;
-		let outcome = async {
-			let Some((loaded, current_cancelling)) =
-				authorize_scope(&mut *scope, expected.id, snapshot.run_id).await?
-			else {
-				return Ok(());
-			};
-			let mut operation = loaded.operation;
-			if !state_matches(&operation, expected, current_cancelling, cancelling) {
-				return Ok(());
-			}
-			let before = operation.state.clone();
-			if matches!(observed.state, State::Absent) {
-				operation.result["history_recovery"] = json!("unavailable");
-				finish(&mut operation);
-				return persist(&mut *scope, &operation, &before).await;
-			}
-			if observed.state.settled() {
-				let mut status = "unavailable";
-				if let Some(reply) = observed.reply
-					&& matches!(observed.state, State::Completed | State::Uncertain)
-					&& reply.session.as_deref() == Some(self.session.as_str())
-					&& !reply.prompt_queued
-				{
-					let records = replayed_records(reply.records);
-					if !records.is_empty() {
-						scope
-							.record_external_agent_history(expected.run_id, self.job_id, records)
-							.await?;
-						operation.result["recovered_exchange_id"] = json!(self.job_id);
-						status = if matches!(observed.state, State::Completed)
-							&& reply.status == "history_replayed"
-							&& !reply.history_truncated
-						{
-							"replayed"
-						} else {
-							"partial"
-						};
-					}
+		in_scope(repository, outside, snapshot, move |scope, _| {
+			Box::pin(async move {
+				let Some((loaded, current_cancelling)) =
+					authorize_scope(scope, expected.id, snapshot.run_id).await?
+				else {
+					return Ok(());
+				};
+				let mut operation = loaded.operation;
+				if !state_matches(&operation, expected, current_cancelling, cancelling) {
+					return Ok(());
 				}
-				operation.result["history_recovery"] = json!(status);
-				self.received = true;
-			}
-			operation.result[CHECKPOINT] = serde_json::to_value(&self)?;
-			persist(&mut *scope, &operation, &before).await
-		}
-		.await;
-		scope.finish(outcome).await
+				let before = operation.state.clone();
+				if matches!(observed.state, State::Absent) {
+					operation.result["history_recovery"] = json!("unavailable");
+					finish(&mut operation);
+					return persist(scope, &operation, &before).await;
+				}
+				if observed.state.settled() {
+					let mut status = "unavailable";
+					if let Some(reply) = observed.reply
+						&& matches!(observed.state, State::Completed | State::Uncertain)
+						&& reply.session.as_deref() == Some(self.session.as_str())
+						&& !reply.prompt_queued
+					{
+						let records = replayed_records(reply.records);
+						if !records.is_empty() {
+							scope
+								.record_external_agent_history(
+									expected.run_id,
+									self.job_id,
+									records,
+								)
+								.await?;
+							operation.result["recovered_exchange_id"] = json!(self.job_id);
+							status = if matches!(observed.state, State::Completed)
+								&& reply.status == "history_replayed"
+								&& !reply.history_truncated
+							{
+								"replayed"
+							} else {
+								"partial"
+							};
+						}
+					}
+					operation.result["history_recovery"] = json!(status);
+					self.received = true;
+				}
+				operation.result[CHECKPOINT] = serde_json::to_value(&self)?;
+				persist(scope, &operation, &before).await
+			})
+		})
+		.await
 	}
 }
 

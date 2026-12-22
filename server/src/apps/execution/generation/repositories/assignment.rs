@@ -6,8 +6,7 @@ use crate::{
 	federation::Federation,
 };
 use aidash_application::ports::generation::assignment::{
-	Creation, GenerationAssignmentScope, GenerationAssignmentSession, GenerationAssignments,
-	GenerationCreationScope,
+	Creation, GenerationAssignmentScope, GenerationAssignments, GenerationCreationScope,
 };
 use aidash_domain::{
 	Task,
@@ -693,205 +692,43 @@ pub(crate) struct NativeAssignments {
 	pub runtime: Federation,
 	pub identity: SubjectIdentity,
 }
-struct Session {
-	runtime: Federation,
-	access: Access,
-}
-impl Session {
-	fn scope(&mut self) -> NativeAssignment<'_> {
-		NativeAssignment {
-			reserved_id: None,
-			runtime: &self.runtime,
-			access: &mut self.access,
-		}
-	}
-}
-#[async_trait]
 impl GenerationAssignments for NativeAssignments {
-	async fn begin(&self) -> aidash_application::Result<Box<dyn GenerationAssignmentSession>> {
-		Ok(Box::new(Session {
-			runtime: self.runtime.clone(),
-			access: Access::begin(&self.runtime.store, &self.identity).await?,
-		}))
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn GenerationAssignmentScope,
+					aidash_application::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<
+					's,
+					aidash_application::Result<()>,
+				> + Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, aidash_application::Result<()>> {
+		let runtime = &self.runtime;
+		let fut = Access::scoped_boxed_mode(
+			outside,
+			&runtime.store,
+			&self.identity,
+			false,
+			move |access, _within| {
+				Box::pin(async move {
+					let mut scope = NativeAssignment {
+						reserved_id: None,
+						runtime,
+						access,
+					};
+					work(&mut scope, std::marker::PhantomData)
+						.await
+						.map_err(Error::from)
+				})
+			},
+		);
+		Box::pin(async move { fut.await.map_err(Into::into) })
 	}
 	fn notify(&self) {
 		self.runtime.notify.notify_waiters();
-	}
-}
-#[async_trait]
-impl GenerationAssignmentSession for Session {
-	async fn finish(
-		self: Box<Self>,
-		result: aidash_application::Result<Assignment>,
-	) -> aidash_application::Result<Assignment> {
-		self.access
-			.finish(result.map_err(Error::from))
-			.await
-			.map_err(Into::into)
-	}
-}
-#[async_trait]
-impl GenerationCreationScope for Session {
-	async fn bindings(
-		&mut self,
-		entry: &aidash_domain::registry::Entry,
-	) -> aidash_application::Result<aidash_domain::registry::bindings::BindingSnapshot> {
-		let node = self.runtime.config.deployment.to_string();
-		crate::apps::registry::repositories::bindings::preview(
-			&mut *self.access.tx,
-			&node,
-			entry,
-			self.runtime.store.provider_credentials.is_some(),
-		)
-		.await
-	}
-	fn tenant(&self) -> &str {
-		&self.access.identity.tenant
-	}
-	fn subject(&self) -> &str {
-		&self.access.identity.subject
-	}
-	fn subjects(&self) -> &[String] {
-		&self.access.subjects
-	}
-	fn bundle(&self) -> &PolicyBundle {
-		&self.access.snapshot.bundle
-	}
-	async fn thread_node(
-		&mut self,
-		thread: Uuid,
-	) -> aidash_application::Result<aidash_domain::nodes::NodeAddress> {
-		let node = self.access.thread_node(thread).await?;
-		self.access.set_node(node.clone());
-		Ok(self.runtime.config.deployment.node(node))
-	}
-	fn node_id(&self) -> &str {
-		self.runtime.config.deployment.as_str()
-	}
-	fn now(&self) -> DateTime<Utc> {
-		Utc::now()
-	}
-	fn request_id(&self) -> Uuid {
-		Uuid::new_v4()
-	}
-	async fn catalog_entry(
-		&mut self,
-		reference: &EntityRef,
-		action: &str,
-	) -> aidash_application::Result<Entry> {
-		self.scope().catalog_entry(reference, action).await
-	}
-	async fn previous_depth(&mut self) -> aidash_application::Result<Option<i32>> {
-		self.scope().previous_depth().await
-	}
-	async fn active(&mut self, policy_id: &str) -> aidash_application::Result<i64> {
-		self.scope().active(policy_id).await
-	}
-	async fn insert(&mut self, creation: &Creation<'_>) -> aidash_application::Result<Request> {
-		self.scope().insert(creation).await
-	}
-	async fn allocate(
-		&mut self,
-		policy: &Policy,
-		allowances: &Allowances,
-	) -> aidash_application::Result<()> {
-		self.scope().allocate(policy, allowances).await
-	}
-	async fn budget(
-		&mut self,
-		id: Uuid,
-		allowances: &Allowances,
-	) -> aidash_application::Result<()> {
-		self.scope().budget(id, allowances).await
-	}
-	async fn history(
-		&mut self,
-		id: Uuid,
-		status: &str,
-		reason: &str,
-	) -> aidash_application::Result<()> {
-		self.scope().history(id, status, reason).await
-	}
-	async fn event(
-		&mut self,
-		thread: Uuid,
-		kind: &str,
-		data: Value,
-	) -> aidash_application::Result<()> {
-		self.scope().event(thread, kind, data).await
-	}
-	async fn visible(&mut self, job: &Request) -> aidash_application::Result<bool> {
-		self.scope().visible(job).await
-	}
-	async fn approval_settings(&mut self) -> aidash_application::Result<Option<Settings>> {
-		self.scope().approval_settings().await
-	}
-	async fn root_allows(
-		&mut self,
-		kind: &str,
-		id: &str,
-		attributes: Value,
-		action: &str,
-	) -> aidash_application::Result<bool> {
-		self.scope().root_allows(kind, id, attributes, action).await
-	}
-}
-#[async_trait]
-impl GenerationAssignmentScope for Session {
-	fn context(&mut self, value: Value) {
-		self.access.context = value;
-	}
-	fn replace_subjects(&mut self, subjects: Vec<String>) {
-		self.access.subjects = subjects;
-	}
-	fn resource(&self, kind: &str, id: &str, attributes: Value) -> Resource {
-		self.access.resource(kind, id, attributes)
-	}
-	async fn task(&mut self, id: Uuid) -> aidash_application::Result<Task> {
-		self.scope().task(id).await
-	}
-	async fn thread(&mut self, id: Uuid) -> aidash_application::Result<Resource> {
-		self.scope().thread(id).await
-	}
-	async fn inherit_task_origin(&mut self, id: Uuid) -> aidash_application::Result<bool> {
-		self.scope().inherit_task_origin(id).await
-	}
-	async fn task_resource(&mut self, task: &Task) -> aidash_application::Result<Resource> {
-		self.scope().task_resource(task).await
-	}
-	async fn decide(
-		&mut self,
-		resource: &Resource,
-		action: &str,
-	) -> aidash_application::Result<bool> {
-		self.scope().decide(resource, action).await
-	}
-	async fn policy(&mut self, id: &str) -> aidash_application::Result<Policy> {
-		self.scope().policy(id).await
-	}
-	async fn existing(&mut self, task_id: Uuid) -> aidash_application::Result<Option<Request>> {
-		self.scope().existing(task_id).await
-	}
-	async fn existing_run(
-		&mut self,
-		task_id: Uuid,
-	) -> aidash_application::Result<Option<(String, String, Vec<String>)>> {
-		self.scope().existing_run(task_id).await
-	}
-	async fn catalog(&mut self, search: &Search) -> aidash_application::Result<Vec<Entry>> {
-		self.scope().catalog(search).await
-	}
-	async fn generated(&mut self, entry: &Entry) -> aidash_application::Result<bool> {
-		self.scope().generated(entry).await
-	}
-	async fn reusable(&mut self, entry: &Entry) -> aidash_application::Result<bool> {
-		self.scope().reusable(entry).await
-	}
-	async fn delegate(
-		&mut self,
-		task_id: Uuid,
-		agent: &EntityRef,
-	) -> aidash_application::Result<Delegation> {
-		self.scope().delegate(task_id, agent).await
 	}
 }

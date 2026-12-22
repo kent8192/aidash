@@ -301,6 +301,7 @@ pub(crate) struct FencedRunMessageOutput<'a> {
 impl Store {
 	pub(crate) async fn with_run_response_fence<T, F>(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run_id: Uuid,
 		worker: Uuid,
@@ -310,14 +311,17 @@ impl Store {
 	where
 		F: Future<Output = Result<T>>,
 	{
-		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		RunRecord::ensure_response_current(tx.as_mut(), run_id, worker, included_input_seq).await?;
-		let result = effect.await?;
-		tx.commit().await?;
-		Ok(result)
+		self.pool
+			.scoped_with(outside, scope, async |tx| {
+				RunRecord::ensure_response_current(tx.as_mut(), run_id, worker, included_input_seq)
+					.await?;
+				effect.await
+			})
+			.await
 	}
 	pub(crate) async fn response_message_in_run(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		request: RunResponseMessage<'_>,
 	) -> Result<()> {
@@ -329,27 +333,31 @@ impl Store {
 			content,
 			key,
 		} = request;
-		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		super::subnodes::require_writable(tx.as_mut(), run.thread_id).await?;
-		RunRecord::ensure_response_current(tx.as_mut(), run.id, worker, included_input_seq).await?;
-		RunRecord::worker_context(tx.as_mut()).await?;
-		nonempty(content, "message")?;
-		let audience = Self::resolve_run_audience(tx.as_mut(), Some(run.id), run.thread_id).await?;
-		MessageRecord::publish_message(
-			tx.as_mut(),
-			crate::apps::workspaces::models::NewMessage {
-				thread: run.thread_id,
-				sender,
-				content,
-				key: Some(key),
-				publisher: Publisher::Run(run.id),
-				cause: None,
-			},
-			audience,
-		)
-		.await?;
-		tx.commit().await?;
-		Ok(())
+		self.pool
+			.scoped_with(outside, scope, async |tx| {
+				super::subnodes::require_writable(tx.as_mut(), run.thread_id).await?;
+				RunRecord::ensure_response_current(tx.as_mut(), run.id, worker, included_input_seq)
+					.await?;
+				RunRecord::worker_context(tx.as_mut()).await?;
+				nonempty(content, "message")?;
+				let audience =
+					Self::resolve_run_audience(tx.as_mut(), Some(run.id), run.thread_id).await?;
+				MessageRecord::publish_message(
+					tx.as_mut(),
+					crate::apps::workspaces::models::NewMessage {
+						thread: run.thread_id,
+						sender,
+						content,
+						key: Some(key),
+						publisher: Publisher::Run(run.id),
+						cause: None,
+					},
+					audience,
+				)
+				.await?;
+				Ok(())
+			})
+			.await
 	}
 
 	pub(crate) async fn run_tenant(&self, run: Uuid) -> Result<aidash_domain::tenancy::TenantName> {
@@ -1137,43 +1145,59 @@ impl Store {
 		let tenant = scope.tenant_name().ok_or(Error::Forbidden)?.as_str();
 		nonempty(title, "title")?;
 		retry_publication(|| async {
-			let mut tx = self.pool.begin(scope).await?;
-			let node: String = crate::database::native::query_scalar(
-				&Query::select()
-					.column(Alias::new("name"))
-					.from(Alias::new("nodes"))
-					.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-					.and_where(Expr::col("is_default"))
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_one(&mut *tx)
-			.await?;
-			let node = aidash_domain::nodes::NodeName::parse(&node)?;
-			let scratch_space_id =
-				crate::apps::workspaces::repositories::scratch::default_space_id(
-					&mut *tx,
-					tenant,
-					node.as_str(),
-				)
-				.await?;
-			let thread = self
-				.create_thread_in(
-					&mut tx,
-					ThreadInsert {
-						card_thread_id: None,
-						id: Uuid::new_v4(),
-						tenant,
-						node: &node,
-						title,
-						scratch_space_id,
-						created_by: owner,
-					},
-				)
-				.await?;
-			self.record_thread_tenant_in(&mut tx, thread.id, tenant, owner)
-				.await?;
-			tx.commit().await?;
-			Ok(thread)
+			let store = self.clone();
+			let scope = scope.clone();
+			let tenant = tenant.to_owned();
+			let owner = owner.to_owned();
+			let title = title.to_owned();
+			crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move {
+					store
+						.pool
+						.scoped_with(outside, &scope, async |tx| {
+							let node: String = crate::database::native::query_scalar(
+								&Query::select()
+									.column(Alias::new("name"))
+									.from(Alias::new("nodes"))
+									.and_where(Expr::col("tenant").eq(Expr::value(tenant.as_str())))
+									.and_where(Expr::col("is_default"))
+									.to_string(PostgresQueryBuilder),
+							)
+							.scalar_one(&mut **tx)
+							.await?;
+							let node = aidash_domain::nodes::NodeName::parse(&node)?;
+							let scratch_space_id =
+								crate::apps::workspaces::repositories::scratch::default_space_id(
+									&mut **tx,
+									&tenant,
+									node.as_str(),
+								)
+								.await?;
+							let thread = store
+								.create_thread_in(
+									tx,
+									ThreadInsert {
+										card_thread_id: None,
+										id: Uuid::new_v4(),
+										tenant: &tenant,
+										node: &node,
+										title: &title,
+										scratch_space_id,
+										created_by: &owner,
+									},
+								)
+								.await?;
+							store
+								.record_thread_tenant_in(tx, thread.id, &tenant, &owner)
+								.await?;
+							Ok(thread)
+						})
+						.await
+				})
+			})
+			.await
+			.map_err(|_| Error::Conflict("node is draining".into()))?
+			.value
 		})
 		.await
 	}
@@ -1279,10 +1303,22 @@ impl Store {
 		revision: i64,
 		title: &str,
 	) -> Result<Thread> {
-		let mut tx = self.pool.begin(scope).await?;
-		let thread = self.update_title_in(&mut tx, id, revision, title).await?;
-		tx.commit().await?;
-		Ok(thread)
+		let store = self.clone();
+		let scope = scope.clone();
+		let title = title.to_owned();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						store.update_title_in(tx, id, revision, &title).await
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 	pub(crate) async fn update_title_in(
 		&self,
@@ -1360,12 +1396,26 @@ impl Store {
 		key: Option<&str>,
 	) -> Result<Task> {
 		retry_publication(|| async {
-			let mut tx = self.pool.begin(scope).await?;
-			let task = self
-				.create_task_in(&mut tx, thread, input, creator, key)
-				.await?;
-			tx.commit().await?;
-			Ok(task)
+			let store = self.clone();
+			let scope = scope.clone();
+			let input = input.clone();
+			let creator = creator.to_owned();
+			let key = key.map(str::to_owned);
+			crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move {
+					store
+						.pool
+						.scoped_with(outside, &scope, async |tx| {
+							store
+								.create_task_in(tx, thread, &input, &creator, key.as_deref())
+								.await
+						})
+						.await
+				})
+			})
+			.await
+			.map_err(|_| Error::Conflict("node is draining".into()))?
+			.value
 		})
 		.await
 	}
@@ -1705,19 +1755,33 @@ impl Store {
 		agent: &Entry,
 	) -> Result<Task> {
 		let task = self.task(scope, id).await?;
-		let mut tx = self.pool.begin(scope).await?;
-		let claimed = self
-			.claim_in(&mut tx, &task, revision, owner, agent, None)
-			.await?;
-		crate::semantic::repositories::bindings::claimed(
-			self,
-			&mut crate::semantic::service::Lease::BorrowedWithoutSubject(&mut tx),
-			task.id,
-			agent,
-		)
-		.await?;
-		tx.commit().await?;
-		Ok(claimed)
+		let store = self.clone();
+		let scope = scope.clone();
+		let owner = owner.to_owned();
+		let agent = agent.clone();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						let claimed = store
+							.claim_in(tx, &task, revision, &owner, &agent, None)
+							.await?;
+						crate::semantic::repositories::bindings::claimed(
+							&store,
+							&mut crate::semantic::service::Lease::BorrowedWithoutSubject(tx),
+							task.id,
+							&agent,
+						)
+						.await?;
+						Ok(claimed)
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 	/// The Node of a Thread, read in the caller's transaction.
 	pub(crate) async fn thread_node_in(
@@ -2102,12 +2166,22 @@ impl Store {
 		owner: &str,
 		next: TaskStatus,
 	) -> Result<Task> {
-		let mut tx = self.pool.begin(scope).await?;
-		let result = self
-			.transition_in(&mut tx, id, revision, owner, next)
-			.await?;
-		tx.commit().await?;
-		Ok(result)
+		let store = self.clone();
+		let scope = scope.clone();
+		let owner = owner.to_owned();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						store.transition_in(tx, id, revision, &owner, next).await
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 	pub(crate) async fn transition_in(
 		&self,
@@ -2252,12 +2326,40 @@ impl Store {
 		run_id: Uuid,
 		inputs: TerminalRunMessageInputs<'_>,
 	) -> Result<Task> {
-		let mut tx = self.pool.begin(scope).await?;
-		let result = self
-			.transition_remote_terminal_in(&mut tx, id, revision, owner, next, run_id, inputs)
-			.await?;
-		tx.commit().await?;
-		Ok(result)
+		enum OwnedTerminalInputs {
+			Keys(Vec<String>),
+			Through(i64),
+		}
+		let inputs = match inputs {
+			TerminalRunMessageInputs::Keys(keys) => OwnedTerminalInputs::Keys(keys.to_vec()),
+			TerminalRunMessageInputs::Through(through) => OwnedTerminalInputs::Through(through),
+		};
+		let store = self.clone();
+		let scope = scope.clone();
+		let owner = owner.to_owned();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						let inputs = match &inputs {
+							OwnedTerminalInputs::Keys(keys) => TerminalRunMessageInputs::Keys(keys),
+							OwnedTerminalInputs::Through(through) => {
+								TerminalRunMessageInputs::Through(*through)
+							}
+						};
+						store
+							.transition_remote_terminal_in(
+								tx, id, revision, &owner, next, run_id, inputs,
+							)
+							.await
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 	/// Explicit Deployment Administrator abandonment preserves the failed outcome and reason
 	/// while allowing the parent to finish using the remaining results.
@@ -2268,12 +2370,24 @@ impl Store {
 		revision: i64,
 		reason: &str,
 	) -> Result<Task> {
-		let mut tx = self.pool.begin(scope).await?;
-		let task = self
-			.abandon_task_in(&mut tx, id, revision, reason, "human")
-			.await?;
-		tx.commit().await?;
-		Ok(task)
+		let store = self.clone();
+		let scope = scope.clone();
+		let reason = reason.to_owned();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						store
+							.abandon_task_in(tx, id, revision, &reason, "human")
+							.await
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 	pub(crate) async fn abandon_task_in(
 		&self,
@@ -2432,12 +2546,25 @@ impl Store {
 		owner: &str,
 		ids: &[Uuid],
 	) -> Result<Vec<Uuid>> {
-		let mut tx = self.pool.begin(scope).await?;
-		let abandoned = self
-			.abandon_unassigned_for_in(&mut tx, parent, owner, ids)
-			.await?;
-		tx.commit().await?;
-		Ok(abandoned)
+		let store = self.clone();
+		let scope = scope.clone();
+		let owner = owner.to_owned();
+		let ids = ids.to_vec();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						store
+							.abandon_unassigned_for_in(tx, parent, &owner, &ids)
+							.await
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 	pub(crate) async fn abandon_unassigned_for_in(
 		&self,
@@ -2514,24 +2641,39 @@ impl Store {
 		remote_run_fence: Option<(Uuid, i64)>,
 		abandon: &[Uuid],
 	) -> Result<(Task, aidash_domain::deliverable::Completion)> {
-		crate::apps::execution::models::subnode_journal::batch::transaction!(
-			&self.pool,
-			scope,
-			async |tx| {
-				self.complete_in(
-					tx,
-					id,
-					owner,
-					key,
-					completion,
-					publication,
-					remote_run_fence,
-					abandon,
+		let store = self.clone();
+		let scope = scope.clone();
+		let owner = owner.to_owned();
+		let key = key.to_owned();
+		let completion = completion.clone();
+		let abandon = abandon.to_vec();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				crate::apps::execution::models::subnode_journal::batch::transaction_with!(
+					outside,
+					&store.pool,
+					&scope,
+					async |tx| {
+						store
+							.complete_in(
+								tx,
+								id,
+								&owner,
+								&key,
+								&completion,
+								publication,
+								remote_run_fence,
+								&abandon,
+							)
+							.await
+					},
 				)
 				.await
-			},
-		)
+			})
+		})
 		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 	// Preserve the existing fenced store contract while sharing the caller authority transaction.
 	#[allow(clippy::too_many_arguments)]
@@ -2934,12 +3076,26 @@ impl Store {
 		key: Option<&str>,
 	) -> Result<Message> {
 		retry_publication(|| async {
-			let mut tx = self.pool.begin(scope).await?;
-			let message = self
-				.message_in(&mut tx, thread, sender, content, key)
-				.await?;
-			tx.commit().await?;
-			Ok(message)
+			let store = self.clone();
+			let scope = scope.clone();
+			let sender = sender.to_owned();
+			let content = content.to_owned();
+			let key = key.map(str::to_owned);
+			crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move {
+					store
+						.pool
+						.scoped_with(outside, &scope, async |tx| {
+							store
+								.message_in(tx, thread, &sender, &content, key.as_deref())
+								.await
+						})
+						.await
+				})
+			})
+			.await
+			.map_err(|_| Error::Conflict("node is draining".into()))?
+			.value
 		})
 		.await
 	}
@@ -3328,109 +3484,122 @@ impl Store {
 		run: &Run,
 		worker: Uuid,
 	) -> Result<bool> {
-		let mut tx = self.pool.begin(scope).await?;
-		// `FOR NO KEY UPDATE`, as `Run::hold_worker_lease`: only `pending` and
-		// `context` change, so `FOR KEY SHARE` readers need not wait (#1157).
-		let mut current: Run = {
-			let query_bind_1 = run.id;
-			aidash_server::database::query_as(
-				&reinhardt::query::Query::select()
-					.expr(reinhardt::query::Expr::col(
-						reinhardt::query::ColumnRef::Asterisk,
-					))
-					.from(reinhardt::query::Alias::new("task_executions"))
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id = ? AND lease_until > CURRENT_TIMESTAMP)".to_owned(),
-						vec![Expr::value(query_bind_1.to_owned()).into()],
-					))
-					.lock(reinhardt::query::LockType::NoKeyUpdate)
-					.to_string(reinhardt::query::PostgresQueryBuilder),
-			)
-			.fetch_optional(&mut *tx)
-			.await?
-		}
-		.ok_or_else(|| Error::Conflict("worker lease lost".into()))?;
-		if current.lease_owner != Some(worker)
-			|| current.phase() != crate::domain::RunPhase::ToolCall
-			|| current.control == crate::domain::RunControl::Cancelled
-			|| current.state.failure_delivery()
-		{
-			return Err(Error::Conflict("worker lease lost".into()));
-		}
-		let stale: bool = {
-			let query_bind_1 = run.id;
-			let query_bind_2 = run.observed_input_seq;
-			crate::database::native::query_scalar(
-				&reinhardt::query::Query::select()
-					.expr(SimpleExpr::CustomWithExpr(
-						"(EXISTS(SELECT 1 FROM run_inputs WHERE run_id = ? AND seq > ?))"
-							.to_owned(),
-						vec![
-							Expr::value(query_bind_1.to_owned()).into(),
-							Expr::value(query_bind_2.to_owned()).into(),
-						],
-					))
-					.to_string(reinhardt::query::PostgresQueryBuilder),
-			)
-			.scalar_one(&mut *tx)
-			.await?
-		};
-		if stale {
-			return Ok(false);
-		}
-		if run
-			.context
-			.final_completion
-			.as_deref()
-			.is_some_and(|answer| !answer.failed())
-			&& run.is_local(self.deployment.as_str())
-			&& crate::authorization::execution::conductor::work_queues::request_missing_pass(
-				self, &mut tx, run,
-			)
-			.await?
-		{
-			tx.commit().await?;
-			return Ok(false);
-		}
-		current.state.tool_mut()?.finalizing = true;
-		current.state.tool_mut()?.abandoning = run.state.tool()?.abandoning.clone();
-		current.context.final_completion = run.context.final_completion.clone();
-		let changed = {
-			let query_bind_1 = run.id;
-			let query_bind_2 = worker;
-			let query_bind_3 = current.stored_pending()?;
-			let mut update = reinhardt::query::Query::update();
-			update
-				.table(reinhardt::query::Alias::new("task_executions"))
-				.value_expr(
-					reinhardt::query::Alias::new("pending"),
-					SimpleExpr::CustomWithExpr(
-						"(?)".to_owned(),
-						vec![Expr::value(query_bind_3.to_owned()).into()],
-					),
-				);
-			update.value_expr(
-				Alias::new("context"),
-				Expr::value(serde_json::to_value(&current.context)?),
-			);
-			update.and_where(SimpleExpr::CustomWithExpr(
-				"(id = ? AND lease_owner = ? AND lease_until > CURRENT_TIMESTAMP)".to_owned(),
-				vec![
-					Expr::value(query_bind_1.to_owned()).into(),
-					Expr::value(query_bind_2.to_owned()).into(),
-				],
-			));
-			crate::database::native::query(
-				&update.to_string(reinhardt::query::PostgresQueryBuilder),
-			)
-			.execute(&mut *tx)
-			.await?
-		};
-		if changed.rows_affected() != 1 {
-			return Err(Error::Conflict("worker lease lost".into()));
-		}
-		tx.commit().await?;
-		Ok(true)
+		let store = self.clone();
+		let scope = scope.clone();
+		let run = run.clone();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						// `FOR NO KEY UPDATE`, as `Run::hold_worker_lease`: only `pending` and
+						// `context` change, so `FOR KEY SHARE` readers need not wait (#1157).
+						let mut current: Run = {
+							let query_bind_1 = run.id;
+							aidash_server::database::query_as(
+								&reinhardt::query::Query::select()
+									.expr(reinhardt::query::Expr::col(
+										reinhardt::query::ColumnRef::Asterisk,
+									))
+									.from(reinhardt::query::Alias::new("task_executions"))
+									.and_where(SimpleExpr::CustomWithExpr(
+										"(id = ? AND lease_until > CURRENT_TIMESTAMP)".to_owned(),
+										vec![Expr::value(query_bind_1.to_owned()).into()],
+									))
+									.lock(reinhardt::query::LockType::NoKeyUpdate)
+									.to_string(reinhardt::query::PostgresQueryBuilder),
+							)
+							.fetch_optional(&mut **tx)
+							.await?
+						}
+						.ok_or_else(|| Error::Conflict("worker lease lost".into()))?;
+						if current.lease_owner != Some(worker)
+							|| current.phase() != crate::domain::RunPhase::ToolCall
+							|| current.control == crate::domain::RunControl::Cancelled
+							|| current.state.failure_delivery()
+						{
+							return Err(Error::Conflict("worker lease lost".into()));
+						}
+						let stale: bool = {
+							let query_bind_1 = run.id;
+							let query_bind_2 = run.observed_input_seq;
+							crate::database::native::query_scalar(
+								&reinhardt::query::Query::select()
+									.expr(SimpleExpr::CustomWithExpr(
+										"(EXISTS(SELECT 1 FROM run_inputs WHERE run_id = ? AND seq > ?))"
+											.to_owned(),
+										vec![
+											Expr::value(query_bind_1.to_owned()).into(),
+											Expr::value(query_bind_2.to_owned()).into(),
+										],
+									))
+									.to_string(reinhardt::query::PostgresQueryBuilder),
+							)
+							.scalar_one(&mut **tx)
+							.await?
+						};
+						if stale {
+							return Ok(false);
+						}
+						if run
+							.context
+							.final_completion
+							.as_deref()
+							.is_some_and(|answer| !answer.failed())
+							&& run.is_local(store.deployment.as_str())
+							&& crate::authorization::execution::conductor::work_queues::request_missing_pass(
+								&store, tx, &run,
+							)
+							.await?
+						{
+							return Ok(false);
+						}
+						current.state.tool_mut()?.finalizing = true;
+						current.state.tool_mut()?.abandoning = run.state.tool()?.abandoning.clone();
+						current.context.final_completion = run.context.final_completion.clone();
+						let changed = {
+							let query_bind_1 = run.id;
+							let query_bind_2 = worker;
+							let query_bind_3 = current.stored_pending()?;
+							let mut update = reinhardt::query::Query::update();
+							update
+								.table(reinhardt::query::Alias::new("task_executions"))
+								.value_expr(
+									reinhardt::query::Alias::new("pending"),
+									SimpleExpr::CustomWithExpr(
+										"(?)".to_owned(),
+										vec![Expr::value(query_bind_3.to_owned()).into()],
+									),
+								);
+							update.value_expr(
+								Alias::new("context"),
+								Expr::value(serde_json::to_value(&current.context)?),
+							);
+							update.and_where(SimpleExpr::CustomWithExpr(
+								"(id = ? AND lease_owner = ? AND lease_until > CURRENT_TIMESTAMP)"
+									.to_owned(),
+								vec![
+									Expr::value(query_bind_1.to_owned()).into(),
+									Expr::value(query_bind_2.to_owned()).into(),
+								],
+							));
+							crate::database::native::query(
+								&update.to_string(reinhardt::query::PostgresQueryBuilder),
+							)
+							.execute(&mut **tx)
+							.await?
+						};
+						if changed.rows_affected() != 1 {
+							return Err(Error::Conflict("worker lease lost".into()));
+						}
+						Ok(true)
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 	/// Every local Run owns its message. Scoped authority also journals its read.
 	pub(crate) async fn message_from_run(
@@ -3443,35 +3612,54 @@ impl Store {
 		track_read: bool,
 	) -> Result<()> {
 		nonempty(content, "message")?;
-		let mut tx = self.pool.begin(scope).await?;
-		super::subnodes::require_writable(tx.as_mut(), run.thread_id).await?;
-		let audience = Self::resolve_run_audience(tx.as_mut(), Some(run.id), run.thread_id).await?;
-		let (message, inserted) = MessageRecord::publish_message_keyed(
-			tx.as_mut(),
-			crate::apps::workspaces::models::NewMessage {
-				thread: run.thread_id,
-				sender,
-				content,
-				key: Some(key),
-				publisher: Publisher::Run(run.id),
-				cause: None,
-			},
-			audience,
-		)
-		.await?;
-		if inserted && track_read {
-			self.record_output_in_to(
-				&mut tx,
-				Some(run.id),
-				run.thread_id,
-				"message",
-				message.id,
-				audience,
-			)
-			.await?;
-		}
-		tx.commit().await?;
-		Ok(())
+		let store = self.clone();
+		let scope = scope.clone();
+		let run = run.clone();
+		let sender = sender.to_owned();
+		let content = content.to_owned();
+		let key = key.to_owned();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						super::subnodes::require_writable(tx.as_mut(), run.thread_id).await?;
+						let audience =
+							Self::resolve_run_audience(tx.as_mut(), Some(run.id), run.thread_id)
+								.await?;
+						let (message, inserted) = MessageRecord::publish_message_keyed(
+							tx.as_mut(),
+							crate::apps::workspaces::models::NewMessage {
+								thread: run.thread_id,
+								sender: &sender,
+								content: &content,
+								key: Some(&key),
+								publisher: Publisher::Run(run.id),
+								cause: None,
+							},
+							audience,
+						)
+						.await?;
+						if inserted && track_read {
+							store
+								.record_output_in_to(
+									tx,
+									Some(run.id),
+									run.thread_id,
+									"message",
+									message.id,
+									audience,
+								)
+								.await?;
+						}
+						Ok(())
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 
 	pub(crate) async fn resolve_thread_audience(
@@ -3776,23 +3964,39 @@ impl Store {
 			.collect())
 	}
 	pub async fn lease_run(&self, worker: Uuid, seconds: i32) -> Result<Option<Run>> {
-		let scope = &TenancyScope::Deployment(DeploymentScopeReason::ActivationClaim);
-		let mut cursor = self.recovery_cursors.execution.lock().await;
-		let mut tx = crate::database::sweep::bounded(self.pool.begin(scope))
-			.await?
-			.into_executor()
-			.await?;
-		let run = Self::lease_run_in(
-			tx.as_mut(),
-			worker,
-			seconds,
-			None,
-			self.deployment.as_str(),
-			&mut cursor,
-			self.recovery_cursors.outage.holds_recoveries(seconds),
-		)
-		.await?;
-		tx.commit().await?;
+		let scope = TenancyScope::Deployment(DeploymentScopeReason::ActivationClaim);
+		let store = self.clone();
+		let mut cursor_guard = self.recovery_cursors.execution.lock().await;
+		let initial_cursor = *cursor_guard;
+		let holds_recoveries = self.recovery_cursors.outage.holds_recoveries(seconds);
+		let (next_cursor, run) =
+			crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move {
+					let mut cursor = initial_cursor;
+					let run = crate::database::sweep::bounded(store.pool.scoped_with(
+						outside,
+						&scope,
+						async |tx| {
+							Self::lease_run_in(
+								tx.as_mut(),
+								worker,
+								seconds,
+								None,
+								store.deployment.as_str(),
+								&mut cursor,
+								holds_recoveries,
+							)
+							.await
+						},
+					))
+					.await?;
+					Ok::<_, Error>((cursor, run))
+				})
+			})
+			.await
+			.map_err(|_| Error::Conflict("node is draining".into()))?
+			.value?;
+		*cursor_guard = next_cursor;
 		Ok(run)
 	}
 	pub async fn renew_lease(
@@ -3802,17 +4006,30 @@ impl Store {
 		worker: Uuid,
 		seconds: i32,
 	) -> Result<bool> {
+		let store = self.clone();
+		let scope = scope.clone();
 		// Housekeeping beside the step, which decides nothing from what it
 		// sees: a commit must not refuse it, or swallow the step's one Stale
 		// report (ADR 0153).
-		let (expired, renewed) = crate::database::visibility::exempt(async {
-			let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-			let expired = RunRecord::expired_lease(tx.as_mut(), id, worker).await?;
-			let renewed = RunRecord::renew(tx.as_mut(), id, worker, seconds).await?;
-			tx.commit().await?;
-			Ok::<_, Error>((expired, renewed))
-		})
-		.await?;
+		let (expired, renewed) =
+			crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move {
+					crate::database::visibility::exempt(store.pool.scoped_with(
+						outside,
+						&scope,
+						async |tx| {
+							let expired = RunRecord::expired_lease(tx.as_mut(), id, worker).await?;
+							let renewed =
+								RunRecord::renew(tx.as_mut(), id, worker, seconds).await?;
+							Ok((expired, renewed))
+						},
+					))
+					.await
+				})
+			})
+			.await
+			.map_err(|_| Error::Conflict("node is draining".into()))?
+			.value?;
 		if renewed && let Some(expired) = expired {
 			// Nobody took the Run while its lease had expired, so the worker
 			// keeps it and no Lease Recovery is charged (#786).
@@ -3830,11 +4047,22 @@ impl Store {
 		worker: Uuid,
 		lease_recoveries: u32,
 	) -> Result<bool> {
-		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		let charged =
-			RunRecord::charge_lease_recovery(tx.as_mut(), id, worker, lease_recoveries).await?;
-		tx.commit().await?;
-		Ok(charged)
+		let store = self.clone();
+		let scope = scope.clone();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						RunRecord::charge_lease_recovery(tx.as_mut(), id, worker, lease_recoveries)
+							.await
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 
 	pub async fn save_run(
@@ -3844,18 +4072,35 @@ impl Store {
 		worker: Uuid,
 		kind: &str,
 	) -> Result<Run> {
-		let mut tx = self.pool.begin(scope).await?;
-		let (saved, closed) = match self.save_run_in(&mut tx, run, worker, kind).await {
-			// The stale response's attempt closes as discarded once the save
-			// that would have accepted it is rolled back.
-			Err(Error::StaleInference) => {
-				tx.rollback().await?;
-				self.discard_stale_inference(scope, run.id, worker).await;
-				return Err(Error::StaleInference);
-			}
-			result => result?,
-		};
-		tx.commit().await?;
+		let store = self.clone();
+		let scope = scope.clone();
+		let run_cloned = run.clone();
+		let kind = kind.to_owned();
+		let (saved, closed) =
+			crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move {
+					match store
+						.pool
+						.scoped_with(outside, &scope, async |tx| {
+							store.save_run_in(tx, &run_cloned, worker, &kind).await
+						})
+						.await
+					{
+						// The stale response's attempt closes as discarded once the save
+						// that would have accepted it is rolled back.
+						Err(Error::StaleInference) => {
+							store
+								.discard_stale_inference(outside, &scope, run_cloned.id, worker)
+								.await;
+							Err(Error::StaleInference)
+						}
+						result => result,
+					}
+				})
+			})
+			.await
+			.map_err(|_| Error::Conflict("node is draining".into()))?
+			.value?;
 		if let Some(wait) = run.recovery.placement.as_ref()
 			&& saved.recovery.placement.is_none()
 		{
@@ -4065,10 +4310,21 @@ impl Store {
 		Ok((saved, closed))
 	}
 	pub async fn release_lease(&self, scope: &TenancyScope, id: Uuid, worker: Uuid) -> Result<()> {
-		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		RunRecord::release_worker(tx.as_mut(), id, worker).await?;
-		tx.commit().await?;
-		Ok(())
+		let store = self.clone();
+		let scope = scope.clone();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						RunRecord::release_worker(tx.as_mut(), id, worker).await
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 	pub(crate) async fn pause_for_execution(
 		&self,
@@ -4107,255 +4363,272 @@ impl Store {
 		run: &RunMetadata,
 		worker: Uuid,
 	) -> Result<()> {
-		let mut tx = self.pool.begin(scope).await?;
-		crate::transactions::gate::read_in(&mut tx).await?;
-		RunRecord::worker_context(tx.as_mut()).await?;
-		// A remote Run has no local Home Task. Its admitted-message
-		// fences remain the responsibility of the Home.
-		let local = if run.is_local(self.deployment.as_str()) {
-			let card = settlement::lock_card(&mut *tx, run.task_id).await?;
-			let task = finalization::task(&mut tx, run.task_id).await?;
-			if task.thread_id != run.thread_id {
-				return Err(Error::Conflict("worker lease lost".into()));
-			}
-			finalization::runs(&mut tx, task.id).await?;
-			Some((card, task))
-		} else {
-			None
-		};
-		let valid: Option<Uuid> = {
-			let query_bind_1 = run.id;
-			let query_bind_2 = worker;
-			crate::database::native::query_scalar(&reinhardt::query::Query::select()
-				.expr(reinhardt::query::SimpleExpr::from(
-					reinhardt::query::Expr::col(reinhardt::query::Alias::new("id")),
-				))
-				.from(reinhardt::query::Alias::new("task_executions"))
-				.and_where(SimpleExpr::CustomWithExpr("(id = ? AND lease_owner = ? AND lease_until > clock_timestamp() AND control = 'CANCELLED')".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into(), Expr::value(query_bind_2.to_owned()).into()]))
-				.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
-                .and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
-                .lock(reinhardt::query::LockType::Update)
-                .lock_behavior(reinhardt::query::LockBehavior::Nowait)
-				.to_string(reinhardt::query::PostgresQueryBuilder))
-		.scalar_optional(&mut *tx)
-		.await?
-		};
-		if valid.is_none() {
-			return Err(Error::Conflict("worker lease lost".into()));
-		}
-		// Before the first event below; see `lock_end`.
-		super::subnodes::lock_for_end(&mut tx, run.id).await?;
-		if let Some((_, task)) = &local
-			&& !task.status.is_terminal()
-		{
-			finalization::after_runs(&mut tx, task).await?;
-		}
-		HumanRequestRecord::close_for_run(tx.as_mut(), run.id).await?;
-		let saved: crate::domain::run_state::RawRun = crate::database::query_as(
-			&Query::select()
-				.column(reinhardt::query::ColumnRef::Asterisk)
-				.from(Alias::new("task_executions"))
-				.and_where(Expr::col("id").eq(Expr::value(run.id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_one(&mut *tx)
-		.await?;
-		if aidash_domain::federation::execution::settlement::has_saved_continuation(&saved) {
-			let captured: bool = crate::database::native::query_scalar(
-				&Query::select()
-					.expr(Expr::exists(
-						Query::select()
-							.expr(Expr::value(1_i32))
-							.from(Alias::new("node_cancellation_jobs"))
-							.and_where(Expr::col("kind").eq("run"))
-							.and_where(Expr::col("work_id").eq(Expr::value(run.id)))
-							.and_where(
-								Expr::col("tenant").in_subquery(
-									Query::select()
-										.column(Alias::new("tenant"))
-										.from(Alias::new("task_executions"))
-										.and_where(Expr::col("id").eq(Expr::value(run.id)))
-										.to_owned(),
-								),
+		let store = self.clone();
+		let scope = scope.clone();
+		let run_id = run.id;
+		let run = run.clone();
+		let closed = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						crate::transactions::gate::read_in(tx).await?;
+						RunRecord::worker_context(tx.as_mut()).await?;
+						// A remote Run has no local Home Task. Its admitted-message
+						// fences remain the responsibility of the Home.
+						let local = if run.is_local(store.deployment.as_str()) {
+							let card = settlement::lock_card(&mut **tx, run.task_id).await?;
+							let task = finalization::task(tx, run.task_id).await?;
+							if task.thread_id != run.thread_id {
+								return Err(Error::Conflict("worker lease lost".into()));
+							}
+							finalization::runs(tx, task.id).await?;
+							Some((card, task))
+						} else {
+							None
+						};
+						let valid: Option<Uuid> = {
+							let query_bind_1 = run.id;
+							let query_bind_2 = worker;
+							crate::database::native::query_scalar(&reinhardt::query::Query::select()
+								.expr(reinhardt::query::SimpleExpr::from(
+									reinhardt::query::Expr::col(reinhardt::query::Alias::new("id")),
+								))
+								.from(reinhardt::query::Alias::new("task_executions"))
+								.and_where(SimpleExpr::CustomWithExpr("(id = ? AND lease_owner = ? AND lease_until > clock_timestamp() AND control = 'CANCELLED')".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into(), Expr::value(query_bind_2.to_owned()).into()]))
+								.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+								.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
+								.lock(reinhardt::query::LockType::Update)
+								.lock_behavior(reinhardt::query::LockBehavior::Nowait)
+								.to_string(reinhardt::query::PostgresQueryBuilder))
+							.scalar_optional(&mut **tx)
+							.await?
+						};
+						if valid.is_none() {
+							return Err(Error::Conflict("worker lease lost".into()));
+						}
+						// Before the first event below; see `lock_end`.
+						super::subnodes::lock_for_end(tx, run.id).await?;
+						if let Some((_, task)) = &local
+							&& !task.status.is_terminal()
+						{
+							finalization::after_runs(tx, task).await?;
+						}
+						HumanRequestRecord::close_for_run(tx.as_mut(), run.id).await?;
+						let saved: crate::domain::run_state::RawRun = crate::database::query_as(
+							&Query::select()
+								.column(reinhardt::query::ColumnRef::Asterisk)
+								.from(Alias::new("task_executions"))
+								.and_where(Expr::col("id").eq(Expr::value(run.id)))
+								.to_string(PostgresQueryBuilder),
+						)
+						.fetch_one(&mut **tx)
+						.await?;
+						if aidash_domain::federation::execution::settlement::has_saved_continuation(&saved) {
+							let captured: bool = crate::database::native::query_scalar(
+								&Query::select()
+									.expr(Expr::exists(
+										Query::select()
+											.expr(Expr::value(1_i32))
+											.from(Alias::new("node_cancellation_jobs"))
+											.and_where(Expr::col("kind").eq("run"))
+											.and_where(Expr::col("work_id").eq(Expr::value(run.id)))
+											.and_where(
+												Expr::col("tenant").in_subquery(
+													Query::select()
+														.column(Alias::new("tenant"))
+														.from(Alias::new("task_executions"))
+														.and_where(Expr::col("id").eq(Expr::value(run.id)))
+														.to_owned(),
+												),
+											)
+											.to_owned(),
+									))
+									.to_string(PostgresQueryBuilder),
 							)
-							.to_owned(),
-					))
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_one(&mut *tx)
-			.await?;
-			if captured {
-				return Err(Error::Conflict(
-					"saved Node execution settlement is pending".into(),
-				));
-			}
-		}
-		let phase = if let Some((card, task)) = local {
-			let phase = match task.status {
-				crate::domain::TaskStatus::Completed => "COMPLETED",
-				crate::domain::TaskStatus::Failed => "FAILED",
-				_ => "CANCELLED",
-			};
-			if !matches!(
-				task.status,
-				crate::domain::TaskStatus::Completed
-					| crate::domain::TaskStatus::Failed
-					| crate::domain::TaskStatus::Cancelled
-					| crate::domain::TaskStatus::Abandoned
-			) {
-				let mut task: Task = {
-					let query_bind_1 = run.task_id;
-					aidash_server::database::query_as(
-						&reinhardt::query::Query::update()
-							.table(reinhardt::query::Alias::new("tasks"))
-							.value_expr(
-								reinhardt::query::Alias::new("status"),
-								reinhardt::query::Expr::cust("'CANCELLED'"),
-							)
-							.value_expr(
-								reinhardt::query::Alias::new("revision"),
-								reinhardt::query::Expr::cust("revision + 1"),
-							)
-							.and_where(SimpleExpr::CustomWithExpr(
-								"(id = ?)".to_owned(),
-								vec![Expr::value(query_bind_1.to_owned()).into()],
-							))
-							.returning_all()
-							.to_string(reinhardt::query::PostgresQueryBuilder),
-					)
-					.fetch_one(&mut *tx)
-					.await?
-				};
-				super::task_pods::stint::park_pending(&mut tx, &task).await?;
-				settlement::failed(
-					self,
-					&mut tx,
-					card,
-					&mut task,
-					Some(run.id),
-					Some("cancelled"),
-				)
-				.await?;
-				self.event(&mut tx, Some(run.thread_id), "task.updated", json!(task))
-					.await?;
-				self.propagate_item_terminal(&mut tx, &task).await?;
-			}
-			phase
-		} else {
-			"CANCELLED"
-		};
+							.scalar_one(&mut **tx)
+							.await?;
+							if captured {
+								return Err(Error::Conflict(
+									"saved Node execution settlement is pending".into(),
+								));
+							}
+						}
+						let phase = if let Some((card, task)) = local {
+							let phase = match task.status {
+								crate::domain::TaskStatus::Completed => "COMPLETED",
+								crate::domain::TaskStatus::Failed => "FAILED",
+								_ => "CANCELLED",
+							};
+							if !matches!(
+								task.status,
+								crate::domain::TaskStatus::Completed
+									| crate::domain::TaskStatus::Failed
+									| crate::domain::TaskStatus::Cancelled
+									| crate::domain::TaskStatus::Abandoned
+							) {
+								let mut task: Task = {
+									let query_bind_1 = run.task_id;
+									aidash_server::database::query_as(
+										&reinhardt::query::Query::update()
+											.table(reinhardt::query::Alias::new("tasks"))
+											.value_expr(
+												reinhardt::query::Alias::new("status"),
+												reinhardt::query::Expr::cust("'CANCELLED'"),
+											)
+											.value_expr(
+												reinhardt::query::Alias::new("revision"),
+												reinhardt::query::Expr::cust("revision + 1"),
+											)
+											.and_where(SimpleExpr::CustomWithExpr(
+												"(id = ?)".to_owned(),
+												vec![Expr::value(query_bind_1.to_owned()).into()],
+											))
+											.returning_all()
+											.to_string(reinhardt::query::PostgresQueryBuilder),
+									)
+									.fetch_one(&mut **tx)
+									.await?
+								};
+								super::task_pods::stint::park_pending(tx, &task).await?;
+								settlement::failed(
+									&store,
+									tx,
+									card,
+									&mut task,
+									Some(run.id),
+									Some("cancelled"),
+								)
+								.await?;
+								store
+									.event(tx, Some(run.thread_id), "task.updated", json!(task))
+									.await?;
+								store.propagate_item_terminal(tx, &task).await?;
+							}
+							phase
+						} else {
+							"CANCELLED"
+						};
 
-		{
-			let query_bind_1 = run.id;
-			let query_bind_2 = worker;
-			let query_bind_3 = phase;
-			let query_bind_4 = crate::domain::run_state::encode(
-				&if phase == "COMPLETED" {
-					RunState::Completed(TerminalState {})
-				} else {
-					RunState::Cancelled(TerminalState {})
-				},
-				&RecoveryState::default(),
-			)?;
-			let changed = crate::database::native::query(
-				&reinhardt::query::Query::update()
-					.table(reinhardt::query::Alias::new("task_executions"))
-					.value_expr(
-						reinhardt::query::Alias::new("phase"),
-						SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_3.to_owned()).into()],
-						),
-					)
-					.value_expr(
-						reinhardt::query::Alias::new("pending"),
-						SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_4.to_owned()).into()],
-						),
-					)
-					.value_expr(
-						reinhardt::query::Alias::new("error"),
-						reinhardt::query::Expr::cust("NULL"),
-					)
-					.value_expr(
-						reinhardt::query::Alias::new("revision"),
-						reinhardt::query::Expr::cust("revision + 1"),
-					)
-					.value_expr(
-						reinhardt::query::Alias::new("updated_at"),
-						reinhardt::query::Expr::cust("CURRENT_TIMESTAMP"),
-					)
-					.value_expr(
-						reinhardt::query::Alias::new("lease_owner"),
-						reinhardt::query::Expr::cust("NULL"),
-					)
-					.value_expr(
-						reinhardt::query::Alias::new("lease_until"),
-						reinhardt::query::Expr::cust("NULL"),
-					)
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id = ? AND lease_owner = ? AND lease_until > clock_timestamp() AND control = 'CANCELLED')".to_owned(),
-						vec![
-							Expr::value(query_bind_1.to_owned()).into(),
-							Expr::value(query_bind_2.to_owned()).into(),
-						],
-					))
-					.to_string(reinhardt::query::PostgresQueryBuilder),
-			)
-			.execute(&mut *tx)
-			.await?;
-			if changed.rows_affected() != 1 {
-				return Err(Error::Conflict("worker lease lost".into()));
-			}
-		};
-		let run_phase = match phase {
-			"COMPLETED" => RunPhase::Completed,
-			"FAILED" => RunPhase::Failed,
-			_ => RunPhase::Cancelled,
-		};
-		crate::authorization::execution::conductor::journal::record_run_ended_in(
-			&mut *tx,
-			run.id,
-			run.task_id,
-			run_phase,
-		)
-		.await?;
-		InvocationRecord::close_unrecorded(tx.as_mut(), run.id, false).await?;
-		self.run_event(
-			&mut tx,
-			run.id,
-			run.is_local(self.deployment.as_str())
-				.then_some(run.thread_id),
-			if phase == "CANCELLED" {
-				"execution.cancelled"
-			} else {
-				"execution.reconciled"
-			},
-			json!({"run_id":run.id,"task_id":run.task_id}),
-		)
-		.await?;
-		// A completed creator leaves its Subnodes in place (#1012).
-		if phase != "COMPLETED" {
-			self.subnode_control_in(
-				&mut tx,
-				run.id,
-				RunControlAction::Cancel,
-				ControlSource::System,
-				Some("creator_cancelled"),
-			)
-			.await?;
-		}
-		let closed = crate::apps::execution::repositories::inference::close_pending(
-			tx.as_mut(),
-			self.deployment.as_str(),
-			run.id,
-			None,
-		)
-		.await?;
-		tx.commit().await?;
+						{
+							let query_bind_1 = run.id;
+							let query_bind_2 = worker;
+							let query_bind_3 = phase;
+							let query_bind_4 = crate::domain::run_state::encode(
+								&if phase == "COMPLETED" {
+									RunState::Completed(TerminalState {})
+								} else {
+									RunState::Cancelled(TerminalState {})
+								},
+								&RecoveryState::default(),
+							)?;
+							let changed = crate::database::native::query(
+								&reinhardt::query::Query::update()
+									.table(reinhardt::query::Alias::new("task_executions"))
+									.value_expr(
+										reinhardt::query::Alias::new("phase"),
+										SimpleExpr::CustomWithExpr(
+											"(?)".to_owned(),
+											vec![Expr::value(query_bind_3.to_owned()).into()],
+										),
+									)
+									.value_expr(
+										reinhardt::query::Alias::new("pending"),
+										SimpleExpr::CustomWithExpr(
+											"(?)".to_owned(),
+											vec![Expr::value(query_bind_4.to_owned()).into()],
+										),
+									)
+									.value_expr(
+										reinhardt::query::Alias::new("error"),
+										reinhardt::query::Expr::cust("NULL"),
+									)
+									.value_expr(
+										reinhardt::query::Alias::new("revision"),
+										reinhardt::query::Expr::cust("revision + 1"),
+									)
+									.value_expr(
+										reinhardt::query::Alias::new("updated_at"),
+										reinhardt::query::Expr::cust("CURRENT_TIMESTAMP"),
+									)
+									.value_expr(
+										reinhardt::query::Alias::new("lease_owner"),
+										reinhardt::query::Expr::cust("NULL"),
+									)
+									.value_expr(
+										reinhardt::query::Alias::new("lease_until"),
+										reinhardt::query::Expr::cust("NULL"),
+									)
+									.and_where(SimpleExpr::CustomWithExpr(
+										"(id = ? AND lease_owner = ? AND lease_until > clock_timestamp() AND control = 'CANCELLED')".to_owned(),
+										vec![
+											Expr::value(query_bind_1.to_owned()).into(),
+											Expr::value(query_bind_2.to_owned()).into(),
+										],
+									))
+									.to_string(reinhardt::query::PostgresQueryBuilder),
+							)
+							.execute(&mut **tx)
+							.await?;
+							if changed.rows_affected() != 1 {
+								return Err(Error::Conflict("worker lease lost".into()));
+							}
+						};
+						let run_phase = match phase {
+							"COMPLETED" => RunPhase::Completed,
+							"FAILED" => RunPhase::Failed,
+							_ => RunPhase::Cancelled,
+						};
+						crate::authorization::execution::conductor::journal::record_run_ended_in(
+							&mut **tx,
+							run.id,
+							run.task_id,
+							run_phase,
+						)
+						.await?;
+						InvocationRecord::close_unrecorded(tx.as_mut(), run.id, false).await?;
+						store
+							.run_event(
+								tx,
+								run.id,
+								run.is_local(store.deployment.as_str())
+									.then_some(run.thread_id),
+								if phase == "CANCELLED" {
+									"execution.cancelled"
+								} else {
+									"execution.reconciled"
+								},
+								json!({"run_id":run.id,"task_id":run.task_id}),
+							)
+							.await?;
+						// A completed creator leaves its Subnodes in place (#1012).
+						if phase != "COMPLETED" {
+							store
+								.subnode_control_in(
+									tx,
+									run.id,
+									RunControlAction::Cancel,
+									ControlSource::System,
+									Some("creator_cancelled"),
+								)
+								.await?;
+						}
+						crate::apps::execution::repositories::inference::close_pending(
+							tx.as_mut(),
+							store.deployment.as_str(),
+							run.id,
+							None,
+						)
+						.await
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value?;
 		crate::apps::execution::repositories::inference::record_interruptions(&closed);
-		self.close_plugin_sessions_soon(run.id);
+		self.close_plugin_sessions_soon(run_id);
 		Ok(())
 	}
 
@@ -4400,12 +4673,22 @@ impl Store {
 		id: Uuid,
 		action: RunControlAction,
 	) -> Result<RunInspection> {
-		let run = crate::apps::execution::models::subnode_journal::batch::transaction!(
-			&self.pool,
-			scope,
-			async |tx| self.control_in(tx, id, action).await,
-		)
-		.await?;
+		let store = self.clone();
+		let scope = scope.clone();
+		let run = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				crate::apps::execution::models::subnode_journal::batch::transaction_with!(
+					outside,
+					&store.pool,
+					&scope,
+					async |tx| store.control_in(tx, id, action).await,
+				)
+				.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value?;
 		self.run_control_committed(run.id, run.control);
 		Ok(run)
 	}
@@ -4697,17 +4980,32 @@ impl Store {
 		prompt: &str,
 		key: &str,
 	) -> Result<HumanRequest> {
-		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		// Match a Subnode end, which locks the Subnode before its member Runs:
-		// take the Subnode's share lock first, then the Run. An ended Subnode
-		// therefore refuses as Forbidden ahead of the Run's own end.
-		super::subnodes::require_writable(tx.as_mut(), run.thread_id).await?;
-		HumanRequestRecord::require_active_run(tx.as_mut(), run.id).await?;
-		let request = self
-			.human_request_in(tx.as_mut(), run, kind, prompt, key)
-			.await?;
-		tx.commit().await?;
-		Ok(request)
+		let store = self.clone();
+		let scope = scope.clone();
+		let run = run.clone();
+		let kind = kind.to_owned();
+		let prompt = prompt.to_owned();
+		let key = key.to_owned();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						// Match a Subnode end, which locks the Subnode before its member Runs:
+						// take the Subnode's share lock first, then the Run. An ended Subnode
+						// therefore refuses as Forbidden ahead of the Run's own end.
+						super::subnodes::require_writable(tx.as_mut(), run.thread_id).await?;
+						HumanRequestRecord::require_active_run(tx.as_mut(), run.id).await?;
+						store
+							.human_request_in(tx.as_mut(), &run, &kind, &prompt, &key)
+							.await
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 
 	pub(crate) async fn cache_home_human(
@@ -4720,19 +5018,46 @@ impl Store {
 		if request.run_id != run.id || request.thread_id != run.thread_id {
 			return Err(Error::Forbidden);
 		}
-		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		let (cached, created) = HumanRequestRecord::admit_home(tx.as_mut(), request, key).await?;
-		human_interaction::validate_replay(&cached, run, &request.kind, &request.prompt)?;
-		if cached.id != request.id {
-			return Err(Error::Conflict(
-				"Home human request identity changed".into(),
-			));
-		}
-		if created {
-			event_records::append(tx.as_mut(), None, "human.requested", json!(request)).await?;
-		}
-		tx.commit().await?;
-		Ok(())
+		let store = self.clone();
+		let scope = scope.clone();
+		let run = run.clone();
+		let request = request.clone();
+		let key = key.to_owned();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						let (cached, created) =
+							HumanRequestRecord::admit_home(tx.as_mut(), &request, &key).await?;
+						human_interaction::validate_replay(
+							&cached,
+							&run,
+							&request.kind,
+							&request.prompt,
+						)?;
+						if cached.id != request.id {
+							return Err(Error::Conflict(
+								"Home human request identity changed".into(),
+							));
+						}
+						if created {
+							event_records::append(
+								tx.as_mut(),
+								None,
+								"human.requested",
+								json!(request),
+							)
+							.await?;
+						}
+						Ok(())
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 
 	pub(crate) async fn human_request_in(
@@ -4777,57 +5102,75 @@ impl Store {
 		key: &str,
 		prompt: &str,
 	) -> Result<()> {
-		let mut tx = self.pool.begin(scope).await?;
-		let h = self
-			.human_request_sqlx_in(
-				&mut tx,
-				run,
-				"CONFIRMATION",
-				prompt,
-				&format!("{key}:reconcile"),
-			)
-			.await?;
-		run.state = RunState::Waiting(Box::new(WaitingState::Reconciliation {
-			request_id: h.id,
-			key: key.into(),
-			resume: Box::new(run.state.tool()?.clone()),
-		}));
-		let changed = {
-			let query_bind_1 = run.id;
-			let query_bind_2 = worker;
-			let query_bind_3 = run.stored_pending()?;
-			crate::database::native::query(
-				&reinhardt::query::Query::update()
-					.table(reinhardt::query::Alias::new("task_executions"))
-					.value_expr(
-						reinhardt::query::Alias::new("pending"),
-						SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_3.to_owned()).into()],
-						),
-					)
-					.value_expr(
-						reinhardt::query::Alias::new("phase"),
-						reinhardt::query::Expr::cust("'WAITING'"),
-					)
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id = ? AND lease_owner = ? AND lease_until > CURRENT_TIMESTAMP)"
-							.to_owned(),
-						vec![
-							Expr::value(query_bind_1.to_owned()).into(),
-							Expr::value(query_bind_2.to_owned()).into(),
-						],
-					))
-					.to_string(reinhardt::query::PostgresQueryBuilder),
-			)
-			.execute(&mut *tx)
-			.await?
-		}
-		.rows_affected();
-		if changed != 1 {
-			return Err(Error::Conflict("worker lease lost".into()));
-		}
-		tx.commit().await?;
+		let store = self.clone();
+		let scope = scope.clone();
+		let mut run_owned = run.clone();
+		let key = key.to_owned();
+		let prompt = prompt.to_owned();
+		let updated = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						let h = store
+							.human_request_sqlx_in(
+								tx,
+								&run_owned,
+								"CONFIRMATION",
+								&prompt,
+								&format!("{key}:reconcile"),
+							)
+							.await?;
+						run_owned.state =
+							RunState::Waiting(Box::new(WaitingState::Reconciliation {
+								request_id: h.id,
+								key,
+								resume: Box::new(run_owned.state.tool()?.clone()),
+							}));
+						let changed = {
+							let query_bind_1 = run_owned.id;
+							let query_bind_2 = worker;
+							let query_bind_3 = run_owned.stored_pending()?;
+							crate::database::native::query(
+								&reinhardt::query::Query::update()
+									.table(reinhardt::query::Alias::new("task_executions"))
+									.value_expr(
+										reinhardt::query::Alias::new("pending"),
+										SimpleExpr::CustomWithExpr(
+											"(?)".to_owned(),
+											vec![Expr::value(query_bind_3.to_owned()).into()],
+										),
+									)
+									.value_expr(
+										reinhardt::query::Alias::new("phase"),
+										reinhardt::query::Expr::cust("'WAITING'"),
+									)
+									.and_where(SimpleExpr::CustomWithExpr(
+										"(id = ? AND lease_owner = ? AND lease_until > CURRENT_TIMESTAMP)"
+											.to_owned(),
+										vec![
+											Expr::value(query_bind_1.to_owned()).into(),
+											Expr::value(query_bind_2.to_owned()).into(),
+										],
+									))
+									.to_string(reinhardt::query::PostgresQueryBuilder),
+							)
+							.execute(&mut **tx)
+							.await?
+						}
+						.rows_affected();
+						if changed != 1 {
+							return Err(Error::Conflict("worker lease lost".into()));
+						}
+						Ok(run_owned)
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value?;
+		*run = updated;
 		Ok(())
 	}
 
@@ -4836,12 +5179,23 @@ impl Store {
 		scope: &TenancyScope,
 		id: Uuid,
 	) -> Result<HumanRequest> {
-		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		let request = HumanRequestRecord::read_in(tx.as_mut(), id, false)
-			.await?
-			.ok_or_else(|| Error::NotFound("human request".into()))?;
-		tx.commit().await?;
-		Ok(request)
+		let store = self.clone();
+		let scope = scope.clone();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						HumanRequestRecord::read_in(tx.as_mut(), id, false)
+							.await?
+							.ok_or_else(|| Error::NotFound("human request".into()))
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 
 	pub async fn answer(
@@ -4850,10 +5204,21 @@ impl Store {
 		id: Uuid,
 		response: Value,
 	) -> Result<HumanRequest> {
-		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		let request = self.answer_in(tx.as_mut(), id, response, "human").await?;
-		tx.commit().await?;
-		Ok(request)
+		let store = self.clone();
+		let scope = scope.clone();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						store.answer_in(tx.as_mut(), id, response, "human").await
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 
 	/// Answer a request on the Run's own behalf, recorded as `system`.
@@ -4863,10 +5228,21 @@ impl Store {
 		id: Uuid,
 		response: Value,
 	) -> Result<HumanRequest> {
-		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		let request = self.answer_in(tx.as_mut(), id, response, "system").await?;
-		tx.commit().await?;
-		Ok(request)
+		let store = self.clone();
+		let scope = scope.clone();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						store.answer_in(tx.as_mut(), id, response, "system").await
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 
 	pub(crate) async fn answer_in(
@@ -4925,62 +5301,89 @@ impl Store {
 		input: &Value,
 		replay_safe: bool,
 	) -> Result<Invocation> {
-		let mut tx = self.pool.begin(scope).await?;
-		// An acknowledged MCP input continues the already admitted logical
-		// call. New user input is consumed after it finishes, as for a live call.
-		let continuation = matches!(tool, "mcp.round" | "mcp.sampling")
-			&& run
-				.state
-				.tool()
-				.ok()
-				.and_then(|state| state.mcp.as_ref())
-				.is_some_and(|checkpoint| {
-					checkpoint.input.is_some()
-						&& key.starts_with(&format!("{}:mcp:", checkpoint.key))
-				});
-		// A recovered send also retains its admission across newer user input.
-		// The checkpoint alone cannot grant that exemption: a newly prepared
-		// send is persisted together with its first journal row below.
-		let sent = tool == "mcp.round"
-			&& run
-				.state
-				.tool()
-				.ok()
-				.and_then(|state| state.mcp.as_ref())
-				.and_then(|checkpoint| checkpoint.sent.as_ref())
-				.is_some_and(|sent| sent.key == key && sent.input == *input);
-		let admitted_send = if !continuation && sent {
-			crate::database::native::query_scalar::<bool>(
-				&Query::select()
-					.expr(Expr::value(true))
-					.from(Alias::new("invocations"))
-					.and_where(Expr::col(Alias::new("idempotency_key")).eq(Expr::value(key)))
-					.and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(run.id)))
-					.and_where(Expr::col(Alias::new("tool")).eq(Expr::value(tool)))
-					.and_where(Expr::col(Alias::new("input")).eq(Expr::value(input.clone())))
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_optional(&mut *tx)
-			.await?
-			.unwrap_or(false)
-		} else {
-			false
-		};
-		if !continuation && !admitted_send {
-			RunRecord::ensure_response_current(
-				tx.as_mut(),
-				run.id,
-				worker,
-				run.included_input_seq(),
-			)
-			.await?;
-		}
-		self.persist_tool_input_in(&mut tx, run, worker).await?;
-		let (invocation, _) = self
-			.start_invocation_in(&mut tx, run, key, tool, input, replay_safe)
-			.await?;
-		tx.commit().await?;
-		Ok(invocation)
+		let store = self.clone();
+		let scope = scope.clone();
+		let run = run.clone();
+		let key = key.to_owned();
+		let tool = tool.to_owned();
+		let input = input.clone();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						// An acknowledged MCP input continues the already admitted logical
+						// call. New user input is consumed after it finishes, as for a live call.
+						let continuation = matches!(tool.as_str(), "mcp.round" | "mcp.sampling")
+							&& run
+								.state
+								.tool()
+								.ok()
+								.and_then(|state| state.mcp.as_ref())
+								.is_some_and(|checkpoint| {
+									checkpoint.input.is_some()
+										&& key.starts_with(&format!("{}:mcp:", checkpoint.key))
+								});
+						// A recovered send also retains its admission across newer user input.
+						// The checkpoint alone cannot grant that exemption: a newly prepared
+						// send is persisted together with its first journal row below.
+						let sent = tool == "mcp.round"
+							&& run
+								.state
+								.tool()
+								.ok()
+								.and_then(|state| state.mcp.as_ref())
+								.and_then(|checkpoint| checkpoint.sent.as_ref())
+								.is_some_and(|sent| sent.key == key && sent.input == input);
+						let admitted_send = if !continuation && sent {
+							crate::database::native::query_scalar::<bool>(
+								&Query::select()
+									.expr(Expr::value(true))
+									.from(Alias::new("invocations"))
+									.and_where(
+										Expr::col(Alias::new("idempotency_key"))
+											.eq(Expr::value(key.as_str())),
+									)
+									.and_where(
+										Expr::col(Alias::new("run_id")).eq(Expr::value(run.id)),
+									)
+									.and_where(
+										Expr::col(Alias::new("tool"))
+											.eq(Expr::value(tool.as_str())),
+									)
+									.and_where(
+										Expr::col(Alias::new("input"))
+											.eq(Expr::value(input.clone())),
+									)
+									.to_string(PostgresQueryBuilder),
+							)
+							.scalar_optional(&mut **tx)
+							.await?
+							.unwrap_or(false)
+						} else {
+							false
+						};
+						if !continuation && !admitted_send {
+							RunRecord::ensure_response_current(
+								tx.as_mut(),
+								run.id,
+								worker,
+								run.included_input_seq(),
+							)
+							.await?;
+						}
+						store.persist_tool_input_in(tx, &run, worker).await?;
+						let (invocation, _) = store
+							.start_invocation_in(tx, &run, &key, &tool, &input, replay_safe)
+							.await?;
+						Ok(invocation)
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 	/// Admit a Tool Batch in one transaction: the Run, whose ToolCall state
 	/// records the batch end, and a STARTED row for every replay-safe call.
@@ -4991,19 +5394,42 @@ impl Store {
 		worker: Uuid,
 		calls: &[(&str, &str, &Value)],
 	) -> Result<Vec<(Invocation, bool)>> {
-		let mut tx = self.pool.begin(scope).await?;
-		RunRecord::ensure_response_current(tx.as_mut(), run.id, worker, run.included_input_seq())
-			.await?;
-		self.persist_tool_input_in(&mut tx, run, worker).await?;
-		let mut invocations = Vec::with_capacity(calls.len());
-		for (key, tool, input) in calls {
-			invocations.push(
-				self.start_invocation_in(&mut tx, run, key, tool, input, true)
-					.await?,
-			);
-		}
-		tx.commit().await?;
-		Ok(invocations)
+		let store = self.clone();
+		let scope = scope.clone();
+		let run = run.clone();
+		let calls: Vec<(String, String, Value)> = calls
+			.iter()
+			.map(|(key, tool, input)| ((*key).to_owned(), (*tool).to_owned(), (*input).clone()))
+			.collect();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						RunRecord::ensure_response_current(
+							tx.as_mut(),
+							run.id,
+							worker,
+							run.included_input_seq(),
+						)
+						.await?;
+						store.persist_tool_input_in(tx, &run, worker).await?;
+						let mut invocations = Vec::with_capacity(calls.len());
+						for (key, tool, input) in &calls {
+							invocations.push(
+								store
+									.start_invocation_in(tx, &run, key, tool, input, true)
+									.await?,
+							);
+						}
+						Ok(invocations)
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 	/// Records the Tenant Secret one tool call carried: its id, pinned version
 	/// and destination host. The value, headers and body are never recorded.
@@ -5013,45 +5439,59 @@ impl Store {
 		key: &str,
 		secret: &aidash_application::tenant_secrets::SecretRecord,
 	) -> Result<()> {
-		let mut tx = self.pool.begin(scope).await?;
-		let query_bind_1 = secret.id;
-		let query_bind_2 = secret.version.as_str();
-		let query_bind_3 = secret.host.as_str();
-		let query_bind_4 = key;
-		crate::database::native::query(
-			&Query::update()
-				.table(Alias::new("invocations"))
-				.value_expr(
-					Alias::new("tenant_secret_id"),
-					SimpleExpr::CustomWithExpr(
-						"(?)".to_owned(),
-						vec![Expr::value(query_bind_1).into()],
-					),
-				)
-				.value_expr(
-					Alias::new("tenant_secret_version"),
-					SimpleExpr::CustomWithExpr(
-						"(?)".to_owned(),
-						vec![Expr::value(query_bind_2.to_owned()).into()],
-					),
-				)
-				.value_expr(
-					Alias::new("tenant_secret_host"),
-					SimpleExpr::CustomWithExpr(
-						"(?)".to_owned(),
-						vec![Expr::value(query_bind_3.to_owned()).into()],
-					),
-				)
-				.and_where(SimpleExpr::CustomWithExpr(
-					"(idempotency_key = ?)".to_owned(),
-					vec![Expr::value(query_bind_4.to_owned()).into()],
-				))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await?;
-		tx.commit().await?;
-		Ok(())
+		let store = self.clone();
+		let scope = scope.clone();
+		let key = key.to_owned();
+		let secret = secret.clone();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						let query_bind_1 = secret.id;
+						let query_bind_2 = secret.version.as_str();
+						let query_bind_3 = secret.host.as_str();
+						let query_bind_4 = key.as_str();
+						crate::database::native::query(
+							&Query::update()
+								.table(Alias::new("invocations"))
+								.value_expr(
+									Alias::new("tenant_secret_id"),
+									SimpleExpr::CustomWithExpr(
+										"(?)".to_owned(),
+										vec![Expr::value(query_bind_1).into()],
+									),
+								)
+								.value_expr(
+									Alias::new("tenant_secret_version"),
+									SimpleExpr::CustomWithExpr(
+										"(?)".to_owned(),
+										vec![Expr::value(query_bind_2.to_owned()).into()],
+									),
+								)
+								.value_expr(
+									Alias::new("tenant_secret_host"),
+									SimpleExpr::CustomWithExpr(
+										"(?)".to_owned(),
+										vec![Expr::value(query_bind_3.to_owned()).into()],
+									),
+								)
+								.and_where(SimpleExpr::CustomWithExpr(
+									"(idempotency_key = ?)".to_owned(),
+									vec![Expr::value(query_bind_4.to_owned()).into()],
+								))
+								.to_string(PostgresQueryBuilder),
+						)
+						.execute(&mut **tx)
+						.await?;
+						Ok(())
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 	/// The transport proved no operation executed. Save that fact under the
 	/// worker lease and remove only this attempt's unfinished admission.
@@ -5062,19 +5502,36 @@ impl Store {
 		worker: Uuid,
 		key: &str,
 	) -> Result<()> {
-		let mut tx = self.pool.begin(scope).await?;
-		self.persist_tool_input_in(&mut tx, run, worker).await?;
-		let query = Query::delete()
-			.from_table(Alias::new("invocations"))
-			.and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(run.id)))
-			.and_where(Expr::col(Alias::new("idempotency_key")).eq(Expr::value(key)))
-			.and_where(Expr::col(Alias::new("status")).eq(Expr::value("STARTED")))
-			.to_string(PostgresQueryBuilder);
-		crate::database::native::query(&query)
-			.execute(&mut *tx)
-			.await?;
-		tx.commit().await?;
-		Ok(())
+		let store = self.clone();
+		let scope = scope.clone();
+		let run = run.clone();
+		let key = key.to_owned();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						store.persist_tool_input_in(tx, &run, worker).await?;
+						let query = Query::delete()
+							.from_table(Alias::new("invocations"))
+							.and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(run.id)))
+							.and_where(
+								Expr::col(Alias::new("idempotency_key"))
+									.eq(Expr::value(key.as_str())),
+							)
+							.and_where(Expr::col(Alias::new("status")).eq(Expr::value("STARTED")))
+							.to_string(PostgresQueryBuilder);
+						crate::database::native::query(&query)
+							.execute(&mut **tx)
+							.await?;
+						Ok(())
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 
 	/// Record only the connection id; the token remains in the owner's Store.
@@ -5084,17 +5541,34 @@ impl Store {
 		key: &str,
 		connection: &aidash_application::tenant_secrets::ConnectionRecord,
 	) -> Result<()> {
-		let mut tx = self.pool.begin(scope).await?;
-		let query = Query::update()
-			.table(Alias::new("invocations"))
-			.value(Alias::new("connection_id"), connection.id)
-			.and_where(Expr::col(Alias::new("idempotency_key")).eq(Expr::value(key)))
-			.to_string(PostgresQueryBuilder);
-		crate::database::native::query(&query)
-			.execute(&mut *tx)
-			.await?;
-		tx.commit().await?;
-		Ok(())
+		let store = self.clone();
+		let scope = scope.clone();
+		let key = key.to_owned();
+		let connection = connection.clone();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						let query = Query::update()
+							.table(Alias::new("invocations"))
+							.value(Alias::new("connection_id"), connection.id)
+							.and_where(
+								Expr::col(Alias::new("idempotency_key"))
+									.eq(Expr::value(key.as_str())),
+							)
+							.to_string(PostgresQueryBuilder);
+						crate::database::native::query(&query)
+							.execute(&mut **tx)
+							.await?;
+						Ok(())
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 
 	async fn persist_tool_input_in(
@@ -5319,32 +5793,51 @@ impl Store {
 		worker: Uuid,
 		key: &str,
 	) -> Result<u32> {
-		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		if !RunRecord::hold_worker_lease(tx.as_mut(), run.id, worker).await? {
-			return Err(Error::Conflict(
-				"worker lease lost while recording tool delivery".into(),
-			));
-		}
-		let count: i32 = crate::database::native::query_scalar(
-			&Query::update()
-				.table(Alias::new("invocations"))
-				.value_expr(
-					Alias::new("delivery_failures"),
-					Expr::col(Alias::new("delivery_failures")).add(Expr::value(1_i32)),
-				)
-				.value(Alias::new("delivery_pending"), true)
-				.and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(run.id)))
-				.and_where(Expr::col(Alias::new("idempotency_key")).eq(Expr::value(key)))
-				.and_where(Expr::col(Alias::new("status")).eq(Expr::value("STARTED")))
-				.returning([Alias::new("delivery_failures")])
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_one(tx.as_mut())
-		.await?;
-		let count = u32::try_from(count)
-			.map_err(|_| Error::Conflict("invalid tool delivery count".into()))?;
-		tx.commit().await?;
-		Ok(count)
+		let store = self.clone();
+		let scope = scope.clone();
+		let run = run.clone();
+		let key = key.to_owned();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						if !RunRecord::hold_worker_lease(tx.as_mut(), run.id, worker).await? {
+							return Err(Error::Conflict(
+								"worker lease lost while recording tool delivery".into(),
+							));
+						}
+						let count: i32 = crate::database::native::query_scalar(
+							&Query::update()
+								.table(Alias::new("invocations"))
+								.value_expr(
+									Alias::new("delivery_failures"),
+									Expr::col(Alias::new("delivery_failures"))
+										.add(Expr::value(1_i32)),
+								)
+								.value(Alias::new("delivery_pending"), true)
+								.and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(run.id)))
+								.and_where(
+									Expr::col(Alias::new("idempotency_key"))
+										.eq(Expr::value(key.as_str())),
+								)
+								.and_where(
+									Expr::col(Alias::new("status")).eq(Expr::value("STARTED")),
+								)
+								.returning([Alias::new("delivery_failures")])
+								.to_string(PostgresQueryBuilder),
+						)
+						.scalar_one(tx.as_mut())
+						.await?;
+						u32::try_from(count)
+							.map_err(|_| Error::Conflict("invalid tool delivery count".into()))
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 	/// Record that an authority check refused a replay-safe call and paused the Run. Only a
 	/// `STARTED` row changes, and resuming starts it again.
@@ -5368,24 +5861,40 @@ impl Store {
 		undispatched: &[&str],
 		refusal: &aidash_domain::tool::AuthorityRefusal,
 	) -> Result<()> {
-		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		if !RunRecord::hold_worker_lease(tx.as_mut(), run.id, worker).await? {
-			return Err(Error::Conflict(
-				"worker lease lost while recording tool refusal".into(),
-			));
-		}
-		let refused = json!({"error":{"kind":"authority_refused","message":refusal.to_string()}});
-		let sibling = json!({"error":{"kind":"batch_admission_paused"}});
-		for &key in undispatched {
-			let result = if key == refused_key {
-				&refused
-			} else {
-				&sibling
-			};
-			InvocationRecord::refuse(tx.as_mut(), run.id, key, result).await?;
-		}
-		tx.commit().await?;
-		Ok(())
+		let store = self.clone();
+		let scope = scope.clone();
+		let run = run.clone();
+		let refused_key = refused_key.to_owned();
+		let undispatched: Vec<String> = undispatched.iter().map(|key| (*key).to_owned()).collect();
+		let refusal = refusal.clone();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						if !RunRecord::hold_worker_lease(tx.as_mut(), run.id, worker).await? {
+							return Err(Error::Conflict(
+								"worker lease lost while recording tool refusal".into(),
+							));
+						}
+						let refused = json!({"error":{"kind":"authority_refused","message":refusal.to_string()}});
+						let sibling = json!({"error":{"kind":"batch_admission_paused"}});
+						for key in &undispatched {
+							let result = if key == &refused_key {
+								&refused
+							} else {
+								&sibling
+							};
+							InvocationRecord::refuse(tx.as_mut(), run.id, key, result).await?;
+						}
+						Ok(())
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 	pub async fn invocation_answer_lost(
 		&self,
@@ -5394,30 +5903,49 @@ impl Store {
 		worker: Uuid,
 		key: &str,
 	) -> Result<()> {
-		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		if !RunRecord::hold_worker_lease(tx.as_mut(), run.id, worker).await? {
-			return Err(Error::Conflict(
-				"worker lease lost while recording lost tool answer".into(),
-			));
-		}
-		let changed = crate::database::native::query(
-			&Query::update()
-				.table(Alias::new("invocations"))
-				.value(Alias::new("uncertain_reason"), "answer_lost")
-				.value(Alias::new("delivery_pending"), false)
-				.and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(run.id)))
-				.and_where(Expr::col(Alias::new("idempotency_key")).eq(Expr::value(key)))
-				.and_where(Expr::col(Alias::new("status")).eq(Expr::value("STARTED")))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(tx.as_mut())
-		.await?
-		.rows_affected();
-		if changed != 1 {
-			return Err(Error::Conflict("tool invocation is not started".into()));
-		}
-		tx.commit().await?;
-		Ok(())
+		let store = self.clone();
+		let scope = scope.clone();
+		let run = run.clone();
+		let key = key.to_owned();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						if !RunRecord::hold_worker_lease(tx.as_mut(), run.id, worker).await? {
+							return Err(Error::Conflict(
+								"worker lease lost while recording lost tool answer".into(),
+							));
+						}
+						let changed = crate::database::native::query(
+							&Query::update()
+								.table(Alias::new("invocations"))
+								.value(Alias::new("uncertain_reason"), "answer_lost")
+								.value(Alias::new("delivery_pending"), false)
+								.and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(run.id)))
+								.and_where(
+									Expr::col(Alias::new("idempotency_key"))
+										.eq(Expr::value(key.as_str())),
+								)
+								.and_where(
+									Expr::col(Alias::new("status")).eq(Expr::value("STARTED")),
+								)
+								.to_string(PostgresQueryBuilder),
+						)
+						.execute(tx.as_mut())
+						.await?
+						.rows_affected();
+						if changed != 1 {
+							return Err(Error::Conflict("tool invocation is not started".into()));
+						}
+						Ok(())
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 	pub async fn invocation_finish(
 		&self,
@@ -5443,33 +5971,56 @@ impl Store {
 		sampling: Option<aidash_domain::provider::progress::InferenceAttemptId>,
 		agent_refusal: bool,
 	) -> Result<Value> {
-		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		if !RunRecord::hold_worker_lease(tx.as_mut(), run.id, worker).await? {
-			return Err(Error::Conflict(
-				"worker lease lost while recording tool result".into(),
-			));
-		}
-		if InvocationRecord::complete(tx.as_mut(), run.id, key, result, agent_refusal).await? {
-			event_records::append_run(
-				tx.as_mut(),
-				run.id,
-				(run.is_local(self.deployment.as_str())).then_some(run.thread_id),
-				"tool.completed",
-				json!({"run_id":run.id,"idempotency_key":key,"result":result}),
-			)
-			.await?;
-		}
-		if let Some(attempt) = sampling {
-			super::inference::accept_sampling(
-				tx.as_mut(),
-				self.deployment.as_str(),
-				run.id,
-				attempt,
-			)
-			.await?;
-		}
-		tx.commit().await?;
-		Ok(result.clone())
+		let store = self.clone();
+		let scope = scope.clone();
+		let run = run.clone();
+		let key = key.to_owned();
+		let result = result.clone();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						if !RunRecord::hold_worker_lease(tx.as_mut(), run.id, worker).await? {
+							return Err(Error::Conflict(
+								"worker lease lost while recording tool result".into(),
+							));
+						}
+						if InvocationRecord::complete(
+							tx.as_mut(),
+							run.id,
+							&key,
+							&result,
+							agent_refusal,
+						)
+						.await?
+						{
+							event_records::append_run(
+								tx.as_mut(),
+								run.id,
+								(run.is_local(store.deployment.as_str())).then_some(run.thread_id),
+								"tool.completed",
+								json!({"run_id":run.id,"idempotency_key":key,"result":result}),
+							)
+							.await?;
+						}
+						if let Some(attempt) = sampling {
+							super::inference::accept_sampling(
+								tx.as_mut(),
+								store.deployment.as_str(),
+								run.id,
+								attempt,
+							)
+							.await?;
+						}
+						Ok(result)
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 	/// Send an eager Journal Query receipt acknowledgement outside any database transaction.
 	pub async fn acknowledge_journal_query(
@@ -5491,23 +6042,36 @@ impl Store {
 		worker: Uuid,
 		dispatch: &aidash_domain::provider::usage::UsageDispatch,
 	) -> Result<()> {
-		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		if !RunRecord::hold_worker_lease(tx.as_mut(), run.id, worker).await? {
-			return Err(Error::Conflict(
-				"worker lease lost before dispatching inference".into(),
-			));
-		}
-		// Every model call passes the Budgets that cover its Run (#1012).
-		let (gate, _) = crate::apps::identity::repositories::budgets::gate(
-			tx.as_mut(),
-			run.id,
-			chrono::Utc::now(),
-		)
-		.await?;
-		crate::apps::identity::repositories::budgets::admit(gate)?;
-		InferenceUsage::dispatch(tx.as_mut(), run.id, dispatch).await?;
-		tx.commit().await?;
-		Ok(())
+		let store = self.clone();
+		let scope = scope.clone();
+		let run = run.clone();
+		let dispatch = dispatch.clone();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						if !RunRecord::hold_worker_lease(tx.as_mut(), run.id, worker).await? {
+							return Err(Error::Conflict(
+								"worker lease lost before dispatching inference".into(),
+							));
+						}
+						// Every model call passes the Budgets that cover its Run (#1012).
+						let (gate, _) = crate::apps::identity::repositories::budgets::gate(
+							tx.as_mut(),
+							run.id,
+							chrono::Utc::now(),
+						)
+						.await?;
+						crate::apps::identity::repositories::budgets::admit(gate)?;
+						InferenceUsage::dispatch(tx.as_mut(), run.id, &dispatch).await
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 	/// Usage observed after a lost lease is still a provider fact, so completion
 	/// is not lease-fenced. It writes only a record that is still dispatched;
@@ -5519,18 +6083,32 @@ impl Store {
 		attempt: Uuid,
 		outcome: &aidash_domain::provider::usage::UsageOutcome,
 	) -> Result<bool> {
-		crate::apps::execution::models::subnode_journal::batch::transaction!(
-			&self.pool,
-			scope,
-			async |tx| {
-				let completed =
-					InferenceUsage::complete(&mut **tx, run.id, attempt, outcome).await?;
-				InferenceUsage::record_subnode_spend(self, &mut **tx, run.id, attempt, outcome)
-					.await?;
-				Ok(completed)
-			}
-		)
+		let store = self.clone();
+		let scope = scope.clone();
+		let run_id = run.id;
+		let outcome = outcome.clone();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				crate::apps::execution::models::subnode_journal::batch::transaction_with!(
+					outside,
+					&store.pool,
+					&scope,
+					async |tx| {
+						let completed =
+							InferenceUsage::complete(&mut **tx, run_id, attempt, &outcome).await?;
+						InferenceUsage::record_subnode_spend(
+							&store, &mut **tx, run_id, attempt, &outcome,
+						)
+						.await?;
+						Ok(completed)
+					}
+				)
+				.await
+			})
+		})
 		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 
 	pub(crate) async fn complete_model_call(
@@ -5541,26 +6119,41 @@ impl Store {
 		usage: &aidash_domain::provider::usage::UsageOutcome,
 		outcome: aidash_domain::model_call::Outcome,
 	) -> Result<()> {
-		crate::apps::execution::models::subnode_journal::batch::transaction!(
-			&self.pool,
-			scope,
-			async |tx| {
-				if InferenceUsage::complete(&mut **tx, run.id, attempt, usage).await?
-					&& let Some(call) =
-						InferenceUsage::model_call(&mut **tx, run.id, attempt).await?
-				{
-					super::model_calls::settle(
-						&mut **tx,
-						call,
-						Some(outcome),
-						super::model_calls::reported(usage),
-					)
-					.await?;
-				}
-				InferenceUsage::record_subnode_spend(self, &mut **tx, run.id, attempt, usage).await
-			}
-		)
+		let store = self.clone();
+		let scope = scope.clone();
+		let run_id = run.id;
+		let usage = usage.clone();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				crate::apps::execution::models::subnode_journal::batch::transaction_with!(
+					outside,
+					&store.pool,
+					&scope,
+					async |tx| {
+						if InferenceUsage::complete(&mut **tx, run_id, attempt, &usage).await?
+							&& let Some(call) =
+								InferenceUsage::model_call(&mut **tx, run_id, attempt).await?
+						{
+							super::model_calls::settle(
+								&mut **tx,
+								call,
+								Some(outcome),
+								super::model_calls::reported(&usage),
+							)
+							.await?;
+						}
+						InferenceUsage::record_subnode_spend(
+							&store, &mut **tx, run_id, attempt, &usage,
+						)
+						.await
+					}
+				)
+				.await
+			})
+		})
 		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 
 	/// The newest Deployment-wide calibration samples of one key (ADR 0017).
@@ -6396,96 +6989,142 @@ impl Store {
 		recovery_reason: Option<Value>,
 		refusal: Option<&aidash_domain::tool::AuthorityRefusal>,
 	) -> Result<()> {
+		let store = self.clone();
 		let run = run.into();
+		let reason = reason.to_owned();
+		let event_kind = event_kind.to_owned();
+		let refusal = refusal.cloned();
+		let scope = TenancyScope::Deployment(DeploymentScopeReason::ActivationClaim);
 		// Pausing a claimed Run is the worker's lease bookkeeping.
-		let mut tx = self
-			.pool
-			.begin(&TenancyScope::Deployment(
-				DeploymentScopeReason::ActivationClaim,
-			))
-			.await?;
-		// A person may decline a refused call only if it certainly did not run: it has no
-		// invocation row (the gate refused it first) or a `REFUSED` one. This is the one place
-		// that decides it; `STARTED` and `COMPLETED` rows record nothing.
-		let recovery_reason = match (recovery_reason, refusal) {
-			(None, Some(refusal)) => match self.declinable_pause(&mut tx, run.id, refusal).await? {
-				Some(paused) => {
-					if self
-						.standing_decline_in(&mut tx, run.id, worker, &paused)
-						.await?
-					{
-						let closed =
-							crate::apps::execution::repositories::inference::close_pending(
-								tx.as_mut(),
-								self.deployment.as_str(),
+		let closed = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						// A person may decline a refused call only if it certainly did not run: it has no
+						// invocation row (the gate refused it first) or a `REFUSED` one. This is the one place
+						// that decides it; `STARTED` and `COMPLETED` rows record nothing.
+						let recovery_reason = match (recovery_reason, refusal.as_ref()) {
+							(None, Some(refusal)) => {
+								match store.declinable_pause(tx, run.id, refusal).await? {
+									Some(paused) => {
+										if store
+											.standing_decline_in(tx, run.id, worker, &paused)
+											.await?
+										{
+											return crate::apps::execution::repositories::inference::close_pending(
+												tx.as_mut(),
+												store.deployment.as_str(),
+												run.id,
+												None,
+											)
+											.await;
+										}
+										Some(json!({"paused_call":paused}))
+									}
+									None => None,
+								}
+							}
+							(reason, _) => reason,
+						};
+						// Patch only the worker's diagnostics. Control and input processing
+						// may have changed unrelated pending fields since the worker read them.
+						let pending = match recovery_reason {
+							Some(fields) => SimpleExpr::CustomWithExpr(
+								"(CASE WHEN control='ACTIVE' THEN jsonb_set(pending, '{recovery}', COALESCE(pending->'recovery', '{}'::jsonb) || ?::jsonb, true) ELSE pending END)".to_owned(),
+								vec![Expr::value(fields).into()],
+							),
+							None => Expr::col("pending").into(),
+						};
+						let changed = {
+							let query_bind_1 = run.id;
+							let query_bind_2 = worker;
+							let query_bind_3 = reason.as_str();
+							crate::database::native::query(&reinhardt::query::Query::update()
+								.table(reinhardt::query::Alias::new("task_executions"))
+								.value_expr(reinhardt::query::Alias::new("pending"), pending)
+								.value_expr(
+									reinhardt::query::Alias::new("control"),
+									reinhardt::query::Expr::cust(
+										"CASE WHEN control = 'CANCELLED' THEN control ELSE 'PAUSED' END",
+									),
+								)
+								.value_expr(
+									reinhardt::query::Alias::new("error"),
+									SimpleExpr::CustomWithExpr(
+										"(CASE WHEN control = 'PAUSED' AND error IS DISTINCT FROM 'identity status unavailable' THEN error ELSE ? END)".to_owned(),
+										vec![Expr::value(query_bind_3.to_owned()).into()],
+									),
+								)
+								.value_expr(
+									reinhardt::query::Alias::new("revision"),
+									reinhardt::query::Expr::cust("revision + 1"),
+								)
+								.value_expr(
+									reinhardt::query::Alias::new("updated_at"),
+									reinhardt::query::Expr::cust("CURRENT_TIMESTAMP"),
+								)
+								.value_expr(
+									reinhardt::query::Alias::new("lease_owner"),
+									reinhardt::query::Expr::cust("NULL"),
+								)
+								.value_expr(
+									reinhardt::query::Alias::new("lease_until"),
+									reinhardt::query::Expr::cust("NULL"),
+								)
+								.and_where(SimpleExpr::CustomWithExpr(
+									"(id = ? AND lease_owner = ? AND lease_until > CURRENT_TIMESTAMP)".to_owned(),
+									vec![
+										Expr::value(query_bind_1.to_owned()).into(),
+										Expr::value(query_bind_2.to_owned()).into(),
+									],
+								))
+								.to_string(reinhardt::query::PostgresQueryBuilder))
+							.execute(&mut **tx)
+							.await?
+						}
+						.rows_affected();
+						if changed == 0 {
+							return Err(Error::Conflict("worker lease lost".into()));
+						}
+						super::outages::detach(tx.as_mut(), run.id).await?;
+						store
+							.run_event(
+								tx,
 								run.id,
-								None,
+								(run.is_local(store.deployment.as_str())).then_some(run.thread_id),
+								&event_kind,
+								// The tool and the check only; never what the call addressed.
+								match refusal.as_ref() {
+									Some(refusal) => {
+										let mut payload = serde_json::to_value(refusal)?;
+										// The call's key is offered only to someone who may decline it.
+										if let Some(fields) = payload.as_object_mut() {
+											fields.remove("call");
+										}
+										payload["run_id"] = json!(run.id);
+										payload["task_id"] = json!(run.task_id);
+										payload
+									}
+									None => json!({"run_id":run.id,"task_id":run.task_id}),
+								},
 							)
 							.await?;
-						tx.commit().await?;
-						crate::apps::execution::repositories::inference::record_interruptions(
-							&closed,
-						);
-						return Ok(());
-					}
-					Some(json!({"paused_call":paused}))
-				}
-				None => None,
-			},
-			(reason, _) => reason,
-		};
-		// Patch only the worker's diagnostics. Control and input processing
-		// may have changed unrelated pending fields since the worker read them.
-		let pending = match recovery_reason {
-			Some(fields) => SimpleExpr::CustomWithExpr(
-				"(CASE WHEN control='ACTIVE' THEN jsonb_set(pending, '{recovery}', COALESCE(pending->'recovery', '{}'::jsonb) || ?::jsonb, true) ELSE pending END)".to_owned(),
-				vec![Expr::value(fields).into()],
-			),
-			None => Expr::col("pending").into(),
-		};
-		let changed = { let query_bind_1 = run.id; let query_bind_2 = worker; let query_bind_3 = reason; crate::database::native::query(&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("task_executions")).value_expr(reinhardt::query::Alias::new("pending"), pending).value_expr(reinhardt::query::Alias::new("control"), reinhardt::query::Expr::cust(
-						"CASE WHEN control = 'CANCELLED' THEN control ELSE 'PAUSED' END",
-					)).value_expr(reinhardt::query::Alias::new("error"), SimpleExpr::CustomWithExpr("(CASE WHEN control = 'PAUSED' AND error IS DISTINCT FROM 'identity status unavailable' THEN error ELSE ? END)".to_owned(), vec![Expr::value(query_bind_3.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("revision"), reinhardt::query::Expr::cust("revision + 1")).value_expr(reinhardt::query::Alias::new("updated_at"), reinhardt::query::Expr::cust("CURRENT_TIMESTAMP")).value_expr(reinhardt::query::Alias::new("lease_owner"), reinhardt::query::Expr::cust("NULL")).value_expr(reinhardt::query::Alias::new("lease_until"), reinhardt::query::Expr::cust("NULL"))
-				.and_where(SimpleExpr::CustomWithExpr("(id = ? AND lease_owner = ? AND lease_until > CURRENT_TIMESTAMP)".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into(), Expr::value(query_bind_2.to_owned()).into()]))
-				.to_string(reinhardt::query::PostgresQueryBuilder))
-		.execute(&mut *tx)
-		.await? }
-		.rows_affected();
-		if changed == 0 {
-			return Err(Error::Conflict("worker lease lost".into()));
-		}
-		super::outages::detach(tx.as_mut(), run.id).await?;
-		self.run_event(
-			&mut tx,
-			run.id,
-			(run.is_local(self.deployment.as_str())).then_some(run.thread_id),
-			event_kind,
-			// The tool and the check only; never what the call addressed.
-			match refusal {
-				Some(refusal) => {
-					let mut payload = serde_json::to_value(refusal)?;
-					// The call's key is offered only to someone who may decline it.
-					if let Some(fields) = payload.as_object_mut() {
-						fields.remove("call");
-					}
-					payload["run_id"] = json!(run.id);
-					payload["task_id"] = json!(run.task_id);
-					payload
-				}
-				None => json!({"run_id":run.id,"task_id":run.task_id}),
-			},
-		)
-		.await?;
-		// Pausing releases the lease; the worker can no longer finish its attempt.
-		let closed = crate::apps::execution::repositories::inference::close_pending(
-			tx.as_mut(),
-			self.deployment.as_str(),
-			run.id,
-			None,
-		)
-		.await?;
-		tx.commit().await?;
+						// Pausing releases the lease; the worker can no longer finish its attempt.
+						crate::apps::execution::repositories::inference::close_pending(
+							tx.as_mut(),
+							store.deployment.as_str(),
+							run.id,
+							None,
+						)
+						.await
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value?;
 		crate::apps::execution::repositories::inference::record_interruptions(&closed);
 		Ok(())
 	}

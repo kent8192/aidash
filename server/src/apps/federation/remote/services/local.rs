@@ -446,8 +446,28 @@ async fn dispatch(
 			use crate::generation::foreign;
 			let input = input!(body, foreign::Reference);
 			match *operation {
-				"cancel" => respond(boxed(|| foreign::cancel_at(f, admitted, input)).await),
-				"describe" => respond(boxed(|| foreign::describe(f, admitted, input)).await),
+				"cancel" => respond(
+					boxed(|| async {
+						crate::database::provider_io::run_owner(
+							crate::database::provider_io::run_root(async |outside| {
+								foreign::cancel_at(outside, f, admitted, input).await
+							}),
+						)
+						.await
+					})
+					.await,
+				),
+				"describe" => respond(
+					boxed(|| async {
+						crate::database::provider_io::run_owner(
+							crate::database::provider_io::run_root(async |outside| {
+								foreign::describe(outside, f, admitted, input).await
+							}),
+						)
+						.await
+					})
+					.await,
+				),
 				_ => respond(boxed(|| foreign::prepare(f, admitted, input)).await),
 			}
 		}

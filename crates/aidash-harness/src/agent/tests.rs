@@ -1205,6 +1205,7 @@ impl ExecutionHome for Backend {
 	}
 	async fn response_message(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		token: Uuid,
 		input_sequence: i64,
 		key: &str,
@@ -1953,7 +1954,11 @@ impl ModelProvider for Backend {
 }
 #[async_trait]
 impl InferenceReservation for Backend {
-	async fn settle(self: Box<Self>, response: &ModelResponse) -> Result<()> {
+	async fn settle(
+		self: Box<Self>,
+		_: &mut aidash_application::OutsideTx,
+		response: &ModelResponse,
+	) -> Result<()> {
 		assert_eq!(response.usage_complete, !self.0.omit_output_usage);
 		self.record("reservation.settle");
 		Ok(())

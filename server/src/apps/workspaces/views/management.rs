@@ -33,7 +33,12 @@ pub async fn thread_list(
 	#[inject] actor: Actor,
 	Query(query): Query<crate::apps::execution::serializers::state::ThreadPageQuery>,
 ) -> ViewResult<Response> {
-	crate::http::json(service.thread_page(actor, query).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| service.thread_page(outside, actor, query).await,
+		))
+		.await,
+	)
 }
 
 #[post("/api/threads", name = "thread-create", auth = "protected")]

@@ -432,14 +432,25 @@ impl ExecutionHome for HarnessBackend {
 	async fn report(&self, _: &str, _: &str, _: Value) -> Result<()> {
 		Ok(())
 	}
-	async fn response_message(&self, _: Uuid, _: i64, _: &str, _: &str) -> Result<()> {
+	async fn response_message(
+		&self,
+		_: &mut aidash_application::OutsideTx,
+		_: Uuid,
+		_: i64,
+		_: &str,
+		_: &str,
+	) -> Result<()> {
 		Ok(())
 	}
 }
 
 #[async_trait]
 impl InferenceReservation for HarnessBackend {
-	async fn settle(self: Box<Self>, _: &ModelResponse) -> Result<()> {
+	async fn settle(
+		self: Box<Self>,
+		_: &mut aidash_application::OutsideTx,
+		_: &ModelResponse,
+	) -> Result<()> {
 		Ok(())
 	}
 	async fn abort(self: Box<Self>) -> Result<()> {

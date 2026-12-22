@@ -492,6 +492,7 @@ struct Allowance {
 impl Allowance {
 	async fn reserve(
 		self,
+		outside: &mut aidash_application::OutsideTx,
 		input: aidash_domain::semantic::EmbeddingInput<'_>,
 	) -> aidash_application::Result<Option<Box<dyn EmbeddingAllowance>>> {
 		let Self {
@@ -501,9 +502,16 @@ impl Allowance {
 			origin,
 		} = self;
 		Ok(
-			generation::reserve_approved(vec![approved], repository, thread, input, origin)
-				.await?
-				.map(|receipt| Box::new(receipt) as Box<dyn EmbeddingAllowance>),
+			generation::reserve_approved(
+				outside,
+				vec![approved],
+				repository,
+				thread,
+				input,
+				origin,
+			)
+			.await?
+			.map(|receipt| Box::new(receipt) as Box<dyn EmbeddingAllowance>),
 		)
 	}
 }
@@ -536,15 +544,14 @@ impl aidash_application::ports::semantic::embedding::PendingEmbedding for Embedd
 		} = *self;
 		let input = input.input();
 		crate::apps::knowledge::repositories::paid::run_reserved_index(
+			outside,
 			&store,
 			replacement,
-			async {
-				match allowance {
-					Some(allowance) => allowance.reserve(input).await,
-					None => Ok(None),
-				}
+			async |outside| match allowance {
+				Some(allowance) => allowance.reserve(outside, input).await,
+				None => Ok(None),
 			},
-			|dispatch, reservation| async move {
+			async |outside, dispatch, reservation| {
 				transport.embedding.dispatch = dispatch;
 				aidash_application::semantic::embedding::call_input(
 					outside,

@@ -886,6 +886,139 @@ impl Access {
 		})
 	}
 
+	/// Open an `Access` transaction (ordinary or exclusive) under `outside`
+	/// with a boxed `Send` future whose borrow ends at the closure boundary (ADR 0234).
+	pub(crate) fn scoped_boxed_exclusive<'o, T: Send + 'o>(
+		outside: &'o mut aidash_application::OutsideTx,
+		store: &Store,
+		identity: &SubjectIdentity,
+		exclusive: bool,
+		work: impl for<'a> FnOnce(&'a mut Self, Within<'a, 'o>) -> BoxFuture<'a, Result<T>> + Send + 'o,
+	) -> BoxFuture<'o, Result<T>> {
+		let setup_store = store.clone();
+		let setup_identity = identity.clone();
+		let operation: BoxFuture<'o, _> = Box::pin(async move {
+			let mut access =
+				match Self::begin_with_lock(&setup_store, &setup_identity, exclusive).await {
+					Ok(access) => access,
+					Err(error) => {
+						let disposed = !crate::database::native::is_unconfirmed_disposal(&error);
+						return (Err(error), disposed);
+					}
+				};
+			let outcome = work(&mut access, PhantomData).await;
+			access.settle(outcome).await
+		});
+		Box::pin(async move {
+			let (value, starts) = crate::database::native::with_disposal_fence(
+				outside,
+				if exclusive {
+					"Access::scoped_exclusive"
+				} else {
+					"Access::scoped"
+				},
+				async move || operation.await,
+			)
+			.await?;
+			if let Some(starts) = starts {
+				Box::pin(starts.after_commit(outside)).await;
+			}
+			Ok(value.expect("Access::scoped_boxed_exclusive always opens"))
+		})
+	}
+
+	/// Open an `Access` transaction (ordinary or Authority Change for `actions`)
+	/// under `outside` with a boxed `Send` future whose borrow ends at the closure
+	/// boundary (ADR 0234).
+	pub(crate) fn scoped_boxed_change<'o, T: Send + 'o>(
+		outside: &'o mut aidash_application::OutsideTx,
+		store: &Store,
+		identity: &SubjectIdentity,
+		actions: Option<&[&str]>,
+		work: impl for<'a> FnOnce(&'a mut Self, Within<'a, 'o>) -> BoxFuture<'a, Result<T>> + Send + 'o,
+	) -> BoxFuture<'o, Result<T>> {
+		let setup_store = store.clone();
+		let setup_identity = identity.clone();
+		let actions: Option<Vec<String>> =
+			actions.map(|items| items.iter().map(|item| (*item).to_owned()).collect());
+		let label = if actions.is_some() {
+			"Access::scoped_change"
+		} else {
+			"Access::scoped"
+		};
+		let operation: BoxFuture<'o, _> = Box::pin(async move {
+			let opened = match actions.as_deref() {
+				Some(actions) => {
+					let refs: Vec<&str> = actions.iter().map(String::as_str).collect();
+					Self::begin_change(&setup_store, &setup_identity, &refs).await
+				}
+				None => Self::begin_with_lock(&setup_store, &setup_identity, false).await,
+			};
+			let mut access = match opened {
+				Ok(access) => access,
+				Err(error) => {
+					let disposed = !crate::database::native::is_unconfirmed_disposal(&error);
+					return (Err(error), disposed);
+				}
+			};
+			let outcome = work(&mut access, PhantomData).await;
+			access.settle(outcome).await
+		});
+		Box::pin(async move {
+			let (value, starts) =
+				crate::database::native::with_disposal_fence(outside, label, async move || {
+					operation.await
+				})
+				.await?;
+			if let Some(starts) = starts {
+				Box::pin(starts.after_commit(outside)).await;
+			}
+			Ok(value.expect("Access::scoped_boxed_change always opens"))
+		})
+	}
+
+	/// Variant of [`Self::scoped`] matching [`Self::finish_deciding`]: a `false`
+	/// reached while a Node did not answer becomes `Error::NodeUnreachable` (#751).
+	pub(crate) async fn scoped_deciding(
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		identity: &SubjectIdentity,
+		work: impl for<'a> AsyncFnOnce(&'a mut Self) -> Result<bool>,
+	) -> Result<bool> {
+		let (value, starts) = crate::database::native::with_disposal_fence(
+			outside,
+			"Access::scoped_deciding",
+			async || {
+				let mut access = match Self::begin_with_lock(store, identity, false).await {
+					Ok(access) => access,
+					Err(error) => {
+						let disposed = !crate::database::native::is_unconfirmed_disposal(&error);
+						return (Err(error), disposed);
+					}
+				};
+				let outcome = work(&mut access).await;
+				let silent = match (&outcome, access.named(Error::Forbidden)) {
+					(Ok(false), Error::NodeUnreachable { node, .. }) => Some(node),
+					_ => None,
+				};
+				let (settled, disposed) = access.settle(outcome).await;
+				let settled = match (settled, silent) {
+					(Ok((Some(_), _)), Some(node)) => Err(Error::NodeUnreachable {
+						node,
+						after_effect: false,
+					}),
+					(other, _) => other,
+				};
+				(settled, disposed)
+			},
+		)
+		.await?;
+		if let Some(starts) = starts {
+			Box::pin(starts.after_commit(outside)).await;
+		}
+		Ok(value.expect("Access::scoped_deciding always opens"))
+	}
+
 	/// Variant of [`Self::scoped`] allowing a caller-supplied setup phase (for
 	/// example `access_for_run` binding a worker grant or proof mode) while
 	/// guaranteeing disposal and post-commit hook ordering on `outside`.

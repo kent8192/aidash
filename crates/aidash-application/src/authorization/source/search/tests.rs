@@ -5,8 +5,7 @@ use crate::{
 	ports::{
 		EmbeddingProvider, VectorIndex,
 		generation::dispatch::{
-			DispatchPreparation, DispatchVisibility, GenerationDispatchRepository,
-			GenerationDispatchSettlement,
+			DispatchVisibility, GenerationDispatchRepository, GenerationDispatchSettlement,
 		},
 		semantic::{
 			remote_journal::{JournalRepository, JournalScope},
@@ -46,8 +45,8 @@ impl GenerationDispatchRepository for NoEffects {
 	fn node_id(&self) -> &str {
 		"aidash://home"
 	}
-	async fn begin_preparation(&self) -> Result<Box<dyn DispatchPreparation>> {
-		panic!("unexpected begin_preparation effect in disclosure scenario")
+	async fn prepare(&self, _: &Input, _: &str, _: &str) -> Result<()> {
+		panic!("unexpected prepare effect in disclosure scenario")
 	}
 	async fn record(&self, _: Uuid) -> Result<Option<DispatchRecord>> {
 		panic!("unexpected record effect in disclosure scenario")

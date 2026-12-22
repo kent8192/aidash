@@ -166,10 +166,16 @@ async fn initialize_as(
 			)
 			.await?;
 			tx.commit().await?;
-			crate::apps::execution::repositories::task_pods::storage::pin_existing(
-				&store,
-				&config.scratch_policy.task_pods,
-			)
+			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+				async |outside| {
+					crate::apps::execution::repositories::task_pods::storage::pin_existing(
+						outside,
+						&store,
+						&config.scratch_policy.task_pods,
+					)
+					.await
+				},
+			))
 			.await?;
 			store
 		}
@@ -889,11 +895,15 @@ impl RuntimeTasks {
 					move |_| {
 						let store = store.clone();
 						async move {
-							if let Err(error) =
-								crate::apps::execution::repositories::task_pods::pool::reconcile(
-									&store,
-								)
-								.await
+							if let Err(error) = crate::database::provider_io::run_owner(
+								crate::database::provider_io::run_root(async |outside| {
+									crate::apps::execution::repositories::task_pods::pool::reconcile(
+										outside, &store,
+									)
+									.await
+								}),
+							)
+							.await
 							{
 								tracing::warn!(%error,"Task Pod warm pool reconciliation failed");
 							}
@@ -1011,11 +1021,15 @@ impl RuntimeTasks {
 							}
 						}
 						if serving
-							&& let Err(error) =
-								crate::apps::execution::repositories::live_previews::sweep(
-									&retention,
-								)
-								.await
+							&& let Err(error) = crate::database::provider_io::run_owner(
+								crate::database::provider_io::run_root(async |outside| {
+									crate::apps::execution::repositories::live_previews::sweep(
+										outside, &retention,
+									)
+									.await
+								}),
+							)
+							.await
 						{
 							tracing::warn!(%error, "Live preview sweep failed");
 						}

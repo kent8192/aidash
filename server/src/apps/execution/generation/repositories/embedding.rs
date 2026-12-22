@@ -14,10 +14,7 @@ use aidash_application::{
 	ports::{
 		catalog::CatalogScope,
 		generation::{
-			embedding::{
-				GenerationEmbeddingAuthority, GenerationEmbeddingRepository,
-				GenerationEmbeddingSession,
-			},
+			embedding::{GenerationEmbeddingAuthority, GenerationEmbeddingRepository},
 			publication::GenerationLive,
 		},
 	},
@@ -32,7 +29,6 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
 	Alias, ColumnRef, Expr, Order, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
@@ -129,28 +125,17 @@ pub(crate) struct NativeEmbeddingRepository {
 	pub scope: TenancyScope,
 	pub node_id: String,
 }
-struct Session {
-	transaction: Box<dyn TransactionExecutor>,
-}
 #[async_trait]
 impl GenerationEmbeddingRepository for NativeEmbeddingRepository {
 	fn node_id(&self) -> &str {
 		&self.node_id
 	}
-	async fn begin(&self) -> Result<Box<dyn GenerationEmbeddingSession>> {
-		Ok(Box::new(Session {
-			transaction: self.pool.begin(&self.scope).await?.into_executor().await?,
-		}))
-	}
-}
-#[async_trait]
-impl GenerationEmbeddingSession for Session {
-	async fn charge(&mut self, request: Uuid) -> Result<()> {
-		GenerationBudget::charge_embedding(self.transaction.as_mut(), request)
-			.await
-			.map_err(Into::into)
-	}
-	async fn reserve(&mut self, request: Uuid, attempt: &Attempt) -> Result<()> {
+	async fn reserve_all(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		requests: &[Uuid],
+		attempt: &Attempt,
+	) -> Result<()> {
 		let (purpose, run, entry) = match attempt.origin {
 			Origin::Query(run) => ("query", run, None),
 			Origin::Index(entry) => ("index", None, Some(entry)),
@@ -166,20 +151,36 @@ impl GenerationEmbeddingSession for Session {
 			provider: &attempt.provider,
 			request_bytes: attempt.request_bytes,
 		};
-		GenerationEmbeddingUsage::reserve(self.transaction.as_mut(), request, &usage)
+		self.pool
+			.scoped_with(outside, &self.scope, async |tx| {
+				for request in requests {
+					GenerationBudget::charge_embedding(tx.as_mut(), *request).await?;
+					GenerationEmbeddingUsage::reserve(tx.as_mut(), *request, &usage).await?;
+				}
+				Ok(())
+			})
 			.await
 			.map_err(Into::into)
 	}
-	async fn report(&mut self, request: Uuid, attempt: Uuid, reported: Option<i64>) -> Result<()> {
-		if let Some(tokens) = reported {
-			GenerationBudget::record_tokens(self.transaction.as_mut(), request, tokens).await?;
-		}
-		GenerationEmbeddingUsage::report(self.transaction.as_mut(), request, attempt, reported)
+	async fn report_all(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		requests: &[Uuid],
+		attempt: Uuid,
+		reported: Option<i64>,
+	) -> Result<()> {
+		self.pool
+			.scoped_with(outside, &self.scope, async |tx| {
+				for request in requests {
+					if let Some(tokens) = reported {
+						GenerationBudget::record_tokens(tx.as_mut(), *request, tokens).await?;
+					}
+					GenerationEmbeddingUsage::report(tx.as_mut(), *request, attempt, reported)
+						.await?;
+				}
+				Ok(())
+			})
 			.await
 			.map_err(Into::into)
-	}
-	async fn commit(self: Box<Self>) -> Result<()> {
-		self.transaction.commit().await.map_err(Error::from)?;
-		Ok(())
 	}
 }

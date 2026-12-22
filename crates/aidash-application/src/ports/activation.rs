@@ -131,7 +131,6 @@ pub trait ClaimScope: SchedulingScope {
 	async fn settle(&mut self, id: Uuid, reason: &str) -> Result<()>;
 	async fn record_claim(&mut self, id: Uuid, run: &Run, token: Uuid, seconds: i32) -> Result<()>;
 	async fn defer(&mut self, id: Uuid, due: Option<DateTime<Utc>>) -> Result<()>;
-	async fn commit(self: Box<Self>) -> Result<()>;
 }
 
 #[async_trait]
@@ -156,8 +155,12 @@ pub trait ActivationRepository: Send + Sync {
 	fn node_id(&self) -> &str;
 	fn lease_seconds(&self) -> i32;
 	async fn visibility(&self) -> Result<Box<dyn VisibilityScope>>;
-	async fn claim_scope(&self) -> Result<Box<dyn ClaimScope>>;
-	async fn recover(&self) -> Result<Option<(Run, Uuid)>>;
+	async fn claim_envelope(
+		&self,
+		outside: &mut OutsideTx,
+		envelope: &Envelope,
+	) -> Result<crate::activation::Handoff>;
+	async fn recover(&self, outside: &mut OutsideTx) -> Result<Option<(Run, Uuid)>>;
 	/// Reconcile one batch under a Visibility Epoch.
 	async fn reconcile(&self) -> Result<u64>;
 	/// Settles due rows that a claim would settle without work, then reserves due

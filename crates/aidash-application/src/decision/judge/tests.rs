@@ -152,7 +152,12 @@ impl DecisionAuthority for Fixture {
 }
 #[async_trait]
 impl DecisionJournal for Fixture {
-	async fn recover(&self, decision: Uuid, _: &Boundary) -> Result<Vec<RecoveredAttempt>> {
+	async fn recover(
+		&self,
+		_: &mut crate::OutsideTx,
+		decision: Uuid,
+		_: &Boundary,
+	) -> Result<Vec<RecoveredAttempt>> {
 		let saved = self.saved.lock().unwrap();
 		Ok(saved
 			.permits
@@ -173,7 +178,11 @@ impl DecisionJournal for Fixture {
 			})
 			.collect())
 	}
-	async fn reserve(&self, record: &DispatchRecord) -> Result<Reservation> {
+	async fn reserve(
+		&self,
+		_: &mut crate::OutsideTx,
+		record: &DispatchRecord,
+	) -> Result<Reservation> {
 		let mut saved = self.saved.lock().unwrap();
 		if saved.permits.len() >= self.allowance {
 			return Err(Error::Context(Failure::DeciderCallsExhausted));
@@ -187,6 +196,7 @@ impl DecisionJournal for Fixture {
 	}
 	async fn finish_attempt(
 		&self,
+		_: &mut crate::OutsideTx,
 		permit: &DispatchPermit,
 		answers: Option<&BTreeMap<String, Probability>>,
 		status: AttemptStatus,
@@ -198,7 +208,11 @@ impl DecisionJournal for Fixture {
 			.insert(permit.record.attempt, (status, answers.cloned()));
 		Ok(())
 	}
-	async fn commit_approval(&self, evidence: &ApprovalEvidence) -> Result<()> {
+	async fn commit_approval(
+		&self,
+		_: &mut crate::OutsideTx,
+		evidence: &ApprovalEvidence,
+	) -> Result<()> {
 		if self.fail_commit {
 			return Err(Error::Conflict("worker lease lost".into()));
 		}

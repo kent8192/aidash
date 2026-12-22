@@ -1174,7 +1174,7 @@ async fn run_item_goal_judge(
 			.await?;
 
 		if let (Some(attribution), Some(usage)) = (prepared.attribution, observed) {
-			attribution.settle(usage).await?;
+			attribution.settle(outside, usage).await?;
 		}
 		if let Some(decision) = classify_judge_response(response)? {
 			return Ok(decision);

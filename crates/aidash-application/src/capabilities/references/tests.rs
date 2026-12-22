@@ -18,7 +18,30 @@ impl ReferenceRepository for Receipts {
 	async fn snapshot(&self, _: Uuid) -> Result<Record> {
 		unreachable!("no active reference work")
 	}
-	async fn begin(&self, _: &Record) -> Result<Box<dyn ReferenceScope + '_>> {
+	async fn read_for_drive(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Record,
+		_: Uuid,
+	) -> Result<(Limits, Record)> {
+		unreachable!("no active reference work")
+	}
+	async fn read_checked_chunk(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Record,
+		_: &FileEntry,
+		_: u64,
+	) -> Result<Vec<u8>> {
+		unreachable!("no active reference work")
+	}
+	async fn update_checked(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Record,
+		_: &mut Record,
+		_: Option<(Box<dyn StagedText>, u64, String)>,
+	) -> Result<()> {
 		unreachable!("no active reference work")
 	}
 	async fn active(&self, _: Uuid) -> Result<Vec<Uuid>> {

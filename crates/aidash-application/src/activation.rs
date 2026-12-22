@@ -351,47 +351,54 @@ pub enum Handoff {
 	Invalid,
 }
 
-pub async fn claim(repository: &dyn ActivationRepository, envelope: &Envelope) -> Result<Handoff> {
-	let mut scope = repository.claim_scope().await?;
+pub async fn claim(
+	outside: &mut OutsideTx,
+	repository: &dyn ActivationRepository,
+	envelope: &Envelope,
+) -> Result<Handoff> {
+	repository.claim_envelope(outside, envelope).await
+}
+
+pub async fn claim_with_scope(
+	scope: &mut dyn ClaimScope,
+	node_id: &str,
+	lease_seconds: i32,
+	envelope: &Envelope,
+) -> Result<Handoff> {
 	let run = scope.lock_run(envelope.run_id).await?;
 	let row = scope.lock_obligation(envelope.activation_id).await?;
 	let Some(row) = row.filter(|r| r.matches(envelope)) else {
 		return Ok(Handoff::Invalid);
 	};
 	if row.recorded() {
-		scope.commit().await?;
 		return Ok(Handoff::Recorded);
 	}
 	let Some(run) = run else {
 		scope.settle(row.id, "run_removed").await?;
-		scope.commit().await?;
 		return Ok(Handoff::Recorded);
 	};
 	if run.phase().is_terminal() {
 		scope.settle(row.id, "terminal").await?;
-		scope.commit().await?;
 		return Ok(Handoff::Recorded);
 	}
 	if run.revision > row.run_revision && scope.newer_transition(&row, &run).await? {
 		scope.settle(row.id, "newer_transition").await?;
-		scope.commit().await?;
 		return Ok(Handoff::Recorded);
 	}
 	let token = Uuid::new_v4();
 	if let Some(claimed) = lease(
-		scope.as_mut(),
+		scope,
 		token,
-		repository.lease_seconds(),
+		lease_seconds,
 		Some(run.id),
-		repository.node_id(),
+		node_id,
 		&mut None,
 	)
 	.await?
 	{
 		scope
-			.record_claim(row.id, &claimed, token, repository.lease_seconds())
+			.record_claim(row.id, &claimed, token, lease_seconds)
 			.await?;
-		scope.commit().await?;
 		metrics::counter!("aidash_activation_claims_total", "source" => "notification")
 			.increment(1);
 		tracing::info!(run_id=%claimed.id, activation_id=%row.id, generation=row.generation, revision=claimed.revision, worker_pid=std::process::id(), "activation lease committed");
@@ -405,7 +412,6 @@ pub async fn claim(repository: &dyn ActivationRepository, envelope: &Envelope) -
 		skipped_for_capability(run.id, &unmet);
 		let retry = scope.now().await? + chrono::Duration::seconds(CAPABILITY_RETRY_SECONDS);
 		scope.defer(row.id, Some(retry)).await?;
-		scope.commit().await?;
 		return Ok(Handoff::Recorded);
 	}
 	if scope.holds_recoveries()
@@ -418,14 +424,12 @@ pub async fn claim(repository: &dyn ActivationRepository, envelope: &Envelope) -
 	{
 		// `lease` left this expired lease for its owner after an outage. Come back
 		// once the hold is over instead of renotifying at once (#786).
-		let retry = now + chrono::Duration::seconds(i64::from(repository.lease_seconds()));
+		let retry = now + chrono::Duration::seconds(i64::from(lease_seconds));
 		scope.defer(row.id, Some(retry)).await?;
-		scope.commit().await?;
 		return Ok(Handoff::Recorded);
 	}
-	let due = due(scope.as_mut(), &refreshed, now, repository.node_id()).await?;
+	let due = due(scope, &refreshed, now, node_id).await?;
 	scope.defer(row.id, due).await?;
-	scope.commit().await?;
 	metrics::counter!("aidash_activation_deferred_total").increment(1);
 	Ok(Handoff::Recorded)
 }
@@ -506,6 +510,7 @@ pub struct DeliveryHandoff {
 }
 
 pub async fn receive(
+	outside: &mut OutsideTx,
 	repository: &dyn ActivationRepository,
 	message: &dyn ActivationDelivery,
 	on_committed: impl FnOnce(),
@@ -523,7 +528,7 @@ pub async fn receive(
 	};
 	let disposition = async {
 		let visibility = repository.visibility().await?;
-		let handoff = claim(repository, &envelope).await?;
+		let handoff = claim(outside, repository, &envelope).await?;
 		Result::Ok((visibility, handoff))
 	}
 	.await;

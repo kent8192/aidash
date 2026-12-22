@@ -560,10 +560,23 @@ impl Store {
 		run: &Run,
 		worker: Uuid,
 	) -> Result<()> {
-		let mut tx = self.pool.begin(scope).await?;
-		fence(&mut tx, run.id, worker).await?;
-		append(&mut tx, run.id, &run.context).await?;
-		tx.commit().await
+		let store = self.clone();
+		let scope = scope.clone();
+		let run = run.clone();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						fence(tx, run.id, worker).await?;
+						append(tx, run.id, &run.context).await
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 
 	/// Record a Compaction Attempt before provider I/O. Earlier unsettled
@@ -581,61 +594,84 @@ impl Store {
 				"compaction attempt belongs to another Run".into(),
 			));
 		}
-		let mut tx = self.pool.begin(scope).await?;
-		fence(&mut tx, run.id, worker).await?;
-		native::query(&abandon_open(run.id).to_string(PostgresQueryBuilder))
-			.execute(&mut *tx)
-			.await?;
-		if let Some(block) = summary_block(&mut tx, run, attempt, allowance).await? {
-			tx.commit().await?;
+		let store = self.clone();
+		let scope = scope.clone();
+		let run = run.clone();
+		let attempt = attempt.clone();
+		let block = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						fence(tx, run.id, worker).await?;
+						native::query(&abandon_open(run.id).to_string(PostgresQueryBuilder))
+							.execute(&mut **tx)
+							.await?;
+						if let Some(block) = summary_block(tx, &run, &attempt, allowance).await? {
+							return Ok(Some(block));
+						}
+						native::query(
+							&Query::insert()
+								.into_table(Alias::new(ATTEMPTS))
+								.columns(
+									[
+										"id",
+										"run_id",
+										"stage",
+										"provider_dispatched",
+										"policy_version",
+										"provider",
+										"source_from_seq",
+										"source_through_seq",
+										"base_revision",
+										"observed_input_seq",
+										"before_tokens",
+										"tenant",
+									]
+									.map(Alias::new),
+								)
+								.values_expr(vec![
+									Expr::value(attempt.id).into(),
+									Expr::value(run.id).into(),
+									Expr::value(attempt.stage.label()).into(),
+									// Other stages use their own provider journals; this flag attests
+									// only Summary I/O, whose Usage Record shares this attempt ID.
+									Expr::value(
+										(attempt.stage
+											== aidash_domain::context::recovery::Stage::Summary)
+											.then_some(false),
+									)
+									.into(),
+									Expr::value(attempt.policy_version.as_str()).into(),
+									Expr::value(attempt.provider.as_str()).into(),
+									Expr::value(signed(attempt.source_from_seq)?).into(),
+									Expr::value(signed(attempt.source_through_seq)?).into(),
+									Expr::value(attempt.base_revision).into(),
+									Expr::value(attempt.observed_input_seq).into(),
+									Expr::value(signed(attempt.before_tokens)?).into(),
+									crate::database::scope::tenant_of(
+										"task_executions",
+										"id",
+										run.id,
+									),
+								])
+								.expect("one value per column")
+								.to_string(PostgresQueryBuilder),
+						)
+						.execute(&mut **tx)
+						.await?;
+						Ok(None)
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value?;
+		if let Some(block) = block {
 			return Err(Error::SummaryExhausted(block));
 		}
-		native::query(
-			&Query::insert()
-				.into_table(Alias::new(ATTEMPTS))
-				.columns(
-					[
-						"id",
-						"run_id",
-						"stage",
-						"provider_dispatched",
-						"policy_version",
-						"provider",
-						"source_from_seq",
-						"source_through_seq",
-						"base_revision",
-						"observed_input_seq",
-						"before_tokens",
-						"tenant",
-					]
-					.map(Alias::new),
-				)
-				.values_expr(vec![
-					Expr::value(attempt.id).into(),
-					Expr::value(run.id).into(),
-					Expr::value(attempt.stage.label()).into(),
-					// Other stages use their own provider journals; this flag attests
-					// only Summary I/O, whose Usage Record shares this attempt ID.
-					Expr::value(
-						(attempt.stage == aidash_domain::context::recovery::Stage::Summary)
-							.then_some(false),
-					)
-					.into(),
-					Expr::value(attempt.policy_version.as_str()).into(),
-					Expr::value(attempt.provider.as_str()).into(),
-					Expr::value(signed(attempt.source_from_seq)?).into(),
-					Expr::value(signed(attempt.source_through_seq)?).into(),
-					Expr::value(attempt.base_revision).into(),
-					Expr::value(attempt.observed_input_seq).into(),
-					Expr::value(signed(attempt.before_tokens)?).into(),
-					crate::database::scope::tenant_of("task_executions", "id", run.id),
-				])
-				.expect("one value per column")
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await?;
-		tx.commit().await
+		Ok(())
 	}
 
 	/// Settle an attempt that leaves the saved projection unchanged. An attempt
@@ -653,10 +689,25 @@ impl Store {
 				"an adopted attempt settles only with its Run save".into(),
 			));
 		}
-		let mut tx = self.pool.begin(scope).await?;
-		fence(&mut tx, run.id, worker).await?;
-		settle(&mut tx, run.id, attempt, settlement).await?;
-		tx.commit().await
+		let store = self.clone();
+		let scope = scope.clone();
+		let run_id = run.id;
+		let settlement = settlement.clone();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						fence(tx, run_id, worker).await?;
+						settle(tx, run_id, attempt, &settlement).await?;
+						Ok(())
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value
 	}
 
 	/// Save the adopted projection and mark its attempt adopted atomically. A
@@ -673,37 +724,53 @@ impl Store {
 				"only an adopted settlement changes the Context Projection".into(),
 			));
 		}
-		let mut tx = self.pool.begin(scope).await?;
-		// Lock the Run before the attempt, in the order lease recovery uses.
-		fence(&mut tx, run.id, worker).await?;
-		let through: Option<i64> = native::query_scalar(
-			&Query::select()
-				.column(Alias::new("source_through_seq"))
-				.from(Alias::new(ATTEMPTS))
-				.and_where(Expr::col("id").eq(Expr::value(attempt)))
-				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
-				.and_where(Expr::col("outcome").is_null())
-				.lock(LockType::Update)
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut *tx)
-		.await?;
-		let through = through
-			.ok_or_else(|| Error::Conflict("compaction attempt is no longer open".into()))?;
-		let (_, closed) = self
-			.save_run_in(&mut tx, run, worker, "context.compacted")
-			.await?;
-		if signed(head(&mut tx, run.id).await?)? < through {
-			return Err(Error::Conflict(
-				"context journal lacks the compacted source range".into(),
-			));
-		}
-		if !settle(&mut tx, run.id, attempt, settlement).await? {
-			return Err(Error::Conflict(
-				"compaction attempt is no longer open".into(),
-			));
-		}
-		tx.commit().await?;
+		let store = self.clone();
+		let scope = scope.clone();
+		let run = run.clone();
+		let settlement = settlement.clone();
+		let closed = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						// Lock the Run before the attempt, in the order lease recovery uses.
+						fence(tx, run.id, worker).await?;
+						let through: Option<i64> = native::query_scalar(
+							&Query::select()
+								.column(Alias::new("source_through_seq"))
+								.from(Alias::new(ATTEMPTS))
+								.and_where(Expr::col("id").eq(Expr::value(attempt)))
+								.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+								.and_where(Expr::col("outcome").is_null())
+								.lock(LockType::Update)
+								.to_string(PostgresQueryBuilder),
+						)
+						.scalar_optional(&mut **tx)
+						.await?;
+						let through = through.ok_or_else(|| {
+							Error::Conflict("compaction attempt is no longer open".into())
+						})?;
+						let (_, closed) = store
+							.save_run_in(tx, &run, worker, "context.compacted")
+							.await?;
+						if signed(head(tx, run.id).await?)? < through {
+							return Err(Error::Conflict(
+								"context journal lacks the compacted source range".into(),
+							));
+						}
+						if !settle(tx, run.id, attempt, &settlement).await? {
+							return Err(Error::Conflict(
+								"compaction attempt is no longer open".into(),
+							));
+						}
+						Ok(closed)
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| Error::Conflict("node is draining".into()))?
+		.value?;
 		super::inference::record_interruptions(&closed);
 		Ok(())
 	}

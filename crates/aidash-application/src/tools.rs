@@ -973,7 +973,7 @@ impl Builtin {
 			"deliverable_note" => {
 				let note: aidash_domain::deliverable::OutsideVersion = parse(input)?;
 				note.validate()?;
-				ctx.operations.deliverable_note(key, &note).await?;
+				ctx.operations.deliverable_note(outside, key, &note).await?;
 				Ok(json!({"recorded": true}))
 			}
 			"thread_message" => {

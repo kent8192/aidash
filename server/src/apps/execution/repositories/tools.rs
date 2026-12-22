@@ -404,13 +404,14 @@ impl ToolOperations for Operations {
 	}
 	async fn deliverable_note(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		key: &str,
 		input: &aidash_domain::deliverable::OutsideVersion,
 	) -> Result<()> {
 		let scope = self.0.home.tenancy().await?;
 		self.0
 			.store
-			.record_outside_version(&scope, &self.0.run, key, input)
+			.record_outside_version(outside, &scope, &self.0.run, key, input)
 			.await
 			.map_err(Into::into)
 	}

@@ -1805,6 +1805,7 @@ impl Home {
 	}
 	pub async fn response_message(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		worker: Uuid,
 		included_input_seq: i64,
 		key: &str,
@@ -1818,6 +1819,7 @@ impl Home {
 				.federation
 				.store
 				.response_message_in_run(
+					outside,
 					&self.tenancy().await?,
 					RunResponseMessage {
 						run: &local,
@@ -1835,6 +1837,7 @@ impl Home {
 			self.federation
 				.store
 				.response_message_in_run(
+					outside,
 					&scope,
 					RunResponseMessage {
 						run: self.execution_run()?,
@@ -1850,7 +1853,9 @@ impl Home {
 			self.federation
 				.store
 				.with_run_response_fence(
-					&scope, self.run.id,
+					outside,
+					&scope,
+					self.run.id,
 					worker,
 					included_input_seq,
 					self.command::<Value>(

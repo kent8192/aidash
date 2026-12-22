@@ -997,9 +997,9 @@ impl Executor<'_> {
 			.await?;
 			if let Some(reservation) = reservation {
 				match &result {
-					Ok(response) => reservation.settle(response).await?,
+					Ok(response) => reservation.settle(outside, response).await?,
 					Err(error) => match error.terminal_usage() {
-						Some(response) => reservation.settle(response).await?,
+						Some(response) => reservation.settle(outside, response).await?,
 						None if matches!(outcome, UsageOutcome::Rejected { .. }) => {
 							reservation.abort().await?
 						}

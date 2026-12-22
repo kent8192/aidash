@@ -70,8 +70,38 @@ impl ReferenceRepository for Shared {
 	async fn snapshot(&self, _: Uuid) -> Result<Record> {
 		Ok(self.0.lock().unwrap().record.clone())
 	}
-	async fn begin(&self, _: &Record) -> Result<Box<dyn ReferenceScope + '_>> {
-		Ok(Box::new(self.clone()))
+	async fn read_for_drive(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Record,
+		id: Uuid,
+	) -> Result<(Limits, Record)> {
+		let mut scope = self.clone();
+		let limits = scope.limits()?;
+		let record = get(&mut scope, id, "reference.upload").await?;
+		Ok((limits, record))
+	}
+	async fn read_checked_chunk(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		expected: &Record,
+		file: &FileEntry,
+		offset: u64,
+	) -> Result<Vec<u8>> {
+		let mut scope = self.clone();
+		check_current(&mut scope, expected).await?;
+		scope.read_chunk(file, offset).await
+	}
+	async fn update_checked(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		expected: &Record,
+		record: &mut Record,
+		output: Option<(Box<dyn StagedText>, u64, String)>,
+	) -> Result<()> {
+		let mut scope = self.clone();
+		check_current(&mut scope, expected).await?;
+		write_extraction(&mut scope, record, output).await
 	}
 	async fn active(&self, _: Uuid) -> Result<Vec<Uuid>> {
 		Ok(vec![])

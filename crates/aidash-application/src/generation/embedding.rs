@@ -29,19 +29,17 @@ pub struct Approved {
 
 impl Reservation {
 	/// Consuming a receipt prevents the same response from refunding twice.
-	pub async fn settle(self, reported: Option<u64>) -> Result<()> {
+	pub async fn settle(self, outside: &mut crate::OutsideTx, reported: Option<u64>) -> Result<()> {
 		let reported = reported.and_then(|n| i64::try_from(n).ok());
-		let mut transaction = self.repository.begin().await?;
-		for request in self.requests {
-			transaction.report(request, self.attempt, reported).await?;
-		}
-		transaction.commit().await?;
-		Ok(())
+		self.repository
+			.report_all(outside, &self.requests, self.attempt, reported)
+			.await
 	}
 }
 
 /// Validate inherited authority and all provider pins before charging any ancestor.
 pub async fn reserve(
+	outside: &mut crate::OutsideTx,
 	scope: &mut dyn GenerationEmbeddingAuthority,
 	repository: Arc<dyn GenerationEmbeddingRepository>,
 	thread: Uuid,
@@ -49,28 +47,21 @@ pub async fn reserve(
 	text: &str,
 	origin: Origin,
 ) -> Result<Option<Reservation>> {
-	reserve_many(&mut [scope], repository, thread, config, text, origin).await
-}
-
-/// Reserve a validated text or image input under the current authority.
-pub async fn reserve_input(
-	scope: &mut dyn GenerationEmbeddingAuthority,
-	repository: Arc<dyn GenerationEmbeddingRepository>,
-	thread: Uuid,
-	config: &EmbeddingConfig,
-	input: EmbeddingInput<'_>,
-	origin: Origin,
-) -> Result<Option<Reservation>> {
-	input.validate(config)?;
-	let approved = authorize(scope, repository.node_id(), config)
-		.await?
-		.into_iter()
-		.collect();
-	reserve_approved(approved, repository, thread, input, origin).await
+	reserve_many(
+		outside,
+		&mut [scope],
+		repository,
+		thread,
+		config,
+		text,
+		origin,
+	)
+	.await
 }
 
 /// Validate each contributing lease before atomically charging their ancestor union.
 pub async fn reserve_many(
+	outside: &mut crate::OutsideTx,
 	scopes: &mut [&mut dyn GenerationEmbeddingAuthority],
 	repository: Arc<dyn GenerationEmbeddingRepository>,
 	thread: Uuid,
@@ -85,6 +76,7 @@ pub async fn reserve_many(
 		}
 	}
 	reserve_approved(
+		outside,
 		approved,
 		repository,
 		thread,
@@ -96,6 +88,7 @@ pub async fn reserve_many(
 
 /// All checks precede this transaction, including when native callers suspend leases.
 pub async fn reserve_approved(
+	outside: &mut crate::OutsideTx,
 	approved: Vec<Approved>,
 	repository: Arc<dyn GenerationEmbeddingRepository>,
 	thread: Uuid,
@@ -135,12 +128,7 @@ pub async fn reserve_approved(
 		provider: reference,
 		request_bytes,
 	};
-	let mut transaction = repository.begin().await?;
-	for request in &requests {
-		transaction.charge(*request).await?;
-		transaction.reserve(*request, &attempt).await?;
-	}
-	transaction.commit().await?;
+	repository.reserve_all(outside, &requests, &attempt).await?;
 	Ok(Some(Reservation {
 		repository,
 		requests,

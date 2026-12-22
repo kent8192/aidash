@@ -37,14 +37,58 @@ pub trait PolicySession: Send {
 		actor: &str,
 	) -> Result<()>;
 	async fn load(&mut self, tenant: &str, id: &str, exclusive: bool) -> Result<Policy>;
-	// Denied subject decisions retain the adapter's durable denial audit, while
-	// every protected write rolls back on failure, cancellation or scope drop.
-	async fn finish_update(self: Box<Self>, result: Result<Policy>) -> Result<Policy>;
-	async fn finish_list(self: Box<Self>, result: Result<Vec<Policy>>) -> Result<Vec<Policy>>;
 }
 #[async_trait]
 pub trait GenerationPolicies: Send + Sync {
 	fn principal(&self) -> &Principal;
 	async fn ids(&self, tenant: &str) -> Result<Vec<String>>;
-	async fn begin(&self, scope: &TenancyScope, exclusive: bool) -> Result<Box<dyn PolicySession>>;
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		scope: &'o TenancyScope,
+		exclusive: bool,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn PolicySession,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>>;
+}
+
+pub async fn in_scope<'o, T: Send + 'static>(
+	repository: &'o dyn GenerationPolicies,
+	outside: &'o mut crate::OutsideTx,
+	scope: &'o TenancyScope,
+	exclusive: bool,
+	work: impl for<'s> FnOnce(
+		&'s mut dyn PolicySession,
+		crate::outside_tx::Within<'s, 'o>,
+	) -> futures_util::future::BoxFuture<'s, Result<T>>
+	+ Send
+	+ 'o,
+) -> Result<T> {
+	let slot = std::sync::Arc::new(std::sync::Mutex::new(None::<T>));
+	let slot_for_work = std::sync::Arc::clone(&slot);
+	repository
+		.with_scope(
+			outside,
+			scope,
+			exclusive,
+			Box::new(move |session, within| {
+				Box::pin(async move {
+					let value = work(session, within).await?;
+					*slot_for_work.lock().expect("generation policy slot") = Some(value);
+					Ok(())
+				})
+			}),
+		)
+		.await?;
+	Ok(slot
+		.lock()
+		.expect("generation policy slot")
+		.take()
+		.expect("with_scope returned Ok without running closure"))
 }

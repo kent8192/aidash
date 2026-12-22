@@ -1170,11 +1170,16 @@ async fn drive_job_active_staging_reservation_protects_blob_from_gc(database: Da
 	.await
 	.unwrap();
 	let mut cursor = None;
-	f.store
-		.capabilities
-		.reconcile_orphan_batch(&f.store.pool, &mut cursor)
-		.await
-		.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			f.store
+				.capabilities
+				.reconcile_orphan_batch(outside, &f.store.pool, &mut cursor)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	assert_eq!(f.upload_rows(res.id).await.len(), 1);
 	assert!(
 		f.blobs

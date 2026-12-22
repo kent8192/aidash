@@ -26,7 +26,11 @@ impl PendingEmbedding for Ready {
 
 #[async_trait]
 pub trait EmbeddingAllowance: Send {
-	async fn settle(self: Box<Self>, reported: Option<u64>) -> Result<()>;
+	async fn settle(
+		self: Box<Self>,
+		outside: &mut crate::OutsideTx,
+		reported: Option<u64>,
+	) -> Result<()>;
 }
 #[async_trait]
 pub trait SemanticEmbeddingScope: Send {

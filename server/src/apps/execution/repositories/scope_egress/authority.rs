@@ -84,24 +84,28 @@ impl ScratchAuthority {
 		space: Uuid,
 		owner: Uuid,
 	) -> crate::Result<String> {
-		let mut tx = self
-			.store
-			.pool
-			.begin(&TenancyScope::tenant(tenant)?)
-			.await?;
-		let credential = credentials::Owner {
-			kind,
-			tenant,
-			space: Some(space),
-			run: (kind != credentials::PREPARATION).then_some(owner),
-			id: owner,
-			subject: None,
-			expires: None,
-		}
-		.issue(&mut tx)
-		.await?;
-		tx.commit().await?;
-		Ok(credential)
+		let scope = TenancyScope::tenant(tenant)?;
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				self.store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						credentials::Owner {
+							kind,
+							tenant,
+							space: Some(space),
+							run: (kind != credentials::PREPARATION).then_some(owner),
+							id: owner,
+							subject: None,
+							expires: None,
+						}
+						.issue(tx)
+						.await
+					})
+					.await
+			},
+		))
+		.await
 	}
 	/// The Run's credential this process holds, or a new one (#1822).
 	async fn reuse(
@@ -142,19 +146,19 @@ impl ScratchAuthority {
 
 	async fn settings(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		tenant: &str,
 		space: Uuid,
 	) -> aidash_application::Result<Option<ScopeSettings>> {
-		let found: crate::Result<_> = async {
-			let mut tx = super::begin_timed(&self.store.pool, tenant).await?;
-			let found = scratch::read(&mut *tx, tenant, space).await?;
+		let (found, deleted) = super::scoped_timed(outside, &self.store.pool, tenant, async |tx| {
+			let found = scratch::read(&mut **tx, tenant, space).await?;
 			// Deleting a Tenant or a Node closes admission at once, although the
 			// Scratch Space stays Active until its data is purged.
 			let deleted = match &found {
 				Some(found) => {
-					tenant_deletions::is_deleted(&mut *tx, tenant).await?
+					tenant_deletions::is_deleted(&mut **tx, tenant).await?
 						|| !node_deletions::current_of(
-							&mut *tx,
+							&mut **tx,
 							tenant,
 							vec![found.node.to_string()],
 						)
@@ -163,11 +167,10 @@ impl ScratchAuthority {
 				}
 				None => false,
 			};
-			tx.commit().await?;
 			Ok((found, deleted))
-		}
-		.await;
-		let (found, deleted) = found.map_err(aidash_application::Error::from)?;
+		})
+		.await
+		.map_err(aidash_application::Error::from)?;
 		let Some(found) = found else {
 			return Ok(None);
 		};
@@ -210,75 +213,87 @@ impl ScratchAuthority {
 #[async_trait]
 impl ScopeAuthority for ScratchAuthority {
 	async fn authenticate(&self, credential: &str) -> aidash_application::Result<ScopeSettings> {
-		let record = credentials::lookup(&self.store, credential).await?;
-		let space = record
-			.space_id()
-			.ok_or(aidash_application::Error::Unauthorized)?;
-		let tenant = record.tenant;
-		let run = record.owner_id;
-		let kind = record.kind;
-		let preparation = kind == credentials::PREPARATION;
-		let mut home_ceiling = None;
-		if !preparation {
-			use crate::apps::execution::capabilities::models::egress::RunRevocation;
-			use reinhardt::db::orm::Model;
-			let mut tx = self
-				.store
-				.pool
-				.begin(&TenancyScope::tenant(&tenant)?)
-				.await?;
-			let revoked = RunRevocation::objects()
-				.filter(RunRevocation::field_tenant().eq(tenant.clone()))
-				.filter(RunRevocation::field_run_id().eq(run))
-				.all_with_executor(&mut *tx)
-				.await
-				.map_err(reinhardt::core::exception::Error::from)
-				.map_err(crate::Error::from)?;
-			// A Run another Home started reaches only the hosts that Home's Request names as
-			// well (ADR 0139, decision 21). A preparation credential belongs to no Run, so
-			// it is not narrowed: it prepares the Space before any Run's command.
-			let ceiling =
-				crate::apps::execution::repositories::operations::remote_tools::home_hosts(
-					&mut *tx,
-					self.store.deployment.as_str(),
-					run,
-				)
-				.await;
-			tx.commit().await?;
-			if !revoked.is_empty() {
-				return Err(aidash_application::Error::Forbidden);
-			}
-			home_ceiling = ceiling.map_err(aidash_application::Error::from)?;
-		}
-		let mut settings = self
-			.settings(&tenant, space)
-			.await?
-			.ok_or(aidash_application::Error::Unauthorized)?;
-		settings.run_id = if preparation { None } else { Some(run) };
-		settings.allowed_hosts.home_ceiling = home_ceiling;
-		if kind == credentials::BROWSER {
-			// Any host the Agent Browser asks for, held to the Deployment's
-			// off-switch and the Tenant's explicit host list through
-			// `operator_allows_all` (ADR 0154, ADR 0163), the Home ceiling and
-			// every check above.
-			settings.allowed_hosts.allow_all = true;
-			if !settings.operator_allows_all
-				&& let (_, HostAllowlist::Hosts(tenant_hosts)) =
-					scratch::effective_policy(&self.policy, &tenant)
-			{
-				// An explicit Tenant list is the most the browser may reach.
-				settings.allowed_hosts.hosts = tenant_hosts.into_iter().collect();
-			}
-			// Deployment off, Tenant free to choose: the Space's own list stays.
-		}
-		Ok(settings)
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				let record = credentials::lookup(outside, &self.store, credential).await?;
+				let space = record
+					.space_id()
+					.ok_or(aidash_application::Error::Unauthorized)?;
+				let tenant = record.tenant;
+				let run = record.owner_id;
+				let kind = record.kind;
+				let preparation = kind == credentials::PREPARATION;
+				let mut home_ceiling = None;
+				if !preparation {
+					use crate::apps::execution::capabilities::models::egress::RunRevocation;
+					use reinhardt::db::orm::Model;
+					let scope = TenancyScope::tenant(&tenant)?;
+					let (revoked_empty, ceiling) = self
+						.store
+						.pool
+						.scoped_with(outside, &scope, async |tx| {
+							let revoked = RunRevocation::objects()
+								.filter(RunRevocation::field_tenant().eq(tenant.clone()))
+								.filter(RunRevocation::field_run_id().eq(run))
+								.all_with_executor(&mut **tx)
+								.await
+								.map_err(reinhardt::core::exception::Error::from)
+								.map_err(crate::Error::from)?;
+							// A Run another Home started reaches only the hosts that Home's Request names as
+							// well (ADR 0139, decision 21). A preparation credential belongs to no Run, so
+							// it is not narrowed: it prepares the Space before any Run's command.
+							let ceiling =
+								crate::apps::execution::repositories::operations::remote_tools::home_hosts(
+									&mut **tx,
+									self.store.deployment.as_str(),
+									run,
+								)
+								.await;
+							Ok((revoked.is_empty(), ceiling))
+						})
+						.await?;
+					if !revoked_empty {
+						return Err(aidash_application::Error::Forbidden);
+					}
+					home_ceiling = ceiling.map_err(aidash_application::Error::from)?;
+				}
+				let mut settings = self
+					.settings(outside, &tenant, space)
+					.await?
+					.ok_or(aidash_application::Error::Unauthorized)?;
+				settings.run_id = if preparation { None } else { Some(run) };
+				settings.allowed_hosts.home_ceiling = home_ceiling;
+				if kind == credentials::BROWSER {
+					// Any host the Agent Browser asks for, held to the Deployment's
+					// off-switch and the Tenant's explicit host list through
+					// `operator_allows_all` (ADR 0154, ADR 0163), the Home ceiling and
+					// every check above.
+					settings.allowed_hosts.allow_all = true;
+					if !settings.operator_allows_all
+						&& let (_, HostAllowlist::Hosts(tenant_hosts)) =
+							scratch::effective_policy(&self.policy, &tenant)
+					{
+						// An explicit Tenant list is the most the browser may reach.
+						settings.allowed_hosts.hosts = tenant_hosts.into_iter().collect();
+					}
+					// Deployment off, Tenant free to choose: the Space's own list stays.
+				}
+				Ok(settings)
+			},
+		))
+		.await
 	}
 
 	async fn current(&self, scope: &ScopeId) -> aidash_application::Result<ScopeSettings> {
-		self.settings(&scope.tenant, scope.scratch_space)
-			.await?
-			.filter(|settings| &settings.id == scope)
-			.ok_or(aidash_application::Error::Forbidden)
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				self.settings(outside, &scope.tenant, scope.scratch_space)
+					.await?
+					.filter(|settings| &settings.id == scope)
+					.ok_or(aidash_application::Error::Forbidden)
+			},
+		))
+		.await
 	}
 
 	/// External services made available to the Scratch Space, with their Tenant

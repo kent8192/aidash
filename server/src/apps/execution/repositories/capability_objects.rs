@@ -263,29 +263,46 @@ impl PendingObject {
 			.map_err(|_| Error::Invalid("invalid object digest".into()))?;
 		// Establish the hold under the same lock as GC. An earlier delete
 		// must have finished before the conditional put starts.
-		let mut tx = self.pool.begin(&TenancyScope::tenant(&tenant)?).await?;
-		let existing = lock_blob(&mut tx, &tenant, &hash).await?;
-		let changed = crate::database::native::query(
-			&Query::update()
-				.table("core_blob_uploads")
-				.value("digest", hash.clone())
-				.and_where(Expr::col("id").eq(Expr::value(self.id)))
-				.and_where(Expr::col("tenant").eq(tenant.as_str()))
-				.and_where(Expr::col("digest").is_null())
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await?
-		.rows_affected();
-		if changed != 1 {
-			return Err(Error::Conflict("UPLOAD_RESERVATION_CHANGED".into()));
-		}
-		if !self.grandfather_existing {
-			self.runtime
-				.check_upload_quota(&mut tx, &tenant, 0, true, self.conversion_credit)
-				.await?;
-		}
-		tx.commit().await?;
+		let pool = self.pool.clone();
+		let id = self.id;
+		let grandfather_existing = self.grandfather_existing;
+		let conversion_credit = self.conversion_credit;
+		let runtime = self.runtime.clone();
+		let hold_tenant = tenant.clone();
+		let hold_hash = hash.clone();
+		let existing = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				let scope = TenancyScope::tenant(&hold_tenant)?;
+				pool.scoped_with(outside, &scope, async |tx| {
+					let existing = lock_blob(tx, &hold_tenant, &hold_hash).await?;
+					let changed = crate::database::native::query(
+						&Query::update()
+							.table("core_blob_uploads")
+							.value("digest", hold_hash.clone())
+							.and_where(Expr::col("id").eq(Expr::value(id)))
+							.and_where(Expr::col("tenant").eq(hold_tenant.as_str()))
+							.and_where(Expr::col("digest").is_null())
+							.to_string(PostgresQueryBuilder),
+					)
+					.execute(&mut **tx)
+					.await?
+					.rows_affected();
+					if changed != 1 {
+						return Err(Error::Conflict("UPLOAD_RESERVATION_CHANGED".into()));
+					}
+					if !grandfather_existing {
+						runtime
+							.check_upload_quota(tx, &hold_tenant, 0, true, conversion_credit)
+							.await?;
+					}
+					Ok(existing)
+				})
+				.await
+			})
+		})
+		.await
+		.map_err(|error| Error::Internal(error.to_string()))?
+		.value?;
 		let mut file = self.file.take().expect("pending upload file");
 		file.rewind().await?;
 		let started = std::time::Instant::now();
@@ -295,41 +312,56 @@ impl PendingObject {
 
 		let transport = started.elapsed();
 		let publication = std::time::Instant::now();
-		let mut tx = self.pool.begin(&TenancyScope::tenant(&tenant)?).await?;
-		let prior = lock_blob(&mut tx, &tenant, &hash).await?;
-		let locked = std::time::Instant::now();
-		// The original caller owns core-object until publication. A lost
-		// caller connection may already have allowed recovery to run.
-		let held: Option<Uuid> = crate::database::native::query_scalar(
-			&Query::select()
-				.column("id")
-				.from("core_blob_uploads")
-				.and_where(Expr::col("id").eq(Expr::value(self.id)))
-				.and_where(Expr::col("tenant").eq(tenant.as_str()))
-				.and_where(Expr::col("digest").eq(hash.as_str()))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut *tx)
-		.await?;
-		if held.is_none() {
-			return Err(Error::Conflict("UPLOAD_RESERVATION_CHANGED".into()));
-		}
-		if prior.is_none() {
-			self.runtime
-				.adjust_quota_tx(
-					&mut tx,
-					&tenant,
-					self.size as i64,
-					"used_bytes",
-					self.grandfather_existing,
-					self.conversion_credit,
-				)
-				.await?;
-			insert_blob(&mut tx, &tenant, &hash, self.size as i64).await?;
-		} else if prior != Some(self.size as i64) {
-			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
-		}
-		tx.commit().await?;
+		let pool = self.pool.clone();
+		let size = self.size;
+		let runtime = self.runtime.clone();
+		let pub_tenant = tenant.clone();
+		let pub_hash = hash.clone();
+		let locked = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				let scope = TenancyScope::tenant(&pub_tenant)?;
+				pool.scoped_with(outside, &scope, async |tx| {
+					let prior = lock_blob(tx, &pub_tenant, &pub_hash).await?;
+					let locked = std::time::Instant::now();
+					// The original caller owns core-object until publication. A lost
+					// caller connection may already have allowed recovery to run.
+					let held: Option<Uuid> = crate::database::native::query_scalar(
+						&Query::select()
+							.column("id")
+							.from("core_blob_uploads")
+							.and_where(Expr::col("id").eq(Expr::value(id)))
+							.and_where(Expr::col("tenant").eq(pub_tenant.as_str()))
+							.and_where(Expr::col("digest").eq(pub_hash.as_str()))
+							.to_string(PostgresQueryBuilder),
+					)
+					.scalar_optional(&mut **tx)
+					.await?;
+					if held.is_none() {
+						return Err(Error::Conflict("UPLOAD_RESERVATION_CHANGED".into()));
+					}
+					if prior.is_none() {
+						runtime
+							.adjust_quota_tx(
+								tx,
+								&pub_tenant,
+								size as i64,
+								"used_bytes",
+								grandfather_existing,
+								conversion_credit,
+							)
+							.await?;
+						insert_blob(tx, &pub_tenant, &pub_hash, size as i64).await?;
+					} else if prior != Some(size as i64) {
+						return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+					}
+					Ok(locked)
+				})
+				.await
+			})
+		})
+		.await
+		.map_err(|error| Error::Internal(error.to_string()))?
+		.value?;
 		tracing::debug!(
 			id = %self.id, ?transport, publication = ?publication.elapsed(),
 			digest_held = ?locked.elapsed(), "object catalogue committed"
@@ -496,36 +528,49 @@ impl Runtime {
 		size: i64,
 		grandfather_existing: bool,
 	) -> Result<()> {
-		let mut tx = pool.begin(&TenancyScope::tenant(tenant)?).await?;
-		let lock = format!("core-upload-quota:{tenant}");
-		crate::database::native::query(
-			&Query::select()
-				.expr(SimpleExpr::CustomWithExpr(
-					"(pg_advisory_xact_lock(hashtextextended(?, 0)))".into(),
-					vec![Expr::value(lock).into()],
-				))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await?;
-		// Bound temporary spool usage before its digest is known. Once hashed,
-		// check retained capacity with deduplication before remote upload.
-		if !grandfather_existing {
-			self.check_upload_quota(&mut tx, tenant, size, false, 0)
-				.await?;
-		}
-		crate::database::native::query(
-			&Query::insert()
-				.into_table(Alias::new("core_blob_uploads"))
-				.columns(["id", "tenant", "size"].map(Alias::new))
-				.values(vec![id.into(), tenant.into(), size.into()])
-				.map_err(Error::Invalid)?
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await?;
-		tx.commit().await?;
-		Ok(())
+		let pool = pool.clone();
+		let tenant = tenant.to_owned();
+		let runtime = self.clone();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				let scope = TenancyScope::tenant(&tenant)?;
+				pool.scoped_with(outside, &scope, async |tx| {
+					let lock = format!("core-upload-quota:{tenant}");
+					crate::database::native::query(
+						&Query::select()
+							.expr(SimpleExpr::CustomWithExpr(
+								"(pg_advisory_xact_lock(hashtextextended(?, 0)))".into(),
+								vec![Expr::value(lock).into()],
+							))
+							.to_string(PostgresQueryBuilder),
+					)
+					.execute(&mut **tx)
+					.await?;
+					// Bound temporary spool usage before its digest is known. Once hashed,
+					// check retained capacity with deduplication before remote upload.
+					if !grandfather_existing {
+						runtime
+							.check_upload_quota(tx, &tenant, size, false, 0)
+							.await?;
+					}
+					crate::database::native::query(
+						&Query::insert()
+							.into_table(Alias::new("core_blob_uploads"))
+							.columns(["id", "tenant", "size"].map(Alias::new))
+							.values(vec![id.into(), tenant.into(), size.into()])
+							.map_err(Error::Invalid)?
+							.to_string(PostgresQueryBuilder),
+					)
+					.execute(&mut **tx)
+					.await?;
+					Ok(())
+				})
+				.await
+			})
+		})
+		.await
+		.map_err(|error| Error::Internal(error.to_string()))?
+		.value
 	}
 
 	async fn check_upload_quota(
@@ -624,91 +669,125 @@ impl Runtime {
 		id: Uuid,
 		release: Release<'_>,
 	) -> Result<bool> {
-		let mut tx = pool.begin(&TenancyScope::tenant(tenant)?).await?;
-		let lock = format!("core-object:{id}");
-		let acquired: bool = crate::database::native::query_scalar(
-			&Query::select()
-				.expr(SimpleExpr::CustomWithExpr(
-					"(pg_try_advisory_xact_lock(hashtextextended(?, 0)))".into(),
-					vec![Expr::value(lock).into()],
-				))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_one(&mut *tx)
-		.await?;
-		if !acquired {
+		let pool = pool.clone();
+		let tenant_owned = tenant.to_owned();
+		let runtime = self.clone();
+		let expired = matches!(release, Release::Expired);
+		let late = match release {
+			Release::Expired => None,
+			Release::Abandoned(late) => late.map(str::to_owned),
+		};
+		let released = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				let scope = TenancyScope::tenant(&tenant_owned)?;
+				pool.scoped_with(outside, &scope, async |tx| {
+					let lock = format!("core-object:{id}");
+					let acquired: bool = crate::database::native::query_scalar(
+						&Query::select()
+							.expr(SimpleExpr::CustomWithExpr(
+								"(pg_try_advisory_xact_lock(hashtextextended(?, 0)))".into(),
+								vec![Expr::value(lock).into()],
+							))
+							.to_string(PostgresQueryBuilder),
+					)
+					.scalar_one(&mut **tx)
+					.await?;
+					if !acquired {
+						return Ok(false);
+					}
+					let mut reservation = Query::select();
+					reservation
+						.column("digest")
+						.from("core_blob_uploads")
+						.and_where(Expr::col("id").eq(Expr::value(id)))
+						.and_where(Expr::col("tenant").eq(tenant_owned.as_str()));
+					if expired {
+						// Recheck on the locked version so renewal and adoption fence
+						// stale sweep candidates. Do not block a concurrent publisher.
+						reservation
+							.and_where(transfer::expired())
+							.lock(reinhardt::query::LockType::Update)
+							.lock_behavior(reinhardt::query::LockBehavior::SkipLocked);
+					} else {
+						reservation.lock(reinhardt::query::LockType::Update);
+					}
+					let digest: Option<Option<String>> = crate::database::native::query_scalar(
+						&reservation.to_string(PostgresQueryBuilder),
+					)
+					.scalar_optional(&mut **tx)
+					.await?;
+					let hash = match (digest, expired) {
+						(None, true) => return Ok(false),
+						// A store may finish a put after the expiry sweep. Reconcile that
+						// digest once more, still under the normal publication lock and
+						// only if no later reservation or committed catalogue row owns it.
+						(None, false) => late,
+						(Some(hash), _) => hash,
+					};
+					if let Some(hash) = hash {
+						let lock = format!("core-blob:{tenant_owned}:{hash}");
+						let acquired: bool = crate::database::native::query_scalar(
+							&Query::select()
+								.expr(SimpleExpr::CustomWithExpr(
+									"(pg_try_advisory_xact_lock(hashtextextended(?, 0)))".into(),
+									vec![Expr::value(lock).into()],
+								))
+								.to_string(PostgresQueryBuilder),
+						)
+						.scalar_one(&mut **tx)
+						.await?;
+						if !acquired {
+							return Ok(false);
+						}
+						let committed: Option<String> = crate::database::native::query_scalar(
+							&Query::select()
+								.column(Alias::new("digest"))
+								.from(Alias::new("core_blobs"))
+								.and_where(
+									Expr::col(Alias::new("tenant"))
+										.eq(Expr::value(tenant_owned.as_str())),
+								)
+								.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(&hash)))
+								.to_string(PostgresQueryBuilder),
+						)
+						.scalar_optional(&mut **tx)
+						.await?;
+						if committed.is_none()
+							&& !other_writer(tx, &tenant_owned, &hash, id).await?
+						{
+							let digest = hash
+								.parse()
+								.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
+							runtime
+								.blob_store()
+								.await?
+								.delete(&tenant_owned, digest)
+								.await?;
+						}
+					}
+					crate::database::native::query(
+						&Query::delete()
+							.from_table(Alias::new("core_blob_uploads"))
+							.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
+							.and_where(
+								Expr::col(Alias::new("tenant"))
+									.eq(Expr::value(tenant_owned.as_str())),
+							)
+							.to_string(PostgresQueryBuilder),
+					)
+					.execute(&mut **tx)
+					.await?;
+					Ok(true)
+				})
+				.await
+			})
+		})
+		.await
+		.map_err(|error| Error::Internal(error.to_string()))?
+		.value?;
+		if !released {
 			return Ok(false);
 		}
-		let mut reservation = Query::select();
-		reservation
-			.column("digest")
-			.from("core_blob_uploads")
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.and_where(Expr::col("tenant").eq(tenant));
-		if matches!(release, Release::Expired) {
-			// Recheck on the locked version so renewal and adoption fence
-			// stale sweep candidates. Do not block a concurrent publisher.
-			reservation
-				.and_where(transfer::expired())
-				.lock(reinhardt::query::LockType::Update)
-				.lock_behavior(reinhardt::query::LockBehavior::SkipLocked);
-		} else {
-			reservation.lock(reinhardt::query::LockType::Update);
-		}
-		let digest: Option<Option<String>> =
-			crate::database::native::query_scalar(&reservation.to_string(PostgresQueryBuilder))
-				.scalar_optional(&mut *tx)
-				.await?;
-		let hash = match (digest, release) {
-			(None, Release::Expired) => return Ok(false),
-			// A store may finish a put after the expiry sweep. Reconcile that
-			// digest once more, still under the normal publication lock and
-			// only if no later reservation or committed catalogue row owns it.
-			(None, Release::Abandoned(late)) => late.map(str::to_owned),
-			(Some(hash), _) => hash,
-		};
-		if let Some(hash) = hash {
-			let lock = format!("core-blob:{tenant}:{hash}");
-			let acquired: bool = crate::database::native::query_scalar(
-				&Query::select()
-					.expr(SimpleExpr::CustomWithExpr(
-						"(pg_try_advisory_xact_lock(hashtextextended(?, 0)))".into(),
-						vec![Expr::value(lock).into()],
-					))
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_one(&mut *tx)
-			.await?;
-			if !acquired {
-				return Ok(false);
-			}
-			let committed: Option<String> = crate::database::native::query_scalar(
-				&Query::select()
-					.column(Alias::new("digest"))
-					.from(Alias::new("core_blobs"))
-					.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-					.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(&hash)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_optional(&mut *tx)
-			.await?;
-			if committed.is_none() && !other_writer(&mut tx, tenant, &hash, id).await? {
-				let digest = hash
-					.parse()
-					.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
-				self.blob_store().await?.delete(tenant, digest).await?;
-			}
-		}
-		crate::database::native::query(
-			&Query::delete()
-				.from_table(Alias::new("core_blob_uploads"))
-				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
-				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await?;
-		tx.commit().await?;
 		for path in [
 			self.object_path(id),
 			self.0.storage.join(".intents").join(id.to_string()),
@@ -791,30 +870,43 @@ impl Runtime {
 			if belongs_to(&entry.path(), tenant, id).await? == Some(false) {
 				continue;
 			}
-			let mut tx = pool.begin(&MAINTENANCE).await?;
-			let lock = format!("core-object:{id}");
-			crate::database::native::query(
-				&Query::select()
-					.expr(SimpleExpr::CustomWithExpr(
-						"(pg_advisory_xact_lock(hashtextextended(?, 0)))".into(),
-						vec![Expr::value(lock).into()],
-					))
-					.to_string(PostgresQueryBuilder),
-			)
-			.execute(&mut *tx)
-			.await?;
-			// Re-read after locking because the writer may have replaced the intent.
-			if belongs_to(&entry.path(), tenant, id).await? != Some(true) {
-				continue;
-			}
-			for path in [self.object_path(id), entry.path()] {
-				match tokio::fs::remove_file(path).await {
-					Ok(()) => {}
-					Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-					Err(error) => return Err(error.into()),
-				}
-			}
-			tx.commit().await?;
+			let path = entry.path();
+			let object_path = self.object_path(id);
+			let pool = pool.clone();
+			let tenant_owned = tenant.to_owned();
+			crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move {
+					pool.scoped_with(outside, &MAINTENANCE, async |tx| {
+						let lock = format!("core-object:{id}");
+						crate::database::native::query(
+							&Query::select()
+								.expr(SimpleExpr::CustomWithExpr(
+									"(pg_advisory_xact_lock(hashtextextended(?, 0)))".into(),
+									vec![Expr::value(lock).into()],
+								))
+								.to_string(PostgresQueryBuilder),
+						)
+						.execute(&mut **tx)
+						.await?;
+						// Re-read after locking because the writer may have replaced the intent.
+						if belongs_to(&path, &tenant_owned, id).await? != Some(true) {
+							return Ok(());
+						}
+						for path in [object_path, path] {
+							match tokio::fs::remove_file(path).await {
+								Ok(()) => {}
+								Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+								Err(error) => return Err(error.into()),
+							}
+						}
+						Ok(())
+					})
+					.await
+				})
+			})
+			.await
+			.map_err(|error| Error::Internal(error.to_string()))?
+			.value?;
 		}
 		Ok(())
 	}
@@ -823,6 +915,7 @@ impl Runtime {
 	/// acquired, absence of the object row proves these bytes have no owner.
 	pub(crate) async fn reconcile_orphan_batch(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		pool: &crate::database::native::Pool,
 		cursor: &mut Option<tokio::fs::ReadDir>,
 	) -> Result<()> {
@@ -849,116 +942,123 @@ impl Runtime {
 			let Ok(id) = id else {
 				continue;
 			};
-			let mut tx = pool.begin(&MAINTENANCE).await?;
-			let acquired: bool = {
-				let query_bind_1 = format!("core-object:{id}");
-				crate::database::native::query_scalar(
-					&Query::select()
-						.expr(SimpleExpr::CustomWithExpr(
-							"(pg_try_advisory_xact_lock(hashtextextended(?, 0)))".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_one(&mut *tx)
-				.await?
-			};
-			if !acquired {
-				continue;
-			}
-			// Never disturb a lease-backed upload reservation (tus or Drive staging).
-			let active_lease: Option<Uuid> = crate::database::native::query_scalar(
-				&Query::select()
-					.column(Alias::new("id"))
-					.from(Alias::new("core_blob_uploads"))
-					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
-					.and_where(transfer::active())
-					.limit(1)
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_optional(&mut *tx)
-			.await?;
-			if active_lease.is_some() {
-				continue;
-			}
-			if temporary {
-				match tokio::fs::remove_file(entry.path()).await {
-					Ok(()) => {}
-					Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-					Err(e) => return Err(e.into()),
-				}
-				tx.commit().await?;
-				continue;
-			}
-			let mut options = tokio::fs::OpenOptions::new();
-			options.read(true);
-			#[cfg(unix)]
-			options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-			let file = match options.open(entry.path()).await {
-				Ok(file) => file,
-				Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-				Err(e) => return Err(e.into()),
-			};
-			let metadata = file.metadata().await?;
-			if !metadata.is_file() || metadata.len() > 8192 {
-				return Err(Error::Conflict("unsafe object ownership intent".into()));
-			}
-			let mut bytes = vec![];
-			file.take(8193).read_to_end(&mut bytes).await?;
-			let intent: serde_json::Value = match serde_json::from_slice(&bytes) {
-				Ok(intent) => intent,
-				Err(error) => {
-					tracing::warn!(%id, %error, "skipping malformed object ownership intent");
-					continue;
-				}
-			};
-			if intent["id"] != id.to_string() || intent["tenant"].as_str().is_none_or(str::is_empty)
-			{
-				tracing::warn!(%id, "skipping invalid object ownership intent");
-				continue;
-			}
-			if let Some(hash) = intent["digest"].as_str() {
-				let digest = hash
-					.parse()
-					.map_err(|_| Error::Conflict("invalid object ownership intent".into()))?;
-				let tenant = intent["tenant"].as_str().ok_or(Error::Forbidden)?;
-				let lock = format!("core-blob:{tenant}:{hash}");
-				let acquired: bool = crate::database::native::query_scalar(
-					&Query::select()
-						.expr(SimpleExpr::CustomWithExpr(
-							"(pg_try_advisory_xact_lock(hashtextextended(?, 0)))".into(),
-							vec![Expr::value(lock).into()],
-						))
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_one(&mut *tx)
+			let removed = pool
+				.scoped_with(outside, &MAINTENANCE, async |tx| {
+					let acquired: bool = {
+						let query_bind_1 = format!("core-object:{id}");
+						crate::database::native::query_scalar(
+							&Query::select()
+								.expr(SimpleExpr::CustomWithExpr(
+									"(pg_try_advisory_xact_lock(hashtextextended(?, 0)))"
+										.to_owned(),
+									vec![Expr::value(query_bind_1.to_owned()).into()],
+								))
+								.to_string(PostgresQueryBuilder),
+						)
+						.scalar_one(&mut **tx)
+						.await?
+					};
+					if !acquired {
+						return Ok(false);
+					}
+					// Never disturb a lease-backed upload reservation (tus or Drive staging).
+					let active_lease: Option<Uuid> = crate::database::native::query_scalar(
+						&Query::select()
+							.column(Alias::new("id"))
+							.from(Alias::new("core_blob_uploads"))
+							.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
+							.and_where(transfer::active())
+							.limit(1)
+							.to_string(PostgresQueryBuilder),
+					)
+					.scalar_optional(&mut **tx)
+					.await?;
+					if active_lease.is_some() {
+						return Ok(false);
+					}
+					if temporary {
+						match tokio::fs::remove_file(entry.path()).await {
+							Ok(()) => {}
+							Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+							Err(e) => return Err(e.into()),
+						}
+						return Ok(false);
+					}
+					let mut options = tokio::fs::OpenOptions::new();
+					options.read(true);
+					#[cfg(unix)]
+					options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+					let file = match options.open(entry.path()).await {
+						Ok(file) => file,
+						Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+						Err(e) => return Err(e.into()),
+					};
+					let metadata = file.metadata().await?;
+					if !metadata.is_file() || metadata.len() > 8192 {
+						return Err(Error::Conflict("unsafe object ownership intent".into()));
+					}
+					let mut bytes = vec![];
+					file.take(8193).read_to_end(&mut bytes).await?;
+					let intent: serde_json::Value = match serde_json::from_slice(&bytes) {
+						Ok(intent) => intent,
+						Err(error) => {
+							tracing::warn!(%id, %error, "skipping malformed object ownership intent");
+							return Ok(false);
+						}
+					};
+					if intent["id"] != id.to_string()
+						|| intent["tenant"].as_str().is_none_or(str::is_empty)
+					{
+						tracing::warn!(%id, "skipping invalid object ownership intent");
+						return Ok(false);
+					}
+					if let Some(hash) = intent["digest"].as_str() {
+						let digest = hash.parse().map_err(|_| {
+							Error::Conflict("invalid object ownership intent".into())
+						})?;
+						let tenant = intent["tenant"].as_str().ok_or(Error::Forbidden)?;
+						let lock = format!("core-blob:{tenant}:{hash}");
+						let acquired: bool = crate::database::native::query_scalar(
+							&Query::select()
+								.expr(SimpleExpr::CustomWithExpr(
+									"(pg_try_advisory_xact_lock(hashtextextended(?, 0)))".into(),
+									vec![Expr::value(lock).into()],
+								))
+								.to_string(PostgresQueryBuilder),
+						)
+						.scalar_one(&mut **tx)
+						.await?;
+						if !acquired {
+							return Ok(false);
+						}
+						let exists: Option<String> = crate::database::native::query_scalar(
+							&Query::select()
+								.column(Alias::new("digest"))
+								.from(Alias::new("core_blobs"))
+								.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+								.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(hash)))
+								.to_string(PostgresQueryBuilder),
+						)
+						.scalar_optional(&mut **tx)
+						.await?;
+						if exists.is_none() && !other_writer(tx, tenant, hash, id).await? {
+							self.blob_store().await?.delete(tenant, digest).await?;
+						}
+					}
+					crate::database::native::query(
+						&Query::delete()
+							.from_table(Alias::new("core_blob_uploads"))
+							.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
+							.to_string(PostgresQueryBuilder),
+					)
+					.execute(&mut **tx)
+					.await?;
+					Ok(true)
+				})
 				.await?;
-				if !acquired {
-					continue;
-				}
-				let exists: Option<String> = crate::database::native::query_scalar(
-					&Query::select()
-						.column(Alias::new("digest"))
-						.from(Alias::new("core_blobs"))
-						.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-						.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(hash)))
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_optional(&mut *tx)
-				.await?;
-				if exists.is_none() && !other_writer(&mut tx, tenant, hash, id).await? {
-					self.blob_store().await?.delete(tenant, digest).await?;
-				}
+			if !removed {
+				continue;
 			}
-			crate::database::native::query(
-				&Query::delete()
-					.from_table(Alias::new("core_blob_uploads"))
-					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.execute(&mut *tx)
-			.await?;
-			tx.commit().await?;
 			match tokio::fs::remove_file(self.object_path(id)).await {
 				Ok(()) => {}
 				Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

@@ -1072,15 +1072,21 @@ async fn unsent_switch_preserves_embedding_calls(
 		point.digest.as_ref().unwrap(),
 	);
 	let embedding_calls = AtomicUsize::new(0);
-	let result = paid::run_reserved_index(
-		&f.store,
-		Some(replacement),
-		async {
-			embedding_calls.fetch_add(1, Ordering::SeqCst);
-			Ok(None)
+	let result = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			paid::run_reserved_index(
+				outside,
+				&f.store,
+				Some(replacement),
+				async |_| {
+					embedding_calls.fetch_add(1, Ordering::SeqCst);
+					Ok(None)
+				},
+				async |_, _, _| panic!("unsent replacement reached provider"),
+			)
+			.await
 		},
-		|_, _| async { panic!("unsent replacement reached provider") },
-	)
+	))
 	.await;
 	if saved {
 		assert_eq!(result.unwrap(), vec![1.0, 0.0, 0.0]);

@@ -70,31 +70,51 @@ impl ActivationRepository for Repository {
 				.map_err(|e| self.noted(e))?,
 		}))
 	}
-	async fn claim_scope(&self) -> aidash_application::Result<Box<dyn ClaimScope>> {
+	async fn claim_envelope(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		envelope: &aidash_domain::activation::Envelope,
+	) -> aidash_application::Result<aidash_application::activation::Handoff> {
 		let store = &self.harness.federation.store;
-		let tx = store
+		let scope = TenancyScope::Deployment(DeploymentScopeReason::ActivationClaim);
+		let capabilities = aidash_domain::run_state::PersistedCapability::supported();
+		let holds_recoveries = store
+			.recovery_cursors
+			.outage
+			.holds_recoveries(self.lease_seconds());
+		let node_id = self.node_id();
+		let lease_seconds = self.lease_seconds();
+		store
 			.pool
-			.begin(&TenancyScope::Deployment(
-				DeploymentScopeReason::ActivationClaim,
-			))
-			.await
-			.map_err(|e| self.noted(e))?
-			.into_executor()
-			.await
-			.map_err(|e| self.noted(e))?;
-		Ok(Box::new(scheduling::Scope {
-			capabilities: aidash_domain::run_state::PersistedCapability::supported(),
-			holds_recoveries: store
-				.recovery_cursors
-				.outage
-				.holds_recoveries(self.lease_seconds()),
-			tx,
-		}))
-	}
-	async fn recover(&self) -> aidash_application::Result<Option<(Run, Uuid)>> {
-		durable::recover(&self.harness.federation.store, self.lease_seconds())
+			.scoped_with(outside, &scope, async |tx| {
+				let mut claim_scope = scheduling::Scope {
+					capabilities,
+					holds_recoveries,
+					tx: tx.as_mut(),
+				};
+				aidash_application::activation::claim_with_scope(
+					&mut claim_scope,
+					node_id,
+					lease_seconds,
+					envelope,
+				)
+				.await
+				.map_err(Error::from)
+			})
 			.await
 			.map_err(|e| self.noted(e))
+	}
+	async fn recover(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+	) -> aidash_application::Result<Option<(Run, Uuid)>> {
+		durable::recover(
+			outside,
+			&self.harness.federation.store,
+			self.lease_seconds(),
+		)
+		.await
+		.map_err(|e| self.noted(e))
 	}
 	async fn reconcile(&self) -> aidash_application::Result<u64> {
 		let visibility = VisibilityEpoch::begin_for(&self.harness.federation.store, "activation")
@@ -183,7 +203,7 @@ impl VisibilityScope for Visibility {
 }
 
 #[async_trait]
-impl ClaimScope for scheduling::Scope<Box<dyn TransactionExecutor>> {
+impl ClaimScope for scheduling::Scope<&mut dyn TransactionExecutor> {
 	async fn read_run(&mut self, id: Uuid) -> aidash_application::Result<RawRun> {
 		let (sql, values) = Query::select()
 			.column(ColumnRef::Asterisk)
@@ -322,8 +342,5 @@ impl ClaimScope for scheduling::Scope<Box<dyn TransactionExecutor>> {
 			.await
 			.map_err(Error::from)?;
 		Ok(())
-	}
-	async fn commit(self: Box<Self>) -> aidash_application::Result<()> {
-		self.tx.commit().await.map_err(Error::from).map_err(error)
 	}
 }

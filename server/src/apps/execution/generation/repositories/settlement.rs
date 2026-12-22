@@ -3,9 +3,7 @@ use crate::store::Store;
 use aidash_application::tenancy::TenancyScope;
 use aidash_application::{
 	Result,
-	ports::generation::settlement::{
-		GenerationSettlementRepository, GenerationSettlementScope, GenerationSettlementSession,
-	},
+	ports::generation::settlement::{GenerationSettlementRepository, GenerationSettlementScope},
 };
 use aidash_domain::generation::{
 	remote::{Attempt, Purpose, ReservedCharge},
@@ -29,75 +27,44 @@ pub(crate) struct NativeSettlementRepository {
 pub(crate) struct NativeSettlementScope<'a> {
 	pub transaction: &'a mut crate::database::native::Transaction,
 }
-struct Session {
-	transaction: crate::database::native::Transaction,
-}
-impl Session {
-	fn scope(&mut self) -> NativeSettlementScope<'_> {
-		NativeSettlementScope {
-			transaction: &mut self.transaction,
-		}
-	}
-}
-
 #[async_trait]
 impl GenerationSettlementRepository for NativeSettlementRepository {
-	async fn begin(&self) -> Result<Box<dyn GenerationSettlementSession>> {
-		Ok(Box::new(Session {
-			transaction: self.store.pool.begin(&self.scope).await?,
-		}))
-	}
-}
-#[async_trait]
-impl GenerationSettlementSession for Session {
-	async fn commit(self: Box<Self>) -> Result<()> {
-		self.transaction.commit().await?;
-		Ok(())
-	}
-}
-#[async_trait]
-impl GenerationSettlementScope for Session {
-	async fn lock_attempt(&mut self, attempt: Uuid, digest: &str) -> Result<Attempt> {
-		self.scope().lock_attempt(attempt, digest).await
-	}
-	async fn reservations(&mut self, attempt: Uuid, digest: &str) -> Result<Vec<ReservedCharge>> {
-		self.scope().reservations(attempt, digest).await
-	}
-	async fn record_usage(
-		&mut self,
-		id: Uuid,
-		tokens: i64,
-		purpose: Purpose,
-		release_call: bool,
-	) -> Result<u64> {
-		self.scope()
-			.record_usage(id, tokens, purpose, release_call)
-			.await
-	}
-	async fn request(&mut self, id: Uuid) -> Result<Request> {
-		self.scope().request(id).await
-	}
-	async fn refund_policy(
-		&mut self,
-		job: &Request,
-		purpose: Purpose,
-		release_call: bool,
-	) -> Result<u64> {
-		self.scope().refund_policy(job, purpose, release_call).await
-	}
-	async fn settle_reservation(
-		&mut self,
-		id: Uuid,
-		attempt: Uuid,
-		state: &str,
-		reported: Option<i64>,
+	async fn finalize_all(
+		&self,
+		usage: &aidash_domain::generation::remote::Usage,
+		result: &aidash_domain::generation::remote::Finalization,
+		digest: &str,
+		decision: &aidash_domain::generation::remote::Settlement,
 	) -> Result<()> {
-		self.scope()
-			.settle_reservation(id, attempt, state, reported)
-			.await
-	}
-	async fn save_finalization(&mut self, attempt: Uuid, result: &Value) -> Result<()> {
-		self.scope().save_finalization(attempt, result).await
+		let store = self.store.clone();
+		let scope = self.scope.clone();
+		let usage = usage.clone();
+		let result = result.clone();
+		let digest = digest.to_owned();
+		let decision = decision.clone();
+		crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				store
+					.pool
+					.scoped_with(outside, &scope, async |tx| {
+						let mut settlement = NativeSettlementScope { transaction: tx };
+						aidash_application::generation::settlement::finalize_in(
+							&mut settlement,
+							&usage,
+							&result,
+							&digest,
+							&decision,
+						)
+						.await
+						.map_err(crate::Error::from)
+					})
+					.await
+			})
+		})
+		.await
+		.map_err(|_| aidash_application::Error::Conflict("node is draining".into()))?
+		.value
+		.map_err(Into::into)
 	}
 }
 

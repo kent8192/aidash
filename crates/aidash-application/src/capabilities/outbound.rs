@@ -4,31 +4,18 @@ use crate::{
 	ports::capabilities::outbound::{OutboundRepository, OutboundTransport},
 	task_group::spawn_isolated_root,
 };
-use aidash_domain::capabilities::{
-	outbound::{attempted, completed},
-	records::Record,
-};
+use aidash_domain::capabilities::records::Record;
 use chrono::{Duration, Utc};
 use std::{sync::Arc, time::Duration as StdDuration};
 use uuid::Uuid;
 async fn check_withdrawn(
+	outside: &mut OutsideTx,
 	repository: &dyn OutboundRepository,
 	record: &Record,
 	waiting: &mut bool,
 ) -> bool {
-	let checked = async {
-		let mut scope = repository.begin(record).await?;
-		let checked = async {
-			let current = scope.load(record.id).await?;
-			scope.authorize(&current).await?;
-			Ok(None)
-		}
-		.await;
-		scope.finish(checked).await
-	}
-	.await;
-	match checked {
-		Ok(_) => {
+	match repository.check_withdrawn(outside, record).await {
+		Ok(()) => {
 			*waiting = false;
 			false
 		}
@@ -54,19 +41,15 @@ pub async fn drive(
 	if snapshot.state == "attempted" {
 		return repository.fail(id, "OUTBOUND_EFFECT_UNCERTAIN").await;
 	}
-	let mut scope = repository.begin(&snapshot).await?;
-	let accepted = async {
-		let mut record = scope.load(id).await?;
-		if record.state != "approved" {
-			return Ok(None);
-		}
-		attempted(&mut record, Utc::now(), Utc::now() + Duration::seconds(90));
-		scope.authorize(&record).await?;
-		scope.update(&mut record).await?;
-		Ok(Some(record))
-	}
-	.await;
-	let Some(record) = scope.finish(accepted).await? else {
+	let Some(record) = repository
+		.admit_attempt(
+			outside,
+			&snapshot,
+			Utc::now(),
+			Utc::now() + Duration::seconds(90),
+		)
+		.await?
+	else {
 		return Ok(());
 	};
 	let policy = repository.fetch_policy();
@@ -80,7 +63,7 @@ pub async fn drive(
 			});
 			let deadline = tokio::time::Instant::now() + StdDuration::from_secs(60);
 			let mut waiting = false;
-			if check_withdrawn(repository, &record, &mut waiting).await {
+			if check_withdrawn(outside, repository, &record, &mut waiting).await {
 				Err(Error::Forbidden)
 			} else {
 				loop {
@@ -110,7 +93,7 @@ pub async fn drive(
 									"outbound timeout",
 								));
 							}
-							if check_withdrawn(repository, &record, &mut waiting).await {
+							if check_withdrawn(outside, repository, &record, &mut waiting).await {
 								break Err(Error::Forbidden);
 							}
 						}
@@ -127,18 +110,9 @@ pub async fn drive(
 		}
 		Err(_) => return repository.fail(id, "OUTBOUND_STOPPED").await,
 	};
-	let mut scope = repository.begin(&record).await?;
-	let result = async {
-		let mut record = scope.load(id).await?;
-		let run = scope.authorize(&record).await?;
-		let (file_id, digest) = scope.put(record.area_id, &bytes).await?;
-		completed(&mut record, file_id, digest, status, &bytes, &final_url);
-		scope.update(&mut record).await?;
-		scope.event(&run, id, status).await?;
-		Ok(None)
-	}
-	.await;
-	scope.finish(result).await.map(|_| ())
+	repository
+		.complete_attempt(outside, &record, status, &bytes, &final_url)
+		.await
 }
 pub async fn reconcile(
 	outside: &mut OutsideTx,

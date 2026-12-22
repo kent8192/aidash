@@ -7,7 +7,10 @@ use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::scratch::execution_pod::ACTIVE_SPACE_WINDOW;
 use std::collections::BTreeSet;
 
-pub(crate) async fn reconcile(store: &Store) -> Result<()> {
+pub(crate) async fn reconcile(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<()> {
 	let _pass = sweep::Pass::start("warm_pool");
 	let Some(size) = observations::warm_pool_size() else {
 		return Ok(());
@@ -16,29 +19,29 @@ pub(crate) async fn reconcile(store: &Store) -> Result<()> {
 		cluster::largest_free_bytes(store).await;
 	}
 	let cutoff = Utc::now() - ACTIVE_SPACE_WINDOW;
-	let mut tx = store
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
+	let spaces = store
 		.pool
-		.begin(&TenancyScope::Deployment(
-			DeploymentScopeReason::CapabilityMaintenance,
-		))
-		.await?;
-	let mut spaces = BTreeSet::new();
-	for row in TaskPod::objects()
-		.filter(TaskPod::field_last_active_at().gt(cutoff))
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(DbError::from)?
-		.into_iter()
-		.chain(
-			TaskPod::objects()
-				.filter(TaskPod::field_task_id().is_null())
-				.all_with_executor(&mut *tx)
+		.scoped_with(outside, &scope, async |tx| {
+			let mut spaces = BTreeSet::new();
+			for row in TaskPod::objects()
+				.filter(TaskPod::field_last_active_at().gt(cutoff))
+				.all_with_executor(&mut **tx)
 				.await
-				.map_err(DbError::from)?,
-		) {
-		spaces.insert((row.tenant, row.scratch_space_id));
-	}
-	tx.commit().await?;
+				.map_err(DbError::from)?
+				.into_iter()
+				.chain(
+					TaskPod::objects()
+						.filter(TaskPod::field_task_id().is_null())
+						.all_with_executor(&mut **tx)
+						.await
+						.map_err(DbError::from)?,
+				) {
+				spaces.insert((row.tenant, row.scratch_space_id));
+			}
+			Ok(spaces)
+		})
+		.await?;
 	for (tenant, space) in spaces {
 		if let Err(error) = sweep::attempt(
 			"warm_pool",

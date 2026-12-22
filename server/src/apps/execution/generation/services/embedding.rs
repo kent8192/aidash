@@ -1,9 +1,6 @@
 //! HTTP and worker embedding callers share the application authority and accounting flow.
 use crate::{
-	Result,
-	authorization::access::{Access, PinnedAuthority},
-	semantic::EmbeddingConfig,
-	store::Store,
+	Result, authorization::access::PinnedAuthority, semantic::EmbeddingConfig, store::Store,
 };
 use aidash_application::{OutsideTx, generation::embedding as application};
 use futures_util::future::BoxFuture;
@@ -11,29 +8,6 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 pub(crate) use application::{Origin, Reservation};
-
-pub(crate) async fn reserve_input(
-	access: &mut Access,
-	store: &Store,
-	thread: Uuid,
-	config: &EmbeddingConfig,
-	input: aidash_domain::semantic::EmbeddingInput<'_>,
-	origin: Origin,
-) -> Result<Option<Reservation>> {
-	let tenancy = access.tenancy()?;
-	application::reserve_input(
-		&mut crate::bootstrap::generation_embedding_authority_scope(access),
-		Arc::new(crate::bootstrap::generation_embedding_repository(
-			store, tenancy,
-		)),
-		thread,
-		config,
-		input,
-		origin,
-	)
-	.await
-	.map_err(Into::into)
-}
 
 /// `tenancy` is the scope of the reservation: the Tenant whose bank or Run
 /// asks for the embedding, which holds even when no origin lease applies.
@@ -56,20 +30,18 @@ pub(crate) fn reserve_many<'a>(
 		for authority in authorities {
 			approved.extend(approve(outside, authority, store, config, optional).await?);
 		}
-		super::budget::charge(
+		application::reserve_approved(
 			outside,
-			"generation::embedding::reserve_many",
-			Box::pin(application::reserve_approved(
-				approved,
-				Arc::new(crate::bootstrap::generation_embedding_repository(
-					store, tenancy,
-				)),
-				thread,
-				aidash_domain::semantic::EmbeddingInput::Text(text),
-				origin,
+			approved,
+			Arc::new(crate::bootstrap::generation_embedding_repository(
+				store, tenancy,
 			)),
+			thread,
+			aidash_domain::semantic::EmbeddingInput::Text(text),
+			origin,
 		)
 		.await
+		.map_err(Into::into)
 	})
 }
 

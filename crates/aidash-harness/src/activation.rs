@@ -268,7 +268,7 @@ impl Runtime {
 					let visibility = repository.visibility().await?;
 					metrics::counter!("aidash_activation_recovery_scans_total").increment(1);
 					let started = Instant::now();
-					let run = repository.recover().await?;
+					let run = repository.recover(outside).await?;
 					let elapsed = started.elapsed();
 					metrics::gauge!("aidash_activation_last_recovery_timestamp_seconds")
 						.set(chrono::Utc::now().timestamp() as f64);
@@ -392,7 +392,7 @@ impl Runtime {
 	) -> Result<()> {
 		let started = Instant::now();
 		let mut elapsed = Duration::ZERO;
-		let disposition = activation::receive(repository, message, || {
+		let disposition = activation::receive(outside, repository, message, || {
 			elapsed = started.elapsed();
 			self.progress.store(true, Ordering::Release)
 		})

@@ -12,7 +12,12 @@ use uuid::Uuid;
 pub trait ReceiptOutputScope: Send {
 	fn limits(&self) -> aidash_domain::capabilities::operations::reconciliation::Limits;
 	async fn put(&mut self, kind: &str, bytes: &[u8]) -> Result<(Uuid, String)>;
-	async fn commit(self: Box<Self>, proof: &str, output: Value) -> Result<()>;
+	async fn commit(
+		self: Box<Self>,
+		outside: &mut crate::OutsideTx,
+		proof: &str,
+		output: Value,
+	) -> Result<()>;
 }
 #[async_trait]
 pub trait OperationProcessingRepository: OperationReconciliationRepository {

@@ -467,57 +467,47 @@ pub(super) async fn published(
 	Ok(())
 }
 
-/// Activation bookkeeping reaches the Runs of every Tenant.
-async fn claim(store: &Store) -> Result<Box<dyn TransactionExecutor>> {
-	store
-		.pool
-		.begin(&TenancyScope::Deployment(
-			DeploymentScopeReason::ActivationClaim,
-		))
-		.await?
-		.into_executor()
-		.await
-}
-
-pub(super) async fn recover(store: &Store, seconds: i32) -> Result<Option<(Run, Uuid)>> {
+pub(super) async fn recover(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	seconds: i32,
+) -> Result<Option<(Run, Uuid)>> {
 	let _pass = sweep::Pass::start("activation_recovery");
 	// Never reserve a DB connection while queuing for the shared cursor.
 	let mut cursor = store.recovery_cursors.execution.lock().await;
-	let mut tx = sweep::bounded(claim(store)).await?;
 	let token = Uuid::new_v4();
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::ActivationClaim);
 	// The recovery cursor advances before a candidate's effects. On a
 	// secondary wait roll the entire attempt back and retain that cursor,
 	// so the next scan reaches unrelated work before wrapping around.
-	let result: Result<Option<(Run, Uuid)>> = async {
-		let Some(run) = Store::lease_run_in(
-			tx.as_mut(),
-			token,
-			seconds,
-			None,
-			store.deployment.as_str(),
-			&mut cursor,
-			store.recovery_cursors.outage.holds_recoveries(seconds),
-		)
-		.await?
-		else {
-			return Ok(None);
-		};
-		let id = request_native(tx.as_mut(), run.id).await?;
-		record_claim(tx.as_mut(), id, &run, token, seconds, "recovery").await?;
-		Ok(Some((run, id)))
-	}
-	.await;
+	let result: Result<Option<(Run, Uuid)>> =
+		sweep::bounded(store.pool.scoped_with(outside, &scope, async |tx| {
+			let Some(run) = Store::lease_run_in(
+				tx.as_mut(),
+				token,
+				seconds,
+				None,
+				store.deployment.as_str(),
+				&mut cursor,
+				store.recovery_cursors.outage.holds_recoveries(seconds),
+			)
+			.await?
+			else {
+				return Ok(None);
+			};
+			let id = request_native(tx.as_mut(), run.id).await?;
+			record_claim(tx.as_mut(), id, &run, token, seconds, "recovery").await?;
+			Ok(Some((run, id)))
+		}))
+		.await;
 	let subject = cursor.as_ref().map(|(_, id)| *id).unwrap_or_default();
 	sweep::record("activation_recovery", subject, &result);
 	if result.as_ref().is_err_and(sweep::busy) {
-		tx.rollback().await?;
 		return Ok(None);
 	}
 	let Some((run, id)) = result? else {
-		tx.commit().await?;
 		return Ok(None);
 	};
-	tx.commit().await?;
 	metrics::counter!("aidash_activation_claims_total", "source" => "recovery").increment(1);
 	tracing::info!(run_id=%run.id, activation_id=%id, worker_pid=std::process::id(), "recovery lease committed");
 	Ok(Some((run, token)))

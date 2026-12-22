@@ -1311,7 +1311,8 @@ impl Models {
 				observed.map(|response| &response.reported),
 			)
 			.await;
-		let recorded = crate::apps::execution::models::subnode_journal::batch::transaction!(
+		let recorded = crate::apps::execution::models::subnode_journal::batch::transaction_with!(
+			outside,
 			&self.store.control_pool,
 			&scope,
 			async |tx| {
@@ -1341,7 +1342,7 @@ impl Models {
 						.and_where(Expr::col("provider_usage").is_null())
 						.to_string(PostgresQueryBuilder),
 				)
-				.execute(&mut *tx)
+				.execute(&mut **tx)
 				.await?
 				.rows_affected();
 				if recorded == 1 {
@@ -1366,7 +1367,7 @@ impl Models {
 		// A truncated or refused answer can carry billable terminal usage.
 		if let Some(observed) = observed {
 			if let Some(attribution) = attribution {
-				attribution.settle(observed).await?;
+				attribution.settle(outside, observed).await?;
 			}
 			if let Some(remote) = remote {
 				remote
@@ -1546,7 +1547,7 @@ impl Models {
 				.await?;
 		}
 		if let Some(local) = local {
-			local.settle(output.tokens).await?;
+			local.settle(outside, output.tokens).await?;
 		}
 		if let Some(remote) = remote {
 			remote.settle(output.tokens).await?;

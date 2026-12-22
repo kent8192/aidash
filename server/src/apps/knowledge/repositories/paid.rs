@@ -415,18 +415,23 @@ impl Replacement {
 type Allowance =
 	Option<Box<dyn aidash_application::ports::semantic::embedding::EmbeddingAllowance>>;
 
-pub(crate) async fn run_reserved_index<F>(
+pub(crate) async fn run_reserved_index(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	replacement: Option<Replacement>,
-	reserve: impl Future<Output = aidash_application::Result<Allowance>>,
-	invoke: impl FnOnce(Option<Dispatch>, Allowance) -> F,
-) -> aidash_application::Result<Vec<f32>>
-where
-	F: Future<Output = aidash_application::Result<Vec<f32>>>,
-{
+	reserve: impl AsyncFnOnce(
+		&mut aidash_application::OutsideTx,
+	) -> aidash_application::Result<Allowance>,
+	invoke: impl AsyncFnOnce(
+		&mut aidash_application::OutsideTx,
+		Option<Dispatch>,
+		Allowance,
+	) -> aidash_application::Result<Vec<f32>>,
+) -> aidash_application::Result<Vec<f32>> {
 	// A saved vector or blocked switch bypasses the reservation entirely.
 	run_index(store, replacement, |dispatch| async move {
-		invoke(dispatch, reserve.await?).await
+		let allowance = reserve(outside).await?;
+		invoke(outside, dispatch, allowance).await
 	})
 	.await
 }

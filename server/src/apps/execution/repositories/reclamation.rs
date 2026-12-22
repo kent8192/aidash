@@ -5,10 +5,13 @@ use crate::apps::execution::capabilities::services::{
 	sessions,
 };
 use crate::{Result as NativeResult, store::Store};
-use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_application::{
-	Result,
-	ports::capabilities::reclamation::{ReclamationRepository, ReclamationScope},
+	OutsideTx, Result,
+	capabilities::reclamation::{finish_reference_release_in, reclaim_or_prepare_in},
+	ports::capabilities::reclamation::{
+		PendingReferenceRelease, ReclamationRepository, ReclamationScope,
+	},
+	tenancy::{DeploymentScopeReason, TenancyScope},
 };
 use aidash_domain::capabilities::records::Record;
 use async_trait::async_trait;
@@ -97,17 +100,69 @@ impl<'a> Repository<'a> {
 		}
 	}
 }
-struct Scope<'a> {
+struct Scope<'a, 't> {
 	store: &'a Store,
-	tx: crate::database::native::Transaction,
+	tx: &'t mut crate::database::native::Transaction,
 }
 #[async_trait]
 impl ReclamationRepository for Repository<'_> {
-	async fn begin(&self) -> Result<Box<dyn ReclamationScope + '_>> {
-		Ok(Box::new(Scope {
-			store: self.store,
-			tx: self.store.pool.begin(&MAINTENANCE).await?,
-		}))
+	async fn reclaim_or_prepare(
+		&self,
+		outside: &mut OutsideTx,
+		id: Uuid,
+	) -> Result<Option<PendingReferenceRelease>> {
+		self.store
+			.pool
+			.scoped_with(outside, &MAINTENANCE, async |tx| {
+				let mut scope = Scope {
+					store: self.store,
+					tx,
+				};
+				let (_changed, release) = reclaim_or_prepare_in(&mut scope, id)
+					.await
+					.map_err(crate::Error::from)?;
+				Ok(release)
+			})
+			.await
+			.map_err(Into::into)
+	}
+	async fn finish_reference_release(
+		&self,
+		outside: &mut OutsideTx,
+		id: Uuid,
+		pending: &PendingReferenceRelease,
+		undispatched_absent: bool,
+	) -> Result<()> {
+		self.store
+			.pool
+			.scoped_with(outside, &MAINTENANCE, async |tx| {
+				let mut scope = Scope {
+					store: self.store,
+					tx,
+				};
+				finish_reference_release_in(&mut scope, id, pending, undispatched_absent)
+					.await
+					.map_err(crate::Error::from)?;
+				Ok(())
+			})
+			.await
+			.map_err(Into::into)
+	}
+	async fn reclaim_working(&self, outside: &mut OutsideTx, id: Uuid) -> Result<()> {
+		self.store
+			.pool
+			.scoped_with(outside, &MAINTENANCE, async |tx| {
+				let mut scope = Scope {
+					store: self.store,
+					tx,
+				};
+				if let Some(tenant) = scope.working_tenant(id).await.map_err(crate::Error::from)? {
+					scope.erase(&tenant, id).await.map_err(crate::Error::from)?;
+				}
+				Ok(())
+			})
+			.await
+			.map_err(Into::into)
 	}
 	async fn retained(&self, after: Uuid) -> Result<Vec<Uuid>> {
 		let result:NativeResult<Vec<Uuid>>=async {
@@ -176,15 +231,15 @@ let ids: Vec<Uuid> = {
 	async fn journal(&self, cursor: &mut Uuid) -> Result<()> {
 		super::journal_query::reap(self.store, cursor).await
 	}
-	async fn orphans(&self) -> Result<()> {
+	async fn orphans(&self, outside: &mut OutsideTx) -> Result<()> {
 		let mut cursor = self.orphan_cursor.lock().await;
 		let reconciliation = self
 			.store
 			.capabilities
-			.reconcile_orphan_batch(&self.store.pool, &mut cursor)
+			.reconcile_orphan_batch(outside, &self.store.pool, &mut cursor)
 			.await;
 		drop(cursor);
-		let reclamation = reclaim_unreferenced_blobs(self.store).await;
+		let reclamation = reclaim_unreferenced_blobs(outside, self.store).await;
 		reconciliation?;
 		reclamation.map_err(Into::into)
 	}
@@ -252,7 +307,7 @@ pub(crate) async fn unreferenced_blobs(
 }
 
 /// Reap only blobs whose object and reference removals already committed.
-async fn reclaim_unreferenced_blobs(store: &Store) -> NativeResult<()> {
+async fn reclaim_unreferenced_blobs(outside: &mut OutsideTx, store: &Store) -> NativeResult<()> {
 	let candidates: Vec<(String, String)> = crate::database::native::query_as(
 		&unreferenced_blobs_query()
 			.columns(["tenant", "digest"].map(Alias::new))
@@ -263,9 +318,13 @@ async fn reclaim_unreferenced_blobs(store: &Store) -> NativeResult<()> {
 	.fetch_all(store.pool.in_scope(&MAINTENANCE))
 	.await?;
 	for (tenant, digest) in candidates {
-		let mut tx = store.pool.begin(&MAINTENANCE).await?;
-		reclaim_blob(store, &mut tx, &tenant, &digest).await?;
-		tx.commit().await?;
+		store
+			.pool
+			.scoped_with(outside, &MAINTENANCE, async |tx| {
+				reclaim_blob(store, tx, &tenant, &digest).await?;
+				Ok(())
+			})
+			.await?;
 	}
 	Ok(())
 }
@@ -380,7 +439,7 @@ pub(crate) async fn reclaim_blob(
 }
 
 #[async_trait]
-impl ReclamationScope for Scope<'_> {
+impl ReclamationScope for Scope<'_, '_> {
 	async fn load(&mut self, id: Uuid) -> Result<Record> {
 		let result: NativeResult<NativeRecord> = async {
 			let record: NativeRecord = {
@@ -398,7 +457,7 @@ impl ReclamationScope for Scope<'_> {
 						.lock(LockType::Update)
 						.to_string(PostgresQueryBuilder),
 				)
-				.fetch_one(&mut *self.tx)
+				.fetch_one(&mut **self.tx)
 				.await?
 			};
 			Ok(record)
@@ -443,7 +502,7 @@ impl ReclamationScope for Scope<'_> {
 						)
 						.to_string(PostgresQueryBuilder),
 				)
-				.execute(&mut *self.tx)
+				.execute(&mut **self.tx)
 				.await?
 			};
 			Ok(())
@@ -461,7 +520,7 @@ impl ReclamationScope for Scope<'_> {
 					.and_where(Expr::col(Alias::new("holder_kind")).eq(Expr::value("receipt")))
 					.to_string(PostgresQueryBuilder),
 			)
-			.execute(&mut *self.tx)
+			.execute(&mut **self.tx)
 			.await?;
 			Ok(())
 		}
@@ -496,7 +555,7 @@ impl ReclamationScope for Scope<'_> {
 						.and_where(Expr::col(Alias::new("area_id")).is_null())
 						.to_string(PostgresQueryBuilder),
 				)
-				.scalar_optional(&mut *self.tx)
+				.scalar_optional(&mut **self.tx)
 				.await?
 			};
 			Ok(kind)
@@ -521,12 +580,12 @@ impl ReclamationScope for Scope<'_> {
 				.lock_behavior(LockBehavior::SkipLocked)
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_optional(&mut *self.tx)
+		.scalar_optional(&mut **self.tx)
 		.await?;
 		if locked.is_none() {
 			let existing: Option<Uuid> =
 				crate::database::native::query_scalar(&object().to_string(PostgresQueryBuilder))
-					.scalar_optional(&mut *self.tx)
+					.scalar_optional(&mut **self.tx)
 					.await?;
 			return Ok(existing.is_some());
 		}
@@ -539,7 +598,7 @@ impl ReclamationScope for Scope<'_> {
 				.limit(1)
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_optional(&mut *self.tx)
+		.scalar_optional(&mut **self.tx)
 		.await?;
 		Ok(found.is_some())
 	}
@@ -561,7 +620,7 @@ impl ReclamationScope for Scope<'_> {
 						.lock(LockType::Update)
 						.to_string(PostgresQueryBuilder),
 				)
-				.scalar_optional(&mut *self.tx)
+				.scalar_optional(&mut **self.tx)
 				.await?
 			};
 			Ok(tenant)
@@ -572,22 +631,14 @@ impl ReclamationScope for Scope<'_> {
 	async fn erase(&mut self, tenant: &str, id: Uuid) -> Result<()> {
 		self.store
 			.capabilities
-			.erase_committed(&mut self.tx, tenant, id, false)
+			.erase_committed(self.tx, tenant, id, false)
 			.await
 			.map_err(Into::into)
 	}
 	async fn update(&mut self, record: &mut Record) -> Result<()> {
 		let mut current = native(record);
-		records::update_committed(&mut self.tx, &mut current).await?;
+		records::update_committed(self.tx, &mut current).await?;
 		record.revision = current.revision;
 		Ok(())
-	}
-	async fn finish(self: Box<Self>, result: Result<bool>) -> Result<()> {
-		let Scope { tx, .. } = *self;
-		match result {
-			Ok(true) => tx.commit().await.map_err(|error| error.into()),
-			Ok(false) => Ok(()),
-			Err(error) => Err(error),
-		}
 	}
 }

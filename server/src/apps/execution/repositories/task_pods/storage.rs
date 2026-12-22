@@ -139,46 +139,53 @@ pub(crate) async fn write_hold(store: &Store, tenant: &str, task: Uuid) -> Resul
 
 /// Pin old Layers before the process can accept settings changes. A previous
 /// operator may have expanded one above today's default.
-pub(crate) async fn pin_existing(store: &Store, policy: &PodCapacityPolicy) -> Result<()> {
+pub(crate) async fn pin_existing(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	policy: &PodCapacityPolicy,
+) -> Result<()> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
-	let mut tx = store.pool.begin(&scope).await?;
-	let mut ceilings = std::collections::HashMap::new();
-	loop {
-		let rows = TaskLayer::objects()
-			.filter(TaskLayer::field_storage_ceiling_bytes().is_null())
-			.order_by(&["id"])
-			.limit(128)
-			.select_for_update()
-			.all_with_executor(&mut *tx)
-			.await
-			.map_err(DbError::from)?;
-		if rows.is_empty() {
-			tx.commit().await?;
-			return Ok(());
-		}
-		for mut layer in rows {
-			let ceiling = match ceilings.get(&layer.tenant) {
-				Some(n) => *n,
-				None => {
-					let effective =
-						crate::apps::identity::repositories::execution_settings::task_pod_capacity(
-							&mut *tx,
-							&layer.tenant,
-							policy,
-						)
-						.await?;
-					let n = effective.capacity.storage_bytes as i64;
-					ceilings.insert(layer.tenant.clone(), n);
-					n
+	store
+		.pool
+		.scoped_with(outside, &scope, async |tx| {
+			let mut ceilings = std::collections::HashMap::new();
+			loop {
+				let rows = TaskLayer::objects()
+					.filter(TaskLayer::field_storage_ceiling_bytes().is_null())
+					.order_by(&["id"])
+					.limit(128)
+					.select_for_update()
+					.all_with_executor(&mut **tx)
+					.await
+					.map_err(DbError::from)?;
+				if rows.is_empty() {
+					return Ok(());
 				}
-			};
-			layer.storage_ceiling_bytes = Some(layer.storage_bytes.max(ceiling));
-			TaskLayer::objects()
-				.save_with_executor(&mut *tx, &layer)
-				.await
-				.map_err(DbError::from)?;
-		}
-	}
+				for mut layer in rows {
+					let ceiling = match ceilings.get(&layer.tenant) {
+						Some(n) => *n,
+						None => {
+							let effective =
+								crate::apps::identity::repositories::execution_settings::task_pod_capacity(
+									&mut **tx,
+									&layer.tenant,
+									policy,
+								)
+								.await?;
+							let n = effective.capacity.storage_bytes as i64;
+							ceilings.insert(layer.tenant.clone(), n);
+							n
+						}
+					};
+					layer.storage_ceiling_bytes = Some(layer.storage_bytes.max(ceiling));
+					TaskLayer::objects()
+						.save_with_executor(&mut **tx, &layer)
+						.await
+						.map_err(DbError::from)?;
+				}
+			}
+		})
+		.await
 }
 
 pub(super) async fn effective(
