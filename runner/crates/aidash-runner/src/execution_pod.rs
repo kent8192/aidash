@@ -1003,7 +1003,7 @@ impl Controller {
 		}
 		let name = pod_name(b)?;
 		let lock = self.session_lock(format!("pod:{name}"))?;
-		let pod_guard = lock.lock().await;
+		let _pod_guard = lock.lock().await;
 		let resolved_source = self.image_source()?.to_owned();
 		let settings = manifest(&self.config, b, &resolved_source)?;
 		self.kube
@@ -1033,6 +1033,15 @@ impl Controller {
 		{
 			return Err(fail("unconfirmed_layer_volume"));
 		}
+		let path = self.space_file(&name);
+		let mut state = if path.try_exists().map_err(|_| unavailable())? {
+			read(&path).map_err(|_| unavailable())?
+		} else {
+			json!({})
+		};
+		if state["unconfirmed_stop"] == true {
+			return Err(fail("termination_unconfirmed"));
+		}
 		let mut pod = match self.pod(&name).await? {
 			Some(p) => p,
 			None => self
@@ -1043,15 +1052,6 @@ impl Controller {
 		};
 		let uid = pod.metadata.uid.clone().ok_or_else(unavailable)?;
 		if pod.metadata.deletion_timestamp.is_some() {
-			return Err(fail("termination_unconfirmed"));
-		}
-		let path = self.space_file(&name);
-		let mut state = if path.try_exists().map_err(|_| unavailable())? {
-			read(&path).map_err(|_| unavailable())?
-		} else {
-			json!({})
-		};
-		if state["unconfirmed_stop"] == true {
 			return Err(fail("termination_unconfirmed"));
 		}
 		if !b["placement"].is_null() && !state["pod_uid"].is_null() && state["pod_uid"] != uid {
@@ -1081,16 +1081,14 @@ impl Controller {
 		let phase = pod.status.as_ref().and_then(|s| s.phase.as_deref());
 		let deleting = pod.metadata.deletion_timestamp.is_some();
 		if is_already_admitted(&state, &uid, phase, deleting, placement, warm) {
-			// Release the per-Pod lock while awaiting the guest helper, then
-			// re-verify persisted state and live Pod identity under the lock so
-			// a concurrent stop/delete cannot be masked by a stale receipt.
-			drop(pod_guard);
 			let image_changed =
 				self.helper(&name, &["image-status", image]).await?["image_changed"]
 					.as_bool()
 					.ok_or_else(|| fail("image_status_unavailable"))?;
-			let _pod_guard = lock.lock().await;
-			let current_state = if path.try_exists().map_err(|_| unavailable())? {
+			// Re-verify persisted state and live Kubernetes Pod status after
+			// awaiting the guest helper so external deletion/eviction or stop
+			// intent cannot be masked by a stale cached receipt.
+			let mut current_state = if path.try_exists().map_err(|_| unavailable())? {
 				read(&path).map_err(|_| unavailable())?
 			} else {
 				return Err(fail("stale_generation"));
@@ -1121,6 +1119,19 @@ impl Controller {
 			) {
 				return Err(fail("stale_generation"));
 			}
+			let slots = b["command_slots"].as_u64().unwrap_or(32);
+			if current_state["command_slots"].as_u64() != Some(slots) {
+				self.kube
+					.patch(
+						&name,
+						json!({"metadata":{"uid":uid,"annotations":{"aidash.run/command-admission":"1","aidash.run/command-slots":slots.to_string()}}}),
+					)
+					.await
+					.map_err(|_| unavailable())?;
+				current_state["command_slots"] = json!(slots);
+				current_state["last_command_at"] = json!(now());
+				save(&path, &current_state).map_err(|_| unavailable())?;
+			}
 			let digest = actual.rsplit_once('@').map(|p| p.1);
 			let observation = json!({
 				"pod_uid": uid,
@@ -1147,7 +1158,6 @@ impl Controller {
 				.extend(observation.as_object().unwrap().clone());
 			return Ok(receipt);
 		}
-		let _pod_guard = pod_guard;
 		let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
 		state["pod_uid"] = json!(uid);
 		state["pod"] = json!(name);

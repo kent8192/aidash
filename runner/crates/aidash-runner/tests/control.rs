@@ -1612,22 +1612,46 @@ async fn task_pod_observations_renews_leases_persists_base_deadline_and_reports_
 	);
 }
 
+fn v3_task_state_path(root: &Path, body: &Value, pod_name: &str) -> std::path::PathBuf {
+	let pod_id = body["placement"]["pod_id"].as_str().unwrap();
+	let pod_gen = body["placement"]["pod_generation"].as_u64().unwrap();
+	root.join("task-pods")
+		.join(pod_id)
+		.join(format!("task-{pod_id}-{pod_gen}"))
+		.join("execution-v2-spaces")
+		.join(format!("{pod_name}.json"))
+}
+
 #[tokio::test]
-async fn concurrent_double_ensure_returns_consistent_receipts_without_reprobing() {
+async fn concurrent_double_v3_ensure_returns_consistent_receipts_and_updates_slots() {
 	let cluster = Cluster::default();
 	let root = tempfile::tempdir().unwrap();
 	let server = Server::start(&cluster, root.path()).await;
-	let ensure_req = requests()
-		.into_iter()
-		.find(|c| c["name"] == "ensure_pod")
+	let cases = requests();
+	let ensure_req = cases
+		.iter()
+		.find(|c| {
+			c["path"]
+				.as_str()
+				.is_some_and(|p| p.ends_with("/pods/ensure"))
+		})
 		.unwrap();
+	let ensure_path = ensure_req["path"].as_str().unwrap();
 	let body = ensure_req["body"].clone();
+	let manifest_req = cases
+		.iter()
+		.find(|c| {
+			c["path"]
+				.as_str()
+				.is_some_and(|p| p.ends_with("/files/manifest"))
+		})
+		.unwrap();
 
-	// Two concurrent ensure calls against a fresh Pod serialize on the per-Pod
-	// lock and return consistent admitted receipts without re-probing.
+	// Two concurrent v3 ensure calls against a fresh Pod serialize and return
+	// consistent admitted receipts without re-running guest probes.
 	let (first, second) = tokio::join!(
-		server.exchange("/pods/ensure", Some(&body)),
-		server.exchange("/pods/ensure", Some(&body)),
+		server.exchange(ensure_path, Some(&body)),
+		server.exchange(ensure_path, Some(&body)),
 	);
 	assert_eq!(first.0, 200, "first ensure failed: {}", first.1);
 	assert_eq!(second.0, 200, "second ensure failed: {}", second.1);
@@ -1635,6 +1659,7 @@ async fn concurrent_double_ensure_returns_consistent_receipts_without_reprobing(
 	assert_eq!(first.1["pod_uid"], second.1["pod_uid"]);
 	assert_eq!(first.1["compatible"], true);
 	assert_eq!(second.1["compatible"], true);
+	let pod_name = first.1["pod"].as_str().unwrap().to_owned();
 
 	let probe_calls = cluster
 		.commands
@@ -1648,8 +1673,20 @@ async fn concurrent_double_ensure_returns_consistent_receipts_without_reprobing(
 		"expected exactly one user + one user-fork probe across double ensure"
 	);
 
-	// Subsequent repeated ensure also takes the idempotent fast path without re-probing.
-	let third = server.call("/pods/ensure", Some(&body)).await;
+	// Subsequent file operations still observe the Pod as admitted.
+	let (mf_status, mf_body) = server
+		.exchange(
+			manifest_req["path"].as_str().unwrap(),
+			Some(&manifest_req["body"]),
+		)
+		.await;
+	assert_eq!(mf_status, 200, "files/manifest failed: {mf_body}");
+
+	// Repeated ensure with updated command_slots applies the slot update on the
+	// fast path without re-running guest probes.
+	let mut updated = body.clone();
+	updated["command_slots"] = json!(7);
+	let third = server.call(ensure_path, Some(&updated)).await;
 	assert_eq!(third["pod_uid"], first.1["pod_uid"]);
 	let probe_calls_after = cluster
 		.commands
@@ -1659,82 +1696,158 @@ async fn concurrent_double_ensure_returns_consistent_receipts_without_reprobing(
 		.filter(|cmd| cmd.get(1).is_some_and(|s| s == "probe"))
 		.count();
 	assert_eq!(probe_calls_after, 2);
+
+	let state_path = v3_task_state_path(root.path(), &body, &pod_name);
+	let persisted: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+	assert_eq!(persisted["admitted"], true);
+	assert_eq!(persisted["command_slots"], 7);
 }
 
 #[tokio::test]
-async fn repeated_ensure_fences_receipt_against_concurrent_stop_and_deleting_pod() {
+async fn repeated_v3_ensure_rejects_deleting_pod_before_and_at_receipt_barrier() {
 	let cluster = Cluster::default();
 	let root = tempfile::tempdir().unwrap();
 	let server = Arc::new(Server::start(&cluster, root.path()).await);
-	let ensure_req = requests()
-		.into_iter()
-		.find(|c| c["name"] == "ensure_pod")
+	let cases = requests();
+	let ensure_req = cases
+		.iter()
+		.find(|c| {
+			c["path"]
+				.as_str()
+				.is_some_and(|p| p.ends_with("/pods/ensure"))
+		})
 		.unwrap();
+	let ensure_path = ensure_req["path"].as_str().unwrap().to_owned();
 	let body = ensure_req["body"].clone();
 
-	let first = server.call("/pods/ensure", Some(&body)).await;
+	let first = server.call(&ensure_path, Some(&body)).await;
 	let pod_name = first["pod"].as_str().unwrap().to_owned();
-	let pod_uid = first["pod_uid"].as_str().unwrap().to_owned();
 
-	// Pause a repeated ensure at image-status (after the initial admitted check
-	// and before receipt publication), then commit stop for the same UID.
+	// Pause a repeated v3 ensure at image-status (after the initial admitted check
+	// and before receipt publication), then mark the Running Pod as deleting.
 	let arrived = Arc::new(tokio::sync::Notify::new());
 	let release = Arc::new(tokio::sync::Notify::new());
 	*cluster.image_status_barrier.lock().unwrap() = Some((arrived.clone(), release.clone()));
 
 	let server_bg = server.clone();
+	let path_bg = ensure_path.clone();
 	let body_bg = body.clone();
 	let ensure_task =
-		tokio::spawn(async move { server_bg.exchange("/pods/ensure", Some(&body_bg)).await });
+		tokio::spawn(async move { server_bg.exchange(&path_bg, Some(&body_bg)).await });
 
 	timeout(Duration::from_secs(5), arrived.notified())
 		.await
 		.expect("repeated ensure should reach image-status barrier");
 
-	let mut stop_body = body.clone();
-	stop_body["pod_uid"] = json!(pod_uid);
-	let stop_res = server.call("/pods/stop", Some(&stop_body)).await;
-	assert_eq!(stop_res["stopped"], true);
-
+	cluster.mark_deleting(&pod_name);
 	release.notify_one();
+
 	let (status, payload) = ensure_task.await.unwrap();
 	assert_eq!(
 		status, 409,
-		"repeated ensure must not return a stale 200 receipt after stop: {payload}"
+		"repeated ensure must not return a stale 200 receipt for deleting pod: {payload}"
 	);
-	assert!(
-		matches!(
-			payload["error_code"].as_str(),
-			Some("termination_unconfirmed" | "stale_generation")
-		),
-		"unexpected refusal payload: {payload}"
-	);
+	assert_eq!(payload["code"], "termination_unconfirmed");
 
-	// Persisted stop state must remain intact (not overwritten by repeated ensure).
-	let state_path = root.path().join("spaces").join(format!("{pod_name}.json"));
+	// A subsequent ensure against the already-deleting Running Pod is also refused.
+	let (status2, payload2) = server.exchange(&ensure_path, Some(&body)).await;
+	assert_eq!(
+		status2, 409,
+		"expected refusal for deleting pod: {payload2}"
+	);
+	assert_eq!(payload2["code"], "termination_unconfirmed");
+}
+
+#[tokio::test]
+async fn v3_ensure_and_stop_serialize_and_preserve_persisted_stop_state() {
+	let cluster = Cluster::default();
+	let root = tempfile::tempdir().unwrap();
+	let server = Arc::new(Server::start(&cluster, root.path()).await);
+	let cases = requests();
+	let ensure_req = cases
+		.iter()
+		.find(|c| {
+			c["path"]
+				.as_str()
+				.is_some_and(|p| p.ends_with("/pods/ensure"))
+		})
+		.unwrap();
+	let stop_req = cases
+		.iter()
+		.find(|c| {
+			c["path"]
+				.as_str()
+				.is_some_and(|p| p.ends_with("/pods/stop"))
+		})
+		.unwrap();
+	let ensure_path = ensure_req["path"].as_str().unwrap().to_owned();
+	let stop_path = stop_req["path"].as_str().unwrap().to_owned();
+	let ensure_body = ensure_req["body"].clone();
+	let stop_body = stop_req["body"].clone();
+
+	let first = server.call(&ensure_path, Some(&ensure_body)).await;
+	let pod_name = first["pod"].as_str().unwrap().to_owned();
+	let state_path = v3_task_state_path(root.path(), &ensure_body, &pod_name);
+
+	// Pause a repeated ensure at image-status and concurrently issue v3 stop on
+	// the same task. dispatch_execution serializes both under execution_lock:
+	// once the barrier releases, ensure finishes first and stop then commits
+	// persisted stop state without any lost revocation.
+	let arrived = Arc::new(tokio::sync::Notify::new());
+	let release = Arc::new(tokio::sync::Notify::new());
+	*cluster.image_status_barrier.lock().unwrap() = Some((arrived.clone(), release.clone()));
+
+	let server_ensure = server.clone();
+	let path_ensure = ensure_path.clone();
+	let body_ensure = ensure_body.clone();
+	let ensure_task = tokio::spawn(async move {
+		server_ensure
+			.exchange(&path_ensure, Some(&body_ensure))
+			.await
+	});
+
+	timeout(Duration::from_secs(5), arrived.notified())
+		.await
+		.expect("repeated ensure should reach image-status barrier");
+
+	let server_stop = server.clone();
+	let path_stop = stop_path.clone();
+	let body_stop = stop_body.clone();
+	let stop_task =
+		tokio::spawn(async move { server_stop.exchange(&path_stop, Some(&body_stop)).await });
+
+	// Yield so stop_task enters the server and queues on execution_lock.
+	tokio::time::sleep(Duration::from_millis(50)).await;
+	assert!(
+		!stop_task.is_finished(),
+		"stop must serialize behind in-flight ensure"
+	);
+	release.notify_one();
+
+	let (ensure_status, ensure_payload) = ensure_task.await.unwrap();
+	let (stop_status, stop_payload) = stop_task.await.unwrap();
+	assert_eq!(ensure_status, 200, "ensure failed: {ensure_payload}");
+	assert_eq!(stop_status, 200, "stop failed: {stop_payload}");
+	assert_eq!(stop_payload["stopped"], true);
+
 	let persisted: Value = serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
 	assert_eq!(persisted["admitted"], false);
 	assert_eq!(persisted["guard_terminated"], true);
 	assert!(persisted["stopped_at"].is_number());
-}
 
-#[tokio::test]
-async fn repeated_ensure_rejects_running_pod_with_deletion_timestamp() {
-	let cluster = Cluster::default();
-	let root = tempfile::tempdir().unwrap();
-	let server = Server::start(&cluster, root.path()).await;
-	let ensure_req = requests()
-		.into_iter()
-		.find(|c| c["name"] == "ensure_pod")
-		.unwrap();
-	let body = ensure_req["body"].clone();
-
-	let first = server.call("/pods/ensure", Some(&body)).await;
-	let pod_name = first["pod"].as_str().unwrap().to_owned();
-
-	// Pod still reports Running, but Kubernetes has set deletionTimestamp.
-	cluster.mark_deleting(&pod_name);
-	let (status, payload) = server.exchange("/pods/ensure", Some(&body)).await;
-	assert_eq!(status, 409, "expected refusal for deleting pod: {payload}");
-	assert_eq!(payload["error_code"], "termination_unconfirmed");
+	// If stop intent leaves unconfirmed_stop=true on disk, a subsequent ensure
+	// must refuse with termination_unconfirmed and preserve the stop state.
+	let mut unconfirmed = persisted.clone();
+	unconfirmed["unconfirmed_stop"] = json!(true);
+	fs::write(&state_path, serde_json::to_vec(&unconfirmed).unwrap()).unwrap();
+	let (after_status, after_payload) = server.exchange(&ensure_path, Some(&ensure_body)).await;
+	assert_eq!(
+		after_status, 409,
+		"ensure must refuse when unconfirmed_stop is persisted: {after_payload}"
+	);
+	assert_eq!(after_payload["code"], "termination_unconfirmed");
+	let persisted_after: Value =
+		serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+	assert_eq!(persisted_after["unconfirmed_stop"], true);
+	assert_eq!(persisted_after["admitted"], false);
 }
