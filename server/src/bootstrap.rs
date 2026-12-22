@@ -880,7 +880,13 @@ impl RuntimeTasks {
 			// The Checkpoint Tree Materializer runs beside, never inside, the
 			// Layer outbox (ADR 0239 §3b).
 			{
-				use crate::apps::execution::repositories::task_pods::materialize;
+				use crate::apps::execution::repositories::task_pods::{fold, materialize};
+				for _ in 0..fold::WORKERS {
+					let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
+					tasks.spawn_service("Task Layer Fold", async move {
+						fold::worker(&store, stopping).await
+					});
+				}
 				for _ in 0..materialize::WORKERS {
 					let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
 					tasks.spawn_service("Checkpoint Tree materializer", async move {

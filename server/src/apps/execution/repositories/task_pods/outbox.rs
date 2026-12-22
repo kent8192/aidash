@@ -360,7 +360,8 @@ async fn execute(store: &Store, row: &TaskLayerCommand) -> Result<()> {
 struct Settled {
 	released: bool,
 	poll: bool,
-	fold_layer: Option<Uuid>,
+	/// A copy was saved, which a completed Task's Fold may wait for.
+	saved: bool,
 	promoted: bool,
 	/// The step queued a Checkpoint Tree materialization.
 	materialize: bool,
@@ -378,15 +379,8 @@ impl Settled {
 		if self.materialize {
 			super::materialize::wake();
 		}
-		if let Some(layer) = self.fold_layer {
-			// Up to eight commands share this task, so a sibling's open
-			// transaction would count as this Fold's own.
-			let store = store.clone();
-			crate::database::provider_io::try_isolated_task(async move {
-				crate::database::sweep::bounded(super::fold::complete_pending(&store, layer)).await
-			})
-			.await
-			.map_err(|error| Error::Conflict(error.to_string()))??;
+		if self.saved {
+			super::fold::wake();
 		}
 		Ok(())
 	}
@@ -396,7 +390,7 @@ async fn settle(store: &Store, row: &TaskLayerCommand, outcome: Outcome) -> Resu
 	let mut settled = Settled {
 		released: false,
 		poll: false,
-		fold_layer: None,
+		saved: false,
 		promoted: false,
 		materialize: false,
 	};
@@ -408,9 +402,7 @@ async fn settle(store: &Store, row: &TaskLayerCommand, outcome: Outcome) -> Resu
 	match outcome {
 		Outcome::Answered(answer) => {
 			if let Some(answer) = answer {
-				if let Answer::Snapshot { layer, .. } = &answer {
-					settled.fold_layer = Some(*layer);
-				}
+				settled.saved = matches!(&answer, Answer::Snapshot { .. });
 				settled.poll = matches!(&answer, Answer::Ensured(..) | Answer::WarmEnsured(..));
 				let answered = answer_with(&mut tx, answer).await?;
 				settled.released = answered.released;

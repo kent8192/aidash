@@ -1181,7 +1181,8 @@ mod stint_rebase;
 mod wait_release;
 mod wipe;
 
-/// Run the Materializer until no command is due, as its workers would.
+/// Run the Materializer until no command is due, and the Folds its trees
+/// unblock, as their workers would.
 pub(super) async fn settle_trees(store: &Store) {
 	let (_stop, stopping) = tokio::sync::watch::channel(false);
 	let timing = materialize::Timing {
@@ -1191,7 +1192,7 @@ pub(super) async fn settle_trees(store: &Store) {
 	};
 	for _ in 0..16 {
 		if !materialize::once(store, timing, &stopping).await.unwrap() {
-			return;
+			return events::folds(store).await.unwrap();
 		}
 	}
 	panic!("the Materializer kept finding work");

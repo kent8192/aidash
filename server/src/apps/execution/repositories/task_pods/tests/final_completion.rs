@@ -1,6 +1,8 @@
 //! Completion without another Stint, with real completion events and immutable child deltas.
 use super::*;
-use crate::apps::execution::repositories::task_pods::publication::fixtures;
+use crate::apps::execution::{
+	repositories::task_pods::publication::fixtures, test_database::DatabaseFuture,
+};
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::{NewTask, Task, TaskStatus, Thread, deliverable::Completion};
 use serde_json::json;
@@ -257,7 +259,7 @@ async fn publication_orders_pending_children_after_a_historical_result_before_sa
 	tx.commit().await.unwrap();
 	assert!(f.layer(f.parent.id).await.unwrap().fold_pending);
 	assert!(f.current_files().await.is_empty());
-	events::deliver(&f.store).await.unwrap();
+	events::folds(&f.store).await.unwrap();
 	for task in [old, a, b] {
 		assert!(f.layer(task).await.is_none());
 	}
@@ -359,6 +361,73 @@ async fn parent_completion_consumes_children_in_completion_order_and_keeps_confl
 	tx.commit().await.unwrap();
 }
 
+/// A Work Queue item is not settled when its Task completes, but by what ends
+/// that Task's Fold: a conflicting Fold, or the loss of the Layer before it.
+#[rstest::rstest]
+#[case::conflict(false, "Fold conflicts:")]
+#[case::cleared(true, fold::NOT_FOLDED)]
+fn an_item_waits_for_the_fold_of_its_own_task(
+	#[case] cleared: bool,
+	#[case] reason: &'static str,
+	database: DatabaseFuture,
+) {
+	use crate::authorization::execution::conductor::work_queues::{self, pass_tests};
+	use aidash_domain::topology::work_queue::QueueItemStatus;
+	pass_tests::run_settlement_test(database, move |db| async move {
+		let (mut store, scope, card) = pass_tests::queue_card(&db, &["reader"]).await;
+		let blobs = tempfile::tempdir().unwrap();
+		store.capabilities = store
+			.capabilities
+			.clone()
+			.with_blob_store(std::sync::Arc::new(
+				aidash_integrations::blob_store::LocalBlobStore::new(blobs.path()).unwrap(),
+			));
+		let f = Family {
+			thread: store.thread(&scope, card).await.unwrap(),
+			parent: running(&store, &scope, card, None).await,
+			store,
+			scope,
+			_blobs: blobs,
+		};
+		let task = f.parent.id;
+		let item = pass_tests::dispatched_item(&f.store, &f.scope, card, task).await;
+		let status = async || pass_tests::item_status(&f.store, &f.scope, card, &item).await;
+		let path = format!("threads/{card}/file");
+		f.child(b"first", &[&path], 100).await;
+		f.child(b"second", &[&path], 200).await;
+
+		let mut tx = f.store.pool.begin(&f.scope).await.unwrap();
+		f.complete_in(&mut tx, task).await;
+		tx.commit().await.unwrap();
+		assert_eq!(status().await, QueueItemStatus::Running);
+
+		let task = f.store.task(&f.scope, task).await.unwrap();
+		let mut tx = f.store.pool.begin(&f.scope).await.unwrap();
+		assert!(fold::lost(&mut tx, &task).await.unwrap().is_none());
+		tx.commit().await.unwrap();
+		if cleared {
+			sqlx::query("DELETE FROM execution_task_layers WHERE task_id = $1")
+				.bind(task.id)
+				.execute(f.store.pool.fixture_driver())
+				.await
+				.unwrap();
+			// What the evaluation pass does for an item whose Fold is gone.
+			let mut tx = f.store.pool.begin(&f.scope).await.unwrap();
+			let completion = fold::lost(&mut tx, &task).await.unwrap().unwrap();
+			work_queues::settle_in_tx(&f.store, &mut tx, &task, Some(&completion))
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+		} else {
+			events::folds(&f.store).await.unwrap();
+		}
+
+		assert_eq!(status().await, QueueItemStatus::FoldConflict);
+		let text = f.complete(task.id).await;
+		assert!(text.contains(reason), "{text}");
+	});
+}
+
 /// A person clears a child's saved copy after the parent completed but before
 /// the parent's own Fold ran: the copy goes, and what the child changed still
 /// reaches the parent.
@@ -390,7 +459,7 @@ async fn a_child_cleared_while_its_parents_fold_is_pending_still_folds(
 	tx.commit().await.unwrap();
 	assert!(f.layer(child).await.unwrap().result_version_id.is_some());
 
-	events::deliver(&f.store).await.unwrap();
+	events::folds(&f.store).await.unwrap();
 	assert_eq!(f.current_files().await["shared/kept"], digest);
 	assert!(f.layer(child).await.is_none());
 }

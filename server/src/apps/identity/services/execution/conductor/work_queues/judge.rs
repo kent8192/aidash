@@ -18,7 +18,7 @@ use crate::{
 	apps::{
 		execution::{
 			models::{subnode_journal::batch, subnodes::SubnodeOperationReceipt},
-			repositories::{cache, model_calls},
+			repositories::{cache, model_calls, task_pods::fold},
 		},
 		identity::repositories::{budgets, goal_judge},
 		workspaces::repositories::goals,
@@ -386,7 +386,10 @@ async fn settle_candidate(
 				snapshot.as_ref(),
 				nonblocking_lock,
 			)
-			.await
+			.await?;
+			// A met Goal may have left the Item Task's Fold to run.
+			fold::wake();
+			Ok(())
 		}
 		Err(cause) => record_judge_failure(f, scope, candidate, cause, nonblocking_lock).await,
 	}
@@ -516,6 +519,21 @@ async fn advance_under_lock(
 				}
 				return Ok(());
 			}
+			// The transaction that ends a Fold settles its item. A Layer that was
+			// cleared first has no Fold left to end, so settle its item here.
+			for (target, item_task) in awaiting_fold(&state) {
+				if pass.visited.contains(&target) {
+					continue;
+				}
+				let tx = access.tx.native_mut();
+				let task = goals::task(&mut **tx, item_task, false).await?;
+				if let Some(completion) = fold::lost(tx, &task).await? {
+					pass.selected.insert(target);
+					super::settle_in_tx(&f.store, tx, &task, Some(&completion)).await?;
+					pass.wake = true;
+					return Ok(());
+				}
+			}
 			// Reserve a generation under the card lock. A crashed caller cannot keep the
 			// item forever, and a late reply cannot settle a subsequent generation.
 			chosen = next_judge_candidate(
@@ -544,6 +562,25 @@ async fn advance_under_lock(
 		Ok(chosen)
 	})
 	.await
+}
+
+/// The items whose Goal is met and whose own Task's Fold is still to come.
+fn awaiting_fold(state: &Saved) -> Vec<((String, String), Uuid)> {
+	state
+		.runtime
+		.queues
+		.iter()
+		.flat_map(|(queue, runtime)| {
+			runtime
+				.executions
+				.iter()
+				.filter(|(_, exec)| exec.phase == ItemPhase::AwaitingFold)
+				.filter_map(|(item, _)| {
+					let task = runtime.state.items.get(item)?.child_task_id?;
+					Some(((queue.clone(), item.clone()), task))
+				})
+		})
+		.collect()
 }
 
 fn ready_phase(exec: &ItemExecution) -> Option<ItemPhase> {

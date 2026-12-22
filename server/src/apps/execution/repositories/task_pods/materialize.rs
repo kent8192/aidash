@@ -287,13 +287,9 @@ pub(super) async fn once(
 	};
 	drop(heartbeat);
 	if terminal {
-		// The tree is committed whatever happens to the Fold it unblocks; a
-		// Fold that cannot run now stays pending for the maintenance feed.
-		if let Err(error) =
-			crate::database::sweep::bounded(fold::complete_pending(store, claimed.layer)).await
-		{
-			fold::report_deferred(&error, claimed.layer);
-		}
+		// A Fold uploads for as long as the storage takes; it must not hold
+		// this worker from the next tree.
+		fold::wake();
 	}
 	Ok(true)
 }

@@ -102,18 +102,27 @@ pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> 
 }
 
 /// The dedicated Checkpoint Tree Materializer (ADR 0239 §3b): its workers,
-/// the heartbeat that renews their claims and its maintenance pass, each on
-/// its own task so a long materialization never stalls the Layer outbox.
+/// the heartbeat that renews their claims, its maintenance pass and the Fold
+/// workers it wakes, each on its own task so a long transfer never stalls the
+/// Layer outbox.
 fn materializer_loops(
 	store: &Store,
 	stopping: &tokio::sync::watch::Receiver<bool>,
 ) -> Vec<super::reclamation::IsolatedLoop> {
-	use crate::apps::execution::repositories::task_pods::materialize;
+	use crate::apps::execution::repositories::task_pods::{fold, materialize};
 	let mut loops: Vec<super::reclamation::IsolatedLoop> = Vec::new();
 	for _ in 0..materialize::WORKERS {
 		let (store, stopping) = (store.clone(), stopping.clone());
 		loops.push(Box::pin(async move {
 			materialize::worker(&store, stopping)
+				.await
+				.map_err(crate::Error::from)
+		}));
+	}
+	for _ in 0..fold::WORKERS {
+		let (store, stopping) = (store.clone(), stopping.clone());
+		loops.push(Box::pin(async move {
+			fold::worker(&store, stopping)
 				.await
 				.map_err(crate::Error::from)
 		}));

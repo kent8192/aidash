@@ -25,9 +25,14 @@ pub(crate) async fn deliver(store: &Store) -> Result<()> {
 	let _pass = sweep::Pass::start("layer_events");
 	let ended = drain(store, Feed::Tasks).await;
 	let stints = drain(store, Feed::Stints).await;
-	// An upload may have committed just before the server stopped.
-	let folds = drain(store, Feed::Folds).await;
-	ended.and(stints).and(folds)
+	ended.and(stints)
+}
+
+/// Fold the completed Layers whose inputs are ready. A Fold reads and writes
+/// blobs for as long as the storage takes, so only [`fold::worker`] runs this.
+pub(super) async fn folds(store: &Store) -> Result<()> {
+	let _pass = sweep::Pass::start("layer_folds");
+	drain(store, Feed::Folds).await
 }
 
 /// Unlocked discovery only. The owner must recheck every required row.
@@ -146,8 +151,8 @@ impl Feed {
 
 /// The checkpoint whose tree the Fold of Layer `c` reads (`inherit::choose`),
 /// while that tree is being built or waits for storage. The Materializer
-/// folds the Layer once the tree is settled, so picking it up before would
-/// only take a slot of the batch.
+/// wakes the Fold workers once the tree is settled, so picking the Layer up
+/// before would only take a slot of the batch.
 fn unbuilt_tree() -> SelectStatement {
 	let selectable = |row: &'static str| {
 		Condition::all()
@@ -222,6 +227,9 @@ async fn drain(store: &Store, feed: Feed) -> Result<()> {
 					sweep::attempt("layer_stint", item.id, end_stint(store, item)).await
 				}
 				Feed::Folds => {
+					let Some(_folding) = fold::Folding::start(item.id) else {
+						continue;
+					};
 					sweep::attempt(
 						"layer_fold",
 						item.id,

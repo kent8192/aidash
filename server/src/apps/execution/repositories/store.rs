@@ -2703,8 +2703,9 @@ impl Store {
 				.await?
 			};
 		}
+		let mut fold_pending = false;
 		if !impossible && remote_run_fence.is_none() {
-			super::task_pods::fold::complete(self, tx, &t).await?;
+			fold_pending = super::task_pods::fold::complete(self, tx, &t).await?;
 		} else if impossible {
 			super::task_pods::stint::park_pending(&mut **tx, &t).await?;
 		}
@@ -2781,13 +2782,17 @@ impl Store {
 			(!impossible && t.parent_id.is_some()).then_some(t.id),
 		)
 		.await?;
-		crate::authorization::execution::conductor::work_queues::settle_in_tx(
-			self,
-			tx,
-			&t,
-			Some(&completion),
-		)
-		.await?;
+		// A Work Queue item is released only after its own Task's Fold, which
+		// may still conflict. The transaction that ends the Fold settles it.
+		if !(fold_pending && super::task_pods::fold::settles_item(tx, t.id).await?) {
+			crate::authorization::execution::conductor::work_queues::settle_in_tx(
+				self,
+				tx,
+				&t,
+				Some(&completion),
+			)
+			.await?;
+		}
 		// A Conductor that completes ends the members of its own Thread's team
 		// that returned their work (ADR 0195). A member's Thread holds no team.
 		if !impossible && t.parent_id.is_none() {

@@ -25,7 +25,7 @@ use crate::{
 	apps::{
 		execution::{
 			models::{RunInput, task_pods::SpaceBaseVersion},
-			repositories::work_queue_signals,
+			repositories::{task_pods::fold::NOT_FOLDED, work_queue_signals},
 		},
 		identity::repositories::{
 			budgets,
@@ -5237,7 +5237,10 @@ fn classify_outcome(completion: &Completion) -> ItemOutcome {
 	if !completion.failed() {
 		let fold_conflict = text
 			.lines()
-			.filter(|line| line.starts_with("Fold conflict:") || line.contains("Fold conflict"))
+			.filter(|line| {
+				line.contains("Fold conflict")
+					|| (line.starts_with("Task Layer ") && line.contains(NOT_FOLDED))
+			})
 			.collect::<Vec<_>>();
 		return ItemOutcome::Completed {
 			summary: (!text.trim().is_empty()).then(|| text.to_owned()),
@@ -7671,7 +7674,7 @@ mod receiver_contention;
 
 #[cfg(test)]
 #[path = "work_queues/pass_tests.rs"]
-mod pass_tests;
+pub(crate) mod pass_tests;
 
 #[cfg(test)]
 mod tests {
@@ -8700,6 +8703,28 @@ mod tests {
 			classify_outcome(&conflict_completion),
 			ItemOutcome::Completed {
 				fold_conflict: Some(_),
+				..
+			}
+		));
+
+		// Work whose files never reached the Space is not released as done.
+		let unfolded = Completion {
+			text: format!("done\n\nTask Layer retained: {NOT_FOLDED} because it is unreadable."),
+			..conflict_completion.clone()
+		};
+		assert!(matches!(
+			classify_outcome(&unfolded),
+			ItemOutcome::Completed { fold_conflict: Some(line), .. }
+				if line.starts_with("Task Layer retained")
+		));
+		let quoted = Completion {
+			text: format!("The other report said {NOT_FOLDED}."),
+			..conflict_completion.clone()
+		};
+		assert!(matches!(
+			classify_outcome(&quoted),
+			ItemOutcome::Completed {
+				fold_conflict: None,
 				..
 			}
 		));

@@ -367,12 +367,12 @@ async fn version_exists(rig: &Rig, id: Uuid) -> bool {
 	versions(rig).await.iter().any(|row| row.id == id)
 }
 
-/// Run due commands until none is left.
+/// Run due commands until none is left, then the Folds they unblocked.
 async fn drain(rig: &Rig) {
 	let (_stop, stopping) = watch::channel(false);
 	for _ in 0..16 {
 		if !once(&rig.store, FAST, &stopping).await.unwrap() {
-			return;
+			return super::super::events::folds(&rig.store).await.unwrap();
 		}
 	}
 	panic!("the Materializer kept finding work");

@@ -693,6 +693,55 @@ async fn a_fold_holds_no_lock_while_it_uploads_and_merges_a_base_published_meanw
 	assert_clean(&rig, &blobs, &bytes).await;
 }
 
+/// Folds run on workers of their own. While the blob store holds one Fold's
+/// upload, trees are still built, Layer events and commands still move, and
+/// the other Fold worker folds the next Layer instead of the same one.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_held_fold_upload_leaves_every_other_loop_free(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	seed(&rig).await;
+	let (task, layer, _) = ready_parent(&rig, &every_kind(&rig)).await;
+	let (other, next) = running_layer(&rig).await;
+	let copy = save_copy(&rig, next, &archive(b"other"), true).await;
+	request(&rig, next, copy).await;
+	for (task, layer) in [(task, layer), (other, next)] {
+		rig.end_task(task).await;
+		sqlx::query("UPDATE execution_task_layers SET fold_pending = true WHERE id = $1")
+			.bind(layer)
+			.execute(rig.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	}
+	let pending = async |layer| rig.rows(layer).await.layer.fold_pending;
+	let (store, blobs) = counted(&rig).await;
+
+	unlocked_while_held(
+		&rig.store,
+		rig.space,
+		blobs.hold(Op::Write),
+		async move { events::folds(&store).await.unwrap() },
+		async {
+			let (_stop, stopping) = watch::channel(false);
+			assert!(once(&rig.store, FAST, &stopping).await.unwrap());
+			ready(&rig, copy).await;
+			assert!(pending(next).await, "the Materializer folds nothing");
+			outbox::run(&rig.store).await.unwrap();
+			events::deliver(&rig.store).await.unwrap();
+			assert!(pending(next).await, "nor do the Layer events and commands");
+			events::folds(&rig.store).await.unwrap();
+			assert!(!pending(next).await);
+			assert!(pending(layer).await, "the held Fold is not run twice");
+		},
+	)
+	.await;
+
+	// The held Fold merged the base the other one published meanwhile.
+	assert!(!pending(layer).await);
+	assert_eq!(current_files(&rig).await, eligible(&rig));
+}
+
 /// A Stint Rebase locks nothing of the Space while it uploads. A worker that
 /// lost its lease meanwhile records nothing: the next one starts from the same
 /// Layer and the same waiting results.
@@ -945,7 +994,7 @@ async fn a_fold_without_a_tree_ends_with_a_notice_and_keeps_every_result(
 	assert!(version_exists(&rig, child.result_version_id.unwrap()).await);
 
 	// Maintenance has nothing left to retry and adds no second notice.
-	events::deliver(&rig.store).await.unwrap();
+	events::folds(&rig.store).await.unwrap();
 	assert_eq!(message(&rig, id).await, text);
 }
 
@@ -1002,7 +1051,7 @@ async fn folds_waiting_for_a_tree_take_no_slot_of_the_batch(#[future] database: 
 		.await
 		.unwrap();
 
-	events::deliver(&rig.store).await.unwrap();
+	events::folds(&rig.store).await.unwrap();
 
 	assert_eq!(current_files(&rig).await, eligible(&rig));
 	assert!(!rig.rows(layer).await.layer.fold_pending);

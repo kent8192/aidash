@@ -10,7 +10,7 @@ use aidash_domain::{
 };
 
 // The nested dispatch and settlement futures exceed the default test stack in debug builds.
-fn run_settlement_test<F: std::future::Future<Output = ()> + 'static>(
+pub(crate) fn run_settlement_test<F: std::future::Future<Output = ()> + 'static>(
 	database: DatabaseFuture,
 	test: impl FnOnce(DatabaseFixture) -> F + Send + 'static,
 ) {
@@ -28,7 +28,10 @@ fn run_settlement_test<F: std::future::Future<Output = ()> + 'static>(
 		.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
 
-async fn queue_card(database: &DatabaseFixture, entries: &[&str]) -> (Store, TenancyScope, Uuid) {
+pub(crate) async fn queue_card(
+	database: &DatabaseFixture,
+	entries: &[&str],
+) -> (Store, TenancyScope, Uuid) {
 	database.tenant("acme").await;
 	let store = Store::from_pool(
 		database.connection.clone().into_postgres().unwrap(),
@@ -87,6 +90,65 @@ async fn queue_card(database: &DatabaseFixture, entries: &[&str]) -> (Store, Ten
 		.unwrap();
 	tx.commit().await.unwrap();
 	(store, scope, card.id)
+}
+
+/// One queued item whose own Task is `task`, on the queue of `card`. The
+/// team's Conductor has ended, so nothing waits for its notices.
+pub(crate) async fn dispatched_item(
+	store: &Store,
+	scope: &TenancyScope,
+	card: Uuid,
+	task: Uuid,
+) -> String {
+	let item = pass(store, scope, card, false, Uuid::new_v4()).await;
+	let mut tx = store.pool.begin(scope).await.unwrap();
+	work_queue_signals::mark_work_queue_item(&mut tx, "acme", task)
+		.await
+		.unwrap();
+	let mut state = journal::read(&mut *tx, card).await.unwrap().unwrap();
+	state
+		.change_in(
+			store,
+			&mut *tx,
+			JournalChange::ItemDispatched {
+				queue: "pages".into(),
+				item: item.clone(),
+				task,
+				budget_refused: false,
+			},
+			"dispatch".into(),
+		)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	let ended = aidash_domain::run_state::encode(
+		&aidash_domain::run_state::RunState::Completed(aidash_domain::run_state::TerminalState {}),
+		&aidash_domain::run_state::RecoveryState::default(),
+	)
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO task_executions (id, tenant, task_id, thread_id, node, home_node, agent_id, agent_version, phase, pending, revision)
+		 SELECT $1, 'acme', $2, id, node, 'aidash://journal', 'fixture', '1.0.0', 'COMPLETED', $3, 1 FROM threads WHERE id = $4",
+	)
+	.bind(state.runtime.conductor.unwrap())
+	.bind(task)
+	.bind(ended)
+	.bind(card)
+	.execute(store.pool.fixture_driver())
+	.await
+	.unwrap();
+	item
+}
+
+pub(crate) async fn item_status(
+	store: &Store,
+	scope: &TenancyScope,
+	card: Uuid,
+	item: &str,
+) -> QueueItemStatus {
+	let mut tx = store.pool.begin(scope).await.unwrap();
+	let state = journal::read(&mut *tx, card).await.unwrap().unwrap();
+	state.state.queues["pages"].state.items[item].status
 }
 
 async fn pass(

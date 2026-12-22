@@ -13,7 +13,14 @@ use super::{
 	*,
 };
 use crate::apps::execution::repositories::blob_fencing::staging::Purpose;
-use crate::apps::{execution::models::task_pods::LayerCheckpoint, workspaces::models::Message};
+use crate::apps::{
+	execution::{
+		models::{subnode_journal::batch, task_pods::LayerCheckpoint},
+		repositories::work_queue_signals,
+	},
+	workspaces::models::Message,
+};
+use crate::authorization::execution::conductor::work_queues;
 use crate::database::{native::Transaction, provider_io};
 mod final_children;
 use aidash_application::{
@@ -26,6 +33,7 @@ use aidash_domain::scratch::fold::{
 use aidash_domain::{
 	Task,
 	capabilities::Digest,
+	deliverable::Completion,
 	merge::{self, ContentLoader, Resolution},
 	scratch::lifecycle::{CheckpointState, MaterializationState},
 };
@@ -33,8 +41,14 @@ use reinhardt::query::{
 	ColumnRef, Expr, ExprTrait as _, JoinType, LockBehavior, LockType, Order, PostgresQueryBuilder,
 	Query, QueryStatementBuilder as _,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use tokio::io::AsyncReadExt as _;
+use std::{
+	collections::{BTreeMap, BTreeSet, HashMap},
+	sync::{LazyLock, Mutex, PoisonError},
+};
+use tokio::{
+	io::AsyncReadExt as _,
+	sync::{Notify, watch},
+};
 
 pub(super) type Files = BTreeMap<String, Digest>;
 
@@ -679,10 +693,11 @@ pub(super) async fn unfolded_children(
 /// Settle a completing Task's Layer from the database alone, inside the
 /// transaction that completes the Task. With nothing to fold this changes
 /// nothing; otherwise the Layer is left `fold_pending` with its copy and
-/// Checkpoint Tree asked for, and [`complete_pending`] folds it.
-pub(crate) async fn complete(store: &Store, tx: &mut Transaction, task: &Task) -> Result<()> {
+/// Checkpoint Tree asked for, and [`complete_pending`] folds it. Answers
+/// whether a Fold is left to run.
+pub(crate) async fn complete(store: &Store, tx: &mut Transaction, task: &Task) -> Result<bool> {
 	if remote_with(&store.deployment, tx, task.id).await? {
-		return Ok(());
+		return Ok(false);
 	}
 	// Completion holds the Task row. Serialize with Stint starts, participant
 	// clears, placement, and other publications before reading any pending result.
@@ -703,7 +718,7 @@ pub(crate) async fn complete(store: &Store, tx: &mut Transaction, task: &Task) -
 	};
 	let Some(lifecycle::Rows { mut layer, .. }) = rows else {
 		let Some(child) = waiting.first().or(unfolded.first()) else {
-			return Ok(());
+			return Ok(false);
 		};
 		// A parent may have delegated all work without ever provisioning a
 		// Pod. A Space without a current base folds over the one its child
@@ -727,7 +742,7 @@ pub(crate) async fn complete(store: &Store, tx: &mut Transaction, task: &Task) -
 		);
 		logical.fold_pending = true;
 		lifecycle::insert_without_volume(tx, logical).await?;
-		return Ok(());
+		return Ok(true);
 	};
 	let saved = selected(tx, &layer).await?;
 	let copying = saved.is_none() && awaits_copy(&layer);
@@ -750,7 +765,80 @@ pub(crate) async fn complete(store: &Store, tx: &mut Transaction, task: &Task) -
 	} else if copying && layer.state == LayerState::Active.as_str() {
 		inherit::request_copy(tx, &layer).await?;
 	}
-	Ok(())
+	Ok(pending)
+}
+
+/// What the Completion Message says when a Task's own changes were not
+/// folded, so that its Work Queue item is not released as done.
+pub(crate) const NOT_FOLDED: &str = "its changes were not folded";
+
+/// Whether `task` is a Work Queue item's own Task. Its item is released only
+/// after its Fold (ADR 0209, ADR 0211), so whoever ends the Fold settles it.
+pub(crate) async fn settles_item(tx: &mut Transaction, task: Uuid) -> Result<bool> {
+	Ok(work_queue_signals::queue_item_root(tx, task).await? == Some(task))
+}
+
+/// Settle the Work Queue item of `task` in the transaction that ended its
+/// Fold, from the Completion Message as the Fold left it.
+async fn settle_item(store: &Store, tx: &mut Transaction, task: &Task) -> Result<()> {
+	if !settles_item(tx, task.id).await? {
+		return Ok(());
+	}
+	let Some(completion) = recorded_completion(tx, task.id).await? else {
+		return Ok(());
+	};
+	work_queues::settle_in_tx(store, tx, task, Some(&completion)).await
+}
+
+/// The completion `task` ended with, as its Completion Message reads now.
+async fn recorded_completion(tx: &mut Transaction, task: Uuid) -> Result<Option<Completion>> {
+	let key = crate::database::native::query_scalar::<Option<String>>(
+		&Query::select()
+			.column("completion_key")
+			.from("tasks")
+			.and_where(Expr::col("id").eq(Expr::value(task)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?
+	.flatten();
+	let Some(key) = key else {
+		return Ok(None);
+	};
+	Message::objects()
+		.filter(Message::field_id().eq(Completion::message_id(task, &key)))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+		.map(|message| message.into_completion(task))
+		.transpose()
+}
+
+/// The completion of a Work Queue item's Task whose Fold will never end,
+/// because its Layer was cleared or wiped first. `None` while the Fold is
+/// pending. The Completion Message then says that nothing was folded.
+pub(crate) async fn lost(tx: &mut Transaction, task: &Task) -> Result<Option<Completion>> {
+	if task.status != aidash_domain::TaskStatus::Completed
+		|| !TaskLayer::objects()
+			.filter(TaskLayer::field_task_id().eq(task.id))
+			.filter(TaskLayer::field_fold_pending().eq(true))
+			.limit(1)
+			.all_with_executor(&mut **tx)
+			.await
+			.map_err(DbError::from)?
+			.is_empty()
+	{
+		return Ok(None);
+	}
+	Message::extend_completion(
+		&mut **tx,
+		task.thread_id,
+		task.id,
+		&format!("\n\nTask Layer removed: {NOT_FOLDED} because it was cleared first."),
+	)
+	.await?;
+	recorded_completion(tx, task.id).await
 }
 
 /// Fold a Task's Layer right after its completion committed, when what the
@@ -812,8 +900,77 @@ async fn message_text(store: &Store, scope: &TenancyScope, id: Uuid) -> Result<O
 	Ok(message.map(|message| message.content))
 }
 
+/// Concurrent Fold workers per server process. One Fold that waits for
+/// storage leaves the other worker to every other Layer.
+pub(crate) const WORKERS: usize = 2;
+
+/// How long an idle Fold worker waits before looking again.
+const IDLE: std::time::Duration = std::time::Duration::from_secs(2);
+
+static WAKE: LazyLock<Notify> = LazyLock::new(Notify::new);
+
+/// Wake the Fold workers: a pending Fold may have what it reads.
+pub(crate) fn wake() {
+	WAKE.notify_waiters();
+}
+
+/// The Layers this process's Fold workers fold now.
+static ACTIVE: Mutex<BTreeSet<Uuid>> = Mutex::new(BTreeSet::new());
+
+/// One worker's hold on a Layer's Fold, so that the others take the next one
+/// instead of computing the same files again.
+pub(super) struct Folding(Uuid);
+
+impl Folding {
+	/// `None` while another worker of this process folds `layer`.
+	pub(super) fn start(layer: Uuid) -> Option<Self> {
+		ACTIVE
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.insert(layer)
+			.then_some(Self(layer))
+	}
+}
+
+impl Drop for Folding {
+	fn drop(&mut self) {
+		ACTIVE
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.remove(&self.0);
+	}
+}
+
+/// One Fold worker loop. Folds run here and right after their Task's own
+/// completion, never on the Materializer, the Layer outbox or maintenance:
+/// their blob transfers must not hold up another Space's trees, Pods or
+/// releases (ADR 0239 §3b).
+pub(crate) async fn worker(
+	store: &Store,
+	stopping: watch::Receiver<bool>,
+) -> aidash_application::Result<()> {
+	let mut repeats = aidash_application::repeats::Repeats::new();
+	while !*stopping.borrow() {
+		// Registered before the pass, so that a wake during it is not lost.
+		let mut woken = std::pin::pin!(WAKE.notified());
+		woken.as_mut().enable();
+		match super::events::folds(store).await {
+			Ok(()) => repeats.recover("layer_folds"),
+			Err(error) if crate::database::sweep::busy(&error) || contended(&error) => {}
+			Err(error) => repeats.warn(
+				"layer_folds",
+				&error.repeat_key(),
+				&error,
+				"Task Layer Fold failed",
+			),
+		}
+		let _ = tokio::time::timeout(IDLE, woken).await;
+	}
+	Ok(())
+}
+
 /// Log a Fold left for maintenance: contention quietly, a fault aloud.
-pub(super) fn report_deferred(error: &Error, owner: Uuid) {
+fn report_deferred(error: &Error, owner: Uuid) {
 	if crate::database::sweep::busy(error) || contended(error) {
 		tracing::debug!(%error, %owner, "Task Layer Fold deferred");
 	} else {
@@ -855,7 +1012,7 @@ pub(crate) async fn complete_pending(store: &Store, layer_id: Uuid) -> Result<()
 				bases::ensure(store, tenant, initial.scratch_space_id).await?;
 			}
 			Ok(Step::Fold(inputs)) => folded = Some(compute(store, tenant, *inputs).await?),
-			Err(error) if retry && contended(&error) => {}
+			Err(error) if retry && (contended(&error) || batch::conflicted(&error)) => {}
 			Err(error) => return Err(error),
 		}
 	}
@@ -934,6 +1091,7 @@ async fn attempt(store: &Store, initial: &TaskLayer, folded: Option<&Folded>) ->
 			TreeStatus::Pending | TreeStatus::QuotaBlocked => return Ok(Step::Settled),
 			TreeStatus::Failed(error) => {
 				refuse(tx, &task, rows.layer, &waiting, &error).await?;
+				settle_item(store, tx, &task).await?;
 				locked.commit().await?;
 				notify_parent(&task);
 				return Ok(Step::Settled);
@@ -951,6 +1109,7 @@ async fn attempt(store: &Store, initial: &TaskLayer, folded: Option<&Folded>) ->
 			Some(id) => Source::Patch(stint::version(tx, id).await?),
 			None if waiting.is_empty() => {
 				settle_empty(tx, space, &task, rows).await?;
+				settle_item(store, tx, &task).await?;
 				locked.commit().await?;
 				notify_parent(&task);
 				return Ok(Step::Settled);
@@ -998,6 +1157,7 @@ async fn attempt(store: &Store, initial: &TaskLayer, folded: Option<&Folded>) ->
 		return Ok(Step::Fold(Box::new(inputs)));
 	};
 	record(tx, tenant, space, rows, waiting, folded).await?;
+	settle_item(store, tx, &inputs.task).await?;
 	locked.commit().await?;
 	notify_parent(&inputs.task);
 	Ok(Step::Settled)
@@ -1007,6 +1167,7 @@ async fn attempt(store: &Store, initial: &TaskLayer, folded: Option<&Folded>) ->
 fn notify_parent(task: &Task) {
 	if task.parent_id.is_some() {
 		wait_release::notify();
+		wake();
 	}
 }
 
@@ -1068,7 +1229,7 @@ async fn refuse(
 		task.thread_id,
 		task.id,
 		&format!(
-			"\n\nTask Layer retained: its changes were not folded because its saved checkpoint cannot be read ({}: {}).",
+			"\n\nTask Layer retained: {NOT_FOLDED} because its saved checkpoint cannot be read ({}: {}).",
 			error.kind.as_str(),
 			error.detail
 		),
