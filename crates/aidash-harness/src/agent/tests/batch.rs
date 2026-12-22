@@ -212,9 +212,7 @@ impl ExecutionTool for Probe {
 			if self.lab.admit_policy.load(SeqCst) {
 				refusal_note::set(RefusalNote::new(RefusalCheck::Policy, Some("file.read")));
 			}
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		Ok(input)
 	}
@@ -2037,20 +2035,13 @@ fn refused_by_policy(action: &str) -> Error {
 		aidash_domain::tool::RefusalCheck::Policy,
 		Some(action),
 	));
-	Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
+	Error::Forbidden
 }
 
 #[tokio::test]
 async fn an_unclassified_refusal_reaches_the_model_and_the_run_goes_on() {
 	// Arrange
-	let lab = Lab::new(|_, _| {
-		async {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::PolicyDenied,
-			))
-		}
-		.boxed()
-	});
+	let lab = Lab::new(|_, _| async { Err(Error::Forbidden) }.boxed());
 	let (bench, mut run) = bench(&lab, &["file_read"], 1, None);
 	// Act
 	advance(&bench, &mut run).await.unwrap();
@@ -2295,9 +2286,7 @@ async fn batched_calls_do_not_see_each_others_notes() {
 				Err(Error::NotFound("gone".into()))
 			} else {
 				tokio::task::yield_now().await;
-				Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))
+				Err(Error::Forbidden)
 			}
 		}
 		.boxed()
@@ -2431,9 +2420,7 @@ async fn a_refusal_in_compaction_is_named_after_its_stage_and_the_check_it_noted
 			aidash_domain::tool::RefusalCheck::Catalog,
 			Some("model.infer"),
 		));
-		at_stage("compaction")(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		at_stage("compaction")(Error::Forbidden)
 	})
 	.await;
 	let Error::AuthorityRefused(refusal) = error else {

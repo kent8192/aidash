@@ -93,10 +93,10 @@ async fn a_refused_destination_is_an_authority_failure_in_every_rmcp_wrapper() {
 	};
 	assert!(matches!(
 		initialization_error(&initialization),
-		Error::Forbidden(_)
+		Error::Forbidden
 	));
 	let call = ServiceError::TransportSend(wrapped(refused_error().await));
-	assert!(matches!(call_error(&call), Error::Forbidden(_)));
+	assert!(matches!(call_error(&call), Error::Forbidden));
 }
 
 #[tokio::test]

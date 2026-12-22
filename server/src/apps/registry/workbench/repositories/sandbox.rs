@@ -136,9 +136,7 @@ impl SandboxScope for Scope {
 	}
 	async fn approval_policy(&mut self) -> Result<PolicyBundle> {
 		let Actor::Subject(identity) = &self.actor else {
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		};
 		let policy = self.tx.pool().dashboard_policy();
 		Ok(identity

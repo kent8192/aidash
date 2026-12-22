@@ -232,9 +232,7 @@ impl Engine<'_> {
 	) -> Result<Learned> {
 		self.validate()?;
 		if !self.policy.learn_from_runs {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let builtin = self.provider.id
 			== aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
@@ -272,9 +270,7 @@ impl Engine<'_> {
 			|| self.provider.version != aidash_domain::registry::bindings::memory_defaults::VERSION
 			|| !source.is_versioned_learning_source()
 		{
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		self.learn_evidence(
 			scope,

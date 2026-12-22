@@ -128,7 +128,7 @@ pub enum Error {
 	#[error("unauthorized")]
 	Unauthorized,
 	#[error("forbidden")]
-	Forbidden(aidash_domain::settlement::ForbiddenReason),
+	Forbidden,
 	#[error("SCRATCH_ACCESS_DENIED: {0}")]
 	ScratchAccessDenied(&'static str),
 	/// The Run's authority refused a tool call; it pauses naming the tool and

@@ -262,9 +262,7 @@ impl StatusRecovery for Recovery {
 				let refusal = match allowed {
 					Ok(()) => None,
 					Err(error) => match access.named(error.into()) {
-						error @ (crate::Error::Forbidden(
-							aidash_domain::settlement::ForbiddenReason::Unspecified,
-						)
+						error @ (crate::Error::Forbidden
 						| crate::Error::Unauthorized
 						| crate::Error::CredentialForbidden(_)
 						| crate::Error::AccountSuspended { .. }
@@ -341,7 +339,7 @@ impl StatusRecovery for Recovery {
 		.await
 		{
 			Ok(()) => {}
-			Err(crate::Error::Forbidden(_) | crate::Error::Unauthorized) => {
+			Err(crate::Error::Forbidden | crate::Error::Unauthorized) => {
 				use reinhardt::query::{
 					Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 				};

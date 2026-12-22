@@ -88,7 +88,7 @@ pub enum Error {
 	#[error("unauthorized")]
 	CredentialUnauthorized(CredentialReason),
 	#[error("forbidden")]
-	Forbidden(aidash_domain::settlement::ForbiddenReason),
+	Forbidden,
 	#[error("SCRATCH_ACCESS_DENIED: {0}")]
 	ScratchAccessDenied(&'static str),
 	#[error("forbidden")]
@@ -313,7 +313,7 @@ impl Error {
 			}
 			Self::Connection(cause) => (StatusCode::CONFLICT, cause.code().into()),
 			Self::ScratchAccessDenied(_) => (StatusCode::FORBIDDEN, self.to_string()),
-			Self::Forbidden(_)
+			Self::Forbidden
 			| Self::CredentialForbidden(_)
 			| Self::AuthorityRefused(_)
 			| Self::RunHidden(_)
@@ -799,7 +799,7 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::FederationDisabled => Self::FederationDisabled,
 			ApplicationError::Refused(code) => Self::Refused(code),
 			ApplicationError::Unauthorized => Self::Unauthorized,
-			ApplicationError::Forbidden(reason) => Self::Forbidden(reason),
+			ApplicationError::Forbidden => Self::Forbidden,
 			ApplicationError::ScratchAccessDenied(check) => Self::ScratchAccessDenied(check),
 			ApplicationError::IdentityDisabled => {
 				Self::CredentialForbidden(CredentialReason::IdentityDisabled)
@@ -1041,23 +1041,11 @@ impl From<Error> for aidash_application::Error {
 			Error::TaskModel(reason) => Self::TaskModel(reason),
 			Error::Unprocessable(message) => Self::Unprocessable(message),
 			Error::FederationDisabled => Self::FederationDisabled,
-			Error::Forbidden(reason) => Self::Forbidden(reason),
+			Error::Forbidden => Self::Forbidden,
 			Error::ScratchAccessDenied(check) => Self::ScratchAccessDenied(check),
 			// The reason is for the HTTP caller; work refused by a credential pauses
 			// like any other refused authority (ADR 0131).
-			Error::CredentialForbidden(reason) => Self::Forbidden(match reason {
-				CredentialReason::IdentityDisabled => {
-					aidash_domain::settlement::ForbiddenReason::AccountSuspended
-				}
-				CredentialReason::MappingDisabled => {
-					aidash_domain::settlement::ForbiddenReason::PolicyDenied
-				}
-				CredentialReason::Expired
-				| CredentialReason::Revoked
-				| CredentialReason::ParentEnded => {
-					aidash_domain::settlement::ForbiddenReason::CrossNodeGrantRevoked
-				}
-			}),
+			Error::CredentialForbidden(_) => Self::Forbidden,
 			Error::CredentialUnauthorized(_) => Self::Unauthorized,
 			// Work stopped by a Tenant Deletion pauses like any refused authority. The note
 			// names the check where it reaches the application, so every source of the error
@@ -1069,7 +1057,7 @@ impl From<Error> for aidash_application::Error {
 						None,
 					),
 				);
-				Self::Forbidden(aidash_domain::settlement::ForbiddenReason::AccountSuspended)
+				Self::Forbidden
 			}
 			Error::AuthorityRefused(refusal) => Self::AuthorityRefused(refusal),
 			Error::ResumeBlocked(block) => Self::ResumeBlocked(block),
@@ -1150,6 +1138,6 @@ impl From<aidash_domain::semantic::remote::ContractError> for Error {
 
 impl From<aidash_domain::transactions::MissingParticipant> for Error {
 	fn from(_: aidash_domain::transactions::MissingParticipant) -> Self {
-		Self::Forbidden(aidash_domain::settlement::ForbiddenReason::ThreadVisibilityDenied)
+		Self::Forbidden
 	}
 }

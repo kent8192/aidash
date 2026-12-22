@@ -34,9 +34,7 @@ pub(super) async fn refused(tx: &mut Transaction, scope: &ScopeId, run: Uuid) ->
 		return Ok(false);
 	};
 	if charge.tenant != scope.tenant {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok(!matches!(gate(tx, &charge).await?, Gate::Open))
 }
@@ -196,9 +194,7 @@ impl Traffic {
 			return Ok(Posted::default());
 		};
 		if charge.tenant != tenant {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let spent_at = self
 			.day

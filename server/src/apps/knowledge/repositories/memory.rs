@@ -45,7 +45,7 @@ pub(crate) async fn source_invalidated(
 			}
 			match super::units::authorize(lease, &unit.bank, "memory.read").await {
 				Ok(()) => {}
-				Err(Error::Forbidden(_)) => return Ok(false),
+				Err(Error::Forbidden) => return Ok(false),
 				Err(error) => return Err(error),
 			}
 			if !unit.visible() {
@@ -60,11 +60,11 @@ pub(crate) async fn source_invalidated(
 				)
 				.await
 				{
-					Ok(()) | Err(Error::Forbidden(_)) => false,
+					Ok(()) | Err(Error::Forbidden) => false,
 					Err(Error::Conflict(_)) => true,
 					Err(error) => return Err(error),
 				},
-				Err(Error::Forbidden(_)) => false,
+				Err(Error::Forbidden) => false,
 				Err(Error::Conflict(_)) => true,
 				Err(error) => return Err(error),
 			}

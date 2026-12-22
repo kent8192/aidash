@@ -64,9 +64,7 @@ pub trait MemoryScope: Send {
 		filter: &SourceFilter,
 	) -> Result<std::collections::BTreeSet<Uuid>> {
 		if filter.run.is_some() || filter.user.is_some() {
-			return Err(crate::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(crate::Error::Forbidden);
 		}
 		Ok(units
 			.iter()
@@ -76,9 +74,7 @@ pub trait MemoryScope: Send {
 	}
 	/// Independently bounded and explicitly authorized dormant-only snapshot.
 	async fn dormant_snapshot(&mut self, _bank: &Bank, _limit: usize) -> Result<Snapshot> {
-		Err(crate::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(crate::Error::Forbidden)
 	}
 	/// Capture active and Dormant membership in one retention snapshot. Each
 	/// partition is independently bounded by limit; the graph covers the union.
@@ -88,9 +84,7 @@ pub trait MemoryScope: Send {
 		_bank: &Bank,
 		_limit: usize,
 	) -> Result<Snapshot> {
-		Err(crate::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(crate::Error::Forbidden)
 	}
 	async fn retention_scores(
 		&mut self,
@@ -234,9 +228,7 @@ pub trait MemoryModels: Send + Sync {
 	fn resolve_model(&self, role: &RoleModel) -> Result<EntityRef> {
 		match role {
 			RoleModel::Entry(entry) => Ok(entry.clone()),
-			RoleModel::AgentModel => Err(crate::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			)),
+			RoleModel::AgentModel => Err(crate::Error::Forbidden),
 		}
 	}
 	/// Resolve the exact reranker binding before reserving a provider call.

@@ -168,9 +168,7 @@ impl ReadProvenanceScope for Scope {
 		self.calls
 			.push(format!("catalog:{}:{}", reference.id, reference.version));
 		if self.denied == Some("catalog") {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		Ok(())
 	}

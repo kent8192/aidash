@@ -79,7 +79,7 @@ pub(crate) async fn create_closed_root_correction(
 			&access.snapshot.bundle,
 			&access.identity.subject,
 		) {
-		return Err(Error::Forbidden(ForbiddenReason::PolicyDenied));
+		return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 	}
 	request.validate()?;
 	access

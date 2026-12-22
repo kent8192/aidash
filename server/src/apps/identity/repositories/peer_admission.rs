@@ -162,9 +162,7 @@ pub(crate) struct Records<'a> {
 /// two apart (#813 made a missing definition `NotFound` for local callers only).
 fn hide_missing_definition<T>(result: NativeResult<T>) -> NativeResult<T> {
 	match result {
-		Err(crate::Error::NotFound(_)) => Err(crate::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		)),
+		Err(crate::Error::NotFound(_)) => Err(crate::Error::Forbidden),
 		other => other,
 	}
 }
@@ -304,7 +302,7 @@ where
 			.require(r, action)
 			.await
 			.map_err(|error| match error {
-				crate::Error::Forbidden(_) => {
+				crate::Error::Forbidden => {
 					aidash_application::Error::RemoteExecutionRefused(if denied {
 						aidash_domain::federation::execution::Refusal::Policy
 					} else {
@@ -324,7 +322,7 @@ where
 			crate::authorization::catalog::tool_entry(&mut self.access, r, action, "task_delegate")
 				.await,
 		);
-		if matches!(result, Err(crate::Error::Forbidden(_))) {
+		if matches!(result, Err(crate::Error::Forbidden)) {
 			record_missing_catalog(&mut self.access, r, action).await?;
 		}
 		result.map_err(|error| match error {
@@ -348,7 +346,7 @@ where
 		let result = hide_missing_definition(
 			crate::authorization::catalog::closure_entry(&mut self.access, r, action, users).await,
 		);
-		if matches!(result, Err(crate::Error::Forbidden(_))) {
+		if matches!(result, Err(crate::Error::Forbidden)) {
 			if self.access.decision_serial != serial {
 				return Err(aidash_application::Error::RemoteExecutionRefused(
 					if self.access.last_policy_explicit_deny {
@@ -399,7 +397,7 @@ where
 			&mut failure,
 		)
 		.await;
-		if matches!(result, Err(crate::Error::Forbidden(_)))
+		if matches!(result, Err(crate::Error::Forbidden))
 			&& let Some((reference, serial)) = failure
 		{
 			let reason = if self.access.decision_serial != serial {
@@ -839,9 +837,7 @@ impl PeerAdmissionScope for Owned {
 			let snapshot = d.inspection.binding_snapshot.clone();
 			snapshot.validate()?;
 			if snapshot.agent.registry_deployment != node || !snapshot.remote {
-				return Err(crate::Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(crate::Error::Forbidden);
 			}
 			// The receiver executes the Run, so its own Cache Salt Key decides;
 			// the scoped admission's mapped Tenant salts it.
@@ -1229,9 +1225,7 @@ impl PeerAdmissionRepository for Repository<'_> {
 					record
 				} else {
 					if super::nodes::is_live(&mut **tx, tenant, receiver.as_str()).await? {
-						return Err(crate::Error::Forbidden(
-							aidash_domain::settlement::ForbiddenReason::Unspecified,
-						));
+						return Err(crate::Error::Forbidden);
 					}
 					if crate::apps::identity::serializers::peer_admission::cancel_request(request)
 						== Some((id, grant))
@@ -1242,17 +1236,13 @@ impl PeerAdmissionRepository for Repository<'_> {
 					{
 						return Ok(saved);
 					}
-					return Err(crate::Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					));
+					return Err(crate::Error::Forbidden);
 				};
 				if record.node != receiver.as_str()
 					|| record.source_node != source
 					|| record.grant_id != grant
 				{
-					return Err(crate::Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					));
+					return Err(crate::Error::Forbidden);
 				}
 				cancel_in(tx.as_mut(), tenant, id).await?;
 				record.cancelled = true;
@@ -1272,9 +1262,7 @@ impl PeerAdmissionRepository for Repository<'_> {
 						|| raw.metadata.home_node != source
 						|| raw.metadata.task_id != record.task_id
 					{
-						return Err(crate::Error::Forbidden(
-							aidash_domain::settlement::ForbiddenReason::Unspecified,
-						));
+						return Err(crate::Error::Forbidden);
 					}
 					if !raw.metadata.phase.is_terminal()
 						&& raw.metadata.control != aidash_domain::RunControl::Cancelled
@@ -1321,49 +1309,48 @@ impl PeerAdmissionRepository for Repository<'_> {
 					// A Home pause would overwrite the control source that protects the Safety Stop.
 					require_no_safety_stop(&mut **tx, id, LockType::NoKeyUpdate).await?;
 				}
-				let run =
-					match action {
-						RemoteExecutionControl::ResumeGoal { message_id } => {
-							use crate::apps::workspaces::repositories::goals;
-							let raw = goals::locked_execution(&mut **tx, id)
-								.await?
-								.ok_or(crate::Error::Forbidden(
-								aidash_domain::settlement::ForbiddenReason::CrossNodeGrantRevoked,
-							))?;
-							goals::resume(&mut **tx, raw.decode()?, *message_id).await?
-						}
-						RemoteExecutionControl::ResumeSettlement {
-							settlement_id,
-							operation_id,
-						} => {
-							use crate::apps::execution::repositories::settlement as settlement_repo;
-							use crate::apps::workspaces::repositories::goals;
-							let raw = goals::locked_execution(&mut **tx, id)
-								.await?
-								.ok_or(crate::Error::Forbidden(
-								aidash_domain::settlement::ForbiddenReason::CrossNodeGrantRevoked,
-							))?;
-							let record = settlement_repo::by_id_in(
-								tx.as_mut(),
-								aidash_domain::settlement::SettlementId::from_uuid(*settlement_id),
-							)
-							.await?
-							.ok_or_else(|| {
-								crate::Error::Conflict("Settlement record unavailable".into())
-							})?;
-							goals::resume_remote_settlement(
-								tx.as_mut(),
-								raw.decode()?,
-								&record,
-								*operation_id,
-							)
-							.await?
-						}
-						RemoteExecutionControl::Recompact { pause_id } => {
-							store.recompact_in(tx, id, *pause_id).await?
-						}
-						_ => store.control_in(tx, id, action.action()).await?,
-					};
+				let run = match action {
+					RemoteExecutionControl::ResumeGoal { message_id } => {
+						use crate::apps::workspaces::repositories::goals;
+						let raw = goals::locked_execution(&mut **tx, id).await?.ok_or(
+							crate::Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+							),
+						)?;
+						goals::resume(&mut **tx, raw.decode()?, *message_id).await?
+					}
+					RemoteExecutionControl::ResumeSettlement {
+						settlement_id,
+						operation_id,
+					} => {
+						use crate::apps::execution::repositories::settlement as settlement_repo;
+						use crate::apps::workspaces::repositories::goals;
+						let raw = goals::locked_execution(&mut **tx, id).await?.ok_or(
+							crate::Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+							),
+						)?;
+						let record = settlement_repo::by_id_in(
+							tx.as_mut(),
+							aidash_domain::settlement::SettlementId::from_uuid(*settlement_id),
+						)
+						.await?
+						.ok_or_else(|| {
+							crate::Error::Conflict("Settlement record unavailable".into())
+						})?;
+						goals::resume_remote_settlement(
+							tx.as_mut(),
+							raw.decode()?,
+							&record,
+							*operation_id,
+						)
+						.await?
+					}
+					RemoteExecutionControl::Recompact { pause_id } => {
+						store.recompact_in(tx, id, *pause_id).await?
+					}
+					_ => store.control_in(tx, id, action.action()).await?,
+				};
 
 				Ok(run)
 			},

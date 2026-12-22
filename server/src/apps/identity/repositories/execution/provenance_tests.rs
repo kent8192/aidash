@@ -142,7 +142,7 @@ async fn node_purge_pruned_source_keeps_descendant_admission_federated(
 		assert!(matches!(
 			crate::apps::identity::repositories::admission::persist_grant_in(&mut *tx, &invalid)
 				.await,
-			Err(crate::Error::Forbidden(_))
+			Err(crate::Error::Forbidden)
 		));
 	}
 	// Broad fixture scope proves explicit source Tenant filtering, not just RLS.
@@ -159,7 +159,7 @@ async fn node_purge_pruned_source_keeps_descendant_admission_federated(
 				&[("task".into(), parent)]
 			)
 			.await,
-			Err(crate::Error::Forbidden(_))
+			Err(crate::Error::Forbidden)
 		));
 	}
 	broad.rollback().await.unwrap();

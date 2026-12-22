@@ -250,7 +250,7 @@ async fn conductor_creates_a_team_only_while_the_requester_may_create_a_subnode(
 	});
 	assert!(matches!(
 		create(&mut scope, &run, "next", &input()).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(scope.inserted, 1);
 }
@@ -477,11 +477,11 @@ async fn management_requires_creator_or_member_and_preserves_leader() {
 			&mut scope, &member, id, "key", "title", "request", None, None
 		)
 		.await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert!(matches!(
 		message(&mut scope, &outsider, id, "key", "text").await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert!(matches!(
 		remove_member(&mut scope, &run(), id, &agent()).await,
@@ -521,7 +521,7 @@ async fn addition_refuses_an_uncovered_binding_and_dissolution_requires_creator(
 	outsider.id = Uuid::from_u128(99);
 	assert!(matches!(
 		dissolve(&mut scope, &outsider, id).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert!(scope.effects.is_empty());
 	dissolve(&mut scope, &run(), id).await.unwrap();

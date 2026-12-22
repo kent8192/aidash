@@ -94,9 +94,7 @@ impl ContextSourceProvider for NativeContribution<'_> {
 				aidash_application::Error::Conflict("source detail revision changed".into())
 			})?;
 		if candidate.detail.as_ref() != Some(&request.route) {
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		}
 		let snapshot = self.run.context.binding_snapshot.as_ref().ok_or_else(|| {
 			aidash_application::Error::Invalid("source detail lacks snapshot".into())
@@ -107,9 +105,7 @@ impl ContextSourceProvider for NativeContribution<'_> {
 			.find(|binding| {
 				binding.excluded_reason.is_none() && binding.identity == request.route.tool
 			})
-			.ok_or(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(aidash_application::Error::Forbidden)?;
 		let descriptor: aidash_domain::tool::providers::ToolDescriptor =
 			serde_json::from_value(binding.definition.config.clone())?;
 		let expected = if request.route.arguments.get("skill_id").is_some() {
@@ -117,32 +113,22 @@ impl ContextSourceProvider for NativeContribution<'_> {
 		} else if request.route.arguments.get("kind").is_some() {
 			"workspace_read"
 		} else {
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		};
 		if !aidash_domain::tool::thread_tools::is(&descriptor.operation, expected) {
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		}
 		let alias = binding
 			.alias
 			.as_ref()
-			.ok_or(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(aidash_application::Error::Forbidden)?;
 		let tools = self.environment.binding_resolver().tools(self.run).await?;
 		let tool = tools
 			.get(alias)
-			.ok_or(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(aidash_application::Error::Forbidden)?;
 		let contract = tool.contract();
 		if contract.behavior.effect != aidash_domain::tool::ToolEffect::ReadOnly {
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		}
 		self.environment.recheck_source_observation(self.run,&json!({"semantic_memory":if matches!(self.slot,Slot::Semantic){self.authorized_content.clone()}else{Value::Null}})).await?;
 		let mut arguments = request.route.arguments.clone();

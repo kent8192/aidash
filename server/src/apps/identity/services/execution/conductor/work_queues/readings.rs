@@ -92,9 +92,7 @@ pub(super) fn submit(
 		.get(who)
 		.and_then(ItemParticipant::source)
 		.filter(|s| s.run == run.id && s.task == run.task_id)
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	if op != "work_return"
 		|| input.get("files").is_some()
 		|| input["continue_work"] == true
@@ -106,18 +104,12 @@ pub(super) fn submit(
 		));
 	}
 	let selector = &input["independent_reading"];
-	let source = selector["source"].as_str().ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let source = selector["source"].as_str().ok_or(Error::Forbidden)?;
 	let page = selector["page"]
 		.as_u64()
 		.and_then(|n| u32::try_from(n).ok())
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
-	let text = input["content"].as_str().ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+		.ok_or(Error::Forbidden)?;
+	let text = input["content"].as_str().ok_or(Error::Forbidden)?;
 	let key = (source.to_owned(), page);
 	if !pages(exec, who).contains(&key)
 		|| !run.context.independent_pages.contains(&key)

@@ -238,17 +238,17 @@ impl TenantAdministrations {
 							allowed = true;
 							break;
 						}
-						Ok(false) | Err(Error::Forbidden(_)) => {}
+						Ok(false) | Err(Error::Forbidden) => {}
 						Err(error) => return Err(error),
 					},
-					Err(Error::Forbidden(_) | Error::NotFound(_)) => {}
+					Err(Error::Forbidden | Error::NotFound(_)) => {}
 					Err(error) => return Err(error),
 				}
 			}
 			if !allowed {
 				allowed = match may_control_remote_root(&mut access, &tenant, root).await {
 					Ok(allowed) => allowed,
-					Err(Error::Forbidden(_) | Error::NotFound(_)) => false,
+					Err(Error::Forbidden | Error::NotFound(_)) => false,
 					Err(error) => return Err(error),
 				};
 			}
@@ -260,9 +260,7 @@ impl TenantAdministrations {
 				allowed = access.decide(&resource, NODE_ADMINISTER).await?;
 			}
 			if !allowed {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			Ok(())
 		}

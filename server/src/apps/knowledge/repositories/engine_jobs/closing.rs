@@ -96,9 +96,7 @@ pub(super) async fn eligible(
 ) -> Result<Vec<Citation>> {
 	let bank_id = repository::bank_id(lease, bank, false)
 		.await?
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	let coverage = offloads::completed(lease, bank_id, provider, run.id).await?;
 	let entries = events(lease, run.id).await?;
 	let sources = external_memory::RunSources::load(lease, run).await?;
@@ -143,17 +141,11 @@ pub(super) async fn learn(
 ) -> Result<usize> {
 	let record = run_record(scope.lease, run).await?;
 	if !unchanged(&record, revision, bank) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
-	let access = scope.lease.access().ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let access = scope.lease.access().ok_or(Error::Forbidden)?;
 	if !access.run_visible(&record).await? {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	if ranges.is_empty() {
 		return Ok(0);
@@ -195,9 +187,7 @@ pub(super) async fn learn(
 				&entry.event,
 				ContextEvent::Assistant { calls, .. } if cites_excluded(calls, &excluded)
 			) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		match &entry.event {
 			ContextEvent::Tool { call, .. } => {
@@ -331,7 +321,7 @@ pub(crate) fn scheduled_after_terminal(store: &Store, run: &Run) {
 		let _permit = permit;
 		if let Err(error) = schedule_run(&store, id).await {
 			match error {
-				Error::Forbidden(_) | Error::CredentialForbidden(_) | Error::Conflict(_) => {}
+				Error::Forbidden | Error::CredentialForbidden(_) | Error::Conflict(_) => {}
 				_ => tracing::warn!(run_id = %id, %error, "closing extraction enqueue failed"),
 			}
 		}
@@ -426,17 +416,11 @@ async fn prepare(store: &Store, lease: &mut Lease<'_>, id: Uuid, duty: DutyPin) 
 	.fetch_one(&mut **lease.tx())
 	.await?;
 	if !terminal(&run) || !run.is_local(store.deployment.as_str()) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
-	let access = lease.access().ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let access = lease.access().ok_or(Error::Forbidden)?;
 	if !access.run_visible(&run).await? {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	repository::lock_thread(lease, run.thread_id, true).await?;
 	let Some(binding) = super::super::bindings::for_run(store, lease, &run).await? else {
@@ -508,9 +492,7 @@ async fn prepare(store: &Store, lease: &mut Lease<'_>, id: Uuid, duty: DutyPin) 
 	};
 	super::super::bank_settings::ensure(lease, &bank, &binding.provider).await?;
 	crate::semantic::native_memory::scope(store, lease, &bank, "memory.write").await?;
-	let access = lease.access().ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let access = lease.access().ok_or(Error::Forbidden)?;
 	let node = access.thread_node(bank.thread).await?;
 	memory_learning::authorize_duty(store, access, &node, &duty).await?;
 	enqueue(

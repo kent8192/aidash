@@ -84,9 +84,7 @@ impl HarnessManagement {
 		q: crate::apps::execution::serializers::management::ThreadRunListQuery,
 	) -> Result<aidash_application::authorization::bounded_reads::RunPage> {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		let cursor = q
 			.cursor
@@ -121,9 +119,7 @@ impl HarnessManagement {
 		q: crate::apps::execution::serializers::management::RunListQuery,
 	) -> Result<aidash_application::authorization::bounded_reads::RunPage> {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		let cursor = q
 			.cursor
@@ -155,9 +151,7 @@ impl HarnessManagement {
 		q: crate::apps::execution::serializers::management::HumanListQuery,
 	) -> Result<aidash_application::authorization::bounded_reads::HumanPage> {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		let cursor = q
 			.cursor
@@ -228,9 +222,7 @@ impl HarnessManagement {
 	) -> Result<crate::apps::execution::serializers::state::ThreadPage> {
 		use aidash_application::ports::authorization::state::ThreadStateScope;
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		let cursor = query
 			.cursor
@@ -288,9 +280,7 @@ impl HarnessManagement {
 	) -> Result<Task> {
 		let f = self.runtime.clone();
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		execution::claim(&f, &identity, id, input.revision, &input.agent).await
 	}
@@ -303,9 +293,7 @@ impl HarnessManagement {
 		let f = self.runtime.clone();
 		// Run details are Tenant content: an administrator reads none (#484).
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		execution::details_page(&f, &identity, id, page.into_page()?).await
 	}
@@ -315,9 +303,7 @@ impl HarnessManagement {
 		id: Uuid,
 	) -> Result<Vec<crate::apps::execution::serializers::subnodes::SubnodeView>> {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		crate::apps::identity::services::execution::subnodes::list(&self.runtime, &identity, id)
 			.await
@@ -328,9 +314,7 @@ impl HarnessManagement {
 		id: Uuid,
 	) -> Result<crate::apps::execution::serializers::subnodes::Dissolved> {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		crate::apps::identity::services::execution::subnodes::dissolve(&self.runtime, &identity, id)
 			.await
@@ -347,9 +331,7 @@ impl HarnessManagement {
 		// (`/management`, ADR 0101): no resume, and no content returned.
 		// The refusal comes before any mutation or serialization.
 		let Actor::Subject(identity) = &actor else {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		// Stopping never depends on what the Run has read, and there is one
 		// check for it. Resuming depends on what the Run has read and waits
@@ -389,9 +371,7 @@ impl HarnessManagement {
 		actor: Actor,
 	) -> Result<crate::apps::execution::serializers::management::SuspendedRuns> {
 		let Actor::Subject(identity) = &actor else {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		Ok(
 			crate::apps::execution::serializers::management::SuspendedRuns {
@@ -411,9 +391,7 @@ impl HarnessManagement {
 			SuspendedRunResume, SuspendedRunsResume,
 		};
 		let Actor::Subject(identity) = &actor else {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		let f = &self.runtime;
 		let mut runs = Vec::new();
@@ -437,9 +415,7 @@ impl HarnessManagement {
 		input: crate::apps::execution::serializers::management::DeclineCallInput,
 	) -> Result<execution::management::RunManagement> {
 		let Actor::Subject(identity) = &actor else {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		Ok(
 			execution::decline_call(&self.runtime, identity, id, &input.call, input.rest_of_run)
@@ -459,9 +435,7 @@ impl HarnessManagement {
 		}
 
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		interaction::message_keyed(&f, &identity, id, &input.content, input.idempotency_key)
 			.await?;
@@ -475,9 +449,7 @@ impl HarnessManagement {
 	) -> Result<HumanRequest> {
 		let f = self.runtime.clone();
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		interaction::answer(&f, &identity, id, response).await
 	}
@@ -488,9 +460,7 @@ impl HarnessManagement {
 		input: aidash_domain::setting_requests::Answer,
 	) -> Result<HumanRequest> {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		interaction::setting_answer(&self.runtime, &identity, id, input).await
 	}
@@ -498,9 +468,7 @@ impl HarnessManagement {
 		let f = self.runtime.clone();
 		// Events are Tenant content: an administrator reads none (#484).
 		let Some(scope) = scoped(&f, actor) else {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		let page = scope.events_with_cursor(q.after, q.thread_id, 500).await?;
 		let cursor = page.cursor;
@@ -592,9 +560,7 @@ impl HarnessManagement {
 	) -> Result<SentResponse> {
 		let f = self.runtime.clone();
 		let Actor::Subject(identity) = &actor else {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		let run = {
 			let mut access =
@@ -614,9 +580,7 @@ impl HarnessManagement {
 			let access = lease.access_mut();
 			let visible = access.run_for_interaction(id).await?;
 			if visible.thread_id != run.thread_id {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			access
 				.require(&access.resource("run", id, json!({})), "run.message")
@@ -672,9 +636,7 @@ impl HarnessManagement {
 				.context
 				.binding_snapshot
 				.as_ref()
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+				.ok_or(Error::Forbidden)?;
 			let agent = crate::registry::AgentConfig::from_snapshot(snapshot)?;
 			let reference = agent.required_model()?;
 			let model = f

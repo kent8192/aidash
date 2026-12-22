@@ -322,11 +322,7 @@ async fn only_lost_access_and_missing_sources_become_unavailable() {
 	read(&mut context, attachment(2));
 	let mut run = async |resolver: Resolver| inference(&mut context, &model(), &[], resolver).await;
 	let missing: [Resolver; 2] = [
-		|_| {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
-		},
+		|_| Err(Error::Forbidden),
 		|_| Err(Error::NotFound("file unavailable".into())),
 	];
 	for resolver in missing {
@@ -474,13 +470,9 @@ async fn recent_image_limit_only_charges_older_selections(
 		after_read(&body, &format!("read-{}", 2 * retained + 3))[1]["type"],
 		"image_url"
 	);
-	let revoked = inference(&mut context, &route, &[], |_| {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::PolicyDenied,
-		))
-	})
-	.await
-	.unwrap();
+	let revoked = inference(&mut context, &route, &[], |_| Err(Error::Forbidden))
+		.await
+		.unwrap();
 	assert_eq!(images(&revoked), 0);
 	assert!(!revoked.to_string().contains("base64,"));
 }
@@ -513,9 +505,7 @@ fn resolve_page(selections: &[ModelMedia]) -> Result<Vec<ContentPart>> {
 	};
 	let (version, part) = page_input(page.page);
 	if selections[0] != version {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok(vec![
 		ContentPart::Text(format!("Page {} of {}", page.page, page.source_path)),
@@ -597,13 +587,9 @@ async fn sequential_pages_limit_prefix_rewrites_without_exceeding_the_image_budg
 				24 - limit
 			}
 		);
-		let revoked = inference(&mut context, &route, &[], |_| {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::PolicyDenied,
-			))
-		})
-		.await
-		.unwrap();
+		let revoked = inference(&mut context, &route, &[], |_| Err(Error::Forbidden))
+			.await
+			.unwrap();
 		assert!(!revoked.to_string().contains("base64,"));
 	}
 }
@@ -719,24 +705,18 @@ async fn cache_image_pilot_compacts_pages_keeps_notes_and_rechecks_the_original_
 	assert!(!compacted.to_string().contains("base64,"));
 	read(&mut context, page1.clone());
 	let denied = inference(&mut context, &model(), std::slice::from_ref(&page1), |_| {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	})
 	.await;
-	assert!(matches!(denied, Err(Error::Forbidden(_))));
+	assert!(matches!(denied, Err(Error::Forbidden)));
 	let reread = inference(&mut context, &model(), &[page1], resolve_page)
 		.await
 		.unwrap();
 	assert_eq!(&after_read(&reread, "read-6")[1], first_pixels);
 	assert_eq!(reread.to_string().matches("base64,").count(), 1);
-	let revoked = inference(&mut context, &model(), &[], |_| {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::PolicyDenied,
-		))
-	})
-	.await
-	.unwrap();
+	let revoked = inference(&mut context, &model(), &[], |_| Err(Error::Forbidden))
+		.await
+		.unwrap();
 	assert!(!revoked.to_string().contains("base64,"));
 	assert!(
 		after_read(&revoked, "read-6")[0]["text"]

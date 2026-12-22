@@ -152,9 +152,7 @@ impl RemoteCommandEffects for Scope {
 		_: Uuid,
 		_: Uuid,
 	) -> Result<aidash_domain::HumanRequest> {
-		self.human.clone().ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		self.human.clone().ok_or(Error::Forbidden)
 	}
 	fn local_node(&self) -> &str {
 		"aidash://home"
@@ -398,7 +396,7 @@ async fn remote_observation_keeps_attachment_metadata_and_rechecks_grant(mut sco
 	scope.live = false;
 	assert!(matches!(
 		run(&mut scope, "workspace_observation", &data).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 }
 #[rstest]
@@ -509,7 +507,7 @@ async fn lease_revocation_after_journaling_rejects_the_transaction_result(mut sc
 			&json!({"key":"id","content":"saved"})
 		)
 		.await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(&scope.calls[scope.calls.len() - 2..], &["journal", "live"]);
 }
@@ -523,7 +521,7 @@ async fn a_dependency_in_another_thread_stops_child_creation_before_any_effect(m
 	let data = json!({"key":"id","task":{"title":"child","description":"","requirements":{},"dependencies":[id],"parent_id":scope.task.id}});
 	assert!(matches!(
 		run(&mut scope, "create_task", &data).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert!(scope.applied.is_empty());
 	assert!(scope.journal.is_empty());
@@ -556,7 +554,7 @@ async fn abandoning_asks_for_the_parent_not_for_the_grant_that_created_the_child
 			json!({"kind":"abandon_unassigned","ids":[id]})
 		);
 	} else {
-		assert!(matches!(result, Err(Error::Forbidden(_))));
+		assert!(matches!(result, Err(Error::Forbidden)));
 		assert!(scope.applied.is_empty());
 	}
 	// Who created the child is the Home's row-lock check, not this one.
@@ -586,7 +584,7 @@ async fn delegation_requires_both_grant_output_provenance_and_the_local_target(
 			json!({"kind":"delegate","child":id,"agent":{"id":"next","version":"2"}})
 		);
 	} else {
-		assert!(matches!(result, Err(Error::Forbidden(_))));
+		assert!(matches!(result, Err(Error::Forbidden)));
 		assert!(scope.applied.is_empty());
 	}
 	assert!(scope.calls.contains(&"provenance".into()));
@@ -661,7 +659,7 @@ async fn an_onward_delegation_fails_closed_like_a_local_one(
 	scope.live = live;
 	let data = json!({"key":"id","task_id":id,"node_id":"aidash://third/quiet-falcon-4f8k2m1z","agent":{"id":"next","version":"2"}});
 	let result = onward(&mut scope, input("delegate", &data)).await;
-	assert!(matches!(result, Err(Error::Forbidden(_))), "{result:?}");
+	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
 	assert!(scope.applied.is_empty());
 }
 /// A repeat of an onward `delegate` the Home already handed on answers what it
@@ -694,7 +692,7 @@ async fn a_repeated_onward_delegation_answers_its_saved_result(mut scope: Scope)
 	scope.previous = None;
 	assert!(matches!(
 		onward(&mut scope, input("delegate", &data)).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 }
 
@@ -809,9 +807,7 @@ impl HandOnScope for HandingScope {
 		assert_eq!(self.chain.len(), 3, "the whole chain decides");
 		self.call(format!("require:{action}"));
 		if self.refused == Some(action) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		Ok(())
 	}
@@ -852,7 +848,7 @@ async fn a_grant_revoked_after_the_lease_hands_nothing_on() {
 		..Default::default()
 	};
 	let result = hand_on(&home, "root", Uuid::from_u128(4), chain(), handed()).await;
-	assert!(matches!(result, Err(Error::Forbidden(_))), "{result:?}");
+	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
 	assert_eq!(
 		home.calls(),
 		[
@@ -904,7 +900,7 @@ async fn a_live_grant_hands_on_only_what_its_whole_chain_may(
 			]
 		);
 	} else {
-		assert!(matches!(result, Err(Error::Forbidden(_))), "{result:?}");
+		assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
 		assert!(!calls.iter().any(|call| call.starts_with("delegate")));
 		assert!(home.saved.lock().unwrap().is_empty());
 	}
@@ -993,7 +989,7 @@ async fn a_remote_run_discovers_from_its_homes_task_node_and_rechecks_the_grant(
 	scope.live = false;
 	assert!(matches!(
 		run(&mut scope, "discover", &json!({})).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 }
 #[rstest]
@@ -1191,7 +1187,7 @@ async fn a_matching_agent_id_and_version_do_not_authorize_an_incomplete_or_chang
 ) {
 	assert!(matches!(
 		run(&mut scope, "claim", &json!({"entry":entry,"revision":8})).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert!(scope.applied.is_empty());
 	assert!(scope.journal.is_empty());
@@ -1380,7 +1376,7 @@ async fn forwarded_assignment_refuses_a_task_the_grant_did_not_create(
 	scope.created = created;
 	assert!(matches!(
 		run(&mut scope, "task_assign", &assign_data()).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert!(scope.applied.is_empty());
 	assert!(scope.journal.is_empty());
@@ -1588,7 +1584,7 @@ async fn an_outbound_read_returns_only_the_question_this_tool_asked(mut scope: S
 	scope.human = Some(request("MCP_CONNECTION"));
 	assert!(matches!(
 		run(&mut scope, "outbound_read", &data).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	// Another tool's approval request is an approval request too, but not this tool's.
 	let mut other = request(aidash_domain::capabilities::approvals::OUTBOUND_REQUEST_KIND);
@@ -1596,7 +1592,7 @@ async fn an_outbound_read_returns_only_the_question_this_tool_asked(mut scope: S
 	scope.human = Some(other);
 	assert!(matches!(
 		run(&mut scope, "outbound_read", &data).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 }
 fn home_request(tools: &[&str]) -> aidash_domain::federation::tool_lists::FederationToolRequest {

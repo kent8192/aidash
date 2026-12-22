@@ -37,14 +37,10 @@ pub async fn require(
 	action: &str,
 ) -> Result<()> {
 	let Principal::Subject { tenant, subject } = scope.principal() else {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	};
 	if tenant != incident.tenant {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	scope.lock_identity().await?;
 	let decision=scope.evaluate(&incident.tenant,&Evaluation {
@@ -53,9 +49,7 @@ pub async fn require(
 	if decision.allowed {
 		Ok(())
 	} else {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 }
 pub async fn create(
@@ -108,11 +102,7 @@ pub async fn list(
 	let mut scope = repository.begin().await?;
 	scope.require_inspection(&reference).await?;
 	let tenant = match repository.principal() {
-		Principal::DeploymentAdministrator => {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
-		}
+		Principal::DeploymentAdministrator => return Err(Error::Forbidden),
 		Principal::Subject { tenant, .. } => Some(tenant),
 	};
 	let mut visible = Vec::new();
@@ -124,7 +114,7 @@ pub async fn list(
 		for row in rows {
 			match require(scope.as_mut(), &row, "agent_incident.read").await {
 				Ok(()) => visible.push(row),
-				Err(Error::Forbidden(_)) => {}
+				Err(Error::Forbidden) => {}
 				Err(error) => return Err(error),
 			}
 			if visible.len() == 100 {

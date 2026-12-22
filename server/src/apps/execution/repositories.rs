@@ -64,9 +64,7 @@ impl ExecutionRecoveryStore for RecoveryRepository {
 			crate::apps::identity::repositories::oauth_connections::owner_of_run(&self.store, run)
 				.await?
 		else {
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		};
 		self.store
 			.human_request(

@@ -40,9 +40,7 @@ impl Federation {
 			}),
 			503 if reply.transaction_pending => Err(Error::TransactionPending),
 			409 if reply.run_message_pending => Err(Error::TransactionPending),
-			403 if path.starts_with("/scoped/previews/") => Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			)),
+			403 if path.starts_with("/scoped/previews/") => Err(Error::Forbidden),
 			404 if path.starts_with("/scoped/previews/") => Err(Error::NotFound(
 				"remote preview resource unavailable".into(),
 			)),

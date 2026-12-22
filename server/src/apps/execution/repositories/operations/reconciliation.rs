@@ -550,9 +550,7 @@ impl OperationReconciliationScope for Scope<'_> {
 			operation,
 			self.run
 				.as_ref()
-				.ok_or(aidash_application::Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?
+				.ok_or(aidash_application::Error::Forbidden)?
 				.id,
 			&tenant,
 			&subject,

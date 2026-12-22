@@ -381,9 +381,7 @@ impl BrowserOrigin {
 	pub(crate) fn session(&self) -> Result<&identity::HttpSession> {
 		match &self.credential {
 			OriginCredential::Session(session) => Ok(session),
-			OriginCredential::HostToken(_) => Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			)),
+			OriginCredential::HostToken(_) => Err(Error::Forbidden),
 		}
 	}
 
@@ -464,16 +462,12 @@ async fn actor_from_headers_with_recheck(
 		authority.clone() as std::sync::Arc<dyn aidash_application::ports::accounts::Authority>
 	});
 	if !csrf_allowed(config, headers, &session, method) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let selector = headers
 		.get("x-aidash-context")
 		.and_then(|value| value.to_str().ok())
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	let pool = &f.store.pool;
 	if selector == "deployment_administrator" {
 		let granted = pool
@@ -486,9 +480,7 @@ async fn actor_from_headers_with_recheck(
 			})
 			.await?;
 		if !granted {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		return Ok((
 			Actor::DeploymentAdministrator,
@@ -502,9 +494,7 @@ async fn actor_from_headers_with_recheck(
 	// The selector names the Mapping's Tenant, so the lookup runs in that
 	// Tenant's scope and never reads across Tenants (ADR 0047).
 	let (tenant, id) = aidash_domain::identity::credentials::parse_mapping_selector(selector)
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	let (mapping, deleted) = pool
 		.atomic(&TenancyScope::Tenant(tenant.clone()), async |tx| {
 			let mapping = DashboardMapping::find(tx, id).await?;
@@ -516,16 +506,12 @@ async fn actor_from_headers_with_recheck(
 			Ok((mapping, deleted))
 		})
 		.await?;
-	let mapping = mapping.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let mapping = mapping.ok_or(Error::Forbidden)?;
 	if mapping.identity_id() != session.identity_id()
 		|| !mapping.enabled
 		|| mapping.tenant != tenant.as_str()
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	// A member's browser learns that its Tenant is deleted; a desktop token,
 	// like a Subject Credential, sees what an unknown Tenant would (ADR 0060).
@@ -564,9 +550,7 @@ pub async fn session_identity(
 	let config = required_config(f)?;
 	let session = session_from_headers(f, headers).await?;
 	if !csrf_allowed(config, headers, &session, method) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok(session.identity_id())
 }
@@ -584,14 +568,10 @@ pub async fn authorize_mapping(
 ) -> Result<Uuid> {
 	aidash_domain::policy::identifier(tenant)?;
 	let (Actor::Subject(identity), origin) = actor_from_headers(f, headers, method).await? else {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	};
 	if identity.tenant != tenant {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let mut access = crate::authorization::access::NativeAccess::begin(&f.store, &identity).await?;
 	let resource = access.resource("tenant", tenant, serde_json::json!({}));
@@ -599,9 +579,7 @@ pub async fn authorize_mapping(
 	if access.finish(allowed).await? {
 		Ok(origin.identity_id)
 	} else {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 }
 
@@ -609,9 +587,7 @@ pub async fn authorize_mapping(
 fn deployment_administrator_actor(
 	origin: Option<BrowserOrigin>,
 ) -> Result<crate::apps::identity::models::AdministrationActor> {
-	let origin = origin.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let origin = origin.ok_or(Error::Forbidden)?;
 	Ok(
 		crate::apps::identity::models::AdministrationActor::DeploymentAdministrator {
 			identity: origin.identity_id,
@@ -764,9 +740,7 @@ impl DashboardSessions {
 			let source =
 				DashboardIdentity::register_source(pool, &login.sign_in, login.identity_id).await?;
 			if source.id != login.identity_id {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			(login.sign_in, Some(login.product_session_id.to_string()))
 		} else {
@@ -1059,9 +1033,7 @@ impl DashboardSessions {
 		let config = required_config(f)?;
 		let session = session_from_headers(f, &headers).await?;
 		if !csrf_allowed(config, &headers, &session, &Method::POST) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let pool = &f.store.pool;
 		// A restricted identity's request is addressed to its Tenant; otherwise
@@ -1105,9 +1077,7 @@ impl DashboardSessions {
 			self.runtime
 				.config
 				.dashboard_policy()
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?
+				.ok_or(Error::Forbidden)?
 				.require_identity(&row.issuer)?;
 			// This product-admin RPC is separate from AccountAdministration.
 			// The authentication server must freshly verify the original upstream.
@@ -1286,9 +1256,7 @@ impl DashboardSessions {
 			session_record_from_headers(&f, &headers).await?
 		};
 		if !csrf_allowed(config, &headers, &session, &Method::POST) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		DashboardSession::revoke(&f.store.pool, session.id, false).await?;
 		if let Some(authority) = &f.config.common_auth
@@ -1312,9 +1280,7 @@ impl DashboardSessions {
 		let config = required_config(&f)?;
 		let session = session_from_headers(&f, &headers).await?;
 		if !csrf_allowed(config, &headers, &session, &Method::POST) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		DashboardSession::record_activity(&f.store.pool, session.id).await?;
 		Ok(http::StatusCode::NO_CONTENT)
@@ -1330,9 +1296,7 @@ impl DashboardSessions {
 			session_record_from_headers(&f, &headers).await?
 		};
 		if !csrf_allowed(config, &headers, &session, &Method::POST) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		if let Some(authority) = &f.config.common_auth {
 			let remote = session
@@ -1406,18 +1370,14 @@ impl BrowserOrigin {
 		lock: bool,
 	) -> Result<()> {
 		if self.mapping_id.is_some() {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let (status, revision) = deployment_administrator_grant(tx, self.identity_id, lock).await?;
 		match &self.credential {
 			OriginCredential::Session(session) => {
 				if session.common_authority.is_some() {
 					if status.2.is_some() {
-						return Err(Error::Forbidden(
-							aidash_domain::settlement::ForbiddenReason::Unspecified,
-						));
+						return Err(Error::Forbidden);
 					}
 				} else {
 					identity::validate_dashboard_status(Some(status))?;
@@ -1426,9 +1386,7 @@ impl BrowserOrigin {
 			}
 			OriginCredential::HostToken(hash) => {
 				if status.2.is_some() {
-					return Err(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					));
+					return Err(Error::Forbidden);
 				}
 				crate::apps::identity::services::deployment_administrator_token::current(
 					tx,
@@ -1463,9 +1421,7 @@ pub(crate) async fn deployment_administrator_grant<E: TransactionExecutor + ?Siz
 		.bind(identity)
 		.fetch_optional(&mut *tx)
 		.await?
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	let mut query = Query::select();
 	query
 		.column(Alias::new("revision"))
@@ -1478,9 +1434,7 @@ pub(crate) async fn deployment_administrator_grant<E: TransactionExecutor + ?Siz
 		.bind(identity)
 		.scalar_optional(tx)
 		.await?
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	Ok((status, revision))
 }
 

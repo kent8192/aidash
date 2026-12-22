@@ -52,9 +52,7 @@ impl RunSemanticRepository for ContextRepository<'_> {
 		query: &str,
 		budget: usize,
 	) -> Result<Option<Value>> {
-		let federation = self.remote.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let federation = self.remote.ok_or(Error::Forbidden)?;
 		let tenancy = self.access.read().await.tenancy()?;
 		crate::apps::identity::services::peer::semantic::context(
 			federation, self.run, &tenancy, task, inputs, query, budget,

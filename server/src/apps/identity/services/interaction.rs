@@ -41,9 +41,7 @@ impl Access {
 		let mut check = self.rechecking(id);
 		let run = crate::apps::execution::models::Run::read_in(&mut **check.tx, id, None)
 			.await?
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::ThreadVisibilityDenied,
-			))?;
+			.ok_or(Error::Forbidden)?;
 		// A Run this Node executes for another Home has no Thread here: its admission
 		// answers for it (#989).
 		if crate::apps::federation::peer::repositories::admissions::for_run(check.tx.as_mut(), id)
@@ -53,9 +51,7 @@ impl Access {
 			return if check.run_visible(&run).await? {
 				Ok(run)
 			} else {
-				Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::CrossNodeGrantRevoked,
-				))
+				Err(Error::Forbidden)
 			};
 		}
 		let thread = check.thread(run.thread_id).await?;
@@ -77,9 +73,7 @@ impl Access {
 		.await?
 		.is_some()
 		{
-			return Err(crate::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::ReadRecheckFailed,
-			));
+			return Err(crate::Error::Forbidden);
 		}
 		Ok(run)
 	}
@@ -134,9 +128,7 @@ impl Access {
 			.await?
 			.is_some()
 		{
-			return Err(crate::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::ReadRecheckFailed,
-			));
+			return Err(crate::Error::Forbidden);
 		}
 		Ok(run)
 	}
@@ -570,9 +562,7 @@ async fn answer_request(
 	let result = async {
 		let request = HumanRequestRecord::read_in(access.tx.as_mut(), id, false)
 			.await?
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::ThreadVisibilityDenied,
-			))?;
+			.ok_or(Error::Forbidden)?;
 		// Addressed questions are published on the shared Card by its Conductor or a
 		// linked member. A reply grants no access to the originating member's Run.
 		if let Some(recipient) = HumanRequestRecord::recipient(access.tx.as_mut(), id).await? {
@@ -581,9 +571,7 @@ async fn answer_request(
 					request.kind.as_str(),
 					"QUESTION" | "INFORMATION_REQUEST" | "CONFIRMATION" | "APPROVAL_REQUIRED"
 				) {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::PolicyDenied,
-				));
+				return Err(Error::Forbidden);
 			}
 			access
 				.require_thread(request.thread_id, "thread.read")
@@ -592,9 +580,7 @@ async fn answer_request(
 			access.require(&resource, "human.read").await?;
 			access.require(&resource, "human.answer").await?;
 			let AnswerInput::Human(response) = input else {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::PolicyDenied,
-				));
+				return Err(Error::Forbidden);
 			};
 			return f
 				.store
@@ -603,9 +589,7 @@ async fn answer_request(
 		}
 		let run = access.run_for_interaction(request.run_id).await?;
 		if request.thread_id != run.thread_id {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::ThreadVisibilityDenied,
-			));
+			return Err(Error::Forbidden);
 		}
 		let resource = access.human_resource(&request).await?;
 		access.require(&resource, "human.read").await?;
@@ -628,9 +612,7 @@ async fn answer_request(
 					if root.is_none_or(|owner| {
 						owner.tenant != identity.tenant || owner.subject != identity.subject
 					}) {
-						return Err(Error::Forbidden(
-							aidash_domain::settlement::ForbiddenReason::PolicyDenied,
-						));
+						return Err(Error::Forbidden);
 					}
 				}
 				f.store
@@ -667,9 +649,7 @@ async fn answer_setting_locked(
 		|| !setting_requests::is_tenant_configurator(&run.agent_id)
 		|| !run.is_local(f.store.deployment.as_str())
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::PolicyDenied,
-		));
+		return Err(Error::Forbidden);
 	}
 	let id = request.id;
 	let form: Form = serde_json::from_str(&request.prompt)?;
@@ -701,9 +681,7 @@ async fn answer_setting_locked(
 		let host = reqwest::Url::parse(&provider.token_endpoint)
 			.ok()
 			.and_then(|u| u.host_str().map(str::to_owned))
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::CapabilityUnapproved,
-			))?;
+			.ok_or(Error::Forbidden)?;
 		if hosts.as_slice() != [host] {
 			return Err(Error::Invalid(
 				"The form must show the OAuth Client token endpoint host.".into(),
@@ -739,9 +717,7 @@ async fn answer_setting_locked(
 			.await?;
 		return HumanRequestRecord::read_in(access.tx.as_mut(), id, false)
 			.await?
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::ThreadVisibilityDenied,
-			));
+			.ok_or(Error::Forbidden);
 	}
 	if let (Form::Secret { name, hosts, .. }, Action::Accept) = (form, answer.action) {
 		let secret = access.resource("secret", &name, json!({"name":name}));
@@ -770,9 +746,7 @@ async fn answer_setting_locked(
 		// The Secret metadata, answer and wake event committed together.
 		return HumanRequestRecord::read_in(access.tx.as_mut(), id, false)
 			.await?
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::ThreadVisibilityDenied,
-			));
+			.ok_or(Error::Forbidden);
 	}
 	HumanRequestRecord::lock_setting(access.tx.as_mut(), id, run.id).await?;
 	HumanRequestRecord::record_answer(
@@ -813,9 +787,7 @@ pub async fn abandon(
 			.fetch_optional(&mut **access.tx)
 			.await?
 		}
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::ThreadVisibilityDenied,
-		))?;
+		.ok_or(Error::Forbidden)?;
 		let thread = access.thread(task.thread_id).await?;
 		access.context = thread.attributes.clone();
 		access.require(&thread, "thread.read").await?;

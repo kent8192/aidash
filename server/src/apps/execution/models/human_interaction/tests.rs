@@ -881,7 +881,7 @@ async fn transfer_rejects_remote_and_cancelled_runs_without_mutating_requests(
 			.unwrap();
 		assert!(matches!(
 			HumanRequest::transfer_questions(tx.as_mut(), local_from.id, remote_to.id).await,
-			Err(crate::Error::Forbidden(_))
+			Err(crate::Error::Forbidden)
 		));
 		assert!(matches!(
 			HumanRequest::transfer_questions(tx.as_mut(), local_from.id, cancelled_to.id).await,

@@ -195,7 +195,7 @@ async fn fresh_status_and_original_provenance_are_required_over_mtls() {
 	));
 	assert!(matches!(
 		client.validate_origin(Uuid::new_v4()).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	{
 		let mut response = response.lock().unwrap();
@@ -207,22 +207,22 @@ async fn fresh_status_and_original_provenance_are_required_over_mtls() {
 	let before = calls.lock().unwrap().len();
 	assert!(matches!(
 		client.validate_bound_origin_within_t(&admitted).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(calls.lock().unwrap().len(), before + 1);
 	// Restoring an account never refreshes an old Run's saved admission epoch.
 	assert!(matches!(
 		client.validate_bound_origin(&admitted).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert!(matches!(
 		client.validate_bound_origin(&legacy).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	// A failed check is never cached.
 	assert!(matches!(
 		client.validate_bound_origin_within_t(&legacy).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	response.lock().unwrap().suspension_epoch = Some(0);
 	client
@@ -263,16 +263,16 @@ async fn fresh_status_and_original_provenance_are_required_over_mtls() {
 	response.lock().unwrap().active = false;
 	assert!(matches!(
 		client.validate_interactive(source, session).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	// A refusal seen online ends the reuse for admitted work at once (ADR 0130).
 	assert!(matches!(
 		client.validate_interactive_within_t(source, session).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert!(matches!(
 		client.validate_origin(source).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	{
 		let mut response = response.lock().unwrap();
@@ -294,7 +294,7 @@ async fn fresh_status_and_original_provenance_are_required_over_mtls() {
 	client.validate_origin(source).await.unwrap();
 	assert!(matches!(
 		client.validate_interactive(source, session).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	{
 		let mut response = response.lock().unwrap();
@@ -303,7 +303,7 @@ async fn fresh_status_and_original_provenance_are_required_over_mtls() {
 	}
 	assert!(matches!(
 		client.validate_origin(source).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(
 		calls.lock().unwrap()[0],

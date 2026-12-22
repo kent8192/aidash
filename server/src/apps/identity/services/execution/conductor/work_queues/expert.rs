@@ -1087,7 +1087,7 @@ async fn verify_redelivery_reads(
 ) -> Result<RedeliveryReadCheck> {
 	let chain = match recipient_subjects(access, new_run_id).await {
 		Ok(chain) => chain,
-		Err(Error::Forbidden(_)) => {
+		Err(Error::Forbidden) => {
 			return Ok(RedeliveryReadCheck::Refused(
 				"restarted Run subject or credential does not match the Card authority".into(),
 			));
@@ -1146,7 +1146,7 @@ async fn verify_redelivery_reads(
 
 		if let Some(source_run) = asker_run {
 			let reads_visible = match view.run_reads_visible(source_run).await {
-				Err(Error::Forbidden(_)) => false,
+				Err(Error::Forbidden) => false,
 				other => other?,
 			};
 			if !reads_visible {
@@ -1164,19 +1164,15 @@ async fn verify_redelivery_reads(
 	match check {
 		Ok(RedeliveryReadCheck::Allowed) => Ok(RedeliveryReadCheck::Allowed),
 		Ok(refused @ RedeliveryReadCheck::Refused(_)) => {
-			if let unavailable @ Error::NodeUnreachable { .. } = view.named_since(
-				mark,
-				Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified),
-			) {
+			if let unavailable @ Error::NodeUnreachable { .. } =
+				view.named_since(mark, Error::Forbidden)
+			{
 				return Err(unavailable);
 			}
 			Ok(refused)
 		}
-		Err(Error::Forbidden(_) | Error::NotFound(_)) => {
-			let err = view.named_since(
-				mark,
-				Error::Forbidden(aidash_domain::settlement::ForbiddenReason::PolicyDenied),
-			);
+		Err(Error::Forbidden | Error::NotFound(_)) => {
+			let err = view.named_since(mark, Error::Forbidden);
 			if let Error::NodeUnreachable { .. } = err {
 				return Err(err);
 			}

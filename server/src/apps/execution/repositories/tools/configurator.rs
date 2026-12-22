@@ -38,9 +38,7 @@ impl Api<'_> {
 				.is_some_and(|t| t != self.caller.tenant())
 			|| secrets && body.get("value").is_some()
 		{
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let bytes = if body.is_null() {
 			Vec::new()
@@ -58,9 +56,7 @@ impl Api<'_> {
 		bytes: Vec<u8>,
 	) -> Result<Value> {
 		if !permits(self.caller.tenant(), method, path) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let method = http::Method::from_bytes(method.as_bytes())
 			.map_err(|_| Error::Invalid("invalid HTTP method".into()))?;

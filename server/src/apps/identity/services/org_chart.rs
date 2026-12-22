@@ -213,7 +213,7 @@ async fn duty_visibility(
 		for thread in threads {
 			let resource = match access.thread(thread).await {
 				Ok(resource) => resource,
-				Err(crate::Error::NotFound(_) | crate::Error::Forbidden(_)) => continue,
+				Err(crate::Error::NotFound(_) | crate::Error::Forbidden) => continue,
 				Err(error) => return Err(error),
 			};
 			if access.decide(&resource, "thread.read").await? {

@@ -63,9 +63,7 @@ impl Fixture {
 	pub(crate) fn record(&mut self, action: &str) -> Result<()> {
 		self.calls.push(action.into());
 		if self.denied.as_deref() == Some(action) {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(Error::Forbidden)
 		} else {
 			Ok(())
 		}
@@ -89,9 +87,7 @@ impl DefinitionScope for Fixture {
 		self.entries
 			.get(&reference.id)
 			.cloned()
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			.ok_or(Error::Forbidden)
 	}
 	async fn installation(&mut self, id: &str) -> Result<Option<Installation>> {
 		Ok(self.installations.get(id).cloned())
@@ -100,9 +96,7 @@ impl DefinitionScope for Fixture {
 		self.revisions
 			.get(&format!("{id}:{revision}"))
 			.cloned()
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			.ok_or(Error::Forbidden)
 	}
 	async fn require_installation_read(&mut self, _: &Installation, _: i64) -> Result<()> {
 		self.record("installation.read")
@@ -116,9 +110,7 @@ impl DefinitionScope for Fixture {
 			.values()
 			.find(|entry| entry.id == reference.id && entry.version == reference.version)
 			.cloned()
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			.ok_or(Error::Forbidden)
 	}
 	async fn require_export(&mut self, _: &Entry) -> Result<()> {
 		self.record("registry.export")
@@ -191,9 +183,7 @@ impl DistributionScope for Fixture {
 	}
 	async fn require(&mut self, resource: &Resource, action: &str) -> Result<()> {
 		if action == "marketplace.browse" && self.hidden.contains(&resource.id) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		if self.revision_only && resource.attributes["revision"].is_null() {
 			self.calls.push(action.into());
@@ -459,7 +449,7 @@ async fn revoked_revision_hides_the_diagnostic_for_a_changed_replay_input() {
 	// Act
 	let result = install(&mut scope, &validation(), "package", &input, "node").await;
 	// Assert
-	assert!(matches!(result, Err(Error::Forbidden(_))));
+	assert!(matches!(result, Err(Error::Forbidden)));
 	assert_eq!(scope.allocation, 1);
 	assert!(
 		!scope
@@ -530,7 +520,7 @@ async fn private_document_copy_precedes_provenance_and_requires_the_frozen_diges
 			2
 		);
 	} else {
-		assert!(matches!(result, Err(Error::Forbidden(_))));
+		assert!(matches!(result, Err(Error::Forbidden)));
 		assert_eq!(scope.calls, vec!["documents"]);
 		assert!(scope.provenance.is_empty());
 	}
@@ -857,7 +847,7 @@ async fn the_installer_fills_each_declared_secret_with_a_tenant_secret_that_reco
 	let command = with_secrets(&scope, &[("publisher-key", "mine")]);
 	assert!(matches!(
 		install(&mut scope, &validation, "package", &command, NODE).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	scope.denied = None;
 	// The installed copy names the installer's Tenant Secret, not the publisher's.
@@ -964,7 +954,7 @@ async fn installing_an_agent_needs_secret_use_on_a_shared_plugin_server_secret(
 
 	let refused = require_secret_use(&mut scope, &entry).await;
 
-	assert_eq!(matches!(refused, Err(Error::Forbidden(_))), needs_use);
+	assert_eq!(matches!(refused, Err(Error::Forbidden)), needs_use);
 	assert_eq!(scope.calls.iter().any(|c| c == "secret.use"), needs_use);
 }
 
@@ -1031,6 +1021,6 @@ async fn a_private_source_the_installing_tenant_cannot_read_is_not_installed() {
 		(agent, vec![], vec![]),
 	)
 	.await;
-	assert!(matches!(result, Err(Error::Forbidden(_))), "{result:?}");
+	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
 	assert!(!scope.calls.contains(&"insert_documents".to_owned()));
 }

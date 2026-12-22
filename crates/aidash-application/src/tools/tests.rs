@@ -961,7 +961,7 @@ async fn each_conductor_invokes_only_its_published_selection_tools(mut fixture: 
 			);
 		} else {
 			assert!(
-				matches!(result, Err(Error::Invalid(_) | Error::Forbidden(_))),
+				matches!(result, Err(Error::Invalid(_) | Error::Forbidden)),
 				"{version}: {operation}"
 			);
 		}
@@ -1427,7 +1427,7 @@ async fn unregistered_skill_is_rejected_before_its_contents_are_read(fixture: Fi
 		)
 		.await;
 	// Assert
-	assert!(matches!(result, Err(Error::Forbidden(_))));
+	assert!(matches!(result, Err(Error::Forbidden)));
 	assert_eq!(
 		*fixture.operations.calls.lock().unwrap(),
 		["skills.authorize"]
@@ -2047,7 +2047,7 @@ async fn setting_request_only_admits_valid_forms_from_the_configurator(mut fixtu
 	};
 	assert!(matches!(
 		builtin.invoke(&ctx, form.clone(), "form").await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	fixture.run.agent_id = "aidash.tenant-configurator".into();
 	let ctx = ToolContext {
@@ -2454,7 +2454,7 @@ async fn queue_delivery_read_validates_uuid_and_forbids_conductor(mut fixture: F
 	assert!(matches!(
 		tool.invoke(&conductor_ctx, valid, "delivery-read-cond")
 			.await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 }
 
@@ -2526,7 +2526,7 @@ async fn queue_delivery_decide_validates_wire_contract_and_uses_call_key(
 	};
 	assert!(matches!(
 		tool.invoke(&conductor_ctx, input, "decide-cond-key").await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 }
 
@@ -2611,7 +2611,7 @@ async fn queue_wave_read_allows_feeder_and_current_conductor_only(mut fixture: F
 	};
 	assert!(matches!(
 		tool.invoke(&prior_ctx, with_recipients, "wave-prior").await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 }
 

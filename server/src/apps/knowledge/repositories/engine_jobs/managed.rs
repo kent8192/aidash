@@ -79,7 +79,7 @@ pub(super) async fn schedule(store: &Store) -> Result<()> {
 		match result {
 			Ok(())
 			| Err(
-				Error::Forbidden(_)
+				Error::Forbidden
 				| Error::CredentialForbidden(_)
 				| Error::Conflict(_)
 				| Error::BudgetExhausted { .. },
@@ -103,14 +103,10 @@ async fn scan(store: &Store, row: &native::Row) -> Result<()> {
 	let duty =
 		crate::apps::workspaces::repositories::duties::load(&mut *tx, &tenant, pin.duty, false)
 			.await?
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(Error::Forbidden)?;
 	tx.commit().await?;
 	if duty.requester != row.try_get::<String>("requester")? || duty.halt.is_some() {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let identity = SubjectIdentity {
 		http_session: None,
@@ -129,7 +125,7 @@ async fn scan(store: &Store, row: &native::Row) -> Result<()> {
 		match memory_learning::authorize_duty(store, &mut access, &node, &consolidation).await {
 			Ok(_) => resume_consolidation(&mut access, &consolidation).await?,
 			Err(
-				Error::Forbidden(_)
+				Error::Forbidden
 				| Error::CredentialForbidden(_)
 				| Error::BudgetExhausted { .. }
 				| Error::Plan(_),
@@ -137,9 +133,7 @@ async fn scan(store: &Store, row: &native::Row) -> Result<()> {
 			Err(error) => return Err(error),
 		}
 		let enrollment = super::super::memory_enrollment::read(&mut access, &node).await?;
-		let selection = enrollment.selection.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let selection = enrollment.selection.ok_or(Error::Forbidden)?;
 		let sources = candidates(&mut access, &node, duty.thread_id, row, &selection).await?;
 		Ok::<_, Error>(sources)
 	}
@@ -147,8 +141,8 @@ async fn scan(store: &Store, row: &native::Row) -> Result<()> {
 	let discovered = access.finish(result).await?;
 	for run in discovered.runs {
 		match super::closing::schedule_run(store, run).await {
-			Ok(())
-			| Err(Error::Forbidden(_) | Error::CredentialForbidden(_) | Error::Conflict(_)) => {}
+			Ok(()) | Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Conflict(_)) => {
+			}
 			Err(error) if error.is_transient_database() => return Err(error),
 			Err(error) => {
 				tracing::warn!(run_id = %run, %error, "closing extraction discovery failed")
@@ -159,7 +153,7 @@ async fn scan(store: &Store, row: &native::Row) -> Result<()> {
 		match enqueue_source(store, &identity, &node, thread, &pin, kind).await {
 			Ok(())
 			| Err(
-				Error::Forbidden(_)
+				Error::Forbidden
 				| Error::CredentialForbidden(_)
 				| Error::Conflict(_)
 				| Error::BudgetExhausted { .. },
@@ -601,9 +595,7 @@ async fn enqueue_source(
 			|| enrollment.duty != Some(duty.duty)
 			|| enrollment.payer.is_none()
 		{
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		Ok::<_, Error>((access, enrollment))
 	};
@@ -651,9 +643,7 @@ async fn enqueue_source(
 						.as_ref()
 						.is_some_and(|selection| selection.external_scopes.contains(scope))
 				{
-					return Err(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					));
+					return Err(Error::Forbidden);
 				}
 				(source, false)
 			}
@@ -680,13 +670,9 @@ async fn enqueue_source(
 				let message = disclosure
 					.message(id, thread)
 					.await?
-					.ok_or(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					))?;
+					.ok_or(Error::Forbidden)?;
 				if !disclosure.message_visible(&message).await? {
-					return Err(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					));
+					return Err(Error::Forbidden);
 				}
 				if message.completion.is_some() {
 					let text = super::super::learning::deliverable_text(&message)?;
@@ -775,9 +761,7 @@ async fn already_queued(lease: &mut Lease<'_>, bank: &Bank, key: &str) -> Result
 	use std::collections::{BTreeMap, BTreeSet};
 	let bank_id = repository::bank_id(lease, bank, false)
 		.await?
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	let rows = native::query(
 		&Query::select()
 			.columns(["input", "state", "dropped_facts"].map(Alias::new))

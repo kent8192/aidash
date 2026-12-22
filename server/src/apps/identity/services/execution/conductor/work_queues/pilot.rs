@@ -113,7 +113,7 @@ impl ConsumerAuthorityReader for DriveConsumerAuthorityReader {
 					self.path
 				));
 			}
-			Err(Error::Forbidden(_)) => {
+			Err(Error::Forbidden) => {
 				return PilotReadOutcome::Unverifiable {
 					reason: UnverifiableReason::PermissionPending,
 					detail: "Consumer role does not yet hold read authority for the deliverable."

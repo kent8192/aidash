@@ -43,11 +43,7 @@ async fn handle_once(
 					route.trace_id,
 				)
 		}) {
-		return access
-			.finish(Err(crate::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			)))
-			.await;
+		return access.finish(Err(crate::Error::Forbidden)).await;
 	}
 	if journal {
 		batch::begin(&mut **access.tx).await?;
@@ -101,14 +97,12 @@ async fn handle_once(
 		&& let Some(pin) = handoff.input_record(kind, id)
 	{
 		let check = async {
-			let binding = super::binding(&mut access, input.grant_id).await?.ok_or(
-				crate::Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified),
-			)?;
+			let binding = super::binding(&mut access, input.grant_id)
+				.await?
+				.ok_or(crate::Error::Forbidden)?;
 			if binding.admission_id != input.admission_id || binding.task_id != description.task.id
 			{
-				return Err(crate::Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(crate::Error::Forbidden);
 			}
 			require_mapped_record(f, admitted, pin.thread, kind, id).await
 		}
@@ -326,9 +320,7 @@ pub(crate) async fn thread_attachment(
 ) -> Result<AttachmentResponse> {
 	use base64::Engine as _;
 	if admitted.subject().is_none() {
-		return Err(crate::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(crate::Error::Forbidden);
 	}
 	let (mut access, description) = super::super::description_lease_mode(
 		&f,
@@ -348,13 +340,9 @@ pub(crate) async fn thread_attachment(
 	let result: Result<AttachmentResponse> = async {
 		let binding = super::binding(lease.access_mut(), input.grant_id)
 			.await?
-			.ok_or(crate::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(crate::Error::Forbidden)?;
 		if binding.admission_id != input.admission_id || binding.task_id != description.task.id {
-			return Err(crate::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(crate::Error::Forbidden);
 		}
 		require_mapped_record(&f, &admitted, thread, "attachment", input.attachment_id).await?;
 		let record = lease
@@ -380,11 +368,7 @@ pub(crate) async fn thread_attachment(
 						)
 						.await?
 				}
-				_ => {
-					return Err(crate::Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					));
-				}
+				_ => return Err(crate::Error::Forbidden),
 			}
 		}
 		let (attachment, _) = aidash_application::threads::channels::authorize_download(
@@ -414,9 +398,7 @@ pub(crate) async fn thread_attachment(
 		)
 		.await?;
 		if !super::super::live(lease.access_mut(), input.grant_id).await? {
-			return Err(crate::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(crate::Error::Forbidden);
 		}
 		let content_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
 		drop(bytes);

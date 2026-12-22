@@ -3846,7 +3846,7 @@ async fn a_foreign_run_acts_through_its_admission_and_a_withdrawal_stops_it(
 		.await
 		.unwrap();
 	assert!(
-		matches!(may_act().await, Err(aidash_server::Error::Forbidden(_))),
+		matches!(may_act().await, Err(aidash_server::Error::Forbidden)),
 		"a withdrawal on the executing Node stops a foreign Run's actions"
 	);
 	p.close().await;

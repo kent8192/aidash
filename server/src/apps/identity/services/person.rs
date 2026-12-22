@@ -18,9 +18,7 @@ pub(crate) async fn require_person(access: &mut Access) -> Result<()> {
 		.pop()
 		.ok_or(Error::Unauthorized)?;
 	if credential.parent_id.is_some() {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok(())
 }

@@ -258,9 +258,7 @@ async fn discover_scoped(
 
 /// The source has already established that this is a live routed sibling.
 async fn sibling_cards(access: &mut Access, route: &Route, search: &Search) -> Result<Vec<Entry>> {
-	let subject = route.subject.clone().ok_or(crate::Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let subject = route.subject.clone().ok_or(crate::Error::Forbidden)?;
 	let sending = route.sender.node.clone();
 	let mut reader = access.scratch_reader_view(subject.clone()).await?;
 	reader.set_node(route.target.node.clone());

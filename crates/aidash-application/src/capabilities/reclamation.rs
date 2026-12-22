@@ -154,16 +154,12 @@ async fn reclaim_loaded(scope: &mut dyn ReclamationScope, mut record: Record) ->
 			}
 			for value in record.data["chunks"]
 				.as_object()
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?
+				.ok_or(Error::Forbidden)?
 				.values()
 			{
 				files.push(serde_json::from_value::<FileEntry>(value.clone())?);
 			}
-			let reserved = record.data["reserved"].as_i64().ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			let reserved = record.data["reserved"].as_i64().ok_or(Error::Forbidden)?;
 			release_quota = reserved;
 			if record.state != "committed" {
 				record.state = "expired".into();
@@ -179,9 +175,7 @@ async fn reclaim_loaded(scope: &mut dyn ReclamationScope, mut record: Record) ->
 			}
 			// Only pre-tus References own staging chunks.
 			if let Some(chunks) = record.data.get_mut("chunks") {
-				for chunk in chunks.as_array().ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))? {
+				for chunk in chunks.as_array().ok_or(Error::Forbidden)? {
 					files.push(serde_json::from_value::<FileEntry>(chunk["file"].clone())?);
 				}
 				*chunks = json!([]);
@@ -225,11 +219,7 @@ async fn reclaim_loaded(scope: &mut dyn ReclamationScope, mut record: Record) ->
 			record.state = "expired".into();
 			record.expires_at = None;
 		}
-		_ => {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
-		}
+		_ => return Err(Error::Forbidden),
 	}
 	for file in files {
 		// A transfer/reference record may delete its own provisional objects
@@ -238,9 +228,7 @@ async fn reclaim_loaded(scope: &mut dyn ReclamationScope, mut record: Record) ->
 		if let Some(kind) = kind {
 			let expected = provisional_kind(&record.kind, &kind);
 			if !expected {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			scope.erase(&record.tenant, file.file_id).await?;
 		}

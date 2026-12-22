@@ -320,12 +320,9 @@ pub(super) async fn task_info(
 }
 
 pub(crate) async fn clear(access: &mut Access, space: Uuid, task: Uuid) -> Result<()> {
-	let (thread, status) =
-		task_info(&mut **access.tx, task, true)
-			.await?
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+	let (thread, status) = task_info(&mut **access.tx, task, true)
+		.await?
+		.ok_or(Error::Forbidden)?;
 	access.require_thread(thread, "thread.read").await?;
 	access.require_thread(thread, "message.create").await?;
 	if !status.is_terminal() {

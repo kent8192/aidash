@@ -112,9 +112,7 @@ pub enum MutationResult {
 
 async fn subject(f: &Federation, actor: Actor) -> Result<Access> {
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	};
 	Access::begin(&f.store, &identity).await
 }
@@ -431,9 +429,7 @@ async fn mutate(access: &mut Access, node: &NodeName, input: Mutation) -> Result
 	let (path, base_version, change, restored, producer) = match input {
 		Mutation::Close { closed } => {
 			if !grant.administrator {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			db::update(
 				access.tx.as_mut(),
@@ -483,9 +479,7 @@ async fn mutate(access: &mut Access, node: &NodeName, input: Mutation) -> Result
 				.pop()
 				.ok_or_else(|| Error::NotFound("trash entry not found".into()))?;
 			if !db::source_visible(access, entry.id).await? {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			let producer = db::producer_run(
 				access.tx.as_mut(),

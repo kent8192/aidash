@@ -1031,9 +1031,7 @@ impl ExecutionHome for Backend {
 		maximum: usize,
 	) -> Result<Value> {
 		if self.0.fitting_denial == Some("thread_read") {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		if !self.0.messages.is_empty() || kind == "task" {
 			self.record("home.read_record_chunk");
@@ -1094,9 +1092,7 @@ impl ExecutionHome for Backend {
 	) -> Result<Option<(usize, Value)>> {
 		let _ = (offset, limit, fits);
 		if self.0.fitting_denial == Some("thread_observe") {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		unexpected("ExecutionHome.observation_fitted")
 	}
@@ -1209,9 +1205,7 @@ impl ExecutionAuthority for Backend {
 		self.record("authority.action");
 		self.0.actions.lock().unwrap().push(action.to_owned());
 		if self.0.denied_action == Some(action) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		Ok(())
 	}
@@ -1222,9 +1216,7 @@ impl ExecutionAuthority for Backend {
 				&& self.calls().contains(&"provider.response"))
 			|| (self.0.revoke_summarizer && self.calls().contains(&"summarizer.infer"))
 		{
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(Error::Forbidden)
 		} else {
 			Ok(())
 		}
@@ -1359,9 +1351,7 @@ impl ExecutionAuthority for Backend {
 	async fn resume(&self) -> Result<()> {
 		self.record("authority.resume");
 		if self.0.deny_resume {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(Error::Forbidden)
 		} else {
 			Ok(())
 		}
@@ -1369,9 +1359,7 @@ impl ExecutionAuthority for Backend {
 	async fn recheck_inference(&self) -> Result<()> {
 		self.record("authority.recheck");
 		if self.0.deny_recheck {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(Error::Forbidden)
 		} else {
 			Ok(())
 		}
@@ -1410,9 +1398,7 @@ impl ExecutionEnvironment for Backend {
 		_sources: &[aidash_domain::memory::Evidence],
 	) -> Result<Value> {
 		self.record("memory.hydrate");
-		self.0.start_memory.clone().ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		self.0.start_memory.clone().ok_or(Error::Forbidden)
 	}
 	fn context_source_plan(&self, run: &Run) -> Result<Vec<PlannedContextSource>> {
 		let mut plan = fixture_source_plan(
@@ -1500,9 +1486,7 @@ impl ExecutionEnvironment for Backend {
 
 	async fn poll_operation(&self, _run: &Run, operation: &str, input: Value) -> Result<Value> {
 		if !matches!(operation, "shell_poll" | "document_poll") {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		Ok(json!({"status":"completed", "operation_id": input["operation_id"], "output":"done"}))
 	}
@@ -1538,17 +1522,13 @@ impl ExecutionEnvironment for Backend {
 			&& !self.0.requests.lock().unwrap().is_empty()
 			&& content.get("semantic_memory") == Some(&*self.0.memory_value.lock().unwrap())
 		{
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		if self.0.conversation_memory {
 			self.record("source.recheck");
 		}
 		if self.0.deny_source {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		if let Some(error) = self.0.source_failure.lock().unwrap().take() {
 			return Err(error);
@@ -2808,7 +2788,7 @@ async fn rejected_authority_never_accepts_or_persists_provider_output(
 		)
 		.await;
 	// Assert
-	assert!(matches!(result, Err(Error::Forbidden(_))));
+	assert!(matches!(result, Err(Error::Forbidden)));
 	assert_eq!(fixture.run.phase(), RunPhase::Thinking);
 	assert!(
 		fixture
@@ -2966,7 +2946,7 @@ async fn initial_memory_is_searched_once_and_rehydrated_as_data(mut fixture: Fix
 /// records no recall (#1450).
 #[rstest]
 #[case::transient(|| Error::TemporaryDatabase(Box::new(std::io::Error::other("pool timed out"))), true)]
-#[case::permanent(|| Error::Forbidden(aidash_domain::settlement::ForbiddenReason::PolicyDenied), false)]
+#[case::permanent(|| Error::Forbidden, false)]
 #[tokio::test]
 async fn run_start_memory_failure_propagates_without_recording_a_recall(
 	mut fixture: Fixture,
@@ -3339,7 +3319,7 @@ async fn source_revocation_stops_recovered_observations_before_inference(mut fix
 				&mut fixture.backend.clone()
 			)
 			.await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(fixture.backend.0.requests.lock().unwrap().len(), 1);
 }
@@ -4031,7 +4011,7 @@ async fn a_revoked_summary_dependency_pauses_before_inference(mut fixture: Fixtu
 	let requests = fixture.backend.0.requests.lock().unwrap().len();
 	assert!(matches!(
 		advance_sources(&mut fixture).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	// The restoration is saved under the step's lease; the step then pauses
 	// for authority before the model can read the restored originals.
@@ -4066,7 +4046,7 @@ async fn restored_originals_stay_paused_until_their_sources_are_readable(mut fix
 		.stale_summary_dependencies = true;
 	assert!(matches!(
 		advance_sources(&mut fixture).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(
 		fixture.run.context.revoked_summary_dependencies,
@@ -4080,7 +4060,7 @@ async fn restored_originals_stay_paused_until_their_sources_are_readable(mut fix
 	let requests = fixture.backend.0.requests.lock().unwrap().len();
 	assert!(matches!(
 		advance_sources(&mut fixture).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	let step = &calls(&fixture)[earlier..];
 	assert!(step.contains(&"summary.dependencies"), "{step:?}");
@@ -4158,7 +4138,7 @@ async fn a_summary_dependency_revoked_during_inference_discards_the_response(
 	fixture.backend.script(vec![text("Completed task")]);
 	assert!(matches!(
 		advance_sources(&mut fixture).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert!(fixture.backend.progress_text().is_empty());
 	assert!(!calls(&fixture).contains(&"inference.append"));
@@ -4917,7 +4897,7 @@ async fn revoked_authority_mid_stream_interrupts_and_stops_progress(
 	let result = advance_sources(&mut fixture).await;
 	assert_eq!(started.elapsed(), Duration::from_secs(seconds));
 	// Assert
-	assert!(matches!(result, Err(Error::Forbidden(_))));
+	assert!(matches!(result, Err(Error::Forbidden)));
 	assert_eq!(
 		fixture.backend.outcomes(),
 		[[ProgressOutcome::Interrupted(InterruptionReason::Revoked)]]
@@ -7451,9 +7431,7 @@ impl ExecutionTool for RefusedEarlyRead {
 				Some("registry.read"),
 			));
 		}
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 }
 
@@ -8030,7 +8008,7 @@ async fn forbidden_recheck_stops_retrieval_reuse_before_inference(mut canonical:
 	canonical.run.step += 1;
 	assert!(matches!(
 		advance_sources(&mut canonical).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(canonical.backend.0.requests.lock().unwrap().len(), 1);
 	assert_eq!(count(&canonical, "source.memory"), 1);
@@ -8722,7 +8700,7 @@ async fn current_degraded_source_frame_is_rechecked_before_response_adoption(
 	*state.memory_value.lock().unwrap() = envelope.clone();
 	assert!(matches!(
 		advance_sources(&mut canonical).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(canonical.backend.0.requests.lock().unwrap().len(), 1);
 	assert_eq!(

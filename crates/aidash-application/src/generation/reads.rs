@@ -13,9 +13,7 @@ use uuid::Uuid;
 fn same_tenant(principal: &Principal, tenant: &str) -> Result<()> {
 	match principal {
 		Principal::Subject { tenant: caller, .. } if caller == tenant => Ok(()),
-		_ => Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		)),
+		_ => Err(Error::Forbidden),
 	}
 }
 pub async fn list(repository: &dyn GenerationReads, tenant: &str) -> Result<Vec<Request>> {
@@ -56,13 +54,9 @@ pub async fn history(
 	same_tenant(repository.principal(), tenant)?;
 	let mut scope = repository.begin_subject().await?;
 	let result = async {
-		let job = scope.job(tenant, id).await?.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let job = scope.job(tenant, id).await?.ok_or(Error::Forbidden)?;
 		if !visibility::visible(scope.as_mut(), &job).await? {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		scope.history(tenant, id).await
 	}
@@ -73,13 +67,9 @@ pub async fn usage(repository: &dyn GenerationReads, tenant: &str, id: Uuid) -> 
 	same_tenant(repository.principal(), tenant)?;
 	let mut scope = repository.begin_subject().await?;
 	let result = async {
-		let job = scope.job(tenant, id).await?.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let job = scope.job(tenant, id).await?.ok_or(Error::Forbidden)?;
 		if !visibility::visible(scope.as_mut(), &job).await? {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		scope.usage(tenant, id).await
 	}
@@ -94,13 +84,9 @@ pub async fn specification(
 	same_tenant(repository.principal(), tenant)?;
 	let mut scope = repository.begin_subject().await?;
 	let result = async {
-		let job = scope.job(tenant, id).await?.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let job = scope.job(tenant, id).await?.ok_or(Error::Forbidden)?;
 		if !visibility::visible(scope.as_mut(), &job).await? {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		Ok(serde_json::from_value(
 			scope.specification(tenant, id).await?,

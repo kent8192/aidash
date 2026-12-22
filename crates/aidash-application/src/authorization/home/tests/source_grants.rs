@@ -150,9 +150,7 @@ impl HomeScope for SourceSession {
 		_: Uuid,
 		_: Value,
 	) -> Result<aidash_domain::HumanRequest> {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 
 	fn identity(&self) -> ExecutionPrincipal {
@@ -194,9 +192,7 @@ impl HomeScope for SourceSession {
 	async fn require(&mut self, _: &Resource, action: &str) -> Result<()> {
 		self.repository.call(action);
 		if self.repository.state.lock().unwrap().denied == Some(action) {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(Error::Forbidden)
 		} else {
 			Ok(())
 		}
@@ -406,9 +402,7 @@ impl GrantScope for SourceSession {
 	}
 	async fn current_grant(&mut self, _: Uuid) -> Result<Grant> {
 		self.repository.call("current_grant");
-		self.current.clone().ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		self.current.clone().ok_or(Error::Forbidden)
 	}
 	async fn live(&mut self, _: Uuid) -> Result<bool> {
 		self.repository.call("live");
@@ -601,7 +595,7 @@ async fn revoked_live_authority_is_not_retried_as_a_revision_race() {
 	repository.live = false;
 	assert!(matches!(
 		use_case::description(&repository, &receiver(), Uuid::from_u128(4)).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(
 		repository
@@ -625,7 +619,7 @@ async fn grant_revision_race_is_retried_at_most_three_times(#[case] command: boo
 	let start = tokio::time::Instant::now();
 	assert!(matches!(
 		use_case::description_mode(&repository, &receiver(), Uuid::from_u128(4), command).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(
 		repository
@@ -646,7 +640,7 @@ async fn unavailable_saved_credentials_are_forbidden_without_retries() {
 	repository.saved_unauthorized = true;
 	assert!(matches!(
 		use_case::description(&repository, &receiver(), Uuid::from_u128(4)).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(
 		repository.repository.calls(),
@@ -660,7 +654,7 @@ async fn hidden_source_reads_are_rejected_before_receiver_callback() {
 	repository.hidden_reads = true;
 	assert!(matches!(
 		use_case::description(&repository, &receiver(), Uuid::from_u128(4)).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert!(
 		repository

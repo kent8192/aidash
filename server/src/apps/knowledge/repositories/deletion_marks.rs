@@ -442,7 +442,7 @@ async fn can_read(lease: &mut Lease<'_>, id: Uuid, disclose: bool) -> Result<boo
 	};
 	match authorize_quote(lease, &source.bank, disclose).await {
 		Ok(()) => Ok(true),
-		Err(Error::Forbidden(_) | Error::Conflict(_)) => Ok(false),
+		Err(Error::Forbidden | Error::Conflict(_)) => Ok(false),
 		Err(error) => Err(error),
 	}
 }

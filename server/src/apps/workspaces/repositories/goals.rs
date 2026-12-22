@@ -57,7 +57,9 @@ pub(crate) async fn task(tx: &mut dyn TransactionExecutor, id: Uuid, lock: bool)
 	crate::database::query_as(&query.to_string(PostgresQueryBuilder))
 		.fetch_optional(tx)
 		.await?
-		.ok_or(Error::Forbidden(ForbiddenReason::ThreadVisibilityDenied))
+		.ok_or(Error::ForbiddenBecause(
+			ForbiddenReason::ThreadVisibilityDenied,
+		))
 }
 
 /// A member's status, outcome and completion belong to the same attempt.
@@ -246,7 +248,7 @@ pub(crate) async fn change(
 		}
 	}
 	if task.created_by != actor {
-		return Err(Error::Forbidden(ForbiddenReason::PolicyDenied));
+		return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 	}
 	let tenant: String = native::query_scalar(
 		&Query::select()
@@ -304,7 +306,9 @@ pub(crate) async fn change(
 			.unwrap_or_else(|| settlement.id().as_uuid());
 		if let Some(raw) = locked_execution(tx, run_id).await? {
 			if raw.metadata.task_id != task.id {
-				return Err(Error::Forbidden(ForbiddenReason::ThreadVisibilityDenied));
+				return Err(Error::ForbiddenBecause(
+					ForbiddenReason::ThreadVisibilityDenied,
+				));
 			}
 			let decoded = raw.decode()?;
 			if retry

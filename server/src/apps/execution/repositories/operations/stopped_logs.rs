@@ -48,9 +48,7 @@ pub(super) async fn begin<'a>(
 	)))
 	.await?;
 	if !bound(&operation, receipt) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok(Box::new(Scope {
 		store,
@@ -80,9 +78,7 @@ impl ReceiptOutputScope for Scope<'_> {
 	) -> aidash_application::Result<(Uuid, String)> {
 		let size = bytes.len() as u64;
 		let offset = self.bytes;
-		self.bytes = offset.checked_add(size).ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		self.bytes = offset.checked_add(size).ok_or(Error::Forbidden)?;
 		if self.bytes > self.store.capabilities.0.temporary_bytes {
 			return Err(Error::Conflict("runner output staging quota".into()).into());
 		}
@@ -126,9 +122,7 @@ impl ReceiptOutputScope for Scope<'_> {
 			|| current.epoch != self.operation.epoch
 			|| current.generation != self.operation.generation
 		{
-			return Err(
-				Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified).into(),
-			);
+			return Err(Error::Forbidden.into());
 		}
 		if current.result["stopped_output_digest"] == proof {
 			return Ok(()); // Already adopted: no second objects or quota charge.
@@ -138,9 +132,7 @@ impl ReceiptOutputScope for Scope<'_> {
 			|| proof.len() != 64
 			|| !proof.bytes().all(|b| b.is_ascii_hexdigit())
 		{
-			return Err(
-				Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified).into(),
-			);
+			return Err(Error::Forbidden.into());
 		}
 		let objects = std::mem::take(&mut self.objects);
 		for (id, kind, size, digest, offset) in &objects {

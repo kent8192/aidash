@@ -96,9 +96,7 @@ impl BindingCatalog for Catalog {
 	}
 	async fn definition(&mut self, reference: &QualifiedRef) -> Result<Entry> {
 		if reference.registry_deployment != self.node {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		if let Some(entry) = self
 			.entries
@@ -136,9 +134,7 @@ impl BindingCatalog for Catalog {
 		Err(Error::NotFound(reference.id.clone()))
 	}
 	async fn installation(&mut self, _: &Projection) -> Result<()> {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 	async fn source(&mut self, _: &Entry) -> Result<()> {
 		Ok(())
@@ -504,16 +500,12 @@ impl crate::ports::tools::PluginSessions for FakeSessions {
 			.get(server.server.as_str())
 			.cloned();
 		let result = match scripted {
-			None => Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			)),
+			None => Err(Error::Forbidden),
 			Some((delay, listed)) => {
 				tokio::time::sleep(delay).await;
 				match &*listed {
 					Listed::Tools(tools) => Ok(tools.clone()),
-					Listed::Forbidden => Err(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					)),
+					Listed::Forbidden => Err(Error::Forbidden),
 					Listed::Failed(failure) => Err((*failure).into()),
 					Listed::Invalid => Err(Error::Invalid("not a tool list".into())),
 					Listed::Connection(cause) => Err(Error::Connection(cause.clone())),

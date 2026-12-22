@@ -125,19 +125,13 @@ pub(crate) async fn input(
 	.fetch_one(&mut **lease.tx())
 	.await?;
 	if run.home_node != bank.home {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let binding = super::bindings::load(lease.tx(), &run.metadata())
 		.await?
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	if binding.bank != *bank {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let mut evidence = vec![proof.clone()];
 	let mut remaining = bounds.max_graph_visits;
@@ -227,14 +221,10 @@ pub(crate) async fn input(
 				evidence.push(source);
 			}
 			if table == "authorization_run_outputs" {
-				let kind = entry["resource_kind"].as_str().ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+				let kind = entry["resource_kind"].as_str().ok_or(Error::Forbidden)?;
 				let id = entry["resource_id"]
 					.as_str()
-					.ok_or(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					))?
+					.ok_or(Error::Forbidden)?
 					.parse()
 					.map_err(|_| Error::Invalid("Run output identity".into()))?;
 				let (source, body) = canonical_source(lease, bank, kind, id).await?;
@@ -268,13 +258,9 @@ async fn canonical_source(
 			let row = disclosure
 				.message(id, bank.thread)
 				.await?
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+				.ok_or(Error::Forbidden)?;
 			if disclosure.scoped() && !disclosure.message_visible(&row).await? {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			let proof = Evidence::Message {
 				id,
@@ -320,9 +306,7 @@ pub(super) async fn require_deliverable_source(
 				&access.snapshot.bundle,
 				&message.sender,
 			) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		return Ok(());
 	};
@@ -337,9 +321,7 @@ pub(super) async fn require_deliverable_source(
 	)
 	.fetch_optional(&mut **lease.tx())
 	.await?
-	.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	.ok_or(Error::Forbidden)?;
 	visibility
 		.require(lease.access(), record.metadata())
 		.await?;
@@ -349,9 +331,7 @@ pub(super) async fn require_deliverable_source(
 		.await?
 		.has_external_invocation
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok(())
 }
@@ -381,9 +361,7 @@ pub(super) async fn human_response(
 	.fetch_optional(&mut **lease.tx())
 	.await?
 	.ok_or_else(|| Error::Conflict("memory response source removed".into()))?;
-	let person = record.answered_by.as_deref().ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let person = record.answered_by.as_deref().ok_or(Error::Forbidden)?;
 	let run: Run = crate::database::query_as(
 		&Query::select()
 			.column(ColumnRef::Asterisk)
@@ -394,31 +372,22 @@ pub(super) async fn human_response(
 	)
 	.fetch_one(&mut **lease.tx())
 	.await?;
-	let access = lease.access().ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let access = lease.access().ok_or(Error::Forbidden)?;
 	if !crate::apps::identity::repositories::approval_preferences::is_person(
 		&access.snapshot.bundle,
 		person,
 	) || !access.human_visible(&record).await?
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	visibility.require(Some(access), run.metadata()).await?;
-	let response = record.response.as_ref().ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let response = record.response.as_ref().ok_or(Error::Forbidden)?;
 	let input = match record.kind.as_str() {
 		"APPROVAL_REQUIRED" => {
-			let approved =
-				response
-					.get("approved")
-					.and_then(Value::as_bool)
-					.ok_or(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					))?;
+			let approved = response
+				.get("approved")
+				.and_then(Value::as_bool)
+				.ok_or(Error::Forbidden)?;
 			let prompt: Value = serde_json::from_str(&record.prompt).unwrap_or_default();
 			let tool = prompt.get("tool").and_then(Value::as_str);
 			json!({
@@ -434,16 +403,10 @@ pub(super) async fn human_response(
 				.as_str()
 				.or_else(|| response.get("text").and_then(Value::as_str))
 				.or_else(|| response.get("answer").and_then(Value::as_str))
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+				.ok_or(Error::Forbidden)?;
 			json!({"kind":"human_feedback","question":record.prompt,"answer":answer})
 		}
-		_ => {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
-		}
+		_ => return Err(Error::Forbidden),
 	};
 	Ok((record, serde_json::to_string(&input)?))
 }
@@ -461,9 +424,7 @@ pub(super) async fn drive_text(
 	proof: &aidash_domain::drive::FileEvidence,
 	max_bytes: usize,
 ) -> Result<DriveText> {
-	let access = lease.access().ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let access = lease.access().ok_or(Error::Forbidden)?;
 	let tenant = access.identity.tenant.clone();
 	let node = access.thread_node(thread).await?;
 	let (_, file) = crate::apps::drives::repository::memory_file(access, &node, proof).await?;
@@ -496,18 +457,14 @@ pub(super) async fn versioned_text(
 				.await?
 				.ok_or_else(|| Error::Conflict("memory message source removed".into()))?;
 			if !disclosure.message_visible(&message).await? {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			if *revision != 1
 				|| aidash_domain::semantic::indexing::content_digest(&message.content) != *digest
 			{
 				return Err(Error::Conflict("memory message source changed".into()));
 			}
-			let access = disclosure.lease.access().ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			let access = disclosure.lease.access().ok_or(Error::Forbidden)?;
 			if message.run_id.is_some()
 				|| message.idempotency_key.as_deref()
 					== Some(format!("duty-mission:{}", message.thread_id).as_str())
@@ -535,9 +492,7 @@ pub(super) async fn versioned_text(
 				.await?
 				.ok_or_else(|| Error::Conflict("memory Deliverable source removed".into()))?;
 			if !disclosure.message_visible(&message).await? {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			require_deliverable_source(lease, &message, units::RunVisibility::Disclosure).await?;
 			let text = deliverable_text(&message)?;
@@ -595,16 +550,12 @@ pub(super) async fn versioned_text(
 		}
 
 		Evidence::DriveFile { file } => {
-			let access = lease.access().ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			let access = lease.access().ok_or(Error::Forbidden)?;
 			let node = access.thread_node(bank.thread).await?;
 			crate::apps::drives::repository::memory_file(access, &node, file).await?;
 			let prepared = prepared
 				.filter(|read| &read.file == file)
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+				.ok_or(Error::Forbidden)?;
 			Ok(prepared.text)
 		}
 		_ => Err(Error::Invalid(

@@ -26,9 +26,7 @@ pub(super) async fn repairs(
 	}
 	let bank_id = repository::bank_id(lease, bank, false)
 		.await?
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	let rows: Vec<Uuid> = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("id"))
@@ -51,9 +49,7 @@ pub(super) async fn repairs(
 	for id in rows {
 		let observation = units::load(lease, id, false)
 			.await?
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(Error::Forbidden)?;
 		let evidence: Vec<Uuid> = observation
 			.content
 			.evidence

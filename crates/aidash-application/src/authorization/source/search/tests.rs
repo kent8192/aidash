@@ -606,9 +606,7 @@ impl SemanticSearchRepository for Repository {
 		assert_eq!(authority.active, 0);
 		self.trace.lock().unwrap().push("description");
 		if authority.opened > 0 && self.revoked_at_delivery {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		authority.opened += 1;
 		authority.active += 1;
@@ -1027,7 +1025,7 @@ async fn current_authority_and_complete_input_boundary_precede_journal_or_provid
 	if matches!(denied, "disabled" | "input") {
 		assert!(matches!(result, Err(Error::RemoteSemantic(_))));
 	} else {
-		assert!(matches!(result, Err(Error::Forbidden(_))));
+		assert!(matches!(result, Err(Error::Forbidden)));
 	}
 	assert_eq!(repo.authority.lock().unwrap().active, 0);
 	let trace = repo.trace.lock().unwrap();
@@ -1154,7 +1152,7 @@ async fn queued_revocation_is_observed_after_release_before_cached_or_new_receip
 	}
 	assert!(matches!(
 		search(&repo, "aidash://receiver", operation()).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(repo.authority.lock().unwrap().active, 0);
 	let trace = repo.trace.lock().unwrap();

@@ -89,17 +89,12 @@ async fn apply(
 				"duplicate installation or invalid revision in approval set".into(),
 			));
 		}
-		let install =
-			scope
-				.installation(&selection.installation)
-				.await?
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+		let install = scope
+			.installation(&selection.installation)
+			.await?
+			.ok_or(Error::Forbidden)?;
 		if install.tenant != input.tenant {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		if install.latest_revision != selection.revision
 			|| install.activation_revision != selection.expected_activation_revision
@@ -125,16 +120,12 @@ async fn apply(
 			.entry
 			.installation
 			.as_ref()
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(Error::Forbidden)?;
 		if projection.tenant != input.tenant
 			|| projection.installation != install.id
 			|| projection.revision != selection.revision
 		{
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		if references
 			.insert((entry.id, entry.version), revision.entry)
@@ -191,9 +182,7 @@ async fn apply(
 			)
 			.await?
 		{
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let entry = scope
 			.raw_definition(&EntityRef {
@@ -202,18 +191,13 @@ async fn apply(
 			})
 			.await?;
 		if entry.id != id || entry.version != version {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		if let Some(projection) = &entry.installation {
-			let installation =
-				scope
-					.installation(&projection.installation)
-					.await?
-					.ok_or(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					))?;
+			let installation = scope
+				.installation(&projection.installation)
+				.await?
+				.ok_or(Error::Forbidden)?;
 			let retained = scope
 				.revision(&projection.installation, projection.revision)
 				.await?;
@@ -222,9 +206,7 @@ async fn apply(
 				|| installation.active_revision != Some(projection.revision)
 				|| retained.entry != entry
 			{
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 		}
 		let mut local = entry.clone();
@@ -236,37 +218,28 @@ async fn apply(
 	// list. This never adds an approval to the user's reviewed selection.
 	for entry in admitted.values() {
 		for (reference, kind) in definitions::refs(entry, node)? {
-			let dependency =
-				admitted
-					.get(&(reference.id, reference.version))
-					.ok_or(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					))?;
+			let dependency = admitted
+				.get(&(reference.id, reference.version))
+				.ok_or(Error::Forbidden)?;
 			if !kind.is_empty() && dependency.kind != kind {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			if entry.kind == "bundle" && !matches!(dependency.kind.as_str(), "tool" | "bundle") {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 		}
 		if entry.kind == "tool" {
 			let descriptor: aidash_domain::tool::providers::ToolDescriptor =
 				serde_json::from_value(entry.config.clone())?;
 			if descriptor.registry_deployment != node {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			if let Some(lifecycle) = descriptor.lifecycle {
 				for (reference, suffix) in [(lifecycle.poll, "poll"), (lifecycle.cancel, "cancel")]
 				{
-					let companion = admitted.get(&(reference.id, reference.version)).ok_or(
-						Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified),
-					)?;
+					let companion = admitted
+						.get(&(reference.id, reference.version))
+						.ok_or(Error::Forbidden)?;
 					let actual: aidash_domain::tool::providers::ToolDescriptor =
 						serde_json::from_value(companion.config.clone())?;
 					let prefix =
@@ -275,9 +248,7 @@ async fn apply(
 						|| actual.operation != format!("{prefix}_{suffix}")
 						|| actual.lifecycle.is_some()
 					{
-						return Err(Error::Forbidden(
-							aidash_domain::settlement::ForbiddenReason::Unspecified,
-						));
+						return Err(Error::Forbidden);
 					}
 				}
 			}

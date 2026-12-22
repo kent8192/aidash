@@ -32,7 +32,7 @@ async fn subject_authority_is_rejected_before_any_external_observation(#[case] e
 	// Act
 	let result = service.status(&principal).await;
 	// Assert
-	assert!(matches!(result, Err(Error::Forbidden(_))));
+	assert!(matches!(result, Err(Error::Forbidden)));
 	assert_eq!(observer.0.load(Ordering::SeqCst), 0);
 }
 

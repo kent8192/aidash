@@ -202,9 +202,7 @@ pub(super) async fn replay(
 				.filter_map(ContentPart::route_format)
 				.collect::<Vec<_>>();
 			let resolution = async {
-				let guard = guard.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+				let guard = guard.ok_or(Error::Forbidden)?;
 				let parts = guard
 					.model_media(MediaRequest::Replay(&reference.selection))
 					.await?;
@@ -246,7 +244,7 @@ pub(super) async fn replay(
 				Ok(_)
 				| Err(
 					Error::NotFound(_)
-					| Error::Forbidden(_)
+					| Error::Forbidden
 					| Error::Unauthorized
 					| Error::AuthorityRefused(_),
 				) => {

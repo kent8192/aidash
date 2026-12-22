@@ -79,9 +79,7 @@ pub fn output(observed: &Value, maximum: usize) -> Result<Value> {
 		return Err(Error::Conflict("JOURNAL_CELL_NOT_SETTLED".into()));
 	}
 	let bytes = STANDARD
-		.decode(observed["stdout"].as_str().ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?)
+		.decode(observed["stdout"].as_str().ok_or(Error::Forbidden)?)
 		.map_err(|_| Error::Invalid("invalid Journal Query output".into()))?;
 	let text = String::from_utf8_lossy(&bytes);
 	let end = text

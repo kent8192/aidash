@@ -37,9 +37,7 @@ fn target(snapshot: &BindingSnapshot, call: &ConnectionCall, list: bool) -> Resu
 			version,
 		} => {
 			if list {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			let entry = &snapshot
 				.bindings
@@ -51,22 +49,16 @@ fn target(snapshot: &BindingSnapshot, call: &ConnectionCall, list: bool) -> Resu
 						&& b.identity.version == *version
 						&& b.excluded_reason.is_none()
 				})
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?
+				.ok_or(Error::Forbidden)?
 				.definition;
 			let config = match aidash_domain::tool::legacy_config(&entry.config)? {
 				Some(config) => config,
 				None => serde_json::from_value::<ToolDescriptor>(entry.config.clone())?
 					.transport
-					.ok_or(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					))?,
+					.ok_or(Error::Forbidden)?,
 			};
 			jsonschema::validator_for(&entry.schema)
-				.map_err(|_| {
-					Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-				})?
+				.map_err(|_| Error::Forbidden)?
 				.validate(&call.arguments)
 				.map_err(|_| Error::Invalid("invalid tool arguments".into()))?;
 			match &config {
@@ -111,11 +103,7 @@ fn target(snapshot: &BindingSnapshot, call: &ConnectionCall, list: bool) -> Resu
 					&& *secret == call.secret_name
 					&& secret.is_some()
 					&& call.kind == Kind::PersonalSecret => {}
-				_ => {
-					return Err(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					));
-				}
+				_ => return Err(Error::Forbidden),
 			}
 			Target::Registry {
 				config,
@@ -133,27 +121,19 @@ fn target(snapshot: &BindingSnapshot, call: &ConnectionCall, list: bool) -> Resu
 				|| call.secret_name.is_some()
 				|| (!list && schema_digest.is_none())
 			{
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			let agent = aidash_application::plugin_tools::agent_bindings(snapshot)?;
 			let reference = agent
 				.agent_plugins
 				.iter()
 				.find(|p| p.name == *plugin && p.digest == *digest)
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+				.ok_or(Error::Forbidden)?;
 			let Some(McpServer::Remote(config)) = reference.servers.get(server) else {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			};
 			if canonical_resource(config.url.as_str())? != call.resource {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			Target::Plugin {
 				server: PluginServer {
@@ -201,12 +181,7 @@ pub(super) fn authorization<'a>(
 			"agent.execute",
 		),
 	};
-	Ok((
-		definition.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?,
-		action,
-	))
+	Ok((definition.ok_or(Error::Forbidden)?, action))
 }
 
 fn endpoint(target: &Target) -> &str {

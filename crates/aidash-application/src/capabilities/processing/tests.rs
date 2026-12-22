@@ -89,9 +89,7 @@ impl OperationReconciliationRepository for Repository {
 	fn health_profile(
 		&self,
 	) -> Result<aidash_domain::capabilities::operations::runner::HealthProfile> {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 	async fn snapshot(&self, id: Uuid) -> Result<Snapshot> {
 		let mut trace = self.0.lock().unwrap();
@@ -105,9 +103,7 @@ impl OperationReconciliationRepository for Repository {
 		}
 	}
 	async fn begin(&self, _: &Snapshot) -> Result<Box<dyn OperationReconciliationScope + '_>> {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 	async fn withdraw(&self, _: &Snapshot) -> Result<()> {
 		self.0.lock().unwrap().calls.push("withdraw".into());
@@ -134,9 +130,7 @@ impl OperationProcessingRepository for Repository {
 		if self.0.lock().unwrap().accept_output {
 			Ok(Box::new(OutputScope(self)))
 		} else {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(Error::Forbidden)
 		}
 	}
 	async fn active_operations(&self) -> Result<Vec<Uuid>> {
@@ -373,7 +367,7 @@ async fn discarded_output_from_a_replacement_runner_is_not_adopted(repository: R
 	};
 	assert!(matches!(
 		super::super::stopped_logs::adopt(&repository, &receipt).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert!(repository.0.lock().unwrap().adopted.is_none());
 }
@@ -526,14 +520,10 @@ impl PodUsageRepository for Repository {
 		})
 	}
 	async fn deliver_allocation(&self, _: crate::usage::PodTime) -> Result<()> {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 	async fn acknowledge_allocation(&self, _: &AllocationReceipt) -> Result<()> {
-		Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(Error::Forbidden)
 	}
 }
 

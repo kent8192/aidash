@@ -172,9 +172,7 @@ impl ScratchAuthority {
 			return Ok(None);
 		};
 		if found.state != ScratchState::Active || deleted {
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		}
 		let (ceilings, tenant_hosts) = scratch::effective_policy(&self.policy, tenant);
 		let settings = found.settings.effective_for(&ceilings, &tenant_hosts);
@@ -248,9 +246,7 @@ impl ScopeAuthority for ScratchAuthority {
 				.await;
 			tx.commit().await?;
 			if !revoked.is_empty() {
-				return Err(aidash_application::Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(aidash_application::Error::Forbidden);
 			}
 			home_ceiling = ceiling.map_err(aidash_application::Error::from)?;
 		}
@@ -282,9 +278,7 @@ impl ScopeAuthority for ScratchAuthority {
 		self.settings(&scope.tenant, scope.scratch_space)
 			.await?
 			.filter(|settings| &settings.id == scope)
-			.ok_or(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			.ok_or(aidash_application::Error::Forbidden)
 	}
 
 	/// External services made available to the Scratch Space, with their Tenant

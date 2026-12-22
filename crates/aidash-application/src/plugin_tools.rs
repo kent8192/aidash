@@ -351,7 +351,7 @@ fn connection_cause(error: &Error, endpoint: &str) -> Option<ConnectionCause> {
 
 fn cause(error: &Error) -> String {
 	match error {
-		Error::Forbidden(_) => "forbidden".into(),
+		Error::Forbidden => "forbidden".into(),
 		// The server's named secret is missing, deleted, not for its host, or the definition
 		// requires the person's own and they have none: nothing was sent.
 		Error::Invalid(code)

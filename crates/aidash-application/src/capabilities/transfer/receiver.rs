@@ -50,9 +50,7 @@ fn description<'a>(
 		|| description.input_digest != input.input_digest
 		|| description.transfer_id != input.transfer_id
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok(description)
 }
@@ -69,13 +67,7 @@ async fn current<'a>(
 		|| record.data["mapped_credential"] != json!(scope.credential())
 		|| record.data["description"] != json!(description)
 	{
-		return finish(
-			scope,
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			)),
-		)
-		.await;
+		return finish(scope, Err(Error::Forbidden)).await;
 	}
 	Ok((scope, record, description))
 }
@@ -173,9 +165,7 @@ pub async fn chunk(
 			}
 			return Ok(view(&record));
 		}
-		let reserved = record.data["reserved"].as_i64().ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let reserved = record.data["reserved"].as_i64().ok_or(Error::Forbidden)?;
 		if reserved < bytes.len() as i64 {
 			return Err(Error::Conflict("TRANSFER_RESERVATION_CHANGED".into()));
 		}
@@ -214,9 +204,7 @@ pub async fn settle(
 		if record.state != "staging" {
 			return Err(Error::Conflict("TRANSFER_UNAVAILABLE".into()));
 		}
-		let reserved = record.data["reserved"].as_i64().ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let reserved = record.data["reserved"].as_i64().ok_or(Error::Forbidden)?;
 		scope.lock_conversion().await?;
 		record.state = "committed".into();
 		record.expires_at = None;

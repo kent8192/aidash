@@ -204,10 +204,7 @@ async fn drive_job_renews_during_copy_and_yields_on_contention(database: Databas
 	heartbeat(&f.store, &mut active).await.unwrap();
 	assert_eq!(
 		before
-			.settle_error(
-				&f.store,
-				Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-			)
+			.settle_error(&f.store, Error::Forbidden)
 			.await
 			.unwrap(),
 		None
@@ -249,12 +246,7 @@ async fn drive_job_restart_fences_late_failure_and_backoff(database: DatabaseFut
 	// release callback is required to take over.
 	expire(&database, id).await;
 	assert_eq!(
-		old.settle_error(
-			&store,
-			Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-		)
-		.await
-		.unwrap(),
+		old.settle_error(&store, Error::Forbidden).await.unwrap(),
 		None
 	);
 	let (next, deadline) = ownership::claim(&restarted, TENANT, id)
@@ -263,10 +255,7 @@ async fn drive_job_restart_fences_late_failure_and_backoff(database: DatabaseFut
 		.unwrap();
 	assert_eq!(next.attempts, 0);
 	assert!(deadline > until);
-	for late in [
-		Error::Internal("late copy error".into()),
-		Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified),
-	] {
+	for late in [Error::Internal("late copy error".into()), Error::Forbidden] {
 		assert_eq!(old.settle_error(&store, late).await.unwrap(), None);
 	}
 	let current = Claim::new(&next, deadline);
@@ -399,13 +388,7 @@ async fn drive_job_exchange_notice_belongs_to_the_committed_failure(database: Da
 	let owner = Claim::new(&current, deadline);
 	let scope = TenancyScope::tenant(TENANT).unwrap();
 	assert_eq!(
-		stale
-			.settle_error(
-				&store,
-				Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-			)
-			.await
-			.unwrap(),
+		stale.settle_error(&store, Error::Forbidden).await.unwrap(),
 		None
 	);
 	assert!(store.run_inputs(&scope, root.id).await.unwrap().is_empty());
@@ -416,10 +399,7 @@ async fn drive_job_exchange_notice_belongs_to_the_committed_failure(database: Da
 		.unwrap();
 	let blocked = tokio::time::timeout(
 		Duration::from_secs(5),
-		owner.settle_error(
-			&store,
-			Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified),
-		),
+		owner.settle_error(&store, Error::Forbidden),
 	)
 	.await
 	.unwrap()
@@ -430,10 +410,7 @@ async fn drive_job_exchange_notice_belongs_to_the_committed_failure(database: Da
 	assert!(store.run_inputs(&scope, root.id).await.unwrap().is_empty());
 
 	let failure = owner
-		.settle_error(
-			&store,
-			Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified),
-		)
+		.settle_error(&store, Error::Forbidden)
 		.await
 		.unwrap()
 		.unwrap();
@@ -661,12 +638,7 @@ async fn drive_job_takeover_fences_staging_and_late_success(database: DatabaseFu
 		Err(Error::Unavailable(_))
 	));
 	assert_eq!(
-		old.settle_error(
-			&f.store,
-			Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-		)
-		.await
-		.unwrap(),
+		old.settle_error(&f.store, Error::Forbidden).await.unwrap(),
 		None
 	);
 	assert_eq!(f.inspect().await, (0, vec![f.digest.clone()]));
@@ -703,7 +675,7 @@ async fn drive_job_rechecks_permission_after_upload_before_adoption(database: Da
 		]
 	})).await;
 	let error = staging.adopt(tx, &owner, &[&f.digest]).await.unwrap_err();
-	assert!(matches!(error, Error::Forbidden(_)), "{error:?}");
+	assert!(matches!(error, Error::Forbidden), "{error:?}");
 	assert_eq!(f.inspect().await, (0, vec![]));
 	let result = owner.settle_error(&f.store, error).await.unwrap().unwrap();
 	assert_eq!(result["error_code"], "forbidden");

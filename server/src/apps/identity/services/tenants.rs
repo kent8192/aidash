@@ -113,9 +113,7 @@ impl Tenants {
 		let desktop = crate::apps::identity::repositories::desktop::access_token(headers).is_some();
 		if !desktop && let Some(token) = bearer(headers) {
 			if !super::deployment_administrator_token::recognizes(token) {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			let origin = super::deployment_administrator_token::origin(f, token).await?;
 			return Ok((Creator::DeploymentAdministrator(origin.identity_id), origin));
@@ -123,9 +121,7 @@ impl Tenants {
 		let config = required_config(f)?;
 		let session = session_from_headers(f, headers).await?;
 		if !csrf_allowed(config, headers, &session, &Method::POST) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let identity = session.identity_id();
 		let context = headers
@@ -181,9 +177,7 @@ impl Tenants {
 							.dashboard_policy()
 							.is_some_and(|policy| policy.unrestricted(&account.issuer))
 					{
-						return Err(Error::Forbidden(
-							aidash_domain::settlement::ForbiddenReason::Unspecified,
-						));
+						return Err(Error::Forbidden);
 					}
 					// The session, after the identity as at the write boundary:
 					// a logout committing meanwhile waits, or is seen here.
@@ -203,9 +197,7 @@ impl Tenants {
 	/// a subject of one Tenant never enumerates the others.
 	pub(crate) async fn list(&self, actor: Actor, page: PageQuery) -> Result<Vec<TenantRecord>> {
 		if !matches!(actor, Actor::DeploymentAdministrator) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::DeploymentAdministratorList);
 		let (tenants, mut deletions, now) = self
@@ -241,9 +233,7 @@ impl Tenants {
 		// A desktop session is accepted as by ordinary Tenant creation;
 		// `csrf_allowed` requires its access token.
 		if !csrf_allowed(config, &headers, &session, &Method::POST) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let origin = BrowserOrigin::unmapped(config, &session);
 		let identity = session.identity_id();
@@ -260,9 +250,7 @@ impl Tenants {
 				.dashboard_policy()
 				.is_some_and(|policy| policy.provisions_personal(&account.issuer))
 		{
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		Ok(personal_tenant::recreate(
 			&f.store.pool,
@@ -286,14 +274,10 @@ impl Tenants {
 		validate(&input)?;
 		aidash_domain::policy::identifier(&tenant)?;
 		let (Actor::Subject(identity), Some(origin)) = (actor, origin) else {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		if identity.tenant != tenant {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let mut access = NativeAccess::begin(&self.runtime.store, &identity).await?;
 		let resource = Resource {

@@ -1179,9 +1179,7 @@ pub fn reject_owner_definition(entry: &Entry) -> Result<()> {
 					|| aidash_domain::tool::provider_tools::declaration(&descriptor.provider)
 						.is_some()
 			}) {
-		return Err(crate::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(crate::Error::Forbidden);
 	}
 	Ok(())
 }

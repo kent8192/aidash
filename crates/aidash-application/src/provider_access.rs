@@ -272,9 +272,7 @@ impl ProviderAccess for KeylessAccess {
 			tracing::warn!(
 				"Keyless endpoint refused: a non-public address outside the permitted private origins"
 			);
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		context
 			.data_protection
@@ -360,9 +358,7 @@ impl TenantAccess {
 				.provider_credential_id
 				.is_some_and(|pinned| pinned != id)
 		{
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let row = scope.get(id).await?;
 		if row.tenant != context.tenant

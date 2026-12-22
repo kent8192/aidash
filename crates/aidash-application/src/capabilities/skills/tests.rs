@@ -114,7 +114,7 @@ fn loaded_skill_missing_instructions_is_rejected() {
 	};
 	assert!(matches!(
 		pinned_context_reserve(&[pinned]),
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 }
 #[rstest::rstest]
@@ -237,9 +237,7 @@ mod exposure {
 		async fn read_skill_file(&mut self, file: &FileEntry) -> Result<Vec<u8>> {
 			self.reads.push(file.file_id);
 			if self.denied.contains(&file.file_id) {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			Ok(self
 				.stored
@@ -959,7 +957,7 @@ mod exposure {
 					"SKILL.md"
 				)
 				.await,
-				Err(Error::Forbidden(_))
+				Err(Error::Forbidden)
 			));
 			assert_eq!(
 				scope.reads,
@@ -972,7 +970,7 @@ mod exposure {
 		assert!(
 			matches!(
 				invoke(&mut scope, &run(), "skill_read", read.clone()).await,
-				Err(Error::Forbidden(_))
+				Err(Error::Forbidden)
 			),
 			"manual read reaches the same denied private object"
 		);

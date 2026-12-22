@@ -43,11 +43,7 @@ pub(crate) async fn invoke(
 	key: &str,
 ) -> Result<Value> {
 	if !run.is_local(store.deployment.as_str()) {
-		return access
-			.finish(Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			)))
-			.await;
+		return access.finish(Err(Error::Forbidden)).await;
 	}
 	if name == "drive_publish" {
 		let input = serde_json::from_value(input)?;
@@ -126,11 +122,7 @@ pub(crate) async fn read(
 		drive = db::by_node(lease.tx.as_mut(), &grant.tenant, &node, true).await?;
 		let path = location.path.trim_matches('/');
 		if !grant.authority().reads(drive.closed, path) {
-			return lease
-				.finish(Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				)))
-				.await;
+			return lease.finish(Err(Error::Forbidden)).await;
 		}
 		let result =
 			super::dependencies::version(&mut lease, run, &drive, &grant, location.version, true)
@@ -200,9 +192,7 @@ pub(crate) async fn read(
 				.binding_snapshot
 				.as_deref()
 				.and_then(|snapshot| snapshot.model())
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+				.ok_or(Error::Forbidden)?;
 			let target = aidash_domain::capabilities::extraction::PageTarget::new(
 				input.page,
 				input.visual.unwrap_or_default(),
@@ -443,7 +433,7 @@ async fn files(store: &Store, access: &mut Access, run: &Run, input: Value) -> R
 		}
 		let grant = match db::grant(access, &NodeName::parse(&drive.node)?).await {
 			Ok(grant) if grant.authority().reads(drive.closed, "") => grant,
-			Ok(_) | Err(Error::NotFound(_) | Error::Forbidden(_)) => continue,
+			Ok(_) | Err(Error::NotFound(_) | Error::Forbidden) => continue,
 			Err(error) => return Err(error),
 		};
 		let mut entries_query = db::snapshot(&drive, &grant.tenant, drive.head)?;
@@ -656,9 +646,7 @@ pub(crate) async fn model_file(
 	selection: &aidash_domain::media::DriveFileSelection,
 ) -> Result<(String, aidash_domain::provider::ContentPart)> {
 	if !db::source_visible(access, selection.drive_entry).await? {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let tenant = access.identity.tenant.clone();
 	let query = db::select("drive_entries", &tenant)

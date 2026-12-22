@@ -187,9 +187,7 @@ async fn prepare(
 		})?;
 		let value = scope.profile(&draft.tenant, id).await?;
 		if !value.enabled {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let rules: Vec<RealToolRule> = serde_json::from_value(value.rules)?;
 		if rules.is_empty() {
@@ -199,9 +197,7 @@ async fn prepare(
 		}
 		for rule in &rules {
 			if !config.tools.contains(&rule.tool) {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 		}
 		Some(ProfilePin {

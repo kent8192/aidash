@@ -147,9 +147,7 @@ async fn require_connection(
 	)
 	.fetch_optional(&mut *access.tx)
 	.await?
-	.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	.ok_or(Error::Forbidden)?;
 	let owner: String = row.try_get("subject")?;
 	let access_until: Option<DateTime<Utc>> = row.try_get("access_expires_at")?;
 	let refresh_until: Option<DateTime<Utc>> = row.try_get("refresh_expires_at")?;
@@ -161,9 +159,7 @@ async fn require_connection(
 		|| declared_scopes
 			.is_some_and(|scopes| granted_scopes.iter().any(|scope| !scopes.contains(scope)))
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let resource: String = row.try_get("resource")?;
 	aidash_domain::oauth_connections::validate_destination(&resource, endpoint)?;
@@ -207,9 +203,7 @@ pub(super) async fn source(
 	let alias: String = invocation.try_get("tool")?;
 	let result: Value = invocation.try_get("result")?;
 	if !citable_tool_result(&result) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let run: Run = crate::database::query_as(
 		&Query::select()
@@ -232,16 +226,10 @@ pub(super) async fn source(
 					&& binding.alias.as_deref() == Some(alias.as_str())
 			})
 		})
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
-	let access = lease.access().ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+		.ok_or(Error::Forbidden)?;
+	let access = lease.access().ok_or(Error::Forbidden)?;
 	if binding.identity.registry_deployment != access.node_id {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	visibility.require(Some(access), run.metadata()).await?;
 	let (endpoint, scopes) = read_only_mcp(&binding.definition)?;

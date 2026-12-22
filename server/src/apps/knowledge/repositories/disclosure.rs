@@ -14,7 +14,7 @@ pub(crate) struct Disclosure<'a, 'scope> {
 impl SemanticDisclosureScope for Disclosure<'_, '_> {
 	async fn unit(&mut self, id: Uuid, thread: Uuid) -> Result<Option<String>> {
 		match super::units::text(self.lease, id, thread).await {
-			Err(Error::Forbidden(_) | Error::Conflict(_)) => Ok(None),
+			Err(Error::Forbidden | Error::Conflict(_)) => Ok(None),
 			result => result.map_err(Into::into),
 		}
 	}
@@ -35,9 +35,7 @@ impl SemanticDisclosureScope for Disclosure<'_, '_> {
 	async fn thread_resource(&mut self, thread: Uuid) -> Result<Resource> {
 		self.lease
 			.access()
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?
+			.ok_or(Error::Forbidden)?
 			.thread(thread)
 			.await
 			.map_err(Into::into)
@@ -51,9 +49,7 @@ impl SemanticDisclosureScope for Disclosure<'_, '_> {
 	async fn decide(&mut self, resource: &Resource, action: &str) -> Result<bool> {
 		self.lease
 			.access()
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?
+			.ok_or(Error::Forbidden)?
 			.decide(resource, action)
 			.await
 			.map_err(Into::into)
@@ -99,9 +95,7 @@ impl SemanticDisclosureScope for Disclosure<'_, '_> {
 		Box::pin(
 			self.lease
 				.access()
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?
+				.ok_or(Error::Forbidden)?
 				.message_visible(row),
 		)
 		.await

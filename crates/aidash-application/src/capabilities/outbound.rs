@@ -65,14 +65,12 @@ pub async fn drive(
 	};
 	let policy = repository.fetch_policy();
 	let fetch = async {
-		let url = record.data["url"].as_str().ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let url = record.data["url"].as_str().ok_or(Error::Forbidden)?;
 		transport.fetch(url, &record.data["targets"], &policy).await
 	};
 	let outcome = tokio::select! {
 		result=tokio::time::timeout(StdDuration::from_secs(60),fetch)=>result.map_err(|_|Error::upstream(crate::upstream::Service::Web, "fetch outbound document", "outbound timeout"))?,
-		_=withdrawn(repository,&record)=>Err(Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)),
+		_=withdrawn(repository,&record)=>Err(Error::Forbidden),
 	};
 	let (status, bytes, final_url) = match outcome {
 		Ok(result) => result,

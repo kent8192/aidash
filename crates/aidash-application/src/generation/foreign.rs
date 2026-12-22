@@ -52,9 +52,7 @@ pub async fn inspect(
 		return Ok(None);
 	};
 	if !guards::inspection_matches(&job, &scope.authority(), source, task, scope.now()) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok(job.foreign_intent)
 }
@@ -73,9 +71,7 @@ pub async fn bind(
 		.prepared(&description.source_node, description.task.id)
 		.await?;
 	if !guards::binding_matches(&job, value, &intent, description, admission, scope.now()) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	scope.bind(job.id, description.grant_id, admission).await?;
 	if activate && job.status == "QUEUED" {
@@ -94,9 +90,7 @@ pub async fn check_home(
 		return Ok(());
 	};
 	let intent: Intent = serde_json::from_value(generation.clone())?;
-	let record = scope.intent(intent.id).await?.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let record = scope.intent(intent.id).await?.ok_or(Error::Forbidden)?;
 	if !guards::home_matches(
 		&record,
 		generation,
@@ -106,18 +100,14 @@ pub async fn check_home(
 		&scope.authority(),
 		scope.now(),
 	) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	if scope
 		.lineage(aidash_domain::nodes::deployment_of(&intent.home_node))
 		.await?
 		!= intent.lineage
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	home_authority(scope, task, node, &intent.policy_id).await
 }
@@ -131,9 +121,7 @@ pub async fn require_active(
 		return Ok(());
 	}
 	if !scope.active(description, run).await? {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok(())
 }

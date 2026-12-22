@@ -62,7 +62,7 @@ impl BindingResolver for PinnedResolver {
 					crate::authorization::refusal_note::scoped(self.authority.check(run, binding))
 						.await;
 				match check {
-					Err(Error::Forbidden(_)) => continue,
+					Err(Error::Forbidden) => continue,
 					result => result?,
 				}
 			} else {

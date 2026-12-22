@@ -16,27 +16,19 @@ pub(super) async fn adopt(
 		|| observed["status"] != "uncertain"
 		|| observed["termination_confirmed"] != true
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
-	let instance = receipt.runner_instance.as_deref().ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let instance = receipt.runner_instance.as_deref().ok_or(Error::Forbidden)?;
 	let mut scope = repository.begin_receipt_output(receipt).await?;
 	// An acknowledged retry retains its original proof even after payload drain.
 	if observed["acknowledged"] == true {
 		let proof = observed["acknowledged_output_digest"]
 			.as_str()
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(Error::Forbidden)?;
 		let output = if observed["output_discarded"] == true {
 			let health = repository.runner_request("GET", "/v1/health", None).await?;
 			if health["instance"] != instance {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			json!({"discarded":true})
 		} else {
@@ -50,14 +42,10 @@ pub(super) async fn adopt(
 	}
 	let proof = output_digest(instance, &observed)?;
 	if observed["output_digest"] != proof {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let limits = scope.limits();
-	let encoded_stdout = observed["stdout"].as_str().ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let encoded_stdout = observed["stdout"].as_str().ok_or(Error::Forbidden)?;
 	check_encoding_budget(encoded_stdout, limits.output_bytes)?;
 	let stdout = STANDARD
 		.decode(encoded_stdout)
@@ -73,26 +61,20 @@ pub(super) async fn adopt(
 	let no_displays = vec![];
 	let observed_displays = match observed.get("displays") {
 		None => &no_displays, // Existing shell journals omit this Python-only field.
-		Some(displays) => displays.as_array().ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?,
+		Some(displays) => displays.as_array().ok_or(Error::Forbidden)?,
 	};
 	for (index, display) in observed_displays.iter().enumerate() {
 		if index >= 16 || display["mime"] != "image/png" {
 			return Err(Error::Invalid("DISPLAY_LIMIT".into()));
 		}
-		let encoded = display["data"].as_str().ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let encoded = display["data"].as_str().ok_or(Error::Forbidden)?;
 		check_encoding_budget(encoded, limits.output_bytes - display_bytes)?;
 		let bytes = STANDARD
 			.decode(encoded)
 			.map_err(|_| Error::Invalid("INVALID_DISPLAY".into()))?;
 		display_bytes = display_bytes
 			.checked_add(bytes.len() as u64)
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(Error::Forbidden)?;
 		if display_bytes > limits.output_bytes || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
 			return Err(Error::Invalid("DISPLAY_LIMIT".into()));
 		}
@@ -102,9 +84,7 @@ pub(super) async fn adopt(
 	}
 	let health = repository.runner_request("GET", "/v1/health", None).await?;
 	if health["instance"] != instance {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	scope
 		.commit(
@@ -119,9 +99,7 @@ fn check_encoding_budget(encoded: &str, limit: u64) -> Result<()> {
 	let maximum = limit
 		.checked_add(2)
 		.and_then(|n| (n / 3).checked_mul(4))
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	if encoded.len() as u64 > maximum {
 		return Err(Error::Conflict("runner output quota".into()));
 	}

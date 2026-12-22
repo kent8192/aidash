@@ -114,13 +114,7 @@ impl PendingStarts {
 		let Some(creator) = state.runtime.conductor else {
 			return Ok(());
 		};
-		let root = state
-			.stream
-			.as_ref()
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?
-			.subnode;
+		let root = state.stream.as_ref().ok_or(Error::Forbidden)?.subnode;
 		let scope = access.tenancy()?;
 		let pending = access.tx.queue_starts.get_or_insert_with(|| {
 			Box::new(Self {

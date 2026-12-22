@@ -141,9 +141,7 @@ impl PeerInspectionScope for Scope {
 		}
 		if self.denied_action.as_deref() == Some(action) {
 			if action == "decision.invoke" {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			return Err(crate::authorization::catalog::policy_refusal(
 				"task_delegate",

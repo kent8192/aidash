@@ -633,8 +633,8 @@ impl SettlementRepositoryPort for SettlementRepository {
 	) -> aidash_application::Result<SettlementRecord> {
 		let tenant = scope
 			.tenant_name()
-			.ok_or(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::PolicyDenied,
+			.ok_or(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
 			))?;
 		let mut tx = self.store.pool.begin(scope).await.map_err(Error::from)?;
 		let record = record_in(tx.as_mut(), tenant.as_str(), transition).await?;
@@ -694,8 +694,8 @@ impl SettlementRepositoryPort for SettlementRepository {
 	) -> aidash_application::Result<ExternalEffectAcknowledgement> {
 		let tenant = scope
 			.tenant_name()
-			.ok_or(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::PolicyDenied,
+			.ok_or(aidash_application::Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::PolicyDenied,
 			))?;
 		let mut tx = self.store.pool.begin(scope).await.map_err(Error::from)?;
 		let ack =

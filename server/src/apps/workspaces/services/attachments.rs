@@ -555,9 +555,7 @@ pub(crate) async fn download(
 		return Ok((attachment.metadata(), Download::Buffered(bytes)));
 	}
 	let entry = crate::apps::execution::capabilities::contracts::FileEntry {
-		file_id: attachment.object_id.ok_or(crate::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?,
+		file_id: attachment.object_id.ok_or(crate::Error::Forbidden)?,
 		path: String::new(),
 		digest: attachment.sha256.clone(),
 		size: u64::try_from(attachment.size_bytes)

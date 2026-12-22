@@ -14,7 +14,7 @@ mod configurator;
 pub(crate) struct Operations(pub(crate) crate::tool::ToolContext);
 fn operation_error(error: crate::Error) -> aidash_application::Error {
 	match error {
-		crate::Error::NotFound(_) | crate::Error::Conflict(_) | crate::Error::Forbidden(_) => {
+		crate::Error::NotFound(_) | crate::Error::Conflict(_) | crate::Error::Forbidden => {
 			aidash_application::Error::Invalid(error.to_string())
 		}
 		other => other.into(),
@@ -62,13 +62,11 @@ fn observed_media_type(run: &aidash_domain::Run, id: &str) -> Option<String> {
 }
 
 pub(crate) fn run_model(run: &aidash_domain::Run) -> Result<aidash_domain::model::ModelConfig> {
-	let snapshot =
-		run.context
-			.binding_snapshot
-			.as_ref()
-			.ok_or(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+	let snapshot = run
+		.context
+		.binding_snapshot
+		.as_ref()
+		.ok_or(aidash_application::Error::Forbidden)?;
 	let agent = aidash_domain::registry::AgentConfig::from_snapshot(snapshot)?;
 	let model = snapshot
 		.definitions
@@ -77,9 +75,7 @@ pub(crate) fn run_model(run: &aidash_domain::Run) -> Result<aidash_domain::model
 			Some(entry.identity.local()) == agent.model
 				&& entry.identity.registry_deployment == snapshot.agent.registry_deployment
 		})
-		.ok_or(aidash_application::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(aidash_application::Error::Forbidden)?;
 	Ok(aidash_domain::model::ModelConfig::from_stored(
 		model.definition.config.clone(),
 	)?)
@@ -242,9 +238,7 @@ impl ToolOperations for Operations {
 		home.authority
 			.as_ref()
 			.or(home.receiver.as_ref())
-			.ok_or(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?
+			.ok_or(aidash_application::Error::Forbidden)?
 			.conduct(&home.federation, &self.0.run, op, input, key)
 			.await
 			.map_err(operation_error)
@@ -323,9 +317,7 @@ impl ToolOperations for Operations {
 			.bindings
 			.iter()
 			.find(|b| b.definition.kind == "skill" && b.identity.local() == *reference)
-			.ok_or(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(aidash_application::Error::Forbidden)?;
 		crate::registry::skill_files(&entry.definition).map_err(Into::into)
 	}
 	async fn discover(
@@ -383,9 +375,7 @@ impl ToolOperations for Operations {
 		self.0
 			.home
 			.tool_authority()
-			.ok_or(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?
+			.ok_or(aidash_application::Error::Forbidden)?
 			.authorize_delegation(&self.0.run, call, contract)
 			.await
 	}
@@ -432,13 +422,11 @@ impl ToolOperations for Operations {
 		if !self.0.run.is_local(self.0.store.deployment.as_str()) {
 			// The Home takes the bytes as Thread Attachments of the message it posts for the
 			// Agent (ADR 0139, decision 20).
-			let authority =
-				self.0
-					.home
-					.tool_authority()
-					.ok_or(aidash_application::Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					))?;
+			let authority = self
+				.0
+				.home
+				.tool_authority()
+				.ok_or(aidash_application::Error::Forbidden)?;
 			return authority
 				.message_files_to_home(
 					&self.0.store,
@@ -452,14 +440,12 @@ impl ToolOperations for Operations {
 				.await
 				.map_err(operation_error);
 		}
-		let authority =
-			self.0
-				.home
-				.authority
-				.as_ref()
-				.ok_or(aidash_application::Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+		let authority = self
+			.0
+			.home
+			.authority
+			.as_ref()
+			.ok_or(aidash_application::Error::Forbidden)?;
 		// A local message stays in this Tenant's storage, which the write refuses
 		// itself when full; nothing is advertised.
 		authority
@@ -494,25 +480,17 @@ impl ToolOperations for Operations {
 		if !model_input {
 			return Ok(json!({"status":"completed", "metadata":metadata}));
 		}
-		let media_type =
-			metadata["media_type"]
-				.as_str()
-				.ok_or(aidash_application::Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
-		let model = model.ok_or(aidash_application::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let media_type = metadata["media_type"]
+			.as_str()
+			.ok_or(aidash_application::Error::Forbidden)?;
+		let model = model.ok_or(aidash_application::Error::Forbidden)?;
 		if describes_instead(&model, media_type) {
 			// A model that cannot read images gets the words instead: the
 			// Image Description, file name and message text, and no selection,
 			// so the next inference carries no image (#622 decision 6).
-			let message_id =
-				record["message_id"]
-					.as_str()
-					.ok_or(aidash_application::Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					))?;
+			let message_id = record["message_id"]
+				.as_str()
+				.ok_or(aidash_application::Error::Forbidden)?;
 			let message = self.0.home.read_record("message", message_id).await?;
 			let message_text: String = message["content"]
 				.as_str()
@@ -536,19 +514,17 @@ impl ToolOperations for Operations {
 			// The receiving Node's readers cannot inherit the Home's authority.
 			return Ok(aidash_application::scratch::copy_would_disclose());
 		}
-		let authority =
-			self.0
-				.home
-				.authority
-				.as_ref()
-				.ok_or(aidash_application::Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+		let authority = self
+			.0
+			.home
+			.authority
+			.as_ref()
+			.ok_or(aidash_application::Error::Forbidden)?;
 		authority
 			.copy_thread_attachment(&self.0.store, &self.0.run, &self.0.home, input)
 			.await
 			.map_err(|error| match error {
-				crate::Error::Forbidden(_) => error.into(),
+				crate::Error::Forbidden => error.into(),
 				other => operation_error(other),
 			})
 	}
@@ -580,19 +556,15 @@ impl ToolOperations for Operations {
 				ctx.home
 					.authority
 					.as_ref()
-					.ok_or(aidash_application::Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					))?,
+					.ok_or(aidash_application::Error::Forbidden)?,
 				&ctx.run,
 			)
 		} else if ctx.run.agent_id == aidash_domain::tool::conductor::ID {
-			let authority =
-				ctx.home
-					.receiver
-					.as_ref()
-					.ok_or(aidash_application::Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					))?;
+			let authority = ctx
+				.home
+				.receiver
+				.as_ref()
+				.ok_or(aidash_application::Error::Forbidden)?;
 			let root = authority.receiving_card(ctx.run.id).await?;
 			local = {
 				let mut copy = ctx.run.clone();
@@ -655,9 +627,7 @@ impl ToolOperations for Operations {
 			.await;
 			lease.finish(result).await.map_err(Into::into)
 		} else {
-			Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(aidash_application::Error::Forbidden)
 		}
 	}
 	async fn memory_recall(
@@ -705,9 +675,7 @@ impl ToolOperations for Operations {
 		let home = &self.0.home;
 		home.authority
 			.as_ref()
-			.ok_or(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?
+			.ok_or(aidash_application::Error::Forbidden)?
 			.ask_participant(
 				&home.federation,
 				&self.0.run,
@@ -730,9 +698,7 @@ impl ToolOperations for Operations {
 			.home
 			.authority
 			.as_ref()
-			.ok_or(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(aidash_application::Error::Forbidden)?;
 		let (mut result, left_out) = authority
 			.memory_query(&ctx.store, &ctx.run, key, query.clone(), mode)
 			.await?;
@@ -770,13 +736,11 @@ impl ToolOperations for Operations {
 		&self,
 		specs: &mut BTreeMap<String, ToolSpec>,
 	) -> Result<()> {
-		let authority =
-			self.0
-				.home
-				.tool_authority()
-				.ok_or(aidash_application::Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+		let authority = self
+			.0
+			.home
+			.tool_authority()
+			.ok_or(aidash_application::Error::Forbidden)?;
 		authority
 			.filter_exposure_specifications(&self.0.run, specs)
 			.await
@@ -908,9 +872,7 @@ impl ToolOperations for Operations {
 		key: &str,
 	) -> Result<Option<aidash_application::tenant_secrets::CallSecret>> {
 		let Some(tenant) = self.0.scope.tenant_name() else {
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		};
 		let Some(service) = &self.0.store.tenant_secrets else {
 			return Ok(None);
@@ -924,9 +886,7 @@ impl ToolOperations for Operations {
 			.as_ref()
 			.is_some_and(|person| person.tenant != tenant.as_str())
 		{
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		}
 		let secret = service
 			.call_secret_if_registered(
@@ -983,9 +943,7 @@ pub(crate) async fn run_secret(
 		.as_ref()
 		.is_some_and(|person| person.tenant != tenant.as_str())
 	{
-		return Err(aidash_application::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(aidash_application::Error::Forbidden);
 	}
 	service
 		.call_secret_for(

@@ -354,9 +354,7 @@ impl Store {
 			.await?
 			.tenant_name()
 			.cloned()
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			.ok_or(Error::Forbidden)
 	}
 
 	/// The scope of a Run that a caller names only by id: the Tenant its row
@@ -1111,12 +1109,7 @@ impl Store {
 		owner: &str,
 		title: &str,
 	) -> Result<Thread> {
-		let tenant = scope
-			.tenant_name()
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?
-			.as_str();
+		let tenant = scope.tenant_name().ok_or(Error::Forbidden)?.as_str();
 		nonempty(title, "title")?;
 		retry_publication(|| async {
 			let mut tx = self.pool.begin(scope).await?;
@@ -1379,9 +1372,7 @@ impl Store {
 			)?
 			.is_some()
 		{
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		self.insert_task_in(tx, thread, input, creator, key, duty)
 			.await
@@ -3760,9 +3751,7 @@ impl Store {
 		.scalar_one(&mut **tx)
 		.await?;
 		if !valid {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let read_kind = if kind == "delegated_task" {
 			"task"
@@ -3821,9 +3810,7 @@ impl Store {
 		.scalar_one(&mut **tx)
 		.await?;
 		if !valid {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		Self::insert_output_in_to(tx, member, thread, "message", message, audience).await
 	}
@@ -4954,9 +4941,7 @@ impl Store {
 		key: &str,
 	) -> Result<()> {
 		if request.run_id != run.id || request.thread_id != run.thread_id {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
 		let (cached, created) = HumanRequestRecord::admit_home(tx.as_mut(), request, key).await?;
@@ -4985,9 +4970,7 @@ impl Store {
 			if !aidash_domain::setting_requests::is_tenant_configurator(&run.agent_id)
 				|| !run.is_local(self.deployment.as_str())
 			{
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			serde_json::from_str::<aidash_domain::setting_requests::Form>(prompt)?.validate()?;
 		} else {

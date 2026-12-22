@@ -36,9 +36,7 @@ impl Control {
 	fn record(&mut self, stage: &'static str) -> Result<()> {
 		self.calls.push(stage);
 		if self.failure == Some(stage) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		Ok(())
 	}
@@ -198,7 +196,7 @@ async fn cancelled_result_is_not_projected_before_every_transactional_effect_suc
 			true
 		)
 		.await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(
 		control.calls,
@@ -282,9 +280,7 @@ impl Scope {
 		let stage = stage.into();
 		self.calls.push(stage.clone());
 		if self.failure.is_some_and(|failure| failure == stage) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		Ok(())
 	}
@@ -332,9 +328,7 @@ impl OperationAdmissionScope<Uuid> for Scope {
 		assert_eq!(profile, "fixture-profile");
 		assert_eq!(*harness, aidash_domain::external_agent::Harness::Codex);
 		self.record("continuation")?;
-		self.external_continuation.take().ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		self.external_continuation.take().ok_or(Error::Forbidden)
 	}
 	async fn resolve_external_material(
 		&mut self,
@@ -431,7 +425,7 @@ async fn external_agent_continuation_restages_the_original_material_under_its_or
 	)
 	.await;
 	if failure.is_some() {
-		assert!(matches!(result, Err(Error::Forbidden(_))));
+		assert!(matches!(result, Err(Error::Forbidden)));
 		assert!(scope.accepted.is_empty());
 		return;
 	}
@@ -692,7 +686,7 @@ async fn faults_stop_before_later_admission_effects(
 	scope.failure = Some(stage);
 	assert!(matches!(
 		prepare(&mut scope, &run, input, "shell", json!({})).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(
 		scope.calls,
@@ -718,7 +712,7 @@ async fn invalid_extra_shape_retains_the_original_rollback_boundary_after_runnin
 ) {
 	assert!(matches!(
 		prepare(&mut scope, &run, input, "shell", json!([])).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(
 		scope.calls,

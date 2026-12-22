@@ -113,7 +113,7 @@ impl Access {
 		// again would not help.
 		let memory = match self.memory_resource(run.clone()).await {
 			Ok(memory) => memory,
-			Err(crate::Error::Forbidden(_)) => return Ok(None),
+			Err(crate::Error::Forbidden) => return Ok(None),
 			Err(error) => return Err(error),
 		};
 		if !self.decide(&memory, "memory.read").await?
@@ -134,9 +134,7 @@ impl Access {
 		use aidash_application::authorization::visibility::provenance::ReadBlock;
 		use aidash_application::ports::authorization::guard::RunRefusal;
 		if !self.denied && !self.unavailable_peers.is_empty() {
-			return Err(crate::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(crate::Error::Forbidden);
 		}
 		let authority = |check: &str| RunRefusal::Authority {
 			check: check.to_owned(),
@@ -173,9 +171,7 @@ impl Access {
 		}
 		let Some(block) = self.read_block.take() else {
 			// The walk refused without saying which read; stay closed.
-			return Err(crate::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(crate::Error::Forbidden);
 		};
 		Ok(Some(read_block_reason(block)))
 	}
@@ -189,7 +185,7 @@ impl Access {
 		match self.run_visible(run.clone()).await {
 			Ok(true) => return Ok(None),
 			Ok(false) | Err(crate::Error::Conflict(_)) => {}
-			Err(crate::Error::Forbidden(_)) => return Ok(Some(Failure::Authority)),
+			Err(crate::Error::Forbidden) => return Ok(Some(Failure::Authority)),
 			Err(crate::Error::RemoteSemantic(reason)) => return Ok(Some(reason)),
 			Err(error) => return Err(error),
 		}
@@ -203,7 +199,7 @@ impl Access {
 		.map_err(crate::Error::from);
 		match base {
 			Ok(true) => {}
-			Ok(false) | Err(crate::Error::Forbidden(_)) => return Ok(Some(Failure::Authority)),
+			Ok(false) | Err(crate::Error::Forbidden) => return Ok(Some(Failure::Authority)),
 			Err(crate::Error::Conflict(_)) => return Ok(Some(Failure::Configuration)),
 			Err(crate::Error::RemoteSemantic(reason)) => return Ok(Some(reason)),
 			Err(error) => return Err(error),
@@ -218,7 +214,7 @@ impl Access {
 			.map_err(crate::Error::from);
 		match reason {
 			Ok(reason) => Ok(reason.or(Some(Failure::Invalidated))),
-			Err(crate::Error::Forbidden(_)) => Ok(Some(Failure::Authority)),
+			Err(crate::Error::Forbidden) => Ok(Some(Failure::Authority)),
 			Err(crate::Error::RemoteSemantic(reason)) => Ok(Some(reason)),
 			Err(error) => Err(error),
 		}
@@ -639,11 +635,7 @@ impl Threads {
 			.get(&self.identity.subject)
 			.is_none_or(|s| s.kind != aidash_domain::policy::SubjectKind::User)
 		{
-			return access
-				.finish(Err(crate::Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				)))
-				.await;
+			return access.finish(Err(crate::Error::Forbidden)).await;
 		}
 		let mut scope = crate::bootstrap::thread_mutations(&mut access, &self.store);
 		scope.scratch_policy = Some(policy);

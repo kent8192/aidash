@@ -309,9 +309,7 @@ async fn pod_cancel(store: &Store, row: &Operation) -> Result<Value> {
 	};
 	let space = row.input["scratch_space_id"]
 		.as_str()
-		.ok_or(crate::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(crate::Error::Forbidden)?;
 	let runner = crate::bootstrap::operation_runner(store)?;
 	runner
 		.cancel_waiting(space, &row.run_id.to_string())

@@ -98,9 +98,7 @@ pub(crate) fn scope_sender(
 				subject: None,
 			})
 		}
-		_ => Err(crate::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		)),
+		_ => Err(crate::Error::Forbidden),
 	}
 }
 
@@ -179,9 +177,7 @@ pub(crate) async fn authority_request<T: serde::de::DeserializeOwned>(
 /// A peer's 404 as the `Forbidden` it has always read as.
 fn fold_not_found<T>(result: Result<T>) -> Result<T> {
 	result.map_err(|error| match error {
-		crate::Error::NotFound(_) => {
-			crate::Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-		}
+		crate::Error::NotFound(_) => crate::Error::Forbidden,
 		error => error,
 	})
 }
@@ -462,16 +458,12 @@ pub(crate) async fn task_models_for(
 		access.require(&resource, "federation.discover").await?;
 		let entry = catalog::readable(&mut access, &agent).await?;
 		if entry.kind != "agent" {
-			return Err(crate::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(crate::Error::Forbidden);
 		}
 		let target = catalog::entry(&mut access, &agent, "agent.execute").await?;
 		crate::marketplace::check_pinned(&mut access, &target).await?;
 		if !target.config["model"].is_null() {
-			return Err(crate::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(crate::Error::Forbidden);
 		}
 		let caller = access.subjects.clone();
 		access.subjects.push(aidash_domain::agent_subject(
@@ -527,7 +519,7 @@ pub(crate) async fn task_models_for(
 				Ok(()) => (),
 				Err(
 					crate::Error::TaskModel(_)
-					| crate::Error::Forbidden(_)
+					| crate::Error::Forbidden
 					| crate::Error::AuthorityRefused(_),
 				) => continue,
 				Err(other) => return Err(other),
@@ -673,7 +665,7 @@ mod authority_tests {
 			fold_not_found::<()>(Err(crate::Error::NotFound(
 				"the target Node did not find it".into()
 			))),
-			Err(crate::Error::Forbidden(_))
+			Err(crate::Error::Forbidden)
 		));
 		assert!(matches!(
 			fold_not_found::<()>(Err(crate::Error::Conflict("changed".into()))),

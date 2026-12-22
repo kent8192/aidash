@@ -291,9 +291,7 @@ impl Scope for NativeScope {
 	}
 	async fn save(&mut self, row: &OAuthConnection) -> Result<()> {
 		if row.tenant != self.owner.tenant || row.subject != self.owner.subject {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let exists = self.list().await?.iter().any(|r| r.id == row.id);
 		let r: Record = serde_json::from_value(serde_json::to_value(row)?)?;
@@ -333,17 +331,13 @@ impl Scope for NativeScope {
 			.await
 			.map_err(crate::Error::from)?;
 		if result.rows_affected != 1 {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		Ok(())
 	}
 	async fn delete(&mut self, id: Uuid) -> Result<()> {
 		if !self.list().await?.iter().any(|r| r.id == id) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		Record::objects()
 			.delete_with_executor(self.tx.as_mut(), id)
@@ -493,9 +487,7 @@ pub async fn answer_pending(
 			let id: Uuid = serde_json::from_value(value["id"].clone())?;
 			let run = crate::apps::execution::models::Run::read_in(tx.as_mut(), grant.run_id, None)
 				.await?
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+				.ok_or(Error::Forbidden)?;
 			let expired = matches!(&run.state, aidash_domain::RunState::Waiting(wait) if matches!(wait.as_ref(),aidash_domain::WaitingState::Human {request_id, answer_by:Some(deadline),..} if *request_id == id && *deadline <= chrono::Utc::now()));
 			let response = serde_json::json!({"connected":!expired});
 			let (sql, values) = Query::update()

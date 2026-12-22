@@ -136,12 +136,9 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 	)
 	.await?;
 	for index in 0..=2 {
-		let mut access =
-			execution::access_for_run(&f.store, &m, true)
-				.await?
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+		let mut access = execution::access_for_run(&f.store, &m, true)
+			.await?
+			.ok_or(Error::Forbidden)?;
 		if !conducted::closed(&mut access.tx, thread).await? {
 			return access.finish(Ok(())).await;
 		}
@@ -161,11 +158,7 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 			return access.finish(Ok(())).await;
 		};
 		if !access.message_visible(&message).await? {
-			return access
-				.finish(Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				)))
-				.await;
+			return access.finish(Err(Error::Forbidden)).await;
 		}
 		let task = goals::task(&mut **access.tx, m.task_id, false).await?;
 		if !task.status.is_terminal() || task.parent_id.is_some() {
@@ -236,9 +229,7 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 			.context
 			.binding_snapshot
 			.as_ref()
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(Error::Forbidden)?;
 		let agent = AgentConfig::from_snapshot(snapshot)?;
 		aidash_application::authorization::inference::authorize(
 			&mut crate::bootstrap::inference_approval_scope(&mut access, &run, false),

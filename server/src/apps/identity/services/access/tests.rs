@@ -78,7 +78,7 @@ async fn a_catalog_admission_does_not_cross_nodes_in_one_transaction(
 	// Assert
 	assert_eq!(approved, entry);
 	assert!(
-		matches!(denied, Err(Error::Forbidden(_) | Error::NotFound(_))),
+		matches!(denied, Err(Error::Forbidden | Error::NotFound(_))),
 		"{denied:?}"
 	);
 	assert_eq!(original, entry);
@@ -290,17 +290,12 @@ async fn a_forbidden_after_a_silent_node_names_the_node_unless_this_authority_de
 	mut access: Access,
 ) {
 	// Nobody is silent: the refusal passes through.
-	assert!(matches!(
-		access.named(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::PolicyDenied
-		)),
-		Error::Forbidden(_)
-	));
+	assert!(matches!(access.named(Error::Forbidden), Error::Forbidden));
 	access.mark_peer_unavailable("aidash://other/sibling");
 	access.mark_peer_unavailable("aidash://other/zebra");
 	// The first Node in a fixed order is named, and nothing else changes.
 	assert!(matches!(
-		access.named(Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)),
+		access.named(Error::Forbidden),
 		Error::NodeUnreachable { node, after_effect: false } if node == "aidash://other/sibling"
 	));
 	assert!(matches!(
@@ -315,14 +310,9 @@ async fn a_forbidden_after_a_silent_node_names_the_node_unless_this_authority_de
 	let thread = access.resource("thread", "w", json!({}));
 	assert!(matches!(
 		access.require(&thread, "thread.read").await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
-	assert!(matches!(
-		access.named(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::PolicyDenied
-		)),
-		Error::Forbidden(_)
-	));
+	assert!(matches!(access.named(Error::Forbidden), Error::Forbidden));
 }
 
 /// One authority serves several calls, such as the calls of a Tool Batch. A Node
@@ -337,50 +327,33 @@ async fn a_call_is_blamed_on_a_silent_node_only_if_its_own_checks_met_the_node(m
 	// A call that met the Node: its refusal is the Node's silence.
 	let first = access.call_mark();
 	access.mark_peer_unavailable(sibling);
-	assert!(silent(access.named_since(
-		first,
-		Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-	)));
+	assert!(silent(access.named_since(first, Error::Forbidden)));
 	// A later call on the same authority never met it, and is refused as it is.
 	let second = access.call_mark();
 	assert!(matches!(
-		access.named_since(
-			second,
-			Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-		),
-		Error::Forbidden(_)
+		access.named_since(second, Error::Forbidden),
+		Error::Forbidden
 	));
 	// The reading of a whole authority, which serves one call, still names it.
-	assert!(silent(access.named(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified
-	))));
+	assert!(silent(access.named(Error::Forbidden)));
 	// A call that meets the Node again is told it is silent, though it is not asked again.
 	let third = access.call_mark();
 	assert!(access.peer_unavailable(sibling));
 	access.mark_peer_unavailable(sibling);
-	assert!(silent(access.named_since(
-		third,
-		Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-	)));
+	assert!(silent(access.named_since(third, Error::Forbidden)));
 	// Unless a `require` of that same call denied: that is a real refusal.
 	assert!(matches!(
 		access.require(&thread, "thread.read").await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert!(matches!(
-		access.named_since(
-			third,
-			Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-		),
-		Error::Forbidden(_)
+		access.named_since(third, Error::Forbidden),
+		Error::Forbidden
 	));
 	// A denial of an earlier call does not hide a later call's silence.
 	let fourth = access.call_mark();
 	access.mark_peer_unavailable(sibling);
-	assert!(silent(access.named_since(
-		fourth,
-		Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-	)));
+	assert!(silent(access.named_since(fourth, Error::Forbidden)));
 	// Only a refusal is made into silence.
 	assert!(matches!(
 		access.named_since(fourth, Error::Conflict("x".into())),
@@ -402,11 +375,8 @@ async fn a_publishers_silent_node_does_not_count_for_the_readers_call(mut access
 		publisher.mark_peer_unavailable("aidash://other/publisher");
 	}
 	assert!(matches!(
-		access.named_since(
-			call,
-			Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-		),
-		Error::Forbidden(_)
+		access.named_since(call, Error::Forbidden),
+		Error::Forbidden
 	));
 }
 
@@ -532,7 +502,7 @@ async fn a_memory_step_names_a_silent_node_for_authority_and_invalidated(mut acc
 	// Nobody is silent: the old mapping.
 	assert!(matches!(
 		access.memory_failure_since(step, Failure::Authority),
-		Error::Forbidden(_)
+		Error::Forbidden
 	));
 	assert!(matches!(
 		access.memory_failure_since(step, Failure::Invalidated),
@@ -554,11 +524,11 @@ async fn a_memory_step_names_a_silent_node_for_authority_and_invalidated(mut acc
 	let thread = access.resource("thread", "w", json!({}));
 	assert!(matches!(
 		access.require(&thread, "thread.read").await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert!(matches!(
 		access.memory_failure_since(step, Failure::Authority),
-		Error::Forbidden(_)
+		Error::Forbidden
 	));
 	assert!(matches!(
 		access.memory_failure_since(step, Failure::Invalidated),
@@ -576,7 +546,7 @@ async fn a_memory_step_names_only_a_node_its_own_call_met(mut access: Access) {
 	let later = access.call_mark();
 	assert!(matches!(
 		access.memory_failure_since(later, Failure::Authority),
-		Error::Forbidden(_)
+		Error::Forbidden
 	));
 	assert!(matches!(
 		access.memory_failure_since(later, Failure::Invalidated),
@@ -614,12 +584,7 @@ async fn silent_nodes_and_denials_do_not_cross_a_publisher_view(mut access: Acce
 		publisher.denied = true;
 	}
 	assert!(!access.peer_unavailable("aidash://other/publisher"));
-	assert!(matches!(
-		access.named(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::PolicyDenied
-		)),
-		Error::Forbidden(_)
-	));
+	assert!(matches!(access.named(Error::Forbidden), Error::Forbidden));
 	// The reader's mark survives entering and leaving, and is not visible inside.
 	access.mark_peer_unavailable("aidash://other/reader");
 	{
@@ -629,15 +594,13 @@ async fn silent_nodes_and_denials_do_not_cross_a_publisher_view(mut access: Acce
 			.unwrap();
 		assert!(!publisher.peer_unavailable("aidash://other/reader"));
 		assert!(matches!(
-			publisher.named(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified
-			)),
-			Error::Forbidden(_)
+			publisher.named(Error::Forbidden),
+			Error::Forbidden
 		));
 	}
 	assert!(access.peer_unavailable("aidash://other/reader"));
 	assert!(matches!(
-		access.named(Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)),
+		access.named(Error::Forbidden),
 		Error::NodeUnreachable { node, after_effect: false } if node == "aidash://other/reader"
 	));
 	// A denial the reader suffered survives too, and stays a refusal.
@@ -648,12 +611,7 @@ async fn silent_nodes_and_denials_do_not_cross_a_publisher_view(mut access: Acce
 			.await
 			.unwrap();
 	}
-	assert!(matches!(
-		access.named(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::PolicyDenied
-		)),
-		Error::Forbidden(_)
-	));
+	assert!(matches!(access.named(Error::Forbidden), Error::Forbidden));
 }
 
 /// A publisher can meet a silent Node and then reach an independent refusal.
@@ -677,7 +635,7 @@ async fn a_publishers_refusal_after_silence_is_not_counted(mut access: Access) {
 		let refused = publisher.resource("node", "aidash://other/refused", json!({}));
 		assert!(matches!(
 			publisher.require(&refused, "node.refused").await,
-			Err(Error::Forbidden(_))
+			Err(Error::Forbidden)
 		));
 		// The independent refusal takes precedence over the earlier silence.
 		assert!(publisher.take_row_silence().is_some());
@@ -741,9 +699,7 @@ async fn a_publishers_silent_node_is_the_readers_only_if_the_reader_may_discover
 	// Allowed: a refusal that follows is the Node's silence. Otherwise it stays.
 	assert_eq!(
 		matches!(
-			access.named(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified
-			)),
+			access.named(Error::Forbidden),
 			Error::NodeUnreachable { .. }
 		),
 		allowed
@@ -766,7 +722,7 @@ async fn a_denial_leaves_a_note_that_names_only_the_agent_delegated_to(
 	// Act
 	let (result, note) = refusal_note::scoped(access.require(&resource, "memory.read")).await;
 	// Assert
-	assert!(matches!(result, Err(Error::Forbidden(_))));
+	assert!(matches!(result, Err(Error::Forbidden)));
 	assert_eq!(
 		note,
 		Some(
@@ -989,7 +945,7 @@ async fn node_liveness_is_rechecked_after_a_savepoint_rollback(
 		.unwrap();
 	assert!(matches!(
 		tx.require_live_node("acme", node.as_str()).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	tx.take().unwrap().rollback().await.unwrap();
 	// A new transaction must not inherit either the prior result or deletion.
@@ -1073,12 +1029,8 @@ async fn an_independent_audit_survives_rollback_without_releasing_the_lease(
 		let mut child = Access::under_lease(&owner).await.unwrap();
 		assert!(child.tx.distribution().held());
 		assert!(!child.decide(&resource, "thread.update").await.unwrap());
-		let denied = child
-			.finish::<()>(Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::PolicyDenied,
-			)))
-			.await;
-		assert!(matches!(denied, Err(Error::Forbidden(_))));
+		let denied = child.finish::<()>(Err(Error::Forbidden)).await;
+		assert!(matches!(denied, Err(Error::Forbidden)));
 		assert!(owner.tx.distribution().held());
 	})
 	.await;

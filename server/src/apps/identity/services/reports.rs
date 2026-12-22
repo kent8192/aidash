@@ -31,7 +31,7 @@ pub async fn provide(#[inject] runtime: Federation) -> ReportsService {
 impl ReportsService {
 	pub(crate) fn for_actor(&self, actor: Actor) -> Result<ScopedReportReader> {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden(ForbiddenReason::PolicyDenied));
+			return Err(Error::ForbiddenBecause(ForbiddenReason::PolicyDenied));
 		};
 		Ok(ScopedReportReader {
 			runtime: self.runtime.clone(),

@@ -264,9 +264,7 @@ async fn system_document(
 			&reference.id,
 			&reference.version,
 		)?
-		.ok_or(crate::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?,
+		.ok_or(crate::Error::Forbidden)?,
 	};
 	if let Some(stored) = access.state_definition(reference) {
 		stored?;

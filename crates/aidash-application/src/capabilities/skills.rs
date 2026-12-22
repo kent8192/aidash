@@ -38,9 +38,7 @@ pub fn pinned_context_reserve(pinned: &[Pinned]) -> Result<usize> {
 				.files
 				.iter()
 				.find(|file| file.path == "SKILL.md")
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+				.ok_or(Error::Forbidden)?;
 			// Older pinned records lack the exact length. Six escaped JSON bytes
 			// per source byte safely bounds all valid UTF-8 instruction text.
 			let instruction_len = skill.instruction_json_len.unwrap_or_else(|| {
@@ -97,9 +95,7 @@ pub async fn pin(
 			let at = files
 				.iter()
 				.position(|f| f.path == "SKILL.md")
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+				.ok_or(Error::Forbidden)?;
 			let instructions = files.remove(at);
 			if instructions.encoding.is_some() {
 				return Err(Error::Invalid("SKILL_INSTRUCTIONS_REQUIRE_UTF8".into()));
@@ -141,9 +137,7 @@ pub async fn pin(
 			};
 			if file.path == "SKILL.md" {
 				instruction_json_len = Some(escaped_instruction_len(
-					std::str::from_utf8(&bytes).map_err(|_| {
-						Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-					})?,
+					std::str::from_utf8(&bytes).map_err(|_| Error::Forbidden)?,
 				)?);
 			}
 			let (id, digest) = scope.put_skill(area.id, &bytes).await?;
@@ -476,18 +470,13 @@ pub async fn context_items(
 		};
 		text.push('\n');
 		if skill.loaded {
-			let file =
-				skill
-					.files
-					.iter()
-					.find(|f| f.path == "SKILL.md")
-					.ok_or(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					))?;
+			let file = skill
+				.files
+				.iter()
+				.find(|f| f.path == "SKILL.md")
+				.ok_or(Error::Forbidden)?;
 			let bytes = scope.read_skill_file(file).await?;
-			text.push_str(std::str::from_utf8(&bytes).map_err(|_| {
-				Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-			})?);
+			text.push_str(std::str::from_utf8(&bytes).map_err(|_| Error::Forbidden)?);
 			text.push('\n');
 		}
 		items.push(ContextItem {
@@ -579,11 +568,8 @@ async fn instructions(scope: &mut dyn SkillScope, skill: &Pinned) -> Result<Stri
 		.files
 		.iter()
 		.find(|file| file.path == "SKILL.md")
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
-	String::from_utf8(scope.read_skill_file(file).await?)
-		.map_err(|_| Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified))
+		.ok_or(Error::Forbidden)?;
+	String::from_utf8(scope.read_skill_file(file).await?).map_err(|_| Error::Forbidden)
 }
 
 /// Pinned direct Skills as Discoverable capabilities of a `deferred@1` Run.

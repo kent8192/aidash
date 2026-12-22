@@ -622,9 +622,7 @@ pub trait ExecutionHome: Send + Sync {
 		_offset: usize,
 		_maximum: usize,
 	) -> Result<Value> {
-		Err(crate::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(crate::Error::Forbidden)
 	}
 	/// The Thread view the model's observe tool reads: every event.
 	async fn observation(&self, offset: usize, limit: usize) -> Result<Value>;
@@ -916,9 +914,7 @@ pub trait ExecutionEnvironment: Send + Sync {
 		_run: &Run,
 		_sources: &[aidash_domain::memory::Evidence],
 	) -> Result<Value> {
-		Err(crate::Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))
+		Err(crate::Error::Forbidden)
 	}
 	/// Pending deletion notices under the Run's current Home authority.
 	async fn memory_deletion_notices(

@@ -55,9 +55,7 @@ pub(crate) async fn reserve(
 				.iter()
 				.find(|provider| provider.entry == *reference)
 		})
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	let input = Input {
 		usage: Usage {
 			operation_id: origin.operation.id,
@@ -107,9 +105,7 @@ pub(crate) async fn reserve(
 			..
 		} = &description.semantic
 		else {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		};
 		verify_receipts(execution_lineage, &receipts, &input.usage)?;
 		let home =

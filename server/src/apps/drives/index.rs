@@ -786,9 +786,7 @@ impl Embedding<'_> {
 				// the remaining files, a lost reply or a person's decision.
 				let access = if let IndexWork::Personal(request) = work {
 					let Some((access, node)) = consent::requester(store, request).await? else {
-						return Err(aidash_application::Error::Forbidden(
-							aidash_domain::settlement::ForbiddenReason::Unspecified,
-						));
+						return Err(aidash_application::Error::Forbidden);
 					};
 					if Some(node.as_str()) != expected_node {
 						return access
@@ -1196,7 +1194,7 @@ async fn ranked_hits(
 		let node = aidash_domain::nodes::NodeName::parse(&drive.node)?;
 		let grant = match db::grant(access, &node).await {
 			Ok(grant) if grant.authority().reads(drive.closed, "") => grant,
-			Ok(_) | Err(Error::NotFound(_) | Error::Forbidden(_)) => continue,
+			Ok(_) | Err(Error::NotFound(_) | Error::Forbidden) => continue,
 			Err(error) => return Err(error),
 		};
 		let mut query = db::snapshot(&drive, &tenant, drive.head)?;

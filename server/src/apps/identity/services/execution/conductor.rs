@@ -168,7 +168,7 @@ pub(crate) async fn playbook_document(
 	)
 	.await
 	.map_err(|error| match error {
-		Error::Forbidden(_) | Error::NotFound(_) => Error::Invalid(format!(
+		Error::Forbidden | Error::NotFound(_) => Error::Invalid(format!(
 			"The Playbook {}@{} is not approved on this Node.",
 			reference.id, reference.version
 		)),
@@ -317,15 +317,11 @@ pub(super) async fn recipient_subjects(access: &mut Access, run: Uuid) -> Result
 	)
 	.fetch_optional(&mut **access.tx)
 	.await?
-	.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	.ok_or(Error::Forbidden)?;
 	let owner: String = row.try_get("root_subject")?;
 	let credential: Uuid = row.try_get("credential_id")?;
 	if owner != access.identity.subject || credential != access.identity.credential_id {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	row.try_get("subject_chain")
 }
@@ -363,7 +359,7 @@ async fn check_handoff_visibility(
 	let sender_thread_visible = view.decide(&source_thread, "thread.read").await?;
 	let visible = if sender_thread_visible {
 		match view.run_reads_visible(source.id).await {
-			Err(Error::Forbidden(_)) => false,
+			Err(Error::Forbidden) => false,
 			other => other?,
 		}
 	} else {
@@ -374,7 +370,7 @@ async fn check_handoff_visibility(
 	}
 	if let unavailable @ Error::NodeUnreachable { .. } = view.named_since(
 		mark,
-		Error::Forbidden(aidash_domain::settlement::ForbiddenReason::PolicyDenied),
+		Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
 	) {
 		return Err(unavailable);
 	}
@@ -419,7 +415,7 @@ async fn memory_source(
 		MemoryCause::Thread(thread) => {
 			let visible = match access.thread(thread).await {
 				Ok(resource) => access.decide(&resource, "thread.read").await?,
-				Err(Error::Forbidden(_) | Error::NotFound(_)) => false,
+				Err(Error::Forbidden | Error::NotFound(_)) => false,
 				Err(error) => return Err(error),
 			};
 			if visible {
@@ -474,7 +470,7 @@ async fn check(
 						Ok(_)
 						| Err(
 							Error::NotFound(_)
-							| Error::Forbidden(_)
+							| Error::Forbidden
 							| Error::AuthorityRefused(_)
 							| Error::Refused(_),
 						) => None,
@@ -532,7 +528,7 @@ async fn check(
 						Ok(_) => {}
 						Err(
 							Error::NotFound(_)
-							| Error::Forbidden(_)
+							| Error::Forbidden
 							| Error::AuthorityRefused(_)
 							| Error::Refused(_),
 						) => {
@@ -560,7 +556,7 @@ async fn check(
 					{
 						match e {
 							Error::TaskModel(_)
-							| Error::Forbidden(_)
+							| Error::Forbidden
 							| Error::Refused(_)
 							| Error::NotFound(_)
 							| Error::AuthorityRefused(_) => issue(
@@ -631,7 +627,7 @@ async fn check(
 						Ok(entry) => Some(EntityRef::from(&entry)),
 						Err(
 							Error::NotFound(_)
-							| Error::Forbidden(_)
+							| Error::Forbidden
 							| Error::AuthorityRefused(_)
 							| Error::Refused(_),
 						) => None,
@@ -746,9 +742,7 @@ pub(crate) async fn set_participant_mode(
 	mode: aidash_domain::approval_rules::ApprovalMode,
 ) -> Result<()> {
 	use crate::apps::identity::repositories::approval_preferences;
-	let state = saved(access, root).await?.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let state = saved(access, root).await?.ok_or(Error::Forbidden)?;
 	let mut threads = std::collections::BTreeSet::new();
 	if state.runtime.members.is_empty() {
 		if let Some(subnode) = state.subnode {
@@ -870,9 +864,7 @@ impl WorkerAuthority {
 		let root =
 			crate::apps::workspaces::repositories::conducted::received_root(access, admission)
 				.await?
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+				.ok_or(Error::Forbidden)?;
 		access.require_thread(root.thread_id, "thread.read").await?;
 		Ok(root)
 	}
@@ -918,9 +910,7 @@ impl WorkerAuthority {
 				access.rollback_attempt().await?;
 				let (fresh, _) = crate::authorization::peer::admission::worker_lease(f, run)
 					.await?
-					.ok_or(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					))?;
+					.ok_or(Error::Forbidden)?;
 				*access = fresh;
 				return result.map(|_| ());
 			}
@@ -941,9 +931,7 @@ impl WorkerAuthority {
 		let (fresh, _) = crate::authorization::peer::admission::worker_lease(f, run)
 			.await
 			.map_err(super::authority_gone_after_effect)?
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(Error::Forbidden)?;
 		*access = fresh;
 		Ok(())
 	}
@@ -954,9 +942,7 @@ impl WorkerAuthority {
 		id: Uuid,
 	) -> Result<Option<String>> {
 		if run.agent_id != aidash_domain::tool::conductor::ID {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let mut access = self.access.write().await;
 		let task = goals::task(&mut **access.tx, id, false).await?;
@@ -990,9 +976,7 @@ impl WorkerAuthority {
 			&& (run.agent_id != aidash_domain::tool::conductor::ID
 				|| !aidash_domain::tool::conductor::supports_version(&run.agent_version))
 		{
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		if participant && let Some(paths) = input.get("files") {
 			if !matches!(op, "ask" | "pass" | "work_return" | "write_note")
@@ -1042,18 +1026,14 @@ impl WorkerAuthority {
 				run
 			} else {
 				if !aidash_domain::tool::conductor::TEAM_TOOLS.contains(&op) {
-					return Err(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					));
+					return Err(Error::Forbidden);
 				}
 				let root = crate::apps::workspaces::repositories::conducted::received_root(
 					&mut access,
 					run.id,
 				)
 				.await?
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?;
+				.ok_or(Error::Forbidden)?;
 				received = {
 					let mut copy = run.clone();
 					copy.task_id = root.id;
@@ -1118,9 +1098,7 @@ impl WorkerAuthority {
 		)?;
 		let mut failed_dispatches = Vec::new();
 		for dispatch in dispatches {
-			let node = dispatch["node"].as_str().ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			let node = dispatch["node"].as_str().ok_or(Error::Forbidden)?;
 			let model: Option<TaskModel> = serde_json::from_value(dispatch["model"].clone())?;
 			let agent = dispatch
 				.get("agent")
@@ -1141,9 +1119,7 @@ impl WorkerAuthority {
 						.await?;
 					let access = super::access_for_run(&f.store, &conductor.metadata(), true)
 						.await?
-						.ok_or(Error::Forbidden(
-							aidash_domain::settlement::ForbiddenReason::Unspecified,
-						))?;
+						.ok_or(Error::Forbidden)?;
 					let authority = WorkerAuthority {
 						access: std::sync::Arc::new(tokio::sync::RwLock::new(access)),
 						remote: None,
@@ -1198,9 +1174,7 @@ impl WorkerAuthority {
 					crate::authorization::peer::admission::worker_lease(f, &run.metadata())
 						.await
 						.map_err(super::authority_gone_after_effect)?
-						.ok_or(Error::Forbidden(
-							aidash_domain::settlement::ForbiddenReason::Unspecified,
-						))?;
+						.ok_or(Error::Forbidden)?;
 				*lease = fresh;
 				result?;
 			}
@@ -1261,9 +1235,7 @@ pub(super) async fn invoke(
 				.iter()
 				.any(|subject| subject == &access.identity.subject))
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	access.require(&thread, "thread.read").await?;
 	let read_only = matches!(op, "topology_check" | "task_plan_read" | "queue_wave_read");
@@ -1275,9 +1247,7 @@ pub(super) async fn invoke(
 		|| task.parent_id.is_some()
 		|| task.status != aidash_domain::TaskStatus::Running
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	if op == "playbook_draft" {
 		return plan::authoring::complete(access, f, run, input).await;
@@ -1640,9 +1610,9 @@ pub(crate) async fn handoff_document(
 		Handoff::Duty {
 			script: Some(_), ..
 		} => {
-			let mut state = saved(access, run.thread_id).await?.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			let mut state = saved(access, run.thread_id)
+				.await?
+				.ok_or(Error::Forbidden)?;
 			return teams::start_script(access, f, &mut state, run, task, key).await;
 		}
 	};
@@ -1718,9 +1688,7 @@ async fn team_operation(
 			access,
 			run,
 			question,
-			input["instruction"].as_str().ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?,
+			input["instruction"].as_str().ok_or(Error::Forbidden)?,
 			None,
 		)
 		.await?;

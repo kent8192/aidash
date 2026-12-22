@@ -140,9 +140,9 @@ pub(super) async fn erase(
 		}
 	}
 	for id in impact.seen {
-		let unit = units::load(lease, id, true).await?.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let unit = units::load(lease, id, true)
+			.await?
+			.ok_or(Error::Forbidden)?;
 		// Keep an independently corrected current body. All old quoted history
 		// and vector generations are erased, even when their latest lineage changed.
 		let withdrawn = unit.deleted
@@ -156,7 +156,7 @@ pub(super) async fn erase(
 			.await
 			{
 				Ok(()) => false,
-				Err(Error::Forbidden(_) | Error::Conflict(_)) => true,
+				Err(Error::Forbidden | Error::Conflict(_)) => true,
 				Err(error) => return Err(error),
 			};
 		if withdrawn {
@@ -317,7 +317,7 @@ async fn discover(
 				Ok(()) => continue,
 				// A replacement policy can make a pending candidate's old Run
 				// support oversized or otherwise unprovable. Erase its quotation.
-				Err(Error::Forbidden(_) | Error::Conflict(_) | Error::Invalid(_)) => {}
+				Err(Error::Forbidden | Error::Conflict(_) | Error::Invalid(_)) => {}
 				Err(error) => return Err(error),
 			}
 			impact.banks.insert(row.try_get("bank_id")?);

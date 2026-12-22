@@ -228,9 +228,7 @@ impl DashboardExecutionOrigin {
 			return Ok(None);
 		};
 		if tenant != mapping_tenant || subject != mapping_subject {
-			return Err(crate::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(crate::Error::Forbidden);
 		}
 		Ok(Some((
 			Self::build()
@@ -264,16 +262,12 @@ impl DashboardExecutionOrigin {
 			.suspension_epoch
 			.map(u64::try_from)
 			.transpose()
-			.map_err(|_| {
-				crate::Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-			})?;
+			.map_err(|_| crate::Error::Forbidden)?;
 		let source_epoch = origin
 			.source_disable_epoch
 			.map(u64::try_from)
 			.transpose()
-			.map_err(|_| {
-				crate::Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-			})?;
+			.map_err(|_| crate::Error::Forbidden)?;
 		let binding = aidash_domain::accounts::DurableOrigin {
 			identity_id: origin.identity_id(),
 			account_id: origin.account_id,
@@ -308,13 +302,9 @@ impl DashboardExecutionOrigin {
 		let session = identity
 			.http_session
 			.as_ref()
-			.ok_or(crate::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(crate::Error::Forbidden)?;
 		if session.identity_id != origin.identity_id() {
-			return Err(crate::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(crate::Error::Forbidden);
 		}
 		authority
 			.validate_interactive(
@@ -450,16 +440,12 @@ impl DashboardExecutionOrigin {
 			.suspension_epoch
 			.map(i64::try_from)
 			.transpose()
-			.map_err(|_| {
-				crate::Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-			})?;
+			.map_err(|_| crate::Error::Forbidden)?;
 		let source_epoch = fresh
 			.source_disable_epoch
 			.map(i64::try_from)
 			.transpose()
-			.map_err(|_| {
-				crate::Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-			})?;
+			.map_err(|_| crate::Error::Forbidden)?;
 		let query = Query::update()
 			.table(Alias::new("dashboard_execution_origins"))
 			.value(Alias::new("account_id"), fresh.account_id)
@@ -491,16 +477,12 @@ impl DashboardExecutionOrigin {
 				.suspension_epoch
 				.map(u64::try_from)
 				.transpose()
-				.map_err(|_| {
-					crate::Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-				})?,
+				.map_err(|_| crate::Error::Forbidden)?,
 			source_disable_epoch: origin
 				.source_disable_epoch
 				.map(u64::try_from)
 				.transpose()
-				.map_err(|_| {
-					crate::Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-				})?,
+				.map_err(|_| crate::Error::Forbidden)?,
 		};
 		authority
 			.resume_suspended_origin(&bound, epoch)
@@ -534,9 +516,7 @@ impl DashboardExecutionOrigin {
 			return Ok(None);
 		};
 		if original.tenant != mapping.tenant || original.root_subject != mapping.subject {
-			return Err(crate::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(crate::Error::Forbidden);
 		}
 		Ok(Some(SubjectIdentity {
 			http_session: None,

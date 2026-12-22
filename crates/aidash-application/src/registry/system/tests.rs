@@ -520,7 +520,7 @@ fn the_builtin_approval_judge_is_refused_as_a_registry_definition() {
 	// No Tenant publishes or replaces an `aidash.` definition.
 	assert!(matches!(
 		reject_owner_definition(&entry),
-		Err(crate::Error::Forbidden(_))
+		Err(crate::Error::Forbidden)
 	));
 	assert!(!is_builtin(&entry));
 
@@ -1330,9 +1330,7 @@ impl CoreToolCatalog for PackageContracts {
 		if descriptor.provider.starts_with(self.0) {
 			Ok(())
 		} else {
-			Err(crate::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(crate::Error::Forbidden)
 		}
 	}
 }

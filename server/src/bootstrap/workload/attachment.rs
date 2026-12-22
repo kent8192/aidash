@@ -38,9 +38,7 @@ impl Attacher {
 		if cell == "default" {
 			return Ok(server);
 		}
-		let slot = self.cells.get(cell).ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let slot = self.cells.get(cell).ok_or(Error::Forbidden)?;
 		slot.get_or_try_init(|| async {
 			let pools = server.cells.named(cell).await?;
 			let mut store =
@@ -69,9 +67,7 @@ impl Attacher {
 		use crate::database::cells::{Data, resolve, verify_active};
 		let placement = resolve(&self.federation.store.pool, tenant, Data::Node(node)).await?;
 		if placement.cell != certified {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let Some(home) = placement.home else {
 			return Ok(None);
@@ -122,7 +118,7 @@ impl Attacher {
 		.await;
 		match result {
 			Ok(call) => self.forwarder.send(request, call).await,
-			Err(Error::Unauthorized | Error::Forbidden(_) | Error::NotFound(_)) => denied(),
+			Err(Error::Unauthorized | Error::Forbidden | Error::NotFound(_)) => denied(),
 			Err(Error::Invalid(code)) if code == "secret_unavailable" => {
 				refused(StatusCode::FAILED_DEPENDENCY, "secret_unavailable")
 			}
@@ -177,13 +173,9 @@ async fn acceptor(material: &Path) -> Result<TlsAcceptor> {
 	let (_, binding) = certs
 		.first()
 		.and_then(|c| identity(c.as_ref()))
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	if !binding.is_some_and(|binding| binding.workload() == Workload::Server) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let mut roots = RootCertStore::empty();
 	for cert in CertificateDer::pem_slice_iter(&trust) {

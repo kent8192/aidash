@@ -169,7 +169,7 @@ fn context_and_upstream_and_list_mappers_preserve_origins() {
 		BoundaryFailure::Tool(ToolFailureCode::Timeout)
 	);
 	assert_eq!(
-		map_application_error(&Error::Forbidden(ForbiddenReason::ReadRecheckFailed)),
+		map_application_error(&Error::ForbiddenBecause(ForbiddenReason::ReadRecheckFailed)),
 		BoundaryFailure::Authority(ForbiddenReason::ReadRecheckFailed)
 	);
 	assert_eq!(
@@ -185,7 +185,7 @@ fn context_and_upstream_and_list_mappers_preserve_origins() {
 		BoundaryFailure::Context(ContextFailureCode::RecipientInputLimit)
 	);
 	assert_eq!(
-		Error::Forbidden(ForbiddenReason::ReadRecheckFailed).to_string(),
+		Error::ForbiddenBecause(ForbiddenReason::ReadRecheckFailed).to_string(),
 		"forbidden"
 	);
 }

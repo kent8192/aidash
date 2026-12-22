@@ -44,13 +44,9 @@ pub async fn execute(
 		let bound = scope
 			.binding(input.grant_id)
 			.await?
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(Error::Forbidden)?;
 		if bound.admission_id != input.admission_id {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let task = scope.task(bound.task_id).await?;
 		let attributes = scope.task_resource(&task).await?.attributes;
@@ -103,9 +99,7 @@ pub async fn execute(
 			)
 			.await?;
 		if !scope.live(input.grant_id).await? {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		return Ok(result);
 	}
@@ -134,17 +128,13 @@ pub async fn execute(
 	};
 	let result = match input.operation {
 		"mcp.connection_call" | "mcp.connection_list" => {
-			let call = connection_call.as_ref().ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			let call = connection_call.as_ref().ok_or(Error::Forbidden)?;
 			let list = input.operation == aidash_domain::identity::commands::connections::LIST;
 			scope
 				.apply(
 					context(),
 					Effect::Connection {
-						owner: connection_owner.as_ref().ok_or(Error::Forbidden(
-							aidash_domain::settlement::ForbiddenReason::Unspecified,
-						))?,
+						owner: connection_owner.as_ref().ok_or(Error::Forbidden)?,
 						call,
 						list,
 					},
@@ -239,9 +229,7 @@ pub async fn execute(
 				|| aidash_domain::capabilities::approvals::check_outbound_prompt(&request.prompt)
 					.is_err()
 			{
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			json!(request)
 		}
@@ -270,9 +258,7 @@ pub async fn execute(
 			if !child_eligible(&task, &child, &owner)
 				|| !scope.created_by_grant(input.grant_id, child.id).await?
 			{
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			scope
 				.apply(
@@ -383,18 +369,14 @@ pub async fn execute(
 		"thread_children" => {
 			let parent: Uuid = serde_json::from_value(data["parent_id"].clone())?;
 			if parent != task.id {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			scope.children(task.thread_id, parent).await?
 		}
 		"claim" => {
 			scope.require(&task_resource, "task.execute").await?;
 			if data["entry"] != json!(agent) {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			scope
 				.apply(
@@ -452,9 +434,7 @@ pub async fn execute(
 				|| child.created_by != owner
 				|| !scope.created_by_grant(input.grant_id, child.id).await?
 			{
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			let resource = scope.task_resource(&child).await?;
 			scope.require(&resource, "task.delegate").await?;
@@ -558,16 +538,12 @@ pub async fn execute(
 			scope.require(&resource, "task.create").await?;
 			let new: NewTask = serde_json::from_value(data["task"].clone())?;
 			if new.parent_id != Some(task.id) {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			for id in &new.dependencies {
 				let dependency = scope.task(*id).await?;
 				if dependency.thread_id != task.thread_id {
-					return Err(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					));
+					return Err(Error::Forbidden);
 				}
 			}
 			let result = scope
@@ -580,17 +556,13 @@ pub async fn execute(
 			let id: Uuid = serde_json::from_value(data["task_id"].clone())?;
 			let child = scope.task(id).await?;
 			if !child_eligible(&task, &child, &owner) {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			let created = scope.created_by_grant(input.grant_id, child.id).await?;
 			// Another Node is reached through [`onward`] and a Remote Grant of the
 			// Home's own, never inside this lease.
 			if !created || field(data, "node_id")? != scope.local_node() {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			let agent: EntityRef = serde_json::from_value(data["agent"].clone())?;
 			scope
@@ -677,9 +649,7 @@ pub async fn execute(
 		"event" => {
 			let (kind, detail) =
 				audit_event(data, input.admission_id).map_err(|error| match error {
-					AuditError::Unbound => {
-						Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-					}
+					AuditError::Unbound => Error::Forbidden,
 					AuditError::Invalid(error) => error.into(),
 				})?;
 			scope.apply(context(), Effect::Event {kind, data:json!({"task_id":task.id,"grant_id":input.grant_id,"remote_run_id":input.admission_id,"detail":detail})}).await?;
@@ -707,9 +677,7 @@ pub async fn execute(
 			.await?;
 	}
 	if !scope.live(input.grant_id).await? {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok(result)
 }
@@ -807,15 +775,11 @@ pub async fn onward(
 	let id: Uuid = serde_json::from_value(data["task_id"].clone())?;
 	let child = scope.task(id).await?;
 	if !child_eligible(&task, &child, &owner) || !scope.created_by_grant(grant, child.id).await? {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let agent: EntityRef = serde_json::from_value(data["agent"].clone())?;
 	if !scope.live(grant).await? {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok(OnwardStep::HandOn(Onward {
 		task_model: delegated_model(data, &child)?,
@@ -873,16 +837,12 @@ pub async fn hand_on<R: HandOnRepository>(
 	onward: Onward,
 ) -> Result<Value> {
 	if chain.len() < 2 || chain.first().map(String::as_str) != Some(root) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let mut scope = repository.begin(&chain).await?;
 	let checked = async {
 		if !scope.live(grant).await? {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let child = scope.task_read(onward.child).await?;
 		let resource = scope.task_resource(&child).await?;
@@ -978,9 +938,7 @@ async fn require_abandonment(
 	for id in ids {
 		let child = scope.task(*id).await?;
 		if child.thread_id != parent.thread_id || child.parent_id != Some(parent.id) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let resource = scope.task_resource(&child).await?;
 		scope.require(&resource, "task.abandon").await?;

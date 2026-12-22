@@ -327,9 +327,7 @@ pub(crate) async fn require_live_locked(
 		.build(PostgresQueryBuilder);
 	tx.fetch_optional(&sql, convert_values(values))
 		.await?
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	Ok(())
 }
 
@@ -534,9 +532,7 @@ pub(crate) async fn require_live(
 	name: &str,
 ) -> Result<()> {
 	if !is_live(tx, tenant, name).await? {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok(())
 }

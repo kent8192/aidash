@@ -521,7 +521,7 @@ async fn verify_recipient_permissions(
 			reader.finish_borrow().await?;
 			return check;
 		}
-		Ok(None) | Err(Error::Forbidden(_) | Error::NotFound(_)) => {}
+		Ok(None) | Err(Error::Forbidden | Error::NotFound(_)) => {}
 		Err(err) => return Err(err),
 	}
 	Ok(Some(if has_execution_grant(&mut **tx, run.id).await? {
@@ -2851,7 +2851,7 @@ mod tests {
 		let resource = reader.thread(thread).await.unwrap();
 		assert!(matches!(
 			reader.require(&resource, "thread.events").await,
-			Err(Error::Forbidden(_))
+			Err(Error::Forbidden)
 		));
 		// Abandon the proof before its normal finish_borrow boundary.
 		drop(reader);

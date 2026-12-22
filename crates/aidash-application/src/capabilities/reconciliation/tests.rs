@@ -137,9 +137,7 @@ impl Repository {
 			&& boundary == name
 		{
 			if *forbidden {
-				Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))
+				Err(Error::Forbidden)
 			} else {
 				Err(Error::Internal(format!("fault:{name}")))
 			}

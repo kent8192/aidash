@@ -212,7 +212,7 @@ async fn settlement_record_persists_with_rls_and_idempotent_replay_and_ack(
 
 #[test]
 fn boundary_failure_disclosure_and_forbidden_http_body_preserve_adr_0120() {
-	let app_err = aidash_application::Error::Forbidden(ForbiddenReason::ReadRecheckFailed);
+	let app_err = aidash_application::Error::ForbiddenBecause(ForbiddenReason::ReadRecheckFailed);
 	assert_eq!(app_err.to_string(), "forbidden");
 	let mapped = map_application_error(&app_err);
 	assert_eq!(
@@ -342,7 +342,9 @@ async fn prose_free_technical_retry_under_same_goal_and_guardrails(
 	.await;
 	assert!(matches!(
 		unauth,
-		Err(crate::Error::Forbidden(ForbiddenReason::PolicyDenied))
+		Err(crate::Error::ForbiddenBecause(
+			ForbiddenReason::PolicyDenied
+		))
 	));
 	tx.rollback().await.unwrap();
 

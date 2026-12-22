@@ -7,9 +7,7 @@ use aidash_domain::marketplace::definitions::{
 use aidash_domain::marketplace::*;
 use std::collections::BTreeSet;
 pub async fn load(scope: &mut dyn DistributionScope, key: &str, action: &str) -> Result<Version> {
-	let version: Version = scope.version(key).await?.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let version: Version = scope.version(key).await?.ok_or(Error::Forbidden)?;
 	scope.operation(
 		action,
 		serde_json::json!({"key":key,"repository":version.repository,"owner_tenant":version.owner_tenant,"package_id":version.package_id,"version":version.version,"digest":version.digest}),
@@ -29,45 +27,36 @@ pub async fn consent(
 	recipients: &BTreeSet<String>,
 ) -> Result<()> {
 	if edges.len() > 128 {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	for edge in edges {
-		let source: Version = scope.version(&edge.source).await?.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let source: Version = scope.version(&edge.source).await?.ok_or(Error::Forbidden)?;
 		// Source owners do not need their own onward permission, but an ancestor
 		// owned by a different tenant always remains a live dependency.
 		if source.owner_tenant == edge.redistributor {
 			continue;
 		}
 		if edge.grant == SourceGrant::Audience {
-			let audience: Audience = scope.audience(&edge.source).await?.ok_or(
-				Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified),
-			)?;
+			let audience: Audience = scope
+				.audience(&edge.source)
+				.await?
+				.ok_or(Error::Forbidden)?;
 			scope.authority(format!("audience:{}", edge.source), audience.revision);
 			if !audience.tenants.contains(&edge.redistributor) {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			continue;
 		}
 		let grant: Audience = scope
 			.consent(&key(&(&edge.source, &edge.redistributor)))
 			.await?
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(Error::Forbidden)?;
 		scope.authority(
 			format!("consent:{}:{}", edge.source, edge.redistributor),
 			grant.revision,
 		);
 		if !recipients.is_subset(&grant.tenants) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 	}
 	Ok(())
@@ -78,14 +67,13 @@ pub async fn distributed(
 	version: &Version,
 	recipient: &str,
 ) -> Result<()> {
-	let audience: Audience = scope.audience(&version.key).await?.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let audience: Audience = scope
+		.audience(&version.key)
+		.await?
+		.ok_or(Error::Forbidden)?;
 	scope.authority(format!("audience:{}", version.key), audience.revision);
 	if !audience.tenants.contains(recipient) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	consent(
 		scope,
@@ -106,9 +94,7 @@ pub async fn readable(scope: &mut dyn DistributionScope, root: &Version, node: &
 			continue;
 		}
 		if seen.len() > 128 {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let package = manifest(&version)?;
 		definitions::private_context(scope, &package.entity).await?;
@@ -139,13 +125,11 @@ pub async fn readable(scope: &mut dyn DistributionScope, root: &Version, node: &
 					{
 						continue;
 					}
-					Ok(_) | Err(Error::Forbidden(_)) => {}
+					Ok(_) | Err(Error::Forbidden) => {}
 					Err(error) => return Err(error),
 				}
 			}
-			let package = dep.package.as_ref().ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			let package = dep.package.as_ref().ok_or(Error::Forbidden)?;
 			queue.push(load(scope, package, "marketplace.read").await?);
 		}
 	}
@@ -163,7 +147,7 @@ pub async fn summary(
 	let can_read = scope.decide(&resource, "marketplace.read").await?
 		&& match readable(scope, version, node).await {
 			Ok(()) => true,
-			Err(Error::Forbidden(_)) => false,
+			Err(Error::Forbidden) => false,
 			Err(e) => return Err(e),
 		};
 	if can_read {
@@ -216,9 +200,7 @@ pub async fn detail(scope: &mut dyn DistributionScope, key: &str, node: &str) ->
 	let version = load(scope, key, "marketplace.read").await?;
 	readable(scope, &version, node).await?;
 	let summary = summary(scope, &version, node).await?;
-	let mut audience: Audience = scope.audience(key).await?.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let mut audience: Audience = scope.audience(key).await?.ok_or(Error::Forbidden)?;
 	if !summary.actions.iter().any(|a| a == "share") {
 		audience.tenants.retain(|t| t == scope.tenant());
 	}

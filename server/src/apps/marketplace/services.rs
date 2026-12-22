@@ -40,11 +40,7 @@ pub(crate) async fn registry_response(
 	use crate::{Error, authorization::access::Access};
 	if entries.iter().all(|entry| entry.installation.is_none()) {
 		return if single {
-			Ok(
-				Response::ok().with_json(&entries.into_iter().next().ok_or(
-					Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified),
-				)?)?,
-			)
+			Ok(Response::ok().with_json(&entries.into_iter().next().ok_or(Error::Forbidden)?)?)
 		} else {
 			Ok(Response::ok().with_json(&entries)?)
 		};
@@ -60,9 +56,9 @@ pub(crate) async fn registry_response(
 		)
 		.await?;
 		if single {
-			Ok(serde_json::to_value(output.into_iter().next().ok_or(
-				Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified),
-			)?)?)
+			Ok(serde_json::to_value(
+				output.into_iter().next().ok_or(Error::Forbidden)?,
+			)?)
 		} else {
 			Ok(serde_json::to_value(output)?)
 		}

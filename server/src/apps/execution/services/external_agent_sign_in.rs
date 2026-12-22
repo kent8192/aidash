@@ -35,9 +35,7 @@ async fn authorize_request(
 	request_id: Uuid,
 ) -> Result<ExternalAgentSignInFacts> {
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	};
 	let mut access = Access::begin(&runtime.store, &identity).await?;
 	let result = async {
@@ -56,9 +54,7 @@ async fn authorize_request(
 			.as_deref()
 			!= Some(identity.subject.as_str())
 		{
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		if row.response.is_some() {
 			return Err(Error::Conflict("EXTERNAL_AGENT_SIGN_IN_ANSWERED".into()));
@@ -69,9 +65,7 @@ async fn authorize_request(
 		let facts = human_interaction::external_agent_sign_in(&row.prompt)?;
 		require_sign_in_allowed(facts.harness, runtime.store.offering)?;
 		if facts.run_id != row.run_id.to_string() {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		let operation = CoreOperations::objects()
 			.filter(CoreOperations::field_id().eq(facts.external_agent_operation))

@@ -28,9 +28,7 @@ impl Authority for Online {
 		session: Uuid,
 	) -> aidash_application::Result<()> {
 		if identity != self.current.lock().unwrap().identity_id || session != self.session {
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		}
 		self.validate_origin(identity).await
 	}
@@ -39,9 +37,7 @@ impl Authority for Online {
 			return Err(aidash_application::Error::IdentityStatusUnavailable);
 		}
 		if identity != self.current.lock().unwrap().identity_id {
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		}
 		Ok(())
 	}
@@ -55,9 +51,7 @@ impl Authority for Online {
 	) -> aidash_application::Result<()> {
 		self.validate_origin(origin.identity_id).await?;
 		if *origin != *self.current.lock().unwrap() {
-			return Err(aidash_application::Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(aidash_application::Error::Forbidden);
 		}
 		Ok(())
 	}
@@ -237,7 +231,7 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 			aidash_application::ports::accounts::Recheck::Online
 		)
 		.await,
-		Err(crate::Error::Forbidden(_))
+		Err(crate::Error::Forbidden)
 	));
 	let mut identity = SubjectIdentity {
 		http_session: None,
@@ -247,7 +241,7 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 	};
 	assert!(matches!(
 		DashboardExecutionOrigin::renew_manual(&mut *tx, run, &identity, Some(&policy)).await,
-		Err(crate::Error::Forbidden(_))
+		Err(crate::Error::Forbidden)
 	));
 	identity.http_session = Some(crate::authorization::identity::HttpSession {
 		recheck: aidash_application::ports::accounts::Recheck::Online,
@@ -260,7 +254,7 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 	});
 	assert!(matches!(
 		DashboardExecutionOrigin::renew_manual(&mut *tx, run, &identity, Some(&policy)).await,
-		Err(crate::Error::Forbidden(_))
+		Err(crate::Error::Forbidden)
 	));
 	identity.http_session.as_mut().unwrap().identity_id = source;
 	DashboardExecutionOrigin::renew_manual(&mut *tx, run, &identity, Some(&policy))
@@ -283,7 +277,7 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 			aidash_application::ports::accounts::Recheck::Online
 		)
 		.await,
-		Err(crate::Error::Forbidden(_))
+		Err(crate::Error::Forbidden)
 	));
 	tx.commit().await.unwrap();
 	let saved = database

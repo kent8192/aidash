@@ -17,9 +17,7 @@ use serde_json::json;
 fn same_tenant(principal: &Principal, tenant: &str) -> Result<()> {
 	match principal {
 		Principal::Subject { tenant: caller, .. } if caller == tenant => Ok(()),
-		_ => Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		)),
+		_ => Err(Error::Forbidden),
 	}
 }
 fn actor(principal: &Principal) -> &str {
@@ -44,9 +42,7 @@ pub async fn set(
 		.await?;
 	let result = async {
 		if !scope.decide(id, "generation.manage").await? {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		write_in(
 			scope.as_mut(),
@@ -208,9 +204,7 @@ async fn write_in(
 		// Activation clones the template unchanged and relies on this check.
 		for name in aidash_domain::tenant_secrets::definition_secret_names(&spec.template) {
 			if !scope.may_use_secret(&name).await? {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 		}
 		let snapshot = scope.bindings(&spec.template).await?;

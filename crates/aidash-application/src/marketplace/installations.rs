@@ -42,13 +42,9 @@ fn conflict() -> Error {
 }
 
 pub async fn owned(scope: &mut dyn InstallationRead, id: &str) -> Result<Installation> {
-	let install: Installation = scope.installation(id).await?.ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::Unspecified,
-	))?;
+	let install: Installation = scope.installation(id).await?.ok_or(Error::Forbidden)?;
 	if install.tenant != scope.tenant() {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	scope
 		.require(
@@ -127,9 +123,8 @@ pub(super) fn secret_assignments(revision: &Revision) -> Result<BTreeMap<String,
 	let package = manifest(&revision.source)?;
 	let mut assignments = BTreeMap::new();
 	if let Some(slot) = aidash_domain::tenant_secrets::definition_secret(&package.entity) {
-		let chosen = aidash_domain::tenant_secrets::definition_secret(&revision.entry).ok_or(
-			Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified),
-		)?;
+		let chosen = aidash_domain::tenant_secrets::definition_secret(&revision.entry)
+			.ok_or(Error::Forbidden)?;
 		assignments.insert(slot, chosen);
 	}
 	Ok(assignments)
@@ -198,9 +193,7 @@ async fn stage_dependencies(
 			continue;
 		}
 		if seen.len() > 128 {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		if source.key != root.key {
 			pending.push((source.clone(), true));
@@ -226,9 +219,7 @@ async fn stage_dependencies(
 			}
 			let child = distribution::load(scope, package, "marketplace.read").await?;
 			if child.kind != dep.kind || child.kind == aidash_domain::playbook::KIND {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			distribution::readable(scope, &child, node).await?;
 			pending.push((child, false));
@@ -420,9 +411,7 @@ async fn replay(
 			scope,
 			saved.result["installation"]
 				.as_str()
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				))?,
+				.ok_or(Error::Forbidden)?,
 			saved.result["revision"].as_i64(),
 			node,
 		)
@@ -474,13 +463,9 @@ pub async fn stage(
 		} = context.source
 		{
 			let original = manifest(source)?.entity;
-			let documents = scope.documents(&original).await?.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			let documents = scope.documents(&original).await?.ok_or(Error::Forbidden)?;
 			if digest != aidash_domain::registry::knowledge::digest(&documents) {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::Unspecified,
-				));
+				return Err(Error::Forbidden);
 			}
 			if aidash_domain::registry::knowledge::contains_images(&documents) {
 				return Err(Error::Invalid("private reference images cannot be copied; register a new version from the originals".into()));

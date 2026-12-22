@@ -176,7 +176,7 @@ async fn binding_mismatches_fail_before_task_reads(mut scope: Scope, #[case] cha
 	}
 	assert!(matches!(
 		prepare(&mut scope, input(&data)).await,
-		Err(Error::Forbidden(_))
+		Err(Error::Forbidden)
 	));
 	assert_eq!(scope.calls, vec!["binding"]);
 }
@@ -196,7 +196,7 @@ async fn fresh_mutations_cannot_replace_an_owner_or_change_terminal_tasks(
 	}
 	let result = prepare(&mut scope, input(&data)).await;
 	if change == "owner" {
-		assert!(matches!(result, Err(Error::Forbidden(_))));
+		assert!(matches!(result, Err(Error::Forbidden)));
 	} else {
 		assert!(
 			matches!(result,Err(Error::Conflict(message)) if message=="remote task is terminal")

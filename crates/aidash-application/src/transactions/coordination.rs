@@ -120,7 +120,7 @@ impl Coordinator {
 							error,
 							Error::Conflict(_)
 								| Error::Invalid(_) | Error::NotFound(_)
-								| Error::Forbidden(_) | Error::Unauthorized
+								| Error::Forbidden | Error::Unauthorized
 						) || (matches!(error, Error::TransactionPending)
 							&& self.repository.scoped(id).await?))
 					{

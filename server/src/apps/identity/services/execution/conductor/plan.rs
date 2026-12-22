@@ -586,9 +586,7 @@ pub(crate) async fn require_finished(tx: &mut dyn TransactionExecutor, thread: U
 		.fetch_one(&mut *tx)
 		.await?;
 		for (id, entry) in required {
-			let subnode = state.subnodes.get(id).copied().ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			let subnode = state.subnodes.get(id).copied().ok_or(Error::Forbidden)?;
 			let team = &teams[&subnode];
 			let producers = team
 				.runtime
@@ -708,9 +706,7 @@ async fn member_details(
 		.map(|(id, seat)| (*id, seat.clone(), None));
 	let mut details = Vec::new();
 	for (index, (id, agent, member_run_id)) in local.chain(nodes).enumerate() {
-		let (task, completion) = attempts.get(&id).ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let (task, completion) = attempts.get(&id).ok_or(Error::Forbidden)?;
 		let member_run = member_run_id.and_then(|rid| runs.get(&rid));
 		let read_threads: Vec<Uuid> = member_run
 			.map(|run| run.thread_id)
@@ -1180,7 +1176,7 @@ async fn project_with_status(
 			}
 			Ok(_) => {}
 			Err(
-				error @ (Error::Forbidden(_) | Error::NotFound(_) | Error::NodeUnreachable { .. }),
+				error @ (Error::Forbidden | Error::NotFound(_) | Error::NodeUnreachable { .. }),
 			) => {
 				access.begin_row();
 				if let RowVisibility::Unconfirmed(node) = access.classify_row(Err(error)).await? {
@@ -1573,9 +1569,13 @@ pub(super) async fn confirm(
 	let input: ConfirmationInput = serde_json::from_value(input)?;
 	aidash_domain::nonempty(&input.result, "Task result name")?;
 	let (mut state, teams) = read_with_teams(&mut **access.tx, run.thread_id).await?;
-	let entry = state.plan.entries.get(&input.task).ok_or(Error::Forbidden(
-		aidash_domain::settlement::ForbiddenReason::ThreadVisibilityDenied,
-	))?;
+	let entry = state
+		.plan
+		.entries
+		.get(&input.task)
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ThreadVisibilityDenied,
+		))?;
 	if entry.execution == Execution::Ready {
 		return Err(Error::Refused(
 			"Choose a result from a Task that has started.".into(),
@@ -1586,8 +1586,8 @@ pub(super) async fn confirm(
 		.subnodes
 		.get(&input.task)
 		.copied()
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::ThreadVisibilityDenied,
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ThreadVisibilityDenied,
 		))?;
 	let team = &teams[&subnode];
 	let local_result = message.run_id.is_some_and(|producer| {
@@ -1609,8 +1609,8 @@ pub(super) async fn confirm(
 		result_visible(access, run.thread_id, None, &message, &mut None).await?,
 		crate::authorization::access::RowVisibility::Visible
 	) {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::ThreadVisibilityDenied,
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ThreadVisibilityDenied,
 		));
 	}
 	if !state.results.iter().any(|record| {
@@ -1660,8 +1660,8 @@ pub(super) async fn confirm_exit(
 		.subnodes
 		.iter()
 		.find(|(_, id)| **id == subnode)
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::ThreadVisibilityDenied,
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ThreadVisibilityDenied,
 		))?;
 	let entry = &state.plan.entries[task];
 	if entry.retired.is_some() || entry.stop_reason.is_some() {
@@ -1818,8 +1818,8 @@ async fn evidence(
 				result_visible(access, root, None, &message, &mut None).await?,
 				crate::authorization::access::RowVisibility::Visible
 			) {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::ThreadVisibilityDenied,
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ThreadVisibilityDenied,
 			));
 		}
 		messages.push(message);
@@ -2146,8 +2146,8 @@ async fn apply_next_group(
 			let super::PlaybookChoice::Chosen(mut record) =
 				super::choice(access, run.thread_id).await?
 			else {
-				return Err(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::ThreadVisibilityDenied,
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ThreadVisibilityDenied,
 				));
 			};
 			record.reasons.extend(departure_reasons);
@@ -2403,8 +2403,8 @@ async fn apply_next_group(
 		if transition.admit.contains(id) && !pinned_inputs.is_empty() {
 			admitted_inputs.insert(id.clone(), pinned_inputs);
 		}
-		let mut topology = task.topology.clone().ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::PolicyDenied,
+		let mut topology = task.topology.clone().ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::PolicyDenied,
 		))?;
 		let previous = if let Some(subnode) = state.subnodes.get(id) {
 			Some(read_team(&mut **access.tx, *subnode).await?)
@@ -2534,8 +2534,8 @@ async fn apply_next_group(
 				run,
 				subnode,
 				&id,
-				entry.stop_reason.as_deref().ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::PolicyDenied,
+				entry.stop_reason.as_deref().ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
 				))?,
 			)
 			.await?;
@@ -2547,16 +2547,14 @@ async fn apply_next_group(
 	for (id, (mut document, team, messages, node_inputs, previous)) in checked {
 		access.context.clone_from(&root_context);
 		access.subjects.clone_from(&root_subjects);
-		let entry = state.plan.entries.get_mut(id).ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let entry = state.plan.entries.get_mut(id).ok_or(Error::Forbidden)?;
 		entry.task.topology = Some(document.clone());
 		let subnode = if let Some(subnode) = state.subnodes.get(id) {
 			teams::require_open_root(access, *subnode).await?;
 			crate::apps::workspaces::repositories::conducted::latest_root(access, *subnode)
 				.await?
-				.ok_or(Error::Forbidden(
-					aidash_domain::settlement::ForbiddenReason::ThreadVisibilityDenied,
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ThreadVisibilityDenied,
 				))?
 		} else {
 			create_subnode_thread(access, f, run, &entry.task).await?
@@ -3127,8 +3125,8 @@ pub(super) async fn observe(
 	let duty = duties::load(&mut **access.tx, &tenant, input.duty, true)
 		.await?
 		.filter(|duty| duty.requester == access.identity.subject && duty.halt.is_none())
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::ThreadVisibilityDenied,
+		.ok_or(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ThreadVisibilityDenied,
 		))?;
 	access.require_thread(duty.thread_id, "thread.read").await?;
 	if input.observation_only {
@@ -3139,9 +3137,7 @@ pub(super) async fn observe(
 			&access.journal_cache,
 		)
 		.await?;
-		let creator = duty.created_by_run_id.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let creator = duty.created_by_run_id.ok_or(Error::Forbidden)?;
 		let owned = teams.values().any(|team| {
 			team.runtime
 				.members

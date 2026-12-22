@@ -152,9 +152,7 @@ async fn duty_node(
 /// Duty's triggers; whoever sees the Duty sees them and its events.
 pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Result<Value> {
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	};
 	let mut access = Access::begin(&f.store, &identity).await?;
 	let tenant = access.identity.tenant.clone();
@@ -286,9 +284,7 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 			Operation::Redeliver(id, event_row_id) => {
 				let detail = app::detail(&mut scope, id).await?;
 				if detail.duty.requester != subject && !detail.may_administer {
-					return Err(Error::Forbidden(
-						aidash_domain::settlement::ForbiddenReason::Unspecified,
-					));
+					return Err(Error::Forbidden);
 				}
 				let Some(_) =
 					duty_repository::load(&mut *scope.access.tx, &tenant, detail.duty.id, true)
@@ -530,9 +526,7 @@ pub(crate) async fn receive_from_node(
 	{
 		// A Node of this Tenant names the subject it sends for, so the
 		// Tenant's policy decides.
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	let payload = events::node_event_payload(&admitted.sender, data)?;
 	let not_found = || Error::NotFound("trigger not found".into());
@@ -581,8 +575,7 @@ pub(crate) async fn receive_from_node(
 			match app::detail(&mut scope, trigger.duty_id).await {
 				Ok(_) => Ok(true),
 				Err(
-					aidash_application::Error::NotFound(_)
-					| aidash_application::Error::Forbidden(_),
+					aidash_application::Error::NotFound(_) | aidash_application::Error::Forbidden,
 				) => Ok(false),
 				Err(error) => Err(error.into()),
 			}
@@ -624,9 +617,7 @@ pub async fn notify(f: &Federation, run: &aidash_domain::Run, input: Value) -> R
 	let grant = crate::apps::identity::repositories::execution::Grants { store: &f.store }
 		.grant(run.id)
 		.await?
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	let person =
 		crate::apps::identity::repositories::oauth_connections::owner_of_run(&f.store, run)
 			.await?
@@ -730,9 +721,7 @@ async fn caller_access(f: &Federation, run: &aidash_domain::Run, verb: &str) -> 
 	let grant = crate::apps::identity::repositories::execution::Grants { store: &f.store }
 		.grant(run.id)
 		.await?
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	let person =
 		crate::apps::identity::repositories::oauth_connections::owner_of_run(&f.store, run)
 			.await?
@@ -1875,9 +1864,7 @@ pub async fn book(
 	let grant = crate::apps::identity::repositories::execution::Grants { store }
 		.grant(run.id)
 		.await?
-		.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		.ok_or(Error::Forbidden)?;
 	let person = crate::apps::identity::repositories::oauth_connections::owner_of_run(store, run)
 		.await?
 		.map(|owner| owner.subject)
@@ -1934,10 +1921,7 @@ mod tests {
 	/// (#1011).
 	#[rstest]
 	#[case(Error::Unauthorized, true)]
-	#[case(
-		Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified),
-		true
-	)]
+	#[case(Error::Forbidden, true)]
 	#[case(Error::AccountSuspended { epoch: 1 }, true)]
 	#[case(Error::PolicyBusy { retry_after: 1 }, false)]
 	#[case(Error::Database(sqlx::Error::PoolTimedOut), false)]

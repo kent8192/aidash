@@ -183,22 +183,16 @@ impl HumanRequest {
 		run_id: Uuid,
 	) -> Result<Contract> {
 		Self::require_active_run(tx, run_id).await?;
-		let request = Self::read_in(tx, id, true).await?.ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		))?;
+		let request = Self::read_in(tx, id, true).await?.ok_or(Error::Forbidden)?;
 		if request.kind != aidash_domain::setting_requests::KIND || request.run_id != run_id {
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		if request.response.is_some() {
 			return Err(Error::Conflict("Setting Request already answered.".into()));
 		}
 		let run = super::Run::read_in(tx, run_id, Some(request.thread_id))
 			.await?
-			.ok_or(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))?;
+			.ok_or(Error::Forbidden)?;
 		if let crate::domain::RunState::Waiting(wait) = &run.state
 			&& wait.request_id() == Some(id)
 			&& wait.deadline().is_some_and(|end| end <= chrono::Utc::now())

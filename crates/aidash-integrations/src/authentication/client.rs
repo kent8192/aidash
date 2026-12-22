@@ -72,9 +72,7 @@ fn rpc_error(status: tonic::Status) -> Error {
 		tonic::Code::PermissionDenied
 		| tonic::Code::NotFound
 		| tonic::Code::InvalidArgument
-		| tonic::Code::FailedPrecondition => {
-			Error::Forbidden(aidash_domain::settlement::ForbiddenReason::PolicyDenied)
-		}
+		| tonic::Code::FailedPrecondition => Error::Forbidden,
 		_ => Error::IdentityStatusUnavailable,
 	}
 }
@@ -101,12 +99,9 @@ impl Client {
 		if Uuid::parse_str(&response.source_identity_id).ok() != Some(source)
 			|| Uuid::parse_str(&response.account_id).is_err()
 		{
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
-		Uuid::parse_str(&response.product_session_id)
-			.map_err(|_| Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified))
+		Uuid::parse_str(&response.product_session_id).map_err(|_| Error::Forbidden)
 	}
 	pub async fn restore_identity(&self, source: Uuid, audit_reason: String) -> Result<()> {
 		let result = SourceLifecycleClient::new(self.channel.clone())
@@ -120,9 +115,7 @@ impl Client {
 		if result.completed {
 			Ok(())
 		} else {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(Error::Forbidden)
 		}
 	}
 	/// Explicit cross-product logout is distinct from a product-local cookie
@@ -181,7 +174,7 @@ impl Client {
 			Ok(response) => response,
 			// A definite refusal ends the reuse at once, so open streams of the
 			// session stop at their next frame instead of up to T later.
-			Err(error @ (Error::Forbidden(_) | Error::Unauthorized)) => {
+			Err(error @ (Error::Forbidden | Error::Unauthorized)) => {
 				*last = None;
 				return Err(error);
 			}
@@ -299,9 +292,7 @@ impl Client {
 			|| origin.suspension_epoch.unwrap_or(0) != response.suspension_epoch.unwrap_or(0)
 			|| origin.source_disable_epoch.unwrap_or(0) != response.source_disable_epoch
 		{
-			return Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			));
+			return Err(Error::Forbidden);
 		}
 		Ok(())
 	}
@@ -321,7 +312,7 @@ fn origin_key(origin: &aidash_domain::accounts::DurableOrigin) -> OriginKey {
 fn definite_refusal(error: &Error) -> bool {
 	matches!(
 		error,
-		Error::Forbidden(_) | Error::Unauthorized | Error::AccountSuspended { .. }
+		Error::Forbidden | Error::Unauthorized | Error::AccountSuspended { .. }
 	)
 }
 
@@ -330,9 +321,7 @@ fn require_validity(identity: Uuid, response: &ValidityResponse, interactive: bo
 		return if response.reason == "unavailable" {
 			Err(Error::IdentityStatusUnavailable)
 		} else {
-			Err(Error::Forbidden(
-				aidash_domain::settlement::ForbiddenReason::Unspecified,
-			))
+			Err(Error::Forbidden)
 		};
 	}
 	if Uuid::parse_str(&response.source_identity_id).ok() != Some(identity)
@@ -340,9 +329,7 @@ fn require_validity(identity: Uuid, response: &ValidityResponse, interactive: bo
 			&& Uuid::parse_str(&response.account_id).is_err())
 		|| (!interactive && !response.account_id.is_empty() && response.suspension_epoch.is_none())
 	{
-		return Err(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
-		));
+		return Err(Error::Forbidden);
 	}
 	Ok(())
 }
@@ -423,9 +410,7 @@ impl Authority for Client {
 			account_id: if response.account_id.is_empty() {
 				None
 			} else {
-				Some(Uuid::parse_str(&response.account_id).map_err(|_| {
-					Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-				})?)
+				Some(Uuid::parse_str(&response.account_id).map_err(|_| Error::Forbidden)?)
 			},
 			suspension_epoch: response.suspension_epoch,
 			source_disable_epoch: Some(response.source_disable_epoch),
@@ -505,9 +490,7 @@ impl Authority for Client {
 		{
 			return Ok(None);
 		}
-		let account_id = Uuid::parse_str(&response.account_id).map_err(|_| {
-			Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
-		})?;
+		let account_id = Uuid::parse_str(&response.account_id).map_err(|_| Error::Forbidden)?;
 		Ok(Some(aidash_domain::accounts::DurableOrigin {
 			identity_id: origin.identity_id,
 			account_id: Some(account_id),
