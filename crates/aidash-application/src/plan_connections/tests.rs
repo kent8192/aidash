@@ -83,7 +83,7 @@ impl Data {
 	fn take_ending(&mut self, row: PlanConnection) -> Ending {
 		let claim = match self.claims.get(&row.id) {
 			Some(RefreshClaimState::Ending { claim, .. })
-				if claim.base_revision == row.revision =>
+				if claim.base_revision == row.revision && self.claim_active(row.id, Utc::now()) =>
 			{
 				*claim
 			}
@@ -765,7 +765,10 @@ impl Repository for Repo {
 			.owned(owner, Provider::Chatgpt)
 			.filter(|row| row.id == expected.connection)
 			.ok_or_else(|| Error::NotFound("Plan Connection not found".into()))?;
-		if current.revision != expected.base_revision || !data.ending_matches(expected) {
+		if current.revision != expected.base_revision
+			|| !data.ending_matches(expected)
+			|| !data.claim_active(current.id, Utc::now())
+		{
 			return Err(Error::Conflict("the Plan Connection changed".into()));
 		}
 		data.take_ending(current);
@@ -832,6 +835,9 @@ struct Failing {
 	delete: bool,
 	/// Fail a version read, optionally removing it after it was listed.
 	read: Option<(String, bool)>,
+	/// Runs to its end before the next listing or the next deletion.
+	during_versions: Option<futures_util::future::BoxFuture<'static, ()>>,
+	during_destroy: Option<futures_util::future::BoxFuture<'static, ()>>,
 }
 impl FakeStore {
 	fn plaintexts(&self) -> Vec<String> {
@@ -885,6 +891,10 @@ impl Store for FakeStore {
 		Ok(format!("{resource}/versions/{n}"))
 	}
 	async fn versions(&self, _tenant: &str, resource: &str) -> Result<Vec<String>> {
+		let during = self.1.lock().unwrap().during_versions.take();
+		if let Some(during) = during {
+			during.await;
+		}
 		Ok(self
 			.0
 			.lock()
@@ -902,6 +912,10 @@ impl Store for FakeStore {
 		Ok(())
 	}
 	async fn destroy(&self, _tenant: &str, version: &str) -> Result<()> {
+		let during = self.1.lock().unwrap().during_destroy.take();
+		if let Some(during) = during {
+			during.await;
+		}
 		{
 			let mut faults = self.1.lock().unwrap();
 			if faults.passing_destroys > 0 {
@@ -2336,6 +2350,71 @@ async fn a_reconnection_during_a_disconnect_is_refused_and_revoked(#[case] inter
 		assert!(disconnected.unwrap().revoked);
 		assert!(fixture.repo.0.lock().await.rows.is_empty());
 	}
+}
+
+/// A disconnect that stalls beyond its lease touches nothing of the grant that
+/// a reconnection stores meanwhile: neither its tokens nor its record that the
+/// earlier grant was never confirmed as revoked.
+#[rstest::rstest]
+#[case::listing(0)]
+#[case::revoking(1)]
+#[case::deleting(2)]
+#[tokio::test]
+async fn an_expired_disconnect_leaves_a_later_grant_alone(#[case] stalled: usize) {
+	let fixture = fixture(1, FakeAuthorization::default());
+	connect(&fixture, None, Some("oaiapp_1")).await.unwrap();
+	let authorization = Arc::new(FakeAuthorization::default());
+	let other = Fixture {
+		repo: fixture.repo.clone(),
+		store: fixture.store.clone(),
+		service: Service {
+			repository: Arc::new(fixture.repo.clone()),
+			store: Arc::new(fixture.store.clone()),
+			reader: Arc::new(fixture.store.clone()),
+			authorization: authorization.clone(),
+		},
+		authorization: authorization.clone(),
+	};
+	let later: Arc<StdMutex<Vec<String>>> = Arc::default();
+	let stored = later.clone();
+	let reconnection: futures_util::future::BoxFuture<'static, ()> = Box::pin(async move {
+		other.repo.0.lock().await.expire_claims();
+		connect(&other, Some("oaiapp_1"), None).await.unwrap();
+		*stored.lock().unwrap() = other.store.plaintexts();
+	});
+	match stalled {
+		0 => fixture.store.1.lock().unwrap().during_versions = Some(reconnection),
+		1 => *fixture.authorization.during_revoke.lock().unwrap() = Some(reconnection),
+		_ => fixture.store.1.lock().unwrap().during_destroy = Some(reconnection),
+	}
+
+	assert!(matches!(
+		fixture.service.disconnect(&owner(), 2, "alice").await,
+		Err(Error::Conflict(_))
+	));
+	// Only the grant it was asked to end was ever revoked.
+	assert!(
+		fixture.authorization.calls.lock().unwrap().revoked.len() <= 1,
+		"the later grant was revoked"
+	);
+	assert!(authorization.calls.lock().unwrap().revoked.is_empty());
+	let kept = fixture.store.plaintexts();
+	assert_eq!(kept, *later.lock().unwrap());
+	assert_eq!(
+		kept.iter()
+			.filter(|value| value.contains("revocation_unconfirmed"))
+			.count(),
+		1
+	);
+	let row = only_row(&fixture).await;
+	assert_eq!(row.state, State::Active);
+	fixture.service.bearer(row.pin()).await.unwrap();
+	let ended = fixture
+		.service
+		.disconnect(&owner(), row.revision, "alice")
+		.await
+		.unwrap();
+	assert!(!ended.revoked);
 }
 
 /// A call that read the connection just before another worker's refresh

@@ -406,10 +406,13 @@ fn ending_matches(claim: &ClaimRecord, expected: RefreshClaim) -> bool {
 /// Takes the claim of `row` for ending the connection, whoever held it: a
 /// refresh still in flight can no longer commit, and no reconnection commits
 /// while the lease lasts. An ending already under way is joined, so a retried
-/// or concurrent disconnect never waits for the earlier one's lease.
+/// or concurrent disconnect never waits for the earlier one's lease. An expired
+/// one is not: a reconnection that saw it expire counts on its generation.
 async fn take_ending(tx: &mut dyn TransactionExecutor, row: PlanConnection) -> Result<Ending> {
 	let (mut claim, now) = ensure_claim_for_update(tx, &row).await?;
-	let joined = claim.state == CLAIM_ENDING && claim.base_revision == Some(row.revision);
+	let joined = claim.state == CLAIM_ENDING
+		&& claim_leased(&claim, now)
+		&& claim.base_revision == Some(row.revision);
 	let (owner, generation) = match claim.owner_token.filter(|_| joined) {
 		Some(owner) => (owner, claim.generation),
 		None => (Uuid::new_v4(), next_generation(claim.generation)?),
@@ -1553,7 +1556,10 @@ impl Repository for NativeRepository {
 			.filter(|row| row.id == expected.connection)
 			.ok_or_else(|| Error::NotFound("Plan Connection not found".into()))?;
 			let (mut claim, now) = ensure_claim_for_update(tx.as_mut(), &current).await?;
-			if current.revision != expected.base_revision || !ending_matches(&claim, expected) {
+			if current.revision != expected.base_revision
+				|| !ending_matches(&claim, expected)
+				|| !claim_leased(&claim, now)
+			{
 				return Err(Error::Conflict(
 					"the Plan Connection changed while it was being disconnected".into(),
 				));

@@ -39,6 +39,10 @@ pub const LIFETIME_MINUTES: i64 = 15;
 pub const REFRESH_LEASE_SECONDS: i64 = 60;
 /// The actor recorded for writes no person made, such as a call's refresh.
 pub const SYSTEM_ACTOR: &str = "system";
+/// Listings of an ending connection's versions that are revoked and deleted. A
+/// refresh the ending interrupted can add one version while the first runs.
+const ENDING_ROUNDS: usize = 2;
+
 /// Bounded retry count when concurrent writers advance revision/generation
 /// while reading or reconciling a connection snapshot.
 const MAX_SNAPSHOT_RELOADS: usize = 4;
@@ -588,7 +592,8 @@ pub trait Repository: Send + Sync {
 
 	/// Validates `expected_revision` and takes the claim for ending the
 	/// connection, from a refresh too, without changing the connection's
-	/// `revision`. An ending already under way is joined. If no connection
+	/// `revision`. An ending whose lease still runs is joined; an expired one
+	/// is replaced by a new generation. If no connection
 	/// exists, cancels pending authorization attempts and returns `Ok(None)`.
 	async fn begin_disconnect(
 		&self,
@@ -603,8 +608,9 @@ pub trait Repository: Send + Sync {
 
 	/// Renews the lease of an ending that still holds its claim on an
 	/// unchanged connection. [`Error::NotFound`] when the connection is gone,
-	/// [`Error::Conflict`] when it moved on; the caller must then delete
-	/// nothing more.
+	/// [`Error::Conflict`] when it moved on or the lease ran out: a
+	/// reconnection that saw the expired lease counts on it. The caller must
+	/// then revoke and delete nothing more.
 	async fn extend_ending(&self, owner: &Owner, claim: RefreshClaim) -> Result<()>;
 
 	/// Gives up an ending that failed: its claim becomes `uncertain` at once,
@@ -1551,8 +1557,9 @@ impl Service {
 					.as_ref()
 					.is_some_and(|pin| versions.contains(pin))
 			{
-				self.retain_uncertainty(&mut boundary, &row, &versions)
-					.await?;
+				// Always a version of its own: an interrupted disconnect may
+				// still delete an earlier marker, but none written after it.
+				self.mark_uncertain(&mut boundary, &row).await?;
 			}
 		}
 		let now = Utc::now();
@@ -1762,17 +1769,17 @@ impl Service {
 		actor: &str,
 	) -> Result<bool> {
 		let mut boundary = TxBoundary::ShortTx;
-		let revoked = self.revoke_row(&mut boundary, &ending.row).await;
-		let ended = async {
+		let ended: Result<bool> = async {
 			// The row is the only pointer to the tokens: delete them first, so a
 			// failed cleanup leaves the connection for a retried disconnect.
-			self.delete_tokens(&mut boundary, owner, ending).await?;
+			let revoked = self.end_grants(&mut boundary, owner, ending).await?;
 			self.repository
 				.finish_disconnect(&ending.row, cancel_attempts, event, actor)
-				.await
+				.await?;
+			Ok(revoked)
 		}
 		.await;
-		if let Err(error) = ended {
+		if ended.is_err() {
 			// A release that fails leaves the claim to its lease.
 			if self
 				.repository
@@ -1782,9 +1789,8 @@ impl Service {
 			{
 				tracing::warn!("the claim of an interrupted disconnect was not released");
 			}
-			return Err(error);
 		}
-		Ok(revoked)
+		ended
 	}
 
 	/// Ends every Plan Connection in one Tenant, as recording a Tenant
@@ -1886,6 +1892,15 @@ impl Service {
 				return Ok(());
 			}
 		}
+		self.mark_uncertain(boundary, row).await
+	}
+
+	/// Stores the marker of a grant whose revocation is unconfirmed.
+	async fn mark_uncertain(
+		&self,
+		boundary: &mut TxBoundary<'_>,
+		row: &PlanConnection,
+	) -> Result<()> {
 		boundary
 			.add_version(
 				self.store.as_ref(),
@@ -2922,13 +2937,70 @@ impl Service {
 		Ok(())
 	}
 
-	async fn revoke_row(&self, boundary: &mut TxBoundary<'_>, row: &PlanConnection) -> bool {
-		let Ok(versions) = boundary
+	/// Revokes and deletes every stored version of an ending connection, then
+	/// its resource. Returns whether OpenAI confirmed every revocation.
+	async fn end_grants(
+		&self,
+		boundary: &mut TxBoundary<'_>,
+		owner: &Owner,
+		ending: &Ending,
+	) -> Result<bool> {
+		let row = &ending.row;
+		let mut versions = self.ending_versions(boundary, owner, ending).await?;
+		let mut revoked = true;
+		for _ in 0..ENDING_ROUNDS {
+			revoked &= self
+				.revoke_versions(boundary, owner, ending, &versions)
+				.await?;
+			self.delete_versions(boundary, owner, ending, versions)
+				.await?;
+			// A refresh this ending interrupted may have stored its new pair.
+			versions = self.ending_versions(boundary, owner, ending).await?;
+			if versions.is_empty() {
+				break;
+			}
+		}
+		gone(
+			self.store
+				.delete_emptied(&row.tenant, &row.secret_resource)
+				.await,
+		)?;
+		Ok(revoked)
+	}
+
+	/// The versions this ending may revoke and delete. The claim is confirmed
+	/// after the listing: while it lasts no reconnection commits, so nothing
+	/// in the list belongs to a later generation. A version that is not in the
+	/// list is never touched, however late the ending resumes.
+	async fn ending_versions(
+		&self,
+		boundary: &mut TxBoundary<'_>,
+		owner: &Owner,
+		ending: &Ending,
+	) -> Result<Vec<String>> {
+		let row = &ending.row;
+		let versions = match boundary
 			.versions(self.store.as_ref(), &row.tenant, &row.secret_resource)
 			.await
-		else {
-			return false;
+		{
+			Err(Error::NotFound(_)) => Vec::new(),
+			versions => versions?,
 		};
+		self.repository.extend_ending(owner, ending.claim).await?;
+		Ok(versions)
+	}
+
+	/// Revokes the grants of `versions`. The claim is renewed before each
+	/// revocation, an external call of its own length. Returns whether OpenAI
+	/// confirmed all of them.
+	async fn revoke_versions(
+		&self,
+		boundary: &mut TxBoundary<'_>,
+		owner: &Owner,
+		ending: &Ending,
+		versions: &[String],
+	) -> Result<bool> {
+		let row = &ending.row;
 		let mut confirmed = row
 			.pinned_version
 			.as_ref()
@@ -2941,7 +3013,7 @@ impl Service {
 					self.reader.as_ref(),
 					&row.tenant,
 					&row.secret_resource,
-					&version,
+					version,
 				)
 				.await
 			{
@@ -2950,6 +3022,7 @@ impl Service {
 			};
 			match stored {
 				Ok(StoredVersion::Tokens(tokens)) => {
+					self.repository.extend_ending(owner, ending.claim).await?;
 					if boundary
 						.revoke_provider(
 							self.authorization.as_ref(),
@@ -2974,12 +3047,12 @@ impl Service {
 		}
 		// RFC 7009 success for an old token says nothing about an unknown
 		// replacement. A missing local receipt leaves revocation unconfirmed.
-		confirmed
+		Ok(confirmed
 			&& intents.iter().all(|(version, intent)| {
 				replacements.iter().any(|replacement| {
-					replacement.intent_version == *version && replacement.intent == *intent
+					replacement.intent_version == **version && replacement.intent == *intent
 				})
-			})
+			}))
 	}
 
 	async fn revoke_quietly(
@@ -2997,26 +3070,17 @@ impl Service {
 		}
 	}
 
-	/// Deletes every Plan Token version and the resource. A resource that is
-	/// already gone counts as deleted, so a retried cleanup completes. The
-	/// revocations before it and each deletion are external calls of their own
-	/// length, so the claim is renewed before each one: nothing is deleted
-	/// once the connection moved on to another grant.
-	async fn delete_tokens(
+	/// Deletes `versions`. One that is already gone counts as deleted, so a
+	/// retried cleanup completes. Each deletion is an external call of its own
+	/// length, so the claim is renewed before it.
+	async fn delete_versions(
 		&self,
 		boundary: &mut TxBoundary<'_>,
 		owner: &Owner,
 		ending: &Ending,
+		mut versions: Vec<String>,
 	) -> Result<()> {
 		let row = &ending.row;
-		self.repository.extend_ending(owner, ending.claim).await?;
-		let mut versions = match boundary
-			.versions(self.store.as_ref(), &row.tenant, &row.secret_resource)
-			.await
-		{
-			Err(Error::NotFound(_)) => Vec::new(),
-			versions => versions?,
-		};
 		// Once any uncertainty evidence is deleted, a failed metadata deletion
 		// must still be unconfirmed on retry. Remove the committed pin first;
 		// a row without a pin is never proof of upstream revocation either.
@@ -3024,18 +3088,14 @@ impl Service {
 		// before writing a new grant, so it cannot erase this evidence.
 		versions.sort_by_key(|version| Some(version) != row.pinned_version.as_ref());
 		for version in versions {
+			self.repository.extend_ending(owner, ending.claim).await?;
 			gone(
 				boundary
 					.destroy(self.store.as_ref(), &row.tenant, &version)
 					.await,
 			)?;
-			self.repository.extend_ending(owner, ending.claim).await?;
 		}
-		gone(
-			self.store
-				.delete_emptied(&row.tenant, &row.secret_resource)
-				.await,
-		)
+		Ok(())
 	}
 
 	async fn destroy_quietly(&self, boundary: &mut TxBoundary<'_>, tenant: &str, version: &str) {

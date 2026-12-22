@@ -615,6 +615,21 @@ async fn a_disconnect_keeps_refreshes_and_reconnections_from_committing(
 	}
 	repo.extend_ending(&owner(), ending.claim).await.unwrap();
 
+	// An expired lease is not renewed, and a retried disconnect does not
+	// revive its generation: a reconnection may have seen it expire.
+	expire_refresh_claim(&fixture.f.store.control_pool, row.id).await;
+	assert!(matches!(
+		repo.extend_ending(&owner(), ending.claim).await,
+		Err(Error::Conflict(_))
+	));
+	let expired = ending;
+	let ending = repo
+		.begin_disconnect(&owner(), row.revision)
+		.await
+		.unwrap()
+		.unwrap();
+	assert!(ending.claim.generation > expired.claim.generation);
+
 	// The disconnect failed and gave up. A reconnection that began before it
 	// may pin a version it deleted; one that begins now need not wait.
 	repo.release_ending(&owner(), ending.claim).await.unwrap();
