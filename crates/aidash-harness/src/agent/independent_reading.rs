@@ -1055,6 +1055,7 @@ mod tests {
 			self.0.start_memory_called.store(true, Ordering::SeqCst);
 			Ok(Some(StartMemory {
 				sources: vec![],
+				documents: vec![],
 				content: json!({"facts": ["peer transcription"]}),
 			}))
 		}

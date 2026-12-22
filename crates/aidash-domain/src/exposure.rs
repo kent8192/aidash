@@ -306,6 +306,10 @@ pub struct Capability {
 	pub detail: Value,
 	pub mandatory: bool,
 	pub eager: bool,
+	/// Mandatory platform tools (e.g. eager `Memory Lookup` when L0 is enabled)
+	/// that are excluded from the 16 KiB per-Agent deferred Eager schema budget.
+	#[serde(default)]
+	pub budget_exempt: bool,
 }
 
 /// A Skill mounted directly (attachment or root) rather than bound from the Registry.
@@ -562,7 +566,9 @@ pub fn catalog(
 		.chain(&[SKILL_ASSET_READ])
 		.copied()
 		.collect::<BTreeSet<_>>();
+	let eager_memory_lookup = crate::memory::l0::uses_builtin_memory_l0(snapshot);
 	let mut mandatory = BTreeSet::new();
+	let mut budget_exempt = BTreeSet::new();
 	let mut preinstalled = BTreeSet::new();
 	for (binding, alias) in &tools {
 		let descriptor: ToolDescriptor = serde_json::from_value(binding.definition.config.clone())?;
@@ -571,6 +577,14 @@ pub fn catalog(
 		}
 		if mandatory_operations.contains(descriptor.operation.as_str()) {
 			mandatory.insert(*alias);
+		} else if eager_memory_lookup
+			&& crate::tool::preinstalled::MemoryGroup::operation(&descriptor.operation)
+				== Some(crate::tool::preinstalled::MemoryGroup::Lookup)
+		{
+			// Under deferred@1, expose Memory Lookup eagerly outside the 16 KiB
+			// per-Agent Eager schema budget whenever L0 is enabled (ADR 0241).
+			mandatory.insert(*alias);
+			budget_exempt.insert(*alias);
 		}
 		if let Some(lifecycle) = descriptor.lifecycle {
 			let mut found = [lifecycle.poll, lifecycle.cancel]
@@ -613,6 +627,7 @@ pub fn catalog(
 					Some(exposure) => *exposure == BindingExposure::Eager,
 					None => bundle.is_some_and(|(_, eager)| *eager),
 				},
+			budget_exempt: budget_exempt.contains(alias),
 		});
 	}
 	for server in plugin_tools.iter().flat_map(|pinned| &pinned.servers) {
@@ -638,6 +653,7 @@ pub fn catalog(
 				detail: serde_json::to_value(spec)?,
 				mandatory: false,
 				eager: tool.eager,
+				budget_exempt: false,
 			});
 		}
 	}
@@ -675,6 +691,7 @@ pub fn catalog(
 			definition_bytes: 0,
 			mandatory: false,
 			eager: explicit.get(&binding.identity) == Some(&BindingExposure::Eager),
+			budget_exempt: false,
 		};
 		capability.definition_bytes = escaped_len(&resident_block(&capability, &body));
 		result.push(capability);
@@ -705,6 +722,7 @@ pub fn catalog(
 			}),
 			mandatory: false,
 			eager: false,
+			budget_exempt: false,
 		};
 		// JSON escaping is per character, so the block length is additive.
 		capability.definition_bytes =
@@ -760,6 +778,7 @@ pub fn include_subnode_intrinsics(
 			detail,
 			mandatory: true,
 			eager: false,
+			budget_exempt: false,
 		});
 	}
 	catalog.sort_by(|a, b| a.alias.cmp(&b.alias));
@@ -850,14 +869,16 @@ impl ExposureSet {
 		match capability.kind {
 			CapabilityKind::Tool => {
 				if self.tools.insert(capability.alias.clone()) {
-					self.schema_bytes += capability.definition_bytes
-						- capability.companion_bytes.iter().sum::<usize>();
+					if !capability.budget_exempt {
+						self.schema_bytes += capability.definition_bytes
+							- capability.companion_bytes.iter().sum::<usize>();
+					}
 					for (companion, bytes) in capability
 						.companions
 						.iter()
 						.zip(&capability.companion_bytes)
 					{
-						if self.tools.insert(companion.clone()) {
+						if self.tools.insert(companion.clone()) && !capability.budget_exempt {
 							self.schema_bytes += bytes;
 						}
 					}

@@ -115,7 +115,6 @@ pub(crate) async fn scope_topic_hints(
 
 /// Synchronously regenerate the scope's deterministic `INDEX.md` inside an
 /// existing tenant-scoped transaction (used by Phase 2 and `memory_amend`).
-#[allow(dead_code)] // Called by Step 2 `memory_amend` synchronous index refresh.
 pub(crate) async fn rebuild_index(tx: &mut Tx, tenant: &str, scope: &MemoryScope) -> Result<()> {
 	let job = Job {
 		tenant: tenant.to_owned(),
