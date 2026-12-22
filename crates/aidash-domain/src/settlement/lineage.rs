@@ -913,7 +913,7 @@ impl LineageGraph {
 
 	/// Resolve immutable settled Deliverable references directly from the lineage
 	/// graph so Conductor final verification can inspect durable bindings without
-	/// issuing volatile Execution Pod scratch reads (#1344, ADR 0238 Section 6).
+	/// issuing volatile Execution Pod scratch reads (#1344, ADR 0253 Section 6).
 	pub fn resolve_settled_deliverable_references(
 		&self,
 		deliverable_ids: &[DeliverableId],

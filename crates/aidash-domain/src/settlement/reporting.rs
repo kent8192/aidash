@@ -323,7 +323,7 @@ pub fn build_rollup(projection: &ScopedWorkProjection) -> WorkRollupSnapshot {
 }
 
 /// Viewer-authorized summary of a stopped or failed Task surfaced by Reports
-/// using only tier-3 safe public codes (#1736, #1868, ADR 0238).
+/// using only tier-3 safe public codes (#1736, #1868, ADR 0253).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StoppedWorkSummary {
@@ -337,7 +337,7 @@ pub struct StoppedWorkSummary {
 }
 
 /// Kanban column counts computed directly via [`CardState::column`] so Reports
-/// and Kanban never duplicate column precedence (#1868, ADR 0238 Section 5.6).
+/// and Kanban never duplicate column precedence (#1868, ADR 0253 Section 5.6).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct KanbanColumnCounts {
@@ -366,7 +366,7 @@ impl KanbanColumnCounts {
 
 /// Deterministic, model-free viewer-scoped snapshot of work, settlements,
 /// waits, taint markers, stopped work, Work Queue counts, and Kanban columns
-/// consumed by Conductor and Reports (#1868, #1902, ADR 0238 Section 5.6).
+/// consumed by Conductor and Reports (#1868, #1902, ADR 0253 Section 5.6).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReportSnapshot {

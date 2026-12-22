@@ -57,7 +57,7 @@ pub struct CorrectionRequest {
 }
 
 /// A Correction Request targeting Deliverables of an already-closed Goal-Met
-/// Root Task (ADR 0173, ADR 0238, #1510). References original `DeliverableId`s
+/// Root Task (ADR 0173, ADR 0253, #1510). References original `DeliverableId`s
 /// and/or Drive versions without requiring a Completion Message ID alone or
 /// any write to the closed Thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

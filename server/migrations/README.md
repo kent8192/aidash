@@ -1582,3 +1582,9 @@ descending indexes, and `CURRENT_TIMESTAMP` defaults. There is no backfill: a
 Task that failed before 0323 has no settlement and cannot be resumed (ADR 0253
 Section 1). This is an intentional breaking change before the first deployment.
 Reversal drops the recorded settlements.
+
+`identity/0186_remote_execution_resume` (after `identity/0185_cache_placement`)
+adds the nullable `resume` column to `authorization_remote_execution` (ADR 0253
+Section 5). The Home keeps the last resume it sent for a grant there, so it can
+send the same one again or end the Task as it was when the Node refuses.
+Reversal drops it, and a resume whose answer was lost can no longer be repeated.

@@ -1,7 +1,7 @@
 //! PostgreSQL tests for Deliverable lineage, Taint Disputes, scoped
 //! TaintWaivers, explicit Replace invalidations, TaskPlanSnapshot/kanban taint
 //! markers, closed-Root Correction Requests, Work Queue taint holds, RLS
-//! isolation, and idempotent redelivery (ADR 0238 Sections 3 & 5.5, #1510).
+//! isolation, and idempotent redelivery (ADR 0253 Sections 3 & 5.5, #1510).
 
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, database};

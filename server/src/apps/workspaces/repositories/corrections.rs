@@ -1,7 +1,7 @@
 //! A Correction Request binds exact files to a visible Completion Message or,
 //! for an already-closed Goal-Met Root, enters through a dedicated correction
 //! Thread referencing original DeliverableIds without reopening the closed
-//! Thread (ADR 0173, ADR 0238, #1510).
+//! Thread (ADR 0173, ADR 0253, #1510).
 use crate::{Error, Result, authorization::access::Access, store::Store};
 use aidash_domain::{
 	Message, NewTask, Task,
@@ -59,7 +59,7 @@ pub(crate) async fn apply_taint_for_correction(
 }
 
 /// Dedicated entry point for a human Correction Request targeting a
-/// Deliverable of an already-closed Goal-Met Root (ADR 0173, ADR 0238, #1510).
+/// Deliverable of an already-closed Goal-Met Root (ADR 0173, ADR 0253, #1510).
 ///
 /// Creates a new Thread and correction Task referencing the original
 /// `DeliverableId`s and/or Drive versions without writing to, unlocking, or
@@ -186,7 +186,7 @@ pub(crate) async fn create_closed_root_correction(
 }
 
 /// Public service entry point opening a viewer-scoped authorization transaction
-/// for a closed-Root human Correction Request (ADR 0173, ADR 0238, #1510).
+/// for a closed-Root human Correction Request (ADR 0173, ADR 0253, #1510).
 pub async fn submit_closed_root_correction(
 	store: &Store,
 	identity: &crate::authorization::identity::SubjectIdentity,

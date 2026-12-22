@@ -5,7 +5,7 @@ pub(crate) mod conductor;
 pub mod testing;
 
 /// Public Deliverable Taint dispute, confirmation, and waiver entry points
-/// scoped to a caller `SubjectIdentity` (ADR 0238 Sections 3 & 5.5, #1510).
+/// scoped to a caller `SubjectIdentity` (ADR 0253 Sections 3 & 5.5, #1510).
 pub mod taint {
 	use super::{Access, Result, Store, SubjectIdentity, conductor};
 	use aidash_domain::settlement::{NonEmptyReason, TaintDispute, TaintRecord, TaintWaiver};

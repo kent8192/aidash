@@ -1,7 +1,7 @@
 //! PostgreSQL integration tests for viewer-scoped reporting projections,
 //! QueueOutcomeCounts (#1902), retried-then-succeeded settlement accounting,
 //! Conductor/Reports parity, visibility & ADR 0133 silent-Node isolation, and
-//! Kanban CardState::column precedence parity (ADR 0238 Section 5.6, #1868).
+//! Kanban CardState::column precedence parity (ADR 0253 Section 5.6, #1868).
 
 use super::*;
 use crate::apps::{

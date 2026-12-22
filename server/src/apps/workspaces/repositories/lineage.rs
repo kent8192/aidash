@@ -1,6 +1,6 @@
 //! Append-only transactional persistence and replay for Deliverable lineage,
 //! Taint Disputes, confirmed Deliverable Taints, and scoped Taint Waivers
-//! (ADR 0238 Sections 3 & 5.5, #1510).
+//! (ADR 0253 Sections 3 & 5.5, #1510).
 
 use crate::{Error, Result, database::native, store::Store};
 use aidash_application::{
@@ -442,7 +442,7 @@ pub(crate) async fn apply_replace_in(
 }
 
 /// Record a confirmed SHA-256 digest mismatch taint against one
-/// [`DeliverableId`] idempotently by `source_event_id` (ADR 0238 Section 4).
+/// [`DeliverableId`] idempotently by `source_event_id` (ADR 0253 Section 4).
 #[allow(clippy::too_many_arguments)]
 pub async fn record_digest_mismatch_taint_in(
 	tx: &mut dyn TransactionExecutor,

@@ -1,7 +1,7 @@
 //! Viewer-authorized deterministic reporting projections over live Task,
 //! Settlement, Deliverable taint, Work Queue, and Kanban Card state.
 //!
-//! No shared materialized `report_snapshots` table is used (ADR 0238 §5.6):
+//! No shared materialized `report_snapshots` table is used (ADR 0253 §5.6):
 //! every read runs under the caller's live `Access` authority, enforces
 //! `thread.read`, `task.read`, `run_visible`, and `human_visible` checks, and
 //! tracks ADR 0133 silent Nodes per row.

@@ -131,7 +131,7 @@ pub struct Card {
 	pub playbooks: Option<super::playbooks::PlaybookView>,
 	/// True when any Deliverable produced under this Card's Root Task has a
 	/// confirmed Deliverable Taint, including on already-closed Roots
-	/// (ADR 0173, ADR 0238, #1510). Never auto-reopens the closed Thread.
+	/// (ADR 0173, ADR 0253, #1510). Never auto-reopens the closed Thread.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub has_tainted_deliverables: bool,
 }

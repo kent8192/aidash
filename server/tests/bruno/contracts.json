@@ -78830,7 +78830,7 @@
         "definitions": {
           "KanbanColumnCounts": {
             "additionalProperties": false,
-            "description": "Kanban column counts computed directly via [`CardState::column`] so Reports\nand Kanban never duplicate column precedence (#1868, ADR 0238 Section 5.6).",
+            "description": "Kanban column counts computed directly via [`CardState::column`] so Reports\nand Kanban never duplicate column precedence (#1868, ADR 0253 Section 5.6).",
             "properties": {
               "doing": {
                 "format": "uint64",
@@ -78904,7 +78904,7 @@
           },
           "ReportSnapshot": {
             "additionalProperties": false,
-            "description": "Deterministic, model-free viewer-scoped snapshot of work, settlements,\nwaits, taint markers, stopped work, Work Queue counts, and Kanban columns\nconsumed by Conductor and Reports (#1868, #1902, ADR 0238 Section 5.6).",
+            "description": "Deterministic, model-free viewer-scoped snapshot of work, settlements,\nwaits, taint markers, stopped work, Work Queue counts, and Kanban columns\nconsumed by Conductor and Reports (#1868, #1902, ADR 0253 Section 5.6).",
             "properties": {
               "kanban_columns": {
                 "$ref": "#/components/schemas/KanbanColumnCounts"
@@ -78963,7 +78963,7 @@
           },
           "StoppedWorkSummary": {
             "additionalProperties": false,
-            "description": "Viewer-authorized summary of a stopped or failed Task surfaced by Reports\nusing only tier-3 safe public codes (#1736, #1868, ADR 0238).",
+            "description": "Viewer-authorized summary of a stopped or failed Task surfaced by Reports\nusing only tier-3 safe public codes (#1736, #1868, ADR 0253).",
             "properties": {
               "failure_public_code": {
                 "default": null,

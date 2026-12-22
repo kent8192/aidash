@@ -1,5 +1,5 @@
 //! Viewer-scoped read port for deterministic work, settlement, taint, and
-//! Kanban report projections (ADR 0238 Section 5.6, #1868, #1902).
+//! Kanban report projections (ADR 0253 Section 5.6, #1868, #1902).
 
 use crate::Result;
 use aidash_domain::{nodes::NodeName, settlement::ReportSnapshot};
