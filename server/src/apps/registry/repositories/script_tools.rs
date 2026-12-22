@@ -1257,14 +1257,40 @@ pub(crate) async fn finish_invocation(
 	get_invocation(tx, tenant, id).await
 }
 
+/// The most log lines and bytes one call keeps.
+const MAX_LOG_LINES: usize = 1_000;
+const MAX_LOG_BYTES: usize = 1024 * 1024;
+
+/// Adds `entry` to a call's log. A full log gets one last line that says so and
+/// takes nothing after it. Whether `entry` was kept.
+fn add_line(logs: &mut Vec<Value>, entry: Value) -> bool {
+	let size = |line: &Value| line.to_string().len();
+	if logs.last().is_some_and(|last| last["truncated"] == true) {
+		return false;
+	}
+	let bytes: usize = logs.iter().map(size).sum();
+	if logs.len() < MAX_LOG_LINES && bytes + size(&entry) <= MAX_LOG_BYTES {
+		logs.push(entry);
+		return true;
+	}
+	logs.push(json!({
+		"ts": entry["ts"],
+		"level": "warn",
+		"message": "The log is full. Later lines are not kept.",
+		"truncated": true,
+	}));
+	false
+}
+
 /// Appends one log line to a running invocation of `run`. The row lock orders
-/// it against the ending, and an ended call takes no more lines.
+/// it against the ending, and an ended call takes no more lines. False when the
+/// log is full.
 pub(crate) async fn append_log(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	(id, run): (Uuid, Uuid),
 	entry: Value,
-) -> Result<()> {
+) -> Result<bool> {
 	let current = native::query(
 		&Query::select()
 			.columns(["logs", "status"].map(Alias::new))
@@ -1285,7 +1311,11 @@ pub(crate) async fn append_log(
 		)));
 	}
 	let mut logs: Vec<Value> = current.try_get("logs")?;
-	logs.push(entry);
+	let lines = logs.len();
+	let kept = add_line(&mut logs, entry);
+	if logs.len() == lines {
+		return Ok(false);
+	}
 	native::query(
 		&Query::update()
 			.table(Alias::new("script_tool_invocations"))
@@ -1296,5 +1326,8 @@ pub(crate) async fn append_log(
 	)
 	.execute(&mut *tx)
 	.await?;
-	Ok(())
+	Ok(kept)
 }
+
+#[cfg(test)]
+mod tests;

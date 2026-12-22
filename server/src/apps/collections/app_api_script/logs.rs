@@ -10,6 +10,7 @@ use chrono::Utc;
 use serde_json::{Value, json};
 
 const MAX_MESSAGE_BYTES: usize = 8192;
+const MAX_FIELDS_BYTES: usize = 8192;
 
 /// GraphQL input for `writeLog`.
 #[derive(Debug, Clone, InputObject)]
@@ -23,7 +24,7 @@ pub struct WriteLogInput {
 #[derive(Debug, Clone, SimpleObject)]
 pub struct WriteLogResultObject {
 	/// Whether the line was kept with a Script tool call. Only a running call
-	/// has a log.
+	/// has a log, and a full one keeps no more lines.
 	pub recorded: bool,
 	pub timestamp: String,
 }
@@ -49,6 +50,15 @@ pub async fn write_log(
 			"log message must be 1..={MAX_MESSAGE_BYTES} bytes without NUL"
 		)));
 	}
+	if input
+		.fields
+		.as_ref()
+		.is_some_and(|Json(fields)| fields.to_string().len() > MAX_FIELDS_BYTES)
+	{
+		return Err(Error::Invalid(format!(
+			"log fields may have at most {MAX_FIELDS_BYTES} bytes of JSON"
+		)));
+	}
 	let timestamp = Utc::now().to_rfc3339();
 	let recorded = match (scope.invocation_id, scope.run_id) {
 		(Some(invocation), Some(run)) => {
@@ -63,8 +73,7 @@ pub async fn write_log(
 				.atomic(&TenancyScope::tenant(&identity.tenant)?, async |tx| {
 					append_log(&mut *tx, &identity.tenant, (invocation, run), entry).await
 				})
-				.await?;
-			true
+				.await?
 		}
 		_ => false,
 	};
