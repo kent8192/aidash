@@ -25,6 +25,7 @@ use aidash_application::{
 };
 use aidash_domain::{
 	federation::execution::settlement::SettlementVersion,
+	goal::OutcomeDeclaration,
 	nodes::NodeName,
 	run_state::{RunCauses, TerminalCause, TerminalKind},
 	settlement::{
@@ -1126,6 +1127,34 @@ async fn a_remote_resume_is_resent_and_only_an_unheard_one_is_withdrawn(
 		Utc::now(),
 	)
 	.unwrap();
+	// A record that names a technical failure does not settle a Task whose
+	// Agent said it could not reach the goal: only the first may start again.
+	let could_not = OutcomeDeclaration {
+		outcome: aidash_domain::goal::TaskOutcome::CouldNot,
+		reason: None,
+	};
+	let mut tx = store.pool.begin(&acme).await.unwrap();
+	assert!(conflicts(
+		store
+			.transition_in(
+				&mut tx,
+				task.id,
+				task.revision + 1,
+				&owner,
+				TaskStatus::Failed,
+				&Ending {
+					evidence: AttemptEvidence {
+						declared: Some(&could_not),
+						..AttemptEvidence::default()
+					},
+					received: Some(&frozen),
+					..Ending::default()
+				},
+			)
+			.await
+	));
+	tx.rollback().await.unwrap();
+
 	let mut tx = store.pool.begin(&acme).await.unwrap();
 	let failed = store
 		.transition_in(

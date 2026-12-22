@@ -2012,6 +2012,40 @@ mod attempt_ends {
 		assert_eq!(disposition.retry_class(), retry);
 	}
 
+	/// Both Nodes read the same completion, so they have to reach the same end:
+	/// a declaration left on the Run does not turn a failure into a decision.
+	#[test]
+	fn a_completion_that_failed_is_not_what_the_agent_declared_before() {
+		let declared = crate::goal::OutcomeDeclaration {
+			outcome: crate::goal::TaskOutcome::CouldNot,
+			reason: None,
+		};
+		let mut completion = crate::deliverable::Completion::new(
+			Uuid::from_u128(2),
+			"run:complete",
+			"Done.".into(),
+			None,
+		);
+		completion.outcome = Some(declared.outcome);
+		completion.harness_failure = Some("The report was never published.".into());
+		let mut evidence = AttemptEvidence {
+			completion: Some(&completion),
+			declared: Some(&declared),
+			..Default::default()
+		};
+		let failed = evidence.run(RunPhase::Failed).unwrap();
+		assert!(matches!(failed, RunDisposition::Failed { .. }));
+		let plain = crate::deliverable::Completion {
+			harness_failure: None,
+			..completion.clone()
+		};
+		evidence.completion = Some(&plain);
+		assert!(matches!(
+			evidence.run(RunPhase::Failed).unwrap(),
+			RunDisposition::CouldNot { .. }
+		));
+	}
+
 	#[test]
 	fn a_cancel_reports_who_stopped_it_and_an_open_phase_settles_nothing() {
 		let evidence = AttemptEvidence {

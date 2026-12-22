@@ -59,6 +59,17 @@ pub struct FrozenSettlement {
 }
 
 impl FrozenSettlement {
+	/// What identifies the request that tells the Home. It names the attempt's
+	/// settlement and not the Task revision, which the first send may already
+	/// have moved on: a resend after a lost answer is the same request.
+	pub fn request_key(&self) -> String {
+		self.record.id().as_uuid().to_string()
+	}
+
+	fn saved(raw: &RawRun) -> Option<Self> {
+		serde_json::from_value(raw.context.get("final_settlement")?.clone()).ok()
+	}
+
 	/// Put the record into a message to a Home that asked for one.
 	pub fn attach(&self, message: &mut Value) -> crate::Result<()> {
 		match self.version {
@@ -169,6 +180,7 @@ pub fn allows(raw: &RawRun, inputs: &[RunInput], operation: &str, data: &Value) 
 			let has_reason = reason.is_some();
 			let shape: &[&str] = match (is_v3, has_reason) {
 				(true, true) => &[
+					"key",
 					"revision",
 					"status",
 					"run_id",
@@ -179,6 +191,7 @@ pub fn allows(raw: &RawRun, inputs: &[RunInput], operation: &str, data: &Value) 
 					"settlement",
 				],
 				(true, false) => &[
+					"key",
 					"revision",
 					"status",
 					"run_id",
@@ -188,6 +201,7 @@ pub fn allows(raw: &RawRun, inputs: &[RunInput], operation: &str, data: &Value) 
 					"settlement",
 				],
 				(false, true) => &[
+					"key",
 					"revision",
 					"status",
 					"run_id",
@@ -195,7 +209,7 @@ pub fn allows(raw: &RawRun, inputs: &[RunInput], operation: &str, data: &Value) 
 					"through_seq",
 					"reason",
 				],
-				(false, false) => &["revision", "status", "run_id", "keys", "through_seq"],
+				(false, false) => &["key", "revision", "status", "run_id", "keys", "through_seq"],
 			};
 			let settlement_ok = terminal
 				.is_some_and(|target| verify_frozen_settlement(raw, version, data, Some(target)));
@@ -203,6 +217,8 @@ pub fn allows(raw: &RawRun, inputs: &[RunInput], operation: &str, data: &Value) 
 				&& keys_only(shape)
 				&& terminal.is_some_and(|target| data["status"] == json!(target))
 				&& settlement_ok
+				&& FrozenSettlement::saved(raw)
+					.is_some_and(|frozen| data["key"] == json!(frozen.request_key()))
 				&& data["keys"] == json!([])
 				&& data["through_seq"].as_i64()
 					== Some(inputs.iter().map(|input| input.seq).max().unwrap_or(0))
@@ -354,7 +370,26 @@ mod tests {
 			"context":crate::context::Context::default(),"pending":pending
 		}))
 		.unwrap();
-		let mut data = json!({"revision":4,"status":target,"run_id":run,"keys":[],"through_seq":0});
+		let frozen = FrozenSettlement {
+			version: SettlementVersion::HomeOnly,
+			record: sample_settlement(
+				Uuid::from_u128(2),
+				run,
+				crate::settlement::RunDisposition::Failed {
+					failure: crate::settlement::BoundaryFailure::Provider(
+						crate::settlement::ProviderFailureCode::SummaryStageRejected,
+					),
+				},
+				vec![],
+			),
+		};
+		let mut data = json!({
+			"key":frozen.request_key(),"revision":4,"status":target,"run_id":run,"keys":[],
+			"through_seq":0
+		});
+		// The request identity is saved before the first send.
+		assert!(!allows(&raw, &[], "run_message_terminal_transition", &data));
+		raw.context["final_settlement"] = json!(frozen);
 		assert_eq!(
 			allows(&raw, &[], "run_message_terminal_transition", &data),
 			allowed
@@ -607,6 +642,7 @@ mod tests {
 		}))
 		.unwrap();
 		let data = json!({
+			"key": frozen.id(),
 			"revision": 4,
 			"status": TaskStatus::Failed,
 			"run_id": run,
@@ -616,6 +652,23 @@ mod tests {
 			"settlement": frozen,
 		});
 		assert!(allows(&raw, &[], "run_message_terminal_transition", &data));
+
+		// A resend is the same request, whatever revision the Task has by now.
+		let mut resent = data.clone();
+		resent["revision"] = json!(9);
+		assert!(allows(
+			&raw,
+			&[],
+			"run_message_terminal_transition",
+			&resent
+		));
+		resent["key"] = json!(Uuid::from_u128(11));
+		assert!(!allows(
+			&raw,
+			&[],
+			"run_message_terminal_transition",
+			&resent
+		));
 
 		// Mismatched terminal status is rejected.
 		let mut wrong_status = data.clone();

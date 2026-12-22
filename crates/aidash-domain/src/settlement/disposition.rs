@@ -67,15 +67,24 @@ impl AttemptEvidence<'_> {
 	}
 
 	/// The kind that ended the attempt. A completion speaks for itself; the
-	/// Run's causes decide where none was saved.
+	/// Run's causes decide where none was saved. They also say which technical
+	/// failure a failed completion had, but what the Agent declared before that
+	/// failure is not how the attempt ended.
 	fn kind(&self) -> Option<TerminalKind> {
 		use crate::run_state::TerminalCause;
-		self.completion
-			.and_then(TerminalCause::of_completion)
-			.map(|cause| cause.kind)
-			.filter(|kind| *kind != TerminalKind::HarnessFailure)
-			.or_else(|| self.causes.and_then(RunCauses::ended_by))
-			.or_else(|| TerminalCause::declared(self.declared).map(|cause| cause.kind))
+		let caused = self.causes.and_then(RunCauses::ended_by);
+		match self.completion.and_then(TerminalCause::of_completion) {
+			Some(TerminalCause {
+				kind: TerminalKind::HarnessFailure,
+				..
+			}) => caused
+				.filter(|kind| *kind != TerminalKind::CouldNot)
+				.or(Some(TerminalKind::HarnessFailure)),
+			Some(cause) => Some(cause.kind),
+			None => {
+				caused.or_else(|| TerminalCause::declared(self.declared).map(|cause| cause.kind))
+			}
+		}
 	}
 
 	/// The recorded failure. An end without one is unclassified, which needs a

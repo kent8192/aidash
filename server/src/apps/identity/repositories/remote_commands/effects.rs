@@ -292,9 +292,19 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 					reason,
 					settlement,
 				} => {
-					// Only the declared kind crosses the Node boundary (#1848).
-					let declared = (reason
-						== Some(aidash_domain::goal::TaskOutcome::CouldNot.as_str()))
+					// Only the declared kind crosses the Node boundary (#1848). A
+					// frozen settlement says it too.
+					let recorded = settlement.is_some_and(|record| {
+						matches!(
+							record.outcome(),
+							aidash_domain::settlement::SettlementOutcome::RunAttempt {
+								disposition: aidash_domain::settlement::RunDisposition::CouldNot { .. },
+								..
+							}
+						)
+					});
+					let declared = (recorded
+						|| reason == Some(aidash_domain::goal::TaskOutcome::CouldNot.as_str()))
 					.then_some(aidash_domain::goal::OutcomeDeclaration {
 						outcome: aidash_domain::goal::TaskOutcome::CouldNot,
 						reason: None,

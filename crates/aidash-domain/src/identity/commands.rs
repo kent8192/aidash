@@ -49,6 +49,17 @@ pub fn prepare(operation: &str, data: &Value) -> Result<Metadata> {
 		registry::rules::digest(
 			&json!({"operation":operation,"run_id":data["run_id"],"settlement_version":data["settlement_version"]}),
 		)
+	} else if operation == "run_message_terminal_transition" && data.get("key").is_some() {
+		// The Task revision and the input fence say what the sender saw when it
+		// sent. They are checked before the first commit and are no part of what
+		// was asked: the sender reads them again when it resends.
+		registry::rules::digest(&json!({
+			"operation": operation,
+			"run_id": data["run_id"],
+			"status": data["status"],
+			"settlement_version": data["settlement_version"],
+			"settlement": data["settlement"],
+		}))
 	} else if operation == "goal_verdict" {
 		registry::rules::digest(&json!({
 		 "operation": operation,

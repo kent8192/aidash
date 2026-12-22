@@ -1415,7 +1415,13 @@ fn a_space_base_that_moves_between_two_files_is_read_as_one_version(
 		let space = reader::ThreadSpace::of(&mut access, tenant, card.thread, files)
 			.await
 			.unwrap();
-		for file in files {
+		for (n, file) in files.iter().enumerate() {
+			if n == 1 {
+				// The Fold of another Run commits between the two files.
+				let mut tx = card.env.begin().await;
+				space_base(&card, &mut tx, &after).await;
+				tx.commit().await.unwrap();
+			}
 			let DeliverableBinding::SpaceFile { path, .. } = &file.place else {
 				panic!("both files lie in the Space Base");
 			};
@@ -1425,10 +1431,6 @@ fn a_space_base_that_moves_between_two_files_is_read_as_one_version(
 					.unwrap(),
 				reader::Lookup::InSpace(path.clone())
 			);
-			// The other Run's Fold commits here, between the two files.
-			let mut tx = card.env.begin().await;
-			space_base(&card, &mut tx, &after).await;
-			tx.commit().await.unwrap();
 		}
 		access.finish(Ok(())).await.unwrap();
 		let read = space.unwrap();

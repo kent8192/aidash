@@ -499,8 +499,10 @@ Explicit cancellation and failure use `run_message_terminal_transition` with
 bounded even for large reference-only histories. The home consumes only fences
 with an acknowledged sequence at or below that mark, under the same task lock
 and transaction as the terminal transition. Unknown reservations remain active;
-if they block termination, consumption rolls back too. Legacy key-based terminal
-requests remain supported.
+if they block termination, consumption rolls back too. The executor sends the ID
+of the settlement it saved before the first send as `key`. The home answers a
+repeated `key` with its first result, although `revision` and `through_seq` may
+have changed since. Legacy key-based terminal requests remain supported.
 
 The fence migration backfills well-formed peer-prefixed corrections for active
 home tasks without requiring a local run row. Scoped admission fetches home

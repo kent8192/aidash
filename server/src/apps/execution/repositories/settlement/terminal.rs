@@ -701,6 +701,22 @@ fn received<'a>(attempt: &Attempt, record: &'a SettlementRecord) -> Result<&'a S
 	Ok(record)
 }
 
+/// Whether the Agent said that it could not reach the goal. Work that ended
+/// this way needs another Goal, while a technical failure may be tried again,
+/// so one is never stored for the other.
+fn gave_up(outcome: &SettlementOutcome) -> bool {
+	matches!(
+		outcome,
+		SettlementOutcome::RunAttempt {
+			disposition: RunDisposition::CouldNot { .. },
+			..
+		} | SettlementOutcome::TaskAttempt {
+			disposition: RunDisposition::CouldNot { .. },
+			..
+		}
+	)
+}
+
 /// Build the settlement of `attempt` ending in `phase`.
 async fn settle_attempt(
 	tx: &mut dyn TransactionExecutor,
@@ -735,12 +751,19 @@ async fn settle_attempt(
 		// a verdict counts only as the Home adopted it.
 		Some(record) if settled_phase(record)? == Some(phase) => {
 			let own = own?;
-			if record.outcome().verdict_ref() != own.verdict_ref() {
+			if ending.evidence.orphaned.is_some() {
+				own
+			} else if record.outcome().verdict_ref() != own.verdict_ref() {
 				return Err(Error::Conflict(
 					"The received settlement cites a verdict that was not adopted".into(),
 				));
+			} else if gave_up(record.outcome()) != gave_up(&own) {
+				return Err(Error::Conflict(
+					"The received settlement names another end than the completion".into(),
+				));
+			} else {
+				record.outcome().clone()
 			}
-			record.outcome().clone()
 		}
 		_ => own?,
 	};
