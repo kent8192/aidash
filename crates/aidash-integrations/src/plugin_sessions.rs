@@ -810,9 +810,9 @@ impl PluginSessions for McpPluginSessions {
 		key: &str,
 		auth: Option<&CallSecret>,
 	) -> Result<Value> {
-		match timeout(
-			TOOL_TIMEOUT,
-			self.round(
+		match outside
+			.deadline(TOOL_TIMEOUT)
+			.run(self.round(
 				outside,
 				run,
 				server,
@@ -825,10 +825,9 @@ impl PluginSessions for McpPluginSessions {
 				None,
 				None,
 				auth,
-			),
-		)
-		.await
-		.map_err(|_| Fault::Timeout.for_call())??
+			))
+			.await
+			.map_err(|_| Fault::Timeout.for_call())??
 		{
 			ToolRound::Complete(value) => Ok(value),
 			ToolRound::InputRequired(_) => Err(Error::Invalid(

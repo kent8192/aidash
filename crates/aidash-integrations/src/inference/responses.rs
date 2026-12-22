@@ -327,37 +327,39 @@ impl ModelProvider for ResponsesProvider {
 			return Err(Error::InferenceStalled);
 		}
 		let stall = self.config.stream_stall_timeout()?;
-		tokio::time::timeout(deadline, async {
-			request.validate()?;
+		outside
+			.deadline(deadline)
+			.run(async {
+				request.validate()?;
 
-			if request.cache_breakpoints {
-				return Err(Error::Invalid(format!(
-					"model {} does not accept cache breakpoints",
-					self.config.model_id
-				)));
-			}
-			if self.is_plan() {
-				aidash_application::provider_tools::admit_request(
-					&self.config,
-					&self.context,
-					&request.provider_tools,
-				)?;
-				self.infer_plan(outside, &mut request, progress, until, stall, retry)
-					.await
-			} else {
-				self.infer_openrouter(outside, &request, progress, deadline, stall)
-					.await
-			}
-		})
-		.await
-		.map_err(|_| {
-			Error::upstream(
-				Service::ModelProvider,
-				"call model provider",
-				"model inference timed out",
-			)
-		})?
-		.map_err(|error| super::name_input_too_large(error, &self.config))
+				if request.cache_breakpoints {
+					return Err(Error::Invalid(format!(
+						"model {} does not accept cache breakpoints",
+						self.config.model_id
+					)));
+				}
+				if self.is_plan() {
+					aidash_application::provider_tools::admit_request(
+						&self.config,
+						&self.context,
+						&request.provider_tools,
+					)?;
+					self.infer_plan(outside, &mut request, progress, until, stall, retry)
+						.await
+				} else {
+					self.infer_openrouter(outside, &request, progress, deadline, stall)
+						.await
+				}
+			})
+			.await
+			.map_err(|_| {
+				Error::upstream(
+					Service::ModelProvider,
+					"call model provider",
+					"model inference timed out",
+				)
+			})?
+			.map_err(|error| super::name_input_too_large(error, &self.config))
 	}
 }
 

@@ -143,12 +143,11 @@ async fn list_one(
 	config: &RemoteServer,
 	auth: Option<&CallSecret>,
 ) -> Result<Vec<aidash_domain::agent_plugin::ListedTool>> {
-	timeout(
-		SERVER_TIMEOUT,
-		sessions.list(outside, run, server, config, auth),
-	)
-	.await
-	.map_err(|_| crate::ports::tools::ListFailure::ListingTimeout)?
+	outside
+		.deadline(SERVER_TIMEOUT)
+		.run(sessions.list(outside, run, server, config, auth))
+		.await
+		.map_err(|_| crate::ports::tools::ListFailure::ListingTimeout)?
 }
 
 /// What one remote server lists for the person attaching or editing its Agent Plugin, so they can

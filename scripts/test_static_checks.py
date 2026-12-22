@@ -1967,6 +1967,25 @@ class DriveIndexSingleSendTests(unittest.TestCase):
         self.assertIn("expected 1 non-test with_single_send call(s), found 2", joined)
 
 
+class OutsideDeadlineTests(unittest.TestCase):
+    def test_rejects_an_outer_timeout_around_the_callers_transaction_token(self):
+        tree = Tree()
+        tree.write(
+            "server/src/apps/knowledge/services/models.rs",
+            "async fn a() { timeout(limit, provider.embed(outside, text)).await; }\n"
+            "async fn b() { tokio::time::timeout(limit, call(&mut child_outside)).await; }\n"
+            "async fn c() { outside.deadline(limit).run(provider.embed(outside, text)).await; }\n"
+            "async fn d() { timeout(limit, run_owner(run_root(async |outside| work(outside).await))).await; }\n"
+            "async fn e() { timeout(limit, client.send()).await; let outside = 1; }\n"
+            "#[cfg(test)]\nmod tests { async fn f() { timeout(limit, work(outside)).await; } }\n",
+        )
+        errors = static_checks.check_outside_deadlines(tree.root)
+        self.assertEqual([error.split(": ")[0] for error in errors], [
+            "server/src/apps/knowledge/services/models.rs:1",
+            "server/src/apps/knowledge/services/models.rs:2",
+        ])
+
+
 class NoAccessSuspendTests(unittest.TestCase):
     def test_allows_non_access_suspend_comments_and_tests(self):
         tree = Tree()
@@ -2035,6 +2054,18 @@ class NoAccessSuspendTests(unittest.TestCase):
         self.assertIn("guard.suspend(", joined)
         self.assertIn("outer.suspend(", joined)
         self.assertIn("other.rs:1: suspended Access error must not return", joined)
+
+    def test_rejects_qualified_option_and_generic_suspend(self):
+        for option in ("std::option::Option", "::core::option::Option"):
+            tree = Tree()
+            tree.write(
+                "server/src/apps/identity/services/access.rs",
+                f"pub struct AccessTransaction {{ transaction: {option}<Transaction> }}\n"
+                "impl Access { fn suspend<'a>(&'a mut self) {} }\n",
+            )
+            joined = "\n".join(static_checks.check_no_access_suspend(tree.root))
+            self.assertIn("AccessTransaction.transaction must be non-optional", joined)
+            self.assertIn("access.rs:2: fn suspend must not return to access.rs", joined)
 
 
 class CommandTests(unittest.TestCase):

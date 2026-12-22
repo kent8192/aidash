@@ -570,7 +570,7 @@ impl ModelProvider for OpenRouterProvider {
 		let deadline = self.config.request_timeout()?;
 		let streaming = self.config.streaming();
 		let stall = self.config.stream_stall_timeout()?;
-		tokio::time::timeout(deadline, async {
+		outside.deadline(deadline).run(async {
 			request.validate()?;
 
 			// Unsupported routes never receive `cache_control` (ADR 0019).

@@ -6,7 +6,12 @@ use std::{
 	future::Future,
 	marker::PhantomData,
 	pin::Pin,
+	sync::{
+		Arc,
+		atomic::{AtomicBool, AtomicU8, Ordering},
+	},
 	task::{Context, Poll},
+	time::Duration,
 };
 
 /// Witness that an outer borrow `'o` outlives a callback borrow `'a`.
@@ -67,6 +72,83 @@ pub struct OutsideTx {
 	owner: tracking::Owner,
 	check: fn(&'static str),
 	poisoned: Option<&'static str>,
+	stage: Arc<Stage>,
+}
+
+/// What the loan of one token is used for right now, shared with the
+/// [`Deadline`] that may end it.
+#[derive(Default)]
+struct Stage {
+	step: AtomicU8,
+	stopping: AtomicBool,
+}
+
+impl Stage {
+	const IDLE: u8 = 0;
+	/// External I/O. Dropping it leaves nothing for this owner to dispose.
+	const EXCHANGE: u8 = 1;
+	/// An operation that must confirm its disposal, such as a transaction.
+	const DISPOSING: u8 = 2;
+
+	fn enter(&self, step: u8) {
+		self.step.store(step, Ordering::Relaxed);
+	}
+
+	fn disposing(&self) -> bool {
+		self.step.load(Ordering::Relaxed) == Self::DISPOSING
+	}
+
+	/// Whether a deadline is ending external I/O, which needs no disposal.
+	fn ends_an_exchange(&self) -> bool {
+		self.stopping.load(Ordering::Relaxed) && self.step.load(Ordering::Relaxed) == Self::EXCHANGE
+	}
+}
+
+/// The deadline of [`OutsideTx::deadline`] passed before the work finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeadlineElapsed;
+
+impl std::fmt::Display for DeadlineElapsed {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("deadline has elapsed")
+	}
+}
+
+impl std::error::Error for DeadlineElapsed {}
+
+/// A time limit for work on one [`OutsideTx`]; see [`OutsideTx::deadline`].
+pub struct Deadline {
+	limit: Duration,
+	stage: Arc<Stage>,
+}
+
+impl Deadline {
+	/// Run `work`, which borrows the token this deadline was made from.
+	pub async fn run<T>(
+		self,
+		work: impl Future<Output = T>,
+	) -> std::result::Result<T, DeadlineElapsed> {
+		let mut work = Box::pin(work);
+		let mut timer = Box::pin(tokio::time::sleep(self.limit));
+		let mut elapsed = false;
+		let finished = std::future::poll_fn(|cx| {
+			if let Poll::Ready(output) = work.as_mut().poll(cx) {
+				return Poll::Ready(Some(output));
+			}
+			elapsed = elapsed || timer.as_mut().poll(cx).is_ready();
+			if elapsed && !self.stage.disposing() {
+				return Poll::Ready(None);
+			}
+			Poll::Pending
+		})
+		.await;
+		if finished.is_none() {
+			self.stage.stopping.store(true, Ordering::Relaxed);
+			drop(work);
+			self.stage.stopping.store(false, Ordering::Relaxed);
+		}
+		finished.ok_or(DeadlineElapsed)
+	}
 }
 
 /// Keeps an execution owner's disposal fences alive across sequential
@@ -165,6 +247,7 @@ struct PoisonOnDrop<'a, F: FnOnce() -> bool> {
 	poisoned: &'a mut Option<&'static str>,
 	operation: &'static str,
 	fence_owner: Option<F>,
+	stage: &'a Stage,
 	armed: bool,
 }
 
@@ -174,12 +257,14 @@ impl<'a, F: FnOnce() -> bool> PoisonOnDrop<'a, F> {
 		poisoned: &'a mut Option<&'static str>,
 		operation: &'static str,
 		fence_owner: F,
+		stage: &'a Stage,
 	) -> Self {
 		Self {
 			owner,
 			poisoned,
 			operation,
 			fence_owner: Some(fence_owner),
+			stage,
 			armed: true,
 		}
 	}
@@ -192,12 +277,13 @@ impl<'a, F: FnOnce() -> bool> PoisonOnDrop<'a, F> {
 
 impl<F: FnOnce() -> bool> Drop for PoisonOnDrop<'_, F> {
 	fn drop(&mut self) {
-		if self.armed {
+		if self.armed && !self.stage.ends_an_exchange() {
 			*self.poisoned = Some(self.operation);
 			if self.fence_owner.take().is_some_and(|check| check()) {
 				tracking::poison_owner(self.owner, self.operation);
 			}
 		}
+		self.stage.enter(Stage::IDLE);
 	}
 }
 
@@ -261,6 +347,7 @@ impl OutsideTx {
 			owner: root.0,
 			check,
 			poisoned: None,
+			stage: Default::default(),
 		};
 		token.assert_current_task("OutsideTx root");
 		work(&mut token).await
@@ -278,9 +365,32 @@ impl OutsideTx {
 
 	/// Hold the loan through the entire operation, including cleanup.
 	/// Dropping or unwinding before completion poisons this owner.
+	/// Only the end of a [`Self::deadline`] may drop it and keep the owner.
 	pub async fn exclusive<T>(&mut self, work: impl AsyncFnOnce() -> T) -> T {
-		self.exclusive_disposing("exclusive operation", async || (work().await, true))
-			.await
+		self.hold(
+			Stage::EXCHANGE,
+			"exclusive operation",
+			|| true,
+			async || (work().await, true),
+		)
+		.await
+	}
+
+	/// Limit work on this token to `limit`, and keep the token usable after.
+	///
+	/// ```ignore
+	/// let answer = outside.deadline(limit).run(provider.infer(outside, request)).await;
+	/// ```
+	///
+	/// `tokio::time::timeout` drops the work wherever it stands, which poisons
+	/// this owner, so its caller could not record the outcome. A deadline ends
+	/// external I/O at once. It lets a transaction, or any other operation with
+	/// a disposal to confirm, finish first.
+	pub fn deadline(&self, limit: Duration) -> Deadline {
+		Deadline {
+			limit,
+			stage: self.stage.clone(),
+		}
 	}
 
 	/// Hold the loan for a named operation and keep this owner poisoned if the
@@ -303,9 +413,27 @@ impl OutsideTx {
 		should_fence_owner: impl FnOnce() -> bool,
 		work: impl AsyncFnOnce() -> (T, bool),
 	) -> T {
+		self.hold(Stage::DISPOSING, operation, should_fence_owner, work)
+			.await
+	}
+
+	async fn hold<T>(
+		&mut self,
+		step: u8,
+		operation: &'static str,
+		should_fence_owner: impl FnOnce() -> bool,
+		work: impl AsyncFnOnce() -> (T, bool),
+	) -> T {
 		self.assert_current_task(operation);
 		let owner = self.owner;
-		let mut guard = PoisonOnDrop::new(owner, &mut self.poisoned, operation, should_fence_owner);
+		self.stage.enter(step);
+		let mut guard = PoisonOnDrop::new(
+			owner,
+			&mut self.poisoned,
+			operation,
+			should_fence_owner,
+			&self.stage,
+		);
 		let (output, disposed) = ExclusivePoll {
 			owner,
 			future: Box::pin(work()),
@@ -492,13 +620,7 @@ mod tracking {
 mod tests {
 	use super::*;
 	use futures_util::FutureExt;
-	use std::{
-		panic::AssertUnwindSafe,
-		sync::{
-			Arc,
-			atomic::{AtomicBool, AtomicUsize, Ordering},
-		},
-	};
+	use std::{panic::AssertUnwindSafe, sync::atomic::AtomicUsize};
 
 	#[tokio::test]
 	async fn a_cancelled_or_panicking_root_releases_issuance() {
@@ -689,6 +811,49 @@ mod tests {
 				},
 			)
 			.await;
+		}))
+		.await
+		.unwrap();
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_deadline_ends_an_exchange_but_waits_for_a_disposal() {
+		const LIMIT: Duration = Duration::from_secs(1);
+		tokio::spawn(OutsideTx::with_owner(async {
+			OutsideTx::with_root(
+				|_| {},
+				async |token| {
+					let ended = token
+						.deadline(LIMIT)
+						.run(token.exclusive(std::future::pending::<()>))
+						.await;
+					assert_eq!(ended, Err(DeadlineElapsed));
+
+					// The transaction outlives the deadline; the exchange after it does not.
+					let disposed = AtomicBool::new(false);
+					let ended = token
+						.deadline(LIMIT)
+						.run(async {
+							token
+								.exclusive_disposing("test scope", async || {
+									tokio::time::sleep(LIMIT * 2).await;
+									disposed.store(true, Ordering::SeqCst);
+									((), true)
+								})
+								.await;
+							token.exclusive(std::future::pending::<()>).await;
+						})
+						.await;
+					assert_eq!(ended, Err(DeadlineElapsed));
+					assert!(disposed.load(Ordering::SeqCst));
+
+					let kept = token.deadline(LIMIT).run(token.exclusive(async || 7)).await;
+					assert_eq!(kept, Ok(7));
+				},
+			)
+			.await;
+			// The owner is free as well, so another root can follow.
+			OutsideTx::with_root(|_| {}, async |_| {}).await;
 		}))
 		.await
 		.unwrap();

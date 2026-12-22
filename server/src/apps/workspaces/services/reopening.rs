@@ -337,8 +337,7 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 		let store = &f.store;
 		let response = crate::database::provider_io::run_owner(
 			crate::database::provider_io::run_root(async |outside| {
-				tokio::time::timeout(
-					timeout,
+				outside.deadline(timeout).run(
 					observation.infer(outside, store, &scope, &mut receipt, provider.as_ref(), request),
 				)
 				.await

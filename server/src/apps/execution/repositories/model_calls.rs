@@ -542,25 +542,24 @@ impl aidash_application::ports::ModelProvider for WorkbenchProvider {
 		let mut observation =
 			super::cache::Observation::new(&self.store, &scope, progress, &attempt, &request, None)
 				.await;
-		let result = tokio::time::timeout(
-			WORKBENCH_MODEL_TIMEOUT,
-			observation.infer(
+		let result = outside
+			.deadline(WORKBENCH_MODEL_TIMEOUT)
+			.run(observation.infer(
 				outside,
 				&self.store,
 				&scope,
 				&mut attempt,
 				self.provider.as_ref(),
 				request,
-			),
-		)
-		.await
-		.unwrap_or_else(|_| {
-			Err(aidash_application::Error::upstream(
-				aidash_application::upstream::Service::ModelProvider,
-				"infer",
-				"Workbench model request timed out",
 			))
-		});
+			.await
+			.unwrap_or_else(|_| {
+				Err(aidash_application::Error::upstream(
+					aidash_application::upstream::Service::ModelProvider,
+					"infer",
+					"Workbench model request timed out",
+				))
+			});
 		let usage = model_calls::usage(&result);
 		observation
 			.record(&self.store, &scope, reported(&usage))

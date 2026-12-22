@@ -2985,7 +2985,9 @@ ACCESS_SUSPEND_CALL = re.compile(
 )
 ACCESS_SUSPENDED_ERROR = "authorization transaction is suspended"
 ACCESS_TRANSACTION_STRUCT = re.compile(r"\bstruct\s+AccessTransaction\b")
-ACCESS_TRANSACTION_OPTIONAL = re.compile(r"\btransaction\s*:\s*Option\s*<")
+ACCESS_TRANSACTION_OPTIONAL = re.compile(
+    r"\btransaction\s*:\s*(?:(?:::\s*)?(?:std|core)\s*::\s*option\s*::\s*)?Option\s*<"
+)
 NO_SUSPEND_PORT_FILES = (
     "crates/aidash-application/src/ports/authorization/tools.rs",
     "crates/aidash-application/src/ports/semantic/run_context.rs",
@@ -2993,7 +2995,7 @@ NO_SUSPEND_PORT_FILES = (
 )
 EXECUTION_PORT_FILE = "crates/aidash-application/src/ports/execution.rs"
 EXECUTION_AUTHORITY_TRAIT = re.compile(r"\btrait\s+ExecutionAuthority\b")
-FN_SUSPEND_DEF = re.compile(r"\bfn\s+suspend\s*\(")
+FN_SUSPEND_DEF = re.compile(r"\bfn\s+suspend\s*[(<]")
 
 
 def _braced_block(text, pattern):
@@ -3092,12 +3094,44 @@ def check_no_access_suspend(root):
     return errors
 
 
+TIMEOUT_CALL = re.compile(r"\btimeout(?:_at)?\s*\(")
+OUTSIDE_ARGUMENT = re.compile(r"\b\w*outside\b")
+# A closure or future that opens a root of its own drops that root with it.
+OWN_ROOT_CALL = re.compile(r"\b(?:run_owner|run_root|with_owner)\s*\(")
+
+
+def check_outside_deadlines(root):
+    """A dropped future poisons the OutsideTx it borrowed (#2015, ADR 0234)."""
+    errors = []
+    for rel, path in rust_files_under(root, *_outside_tx_scan_roots(root)):
+        if is_test_rs(rel):
+            continue
+        raw = path.read_text()
+        if "timeout" not in raw or "outside" not in raw:
+            continue
+        _, clean = _strip_test_items(*_scan_rust_lex(raw))
+        for match in TIMEOUT_CALL.finditer(clean):
+            depth, end = 0, match.end() - 1
+            for end in range(match.end() - 1, len(clean)):
+                depth += {"(": 1, ")": -1}.get(clean[end], 0)
+                if depth == 0:
+                    break
+            arguments = clean[match.end() : end]
+            if OUTSIDE_ARGUMENT.search(arguments) and not OWN_ROOT_CALL.search(arguments):
+                line = clean.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{rel}:{line}: a timeout around borrowed OutsideTx work poisons it; use OutsideTx::deadline(limit).run(..) (#2015, ADR 0234)"
+                )
+    return errors
+
+
 CHECKS = {
     "auxiliary-audit": check_auxiliary_audit,
     "event-writers": check_event_writers,
     "lock-waits": check_lock_waits,
     "transaction-ownership": check_transaction_ownership,
     "outside-tx-roots": check_outside_tx_roots,
+    "outside-deadlines": check_outside_deadlines,
     "no-access-suspend": check_no_access_suspend,
     "drive-index-single-send": check_drive_index_single_send_sole_callers,
     "conductor-queue-writes": check_conductor_queue_writes,
