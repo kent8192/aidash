@@ -28,6 +28,9 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("judge_generation", FieldType::BigInteger)
 					.with_not_null(true),
 				ColumnDefinition::new("logical_judgment_id", FieldType::Text).with_not_null(true),
+				ColumnDefinition::new("delivery", FieldType::BigInteger)
+					.with_not_null(true)
+					.with_default(Some("1".to_owned())),
 				ColumnDefinition::new("is_paid", FieldType::Boolean)
 					.with_not_null(true)
 					.with_default(Some("false".to_owned())),

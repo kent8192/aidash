@@ -1132,6 +1132,179 @@ async fn a_failed_local_judgment_is_handed_over_again(#[future] database: Databa
 	assert!(exec.judge_until.is_none());
 }
 
+/// A Card Writer took a local judgment, stalled, and comes back after the row
+/// was given up and handed over again. Its old judgment settles nothing.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_late_card_writer_cannot_settle_the_next_delivery(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let JudgePair {
+		fed,
+		scope,
+		card,
+		creator,
+		mut access,
+		mut saved,
+		..
+	} = judge_pair(&database, Some("Verify output.")).await;
+	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
+	let hold = JudgeRequestPayload::for_decision(&Decision::Hold(READ_HOLD), None);
+	let first = enqueue_judge_request_in_tx(
+		&mut **access.tx,
+		&candidate,
+		&hold,
+		false,
+		RetryIntent::CrashOrContentionRecovery,
+	)
+	.await
+	.unwrap();
+	let old = discover_oldest_judge_request(&mut **access.tx, card, &BTreeSet::new())
+		.await
+		.unwrap()
+		.unwrap();
+	lock_order::execute_update_for_mode(
+		&mut **access.tx,
+		LockResource::CardJudgeRequests,
+		vec![LockKey::Uuid(old.id)],
+		LockMode::NoKeyUpdate,
+		false,
+		|update| {
+			update
+				.value_expr(Alias::new("failed_at"), Expr::current_timestamp())
+				.and_where(Expr::col("id").eq(Expr::value(old.id)));
+		},
+	)
+	.await
+	.unwrap();
+	// The same decision again: only the delivery tells the two apart.
+	let again = enqueue_judge_request_in_tx(
+		&mut **access.tx,
+		&candidate,
+		&hold,
+		false,
+		RetryIntent::CrashOrContentionRecovery,
+	)
+	.await
+	.unwrap();
+	assert_eq!((again.id, again.new), (first.id, true));
+	access.finish(Ok(())).await.unwrap();
+
+	let mut tx = fed.store.pool.begin(&scope).await.unwrap();
+	assert!(matches!(
+		lock_and_verify_judge_request(&mut *tx, card, &old).await,
+		Err(Error::RunLockContended)
+	));
+	assert!(matches!(
+		complete_judge_request_in_tx(&mut *tx, &old).await,
+		Err(Error::RunLockContended)
+	));
+	tx.rollback().await.unwrap();
+	for _ in 0..3 {
+		let gave_up = crate::apps::execution::repositories::settle::judge_failed(
+			&fed.store,
+			&scope,
+			old.id,
+			old.delivery,
+			&Error::Forbidden,
+			false,
+		)
+		.await
+		.unwrap();
+		assert!(!gave_up, "the failure of the old delivery is not counted");
+	}
+	let waiting = only_request(&fed.store, &scope, candidate.item_task_id)
+		.await
+		.unwrap();
+	assert!(!waiting.failed && !waiting.applied);
+
+	insert_active_subnode(&fed.store, &scope, card, creator).await;
+	crate::apps::execution::repositories::settle::drain_all(&fed, &scope, card).await;
+	assert_eq!(
+		first_execution(&fed.store, &scope, card).await.phase,
+		ItemPhase::JudgmentHold
+	);
+	assert!(
+		only_request(&fed.store, &scope, candidate.item_task_id)
+			.await
+			.is_none()
+	);
+}
+
+/// The oldest judgment meets a temporary failure for as long as a later one
+/// waits. The later one is applied, and the oldest is tried again after it.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_judgment_that_keeps_failing_lets_the_next_one_pass(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let JudgePair {
+		fed,
+		scope,
+		card,
+		creator,
+		second_task,
+		mut access,
+		mut saved,
+		..
+	} = judge_pair(&database, Some("Verify output.")).await;
+	let candidate = reserve_first_judge_candidate(card, creator, &mut access, &mut saved).await;
+	let hold = JudgeRequestPayload::for_decision(&Decision::Hold(READ_HOLD), None);
+	enqueue_judge_request_in_tx(
+		&mut **access.tx,
+		&candidate,
+		&hold,
+		false,
+		RetryIntent::CrashOrContentionRecovery,
+	)
+	.await
+	.unwrap();
+	access.finish(Ok(())).await.unwrap();
+	insert_active_subnode(&fed.store, &scope, card, creator).await;
+	// Its own transaction, so that it arrived later. The second item is not
+	// reserved, so applying this stale judgment only removes it.
+	let mut behind = candidate.clone();
+	behind.item_id = "p2".into();
+	behind.item_task_id = second_task;
+	let mut tx = fed.store.pool.begin(&scope).await.unwrap();
+	enqueue_judge_request_in_tx(
+		&mut *tx,
+		&behind,
+		&hold,
+		false,
+		RetryIntent::CrashOrContentionRecovery,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	sqlx::raw_sql(&format!(
+		r#"
+		CREATE FUNCTION refuse_while_another_waits() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			IF OLD.item_task_id = '{}'
+				AND EXISTS (SELECT 1 FROM card_judge_requests WHERE id <> OLD.id) THEN
+				RAISE EXCEPTION 'judgment busy' USING ERRCODE='55P03';
+			END IF;
+			RETURN OLD;
+		END $$;
+		CREATE TRIGGER refuse_while_another_waits
+			BEFORE DELETE ON card_judge_requests
+			FOR EACH ROW EXECUTE FUNCTION refuse_while_another_waits();
+		"#,
+		candidate.item_task_id
+	))
+	.execute(&database.owner_connection.clone().into_postgres().unwrap())
+	.await
+	.unwrap();
+
+	crate::apps::execution::repositories::settle::drain_all(&fed, &scope, card).await;
+	for task in [second_task, candidate.item_task_id] {
+		assert!(only_request(&fed.store, &scope, task).await.is_none());
+	}
+	assert_eq!(
+		first_execution(&fed.store, &scope, card).await.phase,
+		ItemPhase::JudgmentHold
+	);
+}
+
 /// A held item is judged again while the queue is full. If its outcome is lost,
 /// the Conductor still has to hear of it.
 #[rstest::rstest]

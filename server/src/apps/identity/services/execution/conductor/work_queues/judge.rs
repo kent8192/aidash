@@ -308,6 +308,8 @@ pub(crate) enum JudgeStepOutcome {
 	},
 	Failed {
 		request_id: Uuid,
+		/// The delivery that failed. A later one of the same request did not.
+		delivery: i64,
 		is_paid: bool,
 		error: Error,
 	},
@@ -321,6 +323,8 @@ enum ApplyOutcome {
 #[derive(Clone)]
 struct PendingJudgeRequest {
 	id: Uuid,
+	/// Counts how often this row was handed over (ADR 0233 §3).
+	delivery: i64,
 	tenant: String,
 	card_id: Uuid,
 	item_task_id: Uuid,
@@ -337,6 +341,7 @@ struct PendingJudgeRequest {
 fn decode_pending_judge_request(row: &native::Row) -> Result<PendingJudgeRequest> {
 	Ok(PendingJudgeRequest {
 		id: row.try_get("id")?,
+		delivery: row.try_get("delivery")?,
 		tenant: row.try_get("tenant")?,
 		card_id: row.try_get("card_id")?,
 		item_task_id: row.try_get("item_task_id")?,
@@ -365,6 +370,7 @@ async fn discover_oldest_judge_request(
 			.columns(
 				[
 					"id",
+					"delivery",
 					"tenant",
 					"card_id",
 					"item_task_id",
@@ -403,6 +409,7 @@ async fn lock_and_verify_judge_request(
 		.columns(
 			[
 				"id",
+				"delivery",
 				"tenant",
 				"card_id",
 				"item_task_id",
@@ -436,7 +443,8 @@ async fn lock_and_verify_judge_request(
 		return Ok(None);
 	};
 	let confirmed = decode_pending_judge_request(&row)?;
-	if confirmed.tenant != discovered.tenant
+	if confirmed.delivery != discovered.delivery
+		|| confirmed.tenant != discovered.tenant
 		|| confirmed.card_id != discovered.card_id
 		|| confirmed.item_task_id != discovered.item_task_id
 		|| confirmed.item_attempt_id != discovered.item_attempt_id
@@ -529,7 +537,8 @@ async fn discard_judge_request(
 						Expr::current_timestamp(),
 					)
 					.value(Alias::new("last_error"), CARD_CLOSED)
-					.and_where(Expr::col("id").eq(Expr::value(request.id)));
+					.and_where(Expr::col("id").eq(Expr::value(request.id)))
+					.and_where(Expr::col("delivery").eq(Expr::value(request.delivery)));
 			},
 		)
 		.await?;
@@ -553,11 +562,13 @@ async fn discard_judge_request(
 	Ok(discarded)
 }
 
+/// Settle one delivery of a request. A later delivery of the same row is
+/// another judgment, so completing it from here is refused.
 async fn complete_judge_request_in_tx(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	request: &PendingJudgeRequest,
 ) -> Result<()> {
-	if request.is_paid {
+	let settled = if request.is_paid {
 		// Retain paid rows permanently as an audit and uniqueness barrier.
 		lock_order::execute_update_for_mode(
 			tx,
@@ -568,10 +579,11 @@ async fn complete_judge_request_in_tx(
 			|update| {
 				update
 					.value_expr(Alias::new("applied_at"), Expr::current_timestamp())
-					.and_where(Expr::col("id").eq(Expr::value(request.id)));
+					.and_where(Expr::col("id").eq(Expr::value(request.id)))
+					.and_where(Expr::col("delivery").eq(Expr::value(request.delivery)));
 			},
 		)
-		.await?;
+		.await?
 	} else {
 		// Drop applied unpaid local rows so resumed local checks at generation 0
 		// can re-enqueue under the full table uniqueness constraint.
@@ -581,12 +593,18 @@ async fn complete_judge_request_in_tx(
 			vec![LockKey::Uuid(request.id)],
 			false,
 			|delete| {
-				delete.and_where(Expr::col("id").eq(Expr::value(request.id)));
+				delete
+					.and_where(Expr::col("id").eq(Expr::value(request.id)))
+					.and_where(Expr::col("delivery").eq(Expr::value(request.delivery)));
 			},
 		)
-		.await?;
+		.await?
+	};
+	if settled == 1 {
+		Ok(())
+	} else {
+		Err(Error::RunLockContended)
 	}
-	Ok(())
 }
 
 /// The `card_judge_requests` row that carries a judgment.
@@ -599,7 +617,9 @@ struct HandoffRow {
 ///
 /// A generation carries one judgment. Handing the same judgment over again, or
 /// losing the race to one that still waits, returns the existing row. A local
-/// row that the Card Writer gave up on gets the new judgment and a fresh start.
+/// row that the Card Writer gave up on gets the new judgment, a fresh start and
+/// the next `delivery` number, so that a Card Writer which still holds the old
+/// judgment can neither apply, complete nor fail the new one.
 /// A different judgment for a settled generation is an error: no row would be
 /// left for the Card Writer to apply.
 async fn enqueue_judge_request_in_tx(
@@ -720,6 +740,7 @@ async fn enqueue_judge_request_in_tx(
 						update.value_expr(Alias::new(column), Expr::cust("NULL"));
 					}
 					update
+						.value_expr(Alias::new("delivery"), Expr::cust("delivery + 1"))
 						.value(Alias::new("attempts"), 0_i32)
 						.value(Alias::new("failures"), 0_i32)
 						.and_where(Expr::col("id").eq(Expr::value(id)))
@@ -4049,6 +4070,7 @@ pub(crate) async fn apply_next_card_judge_request(
 		return Ok(JudgeStepOutcome::Idle);
 	};
 	let request_id = discovered.id;
+	let delivery = discovered.delivery;
 	let is_paid = discovered.is_paid;
 	if closed {
 		return Ok(
@@ -4056,11 +4078,13 @@ pub(crate) async fn apply_next_card_judge_request(
 				Ok(true) => JudgeStepOutcome::Applied { thread: None },
 				Ok(false) => JudgeStepOutcome::Failed {
 					request_id,
+					delivery,
 					is_paid,
 					error: Error::RunLockContended,
 				},
 				Err(error) => JudgeStepOutcome::Failed {
 					request_id,
+					delivery,
 					is_paid,
 					error,
 				},
@@ -4073,6 +4097,7 @@ pub(crate) async fn apply_next_card_judge_request(
 			Err(error) => {
 				return Ok(JudgeStepOutcome::Failed {
 					request_id,
+					delivery,
 					is_paid,
 					error: error.into(),
 				});
@@ -4083,6 +4108,7 @@ pub(crate) async fn apply_next_card_judge_request(
 		Err(error) => {
 			return Ok(JudgeStepOutcome::Failed {
 				request_id,
+				delivery,
 				is_paid,
 				error: error.into(),
 			});
@@ -4117,7 +4143,7 @@ pub(crate) async fn apply_next_card_judge_request(
 			else {
 				return Ok(JudgeStepOutcome::Idle);
 			};
-			if current_oldest.id != discovered.id {
+			if current_oldest.id != discovered.id || current_oldest.delivery != delivery {
 				return Err(Error::RunLockContended);
 			}
 			access.tx.native_mut().savepoint("card_judge_apply").await?;
@@ -4226,6 +4252,7 @@ pub(crate) async fn apply_next_card_judge_request(
 		Ok(outcome) => Ok(outcome),
 		Err(error) => Ok(JudgeStepOutcome::Failed {
 			request_id,
+			delivery,
 			is_paid,
 			error,
 		}),

@@ -135,16 +135,23 @@ impl SchedulerState {
 	}
 }
 
-/// Requests of one kind that cannot proceed yet, so that those behind them do.
-/// A turn tries a bounded number of requests, so one that ends before it reached
-/// the end of the queue leaves these for the next turn, which goes on behind
-/// them. Otherwise a full turn of waiting requests would hide the rest for good.
+/// Requests of one kind that a pass over the queue leaves behind, so that those
+/// behind them proceed. A turn tries a bounded number of requests, so one that
+/// ends before it reached the end of the queue leaves these for the next turn,
+/// which goes on behind them. Otherwise a full turn of waiting requests would
+/// hide the rest for good.
+///
+/// Every try either settles a request, which restarts the pass, or adds one to
+/// `ids`. A pass therefore ends after at most one turn per queued request, and
+/// each request is looked at again then, whatever the others keep returning.
 struct SetAside {
 	card: Uuid,
 	kind: QueueKind,
 	ids: BTreeSet<Uuid>,
-	/// Whether an earlier turn set some of them aside.
-	carried: bool,
+	/// Whether the turn that reaches the end of the queue goes on at its front:
+	/// an earlier turn set some of these aside, or one of them failed and is
+	/// tried again within the turn.
+	again: bool,
 }
 
 impl SetAside {
@@ -158,23 +165,34 @@ impl SetAside {
 		Self {
 			card,
 			kind,
-			carried: !ids.is_empty(),
+			again: !ids.is_empty(),
 			ids,
 		}
+	}
+
+	/// Passes over a request that waits for something another one may bring.
+	fn waits(&mut self, id: Uuid) {
+		self.ids.insert(id);
+	}
+
+	/// Passes over a request that failed, and comes back to it.
+	fn failed(&mut self, id: Uuid) {
+		self.ids.insert(id);
+		self.again = true;
 	}
 
 	/// Starts again at the front of the queue.
 	fn restart(&mut self) {
 		self.ids.clear();
-		self.carried = false;
+		self.again = false;
 	}
 
 	/// Nothing is left behind these requests. Returns whether this turn has to
-	/// look at the front too, which it skipped for requests of an earlier turn.
+	/// look at the front too.
 	fn reached_end(&mut self) -> bool {
-		let skipped = self.carried;
+		let again = self.again;
 		self.restart();
-		skipped
+		again
 	}
 
 	fn keep(self) {
@@ -789,7 +807,7 @@ async fn run_turn(
 					Err(error) => Some(error),
 				};
 				// One undeliverable notice must not hold back the others.
-				undeliverable.ids.insert(request);
+				undeliverable.waits(request);
 				scheduler.record_deferral(kind);
 				if let Some(error) = &error {
 					tracing::warn!(%card, %request, %error, "delivering an Intervention failed");
@@ -834,7 +852,7 @@ async fn run_turn(
 						awaiting_slot.restart();
 					}
 					Ok(JudgeStepOutcome::Deferred { request_id }) => {
-						awaiting_slot.ids.insert(request_id);
+						awaiting_slot.waits(request_id);
 						scheduler.record_deferral(kind);
 						if let Some(elapsed) = record_slow_waiting(card, kind, Instant::now()) {
 							tracing::warn!(
@@ -847,11 +865,17 @@ async fn run_turn(
 					}
 					Ok(JudgeStepOutcome::Failed {
 						request_id,
+						delivery,
 						is_paid,
 						error,
 					}) => {
+						// It is tried again after the requests behind it, so it
+						// keeps neither them nor the ones before it from their turn.
+						awaiting_slot.failed(request_id);
 						let transient = retryable(&error);
-						match judge_failed(store, scope, request_id, &error, transient).await {
+						match judge_failed(store, scope, request_id, delivery, &error, transient)
+							.await
+						{
 							Ok(true) if is_paid => scheduler.wake(QueueKind::Intervention),
 							Ok(_) => {}
 							Err(record) => {
@@ -932,13 +956,15 @@ async fn next_judge_intervention(
 	Ok(next)
 }
 
-/// Counts a failed try of a `card_judge_requests` row without ever deleting
-/// it. Returns `true` when non-transient failures reached `GIVE_UP_AFTER` and
-/// set `failed_at`.
-async fn judge_failed(
+/// Counts a failed try of one `delivery` of a `card_judge_requests` row without
+/// ever deleting it. A later delivery of the row is another judgment and keeps
+/// its own count. Returns `true` when non-transient failures reached
+/// `GIVE_UP_AFTER` and set `failed_at`.
+pub(crate) async fn judge_failed(
 	store: &Store,
 	scope: &TenancyScope,
 	request_id: Uuid,
+	delivery: i64,
 	error: &Error,
 	transient: bool,
 ) -> Result<bool> {
@@ -955,6 +981,7 @@ async fn judge_failed(
 				.value_expr(Alias::new(counter), Expr::cust(format!("{counter} + 1")))
 				.value(Alias::new("last_error"), text)
 				.and_where(Expr::col("id").eq(Expr::value(request_id)))
+				.and_where(Expr::col("delivery").eq(Expr::value(delivery)))
 				.and_where(Expr::col("applied_at").is_null())
 				.and_where(Expr::col("failed_at").is_null());
 			if !transient {
@@ -973,6 +1000,7 @@ async fn judge_failed(
 			.expr_as(Expr::col("failed_at").is_not_null(), Alias::new("gave_up"))
 			.from(Alias::new("card_judge_requests"))
 			.and_where(Expr::col("id").eq(Expr::value(request_id)))
+			.and_where(Expr::col("delivery").eq(Expr::value(delivery)))
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_optional(&mut *tx)
@@ -1836,7 +1864,7 @@ mod tests {
 		let first = Uuid::new_v4();
 		let mut turn = SetAside::resume(card, QueueKind::Judge);
 		assert!(!turn.reached_end(), "nothing was skipped");
-		turn.ids.insert(first);
+		turn.waits(first);
 		turn.keep();
 
 		let mut other = SetAside::resume(card, QueueKind::Intervention);
@@ -1846,10 +1874,53 @@ mod tests {
 		let mut next = SetAside::resume(card, QueueKind::Judge);
 		assert_eq!(next.ids, BTreeSet::from([first]));
 		assert!(next.reached_end(), "the front was skipped and comes next");
-		next.ids.insert(first);
+		next.waits(first);
 		assert!(!next.reached_end(), "one turn passes the queue once");
 		next.keep();
 		assert!(SetAside::resume(card, QueueKind::Judge).ids.is_empty());
+	}
+
+	/// Sixteen requests wait for a slot and the one behind them keeps failing.
+	/// Once a slot is free the front request has to be tried within a bounded
+	/// number of turns.
+	#[test]
+	fn a_failing_request_does_not_keep_the_waiting_ones_aside() {
+		let card = Uuid::new_v4();
+		let queue: Vec<Uuid> = (0..=PER_KIND_ATTEMPT_CAP).map(|_| Uuid::new_v4()).collect();
+		let failing = queue[PER_KIND_ATTEMPT_CAP];
+		let mut front_tried = Vec::new();
+		// A sweep's turn ends at the first back-off.
+		for turn in 0..4 {
+			let mut aside = SetAside::resume(card, QueueKind::Judge);
+			for _ in 0..PER_KIND_ATTEMPT_CAP {
+				let Some(next) = queue.iter().find(|id| !aside.ids.contains(id)) else {
+					if aside.reached_end() {
+						continue;
+					}
+					break;
+				};
+				if *next == queue[0] {
+					front_tried.push(turn);
+				}
+				if *next == failing {
+					aside.failed(*next);
+					break;
+				}
+				aside.waits(*next);
+			}
+			aside.keep();
+		}
+		assert_eq!(front_tried, [0, 2], "the front is tried every second turn");
+	}
+
+	#[test]
+	fn a_failed_request_is_tried_again_in_its_turn() {
+		let card = Uuid::new_v4();
+		let mut turn = SetAside::resume(card, QueueKind::Judge);
+		turn.failed(Uuid::new_v4());
+		assert!(turn.reached_end(), "it goes on at the front");
+		assert!(turn.ids.is_empty());
+		assert!(!turn.reached_end());
 	}
 
 	#[test]

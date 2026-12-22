@@ -40,6 +40,10 @@ pub struct CardJudgeRequest {
 	/// no-receipt judgments and paid judgments).
 	#[field(field_type = "text")]
 	pub logical_judgment_id: String,
+	/// Rises each time a judgment is handed over again in this row, so that a
+	/// Card Writer holding an earlier one cannot settle a later one.
+	#[field(default = 1)]
+	pub delivery: i64,
 	#[field(default = false)]
 	pub is_paid: bool,
 	#[field(null = true, field_type = "text")]
