@@ -1,4 +1,4 @@
-//! ADR 0238 PR 4 E2E tests:
+//! ADR 0252 PR 4 E2E tests:
 //! - #1414: standalone External Agent Topology applies and admits without a
 //!   synthetic internal Agent subject or `BindingSnapshot`, and enforces live
 //!   `agent.execute` Catalog Approval via `UseRecheck`.

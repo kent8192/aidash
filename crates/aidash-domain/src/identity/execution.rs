@@ -42,7 +42,7 @@ impl ExecutionGrant {
 			&& self.agent_matches(&run.home_node, run)
 	}
 	/// Worker grant match for a direct External Agent seat, which retains the
-	/// delegating requester's chain without a synthetic internal Agent subject (ADR 0238).
+	/// delegating requester's chain without a synthetic internal Agent subject (ADR 0252).
 	pub fn matches_external_worker(&self, deployment: &str, run: &RunMetadata) -> bool {
 		run.is_local(deployment)
 			&& self.run_id == run.id
@@ -57,7 +57,7 @@ impl ExecutionGrant {
 			&& self.thread_id == run.thread_id
 			&& self.agent_matches(&run.home_node, run)
 	}
-	/// Inherited grant match for a direct External Agent seat (ADR 0238).
+	/// Inherited grant match for a direct External Agent seat (ADR 0252).
 	pub fn matches_external_inherited(
 		&self,
 		identity: &ExecutionPrincipal,
@@ -83,7 +83,7 @@ impl ExecutionGrant {
 			&& self.credential_id == identity.credential_id
 			&& self.agent_matches(&format!("{deployment}/{}", run.node), run)
 	}
-	/// Refreshed grant match for a direct External Agent seat (ADR 0238).
+	/// Refreshed grant match for a direct External Agent seat (ADR 0252).
 	pub fn matches_external_refreshed(
 		&self,
 		identity: &ExecutionPrincipal,

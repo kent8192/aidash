@@ -1107,7 +1107,7 @@ impl Management<'_> {
 		.await
 	}
 
-	/// Create and delegate a standalone External Agent seat Task (ADR 0238 §1).
+	/// Create and delegate a standalone External Agent seat Task (ADR 0252 §1).
 	#[allow(clippy::too_many_arguments)]
 	pub(crate) async fn task_for_external(
 		&mut self,

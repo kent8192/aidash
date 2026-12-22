@@ -1,4 +1,4 @@
-//! Tenant-owned Profile Coordinator repository (ADR 0238 §6).
+//! Tenant-owned Profile Coordinator repository (ADR 0252 §6).
 //!
 //! Coordinates credential generations, coalesced sign-in / missing-API-key /
 //! allowance-outage holds, durable per-Run / per-Work-Queue wait subscriptions,
@@ -577,7 +577,7 @@ pub(crate) async fn resolve_sign_in_for_request(
 }
 
 /// Transition active `SignIn` holds older than `SIGN_IN_SECONDS` into a
-/// resumable expired hold without dropping waiting subscriptions (ADR 0238).
+/// resumable expired hold without dropping waiting subscriptions (ADR 0252).
 pub(crate) async fn expire_stale_sign_in_holds(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -627,7 +627,7 @@ pub(crate) async fn expire_stale_sign_in_holds(
 }
 
 /// Release active `AllowanceOutage` holds whose `resets_at` deadline has passed
-/// so subscribed Cards and Runs resume automatically (ADR 0238 §6).
+/// so subscribed Cards and Runs resume automatically (ADR 0252 §6).
 pub(crate) async fn resolve_due_allowance_outages(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -723,7 +723,7 @@ pub(crate) async fn open_or_join_api_key_hold(
 }
 
 /// Produce an explicit `ExternalAgentSignal::ApiKeyRejected` for a refused
-/// entered key without entering `ApiKeyHold` (ADR 0188, ADR 0238).
+/// entered key without entering `ApiKeyHold` (ADR 0188, ADR 0252).
 #[allow(dead_code)] // Consumed by direct-seat adapter observation mapping in PR 4.
 pub(crate) fn classify_api_key_rejected(
 	profile: AcpProfileKey,
@@ -871,7 +871,7 @@ pub(crate) async fn re_evaluate_api_key_holds_for_secret(
 
 /// Open or join a shared `AllowanceOutage` hold and its ADR 0184
 /// `dependency_outages` record atomically inside the caller's transaction
-/// (never opening an isolated untracked DB transaction; ADR 0238).
+/// (never opening an isolated untracked DB transaction; ADR 0252).
 pub(crate) async fn open_or_join_allowance_outage(
 	tx: &mut dyn TransactionExecutor,
 	profile: &AcpProfileKey,
@@ -982,7 +982,7 @@ pub(crate) async fn resolve_allowance_outage(
 }
 
 /// Open a person-owned `HumanRequest` offering `ReconciliationChoice` for an
-/// uncertain External Agent Operation (ADR 0238 §4).
+/// uncertain External Agent Operation (ADR 0252 §4).
 pub(crate) async fn open_reconciliation_request(
 	store: &Store,
 	tx: &mut dyn TransactionExecutor,

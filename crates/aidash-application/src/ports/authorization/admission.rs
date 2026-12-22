@@ -46,7 +46,7 @@ pub trait ExecutionAdmissionSession: ExecutionGrantSession {
 		config: &AgentConfig,
 		agent: &str,
 	) -> Result<Option<Uuid>>;
-	/// Prepare a Working Area thread for a direct External Agent seat (ADR 0238).
+	/// Prepare a Working Area thread for a direct External Agent seat (ADR 0252).
 	async fn prepare_external_thread(
 		&mut self,
 		_task: &Task,
@@ -63,7 +63,7 @@ pub trait ExecutionAdmissionSession: ExecutionGrantSession {
 		snapshot: &aidash_domain::registry::bindings::BindingSnapshot,
 	) -> Result<Task>;
 	/// Claim a Task directly for an External Agent seat without an internal
-	/// `BindingSnapshot` or Aidash model (ADR 0238).
+	/// `BindingSnapshot` or Aidash model (ADR 0252).
 	async fn claim_external(
 		&mut self,
 		_task: &Task,
@@ -100,7 +100,7 @@ pub trait ExecutionAdmissionSession: ExecutionGrantSession {
 		config: &AgentConfig,
 		agent: &str,
 	) -> Result<()>;
-	/// Bind a Working Area for a direct External Agent seat (ADR 0238).
+	/// Bind a Working Area for a direct External Agent seat (ADR 0252).
 	async fn admit_external_thread(
 		&mut self,
 		_task: &Task,

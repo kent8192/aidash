@@ -50,7 +50,7 @@ impl Run {
 			.map(|snapshot| *snapshot))
 	}
 
-	/// The pinned direct External Agent seat snapshot in a Run's context, if any (ADR 0238).
+	/// The pinned direct External Agent seat snapshot in a Run's context, if any (ADR 0252).
 	pub(crate) async fn external_agent_seat_in(
 		tx: &mut dyn TransactionExecutor,
 		id: Uuid,
@@ -78,7 +78,7 @@ impl Run {
 		Ok(serde_json::from_value(value).ok())
 	}
 
-	/// True only when a Run's stored context pins a direct External Agent seat (ADR 0238).
+	/// True only when a Run's stored context pins a direct External Agent seat (ADR 0252).
 	pub(crate) async fn is_external_agent_seat_in(
 		tx: &mut dyn TransactionExecutor,
 		id: Uuid,

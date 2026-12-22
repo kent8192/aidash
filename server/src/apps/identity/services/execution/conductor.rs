@@ -303,7 +303,7 @@ pub(crate) async fn require_handoff_reads(
 
 /// Verify handoff visibility for internal or direct External Agent seats.
 /// External Agent seats retain the delegating requester's subject chain
-/// verbatim without appending a synthetic internal `agent_subject` (ADR 0238 §1).
+/// verbatim without appending a synthetic internal `agent_subject` (ADR 0252 §1).
 pub(crate) async fn require_handoff_reads_for(
 	access: &mut Access,
 	source: &aidash_domain::RunMetadata,

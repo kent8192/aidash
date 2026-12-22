@@ -1,4 +1,4 @@
-//! Boundary-typed Runner wire observations and capability negotiation (ADR 0236, ADR 0238).
+//! Boundary-typed Runner wire observations and capability negotiation (ADR 0236, ADR 0252).
 
 use aidash_domain::external_agent::{
 	AcpProfileKey, AcpProfileMode, CLAUDE_API_KEY_SECRET, ExternalAgentSignal,

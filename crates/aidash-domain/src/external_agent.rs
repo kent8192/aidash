@@ -76,7 +76,7 @@ impl Harness {
 	}
 }
 
-/// How an External Agent authenticates in the current Deployment Offering (ADR 0238).
+/// How an External Agent authenticates in the current Deployment Offering (ADR 0252).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ExternalAgentAuthMode {
@@ -97,7 +97,7 @@ impl ExternalAgentAuthMode {
 	}
 }
 
-/// How an ACP Runner mounts and shares a Profile's master `/profile` directory (ADR 0193, ADR 0238).
+/// How an ACP Runner mounts and shares a Profile's master `/profile` directory (ADR 0193, ADR 0252).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AcpProfileMode {
@@ -107,7 +107,7 @@ pub enum AcpProfileMode {
 	MasterSerialized,
 }
 
-/// Ownership scope of a Secret referenced by an External Agent signal (ADR 0188, ADR 0238).
+/// Ownership scope of a Secret referenced by an External Agent signal (ADR 0188, ADR 0252).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SecretOwnerScope {
@@ -115,7 +115,7 @@ pub enum SecretOwnerScope {
 	Tenant,
 }
 
-/// Deterministic identity of an External Agent credential profile (ADR 0238).
+/// Deterministic identity of an External Agent credential profile (ADR 0252).
 #[derive(
 	Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
@@ -189,7 +189,7 @@ impl AcpProfileKey {
 	}
 }
 
-/// Closed Application/Domain signal mapped from Runner observations (ADR 0238).
+/// Closed Application/Domain signal mapped from Runner observations (ADR 0252).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ExternalAgentSignal {
@@ -243,7 +243,7 @@ impl ExternalAgentSignal {
 	}
 }
 
-/// External Agent failure kinds governed by unified Operation replayability (ADR 0238).
+/// External Agent failure kinds governed by unified Operation replayability (ADR 0252).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ReplayableFailureKind {
@@ -267,7 +267,7 @@ impl ReplayableFailureKind {
 	}
 }
 
-/// Closed human reconciliation choices for an uncertain External Agent Operation (ADR 0238).
+/// Closed human reconciliation choices for an uncertain External Agent Operation (ADR 0252).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ReconciliationChoice {
@@ -347,7 +347,7 @@ pub fn evaluate_replayability(input: ReplayEvaluationInput) -> OperationReplayab
 	}
 }
 
-/// Authorization path backing an External Agent execution (ADR 0238).
+/// Authorization path backing an External Agent execution (ADR 0252).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ExternalAgentAuthorizationBasis {
@@ -358,7 +358,7 @@ pub enum ExternalAgentAuthorizationBasis {
 	},
 }
 
-/// Pinned execution target snapshot for an External Agent Run (ADR 0238).
+/// Pinned execution target snapshot for an External Agent Run (ADR 0252).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ExternalAgentSnapshot {
 	pub entry: EntityRef,
@@ -371,7 +371,7 @@ pub struct ExternalAgentSnapshot {
 	pub authorization: ExternalAgentAuthorizationBasis,
 }
 
-/// Discriminated Run target replacing implicit internal-Agent assumptions (ADR 0238).
+/// Discriminated Run target replacing implicit internal-Agent assumptions (ADR 0252).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RunTarget {
@@ -379,7 +379,7 @@ pub enum RunTarget {
 	ExternalAgent(ExternalAgentSnapshot),
 }
 
-/// Discriminated Topology seat specification replacing `Team.external: bool` (ADR 0238).
+/// Discriminated Topology seat specification replacing `Team.external: bool` (ADR 0252).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SeatSpec {
@@ -462,7 +462,7 @@ impl SeatSpec {
 	}
 }
 
-/// Distinct hold kinds scoped per `(AcpProfileKey, ProfileHoldKind)` (ADR 0238).
+/// Distinct hold kinds scoped per `(AcpProfileKey, ProfileHoldKind)` (ADR 0252).
 #[derive(
 	Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
@@ -473,7 +473,7 @@ pub enum ProfileHoldKind {
 	AllowanceOutage,
 }
 
-/// Resolution outcome for a generation-scoped profile hold (ADR 0238).
+/// Resolution outcome for a generation-scoped profile hold (ADR 0252).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProfileHoldResolution {
@@ -482,7 +482,7 @@ pub enum ProfileHoldResolution {
 	Expired { reason: String },
 }
 
-/// Per-Run durable wait subscription referencing a Coordinator-owned profile hold (ADR 0231, ADR 0238).
+/// Per-Run durable wait subscription referencing a Coordinator-owned profile hold (ADR 0231, ADR 0252).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProfileWaitSubscription {
 	pub hold_id: Uuid,

@@ -1,6 +1,6 @@
 // reinhardt-migration-source: 1
 // Profile Coordinator state, durable per-Run / per-Work-Queue wait subscriptions,
-// and ACP AIMD signals (ADR 0238).
+// and ACP AIMD signals (ADR 0252).
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {

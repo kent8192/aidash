@@ -76,14 +76,14 @@ pub trait OperationReconciliationScope: Send {
 	async fn load(&mut self, id: Uuid, run: Uuid) -> Result<Loaded>;
 	async fn configuration(&mut self) -> Result<CoreCapabilities>;
 	async fn require_builtin(&mut self, kind: &str) -> Result<()>;
-	/// Authorization basis of the Run currently loaded in this reconciliation scope (ADR 0238).
+	/// Authorization basis of the Run currently loaded in this reconciliation scope (ADR 0252).
 	async fn external_agent_authorization_basis(
 		&mut self,
 	) -> Result<aidash_domain::external_agent::ExternalAgentAuthorizationBasis> {
 		Ok(aidash_domain::external_agent::ExternalAgentAuthorizationBasis::ToolDelegation)
 	}
 	/// Verify active `agent.execute` Catalog Approval and pinned installation for
-	/// a direct External Agent seat without requiring `permits(TOOL)` (ADR 0238).
+	/// a direct External Agent seat without requiring `permits(TOOL)` (ADR 0252).
 	async fn require_external_agent_seat(&mut self) -> Result<()> {
 		Err(crate::Error::Forbidden)
 	}

@@ -2075,7 +2075,7 @@ impl Store {
 	}
 
 	/// Claim a Task directly for a `kind = "external_agent"` seat without an
-	/// internal `BindingSnapshot` or Aidash model (ADR 0238 §1).
+	/// internal `BindingSnapshot` or Aidash model (ADR 0252 §1).
 	pub(crate) async fn claim_external_in(
 		&self,
 		tx: &mut crate::database::native::Transaction,

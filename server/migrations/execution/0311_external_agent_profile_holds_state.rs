@@ -1,5 +1,5 @@
 // reinhardt-migration-source: 1
-// ORM state for 0310_external_agent_profile_holds (ADR 0238).
+// ORM state for 0310_external_agent_profile_holds (ADR 0252).
 // Physical tenant foreign keys, check constraints, indexes, and RLS live in 0310.
 use reinhardt::db::migrations::prelude::*;
 

@@ -764,7 +764,7 @@ fn historical_external_agent_topology_and_legacy_outage_replay_cleanly() {
 				"writers": ["ext", "helper"],
 				"ask": [["ext", "helper"]],
 				"pass": [],
-				"why": "pre-ADR-0238 outgoing ask"
+				"why": "pre-ADR-0252 outgoing ask"
 			},
 			{
 				"id": "t2",

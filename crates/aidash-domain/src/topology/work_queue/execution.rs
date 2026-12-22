@@ -92,7 +92,7 @@ pub struct ItemParticipant {
 	pub wait_reason: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub role_prompt: Option<RolePrompt>,
-	/// Pinned seat snapshot when this item participant is an External Agent (ADR 0238).
+	/// Pinned seat snapshot when this item participant is an External Agent (ADR 0252).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub external_agent: Option<crate::external_agent::ExternalAgentSnapshot>,
 }

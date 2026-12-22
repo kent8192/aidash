@@ -28,7 +28,7 @@ pub const ALL_PARTICIPANTS: Support<'static> = Support {
 };
 
 /// Whether Topology validation is admitting a new document or replaying a
-/// historical `TopologyApplied` Journal event (ADR 0238).
+/// historical `TopologyApplied` Journal event (ADR 0252).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ValidationMode {
 	#[default]
@@ -238,7 +238,7 @@ pub fn validate(doc: &Topology, host: &Support<'_>) -> Vec<Violation> {
 }
 
 /// Validate a historical `TopologyApplied` Journal event without enforcing
-/// admission-only External Agent restrictions introduced after it was recorded (ADR 0238).
+/// admission-only External Agent restrictions introduced after it was recorded (ADR 0252).
 pub fn validate_for_replay(doc: &Topology, host: &Support<'_>) -> Vec<Violation> {
 	validate_with_mode(doc, host, ValidationMode::Replay)
 }

@@ -738,7 +738,7 @@ fn validate_list_structure(
 						"external_agent_evidence_incompatible",
 						format!("{base}/participant"),
 						format!(
-							"External Agent {p:?} cannot satisfy this Aidash-observed evidence requirement over ACP (ADR 0211, ADR 0238)."
+							"External Agent {p:?} cannot satisfy this Aidash-observed evidence requirement over ACP (ADR 0211, ADR 0252)."
 						),
 					));
 				}
@@ -755,7 +755,7 @@ fn validate_list_structure(
 						"external_agent_evidence_incompatible",
 						&base,
 						format!(
-							"Work Queue {:?} contains only External Agent seats and cannot satisfy this Aidash-observed evidence requirement over ACP (ADR 0211, ADR 0238).",
+							"Work Queue {:?} contains only External Agent seats and cannot satisfy this Aidash-observed evidence requirement over ACP (ADR 0211, ADR 0252).",
 							ctx.queue
 						),
 					));
@@ -779,7 +779,7 @@ fn validate_list_structure(
 							"external_agent_evidence_incompatible",
 							p_path,
 							format!(
-								"External Agent {p:?} cannot satisfy independent_reading requirements over ACP (ADR 0211, ADR 0238)."
+								"External Agent {p:?} cannot satisfy independent_reading requirements over ACP (ADR 0211, ADR 0252)."
 							),
 						));
 					}
@@ -845,7 +845,7 @@ fn validate_list_structure(
 						"external_agent_evidence_incompatible",
 						&base,
 						format!(
-							"External Agent {from:?} cannot originate a {operation:?} evidence handoff over ACP (ADR 0238)."
+							"External Agent {from:?} cannot originate a {operation:?} evidence handoff over ACP (ADR 0252)."
 						),
 					));
 				}

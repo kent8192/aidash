@@ -440,7 +440,7 @@ pub struct AcpProfileKey {
 }
 
 /// Generation-scoped hold record stored as a `Vec` on [`WorkQueueState`] so JSON
-/// serialization works across multiple profiles and simultaneous hold kinds (ADR 0238).
+/// serialization works across multiple profiles and simultaneous hold kinds (ADR 0252).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProfileHoldRecord {
 	pub hold_id: uuid::Uuid,
@@ -698,7 +698,7 @@ pub struct WorkQueueSummary {
 	pub sign_in_hold: Option<SignInHold>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub outage_hold: Option<SharedOutageHold>,
-	/// Active generation-scoped profile holds across profiles and hold kinds (ADR 0238).
+	/// Active generation-scoped profile holds across profiles and hold kinds (ADR 0252).
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub profile_holds: Vec<ProfileHoldRecord>,
 	pub items: Vec<ManifestEntry>,
@@ -718,7 +718,7 @@ pub struct WorkQueueState {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub outage_hold: Option<SharedOutageHold>,
 	/// Generation-scoped multi-profile holds (stored as a `Vec` because JSON objects
-	/// cannot use struct keys; ADR 0238).
+	/// cannot use struct keys; ADR 0252).
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub profile_holds: Vec<ProfileHoldRecord>,
 	pub stopped: bool,

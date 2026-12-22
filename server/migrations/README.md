@@ -1571,7 +1571,7 @@ old keys. Roll the binaries back before dropping the function.
 `0309_merge_placement_and_cache`) creates `external_agent_profiles`,
 `external_agent_profile_waits`, and `external_agent_aimd_signals` with Tenant
 foreign keys, check constraints, lookup indexes, and forced Tenant RLS policies
-in SQL assets (ADR 0238). `execution/0311_external_agent_profile_holds_state`
+in SQL assets (ADR 0252). `execution/0311_external_agent_profile_holds_state`
 records the matching ORM state.
 
 `execution/0323_merge_external_agent_profile_holds` joins that branch with

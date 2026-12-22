@@ -165,7 +165,7 @@ pub async fn delegate(
 
 /// Admit a Task directly for a `kind = "external_agent"` seat without requiring
 /// `kind == "agent"`, a `BindingSnapshot`, an Aidash LLM model, or appending a
-/// synthetic internal `agent_subject` to `authorization_execution` (ADR 0238 §1).
+/// synthetic internal `agent_subject` to `authorization_execution` (ADR 0252 §1).
 pub async fn admit_external_seat(
 	scope: &mut dyn ExecutionAdmissionSession,
 	task_id: Uuid,
@@ -252,7 +252,7 @@ async fn admit_external_pinned(
 	Ok((claimed, EntityRef::from(&entry)))
 }
 
-/// Delegate a Task directly to a pinned `ExternalAgentSnapshot` seat (ADR 0238 §1).
+/// Delegate a Task directly to a pinned `ExternalAgentSnapshot` seat (ADR 0252 §1).
 pub async fn delegate_external_seat(
 	scope: &mut dyn ExecutionAdmissionSession,
 	task: Uuid,

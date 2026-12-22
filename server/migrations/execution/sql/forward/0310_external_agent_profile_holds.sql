@@ -1,4 +1,4 @@
--- Forced Tenant RLS policies for External Agent profile holds and AIMD signals (ADR 0238).
+-- Forced Tenant RLS policies for External Agent profile holds and AIMD signals (ADR 0252).
 ALTER TABLE public.external_agent_profiles ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.external_agent_profiles FORCE ROW LEVEL SECURITY;
 CREATE POLICY tenant_isolation ON public.external_agent_profiles AS PERMISSIVE FOR ALL TO PUBLIC

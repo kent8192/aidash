@@ -165,7 +165,7 @@ pub async fn admit(
 	scope.bind(run_id, &area, true).await
 }
 /// Prepare a Working Area thread for a direct External Agent seat without an
-/// internal `AgentConfig` or Aidash model (ADR 0238).
+/// internal `AgentConfig` or Aidash model (ADR 0252).
 pub async fn prepare_external_admission(
 	scope: &mut dyn SessionScope,
 	task: &Task,
@@ -177,7 +177,7 @@ pub async fn prepare_external_admission(
 	Ok(Some(task.thread_id))
 }
 /// Bind a Working Area for a direct External Agent seat without pinning Aidash
-/// Reference files or Skills (ADR 0238).
+/// Reference files or Skills (ADR 0252).
 pub async fn admit_external(
 	scope: &mut dyn SessionScope,
 	task: &Task,

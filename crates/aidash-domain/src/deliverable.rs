@@ -173,7 +173,7 @@ pub struct Completion {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub harness_failure: Option<String>,
 	/// Typed External Agent signal captured at settlement time so Work Queues
-	/// never classify failures from prose or string tokens (ADR 0238).
+	/// never classify failures from prose or string tokens (ADR 0252).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub external_agent_signal: Option<crate::external_agent::ExternalAgentSignal>,
 	/// Thread Attachment IDs owned by this message.

@@ -237,7 +237,7 @@ pub struct Context {
 	pub standing_instructions: Option<crate::standing_instructions::StandingInstructions>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub role_prompt: Option<crate::role_prompts::Pinned>,
-	/// Pinned target for a direct External Agent seat Run (ADR 0238).
+	/// Pinned target for a direct External Agent seat Run (ADR 0252).
 	/// `None` means `RunTarget::InternalAgent`.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub external_agent_seat: Option<crate::external_agent::ExternalAgentSnapshot>,
@@ -506,7 +506,7 @@ impl Context {
 	}
 
 	/// Install a new direct External Agent seat Run without an internal
-	/// `BindingSnapshot` or Aidash model (ADR 0238).
+	/// `BindingSnapshot` or Aidash model (ADR 0252).
 	pub fn admitted_external_agent(
 		seat: crate::external_agent::ExternalAgentSnapshot,
 		standing: crate::standing_instructions::StandingInstructions,

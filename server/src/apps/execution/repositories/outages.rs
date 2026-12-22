@@ -1003,7 +1003,7 @@ async fn save_state(
 }
 
 /// Open or join a shared `external_agent_allowance` outage inside the caller's
-/// transaction (never opening an isolated untracked checkout; ADR 0238).
+/// transaction (never opening an isolated untracked checkout; ADR 0252).
 pub(crate) async fn refused_allowance_in(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	tenant: &str,

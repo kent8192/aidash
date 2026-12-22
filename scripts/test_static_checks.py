@@ -1591,14 +1591,14 @@ class ExternalAgentTokenTests(unittest.TestCase):
         )
         tree.write(
             "server/src/clean.rs",
-            "// SIGN_IN_TOKEN and EXTERNAL_AGENT_ALLOWANCE_EXHAUSTED removed (ADR 0238)\n"
+            "// SIGN_IN_TOKEN and EXTERNAL_AGENT_ALLOWANCE_EXHAUSTED removed (ADR 0252)\n"
             'let kind = "EXTERNAL_AGENT_SIGN_IN";\n'
             'let signal = ExternalAgentSignal::SignInRequired { profile, credential_generation: 1 };\n',
         )
         errors = static_checks.check_external_agent_tokens(tree.root)
         self.assertEqual(len(errors), 6, errors)
         for error in errors:
-            self.assertIn("ADR 0238", error)
+            self.assertIn("ADR 0252", error)
 
 
 class InterventionTests(unittest.TestCase):

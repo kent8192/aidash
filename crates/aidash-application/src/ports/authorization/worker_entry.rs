@@ -16,7 +16,7 @@ pub trait WorkerEntryRepository<S: Send>: Send + Sync {
 	) -> Result<AuthorizedRunTarget>;
 	async fn scratch_space(&self, scope: &mut S, run: &Run) -> Result<uuid::Uuid>;
 	async fn initialize(&self, scope: &S, run: &Run, agent: &AgentConfig) -> Result<()>;
-	/// Initialize the Working Area of a direct External Agent seat Run (ADR 0238).
+	/// Initialize the Working Area of a direct External Agent seat Run (ADR 0252).
 	async fn initialize_external(
 		&self,
 		_scope: &S,

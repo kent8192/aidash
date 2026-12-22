@@ -1,5 +1,5 @@
 //! Host-driven direct execution of `RunTarget::ExternalAgent` seats over ACP
-//! with zero wrapper Aidash LLM calls (ADR 0238 §1, §3).
+//! with zero wrapper Aidash LLM calls (ADR 0252 §1, §3).
 use super::*;
 use aidash_application::external_agent::observations::{
 	AdapterFailureCode, SignalTranslation, WireObservation, to_external_agent_signal,
@@ -16,7 +16,7 @@ const POLL_INTERVAL_SECS: i64 = 5;
 const HOLD_POLL_SECS: i64 = 30;
 const RATE_LIMIT_FALLBACK_SECS: i64 = 15;
 
-/// Pure ADR 0238 §3 session continuation policy.
+/// Pure ADR 0252 §3 session continuation policy.
 ///
 /// Reuses `continue_from_exchange` only within the same attempt and isolation
 /// scope when cross-Pod session restore is verified. A `CorrectionRequest`,
@@ -508,7 +508,7 @@ impl Executor<'_> {
 			}
 			SignalTranslation::StaleCredentialGeneration { .. } => {
 				// Fenced stale auth failure from an older credential generation:
-				// re-run immediately without reopening sign-in (ADR 0238 §5).
+				// re-run immediately without reopening sign-in (ADR 0252 §5).
 				run.state = RunState::Ready(ReadyState {});
 				store
 					.save_run(run, token, "execution.external_agent_stale_generation")
@@ -691,7 +691,7 @@ mod tests {
 	}
 
 	#[test]
-	fn select_continuation_enforces_adr_0238_isolation_rules() {
+	fn select_continuation_enforces_adr_0252_isolation_rules() {
 		let exchange = Uuid::from_u128(11);
 		let attempt = ExternalAgentSeatAttemptContext {
 			has_correction_request: false,

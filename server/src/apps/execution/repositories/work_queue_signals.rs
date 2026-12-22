@@ -166,7 +166,7 @@ pub(crate) async fn record_throttle(
 	Ok(())
 }
 
-/// ACP execution observation recorded for Work Queue AIMD scaling (ADR 0238).
+/// ACP execution observation recorded for Work Queue AIMD scaling (ADR 0252).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AcpSignalKind {
 	Response,
@@ -185,7 +185,7 @@ impl AcpSignalKind {
 }
 
 /// Persist an ACP execution observation so `queue_signals` feeds AIMD scaling
-/// alongside `inference_attempts` (ADR 0238).
+/// alongside `inference_attempts` (ADR 0252).
 pub(crate) async fn record_acp_signal(
 	executor: impl Executor,
 	tenant: &str,

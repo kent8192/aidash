@@ -10,7 +10,7 @@ use aidash_domain::{
 	registry::{AgentConfig, EntityRef, Entry, bindings::BindingSnapshot},
 };
 
-/// Discriminated authorized execution target returned by [`authorize_target`] (ADR 0238).
+/// Discriminated authorized execution target returned by [`authorize_target`] (ADR 0252).
 #[derive(Debug, Clone)]
 pub enum AuthorizedRunTarget {
 	Internal(Box<AgentConfig>),
@@ -25,7 +25,7 @@ pub enum UseRecheck {
 		agent: Box<AgentConfig>,
 	},
 	/// The Run's direct External Agent seat entry still has active `agent.execute`
-	/// Catalog Approval without requiring a `BindingSnapshot` or Aidash model (ADR 0238).
+	/// Catalog Approval without requiring a `BindingSnapshot` or Aidash model (ADR 0252).
 	ExternalUsable {
 		entry: Box<Entry>,
 		seat: Box<ExternalAgentSnapshot>,

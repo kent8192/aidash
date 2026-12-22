@@ -863,7 +863,7 @@ pub struct ExternalAgentFindingsInput {
 	pub evidence: Vec<crate::external_agent::findings::Evidence>,
 }
 
-/// Execution metadata returned for a direct External Agent seat attempt (ADR 0238).
+/// Execution metadata returned for a direct External Agent seat attempt (ADR 0252).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExternalAgentSeatAttemptContext {
 	/// True when this Task carries a post-delivery `CorrectionRequest`.
@@ -878,7 +878,7 @@ pub struct ExternalAgentSeatAttemptContext {
 	pub session_continuation_supported: bool,
 }
 
-/// Request to submit a host-driven ACP turn for a direct External Agent seat (ADR 0238).
+/// Request to submit a host-driven ACP turn for a direct External Agent seat (ADR 0252).
 #[derive(Debug, Clone)]
 pub struct ExternalAgentSeatJobRequest {
 	pub seat: aidash_domain::external_agent::ExternalAgentSnapshot,
@@ -890,7 +890,7 @@ pub struct ExternalAgentSeatJobRequest {
 	pub output_prefix: Option<String>,
 }
 
-/// Observed state of a direct External Agent seat ACP Operation (ADR 0238).
+/// Observed state of a direct External Agent seat ACP Operation (ADR 0252).
 #[derive(Debug, Clone)]
 pub struct ExternalAgentSeatJobStatus {
 	pub operation_id: Uuid,
@@ -1143,7 +1143,7 @@ pub trait ExecutionEnvironment: Send + Sync {
 		dependencies: &aidash_domain::context::summary::SummaryDependencies,
 	) -> Result<bool>;
 	/// Inspect attempt metadata governing direct External Agent seat session
-	/// continuation and Task Layer export paths (ADR 0238).
+	/// continuation and Task Layer export paths (ADR 0252).
 	async fn external_agent_seat_attempt_context(
 		&self,
 		_run: &Run,
@@ -1173,7 +1173,7 @@ pub trait ExecutionEnvironment: Send + Sync {
 		))
 	}
 	/// Record or park a typed [`aidash_domain::external_agent::ExternalAgentSignal`]
-	/// raised by a direct External Agent seat turn (ADR 0238).
+	/// raised by a direct External Agent seat turn (ADR 0252).
 	async fn handle_external_agent_seat_signal(
 		&self,
 		_run: &Run,

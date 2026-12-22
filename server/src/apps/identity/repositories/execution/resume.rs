@@ -107,7 +107,7 @@ impl WorkerResumeScope for Scope<'_> {
 				)
 				.await
 			}
-			// Direct External Agent seats run zero Aidash LLM inference calls (ADR 0238).
+			// Direct External Agent seats run zero Aidash LLM inference calls (ADR 0252).
 			AuthorizedRunTarget::External(_) => Ok(()),
 		}
 	}

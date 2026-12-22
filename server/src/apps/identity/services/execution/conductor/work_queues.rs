@@ -5377,7 +5377,7 @@ async fn resolve_manifest_path(
 /// How a child Task ended, from what the completion recorded: the typed
 /// [`ExternalAgentSignal`], the Goal judge's verdict, the Agent's declared
 /// outcome, and the Harness failure, never the completion's prose or string
-/// failure tokens (ADR 0238).
+/// failure tokens (ADR 0252).
 ///
 /// - A completion carrying an `external_agent_signal` maps exhaustively to a
 ///   typed profile-hold, rejection, rate-limit, or disconnect outcome.
@@ -5495,7 +5495,7 @@ fn classify_outcome(completion: &Completion) -> ItemOutcome {
 
 /// Register a Work Queue item/participant wait with the Profile Coordinator
 /// and append a non-destructive `JournalChange::ProfileHoldOpened` under the
-/// caller's Card lock without cancelling healthy sibling Participants (ADR 0238).
+/// caller's Card lock without cancelling healthy sibling Participants (ADR 0252).
 ///
 /// Returns `Ok(Some(hold))` when a hold was opened/joined on the Journal, or
 /// `Ok(None)` when a `SignInRequired` signal was fenced by a newer credential
@@ -8033,7 +8033,7 @@ fn emit_scale_change(queue: &str, change: ScalingChange) {
 
 /// Expire overdue sign-in holds and drain `ready` durable wait obligations
 /// through the Card Writer (acquiring Card locks only here, never inside
-/// Profile Coordinator mutations; ADR 0238 §6).
+/// Profile Coordinator mutations; ADR 0252 §6).
 pub(crate) async fn drain_external_agent_profile_wakes(
 	f: &Federation,
 	now: DateTime<Utc>,
@@ -9350,7 +9350,7 @@ mod tests {
 		}
 
 		// Only typed ExternalAgentSignal values reach ACP outcomes; prose and
-		// legacy string tokens are plain infrastructure failures (ADR 0238).
+		// legacy string tokens are plain infrastructure failures (ADR 0252).
 		let profile = ExternalAcpProfileKey::new(
 			"acme",
 			"alice",

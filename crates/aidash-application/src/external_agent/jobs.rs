@@ -185,7 +185,7 @@ pub async fn admit<O: Send>(
 }
 
 /// Request parameters for admitting a direct External Agent seat ACP job without
-/// a wrapper Aidash LLM or `external_agent_delegate` tool permission (ADR 0238).
+/// a wrapper Aidash LLM or `external_agent_delegate` tool permission (ADR 0252).
 pub struct DirectSeatAdmission {
 	pub profile_id: String,
 	pub profile_key: AcpProfileKey,
@@ -199,7 +199,7 @@ pub struct DirectSeatAdmission {
 	pub output_prefix: Option<String>,
 }
 
-/// Admit a direct `RunTarget::ExternalAgent` ACP operation (ADR 0238 §1).
+/// Admit a direct `RunTarget::ExternalAgent` ACP operation (ADR 0252 §1).
 pub async fn admit_direct_seat<O: Send>(
 	scope: &mut dyn OperationAdmissionScope<O>,
 	run: &RunMetadata,

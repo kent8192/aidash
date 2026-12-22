@@ -1,5 +1,5 @@
 //! Reinhardt ORM models for Profile Coordinator state, durable wait
-//! subscriptions, and ACP AIMD signals (ADR 0238).
+//! subscriptions, and ACP AIMD signals (ADR 0252).
 
 use chrono::{DateTime, Utc};
 use reinhardt::{db::associations::ForeignKeyField, db::orm::Json, model};

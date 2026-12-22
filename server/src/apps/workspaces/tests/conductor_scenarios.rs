@@ -3529,7 +3529,7 @@ async fn requester_confirms_only_the_exact_graph_edit(
 		_ => None,
 	});
 	// The exact document passes the request check and applies the lone External
-	// Agent seat directly (ADR 0238 §1, #1414); an altered document is refused.
+	// Agent seat directly (ADR 0252 §1, #1414); an altered document is refused.
 	if alter {
 		assert!(scenario.card().await["topology"].is_null(), "{applied:?}");
 	} else {

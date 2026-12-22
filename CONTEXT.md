@@ -1167,12 +1167,12 @@ _Avoid_: ACP server, MCP server (unqualified), outward adapter, connector
 An agent program, such as Claude Code, Codex or Antigravity, that Aidash drives over the Agent Client Protocol either through tool delegation from an Aidash Agent or directly for an External Agent Participant.
 _Avoid_: Harness Bridge, model provider
 
-**External Agent** (ADRs 0187, 0193 and 0238):
+**External Agent** (ADRs 0187, 0193 and 0252):
 An approved Registry definition that binds one External harness with its optional model and guidance to run directly as a Topology Participant without a wrapper Aidash model, and the work-history actor that performs work through an External harness. Each run executes in an isolated ACP Pod using either an External Agent Profile or an API-key Gateway depending on the Deployment Offering.
 _Avoid_: CLI wrapper, host agent, BYOK agent, wrapper agent
 
-**External Agent Profile** (ADR 0238):
-The Tenant-scoped boundary of one requester and one External harness that owns sign-in credentials, credential generations, coalesced sign-in or API-key holds, and shared subscription allowance outages. Sign-in and token refresh serialize on the master profile, while concurrent runs execute on isolated snapshots that never write back to it.
+**External Agent Profile** (ADR 0252):
+The Tenant-scoped boundary of one requester and one External harness that owns sign-in credentials, credential generations, coalesced sign-in or API-key holds, and shared subscription allowance outages. Runs on one profile are serialized by default. A harness with a recorded refresh-token test may instead run concurrently on isolated snapshots that never write back to the master profile. How the profile authenticates is fixed by the Deployment Offering and the harness.
 _Avoid_: harness account, ACP session, shared profile
 
 **Page Image**:

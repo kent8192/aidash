@@ -1883,7 +1883,7 @@ EXTERNAL_AGENT_PLACEHOLDER_PROFILE = re.compile(
 
 
 def check_external_agent_tokens(root):
-    """Deleted External Agent string tokens and placeholder profiles must not return (ADR 0238)."""
+    """Deleted External Agent string tokens and placeholder profiles must not return (ADR 0252)."""
     errors = []
     for rel, path in rust_files_under(root, "crates", "server/src"):
         cleaned = strip_rust_comments(path.read_text())
@@ -1891,13 +1891,13 @@ def check_external_agent_tokens(root):
             line = cleaned.count("\n", 0, match.start()) + 1
             errors.append(
                 f"{rel}:{line}: do not reintroduce {match.group(0)}; use typed "
-                "ExternalAgentSignal values instead (ADR 0238)"
+                "ExternalAgentSignal values instead (ADR 0252)"
             )
         for match in EXTERNAL_AGENT_PLACEHOLDER_PROFILE.finditer(cleaned):
             line = cleaned.count("\n", 0, match.start()) + 1
             errors.append(
                 f"{rel}:{line}: do not construct placeholder AcpProfileKey "
-                '("requester", "external_agent"); pass a real AcpProfileKey (ADR 0238)'
+                '("requester", "external_agent"); pass a real AcpProfileKey (ADR 0252)'
             )
     return errors
 
