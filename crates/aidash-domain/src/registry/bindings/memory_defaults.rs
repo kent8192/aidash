@@ -39,6 +39,18 @@ pub fn is_builtin_memory(entry: &Entry) -> bool {
 	entry == &canonical
 }
 
+/// What a Run compares with the digest it pinned. The Node serves the built-in
+/// Memory of the running release under the version earlier releases used, so an
+/// earlier Run compares its own canonical bytes instead (ADR 0202). Any other
+/// saved definition, an altered built-in one included, is held to `current`.
+pub fn as_pinned(current: Entry, saved: &Entry) -> Entry {
+	if current != *saved && is_builtin_memory(&current) && is_builtin_memory(saved) {
+		saved.clone()
+	} else {
+		current
+	}
+}
+
 pub fn reference(node: &str) -> QualifiedRef {
 	QualifiedRef {
 		registry_deployment: node.into(),

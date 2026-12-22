@@ -3612,6 +3612,10 @@ impl aidash_application::ports::bindings::BindingAuthority for SnapshotAuthority
 		access.tx.try_native_mut()?;
 		let current =
 			catalog::entry(&mut access, &binding.identity.local(), "registry.read").await?;
+		let current = aidash_domain::registry::bindings::memory_defaults::as_pinned(
+			current,
+			&binding.definition,
+		);
 		if aidash_domain::registry::rules::digest(&serde_json::to_value(&current)?)
 			!= binding.digest
 		{
@@ -3636,7 +3640,10 @@ impl aidash_application::ports::bindings::BindingAuthority for SnapshotAuthority
 			return Err(aidash_application::Error::Forbidden);
 		}
 		access.tx.try_native_mut()?;
-		let current = catalog::metadata(&mut access, &binding.identity.local()).await?;
+		let current = aidash_domain::registry::bindings::memory_defaults::as_pinned(
+			catalog::metadata(&mut access, &binding.identity.local()).await?,
+			&binding.definition,
+		);
 		if aidash_domain::registry::rules::digest(&serde_json::to_value(current)?) != binding.digest
 		{
 			return Err(aidash_application::Error::Conflict(

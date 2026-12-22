@@ -5,10 +5,14 @@ SET LOCAL aidash.scope = 'deployment';
 --
 -- Stored declarations are not rewritten: a Run Binding snapshot keeps a digest
 -- of each pinned definition that SQL cannot recompute. The migration refuses
--- instead, before any DDL, while anything still uses the retired policy. A stored
--- declaration that omits `query` is included: before this release an omission
--- meant `task-inputs@1`, and registration now always writes the policy. A
--- package is a submission, so only one that names the policy is refused.
+-- instead, before any DDL, while a definition or a Run still uses the retired
+-- policy. A stored declaration that omits `query` is included: before this
+-- release an omission meant `task-inputs@1`, and registration now always writes
+-- the policy.
+-- A published package does not block the upgrade. It is a submission that this
+-- validator never judges, and its row is immutable history that nobody can
+-- delete. Installing one that names the retired policy is refused with the name
+-- of its replacement, and one that omits `query` gets the current policy.
 -- Built-in Memory is exempt: Runs pin the bytes of the release that admitted
 -- them, and Rust still recognizes those exact bytes.
 DO $$
@@ -19,13 +23,7 @@ BEGIN
   RAISE EXCEPTION 'registry 0132_accepted_inputs_query_policy cannot be applied: definitions use task-inputs@1, by name or by omitting query'
    USING ERRCODE = '55000', HINT = 'This Query Policy was retired (#2135). Delete those definitions before upgrading, and register them again under a new version afterwards.';
  END IF;
- -- Nest each query so PostgreSQL does not plan it when the table is absent.
- IF to_regclass('public.marketplace_versions') IS NOT NULL THEN
-  IF EXISTS(SELECT 1 FROM public.marketplace_versions WHERE kind IN ('source','memory') AND (document->>'manifest_source')::jsonb #>> '{entity,config,context_source,query}' = 'task-inputs@1') THEN
-   RAISE EXCEPTION 'registry 0132_accepted_inputs_query_policy cannot be applied: packages declare task-inputs@1'
-    USING ERRCODE = '55000', HINT = 'This Query Policy was retired (#2135). Remove those package versions before upgrading.';
-  END IF;
- END IF;
+ -- Nest the query so PostgreSQL does not plan it when the table is absent.
  IF to_regclass('public.task_executions') IS NOT NULL THEN
   IF EXISTS(SELECT 1 FROM public.task_executions WHERE
    jsonb_path_exists(context, 'lax $.binding_snapshot.definitions[*].definition ? (@.id != "aidash.memory" && @.config.context_source.type() == "object" && (!exists(@.config.context_source.query) || @.config.context_source.query == null || @.config.context_source.query == "task-inputs@1"))')) THEN
