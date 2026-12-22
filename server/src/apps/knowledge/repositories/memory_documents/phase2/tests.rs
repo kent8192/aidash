@@ -38,6 +38,8 @@ async fn source(tx: &mut Tx) -> Result<ProvenanceRef> {
 				grant_id: None,
 				do_not_relearn: false,
 				fence_epoch: 0,
+				canonical_source_key: None,
+				effective_at: None,
 				metadata: json!({}).into(),
 			},
 		)
@@ -619,6 +621,8 @@ async fn typed_source(tx: &mut Tx, scope_kind: &str, restricted: bool) -> Result
 				grant_id: None,
 				do_not_relearn: false,
 				fence_epoch: 0,
+				canonical_source_key: None,
+				effective_at: None,
 				metadata: json!({"third_party_restricted": restricted}).into(),
 			},
 		)

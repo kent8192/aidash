@@ -17,6 +17,10 @@ pub(crate) struct Source {
 	pub kind: String,
 	pub revision: i64,
 	pub failed: bool,
+	#[serde(default)]
+	pub canonical_source_key: Option<String>,
+	#[serde(default)]
+	pub effective_at: Option<chrono::DateTime<Utc>>,
 }
 
 pub(super) async fn describe(
@@ -32,12 +36,26 @@ pub(super) async fn describe(
 	let mut thread = bank.thread;
 	let mut private = false;
 	let mut public_drive = false;
+	let mut canonical_source_key: Option<String> = None;
+	let mut effective_at: Option<chrono::DateTime<Utc>> = None;
 	let (kind, key, revision) = match proof {
 		Some(Evidence::DriveFile { file }) => {
 			let (origin, entry) =
 				crate::apps::drives::repository::memory_file(access, &node, file).await?;
 			producer = origin.run_id;
 			private = aidash_domain::drive::private_owner(&entry.path).is_some();
+			canonical_source_key = Some(format!("drive:{}:{}", file.drive_id, entry.path));
+			effective_at = native::query_scalar::<chrono::DateTime<Utc>>(
+				&Query::select()
+					.column("created_at")
+					.from("drive_versions")
+					.and_where(Expr::col("tenant").eq(bank.tenant.as_str()))
+					.and_where(Expr::col("drive_id").eq(Expr::value(file.drive_id)))
+					.and_where(Expr::col("version").eq(file.version))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut *access.tx)
+			.await?;
 			let closed: bool = native::query_scalar(
 				&Query::select()
 					.column("closed")
@@ -52,28 +70,53 @@ pub(super) async fn describe(
 			("drive", file.entry_id, file.version)
 		}
 		Some(Evidence::Deliverable { id, .. }) => {
-			producer = native::query_scalar(
+			let row = native::query(
 				&Query::select()
-					.column("run_id")
+					.columns(["run_id", "created_at"])
 					.from("messages")
+					.and_where(Expr::col("tenant").eq(bank.tenant.as_str()))
 					.and_where(Expr::col("id").eq(Expr::value(*id)))
 					.to_string(PostgresQueryBuilder),
 			)
-			.scalar_one(&mut *access.tx)
+			.fetch_one(&mut *access.tx)
 			.await?;
+			producer = row.try_get("run_id")?;
+			effective_at = row.try_get("created_at").ok();
+			canonical_source_key = Some(format!("deliverable:{id}"));
 			("deliverable", *id, 1)
 		}
-		Some(Evidence::HumanResponse { id, .. }) => ("response", *id, 1),
-		Some(Evidence::Message { id, .. }) => ("message", *id, 1),
+		Some(Evidence::HumanResponse { id, .. }) => {
+			canonical_source_key = Some(format!("response:{id}"));
+			("response", *id, 1)
+		}
+		Some(Evidence::Message { id, .. }) => {
+			effective_at = native::query_scalar::<chrono::DateTime<Utc>>(
+				&Query::select()
+					.column("created_at")
+					.from("messages")
+					.and_where(Expr::col("tenant").eq(bank.tenant.as_str()))
+					.and_where(Expr::col("id").eq(Expr::value(*id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut *access.tx)
+			.await?;
+			canonical_source_key = Some(format!("message:{id}"));
+			("message", *id, 1)
+		}
 		Some(Evidence::ExternalCall { key, run_id, .. }) => {
 			private = true;
+			canonical_source_key = Some(format!("external:{run_id}:{key}"));
 			(
 				"external",
 				crate::semantic::native_memory::request_id(*run_id, key)?,
 				1,
 			)
 		}
-		None => ("run", run.ok_or(Error::Forbidden)?, 1),
+		None => {
+			let run_id = run.ok_or(Error::Forbidden)?;
+			canonical_source_key = Some(format!("run:{run_id}"));
+			("run", run_id, 1)
+		}
 		_ => return Err(Error::Forbidden),
 	};
 	let mut case = if kind == "drive" { key } else { thread };
@@ -98,6 +141,9 @@ pub(super) async fn describe(
 		}
 		if run.is_some() {
 			revision = record.revision.max(1);
+			if effective_at.is_none() {
+				effective_at = Some(record.updated_at);
+			}
 		}
 		failed = matches!(record.state, aidash_domain::run_state::RunState::Failed(_));
 		thread = record.thread_id;
@@ -226,12 +272,15 @@ pub(super) async fn describe(
 		key,
 		&serde_json::to_string(&(&bank.tenant, kind, revision, &origin.scope))?,
 	)?;
+	let effective_at = effective_at.unwrap_or_else(Utc::now);
 	Ok(Source {
 		id,
 		origin,
 		kind: kind.into(),
 		revision,
 		failed,
+		canonical_source_key,
+		effective_at: Some(effective_at),
 	})
 }
 
@@ -250,9 +299,11 @@ impl Source {
 		proof: Option<&Evidence>,
 	) -> Result<bool> {
 		let key = self.id.to_string();
+		let effective_at = self.effective_at.unwrap_or_else(Utc::now);
 		native::query(&Query::insert().into_table("memory_sources")
-            .columns(["id","tenant","source_kind","source_key","source_revision","scope_kind","status","do_not_relearn","fence_epoch","metadata"])
+            .columns(["id","tenant","source_kind","source_key","source_revision","scope_kind","status","do_not_relearn","fence_epoch","canonical_source_key","effective_at","metadata"])
             .from_subquery(Query::select().expr(Expr::value(self.id)).expr(Expr::value(&bank.tenant)).expr(Expr::value(&self.kind)).expr(Expr::value(key)).expr(Expr::value(self.revision)).expr(Expr::value(self.scope())).expr(Expr::value("pending")).expr(Expr::value(false)).expr(Expr::value(0i64))
+                .expr(Expr::value(self.canonical_source_key.clone())).expr(Expr::value(effective_at))
                 .expr(Expr::value(json!({"origin":self.origin,"third_party_restricted":self.origin.third_party_restricted,"source":proof,"thread_id":bank.thread}))).to_owned())
             .on_conflict(OnConflict::column("id").do_nothing().to_owned()).to_string(PostgresQueryBuilder)).execute(&mut **lease.tx()).await?;
 		Ok(self.open(lease).await?.is_some())
@@ -324,12 +375,16 @@ impl Source {
 				&episode.markdown(),
 			);
 			doc.metadata = episode
-				.metadata(
+				.metadata_with_identity(
 					&self.origin,
 					&self.kind,
 					&bank.home,
 					self.failed.then_some("failed"),
 					rationale,
+					Some(self.id),
+					Some(self.revision),
+					Some(self.effective_at.unwrap_or_else(Utc::now)),
+					self.canonical_source_key.as_deref(),
 				)
 				.into();
 			doc.metadata.0["topic"] = json!(phase2::topic(&doc.metadata.0));

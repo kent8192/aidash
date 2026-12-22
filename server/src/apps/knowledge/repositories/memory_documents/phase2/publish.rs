@@ -203,10 +203,22 @@ pub(super) async fn commit(
 		if live.len() != current.len() || current.values().any(|d| !live.contains(&d.id)) {
 			return Ok((Attempt::Changed, candidates::DraftStatus::Skipped));
 		}
+		// Re-check active Fact Supersessions and Undo pins under lock so an Undo
+		// arriving mid-synthesis forces a clean retry instead of publishing stale output.
+		let current_reconciliation = reconciliation_store::load_active(
+			tx,
+			&job.tenant,
+			&job.scope,
+			&input.topic_doc_ids,
+			input.tenant_dreaming_active,
+		)
+		.await?;
+		if current_reconciliation.generation_digest != input.reconciliation_generation {
+			return Ok((Attempt::Changed, candidates::DraftStatus::Skipped));
+		}
 		let split = pages.len() > 1 || current.values().any(|d| d.metadata.0["split"] == true);
 		let digest = aidash_domain::semantic::indexing::content_digest(&job.path);
 		let mut redirects = BTreeMap::new();
-		let nodes_vec: Vec<String> = input.contributing_nodes.iter().cloned().collect();
 		for (i, page) in pages.into_iter().enumerate() {
 			let path = if split {
 				format!("parts/{}-{}.md", &digest[..32], i + 1)
@@ -231,14 +243,39 @@ pub(super) async fn commit(
 			doc.metadata.0["edits"] = json!(page.edits);
 			doc.metadata.0["independent_evidence"] = json!(page.evidence);
 			let tenant_assessment = if input.tenant_dreaming_active {
+				let surviving_nodes = if page.contributing_nodes.is_empty() {
+					&input.contributing_nodes
+				} else {
+					&page.contributing_nodes
+				};
+				let nodes_vec: Vec<String> = surviving_nodes.iter().cloned().collect();
 				doc.metadata.0["contributing_nodes"] = json!(nodes_vec);
-				let assessment = aidash_domain::memory::tacit::evaluate_tenant_maturity(
+				// Duplicate-merged evidence matures into Pattern (Supported) and
+				// Convention, while automated Skill/Playbook Candidate drafting
+				// uses exact_evidence only (excluding LLM Duplicate bonuses, ADR 0252).
+				let mut assessment = aidash_domain::memory::tacit::evaluate_tenant_maturity(
 					page.evidence,
-					&input.contributing_nodes,
+					surviving_nodes,
 					page.contradiction,
-					input.procedure_like,
-					input.multi_task_like,
+					page.procedure_like,
+					page.multi_task_like,
 				);
+				let exact_assessment = aidash_domain::memory::tacit::evaluate_tenant_maturity(
+					page.exact_evidence,
+					surviving_nodes,
+					page.contradiction,
+					page.procedure_like,
+					page.multi_task_like,
+				);
+				if exact_assessment.candidate_kind.is_none() {
+					assessment.candidate_kind = None;
+					if assessment.maturity
+						== aidash_domain::memory::documents::KnowledgeMaturity::Candidate
+					{
+						assessment.maturity =
+							aidash_domain::memory::documents::KnowledgeMaturity::Convention;
+					}
+				}
 				let initial_maturity = if assessment.maturity
 					== aidash_domain::memory::documents::KnowledgeMaturity::Candidate
 				{

@@ -38,6 +38,7 @@ use uuid::Uuid;
 pub(crate) mod candidates;
 pub(crate) mod fences;
 mod publish;
+pub(crate) mod reconciliation_store;
 pub(crate) use fences::{admit, delete_inputs, delivered};
 pub(crate) use publish::record;
 
@@ -272,6 +273,8 @@ struct Input {
 	procedure_like: bool,
 	multi_task_like: bool,
 	tenant_dreaming_active: bool,
+	reconciliation_generation: String,
+	topic_doc_ids: BTreeSet<Uuid>,
 }
 fn scoped_query(job: &Job) -> reinhardt::query::SelectStatement {
 	let mut q = Query::select();
@@ -378,6 +381,7 @@ async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
 				}
 				input.read.extend(&refs);
 				input.signal.confirmed.push(Direction {
+					id: Some(a.id),
 					wording: a.exact_wording,
 					applicability: a.applicability,
 					sources: refs,
@@ -427,29 +431,58 @@ async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
 				note_origin_nodes(&mut input, meta);
 				let case = serde_json::from_value(meta["origin_case_id"].clone()).unwrap_or(doc.id);
 				let run = serde_json::from_value(meta["origin_run_id"].clone())?;
+				let origin_node = doc
+					.node
+					.clone()
+					.or_else(|| meta["origin_node"].as_str().map(str::to_owned));
+				let fact_ids: Vec<Uuid> = meta["fact_ids"]
+					.as_array()
+					.map(|arr| {
+						arr.iter()
+							.filter_map(|v| serde_json::from_value::<Uuid>(v.clone()).ok())
+							.collect()
+					})
+					.unwrap_or_default();
 				if let Some(facts) = meta["facts"].as_array() {
-					for fact in facts {
+					for (ordinal, fact) in facts.iter().enumerate() {
 						let text = fact["text"].as_str().ok_or(Error::Forbidden)?;
-						note_text_signals(&mut input, fact["learning"].as_str(), text);
+						let learning = fact["learning"].as_str();
+						note_text_signals(&mut input, learning, text);
+						let proc_like = learning == Some("procedure")
+							|| aidash_domain::memory::tacit::is_procedure_text(text);
+						let multi_like = aidash_domain::memory::tacit::is_multi_task_text(text);
 						input.signal.episodes.push(Fact {
+							id: fact_ids.get(ordinal).copied(),
 							text: text.into(),
 							case,
 							run,
 							contradicted: fact["verification"] == "contradicted",
 							sources: refs.clone(),
+							origin_node: origin_node.clone(),
+							procedure_like: proc_like,
+							multi_task_like: multi_like,
 						});
 					}
 				} else {
-					note_text_signals(&mut input, meta["learning"].as_str(), &doc.body);
+					let learning = meta["learning"].as_str();
+					note_text_signals(&mut input, learning, &doc.body);
 					input.signal.episodes.push(Fact {
+						id: None,
 						text: doc.body.clone(),
 						case,
 						run,
 						contradicted: false,
 						sources: refs,
+						origin_node,
+						procedure_like: learning == Some("procedure")
+							|| aidash_domain::memory::tacit::is_procedure_text(&doc.body),
+						multi_task_like: aidash_domain::memory::tacit::is_multi_task_text(
+							&doc.body,
+						),
 					})
 				}
 			} else {
+				input.topic_doc_ids.insert(doc.id);
 				if input.title.is_empty() {
 					input.title = doc.title.clone()
 				}
@@ -474,6 +507,18 @@ async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
 	if tenant_dreaming {
 		gather_node_inputs(tx, job, &mut input).await?;
 	}
+	let active = reconciliation_store::load_active(
+		tx,
+		&job.tenant,
+		&job.scope,
+		&input.topic_doc_ids,
+		tenant_dreaming,
+	)
+	.await?;
+	input.read.extend(active.read_refs);
+	input.signal.supersessions = active.supersessions;
+	input.signal.counter_evidence = active.counter_evidence;
+	input.reconciliation_generation = active.generation_digest;
 	Ok(input)
 }
 
@@ -529,30 +574,50 @@ async fn gather_node_inputs(tx: &mut Tx, job: &Job, input: &mut Input) -> Result
 				.into();
 		}
 		covered_nodes.insert(node_name.clone());
-		input.contributing_nodes.insert(node_name);
+		input.contributing_nodes.insert(node_name.clone());
 		input.read.extend(&refs);
 		let case = serde_json::from_value(meta["origin_case_id"].clone()).unwrap_or(doc.id);
 		let run = serde_json::from_value(meta["origin_run_id"].clone())?;
+		let fact_ids: Vec<Uuid> = meta["fact_ids"]
+			.as_array()
+			.map(|arr| {
+				arr.iter()
+					.filter_map(|v| serde_json::from_value::<Uuid>(v.clone()).ok())
+					.collect()
+			})
+			.unwrap_or_default();
 		if let Some(facts) = meta["facts"].as_array() {
-			for fact in facts {
+			for (ordinal, fact) in facts.iter().enumerate() {
 				let text = fact["text"].as_str().ok_or(Error::Forbidden)?;
-				note_text_signals(input, fact["learning"].as_str(), text);
+				let learning = fact["learning"].as_str();
+				note_text_signals(input, learning, text);
 				input.signal.episodes.push(Fact {
+					id: fact_ids.get(ordinal).copied(),
 					text: text.into(),
 					case,
 					run,
 					contradicted: fact["verification"] == "contradicted",
 					sources: refs.clone(),
+					origin_node: Some(node_name.clone()),
+					procedure_like: learning == Some("procedure")
+						|| aidash_domain::memory::tacit::is_procedure_text(text),
+					multi_task_like: aidash_domain::memory::tacit::is_multi_task_text(text),
 				});
 			}
 		} else {
-			note_text_signals(input, meta["learning"].as_str(), &doc.body);
+			let learning = meta["learning"].as_str();
+			note_text_signals(input, learning, &doc.body);
 			input.signal.episodes.push(Fact {
+				id: None,
 				text: doc.body.clone(),
 				case,
 				run,
 				contradicted: false,
 				sources: refs,
+				origin_node: Some(node_name),
+				procedure_like: learning == Some("procedure")
+					|| aidash_domain::memory::tacit::is_procedure_text(&doc.body),
+				multi_task_like: aidash_domain::memory::tacit::is_multi_task_text(&doc.body),
 			});
 		}
 		input.external_docs.push(doc);
@@ -578,11 +643,15 @@ async fn gather_node_inputs(tx: &mut Tx, job: &Job, input: &mut Input) -> Result
 					note_text_signals(input, None, &text);
 					input.read.extend(&edit_refs);
 					input.signal.episodes.push(Fact {
-						text,
+						id: None,
+						text: text.clone(),
 						case: doc.id,
 						run: None,
 						contradicted: false,
 						sources: edit_refs,
+						origin_node: Some(node_name.clone()),
+						procedure_like: aidash_domain::memory::tacit::is_procedure_text(&text),
+						multi_task_like: aidash_domain::memory::tacit::is_multi_task_text(&text),
 					});
 				}
 				input.external_docs.push(doc);
@@ -610,13 +679,19 @@ async fn gather_node_inputs(tx: &mut Tx, job: &Job, input: &mut Input) -> Result
 			if clean.is_empty() {
 				continue;
 			}
-			note_text_signals(input, meta["learning"].as_str(), &clean);
+			let learning = meta["learning"].as_str();
+			note_text_signals(input, learning, &clean);
 			input.signal.episodes.push(Fact {
-				text: clean,
+				id: None,
+				text: clean.clone(),
 				case,
 				run,
 				contradicted,
 				sources: refs.clone(),
+				origin_node: Some(node_name.clone()),
+				procedure_like: learning == Some("procedure")
+					|| aidash_domain::memory::tacit::is_procedure_text(&clean),
+				multi_task_like: aidash_domain::memory::tacit::is_multi_task_text(&clean),
 			});
 			pushed = true;
 		}

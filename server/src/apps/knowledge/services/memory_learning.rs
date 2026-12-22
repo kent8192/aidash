@@ -266,6 +266,14 @@ pub(crate) async fn enrollment(
 	access.finish(result).await
 }
 
+pub(super) async fn approved_model_for_reconciliation(
+	access: &mut Access,
+	node: &NodeName,
+	root: &EntityRef,
+) -> Result<Option<aidash_domain::registry::Entry>> {
+	approved_model(access, node, root).await
+}
+
 async fn approved_model(
 	access: &mut Access,
 	node: &NodeName,

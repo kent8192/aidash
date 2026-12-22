@@ -570,6 +570,8 @@ async fn promotion_blocks_third_party_restricted_l0_and_all_read_deps_without_by
 					grant_id: None,
 					do_not_relearn: false,
 					fence_epoch: 0,
+					canonical_source_key: None,
+					effective_at: None,
 					metadata: json!({"third_party_restricted": false}).into(),
 				},
 			)

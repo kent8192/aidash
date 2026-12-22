@@ -126,6 +126,24 @@ impl Episode {
 		failure: Option<&str>,
 		rationale: &Rationale,
 	) -> Value {
+		self.metadata_with_identity(
+			origin, action, system, failure, rationale, None, None, None, None,
+		)
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	pub fn metadata_with_identity(
+		&self,
+		origin: &Origin,
+		action: &str,
+		system: &str,
+		failure: Option<&str>,
+		rationale: &Rationale,
+		source_id: Option<Uuid>,
+		source_revision: Option<i64>,
+		effective_at: Option<chrono::DateTime<chrono::Utc>>,
+		canonical_source_key: Option<&str>,
+	) -> Value {
 		let aliases = self
 			.facts
 			.iter()
@@ -138,10 +156,31 @@ impl Episode {
 			.flat_map(|f| &f.entities)
 			.map(|e| &e.category)
 			.collect::<BTreeSet<_>>();
-		json!({"origin_case_id":origin.independent_evidence(),"origin_run_id":origin.origin_run_id,
+		let fact_ids: Vec<Uuid> = match (source_id, source_revision) {
+			(Some(sid), Some(rev)) => (0..self.facts.len())
+				.map(|ordinal| {
+					super::reconciliation::episode_fact_id(sid, rev, &origin.scope, ordinal)
+				})
+				.collect(),
+			_ => Vec::new(),
+		};
+		let mut value = json!({"origin_case_id":origin.independent_evidence(),"origin_run_id":origin.origin_run_id,
         "third_party_restricted":origin.third_party_restricted,"domain":domains,"system":system,"action":action,
         "aliases":aliases,"failure_kind":failure,"facts":self.facts,
-        "human_stated_rationale":rationale.human_stated_rationale,"context_inferred_rationale":rationale.context_inferred_rationale})
+        "human_stated_rationale":rationale.human_stated_rationale,"context_inferred_rationale":rationale.context_inferred_rationale});
+		if !fact_ids.is_empty() {
+			value["fact_ids"] = json!(fact_ids);
+		}
+		if let Some(ts) = effective_at {
+			value["effective_at"] = json!(ts);
+		}
+		if let Some(key) = canonical_source_key {
+			value["canonical_source_key"] = json!(key);
+		}
+		if let MemoryScope::Node(node) = &origin.scope {
+			value["origin_node"] = json!(node.as_str());
+		}
+		value
 	}
 }
 

@@ -556,6 +556,7 @@ pub(crate) async fn sweep(store: &Store) -> Result<usize> {
 	})
 	.await;
 	super::memory_documents::phase2::sweep(&store.pool).await?;
+	crate::apps::knowledge::services::memory_reconciliation::sweep(store).await?;
 	Ok(outcomes
 		.into_iter()
 		.collect::<Result<Vec<_>>>()?

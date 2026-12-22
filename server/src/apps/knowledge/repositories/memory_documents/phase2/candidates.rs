@@ -85,6 +85,19 @@ pub(super) async fn tenant_shareable(
 	{
 		return Ok(false);
 	}
+	refs_tenant_shareable(tx, tenant, refs).await
+}
+
+/// Fail-closed shareability check for a provenance set entering Tenant scope
+/// (used both for documents and for inheriting Node-scope Fact Supersessions).
+pub(super) async fn refs_tenant_shareable(
+	tx: &mut Tx,
+	tenant: &str,
+	refs: &Sources,
+) -> Result<bool> {
+	if refs.is_empty() {
+		return Ok(false);
+	}
 	if !admit(tx, tenant, refs, None, false).await? {
 		return Ok(false);
 	}

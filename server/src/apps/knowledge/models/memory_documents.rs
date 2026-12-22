@@ -149,6 +149,10 @@ pub struct MemorySource {
 	pub do_not_relearn: bool,
 	#[field]
 	pub fence_epoch: i64,
+	#[field(field_type = "text", null = true)]
+	pub canonical_source_key: Option<String>,
+	#[field(null = true)]
+	pub effective_at: Option<DateTime<Utc>>,
 	#[field]
 	pub metadata: Json<Value>,
 }
@@ -302,6 +306,10 @@ pub struct MemoryDreamingRoutes {
 	pub daily_calls: i64,
 	#[field(field_type = "text", null = true)]
 	pub deferral: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub configured_by: Option<String>,
+	#[field(field_type = "text")]
+	pub reconciliation_mode: String,
 }
 
 #[model(app_label = "knowledge", table_name = "memory_dreaming_usage")]
@@ -398,4 +406,189 @@ pub struct MemoryDistilledCandidateSource {
 	pub source_revision: i64,
 	#[field(null = true)]
 	pub grant_id: Option<Uuid>,
+}
+
+#[model(app_label = "knowledge", table_name = "memory_fact_supersessions")]
+#[derive(Serialize, Deserialize)]
+pub struct MemoryFactSupersession {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field(field_type = "text")]
+	pub scope_kind: String,
+	#[field(field_type = "text", null = true)]
+	pub node: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub owner_kind: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub owner_id: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub home_node: Option<String>,
+	#[field(null = true)]
+	pub thread_generation: Option<i64>,
+	#[field]
+	pub winner_fact_id: Uuid,
+	#[field]
+	pub winner_document_id: Uuid,
+	#[field(field_type = "text")]
+	pub winner_topic: String,
+	#[field]
+	pub loser_fact_id: Uuid,
+	#[field]
+	pub loser_document_id: Uuid,
+	#[field(field_type = "text")]
+	pub loser_topic: String,
+	#[field(field_type = "text")]
+	pub verdict_kind: String,
+	#[field(field_type = "text")]
+	pub reason_code: String,
+	#[field]
+	pub stage: i16,
+	#[field]
+	pub confidence_millionths: i32,
+	#[field]
+	pub shadow: bool,
+	#[field(null = true)]
+	pub undone_at: Option<DateTime<Utc>>,
+	#[field(field_type = "text", null = true)]
+	pub undone_by: Option<String>,
+	#[field]
+	pub created_at: DateTime<Utc>,
+}
+
+#[model(
+	app_label = "knowledge",
+	table_name = "memory_fact_supersession_sources"
+)]
+#[derive(Serialize, Deserialize)]
+pub struct MemoryFactSupersessionSource {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "memory_fact_supersession_sources_parent_fkey",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub supersession:
+		ForeignKeyField<crate::apps::knowledge::models::memory_documents::MemoryFactSupersession>,
+	#[field(field_type = "text")]
+	pub role: String,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "memory_fact_supersession_sources_source_fkey",
+		db_index = false
+	)]
+	pub source: ForeignKeyField<crate::apps::knowledge::models::memory_documents::MemorySource>,
+	#[field]
+	pub source_revision: i64,
+	#[field(null = true)]
+	pub grant_id: Option<Uuid>,
+}
+
+#[model(app_label = "knowledge", table_name = "memory_fact_undo_pins")]
+#[derive(Serialize, Deserialize)]
+pub struct MemoryFactUndoPin {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field(field_type = "text")]
+	pub scope_kind: String,
+	#[field(field_type = "text", null = true)]
+	pub node: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub owner_kind: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub owner_id: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub home_node: Option<String>,
+	#[field(null = true)]
+	pub thread_generation: Option<i64>,
+	#[field]
+	pub fact_id: Uuid,
+	#[field]
+	pub document_id: Uuid,
+	#[field(field_type = "text")]
+	pub topic: String,
+	#[field(field_type = "text")]
+	pub pinned_by: String,
+	#[field]
+	pub pinned_at: DateTime<Utc>,
+	#[field(null = true)]
+	pub cleared_at: Option<DateTime<Utc>>,
+}
+
+#[model(app_label = "knowledge", table_name = "memory_reconciliation_states")]
+#[derive(Serialize, Deserialize)]
+pub struct MemoryReconciliationState {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field(field_type = "text")]
+	pub scope_kind: String,
+	#[field(field_type = "text", null = true)]
+	pub node: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub owner_kind: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub owner_id: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub home_node: Option<String>,
+	#[field(null = true)]
+	pub thread_generation: Option<i64>,
+	#[field(field_type = "text")]
+	pub pair_key: String,
+	#[field(field_type = "text")]
+	pub state: String,
+	#[field(field_type = "text")]
+	pub reason_code: String,
+	#[field]
+	pub max_stage: i16,
+	#[field(field_type = "text")]
+	pub evaluated_fingerprint: String,
+	#[field(field_type = "text")]
+	pub first_topic: String,
+	#[field(field_type = "text")]
+	pub second_topic: String,
+	#[field]
+	pub updated_at: DateTime<Utc>,
+}
+
+#[model(
+	app_label = "knowledge",
+	table_name = "memory_verified_counter_evidence"
+)]
+#[derive(Serialize, Deserialize)]
+pub struct MemoryVerifiedCounterEvidence {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field]
+	pub amendment_id: Uuid,
+	#[field]
+	pub document_id: Uuid,
+	#[field]
+	pub fact_id: Uuid,
+	#[field]
+	pub fact_document_id: Uuid,
+	#[field(field_type = "text")]
+	pub reason_code: String,
+	#[field]
+	pub stage: i16,
+	#[field]
+	pub confidence_millionths: i32,
+	#[field(null = true)]
+	pub acknowledged_at: Option<DateTime<Utc>>,
+	#[field(field_type = "text", null = true)]
+	pub acknowledged_by: Option<String>,
+	#[field]
+	pub created_at: DateTime<Utc>,
 }

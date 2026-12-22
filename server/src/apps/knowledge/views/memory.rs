@@ -253,3 +253,107 @@ pub(crate) async fn grant_unshare(
 			.await,
 	)
 }
+
+#[reinhardt::get(
+	"/api/memory/reconciliation/supersessions",
+	name = "memory-reconciliation-supersessions-list",
+	auth = "protected"
+)]
+pub(crate) async fn reconciliation_supersessions_list(
+	#[inject] runtime: crate::federation::Federation,
+	#[inject] actor: Actor,
+	reinhardt::Query(query): reinhardt::Query<
+		crate::apps::knowledge::services::memory_reconciliation::ListSupersessionsQuery,
+	>,
+) -> ViewResult<Response> {
+	crate::http::json(
+		crate::apps::knowledge::services::memory_reconciliation::list_supersessions(
+			&runtime.store,
+			actor,
+			query,
+		)
+		.await,
+	)
+}
+
+#[post(
+	"/api/memory/reconciliation/supersessions/{supersession}/undo",
+	name = "memory-reconciliation-supersession-undo",
+	auth = "protected"
+)]
+pub(crate) async fn reconciliation_supersession_undo(
+	#[inject] runtime: crate::federation::Federation,
+	#[inject] actor: Actor,
+	Path(supersession): Path<Uuid>,
+) -> ViewResult<Response> {
+	crate::http::json(
+		crate::apps::knowledge::services::memory_reconciliation::undo_supersession(
+			&runtime.store,
+			actor,
+			supersession,
+		)
+		.await,
+	)
+}
+
+#[post(
+	"/api/memory/reconciliation/pins/{pin}/clear",
+	name = "memory-reconciliation-pin-clear",
+	auth = "protected"
+)]
+pub(crate) async fn reconciliation_pin_clear(
+	#[inject] runtime: crate::federation::Federation,
+	#[inject] actor: Actor,
+	Path(pin): Path<Uuid>,
+) -> ViewResult<Response> {
+	crate::http::json(
+		crate::apps::knowledge::services::memory_reconciliation::clear_undo_pin(
+			&runtime.store,
+			actor,
+			pin,
+		)
+		.await,
+	)
+}
+
+#[reinhardt::get(
+	"/api/memory/reconciliation/counter-evidence",
+	name = "memory-reconciliation-counter-evidence-list",
+	auth = "protected"
+)]
+pub(crate) async fn reconciliation_counter_evidence_list(
+	#[inject] runtime: crate::federation::Federation,
+	#[inject] actor: Actor,
+	reinhardt::Query(query): reinhardt::Query<
+		crate::apps::knowledge::services::memory_reconciliation::ListCounterEvidenceQuery,
+	>,
+) -> ViewResult<Response> {
+	crate::http::json(
+		crate::apps::knowledge::services::memory_reconciliation::list_counter_evidence(
+			&runtime.store,
+			actor,
+			query,
+		)
+		.await,
+	)
+}
+
+#[post(
+	"/api/memory/reconciliation/counter-evidence/{counter_evidence}/acknowledge",
+	name = "memory-reconciliation-counter-evidence-acknowledge",
+	auth = "protected"
+)]
+pub(crate) async fn reconciliation_counter_evidence_acknowledge(
+	#[inject] runtime: crate::federation::Federation,
+	#[inject] actor: Actor,
+	Path(counter_evidence): Path<Uuid>,
+) -> ViewResult<Response> {
+	crate::http::json(
+		crate::apps::knowledge::services::memory_reconciliation::acknowledge_counter_evidence(
+			&runtime.store,
+			actor,
+			counter_evidence,
+		)
+		.await,
+	)
+}

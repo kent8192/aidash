@@ -22,6 +22,8 @@ pub(crate) struct Update {
 	enabled: bool,
 	daily_calls: Option<i64>,
 	selection: Option<Selection>,
+	#[serde(default)]
+	reconciliation_mode: Option<aidash_domain::memory::reconciliation::ReconciliationMode>,
 }
 #[derive(Debug, Deserialize, JsonSchema, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
@@ -43,6 +45,7 @@ pub(crate) struct View {
 	node_revision: i64,
 	tenant_revision: i64,
 	tenant_default_revision: i64,
+	reconciliation_mode: String,
 }
 
 #[derive(Clone)]
@@ -157,6 +160,7 @@ async fn save(
 	enabled: bool,
 	limit: i64,
 	choice: Option<(&Selection, &Payer)>,
+	reconciliation_mode: Option<aidash_domain::memory::reconciliation::ReconciliationMode>,
 ) -> Result<()> {
 	let mut insert = Query::insert();
 	insert
@@ -168,6 +172,8 @@ async fn save(
 			"revision",
 			"enabled",
 			"daily_calls",
+			"configured_by",
+			"reconciliation_mode",
 		])
 		.from_subquery(
 			Query::select()
@@ -177,6 +183,8 @@ async fn save(
 				.expr(Expr::value(0i64))
 				.expr(Expr::value(true))
 				.expr(Expr::value(DEFAULT_DAILY_CALLS))
+				.expr(Expr::value(access.identity.subject.as_str()))
+				.expr(Expr::value("enforce"))
 				.to_owned(),
 		)
 		.on_conflict(
@@ -194,9 +202,13 @@ async fn save(
 		.value("enabled", enabled)
 		.value("daily_calls", limit)
 		.value("deferral", None::<String>)
+		.value("configured_by", access.identity.subject.as_str())
 		.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
 		.and_where(Expr::col("owner").eq(owner))
 		.and_where(Expr::col("revision").eq(expected));
+	if let Some(mode) = reconciliation_mode {
+		update.value("reconciliation_mode", mode.as_str());
+	}
 	if let Some((selection, payer)) = choice {
 		update
 			.value("selection", serde_json::to_value(selection)?)
@@ -274,6 +286,7 @@ pub(super) async fn configure(
 		update.enabled,
 		limit,
 		choice.as_ref().map(|(s, p)| (*s, p)),
+		update.reconciliation_mode,
 	)
 	.await
 }
@@ -297,6 +310,7 @@ pub(super) async fn view(access: &mut Access, node: &NodeName, store: &Store) ->
 		enabled: true,
 		daily_calls: DEFAULT_DAILY_CALLS,
 		deferred: Some("route_unavailable".into()),
+		reconciliation_mode: "enforce".into(),
 		..Default::default()
 	};
 	if let Some(row) = load(access, &owner, LockType::Share).await? {
@@ -305,6 +319,9 @@ pub(super) async fn view(access: &mut Access, node: &NodeName, store: &Store) ->
 		view.route = row.try_get::<Option<Payer>>("payer")?.map(|p| p.route());
 		view.daily_calls = row.try_get("daily_calls")?;
 		view.deferred = row.try_get("deferral")?;
+		view.reconciliation_mode = row
+			.try_get::<Option<String>>("reconciliation_mode")?
+			.unwrap_or_else(|| "enforce".into());
 		if let Some(s) = row.try_get::<Option<Selection>>("selection")? {
 			let live = if let Some(m) = approved_model(access, node, &s.extraction_agent).await? {
 				current_payer(access, store, &s, &[m]).await?
@@ -429,9 +446,9 @@ pub(crate) async fn ensure(
 		revision = row.try_get("revision")?;
 	}
 	if let Some((s, p, limit)) = initial(access, store, node, current).await? {
-		save(access, &owner, revision, true, limit, Some((&s, &p))).await?;
+		save(access, &owner, revision, true, limit, Some((&s, &p)), None).await?;
 	} else if revision == 0 {
-		save(access, &owner, 0, true, DEFAULT_DAILY_CALLS, None).await?;
+		save(access, &owner, 0, true, DEFAULT_DAILY_CALLS, None, None).await?;
 	}
 	Ok(())
 }

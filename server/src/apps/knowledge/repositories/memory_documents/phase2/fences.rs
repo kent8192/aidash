@@ -16,6 +16,9 @@ fn kind(f: &Fence) -> Result<Kind> {
 		_ => return Err(Error::Forbidden),
 	})
 }
+pub(super) fn denies_ref(k: &Kind, r: &ProvenanceRef, reader: Option<&str>) -> bool {
+	denies(k, r, reader)
+}
 fn denies(k: &Kind, r: &ProvenanceRef, reader: Option<&str>) -> bool {
 	match k {
 		Kind::Unshare { grant_id } => Some(*grant_id) == r.grant_id,
@@ -350,6 +353,7 @@ pub(crate) async fn withdraw(tx: &mut Tx, tenant: &str, id: Uuid, action: Kind) 
 		}
 	}
 	let mut indexes = BTreeMap::new();
+	let mut erased_doc_ids = BTreeSet::new();
 	for mut doc in documents(tx, tenant, affected.keys().copied().collect()).await? {
 		let owner = scope(&doc)?;
 		if fence.subject.is_some() && subject(&owner) != fence.subject.as_deref() {
@@ -357,6 +361,7 @@ pub(crate) async fn withdraw(tx: &mut Tx, tenant: &str, id: Uuid, action: Kind) 
 		}
 		let revisions = &affected[&doc.id];
 		if erase {
+			erased_doc_ids.insert(doc.id);
 			native::query(
 				&Query::delete()
 					.from_table("memory_document_versions")
@@ -389,6 +394,15 @@ pub(crate) async fn withdraw(tx: &mut Tx, tenant: &str, id: Uuid, action: Kind) 
 		}
 		publish::save_locked(tx, &doc).await?;
 	}
+	super::reconciliation_store::on_withdraw(
+		tx,
+		tenant,
+		id,
+		&action,
+		fence.subject.as_deref(),
+		&erased_doc_ids,
+	)
+	.await?;
 	super::candidates::revoke_for_source(tx, tenant, id, &action, fence.created_at).await?;
 	recovery.withdraw(id, &prior, &action).await?;
 	for owner in indexes.into_values() {

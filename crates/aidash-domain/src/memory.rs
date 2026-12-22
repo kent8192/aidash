@@ -22,6 +22,7 @@ pub mod learning_roles;
 pub mod lookup;
 pub mod promotion;
 pub mod recall;
+pub mod reconciliation;
 pub mod recovery;
 pub mod synthesis;
 pub mod tacit;

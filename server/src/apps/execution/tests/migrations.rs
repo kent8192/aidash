@@ -1074,6 +1074,8 @@ const DRIVE_MIGRATIONS: &[(&str, &str)] = &[
 	("knowledge", "0077_drive_index_staging"),
 	("knowledge", "0078_drive_index_staging_state"),
 	("knowledge", "0082_merge_drive_and_tenant_dreaming"),
+	("knowledge", "0083_memory_reconciliation"),
+	("knowledge", "0084_memory_reconciliation_state"),
 ];
 
 async fn history_size() -> usize {
@@ -1172,7 +1174,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	);
 	assert_eq!(head("identity"), ["0185_cache_placement"]);
 	assert_eq!(head("execution"), ["0322_merge_provider_usage"]);
-	assert_eq!(head("knowledge"), ["0082_merge_drive_and_tenant_dreaming"]);
+	assert_eq!(head("knowledge"), ["0084_memory_reconciliation_state"]);
 	assert_eq!(head("workspaces"), ["0153_merge_heartbeats_and_app_data"]);
 	assert_eq!(
 		head("marketplace"),
@@ -1189,7 +1191,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		191
+		192
 	);
 	let tables = migrations
 		.iter()
@@ -3374,7 +3376,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		191
+		192
 	);
 }
 
@@ -3698,6 +3700,11 @@ async fn native_migrations_build_a_fresh_schema_and_preserve_records_on_replay(
 			"memory_sharing_grants",
 			"memory_document_sources",
 			"memory_revocation_fences",
+			"memory_fact_supersessions",
+			"memory_fact_supersession_sources",
+			"memory_fact_undo_pins",
+			"memory_reconciliation_states",
+			"memory_verified_counter_evidence",
 		],
 	)
 	.await;
