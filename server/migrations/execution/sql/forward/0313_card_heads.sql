@@ -5,7 +5,6 @@
 --
 -- Raw SQL (DDL the framework cannot express): the primary key that is also a
 -- tenant-scoped foreign key, and row level security.
-SET LOCAL aidash.scope = 'deployment';
 
 ALTER TABLE public.card_heads
     ADD CONSTRAINT card_heads_threads_fkey FOREIGN KEY (tenant, card_id)

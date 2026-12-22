@@ -316,12 +316,18 @@ fn failure(f: Failure) -> Response {
 	};
 	(
 		status,
-		axum::Json(json!({"error":{"code":format!("capability_{f}")}})),
+		axum::Json(
+			json!({"error":{"class":"capability_violation", "code":format!("capability_{f}")}}),
+		),
 	)
 		.into_response()
 }
-fn safe_error(status: StatusCode, reason: &str) -> Response {
-	(status, axum::Json(json!({"error":{"message":reason}}))).into_response()
+fn safe_error(status: StatusCode, reason: &'static str) -> Response {
+	let mut error = json!({"message":reason});
+	if status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT {
+		error["class"] = json!("uncertain_failure");
+	}
+	(status, axum::Json(json!({"error":error}))).into_response()
 }
 /// The operation, the upstream path relative to the API root (`…/api`), and
 /// the request size limit.
@@ -358,7 +364,7 @@ fn route(request: &Request, claims: &Claims) -> Result<(Operation, String, usize
 		("GET", "endpoints/zdr") => (Operation::Discovery, 8 * 1024 * 1024),
 		("GET", "models/user")
 			if claims.ops == [Operation::Discovery]
-				&& claims.max_output_tokens == 1
+				&& claims.max_output_tokens == Some(1)
 				&& matches!(
 					claims.sub,
 					aidash_capability::TokenSubject::Maintenance {
@@ -447,28 +453,25 @@ fn body_policy(body: &[u8], claims: &Claims, op: Operation, path: &str) -> Resul
 	{
 		return Err(Failure::ClaimViolation);
 	}
-	if op == Operation::Chat && responses {
-		// Responses has one completion limit and no alternate names.
-		if value.get("max_tokens").is_some()
+	if op == Operation::Chat {
+		use aidash_capability::OutputLimit;
+		let (limit, alias) = if responses {
+			("max_output_tokens", "max_tokens")
+		} else {
+			("max_tokens", "max_output_tokens")
+		};
+		if value.get(alias).is_some()
 			|| value.get("max_completion_tokens").is_some()
-			|| value
-				.get("max_output_tokens")
-				.and_then(Value::as_u64)
-				.is_none_or(|max| max == 0 || max > claims.max_output_tokens)
-		{
+			|| !match claims.generative_limit() {
+				Some(OutputLimit::Capped(n)) => value
+					.get(limit)
+					.and_then(Value::as_u64)
+					.is_some_and(|max| (1..=n).contains(&max)),
+				Some(OutputLimit::ModelDefault) => value.get(limit).is_none(),
+				None => false,
+			} {
 			return Err(Failure::ClaimViolation);
 		}
-	} else if op == Operation::Chat
-		// Keep one completion limit; the provider also accepts an alternate name.
-		&& (value.get("max_completion_tokens").is_some()
-			|| value
-				.get("max_tokens")
-				.and_then(Value::as_u64)
-				.is_none_or(|max| max == 0 || max > claims.max_output_tokens))
-	{
-		return Err(Failure::ClaimViolation);
-	}
-	if op == Operation::Chat {
 		if !claims.provider_tools.is_empty()
 			&& !matches!(claims.sub, aidash_capability::TokenSubject::Run { .. })
 		{
@@ -647,7 +650,20 @@ impl AuditGuard {
 		self.status(response.status());
 		response
 	}
-	fn error(&mut self, status: StatusCode, reason: &str) -> Response {
+	fn size_rejection(&mut self, code: &'static str) -> Response {
+		let status = if code == "provider_context_overflow" {
+			StatusCode::BAD_REQUEST
+		} else {
+			StatusCode::PAYLOAD_TOO_LARGE
+		};
+		self.status(status);
+		(
+			status,
+			axum::Json(json!({"error":{"class":code,"code":code}})),
+		)
+			.into_response()
+	}
+	fn error(&mut self, status: StatusCode, reason: &'static str) -> Response {
 		self.status(status);
 		safe_error(status, reason)
 	}
@@ -731,7 +747,16 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 		.await
 	{
 		Ok(Ok(b)) => b,
-		Ok(Err(_)) => return guard.failure(Failure::ClaimViolation),
+		Ok(Err(error))
+			if std::error::Error::source(&error)
+				.is_some_and(|cause| cause.is::<http_body_util::LengthLimitError>()) =>
+		{
+			if op == Operation::Chat {
+				return guard.size_rejection("broker_request_body_too_large");
+			}
+			return guard.failure(Failure::ClaimViolation);
+		}
+		Ok(Err(_)) => return guard.error(StatusCode::BAD_GATEWAY, "request body unavailable"),
 		Err(_) => return guard.error(StatusCode::REQUEST_TIMEOUT, "request admission timed out"),
 	};
 	if let Err(e) = body_policy(&body, &claims, op, &path) {
@@ -786,8 +811,16 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 			}
 			detail.extend_from_slice(&chunk);
 		}
-		let audio_limit = serde_json::from_slice::<Value>(&detail)
-			.ok()
+		// Never relay arbitrary provider JSON. Return only a recognized size
+		// code, derived by the same classifier as a direct Worker request.
+		let body = serde_json::from_slice::<Value>(&detail).ok();
+		if op == Operation::Chat
+			&& let Some(code) =
+				aidash_integrations::inference::input_rejection_code(status.as_u16(), body.as_ref())
+		{
+			return guard.size_rejection(code);
+		}
+		let audio_limit = body
 			.and_then(|v| {
 				v.pointer("/error/message")
 					.and_then(Value::as_str)
@@ -833,22 +866,47 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 	> = Box::pin(async_stream::try_stream! {
 		let mut stream = upstream.bytes_stream(); let mut total = 0usize; let mut pending = Vec::new();
 		let mut completed = true;
-		loop {
+		// Start of the current line inside the buffered SSE event.
+		let mut line_start = 0usize;
+		'relay: loop {
 			let next = match tokio::time::timeout_at(deadline, stream.next()).await { Ok(v) => v, Err(_) => { completed = false; break; } };
 			let Some(chunk) = next else { break; };
 			let chunk = match chunk { Ok(c) => c, Err(_) => { completed = false; break; } };
 			total = total.saturating_add(chunk.len()); if total > limit { completed = false; break; }
 			if sse {
-				// Keep at most one bounded SSE line; streamed bodies never accumulate.
+				// Buffer one SSE event and relay it when its blank line arrives,
+				// after a failure event is rewritten (ADR 0245 § 3). The response
+				// `limit` bounds the buffer: an event cut off by it, or one whose
+				// data is not JSON, is replaced by a safe uncertain failure.
+				let mut out = Vec::with_capacity(chunk.len());
 				for byte in &chunk {
+					pending.push(*byte);
 					if *byte == b'\n' {
-						if let Some(data) = pending.strip_prefix(b"data:") && let Ok(value) = serde_json::from_slice::<Value>(data)
-							&& let Some(u) = usage(&value) { guard.entry.usage = Some(u); }
-						pending.clear();
-					} else if pending.len() <= ERROR_LIMIT { pending.push(*byte); }
+						if matches!(&pending[line_start..], b"\n" | b"\r\n") {
+							let relayed = relay_sse_event(&pending, &mut out, &mut guard.entry.usage);
+							pending.clear();
+							line_start = 0;
+							if !relayed {
+								out.extend_from_slice(UNCERTAIN_SSE_FAILURE);
+								yield Bytes::from(out);
+								completed = false;
+								break 'relay;
+							}
+						} else {
+							line_start = pending.len();
+						}
+					}
 				}
-			} else { pending.extend_from_slice(&chunk); }
-			yield chunk;
+				if !out.is_empty() { yield Bytes::from(out); }
+			} else { pending.extend_from_slice(&chunk); yield chunk; }
+		}
+		if sse && !pending.is_empty() {
+			let mut out = Vec::with_capacity(pending.len());
+			if !relay_sse_event(&pending, &mut out, &mut guard.entry.usage) {
+				out.extend_from_slice(UNCERTAIN_SSE_FAILURE);
+				completed = false;
+			}
+			yield Bytes::from(out);
 		}
 		if !sse && let Ok(value) = serde_json::from_slice::<Value>(&pending) { guard.entry.usage = usage(&value); }
 		guard.status(if completed { status } else { StatusCode::BAD_GATEWAY });
@@ -867,6 +925,187 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 		.header(header::CACHE_CONTROL, "no-store")
 		.body(Body::from_stream(output))
 		.unwrap()
+}
+
+/// The failure relayed in place of an SSE event the Broker could not inspect:
+/// malformed, or cut off by the response limit. Its 502 code reads as an
+/// unavailable provider, never as a proven input-size refusal.
+const UNCERTAIN_SSE_FAILURE: &[u8] =
+	b"data: {\"type\":\"error\",\"error\":{\"code\":502,\"message\":\"upstream rejected the request\"}}\n\n";
+
+/// Relay one complete SSE event, recording usage and rewriting a provider
+/// failure. Returns `false` when the event carries data that is not JSON
+/// (including an event cut off by the response limit), so
+/// the caller replaces it with [`UNCERTAIN_SSE_FAILURE`].
+///
+/// `data:` lines are joined with `\n` as the SSE specification dispatches
+/// them. Comment lines are relayed empty, keeping the stream alive without
+/// provider text, and other fields only when their value is a short token.
+fn relay_sse_event(event: &[u8], out: &mut Vec<u8>, recorded: &mut Option<Value>) -> bool {
+	fn field(line: &[u8]) -> (&[u8], &[u8], &[u8]) {
+		let end = line
+			.iter()
+			.rposition(|byte| !matches!(byte, b'\r' | b'\n'))
+			.map_or(0, |last| last + 1);
+		let (content, newline) = line.split_at(end);
+		match content.iter().position(|byte| *byte == b':') {
+			Some(colon) => {
+				let value = &content[colon + 1..];
+				(
+					&content[..colon],
+					value.strip_prefix(b" ").unwrap_or(value),
+					newline,
+				)
+			}
+			None => (content, &[][..], newline),
+		}
+	}
+	let mut data: Option<Vec<u8>> = None;
+	for line in event.split_inclusive(|byte| *byte == b'\n') {
+		let (name, value, _) = field(line);
+		if name == b"data" {
+			match data.as_mut() {
+				Some(joined) => {
+					joined.push(b'\n');
+					joined.extend_from_slice(value);
+				}
+				None => data = Some(value.to_vec()),
+			}
+		}
+	}
+	let safe = match data.as_deref() {
+		None | Some(b"[DONE]") => None,
+		Some(data) => {
+			let Ok(value) = serde_json::from_slice::<Value>(data) else {
+				return false;
+			};
+			if let Some(u) = usage(&value) {
+				*recorded = Some(u);
+			}
+			sanitized_failure(&value)
+		}
+	};
+	let mut wrote_data = false;
+	for line in event.split_inclusive(|byte| *byte == b'\n') {
+		let (name, value, newline) = field(line);
+		if name.is_empty() {
+			// A comment, or the blank line that ends the event.
+			if !value.is_empty() || line.first() == Some(&b':') {
+				out.push(b':');
+			}
+			out.extend_from_slice(newline);
+		} else if name == b"data" {
+			match &safe {
+				None => out.extend_from_slice(line),
+				Some(safe) if !wrote_data => {
+					out.extend_from_slice(b"data: ");
+					out.extend_from_slice(safe.to_string().as_bytes());
+					out.extend_from_slice(newline);
+					wrote_data = true;
+				}
+				Some(_) => {}
+			}
+		} else if value.len() <= 128
+			&& value
+				.iter()
+				.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+		{
+			out.extend_from_slice(line);
+		}
+	}
+	true
+}
+
+/// A provider failure on an open stream (a Chat `error` chunk, or a Responses
+/// `response.failed` or `error` event) keeps its machine codes and usage, never
+/// provider prose. A size or context refusal carries OpenRouter's canonical
+/// `error_type`, derived by the Worker's own classifier (ADR 0245).
+fn sanitized_failure(value: &Value) -> Option<Value> {
+	match value.get("type").and_then(Value::as_str) {
+		Some("response.failed") => {
+			let response = value.get("response")?;
+			let error = safe_failure(
+				response.get("error").unwrap_or(&Value::Null),
+				response.get("error_type"),
+			);
+			let mut failed = json!({"status": "failed"});
+			if let Some(kind) = error.pointer("/metadata/error_type") {
+				failed["error_type"] = kind.clone();
+			}
+			failed["error"] = error;
+			if let Some(usage) = response.get("usage") {
+				failed["usage"] = usage.clone();
+			}
+			Some(json!({"type": "response.failed", "response": failed}))
+		}
+		Some("error") => Some(match value.get("error").filter(|e| e.is_object()) {
+			Some(error) => json!({"type": "error", "error": safe_failure(error, None)}),
+			None => {
+				let mut event = safe_failure(value, None);
+				event["type"] = json!("error");
+				event
+			}
+		}),
+		_ => {
+			if let Some(error) = value.get("error").filter(|e| e.is_object()) {
+				let mut chunk = json!({"error": safe_failure(error, None)});
+				if let Some(usage) = value.get("usage") {
+					chunk["usage"] = usage.clone();
+				}
+				return Some(chunk);
+			}
+			// A failure that interrupts generation sits on its choice. Keep the
+			// streamed output and replace only the error.
+			let failed = |choice: &Value| choice.get("error").is_some_and(Value::is_object);
+			if !value.get("choices")?.as_array()?.iter().any(failed) {
+				return None;
+			}
+			let mut chunk = value.clone();
+			for choice in chunk["choices"].as_array_mut()? {
+				if failed(choice) {
+					choice["error"] = safe_failure(&choice["error"], None);
+				}
+			}
+			Some(chunk)
+		}
+	}
+}
+
+fn safe_failure(error: &Value, error_type: Option<&Value>) -> Value {
+	// Enumerated codes only, never free text.
+	let token = |value: Option<&Value>| {
+		value
+			.filter(|value| {
+				value.is_u64()
+					|| value.as_str().is_some_and(|text| {
+						(1..=64).contains(&text.len())
+							&& text
+								.bytes()
+								.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+					})
+			})
+			.cloned()
+	};
+	let status = error
+		.get("code")
+		.and_then(Value::as_u64)
+		.and_then(|code| u16::try_from(code).ok())
+		.filter(|code| (400..=599).contains(code))
+		.unwrap_or(400);
+	let original = json!({"error": error, "error_type": error_type});
+	let kind = match aidash_integrations::inference::input_rejection_code(status, Some(&original)) {
+		Some("provider_context_overflow") => Some(json!("context_length_exceeded")),
+		Some("provider_payload_too_large") => Some(json!("payload_too_large")),
+		_ => token(error.pointer("/metadata/error_type")).or_else(|| token(error_type)),
+	};
+	let mut safe = json!({"message": "upstream rejected the request"});
+	if let Some(code) = token(error.get("code")) {
+		safe["code"] = code;
+	}
+	if let Some(kind) = kind {
+		safe["metadata"] = json!({"error_type": kind});
+	}
+	safe
 }
 
 #[cfg(test)]

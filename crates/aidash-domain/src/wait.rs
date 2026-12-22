@@ -12,9 +12,20 @@ pub use continuation::{
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub enum WaitFilter {
-	TeamTasks { tasks: Vec<Uuid> },
-	HandoffTask { task: Uuid },
+	/// The team's Tasks and any single hand-over still out beside them: they
+	/// share one event cursor, so neither may be skipped (#2008).
+	TeamTasks {
+		tasks: Vec<Uuid>,
+	},
+	HandoffTask {
+		task: Uuid,
+	},
 	ThreadActivity,
+	/// A Participant gated on its Conductor Request wakes only for the reply
+	/// (ADR 0240 §2); no Thread event wakes it.
+	ConductorReply {
+		request: crate::conductor_request::ConductorRequestId,
+	},
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -30,9 +41,13 @@ impl WaitFilter {
 	pub fn from_recovery(state: &RecoveryState) -> Self {
 		if let Some(page) = &state.wait_continuation {
 			page.filter.clone()
+		} else if let Some(gate) = &state.conductor_request {
+			Self::ConductorReply {
+				request: gate.request,
+			}
 		} else if state.team_wait {
 			Self::TeamTasks {
-				tasks: state.team_tasks.clone(),
+				tasks: state.watched_tasks().unwrap_or_default().into_owned(),
 			}
 		} else if let Some(task) = state.handoff_task {
 			Self::HandoffTask { task }
@@ -43,12 +58,17 @@ impl WaitFilter {
 	pub fn inputs(&self) -> InputWakeFilter {
 		match self {
 			Self::ThreadActivity => InputWakeFilter::Any,
+			Self::ConductorReply { .. } => InputWakeFilter::ConductorReply,
 			_ => InputWakeFilter::TeamOrHandoff,
 		}
 	}
+	/// Whether Thread events can wake this wait at all.
+	pub fn wakes_on_events(&self) -> bool {
+		!matches!(self, Self::ConductorReply { .. })
+	}
 	pub fn tasks(&self) -> Option<&[Uuid]> {
 		match self {
-			Self::ThreadActivity => None,
+			Self::ThreadActivity | Self::ConductorReply { .. } => None,
 			Self::TeamTasks { tasks } => Some(tasks),
 			Self::HandoffTask { task } => Some(std::slice::from_ref(task)),
 		}
@@ -90,6 +110,15 @@ mod tests {
 		assert_eq!(
 			WaitFilter::from_recovery(&recovery),
 			WaitFilter::TeamTasks { tasks: vec![task] }
+		);
+		// A single hand-over still out beside the team is watched as well.
+		let child = Uuid::new_v4();
+		recovery.handoff_task = Some(child);
+		assert_eq!(
+			WaitFilter::from_recovery(&recovery),
+			WaitFilter::TeamTasks {
+				tasks: vec![task, child]
+			}
 		);
 		let wait_task = Uuid::new_v4();
 		let receipt_value = ToolOutcome::Handoff(HandoffOutcome::Team {

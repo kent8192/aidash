@@ -7,7 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-import render  # noqa: E402
+from sandbox_test_binary import render  # noqa: E402
 from test_extract import write_pdf  # noqa: E402
 
 
@@ -24,7 +24,7 @@ class Render(unittest.TestCase):
         self.output = self.directory / "page.png"
 
     def test_one_page_is_drawn_as_a_png_at_150_dpi(self):
-        outcome = render.render(self.original, 2, self.output)
+        outcome = render(self.original, 2, self.output)
         self.assertEqual(outcome["state"], "ready")
         self.assertEqual(outcome["page_count"], 2)
         self.assertEqual(outcome["dpi"], 150)
@@ -35,14 +35,14 @@ class Render(unittest.TestCase):
         self.assertEqual(int.from_bytes(data[16:20], "big"), 417)
 
     def test_a_page_outside_the_document_is_named(self):
-        outcome = render.render(self.original, 3, self.output)
+        outcome = render(self.original, 3, self.output)
         self.assertEqual(outcome, {"state": "page_out_of_range", "page_count": 2})
         self.assertFalse(self.output.exists())
 
     def test_only_a_pdf_is_drawn(self):
         text = self.directory / "plain"
         text.write_bytes(b"plain text")
-        self.assertEqual(render.render(text, 1, self.output), {"state": "unsupported"})
+        self.assertEqual(render(text, 1, self.output), {"state": "unsupported"})
 
 
 def blank_pdf(path, points):
@@ -73,13 +73,13 @@ class PixelBound(unittest.TestCase):
 
     def test_a_poster_page_is_drawn_at_a_lower_resolution_that_fits(self):
         # 100 inches at 150 dpi would be 15,000 pixels a side.
-        outcome = render.render(blank_pdf(self.directory / "poster", 7200), 1, self.output)
+        outcome = render(blank_pdf(self.directory / "poster", 7200), 1, self.output)
         self.assertEqual(outcome["state"], "ready")
-        self.assertEqual(outcome["dpi"], render.PIXELS * 72 // 7200)
-        self.assertLessEqual(self.width(), render.PIXELS)
+        self.assertEqual(outcome["dpi"], 4096 * 72 // 7200)
+        self.assertLessEqual(self.width(), 4096)
 
     def test_a_small_page_is_not_enlarged(self):
-        outcome = render.render(blank_pdf(self.directory / "small", 200), 1, self.output)
+        outcome = render(blank_pdf(self.directory / "small", 200), 1, self.output)
         self.assertEqual(outcome["dpi"], 150)
         self.assertEqual(self.width(), 417)
 

@@ -31,7 +31,7 @@ impl Harness {
 		}
 		// Admitted before the claim, so a step never waits for connections
 		// while it holds a Run (ADR 0153).
-		let _admitted = self.federation.store.step_admission.admit().await;
+		let mut admitted = self.federation.store.step_admission.admit().await;
 		let visibility = VisibilityEpoch::begin_for(&self.federation.store, "step").await?;
 		let token = Uuid::new_v4();
 		let started = tokio::time::Instant::now();
@@ -43,6 +43,13 @@ impl Harness {
 		else {
 			return Ok(false);
 		};
+		// Charge the step's working memory to the claimed Run's Tenant, so fair
+		// admission compares Tenants rather than one shared slot label (ADR 0246).
+		if let Ok(aidash_application::tenancy::TenancyScope::Tenant(tenant)) =
+			self.federation.store.run_tenancy(run.id).await
+		{
+			admitted.assign_tenant(tenant.to_string());
+		}
 		aidash_harness::execution::timings::with_lease(
 			started.elapsed(),
 			self.advance_leased(run, token, visibility),

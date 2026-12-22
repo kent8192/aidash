@@ -147,6 +147,7 @@ pub(crate) mod cache_report;
 pub(crate) mod context_journal;
 pub mod decisions;
 pub(crate) mod external_agent_history;
+pub(crate) mod external_agent_profiles;
 pub(crate) mod inference;
 pub(crate) mod model_calls;
 pub(crate) mod task_evidence;
@@ -208,6 +209,7 @@ pub(crate) mod previews;
 pub(crate) mod interventions;
 pub(crate) mod node_cancellations;
 pub(crate) mod settle;
+pub mod settlement;
 pub(crate) mod source_delivery;
 
 pub(crate) mod mcp_connections;

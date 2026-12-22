@@ -26,12 +26,11 @@ While a keyed Ask is ready, a Participant may omit the ID only when
 exactly one logical reply target is ready. Branches of the same Ask that
 rejoin share an address. A Handoff and an Ask count separately. An
 explicit ID selects only its own Ask. Reject stale, unknown and ambiguous
-targets before consuming work. When the ready Asks are all plain (during
-phase 1 of the upgrade, or Asks admitted before it), no ID can select one:
-refuse a supplied ID and tell the Participant to omit it, and let an
-omitted ID answer every plain Ask and Handoff its holder holds, as before.
-Replay keeps the recorded outcome of a historical implicit return in the
-same way.
+targets before consuming work. When the ready Asks are all historical
+plain Asks without IDs, refuse a supplied ID and tell the Participant to
+omit it, and let an omitted ID answer every plain Ask and Handoff its
+holder holds. Replay keeps the recorded outcome of a historical implicit
+return in the same way.
 
 ## Delivery and evidence
 
@@ -49,14 +48,9 @@ from historical message content.
 
 ## Upgrade
 
-1. Apply execution migration 0310. Deploy readers that accept missing IDs
-   and nullable delivery records to every API, Worker and recovery process
-   with `[deployment] keyed_asks_enabled = false` (the default). Keep the
-   previous unkeyed Ask and legacy delivery writers during this phase.
-   Recovery links a legacy delivery by its keys alone: an initial notice
-   names the asker's operation, from which the request ID and the original
-   post's key are derived, and a redelivery key names the request.
-2. Once every reader understands the new records, set
-   `[deployment] keyed_asks_enabled = true` to enable keyed admissions and
-   structured delivery writes together. Retain old tool pins and the dual
-   readers. Never backfill IDs for previously delivered plain Asks.
+Apply execution migration 0310 before starting binaries that read or write
+structured `ask_delivery` metadata. Keyed Ask admissions and structured
+delivery writes are enabled immediately without a phased rollout flag.
+Readers still accept historical plain Asks and nullable delivery records
+for replay compatibility; never backfill IDs for previously delivered
+plain Asks.

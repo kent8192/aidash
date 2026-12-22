@@ -331,9 +331,7 @@ pub(crate) async fn verify_wait_resolver(
 	} else {
 		None
 	};
-	// Settle Wait is decided by `WaitingState::Settle`, never by the
-	// diagnostic wait cause (ADR 0227 §1).
-	let activity = run.activity(pause_owner, run.state.settle_wait().is_some())?;
+	let activity = run.activity(pause_owner)?;
 	verify_wait_backing(tx, run.id, &run.state, run.is_local(deployment)).await?;
 	if let RunActivity::Suspended(resolver) = &activity {
 		match resolver {
@@ -345,13 +343,16 @@ pub(crate) async fn verify_wait_resolver(
 					)));
 				}
 			}
-			WaitResolver::CardSettle { .. } => {
+			WaitResolver::CardSettle { request_id } => {
+				// The Card Writer settles only the request the Run names, so
+				// another generation's row is no owner of this wait.
 				let exists = native::query_scalar::<Uuid>(
 					&Query::select()
 						.column("run_id")
 						.from("settle_requests")
 						.and_where(Expr::col("failed_at").is_null())
 						.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+						.and_where(Expr::col("request_id").eq(Expr::value(*request_id)))
 						.limit(1)
 						.to_string(PostgresQueryBuilder),
 				)
@@ -360,7 +361,24 @@ pub(crate) async fn verify_wait_resolver(
 				.is_some();
 				if !exists {
 					return Err(Error::Conflict(format!(
-						"Run {} entered CardSettle wait without settle_requests row",
+						"Run {} entered CardSettle wait without settle_requests row {request_id:?}",
+						run.id
+					)));
+				}
+			}
+			WaitResolver::AwaitingConductorDecision { request_id }
+			| WaitResolver::PendingConductorDelivery { request_id } => {
+				let pending = matches!(resolver, WaitResolver::PendingConductorDelivery { .. });
+				if !crate::authorization::execution::conductor::requests::backs_participant_wait(
+					&mut *tx,
+					run,
+					*request_id,
+					pending,
+				)
+				.await?
+				{
+					return Err(Error::Conflict(format!(
+						"Run {} waits on Conductor Request {request_id} that its Card's ledger does not back",
 						run.id
 					)));
 				}
@@ -497,6 +515,32 @@ pub(crate) async fn verify_wait_backing(
 				return Err(Error::Conflict(format!(
 					"Run {} entered Operation wait without core_operations row {operation_id}",
 					run
+				)));
+			}
+		}
+		WaitResolver::ProfileHold {
+			hold_id,
+			hold_generation,
+			..
+		} => {
+			let exists = native::query_scalar::<Uuid>(
+				&Query::select()
+					.column("id")
+					.from("external_agent_profile_waits")
+					.and_where(Expr::col("run_id").eq(Expr::value(run)))
+					.and_where(Expr::col("hold_id").eq(Expr::value(*hold_id)))
+					.and_where(Expr::col("hold_generation").eq(Expr::value(
+						i64::try_from(*hold_generation).unwrap_or(i64::MAX),
+					)))
+					.limit(1)
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut *tx)
+			.await?
+			.is_some();
+			if !exists {
+				return Err(Error::Conflict(format!(
+					"Run {run} entered ProfileHold wait without external_agent_profile_waits row for {hold_id}"
 				)));
 			}
 		}

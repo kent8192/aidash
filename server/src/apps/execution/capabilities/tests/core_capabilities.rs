@@ -1,4 +1,4 @@
-#![recursion_limit = "256"]
+#![recursion_limit = "256"] // Layout of nested async duty test futures exceeds 128 queries.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 #[path = "../../tests/support/fixtures.rs"]
 mod common;
@@ -181,7 +181,7 @@ impl CoreFixture {
 				&Query::select()
 					.column(Alias::new("data"))
 					.from(Alias::new("core_records"))
-					.and_where(Expr::col(Alias::new("kind")).eq("python_session"))
+					.and_where(Expr::col(Alias::new("kind")).eq("journal_session"))
 					.and_where(
 						Expr::col(Alias::new("state")).is_in(["initial", "frozen", "running"]),
 					)
@@ -192,6 +192,9 @@ impl CoreFixture {
 			.unwrap();
 
 			for session in sessions {
+				if session["profile"] != "journal_eval" {
+					continue;
+				}
 				let sid: Uuid = serde_json::from_value(session["session_id"].clone()).unwrap();
 				let reply: Value = self
 					.f
@@ -202,9 +205,10 @@ impl CoreFixture {
 					.await
 					.unwrap()
 					.post(format!(
-						"{}/v1/sessions/{sid}/stop",
+						"{}/v2/journal-eval/sessions/{sid}/stop",
 						runner.endpoint.trim_end_matches('/')
 					))
+					.json(&json!({"run_id":session["run"],"instance":session["runner_instance"]}))
 					.timeout(std::time::Duration::from_secs(60))
 					.send()
 					.await

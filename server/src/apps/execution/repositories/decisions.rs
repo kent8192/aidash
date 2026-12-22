@@ -243,8 +243,8 @@ async fn lease_held_now(tx: &mut native::Transaction, boundary: &Boundary) -> Re
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("id").eq(Expr::value(boundary.run)))
 			.and_where(Expr::col("lease_owner").eq(Expr::value(boundary.worker)))
-			.and_where(Expr::cust(
-				crate::apps::execution::models::RunLease::live_now_sql("task_executions"),
+			.and_where(crate::apps::execution::models::RunLease::live_now(
+				"task_executions",
 			))
 			.to_string(PostgresQueryBuilder),
 	)

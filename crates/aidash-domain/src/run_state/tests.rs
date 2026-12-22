@@ -355,6 +355,79 @@ fn early_abandoned_tasks_require_a_worker_that_can_preserve_them() {
 	assert!(decode(RunPhase::Thinking, pending).is_ok());
 }
 
+#[test]
+fn a_public_skill_rendering_keeps_pinned_renderers_away_for_the_rest_of_the_run() {
+	// Arrange: a provider saw the Run's Skill envelopes without their pins (#2014).
+	let state = RunState::Thinking(ThinkingState::default());
+	let recovery = RecoveryState {
+		public_skill_rendering: true,
+		..Default::default()
+	};
+	let pinned_renderer: Vec<_> = PersistedCapability::ALL
+		.iter()
+		.copied()
+		.filter(|capability| *capability != PersistedCapability::PublicSkillRendering)
+		.collect();
+
+	// Act
+	let pending = encode(&state, &recovery).unwrap();
+	let requires = StateRequirements::from_pending(&pending).unwrap();
+
+	// Assert: only a Worker that renders envelopes without pins may lease it, the
+	// marker survives a reload, and an envelope that omits the requirement is corrupt.
+	assert_eq!(requires.names(), ["public_skill_rendering"]);
+	assert_eq!(requires.unmet(&pinned_renderer), ["public_skill_rendering"]);
+	assert!(requires.unmet(PersistedCapability::supported()).is_empty());
+	let (_, reloaded) = decode(RunPhase::Thinking, pending.clone()).unwrap();
+	assert!(reloaded.public_skill_rendering);
+	let mut short = pending;
+	short.as_object_mut().unwrap().remove("requires");
+	assert!(matches!(
+		decode(RunPhase::Thinking, short).unwrap_err(),
+		Error::Invalid(message) if message.contains("does not cover")
+	));
+	assert!(
+		encode(&state, &RecoveryState::default())
+			.unwrap()
+			.get("requires")
+			.is_none()
+	);
+}
+
+#[rstest::rstest]
+#[case::parked_participant(true)]
+#[case::refused_conductor(false)]
+fn conductor_request_state_requires_a_worker_that_knows_conductor_requests(
+	#[case] participant: bool,
+) {
+	// Arrange: a Participant parked on its Conductor Request, or a Conductor
+	// counting refused turn ends over open requests (ADR 0240).
+	let state = RunState::Thinking(ThinkingState::default());
+	let mut recovery = RecoveryState::default();
+	let request = crate::conductor_request::ConductorRequestId::mint(Uuid::from_u128(1), "ask");
+	if participant {
+		recovery.conductor_request =
+			Some(crate::conductor_request::ConductorRequestGate::awaiting_decision(request));
+	} else {
+		crate::conductor_request::ConductorRefusals::record(
+			&mut recovery.conductor_refusals,
+			vec![request],
+		);
+	}
+
+	// Act
+	let pending = encode(&state, &recovery).unwrap();
+	let requires = StateRequirements::from_pending(&pending).unwrap();
+
+	// Assert: an older worker cannot lease it, and the state round-trips.
+	assert_eq!(requires.names(), ["conductor_requests"]);
+	assert_eq!(requires.unmet(&[]), ["conductor_requests"]);
+	assert!(requires.unmet(PersistedCapability::supported()).is_empty());
+	let (_, decoded) = decode(RunPhase::Thinking, pending).unwrap();
+	assert_eq!(decoded.conductor_request, recovery.conductor_request);
+	assert_eq!(decoded.conductor_refusals, recovery.conductor_refusals);
+}
+
 #[rstest::rstest]
 fn a_requirement_that_falls_short_is_invalid() {
 	// Arrange: a Tool Batch whose envelope does not declare `tool_batch_state`,

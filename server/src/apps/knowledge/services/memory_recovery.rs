@@ -562,6 +562,7 @@ async fn finish(
 					Ok(()) => continue,
 					Err(
 						Error::Forbidden
+						| Error::ForbiddenBecause(_)
 						| Error::Unauthorized
 						| Error::Conflict(_)
 						| Error::Invalid(_),

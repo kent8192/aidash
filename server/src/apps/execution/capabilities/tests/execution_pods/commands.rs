@@ -896,7 +896,7 @@ async fn a_conducted_skill_author_can_load_and_read_the_bound_package_with_a_nar
 		run,
 		"skill_load",
 		json!({
-			"skill_id":skill["skill_id"], "expected_digest":skill["digest"]
+			"skill_id":skill["skill_id"]
 		}),
 	)
 	.await;

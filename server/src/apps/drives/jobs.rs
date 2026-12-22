@@ -7,7 +7,16 @@ mod tests;
 use super::{dependencies, repository as db, tools::MAINTENANCE};
 use crate::apps::execution::repositories::capability_objects::{PendingObject, SealedObject};
 use crate::{Error, Result, authorization::access::Access, store::Store};
-use crate::{apps::execution::models::RunInput, database::sweep};
+use crate::{
+	apps::{
+		execution::{
+			models::RunInput,
+			repositories::task_pods::{self, Unchanged},
+		},
+		workspaces::repositories::lineage::outputs::Source,
+	},
+	database::sweep,
+};
 use aidash_application::{
 	capabilities::pod::files as pod_files,
 	drive::Change,
@@ -58,7 +67,39 @@ struct Plan {
 	base: PublishBase,
 	changes: Vec<Change>,
 	files: Vec<ManifestFile>,
+	/// The sandbox path each published path is copied from.
+	#[serde(default)]
+	sources: BTreeMap<String, String>,
+	/// Which of those files the Task left as its Space Base has them.
+	#[serde(default)]
+	unchanged: Unchanged,
 	requester: String,
+}
+
+impl Plan {
+	/// Where each file of the proposal comes from, with the content it had there.
+	/// A merge may publish other content under the same path.
+	fn sources(&self) -> BTreeMap<String, Source> {
+		self.changes
+			.iter()
+			.filter_map(|change| {
+				let Change::Put {
+					path, digest, size, ..
+				} = change
+				else {
+					return None;
+				};
+				let from = self.sources.get(path)?;
+				let source = Source::Sandbox {
+					path: from.clone(),
+					unchanged_in: self.unchanged.base_of(from),
+					digest: digest.clone(),
+					bytes: u64::try_from(*size).ok(),
+				};
+				Some((path.clone(), source))
+			})
+			.collect()
+	}
 }
 
 /// The published source retains the verified blob after the originating Pod stops.
@@ -116,6 +157,16 @@ pub(super) async fn publish(
 	access.finish(Ok(())).await?;
 
 	let selected = manifest(&context, &input.sources).await?;
+	let unchanged = task_pods::unchanged(
+		store,
+		&tenant,
+		run.task_id,
+		selected
+			.values()
+			.map(|file| (file.path.as_str(), file.sha256.as_str()))
+			.collect(),
+	)
+	.await?;
 	let to_index = match &input.index {
 		IndexSelection::Selector(selector) => {
 			manifest(&context, selector).await?.into_keys().collect()
@@ -139,6 +190,7 @@ pub(super) async fn publish(
 		return access.finish(value).await;
 	}
 	let mut changes = Vec::new();
+	let mut sources = BTreeMap::new();
 	let mut paths = BTreeSet::new();
 	for file in selected.values() {
 		let path = if destination.is_empty() {
@@ -158,6 +210,7 @@ pub(super) async fn publish(
 			.first_or_octet_stream()
 			.to_string();
 		paths.insert(path.clone());
+		sources.insert(path.clone(), file.path.clone());
 		changes.push(Change::Put {
 			path,
 			digest: file.sha256.clone(),
@@ -212,6 +265,8 @@ pub(super) async fn publish(
 		base: normalize_base(input.base_version)?,
 		changes,
 		files: selected.into_values().collect(),
+		sources,
+		unchanged,
 		requester,
 	};
 	let estimated_seconds = estimate_transfer(access.tx.as_mut(), &tenant, &plan).await?;
@@ -502,6 +557,8 @@ pub(crate) async fn archive_exchange(
 		base: PublishBase::New(NewFile::New),
 		changes,
 		files: vec![],
+		sources: BTreeMap::new(),
+		unchanged: Unchanged::default(),
 		requester: grant.person.clone(),
 	};
 	db::insert(
@@ -685,8 +742,14 @@ async fn publish_exchange(
 		return Err(Error::Forbidden);
 	}
 	owner.require(access.tx.as_mut()).await?;
+	let sources = exchange
+		.attachments
+		.iter()
+		.zip(&job.plan.changes)
+		.map(|(&attachment, change)| (change.path().to_owned(), Source::Attachment(attachment)))
+		.collect::<BTreeMap<_, _>>();
 	db::publish_checked(
-		access.tx.as_mut(),
+		access.tx.native_mut(),
 		&drive,
 		&grant,
 		&job.plan.base,
@@ -697,6 +760,7 @@ async fn publish_exchange(
 			task_id: Some(job.task_id),
 			run_id: Some(job.run_id),
 			operation_id: Some(job.id),
+			sources: Some(&sources),
 		},
 		evidence,
 	)
@@ -1013,8 +1077,9 @@ async fn publish_prepared(
 	owner.require(access.tx.as_mut()).await?;
 	prepared.revalidate(access, run, &drive, &grant).await?;
 	evidence.append(&mut prepared.evidence);
+	let sources = job.plan.sources();
 	let mut result = db::publish_checked(
-		access.tx.as_mut(),
+		access.tx.native_mut(),
 		&drive,
 		&grant,
 		&prepared.base,
@@ -1025,6 +1090,7 @@ async fn publish_prepared(
 			task_id: Some(job.task_id),
 			run_id: Some(job.run_id),
 			operation_id: Some(job.id),
+			sources: Some(&sources),
 		},
 		evidence,
 	)
@@ -1110,13 +1176,17 @@ async fn upload(
 fn permanent_failure(error: &Error) -> bool {
 	matches!(
 		error,
-		Error::Forbidden | Error::Conflict(_) | Error::Invalid(_) | Error::NotFound(_)
+		Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::Conflict(_)
+			| Error::Invalid(_)
+			| Error::NotFound(_)
 	)
 }
 
 fn failed_publication(id: Uuid, error: &Error) -> Value {
 	let code = match error {
-		Error::Forbidden => "forbidden",
+		Error::Forbidden | Error::ForbiddenBecause(_) => "forbidden",
 		Error::Conflict(_) => "conflict",
 		Error::NotFound(_) => "not_found",
 		Error::Invalid(_) => "invalid",
