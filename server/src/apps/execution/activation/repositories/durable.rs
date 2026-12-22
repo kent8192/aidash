@@ -2,7 +2,7 @@
 use super::Result;
 use crate::database::sweep;
 use crate::{Error, apps::execution::activation::models::RunActivations, store::Store};
-use aidash_application::ports::activation::StreamPosition;
+use aidash_application::ports::activation::{RecoveryOutcome, StreamPosition, WakeDeadlines};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::{Run, activation::Obligation};
 use reinhardt::core::exception::Error as FrameworkError;
@@ -145,67 +145,85 @@ pub(super) async fn quarantine(
 	Ok(())
 }
 
-pub(super) async fn reconcile(store: &Store) -> Result<u64> {
+/// Unlocked Phase 1 query for Runs missing any `run_activations` row.
+fn reconcile_candidates_query() -> reinhardt::query::SelectStatement {
 	let existing = Query::select()
 		.expr(Expr::value(1_i64))
 		.from_as(a("run_activations"), a("a"))
 		.and_where(Expr::col((a("a"), a("run_id"))).equals((a("task_executions"), a("id"))))
 		.to_owned();
-	let select = Query::select()
+	Query::select()
 		.column(a("id"))
 		.column(a("revision"))
-		.expr(Expr::value("reconcile"))
 		.column(a("tenant"))
 		.from(a("task_executions"))
 		.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
 		.and_where(Expr::exists(existing).not())
 		.order_by(a("updated_at"), Order::Asc)
+		.order_by(a("id"), Order::Asc)
 		.limit(aidash_application::activation::RECONCILE_BATCH_SIZE)
-		// Do not queue the entire repair batch behind one FK check.
-		// Recovery also scans Runs with no corresponding obligation.
-		.to_owned();
-	Ok({
+		.to_owned()
+}
+
+pub(super) async fn reconcile(store: &Store) -> Result<u64> {
+	// Phase 1: discover missing obligations in a READ ONLY snapshot so idle or
+	// future-waiting Runs never hold bulk `KEY SHARE` locks (ADR 0232).
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::ActivationClaim);
+	let mut ro = sweep::bounded(store.pool.begin_read_only(&scope)).await?;
+	let (sql, values) = reconcile_candidates_query().build(PostgresQueryBuilder);
+	let rows = ro.fetch_all(&sql, convert_values(values)).await;
+	let _ = ro.rollback().await;
+	let rows = rows?;
+	let mut affected = 0_u64;
+	// Phase 2: lock one candidate Run at a time in a short transaction so we
+	// never hold a batch of `KEY SHARE` locks against `lock_run` (`NOWAIT`).
+	for row in rows {
+		let id: Uuid = row.get("id").map_err(FrameworkError::from)?;
+		let rev: i64 = row.get("revision").map_err(FrameworkError::from)?;
+		let tenant: String = row.get("tenant").map_err(FrameworkError::from)?;
 		let mut tx = sweep::bounded(claim(store)).await?;
-		let rows = crate::database::lock_order::query_all(
+		let existing = Query::select()
+			.expr(Expr::value(1_i64))
+			.from_as(a("run_activations"), a("a"))
+			.and_where(Expr::col((a("a"), a("run_id"))).equals((a("task_executions"), a("id"))))
+			.to_owned();
+		let single = Query::select()
+			.column(a("id"))
+			.from(a("task_executions"))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
+			.and_where(Expr::exists(existing).not())
+			.to_owned();
+		let locked: Option<Uuid> = crate::database::lock_order::scalar_optional(
 			tx.as_mut(),
 			crate::database::lock_order::LockResource::TaskExecutions,
-			vec![crate::database::lock_order::LockKey::All],
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
 			crate::database::lock_order::LockMode::KeyShare,
 			Some(crate::database::lock_order::NonBlocking::SkipLocked),
-			select,
-			None,
-			Some("id"),
+			single,
 		)
 		.await?;
-		let affected = if rows.is_empty() {
-			0
-		} else {
-			let mut insert = Query::insert();
-			insert.into_table(a("run_activations")).columns([
-				a("run_id"),
-				a("run_revision"),
-				a("reason"),
-				a("tenant"),
-			]);
-			for row in rows {
-				let id: Uuid = row.try_get("id")?;
-				let rev: i64 = row.try_get("revision")?;
-				let tenant: String = row.try_get("tenant")?;
-				insert.values_panic::<_, reinhardt::query::Value>([
-					id.into(),
-					rev.into(),
-					"reconcile".into(),
-					tenant.into(),
-				]);
-			}
-			let (sql, values) = insert.build(PostgresQueryBuilder);
-			tx.execute(&sql, convert_values(values))
-				.await?
-				.rows_affected
+		let Some(_) = locked else {
+			tx.rollback().await?;
+			continue;
 		};
+		let (insert_sql, insert_values) = Query::insert()
+			.into_table(a("run_activations"))
+			.columns([a("run_id"), a("run_revision"), a("reason"), a("tenant")])
+			.values_panic::<_, reinhardt::query::Value>([
+				id.into(),
+				rev.into(),
+				"reconcile".into(),
+				tenant.into(),
+			])
+			.build(PostgresQueryBuilder);
+		affected += tx
+			.execute(&insert_sql, convert_values(insert_values))
+			.await?
+			.rows_affected;
 		tx.commit().await?;
-		affected
-	})
+	}
+	Ok(affected)
 }
 
 /// Due rows that are neither claimed nor held by another publisher.
@@ -324,6 +342,16 @@ async fn settle_due(store: &Store) -> Result<()> {
 	Ok(())
 }
 
+/// Deterministically ordered batch of due `claimed` obligations to refresh.
+fn claimed_refresh_query() -> reinhardt::query::SelectStatement {
+	let mut claimed = due_rows(Some("claimed"));
+	claimed
+		.order_by(a("due_at"), Order::Asc)
+		.order_by(a("generation"), Order::Asc)
+		.limit(64);
+	claimed
+}
+
 pub(super) async fn publish_batch(
 	store: &Store,
 	token: Uuid,
@@ -366,26 +394,34 @@ pub(super) async fn publish_batch(
 			Expr::col((a("r"), a("lease_owner"))).equals((a("run_activations"), a("lease_token"))),
 		)
 		.to_owned();
-	let mut claimed = due_rows(Some("claimed"));
-	claimed.limit(64);
-	let (sql, values) = Query::update()
-		.table(a("run_activations"))
-		.value_expr(a("state"), state)
-		.value_expr(a("due_at"), SimpleExpr::SubQuery(None, Box::new(deadline)))
-		.value_expr(
-			a("publication_epoch"),
-			Expr::col("publication_epoch").add(Expr::value(1_i64)),
-		)
-		.value_expr(a("published_at"), no_time())
-		.value(a("published_seq"), None::<i64>)
-		.value_expr(a("published_stream"), no_time())
-		.and_where(Expr::col("generation").in_subquery(claimed))
-		.build(PostgresQueryBuilder);
 	{
 		let mut tx = claim(store).await?;
-		let result = tx.execute(&sql, convert_values(values)).await?;
+		let generations: Vec<i64> = crate::database::lock_order::scalar_all(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::RunActivations,
+			vec![crate::database::lock_order::LockKey::All],
+			crate::database::lock_order::LockMode::Update,
+			Some(crate::database::lock_order::NonBlocking::SkipLocked),
+			claimed_refresh_query(),
+		)
+		.await?;
+		if !generations.is_empty() {
+			let (sql, values) = Query::update()
+				.table(a("run_activations"))
+				.value_expr(a("state"), state)
+				.value_expr(a("due_at"), SimpleExpr::SubQuery(None, Box::new(deadline)))
+				.value_expr(
+					a("publication_epoch"),
+					Expr::col("publication_epoch").add(Expr::value(1_i64)),
+				)
+				.value_expr(a("published_at"), no_time())
+				.value(a("published_seq"), None::<i64>)
+				.value_expr(a("published_stream"), no_time())
+				.and_where(Expr::col("generation").is_in(generations))
+				.build(PostgresQueryBuilder);
+			tx.execute(&sql, convert_values(values)).await?;
+		}
 		tx.commit().await?;
-		result
 	};
 	settle_due(store).await?;
 	// A due row gets a message only while it has none in the stream: it was never
@@ -561,7 +597,7 @@ pub(super) async fn discover_batch(
 	Ok(batch)
 }
 
-pub(super) async fn recover(store: &Store, seconds: i32) -> Result<Option<(Run, Uuid)>> {
+pub(super) async fn recover_outcome(store: &Store, seconds: i32) -> Result<RecoveryOutcome> {
 	let _pass = sweep::Pass::start("activation_recovery");
 	// Never reserve a DB connection while queuing for the shared cursor.
 	let mut cursor = store.recovery_cursors.execution.lock().await;
@@ -573,12 +609,17 @@ pub(super) async fn recover(store: &Store, seconds: i32) -> Result<Option<(Run, 
 			let busy = sweep::busy(&error);
 			if busy {
 				sweep::observe("activation_recovery", subject, true);
-				return Ok(None);
+				return Ok(RecoveryOutcome::Idle {
+					now: chrono::Utc::now(),
+					deadlines: WakeDeadlines::default(),
+					unclaimable_due: true,
+				});
 			}
 			return Err(error);
 		}
 	};
 	drop(cursor);
+	let had_candidates = !batch.candidates.is_empty();
 	let holds_recoveries = store.recovery_cursors.outage.holds_recoveries(seconds);
 	for candidate in batch.candidates {
 		let mut tx = sweep::bounded(claim(store)).await?;
@@ -619,6 +660,99 @@ pub(super) async fn recover(store: &Store, seconds: i32) -> Result<Option<(Run, 
 		tx.commit().await?;
 		metrics::counter!("aidash_activation_claims_total", "source" => "recovery").increment(1);
 		tracing::info!(run_id=%run.id, activation_id=%id, worker_pid=std::process::id(), "recovery lease committed");
+		return Ok(RecoveryOutcome::Claimed(Box::new(run), token));
+	}
+	Ok(RecoveryOutcome::Idle {
+		now: batch.now,
+		deadlines: batch.deadlines,
+		unclaimable_due: had_candidates,
+	})
+}
+
+/// Independent-cursor 60-second safety-net full `WAITING` audit scan (ADR 0232 §2.4).
+/// Phase 1 reads one unlocked PK-ordered page in a `READ ONLY` transaction; Phase 2
+/// claims any overlooked due Run through the normal single-candidate boundary.
+pub(super) async fn audit_waiting(store: &Store, seconds: i32) -> Result<Option<(Run, Uuid)>> {
+	let _pass = sweep::Pass::start("activation_waiting_audit");
+	let mut cursor = store.recovery_cursors.waiting_audit.lock().await;
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::ActivationClaim);
+	let mut ro = sweep::bounded(store.pool.begin_read_only(&scope)).await?;
+	let holds_recoveries = store.recovery_cursors.outage.holds_recoveries(seconds);
+	let result = {
+		let mut discovery = super::scheduling::Discovery {
+			tx: &mut ro,
+			capabilities: aidash_domain::run_state::PersistedCapability::supported(),
+			holds_recoveries,
+		};
+		aidash_application::activation::audit_waiting(
+			&mut discovery,
+			store.deployment.as_str(),
+			*cursor,
+		)
+		.await
+	};
+	let _ = ro.rollback().await;
+	let subject = cursor.unwrap_or_default();
+	let batch = match result.map_err(Error::from) {
+		Ok(batch) => batch,
+		Err(error) => {
+			if sweep::busy(&error) {
+				sweep::observe("activation_waiting_audit", subject, true);
+				return Ok(None);
+			}
+			return Err(error);
+		}
+	};
+	*cursor = batch.next_cursor;
+	drop(cursor);
+	metrics::counter!("aidash_activation_audit_scanned_total").increment(batch.scanned);
+	if batch.missed_due > 0 {
+		metrics::counter!("aidash_activation_audit_missed_due_total").increment(batch.missed_due);
+	}
+	for candidate in batch.candidates {
+		let mut tx = sweep::bounded(claim(store)).await?;
+		let token = Uuid::new_v4();
+		let attempt = aidash_application::activation::claim_discovered(
+			&mut crate::bootstrap::activation_scheduling_scope(tx.as_mut(), holds_recoveries),
+			candidate,
+			token,
+			seconds,
+			store.deployment.as_str(),
+		)
+		.await;
+		let outcome: Result<Option<(Run, Uuid)>> = match attempt {
+			Ok(aidash_application::activation::ClaimAttempt::Claimed(run)) => {
+				let id = request_native(tx.as_mut(), run.id).await?;
+				record_claim(tx.as_mut(), id, &run, token, seconds, "recovery").await?;
+				Ok(Some((*run, id)))
+			}
+			Ok(aidash_application::activation::ClaimAttempt::Repaired) => {
+				tx.commit().await?;
+				continue;
+			}
+			Ok(aidash_application::activation::ClaimAttempt::Skipped) => {
+				tx.rollback().await?;
+				continue;
+			}
+			Err(error) => Err(error.into()),
+		};
+		sweep::record("activation_waiting_audit", candidate.id, &outcome);
+		if outcome.as_ref().is_err_and(sweep::busy) {
+			tx.rollback().await?;
+			continue;
+		}
+		let Some((run, id)) = outcome? else {
+			tx.rollback().await?;
+			continue;
+		};
+		tx.commit().await?;
+		metrics::counter!("aidash_activation_claims_total", "source" => "recovery").increment(1);
+		tracing::warn!(
+			run_id=%run.id,
+			activation_id=%id,
+			worker_pid=std::process::id(),
+			"safety-net WAITING audit recovered missed due Run"
+		);
 		return Ok(Some((run, token)));
 	}
 	Ok(None)
@@ -659,3 +793,7 @@ pub(super) async fn observe(store: &Store) -> Result<()> {
 	metrics::gauge!("aidash_activation_oldest_due_seconds").set(age.max(0.));
 	Ok(())
 }
+
+#[cfg(test)]
+#[path = "durable/tests.rs"]
+mod tests;

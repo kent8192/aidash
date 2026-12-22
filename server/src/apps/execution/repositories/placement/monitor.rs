@@ -4,19 +4,19 @@
 //! Lost edges (including a restart) are covered by the persisted deadline.
 use super::{
 	RunRecord,
-	candidates::{Candidate, eligible},
-	clock,
+	candidates::{Candidate, eligible_read_only},
 };
 use crate::{
 	Result,
 	database::{
 		lock_order::{self, LockKey, LockMode, LockResource, NonBlocking},
-		native::query,
+		native::{ReadOnlyTx, query},
 	},
 	store::Store,
 };
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use chrono::{DateTime, Utc};
+use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::query::{
 	Alias, Condition, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	SimpleExpr,
@@ -38,17 +38,31 @@ pub(crate) struct Observer {
 	busy: HashSet<Uuid>,
 }
 
+async fn clock_read_only(tx: &mut ReadOnlyTx) -> Result<DateTime<Utc>> {
+	let sql = Query::select()
+		.expr_as(Expr::current_timestamp(), Alias::new("now"))
+		.to_string(PostgresQueryBuilder);
+	Ok(tx
+		.fetch_one(&sql, vec![])
+		.await?
+		.get("now")
+		.map_err(FrameworkError::from)?)
+}
+
 impl Observer {
 	pub(crate) async fn scan(&mut self, store: &Store) -> Result<()> {
-		let (now, candidates) = store
-			.pool
-			.scoped(&MAINTENANCE, async |tx| {
-				Ok((
-					clock(tx.as_mut()).await?,
-					eligible(tx.as_mut(), None).await?,
-				))
-			})
-			.await?;
+		// Discovery runs inside a PostgreSQL READ ONLY snapshot so monitoring
+		// can never acquire row or advisory locks on candidate rows (ADR 0232).
+		let mut ro = store.pool.begin_read_only(&MAINTENANCE).await?;
+		let result = async {
+			Ok::<_, crate::Error>((
+				clock_read_only(&mut ro).await?,
+				eligible_read_only(&mut ro, None).await?,
+			))
+		}
+		.await;
+		let _ = ro.rollback().await;
+		let (now, candidates) = result?;
 		metrics::gauge!("aidash_placement_oldest_eligible_seconds").set(
 			candidates
 				.iter()

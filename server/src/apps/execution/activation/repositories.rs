@@ -92,7 +92,18 @@ impl ActivationRepository for Repository {
 		}))
 	}
 	async fn recover(&self) -> aidash_application::Result<Option<(Run, Uuid)>> {
-		durable::recover(&self.harness.federation.store, self.lease_seconds())
+		match self.recover_outcome().await? {
+			RecoveryOutcome::Claimed(run, token) => Ok(Some((*run, token))),
+			RecoveryOutcome::Idle { .. } => Ok(None),
+		}
+	}
+	async fn recover_outcome(&self) -> aidash_application::Result<RecoveryOutcome> {
+		durable::recover_outcome(&self.harness.federation.store, self.lease_seconds())
+			.await
+			.map_err(|e| self.noted(e))
+	}
+	async fn audit_waiting(&self) -> aidash_application::Result<Option<(Run, Uuid)>> {
+		durable::audit_waiting(&self.harness.federation.store, self.lease_seconds())
 			.await
 			.map_err(|e| self.noted(e))
 	}

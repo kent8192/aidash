@@ -513,3 +513,607 @@ async fn refused_slots_preserve_owner(mut repository: Repository, #[case] cancel
 	assert!(runtime.repository.recover().await.unwrap().is_some());
 	guard.finish_claimed();
 }
+
+struct WakeState {
+	run: Run,
+	obligation: Obligation,
+	next_outcome: Mutex<Option<RecoveryOutcome>>,
+	recoveries: AtomicUsize,
+	audits: AtomicUsize,
+	audit_claim: Mutex<Option<Run>>,
+	advances: AtomicUsize,
+	admit_held: AtomicUsize,
+	peak_admit_while_idle: AtomicUsize,
+	scan_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+	pending_delivery: Mutex<Option<Vec<u8>>>,
+	acked: AtomicUsize,
+}
+
+impl WakeState {
+	fn new() -> Arc<Self> {
+		let now = "2026-10-04T00:00:00Z".parse().unwrap();
+		let run = Run {
+			node: "brave-otter-k3m9q2xa".parse().unwrap(),
+			id: Uuid::from_u128(1),
+			task_id: Uuid::from_u128(2),
+			thread_id: Uuid::from_u128(3),
+			home_node: "aidash://home".into(),
+			agent_id: "fixture".into(),
+			agent_version: "1.0.0".into(),
+			state_version: StateVersion::default(),
+			state: RunState::Ready(ReadyState {}),
+			recovery: Default::default(),
+			control: RunControl::Active,
+			context: Context::default(),
+			step: 0,
+			revision: 7,
+			observed_input_seq: 0,
+			ledger_worker_ready: true,
+			control_revision: 0,
+			control_source: Default::default(),
+			causes: Default::default(),
+			lease_owner: None,
+			updated_at: now,
+		};
+		let obligation = Obligation {
+			id: Uuid::from_u128(4),
+			generation: 8,
+			run_id: run.id,
+			run_revision: run.revision,
+			state: "pending".into(),
+			publication_epoch: 1,
+		};
+		Arc::new(Self {
+			run,
+			obligation,
+			next_outcome: Mutex::new(None),
+			recoveries: AtomicUsize::new(0),
+			audits: AtomicUsize::new(0),
+			audit_claim: Mutex::new(None),
+			advances: AtomicUsize::new(0),
+			admit_held: AtomicUsize::new(0),
+			peak_admit_while_idle: AtomicUsize::new(0),
+			scan_barrier: Mutex::new(None),
+			pending_delivery: Mutex::new(None),
+			acked: AtomicUsize::new(0),
+		})
+	}
+	fn raw_run(&self) -> aidash_domain::run_state::RawRun {
+		aidash_domain::run_state::RawRun {
+			metadata: aidash_domain::RunMetadata {
+				node: self.run.node.clone(),
+				id: self.run.id,
+				task_id: self.run.task_id,
+				thread_id: self.run.thread_id,
+				home_node: self.run.home_node.clone(),
+				agent_id: self.run.agent_id.clone(),
+				agent_version: self.run.agent_version.clone(),
+				phase: self.run.phase(),
+				control: self.run.control,
+				step: self.run.step,
+				revision: self.run.revision,
+				observed_input_seq: self.run.observed_input_seq,
+				ledger_worker_ready: self.run.ledger_worker_ready,
+				control_revision: self.run.control_revision,
+				control_source: self.run.control_source,
+				causes: self.run.causes.clone(),
+				lease_owner: self.run.lease_owner,
+				updated_at: self.run.updated_at,
+			},
+			context: serde_json::to_value(&self.run.context).unwrap(),
+			pending: self.run.stored_pending().unwrap(),
+		}
+	}
+}
+
+struct WakePermit(Arc<WakeState>);
+impl Drop for WakePermit {
+	fn drop(&mut self) {
+		self.0.admit_held.fetch_sub(1, Ordering::AcqRel);
+	}
+}
+
+struct WakeVisibility(Arc<WakeState>);
+#[async_trait]
+impl VisibilityScope for WakeVisibility {
+	async fn advance(self: Box<Self>, _: Run, _: Uuid) -> Result<()> {
+		self.0.advances.fetch_add(1, Ordering::AcqRel);
+		Ok(())
+	}
+}
+
+struct WakeClaimScope(Arc<WakeState>);
+#[async_trait]
+impl SchedulingScope for WakeClaimScope {
+	async fn now(&mut self) -> Result<chrono::DateTime<chrono::Utc>> {
+		Ok(self.0.run.updated_at)
+	}
+	async fn lease_until(&mut self, _: Uuid) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+		Ok(None)
+	}
+	async fn candidates(
+		&mut self,
+		_: Option<Uuid>,
+		_: RecoveryCursor,
+	) -> Result<Vec<aidash_domain::run_state::RawRun>> {
+		Ok(vec![self.0.raw_run()])
+	}
+	async fn lock_candidate(
+		&mut self,
+		_: &aidash_domain::run_state::RawRun,
+	) -> Result<Option<aidash_domain::run_state::RawRun>> {
+		Ok(Some(self.0.raw_run()))
+	}
+	async fn human_answered(&mut self, _: Uuid) -> Result<bool> {
+		Ok(false)
+	}
+	async fn input_after(&mut self, _: Uuid, _: i64) -> Result<bool> {
+		Ok(false)
+	}
+	async fn operation_finished(&mut self, _: Uuid, _: Uuid) -> Result<bool> {
+		Ok(false)
+	}
+	async fn thread_event_after(
+		&mut self,
+		_: Uuid,
+		_: i64,
+	) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+		Ok(None)
+	}
+	async fn approval(&mut self, _: Uuid) -> Result<Option<Approval>> {
+		Ok(None)
+	}
+	async fn dependencies_ready(&mut self, _: Uuid) -> Result<bool> {
+		Ok(false)
+	}
+	async fn lease(&mut self, run: &Run, token: Uuid, _: i32, _: &str) -> Result<Option<Run>> {
+		let mut claimed = run.clone();
+		claimed.lease_owner = Some(token);
+		claimed.revision += 1;
+		Ok(Some(claimed))
+	}
+	async fn repair_lease(
+		&mut self,
+		run: &aidash_domain::RunMetadata,
+		_: Uuid,
+		_: i32,
+	) -> Result<Option<aidash_domain::RunMetadata>> {
+		Ok(Some(run.clone()))
+	}
+	async fn invalid_state(
+		&mut self,
+		_: &aidash_domain::RunMetadata,
+		_: Uuid,
+		_: &RunState,
+		_: &str,
+		_: &str,
+	) -> Result<()> {
+		Ok(())
+	}
+	async fn crash_loop(
+		&mut self,
+		_: &aidash_domain::RunMetadata,
+		_: Uuid,
+		_: &RunState,
+		_: &str,
+		_: &str,
+		_: u32,
+	) -> Result<()> {
+		Ok(())
+	}
+	async fn cancel_unloadable(
+		&mut self,
+		_: &aidash_domain::RunMetadata,
+		_: Uuid,
+		_: &RunState,
+	) -> Result<()> {
+		Ok(())
+	}
+}
+#[async_trait]
+impl ClaimScope for WakeClaimScope {
+	async fn lock_run(&mut self, _: Uuid) -> Result<Option<aidash_domain::run_state::RawRun>> {
+		Ok(Some(self.0.raw_run()))
+	}
+	async fn read_run(&mut self, _: Uuid) -> Result<aidash_domain::run_state::RawRun> {
+		Ok(self.0.raw_run())
+	}
+	async fn lock_obligation(&mut self, _: Uuid) -> Result<Option<Obligation>> {
+		Ok(Some(self.0.obligation.clone()))
+	}
+	async fn newer_transition(
+		&mut self,
+		_: &Obligation,
+		_: &aidash_domain::run_state::RawRun,
+	) -> Result<bool> {
+		Ok(false)
+	}
+	async fn settle(&mut self, _: Uuid, _: &str) -> Result<()> {
+		Ok(())
+	}
+	async fn record_claim(&mut self, _: Uuid, _: &Run, _: Uuid, _: i32) -> Result<()> {
+		Ok(())
+	}
+	async fn defer(&mut self, _: Uuid, _: Option<chrono::DateTime<chrono::Utc>>) -> Result<()> {
+		Ok(())
+	}
+	async fn commit(self: Box<Self>) -> Result<()> {
+		Ok(())
+	}
+}
+
+#[derive(Clone)]
+struct WakeRepo(Arc<WakeState>);
+#[async_trait]
+impl ActivationRepository for WakeRepo {
+	async fn admit_step(&self) -> Result<StepPermit> {
+		self.0.admit_held.fetch_add(1, Ordering::AcqRel);
+		Ok(Box::new(WakePermit(self.0.clone())))
+	}
+	fn publication_pool_size(&self) -> usize {
+		16
+	}
+	fn node_id(&self) -> &str {
+		"aidash://home"
+	}
+	fn lease_seconds(&self) -> i32 {
+		30
+	}
+	async fn visibility(&self) -> Result<Box<dyn VisibilityScope>> {
+		Ok(Box::new(WakeVisibility(self.0.clone())))
+	}
+	async fn claim_scope(&self) -> Result<Box<dyn ClaimScope>> {
+		Ok(Box::new(WakeClaimScope(self.0.clone())))
+	}
+	async fn recover(&self) -> Result<Option<(Run, Uuid)>> {
+		Ok(None)
+	}
+	async fn recover_outcome(&self) -> Result<RecoveryOutcome> {
+		let call = self.0.recoveries.fetch_add(1, Ordering::AcqRel);
+		if call == 0 {
+			let barrier = self.0.scan_barrier.lock().unwrap().take();
+			if let Some(barrier) = barrier {
+				barrier.wait().await;
+				barrier.wait().await;
+			}
+		}
+		if let Some(outcome) = self.0.next_outcome.lock().unwrap().take() {
+			return Ok(outcome);
+		}
+		Ok(RecoveryOutcome::Idle {
+			now: chrono::Utc::now(),
+			deadlines: WakeDeadlines::default(),
+			unclaimable_due: false,
+		})
+	}
+	async fn audit_waiting(&self) -> Result<Option<(Run, Uuid)>> {
+		self.0.audits.fetch_add(1, Ordering::AcqRel);
+		Ok(self
+			.0
+			.audit_claim
+			.lock()
+			.unwrap()
+			.take()
+			.map(|run| (run, Uuid::new_v4())))
+	}
+	async fn reconcile(&self) -> Result<u64> {
+		Ok(0)
+	}
+	async fn publish_batch(&self, _: Uuid, _: Option<StreamPosition>) -> Result<Vec<Obligation>> {
+		Err(unexpected())
+	}
+	async fn published(
+		&self,
+		_: &Obligation,
+		_: Uuid,
+		_: u64,
+		_: Option<chrono::DateTime<chrono::Utc>>,
+	) -> Result<()> {
+		Err(unexpected())
+	}
+	async fn quarantine(&self, _: &[u8], _: QuarantineReason, _: Option<u64>) -> Result<()> {
+		Err(unexpected())
+	}
+	async fn observe(&self) -> Result<()> {
+		Ok(())
+	}
+}
+
+struct WakeConnector;
+#[async_trait]
+impl ActivationConnector for WakeConnector {
+	async fn connect(&self) -> Result<Arc<dyn ActivationTransport>> {
+		std::future::pending().await
+	}
+}
+
+struct WakeDelivery {
+	state: Arc<WakeState>,
+	payload: Vec<u8>,
+}
+#[async_trait]
+impl ActivationDelivery for WakeDelivery {
+	fn payload(&self) -> &[u8] {
+		&self.payload
+	}
+	fn sequence(&self) -> Option<u64> {
+		Some(1)
+	}
+	async fn acknowledge(&self) -> Result<()> {
+		self.state.acked.fetch_add(1, Ordering::AcqRel);
+		Ok(())
+	}
+	async fn defer(&self) -> Result<()> {
+		Ok(())
+	}
+	async fn discard(&self) -> Result<()> {
+		Ok(())
+	}
+}
+
+struct WakeTransport(Arc<WakeState>);
+#[async_trait]
+impl ActivationTransport for WakeTransport {
+	fn disconnected(&self) -> bool {
+		false
+	}
+	fn connected(&self) -> bool {
+		true
+	}
+	async fn publish(&self, _: &Envelope, _: i64) -> Result<Publish> {
+		Err(unexpected())
+	}
+	async fn status(&self) -> Result<StreamStatus> {
+		Err(unexpected())
+	}
+	async fn fetch(&self) -> Result<Option<Box<dyn ActivationDelivery>>> {
+		self.0
+			.peak_admit_while_idle
+			.fetch_max(self.0.admit_held.load(Ordering::Acquire), Ordering::AcqRel);
+		Ok(self
+			.0
+			.pending_delivery
+			.lock()
+			.unwrap()
+			.take()
+			.map(|payload| {
+				Box::new(WakeDelivery {
+					state: self.0.clone(),
+					payload,
+				}) as Box<dyn ActivationDelivery>
+			}))
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn bounded_idle_sleep_respects_deadlines_caps_and_anti_spin_floor() {
+	let state = WakeState::new();
+	let now = chrono::Utc::now();
+	// Event-driven mode with next_wake_at = now + 5s sleeps 5s (neither 60s nor 100ms).
+	*state.next_outcome.lock().unwrap() = Some(RecoveryOutcome::Idle {
+		now,
+		deadlines: WakeDeadlines {
+			next_wake_at: Some(now + chrono::Duration::seconds(5)),
+			activation_due_at: None,
+			lease_until: None,
+		},
+		unclaimable_due: false,
+	});
+	let repo = WakeRepo(state.clone());
+	let runtime = Runtime::new(
+		Arc::new(repo.clone()),
+		Arc::new(WakeConnector),
+		Settings {
+			recovery: Duration::from_secs(60),
+			fallback: Duration::from_secs(1),
+			status: Duration::from_secs(30),
+			test_pause_file: None,
+			test_after_ack_pause_file: None,
+		},
+		true,
+	);
+	runtime
+		.broker
+		.send_replace(Some(Arc::new(WakeTransport(state.clone()))));
+	let (stop, stopping) = watch::channel(false);
+	let mut tasks = JoinSet::new();
+	tasks.spawn(runtime.clone().worker(Arc::new(repo.clone()), stopping));
+
+	for _ in 0..16 {
+		tokio::task::yield_now().await;
+	}
+	assert_eq!(state.recoveries.load(Ordering::Acquire), 1);
+
+	tokio::time::advance(Duration::from_millis(4_900)).await;
+	for _ in 0..16 {
+		tokio::task::yield_now().await;
+	}
+	assert_eq!(state.recoveries.load(Ordering::Acquire), 1);
+
+	// Past-due unclaimable row on the 5s scan enforces the 250ms anti-spin floor.
+	*state.next_outcome.lock().unwrap() = Some(RecoveryOutcome::Idle {
+		now,
+		deadlines: WakeDeadlines {
+			next_wake_at: Some(now - chrono::Duration::seconds(5)),
+			activation_due_at: None,
+			lease_until: None,
+		},
+		unclaimable_due: true,
+	});
+	tokio::time::advance(Duration::from_millis(100)).await;
+	for _ in 0..16 {
+		tokio::task::yield_now().await;
+	}
+	assert_eq!(state.recoveries.load(Ordering::Acquire), 2);
+
+	tokio::time::advance(Duration::from_millis(200)).await;
+	for _ in 0..16 {
+		tokio::task::yield_now().await;
+	}
+	assert_eq!(
+		state.recoveries.load(Ordering::Acquire),
+		2,
+		"past-due unclaimable row must wait the 250ms minimum retry floor"
+	);
+
+	tokio::time::advance(Duration::from_millis(50)).await;
+	for _ in 0..16 {
+		tokio::task::yield_now().await;
+	}
+	assert_eq!(state.recoveries.load(Ordering::Acquire), 3);
+
+	stop.send_replace(true);
+	while let Some(result) = tasks.join_next().await {
+		result.unwrap().unwrap();
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn notify_recovery_prevents_lost_wakeup_mid_scan_and_while_sleeping() {
+	let state = WakeState::new();
+	let barrier = Arc::new(tokio::sync::Barrier::new(2));
+	*state.scan_barrier.lock().unwrap() = Some(barrier.clone());
+	let repo = WakeRepo(state.clone());
+	let runtime = Runtime::new(
+		Arc::new(repo.clone()),
+		Arc::new(WakeConnector),
+		Settings {
+			recovery: Duration::from_secs(60),
+			fallback: Duration::from_secs(60),
+			status: Duration::from_secs(30),
+			test_pause_file: None,
+			test_after_ack_pause_file: None,
+		},
+		true,
+	);
+	let (stop, stopping) = watch::channel(false);
+	let mut tasks = JoinSet::new();
+	tasks.spawn(runtime.clone().worker(Arc::new(repo), stopping));
+
+	// Notify arrives mid-scan before finish_idle_with(60s): wake_epoch prevents sleeping 60s.
+	barrier.wait().await;
+	runtime.notify_recovery();
+	barrier.wait().await;
+	for _ in 0..16 {
+		tokio::task::yield_now().await;
+	}
+	assert_eq!(
+		state.recoveries.load(Ordering::Acquire),
+		2,
+		"mid-scan notify must trigger an immediate follow-up scan instead of sleeping 60s"
+	);
+
+	// Now the worker sleeps on the 60s cap; notify wakes it without waiting 60s.
+	runtime.notify_recovery();
+	for _ in 0..16 {
+		tokio::task::yield_now().await;
+	}
+	assert_eq!(state.recoveries.load(Ordering::Acquire), 3);
+
+	stop.send_replace(true);
+	while let Some(result) = tasks.join_next().await {
+		result.unwrap().unwrap();
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn nats_targeted_claim_is_independent_of_60s_recovery_sleep_and_releases_admit_permit() {
+	let state = WakeState::new();
+	let repo = WakeRepo(state.clone());
+	let runtime = Runtime::new(
+		Arc::new(repo.clone()),
+		Arc::new(WakeConnector),
+		Settings {
+			recovery: Duration::from_secs(60),
+			fallback: Duration::from_secs(1),
+			status: Duration::from_secs(30),
+			test_pause_file: None,
+			test_after_ack_pause_file: None,
+		},
+		true,
+	);
+	runtime
+		.broker
+		.send_replace(Some(Arc::new(WakeTransport(state.clone()))));
+	let (stop, stopping) = watch::channel(false);
+	let mut tasks = JoinSet::new();
+	tasks.spawn(runtime.clone().worker(Arc::new(repo), stopping));
+
+	for _ in 0..16 {
+		tokio::task::yield_now().await;
+	}
+	assert_eq!(state.recoveries.load(Ordering::Acquire), 1);
+	assert_eq!(state.admit_held.load(Ordering::Acquire), 0);
+
+	// Queue a targeted NATS delivery while recovery is asleep for 60s.
+	let payload = serde_json::to_vec(&state.obligation.envelope("aidash://home")).unwrap();
+	*state.pending_delivery.lock().unwrap() = Some(payload);
+	tokio::time::advance(Duration::from_millis(50)).await;
+	for _ in 0..16 {
+		tokio::task::yield_now().await;
+	}
+
+	assert_eq!(state.advances.load(Ordering::Acquire), 1);
+	assert_eq!(state.acked.load(Ordering::Acquire), 1);
+	assert_eq!(
+		state.recoveries.load(Ordering::Acquire),
+		1,
+		"targeted NATS delivery must not wait for or wake the 60s recovery sleep"
+	);
+	assert_eq!(
+		state.peak_admit_while_idle.load(Ordering::Acquire),
+		0,
+		"idle fetch/sleep must not hold a step admission permit"
+	);
+	assert_eq!(state.admit_held.load(Ordering::Acquire), 0);
+
+	stop.send_replace(true);
+	while let Some(result) = tasks.join_next().await {
+		result.unwrap().unwrap();
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn safety_net_audit_runs_every_60s_and_advances_recovered_run() {
+	let state = WakeState::new();
+	*state.audit_claim.lock().unwrap() = Some(state.run.clone());
+	let repo = WakeRepo(state.clone());
+	let runtime = Runtime::new(
+		Arc::new(repo.clone()),
+		Arc::new(WakeConnector),
+		Settings {
+			recovery: Duration::from_secs(60),
+			fallback: Duration::from_secs(60),
+			status: Duration::from_secs(30),
+			test_pause_file: None,
+			test_after_ack_pause_file: None,
+		},
+		true,
+	);
+	let (stop, stopping) = watch::channel(false);
+	let mut tasks = JoinSet::new();
+	tasks.spawn(runtime.clone().worker(Arc::new(repo), stopping));
+
+	for _ in 0..16 {
+		tokio::task::yield_now().await;
+	}
+	assert_eq!(state.audits.load(Ordering::Acquire), 0);
+
+	tokio::time::advance(Duration::from_secs(59)).await;
+	for _ in 0..16 {
+		tokio::task::yield_now().await;
+	}
+	assert_eq!(state.audits.load(Ordering::Acquire), 0);
+
+	tokio::time::advance(Duration::from_secs(1)).await;
+	for _ in 0..16 {
+		tokio::task::yield_now().await;
+	}
+	assert_eq!(state.audits.load(Ordering::Acquire), 1);
+	assert_eq!(state.advances.load(Ordering::Acquire), 1);
+
+	stop.send_replace(true);
+	while let Some(result) = tasks.join_next().await {
+		result.unwrap().unwrap();
+	}
+}

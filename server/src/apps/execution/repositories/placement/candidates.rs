@@ -123,6 +123,10 @@ fn decode_candidates(
 	Ok(())
 }
 
+#[cfg(test)]
+#[path = "candidates/tests.rs"]
+mod tests;
+
 pub(super) async fn eligible(
 	tx: &mut dyn TransactionExecutor,
 	space: Option<Uuid>,
@@ -139,7 +143,10 @@ pub(super) async fn eligible(
 	Ok(candidates)
 }
 
-async fn eligible_read_only(tx: &mut ReadOnlyTx, space: Option<Uuid>) -> Result<Vec<Candidate>> {
+pub(super) async fn eligible_read_only(
+	tx: &mut ReadOnlyTx,
+	space: Option<Uuid>,
+) -> Result<Vec<Candidate>> {
 	let mut candidates = Vec::new();
 	for command in [false, true] {
 		let (sql, values) = eligible_query(command, space).build(PostgresQueryBuilder);
@@ -332,3 +339,7 @@ pub(crate) async fn annotate(
 	}
 	Ok(())
 }
+
+#[cfg(test)]
+#[path = "candidates/tests.rs"]
+mod tests;

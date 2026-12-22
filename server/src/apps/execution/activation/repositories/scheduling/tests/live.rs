@@ -1440,3 +1440,138 @@ async fn explain_analyze_uses_index_backed_union_branches(#[future] database: Da
 		);
 	}
 }
+
+#[rstest]
+#[tokio::test]
+async fn wake_deadlines_and_independent_waiting_audit_recover_omitted_page_two_run(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let (store, space, thread, _task, node) = setup_store(&db).await;
+	let now = Utc::now();
+
+	// Seed 130 WAITING Runs with distinct ascending UUIDs (sorted in Rust to guarantee page 2).
+	let mut ids = Vec::new();
+	for i in 0..130 {
+		let (_, tk) = add_thread_task(&store, space, &node).await;
+		let id = insert_run(
+			&store,
+			thread,
+			tk,
+			&node,
+			"WAITING",
+			"ACTIVE",
+			encode(
+				&RunState::Waiting(Box::new(WaitingState::Timer {
+					wake_at: now + Duration::seconds(600 + i),
+					resume: ResumeState::Ready(ReadyState {}),
+				})),
+				&Default::default(),
+			)
+			.unwrap(),
+			valid_ctx(false),
+			now,
+		)
+		.await;
+		settle_obligations(&store, id).await;
+		ids.push(id);
+	}
+	ids.sort();
+	let missed_id = ids[129];
+	let req_id = Uuid::new_v4();
+	// Simulate an unforeseen producer omission: answered Human wait stuck in `event_only`
+	// with all `run_activations` settled, so normal `discover()` skips it.
+	sqlx::query(
+		"INSERT INTO human_requests (id, tenant, thread_id, run_id, kind, prompt, response, answered_by) \
+		 VALUES ($1, 'acme', $2, $3, 'QUESTION', 'missed', '\"yes\"'::jsonb, 'alice')",
+	)
+	.bind(req_id)
+	.bind(thread)
+	.bind(missed_id)
+	.execute(store.pool.fixture_driver())
+	.await
+	.unwrap();
+	let missed_pending = encode(
+		&RunState::Waiting(Box::new(WaitingState::Human {
+			request_id: req_id,
+			answer_by: None,
+			resume: ResumeState::Ready(ReadyState {}),
+		})),
+		&Default::default(),
+	)
+	.unwrap();
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		LockResource::TaskExecutions,
+		vec![LockKey::Uuid(missed_id)],
+		LockMode::NoKeyUpdate,
+		false,
+		|update| {
+			update
+				.value(Alias::new("pending"), missed_pending)
+				.value(Alias::new("wake_kind"), "event_only")
+				.value(Alias::new("next_wake_at"), None::<DateTime<Utc>>)
+				.and_where(Expr::col("id").eq(Expr::value(missed_id)));
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	settle_obligations(&store, missed_id).await;
+
+	// Add a future deferred run_activation and a live run_lease on page 1 rows.
+	sqlx::query(
+		"INSERT INTO run_activations (run_id, tenant, run_revision, reason, state, due_at) \
+		 VALUES ($1, 'acme', 0, 'defer_test', 'deferred', $2)",
+	)
+	.bind(ids[0])
+	.bind(now + Duration::seconds(120))
+	.execute(store.pool.fixture_driver())
+	.await
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO run_leases (run_id, tenant, owner, until) VALUES ($1, 'acme', $2, $3)",
+	)
+	.bind(ids[1])
+	.bind(Uuid::new_v4())
+	.bind(now + Duration::seconds(45))
+	.execute(store.pool.fixture_driver())
+	.await
+	.unwrap();
+
+	// Normal discovery misses the omitted row and reports all three deadline sources.
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::ActivationClaim);
+	let mut ro = store.pool.begin_read_only(&scope).await.unwrap();
+	let mut discovery = Discovery {
+		tx: &mut ro,
+		capabilities: PersistedCapability::supported(),
+		holds_recoveries: false,
+	};
+	let batch = discover(&mut discovery, store.deployment.as_str(), None)
+		.await
+		.unwrap();
+	ro.rollback().await.unwrap();
+	assert!(batch.candidates.is_empty());
+	assert!(batch.deadlines.next_wake_at.is_some());
+	assert!(batch.deadlines.activation_due_at.is_some());
+	assert!(batch.deadlines.lease_until.is_some());
+	assert_eq!(batch.next_wake_at, batch.deadlines.earliest());
+
+	// First audit pass scans page 1 (128 rows) and advances the independent cursor.
+	let first =
+		crate::apps::execution::activation::repositories::durable::audit_waiting(&store, 30)
+			.await
+			.unwrap();
+	assert!(first.is_none());
+	assert!(store.recovery_cursors.waiting_audit.lock().await.is_some());
+
+	// Second audit pass reaches page 2, discovers the omitted row, claims it, and wraps cursor.
+	let second =
+		crate::apps::execution::activation::repositories::durable::audit_waiting(&store, 30)
+			.await
+			.unwrap();
+	let (claimed, _) = second.expect("page 2 safety-net audit must recover missed due Run");
+	assert_eq!(claimed.id, missed_id);
+	assert!(store.recovery_cursors.waiting_audit.lock().await.is_none());
+}

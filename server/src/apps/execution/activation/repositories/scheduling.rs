@@ -7,7 +7,7 @@ use crate::apps::execution::{
 use crate::database::native::ReadOnlyTx;
 use crate::{Error, Result};
 use aidash_application::ports::activation::{
-	Approval, DiscoveryScope, RecoveryCursor, SchedulingScope,
+	Approval, AuditCursor, DiscoveryScope, RecoveryCursor, SchedulingScope, WakeDeadlines,
 };
 use aidash_domain::{
 	Run, RunMetadata, RunState, TaskStatus,
@@ -347,36 +347,135 @@ fn fair_page(capabilities: &[PersistedCapability], cursor: RecoveryCursor) -> Se
 		.to_owned()
 }
 
-/// Earliest future wake instant across `task_executions` and scheduled `run_activations` (ADR 0232).
-fn earliest_future_wake_query(now: DateTime<Utc>) -> SelectStatement {
+/// Earliest future wake deadlines across `task_executions.next_wake_at`,
+/// scheduled `run_activations.due_at`, and expiring `run_leases.until` (ADR 0232 §3).
+fn wake_deadlines_query(now: DateTime<Utc>) -> SelectStatement {
 	let runs_min = Query::select()
 		.expr(Func::min(Expr::col(Alias::new("next_wake_at")).into()))
 		.from(Alias::new("task_executions"))
 		.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
 		.and_where(Expr::col("control").ne(Expr::value("PAUSED")))
+		.and_where(Expr::col("revision").lt(Expr::value(i64::MAX - 2)))
 		.and_where(Expr::col("wake_kind").eq(Expr::value("timed")))
 		.and_where(Expr::col("next_wake_at").is_not_null())
 		.and_where(Expr::col("next_wake_at").gt(Expr::value(now)))
+		.and_where(Expr::cust(
+			"task_executions.causes->'current_wait'->>'kind' IS DISTINCT FROM 'settle'",
+		))
 		.to_owned();
 	let obligations_min = Query::select()
-		.expr(Func::min(Expr::col(Alias::new("due_at")).into()))
+		.expr(Func::min(
+			Expr::col((Alias::new("run_activations"), Alias::new("due_at"))).into(),
+		))
 		.from(Alias::new("run_activations"))
-		.and_where(Expr::col("state").is_in(["pending", "deferred"]))
-		.and_where(Expr::col("due_at").is_not_null())
-		.and_where(Expr::col("due_at").gt(Expr::value(now)))
+		.inner_join(
+			Alias::new("task_executions"),
+			Expr::col((Alias::new("task_executions"), Alias::new("id")))
+				.equals((Alias::new("run_activations"), Alias::new("run_id"))),
+		)
+		.and_where(
+			Expr::col((Alias::new("run_activations"), Alias::new("state")))
+				.is_in(["pending", "deferred"]),
+		)
+		.and_where(Expr::col((Alias::new("run_activations"), Alias::new("due_at"))).is_not_null())
+		.and_where(
+			Expr::col((Alias::new("run_activations"), Alias::new("due_at"))).gt(Expr::value(now)),
+		)
+		.and_where(
+			Expr::col((Alias::new("task_executions"), Alias::new("phase"))).is_not_in([
+				"COMPLETED",
+				"FAILED",
+				"CANCELLED",
+			]),
+		)
+		.and_where(
+			Expr::col((Alias::new("task_executions"), Alias::new("control")))
+				.ne(Expr::value("PAUSED")),
+		)
+		.and_where(
+			Expr::col((Alias::new("task_executions"), Alias::new("revision")))
+				.lt(Expr::value(i64::MAX - 2)),
+		)
+		.and_where(Expr::cust(
+			"task_executions.causes->'current_wait'->>'kind' IS DISTINCT FROM 'settle'",
+		))
+		.to_owned();
+	let leases_min = Query::select()
+		.expr(Func::min(
+			Expr::col((Alias::new("run_leases"), Alias::new("until"))).into(),
+		))
+		.from(Alias::new("run_leases"))
+		.inner_join(
+			Alias::new("task_executions"),
+			Expr::col((Alias::new("task_executions"), Alias::new("id")))
+				.equals((Alias::new("run_leases"), Alias::new("run_id"))),
+		)
+		.and_where(Expr::col((Alias::new("run_leases"), Alias::new("until"))).gt(Expr::value(now)))
+		.and_where(
+			Expr::col((Alias::new("task_executions"), Alias::new("phase"))).is_not_in([
+				"COMPLETED",
+				"FAILED",
+				"CANCELLED",
+			]),
+		)
+		.and_where(
+			Expr::col((Alias::new("task_executions"), Alias::new("control")))
+				.ne(Expr::value("PAUSED")),
+		)
+		.and_where(
+			Expr::col((Alias::new("task_executions"), Alias::new("revision")))
+				.lt(Expr::value(i64::MAX - 2)),
+		)
+		.and_where(Expr::cust(
+			"task_executions.causes->'current_wait'->>'kind' IS DISTINCT FROM 'settle'",
+		))
 		.to_owned();
 	Query::select()
+		.expr_as(Expr::subquery(runs_min), Alias::new("next_wake_at"))
 		.expr_as(
-			SimpleExpr::FunctionCall(
-				"LEAST".into_iden(),
-				vec![
-					Expr::subquery(runs_min).into(),
-					Expr::subquery(obligations_min).into(),
-				],
-			),
-			Alias::new("next_wake_at"),
+			Expr::subquery(obligations_min),
+			Alias::new("activation_due_at"),
 		)
+		.expr_as(Expr::subquery(leases_min), Alias::new("lease_until"))
 		.to_owned()
+}
+
+/// Unlocked primary-key-ordered scan of non-paused `WAITING` Runs for the
+/// independent 60-second safety-net audit (ADR 0232 §2.4).
+/// Bypasses `candidate_union()` so unforeseen producer omissions are still caught.
+fn waiting_audit_page_query(
+	capabilities: &[PersistedCapability],
+	after: AuditCursor,
+) -> SelectStatement {
+	let mut query = Query::select();
+	query
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("task_executions"))
+		.and_where(Expr::col("phase").eq(Expr::value("WAITING")))
+		.and_where(Expr::col("control").ne(Expr::value("PAUSED")))
+		.and_where(Expr::col("revision").lt(Expr::value(i64::MAX - 2)))
+		.and_where(RunLease::open("task_executions"))
+		.and_where(Expr::cust(
+			"task_executions.causes->'current_wait'->>'kind' IS DISTINCT FROM 'settle'",
+		))
+		.and_where(Expr::cust(
+			"(task_executions.wake_kind = 'repair' OR task_executions.pending->'data'->>'reason' IS DISTINCT FROM 'failure_delivery')",
+		))
+		.cond_where(selectable_by(capabilities))
+		.order_by(Alias::new("id"), Order::Asc)
+		.limit(CANDIDATE_LIMIT);
+	if let Some(id) = after {
+		query.and_where(Expr::col("id").gt(Expr::value(id)));
+	}
+	query
+}
+
+fn optional_timestamp(row: &Row, column: &str) -> Result<Option<DateTime<Utc>>> {
+	if matches!(row.data.get(column), Some(QueryValue::Null) | None) {
+		Ok(None)
+	} else {
+		Ok(Some(row.get(column).map_err(FrameworkError::from)?))
+	}
 }
 
 impl<E: Executor> Scope<E> {
@@ -1133,17 +1232,31 @@ impl DiscoveryScope for Discovery<'_> {
 		&mut self,
 		now: DateTime<Utc>,
 	) -> aidash_application::Result<Option<DateTime<Utc>>> {
-		let (sql, values) = earliest_future_wake_query(now).build(PostgresQueryBuilder);
+		Ok(self.wake_deadlines(now).await?.earliest())
+	}
+	async fn wake_deadlines(
+		&mut self,
+		now: DateTime<Utc>,
+	) -> aidash_application::Result<WakeDeadlines> {
+		let (sql, values) = wake_deadlines_query(now).build(PostgresQueryBuilder);
 		let row = self.tx.fetch_one(&sql, convert_values(values)).await?;
-		if matches!(row.data.get("next_wake_at"), Some(QueryValue::Null) | None) {
-			Ok(None)
-		} else {
-			Ok(Some(
-				row.get("next_wake_at")
-					.map_err(FrameworkError::from)
-					.map_err(Error::from)?,
-			))
-		}
+		Ok(WakeDeadlines {
+			next_wake_at: optional_timestamp(&row, "next_wake_at")?,
+			activation_due_at: optional_timestamp(&row, "activation_due_at")?,
+			lease_until: optional_timestamp(&row, "lease_until")?,
+		})
+	}
+	async fn waiting_audit_page(
+		&mut self,
+		after: AuditCursor,
+	) -> aidash_application::Result<Vec<RawRun>> {
+		let (sql, values) =
+			waiting_audit_page_query(self.capabilities, after).build(PostgresQueryBuilder);
+		let rows = self.tx.fetch_all(&sql, convert_values(values)).await?;
+		rows.into_iter()
+			.map(raw)
+			.collect::<Result<Vec<_>>>()
+			.map_err(Into::into)
 	}
 	async fn placement_eligible(
 		&mut self,

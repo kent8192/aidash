@@ -16,8 +16,39 @@ use uuid::Uuid;
 pub const RECONCILE_BATCH_SIZE: u64 = 128;
 /// Extra full nonproductive pages a single Phase 1 discovery pass probes before yielding its cursor.
 pub const DISCOVERY_LOOKAHEAD_PAGES: usize = 1;
+/// Safety-net cap between idle recovery scans in `event_driven` mode (ADR 0232 §3).
+pub const EVENT_DRIVEN_RECOVERY_CAP: Duration = Duration::from_secs(60);
+/// Interval between independent-cursor safety-net full `WAITING` audit scans (ADR 0232 §2.4).
+pub const SAFETY_NET_AUDIT_INTERVAL: Duration = Duration::from_secs(60);
+/// Anti-spin floor applied when a due row is past due or currently unclaimable (ADR 0232 §3).
+pub const MIN_RETRY_FLOOR: Duration = Duration::from_millis(250);
 /// A worker that cannot load a Run's state leaves it for a capable one and looks again later.
 pub const CAPABILITY_RETRY_SECONDS: i64 = 5;
+
+/// Computes the bounded idle sleep duration from all wake deadline sources (ADR 0232 §3).
+/// Past-due or unclaimable rows never yield a zero-duration sleep; the floor is clamped
+/// to `cap` so short test cadences remain honored.
+pub fn bounded_recovery_sleep(
+	now: DateTime<Utc>,
+	deadlines: WakeDeadlines,
+	unclaimable_due: bool,
+	cap: Duration,
+) -> Duration {
+	let floor = MIN_RETRY_FLOOR.min(cap);
+	if unclaimable_due {
+		return floor;
+	}
+	let Some(earliest) = deadlines.earliest() else {
+		return cap;
+	};
+	let delta = earliest.signed_duration_since(now);
+	let wait = if delta <= chrono::Duration::zero() {
+		floor
+	} else {
+		delta.to_std().unwrap_or(cap)
+	};
+	wait.clamp(floor, cap)
+}
 
 struct ReadAdapter<'a>(&'a mut dyn SchedulingScope);
 
@@ -268,7 +299,7 @@ fn earliest(current: &mut Option<DateTime<Utc>>, candidate: Option<DateTime<Utc>
 
 /// Phase 1 READ ONLY discovery (ADR 0232): scans unlocked fair-ordered candidate
 /// pages with bounded lookahead on a full nonproductive page, returning either
-/// due `(id, revision)` refs or the earliest future wake instant.
+/// due `(id, revision)` refs or the earliest future wake deadlines.
 pub async fn discover(
 	scope: &mut dyn DiscoveryScope,
 	node: &str,
@@ -304,14 +335,82 @@ pub async fn discover(
 		)
 		.await?;
 	}
+	let mut deadlines = WakeDeadlines {
+		next_wake_at,
+		activation_due_at: None,
+		lease_until: None,
+	};
 	if candidates.is_empty() {
-		earliest(&mut next_wake_at, scope.earliest_future_wake(now).await?);
+		deadlines.merge(scope.wake_deadlines(now).await?);
 	}
+	let earliest_wake = deadlines.earliest();
 	Ok(DiscoveryBatch {
 		candidates,
-		next_wake_at,
+		now,
+		next_wake_at: earliest_wake,
+		deadlines,
 		next_cursor: cursor,
 		false_positives,
+	})
+}
+
+/// Independent-cursor safety-net audit over one bounded page of non-paused
+/// `WAITING` Runs in a `READ ONLY` snapshot (ADR 0232 §2.4). Bypasses the
+/// Phase 1 candidate union pre-filter so unforeseen producer wake omissions are
+/// still discovered and handed to Phase 2 single-candidate claim.
+pub async fn audit_waiting(
+	scope: &mut dyn DiscoveryScope,
+	node: &str,
+	mut after: AuditCursor,
+) -> Result<WaitingAuditBatch> {
+	let now = scope.now().await?;
+	let rows = scope.waiting_audit_page(after).await?;
+	if rows.is_empty() {
+		return Ok(WaitingAuditBatch {
+			candidates: Vec::new(),
+			next_cursor: None,
+			scanned: 0,
+			missed_due: 0,
+		});
+	}
+	let scanned = rows.len() as u64;
+	let more = rows.len() == RECONCILE_BATCH_SIZE as usize;
+	let mut candidates = Vec::new();
+	for raw in rows {
+		let m = &raw.metadata;
+		after = Some(m.id);
+		let cancelled = m.control == RunControl::Cancelled;
+		let unmet = unmet_capabilities(&raw, scope.capabilities());
+		if !unmet.is_empty() && !cancelled {
+			skipped_for_capability(m.id, &unmet);
+			continue;
+		}
+		let Some(eligible_at) = due_read_only(scope, &raw, now, node).await? else {
+			continue;
+		};
+		if eligible_at > now {
+			continue;
+		}
+		if aidash_domain::run_state::decode(m.phase, raw.pending.clone())
+			.is_ok_and(|(s, _)| s.failure_delivery())
+		{
+			continue;
+		}
+		if m.lease_owner.is_some() && !cancelled && scope.holds_recoveries() {
+			continue;
+		}
+		candidates.push(CandidateRef {
+			id: m.id,
+			revision: m.revision,
+			updated_at: m.updated_at,
+		});
+	}
+	let next_cursor = more.then_some(after).flatten();
+	Ok(WaitingAuditBatch {
+		missed_due: candidates.len() as u64,
+		candidates,
+		next_cursor,
+		scanned,
 	})
 }
 

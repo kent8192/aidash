@@ -75,5 +75,39 @@ fn fair_page_takes_no_row_locks(#[case] cursor: RecoveryCursor) {
 	);
 }
 
+#[test]
+fn wake_deadlines_query_covers_all_three_deadline_sources_without_locking() {
+	let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+	let sql = wake_deadlines_query(now).to_string(PostgresQueryBuilder);
+	assert!(
+		!sql.contains(concat!("FOR ", "UPDATE")) && !sql.contains(concat!("FOR NO KEY ", "UPDATE")),
+		"wake_deadlines_query must stay unlocked: {sql}"
+	);
+	assert!(sql.contains("next_wake_at"), "{sql}");
+	assert!(sql.contains("run_activations"), "{sql}");
+	assert!(sql.contains("due_at"), "{sql}");
+	assert!(sql.contains("run_leases"), "{sql}");
+	assert!(sql.contains("until"), "{sql}");
+}
+
+#[rstest]
+#[case::front(None)]
+#[case::resumed(Some(Uuid::from_u128(42)))]
+fn waiting_audit_page_walks_by_primary_key_without_locking(#[case] after: AuditCursor) {
+	let sql = waiting_audit_page_query(PersistedCapability::supported(), after)
+		.to_string(PostgresQueryBuilder);
+	assert!(
+		!sql.contains(concat!("FOR ", "UPDATE")) && !sql.contains(concat!("FOR NO KEY ", "UPDATE")),
+		"waiting_audit_page_query must stay unlocked: {sql}"
+	);
+	assert!(
+		!sql.contains("UNION"),
+		"waiting_audit_page_query must bypass candidate_union(): {sql}"
+	);
+	assert!(sql.contains(r#""phase" = 'WAITING'"#), "{sql}");
+	assert!(sql.contains(r#"ORDER BY "id" ASC LIMIT 128"#), "{sql}");
+	assert_eq!(sql.contains(r#""id" > '"#), after.is_some(), "{sql}");
+}
+
 #[path = "tests/live.rs"]
 mod live;

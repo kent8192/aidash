@@ -321,8 +321,20 @@ pub(super) async fn delete_duty_secrets(
 		Some("id"),
 	)
 	.await?;
-	for webhook in webhooks {
-		delete_webhook_secret(tx, &webhook).await?;
+	let mut queued = Vec::new();
+	for webhook in &webhooks {
+		if webhook.webhook_secret_version.is_none() {
+			crate::apps::identity::repositories::secret_store::PostgresStore::delete_webhook(
+				tx, webhook.id,
+			)
+			.await?;
+		} else {
+			queued.push((webhook.tenant.as_str(), webhook.id));
+		}
+	}
+	if let Some(insert) = queue_webhook_deletions_insert(&queued, Utc::now()) {
+		let (sql, values) = insert.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(values)).await?;
 	}
 	Ok(())
 }
@@ -2173,6 +2185,7 @@ pub(crate) async fn fanout_observation(
 		None,
 	)
 	.await?;
+	let mut matched = Vec::new();
 	let mut woken = std::collections::BTreeSet::<Uuid>::new();
 	for wait in waits {
 		let pattern: serde_json::Value = wait.try_get("matches")?;
@@ -2183,17 +2196,13 @@ pub(crate) async fn fanout_observation(
 		}) {
 			continue;
 		}
-		let id: Uuid = wait.try_get("id")?;
-		native::query(
-			&Query::update()
-				.table(Alias::new("duty_plan_waits"))
-				.value(Alias::new("event_id"), event.id)
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await?;
+		matched.push(wait.try_get::<Uuid>("id")?);
 		woken.insert(wait.try_get("run_id")?);
+	}
+	if !matched.is_empty() {
+		native::query(&fanout_waits_update(&matched, event.id).to_string(PostgresQueryBuilder))
+			.execute(&mut *tx)
+			.await?;
 	}
 	for run in woken {
 		wake(&mut *tx, run, event.id).await?;
@@ -2296,6 +2305,46 @@ pub(crate) async fn finish_plan_observations(pool: &Pool) -> Result<()> {
 
 const DELETIONS: &str = "duty_webhook_secret_deletions";
 
+fn fanout_waits_update(ids: &[Uuid], event_id: Uuid) -> reinhardt::query::UpdateStatement {
+	Query::update()
+		.table(Alias::new("duty_plan_waits"))
+		.value(Alias::new("event_id"), event_id)
+		.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
+		.to_owned()
+}
+
+fn queue_webhook_deletions_insert(
+	rows: &[(&str, Uuid)],
+	due_at: DateTime<Utc>,
+) -> Option<reinhardt::query::InsertStatement> {
+	if rows.is_empty() {
+		return None;
+	}
+	let mut insert = Query::insert();
+	insert
+		.into_table(Alias::new(DELETIONS))
+		.columns(["tenant", "id", "due_at"].map(Alias::new));
+	for (tenant, id) in rows {
+		insert.values_panic([
+			IntoValue::into_value((*tenant).to_owned()),
+			IntoValue::into_value(*id),
+			IntoValue::into_value(due_at),
+		]);
+	}
+	Some(insert)
+}
+
+fn claim_deletions_update(
+	ids: &[Uuid],
+	next_due_at: DateTime<Utc>,
+) -> reinhardt::query::UpdateStatement {
+	Query::update()
+		.table(Alias::new(DELETIONS))
+		.value_expr(Alias::new("due_at"), Expr::value(next_due_at))
+		.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
+		.to_owned()
+}
+
 /// Only managed webhooks publish a version. The worker deleting a Duty
 /// has no broker, so the server must recover that key after commit.
 async fn delete_webhook_secret(
@@ -2309,16 +2358,12 @@ async fn delete_webhook_secret(
 		.await?;
 		return Ok(());
 	}
-	let (sql, values) = Query::insert()
-		.into_table(Alias::new(DELETIONS))
-		.columns(["tenant", "id", "due_at"].map(Alias::new))
-		.values_panic([
-			IntoValue::into_value(webhook.tenant.clone()),
-			IntoValue::into_value(webhook.id),
-			IntoValue::into_value(Utc::now()),
-		])
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values)).await?;
+	if let Some(insert) =
+		queue_webhook_deletions_insert(&[(webhook.tenant.as_str(), webhook.id)], Utc::now())
+	{
+		let (sql, values) = insert.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(values)).await?;
+	}
 	Ok(())
 }
 
@@ -2329,7 +2374,8 @@ pub(crate) struct WebhookDeletion {
 crate::native_record!(WebhookDeletion { tenant, id });
 
 /// A crash after the broker removes the resource is safe: deleting a missing
-/// resource succeeds. Lease a bounded batch without holding locks across I/O.
+/// resource succeeds. Lease a bounded batch in one bulk update without holding
+/// locks across per-row queries or external I/O.
 pub(crate) async fn claim_deletions(
 	pool: &Pool,
 	now: DateTime<Utc>,
@@ -2355,15 +2401,10 @@ pub(crate) async fn claim_deletions(
 			Some("id"),
 		)
 		.await?;
-		for job in &jobs {
+		if !jobs.is_empty() {
+			let ids: Vec<Uuid> = jobs.iter().map(|job| job.id).collect();
 			native::query(
-				&Query::update()
-					.table(Alias::new(DELETIONS))
-					.value_expr(
-						Alias::new("due_at"),
-						Expr::value(now + chrono::Duration::seconds(60)),
-					)
-					.and_where(Expr::col("id").eq(Expr::value(job.id)))
+				&claim_deletions_update(&ids, now + chrono::Duration::seconds(60))
 					.to_string(PostgresQueryBuilder),
 			)
 			.execute(&mut *tx)
@@ -2387,3 +2428,7 @@ pub(crate) async fn finish_deletion(pool: &Pool, job: WebhookDeletion) -> Result
 	.await?;
 	Ok(())
 }
+
+#[cfg(test)]
+#[path = "duty_events/tests.rs"]
+mod tests;

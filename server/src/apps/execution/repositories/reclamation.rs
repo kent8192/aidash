@@ -92,12 +92,15 @@ fn reclaimable_working() -> Condition {
 pub(crate) struct Repository<'a> {
 	store: &'a Store,
 	orphan_cursor: tokio::sync::Mutex<Option<tokio::fs::ReadDir>>,
+	/// Unlocked keyset cursor over `(tenant, digest)` so stuck/busy blobs never starve later rows.
+	blob_cursor: tokio::sync::Mutex<Option<(String, String)>>,
 }
 impl<'a> Repository<'a> {
 	pub(crate) fn new(store: &'a Store) -> Self {
 		Self {
 			store,
 			orphan_cursor: tokio::sync::Mutex::new(None),
+			blob_cursor: tokio::sync::Mutex::new(None),
 		}
 	}
 }
@@ -188,7 +191,9 @@ let ids: Vec<Uuid> = {
 			.reconcile_orphan_batch(&self.store.pool, &mut cursor)
 			.await;
 		drop(cursor);
-		let reclamation = reclaim_unreferenced_blobs(self.store).await;
+		let mut blob_cursor = self.blob_cursor.lock().await;
+		let reclamation = reclaim_unreferenced_blobs(self.store, &mut blob_cursor).await;
+		drop(blob_cursor);
 		reconciliation?;
 		reclamation.map_err(Into::into)
 	}
@@ -254,17 +259,51 @@ pub(crate) async fn unreferenced_blobs(
 		.collect()
 }
 
+const BLOB_RECLAIM_BATCH: u64 = 16;
+
+/// Unlocked, keyset-paginated discovery query for unreferenced blobs so busy
+/// rows at the front never starve later blobs.
+fn unreferenced_blobs_page_query(
+	after: Option<(&str, &str)>,
+	limit: u64,
+) -> reinhardt::query::SelectStatement {
+	let mut query = unreferenced_blobs_query();
+	query
+		.columns(["tenant", "digest"].map(Alias::new))
+		.order_by(Alias::new("tenant"), reinhardt::query::Order::Asc)
+		.order_by(Alias::new("digest"), reinhardt::query::Order::Asc)
+		.limit(limit);
+	if let Some((tenant, digest)) = after {
+		query.cond_where(
+			Condition::any()
+				.add(Expr::col(Alias::new("tenant")).gt(Expr::value(tenant.to_owned())))
+				.add(
+					Condition::all()
+						.add(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant.to_owned())))
+						.add(Expr::col(Alias::new("digest")).gt(Expr::value(digest.to_owned()))),
+				),
+		);
+	}
+	query
+}
+
 /// Reap only blobs whose object and reference removals already committed.
-async fn reclaim_unreferenced_blobs(store: &Store) -> NativeResult<()> {
+async fn reclaim_unreferenced_blobs(
+	store: &Store,
+	cursor: &mut Option<(String, String)>,
+) -> NativeResult<()> {
+	let after = cursor
+		.as_ref()
+		.map(|(tenant, digest)| (tenant.as_str(), digest.as_str()));
 	let candidates: Vec<(String, String)> = crate::database::native::query_as(
-		&unreferenced_blobs_query()
-			.columns(["tenant", "digest"].map(Alias::new))
-			.limit(16)
-			.to_string(PostgresQueryBuilder),
+		&unreferenced_blobs_page_query(after, BLOB_RECLAIM_BATCH).to_string(PostgresQueryBuilder),
 	)
 	.columns(&["tenant", "digest"])
 	.fetch_all(store.pool.in_scope(&MAINTENANCE))
 	.await?;
+	*cursor = (candidates.len() == BLOB_RECLAIM_BATCH as usize)
+		.then(|| candidates.last().cloned())
+		.flatten();
 	for (tenant, digest) in candidates {
 		let mut tx = store.pool.begin(&MAINTENANCE).await?;
 		reclaim_blob(store, &mut tx, &tenant, &digest).await?;
@@ -603,3 +642,7 @@ impl ReclamationScope for Scope<'_> {
 		}
 	}
 }
+
+#[cfg(test)]
+#[path = "reclamation/tests.rs"]
+mod tests;
