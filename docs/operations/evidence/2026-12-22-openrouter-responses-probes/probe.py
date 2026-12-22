@@ -15,7 +15,8 @@ Groups of arms:
   loop       streamed tool loop with real calls and replayed reasoning
   format     strict structured output
   audio      each audio format Aidash can send, over both APIs
-  tool-media an image or a clip that a tool returned, inside its result
+  tool-media an image or a clip that a tool returned, in the user message
+             right after its result
   repeat     one request eight times, to see whether usage is always reported
   server-tool  a Provider tool in a loop, over both APIs
   provider-tool  an OpenRouter server tool and the replay of its item
@@ -40,7 +41,11 @@ import urllib.error
 import urllib.request
 
 BASE = "https://openrouter.ai/api/v1"
+# No call starts once this much was billed. It is not a hard limit: a call's cost
+# is known only from its reply, so up to WORKERS calls already sent are billed
+# on top.
 SPEND_CEILING = float(os.environ.get("PROBE_CEILING", "1.0"))
+WORKERS = 20
 PEOPLE = "Ada Bruno Clara Diego Elena Farid Greta Hiro Ines Jonas Kavya Leo Mara Nils Olga Pavel".split()
 ACTIONS = (
     "reviewed the invoice from", "moved the delivery date for", "wrote the summary of", "answered the question about",
@@ -126,6 +131,8 @@ def explicit_only(model):
 # A conversation is a list of plain items; each API renders them its own way.
 #   ("user", [texts])  ("assistant", text)  ("calls", [(id, name, args)], reasoning)
 #   ("tool", id, text)  ("tools", [specs])  ("activity", [provider items])  ("media", part)
+#   ("tool-media", label, part): what a tool returned. It follows the "tool" item
+#   as a user message, because the adapter never puts media inside a result.
 MARKABLE = ("user", "tool", "tool-media", "assistant")
 
 
@@ -181,7 +188,7 @@ def chat(model, system, items, volatile, tools):
         elif kind == "media":
             messages.append({"role": "user", "content": [item[1]]})
         elif kind == "tool-media":
-            messages.append({"role": "tool", "tool_call_id": item[1], "content": [part(item[2], on), item[3]]})
+            messages.append({"role": "user", "content": [part(item[1], on), item[2]]})
         else:
             raise ValueError(f"Chat has no {kind} item")
     if volatile:
@@ -228,7 +235,7 @@ def responses(model, system, items, volatile, tools, lead=True, role=None):
         elif kind == "media":
             out.append({"role": "user", "content": [item[1]]})
         elif kind == "tool-media":
-            out.append({"type": "function_call_output", "call_id": item[1], "output": [part(item[2], on), item[3]]})
+            out.append({"role": "user", "content": [part(item[1], on), item[2]]})
     if volatile:
         out.append({"role": "user", "content": [part(volatile, False)]})
     body = {
@@ -583,8 +590,8 @@ def image(out, model, api):
 
 
 def tool_media(out, model, api, formats=("png",)):
-    """Media a tool returned travels inside the tool result, not in a user
-    message."""
+    """Media a tool returned travels in the user message right after the tool
+    result, on both APIs (ADR 0208)."""
     folder = pathlib.Path(sys.argv[1]).parent
     for name in formats:
         clip = name in AUDIO_FORMATS
@@ -600,7 +607,8 @@ def tool_media(out, model, api, formats=("png",)):
         items = [
             ("user", [ask]),
             ("calls", [("call_1", "read_file", json.dumps({"path": "file"}))], None),
-            ("tool-media", "call_1", "The file follows.", part),
+            ("tool", "call_1", "The file follows."),
+            ("tool-media", "Selected file", part),
         ]
         body = arm.body("Answer the user.", items, None, TOOLS[:1], cap=600)
         body["tool_choice"] = "none"  # some models open the file again
@@ -743,7 +751,7 @@ def main():
         except Exception as error:
             print(f"{job[0]} {job[2]} {job[3]}: {type(error).__name__} {error}")
 
-    with open(path, "a") as out, futures.ThreadPoolExecutor(20) as pool:
+    with open(path, "a") as out, futures.ThreadPoolExecutor(WORKERS) as pool:
         for job in [pool.submit(run, job, out) for job in jobs]:
             job.result()
     print(f"done, {len(jobs)} arms, spent {spent:.4f}")

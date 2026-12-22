@@ -105,12 +105,20 @@ replayed at every step:
 PNG, JPEG, GIF and WebP in a user message were read correctly in all 88 calls
 (11 models, two APIs).
 
-Aidash sends what a tool returned inside the tool result, not in a user
-message. A PNG placed there was read correctly by all 11 models over both APIs.
-GPT-6.3 Astra also heard WAV, MP3, M4A, OGG and WebM placed there, three times
-out of three on each API. The calls set `tool_choice: none`: in a first round
-without it, Astra and Gemini 4 Hydrogen often opened the file again instead of
-answering, on both APIs. AAC and FLAC were not sent inside a tool result.
+**Media that a tool returned was measured in the wrong place.** Aidash sends it
+to OpenRouter in a user message right after the tool result, on both APIs
+(ADR 0208). The recorded `tool-media` calls put it inside the tool result, which
+the Broker refuses, so they say nothing about a Run. `probe.py` now sends the
+adapter's shape, but that group **has not been run again**. Until it is, the
+evidence for tool media is the user-message rows here and in the table below,
+and the tests that check the shape without a provider.
+
+For the record, the calls as they were made: a PNG inside the tool result was
+read correctly by all 11 models over both APIs, and GPT-6.3 Astra heard WAV,
+MP3, M4A, OGG and WebM there, three times out of three on each API. They set
+`tool_choice: none`: in a first round without it, Astra and Gemini 4 Hydrogen
+often opened the file again instead of answering, on both APIs. AAC and FLAC
+were not sent there.
 
 | Model                 | Chat                                                     | Responses                                         |
 | --------------------- | -------------------------------------------------------- | ------------------------------------------------- |
@@ -208,6 +216,8 @@ no cost. Its rows above come from the calls it accepted.
   own.
 - Audio on GPT-5.6 and GPT-6 models other than Astra. They stay on `chat` when
   they declare audio.
+- Media that a tool returned, in the place where Aidash sends it. See "Images
+  and audio".
 - Routes without zero data retention.
 - A Run through a deployed server and worker. The local end-to-end tests cover
   that path against a fake provider.
@@ -225,6 +235,8 @@ python3 -I docs/operations/evidence/2026-12-22-openrouter-responses-probes/probe
 (cd enterprise && cargo test -p aidash-broker --lib cloud::live -- --ignored --nocapture)
 ```
 
-`OPENROUTER_API_KEY` must be set. A `probe.py` run stops at 1 credit unless
-`PROBE_CEILING` says otherwise. The output holds token counts, tool names and
+`OPENROUTER_API_KEY` must be set. A `probe.py` run starts no new call once 1
+credit was billed, or the credits in `PROBE_CEILING`. It is a stop threshold and
+not a hard limit: up to 20 calls run at a time, and those already sent are
+billed on top. The output holds token counts, tool names and
 verdicts, never prompts or the key.
