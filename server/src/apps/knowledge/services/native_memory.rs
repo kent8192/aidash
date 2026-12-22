@@ -5,7 +5,7 @@ use crate::{
 	Error, Result,
 	authorization::{
 		access::{Access, Posture},
-		identity::Actor,
+		identity::{Actor, HttpSession},
 	},
 	database::native,
 	federation::Federation,
@@ -204,6 +204,8 @@ pub(crate) struct SavedLease {
 	pub proof: bool,
 	/// `None` for a lease that no Subject's authority limits.
 	pub posture: Option<Posture>,
+	/// The browser sign-in of the caller. Every phase needs it to be current.
+	session: Option<HttpSession>,
 	unconfirmed: std::sync::Mutex<aidash_domain::unconfirmed::Tally>,
 }
 
@@ -213,6 +215,9 @@ impl SavedLease {
 			authority: lease.saved()?,
 			proof: lease.proof(),
 			posture: lease.access().map(|access| access.posture()),
+			session: lease
+				.access()
+				.and_then(|access| access.identity.http_session.clone()),
 			unconfirmed: std::sync::Mutex::new(aidash_domain::unconfirmed::Tally::new()),
 		})
 	}
@@ -245,11 +250,16 @@ impl SavedLease {
 			self.drain(lease);
 			result
 		};
-		if self.proof {
-			Lease::scoped_restore_proof(outside, store, self.authority.clone(), thread, work).await
-		} else {
-			Lease::scoped_restore(outside, store, self.authority.clone(), thread, work).await
-		}
+		Lease::scoped_resume(
+			outside,
+			store,
+			self.authority.clone(),
+			self.session.clone(),
+			thread,
+			self.proof,
+			work,
+		)
+		.await
 	}
 
 	pub(crate) fn scoped_boxed<'o, T: Send + 'o>(
@@ -264,10 +274,11 @@ impl SavedLease {
 		+ Send
 		+ 'o,
 	) -> futures_util::future::BoxFuture<'o, Result<T>> {
-		Lease::scoped_restore_boxed(
+		Lease::scoped_resume_boxed(
 			outside,
 			store,
 			self.authority.clone(),
+			self.session.clone(),
 			thread,
 			self.proof,
 			move |lease, within| {

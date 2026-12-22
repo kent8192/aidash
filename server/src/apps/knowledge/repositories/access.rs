@@ -5,7 +5,7 @@ use crate::apps::knowledge::{
 };
 use crate::authorization::{
 	access::Access,
-	identity::{Actor, SubjectIdentity},
+	identity::{Actor, HttpSession, SubjectIdentity},
 };
 use crate::{Error, Result, store::Store};
 use aidash_application::{
@@ -145,7 +145,7 @@ impl Lease<'_> {
 		thread: Uuid,
 		work: impl for<'l, 'a> AsyncFnOnce(&'l mut Lease<'a>) -> Result<T>,
 	) -> Result<T> {
-		Self::scoped_restore_with_mode(outside, store, authority, thread, false, work).await
+		Self::scoped_resume(outside, store, authority, None, thread, false, work).await
 	}
 	pub(crate) async fn scoped_restore_proof<T>(
 		outside: &mut OutsideTx,
@@ -154,12 +154,16 @@ impl Lease<'_> {
 		thread: Uuid,
 		work: impl for<'l, 'a> AsyncFnOnce(&'l mut Lease<'a>) -> Result<T>,
 	) -> Result<T> {
-		Self::scoped_restore_with_mode(outside, store, authority, thread, true, work).await
+		Self::scoped_resume(outside, store, authority, None, thread, true, work).await
 	}
-	async fn scoped_restore_with_mode<T>(
+	/// Run `work` under `authority` as the caller that signed in with `session`.
+	/// A sign-in that ended since then refuses to open. Durable work has no
+	/// session: it outlives the sign-in that started it.
+	pub(crate) async fn scoped_resume<T>(
 		outside: &mut OutsideTx,
 		store: &Store,
 		authority: Value,
+		session: Option<HttpSession>,
 		thread: Uuid,
 		proof: bool,
 		work: impl for<'l, 'a> AsyncFnOnce(&'l mut Lease<'a>) -> Result<T>,
@@ -185,7 +189,7 @@ impl Lease<'_> {
 			}
 			Some(credential_id) => {
 				let identity = SubjectIdentity {
-					http_session: None,
+					http_session: session,
 					credential_id,
 					tenant: authority.tenant,
 					subject: authority.subject,
@@ -218,11 +222,25 @@ impl Lease<'_> {
 			_ => Err(Error::Forbidden),
 		}
 	}
-	/// Boxed `Send` counterpart of [`Self::scoped_restore_with_mode`].
+	/// Boxed `Send` counterpart of [`Self::scoped_restore`].
 	pub(crate) fn scoped_restore_boxed<'o, T: Send + 'o>(
 		outside: &'o mut OutsideTx,
 		store: &'o Store,
 		authority: Value,
+		thread: Uuid,
+		proof: bool,
+		work: impl for<'l, 'a> FnOnce(&'l mut Lease<'a>, Within<'a, 'o>) -> BoxFuture<'l, Result<T>>
+		+ Send
+		+ 'o,
+	) -> BoxFuture<'o, Result<T>> {
+		Self::scoped_resume_boxed(outside, store, authority, None, thread, proof, work)
+	}
+	/// Boxed `Send` counterpart of [`Self::scoped_resume`].
+	pub(crate) fn scoped_resume_boxed<'o, T: Send + 'o>(
+		outside: &'o mut OutsideTx,
+		store: &'o Store,
+		authority: Value,
+		session: Option<HttpSession>,
 		thread: Uuid,
 		proof: bool,
 		work: impl for<'l, 'a> FnOnce(&'l mut Lease<'a>, Within<'a, 'o>) -> BoxFuture<'l, Result<T>>
@@ -253,7 +271,7 @@ impl Lease<'_> {
 				}
 				Some(credential_id) => {
 					let identity = SubjectIdentity {
-						http_session: None,
+						http_session: session,
 						credential_id,
 						tenant: authority.tenant,
 						subject: authority.subject,

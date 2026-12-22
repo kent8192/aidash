@@ -1932,6 +1932,111 @@ async fn sign_in_refreshes_identity_and_starts_session_during_run_authority_leas
 	assert!(revoked);
 }
 
+/// A request that works in several transactions keeps its browser sign-in. A
+/// sign-out between two of them refuses the next one. A durable job outlives
+/// the sign-in that started it.
+#[rstest]
+#[tokio::test]
+async fn a_sign_out_between_the_phases_of_a_request_refuses_the_next_phase(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::identity::models::{DashboardIdentity, DashboardSession};
+	use crate::apps::knowledge::repositories::access::Lease;
+	use crate::semantic::native_memory::SavedLease;
+
+	// Arrange
+	let fixture = fixture(database.await, 1).await;
+	let now = chrono::Utc::now();
+	let pool = &fixture.store.pool;
+	let registered = DashboardIdentity::register(
+		pool,
+		&aidash_domain::identity::dashboard::SignIn {
+			issuer: "https://upstream.example.test".into(),
+			subject: "reader".into(),
+			auth_time: now,
+			verified_email: None,
+			display_name: None,
+		},
+	)
+	.await
+	.unwrap();
+	DashboardSession::start(
+		pool,
+		registered.id,
+		(vec![1; 32], vec![2; 32]),
+		None,
+		now,
+		3_600,
+		None,
+	)
+	.await
+	.unwrap();
+	let session: Uuid =
+		sqlx::query_scalar("SELECT id FROM dashboard_sessions WHERE identity_id = $1")
+			.bind(registered.id)
+			.fetch_one(fixture.driver())
+			.await
+			.unwrap();
+	let mut identity = fixture.identity.clone();
+	identity.http_session = Some(crate::authorization::identity::HttpSession {
+		id: session,
+		recheck: aidash_application::ports::accounts::Recheck::Online,
+		provider_session: None,
+		common_authority: None,
+		identity_id: registered.id,
+		idle_seconds: 1_800,
+		access_expires_at: None,
+	});
+	let actor = crate::authorization::identity::Actor::Subject(identity);
+	let store = &fixture.store;
+	let thread = fixture.thread;
+
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			let saved = Lease::scoped(outside, store, &actor, thread, async |lease| {
+				SavedLease::from_scoped(lease)
+			})
+			.await
+			.unwrap();
+			saved
+				.scoped(outside, store, thread, async |_| Ok(()))
+				.await
+				.expect("the sign-in is current");
+
+			// Act
+			sqlx::query("UPDATE dashboard_sessions SET revoked_at=clock_timestamp() WHERE id=$1")
+				.bind(session)
+				.execute(fixture.driver())
+				.await
+				.unwrap();
+
+			// Assert
+			let plain = saved.scoped(outside, store, thread, async |_| Ok(())).await;
+			assert!(
+				matches!(plain, Err(crate::Error::Unauthorized)),
+				"{plain:?}"
+			);
+			let boxed = saved
+				.scoped_boxed(outside, store, thread, |_, _| Box::pin(async { Ok(()) }))
+				.await;
+			assert!(
+				matches!(boxed, Err(crate::Error::Unauthorized)),
+				"{boxed:?}"
+			);
+			Lease::scoped_restore(
+				outside,
+				store,
+				saved.authority.clone(),
+				thread,
+				async |_| Ok(()),
+			)
+			.await
+			.expect("a durable job does not need the sign-in");
+		},
+	))
+	.await;
+}
+
 #[rstest]
 #[tokio::test]
 async fn account_suspension_refuses_running_commands_and_previews(
