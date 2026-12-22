@@ -37,7 +37,7 @@ Model every paid or side-effecting leased attempt through explicit durable state
 **Ledgered model calls keep their bounded automatic retry** (amended 2026-12-23, #2016 review). The memory engine jobs, the embedding attempts and the remote memory journal record each provider call in an attempt ledger before it is sent (ADR 0057, ADR 0224). For these calls a crash after dispatch does not need an Intervention:
 
 - Such a call has no effect outside the ledger except its cost. Repeating it can cost once more; it cannot apply anything twice, because the operation's identity decides what is published.
-- The attempt whose answer was lost stays recorded with an unknown outcome. It is never rewritten as unsent, and its charge keeps counting in the operation's durable totals.
+- The attempt whose answer was lost stays recorded with an unknown outcome: `UNCERTAIN` in the remote memory journal, `uncertain` for an embedding, and still `pending`, past its call limit and without an answer, for a memory model call. It is never rewritten as unsent, and its charge keeps counting in the operation's durable totals.
 - The retry is a new attempt of the same operation and counts against its limit. A spent limit ends in the states ADR 0057 names, not in another call.
 
 The table and the re-dispatch rules above stay in force for the Work Queue Judge and for every effect outside a ledger.
