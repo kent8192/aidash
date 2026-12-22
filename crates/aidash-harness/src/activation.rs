@@ -22,6 +22,74 @@ pub struct Settings {
 	pub test_pause_file: Option<PathBuf>,
 	pub test_after_ack_pause_file: Option<PathBuf>,
 }
+#[derive(Default)]
+struct RecoveryPace {
+	in_flight: bool,
+	last_idle: Option<Instant>,
+}
+impl RecoveryPace {
+	fn try_start(&mut self, cadence: Duration, now: Instant) -> bool {
+		if self.in_flight {
+			return false;
+		}
+		if self
+			.last_idle
+			.is_some_and(|at| now.saturating_duration_since(at) < cadence)
+		{
+			return false;
+		}
+		self.in_flight = true;
+		true
+	}
+	fn window(&self, cadence: Duration, now: Instant) -> (Duration, bool) {
+		if self.in_flight {
+			return (cadence, true);
+		}
+		let remaining = self.last_idle.map_or(Duration::ZERO, |at| {
+			cadence.saturating_sub(now.saturating_duration_since(at))
+		});
+		(remaining, false)
+	}
+	fn finish_claimed(&mut self) {
+		self.in_flight = false;
+		self.last_idle = None;
+	}
+	fn finish_idle(&mut self, now: Instant) {
+		self.in_flight = false;
+		self.last_idle = Some(now);
+	}
+}
+struct RecoveryGuard<'a> {
+	pace: &'a std::sync::Mutex<RecoveryPace>,
+	finished: bool,
+}
+impl RecoveryGuard<'_> {
+	fn finish_claimed(mut self) {
+		self.finished = true;
+		self.pace
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.finish_claimed();
+	}
+	fn finish_idle(mut self) {
+		self.finished = true;
+		self.pace
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.finish_idle(Instant::now());
+	}
+}
+impl Drop for RecoveryGuard<'_> {
+	fn drop(&mut self) {
+		if !self.finished {
+			self.pace
+				.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner)
+				.in_flight = false;
+		}
+	}
+}
+
 pub struct Runtime {
 	repository: Arc<dyn ActivationRepository>,
 	connector: Arc<dyn ActivationConnector>,
@@ -30,8 +98,41 @@ pub struct Runtime {
 	broker: watch::Sender<Option<Arc<dyn ActivationTransport>>>,
 	failed: AtomicBool,
 	progress: AtomicBool,
+	recovery_pace: std::sync::Mutex<RecoveryPace>,
 }
 impl Runtime {
+	fn try_start_recovery(&self, cadence: Duration) -> Option<RecoveryGuard<'_>> {
+		let started = self
+			.recovery_pace
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.try_start(cadence, Instant::now());
+		started.then(|| RecoveryGuard {
+			pace: &self.recovery_pace,
+			finished: false,
+		})
+	}
+	fn recovery_window(&self, cadence: Duration) -> (Duration, bool) {
+		self.recovery_pace
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.window(cadence, Instant::now())
+	}
+	// A slot can finish a pull on a retired connection after its replacement
+	// becomes ready. Serialize failure attribution with the replacement itself.
+	fn install(&self, broker: Arc<dyn ActivationTransport>) {
+		self.broker.send_modify(|current| {
+			*current = Some(broker);
+			self.failed.store(false, Ordering::Release);
+		});
+	}
+
+	fn first_failure(&self, broker: &Arc<dyn ActivationTransport>) -> bool {
+		let current = self.broker.borrow();
+		current.as_ref().is_some_and(|b| Arc::ptr_eq(b, broker))
+			&& !self.failed.swap(true, Ordering::AcqRel)
+	}
+
 	pub fn new(
 		repository: Arc<dyn ActivationRepository>,
 		connector: Arc<dyn ActivationConnector>,
@@ -47,6 +148,7 @@ impl Runtime {
 			broker,
 			failed: AtomicBool::new(false),
 			progress: AtomicBool::new(false),
+			recovery_pace: std::sync::Mutex::new(RecoveryPace::default()),
 		})
 	}
 	/// A separate supervised task: connection/setup deadlines cannot hold worker slots.
@@ -71,9 +173,9 @@ impl Runtime {
 			match result {
 				Ok(mut broker) => {
 					backoff = Duration::from_millis(500);
-					self.failed.store(false, Ordering::Release);
+
 					self.progress.store(false, Ordering::Release);
-					self.broker.send_replace(Some(broker.clone()));
+					self.install(broker.clone());
 					state = "recovering";
 					self.mode(state);
 					tracing::info!(
@@ -105,7 +207,7 @@ impl Runtime {
 						if broker.rotation_due() && Instant::now() >= retry_rotation {
 							match self.connector.connect().await {
 								Ok(replacement) => {
-									self.broker.send_replace(Some(replacement.clone()));
+									self.install(replacement.clone());
 									broker = replacement;
 								}
 								Err(error @ aidash_application::Error::Invalid(_)) => {
@@ -220,7 +322,6 @@ impl Runtime {
 		mut stopping: watch::Receiver<bool>,
 	) -> Result<()> {
 		let mut broker_rx = self.broker.subscribe();
-		let mut last_scan = Instant::now() - self.settings.recovery.max(self.settings.fallback);
 		let mut startup = true;
 		let mut contention = Contention::default();
 		while !*stopping.borrow() {
@@ -246,8 +347,8 @@ impl Runtime {
 				},
 				_ = stopped(&mut stopping) => break,
 			};
-			if last_scan.elapsed() >= cadence {
-				last_scan = Instant::now();
+			if let Some(guard) = self.try_start_recovery(cadence) {
+				let mut claimed = None;
 				let result = async {
 					let visibility = repository.visibility().await?;
 					metrics::counter!("aidash_activation_recovery_scans_total").increment(1);
@@ -257,23 +358,41 @@ impl Runtime {
 					metrics::gauge!("aidash_activation_last_recovery_timestamp_seconds")
 						.set(chrono::Utc::now().timestamp() as f64);
 					if let Some((run, token)) = run {
-						crate::execution::timings::with_lease(
-							elapsed,
-							visibility.advance(run, token),
-						)
-						.await?;
+						claimed = Some((visibility, run, token, elapsed));
 					}
 					Result::Ok(())
 				}
 				.await;
-				if let Err(error) = result {
-					tracing::warn!(%error,"activation recovery deferred");
-				} else if startup {
-					startup = false;
-					tracing::info!(
-						worker_pid = std::process::id(),
-						"activation startup recovery complete"
-					);
+				// Clear the idle cooldown before advancing so sibling slots can
+				// immediately claim concurrent due Runs; on empty/error scans,
+				// pace the next scan from completion so slow scans never spin.
+				if let Some((visibility, run, token, elapsed)) = claimed {
+					guard.finish_claimed();
+					if let Err(error) = crate::execution::timings::with_lease(
+						elapsed,
+						visibility.advance(run, token),
+					)
+					.await
+					{
+						tracing::warn!(%error, "activation recovery deferred");
+					} else if startup {
+						startup = false;
+						tracing::info!(
+							worker_pid = std::process::id(),
+							"activation startup recovery complete"
+						);
+					}
+				} else {
+					guard.finish_idle();
+					if let Err(error) = result {
+						tracing::warn!(%error, "activation recovery deferred");
+					} else if startup {
+						startup = false;
+						tracing::info!(
+							worker_pid = std::process::id(),
+							"activation startup recovery complete"
+						);
+					}
 				}
 				if *stopping.borrow() {
 					break;
@@ -294,15 +413,21 @@ impl Runtime {
 			}
 			// Fetch uses no_wait: no server-side outstanding long pull can deliver
 			// after this slot has switched to a recovery claim.
-			let pull_budget = cadence
-				.saturating_sub(last_scan.elapsed())
-				.min(Duration::from_millis(400));
+			let (remaining, scan_in_flight) = self.recovery_window(cadence);
+			let pull_budget = if scan_in_flight {
+				Duration::from_millis(400)
+			} else {
+				remaining.min(Duration::from_millis(400))
+			};
+			let capped_for_scan = !scan_in_flight && pull_budget == remaining;
+			let mut stage = "fetch";
 			let delivery = tokio::time::timeout(pull_budget, broker.fetch())
 				.await
 				.unwrap_or_else(|_| {
-					if last_scan.elapsed() >= cadence {
+					if capped_for_scan || self.recovery_window(cadence).0.is_zero() {
 						Ok(None)
 					} else {
+						stage = "pull_timeout";
 						Err(activation::unavailable())
 					}
 				});
@@ -325,6 +450,7 @@ impl Runtime {
 					if *stopping.borrow() || broker.disconnected() {
 						continue;
 					}
+					stage = "receive";
 					attempted = true;
 					self.receive(repository.as_ref(), message.as_ref()).await
 				}
@@ -354,10 +480,12 @@ impl Runtime {
 				}
 				Err(error) => {
 					contention = Contention::default();
-					if error.is_external() {
-						self.failed.store(true, Ordering::Release);
+					metrics::counter!("aidash_activation_delivery_deferred_total", "stage" => stage).increment(1);
+					if !error.is_external() || self.first_failure(&broker) {
+						tracing::warn!(%error, stage, "activation delivery deferred");
+					} else {
+						tracing::debug!(%error, stage, "activation delivery deferred on failed or retired connection");
 					}
-					tracing::warn!(%error,"activation delivery deferred");
 					tokio::time::sleep(Duration::from_millis(100)).await;
 				}
 				Ok(()) if attempted => contention.clear(),

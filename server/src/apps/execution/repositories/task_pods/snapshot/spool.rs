@@ -1,7 +1,7 @@
 //! Synchronous, positioned I/O on one archive spool file.
 //!
 //! Private to `snapshot` and blocking: these functions run only on the
-//! blocking pool through `offload` (ADR 0239 section 4, enforced by
+//! blocking pool through `offload` (ADR 0255 section 4, enforced by
 //! `scripts/static_checks.py blocking-io`). Every read and write names its
 //! offset, so concurrent operations on one spool never race on a shared
 //! file cursor.
@@ -12,9 +12,13 @@ use sha2::{Digest as _, Sha256};
 /// Buffer for hashing a range without holding it in memory.
 const HASH_BUFFER: usize = 64 * 1024;
 
-/// A new anonymous spool file, removed by the OS when its last handle closes.
-pub(super) fn create() -> Result<std::fs::File> {
-	Ok(tempfile::tempfile()?)
+/// A new anonymous spool file in `dir`, removed by the OS when its last
+/// handle closes. `None` is the host's temporary directory.
+pub(super) fn create(dir: Option<&std::path::Path>) -> Result<std::fs::File> {
+	Ok(match dir {
+		Some(dir) => tempfile::tempfile_in(dir)?,
+		None => tempfile::tempfile()?,
+	})
 }
 
 /// Append `data` at `offset` and fold it into the running archive digest.

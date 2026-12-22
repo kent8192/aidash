@@ -23,6 +23,10 @@ pub struct Ledger {
 	pub epoch: Uuid,
 	pub restoring: bool,
 	pub units: BTreeMap<Uuid, Fence>,
+	/// Indexed by globally unique source ID. A restored database must reproduce
+	/// the complete ordered prefix, including the exact grant or subject.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub withdrawals: BTreeMap<Uuid, Vec<super::documents::SourceRevocationKind>>,
 }
 
 pub fn digest(unit: &Unit) -> Result<String> {
@@ -56,12 +60,23 @@ impl Ledger {
 			epoch: Uuid::new_v4(),
 			restoring: false,
 			units: BTreeMap::new(),
+			withdrawals: BTreeMap::new(),
 		}
 	}
 	pub fn validate(&self, home: &str) -> Result<()> {
+		use super::documents::SourceRevocationKind;
+		let invalid_withdrawal = self.withdrawals.iter().any(|(id, log)| {
+			id.is_nil()
+				|| log.iter().any(|kind| match kind {
+					SourceRevocationKind::Unshare { grant_id } => grant_id.is_nil(),
+					SourceRevocationKind::AccessLoss { subject } => subject.is_empty(),
+					SourceRevocationKind::Deletion | SourceRevocationKind::Erasure => false,
+				})
+		});
 		if self.format != 1
 			|| self.home != home
 			|| self.epoch.is_nil()
+			|| invalid_withdrawal
 			|| self.units.iter().any(|(id, fence)| {
 				id.is_nil()
 					|| crate::nodes::deployment_of(&fence.bank.home) != home
@@ -124,5 +139,51 @@ impl Ledger {
 				&& fence.deleted == unit.deleted
 				&& digest(unit).is_ok_and(|value| value == fence.digest)
 		}))
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::memory::documents::SourceRevocationKind;
+
+	#[test]
+	fn validate_rejects_malformed_source_withdrawals() {
+		let mut ledger = Ledger::new("home".into());
+		let source = Uuid::new_v4();
+		ledger.withdrawals.insert(
+			source,
+			vec![
+				SourceRevocationKind::Unshare {
+					grant_id: Uuid::new_v4(),
+				},
+				SourceRevocationKind::AccessLoss {
+					subject: "bob".into(),
+				},
+				SourceRevocationKind::Deletion,
+				SourceRevocationKind::Erasure,
+			],
+		);
+		assert!(ledger.validate("home").is_ok());
+
+		for (id, kind) in [
+			(Uuid::nil(), SourceRevocationKind::Deletion),
+			(
+				source,
+				SourceRevocationKind::Unshare {
+					grant_id: Uuid::nil(),
+				},
+			),
+			(
+				source,
+				SourceRevocationKind::AccessLoss {
+					subject: String::new(),
+				},
+			),
+		] {
+			let mut bad = Ledger::new("home".into());
+			bad.withdrawals.insert(id, vec![kind]);
+			assert!(bad.validate("home").is_err());
+		}
 	}
 }

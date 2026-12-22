@@ -123,6 +123,20 @@ pub(crate) fn rejection_after(
 	if byok && let Some(error) = capability_failure(status, body) {
 		return error;
 	}
+	// A Broker transport failure does not prove that the provider rejected
+	// the request. Leave its usage unknown and never initiate size recovery.
+	if byok
+		&& matches!(status, 408 | 500..=599)
+		&& body.is_some_and(|body| {
+			body["error"]["class"] == "uncertain_failure"
+				|| body["error"]["code"] == "uncertain_failure"
+		}) {
+		return Error::upstream(
+			Service::ModelProvider,
+			"call model provider",
+			"Credential Broker could not confirm the provider outcome",
+		);
+	}
 	if let Some(error) = throttle(status, retry_after, body) {
 		return error;
 	}

@@ -149,6 +149,126 @@ pub async fn connect_maintenance(url: &str, max_connections: u32) -> Result<Data
 	Ok(connection)
 }
 
+async fn run_after_release(
+	connection: &mut sqlx::PgConnection,
+	age: Duration,
+	#[cfg(test)] hook: Option<&TestReleaseHook>,
+) -> std::result::Result<bool, sqlx::Error> {
+	#[cfg(test)]
+	if let Some(hook) = hook {
+		hook.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+		if let Some(fault) = &hook.before_identity {
+			fault.key_ready.notify_one();
+			fault.proceed.notified().await;
+			hook.finished.notify_one();
+			return Ok(false);
+		}
+	}
+	let check_disposal = super::disposal::has_in_flight();
+	let mut disposal_identity = None;
+	// RESET ALL, unlike DISCARD ALL, keeps SQLx's cached prepared
+	// statements valid. It skips the active role, so a borrower's
+	// SET ROLE is reset explicitly. A failed reset closes the connection.
+	// RESET ALL keeps what the connection set at login. A connection
+	// whose server stopped answering would otherwise keep its pool slot.
+	let reusable = tokio::time::timeout(limits::RELEASE_LIMIT, async {
+		if check_disposal {
+			let mut select = Query::select();
+			super::disposal::select_backend_identity(&mut select);
+			let lookup = select.to_string(PostgresQueryBuilder);
+			let row: super::disposal::BackendIdentityRow =
+				sqlx::query_as(&lookup).fetch_one(&mut *connection).await?;
+			let identity = row.into_identity();
+			if super::disposal::needs_rollback(&identity) {
+				connection.execute("ROLLBACK").await?;
+			}
+			disposal_identity = Some(identity);
+		}
+		#[cfg(test)]
+		if let Some(hook) = hook
+			&& let Some(fault) = &hook.after_identity
+		{
+			fault.key_ready.notify_one();
+			fault.proceed.notified().await;
+			return Err(sqlx::Error::Protocol(
+				"injected after_release failure after identity lookup".into(),
+			));
+		}
+		connection.execute("RESET ROLE").await?;
+		connection.execute("RESET ALL").await?;
+		// The age check may ask the server too, so it shares the limit.
+		super::workload::reusable(&mut *connection, age).await
+	})
+	.await
+	.map_err(|_| sqlx::Error::PoolTimedOut)
+	.and_then(|result| result);
+	if let Some(identity) = disposal_identity {
+		if matches!(reusable, Ok(true)) {
+			super::disposal::confirm_identity(&identity);
+		} else {
+			super::disposal::await_backend_termination(&identity);
+		}
+	}
+	#[cfg(test)]
+	if let Some(hook) = hook {
+		hook.finished.notify_one();
+	}
+	// In sqlx-core 0.8.6, returning `Err` calls `close_hard()`, which runs
+	// `BufferedSocket::shutdown() -> poll_flush() -> RustlsSocket::poll_complete_io()`.
+	// On an idle `VerifyFull` TLS connection (`wants_write == false`, `wants_read == true`),
+	// `complete_io()` waits forever for PostgreSQL to speak first and never sends
+	// `close_notify` or TCP FIN. Returning `Ok(false)` calls `close()`, which writes
+	// `Terminate` first so PostgreSQL closes the backend and releases its locks promptly.
+	match reusable {
+		Ok(flag) => Ok(flag),
+		Err(error) => {
+			tracing::warn!(%error, "closing database connection after failed after_release");
+			Ok(false)
+		}
+	}
+}
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(super) struct ReleaseFault {
+	pub(super) key_ready: std::sync::Arc<tokio::sync::Notify>,
+	pub(super) proceed: std::sync::Arc<tokio::sync::Notify>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(super) struct TestReleaseHook {
+	pub(super) calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+	pub(super) before_identity: Option<ReleaseFault>,
+	pub(super) after_identity: Option<ReleaseFault>,
+	pub(super) finished: std::sync::Arc<tokio::sync::Notify>,
+}
+
+#[cfg(test)]
+pub(super) async fn open_for_test(
+	url: &str,
+	max_connections: u32,
+	max_lifetime: Duration,
+	hook: TestReleaseHook,
+) -> Result<Pool> {
+	let options = limits::with_server_keepalive(super::workload::options(url)?);
+	let pool = sqlx::postgres::PgPoolOptions::new()
+		.max_connections(max_connections)
+		.min_connections(0)
+		.acquire_timeout(fair_share::ACQUIRE_TIMEOUT)
+		.idle_timeout(Some(Duration::from_secs(10)))
+		.max_lifetime(Some(max_lifetime))
+		.after_connect(|c, _| Box::pin(super::workload::check(c)))
+		.before_acquire(|c, meta| Box::pin(super::workload::reusable(c, meta.age)))
+		.after_release(move |connection, meta| {
+			let hook = hook.clone();
+			Box::pin(async move { run_after_release(connection, meta.age, Some(&hook)).await })
+		})
+		.connect_with(options)
+		.await?;
+	Ok(Pool::new(pool, None, false))
+}
+
 async fn open(
 	url: &str,
 	max_connections: u32,
@@ -176,44 +296,13 @@ async fn open(
 		.before_acquire(|c, meta| Box::pin(super::workload::reusable(c, meta.age)))
 		.after_release(|connection, meta| {
 			Box::pin(async move {
-				let check_disposal = super::disposal::has_in_flight();
-				let mut disposal_key = None;
-				// RESET ALL, unlike DISCARD ALL, keeps SQLx's cached prepared
-				// statements valid. It skips the active role, so a borrower's
-				// SET ROLE is reset explicitly. A failed reset closes the connection.
-				// RESET ALL keeps what the connection set at login. A connection
-				// whose server stopped answering would otherwise keep its pool slot.
-				let reset = tokio::time::timeout(limits::RELEASE_LIMIT, async {
-					if check_disposal {
-						let mut select = Query::select();
-						super::disposal::select_backend_identity(&mut select);
-						let lookup = select.to_string(PostgresQueryBuilder);
-						let (system_id, backend_pid): (i64, i32) =
-							sqlx::query_as(&lookup).fetch_one(&mut *connection).await?;
-						disposal_key = Some(super::disposal::BackendKey {
-							system_id,
-							backend_pid,
-						});
-					}
-					connection.execute("RESET ROLE").await?;
-					connection.execute("RESET ALL").await?;
-					Ok::<_, sqlx::Error>(())
-				})
+				run_after_release(
+					connection,
+					meta.age,
+					#[cfg(test)]
+					None,
+				)
 				.await
-				.map_err(|_| sqlx::Error::PoolTimedOut)
-				.and_then(|result| result);
-				let reusable = match reset {
-					Ok(()) => super::workload::reusable(connection, meta.age).await,
-					Err(error) => Err(error),
-				};
-				if let Some(key) = disposal_key {
-					if matches!(reusable, Ok(true)) {
-						super::disposal::confirm(key);
-					} else {
-						super::disposal::transfer_to_owner(key);
-					}
-				}
-				reusable
 			})
 		})
 		.connect_with(options)

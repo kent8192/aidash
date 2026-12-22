@@ -1,4 +1,4 @@
-//! The only door into the blocking archive engine (ADR 0239 section 4).
+//! The only door into the blocking archive engine (ADR 0255 section 4).
 //!
 //! `archive` and `spool` are synchronous. This module calls them solely from
 //! closures it hands to [`offload`], which runs them on Tokio's blocking pool
@@ -9,7 +9,7 @@
 //! keeps every `archive::` and `spool::` call inside such a closure.
 use super::{
 	Member, archive,
-	budget::{ArchiveBudget, BudgetLease},
+	budget::{ArchiveBudget, BudgetLease, GrowthTurn},
 	spool,
 };
 use crate::{Error, Result};
@@ -55,6 +55,8 @@ pub(super) async fn offload<T: Send + 'static>(
 /// blocking operation on it, so both outlive a cancelled caller.
 struct SpoolFile {
 	file: std::fs::File,
+	/// The process's count of open spool files.
+	_open: BudgetLease,
 	reservation: Mutex<Reservation>,
 }
 
@@ -67,7 +69,7 @@ struct Reservation {
 impl SpoolFile {
 	/// Grow this spool's reservation by `bytes`, refusing at once when the
 	/// archive alone would exceed the whole budget.
-	async fn reserve(&self, budget: &dyn ArchiveBudget, bytes: u64) -> Result<()> {
+	async fn grow(&self, budget: &dyn ArchiveBudget, turn: &GrowthTurn, bytes: u64) -> Result<()> {
 		let held = self
 			.reservation
 			.lock()
@@ -82,7 +84,7 @@ impl SpoolFile {
 				budget.spool_capacity()
 			)));
 		}
-		let lease = budget.reserve_spool(bytes).await?;
+		let lease = budget.grow_spool(turn, bytes).await?;
 		let mut reservation = self
 			.reservation
 			.lock()
@@ -103,28 +105,157 @@ pub(in super::super) struct VerifiedSpool {
 	digests: Arc<Mutex<HashMap<(u64, u64), Digest>>>,
 }
 
+/// Create one spool file and drop it, so a process whose spool directory is
+/// missing or read-only fails when it starts, not at its first checkpoint.
+pub(in super::super) async fn probe(budget: Arc<dyn ArchiveBudget>) -> Result<()> {
+	let settings = budget.clone();
+	offload(budget, move || {
+		spool::create(settings.spool_dir()).map(drop)
+	})
+	.await
+}
+
+/// One spool file and all its bytes, reserved before the work that spools
+/// them was claimed (ADR 0255 §3b): a worker never holds a claim while
+/// waiting for budget.
+pub(in super::super) struct SpoolPermit {
+	bytes: u64,
+	open: BudgetLease,
+	lease: BudgetLease,
+	budget: Arc<dyn ArchiveBudget>,
+}
+
+impl SpoolPermit {
+	/// Reserve `bytes` of the process spool budget, waiting a bounded time.
+	pub(in super::super) async fn reserve(
+		budget: Arc<dyn ArchiveBudget>,
+		bytes: u64,
+	) -> Result<Self> {
+		let open = budget.spool_file().await?;
+		let lease = budget.reserve_spool(bytes).await?;
+		Ok(Self {
+			bytes,
+			open,
+			lease,
+			budget,
+		})
+	}
+
+	pub(in super::super) fn bytes(&self) -> u64 {
+		self.bytes
+	}
+}
+
+/// What a fill knows about the archive's length.
+enum Length {
+	/// The recorded length; its bytes are reserved.
+	Recorded(u64),
+	/// Unknown: bytes are reserved as they arrive.
+	Growing(GrowthTurn),
+}
+
+impl Length {
+	/// The error of a stream that delivered no chunk for `stall`. A recorded
+	/// length is a stored archive's, so its storage failed and a retry counts
+	/// (ADR 0255 §3b). The other streams come from a Runner, which may just be
+	/// giving its resources back: that proves nothing about the archive.
+	fn stalled(&self, stall: std::time::Duration) -> Error {
+		let message = format!(
+			"Task Layer archive stream stalled: it delivered less than {CHUNK} bytes in {stall:?}"
+		);
+		match self {
+			Self::Recorded(_) => {
+				Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, message))
+			}
+			Self::Growing(_) => Error::Unavailable(message),
+		}
+	}
+}
+
 impl VerifiedSpool {
-	/// Spool `reader` to its end, checking its SHA-256 against `expected`
-	/// when given.
+	/// Spool `reader`, whose length is not known, to its end, checking its
+	/// SHA-256 against `expected` when given. One process fills one such
+	/// spool at a time.
+	///
+	/// The turn is taken once the reader exists. A Runner may need half an hour
+	/// before it answers with its archive, and no other archive could be spooled
+	/// meanwhile if the turn came first.
 	pub(in super::super) async fn fill(
 		budget: Arc<dyn ArchiveBudget>,
+		reader: impl AsyncRead + Unpin,
+		expected: Option<Digest>,
+	) -> Result<Self> {
+		let open = budget.spool_file().await?;
+		let turn = budget.growth_turn().await?;
+		let length = Length::Growing(turn);
+		Self::fill_from(
+			budget,
+			open,
+			Reservation::default(),
+			length,
+			reader,
+			expected,
+		)
+		.await
+	}
+
+	/// [`VerifiedSpool::fill`] into the bytes `permit` reserved. An archive
+	/// longer than the permit is refused: its recorded size was wrong.
+	pub(in super::super) async fn fill_reserved(
+		permit: SpoolPermit,
+		reader: impl AsyncRead + Unpin,
+		expected: Option<Digest>,
+	) -> Result<Self> {
+		let length = Length::Recorded(permit.bytes);
+		let reservation = Reservation {
+			bytes: permit.bytes,
+			leases: vec![permit.lease],
+		};
+		let (budget, open) = (permit.budget, permit.open);
+		Self::fill_from(budget, open, reservation, length, reader, expected).await
+	}
+
+	async fn fill_from(
+		budget: Arc<dyn ArchiveBudget>,
+		open: BudgetLease,
+		reservation: Reservation,
+		length: Length,
 		mut reader: impl AsyncRead + Unpin,
 		expected: Option<Digest>,
 	) -> Result<Self> {
-		let file = offload(budget.clone(), spool::create).await?;
-		let shared = Arc::new(SpoolFile {
-			file,
-			reservation: Mutex::new(Reservation::default()),
-		});
+		let settings = budget.clone();
+		// The closure owns the file's count and bytes while it creates the file:
+		// a caller that goes away meanwhile must not give them back early.
+		let shared = offload(budget.clone(), move || {
+			Ok(Arc::new(SpoolFile {
+				file: spool::create(settings.spool_dir())?,
+				_open: open,
+				reservation: Mutex::new(reservation),
+			}))
+		})
+		.await?;
 		let mut sha = Sha256::new();
 		let mut buf = vec![0u8; CHUNK];
 		let mut len = 0u64;
 		loop {
-			let read = fill_chunk(&mut reader, &mut buf).await?;
+			let stall = budget.stream_stall();
+			let read = tokio::time::timeout(stall, fill_chunk(&mut reader, &mut buf))
+				.await
+				.map_err(|_| length.stalled(stall))??;
 			if read == 0 {
 				break;
 			}
-			shared.reserve(budget.as_ref(), read as u64).await?;
+			match &length {
+				Length::Recorded(bytes) if len + read as u64 > *bytes => {
+					return Err(Error::Conflict(format!(
+						"Task Layer archive is longer than its recorded {bytes} bytes"
+					)));
+				}
+				Length::Recorded(_) => {}
+				Length::Growing(turn) => {
+					shared.grow(budget.as_ref(), turn, read as u64).await?;
+				}
+			}
 			let target = shared.clone();
 			let offset = len;
 			(buf, sha) = offload(budget.clone(), move || {
@@ -151,7 +282,6 @@ impl VerifiedSpool {
 		})
 	}
 
-	#[cfg(test)]
 	pub(in super::super) fn len(&self) -> u64 {
 		self.len
 	}
@@ -173,12 +303,17 @@ impl VerifiedSpool {
 		.await
 	}
 
-	/// Uncompressed bytes a restore writes, counting hardlinked ranges once.
-	pub(in super::super) async fn restore_bytes(&self) -> Result<u64> {
+	/// The archive's members and the bytes a restore writes for them, both
+	/// computed on the blocking pool: an archive may have very many members.
+	pub(in super::super) async fn members_with_restore_bytes(
+		&self,
+	) -> Result<(BTreeMap<String, Member>, u64)> {
 		let file = self.file.clone();
 		let len = self.len;
 		offload(self.budget.clone(), move || {
-			archive::restore_bytes(&file.file, len)
+			let members = archive::read_members(&file.file, len)?;
+			let restore_bytes = super::restore_bytes(&members)?;
+			Ok((members, restore_bytes))
 		})
 		.await
 	}

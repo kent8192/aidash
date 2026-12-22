@@ -70,7 +70,7 @@ Automatic uses the smaller of 400,000 tokens and the selected window.
 Maximum uses the full selected window. Custom accepts a positive integer up
 to and including that window. For example, a 272,000-token window accepts
 272,000 and rejects 272,001 even if the provider offers 872,000 tokens.
-The threshold includes Reply Room. These choices also apply to OpenRouter
+The threshold is a soft input-token trigger. These choices also apply to OpenRouter
 and Keyless models. New model versions leave existing Runs on their pins.
 
 The Run's owner still needs an eligible connection to that model.
@@ -97,7 +97,7 @@ from encrypted-reasoning replay are not promised.
 
 Plan usage accepts function tools, text and supported image input. Audio and
 OpenRouter-specific media routes or explicit cache breakpoints are unavailable.
-The request carries the registered provider maximum or the remaining context space, whichever is smaller. Aidash records the usage the plan reports.
+Ordinary requests leave output allocation to the provider. Aidash records the usage the plan reports.
 
 Only Runs whose delegation chain starts at the owner may use the connection,
 including their scheduled, event-triggered and local child Runs. It serves the

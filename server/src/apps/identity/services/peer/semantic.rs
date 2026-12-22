@@ -1,5 +1,5 @@
 //! Leaf receiver checks. These handlers do not call Home or acquire its locks.
-use crate::semantic::remote::{Boundary, InputRead, Receipt, bounded_query};
+use crate::semantic::remote::{Boundary, InputRead, Receipt};
 use crate::{
 	Error, Result,
 	federation::Federation,
@@ -75,7 +75,7 @@ pub(crate) async fn context(
 			inputs_digest: crate::registry::digest(&json!(refs)),
 		},
 		inputs: refs,
-		query: bounded_query(query, 32768).0,
+		query: query.to_owned(),
 		max_tokens: budget.min(32768),
 		metadata: json!({}),
 	};

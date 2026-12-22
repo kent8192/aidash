@@ -310,8 +310,12 @@ impl InstallationScope for Fixture {
 	}
 }
 pub(crate) fn published() -> Fixture {
+	published_entity(entry("source"))
+}
+/// `entity`, whose id is `source`, published as the package `package`.
+fn published_entity(entity: Entry) -> Fixture {
 	let mut scope = Fixture::new();
-	let entity = scope.entries["source"].clone();
+	scope.entries.insert("source".into(), entity.clone());
 	let package = aidash_domain::registry::Package {
 		entity: entity.clone(),
 		author: "Fixture".into(),
@@ -432,6 +436,56 @@ async fn unchanged_configuration_with_an_older_revision_does_not_create_new_pend
 			.any(|c| c == "persist_revision" || c == "event:marketplace.installed")
 	);
 	assert_eq!(unchanged.installation.active_revision, None);
+}
+/// A revision staged before the registration defaults omits what they fill. A
+/// retry must neither conflict with it nor stage a second one; only a real
+/// change does, and that one pins the current defaults (ADR 0249).
+#[tokio::test]
+async fn a_revision_staged_without_the_defaults_survives_an_unchanged_retry() {
+	// Arrange
+	let mut model = entry("source");
+	model.kind = "model".into();
+	model.config = json!({"provider":"openrouter","provider_credential":"openrouter","model_id":"anthropic/claude-haiku-5.5","endpoint":"https://openrouter.ai/api/v1","context_window":200_000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}});
+	let mut scope = published_entity(model);
+	let validation = validation().with_provider_credentials(true);
+	let mut request = input(&scope);
+	let installed = install(&mut scope, &validation, "package", &request, "node")
+		.await
+		.unwrap();
+	assert_eq!(installed.entry.config["wire_api"], "responses");
+	assert_eq!(installed.entry.config["cache_mode"], "explicit");
+	let id = installed.installation.id;
+	let older = scope.revisions.get_mut(&format!("{id}:1")).unwrap();
+	for field in ["wire_api", "cache_mode"] {
+		older.entry.config.as_object_mut().unwrap().remove(field);
+	}
+	let older = older.entry.clone();
+	// Act
+	request.idempotency_key = Uuid::from_u128(1);
+	let retried = install(&mut scope, &validation, "package", &request, "node")
+		.await
+		.unwrap();
+	let mut change = ConfigureCommand {
+		expected_revision: 1,
+		config: json!({}),
+		bindings: vec![],
+		secrets: Default::default(),
+		idempotency_key: Uuid::from_u128(2),
+	};
+	let unchanged = configure(&mut scope, &validation, &id, &change, "node")
+		.await
+		.unwrap();
+	change.config = json!({"context_window":100_000,"wire_api":null});
+	change.idempotency_key = Uuid::from_u128(3);
+	let changed = configure(&mut scope, &validation, &id, &change, "node")
+		.await
+		.unwrap();
+	// Assert
+	assert_eq!((retried.revision, &retried.entry), (1, &older));
+	assert_eq!((unchanged.revision, &unchanged.entry), (1, &older));
+	assert_eq!(changed.revision, 2);
+	assert_eq!(changed.entry.config["wire_api"], "responses");
+	assert_eq!(changed.entry.config["cache_mode"], "explicit");
 }
 #[rstest]
 #[tokio::test]

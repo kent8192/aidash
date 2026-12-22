@@ -546,7 +546,7 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(#[future
 		assert!(
 			tokio::time::Instant::now() < deadline,
 			"worker did not return its work: {:?} {:?}",
-			current.error,
+			current.causes,
 			tool_results(&current)
 		);
 		if !harness.worker_once().await.unwrap() {
@@ -905,7 +905,8 @@ async fn waiting_participant_releases_pod_for_reviewer_and_resumes_layer_e2e(
 	}
 	let pool = p.f.store.pool.fixture_driver();
 	sqlx::query(
-		"UPDATE task_executions SET phase = 'WAITING', pending = $2, lease_owner = NULL, lease_until = NULL WHERE id = $1",
+		"WITH released AS (DELETE FROM run_leases WHERE run_id = $1) \
+		 UPDATE task_executions SET phase = 'WAITING', pending = $2, lease_owner = NULL WHERE id = $1",
 	)
 	.bind(first_run.id)
 	.bind(waiting_pending_state())
@@ -1114,7 +1115,8 @@ async fn waiting_participant_live_process_blocks_release_and_notifies_conductor_
 	worker.stop().await;
 	// The committed background operation protects the reader while it waits.
 	sqlx::query(
-		"UPDATE task_executions SET phase = 'WAITING', pending = $2, lease_owner = NULL, lease_until = NULL WHERE id = $1",
+		"WITH released AS (DELETE FROM run_leases WHERE run_id = $1) \
+		 UPDATE task_executions SET phase = 'WAITING', pending = $2, lease_owner = NULL WHERE id = $1",
 	)
 	.bind(first_run.id)
 	.bind(waiting_pending_state())

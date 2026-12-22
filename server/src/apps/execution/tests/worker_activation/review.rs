@@ -631,6 +631,82 @@ async fn notification_deferral_waits_for_its_authoritative_unblock(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn a_saved_declaration_ends_the_task_as_failed_after_cancel(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+	#[future(awt)]
+	#[from(common::native_application)]
+	#[with(Default::default(), aidash_server::sse::Service::new(Default::default()), Arc::new(|router| router), runtime.clone())]
+	fixture: common::ApplicationFixture,
+	#[from(upstream_fixtures::hits)] calls: Arc<AtomicUsize>,
+	#[from(failure_delivery_resumes_after_authority_is_restored_without_replaying_effects_router)]
+	#[with(calls.clone())]
+	_router: Arc<Router>,
+	#[future(awt)]
+	#[from(upstream)]
+	#[with(_router.clone())]
+	effects: TestServerGuard,
+) {
+	let runtime = runtime.await;
+	let (f, url, schema) = runtime.parts();
+
+	let endpoint = effects.url.clone();
+	let app = fixture.application.clone();
+	let (_, token, task) = bootstrap(&f, &app, &endpoint).await;
+	let (status, claimed) = common::request(
+		&app,
+		&token,
+		"POST",
+		&format!("/api/tasks/{task}/claim"),
+		json!({"revision":0,"agent":{"id":"research","version":"1.0.0"}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{claimed}");
+	let run = f
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|r| r.task_id == task)
+		.unwrap()
+		.id;
+	let pending = aidash_domain::run_state::encode(
+		&aidash_domain::RunState::Waiting(Box::new(aidash_domain::WaitingState::FailureDelivery {
+			target: aidash_domain::FailureTarget::Failed,
+			wake_at: chrono::Utc::now() - chrono::Duration::seconds(1),
+			last_delivery_error: None,
+		})),
+		&Default::default(),
+	)
+	.unwrap();
+	let reason = "page is unreadable";
+	sqlx::query(&Query::update()
+		.table(a("task_executions"))
+		.value(a("control"), "CANCELLED")
+		.value(a("phase"), "WAITING")
+		.value(a("pending"), pending)
+		.value(a("causes"), json!({"terminal_cause":{"kind":"could_not","detail":reason},"current_wait":{"kind":"delivery","detail":"delivering"}}))
+		.and_where(Expr::col(a("id")).eq(Expr::value(run)))
+		.to_string(PostgresQueryBuilder))
+		.execute(f.store.pool.fixture_driver()).await.unwrap();
+	let harness = aidash_server::harness::Harness {
+		federation: f.clone(),
+	};
+	harness.worker_once().await.unwrap();
+	let ended = f.store.task(&TEST_FIXTURE, task).await.unwrap();
+	assert_eq!(ended.status, aidash_domain::TaskStatus::Failed);
+	assert_eq!(
+		ended.outcome,
+		Some(aidash_domain::goal::TaskOutcome::CouldNot)
+	);
+	assert_eq!(ended.outcome_reason.as_deref(), Some(reason));
+	assert_eq!(calls.load(Ordering::SeqCst), 0);
+	drop(effects);
+	cleanup(f, &url, &schema).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn failure_delivery_resumes_after_authority_is_restored_without_replaying_effects(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
 	#[future(awt)]

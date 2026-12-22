@@ -1,12 +1,12 @@
 //! Tenant-isolated, immutable content-addressed blob storage.
 //!
-//! Two families of operations share one trait (ADR 0239 §1a, §1d):
+//! Two families of operations share one trait (ADR 0255 §1a, §1d):
 //!
-//! - The legacy digest-only methods (`put_if_absent`, `get`, `exists`,
-//!   `delete`, `put_stream`, `delete_tenant`) keep their callers compiling
-//!   until the final `OutsideTx` enforcement (#2015 PR 8). They address the
-//!   legacy ungenerated key and fall back to generation-scoped objects for
-//!   reads, so a digest published by the fenced protocol stays readable.
+//! - The digest-only methods (`put_if_absent`, `get`, `exists`, `delete`,
+//!   `put_stream`, `delete_tenant`) keep their callers compiling until the
+//!   final `OutsideTx` enforcement (#2015 PR 8). Reads answer from any stored
+//!   generation, because the bytes of a digest are the same in each. Writes go
+//!   to the one fixed [`StorageGeneration::UNFENCED`]; only fixtures use them.
 //! - The generation-scoped primitives (`*_at`) take an [`OutsideIo`] proof
 //!   that only [`FencedBlobs`] can mint from a lent `&mut OutsideTx`, so new
 //!   code cannot reach them while it holds a database transaction.
@@ -37,19 +37,24 @@ pub struct StreamedBlob {
 	pub put: PutResult,
 }
 
-/// The physical generation of a blob object (ADR 0239 §1a).
+/// The physical generation of a blob object (ADR 0255 §1a).
 ///
-/// Each fenced publication of a digest that has no catalogue row allocates a
-/// new generation from one Deployment-wide sequence, so a generation is never
-/// reused once its deleting marker clears. A delayed `DELETE` of generation
-/// `g` therefore can never remove a later `PUT` stored under generation
-/// `g + 1`. `Option::<StorageGeneration>::None` names the legacy ungenerated
-/// key of a catalogue row whose `storage_generation` is `NULL`.
+/// Each publication of a digest that has no catalogue row draws a new random
+/// generation, so a generation is never reused once its deleting marker
+/// clears, not even by another Cell with its own database that shares the
+/// object storage. A delayed `DELETE` of one generation therefore can never
+/// remove a later `PUT`. Generations have no order. Every catalogue row names
+/// one: there is no key without a generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct StorageGeneration(i64);
 
 impl StorageGeneration {
-	/// Generations are positive sequence values.
+	/// Where the digest-only writers store. It is one fixed generation, so
+	/// nothing fences it against a delayed delete: production writers draw a
+	/// generation of their own and use [`FencedBlobs`].
+	pub const UNFENCED: Self = Self(1);
+
+	/// Generations are positive.
 	pub fn new(value: i64) -> Option<Self> {
 		(value > 0).then_some(Self(value))
 	}
@@ -58,14 +63,10 @@ impl StorageGeneration {
 		self.0
 	}
 
-	/// Decode a nullable `storage_generation` column. `NULL` is the legacy key.
-	pub fn from_column(value: Option<i64>) -> Result<Option<Self>> {
-		value
-			.map(|value| {
-				Self::new(value)
-					.ok_or_else(|| crate::Error::Invalid("invalid blob storage generation".into()))
-			})
-			.transpose()
+	/// Decode a `storage_generation` column.
+	pub fn from_column(value: i64) -> Result<Self> {
+		Self::new(value)
+			.ok_or_else(|| crate::Error::Invalid("invalid blob storage generation".into()))
 	}
 }
 
@@ -90,13 +91,14 @@ pub struct OutsideIo<'a> {
 }
 
 impl<'a> OutsideIo<'a> {
-	fn lend(outside: &'a mut OutsideTx, operation: &'static str) -> Self {
+	fn lend(outside: &'a mut OutsideTx, operation: &'static str) -> Result<Self> {
+		outside.require_disposed(operation)?;
 		outside.assert_current_task(operation);
-		Self { _loan: PhantomData }
+		Ok(Self { _loan: PhantomData })
 	}
 }
 
-/// A stream written to a temporary object while it was hashed (ADR 0239 §1b).
+/// A stream written to a temporary object while it was hashed (ADR 0255 §1b).
 ///
 /// The final key is not exposed until [`FencedBlobs::publish_staged`] copies
 /// it to a generation-scoped key; [`FencedBlobs::abort_staged`] removes it
@@ -164,10 +166,9 @@ impl StagedBlob {
 /// a concurrent writer must never overwrite an existing blob. Range ends are exclusive.
 #[async_trait]
 pub trait BlobStore: Send + Sync {
-	/// Store under the legacy key. Key-exact: reports `AlreadyPresent` only
-	/// when the legacy key itself exists, because a legacy writer catalogues
-	/// the legacy key and an uncatalogued generation object may be collected
-	/// without regard to it (ADR 0239 §1a).
+	/// Store at [`StorageGeneration::UNFENCED`]. Key-exact: reports
+	/// `AlreadyPresent` only when that generation exists, because another
+	/// generation may be collected without regard to it (ADR 0255 §1a).
 	async fn put_if_absent(
 		&self,
 		tenant: &str,
@@ -198,25 +199,31 @@ pub trait BlobStore: Send + Sync {
 			.await?;
 		Ok(StreamedBlob { digest, size, put })
 	}
-	/// Read the legacy key, or else the newest stored generation. The
-	/// fallback serves catalogued digests whose row names a generation; a
-	/// caller must not take it as proof for cataloguing the legacy key.
+	/// Read any stored generation. A caller must not take it as proof that
+	/// one particular generation is stored.
 	async fn get(
 		&self,
 		tenant: &str,
 		digest: Digest,
 		range: Option<Range<u64>>,
 	) -> Result<Option<BlobReader>>;
-	/// Whether the legacy key or any generation of the digest exists, with
-	/// the same caveat as [`BlobStore::get`].
+	/// Whether any generation of the digest exists, with the same caveat as
+	/// [`BlobStore::get`].
 	async fn exists(&self, tenant: &str, digest: Digest) -> Result<bool>;
-	/// Remove the legacy key and every generation of the digest. Only callers
-	/// that hold the digest's publication lock through the delete (Tenant
-	/// and Node purge, #2016) may use it; collection uses
-	/// [`FencedBlobs::delete_generation`] behind a durable deleting marker.
+	/// Remove every generation of the digest, including those of other Cells
+	/// that share the object storage and of writers that have not published
+	/// yet. Collection and Node purge therefore use
+	/// [`FencedBlobs::delete_generation`], and Tenant purge uses
+	/// [`BlobStore::delete_tenant`].
 	async fn delete(&self, tenant: &str, digest: Digest) -> Result<()>;
 	/// Remove all committed and temporary objects belonging to a Tenant.
 	async fn delete_tenant(&self, tenant: &str) -> Result<()>;
+	/// Whether `get()` guarantees immutable object version, Tenant scope,
+	/// exact byte length, and verified SHA-256 without pre-egress spooling
+	/// (ADR 0246). Defaults to `false` (fail-closed: spool and verify first).
+	fn guarantees_immutable_read_integrity(&self) -> bool {
+		false
+	}
 
 	/// Store under exactly `generation`'s key. Reached through [`FencedBlobs`].
 	async fn put_if_absent_at(
@@ -225,7 +232,7 @@ pub trait BlobStore: Send + Sync {
 		tenant: &str,
 		digest: Digest,
 		size: u64,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 		input: BlobReader,
 	) -> Result<PutResult>;
 	/// Read exactly `generation`'s key. Reached through [`FencedBlobs`], which
@@ -235,7 +242,7 @@ pub trait BlobStore: Send + Sync {
 		io: OutsideIo<'_>,
 		tenant: &str,
 		digest: Digest,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 		range: Option<Range<u64>>,
 	) -> Result<Option<BlobReader>>;
 	/// Whether exactly `generation`'s key exists.
@@ -244,7 +251,7 @@ pub trait BlobStore: Send + Sync {
 		io: OutsideIo<'_>,
 		tenant: &str,
 		digest: Digest,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 	) -> Result<bool>;
 	/// Idempotently remove exactly `generation`'s key and nothing else.
 	async fn delete_at(
@@ -252,7 +259,7 @@ pub trait BlobStore: Send + Sync {
 		io: OutsideIo<'_>,
 		tenant: &str,
 		digest: Digest,
-		generation: Option<StorageGeneration>,
+		generation: StorageGeneration,
 	) -> Result<()>;
 	/// Write `input` to a temporary object while hashing it.
 	async fn stage_stream_at(
