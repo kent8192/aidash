@@ -7,11 +7,9 @@ use aidash_domain::conductor_request::{
 use aidash_domain::topology::team::Notice;
 
 const ACTIVE: AdmissionPolicy = AdmissionPolicy {
-	keyed_asks: true,
 	conductor_requests: true,
 };
 const PHASE_ONE: AdmissionPolicy = AdmissionPolicy {
-	keyed_asks: true,
 	conductor_requests: false,
 };
 
@@ -253,10 +251,12 @@ fn stages_mirror_the_card_ledger_and_never_reopen() {
 	let run = Uuid::from_u128(0xa1);
 	for (next, outstanding) in [
 		(RequestStage::PendingDelivery, true),
-		(RequestStage::Delivered { run }, false),
+		(RequestStage::Delivered { run }, true),
 		// An unread reply whose Run ended is owed again.
 		(RequestStage::PendingDelivery, true),
-		(RequestStage::Delivered { run }, false),
+		(RequestStage::Delivered { run }, true),
+		// Only the read settles it.
+		(RequestStage::Observed { run }, false),
 	] {
 		let (event, _, refusal) = send(&mut state, staged("q1", next.clone()), Some(None), ACTIVE);
 		assert_eq!(refusal, None);
@@ -268,15 +268,12 @@ fn stages_mirror_the_card_ledger_and_never_reopen() {
 		);
 	}
 	assert!(!state.finished(), "q2 is still open");
-	assert_eq!(
-		refused_as(
-			&mut state,
-			&mut events,
-			staged("q1", RequestStage::Open),
-			Some(None)
-		),
-		Refusal::Ended
-	);
+	for next in [RequestStage::Open, RequestStage::PendingDelivery] {
+		assert_eq!(
+			refused_as(&mut state, &mut events, staged("q1", next), Some(None)),
+			Refusal::Ended
+		);
+	}
 	let (event, _, refusal) = send(
 		&mut state,
 		staged("q2", RequestStage::Closed),
@@ -402,14 +399,30 @@ fn a_member_with_an_open_request_cannot_leave_and_a_restart_keeps_it() {
 	let reference = &state.conductor_requests[&rid("q1")];
 	assert_eq!(reference.task, Some(restarted));
 	assert_eq!(reference.stage, RequestStage::Open);
+	let reader = Uuid::from_u128(0xa2);
 	let (event, _, refusal) = send(
 		&mut state,
-		staged(
-			"q1",
-			RequestStage::Delivered {
-				run: Uuid::from_u128(0xa2),
+		staged("q1", RequestStage::Delivered { run: reader }),
+		Some(None),
+		ACTIVE,
+	);
+	assert_eq!(refusal, None);
+	events.push(event);
+	// A reply nobody read yet still holds the seat.
+	assert_eq!(
+		refused_as(
+			&mut state,
+			&mut events,
+			Change::ParticipantLeft {
+				participant: "a".into(),
 			},
+			Some(None)
 		),
+		Refusal::ConductorRequestsOpen
+	);
+	let (event, _, refusal) = send(
+		&mut state,
+		staged("q1", RequestStage::Observed { run: reader }),
 		Some(None),
 		ACTIVE,
 	);
@@ -474,6 +487,26 @@ fn a_run_that_ends_with_an_outstanding_request_waits_for_the_reply() {
 	let (event, _, refusal) = send(
 		&mut state,
 		staged("q1", RequestStage::Delivered { run: next }),
+		Some(None),
+		ACTIVE,
+	);
+	assert_eq!(refusal, None);
+	events.push(event);
+	assert!(!state.members["a"].waiting_for_reply);
+	assert!(state.has_outstanding_conductor_requests());
+	// The Run ends before it reads the reply: the seat waits for it again.
+	events.push(accept(
+		&mut state,
+		Change::RunEnded {
+			run: next,
+			task: task_a,
+			phase: RunPhase::Completed,
+		},
+	));
+	assert!(state.members["a"].waiting_for_reply);
+	let (event, _, refusal) = send(
+		&mut state,
+		staged("q1", RequestStage::Observed { run: next }),
 		Some(None),
 		ACTIVE,
 	);
@@ -617,6 +650,24 @@ fn an_item_seat_waits_for_its_reply_after_its_run_ends() {
 	assert_eq!(refusal, None);
 	events.push(event);
 	assert!(!state.current_attempt("q", "0").unwrap().participants["d"].waiting_for_reply);
+	assert_eq!(
+		refused_as(
+			&mut state,
+			&mut events,
+			settle(0, task(0, 1), done()),
+			Some(None)
+		),
+		Refusal::ConductorRequestsOpen,
+		"the seat has not read its reply"
+	);
+	let (event, _, refusal) = send(
+		&mut state,
+		staged("q1", RequestStage::Observed { run: next }),
+		Some(None),
+		ACTIVE,
+	);
+	assert_eq!(refusal, None);
+	events.push(event);
 	// Completion is allowed once nothing is owed.
 	let (event, _, refusal) = send(
 		&mut state,
@@ -682,5 +733,292 @@ fn a_held_participant_keeps_its_requests_open_and_opens_no_more() {
 	assert_eq!(stage(&state, "q1"), RequestStage::Closed);
 	admitted(&mut state, &mut events, ask("a", "q4", "Something else"));
 	assert_eq!(stage(&state, "q4"), RequestStage::Open);
+	replays(&events, &state);
+}
+
+fn migrate(attempt: u32, task: Uuid) -> Change {
+	Change::ItemMigrated {
+		queue: "q".into(),
+		item: "0".into(),
+		attempt,
+		task,
+		migration: "Re-run the item under revision 2".into(),
+	}
+}
+
+#[test]
+fn a_migration_hands_the_item_to_its_successor_attempt_and_keeps_its_work() {
+	use topology::work_queue::execution::{
+		ItemExecution, ItemParticipantStatus, OpenRequest, OpenRequestKind,
+	};
+	let (mut state, mut events) = setup(1);
+	events.push(accept(&mut state, dispatch(0)));
+	let seat_task = Uuid::from_u128(0xd0);
+	let seat_run = Uuid::from_u128(0xd1);
+	events.push(accept(&mut state, bind_seat("d", seat_task, seat_run)));
+	// The item produced an output and holds an open Ask.
+	let mut exec = ItemExecution::new(
+		"0",
+		state.revision as i64,
+		state.queues["q"].state.items["0"].entries.clone(),
+	);
+	exec.participant_outputs
+		.insert("d".into(), "Draft of page 1".into());
+	exec.open_requests.push(OpenRequest {
+		request_id: "ask-1".into(),
+		asker: "d".into(),
+		asker_task: seat_task,
+		target: "c".into(),
+		thread: "d-c".into(),
+		kind: OpenRequestKind::ExternalMember,
+		child_task_id: None,
+		files: None,
+	});
+	let revision = state.revision;
+	events.push(accept(
+		&mut state,
+		Change::ItemsAdvanced(Box::new(ItemProgress {
+			revision,
+			queues: QueueDeltas::Progress(BTreeMap::from([(
+				"q".into(),
+				QueueProgress {
+					executions: BTreeMap::from([(
+						"0".into(),
+						ItemExecutionProgress::from_execution(&exec),
+					)]),
+					..Default::default()
+				},
+			)])),
+			work: None,
+			draining: None,
+		})),
+	));
+	let (event, _, refusal) = send(
+		&mut state,
+		ask_in("d", "q1", item(1)),
+		Some(Some(seat_task)),
+		ACTIVE,
+	);
+	assert_eq!(refusal, None);
+	events.push(event);
+	let successor = Uuid::from_u128(0x5ec);
+
+	// Only the host migrates, and only under the Conductor Request contract.
+	assert!(
+		send(
+			&mut state.clone(),
+			migrate(1, successor),
+			Some(None),
+			PHASE_ONE
+		)
+		.2
+		.is_some()
+	);
+	assert_eq!(
+		refused_as(
+			&mut state,
+			&mut events,
+			migrate(1, successor),
+			Some(Some(seat_task))
+		),
+		Refusal::StaleHolder
+	);
+	assert_eq!(
+		refused_as(&mut state, &mut events, migrate(2, successor), Some(None)),
+		Refusal::StaleHolder
+	);
+
+	// The Card ledger closes the request as migrated before the Journal moves
+	// the item, so the reference reads closed, never origin-ended.
+	let (event, _, refusal) = send(
+		&mut state,
+		staged("q1", RequestStage::Closed),
+		Some(None),
+		ACTIVE,
+	);
+	assert_eq!(refusal, None);
+	events.push(event);
+	let mut command = command(&state, migrate(1, successor));
+	command.sender_task = None;
+	let Decision::Accepted { event, effects, .. } = decide_with(&state, command, ACTIVE).unwrap()
+	else {
+		panic!("the migration must be accepted");
+	};
+	state.apply(&event).unwrap();
+	events.push(event);
+
+	// The old attempt ends through effects; nothing reaches its Run as a reply.
+	assert!(effects.contains(&Effect::CancelItemTask { task: task(0, 1) }));
+	assert!(effects.contains(&Effect::CancelParticipantTask { task: seat_task }));
+	assert!(effects.contains(&Effect::CancelRun { run: seat_run }));
+	let old = &state.queues["q"].attempts["0"][&1];
+	assert!(old.item_task_ended);
+	assert!(old.participants["d"].ended);
+	assert_eq!(
+		old.participants["d"].status,
+		ItemParticipantStatus::Cancelled
+	);
+
+	// The successor attempt runs on its own Item Task in the same slot.
+	let row = &state.queues["q"].state.items["0"];
+	assert_eq!(row.attempts, 2);
+	assert_eq!(row.child_task_id, Some(successor));
+	assert_eq!(row.status, Status::Running);
+	let current = state.current_attempt("q", "0").unwrap();
+	assert_eq!((current.attempt, current.item_task), (2, successor));
+
+	// What the item produced stays with it; only the seats are rebound.
+	let exec = &state.queues["q"].executions["0"];
+	assert!(exec.participants.is_empty());
+	assert_eq!(exec.carried_attempts["d"], 1);
+	assert_eq!(exec.participant_outputs["d"], "Draft of page 1");
+	assert_eq!(exec.open_requests.len(), 1);
+	assert_eq!(exec.open_requests[0].request_id, "ask-1");
+
+	// A second migration of the old attempt or a reused Task is refused.
+	assert_eq!(
+		refused_as(
+			&mut state,
+			&mut events,
+			migrate(1, Uuid::from_u128(0x5ed)),
+			Some(None)
+		),
+		Refusal::StaleHolder
+	);
+	assert_eq!(
+		refused_as(&mut state, &mut events, migrate(2, successor), Some(None)),
+		Refusal::DuplicateTask
+	);
+
+	// The seat goes on counting its attempts, so a Migration adds no retry.
+	events.push(accept(
+		&mut state,
+		Change::ItemParticipantBound {
+			queue: "q".into(),
+			item: "0".into(),
+			attempt: 2,
+			participant: "d".into(),
+			task: Uuid::from_u128(0x5ee),
+			run: None,
+			external_agent: None,
+		},
+	));
+	let exec = &state.queues["q"].executions["0"];
+	assert_eq!(exec.participants["d"].attempts, 2);
+	assert!(exec.carried_attempts.is_empty());
+	replays(&events, &state);
+}
+
+#[test]
+fn a_rebound_item_seat_keeps_its_requests_under_the_new_task() {
+	use topology::work_queue::execution::ItemParticipantStatus;
+	let (mut state, mut events) = setup(1);
+	events.push(accept(&mut state, dispatch(0)));
+	let mut current = Uuid::from_u128(0xd0);
+	events.push(accept(
+		&mut state,
+		bind_seat("d", current, Uuid::from_u128(0xd1)),
+	));
+	let (event, _, refusal) = send(
+		&mut state,
+		ask_in("d", "q1", item(1)),
+		Some(Some(current)),
+		ACTIVE,
+	);
+	assert_eq!(refusal, None);
+	events.push(event);
+
+	// A direct replacement, then one after a transient failure.
+	for (retry, next) in [(false, 0xe0_u128), (true, 0xf0)] {
+		if retry {
+			events.push(accept(
+				&mut state,
+				Change::ItemParticipantUpdated {
+					queue: "q".into(),
+					item: "0".into(),
+					attempt: 1,
+					participant: "d".into(),
+					status: ItemParticipantStatus::RetryPending,
+					wait_reason: None,
+				},
+			));
+		}
+		let next = Uuid::from_u128(next);
+		events.push(accept(
+			&mut state,
+			bind_seat("d", next, Uuid::from_u128(next.as_u128() + 1)),
+		));
+		let reference = &state.conductor_requests[&rid("q1")];
+		assert_eq!(reference.task, Some(next));
+		assert_eq!(reference.stage, RequestStage::Open);
+		// The replaced Task no longer speaks for the seat.
+		assert_eq!(
+			refused_as(
+				&mut state,
+				&mut events,
+				ask_in("d", "stale", item(1)),
+				Some(Some(current))
+			),
+			Refusal::StaleHolder
+		);
+		current = next;
+	}
+	replays(&events, &state);
+}
+
+#[test]
+fn a_send_hold_inside_one_item_leaves_the_same_seat_of_another_item_free() {
+	let (mut state, mut events) = setup(2);
+	let start = take(&state);
+	events.push(accept(&mut state, start));
+	let seat = |number: u128| Uuid::from_u128(0xd0 + number * 0x10);
+	let scope = |number: u128| ItemScope {
+		queue: "q".into(),
+		item: number.to_string(),
+		attempt: 1,
+	};
+	for number in [0, 1] {
+		events.push(accept(
+			&mut state,
+			Change::ItemParticipantBound {
+				queue: "q".into(),
+				item: number.to_string(),
+				attempt: 1,
+				participant: "d".into(),
+				task: seat(number),
+				run: Some(Uuid::from_u128(seat(number).as_u128() + 1)),
+				external_agent: None,
+			},
+		));
+	}
+	// The third identical question holds the seat of item 0 only.
+	for key in ["q1", "q2", "q3"] {
+		let (event, _, refusal) = send(
+			&mut state,
+			ask_in("d", key, scope(0)),
+			Some(Some(seat(0))),
+			ACTIVE,
+		);
+		assert_eq!(refusal, None);
+		events.push(event);
+	}
+	assert_eq!(
+		refused_as(
+			&mut state,
+			&mut events,
+			ask_in("d", "q4", scope(0)),
+			Some(Some(seat(0)))
+		),
+		Refusal::SendHeld
+	);
+	let (event, _, refusal) = send(
+		&mut state,
+		ask_in("d", "q5", scope(1)),
+		Some(Some(seat(1))),
+		ACTIVE,
+	);
+	assert_eq!(refusal, None);
+	assert_eq!(event.send_hold, None);
+	events.push(event);
 	replays(&events, &state);
 }

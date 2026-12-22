@@ -180,6 +180,27 @@ pub(crate) async fn mine(
 		.collect()
 }
 
+/// Exact requests previously read on this Node, including final decisions.
+/// Read Recheck needs neither the pending filter nor a write lock.
+pub(crate) async fn recorded(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	node: &NodeName,
+	ids: &std::collections::BTreeSet<uuid::Uuid>,
+) -> Result<Vec<Request>> {
+	let query = select_request()
+		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+		.and_where(Expr::col("node").eq(node.as_str().to_owned()))
+		.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
+		.to_string(PostgresQueryBuilder);
+	crate::database::native::query_as(&query)
+		.fetch_all(&mut **tx)
+		.await?
+		.into_iter()
+		.map(domain)
+		.collect()
+}
+
 /// One page of open requests in stable order. The pending list filters after
 /// reviewing each request, so it scans these pages until it has enough visible
 /// matches.

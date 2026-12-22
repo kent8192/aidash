@@ -62,6 +62,12 @@ fn all_waiting_states(t: DateTime<Utc>) -> Vec<WaitingState> {
 			resets_at: None,
 			resume: tool.clone(),
 		},
+		WaitingState::ProfileHold {
+			hold_id: id,
+			hold_generation: 3,
+			hold: ProfileHoldKind::SignIn,
+			resume: tool.clone(),
+		},
 		WaitingState::Dependencies {
 			wake_at: t + Duration::minutes(10),
 			resume: ReadyState {},
@@ -180,6 +186,21 @@ fn every_waiting_and_paused_combination_has_a_typed_resolver() {
 			),
 			_ => assert_eq!(active, RunActivity::Runnable),
 		}
+		// Only a person's answer or approval is not a wait for the system.
+		let person = matches!(
+			state,
+			RunState::Waiting(wait) if matches!(
+				**wait,
+				WaitingState::Human { .. }
+					| WaitingState::Approval { .. }
+					| WaitingState::Reconciliation { .. }
+			)
+		);
+		assert_eq!(
+			active.waits_on_system(),
+			matches!(state, RunState::Waiting(_)) && !person,
+			"{state:?}"
+		);
 
 		// Every Paused(owner) is Suspended with matching owner resolver.
 		for &owner in &pause_owners {
@@ -375,6 +396,19 @@ impl ModelRun {
 						},
 					) => assert_eq!((operation_id, wake_at), (id, at)),
 					(
+						WaitResolver::ProfileHold {
+							hold_id,
+							hold_generation,
+							hold,
+						},
+						WaitingState::ProfileHold {
+							hold_id: id,
+							hold_generation: generation,
+							hold: kind,
+							..
+						},
+					) => assert_eq!((hold_id, hold_generation, hold), (id, generation, kind)),
+					(
 						WaitResolver::ActivationWatch {
 							wake_at,
 							watch: ActivationWatchKind::TaskWait { cursor, .. },
@@ -488,10 +522,47 @@ impl ModelRun {
 			| WaitResolver::Operation { .. }
 			| WaitResolver::ActivationWatch { .. }
 			| WaitResolver::AwaitingConductorDecision { .. }
-			| WaitResolver::PendingConductorDelivery { .. } => {
+			| WaitResolver::PendingConductorDelivery { .. }
+			| WaitResolver::ProfileHold { .. } => {
 				self.state = RunState::Thinking(ThinkingState::default());
 			}
 		}
+	}
+}
+
+#[test]
+fn a_profile_hold_names_its_coordinator_hold_and_hides_it_from_other_nodes() {
+	let hold_id = Uuid::from_u128(41);
+	for (kind, needs_person) in [
+		(ProfileHoldKind::SignIn, true),
+		(ProfileHoldKind::ApiKey, true),
+		(ProfileHoldKind::AllowanceOutage, false),
+	] {
+		let resolver = WaitResolver::from(&ProfileWaitSubscription {
+			hold_id,
+			profile: crate::external_agent::AcpProfileKey::new(
+				"acme",
+				"alice",
+				crate::external_agent::Harness::ClaudeCode,
+			)
+			.unwrap(),
+			kind,
+			hold_generation: 3,
+			credential_generation: 2,
+		});
+		assert_eq!(
+			resolver,
+			WaitResolver::ProfileHold {
+				hold_id,
+				hold_generation: 3,
+				hold: kind,
+			}
+		);
+		assert_eq!(resolver.requires_decision(), needs_person);
+		assert_eq!(
+			serde_json::to_value(resolver.summary()).unwrap(),
+			serde_json::json!({"kind": "profile_hold", "hold": kind})
+		);
 	}
 }
 
@@ -626,11 +697,30 @@ fn paused_raw() -> crate::run_state::RawRun {
 }
 
 #[test]
+fn a_settle_wait_names_its_own_request_even_under_a_pause() {
+	let request_id = Uuid::from_u128(0x5e);
+	let mut run = paused_raw().decode().unwrap();
+	run.state = RunState::Waiting(Box::new(WaitingState::Settle {
+		request_id,
+		resume: ResumeState::Ready(Default::default()),
+	}));
+	assert_eq!(
+		run.activity(Some(PauseOwner::Intervention {
+			kind: intervention::Kind::ManualPause,
+		}))
+		.unwrap(),
+		RunActivity::Suspended(WaitResolver::CardSettle {
+			request_id: Some(request_id),
+		})
+	);
+}
+
+#[test]
 fn terminal_after_pause_needs_no_owner() {
 	let mut run = paused_raw().decode().unwrap();
 	run.state = RunState::Completed(TerminalState {});
 	assert_eq!(
-		run.activity(None, false).unwrap(),
+		run.activity(None).unwrap(),
 		RunActivity::Terminal {
 			phase: RunPhase::Completed
 		}

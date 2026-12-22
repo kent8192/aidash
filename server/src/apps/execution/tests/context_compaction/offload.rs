@@ -86,7 +86,7 @@ async fn results_that_together_overflow_are_offloaded_oldest_first_in_one_batch(
 	let l = LongRun::new(runtime, json!({})).await;
 	let run = l.delegate().await;
 	for n in 0..6 {
-		l.call(&format!("call-{n}"), "plugin_0", json!({"n":n}), None);
+		l.reply(json!({"role":"assistant","tool_calls":[{"id":format!("call-{n}"),"type":"function","function":{"name":"plugin_0","arguments":json!({"n":n}).to_string()}}]}), if n==4 {48000}else{1000});
 		l.tool_result(large(&format!("result{n}"), 9_000));
 	}
 	l.reply(json!({"role":"assistant","content":"Finished"}), 1);
@@ -123,19 +123,13 @@ async fn results_that_together_overflow_are_offloaded_oldest_first_in_one_batch(
 	let (newest, content) = results.last().unwrap();
 	assert!(!batch.contains(newest));
 	assert!(!content.contains(MARKER));
-	// The batch aims at ~70% of the window, so the next request is well under
-	// the window and smaller than the one before the batch.
-	let usage = l.usage(run.id).await;
-	let main: Vec<&Usage> = usage.iter().filter(|u| u.purpose == "main").collect();
-	assert_eq!(main.len(), inferences.len());
+	// Check the actual reduction on the wire.
+	assert!(inferences[first].to_string().len() < inferences[first - 1].to_string().len());
 	assert!(
-		main[first].estimated_tokens < main[first - 1].estimated_tokens,
-		"{:?}",
-		main.iter().map(|u| u.estimated_tokens).collect::<Vec<_>>()
-	);
-	assert!(
-		main.iter().all(|u| u.estimated_tokens <= WINDOW as i64),
-		"{main:?}"
+		l.usage(run.id)
+			.await
+			.iter()
+			.all(|row| row.estimated_tokens.is_none())
 	);
 	// One batch event per offloading step, and every original stays in the Journal.
 	let events = l.events(run.id).await;

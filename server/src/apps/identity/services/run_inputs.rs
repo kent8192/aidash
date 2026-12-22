@@ -341,6 +341,45 @@ pub(crate) async fn record_run_read(
 	.await
 }
 
+/// Deliver the records of `thread` that `reader` was just shown under its own
+/// authority, and record that it depends on them. A read that is only recorded
+/// never counts as delivered, and hides what the Run makes of it (ADR 0221).
+pub(crate) async fn record_reads(
+	tx: &mut dyn TransactionExecutor,
+	reader: Uuid,
+	thread: Uuid,
+	contents: &[Content],
+) -> Result<()> {
+	if contents.is_empty() {
+		return Ok(());
+	}
+	let tenant = parent_tenant(tx, "threads", "id", thread).await?;
+	let publications: Vec<_> = contents
+		.iter()
+		.map(|&content| Publication {
+			content,
+			producer: None,
+			audience: Audience::Run(reader),
+			subnode_handoff: false,
+		})
+		.collect();
+	insert_publications(tx, &tenant, thread, &publications).await?;
+	let edges = publications
+		.iter()
+		.flat_map(|publication| provenance::deliver(publication, &BTreeSet::new()))
+		.map(|edge| (edge, thread))
+		.collect();
+	insert_edges(tx, &tenant, edges).await?;
+	let sources: Vec<_> = contents
+		.iter()
+		.map(|content| (content.kind.as_str().to_owned(), content.id))
+		.collect();
+	crate::apps::identity::models::AuthorizationRunRead::record_sources(
+		tx, reader, thread, &sources,
+	)
+	.await
+}
+
 /// The stream has no single producer. Its events are filtered by each
 /// record's own delivery and by thread.events before disclosure.
 fn event_stream(thread: Uuid) -> Publication {
@@ -500,6 +539,39 @@ async fn require_peer_publication(
 			content.id
 		))),
 	}
+}
+
+/// How `content` was published, or `None` when it never was.
+pub(crate) async fn published(
+	tx: &mut dyn TransactionExecutor,
+	content: Content,
+) -> Result<Option<Publication>> {
+	let (sql, values) = Query::select()
+		.columns(
+			[
+				"producer_run_id",
+				"audience_scope",
+				"audience_id",
+				"subnode_handoff",
+			]
+			.map(Alias::new),
+		)
+		.from(Alias::new(AuthorizationPublication::table_name()))
+		.and_where(Expr::col("resource_kind").eq(Expr::value(content.kind.as_str())))
+		.and_where(Expr::col("resource_id").eq(Expr::value(content.id)))
+		.build(PostgresQueryBuilder);
+	let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? else {
+		return Ok(None);
+	};
+	let scope: String = row.get("audience_scope").map_err(FrameworkError::from)?;
+	let audience: Uuid = row.get("audience_id").map_err(FrameworkError::from)?;
+	let subnode_handoff: bool = row.get("subnode_handoff").map_err(FrameworkError::from)?;
+	Ok(Some(Publication {
+		content,
+		producer: QueryRow::from_backend_row(row).get("producer_run_id"),
+		audience: parse_audience(&scope, audience)?,
+		subnode_handoff,
+	}))
 }
 
 async fn stored_producer(

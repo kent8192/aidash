@@ -8,6 +8,7 @@ use crate::ports::capabilities::reconciliation::{
 use aidash_domain::capabilities::operations::{processing::Receipt, reconciliation::Snapshot};
 use async_trait::async_trait;
 use rstest::{fixture, rstest};
+use serde_json::json;
 use std::{collections::VecDeque, sync::Mutex};
 type Row = (Uuid, String, Option<String>);
 struct Trace {
@@ -19,7 +20,7 @@ struct Trace {
 	after: Vec<Uuid>,
 	rows: VecDeque<Vec<Row>>,
 	health: Value,
-	operation: Value,
+	external_agent: bool,
 	ack_failure: bool,
 	health_failure: bool,
 	mark_failure: bool,
@@ -29,32 +30,8 @@ struct Trace {
 	quota: bool,
 	marked: Vec<Uuid>,
 	blocked: Vec<Value>,
-	accept_output: bool,
-	adopted: Option<(String, Value)>,
 }
 struct Repository(Mutex<Trace>);
-struct OutputScope<'a>(&'a Repository);
-#[async_trait]
-impl crate::ports::capabilities::processing::ReceiptOutputScope for OutputScope<'_> {
-	fn limits(&self) -> aidash_domain::capabilities::operations::reconciliation::Limits {
-		aidash_domain::capabilities::operations::reconciliation::Limits {
-			admission: true,
-			working_bytes: 1024,
-			output_bytes: 1024,
-			read_bytes: 1024,
-			maximum_seconds: 600,
-		}
-	}
-	async fn put(&mut self, kind: &str, bytes: &[u8]) -> Result<(Uuid, String)> {
-		self.0.0.lock().unwrap().calls.push(format!("put:{kind}"));
-		let digest = aidash_domain::capabilities::transfer::receiver::chunk_digest(bytes);
-		Ok((Uuid::new_v4(), digest))
-	}
-	async fn commit(self: Box<Self>, proof: &str, output: Value) -> Result<()> {
-		self.0.0.lock().unwrap().adopted = Some((proof.into(), output));
-		Ok(())
-	}
-}
 #[fixture]
 fn repository() -> Repository {
 	Repository(Mutex::new(Trace {
@@ -70,7 +47,7 @@ fn repository() -> Repository {
 			Some("runner".into()),
 		)]]),
 		health: json!({"instance":"runner"}),
-		operation: Value::Null,
+		external_agent: true,
 		ack_failure: false,
 		health_failure: false,
 		mark_failure: false,
@@ -80,8 +57,6 @@ fn repository() -> Repository {
 		quota: false,
 		marked: vec![],
 		blocked: vec![],
-		accept_output: false,
-		adopted: None,
 	}))
 }
 #[async_trait]
@@ -123,16 +98,6 @@ impl OperationProcessingRepository for Repository {
 		self.0.lock().unwrap().runner_configured.then_some(usage)
 	}
 
-	async fn begin_receipt_output(
-		&self,
-		_: &Receipt,
-	) -> Result<Box<dyn crate::ports::capabilities::processing::ReceiptOutputScope + '_>> {
-		if self.0.lock().unwrap().accept_output {
-			Ok(Box::new(OutputScope(self)))
-		} else {
-			Err(Error::Forbidden)
-		}
-	}
 	async fn active_operations(&self) -> Result<Vec<Uuid>> {
 		let mut trace = self.0.lock().unwrap();
 		trace.calls.push("active".into());
@@ -156,7 +121,7 @@ impl OperationProcessingRepository for Repository {
 				digest,
 				runner_instance,
 				uncertain: false,
-				external_agent: false,
+				external_agent: trace.external_agent,
 			})
 			.collect())
 	}
@@ -185,15 +150,13 @@ impl OperationProcessingRepository for Repository {
 		trace.calls.push(format!("{method}:{path}"));
 		if method == "GET" {
 			assert!(body.is_none());
-			if path != "/v1/health" && !trace.operation.is_null() {
-				Ok(trace.operation.clone())
-			} else if trace.health_failure {
+			if trace.health_failure {
 				Err(Error::Internal("health failed".into()))
 			} else {
 				Ok(trace.health.clone())
 			}
 		} else {
-			assert_eq!(body.unwrap()["digest"], json!("digest-one"));
+			assert!(body.is_none());
 			if trace.ack_failure {
 				Err(Error::Internal("ack failed".into()))
 			} else {
@@ -213,7 +176,7 @@ async fn acknowledgement_keeps_health_send_and_database_mark_in_order(repository
 		vec![
 			"receipts",
 			"GET:/v1/health",
-			&format!("POST:/v1/operations/{}/ack", Uuid::from_u128(1)),
+			&format!("POST:/v3/external-agent-jobs/{}/ack", Uuid::from_u128(1)),
 			"mark"
 		]
 	);
@@ -222,154 +185,23 @@ async fn acknowledgement_keeps_health_send_and_database_mark_in_order(repository
 }
 #[rstest]
 #[tokio::test]
-async fn a_proven_changed_runner_identity_marks_committed_data_without_contacting_the_old_journal(
-	repository: Repository,
-) {
-	repository.0.lock().unwrap().health = json!({"instance":"replacement"});
-	acknowledge(&repository, &mut ReceiptCursor::default())
-		.await
-		.unwrap();
-	let trace = repository.0.lock().unwrap();
-	assert_eq!(trace.calls, vec!["receipts", "GET:/v1/health", "mark"]);
-	assert_eq!(trace.marked.len(), 1);
-}
-#[rstest]
-#[tokio::test]
-async fn failed_acknowledgement_keeps_the_database_receipt_retryable_and_advances_the_scan_cursor(
-	repository: Repository,
-) {
+async fn failed_job_acknowledgement_keeps_the_receipt_retryable(repository: Repository) {
 	repository.0.lock().unwrap().ack_failure = true;
 	let mut cursor = ReceiptCursor::default();
-	acknowledge(&repository, &mut cursor).await.unwrap();
-	let trace = repository.0.lock().unwrap();
-	assert!(trace.marked.is_empty());
+	assert!(acknowledge(&repository, &mut cursor).await.is_err());
+	assert!(repository.0.lock().unwrap().marked.is_empty());
 	assert_eq!(cursor.operation, Uuid::from_u128(1));
 }
 #[rstest]
 #[tokio::test]
-async fn a_withdrawn_receipt_the_runner_holds_as_uncertain_requires_output_adoption(
-	repository: Repository,
-) {
-	let id = Uuid::from_u128(1);
-	{
-		let mut trace = repository.0.lock().unwrap();
-		trace.ack_failure = true;
-		trace.operation = json!({"operation_id":id,"digest":"digest-one","status":"uncertain",
-			"termination_confirmed":true,"output_harvested":true});
-	}
+async fn retired_receipts_do_not_contact_the_runner(repository: Repository) {
+	repository.0.lock().unwrap().external_agent = false;
 	acknowledge(&repository, &mut ReceiptCursor::default())
 		.await
 		.unwrap();
 	let trace = repository.0.lock().unwrap();
-	// The plain ACK is refused, the Runner outcome is read, and adoption is
-	// attempted (the fixture refuses the output scope) instead of a false mark.
-	assert_eq!(
-		trace.calls,
-		vec![
-			"receipts".to_owned(),
-			"GET:/v1/health".to_owned(),
-			format!("POST:/v1/operations/{id}/ack"),
-			format!("GET:/v1/operations/{id}"),
-			format!("GET:/v1/operations/{id}"),
-		]
-	);
+	assert_eq!(trace.calls, ["receipts"]);
 	assert!(trace.marked.is_empty());
-}
-
-#[rstest]
-#[tokio::test]
-async fn stopped_output_keeps_logs_without_adopting_working_files(repository: Repository) {
-	let id = Uuid::from_u128(1);
-	let mut observed = json!({
-		"operation_id":id, "digest":"digest-one", "status":"uncertain",
-		"termination_confirmed":true, "output_harvested":true,
-		"stdout":"bG9nCg==", "files":[{"path":"left-behind.txt","size":16}],
-	});
-	let proof =
-		aidash_domain::capabilities::operations::processing::output_digest("runner", &observed)
-			.unwrap();
-	observed["output_digest"] = json!(proof);
-	{
-		let mut trace = repository.0.lock().unwrap();
-		trace.accept_output = true;
-		trace.operation = observed;
-	}
-	let receipt = Receipt {
-		id,
-		digest: "digest-one".into(),
-		runner_instance: Some("runner".into()),
-		uncertain: true,
-		external_agent: false,
-	};
-	let adopted = super::super::stopped_logs::adopt(&repository, &receipt)
-		.await
-		.unwrap();
-	assert_eq!(adopted.as_deref(), Some(proof.as_str()));
-	let trace = repository.0.lock().unwrap();
-	let (_, output) = trace.adopted.as_ref().unwrap();
-	assert!(output.get("files").is_none());
-	assert_eq!(output["output_file"]["size"], 4);
-	assert_eq!(
-		trace.calls,
-		[
-			format!("GET:/v1/operations/{id}"),
-			"put:output".into(),
-			"GET:/v1/health".into()
-		]
-	);
-}
-
-#[rstest]
-#[tokio::test]
-async fn discarded_output_is_recorded_before_the_runner_acknowledgement(repository: Repository) {
-	let id = Uuid::from_u128(1);
-	let proof = "a".repeat(64);
-	{
-		let mut trace = repository.0.lock().unwrap();
-		trace.accept_output = true;
-		trace.operation = json!({"operation_id":id,"digest":"digest-one","status":"uncertain",
-			"termination_confirmed":true,"acknowledged":true,"output_discarded":true,
-			"acknowledged_output_digest":proof});
-	}
-	let receipt = Receipt {
-		id,
-		digest: "digest-one".into(),
-		runner_instance: Some("runner".into()),
-		uncertain: true,
-		external_agent: false,
-	};
-	let result = super::super::stopped_logs::adopt(&repository, &receipt)
-		.await
-		.unwrap();
-	assert_eq!(result.as_deref(), Some(proof.as_str()));
-	let trace = repository.0.lock().unwrap();
-	assert_eq!(trace.adopted.as_ref().unwrap().1, json!({"discarded":true}));
-}
-
-#[rstest]
-#[tokio::test]
-async fn discarded_output_from_a_replacement_runner_is_not_adopted(repository: Repository) {
-	let id = Uuid::from_u128(1);
-	{
-		let mut trace = repository.0.lock().unwrap();
-		trace.accept_output = true;
-		trace.health = json!({"instance":"replacement"});
-		trace.operation = json!({"operation_id":id,"digest":"digest-one","status":"uncertain",
-			"termination_confirmed":true,"acknowledged":true,"output_discarded":true,
-			"acknowledged_output_digest":"a".repeat(64)});
-	}
-	let receipt = Receipt {
-		id,
-		digest: "digest-one".into(),
-		runner_instance: Some("runner".into()),
-		uncertain: true,
-		external_agent: false,
-	};
-	assert!(matches!(
-		super::super::stopped_logs::adopt(&repository, &receipt).await,
-		Err(Error::Forbidden)
-	));
-	assert!(repository.0.lock().unwrap().adopted.is_none());
 }
 #[rstest]
 #[case::health("health")]

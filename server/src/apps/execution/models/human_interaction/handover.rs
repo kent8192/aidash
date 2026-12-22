@@ -372,6 +372,11 @@ fn can_adopt_human_wait(
 	state: &RunState,
 	recovery: &aidash_domain::RecoveryState,
 ) -> bool {
+	// A seat parked on its Conductor Request keeps that gate: a human wait
+	// adopted over it would let the Run resume without the reply (ADR 0240 §2).
+	if recovery.conductor_request.is_some() {
+		return false;
+	}
 	matches!(state, RunState::Ready(_))
 		|| (step == 0
 			&& recovery.team_wait

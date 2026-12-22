@@ -5,7 +5,10 @@
 //! terminate it. A `Paused` Run without a [`PauseOwner`] is unrepresentable.
 use super::{ApprovalRef, FailureTarget, RecoveryState, RunState, WaitingState};
 use crate::{
-	Error, Result, Run, RunControl, RunPhase, conductor_request::ConductorRequestId, intervention,
+	Error, Result, Run, RunControl, RunPhase,
+	conductor_request::ConductorRequestId,
+	external_agent::{ProfileHoldKind, ProfileWaitSubscription},
+	intervention,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -200,6 +203,13 @@ pub enum WaitResolver {
 	PendingConductorDelivery {
 		request_id: ConductorRequestId,
 	},
+	/// A subscription to a Coordinator-owned profile hold (ADR 0252 §6). The
+	/// hold outlives this Run, so cancelling the Run strands no other waiter.
+	ProfileHold {
+		hold_id: Uuid,
+		hold_generation: u64,
+		hold: ProfileHoldKind,
+	},
 }
 
 /// Content-free resolver projection safe for lists, WaitGraph and cross-Node views.
@@ -239,6 +249,19 @@ pub enum WaitResolverSummary {
 	TenantDeletion,
 	AwaitingConductorDecision,
 	PendingConductorDelivery,
+	ProfileHold {
+		hold: ProfileHoldKind,
+	},
+}
+
+impl From<&ProfileWaitSubscription> for WaitResolver {
+	fn from(wait: &ProfileWaitSubscription) -> Self {
+		Self::ProfileHold {
+			hold_id: wait.hold_id,
+			hold_generation: wait.hold_generation,
+			hold: wait.kind,
+		}
+	}
 }
 
 impl WaitResolver {
@@ -270,6 +293,16 @@ impl WaitResolver {
 					},
 				}
 			}
+			WaitingState::ProfileHold {
+				hold_id,
+				hold_generation,
+				hold,
+				..
+			} => Self::ProfileHold {
+				hold_id: *hold_id,
+				hold_generation: *hold_generation,
+				hold: *hold,
+			},
 			WaitingState::Human {
 				request_id,
 				answer_by,
@@ -326,6 +359,16 @@ impl WaitResolver {
 		}
 	}
 
+	/// [`Self::from_waiting`] with the Run's recovery state: a Participant's
+	/// Task Wait gated on a Conductor Request is owned by that request (ADR
+	/// 0240 §2), not by the activation watch it parks in.
+	pub fn from_recovered_waiting(wait: &WaitingState, recovery: &RecoveryState) -> Self {
+		match (wait, &recovery.conductor_request) {
+			(WaitingState::TaskWait { .. }, Some(gate)) => gate.resolver(),
+			_ => Self::from_waiting(wait, recovery.team_wait),
+		}
+	}
+
 	pub fn from_pause_owner(owner: PauseOwner) -> Self {
 		match owner {
 			PauseOwner::Intervention { kind } => Self::Intervention { intervention: kind },
@@ -337,20 +380,29 @@ impl WaitResolver {
 	}
 
 	/// Whether progress depends on a human or Conductor decision rather than an
-	/// automatic timer, operation, scheduled recovery loop or host delivery.
+	/// automatic timer, operation, scheduled recovery loop or host delivery. An
+	/// allowance outage ends by itself; a sign-in or a missing API key does not.
 	pub fn requires_decision(&self) -> bool {
 		match self {
 			Self::Intervention { .. }
 			| Self::HumanRequest { .. }
 			| Self::CapabilityApproval { .. }
-			| Self::AwaitingConductorDecision { .. } => true,
+			| Self::AwaitingConductorDecision { .. }
+			| Self::ProfileHold {
+				hold: ProfileHoldKind::SignIn | ProfileHoldKind::ApiKey,
+				..
+			} => true,
 			Self::Timer { .. }
 			| Self::Operation { .. }
 			| Self::ActivationWatch { .. }
 			| Self::CardSettle { .. }
 			| Self::IdentityAutoRecovery { .. }
 			| Self::TenantDeletion { .. }
-			| Self::PendingConductorDelivery { .. } => false,
+			| Self::PendingConductorDelivery { .. }
+			| Self::ProfileHold {
+				hold: ProfileHoldKind::AllowanceOutage,
+				..
+			} => false,
 		}
 	}
 
@@ -415,6 +467,7 @@ impl WaitResolver {
 				WaitResolverSummary::AwaitingConductorDecision
 			}
 			Self::PendingConductorDelivery { .. } => WaitResolverSummary::PendingConductorDelivery,
+			Self::ProfileHold { hold, .. } => WaitResolverSummary::ProfileHold { hold: *hold },
 		}
 	}
 }
@@ -432,6 +485,29 @@ pub enum RunActivity {
 }
 
 impl RunActivity {
+	/// Whether the Run is suspended on something other than a person's answer.
+	pub fn waits_on_system(&self) -> bool {
+		match self {
+			Self::Runnable | Self::Terminal { .. } => false,
+			Self::Suspended(resolver) => match resolver {
+				WaitResolver::HumanRequest { .. } | WaitResolver::CapabilityApproval { .. } => {
+					false
+				}
+				// Another job can end it as well: a sign-in, a new key or a reset allowance.
+				WaitResolver::ProfileHold { .. }
+				| WaitResolver::Timer { .. }
+				| WaitResolver::Operation { .. }
+				| WaitResolver::ActivationWatch { .. }
+				| WaitResolver::CardSettle { .. }
+				| WaitResolver::Intervention { .. }
+				| WaitResolver::IdentityAutoRecovery { .. }
+				| WaitResolver::TenantDeletion { .. }
+				| WaitResolver::AwaitingConductorDecision { .. }
+				| WaitResolver::PendingConductorDelivery { .. } => true,
+			},
+		}
+	}
+
 	/// Derive the authoritative activity and blocking [`WaitResolver`].
 	///
 	/// Precedence when states overlap (ADR 0231 §1):
@@ -457,7 +533,7 @@ impl RunActivity {
 			return Self::Runnable;
 		}
 		if let RunState::Waiting(wait) = state {
-			return Self::Suspended(WaitResolver::from_waiting(wait, recovery.team_wait));
+			return Self::Suspended(WaitResolver::from_recovered_waiting(wait, recovery));
 		}
 		if let Some(placement) = &recovery.placement {
 			return Self::Suspended(WaitResolver::Timer {
@@ -500,19 +576,18 @@ impl WaitingState {
 impl Run {
 	/// Derive [`RunActivity`] from this Run and its explicitly loaded [`PauseOwner`].
 	///
+	/// Settle Wait is read from the state, with the ID of the one Settle
+	/// Request that may end it (ADR 0227 §1).
+	///
 	/// Fails with [`Error::Invalid`] if the Run is `Paused` without a [`PauseOwner`].
-	pub fn activity(
-		&self,
-		pause_owner: Option<PauseOwner>,
-		settle_wait: bool,
-	) -> Result<RunActivity> {
+	pub fn activity(&self, pause_owner: Option<PauseOwner>) -> Result<RunActivity> {
 		if self.phase().is_terminal() {
 			return Ok(RunActivity::Terminal {
 				phase: self.phase(),
 			});
 		}
 		let control = RunControlState::from_parts(self.control, pause_owner)?;
-		let settle_request = settle_wait.then_some(None);
+		let settle_request = self.state.settle_wait().map(|(request, _)| Some(request));
 		Ok(RunActivity::derive(
 			&self.state,
 			&self.recovery,

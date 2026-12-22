@@ -42,9 +42,37 @@ fn terminal(value: &Activation) -> bool {
 			&& value.summary_exhaustion.is_none()
 			&& value.causes == Default::default())
 }
+// Before 0310 the only allowed non-null error was the redacted sentence.
+// Map it exactly as the Run backfill does, then validate the entire projection.
+fn decoded(mut value: Value) -> Result<Activation> {
+	use aidash_domain::run_state::{RunCauses, TerminalCause, TerminalKind};
+	if let Some(error) = value
+		.as_object_mut()
+		.and_then(|object| object.remove("error"))
+	{
+		if value.get("causes").is_some() || !(error.is_null() || error == REMOTE_WAIT_SENTENCE) {
+			return Err(blocked());
+		}
+		let mut causes = RunCauses::default();
+		if !error.is_null() {
+			match value["phase"].as_str() {
+				Some("FAILED") => causes.end(TerminalCause::new(TerminalKind::HarnessFailure)),
+				Some("CANCELLED") => causes.end(TerminalCause::new(TerminalKind::Cancelled)),
+				Some("COMPLETED") => {}
+				_ => return Err(blocked()),
+			}
+		}
+		value["causes"] = serde_json::to_value(causes)?;
+	}
+	let activation: Activation = serde_json::from_value(value.clone()).map_err(|_| blocked())?;
+	if serde_json::to_value(&activation)? != value {
+		return Err(blocked());
+	}
+	Ok(activation)
+}
+
 fn checked(receipt: &Receipt) -> Result<Activation> {
-	let activation: Activation =
-		serde_json::from_value(receipt.activation.clone()).map_err(|_| blocked())?;
+	let activation = decoded(receipt.activation.clone())?;
 	aidash_domain::tenancy::TenantName::new(&receipt.tenant).map_err(|_| blocked())?;
 	if NodeAddress::parse(&receipt.source_node)
 		.map_err(|_| blocked())?
@@ -59,7 +87,6 @@ fn checked(receipt: &Receipt) -> Result<Activation> {
 		|| activation.grant_id != receipt.grant_id
 		|| !terminal(&activation)
 		|| activation.causes != activation.causes.redact(REMOTE_WAIT_SENTENCE)
-		|| serde_json::to_value(&activation)? != receipt.activation
 	{
 		return Err(blocked());
 	}
@@ -131,13 +158,13 @@ pub(crate) async fn replay_in(
 /// Existing evidence must agree with the same locked authoritative projection
 /// both before physical unlink and when the response/Rows owner persists it.
 fn agrees(saved: &Receipt, record: &Record, activation: &Activation) -> Result<()> {
-	checked(saved)?;
+	let retained = checked(saved)?;
 	if saved.id != record.id
 		|| saved.tenant != record.tenant
 		|| saved.node != record.node
 		|| saved.source_node != record.source_node
 		|| saved.grant_id != record.grant_id
-		|| saved.activation != serde_json::to_value(activation)?
+		|| &retained != activation
 	{
 		return Err(blocked());
 	}
@@ -364,4 +391,23 @@ pub(crate) async fn sources_in(
 			Ok(r.source_node)
 		})
 		.collect()
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_receipts_accept_only_the_original_redacted_projection() {
+	use serde_json::json;
+	let mut saved = json!({"grant_id":Uuid::nil(),"admission_id":Uuid::nil(),"run_id":Uuid::nil(),
+		"phase":"FAILED","control":"ACTIVE","semantic_reason":null,"error":null});
+	assert_eq!(decoded(saved.clone()).unwrap().causes, Default::default());
+	saved["error"] = json!(REMOTE_WAIT_SENTENCE);
+	assert_eq!(
+		decoded(saved.clone()).unwrap().causes.ended_by(),
+		Some(aidash_domain::run_state::TerminalKind::HarnessFailure)
+	);
+	saved["error"] = json!("private");
+	assert!(decoded(saved.clone()).is_err());
+	saved["error"] = Value::Null;
+	saved["causes"] = json!({});
+	assert!(decoded(saved).is_err());
 }

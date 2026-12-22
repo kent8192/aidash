@@ -113,7 +113,7 @@ impl Access {
 		// again would not help.
 		let memory = match self.memory_resource(run.clone()).await {
 			Ok(memory) => memory,
-			Err(crate::Error::Forbidden) => return Ok(None),
+			Err(crate::Error::Forbidden | crate::Error::ForbiddenBecause(_)) => return Ok(None),
 			Err(error) => return Err(error),
 		};
 		if !self.decide(&memory, "memory.read").await?
@@ -185,7 +185,9 @@ impl Access {
 		match self.run_visible(run.clone()).await {
 			Ok(true) => return Ok(None),
 			Ok(false) | Err(crate::Error::Conflict(_)) => {}
-			Err(crate::Error::Forbidden) => return Ok(Some(Failure::Authority)),
+			Err(crate::Error::Forbidden | crate::Error::ForbiddenBecause(_)) => {
+				return Ok(Some(Failure::Authority));
+			}
 			Err(crate::Error::RemoteSemantic(reason)) => return Ok(Some(reason)),
 			Err(error) => return Err(error),
 		}
@@ -199,7 +201,9 @@ impl Access {
 		.map_err(crate::Error::from);
 		match base {
 			Ok(true) => {}
-			Ok(false) | Err(crate::Error::Forbidden) => return Ok(Some(Failure::Authority)),
+			Ok(false) | Err(crate::Error::Forbidden | crate::Error::ForbiddenBecause(_)) => {
+				return Ok(Some(Failure::Authority));
+			}
 			Err(crate::Error::Conflict(_)) => return Ok(Some(Failure::Configuration)),
 			Err(crate::Error::RemoteSemantic(reason)) => return Ok(Some(reason)),
 			Err(error) => return Err(error),
@@ -214,7 +218,9 @@ impl Access {
 			.map_err(crate::Error::from);
 		match reason {
 			Ok(reason) => Ok(reason.or(Some(Failure::Invalidated))),
-			Err(crate::Error::Forbidden) => Ok(Some(Failure::Authority)),
+			Err(crate::Error::Forbidden | crate::Error::ForbiddenBecause(_)) => {
+				Ok(Some(Failure::Authority))
+			}
 			Err(crate::Error::RemoteSemantic(reason)) => Ok(Some(reason)),
 			Err(error) => Err(error),
 		}
@@ -342,6 +348,22 @@ impl Access {
 		aidash_application::authorization::records::record(&mut scope, thread, kind, id)
 			.await
 			.map_err(Into::into)
+	}
+
+	/// One attachment under the policy of `thread_record`, for a check the host
+	/// makes: no read is tracked. `None` when the Thread has no such attachment.
+	pub(crate) async fn readable_attachment(
+		&mut self,
+		thread: Uuid,
+		id: Uuid,
+	) -> Result<Option<aidash_domain::media::AttachmentRecord>> {
+		aidash_application::authorization::records::readable_attachment(
+			&mut crate::bootstrap::run_visibility_scope(self),
+			thread,
+			id,
+		)
+		.await
+		.map_err(Into::into)
 	}
 
 	pub(crate) async fn thread_children(
@@ -649,7 +671,11 @@ impl Threads {
 		let mut scope = crate::bootstrap::thread_mutations(&mut access, &self.store);
 		scope.scratch_policy = Some(policy);
 		let result = aidash_application::threads::mutations::open_conducted(
-			&mut scope, title, request, node,
+			&mut scope,
+			title,
+			request,
+			node,
+			serde_json::json!({}),
 		)
 		.await
 		.map_err(Into::into);

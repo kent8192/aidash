@@ -351,7 +351,7 @@ where
 			.require(r, action)
 			.await
 			.map_err(|error| match error {
-				crate::Error::Forbidden => {
+				crate::Error::Forbidden | crate::Error::ForbiddenBecause(_) => {
 					aidash_application::Error::RemoteExecutionRefused(if denied {
 						aidash_domain::federation::execution::Refusal::Policy
 					} else {
@@ -371,7 +371,10 @@ where
 			crate::authorization::catalog::tool_entry(&mut self.access, r, action, "task_delegate")
 				.await,
 		);
-		if matches!(result, Err(crate::Error::Forbidden)) {
+		if matches!(
+			result,
+			Err(crate::Error::Forbidden | crate::Error::ForbiddenBecause(_))
+		) {
 			record_missing_catalog(&mut self.access, r, action).await?;
 		}
 		result.map_err(|error| match error {
@@ -395,7 +398,10 @@ where
 		let result = hide_missing_definition(
 			crate::authorization::catalog::closure_entry(&mut self.access, r, action, users).await,
 		);
-		if matches!(result, Err(crate::Error::Forbidden)) {
+		if matches!(
+			result,
+			Err(crate::Error::Forbidden | crate::Error::ForbiddenBecause(_))
+		) {
 			if self.access.decision_serial != serial {
 				return Err(aidash_application::Error::RemoteExecutionRefused(
 					if self.access.last_policy_explicit_deny {
@@ -446,8 +452,10 @@ where
 			&mut failure,
 		)
 		.await;
-		if matches!(result, Err(crate::Error::Forbidden))
-			&& let Some((reference, serial)) = failure
+		if matches!(
+			result,
+			Err(crate::Error::Forbidden | crate::Error::ForbiddenBecause(_))
+		) && let Some((reference, serial)) = failure
 		{
 			let reason = if self.access.decision_serial != serial {
 				if self.access.last_policy_explicit_deny {
@@ -1379,19 +1387,56 @@ impl PeerAdmissionRepository for Repository<'_> {
 					action,
 					RemoteExecutionControl::Pause
 						| RemoteExecutionControl::Resume
-						| RemoteExecutionControl::ResumeGoal { .. }
 						| RemoteExecutionControl::Recompact { .. }
 				) {
-					// A Home pause would overwrite the control source that protects the Safety Stop.
+					// A repeated ResumeSettlement is answered under a Safety Stop too, so
+					// `resume_received_in` checks for one itself. A Home pause would overwrite the control source that protects the Safety Stop.
 					require_no_safety_stop(&mut **tx, id, LockType::NoKeyUpdate).await?;
 				}
 				let run = match action {
-					RemoteExecutionControl::ResumeGoal { message_id } => {
+					RemoteExecutionControl::ResumeSettlement {
+						settlement_id,
+						operation_id,
+						acknowledged,
+						goal_rewritten,
+					} => {
+						use crate::apps::execution::repositories::settlement as settlement_repo;
 						use crate::apps::workspaces::repositories::goals;
-						let raw = goals::locked_execution(&mut **tx, id)
-							.await?
-							.ok_or(crate::Error::Forbidden)?;
-						goals::resume(&mut **tx, raw.decode()?, *message_id).await?
+						let raw = goals::locked_execution(&mut **tx, id).await?.ok_or(
+							crate::Error::ForbiddenBecause(
+								aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+							),
+						)?;
+						let tenant: String = crate::database::native::query_scalar(
+							&Query::select()
+								.column(Alias::new("tenant"))
+								.from(Alias::new("task_executions"))
+								.and_where(Expr::col("id").eq(Expr::value(id)))
+								.to_string(PostgresQueryBuilder),
+						)
+						.scalar_one(&mut **tx)
+						.await?;
+						let record = settlement_repo::by_id_in(
+							&mut **tx,
+							&tenant,
+							aidash_domain::settlement::SettlementId::from_uuid(*settlement_id),
+						)
+						.await?
+						.ok_or_else(|| {
+							crate::Error::Conflict("Settlement record unavailable".into())
+						})?;
+						goals::resume::resume_received_in(
+							&mut **tx,
+							raw.decode()?,
+							&record,
+							&goals::RemoteResume {
+								settlement_id: *settlement_id,
+								operation_id: *operation_id,
+								acknowledged: acknowledged.clone(),
+								goal_rewritten: *goal_rewritten,
+							},
+						)
+						.await?
 					}
 					RemoteExecutionControl::Recompact { pause_id } => {
 						store.recompact_in(tx, id, *pause_id).await?

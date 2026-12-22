@@ -209,9 +209,11 @@ export function DutiesPanel({
   data,
   scope,
   administrator = false,
+  initialDuty = null,
 }: {
   data: State;
   scope: Scope;
+  initialDuty?: string | null;
   /** The viewer holds `duty.administer` and may list the whole Tenant. */
   administrator?: boolean;
 }) {
@@ -219,7 +221,8 @@ export function DutiesPanel({
   const words = copy[locale];
   const ja = locale === "ja-JP";
   const client = useQueryClient();
-  const [all, setAll] = useState(false);
+  const [showTenant, setShowTenant] = useState<boolean>();
+  const all = administrator && (showTenant ?? !!initialDuty);
   const shown: Scope =
     scope.kind === "mine" && all ? { kind: "tenant" } : scope;
   const key = ["duties", shown];
@@ -231,7 +234,7 @@ export function DutiesPanel({
     retry: false,
     refetchInterval: DUTY_REFRESH_MS,
   });
-  const [selected, setSelected] = useState<string | null>(null);
+  const [selected, setSelected] = useState(initialDuty);
   const [editing, setEditing] = useState<Duty | "new" | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -267,7 +270,7 @@ export function DutiesPanel({
           <input
             type="checkbox"
             checked={all}
-            onChange={(event) => setAll(event.target.checked)}
+            onChange={(event) => setShowTenant(event.target.checked)}
           />
           {words.tenant}
         </label>

@@ -245,22 +245,17 @@ pub(crate) async fn browser_credential(
 	tenant: &str,
 	pod: &PodContext,
 	run: Uuid,
-) -> NativeResult<String> {
+) -> String {
 	let Ok(space) = pod.scratch_space_id().parse::<Uuid>() else {
-		return Ok(String::new());
+		return String::new();
 	};
 	let Ok(policy) = policy(store) else {
-		return Ok(String::new());
+		return String::new();
 	};
-	match ScratchAuthority::new(store.clone(), policy)
+	ScratchAuthority::new(store.clone(), policy)
 		.browser_credential(tenant, space, run)
 		.await
-	{
-		Ok(credential) => Ok(credential),
-		// A transient refusal must let the browser retry with a credential.
-		Err(error) if error.is_transient_database() => Err(error),
-		Err(_) => Ok(String::new()),
-	}
+		.unwrap_or_default()
 }
 
 /// The Pod a Run's tools reach, from the Scratch Space bound to the Run as it

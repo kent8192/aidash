@@ -24,6 +24,7 @@ import {
   resolveSelectedQueue,
   sortedItemHistory,
   translateItemLabel,
+  waitsOutOutage,
 } from "../src/topology/work-queue-view.ts";
 
 import {
@@ -1561,4 +1562,34 @@ test("Work Queue judgment hold, resumption, and evidence verification helpers ha
     countJudgmentHolds([redacted, heldUnsorted, resumed, cancelledAfterHold]),
     1,
   );
+});
+
+test("a queue shows an outage only for an outage", () => {
+  const queue = (status, more = {}) => ({
+    waiting_outage: 1,
+    items: [{ item_id: "p1", status }],
+    ...more,
+  });
+  for (const status of [
+    "waiting_sign_in",
+    "waiting_api_key",
+    "needs_reconciliation",
+  ])
+    assert.equal(waitsOutOutage(queue(status)), false, status);
+  assert.equal(waitsOutOutage(queue("waiting_outage")), true);
+  assert.equal(
+    waitsOutOutage(queue("running", { outage_hold: { reason: "down" } })),
+    true,
+  );
+  assert.equal(
+    waitsOutOutage(
+      queue("running", { profile_holds: [{ kind: "allowance_outage" }] }),
+    ),
+    true,
+  );
+  assert.equal(
+    waitsOutOutage(queue("running", { profile_holds: [{ kind: "sign_in" }] })),
+    false,
+  );
+  assert.equal(waitsOutOutage(undefined), false);
 });

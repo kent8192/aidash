@@ -80,12 +80,6 @@ pub async fn due(
 		lease_owner: m.lease_owner,
 	};
 	let scheduling = slot.scheduling();
-	let retry_at = slot
-		.recovery
-		.retry
-		.as_ref()
-		.map(|r| r.at)
-		.filter(|d| *d > now);
 	let due = match scheduling {
 		aidash_domain::run_state::SchedulingContract::CardWriter { .. }
 		| aidash_domain::run_state::SchedulingContract::None => return Ok(None),
@@ -145,14 +139,15 @@ pub async fn due(
 				}
 			}
 			aidash_domain::run_state::ActivationTrigger::ExternalAgentAllowance { resets_at } => {
-				let included = match &slot.state {
+				let (included, operation) = match &slot.state {
 					RunState::Waiting(wait) => match wait.as_ref() {
-						WaitingState::ExternalAgentAllowance { resume, .. } => {
-							resume.included_input_seq
-						}
-						_ => m.observed_input_seq,
+						WaitingState::ExternalAgentAllowance { resume, .. } => (
+							resume.included_input_seq,
+							crate::external_agent::allowance_operation(resume),
+						),
+						_ => (m.observed_input_seq, None),
 					},
-					_ => m.observed_input_seq,
+					_ => (m.observed_input_seq, None),
 				};
 				if scope
 					.input_after(
@@ -164,8 +159,32 @@ pub async fn due(
 				{
 					Some(now)
 				} else {
-					resets_at
+					let released = match operation {
+						Some(operation) => {
+							scope
+								.external_agent_allowance_released(m.id, operation)
+								.await?
+						}
+						None => None,
+					};
+					match released {
+						// The shared outage of the account decides, and it can know a
+						// later reset than this Run's own refusal did.
+						Some(released) => released.then_some(now),
+						None => resets_at,
+					}
 				}
+			}
+			aidash_domain::run_state::ActivationTrigger::ProfileHold {
+				hold_id,
+				hold_generation,
+			} => {
+				// The Run's own subscription decides, never a clock: polling would
+				// send the turn again while the hold is still open.
+				scope
+					.profile_hold_resolved(m.id, hold_id, hold_generation)
+					.await?
+					.then_some(now)
 			}
 			aidash_domain::run_state::ActivationTrigger::HumanRequest {
 				request_id,
@@ -232,6 +251,12 @@ pub async fn due(
 	} else {
 		due
 	};
+	let retry_at = slot
+		.recovery
+		.retry
+		.as_ref()
+		.map(|r| r.at)
+		.filter(|d| *d > now);
 	let mut due = due.map(|d| retry_at.map_or(d, |r| d.max(r)));
 	if let (Some(at), Some(wait)) = (due, slot.recovery.placement) {
 		let at = at.max(wait.due());
@@ -257,7 +282,8 @@ pub async fn lease(
 	cursor: &mut RecoveryCursor,
 ) -> Result<Option<Run>> {
 	let resumed = target.is_none() && cursor.is_some();
-	if let Some(run) = lease_page(scope, token, seconds, target, node, cursor).await? {
+	let mut seen = std::collections::HashSet::new();
+	if let Some(run) = lease_pass(scope, token, seconds, target, node, cursor, &mut seen).await? {
 		return Ok(Some(run));
 	}
 	// The claim order ranks each Run within its Card (#1403), so a Run that became
@@ -265,157 +291,225 @@ pub async fn lease(
 	// resumed mid-way and reached the end starts once more from the front, so a
 	// worker never reports nothing to run while a due Run waits.
 	if resumed && cursor.is_none() {
-		return lease_page(scope, token, seconds, target, node, cursor).await;
+		return lease_pass(scope, token, seconds, target, node, cursor, &mut seen).await;
 	}
 	Ok(None)
 }
 
-async fn lease_page(
+async fn lock_for_claim(
+	scope: &mut dyn SchedulingScope,
+	target: Option<Uuid>,
+	raw: &RawRun,
+) -> Result<Option<RawRun>> {
+	if target.is_some() {
+		Ok(Some(raw.clone()))
+	} else {
+		scope.lock_candidate(raw).await
+	}
+}
+
+async fn lease_pass(
 	scope: &mut dyn SchedulingScope,
 	token: Uuid,
 	seconds: i32,
 	target: Option<Uuid>,
 	node: &str,
 	cursor: &mut RecoveryCursor,
+	seen: &mut std::collections::HashSet<Uuid>,
 ) -> Result<Option<Run>> {
 	let now = scope.now().await?;
-	let rows = scope.candidates(target, *cursor).await?;
-	if rows.is_empty() {
-		*cursor = None;
-		return Ok(None);
-	}
-	let more = rows.len() == 128 && target.is_none();
-	for raw in rows {
-		let m = &raw.metadata;
-		*cursor = Some((m.updated_at, m.id));
-		// Cancellation needs no state, so a cancelled Run never waits for a capable worker.
-		let cancelled = m.control == RunControl::Cancelled;
-		let unmet = unmet_capabilities(&raw, scope.capabilities());
-		if !unmet.is_empty() && !cancelled {
-			skipped_for_capability(m.id, &unmet);
-			continue;
+	let mut looked_ahead = false;
+	loop {
+		let rows = scope.candidates(target, *cursor).await?;
+		if rows.is_empty() {
+			*cursor = None;
+			return Ok(None);
 		}
-		if due(scope, &raw, now, node).await?.is_none_or(|d| d > now) {
-			continue;
-		}
-		if aidash_domain::run_state::decode(m.phase, raw.pending.clone()).is_ok_and(|(s, _)| {
-			matches!(
-				aidash_domain::run_state::contracts::derive_lifecycle(&s, m.control),
-				aidash_domain::run_state::ExecutionLifecycle::Ending(
-					aidash_domain::run_state::EndingState::FailureDelivery { .. }
-						| aidash_domain::run_state::EndingState::SettleWait { .. }
-				)
-			)
-		}) {
-			continue;
-		}
-		let decoded = if unmet.is_empty() {
-			raw.decode()
-		} else {
-			Err(aidash_domain::Error::UnsupportedState(unmet.join(", ")))
-		};
-		let mut run = match decoded {
-			Ok(run) => run,
-			// State written by a newer build is intact; a capable worker will load it.
-			Err(aidash_domain::Error::UnsupportedState(reason)) if !cancelled => {
-				skipped_for_capability(m.id, &[reason]);
+		let more = rows.len() == 128 && target.is_none();
+		let mut fresh = false;
+		let mut contended_skips = 0usize;
+		let mut future_wait = false;
+		for raw in rows {
+			let m = &raw.metadata;
+			if target.is_none() && !seen.insert(m.id) {
 				continue;
 			}
-			// A cancelled Run no longer needs that state. Cancellation delivery reads only
-			// metadata, so this worker finishes the cancellation instead of stalling it.
-			Err(aidash_domain::Error::UnsupportedState(reason)) => {
-				let state = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
-					target: FailureTarget::Cancelled,
-					wake_at: now,
-					last_delivery_error: None,
-				}));
-				if let Some(owned) = scope.repair_lease(m, token, seconds).await? {
-					scope.cancel_unloadable(&owned, token, &state).await?;
-					tracing::info!(run_id=%m.id, missing=%reason, "cancelled run handed to cancellation delivery without loading its state");
-				}
+			fresh = true;
+			*cursor = Some((m.updated_at, m.id));
+			// Cancellation needs no state, so a cancelled Run never waits for a capable worker.
+			let cancelled = m.control == RunControl::Cancelled;
+			let unmet = unmet_capabilities(&raw, scope.capabilities());
+			if !unmet.is_empty() && !cancelled {
+				skipped_for_capability(m.id, &unmet);
 				continue;
 			}
-			Err(error) => {
-				let repair_now = scope.now().await?;
-				let state = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
-					target: if m.control == RunControl::Cancelled {
-						FailureTarget::Cancelled
-					} else {
-						FailureTarget::Failed
-					},
-					wake_at: repair_now,
-					last_delivery_error: None,
-				}));
-				if let Some(owned) = scope.repair_lease(m, token, seconds).await? {
-					scope
-						.invalid_state(&owned, token, &state, &error.to_string(), node)
-						.await?;
-				}
+			let Some(eligible_at) = due(scope, &raw, now, node).await? else {
 				continue;
-			}
-		};
-		if m.lease_owner.is_some() && !cancelled && scope.holds_recoveries() {
-			// The database came back moments ago, so this lease most likely
-			// expired during the outage while its worker kept running. Taking the
-			// Run now would charge it a Lease Recovery its worker never caused;
-			// the worker renews it first, and a dead one's Run is taken once the
-			// hold ends (#786).
-			tracing::info!(run_id = %m.id, "left an expired lease for its owner after a database outage");
-			continue;
-		}
-		if m.lease_owner.is_some() {
-			// The count includes the recovery a lost Isolated Step charged when it
-			// started, so a count above the bound means this claim would be one
-			// recovery too many (#604).
-			// Only a count above the smallest limit a Tenant may set needs its own.
-			let limit = if !cancelled
-				&& run.recovery.lease_recoveries
-					> *aidash_domain::run_state::LEASE_RECOVERY_LIMITS.start()
-			{
-				scope.lease_recovery_limit(m.id).await?
-			} else {
-				LEASE_RECOVERY_LIMIT
 			};
-			if !cancelled && run.recovery.lease_recoveries > limit {
-				let state = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
-					target: FailureTarget::Failed,
-					wake_at: now,
-					last_delivery_error: None,
-				}));
-				if let Some(owned) = scope.repair_lease(m, token, seconds).await? {
-					let reason = format!(
-						"This step was taken over from its worker {limit} times in a row because the worker stopped, stalled or was cut off from the database, so Aidash stopped retrying it."
-					);
-					scope
-						.crash_loop(
-							&owned,
-							token,
-							&state,
-							&reason,
-							node,
-							run.recovery.lease_recoveries - 1,
-						)
-						.await?;
-					metrics::counter!("aidash_worker_crash_loop_failures_total").increment(1);
-				}
+			if eligible_at > now {
+				future_wait = true;
 				continue;
 			}
-			// The first recovery marks the step for isolation. Later ones were
-			// charged when their Isolated Step acquired the gate, so a Run that
-			// only waited behind another Isolated Step is not charged again.
-			run.recovery.lease_recoveries = run.recovery.lease_recoveries.max(1);
-		}
-		if let Some(claimed) = scope.lease(&run, token, seconds, node).await? {
-			if claimed.recovery.lease_recoveries > 0 {
-				tracing::warn!(run_id = %claimed.id, lease_recoveries = claimed.recovery.lease_recoveries, isolated = true, worker_pid = std::process::id(), "lease recovered; next step will run isolated");
+			if aidash_domain::run_state::decode(m.phase, raw.pending.clone()).is_ok_and(|(s, _)| {
+				matches!(
+					aidash_domain::run_state::contracts::derive_lifecycle(&s, m.control),
+					aidash_domain::run_state::ExecutionLifecycle::Ending(
+						aidash_domain::run_state::EndingState::FailureDelivery { .. }
+							| aidash_domain::run_state::EndingState::SettleWait { .. }
+					)
+				)
+			}) {
+				continue;
 			}
-			return Ok(Some(claimed));
+			let decoded = if unmet.is_empty() {
+				raw.decode()
+			} else {
+				Err(aidash_domain::Error::UnsupportedState(unmet.join(", ")))
+			};
+			let mut run = match decoded {
+				Ok(run) => run,
+				// State written by a newer build is intact; a capable worker will load it.
+				Err(aidash_domain::Error::UnsupportedState(reason)) if !cancelled => {
+					skipped_for_capability(m.id, &[reason]);
+					continue;
+				}
+				// A cancelled Run no longer needs that state. Cancellation delivery reads only
+				// metadata, so this worker finishes the cancellation instead of stalling it.
+				Err(aidash_domain::Error::UnsupportedState(reason)) => {
+					let state = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+						target: FailureTarget::Cancelled,
+						wake_at: now,
+						last_delivery_error: None,
+					}));
+					let Some(locked) = lock_for_claim(scope, target, &raw).await? else {
+						contended_skips += 1;
+						continue;
+					};
+					if let Some(owned) =
+						scope.repair_lease(&locked.metadata, token, seconds).await?
+					{
+						scope.cancel_unloadable(&owned, token, &state).await?;
+						tracing::info!(run_id=%m.id, missing=%reason, "cancelled run handed to cancellation delivery without loading its state");
+					} else {
+						contended_skips += 1;
+					}
+					continue;
+				}
+				Err(error) => {
+					let repair_now = scope.now().await?;
+					let state = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+						target: if m.control == RunControl::Cancelled {
+							FailureTarget::Cancelled
+						} else {
+							FailureTarget::Failed
+						},
+						wake_at: repair_now,
+						last_delivery_error: None,
+					}));
+					let Some(locked) = lock_for_claim(scope, target, &raw).await? else {
+						contended_skips += 1;
+						continue;
+					};
+					if let Some(owned) =
+						scope.repair_lease(&locked.metadata, token, seconds).await?
+					{
+						scope
+							.invalid_state(&owned, token, &state, &error.to_string(), node)
+							.await?;
+					} else {
+						contended_skips += 1;
+					}
+					continue;
+				}
+			};
+			if m.lease_owner.is_some() && !cancelled && scope.holds_recoveries() {
+				// The database came back moments ago, so this lease most likely
+				// expired during the outage while its worker kept running. Taking the
+				// Run now would charge it a Lease Recovery its worker never caused;
+				// the worker renews it first, and a dead one's Run is taken once the
+				// hold ends (#786).
+				tracing::info!(run_id = %m.id, "left an expired lease for its owner after a database outage");
+				continue;
+			}
+			if m.lease_owner.is_some() {
+				// The count includes the recovery a lost Isolated Step charged when it
+				// started, so a count above the bound means this claim would be one
+				// recovery too many (#604).
+				// Only a count above the smallest limit a Tenant may set needs its own.
+				let limit = if !cancelled
+					&& run.recovery.lease_recoveries
+						> *aidash_domain::run_state::LEASE_RECOVERY_LIMITS.start()
+				{
+					scope.lease_recovery_limit(m.id).await?
+				} else {
+					LEASE_RECOVERY_LIMIT
+				};
+				if !cancelled && run.recovery.lease_recoveries > limit {
+					let state = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+						target: FailureTarget::Failed,
+						wake_at: now,
+						last_delivery_error: None,
+					}));
+					let Some(locked) = lock_for_claim(scope, target, &raw).await? else {
+						contended_skips += 1;
+						continue;
+					};
+					if let Some(owned) =
+						scope.repair_lease(&locked.metadata, token, seconds).await?
+					{
+						let reason = format!(
+							"This step was taken over from its worker {limit} times in a row because the worker stopped, stalled or was cut off from the database, so Aidash stopped retrying it."
+						);
+						scope
+							.crash_loop(
+								&owned,
+								token,
+								&state,
+								&reason,
+								node,
+								run.recovery.lease_recoveries - 1,
+							)
+							.await?;
+						metrics::counter!("aidash_worker_crash_loop_failures_total").increment(1);
+					} else {
+						contended_skips += 1;
+					}
+					continue;
+				}
+				// The first recovery marks the step for isolation. Later ones were
+				// charged when their Isolated Step acquired the gate, so a Run that
+				// only waited behind another Isolated Step is not charged again.
+				run.recovery.lease_recoveries = run.recovery.lease_recoveries.max(1);
+			}
+			if lock_for_claim(scope, target, &raw).await?.is_none() {
+				contended_skips += 1;
+				continue;
+			}
+			if let Some(claimed) = scope.lease(&run, token, seconds, node).await? {
+				if claimed.recovery.lease_recoveries > 0 {
+					tracing::warn!(run_id = %claimed.id, lease_recoveries = claimed.recovery.lease_recoveries, isolated = true, worker_pid = std::process::id(), "lease recovered; next step will run isolated");
+				}
+				return Ok(Some(claimed));
+			}
+			contended_skips += 1;
+		}
+		if !fresh {
+			*cursor = None;
+			return Ok(None);
+		}
+		if !more {
+			*cursor = None;
+			return Ok(None);
+		}
+		// Probe one extra page of future waits per pass. A further full
+		// idle page retains the cursor for the next paced recovery.
+		if contended_skips == 0 {
+			if !future_wait || looked_ahead {
+				return Ok(None);
+			}
+			looked_ahead = true;
 		}
 	}
-	if !more {
-		*cursor = None;
-	}
-	Ok(None)
 }
 
 pub enum Handoff {

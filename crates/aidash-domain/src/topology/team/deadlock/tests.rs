@@ -171,6 +171,7 @@ mod card_wide {
 		ConductorRequestKind, ConductorSeat, ItemScope, JournalLink, LedgerCommand, OpenRequest,
 		Reply, RequestOrigin,
 	};
+	use crate::external_agent::ProfileHoldKind;
 	use crate::run_state::{HumanWaitKind, TimerWaitKind};
 	use crate::topology::work_queue::execution::ItemSource;
 	use chrono::{TimeZone, Utc};
@@ -406,14 +407,52 @@ mod card_wide {
 		for key in ["team", "item", "person"] {
 			assert_eq!(edge(node(key), WaitNode::Conductor), 1, "{key}");
 		}
-		assert!(!graph.edges().iter().any(|e| e.blocker == node("answered")));
-		assert_eq!(graph.edges().len(), 5);
+		// A decided reply still on its way is the host's, not the Conductor's.
+		assert_eq!(edge(scoped(FIRST, "b"), node("answered")), 1);
+		assert_eq!(edge(node("answered"), WaitNode::Conductor), 0);
+		assert_eq!(
+			graph.owner(&node("answered")),
+			Some(&ProgressOwner::HostDelivery)
+		);
+		assert_eq!(graph.edges().len(), 6);
 		assert!(
 			graph
 				.edges()
 				.iter()
 				.all(|e| e.kind == WaitKind::EscalationDecision)
 		);
+	}
+
+	#[test]
+	fn an_open_request_is_ownerless_only_while_no_conductor_run_can_answer() {
+		let mut ledger = ConductorRequestLedger::new(
+			CARD,
+			ConductorSeat::Accepting {
+				run: Uuid::from_u128(0xc1),
+			},
+		);
+		ledger.apply(open("team", member(FIRST, "a"))).unwrap();
+		for (owner, reported) in [
+			(ProgressOwner::Runnable, false),
+			(ProgressOwner::HumanProtectedStop, false),
+			(ProgressOwner::Missing, true),
+		] {
+			let mut graph = WaitGraph::default();
+			graph.register_node(
+				scoped(FIRST, "a"),
+				ProgressOwner::Resolver(WaitResolverSummary::AwaitingConductorDecision),
+			);
+			graph.register_node(WaitNode::Conductor, owner.clone());
+			graph.add_conductor_requests(&ledger);
+			assert_eq!(
+				!graph.find_unresolvable_waits().is_empty(),
+				reported,
+				"{owner:?}"
+			);
+			// A Conductor about to sleep never counts as its own proof.
+			let gaps = graph.find_unresolvable_for_conductor_wait(&[scoped(FIRST, "a")]);
+			assert_eq!(gaps.missing_progress[0].gap, ProgressGap::ConductorOnly);
+		}
 	}
 
 	#[test]
@@ -507,8 +546,14 @@ mod card_wide {
 				intervention: intervention::Kind::ManualPause,
 			}),
 			ProgressOwner::Resolver(WaitResolverSummary::TenantDeletion),
+			ProgressOwner::Resolver(WaitResolverSummary::ProfileHold {
+				hold: ProfileHoldKind::SignIn,
+			}),
+			ProgressOwner::Resolver(WaitResolverSummary::ProfileHold {
+				hold: ProfileHoldKind::AllowanceOutage,
+			}),
 			ProgressOwner::Resolver(WaitResolverSummary::CardSettle),
-			ProgressOwner::Resolver(WaitResolverSummary::PendingConductorDelivery),
+			ProgressOwner::HostDelivery,
 			ProgressOwner::Resolver(WaitResolverSummary::DutyObservation { wake_at: at() }),
 		];
 		for owner in proofs {
@@ -531,6 +576,10 @@ mod card_wide {
 					wake_at: at(),
 					team_wait: false,
 				}),
+				ProgressGap::NoIndependentProof,
+			),
+			(
+				ProgressOwner::Resolver(WaitResolverSummary::PendingConductorDelivery),
 				ProgressGap::NoIndependentProof,
 			),
 			(
@@ -603,6 +652,10 @@ mod card_wide {
 		for (branch, gap) in [
 			(None, ProgressGap::UnregisteredLeaf),
 			(Some(ProgressOwner::Missing), ProgressGap::MissingOwner),
+			(
+				Some(ProgressOwner::Terminal),
+				ProgressGap::NoIndependentProof,
+			),
 			(
 				Some(ProgressOwner::ConductorDispatch),
 				ProgressGap::ConductorOnly,

@@ -144,7 +144,11 @@ impl ConductorWaitIntent {
 			ToolContinuation::AwaitSingleHandoff { .. } => {
 				Some(abandon(AbandoningWait::HandoffWait))
 			}
-			ToolContinuation::AwaitTeam(_) => Some(abandon(AbandoningWait::TeamWait)),
+			// A Participant's wait; were a Conductor to reach it, it would leave
+			// the Card's work like a team wait.
+			ToolContinuation::AwaitTeam(_) | ToolContinuation::AwaitConductorRequest { .. } => {
+				Some(abandon(AbandoningWait::TeamWait))
+			}
 		}
 	}
 }

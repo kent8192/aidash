@@ -12,6 +12,7 @@ use crate::{
 		ConductorRequestId, ConductorRequestKind, ConductorRequestLedger, ConductorSeat,
 		JournalLink, LedgerCommand, OpenRequest, Reply, RequestOrigin,
 	},
+	external_agent::ProfileHoldKind,
 	intervention,
 	run_state::{
 		HumanWaitKind, IdentityAutoRecoveryKind, PauseOwner, TimerWaitKind, WaitResolverSummary,
@@ -83,6 +84,7 @@ enum Owner {
 	Outage,
 	Retry,
 	Allowance,
+	ProfileHold,
 	Intervention,
 	AutoRecovery,
 	Deletion,
@@ -102,7 +104,7 @@ enum Owner {
 	Missing,
 }
 
-const OWNERS: [Owner; 25] = [
+const OWNERS: [Owner; 26] = [
 	Owner::Runnable,
 	Owner::Dispatch,
 	Owner::Human,
@@ -111,6 +113,7 @@ const OWNERS: [Owner; 25] = [
 	Owner::Outage,
 	Owner::Retry,
 	Owner::Allowance,
+	Owner::ProfileHold,
 	Owner::Intervention,
 	Owner::AutoRecovery,
 	Owner::Deletion,
@@ -168,8 +171,8 @@ struct Model {
 /// How an owner stands while the Conductor sleeps, from ADR 0240 §6: proofs
 /// are Runnable, the external resolvers and an explicit Duty observation;
 /// stops settle on their own; generic watches and queue waits only follow
-/// what they wait on; a dispatch seat or a pending decision needs the
-/// Conductor.
+/// what they wait on, and so does a Run's own claim that a reply is coming; a
+/// dispatch seat or a pending decision needs the Conductor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Class {
 	Proves,
@@ -189,16 +192,19 @@ fn class(owner: Owner) -> Class {
 		| Owner::Outage
 		| Owner::Retry
 		| Owner::Allowance
+		| Owner::ProfileHold
 		| Owner::Intervention
 		| Owner::AutoRecovery
 		| Owner::Deletion
 		| Owner::Settle
-		| Owner::PendingDelivery
 		| Owner::Duty => Class::Proves,
 		Owner::ProtectedStop | Owner::BusyRetry | Owner::RunEndConfirm => Class::Settles,
-		Owner::TaskWatch | Owner::PlanWatch | Owner::QueueWait | Owner::Unbound | Owner::Remote => {
-			Class::Follows
-		}
+		Owner::TaskWatch
+		| Owner::PlanWatch
+		| Owner::PendingDelivery
+		| Owner::QueueWait
+		| Owner::Unbound
+		| Owner::Remote => Class::Follows,
 		Owner::Dispatch | Owner::AwaitingDecision => Class::ConductorOnly,
 		Owner::Terminal => Class::Done,
 		Owner::Missing => Class::Lost,
@@ -214,7 +220,8 @@ enum Liveness {
 
 struct Oracle<'m> {
 	model: &'m Model,
-	/// Work edges plus the escalation of every open request.
+	/// Work edges plus every open request's escalation and every decided
+	/// request's reply, which this test never lets anyone read.
 	edges: Vec<(Key, Key, Option<WorkKind>)>,
 	memo: BTreeMap<Key, Liveness>,
 }
@@ -227,11 +234,11 @@ impl<'m> Oracle<'m> {
 			.map(|&(waiter, blocker, kind)| (waiter, blocker, Some(kind)))
 			.collect();
 		for (index, (seat, open)) in model.requests.iter().enumerate() {
+			let request = Key::Request(u8::try_from(index).unwrap());
+			if let Some(seat) = seat {
+				edges.push((*seat, request, None));
+			}
 			if *open {
-				let request = Key::Request(u8::try_from(index).unwrap());
-				if let Some(seat) = seat {
-					edges.push((*seat, request, None));
-				}
 				edges.push((request, Key::Conductor, None));
 			}
 		}
@@ -245,7 +252,12 @@ impl<'m> Oracle<'m> {
 	fn class_of(&self, key: Key) -> Class {
 		match key {
 			Key::Conductor => Class::ConductorOnly,
-			Key::Ask { .. } | Key::Request(_) => Class::Follows,
+			Key::Ask { .. } => Class::Follows,
+			// The host delivers a Participant's decided reply by itself.
+			Key::Request(index) => match self.model.requests.get(usize::from(index)) {
+				Some((Some(_), false)) => Class::Proves,
+				_ => Class::Follows,
+			},
 			_ => self
 				.model
 				.owners
@@ -265,16 +277,22 @@ impl<'m> Oracle<'m> {
 			Class::ConductorOnly | Class::Lost => Liveness::Dead,
 			Class::Proves | Class::Follows if stack.contains(&key) => return Liveness::Dead,
 			own @ (Class::Proves | Class::Follows) => {
-				let blockers: Vec<Key> = self
+				let blockers: Vec<(Key, Option<WorkKind>)> = self
 					.edges
 					.iter()
 					.filter(|edge| edge.0 == key)
-					.map(|edge| edge.1)
+					.map(|edge| (edge.1, edge.2))
 					.collect();
 				stack.push(key);
 				let found: Vec<Liveness> = blockers
 					.into_iter()
-					.map(|blocker| self.liveness(blocker, stack))
+					.map(
+						|(blocker, kind)| match (self.liveness(blocker, stack), kind) {
+							// A Join branch that ended never delivers its piece.
+							(Liveness::Done, Some(WorkKind::Join)) => Liveness::Dead,
+							(found, _) => found,
+						},
+					)
 					.collect();
 				stack.pop();
 				if found.contains(&Liveness::Dead) {
@@ -372,7 +390,7 @@ fn oracle(model: &Model, awaits: Option<&[Key]>) -> Verdict {
 		.collect();
 	let mut dead_joins = BTreeSet::new();
 	for (waiter, blocker, kind) in model.edges.clone() {
-		if kind == WorkKind::Join && oracle.liveness(blocker, &mut Vec::new()) == Liveness::Dead {
+		if kind == WorkKind::Join && oracle.liveness(blocker, &mut Vec::new()) != Liveness::Live {
 			dead_joins.insert((waiter, blocker));
 		}
 	}
@@ -471,6 +489,9 @@ fn progress_owner(owner: Owner) -> ProgressOwner {
 		Owner::Outage => timer(TimerWaitKind::Outage),
 		Owner::Retry => timer(TimerWaitKind::Retry),
 		Owner::Allowance => timer(TimerWaitKind::ExternalAgentAllowance),
+		Owner::ProfileHold => resolver(Summary::ProfileHold {
+			hold: ProfileHoldKind::SignIn,
+		}),
 		Owner::Intervention => resolver(Summary::Intervention {
 			intervention: intervention::Kind::ManualPause,
 		}),

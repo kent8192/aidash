@@ -4,7 +4,10 @@
 //! delegates every state, retry, wait, and diagnostic transition to
 //! `aidash_domain::run_state::machine` (ADR 0226 §3).
 use aidash_application::{
-	Result, authorization::refusal_note, ports::ExecutionRecoveryStore, recovery::ExecutionFailure,
+	Result,
+	authorization::refusal_note,
+	ports::ExecutionRecoveryStore,
+	recovery::{ExecutionFailure, StepFailure},
 };
 use aidash_domain::run_state::{
 	OutageCadence, OutageTracking, OutageWaitRequest, RetryKind, RunEvent, RunSlot,
@@ -12,6 +15,7 @@ use aidash_domain::run_state::{
 	WaitKind, machine,
 };
 use aidash_domain::semantic::{Failure as SemanticFailure, OUTAGE_RETRIES, PENDING_REPLAY_SECONDS};
+use aidash_domain::settlement::BoundaryFailure;
 use aidash_domain::{FailureTarget, Run, RunControl, RunPhase, RunState, WaitingState};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -125,12 +129,33 @@ fn stage(run: &Run) -> String {
 pub async fn recover(
 	store: &dyn ExecutionRecoveryStore,
 	token: Uuid,
-	failure: ExecutionFailure,
+	failure: impl Into<StepFailure>,
 	now: DateTime<Utc>,
 ) -> Result<bool> {
+	let StepFailure { failure, boundary } = failure.into();
 	let Some(mut current) = store.leased_run(token).await? else {
 		return Ok(false);
 	};
+	if current.control == RunControl::Cancelled {
+		// The cancel can commit while the step still runs. Nothing below may
+		// retry, wait or pause then: the Run gives its lease back and delivers
+		// the cancel now instead of when the lease expires (ADR 0123).
+		if current.state.failure_delivery() {
+			retry_failure_delivery(store, &mut current, token, &failure, now).await?;
+		} else {
+			enter_failure_delivery(
+				store,
+				&mut current,
+				token,
+				FailureTarget::Cancelled,
+				&failure,
+				boundary,
+				now,
+			)
+			.await?;
+		}
+		return Ok(false);
+	}
 	let attempts = current
 		.recovery
 		.retry
@@ -566,7 +591,6 @@ pub async fn recover(
 		ref message,
 		..
 	} = failure
-		&& current.control != RunControl::Cancelled
 		&& !current.state.failure_delivery()
 		&& store.work_queue_item(&current).await?
 	{
@@ -600,7 +624,6 @@ pub async fn recover(
 		retry_after,
 		ref message,
 	} = failure
-		&& current.control != RunControl::Cancelled
 		&& !current.state.failure_delivery()
 	{
 		let _ = track_outage_exhausted(&mut current, "Tool endpoint", now);
@@ -671,7 +694,7 @@ pub async fn recover(
 					.unwrap_or_else(|_| chrono::Duration::seconds(1)),
 				0,
 			),
-			_ => {
+			ExecutionFailure::DatabaseUnavailable => {
 				let waits = current
 					.recovery
 					.retry
@@ -680,6 +703,7 @@ pub async fn recover(
 					.saturating_add(1);
 				(database_wait_delay(waits, Uuid::new_v4().as_u128()), waits)
 			}
+			_ => (chrono::Duration::seconds(1), 0),
 		};
 		apply_and_save(
 			store,
@@ -703,18 +727,8 @@ pub async fn recover(
 		.await?;
 		return Ok(true);
 	} else if current.state.failure_delivery() {
-		apply_and_save(
-			store,
-			&mut current,
-			token,
-			StepObservation::FailureDeliveryRetried {
-				wake_at: now + chrono::Duration::seconds(5),
-				error: failure.message(),
-			},
-			now,
-		)
-		.await?;
-	} else if failure.retryable() && attempts <= 5 && current.control != RunControl::Cancelled {
+		retry_failure_delivery(store, &mut current, token, &failure, now).await?;
+	} else if failure.retryable() && attempts <= 5 {
 		let backoff = chrono::Duration::seconds(2_i64.pow(attempts));
 		let stated = match &failure {
 			ExecutionFailure::Throttle { retry_after, .. } => retry_after
@@ -743,11 +757,10 @@ pub async fn recover(
 		)
 		.await?;
 		return Ok(true);
-	} else if current.control != RunControl::Cancelled
-		&& !matches!(
-			failure,
-			ExecutionFailure::ProjectionRetired(_) | ExecutionFailure::TaskPodCapacityExhausted(_)
-		) && let Some(need) = aidash_application::connection_wait::failure_need(&current)
+	} else if !matches!(
+		failure,
+		ExecutionFailure::ProjectionRetired(_) | ExecutionFailure::TaskPodCapacityExhausted(_)
+	) && let Some(need) = aidash_application::connection_wait::failure_need(&current)
 		&& let Some(policy) = store.connection_wait_policy(&current).await?
 	{
 		let key = format!(
@@ -775,41 +788,87 @@ pub async fn recover(
 		)
 		.await?;
 	} else {
-		let target = if current.control == RunControl::Cancelled {
-			FailureTarget::Cancelled
-		} else if matches!(failure, ExecutionFailure::QueueLimit) {
+		let target = if matches!(failure, ExecutionFailure::QueueLimit) {
 			FailureTarget::QueueLimit
 		} else {
 			FailureTarget::Failed
 		};
-		let ending = match (&target, &failure) {
-			(FailureTarget::Cancelled, _) => TerminalKind::Cancelled,
-			(_, ExecutionFailure::Database(_)) => TerminalKind::DatabaseError,
-			_ => TerminalKind::HarnessFailure,
-		};
-		let ending_cause = match ending {
-			TerminalKind::Cancelled => TerminalCause::new(ending),
-			_ => TerminalCause::failed(ending, failure.message()),
-		};
-		let declared_cause = TerminalCause::declared(current.context.task_outcome.as_ref());
-		apply_and_save(
-			store,
-			&mut current,
-			token,
-			StepObservation::FailureDeliveryEntered {
-				target,
-				wake_at: now,
-				declared_cause,
-				ending_cause,
-				detail: failure.message(),
-			},
-			now,
-		)
-		.await?;
+		enter_failure_delivery(store, &mut current, token, target, &failure, boundary, now).await?;
 	}
 	Ok(false)
 }
 
+async fn retry_failure_delivery(
+	store: &dyn ExecutionRecoveryStore,
+	run: &mut Run,
+	token: Uuid,
+	failure: &ExecutionFailure,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	apply_and_save(
+		store,
+		run,
+		token,
+		StepObservation::FailureDeliveryRetried {
+			wake_at: now + chrono::Duration::seconds(5),
+			error: failure.message(),
+		},
+		now,
+	)
+	.await
+}
+
+async fn enter_failure_delivery(
+	store: &dyn ExecutionRecoveryStore,
+	run: &mut Run,
+	token: Uuid,
+	target: FailureTarget,
+	failure: &ExecutionFailure,
+	boundary: BoundaryFailure,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	// A could_not the Agent declared before this failure stays the cause, even
+	// if the save that would have recorded it is what failed.
+	let declared_cause = TerminalCause::declared(run.context.task_outcome.as_ref());
+	let mut causes = run.causes.clone();
+	if let Some(declared) = declared_cause.clone() {
+		causes.end(declared);
+	}
+	let target = if causes.ended_by() == Some(TerminalKind::CouldNot) {
+		FailureTarget::Failed
+	} else {
+		target
+	};
+	let ending_cause = match (&target, failure) {
+		(FailureTarget::Cancelled, _) => TerminalCause::new(TerminalKind::Cancelled),
+		(_, ExecutionFailure::Database(_)) => {
+			TerminalCause::failed(TerminalKind::DatabaseError, failure.message())
+				.from_boundary(boundary)
+		}
+		_ => TerminalCause::failed(TerminalKind::HarnessFailure, failure.message())
+			.from_boundary(boundary),
+	};
+	apply_and_save(
+		store,
+		run,
+		token,
+		StepObservation::FailureDeliveryEntered {
+			target,
+			wake_at: now,
+			declared_cause,
+			ending_cause,
+			detail: failure.message(),
+		},
+		now,
+	)
+	.await
+}
+
+/// The delay before the `waits`-th consecutive retry that waits for the
+/// database: 1, 2, 4, 8, 16 and then 30 seconds, each scaled by a factor
+/// between 0.5 and 1 drawn from `entropy`, so Runs that met the same busy
+/// rows do not all return together (#1847). No wait is longer than its
+/// step.
 fn database_wait_delay(waits: u32, entropy: u128) -> chrono::Duration {
 	const SECONDS: [i64; 6] = [1, 2, 4, 8, 16, 30];
 	let step = (waits.max(1) - 1).min(SECONDS.len() as u32 - 1) as usize;

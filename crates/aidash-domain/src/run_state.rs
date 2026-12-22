@@ -25,7 +25,7 @@ pub mod machine;
 pub use machine::{
 	CardHandoffRequest, ControlEffect, EventPayload, InferenceCloseEffect, InterventionEffect,
 	LeaseEffect, OutageWaitRequest, RetryKind, RunEffects, RunEvent, RunEventKind, RunSlot,
-	RunTransition, StepObservation, TaskWaitCause, TaskWaitEntry, next,
+	RunTransition, StepObservation, TaskWaitCause, TaskWaitEntry, keep_safety_stop, next,
 };
 mod placement;
 pub use placement::PlacementWait;
@@ -211,20 +211,43 @@ impl ToolCallState {
 	) -> ThinkingState {
 		context.media_inferred_seq = self.media_inferred_seq_before_response;
 		*observed = self.observed_input_seq_before_response;
-		let mut selected_media = Vec::new();
-		for value in self
+		// A fresh read can select the same immutable bytes at a new history
+		// position. Only the latest matching Tool read can still be pending.
+		let latest_read = |selection: &ModelMedia| {
+			context.history.iter().rev().find_map(|entry| {
+				let crate::context::ContextEvent::Tool {
+					media: Some(reference),
+					..
+				} = &entry.event
+				else {
+					return None;
+				};
+				reference
+					.selection
+					.same_source(selection)
+					.then_some(entry.seq)
+			})
+		};
+		// Only legacy deliveries without an anchor need explicit replay.
+		let legacy = self
 			.inferred_selected_media
 			.iter()
-			.filter(|selection| {
-				// Older Runs may have no history anchor for the first delivery.
-				!context.history.iter().any(|entry| {
-					matches!(&entry.event, crate::context::ContextEvent::Tool { media: Some(reference), .. }
-						if reference.selection.same_source(selection))
-				})
-			})
-			.chain(&self.deferred_selected_media)
+			.filter(|item| latest_read(item).is_none());
+		let pending = self
+			.deferred_selected_media
+			.iter()
 			.chain(&self.selected_media)
-		{
+			.filter(|item| {
+				latest_read(item).is_none_or(|seq| {
+					!context
+						.media_replay
+						.omitted
+						.iter()
+						.any(|(key, _)| key.seq == seq)
+				})
+			});
+		let mut selected_media = Vec::new();
+		for value in legacy.chain(pending) {
 			if !selected_media.contains(value) {
 				selected_media.push(value.clone());
 			}
@@ -349,6 +372,15 @@ pub enum WaitingState {
 		resets_at: Option<DateTime<Utc>>,
 		resume: Box<ToolCallState>,
 	},
+	/// The turn in `resume` was proven never sent and waits for a hold the
+	/// Profile Coordinator owns (ADR 0252 §6). No timer ends it: the Run wakes
+	/// when its own subscription to this hold generation is resolved.
+	ProfileHold {
+		hold_id: Uuid,
+		hold_generation: u64,
+		hold: crate::external_agent::ProfileHoldKind,
+		resume: Box<ToolCallState>,
+	},
 	Dependencies {
 		wake_at: DateTime<Utc>,
 		resume: ReadyState,
@@ -405,6 +437,7 @@ impl WaitingState {
 			Self::TaskWait { .. } => "task_wait",
 			Self::Operation { .. } => "operation",
 			Self::ExternalAgentAllowance { .. } => "external_agent_allowance",
+			Self::ProfileHold { .. } => "profile_hold",
 			Self::Dependencies { .. } => "dependencies",
 			Self::Timer { .. } => "timer",
 			Self::Human { .. } => "human",
@@ -571,6 +604,7 @@ impl RunState {
 			Self::Waiting(s) => match s.as_ref() {
 				WaitingState::Approval { resume, .. }
 				| WaitingState::ExternalAgentAllowance { resume, .. }
+				| WaitingState::ProfileHold { resume, .. }
 				| WaitingState::Reconciliation { resume, .. } => check(resume),
 				WaitingState::Timer {
 					resume: ResumeState::ToolCall(s),
@@ -628,6 +662,27 @@ impl HomePollBackoff {
 	}
 }
 
+/// A retry pause is actionable by a person who passes the Run's ordinary
+/// Resume authorization. Recording this resolver grants no authority.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextRetryResolver {
+	AuthorizedResume,
+}
+
+/// Private detail of the open context retry Intervention. Resume clears this
+/// marker but preserves the rejected request history and pinned retry limit.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContextRetryIntervention {
+	pub id: Uuid,
+	pub resolver: ContextRetryResolver,
+	pub rejection_class: String,
+	/// Includes the first rejection, before any retry was used.
+	pub attempts_used: usize,
+	pub retry_limit: u8,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RecoveryState {
@@ -662,10 +717,23 @@ pub struct RecoveryState {
 	pub handoff_task: Option<uuid::Uuid>,
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub team_wait: bool,
+	/// The Conductor Request this Participant waits on (ADR 0240 §2). Its Task
+	/// Wait resumes only once the reply reached this Run.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub conductor_request: Option<crate::conductor_request::ConductorRequestGate>,
+	/// The Conductor's consecutive refused turn ends over the same open
+	/// Conductor Requests (ADR 0240 §6).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub conductor_refusals: Option<crate::conductor_request::ConductorRefusals>,
 	/// The Conductor was told once that Task Plan Tasks have not started. A tool call
 	/// resets it; a second tool-less turn end then reaches the Goal judge.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub plan_not_started_told: bool,
+	/// A provider saw this Run's Skill source envelopes without their integrity pins
+	/// (#2014). Kept for the rest of the Run, so a Worker that renders them pinned
+	/// never resumes it (ADR 0203 rollback boundary).
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub public_skill_rendering: bool,
 	/// A new delivery or movement of held work starts a new notice count.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub held_work_revision: Option<u64>,
@@ -691,6 +759,8 @@ pub struct RecoveryState {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub context_reason: Option<crate::context::recovery::Failure>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub context_retry_intervention: Option<ContextRetryIntervention>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub summary_exhaustion: Option<crate::context::recovery::SummaryExhaustion>,
 	/// One person-authorized dispatch, fenced by the consumption count.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -705,7 +775,9 @@ pub struct RecoveryState {
 	/// resume; people never read it, only whether they may decline.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub paused_call: Option<PausedCall>,
-	/// Unassigned Tasks this Run abandoned before it could finish.
+	/// Unassigned Tasks this attempt abandoned before it could finish, as people
+	/// see them on the Run. The Home's own rows decide what the settlement and
+	/// the published answer name (#1952).
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub early_abandoned_tasks: Vec<crate::unassigned::UnassignedTask>,
 	/// Calls a person declined, kept until the worker has answered them. Separate from
@@ -824,6 +896,25 @@ pub struct RepeatedRefusal {
 }
 
 impl RecoveryState {
+	/// A team and a pending handoff share one event cursor. Both must be
+	/// visible before it advances. An empty team still watches Duty events.
+	pub fn watched_tasks(&self) -> Option<std::borrow::Cow<'_, [Uuid]>> {
+		use std::borrow::Cow;
+		if !self.team_wait {
+			return self
+				.handoff_task
+				.as_ref()
+				.map(|id| Cow::Borrowed(std::slice::from_ref(id)));
+		}
+		let mut tasks = Cow::Borrowed(self.team_tasks.as_slice());
+		if let Some(child) = self.handoff_task
+			&& !tasks.contains(&child)
+		{
+			tasks.to_mut().push(child);
+		}
+		Some(tasks)
+	}
+
 	/// Observe a refusal classified by the tool adapter, before projecting it into model output.
 	pub fn record_agent_refusal(
 		&mut self,
@@ -1047,6 +1138,7 @@ impl Run {
 			RunState::Waiting(wait) => match wait.as_ref() {
 				WaitingState::Approval { resume, .. }
 				| WaitingState::ExternalAgentAllowance { resume, .. }
+				| WaitingState::ProfileHold { resume, .. }
 				| WaitingState::Reconciliation { resume, .. } => resume.included_input_seq,
 				WaitingState::Human {
 					resume: ResumeState::ToolCall(s),

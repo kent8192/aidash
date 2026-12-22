@@ -8,7 +8,7 @@ export KUBECONFIG="$state/private/kubeconfig"
 group=${cluster//-/_}
 image="docker.io/library/aidash-pod-base:$cluster"
 docker buildx build --target pod-base --load --provenance=false --metadata-file "$state/helper.json" \
-  -t "$image" -f runner/control.Dockerfile runner
+  -t "$image" -f runner/control.Dockerfile .
 digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$state/helper.json")
 helper="docker.io/library/aidash-pod-base@$digest"
 kind load docker-image --name "$cluster" "$image"
@@ -64,8 +64,10 @@ storageClasses:
 VALUES
 
 # Admission only needs a reachable TCP peer matching the gateway selector.
+# pod-base is a scratch Rust image without Python, so reuse the loaded sandbox image.
 kubectl create namespace aidash-ci-egress
-kubectl -n aidash-ci-egress run gateway --image="$helper" --image-pull-policy=Never \
+gateway_image=$(jq -er '.runner.image' "$state/private/profile.json")
+kubectl -n aidash-ci-egress run gateway --image="$gateway_image" --image-pull-policy=Never \
   --labels=app=gateway --command -- python3 -I -m http.server 8080 --directory /tmp
 kubectl -n aidash-ci-egress expose pod gateway --port=8080
 kubectl -n aidash-ci-egress wait --for=condition=Ready pod/gateway --timeout=120s
@@ -73,7 +75,7 @@ address=$(kubectl -n aidash-ci-egress get svc gateway -o jsonpath='{.spec.cluste
 kubectl label namespace aidash-sandbox pod-security.kubernetes.io/enforce=privileged --overwrite
 jq -e --arg node "$node" --arg helper "$helper" --arg endpoint "http://$address:8080" \
   --argjson absent "${AIDASH_KIND_METADATA_SERVER_ABSENT:-false}" \
-  'select(.cache_node == $node and (.cache_command | type == "array" and length > 0))
-  | . + {enabled:true,helper_image:$helper,storage_class:"aidash-ci-scratch",proxy_endpoint:$endpoint,
+  'select(.cache_node == $node and (.node_cache | type == "string" and length > 0))
+  | . + {enabled:true,helper_image:$helper,helper_base_abi:"rust",storage_class:"aidash-ci-scratch",proxy_endpoint:$endpoint,
     proxy_namespace:"aidash-ci-egress",proxy_selector:{app:"gateway"},metadata_server_absent:$absent,
     allow_docker:false}' "$state/private/execution-pod-cache.json" > "$state/private/execution-pods.json"
