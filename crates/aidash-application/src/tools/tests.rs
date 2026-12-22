@@ -889,8 +889,8 @@ fn playbook_read_and_goal_propose_accept_implicit_latest_and_exact_versions() {
 #[tokio::test]
 async fn each_conductor_invokes_only_its_published_selection_tools(mut fixture: Fixture) {
 	use aidash_domain::tool::conductor::{
-		ASK_VERIFICATION_VERSION, DISCOVERY_VERSION, ID, PLAYBOOK_VERSION, REGISTRY_VERSION,
-		VERSION, WORK_QUEUE_ITEMS_VERSION,
+		ASK_VERIFICATION_VERSION, DISCOVERY_VERSION, ID, PLAYBOOK_VERSION, READING_VERSION,
+		REGISTRY_VERSION, VERSION, WORK_QUEUE_ITEMS_VERSION,
 	};
 	fixture.run.agent_id = ID.into();
 	let tools = builtins();
@@ -944,6 +944,19 @@ async fn each_conductor_invokes_only_its_published_selection_tools(mut fixture: 
 		(VERSION, "goal_propose", saved, false),
 		(VERSION, "goal_propose", implicit, true),
 		(VERSION, "playbook_read", json!({"id":"review"}), true),
+		// Only the current Conductor answers Conductor Requests (ADR 0240).
+		(
+			VERSION,
+			"request_reply",
+			json!({"request_id":"creq-0","message":"Yes."}),
+			true,
+		),
+		(
+			READING_VERSION,
+			"request_reply",
+			json!({"request_id":"creq-0","message":"Yes."}),
+			false,
+		),
 	] {
 		fixture.run.agent_version = version.into();
 		let context = ToolContext {
@@ -965,7 +978,7 @@ async fn each_conductor_invokes_only_its_published_selection_tools(mut fixture: 
 			);
 		}
 	}
-	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["conduct"; 9]);
+	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["conduct"; 10]);
 }
 
 #[test]

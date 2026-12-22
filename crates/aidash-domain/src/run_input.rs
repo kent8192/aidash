@@ -11,6 +11,11 @@ pub const NODE_QUESTION_PREFIX: &str = "node-handoff-question:";
 
 /// A team notice wakes a waiting receiver. Context is read on its next working turn.
 pub const TEAM_NOTICE_PREFIX: &str = "team-notice:";
+/// A Conductor Request's resolution delivered to the requesting Participant
+/// (ADR 0240 §2): the only input that wakes a Run gated on its request.
+pub const CONDUCTOR_REPLY_PREFIX: &str = "team-notice:conductor-reply:";
+/// A Conductor Request opened on the Card, waking its Conductor (ADR 0240 §1).
+pub const CONDUCTOR_REQUEST_PREFIX: &str = "team-notice:conductor-request:";
 pub const TEAM_CONTEXT_PREFIX: &str = "team-context:";
 /// The published message of a file exchange on a Topology Thread.
 pub const TEAM_FILE_EXCHANGE_SUFFIX: &str = ":exchange-files";
@@ -93,6 +98,18 @@ pub const BACKGROUND_EXIT_PREFIX: &str = "background_exit:";
 pub enum InputWakeFilter {
 	Any,
 	TeamOrHandoff,
+	/// Only a Conductor reply wakes a Participant gated on its Conductor
+	/// Request; other inputs wait unread until it resumes (ADR 0240 §2).
+	ConductorReply,
+}
+impl InputWakeFilter {
+	/// Whether an input with idempotency key `key` wakes a wait using this filter.
+	pub fn admits(self, key: &str) -> bool {
+		match self {
+			Self::ConductorReply => key.starts_with(CONDUCTOR_REPLY_PREFIX),
+			_ => RunInputKind::classify(key).wakes(self),
+		}
+	}
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunInputKind {
@@ -119,7 +136,13 @@ impl RunInputKind {
 	pub fn is_data(self) -> bool {
 		self != Self::Instruction
 	}
+	/// Whether every input of this kind wakes `filter`. A Conductor reply
+	/// filter admits only one key prefix, never a whole kind.
 	pub fn wakes(self, filter: InputWakeFilter) -> bool {
-		filter == InputWakeFilter::Any || self != Self::Passive
+		match filter {
+			InputWakeFilter::Any => true,
+			InputWakeFilter::TeamOrHandoff => self != Self::Passive,
+			InputWakeFilter::ConductorReply => false,
+		}
 	}
 }

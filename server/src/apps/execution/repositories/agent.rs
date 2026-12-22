@@ -414,6 +414,37 @@ impl ExecutionStore for RunStore {
 		.map(|_| ())
 		.map_err(Into::into)
 	}
+	async fn save_gated_wait(
+		&self,
+		run: &mut Run,
+		token: Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+		gate: WaitGate,
+	) -> Result<GatedSave> {
+		crate::database::contention::operation(
+			"save_gated_wait",
+			Store::save_gated_wait(&self.store, &self.scope, run, token, event, gate),
+		)
+		.await
+		.map_err(Into::into)
+	}
+	async fn conductor_reply(
+		&self,
+		run: &Run,
+		request: aidash_domain::conductor_request::ConductorRequestId,
+	) -> Result<ConductorReplyGate> {
+		Store::conductor_reply(&self.store, &self.scope, run, request)
+			.await
+			.map_err(Into::into)
+	}
+	async fn conductor_completion_gate(
+		&self,
+		run: &Run,
+	) -> Result<Option<Box<aidash_domain::conductor_wait::ConductorWaitDenial>>> {
+		Store::conductor_completion_gate(&self.store, &self.scope, run)
+			.await
+			.map_err(Into::into)
+	}
 	async fn closing_prefix_enabled(&self, run: &Run) -> Result<bool> {
 		Ok(crate::apps::knowledge::repositories::closing_prefixes::enabled(self, run.id).await?)
 	}

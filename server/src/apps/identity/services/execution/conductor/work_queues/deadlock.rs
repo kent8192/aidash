@@ -252,7 +252,6 @@ pub(super) fn detect_runtime_cycles(state: &Saved) -> Vec<(String, BTreeSet<(Str
 /// stop retains its work and asks even when normal scheduling has stopped.
 /// Nodes of a Subnode are qualified with it, so the graphs of a Card's
 /// Subnodes merge into one ([`build_card_liveness_wait_graph`]).
-#[allow(dead_code)] // Phase 3 Card Writer / 30s reconcile sweep entry point (ADR 0227 §5).
 pub(super) fn build_liveness_wait_graph(
 	state: &Saved,
 	run_owners: &BTreeMap<Uuid, ProgressOwner>,
@@ -392,8 +391,7 @@ pub(super) fn build_liveness_wait_graph(
 /// The Card-wide liveness graph: every Subnode's qualified graph in one, so
 /// same-named Participants and Queues of different Subnodes never merge and
 /// a Conductor wait is judged against the whole Card (ADR 0240 §6).
-#[allow(dead_code)] // Phase 3 Card Writer / 30s reconcile sweep entry point (ADR 0227 §5).
-pub(super) fn build_card_liveness_wait_graph<'a>(
+pub(crate) fn build_card_liveness_wait_graph<'a>(
 	subnodes: impl IntoIterator<Item = &'a Saved>,
 	run_owners: &BTreeMap<Uuid, ProgressOwner>,
 ) -> WaitGraph {

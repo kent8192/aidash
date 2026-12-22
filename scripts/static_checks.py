@@ -1050,6 +1050,43 @@ def check_host_receipt_continuations(root):
     return errors
 
 
+WORK_QUEUE_REQUEST_OP = re.compile(r'"(?:topology_request|conductor_ask)"')
+WORK_QUEUE_REQUEST_BYPASS = re.compile(
+    r"\b(?:notify_run_caused|notify_run|deliver_notice_in|deliver_notice|deliver_local"
+    r"|publish_message|RunInput::\w+)\s*\("
+)
+WORK_QUEUE_REQUEST_INTAKE = "intake::participant_request("
+
+
+def check_work_queue_request_intake(root):
+    """Work Queue item requests reach the Conductor only through the shared intake (ADR 0240 §1).
+
+    A Work Queue `topology_request` once sent an untyped notice straight to the
+    Conductor: no Subnode Journal route, no Card ledger request, and nothing
+    ever woke the asking item Participant (defect #1). Every Work Queue branch
+    that handles `topology_request` or `conductor_ask` must call
+    `requests::intake::participant_request` before any direct notice or inbox
+    write.
+    """
+    errors = []
+    for rel, cleaned in _conductor_production_sources(root):
+        if rel != "work_queues.rs" and not rel.startswith("work_queues/"):
+            continue
+        for match in WORK_QUEUE_REQUEST_OP.finditer(cleaned):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            open_brace = cleaned.find("{", match.end())
+            body = cleaned[open_brace : _closing_brace(cleaned, open_brace)] if open_brace != -1 else ""
+            intake = body.find(WORK_QUEUE_REQUEST_INTAKE)
+            bypass = WORK_QUEUE_REQUEST_BYPASS.search(body)
+            if intake == -1 or (bypass is not None and bypass.start() < intake):
+                errors.append(
+                    f"{CONDUCTOR_DIR}/{rel}:{line}: route Work Queue {match.group()} through "
+                    "requests::intake::participant_request (Subnode Journal + Card Writer), never a "
+                    "direct Conductor notice (ADR 0240 §1)"
+                )
+    return errors
+
+
 def check_conductor_task_sql(root):
     """Task status under conductor/ must not be updated via raw SQL or SeaQuery (#1732)."""
     errors = []
@@ -2212,8 +2249,7 @@ CHECKS = {
     "conductor-task-sql": check_conductor_task_sql,
     "conductor-effect-applier": check_conductor_effect_applier,
     "host-receipt-continuations": check_host_receipt_continuations,
-
-
+    "work-queue-request-intake": check_work_queue_request_intake,
     "journal-replay": check_journal_replay,
     "provenance-projection": check_provenance_projection,
     "message-publish": check_message_publish,

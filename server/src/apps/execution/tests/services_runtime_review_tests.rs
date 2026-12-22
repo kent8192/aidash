@@ -131,6 +131,7 @@ async fn interruption_store(
 		silent_nodes: Default::default(),
 		role_prompts: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
 		keyed_asks: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+		conductor_requests: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
 		journal_cache: Default::default(),
 	}
 }

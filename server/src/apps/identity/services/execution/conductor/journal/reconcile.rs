@@ -153,7 +153,55 @@ pub(crate) async fn reconcile(f: &Federation) -> Result<()> {
 			tracing::warn!(%subnode, %error, "Subnode journal reconcile failed");
 		}
 	}
+	reconcile_cards(f, &scope).await?;
 	super::super::migration::nodes::reconcile(f, &scope).await
+}
+
+/// Cards one sweep visits at most; the rest wait for the next pass, oldest
+/// ledger change first.
+const CARD_SWEEP_LIMIT: u64 = 200;
+
+/// The Card-scoped half of the sweep (ADR 0240 §6): every Card whose
+/// Conductor Request ledger has an open request or owes a delivery, Root
+/// Task Plan proposals and Graph View requests included, which no Subnode
+/// sequence cursor reaches. Owed deliveries and wakes are retried; what stays
+/// stuck for a whole interval is logged as an error and counted in
+/// `aidash_wait_graph_stall_total`.
+async fn reconcile_cards(f: &Federation, deployment_scope: &TenancyScope) -> Result<()> {
+	use crate::apps::execution::models::ConductorRequestLedgerRow;
+	let cards = batch::transaction!(&f.store.pool, deployment_scope, async |tx| {
+		ConductorRequestLedgerRow::outstanding(&mut **tx, CARD_SWEEP_LIMIT).await
+	})
+	.await?;
+	for (card, tenant, updated_at) in cards {
+		let report = chrono::Utc::now() - updated_at
+			>= chrono::Duration::from_std(RECONCILE_INTERVAL).unwrap_or_default();
+		let result = async {
+			let scope = TenancyScope::tenant(&tenant)?;
+			batch::transaction!(&f.store.pool, &scope, async |tx| {
+				super::super::requests::sweep(&f.store, &mut **tx, card, report).await
+			})
+			.await
+		}
+		.await;
+		match result {
+			Ok(stalls) => {
+				for stall in stalls {
+					metrics::counter!("aidash_wait_graph_stall_total", "kind" => stall.kind)
+						.increment(1);
+					tracing::error!(
+						%card,
+						%tenant,
+						kind = stall.kind,
+						detail = %stall.detail,
+						"Card wait graph stalled"
+					);
+				}
+			}
+			Err(error) => tracing::warn!(%card, %error, "Card Conductor Request sweep failed"),
+		}
+	}
+	Ok(())
 }
 
 pub(crate) async fn reconcile_subnode(

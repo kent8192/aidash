@@ -18,6 +18,8 @@ use uuid::Uuid;
 
 // #1439: E2E coverage of conducted work, one file per topic. Each is a child
 // module so it reuses this harness (`super::Scenario`, `super::call`, ...).
+#[path = "conductor_e2e/conductor_requests.rs"]
+mod conductor_requests;
 #[path = "conductor_e2e/duty_handoff.rs"]
 mod duty_handoff;
 #[path = "conductor_e2e/playbook_authoring.rs"]

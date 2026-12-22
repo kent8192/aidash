@@ -490,6 +490,13 @@ pub fn infer_paused_kind(
 				.is_some_and(|refusal| refusal.count >= 3)
 			{
 				intervention::Kind::RepeatPause
+			} else if recovery
+				.conductor_refusals
+				.as_ref()
+				.is_some_and(|refusals| {
+					refusals.count >= crate::conductor_request::REFUSALS_BEFORE_INTERVENTION
+				}) {
+				intervention::Kind::ConductorRequestsUnresolved
 			} else {
 				intervention::Kind::BudgetStop
 			}

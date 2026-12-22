@@ -10,6 +10,13 @@ use reinhardt::query::{
 use uuid::Uuid;
 
 pub(crate) fn inputs(filter: InputWakeFilter) -> Condition {
+	if filter == InputWakeFilter::ConductorReply {
+		let literal = aidash_domain::run_input::CONDUCTOR_REPLY_PREFIX
+			.replace('\\', "\\\\")
+			.replace('%', "\\%")
+			.replace('_', "\\_");
+		return Condition::all().add(Expr::col("idempotency_key").like(format!("{literal}%")));
+	}
 	let mut condition = Condition::all();
 	for &(prefix, kind) in RunInputKind::PREFIXES {
 		if !kind.wakes(filter) {
@@ -71,9 +78,11 @@ pub(crate) fn matching(run: Uuid, after: i64, filter: &WaitFilter) -> SelectStat
 					reasons.add(Expr::col("reason").eq(format!("thread_task:{task}:{status}")));
 			}
 		}
-	} else {
+	} else if filter.wakes_on_events() {
 		reasons = reasons.add(Expr::col("reason").like(r"thread\_task:%"));
 	}
+	// A Participant gated on its Conductor Request wakes for its reply input
+	// only (ADR 0240 §2); no Thread Task change wakes it.
 	Query::select()
 		.from(Alias::new("run_activations"))
 		.and_where(Expr::col("run_id").eq(Expr::value(run)))
@@ -180,6 +189,16 @@ mod tests {
 			"{sql}"
 		);
 		assert!(!sql.contains("team-notice"));
+		let reply_sql = Query::select()
+			.expr(Expr::value(1))
+			.from(Alias::new("run_inputs"))
+			.cond_where(inputs(InputWakeFilter::ConductorReply))
+			.to_string(PostgresQueryBuilder);
+		assert!(
+			reply_sql.contains("LIKE 'team-notice:conductor-reply:%'"),
+			"{reply_sql}"
+		);
+		assert!(!reply_sql.contains("NOT LIKE"), "{reply_sql}");
 	}
 }
 
@@ -283,13 +302,15 @@ mod postgres {
 
 		let mut tx = store.pool.begin(&scope).await.unwrap();
 		let mut seq = 0;
-		for (key, data, wake) in [
-			("background_exit:a", true, false),
-			("backgroundXexit:b", false, true),
-			("team-context:c", true, false),
-			("team-notice:d", true, true),
-			("subnode-result:e", true, false),
-			("node-handoff-question:f", true, true),
+		for (key, data, wake, wakes_reply) in [
+			("background_exit:a", true, false, false),
+			("backgroundXexit:b", false, true, false),
+			("team-context:c", true, false, false),
+			("team-notice:d", true, true, false),
+			("team-notice:conductor-reply:r", true, true, true),
+			("unrelated", false, true, false),
+			("subnode-result:e", true, false, false),
+			("node-handoff-question:f", true, true, false),
 		] {
 			crate::database::native::query(
 				&Query::insert()
@@ -346,6 +367,14 @@ mod postgres {
 					.await
 					.unwrap(),
 				wake,
+				"{key}"
+			);
+			assert_eq!(
+				scheduler
+					.input_after(id, seq, InputWakeFilter::ConductorReply)
+					.await
+					.unwrap(),
+				wakes_reply,
 				"{key}"
 			);
 			assert!(

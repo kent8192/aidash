@@ -12,9 +12,18 @@ pub use continuation::{
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub enum WaitFilter {
-	TeamTasks { tasks: Vec<Uuid> },
-	HandoffTask { task: Uuid },
+	TeamTasks {
+		tasks: Vec<Uuid>,
+	},
+	HandoffTask {
+		task: Uuid,
+	},
 	ThreadActivity,
+	/// A Participant gated on its Conductor Request wakes only for the reply
+	/// (ADR 0240 §2); no Thread event wakes it.
+	ConductorReply {
+		request: crate::conductor_request::ConductorRequestId,
+	},
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -30,6 +39,10 @@ impl WaitFilter {
 	pub fn from_recovery(state: &RecoveryState) -> Self {
 		if let Some(page) = &state.wait_continuation {
 			page.filter.clone()
+		} else if let Some(gate) = &state.conductor_request {
+			Self::ConductorReply {
+				request: gate.request,
+			}
 		} else if state.team_wait {
 			Self::TeamTasks {
 				tasks: state.team_tasks.clone(),
@@ -43,12 +56,17 @@ impl WaitFilter {
 	pub fn inputs(&self) -> InputWakeFilter {
 		match self {
 			Self::ThreadActivity => InputWakeFilter::Any,
+			Self::ConductorReply { .. } => InputWakeFilter::ConductorReply,
 			_ => InputWakeFilter::TeamOrHandoff,
 		}
 	}
+	/// Whether Thread events can wake this wait at all.
+	pub fn wakes_on_events(&self) -> bool {
+		!matches!(self, Self::ConductorReply { .. })
+	}
 	pub fn tasks(&self) -> Option<&[Uuid]> {
 		match self {
-			Self::ThreadActivity => None,
+			Self::ThreadActivity | Self::ConductorReply { .. } => None,
 			Self::TeamTasks { tasks } => Some(tasks),
 			Self::HandoffTask { task } => Some(std::slice::from_ref(task)),
 		}

@@ -16,6 +16,7 @@ impl Change {
 			| ItemDispatched { .. }
 			| RunEnded { .. }
 			| Readmitted { .. }
+			| ItemMigrated { .. }
 			| JudgeLease { .. }
 			| JudgeFailed { .. }
 			| ItemParticipantBound { .. }

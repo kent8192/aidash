@@ -120,6 +120,45 @@ fn historical_conductor_declarations_keep_their_bytes() {
 	}
 }
 
+/// Every declaration served before Conductor Requests (ADR 0240, 7f1d1f8538)
+/// keeps its exact bytes: Agents pinned to Conductor 0.1.3 to 0.1.14 and
+/// their tool versions never see the new fields.
+#[test]
+fn declarations_before_conductor_requests_keep_their_bytes() {
+	use sha2::{Digest, Sha256};
+
+	let validation = DefinitionValidation::new(Arc::new(Contracts));
+	let actual: BTreeMap<String, String> = pinned_declarations(&validation, NODE)
+		.unwrap()
+		.map(|entry| {
+			let bytes = serde_json::to_vec(&entry).unwrap();
+			(
+				format!("{}@{}", entry.id, entry.version),
+				format!("{:x}", Sha256::digest(bytes)),
+			)
+		})
+		.collect();
+	let expected: BTreeMap<String, String> = serde_json::from_str(include_str!(
+		"legacy/declarations_before_conductor_requests_digests.json"
+	))
+	.unwrap();
+	for (reference, digest) in &expected {
+		assert_eq!(actual.get(reference), Some(digest), "{reference}");
+	}
+	// The new versions exist beside them.
+	for reference in [
+		"aidash.conductor@0.1.15",
+		"aidash.conducting-guide@0.1.15",
+		"aidash.topology_apply@1.5.0",
+		"aidash.task_plan_apply@1.4.0",
+		"aidash.task_plan_reject@1.1.0",
+		"aidash.request_reply@1.0.0",
+	] {
+		assert!(actual.contains_key(reference), "{reference}");
+		assert!(!expected.contains_key(reference), "{reference}");
+	}
+}
+
 #[test]
 fn compare_develop_builtin_declarations() {
 	let validation = DefinitionValidation::new(Arc::new(Contracts));
@@ -358,6 +397,7 @@ fn seeding_declares_exposure_builtins_beside_the_unchanged_legacy_set() {
 				.filter(|name| !aidash_domain::tool::conductor::TOOLS.contains(name))
 				.count()
 			+ aidash_domain::tool::conductor::TASK_PLAN_TOOLS.len()
+			+ aidash_domain::tool::conductor::REQUEST_TOOLS.len()
 			+ aidash_domain::tool::configurator::TOOLS.len()
 			// The Workspace tools the Thread tools replace stay declared (#1008).
 			+ aidash_domain::tool::thread_tools::WORKSPACE_TOOLS.len()
@@ -439,6 +479,8 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 	let roles = configurator::definitions(NODE).unwrap();
 	let agents = agents::definitions(NODE).unwrap();
 	let conductor = conductor::definitions(NODE).unwrap();
+	let reading_conductor =
+		conductor::definitions_for_version(NODE, conductor::READING_VERSION).unwrap();
 	let settlement_conductor =
 		conductor::definitions_for_version(NODE, conductor::SETTLEMENT_VERSION).unwrap();
 	let migration_conductor =
@@ -475,6 +517,7 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 		roles.as_slice(),
 		agents.as_slice(),
 		conductor.as_slice(),
+		reading_conductor.as_slice(),
 		settlement_conductor.as_slice(),
 		migration_conductor.as_slice(),
 		ask_verification_conductor.as_slice(),
@@ -615,11 +658,20 @@ fn the_first_playbook_conductor_keeps_its_node_only_topology_schemas() {
 			(conductor::MIGRATION_VERSION, latest, true),
 			(conductor::SETTLEMENT_VERSION, latest, true),
 			(
-				conductor::VERSION,
+				conductor::READING_VERSION,
 				if name == "task_plan_apply" {
 					"1.3.0"
 				} else {
 					"1.4.0"
+				},
+				true,
+			),
+			// Conductor Requests (ADR 0240) added `resolves` to the change tools.
+			(
+				conductor::VERSION,
+				match name {
+					"topology_apply" => "1.5.0",
+					_ => "1.4.0",
 				},
 				true,
 			),
@@ -638,11 +690,21 @@ fn the_first_playbook_conductor_keeps_its_node_only_topology_schemas() {
 				&& matches!(
 					version,
 					conductor::VERSION
+						| conductor::READING_VERSION
 						| conductor::SETTLEMENT_VERSION
 						| conductor::MIGRATION_VERSION
 				) {
 				assert!(entry.description["en"].contains("topology_check ($defs.Topology)"));
-				&declarations[&format!("aidash.topology_check@{expected}")].description["en"]
+				// The schema lives on the topology_check this Conductor binds.
+				let check = conductor.config["bindings"]
+					.as_array()
+					.unwrap()
+					.iter()
+					.find(|binding| binding["target"]["id"] == "aidash.topology_check")
+					.unwrap()["target"]["version"]
+					.as_str()
+					.unwrap();
+				&declarations[&format!("aidash.topology_check@{check}")].description["en"]
 			} else {
 				&entry.description["en"]
 			};

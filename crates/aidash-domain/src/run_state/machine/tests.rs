@@ -533,6 +533,18 @@ fn event_names_format_one_way_without_duplicating_settle_stint_end() {
 		"execution.settle_waiting"
 	);
 	assert_eq!(
+		RunEventKind::ConductorRequestsStalled.as_str(),
+		"execution.conductor_requests_stalled"
+	);
+	assert_eq!(
+		RunEventKind::WaitingForConductor.as_str(),
+		"execution.waiting_for_conductor"
+	);
+	assert_eq!(
+		RunEventKind::ConductorWaitRefused.as_str(),
+		"execution.conductor_wait_refused"
+	);
+	assert_eq!(
 		RunEventKind::FailureDeferredForConnection.as_str(),
 		"execution.failure_deferred_for_connection"
 	);
@@ -742,5 +754,50 @@ fn an_ended_run_never_enters_a_task_wait() {
 			now(),
 		)
 		.is_err()
+	);
+}
+
+#[test]
+fn conductor_requests_stalled_step_saved_opens_intervention_and_pauses() {
+	let detail = "Conductor Requests still need a decision: creq-1.".to_owned();
+	let observed = next(
+		thinking_slot(),
+		RunEvent::Observed(StepObservation::ConductorRequestsUnresolved {
+			detail: detail.clone(),
+		}),
+		now(),
+	)
+	.unwrap();
+	// Mirror save_run_fenced: RunSlot::from_run does not carry active_intervention.
+	let mut reloaded = observed.slot;
+	reloaded.active_intervention = None;
+	let saved = next(
+		reloaded,
+		RunEvent::StepSaved {
+			kind: RunEventKind::ConductorRequestsStalled,
+		},
+		now(),
+	)
+	.unwrap();
+	assert_eq!(saved.slot.control, RunControl::Paused);
+	assert_eq!(saved.slot.control_source, ControlSource::System);
+	assert_eq!(
+		saved.slot.active_intervention,
+		Some(intervention::Kind::ConductorRequestsUnresolved)
+	);
+	assert_eq!(
+		saved.effects.control,
+		ControlEffect::Change {
+			to: RunControl::Paused,
+			source: ControlSource::System,
+			require_active: true,
+		}
+	);
+	assert_eq!(
+		saved.effects.intervention,
+		InterventionEffect::Open {
+			kind: intervention::Kind::ConductorRequestsUnresolved,
+			detail,
+		}
 	);
 }

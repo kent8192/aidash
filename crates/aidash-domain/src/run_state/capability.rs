@@ -55,6 +55,9 @@ pub enum PersistedCapability {
 	ExternalAgentAllowanceWait,
 	/// A Run waits for the Card Writer to settle held Card work (ADR 0227 §1).
 	SettleWait,
+	/// A Participant waits on a Conductor Request, or the Conductor counts
+	/// refused turn ends over open ones (ADR 0240).
+	ConductorRequests,
 }
 impl PersistedCapability {
 	pub const ALL: &'static [Self] = &[
@@ -72,6 +75,7 @@ impl PersistedCapability {
 		Self::OutageRetryState,
 		Self::ExternalAgentAllowanceWait,
 		Self::SettleWait,
+		Self::ConductorRequests,
 	];
 
 	/// What this build can load. A worker only leases Runs whose state needs a subset.
@@ -94,6 +98,7 @@ impl PersistedCapability {
 			Self::OutageRetryState => "outage_retry_state",
 			Self::ExternalAgentAllowanceWait => "external_agent_allowance_wait",
 			Self::SettleWait => "settle_wait",
+			Self::ConductorRequests => "conductor_requests",
 		}
 	}
 }
@@ -176,6 +181,10 @@ impl RecoveryState {
 					|| self.connection_wait.is_some()
 					|| !self.connection_refusals.is_empty())
 				.then_some(PersistedCapability::ConnectionWait),
+			)
+			.chain(
+				(self.conductor_request.is_some() || self.conductor_refusals.is_some())
+					.then_some(PersistedCapability::ConductorRequests),
 			)
 	}
 }

@@ -163,6 +163,17 @@ fn request_ids_are_minted_per_card_and_admission() {
 		serde_json::to_value(request).unwrap(),
 		serde_json::Value::String(request.as_uuid().to_string())
 	);
+	// A model may repeat either form back to a tool.
+	assert_eq!(shown.parse::<ConductorRequestId>().unwrap(), request);
+	assert_eq!(
+		request
+			.as_uuid()
+			.to_string()
+			.parse::<ConductorRequestId>()
+			.unwrap(),
+		request
+	);
+	assert!("req-1234".parse::<ConductorRequestId>().is_err());
 }
 
 #[test]

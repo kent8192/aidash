@@ -1,0 +1,2430 @@
+//! #2098 E2E: Conductor Requests, typed continuations and wait permits
+//! (ADR 0240). Every scenario drives the real worker, the scripted provider,
+//! PostgreSQL and the HTTP APIs through the shared `Scenario`, with the
+//! Deployment's Conductor Request switch on.
+//!
+//! The provider answers by role: the Conductor from its script and then from
+//! a scenario's `brain`, each Participant from its own turns, judges with a
+//! met verdict. Race scenarios park the Conductor on a person's question and
+//! step its tools through `StepAuthority`, the authority its worker holds, so
+//! a test decides exactly where a reply, a stop or a commit falls.
+use super::topology::member_inputs;
+use super::work_queue_items::{
+	MET_JSON, PAGES_QUEUE, answer_human, extract_messages, item_id_from_text, item_record,
+	ocr_topology, participant_from_text, pending_human_request_matching, tool_names,
+};
+use super::*;
+use aidash_domain::conductor_request::{
+	ConductorRequest, ConductorRequestId, ConductorRequestKind, ConductorRequestLedger,
+	ConductorWake, DeliveryState, RequestOrigin, RequestResolutionOutcome, RequestStage,
+	TerminalClosure,
+};
+use aidash_domain::conductor_wait::AbandoningWait;
+use aidash_domain::{RunControl, RunState, WaitingState};
+use aidash_server::authorization::services::execution::{StepAuthority, testing};
+use std::collections::{BTreeMap, BTreeSet};
+
+// ---------------------------------------------------------------- the router
+
+/// One scripted model turn: it reads the request's text and returns the reply.
+type Turn = Box<dyn FnMut(&str) -> Value + Send>;
+
+/// The Conductor's answer once its script runs out.
+type Brain = Box<dyn FnMut(&str) -> Value + Send>;
+
+const IDLE: &str = "The team is on it; I report once it returns.";
+const HOLD: &str = "Hold on while I review the team's requests.";
+const DONE: &str = "Nothing more to do.";
+
+#[derive(Default)]
+struct Script {
+	conductor: VecDeque<Turn>,
+	brain: Option<Brain>,
+	members: BTreeMap<String, VecDeque<Turn>>,
+	/// Work Queue seats by (Participant, item).
+	items: BTreeMap<(String, String), VecDeque<Turn>>,
+	known: Vec<String>,
+	queue_members: BTreeSet<String>,
+	conductor_prompts: Vec<String>,
+	/// Every request text a Participant (or an item seat, `id/item`) read.
+	prompts: BTreeMap<String, Vec<String>>,
+	/// The tools of a Participant's last request.
+	tools: BTreeMap<String, Vec<String>>,
+}
+
+type Shared = Arc<Mutex<Script>>;
+
+impl Script {
+	fn team(known: &[&str]) -> Self {
+		Self {
+			known: known.iter().map(|id| (*id).to_owned()).collect(),
+			..Self::default()
+		}
+	}
+
+	fn member(&mut self, id: &str, turns: impl IntoIterator<Item = Value>) {
+		self.members.insert(id.into(), replies(turns));
+	}
+
+	fn seat(&mut self, id: &str, item: &str, turns: impl IntoIterator<Item = Value>) {
+		self.items.insert((id.into(), item.into()), replies(turns));
+	}
+}
+
+fn fixed(reply: Value) -> Turn {
+	Box::new(move |_: &str| reply.clone())
+}
+
+fn replies(values: impl IntoIterator<Item = Value>) -> VecDeque<Turn> {
+	values.into_iter().map(fixed).collect()
+}
+
+/// Answer provider requests by role (see the module comment).
+fn install(scenario: &Scenario, script: Shared) {
+	scenario.respond_with(move |body| {
+		if run_message_catch_up(body) {
+			// Large notices can be references: read each before the summary.
+			let context = common::captured_context(body);
+			let snapshot = &context["snapshot"];
+			let required = snapshot["run_messages"]
+				.as_array()
+				.into_iter()
+				.flatten()
+				.filter(|entry| entry["requires_thread_read"] == true)
+				.map(|entry| &entry["record"]["id"])
+				.chain(
+					snapshot["deferred_run_message_reads"]
+						.as_array()
+						.into_iter()
+						.flatten(),
+				);
+			for id in required {
+				if !context["history"].as_array().unwrap().iter().any(|event| {
+					event["call"]["name"] == "thread_read"
+						&& &event["call"]["arguments"]["id"] == id
+				}) {
+					return Some(call("thread_read", json!({"kind":"message","id":id})));
+				}
+			}
+			return Some(say(
+				"Check each outstanding request before ending the turn.",
+			));
+		}
+		let tools = tool_names(body);
+		let (text, _) = extract_messages(body);
+		// Notes quoted inside JSON tool results read as the model reads them.
+		let text = unquoted(&text);
+		if tools.is_empty() {
+			if text.contains("\"previous_item_ids\":") {
+				return execution_summary_reply(body, "The items are summarised.");
+			}
+			return text.contains("You judge whether").then(|| say(MET_JSON));
+		}
+		let mut script = script.lock().unwrap();
+		if tools.iter().any(|name| {
+			matches!(
+				name.as_str(),
+				"goal_propose" | "task_plan_apply" | "request_reply"
+			)
+		}) {
+			script.conductor_prompts.push(text.clone());
+			if let Some(mut turn) = script.conductor.pop_front() {
+				return Some(turn(text.as_str()));
+			}
+			return script.brain.as_mut().map(|brain| brain(text.as_str()));
+		}
+		// A Participant no scenario scripts finishes quietly.
+		let Some(participant) = participant_from_text(&text, &script.known) else {
+			return Some(say(DONE));
+		};
+		let item = script
+			.queue_members
+			.contains(&participant)
+			.then(|| item_id_from_text(&text))
+			.flatten();
+		let key = match &item {
+			Some(item) => format!("{participant}/{item}"),
+			None => participant.clone(),
+		};
+		script
+			.prompts
+			.entry(key.clone())
+			.or_default()
+			.push(text.clone());
+		script.tools.insert(key, tools);
+		let turn = match item {
+			Some(item) => script
+				.items
+				.get_mut(&(participant, item))
+				.and_then(VecDeque::pop_front),
+			None => script
+				.members
+				.get_mut(&participant)
+				.and_then(VecDeque::pop_front),
+		};
+		Some(turn.map_or_else(|| say(DONE), |mut turn| turn(text.as_str())))
+	});
+}
+
+/// Open a Card with the Conductor Request switch on and `script` answering.
+async fn open(fixture: &common::ApplicationFixture, script: Script) -> (Scenario, Shared) {
+	let scenario = Scenario::open(fixture, false, Vec::new()).await;
+	scenario.runtime.store.set_conductor_requests(true);
+	let shared = Arc::new(Mutex::new(script));
+	install(&scenario, shared.clone());
+	(scenario, shared)
+}
+
+// ------------------------------------------------------------ the Conductor
+
+/// A Conductor Request notice as the Conductor reads it.
+#[derive(Clone, Debug)]
+struct Notice {
+	kind: ConductorRequestKind,
+	id: String,
+	from: String,
+	proposal: Option<String>,
+}
+
+/// `text` with JSON string escapes undone, so a note quoted inside a tool
+/// result or a snapshot matches as plain text.
+fn unquoted(text: &str) -> String {
+	text.replace("\\n", "\n").replace("\\\"", "\"")
+}
+
+/// Every Conductor Request notice in `text`, in the order they arrived.
+fn notices(text: &str) -> Vec<Notice> {
+	let text = &unquoted(text);
+	let mut found = Vec::new();
+	for (marker, kind) in [
+		(
+			"Conductor Question creq-",
+			ConductorRequestKind::ConductorQuestion,
+		),
+		(
+			"Topology Request creq-",
+			ConductorRequestKind::TopologyRequest,
+		),
+	] {
+		for (at, _) in text.match_indices(marker) {
+			let start = at + marker.len();
+			let hex: String = text[start..]
+				.chars()
+				.take_while(char::is_ascii_hexdigit)
+				.collect();
+			if hex.len() != 32 {
+				continue;
+			}
+			// Only a notice names its origin; a reply quoting the ID does not.
+			let Some((from, body)) = text[start + 32..]
+				.strip_prefix(" from ")
+				.and_then(|rest| rest.split_once(":\n"))
+			else {
+				continue;
+			};
+			let how = body
+				.split_once("The requester waits until you decide.")
+				.and_then(|(_, how)| how.lines().next())
+				.unwrap_or("");
+			let proposal = how
+				.split_once("proposal=\"")
+				.map(|(_, id)| id.chars().take(36).collect());
+			found.push((
+				at,
+				Notice {
+					kind,
+					id: format!("creq-{hex}"),
+					from: from.to_owned(),
+					proposal,
+				},
+			));
+		}
+	}
+	found.sort_by_key(|(at, _)| *at);
+	let mut ids = BTreeSet::new();
+	found
+		.into_iter()
+		.map(|(_, notice)| notice)
+		.filter(|notice| ids.insert(notice.id.clone()))
+		.collect()
+}
+
+/// The notices a brain has already acted on.
+#[derive(Default)]
+struct Seen(BTreeSet<String>);
+
+impl Seen {
+	/// The first notice in `text` not acted on yet, now marked.
+	fn next(&mut self, text: &str) -> Option<Notice> {
+		let notice = notices(text)
+			.into_iter()
+			.find(|notice| !self.0.contains(&notice.id))?;
+		self.0.insert(notice.id.clone());
+		Some(notice)
+	}
+}
+
+fn ask_person(prompt: &str) -> Value {
+	call("human_request", json!({"kind":"QUESTION","prompt":prompt}))
+}
+
+fn reply(id: &str, message: &str) -> Value {
+	call("request_reply", json!({"request_id":id,"message":message}))
+}
+
+/// Goal, team and hand-off: the Conductor then waits on its team.
+fn opening(document: &Value) -> VecDeque<Turn> {
+	replies([
+		call("goal_propose", json!({"goal":"Check the report."})),
+		call("topology_apply", json!({"document":document.to_string()})),
+		call("work_handoff", json!({"instruction":"Check the report."})),
+	])
+}
+
+/// Goal and a Task Plan whose Tasks start at once.
+fn plan_opening(plan: &Value) -> VecDeque<Turn> {
+	replies([
+		call("goal_propose", json!({"goal":"Check the report."})),
+		call("task_plan_apply", json!({"document":plan.to_string()})),
+	])
+}
+
+/// A Conductor that waits on the person whenever it wakes, so the test
+/// steps its tools.
+fn holding() -> Brain {
+	Box::new(|_: &str| ask_person(HOLD))
+}
+
+/// Two Participants: `lead` is the Entry and Exit Point and may ask `helper`.
+fn pair(lead: &str, helper: &str) -> Value {
+	json!({
+		"participants":[
+			{"id":lead,"agent":"research@1.0.0","why":"standard"},
+			{"id":helper,"agent":"research@1.0.0","why":"standard"}
+		],
+		"threads":[{
+			"id":format!("link-{lead}"),"participants":[lead,helper],"writers":[lead,helper],
+			"ask":[[lead,helper]],"pass":[],"why":"standard"
+		}],
+		"entry_points":[lead],"exit_points":[lead],"why_entry_exit":"standard"
+	})
+}
+
+fn plan_task(id: &str, document: Value) -> Value {
+	json!({"id":id,"deliverable":format!("The {id} result"),
+		"completion_criteria":format!("The {id} result is checked."),"topology":document,
+		"dependencies":[]})
+}
+
+fn plan(revision: u64, tasks: impl IntoIterator<Item = Value>) -> Value {
+	let operations: Vec<Value> = tasks
+		.into_iter()
+		.map(|task| json!({"operation":"append","task":task}))
+		.collect();
+	json!({"revision":revision,"operations":operations})
+}
+
+// ------------------------------------------------------------ observations
+
+async fn worker(s: &Scenario) -> Harness {
+	Harness {
+		federation: s.runtime.clone(),
+	}
+}
+
+/// Tick the worker (and the queue evaluator when idle) until `done` holds.
+async fn drive<F, Fut>(s: &Scenario, what: &str, mut done: F)
+where
+	F: FnMut() -> Fut,
+	Fut: std::future::Future<Output = bool>,
+{
+	let worker = worker(s).await;
+	for _ in 0..400 {
+		if done().await {
+			return;
+		}
+		if !Box::pin(worker.worker_once()).await.unwrap() {
+			Box::pin(testing::work_queue_evaluation_pass(&s.runtime, Utc::now()))
+				.await
+				.unwrap();
+			tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+		}
+	}
+	let root = conductor(s).await;
+	panic!(
+		"never reached: {what}; Conductor {:?} {:?}; ledger {:?}",
+		root.phase(),
+		root.control,
+		stored(s).await.map(|stored| stored.ledger)
+	);
+}
+
+async fn conductor(s: &Scenario) -> Run {
+	s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap()
+}
+
+/// The Card's ledger row as PostgreSQL holds it. Every read checks that the
+/// row's summary columns agree with the ledger it stores.
+async fn stored(s: &Scenario) -> Option<testing::StoredConductorRequests> {
+	let stored = testing::conductor_requests(&s.runtime, s.thread)
+		.await
+		.unwrap()?;
+	assert_row_parity(&stored);
+	Some(stored)
+}
+
+/// PostgreSQL snapshot parity, part 1: `open_requests` and `owes_delivery`,
+/// which the sweep reads without decoding the ledger, are what the domain
+/// ledger itself says (ADR 0240 §1, §7).
+fn assert_row_parity(stored: &testing::StoredConductorRequests) {
+	let ledger = &stored.ledger;
+	let open = ledger.open_requests().count();
+	let owes = ledger.requests().any(|request| {
+		request.stage() == RequestStage::PendingDelivery
+			|| (request.is_open() && *request.conductor_wake() == ConductorWake::Pending)
+	});
+	assert_eq!(
+		(
+			usize::try_from(stored.open_requests).unwrap(),
+			stored.owes_delivery
+		),
+		(open, owes),
+		"the row's summary disagrees with its ledger: {ledger:?}"
+	);
+}
+
+/// PostgreSQL snapshot parity, part 2: the Card Writer's commit-time
+/// evaluation, built from the rows in PostgreSQL, refuses the Conductor's
+/// completion over exactly the requests the stored domain ledger keeps open.
+async fn assert_wait_parity(s: &Scenario) {
+	let ledger = ledger(s).await;
+	let mut expected = ledger.conductor_may_wait().err().unwrap_or_default();
+	let mut evaluated = testing::conductor_wait(&s.runtime, s.run, None, &[])
+		.await
+		.unwrap()
+		.map(|denial| denial.open_requests().to_vec())
+		.unwrap_or_default();
+	expected.sort();
+	evaluated.sort();
+	assert_eq!(evaluated, expected, "{ledger:?}");
+}
+
+async fn ledger(s: &Scenario) -> ConductorRequestLedger {
+	stored(s)
+		.await
+		.expect("the Card ran the Conductor Request contract")
+		.ledger
+}
+
+fn entry<'a>(ledger: &'a ConductorRequestLedger, id: &str) -> &'a ConductorRequest {
+	ledger
+		.requests()
+		.find(|request| request.id().to_string() == id)
+		.unwrap_or_else(|| panic!("{id} is not in {ledger:?}"))
+}
+
+fn open_ids(ledger: &ConductorRequestLedger) -> Vec<String> {
+	ledger
+		.open_requests()
+		.map(|request| request.id().to_string())
+		.collect()
+}
+
+fn origin_run(request: &ConductorRequest) -> Uuid {
+	match request.origin() {
+		RequestOrigin::TeamMember { run, .. } | RequestOrigin::WorkQueueParticipant { run, .. } => {
+			*run
+		}
+		RequestOrigin::Person { .. } => panic!("a person's request has no Run"),
+	}
+}
+
+/// The Runs of Participant `id` across the Card's Subnodes.
+async fn member_runs(s: &Scenario, id: &str) -> Vec<Run> {
+	let store = &s.runtime.store;
+	let marker = format!("Your Participant id is {id}.");
+	let mut runs = Vec::new();
+	for run in store.runs(&TEST_FIXTURE).await.unwrap() {
+		if run.id == s.run {
+			continue;
+		}
+		let task = store.task(&TEST_FIXTURE, run.task_id).await.unwrap();
+		if task.title == id || task.description.contains(&marker) {
+			runs.push(run);
+		}
+	}
+	runs
+}
+
+async fn run(s: &Scenario, id: Uuid) -> Run {
+	s.runtime.store.run(&TEST_FIXTURE, id).await.unwrap()
+}
+
+async fn inputs(s: &Scenario, run: Uuid) -> Vec<aidash_domain::run_input::RunInput> {
+	s.runtime
+		.store
+		.run_inputs(&TEST_FIXTURE, run)
+		.await
+		.unwrap()
+}
+
+/// The replies a Run received from its Conductor Requests.
+async fn replies_to(s: &Scenario, run: Uuid) -> Vec<String> {
+	inputs(s, run)
+		.await
+		.into_iter()
+		.filter(|input| {
+			input
+				.idempotency_key
+				.starts_with(aidash_domain::run_input::CONDUCTOR_REPLY_PREFIX)
+		})
+		.map(|input| input.content)
+		.collect()
+}
+
+fn prompts(shared: &Shared, key: &str) -> Vec<String> {
+	shared
+		.lock()
+		.unwrap()
+		.prompts
+		.get(key)
+		.cloned()
+		.unwrap_or_default()
+}
+
+fn conductor_prompts(shared: &Shared) -> Vec<String> {
+	shared.lock().unwrap().conductor_prompts.clone()
+}
+
+/// Rows of `sql` (one text column, `$1` bound to `bind`) under deployment scope.
+async fn texts(s: &Scenario, sql: &str, bind: Uuid) -> Vec<String> {
+	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let rows = sqlx::query_scalar::<_, String>(sql)
+		.bind(bind)
+		.fetch_all(&mut *tx)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	rows
+}
+
+/// The `kind` events recorded on the Card, as JSON.
+async fn events(s: &Scenario, kind: &str) -> Vec<Value> {
+	texts(
+		s,
+		&format!("SELECT data::text FROM events WHERE kind = '{kind}' AND thread_id = $1"),
+		s.thread,
+	)
+	.await
+	.iter()
+	.map(|text| serde_json::from_str(text).unwrap())
+	.collect()
+}
+
+/// Every message posted on the Card's own Thread.
+async fn card_messages(s: &Scenario) -> Vec<String> {
+	texts(
+		s,
+		"SELECT content FROM messages WHERE thread_id = $1 OR thread_id IN (SELECT id FROM threads WHERE card_thread_id = $1)",
+		s.thread,
+	)
+	.await
+}
+
+/// Make `run` defer new inputs, as a worker lease that has not fenced its
+/// input ledger does, or take that lease away again.
+async fn defer_inputs(s: &Scenario, run: Uuid, deferred: bool) {
+	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	// A lease change on a Run with inputs is a worker's write.
+	sqlx::query("SET LOCAL aidash.input_ledger_worker = 'true'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let changed = if deferred {
+		sqlx::query(
+			"UPDATE task_executions SET lease_owner = $2, ledger_worker_ready = false WHERE id = $1",
+		)
+		.bind(run)
+		.bind(Uuid::new_v4())
+		.execute(&mut *tx)
+		.await
+		.unwrap()
+	} else {
+		sqlx::query("UPDATE task_executions SET lease_owner = NULL WHERE id = $1")
+			.bind(run)
+			.execute(&mut *tx)
+			.await
+			.unwrap()
+	};
+	assert_eq!(changed.rows_affected(), 1);
+	tx.commit().await.unwrap();
+}
+
+/// Whether `run` is parked on its own Conductor Request.
+fn parked_on_request(run: &Run) -> bool {
+	run.phase() == RunPhase::Waiting && run.recovery.conductor_request.is_some()
+}
+
+/// The Conductor's step authority for a call the test makes in its place.
+async fn authority(s: &Scenario) -> (StepAuthority, Run) {
+	let root = conductor(s).await;
+	(StepAuthority::begin(&s.runtime, &root).await.unwrap(), root)
+}
+
+/// Wait until the Conductor holds on the person again and answer nothing.
+async fn until_holding(s: &Scenario) {
+	drive(s, "the Conductor holds on the person", || async {
+		conductor(s).await.phase() == RunPhase::Waiting
+			&& pending_human_request_matching(s, HOLD).await.is_some()
+	})
+	.await;
+}
+
+// ================================================================ scenarios
+
+/// 1. A Conductor Question and a Topology Request each wake the asking
+/// Participant as soon as the Conductor replies: the reply is the wake.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_reply_wakes_the_asking_participant_at_once(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut script = Script::team(&["a", "b"]);
+	script.conductor = opening(&star_team(&["b"], "standard"));
+	let mut seen = Seen::default();
+	script.brain = Some(Box::new(move |text: &str| match seen.next(text) {
+		Some(n) if n.kind == ConductorRequestKind::ConductorQuestion => {
+			reply(&n.id, "Section 2 matters most.")
+		}
+		Some(n) => reply(&n.id, "One reviewer is enough."),
+		None => say(IDLE),
+	}));
+	script.member(
+		"a",
+		[
+			call(
+				"conductor_ask",
+				json!({"question":"Which section matters most?"}),
+			),
+			call(
+				"topology_request",
+				json!({"reason":"Add a second reviewer for section 2."}),
+			),
+			call("work_return", json!({"content":"Section 2 checked."})),
+		],
+	);
+	let (s, shared) = open(&fixture, script).await;
+	drive(&s, "the Conductor completes", || async {
+		conductor(&s).await.phase() == RunPhase::Completed
+	})
+	.await;
+
+	let ledger = ledger(&s).await;
+	assert_eq!(ledger.requests().count(), 2, "{ledger:?}");
+	// The ledger is keyed by ID, not by arrival: find each by its kind.
+	let of = |kind| {
+		ledger
+			.requests()
+			.find(|request| request.kind() == kind)
+			.unwrap_or_else(|| panic!("no {kind:?} in {ledger:?}"))
+	};
+	let question = of(ConductorRequestKind::ConductorQuestion);
+	let topology = of(ConductorRequestKind::TopologyRequest);
+	assert_eq!(
+		question.outcome(),
+		Some(&RequestResolutionOutcome::Answered {
+			message: "Section 2 matters most.".into()
+		})
+	);
+	assert_eq!(
+		topology.outcome(),
+		Some(&RequestResolutionOutcome::Declined {
+			reason: "One reviewer is enough.".into()
+		})
+	);
+	let asker = origin_run(question);
+	for request in [question, topology] {
+		assert!(
+			matches!(request.delivery(), Some(DeliveryState::Delivered { run, .. }) if *run == asker),
+			"{request:?}"
+		);
+	}
+	// Each reply is in the very next request the Participant made.
+	let a = prompts(&shared, "a");
+	assert!(
+		a[0..1]
+			.iter()
+			.all(|text| !text.contains("The Conductor answered")),
+		"{a:?}"
+	);
+	assert!(a[1].contains(&format!(
+		"The Conductor answered your Conductor Question {}:\nSection 2 matters most.",
+		question.id()
+	)));
+	assert!(a[2].contains(&format!(
+		"The Conductor declined your Topology Request {}:\nOne reviewer is enough.",
+		topology.id()
+	)));
+	assert!(
+		shared.lock().unwrap().tools["a"]
+			.iter()
+			.any(|tool| tool == "conductor_ask")
+	);
+	let conductor_text = conductor_prompts(&shared).join("\n");
+	assert!(conductor_text.contains(&format!("Conductor Question {} from a:", question.id())));
+	assert!(conductor_text.contains(&format!("Topology Request {} from a:", topology.id())));
+	assert_eq!(events(&s, "conductor_request.opened").await.len(), 2);
+	assert_eq!(events(&s, "conductor_request.resolved").await.len(), 2);
+	let stored = stored(&s).await.unwrap();
+	assert_eq!((stored.open_requests, stored.owes_delivery), (0, false));
+}
+
+/// 2. A Participant's Task Plan proposal opens a request; rejecting it needs a
+/// reason and wakes the proposer with that reason.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_rejected_plan_proposal_wakes_its_proposer_with_the_reason(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let change = plan(1, [plan_task("review", pair("rw", "rh"))]);
+	let mut script = Script::team(&["w", "h"]);
+	script.conductor = plan_opening(&plan(0, [plan_task("check", pair("w", "h"))]));
+	let mut seen = Seen::default();
+	let mut retry: Option<String> = None;
+	script.brain = Some(Box::new(move |text: &str| {
+		if let Some(proposal) = retry.take() {
+			return call(
+				"task_plan_reject",
+				json!({"proposal":proposal,"reason":"The plan already covers the review."}),
+			);
+		}
+		match seen.next(text).and_then(|notice| notice.proposal) {
+			Some(proposal) => {
+				retry = Some(proposal.clone());
+				call(
+					"task_plan_reject",
+					json!({"proposal":proposal,"reason":"  "}),
+				)
+			}
+			None => say(IDLE),
+		}
+	}));
+	script.member(
+		"w",
+		[
+			call(
+				"topology_request",
+				json!({"task_plan":change,"reason":"Add an independent review."}),
+			),
+			call("work_return", json!({"content":"Checked."})),
+		],
+	);
+	let (s, shared) = open(&fixture, script).await;
+	drive(&s, "the proposer reads the rejection", || async {
+		prompts(&shared, "w").len() >= 2
+	})
+	.await;
+	let ledger = ledger(&s).await;
+	let request = ledger.requests().next().unwrap();
+	assert!(request.proposal().is_some(), "{request:?}");
+	assert_eq!(
+		request.outcome(),
+		Some(&RequestResolutionOutcome::Declined {
+			reason: "The plan already covers the review.".into()
+		})
+	);
+	assert!(matches!(
+		request.delivery(),
+		Some(DeliveryState::Delivered { .. })
+	));
+	assert!(prompts(&shared, "w")[1].contains(&format!(
+		"The Conductor declined your Topology Request {}:\nThe plan already covers the review.",
+		request.id()
+	)));
+	assert!(
+		conductor_prompts(&shared)
+			.iter()
+			.any(|text| text.contains("Say why the proposal is rejected; the proposer reads it.")),
+		"an empty reason is refused first"
+	);
+}
+
+/// 3. While a request is open, a wait that changes nothing is refused with the
+/// open requests listed, a turn end comes back as Goal feedback, and the
+/// second identical refusal pauses the Conductor with an Intervention.
+#[rstest::rstest]
+#[tokio::test]
+async fn an_open_request_refuses_idle_waits_and_the_second_refusal_pauses_the_conductor(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut script = Script::team(&["w", "h"]);
+	script.conductor = plan_opening(&plan(0, [plan_task("check", pair("w", "h"))]));
+	let mut seen = Seen::default();
+	let mut after: VecDeque<Value> = VecDeque::new();
+	script.brain = Some(Box::new(move |text: &str| {
+		if seen.next(text).is_some() {
+			after.extend([say("I will decide later."), say("Still deciding.")]);
+			return call(
+				"task_plan_apply",
+				json!({"document":json!({"revision":1,"operations":[]}).to_string()}),
+			);
+		}
+		after.pop_front().unwrap_or_else(|| say(IDLE))
+	}));
+	script.member(
+		"w",
+		[call(
+			"conductor_ask",
+			json!({"question":"Which totals should I trust?"}),
+		)],
+	);
+	let (s, shared) = open(&fixture, script).await;
+	drive(&s, "the Conductor is paused", || async {
+		conductor(&s).await.control == RunControl::Paused
+	})
+	.await;
+	let ledger = ledger(&s).await;
+	let open = open_ids(&ledger);
+	assert_eq!(open.len(), 1, "{ledger:?}");
+	let id = &open[0];
+	let prompts = conductor_prompts(&shared);
+	// The no-op wait: refused, the open request named, nothing committed.
+	assert!(
+		prompts
+			.iter()
+			.any(|text| text.contains("Open Conductor Requests") && text.contains(id.as_str())),
+		"{prompts:?}"
+	);
+	// The first refused turn end comes back as Goal feedback naming it.
+	let feedback = format!("Conductor Requests still need a decision: {id}.");
+	assert!(prompts.iter().any(|text| text.contains(&feedback)));
+	// The Root's own Intervention, open until a person acts.
+	let kinds = texts(
+		&s,
+		"SELECT kind FROM run_interventions WHERE run_id = $1 AND state = 'open'",
+		s.run,
+	)
+	.await;
+	assert_eq!(kinds, ["conductor_requests_unresolved"]);
+	// No third model call: the pause stops the model, not another refusal.
+	assert_eq!(
+		prompts
+			.iter()
+			.filter(|text| text.contains(&feedback))
+			.count(),
+		1
+	);
+}
+
+/// 4. Two requests open; adopting one Proposal commits and the Conductor goes
+/// on with the other still open, listed in the result.
+#[rstest::rstest]
+#[tokio::test]
+async fn adopting_one_proposal_continues_with_the_other_request_open(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let change = plan(1, [plan_task("review", pair("rw", "rh"))]);
+	let mut script = Script::team(&["cw", "ch", "dw", "dh", "rw", "rh"]);
+	script.conductor = plan_opening(&plan(
+		0,
+		[
+			plan_task("check", pair("cw", "ch")),
+			plan_task("draft", pair("dw", "dh")),
+		],
+	));
+	let adopted = change.clone();
+	let mut adopting = true;
+	let mut answered = false;
+	script.brain = Some(Box::new(move |text: &str| {
+		let all = notices(text);
+		let proposal = all.iter().find_map(|notice| notice.proposal.clone());
+		let question = all
+			.iter()
+			.find(|notice| notice.kind == ConductorRequestKind::ConductorQuestion)
+			.cloned();
+		match (proposal, question) {
+			(Some(proposal), Some(_)) if adopting => {
+				adopting = false;
+				call(
+					"task_plan_apply",
+					json!({"document":adopted.to_string(),"proposal":proposal}),
+				)
+			}
+			(_, Some(question)) if !adopting && !answered => {
+				answered = true;
+				reply(&question.id, "Yes, the draft is for the board.")
+			}
+			_ if adopting => ask_person(HOLD),
+			_ => say(IDLE),
+		}
+	}));
+	script.member(
+		"cw",
+		[
+			call(
+				"topology_request",
+				json!({"task_plan":change,"reason":"Add a review task."}),
+			),
+			call("work_return", json!({"content":"Checked."})),
+		],
+	);
+	script.member(
+		"dw",
+		[
+			call(
+				"conductor_ask",
+				json!({"question":"Is the draft for the board?"}),
+			),
+			call("work_return", json!({"content":"Drafted."})),
+		],
+	);
+	let (s, shared) = open(&fixture, script).await;
+	drive(&s, "both requests are open", || async {
+		stored(&s)
+			.await
+			.is_some_and(|stored| stored.open_requests == 2)
+	})
+	.await;
+	until_holding(&s).await;
+	assert_wait_parity(&s).await;
+	let hold = pending_human_request_matching(&s, HOLD).await.unwrap();
+	answer_human(&s, hold, "Go on.").await;
+	drive(&s, "the question is answered", || async {
+		stored(&s)
+			.await
+			.is_some_and(|stored| stored.open_requests == 0)
+	})
+	.await;
+	let ledger = ledger(&s).await;
+	let proposal = ledger
+		.requests()
+		.find(|request| request.proposal().is_some())
+		.unwrap();
+	let question = ledger
+		.requests()
+		.find(|request| request.kind() == ConductorRequestKind::ConductorQuestion)
+		.unwrap();
+	assert!(
+		matches!(
+			proposal.outcome(),
+			Some(RequestResolutionOutcome::ResolvedByChange { .. })
+		),
+		"{proposal:?}"
+	);
+	// The adopting call's result: the change committed, the wait did not,
+	// and the request still open is listed.
+	let after = conductor_prompts(&shared)
+		.into_iter()
+		.find(|text| text.contains("\"conductor_wait\""))
+		.expect("the adopting result tells the Conductor what is still open");
+	assert!(after.contains(&question.id().to_string()), "{after}");
+	assert!(after.contains("Conductor Requests still need a decision"));
+	assert!(
+		member_inputs(&s, "dw")
+			.await
+			.iter()
+			.any(|input| input.contains("Yes, the draft is for the board."))
+	);
+}
+
+/// 5. A wait a person can end (a call awaiting approval) is allowed while a
+/// request is open; the approved change then resolves it.
+#[rstest::rstest]
+#[tokio::test]
+async fn an_approval_wait_holds_the_request_until_the_approved_change_resolves_it(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let runtime = Federation::inject(&fixture.application.context)
+		.await
+		.unwrap();
+	let s = Scenario::open_on(
+		runtime,
+		fixture.application.clone(),
+		false,
+		true,
+		false,
+		vec![],
+		Start::Design,
+	)
+	.await;
+	s.runtime.store.set_conductor_requests(true);
+	let team = document();
+	let bob = common::subject_credential(&s.runtime.store, "acme", "bob").await;
+	let (status, posted) = common::post(
+		&s.app,
+		&bob,
+		&format!("/api/threads/{}/topology/requests", s.thread),
+		json!({"expected_revision":0,"document":team,"changes":[],
+			"reason":"Use this team.","summary":"Use this team."}),
+	)
+	.await;
+	assert_eq!(status, 200, "another writer may send an edit: {posted}");
+	let message = posted["message_id"].clone();
+	let mut script = Script::team(&["worker"]);
+	script.conductor = replies([
+		call("thread_read", json!({"kind":"message","id":message})),
+		call("goal_propose", json!({"goal":"Check the report."})),
+	]);
+	let mut seen = Seen::default();
+	let document = team.to_string();
+	script.brain = Some(Box::new(move |text: &str| match seen.next(text) {
+		Some(notice) => call(
+			"topology_apply",
+			json!({"document":document,"revision":0,"request":message,"resolves":[notice.id]}),
+		),
+		None => ask_person("The team is in place; continue?"),
+	}));
+	let shared = Arc::new(Mutex::new(script));
+	install(&s, shared.clone());
+	let waiting = s
+		.advance_until(|run| common::awaited_tool_call(run).is_some())
+		.await;
+	let (approval, pending) = common::awaited_tool_call(&waiting).unwrap();
+	assert_eq!(pending.name, "topology_apply");
+	let open = open_ids(&ledger(&s).await);
+	assert_eq!(
+		open.len(),
+		1,
+		"the request stays open while the person decides"
+	);
+	assert!(
+		!conductor_prompts(&shared)
+			.iter()
+			.any(|text| text.contains("still need a decision")),
+		"an approval wait is not refused"
+	);
+	let (status, decided) =
+		common::decide_tool_call(&s.app, &s.token, approval, "allow_once").await;
+	assert_eq!(status, 200, "{decided}");
+	drive(&s, "the approved change resolves the request", || async {
+		open_ids(&ledger(&s).await).is_empty()
+	})
+	.await;
+	let ledger = ledger(&s).await;
+	let request = entry(&ledger, &open[0]);
+	assert!(matches!(
+		request.outcome(),
+		Some(RequestResolutionOutcome::ResolvedByChange { .. })
+	));
+	assert!(matches!(
+		request.delivery(),
+		Some(DeliveryState::TerminalClosure(
+			TerminalClosure::PersonOrigin { .. }
+		))
+	));
+	assert_eq!(s.card().await["topology"]["revision"], 1);
+	assert!(
+		card_messages(&s)
+			.await
+			.iter()
+			.any(|text| text.starts_with(&format!(
+				"The Conductor resolved your Topology Request {}",
+				open[0]
+			)))
+	);
+}
+
+/// 6. A reply that cannot reach its Participant now is owed, not lost; an
+/// unrelated input does not resume the Participant without it, and the
+/// reply arrives once the Participant takes input again.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_pending_delivery_never_resumes_the_participant_on_an_unrelated_input(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut script = Script::team(&["a", "b"]);
+	script.conductor = opening(&star_team(&["b"], "standard"));
+	script.brain = Some(holding());
+	script.member(
+		"a",
+		[
+			call("conductor_ask", json!({"question":"Which page first?"})),
+			call("work_return", json!({"content":"Page 2 checked."})),
+		],
+	);
+	let (s, shared) = open(&fixture, script).await;
+	drive(&s, "the Participant parks on its question", || async {
+		let runs = member_runs(&s, "a").await;
+		runs.iter().any(parked_on_request)
+			&& pending_human_request_matching(&s, HOLD).await.is_some()
+	})
+	.await;
+	until_holding(&s).await;
+	let asker = member_runs(&s, "a")
+		.await
+		.into_iter()
+		.find(parked_on_request)
+		.unwrap();
+	let id = open_ids(&ledger(&s).await).remove(0);
+	let request: ConductorRequestId = id.parse().unwrap();
+	let calls = prompts(&shared, "a").len();
+	// An unrelated note reaches the Participant; then its inbox defers.
+	testing::deliver_notice(&s.runtime, asker.id, "An unrelated note.", "unrelated")
+		.await
+		.unwrap();
+	defer_inputs(&s, asker.id, true).await;
+	let (authority, root) = authority(&s).await;
+	let replied = authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"request_reply",
+			json!({"request_id":id,"message":"Start with page 2."}),
+			"reply-while-deferred",
+		)
+		.await
+		.unwrap();
+	assert_eq!(replied["delivery"], "pending_delivery", "{replied}");
+	let owed = stored(&s).await.unwrap();
+	assert!(owed.owes_delivery);
+	assert_eq!(
+		entry(&owed.ledger, &id).stage(),
+		RequestStage::PendingDelivery
+	);
+	assert_wait_parity(&s).await;
+	// The gate a woken Participant consults keeps it parked: no resume.
+	let gate = s
+		.runtime
+		.store
+		.conductor_reply(&TEST_FIXTURE, &asker, request)
+		.await
+		.unwrap();
+	assert!(
+		matches!(
+			gate,
+			aidash_application::ports::execution::ConductorReplyGate::Wait {
+				pending_delivery: true
+			}
+		),
+		"an unrelated input does not resume a pending delivery"
+	);
+	assert!(replies_to(&s, asker.id).await.is_empty());
+	assert_eq!(prompts(&shared, "a").len(), calls);
+	// Input admission returns; the Card sweep delivers the owed reply, and
+	// it arrives before the next turn.
+	defer_inputs(&s, asker.id, false).await;
+	testing::reconcile_pass(&s.runtime).await.unwrap();
+	drive(&s, "the Participant resumes with its reply", || async {
+		prompts(&shared, "a").len() > calls
+	})
+	.await;
+	let resumed = &prompts(&shared, "a")[calls];
+	assert!(resumed.contains("Start with page 2."), "{resumed}");
+	assert!(resumed.contains("An unrelated note."), "{resumed}");
+	let ledger = ledger(&s).await;
+	assert!(matches!(
+		entry(&ledger, &id).delivery(),
+		Some(DeliveryState::Delivered { run, .. }) if *run == asker.id
+	));
+	assert!(!stored(&s).await.unwrap().owes_delivery);
+}
+
+/// 7. The reverse race: a Participant's wait that would commit after the
+/// reply reached it never waits on a delivered request.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_participant_wait_after_the_reply_does_not_wait(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut script = Script::team(&["a", "b"]);
+	script.conductor = opening(&star_team(&["b"], "standard"));
+	script.brain = Some(holding());
+	script.member(
+		"a",
+		[
+			call("conductor_ask", json!({"question":"Which page first?"})),
+			call("work_return", json!({"content":"Page 2 checked."})),
+		],
+	);
+	let (s, shared) = open(&fixture, script).await;
+	drive(&s, "the Participant parks on its question", || async {
+		member_runs(&s, "a").await.iter().any(parked_on_request)
+	})
+	.await;
+	until_holding(&s).await;
+	let asker = member_runs(&s, "a")
+		.await
+		.into_iter()
+		.find(parked_on_request)
+		.unwrap();
+	let id = open_ids(&ledger(&s).await).remove(0);
+	let request: ConductorRequestId = id.parse().unwrap();
+	assert_wait_parity(&s).await;
+	// Before the decision the wait commits.
+	assert_eq!(
+		testing::participant_wait(&s.runtime, asker.id, request)
+			.await
+			.unwrap(),
+		Ok(false)
+	);
+	let (authority, root) = authority(&s).await;
+	let replied = authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"request_reply",
+			json!({"request_id":id,"message":"Start with page 2."}),
+			"reply-first",
+		)
+		.await
+		.unwrap();
+	assert_eq!(replied["delivery"], "delivered", "{replied}");
+	// A wait committing now sees the reply and goes on instead.
+	let late = testing::participant_wait(&s.runtime, asker.id, request)
+		.await
+		.unwrap();
+	let note = late.expect_err("a delivered request is never waited on");
+	assert!(
+		note.contains(&format!(
+			"The Conductor answered your Conductor Question {id}:\nStart with page 2."
+		)),
+		"{note}"
+	);
+	drive(&s, "the Participant resumes", || async {
+		prompts(&shared, "a").len() >= 2
+	})
+	.await;
+	assert!(prompts(&shared, "a")[1].contains("Start with page 2."));
+}
+
+/// 8. A request that opens while the Conductor cannot take input leaves a
+/// durable wake; the sweep delivers it and the Conductor wakes on it.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_request_after_the_conductor_waited_leaves_a_durable_wake(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut script = Script::team(&["a", "b"]);
+	script.conductor = opening(&star_team(&["b"], "standard"));
+	let mut seen = Seen::default();
+	script.brain = Some(Box::new(move |text: &str| match seen.next(text) {
+		Some(notice) => reply(&notice.id, "Page 2 first."),
+		None => say(IDLE),
+	}));
+	script.member(
+		"a",
+		[
+			call("conductor_ask", json!({"question":"Which page first?"})),
+			call("work_return", json!({"content":"Page 2 checked."})),
+		],
+	);
+	let (s, shared) = open(&fixture, script).await;
+	// The Conductor's team wait commits first, with nothing open.
+	s.advance_until(|run| run.recovery.team_wait && run.phase() == RunPhase::Waiting)
+		.await;
+	defer_inputs(&s, s.run, true).await;
+	drive(&s, "the question opens behind the wait", || async {
+		stored(&s)
+			.await
+			.is_some_and(|stored| stored.open_requests == 1)
+	})
+	.await;
+	let owed = stored(&s).await.unwrap();
+	assert!(owed.owes_delivery, "the wake is owed, not dropped");
+	let id = open_ids(&owed.ledger).remove(0);
+	assert_eq!(
+		entry(&owed.ledger, &id).conductor_wake(),
+		&ConductorWake::Pending
+	);
+	let notice = format!("Conductor Question {id} from a:");
+	assert!(
+		!inputs(&s, s.run)
+			.await
+			.iter()
+			.any(|input| input.content.contains(&notice))
+	);
+	defer_inputs(&s, s.run, false).await;
+	testing::reconcile_pass(&s.runtime).await.unwrap();
+	let woken = stored(&s).await.unwrap();
+	assert!(
+		matches!(
+			entry(&woken.ledger, &id).conductor_wake(),
+			ConductorWake::Delivered { run, .. } if *run == s.run
+		),
+		"{:?}",
+		woken.ledger
+	);
+	assert!(
+		inputs(&s, s.run)
+			.await
+			.iter()
+			.any(|input| input.content.contains(&notice))
+	);
+	drive(&s, "the Conductor wakes and answers", || async {
+		open_ids(&ledger(&s).await).is_empty()
+	})
+	.await;
+	drive(&s, "the Participant reads the answer", || async {
+		prompts(&shared, "a").len() >= 2
+	})
+	.await;
+	assert!(prompts(&shared, "a")[1].contains("Page 2 first."));
+}
+
+/// 9. A reply whose response was lost is retried under the same key: the
+/// receipt replays, nothing is delivered twice, and another key is refused.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_retried_reply_replays_its_receipt_without_a_second_delivery(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut script = Script::team(&["a", "b"]);
+	script.conductor = opening(&star_team(&["b"], "standard"));
+	script.brain = Some(holding());
+	script.member(
+		"a",
+		[call(
+			"conductor_ask",
+			json!({"question":"Which page first?"}),
+		)],
+	);
+	let (s, _shared) = open(&fixture, script).await;
+	drive(&s, "the question is open", || async {
+		member_runs(&s, "a").await.iter().any(parked_on_request)
+	})
+	.await;
+	until_holding(&s).await;
+	let id = open_ids(&ledger(&s).await).remove(0);
+	let asker = member_runs(&s, "a")
+		.await
+		.into_iter()
+		.find(parked_on_request)
+		.unwrap();
+	let (authority, root) = authority(&s).await;
+	let input = json!({"request_id":id,"message":"Start with page 2."});
+	let first = authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"request_reply",
+			input.clone(),
+			"lost-response",
+		)
+		.await
+		.unwrap();
+	let revision = stored(&s).await.unwrap().revision;
+	let again = authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"request_reply",
+			input.clone(),
+			"lost-response",
+		)
+		.await
+		.unwrap();
+	assert_eq!(first, again, "the retry replays the committed receipt");
+	assert_eq!(stored(&s).await.unwrap().revision, revision);
+	assert_eq!(replies_to(&s, asker.id).await.len(), 1);
+	assert_eq!(events(&s, "conductor_request.resolved").await.len(), 1);
+	let refused = authority
+		.team_call(&s.runtime, &root, "request_reply", input, "a-new-call")
+		.await
+		.expect_err("a resolved request takes no second reply");
+	assert!(
+		refused.to_string().contains("already resolved"),
+		"{refused}"
+	);
+	assert_eq!(replies_to(&s, asker.id).await.len(), 1);
+	assert_wait_parity(&s).await;
+}
+
+/// 10. Root completion and intake take the Card's head in one order: a request
+/// that opens while the completion turn is in flight refuses the completion,
+/// and once the Card completed no request opens.
+#[rstest::rstest]
+#[tokio::test]
+async fn completion_and_intake_race_on_the_cards_head(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut script = Script::team(&["worker"]);
+	script.conductor = replies([call("goal_propose", json!({"goal":"Check the report."}))]);
+	let mut seen = Seen::default();
+	script.brain = Some(Box::new(move |text: &str| match seen.next(text) {
+		Some(notice) => reply(&notice.id, "One worker already covers the request."),
+		None => say("The report is checked."),
+	}));
+	let (s, shared) = open(&fixture, script).await;
+	// The edit lands after the completion turn started (the Conductor's
+	// second model call answers with its final text), before it commits.
+	let (app, token, thread) = (s.app.clone(), s.token.clone(), s.thread);
+	let calls = shared.clone();
+	let mut posted = false;
+	s.before_reply(move |_| {
+		let completion = calls.lock().unwrap().conductor_prompts.len() == 2;
+		if !completion || std::mem::replace(&mut posted, true) {
+			return None;
+		}
+		let (app, token) = (app.clone(), token.clone());
+		Some(Box::pin(async move {
+			let (status, body) = common::post(
+				&app,
+				&token,
+				&format!("/api/threads/{thread}/topology/requests"),
+				json!({"expected_revision":0,"document":star_team(&["b"], "standard"),
+					"changes":[],"reason":"Add a reviewer.","summary":"Add a reviewer."}),
+			)
+			.await;
+			assert_eq!(status, 200, "{body}");
+		}))
+	});
+	drive(&s, "the Conductor completes", || async {
+		conductor(&s).await.phase() == RunPhase::Completed
+	})
+	.await;
+	let ledger = ledger(&s).await;
+	let request = ledger.requests().next().unwrap();
+	let id = request.id().to_string();
+	assert!(
+		conductor_prompts(&shared)
+			.iter()
+			.any(|text| text.contains(&format!("Conductor Requests still need a decision: {id}."))),
+		"the completion in flight was refused"
+	);
+	assert!(matches!(
+		request.outcome(),
+		Some(RequestResolutionOutcome::Declined { .. })
+	));
+	// After the completion no request opens on the Card.
+	let (status, refused) = common::post(
+		&s.app,
+		&s.token,
+		&format!("/api/threads/{}/topology/requests", s.thread),
+		json!({"expected_revision":0,"document":document(),"changes":[],
+			"reason":"Too late.","summary":"Too late."}),
+	)
+	.await;
+	assert_ne!(status, 200, "{refused}");
+	assert_eq!(ledger_len(&s).await, 1);
+}
+
+async fn ledger_len(s: &Scenario) -> usize {
+	ledger(s).await.requests().count()
+}
+
+/// 11. A reply decided while its Participant could not take it is owed; when
+/// that Participant is stopped before the delayed delivery, the reply never
+/// lands on the stopped Run and the request closes formally instead of
+/// staying owed, and a fresh team does not inherit it.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_reply_owed_to_a_stopped_participant_closes_without_reaching_it(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let team = star_team(&["b"], "standard");
+	let mut script = Script::team(&["a", "b"]);
+	script.conductor = plan_opening(&plan(0, [plan_task("first", team.clone())]));
+	script.brain = Some(holding());
+	script.member(
+		"a",
+		[
+			call("conductor_ask", json!({"question":"Which page first?"})),
+			call("work_return", json!({"content":"Page 2 checked."})),
+		],
+	);
+	let (s, shared) = open(&fixture, script).await;
+	drive(&s, "the question is open", || async {
+		member_runs(&s, "a").await.iter().any(parked_on_request)
+	})
+	.await;
+	until_holding(&s).await;
+	let id = open_ids(&ledger(&s).await).remove(0);
+	let stopped = member_runs(&s, "a")
+		.await
+		.into_iter()
+		.find(parked_on_request)
+		.unwrap();
+	// The reply is decided while the Participant's inbox defers it.
+	defer_inputs(&s, stopped.id, true).await;
+	let (authority, root) = authority(&s).await;
+	let replied = authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"request_reply",
+			json!({"request_id":id,"message":"Start with page 2."}),
+			"reply-before-stop",
+		)
+		.await
+		.unwrap();
+	assert_eq!(replied["delivery"], "pending_delivery", "{replied}");
+	assert!(stored(&s).await.unwrap().owes_delivery);
+	// The Participant is stopped before the delivery happens.
+	defer_inputs(&s, stopped.id, false).await;
+	let (status, body) = common::post(
+		&s.app,
+		&s.token,
+		&format!("/api/executions/{}/control", stopped.id),
+		json!({"action":"cancel"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+	drive(&s, "the stopped Run ends", || async {
+		run(&s, stopped.id).await.phase().is_terminal()
+	})
+	.await;
+	testing::reconcile_pass(&s.runtime).await.unwrap();
+	let ledger = ledger(&s).await;
+	let request = entry(&ledger, &id);
+	assert_eq!(
+		request.outcome(),
+		Some(&RequestResolutionOutcome::Answered {
+			message: "Start with page 2.".into()
+		}),
+		"the decision itself stands"
+	);
+	assert_eq!(
+		request.delivery(),
+		Some(&DeliveryState::TerminalClosure(
+			TerminalClosure::OriginEnded
+		)),
+		"{ledger:?}"
+	);
+	assert!(replies_to(&s, stopped.id).await.is_empty());
+	assert_eq!(
+		prompts(&shared, "a").len(),
+		1,
+		"the stopped Run never resumed"
+	);
+	let after = stored(&s).await.unwrap();
+	assert_eq!((after.open_requests, after.owes_delivery), (0, false));
+	// A fresh team on the same seat starts clean: nothing is redelivered.
+	until_holding(&s).await;
+	let (restart, root) = self::authority(&s).await;
+	let next = plan(1, [plan_task("second", team.clone())]);
+	restart
+		.team_call(
+			&s.runtime,
+			&root,
+			"task_plan_apply",
+			json!({"document":next.to_string()}),
+			"restart-team",
+		)
+		.await
+		.unwrap();
+	drive(&s, "the replacement starts", || async {
+		prompts(&shared, "a").len() >= 2
+	})
+	.await;
+	testing::reconcile_pass(&s.runtime).await.unwrap();
+	let replacement = member_runs(&s, "a")
+		.await
+		.into_iter()
+		.find(|run| run.id != stopped.id)
+		.expect("the fresh team started a new Run for a");
+	assert!(replies_to(&s, replacement.id).await.is_empty());
+	assert!(!prompts(&shared, "a")[1].contains("Start with page 2."));
+	assert_eq!(ledger_len(&s).await, 1);
+}
+
+/// 12. A request a Proposal opened is settled only through its Proposal:
+/// a generic reply and `resolves` refuse it.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_proposal_request_refuses_a_generic_reply_and_resolves(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let change = plan(1, [plan_task("review", pair("rw", "rh"))]);
+	let mut script = Script::team(&["w", "h"]);
+	script.conductor = plan_opening(&plan(0, [plan_task("check", pair("w", "h"))]));
+	script.brain = Some(holding());
+	script.member(
+		"w",
+		[call(
+			"topology_request",
+			json!({"task_plan":change,"reason":"Add an independent review."}),
+		)],
+	);
+	let (s, _shared) = open(&fixture, script).await;
+	drive(&s, "the proposal is open", || async {
+		stored(&s)
+			.await
+			.is_some_and(|stored| stored.open_requests == 1)
+	})
+	.await;
+	until_holding(&s).await;
+	let id = open_ids(&ledger(&s).await).remove(0);
+	let (authority, root) = authority(&s).await;
+	let refused = authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"request_reply",
+			json!({"request_id":id,"message":"No."}),
+			"generic-reply",
+		)
+		.await
+		.expect_err("a Proposal's request takes no generic reply");
+	assert!(
+		refused.to_string().contains("belongs to a Proposal"),
+		"{refused}"
+	);
+	let other = plan(1, [plan_task("audit", pair("aw", "ah"))]);
+	let refused = authority
+		.task_plan_call(
+			&s.runtime,
+			&root,
+			"task_plan_apply",
+			json!({"document":other.to_string(),"resolves":[id]}),
+			"resolves-proposal",
+		)
+		.await
+		.expect_err("resolves never names a Proposal's request");
+	assert!(
+		refused.to_string().contains("belongs to a Proposal"),
+		"{refused}"
+	);
+	let ledger = ledger(&s).await;
+	assert_eq!(open_ids(&ledger), vec![id]);
+	assert_eq!(
+		s.card().await["task_plan"]["plan"]["revision"],
+		1,
+		"the refused change left the plan alone"
+	);
+	assert_wait_parity(&s).await;
+}
+
+/// 13. A Participant Proposal that conflicts with one under review is refused
+/// at once: no request opens and the Participant does not wait.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_conflicting_participant_proposal_is_refused_at_once(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let first = plan(1, [plan_task("review", pair("rw", "rh"))]);
+	let second = plan(1, [plan_task("audit", pair("aw", "ah"))]);
+	let mut script = Script::team(&["cw", "ch", "dw", "dh"]);
+	script.conductor = plan_opening(&plan(
+		0,
+		[
+			plan_task("check", pair("cw", "ch")),
+			plan_task("draft", pair("dw", "dh")),
+		],
+	));
+	script.brain = Some(holding());
+	script.member(
+		"cw",
+		[call(
+			"topology_request",
+			json!({"task_plan":first,"reason":"Add a review task."}),
+		)],
+	);
+	script.member(
+		"dw",
+		[
+			call(
+				"conductor_ask",
+				json!({"question":"May I propose an audit?"}),
+			),
+			call(
+				"topology_request",
+				json!({"task_plan":second,"reason":"Add an audit task."}),
+			),
+			call("work_return", json!({"content":"Drafted."})),
+		],
+	);
+	let (s, shared) = open(&fixture, script).await;
+	drive(&s, "the proposal and the question are open", || async {
+		stored(&s)
+			.await
+			.is_some_and(|stored| stored.open_requests == 2)
+	})
+	.await;
+	until_holding(&s).await;
+	let ledger_now = ledger(&s).await;
+	let question = ledger_now
+		.open_requests()
+		.find(|request| request.kind() == ConductorRequestKind::ConductorQuestion)
+		.unwrap()
+		.id()
+		.to_string();
+	let (authority, root) = authority(&s).await;
+	authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"request_reply",
+			json!({"request_id":question,"message":"Yes, propose it."}),
+			"allow-audit",
+		)
+		.await
+		.unwrap();
+	drive(&s, "the second proposer reads its refusal", || async {
+		prompts(&shared, "dw").len() >= 3
+	})
+	.await;
+	let dw = prompts(&shared, "dw");
+	assert!(dw[2].contains("proposal_under_review"), "{}", dw[2]);
+	let ledger = ledger(&s).await;
+	assert_eq!(ledger.requests().count(), 2, "{ledger:?}");
+	assert_eq!(
+		ledger
+			.open_requests()
+			.filter(|request| request.proposal().is_some())
+			.count(),
+		1
+	);
+}
+
+/// 14. A conflicting Graph View edit stays an unadmitted Draft that opens no
+/// request; a reviewed Proposal that `recover_review` returns to Draft keeps
+/// its request open.
+#[rstest::rstest]
+#[tokio::test]
+async fn an_unadmitted_draft_opens_nothing_and_a_recovered_draft_stays_open(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let proposed = plan(1, [plan_task("review", pair("rw", "rh"))]);
+	let mut script = Script::team(&["w", "h"]);
+	script.conductor = plan_opening(&plan(0, [plan_task("check", pair("w", "h"))]));
+	script.brain = Some(holding());
+	script.member(
+		"w",
+		[call(
+			"topology_request",
+			json!({"task_plan":proposed,"reason":"Add an independent review."}),
+		)],
+	);
+	let (s, _shared) = open(&fixture, script).await;
+	drive(&s, "the proposal is under review", || async {
+		stored(&s)
+			.await
+			.is_some_and(|stored| stored.open_requests == 1)
+	})
+	.await;
+	until_holding(&s).await;
+	let id = open_ids(&ledger(&s).await).remove(0);
+	let messages = card_messages(&s).await.len();
+	let edit = plan(1, [plan_task("audit", pair("aw", "ah"))]);
+	let (status, posted) = common::post(
+		&s.app,
+		&s.token,
+		&format!("/api/threads/{}/topology/requests", s.thread),
+		json!({"expected_revision":1,"task_plan":true,"document":edit,"changes":[],
+			"reason":"Audit it too.","summary":"Audit."}),
+	)
+	.await;
+	assert_eq!(status, 200, "{posted}");
+	assert_ne!(posted["plan_review"]["status"], "reviewing", "{posted}");
+	assert_eq!(
+		ledger_len(&s).await,
+		1,
+		"an unadmitted Draft opens no request"
+	);
+	assert_eq!(card_messages(&s).await.len(), messages);
+	// The plan moves on: the reviewed Proposal goes back to Draft, and its
+	// request stays open for the Conductor to decide.
+	let (authority, root) = authority(&s).await;
+	authority
+		.task_plan_call(
+			&s.runtime,
+			&root,
+			"task_plan_apply",
+			json!({"document":plan(1, [plan_task("summary", pair("sw", "sh"))]).to_string()}),
+			"move-on",
+		)
+		.await
+		.unwrap();
+	let ledger = ledger(&s).await;
+	assert_eq!(open_ids(&ledger), vec![id.clone()]);
+	let proposals = s.card().await["task_plan"]["proposals"].clone();
+	let request_proposal = entry(&ledger, &id).proposal().unwrap().to_string();
+	let recovered = proposals
+		.as_array()
+		.into_iter()
+		.flatten()
+		.find(|proposal| proposal["id"] == request_proposal)
+		.unwrap_or_else(|| panic!("{proposals}"));
+	assert_eq!(recovered["status"], "draft", "{proposals}");
+}
+
+/// 15. Identical questions: the third is admitted and sets a Send Hold, the
+/// fourth is refused `send_held`, and lifting the hold lets the next one
+/// through without reopening anything.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_send_hold_stops_the_fourth_identical_question_until_lifted(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let ask = || call("conductor_ask", json!({"question":"Same question."}));
+	let mut script = Script::team(&["a", "b"]);
+	script.conductor = opening(&star_team(&["b"], "standard"));
+	let mut seen = Seen::default();
+	script.brain = Some(Box::new(move |text: &str| match seen.next(text) {
+		Some(notice) => reply(&notice.id, "Same answer."),
+		None => say(IDLE),
+	}));
+	script.member(
+		"a",
+		[
+			ask(),
+			ask(),
+			ask(),
+			ask(),
+			call("conductor_ask", json!({"question":"A new question."})),
+		],
+	);
+	let (s, shared) = open(&fixture, script).await;
+	// The fifth question comes after the person lifted the hold.
+	let (app, token, thread) = (s.app.clone(), s.token.clone(), s.thread);
+	let mut lifted = false;
+	s.before_reply(move |body| {
+		let text = extract_messages(body).0;
+		let held = text.contains("send_held") && text.contains("Your Participant id is a.");
+		if !held || std::mem::replace(&mut lifted, true) {
+			return None;
+		}
+		let (app, token) = (app.clone(), token.clone());
+		Some(Box::pin(async move {
+			let (status, card) =
+				common::get(&app, &token, &format!("/api/threads/{thread}/topology")).await;
+			assert_eq!(status, 200, "{card}");
+			let hold = card["send_holds"][0]["id"].as_str().unwrap().to_owned();
+			let (status, body) = common::post(
+				&app,
+				&token,
+				&format!("/api/threads/{thread}/topology/send-holds/{hold}/lift"),
+				json!({}),
+			)
+			.await;
+			assert_eq!(status, 200, "{body}");
+			assert_eq!(body["lifted"], true);
+		}))
+	});
+	drive(&s, "the question after the lift opens", || async {
+		ledger_len_or_zero(&s).await == 4
+	})
+	.await;
+	let ledger = ledger(&s).await;
+	// The third identical question is admitted, the fourth is not, the one
+	// after the lift is.
+	let same: Vec<&ConductorRequest> = ledger
+		.requests()
+		.filter(|request| request.text() == "Same question.")
+		.collect();
+	assert_eq!(same.len(), 3, "{ledger:?}");
+	assert_eq!(
+		ledger
+			.requests()
+			.filter(|request| request.text() == "A new question.")
+			.count(),
+		1,
+		"{ledger:?}"
+	);
+	let a = prompts(&shared, "a");
+	assert!(a[4].contains("send_held"), "{}", a[4]);
+	// Lifting reopens nothing: the three answered requests stay closed.
+	assert!(same.iter().all(|request| !request.is_open()), "{ledger:?}");
+	assert!(lifted_once(&s).await);
+}
+
+async fn ledger_len_or_zero(s: &Scenario) -> usize {
+	stored(s)
+		.await
+		.map_or(0, |stored| stored.ledger.requests().count())
+}
+
+async fn lifted_once(s: &Scenario) -> bool {
+	s.card().await["send_holds"]
+		.as_array()
+		.is_none_or(Vec::is_empty)
+}
+
+/// 16. Participants with the same name in two Subnodes: a reply resolves the
+/// request of exactly one of them.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_reply_resolves_only_its_own_subnodes_participant(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut script = Script::team(&["a", "b"]);
+	script.conductor = plan_opening(&plan(
+		0,
+		[
+			plan_task("check", pair("a", "b")),
+			plan_task("draft", pair("a", "b")),
+		],
+	));
+	script.brain = Some(holding());
+	let question = || call("conductor_ask", json!({"question":"Which page first?"}));
+	script.member(
+		"a",
+		[
+			question(),
+			question(),
+			call("work_return", json!({"content":"Done."})),
+		],
+	);
+	let (s, _shared) = open(&fixture, script).await;
+	drive(&s, "both namesakes ask", || async {
+		stored(&s)
+			.await
+			.is_some_and(|stored| stored.open_requests == 2)
+	})
+	.await;
+	until_holding(&s).await;
+	let ledger_now = ledger(&s).await;
+	let both: Vec<(String, Uuid, Option<Uuid>)> = ledger_now
+		.requests()
+		.map(|request| {
+			(
+				request.id().to_string(),
+				origin_run(request),
+				request.origin().subnode(),
+			)
+		})
+		.collect();
+	assert_ne!(both[0].2, both[1].2, "two Subnodes: {both:?}");
+	let (authority, root) = authority(&s).await;
+	authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"request_reply",
+			json!({"request_id":both[0].0,"message":"Page 2."}),
+			"reply-one",
+		)
+		.await
+		.unwrap();
+	let ledger = ledger(&s).await;
+	assert!(matches!(
+		entry(&ledger, &both[0].0).delivery(),
+		Some(DeliveryState::Delivered { run, .. }) if *run == both[0].1
+	));
+	assert_eq!(open_ids(&ledger), vec![both[1].0.clone()]);
+	assert_eq!(replies_to(&s, both[0].1).await.len(), 1);
+	assert!(replies_to(&s, both[1].1).await.is_empty());
+	assert_wait_parity(&s).await;
+}
+
+/// 17. A Work Queue item's Topology Request settles with a disposition:
+/// `continue_item` keeps the item's pinned Topology and wakes its seat;
+/// `migrate_item` moves the item to a successor attempt on the new revision
+/// and never wakes the old Run.
+#[rstest::rstest]
+#[tokio::test]
+async fn work_queue_item_requests_continue_or_migrate_the_item(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
+	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	script.conductor = opening(&ocr_topology());
+	let mut seen = Seen::default();
+	let mut revision = 1;
+	let mut document = ocr_topology();
+	// The two requests reach the Conductor in either order; remember which
+	// revision the migrating change made.
+	let migrated_to = Arc::new(Mutex::new(None::<u64>));
+	let migrating = migrated_to.clone();
+	script.brain = Some(Box::new(move |text: &str| {
+		let Some(notice) = seen.next(text) else {
+			return say(IDLE);
+		};
+		let disposition = if notice.from.contains("page-1") {
+			"continue_item"
+		} else {
+			*migrating.lock().unwrap() = Some(revision + 1);
+			"migrate_item"
+		};
+		document["why_entry_exit"] = json!(format!("Revised for {}.", notice.id));
+		let mut dispositions = serde_json::Map::new();
+		dispositions.insert(notice.id.clone(), json!(disposition));
+		let applied = call(
+			"topology_apply",
+			json!({"document":document.to_string(),"revision":revision,
+				"resolves":[notice.id],"dispositions":dispositions}),
+		);
+		revision += 1;
+		applied
+	}));
+	script.member(
+		"feeder",
+		[
+			call(
+				"queue_enqueue",
+				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
+					{"item_id":"page-1","instruction":"Read page 1."},
+					{"item_id":"page-2","instruction":"Read page 2."}
+				]}),
+			),
+			say("The pages are queued."),
+		],
+	);
+	script.seat(
+		"reader",
+		"page-1",
+		[
+			call(
+				"topology_request",
+				json!({"reason":"Page 1 needs a wider review."}),
+			),
+			call("pass", json!({"content":"Page 1 read."})),
+		],
+	);
+	script.seat(
+		"reader",
+		"page-2",
+		[
+			call(
+				"topology_request",
+				json!({"reason":"Page 2 needs the new layout."}),
+			),
+			call("pass", json!({"content":"Page 2 read on the new layout."})),
+		],
+	);
+	let (s, shared) = open(&fixture, script).await;
+	drive(&s, "both item requests are settled", || async {
+		stored(&s).await.is_some_and(|stored| {
+			stored.ledger.requests().count() == 2 && stored.open_requests == 0
+		})
+	})
+	.await;
+	let ledger = ledger(&s).await;
+	let by_item = |item: &str| {
+		ledger
+			.requests()
+			.find(|request| {
+				matches!(request.origin(), RequestOrigin::WorkQueueParticipant { item_id, .. } if item_id == item)
+			})
+			.unwrap()
+	};
+	let (kept, moved) = (by_item("page-1"), by_item("page-2"));
+	assert!(matches!(
+		kept.outcome(),
+		Some(RequestResolutionOutcome::ResolvedByChange { .. })
+	));
+	assert!(
+		matches!(kept.delivery(), Some(DeliveryState::Delivered { run, .. }) if *run == origin_run(kept))
+	);
+	let Some(RequestResolutionOutcome::MigratedToSuccessor { successor, .. }) = moved.outcome()
+	else {
+		panic!("{moved:?}");
+	};
+	assert_eq!(successor.attempt, 2);
+	assert!(matches!(
+		moved.delivery(),
+		Some(DeliveryState::TerminalClosure(
+			TerminalClosure::Transferred { .. }
+		))
+	));
+	// The old attempt's Run never hears a reply and does not run on.
+	let old = origin_run(moved);
+	assert!(replies_to(&s, old).await.is_empty());
+	drive(&s, "the old attempt's Run ends", || async {
+		run(&s, old).await.phase().is_terminal()
+	})
+	.await;
+	let card = s.card().await;
+	let page1 = item_record(&card, PAGES_QUEUE, "page-1");
+	assert_eq!(page1["attempts"], 1, "{page1}");
+	assert_eq!(
+		page1["revision"], 1,
+		"continue_item keeps the pinned Topology: {page1}"
+	);
+	let page2 = item_record(&card, PAGES_QUEUE, "page-2");
+	assert_eq!(page2["attempts"], 2, "{page2}");
+	let migrated = migrated_to.lock().unwrap().expect("page-2 migrated");
+	assert_eq!(
+		page2["revision"], migrated,
+		"the successor runs on the new revision: {page2}"
+	);
+	// The successor seat starts once, told what moved and with the question
+	// its predecessor left open answered by the Migration.
+	drive(&s, "the successor attempt starts", || async {
+		prompts(&shared, "reader/page-2")
+			.iter()
+			.skip(1)
+			.any(|text| text.contains("this is attempt 2"))
+	})
+	.await;
+	let successor = prompts(&shared, "reader/page-2")
+		.into_iter()
+		.skip(1)
+		.find(|text| text.contains("this is attempt 2"))
+		.unwrap();
+	assert!(
+		successor.contains(&format!(
+			"The Migration answers what you asked the Conductor: {}",
+			moved.id()
+		)),
+		"{successor}"
+	);
+	let card = s.card().await;
+	assert_eq!(
+		item_record(&card, PAGES_QUEUE, "page-2")["attempts"],
+		2,
+		"no third attempt"
+	);
+}
+
+/// 18. A Work Queue item waiting on its Conductor Question is not failed by
+/// the queue: evaluation and reconciliation leave it running until the reply.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_waiting_item_request_never_fails_the_item(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
+	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	script.conductor = opening(&ocr_topology());
+	script.brain = Some(holding());
+	script.member(
+		"feeder",
+		[
+			call(
+				"queue_enqueue",
+				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
+					{"item_id":"page-1","instruction":"Read page 1."}
+				]}),
+			),
+			say("The page is queued."),
+		],
+	);
+	script.seat(
+		"reader",
+		"page-1",
+		[
+			call(
+				"conductor_ask",
+				json!({"question":"Are the totals in euros?"}),
+			),
+			call("pass", json!({"content":"Page 1 read in euros."})),
+		],
+	);
+	let (s, shared) = open(&fixture, script).await;
+	drive(&s, "the item's question is open", || async {
+		stored(&s)
+			.await
+			.is_some_and(|stored| stored.open_requests == 1)
+	})
+	.await;
+	until_holding(&s).await;
+	let id = open_ids(&ledger(&s).await).remove(0);
+	for _ in 0..5 {
+		testing::work_queue_evaluation_pass(&s.runtime, Utc::now())
+			.await
+			.unwrap();
+		testing::work_queue_settle_ready_items(&s.runtime, &TEST_FIXTURE, s.thread, false)
+			.await
+			.unwrap();
+		testing::reconcile_pass(&s.runtime).await.unwrap();
+		tick(&worker(&s).await).await;
+	}
+	let card = s.card().await;
+	let item = item_record(&card, PAGES_QUEUE, "page-1");
+	assert_eq!(item["status"], "running", "{item}");
+	assert_eq!(item["attempts"], 1, "{item}");
+	assert!(item["error"].is_null(), "{item}");
+	assert_eq!(open_ids(&ledger(&s).await), vec![id.clone()]);
+	assert_wait_parity(&s).await;
+	let (authority, root) = authority(&s).await;
+	authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"request_reply",
+			json!({"request_id":id,"message":"Yes, euros."}),
+			"answer-item",
+		)
+		.await
+		.unwrap();
+	drive(&s, "the item seat resumes with the answer", || async {
+		prompts(&shared, "reader/page-1").len() >= 2
+	})
+	.await;
+	assert!(prompts(&shared, "reader/page-1")[1].contains("Yes, euros."));
+	let card = s.card().await;
+	assert_eq!(item_record(&card, PAGES_QUEUE, "page-1")["attempts"], 1);
+}
+
+/// 19. A Conductor wait is allowed with no Runnable node when something a
+/// person or a resolver ends backs it, and refused when nothing but the
+/// Conductor could move what it awaits.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_wait_needs_a_live_proof_even_with_nothing_runnable(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut script = Script::team(&["a", "b"]);
+	script.conductor = opening(&star_team(&["b"], "standard"));
+	script.brain = Some(Box::new(|_: &str| say(IDLE)));
+	script.member(
+		"a",
+		[
+			ask_person("Which page should I check first?"),
+			call("work_return", json!({"content":"Page 2 checked."})),
+		],
+	);
+	let (s, shared) = open(&fixture, script).await;
+	drive(&s, "the Participant waits on the person", || async {
+		pending_human_request_matching(&s, "Which page should I check first?")
+			.await
+			.is_some()
+			&& conductor(&s).await.phase() == RunPhase::Waiting
+	})
+	.await;
+	let root = conductor(&s).await;
+	let tasks: Vec<Uuid> = root.recovery.team_tasks.clone();
+	let asker = member_runs(&s, "a")
+		.await
+		.into_iter()
+		.find(|run| run.phase() == RunPhase::Waiting)
+		.unwrap();
+	assert!(
+		matches!(&asker.state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Human { .. })),
+		"{:?}",
+		asker.state
+	);
+	assert!(!tasks.is_empty(), "the Conductor awaits its team");
+	// Nothing on the Card is Runnable; the person's answer backs the wait.
+	assert_eq!(
+		testing::conductor_wait(&s.runtime, s.run, Some(AbandoningWait::TeamWait), &tasks)
+			.await
+			.unwrap(),
+		None
+	);
+	// A wait that names nothing a person or a resolver moves has no proof:
+	// only the Conductor (or the wait ceiling) could end it. A seat only the
+	// Conductor can dispatch is the same case; `deadlock.rs` unit tests pin
+	// that owner, since no worker state leaves a seat undispatched here.
+	let denial = testing::conductor_wait(&s.runtime, s.run, Some(AbandoningWait::TeamWait), &[])
+		.await
+		.unwrap()
+		.expect("a wait backed by nothing is refused");
+	assert!(denial.awaits_nothing(), "{}", denial.message());
+	assert!(
+		denial
+			.message()
+			.contains("Nothing awaited makes progress on its own"),
+		"{}",
+		denial.message()
+	);
+	// The worker commits the backed wait: a person's message wakes the
+	// Conductor, it ends its turn, and the wait is not refused.
+	let turns = conductor_prompts(&shared).len();
+	s.followup("Any news?").await;
+	drive(&s, "the Conductor waits again", || async {
+		conductor_prompts(&shared).len() > turns && conductor(&s).await.phase() == RunPhase::Waiting
+	})
+	.await;
+	assert!(
+		!conductor_prompts(&shared)
+			.iter()
+			.any(|text| text.contains("The Conductor may not")),
+		"a wait backed by a person's answer is never refused"
+	);
+	let question = pending_human_request_matching(&s, "Which page should I check first?")
+		.await
+		.unwrap();
+	answer_human(&s, question, "Page 2.").await;
+	drive(&s, "the Conductor completes", || async {
+		conductor(&s).await.phase() == RunPhase::Completed
+	})
+	.await;
+}
+
+/// 20. A Root Task without a Task Plan cannot complete over an open Graph View
+/// request; declining it lets the completion through and tells the person.
+#[rstest::rstest]
+#[tokio::test]
+async fn an_open_graph_view_request_blocks_a_planless_completion(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut script = Script::team(&["worker"]);
+	let mut steps: VecDeque<Turn> = replies([
+		call("goal_propose", json!({"goal":"Check the report."})),
+		say("The report is checked."),
+	]);
+	steps.push_back(Box::new(|text: &str| {
+		let notice = notices(text).into_iter().next().expect("the edit's notice");
+		reply(&notice.id, "One worker already covers the request.")
+	}));
+	steps.push_back(fixed(say("The report is checked.")));
+	script.conductor = steps;
+	let (s, shared) = open(&fixture, script).await;
+	let (status, posted) = common::post(
+		&s.app,
+		&s.token,
+		&format!("/api/threads/{}/topology/requests", s.thread),
+		json!({"expected_revision":0,"document":star_team(&["b"], "standard"),"changes":[],
+			"reason":"Add a reviewer.","summary":"Add a reviewer."}),
+	)
+	.await;
+	assert_eq!(status, 200, "{posted}");
+	drive(&s, "the Conductor completes", || async {
+		conductor(&s).await.phase() == RunPhase::Completed
+	})
+	.await;
+	let ledger = ledger(&s).await;
+	let request = ledger.requests().next().unwrap();
+	let id = request.id().to_string();
+	let prompts = conductor_prompts(&shared);
+	assert!(
+		prompts[2].contains(&format!("Conductor Requests still need a decision: {id}.")),
+		"{}",
+		prompts[2]
+	);
+	assert_eq!(
+		request.outcome(),
+		Some(&RequestResolutionOutcome::Declined {
+			reason: "One worker already covers the request.".into()
+		})
+	);
+	assert!(matches!(
+		request.delivery(),
+		Some(DeliveryState::TerminalClosure(
+			TerminalClosure::PersonOrigin { .. }
+		))
+	));
+	assert!(card_messages(&s).await.iter().any(|text| text
+		== &format!(
+			"The Conductor declined your Topology Request {id}:\nOne worker already covers the request."
+		)));
+	assert!(s.card().await["topology"].is_null());
+}
+
+/// 21. Bindings before Conductor Requests keep working beside the contract:
+/// a legacy Conductor's team has no `conductor_ask` and its Topology Request
+/// stays a legacy route, and no Card hands over to a legacy Conductor while
+/// a request of the contract is open.
+#[rstest::rstest]
+#[case::legacy_binding(true)]
+#[case::handover_guard(false)]
+#[tokio::test]
+async fn legacy_bindings_coexist_and_never_inherit_an_open_request(
+	#[case] legacy: bool,
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_domain::tool::conductor::{ID, READING_VERSION};
+	if legacy {
+		let mut script = Script::team(&["a", "b"]);
+		script.conductor = opening(&star_team(&["b"], "standard"));
+		script.brain = Some(holding());
+		script.member(
+			"a",
+			[call(
+				"topology_request",
+				json!({"reason":"Add a second reviewer."}),
+			)],
+		);
+		let (s, shared) = open(&fixture, script).await;
+		s.pin_conductor(READING_VERSION).await;
+		drive(
+			&s,
+			"the legacy Topology Request reaches the Conductor",
+			|| async { requests_mentioning_reason(&s, "Add a second reviewer.").await },
+		)
+		.await;
+		assert!(
+			!shared.lock().unwrap().tools["a"]
+				.iter()
+				.any(|tool| tool == "conductor_ask"),
+			"a legacy Conductor's team has no conductor_ask"
+		);
+		assert!(stored(&s).await.is_none(), "no ledger for a legacy Card");
+		return;
+	}
+	let mut script = Script::team(&["worker"]);
+	script.conductor = replies([call("goal_propose", json!({"goal":"Check the report."}))]);
+	script.brain = Some(holding());
+	let (s, _shared) = open(&fixture, script).await;
+	let (status, posted) = common::post(
+		&s.app,
+		&s.token,
+		&format!("/api/threads/{}/topology/requests", s.thread),
+		json!({"expected_revision":0,"document":document(),"changes":[],
+			"reason":"Use one worker.","summary":"Use one worker."}),
+	)
+	.await;
+	assert_eq!(status, 200, "{posted}");
+	until_holding(&s).await;
+	let id = open_ids(&ledger(&s).await).remove(0);
+	let aidash_server::authorization::identity::Actor::Subject(identity) =
+		(aidash_server::authorization::Authorization {
+			pool: s.runtime.store.pool.clone(),
+		})
+		.authenticate(&s.token)
+		.await
+		.unwrap()
+	else {
+		panic!("expected a subject");
+	};
+	let root = conductor(&s).await;
+	let legacy: aidash_domain::registry::EntityRef =
+		serde_json::from_value(json!({"id":ID,"version":READING_VERSION})).unwrap();
+	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
+	let refused = aidash_server::authorization::execution::delegate(
+		&s.runtime,
+		&identity,
+		root.task_id,
+		&node,
+		&legacy,
+	)
+	.await
+	.expect_err("an open request never moves to a legacy Conductor");
+	let text = refused.to_string();
+	assert!(text.contains("open Conductor Requests"), "{text}");
+	assert!(text.contains(&id), "{text}");
+	assert_eq!(
+		conductor(&s).await.agent_version,
+		aidash_domain::tool::conductor::VERSION
+	);
+}
+
+/// Whether the Conductor read a Topology Request with `reason`.
+async fn requests_mentioning_reason(s: &Scenario, reason: &str) -> bool {
+	s.requests.lock().unwrap().iter().any(|request| {
+		request["tools"].to_string().contains("goal_propose")
+			&& request["messages"].to_string().contains(reason)
+	})
+}

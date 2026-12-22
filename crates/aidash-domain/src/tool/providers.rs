@@ -107,6 +107,7 @@ pub fn core_provider(operation: &str) -> Option<&'static str> {
 		op if super::conductor::TOOLS.contains(&op)
 			|| super::conductor::LEGACY_TOOLS.contains(&op)
 			|| super::conductor::TASK_PLAN_TOOLS.contains(&op)
+			|| super::conductor::REQUEST_TOOLS.contains(&op)
 			|| op == "queue_wave_read" =>
 		{
 			"core.conductor@1"

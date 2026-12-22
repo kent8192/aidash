@@ -101,6 +101,11 @@ pub struct DeploymentSettings {
 	/// API, Worker and recovery process accepts keyed Asks and nullable delivery rows.
 	#[setting(default = "false")]
 	pub keyed_asks_enabled: bool,
+	/// Enable phase-2 Conductor Request admissions (ADR 0240 §8). Keep `false`
+	/// during the phase-1 reader-first rollout until every API, Worker and
+	/// recovery process reads Conductor Request Journal and ledger shapes.
+	#[setting(default = "false")]
+	pub conductor_requests_enabled: bool,
 	/// Whether every Tenant on this Offering may enable Docker.
 	#[setting(default = "false")]
 	pub scratch_docker_allowed: bool,

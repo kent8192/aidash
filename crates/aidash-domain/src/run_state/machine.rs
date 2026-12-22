@@ -25,6 +25,15 @@ pub enum RunEventKind {
 	ModelCompleted,
 	ToolRecorded,
 	RepeatPaused,
+	/// The Root Conductor left the same Conductor Requests undecided at two
+	/// turn ends in a row (ADR 0240 §6).
+	ConductorRequestsStalled,
+	/// A Participant gated on its Conductor Request parks until the reply
+	/// reaches it (ADR 0240 §2).
+	WaitingForConductor,
+	/// The Card Writer refused a Conductor's turn-end wait or completion; the
+	/// Run thinks again with the refusal as Goal feedback (ADR 0240 §6).
+	ConductorWaitRefused,
 	MessageReceived,
 	MessageReadRequired,
 	MessageSummaryRequired,
@@ -106,6 +115,9 @@ impl RunEventKind {
 			Self::ModelCompleted => "model.completed",
 			Self::ToolRecorded => "execution.tool_recorded",
 			Self::RepeatPaused => "execution.repeat_paused",
+			Self::ConductorRequestsStalled => "execution.conductor_requests_stalled",
+			Self::WaitingForConductor => "execution.waiting_for_conductor",
+			Self::ConductorWaitRefused => "execution.conductor_wait_refused",
 			Self::MessageReceived => "execution.message_received",
 			Self::MessageReadRequired => "execution.message_read_required",
 			Self::MessageSummaryRequired => "execution.message_summary_required",
@@ -220,6 +232,7 @@ impl RunEventKind {
 				| Self::OutageWaiting
 				| Self::FailurePending
 				| Self::RepeatPaused
+				| Self::ConductorRequestsStalled
 				| Self::FailureDeferredForConnection
 				| Self::SettleWaiting
 		)
@@ -243,6 +256,7 @@ impl RunEventKind {
 		matches!(
 			self,
 			Self::RepeatPaused
+				| Self::ConductorRequestsStalled
 				| Self::AuthorizationBlocked
 				| Self::BudgetExhausted
 				| Self::MediaRouteBlocked
@@ -493,6 +507,9 @@ pub struct OutageWaitRequest {
 pub enum StepObservation {
 	/// A tool call returned the exact same fixable error three times.
 	RepeatRefusalLimit { tool: String, detail: String },
+	/// The Root Conductor's turn end was refused twice for the same open
+	/// Conductor Requests (ADR 0240 §6): open a Run-owned Intervention.
+	ConductorRequestsUnresolved { detail: String },
 	/// The step observed a recoverable wait that suspends the current state.
 	WaitOnOutage(OutageWaitRequest),
 	/// The step observed a retryable condition with a scheduled wake time.
@@ -618,6 +635,9 @@ pub enum TaskWaitCause {
 	ChildrenStillRunning,
 	/// A wake read one page of Thread events and more remain.
 	NextPage,
+	/// A Participant gated on its Conductor Request has no delivered reply
+	/// yet: park again without a model call (ADR 0240 §2).
+	AwaitingConductor,
 }
 
 impl TaskWaitCause {
@@ -630,6 +650,7 @@ impl TaskWaitCause {
 				RunEventKind::WaitingForThread
 			}
 			Self::NextPage => RunEventKind::Resumed,
+			Self::AwaitingConductor => RunEventKind::WaitingForConductor,
 		}
 	}
 }
@@ -853,6 +874,14 @@ fn apply_step_saved(mut slot: RunSlot, kind: RunEventKind) -> Result<RunTransiti
 	if kind == RunEventKind::RepeatPaused {
 		return apply_repeat_pause(slot);
 	}
+	if kind == RunEventKind::ConductorRequestsStalled {
+		return apply_system_pause(
+			slot,
+			RunEventKind::ConductorRequestsStalled,
+			intervention::Kind::ConductorRequestsUnresolved,
+			"Conductor Requests are still undecided after two refused turn ends.",
+		);
+	}
 	if kind.is_pause_event() {
 		// Guard: a pause save never overwrites Cancelled or a terminal phase.
 		if slot.state.phase().is_terminal() || slot.control == RunControl::Cancelled {
@@ -882,7 +911,23 @@ fn apply_step_saved(mut slot: RunSlot, kind: RunEventKind) -> Result<RunTransiti
 	Ok(RunTransition { slot, effects })
 }
 
-fn apply_repeat_pause(mut slot: RunSlot) -> Result<RunTransition> {
+fn apply_repeat_pause(slot: RunSlot) -> Result<RunTransition> {
+	apply_system_pause(
+		slot,
+		RunEventKind::RepeatPaused,
+		intervention::Kind::RepeatPause,
+		"Repeat Pause: identical tool refusal repeated three times.",
+	)
+}
+
+/// Pause the Run and open a Run-owned Intervention of `kind`, keeping a
+/// stronger existing protection.
+fn apply_system_pause(
+	mut slot: RunSlot,
+	event: RunEventKind,
+	kind: intervention::Kind,
+	fallback: &str,
+) -> Result<RunTransition> {
 	ensure_non_terminal(&slot)?;
 	if slot.control == RunControl::Cancelled {
 		return Err(Error::Conflict("cannot pause a cancelled Run".into()));
@@ -892,8 +937,8 @@ fn apply_repeat_pause(mut slot: RunSlot) -> Result<RunTransition> {
 		.current_wait
 		.as_ref()
 		.map(|wait| wait.detail.clone())
-		.unwrap_or_else(|| "Repeat Pause: identical tool refusal repeated three times.".into());
-	let mut effects = RunEffects::base(RunEventKind::RepeatPaused);
+		.unwrap_or_else(|| fallback.into());
+	let mut effects = RunEffects::base(event);
 	let keep_existing_protection = slot.control == RunControl::Paused
 		&& protection_rank(slot.control_source, slot.active_intervention) > 1;
 	if !keep_existing_protection {
@@ -907,7 +952,7 @@ fn apply_repeat_pause(mut slot: RunSlot) -> Result<RunTransition> {
 		};
 		let (intervention, handoffs) = intervention_transition(
 			&mut slot,
-			intervention::Recovery::NeedsDecision(intervention::Kind::RepeatPause),
+			intervention::Recovery::NeedsDecision(kind),
 			detail,
 		);
 		effects.intervention = intervention;
@@ -965,6 +1010,15 @@ fn apply_observation(
 			let _ = tool;
 			slot.causes.wait(WaitKind::Person, detail, None);
 			apply_repeat_pause(slot)
+		}
+		StepObservation::ConductorRequestsUnresolved { detail } => {
+			slot.causes.wait(WaitKind::Person, detail, None);
+			apply_system_pause(
+				slot,
+				RunEventKind::ConductorRequestsStalled,
+				intervention::Kind::ConductorRequestsUnresolved,
+				"Conductor Requests are still undecided after two refused turn ends.",
+			)
 		}
 		StepObservation::WaitOnOutage(req) => {
 			if slot.control == RunControl::Cancelled {

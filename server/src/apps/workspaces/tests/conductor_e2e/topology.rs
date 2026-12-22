@@ -1102,8 +1102,9 @@ async fn a_graph_edit_by_another_writer_waits_for_the_requesters_approval(
 	tick_until(&scenario, |card| card["topology"]["revision"] == 1).await;
 }
 
-/// The Conductor may decline a Topology Request: it writes the reason in the
-/// Thread, asks the person, and the team stays as it was (decisions 53, 56).
+/// The Conductor may decline a Topology Request: `request_reply` records the
+/// reason on the request, the person reads it in the Thread, the Conductor
+/// asks them, and the team stays as it was (decisions 53, 56; ADR 0240).
 #[rstest::rstest]
 #[tokio::test]
 async fn the_conductor_can_decline_a_topology_request_and_say_why(
@@ -1111,7 +1112,9 @@ async fn the_conductor_can_decline_a_topology_request_and_say_why(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
+	use aidash_server::authorization::services::execution::testing;
 	let scenario = Scenario::open(&fixture, false, vec![]).await;
+	scenario.runtime.store.set_conductor_requests(true);
 	let (status, posted) = graph_edit(
 		&scenario,
 		&scenario.token,
@@ -1121,18 +1124,108 @@ async fn the_conductor_can_decline_a_topology_request_and_say_why(
 	)
 	.await;
 	assert_eq!(status, 200, "{posted}");
+	let opened = testing::conductor_requests(&scenario.runtime, scenario.thread)
+		.await
+		.unwrap()
+		.expect("the admitted edit opened a Topology Request");
+	let request = opened
+		.ledger
+		.open_requests()
+		.next()
+		.expect("one open request")
+		.id();
+	let reason = "One worker already covers the request.";
+	scenario.respond_with(move |body| {
+		if !run_message_catch_up(body) {
+			return None;
+		}
+		let context = common::captured_context(body);
+		let snapshot = &context["snapshot"];
+		let required = snapshot["run_messages"]
+			.as_array()
+			.into_iter()
+			.flatten()
+			.filter(|entry| entry["requires_thread_read"] == true)
+			.map(|entry| &entry["record"]["id"])
+			.chain(
+				snapshot["deferred_run_message_reads"]
+					.as_array()
+					.into_iter()
+					.flatten(),
+			);
+		for id in required {
+			if !context["history"].as_array().unwrap().iter().any(|event| {
+				event["call"]["name"] == "thread_read" && &event["call"]["arguments"]["id"] == id
+			}) {
+				return Some(call("thread_read", json!({"kind":"message","id":id})));
+			}
+		}
+		Some(say(
+			"Check each outstanding request before ending the turn.",
+		))
+	});
 	scenario.responses.lock().unwrap().extend([
 		call(
 			"thread_read",
 			json!({"kind":"message","id":posted["message_id"]}),
 		),
 		call("goal_propose", json!({"goal":"Check the report."})),
+		call(
+			"request_reply",
+			json!({"request_id":request.to_string(),"message":reason}),
+		),
 		ask_user(
 			"I did not build that team: one worker already covers the request. Keep a single worker?",
 		),
 	]);
 	scenario.until(RunPhase::Waiting).await;
 	assert!(requests_mentioning(&scenario, "The person edited the team") >= 1);
+	let decided = testing::conductor_requests(&scenario.runtime, scenario.thread)
+		.await
+		.unwrap()
+		.unwrap()
+		.ledger;
+	let declined = decided.request(request).unwrap();
+	assert_eq!(
+		declined.outcome(),
+		Some(
+			&aidash_domain::conductor_request::RequestResolutionOutcome::Declined {
+				reason: reason.into()
+			}
+		)
+	);
+	assert!(matches!(
+		declined.delivery(),
+		Some(
+			aidash_domain::conductor_request::DeliveryState::TerminalClosure(
+				aidash_domain::conductor_request::TerminalClosure::PersonOrigin { .. }
+			)
+		)
+	));
+	let mut tx = scenario
+		.runtime
+		.store
+		.pool
+		.fixture_driver()
+		.begin()
+		.await
+		.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let messages: Vec<String> =
+		sqlx::query_scalar("SELECT content FROM messages WHERE thread_id = $1 OR thread_id IN (SELECT id FROM threads WHERE card_thread_id = $1)")
+			.bind(scenario.thread)
+			.fetch_all(&mut *tx)
+			.await
+			.unwrap();
+	tx.commit().await.unwrap();
+	let notice = format!("The Conductor declined your Topology Request {request}:\n{reason}");
+	assert!(
+		messages.contains(&notice),
+		"the person reads the reason in the Thread: {messages:?}"
+	);
 	let card = scenario.card().await;
 	assert!(
 		card["topology"].is_null(),

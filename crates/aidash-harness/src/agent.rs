@@ -952,6 +952,13 @@ impl<'a> Executor<'a> {
 					resume: ResumeState::Thinking(ThinkingState::default()),
 					cause: TaskWaitCause::HeldForChildren,
 				};
+				// A Conductor holding for its children leaves the Card's work to
+				// them: the Card Writer verifies the wait (ADR 0240 §6).
+				if conductor_gate::is_conductor(run) {
+					run.step += 1;
+					return conductor_gate::conductor_turn_end_wait(store, run, token, entry, &[])
+						.await;
+				}
 				enter_task_wait(run, entry)?
 			}
 		};
@@ -3515,6 +3522,14 @@ connection: None,
 						}
 						// The Card Writer ends this Run; the worker no longer holds it.
 						Err(Error::Settling) => return Ok(()),
+						// A Conductor Request opened while the completion was in flight
+						// (ADR 0240 §6): the model was already heard, so think again.
+						Err(Error::ConductorWaitDenied(denial)) => {
+							run.state.tool_mut()?.finalizing = false;
+							run.state.tool_mut()?.abandoning.clear();
+							run.context.final_completion = None;
+							return conductor_gate::refuse_turn_end(store, run, token, &denial).await;
+						}
 						Err(error) => return Err(error),
 					}
 				}
@@ -3756,9 +3771,10 @@ connection: None,
 								resume: ResumeState::Thinking(ThinkingState::default()),
 								cause: TaskWaitCause::ConductorAnswered,
 							};
-							let event = enter_task_wait(run, entry)?;
-							store.save_run(run, token, event).await?;
-							return Ok(());
+							// The Card Writer verifies the wait: an open Conductor Request
+							// or a wait nobody else can end is refused (ADR 0240 §6).
+							let tasks: Vec<Uuid> = run.recovery.handoff_task.into_iter().chain(run.recovery.team_tasks.iter().copied()).collect();
+							return conductor_gate::conductor_turn_end_wait(store, run, token, entry, &tasks).await;
 						}
 						let children = home.child_summary(run.task_id).await?;
 						let decision = unassigned::decide_children(
@@ -3863,6 +3879,7 @@ connection: None,
 									self.publish_model_text(home.as_ref(), guard, run, token, &result.text).await?;
 								}
 								run.step += 1;
+								let tasks = activity.wait_tasks.clone();
 								let entry = TaskWaitEntry {
 									wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
 									cursor: run.recovery.thread_event_cursor.unwrap_or(0),
@@ -3871,9 +3888,7 @@ connection: None,
 										wait_tasks: activity.wait_tasks,
 									},
 								};
-								let event = enter_task_wait(run, entry)?;
-								store.save_run(run, token, event).await?;
-								return Ok(());
+								return conductor_gate::conductor_turn_end_wait(store, run, token, entry, &tasks).await;
 							}
 							if !activity.not_started.is_empty() && !run.recovery.plan_not_started_told {
 								record_model_turn(run, &result.text, &[])?;
@@ -3889,6 +3904,16 @@ connection: None,
 								store.save_run(run, token, RunEventKind::PlanNotStartedTold).await?;
 								return Ok(());
 							}
+						}
+						// The Card Writer refuses a Conductor's completion while a
+						// Conductor Request is open or its work would be stranded
+						// (ADR 0240 §6). The completion's commit checks again.
+						if conductor_gate::is_conductor(run)
+							&& let Some(denial) = store.conductor_completion_gate(run).await?
+						{
+							record_model_turn(run, &result.text, &[])?;
+							run.step += 1;
+							return conductor_gate::refuse_turn_end(store, run, token, &denial).await;
 						}
 						// A Task absent during the work may still be appended. Once the
 						// Conductor tries to finish, ask for each remaining omission.
@@ -3987,6 +4012,13 @@ connection: None,
 							}
 							// The Card Writer ends this Run; the worker no longer holds it.
 							Err(Error::Settling) => return Ok(()),
+							// A Conductor Request opened since the check above (ADR 0240
+							// §6). The answer is in the Model Turn; think again.
+							Err(Error::ConductorWaitDenied(denial)) => {
+								run.state.tool_mut()?.abandoning.clear();
+								run.context.final_completion = None;
+								return conductor_gate::refuse_turn_end(store, run, token, &denial).await;
+							}
 							Err(error) => {
 								if matches!(error, Error::Conflict(_) | Error::Domain(aidash_domain::Error::Conflict(_))) {
 									if home.task().await?.goal != judged_goal {
@@ -4598,11 +4630,12 @@ connection: None,
 					&& call.name == "goal_propose"
 					&& contract.behavior.continuation == Continuation::Wait;
 				let external_job = contract.authorization.requirements.contains(&aidash_domain::tool::AuthorizationRequirement::ExternalAgentDirection);
-				let framework = if resumed_operation || (contract.behavior.tenant_tool_call() && !goal_wait && !external_job) {
+				let mut framework = if resumed_operation || (contract.behavior.tenant_tool_call() && !goal_wait && !external_job) {
 					ToolContinuation::Continue
 				} else {
 					decode_continuation(&contract, &output, &call.arguments, wait_receipt(run, call))?
 				};
+				let mut output = output;
 				if !home.local()
 					&& !matches!(framework, ToolContinuation::AwaitApproval { approval_id } if Some(approval_id) == run.state.tool()?.approval)
 				{
@@ -4635,23 +4668,52 @@ connection: None,
 					}
 					ToolContinuation::AwaitTaskWait { .. }
 					| ToolContinuation::AwaitSingleHandoff { .. }
-					| ToolContinuation::AwaitTeam(_) => framework.wake_after(),
+					| ToolContinuation::AwaitTeam(_)
+					| ToolContinuation::AwaitConductorRequest { .. } => framework.wake_after(),
 					ToolContinuation::Continue
 					| ToolContinuation::AwaitApproval { .. }
 					| ToolContinuation::AwaitHuman { .. }
 					| ToolContinuation::AwaitOperation { .. } => None,
 				};
 				if let Some(wake_after) = thread_wait && !resumed_operation {
+					let before = run.clone();
 					framework.install(&mut run.recovery);
+					let cause = if matches!(framework, ToolContinuation::AwaitConductorRequest { .. }) {
+						TaskWaitCause::AwaitingConductor
+					} else {
+						TaskWaitCause::ThreadActivity
+					};
 					let entry = TaskWaitEntry {
 						wake_at: chrono::Utc::now() + wake_after.duration(),
 						cursor: run.recovery.thread_event_cursor.unwrap_or(0),
 						resume: ResumeState::ToolCall(Box::new(run.state.tool()?.clone())),
-						cause: TaskWaitCause::ThreadActivity,
+						cause,
 					};
 					let event = enter_task_wait(run, entry)?;
-					store.save_run(run, token, event).await?;
-					return Ok(());
+					// The Card Writer verifies a Conductor's wait and a Participant's
+					// wait on its Conductor Request in the saving transaction (ADR 0240).
+					let Some(gate) = conductor_gate::thread_wait_gate(run, &framework) else {
+						store.save_run(run, token, event).await?;
+						return Ok(());
+					};
+					match store.save_gated_wait(run, token, event, gate).await? {
+						GatedSave::Saved => return Ok(()),
+						// The tool's change committed; the wait did not. The Conductor
+						// goes on with the refusal in the result (ADR 0240 §6).
+						GatedSave::Denied(denial) => {
+							*run = before;
+							output["conductor_wait"] = json!({
+								"refused": denial.message(),
+								"open_requests": denial.open_requests(),
+							});
+						}
+						// The reply reached this Run already, or the request closed.
+						GatedSave::Resume { note } => {
+							*run = before;
+							output["conductor_request_status"] = json!(note);
+						}
+					}
+					framework = ToolContinuation::Continue;
 				}
                 if contract.behavior.connection_request && let ToolContinuation::AwaitHuman { request_id: request } = framework {
                     return self.builtin_connection_wait(run, token, call, request, &key, guard).await;
@@ -4692,7 +4754,6 @@ connection: None,
 						.exposure
 						.stage(serde_json::from_value::<exposure::ExposureUpdate>(update.clone())?);
 				}
-				let mut output = output;
 				if external_job {
 					let original = output["exchange_id"].as_str().and_then(|value| value.parse().ok());
 					let recovered = output["recovered_exchange_id"].as_str().and_then(|value| value.parse().ok());
@@ -4771,7 +4832,8 @@ connection: None,
 					}
 					ToolContinuation::AwaitTaskWait { .. }
 					| ToolContinuation::AwaitSingleHandoff { .. }
-					| ToolContinuation::AwaitTeam(_) => unreachable!("thread wait suspended above"),
+					| ToolContinuation::AwaitTeam(_)
+					| ToolContinuation::AwaitConductorRequest { .. } => unreachable!("thread wait suspended or continued above"),
 					// An approval returned above, before the call was recorded.
 					ToolContinuation::Continue | ToolContinuation::AwaitApproval { .. } | ToolContinuation::AwaitOperation { .. } => {}
 				}
@@ -4904,6 +4966,29 @@ connection: None,
 				run.state = match waiting {
 					WaitingState::Dependencies { resume, .. } => RunState::Ready(resume),
 					WaitingState::TaskWait { wake_at, cursor, mut resume } => {
+						// A Participant parked on its Conductor Request goes on only once
+						// the reply is in its readable inputs or the request closed; any
+						// other wake parks it again without a model call (ADR 0240 §2).
+						let mut closed_request = None;
+						if let Some(gate) = run.recovery.conductor_request {
+							let parked = resume.clone();
+							let park = |run: &mut Run| {
+								let now = chrono::Utc::now();
+								let wake_at = if now < wake_at {
+									wake_at
+								} else {
+									now + BoundedWaitSeconds::TEAM_CEILING.duration()
+								};
+								enter_task_wait(
+									run,
+									TaskWaitEntry { wake_at, cursor, resume: parked, cause: TaskWaitCause::AwaitingConductor },
+								)
+							};
+							match conductor_gate::participant_reply_wake(store, run, token, gate.request, park).await? {
+								conductor_gate::ReplyWake::Parked => return Ok(()),
+								conductor_gate::ReplyWake::Resume(note) => closed_request = note,
+							}
+						}
 						let inputs = store.run_inputs(run.id).await?;
 						let observed =
 							resume.wait_input_cursor(run.observed_input_seq, run.recovery.team_wait);
@@ -4916,9 +5001,7 @@ connection: None,
 							.map_or(cursor, |page| page.next_cursor);
 						let waking = || {
 							inputs.iter().filter(|msg| {
-								msg.seq > observed
-									&& (filter.inputs() == aidash_domain::run_input::InputWakeFilter::Any
-										|| msg.wakes_team())
+								msg.seq > observed && filter.inputs().admits(&msg.idempotency_key)
 							})
 						};
 						let input = waking().next().is_some();
@@ -4929,6 +5012,9 @@ connection: None,
 							upper_bound_gen,
 						} = store.wait_events(run, cursor, &filter).await?;
 						let mut returned = None;
+						// A Conductor wait the Card Writer refused to re-enter wakes the
+						// Run instead of trying the next way to wait (ADR 0240 §6).
+						let mut refused_wait = false;
 						let team_was_out = matches!(filter, WaitFilter::TeamTasks { .. });
 						if filter.tasks().is_some()
 							&& !continuing
@@ -4951,25 +5037,37 @@ connection: None,
 							} else {
 								TaskWaitCause::HandoffStillOut
 							};
+							let before = run.clone();
 							let event = enter_task_wait(
 								run,
 								TaskWaitEntry {
 									wake_at,
 									cursor,
-									resume,
+									resume: resume.clone(),
 									cause,
 								},
 							)?;
-							store.save_run(run, token, event).await?;
-							return Ok(());
+							match conductor_gate::save_reentry(store, run, token, event).await? {
+								None => return Ok(()),
+								Some(denial) => {
+									conductor_gate::wake_refused(run, before, &denial);
+									refused_wait = true;
+								}
+							}
 						}
 						match &filter {
 							WaitFilter::TeamTasks { .. } if !has_more => {
-								let person_only = !continuing
+								let keep_team_wait = !continuing
 									&& run.agent_id == aidash_domain::tool::conductor::ID
 									&& events.is_empty()
-									&& input && waking().all(|msg| !msg.is_data);
-								if !person_only {
+									&& input
+									&& waking().all(|msg| {
+										!msg.is_data
+											|| msg.idempotency_key.starts_with(
+												aidash_domain::run_input::CONDUCTOR_REQUEST_PREFIX,
+											)
+									});
+								if !keep_team_wait {
 									run.recovery.team_wait = false;
 									run.recovery.team_tasks.clear();
 								}
@@ -4997,19 +5095,25 @@ connection: None,
 						if !home.local() {
 							run.recovery.home_poll.observe(input || !events.is_empty() || remote_changed);
 						}
-						if !continuing && !input && events.is_empty() && !remote_changed && chrono::Utc::now() < wake_at {
-							if let Some(summary) = remote { run.recovery.remote_task_fingerprint = Some(summary.fingerprint()); }
+						if !refused_wait && !continuing && !input && events.is_empty() && !remote_changed && chrono::Utc::now() < wake_at {
+							if let Some(summary) = &remote { run.recovery.remote_task_fingerprint = Some(summary.fingerprint()); }
 							let cause = TaskWaitCause::NothingChanged;
-							let event = enter_task_wait(run, TaskWaitEntry { wake_at, cursor, resume, cause })?;
-							store.save_run(run, token, event).await?;
-							return Ok(());
+							let before = run.clone();
+							let event = enter_task_wait(run, TaskWaitEntry { wake_at, cursor, resume: resume.clone(), cause })?;
+							match conductor_gate::save_reentry(store, run, token, event).await? {
+								None => return Ok(()),
+								Some(denial) => {
+									conductor_gate::wake_refused(run, before, &denial);
+									refused_wait = true;
+								}
+							}
 						}
 						// One read of the children serves the ceiling check and the wake result.
 						let mut children = remote.clone();
 						// The ceiling of the internal wait: the model answered while children
 						// were running and nothing has changed since. If they can still
 						// change, wait again without a model call or a step.
-						if !continuing && !team_was_out && matches!(resume, ResumeState::Thinking(_)) && !input && events.is_empty() && !remote_changed {
+						if !refused_wait && !continuing && !team_was_out && matches!(resume, ResumeState::Thinking(_)) && !input && events.is_empty() && !remote_changed {
 							if children.is_none() { children = Some(home.child_summary(run.task_id).await?); }
 							if let Some(summary) = &children
 								&& matches!(
@@ -5021,12 +5125,16 @@ connection: None,
 								let entry = TaskWaitEntry {
 									wake_at: chrono::Utc::now() + children_ceiling(store, home.as_ref(), run).await?,
 									cursor,
-									resume,
+									resume: resume.clone(),
 									cause: TaskWaitCause::ChildrenStillRunning,
 								};
+								let before = run.clone();
 								let event = enter_task_wait(run, entry)?;
-								store.save_run(run, token, event).await?;
-								return Ok(());
+								if let Some(denial) = conductor_gate::save_reentry(store, run, token, event).await? {
+									conductor_gate::wake_refused(run, before, &denial);
+								} else {
+									return Ok(());
+								}
 							}
 						}
 						run.recovery.thread_event_cursor = Some(next_cursor);
@@ -5066,6 +5174,7 @@ connection: None,
                             }
 							let mut result = json!({"reason":reason,"changes":changes,"has_more":has_more,"open_tasks":open_tasks});
 							if let Some(plan) = &task_plan { result["task_plan"] = json!(plan); }
+							if let Some(note) = &closed_request { result["conductor_request_status"] = json!(note); }
 							// Tasks nobody will run, so the model can hand them over or let them go.
 							if !unassigned_tasks.is_empty() { result["unassigned_tasks"] = json!(unassigned_tasks); }
 							state.wait_result = Some(result);
@@ -6302,6 +6411,7 @@ mod approval;
 mod auxiliary;
 mod cache;
 mod completion;
+mod conductor_gate;
 mod duty_script;
 mod external_agent;
 mod independent_reading;

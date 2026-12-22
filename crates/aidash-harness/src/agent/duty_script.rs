@@ -277,7 +277,8 @@ impl Executor<'_> {
 			ToolContinuation::AwaitHuman { .. }
 			| ToolContinuation::AwaitTaskWait { .. }
 			| ToolContinuation::AwaitSingleHandoff { .. }
-			| ToolContinuation::AwaitTeam(_) => {
+			| ToolContinuation::AwaitTeam(_)
+			| ToolContinuation::AwaitConductorRequest { .. } => {
 				return Err(Error::Invalid(
 					"a Duty script call cannot wait for a person or for Tasks".into(),
 				));

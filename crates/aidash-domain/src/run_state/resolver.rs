@@ -326,6 +326,16 @@ impl WaitResolver {
 		}
 	}
 
+	/// [`Self::from_waiting`] with the Run's recovery state: a Participant's
+	/// Task Wait gated on a Conductor Request is owned by that request (ADR
+	/// 0240 §2), not by the activation watch it parks in.
+	pub fn from_recovered_waiting(wait: &WaitingState, recovery: &RecoveryState) -> Self {
+		match (wait, &recovery.conductor_request) {
+			(WaitingState::TaskWait { .. }, Some(gate)) => gate.resolver(),
+			_ => Self::from_waiting(wait, recovery.team_wait),
+		}
+	}
+
 	pub fn from_pause_owner(owner: PauseOwner) -> Self {
 		match owner {
 			PauseOwner::Intervention { kind } => Self::Intervention { intervention: kind },
@@ -457,7 +467,7 @@ impl RunActivity {
 			return Self::Runnable;
 		}
 		if let RunState::Waiting(wait) = state {
-			return Self::Suspended(WaitResolver::from_waiting(wait, recovery.team_wait));
+			return Self::Suspended(WaitResolver::from_recovered_waiting(wait, recovery));
 		}
 		if let Some(placement) = &recovery.placement {
 			return Self::Suspended(WaitResolver::Timer {

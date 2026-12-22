@@ -10,6 +10,8 @@ mod nodes;
 pub(crate) mod participants;
 #[path = "conductor/plan.rs"]
 pub(crate) mod plan;
+#[path = "conductor/requests.rs"]
+pub(crate) mod requests;
 
 #[path = "conductor/settlement.rs"]
 pub(crate) mod settlement;
@@ -1480,7 +1482,10 @@ pub(super) async fn invoke(
 			)?);
 		}
 		"task_plan_confirm" => return plan::confirm(access, f, run, input).await,
-		"task_plan_reject" => return plan::reject(access, run, input).await,
+		"task_plan_reject" => return plan::reject(access, f, run, input).await,
+		"request_reply" => {
+			return requests::resolution::request_reply(access, f, run, input, key).await;
+		}
 		"task_plan_observe" => return plan::observe(access, run, input, key).await,
 		"team_stop" => {
 			let reason = input["reason"]
@@ -1750,6 +1755,13 @@ async fn team_operation(
 	if !violations.is_empty() {
 		return Ok(json!({"violations":violations}));
 	}
+	// What the change resolves is checked whole before anything is applied,
+	// and committed after it (ADR 0240 §3).
+	let resolution = if op == "topology_apply" {
+		requests::resolution::Resolution::prepare(access, run, &input, true).await?
+	} else {
+		None
+	};
 	if op == "topology_apply"
 		&& let Some(old) = &saved
 	{
@@ -1765,11 +1777,17 @@ async fn team_operation(
 			if let Some(path) = topology::team::stale_reason(&old.document, &doc) {
 				return Err(Error::Refused(format!("Write a new why for {path}.")));
 			}
+			let resolved_request = resolution
+				.as_ref()
+				.is_some_and(requests::resolution::Resolution::justifies);
 			if input["request"].is_null() {
-				if input["migration"].is_null() {
+				if input["migration"].is_null() && !resolved_request {
 					return Err(Error::Refused("Name the Topology Request message behind this change or supply a migration with new evidence.".into()));
 				}
-			} else {
+			} else if !resolution
+				.as_ref()
+				.is_some_and(requests::resolution::Resolution::request_is_id)
+			{
 				let request = input["request"]
 					.as_str()
 					.and_then(|v| v.parse::<Uuid>().ok())
@@ -1847,7 +1865,14 @@ async fn team_operation(
 	{
 		write_playbooks(access, run.thread_id, &record).await?;
 	}
-	Ok(output)
+	match resolution {
+		Some(resolution) if output["revision"].is_number() => {
+			resolution
+				.finish_topology_apply(access, f, run, &input, key, output)
+				.await
+		}
+		_ => Ok(output),
+	}
 }
 
 async fn record_receipt(

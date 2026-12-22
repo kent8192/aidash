@@ -356,6 +356,40 @@ fn early_abandoned_tasks_require_a_worker_that_can_preserve_them() {
 }
 
 #[rstest::rstest]
+#[case::parked_participant(true)]
+#[case::refused_conductor(false)]
+fn conductor_request_state_requires_a_worker_that_knows_conductor_requests(
+	#[case] participant: bool,
+) {
+	// Arrange: a Participant parked on its Conductor Request, or a Conductor
+	// counting refused turn ends over open requests (ADR 0240).
+	let state = RunState::Thinking(ThinkingState::default());
+	let mut recovery = RecoveryState::default();
+	let request = crate::conductor_request::ConductorRequestId::mint(Uuid::from_u128(1), "ask");
+	if participant {
+		recovery.conductor_request =
+			Some(crate::conductor_request::ConductorRequestGate::awaiting_decision(request));
+	} else {
+		crate::conductor_request::ConductorRefusals::record(
+			&mut recovery.conductor_refusals,
+			vec![request],
+		);
+	}
+
+	// Act
+	let pending = encode(&state, &recovery).unwrap();
+	let requires = StateRequirements::from_pending(&pending).unwrap();
+
+	// Assert: an older worker cannot lease it, and the state round-trips.
+	assert_eq!(requires.names(), ["conductor_requests"]);
+	assert_eq!(requires.unmet(&[]), ["conductor_requests"]);
+	assert!(requires.unmet(PersistedCapability::supported()).is_empty());
+	let (_, decoded) = decode(RunPhase::Thinking, pending).unwrap();
+	assert_eq!(decoded.conductor_request, recovery.conductor_request);
+	assert_eq!(decoded.conductor_refusals, recovery.conductor_refusals);
+}
+
+#[rstest::rstest]
 fn a_requirement_that_falls_short_is_invalid() {
 	// Arrange: a Tool Batch whose envelope does not declare `tool_batch_state`,
 	// so a worker without that capability could lease it.

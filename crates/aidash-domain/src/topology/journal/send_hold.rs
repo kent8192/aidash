@@ -140,6 +140,7 @@ impl State {
 				| Change::MemberRestarted { .. }
 				| Change::NodeMigration(_)
 				| Change::ConductorRequestStaged { .. }
+				| Change::ItemMigrated { .. }
 		) && event.sender_task.is_some()
 		{
 			return Err(Refusal::StaleHolder);

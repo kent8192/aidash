@@ -164,6 +164,48 @@ pub struct PlanActivity {
 	pub tasks: Vec<PlanTaskActivity>,
 }
 
+/// What a gated wait asks the Card Writer to verify in the transaction that
+/// saves it (ADR 0240 §6, §2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WaitGate {
+	/// A Conductor wait that leaves the Card's work to `tasks`, the Tasks it
+	/// waits on (none: whatever its Task still waits on). The Card Writer maps
+	/// them onto the Card-wide wait graph and evaluates the wait against the
+	/// Card's Conductor Request ledger.
+	ConductorAbandon {
+		wait: aidash_domain::conductor_wait::AbandoningWait,
+		tasks: Vec<Uuid>,
+	},
+	/// A Participant waits on the Conductor Request it opened.
+	Participant {
+		request: aidash_domain::conductor_request::ConductorRequestId,
+	},
+}
+
+/// The outcome of a gated wait save.
+#[derive(Debug)]
+pub enum GatedSave {
+	/// The wait was saved, with the gate the Card Writer chose.
+	Saved,
+	/// The Card Writer refused the wait. Nothing was saved.
+	Denied(Box<aidash_domain::conductor_wait::ConductorWaitDenial>),
+	/// The Participant need not wait: its reply already reached this Run or
+	/// the request closed. Nothing was saved; `note` tells the model why.
+	Resume { note: String },
+}
+
+/// Whether a Participant parked on its Conductor Request may resume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConductorReplyGate {
+	/// The reply was delivered to this Run and is in its readable inputs.
+	Resume,
+	/// Keep waiting: for the decision, or for its delivery when
+	/// `pending_delivery`.
+	Wait { pending_delivery: bool },
+	/// The request closed without a reply for this Run; `note` says how.
+	Closed { note: String },
+}
+
 #[async_trait]
 pub trait ExecutionStore: Send + Sync {
 	/// The revision of the Participant's currently delivered work.
@@ -180,6 +222,37 @@ pub trait ExecutionStore: Send + Sync {
 	async fn wait_events(&self, run: &Run, after: i64, filter: &WaitFilter) -> Result<WaitEvents>;
 	/// Number of locally created or delegated Tasks that remain unfinished.
 	async fn unfinished_owned_tasks(&self, run: &Run) -> Result<u64>;
+	/// Save a wait the Card Writer verifies first, in the same transaction
+	/// (ADR 0240 §6). A store without Conductor Requests saves it unchecked.
+	/// The store may adjust the Participant gate it saves (`pending_delivery`).
+	async fn save_gated_wait(
+		&self,
+		run: &mut Run,
+		token: Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+		gate: WaitGate,
+	) -> Result<GatedSave> {
+		let _ = gate;
+		self.save_run(run, token, event).await?;
+		Ok(GatedSave::Saved)
+	}
+	/// Whether a Participant parked on `request` may resume (ADR 0240 §2).
+	/// Answering `Resume` records that the reply reached the Run's inputs.
+	async fn conductor_reply(
+		&self,
+		_run: &Run,
+		_request: aidash_domain::conductor_request::ConductorRequestId,
+	) -> Result<ConductorReplyGate> {
+		Ok(ConductorReplyGate::Resume)
+	}
+	/// Whether the Conductor may complete its Card now; `None` when it may.
+	/// The Card Writer checks again when the completion commits.
+	async fn conductor_completion_gate(
+		&self,
+		_run: &Run,
+	) -> Result<Option<Box<aidash_domain::conductor_wait::ConductorWaitDenial>>> {
+		Ok(None)
+	}
 	/// Saving `RunEventKind::ModelCompleted` also closes the Run's pending
 	/// Inference Attempt as accepted, in the same transaction. When the
 	/// stale-input check rejects the save, the pending attempt is closed as

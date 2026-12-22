@@ -662,6 +662,14 @@ pub struct RecoveryState {
 	pub handoff_task: Option<uuid::Uuid>,
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub team_wait: bool,
+	/// The Conductor Request this Participant waits on (ADR 0240 §2). Its Task
+	/// Wait resumes only once the reply reached this Run.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub conductor_request: Option<crate::conductor_request::ConductorRequestGate>,
+	/// The Conductor's consecutive refused turn ends over the same open
+	/// Conductor Requests (ADR 0240 §6).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub conductor_refusals: Option<crate::conductor_request::ConductorRefusals>,
 	/// The Conductor was told once that Task Plan Tasks have not started. A tool call
 	/// resets it; a second tool-less turn end then reaches the Goal judge.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]

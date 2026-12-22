@@ -10,7 +10,11 @@
 //! projection of it. Reading accepts every legacy receipt shape, since receipts
 //! are persisted and replayed (ADR 0240 §8).
 use super::RecoveryState;
-use crate::{media::IndependentReadingReceipt, run_state::MAX_WAIT_SECONDS};
+use crate::{
+	conductor_request::{ConductorRequestGate, ConductorRequestId},
+	media::IndependentReadingReceipt,
+	run_state::MAX_WAIT_SECONDS,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -22,6 +26,8 @@ const WAIT_SECONDS: &str = "wait_seconds";
 const TEAM_TASKS: &str = "team_tasks";
 const TEAM_WAIT_TASKS: &str = "team_wait_tasks";
 const TASK_ID: &str = "task_id";
+/// Receipt key naming the Conductor Request a Participant waits on (ADR 0240 §2).
+const CONDUCTOR_REQUEST: &str = "conductor_request";
 
 /// A wait length in whole seconds, within `1..=MAX_WAIT_SECONDS`.
 ///
@@ -145,6 +151,9 @@ pub enum ToolContinuation {
 	AwaitSingleHandoff { task_id: Uuid },
 	/// Wait on a team.
 	AwaitTeam(TeamWaitCause),
+	/// A Participant waits on the Conductor Request it opened until the reply
+	/// reaches it (ADR 0240 §2). Only the reply wakes it.
+	AwaitConductorRequest { request: ConductorRequestId },
 }
 
 impl ToolContinuation {
@@ -155,7 +164,9 @@ impl ToolContinuation {
 			Self::Continue | Self::AwaitApproval { .. } | Self::AwaitHuman { .. } => None,
 			Self::AwaitOperation { poll_after, .. } => Some(*poll_after),
 			Self::AwaitTaskWait { duration } => Some(*duration),
-			Self::AwaitSingleHandoff { .. } => Some(BoundedWaitSeconds::TEAM_CEILING),
+			Self::AwaitSingleHandoff { .. } | Self::AwaitConductorRequest { .. } => {
+				Some(BoundedWaitSeconds::TEAM_CEILING)
+			}
 			Self::AwaitTeam(cause) => Some(cause.ceiling()),
 		}
 	}
@@ -172,6 +183,9 @@ impl ToolContinuation {
 				state.team_tasks = wait_tasks.as_ref().unwrap_or(tasks).clone();
 			}
 			Self::AwaitSingleHandoff { task_id } => state.handoff_task = Some(*task_id),
+			Self::AwaitConductorRequest { request } => {
+				state.conductor_request = Some(ConductorRequestGate::awaiting_decision(*request));
+			}
 			Self::Continue
 			| Self::AwaitApproval { .. }
 			| Self::AwaitHuman { .. }
@@ -196,6 +210,8 @@ impl ToolContinuation {
 			team_wait: Option<bool>,
 			#[serde(default)]
 			wait_seconds: Option<i64>,
+			#[serde(default)]
+			conductor_request: Option<ConductorRequestId>,
 		}
 		let fields: LegacyFields = serde_json::from_value(output.clone())
 			.map_err(|error| ContinuationError::Malformed(error.to_string()))?;
@@ -221,10 +237,10 @@ impl ToolContinuation {
 					HandoffFields::Single { task_id } => Ok(Self::AwaitSingleHandoff { task_id }),
 				}
 			}
-			WaitReceipt::TeamAction => Ok(if fields.team_wait == Some(true) {
-				Self::AwaitTeam(TeamWaitCause::Participant)
-			} else {
-				Self::Continue
+			WaitReceipt::TeamAction => Ok(match (fields.team_wait, fields.conductor_request) {
+				(Some(true), Some(request)) => Self::AwaitConductorRequest { request },
+				(Some(true), None) => Self::AwaitTeam(TeamWaitCause::Participant),
+				_ => Self::Continue,
 			}),
 			// The length echoes the model's request; a Stint sleeps through at
 			// most 30 days of it (#1009, #1011).
@@ -343,6 +359,10 @@ pub enum TeamActionOutcome {
 	NodeQuestionAnswered,
 	/// A Participant's Task Plan proposal is under the Conductor's review.
 	PlanProposed,
+	/// A Participant's `topology_request`, `conductor_ask` or Task Plan
+	/// proposal opened a Conductor Request on a Card under the Conductor
+	/// Request contract (ADR 0240): the Participant waits for its reply.
+	ConductorRequestOpened { request: ConductorRequestId },
 	/// `write_note` posted to a board.
 	Noted,
 	/// `queue_enqueue` added items. The final wave waits for its results.
@@ -400,6 +420,9 @@ impl ToolOutcome {
 				| TeamActionOutcome::PlanProposed
 				| TeamActionOutcome::Enqueued { final_wave: true },
 			) => AwaitTeam(TeamWaitCause::Participant),
+			Self::TeamAction(TeamActionOutcome::ConductorRequestOpened { request }) => {
+				ToolContinuation::AwaitConductorRequest { request: *request }
+			}
 			Self::TeamAction(
 				TeamActionOutcome::Passed { holds_more: true }
 				| TeamActionOutcome::Noted
@@ -446,10 +469,16 @@ impl ToolOutcome {
 			}
 			return;
 		}
+		fields.remove(CONDUCTOR_REQUEST);
 		match self.continuation() {
 			ToolContinuation::Continue => {
 				fields.insert(TEAM_WAIT.into(), json!(false));
 				fields.remove(WAIT_SECONDS);
+			}
+			ToolContinuation::AwaitConductorRequest { request } => {
+				fields.insert(TEAM_WAIT.into(), json!(true));
+				fields.insert(WAIT_SECONDS.into(), json!(BoundedWaitSeconds::TEAM_CEILING));
+				fields.insert(CONDUCTOR_REQUEST.into(), json!(request));
 			}
 			ToolContinuation::AwaitTeam(cause) => {
 				fields.insert(TEAM_WAIT.into(), json!(true));

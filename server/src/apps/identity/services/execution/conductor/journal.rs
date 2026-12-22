@@ -885,6 +885,36 @@ impl Saved {
 		sender_task: Option<Uuid>,
 		at: chrono::DateTime<chrono::Utc>,
 	) -> Result<(Event, Vec<Notice>)> {
+		self.append_in_with_policy(
+			store,
+			tx,
+			change,
+			key,
+			sender_task,
+			at,
+			journal::AdmissionPolicy {
+				keyed_asks: store.keyed_asks_enabled(),
+				..Default::default()
+			},
+		)
+		.await
+	}
+
+	/// [`Self::append_in`] under an explicit admission policy, for the changes
+	/// only the Conductor Request contract admits (ADR 0240 §8).
+	// The arguments are one Journal append record plus its admission policy;
+	// a wrapper struct would only rename them at each call site.
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) async fn append_in_with_policy(
+		&mut self,
+		store: &crate::store::Store,
+		tx: &mut dyn TransactionExecutor,
+		change: Change,
+		key: String,
+		sender_task: Option<Uuid>,
+		at: chrono::DateTime<chrono::Utc>,
+		admission: journal::AdmissionPolicy,
+	) -> Result<(Event, Vec<Notice>)> {
 		let change = match change {
 			Change::Stopped {
 				scope:
@@ -913,10 +943,7 @@ impl Saved {
 				sender_task,
 				at,
 				EffectPolicy::Return,
-				journal::AdmissionPolicy {
-					keyed_asks: store.keyed_asks_enabled(),
-					..Default::default()
-				},
+				admission,
 			)
 			.await?;
 		if effects.is_empty() {

@@ -1199,6 +1199,7 @@ impl Builtin {
 			op if aidash_domain::tool::conductor::tools_for(&ctx.run.agent_version)
 				.contains(&op)
 				|| aidash_domain::tool::conductor::TASK_PLAN_TOOLS.contains(&op)
+				|| aidash_domain::tool::conductor::REQUEST_TOOLS.contains(&op)
 				|| aidash_domain::topology::team::TOOLS.contains(&op) =>
 			{
 				ctx.operations.conduct(op, input, key).await

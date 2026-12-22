@@ -46,6 +46,14 @@ Reinhardt has no typed operation for PostgreSQL function bodies. The reverse
 migration checks every Tenant and refuses to remove the validator while
 any registered tool uses the operation.
 
+For #2098, `registry/0129_request_reply` extends the same validator after
+`registry/0128_merge_topology_and_external_agent_descriptor`. Conductor
+0.1.15 answers Conductor Requests with `request_reply` (ADR 0240), a
+Conductor provider operation with the task plan read's descriptor shape;
+without it every Tenant creation fails the `registry_tool_config` check. The
+reverse migration checks every Tenant and refuses while any registered tool
+declares `request_reply`.
+
 For #1289, `execution/0296_tenant_references` and
 `workspaces/0141_tenant_references` add direct foreign keys to `tenants(name)`
 for Task capacity waits, Task Layer sources, Duty plan waits, Task Plan node
@@ -1504,3 +1512,13 @@ old keys. Roll the binaries back before dropping the function.
 `0318_settle_wait_state`. It is an empty migration that gives Execution one
 leaf again. Keep both original names so an upgrade from either branch applies
 the missing side once.
+
+`execution/0320_conductor_request_ledgers` (after
+`0319_merge_ask_delivery_and_settle_wait`) creates `conductor_request_ledgers`,
+one row per Card holding its Conductor Request ledger (ADR 0240). The Card
+Writer writes it only while it holds the Card's `card_heads` row. SQL assets
+add the tenant-scoped foreign key to `threads`, the forced Tenant row policy
+and the partial index the 30-second Card sweep reads, which Reinhardt has no
+typed operations for. Nothing is backfilled: a Card gets its row when its
+Conductor (0.1.15 or later) runs with `[deployment] conductor_requests_enabled`.
+Roll back the writers before reversing it; reversal drops every open request.

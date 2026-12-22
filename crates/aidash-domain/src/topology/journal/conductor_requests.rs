@@ -59,7 +59,9 @@ pub(super) fn admit(change: &mut Change, policy: AdmissionPolicy) -> Result<(), 
 				*request_id = None;
 			}
 		}
-		Change::Routed(Route::ConductorAsked { .. }) | Change::ConductorRequestStaged { .. }
+		Change::Routed(Route::ConductorAsked { .. })
+		| Change::ConductorRequestStaged { .. }
+		| Change::ItemMigrated { .. }
 			if !policy.conductor_requests =>
 		{
 			return Err(inactive());

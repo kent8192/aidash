@@ -2794,7 +2794,7 @@ async fn participate_external_item_reply(
 	Ok(output)
 }
 
-async fn notify_send_hold(
+pub(super) async fn notify_send_hold(
 	access: &mut Access,
 	f: &Federation,
 	state: &mut Saved,
@@ -2988,6 +2988,44 @@ async fn participate_inner(
 		.await?;
 		return Ok(output);
 	}
+	// Under the Conductor Request contract a member's Topology Request, Task
+	// Plan proposal and Conductor Question are admitted by the Card Writer
+	// (ADR 0240 §1). A Conductor Question exists only there, so without the
+	// contract the Subnode Journal refuses it.
+	if op == "conductor_ask"
+		|| (op == "topology_request"
+			&& super::requests::contract(&f.store, &mut **access.tx, plan_root.unwrap_or(root))
+				.await?
+				.is_some())
+	{
+		let output = super::requests::intake::participant_request(
+			access,
+			f,
+			&mut state,
+			super::requests::intake::Intake {
+				run,
+				card: plan_root.unwrap_or(root),
+				plan_root,
+				who: &who,
+				item: None,
+				op,
+				input: &input,
+				key: &key,
+			},
+		)
+		.await?;
+		SubnodeOperationReceipt::save(
+			&mut **access.tx,
+			&access.identity.tenant,
+			run.id,
+			&key,
+			&signature,
+			output.clone(),
+		)
+		.await?;
+		persist(access, root, &mut state).await?;
+		return Ok(output);
+	}
 	let text = content(
 		&input,
 		if op == "topology_request" {
@@ -3069,6 +3107,8 @@ async fn participate_inner(
 				reviewer,
 				change.clone(),
 				text,
+				None,
+				super::plan::ProposalConflict::Draft,
 			)
 			.await?
 		};

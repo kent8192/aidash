@@ -32,6 +32,7 @@ impl State {
 			| LimitChanged { queue, .. }
 			| HoldReleased { queue, .. }
 			| Readmitted { queue, .. }
+			| ItemMigrated { queue, .. }
 			| JudgeLease { queue, .. }
 			| JudgeFailed { queue, .. }
 			| ItemParticipantBound { queue, .. }
@@ -707,6 +708,17 @@ impl State {
 				let effects = self.settle_queue_item(name, item, *task, outcome, now)?;
 				return Ok((vec![], effects));
 			}
+			ItemMigrated {
+				item,
+				attempt,
+				task,
+				migration,
+				..
+			} => {
+				let effects =
+					self.migrate_queue_item(name, item, *attempt, *task, migration, now)?;
+				return Ok((vec![], effects));
+			}
 			LimitChanged { limit, .. } => q.state.scaler.set_max_concurrency(*limit),
 			Evaluated {
 				signals,
@@ -734,6 +746,115 @@ impl State {
 			_ => return Err(Refusal::UnknownQueue),
 		}
 		Ok((vec![], vec![]))
+	}
+
+	/// Move a running item to its successor attempt (ADR 0213, ADR 0240 §3).
+	/// Unlike a retry, nothing the item produced is reset: the execution keeps
+	/// its files, open Asks, outputs and work, and only the seats are rebound
+	/// on the successor's Tasks.
+	fn migrate_queue_item(
+		&mut self,
+		queue_name: &str,
+		item: &str,
+		attempt: u32,
+		task: Uuid,
+		migration: &str,
+		now: DateTime<Utc>,
+	) -> Result<Vec<Effect>, Refusal> {
+		if migration.trim().is_empty() {
+			return Err(Refusal::Invalid("Name the Migration".into()));
+		}
+		let q = self.queues.get(queue_name).ok_or(Refusal::UnknownQueue)?;
+		let row = q.state.items.get(item).ok_or(Refusal::UnknownItem)?;
+		if row.status.is_terminal() {
+			return Err(Refusal::Ended);
+		}
+		if row.status != QueueItemStatus::Running
+			|| row.judgment_hold
+			|| row.attempts != attempt
+			|| row.child_task_id.is_none()
+		{
+			return Err(Refusal::StaleHolder);
+		}
+		let record = q
+			.attempts
+			.get(item)
+			.and_then(|attempts| attempts.get(&attempt))
+			.ok_or(Refusal::StaleHolder)?;
+		// A protected Run waits for a person's stop decision; a Migration
+		// never overrides that approval requirement.
+		if record
+			.runs
+			.keys()
+			.any(|run| self.deferred_stops.contains(run))
+		{
+			return Err(Refusal::Invalid(
+				"A protected Run of this item waits for a person's stop decision".into(),
+			));
+		}
+		if !self.used_tasks.insert(task) {
+			return Err(Refusal::DuplicateTask);
+		}
+		let mut effects = Vec::new();
+		let mut runs_to_cancel = Vec::new();
+		let q = self
+			.queues
+			.get_mut(queue_name)
+			.ok_or(Refusal::UnknownQueue)?;
+		if let Some(record) = q
+			.attempts
+			.get_mut(item)
+			.and_then(|attempts| attempts.get_mut(&attempt))
+		{
+			if !record.item_task_ended {
+				effects.push(Effect::CancelItemTask {
+					task: record.item_task,
+				});
+			}
+			record.item_task_ended = true;
+			record.judge_retry_at = None;
+			for part in record.participants.values_mut() {
+				if !part.ended && !part.status.is_terminal() {
+					effects.push(Effect::CancelParticipantTask { task: part.task });
+				}
+				if !part.status.is_terminal() {
+					part.status = execution::ItemParticipantStatus::Cancelled;
+					part.wait_reason = None;
+				}
+				part.ended = true;
+				part.waiting_for_reply = false;
+			}
+			for (run, run_rec) in &record.runs {
+				if run_rec.is_live() {
+					runs_to_cancel.push((*run, run_rec.task));
+				}
+			}
+		}
+		if let Some(row) = q.state.items.get_mut(item) {
+			row.attempts = row.attempts.saturating_add(1);
+		}
+		q.state.bind_child_task(item, task);
+		start_attempt(q, item, task);
+		if let Some(exec) = q.executions.get_mut(item) {
+			// Seats bind again on the successor's Tasks; what they produced stays.
+			exec.participants.clear();
+			exec.judge_until = None;
+			exec.judge_not_yet_attempts = 0;
+			exec.last_error = None;
+		}
+		for (run, run_task) in runs_to_cancel {
+			self.record_unconfirmed_end(UnconfirmedEnd {
+				kind: EndKind::Run,
+				id: run,
+				task: run_task,
+				requested_at: now,
+				warned: false,
+			});
+			effects.push(Effect::CancelRun { run });
+		}
+		self.last_change_at = Some(now);
+		dedup_effects(&mut effects);
+		Ok(effects)
 	}
 
 	fn settle_queue_item(

@@ -5,6 +5,7 @@ mod admission;
 mod deadlock;
 pub(crate) use admission::PendingStarts;
 use admission::continue_pending;
+pub(crate) use deadlock::build_card_liveness_wait_graph as card_liveness_wait_graph;
 #[path = "work_queues/deliveries.rs"]
 pub(crate) mod deliveries;
 #[path = "work_queues/expert.rs"]
@@ -13,6 +14,8 @@ pub(crate) mod expert;
 mod files;
 #[path = "work_queues/judge.rs"]
 pub(crate) mod judge;
+#[path = "work_queues/migrate.rs"]
+pub(crate) mod migrate;
 #[path = "work_queues/outbox.rs"]
 pub(crate) mod outbox;
 #[path = "work_queues/readings.rs"]
@@ -3918,12 +3921,56 @@ async fn participate_in_item_inner(
 		}
 		return Ok(ToolOutcome::IndependentReading(receipt).receipt());
 	}
+	if matches!(op, "topology_request" | "conductor_ask") {
+		// An item Participant's request goes through the Subnode Journal under
+		// its item attempt and the Card Writer, like a member's (ADR 0240 §1).
+		let (attempt, source) = {
+			let queue = state
+				.runtime
+				.queues
+				.get(&queue_name)
+				.ok_or(Error::Forbidden)?;
+			let attempt = queue
+				.state
+				.items
+				.get(&item_id)
+				.ok_or(Error::Forbidden)?
+				.attempts;
+			let source = queue
+				.executions
+				.get(&item_id)
+				.and_then(|execution| execution.participants.get(who))
+				.and_then(ItemParticipant::source)
+				.ok_or(Error::Forbidden)?;
+			(attempt, source)
+		};
+		let card = super::requests::card_of_team(&mut **access.tx, root).await?;
+		return super::requests::intake::participant_request(
+			access,
+			f,
+			state,
+			super::requests::intake::Intake {
+				run,
+				card,
+				plan_root: (card != root).then_some(card),
+				who,
+				item: Some(super::requests::intake::ItemSeat {
+					scope: aidash_domain::conductor_request::ItemScope {
+						queue: queue_name.clone(),
+						item: item_id.clone(),
+						attempt,
+					},
+					source,
+				}),
+				op,
+				input,
+				key,
+			},
+		)
+		.await;
+	}
 	let text = input
-		.get(if op == "topology_request" {
-			"reason"
-		} else {
-			"content"
-		})
+		.get("content")
 		.and_then(Value::as_str)
 		.filter(|s| !s.trim().is_empty())
 		.ok_or_else(|| Error::Invalid("A non-empty message is required.".into()))?;
@@ -3965,30 +4012,6 @@ async fn participate_in_item_inner(
 	let pinned_doc = pinned_document_for_task(state, run.task_id).clone();
 	let all_queue_members = queued_member_ids(&state.runtime);
 	let item_members = queue_members_in_doc(&pinned_doc, &queue_name).unwrap_or_default();
-
-	if op == "topology_request" {
-		if let Some(conductor) = state.runtime.conductor {
-			let msg = format!(
-				"Topology Request from {who} in Work Queue {:?} item {:?}: {text}",
-				queue_name, item_id
-			);
-			notify_run_caused(
-				&f.store,
-				access.tx.native_mut(),
-				conductor,
-				&msg,
-				format!(
-					"{}wq-topo-req:{key}",
-					aidash_domain::run_input::TEAM_NOTICE_PREFIX
-				),
-				state.cause(),
-			)
-			.await?;
-		}
-		let mut output = ToolOutcome::TeamAction(TeamActionOutcome::TopologyRequested).receipt();
-		output["status"] = json!("requested");
-		return Ok(output);
-	}
 
 	// A link belongs to one execution, even when two items name the same Thread.
 	let threads_to_link: Vec<String> = {

@@ -52,6 +52,22 @@ struct Proposal {
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	migrations: BTreeMap<String, topology::migration::Plan>,
 	status: ProposalStatus,
+	/// The Conductor Request the proposal opened when it was admitted for
+	/// review under the Conductor Request contract (ADR 0240 §3). Only the
+	/// proposal's own transitions (adopt, reject, withdraw) close it; a
+	/// proposal written before the contract has none.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	request: Option<aidash_domain::conductor_request::ConductorRequestId>,
+}
+
+/// How a new proposal meets one already under review (ADR 0240 §3).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProposalConflict {
+	/// Keep it as an unadmitted Draft: a Graph View edit, or any proposal
+	/// before the Conductor Request contract.
+	Draft,
+	/// Refuse it at once; the Participant may resubmit later.
+	Refuse,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1327,6 +1343,10 @@ fn recover_review(state: &mut State, reviewer: Uuid) {
 	}
 }
 
+/// Save a Task Plan proposal. Under the Conductor Request contract an
+/// admitted (Reviewing) proposal carries `request`, the Conductor Request
+/// its admission opens; a Draft never does.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn propose(
 	access: &mut Access,
 	thread: Uuid,
@@ -1335,12 +1355,15 @@ pub(crate) async fn propose(
 	reviewer: Uuid,
 	change: Value,
 	reason: &str,
+	request: Option<aidash_domain::conductor_request::ConductorRequestId>,
+	conflict: ProposalConflict,
 ) -> Result<Value> {
 	teams::require_open_root(access, thread).await?;
 	let mut state = read(&mut **access.tx, thread).await?;
 	recover_review(&mut state, reviewer);
 	if let Some(prior) = state.proposals.iter().find(|proposal| proposal.id == id) {
-		return Ok(json!({"proposal":id,"status":prior.status}));
+		return Ok(json!({"proposal":id,"status":prior.status,
+			"request_id":prior.request.map(|request| request.to_string())}));
 	}
 	let (change, migrations) = match topology::task_plan::decode_change_with_migrations(
 		&serde_json::to_string(&change)?,
@@ -1356,11 +1379,22 @@ pub(crate) async fn propose(
 		.iter()
 		.find(|p| p.status == ProposalStatus::Reviewing)
 		.map(|p| p.id);
+	if let Some(current) = reviewing
+		&& conflict == ProposalConflict::Refuse
+	{
+		return Ok(json!({
+			"status":"refused",
+			"code":"proposal_under_review",
+			"reviewing":current,
+			"reason":format!("Proposal {current} is already under review. Resubmit once the Conductor decides it."),
+		}));
+	}
 	let status = if reviewing.is_some() {
 		ProposalStatus::Draft
 	} else {
 		ProposalStatus::Reviewing
 	};
+	let request = request.filter(|_| status == ProposalStatus::Reviewing);
 	state.proposals.push(Proposal {
 		id,
 		author: author.into(),
@@ -1369,13 +1403,58 @@ pub(crate) async fn propose(
 		change,
 		migrations,
 		status,
+		request,
 	});
 	write(access, thread, &state).await?;
-	Ok(json!({"proposal":id,"status":status,"reviewing":reviewing}))
+	Ok(json!({"proposal":id,"status":status,"reviewing":reviewing,
+		"request_id":request.map(|request| request.to_string())}))
 }
 
-pub(super) async fn reject(access: &mut Access, run: &Run, input: Value) -> Result<Value> {
+/// `WithdrawProposal` (ADR 0240 §3): the request's origin ended or moved,
+/// so its proposal leaves review and ADR 0177's single review slot frees.
+pub(crate) async fn withdraw_for_request(
+	tx: &mut dyn TransactionExecutor,
+	thread: Uuid,
+	id: Uuid,
+) -> Result<()> {
+	let mut state = read(&mut *tx, thread).await?;
+	let Some(proposal) = state
+		.proposals
+		.iter_mut()
+		.find(|proposal| proposal.id == id)
+	else {
+		return Ok(());
+	};
+	if matches!(
+		proposal.status,
+		ProposalStatus::Reviewing | ProposalStatus::Draft
+	) {
+		proposal.status = ProposalStatus::Withdrawn;
+		proposal.reviewer = None;
+		write_tx(tx, thread, &state).await?;
+	}
+	Ok(())
+}
+
+pub(super) async fn reject(
+	access: &mut Access,
+	f: &Federation,
+	run: &Run,
+	input: Value,
+) -> Result<Value> {
 	let id: Uuid = serde_json::from_value(input["proposal"].clone())?;
+	let reason = input["reason"].as_str().map(str::trim).unwrap_or("");
+	// The Conductor Request tool set requires the reason the proposer reads
+	// (ADR 0240 §3); an older binding's schema has no reason.
+	let requests_contract = super::requests::binds_requests(run);
+	if requests_contract && reason.is_empty() {
+		return Err(Error::Invalid(
+			"Say why the proposal is rejected; the proposer reads it.".into(),
+		));
+	}
+	// Take the Card's head before mutating the Task Plan so lock ordering
+	// stays `card_heads -> task_plans` (ADR 0240 §6).
+	let mut ledger = super::requests::lock(&mut **access.tx, run.thread_id).await?;
 	let mut state = read(&mut **access.tx, run.thread_id).await?;
 	recover_review(&mut state, run.id);
 	let proposal = state
@@ -1383,19 +1462,47 @@ pub(super) async fn reject(access: &mut Access, run: &Run, input: Value) -> Resu
 		.iter_mut()
 		.find(|proposal| proposal.id == id)
 		.ok_or(Error::NotFound("Task Plan proposal".into()))?;
+	let request = proposal.request;
 	match proposal.status {
 		ProposalStatus::Reviewing | ProposalStatus::Draft => {
 			proposal.status = ProposalStatus::Rejected;
 			proposal.reviewer = None;
 		}
-		ProposalStatus::Rejected => return Ok(json!({"proposal":id,"status":"rejected"})),
+		ProposalStatus::Rejected => {
+			return Ok(json!({"proposal":id,"status":"rejected",
+				"request_id":request.map(|request| request.to_string())}));
+		}
 		_ => return Err(Error::Refused("This proposal is not under review.".into())),
 	}
 	write(access, run.thread_id, &state).await?;
-	Ok(json!({"proposal":id,"status":"rejected"}))
+	if request.is_some() {
+		let mut ledger = ledger
+			.take()
+			.ok_or_else(|| Error::Conflict("The Card is closed or unavailable.".into()))?;
+		super::requests::decide(
+			&f.store,
+			&mut **access.tx,
+			&mut ledger,
+			aidash_domain::conductor_request::LedgerCommand::Proposal {
+				proposal: id,
+				transition: aidash_domain::conductor_request::ProposalTransition::Reject {
+					reason: reason.into(),
+				},
+			},
+			None,
+		)
+		.await?;
+	}
+	Ok(json!({"proposal":id,"status":"rejected",
+		"request_id":request.map(|request| request.to_string())}))
 }
 
-pub(crate) async fn withdraw(access: &mut Access, thread: Uuid, id: Uuid) -> Result<()> {
+pub(crate) async fn withdraw(
+	access: &mut Access,
+	store: &crate::store::Store,
+	thread: Uuid,
+	id: Uuid,
+) -> Result<()> {
 	teams::require_open_root(access, thread).await?;
 	let mut state = read(&mut **access.tx, thread).await?;
 	let proposal = state
@@ -1403,6 +1510,7 @@ pub(crate) async fn withdraw(access: &mut Access, thread: Uuid, id: Uuid) -> Res
 		.iter_mut()
 		.find(|proposal| proposal.id == id && proposal.author == access.identity.subject)
 		.ok_or(Error::NotFound("Task Plan proposal".into()))?;
+	let request = proposal.request;
 	match proposal.status {
 		ProposalStatus::Reviewing | ProposalStatus::Draft => {
 			proposal.status = ProposalStatus::Withdrawn;
@@ -1411,7 +1519,26 @@ pub(crate) async fn withdraw(access: &mut Access, thread: Uuid, id: Uuid) -> Res
 		ProposalStatus::Withdrawn => return Ok(()),
 		_ => return Err(Error::Refused("This proposal is no longer open.".into())),
 	}
-	write(access, thread, &state).await
+	write(access, thread, &state).await?;
+	if request.is_some() {
+		let mut ledger = super::requests::lock(&mut **access.tx, thread)
+			.await?
+			.ok_or_else(|| Error::Conflict("The Card is closed or unavailable.".into()))?;
+		super::requests::decide(
+			store,
+			&mut **access.tx,
+			&mut ledger,
+			aidash_domain::conductor_request::LedgerCommand::Proposal {
+				proposal: id,
+				transition: aidash_domain::conductor_request::ProposalTransition::Withdraw {
+					reason: "The person withdrew the proposal.".into(),
+				},
+			},
+			None,
+		)
+		.await?;
+	}
+	Ok(())
 }
 
 async fn source(access: &mut Access, id: Uuid) -> Result<Message> {
@@ -2000,6 +2127,14 @@ async fn apply_next_group(
 	{
 		return Ok(result);
 	}
+	// What the change resolves is checked whole before anything is applied
+	// (ADR 0240 §3). This also takes the Card's head before the plan.
+	let resolution = match origin {
+		ApplyOrigin::Conductor => {
+			super::requests::resolution::Resolution::prepare(access, run, &input, false).await?
+		}
+		ApplyOrigin::Host => None,
+	};
 	let (mut state, teams) = read_with_teams(&mut **access.tx, run.thread_id).await?;
 	let (change, migrations) = match origin {
 		ApplyOrigin::Host => (serde_json::from_str(document)?, BTreeMap::new()),
@@ -2014,6 +2149,11 @@ async fn apply_next_group(
 	if change.operations.is_empty() && migrations.is_empty() && input["proposal"].is_null() {
 		if change.revision != state.plan.revision {
 			return Err(Error::Conflict("The Task Plan revision changed.".into()));
+		}
+		if resolution.as_ref().is_some_and(|r| !r.is_empty()) {
+			return Err(Error::Invalid(
+				"resolves names what a change settles; this call changes nothing. Reply with request_reply instead.".into(),
+			));
 		}
 		// A final omission changes only the Thread's reasons. No Task
 		// operation, new plan revision or team wait is needed.
@@ -2087,8 +2227,25 @@ async fn apply_next_group(
 				after_effect: false,
 			});
 		}
+		// A wait that changes nothing is refused outright while the Card Writer
+		// would deny it (ADR 0240 §6): nothing committed to go on with.
+		let tasks: Vec<Uuid> = tasks.into_iter().collect();
+		if let Some((denial, open)) = super::requests::conductor_wait(
+			&f.store,
+			&mut **access.tx,
+			run,
+			Some(aidash_domain::conductor_wait::AbandoningWait::TeamWait),
+			&tasks,
+		)
+		.await?
+		{
+			return Err(Error::Refused(format!(
+				"{} Open Conductor Requests: {open}",
+				denial.message()
+			)));
+		}
 		let mut response = ToolOutcome::Handoff(HandoffOutcome::Team {
-			tasks: tasks.into_iter().collect(),
+			tasks,
 			wait_tasks: None,
 		})
 		.receipt();
@@ -2125,6 +2282,26 @@ async fn apply_next_group(
 			"This Task Plan proposal is no longer open.".into(),
 		));
 	}
+	// Adopting a Proposal that opened a Conductor Request applies what it
+	// holds, nothing else (ADR 0240 §3).
+	let adopted_request = match proposal {
+		Some(id) => state
+			.proposals
+			.iter()
+			.find(|p| p.id == id)
+			.and_then(|p| p.request.map(|request| (p, request))),
+		None => None,
+	};
+	if let Some((stored, request)) = adopted_request
+		&& (serde_json::to_value(&stored.change)? != serde_json::to_value(&change)?
+			|| serde_json::to_value(&stored.migrations)? != serde_json::to_value(&migrations)?)
+	{
+		return Err(Error::Refused(format!(
+			"task_plan_apply(proposal={}) applies the Proposal as it was written, which this change differs from. Apply its stored change, or reject it with task_plan_reject (resolving {request}) and apply your own.",
+			stored.id
+		)));
+	}
+	let adopted_request = adopted_request.map(|(_, request)| request);
 	let migrated_tasks: BTreeSet<String> = migrations.keys().cloned().collect();
 	let transition = match state
 		.plan
@@ -2412,6 +2589,29 @@ async fn apply_next_group(
 	result["violations"] = json!([]);
 	if !dispatch.is_empty() {
 		result["dispatch"] = json!(dispatch);
+	}
+	let change = format!(
+		"task_plan_apply: Task Plan revision {}",
+		state.plan.revision
+	);
+	if let (Some(id), Some(request)) = (proposal, adopted_request) {
+		super::requests::resolution::adopt_proposal(
+			f,
+			&mut **access.tx,
+			run.thread_id,
+			id,
+			&change,
+		)
+		.await?;
+		result["resolved_proposal_request"] = json!(request.to_string());
+	}
+	if let Some(resolution) = resolution.filter(|r| !r.is_empty()) {
+		let report = resolution
+			.commit(access, f, run, &change, &change, key)
+			.await?;
+		if let (Some(fields), Value::Object(report)) = (result.as_object_mut(), report) {
+			fields.extend(report);
+		}
 	}
 	SubnodeOperationReceipt::save(
 		&mut **access.tx,

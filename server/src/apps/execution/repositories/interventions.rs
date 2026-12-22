@@ -365,6 +365,23 @@ pub(crate) async fn verify_wait_resolver(
 					)));
 				}
 			}
+			WaitResolver::AwaitingConductorDecision { request_id }
+			| WaitResolver::PendingConductorDelivery { request_id } => {
+				let pending = matches!(resolver, WaitResolver::PendingConductorDelivery { .. });
+				if !crate::authorization::execution::conductor::requests::backs_participant_wait(
+					&mut *tx,
+					run,
+					*request_id,
+					pending,
+				)
+				.await?
+				{
+					return Err(Error::Conflict(format!(
+						"Run {} waits on Conductor Request {request_id} that its Card's ledger does not back",
+						run.id
+					)));
+				}
+			}
 			WaitResolver::TenantDeletion { deletion_id } => {
 				let exists = native::query_scalar::<Uuid>(
 					&Query::select()

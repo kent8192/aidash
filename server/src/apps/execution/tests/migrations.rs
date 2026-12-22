@@ -349,6 +349,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0317_run_interventions"),
 	("execution", "0318_settle_wait_state"),
 	("execution", "0319_merge_ask_delivery_and_settle_wait"),
+	("execution", "0320_conductor_request_ledgers"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -617,6 +618,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0317_run_interventions"),
 	("execution", "0318_settle_wait_state"),
 	("execution", "0319_merge_ask_delivery_and_settle_wait"),
+	("execution", "0320_conductor_request_ledgers"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -903,6 +905,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0317_run_interventions"),
 	("execution", "0318_settle_wait_state"),
 	("execution", "0319_merge_ask_delivery_and_settle_wait"),
+	("execution", "0320_conductor_request_ledgers"),
 ];
 
 /// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each
@@ -1099,15 +1102,9 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(
-		head("registry"),
-		["0128_merge_topology_and_external_agent_descriptor"]
-	);
+	assert_eq!(head("registry"), ["0129_request_reply"]);
 	assert_eq!(head("identity"), ["0185_cache_placement"]);
-	assert_eq!(
-		head("execution"),
-		["0319_merge_ask_delivery_and_settle_wait"]
-	);
+	assert_eq!(head("execution"), ["0320_conductor_request_ledgers"]);
 	assert_eq!(head("knowledge"), ["0078_drive_index_staging_state"]);
 	assert_eq!(head("workspaces"), ["0146_scratch_space_heartbeats"]);
 	assert_eq!(
@@ -2440,14 +2437,14 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0320_policy_probe")
+		.get_migration("execution", "0321_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
 		vec![(
 			"execution".to_owned(),
-			"0319_merge_ask_delivery_and_settle_wait".to_owned()
+			"0320_conductor_request_ledgers".to_owned()
 		)]
 	);
 	assert!(generated.operations.is_empty());
@@ -2695,6 +2692,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0317_run_interventions"),
 			("execution", "0318_settle_wait_state"),
 			("execution", "0319_merge_ask_delivery_and_settle_wait"),
+			("execution", "0320_conductor_request_ledgers"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -4962,6 +4960,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0317_run_interventions"),
 			("execution", "0318_settle_wait_state"),
 			("execution", "0319_merge_ask_delivery_and_settle_wait"),
+			("execution", "0320_conductor_request_ledgers"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8358,6 +8357,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0317_run_interventions"),
 			("execution", "0318_settle_wait_state"),
 			("execution", "0319_merge_ask_delivery_and_settle_wait"),
+			("execution", "0320_conductor_request_ledgers"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8625,6 +8625,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0317_run_interventions"),
 			("execution", "0318_settle_wait_state"),
 			("execution", "0319_merge_ask_delivery_and_settle_wait"),
+			("execution", "0320_conductor_request_ledgers"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8900,6 +8901,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0317_run_interventions"),
 			("execution", "0318_settle_wait_state"),
 			("execution", "0319_merge_ask_delivery_and_settle_wait"),
+			("execution", "0320_conductor_request_ledgers"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -9638,6 +9640,7 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0317_run_interventions"),
 			("execution", "0318_settle_wait_state"),
 			("execution", "0319_merge_ask_delivery_and_settle_wait"),
+			("execution", "0320_conductor_request_ledgers"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -9820,6 +9823,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0317_run_interventions"),
 			("execution", "0318_settle_wait_state"),
 			("execution", "0319_merge_ask_delivery_and_settle_wait"),
+			("execution", "0320_conductor_request_ledgers"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -9979,6 +9983,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0317_run_interventions"),
 			("execution", "0318_settle_wait_state"),
 			("execution", "0319_merge_ask_delivery_and_settle_wait"),
+			("execution", "0320_conductor_request_ledgers"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -10138,6 +10143,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0317_run_interventions"),
 			("execution", "0318_settle_wait_state"),
 			("execution", "0319_merge_ask_delivery_and_settle_wait"),
+			("execution", "0320_conductor_request_ledgers"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -10409,6 +10415,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0317_run_interventions"),
 			("execution", "0318_settle_wait_state"),
 			("execution", "0319_merge_ask_delivery_and_settle_wait"),
+			("execution", "0320_conductor_request_ledgers"),
 		])
 		.await;
 
@@ -10595,6 +10602,7 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0317_run_interventions"),
 			("execution", "0318_settle_wait_state"),
 			("execution", "0319_merge_ask_delivery_and_settle_wait"),
+			("execution", "0320_conductor_request_ledgers"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -11319,6 +11327,7 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0317_run_interventions"),
 			("execution", "0318_settle_wait_state"),
 			("execution", "0319_merge_ask_delivery_and_settle_wait"),
+			("execution", "0320_conductor_request_ledgers"),
 		])
 		.await;
 	let tenant = "call-owner";
@@ -11934,6 +11943,7 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 				"registry",
 				"0128_merge_topology_and_external_agent_descriptor",
 			),
+			("registry", "0129_request_reply"),
 			("workspaces", "0097_playbooks"),
 			("workspaces", "0098_duty_playbook_halt"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
@@ -12176,6 +12186,7 @@ async fn playbook_tool_rollback_checks_registered_operations_as_a_scoped_role(
 		("playbook_draft", "0123_playbook_draft_tool"),
 		("event_emit", "0124_event_emit_tools"),
 		("queue_wave_read", "0126_queue_wave_read"),
+		("request_reply", "0129_request_reply"),
 	] {
 		let entry = entries
 			.iter()

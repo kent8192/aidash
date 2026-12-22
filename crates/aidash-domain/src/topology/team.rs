@@ -1727,11 +1727,17 @@ pub const TOOLS: &[&str] = &[
 	"work_return",
 	"write_note",
 	"topology_request",
+	"conductor_ask",
 	"queue_enqueue",
 	"queue_delivery_read",
 	"queue_delivery_decide",
 	"queue_wave_read",
 ];
+
+/// The Participant tool of Conductor Requests (ADR 0240). A Participant has it
+/// only while its Card's Conductor binding answers with `request_reply`, so
+/// [`tools`] never lists it; the host adds it beside the routed tools.
+pub const CONDUCTOR_ASK: &str = "conductor_ask";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueuedSlot {

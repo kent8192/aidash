@@ -198,10 +198,11 @@ impl super::StepAuthority {
 		result
 	}
 
-	/// Run a team operation (`goal_propose`,
-	/// `topology_check`, `topology_apply`, `work_handoff`, `queue_enqueue`) under its lease with a call key the
-	/// caller chooses, so a test can replay the key as a retried call would
-	/// (#1439). Not a production entry point.
+	/// Run a team operation (`goal_propose`, `topology_check`,
+	/// `topology_apply`, `work_handoff`, `queue_enqueue`) or `request_reply`
+	/// under its lease with a call key the caller chooses, so a test can
+	/// replay the key as a retried call would (#1439, ADR 0240). Not a
+	/// production entry point.
 	pub async fn team_call(
 		&self,
 		f: &Federation,
@@ -212,7 +213,12 @@ impl super::StepAuthority {
 	) -> Result<serde_json::Value> {
 		if !matches!(
 			operation,
-			"goal_propose" | "topology_check" | "topology_apply" | "work_handoff" | "queue_enqueue"
+			"goal_propose"
+				| "topology_check"
+				| "topology_apply"
+				| "work_handoff"
+				| "queue_enqueue"
+				| "request_reply"
 		) {
 			return Err(Error::Forbidden);
 		}
@@ -446,4 +452,115 @@ pub fn on_next_member_check(
 #[doc(hidden)]
 pub fn force_next_plan_read_timeout(root: Uuid) {
 	conductor::plan::force_next_plan_read_timeout(root);
+}
+
+/// A Card's Conductor Request ledger with the summary columns its row keeps
+/// beside it (ADR 0240 §1).
+#[doc(hidden)]
+pub struct StoredConductorRequests {
+	pub ledger: aidash_domain::conductor_request::ConductorRequestLedger,
+	/// Undecided requests, as the row counts them for the sweep.
+	pub open_requests: i32,
+	/// Whether the row says the host still owes a delivery or a wake.
+	pub owes_delivery: bool,
+	pub revision: i64,
+}
+
+/// The Conductor Request ledger of `card` as the Card Writer last saved it,
+/// or `None` while the Card never ran the request contract.
+#[doc(hidden)]
+pub async fn conductor_requests(
+	f: &Federation,
+	card: Uuid,
+) -> Result<Option<StoredConductorRequests>> {
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme")?;
+	let mut tx = f.store.pool.begin(&scope).await?;
+	let row: Option<(serde_json::Value, i32, bool, i64)> = crate::database::native::query_as(
+		&Query::select()
+			.columns(["ledger", "open_requests", "owes_delivery", "revision"].map(Alias::new))
+			.from(Alias::new("conductor_request_ledgers"))
+			.and_where(Expr::col("card_id").eq(Expr::value(card)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.columns(&["ledger", "open_requests", "owes_delivery", "revision"])
+	.fetch_optional(&mut *tx)
+	.await?;
+	tx.commit().await?;
+	row.map(|(ledger, open_requests, owes_delivery, revision)| {
+		Ok(StoredConductorRequests {
+			ledger: serde_json::from_value(ledger)?,
+			open_requests,
+			owes_delivery,
+			revision,
+		})
+	})
+	.transpose()
+}
+
+/// One pass of the 30-second reconciler, the Card-scoped Conductor Request
+/// sweep included, as the server's loop runs it.
+#[doc(hidden)]
+pub async fn reconcile_pass(f: &Federation) -> Result<()> {
+	conductor::journal::reconcile::reconcile(f).await
+}
+
+/// Deliver an ordinary team notice to `run`: an input that has nothing to do
+/// with any Conductor Request, as another member's note would be.
+#[doc(hidden)]
+pub async fn deliver_notice(f: &Federation, run: Uuid, content: &str, key: &str) -> Result<()> {
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme")?;
+	let mut tx = f.store.pool.begin(&scope).await?;
+	crate::apps::execution::models::RunInput::reserve_recipient(&mut *tx, run).await?;
+	conductor::work_queues::deliver_notice_in(
+		&f.store,
+		&mut *tx,
+		run,
+		content,
+		format!("team-notice:test:{key}"),
+		None,
+		None,
+	)
+	.await?;
+	tx.commit().await?;
+	f.notify.notify_waiters();
+	Ok(())
+}
+
+/// What a Participant Run committing its wait on `request` now would do (the
+/// reverse race of ADR 0240 §6): `Ok(false)` waits for the decision,
+/// `Ok(true)` parks on a pending delivery, `Err(note)` does not wait at all.
+/// Nothing is committed.
+#[doc(hidden)]
+pub async fn participant_wait(
+	f: &Federation,
+	run: Uuid,
+	request: aidash_domain::conductor_request::ConductorRequestId,
+) -> Result<std::result::Result<bool, String>> {
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme")?;
+	let mut tx = f.store.pool.begin(&scope).await?;
+	let participant = crate::apps::execution::models::RunInput::read_run(&mut *tx, run).await?;
+	let decision =
+		conductor::requests::participant_wait(&f.store, &mut *tx, &participant, request).await?;
+	tx.rollback().await?;
+	Ok(decision)
+}
+
+/// Evaluate a wait (`Some`) or the completion (`None`) of Conductor Run
+/// `run` the way the Card Writer does in the transaction that would commit
+/// it. `Ok(None)`: it may commit.
+#[doc(hidden)]
+pub async fn conductor_wait(
+	f: &Federation,
+	run: Uuid,
+	wait: Option<aidash_domain::conductor_wait::AbandoningWait>,
+	tasks: &[Uuid],
+) -> Result<Option<aidash_domain::conductor_wait::ConductorWaitDenial>> {
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme")?;
+	let mut tx = f.store.pool.begin(&scope).await?;
+	let conductor = crate::apps::execution::models::RunInput::read_run(&mut *tx, run).await?;
+	let denial = conductor::requests::conductor_wait(&f.store, &mut *tx, &conductor, wait, tasks)
+		.await?
+		.map(|(denial, _)| denial);
+	tx.rollback().await?;
+	Ok(denial)
 }

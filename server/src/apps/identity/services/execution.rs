@@ -170,6 +170,7 @@ async fn access_for_run_with_mode(
 	} else {
 		Access::begin(store, &grant.identity()).await?
 	};
+	access.conductor_requests = store.conductor_requests.clone();
 	aidash_application::authorization::execution::bind_worker(
 		&mut crate::bootstrap::execution_grant_scope(&mut access),
 		run,
@@ -389,6 +390,7 @@ pub(crate) async fn delegate_in(
 	task: Uuid,
 	agent: &EntityRef,
 ) -> Result<Delegation> {
+	refuse_legacy_conductor_handover(access, task, agent).await?;
 	aidash_application::authorization::execution::admission::delegate(
 		&mut crate::bootstrap::execution_admission_scope(f, access),
 		task,
@@ -396,6 +398,56 @@ pub(crate) async fn delegate_in(
 	)
 	.await
 	.map_err(Into::into)
+}
+
+/// A Card with an open Conductor Request keeps a Conductor that can answer
+/// it: handing its Root Task to a Conductor binding without `request_reply`
+/// is refused until the requests are resolved (ADR 0240 §8). The Card's head
+/// is held to the commit, so no request opens behind the check.
+async fn refuse_legacy_conductor_handover(
+	access: &mut Access,
+	task: Uuid,
+	agent: &EntityRef,
+) -> Result<()> {
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	if agent.id != aidash_domain::tool::conductor::ID
+		|| aidash_domain::tool::conductor::supports_conductor_requests(&agent.version)
+	{
+		return Ok(());
+	}
+	let root: Option<(Uuid, Option<Uuid>)> = crate::database::native::query_as(
+		&Query::select()
+			.columns([Alias::new("thread_id"), Alias::new("parent_id")])
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("id").eq(Expr::value(task)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.columns(&["thread_id", "parent_id"])
+	.fetch_optional(&mut **access.tx)
+	.await?;
+	let Some((card, None)) = root else {
+		return Ok(());
+	};
+	let Some(ledger) =
+		crate::authorization::execution::conductor::requests::lock(&mut **access.tx, card).await?
+	else {
+		return Ok(());
+	};
+	let open = ledger.open_ids();
+	if open.is_empty() {
+		return Ok(());
+	}
+	Err(Error::Refused(format!(
+		"This Card has open Conductor Requests ({}); Conductor {} cannot answer them. Resolve them first, or hand the Card to Conductor {}.",
+		open.iter()
+			.map(ToString::to_string)
+			.collect::<Vec<_>>()
+			.join(", "),
+		agent.version,
+		aidash_domain::tool::conductor::VERSION
+	)))
 }
 
 #[derive(Clone)]

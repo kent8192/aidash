@@ -23,6 +23,7 @@ mod id;
 mod ledger;
 mod lifecycle;
 mod origin;
+mod wait;
 
 pub use id::ConductorRequestId;
 pub use ledger::{
@@ -35,6 +36,7 @@ pub use lifecycle::{
 	WaitCommit,
 };
 pub use origin::{ItemScope, ReaderRun, RecipientSeat, RequestOrigin, RequestRecipient};
+pub use wait::{ConductorRefusals, ConductorRequestGate, REFUSALS_BEFORE_INTERVENTION};
 
 #[cfg(test)]
 mod tests;

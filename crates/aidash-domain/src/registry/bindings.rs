@@ -538,6 +538,7 @@ impl Entry {
 				&& !matches!(
 					self.version.as_str(),
 					conductor::VERSION
+						| conductor::READING_VERSION
 						| conductor::SETTLEMENT_VERSION
 						| conductor::MIGRATION_VERSION
 						| conductor::ASK_VERIFICATION_VERSION
@@ -801,16 +802,20 @@ impl QualifiedRef {
 			// tools; the versions before both are kept as legacy entries. The
 			// versioned learning sources (#1205) added Evidence kinds to
 			// memory_mutate after the Topology's 1.2.0.
+			// Conductor Requests (ADR 0240) added `resolves` to topology_apply
+			// and task_plan_apply and a required reason to task_plan_reject.
 			version: match operation {
-				"subnode_task" | "topology_check" | "topology_apply" => "1.4.0",
+				"topology_apply" => "1.5.0",
+				"subnode_task" | "topology_check" | "task_plan_apply" => "1.4.0",
 				"workspace_read" | "task_create" | "task_delegate" | "memory_mutate"
 				| "file_read" | "duty_create" | "duty_update" | "agent_discover"
-				| "goal_propose" | "task_plan_apply" => "1.3.0",
+				| "goal_propose" => "1.3.0",
 				"workspace_search" | "workspace_message" | "thread_read" | "file_search"
 				| "skill_read" | "work_return" | "queue_enqueue" => "1.2.0",
 				"workspace_observe" | "thread_observe" | "thread_search" | "thread_message"
 				| "attachment_copy" | "task_assign" | "workspace_wait" | "human_request"
-				| "skill_list" | "skill_load" | "work_handoff" | "pass" | "playbook_read" => "1.1.0",
+				| "skill_list" | "skill_load" | "work_handoff" | "pass" | "playbook_read"
+				| "task_plan_reject" => "1.1.0",
 				_ => "1.0.0",
 			}
 			.into(),

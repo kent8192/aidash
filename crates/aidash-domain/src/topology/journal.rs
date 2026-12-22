@@ -395,6 +395,19 @@ pub enum Change {
 		attempt: u32,
 		task: Uuid,
 	},
+	/// ADR 0213 `migrate_item` under the Conductor Request contract (ADR 0240
+	/// §3): the running `attempt` hands the item to a successor attempt whose
+	/// Item Task is `task`, on the revision the host pinned for it. The old
+	/// attempt's Tasks and Runs end through Journal effects and never receive
+	/// the reply. Artifacts, open Asks, outputs and the work stay with the
+	/// item; pending stop confirmations stay recorded. Host-only.
+	ItemMigrated {
+		queue: String,
+		item: String,
+		attempt: u32,
+		task: Uuid,
+		migration: String,
+	},
 	/// Fence a Goal Judge callback across the commit before provider I/O.
 	/// Only the current holder can consume a result or spend a correction.
 	JudgeLease {

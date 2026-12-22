@@ -188,6 +188,10 @@ pub struct Store {
 	/// Phase-2 rollout gate for keyed Ask admissions and structured `ask_delivery`
 	/// writes (ADR 0239). Defaults to `false` (phase 1 reader-first rollout).
 	pub(crate) keyed_asks: std::sync::Arc<std::sync::atomic::AtomicBool>,
+	/// Phase-2 rollout gate for the Conductor Request contract (ADR 0240 §8):
+	/// admitting Conductor Requests, Conductor Questions and their Journal
+	/// shapes. Defaults to `false` (phase 1 reader-first rollout).
+	pub(crate) conductor_requests: std::sync::Arc<std::sync::atomic::AtomicBool>,
 	pub(crate) journal_cache: std::sync::Arc<crate::cache::JournalCache>,
 }
 
@@ -713,6 +717,7 @@ impl Store {
 				role_prompts_enabled(),
 			)),
 			keyed_asks: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+			conductor_requests: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
 			journal_cache,
 		}
 		.with_memory_recovery(memory_recovery))
@@ -819,6 +824,26 @@ impl Store {
 	/// are enabled (ADR 0239). Readers always accept both legacy and new formats.
 	pub fn keyed_asks_enabled(&self) -> bool {
 		self.keyed_asks.load(std::sync::atomic::Ordering::Relaxed)
+	}
+
+	/// Configure the ADR 0240 phase-2 Conductor Request switch from `[deployment]`.
+	pub fn with_conductor_requests(mut self, enabled: bool) -> Self {
+		self.conductor_requests = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(enabled));
+		self
+	}
+
+	/// Toggle the ADR 0240 phase-2 Conductor Request switch across clones of this Store.
+	pub fn set_conductor_requests(&self, enabled: bool) {
+		self.conductor_requests
+			.store(enabled, std::sync::atomic::Ordering::Relaxed);
+	}
+
+	/// Whether new Conductor Requests are admitted (ADR 0240 §8). Readers always
+	/// accept the new Journal shapes; a Card whose Conductor binding lacks
+	/// `request_reply` stays on the legacy contract either way.
+	pub fn conductor_requests_enabled(&self) -> bool {
+		self.conductor_requests
+			.load(std::sync::atomic::Ordering::Relaxed)
 	}
 
 	pub fn with_preview(mut self, domain: Option<String>, pod_port: Option<u16>) -> Self {
@@ -964,6 +989,7 @@ impl Store {
 			silent_nodes: self.silent_nodes.clone(),
 			role_prompts: self.role_prompts.clone(),
 			keyed_asks: self.keyed_asks.clone(),
+			conductor_requests: self.conductor_requests.clone(),
 			journal_cache: self.journal_cache.clone(),
 		})
 	}
@@ -1051,6 +1077,7 @@ impl Store {
 			silent_nodes: self.silent_nodes.clone(),
 			role_prompts: self.role_prompts.clone(),
 			keyed_asks: self.keyed_asks.clone(),
+			conductor_requests: self.conductor_requests.clone(),
 			journal_cache: self.journal_cache.clone(),
 		})
 	}
@@ -2575,6 +2602,7 @@ impl Store {
 			scope,
 			async |tx| {
 				nonempty(key, "idempotency key")?;
+				self.conductor_may_complete(tx, id, run, completion).await?;
 				if let Some(card) =
 					super::settle::defer(tx, id, run, owner, key, completion, publication, abandon)
 						.await?
@@ -2591,6 +2619,42 @@ impl Store {
 		match ending {
 			Ending::Ended(ended) => Ok(*ended),
 			Ending::Settling(card) => Err(Settling::Card(card)),
+		}
+	}
+	/// The Card Writer's check of a Conductor's normal completion, in the
+	/// transaction that commits it (ADR 0240 §6): an open Conductor Request,
+	/// or Card work nobody else can move, refuses it. The Card's head is
+	/// taken first and held to the commit, so a request opened meanwhile
+	/// either lands before this check or waits for the completion and then
+	/// finds the Conductor gone. A failed or `could_not` end is no normal
+	/// completion and is never held.
+	async fn conductor_may_complete(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		task: Uuid,
+		run: Uuid,
+		completion: &aidash_domain::deliverable::Completion,
+	) -> Result<()> {
+		if completion.failed()
+			|| completion.outcome == Some(aidash_domain::goal::TaskOutcome::CouldNot)
+		{
+			return Ok(());
+		}
+		let conductor = InputRecord::read_run(&mut **tx, run).await?;
+		if conductor.task_id != task {
+			return Ok(());
+		}
+		match crate::authorization::execution::conductor::requests::conductor_wait(
+			self,
+			&mut **tx,
+			&conductor,
+			None,
+			&[],
+		)
+		.await?
+		{
+			Some((denial, _)) => Err(Error::ConductorWaitDenied(Box::new(denial))),
+			None => Ok(()),
 		}
 	}
 	// Preserve the existing fenced store contract while sharing the caller authority transaction.
@@ -3970,6 +4034,97 @@ impl Store {
 			self, &saved,
 		);
 		Ok(saved)
+	}
+	/// Save a wait the Card Writer verifies first, in the same transaction
+	/// (ADR 0240 §6, §2). The Card's head is taken before the Run row, so a
+	/// request opened after the check waits for this commit and then finds
+	/// the wait (and wakes it). A denied Conductor wait and a Participant that
+	/// need not wait save nothing.
+	pub async fn save_gated_wait(
+		&self,
+		scope: &TenancyScope,
+		run: &mut Run,
+		worker: Uuid,
+		kind: aidash_domain::run_state::RunEventKind,
+		gate: aidash_application::ports::execution::WaitGate,
+	) -> Result<aidash_application::ports::execution::GatedSave> {
+		use crate::authorization::execution::conductor::requests;
+		use aidash_application::ports::execution::{GatedSave, WaitGate};
+		let mut tx = self.pool.begin(scope).await?;
+		match gate {
+			WaitGate::ConductorAbandon { wait, tasks } => {
+				if let Some((denial, _)) =
+					requests::conductor_wait(self, &mut *tx, run, Some(wait), &tasks).await?
+				{
+					tx.commit().await?;
+					return Ok(GatedSave::Denied(Box::new(denial)));
+				}
+			}
+			WaitGate::Participant { request } => {
+				match requests::participant_wait(self, &mut *tx, run, request).await? {
+					Ok(pending) => {
+						if let Some(gate) = run.recovery.conductor_request.as_mut() {
+							gate.pending_delivery = pending;
+						}
+					}
+					Err(note) => {
+						tx.commit().await?;
+						return Ok(GatedSave::Resume { note });
+					}
+				}
+			}
+		}
+		let (saved, closed, wakes) = match self.save_run_in(&mut tx, run, worker, kind).await {
+			Err(Error::StaleInference) => {
+				tx.rollback().await?;
+				self.discard_stale_inference(scope, run.id, worker).await;
+				return Err(Error::StaleInference);
+			}
+			result => result?,
+		};
+		tx.commit().await?;
+		wakes.deliver(self);
+		if let Some(wait) = run.recovery.placement.as_ref()
+			&& saved.recovery.placement.is_none()
+		{
+			super::placement::recovered(wait);
+		}
+		crate::apps::execution::repositories::inference::record_interruptions(&closed);
+		crate::apps::knowledge::repositories::engine_jobs::closing::scheduled_after_terminal(
+			self, &saved,
+		);
+		Ok(GatedSave::Saved)
+	}
+	/// Whether a Participant parked on `request` may resume (ADR 0240 §2).
+	pub async fn conductor_reply(
+		&self,
+		scope: &TenancyScope,
+		run: &Run,
+		request: aidash_domain::conductor_request::ConductorRequestId,
+	) -> Result<aidash_application::ports::execution::ConductorReplyGate> {
+		use crate::authorization::execution::conductor::requests::{self, Gate};
+		use aidash_application::ports::execution::ConductorReplyGate;
+		let mut tx = self.pool.begin(scope).await?;
+		let gate = requests::participant_gate(self, &mut *tx, run, request).await?;
+		tx.commit().await?;
+		Ok(match gate {
+			Gate::Resume => ConductorReplyGate::Resume,
+			Gate::Wait { pending_delivery } => ConductorReplyGate::Wait { pending_delivery },
+			Gate::Closed { note } => ConductorReplyGate::Closed { note },
+		})
+	}
+	/// Whether the Conductor `run` may complete its Card now; `None` when it
+	/// may. The completion's own commit checks again.
+	pub async fn conductor_completion_gate(
+		&self,
+		scope: &TenancyScope,
+		run: &Run,
+	) -> Result<Option<Box<aidash_domain::conductor_wait::ConductorWaitDenial>>> {
+		use crate::authorization::execution::conductor::requests;
+		let mut tx = self.pool.begin(scope).await?;
+		let denial = requests::conductor_wait(self, &mut *tx, run, None, &[]).await?;
+		tx.commit().await?;
+		Ok(denial.map(|(denial, _)| Box::new(denial)))
 	}
 	/// Lease-fenced Context Projection save. New Context Journal entries are
 	/// appended in the caller's transaction, so the journal never trails it.

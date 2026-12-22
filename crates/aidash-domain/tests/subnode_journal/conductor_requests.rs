@@ -684,3 +684,157 @@ fn a_held_participant_keeps_its_requests_open_and_opens_no_more() {
 	assert_eq!(stage(&state, "q4"), RequestStage::Open);
 	replays(&events, &state);
 }
+
+fn migrate(attempt: u32, task: Uuid) -> Change {
+	Change::ItemMigrated {
+		queue: "q".into(),
+		item: "0".into(),
+		attempt,
+		task,
+		migration: "Re-run the item under revision 2".into(),
+	}
+}
+
+#[test]
+fn a_migration_hands_the_item_to_its_successor_attempt_and_keeps_its_work() {
+	use topology::work_queue::execution::{
+		ItemExecution, ItemParticipantStatus, OpenRequest, OpenRequestKind,
+	};
+	let (mut state, mut events) = setup(1);
+	events.push(accept(&mut state, dispatch(0)));
+	let seat_task = Uuid::from_u128(0xd0);
+	let seat_run = Uuid::from_u128(0xd1);
+	events.push(accept(&mut state, bind_seat("d", seat_task, seat_run)));
+	// The item produced an output and holds an open Ask.
+	let mut exec = ItemExecution::new(
+		"0",
+		state.revision as i64,
+		state.queues["q"].state.items["0"].entries.clone(),
+	);
+	exec.participant_outputs
+		.insert("d".into(), "Draft of page 1".into());
+	exec.open_requests.push(OpenRequest {
+		request_id: "ask-1".into(),
+		asker: "d".into(),
+		asker_task: seat_task,
+		target: "c".into(),
+		thread: "d-c".into(),
+		kind: OpenRequestKind::ExternalMember,
+		child_task_id: None,
+	});
+	let revision = state.revision;
+	events.push(accept(
+		&mut state,
+		Change::ItemsAdvanced(Box::new(ItemProgress {
+			revision,
+			queues: QueueDeltas::Progress(BTreeMap::from([(
+				"q".into(),
+				QueueProgress {
+					executions: BTreeMap::from([(
+						"0".into(),
+						ItemExecutionProgress::from_execution(&exec),
+					)]),
+					..Default::default()
+				},
+			)])),
+			work: None,
+			draining: None,
+		})),
+	));
+	let (event, _, refusal) = send(
+		&mut state,
+		ask_in("d", "q1", item(1)),
+		Some(Some(seat_task)),
+		ACTIVE,
+	);
+	assert_eq!(refusal, None);
+	events.push(event);
+	let successor = Uuid::from_u128(0x5ec);
+
+	// Only the host migrates, and only under the Conductor Request contract.
+	assert!(
+		send(
+			&mut state.clone(),
+			migrate(1, successor),
+			Some(None),
+			PHASE_ONE
+		)
+		.2
+		.is_some()
+	);
+	assert_eq!(
+		refused_as(
+			&mut state,
+			&mut events,
+			migrate(1, successor),
+			Some(Some(seat_task))
+		),
+		Refusal::StaleHolder
+	);
+	assert_eq!(
+		refused_as(&mut state, &mut events, migrate(2, successor), Some(None)),
+		Refusal::StaleHolder
+	);
+
+	// The Card ledger closes the request as migrated before the Journal moves
+	// the item, so the reference reads closed, never origin-ended.
+	let (event, _, refusal) = send(
+		&mut state,
+		staged("q1", RequestStage::Closed),
+		Some(None),
+		ACTIVE,
+	);
+	assert_eq!(refusal, None);
+	events.push(event);
+	let mut command = command(&state, migrate(1, successor));
+	command.sender_task = None;
+	let Decision::Accepted { event, effects, .. } = decide_with(&state, command, ACTIVE).unwrap()
+	else {
+		panic!("the migration must be accepted");
+	};
+	state.apply(&event).unwrap();
+	events.push(event);
+
+	// The old attempt ends through effects; nothing reaches its Run as a reply.
+	assert!(effects.contains(&Effect::CancelItemTask { task: task(0, 1) }));
+	assert!(effects.contains(&Effect::CancelParticipantTask { task: seat_task }));
+	assert!(effects.contains(&Effect::CancelRun { run: seat_run }));
+	let old = &state.queues["q"].attempts["0"][&1];
+	assert!(old.item_task_ended);
+	assert!(old.participants["d"].ended);
+	assert_eq!(
+		old.participants["d"].status,
+		ItemParticipantStatus::Cancelled
+	);
+
+	// The successor attempt runs on its own Item Task in the same slot.
+	let row = &state.queues["q"].state.items["0"];
+	assert_eq!(row.attempts, 2);
+	assert_eq!(row.child_task_id, Some(successor));
+	assert_eq!(row.status, Status::Running);
+	let current = state.current_attempt("q", "0").unwrap();
+	assert_eq!((current.attempt, current.item_task), (2, successor));
+
+	// What the item produced stays with it; only the seats are rebound.
+	let exec = &state.queues["q"].executions["0"];
+	assert!(exec.participants.is_empty());
+	assert_eq!(exec.participant_outputs["d"], "Draft of page 1");
+	assert_eq!(exec.open_requests.len(), 1);
+	assert_eq!(exec.open_requests[0].request_id, "ask-1");
+
+	// A second migration of the old attempt or a reused Task is refused.
+	assert_eq!(
+		refused_as(
+			&mut state,
+			&mut events,
+			migrate(1, Uuid::from_u128(0x5ed)),
+			Some(None)
+		),
+		Refusal::StaleHolder
+	);
+	assert_eq!(
+		refused_as(&mut state, &mut events, migrate(2, successor), Some(None)),
+		Refusal::DuplicateTask
+	);
+	replays(&events, &state);
+}

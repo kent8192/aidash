@@ -1,6 +1,9 @@
 //! Operations available to the built-in Conductor of a conducted Thread.
 pub const ID: &str = "aidash.conductor";
-pub const VERSION: &str = "0.1.14";
+pub const VERSION: &str = "0.1.15";
+/// Typed page evidence and independent reading receipts, before Conductor
+/// Requests (ADR 0240) added `request_reply` and `resolves`.
+pub const READING_VERSION: &str = "0.1.14";
 pub const SETTLEMENT_VERSION: &str = "0.1.13";
 /// Topology Migration planning (ADR 0213), before held-work settlement
 /// through Host Return and Orphaned Work (ADR 0216).
@@ -35,8 +38,9 @@ pub const TASK_PLAN_TOOLS: &[&str] = &[
 pub const HANDOFF_VERSION: &str = "0.1.2";
 pub const PLANNING_VERSION: &str = "0.1.1";
 pub const PREVIOUS_VERSION: &str = "0.1.0";
-pub const SUPPORTED_VERSIONS: [&str; 15] = [
+pub const SUPPORTED_VERSIONS: [&str; 16] = [
 	VERSION,
+	READING_VERSION,
 	SETTLEMENT_VERSION,
 	MIGRATION_VERSION,
 	ASK_VERIFICATION_VERSION,
@@ -64,6 +68,7 @@ pub fn uses_playbooks(version: &str) -> bool {
 	matches!(
 		version,
 		VERSION
+			| READING_VERSION
 			| SETTLEMENT_VERSION
 			| MIGRATION_VERSION
 			| ASK_VERIFICATION_VERSION
@@ -78,6 +83,7 @@ pub fn is_intake_version(version: &str) -> bool {
 	matches!(
 		version,
 		VERSION
+			| READING_VERSION
 			| SETTLEMENT_VERSION
 			| MIGRATION_VERSION
 			| ASK_VERIFICATION_VERSION
@@ -89,6 +95,17 @@ pub fn is_intake_version(version: &str) -> bool {
 			| QUEUE_SIZING_VERSION
 			| INTAKE_VERSION
 	)
+}
+
+/// The Conductor Request tools (ADR 0240) only the current version binds.
+pub const REQUEST_TOOLS: &[&str] = &["request_reply"];
+
+/// Whether a Conductor of `version` takes part in Conductor Requests (ADR
+/// 0240): it binds `request_reply`, so its Participants may ask with
+/// `conductor_ask` and a request blocks its waits until it is decided. A Card
+/// whose Conductor binding predates it keeps the earlier contract.
+pub fn supports_conductor_requests(version: &str) -> bool {
+	version == VERSION
 }
 
 /// The tools the current Conductor version binds. `playbook_search` and
@@ -129,6 +146,7 @@ pub fn allows(operation: &str) -> bool {
 	TOOLS.contains(&operation)
 		|| LEGACY_TOOLS.contains(&operation)
 		|| TASK_PLAN_TOOLS.contains(&operation)
+		|| REQUEST_TOOLS.contains(&operation)
 		|| matches!(
 			operation,
 			"thread_read"
@@ -303,9 +321,14 @@ pub fn permits(agent: &str, version: &str, operation: &str) -> bool {
 				}
 				&& (matches!(
 					version,
-					VERSION | SETTLEMENT_VERSION | MIGRATION_VERSION | ASK_VERIFICATION_VERSION
+					VERSION
+						| READING_VERSION
+						| SETTLEMENT_VERSION
+						| MIGRATION_VERSION
+						| ASK_VERIFICATION_VERSION
 				)
-					|| operation != "queue_wave_read"))
+					|| operation != "queue_wave_read")
+				&& (supports_conductor_requests(version) || !REQUEST_TOOLS.contains(&operation)))
 				|| (is_intake_version(version)
 					&& (crate::registry::bindings::EXPOSURE_TOOLS.contains(&operation)
 						|| operation == crate::registry::bindings::SKILL_ASSET_READ)))
@@ -313,6 +336,7 @@ pub fn permits(agent: &str, version: &str, operation: &str) -> bool {
 		!TOOLS.contains(&operation)
 			&& !LEGACY_TOOLS.contains(&operation)
 			&& !TASK_PLAN_TOOLS.contains(&operation)
+			&& !REQUEST_TOOLS.contains(&operation)
 	}
 }
 
@@ -443,7 +467,8 @@ mod tests {
 
 	#[test]
 	fn work_queue_items_version_keeps_pinned_playbooks_and_threads_versions_supported() {
-		assert_eq!(VERSION, "0.1.14");
+		assert_eq!(VERSION, "0.1.15");
+		assert_eq!(READING_VERSION, "0.1.14");
 		assert_eq!(MIGRATION_VERSION, "0.1.12");
 		assert_eq!(ASK_VERIFICATION_VERSION, "0.1.11");
 		assert_eq!(WORK_QUEUE_ITEMS_VERSION, "0.1.10");
@@ -453,6 +478,7 @@ mod tests {
 		assert_eq!(THREADS_VERSION, "0.1.6");
 		for version in [
 			VERSION,
+			READING_VERSION,
 			SETTLEMENT_VERSION,
 			MIGRATION_VERSION,
 			ASK_VERIFICATION_VERSION,
@@ -467,6 +493,7 @@ mod tests {
 		}
 		for version in [
 			VERSION,
+			READING_VERSION,
 			SETTLEMENT_VERSION,
 			MIGRATION_VERSION,
 			ASK_VERIFICATION_VERSION,
@@ -484,10 +511,21 @@ mod tests {
 				permits(ID, version, "queue_wave_read"),
 				matches!(
 					version,
-					VERSION | SETTLEMENT_VERSION | MIGRATION_VERSION | ASK_VERIFICATION_VERSION
+					VERSION
+						| READING_VERSION | SETTLEMENT_VERSION
+						| MIGRATION_VERSION
+						| ASK_VERIFICATION_VERSION
 				)
 			);
+			// Only the current Conductor answers Conductor Requests (ADR 0240).
+			assert_eq!(
+				permits(ID, version, "request_reply"),
+				version == VERSION,
+				"{version}"
+			);
+			assert_eq!(supports_conductor_requests(version), version == VERSION);
 		}
+		assert!(!permits("worker", VERSION, "request_reply"));
 		for op in ["queue_delivery_read", "queue_delivery_decide"] {
 			assert!(!permits(ID, VERSION, op), "{op}");
 			assert!(permits("worker", VERSION, op), "{op}");

@@ -1171,6 +1171,87 @@ class HostReceiptContinuationTests(unittest.TestCase):
         self.assertEqual(static_checks.check_host_receipt_continuations(tree.root), [])
 
 
+class WorkQueueRequestIntakeTests(unittest.TestCase):
+    """ADR 0240 §1: Work Queue item requests go through the Journal and the Card Writer."""
+
+    BASE = static_checks.CONDUCTOR_DIR
+
+    def tree(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        return tree
+
+    def test_rejects_direct_conductor_notices(self):
+        for relative, snippet in (
+            (
+                f"{self.BASE}/work_queues.rs",
+                textwrap.dedent(
+                    """\
+                    async fn item(op: &str) -> Result<Value> {
+                        if op == "topology_request" {
+                            notify_run_caused(&f.store, tx, conductor, &msg, key, cause).await?;
+                            return Ok(json!({}));
+                        }
+                        Ok(json!({}))
+                    }
+                    """
+                ),
+            ),
+            (
+                f"{self.BASE}/work_queues/expert.rs",
+                textwrap.dedent(
+                    """\
+                    async fn item(op: &str) -> Result<Value> {
+                        if matches!(op, "topology_request" | "conductor_ask") {
+                            deliver_notice_in(store, tx, conductor, &msg, key, None, None).await?;
+                            return super::requests::intake::participant_request(access, f, state, call).await;
+                        }
+                        Ok(json!({}))
+                    }
+                    """
+                ),
+            ),
+            (
+                f"{self.BASE}/work_queues.rs",
+                'fn item(op: &str) -> bool { if op == "conductor_ask" { return true; } false }\n',
+            ),
+        ):
+            with self.subTest(relative=relative, snippet=snippet):
+                tree = self.tree()
+                tree.write(relative, snippet)
+                errors = static_checks.check_work_queue_request_intake(tree.root)
+                self.assertTrue(errors, snippet)
+                self.assertTrue(all(relative in error and "ADR 0240" in error for error in errors), errors)
+
+    def test_allows_the_shared_intake_comments_tests_and_other_files(self):
+        tree = self.tree()
+        tree.write(
+            f"{self.BASE}/work_queues.rs",
+            textwrap.dedent(
+                """\
+                async fn item(op: &str) -> Result<Value> {
+                    // A comment may name "topology_request" and notify_run_caused(..).
+                    if matches!(op, "topology_request" | "conductor_ask") {
+                        let card = super::requests::card_of_team(tx, root).await?;
+                        return super::requests::intake::participant_request(access, f, state, call).await;
+                    }
+                    Ok(json!({}))
+                }
+                #[cfg(test)]
+                mod tests {
+                    fn shape() { if op == "topology_request" { notify_run_caused(x); } }
+                }
+                """
+            ),
+        )
+        # Team members keep their own Journal path in teams.rs.
+        tree.write(
+            f"{self.BASE}/teams.rs",
+            'fn member(op: &str) { if op == "topology_request" { deliver_local(x); } }\n',
+        )
+        self.assertEqual(static_checks.check_work_queue_request_intake(tree.root), [])
+
+
 class ConductorJournalTests(unittest.TestCase):
     BASE = static_checks.CONDUCTOR_DIR
 
