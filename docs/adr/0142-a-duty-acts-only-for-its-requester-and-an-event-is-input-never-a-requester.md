@@ -45,4 +45,4 @@ ADR 0214: every event is recorded in one intake before it is processed, and a Du
 
 ## Amendment (2026-12-19, #1657)
 
-ADR 0228: an inline Router or Watcher may stay inline with no approval of its own and may read Collection Records only, or it may name an approved registered Script tool version listed in its Duty's `allowed_script_tools` (approved for the Duty's Node). It cannot call a model or an Agent directly; to do so it invokes a listed Script tool version that declares the effect, or the Router starts a Task. The rule that an inline script runs without a model stays intact.
+[ADR 0249](0249-script-tools-and-the-script-sdk.md): an inline Router or Watcher may stay inline with no approval of its own and may read Collection Records only, or it may name an approved registered Script tool version listed in its Duty's `allowed_script_tools` (approved for the Duty's Node). It cannot call a model or an Agent directly; to do so it invokes a listed Script tool version that declares the effect, or the Router starts a Task. The rule that an inline script runs without a model stays intact.

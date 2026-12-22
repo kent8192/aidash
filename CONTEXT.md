@@ -1597,23 +1597,23 @@ _Avoid_: rerun, retry
 
 ### Script tools and Apps
 
-**Script tool** (#1657; ADR 0228):
+**Script tool** (#1657; [ADR 0249](docs/adr/0249-script-tools-and-the-script-sdk.md)):
 A versioned Tool written in Python, Shell, or TypeScript (Deno) that runs inside a sandboxed Execution Pod and declares its Declared Effects up front. A Script tool must pass every deterministic example test before registration.
 _Avoid_: inline script (a Duty Router or Watcher script restricted to Records), macro, plugin
 
-**Script SDK** (#1657; ADR 0228):
+**Script SDK** (#1657; [ADR 0249](docs/adr/0249-script-tools-and-the-script-sdk.md)):
 The `aidash` client library (Python, TypeScript, and Shell CLI) inside Execution Pods that calls the App API over `http://api.aidash.internal` using per-command credentials.
 _Avoid_: agent SDK, direct database client
 
-**Script Runner** (#1657; ADR 0228):
+**Script Runner** (#1657; [ADR 0249](docs/adr/0249-script-tools-and-the-script-sdk.md)):
 The model-less built-in agent (`aidash.script-runner`) that executes direct Script tool invocations ("try it" and API runs) under the caller's own authority.
 _Avoid_: Configurator, default agent
 
-**Declared Effect** (#1657, #1866; ADR 0228):
+**Declared Effect** (#1657, #1866; [ADR 0249](docs/adr/0249-script-tools-and-the-script-sdk.md)):
 An explicit capability declared by a Script tool or App version (`records:read`, `records:write`, `aidash:<kind>:read`, `notify`, `events:emit`, `external:<service>`, `model:<id>@<version>`, `agent:<id>@<version>`, or `agent:generate`). The App API enforces the declared set as an upper bound alongside the caller's permissions and Placement scope.
 _Avoid_: permission (permissions belong to People and Roles; Declared Effects bound code), scope (unqualified)
 
-**Generated Agent** (#1657; ADR 0228):
+**Generated Agent** (#1657; [ADR 0249](docs/adr/0249-script-tools-and-the-script-sdk.md)):
 A transient Agent drafted inside a Tenant's Generation Policy by a Script tool calling `aidash.agent.run` or `start` with a `policyId` and `reason`.
 _Avoid_: anonymous agent, subagent
 

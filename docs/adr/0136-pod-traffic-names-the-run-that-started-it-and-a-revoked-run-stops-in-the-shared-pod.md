@@ -48,4 +48,4 @@ A credential authorizes traffic; it does not identify a command. The Runner leav
 
 ## Amendment (2026-12-19, #1657)
 
-ADR 0228: a Script tool command's credential is scoped to that tool version's Declared Effects and valid only while the command runs. Because processes inside one Task Execution Pod can still read a sibling command's credential, Declared Effects enforcement inside a Task Pod is a convention rather than an OS-level isolation wall. The outer walls hold (the acting person's authority, the Node scope, the version approval and the Budget). Enforcing the boundary inside the Pod is deferred to #1669.
+[ADR 0249](0249-script-tools-and-the-script-sdk.md): a Script tool command's credential is scoped to that tool version's Declared Effects and valid only while the command runs. Because processes inside one Task Execution Pod can still read a sibling command's credential, Declared Effects enforcement inside a Task Pod is a convention rather than an OS-level isolation wall. The outer walls hold (the acting person's authority, the Node scope, the version approval and the Budget). Enforcing the boundary inside the Pod is deferred to #1669.
