@@ -38,7 +38,6 @@ pub(crate) struct TenantPlacements {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum CellRole {
 	Directory,
-	Home,
 	NodeOwner,
 }
 
