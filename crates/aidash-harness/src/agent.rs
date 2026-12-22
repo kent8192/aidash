@@ -114,10 +114,36 @@ struct DeliveredTool<'a> {
 	replay_safe: bool,
 }
 
+/// Build a [`ChildContext`] carrying the parent's expected Visibility Epoch
+/// (when present) and registering with the enclosing surviving
+/// [`DrainSupervisor`] so parent cancellation awaits physical disposal
+/// (ADR 0153, ADR 0234).
+fn child_context(
+	expected_epoch: Option<aidash_application::task_group::ExpectedVisibilityEpoch>,
+) -> aidash_application::task_group::ChildContext {
+	let mut context = aidash_application::task_group::ChildContext::new();
+	if let Some(epoch) = expected_epoch {
+		context = context.with_expected_epoch(epoch);
+	}
+	if let Some(supervisor) = aidash_application::task_group::current_drain_supervisor() {
+		context = context.abort_under(supervisor);
+	}
+	context
+}
+
+/// Build a [`ChildContext`] for an independent watcher, progress flusher, or
+/// suspended-visibility inference task that establishes its own visibility
+/// while still registering with the enclosing surviving [`DrainSupervisor`]
+/// (ADR 0234).
+fn independent_child_context() -> aidash_application::task_group::ChildContext {
+	child_context(None)
+}
+
 /// The calls of one response that a Tool Batch may cover, starting at the cursor.
 struct BatchStep<'a> {
 	home: &'a dyn ExecutionHome,
 	guard: Option<&'a dyn ExecutionAuthority>,
+	expected_epoch: Option<aidash_application::task_group::ExpectedVisibilityEpoch>,
 	tools: &'a Tools,
 	calls: &'a [aidash_domain::provider::ToolCall],
 	cursor: usize,
@@ -429,6 +455,7 @@ impl<'a> Executor<'a> {
 		let BatchStep {
 			home,
 			guard,
+			expected_epoch,
 			tools,
 			calls,
 			cursor,
@@ -623,59 +650,135 @@ impl<'a> Executor<'a> {
 			};
 			dispatch.push((offset, tool, input, fixable[offset]));
 		}
+		enum BatchEvent {
+			Interrupted,
+			Finished {
+				offset: usize,
+				key: String,
+				rejected: bool,
+				dispatched: Option<(Result<Value>, Option<RefusalNote>)>,
+				denied: Option<String>,
+				visibility_stale: bool,
+				ack_tx: tokio::sync::oneshot::Sender<()>,
+			},
+		}
 		let slots = self.environment.tool_slots().cloned();
-		let mut group = aidash_application::TaskGroup::new();
-		let (done_tx, mut done_rx) = tokio::sync::mpsc::channel(dispatch.len().max(1));
+		let task_scope = self.environment.capture_task_scope();
+		let mut group: aidash_application::TaskGroup<timings::Snapshot> =
+			aidash_application::TaskGroup::new();
+		let mut watcher: aidash_application::TaskGroup<()> = aidash_application::TaskGroup::new();
+		let (done_tx, mut done_rx) = tokio::sync::mpsc::channel(dispatch.len().max(1) + 1);
+		let interrupted_slot: std::sync::Arc<
+			std::sync::Mutex<Option<Result<InferenceInterruption>>>,
+		> = std::sync::Arc::new(std::sync::Mutex::new(None));
+		let interruption_watch = self
+			.environment
+			.watch_inference_interruption(run.id, i64::MAX);
+		let watcher_tx = done_tx.clone();
+		let watcher_slot = std::sync::Arc::clone(&interrupted_slot);
+		if let Err(error) =
+			watcher.try_spawn_with_context(outside, independent_child_context(), async move {
+				let interrupted = interruption_watch.await;
+				*watcher_slot
+					.lock()
+					.unwrap_or_else(std::sync::PoisonError::into_inner) = Some(interrupted);
+				let _ = watcher_tx.send(BatchEvent::Interrupted).await;
+			}) {
+			return Err(Error::Conflict(error.to_string()));
+		}
 		let mut remaining = dispatch.len();
 		for (offset, tool, input, rejected) in dispatch {
 			let key = keys[offset].clone();
 			let admitted_run = run.clone();
 			let slots = slots.clone();
 			let done_tx = done_tx.clone();
-			group.spawn_root(outside, move |child| {
-				Box::pin(async move {
-					// Keep the Node slot held until the parent persists the
-					// finished delivery result (matching sequential execution).
-					let _permit = match slots {
-						Some(slots) => match slots.acquire().await {
-							Ok(permit) => Some(permit),
-							Err(error) => {
-								let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-								let _ = done_tx
-									.send((
-										offset,
-										key,
-										rejected,
-										Some((Err(error), None)),
-										None,
-										ack_tx,
-									))
-									.await;
-								let _ = ack_rx.await;
-								return;
-							}
-						},
-						None => None,
-					};
-					let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-					let message = match input {
-						Err(message) => (offset, key, rejected, None, Some(message), ack_tx),
-						Ok(input) => {
-							let outcome = refusal_note::scoped(timings::tool(tool.dispatch(
-								child,
-								&admitted_run,
-								input,
-								&key,
-							)))
+			let child_scope = std::sync::Arc::clone(&task_scope);
+			if let Err(error) = group.try_spawn_root_with_context(
+				outside,
+				child_context(expected_epoch),
+				move |child| {
+					Box::pin(async move {
+						let ((), snapshot) =
+							aidash_application::ports::execution::worker::run_in_task_scope(
+								child_scope,
+								timings::capture(async move {
+									// Keep the Node slot held until the parent persists the
+									// finished delivery result (matching sequential execution).
+									let _permit = match slots {
+										Some(slots) => match slots.acquire().await {
+											Ok(permit) => Some(permit),
+											Err(error) => {
+												let (ack_tx, ack_rx) =
+													tokio::sync::oneshot::channel();
+												let visibility_stale =
+													aidash_application::task_group::visibility::current_epoch_is_stale();
+												let _ = done_tx
+													.send(BatchEvent::Finished {
+														offset,
+														key,
+														rejected,
+														dispatched: Some((Err(error), None)),
+														denied: None,
+														visibility_stale,
+														ack_tx,
+													})
+													.await;
+												let _ = ack_rx.await;
+												return;
+											}
+										},
+										None => None,
+									};
+									let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+									let message = match input {
+										Err(message) => {
+											let visibility_stale =
+												aidash_application::task_group::visibility::current_epoch_is_stale();
+											BatchEvent::Finished {
+												offset,
+												key,
+												rejected,
+												dispatched: None,
+												denied: Some(message),
+												visibility_stale,
+												ack_tx,
+											}
+										}
+										Ok(input) => {
+											let outcome = refusal_note::scoped(timings::tool(
+												tool.dispatch(child, &admitted_run, input, &key),
+											))
+											.await;
+											if let Some(note) = outcome.1.clone() {
+												refusal_note::set(note);
+											}
+											let visibility_stale =
+												aidash_application::task_group::visibility::current_epoch_is_stale();
+											BatchEvent::Finished {
+												offset,
+												key,
+												rejected,
+												dispatched: Some(outcome),
+												denied: None,
+												visibility_stale,
+												ack_tx,
+											}
+										}
+									};
+									if done_tx.send(message).await.is_ok() {
+										let _ = ack_rx.await;
+									}
+								}),
+							)
 							.await;
-							(offset, key, rejected, Some(outcome), None, ack_tx)
-						}
-					};
-					if done_tx.send(message).await.is_ok() {
-						let _ = ack_rx.await;
-					}
-				})
-			});
+						snapshot
+					})
+				},
+			) {
+				group.abort_and_join().await;
+				watcher.abort_and_join().await;
+				return Err(Error::Conflict(error.to_string()));
+			}
 		}
 		drop(done_tx);
 		// Read-only calls may be dropped on cancellation; nothing is adopted and
@@ -684,20 +787,41 @@ impl<'a> Executor<'a> {
 		// accepted input sequence can supersede this wait.
 		let mut finished = Vec::with_capacity(remaining);
 		let mut journal_query_ack = false;
+		let mut any_stale = false;
 		while remaining > 0 {
-			let item = tokio::select! {
-				biased;
-				interrupted = self.environment.wait_for_inference_interruption(run.id, i64::MAX) => {
-					group.abort_and_join().await;
-					interrupted?;
-					return Err(Error::Conflict("run cancelled during tool batch".into()));
-				}
-				item = done_rx.recv() => item,
-			};
-			let Some((offset, key, mut rejected, dispatched, denied, ack_tx)) = item else {
+			let Some(event) = done_rx.recv().await else {
 				break;
 			};
+			// Preserve biased cancellation priority when an interruption arrives
+			// alongside a completed sibling result.
+			if let Some(interrupted) = interrupted_slot
+				.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner)
+				.take()
+			{
+				group.abort_and_join().await;
+				watcher.abort_and_join().await;
+				interrupted?;
+				return Err(Error::Conflict("run cancelled during tool batch".into()));
+			}
+			let BatchEvent::Finished {
+				offset,
+				key,
+				mut rejected,
+				dispatched,
+				denied,
+				visibility_stale,
+				ack_tx,
+			} = event
+			else {
+				continue;
+			};
 			remaining -= 1;
+			if visibility_stale {
+				any_stale = true;
+				let _ = ack_tx.send(());
+				continue;
+			}
 			let output = match (dispatched, denied) {
 				(_, Some(message)) => Ok(json!({"error": message})),
 				(Some(outcome), None) => {
@@ -739,7 +863,20 @@ impl<'a> Executor<'a> {
 			let _ = ack_tx.send(());
 			finished.push(result);
 		}
-		let _ = group.join_all_ordered().await;
+		watcher.abort_and_join().await;
+		let outputs = group.join_all_ordered().await;
+		// Merge child refusal notes in call order even when completions arrived
+		// out of order (ADR 0234).
+		aidash_application::task_group::merge_refusal_notes(
+			outputs.iter().map(|output| output.refusal_note.clone()),
+		);
+		let stale = any_stale || outputs.iter().any(|output| output.visibility_stale);
+		for output in outputs {
+			timings::merge(output.value);
+		}
+		if stale {
+			return Err(Error::VisibilityChanged);
+		}
 		if journal_query_ack {
 			store.acknowledge_journal_query(outside, run).await?;
 		}
@@ -1425,36 +1562,83 @@ impl<'a> Executor<'a> {
 				});
 			}
 			let progress = std::sync::Arc::new(cache::Silent(probe));
+			enum SummaryRace {
+				Interrupted(Result<InferenceInterruption>),
+				Completed {
+					result: Result<aidash_domain::provider::ModelResponse>,
+					retry: aidash_application::model_calls::PlanRetry,
+					timings: timings::Snapshot,
+				},
+			}
+			let interruption_watch = self
+				.environment
+				.watch_inference_interruption(run.id, i64::MAX);
+			let task_scope = self.environment.capture_task_scope();
 			let infer_provider = std::sync::Arc::clone(&provider);
 			let infer_progress = std::sync::Arc::clone(&progress);
 			let infer_request = request.clone();
 			let mut infer_retry = std::mem::take(&mut plan_retry);
-			let infer =
-				aidash_application::task_group::spawn_isolated_root(outside, move |child| {
+			let mut group: aidash_application::TaskGroup<SummaryRace> =
+				aidash_application::TaskGroup::new();
+			if let Err(error) =
+				group.try_spawn_with_context(outside, independent_child_context(), async move {
+					SummaryRace::Interrupted(interruption_watch.await)
+				}) {
+				return Err(Error::Conflict(error.to_string()));
+			}
+			if let Err(error) = group.try_spawn_root_with_context(
+				outside,
+				independent_child_context(),
+				move |child| {
 					Box::pin(async move {
-						let result = timings::model(infer_provider.infer_attempt(
-							child,
-							infer_request,
-							infer_progress.as_ref(),
-							&mut infer_retry,
-						))
-						.await
-						.and_then(aidash_application::model_calls::require_parsed_arguments);
-						(result, infer_retry)
+						let (value, snapshot) =
+							aidash_application::ports::execution::worker::run_in_task_scope(
+								task_scope,
+								timings::capture(async move {
+									// A summary has no turn in which the model could correct
+									// broken arguments (#1193).
+									let result = timings::model(infer_provider.infer_attempt(
+										child,
+										infer_request,
+										infer_progress.as_ref(),
+										&mut infer_retry,
+									))
+									.await
+									.and_then(
+										aidash_application::model_calls::require_parsed_arguments,
+									);
+									(result, infer_retry)
+								}),
+							)
+							.await;
+						SummaryRace::Completed {
+							result: value.0,
+							retry: value.1,
+							timings: snapshot,
+						}
 					})
-				});
+				},
+			) {
+				group.abort_and_join().await;
+				return Err(Error::Conflict(error.to_string()));
+			}
 			// Only cancellation interrupts a summary: no input sequence is newer
 			// than `i64::MAX`, and new input does not change the summarized range.
-			let result = tokio::select! {
-				biased;
-				interrupted = self.environment.wait_for_inference_interruption(run.id, i64::MAX) => match interrupted {
-					Ok(_) => Err(Error::Conflict("run cancelled during context summary".into())),
+			let winner = group.join_first().await;
+			winner.apply_refusal_note();
+			let result = match winner.value {
+				SummaryRace::Interrupted(interrupted) => match interrupted {
+					Ok(_) => Err(Error::Conflict(
+						"run cancelled during context summary".into(),
+					)),
 					Err(error) => Err(error),
 				},
-				// A summary has no turn in which the model could correct broken arguments (#1193).
-				output = infer.join() => {
-					output.apply_refusal_note();
-					let (result, retry) = output.value;
+				SummaryRace::Completed {
+					result,
+					retry,
+					timings,
+				} => {
+					timings::merge(timings);
 					plan_retry = retry;
 					result
 				}
@@ -3060,60 +3244,136 @@ impl<'a> Executor<'a> {
 						probe.strict = cache_features.rendering;
 					}
 					let progress = std::sync::Arc::new(progress);
+					enum StepRace {
+						Interrupted(Result<InferenceInterruption>),
+						Revoked(Error),
+						Provider {
+							result: Result<aidash_domain::provider::ModelResponse>,
+							retry: aidash_application::model_calls::PlanRetry,
+							timings: timings::Snapshot,
+						},
+					}
+					let interruption_watch = self.environment.watch_inference_interruption(run.id, input_seq);
+					let refusal_watch = match guard {
+						Some(guard) => Some(guard.watch_inference_refusal().await?),
+						None => None,
+					};
+					let progress_writer = if withhold_progress {
+						None
+					} else {
+						store.progress_writer(run, token, attempt)
+					};
+					let task_scope = self.environment.capture_task_scope();
 					let infer_model = std::sync::Arc::clone(&model);
 					let infer_progress = std::sync::Arc::clone(&progress);
 					let infer_request = request.clone();
 					let mut infer_retry = std::mem::take(&mut plan_retry);
-					let infer_handle = aidash_application::task_group::spawn_isolated_root(
+					let run_id = run.id;
+					let mut group: aidash_application::TaskGroup<StepRace> = aidash_application::TaskGroup::new();
+					if let Err(error) = group.try_spawn_with_context(
 						outside,
+						independent_child_context(),
+						async move { StepRace::Interrupted(interruption_watch.await) },
+					) {
+						return Err(Error::Conflict(error.to_string()));
+					}
+					if let Some(refusal_watch) = refusal_watch
+						&& let Err(error) = group.try_spawn_with_context(
+							outside,
+							independent_child_context(),
+							async move { StepRace::Revoked(refusal_watch.await) },
+						)
+					{
+						group.abort_and_join().await;
+						return Err(Error::Conflict(error.to_string()));
+					}
+					let provider_scope = std::sync::Arc::clone(&task_scope);
+					let mut flush_group: Option<aidash_application::TaskGroup<()>> = None;
+					let flush_done_rx = if let Some(writer) = progress_writer {
+						let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+						let mut fg = aidash_application::TaskGroup::new();
+						let flush_progress = std::sync::Arc::clone(&progress);
+						let flush_scope = std::sync::Arc::clone(&task_scope);
+						if let Err(error) = fg.try_spawn_with_context(
+							outside,
+							independent_child_context(),
+							async move {
+								aidash_application::ports::execution::worker::run_in_task_scope(
+									flush_scope,
+									flush_progress.flush_with(run_id, attempt, writer.as_ref()),
+								)
+								.await;
+								let _ = done_tx.send(());
+							},
+						) {
+							group.abort_and_join().await;
+							return Err(Error::Conflict(error.to_string()));
+						}
+						flush_group = Some(fg);
+						Some(done_rx)
+					} else {
+						None
+					};
+					if let Err(error) = group.try_spawn_root_with_context(
+						outside,
+						independent_child_context(),
 						move |child| {
 							Box::pin(async move {
-								let result = timings::model(infer_model.infer_attempt(
-									child,
-									infer_request,
-									infer_progress.as_ref(),
-									&mut infer_retry,
-								))
-								.await;
-								infer_progress.finish();
-								(result, infer_retry)
+								let (value, snapshot) =
+									aidash_application::ports::execution::worker::run_in_task_scope(
+										provider_scope,
+										timings::capture(async move {
+											let result = timings::model(infer_model.infer_attempt(
+												child,
+												infer_request,
+												infer_progress.as_ref(),
+												&mut infer_retry,
+											))
+											.await;
+											infer_progress.finish();
+											// The flusher stores the remainder before the outcome is recorded.
+											if let Some(done_rx) = flush_done_rx {
+												let _ = done_rx.await;
+											}
+											(result, infer_retry)
+										}),
+									)
+									.await;
+								StepRace::Provider {
+									result: value.0,
+									retry: value.1,
+									timings: snapshot,
+								}
 							})
 						},
-					);
-					let provider = async {
-						let infer = async {
-							let output = infer_handle.join().await;
-							output.apply_refusal_note();
-							let (result, retry) = output.value;
-							plan_retry = retry;
-							result
-						};
-						if withhold_progress {
-							infer.await
-						} else {
-							// The flusher stores the remainder before the outcome is recorded.
-							tokio::join!(infer, progress.flush(store, run, token, attempt)).0
+					) {
+						group.abort_and_join().await;
+						if let Some(fg) = flush_group {
+							fg.abort_and_join().await;
 						}
-					};
-					let recheck = async {
-						let Some(guard) = guard else {
-							return std::future::pending().await;
-						};
-						wait_for_inference_refusal(guard).await
-					};
-					let inference = tokio::select! {
-						biased;
-						interrupted = self.environment.wait_for_inference_interruption(run.id, input_seq) => match interrupted {
+						return Err(Error::Conflict(error.to_string()));
+					}
+					let winner = group.join_first().await;
+					if let Some(fg) = flush_group {
+						fg.abort_and_join().await;
+					}
+					winner.apply_refusal_note();
+					let inference = match winner.value {
+						StepRace::Interrupted(interrupted) => match interrupted {
 							Ok(InferenceInterruption::Cancelled) => Inference::Interrupted(InterruptionReason::Cancelled, Error::Conflict("run cancelled during inference".into())),
 							Ok(InferenceInterruption::Superseded) => Inference::Superseded,
 							Err(error) => Inference::Interrupted(InterruptionReason::StreamError, error),
 						},
-						error = recheck => Inference::Interrupted(InterruptionReason::Revoked, error),
-						result = provider => match result {
-							Ok(response) => Inference::Response(Box::new(response)),
-							Err(error @ Error::InferenceStalled) => Inference::Interrupted(InterruptionReason::Stall, error),
-							Err(error) => Inference::Interrupted(InterruptionReason::StreamError, error),
-						},
+						StepRace::Revoked(error) => Inference::Interrupted(InterruptionReason::Revoked, error),
+						StepRace::Provider { result, retry, timings } => {
+							timings::merge(timings);
+							plan_retry = retry;
+							match result {
+								Ok(response) => Inference::Response(Box::new(response)),
+								Err(error @ Error::InferenceStalled) => Inference::Interrupted(InterruptionReason::Stall, error),
+								Err(error) => Inference::Interrupted(InterruptionReason::StreamError, error),
+							}
+						}
 					};
 					// A recheck dropped by another branch can stop after reacquiring the
 					// authority scope; release it before outcome writes lock the Run row.
@@ -4146,6 +4406,7 @@ connection: None,
 					let step = BatchStep {
 						home: home.as_ref(),
 						guard,
+						expected_epoch: visibility.expected_epoch(),
 						tools: &tools,
 						calls: &result.tool_calls,
 						cursor,
@@ -4378,7 +4639,7 @@ connection: None,
 						if let ToolCallApproval::Pending { approval_id, .. } = outcome {
 							let pending = approval::PendingCall { call, tool: tool.as_ref(), contract: &contract, instructions: &agent.instructions };
 							// Asked again, the approval answers as the Decider settled it.
-							if tool_step!(*call, self.judge_approval(outside, run, token, guard, &pending, approval_id)).settled() {
+							if tool_step!(*call, self.judge_approval(outside, run, token, guard, visibility.expected_epoch(), &pending, approval_id)).settled() {
 								outcome = tool_step!(*call, guard.tool_call_approval(run, request));
 							}
 						}
@@ -4706,7 +4967,7 @@ connection: None,
 				if let FrameworkResult::Approval(approval_id) = framework {
 					if let Some(guard) = guard {
 						let pending = approval::PendingCall { call, tool: tool.as_ref(), contract: &contract, instructions: &agent.instructions };
-						match tool_step!(*call, self.judge_approval(outside, run, token, guard, &pending, approval_id)) {
+						match tool_step!(*call, self.judge_approval(outside, run, token, guard, visibility.expected_epoch(), &pending, approval_id)) {
 							// The call runs again at once under the approval's own key.
 							approval::Judged::Allowed => {
 								run.state.tool_mut()?.approval = Some(approval_id);
@@ -5380,17 +5641,6 @@ fn record_model_turn(
 	let pending = run.state.tool_mut()?;
 	pending.request_tokens = pending.request_tokens.saturating_add(growth);
 	Ok(())
-}
-
-/// Authority is rechecked at most this often while the provider call runs.
-async fn wait_for_inference_refusal(guard: &dyn ExecutionAuthority) -> Error {
-	let interval = std::time::Duration::from_secs(if guard.is_remote() { 10 } else { 1 });
-	loop {
-		tokio::time::sleep(interval).await;
-		if let Err(error) = guard.recheck_inference().await {
-			return error;
-		}
-	}
 }
 
 enum Inference {

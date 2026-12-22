@@ -549,6 +549,33 @@ impl ExecutionStore for Backend {
 			.push((attempt, batch.to_vec()));
 		Ok(())
 	}
+	fn progress_writer(
+		&self,
+		run: &Run,
+		token: Uuid,
+		attempt: InferenceAttemptId,
+	) -> Option<Arc<dyn InferenceProgressWriter>> {
+		struct Writer {
+			backend: Backend,
+			run: Run,
+			token: Uuid,
+			attempt: InferenceAttemptId,
+		}
+		#[async_trait]
+		impl InferenceProgressWriter for Writer {
+			async fn append(&self, batch: &[InferenceProgress]) -> Result<()> {
+				self.backend
+					.append_inference_progress(&self.run, self.token, self.attempt, batch)
+					.await
+			}
+		}
+		Some(Arc::new(Writer {
+			backend: self.clone(),
+			run: run.clone(),
+			token,
+			attempt,
+		}))
+	}
 	async fn finish_inference(
 		&self,
 		run: &Run,
@@ -1369,6 +1396,20 @@ impl ExecutionAuthority for Backend {
 			Ok(())
 		}
 	}
+	async fn watch_inference_refusal(
+		&self,
+	) -> Result<std::pin::Pin<Box<dyn std::future::Future<Output = Error> + Send + 'static>>> {
+		let backend = self.clone();
+		let interval = std::time::Duration::from_secs(if backend.is_remote() { 10 } else { 1 });
+		Ok(Box::pin(async move {
+			loop {
+				tokio::time::sleep(interval).await;
+				if let Err(error) = backend.recheck_inference().await {
+					return error;
+				}
+			}
+		}))
+	}
 	fn is_remote(&self) -> bool {
 		self.0.remote_home
 	}
@@ -1661,6 +1702,20 @@ impl ExecutionEnvironment for Backend {
 			.expect("interruption sender lives with the backend");
 		self.0.interruption.send_replace(None);
 		Ok(interruption)
+	}
+	fn watch_inference_interruption(
+		&self,
+		run: Uuid,
+		included_input_seq: i64,
+	) -> std::pin::Pin<
+		Box<dyn std::future::Future<Output = Result<InferenceInterruption>> + Send + 'static>,
+	> {
+		let backend = self.clone();
+		Box::pin(async move {
+			backend
+				.wait_for_inference_interruption(run, included_input_seq)
+				.await
+		})
 	}
 
 	fn node_id(&self) -> &str {

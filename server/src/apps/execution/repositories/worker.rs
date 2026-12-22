@@ -109,10 +109,19 @@ impl WorkerLeases for Leases {
 	}
 }
 
-struct CapturedTaskScope {
+pub(super) struct CapturedTaskScope {
 	operation: crate::database::fair_share::OperationScope,
 	audit: crate::authorization::access::StepHandle,
 	label: Option<&'static str>,
+}
+impl CapturedTaskScope {
+	pub(super) fn capture() -> Self {
+		Self {
+			operation: crate::database::fair_share::capture_operation(),
+			audit: crate::authorization::access::StepHandle::capture(),
+			label: crate::database::labels::capture(),
+		}
+	}
 }
 impl aidash_application::ports::execution::worker::TaskScope for CapturedTaskScope {
 	fn run<'a>(
@@ -465,11 +474,7 @@ impl WorkerStep for Step {
 	fn capture_task_scope(
 		&self,
 	) -> Box<dyn aidash_application::ports::execution::worker::TaskScope> {
-		Box::new(CapturedTaskScope {
-			operation: crate::database::fair_share::capture_operation(),
-			audit: crate::authorization::access::StepHandle::capture(),
-			label: crate::database::labels::capture(),
-		})
+		Box::new(CapturedTaskScope::capture())
 	}
 	fn rebind_visibility(&mut self) {
 		self.visibility.rebind_current_task();
@@ -614,11 +619,7 @@ impl FailureScope for Failure {
 	fn capture_task_scope(
 		&self,
 	) -> Box<dyn aidash_application::ports::execution::worker::TaskScope> {
-		Box::new(CapturedTaskScope {
-			operation: crate::database::fair_share::capture_operation(),
-			audit: crate::authorization::access::StepHandle::capture(),
-			label: crate::database::labels::capture(),
-		})
+		Box::new(CapturedTaskScope::capture())
 	}
 	fn rebind_visibility(&mut self) {
 		self._visibility.rebind_current_task();

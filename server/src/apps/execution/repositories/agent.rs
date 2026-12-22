@@ -425,6 +425,42 @@ impl ExecutionStore for RunStore {
 		.await
 		.map_err(|error| Error::Conflict(error.to_string()))?
 	}
+	fn progress_writer(
+		&self,
+		run: &Run,
+		token: Uuid,
+		attempt: InferenceAttemptId,
+	) -> Option<Arc<dyn InferenceProgressWriter>> {
+		struct Writer {
+			store: Store,
+			scope: TenancyScope,
+			run_id: Uuid,
+			token: Uuid,
+			attempt: InferenceAttemptId,
+		}
+		#[async_trait]
+		impl InferenceProgressWriter for Writer {
+			async fn append(&self, batch: &[InferenceProgress]) -> Result<()> {
+				Store::append_inference_progress(
+					&self.store,
+					&self.scope,
+					self.run_id,
+					self.token,
+					self.attempt,
+					batch,
+				)
+				.await
+				.map_err(Into::into)
+			}
+		}
+		Some(Arc::new(Writer {
+			store: self.store.clone(),
+			scope: self.scope.clone(),
+			run_id: run.id,
+			token,
+			attempt,
+		}))
+	}
 	async fn finish_inference(
 		&self,
 		run: &Run,
@@ -1023,6 +1059,11 @@ pub(crate) struct Visibility<'a> {
 }
 #[async_trait]
 impl ExecutionVisibility for Visibility<'_> {
+	fn expected_epoch(&self) -> Option<aidash_application::task_group::ExpectedVisibilityEpoch> {
+		Some(aidash_application::task_group::ExpectedVisibilityEpoch(
+			self.visibility.commit_epoch(),
+		))
+	}
 	async fn suspend(&mut self) -> Result<()> {
 		self.visibility.suspend().await.map_err(Into::into)
 	}
@@ -1039,6 +1080,9 @@ impl ExecutionVisibility for Visibility<'_> {
 #[cfg(test)]
 #[path = "../tests/agent_recheck.rs"]
 mod recheck_tests;
+#[cfg(test)]
+#[path = "../tests/tool_batch_drain.rs"]
+mod tool_batch_drain_tests;
 
 struct Authority<'a> {
 	// The worker suspends or resumes after selecting the provider. Wait
@@ -1062,6 +1106,58 @@ impl Authority<'_> {
 			.expect("recheck drain supervisor advances once after draining");
 		*slot = next;
 	}
+}
+
+async fn run_recheck_once(
+	recheck: Arc<tokio::sync::Mutex<()>>,
+	recheck_drain: Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>>,
+	isolated: Guard,
+	federation: Federation,
+	#[cfg(test)] rechecked: Option<Arc<tokio::sync::Notify>>,
+) -> Result<()> {
+	let completion = recheck.lock_owned().await;
+	let supervisor = recheck_drain.lock().await.clone();
+	let outcome = std::panic::AssertUnwindSafe(crate::database::provider_io::isolated_task_under(
+		&supervisor,
+		async move {
+			// Reverse drop order also applies when Tokio cancels this future.
+			let _completion = completion;
+			let guard = isolated;
+			let authorized = match guard.resume(&federation).await {
+				Ok(()) => guard.inference_after_resume().await,
+				Err(error) => Err(error),
+			};
+			#[cfg(test)]
+			if authorized.is_ok()
+				&& let Some(latch) = rechecked
+			{
+				assert!(guard.transaction_active().await);
+				assert_eq!(crate::database::provider_io::open(), 1);
+				latch.notify_one();
+				std::future::pending::<()>().await;
+			}
+			let suspended = guard.suspend().await;
+			authorized?;
+			suspended.map_err(Into::into)
+		},
+	));
+	let output = futures_util::FutureExt::catch_unwind(outcome).await;
+	let output = match output {
+		Ok(result) => {
+			result.map_err(|error| aidash_application::Error::Conflict(error.to_string()))?
+		}
+		Err(panic) => {
+			let mut slot = recheck_drain.lock().await;
+			let drained = slot.abort_and_drain().await;
+			let next = slot
+				.next_generation(drained)
+				.expect("recheck drain supervisor advances once after draining");
+			*slot = next;
+			std::panic::resume_unwind(panic);
+		}
+	};
+	output.apply_refusal_note();
+	output.value
 }
 
 #[async_trait]
@@ -1237,47 +1333,47 @@ impl ExecutionAuthority for Authority<'_> {
 	/// Hold the authority boundary only for this check so the provider call
 	/// stays suspended, whether or not the Run may still infer.
 	async fn recheck_inference(&self) -> Result<()> {
+		run_recheck_once(
+			self.recheck.clone(),
+			self.recheck_drain.clone(),
+			self.guard.for_inference_recheck().await,
+			self.federation.clone(),
+			#[cfg(test)]
+			self.rechecked.clone(),
+		)
+		.await
+	}
+	async fn watch_inference_refusal(
+		&self,
+	) -> Result<
+		std::pin::Pin<
+			Box<dyn std::future::Future<Output = aidash_application::Error> + Send + 'static>,
+		>,
+	> {
+		let interval = std::time::Duration::from_secs(if self.is_remote() { 10 } else { 1 });
+		let recheck = self.recheck.clone();
+		let recheck_drain = self.recheck_drain.clone();
+		let base_guard = self.guard.for_inference_recheck().await;
+		let federation = self.federation.clone();
 		#[cfg(test)]
 		let rechecked = self.rechecked.clone();
-		let completion = self.recheck.clone().lock_owned().await;
-		let supervisor = self.recheck_drain.lock().await.clone();
-		let isolated = self.guard.for_inference_recheck().await;
-		let federation = self.federation.clone();
-		let outcome = std::panic::AssertUnwindSafe(
-			crate::database::provider_io::isolated_task_under(&supervisor, async move {
-				// Reverse drop order also applies when Tokio cancels this future.
-				let _completion = completion;
-				let guard = isolated;
-				let authorized = match guard.resume(&federation).await {
-					Ok(()) => guard.inference_after_resume().await,
-					Err(error) => Err(error),
-				};
-				#[cfg(test)]
-				if authorized.is_ok()
-					&& let Some(latch) = rechecked
-				{
-					assert!(guard.transaction_active().await);
-					assert_eq!(crate::database::provider_io::open(), 1);
-					latch.notify_one();
-					std::future::pending::<()>().await;
+		Ok(Box::pin(async move {
+			loop {
+				tokio::time::sleep(interval).await;
+				let result = run_recheck_once(
+					recheck.clone(),
+					recheck_drain.clone(),
+					base_guard.for_inference_recheck().await,
+					federation.clone(),
+					#[cfg(test)]
+					rechecked.clone(),
+				)
+				.await;
+				if let Err(error) = result {
+					return error;
 				}
-				let suspended = guard.suspend().await;
-				authorized?;
-				suspended.map_err(Into::into)
-			}),
-		);
-		let output = futures_util::FutureExt::catch_unwind(outcome).await;
-		let output = match output {
-			Ok(result) => {
-				result.map_err(|error| aidash_application::Error::Conflict(error.to_string()))?
 			}
-			Err(panic) => {
-				self.drain_recheck().await;
-				std::panic::resume_unwind(panic);
-			}
-		};
-		output.apply_refusal_note();
-		output.value
+		}))
 	}
 	async fn resume(&self) -> Result<()> {
 		self.drain_recheck().await;
@@ -2239,6 +2335,11 @@ impl ExecutionEnvironment for Environment<'_> {
 			.map_err(Into::into)
 	}
 
+	fn capture_task_scope(
+		&self,
+	) -> Arc<dyn aidash_application::ports::execution::worker::TaskScope> {
+		Arc::new(super::worker::CapturedTaskScope::capture())
+	}
 	async fn wait_for_inference_interruption(
 		&self,
 		run: Uuid,
@@ -2252,6 +2353,26 @@ impl ExecutionEnvironment for Environment<'_> {
 		)
 		.await
 		.map_err(Into::into)
+	}
+	fn watch_inference_interruption(
+		&self,
+		run: Uuid,
+		included_input_seq: i64,
+	) -> std::pin::Pin<
+		Box<dyn std::future::Future<Output = Result<InferenceInterruption>> + Send + 'static>,
+	> {
+		let store = self.federation.store.clone();
+		let scope = self.run_store.scope.clone();
+		Box::pin(async move {
+			super::super::services::runtime::wait_for_inference_interruption(
+				&store,
+				&scope,
+				run,
+				included_input_seq,
+			)
+			.await
+			.map_err(Into::into)
+		})
 	}
 	async fn summary_dependencies_current(
 		&self,

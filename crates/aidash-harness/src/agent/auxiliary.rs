@@ -102,12 +102,23 @@ impl Executor<'_> {
 				guard.suspend().await?;
 			}
 			visibility.suspend().await?;
-			let recheck = async {
-				match guard {
-					Some(guard) => wait_for_inference_refusal(guard).await,
-					None => std::future::pending().await,
-				}
+			enum AuxiliaryRace {
+				Interrupted(Result<InferenceInterruption>),
+				Revoked(Error),
+				Completed {
+					result: Result<aidash_domain::provider::ModelResponse>,
+					retry: aidash_application::model_calls::PlanRetry,
+					timings: timings::Snapshot,
+				},
+			}
+			let interruption_watch = self
+				.environment
+				.watch_inference_interruption(run.id, run.included_input_seq());
+			let refusal_watch = match guard {
+				Some(guard) => Some(guard.watch_inference_refusal().await?),
+				None => None,
 			};
+			let task_scope = self.environment.capture_task_scope();
 			let mut probe = cache::prepare(
 				store,
 				run,
@@ -128,31 +139,71 @@ impl Executor<'_> {
 			let infer_progress = std::sync::Arc::clone(&progress);
 			let infer_request = request.clone();
 			let mut infer_retry = std::mem::take(&mut plan_retry);
-			let infer =
-				aidash_application::task_group::spawn_isolated_root(outside, move |child| {
+			let mut group: aidash_application::TaskGroup<AuxiliaryRace> =
+				aidash_application::TaskGroup::new();
+			if let Err(error) =
+				group.try_spawn_with_context(outside, independent_child_context(), async move {
+					AuxiliaryRace::Interrupted(interruption_watch.await)
+				}) {
+				return Err(Error::Conflict(error.to_string()));
+			}
+			if let Some(refusal_watch) = refusal_watch
+				&& let Err(error) =
+					group.try_spawn_with_context(outside, independent_child_context(), async move {
+						AuxiliaryRace::Revoked(refusal_watch.await)
+					}) {
+				group.abort_and_join().await;
+				return Err(Error::Conflict(error.to_string()));
+			}
+			if let Err(error) = group.try_spawn_root_with_context(
+				outside,
+				independent_child_context(),
+				move |child| {
 					Box::pin(async move {
-						let result = timings::model(infer_provider.infer_attempt(
-							child,
-							infer_request,
-							infer_progress.as_ref(),
-							&mut infer_retry,
-						))
-						.await
-						.and_then(aidash_application::model_calls::require_parsed_arguments);
-						(result, infer_retry)
+						let (value, snapshot) =
+							aidash_application::ports::execution::worker::run_in_task_scope(
+								task_scope,
+								timings::capture(async move {
+									// An auxiliary call has no turn in which the model could
+									// correct broken arguments (#1193).
+									let result = timings::model(infer_provider.infer_attempt(
+										child,
+										infer_request,
+										infer_progress.as_ref(),
+										&mut infer_retry,
+									))
+									.await
+									.and_then(
+										aidash_application::model_calls::require_parsed_arguments,
+									);
+									(result, infer_retry)
+								}),
+							)
+							.await;
+						AuxiliaryRace::Completed {
+							result: value.0,
+							retry: value.1,
+							timings: snapshot,
+						}
 					})
-				});
-			let result = tokio::select! {
-				biased;
-				interrupted = self.environment.wait_for_inference_interruption(run.id, run.included_input_seq()) => {
+				},
+			) {
+				group.abort_and_join().await;
+				return Err(Error::Conflict(error.to_string()));
+			}
+			let winner = group.join_first().await;
+			winner.apply_refusal_note();
+			let result = match winner.value {
+				AuxiliaryRace::Interrupted(interrupted) => {
 					interrupted.and(Err(Error::TransactionPending))
 				}
-				error = recheck => Err(error),
-				// An auxiliary call has no turn in which the model could correct broken
-				// arguments (#1193).
-				output = infer.join() => {
-					output.apply_refusal_note();
-					let (result, retry) = output.value;
+				AuxiliaryRace::Revoked(error) => Err(error),
+				AuxiliaryRace::Completed {
+					result,
+					retry,
+					timings,
+				} => {
+					timings::merge(timings);
 					plan_retry = retry;
 					result
 				}

@@ -480,11 +480,16 @@ impl Bounded {
 			unanswered: false,
 			_permit: permit,
 		};
-		// Under a unit of work, the first statements take the gate's shared
-		// lock and compare the epoch (ADR 0153).
-		if let Some((task, label)) = super::visibility::current()
-			&& let Err(error) = super::visibility::check_in(&mut tx, task, label).await
-		{
+		// Under a unit of work (or a parent-correlated child task carrying an
+		// expected Visibility Epoch), the first statements take the gate's
+		// shared lock and compare the epoch (ADR 0153, ADR 0234).
+		let visibility_error = match super::visibility::current() {
+			Some((task, label)) => super::visibility::check_in(&mut tx, task, label)
+				.await
+				.err(),
+			None => super::visibility::check_expected_in(&mut tx).await.err(),
+		};
+		if let Some(error) = visibility_error {
 			if let Err(rollback_error) = Box::new(tx).rollback().await {
 				tracing::warn!(%rollback_error, "rolling back after visibility check failed");
 				return Err(unconfirmed_rollback_with(error, rollback_error));

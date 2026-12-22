@@ -83,62 +83,6 @@
       "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
     },
     {
-      "path": "crates/aidash-harness/src/agent.rs",
-      "site": "impl Executor::advance_step",
-      "kind": "mux",
-      "count": 2,
-      "stage": "PR 6",
-      "reason": "Provisional baseline; migrated with Tool Batch and Decision calls in Stack PR 6."
-    },
-    {
-      "path": "crates/aidash-harness/src/agent.rs",
-      "site": "impl Executor::execute_batch",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 6",
-      "reason": "Provisional baseline; migrated with Tool Batch and Decision calls in Stack PR 6."
-    },
-    {
-      "path": "crates/aidash-harness/src/agent.rs",
-      "site": "impl Executor::summarize",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 6",
-      "reason": "Provisional baseline; migrated with Tool Batch and Decision calls in Stack PR 6."
-    },
-    {
-      "path": "crates/aidash-harness/src/agent/auxiliary.rs",
-      "site": "impl Executor::infer_auxiliary",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 6",
-      "reason": "Provisional baseline; migrated with Tool Batch and Decision calls in Stack PR 6."
-    },
-    {
-      "path": "crates/aidash-harness/src/agent/mcp.rs",
-      "site": "impl Executor::mcp_call",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 6",
-      "reason": "Provisional baseline; migrated with Tool Batch and Decision calls in Stack PR 6."
-    },
-    {
-      "path": "crates/aidash-harness/src/agent/mcp.rs",
-      "site": "impl Executor::mcp_sample",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 6",
-      "reason": "Provisional baseline; migrated with Tool Batch and Decision calls in Stack PR 6."
-    },
-    {
-      "path": "crates/aidash-harness/src/agent/progress.rs",
-      "site": "impl ProgressBuffer::flush",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 6",
-      "reason": "Provisional baseline; migrated with Tool Batch and Decision calls in Stack PR 6."
-    },
-    {
       "path": "crates/aidash-integrations/src/accept.rs",
       "site": "impl AcceptFailures::settle",
       "kind": "mux",

@@ -74,12 +74,14 @@ fn approval_tool(pending: &PendingCall<'_>, target: &str) -> ApprovalTool {
 
 impl Executor<'_> {
 	/// Judge `approval` if the Run's approval Decider is to, and settle it.
+	#[allow(clippy::too_many_arguments)]
 	pub(super) async fn judge_approval(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		token: Uuid,
 		guard: &dyn ExecutionAuthority,
+		expected_epoch: Option<aidash_application::task_group::ExpectedVisibilityEpoch>,
 		pending: &PendingCall<'_>,
 		approval: Uuid,
 	) -> Result<Judged> {
@@ -117,6 +119,7 @@ impl Executor<'_> {
 			instructions: pending.instructions,
 			pending: pending.call,
 			tool: &tool,
+			expected_visibility_epoch: expected_epoch,
 		};
 		// The Decider is a provider call, so the step's authority transaction
 		// commits before it and resumes after (ADR 0224). The settlement below

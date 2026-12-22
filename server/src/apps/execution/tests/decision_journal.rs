@@ -823,6 +823,7 @@ async fn judge_call(
 				instructions: "Follow the task",
 				pending: &pending,
 				tool: &tool,
+				expected_visibility_epoch: None,
 			},
 		)
 		.await

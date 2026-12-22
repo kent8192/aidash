@@ -699,6 +699,15 @@ impl ExecutionEnvironment for HarnessBackend {
 	) -> Result<InferenceInterruption> {
 		std::future::pending().await
 	}
+	fn watch_inference_interruption(
+		&self,
+		_: Uuid,
+		_: i64,
+	) -> std::pin::Pin<
+		Box<dyn std::future::Future<Output = Result<InferenceInterruption>> + Send + 'static>,
+	> {
+		Box::pin(std::future::pending())
+	}
 	async fn summary_dependencies_current(
 		&self,
 		_: &Run,

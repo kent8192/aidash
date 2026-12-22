@@ -225,13 +225,47 @@ pub(crate) async fn check_in(
 	if mark_stale(task, None) {
 		return Err(changed());
 	}
+	if aidash_application::task_group::visibility::current_epoch_is_stale() {
+		return Err(changed());
+	}
 	match share_in(tx).await? {
 		None => Err(pending()),
-		Some(current) if mark_stale(task, Some(current)) => {
-			metrics::counter!("aidash_visibility_changes_total", "unit" => label).increment(1);
-			Err(changed())
+		Some(current) => {
+			let child_stale =
+				aidash_application::task_group::visibility::check_expected_epoch(current).is_err();
+			if mark_stale(task, Some(current)) || child_stale {
+				metrics::counter!("aidash_visibility_changes_total", "unit" => label).increment(1);
+				return Err(changed());
+			}
+			Ok(())
 		}
-		Some(_) => Ok(()),
+	}
+}
+
+/// Check a transaction opened on a parent-correlated child task against the
+/// task-local expected Visibility Epoch installed via `scope_expected_epoch`
+/// (ADR 0153, ADR 0234).
+pub(crate) async fn check_expected_in(tx: &mut dyn TransactionExecutor) -> DriverResult<()> {
+	if EXEMPT.try_with(|_| ()).is_ok() {
+		return Ok(());
+	}
+	if aidash_application::task_group::visibility::current_expected_epoch().is_none() {
+		return Ok(());
+	}
+	if aidash_application::task_group::visibility::current_epoch_is_stale() {
+		return Err(changed());
+	}
+	match share_in(tx).await? {
+		None => Err(pending()),
+		Some(current) => {
+			if aidash_application::task_group::visibility::check_expected_epoch(current).is_err() {
+				metrics::counter!("aidash_visibility_changes_total", "unit" => "child")
+					.increment(1);
+				Err(changed())
+			} else {
+				Ok(())
+			}
+		}
 	}
 }
 

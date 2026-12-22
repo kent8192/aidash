@@ -165,6 +165,13 @@ pub struct PlanActivity {
 	pub tasks: Vec<PlanTaskActivity>,
 }
 
+/// Owned progress writer used by the display-only inference progress flusher
+/// inside an isolated `TaskGroup` child (ADR 0234).
+#[async_trait]
+pub trait InferenceProgressWriter: Send + Sync {
+	async fn append(&self, batch: &[InferenceProgress]) -> Result<()>;
+}
+
 #[async_trait]
 pub trait ExecutionStore: Send + Sync {
 	/// The revision of the Participant's currently delivered work.
@@ -216,6 +223,16 @@ pub trait ExecutionStore: Send + Sync {
 		attempt: InferenceAttemptId,
 		batch: &[InferenceProgress],
 	) -> Result<()>;
+	/// Owned progress writer so the display-only flusher can run in an isolated
+	/// `TaskGroup` child alongside inference (ADR 0234).
+	fn progress_writer(
+		&self,
+		_run: &Run,
+		_token: Uuid,
+		_attempt: InferenceAttemptId,
+	) -> Option<Arc<dyn InferenceProgressWriter>> {
+		None
+	}
 	/// Close a pending attempt without an Accepted Response and record its marker.
 	/// Closing an attempt that already has an outcome changes nothing.
 	async fn finish_inference(
@@ -842,6 +859,15 @@ pub trait ExecutionAuthority: Send + Sync {
 	/// authorize inference again, and release it. Failure means the Run may no
 	/// longer receive or publish provider output.
 	async fn recheck_inference(&self) -> Result<()>;
+	/// Build an owned `'static` future that polls authority while inference
+	/// runs and resolves with the first refusal error, so authority rechecks
+	/// run inside an isolated `TaskGroup` child (ADR 0234).
+	async fn watch_inference_refusal(
+		&self,
+	) -> Result<std::pin::Pin<Box<dyn std::future::Future<Output = crate::Error> + Send + 'static>>>
+	{
+		Ok(Box::pin(std::future::pending()))
+	}
 	async fn resume(&self) -> Result<()>;
 }
 #[async_trait]
@@ -849,6 +875,11 @@ pub trait ExecutionVisibility: Send {
 	/// Pause visibility checks until the Epoch is resumed.
 	async fn suspend(&mut self) -> Result<()>;
 	async fn resume(&mut self) -> Result<()>;
+	/// Expected Visibility Epoch propagated into parent-correlated child tasks
+	/// (Tool Batch, Decision Judge; ADR 0153, ADR 0234).
+	fn expected_epoch(&self) -> Option<crate::task_group::ExpectedVisibilityEpoch> {
+		None
+	}
 }
 /// Thread retrieval progress survives a later native-memory failure. The
 /// executor persists recovery of an earlier outage before propagating `result`.
@@ -1085,6 +1116,12 @@ pub trait ExecutionEnvironment: Send + Sync {
 	async fn reconcile_run_messages(&self, run: &Run) -> Result<()>;
 	async fn require_terminal_safe_delivery(&self, run: &Run) -> Result<()>;
 	async fn transition_terminal_run_messages(&self, run: &Run, status: TaskStatus) -> Result<()>;
+	/// Capture caller-side task-local context (`fair_share`, `labels`,
+	/// `auxiliary`) for isolated child tasks while leaving `distribution`,
+	/// `ownership`, and exceptions unset (ADR 0234).
+	fn capture_task_scope(&self) -> Arc<dyn worker::TaskScope> {
+		Arc::from(worker::noop_task_scope())
+	}
 	/// Resolve when the Run is cancelled or an input newer than
 	/// `included_input_seq` is accepted. Observation errors never resolve it.
 	async fn wait_for_inference_interruption(
@@ -1092,6 +1129,15 @@ pub trait ExecutionEnvironment: Send + Sync {
 		run: Uuid,
 		included_input_seq: i64,
 	) -> Result<InferenceInterruption>;
+	/// Owned `'static` interruption watcher for isolated `TaskGroup` children
+	/// (ADR 0234).
+	fn watch_inference_interruption(
+		&self,
+		run: Uuid,
+		included_input_seq: i64,
+	) -> std::pin::Pin<
+		Box<dyn std::future::Future<Output = Result<InferenceInterruption>> + Send + 'static>,
+	>;
 	/// Whether every source an adopted Execution Summary depends on is still
 	/// readable by the Run under current authority.
 	async fn summary_dependencies_current(

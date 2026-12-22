@@ -318,6 +318,8 @@ struct Desk {
 	/// Whether this test expects lease suspension and resumption. Only tests
 	/// exercising those boundaries opt in and check the ordered `lease:` events.
 	releases: std::sync::atomic::AtomicBool,
+	/// Expected Visibility Epoch supplied through `ExecutionVisibility::expected_epoch`.
+	expected_epoch: Mutex<Option<aidash_application::task_group::ExpectedVisibilityEpoch>>,
 }
 impl Bench {
 	fn lease(&self, event: &str) -> Result<()> {
@@ -505,6 +507,7 @@ fn bench(
 		saves: Mutex::new(vec![]),
 		reports: Mutex::new(vec![]),
 		releases: std::sync::atomic::AtomicBool::new(false),
+		expected_epoch: Mutex::new(None),
 	};
 	(Bench(Arc::new(desk)), run)
 }
@@ -1076,6 +1079,9 @@ impl ExecutionAuthority for Bench {
 
 #[async_trait]
 impl ExecutionVisibility for Bench {
+	fn expected_epoch(&self) -> Option<aidash_application::task_group::ExpectedVisibilityEpoch> {
+		*self.0.expected_epoch.lock().unwrap()
+	}
 	async fn suspend(&mut self) -> Result<()> {
 		self.lease("visibility.suspend")
 	}
@@ -1242,6 +1248,20 @@ impl ExecutionEnvironment for Bench {
 			.await
 			.map_err(|_| Error::Conflict("cancellation channel closed".into()))?;
 		Ok(InferenceInterruption::Cancelled)
+	}
+	fn watch_inference_interruption(
+		&self,
+		run: Uuid,
+		included_input_seq: i64,
+	) -> std::pin::Pin<
+		Box<dyn std::future::Future<Output = Result<InferenceInterruption>> + Send + 'static>,
+	> {
+		let bench = self.clone();
+		Box::pin(async move {
+			bench
+				.wait_for_inference_interruption(run, included_input_seq)
+				.await
+		})
 	}
 	async fn summary_dependencies_current(
 		&self,
@@ -2809,5 +2829,295 @@ async fn placement_resume_rechecks_batch_authority_and_preserves_finished_siblin
 			(1, json!({"error":"call-1 revoked"})),
 			(2, read("p2")),
 		])
+	);
+}
+
+#[tokio::test]
+async fn tool_batch_merges_refusal_notes_in_call_order_when_completions_reverse() {
+	// Call 0 waits for call 1 to finish before finishing itself, so completion
+	// order is [call 1, call 0] while call order is [call 0, call 1].
+	let call_1_done = Arc::new(Notify::new());
+	let call_0_wait = Arc::clone(&call_1_done);
+	let lab = Lab::new(move |_, call| {
+		let call_1_done = Arc::clone(&call_1_done);
+		let call_0_wait = Arc::clone(&call_0_wait);
+		async move {
+			if call.path == "p0" {
+				tokio::time::timeout(RENDEZVOUS, call_0_wait.notified())
+					.await
+					.map_err(|_| Error::Unavailable("call 1 did not finish first".into()))?;
+				refusal_note::set(RefusalNote::new(RefusalCheck::Policy, Some("call_0.check")));
+			} else {
+				refusal_note::set(RefusalNote::new(
+					RefusalCheck::Catalog,
+					Some("call_1.check"),
+				));
+				call_1_done.notify_one();
+			}
+			Ok(read(&call.path))
+		}
+		.boxed()
+	});
+	let (bench, mut run) = bench(
+		&lab,
+		&["file_read", "file_read"],
+		2,
+		Some(ToolSlots::new(2)),
+	);
+	let merged = refusal_note::within(async {
+		advance(&bench, &mut run).await.unwrap();
+		refusal_note::take()
+	})
+	.await;
+	assert_eq!(
+		merged,
+		Some(RefusalNote::new(
+			RefusalCheck::Catalog,
+			Some("call_1.check")
+		)),
+		"call 1 note must win over call 0 note because call-order merge applies 0 then 1"
+	);
+
+	// Also prove call 0's note survives when call 1 finishes first with no note.
+	let call_1_done = Arc::new(Notify::new());
+	let call_0_wait = Arc::clone(&call_1_done);
+	let lab = Lab::new(move |_, call| {
+		let call_1_done = Arc::clone(&call_1_done);
+		let call_0_wait = Arc::clone(&call_0_wait);
+		async move {
+			if call.path == "p0" {
+				tokio::time::timeout(RENDEZVOUS, call_0_wait.notified())
+					.await
+					.map_err(|_| Error::Unavailable("call 1 did not finish first".into()))?;
+				refusal_note::set(RefusalNote::new(RefusalCheck::Policy, Some("call_0.only")));
+			} else {
+				call_1_done.notify_one();
+			}
+			Ok(read(&call.path))
+		}
+		.boxed()
+	});
+	let (bench, mut run) = bench(
+		&lab,
+		&["file_read", "file_read"],
+		2,
+		Some(ToolSlots::new(2)),
+	);
+	let merged = refusal_note::within(async {
+		advance(&bench, &mut run).await.unwrap();
+		refusal_note::take()
+	})
+	.await;
+	assert_eq!(
+		merged,
+		Some(RefusalNote::new(RefusalCheck::Policy, Some("call_0.only")))
+	);
+}
+
+#[tokio::test]
+async fn tool_batch_refuses_adoption_when_child_swallows_stale_visibility_epoch() {
+	use aidash_application::task_group::{ExpectedVisibilityEpoch, visibility};
+
+	let lab = Lab::new(|_, call| {
+		async move {
+			if call.path == "p0" {
+				assert_eq!(
+					visibility::current_expected_epoch(),
+					Some(ExpectedVisibilityEpoch(7))
+				);
+				// Simulate a child that detects staleness and swallows the error locally.
+				let err = visibility::check_expected_epoch(8).unwrap_err();
+				assert_eq!(err.expected, 7);
+				assert_eq!(err.observed, 8);
+			} else {
+				visibility::check_expected_epoch(7).unwrap();
+			}
+			Ok(read(&call.path))
+		}
+		.boxed()
+	});
+	let (bench, mut run) = bench(
+		&lab,
+		&["file_read", "file_read"],
+		2,
+		Some(ToolSlots::new(2)),
+	);
+	*bench.0.expected_epoch.lock().unwrap() = Some(ExpectedVisibilityEpoch(7));
+
+	let result = advance(&bench, &mut run).await;
+	assert!(
+		matches!(result, Err(Error::VisibilityChanged)),
+		"expected VisibilityChanged, got {result:?}"
+	);
+	assert!(adopted(&run).is_empty());
+	assert!(bench.saved().is_empty());
+	assert!(bench.reports().is_empty());
+	assert_eq!(progress(&run), (0, Some(2)));
+	assert_eq!(bench.status(&key(&run, 0)).0, "STARTED");
+	assert_eq!(bench.status(&key(&run, 1)).0, "COMPLETED");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_batch_cancellation_waits_for_drain_supervisor_before_advancing_generation() {
+	use aidash_application::task_group::{ChildContext, DrainSupervisor, TaskGroup};
+
+	let started = Arc::new(Notify::new());
+	let drop_started = Arc::new(Notify::new());
+	let release_drop = Arc::new(AtomicBool::new(false));
+	let drop_finished = Arc::new(AtomicBool::new(false));
+
+	struct BlockingDrop {
+		started: Arc<Notify>,
+		release: Arc<AtomicBool>,
+		finished: Arc<AtomicBool>,
+	}
+	impl Drop for BlockingDrop {
+		fn drop(&mut self) {
+			self.started.notify_one();
+			while !self.release.load(SeqCst) {
+				std::thread::sleep(Duration::from_millis(5));
+			}
+			self.finished.store(true, SeqCst);
+		}
+	}
+
+	let started_hook = Arc::clone(&started);
+	let drop_started_hook = Arc::clone(&drop_started);
+	let release_hook = Arc::clone(&release_drop);
+	let finished_hook = Arc::clone(&drop_finished);
+	let lab = Lab::new(move |_, call| {
+		let started = Arc::clone(&started_hook);
+		let drop_started = Arc::clone(&drop_started_hook);
+		let release = Arc::clone(&release_hook);
+		let finished = Arc::clone(&finished_hook);
+		async move {
+			if call.path == "p0" {
+				let _guard = BlockingDrop {
+					started: drop_started,
+					release,
+					finished,
+				};
+				started.notify_one();
+				std::future::pending::<Result<Value>>().await
+			} else {
+				std::future::pending::<Result<Value>>().await
+			}
+		}
+		.boxed()
+	});
+	let (bench, mut run) = bench(
+		&lab,
+		&["file_read", "file_read"],
+		2,
+		Some(ToolSlots::new(2)),
+	);
+	let supervisor = DrainSupervisor::new(1);
+	let sup_parent = supervisor.clone();
+	let bench_parent = bench.clone();
+	let mut parent = Box::pin(aidash_application::OutsideTx::with_owner(
+		aidash_application::OutsideTx::with_root(
+			|_| {},
+			async move |outside| {
+				let mut group = TaskGroup::new();
+				group
+					.try_spawn_root_with_context(
+						outside,
+						ChildContext::new().abort_under(sup_parent),
+						move |child| {
+							Box::pin(async move {
+								let mut vis = bench_parent.clone();
+								Executor::new(&bench_parent)
+									.advance(child, &mut run, bench_parent.0.token, &mut vis)
+									.await
+							})
+						},
+					)
+					.unwrap();
+				let _ = group.join_first_unless_draining().await;
+			},
+		),
+	));
+
+	assert!(futures_util::poll!(&mut parent).is_pending());
+	started.notified().await;
+	// Drop the parent future directly while both admitted children are running.
+	drop(parent);
+	drop_started.notified().await;
+
+	let mut drain = Box::pin(supervisor.abort_and_drain());
+	assert!(
+		tokio::time::timeout(Duration::from_millis(80), &mut drain)
+			.await
+			.is_err(),
+		"drain barrier must stay held until delayed batch child cleanup finishes"
+	);
+	assert!(!drop_finished.load(SeqCst));
+
+	release_drop.store(true, SeqCst);
+	let drained = tokio::time::timeout(Duration::from_secs(5), drain)
+		.await
+		.expect("drain completes after child drop finishes");
+	assert!(drop_finished.load(SeqCst));
+	let next = supervisor.next_generation(drained).unwrap();
+	assert_eq!(next.generation(), 2);
+}
+
+#[tokio::test]
+async fn tool_batch_error_precedence_keeps_max_retry_delay_over_placement_and_non_external_over_retry()
+ {
+	let lab = Lab::new(|_, call| {
+		async move {
+			match call.path.as_str() {
+				"p0" => Err(aidash_application::PlacementContention::new(
+					Uuid::nil(),
+					std::io::Error::from(std::io::ErrorKind::WouldBlock),
+				)
+				.into()),
+				"p1" => Err(Error::ToolNotDelivered {
+					message: "short".into(),
+					retry_after: Some(Duration::from_secs(2)),
+				}),
+				_ => Err(Error::ToolNotDelivered {
+					message: "long".into(),
+					retry_after: Some(Duration::from_secs(5)),
+				}),
+			}
+		}
+		.boxed()
+	});
+	let (bench, mut run) = bench(
+		&lab,
+		&["file_read", "file_read", "file_read"],
+		3,
+		Some(ToolSlots::new(3)),
+	);
+	let err = advance(&bench, &mut run).await.unwrap_err();
+	assert!(
+		matches!(err, Error::ToolRetry { retry_after: Some(delay), .. } if delay == Duration::from_secs(5)),
+		"expected ToolRetry with max delay 5s over PlacementContention, got {err:?}"
+	);
+
+	let lab = Lab::new(|_, call| {
+		async move {
+			match call.path.as_str() {
+				"p0" => Err(Error::ToolNotDelivered {
+					message: "retry".into(),
+					retry_after: Some(Duration::from_secs(10)),
+				}),
+				_ => Err(Error::Conflict("non-external conflict".into())),
+			}
+		}
+		.boxed()
+	});
+	let (bench, mut run) = bench(
+		&lab,
+		&["file_read", "file_read"],
+		2,
+		Some(ToolSlots::new(2)),
+	);
+	let err = advance(&bench, &mut run).await.unwrap_err();
+	assert!(
+		matches!(err, Error::Conflict(message) if message == "non-external conflict"),
+		"expected non-external failure to outrank ToolRetry, got {err:?}"
 	);
 }
