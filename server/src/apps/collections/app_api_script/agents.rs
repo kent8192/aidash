@@ -1,0 +1,625 @@
+//! `runAgent` and `startAgent` (#1657 d18-d22). The Agent works on a child Task
+//! of the caller's Task. It is no Participant of the Card.
+use super::{keyed_id, node_of, refuse_inline};
+use crate::apps::collections::service::open_app_access;
+use crate::apps::execution::capabilities::services::endpoints::run_of_task;
+use crate::apps::execution::repositories::tools::script::{
+	completion::{AGENT_COMPLETED, answer},
+	settlement::stop_tasks,
+};
+use crate::apps::registry::repositories::script_tools::{self, AgentCall, hold_running};
+use crate::apps::registry::services::script_calls::run_metadata;
+use crate::authorization::{
+	access::Access, catalog, execution::delegate_in, identity::SubjectIdentity,
+};
+use crate::database::{TASK_COLUMNS, native};
+use crate::federation::Federation;
+use crate::{Error, Result};
+use aidash_application::generation::assignment::{
+	AssignmentOptions, ScriptCaller, assign_in_drafted_with_options,
+};
+use aidash_application::tenancy::TenancyScope;
+use aidash_application::threads::mutations;
+use aidash_domain::app_api::AppCallerScope;
+use aidash_domain::duties::events::normalize_event_key;
+use aidash_domain::generation::{policy::Draft, requests::Assignment};
+use aidash_domain::identity::tenant_administration::NODE_USE;
+use aidash_domain::nodes::NodeName;
+use aidash_domain::registry::{EntityRef, rules::digest};
+use aidash_domain::{Message, Task, TaskStatus};
+use async_graphql::{ID, InputObject, Json, SimpleObject};
+use chrono::Utc;
+use reinhardt::query::{
+	Alias, ColumnRef, Expr, ExprTrait, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder as _, SimpleExpr,
+};
+use serde_json::{Value, json};
+use std::time::Duration;
+use uuid::Uuid;
+
+const POLL: Duration = Duration::from_millis(250);
+/// How often stopping is tried again while a worker holds the Agent's Run.
+const STOP_ATTEMPTS: u32 = 20;
+
+/// GraphQL input for `runAgent` / `startAgent`.
+#[derive(Debug, Clone, InputObject)]
+pub struct ScriptAgentCallInput {
+	pub node: String,
+	/// Registry Agent `<id>` or `<id>@<version>`. An ID alone means the newest
+	/// version the Node approves.
+	pub agent: Option<String>,
+	/// Generation Policy id when requesting a Generated Agent (#1657 d19).
+	pub policy_id: Option<String>,
+	/// Why a Generated Agent is needed.
+	pub reason: Option<String>,
+	/// Instructions, model and tools of the Generated Agent.
+	pub draft: Option<Json<Value>>,
+	pub title: String,
+	pub prompt: String,
+	/// Optional JSON Schema that the child Agent's final answer must satisfy (#1657 d21).
+	pub output_schema: Option<Json<Value>>,
+	/// Key `agent.completed` carries. Only for `startAgent`, which needs it.
+	pub event_key: Option<String>,
+	/// The Thread to work in when the caller has no Run of its own.
+	pub thread_id: Option<ID>,
+	pub idempotency_key: Option<String>,
+}
+
+/// GraphQL projection for `startAgent` / `runAgent`.
+#[derive(Debug, Clone, SimpleObject)]
+pub struct ScriptAgentResultObject {
+	pub task_id: ID,
+	/// Empty while a Generated Agent is still being made.
+	pub run_id: Option<ID>,
+	pub status: String,
+	pub event_topic: Option<String>,
+	pub event_key: Option<String>,
+	pub output: Option<Json<Value>>,
+	pub output_text: Option<String>,
+	pub topology_participant_added: bool,
+}
+
+pub(super) fn require_declared(scope: &AppCallerScope, target: &str) -> Result<()> {
+	refuse_inline(scope, "run an Agent")?;
+	if scope
+		.declared_effects
+		.as_ref()
+		.is_some_and(|effects| !effects.allows_agent(target))
+	{
+		return Err(Error::Invalid(format!(
+			"declared effect 'agent:{target}' is required"
+		)));
+	}
+	Ok(())
+}
+
+/// Whom the caller asks for.
+enum Target {
+	Registry(EntityRef),
+	Generated {
+		policy: String,
+		reason: String,
+		draft: Option<Draft>,
+		/// Names the policy and draft, so the same draft finds its Agent again.
+		digest: Option<String>,
+	},
+}
+
+fn target(scope: &AppCallerScope, input: &ScriptAgentCallInput) -> Result<Target> {
+	match (&input.agent, &input.policy_id) {
+		(Some(agent), None) => {
+			require_declared(scope, agent)?;
+			if input.draft.is_some() || input.reason.is_some() {
+				return Err(Error::Invalid(
+					"'draft' and 'reason' need 'policy_id'".into(),
+				));
+			}
+			EntityRef::parse_short(agent)
+				.map(Target::Registry)
+				.ok_or_else(|| Error::Invalid("agent must be '<id>' or '<id>@<version>'".into()))
+		}
+		(None, Some(policy)) => {
+			require_declared(scope, policy)?;
+			let draft: Option<Draft> = input
+				.draft
+				.as_ref()
+				.map(|Json(draft)| serde_json::from_value(draft.clone()))
+				.transpose()
+				.map_err(|error| Error::Invalid(format!("invalid generation draft: {error}")))?;
+			Ok(Target::Generated {
+				digest: draft.as_ref().map(|draft| digest(&json!([policy, draft]))),
+				policy: policy.clone(),
+				reason: input
+					.reason
+					.clone()
+					.filter(|reason| !reason.trim().is_empty())
+					.unwrap_or_else(|| "Script tool Generated Agent request".into()),
+				draft,
+			})
+		}
+		_ => Err(Error::Invalid(
+			"specify exactly one of 'agent' or 'policy_id'".into(),
+		)),
+	}
+}
+
+/// The Thread the Agent works in: the caller's own when it has a Run.
+async fn thread_of(
+	access: &mut Access,
+	scope: &AppCallerScope,
+	asked: Option<&ID>,
+) -> Result<Uuid> {
+	let asked = asked
+		.map(|raw| Uuid::parse_str(raw.as_str()))
+		.transpose()
+		.map_err(|_| Error::Invalid("invalid thread_id UUID".into()))?;
+	let Some(run) = scope.run_id else {
+		return asked
+			.ok_or_else(|| Error::Invalid("a caller without a Run must give a thread_id".into()));
+	};
+	let own = run_metadata(access, run)
+		.await?
+		.ok_or(Error::Forbidden)?
+		.thread_id;
+	if asked.is_some_and(|asked| asked != own) {
+		return Err(Error::Invalid(
+			"a script's Agent works in the script's own Thread".into(),
+		));
+	}
+	Ok(own)
+}
+
+async fn dispatch(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	scope: &AppCallerScope,
+	input: &ScriptAgentCallInput,
+	event_key: Option<String>,
+) -> Result<AgentCall> {
+	let target = target(scope, input)?;
+	let node = node_of(scope, &input.node)?;
+	let output_schema = input
+		.output_schema
+		.as_ref()
+		.map(|Json(schema)| schema.clone());
+	if let Some(schema) = &output_schema {
+		jsonschema::validator_for(schema)
+			.map_err(|error| Error::Invalid(format!("invalid output_schema: {error}")))?;
+	}
+	let mut access = open_app_access(&f.store, identity).await?;
+	let call = create(
+		f,
+		&mut access,
+		scope,
+		input,
+		(&node, target, output_schema, event_key),
+	)
+	.await;
+	let call = access.finish(call).await?;
+	f.notify.notify_waiters();
+	Ok(call)
+}
+
+async fn create(
+	f: &Federation,
+	access: &mut Access,
+	scope: &AppCallerScope,
+	input: &ScriptAgentCallInput,
+	(node, target, output_schema, event_key): (&NodeName, Target, Option<Value>, Option<String>),
+) -> Result<AgentCall> {
+	let tenant = access.identity.tenant.clone();
+	let subject = access.identity.subject.clone();
+	let resource = access.node_resource(node).await?;
+	access.require(&resource, NODE_USE).await?;
+	access.set_node(node.clone());
+	// Whatever ends the caller waits for this transaction, then stops the Agent.
+	if let Some(invocation) = scope.invocation_id {
+		hold_running(&mut **access.tx, &tenant, invocation).await?;
+	}
+	let thread = thread_of(access, scope, input.thread_id.as_ref()).await?;
+	let key = input
+		.idempotency_key
+		.as_deref()
+		.map(|key| keyed_id("agent", scope, &subject, &[node.as_str(), key]).to_string());
+	let task = mutations::create_task(
+		&mut crate::bootstrap::thread_mutations(access, &f.store),
+		thread,
+		&aidash_domain::NewTask {
+			task_model: None,
+			title: input.title.clone(),
+			description: input.prompt.clone(),
+			goal: Some(input.prompt.clone()),
+			requirements: json!({}),
+			dependencies: vec![],
+			parent_id: scope.run_task_id,
+		},
+		key.as_deref(),
+	)
+	.await?;
+	if access.thread_node(thread).await? != *node {
+		return Err(Error::Invalid("the Thread belongs to another Node".into()));
+	}
+	let draft_digest = match &target {
+		Target::Generated { digest, .. } => digest.clone(),
+		Target::Registry(_) => None,
+	};
+	if let Some(known) = script_tools::agent_call(&mut **access.tx, &tenant, task.id).await? {
+		if known.output_schema != output_schema
+			|| known.event_key != event_key
+			|| known.draft_digest != draft_digest
+		{
+			return Err(Error::Conflict(
+				"this idempotency_key was used for another Agent request".into(),
+			));
+		}
+		return Ok(known);
+	}
+	let above = script_tools::agents_above(&mut **access.tx, &tenant, scope.run_task_id).await?;
+	let run_id = match target {
+		Target::Registry(named) => {
+			let agent =
+				EntityRef::from(&catalog::resolve(access, &named, "agent", "agent.execute").await?);
+			if above.iter().any(|(working, _)| *working == agent) {
+				return Err(Error::Invalid(format!(
+					"{}@{} already works above this call, so running it again is a cycle",
+					agent.id, agent.version
+				)));
+			}
+			delegate_in(f, access, task.id, &agent).await?;
+			Some(run_of_task(access, task.id).await?.id)
+		}
+		Target::Generated {
+			policy,
+			reason,
+			draft,
+			digest,
+		} => {
+			let reuse = match (scope.run_task_id, &digest) {
+				(Some(caller), Some(digest)) => {
+					script_tools::drafted_agent(&mut **access.tx, &tenant, caller, digest)
+						.await?
+						.filter(|agent| above.iter().all(|(working, _)| working != agent))
+				}
+				_ => None,
+			};
+			let assignment = assign_in_drafted_with_options(
+				&mut crate::bootstrap::generation_assignment_scope(f, access),
+				task.id,
+				&policy,
+				&reason,
+				&crate::bootstrap::registry_validation_for(&f.store),
+				AssignmentOptions {
+					members: None,
+					draft: draft.as_ref(),
+					script: Some(ScriptCaller {
+						reuse: reuse.as_ref(),
+						depth_above: above.iter().map(|(_, depth)| *depth).max().unwrap_or(0),
+					}),
+				},
+			)
+			.await?;
+			match assignment {
+				Assignment::Existing { .. } => Some(run_of_task(access, task.id).await?.id),
+				Assignment::Generated { .. } => None,
+			}
+		}
+	};
+	let call = AgentCall {
+		task_id: task.id,
+		tenant,
+		node: node.as_str().to_owned(),
+		run_id,
+		parent_invocation_id: scope.invocation_id,
+		caller_task_id: scope.run_task_id,
+		caller_subject: subject,
+		draft_digest,
+		output_schema,
+		detached: event_key.is_some(),
+		event_key,
+		stopped_at: None,
+		created_at: Utc::now(),
+	};
+	script_tools::record_agent_call(&mut **access.tx, &call).await?;
+	Ok(call)
+}
+
+/// Resolves `startAgent`: returns at once. The answer arrives as the event
+/// `agent.completed` under `event_key`.
+pub async fn start_agent(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	scope: &AppCallerScope,
+	input: ScriptAgentCallInput,
+) -> Result<ScriptAgentResultObject> {
+	let event_key = normalize_event_key(input.event_key.as_deref())?.ok_or_else(|| {
+		Error::Invalid("startAgent requires a non-empty event_key for agent.completed".into())
+	})?;
+	let call = dispatch(f, identity, scope, &input, Some(event_key)).await?;
+	Ok(ScriptAgentResultObject {
+		task_id: call.task_id.into(),
+		run_id: call.run_id.map(Into::into),
+		status: "started".to_owned(),
+		event_topic: Some(AGENT_COMPLETED.to_owned()),
+		event_key: call.event_key,
+		output: None,
+		output_text: None,
+		topology_participant_added: false,
+	})
+}
+
+/// Resolves `runAgent`: waits for the Agent's answer. The Agent stops when the
+/// wait ends without one.
+pub async fn run_agent(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	scope: &AppCallerScope,
+	input: ScriptAgentCallInput,
+	timeout: Duration,
+) -> Result<ScriptAgentResultObject> {
+	if input.event_key.is_some() {
+		return Err(Error::Invalid(
+			"runAgent returns the answer itself; event_key belongs to startAgent".into(),
+		));
+	}
+	let deadline = tokio::time::Instant::now() + timeout;
+	let call = dispatch(f, identity, scope, &input, None).await?;
+	loop {
+		match progress(f, &call).await? {
+			Progress::Answered => return answered(f, identity, &call).await,
+			Progress::Ended(reason) => {
+				return Err(Error::Unprocessable(format!(
+					"the Agent's Task {} {reason}",
+					call.task_id
+				)));
+			}
+			Progress::Working => {}
+		}
+		if tokio::time::Instant::now() >= deadline {
+			stop(f, &call).await?;
+			return Err(Error::Unavailable(format!(
+				"the Agent did not answer within {} s and was stopped (Task {})",
+				timeout.as_secs(),
+				call.task_id
+			)));
+		}
+		tokio::time::sleep(POLL).await;
+	}
+}
+
+#[derive(Debug, PartialEq)]
+enum Progress {
+	Working,
+	Answered,
+	Ended(String),
+}
+
+/// How a Task without a Run stands, by the status of its generation request.
+fn generation_ended(status: &str) -> bool {
+	matches!(
+		status,
+		"DENIED" | "STOPPED" | "EXPIRED" | "FAILED" | "DELETED"
+	)
+}
+
+async fn progress(f: &Federation, call: &AgentCall) -> Result<Progress> {
+	f.store
+		.pool
+		.scoped(&TenancyScope::tenant(&call.tenant)?, async |tx| {
+			let row = native::query(
+				&Query::select()
+					.columns(["status", "outcome_reason"].map(Alias::new))
+					.from(Alias::new("tasks"))
+					.and_where(Expr::col("tenant").eq(Expr::value(call.tenant.as_str())))
+					.and_where(Expr::col("id").eq(Expr::value(call.task_id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_optional(&mut **tx)
+			.await?
+			.ok_or_else(|| Error::NotFound(format!("the Agent's Task {}", call.task_id)))?;
+			let status: String = row.try_get("status")?;
+			let task: TaskStatus = serde_json::from_value(Value::String(status.clone()))?;
+			if task == TaskStatus::Completed {
+				return Ok(Progress::Answered);
+			}
+			if task.is_terminal() {
+				let reason: Option<String> = row.try_get("outcome_reason")?;
+				return Ok(Progress::Ended(format!(
+					"ended as {}{}",
+					status.to_ascii_lowercase(),
+					reason.map_or_else(String::new, |reason| format!(": {reason}"))
+				)));
+			}
+			if script_tools::agent_call(&mut **tx, &call.tenant, call.task_id)
+				.await?
+				.is_some_and(|call| call.stopped_at.is_some())
+			{
+				return Ok(Progress::Ended("was stopped".into()));
+			}
+			let started: Option<Uuid> = native::query_scalar(
+				&Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("task_executions"))
+					.and_where(Expr::col("tenant").eq(Expr::value(call.tenant.as_str())))
+					.and_where(Expr::col("task_id").eq(Expr::value(call.task_id)))
+					.limit(1)
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut **tx)
+			.await?;
+			if started.is_some() {
+				return Ok(Progress::Working);
+			}
+			let generation: Option<String> = native::query_scalar(
+				&Query::select()
+					.column(Alias::new("status"))
+					.from(Alias::new("generation_requests"))
+					.and_where(Expr::col("tenant").eq(Expr::value(call.tenant.as_str())))
+					.and_where(Expr::col("local_task_id").eq(Expr::value(call.task_id)))
+					.order_by(Alias::new("created_at"), Order::Desc)
+					.limit(1)
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut **tx)
+			.await?;
+			Ok(match generation {
+				Some(status) if generation_ended(&status) => Progress::Ended(format!(
+					"got no Agent: its generation is {}",
+					status.to_ascii_lowercase()
+				)),
+				_ => Progress::Working,
+			})
+		})
+		.await
+}
+
+/// The accepted answer, read with the caller's rights as they are now.
+async fn answered(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	call: &AgentCall,
+) -> Result<ScriptAgentResultObject> {
+	let mut access = open_app_access(&f.store, identity).await?;
+	let result = async {
+		let task: Task = crate::database::query_as(
+			&Query::select()
+				.columns(TASK_COLUMNS.iter().copied().map(Alias::new))
+				.from(Alias::new("tasks"))
+				.and_where(Expr::col("tenant").eq(Expr::value(call.tenant.as_str())))
+				.and_where(Expr::col("id").eq(Expr::value(call.task_id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_one(&mut **access.tx)
+		.await?;
+		if !access.allowed(task.thread_id, "thread.read").await?
+			|| !access.task_visible(&task).await?
+		{
+			return Err(Error::Forbidden);
+		}
+		let message: Option<Message> = crate::database::query_as(
+			&Query::select()
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new("messages"))
+				.and_where(Expr::col("tenant").eq(Expr::value(call.tenant.as_str())))
+				.and_where(Expr::col("thread_id").eq(Expr::value(task.thread_id)))
+				.and_where(SimpleExpr::CustomWithExpr(
+					"completion @> ?".into(),
+					vec![Expr::value(json!({"task_id": task.id})).into()],
+				))
+				.order_by(Alias::new("created_at"), Order::Desc)
+				.limit(1)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut **access.tx)
+		.await?;
+		let message = message.ok_or_else(|| {
+			Error::NotFound(format!("the answer of the Agent's Task {}", task.id))
+		})?;
+		if !access.message_visible(&message).await? {
+			return Err(Error::Forbidden);
+		}
+		let run = run_of_task(&mut access, task.id).await?;
+		let output =
+			answer(&message.content, call.output_schema.as_ref()).map_err(Error::Unprocessable)?;
+		Ok(ScriptAgentResultObject {
+			task_id: task.id.into(),
+			run_id: Some(run.id.into()),
+			status: "completed".to_owned(),
+			event_topic: None,
+			event_key: None,
+			output: Some(Json(output)),
+			output_text: Some(message.content),
+			topology_participant_added: false,
+		})
+	}
+	.await;
+	access.finish(result).await
+}
+
+/// Stops an Agent nobody waits for any more.
+async fn stop(f: &Federation, call: &AgentCall) -> Result<()> {
+	let scope = TenancyScope::tenant(&call.tenant)?;
+	let mut attempt = 0;
+	loop {
+		let stopped = f
+			.store
+			.pool
+			.atomic(&scope, async |tx| {
+				stop_tasks(&mut *tx, &call.tenant, vec![call.task_id]).await
+			})
+			.await;
+		match stopped {
+			Err(error) if error.has_database_code("55P03") && attempt < STOP_ATTEMPTS => {
+				attempt += 1;
+				tokio::time::sleep(POLL).await;
+			}
+			stopped => {
+				f.notify.notify_waiters();
+				return stopped;
+			}
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use rstest::rstest;
+
+	fn input(
+		agent: Option<&str>,
+		policy: Option<&str>,
+		draft: Option<Value>,
+	) -> ScriptAgentCallInput {
+		ScriptAgentCallInput {
+			node: "default".into(),
+			agent: agent.map(str::to_owned),
+			policy_id: policy.map(str::to_owned),
+			reason: None,
+			draft: draft.map(Json),
+			title: "Review".into(),
+			prompt: "Review the invoice.".into(),
+			output_schema: None,
+			event_key: None,
+			thread_id: None,
+			idempotency_key: None,
+		}
+	}
+
+	#[rstest]
+	#[case::neither(None, None, None)]
+	#[case::both(Some("writer"), Some("drafts"), None)]
+	#[case::a_draft_for_a_registry_agent(Some("writer"), None, Some(json!({"instructions": "x"})))]
+	#[case::a_broken_draft(None, Some("drafts"), Some(json!({"tools": 1})))]
+	fn an_unclear_request_is_refused(
+		#[case] agent: Option<&str>,
+		#[case] policy: Option<&str>,
+		#[case] draft: Option<Value>,
+	) {
+		let scope = AppCallerScope::browser_session();
+		assert!(target(&scope, &input(agent, policy, draft)).is_err());
+	}
+
+	#[rstest]
+	fn only_the_same_policy_and_draft_share_a_digest() {
+		let scope = AppCallerScope::browser_session();
+		let digest = |policy, text: &str| match target(
+			&scope,
+			&input(None, Some(policy), Some(json!({"instructions": text}))),
+		) {
+			Ok(Target::Generated { digest, .. }) => digest.unwrap(),
+			_ => panic!("a draft for a policy is a Generated Agent"),
+		};
+		assert_eq!(digest("drafts", "Review."), digest("drafts", "Review."));
+		assert_ne!(digest("drafts", "Review."), digest("drafts", "Translate."));
+		assert_ne!(digest("drafts", "Review."), digest("other", "Review."));
+	}
+
+	#[rstest]
+	#[case("QUEUED", false)]
+	#[case("ACTIVE", false)]
+	#[case("FAILED", true)]
+	#[case("EXPIRED", true)]
+	fn a_wait_ends_when_no_agent_will_come(#[case] status: &str, #[case] ended: bool) {
+		assert_eq!(generation_ended(status), ended);
+	}
+}

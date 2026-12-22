@@ -43,8 +43,9 @@ struct Terminal {
 /// Whether another chain of the root person who generated the agent of the
 /// request `g` uses it (#1012 decision 49): an unfinished Run of the agent in
 /// any of that person's chains, or a Duty of theirs that names it and has not
-/// stopped for good (a paused one still counts, so resuming it works).
-const IN_USE: &str = "(EXISTS (SELECT 1 FROM task_executions u JOIN authorization_execution ue ON ue.run_id = u.id WHERE u.tenant = g.tenant AND u.agent_id = g.agent_id AND u.agent_version = g.agent_version AND u.phase NOT IN ('COMPLETED', 'FAILED', 'CANCELLED') AND ue.root_subject = g.root_subject AND u.task_id <> g.task_id) OR EXISTS (SELECT 1 FROM duties d WHERE d.tenant = g.tenant AND d.agent_id = g.agent_id AND d.agent_version = g.agent_version AND d.requester = g.root_subject AND (d.halt IS NULL OR d.halt IN ('paused', 'failures'))))";
+/// stopped for good (a paused one still counts, so resuming it works). An agent
+/// a script asked for stays until the script's own Task ends (#1657 d19).
+const IN_USE: &str = "(EXISTS (SELECT 1 FROM task_executions u JOIN authorization_execution ue ON ue.run_id = u.id WHERE u.tenant = g.tenant AND u.agent_id = g.agent_id AND u.agent_version = g.agent_version AND u.phase NOT IN ('COMPLETED', 'FAILED', 'CANCELLED') AND ue.root_subject = g.root_subject AND u.task_id <> g.task_id) OR EXISTS (SELECT 1 FROM duties d WHERE d.tenant = g.tenant AND d.agent_id = g.agent_id AND d.agent_version = g.agent_version AND d.requester = g.root_subject AND (d.halt IS NULL OR d.halt IN ('paused', 'failures'))) OR EXISTS (SELECT 1 FROM script_tool_agent_calls c JOIN tasks ct ON ct.id = c.caller_task_id WHERE c.tenant = g.tenant AND c.task_id = g.local_task_id AND ct.status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED', 'ABANDONED')))";
 struct Read {
 	runtime: Federation,
 	_visibility: VisibilityEpoch,
@@ -342,6 +343,13 @@ impl GenerationActivationScope for Activation {
 		.map_err(Into::into)
 	}
 	async fn delegate(&mut self, task: Uuid, agent: &EntityRef) -> aidash_application::Result<()> {
+		let tenant = self.access.identity.tenant.clone();
+		crate::apps::registry::repositories::script_tools::hold_wanted(
+			&mut **self.access.tx,
+			&tenant,
+			task,
+		)
+		.await?;
 		execution::delegate_in(&self.runtime, &mut self.access, task, agent).await?;
 		crate::authorization::execution::conductor::teams::generated(
 			&mut self.access,

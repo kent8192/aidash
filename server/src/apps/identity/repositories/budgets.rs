@@ -12,7 +12,7 @@ use reinhardt::query::{
 use uuid::Uuid;
 
 /// Spend that belongs to no Duty is filed under the nil UUID.
-const NO_DUTY: Uuid = Uuid::nil();
+pub(crate) const NO_DUTY: Uuid = Uuid::nil();
 
 /// One Budget as stored.
 #[derive(Debug, Clone)]

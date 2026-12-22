@@ -40,7 +40,7 @@ impl Attribution {
 		}
 	}
 
-	async fn for_run(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<Self> {
+	pub(crate) async fn for_run(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<Self> {
 		let row = native::query(
 			&Query::select()
 				.columns(["tenant", "node"].map(Alias::new))

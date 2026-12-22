@@ -11,9 +11,12 @@ use super::aidash_data::{
 	AppNotificationView, TypedPage,
 };
 use super::app_api_script::{
-	self, CancelEventResultObject, EmitEventResultObject, GenerateWithModelInput,
-	GenerateWithModelResultObject, ScriptAgentCallInput, ScriptAgentResultObject,
-	ScriptCallResultObject, ScriptToolInfoObject, WriteLogInput, WriteLogResultObject,
+	self,
+	agents::{ScriptAgentCallInput, ScriptAgentResultObject},
+	events::{CancelEventResultObject, EmitEventResultObject},
+	logs::{WriteLogInput, WriteLogResultObject},
+	model::{GenerateWithModelInput, GenerateWithModelResultObject},
+	tools::{ScriptCallResultObject, ScriptToolInfoObject},
 };
 use super::query_builder::AggregateRowResult;
 use super::repository::{
@@ -1817,7 +1820,7 @@ impl QueryRoot {
 		version: String,
 	) -> async_graphql::Result<ScriptToolInfoObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
-		app_api_script::script_tool(
+		app_api_script::tools::script_tool(
 			&gql.federation,
 			&gql.identity,
 			&gql.scope,
@@ -2218,10 +2221,9 @@ impl MutationRoot {
 		tool_ref: String,
 		input: Json<Value>,
 		idempotency_key: Option<String>,
-		#[graphql(default)] call_chain: Vec<String>,
 	) -> async_graphql::Result<ScriptCallResultObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
-		app_api_script::call_script_tool(
+		app_api_script::tools::call_script_tool(
 			&gql.federation,
 			&gql.identity,
 			&gql.scope,
@@ -2229,7 +2231,6 @@ impl MutationRoot {
 			&tool_ref,
 			input.0,
 			idempotency_key.as_deref(),
-			&call_chain,
 		)
 		.await
 		.map_err(app_api_script::gql_error)
@@ -2242,6 +2243,7 @@ impl MutationRoot {
 		topic: String,
 		payload: Json<Value>,
 		key: Option<String>,
+		idempotency_key: Option<String>,
 		deliver_at: Option<String>,
 	) -> async_graphql::Result<EmitEventResultObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
@@ -2257,15 +2259,18 @@ impl MutationRoot {
 			),
 			None => None,
 		};
-		app_api_script::emit_event(
+		app_api_script::events::emit_event(
 			&gql.federation,
 			&gql.identity,
 			&gql.scope,
 			&node,
-			&topic,
-			payload.0,
-			key.as_deref(),
-			deliver_at,
+			app_api_script::events::Emission {
+				topic,
+				payload: payload.0,
+				key,
+				idempotency_key,
+				deliver_at,
+			},
 		)
 		.await
 		.map_err(app_api_script::gql_error)
@@ -2279,7 +2284,7 @@ impl MutationRoot {
 		key: String,
 	) -> async_graphql::Result<CancelEventResultObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
-		app_api_script::cancel_event(
+		app_api_script::events::cancel_event(
 			&gql.federation,
 			&gql.identity,
 			&gql.scope,
@@ -2297,9 +2302,14 @@ impl MutationRoot {
 		input: GenerateWithModelInput,
 	) -> async_graphql::Result<GenerateWithModelResultObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
-		app_api_script::generate_with_model(&gql.federation, &gql.identity, &gql.scope, input)
-			.await
-			.map_err(app_api_script::gql_error)
+		app_api_script::model::generate_with_model(
+			&gql.federation,
+			&gql.identity,
+			&gql.scope,
+			input,
+		)
+		.await
+		.map_err(app_api_script::gql_error)
 	}
 
 	async fn start_agent(
@@ -2308,7 +2318,7 @@ impl MutationRoot {
 		input: ScriptAgentCallInput,
 	) -> async_graphql::Result<ScriptAgentResultObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
-		app_api_script::start_agent(&gql.federation, &gql.identity, &gql.scope, input)
+		app_api_script::agents::start_agent(&gql.federation, &gql.identity, &gql.scope, input)
 			.await
 			.map_err(app_api_script::gql_error)
 	}
@@ -2321,7 +2331,7 @@ impl MutationRoot {
 	) -> async_graphql::Result<ScriptAgentResultObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
 		let secs = timeout_secs.unwrap_or(600).clamp(1, 600) as u64;
-		app_api_script::run_agent(
+		app_api_script::agents::run_agent(
 			&gql.federation,
 			&gql.identity,
 			&gql.scope,
@@ -2338,7 +2348,7 @@ impl MutationRoot {
 		input: WriteLogInput,
 	) -> async_graphql::Result<WriteLogResultObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
-		app_api_script::write_log(&gql.federation, &gql.identity, &gql.scope, input)
+		app_api_script::logs::write_log(&gql.federation, &gql.identity, &gql.scope, input)
 			.await
 			.map_err(app_api_script::gql_error)
 	}
