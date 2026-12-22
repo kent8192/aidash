@@ -9701,6 +9701,7 @@ mod tests {
 			publisher: Uuid::from_u128(3),
 			sender: "agent:lead".into(),
 			request_id: None,
+			files: 0,
 		};
 		let pass = aidash_domain::topology::team::PassResult {
 			notices: Vec::new(),
