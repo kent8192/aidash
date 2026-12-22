@@ -1454,8 +1454,19 @@ mod tests {
 			let mut p = pod.clone();
 			p.metadata.uid = Some("00000000-0000-0000-0000-000000000099".into());
 			p.spec.get_or_insert_default().node_name = Some("test".into());
+			// The image source probe is a Pod that runs to its end.
+			let phase = if pod
+				.metadata
+				.name
+				.as_deref()
+				.is_some_and(|n| n.starts_with("aidash-image-probe-"))
+			{
+				"Succeeded"
+			} else {
+				"Running"
+			};
 			p.status = Some(serde_json::from_value(json!({
-				"phase": "Running",
+				"phase": phase,
 				"conditions": [{"type": "Ready", "status": "True"}],
 				"containerStatuses": [{
 					"name": "execution",
@@ -1523,7 +1534,8 @@ mod tests {
 					"freeze" => {
 						json!({"writer_frozen":true,"pod_uid":req["pod_uid"],"container_id":req["container_id"]})
 					}
-					"read" => json!({"data": STANDARD.encode(b"ok")}),
+					// Admission reads a tick count here and refuses anything else.
+					"read" => json!({"data": STANDARD.encode(b"1.0")}),
 					"terminate" => json!({"termination_confirmed":true}),
 					_ => json!({}),
 				}
@@ -1546,6 +1558,29 @@ mod tests {
 				})),
 			}
 		}
+	}
+
+	/// Wait until the worker reaches its hook. A worker that ends first never
+	/// will, and its sender stays in the static map, so both cases must fail here.
+	async fn entered(
+		signal: tokio::sync::oneshot::Receiver<()>,
+		worker: &mut tokio::task::JoinHandle<(StatusCode, V)>,
+	) {
+		tokio::time::timeout(Duration::from_secs(10), async {
+			tokio::select! {
+				reached = signal => reached.expect("worker dropped its hook"),
+				ended = worker => panic!("worker ended before its hook: {ended:?}"),
+			}
+		})
+		.await
+		.expect("worker never reached its hook");
+	}
+
+	async fn finished(worker: tokio::task::JoinHandle<(StatusCode, V)>) -> (StatusCode, V) {
+		tokio::time::timeout(Duration::from_secs(10), worker)
+			.await
+			.expect("worker did not finish")
+			.unwrap()
 	}
 
 	async fn response_json(resp: Response) -> (StatusCode, V) {
@@ -1578,6 +1613,10 @@ mod tests {
 			cfg,
 		));
 		controller.initialize().await.unwrap();
+		assert!(
+			controller.admitted(),
+			"the mock admission evidence was refused"
+		);
 
 		let op = Uuid::new_v4();
 		let payload = b"hello";
@@ -1602,13 +1641,13 @@ mod tests {
 			.insert(op, (entered_tx, release_rx));
 
 		let worker_ctrl = Arc::clone(&controller);
-		let worker = tokio::spawn(async move {
+		let mut worker = tokio::spawn(async move {
 			let resp = worker_ctrl.submit_isolated(body, None).await.unwrap();
 			response_json(resp).await
 		});
 
 		// Pause right after worker sampled `cancel == false`, before final isolated_lock.
-		entered_rx.await.unwrap();
+		entered(entered_rx, &mut worker).await;
 
 		// Complete cancellation while worker is paused.
 		let cancel_req = axum::http::Request::builder()
@@ -1632,7 +1671,7 @@ mod tests {
 
 		// Resume worker settlement: it must keep the confirmed receipt unchanged.
 		let _ = release_tx.send(());
-		let (worker_status, worker_receipt) = worker.await.unwrap();
+		let (worker_status, worker_receipt) = finished(worker).await;
 		assert_eq!(worker_status, StatusCode::OK);
 		assert_eq!(worker_receipt, cancel_receipt);
 
@@ -1672,6 +1711,10 @@ mod tests {
 			cfg,
 		));
 		controller.initialize().await.unwrap();
+		assert!(
+			controller.admitted(),
+			"the mock admission evidence was refused"
+		);
 
 		let op_a = Uuid::new_v4();
 		let payload_a = vec![b'X'; 8192];
@@ -1699,13 +1742,13 @@ mod tests {
 			.insert(op_a, (entered_tx, release_rx));
 
 		let ctrl_a = Arc::clone(&controller);
-		let worker_a = tokio::spawn(async move {
+		let mut worker_a = tokio::spawn(async move {
 			let resp = ctrl_a.submit_isolated(body_a, None).await.unwrap();
 			response_json(resp).await
 		});
 
 		// Wait until job A is parked in full-file digest verification outside isolated_lock.
-		entered_rx.await.unwrap();
+		entered(entered_rx, &mut worker_a).await;
 
 		// Unrelated job B can stage, cancel, and ACK while job A is verifying!
 		let op_b = Uuid::new_v4();
@@ -1793,7 +1836,7 @@ mod tests {
 
 		// Resume job A's verifier: it must NOT dispatch a Pod and must preserve the cancelled receipt.
 		let _ = release_tx.send(());
-		let (a_worker_status, a_worker) = worker_a.await.unwrap();
+		let (a_worker_status, a_worker) = finished(worker_a).await;
 		assert_eq!(a_worker_status, StatusCode::OK);
 		assert_eq!(a_worker, a_cancel);
 		assert!(

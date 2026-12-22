@@ -227,8 +227,14 @@ async fn server_requests() {
 	assert!(client.quiesce_layer(&binding).await.unwrap());
 	let mut archive = Vec::new();
 	for body in [
-		layer_snapshot(&CheckpointKey::Final(one), one, None::<Uuid>, None::<Uuid>),
-		stint_snapshot(id(12)),
+		layer_snapshot(
+			&CheckpointKey::Final(one),
+			Some(claim.as_str()),
+			one,
+			None::<Uuid>,
+			None::<Uuid>,
+		),
+		stint_snapshot(id(12), Some(claim.as_str())),
 	] {
 		let mut reader = client.snapshot_stream(&body, &binding).await.unwrap();
 		archive.clear();
