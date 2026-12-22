@@ -127,9 +127,14 @@ impl RunnerCapabilities {
 			.contains(&AcpProfileMode::EphemeralSnapshot)
 	}
 
-	/// Select the `profile_mode` to send for a job operation.
-	pub fn preferred_profile_mode(&self, operation: &str, gateway: bool) -> AcpProfileMode {
-		if operation != "authenticate" && self.supports_ephemeral_snapshot(gateway) {
+	/// Select the `profile_mode` to send for an ACP job request.
+	///
+	/// A snapshot is deleted with its Pod and never written back. Only a prompt
+	/// that starts a session can use one: signing in changes the master
+	/// credentials, and an earlier session exists only on the master profile.
+	pub fn preferred_profile_mode(&self, request: &Value, gateway: bool) -> AcpProfileMode {
+		let starts_session = request["operation"] == "prompt" && request["session"].is_null();
+		if starts_session && self.supports_ephemeral_snapshot(gateway) {
 			AcpProfileMode::EphemeralSnapshot
 		} else {
 			AcpProfileMode::MasterSerialized
@@ -510,15 +515,15 @@ mod tests {
 			}
 		}));
 		assert_eq!(
-			gateway_only.preferred_profile_mode("prompt", true),
+			gateway_only.preferred_profile_mode(&json!({"operation": "prompt"}), true),
 			AcpProfileMode::EphemeralSnapshot
 		);
 		assert_eq!(
-			gateway_only.preferred_profile_mode("prompt", false),
+			gateway_only.preferred_profile_mode(&json!({"operation": "prompt"}), false),
 			AcpProfileMode::MasterSerialized
 		);
 		assert_eq!(
-			gateway_only.preferred_profile_mode("authenticate", true),
+			gateway_only.preferred_profile_mode(&json!({"operation": "authenticate"}), true),
 			AcpProfileMode::MasterSerialized
 		);
 
@@ -532,16 +537,22 @@ mod tests {
 			}
 		}));
 		assert_eq!(
-			full.preferred_profile_mode("prompt", false),
+			full.preferred_profile_mode(&json!({"operation": "prompt", "session": null}), false),
 			AcpProfileMode::EphemeralSnapshot
 		);
-		assert_eq!(
-			full.preferred_profile_mode("recover_history", false),
-			AcpProfileMode::EphemeralSnapshot
-		);
-		assert_eq!(
-			full.preferred_profile_mode("authenticate", false),
-			AcpProfileMode::MasterSerialized
-		);
+		// These need the master profile even when the Runner offers snapshots.
+		for request in [
+			json!({"operation": "prompt", "session": "s-1"}),
+			json!({"operation": "recover_history", "session": "s-1"}),
+			json!({"operation": "authenticate"}),
+		] {
+			for gateway in [false, true] {
+				assert_eq!(
+					full.preferred_profile_mode(&request, gateway),
+					AcpProfileMode::MasterSerialized,
+					"{request}"
+				);
+			}
+		}
 	}
 }

@@ -9230,11 +9230,11 @@ mod tests {
 			gateway_ephemeral_profile: true,
 		};
 		assert_eq!(
-			caps_full.preferred_profile_mode("prompt", false),
+			caps_full.preferred_profile_mode(&json!({"operation": "prompt"}), false),
 			AcpProfileMode::EphemeralSnapshot
 		);
 		assert_eq!(
-			caps_full.preferred_profile_mode("authenticate", false),
+			caps_full.preferred_profile_mode(&json!({"operation": "authenticate"}), false),
 			AcpProfileMode::MasterSerialized
 		);
 

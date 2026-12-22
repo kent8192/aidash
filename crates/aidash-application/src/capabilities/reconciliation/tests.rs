@@ -1246,9 +1246,39 @@ async fn external_agent_negotiates_profile_mode_and_credential_generation_with_c
 
 #[rstest]
 #[tokio::test]
-async fn external_agent_replay_sends_ephemeral_snapshot_when_runner_supports_it(
-	repository: Repository,
-) {
+async fn a_continued_session_uses_the_master_profile(repository: Repository) {
+	use aidash_domain::external_agent::TOOL;
+	let id = Uuid::from_u128(1);
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.capabilities.external_agent = true;
+		trace.operation.kind = TOOL.into();
+		trace.operation.state = "submitted".into();
+		trace.operation.input = json!({
+			"profile_id": "person-hash",
+			"credential_generation": 1,
+			"job": {"harness": "codex", "request": {
+				"operation": "prompt", "text": "Work", "session": "sess-1"
+			}}
+		});
+		trace.operation.result = json!({"dispatch_pending": true, "runner_capabilities": {
+			"profile_modes": ["ephemeral_snapshot", "master_serialized"],
+			"snapshot_strategy": "csi_clone",
+			"structured_failures": true,
+			"credential_generation": true,
+			"gateway_ephemeral_profile": true,
+		}});
+		trace.observed = json!({"operation_id": id, "status": "accepted"});
+	}
+	run(&repository).await.unwrap();
+	let trace = repository.0.lock().unwrap();
+	assert_eq!(trace.bodies[0]["job"]["request"]["session"], "sess-1");
+	assert_eq!(trace.bodies[0]["profile_mode"], "master_serialized");
+}
+
+#[rstest]
+#[tokio::test]
+async fn external_agent_replay_reads_the_session_from_the_master_profile(repository: Repository) {
 	use aidash_domain::external_agent::TOOL;
 	let id = Uuid::from_u128(1);
 	let capabilities = json!({
@@ -1280,7 +1310,7 @@ async fn external_agent_replay_sends_ephemeral_snapshot_when_runner_supports_it(
 	run(&repository).await.unwrap();
 	let trace = repository.0.lock().unwrap();
 	assert_eq!(trace.bodies[0]["operation_id"], json!(replay_job));
-	assert_eq!(trace.bodies[0]["profile_mode"], "ephemeral_snapshot");
+	assert_eq!(trace.bodies[0]["profile_mode"], "master_serialized");
 	assert_eq!(trace.bodies[0]["credential_generation"], 9);
 }
 

@@ -851,8 +851,10 @@ pub(crate) async fn reconcile(
 				if let Some(capabilities) =
 					RunnerCapabilities::from_value(&expected.result["runner_capabilities"])
 				{
-					body["profile_mode"] =
-						json!(capabilities.preferred_profile_mode(op_name, has_gateway));
+					body["profile_mode"] = json!(
+						capabilities
+							.preferred_profile_mode(&expected.input["job"]["request"], has_gateway)
+					);
 					if capabilities.credential_generation
 						&& let Some(generation) = expected.input["credential_generation"].as_u64()
 					{

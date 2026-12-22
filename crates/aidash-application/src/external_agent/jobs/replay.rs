@@ -10,7 +10,8 @@ use crate::{
 	},
 };
 use aidash_domain::{
-	capabilities::operations::reconciliation::Snapshot, external_agent::JOBS_PATH,
+	capabilities::operations::reconciliation::Snapshot,
+	external_agent::{AcpProfileMode, JOBS_PATH},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -120,13 +121,12 @@ impl Replay {
 		} else {
 			// The original exchange was committed before retiring its receipt.
 			acknowledge(runner, expected.id).await?;
-			let has_gateway = gateway.is_some();
 			let mut body = json!({"operation_id":self.job_id,"profile_id":expected.input["profile_id"],
 				"job":{"harness":expected.input["job"]["harness"],"timeout_seconds":45,
 					"request":{"operation":"recover_history","session": self.session}}});
 			if let Some(capabilities) = &self.runner_capabilities {
-				body["profile_mode"] =
-					json!(capabilities.preferred_profile_mode("recover_history", has_gateway));
+				// The recorded session exists only on the master profile.
+				body["profile_mode"] = json!(AcpProfileMode::MasterSerialized);
 				if capabilities.credential_generation
 					&& let Some(generation) = expected.input["credential_generation"].as_u64()
 				{
