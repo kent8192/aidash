@@ -188,15 +188,6 @@ impl PostgresStore {
 		run_scoped(&self.pool, None, scope, native_db_error, work).await
 	}
 
-	async fn scoped_with<T>(
-		&self,
-		outside: &mut OutsideTx,
-		scope: &TenancyScope,
-		work: impl for<'t> AsyncFnOnce(&'t mut Transaction) -> Result<T>,
-	) -> Result<T> {
-		run_scoped(&self.pool, Some(outside), scope, native_db_error, work).await
-	}
-
 	/// Replace one trigger's secret on the transaction holding the trigger.
 	pub(crate) async fn replace_webhook(
 		&self,

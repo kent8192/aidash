@@ -4,6 +4,8 @@
 // generation, lease owner/expiry, dispatch phase, and intent version so HTTP
 // refreshes run with no open database transaction and expired dispatched claims
 // transition to `uncertain` instead of silently re-sending a rotating token.
+// `ending` leases the same row to a disconnect or a retirement, so no refresh
+// and no reconnection commits while its tokens are revoked and deleted.
 // Physical forced RLS policies require raw SQL because Reinhardt cannot
 // express forced row-level security.
 use reinhardt::db::migrations::prelude::*;
@@ -61,7 +63,7 @@ pub(super) fn migration() -> Migration {
 				},
 				Constraint::Check {
 					name: "plan_connection_refresh_claims_state".to_owned(),
-					expression: r#"provider = 'chatgpt' AND generation > 0 AND state IN ('idle','claimed','dispatched','uncertain') AND ((state = 'idle' AND owner_token IS NULL AND lease_until IS NULL AND base_revision IS NULL AND intent_version IS NULL) OR (state = 'claimed' AND owner_token IS NOT NULL AND lease_until IS NOT NULL AND base_revision IS NOT NULL AND base_revision > 0 AND intent_version IS NULL) OR (state = 'dispatched' AND owner_token IS NOT NULL AND lease_until IS NOT NULL AND base_revision IS NOT NULL AND base_revision > 0 AND intent_version IS NOT NULL) OR (state = 'uncertain' AND owner_token IS NULL AND lease_until IS NULL AND base_revision IS NOT NULL AND base_revision > 0))"#.to_owned(),
+					expression: r#"provider = 'chatgpt' AND generation > 0 AND state IN ('idle','claimed','dispatched','uncertain','ending') AND ((state = 'idle' AND owner_token IS NULL AND lease_until IS NULL AND base_revision IS NULL AND intent_version IS NULL) OR (state = 'claimed' AND owner_token IS NOT NULL AND lease_until IS NOT NULL AND base_revision IS NOT NULL AND base_revision > 0 AND intent_version IS NULL) OR (state = 'dispatched' AND owner_token IS NOT NULL AND lease_until IS NOT NULL AND base_revision IS NOT NULL AND base_revision > 0 AND intent_version IS NOT NULL) OR (state = 'uncertain' AND owner_token IS NULL AND lease_until IS NULL AND base_revision IS NOT NULL AND base_revision > 0) OR (state = 'ending' AND owner_token IS NOT NULL AND lease_until IS NOT NULL AND base_revision IS NOT NULL AND base_revision > 0))"#.to_owned(),
 				},
 			],
 			without_rowid: None,

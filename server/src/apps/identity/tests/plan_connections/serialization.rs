@@ -550,6 +550,112 @@ async fn stale_owner_and_generation_cannot_overwrite_rotated_credentials(
 	fixture.cleanup().await;
 }
 
+/// A disconnect holds the same durable claim: while its lease lasts no refresh
+/// starts and no reconnection commits, a retried disconnect joins it, and it
+/// deletes nothing once the connection moved on.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_disconnect_keeps_refreshes_and_reconnections_from_committing(
+	#[from(parts)] parts: Parts,
+	#[future(awt)]
+	#[from(plan_application)]
+	#[with(parts.clone())]
+	application: common::ApplicationFixture,
+) {
+	let fixture = Fixture::new(application, parts);
+	map(&fixture, "browser-a", "alice").await;
+	let oidc = start_oidc_fixture(|_, _| async {}).await;
+	let (service, repo, _) = postgres_service(&fixture.f, &oidc).await;
+	let row = connect_and_expire(&fixture, &oidc, &service).await;
+	let identity = identity_of(&fixture.f, "plan-connection-alice").await;
+	let generation = |snapshot: aidash_application::plan_connections::Snapshot| {
+		snapshot.claim.map_or(1, |claim| claim.generation())
+	};
+	let before = generation(repo.read_snapshot(&owner()).await.unwrap());
+	let mut renewed = row.clone();
+	renewed.revision += 1;
+
+	let ending = repo
+		.begin_disconnect(&owner(), row.revision)
+		.await
+		.unwrap()
+		.unwrap();
+	let retried = repo
+		.begin_disconnect(&owner(), row.revision)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(retried.claim, ending.claim);
+	assert_eq!(
+		repo.acquire_refresh_claim(
+			&owner(),
+			row.pin(),
+			row.revision,
+			Duration::seconds(REFRESH_LEASE_SECONDS),
+		)
+		.await
+		.unwrap(),
+		ClaimOutcome::Busy
+	);
+	// Neither a reconnection that saw the disconnect nor one that did not.
+	for seen in [before, ending.claim.generation] {
+		assert!(matches!(
+			repo.save_reconnected(
+				&owner(),
+				identity,
+				row.revision,
+				seen,
+				&renewed,
+				"plan_connection.reconnected",
+				"fixture",
+			)
+			.await,
+			Err(Error::Conflict(_))
+		));
+	}
+	repo.extend_ending(&owner(), ending.claim).await.unwrap();
+
+	// The disconnect failed and gave up. A reconnection that began before it
+	// may pin a version it deleted; one that begins now need not wait.
+	repo.release_ending(&owner(), ending.claim).await.unwrap();
+	assert_eq!(
+		claim_row(fixture.f.store.pool.fixture_driver(), row.id)
+			.await
+			.0,
+		"uncertain"
+	);
+	assert!(matches!(
+		repo.save_reconnected(
+			&owner(),
+			identity,
+			row.revision,
+			before,
+			&renewed,
+			"plan_connection.reconnected",
+			"fixture",
+		)
+		.await,
+		Err(Error::Conflict(_))
+	));
+	let after = generation(repo.read_snapshot(&owner()).await.unwrap());
+	repo.save_reconnected(
+		&owner(),
+		identity,
+		row.revision,
+		after,
+		&renewed,
+		"plan_connection.reconnected",
+		"fixture",
+	)
+	.await
+	.unwrap();
+	assert!(matches!(
+		repo.extend_ending(&owner(), ending.claim).await,
+		Err(Error::Conflict(_))
+	));
+	fixture.cleanup().await;
+}
+
 /// 4. During the OIDC HTTP refresh call, no database transaction is open,
 ///    row locks and advisory locks are released, and the `dispatched` claim is
 ///    already durably committed and visible from another PostgreSQL session.
@@ -662,11 +768,9 @@ async fn oidc_http_refresh_runs_with_no_open_database_transaction(
 	*conn_id_slot.lock().unwrap() = Some(row.id);
 	let pin = row.pin();
 
-	let token = aidash_server::database::provider_io::run_owner(
-		aidash_server::database::provider_io::run_root(async move |outside| {
-			service.bearer_with(outside, pin).await
-		}),
-	)
+	let token = aidash_server::database::run_owner(aidash_server::database::run_root(
+		async move |outside| service.bearer_with(outside, pin).await,
+	))
 	.await
 	.unwrap();
 	assert_eq!(token.expose_secret(), "fixture-access-rotated-1");

@@ -158,12 +158,13 @@ async fn concurrent_starts_compete_for_the_last_socket_and_a_capture_releases_it
 	assert_eq!(redirect(bind_on(sockets.clone(), 0).await).0, PASTE_PORT);
 	let key = key(Uuid::new_v4());
 	let id = hex_digest("s");
+	let (install_key, install_id) = (key.clone(), id.clone());
 	let installed = crate::database::provider_io::run_owner(
 		crate::database::provider_io::run_root(async move |outside| {
 			install(
 				outside,
-				key.clone(),
-				id.clone(),
+				install_key,
+				install_id,
 				Some(bound),
 				Instant::now() + Duration::from_secs(900),
 				ORIGIN.into(),

@@ -20,8 +20,8 @@ use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_application::{
 	Error, OutsideTx, Result,
 	plan_connections::{
-		ClaimOutcome, CommitRefreshOutcome, Owner, RefreshClaim, RefreshClaimState, Repository,
-		Snapshot, StateUpdate,
+		self as plans, ClaimOutcome, CommitRefreshOutcome, Ending, Owner, REFRESH_LEASE_SECONDS,
+		RefreshClaim, RefreshClaimState, Repository, Snapshot, StateUpdate,
 	},
 };
 use aidash_domain::plan_connections::{self as domain, MappedIdentity, Pin, PlanConnection};
@@ -47,6 +47,7 @@ const CLAIM_IDLE: &str = "idle";
 const CLAIM_CLAIMED: &str = "claimed";
 const CLAIM_DISPATCHED: &str = "dispatched";
 const CLAIM_UNCERTAIN: &str = "uncertain";
+const CLAIM_ENDING: &str = "ending";
 
 #[derive(Clone)]
 pub struct NativeRepository {
@@ -277,6 +278,16 @@ fn claim_state_from_row(row: ClaimRecord) -> Result<RefreshClaimState> {
 			base_revision: row.base_revision.ok_or_else(invalid)?,
 			intent_version: row.intent_version,
 		}),
+		CLAIM_ENDING => Ok(RefreshClaimState::Ending {
+			claim: RefreshClaim {
+				connection: row.plan_connection_id,
+				owner: row.owner_token.ok_or_else(invalid)?,
+				generation: row.generation,
+				base_revision: row.base_revision.ok_or_else(invalid)?,
+			},
+			lease_until: row.lease_until.ok_or_else(invalid)?,
+			intent_version: row.intent_version,
+		}),
 		_ => Err(invalid()),
 	}
 }
@@ -293,11 +304,14 @@ async fn read_claim(
 		.pop())
 }
 
+/// Locks the refresh claim of `row`, creating it when missing, and returns it
+/// with the database time read after the lock was granted: a lease that ran out
+/// while this transaction waited for the row is expired, not live.
 async fn ensure_claim_for_update(
 	tx: &mut dyn TransactionExecutor,
 	row: &PlanConnection,
-	now: DateTime<Utc>,
-) -> Result<ClaimRecord> {
+) -> Result<(ClaimRecord, DateTime<Utc>)> {
+	let created_at = database_time(tx).await?;
 	let (sql, values) = Query::insert()
 		.into_table(Alias::new(ClaimRecord::table_name()))
 		.columns(
@@ -319,7 +333,7 @@ async fn ensure_claim_for_update(
 			IntoValue::into_value(row.provider.id()),
 			IntoValue::into_value(CLAIM_IDLE),
 			IntoValue::into_value(1_i64),
-			IntoValue::into_value(now),
+			IntoValue::into_value(created_at),
 		])
 		.on_conflict(
 			OnConflict::column(Alias::new("plan_connection_id"))
@@ -330,14 +344,15 @@ async fn ensure_claim_for_update(
 	tx.execute(&sql, convert_values(values))
 		.await
 		.map_err(crate::Error::from)?;
-	ClaimRecord::objects()
+	let claim = ClaimRecord::objects()
 		.filter(ClaimRecord::field_plan_connection_id().eq(row.id))
 		.select_for_update()
 		.all_with_executor(tx)
 		.await
 		.map_err(framework)?
 		.pop()
-		.ok_or_else(|| Error::Internal("Plan Connection refresh claim row missing".into()))
+		.ok_or_else(|| Error::Internal("Plan Connection refresh claim row missing".into()))?;
+	Ok((claim, database_time(tx).await?))
 }
 
 async fn save_claim(tx: &mut dyn TransactionExecutor, claim: &ClaimRecord) -> Result<()> {
@@ -371,6 +386,50 @@ fn set_claim_uncertain(
 	claim.base_revision = Some(base_revision);
 	claim.intent_version = intent_version;
 	claim.updated_at = now;
+}
+
+/// Whether an unexpired lease of any phase holds the claim at `now`.
+fn claim_leased(claim: &ClaimRecord, now: DateTime<Utc>) -> bool {
+	matches!(
+		claim.state.as_str(),
+		CLAIM_CLAIMED | CLAIM_DISPATCHED | CLAIM_ENDING
+	) && claim.lease_until.is_some_and(|until| until > now)
+}
+
+fn ending_matches(claim: &ClaimRecord, expected: RefreshClaim) -> bool {
+	claim.state == CLAIM_ENDING
+		&& claim.owner_token == Some(expected.owner)
+		&& claim.generation == expected.generation
+		&& claim.base_revision == Some(expected.base_revision)
+}
+
+/// Takes the claim of `row` for ending the connection, whoever held it: a
+/// refresh still in flight can no longer commit, and no reconnection commits
+/// while the lease lasts. An ending already under way is joined, so a retried
+/// or concurrent disconnect never waits for the earlier one's lease.
+async fn take_ending(tx: &mut dyn TransactionExecutor, row: PlanConnection) -> Result<Ending> {
+	let (mut claim, now) = ensure_claim_for_update(tx, &row).await?;
+	let joined = claim.state == CLAIM_ENDING && claim.base_revision == Some(row.revision);
+	let (owner, generation) = match claim.owner_token.filter(|_| joined) {
+		Some(owner) => (owner, claim.generation),
+		None => (Uuid::new_v4(), next_generation(claim.generation)?),
+	};
+	claim.state = CLAIM_ENDING.to_owned();
+	claim.owner_token = Some(owner);
+	claim.generation = generation;
+	claim.base_revision = Some(row.revision);
+	claim.lease_until = Some(now + Duration::seconds(REFRESH_LEASE_SECONDS));
+	claim.updated_at = now;
+	save_claim(tx, &claim).await?;
+	Ok(Ending {
+		claim: RefreshClaim {
+			connection: row.id,
+			owner,
+			generation,
+			base_revision: row.revision,
+		},
+		row,
+	})
 }
 
 fn claim_matches_owned(row: &ClaimRecord, expected: RefreshClaim) -> bool {
@@ -513,7 +572,6 @@ impl NativeRepository {
 		let scope = validate_owner(owner)?;
 		run_scoped(&self.pool, outside, &scope, async |tx| {
 			lock_owner(tx.as_mut(), &owner.tenant, &owner.subject).await?;
-			let now = database_time(tx.as_mut()).await?;
 			let row = held_for_update(
 				tx.as_mut(),
 				&owner.tenant,
@@ -524,7 +582,7 @@ impl NativeRepository {
 			.filter(|row| row.holds(pin))
 			.ok_or(Error::Plan(domain::Failure::NotConnected))?;
 			if row.revision != expected_revision {
-				return Err(Error::Conflict("stale Plan Connection revision".into()));
+				return Ok(ClaimOutcome::Moved);
 			}
 			if row.state != domain::State::Active {
 				let failure = if row.state == domain::State::Ineligible {
@@ -534,7 +592,7 @@ impl NativeRepository {
 				};
 				return Err(Error::Plan(failure));
 			}
-			let mut claim = ensure_claim_for_update(tx.as_mut(), &row, now).await?;
+			let (mut claim, now) = ensure_claim_for_update(tx.as_mut(), &row).await?;
 			match claim.state.as_str() {
 				CLAIM_IDLE => {
 					let generation = next_generation(claim.generation)?;
@@ -555,12 +613,10 @@ impl NativeRepository {
 						base_revision: row.revision,
 					}))
 				}
-				CLAIM_CLAIMED | CLAIM_DISPATCHED
-					if claim.lease_until.is_some_and(|until| until > now) =>
-				{
+				CLAIM_CLAIMED | CLAIM_DISPATCHED | CLAIM_ENDING if claim_leased(&claim, now) => {
 					Ok(ClaimOutcome::Busy)
 				}
-				CLAIM_CLAIMED | CLAIM_DISPATCHED => {
+				CLAIM_CLAIMED | CLAIM_DISPATCHED | CLAIM_ENDING => {
 					// Never silently re-authorize a second refresh on an expired
 					// claim. Advance the fencing generation and enter `uncertain`.
 					let generation = next_generation(claim.generation)?;
@@ -604,7 +660,6 @@ impl NativeRepository {
 		let scope = validate_owner(owner)?;
 		run_scoped(&self.pool, outside, &scope, async |tx| {
 			lock_owner(tx.as_mut(), &owner.tenant, &owner.subject).await?;
-			let now = database_time(tx.as_mut()).await?;
 			let Some(row) = held_for_update(
 				tx.as_mut(),
 				&owner.tenant,
@@ -621,7 +676,7 @@ impl NativeRepository {
 			{
 				return Ok(false);
 			}
-			let mut claim = ensure_claim_for_update(tx.as_mut(), &row, now).await?;
+			let (mut claim, now) = ensure_claim_for_update(tx.as_mut(), &row).await?;
 			if claim.state != CLAIM_CLAIMED
 				|| claim.owner_token != Some(expected.owner)
 				|| claim.generation != expected.generation
@@ -662,7 +717,6 @@ impl NativeRepository {
 		}
 		run_scoped(&self.pool, outside, &scope, async |tx| {
 			lock_owner(tx.as_mut(), &owner.tenant, &owner.subject).await?;
-			let now = database_time(tx.as_mut()).await?;
 			let Some(current) = held_for_update(
 				tx.as_mut(),
 				&owner.tenant,
@@ -680,7 +734,7 @@ impl NativeRepository {
 			{
 				return Ok(CommitRefreshOutcome::Stale);
 			}
-			let mut claim = ensure_claim_for_update(tx.as_mut(), &current, now).await?;
+			let (mut claim, now) = ensure_claim_for_update(tx.as_mut(), &current).await?;
 			if claim.state != CLAIM_DISPATCHED
 				|| claim.owner_token != Some(expected.owner)
 				|| claim.generation != expected.generation
@@ -731,7 +785,6 @@ impl NativeRepository {
 		}
 		run_scoped(&self.pool, outside, &scope, async |tx| {
 			lock_owner(tx.as_mut(), &owner.tenant, &owner.subject).await?;
-			let now = database_time(tx.as_mut()).await?;
 			let Some(current) = held_for_update(
 				tx.as_mut(),
 				&owner.tenant,
@@ -748,7 +801,7 @@ impl NativeRepository {
 			{
 				return Ok(false);
 			}
-			let mut claim = ensure_claim_for_update(tx.as_mut(), &current, now).await?;
+			let (mut claim, now) = ensure_claim_for_update(tx.as_mut(), &current).await?;
 			if claim.state != CLAIM_IDLE && claim.state != CLAIM_UNCERTAIN {
 				return Ok(false);
 			}
@@ -789,7 +842,6 @@ impl NativeRepository {
 		}
 		run_scoped(&self.pool, outside, &scope, async |tx| {
 			lock_owner(tx.as_mut(), &owner.tenant, &owner.subject).await?;
-			let now = database_time(tx.as_mut()).await?;
 			let Some(current) = held_for_update(
 				tx.as_mut(),
 				&owner.tenant,
@@ -803,7 +855,7 @@ impl NativeRepository {
 			if current.revision != expected_revision {
 				return Ok(false);
 			}
-			let mut claim = ensure_claim_for_update(tx.as_mut(), &current, now).await?;
+			let (mut claim, now) = ensure_claim_for_update(tx.as_mut(), &current).await?;
 			let base_revision = match expected_claim {
 				Some(expected) => {
 					if current.id != expected.connection || !claim_matches_owned(&claim, expected) {
@@ -817,9 +869,7 @@ impl NativeRepository {
 					{
 						return Ok(false);
 					}
-					if (claim.state == CLAIM_CLAIMED || claim.state == CLAIM_DISPATCHED)
-						&& claim.lease_until.is_some_and(|until| until > now)
-					{
+					if claim_leased(&claim, now) {
 						return Ok(false);
 					}
 					claim.base_revision.unwrap_or(current.revision)
@@ -857,7 +907,6 @@ impl NativeRepository {
 		let scope = validate_owner(owner)?;
 		run_scoped(&self.pool, outside, &scope, async |tx| {
 			lock_owner(tx.as_mut(), &owner.tenant, &owner.subject).await?;
-			let now = database_time(tx.as_mut()).await?;
 			let Some(current) = held_for_update(
 				tx.as_mut(),
 				&owner.tenant,
@@ -871,7 +920,7 @@ impl NativeRepository {
 			if current.id != expected.connection {
 				return Ok(false);
 			}
-			let mut claim = ensure_claim_for_update(tx.as_mut(), &current, now).await?;
+			let (mut claim, now) = ensure_claim_for_update(tx.as_mut(), &current).await?;
 			if !claim_matches_owned(&claim, expected)
 				|| claim.intent_version != intent_version
 				|| claim.lease_until.is_none_or(|until| until <= now)
@@ -896,7 +945,6 @@ impl NativeRepository {
 		let scope = validate_owner(owner)?;
 		run_scoped(&self.pool, outside, &scope, async |tx| {
 			lock_owner(tx.as_mut(), &owner.tenant, &owner.subject).await?;
-			let now = database_time(tx.as_mut()).await?;
 			let Some(current) = held_for_update(
 				tx.as_mut(),
 				&owner.tenant,
@@ -910,7 +958,7 @@ impl NativeRepository {
 			if current.revision != expected_revision {
 				return Ok(false);
 			}
-			let mut claim = ensure_claim_for_update(tx.as_mut(), &current, now).await?;
+			let (mut claim, now) = ensure_claim_for_update(tx.as_mut(), &current).await?;
 			if claim.state != CLAIM_UNCERTAIN
 				|| claim.generation != expected_generation
 				|| claim.base_revision != Some(expected_revision)
@@ -943,7 +991,6 @@ impl NativeRepository {
 		}
 		run_scoped(&self.pool, outside, &scope, async |tx| {
 			lock_owner(tx.as_mut(), &owner.tenant, &owner.subject).await?;
-			let now = database_time(tx.as_mut()).await?;
 			let Some(current) = held_for_update(
 				tx.as_mut(),
 				&owner.tenant,
@@ -957,7 +1004,7 @@ impl NativeRepository {
 			if current.id != value.id || current.revision != expected_revision {
 				return Ok(false);
 			}
-			let mut claim = ensure_claim_for_update(tx.as_mut(), &current, now).await?;
+			let (mut claim, now) = ensure_claim_for_update(tx.as_mut(), &current).await?;
 			match expected_claim {
 				Some(expected) => {
 					if current.id != expected.connection
@@ -968,9 +1015,7 @@ impl NativeRepository {
 					}
 				}
 				None => {
-					if (claim.state == CLAIM_CLAIMED || claim.state == CLAIM_DISPATCHED)
-						&& claim.lease_until.is_some_and(|until| until > now)
-					{
+					if claim_leased(&claim, now) {
 						return Ok(false);
 					}
 				}
@@ -1100,6 +1145,7 @@ impl Repository for NativeRepository {
 		owner: &Owner,
 		expected_identity: Uuid,
 		expected_revision: i64,
+		expected_generation: i64,
 		value: &PlanConnection,
 		event: &'static str,
 		actor: &str,
@@ -1110,7 +1156,6 @@ impl Repository for NativeRepository {
 		}
 		run_scoped(&self.pool, None, &scope, async |tx| {
 			lock_owner(tx.as_mut(), &owner.tenant, &owner.subject).await?;
-			let now = database_time(tx.as_mut()).await?;
 			let mapped = mapped_identities(tx.as_mut(), &owner.tenant, &owner.subject).await?;
 			if domain::sole_identity(&mapped) != Some(expected_identity) {
 				return Err(Error::Conflict(
@@ -1143,7 +1188,13 @@ impl Repository for NativeRepository {
 						.into(),
 				));
 			}
-			let mut claim = ensure_claim_for_update(tx.as_mut(), &current, now).await?;
+			let (mut claim, now) = ensure_claim_for_update(tx.as_mut(), &current).await?;
+			let ending = claim.state == CLAIM_ENDING && claim_leased(&claim, now);
+			let ended = claim.generation != expected_generation
+				&& (claim.state == CLAIM_ENDING || claim.state == CLAIM_UNCERTAIN);
+			if ending || ended {
+				return Err(plans::being_disconnected());
+			}
 			let generation = next_generation(claim.generation)?;
 			Record::objects()
 				.save_with_executor(tx.as_mut(), &record(value)?)
@@ -1431,14 +1482,13 @@ impl Repository for NativeRepository {
 		&self,
 		owner: &Owner,
 		expected_revision: i64,
-	) -> Result<Option<PlanConnection>> {
+	) -> Result<Option<Ending>> {
 		let scope = validate_owner(owner)?;
 		// Acquire the in-process reservation lock before opening a DB
 		// transaction when cancelling pending attempts of a missing connection.
 		let reservation = loopback::lock_owner(owner).await;
 		let (found, deleted) = run_scoped(&self.pool, None, &scope, async |tx| {
 			lock_owner(tx.as_mut(), &owner.tenant, &owner.subject).await?;
-			let now = database_time(tx.as_mut()).await?;
 			let Some(row) = held_for_update(
 				tx.as_mut(),
 				&owner.tenant,
@@ -1454,12 +1504,7 @@ impl Repository for NativeRepository {
 			row.check_revision(expected_revision)?;
 			// Fence out any concurrent or in-flight refresh before calling
 			// revoke or destroying tokens, without advancing `row.revision`.
-			let mut claim = ensure_claim_for_update(tx.as_mut(), &row, now).await?;
-			let generation = next_generation(claim.generation)?;
-			let retained_intent = claim.intent_version.clone();
-			set_claim_uncertain(&mut claim, generation, row.revision, retained_intent, now);
-			save_claim(tx.as_mut(), &claim).await?;
-			Ok((Some(row), None))
+			Ok((Some(take_ending(tx.as_mut(), row).await?), None))
 		})
 		.await?;
 		if let Some(deleted) = deleted {
@@ -1469,15 +1514,10 @@ impl Repository for NativeRepository {
 		Ok(found)
 	}
 
-	async fn begin_retire(
-		&self,
-		owner: &Owner,
-		only_if_unmapped: bool,
-	) -> Result<Option<PlanConnection>> {
+	async fn begin_retire(&self, owner: &Owner, only_if_unmapped: bool) -> Result<Option<Ending>> {
 		let scope = validate_owner(owner)?;
 		run_scoped(&self.pool, None, &scope, async |tx| {
 			lock_owner(tx.as_mut(), &owner.tenant, &owner.subject).await?;
-			let now = database_time(tx.as_mut()).await?;
 			let Some(row) = held_for_update(
 				tx.as_mut(),
 				&owner.tenant,
@@ -1494,12 +1534,65 @@ impl Repository for NativeRepository {
 				) {
 				return Ok(None);
 			}
-			let mut claim = ensure_claim_for_update(tx.as_mut(), &row, now).await?;
+			Ok(Some(take_ending(tx.as_mut(), row).await?))
+		})
+		.await
+	}
+
+	async fn extend_ending(&self, owner: &Owner, expected: RefreshClaim) -> Result<()> {
+		let scope = validate_owner(owner)?;
+		run_scoped(&self.pool, None, &scope, async |tx| {
+			lock_owner(tx.as_mut(), &owner.tenant, &owner.subject).await?;
+			let current = held_for_update(
+				tx.as_mut(),
+				&owner.tenant,
+				&owner.subject,
+				Provider::Chatgpt,
+			)
+			.await?
+			.filter(|row| row.id == expected.connection)
+			.ok_or_else(|| Error::NotFound("Plan Connection not found".into()))?;
+			let (mut claim, now) = ensure_claim_for_update(tx.as_mut(), &current).await?;
+			if current.revision != expected.base_revision || !ending_matches(&claim, expected) {
+				return Err(Error::Conflict(
+					"the Plan Connection changed while it was being disconnected".into(),
+				));
+			}
+			claim.lease_until = Some(now + Duration::seconds(REFRESH_LEASE_SECONDS));
+			claim.updated_at = now;
+			save_claim(tx.as_mut(), &claim).await
+		})
+		.await
+	}
+
+	async fn release_ending(&self, owner: &Owner, expected: RefreshClaim) -> Result<()> {
+		let scope = validate_owner(owner)?;
+		run_scoped(&self.pool, None, &scope, async |tx| {
+			lock_owner(tx.as_mut(), &owner.tenant, &owner.subject).await?;
+			let Some(current) = held_for_update(
+				tx.as_mut(),
+				&owner.tenant,
+				&owner.subject,
+				Provider::Chatgpt,
+			)
+			.await?
+			.filter(|row| row.id == expected.connection) else {
+				return Ok(());
+			};
+			let (mut claim, now) = ensure_claim_for_update(tx.as_mut(), &current).await?;
+			if !ending_matches(&claim, expected) {
+				return Ok(());
+			}
 			let generation = next_generation(claim.generation)?;
 			let retained_intent = claim.intent_version.clone();
-			set_claim_uncertain(&mut claim, generation, row.revision, retained_intent, now);
-			save_claim(tx.as_mut(), &claim).await?;
-			Ok(Some(row))
+			set_claim_uncertain(
+				&mut claim,
+				generation,
+				current.revision,
+				retained_intent,
+				now,
+			);
+			save_claim(tx.as_mut(), &claim).await
 		})
 		.await
 	}

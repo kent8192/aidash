@@ -32,6 +32,8 @@ struct Data {
 	failing_commits: usize,
 	/// Commits that succeed before `failing_commits` take effect.
 	passing_commits: usize,
+	/// What another worker commits right after the next snapshot is read.
+	after_snapshot: Option<fn(&mut PlanConnection)>,
 }
 impl Data {
 	fn owned(&self, owner: &Owner, provider: Provider) -> Option<PlanConnection> {
@@ -45,13 +47,9 @@ impl Data {
 			.cloned()
 	}
 	fn claim_generation(&self, id: Uuid) -> i64 {
-		match self.claims.get(&id) {
-			Some(RefreshClaimState::Idle { generation })
-			| Some(RefreshClaimState::Uncertain { generation, .. }) => *generation,
-			Some(RefreshClaimState::Claimed { claim, .. })
-			| Some(RefreshClaimState::Dispatched { claim, .. }) => claim.generation,
-			None => 1,
-		}
+		self.claims
+			.get(&id)
+			.map_or(1, RefreshClaimState::generation)
 	}
 	fn claim_matches(&self, id: Uuid, expected: RefreshClaim) -> bool {
 		matches!(
@@ -62,12 +60,50 @@ impl Data {
 		)
 	}
 	fn claim_active(&self, id: Uuid, now: DateTime<Utc>) -> bool {
+		claim_is_active(self.claims.get(&id), now)
+	}
+	fn retained_intent(&self, id: Uuid) -> Option<String> {
+		match self.claims.get(&id) {
+			Some(RefreshClaimState::Dispatched { intent_version, .. }) => {
+				Some(intent_version.clone())
+			}
+			Some(
+				RefreshClaimState::Uncertain { intent_version, .. }
+				| RefreshClaimState::Ending { intent_version, .. },
+			) => intent_version.clone(),
+			_ => None,
+		}
+	}
+	fn ending_matches(&self, expected: RefreshClaim) -> bool {
 		matches!(
-			self.claims.get(&id),
-			Some(RefreshClaimState::Claimed { lease_until, .. })
-				| Some(RefreshClaimState::Dispatched { lease_until, .. })
-				if *lease_until > now
+			self.claims.get(&expected.connection),
+			Some(RefreshClaimState::Ending { claim, .. }) if *claim == expected
 		)
+	}
+	fn take_ending(&mut self, row: PlanConnection) -> Ending {
+		let claim = match self.claims.get(&row.id) {
+			Some(RefreshClaimState::Ending { claim, .. })
+				if claim.base_revision == row.revision =>
+			{
+				*claim
+			}
+			_ => RefreshClaim {
+				connection: row.id,
+				owner: Uuid::new_v4(),
+				generation: self.claim_generation(row.id) + 1,
+				base_revision: row.revision,
+			},
+		};
+		let intent_version = self.retained_intent(row.id);
+		self.claims.insert(
+			row.id,
+			RefreshClaimState::Ending {
+				claim,
+				lease_until: Utc::now() + Duration::seconds(REFRESH_LEASE_SECONDS),
+				intent_version,
+			},
+		);
+		Ending { row, claim }
 	}
 	fn check_commit(&mut self) -> Result<()> {
 		if self.passing_commits > 0 {
@@ -85,7 +121,8 @@ impl Data {
 		for state in self.claims.values_mut() {
 			match state {
 				RefreshClaimState::Claimed { lease_until, .. }
-				| RefreshClaimState::Dispatched { lease_until, .. } => {
+				| RefreshClaimState::Dispatched { lease_until, .. }
+				| RefreshClaimState::Ending { lease_until, .. } => {
 					*lease_until = past;
 				}
 				RefreshClaimState::Idle { .. } | RefreshClaimState::Uncertain { .. } => {}
@@ -106,11 +143,18 @@ impl Repo {
 #[async_trait]
 impl Repository for Repo {
 	async fn read_snapshot(&self, owner: &Owner) -> Result<Snapshot> {
-		let data = self.0.lock().await;
+		let mut data = self.0.lock().await;
 		let row = data.owned(owner, Provider::Chatgpt);
 		let claim = row
 			.as_ref()
 			.and_then(|row| data.claims.get(&row.id).cloned());
+		if let Some(row) = &row
+			&& let Some(commit) = data.after_snapshot.take()
+		{
+			let stored = data.rows.get_mut(&row.id).unwrap();
+			commit(stored);
+			stored.revision += 1;
+		}
 		Ok(Snapshot {
 			row,
 			mapped: data.mapped.clone(),
@@ -172,6 +216,7 @@ impl Repository for Repo {
 		owner: &Owner,
 		expected_identity: Uuid,
 		expected_revision: i64,
+		expected_generation: i64,
 		value: &PlanConnection,
 		event: &'static str,
 		_: &str,
@@ -197,6 +242,19 @@ impl Repository for Repo {
 				 disconnect this Plan Connection before connecting another account"
 					.into(),
 			));
+		}
+		let ending = matches!(
+			data.claims.get(&current.id),
+			Some(RefreshClaimState::Ending { .. })
+		);
+		let uncertain = matches!(
+			data.claims.get(&current.id),
+			Some(RefreshClaimState::Uncertain { .. })
+		);
+		if ending && data.claim_active(current.id, Utc::now())
+			|| (ending || uncertain) && data.claim_generation(current.id) != expected_generation
+		{
+			return Err(being_disconnected());
 		}
 		data.check_commit()?;
 		let next_gen = data.claim_generation(current.id) + 1;
@@ -244,7 +302,7 @@ impl Repository for Repo {
 			.filter(|row| row.holds(pin))
 			.ok_or(Error::Plan(Failure::NotConnected))?;
 		if row.revision != expected_revision {
-			return Err(Error::Conflict("stale Plan Connection revision".into()));
+			return Ok(ClaimOutcome::Moved);
 		}
 		let current = data
 			.claims
@@ -270,6 +328,7 @@ impl Repository for Repo {
 			}
 			RefreshClaimState::Claimed { lease_until, .. }
 			| RefreshClaimState::Dispatched { lease_until, .. }
+			| RefreshClaimState::Ending { lease_until, .. }
 				if lease_until > now =>
 			{
 				Ok(ClaimOutcome::Busy)
@@ -308,6 +367,26 @@ impl Repository for Repo {
 					generation,
 					base_revision: claim.base_revision,
 					intent_version: Some(intent_version),
+				})
+			}
+			RefreshClaimState::Ending {
+				claim,
+				intent_version,
+				..
+			} => {
+				let generation = claim.generation + 1;
+				data.claims.insert(
+					row.id,
+					RefreshClaimState::Uncertain {
+						generation,
+						base_revision: claim.base_revision,
+						intent_version: intent_version.clone(),
+					},
+				);
+				Ok(ClaimOutcome::Uncertain {
+					generation,
+					base_revision: claim.base_revision,
+					intent_version,
 				})
 			}
 			RefreshClaimState::Uncertain {
@@ -516,6 +595,11 @@ impl Repository for Repo {
 						..
 					}) => (claim.base_revision, Some(intent_version.clone())),
 					Some(RefreshClaimState::Claimed { claim, .. }) => (claim.base_revision, None),
+					Some(RefreshClaimState::Ending {
+						claim,
+						intent_version,
+						..
+					}) => (claim.base_revision, intent_version.clone()),
 					_ => (current.revision, None),
 				};
 				(cur_gen, base_revision, existing_intent)
@@ -656,36 +740,16 @@ impl Repository for Repo {
 		&self,
 		owner: &Owner,
 		expected_revision: i64,
-	) -> Result<Option<PlanConnection>> {
+	) -> Result<Option<Ending>> {
 		let mut data = self.0.lock().await;
 		let Some(row) = data.owned(owner, Provider::Chatgpt) else {
 			data.cancelled_attempts += 1;
 			return Ok(None);
 		};
 		row.check_revision(expected_revision)?;
-		let next_gen = data.claim_generation(row.id) + 1;
-		let retained_intent = match data.claims.get(&row.id) {
-			Some(RefreshClaimState::Dispatched { intent_version, .. }) => {
-				Some(intent_version.clone())
-			}
-			Some(RefreshClaimState::Uncertain { intent_version, .. }) => intent_version.clone(),
-			_ => None,
-		};
-		data.claims.insert(
-			row.id,
-			RefreshClaimState::Uncertain {
-				generation: next_gen,
-				base_revision: row.revision,
-				intent_version: retained_intent,
-			},
-		);
-		Ok(Some(row))
+		Ok(Some(data.take_ending(row)))
 	}
-	async fn begin_retire(
-		&self,
-		owner: &Owner,
-		only_if_unmapped: bool,
-	) -> Result<Option<PlanConnection>> {
+	async fn begin_retire(&self, owner: &Owner, only_if_unmapped: bool) -> Result<Option<Ending>> {
 		let mut data = self.0.lock().await;
 		let Some(row) = data.owned(owner, Provider::Chatgpt) else {
 			return Ok(None);
@@ -693,23 +757,34 @@ impl Repository for Repo {
 		if only_if_unmapped && row.owner_mapped(&data.mapped) {
 			return Ok(None);
 		}
-		let next_gen = data.claim_generation(row.id) + 1;
-		let retained_intent = match data.claims.get(&row.id) {
-			Some(RefreshClaimState::Dispatched { intent_version, .. }) => {
-				Some(intent_version.clone())
-			}
-			Some(RefreshClaimState::Uncertain { intent_version, .. }) => intent_version.clone(),
-			_ => None,
-		};
-		data.claims.insert(
-			row.id,
-			RefreshClaimState::Uncertain {
-				generation: next_gen,
-				base_revision: row.revision,
-				intent_version: retained_intent,
-			},
-		);
-		Ok(Some(row))
+		Ok(Some(data.take_ending(row)))
+	}
+	async fn extend_ending(&self, owner: &Owner, expected: RefreshClaim) -> Result<()> {
+		let mut data = self.0.lock().await;
+		let current = data
+			.owned(owner, Provider::Chatgpt)
+			.filter(|row| row.id == expected.connection)
+			.ok_or_else(|| Error::NotFound("Plan Connection not found".into()))?;
+		if current.revision != expected.base_revision || !data.ending_matches(expected) {
+			return Err(Error::Conflict("the Plan Connection changed".into()));
+		}
+		data.take_ending(current);
+		Ok(())
+	}
+	async fn release_ending(&self, _: &Owner, expected: RefreshClaim) -> Result<()> {
+		let mut data = self.0.lock().await;
+		if data.ending_matches(expected) {
+			let intent_version = data.retained_intent(expected.connection);
+			data.claims.insert(
+				expected.connection,
+				RefreshClaimState::Uncertain {
+					generation: expected.generation + 1,
+					base_revision: expected.base_revision,
+					intent_version,
+				},
+			);
+		}
+		Ok(())
 	}
 	async fn finish_disconnect(
 		&self,
@@ -905,6 +980,8 @@ struct FakeAuthorization {
 	models_ineligible: bool,
 	/// A reconnect that completes while the next revocation is in flight.
 	reconnect_during_revoke: StdMutex<Option<Repo>>,
+	/// Runs to its end while the next revocation is in flight.
+	during_revoke: StdMutex<Option<futures_util::future::BoxFuture<'static, ()>>>,
 	refresh: RefreshMode,
 	revoke_fails: bool,
 	calls: StdMutex<Calls>,
@@ -918,6 +995,7 @@ impl Default for FakeAuthorization {
 			models_reject: StdMutex::new(0),
 			models_ineligible: false,
 			reconnect_during_revoke: StdMutex::new(None),
+			during_revoke: StdMutex::new(None),
 			refresh: RefreshMode::Ok,
 			revoke_fails: false,
 			calls: StdMutex::new(Calls {
@@ -1005,6 +1083,10 @@ impl Authorization for FakeAuthorization {
 			let row = data.rows.values_mut().next().unwrap();
 			row.revision += 1;
 			row.pinned_version = Some(format!("{}/versions/99", row.secret_resource));
+		}
+		let during = self.during_revoke.lock().unwrap().take();
+		if let Some(during) = during {
+			during.await;
 		}
 		self.calls
 			.lock()
@@ -1445,6 +1527,18 @@ async fn rejected_refreshes_discard_tokens_and_ask_for_reconnection() {
 	connect(&fixture, None, Some("oaiapp_1")).await.unwrap();
 	set_row(&fixture, |row| row.access_expires_at = Utc::now()).await;
 	let pin = only_row(&fixture).await.pin();
+	// A reconnection stored its grant and has not committed its pin yet: the
+	// discard, which destroys before it commits, must leave that grant alone.
+	let connecting = Tokens::seal(&issued("access-2", "refresh-2", None));
+	fixture
+		.store
+		.add_version(
+			TENANT,
+			&only_row(&fixture).await.secret_resource,
+			&connecting,
+		)
+		.await
+		.unwrap();
 	assert!(matches!(
 		fixture.service.bearer(pin).await,
 		Err(Error::Plan(Failure::NeedsReconnection))
@@ -1452,7 +1546,10 @@ async fn rejected_refreshes_discard_tokens_and_ask_for_reconnection() {
 	let row = only_row(&fixture).await;
 	assert_eq!(row.state, State::NeedsReconnection);
 	assert!(row.pinned_version.is_none());
-	assert!(fixture.store.plaintexts().is_empty());
+	assert_eq!(
+		fixture.store.plaintexts(),
+		vec![connecting.expose_secret().to_owned()]
+	);
 	assert!(
 		fixture
 			.repo
@@ -1598,11 +1695,18 @@ async fn ineligible_plans_mark_the_connection_once() {
 	let fixture = fixture(1, FakeAuthorization::default());
 	connect(&fixture, None, Some("oaiapp_1")).await.unwrap();
 	let pin = only_row(&fixture).await.pin();
+	// A grant connected after the report was never reported.
+	fixture.repo.0.lock().await.after_snapshot =
+		Some(|row| row.connected_at += Duration::seconds(1));
+	fixture.service.mark_ineligible(pin).await.unwrap();
+	assert_eq!(only_row(&fixture).await.state, State::Active);
+	// A refresh of the reported grant commits first: the mark is retried.
+	fixture.repo.0.lock().await.after_snapshot = Some(|row| row.refreshed_at = Some(Utc::now()));
 	fixture.service.mark_ineligible(pin).await.unwrap();
 	fixture.service.mark_ineligible(pin).await.unwrap();
 	let row = only_row(&fixture).await;
 	assert_eq!(row.state, State::Ineligible);
-	assert_eq!(row.revision, 3);
+	assert_eq!(row.revision, 5);
 	let events = fixture.repo.0.lock().await.events.clone();
 	assert_eq!(
 		events
@@ -2086,14 +2190,16 @@ async fn recovery_after_partial_disconnect_keeps_revocation_unconfirmed(
 		fixture.service.bearer(pin).await,
 		Err(Error::Internal(_))
 	));
-	assert_eq!(fixture.store.plaintexts().len(), 4);
+	// The older unknown intent, the marker the reconnection kept for it, the
+	// reconnected pin, and the newer intent with its replacement.
+	assert_eq!(fixture.store.plaintexts().len(), 5);
 
-	// Pin-first cleanup destroys the reconnected pin and the older unknown
-	// intent, then fails with the matching newer intent/receipt still present.
+	// Pin-first cleanup destroys the reconnected pin and both records of the
+	// older unknown grant, then fails with the matching newer intent/receipt still present.
 	{
 		let mut faults = fixture.store.1.lock().unwrap();
 		faults.destroy = true;
-		faults.passing_destroys = 2;
+		faults.passing_destroys = 3;
 	}
 	assert!(matches!(
 		fixture
@@ -2178,6 +2284,101 @@ async fn failed_token_cleanup_keeps_the_connection_for_a_retry() {
 		.unwrap();
 	assert!(fixture.repo.0.lock().await.rows.is_empty());
 	assert_eq!(fixture.store.resources(), 0);
+}
+
+/// The grant a reconnection issues while the old one is being revoked is
+/// refused and revoked: the disconnect neither deletes it unrevoked nor leaves
+/// a connection whose tokens it deleted.
+#[rstest::rstest]
+#[case::completed(false)]
+#[case::interrupted(true)]
+#[tokio::test]
+async fn a_reconnection_during_a_disconnect_is_refused_and_revoked(#[case] interrupted: bool) {
+	let fixture = fixture(1, FakeAuthorization::default());
+	connect(&fixture, None, Some("oaiapp_1")).await.unwrap();
+	let authorization = Arc::new(FakeAuthorization::default());
+	let other = Fixture {
+		repo: fixture.repo.clone(),
+		store: fixture.store.clone(),
+		service: Service {
+			repository: Arc::new(fixture.repo.clone()),
+			store: Arc::new(fixture.store.clone()),
+			reader: Arc::new(fixture.store.clone()),
+			authorization: authorization.clone(),
+		},
+		authorization: authorization.clone(),
+	};
+	*fixture.authorization.during_revoke.lock().unwrap() = Some(Box::pin(async move {
+		assert!(matches!(
+			connect(&other, Some("oaiapp_1"), None).await,
+			Err(Error::Conflict(_))
+		));
+		assert_eq!(other.store.plaintexts().len(), 1);
+	}));
+	fixture.store.1.lock().unwrap().delete = interrupted;
+	let disconnected = fixture.service.disconnect(&owner(), 2, "alice").await;
+	assert_eq!(
+		authorization.calls.lock().unwrap().revoked,
+		vec!["refresh-1"]
+	);
+	assert!(fixture.store.plaintexts().is_empty());
+	if interrupted {
+		assert!(matches!(disconnected, Err(Error::Upstream(_))));
+		fixture.store.1.lock().unwrap().delete = false;
+		// An interrupted disconnect gives the connection up at once.
+		connect(&fixture, Some("oaiapp_1"), None).await.unwrap();
+		let pin = only_row(&fixture).await.pin();
+		assert_eq!(
+			fixture.service.bearer(pin).await.unwrap().expose_secret(),
+			"access-1"
+		);
+	} else {
+		assert!(disconnected.unwrap().revoked);
+		assert!(fixture.repo.0.lock().await.rows.is_empty());
+	}
+}
+
+/// A call that read the connection just before another worker's refresh
+/// committed serves the refreshed connection: it neither fails for good nor
+/// marks the renewed grant.
+#[rstest::rstest]
+#[case::before_its_own_claim(false)]
+#[case::while_reading_the_replaced_version(true)]
+#[tokio::test]
+async fn a_refresh_finished_by_another_worker_serves_this_call(#[case] replaced: bool) {
+	let fixture = fixture(1, FakeAuthorization::default());
+	connect(&fixture, None, Some("oaiapp_1")).await.unwrap();
+	let row = only_row(&fixture).await;
+	if replaced {
+		fixture
+			.store
+			.add_version(
+				TENANT,
+				&row.secret_resource,
+				&Tokens::seal(&issued("access-2", "refresh-2", None)),
+			)
+			.await
+			.unwrap();
+		fixture.store.1.lock().unwrap().read = Some((row.pinned_version.clone().unwrap(), true));
+		fixture.repo.0.lock().await.after_snapshot = Some(|row| {
+			row.pinned_version = Some(format!("{}/versions/2", row.secret_resource));
+		});
+	} else {
+		set_row(&fixture, |row| row.access_expires_at = Utc::now()).await;
+		fixture.repo.0.lock().await.after_snapshot =
+			Some(|row| row.access_expires_at = Utc::now() + Duration::hours(1));
+	}
+	assert_eq!(
+		fixture
+			.service
+			.bearer(row.pin())
+			.await
+			.unwrap()
+			.expose_secret(),
+		if replaced { "access-2" } else { "access-1" }
+	);
+	assert_eq!(fixture.authorization.calls.lock().unwrap().refreshes, 0);
+	assert_eq!(only_row(&fixture).await.state, State::Active);
 }
 
 /// A callback is bound to the attempt whose `state` it returns; another
