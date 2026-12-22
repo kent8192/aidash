@@ -191,6 +191,56 @@ fn authorized_resume_allows_prose_free_technical_failure_and_blocks_unrecorded_c
 	assert!(resume.reset_task_to_running());
 }
 
+/// The Home and the executing Node ask the same record the same question.
+#[rstest]
+#[case::outage(RunDisposition::Failed { failure: BoundaryFailure::Provider(ProviderFailureCode::ServiceUnavailable) }, Ok(()), Ok(()))]
+#[case::unusable_request(RunDisposition::Failed { failure: BoundaryFailure::Application(ApplicationFailureCode::InvalidRequest) }, Err(ResumeDenied::RequiresGoalChange), Ok(()))]
+#[case::unclassified(RunDisposition::Failed { failure: BoundaryFailure::Application(ApplicationFailureCode::Unclassified) }, Err(ResumeDenied::RequiresHumanIntervention), Err(ResumeDenied::RequiresHumanIntervention))]
+#[case::cancelled(RunDisposition::Cancelled { reason: CancelReason::RequesterCancelled }, Err(ResumeDenied::NeverRetryable), Err(ResumeDenied::NeverRetryable))]
+fn a_record_permits_a_resume_by_its_retry_class_once_its_calls_are_answered(
+	#[case] disposition: RunDisposition,
+	#[case] same_goal: Result<(), ResumeDenied>,
+	#[case] rewritten: Result<(), ResumeDenied>,
+) {
+	let run_id = Uuid::new_v4();
+	let attempt_id = AttemptId::for_run(run_id, 0);
+	let call = Uuid::new_v4();
+	let never = matches!(disposition, RunDisposition::Cancelled { .. });
+	let record = SettlementRecord::new(
+		SettlementId::for_attempt(attempt_id),
+		SettlementOutcome::RunAttempt {
+			task_id: Uuid::new_v4(),
+			run_id,
+			attempt_id,
+			disposition,
+		},
+		vec![],
+		vec![],
+		vec![UnrecordedCallRecord {
+			invocation_id: call,
+			tool: "http_post".into(),
+			moved_on: true,
+		}],
+		None,
+		Utc::now(),
+	)
+	.unwrap();
+	let answered = BTreeSet::from([call]);
+	assert_eq!(record.permits_resume(&answered, false), same_goal);
+	assert_eq!(record.permits_resume(&answered, true), rewritten);
+	// A rewritten Goal does not answer for a call, nor does another call.
+	for acknowledged in [BTreeSet::new(), BTreeSet::from([Uuid::new_v4()])] {
+		assert_eq!(
+			record.permits_resume(&acknowledged, true),
+			Err(if never {
+				ResumeDenied::NeverRetryable
+			} else {
+				ResumeDenied::UnacknowledgedExternalCalls
+			})
+		);
+	}
+}
+
 #[test]
 fn pre_start_termination_rejects_produced_deliverables_and_supports_abandoned() {
 	let task_id = Uuid::new_v4();

@@ -378,6 +378,7 @@ async fn queue_progress_and_report_separate_failed_fold_conflict_and_cancelled(
 				item: item_id.clone(),
 				task: tid,
 				budget_refused: false,
+				thread: None,
 			},
 		)
 		.await;
@@ -419,6 +420,7 @@ async fn queue_progress_and_report_separate_failed_fold_conflict_and_cancelled(
 			item: "item-5".into(),
 			task: fold_tid,
 			budget_refused: false,
+			thread: None,
 		},
 	)
 	.await;

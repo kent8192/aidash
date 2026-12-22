@@ -233,7 +233,18 @@ async fn record_in(
 	same_or_conflict(stored, record)
 }
 
-/// Settle one attempt of a Run whose rows a test already wrote as ended.
+/// Store the settlement of a Task whose rows a test already wrote as ended.
+#[cfg(test)]
+pub(crate) async fn seed_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	task: Uuid,
+	transition: &TerminalTransition,
+) -> Result<SettlementRecord> {
+	record_in(tx, tenant, task, transition).await
+}
+
+/// [`seed_in`] for one attempt of a Run.
 #[cfg(test)]
 pub(crate) async fn seed_run_attempt_in(
 	tx: &mut dyn TransactionExecutor,
@@ -258,7 +269,7 @@ pub(crate) async fn seed_run_attempt_in(
 		None,
 		Utc::now(),
 	)?)?;
-	record_in(tx, tenant, task, &transition).await
+	seed_in(tx, tenant, task, &transition).await
 }
 
 fn decoded(payload: Option<Value>) -> Result<Option<SettlementRecord>> {
