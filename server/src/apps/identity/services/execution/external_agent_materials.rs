@@ -25,7 +25,7 @@ const FILE_LIMIT: usize = 1024;
 pub(super) struct Root {
 	path: String,
 	/// The item declares this path as an input, so the seat never starts without it.
-	/// The Item Output Folder may still be absent, and plain words name no file.
+	/// The Item Output Folder may still be absent.
 	required: bool,
 }
 
@@ -74,9 +74,9 @@ pub(super) async fn plan(
 	}];
 	for input in &inputs {
 		match input {
-			// An input may be a path or plain words. Words name no file and stay in
-			// the instruction, which the seat gets in full.
-			QueueItemInputValue::Text(text) => roots.extend(input_root(text)),
+			// An input may be a file reference or plain words. Words stage nothing,
+			// also when a file has the same name. The seat gets them as text.
+			QueueItemInputValue::Text(text) => roots.extend(input_root(text)?),
 			QueueItemInputValue::Media(MediaSourceRef::Drive { node, path }) => {
 				let (_, entry) =
 					crate::apps::drives::tools::seat_file(store, access, run, node, path).await?;
@@ -183,12 +183,22 @@ fn work_path(text: &str) -> Option<String> {
 	(!path.is_empty() && validate_path(path).is_ok()).then(|| path.to_owned())
 }
 
-/// A declared input as a place to look for files, unless it can only be plain words.
-/// Text is surely a path when it names `/work`, ends like a folder, or is a file with
-/// an extension inside a folder. A single word may be either, so its absence is no error.
-fn input_root(text: &str) -> Option<Root> {
-	let path = work_path(text)?;
+/// The files a declared input names, or `None` when it is plain words. An explicit
+/// reference starts with `/work/` and may contain spaces. Without that prefix only a
+/// text without spaces counts, when it ends like a folder or is a file with an
+/// extension inside a folder.
+fn input_root(text: &str) -> Result<Option<Root>> {
 	let text = text.trim();
+	let explicit = text.starts_with("/work/") || text.starts_with("work/");
+	let Some(path) = work_path(text) else {
+		return if explicit {
+			Err(Error::Invalid(format!(
+				"The declared input {text} of this item is no path inside /work"
+			)))
+		} else {
+			Ok(None)
+		};
+	};
 	let file_in_folder = path
 		.rsplit_once('/')
 		.and_then(|(_, name)| name.rsplit_once('.'))
@@ -197,12 +207,12 @@ fn input_root(text: &str) -> Option<Root> {
 				&& extension.chars().all(|c| c.is_ascii_alphanumeric())
 				&& extension.chars().any(|c| c.is_ascii_alphabetic())
 		});
-	let required = !text.contains(char::is_whitespace)
-		&& (text.starts_with("/work/")
-			|| text.starts_with("work/")
-			|| text.ends_with('/')
-			|| file_in_folder);
-	Some(Root { path, required })
+	let names_files =
+		explicit || !text.contains(char::is_whitespace) && (text.ends_with('/') || file_in_folder);
+	Ok(names_files.then_some(Root {
+		path,
+		required: true,
+	}))
 }
 
 /// Every file at or below `root` in its current version. Nothing, if it is absent.
@@ -249,25 +259,19 @@ mod tests {
 	use std::collections::BTreeMap;
 
 	#[rstest]
-	#[case::named("/work/input.pdf", true)]
-	#[case::relative("inputs/page-1.png", true)]
-	#[case::folder("inputs/", true)]
-	#[case::with_a_space("/work/my input.pdf and more", false)]
-	#[case::word("Summarize", false)]
-	#[case::words("Compare a.md and b/c.md", false)]
-	#[case::choice("and/or", false)]
-	#[case::date("2026/12/23", false)]
-	fn a_missing_file_is_an_error_only_when_the_input_is_surely_a_path(
-		#[case] text: &str,
-		#[case] required: bool,
-	) {
-		let root = input_root(text).unwrap();
-		assert_eq!(root.required, required);
+	#[case::named("/work/input.pdf", "input.pdf")]
+	#[case::relative("inputs/page-1.png", "inputs/page-1.png")]
+	#[case::folder("inputs/", "inputs")]
+	#[case::with_a_space(" /work/my input.pdf", "my input.pdf")]
+	#[case::folder_with_a_space("work/my inputs/", "my inputs")]
+	fn a_file_reference_must_exist(#[case] text: &str, #[case] path: &str) {
+		let root = input_root(text).unwrap().unwrap();
+		assert_eq!(root.path, path);
 		let mut found = BTreeMap::new();
 		// A neighbour with the same prefix is not the declared input.
 		let near = format!("{}.old", root.path);
 		found.insert(near.clone(), file(&near));
-		assert_eq!(require(&root, &found).is_err(), required);
+		assert!(require(&root, &found).is_err());
 		found.insert(root.path.clone(), file(&root.path));
 		assert!(require(&root, &found).is_ok());
 		// The Item Output Folder is absent until somebody writes there.
@@ -276,6 +280,25 @@ mod tests {
 			required: false,
 		};
 		assert!(require(&output, &found).is_ok());
+	}
+
+	/// A file or folder with the same name must not reach the seat.
+	#[rstest]
+	#[case::word("Summarize")]
+	#[case::words("Compare a.md and b/c.md")]
+	#[case::file_name("README.md")]
+	#[case::choice("and/or")]
+	#[case::date("2026/12/23")]
+	#[case::elsewhere("/etc/passwd")]
+	fn plain_words_stage_no_file(#[case] text: &str) {
+		assert_eq!(input_root(text).unwrap(), None);
+	}
+
+	#[rstest]
+	#[case("/work/")]
+	#[case("/work/../secret")]
+	fn a_reference_that_leaves_the_scratch_space_is_refused(#[case] text: &str) {
+		assert!(input_root(text).is_err());
 	}
 
 	fn file(path: &str) -> ManifestFile {
