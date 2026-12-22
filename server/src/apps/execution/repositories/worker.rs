@@ -195,6 +195,7 @@ async fn start_stint(
 	token: Uuid,
 ) -> Result<Option<(Uuid, Vec<String>)>> {
 	use super::task_pods::stint;
+	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait as _, OnConflict, PostgresQueryBuilder, Query,
 		QueryStatementBuilder as _,
@@ -207,9 +208,7 @@ async fn start_stint(
 		.and_where(Expr::col("ended_at").is_null())
 		.to_owned();
 	let execution = Query::select()
-		.expr(Expr::value(Uuid::new_v4()))
 		.columns(["tenant", "id", "agent_id", "agent_version", "node"].map(Alias::new))
-		.expr(Expr::current_timestamp())
 		.column(Alias::new("lease_owner"))
 		.from(Alias::new("task_executions"))
 		.and_where(Expr::col("id").eq(Expr::value(run.id)))
@@ -219,33 +218,53 @@ async fn start_stint(
 		))
 		.and_where(Expr::col("control").eq("ACTIVE"))
 		.and_where(Expr::exists(open).not())
-		.lock(reinhardt::query::LockType::NoKeyUpdate)
 		.to_owned();
-	let insert = Query::insert()
-		.into_table(Alias::new("stints"))
-		.columns(
-			[
-				"id",
-				"tenant",
-				"run_id",
-				"agent_id",
-				"agent_version",
-				"node",
-				"started_at",
-				"lease_owner",
-			]
-			.map(Alias::new),
-		)
-		.from_subquery(execution)
-		.on_conflict(OnConflict::new().do_nothing().to_owned())
-		.to_string(PostgresQueryBuilder);
 	let store = &federation.store;
 	let opened = store
 		.pool
 		.atomic_with(outside, &claimed(), async |tx| {
-			crate::database::native::query(&insert)
-				.execute(&mut *tx)
-				.await?;
+			let locked = lock_order::query_optional(
+				&mut *tx,
+				LockResource::TaskExecutions,
+				vec![LockKey::Uuid(run.id)],
+				LockMode::NoKeyUpdate,
+				None,
+				execution,
+				None,
+			)
+			.await?;
+			if let Some(row) = locked {
+				let insert = Query::insert()
+					.into_table(Alias::new("stints"))
+					.columns(
+						[
+							"id",
+							"tenant",
+							"run_id",
+							"agent_id",
+							"agent_version",
+							"node",
+							"started_at",
+							"lease_owner",
+						]
+						.map(Alias::new),
+					)
+					.values_panic([
+						Expr::value(Uuid::new_v4()),
+						Expr::value(row.try_get::<String>("tenant")?),
+						Expr::value(row.try_get::<Uuid>("id")?),
+						Expr::value(row.try_get::<String>("agent_id")?),
+						Expr::value(row.try_get::<String>("agent_version")?),
+						Expr::value(row.try_get::<String>("node")?),
+						Expr::current_timestamp(),
+						Expr::value(row.try_get::<Uuid>("lease_owner")?),
+					])
+					.on_conflict(OnConflict::new().do_nothing().to_owned())
+					.to_string(PostgresQueryBuilder);
+				crate::database::native::query(&insert)
+					.execute(&mut *tx)
+					.await?;
+			}
 			crate::database::native::query_scalar::<Uuid>(
 				&Query::select()
 					.column("id")
@@ -693,6 +712,7 @@ const MEMORY: &str = "Native memory";
 pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 	match error {
 		NativeError::QueueLimit => ExecutionFailure::QueueLimit,
+		NativeError::LockOrderViolation => ExecutionFailure::Database(error.to_string()),
 		NativeError::Conflict(message) if message.starts_with("TASK_CAPACITY_EXHAUSTED:") => {
 			ExecutionFailure::TaskPodCapacityExhausted(message.clone())
 		}

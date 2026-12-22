@@ -7,6 +7,7 @@
 //! - the audit of the worker step, the work label of its transactions, and the
 //!   operation that names them in lock reports;
 //! - the lock limit of a sweep, so its child does not wait without one;
+//! - the deadline of a settlement attempt, so that no part of it outlives it;
 //! - the cover of the caller's distribution lock. Asking for the lock again
 //!   would queue behind a writer that waits for the caller.
 //!
@@ -17,7 +18,7 @@
 //!   each covers one read or one statement, not a child;
 //! - the epoch, the refusal note, the disposal hold and a caller's
 //!   restriction: `aidash_application::task_group` hands those on itself.
-use super::{contention, fair_share, labels, native::distribution, sweep};
+use super::{contention, fair_share, labels, leased_settlement, native::distribution, sweep};
 use std::{future::Future, pin::Pin};
 
 #[derive(Clone)]
@@ -27,6 +28,7 @@ pub(crate) struct CapturedTaskScope {
 	label: Option<&'static str>,
 	contention: Option<&'static str>,
 	bounded: bool,
+	settlement: Option<leased_settlement::SettlementDeadline>,
 	distribution: bool,
 }
 
@@ -39,6 +41,7 @@ impl CapturedTaskScope {
 			label: labels::capture(),
 			contention: contention::capture(),
 			bounded: sweep::active(),
+			settlement: leased_settlement::active(),
 			distribution: distribution::caller_holds(),
 		}
 	}
@@ -51,6 +54,9 @@ impl CapturedTaskScope {
 		}
 		if self.bounded {
 			work = Box::pin(sweep::bounded(work));
+		}
+		if let Some(deadline) = self.settlement {
+			work = Box::pin(leased_settlement::within(deadline, work));
 		}
 		if let Some(label) = self.label {
 			work = Box::pin(labels::work(label, work));
@@ -88,6 +94,7 @@ mod tests {
 				labels::capture(),
 				contention::capture(),
 				sweep::active(),
+				leased_settlement::active().map(|deadline| deadline.deadline()),
 				distribution::caller_holds(),
 			)
 		};
@@ -110,12 +117,19 @@ mod tests {
 			found
 		};
 
-		let work = contention::operation("sweep", sweep::bounded(distribution::covered(work)));
+		let settlement =
+			leased_settlement::SettlementDeadline::from_budget(std::time::Duration::from_secs(5));
+		let deadline = Some(settlement.deadline());
+		let work = leased_settlement::within(settlement, distribution::covered(work));
+		let work = contention::operation("sweep", sweep::bounded(work));
 		let found = labels::work("step", work).await;
-		assert_eq!(found, [(Some("step"), Some("sweep"), true, true); 6]);
+		assert_eq!(
+			found,
+			[(Some("step"), Some("sweep"), true, deadline, true); 6]
+		);
 		assert_eq!(
 			try_isolated_task(seen()).await.unwrap(),
-			(None, None, false, false)
+			(None, None, false, None, false)
 		);
 	}
 }

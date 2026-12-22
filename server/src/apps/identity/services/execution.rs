@@ -216,7 +216,20 @@ pub(crate) async fn access_for_run(
 	run: &crate::domain::RunMetadata,
 	durable_audit: bool,
 ) -> Result<Option<Access>> {
-	access_for_run_with_mode(store, run, RunAudit::of(durable_audit)).await
+	access_for_run_with_mode(store, run, RunAudit::of(durable_audit), None).await
+}
+
+/// [`access_for_run`] for a pass that writes the Card `root` next. The Card's
+/// head (1550) and Thread (1560) precede the Thread ownership row (1570) that
+/// checking the worker's authority locks, so the pass waits for the Card
+/// first. It must still find the Card open once it holds the authority.
+pub(super) async fn access_for_card_pass(
+	store: &Store,
+	run: &crate::domain::RunMetadata,
+	root: Uuid,
+	deadline: Option<tokio::time::Instant>,
+) -> Result<Option<Access>> {
+	access_for_run_with_mode(store, run, RunAudit::of(true), Some((root, deadline))).await
 }
 
 /// A recovery proof must be read-only before binding the worker, whose initial
@@ -225,7 +238,7 @@ pub(crate) async fn proof_for_run(
 	store: &Store,
 	run: &crate::domain::RunMetadata,
 ) -> Result<Option<Access>> {
-	access_for_run_with_mode(store, run, RunAudit::Proof).await
+	access_for_run_with_mode(store, run, RunAudit::Proof, None).await
 }
 
 /// When a Run's authority writes its audit.
@@ -251,6 +264,7 @@ async fn access_for_run_with_mode(
 	store: &Store,
 	run: &crate::domain::RunMetadata,
 	audit: RunAudit,
+	card: Option<(Uuid, Option<tokio::time::Instant>)>,
 ) -> Result<Option<Access>> {
 	let Some(grant) = grant(store, run).await? else {
 		return Ok(None);
@@ -264,6 +278,11 @@ async fn access_for_run_with_mode(
 	access.conductor_requests = store.conductor_requests.clone();
 	if audit == RunAudit::AtEnd {
 		access.defer_audit();
+	}
+	if let Some((root, deadline)) = card
+		&& let Err(error) = conductor::teams::prelock_root(&mut access, root, deadline).await
+	{
+		return Err(access.abandon(error).await);
 	}
 	let initial = grant.into();
 	let bound = aidash_application::authorization::execution::bind_worker(
@@ -533,22 +552,22 @@ pub(crate) async fn set_task_model(
 	task: Uuid,
 	selection: Option<&aidash_domain::TaskModel>,
 ) -> Result<()> {
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-	};
+	use reinhardt::query::{Alias, Expr, ExprTrait as _};
 	if let Some(selection) = selection {
-		crate::database::native::query(
-			&Query::update()
-				.table(Alias::new("tasks"))
-				.value_expr(
-					Alias::new("task_model"),
-					Expr::value(serde_json::to_value(selection)?),
-				)
-				.and_where(Expr::col("id").eq(Expr::value(task)))
-				.and_where(Expr::col("status").eq(Expr::value("OPEN")))
-				.to_string(PostgresQueryBuilder),
+		let value = serde_json::to_value(selection)?;
+		crate::database::lock_order::execute_update_for_mode(
+			&mut **access.tx,
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(task)],
+			crate::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value_expr(Alias::new("task_model"), Expr::value(value))
+					.and_where(Expr::col("id").eq(Expr::value(task)))
+					.and_where(Expr::col("status").eq(Expr::value("OPEN")));
+			},
 		)
-		.execute(&mut **access.tx)
 		.await?;
 	}
 	Ok(())
@@ -1177,8 +1196,8 @@ impl WorkerAuthority {
 						)
 						.await?;
 					}
-					let index = crate::apps::knowledge::models::SemanticIndexe::locked(
-						&mut **lease.tx(),
+					let index = crate::apps::knowledge::models::SemanticIndexe::locked_late(
+						lease.tx(),
 						run.thread_id,
 						false,
 					)

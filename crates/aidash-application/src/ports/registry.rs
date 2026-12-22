@@ -119,6 +119,12 @@ pub trait DefinitionWriter: DefinitionLookup {
 	/// build's (ADR 0202). Only startup seeding calls this. A writer that
 	/// serves Tenant registration keeps the default, which refuses: Tenant
 	/// entries stay immutable per version.
+	/// Called before `seed` locks `Registry` rows in ascending key order so a
+	/// carrying writer can take earlier locks (such as Node inventory) and
+	/// return any carry-source `(id, version)` keys to include in that sort.
+	async fn prepare_seed(&mut self, _entries: &[Entry]) -> Result<Vec<(String, String)>> {
+		Ok(Vec::new())
+	}
 	async fn replace_system_definition(&mut self, _entry: &Entry) -> Result<()> {
 		Err(crate::Error::Conflict(
 			"published versions are immutable; choose a new version".into(),

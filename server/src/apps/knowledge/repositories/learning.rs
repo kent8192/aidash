@@ -1,14 +1,15 @@
 //! Candidate extraction reads complete canonical records, never caller prose or UI previews.
 use super::{access::Lease, units};
-use crate::{Error, Result, database::native};
+use crate::database::lock_order::{self, GatewayLock, LockKey, LockMode, LockResource};
+use crate::database::native;
+use crate::{Error, Result};
 use aidash_application::ports::semantic::visibility::SemanticDisclosureScope;
 use aidash_domain::{
 	Run,
 	memory::{Bank, Bounds, Evidence},
 };
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait, LockType, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder,
+	Alias, ColumnRef, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde_json::{Value, json};
 
@@ -40,20 +41,28 @@ pub(crate) async fn offloaded_range(
 		.map_err(|_| Error::Invalid("Journal range exceeds storage bounds".into()))?;
 	let through = i64::try_from(*through_seq)
 		.map_err(|_| Error::Invalid("Journal range exceeds storage bounds".into()))?;
-	let events = native::query(
-		&Query::select()
-			.columns(["seq", "event"].map(Alias::new))
-			.from(Alias::new(
-				crate::apps::execution::repositories::context_journal::EVENTS,
-			))
-			.and_where(Expr::col("run_id").eq(Expr::value(*run_id)))
-			.and_where(Expr::col("seq").gte(Expr::value(from)))
-			.and_where(Expr::col("seq").lte(Expr::value(through)))
-			.order_by(Alias::new("seq"), Order::Asc)
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+	let mut events_query = Query::select();
+	events_query
+		.columns(["seq", "event"].map(Alias::new))
+		.from(Alias::new(
+			crate::apps::execution::repositories::context_journal::EVENTS,
+		))
+		.and_where(Expr::col("run_id").eq(Expr::value(*run_id)))
+		.and_where(Expr::col("seq").gte(Expr::value(from)))
+		.and_where(Expr::col("seq").lte(Expr::value(through)))
+		.order_by(Alias::new("seq"), Order::Asc);
+	let keys = vec![LockKey::Range(*run_id, from, through)];
+	let behavior = lock_order::late(lease.tx(), LockResource::RunContextEvents, &keys);
+	let events = lock_order::query_all(
+		lease.tx().as_mut(),
+		LockResource::RunContextEvents,
+		keys,
+		LockMode::Share,
+		behavior,
+		events_query,
+		None,
+		None,
 	)
-	.fetch_all(&mut **lease.tx())
 	.await?;
 	if through_seq
 		.checked_sub(*from_seq)
@@ -114,15 +123,42 @@ pub(crate) async fn input(
 			"learning requires complete Run evidence".into(),
 		));
 	};
-	let run: Run = crate::database::query_as(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("id").eq(Expr::value(*id)))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+	let mut run_query = Query::select();
+	run_query
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("task_executions"))
+		.and_where(Expr::col("id").eq(Expr::value(*id)));
+	// AuthorizationRunOutputs (1100) ranks before the Thread its bank belongs
+	// to, which every caller holds, so its rows are never waited for.
+	let keys = vec![LockKey::All];
+	let behavior = lock_order::late(lease.tx(), LockResource::AuthorizationRunOutputs, &keys);
+	let output_rows = lock_order::query_all(
+		lease.tx().as_mut(),
+		LockResource::AuthorizationRunOutputs,
+		keys,
+		LockMode::Share,
+		behavior,
+		Query::select()
+			.columns(["resource_kind", "resource_id"].map(Alias::new))
+			.from(Alias::new("authorization_run_outputs"))
+			.and_where(Expr::col("run_id").eq(Expr::value(*id)))
+			.order_by(Alias::new("resource_id"), Order::Asc)
+			.limit(bounds.max_graph_visits as u64 + 1)
+			.to_owned(),
+		None,
+		None,
 	)
-	.fetch_one(&mut **lease.tx())
+	.await?;
+	let keys = vec![LockKey::Uuid(*id)];
+	let behavior = lock_order::late(lease.tx(), LockResource::TaskExecutions, &keys);
+	let run: Run = lock_order::queries::query_one_record(
+		lease.tx().as_mut(),
+		LockResource::TaskExecutions,
+		keys,
+		LockMode::Share,
+		behavior,
+		run_query,
+	)
 	.await?;
 	if run.home_node != bank.home {
 		return Err(Error::Forbidden);
@@ -146,28 +182,17 @@ pub(crate) async fn input(
 	}
 	remaining -= tasks.len();
 	journal.insert("observed_tasks".into(), serde_json::to_value(tasks)?);
-	// Counts are shared across collections. No collection can silently truncate.
-	for (table, order, columns) in [
-		(
-			"invocations",
-			"created_at",
-			vec![
-				"idempotency_key",
-				"tool",
-				"input",
-				"status",
-				"result",
-				"replay_safe",
-				"created_at",
-			],
-		),
+	// Counts are shared across collections.
+	let table_specs = [
 		(
 			"run_inputs",
+			LockResource::RunInputs,
 			"seq",
 			vec!["seq", "sender", "content", "message_id", "reference_only"],
 		),
 		(
 			"human_requests",
+			LockResource::HumanRequests,
 			"created_at",
 			vec![
 				"id",
@@ -179,31 +204,66 @@ pub(crate) async fn input(
 			],
 		),
 		(
-			"authorization_run_outputs",
-			"resource_id",
-			vec!["resource_kind", "resource_id"],
+			"invocations",
+			LockResource::Invocations,
+			"created_at",
+			vec![
+				"idempotency_key",
+				"tool",
+				"input",
+				"status",
+				"result",
+				"replay_safe",
+				"created_at",
+			],
 		),
-	] {
+	];
+	let mut fetched_rows = Vec::with_capacity(4);
+	for (table, resource, order, columns) in table_specs {
 		let mut query = Query::select();
 		query
 			.columns(columns.iter().map(|column| Alias::new(*column)))
 			.from(Alias::new(table))
 			.and_where(Expr::col("run_id").eq(Expr::value(*id)))
 			.order_by(Alias::new(order), Order::Asc)
-			.limit(remaining as u64 + 1)
-			.lock(LockType::Share);
+			.limit(remaining as u64 + 1);
 		if table == "run_inputs" {
 			query.and_where(Expr::col("seq").lte(run.observed_input_seq));
 		}
-		let rows = native::query(&query.to_string(PostgresQueryBuilder))
-			.fetch_all(&mut **lease.tx())
-			.await?;
+		let keys = vec![LockKey::All];
+		let behavior = lock_order::late(lease.tx(), resource, &keys);
+		let rows = lock_order::query_all(
+			lease.tx().as_mut(),
+			resource,
+			keys,
+			LockMode::Share,
+			behavior,
+			query,
+			None,
+			None,
+		)
+		.await?;
 		if rows.len() > remaining {
 			return Err(Error::Invalid(
 				"complete Run journal exceeds the learning record limit".into(),
 			));
 		}
 		remaining -= rows.len();
+		fetched_rows.push((table, columns, rows));
+	}
+	if output_rows.len() > remaining {
+		return Err(Error::Invalid(
+			"complete Run journal exceeds the learning record limit".into(),
+		));
+	}
+	fetched_rows.push((
+		"authorization_run_outputs",
+		vec!["resource_kind", "resource_id"],
+		output_rows,
+	));
+	// Resolve canonical message sources (Messages 1950) after table locks;
+	// check non-blocking if higher ranks are already held.
+	for (table, columns, rows) in fetched_rows {
 		let mut entries = Vec::with_capacity(rows.len());
 		for row in rows {
 			let mut entry = serde_json::Map::new();
@@ -310,16 +370,22 @@ pub(super) async fn require_deliverable_source(
 		}
 		return Ok(());
 	};
-	let record: Run = crate::database::query_as(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("id").eq(Expr::value(run)))
-			.and_where(Expr::col("thread_id").eq(Expr::value(message.thread_id)))
-			.lock(LockType::KeyShare)
-			.to_string(PostgresQueryBuilder),
+	let mut run_query = Query::select();
+	run_query
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("task_executions"))
+		.and_where(Expr::col("id").eq(Expr::value(run)))
+		.and_where(Expr::col("thread_id").eq(Expr::value(message.thread_id)));
+	let keys = vec![LockKey::Uuid(run)];
+	let behavior = lock_order::late(lease.tx(), LockResource::TaskExecutions, &keys);
+	let record: Run = lock_order::queries::query_optional_record(
+		lease.tx().as_mut(),
+		LockResource::TaskExecutions,
+		keys,
+		LockMode::KeyShare,
+		behavior,
+		run_query,
 	)
-	.fetch_optional(&mut **lease.tx())
 	.await?
 	.ok_or(Error::Forbidden)?;
 	visibility
@@ -408,24 +474,20 @@ pub(super) async fn human_response(
 	id: uuid::Uuid,
 	visibility: units::RunVisibility,
 ) -> Result<(aidash_domain::HumanRequest, String)> {
-	let record: aidash_domain::HumanRequest = crate::database::query_as(
-		&crate::database::gateway_locks::select(
-			lease.tx(),
-			Query::select()
-				.column(ColumnRef::Asterisk)
-				.from(Alias::new("human_requests"))
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
-				.to_owned(),
-			LockType::Share,
-			"public.aidash_lock_human_response(?, ?)",
-			vec![Expr::value(id).into(), Expr::value(thread).into()],
-		)
-		.await?
-		.to_string(PostgresQueryBuilder),
+	let mut hr_query = Query::select();
+	hr_query
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("human_requests"))
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.and_where(Expr::col("thread_id").eq(Expr::value(thread)));
+	let record: aidash_domain::HumanRequest = lock_order::queries::gateway_select_optional(
+		lease.tx(),
+		hr_query,
+		GatewayLock::HumanResponse { id, thread }.late(),
 	)
-	.fetch_optional(&mut **lease.tx())
 	.await?
+	.map(|row| <aidash_domain::HumanRequest as crate::database::Record>::decode(&row))
+	.transpose()?
 	.ok_or_else(|| Error::Conflict("memory response source removed".into()))?;
 	let person = record.answered_by.as_deref().ok_or(Error::Forbidden)?;
 	let run: Run = crate::database::query_as(
@@ -438,7 +500,7 @@ pub(super) async fn human_response(
 	)
 	.fetch_one(&mut **lease.tx())
 	.await?;
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.require_access()?;
 	if !crate::apps::identity::repositories::approval_preferences::is_person(
 		&access.snapshot.bundle,
 		person,
@@ -490,7 +552,7 @@ pub(super) async fn prepare_drive_file(
 	thread: uuid::Uuid,
 	proof: &aidash_domain::drive::FileEvidence,
 ) -> Result<(String, crate::apps::drives::models::File)> {
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.require_access()?;
 	let tenant = access.identity.tenant.clone();
 	let node = access.thread_node(thread).await?;
 	let (_, file) = crate::apps::drives::repository::memory_file(access, &node, proof).await?;
@@ -541,7 +603,7 @@ pub(super) async fn versioned_text(
 			{
 				return Err(Error::Conflict("memory message source changed".into()));
 			}
-			let access = disclosure.lease.access().ok_or(Error::Forbidden)?;
+			let access = disclosure.lease.require_access()?;
 			if message.run_id.is_some()
 				|| message.idempotency_key.as_deref()
 					== Some(format!("duty-mission:{}", message.thread_id).as_str())
@@ -627,7 +689,7 @@ pub(super) async fn versioned_text(
 		}
 
 		Evidence::DriveFile { file } => {
-			let access = lease.access().ok_or(Error::Forbidden)?;
+			let access = lease.require_access()?;
 			let node = access.thread_node(bank.thread).await?;
 			crate::apps::drives::repository::memory_file(access, &node, file).await?;
 			let prepared = prepared

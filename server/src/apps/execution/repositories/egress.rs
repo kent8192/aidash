@@ -940,14 +940,33 @@ impl ServiceMeter {
 				self.store
 					.pool
 					.scoped_with(outside, &scope, async |tx| {
-						let mut record = RequestRecord::objects()
-							.filter(RequestRecord::field_id().eq(self.request))
-							.select_for_update()
-							.all_with_executor(&mut **tx)
-							.await
-							.map_err(reinhardt::core::exception::Error::from)?
-							.pop()
-							.ok_or(Error::Forbidden)?;
+						use reinhardt::query::ExprTrait as _;
+						let mut query = reinhardt::query::Query::select();
+						query
+							.column(reinhardt::query::ColumnRef::Asterisk)
+							.from(reinhardt::query::Alias::new(RequestRecord::table_name()))
+							.and_where(
+								reinhardt::query::Expr::col("id")
+									.eq(reinhardt::query::Expr::value(self.request)),
+							);
+						let mut record = crate::database::lock_order::query_optional(
+							tx.as_mut(),
+							crate::database::lock_order::LockResource::EgressRequests,
+							vec![crate::database::lock_order::LockKey::Uuid(self.request)],
+							crate::database::lock_order::LockMode::Update,
+							None,
+							query,
+							None,
+						)
+						.await?
+						.map(|row| {
+							serde_json::from_value::<RequestRecord>(
+								reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner())
+									.data,
+							)
+						})
+						.transpose()?
+						.ok_or(Error::Forbidden)?;
 						let counter = match direction {
 							Direction::Sent => &mut record.sent_bytes,
 							Direction::Received => &mut record.received_bytes,
@@ -1035,13 +1054,32 @@ impl Meter for ServiceMeter {
 				self.store
 					.pool
 					.scoped_with(outside, &scope, async |tx| {
-						let Some(mut record) = RequestRecord::objects()
-							.filter(RequestRecord::field_id().eq(self.request))
-							.select_for_update()
-							.all_with_executor(&mut **tx)
-							.await
-							.map_err(reinhardt::core::exception::Error::from)?
-							.pop()
+						use reinhardt::query::ExprTrait as _;
+						let mut query = reinhardt::query::Query::select();
+						query
+							.column(reinhardt::query::ColumnRef::Asterisk)
+							.from(reinhardt::query::Alias::new(RequestRecord::table_name()))
+							.and_where(
+								reinhardt::query::Expr::col("id")
+									.eq(reinhardt::query::Expr::value(self.request)),
+							);
+						let Some(mut record) = crate::database::lock_order::query_optional(
+							tx.as_mut(),
+							crate::database::lock_order::LockResource::EgressRequests,
+							vec![crate::database::lock_order::LockKey::Uuid(self.request)],
+							crate::database::lock_order::LockMode::Update,
+							None,
+							query,
+							None,
+						)
+						.await?
+						.map(|row| {
+							serde_json::from_value::<RequestRecord>(
+								reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner())
+									.data,
+							)
+						})
+						.transpose()?
 						else {
 							return Ok(());
 						};

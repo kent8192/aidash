@@ -16,7 +16,10 @@ use crate::apps::identity::services::interaction;
 use crate::apps::workspaces::repositories::{
 	conducted, goals, lineage, topology::test_fixtures::FixtureEnv,
 };
-use crate::database::native::{self, Transaction};
+use crate::database::{
+	lock_order::{self, LockKey, LockMode, LockResource},
+	native::{self, Transaction},
+};
 use crate::domain::{NewTask, RecoveryState, RunState, Task, TaskStatus, TerminalState};
 use aidash_application::{
 	ports::settlement::{SettlementRepository as _, TerminalFence},
@@ -39,9 +42,7 @@ use aidash_domain::{
 };
 use chrono::{Duration, Utc};
 use reinhardt::db::orm::Model;
-use reinhardt::query::{
-	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder, UpdateStatement,
-};
+use reinhardt::query::{Alias, Expr, ExprTrait, Query, UpdateStatement};
 use rstest::rstest;
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -129,14 +130,28 @@ async fn insert_running_run(
 
 /// `task` as its Agent works on it.
 async fn start(store: &Store, task: Uuid, owner: &str) {
-	sqlx::query(
-		"UPDATE tasks SET status = 'RUNNING', owner = $1, revision = revision + 1 WHERE id = $2",
+	let mut tx = store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		LockResource::Tasks,
+		vec![LockKey::Uuid(task)],
+		LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("status"), "RUNNING")
+				.value(Alias::new("owner"), owner)
+				.value_expr(Alias::new("revision"), Expr::cust("revision + 1"))
+				.and_where(Expr::col("id").eq(Expr::value(task)));
+		},
 	)
-	.bind(owner)
-	.bind(task)
-	.execute(store.pool.fixture_driver())
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
 }
 
 /// A Task whose Run is under way with one call of a tool that is not
@@ -205,15 +220,20 @@ impl World {
 				.await
 				.unwrap()
 		);
-		let mut claim = Query::update();
-		claim
-			.table(Alias::new("task_executions"))
-			.value_expr(Alias::new("lease_owner"), Expr::value(self.worker))
-			.and_where(Expr::col("id").eq(Expr::value(self.run)));
-		native::query(&claim.to_string(PostgresQueryBuilder))
-			.execute(&mut *tx)
-			.await
-			.unwrap();
+		lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			LockResource::TaskExecutions,
+			vec![LockKey::Uuid(self.run)],
+			LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value_expr(Alias::new("lease_owner"), Expr::value(self.worker))
+					.and_where(Expr::col("id").eq(Expr::value(self.run)));
+			},
+		)
+		.await
+		.unwrap();
 		tx.commit().await.unwrap();
 	}
 	fn call_key(&self) -> String {
@@ -1596,12 +1616,28 @@ async fn a_receiving_cards_root_task_settles_apart_from_the_homes_attempt(
 		.create_with_conn(&mut db, &record)
 		.await
 		.unwrap();
-	sqlx::query("UPDATE threads SET incoming_admission = $1 WHERE id = $2")
-		.bind(record.id)
-		.bind(card.id)
-		.execute(store.pool.fixture_driver())
+	{
+		let mut tx = store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			LockResource::Threads,
+			vec![LockKey::Uuid(card.id)],
+			LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("incoming_admission"), record.id)
+					.and_where(Expr::col("id").eq(Expr::value(card.id)));
+			},
+		)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
+	}
 	let mut tx = store.pool.begin(&acme).await.unwrap();
 	let mut metadata = goals::locked_execution(tx.as_mut(), record.id)
 		.await
@@ -1797,7 +1833,6 @@ async fn a_stopped_attempt_names_its_calls_only_to_who_may_control_the_run(
 fn next_revision(task: Uuid) -> UpdateStatement {
 	let mut update = Query::update();
 	update
-		.table(Alias::new("tasks"))
 		.value_expr(
 			Alias::new("revision"),
 			Expr::col("revision").add(Expr::value(1_i64)),

@@ -8,7 +8,7 @@ use crate::database::native;
 use aidash_application::tenancy::TEST_FIXTURE;
 use aidash_domain::memory::Bounds;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use rstest::rstest;
 use uuid::Uuid;
@@ -64,15 +64,21 @@ async fn maintenance_leaves_its_due_time_when_the_settings_row_is_locked(
 	let at = before + chrono::Duration::days(1);
 	// A Run start's recheck holds the row for share until its transaction ends.
 	let mut reader = store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	native::query(
-		&Query::select()
-			.column(Alias::new("bank_id"))
-			.from(Alias::new("memory_bank_settings"))
-			.and_where(Expr::col("bank_id").eq(Expr::value(bank)))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+	let mut lock_query = Query::select();
+	lock_query
+		.column(Alias::new("bank_id"))
+		.from(Alias::new("memory_bank_settings"))
+		.and_where(Expr::col("bank_id").eq(Expr::value(bank)));
+	aidash_server::database::lock_order::query_all(
+		reader.as_mut(),
+		aidash_server::database::lock_order::LockResource::MemoryBankSettings,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(bank)],
+		aidash_server::database::lock_order::LockMode::Share,
+		None,
+		lock_query,
+		None,
+		None,
 	)
-	.fetch_all(&mut *reader)
 	.await
 	.unwrap();
 	// Act: a waiting writer would never return while the reader is open.

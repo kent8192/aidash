@@ -977,13 +977,20 @@ impl Gateway {
 					let now = Utc::now();
 					// A stop the gateway decides is committed before the request is refused:
 					// returning the refusal as an error would roll the stop back with it.
-					let row = CoreLivePreviews::objects()
-						.filter(CoreLivePreviews::field_id().eq(live_id))
-						.select_for_update()
-						.all_with_executor(&mut **access.tx)
-						.await
-						.map_err(reinhardt::core::exception::Error::from)?
-						.pop()
+					let row: CoreLivePreviews =
+						crate::database::lock_order::queries::query_optional_model(
+							&mut **access.tx,
+							crate::database::lock_order::LockResource::CoreLivePreviews,
+							vec![crate::database::lock_order::LockKey::Uuid(live_id)],
+							crate::database::lock_order::LockMode::Update,
+							None,
+							Query::select()
+								.column(reinhardt::query::ColumnRef::Asterisk)
+								.from(Alias::new(CoreLivePreviews::table_name()))
+								.and_where(Expr::col("id").eq(Expr::value(live_id)))
+								.to_owned(),
+						)
+						.await?
 						.ok_or(NativeError::Forbidden)?;
 					let mut live = super::live_previews::domain(row)?;
 					if !matches!(live.state, LiveState::Running | LiveState::Stale) {

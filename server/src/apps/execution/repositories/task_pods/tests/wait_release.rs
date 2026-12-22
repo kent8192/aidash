@@ -272,40 +272,43 @@ impl Rig {
 	) -> Uuid {
 		let run_id = Uuid::new_v4();
 		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
-		crate::database::native::query(
-			&Query::insert()
-				.into_table(Alias::new("task_executions"))
-				.columns([
-					Alias::new("id"),
-					Alias::new("tenant"),
-					Alias::new("task_id"),
-					Alias::new("thread_id"),
-					Alias::new("node"),
-					Alias::new("home_node"),
-					Alias::new("agent_id"),
-					Alias::new("agent_version"),
-					Alias::new("phase"),
-					Alias::new("control"),
-					Alias::new("pending"),
-					Alias::new("lease_owner"),
-				])
-				.values_panic([
-					Expr::value(run_id),
-					Expr::value("acme"),
-					Expr::value(task_id),
-					Expr::value(thread_id),
-					Expr::value(self.node.as_str()),
-					Expr::value(home_node),
-					Expr::value(agent_id),
-					Expr::value("1"),
-					Expr::value(phase),
-					Expr::value("ACTIVE"),
-					Expr::value(pending_for_phase(phase)),
-					Expr::value(lease_owner),
-				])
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_fresh_row(
+			&mut *tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			crate::database::lock_order::LockKey::Uuid(run_id),
+			None,
+			|insert| {
+				insert
+					.columns([
+						Alias::new("id"),
+						Alias::new("tenant"),
+						Alias::new("task_id"),
+						Alias::new("thread_id"),
+						Alias::new("node"),
+						Alias::new("home_node"),
+						Alias::new("agent_id"),
+						Alias::new("agent_version"),
+						Alias::new("phase"),
+						Alias::new("control"),
+						Alias::new("pending"),
+						Alias::new("lease_owner"),
+					])
+					.values_panic([
+						Expr::value(run_id),
+						Expr::value("acme"),
+						Expr::value(task_id),
+						Expr::value(thread_id),
+						Expr::value(self.node.as_str()),
+						Expr::value(home_node),
+						Expr::value(agent_id),
+						Expr::value("1"),
+						Expr::value(phase),
+						Expr::value("ACTIVE"),
+						Expr::value(pending_for_phase(phase)),
+						Expr::value(lease_owner),
+					]);
+			},
 		)
-		.execute(&mut *tx)
 		.await
 		.unwrap();
 		if let Some(owner) = lease_owner {
@@ -547,18 +550,20 @@ async fn waiting_release_skips_a_run_locked_by_a_worker(#[future] database: Data
 		.await;
 	rig.place_task(reader.id).await.expect("reader placed");
 	let mut worker = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	crate::database::native::query(
-		&Query::select()
+	crate::database::lock_order::query_one(
+		&mut *worker,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(run)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
 			.column("id")
 			.from("task_executions")
 			.and_where(Expr::col("id").eq(Expr::value(run)))
-			.lock(reinhardt::query::LockType::Update)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_optional(&mut *worker)
 	.await
-	.unwrap()
-	.expect("the worker holds the reader Run");
+	.unwrap();
 	let skipped = tokio::time::timeout(
 		std::time::Duration::from_secs(5),
 		release(&rig, reviewer.id, &rig.settings),
@@ -727,14 +732,18 @@ async fn nested_task_plan_card_notifies_root_conductor(#[future] database: Datab
 
 	let (plan_thread, subnode_thread) = {
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-		crate::database::native::query(
-			&Query::update()
-				.table("threads")
-				.value("conducted", true)
-				.and_where(Expr::col("id").eq(Expr::value(rig.thread_id)))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(rig.thread_id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("conducted", true)
+					.and_where(Expr::col("id").eq(Expr::value(rig.thread_id)));
+			},
 		)
-		.execute(&mut *tx)
 		.await
 		.unwrap();
 		let plan = rig
@@ -757,14 +766,18 @@ async fn nested_task_plan_card_notifies_root_conductor(#[future] database: Datab
 			.record_thread_tenant_in(&mut tx, plan.id, "acme", "alice")
 			.await
 			.unwrap();
-		crate::database::native::query(
-			&Query::update()
-				.table("threads")
-				.value("conducted", true)
-				.and_where(Expr::col("id").eq(Expr::value(plan.id)))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(plan.id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("conducted", true)
+					.and_where(Expr::col("id").eq(Expr::value(plan.id)));
+			},
 		)
-		.execute(&mut *tx)
 		.await
 		.unwrap();
 		let subnode = rig
@@ -995,14 +1008,18 @@ async fn cluster_wide_notify_respects_progressing_holders_in_other_spaces(
 	// cluster-wide wait has no progressing holder and notifies the Conductor.
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-		crate::database::native::query(
-			&Query::update()
-				.table("task_executions")
-				.value("control", "PAUSED")
-				.and_where(Expr::col("id").eq(Expr::value(other_run)))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(other_run)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("control", "PAUSED")
+					.and_where(Expr::col("id").eq(Expr::value(other_run)));
+			},
 		)
-		.execute(&mut *tx)
 		.await
 		.unwrap();
 		tx.commit().await.unwrap();
@@ -1131,14 +1148,18 @@ async fn maintain_skips_returned_and_backoff_waits_and_processes_active_waits(
 		)
 		.await
 		.unwrap();
-		crate::database::native::query(
-			&Query::update()
-				.table("tasks")
-				.value("status", "CANCELLED")
-				.and_where(Expr::col("id").eq(Expr::value(ended_waiter.id)))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(ended_waiter.id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("status", "CANCELLED")
+					.and_where(Expr::col("id").eq(Expr::value(ended_waiter.id)));
+			},
 		)
-		.execute(&mut *tx)
 		.await
 		.unwrap();
 		tx.commit().await.unwrap();
@@ -1307,26 +1328,34 @@ async fn reclaim_storage_stows_waiting_then_paused_holders_excluding_requester_a
 	}
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-		crate::database::native::query(
-			&Query::update()
-				.table("task_executions")
-				.value("control", "PAUSED")
-				.and_where(Expr::col("id").eq(Expr::value(paused_run)))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(paused_run)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("control", "PAUSED")
+					.and_where(Expr::col("id").eq(Expr::value(paused_run)));
+			},
 		)
-		.execute(&mut *tx)
 		.await
 		.unwrap();
 		// An ended Task's Layer is released by its own machine at the
 		// Task's stop time, never stowed for room.
-		crate::database::native::query(
-			&Query::update()
-				.table("tasks")
-				.value("status", "COMPLETED")
-				.and_where(Expr::col("id").eq(Expr::value(ended.id)))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(ended.id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("status", "COMPLETED")
+					.and_where(Expr::col("id").eq(Expr::value(ended.id)));
+			},
 		)
-		.execute(&mut *tx)
 		.await
 		.unwrap();
 		tx.commit().await.unwrap();
@@ -1388,27 +1417,38 @@ async fn reclaim_storage_skips_non_dependency_waits_paused_leases_and_live_proce
 	rig.live_preview(live_paused_run).await;
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-		crate::database::native::query(
-			&Query::update()
-				.table("task_executions")
-				.value("pending", pending_operation_state())
-				.and_where(Expr::col("id").eq(Expr::value(op_run)))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(op_run)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("pending", pending_operation_state())
+					.and_where(Expr::col("id").eq(Expr::value(op_run)));
+			},
 		)
-		.execute(&mut *tx)
 		.await
 		.unwrap();
-		crate::database::native::query(
-			&Query::update()
-				.table("task_executions")
-				.value("control", "PAUSED")
-				.and_where(
-					Expr::col("id")
-						.is_in([Expr::value(leased_paused_run), Expr::value(live_paused_run)]),
-				)
-				.to_string(PostgresQueryBuilder),
+		let paused_runs =
+			crate::database::lock_order::SortedIds::new([leased_paused_run, live_paused_run]);
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			paused_runs
+				.iter()
+				.copied()
+				.map(crate::database::lock_order::LockKey::Uuid)
+				.collect(),
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value("control", "PAUSED")
+					.and_where(Expr::col("id").is_in(paused_runs.iter().copied().map(Expr::value)));
+			},
 		)
-		.execute(&mut *tx)
 		.await
 		.unwrap();
 		tx.commit().await.unwrap();
@@ -1447,13 +1487,23 @@ async fn sweep_pressure_keeps_a_busy_reservation_and_stows_an_independent_holder
 	assert!(before.storage_bytes > 0);
 	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 	assert_eq!(
-		TaskPod::objects()
-			.filter(TaskPod::field_task_id().eq(Some(busy)))
-			.select_for_update()
-			.all_with_executor(&mut *holder)
-			.await
-			.unwrap()
-			.len(),
+		crate::database::lock_order::queries::query_all_models::<TaskPod>(
+			&mut *holder,
+			crate::database::lock_order::LockResource::ExecutionTaskPods,
+			vec![crate::database::lock_order::LockKey::All],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			reinhardt::query::Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(reinhardt::query::Alias::new(TaskPod::table_name()))
+				.and_where(reinhardt::query::Expr::col("task_id").eq(Expr::value(busy)))
+				.order_by("id", reinhardt::query::Order::Asc)
+				.to_owned(),
+			Some("id"),
+		)
+		.await
+		.unwrap()
+		.len(),
 		1
 	);
 	let attempt = || {

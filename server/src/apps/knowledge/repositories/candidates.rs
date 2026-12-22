@@ -1,11 +1,11 @@
 //! Candidates remain separate from admitted memory; human review shares unit CAS atomicity.
 use super::{access::Lease, native_memory as repository, units};
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::{Error, Result, database::native};
 use aidash_domain::memory::*;
 use chrono::Utc;
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait, LockType, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder,
+	Alias, ColumnRef, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use uuid::Uuid;
 
@@ -135,15 +135,22 @@ pub(crate) async fn propose(
 		return Err(Error::Invalid("learning needs a complete Run proof".into()));
 	};
 	let participant = bank.participant.ok_or(Error::Forbidden)?;
-	let binding = native::query(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("memory_run_bindings"))
-			.and_where(Expr::col("run_id").eq(Expr::value(*run_id)))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+	let mut binding_query = Query::select();
+	binding_query
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("memory_run_bindings"))
+		.and_where(Expr::col("run_id").eq(Expr::value(*run_id)));
+	let keys = vec![LockKey::Uuid(*run_id)];
+	let behavior = lock_order::late(lease.tx(), LockResource::MemoryRunBindings, &keys);
+	let binding = lock_order::query_optional(
+		lease.tx().as_mut(),
+		LockResource::MemoryRunBindings,
+		keys,
+		LockMode::Share,
+		behavior,
+		binding_query,
+		None,
 	)
-	.fetch_optional(&mut **lease.tx())
 	.await?
 	.ok_or(Error::Forbidden)?;
 	if binding.try_get::<Uuid>("participant_id")? != participant {
@@ -343,17 +350,17 @@ pub(crate) async fn review(
 		policy.retention.max_model_operations,
 	)
 	.await?;
-	let row = native::query(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("memory_candidates"))
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut **lease.tx())
-	.await?
-	.ok_or(Error::Forbidden)?;
+	let mut candidate_query = Query::select();
+	candidate_query
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("memory_candidates"))
+		.and_where(Expr::col("id").eq(Expr::value(id)));
+	// The row itself (2920) is taken after the Unit it becomes (2800), and
+	// compared with this read again before its disposition is written.
+	let row = native::query(&candidate_query.to_string(PostgresQueryBuilder))
+		.fetch_optional(&mut **lease.tx())
+		.await?
+		.ok_or(Error::Forbidden)?;
 	if row.try_get::<Uuid>("bank_id")? != bank_id {
 		return Err(Error::Forbidden);
 	}
@@ -427,6 +434,26 @@ pub(crate) async fn review(
 			.await?
 			.into_iter()
 			.next();
+	}
+	let keys = vec![LockKey::Uuid(id)];
+	let behavior = lock_order::late(lease.tx(), LockResource::MemoryCandidates, &keys);
+	let locked = lock_order::query_optional(
+		lease.tx().as_mut(),
+		LockResource::MemoryCandidates,
+		keys,
+		LockMode::Update,
+		behavior,
+		candidate_query,
+		None,
+	)
+	.await?
+	.ok_or(Error::Forbidden)?;
+	if locked.try_get::<i64>("revision")? != item.revision
+		|| locked.try_get::<String>("state")? != row.try_get::<String>("state")?
+	{
+		return Err(Error::Conflict(
+			"candidate revision or disposition changed".into(),
+		));
 	}
 	native::query(
 		&Query::update()

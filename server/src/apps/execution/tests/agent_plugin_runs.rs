@@ -1489,11 +1489,33 @@ async fn modern_inputs_release_the_lease_resume_serially_and_charge_each_samplin
 				.get_with_db(tx)
 				.await?;
 			record.phase = serde_json::from_value(json!(waiting.phase()))?;
-			record.pending = waiting.stored_pending().unwrap().into();
-			record.context = serde_json::to_value(&waiting.context)?.into();
-			record.lease_owner = None;
-			record.ledger_worker_ready = true;
-			RunRecord::objects().update_with_conn(tx, &record).await?;
+			let pending = waiting.stored_pending().unwrap();
+			let context = serde_json::to_value(&waiting.context)?;
+			aidash_server::database::lock_order::execute_update_for_mode(
+				tx,
+				aidash_server::database::lock_order::LockResource::TaskExecutions,
+				vec![aidash_server::database::lock_order::LockKey::Uuid(
+					record.id,
+				)],
+				aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value("phase", record.phase.as_str())
+						.value("pending", pending)
+						.value("context", context)
+						.value_expr(
+							reinhardt::query::Alias::new("lease_owner"),
+							reinhardt::query::Expr::null(),
+						)
+						.value("ledger_worker_ready", true)
+						.and_where(
+							reinhardt::query::Expr::col("id")
+								.eq(reinhardt::query::Expr::value(record.id)),
+						);
+				},
+			)
+			.await?;
 			{
 				use aidash_server::apps::execution::models::RunLease;
 				RunLease::objects()

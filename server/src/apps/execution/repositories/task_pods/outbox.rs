@@ -223,14 +223,19 @@ async fn lock_command(
 	tx: &mut dyn TransactionExecutor,
 	id: Uuid,
 ) -> Result<Option<TaskLayerCommand>> {
-	Ok(TaskLayerCommand::objects()
-		.filter(TaskLayerCommand::field_id().eq(id))
-		.select_for_update()
-		.nowait()
-		.all_with_executor(tx)
-		.await
-		.map_err(DbError::from)?
-		.pop())
+	crate::database::lock_order::queries::query_optional_model(
+		tx,
+		crate::database::lock_order::LockResource::ExecutionTaskLayerCommands,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(TaskLayerCommand::table_name()))
+			.and_where(reinhardt::query::Expr::col("id").eq(Expr::value(id)))
+			.to_owned(),
+	)
+	.await
 }
 
 /// A Pod stop advances the Task fence. A Stint can still be marked
@@ -442,6 +447,10 @@ async fn settle(store: &Store, row: &TaskLayerCommand, outcome: Outcome) -> Resu
 		materialize: false,
 	};
 	let mut tx = store.control_pool.begin(&scope()).await?;
+	if let Outcome::Answered(Some(Answer::Snapshot { reservations, .. })) = &outcome {
+		// Digests come before the command, the Space and the Layer (ADR 0256).
+		staging::lock(&mut tx, reservations).await?;
+	}
 	let Some(mut current) = owned(&mut *tx, row).await? else {
 		// A late answer must not complete another worker's delivery.
 		return Ok(settled);

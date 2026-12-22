@@ -16,6 +16,7 @@ use crate::{
 	},
 	authorization::{access::Access, identity::SubjectIdentity},
 	config::ScratchOperatorPolicy,
+	database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking},
 	store::Store,
 };
 use aidash_application::{
@@ -32,6 +33,7 @@ use aidash_application::{
 };
 use aidash_domain::{RunMetadata, scratch::ScratchSpace};
 use async_trait::async_trait;
+use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
 	Alias, Condition, Expr, ExprTrait as _, IntoIden as _, JoinType, Order, PostgresQueryBuilder,
 	Query, QueryStatementBuilder as _, SimpleExpr,
@@ -90,15 +92,11 @@ pub(crate) async fn has_prepared_command(
 /// Distinct from every other advisory lock namespace in the server.
 const RUN_REVOCATION_LOCK: i64 = 2_101_001;
 
-/// Take the lock `function` names on whether `run` is revoked, until the
-/// transaction ends. A Run without a revocation has no row to lock, so both
-/// sides take this lock: exclusively to revoke, shared by a transaction that
-/// commits work for the Run only while it is not revoked.
-async fn lock_revocation(
-	executor: impl crate::database::native::Executor,
-	function: &'static str,
-	run: Uuid,
-) -> NativeResult<()> {
+/// The lock on whether `run` is revoked, until the transaction ends. A Run
+/// without a revocation has no row to lock, so both sides take this lock:
+/// exclusively to revoke, shared by a transaction that commits work for the Run
+/// only while it is not revoked.
+fn revocation(run: Uuid) -> (LockResource, LockKey, Vec<SimpleExpr>) {
 	let key = SimpleExpr::FunctionCall(
 		"hashtextextended".into_iden(),
 		vec![
@@ -106,35 +104,32 @@ async fn lock_revocation(
 			Expr::value(RUN_REVOCATION_LOCK).into(),
 		],
 	);
-	crate::database::native::query(
-		&Query::select()
-			.expr(SimpleExpr::FunctionCall(function.into_iden(), vec![key]))
-			.to_string(PostgresQueryBuilder),
+	(
+		LockResource::AdvisoryRunRevocation,
+		LockKey::Uuid(run),
+		vec![key],
 	)
-	.execute(executor)
-	.await?;
-	Ok(())
 }
 
 /// Keep `run` from being revoked until the transaction ends. Read
 /// [`run_revoked`] after it: a revocation that committed first is seen then,
-/// and a later one waits.
-async fn hold_unrevoked(
-	executor: impl crate::database::native::Executor,
-	run: Uuid,
-) -> NativeResult<()> {
+/// and a later one waits. A caller that holds the Run already is refused
+/// instead of waiting for a revocation that is committing (ADR 0256).
+async fn hold_unrevoked(tx: &mut dyn TransactionExecutor, run: Uuid) -> NativeResult<()> {
+	let (resource, key, args) = revocation(run);
 	// lock-wait: a revocation holds it for one insert.
-	lock_revocation(executor, "pg_advisory_xact_lock_shared", run).await
+	lock_order::queries::advisory_xact_shared_late(tx, resource, key, args).await
 }
 
 /// Wait for every transaction that is committing work for `run`, before the
 /// revocation is recorded. Taken first in its transaction.
 pub(super) async fn lock_to_revoke(
-	executor: impl crate::database::native::Executor,
+	tx: &mut dyn TransactionExecutor,
 	run: Uuid,
 ) -> NativeResult<()> {
+	let (resource, key, args) = revocation(run);
 	// lock-wait: every shared holder keeps it for one short transaction.
-	lock_revocation(executor, "pg_advisory_xact_lock", run).await
+	lock_order::queries::advisory_xact(tx, resource, key, args).await
 }
 
 /// Whether the Read Recheck has marked this Run revoked (ADR 0136). A marked
@@ -325,21 +320,22 @@ impl RunAuthority {
 					.to_owned(),
 			));
 		}
-		let locked = held
-			.clone()
-			.lock(reinhardt::query::LockType::NoKeyUpdate)
-			.lock_behavior(reinhardt::query::LockBehavior::SkipLocked)
-			.to_string(PostgresQueryBuilder);
-		let held = held.to_string(PostgresQueryBuilder);
+		let read = held.to_string(PostgresQueryBuilder);
 		for _ in 0..LEASE_TRIES {
-			if crate::database::native::query_scalar::<Uuid>(&locked)
-				.scalar_optional(&mut **access.tx)
-				.await?
-				.is_some()
+			if lock_order::scalar_optional::<Uuid>(
+				&mut **access.tx,
+				LockResource::TaskExecutions,
+				vec![LockKey::Uuid(self.run.id)],
+				LockMode::NoKeyUpdate,
+				Some(NonBlocking::SkipLocked),
+				held.clone(),
+			)
+			.await?
+			.is_some()
 			{
 				return Ok(());
 			}
-			if crate::database::native::query_scalar::<Uuid>(&held)
+			if crate::database::native::query_scalar::<Uuid>(&read)
 				.scalar_optional(&mut **access.tx)
 				.await?
 				.is_none()
@@ -814,17 +810,22 @@ pub(crate) async fn browser_credential(
 	tenant: &str,
 	pod: &PodContext,
 	run: Uuid,
-) -> String {
+) -> NativeResult<String> {
 	let Ok(space) = pod.scratch_space_id().parse::<Uuid>() else {
-		return String::new();
+		return Ok(String::new());
 	};
 	let Ok(policy) = policy(store) else {
-		return String::new();
+		return Ok(String::new());
 	};
-	ScratchAuthority::new(store.clone(), policy)
+	match ScratchAuthority::new(store.clone(), policy)
 		.browser_credential(tenant, space, run)
 		.await
-		.unwrap_or_default()
+	{
+		Ok(credential) => Ok(credential),
+		// A transient refusal must let the browser retry with a credential.
+		Err(error) if error.is_transient_database() => Err(error),
+		Err(_) => Ok(String::new()),
+	}
 }
 
 /// Who has a Run's Task Pod placed.
@@ -1195,24 +1196,26 @@ pub(crate) async fn next_batch(store: &Store) -> NativeResult<Vec<Uuid>> {
 /// Serialize cancellation and revocation with publication of the send
 /// intent. A busy Run remains eligible on the next reconciliation pass.
 async fn active_command_run(
-	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	tx: &mut dyn TransactionExecutor,
 	op: &PodOperation,
 ) -> NativeResult<bool> {
 	// Before the Run row, as `RunAuthority::hold` takes them.
 	hold_unrevoked(&mut *tx, op.run_id).await?;
-	let active = crate::database::native::query_scalar::<Uuid>(
-		&Query::select()
+	let active = lock_order::scalar_optional::<Uuid>(
+		tx,
+		LockResource::TaskExecutions,
+		vec![LockKey::Uuid(op.run_id)],
+		LockMode::NoKeyUpdate,
+		Some(NonBlocking::SkipLocked),
+		Query::select()
 			.column("id")
 			.from("task_executions")
 			.and_where(Expr::col("id").eq(Expr::value(op.run_id)))
 			.and_where(Expr::col("tenant").eq(op.tenant.clone()))
 			.and_where(Expr::col("control").eq("ACTIVE"))
 			.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
-			.lock(reinhardt::query::LockType::NoKeyUpdate)
-			.lock_behavior(reinhardt::query::LockBehavior::SkipLocked)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.scalar_optional(&mut *tx)
 	.await?;
 	Ok(active.is_some() && !run_revoked(tx, &op.tenant, op.run_id).await?)
 }
@@ -1507,6 +1510,15 @@ impl Repository<'_> {
 			if !active_command_run(check.tx.as_mut(), op).await? {
 				return Ok(false);
 			}
+			// The first admission ended before the context and Runner calls. An
+			// older Run may have become eligible since, so take the shared
+			// boundary again in the transaction that records the send intent.
+			if let Some(wait) = placement::command_wait(&op.result)? {
+				let now = placement::clock(check.tx.as_mut()).await?;
+				if !placement::admit(check.tx.as_mut(), op.id, true, wait.space, now).await? {
+					return Ok(false);
+				}
+			}
 			crate::database::native::query(
 				&Query::select()
 					.expr(crate::database::scope::set_config(
@@ -1560,17 +1572,20 @@ impl Repository<'_> {
 					.from(Alias::new("core_operations"))
 					.and_where(Expr::col("id").eq(Expr::value(id)))
 					.and_where(Expr::col("state").eq(expected.to_owned()))
-					.and_where(Expr::cust(POD_ROWS))
-					.lock(reinhardt::query::LockType::NoKeyUpdate);
+					.and_where(Expr::cust(POD_ROWS));
 				// An empty `Condition::all()` renders as `AND  AND` (#1821), so the
 				// identity is added only when a caller attests to one.
 				if let Some(op) = observed {
 					prior_query.cond_where(placement::command_identity(op));
 				}
-				let prior: Option<Value> = crate::database::native::query_scalar(
-					&prior_query.to_string(PostgresQueryBuilder),
+				let prior: Option<Value> = lock_order::scalar_optional(
+					&mut **tx,
+					LockResource::CoreOperations,
+					vec![LockKey::Uuid(id)],
+					LockMode::NoKeyUpdate,
+					None,
+					prior_query,
 				)
-				.scalar_optional(&mut **tx)
 				.await?;
 				let Some(prior) = prior else {
 					return Ok(None);

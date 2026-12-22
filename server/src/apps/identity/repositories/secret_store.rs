@@ -19,8 +19,8 @@ use reinhardt::db::{
 	orm::{Model, execution::convert_values},
 };
 use reinhardt::query::{
-	Alias, Expr, IntoIden, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	SimpleExpr,
+	Alias, Expr, ExprTrait, IntoIden, OnConflict, PostgresQueryBuilder, Query,
+	QueryStatementBuilder, SimpleExpr,
 };
 use secrecy::{ExposeSecret, SecretString};
 use std::collections::BTreeMap;
@@ -114,19 +114,17 @@ async fn run_scoped<T, E: Send>(
 }
 
 async fn lock(tx: &mut dyn TransactionExecutor, identity: &str) -> Result<()> {
-	let (sql, values) = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			"pg_advisory_xact_lock".into_iden(),
-			vec![SimpleExpr::FunctionCall(
-				"hashtextextended".into_iden(),
-				vec![Expr::value(identity).into(), Expr::value(157001_i64).into()],
-			)],
-		))
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values))
-		.await
-		.map_err(db_error)?;
-	Ok(())
+	crate::database::lock_order::advisory_xact(
+		tx,
+		crate::database::lock_order::LockResource::AdvisorySecretStore,
+		crate::database::lock_order::LockKey::Text(identity.to_owned()),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![Expr::value(identity).into(), Expr::value(157001_i64).into()],
+		)],
+	)
+	.await
+	.map_err(native_db_error)
 }
 async fn delete_version(
 	tx: &mut dyn TransactionExecutor,
@@ -313,14 +311,22 @@ impl PostgresStore {
 		tenant: &str,
 		resource: &str,
 	) -> Result<Option<Resource>> {
-		let row = Resource::objects()
-			.filter(Resource::field_resource().eq(resource))
-			.select_for_update()
-			.all_with_executor(tx)
-			.await
-			.map_err(db_error)?
-			.into_iter()
-			.next();
+		let row = crate::database::lock_order::queries::query_optional_model::<Resource>(
+			tx,
+			crate::database::lock_order::LockResource::CredentialStoreResources,
+			vec![crate::database::lock_order::LockKey::Text(
+				resource.to_owned(),
+			)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(Alias::new(Resource::table_name()))
+				.and_where(Expr::col("resource").eq(Expr::value(resource)))
+				.to_owned(),
+		)
+		.await
+		.map_err(native_db_error)?;
 		if row.as_ref().is_some_and(|row| row.tenant != tenant) {
 			return Err(invalid("Secret Store Tenant mismatch"));
 		}
@@ -504,15 +510,28 @@ impl PostgresStore {
 	}
 	pub(crate) async fn remove_unavailable(&self, inventory: &RecoveryInventory) -> Result<()> {
 		self.scoped(&recovery(), async |tx| {
-			for (resource, version) in &inventory.versions {
-				let rows = Version::objects()
-					.filter(Version::field_resource().eq(resource))
-					.filter(Version::field_version().eq(*version))
-					.select_for_update()
-					.all_with_executor(tx.as_mut())
-					.await
-					.map_err(db_error)?;
-				if let Some(row) = rows.first()
+			let mut versions = inventory.versions.clone();
+			versions.sort();
+			versions.dedup();
+			for (resource, version) in &versions {
+				let row = crate::database::lock_order::queries::query_optional_model::<Version>(
+					tx.as_mut(),
+					crate::database::lock_order::LockResource::CredentialStoreVersions,
+					vec![crate::database::lock_order::LockKey::Text(format!(
+						"{resource}@{version}"
+					))],
+					crate::database::lock_order::LockMode::Update,
+					None,
+					Query::select()
+						.column(reinhardt::query::ColumnRef::Asterisk)
+						.from(Alias::new(Version::table_name()))
+						.and_where(Expr::col("resource").eq(Expr::value(resource.as_str())))
+						.and_where(Expr::col("version").eq(Expr::value(*version)))
+						.to_owned(),
+				)
+				.await
+				.map_err(native_db_error)?;
+				if let Some(row) = row
 					&& !self.keys.contains_key(&row.key_id)
 				{
 					delete_version(tx.as_mut(), resource, *version).await?;
@@ -883,14 +902,24 @@ impl Store for PostgresStore {
 	async fn disable(&self, tenant: &str, version: &str) -> Result<()> {
 		let (resource, n) = version_id(version)?;
 		self.scoped(&TenancyScope::tenant(tenant)?, async |tx| {
-			let rows = Version::objects()
-				.filter(Version::field_resource().eq(resource))
-				.filter(Version::field_version().eq(n))
-				.select_for_update()
-				.all_with_executor(tx.as_mut())
+			if let Some(mut row) =
+				crate::database::lock_order::queries::query_optional_model::<Version>(
+					tx.as_mut(),
+					crate::database::lock_order::LockResource::CredentialStoreVersions,
+					vec![crate::database::lock_order::LockKey::Text(format!(
+						"{resource}@{n}"
+					))],
+					crate::database::lock_order::LockMode::Update,
+					None,
+					Query::select()
+						.column(reinhardt::query::ColumnRef::Asterisk)
+						.from(Alias::new(Version::table_name()))
+						.and_where(Expr::col("resource").eq(Expr::value(resource)))
+						.and_where(Expr::col("version").eq(Expr::value(n)))
+						.to_owned(),
+				)
 				.await
-				.map_err(db_error)?;
-			if let Some(mut row) = rows.into_iter().next()
+				.map_err(native_db_error)?
 				&& row.state != "disabled"
 			{
 				row.state = "disabled".into();

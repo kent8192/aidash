@@ -7,6 +7,18 @@
 //! idempotent. Provider Credentials go first, because their Key Material lives
 //! outside the database where nothing but the rows names it, and capability
 //! object files go before the `core_objects` rows that name them.
+//!
+//! # Intentional Exclusion from `LeasedSettlement` (ADR 0233 §4)
+//!
+//! Tenant Purge is not on `database::leased_settlement`, and it must not be
+//! moved there mechanically: a concurrent Restore must never land between the
+//! check and an irreversible deletion. A step that only writes rows holds the
+//! `tenant_deletions` row lock (`tenant_purge::hold`) in the transaction that
+//! erases them. A step with external calls cannot hold a transaction across
+//! them (ADR 0234), so it excludes Restore durably instead: `own` renews the
+//! purge's lease on that row before each call, and Restore is refused while the
+//! lease runs. `scripts/static_checks.py` (`purge-settlement-exclusion`) keeps
+//! the settlement helpers out of this file.
 use crate::Result;
 use crate::apps::execution::repositories::blob_fencing::{self, deletion as fence};
 use crate::apps::identity::models::{TenantDeletion, database_time};

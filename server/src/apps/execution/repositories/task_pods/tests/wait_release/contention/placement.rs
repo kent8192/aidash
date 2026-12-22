@@ -307,25 +307,42 @@ async fn a_busy_reclaim_keeps_the_same_wait_until_a_later_pass(
 			.unwrap()
 	};
 	let expected = episode().await;
-	let (table, key, id) = match busy {
-		BusyReclaim::Wait => ("execution_task_capacity_waits", "task_id", task),
-		BusyReclaim::Requester => ("tasks", "id", task),
-		BusyReclaim::Holder => ("task_executions", "id", run),
+	let (table, resource, key, id) = match busy {
+		BusyReclaim::Wait => (
+			"execution_task_capacity_waits",
+			crate::database::lock_order::LockResource::ExecutionTaskCapacityWaits,
+			"task_id",
+			task,
+		),
+		BusyReclaim::Requester => (
+			"tasks",
+			crate::database::lock_order::LockResource::Tasks,
+			"id",
+			task,
+		),
+		BusyReclaim::Holder => (
+			"task_executions",
+			crate::database::lock_order::LockResource::TaskExecutions,
+			"id",
+			run,
+		),
 	};
-	let lock = Query::select()
-		.column(key)
-		.from(table)
-		.and_where(Expr::col(key).eq(Expr::value(id)))
-		.lock(reinhardt::query::LockType::Update)
-		.to_string(PostgresQueryBuilder);
 	let mut blocker = queue.other_session().await;
-	assert_eq!(
-		native::query_scalar::<Uuid>(&lock)
-			.scalar_one(&mut *blocker)
-			.await
-			.unwrap(),
-		id
-	);
+	let locked: Uuid = crate::database::lock_order::scalar_one(
+		&mut *blocker,
+		resource,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
+			.column(key)
+			.from(table)
+			.and_where(Expr::col(key).eq(Expr::value(id)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
+	assert_eq!(locked, id);
 	timeout(WATCHDOG, task_pods::wait_release::maintain(&rig.store))
 		.await
 		.expect("the sweep waited on the blocked request or holder")

@@ -1,7 +1,14 @@
 //! Why a Task waits for room for its Task Pod, and for how long (#1384
 //! decisions 10 and 11, #1503).
 use super::super::super::models::task_pods::{TaskLayer, TaskPod};
-use crate::{Result, database::native::Transaction, store::Store};
+use crate::{
+	Result,
+	database::{
+		lock_order::{self, LockKey, LockMode, LockResource, NonBlocking},
+		native::Transaction,
+	},
+	store::Store,
+};
 use aidash_application::{
 	ports::capabilities::execution_pod::ExecutionPodSettings,
 	tenancy::{DeploymentScopeReason, TenancyScope},
@@ -15,8 +22,8 @@ use reinhardt::{
 	core::exception::Error as DbError,
 	db::{backends::TransactionExecutor, orm::Model},
 	query::{
-		Alias, Expr, ExprTrait as _, LockBehavior, LockType, OnConflict, PostgresQueryBuilder,
-		Query, QueryStatementBuilder as _,
+		Alias, Expr, ExprTrait as _, OnConflict, PostgresQueryBuilder, Query,
+		QueryStatementBuilder as _,
 	},
 };
 use std::collections::{HashMap, HashSet};
@@ -430,8 +437,13 @@ pub(crate) async fn checkpoint_progressing(tx: &mut Transaction, task: Uuid) -> 
 pub(super) async fn retry_checkpoint_waiters(store: &Store, checkpoint: Uuid) -> Result<()> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
 	let mut tx = store.control_pool.begin(&scope).await?;
-	let runs = crate::database::native::query_scalar::<Uuid>(
-		&Query::select()
+	let runs = lock_order::queries::query_all(
+		&mut *tx,
+		LockResource::TaskExecutions,
+		vec![LockKey::All],
+		LockMode::NoKeyUpdate,
+		Some(NonBlocking::SkipLocked),
+		Query::select()
 			.column(("task_executions", "id"))
 			.from("task_executions")
 			.inner_join(
@@ -451,27 +463,32 @@ pub(super) async fn retry_checkpoint_waiters(store: &Store, checkpoint: Uuid) ->
 			.and_where(Expr::cust(
 				"(task_executions.pending #>> '{recovery,retry,at}')::timestamptz > clock_timestamp()",
 			))
-			.lock(LockType::NoKeyUpdate)
-			.lock_tables([Alias::new("task_executions")])
-			.lock_behavior(LockBehavior::SkipLocked)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
+		Some(&["task_executions"]),
+		Some("id"),
 	)
-	.scalar_all(&mut *tx)
-	.await?;
+	.await?
+	.into_iter()
+	.map(|row| row.try_get::<Uuid>("id"))
+	.collect::<Result<Vec<_>>>()?;
 	if !runs.is_empty() {
-		crate::database::native::query(
-			&Query::update()
-				.table(Alias::new("task_executions"))
-				.value_expr(
-					Alias::new("pending"),
-					Expr::cust(
-						"jsonb_set(pending, '{recovery,retry,at}', to_jsonb(clock_timestamp()))",
-					),
-				)
-				.and_where(Expr::col("id").is_in(runs.into_iter().map(Expr::value)))
-				.to_string(PostgresQueryBuilder),
+		lock_order::execute_update_for_mode(
+			&mut *tx,
+			LockResource::TaskExecutions,
+			runs.iter().copied().map(LockKey::Uuid).collect(),
+			LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value_expr(
+						Alias::new("pending"),
+						Expr::cust(
+							"jsonb_set(pending, '{recovery,retry,at}', to_jsonb(clock_timestamp()))",
+						),
+					)
+					.and_where(Expr::col("id").is_in(runs.iter().copied().map(Expr::value)));
+			},
 		)
-		.execute(&mut *tx)
 		.await?;
 	}
 	tx.commit().await
@@ -688,15 +705,21 @@ pub(super) async fn blocks_placement(
 		.column("kind")
 		.from("execution_task_capacity_waits")
 		.and_where(Expr::col("task_id").eq(Expr::value(task)));
-	if matches!(mode, super::PlacementMode::Tool { .. }) {
-		query
-			.lock(reinhardt::query::LockType::Update)
-			.lock_behavior(reinhardt::query::LockBehavior::Nowait);
-	}
-	let kind =
+	let kind: Option<String> = if matches!(mode, super::PlacementMode::Tool { .. }) {
+		lock_order::scalar_optional(
+			&mut **tx,
+			LockResource::ExecutionTaskCapacityWaits,
+			vec![LockKey::Uuid(task)],
+			LockMode::Update,
+			Some(NonBlocking::Nowait),
+			query,
+		)
+		.await?
+	} else {
 		crate::database::native::query_scalar::<String>(&query.to_string(PostgresQueryBuilder))
 			.scalar_optional(&mut **tx)
-			.await?;
+			.await?
+	};
 	Ok(kind.is_some_and(|kind| kind_blocks_placement(WaitKind::parse(&kind), has_live_pod)))
 }
 

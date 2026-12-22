@@ -117,15 +117,34 @@ async fn authorize_in(
 	mut home_tx: Option<&mut Transaction>,
 	tx: &mut Transaction,
 ) -> Result<AuthorizedCall> {
-	let mut record = RequestRecord::objects()
-		.filter(RequestRecord::field_id().eq(id))
-		.filter(RequestRecord::field_tenant().eq(scope_id.tenant.clone()))
-		.select_for_update()
-		.all_with_executor(&mut **tx)
-		.await
-		.map_err(reinhardt::core::exception::Error::from)?
-		.pop()
-		.ok_or(Error::Forbidden)?;
+	use reinhardt::query::ExprTrait as _;
+
+	let mut req_query = reinhardt::query::Query::select();
+	req_query
+		.column(reinhardt::query::ColumnRef::Asterisk)
+		.from(reinhardt::query::Alias::new(RequestRecord::table_name()))
+		.and_where(reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(id)))
+		.and_where(
+			reinhardt::query::Expr::col("tenant")
+				.eq(reinhardt::query::Expr::value(scope_id.tenant.clone())),
+		);
+	let mut record = crate::database::lock_order::query_optional(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::EgressRequests,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		req_query,
+		None,
+	)
+	.await?
+	.map(|row| {
+		serde_json::from_value::<RequestRecord>(
+			reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner()).data,
+		)
+	})
+	.transpose()?
+	.ok_or(Error::Forbidden)?;
 	let expires_at = record
 		.attachment_deadline
 		.take()

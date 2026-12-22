@@ -6,12 +6,16 @@ use super::{
 	*,
 };
 use crate::apps::execution::repositories::blob_fencing::staging::Purpose;
-use crate::database::native::Transaction;
+use crate::database::{
+	lock_order::{self, LockKey, LockMode, LockResource},
+	native::Transaction,
+};
 use aidash_application::{scratch::space_base::SpaceBaseRepository, tenancy::TenancyScope};
 use aidash_domain::capabilities::Digest;
 use aidash_domain::scratch::lifecycle::MaterializationState;
 use reinhardt::query::{
-	Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _, SimpleExpr,
+	ColumnRef, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	SimpleExpr,
 };
 use std::collections::BTreeSet;
 
@@ -73,6 +77,7 @@ pub(super) async fn ensure(store: &Store, tenant: &str, space: Uuid) -> Result<S
 		.await?;
 	let recorded: Result<_> = async {
 		let mut tx = store.control_pool.begin(&scope).await?;
+		staged.lock(&mut tx).await?;
 		locks::space(&mut *tx, tenant, space).await?;
 		if let Some(version) = current_version(&mut *tx, space).await? {
 			return Ok(version);
@@ -139,14 +144,8 @@ pub(super) async fn record_prepared(
 	)
 	.execute(&mut *tx)
 	.await?;
-	let mut row = SpaceBaseVersion::objects()
-		.filter(SpaceBaseVersion::field_scratch_space_id().eq(space))
-		.filter(SpaceBaseVersion::field_digest().eq(hash))
-		.select_for_update()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(DbError::from)?
-		.pop()
+	let mut row = lock_digest_version(&mut *tx, space, &hash)
+		.await?
 		// Collected between the insert and the read: try again.
 		.ok_or(Error::TransactionPending)?;
 	insert_members(tx, tenant, space, &row, members).await?;
@@ -158,6 +157,46 @@ pub(super) async fn record_prepared(
 			.map_err(DbError::from)?;
 	}
 	Ok(row)
+}
+
+/// The version of `space` with `digest`, locked. Several versions are locked in
+/// the order of their digests, so the digest is the key. One that a caller asks
+/// for out of that order is refused instead of waited for (ADR 0256).
+pub(super) async fn lock_digest_version(
+	tx: &mut dyn TransactionExecutor,
+	space: Uuid,
+	digest: &str,
+) -> Result<Option<SpaceBaseVersion>> {
+	locked_version(
+		tx,
+		LockKey::Text(digest.to_owned()),
+		Expr::col("scratch_space_id")
+			.eq(Expr::value(space))
+			.and(Expr::col("digest").eq(digest.to_owned())),
+	)
+	.await
+}
+
+async fn locked_version(
+	tx: &mut dyn TransactionExecutor,
+	key: LockKey,
+	filter: SimpleExpr,
+) -> Result<Option<SpaceBaseVersion>> {
+	let versions = LockResource::ExecutionSpaceBaseVersions;
+	let behavior = lock_order::late_in(&mut *tx, versions, std::slice::from_ref(&key)).await?;
+	lock_order::queries::query_optional_model(
+		tx,
+		versions,
+		vec![key],
+		LockMode::Update,
+		behavior,
+		Query::select()
+			.column(ColumnRef::Asterisk)
+			.from("execution_space_base_versions")
+			.and_where(filter)
+			.to_owned(),
+	)
+	.await
 }
 
 /// Records each member once. A version under construction may already hold
@@ -238,17 +277,17 @@ impl SpaceBaseRepository for Store {
 			.stage(Purpose::SpaceBase, pins, MISSING_MEMBER)
 			.await?;
 		let published: aidash_application::Result<_> = async {
-			let tx = self.control_pool.begin(&scope).await?;
+			let mut tx = self.control_pool.begin(&scope).await?;
+			staged.lock(&mut tx).await?;
 			let mut locked = Locked::space(tx, tenant, space).await?;
-			let current = SpaceBaseVersion::objects()
-				.filter(SpaceBaseVersion::field_scratch_space_id().eq(space))
-				.filter(SpaceBaseVersion::field_is_current().eq(true))
-				.select_for_update()
-				.all_with_executor(&mut **locked.tx())
-				.await
-				.map_err(DbError::from)
-				.map_err(Error::from)?
-				.pop();
+			let current = locked_version(
+				&mut **locked.tx(),
+				LockKey::Uuid(space),
+				Expr::col("scratch_space_id")
+					.eq(Expr::value(space))
+					.and(Expr::col("is_current").eq(true)),
+			)
+			.await?;
 			if current.as_ref().map(|row| row.id) != prior.as_ref().map(|row| row.id) {
 				return Err(advanced());
 			}
@@ -473,6 +512,7 @@ pub(super) async fn remove_thread(store: &Store, wipe: &ThreadWipe<'_>) -> Resul
 	let published: Result<_> = async {
 		let mut tx = store.control_pool.begin(&scope).await?;
 		wipe.lock(&mut *tx, true).await?;
+		staged.lock(&mut tx).await?;
 		locks::space(&mut *tx, tenant, space).await?;
 		locks::versions(&mut *tx, space).await?;
 		if current(&mut *tx, space).await? != observed {

@@ -44,18 +44,17 @@ pub(crate) async fn run_scope(
 	tenant: &str,
 	work: ScopeWork<'_>,
 ) -> Result<()> {
-	let (sql, values) = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			"pg_advisory_xact_lock".into_iden(),
-			vec![SimpleExpr::FunctionCall(
-				"hashtextextended".into_iden(),
-				vec![Expr::value(tenant).into(), Expr::value(554_002_i64).into()],
-			)],
-		))
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values))
-		.await
-		.map_err(crate::Error::from)?;
+	crate::database::lock_order::advisory_xact(
+		&mut *tx,
+		crate::database::lock_order::LockResource::AdvisoryOauthClient,
+		crate::database::lock_order::LockKey::Text(tenant.to_owned()),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![Expr::value(tenant).into(), Expr::value(554_002_i64).into()],
+		)],
+	)
+	.await
+	.map_err(crate::Error::from)?;
 	let mut scope = NativeScope {
 		tx,
 		tenant: tenant.to_owned(),

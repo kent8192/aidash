@@ -1,10 +1,12 @@
 //! A finite discovery cycle prevents a revoked/full oldest bank from starving later Runs.
+use crate::database::leased_settlement::{self, SettlementError};
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking};
 use crate::{Result, database::native, store::Store};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use chrono::{DateTime, Utc};
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, LockBehavior, LockType, OnConflict, Order,
-	PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Condition, Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder,
 };
 use uuid::Uuid;
 
@@ -16,9 +18,8 @@ pub(super) async fn page(
 	store: &Store,
 ) -> Result<Vec<Uuid>> {
 	let epoch = DateTime::<Utc>::UNIX_EPOCH;
-	store
-		.pool
-		.scoped_with(outside, &MAINTENANCE, async |tx| {
+	leased_settlement::settle!("engine_job_discovery", super::SETTLE_POLICY, |deadline| {
+		store.pool.scoped_with(outside, &MAINTENANCE, async |tx| {
 			native::query(
 				&Query::insert()
 					.into_table(Alias::new("memory_learning_discovery"))
@@ -43,18 +44,25 @@ pub(super) async fn page(
 			)
 			.execute(&mut **tx)
 			.await?;
-			let Some(cursor) = native::query(
-				&Query::select()
-					.columns(["cursor_updated", "cursor_id", "cycle_before"].map(Alias::new))
-					.from(Alias::new("memory_learning_discovery"))
-					.and_where(Expr::col("deployment").eq(store.deployment.as_str()))
-					.lock(LockType::Update)
-					.lock_behavior(LockBehavior::SkipLocked)
-					.to_string(PostgresQueryBuilder),
+			let mut cursor_query = Query::select();
+			cursor_query
+				.columns(["cursor_updated", "cursor_id", "cycle_before"].map(Alias::new))
+				.from(Alias::new("memory_learning_discovery"))
+				.and_where(Expr::col("deployment").eq(store.deployment.as_str()));
+			let guard = deadline
+				.begin_lock("engine_job_discovery", tx.as_mut())
+				.await?;
+			let held = lock_order::query_optional(
+				tx.as_mut(),
+				LockResource::MemoryLearningDiscovery,
+				vec![LockKey::Text(store.deployment.as_str().to_owned())],
+				LockMode::Update,
+				Some(NonBlocking::SkipLocked),
+				cursor_query,
+				None,
 			)
-			.fetch_optional(&mut **tx)
-			.await?
-			else {
+			.await;
+			let Some(cursor) = guard.settle(tx.as_mut(), held).await? else {
 				return Ok(vec![]);
 			};
 			let attempted = Query::select()
@@ -133,5 +141,6 @@ pub(super) async fn page(
 			// it cannot make a failed earliest page an indefinite head-of-line block.
 			rows.into_iter().map(|row| row.try_get("id")).collect()
 		})
-		.await
+	})
+	.map_err(SettlementError::into_error)
 }

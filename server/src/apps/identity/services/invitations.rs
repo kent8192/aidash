@@ -27,9 +27,7 @@ use aidash_domain::identity::tenant_administration::{
 use http::{HeaderMap, Method};
 use reinhardt::db::orm::{AtomicTransaction, Model};
 use reinhardt::injectable;
-use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
-};
+use reinhardt::query::{Alias, Expr, ExprTrait, Query};
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -709,27 +707,33 @@ async fn lock_deployment_grant(
 		Option<chrono::DateTime<chrono::Utc>>,
 	)>,
 > {
-	let sql = Query::select()
-		.columns(["issuer", "last_valid_at", "disabled_at"].map(Alias::new))
-		.from(Alias::new("dashboard_identities"))
-		.and_where(Expr::col(Alias::new("id")).eq(Expr::cust("$1")))
-		.lock(LockType::Share)
-		.to_string(PostgresQueryBuilder);
-	let person = crate::database::native::query_as(&sql)
-		.columns(&["issuer", "last_valid_at", "disabled_at"])
-		.bind(identity)
-		.fetch_optional(&mut *tx)
-		.await?;
-	let sql = Query::select()
-		.column(Alias::new("enabled"))
-		.from(Alias::new("dashboard_deployment_administrator_grants"))
-		.and_where(Expr::col(Alias::new("identity_id")).eq(Expr::cust("$1")))
-		.lock(LockType::Share)
-		.to_string(PostgresQueryBuilder);
-	let enabled: Option<bool> = crate::database::native::query_scalar(&sql)
-		.bind(identity)
-		.scalar_optional(tx)
-		.await?;
+	let person = crate::database::lock_order::queries::query_optional_columns(
+		tx,
+		crate::database::lock_order::LockResource::DashboardIdentities,
+		vec![crate::database::lock_order::LockKey::Uuid(identity)],
+		crate::database::lock_order::LockMode::Share,
+		None,
+		Query::select()
+			.columns(["issuer", "last_valid_at", "disabled_at"].map(Alias::new))
+			.from(Alias::new("dashboard_identities"))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(identity)))
+			.to_owned(),
+		&["issuer", "last_valid_at", "disabled_at"],
+	)
+	.await?;
+	let enabled: Option<bool> = crate::database::lock_order::scalar_optional(
+		tx,
+		crate::database::lock_order::LockResource::DashboardDeploymentAdministratorGrants,
+		vec![crate::database::lock_order::LockKey::Uuid(identity)],
+		crate::database::lock_order::LockMode::Share,
+		None,
+		Query::select()
+			.column(Alias::new("enabled"))
+			.from(Alias::new("dashboard_deployment_administrator_grants"))
+			.and_where(Expr::col(Alias::new("identity_id")).eq(Expr::value(identity)))
+			.to_owned(),
+	)
+	.await?;
 	Ok(if enabled == Some(true) { person } else { None })
 }
 

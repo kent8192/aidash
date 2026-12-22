@@ -286,14 +286,30 @@ impl StatusRecovery for Recovery {
 								};
 								// A concurrent control can change the pause while the owner is being
 								// checked. Apply the decision only to the pause we just examined.
-								let row = suspended()
-									.filter(Run::field_revision().eq(revision))
-									.select_for_update()
-									.all_with_executor(access.tx.native_mut())
-									.await
-									.map_err(reinhardt::core::exception::Error::from)
-									.map_err(crate::Error::from)?
-									.pop();
+								let row = crate::database::lock_order::queries::query_optional_model::<Run>(access.tx.native_mut(),
+					crate::database::lock_order::LockResource::TaskExecutions,
+					vec![crate::database::lock_order::LockKey::Uuid(run)],
+					crate::database::lock_order::LockMode::Update,
+					None,
+					reinhardt::query::Query::select()
+									.column(reinhardt::query::ColumnRef::Asterisk)
+									.from(reinhardt::query::Alias::new("task_executions"))
+						.and_where(reinhardt::query::ExprTrait::eq(
+							reinhardt::query::Expr::col("id"),
+							reinhardt::query::Expr::value(run),
+						))
+						.and_where(reinhardt::query::ExprTrait::eq(
+							reinhardt::query::Expr::col("control"),
+							reinhardt::query::Expr::value("PAUSED"),
+						))
+						.and_where(reinhardt::query::ExprTrait::eq(
+							reinhardt::query::Expr::col("revision"),
+							reinhardt::query::Expr::value(revision),
+						))
+						.to_owned(),
+				)
+				.await?
+									;
 								let Some(mut row) = row else {
 									access.discard_pending_decisions();
 									return Ok(false);

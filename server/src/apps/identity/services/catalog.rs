@@ -22,10 +22,13 @@ impl Authorization {
 		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
 		self.pool
 			.scoped_with(outside, &scope, async |tx| {
+				// Follow ADR 0256 order: AuthorizationBundles (140) -> AdvisoryNodeCreation (150) -> Registry (1300).
+				// Check the immutable `kind` without taking a Registry lock before deciding whether to lock Nodes.
+				Authorization::load(tx, tenant).await?;
+
 				let model =
-					crate::apps::identity::repositories::catalog_approvals::definition(tx, entry)
-						.await?
-						.kind == "model";
+					crate::apps::identity::repositories::catalog_approvals::is_model(tx, entry)
+						.await?;
 				if model {
 					crate::apps::identity::repositories::nodes::lock_tenant(&mut **tx, tenant)
 						.await?;

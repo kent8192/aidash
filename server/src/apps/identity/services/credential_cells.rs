@@ -394,20 +394,11 @@ impl<'a> Routes<'a> {
 		home: &mut dyn TransactionExecutor,
 		tenant: &str,
 	) -> Result<()> {
-		use crate::database::native;
-		use reinhardt::query::{LockBehavior, LockType};
 		let directory: &mut dyn TransactionExecutor = if self.home_is_default() {
 			home
 		} else {
 			cells.tx("default")?
 		};
-		let owners = Query::select()
-			.columns(["name", "cell", "cell_generation"].map(Alias::new))
-			.from(Alias::new("node_names"))
-			.and_where(Expr::col("tenant").eq(tenant))
-			.lock(LockType::Share)
-			.lock_behavior(LockBehavior::Nowait)
-			.to_string(PostgresQueryBuilder);
 		let busy = |error: Error| {
 			if error.has_database_code("55P03") {
 				placement_changed()
@@ -415,10 +406,43 @@ impl<'a> Routes<'a> {
 				error
 			}
 		};
-		for row in native::query(&owners)
-			.fetch_all(&mut *directory)
-			.await
-			.map_err(busy)?
+		// Lock Tenants (160) before NodeNames (170) to match ADR 0256.
+		let row = crate::database::lock_order::query_one(
+			&mut *directory,
+			crate::database::lock_order::LockResource::Tenants,
+			vec![crate::database::lock_order::LockKey::Text(
+				tenant.to_owned(),
+			)],
+			crate::database::lock_order::LockMode::Share,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			Query::select()
+				.column(Alias::new("home_cell"))
+				.from(Alias::new("tenants"))
+				.and_where(Expr::col("name").eq(tenant))
+				.to_owned(),
+		)
+		.await
+		.map_err(busy)?;
+		if row.try_get::<String>("home_cell")? != self.layout.home {
+			return Err(placement_changed());
+		}
+		for row in crate::database::lock_order::query_all(
+			&mut *directory,
+			crate::database::lock_order::LockResource::NodeNames,
+			vec![crate::database::lock_order::LockKey::All],
+			crate::database::lock_order::LockMode::Share,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			Query::select()
+				.columns(["name", "cell", "cell_generation"].map(Alias::new))
+				.from(Alias::new("node_names"))
+				.and_where(Expr::col("tenant").eq(tenant))
+				.order_by(Alias::new("name"), reinhardt::query::Order::Asc)
+				.to_owned(),
+			None,
+			None,
+		)
+		.await
+		.map_err(busy)?
 		{
 			let name: String = row.try_get("name")?;
 			let owner = self.layout.nodes.get(&name);
@@ -427,20 +451,6 @@ impl<'a> Routes<'a> {
 			{
 				return Err(placement_changed());
 			}
-		}
-		let placement = Query::select()
-			.column(Alias::new("home_cell"))
-			.from(Alias::new("tenants"))
-			.and_where(Expr::col("name").eq(tenant))
-			.lock(LockType::Share)
-			.lock_behavior(LockBehavior::Nowait)
-			.to_string(PostgresQueryBuilder);
-		let row = native::query(&placement)
-			.fetch_one(directory)
-			.await
-			.map_err(busy)?;
-		if row.try_get::<String>("home_cell")? != self.layout.home {
-			return Err(placement_changed());
 		}
 		Ok(())
 	}

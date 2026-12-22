@@ -18,7 +18,7 @@ use crate::apps::execution::repositories::{
 };
 use crate::apps::{
 	execution::{
-		models::{CardHead, subnode_journal::batch, task_pods::LayerCheckpoint},
+		models::{subnode_journal::batch, task_pods::LayerCheckpoint},
 		repositories::work_queue_signals,
 	},
 	workspaces::{
@@ -29,8 +29,12 @@ use crate::apps::{
 		},
 	},
 };
-use crate::authorization::execution::conductor::work_queues;
-use crate::database::{native::Transaction, provider_io};
+use crate::authorization::execution::conductor::{self, work_queues};
+use crate::database::{
+	lock_order::{self, LockKey, LockMode, LockResource, NonBlocking},
+	native::Transaction,
+	provider_io,
+};
 mod final_children;
 use aidash_application::{
 	ports::blob_store::BlobStore, scratch::space_base::LayerPatch, tenancy::TenancyScope,
@@ -49,8 +53,8 @@ use aidash_domain::{
 	settlement::{AttemptEvidence, AttemptId},
 };
 use reinhardt::query::{
-	ColumnRef, Expr, ExprTrait as _, JoinType, LockBehavior, LockType, Order, PostgresQueryBuilder,
-	Query, QueryStatementBuilder as _,
+	ColumnRef, Expr, ExprTrait as _, JoinType, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder as _,
 };
 use std::{
 	collections::{BTreeMap, BTreeSet, HashMap},
@@ -996,14 +1000,16 @@ pub(crate) async fn settles_item(tx: &mut Transaction, task: Uuid) -> Result<boo
 
 /// Take the right to write the Card that the Work Queue item of `task` belongs to,
 /// before the Space: a Participant that completes takes both in this order, and
-/// [`settle_item`] writes the Card at the end. No other Fold writes a Card.
+/// [`settle_item`] writes the Card at the end. It asks for the Card and its
+/// Thread again then, which is no wait because they are held (ADR 0256). No other
+/// Fold writes a Card.
 async fn lock_item_card(tx: &mut Transaction, task: Uuid) -> Result<()> {
 	if !settles_item(tx, task).await? {
 		return Ok(());
 	}
 	if let Some(card) = work_queues::card_of_task_in(&mut **tx, task).await? {
 		// A Card that is gone has nothing to write, which settling finds as well.
-		CardHead::lock(&mut **tx, card).await?;
+		conductor::settlement::lock_card_thread(&mut **tx, card).await?;
 	}
 	Ok(())
 }
@@ -1336,18 +1342,23 @@ async fn attempt(store: &Store, initial: &TaskLayer, folded: Option<&Folded>) ->
 		.begin(&TenancyScope::tenant(tenant)?)
 		.await?;
 	lock_item_card(&mut tx, initial.task_id).await?;
+	if let Some(staged) = folded.and_then(|folded| folded.staged.as_ref()) {
+		staged.lock(&mut tx).await?;
+	}
 	let mut locked = Locked::space(tx, tenant, space).await?;
 	let tx = locked.tx();
-	let Some(task): Option<Task> = crate::database::query_as(
-		&Query::select()
+	let Some(task) = lock_order::queries::query_optional_as::<Task>(
+		&mut **tx,
+		LockResource::Tasks,
+		vec![LockKey::Uuid(initial.task_id)],
+		LockMode::Update,
+		Some(NonBlocking::Nowait),
+		Query::select()
 			.column(ColumnRef::Asterisk)
 			.from("tasks")
 			.and_where(Expr::col("id").eq(Expr::value(initial.task_id)))
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::Nowait)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_optional(&mut **tx)
 	.await?
 	else {
 		return Ok(Step::Settled);
@@ -1867,19 +1878,31 @@ async fn locked_source(
 	owner: Uuid,
 	id: Option<Uuid>,
 ) -> Result<Option<TaskLayer>> {
-	let mut rows = TaskLayer::objects()
-		.filter(TaskLayer::field_scratch_space_id().eq(space))
-		.filter(TaskLayer::field_task_id().eq(owner));
-	if let Some(id) = id {
-		rows = rows.filter(TaskLayer::field_id().eq(id));
-	}
-	Ok(rows
-		.select_for_update()
-		.nowait()
-		.all_with_executor(&mut **tx)
-		.await
-		.map_err(DbError::from)?
-		.pop())
+	use reinhardt::query::{Expr, ExprTrait as _};
+	let mut query = reinhardt::query::Query::select();
+	query
+		.column(reinhardt::query::ColumnRef::Asterisk)
+		.from(reinhardt::query::Alias::new(TaskLayer::table_name()))
+		.and_where(reinhardt::query::Expr::col("scratch_space_id").eq(Expr::value(space)))
+		.and_where(reinhardt::query::Expr::col("task_id").eq(Expr::value(owner)));
+	let key = if let Some(id) = id {
+		query.and_where(reinhardt::query::Expr::col("id").eq(Expr::value(id)));
+		LockKey::Uuid(id)
+	} else {
+		LockKey::All
+	};
+	query.order_by("id", reinhardt::query::Order::Asc);
+	Ok(lock_order::queries::query_all_models(
+		&mut **tx,
+		LockResource::ExecutionTaskLayers,
+		vec![key],
+		LockMode::Update,
+		Some(NonBlocking::Nowait),
+		query,
+		Some("id"),
+	)
+	.await?
+	.pop())
 }
 
 /// The tree `task` inherits from `source`'s Layer: the Checkpoint Tree of

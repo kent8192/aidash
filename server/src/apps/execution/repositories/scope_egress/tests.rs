@@ -467,13 +467,39 @@ async fn a_hard_limit_refuses_host_traffic_of_finished_and_model_paused_runs(
 	let database = database.await;
 	let rig = BudgetRig::new(&database, "stop").await;
 	rig.durable.admit_connection(&rig.scope).await.unwrap();
-	sqlx::query(
-		"WITH released AS (DELETE FROM run_leases WHERE run_id = $1) UPDATE task_executions SET phase = 'COMPLETED', lease_owner = NULL WHERE id = $1",
+	let mut tx = rig
+		.f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
+		.await
+		.unwrap();
+	sqlx::query("DELETE FROM run_leases WHERE run_id = $1")
+		.bind(rig.run)
+		.execute(rig.pool())
+		.await
+		.unwrap();
+	crate::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(rig.run)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("phase", "COMPLETED")
+				.value_expr(
+					reinhardt::query::Alias::new("lease_owner"),
+					reinhardt::query::Expr::null(),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(rig.run)),
+				);
+		},
 	)
-	.bind(rig.run)
-	.execute(rig.pool())
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
 	let result = rig.exceed().await;
 	assert!(budget_refused(&result), "{result:?}");
 	// A finished Run is not paused, but it opens and keeps no connection.
@@ -483,15 +509,37 @@ async fn a_hard_limit_refuses_host_traffic_of_finished_and_model_paused_runs(
 	let result = rig.durable.check_active(&rig.scope, &rig.credential).await;
 	assert!(budget_refused(&result), "{result:?}");
 
-	sqlx::query(
-		"UPDATE task_executions SET control = 'PAUSED', causes = jsonb_set(causes, '{current_wait}', \
-		 jsonb_build_object('kind', 'budget', 'detail', 'Budget is at its Hard Limit; raise it, then resume the Run'), true) \
-		 WHERE id = $1",
-	)
-		.bind(rig.sibling)
-		.execute(rig.pool())
+	let mut tx = rig
+		.f
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
+	crate::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(rig.sibling)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("control", "PAUSED")
+				.value_expr(
+					reinhardt::query::Alias::new("causes"),
+					reinhardt::query::Expr::cust(
+						"jsonb_set(causes, '{current_wait}', jsonb_build_object('kind', 'budget', 'detail', 'Budget is at its Hard Limit; raise it, then resume the Run'), true)",
+					),
+				)
+				.and_where(
+					reinhardt::query::Expr::col("id")
+						.eq(reinhardt::query::Expr::value(rig.sibling)),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	let credential = rig
 		.authority
 		.credential("acme", rig.space, rig.sibling)
@@ -506,13 +554,21 @@ async fn a_hard_limit_refuses_host_traffic_of_finished_and_model_paused_runs(
 	// Failure and cancellation withdraw command authority even when the
 	// previously completed Run would otherwise reach the Hard Limit check.
 	for phase in ["FAILED", "CANCELLED"] {
-		let (sql, values) = Query::update()
-			.table(Alias::new("task_executions"))
-			.value(Alias::new("phase"), Expr::value(phase))
-			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(rig.run)))
-			.build(PostgresQueryBuilder);
 		let mut tx = database.begin_fixture().await;
-		tx.execute(&sql, convert_values(values)).await.unwrap();
+		crate::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(rig.run)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("phase"), Expr::value(phase))
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(rig.run)));
+			},
+		)
+		.await
+		.unwrap();
 		tx.commit().await.unwrap();
 		let result = rig.durable.check_active(&rig.scope, &rig.credential).await;
 		assert!(
@@ -1348,11 +1404,27 @@ async fn a_scope_credential_opens_its_live_scratch_space_until_the_space_is_dele
 		Err(aidash_application::Error::Forbidden)
 	)); // No active preparation operation owns this ID.
 
-	sqlx::query("UPDATE task_executions SET phase='COMPLETED' WHERE id = $1")
-		.bind(run_id)
-		.execute(federation.store.pool.fixture_driver())
+	let mut tx = federation
+		.store
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
+	crate::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(run_id)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update.value("phase", "COMPLETED").and_where(
+				reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(run_id)),
+			);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	assert!(matches!(
 		durable.resolve(&credential).await,
 		Err(aidash_application::Error::Forbidden)

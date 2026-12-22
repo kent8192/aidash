@@ -15,13 +15,16 @@ use crate::apps::execution::repositories::blob_fencing::{
 };
 use crate::{
 	Error, Result,
-	database::native::{self, Pool, Transaction},
+	database::{
+		lock_order::{LockMode, LockResource, NonBlocking, queries},
+		native::{self, Pool, Transaction},
+	},
 };
 use aidash_application::ports::blob_store::{BlobReader, StorageGeneration};
 use chrono::{DateTime, Utc};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait as _, IntoIden as _, LockBehavior, LockType, PostgresQueryBuilder,
-	Query, QueryStatementBuilder as _, SimpleExpr,
+	Alias, Expr, ExprTrait as _, IntoIden as _, PostgresQueryBuilder, Query,
+	QueryStatementBuilder as _, SimpleExpr,
 };
 use uuid::Uuid;
 
@@ -267,12 +270,17 @@ impl Runtime {
 			.from(Alias::new(TABLE))
 			.and_where(Expr::col(Alias::new("tenant")).eq(tenant))
 			.and_where(Expr::col(Alias::new("id")).is_in(ids.iter().copied().map(Expr::value)))
-			.and_where(Expr::col(Alias::new("purpose")).eq(Purpose::DriveJob.as_str()))
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::SkipLocked);
-		let free: Vec<Uuid> = native::query_scalar(&free.to_string(PostgresQueryBuilder))
-			.scalar_all(&mut **tx)
-			.await?;
+			.and_where(Expr::col(Alias::new("purpose")).eq(Purpose::DriveJob.as_str()));
+		let free = queries::locked_ids(
+			&mut **tx,
+			LockResource::CoreBlobUploads,
+			Vec::new(),
+			LockMode::Update,
+			Some(NonBlocking::SkipLocked),
+			free,
+			"id",
+		)
+		.await?;
 		if free.is_empty() {
 			return Ok(());
 		}

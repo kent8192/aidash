@@ -623,9 +623,16 @@ async fn a_consumer_judges_a_recalled_fact_by_its_sources(
 	} else {
 		let actor = subject(&store).await;
 		let member = bound_run(&store, &own_bank, provider, None).await;
+		let fact = crate::database::run_owner(crate::database::run_root(async |outside| {
+			Lease::scoped(outside, &store, &actor, thread, async |seed| {
+				Ok(restore_fact(seed, &source_bank, vec![evidence.clone()]).await)
+			})
+			.await
+		}))
+		.await
+		.unwrap();
 		crate::database::run_owner(crate::database::run_root(async |outside| {
 			Lease::scoped(outside, &store, &actor, thread, async |lease| {
-				let fact = restore_fact(lease, &source_bank, vec![evidence.clone()]).await;
 				record(lease, member, &[fact]).await
 			})
 			.await
@@ -653,34 +660,21 @@ async fn a_consumer_judges_a_recalled_fact_by_its_sources(
 	use crate::apps::identity::models::AuthorizationRunRead;
 	let conductor = bound_run(&store, &own_bank, provider, None).await;
 	let mut tx = store.pool.begin(&tenancy).await.unwrap();
-	let message = store
-		.message_in(&mut tx, thread, "member", "Work returned", None)
+	crate::apps::workspaces::models::Thread::lock_live(&mut *tx, thread)
 		.await
 		.unwrap();
-	let output = Query::select()
-		.expr(Expr::value(member))
-		.expr(Expr::value(thread))
-		.expr(Expr::value("message"))
-		.expr(Expr::value(message.id))
-		.expr(Expr::value("acme"))
-		.to_owned();
-	native::query(
-		&Query::insert()
-			.into_table(Alias::new("authorization_run_outputs"))
-			.columns(
-				[
-					"run_id",
-					"thread_id",
-					"resource_kind",
-					"resource_id",
-					"tenant",
-				]
-				.map(Alias::new),
-			)
-			.from_subquery(output)
-			.to_string(PostgresQueryBuilder),
+	let message = crate::apps::workspaces::models::Message::publish_message(
+		&mut *tx,
+		crate::apps::workspaces::models::NewMessage {
+			thread,
+			sender: "member",
+			content: "Work returned",
+			key: None,
+			publisher: crate::apps::workspaces::models::Publisher::Run(member),
+			cause: None,
+		},
+		aidash_domain::provenance::Audience::Run(conductor),
 	)
-	.execute(&mut *tx)
 	.await
 	.unwrap();
 	let deliver = async |tx: &mut crate::database::native::Transaction,
@@ -960,28 +954,40 @@ async fn recorded_file_and_unsourced_support_still_require_the_bank_thread(
 	let provider = builtin_memory();
 	let mixed_run = bound_run(&store, &bank, &provider.id, None).await;
 	let file_run = bound_run(&store, &bank, &provider.id, None).await;
-	crate::database::run_owner(crate::database::run_root(async |outside| {
-		Lease::scoped(outside, &store, &actor, thread, async |lease| {
-			let file = Evidence::DriveFile {
-				file: crate::apps::drives::repository::publish_test_file(lease.access().unwrap())
+	let (file, mixed, file_only) =
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			Lease::scoped(outside, &store, &actor, thread, async |seed| {
+				let file = Evidence::DriveFile {
+					file: crate::apps::drives::repository::publish_test_file(
+						seed.access().unwrap(),
+					)
 					.await,
-			};
-			let support = restore_fact(lease, &bank, vec![]).await;
-			let mixed = restore_fact(lease, &bank, vec![file.clone(), support.evidence()]).await;
-			let file_only = restore_fact(lease, &bank, vec![file.clone()]).await;
-			for (run, fact, unsourced) in [(mixed_run, mixed, true), (file_run, file_only, false)] {
-				record(lease, run, &[fact]).await.unwrap();
-				let rows = read_page(lease, run, None, 1).await.unwrap();
-				let snapshot: ReadSources = rows[0].try_get("source_references").unwrap();
-				assert_eq!(snapshot.evidence, std::slice::from_ref(&file));
-				assert_eq!(snapshot.unsourced_support, Some(unsourced));
-			}
-			Ok(())
-		})
+				};
+				let support = restore_fact(seed, &bank, vec![]).await;
+				let mixed = restore_fact(seed, &bank, vec![file.clone(), support.evidence()]).await;
+				let file_only = restore_fact(seed, &bank, vec![file.clone()]).await;
+				Ok((file, mixed, file_only))
+			})
+			.await
+		}))
 		.await
 		.unwrap();
-	}))
-	.await;
+	for (run, fact, unsourced) in [(mixed_run, mixed, true), (file_run, file_only, false)] {
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			Lease::scoped(outside, &store, &actor, thread, async |lease| {
+				record(lease, run, &[fact]).await?;
+				let rows = read_page(lease, run, None, 1).await?;
+				let snapshot: ReadSources = rows[0].try_get("source_references")?;
+				assert_eq!(snapshot.evidence, std::slice::from_ref(&file));
+				assert_eq!(snapshot.unsourced_support, Some(unsourced));
+				Ok(())
+			})
+			.await
+		}))
+		.await
+		.unwrap();
+	}
+
 	assert_eq!(
 		walk_cause(&store, &actor, thread, mixed_run).await,
 		(None, None)
@@ -1023,4 +1029,41 @@ fn unknown_tool_effects_disqualify_otherwise_clean_memory_evidence() {
 		moved_on: false,
 	});
 	assert!(!units::clean_evidence(&causes));
+}
+/// The recheck reads the recorded Units page by page. A page must keep the rows
+/// of the earlier ones in lock order, whatever order they were recorded in.
+#[rstest]
+#[tokio::test]
+async fn a_run_that_read_more_units_than_a_page_passes_the_recheck(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	let database = database.await;
+	let (store, thread) = setup_recall(&database, bounds).await;
+	let bank = participant(&store, thread).await;
+	let actor = subject(&store).await;
+	let run = bound_run(&store, &bank, &builtin_memory().id, None).await;
+	let mut facts = crate::database::run_owner(crate::database::run_root(async |outside| {
+		Lease::scoped(outside, &store, &actor, thread, async |lease| {
+			let mut facts = Vec::new();
+			for _ in 0..5 {
+				facts.push(restore_fact(lease, &bank, vec![]).await);
+			}
+			Ok(facts)
+		})
+		.await
+	}))
+	.await
+	.unwrap();
+	facts.sort_by_key(|fact| std::cmp::Reverse(fact.id));
+
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		Lease::scoped(outside, &store, &actor, thread, async |lease| {
+			record(lease, run, &facts).await
+		})
+		.await
+	}))
+	.await
+	.unwrap();
+	assert_eq!(walk_cause(&store, &actor, thread, run).await, (None, None));
 }

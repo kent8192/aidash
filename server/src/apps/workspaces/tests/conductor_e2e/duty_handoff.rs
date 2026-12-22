@@ -391,19 +391,28 @@ async fn a_person_who_lost_read_access_is_not_asked(
 		.runtime
 		.store
 		.pool
-		.fixture_driver()
-		.begin()
+		.begin(&TEST_FIXTURE)
 		.await
 		.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-	sqlx::query("UPDATE threads SET node_readable = false WHERE id = $1")
-		.bind(scenario.thread)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Threads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			scenario.thread,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(reinhardt::query::Alias::new("node_readable"), false)
+				.and_where(
+					reinhardt::query::Expr::col("id")
+						.eq(reinhardt::query::Expr::value(scenario.thread)),
+				);
+		},
+	)
+	.await
+	.unwrap();
 	tx.commit().await.unwrap();
 	scenario.responses.lock().unwrap().extend([
 		call(

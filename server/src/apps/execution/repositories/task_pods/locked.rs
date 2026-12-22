@@ -154,27 +154,25 @@ impl<'s> Locked<'s> {
 		tenant: &str,
 		space: Uuid,
 	) -> Result<()> {
-		use reinhardt::query::{
-			Expr, PostgresQueryBuilder, Query, QueryStatementBuilder as _, SimpleExpr,
-		};
+		use crate::database::lock_order::{self, LockKey, LockResource};
+		use reinhardt::query::{Expr, IntoIden as _, SimpleExpr};
 		if crate::database::sweep::active() {
 			return Self::try_slot_in(tx, tenant, space)
 				.await?
 				.then_some(())
 				.ok_or(Error::SweepBusy("Space capacity ledger"));
 		}
-		crate::database::native::query(
-			&Query::select()
-				.expr(SimpleExpr::CustomWithExpr(
-					// lock-wait: foreground edits serialize a complete Space change until commit.
-					"pg_advisory_xact_lock(hashtextextended(?, 0))".into(),
-					vec![Expr::value(format!("task-pods:{tenant}:{space}")).into()],
-				))
-				.to_string(PostgresQueryBuilder),
+		let key = format!("task-pods:{tenant}:{space}");
+		lock_order::advisory_xact(
+			tx,
+			LockResource::AdvisoryScratchSpace,
+			LockKey::Text(key.clone()),
+			vec![SimpleExpr::FunctionCall(
+				"hashtextextended".into_iden(),
+				vec![Expr::value(key).into(), Expr::value(0_i64).into()],
+			)],
 		)
-		.execute(&mut *tx)
-		.await?;
-		Ok(())
+		.await
 	}
 
 	pub(super) async fn try_slot_in(
@@ -182,18 +180,18 @@ impl<'s> Locked<'s> {
 		tenant: &str,
 		space: Uuid,
 	) -> Result<bool> {
-		use reinhardt::query::{
-			Expr, PostgresQueryBuilder, Query, QueryStatementBuilder as _, SimpleExpr,
-		};
-		crate::database::native::query_scalar::<bool>(
-			&Query::select()
-				.expr(SimpleExpr::CustomWithExpr(
-					"pg_try_advisory_xact_lock(hashtextextended(?, 0))".into(),
-					vec![Expr::value(format!("task-pods:{tenant}:{space}")).into()],
-				))
-				.to_string(PostgresQueryBuilder),
+		use crate::database::lock_order::{self, LockKey, LockResource};
+		use reinhardt::query::{Expr, IntoIden as _, SimpleExpr};
+		let key = format!("task-pods:{tenant}:{space}");
+		lock_order::try_advisory_xact(
+			tx,
+			LockResource::AdvisoryScratchSpace,
+			LockKey::Text(key.clone()),
+			vec![SimpleExpr::FunctionCall(
+				"hashtextextended".into_iden(),
+				vec![Expr::value(key).into(), Expr::value(0_i64).into()],
+			)],
 		)
-		.scalar_one(&mut *tx)
 		.await
 	}
 

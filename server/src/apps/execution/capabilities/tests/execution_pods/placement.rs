@@ -3,28 +3,23 @@
 use super::*;
 use aidash_domain::{Run, RunControl, RunPhase};
 use aidash_server::database::native;
-use reinhardt::query::{
-	Expr, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
-};
+use reinhardt::query::{Expr, IntoIden, SimpleExpr};
 use tokio::time::{sleep, timeout};
 
 async fn hold_space(p: &Pod, space: Uuid) -> native::Transaction {
 	let mut holder = p.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	native::query(
-		&Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				"pg_advisory_xact_lock".into_iden(),
-				vec![SimpleExpr::FunctionCall(
-					"hashtextextended".into_iden(),
-					vec![
-						Expr::value(format!("task-pods:acme:{space}")).into(),
-						Expr::value(0_i64).into(),
-					],
-				)],
-			))
-			.to_string(PostgresQueryBuilder),
+	aidash_server::database::lock_order::advisory_xact(
+		&mut *holder,
+		aidash_server::database::lock_order::LockResource::AdvisoryScratchSpace,
+		aidash_server::database::lock_order::LockKey::Text(format!("task-pods:acme:{space}")),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![
+				Expr::value(format!("task-pods:acme:{space}")).into(),
+				Expr::value(0_i64).into(),
+			],
+		)],
 	)
-	.execute(&mut *holder)
 	.await
 	.unwrap();
 	holder

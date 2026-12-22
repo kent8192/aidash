@@ -79,19 +79,22 @@ fn contract(r: Record) -> Result<OAuthConnection> {
 	Ok(serde_json::from_value(serde_json::to_value(r)?)?)
 }
 async fn lock(tx: &mut dyn TransactionExecutor, key: String, namespace: i64) -> Result<()> {
-	let (sql, values) = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			"pg_advisory_xact_lock".into_iden(),
-			vec![SimpleExpr::FunctionCall(
-				"hashtextextended".into_iden(),
-				vec![Expr::value(key).into(), Expr::value(namespace).into()],
-			)],
-		))
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values))
-		.await
-		.map_err(crate::Error::from)?;
-	Ok(())
+	let resource = match namespace {
+		554_001 => crate::database::lock_order::LockResource::AdvisoryOauthConnection,
+		554_003 => crate::database::lock_order::LockResource::AdvisoryOauthDynamic,
+		_ => return Err(crate::Error::Invalid("unknown OAuth lock namespace".into()).into()),
+	};
+	crate::database::lock_order::advisory_xact(
+		tx,
+		resource,
+		crate::database::lock_order::LockKey::Text(key.clone()),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![Expr::value(key).into(), Expr::value(namespace).into()],
+		)],
+	)
+	.await
+	.map_err(Into::into)
 }
 impl NativeRepository {
 	async fn open(&self, owner: &Owner, authority: Option<Authority>) -> Result<Box<dyn Scope>> {
@@ -125,18 +128,7 @@ impl NativeRepository {
 			Box::pin(async move {
 				pool.scoped_with(outside, &scope, async |tx| {
 					let key = serde_json::json!([c.tenant, c.issuer, c.redirect_uri]).to_string();
-					let (sql, values) = Query::select()
-						.expr(SimpleExpr::FunctionCall(
-							"pg_advisory_xact_lock".into_iden(),
-							vec![SimpleExpr::FunctionCall(
-								"hashtextextended".into_iden(),
-								vec![Expr::value(key).into(), Expr::value(554_003_i64).into()],
-							)],
-						))
-						.build(PostgresQueryBuilder);
-					tx.execute(&sql, convert_values(values))
-						.await
-						.map_err(crate::Error::from)?;
+					lock(tx.as_mut(), key, 554_003).await?;
 					let existing = OAuthDynamicClient::objects()
 						.filter(OAuthDynamicClient::field_tenant().eq(c.tenant.as_str()))
 						.filter(OAuthDynamicClient::field_issuer().eq(c.issuer.as_str()))
@@ -540,14 +532,22 @@ impl OAuthAuthorization {
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::OAuthAuthorization);
 		let (row, now) = pool
 			.atomic(&scope, async |tx| {
-				let row = Self::objects()
-					.filter(Self::field_state_hash().eq(state_hash))
-					.select_for_update()
-					.all_with_executor(tx)
-					.await
-					.map_err(reinhardt::core::exception::Error::from)?
-					.pop()
-					.ok_or(crate::Error::Unauthorized)?;
+				let row = crate::database::lock_order::queries::query_optional_model::<Self>(
+					tx,
+					crate::database::lock_order::LockResource::OauthAuthorizations,
+					vec![crate::database::lock_order::LockKey::Text(
+						state_hash.clone(),
+					)],
+					crate::database::lock_order::LockMode::Update,
+					None,
+					Query::select()
+						.column(reinhardt::query::ColumnRef::Asterisk)
+						.from(Alias::new(Self::table_name()))
+						.and_where(Expr::col("state_hash").eq(Expr::value(state_hash)))
+						.to_owned(),
+				)
+				.await?
+				.ok_or(crate::Error::Unauthorized)?;
 				Self::objects()
 					.filter(Self::field_state_hash().eq(row.state_hash.clone()))
 					.delete_with_conn(tx)
@@ -599,58 +599,80 @@ pub async fn answer_pending(
 		.map_err(reinhardt::core::exception::Error::from)?;
 	control_tx.commit().await?;
 	let mut tx = execution.begin(&scope).await?.into_executor().await?;
-	for grant in grants {
-		let (sql, values) = Query::select()
-			.columns(["id", "prompt"].map(Alias::new))
+	if grants.is_empty() {
+		tx.commit().await?;
+		return Ok(());
+	}
+	let run_ids: Vec<Uuid> = grants.iter().map(|grant| grant.run_id).collect();
+	let rows = crate::database::lock_order::query_all(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::HumanRequests,
+		run_ids
+			.iter()
+			.copied()
+			.map(crate::database::lock_order::LockKey::Uuid)
+			.collect(),
+		crate::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
+			.columns(["id", "run_id", "prompt"].map(Alias::new))
 			.from(Alias::new("human_requests"))
 			.and_where(Expr::col("tenant").eq(Expr::value(owner.tenant.clone())))
-			.and_where(Expr::col("run_id").eq(Expr::value(grant.run_id)))
+			.and_where(Expr::col("run_id").is_in(run_ids.into_iter().map(Expr::value)))
 			.and_where(Expr::col("kind").eq(Expr::value(
 				aidash_domain::oauth_connections::CONNECTION_REQUEST_KIND,
 			)))
 			.and_where(Expr::col("response").is_null())
 			.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
-			.lock(reinhardt::query::LockType::Update)
-			.build(PostgresQueryBuilder);
-		for row in tx.fetch_all(&sql, convert_values(values)).await? {
-			let value = QueryRow::from_backend_row(row).data;
-			let payload: serde_json::Value =
-				serde_json::from_str(value["prompt"].as_str().unwrap_or_default())
-					.unwrap_or_default();
-			if payload["resource"].as_str() != Some(resource) {
-				continue;
-			}
-			let id: Uuid = serde_json::from_value(value["id"].clone())?;
-			let run = crate::apps::execution::models::Run::read_in(tx.as_mut(), grant.run_id, None)
-				.await?
-				.ok_or(Error::Forbidden)?;
-			let expired = matches!(&run.state, aidash_domain::RunState::Waiting(wait) if matches!(wait.as_ref(),aidash_domain::WaitingState::Human {request_id, answer_by:Some(deadline),..} if *request_id == id && *deadline <= chrono::Utc::now()));
-			let response = serde_json::json!({"connected":!expired});
-			let (sql, values) = Query::update()
-				.table(Alias::new("human_requests"))
-				.value_expr(Alias::new("response"), Expr::value(response.clone()))
-				.value_expr(
-					Alias::new("answered_by"),
-					Expr::value(if expired {
-						"system".to_owned()
-					} else {
-						owner.subject.clone()
-					}),
-				)
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.and_where(Expr::col("response").is_null())
-				.returning_all()
-				.build(PostgresQueryBuilder);
-			let answered = tx.fetch_one(&sql, convert_values(values)).await?;
-			crate::apps::execution::models::event_records::append_run(
-				tx.as_mut(),
-				grant.run_id,
-				Some(grant.thread_id),
-				"human.answered",
-				QueryRow::from_backend_row(answered).data,
-			)
-			.await?;
+			.to_owned(),
+		None,
+		Some("id"),
+	)
+	.await?;
+	for row in rows {
+		let row = row.into_inner();
+		let value = QueryRow::from_backend_row(row).data;
+		let payload: serde_json::Value =
+			serde_json::from_str(value["prompt"].as_str().unwrap_or_default()).unwrap_or_default();
+		if payload["resource"].as_str() != Some(resource) {
+			continue;
 		}
+		let id: Uuid = serde_json::from_value(value["id"].clone())?;
+		let run_id: Uuid = serde_json::from_value(value["run_id"].clone())?;
+		let run = crate::apps::execution::models::Run::read_in(tx.as_mut(), run_id, None)
+			.await?
+			.ok_or(Error::Forbidden)?;
+		let expired = matches!(&run.state, aidash_domain::RunState::Waiting(wait) if matches!(wait.as_ref(),aidash_domain::WaitingState::Human {request_id, answer_by:Some(deadline),..} if *request_id == id && *deadline <= chrono::Utc::now()));
+		let response = serde_json::json!({"connected":!expired});
+		let (sql, values) = Query::update()
+			.table(Alias::new("human_requests"))
+			.value_expr(Alias::new("response"), Expr::value(response.clone()))
+			.value_expr(
+				Alias::new("answered_by"),
+				Expr::value(if expired {
+					"system".to_owned()
+				} else {
+					owner.subject.clone()
+				}),
+			)
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.and_where(Expr::col("response").is_null())
+			.returning_all()
+			.build(PostgresQueryBuilder);
+		let answered = tx.fetch_one(&sql, convert_values(values)).await?;
+		let thread_id = grants
+			.iter()
+			.find(|grant| grant.run_id == run_id)
+			.map(|grant| grant.thread_id)
+			.ok_or(Error::Forbidden)?;
+		crate::apps::execution::models::event_records::append_run(
+			tx.as_mut(),
+			run_id,
+			Some(thread_id),
+			"human.answered",
+			QueryRow::from_backend_row(answered).data,
+		)
+		.await?;
 	}
 	tx.commit().await?;
 	Ok(())

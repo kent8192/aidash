@@ -6,8 +6,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0331_drive_job_staging", "execution")
-		.add_dependency("execution", "0330_checkpoint_trees_state")
+	Migration::new("0333_drive_job_staging", "execution")
+		.add_dependency("execution", "0332_card_judge_requests")
 		.database_only(true)
 		.atomic(true)
 		.add_operation(Operation::AddColumn {
@@ -112,7 +112,7 @@ pub(super) fn migration() -> Migration {
 		})
 		// Reinhardt has no operations for forced PostgreSQL row-level security.
 		.add_operation(Operation::RunSQL {
-			sql: include_str!("sql/forward/0331_drive_job_staging_rls.sql").into(),
-			reverse_sql: Some(include_str!("sql/backward/0331_drive_job_staging_rls.sql").into()),
+			sql: include_str!("sql/forward/0333_drive_job_staging_rls.sql").into(),
+			reverse_sql: Some(include_str!("sql/backward/0333_drive_job_staging_rls.sql").into()),
 		})
 }

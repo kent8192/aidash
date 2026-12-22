@@ -23,6 +23,7 @@ struct DelayedReceipt {
 	inner: MemoryBlobStore,
 	written: Notify,
 	resume: Notify,
+	deletes: std::sync::atomic::AtomicU32,
 }
 
 #[async_trait::async_trait]
@@ -104,6 +105,10 @@ impl BlobStore for DelayedReceipt {
 		digest: aidash_domain::capabilities::Digest,
 		generation: aidash_application::ports::blob_store::StorageGeneration,
 	) -> aidash_application::Result<()> {
+		self.deletes
+			.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+		// Slower than one database settlement may take.
+		tokio::time::sleep(Duration::from_millis(500)).await;
 		self.inner.delete_at(io, tenant, digest, generation).await
 	}
 	async fn stage_stream_at(
@@ -211,54 +216,214 @@ async fn another_writer_can_publish_while_the_first_put_awaits_its_receipt(
 		.and_where(Expr::col("tenant").eq("acme"))
 		.limit(1)
 		.to_string(PostgresQueryBuilder);
-	tokio::time::timeout(Duration::from_secs(10), async {
-		while native::query_scalar::<uuid::Uuid>(&pending)
+	// The reservation goes first, whatever the store does, and the marker last.
+	for table in ["core_blob_uploads", "core_blob_deletions"] {
+		tokio::time::timeout(Duration::from_secs(10), async {
+			while native::query_scalar::<String>(
+				&Query::select()
+					.column("tenant")
+					.from(table)
+					.and_where(Expr::col("tenant").eq("acme"))
+					.limit(1)
+					.to_string(PostgresQueryBuilder),
+			)
 			.scalar_optional(store.control_pool.in_scope(&scope))
 			.await
 			.unwrap()
 			.is_some()
-		{
-			tokio::time::sleep(Duration::from_millis(25)).await;
+			{
+				tokio::time::sleep(Duration::from_millis(25)).await;
+			}
+		})
+		.await
+		.unwrap_or_else(|_| panic!("a row stayed in {table}"));
+	}
+	assert_eq!(blobs.deletes.load(std::sync::atomic::Ordering::SeqCst), 1);
+	assert!(
+		!blobs
+			.exists("acme", abandoned.parse().unwrap())
+			.await
+			.unwrap()
+	);
+}
+
+fn db_error(
+	code: &str,
+	kind: reinhardt::core::exception::DatabaseErrorKind,
+	message: &str,
+) -> crate::Error {
+	use reinhardt::core::exception::DatabaseError;
+	crate::Error::Framework(DatabaseError::new(kind, message).with_code(code).into())
+}
+
+fn fast_policy() -> crate::database::leased_settlement::SettlementPolicy {
+	crate::database::leased_settlement::SettlementPolicy {
+		retry: crate::database::retry::Bounded {
+			max_attempts: 4,
+			first: Duration::from_millis(5),
+			cap: Duration::from_millis(15),
+			budget: Duration::from_millis(120),
+		},
+		lock_reserve: Duration::from_millis(10),
+		max_lock_timeout: Duration::from_millis(50),
+	}
+}
+
+#[tokio::test]
+async fn transfer_settlement_retries_55p03_and_40p01_and_halts_on_08007() {
+	use crate::database::leased_settlement::{self, CommitOutcome, SettlementError};
+	use reinhardt::core::exception::DatabaseErrorKind;
+	use std::sync::atomic::{AtomicU32, Ordering};
+
+	// Transient 55P03 and 40P01 recover within one bounded settlement pass.
+	let attempts = AtomicU32::new(0);
+	leased_settlement::retry_settlement("capability_object_publish", fast_policy(), |_deadline| {
+		let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+		async move {
+			match attempt {
+				0 => Err(db_error(
+					"55P03",
+					DatabaseErrorKind::Timeout,
+					"lock timeout",
+				)),
+				1 => Err(db_error(
+					"40P01",
+					DatabaseErrorKind::Transaction,
+					"deadlock detected",
+				)),
+				_ => Ok(()),
+			}
 		}
 	})
 	.await
-	.expect("both physical reservations must eventually retire");
-	let mut sweep = store.control_pool.begin(&scope).await.unwrap();
-	assert_eq!(
-		deletion::mark_unreferenced(&mut sweep, "acme", &hash)
-			.await
-			.unwrap(),
-		Collection::Retained,
+	.unwrap();
+	assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+	// Lost commit reply (08007) halts immediately without retrying or double-charging.
+	let attempts = AtomicU32::new(0);
+	let err = leased_settlement::retry_settlement(
+		"capability_object_publish",
+		fast_policy(),
+		|_deadline| {
+			attempts.fetch_add(1, Ordering::SeqCst);
+			async {
+				Err::<(), _>(db_error(
+					"08007",
+					DatabaseErrorKind::Connection,
+					"transaction resolution unknown",
+				))
+			}
+		},
+	)
+	.await
+	.unwrap_err();
+	match err {
+		SettlementError::AmbiguousCommit {
+			error,
+			outcome,
+			attempts: count,
+		} => {
+			assert!(error.has_database_code("08007"));
+			assert_eq!(outcome, CommitOutcome::UnknownLostReply);
+			assert_eq!(count, 1);
+		}
+		other => panic!("expected AmbiguousCommit on 08007, got {other:?}"),
+	}
+	assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+	// Ownership/quota conflicts are never retried.
+	let attempts = AtomicU32::new(0);
+	let err = leased_settlement::retry_settlement(
+		"capability_object_publish",
+		fast_policy(),
+		|_deadline| {
+			attempts.fetch_add(1, Ordering::SeqCst);
+			async { Err::<(), _>(crate::Error::Conflict("UPLOAD_RESERVATION_CHANGED".into())) }
+		},
+	)
+	.await
+	.unwrap_err();
+	assert!(matches!(
+		err,
+		SettlementError::NonRetryable { attempts: 1, .. }
+	));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_transfer_stops_before_its_last_confirmed_lease_ends() {
+	use super::transfer::keep_alive;
+	use std::sync::Mutex;
+	use tokio::time::Instant;
+	// Arrange: the first renewal is confirmed, every later one meets contention.
+	let started = Instant::now();
+	let confirmed = Mutex::new(started);
+	let mut beats = 0;
+	// Act
+	let stopped: crate::Result<()> = keep_alive(
+		&confirmed,
+		|| {
+			beats += 1;
+			let renewed = beats == 1;
+			async move { Ok(renewed) }
+		},
+		std::future::pending(),
+	)
+	.await;
+	// Assert: the two-minute lease confirmed at 30 s was never outlived.
+	assert!(
+		matches!(stopped, Err(crate::Error::Conflict(_))),
+		"{stopped:?}"
 	);
-	let owner = native::query_scalar::<String>(
-		&Query::select()
-			.column("digest")
-			.from("core_objects")
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut *sweep)
-	.await
-	.unwrap();
-	let charged = native::query_scalar::<i64>(
-		&Query::select()
-			.column("used_bytes")
-			.from("core_quotas")
-			.and_where(Expr::col("tenant").eq("acme"))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut *sweep)
-	.await
-	.unwrap();
-	sweep.commit().await.unwrap();
-	assert_eq!(owner, hash);
-	assert_eq!(charged, bytes.len() as i64);
-	let mut reader = blobs
-		.get("acme", hash.parse().unwrap(), None)
-		.await
-		.unwrap()
-		.unwrap();
-	let mut actual = Vec::new();
-	reader.read_to_end(&mut actual).await.unwrap();
-	assert_eq!(actual, bytes);
+	let confirmed = *confirmed.lock().unwrap();
+	assert_eq!(confirmed, started + Duration::from_secs(30));
+	assert!(started.elapsed() < Duration::from_secs(150));
+	assert!(beats > 4, "a refused beat is repeated: {beats}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_renewed_transfer_outlives_several_leases() {
+	use super::transfer::keep_alive;
+	let confirmed = std::sync::Mutex::new(tokio::time::Instant::now());
+	let result = keep_alive(&confirmed, || async { Ok(true) }, async {
+		tokio::time::sleep(Duration::from_secs(600)).await;
+		Ok(7)
+	})
+	.await;
+	assert_eq!(result.unwrap(), 7);
+}
+
+/// A task that was not scheduled past the end of its lease must not touch the
+/// store again, although its transfer and its timers are all ready by then.
+#[tokio::test(start_paused = true)]
+async fn a_transfer_that_resumes_after_its_lease_is_not_polled_again() {
+	use super::transfer::keep_alive;
+	use std::{
+		cell::{Cell, RefCell},
+		task::{Poll, Waker},
+	};
+	let confirmed = std::sync::Mutex::new(tokio::time::Instant::now());
+	let polls = Cell::new(0);
+	let waker = RefCell::new(None::<Waker>);
+	let transfer = keep_alive(
+		&confirmed,
+		|| async { Ok(true) },
+		std::future::poll_fn(|context| {
+			polls.set(polls.get() + 1);
+			if polls.get() > 1 {
+				return Poll::Ready(Ok(()));
+			}
+			*waker.borrow_mut() = Some(context.waker().clone());
+			Poll::Pending
+		}),
+	);
+	let late = async {
+		tokio::time::advance(Duration::from_secs(121)).await;
+		waker.borrow_mut().take().unwrap().wake();
+	};
+	let (stopped, ()) = tokio::join!(transfer, late);
+	assert!(
+		matches!(stopped, Err(crate::Error::Conflict(_))),
+		"{stopped:?}"
+	);
+	assert_eq!(polls.get(), 1);
 }

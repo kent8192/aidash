@@ -143,17 +143,22 @@ pub async fn start_conducted_handoff(
 						cursor: 0,
 						resume,
 					})?;
-					crate::database::native::query(
-						&Query::update()
-							.table(Alias::new("task_executions"))
-							.value(Alias::new("phase"), "WAITING")
-							.value(Alias::new("pending"), run.stored_pending()?)
-							.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
-							.and_where(Expr::col("id").eq(Expr::value(run.id)))
-							.and_where(Expr::col("revision").eq(Expr::value(run.revision)))
-							.to_string(PostgresQueryBuilder),
+					let pending = run.stored_pending()?;
+					crate::database::lock_order::execute_update_for_mode(
+						&mut **access.tx,
+						crate::database::lock_order::LockResource::TaskExecutions,
+						vec![crate::database::lock_order::LockKey::Uuid(run.id)],
+						crate::database::lock_order::LockMode::Update,
+						true,
+						|update| {
+							update
+								.value(Alias::new("phase"), "WAITING")
+								.value(Alias::new("pending"), pending)
+								.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
+								.and_where(Expr::col("id").eq(Expr::value(run.id)))
+								.and_where(Expr::col("revision").eq(Expr::value(run.revision)));
+						},
 					)
-					.execute(&mut **access.tx)
 					.await?;
 					Ok((thread, task, run, agent_task))
 				})
@@ -888,7 +893,12 @@ pub async fn reconcile_pass(f: &Federation) -> Result<()> {
 pub async fn deliver_notice(f: &Federation, run: Uuid, content: &str, key: &str) -> Result<()> {
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme")?;
 	let mut tx = f.store.pool.begin(&scope).await?;
-	crate::apps::execution::models::RunInput::reserve_recipient(&mut *tx, run).await?;
+	crate::apps::execution::models::RunInput::reserve_recipient(
+		&mut *tx,
+		run,
+		crate::database::lock_order::LockMode::KeyShare,
+	)
+	.await?;
 	conductor::work_queues::deliver_notice_in(
 		&f.store,
 		&mut *tx,
@@ -913,15 +923,19 @@ pub async fn end_run_before_the_sweep(f: &Federation, run: Uuid) -> Result<()> {
 	let mut tx = f.store.pool.begin(&scope).await?;
 	let mut ended = crate::apps::execution::models::RunInput::read_run(&mut *tx, run).await?;
 	ended.state = aidash_domain::RunState::Completed(aidash_domain::run_state::TerminalState {});
-	crate::database::native::query(
-		&Query::update()
-			.table(Alias::new("task_executions"))
-			.value(Alias::new("phase"), "COMPLETED")
-			.value(Alias::new("pending"), ended.stored_pending()?)
-			.and_where(Expr::col("id").eq(Expr::value(run)))
-			.to_string(PostgresQueryBuilder),
+	let pending = ended.stored_pending()?;
+	crate::database::lock_order::execute_update_for(
+		&mut *tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(run)],
+		false,
+		|update| {
+			update
+				.value(Alias::new("phase"), "COMPLETED")
+				.value(Alias::new("pending"), pending)
+				.and_where(Expr::col("id").eq(Expr::value(run)));
+		},
 	)
-	.execute(&mut *tx)
 	.await?;
 	conductor::journal::record_run_ended_in(
 		&mut *tx,
@@ -949,6 +963,8 @@ pub async fn participant_wait(
 	let participant = crate::apps::execution::models::RunInput::read_run(&mut *tx, run).await?;
 	let decision =
 		conductor::requests::participant_wait(&f.store, &mut *tx, &participant, request).await?;
+	// A save of this Run can follow in the same transaction.
+	crate::apps::execution::models::RunInput::queue_receiver(&mut *tx, run).await?;
 	tx.rollback().await?;
 	Ok(decision)
 }
@@ -982,7 +998,7 @@ pub async fn conductor_wait_around(
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme")?;
 	let mut tx = f.store.pool.begin(&scope).await?;
 	let conductor = crate::apps::execution::models::RunInput::read_run(&mut *tx, run).await?;
-	let ledger = requests::wait_ledger(&f.store, &mut *tx, &conductor).await?;
+	let ledger = requests::wait_ledger(&f.store, &mut *tx, &conductor, true).await?;
 	reconciled.await;
 	let denial = match &ledger {
 		Some(ledger) => {
@@ -990,6 +1006,10 @@ pub async fn conductor_wait_around(
 		}
 		None => None,
 	};
+	if denial.is_none() {
+		// The save of the wait, or the completion, writes the Conductor's Run.
+		crate::apps::execution::models::RunInput::queue_receiver(&mut *tx, run).await?;
+	}
 	decided.await;
 	tx.rollback().await?;
 	Ok(denial.map(|(denial, _)| denial))
@@ -1010,15 +1030,22 @@ pub async fn binding_waits_for_the_card(f: &Federation, member: Uuid) -> Result<
 			aidash_domain::ForbiddenReason::HandoffProvenanceDenied,
 		))?;
 	let card = requests::card_of_team(&mut *holder, team).await?;
-	CardHead::lock(&mut *holder, card).await?;
+	CardHead::lock_ordered(&mut *holder, card).await?;
+	let waits = binding_waits(f, team).await;
+	holder.rollback().await?;
+	waits
+}
+
+/// Whether an operation of its own that binds a successor on `team` finds a lock held.
+async fn binding_waits(f: &Federation, team: Uuid) -> Result<bool> {
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme")?;
 	let mut binding = f.store.pool.begin(&scope).await?;
 	crate::database::authority_change::set_local(&mut *binding, "lock_timeout", "50ms".into())
 		.await?;
-	let held = requests::hold_for_bind(&mut *binding, team)
+	let held = conductor::requests::hold_for_bind(&mut *binding, team)
 		.await
 		.map(|_| ());
 	binding.rollback().await?;
-	holder.rollback().await?;
 	match held {
 		Ok(()) => Ok(false),
 		Err(error) if error.has_database_code("55P03") => Ok(true),

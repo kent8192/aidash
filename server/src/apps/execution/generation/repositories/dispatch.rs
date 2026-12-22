@@ -14,7 +14,7 @@ use aidash_domain::generation::{
 use async_trait::async_trait;
 use reinhardt::query::ColumnRef::Asterisk;
 use reinhardt::query::{
-	Alias, Expr, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
 use serde_json::{Value, json};
 
@@ -118,20 +118,22 @@ impl GenerationDispatchRepository for NativeDispatch {
 						.execute(&mut **tx)
 						.await?;
 						let record: StoredDispatch = {
-							let query_bind_1 = input.usage.attempt_id;
-							crate::database::native::query_as(
-								&Query::select()
-									.column(Asterisk)
+							let mut query =
+Query::select()
+									;
+			query
+				.column(Asterisk)
 									.from(Alias::new("generation_remote_dispatches"))
-									.and_where(SimpleExpr::CustomWithExpr(
-										"(attempt_id=?)".to_owned(),
-										vec![Expr::value(query_bind_1.to_owned()).into()],
-									))
-									.lock(LockType::Share)
-									.to_string(PostgresQueryBuilder),
+									.and_where(Expr::col("attempt_id").eq(Expr::value(input.usage.attempt_id)));
+			let row = crate::database::lock_order::query_one(tx.as_mut(),
+				crate::database::lock_order::LockResource::GenerationRemoteDispatches, vec![crate::database::lock_order::LockKey::Uuid(input.usage.attempt_id)],
+									crate::database::lock_order::LockMode::Share,
+				None,
+				query,
 							)
-							.fetch_one(&mut **tx)
-							.await?
+							.await?;
+			crate::database::native::Decode::decode(&row, &[])
+							?
 						};
 						let record: Record = record.into();
 						aidash_application::generation::dispatch::verify_prepared(

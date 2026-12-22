@@ -1,11 +1,11 @@
 //! Tenant-controlled reach of built-in cross-Run memory.
 mod requester;
+use crate::database::lock_order::{self, GatewayLock, LockKey, LockMode, LockResource};
 use crate::{Error, Result, database::native};
 use aidash_domain::memory::{Bank, RecallAudience, SharingScope};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, OnConflict, PostgresQueryBuilder, Query,
-	QueryStatementBuilder,
+	Alias, Expr, ExprTrait, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 pub(crate) use requester::may_read;
 use uuid::Uuid;
@@ -14,52 +14,106 @@ pub(crate) async fn get(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 ) -> Result<(SharingScope, i64)> {
-	read_sharing(tx, tenant, false).await
+	if !lock_order::gateway_found(tx, GatewayLock::Tenant(tenant.to_owned())).await? {
+		return Err(Error::NotFound("tenant".into()));
+	}
+	let mut settings = scope_query(tenant);
+	if !lock_order::gateway_found(tx, GatewayLock::Sharing(tenant.to_owned())).await? {
+		settings.and_where(Expr::value(false));
+	}
+	scope_of(
+		native::query(&settings.to_string(PostgresQueryBuilder))
+			.fetch_optional(tx)
+			.await?,
+	)
 }
 
 pub(crate) async fn for_lease(
 	lease: &mut super::access::Lease<'_>,
 	tenant: &str,
 ) -> Result<(SharingScope, i64)> {
+	lock_tenant(lease.tx(), tenant).await?;
 	let direct = crate::database::gateway_locks::deployment(lease.tx());
-	read_sharing(&mut **lease.tx(), tenant, direct).await
+	lock_scope(lease.tx(), tenant, direct).await
 }
 
-async fn read_sharing(
-	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	direct: bool,
-) -> Result<(SharingScope, i64)> {
-	let mut tenants = Query::select();
-	tenants
+/// Keep the Tenant (rank 160) while its scope is read. A bank's row names it,
+/// so later locks may be held already.
+async fn lock_tenant(tx: &mut native::Transaction, tenant: &str) -> Result<()> {
+	if !crate::database::gateway_locks::deployment(tx) {
+		return if lock_order::gateway_found_late(
+			tx.as_mut(),
+			GatewayLock::Tenant(tenant.to_owned()),
+		)
+		.await?
+		{
+			Ok(())
+		} else {
+			Err(Error::NotFound("tenant".into()))
+		};
+	}
+	let mut query = Query::select();
+	query
 		.column(Alias::new("name"))
 		.from(Alias::new("tenants"))
 		.and_where(Expr::col("name").eq(tenant));
-	if direct {
-		tenants.lock(LockType::KeyShare);
-	} else if !crate::database::gateway_locks::found(tx, "public.aidash_lock_tenant()", vec![])
+	let keys = vec![LockKey::Text(tenant.to_owned())];
+	let behavior = lock_order::late(tx, LockResource::Tenants, &keys);
+	lock_order::query_one(
+		tx.as_mut(),
+		LockResource::Tenants,
+		keys,
+		LockMode::KeyShare,
+		behavior,
+		query,
+	)
+	.await?;
+	Ok(())
+}
+
+/// Lock and read `memory_tenant_scope` (rank 2640) assuming the caller has
+/// already locked `tenants` (rank 160).
+pub(crate) async fn lock_scope(
+	tx: &mut native::Transaction,
+	tenant: &str,
+	direct: bool,
+) -> Result<(SharingScope, i64)> {
+	let mut settings = scope_query(tenant);
+	let row = if direct {
+		let keys = vec![LockKey::Text(tenant.to_owned())];
+		let behavior = lock_order::late(tx, LockResource::MemoryTenantScope, &keys);
+		lock_order::query_optional(
+			tx.as_mut(),
+			LockResource::MemoryTenantScope,
+			keys,
+			LockMode::Share,
+			behavior,
+			settings,
+			None,
+		)
 		.await?
-	{
-		return Err(Error::NotFound("tenant".into()));
-	}
-	native::query(&tenants.to_string(PostgresQueryBuilder))
-		.fetch_one(&mut *tx)
-		.await?;
+	} else {
+		if !lock_order::gateway_found_late(tx.as_mut(), GatewayLock::Sharing(tenant.to_owned()))
+			.await?
+		{
+			settings.and_where(Expr::value(false));
+		}
+		native::query(&settings.to_string(PostgresQueryBuilder))
+			.fetch_optional(&mut **tx)
+			.await?
+	};
+	scope_of(row)
+}
+
+fn scope_query(tenant: &str) -> reinhardt::query::SelectStatement {
 	let mut settings = Query::select();
 	settings
 		.columns(["scope", "revision"].map(Alias::new))
 		.from(Alias::new("memory_tenant_scope"))
 		.and_where(Expr::col("tenant").eq(tenant));
-	if direct {
-		settings.lock(LockType::Share);
-	} else if !crate::database::gateway_locks::found(tx, "public.aidash_lock_sharing()", vec![])
-		.await?
-	{
-		settings.and_where(Expr::value(false));
-	}
-	let row = native::query(&settings.to_string(PostgresQueryBuilder))
-		.fetch_optional(tx)
-		.await?;
+	settings
+}
+fn scope_of(row: Option<native::Row>) -> Result<(SharingScope, i64)> {
 	match row {
 		Some(row) => Ok((
 			from_stored(&row.try_get::<String>("scope")?)?,
@@ -92,15 +146,19 @@ pub(crate) async fn set(
 	scope: SharingScope,
 	expected: i64,
 ) -> Result<i64> {
-	native::query(
-		&Query::select()
-			.column(Alias::new("name"))
-			.from(Alias::new("tenants"))
-			.and_where(Expr::col("name").eq(tenant))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+	let mut tenant_lock = Query::select();
+	tenant_lock
+		.column(Alias::new("name"))
+		.from(Alias::new("tenants"))
+		.and_where(Expr::col("name").eq(tenant));
+	lock_order::query_one(
+		tx,
+		LockResource::Tenants,
+		vec![LockKey::Text(tenant.to_owned())],
+		LockMode::Update,
+		None,
+		tenant_lock,
 	)
-	.fetch_one(&mut *tx)
 	.await?;
 	let (_, current) = get(tx, tenant).await?;
 	if current != expected || current < 0 || current == i64::MAX {
@@ -196,17 +254,32 @@ impl<'a> Reader<'a> {
 		bank: &aidash_domain::memory::Bank,
 		run: &'a aidash_domain::RunMetadata,
 	) -> Result<Self> {
-		let thread_read = may_read(lease, run.thread_id, bank).await?;
+		Self::for_bank_with_scopes(lease, bank, run, None).await
+	}
+
+	pub(crate) async fn for_bank_with_scopes(
+		lease: &mut super::access::Lease<'_>,
+		bank: &aidash_domain::memory::Bank,
+		run: &'a aidash_domain::RunMetadata,
+		preloaded_scopes: Option<&std::collections::BTreeMap<String, (SharingScope, i64)>>,
+	) -> Result<Self> {
 		let local = bank.thread == run.thread_id;
+		// Lock Tenants (160) before `may_read` locks Threads (1560) /
+		// AuthorizationThreads (1570) so `for_lease` after `may_read` only
+		// acquires MemoryTenantScope (2640).
+		if !local {
+			lock_tenant(lease.tx(), &bank.tenant).await?;
+		}
+		let thread_read = may_read(lease, run.thread_id, bank).await?;
 		// Only a shared bank of another Thread can hold a fact without a
 		// source Thread; `permits` admits nothing else from it.
 		if !thread_read && (local || bank.participant.is_some()) {
 			return Err(Error::Forbidden);
 		}
-		// A local Unit needs neither the Tenant scope nor the requester's
-		// Duty: `permits` admits it on the proven Thread read alone.
 		let (scope, revision) = if local {
 			(SharingScope::default(), 0)
+		} else if let Some(pair) = preloaded_scopes.and_then(|m| m.get(&bank.tenant)).copied() {
+			pair
 		} else {
 			for_lease(lease, &bank.tenant).await?
 		};
@@ -425,25 +498,17 @@ impl<'a> Reader<'a> {
 		Ok(has_run || self.audience.same_thread)
 	}
 }
-pub(crate) async fn require_unit(
-	lease: &mut super::access::Lease<'_>,
-	unit: &aidash_domain::memory::Unit,
-	run: &aidash_domain::RunMetadata,
-	bound: usize,
-) -> Result<()> {
-	require_unit_in(lease, unit, run, bound, false).await
-}
-
-/// [`require_unit`] that, with `other_nodes`, also admits a shared bank of
-/// another Node the Run's identity may use (see [`Reader::with_published_node`]).
-pub(crate) async fn require_unit_in(
+/// Enforce read access for `unit` and, with `other_nodes`, also admit a shared
+/// bank of another Node the Run's identity may use (see [`Reader::with_published_node`]).
+pub(crate) async fn require_unit_in_with_scopes(
 	lease: &mut super::access::Lease<'_>,
 	unit: &aidash_domain::memory::Unit,
 	run: &aidash_domain::RunMetadata,
 	bound: usize,
 	other_nodes: bool,
+	preloaded_scopes: Option<&std::collections::BTreeMap<String, (SharingScope, i64)>>,
 ) -> Result<()> {
-	let mut reader = Reader::for_bank(lease, &unit.bank, run).await?;
+	let mut reader = Reader::for_bank_with_scopes(lease, &unit.bank, run, preloaded_scopes).await?;
 	if other_nodes {
 		reader = reader.with_published_node(lease, &unit.bank, run).await?;
 	}
@@ -668,51 +733,54 @@ mod tests {
 			)
 			.unwrap();
 			let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
-			native::query(
-				&Query::insert()
-					.into_table(Alias::new("task_executions"))
-					.columns(
-						[
-							"id",
-							"task_id",
-							"thread_id",
-							"home_node",
-							"node",
-							"agent_id",
-							"agent_version",
-							"phase",
-							"pending",
-							"revision",
-							"tenant",
-						]
-						.map(Alias::new),
-					)
-					.from_subquery(
-						Query::select()
-							.expr(Expr::value(run))
-							.expr(Expr::value(task.id))
-							.expr(Expr::value(thread))
-							.expr(Expr::value(
-								aidash_domain::nodes::NodeAddress::derived(
-									store.deployment.as_str(),
-									"acme",
-								)
-								.to_string(),
-							))
-							.expr(Expr::value(
-								aidash_domain::nodes::NodeName::derived("acme").to_string(),
-							))
-							.expr(Expr::value(agent))
-							.expr(Expr::value("1.0.0"))
-							.expr(Expr::value("COMPLETED"))
-							.expr(Expr::value(pending))
-							.expr(Expr::value(1_i64))
-							.expr(Expr::value("acme"))
-							.to_owned(),
-					)
-					.to_string(PostgresQueryBuilder),
+			lock_order::execute_fresh_row(
+				tx.as_mut(),
+				LockResource::TaskExecutions,
+				LockKey::Uuid(run),
+				None,
+				|insert| {
+					insert
+						.columns(
+							[
+								"id",
+								"task_id",
+								"thread_id",
+								"home_node",
+								"node",
+								"agent_id",
+								"agent_version",
+								"phase",
+								"pending",
+								"revision",
+								"tenant",
+							]
+							.map(Alias::new),
+						)
+						.from_subquery(
+							Query::select()
+								.expr(Expr::value(run))
+								.expr(Expr::value(task.id))
+								.expr(Expr::value(thread))
+								.expr(Expr::value(
+									aidash_domain::nodes::NodeAddress::derived(
+										store.deployment.as_str(),
+										"acme",
+									)
+									.to_string(),
+								))
+								.expr(Expr::value(
+									aidash_domain::nodes::NodeName::derived("acme").to_string(),
+								))
+								.expr(Expr::value(agent))
+								.expr(Expr::value("1.0.0"))
+								.expr(Expr::value("COMPLETED"))
+								.expr(Expr::value(pending))
+								.expr(Expr::value(1_i64))
+								.expr(Expr::value("acme"))
+								.to_owned(),
+						);
+				},
 			)
-			.execute(&mut *tx)
 			.await
 			.unwrap();
 			tx.commit().await.unwrap();
@@ -757,12 +825,24 @@ mod tests {
 					get(&mut **lease.tx(), "acme").await.unwrap().0,
 					SharingScope::TenantAgent
 				);
-				assert_eq!(
-					set(&mut **lease.tx(), "acme", SharingScope::TenantAgent, 0)
-						.await
-						.unwrap(),
-					1
-				);
+				Ok(())
+			})
+			.await
+			.unwrap();
+			store
+				.pool
+				.scoped_with(outside, &scope, async |tx| {
+					assert_eq!(
+						set(tx.as_mut(), "acme", SharingScope::TenantAgent, 0)
+							.await
+							.unwrap(),
+						1
+					);
+					Ok(())
+				})
+				.await
+				.unwrap();
+			super::super::access::Lease::scoped_within(outside, &store, &scope, async |lease| {
 				let audience = RecallAudience {
 					scope: SharingScope::TenantAgent,
 					same_thread: false,
@@ -845,7 +925,7 @@ mod tests {
 		// The reader is a different, live Thread owned by alice. A deny on the
 		// source Thread makes her read the case the fix must catch. The
 		// deployment lease keeps `scope` (the worker's own authority) out of the
-		// way, so only `require_unit` can refuse.
+		// way, so only `require_unit_in` can refuse.
 		let reader = store
 			.create_thread(
 				&aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
@@ -948,14 +1028,15 @@ mod tests {
 						.expr(Expr::value(unit.stale))
 						.expr(Expr::value(unit.bank.tenant.clone()))
 						.expr(Expr::value(false));
-					native::query(
-						&Query::insert()
-							.into_table(Alias::new("memory_units"))
-							.columns(columns)
-							.from_subquery(select)
-							.to_string(PostgresQueryBuilder),
+					lock_order::execute_fresh_row(
+						lease.tx().as_mut(),
+						LockResource::MemoryUnits,
+						LockKey::Uuid(unit.id),
+						None,
+						|insert| {
+							insert.columns(columns).from_subquery(select);
+						},
 					)
-					.execute(&mut **lease.tx())
 					.await
 					.unwrap();
 					let run = aidash_domain::Run {

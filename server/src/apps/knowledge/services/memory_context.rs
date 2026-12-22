@@ -501,6 +501,49 @@ pub(crate) async fn current_unit(
 	run: &Run,
 	unit: &Unit,
 ) -> Result<()> {
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	// Peek at the bank's settings unlocked so `sharing::Reader::for_bank`
+	// (Tenants 160 -> Threads 1560 -> AuthorizationThreads 1570 ->
+	// MemoryTenantScope 2640) runs BEFORE `scope` (2650/2660/2730) and
+	// `units::load` (2800).
+	let builtin_id = aidash_domain::registry::bindings::memory_defaults::MEMORY_ID;
+	let builtin_version = aidash_domain::registry::bindings::memory_defaults::VERSION;
+	let preview_provider = if let Some(bank_id) =
+		super::super::repositories::native_memory::bank_id(lease, &unit.bank, false).await?
+	{
+		crate::database::native::query(
+			&Query::select()
+				.columns(["provider_id", "provider_version"].map(Alias::new))
+				.from(Alias::new("memory_bank_settings"))
+				.and_where(Expr::col("bank_id").eq(Expr::value(bank_id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut **lease.tx())
+		.await?
+		.map(|row| -> Result<aidash_domain::registry::EntityRef> {
+			Ok(aidash_domain::registry::EntityRef {
+				id: row.try_get("provider_id")?,
+				version: row.try_get("provider_version")?,
+			})
+		})
+		.transpose()?
+	} else {
+		None
+	};
+	let preview_builtin = preview_provider
+		.as_ref()
+		.is_none_or(|p| p.id == builtin_id && p.version == builtin_version);
+	let metadata = run.metadata();
+	let reader = if preview_builtin {
+		Some(
+			super::super::repositories::sharing::Reader::for_bank(lease, &unit.bank, &metadata)
+				.await?,
+		)
+	} else {
+		None
+	};
 	super::native_memory::scope(store, lease, &unit.bank, "memory.read").await?;
 	let current = super::super::repositories::units::load(lease, unit.id, false).await?;
 	if current.as_ref() != Some(unit) || !unit.visible() {
@@ -516,20 +559,21 @@ pub(crate) async fn current_unit(
 		.as_ref()
 		.map(|settings| settings.provider.clone())
 		.unwrap_or_else(|| aidash_domain::registry::EntityRef {
-			id: aidash_domain::registry::bindings::memory_defaults::MEMORY_ID.into(),
-			version: aidash_domain::registry::bindings::memory_defaults::VERSION.into(),
+			id: builtin_id.into(),
+			version: builtin_version.into(),
 		});
-	if provider.id == aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
-		&& provider.version == aidash_domain::registry::bindings::memory_defaults::VERSION
-	{
+	if provider.id == builtin_id && provider.version == builtin_version {
 		let policy = memory::policy(lease, &unit.bank.tenant, &provider).await?;
-		super::super::repositories::sharing::require_unit(
-			lease,
-			unit,
-			&run.metadata(),
-			policy.bounds.max_graph_visits,
-		)
-		.await?;
+		if let Some(reader) = reader {
+			if !reader
+				.permits(lease, unit, policy.bounds.max_graph_visits)
+				.await?
+			{
+				return Err(Error::Forbidden);
+			}
+		} else {
+			return Err(Error::Conflict("memory bank policy changed".into()));
+		}
 	}
 	Ok(())
 }

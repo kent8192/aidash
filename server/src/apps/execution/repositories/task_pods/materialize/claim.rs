@@ -6,13 +6,16 @@ use super::super::lifecycle::MATERIALIZE_COMMANDS;
 use super::Timing;
 use crate::{
 	Result,
-	database::native::{query, query_scalar},
+	database::{
+		lock_order::{self, LockKey, LockMode, LockResource, NonBlocking},
+		native::query,
+	},
 	store::Store,
 };
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait as _, LockBehavior, LockType, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder as _, SimpleExpr,
+	Alias, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	SimpleExpr,
 };
 use std::{
 	collections::HashMap,
@@ -106,13 +109,17 @@ pub(super) async fn claim(store: &Store, command: Uuid, timing: Timing) -> Resul
 		.from(COMMANDS)
 		.and_where(Expr::col((COMMANDS, "id")).eq(Expr::value(command)));
 	claimable(&mut next);
-	next.lock(LockType::Update)
-		.lock_behavior(LockBehavior::SkipLocked);
 	let token = Uuid::new_v4();
 	let mut tx = store.control_pool.begin(&scope()).await?;
-	let Some(id) = query_scalar::<Uuid>(&next.to_string(PostgresQueryBuilder))
-		.scalar_optional(&mut *tx)
-		.await?
+	let Some(id) = lock_order::scalar_optional::<Uuid>(
+		&mut *tx,
+		LockResource::MaterializeClaims,
+		vec![LockKey::Uuid(command)],
+		LockMode::Update,
+		Some(NonBlocking::SkipLocked),
+		next,
+	)
+	.await?
 	else {
 		tx.commit().await?;
 		return Ok(None);
@@ -156,23 +163,26 @@ pub(super) async fn hold(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	claimed: &Claimed,
 ) -> Result<bool> {
-	let held = query_scalar::<Uuid>(
-		&Query::select()
+	// The only other writer of this row while the claim is ours is this
+	// process's heartbeat renewing it in a one-statement transaction; NOWAIT
+	// would turn that brief overlap into a lost build. After the wait the row is
+	// re-checked against the token and expiry, so a takeover still reads as not
+	// held.
+	// lock-wait: finalize and settle wait briefly for this process's own claim heartbeat on the single command row.
+	let held = lock_order::scalar_optional::<Uuid>(
+		tx,
+		LockResource::MaterializeClaims,
+		vec![LockKey::Uuid(claimed.command)],
+		LockMode::Update,
+		None,
+		Query::select()
 			.column("id")
 			.from(COMMANDS)
 			.and_where(Expr::col("id").eq(Expr::value(claimed.command)))
 			.and_where(Expr::col("claim_token").eq(Expr::value(claimed.token)))
 			.and_where(Expr::col("claim_expires_at").gt(clock()))
-			// The only other writer of this row while the claim is ours is
-			// this process's heartbeat renewing it in a one-statement
-			// transaction; NOWAIT would turn that brief overlap into a lost
-			// build. After the wait the row is re-checked against the token
-			// and expiry, so a takeover still reads as not held.
-			// lock-wait: finalize and settle wait briefly for this process's own claim heartbeat on the single command row.
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.scalar_optional(tx)
 	.await?;
 	Ok(held.is_some())
 }

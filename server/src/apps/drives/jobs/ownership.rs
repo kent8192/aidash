@@ -10,6 +10,7 @@
 //! (including inline calls) before cutover or rollback. They can ignore a
 //! future retry time after an earlier scan and write an unfenced failure.
 use super::*;
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking, queries};
 use aidash_application::{
 	TaskGroup,
 	task_group::{ChildContext, DrainSupervisor},
@@ -79,21 +80,19 @@ pub(super) async fn now(tx: &mut dyn TransactionExecutor) -> Result<DateTime<Utc
 }
 
 async fn try_key(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<()> {
-	let query = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			"pg_try_advisory_xact_lock".into_iden(),
-			vec![SimpleExpr::FunctionCall(
-				"hashtextextended".into_iden(),
-				vec![
-					Expr::value(format!("drive-job:{id}")).into(),
-					Expr::value(0_i64).into(),
-				],
-			)],
-		))
-		.to_string(PostgresQueryBuilder);
-	if !crate::database::native::query_scalar::<bool>(&query)
-		.scalar_one(tx)
-		.await?
+	if !crate::database::lock_order::try_advisory_xact(
+		tx,
+		crate::database::lock_order::LockResource::AdvisoryDriveJob,
+		crate::database::lock_order::LockKey::Uuid(id),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![
+				Expr::value(format!("drive-job:{id}")).into(),
+				Expr::value(0_i64).into(),
+			],
+		)],
+	)
+	.await?
 	{
 		return Err(Error::SweepBusy("Drive job"));
 	}
@@ -110,6 +109,24 @@ fn live_predicate(tenant: &str, job_id: Uuid, attempts: i64, owner_token: Uuid) 
 		.and(db::col("retry_at").gt(clock()))
 }
 
+/// Lock the row of a job if it still matches `query`, without waiting.
+async fn lock_job(
+	tx: &mut dyn TransactionExecutor,
+	id: Uuid,
+	query: reinhardt::query::SelectStatement,
+) -> Result<Option<crate::database::native::Row>> {
+	lock_order::query_optional(
+		tx,
+		LockResource::DriveJobs,
+		vec![LockKey::Uuid(id)],
+		LockMode::Update,
+		Some(NonBlocking::Nowait),
+		query,
+		None,
+	)
+	.await
+}
+
 pub(super) async fn require_token(
 	tx: &mut dyn TransactionExecutor,
 	lease: &LeaseKey,
@@ -124,10 +141,8 @@ pub(super) async fn require_token(
 			lease.attempts,
 			lease.owner_token,
 		))
-		.lock(LockType::Update)
-		.lock_behavior(LockBehavior::Nowait)
 		.to_owned();
-	if db::rows::<Value>(tx, &query).await?.is_empty() {
+	if lock_job(tx, lease.job_id, query).await?.is_none() {
 		return Err(Error::Unavailable("Drive job lease lost".into()));
 	}
 	Ok(())
@@ -148,10 +163,17 @@ pub(super) async fn claim(
 				.and_where(db::col("id").eq(Expr::value(id)))
 				.and_where(db::col("state").eq("pending"))
 				.and_where(db::due())
-				.lock(LockType::Update)
-				.lock_behavior(LockBehavior::Nowait)
 				.to_owned();
-			let Some(job) = db::rows::<Job>(tx, &query).await?.pop() else {
+			let Some(job) = crate::database::lock_order::queries::query_optional_model::<Job>(
+				tx,
+				crate::database::lock_order::LockResource::DriveJobs,
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				crate::database::lock_order::LockMode::Update,
+				Some(crate::database::lock_order::NonBlocking::Nowait),
+				query,
+			)
+			.await?
+			else {
 				return Ok(None);
 			};
 			let owner_token = Uuid::new_v4();
@@ -204,10 +226,8 @@ async fn renew_lease(
 					)
 					.and(db::col("retry_at").eq(Expr::value(expected_until))),
 				)
-				.lock(LockType::Update)
-				.lock_behavior(LockBehavior::Nowait)
 				.to_owned();
-			if db::rows::<Value>(tx.as_mut(), &query).await?.is_empty() {
+			if lock_job(tx.as_mut(), lease.job_id, query).await?.is_none() {
 				return Err(Error::Unavailable("Drive job lease lost".into()));
 			}
 			let until = now(tx.as_mut()).await? + LEASE;
@@ -219,10 +239,6 @@ async fn renew_lease(
 				[("retry_at", Expr::value(until).into())],
 			)
 			.await?;
-			#[derive(Deserialize)]
-			struct StagingId {
-				id: Uuid,
-			}
 			let active_staging = Query::select()
 				.column("id")
 				.from("drive_job_staging")
@@ -230,14 +246,17 @@ async fn renew_lease(
 				.and_where(db::col("job_id").eq(Expr::value(lease.job_id)))
 				.and_where(db::col("owner_token").eq(Expr::value(lease.owner_token)))
 				.and_where(db::col("lease_until").gt(clock()))
-				.lock(LockType::Update)
-				.lock_behavior(LockBehavior::Nowait)
 				.to_owned();
-			let ids: Vec<Uuid> = db::rows::<StagingId>(tx.as_mut(), &active_staging)
-				.await?
-				.into_iter()
-				.map(|row| row.id)
-				.collect();
+			let ids = queries::locked_ids(
+				tx.as_mut(),
+				LockResource::DriveJobStaging,
+				Vec::new(),
+				LockMode::Update,
+				Some(NonBlocking::Nowait),
+				active_staging,
+				"id",
+			)
+			.await?;
 			if !ids.is_empty() {
 				let (sql, values) = Query::update()
 					.table("drive_job_staging")
@@ -399,10 +418,8 @@ impl<'a> Claim<'a> {
 			.column("id")
 			.from("drive_jobs")
 			.and_where(self.live())
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::Nowait)
 			.to_owned();
-		Ok(!db::rows::<Value>(tx, &query).await?.is_empty())
+		Ok(lock_job(tx, self.job.id, query).await?.is_some())
 	}
 
 	pub(super) async fn require(&self, tx: &mut dyn TransactionExecutor) -> Result<()> {
@@ -485,23 +502,53 @@ impl<'a> Claim<'a> {
 			.and_where(db::col("tenant").eq(self.job.tenant.as_str()))
 			.and_where(db::col("id").eq(Expr::value(self.job.drive_id)))
 			.and_where(db::col("node").eq(self.job.plan.node.as_str()))
-			.lock(LockType::Share)
-			.lock_behavior(LockBehavior::Nowait)
 			.to_owned();
-		if db::rows::<Value>(tx, &drive).await?.is_empty() {
+		if crate::database::lock_order::query_optional(
+			tx,
+			crate::database::lock_order::LockResource::Drives,
+			vec![crate::database::lock_order::LockKey::Uuid(
+				self.job.drive_id,
+			)],
+			crate::database::lock_order::LockMode::Share,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			drive,
+			None,
+		)
+		.await?
+		.is_none()
+		{
 			return Err(Error::Forbidden);
 		}
 		self.require(tx).await?;
 		if digests.is_empty() {
 			return Ok(());
 		}
+		let mut sorted_digests = digests.to_vec();
+		sorted_digests.sort_unstable();
+		sorted_digests.dedup();
 		let query = db::select("core_blobs", &self.job.tenant)
-			.and_where(db::col("digest").is_in(digests.iter().copied()))
+			.and_where(db::col("digest").is_in(sorted_digests.iter().copied()))
 			.order_by("digest", Order::Asc)
-			.lock(LockType::Share)
-			.lock_behavior(LockBehavior::Nowait)
 			.to_owned();
-		if db::rows::<Digest>(tx, &query).await?.len() != digests.len() {
+		let locked = crate::database::lock_order::queries::query_all_models::<Digest>(
+			tx,
+			crate::database::lock_order::LockResource::CoreBlobs,
+			sorted_digests
+				.iter()
+				.map(|digest| {
+					crate::database::lock_order::LockKey::Text(format!(
+						"{}:{digest}",
+						self.job.tenant
+					))
+				})
+				.collect(),
+			crate::database::lock_order::LockMode::Share,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			query,
+			None,
+		)
+		.await?;
+		if locked.len() != sorted_digests.len() {
 			return Err(Error::Internal("A reused Drive blob was collected".into()));
 		}
 		Ok(())

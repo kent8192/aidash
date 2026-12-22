@@ -13,6 +13,8 @@ pub(crate) type RecoveryCursor = Option<(DateTime<Utc>, Uuid)>;
 pub(crate) struct RecoveryCursors {
 	pub execution: tokio::sync::Mutex<RecoveryCursor>,
 	pub delivery: tokio::sync::Mutex<RecoveryCursor>,
+	/// Independent PK cursor for the 60-second safety-net full `WAITING` audit scan (ADR 0257 §2.4).
+	pub waiting_audit: tokio::sync::Mutex<Option<Uuid>>,
 	pub outage: Outage,
 }
 
@@ -173,24 +175,29 @@ impl Store {
 									// revision; wrap in a savepoint so a lost `RunLease::take` releases the
 									// row lock immediately before scanning subsequent candidates.
 									tx.savepoint(FAILURE_DELIVERY_SAVEPOINT).await?;
-									let locked: Option<Uuid> =
-										aidash_server::database::native::query_scalar(
-											&failure_delivery_base()
-												.column(a("id"))
-												.and_where(
-													Expr::col(a("id"))
-														.eq(reinhardt::query::Expr::value(raw.id)),
-												)
-												.and_where(Expr::col(a("revision")).eq(
-													reinhardt::query::Expr::value(raw.revision),
-												))
-												.lock(reinhardt::query::LockType::Update)
-												.lock_behavior(
-													reinhardt::query::LockBehavior::SkipLocked,
-												)
-												.to_string(PostgresQueryBuilder),
+									let mut candidate_query = failure_delivery_base();
+									candidate_query
+										.column(a("id"))
+										.and_where(
+											Expr::col(a("id"))
+												.eq(reinhardt::query::Expr::value(raw.id)),
 										)
-										.scalar_optional(&mut **tx)
+										.and_where(
+											Expr::col(a("revision"))
+												.eq(reinhardt::query::Expr::value(raw.revision)),
+										);
+									let locked: Option<Uuid> = crate::database::lock_order::scalar_optional
+(tx.as_mut(),
+					crate::database::lock_order::LockResource::TaskExecutions,
+					vec![crate::database::lock_order::LockKey::Uuid(raw.id)],
+					crate::database::lock_order::LockMode::Update,
+					Some(
+													crate::database::lock_order::NonBlocking::SkipLocked,
+												)
+												,
+candidate_query,
+
+)
 										.await?;
 									if locked.is_none() {
 										tx.rollback_to_savepoint(FAILURE_DELIVERY_SAVEPOINT)
@@ -219,10 +226,14 @@ impl Store {
 									// A saved disposition precedes later control changes. Cancellation
 									// stops new execution; it cannot replace an undelivered failure.
 									let metadata: Option<RunMetadata> =
-										aidash_server::database::query_as(
-											&Query::update()
-												.table(a("task_executions"))
-												.value(a("lease_owner"), worker)
+										crate::database::lock_order::execute_update_returning_optional(tx.as_mut(),
+						crate::database::lock_order::LockResource::TaskExecutions,
+						vec![crate::database::lock_order::LockKey::Uuid(raw.id)
+												],
+						crate::database::lock_order::LockMode::NoKeyUpdate,
+						|update| {
+							update
+								.value(a("lease_owner"), worker)
 												.value_expr(
 													a("revision"),
 													Expr::col(a("revision"))
@@ -240,10 +251,14 @@ impl Store {
 													"set_config('aidash.input_ledger_worker','true',true)='true'",
 												))
 												.returning_all()
-												.to_string(PostgresQueryBuilder),
+												;
+						},
 										)
-										.fetch_optional(&mut **tx)
-										.await?;
+										.await?
+					.map(|row| crate::database::Record::decode(&
+row)
+)
+										.transpose()?;
 									if let Some(metadata) = metadata {
 										return Ok(Some(FailureDelivery { metadata, target }));
 									}
@@ -365,7 +380,6 @@ impl Store {
 						};
 						let mut query = Query::update();
 						query
-							.table(a("task_executions"))
 							.value_expr(
 								a("pending"),
 								Expr::value(crate::domain::run_state::encode(
@@ -394,13 +408,16 @@ impl Store {
 									.is_some()
 							}
 							None => {
-								let sql = query
-									.value(a("phase"), state.phase().as_str())
-									.to_string(PostgresQueryBuilder);
-								crate::database::native::query(&sql)
-									.execute(&mut **tx)
-									.await?
-									.rows_affected() == 1
+								query.value(a("phase"), state.phase().as_str());
+								let saved: Option<aidash_domain::run_state::RawRun> =
+									crate::database::lock_order::execute_built_row_update(
+										tx.as_mut(),
+										crate::database::lock_order::LockResource::TaskExecutions,
+										m.id,
+										&mut query,
+									)
+									.await?;
+								saved.is_some()
 							}
 						};
 						if !updated {

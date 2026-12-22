@@ -4,6 +4,17 @@
 //! Files drain in batches of 100. The final rows step is deliberately atomic
 //! and unbounded: it locks a transaction-local CTID snapshot before deleting
 //! anchors. Subject/Node admission closure must drain writers before this runs.
+//!
+//! # Intentional Exclusion from `LeasedSettlement` (ADR 0233 §4)
+//!
+//! Do NOT mechanically migrate Node Purge onto `database::leased_settlement`
+//! or move erasure outside its database transaction. Each step intentionally
+//! holds the `node_deletions` row lock (`progress::hold`) for the full
+//! irreversible erasure transaction so a concurrent Restore cannot land
+//! between the check and deletion and cause data loss. Changing this boundary
+//! requires a dedicated, independently verified durable Restore-exclusion
+//! protocol. Enforced statically by `scripts/static_checks.py`
+//! (`purge-settlement-exclusion`).
 use crate::apps::identity::models::{AuthorizationBundle, NodeDeletion, database_time};
 use crate::apps::identity::repositories::{node_purge as progress, nodes};
 use crate::database::{classification, native, purge};
@@ -17,7 +28,7 @@ use chrono::Duration;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Model, QueryRow, execution::convert_values};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use uuid::Uuid;
 pub(crate) mod copy;
@@ -168,6 +179,11 @@ pub async fn purge_node(
 
 /// Executes one production step; exposed for maintenance/manual recovery and
 /// deterministic crash/inter-step integration tests. It never bypasses fencing.
+///
+/// Intentionally excluded from `LeasedSettlement` per ADR 0233 §4: keeps the
+/// `node_deletions` row lock (`progress::hold`) inside the erasure transaction
+/// to exclude concurrent Restore until a dedicated durable Restore-exclusion
+/// protocol is designed and verified.
 pub async fn run_step(
 	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
@@ -293,39 +309,52 @@ fn owners<'a>(tenant: &'a str, node: &'a str, snapshot: &Snapshot) -> Owners<'a>
 /// and the exact permanent Node owner can replace the missing row as proof.
 async fn lock_audit_owner(tx: &mut dyn TransactionExecutor, deletion: &NodeDeletion) -> Result<()> {
 	let error = match AuthorizationBundle::lock_frozen(tx, &deletion.tenant, true).await {
-		Ok(_) => return Ok(()),
+		Ok(_) => return nodes::lock_tenant(tx, &deletion.tenant).await,
 		Err(error @ Error::NotFound(_)) => error,
 		Err(error) => return Err(error),
 	};
+	// Acquire AdvisoryNodeCreation (150) before NodeNames (170) -> TenantDeletions (220).
+	nodes::lock_tenant(tx, &deletion.tenant).await?;
 	// KeyShare protects lifecycle identity without taking the deletion-row
-	// Update lock before audit rows. Tenant audit deletes those rows before
-	// its non-key audit_erased_at update; those operations remain compatible.
-	// A finished Tenant cannot restore or acquire a new policy/name identity.
-	for (table, predicate) in [
+	// Update lock before audit rows. Acquire NodeNames (170) before TenantDeletions (220).
+	for (resource, table, predicate) in [
 		(
+			crate::database::lock_order::LockResource::NodeNames,
+			"node_names",
+			Expr::col("tenant")
+				.eq(Expr::value(&deletion.tenant))
+				.and(Expr::col("name").eq(Expr::value(&deletion.node))),
+		),
+		(
+			crate::database::lock_order::LockResource::TenantDeletions,
 			"tenant_deletions",
 			Expr::col("tenant")
 				.eq(Expr::value(&deletion.tenant))
 				.and(Expr::col("restored_at").is_null())
 				.and(Expr::col("purged_at").is_not_null()),
 		),
-		(
-			"node_names",
-			Expr::col("tenant")
-				.eq(Expr::value(&deletion.tenant))
-				.and(Expr::col("name").eq(Expr::value(&deletion.node))),
-		),
 	] {
-		let (sql, values) = Query::select()
-			.expr(Expr::value(1_i32))
-			.from(Alias::new(table))
-			.and_where(predicate)
-			.lock(LockType::KeyShare)
-			.build(PostgresQueryBuilder);
-		if tx
-			.fetch_optional(&sql, convert_values(values))
-			.await?
-			.is_none()
+		if crate::database::lock_order::query_optional(
+			tx,
+			resource,
+			vec![crate::database::lock_order::LockKey::Text(
+				if table == "node_names" {
+					deletion.node.clone()
+				} else {
+					deletion.tenant.clone()
+				},
+			)],
+			crate::database::lock_order::LockMode::KeyShare,
+			None,
+			Query::select()
+				.expr(Expr::value(1_i32))
+				.from(Alias::new(table))
+				.and_where(predicate)
+				.to_owned(),
+			None,
+		)
+		.await?
+		.is_none()
 		{
 			return Err(error);
 		}
@@ -359,7 +388,6 @@ pub async fn erase_audit(store: &Store, retention_days: u32) -> Result<()> {
 				// Keep management response snapshots and expiry serialized. Never
 				// remove the current deletion while its catalog could appear live.
 				lock_audit_owner(tx, &deletion).await?;
-				nodes::lock_tenant(tx, &deletion.tenant).await?;
 				rows::coverage(tx).await?;
 				let now = database_time(tx).await?;
 				let (sql, values) = Query::select()

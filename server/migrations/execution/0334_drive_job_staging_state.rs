@@ -1,12 +1,12 @@
 // reinhardt-migration-source: 1
 // ORM state for Drive job ownership tokens and durable staging reservations
 // (#2015, ADR 0234). Physical constraints, indexes and forced RLS live in
-// 0331_drive_job_staging.
+// 0333_drive_job_staging.
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0332_drive_job_staging_state", "execution")
-		.add_dependency("execution", "0331_drive_job_staging")
+	Migration::new("0334_drive_job_staging_state", "execution")
+		.add_dependency("execution", "0333_drive_job_staging")
 		.state_only(true)
 		.atomic(true)
 		.add_operation(Operation::AddColumn {

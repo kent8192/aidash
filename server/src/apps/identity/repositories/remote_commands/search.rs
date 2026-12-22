@@ -21,8 +21,8 @@ pub(crate) async fn thread_search(
 				lease.lists();
 				lease.thread(thread, "semantic.search").await?;
 				lease.thread(thread, "semantic.disclose").await?;
-				let index = crate::apps::knowledge::models::SemanticIndexe::locked(
-					&mut **lease.tx(),
+				let index = crate::apps::knowledge::models::SemanticIndexe::locked_late(
+					lease.tx(),
 					thread,
 					false,
 				)

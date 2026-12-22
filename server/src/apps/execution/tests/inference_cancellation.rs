@@ -569,11 +569,15 @@ async fn inference_completion_waits_for_visibility_gate_reacquisition(
 		.expect("worker must reach the provider")
 		.unwrap();
 	// A participant mid-commit holds the gate's exclusive lock (ADR 0153).
-	let mut reservation = f.store.control_pool.fixture_driver().begin().await.unwrap();
-	sqlx::query("SELECT pg_advisory_xact_lock(71153001)")
-		.execute(&mut *reservation)
-		.await
-		.unwrap();
+	let mut reservation = f.store.control_pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::advisory_xact(
+		&mut *reservation,
+		aidash_server::database::lock_order::LockResource::AdvisoryVisibility,
+		aidash_server::database::lock_order::LockKey::Int(71_153_001),
+		vec![reinhardt::query::Expr::value(71_153_001_i64).into()],
+	)
+	.await
+	.unwrap();
 	server.release.take().unwrap().send(()).unwrap();
 	let finished_while_reserved = timeout(Duration::from_millis(500), workers.join_next()).await;
 	let exited_while_reserved = finished_while_reserved.is_ok();

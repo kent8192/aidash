@@ -303,11 +303,17 @@ pub(super) async fn collect(
 ) -> Result<Snapshot> {
 	let files = prefetch(outside, f, scope, c).await?;
 	let creator = f.store.run(scope, c.creator_run_id).await?;
-	super::super::with_pass_access(
+	// This reads the evidence and writes nothing, so it leaves the Card free.
+	let metadata = creator.metadata();
+	Access::scoped_with_setup(
 		outside,
-		&f.store,
-		&creator,
-		nonblocking_lock,
+		async || {
+			super::super::during_pass(
+				nonblocking_lock,
+				crate::authorization::execution::access_for_run(&f.store, &metadata, true),
+			)
+			.await
+		},
 		async |access| {
 			crate::database::native::borrowed(assemble(f, scope, access, c, &files)).await
 		},

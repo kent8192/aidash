@@ -1534,13 +1534,31 @@ pub(crate) async fn set_preview_limits(
 					COLLECTION,
 				)
 				.await?;
-			let stored = CorePreviewLimits::objects()
-				.filter(CorePreviewLimits::field_tenant().eq(&input.tenant))
-				.select_for_update()
-				.all_with_executor(&mut **tx)
-				.await
-				.map_err(reinhardt::core::exception::Error::from)?
-				.pop();
+			use reinhardt::query::{ColumnRef, ExprTrait as _, Query};
+			let mut query = Query::select();
+			query
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new(CorePreviewLimits::table_name()))
+				.and_where(Expr::col("tenant").eq(Expr::value(input.tenant.clone())));
+			let stored = crate::database::lock_order::query_optional(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::CorePreviewLimits,
+				vec![crate::database::lock_order::LockKey::Text(
+					input.tenant.clone(),
+				)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				query,
+				None,
+			)
+			.await?
+			.map(|row| {
+				serde_json::from_value::<CorePreviewLimits>(
+					reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner()).data,
+				)
+				.map_err(Error::from)
+			})
+			.transpose()?;
 			if stored
 				.as_ref()
 				.is_some_and(|row| row.revision != input.expected_revision)

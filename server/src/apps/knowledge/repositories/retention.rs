@@ -5,9 +5,10 @@ use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::{memory::*, registry::EntityRef};
 use chrono::{Duration, Utc};
 mod repairs;
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking};
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait, JoinType, LockBehavior, LockType, Order,
-	PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, ColumnRef, Expr, ExprTrait, JoinType, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder,
 };
 
 const MAINTENANCE: TenancyScope =
@@ -25,36 +26,45 @@ pub(crate) async fn sweep(
 	let due = store
 		.pool
 		.scoped_with(outside, &MAINTENANCE, async |discovery| {
-			native::query(
-				&Query::select()
-					.columns(
-						["bank_id", "provider_id", "provider_version", "revision"]
-							.map(|column| ("memory_bank_settings", column)),
-					)
-					.from(Alias::new("memory_bank_settings"))
-					.join(
-						JoinType::InnerJoin,
-						Alias::new("memory_banks"),
-						Expr::col(("memory_bank_settings", "bank_id"))
-							.equals(("memory_banks", "id")),
-					)
-					.join(
-						JoinType::InnerJoin,
-						Alias::new("threads"),
-						Expr::col(("memory_banks", "thread_id")).equals(("threads", "id")),
-					)
-					.and_where(
-						Expr::col(("memory_bank_settings", "next_maintenance"))
-							.lte(Expr::value(Utc::now())),
-					)
-					.order_by(("memory_bank_settings", "next_maintenance"), Order::Asc)
-					.order_by(("memory_bank_settings", "bank_id"), Order::Asc)
-					.lock(LockType::Update)
-					.lock_behavior(LockBehavior::SkipLocked)
-					.limit(32)
-					.to_string(PostgresQueryBuilder),
+			let mut discovery_query = Query::select();
+			discovery_query
+				.columns(
+					["bank_id", "provider_id", "provider_version", "revision"]
+						.map(|column| ("memory_bank_settings", column)),
+				)
+				.from(Alias::new("memory_bank_settings"))
+				.join(
+					JoinType::InnerJoin,
+					Alias::new("memory_banks"),
+					Expr::col(("memory_bank_settings", "bank_id")).equals(("memory_banks", "id")),
+				)
+				.join(
+					JoinType::InnerJoin,
+					Alias::new("threads"),
+					Expr::col(("memory_banks", "thread_id")).equals(("threads", "id")),
+				)
+				.and_where(
+					Expr::col(("memory_bank_settings", "next_maintenance"))
+						.lte(Expr::value(Utc::now())),
+				)
+				.order_by(("memory_bank_settings", "next_maintenance"), Order::Asc)
+				.order_by(("memory_bank_settings", "bank_id"), Order::Asc)
+				.limit(32);
+			lock_order::queries::query_all_multi(
+				discovery.as_mut(),
+				vec![
+					(LockResource::Threads, LockKey::All, LockMode::Update),
+					(
+						LockResource::MemoryBankSettings,
+						LockKey::All,
+						LockMode::Update,
+					),
+					(LockResource::MemoryBanks, LockKey::All, LockMode::Update),
+				],
+				Some(NonBlocking::SkipLocked),
+				discovery_query,
+				None,
 			)
-			.fetch_all(&mut **discovery)
 			.await
 		})
 		.await?;
@@ -93,28 +103,40 @@ pub(crate) async fn sweep(
 				// and creates a lock cycle across the indexer's independent scopes.
 				// Discovery skips busy banks before its page limit; recheck races here.
 				// The settings row at the end of this pass is skipped the same way.
-				if native::query(
-					&Query::select()
-						.column(Alias::new("id"))
+				let mut thread_query = Query::select()
+						;
+			thread_query
+				.column(Alias::new("id"))
 						.from(Alias::new("threads"))
 						.and_where(Expr::col("id").eq(Expr::value(bank.thread)))
-						.lock(LockType::Update)
-						.lock_behavior(LockBehavior::SkipLocked)
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_optional(&mut **lease.tx())
+						;
+			if lock_order::query_optional(lease.tx().as_mut(),
+				LockResource::Threads,
+				vec![LockKey::Uuid(bank.thread)],
+				LockMode::Update,
+				Some(NonBlocking::SkipLocked),
+				thread_query,
+				None,
+			)
 				.await?
 				.is_none()
 				{
 					return Ok(());
 				}
-				let current = super::bank_settings::get(lease, &bank)
+				// Acquire Update (SkipLocked) upfront so schedule_maintenance at
+			// the end of this pass never attempts a Share -> Update upgrade.
+			let Some(current ) = super::bank_settings::try_lock_for_update_skip_locked(lease, id)
 					.await?
-					.ok_or(Error::Forbidden)?;
+					else {
+				return Ok(());
+			};
 				if current.provider != provider {
 					return Ok(());
 				}
-				let policy =
+				// This pass deletes Units it first reads, so it takes the bank and
+			// their projections for update before any of them.
+			repository::claim_bank_by_id(lease, id).await?;
+			let policy =
 					crate::semantic::native_memory::policy(lease, &bank.tenant, &provider).await?;
 				let now = Utc::now();
 				let retention = &policy.retention;
@@ -132,7 +154,7 @@ pub(crate) async fn sweep(
 				{
 					let expired = native::query(
 						&Query::select()
-							.column(Alias::new("id"))
+							.columns(["id", "revision"].map(Alias::new))
 							.from(Alias::new("memory_units"))
 							.and_where(Expr::col("bank_id").eq(Expr::value(id)))
 							.and_where(Expr::col("deleted").eq(false))
@@ -143,10 +165,27 @@ pub(crate) async fn sweep(
 					)
 					.fetch_all(&mut **lease.tx())
 					.await?;
-					let jobs = repairs::pending(lease, id, &provider, &policy).await?;
+					let mut mutation = Mutation {
+					operation_id: uuid::Uuid::now_v7(),
+					provider: provider.clone(),
+					bank: bank.clone(),
+					changes: expired
+						.iter()
+						.map(|item| {
+							Ok(Change::Delete {
+								id: item.try_get("id")?,
+								expected_revision: item.try_get("revision")?,
+							})
+						})
+						.collect::<Result<_>>()?,
+				};
+				let projection =
+					repository::preload_projection(lease, Some(id), &mutation, &policy, false)
+						.await?;
+				let jobs = repairs::pending(lease, id, &provider, &policy).await?;
 					let mut changes = Vec::new();
-					for item in expired {
-						let unit = units::load(lease, item.try_get("id")?, false)
+					for change in &mutation.changes {
+						let unit = units::load(lease, change.id(), true)
 							.await?
 							.ok_or(Error::Forbidden)?;
 						let aged = retention.unit_max_age_days.is_some_and(|age| {
@@ -165,16 +204,15 @@ pub(crate) async fn sweep(
 						}
 					}
 					if !changes.is_empty() {
-						repository::mutate(
+						mutation.changes = changes;
+					repository::mutate_with_receipt(
 							lease,
-							&Mutation {
-								operation_id: uuid::Uuid::now_v7(),
-								provider: provider.clone(),
-								bank: bank.clone(),
-								changes,
-							},
+							&mutation,
 							&policy.bounds,
-						)
+						None,
+						None,
+						projection,
+					)
 						.await?;
 					}
 				}
@@ -287,40 +325,56 @@ pub(crate) async fn sweep(
 				.scoped_with(outside, &MAINTENANCE, async |tx| {
 					// A reader can arrive after the failed pass releases its thread.
 					// Never queue a settings writer behind it while postponing a retry.
-					if native::query(
-						&Query::select()
-							.column(Alias::new("bank_id"))
+					let mut settings_query = Query::select()
+							;
+			settings_query
+				.column(Alias::new("bank_id"))
 							.from(Alias::new("memory_bank_settings"))
 							.and_where(Expr::col("bank_id").eq(Expr::value(id)))
 							.and_where(Expr::col("revision").eq(Expr::value(revision)))
 							.and_where(Expr::col("provider_id").eq(provider.id.as_str()))
 							.and_where(Expr::col("provider_version").eq(provider.version.as_str()))
-							.lock(LockType::Update)
-							.lock_behavior(LockBehavior::SkipLocked)
-							.to_string(PostgresQueryBuilder),
-					)
-					.fetch_optional(&mut **tx)
+							;
+			if lock_order::query_optional(tx.as_mut(),
+				LockResource::MemoryBankSettings,
+				vec![LockKey::Uuid(id)],
+				LockMode::Update,
+				Some(NonBlocking::SkipLocked)
+							,
+settings_query,
+				None,
+
+)
 					.await?
 					.is_none()
 					{
 						return Ok(());
 					}
 
-					native::query(
-						&Query::update()
-							.table(Alias::new("memory_bank_settings"))
-							.value(
+
+			lock_order::execute_update_for(
+				tx.as_mut()
+							,
+				LockResource::MemoryBankSettings,
+				vec![LockKey::Uuid(id)],
+				false,
+				|postpone| {
+					postpone
+						.value(
 								Alias::new("next_maintenance"),
 								Utc::now() + Duration::seconds(30),
 							)
 							.and_where(Expr::col("bank_id").eq(Expr::value(id)))
-							.and_where(Expr::col("revision").eq(Expr::value(revision)))
+							.and_where(Expr::col("revision").eq(Expr::value(
+revision
+)))
 							.and_where(Expr::col("provider_id").eq(provider.id.as_str()))
 							.and_where(Expr::col("provider_version").eq(provider.version.as_str()))
-							.to_string(PostgresQueryBuilder),
+							;
+				},
 					)
-					.execute(&mut **tx)
-					.await?;
+					.
+await?;
 					tracing::warn!(bank = %id, "native memory retention postponed after a failed bounded maintenance pass");
 					Ok(())
 				})

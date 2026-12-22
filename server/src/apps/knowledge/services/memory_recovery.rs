@@ -855,8 +855,8 @@ async fn finish(
 				{
 					let metadata: serde_json::Value = row.try_get("metadata")?;
 					let state: String = row.try_get("state")?;
-					if let Some(index) = crate::semantic::models::SemanticIndexe::locked(
-						&mut **lease.tx(),
+					if let Some(index) = crate::semantic::models::SemanticIndexe::locked_late(
+						lease.tx(),
 						bank.thread,
 						false,
 					)

@@ -320,6 +320,12 @@ impl Lease<'_> {
 			Self::Inherited(a) => Some(a),
 		}
 	}
+
+	/// The Access of a person's or a peer's request. Work of the server itself has none, and
+	/// what needs one is refused to it.
+	pub(crate) fn require_access(&mut self) -> Result<&mut Access> {
+		self.access().ok_or(Error::Forbidden)
+	}
 	/// This lease serves a list or a search, which leaves a silent Node alone for
 	/// a while (#770).
 	pub(crate) fn lists(&mut self) {
@@ -424,6 +430,15 @@ impl Lease<'_> {
 			}
 		}
 		if let Some(a) = self.access() {
+			if crate::apps::identity::services::access::subnode_thread_write(action)
+				&& a.read_run.is_none()
+			{
+				crate::apps::workspaces::models::Thread::lock_for_authorization(
+					&mut **a.tx,
+					thread,
+				)
+				.await?;
+			}
 			let resource = a.thread(thread).await?;
 			a.require(&resource, "thread.read").await?;
 			a.require(&resource, action).await?;

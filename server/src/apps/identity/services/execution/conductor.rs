@@ -144,14 +144,21 @@ pub(crate) async fn write_playbooks(
 	thread: Uuid,
 	record: &ThreadPlaybooks,
 ) -> Result<()> {
-	native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("playbooks"), serde_json::to_value(record)?)
-			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_update_for_mode(
+		&mut **access.tx,
+		crate::database::lock_order::LockResource::Threads,
+		vec![crate::database::lock_order::LockKey::Uuid(thread)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(
+					Alias::new("playbooks"),
+					serde_json::to_value(record).expect("ThreadPlaybooks serializes"),
+				)
+				.and_where(Expr::col("id").eq(Expr::value(thread)));
+		},
 	)
-	.execute(&mut **access.tx)
 	.await?;
 	Ok(())
 }
@@ -794,14 +801,18 @@ pub(crate) async fn install_configurator(
 		aidash_domain::approval_rules::ApprovalMode::Bypass,
 	)
 	.await?;
-	native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("playbooks"), json!(FIXED_CONFIGURATOR))
-			.and_where(Expr::col("id").eq(Expr::value(run.thread_id)))
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_update_for_mode(
+		&mut **access.tx,
+		crate::database::lock_order::LockResource::Threads,
+		vec![crate::database::lock_order::LockKey::Uuid(run.thread_id)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("playbooks"), json!(FIXED_CONFIGURATOR))
+				.and_where(Expr::col("id").eq(Expr::value(run.thread_id)));
+		},
 	)
-	.execute(&mut **access.tx)
 	.await?;
 	Ok(())
 }
@@ -1388,6 +1399,10 @@ pub(super) async fn invoke(
 	access.require(&thread, "thread.read").await?;
 	let read_only = matches!(op, "topology_check" | "task_plan_read" | "queue_wave_read");
 	if !read_only {
+		if op == "task_plan_apply" {
+			// The new plan may restart its Subnodes' teams as well as this one.
+			teams::prelock_plan(access, run.thread_id).await?;
+		}
 		teams::require_open_root(access, run.thread_id).await?;
 	}
 	let task = goals::task(&mut **access.tx, run.task_id, !read_only).await?;
@@ -1694,7 +1709,7 @@ pub(super) async fn invoke(
 /// this order (ADR 0240 Section 6).
 async fn hold_card(access: &mut Access, run: &Run) -> Result<()> {
 	let card = requests::call_card(&mut **access.tx, run).await?;
-	if !crate::apps::execution::models::CardHead::lock(&mut **access.tx, card).await? {
+	if !crate::apps::execution::models::CardHead::lock_ordered(&mut **access.tx, card).await? {
 		return Err(Error::NotFound("The Card is gone.".into()));
 	}
 	Ok(())

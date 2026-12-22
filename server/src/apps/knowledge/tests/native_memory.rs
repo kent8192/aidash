@@ -1718,53 +1718,56 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 	)
 	.unwrap();
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	native::query(
-		&Query::insert()
-			.into_table(Alias::new("task_executions"))
-			.columns(
-				[
-					"id",
-					"task_id",
-					"thread_id",
-					"home_node",
-					"node",
-					"agent_id",
-					"agent_version",
-					"phase",
-					"pending",
-					"revision",
-					"tenant",
-					"context",
-				]
-				.map(Alias::new),
-			)
-			.from_subquery(
-				Query::select()
-					.expr(Expr::value(id))
-					.expr(Expr::value(task.id))
-					.expr(Expr::value(thread))
-					.expr(Expr::value(
-						aidash_domain::nodes::NodeAddress::derived(
-							store.deployment.as_str(),
-							"acme",
-						)
-						.to_string(),
-					))
-					.expr(Expr::value(
-						aidash_domain::nodes::NodeName::derived("acme").to_string(),
-					))
-					.expr(Expr::value("a"))
-					.expr(Expr::value("1.0.0"))
-					.expr(Expr::value("COMPLETED"))
-					.expr(Expr::value(pending))
-					.expr(Expr::value(1_i64))
-					.expr(Expr::value("acme"))
-					.expr(Expr::value(context.clone()))
-					.to_owned(),
-			)
-			.to_string(PostgresQueryBuilder),
+	aidash_server::database::lock_order::execute_fresh_row(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		aidash_server::database::lock_order::LockKey::Uuid(id),
+		None,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"task_id",
+						"thread_id",
+						"home_node",
+						"node",
+						"agent_id",
+						"agent_version",
+						"phase",
+						"pending",
+						"revision",
+						"tenant",
+						"context",
+					]
+					.map(Alias::new),
+				)
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(id))
+						.expr(Expr::value(task.id))
+						.expr(Expr::value(thread))
+						.expr(Expr::value(
+							aidash_domain::nodes::NodeAddress::derived(
+								store.deployment.as_str(),
+								"acme",
+							)
+							.to_string(),
+						))
+						.expr(Expr::value(
+							aidash_domain::nodes::NodeName::derived("acme").to_string(),
+						))
+						.expr(Expr::value("a"))
+						.expr(Expr::value("1.0.0"))
+						.expr(Expr::value("COMPLETED"))
+						.expr(Expr::value(pending))
+						.expr(Expr::value(1_i64))
+						.expr(Expr::value("acme"))
+						.expr(Expr::value(context.clone()))
+						.to_owned(),
+				);
+		},
 	)
-	.execute(&mut *tx)
 	.await
 	.unwrap();
 	native::query(
@@ -1817,17 +1820,20 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 	.execute(&mut *tx)
 	.await
 	.unwrap();
-	native::query(
-		&Query::update()
-			.table(Alias::new("tasks"))
-			.value(
-				Alias::new("description"),
-				"Edited after execution; never substitute this text.",
-			)
-			.and_where(Expr::col("id").eq(Expr::value(task.id)))
-			.to_string(PostgresQueryBuilder),
+	aidash_server::database::lock_order::execute_update_for(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(task.id)],
+		false,
+		|update| {
+			update
+				.value(
+					Alias::new("description"),
+					"Edited after execution; never substitute this text.",
+				)
+				.and_where(Expr::col("id").eq(Expr::value(task.id)));
+		},
 	)
-	.execute(&mut *tx)
 	.await
 	.unwrap();
 

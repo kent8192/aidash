@@ -22,8 +22,8 @@ impl TenantAdministrations {
 			.store
 			.pool
 			.atomic(&administrator.scope()?, async |tx| {
-				administrator
-					.locked_for(
+				let (_, (evaluation, decision)) = administrator
+					.locked_authorized(
 						tx,
 						if update.is_some() {
 							POLICY_UPDATE
@@ -58,6 +58,13 @@ impl TenantAdministrations {
 				}
 				let (scope, revision) =
 					crate::apps::knowledge::repositories::sharing::get(tx, &tenant).await?;
+				crate::apps::identity::models::AuthorizationDecision::append(
+					tx,
+					administrator.tenant(),
+					&evaluation,
+					&decision,
+				)
+				.await?;
 				Ok(Settings { scope, revision })
 			})
 			.await;

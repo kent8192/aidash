@@ -1,12 +1,15 @@
 //! Budgets, their Soft Limit notices and the spend ledger (#1012, ADR 0143).
-use crate::database::native::{self, Pool};
+use crate::database::{
+	lock_order::{self, LockKey, LockMode, LockResource, NonBlocking},
+	native::{self, Pool},
+};
 use crate::{Error, Result};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::budgets::{self as domain, Definition, Gate, OnHardLimit, Period, Scope};
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockBehavior, LockType, OnConflict, Order, PostgresQueryBuilder, Query,
+	Alias, Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
 };
 use uuid::Uuid;
@@ -95,13 +98,23 @@ pub(crate) async fn get(
 	query
 		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
 		.and_where(Expr::col("id").eq(Expr::value(id)));
-	if lock {
-		query.lock(reinhardt::query::LockType::Update);
-	}
-	let row = native::query(&query.to_string(PostgresQueryBuilder))
-		.fetch_optional(&mut *tx)
+	let row = if lock {
+		lock_order::query_optional(
+			&mut *tx,
+			LockResource::Budgets,
+			vec![LockKey::Uuid(id)],
+			LockMode::Update,
+			None,
+			query,
+			None,
+		)
 		.await?
-		.ok_or_else(|| Error::NotFound("budget not found".into()))?;
+	} else {
+		native::query(&query.to_string(PostgresQueryBuilder))
+			.fetch_optional(&mut *tx)
+			.await?
+	}
+	.ok_or_else(|| Error::NotFound("budget not found".into()))?;
 	from_row(&row)
 }
 
@@ -761,27 +774,30 @@ pub(crate) async fn reclaim_notice(
 	tx: &mut dyn TransactionExecutor,
 	budget: &Budget,
 ) -> Result<Option<NoticeClaim>> {
-	let row: Option<(DateTime<Utc>, i64)> = native::query_as(
-		&Query::select()
-			.columns(["window_start", "spent_nanocredits"].map(Alias::new))
-			.from(Alias::new("budget_notices"))
-			.and_where(Expr::col("tenant").eq(budget.tenant.clone()))
-			.and_where(Expr::col("budget_id").eq(Expr::value(budget.id)))
-			.and_where(Expr::col("sent_at").is_null())
-			.and_where(Expr::col("skipped").eq(false))
-			.and_where(
-				Expr::col("claim_until")
-					.is_null()
-					.or(Expr::col("claim_until").lte(Expr::cust("clock_timestamp()"))),
-			)
-			.order_by(Alias::new("window_start"), Order::Asc)
-			.limit(1)
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::SkipLocked)
-			.to_string(PostgresQueryBuilder),
+	let mut query = Query::select();
+	query
+		.columns(["window_start", "spent_nanocredits"].map(Alias::new))
+		.from(Alias::new("budget_notices"))
+		.and_where(Expr::col("tenant").eq(budget.tenant.clone()))
+		.and_where(Expr::col("budget_id").eq(Expr::value(budget.id)))
+		.and_where(Expr::col("sent_at").is_null())
+		.and_where(Expr::col("skipped").eq(false))
+		.and_where(
+			Expr::col("claim_until")
+				.is_null()
+				.or(Expr::col("claim_until").lte(Expr::cust("clock_timestamp()"))),
+		)
+		.order_by(Alias::new("window_start"), Order::Asc)
+		.limit(1);
+	let row: Option<(DateTime<Utc>, i64)> = lock_order::queries::query_optional_columns(
+		&mut *tx,
+		LockResource::BudgetNotices,
+		vec![LockKey::Uuid(budget.id)],
+		LockMode::Update,
+		Some(NonBlocking::SkipLocked),
+		query,
+		&["window_start", "spent_nanocredits"],
 	)
-	.columns(&["window_start", "spent_nanocredits"])
-	.fetch_optional(&mut *tx)
 	.await?;
 	let Some((window_start, spent)) = row else {
 		return Ok(None);

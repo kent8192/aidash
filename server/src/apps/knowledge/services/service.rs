@@ -529,6 +529,7 @@ impl aidash_application::ports::semantic::embedding::PendingEmbedding for Embedd
 		self: Box<Self>,
 		outside: &mut aidash_application::OutsideTx,
 	) -> aidash_application::Result<Vec<f32>> {
+		crate::database::held::check_released("embedding");
 		let Self {
 			store,
 			mut transport,

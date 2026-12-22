@@ -14,8 +14,7 @@ use chrono::Utc;
 use reinhardt::db::backends::TransactionExecutor as _;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockBehavior, LockType, PostgresQueryBuilder, Query,
-	QueryStatementBuilder,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use std::time::Duration;
 
@@ -91,27 +90,28 @@ pub(crate) async fn sweep(store: &Store) -> Result<u64> {
 			.and_where(col("expires_at").lte(Expr::value(now)))
 			.and_where(idle())
 			.limit(BATCH)
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::SkipLocked)
 			.to_owned();
 		// Recheck after locking, in a fresh statement snapshot. A transfer
 		// admitted just before the lock may now protect the parts.
 		let count = store
 			.pool
 			.atomic(&MAINTENANCE, async |tx| {
-				#[derive(serde::Deserialize)]
-				struct Candidate {
-					id: uuid::Uuid,
-				}
-				let candidates = super::repository::rows::<Candidate>(tx, &expired).await?;
+				let candidates = crate::database::lock_order::locked_ids(
+					tx,
+					crate::database::lock_order::LockResource::CoreTusUploads,
+					vec![crate::database::lock_order::LockKey::All],
+					crate::database::lock_order::LockMode::Update,
+					Some(crate::database::lock_order::NonBlocking::SkipLocked),
+					expired,
+					"id",
+				)
+				.await?;
 				if candidates.is_empty() {
 					return Ok(0);
 				}
 				let (sql, values) = Query::delete()
 					.from_table(Alias::new(UPLOADS))
-					.and_where(
-						col("id").is_in(candidates.into_iter().map(|row| Expr::value(row.id))),
-					)
+					.and_where(col("id").is_in(candidates.into_iter().map(Expr::value)))
 					.and_where(col("expires_at").lte(Expr::value(now)))
 					.and_where(idle())
 					.build(PostgresQueryBuilder);

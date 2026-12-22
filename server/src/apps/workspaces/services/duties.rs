@@ -1112,9 +1112,15 @@ pub(crate) async fn start_with(
 	};
 	// The Card Writer verifies the wait like any other Conductor wait
 	// (ADR 0240 §6): the Duty's Run is new, so no other transaction holds it.
-	if let Some((denial, _)) =
-		conductor::requests::conductor_wait(&f.store, &mut **access.tx, &run, Some(wait), &tasks)
-			.await?
+	if let Some((denial, _)) = conductor::requests::conductor_wait(
+		&f.store,
+		&mut **access.tx,
+		&run,
+		true,
+		Some(wait),
+		&tasks,
+	)
+	.await?
 	{
 		return Err(Error::ConductorWaitDenied(Box::new(denial)));
 	}
@@ -1124,22 +1130,25 @@ pub(crate) async fn start_with(
 		cursor: 0,
 		resume,
 	})?;
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	};
-	let changed = crate::database::native::query(
-		&Query::update()
-			.table(Alias::new("task_executions"))
-			.value(Alias::new("phase"), "WAITING")
-			.value(Alias::new("pending"), run.stored_pending()?)
-			.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
-			.and_where(Expr::col("id").eq(Expr::value(run.id)))
-			.and_where(Expr::col("revision").eq(run.revision))
-			.to_string(PostgresQueryBuilder),
+	let pending = run.stored_pending()?;
+	let changed = crate::database::lock_order::execute_update_for_mode(
+		&mut **access.tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(run.id)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			use reinhardt::query::{Alias, Expr, ExprTrait as _};
+			update
+				.value(Alias::new("phase"), "WAITING")
+				.value(Alias::new("pending"), pending)
+				.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
+				.and_where(Expr::col("id").eq(Expr::value(run.id)))
+				.and_where(Expr::col("revision").eq(run.revision));
+		},
 	)
-	.execute(&mut **access.tx)
 	.await?;
-	if changed.rows_affected() != 1 {
+	if changed != 1 {
 		return Err(Error::Conflict("Duty Run changed".into()));
 	}
 	Ok(task.id)

@@ -274,12 +274,25 @@ async fn a_confirmed_section_stays_protected_in_another_part_of_its_topic(
 
 	// An erasure holds a direction of another part. The edit does not wait for it.
 	let mut erasure = pool.begin(&tenant).await.unwrap();
-	Amendment::objects()
-		.filter(Amendment::field_id().eq(other))
-		.select_for_update()
-		.all_with_executor(&mut *erasure)
-		.await
-		.unwrap();
+	let erased: Vec<Uuid> = crate::database::lock_order::locked_ids(
+		erasure.as_mut(),
+		crate::database::lock_order::LockResource::MemoryAmendments,
+		vec![crate::database::lock_order::LockKey::Uuid(other)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::Alias::new("id"))
+			.from(reinhardt::query::Alias::new("memory_amendments"))
+			.and_where(
+				reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+					.eq(reinhardt::query::Expr::value(other)),
+			)
+			.to_owned(),
+		"id",
+	)
+	.await
+	.unwrap();
+	assert_eq!(erased, vec![other]);
 	let mut tx = pool.begin(&tenant).await.unwrap();
 	// Only the mapped section is protected, not the other one with its wording.
 	let moved = tokio::time::timeout(

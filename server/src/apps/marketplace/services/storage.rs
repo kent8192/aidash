@@ -13,9 +13,13 @@ pub(super) async fn with_deployment_administrator<T>(
 	store
 		.pool
 		.scoped_with(outside, &scope, async |tx| {
-			browser.require_deployment_administrator(tx, true).await?;
+			browser
+				.require_deployment_administrator(tx.as_mut(), true)
+				.await?;
 			let value = work(tx).await?;
-			browser.require_deployment_administrator(tx, false).await?;
+			browser
+				.require_deployment_administrator(tx.as_mut(), false)
+				.await?;
 			Ok(value)
 		})
 		.await
@@ -37,17 +41,25 @@ pub(crate) async fn lock(
 	if !exclusive && crate::database::native::distribution::caller_holds() {
 		return Ok(());
 	}
-	crate::database::native::query(
-		&Query::select()
-			.expr(Expr::cust(if exclusive {
-				"pg_advisory_xact_lock(74003201)"
-			} else {
-				"pg_advisory_xact_lock_shared(74003201)"
-			}))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut **tx)
-	.await?;
+	let key = crate::database::lock_order::LockKey::Int(74_003_201);
+	let args = vec![Expr::value(74_003_201_i64).into()];
+	if exclusive {
+		crate::database::lock_order::advisory_xact(
+			&mut **tx,
+			crate::database::lock_order::LockResource::AdvisoryDistribution,
+			key,
+			args,
+		)
+		.await?;
+	} else {
+		crate::database::lock_order::advisory_xact_shared(
+			&mut **tx,
+			crate::database::lock_order::LockResource::AdvisoryDistribution,
+			key,
+			args,
+		)
+		.await?;
+	}
 	tx.distribution().take();
 	Ok(())
 }

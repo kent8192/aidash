@@ -58,18 +58,23 @@ async fn parked(rig: &Rig, id: Uuid, age: i64, due_in: i64) -> PlacementWait {
 	wait.retry_at = now + Duration::seconds(due_in);
 	let mut tx = rig.store.pool.begin(&rig.scope).await.unwrap();
 	RunRecord::worker_context(tx.as_mut()).await.unwrap();
-	let changed = native::query(
-		&Query::update()
-			.table("task_executions")
-			.value(Alias::new("pending"), run.stored_pending().unwrap())
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.and_where(Expr::col("lease_owner").is_null())
-			.to_string(PostgresQueryBuilder),
+	let pending = run.stored_pending().unwrap();
+	let changed = crate::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("pending"), pending)
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.and_where(Expr::col("lease_owner").is_null());
+		},
 	)
-	.execute(&mut *tx)
 	.await
 	.unwrap();
-	assert_eq!(changed.rows_affected(), 1);
+	assert_eq!(changed, 1);
 	tx.commit().await.unwrap();
 	run.recovery.placement.unwrap()
 }
@@ -152,7 +157,8 @@ async fn two_observers_coalesce_warnings_and_releases_and_never_wake_cancellatio
 	Locked::slot_in(holder.as_mut(), "acme", rig.space)
 		.await
 		.unwrap();
-	let mut first = Observer::default();
+	let commits = std::sync::Arc::new(tokio::sync::Notify::new());
+	let mut first = Observer::new(commits.clone());
 	let mut duplicate = Observer::default();
 	first.scan(&rig.store).await.unwrap();
 	let warned = current(&rig, live).await;
@@ -186,7 +192,14 @@ async fn two_observers_coalesce_warnings_and_releases_and_never_wake_cancellatio
 		.await
 		.unwrap();
 	holder.rollback().await.unwrap();
+	// No broker runs here: the release alone must wake this process.
+	let mut woken = std::pin::pin!(commits.notified());
+	assert!(!woken.as_mut().enable(), "nothing was released yet");
 	first.scan(&rig.store).await.unwrap();
+	assert!(
+		futures_util::FutureExt::now_or_never(woken).is_some(),
+		"a committed release wakes the local worker"
+	);
 	let released = current(&rig, live).await;
 	assert!(
 		released
@@ -629,15 +642,18 @@ async fn skip_a_locked_older_owner_without_losing_its_age(#[future] database: Da
 	let original = parked(&rig, older, 50, -2).await;
 	parked(&rig, younger, 10, -1).await;
 	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	native::query(
-		&Query::select()
+	crate::database::lock_order::query_one(
+		&mut *holder,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(older)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
 			.column("id")
 			.from("task_executions")
 			.and_where(Expr::col("id").eq(Expr::value(older)))
-			.lock(reinhardt::query::LockType::Update)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_one(&mut *holder)
 	.await
 	.unwrap();
 	let next = tokio::time::timeout(

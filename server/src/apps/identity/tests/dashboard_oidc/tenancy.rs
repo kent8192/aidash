@@ -1422,15 +1422,28 @@ async fn registration_status_coexists_with_an_identity_read_lease(
 		.federation
 		.store
 		.pool
-		.fixture_driver()
-		.begin()
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
-	sqlx::query("SELECT id FROM dashboard_identities WHERE id = $1 FOR SHARE")
-		.bind(person.identity)
-		.execute(&mut *lease)
+	{
+		use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
+		aidash_server::database::lock_order::scalar_one::<Uuid>(
+			lease.as_mut(),
+			aidash_server::database::lock_order::LockResource::DashboardIdentities,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				person.identity,
+			)],
+			aidash_server::database::lock_order::LockMode::Share,
+			None,
+			Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("dashboard_identities"))
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(person.identity)))
+				.to_owned(),
+		)
 		.await
 		.unwrap();
+	}
 	let (status, body) = tokio::time::timeout(
 		std::time::Duration::from_secs(5),
 		d.as_person(&person, "GET", "/auth/registration", None, Value::Null),
@@ -2057,17 +2070,44 @@ async fn invitation_deployment_issuer_share_lease_and_self_approval(
 		.federation
 		.store
 		.pool
-		.fixture_driver()
-		.begin()
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
-	sqlx::query("SELECT id FROM dashboard_identities WHERE id = $1 FOR SHARE")
-		.bind(issuer.identity)
-		.execute(&mut *lease)
+	{
+		use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
+		aidash_server::database::lock_order::scalar_one::<Uuid>(
+			lease.as_mut(),
+			aidash_server::database::lock_order::LockResource::DashboardIdentities,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				issuer.identity,
+			)],
+			aidash_server::database::lock_order::LockMode::Share,
+			None,
+			Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("dashboard_identities"))
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(issuer.identity)))
+				.to_owned(),
+		)
 		.await
 		.unwrap();
-	sqlx::query("SELECT identity_id FROM dashboard_deployment_administrator_grants WHERE identity_id = $1 FOR SHARE")
-		.bind(issuer.identity).execute(&mut *lease).await.unwrap();
+		aidash_server::database::lock_order::scalar_one::<Uuid>(
+			lease.as_mut(),
+			aidash_server::database::lock_order::LockResource::DashboardDeploymentAdministratorGrants,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				issuer.identity,
+			)],
+			aidash_server::database::lock_order::LockMode::Share,
+			None,
+			Query::select()
+				.column(Alias::new("identity_id"))
+				.from(Alias::new("dashboard_deployment_administrator_grants"))
+				.and_where(Expr::col(Alias::new("identity_id")).eq(Expr::value(issuer.identity)))
+				.to_owned(),
+		)
+		.await
+		.unwrap();
+	}
 	let (status, registration) = tokio::time::timeout(
 		std::time::Duration::from_secs(10),
 		d.as_person(

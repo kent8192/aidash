@@ -232,8 +232,14 @@ impl Turn {
 			Err(e) => return Err(e),
 		};
 		let evaluating = evaluation.is_some();
-		let started =
-			super::with_pass_access(outside, &f.store, &creator, evaluating, async |access| {
+		let started = super::with_pass_access(
+			outside,
+			&f.store,
+			&creator,
+			self.root,
+			evaluating,
+			None,
+			async |access| {
 				let work = native::borrowed(async {
 					batch::begin(&mut **access.tx).await?;
 					let mut requests =
@@ -316,8 +322,9 @@ impl Turn {
 				});
 				let result = super::during_pass(evaluating, work).await;
 				batch::finish(&mut **access.tx, result).await
-			})
-			.await?;
+			},
+		)
+		.await?;
 		Ok(started.flatten())
 	}
 }

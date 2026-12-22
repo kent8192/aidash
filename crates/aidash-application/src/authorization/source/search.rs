@@ -142,21 +142,24 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 			} else {
 				ordinary_digest
 			};
-		let claim = journal::claim(repository.journal(), outside, operation.id).await?;
-		let attempt = match claim {
-			Claim::Ready(receipt) if receipt.candidate_digest == candidate_digest => {
-				return Ok(Phase1::Done(*receipt));
-			}
-			Claim::Ready(_) => {
-				repository.journal().expire_cached(operation.id).await?;
-				match journal::claim(repository.journal(), outside, operation.id).await? {
-					Claim::Attempt(attempt) => attempt,
-					Claim::Ready(_) => {
-						return Err(Error::RemoteSemantic(Failure::Pending));
-					}
+		let mut expired = false;
+		let attempt = loop {
+			match journal::claim(repository.journal(), outside, operation.id).await? {
+				Claim::Attempt(attempt) => break attempt,
+				Claim::Ready { receipt, .. } if receipt.candidate_digest == candidate_digest => {
+					return Ok(Phase1::Done(*receipt));
+				}
+				Claim::Ready { .. } if expired => {
+					return Err(Error::RemoteSemantic(Failure::Pending));
+				}
+				Claim::Ready { fence, .. } => {
+					repository
+						.journal()
+						.expire_cached(operation.id, fence)
+						.await?;
+					expired = true;
 				}
 			}
-			Claim::Attempt(attempt) => attempt,
 		};
 		let mut dispatch_input = None;
 		let outcome: Result<Phase1> = async {
@@ -194,7 +197,9 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 					});
 				}
 				receipt.fit_budget(max_tokens)?;
-				journal::complete(repository.journal(), outside, &attempt, &receipt, &corpus)
+				repository
+					.journal()
+					.save(outside, &attempt, &receipt, &corpus)
 					.await?;
 				return Ok(Phase1::Done(receipt));
 			}
@@ -308,7 +313,9 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 			let result: Result<Receipt> = async {
 				receipt.memory = memory?;
 				receipt.fit_budget(max_tokens)?;
-				journal::complete(repository.journal(), outside, &attempt, &receipt, &corpus)
+				repository
+					.journal()
+					.save(outside, &attempt, &receipt, &corpus)
 					.await?;
 				Ok(receipt)
 			}
@@ -414,7 +421,8 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 	)
 	.await
 	{
-		let reason = journal::failed(repository.journal(), &attempt, failure(&error)).await?;
+		let reason =
+			journal::failed(repository.journal(), outside, &attempt, failure(&error)).await?;
 		return Err(Error::RemoteSemantic(reason));
 	}
 	// Phase 3: reopen a fresh scope to verify grant, admission, task and candidates.
@@ -474,7 +482,10 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 			});
 		}
 		receipt.fit_budget(max_tokens)?;
-		journal::complete(repository.journal(), &attempt, &receipt, &corpus).await?;
+		repository
+			.journal()
+			.save(outside, &attempt, &receipt, &corpus)
+			.await?;
 		Ok(Phase2::Done(receipt))
 	}
 	.await;
@@ -502,7 +513,9 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 			let settled = async {
 				receipt.memory = memory?;
 				receipt.fit_budget(max_tokens)?;
-				journal::complete(repository.journal(), outside, &attempt, &receipt, &corpus)
+				repository
+					.journal()
+					.save(outside, &attempt, &receipt, &corpus)
 					.await?;
 				Ok(receipt)
 			}

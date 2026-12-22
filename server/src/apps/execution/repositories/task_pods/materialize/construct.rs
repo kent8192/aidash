@@ -348,14 +348,8 @@ async fn ensure_version(
 	)
 	.execute(&mut **tx)
 	.await?;
-	let mut row = SpaceBaseVersion::objects()
-		.filter(SpaceBaseVersion::field_scratch_space_id().eq(claimed.space))
-		.filter(SpaceBaseVersion::field_digest().eq(digest))
-		.select_for_update()
-		.all_with_executor(&mut **tx)
-		.await
-		.map_err(DbError::from)?
-		.pop()
+	let mut row = bases::lock_digest_version(&mut **tx, claimed.space, &digest)
+		.await?
 		// Collected between the insert and the read: try again.
 		.ok_or(Error::TransactionPending)?;
 	match row.constructing_for {
@@ -513,15 +507,15 @@ pub(super) async fn finalize(
 	// here and lose a finished build.
 	let mut versions = built.versions;
 	versions.sort_by_key(|&(_, _, digest)| digest);
-	for (id, members, _) in versions {
-		let mut row = SpaceBaseVersion::objects()
-			.filter(SpaceBaseVersion::field_id().eq(id))
-			.select_for_update()
-			.all_with_executor(&mut *tx)
+	for (id, members, digest) in versions {
+		let mut row = bases::lock_digest_version(
+			&mut *tx,
+			claimed.space,
+			&digest.to_string(),
+		)
 			.await
-			.map_err(DbError::from)
-			.map_err(|error| transient(error.into()))?
-			.pop()
+			.map_err(transient)?
+			.filter(|row| row.id == id)
 			// An adopted version was collected before the tree named it.
 			.ok_or_else(|| Failure::Busy(format!("Space Base version {id} was collected")))?;
 		match row.constructing_for {

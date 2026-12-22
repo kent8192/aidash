@@ -11,6 +11,7 @@ use super::models::{
 use super::query_builder::{self, AggregateRowResult};
 use crate::Error;
 use crate::apps::workspaces::repositories::duty_events::{self, DataChangeNotice, EventCause};
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use aidash_domain::collections::{
 	AggregateSpec, COLLECTION_RESTORE_DAYS, ChangeKind, CollectionName, CollectionRule,
 	CollectionRuleKind, DEFAULT_PAGE_LIMIT, EvidenceRef, FieldPath, FieldValueType, FilterExpr,
@@ -21,7 +22,7 @@ use chrono::{DateTime, Duration, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Json, Model, QueryRow, execution::convert_values};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -484,13 +485,14 @@ fn all_top_level_fields(data: &Value) -> Vec<String> {
 	keys
 }
 
-async fn lock_collection_for_share(
+async fn lock_collection(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	node: &str,
 	id: Uuid,
+	mode: LockMode,
 ) -> CollectionsResult<Option<CollectionRow>> {
-	let (sql, values) = Query::select()
+	let query = Query::select()
 		.columns(
 			[
 				"id",
@@ -510,18 +512,28 @@ async fn lock_collection_for_share(
 		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
 		.and_where(Expr::col("node").eq(node.to_owned()))
 		.and_where(Expr::col("id").eq(Expr::value(id)))
-		.lock(LockType::Share)
-		.build(PostgresQueryBuilder);
-	let Some(row) = tx
-		.fetch_optional(&sql, convert_values(values))
-		.await
-		.map_err(framework)?
-	else {
-		return Ok(None);
-	};
-	let parsed: CollectionRow =
-		serde_json::from_value(QueryRow::from_backend_row(row).data).map_err(Error::from)?;
-	Ok(Some(parsed))
+		.to_owned();
+	let row = lock_order::late::query_optional(
+		tx,
+		LockResource::Collections,
+		vec![LockKey::Uuid(id)],
+		mode,
+		query,
+	)
+	.await?;
+	Ok(row
+		.map(|row| serde_json::from_value(QueryRow::from_backend_row(row.into_inner()).data))
+		.transpose()
+		.map_err(Error::from)?)
+}
+
+async fn lock_collection_for_share(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	node: &str,
+	id: Uuid,
+) -> CollectionsResult<Option<CollectionRow>> {
+	lock_collection(tx, tenant, node, id, LockMode::Share).await
 }
 
 async fn lock_collections_for_share(
@@ -545,15 +557,7 @@ async fn lock_collection_for_update(
 	node: &str,
 	id: Uuid,
 ) -> CollectionsResult<Option<CollectionRow>> {
-	Ok(CollectionRow::objects()
-		.filter(CollectionRow::field_tenant().eq(tenant.to_owned()))
-		.filter(CollectionRow::field_node().eq(node.to_owned()))
-		.filter(CollectionRow::field_id().eq(id))
-		.select_for_update()
-		.all_with_executor(tx)
-		.await
-		.map_err(framework)?
-		.pop())
+	lock_collection(tx, tenant, node, id, LockMode::Update).await
 }
 
 async fn lock_records_for_update(
@@ -563,6 +567,26 @@ async fn lock_records_for_update(
 	collection_id: Uuid,
 	ids: &BTreeSet<Uuid>,
 ) -> CollectionsResult<BTreeMap<Uuid, RecordRow>> {
+	if ids.is_empty() {
+		return Ok(BTreeMap::new());
+	}
+	lock_order::late::query_all(
+		&mut *tx,
+		LockResource::CollectionRecords,
+		ids.iter().copied().map(LockKey::Uuid).collect(),
+		LockMode::Update,
+		Query::select()
+			.column("id")
+			.from("collection_records")
+			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(Expr::col("node").eq(node.to_owned()))
+			.and_where(Expr::col("collection_id").eq(Expr::value(collection_id)))
+			.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
+			.order_by("id", Order::Asc)
+			.to_owned(),
+		Some("id"),
+	)
+	.await?;
 	let mut map = BTreeMap::new();
 	for &id in ids {
 		let row = RecordRow::objects()
@@ -570,7 +594,6 @@ async fn lock_records_for_update(
 			.filter(RecordRow::field_node().eq(node.to_owned()))
 			.filter(RecordRow::field_collection_id().eq(collection_id))
 			.filter(RecordRow::field_id().eq(id))
-			.select_for_update()
 			.all_with_executor(&mut *tx)
 			.await
 			.map_err(framework)?

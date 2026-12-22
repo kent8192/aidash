@@ -1136,7 +1136,7 @@ impl DashboardSessions {
 					.await
 				}
 				// The service answered that it changed nothing.
-				Err(error @ (Error::Forbidden | Error::Unauthorized)) => {
+				Err(error) if error.is_forbidden() || matches!(error, Error::Unauthorized) => {
 					IdentityRestoration::withdrawn(pool, id, restoration).await?;
 					return Err(error);
 				}
@@ -1487,9 +1487,9 @@ impl BrowserOrigin {
 		Ok(CheckedDeploymentAdministrator(tx))
 	}
 
-	pub(crate) async fn require_deployment_administrator<E: TransactionExecutor + ?Sized>(
+	pub(crate) async fn require_deployment_administrator(
 		&self,
-		tx: &mut E,
+		tx: &mut dyn TransactionExecutor,
 		lock: bool,
 	) -> Result<()> {
 		if self.mapping_id.is_some() {
@@ -1526,43 +1526,61 @@ impl BrowserOrigin {
 
 /// Grant mutations lock the identity before the grant. Credential checks
 /// retain that order and hold the shared locks through protected writes.
-pub(crate) async fn deployment_administrator_grant<E: TransactionExecutor + ?Sized>(
-	tx: &mut E,
+pub(crate) async fn deployment_administrator_grant(
+	tx: &mut dyn TransactionExecutor,
 	identity: Uuid,
 	lock: bool,
 ) -> Result<(identity::IdentityValidity, i64)> {
-	let mut query = Query::select();
-	query
+	let identity_query = Query::select()
 		.columns(["issuer", "last_valid_at", "disabled_at"].map(Alias::new))
 		.from(Alias::new("dashboard_identities"))
-		.and_where(Expr::col(Alias::new("id")).eq(Expr::cust("$1")));
-	if lock {
-		query.lock(LockType::Share);
-	}
-	let status = crate::database::native::query_as(&query.to_string(PostgresQueryBuilder))
-		.columns(&["issuer", "last_valid_at", "disabled_at"])
-		.bind(identity)
-		.fetch_optional(&mut *tx)
+		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(identity)))
+		.to_owned();
+	let status = if lock {
+		crate::database::lock_order::queries::query_optional_columns(
+			tx,
+			crate::database::lock_order::LockResource::DashboardIdentities,
+			vec![crate::database::lock_order::LockKey::Uuid(identity)],
+			crate::database::lock_order::LockMode::Share,
+			None,
+			identity_query,
+			&["issuer", "last_valid_at", "disabled_at"],
+		)
 		.await?
-		.ok_or(Error::Forbidden)?;
-	let mut query = Query::select();
-	query
+	} else {
+		crate::database::native::query_as(&identity_query.to_string(PostgresQueryBuilder))
+			.columns(&["issuer", "last_valid_at", "disabled_at"])
+			.fetch_optional(&mut *tx)
+			.await?
+	}
+	.ok_or(Error::Forbidden)?;
+	let grant_query = Query::select()
 		.column(Alias::new("revision"))
 		.from(Alias::new("dashboard_deployment_administrator_grants"))
-		.and_where(Expr::cust("identity_id = $1 AND enabled"));
-	if lock {
-		query.lock(LockType::Share);
-	}
-	let revision = crate::database::native::query_scalar(&query.to_string(PostgresQueryBuilder))
-		.bind(identity)
-		.scalar_optional(tx)
+		.and_where(Expr::col(Alias::new("identity_id")).eq(Expr::value(identity)))
+		.and_where(Expr::col(Alias::new("enabled")).eq(true))
+		.to_owned();
+	let revision = if lock {
+		crate::database::lock_order::scalar_optional(
+			tx,
+			crate::database::lock_order::LockResource::DashboardDeploymentAdministratorGrants,
+			vec![crate::database::lock_order::LockKey::Uuid(identity)],
+			crate::database::lock_order::LockMode::Share,
+			None,
+			grant_query,
+		)
 		.await?
-		.ok_or(Error::Forbidden)?;
+	} else {
+		crate::database::native::query_scalar(&grant_query.to_string(PostgresQueryBuilder))
+			.scalar_optional(tx)
+			.await?
+	}
+	.ok_or(Error::Forbidden)?;
 	Ok((status, revision))
 }
 
 use reinhardt::db::backends::TransactionExecutor;
-use reinhardt::query::{Alias, Expr, LockType, PostgresQueryBuilder, Query};
+use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 
 use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 

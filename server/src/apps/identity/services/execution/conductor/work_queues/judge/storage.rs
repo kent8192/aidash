@@ -609,7 +609,7 @@ async fn load_journal_entries(
 	match RunContextJournal::require_events(
 		&mut **access.tx,
 		run.id,
-		reinhardt::query::LockType::Share,
+		crate::database::lock_order::LockMode::Share,
 	)
 	.await
 	{

@@ -429,13 +429,18 @@ async fn record_plan_disclosure(
 			// once. A lock on the Run row would wait behind any session holding that
 			// row, such as a memory job's foreign-key check, while this call runs
 			// inside the provider request that session may be waiting for (#1823).
-			let (sql, values) = Query::select()
-				.expr(SimpleExpr::CustomWithExpr(
-					"pg_advisory_xact_lock(hashtextextended(?, 0))".into(),
-					vec![Expr::value(format!("plan-disclosure:{run}")).into()],
-				))
-				.build(PostgresQueryBuilder);
-			tx.execute(&sql, convert_values(values)).await?;
+			let key = format!("plan-disclosure:{run}");
+			use reinhardt::query::IntoIden;
+			crate::database::lock_order::advisory_xact(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::AdvisoryDataProtection,
+				crate::database::lock_order::LockKey::Text(key.clone()),
+				vec![SimpleExpr::FunctionCall(
+					"hashtextextended".into_iden(),
+					vec![Expr::value(key).into(), Expr::value(0_i64).into()],
+				)],
+			)
+			.await?;
 			let (sql, values) = Query::select()
 				.columns(["id", "task_id", "thread_id", "home_node", "node"].map(Alias::new))
 				.from(Alias::new("task_executions"))

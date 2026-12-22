@@ -479,12 +479,14 @@ pub async fn activate<R: PeerAdmissionRepository>(
 	};
 	let (mut scope, description) = lease(repository, receiver, source, grant).await?;
 	let result = async {
+		// Take the admission/activation advisory lock before reading the admission row
+		// so activate() follows admit()'s AdvisoryPeerAdmission -> AuthorizationRemoteAdmissions order.
+		scope.lock_activation(source, &description).await?;
 		let record = scope.activation_record(id).await?.ok_or(Error::Forbidden)?;
 		if !record.matches(&scope.identity(), scope.subjects(), &description)? {
 			return Err(Error::Forbidden);
 		};
 		scope.bind_foreign(&description, id, true).await?;
-		scope.lock_activation(source, &description).await?;
 		scope.insert_run(source, id, &description).await?;
 		let run = scope
 			.activation_run(id)

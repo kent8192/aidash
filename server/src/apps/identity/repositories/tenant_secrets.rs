@@ -48,16 +48,17 @@ impl NativeRepository {
 	async fn open(&self, tenant: &str, authority: Option<Authority>) -> Result<Box<dyn Scope>> {
 		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
 		let mut tx = self.pool.begin(&scope).await?;
-		let (sql, values) = Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				"pg_advisory_xact_lock".into_iden(),
-				vec![SimpleExpr::FunctionCall(
-					"hashtextextended".into_iden(),
-					vec![Expr::value(tenant).into(), Expr::value(71003237_i64).into()],
-				)],
-			))
-			.build(PostgresQueryBuilder);
-		if let Err(error) = tx.execute(&sql, convert_values(values)).await {
+		if let Err(error) = crate::database::lock_order::advisory_xact(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::AdvisoryTenantSecret,
+			crate::database::lock_order::LockKey::Text(tenant.to_owned()),
+			vec![SimpleExpr::FunctionCall(
+				"hashtextextended".into_iden(),
+				vec![Expr::value(tenant).into(), Expr::value(71003237_i64).into()],
+			)],
+		)
+		.await
+		{
 			return Err(tx.abandon(error.into()).await.into());
 		}
 		Ok(Box::new(NativeScope {

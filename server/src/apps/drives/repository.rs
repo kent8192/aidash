@@ -1,4 +1,5 @@
 //! Tenant-scoped Drive manifests. Mutations hold the Drive row through commit.
+use crate::database::lock_order::{self, LockKey, LockResource};
 use crate::{
 	Error, Result, apps::workspaces::repositories::lineage, authorization::access::Access,
 };
@@ -14,8 +15,8 @@ use reinhardt::db::{
 	orm::{QueryRow, execution::convert_values},
 };
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, IntoIden, IntoValue, LockType, Order, PostgresQueryBuilder,
-	Query, QueryStatementBuilder, SelectStatement, SimpleExpr, Value,
+	Alias, Condition, Expr, ExprTrait, IntoIden, IntoValue, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder, SelectStatement, SimpleExpr, Value,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -194,19 +195,34 @@ pub(super) async fn by_node(
 	lock: bool,
 ) -> Result<Drive> {
 	use super::models::DrivesRow;
+	use crate::database::lock_order::LockMode;
 	use reinhardt::db::orm::Model;
-	let query = DrivesRow::objects()
-		.filter(DrivesRow::field_tenant().eq(tenant.to_owned()))
-		.filter(DrivesRow::field_node().eq(node.as_str().to_owned()));
-	let rows = if lock {
-		query.select_for_update().all_with_executor(tx).await
+	let row = if lock {
+		let query = Query::select()
+			.expr(Expr::asterisk())
+			.from(Alias::new(DrivesRow::table_name()))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("node").eq(Expr::value(node.as_str())))
+			.to_owned();
+		lock_order::queries::query_optional_model::<DrivesRow>(
+			tx,
+			LockResource::Drives,
+			vec![LockKey::Text(format!("{tenant}:{node}"))],
+			LockMode::Update,
+			None,
+			query,
+		)
+		.await?
 	} else {
-		query.all_with_executor(tx).await
-	};
-	let row = rows
-		.map_err(reinhardt::core::exception::Error::from)?
-		.pop()
-		.ok_or_else(|| Error::NotFound("Drive not found".into()))?;
+		DrivesRow::objects()
+			.filter(DrivesRow::field_tenant().eq(tenant.to_owned()))
+			.filter(DrivesRow::field_node().eq(node.as_str().to_owned()))
+			.all_with_executor(tx)
+			.await
+			.map_err(reinhardt::core::exception::Error::from)?
+			.pop()
+	}
+	.ok_or_else(|| Error::NotFound("Drive not found".into()))?;
 	Ok(Drive {
 		id: row.id,
 		node: row.node,
@@ -943,42 +959,57 @@ pub(crate) async fn memory_file(
 			.and_where(col("version").eq(Expr::value(number)))
 			.to_owned()
 	};
-	let selected_query = crate::database::gateway_locks::select(
-		&mut access.tx,
-		version(proof.version),
-		LockType::KeyShare,
-		"public.aidash_lock_drive_version(?, ?)",
-		vec![
-			Expr::value(drive.id).into(),
-			Expr::value(proof.version).into(),
-		],
-	)
-	.await?;
-	let selected = rows::<MemoryFileOrigin>(access.tx.as_mut(), &selected_query)
-		.await?
-		.pop()
-		.ok_or_else(gone)?;
-	let mut query = snapshot(&drive, &grant.tenant, proof.version)?;
-	query
+	let mut entry_query = snapshot(&drive, &grant.tenant, proof.version)?;
+	entry_query
 		.and_where(col("id").eq(Expr::value(proof.entry_id)))
 		.and_where(col("digest").eq(Expr::value(proof.digest.as_str())));
-	let query = crate::database::gateway_locks::select(
-		&mut access.tx,
-		query,
-		LockType::Share,
-		"public.aidash_lock_drive_entry(?, ?, ?, ?)",
-		vec![
-			Expr::value(drive.id).into(),
-			Expr::value(proof.version).into(),
-			Expr::value(proof.entry_id).into(),
-			Expr::value(proof.digest.as_str()).into(),
-		],
-	)
-	.await?;
-	let entry = rows::<Entry>(access.tx.as_mut(), &query)
+	// Discover the entry's originating version first so all DriveVersions
+	// are locked in ascending order before DriveEntries (ADR 0256).
+	let discovered = rows::<Entry>(access.tx.as_mut(), &entry_query)
 		.await?
 		.pop()
 		.ok_or_else(gone)?;
+	let added = discovered.file.added_in_version;
+	let mut versions = vec![proof.version, added];
+	versions.sort_unstable();
+	versions.dedup();
+	let mut locked_versions = BTreeMap::new();
+	for number in versions {
+		let row = crate::database::lock_order::queries::gateway_select_optional(
+			&mut access.tx,
+			version(number),
+			crate::database::lock_order::GatewayLock::DriveVersion {
+				drive: drive.id,
+				version: number,
+			}
+			.late(),
+		)
+		.await?
+		.ok_or_else(gone)?;
+		let origin: MemoryFileOrigin = serde_json::from_value(
+			reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner()).data,
+		)?;
+		locked_versions.insert(number, origin);
+	}
+	let entry_row = crate::database::lock_order::queries::gateway_select_optional(
+		&mut access.tx,
+		entry_query,
+		crate::database::lock_order::GatewayLock::DriveEntry {
+			drive: drive.id,
+			version: proof.version,
+			id: proof.entry_id,
+			digest: proof.digest.clone(),
+		}
+		.late(),
+	)
+	.await?
+	.ok_or_else(gone)?;
+	let entry: Entry = serde_json::from_value(
+		reinhardt::db::orm::QueryRow::from_backend_row(entry_row.into_inner()).data,
+	)?;
+	if entry.file.added_in_version != added {
+		return Err(gone());
+	}
 	if !grant.authority().reads(drive.closed, &entry.file.path) {
 		return Err(Error::Forbidden);
 	}
@@ -997,24 +1028,7 @@ pub(crate) async fn memory_file(
 			return Err(gone());
 		}
 	}
-	let origin = if entry.file.added_in_version == proof.version {
-		selected
-	} else {
-		{
-			let added = entry.file.added_in_version;
-			let selected = crate::database::gateway_locks::select(
-				&mut access.tx,
-				version(added),
-				LockType::KeyShare,
-				"public.aidash_lock_drive_version(?, ?)",
-				vec![Expr::value(drive.id).into(), Expr::value(added).into()],
-			)
-			.await?;
-			rows::<MemoryFileOrigin>(access.tx.as_mut(), &selected).await
-		}?
-		.pop()
-		.ok_or_else(gone)?
-	};
+	let origin = locked_versions.remove(&added).ok_or_else(gone)?;
 	if let Some(run) = origin.run_id
 		&& !Box::pin(access.run_reads_visible(run)).await?
 	{
@@ -1093,28 +1107,26 @@ impl DriveSource {
 /// An edit shares it, a deletion takes it alone. It is no row lock because an edit
 /// must be able to give up instead of waiting, also where it may not lock Drive
 /// rows at all.
-fn deletion_gate(function: &'static str, drive: Uuid) -> String {
-	Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			function.into_iden(),
-			vec![SimpleExpr::FunctionCall(
-				"hashtextextended".into_iden(),
-				vec![
-					Expr::value(format!("drive-deletion:{drive}")).into(),
-					Expr::value(0_i64).into(),
-				],
-			)],
-		))
-		.to_string(PostgresQueryBuilder)
+fn deletion_gate(drive: Uuid) -> Vec<SimpleExpr> {
+	vec![SimpleExpr::FunctionCall(
+		"hashtextextended".into_iden(),
+		vec![
+			Expr::value(format!("drive-deletion:{drive}")).into(),
+			Expr::value(0_i64).into(),
+		],
+	)]
 }
 
 /// Wait for the edits that rest on files of a Drive, and keep new ones out until
 /// the transaction ends.
 pub(crate) async fn close_to_edits(tx: &mut dyn TransactionExecutor, drive: Uuid) -> Result<()> {
-	crate::database::native::query(&deletion_gate("pg_advisory_xact_lock", drive))
-		.execute(tx)
-		.await?;
-	Ok(())
+	lock_order::advisory_xact(
+		tx,
+		LockResource::AdvisoryDriveDeletion,
+		LockKey::Uuid(drive),
+		deletion_gate(drive),
+	)
+	.await
 }
 
 /// The outcome of [`hold_files`].
@@ -1151,10 +1163,13 @@ pub(crate) async fn hold_files(
 		.map(|entry| entry.drive_id)
 		.collect();
 	for drive in drives {
-		let gate = deletion_gate("pg_try_advisory_xact_lock_shared", drive);
-		if !crate::database::native::query_scalar::<bool>(&gate)
-			.scalar_one(&mut **tx)
-			.await?
+		if !lock_order::try_advisory_xact_shared(
+			&mut **tx,
+			LockResource::AdvisoryDriveDeletion,
+			LockKey::Uuid(drive),
+			deletion_gate(drive),
+		)
+		.await?
 		{
 			return Ok(Hold::Busy);
 		}

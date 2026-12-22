@@ -79,18 +79,22 @@ async fn set_task_status(
 	task_id: Uuid,
 	status: TaskStatus,
 ) {
-	let mut update = Query::update();
-	update
-		.table(Alias::new("tasks"))
-		.value(Alias::new("status"), status.as_str())
-		.and_where(Expr::col("id").eq(Expr::value(task_id)));
-	if matches!(status, TaskStatus::Claimed | TaskStatus::Running) {
-		update.value(Alias::new("owner"), "alice");
-	}
-	native::query(&update.to_string(PostgresQueryBuilder))
-		.execute(&mut **tx)
-		.await
-		.unwrap();
+	crate::database::lock_order::execute_row_update::<crate::domain::Task>(
+		&mut **tx,
+		crate::database::lock_order::LockResource::Tasks,
+		task_id,
+		|update| {
+			update
+				.value(Alias::new("status"), status.as_str())
+				.and_where(Expr::col("id").eq(Expr::value(task_id)));
+			if matches!(status, TaskStatus::Claimed | TaskStatus::Running) {
+				update.value(Alias::new("owner"), "alice");
+			}
+		},
+	)
+	.await
+	.unwrap()
+	.unwrap();
 }
 
 async fn seed_child_task(
@@ -145,16 +149,20 @@ async fn update_run_state(
 		RunControl::Paused => "PAUSED",
 		RunControl::Cancelled => "CANCELLED",
 	};
-	native::query(
-		&Query::update()
-			.table(Alias::new("task_executions"))
-			.value(Alias::new("phase"), phase)
-			.value(Alias::new("control"), control_str)
-			.value(Alias::new("pending"), pending)
-			.and_where(Expr::col("id").eq(Expr::value(run_id)))
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_update_for_mode(
+		&mut **tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(run_id)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("phase"), phase)
+				.value(Alias::new("control"), control_str)
+				.value(Alias::new("pending"), pending)
+				.and_where(Expr::col("id").eq(Expr::value(run_id)));
+		},
 	)
-	.execute(&mut **tx)
 	.await
 	.unwrap();
 }
@@ -184,43 +192,46 @@ async fn seed_run(
 		RunControl::Paused => "PAUSED",
 		RunControl::Cancelled => "CANCELLED",
 	};
-	native::query(
-		&Query::insert()
-			.into_table(Alias::new("task_executions"))
-			.columns(
-				[
-					"id",
-					"tenant",
-					"task_id",
-					"thread_id",
-					"home_node",
-					"node",
-					"phase",
-					"control",
-					"pending",
-					"created_at",
-					"agent_id",
-					"agent_version",
-				]
-				.map(Alias::new),
-			)
-			.values_panic([
-				run_id.into_value(),
-				env.tenant.clone().into_value(),
-				task_id.into_value(),
-				thread_id.into_value(),
-				home_node.into_value(),
-				env.node.as_str().to_owned().into_value(),
-				phase.into_value(),
-				control_str.into_value(),
-				pending.into_value(),
-				Utc::now().into_value(),
-				"research".into_value(),
-				"1.0.0".into_value(),
-			])
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_fresh_row(
+		&mut **tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		crate::database::lock_order::LockKey::Uuid(run_id),
+		None,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"task_id",
+						"thread_id",
+						"home_node",
+						"node",
+						"phase",
+						"control",
+						"pending",
+						"created_at",
+						"agent_id",
+						"agent_version",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					run_id.into_value(),
+					env.tenant.clone().into_value(),
+					task_id.into_value(),
+					thread_id.into_value(),
+					home_node.into_value(),
+					env.node.as_str().to_owned().into_value(),
+					phase.into_value(),
+					control_str.into_value(),
+					pending.into_value(),
+					Utc::now().into_value(),
+					"research".into_value(),
+					"1.0.0".into_value(),
+				]);
+		},
 	)
-	.execute(&mut **tx)
 	.await
 	.unwrap();
 	run_id
@@ -495,23 +506,26 @@ async fn seed_queue_card(env: &FixtureEnv) -> QueueCard {
 			last_change_at: Some(now),
 		},
 	);
-	native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(
-				Alias::new("task_plan"),
-				json!({
-					"plan": active_plan,
-					"cards": {"ocr_task": subnode_thread.id},
-					"results": [],
-					"proposals": []
-				}),
-			)
-			.and_where(Expr::col("id").eq(Expr::value(card_thread)))
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_row_update::<crate::domain::Thread>(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::Threads,
+		card_thread,
+		|update| {
+			update
+				.value(
+					Alias::new("task_plan"),
+					json!({
+						"plan": active_plan,
+						"cards": {"ocr_task": subnode_thread.id},
+						"results": [],
+						"proposals": []
+					}),
+				)
+				.and_where(Expr::col("id").eq(Expr::value(card_thread)));
+		},
 	)
-	.execute(&mut *tx)
 	.await
+	.unwrap()
 	.unwrap();
 	tx.commit().await.unwrap();
 	QueueCard {
@@ -854,15 +868,18 @@ async fn hidden_threads_are_excluded_and_silent_nodes_are_surfaced(
 	let mut tx = env.begin().await;
 	let (visible_card, visible_root_run) = env.seed_conducted_card(&mut tx, "Visible Card").await;
 	let (secret_card, secret_root_run) = env.seed_conducted_card(&mut tx, "Secret Card").await;
-	native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("node_readable"), false)
-			.and_where(Expr::col("id").eq(Expr::value(secret_card)))
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_row_update::<crate::domain::Thread>(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::Threads,
+		secret_card,
+		|update| {
+			update
+				.value(Alias::new("node_readable"), false)
+				.and_where(Expr::col("id").eq(Expr::value(secret_card)));
+		},
 	)
-	.execute(&mut *tx)
 	.await
+	.unwrap()
 	.unwrap();
 	set_task_status(&mut tx, secret_root_run.task_id, TaskStatus::Failed).await;
 	settlement_repo::seed_run_attempt_in(
@@ -982,15 +999,18 @@ async fn kanban_column_precedence_matches_report_snapshot(#[future] database: Da
 
 	// 3. Doing: direct thread (not conducted), running
 	let (doing, doing_run) = env.seed_conducted_card(&mut tx, "Doing").await;
-	native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("conducted"), false)
-			.and_where(Expr::col("id").eq(Expr::value(doing)))
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_row_update::<crate::domain::Thread>(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::Threads,
+		doing,
+		|update| {
+			update
+				.value(Alias::new("conducted"), false)
+				.and_where(Expr::col("id").eq(Expr::value(doing)));
+		},
 	)
-	.execute(&mut *tx)
 	.await
+	.unwrap()
 	.unwrap();
 	set_task_status(&mut tx, doing_run.task_id, TaskStatus::Running).await;
 
@@ -1001,15 +1021,18 @@ async fn kanban_column_precedence_matches_report_snapshot(#[future] database: Da
 	// 5. Ended beats YourTurn and Stuck: closed thread
 	let (ended, ended_run) = env.seed_conducted_card(&mut tx, "Ended").await;
 	set_task_status(&mut tx, ended_run.task_id, TaskStatus::Failed).await;
-	native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("closed_at"), Utc::now())
-			.and_where(Expr::col("id").eq(Expr::value(ended)))
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_row_update::<crate::domain::Thread>(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::Threads,
+		ended,
+		|update| {
+			update
+				.value(Alias::new("closed_at"), Utc::now())
+				.and_where(Expr::col("id").eq(Expr::value(ended)));
+		},
 	)
-	.execute(&mut *tx)
 	.await
+	.unwrap()
 	.unwrap();
 	tx.commit().await.unwrap();
 
@@ -1034,8 +1057,8 @@ async fn ask(
 	run: Uuid,
 ) {
 	let id = Uuid::new_v4();
-	for sql in [
-		Query::insert()
+	native::query(
+		&Query::insert()
 			.into_table(Alias::new("human_requests"))
 			.columns(
 				[
@@ -1059,14 +1082,24 @@ async fn ask(
 				id.to_string().into_value(),
 			])
 			.to_string(PostgresQueryBuilder),
-		Query::update()
-			.table(Alias::new("task_executions"))
-			.value(Alias::new("pending_human_request_id"), id)
-			.and_where(Expr::col("id").eq(Expr::value(run)))
-			.to_string(PostgresQueryBuilder),
-	] {
-		native::query(&sql).execute(&mut **tx).await.unwrap();
-	}
+	)
+	.execute(&mut **tx)
+	.await
+	.unwrap();
+	crate::database::lock_order::execute_update_for_mode(
+		&mut **tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(run)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("pending_human_request_id"), id)
+				.and_where(Expr::col("id").eq(Expr::value(run)));
+		},
+	)
+	.await
+	.unwrap();
 }
 
 /// A team's queue opens only with a member's Task and the Run it works in, as in
@@ -1343,55 +1376,58 @@ async fn a_team_without_a_plan_reports_its_items_and_wakes_with_causes(
 		.await
 		.unwrap();
 	let subnode = Uuid::new_v4();
-	native::query(
-		&Query::insert()
-			.into_table(Alias::new("subnodes"))
-			.columns(
-				[
-					"id",
-					"tenant",
-					"node",
-					"creator_run_id",
-					"creator_task_id",
-					"creator_agent_id",
-					"creator_agent_version",
-					"leader_agent_id",
-					"leader_agent_version",
-					"allowance",
-					"thread_id",
-					"title",
-					"state",
-					"created_at",
-					"creation_key",
-					"creation_fingerprint",
-				]
-				.map(Alias::new),
-			)
-			.values_panic([
-				subnode.into_value(),
-				env.tenant.clone().into_value(),
-				env.store
-					.deployment
-					.node(env.node.clone())
-					.to_string()
-					.into_value(),
-				root.id.into_value(),
-				root.task_id.into_value(),
-				root.agent_id.clone().into_value(),
-				root.agent_version.clone().into_value(),
-				root.agent_id.clone().into_value(),
-				root.agent_version.clone().into_value(),
-				json!({"tools": [], "secrets": []}).into_value(),
-				nested.into_value(),
-				"Team".into_value(),
-				"active".into_value(),
-				Utc::now().into_value(),
-				"direct".into_value(),
-				"direct".into_value(),
-			])
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_fresh_row(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::Subnodes,
+		crate::database::lock_order::LockKey::Uuid(subnode),
+		None,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"node",
+						"creator_run_id",
+						"creator_task_id",
+						"creator_agent_id",
+						"creator_agent_version",
+						"leader_agent_id",
+						"leader_agent_version",
+						"allowance",
+						"thread_id",
+						"title",
+						"state",
+						"created_at",
+						"creation_key",
+						"creation_fingerprint",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					subnode.into_value(),
+					env.tenant.clone().into_value(),
+					env.store
+						.deployment
+						.node(env.node.clone())
+						.to_string()
+						.into_value(),
+					root.id.into_value(),
+					root.task_id.into_value(),
+					root.agent_id.clone().into_value(),
+					root.agent_version.clone().into_value(),
+					root.agent_id.clone().into_value(),
+					root.agent_version.clone().into_value(),
+					json!({"tools": [], "secrets": []}).into_value(),
+					nested.into_value(),
+					"Team".into_value(),
+					"active".into_value(),
+					Utc::now().into_value(),
+					"direct".into_value(),
+					"direct".into_value(),
+				]);
+		},
 	)
-	.execute(&mut *tx)
 	.await
 	.unwrap();
 
@@ -1489,15 +1525,18 @@ async fn a_team_without_a_plan_reports_its_items_and_wakes_with_causes(
 	// A Task of whoever works for the item, in the same nested Thread.
 	let worker =
 		seed_child_task(&env, &mut tx, nested, None, "Worker", TaskStatus::Completed).await;
-	native::query(
-		&Query::update()
-			.table(Alias::new("tasks"))
-			.value(Alias::new("work_queue_item_task_id"), item)
-			.and_where(Expr::col("id").eq(Expr::value(worker)))
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_row_update::<crate::domain::Task>(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::Tasks,
+		worker,
+		|update| {
+			update
+				.value(Alias::new("work_queue_item_task_id"), item)
+				.and_where(Expr::col("id").eq(Expr::value(worker)));
+		},
 	)
-	.execute(&mut *tx)
 	.await
+	.unwrap()
 	.unwrap();
 	let mut team =
 		crate::apps::identity::services::execution::conductor::journal::read(&mut *tx, card)
@@ -1614,15 +1653,18 @@ async fn an_end_without_a_run_needs_every_worker_run(#[future] database: Databas
 		TaskStatus::Completed,
 	)
 	.await;
-	native::query(
-		&Query::update()
-			.table(Alias::new("tasks"))
-			.value(Alias::new("work_queue_item_task_id"), item)
-			.and_where(Expr::col("id").eq(Expr::value(worker)))
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_row_update::<crate::domain::Task>(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::Tasks,
+		worker,
+		|update| {
+			update
+				.value(Alias::new("work_queue_item_task_id"), item)
+				.and_where(Expr::col("id").eq(Expr::value(worker)));
+		},
 	)
-	.execute(&mut *tx)
 	.await
+	.unwrap()
 	.unwrap();
 	let run = seed_run(&env, &mut tx, card, worker, RunControl::Active, false).await;
 	let attempt = AttemptId::for_task(item, 0);
@@ -1806,15 +1848,18 @@ async fn a_taint_under_a_second_root_shows_in_both_views(#[future] database: Dat
 	let (card, first) = env.seed_conducted_card(&mut tx, "Two Roots").await;
 	set_task_status(&mut tx, first.task_id, TaskStatus::Completed).await;
 	// Only a Thread without a Conductor takes a second Root.
-	native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("conducted"), false)
-			.and_where(Expr::col("id").eq(Expr::value(card)))
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_row_update::<crate::domain::Thread>(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::Threads,
+		card,
+		|update| {
+			update
+				.value(Alias::new("conducted"), false)
+				.and_where(Expr::col("id").eq(Expr::value(card)));
+		},
 	)
-	.execute(&mut *tx)
 	.await
+	.unwrap()
 	.unwrap();
 	let second = seed_child_task(
 		&env,
@@ -1934,15 +1979,19 @@ async fn a_sleeping_run_waits_on_the_system(#[future] database: DatabaseFixture)
 		)
 		.await;
 		let run = seed_run(&env, &mut tx, card, task, RunControl::Active, false).await;
-		native::query(
-			&Query::update()
-				.table(Alias::new("task_executions"))
-				.value(Alias::new("phase"), state.phase().as_str())
-				.value(Alias::new("pending"), encode(&state, &recovery).unwrap())
-				.and_where(Expr::col("id").eq(Expr::value(run)))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(run)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("phase"), state.phase().as_str())
+					.value(Alias::new("pending"), encode(&state, &recovery).unwrap())
+					.and_where(Expr::col("id").eq(Expr::value(run)));
+			},
 		)
-		.execute(&mut *tx)
 		.await
 		.unwrap();
 	}
@@ -1964,18 +2013,21 @@ async fn a_card_that_ended_long_ago_is_counted_as_history(#[future] database: Da
 	for (title, days) in [("Old", 40), ("Recent", 2)] {
 		let (card, root) = env.seed_conducted_card(&mut tx, title).await;
 		set_task_status(&mut tx, root.task_id, TaskStatus::Completed).await;
-		native::query(
-			&Query::update()
-				.table(Alias::new("threads"))
-				.value(
-					Alias::new("closed_at"),
-					Utc::now() - chrono::Duration::days(days),
-				)
-				.and_where(Expr::col("id").eq(Expr::value(card)))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::execute_row_update::<crate::domain::Thread>(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::Threads,
+			card,
+			|update| {
+				update
+					.value(
+						Alias::new("closed_at"),
+						Utc::now() - chrono::Duration::days(days),
+					)
+					.and_where(Expr::col("id").eq(Expr::value(card)));
+			},
 		)
-		.execute(&mut *tx)
 		.await
+		.unwrap()
 		.unwrap();
 	}
 	tx.commit().await.unwrap();
@@ -2071,15 +2123,18 @@ async fn old_cards_are_dated_in_one_statement(#[future] database: DatabaseFixtur
 				.seed_conducted_card(&mut tx, &format!("Old {cards}-{card}"))
 				.await;
 			set_task_status(&mut tx, root.task_id, TaskStatus::Completed).await;
-			native::query(
-				&Query::update()
-					.table(Alias::new("threads"))
-					.value(Alias::new("conducted"), false)
-					.and_where(Expr::col("id").eq(Expr::value(thread)))
-					.to_string(PostgresQueryBuilder),
+			crate::database::lock_order::execute_row_update::<crate::domain::Thread>(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::Threads,
+				thread,
+				|update| {
+					update
+						.value(Alias::new("conducted"), false)
+						.and_where(Expr::col("id").eq(Expr::value(thread)));
+				},
 			)
-			.execute(&mut *tx)
 			.await
+			.unwrap()
 			.unwrap();
 		}
 		tx.commit().await.unwrap();

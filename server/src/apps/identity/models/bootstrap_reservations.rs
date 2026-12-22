@@ -25,11 +25,8 @@ use crate::{Result, database::native::Pool};
 use aidash_application::ports::authorization::dashboard::AccountPolicy;
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use reinhardt::db::backends::TransactionExecutor;
-use reinhardt::db::orm::execution::convert_values;
 use reinhardt::db::orm::{AtomicTransaction, Model};
-use reinhardt::query::{
-	Expr, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
-};
+use reinhardt::query::{Expr, IntoIden, Query, SimpleExpr};
 use uuid::Uuid;
 
 /// Deployment Administrator is Deployment-wide, so only an identity whose
@@ -55,13 +52,22 @@ impl BootstrapDeploymentAdministratorReservation {
 			&TenancyScope::Deployment(DeploymentScopeReason::Bootstrap),
 			async |tx| {
 				lock_email(tx, email).await?;
-				let reservation = Self::objects()
-					.filter(Self::field_email().eq(email.to_owned()))
-					.select_for_update()
-					.all_with_executor(tx)
-					.await
-					.map_err(reinhardt::core::exception::Error::from)?
-					.pop();
+				let reservation = crate::database::lock_order::queries::query_optional_model::<Self>(
+					tx,
+					crate::database::lock_order::LockResource::BootstrapDeploymentAdministratorReservations,
+					vec![crate::database::lock_order::LockKey::Text(email.to_owned())],
+					crate::database::lock_order::LockMode::Update,
+					None,
+					Query::select()
+						.column(reinhardt::query::ColumnRef::Asterisk)
+						.from(reinhardt::query::Alias::new(Self::table_name()))
+						.and_where(reinhardt::query::ExprTrait::eq(
+							Expr::col("email"),
+							email.to_owned(),
+						))
+						.to_owned(),
+				)
+				.await?;
 				let identity = match target {
 					GrantTarget::TenantHolder(identity) => identity,
 					GrantTarget::FindHolder => {
@@ -161,13 +167,22 @@ impl BootstrapDeploymentAdministratorReservation {
 			&TenancyScope::Deployment(DeploymentScopeReason::Bootstrap),
 			async |tx| {
 				lock_email(tx, email).await?;
-				let row = Self::objects()
-					.filter(Self::field_email().eq(email.to_owned()))
-					.select_for_update()
-					.all_with_executor(tx)
-					.await
-					.map_err(reinhardt::core::exception::Error::from)?
-					.pop();
+				let row = crate::database::lock_order::queries::query_optional_model::<Self>(
+					tx,
+					crate::database::lock_order::LockResource::BootstrapDeploymentAdministratorReservations,
+					vec![crate::database::lock_order::LockKey::Text(email.to_owned())],
+					crate::database::lock_order::LockMode::Update,
+					None,
+					Query::select()
+						.column(reinhardt::query::ColumnRef::Asterisk)
+						.from(reinhardt::query::Alias::new(Self::table_name()))
+						.and_where(reinhardt::query::ExprTrait::eq(
+							Expr::col("email"),
+							email.to_owned(),
+						))
+						.to_owned(),
+				)
+				.await?;
 				if row.is_none() {
 					return Ok(());
 				}
@@ -244,12 +259,11 @@ pub(crate) async fn lock_email(tx: &mut dyn TransactionExecutor, email: &str) ->
 			Expr::value(892_895_i64).into(),
 		],
 	);
-	let (sql, values) = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			"pg_advisory_xact_lock".into_iden(),
-			vec![hash],
-		))
-		.build(PostgresQueryBuilder);
-	TransactionExecutor::execute(tx, &sql, convert_values(values)).await?;
-	Ok(())
+	crate::database::lock_order::advisory_xact(
+		tx,
+		crate::database::lock_order::LockResource::AdvisoryBootstrapEmail,
+		crate::database::lock_order::LockKey::Text(email.to_owned()),
+		vec![hash],
+	)
+	.await
 }

@@ -13,11 +13,8 @@ use aidash_application::{
 use aidash_domain::site_signins::SiteSignin;
 use async_trait::async_trait;
 use reinhardt::{
-	db::{
-		backends::TransactionExecutor,
-		orm::{Model, execution::convert_values},
-	},
-	query::{Expr, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr},
+	db::{backends::TransactionExecutor, orm::Model},
+	query::{Expr, IntoIden, SimpleExpr},
 };
 use uuid::Uuid;
 
@@ -58,19 +55,17 @@ fn contract(r: Record) -> SiteSignin {
 	}
 }
 async fn lock(tx: &mut dyn TransactionExecutor, key: String) -> Result<()> {
-	let (sql, values) = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			"pg_advisory_xact_lock".into_iden(),
-			vec![SimpleExpr::FunctionCall(
-				"hashtextextended".into_iden(),
-				vec![Expr::value(key).into(), Expr::value(LOCK_NAMESPACE).into()],
-			)],
-		))
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values))
-		.await
-		.map_err(crate::Error::from)?;
-	Ok(())
+	crate::database::lock_order::advisory_xact(
+		tx,
+		crate::database::lock_order::LockResource::AdvisorySiteSignin,
+		crate::database::lock_order::LockKey::Text(key.clone()),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![Expr::value(key).into(), Expr::value(LOCK_NAMESPACE).into()],
+		)],
+	)
+	.await
+	.map_err(Into::into)
 }
 impl NativeRepository {
 	async fn open(

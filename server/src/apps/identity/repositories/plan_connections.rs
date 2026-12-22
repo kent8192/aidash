@@ -15,6 +15,7 @@ use super::super::models::{
 	},
 };
 use super::super::services::plan_connections::loopback;
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::database::native::Transaction;
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_application::{
@@ -33,8 +34,8 @@ use reinhardt::db::{
 	orm::{Model, execution::convert_values},
 };
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoIden, IntoValue, OnConflict, PostgresQueryBuilder, Query,
-	QueryStatementBuilder, SimpleExpr,
+	Alias, ColumnRef, Expr, ExprTrait, IntoIden, IntoValue, OnConflict, PostgresQueryBuilder,
+	Query, QueryStatementBuilder, SimpleExpr,
 };
 use serde_json::json;
 use std::collections::HashSet;
@@ -125,22 +126,17 @@ pub(crate) async fn lock_owner(
 	tenant: &str,
 	subject: &str,
 ) -> crate::Result<()> {
-	let (sql, values) = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			"pg_advisory_xact_lock".into_iden(),
-			vec![SimpleExpr::FunctionCall(
-				"hashtextextended".into_iden(),
-				vec![
-					// A JSON pair names one owner unambiguously; PostgreSQL text
-					// cannot carry the NUL a plain separator would need.
-					Expr::value(serde_json::json!([tenant, subject]).to_string()).into(),
-					Expr::value(OWNER_LOCK).into(),
-				],
-			)],
-		))
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values)).await?;
-	Ok(())
+	let key = serde_json::json!([tenant, subject]).to_string();
+	lock_order::advisory_xact(
+		tx,
+		LockResource::AdvisoryPlanConnection,
+		LockKey::Text(key.clone()),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![Expr::value(key).into(), Expr::value(OWNER_LOCK).into()],
+		)],
+	)
+	.await
 }
 
 /// External Identities that hold an enabled Mapping to `subject`, each marked
@@ -204,15 +200,23 @@ async fn held_for_update(
 	subject: &str,
 	provider: Provider,
 ) -> Result<Option<PlanConnection>> {
-	let row = Record::objects()
-		.filter(Record::field_tenant().eq(tenant))
-		.filter(Record::field_subject().eq(subject))
-		.filter(Record::field_provider().eq(provider.id()))
-		.select_for_update()
-		.all_with_executor(tx)
-		.await
-		.map_err(framework)?
-		.pop();
+	let row = lock_order::queries::query_all_models::<Record>(
+		tx,
+		LockResource::PlanConnections,
+		Vec::new(),
+		LockMode::Update,
+		None,
+		Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Record::table_name())
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("subject").eq(subject))
+			.and_where(Expr::col("provider").eq(provider.id()))
+			.to_owned(),
+		Some("id"),
+	)
+	.await?
+	.pop();
 	row.map(contract).transpose()
 }
 
@@ -344,14 +348,20 @@ async fn ensure_claim_for_update(
 	tx.execute(&sql, convert_values(values))
 		.await
 		.map_err(crate::Error::from)?;
-	let claim = ClaimRecord::objects()
-		.filter(ClaimRecord::field_plan_connection_id().eq(row.id))
-		.select_for_update()
-		.all_with_executor(tx)
-		.await
-		.map_err(framework)?
-		.pop()
-		.ok_or_else(|| Error::Internal("Plan Connection refresh claim row missing".into()))?;
+	let claim = lock_order::queries::query_optional_model::<ClaimRecord>(
+		tx,
+		LockResource::PlanConnectionRefreshClaims,
+		vec![LockKey::Uuid(row.id)],
+		LockMode::Update,
+		None,
+		Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(ClaimRecord::table_name())
+			.and_where(Expr::col("plan_connection_id").eq(Expr::value(row.id)))
+			.to_owned(),
+	)
+	.await?
+	.ok_or_else(|| Error::Internal("Plan Connection refresh claim row missing".into()))?;
 	Ok((claim, database_time(tx).await?))
 }
 

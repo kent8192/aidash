@@ -5,7 +5,7 @@ use crate::{Error, Result, database::native};
 use aidash_application::{capabilities::pod::files as pod_files, tenancy::TenancyScope};
 use aidash_domain::{Run, deliverable::OutsideVersion};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -34,16 +34,22 @@ impl Store {
 		input.validate()?;
 		self.pool
 			.scoped_with(outside, scope, async |tx| {
-				let rows = native::query(
-					&Query::select()
-						.columns(["id", "outside_versions"].map(Alias::new))
-						.from(Alias::new("task_executions"))
-						.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
-						.order_by(Alias::new("id"), Order::Asc)
-						.lock(LockType::Update)
-						.to_string(PostgresQueryBuilder),
+				let mut rows_query = Query::select();
+				rows_query
+					.columns(["id", "outside_versions"].map(Alias::new))
+					.from(Alias::new("task_executions"))
+					.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+					.order_by(Alias::new("id"), Order::Asc);
+				let rows = crate::database::lock_order::query_all(
+					tx.as_mut(),
+					crate::database::lock_order::LockResource::TaskExecutions,
+					vec![crate::database::lock_order::LockKey::Uuid(run.task_id)],
+					crate::database::lock_order::LockMode::Update,
+					None,
+					rows_query,
+					None,
+					Some("id"),
 				)
-				.fetch_all(&mut **tx)
 				.await?;
 				let mut total = 0;
 				let mut current = None;
@@ -68,17 +74,19 @@ impl Store {
 				}
 				let mut notes = current.ok_or(Error::Forbidden)?;
 				notes.insert(key.to_owned(), input.clone());
-				native::query(
-					&Query::update()
-						.table(Alias::new("task_executions"))
-						.value_expr(
-							Alias::new("outside_versions"),
-							Expr::value(serde_json::to_value(notes)?),
-						)
-						.and_where(Expr::col("id").eq(Expr::value(run.id)))
-						.to_string(PostgresQueryBuilder),
+				let value = serde_json::to_value(notes)?;
+				crate::database::lock_order::execute_update_for_mode(
+					tx.as_mut(),
+					crate::database::lock_order::LockResource::TaskExecutions,
+					vec![crate::database::lock_order::LockKey::Uuid(run.id)],
+					crate::database::lock_order::LockMode::NoKeyUpdate,
+					false,
+					|update| {
+						update
+							.value_expr(Alias::new("outside_versions"), Expr::value(value))
+							.and_where(Expr::col("id").eq(Expr::value(run.id)));
+					},
 				)
-				.execute(&mut **tx)
 				.await?;
 				Ok(())
 			})

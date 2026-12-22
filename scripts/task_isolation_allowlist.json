@@ -59,6 +59,14 @@
       "reason": "Remote-Deployment HTTP preflight fan-out under SubmissionScope; each route lookup runs its DB tx on its own task (Federation::route_delivery), and abort must synchronously drop SubmissionScope (ADR 0234)."
     },
     {
+      "path": "crates/aidash-harness/src/activation.rs",
+      "site": "wait_for_wake",
+      "kind": "mux",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Pure wait for a wake-up, a deadline or the stop signal between activation passes; no DB tx, provider, or Runner work (ADR 0234)."
+    },
+    {
       "path": "crates/aidash-integrations/src/activation.rs",
       "site": "impl Broker::setup",
       "kind": "raw-spawn",
@@ -419,6 +427,22 @@
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
     },
     {
+      "path": "server/src/apps/drives/index.rs",
+      "site": "run_plan",
+      "kind": "raw-spawn",
+      "count": 1,
+      "stage": "PR 7",
+      "reason": "Detached after the claim is settled or released: database work only, on its own task, which holds no transaction and ends with the claim (ADR 0233)."
+    },
+    {
+      "path": "server/src/apps/execution/activation/services/runtime.rs",
+      "site": "impl Runtime::run",
+      "kind": "mux",
+      "count": 1,
+      "stage": "PR 7",
+      "reason": "The activation driver beside its listener for committed events; the listener only forwards a notification (ADR 0257)."
+    },
+    {
       "path": "server/src/apps/execution/capabilities/services/operations.rs",
       "site": "task_layer_checkpoints",
       "kind": "mux",
@@ -473,6 +497,14 @@
       "count": 1,
       "stage": "PR 7",
       "reason": "Up to four object deletes of one page; each runs on its own task root and this task holds no transaction."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/capability_objects/transfer.rs",
+      "site": "keep_alive",
+      "kind": "mux",
+      "count": 1,
+      "stage": "PR 7",
+      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
     },
     {
       "path": "server/src/apps/execution/repositories/context_journal.rs",
@@ -572,6 +604,22 @@
     },
     {
       "path": "server/src/apps/execution/repositories/settle.rs",
+      "site": "judge_failed",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "One short transaction of a leased settlement (ADR 0233); it holds no other and spans no provider I/O."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/settle.rs",
+      "site": "next_judge_intervention",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "One read of the next failed Judge request, closed before the Card Writer opens its own transaction (ADR 0233)."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/settle.rs",
       "site": "start",
       "kind": "raw-spawn",
       "count": 1,
@@ -588,7 +636,7 @@
     },
     {
       "path": "server/src/apps/execution/repositories/settle.rs",
-      "site": "waiting",
+      "site": "waiting_after",
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",
@@ -1492,9 +1540,17 @@
     },
     {
       "path": "server/src/apps/identity/services/execution/testing.rs",
+      "site": "binding_waits",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution/testing.rs",
       "site": "binding_waits_for_the_card",
       "kind": "tx-owner",
-      "count": 2,
+      "count": 1,
       "stage": "PR 8",
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
     },
@@ -1788,7 +1844,7 @@
     },
     {
       "path": "server/src/apps/knowledge/services/memory_models.rs",
-      "site": "impl Models::settle",
+      "site": "impl Models::settle_once",
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",
@@ -1833,6 +1889,14 @@
       "count": 1,
       "stage": "PR 8",
       "reason": "Audit write that must survive the refusal of its caller; sealed with Pool::begin (#2202, ADR 0220, ADR 0234)."
+    },
+    {
+      "path": "server/src/apps/registry/services/reference_documents.rs",
+      "site": "work_once",
+      "kind": "raw-spawn",
+      "count": 1,
+      "stage": "PR 7",
+      "reason": "Detached after the claim is settled or released: database work only, on its own task, which holds no transaction and ends with the claim (ADR 0233)."
     },
     {
       "path": "server/src/apps/uploads/maintenance.rs",
@@ -2172,11 +2236,11 @@
     },
     {
       "path": "server/src/database/limits.rs",
-      "site": "pool_backend_with_deadline::impl Bounded::start",
+      "site": "pool_backend_with_deadline::impl Bounded::begin_physical",
       "kind": "tx-owner",
       "count": 1,
       "stage": "permanent",
-      "reason": "The bounded backend that every Pool transaction opens on (ADR 0234)."
+      "reason": "The database adapter's own BEGIN, behind every transaction owner (ADR 0234)."
     },
     {
       "path": "server/src/database/native.rs",

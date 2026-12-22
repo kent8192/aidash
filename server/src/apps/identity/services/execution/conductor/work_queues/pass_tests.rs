@@ -373,9 +373,9 @@ async fn settle_items_under_one_run(database: DatabaseFixture) {
 	use reinhardt::query::UpdateStatement;
 
 	fn ends(task: Uuid) -> UpdateStatement {
+		// The settlement names the table and locks the row (ADR 0256).
 		let mut update = Query::update();
 		update
-			.table(Alias::new("tasks"))
 			.value_expr(
 				Alias::new("revision"),
 				Expr::col("revision").add(Expr::value(1_i64)),
@@ -2234,17 +2234,23 @@ async fn verify_stale_older_claim_cannot_abort_newer_live_generation(
 
 	// Lease expires; actor B commits a strictly newer DB claim (revision = rev_b > rev_a).
 	let mut tx = store.pool.begin(&scope).await.unwrap();
-	let (sql, values) = Query::update()
-		.table(Alias::new("task_executions"))
-		.value_expr(
-			Alias::new("lease_until"),
-			Expr::cust("CURRENT_TIMESTAMP - interval '5 seconds'"),
-		)
-		.and_where(Expr::col("id").eq(Expr::value(run_a.id)))
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
-		.await
-		.unwrap();
+	crate::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(run_a.id)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(
+					Alias::new("lease_until"),
+					Expr::cust("CURRENT_TIMESTAMP - interval '5 seconds'"),
+				)
+				.and_where(Expr::col("id").eq(Expr::value(run_a.id)));
+		},
+	)
+	.await
+	.unwrap();
 	tx.commit().await.unwrap();
 	let token_b = Uuid::new_v4();
 	let run_b = store.lease_run(token_b, 30).await.unwrap().unwrap();

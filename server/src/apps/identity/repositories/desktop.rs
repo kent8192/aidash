@@ -5,7 +5,10 @@ use crate::apps::identity::services::identity;
 use crate::apps::identity::services::oidc::{
 	self, BrowserSession, CSRF_COOKIE, cookie_value, digest, random_secret, required_config,
 };
-use crate::database::native::{Transaction, query as execute_query, query_as, query_scalar};
+use crate::database::{
+	lock_order::{self, LockKey, LockMode, LockResource},
+	native::{Transaction, query as execute_query, query_as, query_scalar},
+};
 use crate::{Error, Result, federation::Federation};
 use aidash_application::{OutsideTx, tenancy::TenancyScope};
 use aidash_domain::identity::desktop::{ACCESS_PREFIX, REFRESH_PREFIX, Rotation};
@@ -13,7 +16,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Duration, Utc};
 use http::{HeaderMap, header};
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Condition, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use reinhardt::{Response, StatusCode};
 use sha2::{Digest, Sha256};
@@ -111,10 +114,13 @@ pub(crate) async fn start(
 		.pool
 		.scoped_with(outside, &TenancyScope::NoTenant, async |tx| {
 			// Serialize bounded admission across replicas using a transaction-owned lock.
-			let lock = Query::select()
-				.expr(Expr::cust("pg_advisory_xact_lock(714234281)"))
-				.to_string(PostgresQueryBuilder);
-			execute_query(&lock).execute(&mut **tx).await?;
+			lock_order::advisory_xact(
+				tx.as_mut(),
+				LockResource::AdvisoryDesktop,
+				LockKey::Int(714_234_281),
+				vec![Expr::value(714_234_281_i64).into()],
+			)
+			.await?;
 			let prune = Query::delete()
 				.from_table(table("desktop_handoffs"))
 				.and_where(Expr::col(table("expires_at")).lt(Expr::cust("clock_timestamp()")))
@@ -371,7 +377,7 @@ pub(crate) async fn exchange(
 	f.store
 		.pool
 		.scoped_with(outside, &TenancyScope::NoTenant, async |tx| {
-			lock_identity(tx, identity_id, LockType::Share).await?;
+			lock_identity(tx, identity_id, LockMode::Share).await?;
 			// Consume the same proof atomically after preflight; concurrent exchanges
 			// still issue at most one session and rejection rolls back consumption.
 			let take = Query::delete()
@@ -390,12 +396,17 @@ pub(crate) async fn exchange(
 				.columns(SESSION_COLUMNS.map(table))
 				.from(table("dashboard_sessions"))
 				.and_where(Expr::col(table("id")).eq(Expr::value(browser_id)))
-				.lock(LockType::Share)
-				.to_string(PostgresQueryBuilder);
-			let browser: BrowserSession = query_as(&query)
-				.fetch_optional(&mut **tx)
-				.await?
-				.ok_or(Error::Unauthorized)?;
+				.to_owned();
+			let browser: BrowserSession = lock_order::queries::query_optional_as(
+				tx.as_mut(),
+				LockResource::DashboardSessions,
+				vec![LockKey::Uuid(browser_id)],
+				LockMode::Share,
+				None,
+				query,
+			)
+			.await?
+			.ok_or(Error::Unauthorized)?;
 			if browser.desktop
 				|| browser.identity_id() != identity_id
 				|| browser.revoked_at.is_some()
@@ -485,17 +496,22 @@ pub(crate) async fn exchange(
 }
 // Identity-before-session is the shared order with revocation. In particular,
 // all-device logout must finish after a concurrent handoff or prevent its issue.
-pub(super) async fn lock_identity(tx: &mut Transaction, id: Uuid, lock: LockType) -> Result<()> {
+pub(super) async fn lock_identity(tx: &mut Transaction, id: Uuid, lock: LockMode) -> Result<()> {
 	let query = Query::select()
 		.columns(["issuer", "last_valid_at", "disabled_at"].map(table))
 		.from(table("dashboard_identities"))
 		.and_where(Expr::col(table("id")).eq(Expr::value(id)))
-		.lock(lock)
-		.to_string(PostgresQueryBuilder);
-	let validity: Option<identity::IdentityValidity> = query_as(&query)
-		.columns(&["issuer", "last_valid_at", "disabled_at"])
-		.fetch_optional(&mut **tx)
-		.await?;
+		.to_owned();
+	let validity: Option<identity::IdentityValidity> = lock_order::queries::query_optional_columns(
+		&mut **tx,
+		LockResource::DashboardIdentities,
+		vec![LockKey::Uuid(id)],
+		lock,
+		None,
+		query,
+		&["issuer", "last_valid_at", "disabled_at"],
+	)
+	.await?;
 	let (issuer, valid, disabled) = validity.ok_or(Error::Forbidden)?;
 	if let Some(policy) = tx.pool().dashboard_policy() {
 		policy.require_identity(&issuer)?;
@@ -556,17 +572,22 @@ pub(crate) async fn refresh(
 		.store
 		.pool
 		.scoped_with(outside, &TenancyScope::NoTenant, async |tx| {
-			lock_identity(tx, identity_id, LockType::Share).await?;
+			lock_identity(tx, identity_id, LockMode::Share).await?;
 			let query = Query::select()
 				.columns(SESSION_COLUMNS.map(table))
 				.from(table("dashboard_sessions"))
 				.and_where(Expr::col(table("id")).eq(Expr::value(id)))
-				.lock(LockType::Update)
-				.to_string(PostgresQueryBuilder);
-			let session: BrowserSession = query_as(&query)
-				.fetch_optional(&mut **tx)
-				.await?
-				.ok_or(Error::Unauthorized)?;
+				.to_owned();
+			let session: BrowserSession = lock_order::queries::query_optional_as(
+				tx.as_mut(),
+				LockResource::DashboardSessions,
+				vec![LockKey::Uuid(id)],
+				LockMode::Update,
+				None,
+				query,
+			)
+			.await?
+			.ok_or(Error::Unauthorized)?;
 			if session.identity_id() != identity_id {
 				return Err(Error::Unauthorized);
 			}

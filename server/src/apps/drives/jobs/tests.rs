@@ -2,6 +2,7 @@
 //! makes an unintended attempt observable without contacting a Runner.
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, DatabaseFuture, database};
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use reinhardt::query::{PostgresQueryBuilder, QueryStatementBuilder};
 use std::time::Duration;
 
@@ -50,6 +51,8 @@ async fn while_held<T>(
 
 /// Lock the one row that `query` selects.
 fn row_lock(
+	resource: LockResource,
+	key: LockKey,
 	query: reinhardt::query::SelectStatement,
 ) -> impl for<'t> FnOnce(
 	&'t mut crate::database::native::Transaction,
@@ -58,13 +61,16 @@ fn row_lock(
 + 'static {
 	move |held| {
 		Box::pin(async move {
-			assert_eq!(
-				db::rows::<Value>(held.as_mut(), &query)
-					.await
-					.unwrap()
-					.len(),
-				1
+			let row = lock_order::query_optional(
+				held.as_mut(),
+				resource,
+				vec![key],
+				LockMode::Update,
+				None,
+				query,
+				None,
 			);
+			assert!(row.await.unwrap().is_some());
 		})
 	}
 }
@@ -227,19 +233,21 @@ async fn drive_job_skips_contended_owners_and_revisits_after_release(database: D
 	let independent = enqueue(&database).await.id;
 	let mut held = database.begin_fixture().await;
 	// An old publisher still holds this original key across its whole copy.
-	let legacy = Query::select()
-		.expr_as(
-			SimpleExpr::CustomWithExpr(
-				"pg_try_advisory_xact_lock(hashtextextended(?, 0))".into(),
-				vec![Expr::value(format!("drive-job:{busy}")).into()],
-			),
-			Alias::new("acquired"),
-		)
-		.to_owned();
-	assert_eq!(
-		db::rows::<Value>(held.as_mut(), &legacy).await.unwrap(),
-		[json!({"acquired":true})]
-	);
+	let legacy = crate::database::lock_order::try_advisory_xact(
+		held.as_mut(),
+		crate::database::lock_order::LockResource::AdvisoryDriveJob,
+		crate::database::lock_order::LockKey::Uuid(busy),
+		vec![SimpleExpr::FunctionCall(
+			reinhardt::query::IntoIden::into_iden("hashtextextended"),
+			vec![
+				Expr::value(format!("drive-job:{busy}")).into(),
+				Expr::value(0_i64).into(),
+			],
+		)],
+	)
+	.await
+	.unwrap();
+	assert!(legacy);
 	tokio::time::timeout(Duration::from_secs(5), tick(&store))
 		.await
 		.unwrap()
@@ -250,9 +258,13 @@ async fn drive_job_skips_contended_owners_and_revisits_after_release(database: D
 
 	let row = db::select("drive_jobs", TENANT)
 		.and_where(db::col("id").eq(Expr::value(busy)))
-		.lock(LockType::Update)
 		.to_owned();
-	let attempt = while_held(&store, row_lock(row), process_test(&store, TENANT, busy)).await;
+	let attempt = while_held(
+		&store,
+		row_lock(LockResource::DriveJobs, LockKey::Uuid(busy), row),
+		process_test(&store, TENANT, busy),
+	)
+	.await;
 	assert_eq!(attempt.unwrap(), None);
 	assert_eq!(saved(&database, busy).await.attempts, 0);
 	tick(&store).await.unwrap();
@@ -909,11 +921,18 @@ async fn drive_job_takeover_fences_staging_and_late_success(database: DatabaseFu
 	// A collector owns this exact catalogue row. No references may appear.
 	let row = db::select("core_blobs", TENANT)
 		.and_where(db::col("digest").eq(f.digest.as_str()))
-		.lock(LockType::Update)
 		.to_owned();
-	let blocked = while_held(&f.store, row_lock(row), f.adopt(&staging, &old))
-		.await
-		.unwrap_err();
+	let blocked = while_held(
+		&f.store,
+		row_lock(
+			LockResource::CoreBlobs,
+			LockKey::Text(format!("{TENANT}:{}", f.digest)),
+			row,
+		),
+		f.adopt(&staging, &old),
+	)
+	.await
+	.unwrap_err();
 	assert!(blocked.has_database_code("55P03"), "{blocked:?}");
 	assert_eq!(f.inspect().await, (0, vec![]));
 
@@ -1290,21 +1309,16 @@ async fn drive_job_active_staging_reservation_protects_blob_from_gc(database: Da
 	let staging = f.staging().await;
 	// A collector that checked the owners first must finish its delete before
 	// anything is reserved, or the put would trust bytes about to go.
-	let lock = format!("core-blob:{TENANT}:{digest}");
+	let locked = digest.clone();
 	let refused = while_held(
 		&f.store,
 		move |gc| {
 			Box::pin(async move {
-				let query = Query::select()
-					.expr(SimpleExpr::CustomWithExpr(
-						"pg_advisory_xact_lock(hashtextextended(?, 0))".into(),
-						vec![Expr::value(lock).into()],
-					))
-					.to_string(PostgresQueryBuilder);
-				crate::database::native::query(&query)
-					.execute(&mut **gc)
-					.await
-					.unwrap();
+				crate::apps::execution::repositories::blob_fencing::lock_digest(
+					gc, TENANT, &locked,
+				)
+				.await
+				.unwrap();
 			})
 		},
 		with_outside(async |outside| {

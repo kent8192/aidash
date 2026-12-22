@@ -31,15 +31,19 @@ async fn running(store: &Store, scope: &TenancyScope, thread: Uuid, parent: Opti
 		.await
 		.unwrap();
 	let mut tx = store.control_pool.begin(scope).await.unwrap();
-	crate::database::native::query(
-		&Query::update()
-			.table("tasks")
-			.value("status", "RUNNING")
-			.value("owner", "alice")
-			.and_where(Expr::col("id").eq(Expr::value(task.id)))
-			.to_string(PostgresQueryBuilder),
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(task.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value("status", "RUNNING")
+				.value("owner", "alice")
+				.and_where(Expr::col("id").eq(Expr::value(task.id)));
+		},
 	)
-	.execute(&mut *tx)
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
@@ -428,12 +432,27 @@ async fn four_readers_settle_after_a_could_not_a_conflict_and_a_restart(
 	// Another transaction holds the could_not Reader's Run, as a slow
 	// observer would.
 	let pool = first.pool.fixture_driver().clone();
-	let mut holder = pool.begin().await.unwrap();
-	sqlx::query("SELECT id FROM task_executions WHERE id = $1 FOR NO KEY UPDATE")
-		.bind(could_not_run)
-		.fetch_one(&mut *holder)
+	let mut holder = first
+		.pool
+		.begin(&aidash_application::tenancy::TEST_FIXTURE)
 		.await
 		.unwrap();
+	aidash_server::database::lock_order::query_one(
+		&mut *holder,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			could_not_run,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		None,
+		Query::select()
+			.column("id")
+			.from("task_executions")
+			.and_where(Expr::col("id").eq(Expr::value(could_not_run)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 
 	// The restarted process never saw the workers.
 	let restarted = store(&database).await;
@@ -563,11 +582,27 @@ impl Readers {
 			.create_with_conn(&mut db, &record)
 			.await
 			.unwrap();
-		sqlx::query("UPDATE threads SET conducted=true WHERE id=$1")
-			.bind(card)
-			.execute(store.pool.fixture_driver())
+		{
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			crate::database::lock_order::execute_update_for_mode(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::Threads,
+				vec![crate::database::lock_order::LockKey::Uuid(card)],
+				crate::database::lock_order::LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value(reinhardt::query::Alias::new("conducted"), true)
+						.and_where(
+							reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+								.eq(reinhardt::query::Expr::value(card)),
+						);
+				},
+			)
 			.await
 			.unwrap();
+			tx.commit().await.unwrap();
+		}
 		Self {
 			database,
 			store,
@@ -930,7 +965,7 @@ async fn fifty_pauses_commit_under_card_lock_and_restart_batches_one_notice(
 	let rig = Readers::new(database, 50).await;
 	let mut holder = rig.store.pool.begin(&rig.scope).await.unwrap();
 	assert!(
-		crate::apps::execution::models::CardHead::lock(&mut *holder, rig.card)
+		crate::apps::execution::models::CardHead::lock_ordered(&mut *holder, rig.card)
 			.await
 			.unwrap()
 	);
@@ -982,7 +1017,7 @@ async fn late_open_and_resolve_cannot_revive_a_superseded_generation(
 	let run = rig.readers[0].0.id;
 	let mut holder = rig.store.pool.begin(&rig.scope).await.unwrap();
 	assert!(
-		crate::apps::execution::models::CardHead::lock(&mut *holder, rig.card)
+		crate::apps::execution::models::CardHead::lock_ordered(&mut *holder, rig.card)
 			.await
 			.unwrap()
 	);
@@ -1043,12 +1078,22 @@ async fn intervention_admission_retries_then_hands_over_once(
 ) {
 	let mut rig = Readers::new(database, 2).await;
 	let pool = rig.store.pool.fixture_driver();
-	let mut claim = pool.begin().await.unwrap();
-	sqlx::query("SELECT id FROM task_executions WHERE id=$1 FOR UPDATE")
-		.bind(rig.conductor)
-		.fetch_one(&mut *claim)
-		.await
-		.unwrap();
+	let mut claim = rig.store.pool.begin(&rig.scope).await.unwrap();
+	crate::database::lock_order::scalar_one::<Uuid>(
+		claim.as_mut(),
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(rig.conductor)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
+			.column("id")
+			.from("task_executions")
+			.and_where(Expr::col("id").eq(Expr::value(rig.conductor)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
+
 	for (reader, _) in &rig.readers {
 		rig.store
 			.control(
@@ -1626,12 +1671,21 @@ async fn a_delayed_failure_cannot_charge_the_next_reader(#[future(awt)] database
 	let first = &waiting.store;
 	let scope = &waiting.scope;
 	let pool = first.pool.fixture_driver();
-	let mut holder = pool.begin().await.unwrap();
-	sqlx::query("SELECT id FROM task_executions WHERE id = $1 FOR NO KEY UPDATE")
-		.bind(waiting.run)
-		.fetch_one(&mut *holder)
-		.await
-		.unwrap();
+	let mut holder = first.pool.begin(scope).await.unwrap();
+	crate::database::lock_order::scalar_one::<Uuid>(
+		holder.as_mut(),
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(waiting.run)],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		None,
+		Query::select()
+			.column("id")
+			.from("task_executions")
+			.and_where(Expr::col("id").eq(Expr::value(waiting.run)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 
 	let mut selected = None;
 	let result = crate::database::sweep::bounded(
@@ -1697,8 +1751,31 @@ async fn a_pause_before_give_up_withdraws_authority(#[future(awt)] database: Dat
 	.fetch_one(pool)
 	.await
 	.unwrap();
-	sqlx::query("UPDATE task_executions SET control = 'PAUSED', control_revision = control_revision + 1 WHERE id = $1")
-		.bind(waiting.run).execute(pool).await.unwrap();
+	{
+		let mut tx = waiting.store.pool.begin(&waiting.scope).await.unwrap();
+		crate::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(waiting.run)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(reinhardt::query::Alias::new("control"), "PAUSED")
+					.value_expr(
+						reinhardt::query::Alias::new("control_revision"),
+						reinhardt::query::Expr::cust("control_revision + 1"),
+					)
+					.and_where(
+						reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+							.eq(reinhardt::query::Expr::value(waiting.run)),
+					);
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
 	settle::give_up(
 		&waiting.store,
 		&waiting.scope,
@@ -1749,7 +1826,11 @@ async fn a_busy_card_yields_to_an_independent_card(#[future(awt)] database: Data
 	)
 	.await;
 	let mut holder = store.pool.begin(scope).await.unwrap();
-	assert!(settle::CardHead::lock(&mut *holder, busy).await.unwrap());
+	assert!(
+		settle::CardHead::lock_ordered(&mut *holder, busy)
+			.await
+			.unwrap()
+	);
 	for _ in 0..2 {
 		let pass = crate::database::sweep::bounded(settle::drain(store, scope, busy));
 		assert!(

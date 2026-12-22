@@ -457,13 +457,23 @@ async fn sweep_checkpoint_never_overtakes_a_locked_head_on_the_same_layer(
 	let pending = rig.rows(first).await.checkpoints;
 	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 	assert_eq!(
-		TaskLayerCommand::objects()
-			.filter(TaskLayerCommand::field_id().eq(commands[0].id))
-			.select_for_update()
-			.all_with_executor(&mut *holder)
-			.await
-			.unwrap()
-			.len(),
+		crate::database::lock_order::queries::query_all_models::<TaskLayerCommand>(
+			&mut *holder,
+			crate::database::lock_order::LockResource::ExecutionTaskLayerCommands,
+			vec![crate::database::lock_order::LockKey::Uuid(commands[0].id)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			reinhardt::query::Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(reinhardt::query::Alias::new(TaskLayerCommand::table_name()))
+				.and_where(reinhardt::query::Expr::col("id").eq(Expr::value(commands[0].id)))
+				.order_by("id", reinhardt::query::Order::Asc)
+				.to_owned(),
+			Some("id"),
+		)
+		.await
+		.unwrap()
+		.len(),
 		1
 	);
 	timeout(CONCURRENT_TIMEOUT, outbox::run(&rig.store))
@@ -510,13 +520,23 @@ async fn sweep_busy_snapshot_receipt_restores_the_due_command_without_a_failure(
 		control.snapshot.entered.notified().await;
 		let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 		assert_eq!(
-			TaskLayer::objects()
-				.filter(TaskLayer::field_id().eq(layer))
-				.select_for_update()
-				.all_with_executor(&mut *holder)
-				.await
-				.unwrap()
-				.len(),
+			crate::database::lock_order::queries::query_all_models::<TaskLayer>(
+				&mut *holder,
+				crate::database::lock_order::LockResource::ExecutionTaskLayers,
+				vec![crate::database::lock_order::LockKey::Uuid(layer)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				reinhardt::query::Query::select()
+					.column(reinhardt::query::ColumnRef::Asterisk)
+					.from(reinhardt::query::Alias::new(TaskLayer::table_name()))
+					.and_where(reinhardt::query::Expr::col("id").eq(Expr::value(layer)))
+					.order_by("id", reinhardt::query::Order::Asc)
+					.to_owned(),
+				Some("id"),
+			)
+			.await
+			.unwrap()
+			.len(),
 			1
 		);
 		control.snapshot.release.notify_one();

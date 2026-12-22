@@ -3,6 +3,7 @@
 //! I/O. Final publication checks both the observed write revisions and all
 //! Run reads under the exact job claim owner.
 use super::*;
+use crate::database::lock_order::{LockMode, LockResource, NonBlocking, queries};
 use aidash_domain::{
 	drive::{BaseVersion, NewFile},
 	merge::{self, ContentLoader, Resolution},
@@ -161,10 +162,17 @@ pub(super) async fn recover_staging(
 			let query = db::select("drive_job_staging", &job.tenant)
 				.and_where(db::col("job_id").eq(Expr::value(job.id)))
 				.order_by("id", Order::Asc)
-				.lock(LockType::Update)
-				.lock_behavior(LockBehavior::Nowait)
 				.to_owned();
-			let rows = db::rows::<StagingRow>(tx.as_mut(), &query).await?;
+			let rows = queries::query_all_models::<StagingRow>(
+				tx.as_mut(),
+				LockResource::DriveJobStaging,
+				Vec::new(),
+				LockMode::Update,
+				Some(NonBlocking::Nowait),
+				query,
+				Some("id"),
+			)
+			.await?;
 			if rows.is_empty() {
 				return Ok(());
 			}
@@ -222,18 +230,24 @@ pub(super) async fn expire_job_staging_in(
 	job_id: Uuid,
 	current_owner: Uuid,
 ) -> Result<()> {
-	let query = db::select("drive_job_staging", tenant)
+	let query = Query::select()
+		.column("id")
+		.from("drive_job_staging")
+		.and_where(db::col("tenant").eq(tenant))
 		.and_where(db::col("job_id").eq(Expr::value(job_id)))
 		.and_where(db::col("owner_token").eq(Expr::value(current_owner)))
 		.order_by("id", Order::Asc)
-		.lock(LockType::Update)
-		.lock_behavior(LockBehavior::SkipLocked)
 		.to_owned();
-	let ids: Vec<_> = db::rows::<StagingRow>(tx.as_mut(), &query)
-		.await?
-		.into_iter()
-		.map(|row| row.id)
-		.collect();
+	let ids = queries::locked_ids(
+		tx.as_mut(),
+		LockResource::DriveJobStaging,
+		Vec::new(),
+		LockMode::Update,
+		Some(NonBlocking::SkipLocked),
+		query,
+		"id",
+	)
+	.await?;
 	if ids.is_empty() {
 		return Ok(());
 	}
@@ -259,10 +273,6 @@ pub(super) async fn expire_job_staging_in(
 /// even when its source file has changed or gone since. Locked rows are passed
 /// over, so nothing at the head of the queue can hold up the rows behind it.
 pub(super) async fn reap_expired_staging(outside: &mut OutsideTx, store: &Store) -> Result<usize> {
-	#[derive(Deserialize)]
-	struct Expired {
-		id: Uuid,
-	}
 	const BATCH: u64 = 32;
 	let staging = |column: &str| Expr::col((Alias::new("drive_job_staging"), Alias::new(column)));
 	let job = |column: &str| Expr::col((Alias::new("drive_jobs"), Alias::new(column)));
@@ -285,18 +295,21 @@ pub(super) async fn reap_expired_staging(outside: &mut OutsideTx, store: &Store)
 		.order_by(Alias::new("lease_until"), Order::Asc)
 		.order_by(Alias::new("id"), Order::Asc)
 		.limit(BATCH)
-		.lock(LockType::Update)
-		.lock_behavior(LockBehavior::SkipLocked)
 		.to_owned();
 	store
 		.pool
 		.atomic_with(outside, &MAINTENANCE, async |tx| {
 			let tx: &mut dyn TransactionExecutor = tx;
-			let ids: Vec<_> = db::rows::<Expired>(tx, &query)
-				.await?
-				.into_iter()
-				.map(|row| row.id)
-				.collect();
+			let ids = queries::locked_ids(
+				tx,
+				LockResource::DriveJobStaging,
+				Vec::new(),
+				LockMode::Update,
+				Some(NonBlocking::SkipLocked),
+				query,
+				"id",
+			)
+			.await?;
 			if ids.is_empty() {
 				return Ok(0);
 			}

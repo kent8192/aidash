@@ -1454,7 +1454,7 @@ async fn recheck_inner(
 		{
 			continue;
 		}
-		let receiver = RunInput::inbox_receiver(&mut **access.tx, new_run_id).await?;
+		let receiver = RunInput::read_run(&mut **access.tx, new_run_id).await?;
 		if crate::apps::execution::services::input_ledger::closing(&receiver) {
 			continue;
 		}
@@ -1508,6 +1508,20 @@ async fn recheck_inner(
 		match check {
 			RedeliveryReadCheck::Allowed => {
 				let limit = MAX_NOTICE_LIMIT.max(ask_msg.content.len().saturating_add(4096));
+				crate::apps::identity::services::run_inputs::publish(
+					&mut **access.tx,
+					ask_msg.thread_id,
+					&aidash_domain::provenance::Publication {
+						content: aidash_domain::provenance::Content::new(
+							aidash_domain::provenance::ContentKind::Message,
+							ask_msg.id,
+						),
+						producer: ask_msg.run_id,
+						audience: aidash_domain::provenance::Audience::Run(new_run_id),
+						subnode_handoff: false,
+					},
+				)
+				.await?;
 				RunInput::team_message(
 					&mut **access.tx,
 					f.store.deployment.as_str(),
@@ -1527,20 +1541,6 @@ async fn recheck_inner(
 				);
 				delivery.delivery_kind = DeliveryKind::Redeliver;
 				delivery.record(&mut **access.tx, new_run_id, &key).await?;
-				crate::apps::identity::services::run_inputs::publish(
-					&mut **access.tx,
-					ask_msg.thread_id,
-					&aidash_domain::provenance::Publication {
-						content: aidash_domain::provenance::Content::new(
-							aidash_domain::provenance::ContentKind::Message,
-							ask_msg.id,
-						),
-						producer: ask_msg.run_id,
-						audience: aidash_domain::provenance::Audience::Run(new_run_id),
-						subnode_handoff: false,
-					},
-				)
-				.await?;
 				AuthorizationRunRead::record_sources(
 					&mut **access.tx,
 					new_run_id,

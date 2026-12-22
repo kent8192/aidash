@@ -682,10 +682,7 @@ async fn record_system_reset_in(
 	policy: &crate::config::ScratchOperatorPolicy,
 ) -> Result<Uuid> {
 	use crate::apps::execution::repositories::{core_records, sessions};
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, QueryStatementBuilder as _,
-		types::PgBinOper,
-	};
+	use reinhardt::query::{Alias, Expr, ExprTrait as _, types::PgBinOper};
 
 	let mut services = NativeScratchServices { policy };
 	let mut scope = ScratchAdapter {
@@ -708,8 +705,13 @@ async fn record_system_reset_in(
 		"generation": input.generation,
 	});
 	let tenant = access.identity.tenant.clone();
-	let existing: Option<Uuid> = crate::database::native::query_scalar(
-		&sessions::select("core_records")
+	let existing: Option<Uuid> = crate::database::lock_order::scalar_optional(
+		&mut **access.tx,
+		crate::database::lock_order::LockResource::CoreRecords,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		sessions::select("core_records")
 			.clear_selects()
 			.column(Alias::new("id"))
 			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
@@ -720,10 +722,8 @@ async fn record_system_reset_in(
 				Expr::value(payload.clone()),
 			))
 			.limit(1)
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.scalar_optional(&mut **access.tx)
 	.await?;
 	if let Some(record_id) = existing {
 		return Ok(record_id);
@@ -843,7 +843,7 @@ mod tests {
 	use crate::database::provider_io::{run_owner, run_root};
 	use crate::store::Store;
 	use aidash_domain::nodes::DeploymentId;
-	use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
+	use reinhardt::query::ExprTrait as _;
 	use rstest::rstest;
 	use std::sync::Arc;
 	use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -981,20 +981,25 @@ mod tests {
 			.unwrap();
 		assert_eq!(state, "requested");
 		let mut check_tx = db.begin_in(&scope).await;
-		let (sql, values) = reinhardt::query::Query::select()
-			.column(reinhardt::query::Alias::new("id"))
-			.from(reinhardt::query::Alias::new("scratch_spaces"))
-			.and_where(
-				reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(space_id)),
-			)
-			.lock(reinhardt::query::LockType::NoKeyUpdate)
-			.lock_behavior(reinhardt::query::LockBehavior::Nowait)
-			.build(reinhardt::query::PostgresQueryBuilder);
-		let locked = check_tx
-			.fetch_optional(&sql, reinhardt::db::orm::execution::convert_values(values))
-			.await;
+		let locked = crate::database::lock_order::query_optional(
+			check_tx.as_mut(),
+			crate::database::lock_order::LockResource::ScratchSpaces,
+			vec![crate::database::lock_order::LockKey::Uuid(space_id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			reinhardt::query::Query::select()
+				.column(reinhardt::query::Alias::new("id"))
+				.from(reinhardt::query::Alias::new("scratch_spaces"))
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(space_id)),
+				)
+				.to_owned(),
+			None,
+		)
+		.await
+		.map(|row| row.is_some());
 		assert!(
-			matches!(locked, Ok(Some(_))),
+			matches!(locked, Ok(true)),
 			"scratch_spaces lock must not be held during Runner call: {locked:?}"
 		);
 		check_tx.rollback().await.unwrap();
