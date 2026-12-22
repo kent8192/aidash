@@ -703,6 +703,7 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		| "task_plan_reject"
 		| "task_plan_observe"
 		| "team_stop"
+		| "request_reply"
 		| "queue_resume"
 		| "taint_confirm"
 		| "taint_waive"
@@ -1092,6 +1093,7 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 		"task_plan_confirm"
 		| "task_plan_reject"
 		| "team_stop"
+		| "request_reply"
 		| "queue_resume"
 		| "taint_confirm"
 		| "taint_waive"
@@ -1106,7 +1108,8 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.tool_call_approval = true;
 		}
 		"write_note" | "queue_delivery_decide" => {}
-		"ask" | "pass" | "work_return" | "work_handoff" | "topology_request" | "queue_enqueue" => {
+		"ask" | "pass" | "work_return" | "work_handoff" | "topology_request" | "conductor_ask"
+		| "queue_enqueue" => {
 			behavior.effect = ToolEffect::Idempotent;
 			behavior.continuation = Continuation::Wait;
 		}
@@ -1245,6 +1248,7 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"task_plan_reject",
 	"task_plan_observe",
 	"team_stop",
+	"request_reply",
 	"queue_resume",
 	"taint_confirm",
 	"taint_waive",
@@ -1254,6 +1258,7 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"work_return",
 	"write_note",
 	"topology_request",
+	"conductor_ask",
 	"queue_enqueue",
 	"queue_delivery_read",
 	"queue_delivery_decide",
@@ -1553,6 +1558,7 @@ mod tests {
 				"task_plan_reject",
 				"task_plan_observe",
 				"team_stop",
+				"request_reply",
 				"queue_resume",
 				"taint_confirm",
 				"taint_waive",
@@ -1563,6 +1569,7 @@ mod tests {
 				"write_note",
 				"work_return",
 				"topology_request",
+				"conductor_ask",
 				"queue_enqueue",
 				"queue_delivery_read",
 				"queue_delivery_decide",

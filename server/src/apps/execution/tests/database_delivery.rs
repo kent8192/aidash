@@ -115,6 +115,7 @@ async fn terminal_delivery_selects_only_due_remote_inputs(
 				.idempotency_key(format!("input-{index}"))
 				.delivery_retry_at(retry)
 				.reference_only(false)
+				.ask_delivery(None)
 				.finish();
 			RunInput::objects()
 				.create_with_conn(&mut db, &record)

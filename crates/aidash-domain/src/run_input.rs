@@ -11,6 +11,11 @@ pub const NODE_QUESTION_PREFIX: &str = "node-handoff-question:";
 
 /// A team notice wakes a waiting receiver. Context is read on its next working turn.
 pub const TEAM_NOTICE_PREFIX: &str = "team-notice:";
+/// A Conductor Request's resolution delivered to the requesting Participant
+/// (ADR 0240 §2): the only input that wakes a Run gated on its request.
+pub const CONDUCTOR_REPLY_PREFIX: &str = "team-notice:conductor-reply:";
+/// A Conductor Request opened on the Card, waking its Conductor (ADR 0240 §1).
+pub const CONDUCTOR_REQUEST_PREFIX: &str = "team-notice:conductor-request:";
 pub const TEAM_CONTEXT_PREFIX: &str = "team-context:";
 /// The rest of a team notice's key when it carries an Ask to a seat outside the
 /// item, the same Ask again, or a reminder of it. The host writes these keys.
@@ -56,9 +61,7 @@ pub struct RunInput {
 
 impl RunInput {
 	pub fn wakes_team(&self) -> bool {
-		!self.is_data
-			|| self.idempotency_key.starts_with(TEAM_NOTICE_PREFIX)
-			|| self.idempotency_key.starts_with(NODE_QUESTION_PREFIX)
+		RunInputKind::classify(&self.idempotency_key).wakes(InputWakeFilter::TeamOrHandoff)
 	}
 
 	/// The Ask this input carries, read from the host's key and never from what a
@@ -127,3 +130,57 @@ pub mod remote;
 
 #[cfg(test)]
 mod tests;
+
+pub const BACKGROUND_EXIT_PREFIX: &str = "background_exit:";
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputWakeFilter {
+	Any,
+	TeamOrHandoff,
+	/// Only a Conductor reply wakes a Participant gated on its Conductor
+	/// Request; other inputs wait unread until it resumes (ADR 0240 §2).
+	ConductorReply,
+}
+impl InputWakeFilter {
+	/// Whether an input with idempotency key `key` wakes a wait using this filter.
+	pub fn admits(self, key: &str) -> bool {
+		match self {
+			Self::ConductorReply => key.starts_with(CONDUCTOR_REPLY_PREFIX),
+			_ => RunInputKind::classify(key).wakes(self),
+		}
+	}
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunInputKind {
+	Instruction,
+	Notice,
+	Passive,
+}
+impl RunInputKind {
+	pub const PREFIXES: &[(&str, Self)] = &[
+		(SUBNODE_RESULT_PREFIX, Self::Passive),
+		(TEAM_CONTEXT_PREFIX, Self::Passive),
+		(BACKGROUND_EXIT_PREFIX, Self::Passive),
+		(NODE_QUESTION_PREFIX, Self::Notice),
+		(TEAM_NOTICE_PREFIX, Self::Notice),
+		(CHANNEL_MESSAGE_PREFIX, Self::Instruction),
+		(THREAD_CONTINUATION_PREFIX, Self::Instruction),
+	];
+	pub fn classify(key: &str) -> Self {
+		Self::PREFIXES
+			.iter()
+			.find_map(|(prefix, kind)| key.starts_with(prefix).then_some(*kind))
+			.unwrap_or(Self::Instruction)
+	}
+	pub fn is_data(self) -> bool {
+		self != Self::Instruction
+	}
+	/// Whether every input of this kind wakes `filter`. A Conductor reply
+	/// filter admits only one key prefix, never a whole kind.
+	pub fn wakes(self, filter: InputWakeFilter) -> bool {
+		match filter {
+			InputWakeFilter::Any => true,
+			InputWakeFilter::TeamOrHandoff => self != Self::Passive,
+			InputWakeFilter::ConductorReply => false,
+		}
+	}
+}

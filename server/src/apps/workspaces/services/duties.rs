@@ -1086,17 +1086,33 @@ pub(crate) async fn start_with(
 	{
 		conductor::set_participant_mode(access, thread, mode).await?;
 	}
-	if handoff["team_wait"] == true {
-		run.recovery.team_tasks = serde_json::from_value(
-			handoff
-				.get("team_wait_tasks")
-				.unwrap_or(&handoff["team_tasks"])
-				.clone(),
-		)?;
-		run.recovery.team_wait = true;
-	} else {
-		run.recovery.handoff_task = Some(serde_json::from_value(handoff["task_id"].clone())?);
+	// A Duty start always hands work off; its Run waits on what it handed.
+	use aidash_domain::{TeamWaitCause, ToolContinuation, conductor_wait::AbandoningWait};
+	let continuation = aidash_domain::ToolContinuation::decode_wait_receipt(
+		aidash_domain::WaitReceipt::ConductorHandoff,
+		&handoff,
+	)
+	.map_err(|error| Error::Invalid(error.to_string()))?;
+	let (wait, tasks) = match &continuation {
+		ToolContinuation::AwaitTeam(TeamWaitCause::Handoff { tasks, wait_tasks }) => (
+			AbandoningWait::TeamWait,
+			wait_tasks.as_ref().unwrap_or(tasks).clone(),
+		),
+		ToolContinuation::AwaitTeam(_) => (AbandoningWait::TeamWait, Vec::new()),
+		ToolContinuation::AwaitSingleHandoff { task_id } => {
+			(AbandoningWait::HandoffWait, vec![*task_id])
+		}
+		_ => return Err(Error::Invalid("expected a team or handoff wait".into())),
+	};
+	// The Card Writer verifies the wait like any other Conductor wait
+	// (ADR 0240 §6): the Duty's Run is new, so no other transaction holds it.
+	if let Some((denial, _)) =
+		conductor::requests::conductor_wait(&f.store, &mut **access.tx, &run, Some(wait), &tasks)
+			.await?
+	{
+		return Err(Error::ConductorWaitDenied(Box::new(denial)));
 	}
+	continuation.install(&mut run.recovery);
 	run.suspend(|resume| WaitingState::TaskWait {
 		wake_at: Utc::now() + Duration::hours(1),
 		cursor: 0,

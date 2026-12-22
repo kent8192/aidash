@@ -180,7 +180,9 @@ fn receipt(
 		return IndependentReadingReceipt::MorePages;
 	}
 	if still_waiting(exec, &prog.readings, who) {
-		return IndependentReadingReceipt::WaitingForPeers { wait_seconds: 3600 };
+		return IndependentReadingReceipt::WaitingForPeers {
+			wait_seconds: aidash_domain::BoundedWaitSeconds::TEAM_CEILING,
+		};
 	}
 	prog.pending_notices.append(&mut prog.deferred_notices);
 	IndependentReadingReceipt::AllReleased
@@ -210,6 +212,12 @@ mod tests {
 	use super::*;
 	use IndependentReadingReceipt::*;
 	use aidash_domain::media::{PageImageOrigin, PageImageSelection};
+
+	fn result_waiting() -> IndependentReadingReceipt {
+		WaitingForPeers {
+			wait_seconds: aidash_domain::BoundedWaitSeconds::TEAM_CEILING,
+		}
+	}
 	#[test]
 	fn both_readers_must_commit_both_pages_before_release() {
 		let mut exec = ItemExecution::new("item", 1, BTreeSet::new());
@@ -247,7 +255,13 @@ mod tests {
 		for (who, page, expected) in [
 			("a", 2, MorePages),
 			("b", 1, MorePages),
-			("a", 1, WaitingForPeers { wait_seconds: 3600 }),
+			(
+				"a",
+				1,
+				WaitingForPeers {
+					wait_seconds: aidash_domain::BoundedWaitSeconds::TEAM_CEILING,
+				},
+			),
 			("b", 2, AllReleased),
 		] {
 			let image = PageImageSelection {
@@ -274,6 +288,16 @@ mod tests {
 				serde_json::from_value::<IndependentReadingReceipt>(json!(result)).unwrap(),
 				expected
 			);
+			// An incomplete reading goes on at once: no wait length, no wait
+			// (ADR 0240 defect #8).
+			let outcome = aidash_domain::ToolOutcome::IndependentReading(result);
+			assert_eq!(
+				outcome.continuation() == aidash_domain::ToolContinuation::Continue,
+				expected != result_waiting()
+			);
+			if expected == MorePages {
+				assert!(outcome.receipt().get("wait_seconds").is_none());
+			}
 			assert_eq!(waiting(&exec, "a"), expected != AllReleased);
 			assert_eq!(
 				exec.pending_notices.len(),

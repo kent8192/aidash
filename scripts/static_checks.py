@@ -1157,6 +1157,84 @@ def check_conductor_queue_writes(root):
     return errors
 
 
+# A write of the team wait key: an object field, an indexed assignment, or a map edit.
+# Reading it (`receipt.get("team_wait")`, `receipt["team_wait"] == false`) is allowed.
+HOST_RECEIPT_TEAM_WAIT = re.compile(
+    r'"team_wait"\s*:(?!:)'
+    r'|\[\s*"team_wait"\s*\]\s*=(?![=>])'
+    r'|\.\s*(?:insert|entry|remove)\s*\(\s*"team_wait"'
+)
+
+
+def check_host_receipt_continuations(root):
+    """Host tool receipts announce a team wait only through typed domain outcomes (ADR 0240 §4).
+
+    A raw `"team_wait"` key in a conductor receipt builder let a handler
+    contradict itself (`team_wait: false` with `wait_seconds: 3600`) and park a
+    Participant that still had work (defects #7, #8). Receipts must come from
+    `ToolOutcome::receipt` / `write_receipt`. Reading a receipt stays allowed.
+
+    Only `team_wait` is checked: no tool takes it as an argument, so a write of
+    it is always a receipt. `wait_seconds` is a receipt field and an argument
+    (an operation poll) alike, and telling them apart needs the callee's type,
+    not a variable name. There the type is the guard: `ToolContinuation` writes
+    it and the Run reads it, and a team receipt without `team_wait` never parks.
+    """
+    sources = [(f"{CONDUCTOR_DIR}/{rel}", cleaned) for rel, cleaned in _conductor_production_sources(root)]
+    parent = root / f"{CONDUCTOR_DIR}.rs"
+    if parent.exists():
+        sources.append((f"{CONDUCTOR_DIR}.rs", _strip_cfg_test_items(_strip_comments(parent.read_text()))))
+    errors = []
+    for name, cleaned in sources:
+        if name.endswith("_tests.rs") or "/tests/" in name:
+            continue
+        for match in HOST_RECEIPT_TEAM_WAIT.finditer(cleaned):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            errors.append(
+                f'{name}:{line}: do not write "team_wait" into a host tool receipt; derive it '
+                "from a typed aidash_domain::ToolOutcome (receipt / write_receipt) (ADR 0240 §4)"
+            )
+    return errors
+
+
+WORK_QUEUE_REQUEST_OP = re.compile(r'"(?:topology_request|conductor_ask)"')
+WORK_QUEUE_REQUEST_BYPASS = re.compile(
+    r"\b(?:notify_run_caused|notify_run|relay_run_text|deliver_notice_in|deliver_notice|deliver_local"
+    r"|publish_message|RunInput::\w+)\s*\("
+)
+WORK_QUEUE_REQUEST_INTAKE = "intake::participant_request("
+
+
+def check_work_queue_request_intake(root):
+    """Work Queue item requests reach the Conductor only through the shared intake (ADR 0240 §1).
+
+    A Work Queue `topology_request` once sent an untyped notice straight to the
+    Conductor: no Subnode Journal route, no Card ledger request, and nothing
+    ever woke the asking item Participant (defect #1). Every Work Queue branch
+    that handles `topology_request` or `conductor_ask` must call
+    `requests::intake::participant_request` before any direct notice or inbox
+    write. The intake also relays the plain Topology Request of a Card under an
+    older contract (ADR 0240 §8), so a branch for it here is a bypass too.
+    """
+    errors = []
+    for rel, cleaned in _conductor_production_sources(root):
+        if rel != "work_queues.rs" and not rel.startswith("work_queues/"):
+            continue
+        for match in WORK_QUEUE_REQUEST_OP.finditer(cleaned):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            open_brace = cleaned.find("{", match.end())
+            body = cleaned[open_brace : _closing_brace(cleaned, open_brace)] if open_brace != -1 else ""
+            intake = body.find(WORK_QUEUE_REQUEST_INTAKE)
+            bypass = WORK_QUEUE_REQUEST_BYPASS.search(body)
+            if intake == -1 or (bypass is not None and bypass.start() < intake):
+                errors.append(
+                    f"{CONDUCTOR_DIR}/{rel}:{line}: route Work Queue {match.group()} through "
+                    "requests::intake::participant_request (Subnode Journal + Card Writer), never a "
+                    "direct Conductor notice (ADR 0240 §1)"
+                )
+    return errors
+
+
 def check_conductor_task_sql(root):
     """Task status under conductor/ must not be updated via raw SQL or SeaQuery (#1732)."""
     errors = []
@@ -2292,6 +2370,73 @@ def check_interventions(root):
     return errors
 
 
+RUN_LIFECYCLE_EVENTS = (
+    "model.completed",
+    "context.summary_revoked",
+    "execution.repeat_paused",
+    "execution.retrying",
+    "execution.semantic_retrying",
+    "execution.decider_retrying",
+    "execution.node_retrying",
+    "execution.outage_waiting",
+    "execution.outage_resumed",
+    "execution.failure_pending",
+    "execution.failure_deferred_for_connection",
+    "execution.semantic_degraded",
+    "execution.plugin_tools_pinned",
+    "execution.sources_observed",
+    "execution.semantic_recovered",
+    "execution.skill_rendering_pinned",
+    "execution.mcp_checkpoint",
+    "execution.memory_notice",
+    "execution.unassigned_tasks_abandoned",
+    "execution.settle_waiting",
+)
+RUN_EVENT_SWITCH = re.compile(
+    r'(?:==|!=)\s*"(?:' + "|".join(re.escape(e) for e in RUN_LIFECYCLE_EVENTS) + r')"'
+    r'|\bmatches!\s*\([^;{}]{0,120}"(?:' + "|".join(re.escape(e) for e in RUN_LIFECYCLE_EVENTS) + r')"'
+    r'|\b(?:save_run|save_run_in|save_run_fenced|worker_snapshot|retains_lease)\s*\([^;{}]{0,120}"[a-z_]+\.[a-z_]+"'
+    r'|\bpub\s+fn\s+retains_lease\s*\(\s*\w+\s*:\s*&str\s*\)'
+)
+RAW_SETTLE_CAUSE_GATE = re.compile(
+    r"""causes\s*->\s*'current_wait'\s*->>\s*'kind'\s*(?:=|!=|<>|IS\s+(?:NOT\s+)?DISTINCT\s+FROM)\s*'settle'""",
+    re.IGNORECASE,
+)
+WAIT_KIND_SETTLE_ALLOW = {
+    "crates/aidash-domain/src/run_state/machine.rs",
+    "crates/aidash-domain/src/run_state/causes.rs",
+}
+
+
+def check_run_fsm_guards(root):
+    """Forbid event-name string switches and raw causes.current_wait settle gating (ADR 0227 §1)."""
+    errors = []
+    for rel, path in rust_files_under(root, "crates", "server/src"):
+        if _is_test_path(rel) or rel.endswith("_tests.rs"):
+            continue
+        source = _strip_comments(_without_test_module(path.read_text()))
+        for match in RUN_EVENT_SWITCH.finditer(source):
+            line = source.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{rel}:{line}: do not branch on Run event-name strings or pass string literals to "
+                "save_run/worker_snapshot; use RunEventKind and RunEffects (ADR 0227 §1)"
+            )
+        for match in RAW_SETTLE_CAUSE_GATE.finditer(source):
+            line = source.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{rel}:{line}: do not gate on causes->'current_wait'->>'kind' = 'settle'; "
+                "match WaitingState::Settle (phase = 'WAITING' AND pending->'data'->>'reason' = 'settle') (ADR 0227 §1)"
+            )
+        if rel not in WAIT_KIND_SETTLE_ALLOW:
+            for match in re.finditer(r"\bWaitKind\s*::\s*Settle\b", source):
+                line = source.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{rel}:{line}: do not gate on WaitKind::Settle outside Run machine/causes; "
+                    "use ExecutionLifecycle / InputAdmission / SchedulingContract / SettlementContract (ADR 0227 §1–2)"
+                )
+    return errors
+
+
 def check_wait_resolvers(root):
     """ADR 0231. Forbid diagnostic current_wait.detail gates and unauthorized direct PAUSED writes."""
     allowed_paused_writers = {
@@ -2331,6 +2476,87 @@ def check_wait_resolvers(root):
                 statement, re.I,
             ):
                 errors.append(f"{name}: direct PAUSED write must increment control_revision (ADR 0231)")
+    return errors
+
+
+HARNESS_SRC = "crates/aidash-harness/src"
+TASK_WAIT_LITERAL = re.compile(r"\bWaitingState\s*::\s*TaskWait\s*\{")
+# Another name for the enum or its variant would hide a construction from the literal above.
+WAITING_STATE_RENAME = re.compile(
+    r"\bWaitingState\s+as\s+\w+|\btype\s+\w+\s*=\s*(?:\w+\s*::\s*)*WaitingState\s*;"
+)
+WAITING_STATE_VARIANT_IMPORT = re.compile(
+    r"\buse\s+[\w:{}\s,*]*?\bWaitingState\s*::\s*"
+    r"(?:\*|TaskWait\b|\{[\w:{}\s,*]*?(?:\*|\bTaskWait\b))"
+)
+
+
+def _closing_brace(source, open_index):
+    """Index of the `}` closing the `{` at `open_index`, skipping string literals."""
+    depth, i, n = 0, open_index, len(source)
+    while i < n:
+        ch = source[i]
+        if ch == '"':
+            i += 1
+            while i < n and source[i] != '"':
+                i += 2 if source[i] == "\\" else 1
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return n
+
+
+def _task_wait_constructions(source):
+    """Offsets of `WaitingState::TaskWait { .. }` written as a value, not a pattern.
+
+    A pattern ends its fields with a rest `..`, or is followed by `=>`, `|`, a match
+    guard `if`, or the single `=` of a `let` / `if let` destructuring.
+    """
+    for match in TASK_WAIT_LITERAL.finditer(source):
+        close = _closing_brace(source, match.end() - 1)
+        fields = source[match.end() : close].rstrip()
+        after = source[close + 1 :].lstrip()
+        if fields.endswith(".."):
+            continue
+        if after.startswith("=>") or (after.startswith("|") and not after.startswith("||")):
+            continue
+        if re.match(r"if\b", after) or (after.startswith("=") and not after.startswith("==")):
+            continue
+        yield match.start()
+
+
+def check_task_wait_entry(root):
+    """The harness enters a Task Wait only through the Run state machine (#2098, ADR 0226 §3).
+
+    A direct `WaitingState::TaskWait { .. }` assignment bypassed `machine::next`, so the
+    wait's event, its Task Plan team wait and the clearing its save owes lived in nine
+    hand-written copies. `RunEvent::EnterTaskWait` owns them. Patterns that read a Task
+    Wait, tests and the domain's own state machine stay allowed.
+    """
+    errors = []
+    for rel, path in rust_files_under(root, HARNESS_SRC):
+        if is_test_rs(rel):
+            continue
+        source = _strip_cfg_test_items(_strip_comments(path.read_text()))
+        for pattern in (WAITING_STATE_RENAME, WAITING_STATE_VARIANT_IMPORT):
+            for match in pattern.finditer(source):
+                line = source.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{rel}:{line}: name WaitingState::TaskWait in full in the harness; an alias "
+                    "or a variant import hides its construction from this check "
+                    "(ADR 0226 §3, #2098)"
+                )
+        for start in _task_wait_constructions(source):
+            line = source.count("\n", 0, start) + 1
+            errors.append(
+                f"{rel}:{line}: do not construct WaitingState::TaskWait in the harness; enter it "
+                "with RunEvent::EnterTaskWait through aidash_domain::run_state::machine::next "
+                "(ADR 0226 §3, #2098)"
+            )
     return errors
 
 
@@ -2661,8 +2887,10 @@ LIFECYCLE_COLUMNS = {
 COMPUTED_LIFECYCLE_WRITES = {
     # The other branch of the `is_terminal` test, or of the `RunEnd` the port returned.
     ("server/src/apps/execution/repositories/store.rs", "transition_item_task_in"),
-    ("server/src/apps/execution/repositories/store.rs", "save_run_fenced"),
+    ("server/src/apps/execution/repositories/store.rs", "save_run_transition"),
     ("server/src/apps/execution/repositories/store/run_state.rs", "finish_failure_delivery"),
+    # Puts back the ResumeState that the Settle Wait kept, which is never an end.
+    ("server/src/apps/execution/repositories/settle.rs", "hand_back"),
     # Admits a tool call of a Run that is about to make it.
     ("server/src/apps/execution/repositories/store.rs", "persist_tool_input_in"),
 }
@@ -2939,6 +3167,8 @@ def check_registry_policies(root):
 
 
 CHECKS = {
+    "run-fsm-guards": check_run_fsm_guards,
+    "task-wait-entry": check_task_wait_entry,
     "no-completion-message-retry": check_no_completion_message_retry,
     "boundary-mapper-wildcards": check_boundary_mapper_wildcards,
     "boundary-mapper-causes": check_boundary_mapper_causes,
@@ -2952,8 +3182,8 @@ CHECKS = {
     "conductor-queue-writes": check_conductor_queue_writes,
     "conductor-task-sql": check_conductor_task_sql,
     "conductor-effect-applier": check_conductor_effect_applier,
-
-
+    "host-receipt-continuations": check_host_receipt_continuations,
+    "work-queue-request-intake": check_work_queue_request_intake,
     "journal-replay": check_journal_replay,
     "provenance-projection": check_provenance_projection,
     "message-publish": check_message_publish,

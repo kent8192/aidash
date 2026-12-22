@@ -10,7 +10,7 @@ mod interventions;
 use super::store::{Publication, RunFence, Store};
 use crate::apps::execution::models::{CardHead, RunInbox, RunInput, RunLease, SettleRequest};
 use crate::database::native;
-use crate::domain::{Run, RunState, TaskStatus, TerminalState};
+use crate::domain::{Run, TaskStatus};
 use crate::{Error, Result};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::deliverable::Completion;
@@ -103,8 +103,52 @@ pub(crate) async fn defer(
 		}
 		.validate()?;
 	}
+	enter(
+		tx,
+		card,
+		task_id,
+		run,
+		owner,
+		key,
+		completion,
+		publication,
+		abandon,
+	)
+	.await?;
+	Ok(Some(card))
+}
+
+/// Leaves the Settle Request of `run` for the Card Writer of `card` and puts
+/// the Run in Settle Wait, releasing the worker's lease.
+#[allow(clippy::too_many_arguments)] // The completion's own parameters.
+pub(super) async fn enter(
+	tx: &mut native::Transaction,
+	card: Uuid,
+	task_id: Uuid,
+	run: Uuid,
+	owner: &str,
+	key: &str,
+	completion: &Completion,
+	publication: Publication,
+	abandon: &[Uuid],
+) -> Result<()> {
+	// A gateway Pause or a person's stop can commit between the read below and
+	// the write after it. Locking the Run first keeps what they wrote, such as
+	// `egress_budget_paused`, and keeps the recorded control revision true.
+	native::query(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").eq(Expr::value(run)))
+			.lock(LockType::NoKeyUpdate)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **tx)
+	.await?;
+	let request_id = Uuid::new_v4();
 	let source = Query::select()
 		.expr(Expr::col("id"))
+		.expr(Expr::value(request_id))
 		.expr(Expr::col("tenant"))
 		.expr(Expr::value(card))
 		.expr(Expr::value(task_id))
@@ -124,6 +168,7 @@ pub(crate) async fn defer(
 			.columns(
 				[
 					"run_id",
+					"request_id",
 					"tenant",
 					"card_id",
 					"task_id",
@@ -146,24 +191,34 @@ pub(crate) async fn defer(
 			"the Run was cancelled before it ended".into(),
 		));
 	}
-	let mut patch = serde_json::json!({"current_wait": aidash_domain::run_state::CurrentWait {
-		kind: aidash_domain::run_state::WaitKind::Settle,
-		detail: "Waiting for its Card to settle the work it held".into(),
-	}});
+	let current = RunInput::read_run(&mut **tx, run).await?;
+	let mut transition = aidash_domain::run_state::machine::next(
+		aidash_domain::run_state::RunSlot::from_run(&current),
+		aidash_domain::run_state::RunEvent::EnterSettle {
+			request_id,
+			task_id,
+			card_id: card,
+		},
+		chrono::Utc::now(),
+	)?;
+	// The Card Writer ends the Task before the Run, and the Task's settlement
+	// reads the cause from the Run. A hand-back clears it again.
 	if let Some(cause) = TerminalCause::of_completion(completion) {
-		patch["terminal_cause"] = serde_json::to_value(cause)?;
+		transition.slot.causes.terminal_cause = Some(cause);
 	}
+	let pending =
+		aidash_domain::run_state::encode(&transition.slot.state, &transition.slot.recovery)?;
+	let causes = serde_json::to_value(&transition.slot.causes)?;
 	let updated = native::query(
 		&Query::update()
 			.table(Alias::new("task_executions"))
-			.value_expr(Alias::new("lease_owner"), Expr::cust("NULL"))
-			.value_expr(
-				Alias::new("causes"),
-				reinhardt::query::SimpleExpr::CustomWithExpr(
-					"causes || ?::jsonb".to_owned(),
-					vec![Expr::value(patch).into()],
-				),
+			.value(
+				Alias::new("phase"),
+				aidash_domain::RunPhase::Waiting.as_str(),
 			)
+			.value(Alias::new("pending"), pending)
+			.value_expr(Alias::new("lease_owner"), Expr::cust("NULL"))
+			.value(Alias::new("causes"), causes)
 			.value_expr(Alias::new("revision"), Expr::cust("revision + 1"))
 			.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
 			.and_where(Expr::col("id").eq(Expr::value(run)))
@@ -180,8 +235,7 @@ pub(crate) async fn defer(
 	// takes input, so once this commits they see it closing. Taken after
 	// the Run row: the head is a leaf lock.
 	RunInbox::lock(&mut **tx, run).await?;
-	RunLease::clear(&mut **tx, run).await?;
-	Ok(Some(card))
+	RunLease::clear(&mut **tx, run).await
 }
 
 /// The Card of `run`'s request, and whether the Card Writer gave up on it.
@@ -550,10 +604,9 @@ async fn effect_failed(
 		);
 	}
 	let mut tx = store.pool.begin(scope).await?;
-	if !CardHead::lock(&mut *tx, card).await? {
-		tx.rollback().await?;
-		return Ok(());
-	}
+	// A deleted Card has no head to lock, but its effect is still tried, so its
+	// failure still counts. The update locks the row itself.
+	CardHead::lock(&mut *tx, card).await?;
 	native::query(&update.to_string(PostgresQueryBuilder))
 		.execute(&mut *tx)
 		.await?;
@@ -612,6 +665,7 @@ async fn next(tx: &mut native::Transaction, card: Uuid) -> Result<Option<SettleR
 	};
 	Ok(Some(SettleRequest {
 		run_id: row.try_get("run_id")?,
+		request_id: row.try_get("request_id")?,
 		tenant: row.try_get("tenant")?,
 		card_id: row.try_get("card_id")?,
 		task_id: row.try_get("task_id")?,
@@ -641,26 +695,48 @@ async fn forget(tx: &mut native::Transaction, run: Uuid) -> Result<()> {
 	Ok(())
 }
 
-/// Gives a Run in Settle Wait back to the ordinary path: no lease, no
-/// Settle Wait. A worker then finishes it as it would have without the Card
-/// Writer, for example a cancellation, or a completion whose error it sees.
-async fn hand_back(tx: &mut native::Transaction, run: Uuid) -> Result<()> {
-	native::query(
+/// Gives a Run in Settle Wait back to the ordinary path: restores its
+/// pre-settle `ResumeState` and clears Settle Wait (ADR 0227 §1). A worker
+/// then finishes it as it would have without the Card Writer.
+async fn hand_back(tx: &mut native::Transaction, run: Uuid, request_id: Uuid) -> Result<()> {
+	let current = RunInput::read_run(&mut **tx, run).await?;
+	let transition = aidash_domain::run_state::machine::next(
+		aidash_domain::run_state::RunSlot::from_run(&current),
+		aidash_domain::run_state::RunEvent::HandBackSettle { request_id },
+		chrono::Utc::now(),
+	)?;
+	let pending =
+		aidash_domain::run_state::encode(&transition.slot.state, &transition.slot.recovery)?;
+	let causes = serde_json::to_value(&transition.slot.causes)?;
+	let updated = native::query(
 		&Query::update()
 			.table(Alias::new("task_executions"))
-			.value_expr(Alias::new("causes"), Expr::cust("causes - 'current_wait'"))
+			.value(Alias::new("phase"), transition.slot.state.phase().as_str())
+			.value(Alias::new("pending"), pending)
+			.value(Alias::new("causes"), causes)
 			.value_expr(Alias::new("revision"), Expr::cust("revision + 1"))
 			.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
 			.and_where(Expr::col("id").eq(Expr::value(run)))
 			.and_where(Expr::col("lease_owner").is_null())
-			.and_where(Expr::cust("causes->'current_wait'->>'kind' = 'settle'"))
+			.and_where(reinhardt::query::SimpleExpr::CustomWithExpr(
+				"(phase = 'WAITING' AND pending->'data'->>'reason' = 'settle' AND pending->'data'->>'request_id' = ?)"
+					.to_owned(),
+				vec![Expr::value(request_id.to_string()).into()],
+			))
 			.to_string(PostgresQueryBuilder),
 	)
 	.execute(&mut **tx)
 	.await?;
+	if updated.rows_affected() != 1 {
+		return Err(Error::Conflict(
+			"Run left Settle Wait before handback".into(),
+		));
+	}
 	Ok(())
 }
 
+/// The exact request one try took, so its failure is never charged to
+/// another request that became the Card's oldest meanwhile.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Attempt {
 	run: Uuid,
@@ -676,6 +752,9 @@ impl From<&SettleRequest> for Attempt {
 	}
 }
 
+/// Locks the Task and the Run of `request` and tells whether it may still end
+/// them. When it may not, the request is dropped, and a Run still in its
+/// Settle Wait goes back to a worker.
 async fn authorized(tx: &mut native::Transaction, request: &SettleRequest) -> Result<(Uuid, bool)> {
 	// Card head -> Task -> Run.
 	let task = super::store::finalization::task(&mut **tx, request.task_id).await?;
@@ -684,9 +763,12 @@ async fn authorized(tx: &mut native::Transaction, request: &SettleRequest) -> Re
 			&Query::select()
 				.columns([Alias::new("control"), Alias::new("control_revision")])
 				.expr_as(
-					Expr::cust(
-						"lease_owner IS NULL AND (causes->'current_wait'->>'kind') IS NOT DISTINCT FROM 'settle' \
-						 AND phase NOT IN ('COMPLETED','FAILED','CANCELLED')",
+					reinhardt::query::SimpleExpr::CustomWithExpr(
+						"(lease_owner IS NULL AND phase = 'WAITING' \
+						 AND pending->'data'->>'reason' = 'settle' \
+						 AND pending->'data'->>'request_id' = ?)"
+							.to_owned(),
+						vec![Expr::value(request.request_id.to_string()).into()],
 					),
 					Alias::new("waiting"),
 				)
@@ -713,11 +795,10 @@ async fn authorized(tx: &mut native::Transaction, request: &SettleRequest) -> Re
 		|| revision != request.control_revision
 	{
 		// The authority the completion was made under changed while it
-		// waited. A worker finishes the Run under the authority it has now:
-		// a cancellation ends it cancelled and orphans its work, a pause
-		// waits, and a new owner refuses the completion.
+		// waited. Restore the pre-settle ResumeState so a worker finishes
+		// the Run under the authority it has now.
 		forget(tx, request.run_id).await?;
-		hand_back(tx, request.run_id).await?;
+		hand_back(tx, request.run_id, request.request_id).await?;
 		return Ok((task.thread_id, false));
 	}
 	Ok((task.thread_id, true))
@@ -756,7 +837,7 @@ async fn step(
 	{
 		// The worker answers the new Ask on its own turn, then ends the Run.
 		forget(tx, request.run_id).await?;
-		hand_back(tx, request.run_id).await?;
+		hand_back(tx, request.run_id, request.request_id).await?;
 		return Ok(Step::Done(thread, None));
 	}
 	let abandon: Vec<Uuid> = serde_json::from_value(request.abandon.0.clone())?;
@@ -777,21 +858,21 @@ async fn step(
 		.await?;
 	// What the worker does after a completion it made itself.
 	let failed = message.failed();
+	let terminal_cause = TerminalCause::of_completion(&message)
+		.or_else(|| failed.then(|| TerminalCause::new(TerminalKind::HarnessFailure)));
 	run.context.final_completion = Some(Box::new(message));
-	run.state = if failed {
-		RunState::Failed(TerminalState {})
-	} else {
-		RunState::Completed(TerminalState {})
-	};
-	run.end_from_completion(None);
 	run.context.goal_transcript = None;
-	let kind = if failed {
-		"execution.failed"
-	} else {
-		"execution.completed"
-	};
+	let transition = aidash_domain::run_state::machine::next(
+		aidash_domain::run_state::RunSlot::from_run(&run),
+		aidash_domain::run_state::RunEvent::CompleteSettle {
+			request_id: request.request_id,
+			failed,
+			terminal_cause,
+		},
+		chrono::Utc::now(),
+	)?;
 	let (saved, closed, wakes) = store
-		.save_run_fenced(tx, &run, RunFence::Settle, kind)
+		.save_run_transition(tx, &run, RunFence::Settle(request.request_id), transition)
 		.await?;
 	// Card Writer is already running on this Card; any resolution notice is
 	// picked up on the Card Writer's next intervention turn.
@@ -807,6 +888,8 @@ async fn step(
 	))
 }
 
+/// Counts a failed try of the request `attempt` names. Returns whether it is
+/// time to give up on it.
 /// A different writer may have finished this request since our rollback.
 async fn failed(
 	store: &Store,
@@ -897,7 +980,7 @@ async fn abandon_request(
 			.execute(&mut **tx)
 			.await?;
 			if !fail_task {
-				hand_back(tx, request.run_id).await?;
+				hand_back(tx, request.run_id, request.request_id).await?;
 				return Ok(None);
 			}
 			let reason = format!(
@@ -947,11 +1030,19 @@ async fn abandon_request(
 				)
 				.await?;
 			run.context.final_completion = Some(Box::new(message));
-			run.state = RunState::Failed(TerminalState {});
 			run.causes.current_wait = None;
 			run.context.goal_transcript = None;
+			let transition = aidash_domain::run_state::machine::next(
+				aidash_domain::run_state::RunSlot::from_run(&run),
+				aidash_domain::run_state::RunEvent::CompleteSettle {
+					request_id: request.request_id,
+					failed: true,
+					terminal_cause: Some(TerminalCause::new(TerminalKind::SettleFailed)),
+				},
+				chrono::Utc::now(),
+			)?;
 			let (saved, closed, wakes) = store
-				.save_run_fenced(tx, &run, RunFence::Settle, "execution.failed")
+				.save_run_transition(tx, &run, RunFence::Settle(request.request_id), transition)
 				.await?;
 			wakes.defer_to_sweep();
 			Ok(Some(Ended {

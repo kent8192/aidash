@@ -885,7 +885,12 @@ async fn a_skipped_thread_read_keeps_the_durable_outage(
 	fixture
 		.f
 		.store
-		.save_run(&TEST_FIXTURE, &run, worker, "execution.semantic_degraded")
+		.save_run(
+			&TEST_FIXTURE,
+			&run,
+			worker,
+			aidash_domain::run_state::RunEventKind::SemanticDegraded,
+		)
 		.await
 		.unwrap();
 	fixture

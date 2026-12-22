@@ -24,7 +24,12 @@ impl ExecutionRecoveryStore for Scope {
 	async fn leased_run(&self, _: Uuid) -> Result<Option<Run>> {
 		Ok(None)
 	}
-	async fn save(&self, _: &Run, _: Uuid, _: &str) -> Result<()> {
+	async fn save(
+		&self,
+		_: &Run,
+		_: Uuid,
+		_: aidash_domain::run_state::RunEventKind,
+	) -> Result<()> {
 		panic!("admission must not recover a run")
 	}
 	async fn pause(

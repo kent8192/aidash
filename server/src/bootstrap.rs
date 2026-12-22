@@ -230,6 +230,7 @@ async fn initialize_as(
 		})
 		.with_data_protection_floor(settings.deployment.floor())
 		.with_offering(settings.deployment.offering)
+		.with_conductor_requests(settings.deployment.conductor_requests_enabled)
 		.with_test_limit_ceilings(settings.workbench_test_limits.ceilings()?)
 		.with_duties(settings.duties.poll()?)
 		.with_preview_limits(settings.preview_limits.limits()?)

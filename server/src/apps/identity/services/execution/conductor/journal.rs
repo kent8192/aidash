@@ -821,6 +821,8 @@ impl Saved {
 	/// Append one change and journal what it means to the Pilot Gate of each
 	/// Work Queue (ADR 0253 Section 4). Every change of a team passes here, so
 	/// a queue cannot move without its gate.
+	// The arguments are one Journal append record plus its two policies.
+	#[allow(clippy::too_many_arguments)]
 	async fn append_raw(
 		&mut self,
 		tx: &mut dyn TransactionExecutor,
@@ -829,11 +831,12 @@ impl Saved {
 		sender_task: Option<Uuid>,
 		at: chrono::DateTime<chrono::Utc>,
 		policy: EffectPolicy,
+		admission: journal::AdmissionPolicy,
 	) -> Result<(Event, Vec<Notice>, Vec<Effect>)> {
 		let held = self.held_queues();
 		let before = self.state.sequence;
 		let appended = self
-			.append_once(&mut *tx, change, key, sender_task, at, policy)
+			.append_once(&mut *tx, change, key, sender_task, at, policy, admission)
 			.await?;
 		// A replayed command was observed when it was written.
 		if self.state.sequence > before {
@@ -937,7 +940,15 @@ impl Saved {
 			events,
 		};
 		let (event, ..) = self
-			.append_once(tx, recorded, key, None, at, EffectPolicy::RequireNone)
+			.append_once(
+				tx,
+				recorded,
+				key,
+				None,
+				at,
+				EffectPolicy::RequireNone,
+				Default::default(),
+			)
 			.await?;
 		if let Change::Refused(reason) = event.change {
 			return Err(Error::Conflict(format!(
@@ -952,6 +963,7 @@ impl Saved {
 		Ok(())
 	}
 
+	#[allow(clippy::too_many_arguments)]
 	async fn append_once(
 		&mut self,
 		tx: &mut dyn TransactionExecutor,
@@ -960,6 +972,7 @@ impl Saved {
 		sender_task: Option<Uuid>,
 		at: chrono::DateTime<chrono::Utc>,
 		policy: EffectPolicy,
+		admission: journal::AdmissionPolicy,
 	) -> Result<(Event, Vec<Notice>, Vec<Effect>)> {
 		let stream = self
 			.stream
@@ -976,7 +989,7 @@ impl Saved {
 			change,
 		};
 		match stream
-			.append_checked(tx, command, self.subnode.map(|s| s.0), policy)
+			.append_checked_with_policy(tx, command, self.subnode.map(|s| s.0), policy, admission)
 			.await?
 		{
 			Append::Written(event, notices, effects) => {
@@ -1062,8 +1075,37 @@ impl Saved {
 		sender_task: Option<Uuid>,
 		at: chrono::DateTime<chrono::Utc>,
 	) -> Result<(Event, Vec<Notice>)> {
+		self.append_with_policy(
+			tx,
+			change,
+			key,
+			sender_task,
+			at,
+			journal::AdmissionPolicy::default(),
+		)
+		.await
+	}
+
+	/// [`Self::append`] under an explicit admission policy (ADR 0240 §8).
+	pub(crate) async fn append_with_policy(
+		&mut self,
+		tx: &mut dyn TransactionExecutor,
+		change: Change,
+		key: String,
+		sender_task: Option<Uuid>,
+		at: chrono::DateTime<chrono::Utc>,
+		admission: journal::AdmissionPolicy,
+	) -> Result<(Event, Vec<Notice>)> {
 		let (event, notices, _) = self
-			.append_raw(tx, change, key, sender_task, at, EffectPolicy::RequireNone)
+			.append_raw(
+				tx,
+				change,
+				key,
+				sender_task,
+				at,
+				EffectPolicy::RequireNone,
+				admission,
+			)
 			.await?;
 		Ok((event, notices))
 	}
@@ -1076,6 +1118,33 @@ impl Saved {
 		key: String,
 		sender_task: Option<Uuid>,
 		at: chrono::DateTime<chrono::Utc>,
+	) -> Result<(Event, Vec<Notice>)> {
+		self.append_in_with_policy(
+			store,
+			tx,
+			change,
+			key,
+			sender_task,
+			at,
+			journal::AdmissionPolicy::default(),
+		)
+		.await
+	}
+
+	/// [`Self::append_in`] under an explicit admission policy, for the changes
+	/// only the Conductor Request contract admits (ADR 0240 §8).
+	// The arguments are one Journal append record plus its admission policy;
+	// a wrapper struct would only rename them at each call site.
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) async fn append_in_with_policy(
+		&mut self,
+		store: &crate::store::Store,
+		tx: &mut dyn TransactionExecutor,
+		change: Change,
+		key: String,
+		sender_task: Option<Uuid>,
+		at: chrono::DateTime<chrono::Utc>,
+		admission: journal::AdmissionPolicy,
 	) -> Result<(Event, Vec<Notice>)> {
 		let change = match change {
 			Change::Stopped {
@@ -1098,7 +1167,15 @@ impl Saved {
 			other => other,
 		};
 		let (event, notices, effects) = self
-			.append_raw(tx, change, key, sender_task, at, EffectPolicy::Return)
+			.append_raw(
+				tx,
+				change,
+				key,
+				sender_task,
+				at,
+				EffectPolicy::Return,
+				admission,
+			)
 			.await?;
 		if effects.is_empty() {
 			return Ok((event, notices));

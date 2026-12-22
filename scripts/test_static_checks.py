@@ -1281,6 +1281,198 @@ class LockWaitTests(unittest.TestCase):
         self.assertIn("missing task_info", "\n".join(check(tree.root)))
 
 
+class HostReceiptContinuationTests(unittest.TestCase):
+    """ADR 0240 §4: conductor receipts announce continuations only via typed outcomes."""
+
+    BASE = static_checks.CONDUCTOR_DIR
+
+    def tree(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        return tree
+
+    def test_rejects_raw_team_wait_receipt_keys(self):
+        for relative, snippet in (
+            (
+                f"{self.BASE}/work_queues.rs",
+                'fn r(more: bool) -> Value { json!({"status": "returned", "team_wait": !more, "wait_seconds": 3600}) }\n',
+            ),
+            (
+                f"{self.BASE}/work_queues/readings.rs",
+                'fn r(out: &mut Value) { out["team_wait"] = json!(true); }\n',
+            ),
+            (
+                f"{self.BASE}/teams.rs",
+                'fn r(out: &mut Value) { out.as_object_mut().unwrap().remove("team_wait"); }\n',
+            ),
+            (
+                f"{self.BASE}.rs",
+                'fn r(out: &mut Value) { out["team_wait"] = json!(false); }\n',
+            ),
+            # The name of the variable that holds a receipt excuses nothing.
+            (
+                f"{self.BASE}/nodes.rs",
+                'fn r() -> Value { let input = json!({"team_wait": true}); input }\n',
+            ),
+        ):
+            with self.subTest(relative=relative):
+                tree = self.tree()
+                tree.write(relative, snippet)
+                errors = static_checks.check_host_receipt_continuations(tree.root)
+                self.assertTrue(errors, relative)
+                self.assertTrue(all(relative in error and "ADR 0240" in error for error in errors), errors)
+
+    def test_allows_typed_receipts_comments_tests_and_tool_call_arguments(self):
+        tree = self.tree()
+        tree.write(
+            f"{self.BASE}/work_queues.rs",
+            textwrap.dedent(
+                """\
+                fn returned(more: bool) -> Value {
+                    // A comment may name "team_wait" and "wait_seconds".
+                    let mut out = ToolOutcome::WorkReturn(WorkReturnOutcome::returned(more)).receipt();
+                    out["status"] = json!("returned");
+                    out
+                }
+                fn read(out: &Value) -> bool {
+                    out.get("team_wait") == Some(&json!(true)) && out["wait_seconds"] == 0
+                }
+                async fn poll(id: Uuid) -> Result<Value> {
+                    call(json!({"operation_id": id, "wait_seconds": 0})).await
+                }
+                async fn poll_in_steps(id: Uuid) -> Result<Value> {
+                    let mut request = json!({"operation_id": id});
+                    request["wait_seconds"] = json!(0);
+                    call(request).await
+                }
+                #[cfg(test)]
+                mod tests {
+                    fn shape(out: &Value) { assert!(out.get("wait_seconds").is_none()); }
+                }
+                """
+            ),
+        )
+        tree.write(
+            f"{self.BASE}.rs",
+            'fn failed(out: &mut Value) { ToolOutcome::Handoff(HandoffOutcome::DispatchFailed).write_receipt(out); }\n',
+        )
+        self.assertEqual(static_checks.check_host_receipt_continuations(tree.root), [])
+
+
+class WorkQueueRequestIntakeTests(unittest.TestCase):
+    """ADR 0240 §1: Work Queue item requests go through the Journal and the Card Writer."""
+
+    BASE = static_checks.CONDUCTOR_DIR
+
+    def tree(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        return tree
+
+    def test_rejects_direct_conductor_notices(self):
+        for relative, snippet in (
+            (
+                f"{self.BASE}/work_queues.rs",
+                textwrap.dedent(
+                    """\
+                    async fn item(op: &str) -> Result<Value> {
+                        if op == "topology_request" {
+                            notify_run_caused(&f.store, tx, conductor, &msg, key, cause).await?;
+                            return Ok(json!({}));
+                        }
+                        Ok(json!({}))
+                    }
+                    """
+                ),
+            ),
+            (
+                f"{self.BASE}/work_queues/expert.rs",
+                textwrap.dedent(
+                    """\
+                    async fn item(op: &str) -> Result<Value> {
+                        if matches!(op, "topology_request" | "conductor_ask") {
+                            deliver_notice_in(store, tx, conductor, &msg, key, None, None).await?;
+                            return super::requests::intake::participant_request(access, f, state, call).await;
+                        }
+                        Ok(json!({}))
+                    }
+                    """
+                ),
+            ),
+            (
+                # The older contract's relay belongs to the intake as well.
+                f"{self.BASE}/work_queues.rs",
+                textwrap.dedent(
+                    """\
+                    async fn item(op: &str) -> Result<Value> {
+                        if matches!(op, "topology_request" | "conductor_ask") {
+                            if contract(store, tx, card).await?.is_none() {
+                                relay_run_text(store, tx, conductor, &msg, key, run.id, cause).await?;
+                                return Ok(json!({}));
+                            }
+                            return super::requests::intake::participant_request(access, f, state, call).await;
+                        }
+                        Ok(json!({}))
+                    }
+                    """
+                ),
+            ),
+            (
+                f"{self.BASE}/work_queues.rs",
+                'fn item(op: &str) -> bool { if op == "conductor_ask" { return true; } false }\n',
+            ),
+        ):
+            with self.subTest(relative=relative, snippet=snippet):
+                tree = self.tree()
+                tree.write(relative, snippet)
+                errors = static_checks.check_work_queue_request_intake(tree.root)
+                self.assertTrue(errors, snippet)
+                self.assertTrue(all(relative in error and "ADR 0240" in error for error in errors), errors)
+
+    def test_allows_the_shared_intake_comments_tests_and_other_files(self):
+        tree = self.tree()
+        tree.write(
+            f"{self.BASE}/work_queues.rs",
+            textwrap.dedent(
+                """\
+                async fn item(op: &str) -> Result<Value> {
+                    // A comment may name "topology_request" and notify_run_caused(..).
+                    if matches!(op, "topology_request" | "conductor_ask") {
+                        let card = super::requests::card_of_team(tx, root).await?;
+                        return super::requests::intake::participant_request(access, f, state, call).await;
+                    }
+                    Ok(json!({}))
+                }
+                #[cfg(test)]
+                mod tests {
+                    fn shape() { if op == "topology_request" { notify_run_caused(x); } }
+                }
+                """
+            ),
+        )
+        # The intake decides which contract the Card runs, so its own relay for
+        # the older one is no bypass.
+        tree.write(
+            f"{self.BASE}/requests/intake.rs",
+            textwrap.dedent(
+                """\
+                async fn participant_request(op: &str) -> Result<Value> {
+                    if op == "topology_request" && contract(store, tx, card).await?.is_none() {
+                        return relay_run_text(store, tx, conductor, &msg, key, run.id, cause).await;
+                    }
+                    Ok(json!({}))
+                }
+                """
+            ),
+        )
+        # Team members keep their own Journal path in teams.rs.
+        tree.write(
+            f"{self.BASE}/teams.rs",
+            'fn member(op: &str) { if op == "topology_request" { deliver_local(x); } }\n',
+        )
+        self.assertEqual(static_checks.check_work_queue_request_intake(tree.root), [])
+
+
 class ConductorJournalTests(unittest.TestCase):
     BASE = static_checks.CONDUCTOR_DIR
 
@@ -1801,6 +1993,153 @@ class InterventionTests(unittest.TestCase):
             with self.subTest(violation=violation):
                 tree.write(sql, (ROOT / sql).read_text().replace(original, violation))
                 self.assertTrue(static_checks.check_interventions(tree.root))
+
+
+class RunFsmGuardTests(unittest.TestCase):
+    def test_event_string_switches_and_raw_settle_cause_gates_fail(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "crates/aidash-domain/src/run_state/machine.rs",
+            "fn wait() { let _ = WaitKind::Settle; }\n",
+        )
+        tree.write(
+            "server/src/apps/execution/repositories/settle.rs",
+            'fn ok() { let sql = "phase = \'WAITING\' AND pending->\'data\'->>\'reason\' = \'settle\'"; }\n',
+        )
+        self.assertEqual(static_checks.check_run_fsm_guards(tree.root), [])
+        for path, bad, expected in [
+            (
+                "crates/aidash-domain/src/run_state/persistence.rs",
+                'pub fn retains_lease(event: &str) -> bool { matches!(event, "execution.repeat_paused") }\n',
+                "event-name strings",
+            ),
+            (
+                "server/src/apps/execution/repositories/store.rs",
+                'fn f(kind: &str) { if kind == "model.completed" {} }\n',
+                "event-name strings",
+            ),
+            (
+                "crates/aidash-harness/src/agent.rs",
+                'async fn f() { store.save_run(run, token, "execution.waiting").await; }\n',
+                "event-name strings",
+            ),
+            (
+                "server/src/apps/execution/activation/repositories/scheduling.rs",
+                """let q = "causes->'current_wait'->>'kind' IS DISTINCT FROM 'settle'";\n""",
+                "causes->'current_wait'->>'kind'",
+            ),
+            (
+                "server/src/apps/execution/services/input_ledger.rs",
+                "fn closing(w: WaitKind) -> bool { w == WaitKind::Settle }\n",
+                "WaitKind::Settle",
+            ),
+        ]:
+            with self.subTest(path=path):
+                bad_tree = Tree()
+                self.addCleanup(bad_tree.cleanup)
+                bad_tree.write(path, bad)
+                errors = static_checks.check_run_fsm_guards(bad_tree.root)
+                self.assertTrue(any(expected in err for err in errors), errors)
+
+
+class TaskWaitEntryTests(unittest.TestCase):
+    """#2098: the harness enters a Task Wait only through `RunEvent::EnterTaskWait`."""
+
+    AGENT = "crates/aidash-harness/src/agent.rs"
+
+    def tree(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        return tree
+
+    def test_rejects_direct_constructions(self):
+        for snippet in (
+            # The shorthand of the former wake path.
+            "fn f() {\n    run.state = RunState::Waiting(Box::new(WaitingState::TaskWait { wake_at, cursor, resume }));\n}\n",
+            # Nested braces and calls inside the fields.
+            textwrap.dedent(
+                """\
+                fn f() {
+                    run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+                        wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
+                        cursor: run.recovery.thread_event_cursor.unwrap_or(0),
+                        resume: ResumeState::ToolCall(Box::new(State { x: "}" }.clone())),
+                    }));
+                }
+                """
+            ),
+            # A returned value, and functional update syntax.
+            "fn f() -> RunState {\n    RunState::Waiting(Box::new(WaitingState::TaskWait { cursor: 2, ..previous }))\n}\n",
+        ):
+            with self.subTest(snippet=snippet):
+                tree = self.tree()
+                tree.write(self.AGENT, snippet)
+                errors = static_checks.check_task_wait_entry(tree.root)
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn(f"{self.AGENT}:2:", errors[0])
+                self.assertIn("RunEvent::EnterTaskWait", errors[0])
+
+    def test_rejects_names_that_hide_a_construction(self):
+        for snippet in (
+            "use aidash_domain::run_state::WaitingState::TaskWait;\n",
+            "use aidash_domain::{Run, WaitingState::{Human, TaskWait}};\n",
+            "use aidash_domain::WaitingState::*;\n",
+            "use aidash_domain::{Run, WaitingState as Parked};\n",
+            "type Parked = aidash_domain::WaitingState;\n",
+        ):
+            with self.subTest(snippet=snippet):
+                tree = self.tree()
+                tree.write(
+                    self.AGENT,
+                    snippet + "fn f() { Box::new(TaskWait { wake_at, cursor, resume }); }\n",
+                )
+                errors = static_checks.check_task_wait_entry(tree.root)
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn(f"{self.AGENT}:1:", errors[0])
+        tree = self.tree()
+        tree.write(
+            self.AGENT,
+            "use aidash_domain::{Run, WaitingState};\nuse aidash_domain::run_state::WaitingState::Human;\n",
+        )
+        self.assertEqual(static_checks.check_task_wait_entry(tree.root), [])
+
+    def test_allows_patterns_comments_tests_and_the_state_machine(self):
+        tree = self.tree()
+        tree.write(
+            self.AGENT,
+            textwrap.dedent(
+                """\
+                fn wake(waiting: WaitingState, state: &RunState) {
+                    // WaitingState::TaskWait { wake_at, cursor, resume } is entered via next().
+                    match waiting {
+                        WaitingState::TaskWait { wake_at, cursor, mut resume } => {}
+                        WaitingState::TaskWait { resume, .. } if resume.is_tool() => {}
+                        WaitingState::TaskWait { wake_at, cursor, resume }
+                        | WaitingState::Timer { wake_at, cursor, resume } => {}
+                        _ => {}
+                    }
+                    let waiting = matches!(state, RunState::Waiting(w) if matches!(w.as_ref(), WaitingState::TaskWait { .. }));
+                    let WaitingState::TaskWait { wake_at, .. } = waiting else { return };
+                    if let WaitingState::TaskWait { wake_at, cursor, resume } = waiting {}
+                    let entry = TaskWaitEntry { wake_at, cursor, resume, cause: TaskWaitCause::NextPage };
+                }
+                #[cfg(test)]
+                mod tests {
+                    fn fixture() { let _ = WaitingState::TaskWait { wake_at, cursor, resume }; }
+                }
+                """
+            ),
+        )
+        for test_file in (
+            "crates/aidash-harness/src/agent/tests.rs",
+            "crates/aidash-harness/src/agent/tests/unassigned.rs",
+            "crates/aidash-harness/src/agent/page_image_tests.rs",
+            # The domain's state machine is where a Task Wait is built.
+            "crates/aidash-domain/src/run_state/machine.rs",
+        ):
+            tree.write(test_file, "fn f() { let _ = WaitingState::TaskWait { wake_at, cursor, resume }; }\n")
+        self.assertEqual(static_checks.check_task_wait_entry(tree.root), [])
 
 
 class WaitResolverTests(unittest.TestCase):

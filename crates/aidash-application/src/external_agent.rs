@@ -51,10 +51,6 @@ pub use jobs::{
 };
 pub(crate) use jobs::{reconcile, runner_acknowledgement};
 
-/// The save that starts a Run's wait after a delegation used up the allowance. The
-/// same transaction makes the Run share the outage of the account (ADR 0252).
-pub const ALLOWANCE_WAIT_EVENT: &str = "execution.waiting_for_external_agent_allowance";
-
 /// Where the receipt says why the Run no longer waits for the allowance.
 pub const ALLOWANCE_RESUME_REASON: &str = "allowance_resume_reason";
 

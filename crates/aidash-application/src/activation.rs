@@ -3,9 +3,7 @@ use crate::{Result, ports::activation::*};
 use aidash_domain::{
 	FailureTarget, Run, RunControl, RunState, WaitingState,
 	activation::{Envelope, QuarantineReason},
-	run_state::{
-		ApprovalRef, LEASE_RECOVERY_LIMIT, PersistedCapability, RawRun, StateRequirements,
-	},
+	run_state::{LEASE_RECOVERY_LIMIT, PersistedCapability, RawRun, StateRequirements},
 };
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
@@ -63,59 +61,105 @@ pub async fn due(
 	if m.control == RunControl::Cancelled {
 		return Ok(Some(now));
 	}
-	let Ok((state, recovery)) = aidash_domain::run_state::decode(m.phase, raw.pending.clone())
+	let Ok((state, recovery, tenant_deletion)) =
+		aidash_domain::run_state::decode_with_deletion(m.phase, raw.pending.clone())
 	else {
 		return Ok(Some(now));
 	};
-	let due = match &state {
-		RunState::Waiting(wait) => {
-			if let WaitingState::TaskWait {
+	let slot = aidash_domain::run_state::RunSlot {
+		state,
+		recovery,
+		control: m.control,
+		control_revision: m.control_revision,
+		control_source: m.control_source,
+		causes: m.causes.clone(),
+		tenant_deletion,
+		active_intervention: None,
+		step: m.step,
+		observed_input_seq: m.observed_input_seq,
+		lease_owner: m.lease_owner,
+	};
+	let scheduling = slot.scheduling();
+	let due = match scheduling {
+		aidash_domain::run_state::SchedulingContract::CardWriter { .. }
+		| aidash_domain::run_state::SchedulingContract::None => return Ok(None),
+		aidash_domain::run_state::SchedulingContract::WorkerNow => Some(now),
+		aidash_domain::run_state::SchedulingContract::Deadline { wake_at } => Some(wake_at),
+		aidash_domain::run_state::SchedulingContract::Activation(trigger) => match trigger {
+			aidash_domain::run_state::ActivationTrigger::TaskWait {
 				wake_at,
 				cursor,
-				resume,
-				..
-			} = wait.as_ref()
-			{
-				let observed = resume.wait_input_cursor(m.observed_input_seq, recovery.team_wait);
+				team_wait,
+			} => {
+				let observed = match &slot.state {
+					RunState::Waiting(wait) => match wait.as_ref() {
+						WaitingState::TaskWait { resume, .. } => {
+							resume.wait_input_cursor(m.observed_input_seq, team_wait)
+						}
+						_ => m.observed_input_seq,
+					},
+					_ => m.observed_input_seq,
+				};
 				// A team wait ends only for what can end it (#1418 decision 4): moving the
 				// read cursor past other events never schedules the Run again.
-				let watched = recovery.watched_tasks();
-				let input = if watched.is_some() {
-					scope.team_input_after(m.id, observed).await?
-				} else {
-					scope.input_after(m.id, observed).await?
-				};
-				if input {
+				let filter = aidash_domain::WaitFilter::from_recovery(&slot.recovery);
+				if slot.recovery.wait_continuation.is_some()
+					|| scope.input_after(m.id, observed, filter.inputs()).await?
+				{
 					Some(now)
 				} else if !m.is_local(node) {
-					Some((*wake_at).min(m.updated_at + recovery.home_poll.delay()))
+					Some(wake_at.min(m.updated_at + slot.recovery.home_poll.delay()))
 				} else {
-					let event = if let Some(tasks) = watched {
-						scope.team_event_after(m.id, *cursor, &tasks).await?
-					} else {
-						scope.thread_event_after(m.id, *cursor).await?
-					};
-					Some(event.unwrap_or(*wake_at).min(*wake_at))
+					let event = scope.next_wait_event(m.id, cursor, &filter).await?;
+					Some(event.unwrap_or(wake_at).min(wake_at))
 				}
-			} else if let WaitingState::Operation {
+			}
+			aidash_domain::run_state::ActivationTrigger::Operation {
 				operation_id,
-				resume,
 				wake_at,
-			} = wait.as_ref()
-			{
-				if scope.input_after(m.id, resume.included_input_seq).await?
-					|| scope.operation_finished(m.id, *operation_id).await?
+			} => {
+				let included = match &slot.state {
+					RunState::Waiting(wait) => match wait.as_ref() {
+						WaitingState::Operation { resume, .. } => resume.included_input_seq,
+						_ => m.observed_input_seq,
+					},
+					_ => m.observed_input_seq,
+				};
+				if scope
+					.input_after(
+						m.id,
+						included,
+						aidash_domain::run_input::InputWakeFilter::Any,
+					)
+					.await? || scope.operation_finished(m.id, operation_id).await?
 				{
 					Some(now)
 				} else {
-					Some(*wake_at)
+					Some(wake_at)
 				}
-			} else if let WaitingState::ExternalAgentAllowance { resets_at, resume } = wait.as_ref()
-			{
-				if scope.input_after(m.id, resume.included_input_seq).await? {
+			}
+			aidash_domain::run_state::ActivationTrigger::ExternalAgentAllowance { resets_at } => {
+				let (included, operation) = match &slot.state {
+					RunState::Waiting(wait) => match wait.as_ref() {
+						WaitingState::ExternalAgentAllowance { resume, .. } => (
+							resume.included_input_seq,
+							crate::external_agent::allowance_operation(resume),
+						),
+						_ => (m.observed_input_seq, None),
+					},
+					_ => (m.observed_input_seq, None),
+				};
+				if scope
+					.input_after(
+						m.id,
+						included,
+						aidash_domain::run_input::InputWakeFilter::Any,
+					)
+					.await?
+				{
 					Some(now)
 				} else {
-					let released = match crate::external_agent::allowance_operation(resume) {
+					let released = match operation {
 						Some(operation) => {
 							scope
 								.external_agent_allowance_released(m.id, operation)
@@ -127,69 +171,94 @@ pub async fn due(
 						// The shared outage of the account decides, and it can know a
 						// later reset than this Run's own refusal did.
 						Some(released) => released.then_some(now),
-						None => *resets_at,
+						None => resets_at,
 					}
 				}
-			} else if let WaitingState::ProfileHold {
+			}
+			aidash_domain::run_state::ActivationTrigger::ProfileHold {
 				hold_id,
 				hold_generation,
-				..
-			} = wait.as_ref()
-			{
+			} => {
 				// The Run's own subscription decides, never a clock: polling would
 				// send the turn again while the hold is still open.
 				scope
-					.profile_hold_resolved(m.id, *hold_id, *hold_generation)
+					.profile_hold_resolved(m.id, hold_id, hold_generation)
 					.await?
 					.then_some(now)
-			} else if let Some(id) = wait.request_id() {
-				if raw.context["binding_snapshot"]["remote"] == true {
-					// Home journals the answer. Poll it through the authorized worker
-					// step after releasing this local scheduling transaction.
-					Some(m.updated_at + recovery.home_poll.delay())
-				} else if scope.human_answered(id).await? {
-					Some(now)
-				} else {
-					wait.deadline()
-				}
-			} else if let WaitingState::Approval {
-				approval: ApprovalRef::Capability { approval_id },
-				..
-			} = wait.as_ref()
-			{
-				match scope.approval(*approval_id).await? {
-					Some(Approval { state, expires_at }) if state == "pending" => expires_at,
-					// Only the Run asks the Home whether its person answered an outbound read of a
-					// Run executing for that Home, so it wakes to ask, as for a person's answer
-					// there, and never at once: nothing on this Node decides the record.
-					Some(Approval { state, .. })
-						if state == crate::capabilities::approvals::AWAITING_HOME =>
-					{
-						Some(m.updated_at + recovery.home_poll.delay())
-					}
-					_ => Some(now),
-				}
-			} else if m.is_local(node) && matches!(wait.as_ref(), WaitingState::Dependencies { .. })
-			{
-				if scope.dependencies_ready(m.task_id).await? {
-					Some(now)
-				} else {
-					wait.deadline()
-				}
-			} else {
-				wait.deadline()
 			}
-		}
-		_ => Some(now),
+			aidash_domain::run_state::ActivationTrigger::HumanRequest {
+				request_id,
+				answer_by,
+			} => {
+				if raw.context["binding_snapshot"]["remote"] == true {
+					Some(m.updated_at + slot.recovery.home_poll.delay())
+				} else if scope.human_answered(request_id).await? {
+					Some(now)
+				} else {
+					answer_by
+				}
+			}
+			aidash_domain::run_state::ActivationTrigger::Reconciliation { request_id } => {
+				if raw.context["binding_snapshot"]["remote"] == true {
+					Some(m.updated_at + slot.recovery.home_poll.delay())
+				} else if scope.human_answered(request_id).await? {
+					Some(now)
+				} else {
+					None
+				}
+			}
+			aidash_domain::run_state::ActivationTrigger::Approval {
+				request_id: Some(request_id),
+				expires_at,
+				..
+			} => {
+				if raw.context["binding_snapshot"]["remote"] == true {
+					Some(m.updated_at + slot.recovery.home_poll.delay())
+				} else if scope.human_answered(request_id).await? {
+					Some(now)
+				} else {
+					expires_at
+				}
+			}
+			aidash_domain::run_state::ActivationTrigger::Approval {
+				approval_id: Some(approval_id),
+				..
+			} => match scope.approval(approval_id).await? {
+				Some(Approval { state, expires_at }) if state == "pending" => expires_at,
+				Some(Approval { state, .. })
+					if state == crate::capabilities::approvals::AWAITING_HOME =>
+				{
+					Some(m.updated_at + slot.recovery.home_poll.delay())
+				}
+				_ => Some(now),
+			},
+			aidash_domain::run_state::ActivationTrigger::Approval { .. } => Some(now),
+			aidash_domain::run_state::ActivationTrigger::Dependencies { wake_at } => {
+				if m.is_local(node) {
+					if scope.dependencies_ready(m.task_id).await? {
+						Some(now)
+					} else {
+						Some(wake_at)
+					}
+				} else {
+					Some(wake_at)
+				}
+			}
+		},
 	};
-	let due = if raw.decode().is_err() && !state.failure_delivery() {
+	let due = if raw.decode().is_err() && !slot.state.failure_delivery() {
 		Some(now)
 	} else {
 		due
 	};
-	let retry_at = recovery.retry.map(|r| r.at).filter(|d| *d > now);
+	let retry_at = slot
+		.recovery
+		.retry
+		.as_ref()
+		.map(|r| r.at)
+		.filter(|d| *d > now);
 	let mut due = due.map(|d| retry_at.map_or(d, |r| d.max(r)));
-	if let (Some(at), Some(wait)) = (due, recovery.placement) {
+	if let (Some(at), Some(wait)) = (due, slot.recovery.placement) {
 		let at = at.max(wait.due());
 		due = Some(
 			if at <= now && !scope.placement_turn(m.id, wait.space, now).await? {
@@ -281,9 +350,15 @@ async fn lease_pass(
 				future_wait = true;
 				continue;
 			}
-			if aidash_domain::run_state::decode(m.phase, raw.pending.clone())
-				.is_ok_and(|(s, _)| s.failure_delivery())
-			{
+			if aidash_domain::run_state::decode(m.phase, raw.pending.clone()).is_ok_and(|(s, _)| {
+				matches!(
+					aidash_domain::run_state::contracts::derive_lifecycle(&s, m.control),
+					aidash_domain::run_state::ExecutionLifecycle::Ending(
+						aidash_domain::run_state::EndingState::FailureDelivery { .. }
+							| aidash_domain::run_state::EndingState::SettleWait { .. }
+					)
+				)
+			}) {
 				continue;
 			}
 			let decoded = if unmet.is_empty() {

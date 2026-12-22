@@ -5,6 +5,7 @@ mod admission;
 mod deadlock;
 pub(crate) use admission::PendingStarts;
 use admission::continue_pending;
+pub(crate) use deadlock::build_card_liveness_wait_graph as card_liveness_wait_graph;
 #[path = "work_queues/deliveries.rs"]
 pub(crate) mod deliveries;
 #[path = "work_queues/expert.rs"]
@@ -13,6 +14,8 @@ pub(crate) mod expert;
 mod files;
 #[path = "work_queues/judge.rs"]
 pub(crate) mod judge;
+#[path = "work_queues/migrate.rs"]
+pub(crate) mod migrate;
 #[path = "work_queues/outbox.rs"]
 pub(crate) mod outbox;
 #[path = "work_queues/pilot.rs"]
@@ -49,7 +52,7 @@ use aidash_domain::topology::journal::{
 	Refusal as JournalRefusal, Route,
 };
 use aidash_domain::{
-	Run, Task, TaskStatus,
+	Run, Task, TaskStatus, TeamActionOutcome, ToolOutcome, WorkReturnOutcome,
 	budgets::Gate,
 	deliverable::Completion,
 	external_agent::{
@@ -612,6 +615,21 @@ pub(super) fn record_progress_reply(
 	}
 }
 
+/// A Migration releases every seat but keeps its open Asks and the files it
+/// received. Once the seat binds again, both are its new Task's: a Run that
+/// ends with an Ask open waits for the reply instead of counting as finished,
+/// and it reads the files its predecessor read.
+fn rebind_carried_seat(prog: &mut ItemExecutionProgress, name: &str, task: Uuid) {
+	for ask in prog
+		.open_requests
+		.iter_mut()
+		.filter(|ask| ask.asker == name)
+	{
+		ask.asker_task = task;
+	}
+	requeue_seat_files(prog, name);
+}
+
 pub(super) fn replace_progress_participant(
 	prog: &mut ItemExecutionProgress,
 	old: Option<ItemSource>,
@@ -623,11 +641,7 @@ pub(super) fn replace_progress_participant(
 	}
 	prog.participant_start
 		.insert(name.into(), prog.next_seq + 1);
-	if let Some(mut replay) = prog.delivered_files.remove(name) {
-		let pending = prog.files.entry(name.into()).or_default();
-		replay.append(pending);
-		*pending = replay;
-	}
+	requeue_seat_files(prog, name);
 	prog.participant_outputs.remove(name);
 	prog.output_sources.remove(name);
 	prog.readings.retain(|r| r.participant != name);
@@ -1726,11 +1740,11 @@ pub(crate) async fn enqueue(
 		"enqueued": added.len(),
 		"dispatched": dispatched.len(),
 		"child_tasks": dispatched,
-		"team_wait": is_final,
 	});
-	if is_final {
-		response["wait_seconds"] = json!(3600);
-	}
+	ToolOutcome::TeamAction(TeamActionOutcome::Enqueued {
+		final_wave: is_final,
+	})
+	.write_receipt(&mut response);
 	Ok(response)
 }
 
@@ -2414,6 +2428,23 @@ pub(crate) fn deliver_pending_item_work<'a>(
 	)))
 }
 
+/// Whether `run` still makes its first reading on its own (ADR 0211). Its
+/// readers are released together, in the transaction that commits the last
+/// reading; the Run that commits it drops its page list only at its next save.
+pub(super) fn reads_alone(team: &Saved, run: &Run) -> bool {
+	run.context.is_independent_reading()
+		&& !team
+			.runtime
+			.queues
+			.values()
+			.flat_map(|queue| queue.executions.values())
+			.any(|exec| {
+				exec.participants
+					.iter()
+					.any(|(who, seat)| seat.run == Some(run.id) && !readings::waiting(exec, who))
+			})
+}
+
 async fn deliver_pending_item_work_inner(
 	access: &mut Access,
 	f: &Federation,
@@ -2547,6 +2578,16 @@ async fn deliver_pending_item_work_inner(
 			)
 			.await?;
 			files::flush(
+				&f.store,
+				access.tx.native_mut(),
+				state,
+				queue_name,
+				item_id,
+				&recipient,
+				run_id,
+			)
+			.await?;
+			migrate::deliver_carried(
 				&f.store,
 				access.tx.native_mut(),
 				state,
@@ -2786,6 +2827,8 @@ async fn deliver_pending_item_work_inner(
 			queue_rt.update_progress(item_id, |prog| {
 				if has_existing {
 					replace_progress_participant(prog, old_source, &recipient);
+				} else {
+					rebind_carried_seat(prog, &recipient, child_task_id);
 				}
 				if push_deferred {
 					prog.deferred_notices.push(notice);
@@ -2820,6 +2863,16 @@ async fn deliver_pending_item_work_inner(
 				started.insert(recipient.clone());
 			}
 			files::flush(
+				&f.store,
+				access.tx.native_mut(),
+				state,
+				queue_name,
+				item_id,
+				&recipient,
+				run_id,
+			)
+			.await?;
+			migrate::deliver_carried(
 				&f.store,
 				access.tx.native_mut(),
 				state,
@@ -3227,6 +3280,7 @@ fn reset_attempt_progress(prog: &mut ItemExecutionProgress, corrected: bool) {
 	prog.readings.clear();
 	prog.participant_start.clear();
 	prog.deferred_notices.clear();
+	prog.carried_texts.clear();
 	prog.open_requests.clear();
 	if !corrected {
 		prog.pending_notices.clear();
@@ -3234,14 +3288,28 @@ fn reset_attempt_progress(prog: &mut ItemExecutionProgress, corrected: bool) {
 	}
 	prog.held_outside = Default::default();
 	prog.links.clear();
-	// A fresh Run cannot read exchanges delivered to the previous Run.
-	for (name, mut replay) in std::mem::take(&mut prog.delivered_files) {
-		let pending = prog.files.entry(name).or_default();
+	requeue_delivered_files(prog);
+	prog.pending_cross_queue = None;
+	prog.last_exit_participant = None;
+}
+
+/// A fresh Run cannot read exchanges delivered to the previous Run, so queue
+/// them again ahead of any still undelivered.
+fn requeue_delivered_files(prog: &mut ItemExecutionProgress) {
+	for name in prog.delivered_files.keys().cloned().collect::<Vec<_>>() {
+		requeue_seat_files(prog, &name);
+	}
+}
+
+/// The same for the one seat a new Run takes. A seat that finished and starts
+/// no Run keeps its files as delivered: queued again, they would wait for a
+/// reader that never comes and hold the queue open.
+fn requeue_seat_files(prog: &mut ItemExecutionProgress, name: &str) {
+	if let Some(mut replay) = prog.delivered_files.remove(name) {
+		let pending = prog.files.entry(name.to_owned()).or_default();
 		replay.append(pending);
 		*pending = replay;
 	}
-	prog.pending_cross_queue = None;
-	prog.last_exit_participant = None;
 }
 
 fn reset_progress_for_capacity_return(prog: &mut ItemExecutionProgress) {
@@ -3935,6 +4003,7 @@ async fn after_item_failed_in_tx(
 		queue_rt.update_progress(item_id, |prog| {
 			prog.open_requests.clear();
 			prog.pending_notices.clear();
+			prog.carried_texts.clear();
 			prog.held_outside = Default::default();
 			prog.initial_work = None;
 			if !prog.history.iter().any(|e| e.operation == "fail") {
@@ -4416,14 +4485,71 @@ async fn participate_in_item_inner(
 			}
 			deliver_pending_item_work(access, f, state, run, &queue_name, &item_id).await?;
 		}
-		return Ok(json!(receipt));
+		return Ok(ToolOutcome::IndependentReading(receipt).receipt());
+	}
+	if matches!(op, "topology_request" | "conductor_ask") {
+		// An item Participant's request goes through the Subnode Journal under
+		// its item attempt and the Card Writer, like a member's (ADR 0240 §1).
+		// The intake also decides what a Card under an older contract does.
+		let card = super::requests::card_of_team(&mut **access.tx, root).await?;
+		let (attempt, item_task, source) = {
+			let queue = state
+				.runtime
+				.queues
+				.get(&queue_name)
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::HandoffProvenanceDenied,
+				))?;
+			let row = queue
+				.state
+				.items
+				.get(&item_id)
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::HandoffProvenanceDenied,
+				))?;
+			let (attempt, item_task) = (
+				row.attempts,
+				row.child_task_id.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::HandoffProvenanceDenied,
+				))?,
+			);
+			let source = queue
+				.executions
+				.get(&item_id)
+				.and_then(|execution| execution.participants.get(who))
+				.and_then(ItemParticipant::source)
+				.ok_or(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::HandoffProvenanceDenied,
+				))?;
+			(attempt, item_task, source)
+		};
+		return super::requests::intake::participant_request(
+			access,
+			f,
+			state,
+			super::requests::intake::Intake {
+				run,
+				card,
+				plan_root: (card != root).then_some(card),
+				who,
+				item: Some(super::requests::intake::ItemSeat {
+					scope: aidash_domain::conductor_request::ItemScope {
+						queue: queue_name.clone(),
+						item: item_id.clone(),
+						attempt,
+					},
+					source,
+					item_task,
+				}),
+				op,
+				input,
+				key,
+			},
+		)
+		.await;
 	}
 	let text = input
-		.get(if op == "topology_request" {
-			"reason"
-		} else {
-			"content"
-		})
+		.get("content")
 		.and_then(Value::as_str)
 		.filter(|s| !s.trim().is_empty())
 		.ok_or_else(|| Error::Invalid("A non-empty message is required.".into()))?;
@@ -4445,7 +4571,8 @@ async fn participate_in_item_inner(
 		&& let Some(question) = input.get("question").filter(|value| !value.is_null())
 	{
 		let mut output = super::nodes::reply(access, run, question, text, None).await?;
-		output["team_wait"] = json!(true);
+		ToolOutcome::TeamAction(TeamActionOutcome::NodeQuestionAnswered).write_receipt(&mut output);
+		output["status"] = json!("returned");
 		journal_item_participant_updated(
 			&f.store,
 			&mut **access.tx,
@@ -4464,32 +4591,6 @@ async fn participate_in_item_inner(
 	let pinned_doc = pinned_document_for_task(state, run.task_id).clone();
 	let all_queue_members = queued_member_ids(&state.runtime);
 	let item_members = queue_members_in_doc(&pinned_doc, &queue_name).unwrap_or_default();
-
-	if op == "topology_request" {
-		if let Some(conductor) = state.runtime.conductor {
-			let msg = format!(
-				"Topology Request from {who} in Work Queue {:?} item {:?}: {text}",
-				queue_name, item_id
-			);
-			notify_run_caused(
-				&f.store,
-				access.tx.native_mut(),
-				conductor,
-				&msg,
-				format!(
-					"{}wq-topo-req:{key}",
-					aidash_domain::run_input::TEAM_NOTICE_PREFIX
-				),
-				state.cause(),
-			)
-			.await?;
-		}
-		return Ok(json!({
-			"status": "requested",
-			"team_wait": true,
-			"wait_seconds": 3600,
-		}));
-	}
 
 	// A link belongs to one execution, even when two items name the same Thread.
 	let threads_to_link: Vec<String> = {
@@ -4796,12 +4897,9 @@ async fn participate_in_item_inner(
 				None
 			};
 			deliver_pending_item_work(access, f, state, run, &queue_name, &item_id).await?;
-			let mut out = json!({
-				"status": "asked",
-				"request_id": req_id,
-				"team_wait": true,
-				"wait_seconds": 3600,
-			});
+			let mut out = ToolOutcome::TeamAction(TeamActionOutcome::Asked).receipt();
+			out["status"] = json!("asked");
+			out["request_id"] = json!(req_id);
 			if let Some(job_id) = drive_job {
 				out["drive_archive"] = json!({"job_id": job_id, "status": "pending"});
 			}
@@ -4819,10 +4917,9 @@ async fn participate_in_item_inner(
 						record_progress_output(prog, origin, who, text.to_owned());
 					});
 				}
-				return Ok(json!({
-					"status": "continued",
-					"team_wait": false,
-				}));
+				let mut out = ToolOutcome::WorkReturn(WorkReturnOutcome::Continued).receipt();
+				out["status"] = json!("continued");
+				return Ok(out);
 			}
 
 			let req_id = input
@@ -4983,11 +5080,10 @@ async fn participate_in_item_inner(
 				None
 			};
 			deliver_pending_item_work(access, f, state, run, &queue_name, &item_id).await?;
-			let mut out = json!({
-				"status": "returned",
-				"team_wait": !more,
-				"wait_seconds": 3600,
-			});
+			// A Participant that still holds requests goes on at once (ADR 0240
+			// defect #7); only one with nothing left parks on its team.
+			let mut out = ToolOutcome::WorkReturn(WorkReturnOutcome::returned(more)).receipt();
+			out["status"] = json!("returned");
 			if let Some(job_id) = drive_job {
 				out["drive_archive"] = json!({"job_id": job_id, "status": "pending"});
 			}
@@ -5269,11 +5365,9 @@ async fn participate_in_item_inner(
 				None
 			};
 			deliver_pending_item_work(access, f, state, run, &queue_name, &item_id).await?;
-			let mut out = json!({
-				"status": "passed",
-				"team_wait": true,
-				"wait_seconds": 3600,
-			});
+			let mut out =
+				ToolOutcome::TeamAction(TeamActionOutcome::Passed { holds_more: false }).receipt();
+			out["status"] = json!("passed");
 			if let Some(job_id) = drive_job {
 				out["drive_archive"] = json!({"job_id": job_id, "status": "pending"});
 			}
@@ -5346,10 +5440,9 @@ async fn participate_in_item_inner(
 					.ok_or(Error::Forbidden)?;
 			}
 			deliver_pending_item_work(access, f, state, run, &queue_name, &item_id).await?;
-			Ok(json!({
-				"status": "noted",
-				"team_wait": false,
-			}))
+			let mut out = ToolOutcome::TeamAction(TeamActionOutcome::Noted).receipt();
+			out["status"] = json!("noted");
+			Ok(out)
 		}
 		_ => Err(Error::Forbidden),
 	}
@@ -5364,7 +5457,7 @@ pub(super) async fn answer_external_item_request(
 	who: &str,
 	target: &teams::ExternalItemTarget,
 	text: &str,
-) -> Result<Value> {
+) -> Result<(Value, WorkReturnOutcome)> {
 	let id = &target.request_id;
 	let doc = state
 		.runtime
@@ -5416,15 +5509,15 @@ pub(super) async fn answer_external_item_request(
 	deliver_pending_item_work(access, f, state, run, &target.queue, &target.item).await?;
 	let more = !state.runtime.work.held_requests(who).is_empty()
 		|| holds_external_item_request(&state.runtime, who);
-	Ok(reply_result(id, more))
+	let outcome = WorkReturnOutcome::returned(more);
+	Ok((reply_result(id, outcome), outcome))
 }
 
-fn reply_result(request_id: &str, more: bool) -> Value {
-	let mut output =
-		json!({"status":"returned", "sent":true, "request_id":request_id, "team_wait":!more});
-	if !more {
-		output["wait_seconds"] = json!(3600);
-	}
+fn reply_result(request_id: &str, outcome: WorkReturnOutcome) -> Value {
+	let mut output = ToolOutcome::WorkReturn(outcome).receipt();
+	output["status"] = json!("returned");
+	output["sent"] = json!(true);
+	output["request_id"] = json!(request_id);
 	output
 }
 
@@ -8249,6 +8342,33 @@ pub(super) async fn notify_run_caused(
 	)
 	.await?;
 	Ok(())
+}
+
+/// [`notify_run_caused`] for a text that `producer` wrote. The receiver's
+/// access is rechecked along that Run (ADR 0221).
+pub(super) async fn relay_run_text(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	run_id: Uuid,
+	content: &str,
+	key: String,
+	producer: Uuid,
+	cause: Option<(i64, &str, Uuid)>,
+) -> Result<()> {
+	let receiver = RunInput::inbox_receiver(&mut **tx, run_id).await?;
+	if crate::apps::execution::services::input_ledger::closing(&receiver) {
+		return Ok(());
+	}
+	deliver_notice_in(
+		store,
+		&mut **tx,
+		run_id,
+		content,
+		key,
+		Some(producer),
+		cause,
+	)
+	.await
 }
 
 /// The Thread where a system notice for `run` must live so the Run can read

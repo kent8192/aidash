@@ -601,6 +601,37 @@ fn judgment_reservation_survives_replay_and_fences_a_late_verdict() {
 }
 
 #[test]
+fn legacy_topology_requests_and_proposals_replay_without_opening_requests() {
+	let (state, mut events) = setup(0);
+	let task_a = state.members["a"].task;
+	let legacy = [
+		json!({"routed":{"topology_requested":{
+			"from":"a","message":Uuid::from_u128(5),"reason":"Add a reviewer"
+		}}}),
+		json!({"routed":{"plan_proposed":{
+			"from":"a","proposal":Uuid::from_u128(6),"reason":"Split the work"
+		}}}),
+	];
+	for change in &legacy {
+		let mut event = stored(&events, change.clone());
+		event.sender_task = Some(task_a);
+		events.push(event);
+	}
+	let replayed = fold(&events).unwrap();
+	assert!(replayed.conductor_requests.is_empty());
+	assert!(!replayed.has_outstanding_conductor_requests());
+	assert_eq!(replayed.finished(), state.finished());
+	// Rewriting the stored rows adds no key, so older readers still parse them.
+	for (event, change) in events[events.len() - legacy.len()..].iter().zip(&legacy) {
+		assert_eq!(&serde_json::to_value(&event.change).unwrap(), change);
+	}
+	let snapshot = serde_json::to_value(&replayed).unwrap();
+	assert!(snapshot.get("conductor_requests").is_none(), "{snapshot}");
+	let restored: State = serde_json::from_value(snapshot.clone()).unwrap();
+	assert_eq!(serde_json::to_value(&restored).unwrap(), snapshot);
+}
+
+#[test]
 fn profile_hold_events_do_not_cancel_healthy_siblings_and_fence_stale_releases() {
 	let (mut state, mut events) = setup(2);
 	let ext_worker = Uuid::from_u128(911);

@@ -465,6 +465,12 @@ pub trait ToolOperations: Send + Sync {
 	) -> Result<HumanRequest> {
 		Err(crate::Error::Forbidden)
 	}
+	/// Ask a person what became of tool call `call`, whose answer was lost.
+	async fn ask_lost_call(&self, _call: &str, _prompt: &str, _key: &str) -> Result<HumanRequest> {
+		Err(crate::Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::CapabilityUnapproved,
+		))
+	}
 	async fn memory_query(
 		&self,
 		_key: &str,

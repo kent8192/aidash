@@ -143,13 +143,18 @@ impl ExecutionRecoveryStore for Scope {
 		self.trace.lock().unwrap().push("recover");
 		Ok(Some(self.run.clone()))
 	}
-	async fn save(&self, run: &Run, _: Uuid, event: &str) -> Result<()> {
+	async fn save(
+		&self,
+		run: &Run,
+		_: Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+	) -> Result<()> {
 		assert!(
 			self.outage || self.lease_lost,
 			"authority failures must pause"
 		);
 		assert_eq!(run.recovery.lease_recoveries, 0);
-		assert_eq!(event, "execution.retrying");
+		assert_eq!(event, aidash_domain::run_state::RunEventKind::Retrying);
 		self.trace.lock().unwrap().push("save");
 		Ok(())
 	}
@@ -171,7 +176,10 @@ impl ExecutionRecoveryStore for Scope {
 			reason.ends_with(": an authority check refused this step"),
 			"{reason}"
 		);
-		assert_eq!(event.event(), "execution.authorization_blocked");
+		assert_eq!(
+			event.event(),
+			aidash_domain::run_state::RunEventKind::AuthorizationBlocked
+		);
 		self.trace.lock().unwrap().push("pause");
 		Ok(())
 	}

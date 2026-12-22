@@ -19,7 +19,8 @@ use reinhardt::query::{
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const PAGES_QUEUE: &str = "pages";
-const MET_JSON: &str = r#"{"verdict":"met","reason":"The work satisfied its criteria."}"#;
+pub(super) const MET_JSON: &str =
+	r#"{"verdict":"met","reason":"The work satisfied its criteria."}"#;
 
 // ---------------------------------------------------------------------------
 // Topologies and deterministic provider routing
@@ -124,7 +125,7 @@ fn message_text_content(content: &Value) -> String {
 		.join("\n")
 }
 
-fn extract_messages(body: &Value) -> (String, String) {
+pub(super) fn extract_messages(body: &Value) -> (String, String) {
 	let mut all = Vec::new();
 	let mut last_user = String::new();
 	for msg in body["messages"].as_array().into_iter().flatten() {
@@ -154,7 +155,7 @@ fn prompt_id<'a>(text: &'a str, marker: &str) -> Option<&'a str> {
 	(!id.is_empty()).then_some(id)
 }
 
-fn item_id_from_text(text: &str) -> Option<String> {
+pub(super) fn item_id_from_text(text: &str) -> Option<String> {
 	prompt_id(text, "Item ID: ").map(str::to_owned)
 }
 
@@ -165,7 +166,7 @@ fn judge_item_id(last_user_text: &str) -> Option<String> {
 	(!queue.is_empty() && !item_id.is_empty()).then(|| item_id.to_owned())
 }
 
-fn participant_from_text(text: &str, participants: &[String]) -> Option<String> {
+pub(super) fn participant_from_text(text: &str, participants: &[String]) -> Option<String> {
 	let own = prompt_id(text, "Participant ID: ");
 	participants
 		.iter()
@@ -197,7 +198,7 @@ fn router_recognizes_embedded_task_descriptions_without_matching_prefixes() {
 	assert_eq!(item_id_from_text(&item).as_deref(), Some("page-2"));
 }
 
-fn tool_names(body: &Value) -> Vec<String> {
+pub(super) fn tool_names(body: &Value) -> Vec<String> {
 	body["tools"]
 		.as_array()
 		.into_iter()
@@ -1286,9 +1287,14 @@ async fn inbound_ask_into_queue_and_invalid_queue_operations_are_rejected(
 // 3. Outside expert holding multiple concurrent item asks + explicit request_id
 // ---------------------------------------------------------------------------
 
+// With Conductor Requests on (ADR 0240) a `work_return` that leaves another
+// held ask (`more == true`) still continues the expert instead of waiting.
 #[rstest::rstest]
+#[case::before_conductor_requests(false)]
+#[case::with_conductor_requests(true)]
 #[tokio::test]
 async fn outside_expert_holding_multiple_item_asks_rejects_ambiguous_return_and_routes_by_request_id(
+	#[case] conductor_requests: bool,
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
@@ -1358,6 +1364,10 @@ async fn outside_expert_holding_multiple_item_asks_rejects_ambiguous_return_and_
 
 	let shared = Arc::new(Mutex::new(plan));
 	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	scenario
+		.runtime
+		.store
+		.set_conductor_requests(conductor_requests);
 	install_router(&scenario, shared.clone());
 
 	let parked_card = tick_until_card(&scenario, "both items asked expert", 300, |c| {

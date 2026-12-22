@@ -1,5 +1,7 @@
 #[path = "subnode_journal/compatibility.rs"]
 mod compatibility;
+#[path = "subnode_journal/conductor_requests.rs"]
+mod conductor_requests;
 #[path = "subnode_journal/model.rs"]
 mod model;
 
@@ -18,7 +20,9 @@ fn command(state: &State, change: Change) -> Command {
 			Route::Asked { from, .. }
 			| Route::Passed { from, .. }
 			| Route::Answered { from, .. }
-			| Route::PlanProposed { from, .. },
+			| Route::PlanProposed { from, .. }
+			| Route::TopologyRequested { from, .. }
+			| Route::ConductorAsked { from, .. },
 		) => Some(from),
 		Change::Enqueued { waiter, .. } => waiter.as_ref(),
 		_ => None,
@@ -1080,6 +1084,7 @@ fn proposal(text: &str) -> Change {
 		from: "a".into(),
 		proposal: Uuid::new_v4(),
 		reason: text.into(),
+		request_id: None,
 	})
 }
 
