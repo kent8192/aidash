@@ -289,7 +289,17 @@ impl RunInput {
 			.map_err(FrameworkError::from)?
 			.pop()
 		{
-			let has_media = match previous.message_id {
+			let mut stored = previous.message_id;
+			// The delivery proof reads this ID, so a row that lost it proves nothing until
+			// the same message is bound to it again.
+			if stored.is_none()
+				&& previous.content == content
+				&& let Publication::Team(message) = publication
+			{
+				Self::bind_message(tx, run_id, key, message).await?;
+				stored = Some(message);
+			}
+			let has_media = match stored {
 				Some(message) => {
 					crate::apps::workspaces::models::ChannelAttachment::has_media_in(tx, message)
 						.await?
