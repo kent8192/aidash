@@ -61,7 +61,6 @@ pub trait MappingAccess: Send {
 }
 #[async_trait]
 pub trait MappingRepository: Send + Sync {
-	type Access: MappingAccess;
 	fn deployment(&self) -> &DeploymentId;
 	fn with_write<'o>(
 		&'o self,
@@ -85,18 +84,36 @@ pub trait MappingRepository: Send + Sync {
 		subject: &str,
 	) -> Result<Option<Mapping>>;
 	async fn credential_subject(&self, mapping: &Mapping) -> Result<Option<String>>;
-	async fn begin_access(
-		&self,
-		mapping: &Mapping,
-		subject: &str,
+	fn with_access<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		mapping: Mapping,
+		subject: String,
 		exclusive: bool,
-	) -> Result<Self::Access>;
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn MappingAccess,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 	/// An authority for a subject of the Tenant's own policy that holds no
 	/// credential: a Node of the same Tenant acting for one of its subjects.
-	async fn begin_subject(
-		&self,
-		tenant: &TenantName,
-		subject: &str,
+	fn with_subject<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		tenant: TenantName,
+		subject: String,
 		exclusive: bool,
-	) -> Result<Self::Access>;
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn MappingAccess,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 }

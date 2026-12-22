@@ -306,7 +306,8 @@ pub(crate) async fn unreferenced_blobs(
 		.collect()
 }
 
-/// Reap only blobs whose object and reference removals already committed.
+/// Reap only blobs whose object and reference removals already committed, or
+/// whose previous durable reclamation claim was interrupted before completion.
 async fn reclaim_unreferenced_blobs(outside: &mut OutsideTx, store: &Store) -> NativeResult<()> {
 	let candidates: Vec<(String, String)> = crate::database::native::query_as(
 		&unreferenced_blobs_query()
@@ -317,14 +318,23 @@ async fn reclaim_unreferenced_blobs(outside: &mut OutsideTx, store: &Store) -> N
 	.columns(&["tenant", "digest"])
 	.fetch_all(store.pool.in_scope(&MAINTENANCE))
 	.await?;
-	for (tenant, digest) in candidates {
-		store
-			.pool
-			.scoped_with(outside, &MAINTENANCE, async |tx| {
-				reclaim_blob(store, tx, &tenant, &digest).await?;
-				Ok(())
-			})
-			.await?;
+	let interrupted: Vec<(String, String)> = crate::database::native::query_as(
+		&Query::select()
+			.columns(["tenant", "digest"].map(Alias::new))
+			.from(Alias::new("core_blobs"))
+			.and_where(Expr::col(Alias::new("reclaiming_token")).is_not_null())
+			.limit(16)
+			.to_string(PostgresQueryBuilder),
+	)
+	.columns(&["tenant", "digest"])
+	.fetch_all(store.pool.in_scope(&MAINTENANCE))
+	.await?;
+	let mut seen = std::collections::BTreeSet::new();
+	for (tenant, digest) in interrupted.into_iter().chain(candidates) {
+		if !seen.insert((tenant.clone(), digest.clone())) {
+			continue;
+		}
+		reclaim_blob(outside, store, &tenant, &digest).await?;
 	}
 	Ok(())
 }
@@ -335,13 +345,57 @@ pub(crate) enum BlobReclamation {
 	Busy,
 }
 
-/// Reclaim an already unreferenced committed blob under the publication lock.
+enum BlobClaim {
+	Claimed { token: Uuid, size: i64 },
+	Retained,
+	Busy,
+}
+
+/// Claim an unreferenced committed blob in TX 1, delete its bytes outside any
+/// database transaction, and remove the catalog row and quota charge in TX 2
+/// (ADR 0234).
 pub(crate) async fn reclaim_blob(
+	outside: &mut OutsideTx,
 	store: &Store,
-	tx: &mut crate::database::native::Transaction,
 	tenant: &str,
 	digest: &str,
 ) -> NativeResult<BlobReclamation> {
+	let claim = store
+		.pool
+		.scoped_with(outside, &MAINTENANCE, async |tx| {
+			claim_blob_for_reclamation(tx, tenant, digest).await
+		})
+		.await?;
+	let BlobClaim::Claimed { token, size } = claim else {
+		return Ok(match claim {
+			BlobClaim::Retained => BlobReclamation::Retained,
+			BlobClaim::Busy => BlobReclamation::Busy,
+			BlobClaim::Claimed { .. } => unreachable!(),
+		});
+	};
+	let parsed = digest
+		.parse()
+		.map_err(|_| crate::Error::Conflict("OBJECT_INTEGRITY".into()))?;
+	store
+		.capabilities
+		.blob_store()
+		.await?
+		.delete(tenant, parsed)
+		.await?;
+	store
+		.pool
+		.scoped_with(outside, &MAINTENANCE, async |tx| {
+			finish_blob_reclamation(tx, tenant, digest, token, size).await
+		})
+		.await?;
+	Ok(BlobReclamation::Reclaimed)
+}
+
+pub(crate) async fn claim_blob_for_reclamation(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	digest: &str,
+) -> NativeResult<BlobClaim> {
 	let lock = format!("core-blob:{tenant}:{digest}");
 	let acquired: bool = crate::database::native::query_scalar(
 		&Query::select()
@@ -354,14 +408,14 @@ pub(crate) async fn reclaim_blob(
 	.scalar_one(&mut **tx)
 	.await?;
 	if !acquired {
-		return Ok(BlobReclamation::Busy);
+		return Ok(BlobClaim::Busy);
 	}
 	// A new logical reference takes a foreign-key key-share lock on this row.
-	// Lock it before checking references and deleting bytes so that publication
-	// cannot commit a reference between the check and physical deletion.
-	let size: Option<i64> = crate::database::native::query_scalar(
+	// Lock it before checking references and persisting the durable claim token
+	// so publication cannot attach a reference after deletion starts.
+	let locked: Option<(i64, Option<Uuid>)> = crate::database::native::query_as(
 		&Query::select()
-			.column(Alias::new("size"))
+			.columns(["size", "reclaiming_token"].map(Alias::new))
 			.from(Alias::new("core_blobs"))
 			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
 			.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(digest)))
@@ -369,9 +423,10 @@ pub(crate) async fn reclaim_blob(
 			.lock_behavior(LockBehavior::SkipLocked)
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(&mut **tx)
+	.columns(&["size", "reclaiming_token"])
+	.fetch_optional(&mut **tx)
 	.await?;
-	let Some(size) = size else {
+	let Some((size, existing_token)) = locked else {
 		// SKIP LOCKED also returns no row when another transaction owns it.
 		let exists: Option<i64> = crate::database::native::query_scalar(
 			&Query::select()
@@ -384,11 +439,14 @@ pub(crate) async fn reclaim_blob(
 		.scalar_optional(&mut **tx)
 		.await?;
 		return Ok(if exists.is_some() {
-			BlobReclamation::Busy
+			BlobClaim::Busy
 		} else {
-			BlobReclamation::Retained
+			BlobClaim::Retained
 		});
 	};
+	if let Some(token) = existing_token {
+		return Ok(BlobClaim::Claimed { token, size });
+	}
 	// Use one snapshot for every owner. A handoff (for example from a
 	// reservation to a part, or an upload to an object) can commit between
 	// two independent reads, leaving both reads apparently empty.
@@ -401,25 +459,43 @@ pub(crate) async fn reclaim_blob(
 	)
 	.scalar_optional(&mut **tx)
 	.await?;
-	if unowned.is_some() {
-		let parsed = digest
-			.parse()
-			.map_err(|_| crate::Error::Conflict("OBJECT_INTEGRITY".into()))?;
-		store
-			.capabilities
-			.blob_store()
-			.await?
-			.delete(tenant, parsed)
-			.await?;
-		crate::database::native::query(
-			&Query::delete()
-				.from_table(Alias::new("core_blobs"))
-				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-				.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(digest)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut **tx)
-		.await?;
+	if unowned.is_none() {
+		return Ok(BlobClaim::Retained);
+	}
+	let token = Uuid::now_v7();
+	crate::database::native::query(
+		&Query::update()
+			.table(Alias::new("core_blobs"))
+			.value(Alias::new("reclaiming_token"), token)
+			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+			.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(digest)))
+			.and_where(Expr::col(Alias::new("reclaiming_token")).is_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **tx)
+	.await?;
+	Ok(BlobClaim::Claimed { token, size })
+}
+
+pub(crate) async fn finish_blob_reclamation(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	digest: &str,
+	token: Uuid,
+	size: i64,
+) -> NativeResult<()> {
+	let deleted = crate::database::native::query(
+		&Query::delete()
+			.from_table(Alias::new("core_blobs"))
+			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+			.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(digest)))
+			.and_where(Expr::col(Alias::new("reclaiming_token")).eq(Expr::value(token)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **tx)
+	.await?
+	.rows_affected();
+	if deleted == 1 {
 		super::capability_objects::lock_tenant_quota(tx, tenant).await?;
 		crate::database::native::query(
 			&Query::update()
@@ -433,9 +509,8 @@ pub(crate) async fn reclaim_blob(
 		)
 		.execute(&mut **tx)
 		.await?;
-		return Ok(BlobReclamation::Reclaimed);
 	}
-	Ok(BlobReclamation::Retained)
+	Ok(())
 }
 
 #[async_trait]

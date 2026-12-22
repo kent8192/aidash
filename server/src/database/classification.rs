@@ -377,6 +377,7 @@ pub const TABLES: &[Table] = &[
 	table("identity", "plan_connections", TenantOwned),
 	table("identity", "plan_connection_refresh_claims", TenantOwned),
 	table("identity", "oauth_connections", TenantOwned),
+	table("identity", "oauth_connection_refresh_claims", TenantOwned),
 	table("identity", "remote_connection_calls", TenantOwned),
 	table("identity", "oauth_authorizations", TenantOwned),
 	table("identity", "oauth_dynamic_clients", TenantOwned),
@@ -384,6 +385,7 @@ pub const TABLES: &[Table] = &[
 	named("identity", "provider_authorizations"),
 	table("identity", "provider_credential_bindings", TenantOwned),
 	table("identity", "provider_credentials", TenantOwned),
+	table("identity", "provider_credential_claims", TenantOwned),
 	table("identity", "run_plan_connections", TenantOwned),
 	table("identity", "run_provider_credentials", TenantOwned),
 	table("identity", "tenant_invitations", TenantOwned),
@@ -400,9 +402,11 @@ pub const TABLES: &[Table] = &[
 	audit("identity", "tenant_data_protection_history"),
 	// Tenant Secret metadata (ADR 0051); the values are in the Secret Store
 	table("identity", "tenant_secrets", TenantOwned),
+	table("identity", "tenant_secret_claims", TenantOwned),
 	table("identity", "oauth_clients", TenantOwned),
 	// Saved Site Sign-in metadata (ADR 0164); the values are in the Secret Store
 	table("identity", "site_signins", TenantOwned),
+	table("identity", "site_signin_claims", TenantOwned),
 	table("identity", "connection_scope_ceilings", TenantOwned),
 	// Tenant Deletions outlive purge and are read while the Tenant refuses everyone (ADR 0060)
 	table("identity", "tenant_deletions", DeploymentWide),

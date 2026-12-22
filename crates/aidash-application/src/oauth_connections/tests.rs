@@ -6,11 +6,20 @@ use std::{
 		atomic::{AtomicBool, AtomicUsize, Ordering},
 	},
 };
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::Mutex;
 const TENANT: &str = "brave-otter-k3m9q2xa";
+#[derive(Clone, Default)]
+struct ClaimRow {
+	state: &'static str,
+	generation: i64,
+	owner_token: Option<Uuid>,
+	base_revision: Option<i64>,
+	intent_version: Option<String>,
+}
 #[derive(Clone, Default)]
 struct Data {
 	rows: BTreeMap<Uuid, OAuthConnection>,
+	claims: BTreeMap<Uuid, ClaimRow>,
 }
 #[derive(Default)]
 struct Repo {
@@ -19,35 +28,189 @@ struct Repo {
 	answers: StdMutex<Vec<(String, String)>>,
 	fail_commit: Arc<AtomicBool>,
 }
-struct Lease {
-	guard: OwnedMutexGuard<Data>,
-	data: Data,
-	owner: Owner,
-	fail: Arc<AtomicBool>,
-}
 #[async_trait]
-impl Scope for Lease {
-	async fn list(&mut self) -> Result<Vec<OAuthConnection>> {
+impl Repository for Repo {
+	async fn list(&self, owner: &Owner) -> Result<Vec<OAuthConnection>> {
 		Ok(self
-			.data
+			.rows
+			.lock()
+			.await
 			.rows
 			.values()
-			.filter(|r| r.tenant == self.owner.tenant && r.subject == self.owner.subject)
+			.filter(|r| r.tenant == owner.tenant && r.subject == owner.subject)
 			.cloned()
 			.collect())
 	}
-	async fn save(&mut self, r: &OAuthConnection) -> Result<()> {
-		self.data.rows.insert(r.id, r.clone());
+	async fn find_or_insert_pending(
+		&self,
+		owner: &Owner,
+		resource: &str,
+		candidate: &OAuthConnection,
+	) -> Result<(OAuthConnection, bool)> {
+		let mut data = self.rows.lock().await;
+		if let Some(existing) = data.rows.values().find(|r| {
+			r.tenant == owner.tenant && r.subject == owner.subject && r.resource == resource
+		}) {
+			return Ok((existing.clone(), false));
+		}
+		data.rows.insert(candidate.id, candidate.clone());
+		Ok((candidate.clone(), true))
+	}
+	async fn save_if_revision(
+		&self,
+		owner: &Owner,
+		expected_revision: i64,
+		row: &OAuthConnection,
+	) -> Result<()> {
+		if self.fail_commit.swap(false, Ordering::SeqCst) {
+			return Err(unavailable());
+		}
+		let mut data = self.rows.lock().await;
+		let Some(existing) = data.rows.get(&row.id) else {
+			return Err(Error::Conflict("connection changed while updating".into()));
+		};
+		if existing.tenant != owner.tenant
+			|| existing.subject != owner.subject
+			|| existing.revision != expected_revision
+		{
+			return Err(Error::Conflict("connection changed while updating".into()));
+		}
+		data.rows.insert(row.id, row.clone());
 		Ok(())
 	}
-	async fn save_refresh(&mut self, row: &OAuthConnection) -> Result<()> {
-		let existing = self
-			.data
+	async fn mark_disconnected_and_cancel(
+		&self,
+		owner: &Owner,
+		id: Uuid,
+	) -> Result<OAuthConnection> {
+		let mut data = self.rows.lock().await;
+		let existing = data
+			.rows
+			.get_mut(&id)
+			.filter(|r| r.tenant == owner.tenant && r.subject == owner.subject)
+			.ok_or_else(|| Error::NotFound("OAuth Connection".into()))?;
+		existing.state = ConnectionState::NeedsReconnection;
+		existing.updated_at = Utc::now();
+		existing.revision += 1;
+		Ok(existing.clone())
+	}
+	async fn delete_if_revision(
+		&self,
+		owner: &Owner,
+		id: Uuid,
+		expected_revision: i64,
+	) -> Result<()> {
+		let mut data = self.rows.lock().await;
+		let matches = data.rows.get(&id).is_some_and(|r| {
+			r.tenant == owner.tenant
+				&& r.subject == owner.subject
+				&& r.revision == expected_revision
+		});
+		if !matches {
+			return Err(Error::Conflict(
+				"connection changed while disconnecting".into(),
+			));
+		}
+		data.rows.remove(&id);
+		data.claims.remove(&id);
+		Ok(())
+	}
+	async fn cancel_attempts_and_list(&self, owner: &Owner) -> Result<Vec<OAuthConnection>> {
+		self.list(owner).await
+	}
+	async fn acquire_refresh_claim(
+		&self,
+		owner: &Owner,
+		connection_id: Uuid,
+		expected_revision: i64,
+		_lease_seconds: i64,
+	) -> Result<ClaimOutcome> {
+		let mut data = self.rows.lock().await;
+		let row = data
+			.rows
+			.get(&connection_id)
+			.filter(|r| r.tenant == owner.tenant && r.subject == owner.subject)
+			.ok_or_else(|| Error::Conflict("OAuth Connection not found".into()))?;
+		if row.revision != expected_revision {
+			return Err(Error::Conflict("stale OAuth Connection revision".into()));
+		}
+		let revision = row.revision;
+		let claim = data.claims.entry(connection_id).or_insert(ClaimRow {
+			state: "idle",
+			generation: 1,
+			owner_token: None,
+			base_revision: None,
+			intent_version: None,
+		});
+		match claim.state {
+			"idle" => {
+				claim.generation += 1;
+				let token = Uuid::new_v4();
+				claim.state = "claimed";
+				claim.owner_token = Some(token);
+				claim.base_revision = Some(revision);
+				claim.intent_version = None;
+				Ok(ClaimOutcome::Acquired(RefreshClaim {
+					connection: connection_id,
+					owner_token: token,
+					generation: claim.generation,
+					base_revision: revision,
+				}))
+			}
+			"claimed" | "dispatched" => Ok(ClaimOutcome::Busy),
+			_ => Ok(ClaimOutcome::Uncertain {
+				connection: connection_id,
+				generation: claim.generation,
+				base_revision: claim.base_revision.unwrap_or(revision),
+				intent_version: claim.intent_version.clone(),
+			}),
+		}
+	}
+	async fn mark_refresh_dispatched(
+		&self,
+		_owner: &Owner,
+		claim: RefreshClaim,
+		intent_version: &str,
+	) -> Result<()> {
+		let mut data = self.rows.lock().await;
+		let row = data
+			.claims
+			.get_mut(&claim.connection)
+			.ok_or_else(|| Error::Conflict("OAuth refresh claim lost".into()))?;
+		if row.state != "claimed"
+			|| row.generation != claim.generation
+			|| row.owner_token != Some(claim.owner_token)
+		{
+			return Err(Error::Conflict("OAuth refresh claim lost".into()));
+		}
+		row.state = "dispatched";
+		row.intent_version = Some(intent_version.to_owned());
+		Ok(())
+	}
+	async fn commit_refresh_fenced(
+		&self,
+		owner: &Owner,
+		claim: RefreshClaim,
+		intent_version: &str,
+		row: &OAuthConnection,
+	) -> Result<()> {
+		if self.fail_commit.swap(false, Ordering::SeqCst) {
+			return Err(unavailable());
+		}
+		let mut data = self.rows.lock().await;
+		let valid = data.claims.get(&claim.connection).is_some_and(|c| {
+			c.state == "dispatched"
+				&& c.generation == claim.generation
+				&& c.owner_token == Some(claim.owner_token)
+				&& c.intent_version.as_deref() == Some(intent_version)
+		});
+		if !valid {
+			return Err(Error::Conflict("OAuth refresh claim fenced out".into()));
+		}
+		let existing = data
 			.rows
 			.get_mut(&row.id)
-			.filter(|existing| {
-				existing.tenant == self.owner.tenant && existing.subject == self.owner.subject
-			})
+			.filter(|existing| existing.tenant == owner.tenant && existing.subject == owner.subject)
 			.ok_or(Error::Forbidden)?;
 		existing.state = row.state;
 		existing.pinned_version.clone_from(&row.pinned_version);
@@ -55,34 +218,90 @@ impl Scope for Lease {
 		existing.access_expires_at = row.access_expires_at;
 		existing.updated_at = row.updated_at;
 		existing.revision = row.revision;
-		Ok(())
-	}
-	async fn delete(&mut self, id: Uuid) -> Result<()> {
-		self.data.rows.remove(&id);
-		Ok(())
-	}
-	async fn cancel_attempts(&mut self, _: Option<&str>) -> Result<()> {
-		Ok(())
-	}
-	async fn commit(mut self: Box<Self>) -> Result<()> {
-		if self.fail.swap(false, Ordering::SeqCst) {
-			return Err(unavailable());
+		if let Some(c) = data.claims.get_mut(&claim.connection) {
+			c.state = "idle";
+			c.owner_token = None;
+			c.base_revision = None;
+			c.intent_version = None;
 		}
-		*self.guard = self.data.clone();
 		Ok(())
 	}
-}
-#[async_trait]
-impl Repository for Repo {
-	async fn begin(&self, owner: &Owner) -> Result<Box<dyn Scope>> {
-		let guard = self.rows.clone().lock_owned().await;
-		let data = guard.clone();
-		Ok(Box::new(Lease {
-			guard,
-			data,
-			owner: owner.clone(),
-			fail: self.fail_commit.clone(),
-		}))
+	async fn release_refresh_claim(
+		&self,
+		_owner: &Owner,
+		claim: RefreshClaim,
+		intent_version: Option<&str>,
+	) -> Result<()> {
+		let mut data = self.rows.lock().await;
+		if let Some(c) = data.claims.get_mut(&claim.connection)
+			&& c.generation == claim.generation
+			&& c.owner_token == Some(claim.owner_token)
+			&& c.intent_version.as_deref() == intent_version
+		{
+			c.state = "idle";
+			c.owner_token = None;
+			c.base_revision = None;
+			c.intent_version = None;
+		}
+		Ok(())
+	}
+	async fn mark_refresh_uncertain(
+		&self,
+		_owner: &Owner,
+		claim: RefreshClaim,
+		intent_version: &str,
+	) -> Result<()> {
+		let mut data = self.rows.lock().await;
+		if let Some(c) = data.claims.get_mut(&claim.connection)
+			&& c.state == "dispatched"
+			&& c.generation == claim.generation
+			&& c.owner_token == Some(claim.owner_token)
+			&& c.intent_version.as_deref() == Some(intent_version)
+		{
+			c.state = "uncertain";
+			c.owner_token = None;
+		}
+		Ok(())
+	}
+	async fn resolve_uncertain_refresh(
+		&self,
+		owner: &Owner,
+		connection_id: Uuid,
+		expected_generation: i64,
+		updated: Option<&OAuthConnection>,
+	) -> Result<()> {
+		let mut data = self.rows.lock().await;
+		let valid = data
+			.claims
+			.get(&connection_id)
+			.is_some_and(|c| c.state == "uncertain" && c.generation == expected_generation);
+		if !valid {
+			return Err(Error::Conflict(
+				"OAuth refresh claim changed while recovering".into(),
+			));
+		}
+		if let Some(row) = updated {
+			let existing = data
+				.rows
+				.get_mut(&row.id)
+				.filter(|existing| {
+					existing.tenant == owner.tenant && existing.subject == owner.subject
+				})
+				.ok_or(Error::Forbidden)?;
+			existing.state = row.state;
+			existing.pinned_version.clone_from(&row.pinned_version);
+			existing.scopes.clone_from(&row.scopes);
+			existing.access_expires_at = row.access_expires_at;
+			existing.updated_at = row.updated_at;
+			existing.revision = row.revision;
+		}
+		if let Some(c) = data.claims.get_mut(&connection_id) {
+			c.state = "idle";
+			c.owner_token = None;
+			c.base_revision = None;
+			c.intent_version = None;
+		}
+		Ok(())
 	}
 	async fn prune_candidates(
 		&self,

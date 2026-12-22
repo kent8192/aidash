@@ -170,6 +170,22 @@ impl OperationReconciliationRepository for Repository {
 			},
 		)
 	}
+	async fn check_external_agent_claude_gateway(
+		&self,
+		outside: &mut crate::OutsideTx,
+		operation: Uuid,
+		_tenant: &str,
+		_subject: &str,
+	) -> Result<()> {
+		outside.assert_current_task("check_external_agent_claude_gateway");
+		assert_eq!(operation, Uuid::from_u128(1));
+		let trace = self.0.lock().unwrap();
+		match &trace.claude_gateway {
+			Some(Ok(_)) => Ok(()),
+			Some(Err(error)) => Err(Error::Invalid(error.to_string())),
+			None => Ok(()),
+		}
+	}
 	async fn snapshot(&self, id: Uuid) -> Result<Snapshot> {
 		assert_eq!(id, Uuid::from_u128(1));
 		self.call("snapshot")?;
@@ -385,9 +401,21 @@ impl OperationReconciliationScope for Scope {
 		trace.permissions_asked.push(request);
 		Ok(trace.permission_verdict)
 	}
-	async fn external_agent_claude_gateway(
+	async fn external_agent_claude_gateway_target(
+		&mut self,
+	) -> Result<Option<crate::ports::capabilities::reconciliation::ExternalAgentGatewayTarget>> {
+		Ok(Some(
+			crate::ports::capabilities::reconciliation::ExternalAgentGatewayTarget {
+				tenant: "acme".into(),
+				subject: "alice".into(),
+				timeout_seconds: 600,
+			},
+		))
+	}
+	async fn external_agent_claude_gateway_token(
 		&mut self,
 		operation: Uuid,
+		_target: &crate::ports::capabilities::reconciliation::ExternalAgentGatewayTarget,
 	) -> Result<Option<crate::external_agent::ExternalAgentGateway>> {
 		assert_eq!(operation, Uuid::from_u128(1));
 		self.repository.call("external_agent_claude_gateway")?;

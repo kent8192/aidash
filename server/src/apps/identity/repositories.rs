@@ -75,6 +75,26 @@ impl AuthorizationScope for PolicyTransaction<'_> {
 	}
 }
 
+pub(crate) async fn replace_policy_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	expected_revision: i64,
+	bundle: &PolicyBundle,
+	actor: &str,
+) -> crate::Result<i64> {
+	let document = serde_json::to_value(bundle)?;
+	// Nothing has locked the policy yet, so this replacement waits for its
+	// row as an Authority Change. A first policy has no running work to wait for.
+	if expected_revision != 0 {
+		match AuthorizationBundle::lock_frozen(tx, tenant, true).await {
+			// `replace` answers a missing policy as it always has.
+			Ok(_) | Err(crate::Error::NotFound(_)) => {}
+			Err(error) => return Err(error),
+		}
+	}
+	AuthorizationBundle::replace(tx, tenant, expected_revision, document, actor, None).await
+}
+
 #[async_trait]
 impl AuthorizationTransaction for PolicyTransaction<'_> {
 	async fn replace(
@@ -84,20 +104,7 @@ impl AuthorizationTransaction for PolicyTransaction<'_> {
 		bundle: &PolicyBundle,
 		actor: &str,
 	) -> Result<i64> {
-		let document = serde_json::to_value(bundle).map_err(crate::Error::from)?;
-		// Nothing has locked the policy yet, so this replacement waits for its
-		// row as an Authority Change. A first policy has no running work to wait for.
-		if expected_revision != 0 {
-			match AuthorizationBundle::lock_frozen(self.0, tenant, true).await {
-				// `replace` answers a missing policy as it always has.
-				Ok(_) | Err(crate::Error::NotFound(_)) => {}
-				Err(error) => return Err(error.into()),
-			}
-		}
-		Ok(
-			AuthorizationBundle::replace(self.0, tenant, expected_revision, document, actor, None)
-				.await?,
-		)
+		Ok(replace_policy_in(self.0, tenant, expected_revision, bundle, actor).await?)
 	}
 }
 

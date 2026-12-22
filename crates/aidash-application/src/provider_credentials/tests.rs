@@ -1,7 +1,7 @@
 use super::testing::{KeyMaterialWritePort as _, NoExchange};
 use super::*;
 use std::collections::BTreeMap;
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::Mutex;
 #[derive(Clone, Default)]
 struct Data {
 	commit_failure: bool,
@@ -11,23 +11,145 @@ struct Data {
 }
 #[derive(Clone, Default)]
 struct Repo(Arc<Mutex<Data>>, Arc<std::sync::atomic::AtomicBool>);
-struct Lease {
-	guard: OwnedMutexGuard<Data>,
-	data: Data,
-	tenant: String,
-	commit_failure: Arc<std::sync::atomic::AtomicBool>,
-}
 #[async_trait]
 impl Repository for Repo {
-	async fn begin(&self, tenant: &str) -> Result<Box<dyn Scope>> {
-		let guard = self.0.clone().lock_owned().await;
-		let data = guard.clone();
-		Ok(Box::new(Lease {
-			guard,
-			data,
-			tenant: tenant.into(),
-			commit_failure: self.1.clone(),
+	async fn get(&self, tenant: &str, id: Uuid) -> Result<ProviderCredential> {
+		self.0
+			.lock()
+			.await
+			.rows
+			.get(&id)
+			.filter(|r| r.tenant == tenant)
+			.cloned()
+			.ok_or_else(|| Error::NotFound("Provider Credential".into()))
+	}
+	async fn list(
+		&self,
+		tenant: &str,
+		offset: usize,
+		limit: usize,
+	) -> Result<Vec<ProviderCredential>> {
+		Ok(self
+			.0
+			.lock()
+			.await
+			.rows
+			.values()
+			.filter(|r| r.tenant == tenant)
+			.skip(offset)
+			.take(limit)
+			.cloned()
+			.collect())
+	}
+	async fn count(&self, tenant: &str) -> Result<usize> {
+		Ok(self
+			.0
+			.lock()
+			.await
+			.rows
+			.values()
+			.filter(|r| r.tenant == tenant && r.state != State::Deleted)
+			.count())
+	}
+	async fn bindings(&self, tenant: &str) -> Result<Vec<Binding>> {
+		Ok(self
+			.0
+			.lock()
+			.await
+			.bindings
+			.values()
+			.filter(|b| b.tenant == tenant)
+			.cloned()
+			.collect())
+	}
+	async fn acquire_claim(&self, _tenant: &str, _lease_seconds: i64) -> Result<ClaimOutcome> {
+		Ok(ClaimOutcome::Acquired(Claim {
+			owner_token: Uuid::new_v4(),
+			generation: 1,
 		}))
+	}
+	async fn release_claim(&self, _tenant: &str, _claim: Claim) -> Result<()> {
+		Ok(())
+	}
+	async fn get_fenced(
+		&self,
+		tenant: &str,
+		_claim: Claim,
+		id: Uuid,
+	) -> Result<ProviderCredential> {
+		self.get(tenant, id).await
+	}
+	async fn bindings_fenced(&self, tenant: &str, _claim: Claim) -> Result<Vec<Binding>> {
+		self.bindings(tenant).await
+	}
+	async fn insert_fenced(
+		&self,
+		tenant: &str,
+		_claim: Claim,
+		max_per_tenant: usize,
+		row: &ProviderCredential,
+	) -> Result<()> {
+		let mut data = self.0.lock().await;
+		let count = data
+			.rows
+			.values()
+			.filter(|r| r.tenant == tenant && r.state != State::Deleted)
+			.count();
+		if count >= max_per_tenant {
+			return Err(Error::Conflict("Provider Credential quota reached".into()));
+		}
+		assert!(!data.rows.contains_key(&row.id));
+		data.rows.insert(row.id, row.clone());
+		Ok(())
+	}
+	async fn save_fenced(
+		&self,
+		tenant: &str,
+		_claim: Claim,
+		expected_revision: i64,
+		row: &ProviderCredential,
+		event: &str,
+		_actor: &str,
+	) -> Result<()> {
+		assert_eq!(row.tenant, tenant);
+		let mut data = self.0.lock().await;
+		if data.commit_failure || self.1.load(std::sync::atomic::Ordering::SeqCst) {
+			return Err(Error::Internal("database commit failed".into()));
+		}
+		let existing = data
+			.rows
+			.get(&row.id)
+			.filter(|r| r.tenant == tenant)
+			.ok_or_else(|| Error::NotFound("Provider Credential".into()))?;
+		if existing.revision != expected_revision {
+			return Err(Error::Conflict("stale Provider Credential revision".into()));
+		}
+		data.rows.insert(row.id, row.clone());
+		data.events.push((row.id, event.into(), row.revision));
+		Ok(())
+	}
+	async fn bind_fenced(
+		&self,
+		tenant: &str,
+		_claim: Claim,
+		expected_revision: i64,
+		b: &Binding,
+		_actor: &str,
+	) -> Result<()> {
+		assert_eq!(b.tenant, tenant);
+		let mut data = self.0.lock().await;
+		let current = data
+			.bindings
+			.values()
+			.find(|existing| existing.tenant == tenant && existing.provider == b.provider);
+		if current.map_or(0, |existing| existing.revision) != expected_revision {
+			return Err(Error::Conflict(
+				"stale Provider Credential Binding revision".into(),
+			));
+		}
+		data.bindings
+			.insert(format!("{}:{}", b.tenant, b.provider.id()), b.clone());
+		Ok(())
 	}
 	async fn reconciliation_candidates(
 		&self,
@@ -47,73 +169,6 @@ impl Repository for Repo {
 			.take(limit.clamp(1, RECONCILIATION_BATCH_SIZE))
 			.cloned()
 			.collect())
-	}
-}
-#[async_trait]
-impl Scope for Lease {
-	async fn get(&mut self, id: Uuid) -> Result<ProviderCredential> {
-		self.data
-			.rows
-			.get(&id)
-			.filter(|r| r.tenant == self.tenant)
-			.cloned()
-			.ok_or_else(|| Error::NotFound("Provider Credential".into()))
-	}
-	async fn list(&mut self, offset: usize, limit: usize) -> Result<Vec<ProviderCredential>> {
-		Ok(self
-			.data
-			.rows
-			.values()
-			.filter(|r| r.tenant == self.tenant)
-			.skip(offset)
-			.take(limit)
-			.cloned()
-			.collect())
-	}
-	async fn count(&mut self) -> Result<usize> {
-		Ok(self
-			.data
-			.rows
-			.values()
-			.filter(|r| r.tenant == self.tenant && r.state != State::Deleted)
-			.count())
-	}
-	async fn insert(&mut self, row: &ProviderCredential) -> Result<()> {
-		assert!(!self.data.rows.contains_key(&row.id));
-		self.data.rows.insert(row.id, row.clone());
-		Ok(())
-	}
-	async fn save(&mut self, row: &ProviderCredential, event: &str, _: &str) -> Result<()> {
-		assert_eq!(row.tenant, self.tenant);
-		self.data.rows.insert(row.id, row.clone());
-		self.data.events.push((row.id, event.into(), row.revision));
-		Ok(())
-	}
-	async fn bindings(&mut self) -> Result<Vec<Binding>> {
-		Ok(self
-			.data
-			.bindings
-			.values()
-			.filter(|b| b.tenant == self.tenant)
-			.cloned()
-			.collect())
-	}
-	async fn bind(&mut self, b: &Binding, _: &str) -> Result<()> {
-		self.data
-			.bindings
-			.insert(format!("{}:{}", b.tenant, b.provider.id()), b.clone());
-		Ok(())
-	}
-	async fn commit(mut self: Box<Self>) -> Result<()> {
-		if self.guard.commit_failure
-			|| self
-				.commit_failure
-				.load(std::sync::atomic::Ordering::SeqCst)
-		{
-			return Err(Error::Internal("database commit failed".into()));
-		}
-		*self.guard = self.data.clone();
-		Ok(())
 	}
 }
 #[derive(Clone, Default)]

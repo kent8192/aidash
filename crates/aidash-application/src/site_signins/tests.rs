@@ -5,41 +5,98 @@ use std::sync::Mutex;
 #[derive(Clone, Default)]
 struct Memory {
 	rows: Arc<Mutex<Vec<SiteSignin>>>,
+	claims: Arc<Mutex<BTreeMap<(String, String), (i64, Option<Uuid>)>>>,
 	// resource -> version number -> value
 	values: Arc<Mutex<BTreeMap<String, BTreeMap<u32, String>>>>,
 }
-struct Rows(Memory, String, String);
-#[async_trait]
-impl Scope for Rows {
-	async fn list(&mut self) -> Result<Vec<SiteSignin>> {
-		Ok(self
-			.0
-			.rows
-			.lock()
-			.unwrap()
-			.iter()
-			.filter(|r| r.tenant == self.1 && r.subject == self.2)
-			.cloned()
-			.collect())
-	}
-	async fn upsert(&mut self, row: &SiteSignin) -> Result<()> {
-		let mut rows = self.0.rows.lock().unwrap();
-		rows.retain(|r| r.id != row.id);
-		rows.push(row.clone());
-		Ok(())
-	}
-	async fn remove(&mut self, id: Uuid) -> Result<()> {
-		self.0.rows.lock().unwrap().retain(|r| r.id != id);
-		Ok(())
-	}
-	async fn commit(self: Box<Self>) -> Result<()> {
-		Ok(())
+impl Memory {
+	fn check_claim(&self, tenant: &str, subject: &str, claim: Claim) -> Result<()> {
+		let claims = self.claims.lock().unwrap();
+		match claims.get(&(tenant.into(), subject.into())) {
+			Some((generation, Some(token)))
+				if *generation == claim.generation && *token == claim.owner_token =>
+			{
+				Ok(())
+			}
+			_ => Err(Error::Conflict("Saved Site Sign-in claim lost".into())),
+		}
 	}
 }
 #[async_trait]
 impl Repository for Memory {
-	async fn begin(&self, tenant: &str, subject: &str) -> Result<Box<dyn Scope>> {
-		Ok(Box::new(Rows(self.clone(), tenant.into(), subject.into())))
+	async fn list(&self, tenant: &str, subject: &str) -> Result<Vec<SiteSignin>> {
+		Ok(self
+			.rows
+			.lock()
+			.unwrap()
+			.iter()
+			.filter(|r| r.tenant == tenant && r.subject == subject)
+			.cloned()
+			.collect())
+	}
+	async fn acquire_claim(
+		&self,
+		tenant: &str,
+		subject: &str,
+		_lease_seconds: i64,
+	) -> Result<ClaimOutcome> {
+		let mut claims = self.claims.lock().unwrap();
+		let entry = claims
+			.entry((tenant.into(), subject.into()))
+			.or_insert((0, None));
+		if entry.1.is_some() {
+			return Ok(ClaimOutcome::Busy);
+		}
+		entry.0 += 1;
+		let token = Uuid::new_v4();
+		entry.1 = Some(token);
+		Ok(ClaimOutcome::Acquired(Claim {
+			owner_token: token,
+			generation: entry.0,
+		}))
+	}
+	async fn release_claim(&self, tenant: &str, subject: &str, claim: Claim) -> Result<()> {
+		let mut claims = self.claims.lock().unwrap();
+		if let Some(entry) = claims.get_mut(&(tenant.into(), subject.into()))
+			&& entry.0 == claim.generation
+			&& entry.1 == Some(claim.owner_token)
+		{
+			entry.1 = None;
+		}
+		Ok(())
+	}
+	async fn list_fenced(
+		&self,
+		tenant: &str,
+		subject: &str,
+		claim: Claim,
+	) -> Result<Vec<SiteSignin>> {
+		self.check_claim(tenant, subject, claim)?;
+		self.list(tenant, subject).await
+	}
+	async fn upsert_fenced(
+		&self,
+		tenant: &str,
+		subject: &str,
+		claim: Claim,
+		row: &SiteSignin,
+	) -> Result<()> {
+		self.check_claim(tenant, subject, claim)?;
+		let mut rows = self.rows.lock().unwrap();
+		rows.retain(|r| r.id != row.id);
+		rows.push(row.clone());
+		Ok(())
+	}
+	async fn remove_fenced(
+		&self,
+		tenant: &str,
+		subject: &str,
+		claim: Claim,
+		id: Uuid,
+	) -> Result<()> {
+		self.check_claim(tenant, subject, claim)?;
+		self.rows.lock().unwrap().retain(|r| r.id != id);
+		Ok(())
 	}
 	async fn subjects(&self, tenant: &str) -> Result<Vec<String>> {
 		let mut subjects: Vec<_> = self

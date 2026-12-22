@@ -1,4 +1,5 @@
 //! Account state and recovery keep native ORM transactions and original Subject leases.
+use crate::apps::identity::oidc::BrowserOrigin;
 use crate::database::native::Pool;
 use crate::{
 	apps::{
@@ -21,7 +22,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-pub(crate) struct Repository(pub(crate) Federation);
+pub(crate) struct Repository(pub(crate) Federation, pub(crate) Option<BrowserOrigin>);
 
 /// External Identities and sessions are Deployment-wide, so these ports work
 /// in the no-Tenant scope; a personal Tenant is provisioned in its own scope.
@@ -95,6 +96,7 @@ impl aidash_application::ports::authorization::dashboard::LoginAccounts for Logi
 }
 struct Recovery {
 	federation: Federation,
+	origin: Option<BrowserOrigin>,
 }
 
 /// Status recovery follows one External Identity's Runs into every Tenant.
@@ -181,6 +183,7 @@ impl Accounts for Repository {
 	async fn recovery(&self) -> Result<Box<dyn StatusRecovery>> {
 		Ok(Box::new(Recovery {
 			federation: self.0.clone(),
+			origin: self.1.clone(),
 		}))
 	}
 }
@@ -391,10 +394,14 @@ impl StatusRecovery for Recovery {
 		output.value.map_err(Into::into)
 	}
 	async fn restore(&mut self, identity: Uuid, started: DateTime<Utc>) -> Result<()> {
+		let origin = self.origin.as_ref();
 		self.federation
 			.store
 			.pool
 			.atomic(&TenancyScope::NoTenant, async |tx| {
+				if let Some(origin) = origin {
+					origin.require_deployment_administrator(tx, true).await?;
+				}
 				DashboardIdentity::restore(tx, identity, started).await
 			})
 			.await

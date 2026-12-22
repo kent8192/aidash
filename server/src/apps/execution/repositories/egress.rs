@@ -553,14 +553,12 @@ impl ServiceSecrets {
 		Ok((route, secret))
 	}
 
-	async fn connection_material(
+	async fn connection_owner(
 		&self,
 		tx: &mut Transaction,
 		scope: &ScopeId,
 		run: Uuid,
-		resource: &str,
-		definition: &ExternalService,
-	) -> Result<(Option<secrecy::SecretString>, Option<SecretRoute>)> {
+	) -> Result<aidash_application::oauth_connections::Owner> {
 		// Use the admission transaction for Run and grant reads. Concurrent
 		// admissions must not wait for another slot in the execution pool.
 		use crate::apps::identity::models::{AuthorizationBundle, AuthorizationExecution};
@@ -583,10 +581,19 @@ impl ServiceSecrets {
 		) {
 			return Err(Error::Forbidden);
 		}
-		let owner = aidash_application::oauth_connections::Owner {
+		Ok(aidash_application::oauth_connections::Owner {
 			tenant: scope.tenant.clone(),
 			subject: grant.root_subject,
-		};
+		})
+	}
+
+	async fn connection_material(
+		&self,
+		scope: &ScopeId,
+		owner: &aidash_application::oauth_connections::Owner,
+		resource: &str,
+		definition: &ExternalService,
+	) -> Result<(Option<secrecy::SecretString>, Option<SecretRoute>)> {
 		let oauth = self
 			.store
 			.oauth_connections
@@ -608,13 +615,13 @@ impl ServiceSecrets {
 			};
 			return Ok((
 				None,
-				Some(oauth.brokered_route(&owner, resource, call).await?),
+				Some(oauth.brokered_route(owner, resource, call).await?),
 			));
 		}
 		Ok((
 			Some(
 				oauth
-					.space_bearer(&owner, resource, scope.scratch_space)
+					.space_bearer(owner, resource, scope.scratch_space)
 					.await?
 					.access_token,
 			),
@@ -676,8 +683,118 @@ impl ServiceSecrets {
 		let run = scope.run_id.ok_or(Error::Forbidden)?;
 		let store = &self.store;
 		let tenant = TenancyScope::tenant(&scope.id.tenant)?;
+		enum AdmitPlan {
+			Refused(ServiceRefusal),
+			Ready {
+				entry: Box<Entry>,
+				definition: ExternalService,
+				destination: aidash_domain::keyless::Destination,
+				oauth_owner: Option<aidash_application::oauth_connections::Owner>,
+			},
+		}
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 			async |outside| {
+				let plan = store
+					.pool
+					.scoped_with(outside, &tenant, async |tx| {
+						if revoked(tx, &scope.id.tenant, run).await? {
+							return Err(Error::Forbidden);
+						}
+						let services = space_services(tx, &scope.id).await?;
+						let refusal = |code, available| {
+							Ok(AdmitPlan::Refused(ServiceRefusal { code, available }))
+						};
+						if !services.contains(service) {
+							let available = available(tx, &scope.id, &services).await?;
+							return refusal(SERVICE_NOT_AVAILABLE, available);
+						}
+						let entry = match usable_version(
+							tx,
+							&scope.id.tenant,
+							&scope.id.node,
+							service,
+							None,
+						)
+						.await?
+						{
+							Usability::Usable(entry) => entry,
+							Usability::Refused(code) => {
+								let available = available(tx, &scope.id, &services).await?;
+								return refusal(code, available);
+							}
+						};
+						let definition = aidash_domain::egress::definition(&entry)?;
+						if !definition.methods.iter().any(|allowed| allowed == method) {
+							return refusal(SERVICE_METHOD_FORBIDDEN, Vec::new());
+						}
+						let destination = store.keyless.destination(&definition.base_url)?;
+						if destination == aidash_domain::keyless::Destination::Forbidden {
+							return Err(Error::Forbidden);
+						}
+						check_service_limits(store, &definition)?;
+						super::scope_egress::check_budget(
+							tx,
+							scope,
+							definition.limits.map(|limits| (service, limits)),
+						)
+						.await?;
+						let oauth_owner = if !store.server_attaches_secrets()
+							&& definition.oauth_connection.is_some()
+						{
+							Some(self.connection_owner(tx, &scope.id, run).await?)
+						} else {
+							None
+						};
+						Ok(AdmitPlan::Ready {
+							entry,
+							definition,
+							destination,
+							oauth_owner,
+						})
+					})
+					.await?;
+				let AdmitPlan::Ready {
+					entry,
+					definition,
+					destination,
+					oauth_owner,
+				} = plan
+				else {
+					let AdmitPlan::Refused(refusal) = plan else {
+						unreachable!()
+					};
+					return Ok(ExternalAdmission::Refused(refusal));
+				};
+				let key = format!("{service}@{}", entry.version);
+				let (credential, route, secret) = if store.server_attaches_secrets() {
+					(None, None, None)
+				} else if let Some(resource) = &definition.oauth_connection {
+					let owner = oauth_owner.as_ref().ok_or(Error::Forbidden)?;
+					match self
+						.connection_material(&scope.id, owner, resource, &definition)
+						.await
+					{
+						Ok((token, route)) => (token, route, None),
+						// Only a missing, refused or lapsed connection asks the person to
+						// reconnect; a database or broker outage stays an error.
+						Err(Error::Forbidden | Error::NotFound(_)) => {
+							return Ok(ExternalAdmission::Reconnect {
+								resource: resource.clone(),
+							});
+						}
+						Err(Error::Invalid(message))
+							if message == aidash_domain::oauth_connections::CONNECTION_REQUIRED =>
+						{
+							return Ok(ExternalAdmission::Reconnect {
+								resource: resource.clone(),
+							});
+						}
+						Err(error) => return Err(error),
+					}
+				} else {
+					self.material(&scope.id, &key, &definition).await?
+				};
+				let expected_version = entry.version.clone();
 				store
 					.pool
 					.scoped_with(outside, &tenant, async |tx| {
@@ -695,7 +812,7 @@ impl ServiceSecrets {
 							let available = available(tx, &scope.id, &services).await?;
 							return refusal(SERVICE_NOT_AVAILABLE, available);
 						}
-						let entry = match usable_version(
+						let current = match usable_version(
 							tx,
 							&scope.id.tenant,
 							&scope.id.node,
@@ -704,60 +821,25 @@ impl ServiceSecrets {
 						)
 						.await?
 						{
-							Usability::Usable(entry) => *entry,
+							Usability::Usable(entry) => entry,
 							Usability::Refused(code) => {
 								let available = available(tx, &scope.id, &services).await?;
 								return refusal(code, available);
 							}
 						};
-						let definition = aidash_domain::egress::definition(&entry)?;
-						if !definition.methods.iter().any(|allowed| allowed == method) {
-							return refusal(SERVICE_METHOD_FORBIDDEN, Vec::new());
+						if current.version != expected_version {
+							return Err(Error::Conflict(
+								"external service version changed during admission".into(),
+							));
 						}
-						let destination = store.keyless.destination(&definition.base_url)?;
-						if destination == aidash_domain::keyless::Destination::Forbidden {
-							return Err(Error::Forbidden);
-						}
-						check_service_limits(store, &definition)?;
-						// The Space's daily allowance and the service's own daily share are
-						// read in the transaction that writes the request record, before any
-						// secret is attached. A spent budget, or a failed read, rolls back:
-						// no request record is left unfinished and no broker route is minted.
+						// Re-check daily allowance and service share in the transaction
+						// that writes the request record; rolling back leaves no record.
 						super::scope_egress::check_budget(
 							tx,
 							scope,
 							definition.limits.map(|limits| (service, limits)),
 						)
 						.await?;
-						let key = format!("{service}@{}", entry.version);
-						let (credential, route, secret) = if store.server_attaches_secrets() {
-							(None, None, None)
-						} else if let Some(resource) = &definition.oauth_connection {
-							match self
-								.connection_material(tx, &scope.id, run, resource, &definition)
-								.await
-							{
-								Ok((token, route)) => (token, route, None),
-								// Only a missing, refused or lapsed connection asks the person to
-								// reconnect; a database or broker outage stays an error.
-								Err(Error::Forbidden | Error::NotFound(_)) => {
-									return Ok(ExternalAdmission::Reconnect {
-										resource: resource.clone(),
-									});
-								}
-								Err(Error::Invalid(message))
-									if message
-										== aidash_domain::oauth_connections::CONNECTION_REQUIRED =>
-								{
-									return Ok(ExternalAdmission::Reconnect {
-										resource: resource.clone(),
-									});
-								}
-								Err(error) => return Err(error),
-							}
-						} else {
-							self.material(&scope.id, &key, &definition).await?
-						};
 						let id = Uuid::now_v7();
 						let created_at = Utc::now();
 						let expires_at = created_at
@@ -772,7 +854,7 @@ impl ServiceSecrets {
 							.run_id(run)
 							.via("pod".to_owned())
 							.service(service.to_owned())
-							.service_version(Some(entry.version.clone()))
+							.service_version(Some(current.version.clone()))
 							.attachment_deadline(attach.then_some(expires_at))
 							.method(method.to_owned())
 							.path(path.to_owned())
@@ -810,7 +892,7 @@ impl ServiceSecrets {
 								request: id,
 								service: EntityRef {
 									id: service.to_owned(),
-									version: entry.version,
+									version: current.version,
 								},
 							}),
 						})))

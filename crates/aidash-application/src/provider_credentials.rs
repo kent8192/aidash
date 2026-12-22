@@ -186,21 +186,60 @@ pub trait Store: Send + Sync {
 		self.add_version(tenant, resource, value).await
 	}
 }
-/// Every mutating scope serializes one Tenant, including quota and binding races.
-#[async_trait]
-pub trait Scope: Send {
-	async fn get(&mut self, id: Uuid) -> Result<ProviderCredential>;
-	async fn list(&mut self, offset: usize, limit: usize) -> Result<Vec<ProviderCredential>>;
-	async fn count(&mut self) -> Result<usize>;
-	async fn insert(&mut self, value: &ProviderCredential) -> Result<()>;
-	async fn save(&mut self, value: &ProviderCredential, event: &str, actor: &str) -> Result<()>;
-	async fn bindings(&mut self) -> Result<Vec<Binding>>;
-	async fn bind(&mut self, value: &Binding, actor: &str) -> Result<()>;
-	async fn commit(self: Box<Self>) -> Result<()>;
+/// Durable per-Tenant fencing token for Provider Credential mutations and
+/// reconciliation so no DB transaction or advisory lock ever spans validator
+/// or Secret Store I/O (ADR 0234).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Claim {
+	pub owner_token: Uuid,
+	pub generation: i64,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimOutcome {
+	Acquired(Claim),
+	Busy,
+}
+
 #[async_trait]
 pub trait Repository: Send + Sync {
-	async fn begin(&self, tenant: &str) -> Result<Box<dyn Scope>>;
+	async fn get(&self, tenant: &str, id: Uuid) -> Result<ProviderCredential>;
+	async fn list(
+		&self,
+		tenant: &str,
+		offset: usize,
+		limit: usize,
+	) -> Result<Vec<ProviderCredential>>;
+	async fn count(&self, tenant: &str) -> Result<usize>;
+	async fn bindings(&self, tenant: &str) -> Result<Vec<Binding>>;
+	async fn acquire_claim(&self, tenant: &str, lease_seconds: i64) -> Result<ClaimOutcome>;
+	async fn release_claim(&self, tenant: &str, claim: Claim) -> Result<()>;
+	async fn get_fenced(&self, tenant: &str, claim: Claim, id: Uuid) -> Result<ProviderCredential>;
+	async fn bindings_fenced(&self, tenant: &str, claim: Claim) -> Result<Vec<Binding>>;
+	async fn insert_fenced(
+		&self,
+		tenant: &str,
+		claim: Claim,
+		max_per_tenant: usize,
+		value: &ProviderCredential,
+	) -> Result<()>;
+	async fn save_fenced(
+		&self,
+		tenant: &str,
+		claim: Claim,
+		expected_revision: i64,
+		value: &ProviderCredential,
+		event: &str,
+		actor: &str,
+	) -> Result<()>;
+	async fn bind_fenced(
+		&self,
+		tenant: &str,
+		claim: Claim,
+		expected_revision: i64,
+		value: &Binding,
+		actor: &str,
+	) -> Result<()>;
 	/// A bounded UUID keyset page of live metadata and deleted tombstones whose
 	/// private version pin still marks unfinished cleanup. PostgreSQL is the
 	/// cleanup inventory; Secret Manager secrets are never listed.
@@ -210,6 +249,10 @@ pub trait Repository: Send + Sync {
 		limit: usize,
 	) -> Result<Vec<ProviderCredential>>;
 }
+
+const CLAIM_LEASE_SECONDS: i64 = 60;
+const CLAIM_WAIT_ATTEMPTS: usize = 200;
+const CLAIM_WAIT_MS: u64 = 25;
 /// Provider Credentials purged per repository transaction.
 const PURGE_PAGE_SIZE: usize = 50;
 pub struct Service {
@@ -318,6 +361,36 @@ pub struct Reconciliation {
 pub const RECONCILIATION_BATCH_SIZE: usize = 25;
 
 impl Service {
+	async fn with_claim<T>(
+		&self,
+		tenant: &str,
+		work: impl AsyncFnOnce(Claim) -> Result<T>,
+	) -> Result<T> {
+		let mut acquired = None;
+		for _ in 0..CLAIM_WAIT_ATTEMPTS {
+			match self
+				.repository
+				.acquire_claim(tenant, CLAIM_LEASE_SECONDS)
+				.await?
+			{
+				ClaimOutcome::Acquired(claim) => {
+					acquired = Some(claim);
+					break;
+				}
+				ClaimOutcome::Busy => {
+					tokio::time::sleep(std::time::Duration::from_millis(CLAIM_WAIT_MS)).await;
+				}
+			}
+		}
+		let claim = acquired.ok_or_else(|| {
+			Error::Conflict("Provider Credential update is already in progress".into())
+		})?;
+		let result = work(claim).await;
+		if let Err(error) = self.repository.release_claim(tenant, claim).await {
+			tracing::warn!(%error, "Provider Credential claim could not be released");
+		}
+		result
+	}
 	fn validate_key(key: &SecretString) -> Result<()> {
 		if !(8..=4096).contains(&key.expose_secret().len())
 			|| !key.expose_secret().bytes().all(|b| b.is_ascii_graphic())
@@ -413,10 +486,9 @@ impl Service {
 		provider: Provider,
 		target: Target,
 	) -> Result<()> {
-		let mut scope = self.repository.begin(tenant).await?;
 		match target {
 			Target::Connect { .. } => {
-				if scope.count().await? >= self.max_per_tenant {
+				if self.repository.count(tenant).await? >= self.max_per_tenant {
 					return Err(Error::Conflict("Provider Credential quota reached".into()));
 				}
 			}
@@ -424,7 +496,7 @@ impl Service {
 				id,
 				expected_revision,
 			} => {
-				let row = scope.get(id).await?;
+				let row = self.repository.get(tenant, id).await?;
 				row.check_revision(expected_revision)?;
 				row.require_active()?;
 				if row.provider != provider {
@@ -434,7 +506,7 @@ impl Service {
 				}
 			}
 		}
-		scope.commit().await
+		Ok(())
 	}
 	#[allow(clippy::too_many_arguments)]
 	async fn write_new(
@@ -471,51 +543,47 @@ impl Service {
 			revoked_at: None,
 			revision: 1,
 		};
-		let mut scope = self.repository.begin(tenant).await?;
-		if scope.count().await? >= self.max_per_tenant {
-			return Err(Error::Conflict("Provider Credential quota reached".into()));
-		}
-		scope.insert(&row).await?;
-		scope.commit().await?;
-		let validation = match self.validator.validate(provider, &key).await {
-			Ok(v) => v,
-			Err(e) => {
-				let mut scope = self.repository.begin(tenant).await?;
-				row.state = State::Deleted;
-				row.revision += 1;
-				scope
-					.save(&row, "provider_credential.deleted", actor)
-					.await?;
-				scope.commit().await?;
-				return Err(e);
+		self.with_claim(tenant, async |claim| {
+			self.repository
+				.insert_fenced(tenant, claim, self.max_per_tenant, &row)
+				.await?;
+			let validation = match self.validator.validate(provider, &key).await {
+				Ok(v) => v,
+				Err(e) => {
+					row.state = State::Deleted;
+					row.revision += 1;
+					self.repository
+						.save_fenced(tenant, claim, 1, &row, "provider_credential.deleted", actor)
+						.await?;
+					return Err(e);
+				}
+			};
+			self.store.create(tenant, id).await?;
+			let version = self
+				.store
+				.add_version(tenant, &row.secret_resource, &key)
+				.await?;
+			let pending = self.repository.get_fenced(tenant, claim, id).await?;
+			if pending.state != State::Pending {
+				// Reconciliation may win while an external create is in flight.
+				self.store.delete(&row.tenant, &row.secret_resource).await?;
+				return Err(Error::Conflict(
+					"Provider Credential creation expired".into(),
+				));
 			}
-		};
-		self.store.create(tenant, id).await?;
-		let version = self
-			.store
-			.add_version(tenant, &row.secret_resource, &key)
-			.await?;
-		let mut scope = self.repository.begin(tenant).await?;
-		let pending = scope.get(id).await?;
-		if pending.state != State::Pending {
-			// Reconciliation may win while an external create is in flight.
-			self.store.delete(&row.tenant, &row.secret_resource).await?;
-			return Err(Error::Conflict(
-				"Provider Credential creation expired".into(),
-			));
-		}
-		row.pinned_version = Some(version);
-		row.state = State::Active;
-		row.revision += 1;
-		scope
-			.save(&row, "provider_credential.created", actor)
-			.await?;
-		scope.commit().await?;
-		Ok(Validated {
-			provider_credential: row.into(),
-			warnings: validation.warnings,
-			previous_key_settings_url: None,
+			row.pinned_version = Some(version);
+			row.state = State::Active;
+			row.revision += 1;
+			self.repository
+				.save_fenced(tenant, claim, 1, &row, "provider_credential.created", actor)
+				.await?;
+			Ok(Validated {
+				provider_credential: row.into(),
+				warnings: validation.warnings,
+				previous_key_settings_url: None,
+			})
 		})
+		.await
 	}
 	#[allow(clippy::too_many_arguments)]
 	async fn write_rotation(
@@ -529,48 +597,58 @@ impl Service {
 		actor: &str,
 	) -> Result<Validated> {
 		Self::validate_key(&key)?;
-		let mut scope = self.repository.begin(tenant).await?;
-		let mut row = scope.get(id).await?;
-		row.check_revision(expected)?;
-		let old = row.require_active()?.to_owned();
-		let validation = self.validator.validate(row.provider, &key).await?;
-		let version = self
-			.store
-			.add_version(tenant, &row.secret_resource, &key)
-			.await?;
-		let (fingerprint, last4) = self.fingerprint(tenant, &key);
-		let previous_key_settings_url = row
-			.key_digest
-			.as_deref()
-			.filter(|previous| key_digest.as_deref() != Some(*previous))
-			.and_then(|previous| row.provider.key_settings_url(previous));
-		row.pinned_version = Some(version.clone());
-		row.fingerprint = fingerprint;
-		row.last4 = last4;
-		row.key_digest = key_digest;
-		row.key_origin = key_origin;
-		row.rotated_at = Some(Utc::now());
-		row.revision += 1;
-		scope
-			.save(&row, "provider_credential.rotated", actor)
-			.await?;
-		if let Err(error) = scope.commit().await {
-			let _cleanup = self.store.disable(&row.tenant, &version).await;
-			return Err(error);
-		}
-		// The pin and revision are already committed. PostgreSQL's active row
-		// remains the durable inventory for retrying every unpinned version, so
-		// report cleanup separately instead of turning a successful rotation into
-		// an error that the caller cannot safely retry at its original revision.
-		let mut warnings = validation.warnings;
-		if self.store.disable(&row.tenant, &old).await.is_err() {
-			warnings.push(ROTATION_CLEANUP_PENDING.into());
-		}
-		Ok(Validated {
-			provider_credential: row.into(),
-			warnings,
-			previous_key_settings_url,
+		self.with_claim(tenant, async |claim| {
+			let mut row = self.repository.get_fenced(tenant, claim, id).await?;
+			row.check_revision(expected)?;
+			let old = row.require_active()?.to_owned();
+			let validation = self.validator.validate(row.provider, &key).await?;
+			let version = self
+				.store
+				.add_version(tenant, &row.secret_resource, &key)
+				.await?;
+			let (fingerprint, last4) = self.fingerprint(tenant, &key);
+			let previous_key_settings_url = row
+				.key_digest
+				.as_deref()
+				.filter(|previous| key_digest.as_deref() != Some(*previous))
+				.and_then(|previous| row.provider.key_settings_url(previous));
+			row.pinned_version = Some(version.clone());
+			row.fingerprint = fingerprint;
+			row.last4 = last4;
+			row.key_digest = key_digest;
+			row.key_origin = key_origin;
+			row.rotated_at = Some(Utc::now());
+			row.revision += 1;
+			if let Err(error) = self
+				.repository
+				.save_fenced(
+					tenant,
+					claim,
+					expected,
+					&row,
+					"provider_credential.rotated",
+					actor,
+				)
+				.await
+			{
+				let _cleanup = self.store.disable(&row.tenant, &version).await;
+				return Err(error);
+			}
+			// The pin and revision are already committed. PostgreSQL's active row
+			// remains the durable inventory for retrying every unpinned version, so
+			// report cleanup separately instead of turning a successful rotation into
+			// an error that the caller cannot safely retry at its original revision.
+			let mut warnings = validation.warnings;
+			if self.store.disable(&row.tenant, &old).await.is_err() {
+				warnings.push(ROTATION_CLEANUP_PENDING.into());
+			}
+			Ok(Validated {
+				provider_credential: row.into(),
+				warnings,
+				previous_key_settings_url,
+			})
 		})
+		.await
 	}
 	/// Stores Key Material that a person pasted or Host Access supplied, as a
 	/// new Provider Credential or, on `Reconnect`, as its new version (#892).
@@ -605,9 +683,7 @@ impl Service {
 				id,
 				expected_revision,
 			} => {
-				let mut scope = self.repository.begin(tenant).await?;
-				let row = scope.get(id).await?;
-				scope.commit().await?;
+				let row = self.repository.get(tenant, id).await?;
 				if row.provider != provider {
 					return Err(Error::Invalid(
 						"the key's provider does not match the Provider Credential".into(),
@@ -625,20 +701,30 @@ impl Service {
 		expected: i64,
 		actor: &str,
 	) -> Result<Metadata> {
-		let mut scope = self.repository.begin(tenant).await?;
-		let mut row = scope.get(id).await?;
-		row.check_revision(expected)?;
-		row.require_active()?;
-		// Close effective access durably before external effects. A failed commit
-		// leaves both the active pin and its versions usable; a crash afterwards
-		// leaves revoked metadata as the inventory for retrying every disable.
-		row.state = State::Revoked;
-		row.revoked_at = Some(Utc::now());
-		row.revision += 1;
-		scope
-			.save(&row, "provider_credential.revoked", actor)
+		let row = self
+			.with_claim(tenant, async |claim| {
+				let mut row = self.repository.get_fenced(tenant, claim, id).await?;
+				row.check_revision(expected)?;
+				row.require_active()?;
+				// Close effective access durably before external effects. A failed commit
+				// leaves both the active pin and its versions usable; a crash afterwards
+				// leaves revoked metadata as the inventory for retrying every disable.
+				row.state = State::Revoked;
+				row.revoked_at = Some(Utc::now());
+				row.revision += 1;
+				self.repository
+					.save_fenced(
+						tenant,
+						claim,
+						expected,
+						&row,
+						"provider_credential.revoked",
+						actor,
+					)
+					.await?;
+				Ok(row)
+			})
 			.await?;
-		scope.commit().await?;
 		if self.reconcile_candidate(row.clone()).await.is_err() {
 			tracing::warn!("Provider Credential revocation committed; version cleanup is pending");
 		}
@@ -651,31 +737,42 @@ impl Service {
 		expected: i64,
 		actor: &str,
 	) -> Result<Metadata> {
-		let mut scope = self.repository.begin(tenant).await?;
-		let mut row = scope.get(id).await?;
-		row.check_revision(expected)?;
-		if row.state == State::Deleted || row.state == State::Pending {
-			return Err(Error::Conflict(
-				"Provider Credential cannot be deleted in its current state".into(),
-			));
-		}
-		if scope
-			.bindings()
-			.await?
-			.iter()
-			.any(|b| b.provider_credential_id == Some(id))
-		{
-			return Err(Error::Conflict("Provider Credential is bound".into()));
-		}
-		// Deleted is the durable, irreversible intent. Retain the private pin as
-		// a cleanup marker until every external effect has succeeded, so a crash
-		// or partial destruction never leaves apparently usable metadata behind.
-		row.state = State::Deleted;
-		row.revision += 1;
-		scope
-			.save(&row, "provider_credential.deleted", actor)
+		let row = self
+			.with_claim(tenant, async |claim| {
+				let mut row = self.repository.get_fenced(tenant, claim, id).await?;
+				row.check_revision(expected)?;
+				if row.state == State::Deleted || row.state == State::Pending {
+					return Err(Error::Conflict(
+						"Provider Credential cannot be deleted in its current state".into(),
+					));
+				}
+				if self
+					.repository
+					.bindings_fenced(tenant, claim)
+					.await?
+					.iter()
+					.any(|b| b.provider_credential_id == Some(id))
+				{
+					return Err(Error::Conflict("Provider Credential is bound".into()));
+				}
+				// Deleted is the durable, irreversible intent. Retain the private pin as
+				// a cleanup marker until every external effect has succeeded, so a crash
+				// or partial destruction never leaves apparently usable metadata behind.
+				row.state = State::Deleted;
+				row.revision += 1;
+				self.repository
+					.save_fenced(
+						tenant,
+						claim,
+						expected,
+						&row,
+						"provider_credential.deleted",
+						actor,
+					)
+					.await?;
+				Ok(row)
+			})
 			.await?;
-		scope.commit().await?;
 		if self.reconcile_candidate(row.clone()).await.is_err() {
 			tracing::warn!("Provider Credential deletion committed; secret cleanup is pending");
 		}
@@ -690,9 +787,10 @@ impl Service {
 	pub async fn purge_tenant(&self, tenant: &str, actor: &str) -> Result<()> {
 		let mut offset = 0;
 		loop {
-			let mut scope = self.repository.begin(tenant).await?;
-			let page = scope.list(offset, PURGE_PAGE_SIZE).await?;
-			scope.commit().await?;
+			let page = self
+				.repository
+				.list(tenant, offset, PURGE_PAGE_SIZE)
+				.await?;
 			let exhausted = page.len() < PURGE_PAGE_SIZE;
 			offset += page.len();
 			for row in page {
@@ -711,14 +809,27 @@ impl Service {
 		}
 		if row.state != State::Deleted {
 			// Deleted is the durable intent; the pin stays as the cleanup marker.
-			let mut scope = self.repository.begin(&row.tenant).await?;
-			row = scope.get(row.id).await?;
-			row.state = State::Deleted;
-			row.revision += 1;
-			scope
-				.save(&row, "provider_credential.deleted", actor)
+			let tenant = row.tenant.clone();
+			let id = row.id;
+			row = self
+				.with_claim(&tenant, async |claim| {
+					let mut current = self.repository.get_fenced(&tenant, claim, id).await?;
+					let expected = current.revision;
+					current.state = State::Deleted;
+					current.revision += 1;
+					self.repository
+						.save_fenced(
+							&tenant,
+							claim,
+							expected,
+							&current,
+							"provider_credential.deleted",
+							actor,
+						)
+						.await?;
+					Ok(current)
+				})
 				.await?;
-			scope.commit().await?;
 		}
 		if row.pinned_version.is_some() {
 			self.reconcile_candidate(row).await?;
@@ -734,36 +845,30 @@ impl Service {
 		actor: &str,
 	) -> Result<Binding> {
 		provider.require_credential()?;
-		let mut scope = self.repository.begin(tenant).await?;
 		let id = id.into();
-		if let Some(id) = id {
-			let row = scope.get(id).await?;
-			row.require_active()?;
-			if row.tenant != tenant || row.provider != provider {
-				return Err(Error::Invalid(
-					"Provider Credential binding target does not match Tenant and provider".into(),
-				));
+		self.with_claim(tenant, async |claim| {
+			if let Some(id) = id {
+				let row = self.repository.get_fenced(tenant, claim, id).await?;
+				row.require_active()?;
+				if row.tenant != tenant || row.provider != provider {
+					return Err(Error::Invalid(
+						"Provider Credential binding target does not match Tenant and provider"
+							.into(),
+					));
+				}
 			}
-		}
-		let current = scope
-			.bindings()
-			.await?
-			.into_iter()
-			.find(|b| b.provider == provider);
-		if current.map_or(0, |b| b.revision) != expected {
-			return Err(Error::Conflict(
-				"stale Provider Credential Binding revision".into(),
-			));
-		}
-		let binding = Binding {
-			tenant: tenant.into(),
-			provider,
-			provider_credential_id: id,
-			revision: expected + 1,
-		};
-		scope.bind(&binding, actor).await?;
-		scope.commit().await?;
-		Ok(binding)
+			let binding = Binding {
+				tenant: tenant.into(),
+				provider,
+				provider_credential_id: id,
+				revision: expected + 1,
+			};
+			self.repository
+				.bind_fenced(tenant, claim, expected, &binding, actor)
+				.await?;
+			Ok(binding)
+		})
+		.await
 	}
 	pub async fn reconcile(&self) -> Result<usize> {
 		let result = self.reconcile_page(None).await?;
@@ -803,68 +908,91 @@ impl Service {
 		Ok(result)
 	}
 	async fn reconcile_candidate(&self, candidate: ProviderCredential) -> Result<bool> {
-		let mut scope = self.repository.begin(&candidate.tenant).await?;
-		let mut row = scope.get(candidate.id).await?;
-		let mut cleaned = false;
-		match row.state {
-			State::Pending if row.created_at <= Utc::now() - Duration::minutes(5) => {
-				// Delete is idempotent across crashes before/after Secret creation.
-				self.store.delete(&row.tenant, &row.secret_resource).await?;
-				row.state = State::Deleted;
-				row.revision += 1;
-				scope
-					.save(
-						&row,
-						"provider_credential.deleted",
-						"provider-credential-reconciler",
-					)
-					.await?;
-				cleaned = true;
-			}
-			State::Active => {
-				let pinned = row.require_active()?;
-				for version in self
-					.store
-					.versions(&row.tenant, &row.secret_resource)
-					.await?
-				{
-					if version != pinned {
+		let ClaimOutcome::Acquired(claim) = self
+			.repository
+			.acquire_claim(&candidate.tenant, CLAIM_LEASE_SECONDS)
+			.await?
+		else {
+			return Ok(false);
+		};
+		let result = async {
+			let mut row = self
+				.repository
+				.get_fenced(&candidate.tenant, claim, candidate.id)
+				.await?;
+			let expected = row.revision;
+			let mut cleaned = false;
+			match row.state {
+				State::Pending if row.created_at <= Utc::now() - Duration::minutes(5) => {
+					// Delete is idempotent across crashes before/after Secret creation.
+					self.store.delete(&row.tenant, &row.secret_resource).await?;
+					row.state = State::Deleted;
+					row.revision += 1;
+					self.repository
+						.save_fenced(
+							&candidate.tenant,
+							claim,
+							expected,
+							&row,
+							"provider_credential.deleted",
+							"provider-credential-reconciler",
+						)
+						.await?;
+					cleaned = true;
+				}
+				State::Active => {
+					let pinned = row.require_active()?;
+					for version in self
+						.store
+						.versions(&row.tenant, &row.secret_resource)
+						.await?
+					{
+						if version != pinned {
+							self.store.disable(&row.tenant, &version).await?;
+						}
+					}
+				}
+				State::Revoked => {
+					for version in self
+						.store
+						.versions(&row.tenant, &row.secret_resource)
+						.await?
+					{
 						self.store.disable(&row.tenant, &version).await?;
 					}
 				}
-			}
-			State::Revoked => {
-				for version in self
-					.store
-					.versions(&row.tenant, &row.secret_resource)
-					.await?
-				{
-					self.store.disable(&row.tenant, &version).await?;
+				State::Deleted if row.pinned_version.is_some() => {
+					for version in self
+						.store
+						.versions(&row.tenant, &row.secret_resource)
+						.await?
+					{
+						self.store.destroy(&row.tenant, &version).await?;
+					}
+					self.store.delete(&row.tenant, &row.secret_resource).await?;
+					row.pinned_version = None;
+					self.repository
+						.save_fenced(
+							&candidate.tenant,
+							claim,
+							expected,
+							&row,
+							"provider_credential.cleanup_completed",
+							"provider-credential-reconciler",
+						)
+						.await?;
+					cleaned = true;
 				}
+				State::Pending | State::Deleted => {}
 			}
-			State::Deleted if row.pinned_version.is_some() => {
-				for version in self
-					.store
-					.versions(&row.tenant, &row.secret_resource)
-					.await?
-				{
-					self.store.destroy(&row.tenant, &version).await?;
-				}
-				self.store.delete(&row.tenant, &row.secret_resource).await?;
-				row.pinned_version = None;
-				scope
-					.save(
-						&row,
-						"provider_credential.cleanup_completed",
-						"provider-credential-reconciler",
-					)
-					.await?;
-				cleaned = true;
-			}
-			State::Pending | State::Deleted => {}
+			Ok(cleaned)
 		}
-		scope.commit().await?;
-		Ok(cleaned)
+		.await;
+		let _ = self
+			.repository
+			.release_claim(&candidate.tenant, claim)
+			.await;
+		result
 	}
 }
 /// Test-only write port (ADR 0006). Tests and CI register Provider Credentials

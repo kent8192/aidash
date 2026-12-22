@@ -79,16 +79,21 @@ pub(super) async fn store_content_with(
 	lock_content(tx, tenant, digest).await?;
 	let size = i64::try_from(bytes).map_err(|_| Error::Invalid("blob size overflow".into()))?;
 	let hash = digest.to_string();
-	let prior = crate::database::native::query_scalar::<i64>(
+	let prior_row: Option<(i64, Option<Uuid>)> = crate::database::native::query_as(
 		&Query::select()
-			.column("size")
+			.columns(["size", "reclaiming_token"])
 			.from("core_blobs")
 			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
 			.and_where(Expr::col("digest").eq(hash.clone()))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(&mut **tx)
+	.columns(&["size", "reclaiming_token"])
+	.fetch_optional(&mut **tx)
 	.await?;
+	if prior_row.is_some_and(|(_, token)| token.is_some()) {
+		return Err(Error::Conflict("OBJECT_RECLAIMING".into()));
+	}
+	let prior = prior_row.map(|(n, _)| n);
 	if prior.is_some_and(|n| n != size) {
 		return Err(Error::Conflict("blob size changed".into()));
 	}
@@ -133,16 +138,21 @@ pub(super) async fn register_content_with(
 	lock_content(tx, tenant, digest).await?;
 	let size = i64::try_from(bytes).map_err(|_| Error::Invalid("blob size overflow".into()))?;
 	let hash = digest.to_string();
-	let prior = crate::database::native::query_scalar::<i64>(
+	let prior_row: Option<(i64, Option<Uuid>)> = crate::database::native::query_as(
 		&Query::select()
-			.column("size")
+			.columns(["size", "reclaiming_token"])
 			.from("core_blobs")
 			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
 			.and_where(Expr::col("digest").eq(hash.clone()))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(&mut **tx)
+	.columns(&["size", "reclaiming_token"])
+	.fetch_optional(&mut **tx)
 	.await?;
+	if prior_row.is_some_and(|(_, token)| token.is_some()) {
+		return Err(Error::Conflict("OBJECT_RECLAIMING".into()));
+	}
+	let prior = prior_row.map(|(n, _)| n);
 	if prior.is_some_and(|n| n != size) {
 		return Err(Error::Conflict("blob size changed".into()));
 	}

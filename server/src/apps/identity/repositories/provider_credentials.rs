@@ -1,20 +1,24 @@
 //! Native Tenant locks, metadata persistence, and metadata-only lifecycle events.
-use super::super::models::provider_credentials::{
-	ProviderCredential as Record, ProviderCredentialBinding as BindingRecord,
-	RunProviderCredential as Pin,
+use super::super::models::{
+	database_time,
+	provider_credentials::{
+		ProviderCredential as Record, ProviderCredentialBinding as BindingRecord,
+		ProviderCredentialClaim as ClaimRecord, RunProviderCredential as Pin,
+	},
 };
 use aidash_application::{
 	Error, Result,
-	provider_credentials::{Repository, Scope},
+	provider_credentials::{Claim, ClaimOutcome, Repository},
 };
 use aidash_domain::provider_credentials::{Binding, ProviderCredential, State};
 use async_trait::async_trait;
+use chrono::Duration;
 use reinhardt::db::{
 	backends::TransactionExecutor,
 	orm::{Model, execution::convert_values},
 };
 use reinhardt::query::{
-	Expr, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+	Expr, LockType, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -24,82 +28,414 @@ pub struct NativeRepository {
 	pub pool: crate::database::native::Pool,
 	pub node: String,
 }
-struct NativeScope {
-	tx: Box<dyn TransactionExecutor>,
-	tenant: String,
-}
 fn contract(row: Record) -> Result<ProviderCredential> {
 	Ok(serde_json::from_value(serde_json::to_value(row)?)?)
 }
 fn binding(row: BindingRecord) -> Result<Binding> {
 	Ok(serde_json::from_value(serde_json::to_value(row)?)?)
 }
+async fn run_scoped<T: Send + 'static>(
+	pool: &crate::database::native::Pool,
+	scope: aidash_application::tenancy::TenancyScope,
+	work: impl for<'t> AsyncFnOnce(&'t mut crate::database::native::Transaction) -> crate::Result<T>
+	+ Send
+	+ 'static,
+) -> Result<T> {
+	let pool = pool.clone();
+	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+		Box::pin(async move { pool.scoped_with(outside, &scope, work).await })
+	})
+	.await
+	.map_err(|error| crate::Error::Conflict(error.to_string()))?;
+	output.apply_refusal_note();
+	output.value.map_err(Into::into)
+}
+async fn lock_claim(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+) -> crate::Result<Option<ClaimRecord>> {
+	Ok(crate::database::native::query_as::<ClaimRecord>(
+		&Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from("provider_credential_claims")
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.lock(LockType::Update)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(tx)
+	.await?)
+}
+async fn require_claim(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	claim: Claim,
+) -> crate::Result<()> {
+	let now = database_time(tx).await?;
+	let valid = lock_claim(tx, tenant).await?.is_some_and(|row| {
+		row.tenant == tenant
+			&& row.generation == claim.generation
+			&& row.owner_token == Some(claim.owner_token)
+			&& row.lease_until.is_some_and(|until| until > now)
+	});
+	if !valid {
+		return Err(crate::Error::Conflict(
+			"Provider Credential claim lost".into(),
+		));
+	}
+	Ok(())
+}
+async fn get_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	id: Uuid,
+) -> crate::Result<ProviderCredential> {
+	let row = Record::objects()
+		.filter(Record::field_tenant().eq(tenant))
+		.filter(Record::field_id().eq(id))
+		.all_with_executor(tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?
+		.into_iter()
+		.next()
+		.ok_or_else(|| crate::Error::NotFound("Provider Credential".into()))?;
+	contract(row).map_err(|e| crate::Error::Conflict(e.to_string()))
+}
+async fn bindings_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+) -> crate::Result<Vec<Binding>> {
+	let rows = BindingRecord::objects()
+		.filter(BindingRecord::field_tenant().eq(tenant))
+		.order_by(&["provider"])
+		.all_with_executor(tx)
+		.await
+		.map_err(reinhardt::core::exception::Error::from)?;
+	rows.into_iter()
+		.map(|r| binding(r).map_err(|e| crate::Error::Conflict(e.to_string())))
+		.collect()
+}
 #[async_trait]
 impl Repository for NativeRepository {
-	async fn begin(&self, tenant: &str) -> Result<Box<dyn Scope>> {
+	async fn get(&self, tenant: &str, id: Uuid) -> Result<ProviderCredential> {
 		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
-		let mut tx = self.pool.begin(&scope).await?.into_executor().await?;
-		let (sql, values) = Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				"pg_advisory_xact_lock".into_iden(),
-				vec![SimpleExpr::FunctionCall(
-					"hashtextextended".into_iden(),
-					vec![Expr::value(tenant).into(), Expr::value(71003236_i64).into()],
-				)],
-			))
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values))
-			.await
-			.map_err(crate::Error::from)?;
-		Ok(Box::new(NativeScope {
-			tx,
-			tenant: tenant.into(),
-		}))
+		let tenant = tenant.to_owned();
+		run_scoped(&self.pool, scope, async move |tx| {
+			get_in(tx.as_mut(), &tenant, id).await
+		})
+		.await
+	}
+	async fn list(
+		&self,
+		tenant: &str,
+		offset: usize,
+		limit: usize,
+	) -> Result<Vec<ProviderCredential>> {
+		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+		let tenant = tenant.to_owned();
+		run_scoped(&self.pool, scope, async move |tx| {
+			list_in(tx.as_mut(), &tenant, offset, limit)
+				.await
+				.map_err(|e| crate::Error::Conflict(e.to_string()))
+		})
+		.await
+	}
+	async fn count(&self, tenant: &str) -> Result<usize> {
+		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+		let tenant = tenant.to_owned();
+		run_scoped(&self.pool, scope, async move |tx| {
+			Ok(Record::objects()
+				.filter(Record::field_tenant().eq(tenant.as_str()))
+				.filter(Record::field_state().ne("deleted"))
+				.count_with_executor(tx.as_mut())
+				.await
+				.map_err(reinhardt::core::exception::Error::from)? as usize)
+		})
+		.await
+	}
+	async fn bindings(&self, tenant: &str) -> Result<Vec<Binding>> {
+		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+		let tenant = tenant.to_owned();
+		run_scoped(&self.pool, scope, async move |tx| {
+			bindings_in(tx.as_mut(), &tenant).await
+		})
+		.await
+	}
+	async fn acquire_claim(&self, tenant: &str, lease_seconds: i64) -> Result<ClaimOutcome> {
+		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+		let tenant = tenant.to_owned();
+		let lease = Duration::seconds(lease_seconds.max(1));
+		run_scoped(&self.pool, scope, async move |tx| {
+			let now = database_time(tx.as_mut()).await?;
+			if let Some(mut existing) = lock_claim(tx.as_mut(), &tenant).await? {
+				if existing.owner_token.is_some()
+					&& existing.lease_until.is_some_and(|until| until > now)
+				{
+					return Ok(ClaimOutcome::Busy);
+				}
+				let generation = existing
+					.generation
+					.checked_add(1)
+					.ok_or_else(|| crate::Error::Conflict("claim generation overflow".into()))?;
+				let token = Uuid::new_v4();
+				existing.generation = generation;
+				existing.owner_token = Some(token);
+				existing.lease_until = Some(now + lease);
+				existing.updated_at = now;
+				ClaimRecord::objects()
+					.save_with_executor(tx.as_mut(), &existing)
+					.await
+					.map_err(reinhardt::core::exception::Error::from)?;
+				return Ok(ClaimOutcome::Acquired(Claim {
+					owner_token: token,
+					generation,
+				}));
+			}
+			let token = Uuid::new_v4();
+			let lease_until = now + lease;
+			let (sql, values) = Query::insert()
+				.into_table("provider_credential_claims")
+				.columns([
+					"tenant",
+					"generation",
+					"owner_token",
+					"lease_until",
+					"updated_at",
+				])
+				.values_panic([
+					tenant.into(),
+					1_i64.into(),
+					token.into(),
+					lease_until.into(),
+					now.into(),
+				])
+				.on_conflict(OnConflict::column("tenant").do_nothing().to_owned())
+				.build(PostgresQueryBuilder);
+			let inserted = tx.execute(&sql, convert_values(values)).await?;
+			if inserted.rows_affected == 1 {
+				Ok(ClaimOutcome::Acquired(Claim {
+					owner_token: token,
+					generation: 1,
+				}))
+			} else {
+				Ok(ClaimOutcome::Busy)
+			}
+		})
+		.await
+	}
+	async fn release_claim(&self, tenant: &str, claim: Claim) -> Result<()> {
+		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+		let tenant = tenant.to_owned();
+		run_scoped(&self.pool, scope, async move |tx| {
+			let Some(mut row) = lock_claim(tx.as_mut(), &tenant).await? else {
+				return Ok(());
+			};
+			if row.generation == claim.generation && row.owner_token == Some(claim.owner_token) {
+				row.owner_token = None;
+				row.lease_until = None;
+				row.updated_at = database_time(tx.as_mut()).await?;
+				ClaimRecord::objects()
+					.save_with_executor(tx.as_mut(), &row)
+					.await
+					.map_err(reinhardt::core::exception::Error::from)?;
+			}
+			Ok(())
+		})
+		.await
+	}
+	async fn get_fenced(&self, tenant: &str, claim: Claim, id: Uuid) -> Result<ProviderCredential> {
+		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+		let tenant = tenant.to_owned();
+		run_scoped(&self.pool, scope, async move |tx| {
+			require_claim(tx.as_mut(), &tenant, claim).await?;
+			get_in(tx.as_mut(), &tenant, id).await
+		})
+		.await
+	}
+	async fn bindings_fenced(&self, tenant: &str, claim: Claim) -> Result<Vec<Binding>> {
+		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+		let tenant = tenant.to_owned();
+		run_scoped(&self.pool, scope, async move |tx| {
+			require_claim(tx.as_mut(), &tenant, claim).await?;
+			bindings_in(tx.as_mut(), &tenant).await
+		})
+		.await
+	}
+	async fn insert_fenced(
+		&self,
+		tenant: &str,
+		claim: Claim,
+		max_per_tenant: usize,
+		value: &ProviderCredential,
+	) -> Result<()> {
+		if value.tenant != tenant {
+			return Err(Error::Forbidden);
+		}
+		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+		let tenant = tenant.to_owned();
+		let value = value.clone();
+		run_scoped(&self.pool, scope, async move |tx| {
+			require_claim(tx.as_mut(), &tenant, claim).await?;
+			let count = Record::objects()
+				.filter(Record::field_tenant().eq(tenant.as_str()))
+				.filter(Record::field_state().ne("deleted"))
+				.count_with_executor(tx.as_mut())
+				.await
+				.map_err(reinhardt::core::exception::Error::from)? as usize;
+			if count >= max_per_tenant {
+				return Err(crate::Error::Conflict(
+					"Provider Credential quota reached".into(),
+				));
+			}
+			let row: Record = serde_json::from_value(serde_json::to_value(&value)?)?;
+			Record::objects()
+				.insert_with_executor(tx.as_mut(), &row)
+				.await
+				.map_err(reinhardt::core::exception::Error::from)?;
+			Ok(())
+		})
+		.await
+	}
+	async fn save_fenced(
+		&self,
+		tenant: &str,
+		claim: Claim,
+		expected_revision: i64,
+		value: &ProviderCredential,
+		event: &str,
+		actor: &str,
+	) -> Result<()> {
+		if value.tenant != tenant {
+			return Err(Error::Forbidden);
+		}
+		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+		let tenant = tenant.to_owned();
+		let value = value.clone();
+		let event = event.to_owned();
+		let actor = actor.to_owned();
+		run_scoped(&self.pool, scope, async move |tx| {
+			require_claim(tx.as_mut(), &tenant, claim).await?;
+			let existing = Record::objects()
+				.filter(Record::field_tenant().eq(tenant.as_str()))
+				.filter(Record::field_id().eq(value.id))
+				.select_for_update()
+				.all_with_executor(tx.as_mut())
+				.await
+				.map_err(reinhardt::core::exception::Error::from)?
+				.pop()
+				.ok_or_else(|| crate::Error::NotFound("Provider Credential".into()))?;
+			if existing.revision != expected_revision {
+				return Err(crate::Error::Conflict(
+					"stale Provider Credential revision".into(),
+				));
+			}
+			let row: Record = serde_json::from_value(serde_json::to_value(&value)?)?;
+			Record::objects()
+				.save_with_executor(tx.as_mut(), &row)
+				.await
+				.map_err(reinhardt::core::exception::Error::from)?;
+			crate::apps::execution::models::event_records::append(
+				tx.as_mut(),
+				None,
+				&event,
+				json!({"tenant":value.tenant,"id":value.id,"provider":value.provider,"key_origin":value.key_origin,"state":value.state,"revision":value.revision,"actor":actor}),
+			)
+			.await?;
+			Ok(())
+		})
+		.await
+	}
+	async fn bind_fenced(
+		&self,
+		tenant: &str,
+		claim: Claim,
+		expected_revision: i64,
+		value: &Binding,
+		actor: &str,
+	) -> Result<()> {
+		if value.tenant != tenant {
+			return Err(Error::Forbidden);
+		}
+		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+		let tenant = tenant.to_owned();
+		let value = value.clone();
+		let actor = actor.to_owned();
+		run_scoped(&self.pool, scope, async move |tx| {
+			require_claim(tx.as_mut(), &tenant, claim).await?;
+			let current = bindings_in(tx.as_mut(), &tenant)
+				.await?
+				.into_iter()
+				.find(|b| b.provider == value.provider);
+			if current.map_or(0, |b| b.revision) != expected_revision {
+				return Err(crate::Error::Conflict(
+					"stale Provider Credential Binding revision".into(),
+				));
+			}
+			let mut json = serde_json::to_value(&value)?;
+			json["id"] = json!(format!("{}:{}", value.tenant, value.provider.id()));
+			let row: BindingRecord = serde_json::from_value(json)?;
+			let existing = BindingRecord::objects()
+				.filter(BindingRecord::field_id().eq(&row.id))
+				.all_with_executor(tx.as_mut())
+				.await
+				.map_err(reinhardt::core::exception::Error::from)?;
+			if existing.is_empty() {
+				BindingRecord::objects()
+					.insert_with_executor(tx.as_mut(), &row)
+					.await
+					.map_err(reinhardt::core::exception::Error::from)?;
+			} else {
+				BindingRecord::objects()
+					.save_with_executor(tx.as_mut(), &row)
+					.await
+					.map_err(reinhardt::core::exception::Error::from)?;
+			}
+			crate::apps::execution::models::event_records::append(
+				tx.as_mut(),
+				None,
+				"provider_credential_binding.updated",
+				json!({"tenant":value.tenant,"id":value.provider.id(),"provider":value.provider,"provider_credential_id":value.provider_credential_id,"state":if value.provider_credential_id.is_some(){"bound"}else{"unbound"},"revision":value.revision,"actor":actor}),
+			)
+			.await?;
+			Ok(())
+		})
+		.await
 	}
 	async fn reconciliation_candidates(
 		&self,
 		after: Option<Uuid>,
 		limit: usize,
 	) -> Result<Vec<ProviderCredential>> {
-		let pool = self.pool.clone();
 		let scope = aidash_application::tenancy::TenancyScope::Deployment(
 			aidash_application::tenancy::DeploymentScopeReason::CredentialReconcile,
 		);
-		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
-			Box::pin(async move {
-				pool.scoped_with(outside, &scope, async |tx| {
-					let mut query = Record::objects()
-						.filter(
-							Record::field_state()
-								.ne("deleted")
-								.or(Record::field_pinned_version().is_not_null()),
-						)
-						.order_by(&["id"])
-						.limit(limit.clamp(
-							1,
-							aidash_application::provider_credentials::RECONCILIATION_BATCH_SIZE,
-						));
-					if let Some(id) = after {
-						query = query.filter(Record::field_id().gt(id));
-					}
-					query
-						.all_with_executor(&mut **tx)
-						.await
-						.map_err(reinhardt::core::exception::Error::from)
-						.map_err(crate::Error::from)
-				})
+		let rows = run_scoped(&self.pool, scope, async move |tx| {
+			let mut query = Record::objects()
+				.filter(
+					Record::field_state()
+						.ne("deleted")
+						.or(Record::field_pinned_version().is_not_null()),
+				)
+				.order_by(&["id"])
+				.limit(limit.clamp(
+					1,
+					aidash_application::provider_credentials::RECONCILIATION_BATCH_SIZE,
+				));
+			if let Some(id) = after {
+				query = query.filter(Record::field_id().gt(id));
+			}
+			query
+				.all_with_executor(&mut **tx)
 				.await
-			})
+				.map_err(reinhardt::core::exception::Error::from)
+				.map_err(crate::Error::from)
 		})
-		.await
-		.map_err(|error| crate::Error::Conflict(error.to_string()))?;
-		output.apply_refusal_note();
-		output.value?.into_iter().map(contract).collect()
+		.await?;
+		rows.into_iter().map(contract).collect()
 	}
 }
 /// Page metadata under the caller's live policy and credential lease.
-/// This is a single ordered read. Mutations retain the repository's
-/// exclusive Tenant lock across their read, change and lifecycle event.
+/// This is a single ordered read. Mutations retain the repository's durable
+/// per-Tenant claim across their read, external call, change and event.
 pub(crate) async fn list_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -116,97 +452,6 @@ pub(crate) async fn list_in(
 		.map_err(reinhardt::core::exception::Error::from)
 		.map_err(crate::Error::from)?;
 	rows.into_iter().map(contract).collect()
-}
-
-#[async_trait]
-impl Scope for NativeScope {
-	async fn get(&mut self, id: Uuid) -> Result<ProviderCredential> {
-		let rows = Record::objects()
-			.filter(Record::field_tenant().eq(&self.tenant))
-			.filter(Record::field_id().eq(id))
-			.all_with_executor(self.tx.as_mut())
-			.await
-			.map_err(reinhardt::core::exception::Error::from)
-			.map_err(crate::Error::from)?;
-		contract(
-			rows.into_iter()
-				.next()
-				.ok_or_else(|| Error::NotFound("Provider Credential".into()))?,
-		)
-	}
-	async fn list(&mut self, offset: usize, limit: usize) -> Result<Vec<ProviderCredential>> {
-		list_in(self.tx.as_mut(), &self.tenant, offset, limit).await
-	}
-	async fn count(&mut self) -> Result<usize> {
-		Ok(Record::objects()
-			.filter(Record::field_tenant().eq(&self.tenant))
-			.filter(Record::field_state().ne("deleted"))
-			.count_with_executor(self.tx.as_mut())
-			.await
-			.map_err(reinhardt::core::exception::Error::from)
-			.map_err(crate::Error::from)? as usize)
-	}
-	async fn insert(&mut self, value: &ProviderCredential) -> Result<()> {
-		let row: Record = serde_json::from_value(serde_json::to_value(value)?)?;
-		Record::objects()
-			.insert_with_executor(self.tx.as_mut(), &row)
-			.await
-			.map_err(reinhardt::core::exception::Error::from)
-			.map_err(crate::Error::from)?;
-		Ok(())
-	}
-	async fn save(&mut self, value: &ProviderCredential, event: &str, actor: &str) -> Result<()> {
-		if value.tenant != self.tenant {
-			return Err(Error::Forbidden);
-		}
-		let row: Record = serde_json::from_value(serde_json::to_value(value)?)?;
-		Record::objects()
-			.save_with_executor(self.tx.as_mut(), &row)
-			.await
-			.map_err(reinhardt::core::exception::Error::from)
-			.map_err(crate::Error::from)?;
-		crate::apps::execution::models::event_records::append(self.tx.as_mut(),None,event,json!({"tenant":value.tenant,"id":value.id,"provider":value.provider,"key_origin":value.key_origin,"state":value.state,"revision":value.revision,"actor":actor})).await?;
-		Ok(())
-	}
-	async fn bindings(&mut self) -> Result<Vec<Binding>> {
-		let rows = BindingRecord::objects()
-			.filter(BindingRecord::field_tenant().eq(&self.tenant))
-			.order_by(&["provider"])
-			.all_with_executor(self.tx.as_mut())
-			.await
-			.map_err(reinhardt::core::exception::Error::from)
-			.map_err(crate::Error::from)?;
-		rows.into_iter().map(binding).collect()
-	}
-	async fn bind(&mut self, value: &Binding, actor: &str) -> Result<()> {
-		let mut json = serde_json::to_value(value)?;
-		json["id"] = json!(format!("{}:{}", value.tenant, value.provider.id()));
-		let row: BindingRecord = serde_json::from_value(json)?;
-		let existing = BindingRecord::objects()
-			.filter(BindingRecord::field_id().eq(&row.id))
-			.all_with_executor(self.tx.as_mut())
-			.await
-			.map_err(reinhardt::core::exception::Error::from)
-			.map_err(crate::Error::from)?;
-		if existing.is_empty() {
-			BindingRecord::objects()
-				.insert_with_executor(self.tx.as_mut(), &row)
-				.await
-				.map_err(reinhardt::core::exception::Error::from)
-				.map_err(crate::Error::from)?;
-		} else {
-			BindingRecord::objects()
-				.save_with_executor(self.tx.as_mut(), &row)
-				.await
-				.map_err(reinhardt::core::exception::Error::from)
-				.map_err(crate::Error::from)?;
-		}
-		crate::apps::execution::models::event_records::append(self.tx.as_mut(),None,"provider_credential_binding.updated",json!({"tenant":value.tenant,"id":value.provider.id(),"provider":value.provider,"provider_credential_id":value.provider_credential_id,"state":if value.provider_credential_id.is_some(){"bound"}else{"unbound"},"revision":value.revision,"actor":actor})).await?;
-		Ok(())
-	}
-	async fn commit(self: Box<Self>) -> Result<()> {
-		Ok(self.tx.commit().await.map_err(crate::Error::from)?)
-	}
 }
 
 /// Pin all selected provider sources in the caller's admission transaction.

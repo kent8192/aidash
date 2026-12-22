@@ -299,23 +299,18 @@ pub(crate) struct FencedRunMessageOutput<'a> {
 }
 
 impl Store {
-	pub(crate) async fn with_run_response_fence<T, F>(
+	pub(crate) async fn ensure_run_response_current(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
 		scope: &TenancyScope,
 		run_id: Uuid,
 		worker: Uuid,
 		included_input_seq: i64,
-		effect: F,
-	) -> Result<T>
-	where
-		F: Future<Output = Result<T>>,
-	{
+	) -> Result<()> {
 		self.pool
 			.scoped_with(outside, scope, async |tx| {
 				RunRecord::ensure_response_current(tx.as_mut(), run_id, worker, included_input_seq)
-					.await?;
-				effect.await
+					.await
 			})
 			.await
 	}

@@ -282,31 +282,12 @@ impl Middleware for AccessBoundary {
 					return Err(Error::Forbidden);
 				}
 			}
-			let mut deployment_administrator_lease =
-				if matches!(actor, Some(Actor::DeploymentAdministrator))
-					&& request.method != Method::GET
-					&& request.method != Method::HEAD
-					&& request.method != Method::OPTIONS
-					&& let Some(origin) = browser
-				{
-					// Deployment Administrator grants are Deployment-wide.
-					let mut lease = runtime.store.pool.begin(&TenancyScope::NoTenant).await?;
-					origin
-						.require_deployment_administrator(&mut lease, true)
-						.await?;
-					Some(lease)
-				} else {
-					None
-				};
 			let _visibility = if self.visibility {
 				Some(VisibilityEpoch::begin_for(&runtime.store, "http").await?)
 			} else {
 				None
 			};
 			let mut response = next.handle(request).await?;
-			if let Some(lease) = deployment_administrator_lease.take() {
-				lease.commit().await?;
-			}
 			if matches!(
 				self.requirement,
 				Requirement::Authenticated

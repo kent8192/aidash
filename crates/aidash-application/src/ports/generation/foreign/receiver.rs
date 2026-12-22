@@ -28,18 +28,26 @@ pub trait ForeignGenerationReceiverScope: Send {
 	async fn publish(&mut self, job: &Request, spec: &Spec) -> Result<()>;
 	/// Keep the conditional QUEUED update in the same transaction as publication.
 	async fn mark_prepared(&mut self, id: Uuid) -> Result<()>;
-	async fn finish(self: Box<Self>, result: Result<Prepared>) -> Result<Prepared>;
 }
 #[async_trait]
 pub trait ForeignGenerationReceiver: Send + Sync {
 	fn node_id(&self) -> &str;
 	fn now(&self) -> DateTime<Utc>;
 	async fn describe(&self, source: &str, id: Uuid) -> Result<Intent>;
-	/// The mapped authority of `subject` of `source` at the receiving Node
-	/// this repository was built for.
-	async fn begin(
-		&self,
-		source: &str,
-		subject: &str,
-	) -> Result<Box<dyn ForeignGenerationReceiverScope>>;
+	/// Run `work` under the mapped authority of `subject` of `source` at the
+	/// receiving Node this repository was built for.
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut crate::OutsideTx,
+		source: String,
+		subject: String,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn ForeignGenerationReceiverScope,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 }

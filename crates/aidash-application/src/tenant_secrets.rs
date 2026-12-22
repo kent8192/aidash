@@ -19,38 +19,80 @@ use uuid::Uuid;
 
 pub mod readiness;
 
-/// Every mutating scope serializes one Tenant, including quota and name races.
+/// Durable per-Tenant fencing token for Tenant Secret mutations and
+/// reconciliation so no DB transaction or advisory lock ever spans Secret
+/// Store I/O (ADR 0234).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Claim {
+	pub owner_token: Uuid,
+	pub generation: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimOutcome {
+	Acquired(Claim),
+	Busy,
+}
+
 #[async_trait]
-pub trait Scope: Send {
+pub trait Repository: Send + Sync {
 	/// The Tenant's shared Tenant Secret of that name that is not deleted.
-	async fn named(&mut self, name: &str) -> Result<Option<TenantSecret>>;
+	async fn named(&self, tenant: &str, name: &str) -> Result<Option<TenantSecret>>;
 	/// A live name in exactly one ownership namespace. `None` is shared.
-	async fn owned(&mut self, owner: Option<&str>, name: &str) -> Result<Option<TenantSecret>> {
+	async fn owned(
+		&self,
+		tenant: &str,
+		owner: Option<&str>,
+		name: &str,
+	) -> Result<Option<TenantSecret>> {
 		Ok(self
-			.list()
+			.list(tenant)
 			.await?
 			.into_iter()
 			.find(|row| row.owner.as_deref() == owner && row.name == name))
 	}
 	/// A Tenant Secret in any state, for lifecycle work.
-	async fn by_id(&mut self, id: Uuid) -> Result<Option<TenantSecret>>;
-	async fn list(&mut self) -> Result<Vec<TenantSecret>>;
-	async fn count(&mut self) -> Result<usize>;
-	async fn insert(&mut self, value: &TenantSecret) -> Result<()>;
-	/// Writes the row and appends the lifecycle event. The event carries no value.
-	async fn save(&mut self, value: &TenantSecret, event: &str, actor: &str) -> Result<()>;
-	/// Records a pending form's saved receipt in the same transaction as
-	/// the active Secret pin. A storage adapter without Human Requests refuses it.
-	async fn answer_setting(&mut self, _id: Uuid, _name: &str, _actor: &str) -> Result<()> {
-		Err(Error::Invalid("Setting Requests are unavailable.".into()))
-	}
+	async fn by_id(&self, tenant: &str, id: Uuid) -> Result<Option<TenantSecret>>;
+	async fn list(&self, tenant: &str) -> Result<Vec<TenantSecret>>;
+	async fn acquire_claim(&self, tenant: &str, lease_seconds: i64) -> Result<ClaimOutcome>;
+	async fn release_claim(&self, tenant: &str, claim: Claim) -> Result<()>;
+	async fn owned_fenced(
+		&self,
+		tenant: &str,
+		claim: Claim,
+		owner: Option<&str>,
+		name: &str,
+	) -> Result<Option<TenantSecret>>;
+	async fn by_id_fenced(
+		&self,
+		tenant: &str,
+		claim: Claim,
+		id: Uuid,
+	) -> Result<Option<TenantSecret>>;
+	/// Inserts `value` atomically under `claim` after checking `max_per_tenant`.
+	async fn insert_fenced(
+		&self,
+		tenant: &str,
+		claim: Claim,
+		max_per_tenant: usize,
+		value: &TenantSecret,
+	) -> Result<()>;
+	/// Writes `value` (requiring `expected_revision`), optionally records a
+	/// pending setting request's saved receipt, and appends the metadata-only
+	/// lifecycle event inside one short transaction under `claim`.
+	#[allow(clippy::too_many_arguments)]
+	async fn save_fenced(
+		&self,
+		tenant: &str,
+		claim: Claim,
+		expected_revision: i64,
+		value: &TenantSecret,
+		event: &str,
+		actor: &str,
+		setting_request: Option<(Uuid, &str)>,
+	) -> Result<()>;
 	/// Removes the row of a Tenant Secret whose Secret Store contents are gone.
-	async fn remove(&mut self, id: Uuid) -> Result<()>;
-	async fn commit(self: Box<Self>) -> Result<()>;
-}
-#[async_trait]
-pub trait Repository: Send + Sync {
-	async fn begin(&self, tenant: &str) -> Result<Box<dyn Scope>>;
+	async fn remove_fenced(&self, tenant: &str, claim: Claim, id: Uuid) -> Result<()>;
 	/// A bounded UUID keyset page of rows whose Secret Store contents may need
 	/// cleanup: pending rows and deleted rows that still carry a pin.
 	async fn reconciliation_candidates(
@@ -61,6 +103,10 @@ pub trait Repository: Send + Sync {
 	/// Every Tenant Secret of a Tenant, whatever its state, for its purge.
 	async fn all(&self, tenant: &str) -> Result<Vec<TenantSecret>>;
 }
+
+const CLAIM_LEASE_SECONDS: i64 = 60;
+const CLAIM_WAIT_ATTEMPTS: usize = 200;
+const CLAIM_WAIT_MS: u64 = 25;
 
 /// One Tenant Secret call as the broker must authorize it. The Service fills
 /// the Tenant Secret id and its pinned version from the current metadata.
@@ -477,6 +523,35 @@ pub fn admit(name: &str, endpoint: &str, hosts: Option<&[String]>) -> Result<()>
 }
 
 impl Service {
+	async fn with_claim<T>(
+		&self,
+		tenant: &str,
+		work: impl AsyncFnOnce(Claim) -> Result<T>,
+	) -> Result<T> {
+		let mut acquired = None;
+		for _ in 0..CLAIM_WAIT_ATTEMPTS {
+			match self
+				.repository
+				.acquire_claim(tenant, CLAIM_LEASE_SECONDS)
+				.await?
+			{
+				ClaimOutcome::Acquired(claim) => {
+					acquired = Some(claim);
+					break;
+				}
+				ClaimOutcome::Busy => {
+					tokio::time::sleep(std::time::Duration::from_millis(CLAIM_WAIT_MS)).await;
+				}
+			}
+		}
+		let claim = acquired
+			.ok_or_else(|| Error::Conflict("Tenant Secret update is already in progress".into()))?;
+		let result = work(claim).await;
+		if let Err(error) = self.repository.release_claim(tenant, claim).await {
+			tracing::warn!(%error, "Tenant Secret claim could not be released");
+		}
+		result
+	}
 	fn fingerprint(&self, tenant: &str, value: &SecretString) -> Result<(String, String)> {
 		let key = self.fingerprint_key.as_ref().ok_or(Error::Forbidden)?;
 		// Independent Tenant keys, and a domain separator of their own, so a
@@ -504,9 +579,7 @@ impl Service {
 	}
 
 	pub async fn list(&self, tenant: &str) -> Result<Vec<Metadata>> {
-		let mut scope = self.repository.begin(tenant).await?;
-		let rows = scope.list().await?;
-		scope.commit().await?;
+		let rows = self.repository.list(tenant).await?;
 		Ok(rows
 			.into_iter()
 			.filter(|row| row.owner.is_none())
@@ -517,9 +590,7 @@ impl Service {
 	/// The Tenant's active Tenant Secrets, for readiness facts. A pending or
 	/// deleted name is not usable, so it is left out.
 	pub async fn active(&self, tenant: &str) -> Result<Vec<Metadata>> {
-		let mut scope = self.repository.begin(tenant).await?;
-		let rows = scope.list().await?;
-		scope.commit().await?;
+		let rows = self.repository.list(tenant).await?;
 		Ok(rows
 			.into_iter()
 			.filter(|row| row.state == State::Active && row.owner.is_none())
@@ -529,10 +600,7 @@ impl Service {
 	/// Shared lookup retained for all existing callers.
 	pub async fn shared(&self, tenant: &str, name: &str) -> Result<Option<TenantSecret>> {
 		tenant_secrets::validate_name(name)?;
-		let mut scope = self.repository.begin(tenant).await?;
-		let row = scope.named(name).await?;
-		scope.commit().await?;
-		Ok(row)
+		self.repository.named(tenant, name).await
 	}
 	pub async fn personal(
 		&self,
@@ -541,15 +609,10 @@ impl Service {
 		name: &str,
 	) -> Result<Option<TenantSecret>> {
 		tenant_secrets::validate_name(name)?;
-		let mut scope = self.repository.begin(tenant).await?;
-		let row = scope.owned(Some(subject), name).await?;
-		scope.commit().await?;
-		Ok(row)
+		self.repository.owned(tenant, Some(subject), name).await
 	}
 	pub async fn list_for(&self, tenant: &str, subject: &str) -> Result<Vec<Metadata>> {
-		let mut scope = self.repository.begin(tenant).await?;
-		let rows = scope.list().await?;
-		scope.commit().await?;
+		let rows = self.repository.list(tenant).await?;
 		Ok(rows
 			.into_iter()
 			.filter(|row| row.owner.is_none() || row.owner.as_deref() == Some(subject))
@@ -566,9 +629,7 @@ impl Service {
 		name: &str,
 	) -> Result<Metadata> {
 		tenant_secrets::validate_name(name)?;
-		let mut scope = self.repository.begin(tenant).await?;
-		let row = scope.owned(owner, name).await?;
-		scope.commit().await?;
+		let row = self.repository.owned(tenant, owner, name).await?;
 		row.map(Into::into)
 			.ok_or_else(|| Error::NotFound("Tenant Secret".into()))
 	}
@@ -576,9 +637,7 @@ impl Service {
 	/// The hosts of an active Tenant Secret, for admission of the definitions
 	/// that name it. `None` when it does not exist.
 	pub async fn hosts(&self, tenant: &str, name: &str) -> Result<Option<Vec<String>>> {
-		let mut scope = self.repository.begin(tenant).await?;
-		let row = scope.named(name).await?;
-		scope.commit().await?;
+		let row = self.repository.named(tenant, name).await?;
 		Ok(row.filter(|r| r.state == State::Active).map(|r| r.hosts))
 	}
 
@@ -663,101 +722,107 @@ impl Service {
 			.as_deref()
 			.map(tenant_secrets::normalize_hosts)
 			.transpose()?;
-		let mut scope = self.repository.begin(tenant).await?;
-		match scope.owned(owner, name).await? {
-			None => {
-				if input.expected_revision != 0 {
-					return Err(Error::Conflict("stale Tenant Secret revision".into()));
-				}
-				let (Some(value), Some(hosts)) = (input.value, hosts) else {
-					return Err(Error::Invalid(
-						"a new Tenant Secret needs a value and its hosts".into(),
-					));
-				};
-				if scope.count().await? >= self.max_per_tenant {
-					return Err(Error::Conflict("Tenant Secret quota reached".into()));
-				}
-				self.create(
-					NewSecret {
-						tenant,
-						owner,
-						name,
-						value,
-						hosts,
-					},
-					scope,
-					actor,
-					request,
-				)
-				.await
-			}
-			Some(mut row) => {
-				row.check_revision(input.expected_revision)?;
-				let old = row.require_active()?.to_owned();
-				if input.value.is_none() && hosts.is_none() {
-					return Err(Error::Invalid(
-						"nothing to change: send a value, hosts or both".into(),
-					));
-				}
-				// ADR 0096: where the Store seals the hosts with the value, the
-				// application host cannot attach new hosts to a value it cannot read.
-				if self.store.seals_secret_hosts() && hosts.is_some() && input.value.is_none() {
-					return Err(Error::Invalid(
-						"changing a Tenant Secret's hosts requires its value on this Deployment"
-							.into(),
-					));
-				}
-				let mut added = None;
-				if let Some(value) = &input.value {
-					// A sealed Store also records the hosts, so a new value sent
-					// without hosts keeps the current ones.
-					let (fingerprint, last4) = self.fingerprint(tenant, value)?;
-					let sealed_hosts = hosts.as_deref().unwrap_or(&row.hosts);
-					let version = self
-						.store
-						.add_secret_version(tenant, &row.secret_resource, sealed_hosts, value)
-						.await?;
-					row.pinned_version = Some(version.clone());
-					row.fingerprint = fingerprint;
-					row.last4 = last4;
-					added = Some(version);
-				}
-				if let Some(hosts) = hosts {
-					row.hosts = hosts;
-				}
-				row.updated_at = Utc::now();
-				row.revision += 1;
-				let saved = async {
-					if let Some(id) = request {
-						scope.answer_setting(id, name, actor).await?;
+		self.with_claim(tenant, async |claim| {
+			match self
+				.repository
+				.owned_fenced(tenant, claim, owner, name)
+				.await?
+			{
+				None => {
+					if input.expected_revision != 0 {
+						return Err(Error::Conflict("stale Tenant Secret revision".into()));
 					}
-					scope.save(&row, "tenant_secret.updated", actor).await
+					let (Some(value), Some(hosts)) = (input.value, hosts) else {
+						return Err(Error::Invalid(
+							"a new Tenant Secret needs a value and its hosts".into(),
+						));
+					};
+					self.create(
+						NewSecret {
+							tenant,
+							owner,
+							name,
+							value,
+							hosts,
+						},
+						claim,
+						actor,
+						request,
+					)
+					.await
 				}
-				.await;
-				let committed = match saved {
-					Ok(()) => scope.commit().await,
-					Err(error) => Err(error),
-				};
-				if let Err(error) = committed {
-					if let Some(version) = &added {
-						let _cleanup = self.store.disable(tenant, version).await;
+				Some(mut row) => {
+					row.check_revision(input.expected_revision)?;
+					let expected_revision = row.revision;
+					let old = row.require_active()?.to_owned();
+					if input.value.is_none() && hosts.is_none() {
+						return Err(Error::Invalid(
+							"nothing to change: send a value, hosts or both".into(),
+						));
 					}
-					return Err(error);
+					// ADR 0096: where the Store seals the hosts with the value, the
+					// application host cannot attach new hosts to a value it cannot read.
+					if self.store.seals_secret_hosts() && hosts.is_some() && input.value.is_none() {
+						return Err(Error::Invalid(
+							"changing a Tenant Secret's hosts requires its value on this Deployment"
+								.into(),
+						));
+					}
+					let mut added = None;
+					if let Some(value) = &input.value {
+						// A sealed Store also records the hosts, so a new value sent
+						// without hosts keeps the current ones.
+						let (fingerprint, last4) = self.fingerprint(tenant, value)?;
+						let sealed_hosts = hosts.as_deref().unwrap_or(&row.hosts);
+						let version = self
+							.store
+							.add_secret_version(tenant, &row.secret_resource, sealed_hosts, value)
+							.await?;
+						row.pinned_version = Some(version.clone());
+						row.fingerprint = fingerprint;
+						row.last4 = last4;
+						added = Some(version);
+					}
+					if let Some(hosts) = hosts {
+						row.hosts = hosts;
+					}
+					row.updated_at = Utc::now();
+					row.revision += 1;
+					let setting_request = request.map(|id| (id, name));
+					if let Err(error) = self
+						.repository
+						.save_fenced(
+							tenant,
+							claim,
+							expected_revision,
+							&row,
+							"tenant_secret.updated",
+							actor,
+							setting_request,
+						)
+						.await
+					{
+						if let Some(version) = &added {
+							let _cleanup = self.store.disable(tenant, version).await;
+						}
+						return Err(error);
+					}
+					// The pin is durable; an old version that cannot be disabled now
+					// is retried by reconciliation.
+					if added.is_some() && self.store.disable(tenant, &old).await.is_err() {
+						tracing::warn!("Tenant Secret replaced; old version cleanup is pending");
+					}
+					Ok(row.into())
 				}
-				// The pin is durable; an old version that cannot be disabled now
-				// is retried by reconciliation.
-				if added.is_some() && self.store.disable(tenant, &old).await.is_err() {
-					tracing::warn!("Tenant Secret replaced; old version cleanup is pending");
-				}
-				Ok(row.into())
 			}
-		}
+		})
+		.await
 	}
 
 	async fn create(
 		&self,
 		input: NewSecret<'_>,
-		mut scope: Box<dyn Scope>,
+		claim: Claim,
 		actor: &str,
 		request: Option<Uuid>,
 	) -> Result<Metadata> {
@@ -786,15 +851,18 @@ impl Service {
 			updated_at: now,
 			revision: 1,
 		};
-		scope.insert(&row).await?;
-		scope.commit().await?;
+		self.repository
+			.insert_fenced(tenant, claim, self.max_per_tenant, &row)
+			.await?;
 		self.store.create_secret(tenant, id).await?;
 		let version = self
 			.store
 			.add_secret_version(tenant, &row.secret_resource, &row.hosts, &value)
 			.await?;
-		let mut scope = self.repository.begin(tenant).await?;
-		let pending = scope.owned(owner, name).await?;
+		let pending = self
+			.repository
+			.owned_fenced(tenant, claim, owner, name)
+			.await?;
 		if pending.is_none_or(|p| p.id != id || p.state != State::Pending) {
 			// Reconciliation may win while the Secret Store write is in flight.
 			self.store.delete(tenant, &row.secret_resource).await?;
@@ -803,11 +871,17 @@ impl Service {
 		row.pinned_version = Some(version);
 		row.state = State::Active;
 		row.revision += 1;
-		if let Some(id) = request {
-			scope.answer_setting(id, name, actor).await?;
-		}
-		scope.save(&row, "tenant_secret.created", actor).await?;
-		scope.commit().await?;
+		self.repository
+			.save_fenced(
+				tenant,
+				claim,
+				1,
+				&row,
+				"tenant_secret.created",
+				actor,
+				request.map(|id| (id, name)),
+			)
+			.await?;
 		Ok(row.into())
 	}
 
@@ -833,24 +907,38 @@ impl Service {
 		actor: &str,
 	) -> Result<Metadata> {
 		tenant_secrets::validate_name(name)?;
-		let mut scope = self.repository.begin(tenant).await?;
-		let mut row = scope
-			.owned(owner, name)
-			.await?
-			.ok_or_else(|| Error::NotFound("Tenant Secret".into()))?;
-		row.check_revision(expected_revision)?;
-		if row.state != State::Active {
-			return Err(Error::Conflict(
-				"Tenant Secret cannot be deleted in its current state".into(),
-			));
-		}
-		// Deleted is the durable, irreversible intent. The pin stays as the
-		// cleanup marker until every Secret Store effect has succeeded.
-		row.state = State::Deleted;
-		row.updated_at = Utc::now();
-		row.revision += 1;
-		scope.save(&row, "tenant_secret.deleted", actor).await?;
-		scope.commit().await?;
+		let row = self
+			.with_claim(tenant, async |claim| {
+				let mut row = self
+					.repository
+					.owned_fenced(tenant, claim, owner, name)
+					.await?
+					.ok_or_else(|| Error::NotFound("Tenant Secret".into()))?;
+				row.check_revision(expected_revision)?;
+				if row.state != State::Active {
+					return Err(Error::Conflict(
+						"Tenant Secret cannot be deleted in its current state".into(),
+					));
+				}
+				// Deleted is the durable, irreversible intent. The pin stays as the
+				// cleanup marker until every Secret Store effect has succeeded.
+				row.state = State::Deleted;
+				row.updated_at = Utc::now();
+				row.revision += 1;
+				self.repository
+					.save_fenced(
+						tenant,
+						claim,
+						expected_revision,
+						&row,
+						"tenant_secret.deleted",
+						actor,
+						None,
+					)
+					.await?;
+				Ok(row)
+			})
+			.await?;
 		if self.reconcile_candidate(row.clone()).await.is_err() {
 			tracing::warn!("Tenant Secret deleted; Secret Store cleanup is pending");
 		}
@@ -860,9 +948,7 @@ impl Service {
 	/// The active Tenant Secret a call names, after re-checking the endpoint's
 	/// host. Missing, deleted, or no longer host-matching is `secret_unavailable`.
 	async fn active_row(&self, tenant: &str, name: &str, endpoint: &str) -> Result<TenantSecret> {
-		let mut scope = self.repository.begin(tenant).await?;
-		let row = scope.named(name).await?;
-		scope.commit().await?;
+		let row = self.repository.named(tenant, name).await?;
 		let Some(row) = row.filter(|r| r.state == State::Active) else {
 			return Err(unavailable());
 		};
@@ -1098,10 +1184,11 @@ impl Service {
 	pub async fn purge_tenant(&self, tenant: &str) -> Result<usize> {
 		let mut purged = 0;
 		for row in self.repository.all(tenant).await? {
-			self.destroy_contents(&row).await?;
-			let mut scope = self.repository.begin(tenant).await?;
-			scope.remove(row.id).await?;
-			scope.commit().await?;
+			self.with_claim(tenant, async |claim| {
+				self.destroy_contents(&row).await?;
+				self.repository.remove_fenced(tenant, claim, row.id).await
+			})
+			.await?;
 			purged += 1;
 		}
 		Ok(purged)
@@ -1118,19 +1205,26 @@ impl Service {
 			.into_iter()
 			.filter(|row| row.owner.as_deref() == Some(subject))
 		{
-			let mut scope = self.repository.begin(tenant).await?;
-			// Serialize destruction with replacements. A pending create that
-			// finishes later observes the removed row and destroys its resource.
-			if let Some(row) = scope
-				.by_id(candidate.id)
-				.await?
-				.filter(|row| row.owner.as_deref() == Some(subject))
-			{
-				self.destroy_contents(&row).await?;
-				scope.remove(row.id).await?;
+			let removed = self
+				.with_claim(tenant, async |claim| {
+					// Serialize destruction with replacements via the durable claim.
+					if let Some(row) = self
+						.repository
+						.by_id_fenced(tenant, claim, candidate.id)
+						.await?
+						.filter(|row| row.owner.as_deref() == Some(subject))
+					{
+						self.destroy_contents(&row).await?;
+						self.repository.remove_fenced(tenant, claim, row.id).await?;
+						Ok(true)
+					} else {
+						Ok(false)
+					}
+				})
+				.await?;
+			if removed {
 				count += 1;
 			}
-			scope.commit().await?;
 		}
 		Ok(count)
 	}
@@ -1184,50 +1278,80 @@ impl Service {
 		Ok(result)
 	}
 	async fn reconcile_candidate(&self, candidate: TenantSecret) -> Result<bool> {
-		let mut scope = self.repository.begin(&candidate.tenant).await?;
-		let Some(mut row) = scope.by_id(candidate.id).await? else {
+		let ClaimOutcome::Acquired(claim) = self
+			.repository
+			.acquire_claim(&candidate.tenant, CLAIM_LEASE_SECONDS)
+			.await?
+		else {
 			return Ok(false);
 		};
-		let mut cleaned = false;
-		match row.state {
-			State::Pending if row.created_at <= Utc::now() - PENDING_EXPIRY => {
-				// Deleting is idempotent across crashes before and after the write.
-				self.store.delete(&row.tenant, &row.secret_resource).await?;
-				row.state = State::Deleted;
-				row.revision += 1;
-				scope
-					.save(&row, "tenant_secret.deleted", "tenant-secret-reconciler")
-					.await?;
-				cleaned = true;
-			}
-			State::Active => {
-				let pinned = row.require_active()?.to_owned();
-				for version in self
-					.store
-					.versions(&row.tenant, &row.secret_resource)
-					.await?
-				{
-					if version != pinned {
-						self.store.disable(&row.tenant, &version).await?;
+		let result = async {
+			let Some(mut row) = self
+				.repository
+				.by_id_fenced(&candidate.tenant, claim, candidate.id)
+				.await?
+			else {
+				return Ok(false);
+			};
+			let expected_revision = row.revision;
+			let mut cleaned = false;
+			match row.state {
+				State::Pending if row.created_at <= Utc::now() - PENDING_EXPIRY => {
+					// Deleting is idempotent across crashes before and after the write.
+					self.store.delete(&row.tenant, &row.secret_resource).await?;
+					row.state = State::Deleted;
+					row.revision += 1;
+					self.repository
+						.save_fenced(
+							&candidate.tenant,
+							claim,
+							expected_revision,
+							&row,
+							"tenant_secret.deleted",
+							"tenant-secret-reconciler",
+							None,
+						)
+						.await?;
+					cleaned = true;
+				}
+				State::Active => {
+					let pinned = row.require_active()?.to_owned();
+					for version in self
+						.store
+						.versions(&row.tenant, &row.secret_resource)
+						.await?
+					{
+						if version != pinned {
+							self.store.disable(&row.tenant, &version).await?;
+						}
 					}
 				}
+				State::Deleted if row.pinned_version.is_some() => {
+					self.destroy_contents(&row).await?;
+					row.pinned_version = None;
+					self.repository
+						.save_fenced(
+							&candidate.tenant,
+							claim,
+							expected_revision,
+							&row,
+							"tenant_secret.cleanup_completed",
+							"tenant-secret-reconciler",
+							None,
+						)
+						.await?;
+					cleaned = true;
+				}
+				State::Pending | State::Deleted => {}
 			}
-			State::Deleted if row.pinned_version.is_some() => {
-				self.destroy_contents(&row).await?;
-				row.pinned_version = None;
-				scope
-					.save(
-						&row,
-						"tenant_secret.cleanup_completed",
-						"tenant-secret-reconciler",
-					)
-					.await?;
-				cleaned = true;
-			}
-			State::Pending | State::Deleted => {}
+			Ok(cleaned)
 		}
-		scope.commit().await?;
-		Ok(cleaned)
+		.await;
+		let _ = self
+			.repository
+			.release_claim(&candidate.tenant, claim)
+			.await;
+		result
 	}
 }
 
@@ -1257,9 +1381,7 @@ impl SecretRouteSource for RefreshSource {
 		})?;
 		// Keep the selected id across refreshes: a personal call must never re-resolve
 		// a shared name, or silently use a replacement created after deletion.
-		let mut scope = service.repository.begin(&self.tenant).await?;
-		let row = scope.by_id(self.secret).await?;
-		scope.commit().await?;
+		let row = service.repository.by_id(&self.tenant, self.secret).await?;
 		let row = row
 			.filter(|row| row.tenant == self.tenant && row.state == State::Active)
 			.ok_or_else(unavailable)?;

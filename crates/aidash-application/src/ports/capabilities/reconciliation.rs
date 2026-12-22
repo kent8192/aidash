@@ -39,6 +39,13 @@ pub enum PermissionVerdict {
 	Pending,
 }
 
+#[derive(Debug, Clone)]
+pub struct ExternalAgentGatewayTarget {
+	pub tenant: String,
+	pub subject: String,
+	pub timeout_seconds: u64,
+}
+
 pub struct Loaded {
 	pub run: RunMetadata,
 	pub area: Area,
@@ -80,6 +87,19 @@ pub trait OperationReconciliationRepository: Send + Sync {
 		_files: &[crate::external_agent::TransferFile],
 	) -> Result<Value> {
 		Err(crate::Error::Forbidden)
+	}
+	/// Pre-validate the Claude API key Tenant Secret outside any database
+	/// transaction (ADR 0234).
+	async fn check_external_agent_claude_gateway(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_operation: Uuid,
+		_tenant: &str,
+		_subject: &str,
+	) -> Result<()> {
+		Err(crate::Error::Invalid(
+			aidash_domain::tenant_secrets::UNAVAILABLE.into(),
+		))
 	}
 }
 
@@ -153,9 +173,15 @@ pub trait OperationReconciliationScope: Send {
 	fn external_agent_claude_auth_mode(&self) -> aidash_domain::external_agent::ClaudeAuthMode {
 		aidash_domain::external_agent::ClaudeAuthMode::SubscriptionOAuth
 	}
-	async fn external_agent_claude_gateway(
+	async fn external_agent_claude_gateway_target(
+		&mut self,
+	) -> Result<Option<ExternalAgentGatewayTarget>> {
+		Ok(None)
+	}
+	async fn external_agent_claude_gateway_token(
 		&mut self,
 		_operation: Uuid,
+		_target: &ExternalAgentGatewayTarget,
 	) -> Result<Option<crate::external_agent::ExternalAgentGateway>> {
 		Ok(None)
 	}

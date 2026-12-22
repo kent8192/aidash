@@ -1852,18 +1852,19 @@ impl Home {
 		} else {
 			self.federation
 				.store
-				.with_run_response_fence(
+				.ensure_run_response_current(
 					outside,
 					&scope,
 					self.run.id,
 					worker,
 					included_input_seq,
-					self.command::<Value>(
-						"run_message_output",
-						json!({"run_id":self.run.id,"included_input_seq":included_input_seq,"key":key,"content":content}),
-					),
 				)
 				.await?;
+			self.command::<Value>(
+				"run_message_output",
+				json!({"run_id":self.run.id,"included_input_seq":included_input_seq,"key":key,"content":content}),
+			)
+			.await?;
 			Ok(())
 		}
 	}

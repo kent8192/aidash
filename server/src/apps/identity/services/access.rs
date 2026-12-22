@@ -770,6 +770,27 @@ impl Access {
 		.map(|value| value.expect("ordinary Access::scoped always opens"))
 	}
 
+	/// Open an ordinary or exclusive `Access` transaction under `outside` (ADR 0234).
+	pub(crate) async fn scoped_exclusive_mode<T>(
+		outside: &mut aidash_application::OutsideTx,
+		store: &Store,
+		identity: &SubjectIdentity,
+		exclusive: bool,
+		work: impl for<'a> AsyncFnOnce(&'a mut Self) -> Result<T>,
+	) -> Result<T> {
+		Self::scoped_with_setup(
+			outside,
+			async || {
+				Ok(Some(
+					Self::begin_with_lock(store, identity, exclusive).await?,
+				))
+			},
+			work,
+		)
+		.await
+		.map(|value| value.expect("mode Access::scoped always opens"))
+	}
+
 	/// Open an exclusive `Access` transaction under `outside` (ADR 0234).
 	pub(crate) async fn scoped_exclusive<T>(
 		outside: &mut aidash_application::OutsideTx,
@@ -925,6 +946,106 @@ impl Access {
 			}
 			Ok(value.expect("Access::scoped_boxed_exclusive always opens"))
 		})
+	}
+
+	/// Open a credential-less Tenant subject `Access` transaction under `outside`
+	/// with a boxed `Send` future whose borrow ends at the closure boundary (ADR 0064, ADR 0234).
+	pub(crate) fn scoped_boxed_subject<'o, T: Send + 'o>(
+		outside: &'o mut aidash_application::OutsideTx,
+		store: &Store,
+		tenant: &str,
+		subject: &str,
+		exclusive: bool,
+		work: impl for<'a> FnOnce(&'a mut Self, Within<'a, 'o>) -> BoxFuture<'a, Result<T>> + Send + 'o,
+	) -> BoxFuture<'o, Result<T>> {
+		let setup_store = store.clone();
+		let setup_tenant = tenant.to_owned();
+		let setup_subject = subject.to_owned();
+		let operation: BoxFuture<'o, _> = Box::pin(async move {
+			let mut access =
+				match Self::begin_subject(&setup_store, &setup_tenant, &setup_subject, exclusive)
+					.await
+				{
+					Ok(access) => access,
+					Err(error) => {
+						let disposed = !crate::database::native::is_unconfirmed_disposal(&error);
+						return (Err(error), disposed);
+					}
+				};
+			let outcome = work(&mut access, PhantomData).await;
+			access.settle(outcome).await
+		});
+		Box::pin(async move {
+			let (value, starts) = crate::database::native::with_disposal_fence(
+				outside,
+				"Access::scoped_subject",
+				async move || operation.await,
+			)
+			.await?;
+			if let Some(starts) = starts {
+				Box::pin(starts.after_commit(outside)).await;
+			}
+			Ok(value.expect("Access::scoped_boxed_subject always opens"))
+		})
+	}
+
+	/// Open an ordinary or exclusive `Access` transaction on a peer's mapped
+	/// credential under an already-held outer `Access` lease (ADR 0234 Under-lease).
+	pub(crate) async fn scoped_on_under_lease<T>(
+		lease: &mut Self,
+		store: &Store,
+		identity: &SubjectIdentity,
+		exclusive: bool,
+		work: impl for<'a, 'b> AsyncFnOnce(&'a mut Self, &'b mut Self) -> Result<T>,
+	) -> Result<T> {
+		lease.tx.ensure_usable()?;
+		identity.check_binding(&store.pool).await?;
+		let mut tx = store.pool.begin_under_lease(&identity.tenancy()?).await?;
+		tx.inherit_distribution(lease.tx.distribution_hold());
+		let snapshot = identity.lock_with_mode(&mut tx, exclusive).await?;
+		let mut access = Self::from_transaction(
+			tx,
+			&store.pool,
+			store.deployment.as_str(),
+			Some(Self::wire_for(store, exclusive)),
+			identity,
+			snapshot,
+		);
+		let outcome = work(lease, &mut access).await;
+		access.finish(outcome).await
+	}
+
+	/// Open a credential-less Tenant subject `Access` transaction under an
+	/// already-held outer `Access` lease (ADR 0064, ADR 0234 Under-lease).
+	pub(crate) async fn scoped_subject_under_lease<T>(
+		lease: &mut Self,
+		store: &Store,
+		tenant: &str,
+		subject: &str,
+		exclusive: bool,
+		work: impl for<'a, 'b> AsyncFnOnce(&'a mut Self, &'b mut Self) -> Result<T>,
+	) -> Result<T> {
+		lease.tx.ensure_usable()?;
+		let identity = SubjectIdentity {
+			http_session: None,
+			credential_id: Uuid::nil(),
+			tenant: tenant.into(),
+			subject: subject.into(),
+		};
+		let mut tx = store.pool.begin_under_lease(&identity.tenancy()?).await?;
+		tx.inherit_distribution(lease.tx.distribution_hold());
+		let snapshot = Authorization::load_with_mode(&mut tx, tenant, exclusive).await?;
+		super::identity::require_live_subject(&mut *tx, &snapshot, subject).await?;
+		let mut access = Self::from_transaction(
+			tx,
+			&store.pool,
+			store.deployment.as_str(),
+			Some(Self::wire_for(store, exclusive)),
+			&identity,
+			snapshot,
+		);
+		let outcome = work(lease, &mut access).await;
+		access.finish(outcome).await
 	}
 
 	/// Open an `Access` transaction (ordinary or Authority Change for `actions`)

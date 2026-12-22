@@ -383,14 +383,13 @@ impl TenantAccess {
 				"Provider Credential requires a local Tenant and Run or maintenance purpose".into(),
 			));
 		}
-		let mut scope = self.repository.begin(&context.tenant).await?;
 		let id = if context.run.is_some() && !context.is_decision() {
 			context.provider_credential_id.ok_or_else(|| {
 				Error::Invalid("Provider Credential access has no resolved ID".into())
 			})?
 		} else {
-			scope
-				.bindings()
+			self.repository
+				.bindings(&context.tenant)
 				.await?
 				.into_iter()
 				.find(|binding| binding.tenant == context.tenant && binding.provider == provider)
@@ -404,7 +403,7 @@ impl TenantAccess {
 		{
 			return Err(Error::Forbidden);
 		}
-		let row = scope.get(id).await?;
+		let row = self.repository.get(&context.tenant, id).await?;
 		if row.tenant != context.tenant
 			|| row.provider != provider
 			|| row.base_url != provider.base_url()
@@ -416,7 +415,6 @@ impl TenantAccess {
 		// Reload the current pin on every call: rotation takes effect immediately;
 		// a later binding change cannot alter the ID admitted for this Run.
 		let version = row.require_active()?.to_owned();
-		scope.commit().await?;
 		Ok((row, version))
 	}
 }

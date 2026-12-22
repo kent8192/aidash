@@ -44,16 +44,21 @@ async fn existing_blob_size(
 	tenant: &str,
 	digest: &str,
 ) -> Result<Option<i64>> {
-	native::query_scalar(
+	let row: Option<(i64, Option<Uuid>)> = native::query_as(
 		&Query::select()
-			.column(Alias::new("size"))
+			.columns(["size", "reclaiming_token"].map(Alias::new))
 			.from(Alias::new("core_blobs"))
 			.and_where(Expr::col(Alias::new("tenant")).eq(tenant))
 			.and_where(Expr::col(Alias::new("digest")).eq(digest))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(&mut **tx)
-	.await
+	.columns(&["size", "reclaiming_token"])
+	.fetch_optional(&mut **tx)
+	.await?;
+	if row.is_some_and(|(_, token)| token.is_some()) {
+		return Err(Error::Conflict("OBJECT_RECLAIMING".into()));
+	}
+	Ok(row.map(|(size, _)| size))
 }
 
 async fn other_drive_staging(

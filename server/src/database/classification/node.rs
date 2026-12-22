@@ -108,8 +108,10 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		"run_safety_stops" => Audit,
 		"authorization_credentials"
 		| "oauth_connections"
+		| "oauth_connection_refresh_claims"
 		| "oauth_authorizations"
 		| "site_signins"
+		| "site_signin_claims"
 		| "identity_approval_preferences"
 		| "identity_approval_rules" => Subject("subject"),
 		"registry_requests" | "core_requests" => Subject("principal"),
@@ -289,8 +291,10 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "provider_authorizations"
 		| "provider_credential_bindings"
 		| "provider_credentials"
+		| "provider_credential_claims"
 		| "tenant_invitations"
 		| "tenant_secrets"
+		| "tenant_secret_claims"
 		| "tenant_deletions"
 		| "tenants"
 		| "memory_learning_discovery"

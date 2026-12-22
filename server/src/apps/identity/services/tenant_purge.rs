@@ -196,7 +196,12 @@ async fn capability_objects(store: &Store, tenant: &str) -> Result<()> {
 		let batch_tenant = tenant.to_owned();
 		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 			Box::pin(async move {
-				batch_store
+				enum Batch {
+					Done,
+					DeletedObjects,
+					ClaimedBlobs(Vec<(String, Uuid)>),
+				}
+				let step = batch_store
 					.pool
 					.scoped_with(outside, &scope(), async |tx| {
 						let ids: Vec<Uuid> = native::query_scalar(
@@ -212,7 +217,7 @@ async fn capability_objects(store: &Store, tenant: &str) -> Result<()> {
 						.scalar_all(&mut **tx)
 						.await?;
 						if ids.is_empty() {
-							let digests: Vec<String> = native::query_scalar(
+							let mut digests: Vec<String> = native::query_scalar(
 								&Query::select()
 									.column(Alias::new("digest"))
 									.from(Alias::new("core_blobs"))
@@ -220,14 +225,17 @@ async fn capability_objects(store: &Store, tenant: &str) -> Result<()> {
 										Expr::col(Alias::new("tenant"))
 											.eq(Expr::value(&batch_tenant)),
 									)
+									.order_by(Alias::new("digest"), reinhardt::query::Order::Asc)
 									.limit(OBJECT_BATCH)
 									.to_string(PostgresQueryBuilder),
 							)
 							.scalar_all(&mut **tx)
 							.await?;
 							if digests.is_empty() {
-								return Ok(true);
+								return Ok(Batch::Done);
 							}
+							digests.sort();
+							let mut claimed = Vec::with_capacity(digests.len());
 							for digest in digests {
 								let lock = format!("core-blob:{batch_tenant}:{digest}");
 								native::query(
@@ -241,31 +249,35 @@ async fn capability_objects(store: &Store, tenant: &str) -> Result<()> {
 								)
 								.execute(&mut **tx)
 								.await?;
-								let parsed = digest.parse().map_err(|_| {
-									crate::Error::Conflict("OBJECT_INTEGRITY".into())
-								})?;
-								batch_store
-									.capabilities
-									.blob_store()
-									.await?
-									.delete(&batch_tenant, parsed)
-									.await?;
-								native::query(
-									&Query::delete()
-										.from_table(Alias::new("core_blobs"))
+								let candidate = Uuid::now_v7();
+								let token: Option<Uuid> = native::query_scalar(
+									&Query::update()
+										.table(Alias::new("core_blobs"))
+										.value_expr(
+											Alias::new("reclaiming_token"),
+											reinhardt::query::SimpleExpr::CustomWithExpr(
+												"COALESCE(reclaiming_token, ?)".into(),
+												vec![Expr::value(candidate).into()],
+											),
+										)
 										.and_where(
 											Expr::col(Alias::new("tenant"))
 												.eq(Expr::value(&batch_tenant)),
 										)
 										.and_where(
-											Expr::col(Alias::new("digest")).eq(Expr::value(digest)),
+											Expr::col(Alias::new("digest"))
+												.eq(Expr::value(&digest)),
 										)
+										.returning_col(Alias::new("reclaiming_token"))
 										.to_string(PostgresQueryBuilder),
 								)
-								.execute(&mut **tx)
+								.scalar_optional(&mut **tx)
 								.await?;
+								if let Some(token) = token {
+									claimed.push((digest, token));
+								}
 							}
-							return Ok(false);
+							return Ok(Batch::ClaimedBlobs(claimed));
 						}
 						for id in ids {
 							batch_store
@@ -273,9 +285,49 @@ async fn capability_objects(store: &Store, tenant: &str) -> Result<()> {
 								.erase_committed(tx, &batch_tenant, id, true)
 								.await?;
 						}
-						Ok(false)
+						Ok(Batch::DeletedObjects)
 					})
-					.await
+					.await?;
+				match step {
+					Batch::Done => Ok(true),
+					Batch::DeletedObjects => Ok(false),
+					Batch::ClaimedBlobs(claimed) => {
+						let blobs = batch_store.capabilities.blob_store().await?;
+						for (digest, _) in &claimed {
+							let parsed = digest
+								.parse()
+								.map_err(|_| crate::Error::Conflict("OBJECT_INTEGRITY".into()))?;
+							blobs.delete(&batch_tenant, parsed).await?;
+						}
+						batch_store
+							.pool
+							.scoped_with(outside, &scope(), async |tx| {
+								for (digest, token) in claimed {
+									native::query(
+										&Query::delete()
+											.from_table(Alias::new("core_blobs"))
+											.and_where(
+												Expr::col(Alias::new("tenant"))
+													.eq(Expr::value(&batch_tenant)),
+											)
+											.and_where(
+												Expr::col(Alias::new("digest"))
+													.eq(Expr::value(digest)),
+											)
+											.and_where(
+												Expr::col(Alias::new("reclaiming_token"))
+													.eq(Expr::value(token)),
+											)
+											.to_string(PostgresQueryBuilder),
+									)
+									.execute(&mut **tx)
+									.await?;
+								}
+								Ok(false)
+							})
+							.await
+					}
+				}
 			})
 		})
 		.await

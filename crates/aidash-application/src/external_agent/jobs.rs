@@ -464,7 +464,9 @@ enum ExternalAgentPlan {
 		declined: bool,
 		permission_wait: Option<u64>,
 		claude_api_key_gateway: bool,
-		gateway: Option<ExternalAgentGateway>,
+		gateway_target:
+			Option<crate::ports::capabilities::reconciliation::ExternalAgentGatewayTarget>,
+		gateway_required: bool,
 	},
 }
 
@@ -511,33 +513,23 @@ pub(crate) async fn reconcile(
 				None
 			};
 			let claude_api_key_gateway = api_key_gateway_active(&*scope, &operation);
-			let mut gateway = None;
+			let mut gateway_target = None;
+			let mut gateway_required = false;
 			if let Some(recovery) = &replay {
 				if !recovery.submitted && !cancelling && claude_api_key_gateway {
-					match scope.external_agent_claude_gateway(operation.id).await {
-						Ok(found) => gateway = found,
-						Err(ref error) if is_secret_unavailable(error) => {}
-						Err(error) => return Err(error),
-					}
+					gateway_target = scope.external_agent_claude_gateway_target().await?;
 				}
 			} else if login.is_none()
 				&& !cancelling
 				&& operation.result["dispatch_pending"] == true
 				&& claude_api_key_gateway
 			{
-				match scope.external_agent_claude_gateway(id).await {
-					Ok(Some(found)) => gateway = Some(found),
-					Ok(None) => {
-						api_key_required(&mut operation);
-						persist(scope, &operation, &before).await?;
-						return Ok(ExternalAgentPlan::Done);
-					}
-					Err(ref error) if is_secret_unavailable(error) => {
-						api_key_required(&mut operation);
-						persist(scope, &operation, &before).await?;
-						return Ok(ExternalAgentPlan::Done);
-					}
-					Err(error) => return Err(error),
+				gateway_required = true;
+				gateway_target = scope.external_agent_claude_gateway_target().await?;
+				if gateway_target.is_none() {
+					api_key_required(&mut operation);
+					persist(scope, &operation, &before).await?;
+					return Ok(ExternalAgentPlan::Done);
 				}
 			}
 			Ok(ExternalAgentPlan::Active {
@@ -547,7 +539,8 @@ pub(crate) async fn reconcile(
 				cancelling,
 				declined,
 				claude_api_key_gateway,
-				gateway,
+				gateway_target,
+				gateway_required,
 			})
 		})
 	})
@@ -593,8 +586,89 @@ pub(crate) async fn reconcile(
 			declined,
 			permission_wait,
 			claude_api_key_gateway,
-			gateway,
+			gateway_target,
+			gateway_required,
 		} => {
+			let gateway = if let Some(target) = gateway_target {
+				match repository
+					.check_external_agent_claude_gateway(
+						outside,
+						id,
+						&target.tenant,
+						&target.subject,
+					)
+					.await
+				{
+					Ok(()) => {
+						let expected_for_token = expected.clone();
+						let minted = in_scope(repository, outside, snapshot, move |scope, _| {
+							Box::pin(async move {
+								let Some((loaded, current_cancelling)) =
+									authorize_scope(scope, id, snapshot.run_id).await?
+								else {
+									return Ok(Some(None));
+								};
+								let mut operation = loaded.operation;
+								if !state_matches(
+									&operation,
+									&expected_for_token,
+									current_cancelling,
+									cancelling,
+								) {
+									return Ok(Some(None));
+								}
+								let found = scope
+									.external_agent_claude_gateway_token(id, &target)
+									.await?;
+								if found.is_none() && gateway_required {
+									let before = operation.state.clone();
+									api_key_required(&mut operation);
+									persist(scope, &operation, &before).await?;
+									return Ok(None);
+								}
+								Ok(Some(found))
+							})
+						})
+						.await?;
+						let Some(gateway) = minted else {
+							return Ok(());
+						};
+						gateway
+					}
+					Err(ref error) if is_secret_unavailable(error) => {
+						if gateway_required {
+							let expected_for_fail = expected.clone();
+							in_scope(repository, outside, snapshot, move |scope, _| {
+								Box::pin(async move {
+									let Some((loaded, current_cancelling)) =
+										authorize_scope(scope, id, snapshot.run_id).await?
+									else {
+										return Ok(());
+									};
+									let mut operation = loaded.operation;
+									if !state_matches(
+										&operation,
+										&expected_for_fail,
+										current_cancelling,
+										cancelling,
+									) {
+										return Ok(());
+									}
+									let before = operation.state.clone();
+									api_key_required(&mut operation);
+									persist(scope, &operation, &before).await
+								})
+							})
+							.await?;
+							return Ok(());
+						}
+						None
+					}
+					Err(error) => return Err(error),
+				}
+			} else {
+				None
+			};
 			let health = runner.request(outside, "GET", "/v1/health", None).await?;
 			if expected.runner_instance.as_deref() != Some(instance(&health)?) {
 				return in_scope(repository, outside, snapshot, move |scope, _| {

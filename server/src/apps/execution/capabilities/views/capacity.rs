@@ -97,12 +97,21 @@ pub async fn allocations(
 pub async fn set_deployment(
 	#[inject] service: Depends<CapabilitiesManagement>,
 	#[inject] actor: Actor,
+	#[inject] origin: Option<crate::dashboard_auth::BrowserOrigin>,
 	Json(input): Json<CapacityLimitsInput>,
 ) -> ViewResult<Response> {
 	crate::http::json(
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 			async |outside| {
-				capacity_limits::set(outside, &service.runtime.store, &actor, None, input).await
+				capacity_limits::set(
+					outside,
+					&service.runtime.store,
+					&actor,
+					origin.as_ref(),
+					None,
+					input,
+				)
+				.await
 			},
 		))
 		.await,
@@ -117,6 +126,7 @@ pub async fn set_deployment(
 pub async fn set_tenant(
 	#[inject] service: Depends<CapabilitiesManagement>,
 	#[inject] actor: Actor,
+	#[inject] origin: Option<crate::dashboard_auth::BrowserOrigin>,
 	Path(tenant): Path<String>,
 	Json(input): Json<CapacityLimitsInput>,
 ) -> ViewResult<Response> {
@@ -127,6 +137,7 @@ pub async fn set_tenant(
 					outside,
 					&service.runtime.store,
 					&actor,
+					origin.as_ref(),
 					Some(&tenant),
 					input,
 				)
@@ -145,12 +156,20 @@ pub async fn set_tenant(
 pub async fn remove_tenant(
 	#[inject] service: Depends<CapabilitiesManagement>,
 	#[inject] actor: Actor,
+	#[inject] origin: Option<crate::dashboard_auth::BrowserOrigin>,
 	Path(tenant): Path<String>,
 ) -> ViewResult<Response> {
 	crate::http::json(
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 			async |outside| {
-				capacity_limits::remove(outside, &service.runtime.store, &actor, &tenant).await
+				capacity_limits::remove(
+					outside,
+					&service.runtime.store,
+					&actor,
+					origin.as_ref(),
+					&tenant,
+				)
+				.await
 			},
 		))
 		.await

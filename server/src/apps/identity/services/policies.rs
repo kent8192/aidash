@@ -2442,16 +2442,33 @@ impl PolicyAdministration {
 		let snapshot = if matches!(actor, Actor::DeploymentAdministrator) {
 			let origin = origin.as_ref().ok_or(Error::Forbidden)?;
 			let revision_actor = format!("deployment_administrator:oidc:{}", origin.identity_id);
+			aidash_application::authorization::validate_replacement(
+				&tenant,
+				input.expected_revision,
+				&input.bundle,
+				&revision_actor,
+			)?;
 			// A Tenant without a root record is refused with 404: only the Tenant
 			// creation API makes Tenants (ADR 0050).
-			control_service(f.clone())
-				.replace(
-					&tenant,
-					input.expected_revision,
-					input.bundle,
-					&revision_actor,
-				)
-				.await?
+			let scope = aidash_application::tenancy::TenancyScope::tenant(&tenant)?;
+			let bundle = input.bundle;
+			let expected_revision = input.expected_revision;
+			let revision = f
+				.store
+				.control_pool
+				.scoped_with(outside, &scope, async |tx| {
+					origin.require_deployment_administrator(tx, true).await?;
+					crate::apps::identity::repositories::replace_policy_in(
+						tx.as_mut(),
+						&tenant,
+						expected_revision,
+						&bundle,
+						&revision_actor,
+					)
+					.await
+				})
+				.await?;
+			Snapshot { revision, bundle }
 		} else {
 			self.administrations()
 				.run(actor, origin, &tenant, async |administrator| {
@@ -2488,9 +2505,31 @@ impl PolicyAdministration {
 	pub async fn transaction_revocations(&self, tenant: String) -> Result<Vec<Uuid>> {
 		crate::transactions::authority::pending(&self.runtime, &tenant, None).await
 	}
-	pub async fn evaluate(&self, tenant: String, input: Evaluation) -> Result<Decision> {
+	pub async fn evaluate(
+		&self,
+		outside: &mut OutsideTx,
+		origin: Option<BrowserOrigin>,
+		tenant: String,
+		input: Evaluation,
+	) -> Result<Decision> {
 		let f = self.runtime.clone();
-		control_service(f).evaluate(&tenant, &input).await
+		let origin = origin.ok_or(Error::Forbidden)?;
+		let scope = aidash_application::tenancy::TenancyScope::tenant(&tenant)?;
+		f.store
+			.control_pool
+			.scoped_with(outside, &scope, async |tx| {
+				origin.require_deployment_administrator(tx, true).await?;
+				let mut policy_scope =
+					crate::apps::identity::repositories::NativePolicyScope(tx.as_mut());
+				aidash_application::authorization::Authorization::evaluate_in(
+					&mut policy_scope,
+					&tenant,
+					&input,
+				)
+				.await
+				.map_err(Error::from)
+			})
+			.await
 	}
 	pub(crate) async fn simulate(
 		&self,

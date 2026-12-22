@@ -37,17 +37,21 @@ pub(crate) async fn lock_blob(
 	)
 	.execute(&mut **tx)
 	.await?;
-	let size = crate::database::native::query_scalar(
+	let row: Option<(i64, Option<Uuid>)> = crate::database::native::query_as(
 		&Query::select()
-			.column("size")
+			.columns(["size", "reclaiming_token"].map(Alias::new))
 			.from("core_blobs")
 			.and_where(Expr::col("tenant").eq(tenant))
 			.and_where(Expr::col("digest").eq(digest))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(&mut **tx)
+	.columns(&["size", "reclaiming_token"])
+	.fetch_optional(&mut **tx)
 	.await?;
-	Ok(size)
+	if row.is_some_and(|(_, token)| token.is_some()) {
+		return Err(Error::Conflict("OBJECT_RECLAIMING".into()));
+	}
+	Ok(row.map(|(size, _)| size))
 }
 
 async fn insert_blob(
@@ -120,6 +124,114 @@ impl Runtime {
 		}
 		Ok(())
 	}
+}
+
+enum OrphanBlobClaim {
+	Busy,
+	Retained,
+	Claimed(Uuid),
+}
+
+async fn claim_orphan_blob_tombstone(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	hash: &str,
+	id: Uuid,
+) -> Result<OrphanBlobClaim> {
+	let lock = format!("core-blob:{tenant}:{hash}");
+	let acquired: bool = crate::database::native::query_scalar(
+		&Query::select()
+			.expr(SimpleExpr::CustomWithExpr(
+				"(pg_try_advisory_xact_lock(hashtextextended(?, 0)))".into(),
+				vec![Expr::value(lock).into()],
+			))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut **tx)
+	.await?;
+	if !acquired {
+		return Ok(OrphanBlobClaim::Busy);
+	}
+	let existing: Option<(String, Option<Uuid>)> = crate::database::native::query_as(
+		&Query::select()
+			.columns(["digest", "reclaiming_token"].map(Alias::new))
+			.from(Alias::new("core_blobs"))
+			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+			.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(hash)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.columns(&["digest", "reclaiming_token"])
+	.fetch_optional(&mut **tx)
+	.await?;
+	if let Some((_, reclaiming)) = existing {
+		return Ok(if reclaiming.is_some() {
+			OrphanBlobClaim::Busy
+		} else {
+			OrphanBlobClaim::Retained
+		});
+	}
+	if other_writer(tx, tenant, hash, id).await? {
+		return Ok(OrphanBlobClaim::Retained);
+	}
+	let token = Uuid::now_v7();
+	// Persist a zero-byte reclaiming tombstone so concurrent publishers see
+	// OBJECT_RECLAIMING while physical deletion runs outside this transaction,
+	// and reclamation recovery finishes the sweep if this process crashes.
+	crate::database::native::query(
+		&Query::insert()
+			.into_table(Alias::new("core_blobs"))
+			.columns(["tenant", "digest", "size", "reclaiming_token"].map(Alias::new))
+			.values(vec![
+				tenant.to_owned().into(),
+				hash.to_owned().into(),
+				0_i64.into(),
+				token.into(),
+			])
+			.map_err(Error::Invalid)?
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **tx)
+	.await?;
+	Ok(OrphanBlobClaim::Claimed(token))
+}
+
+async fn delete_upload_row(
+	tx: &mut crate::database::native::Transaction,
+	tenant: Option<&str>,
+	id: Uuid,
+) -> Result<()> {
+	let mut delete = Query::delete();
+	delete
+		.from_table(Alias::new("core_blob_uploads"))
+		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)));
+	if let Some(tenant) = tenant {
+		delete.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)));
+	}
+	crate::database::native::query(&delete.to_string(PostgresQueryBuilder))
+		.execute(&mut **tx)
+		.await?;
+	Ok(())
+}
+
+async fn finish_orphan_blob_tombstone(
+	tx: &mut crate::database::native::Transaction,
+	tenant: Option<&str>,
+	id: Uuid,
+	hash: &str,
+	token: Uuid,
+) -> Result<()> {
+	let mut delete = Query::delete();
+	delete
+		.from_table(Alias::new("core_blobs"))
+		.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(hash)))
+		.and_where(Expr::col(Alias::new("reclaiming_token")).eq(Expr::value(token)));
+	if let Some(tenant) = tenant {
+		delete.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)));
+	}
+	crate::database::native::query(&delete.to_string(PostgresQueryBuilder))
+		.execute(&mut **tx)
+		.await?;
+	delete_upload_row(tx, tenant, id).await
 }
 
 /// The caller holds core-blob through deletion. A different reservation
@@ -680,52 +792,9 @@ impl Runtime {
 		let released = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
 			Box::pin(async move {
 				let scope = TenancyScope::tenant(&tenant_owned)?;
-				pool.scoped_with(outside, &scope, async |tx| {
-					let lock = format!("core-object:{id}");
-					let acquired: bool = crate::database::native::query_scalar(
-						&Query::select()
-							.expr(SimpleExpr::CustomWithExpr(
-								"(pg_try_advisory_xact_lock(hashtextextended(?, 0)))".into(),
-								vec![Expr::value(lock).into()],
-							))
-							.to_string(PostgresQueryBuilder),
-					)
-					.scalar_one(&mut **tx)
-					.await?;
-					if !acquired {
-						return Ok(false);
-					}
-					let mut reservation = Query::select();
-					reservation
-						.column("digest")
-						.from("core_blob_uploads")
-						.and_where(Expr::col("id").eq(Expr::value(id)))
-						.and_where(Expr::col("tenant").eq(tenant_owned.as_str()));
-					if expired {
-						// Recheck on the locked version so renewal and adoption fence
-						// stale sweep candidates. Do not block a concurrent publisher.
-						reservation
-							.and_where(transfer::expired())
-							.lock(reinhardt::query::LockType::Update)
-							.lock_behavior(reinhardt::query::LockBehavior::SkipLocked);
-					} else {
-						reservation.lock(reinhardt::query::LockType::Update);
-					}
-					let digest: Option<Option<String>> = crate::database::native::query_scalar(
-						&reservation.to_string(PostgresQueryBuilder),
-					)
-					.scalar_optional(&mut **tx)
-					.await?;
-					let hash = match (digest, expired) {
-						(None, true) => return Ok(false),
-						// A store may finish a put after the expiry sweep. Reconcile that
-						// digest once more, still under the normal publication lock and
-						// only if no later reservation or committed catalogue row owns it.
-						(None, false) => late,
-						(Some(hash), _) => hash,
-					};
-					if let Some(hash) = hash {
-						let lock = format!("core-blob:{tenant_owned}:{hash}");
+				let tombstone = pool
+					.scoped_with(outside, &scope, async |tx| {
+						let lock = format!("core-object:{id}");
 						let acquired: bool = crate::database::native::query_scalar(
 							&Query::select()
 								.expr(SimpleExpr::CustomWithExpr(
@@ -737,49 +806,74 @@ impl Runtime {
 						.scalar_one(&mut **tx)
 						.await?;
 						if !acquired {
-							return Ok(false);
+							return Ok(None);
 						}
-						let committed: Option<String> = crate::database::native::query_scalar(
-							&Query::select()
-								.column(Alias::new("digest"))
-								.from(Alias::new("core_blobs"))
-								.and_where(
-									Expr::col(Alias::new("tenant"))
-										.eq(Expr::value(tenant_owned.as_str())),
-								)
-								.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(&hash)))
-								.to_string(PostgresQueryBuilder),
+						let mut reservation = Query::select();
+						reservation
+							.column("digest")
+							.from("core_blob_uploads")
+							.and_where(Expr::col("id").eq(Expr::value(id)))
+							.and_where(Expr::col("tenant").eq(tenant_owned.as_str()));
+						if expired {
+							// Recheck on the locked version so renewal and adoption fence
+							// stale sweep candidates. Do not block a concurrent publisher.
+							reservation
+								.and_where(transfer::expired())
+								.lock(reinhardt::query::LockType::Update)
+								.lock_behavior(reinhardt::query::LockBehavior::SkipLocked);
+						} else {
+							reservation.lock(reinhardt::query::LockType::Update);
+						}
+						let digest: Option<Option<String>> = crate::database::native::query_scalar(
+							&reservation.to_string(PostgresQueryBuilder),
 						)
 						.scalar_optional(&mut **tx)
 						.await?;
-						if committed.is_none()
-							&& !other_writer(tx, &tenant_owned, &hash, id).await?
-						{
-							let digest = hash
-								.parse()
-								.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
-							runtime
-								.blob_store()
-								.await?
-								.delete(&tenant_owned, digest)
-								.await?;
+						let hash = match (digest, expired) {
+							(None, true) => return Ok(None),
+							// A store may finish a put after the expiry sweep. Reconcile that
+							// digest once more, still under the normal publication lock and
+							// only if no later reservation or committed catalogue row owns it.
+							(None, false) => late,
+							(Some(hash), _) => hash,
+						};
+						if let Some(hash) = hash {
+							let token =
+								claim_orphan_blob_tombstone(tx, &tenant_owned, &hash, id).await?;
+							match token {
+								OrphanBlobClaim::Busy => return Ok(None),
+								OrphanBlobClaim::Retained => {
+									delete_upload_row(tx, Some(&tenant_owned), id).await?;
+									return Ok(Some(None));
+								}
+								OrphanBlobClaim::Claimed(token) => {
+									return Ok(Some(Some((hash, token))));
+								}
+							}
 						}
-					}
-					crate::database::native::query(
-						&Query::delete()
-							.from_table(Alias::new("core_blob_uploads"))
-							.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
-							.and_where(
-								Expr::col(Alias::new("tenant"))
-									.eq(Expr::value(tenant_owned.as_str())),
-							)
-							.to_string(PostgresQueryBuilder),
-					)
-					.execute(&mut **tx)
+						delete_upload_row(tx, Some(&tenant_owned), id).await?;
+						Ok(Some(None))
+					})
 					.await?;
-					Ok(true)
-				})
-				.await
+				let Some(tombstone) = tombstone else {
+					return Ok(false);
+				};
+				if let Some((hash, token)) = tombstone {
+					let digest: aidash_domain::capabilities::Digest = hash
+						.parse()
+						.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
+					runtime
+						.blob_store()
+						.await?
+						.delete(&tenant_owned, digest)
+						.await?;
+					pool.scoped_with(outside, &scope, async |tx| {
+						finish_orphan_blob_tombstone(tx, Some(&tenant_owned), id, &hash, token)
+							.await
+					})
+					.await?;
+				}
+				Ok(true)
 			})
 		})
 		.await
@@ -1013,51 +1107,38 @@ impl Runtime {
 						return Ok(false);
 					}
 					if let Some(hash) = intent["digest"].as_str() {
-						let digest = hash.parse().map_err(|_| {
-							Error::Conflict("invalid object ownership intent".into())
-						})?;
+						let _digest: aidash_domain::capabilities::Digest =
+							hash.parse().map_err(|_| {
+								Error::Conflict("invalid object ownership intent".into())
+							})?;
 						let tenant = intent["tenant"].as_str().ok_or(Error::Forbidden)?;
-						let lock = format!("core-blob:{tenant}:{hash}");
-						let acquired: bool = crate::database::native::query_scalar(
-							&Query::select()
-								.expr(SimpleExpr::CustomWithExpr(
-									"(pg_try_advisory_xact_lock(hashtextextended(?, 0)))".into(),
-									vec![Expr::value(lock).into()],
-								))
-								.to_string(PostgresQueryBuilder),
-						)
-						.scalar_one(&mut **tx)
-						.await?;
-						if !acquired {
-							return Ok(false);
-						}
-						let exists: Option<String> = crate::database::native::query_scalar(
-							&Query::select()
-								.column(Alias::new("digest"))
-								.from(Alias::new("core_blobs"))
-								.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-								.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(hash)))
-								.to_string(PostgresQueryBuilder),
-						)
-						.scalar_optional(&mut **tx)
-						.await?;
-						if exists.is_none() && !other_writer(tx, tenant, hash, id).await? {
-							self.blob_store().await?.delete(tenant, digest).await?;
+						match claim_orphan_blob_tombstone(tx, tenant, hash, id).await? {
+							OrphanBlobClaim::Busy => return Ok(None),
+							OrphanBlobClaim::Retained => {
+								delete_upload_row(tx, Some(tenant), id).await?;
+								return Ok(Some(None));
+							}
+							OrphanBlobClaim::Claimed(token) => {
+								return Ok(Some(Some((tenant.to_owned(), hash.to_owned(), token))));
+							}
 						}
 					}
-					crate::database::native::query(
-						&Query::delete()
-							.from_table(Alias::new("core_blob_uploads"))
-							.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
-							.to_string(PostgresQueryBuilder),
-					)
-					.execute(&mut **tx)
-					.await?;
-					Ok(true)
+					delete_upload_row(tx, None, id).await?;
+					Ok(Some(None))
 				})
 				.await?;
-			if !removed {
+			let Some(tombstone) = removed else {
 				continue;
+			};
+			if let Some((tenant, hash, token)) = tombstone {
+				let digest: aidash_domain::capabilities::Digest = hash
+					.parse()
+					.map_err(|_| Error::Conflict("invalid object ownership intent".into()))?;
+				self.blob_store().await?.delete(&tenant, digest).await?;
+				pool.scoped_with(outside, &MAINTENANCE, async |tx| {
+					finish_orphan_blob_tombstone(tx, Some(&tenant), id, &hash, token).await
+				})
+				.await?;
 			}
 			match tokio::fs::remove_file(self.object_path(id)).await {
 				Ok(()) => {}

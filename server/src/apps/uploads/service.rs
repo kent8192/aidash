@@ -794,9 +794,9 @@ pub(crate) fn resume(store: &Store, tenant: String, id: Uuid) {
 	}
 }
 
-/// The person's assembled upload, locked until the caller's transaction ends,
-/// as a consumer takes it.
-pub(crate) async fn uploaded(store: &Store, access: &mut Access, id: Uuid) -> Result<UploadedFile> {
+/// The person's assembled upload metadata, locked until the caller's
+/// transaction ends, without reading BlobStore bytes.
+pub(crate) async fn uploaded_row(access: &mut Access, id: Uuid) -> Result<UploadedFile> {
 	let row = load(access, id).await?;
 	let claim = row
 		.claim
@@ -823,9 +823,25 @@ pub(crate) async fn uploaded(store: &Store, access: &mut Access, id: Uuid) -> Re
 			Error::Conflict("UPLOAD_INCOMPLETE".into())
 		});
 	};
-	let length = row.length as u64;
-	let end = length.min(SNIFF_BYTES as u64);
-	let mut prefix = Vec::new();
+	Ok(UploadedFile {
+		id: row.id,
+		filename: row.filename,
+		media_type: row.media_type,
+		size: row.length as u64,
+		digest,
+		prefix: Vec::new(),
+		claim,
+	})
+}
+
+/// The person's assembled upload, locked until the caller's transaction ends,
+/// as a consumer takes it.
+pub(crate) async fn uploaded(store: &Store, access: &mut Access, id: Uuid) -> Result<UploadedFile> {
+	let mut file = uploaded_row(access, id).await?;
+	if file.claim.is_some() {
+		return Ok(file);
+	}
+	let end = file.size.min(SNIFF_BYTES as u64);
 	if end > 0 {
 		let reader = store
 			.capabilities
@@ -833,24 +849,16 @@ pub(crate) async fn uploaded(store: &Store, access: &mut Access, id: Uuid) -> Re
 			.await?
 			.get(
 				&access.identity.tenant,
-				digest
+				file.digest
 					.parse()
 					.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?,
 				Some(0..end),
 			)
 			.await?
 			.ok_or_else(unavailable)?;
-		reader.take(end).read_to_end(&mut prefix).await?;
+		reader.take(end).read_to_end(&mut file.prefix).await?;
 	}
-	Ok(UploadedFile {
-		id: row.id,
-		filename: row.filename,
-		media_type: row.media_type,
-		size: length,
-		digest,
-		prefix,
-		claim,
-	})
+	Ok(file)
 }
 
 /// Re-lock the same unexpired upload for publication after private PNG

@@ -18,11 +18,12 @@ use aidash_domain::{
 	},
 };
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use uuid::Uuid;
 #[async_trait]
-pub trait HomeScope: Send + Sized {
+pub trait HomeScope: Send {
 	fn identity(&self) -> ExecutionPrincipal;
 	/// Whether the acting identity is a human user (`SubjectKind::User`), not an Agent or Service.
 	fn is_human(&self) -> bool;
@@ -98,18 +99,32 @@ pub trait HomeScope: Send + Sized {
 		subject: &str,
 		key: &str,
 	) -> Result<Task>;
-	/// Rejected effects retain durable denial audit behavior; cancellation drops the physical transaction.
-	async fn finish(self, result: Result<()>) -> Result<()>;
 }
 #[async_trait]
 pub trait HomeRepository: Send + Sync {
-	type Scope: HomeScope;
 	/// The address of the Node Home sends its requests as: the Node the
 	/// Thread belongs to.
 	async fn node_address(&self, thread: Uuid) -> Result<String>;
 	fn identity(&self) -> Option<ExecutionPrincipal>;
-	async fn begin(&self) -> Result<Self::Scope>;
-	async fn description(&self, node: &str, grant: Uuid) -> Result<(Self::Scope, Description)>;
+	/// Runs `work` inside a Home authority scope. Rejected effects retain
+	/// durable denial audit behavior; cancellation drops the physical transaction.
+	fn with_scope<'o>(
+		&'o self,
+		work: Box<
+			dyn for<'s> FnOnce(&'s mut dyn HomeScope) -> BoxFuture<'s, Result<()>> + Send + 'static,
+		>,
+	) -> BoxFuture<'o, Result<()>>;
+	/// Runs `work` inside a described grant lease scope.
+	fn with_description<'o>(
+		&'o self,
+		node: String,
+		grant: Uuid,
+		work: Box<
+			dyn for<'s> FnOnce(&'s mut dyn HomeScope, Description) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>>;
 	/// Deserialize directly from bounded response bytes to preserve strict wire decoding.
 	async fn request<T: DeserializeOwned + Send>(
 		&self,

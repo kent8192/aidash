@@ -79,7 +79,8 @@ pub async fn control(
 							crate::authorization::execution::safety_stop::stop(
 								outside,
 								&runtime,
-								stop_actor(browser),
+								browser.as_ref(),
+								stop_actor(browser.clone()),
 								id,
 								input,
 								operation,

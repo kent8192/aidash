@@ -678,6 +678,14 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0184_merge_decisions_and_inputs"),
 	("identity", "0185_plan_refresh_claims"),
 	("identity", "0186_plan_refresh_claims_state"),
+	("identity", "0187_site_signin_claims"),
+	("identity", "0188_site_signin_claims_state"),
+	("identity", "0189_oauth_refresh_claims"),
+	("identity", "0190_oauth_refresh_claims_state"),
+	("identity", "0191_tenant_secret_claims"),
+	("identity", "0192_tenant_secret_claims_state"),
+	("identity", "0193_provider_credential_claims"),
+	("identity", "0194_provider_credential_claims_state"),
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
@@ -1073,8 +1081,8 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 		head("registry"),
 		["0128_merge_topology_and_external_agent_descriptor"]
 	);
-	assert_eq!(head("identity"), ["0186_plan_refresh_claims_state"]);
-	assert_eq!(head("execution"), ["0311_drive_job_staging_state"]);
+	assert_eq!(head("identity"), ["0194_provider_credential_claims_state"]);
+	assert_eq!(head("execution"), ["0313_core_blob_reclaiming_state"]);
 	assert_eq!(head("knowledge"), ["0078_drive_index_staging_state"]);
 	assert_eq!(head("workspaces"), ["0145_drop_task_plan_node_stops"]);
 	assert_eq!(
@@ -1092,7 +1100,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		186
+		191
 	);
 	let tables = migrations
 		.iter()
@@ -2407,14 +2415,14 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0312_policy_probe")
+		.get_migration("execution", "0314_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
 		vec![(
 			"execution".to_owned(),
-			"0311_drive_job_staging_state".to_owned()
+			"0313_core_blob_reclaiming_state".to_owned()
 		)]
 	);
 	assert!(generated.operations.is_empty());
@@ -3250,7 +3258,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		186
+		191
 	);
 }
 

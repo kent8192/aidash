@@ -1087,11 +1087,18 @@ impl DashboardSessions {
 			.await?
 			.contract())
 	}
-	pub(crate) async fn admin_restore_identity(&self, id: Uuid) -> Result<http::StatusCode> {
+	pub(crate) async fn admin_restore_identity(
+		&self,
+		actor: Option<BrowserOrigin>,
+		id: Uuid,
+	) -> Result<http::StatusCode> {
+		let pool = &self.runtime.store.pool;
 		if let Some(authority) = &self.runtime.config.common_auth {
-			let pool = &self.runtime.store.pool;
 			let row = pool
 				.atomic(&TenancyScope::NoTenant, async |tx| {
+					if let Some(origin) = actor.as_ref() {
+						origin.require_deployment_administrator(tx, true).await?;
+					}
 					DashboardIdentity::find(tx, id).await
 				})
 				.await?;
@@ -1113,6 +1120,9 @@ impl DashboardSessions {
 					aidash_application::tenancy::DeploymentScopeReason::IdentityStatus,
 				);
 				pool.atomic(&scope, async |tx| {
+					if let Some(origin) = actor.as_ref() {
+						origin.require_deployment_administrator(tx, true).await?;
+					}
 					DashboardIdentity::restore_common(tx, id, Utc::now()).await
 				})
 				.await?;
@@ -1120,7 +1130,7 @@ impl DashboardSessions {
 			}
 			return Ok(http::StatusCode::NO_CONTENT);
 		}
-		crate::bootstrap::dashboard_authority(&self.runtime)
+		crate::bootstrap::dashboard_authority_as(&self.runtime, actor)
 			.restore(id)
 			.await?;
 		Ok(http::StatusCode::NO_CONTENT)
@@ -1154,6 +1164,7 @@ impl DashboardSessions {
 		input: Approval,
 	) -> Result<ApprovedMapping> {
 		validate(&input)?;
+		let origin = actor.clone();
 		let actor = deployment_administrator_actor(actor)?;
 		let approve = || {
 			DashboardRegistrationRequest::approve(
@@ -1166,6 +1177,7 @@ impl DashboardSessions {
 				},
 				Default::default(),
 				&actor,
+				origin.as_ref(),
 				digest(&random_secret()),
 				self.runtime.config.dashboard_policy(),
 			)
@@ -1198,10 +1210,12 @@ impl DashboardSessions {
 			.config
 			.dashboard_session()
 			.map(|config| config.session_idle_seconds);
+		let origin = actor.clone();
 		DashboardRegistrationRequest::reject(
 			&self.runtime.store.pool,
 			id,
 			&deployment_administrator_actor(actor)?,
+			origin.as_ref(),
 			idle_seconds,
 		)
 		.await
@@ -1211,15 +1225,18 @@ impl DashboardSessions {
 		actor: Option<BrowserOrigin>,
 		id: Uuid,
 	) -> Result<IdentityView> {
+		let origin = actor.clone();
 		DashboardIdentity::erase_display(
 			&self.runtime.store.pool,
 			id,
+			origin.as_ref(),
 			deployment_administrator_actor(actor)?.decision_actor(),
 		)
 		.await
 	}
 	pub(crate) async fn deployment_administrator_grant(
 		&self,
+		actor: Option<BrowserOrigin>,
 		id: Uuid,
 		input: DeploymentAdministratorGrantInput,
 	) -> Result<DeploymentAdministratorGrant> {
@@ -1227,6 +1244,7 @@ impl DashboardSessions {
 		DashboardDeploymentAdministratorGrant::change_enabled(
 			&self.runtime.store.pool,
 			id,
+			actor.as_ref(),
 			input.enabled,
 			input.expected_revision,
 		)
@@ -1250,12 +1268,14 @@ impl DashboardSessions {
 		input: MappingRevision,
 	) -> Result<http::StatusCode> {
 		validate(&input)?;
+		let origin = actor.clone();
 		let actor = deployment_administrator_actor(actor)?;
 		DashboardMapping::disable(
 			&self.runtime.store.pool,
 			id,
 			input.expected_revision,
 			&actor,
+			origin.as_ref(),
 		)
 		.await?;
 		crate::apps::identity::services::plan_connections::retire_disabled_mapping(
@@ -1384,7 +1404,27 @@ async fn exchange_identity(
 	.map_err(Into::into)
 }
 
+/// Evidence that a Deployment Administrator's identity, grant, and session or
+/// host token were checked (and share-locked when requested) in the wrapped
+/// transaction.
+pub(crate) struct CheckedDeploymentAdministrator<'a, E: TransactionExecutor + ?Sized>(&'a mut E);
+
+impl<'a, E: TransactionExecutor + ?Sized> CheckedDeploymentAdministrator<'a, E> {
+	pub(crate) fn executor(&mut self) -> &mut E {
+		self.0
+	}
+}
+
 impl BrowserOrigin {
+	pub(crate) async fn prove_deployment_administrator<'a, E: TransactionExecutor + ?Sized>(
+		&self,
+		tx: &'a mut E,
+		lock: bool,
+	) -> Result<CheckedDeploymentAdministrator<'a, E>> {
+		self.require_deployment_administrator(tx, lock).await?;
+		Ok(CheckedDeploymentAdministrator(tx))
+	}
+
 	pub(crate) async fn require_deployment_administrator<E: TransactionExecutor + ?Sized>(
 		&self,
 		tx: &mut E,
