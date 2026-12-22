@@ -277,6 +277,8 @@ pub enum PilotGateInput {
 	/// The queue reopened failed items after a Breaker Hold.
 	AttemptsReopened,
 	ConsumerAuthorityRevoked,
+	/// What the consumer read no longer lies where it was handed over.
+	DeliveryChanged,
 	/// Name the one queue item whose work reads the current sample.
 	DesignateVerifier {
 		item_id: String,
@@ -334,6 +336,7 @@ pub enum PilotGateEvent {
 	SampleDelivered(PilotDelivery),
 	DeliverableTainted(DeliverableId),
 	ConsumerAuthorityRevoked,
+	DeliveryChanged,
 	CheckStarted(PilotCheck),
 	CheckConcluded {
 		check: PilotCheck,
@@ -927,6 +930,10 @@ impl PilotGate {
 				Some(_) => vec![PilotGateEvent::ConsumerAuthorityRevoked],
 				None => vec![],
 			},
+			PilotGateInput::DeliveryChanged => match active {
+				Some(_) => vec![PilotGateEvent::DeliveryChanged],
+				None => vec![],
+			},
 			PilotGateInput::DesignateVerifier { item_id } => {
 				let sample = sample.ok_or(GateRefusal::VerifierRefused)?;
 				match &sample.verifier {
@@ -1221,7 +1228,9 @@ impl PilotGate {
 					active.release_sample();
 				}
 			}
-			PilotGateEvent::ConsumerAuthorityRevoked => self.active_mut()?.void_proof(),
+			PilotGateEvent::ConsumerAuthorityRevoked | PilotGateEvent::DeliveryChanged => {
+				self.active_mut()?.void_proof();
+			}
 			PilotGateEvent::CheckStarted(check) => {
 				let active = self.active_mut()?;
 				if check.sequence <= active.check_sequence {

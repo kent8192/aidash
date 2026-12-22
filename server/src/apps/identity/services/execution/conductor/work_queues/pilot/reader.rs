@@ -59,18 +59,30 @@ pub(crate) enum PilotReadOutcome {
 	},
 }
 
+/// What the consumer's access shows of a result at one moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Standing {
+	/// Every file is where it was handed over, and the consumer may read it.
+	Unchanged,
+	/// The consumer may not read at least one file.
+	Denied,
+	/// The consumer may read what is there, but a file is gone or replaced.
+	Changed,
+}
+
 /// Reads one sample as the Run the host resolved from the journaled delivery.
 #[async_trait::async_trait]
 pub(crate) trait ConsumerReader: Send + Sync {
 	async fn read(&self, sample: &Sample, consumer: Uuid) -> PilotReadOutcome;
-	/// Whether the consumer may read the result at this moment of the host's own
-	/// transaction. Asks the database only.
-	async fn may_read_in(
+	/// How the result stands for the consumer at this moment of the host's own
+	/// transaction. Asks the database only, so the manifest of a Space Base is
+	/// left to the next read.
+	async fn standing_in(
 		&self,
 		tx: &mut native::Transaction,
 		sample: &Sample,
 		consumer: Uuid,
-	) -> Result<bool>;
+	) -> Result<Standing>;
 }
 
 /// Whose access opens the read.
@@ -282,12 +294,12 @@ impl ConsumerReader for ConsumerRunReader<'_> {
 		}
 	}
 
-	async fn may_read_in(
+	async fn standing_in(
 		&self,
 		tx: &mut native::Transaction,
 		sample: &Sample,
 		consumer: Uuid,
-	) -> Result<bool> {
+	) -> Result<Standing> {
 		let files = sample.result.as_ref().map_or(&[][..], |r| &r.files);
 		let tenant = sample.check.route.queue.tenant();
 		let run = RunInput::read_run(&mut **tx, consumer).await?;
@@ -302,26 +314,13 @@ impl ConsumerReader for ConsumerRunReader<'_> {
 		};
 		let mut access = match opened {
 			Ok(Some(access)) => access,
-			Ok(None) => return Ok(false),
-			Err(error) if error.is_forbidden() => return Ok(false),
+			Ok(None) => return Ok(Standing::Denied),
+			Err(error) if error.is_forbidden() => return Ok(Standing::Denied),
 			Err(error) => return Err(error),
 		};
-		let mut looked = Ok(());
-		for file in files {
-			looked = look_up(&mut access, tenant, run.thread_id, file)
-				.await
-				.map(|_| ());
-			if looked.is_err() {
-				break;
-			}
-		}
+		let standing = standing_of(&mut access, tenant, run.thread_id, files).await;
 		access.finish_borrow().await?;
-		match looked {
-			// What is gone says nothing about the authority.
-			Ok(()) | Err(Error::NotFound(_)) => Ok(true),
-			Err(error) if error.is_forbidden() => Ok(false),
-			Err(error) => Err(error),
-		}
+		standing
 	}
 }
 
@@ -363,6 +362,32 @@ fn place_name(place: &DeliverableBinding) -> String {
 		}
 		_ => "delivered file".into(),
 	}
+}
+
+/// Look at every file: a missing one never hides that another is denied.
+async fn standing_of(
+	access: &mut Access,
+	tenant: &str,
+	thread: Uuid,
+	files: &[ItemFile],
+) -> Result<Standing> {
+	let mut standing = Standing::Unchanged;
+	for file in files {
+		let there = match look_up(access, tenant, thread, file).await {
+			Ok(Lookup::Found(Found::Blob(digest) | Found::Inline(digest))) => {
+				digest == file.digest.as_str()
+			}
+			Ok(Lookup::Found(Found::Absent) | Lookup::InSpace { space: None, .. })
+			| Err(Error::NotFound(_)) => false,
+			Ok(Lookup::InSpace { space: Some(_), .. }) => true,
+			Err(error) if error.is_forbidden() => return Ok(Standing::Denied),
+			Err(error) => return Err(error),
+		};
+		if !there {
+			standing = Standing::Changed;
+		}
+	}
+	Ok(standing)
 }
 
 /// Find one file under the access of the Run that works in `thread`.

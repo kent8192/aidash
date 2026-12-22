@@ -538,7 +538,13 @@ impl Side {
 				return Ok(false);
 			}
 			Step::RevokeConsumer { .. } => {
-				self.report(&PilotGateInput::ConsumerAuthorityRevoked, now)?;
+				// Either way the consumer can no longer read what it read.
+				let input = if self.revocations % 2 == 0 {
+					PilotGateInput::ConsumerAuthorityRevoked
+				} else {
+					PilotGateInput::DeliveryChanged
+				};
+				self.report(&input, now)?;
 				self.revocations += 1;
 			}
 			Step::Resume { person, .. } => {

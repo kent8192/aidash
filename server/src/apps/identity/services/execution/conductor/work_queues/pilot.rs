@@ -44,7 +44,7 @@ use aidash_domain::{
 	},
 };
 use chrono::{DateTime, Utc};
-use reader::{ConsumerReader, ConsumerRunReader, Mismatch, PilotReadOutcome};
+use reader::{ConsumerReader, ConsumerRunReader, Mismatch, PilotReadOutcome, Standing};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -612,6 +612,8 @@ enum Lost {
 	Authority,
 	/// A confirmed Deliverable Taint reaches the result.
 	Tainted(DeliverableId),
+	/// The result is no longer where the consumer read it.
+	Changed,
 }
 
 /// Whether what `sample` shows still holds in this transaction. Its consumer's
@@ -635,14 +637,17 @@ async fn lost_in(
 			return Ok(Some(Lost::Tainted(delivery.deliverable_id)));
 		}
 	}
-	if let Consumer::Reads { run, .. } = &sample.consumer
-		&& !reader
-			.may_read_in(access.tx.native_mut(), sample, *run)
-			.await?
-	{
-		return Ok(Some(Lost::Authority));
-	}
-	Ok(None)
+	let Consumer::Reads { run, .. } = &sample.consumer else {
+		return Ok(None);
+	};
+	let standing = reader
+		.standing_in(access.tx.native_mut(), sample, *run)
+		.await?;
+	Ok(match standing {
+		Standing::Unchanged => None,
+		Standing::Denied => Some(Lost::Authority),
+		Standing::Changed => Some(Lost::Changed),
+	})
 }
 
 /// The sample whose proof lets the waiting items of `queue` start.
@@ -695,6 +700,7 @@ pub(super) async fn recheck_proof_in(
 		None => return Ok(()),
 		Some(Lost::Authority) => PilotGateInput::ConsumerAuthorityRevoked,
 		Some(Lost::Tainted(id)) => PilotGateInput::DeliverableTainted(id),
+		Some(Lost::Changed) => PilotGateInput::DeliveryChanged,
 	};
 	observe_in(&f.store, &mut **access.tx, state, queue, &input, at.now).await
 }
@@ -901,6 +907,8 @@ async fn conclude_in(
 	};
 	let found = match lost {
 		None => found,
+		// The check stays open, and the next read finds what is there now.
+		Some(Lost::Changed) => return Ok(PilotVerificationStepResult::Stale),
 		Some(Lost::Tainted(id)) => {
 			let input = PilotGateInput::DeliverableTainted(id);
 			observe_in(&f.store, &mut **access.tx, state, queue, &input, at.now).await?;

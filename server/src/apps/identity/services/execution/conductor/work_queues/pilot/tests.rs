@@ -791,13 +791,17 @@ impl ConsumerReader for Scripted<'_> {
 		}
 	}
 
-	async fn may_read_in(
+	async fn standing_in(
 		&self,
 		_tx: &mut native::Transaction,
 		_sample: &Sample,
 		_consumer: Uuid,
-	) -> Result<bool> {
-		Ok(self.may_read.load(Ordering::SeqCst))
+	) -> Result<Standing> {
+		Ok(if self.may_read.load(Ordering::SeqCst) {
+			Standing::Unchanged
+		} else {
+			Standing::Denied
+		})
 	}
 }
 
@@ -1191,6 +1195,86 @@ fn a_consumer_that_lost_its_access_ends_the_proof(#[from(database)] database: Da
 		reader.may_read.store(true, Ordering::SeqCst);
 		card.step(Utc::now(), &reader).await;
 		assert!(card.admitted(2).await);
+	});
+}
+
+/// A receipt clears the bulk only while it describes what is there. The next
+/// read then finds the file missing and names another sample.
+#[rstest]
+fn a_file_that_is_gone_ends_the_proof(#[from(database)] database: DatabaseFuture) {
+	on_deep_stack(database, |database| async move {
+		let card = PilotCard::new(&database, "pilot-gone", 15).await;
+		let file = card.drive_file("out/a.txt", b"page a", b"page a").await;
+		card.finish(1, &[file]).await;
+		assert!(matches!(
+			card.step(Utc::now(), &card.reader()).await,
+			PilotVerificationStepResult::Verified { .. }
+		));
+		let mut tx = card.env.begin().await;
+		let (sql, values) = Query::delete()
+			.from_table(Alias::new("drive_entries"))
+			.and_where(Expr::col("tenant").eq(card.env.tenant.as_str()))
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(values)).await.unwrap();
+		tx.commit().await.unwrap();
+		card.recheck(&card.reader()).await;
+		assert!(!card.admitted(2).await);
+		assert_eq!(
+			card.step(Utc::now(), &card.reader()).await,
+			PilotVerificationStepResult::RepairableFailure {
+				attempts: 1,
+				taint_recorded: false,
+				intervention: None,
+			}
+		);
+		assert_eq!(card.gate().await.sample_item(), Some(item(2).as_str()));
+	});
+}
+
+#[rstest]
+fn a_missing_file_does_not_hide_a_denied_one(#[from(database)] database: DatabaseFuture) {
+	on_deep_stack(database, |database| async move {
+		let card = PilotCard::new(&database, "pilot-mixed", 15).await;
+		let stored = card.drive_file("out/a.txt", b"page a", b"page a").await;
+		let Place::Drive {
+			drive_id, version, ..
+		} = stored.place
+		else {
+			unreachable!()
+		};
+		// The consumer's Thread has another Space than the second file.
+		let elsewhere = Output {
+			place: Place::SpaceBase {
+				space_id: Uuid::new_v4(),
+				path: "out/b.txt".into(),
+			},
+			..output(drive_id, version, "out/b.txt", b"page b")
+		};
+		let absent = output(drive_id, version, "out/absent.txt", b"page");
+		card.finish(1, &[absent, elsewhere]).await;
+		let reader = card.reader();
+		let host = Host::Subject(&card.env.alice);
+		let mut sample = advance(&card.federation, host, &card.at(Utc::now()), &reader)
+			.await
+			.unwrap()
+			.expect("the finished sample starts a check");
+		let Consumer::Reads { run, .. } = sample.consumer else {
+			panic!("a Run of the collector reads the result");
+		};
+		let files = &mut sample.result.as_mut().unwrap().files;
+		files.sort_by_key(|file| !matches!(file.place, DeliverableBinding::DriveVersion { .. }));
+		assert_eq!(files.len(), 2);
+		let mut tx = card.env.begin().await;
+		assert_eq!(
+			reader.standing_in(&mut tx, &sample, run).await.unwrap(),
+			Standing::Denied
+		);
+		sample.result.as_mut().unwrap().files.truncate(1);
+		assert_eq!(
+			reader.standing_in(&mut tx, &sample, run).await.unwrap(),
+			Standing::Changed
+		);
+		tx.commit().await.unwrap();
 	});
 }
 
