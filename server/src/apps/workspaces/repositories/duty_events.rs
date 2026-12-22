@@ -322,6 +322,22 @@ pub(crate) async fn lock_webhook(
 		.transpose()
 }
 
+/// The published secret version of a webhook, or `None` without that webhook.
+pub(crate) async fn webhook_version(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	trigger: Uuid,
+) -> Result<Option<Option<String>>> {
+	Ok(DutyTriggerRecord::objects()
+		.filter(DutyTriggerRecord::field_tenant().eq(tenant.to_owned()))
+		.filter(DutyTriggerRecord::field_id().eq(trigger))
+		.all_with_executor(tx)
+		.await
+		.map_err(framework)?
+		.pop()
+		.map(|row| row.webhook_secret_version))
+}
+
 pub(crate) async fn publish_webhook_version(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,

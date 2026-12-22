@@ -175,8 +175,11 @@ late call. A resource lives once: deleting it retires its name, and every later
 create or write of that name fails. A cleanup that destroys versions one by one
 deletes the resource only while it is empty, so it cannot remove what a newer
 owner of the same record wrote. PostgreSQL decides both under the resource's
-row lock. Secret Manager keeps an empty, expiring secret with the label
-`retired` under the name.
+row lock. For a Store outside the database, `retired_secret_names` records the
+name before the deletion. Later writes of it are refused, and a sweep deletes
+again what a write sent before the deletion left there. The record names no
+Tenant and is kept after the Tenant's purge; the pause between its sweeps
+doubles each time.
 
 Limit work on a token with `OutsideTx::deadline`, never with a plain timeout.
 A deadline ends external I/O at once, but it waits for a transaction the task

@@ -406,11 +406,31 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 					store
 						.retire_older(&tenant, trigger, &version, previous.as_deref())
 						.await
+				} else if outside.is_usable() {
+					let scope = aidash_application::tenancy::TenancyScope::tenant(&tenant)?;
+					let published = f
+						.store
+						.pool
+						.scoped_with(outside, &scope, async |tx| {
+							repository::webhook_version(tx.as_mut(), &tenant, trigger).await
+						})
+						.await;
+					match published {
+						// Refused with its trigger: nothing will name this secret.
+						Ok(None) => store.delete(&tenant, trigger).await,
+						Ok(Some(published)) if published.as_ref() != Some(&version) => {
+							store.destroy(&tenant, trigger, &version).await
+						}
+						Ok(Some(_)) => Ok(()),
+						Err(error) => Err(error.into()),
+					}
 				} else {
-					store.disable(&tenant, trigger, &version).await
+					// The change may have committed, so the version may be in use.
+					// The next replacement disables it if it is not.
+					Ok(())
 				};
 				if cleanup.is_err() {
-					tracing::warn!(%tenant, %trigger, "Duty webhook signing version could not be disabled");
+					tracing::warn!(%tenant, %trigger, "an unused Duty webhook signing version remains");
 				}
 			}
 			let value = committed?;

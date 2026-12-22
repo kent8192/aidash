@@ -1730,4 +1730,6 @@ token refresh, a disconnect or a retirement to one worker while it talks to the
 provider outside a transaction (ADR 0007, ADR 0234).
 `identity/0189_oauth_client_changes` reserves an OAuth Client for one change
 while its secret is written, and `identity/0190_retired_secret_resources` keeps
-the name of a deleted Secret Store resource.
+the name of a deleted Secret Store resource: `credential_store_resources` for the
+PostgreSQL Store, and the Deployment-wide `retired_secret_names`, which outlives
+a Tenant's purge, for a Store outside the database.

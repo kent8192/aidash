@@ -324,6 +324,7 @@ pub const TABLES: &[Table] = &[
 	// the Master Key check
 	table("identity", "credential_store_keys", DeploymentWide),
 	table("identity", "credential_store_resources", TenantOwned),
+	table("identity", "retired_secret_names", DeploymentWide),
 	table("identity", "credential_store_versions", TenantOwned),
 	audit("identity", "dashboard_administration_history"),
 	table("identity", "dashboard_execution_origins", TenantOwned),

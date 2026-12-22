@@ -46,8 +46,15 @@ pub trait Store: Send + Sync {
 	/// Ends a resource for good, with every version it still holds. A resource
 	/// lives once: a later create or write of the same name is refused, so a
 	/// writer that lost its claim on the owning record cannot bring the secret
-	/// back. A record that starts a new life takes a new name.
+	/// back. A record that starts a new life takes a new name. An adapter of a
+	/// remote Store only deletes; the server wraps it to keep the names.
 	async fn delete(&self, tenant: &str, resource: &str) -> Result<()>;
+	/// Deletes again what reached a deleted name after its deletion, because it
+	/// was sent before. Returns how many names could not be cleaned. A Store that
+	/// refuses such a write itself has nothing to do.
+	async fn sweep_retired(&self, _outside: &mut OutsideTx) -> Result<usize> {
+		Ok(0)
+	}
 	/// Ends a resource whose versions the caller has destroyed one by one. It
 	/// is refused with a conflict while the resource holds a version: a newer
 	/// owner of the same record wrote it, so the caller's claim has expired. A

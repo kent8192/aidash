@@ -4379,6 +4379,10 @@ struct WebhookBroker {
 
 #[async_trait::async_trait]
 impl aidash_application::duties::ManagedWebhookSecrets for WebhookBroker {
+	fn resource(&self, trigger: Uuid) -> String {
+		format!("broker/{trigger}")
+	}
+
 	async fn add_version(
 		&self,
 		_tenant: &str,
@@ -4390,6 +4394,15 @@ impl aidash_application::duties::ManagedWebhookSecrets for WebhookBroker {
 	}
 
 	async fn disable(
+		&self,
+		_tenant: &str,
+		_trigger: Uuid,
+		_version: &str,
+	) -> aidash_application::Result<()> {
+		Ok(())
+	}
+
+	async fn destroy(
 		&self,
 		_tenant: &str,
 		_trigger: Uuid,

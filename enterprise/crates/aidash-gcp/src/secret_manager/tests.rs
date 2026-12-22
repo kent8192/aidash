@@ -600,10 +600,10 @@ async fn managed_webhook_versions_use_write_only_storage_and_send_raw_body_to_th
 	));
 }
 
-/// A change whose claim expired may still run after the client was deleted and
-/// cleaned up. It must not bring the secret back under the same name.
+/// An interrupted write continues with the secret it created, and a deletion
+/// leaves nothing behind that a late version could land on.
 #[tokio::test]
-async fn a_deleted_secret_keeps_its_name_from_a_late_writer() {
+async fn a_retried_creation_continues_and_a_deletion_leaves_no_secret() {
 	use axum::{
 		Json, Router,
 		body::Bytes,
@@ -652,12 +652,20 @@ async fn a_deleted_secret_keeps_its_name_from_a_late_writer() {
 	// An interrupted write continues with the secret it created.
 	store.create_oauth_client("alpha", id).await.unwrap();
 	store.delete("alpha", &resource).await.unwrap();
-	let late = store.create_oauth_client("alpha", id).await;
-	assert!(matches!(late, Err(Error::Conflict(_))), "{late:?}");
-	// A repeated deletion keeps the marker, which Secret Manager expires itself.
+	assert!(secrets.lock().unwrap().is_empty());
+	let late = store
+		.add_client_version(
+			"alpha",
+			&resource,
+			ClientBinding {
+				configured_resource: None,
+				issuer: "https://auth.example.test".into(),
+				client_id: "client-id".into(),
+				redirect_uri: None,
+			},
+			&"late-client-secret".into(),
+		)
+		.await;
+	assert!(late.is_err(), "{late:?}");
 	store.delete("alpha", &resource).await.unwrap();
-	let secrets = secrets.lock().unwrap();
-	let marker = &secrets[resource.rsplit('/').next().unwrap()];
-	assert_eq!(marker["labels"][RETIRED], "true");
-	assert_eq!(marker["ttl"], RETIRED_TTL);
 }

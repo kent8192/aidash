@@ -293,6 +293,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "authorization_revisions"
 		| "credential_store_keys"
 		| "credential_store_resources"
+		| "retired_secret_names"
 		| "credential_store_versions"
 		| "dashboard_identities"
 		| "dashboard_login_transactions"

@@ -1719,6 +1719,7 @@ async fn egress_has_no_store_access_and_requires_the_server_for_secret_calls(
 		"credential_store_resources",
 		"credential_store_versions",
 		"credential_store_keys",
+		"retired_secret_names",
 	] {
 		for privilege in [
 			"SELECT",

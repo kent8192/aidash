@@ -598,6 +598,15 @@ impl RuntimeTasks {
 								"Provider Credential reconciliation inventory unavailable"
 							),
 						}
+						let secrets = provider_credentials.store.clone();
+						let swept =
+							crate::database::provider_io::try_isolated_root(move |outside| {
+								Box::pin(async move { secrets.sweep_retired(outside).await })
+							})
+							.await;
+						if !matches!(swept, Ok(Ok(0))) {
+							tracing::warn!("the names of deleted secrets were not all swept");
+						}
 						if let Some(connections) = &connections {
 							match connections.prune_page(connection_cursor).await {
 								Ok(page) => {
@@ -3469,7 +3478,11 @@ pub async fn configure_provider_credentials(
 				.extension
 				.provider_credential_store(fields, settings.broker.as_ref())?;
 			store.capability_issuer = provided.issuer;
-			(provided.store, None)
+			let adapter = crate::apps::identity::repositories::retired_secrets::RetiringStore::new(
+				store.control_pool.clone(),
+				provided.store,
+			);
+			(Arc::new(adapter), None)
 		}
 		StoreConfig::Postgres { .. } => {
 			let (current, retired) = config.load_postgres_keys().await?;
@@ -3583,9 +3596,17 @@ pub fn configure_tenant_secrets(
 				return Ok(());
 			};
 			if role != ProcessRole::Worker {
+				let pool = store.control_pool.clone();
 				store.managed_webhook_secrets = build::current()
 					.extension
-					.managed_webhook_secrets(fields, settings.tenant_secret_broker.as_ref())?;
+					.managed_webhook_secrets(fields, settings.tenant_secret_broker.as_ref())?
+					.map(|secrets| {
+						Arc::new(
+							crate::apps::identity::repositories::retired_secrets::RetiringWebhookSecrets::new(
+								pool, secrets,
+							),
+						) as Arc<dyn aidash_application::duties::ManagedWebhookSecrets>
+					});
 			}
 			(None, Some(calls))
 		}

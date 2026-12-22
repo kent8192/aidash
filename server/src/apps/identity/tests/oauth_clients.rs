@@ -15,6 +15,7 @@ use aidash_application::{
 };
 use aidash_server::apps::identity::repositories::{
 	connection_policy::NativeConnectionPolicy, oauth_clients::NativeRepository,
+	retired_secrets::RetiringStore,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use endpoint_fixtures::{EndpointFixture, endpoint, tenant_root};
@@ -75,6 +76,114 @@ impl Store for Gated {
 	}
 	async fn delete(&self, tenant: &str, resource: &str) -> StoreResult<()> {
 		self.store.delete(tenant, resource).await
+	}
+}
+
+/// A Store outside the database: it takes whatever arrives.
+#[derive(Default)]
+struct Remote(std::sync::Mutex<std::collections::BTreeMap<String, Vec<String>>>);
+#[async_trait::async_trait]
+impl Store for Remote {
+	fn resource(&self, id: Uuid) -> String {
+		format!("remote/{id}")
+	}
+	fn oauth_client_resource(&self, id: Uuid) -> String {
+		self.resource(id)
+	}
+	async fn create(&self, _: &str, id: Uuid) -> StoreResult<()> {
+		self.0.lock().unwrap().entry(self.resource(id)).or_default();
+		Ok(())
+	}
+	async fn create_oauth_client(&self, tenant: &str, id: Uuid) -> StoreResult<()> {
+		self.create(tenant, id).await
+	}
+	async fn add_version(
+		&self,
+		_: &str,
+		resource: &str,
+		key: &secrecy::SecretString,
+	) -> StoreResult<String> {
+		let mut held = self.0.lock().unwrap();
+		let versions = held.get_mut(resource).unwrap();
+		versions.push(key.expose_secret().to_owned());
+		Ok(format!("{resource}/versions/{}", versions.len()))
+	}
+	async fn versions(&self, _: &str, resource: &str) -> StoreResult<Vec<String>> {
+		let held = self.0.lock().unwrap();
+		let count = held.get(resource).map_or(0, Vec::len);
+		Ok((1..=count)
+			.map(|n| format!("{resource}/versions/{n}"))
+			.collect())
+	}
+	async fn disable(&self, _: &str, _: &str) -> StoreResult<()> {
+		Ok(())
+	}
+	async fn destroy(&self, _: &str, _: &str) -> StoreResult<()> {
+		Ok(())
+	}
+	async fn delete(&self, _: &str, resource: &str) -> StoreResult<()> {
+		self.0.lock().unwrap().remove(resource);
+		Ok(())
+	}
+}
+
+/// A write sent before a deletion can arrive after it. The name of the deleted
+/// secret stays on record, so that later writes are refused and the late one is
+/// deleted, however often it happens.
+#[rstest]
+#[timeout(Duration::from_secs(600))]
+#[tokio::test]
+async fn a_write_that_arrives_after_a_deletion_is_swept(#[future] endpoint: EndpointFixture) {
+	let f = endpoint.await;
+	let remote = Arc::new(Remote::default());
+	let store = RetiringStore::new(f.runtime.store.control_pool.clone(), remote.clone());
+	let sweep = async || {
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			store.sweep_retired(outside).await
+		}))
+		.await
+		.unwrap()
+	};
+	let id = Uuid::now_v7();
+	let resource = store.oauth_client_resource(id);
+	store.create_oauth_client("alpha", id).await.unwrap();
+	store
+		.add_version("alpha", &resource, &"first-client-secret".into())
+		.await
+		.unwrap();
+	store.delete("alpha", &resource).await.unwrap();
+	assert!(remote.0.lock().unwrap().is_empty());
+
+	for refused in [
+		store.create_oauth_client("alpha", id).await,
+		store
+			.add_version("alpha", &resource, &"late-client-secret".into())
+			.await
+			.map(drop),
+	] {
+		assert!(
+			matches!(refused, Err(aidash_application::Error::Conflict(_))),
+			"{refused:?}"
+		);
+	}
+	for _ in 0..2 {
+		remote.create_oauth_client("alpha", id).await.unwrap();
+		remote
+			.add_version("alpha", &resource, &"late-client-secret".into())
+			.await
+			.unwrap();
+		assert_eq!(sweep().await, 0);
+		assert_eq!(
+			remote.0.lock().unwrap().len(),
+			1,
+			"the sweep waits its turn"
+		);
+		sqlx::query("UPDATE retired_secret_names SET sweep_at = clock_timestamp()")
+			.execute(f.runtime.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		assert_eq!(sweep().await, 0);
+		assert!(remote.0.lock().unwrap().is_empty());
 	}
 }
 

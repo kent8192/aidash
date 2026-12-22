@@ -5,7 +5,7 @@
 //! Write-only Secret Manager REST adapter of the Secret Store.
 use aidash_application::{
 	Error, Result,
-	provider_credentials::{ClientBinding, Store, retired},
+	provider_credentials::{ClientBinding, Store},
 };
 use aidash_capability::tenant_secret::sealed;
 use aidash_capability::webhook;
@@ -16,20 +16,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;
 use uuid::Uuid;
-
-/// Marks the empty secret that keeps the name of a deleted one.
-const RETIRED: &str = "retired";
-/// How long a deleted secret's name stays taken. A request that was sent
-/// before the deletion ends within the client's 20 second timeout, and a
-/// change that still counts on the old secret ends with its claim, within
-/// minutes. Secret Manager then removes the marker itself.
-const RETIRED_TTL: &str = "86400s";
-/// Deletions tried against writers that keep recreating the name.
-const RETIRE_ATTEMPTS: usize = 5;
-
-fn is_retired(secret: &Value) -> bool {
-	secret["labels"][RETIRED].is_string()
-}
 
 pub struct SecretManager {
 	client: reqwest::Client,
@@ -226,25 +212,22 @@ impl SecretManager {
 		)))
 	}
 	async fn create_resource(&self, resource: &str, labels: Value) -> Result<()> {
-		if self.try_create(resource, labels, None).await? {
+		if self.try_create(resource, labels).await? {
 			return Ok(());
 		}
-		Err(retired())
+		Err(refused(reqwest::StatusCode::CONFLICT))
 	}
 	/// Creates an empty secret and reports `false` when its name is taken.
-	async fn try_create(&self, resource: &str, labels: Value, ttl: Option<&str>) -> Result<bool> {
+	async fn try_create(&self, resource: &str, labels: Value) -> Result<bool> {
 		self.validate_resource(resource)?;
 		let secret = resource
 			.rsplit('/')
 			.next()
 			.ok_or_else(|| Error::Invalid("invalid Secret Store resource".into()))?;
-		let mut body = json!({
+		let body = json!({
 			"replication": {"userManaged": {"replicas": [{"location": "us-central1"}]}},
 			"labels": labels,
 		});
-		if let Some(ttl) = ttl {
-			body["ttl"] = ttl.into();
-		}
 		match self
 			.send(
 				reqwest::Method::POST,
@@ -257,26 +240,22 @@ impl SecretManager {
 			answer => answer.value(false).map(|_| true),
 		}
 	}
-	/// The secret that a retried write continues, if there is one. A deleted
-	/// secret is refused: its name is never used again.
-	async fn existing(&self, resource: &str) -> Result<bool> {
-		match self
+	/// Creates a secret that a retried write may continue. It keeps the
+	/// versions of one that is already there.
+	async fn ensure_resource(&self, resource: &str, labels: Value) -> Result<()> {
+		self.validate_resource(resource)?;
+		if self
 			.call(reqwest::Method::GET, resource, None, true)
 			.await?
+			.is_none()
 		{
-			Some(secret) if is_retired(&secret) => Err(retired()),
-			secret => Ok(secret.is_some()),
+			self.try_create(resource, labels).await?;
 		}
+		Ok(())
 	}
 	async fn create_oauth_resource(&self, id: Uuid) -> Result<()> {
-		let resource = self.connection_resource(id);
-		// Retried OAuth writes must preserve the existing version inventory.
-		self.validate_resource(&resource)?;
-		if self.existing(&resource).await? {
-			return Ok(());
-		}
-		self.create_resource(
-			&resource,
+		self.ensure_resource(
+			&self.connection_resource(id),
 			json!({"environment":self.environment,"oauth-id":id.to_string()}),
 		)
 		.await
@@ -329,13 +308,11 @@ impl SecretManager {
 		secret: &SecretString,
 	) -> Result<String> {
 		let resource = self.webhook_resource(trigger);
-		if !self.existing(&resource).await? {
-			self.create_resource(
-				&resource,
-				json!({"environment": self.environment, "webhook-trigger-id": trigger.to_string()}),
-			)
-			.await?;
-		}
+		self.ensure_resource(
+			&resource,
+			json!({"environment": self.environment, "webhook-trigger-id": trigger.to_string()}),
+		)
+		.await?;
 		let payload = webhook::seal(tenant, trigger, secret)
 			.map_err(|_| Error::Invalid("invalid webhook signing secret".into()))?;
 		let version = self.add_version_bytes(&resource, &payload).await?;
@@ -566,31 +543,9 @@ impl Store for SecretManager {
 	}
 	async fn delete(&self, _tenant: &str, resource: &str) -> Result<()> {
 		self.validate_resource(resource)?;
-		// The Store's role may create and delete a secret but not change one,
-		// so the marker is a new secret that takes the name. A writer can take
-		// it first, between the two calls; its secret is deleted in turn.
-		for _ in 0..RETIRE_ATTEMPTS {
-			let current = self
-				.call(reqwest::Method::GET, resource, None, true)
-				.await?;
-			match current {
-				Some(secret) if is_retired(&secret) => return Ok(()),
-				Some(_) => {
-					self.call(reqwest::Method::DELETE, resource, None, true)
-						.await?;
-				}
-				None => {}
-			}
-			let labels = json!({"environment": self.environment, RETIRED: "true"});
-			if self.try_create(resource, labels, Some(RETIRED_TTL)).await? {
-				return Ok(());
-			}
-		}
-		Err(Error::upstream(
-			aidash_application::upstream::Service::SecretStore,
-			"call",
-			"Secret Store resource was recreated while it was deleted",
-		))
+		self.call(reqwest::Method::DELETE, resource, None, true)
+			.await
+			.map(drop)
 	}
 }
 #[cfg(test)]
