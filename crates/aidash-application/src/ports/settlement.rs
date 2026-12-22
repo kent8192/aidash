@@ -15,17 +15,21 @@ pub struct TerminalFence {
 	/// The Task that ends. For a Queue Item, its Item Task.
 	pub task_id: Uuid,
 	pub task_revision: i64,
-	/// `None` when the attempt has no Run on this Node.
+	/// `None` when the attempt has no Run.
 	pub run_revision: Option<i64>,
 }
 
 #[async_trait]
 pub trait SettlementRepository: Send + Sync {
 	/// Commit the terminal state of `transition` and its settlement in one
-	/// transaction. The transition says how the attempt ended. The stored record
-	/// names the calls, children and Deliverables found in the locked rows, and
-	/// an end whose verdict or Fold this Home did not decide is refused. A replay
-	/// of the same end returns the stored record; another end is a conflict.
+	/// transaction. The transition says how the attempt ended. The Task's current
+	/// attempt, its calls, children and Deliverables come from the locked rows.
+	/// A replay of the same end returns the stored record; another end is a
+	/// conflict.
+	///
+	/// An end these rows cannot prove is refused: a Run of another Node, which
+	/// ends with the record that Node froze, a Queue Item, which ends with its
+	/// Fold, any Fold failure, and a verdict this Home did not adopt.
 	async fn settle(
 		&self,
 		scope: &TenancyScope,

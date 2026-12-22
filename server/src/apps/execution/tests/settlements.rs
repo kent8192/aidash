@@ -31,9 +31,10 @@ use aidash_domain::{
 	settlement::{
 		AttemptEvidence, AttemptId, BoundaryFailure, CancelReason, ConsumedInput,
 		ConsumptionSource, DeliverableId, DeliverableKind, ExternalEffectAcknowledgement,
-		ForbiddenReason, NonEmptyReason, ProducedDeliverable, ProviderFailureCode, ResumeDenied,
-		RetryClass, RunDisposition, SettlementId, SettlementOutcome, SettlementRecord,
-		Sha256Digest, TerminalTransition, UnrecordedCallRecord,
+		FoldFailureCode, ForbiddenReason, NonEmptyReason, ProducedDeliverable, ProviderFailureCode,
+		QueueItemDisposition, ResumeDenied, RetryClass, RunDisposition, SettlementId,
+		SettlementOutcome, SettlementRecord, Sha256Digest, TerminalTransition,
+		UnrecordedCallRecord,
 	},
 };
 use chrono::{Duration, Utc};
@@ -529,6 +530,16 @@ async fn the_port_settles_from_the_rows_and_not_from_the_callers_record(
 			fence(revision),
 		),
 		(end(AttemptId::for_run(w.run, 1), failed()), fence(revision)),
+		// No Fold happened here.
+		(
+			end(
+				current,
+				RunDisposition::Failed {
+					failure: BoundaryFailure::Fold(FoldFailureCode::Conflict),
+				},
+			),
+			fence(revision),
+		),
 		// The Run is here, so it cannot be left out.
 		(end(current, failed()), fence(None)),
 		(end(current, failed()), fence(Some(run.revision + 1))),
@@ -556,6 +567,103 @@ async fn the_port_settles_from_the_rows_and_not_from_the_callers_record(
 		.await
 		.unwrap();
 	assert_eq!(replayed, settled);
+}
+
+/// The port refuses what only another caller can prove: a Run of another Node,
+/// started or not, and a Queue Item, whose Fold is not in the caller's hands.
+#[rstest]
+#[tokio::test]
+async fn the_port_refuses_a_remote_run_and_a_queue_item(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	let w = World::new(database.await, run).await;
+	let repository = w.repository();
+	let refused = async |outcome: SettlementOutcome, attempt: AttemptId, task: &Task| {
+		let transition = TerminalTransition::from_settlement(
+			SettlementRecord::new(
+				SettlementId::for_attempt(attempt),
+				outcome,
+				vec![],
+				vec![],
+				vec![],
+				None,
+				Utc::now(),
+			)
+			.unwrap(),
+		)
+		.unwrap();
+		let fence = TerminalFence {
+			task_id: task.id,
+			task_revision: task.revision,
+			run_revision: None,
+		};
+		assert!(matches!(
+			repository.settle(&w.acme, &transition, &fence).await,
+			Err(aidash_application::Error::Conflict(_))
+		));
+		assert_eq!(
+			w.store.task(&w.acme, task.id).await.unwrap().status,
+			task.status
+		);
+	};
+
+	// The grant of a Run that never started, and then of one that did. It is
+	// newer than the Run this Node has.
+	let task = w.task().await;
+	let remote = Uuid::new_v4();
+	let grant = Uuid::new_v4();
+	let db = w.store.pool.fixture_driver();
+	sqlx::query("INSERT INTO authorization_remote_grants (id,tenant,task_id,task_revision,thread_id,node,node_id,credential_id,root_subject,subject_chain,inspection,expires_at,revoked,semantic) VALUES ($1,'acme',$2,1,$3,$4,'aidash://peer',$5,'alice',ARRAY['alice',$6],'{}',clock_timestamp()+interval '1 day',false,'{\"mode\":\"disabled\"}')")
+		.bind(grant)
+		.bind(task.id)
+		.bind(task.thread_id)
+		.bind(NodeName::derived("acme").as_str())
+		.bind(Uuid::new_v4())
+		.bind("aidash://peer/main/agents/fixture@1.0.0")
+		.execute(db)
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO authorization_remote_execution (grant_id, tenant, admission_id, task_id, task_revision, initial_task, human_requests) VALUES ($1, 'acme', $2, $3, $4, '{}'::jsonb, '[]'::jsonb)")
+		.bind(grant)
+		.bind(remote)
+		.bind(task.id)
+		.bind(task.revision)
+		.execute(db)
+		.await
+		.unwrap();
+	let attempt = AttemptId::for_run(remote, 0);
+	let failed = || SettlementOutcome::RunAttempt {
+		task_id: task.id,
+		run_id: remote,
+		attempt_id: attempt,
+		disposition: RunDisposition::Failed {
+			failure: SUMMARY_REJECTED,
+		},
+	};
+	refused(failed(), attempt, &task).await;
+	sqlx::query("UPDATE authorization_remote_execution SET activated_at = CURRENT_TIMESTAMP, created_at = CURRENT_TIMESTAMP + interval '1 hour' WHERE grant_id = $1")
+		.bind(grant)
+		.execute(db)
+		.await
+		.unwrap();
+	refused(failed(), attempt, &task).await;
+
+	// An item that ended with a Fold Conflict nobody saw.
+	let attempt = AttemptId::for_queue_item(task.id);
+	refused(
+		SettlementOutcome::QueueItemAttempt {
+			queue: "pages".into(),
+			item_id: "page-1".into(),
+			attempt_id: attempt,
+			disposition: QueueItemDisposition::Failed {
+				failure: BoundaryFailure::Fold(FoldFailureCode::Conflict),
+			},
+		},
+		attempt,
+		&task,
+	)
+	.await;
 }
 
 /// A call that an earlier save closed is no longer open when the Run ends, and

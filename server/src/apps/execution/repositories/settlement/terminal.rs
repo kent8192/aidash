@@ -26,10 +26,10 @@ use aidash_domain::{
 	goal::{JudgingProgress, OutcomeDeclaration, Verdict},
 	run_state::{RawRun, RunCauses, TerminalCause, TerminalKind},
 	settlement::{
-		AbandonedChildRecord, AdoptedVerdictRef, AttemptEvidence, AttemptId, CancelReason,
-		NonEmptyReason, PreStartDisposition, PreStartTermination, RunDisposition, SettlementId,
-		SettlementOutcome, SettlementRecord, TerminalTargetState, TerminalTransition,
-		UnrecordedCallRecord, UnstartedItemDisposition,
+		AbandonedChildRecord, AdoptedVerdictRef, AttemptEvidence, AttemptId, BoundaryFailure,
+		CancelReason, NonEmptyReason, PreStartDisposition, PreStartTermination, RunDisposition,
+		SettlementId, SettlementOutcome, SettlementRecord, TerminalTargetState, TerminalTransition,
+		UnrecordedCallRecord, UnstartedItemDisposition, settlement_failure,
 	},
 	topology::{journal::UnstartedEnd, work_queue::QueueItemStatus},
 };
@@ -48,6 +48,9 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Ending<'a> {
 	pub evidence: AttemptEvidence<'a>,
+	/// How the attempt ended, when a state machine decided it. [`apply_in`]
+	/// proves it against the locked rows; no other caller sets it.
+	pub decided: Option<&'a SettlementOutcome>,
 	/// The settlement the executing Node froze before it told this Home.
 	pub received: Option<&'a SettlementRecord>,
 	/// Children this very end abandons. The others were abandoned earlier.
@@ -747,7 +750,10 @@ async fn settle_attempt(
 			None => calls.push(call.clone()),
 		}
 	}
-	let own = attempt.outcome(phase, &ending.evidence);
+	let own = match ending.decided {
+		Some(outcome) => Ok(outcome.clone()),
+		None => attempt.outcome(phase, &ending.evidence),
+	};
 	let outcome = match frozen {
 		// The Node knows why its Run ended. The Home decides whether it did:
 		// a cancel or orphaned work here outranks what the Node expected, and
@@ -1186,10 +1192,14 @@ pub(crate) async fn end_unstarted_items_in(
 }
 
 /// Commit the end that `transition` names, for a state machine that yields the
-/// transition itself. The caller says how the attempt ended. Whose attempt it
-/// is, what it produced, which children it gave up and which of its calls
-/// nobody recorded come from the locked rows, as for every other end. A replay
-/// returns the stored record; another end of the attempt conflicts.
+/// transition itself. The caller says how the attempt ended. Which attempt it is
+/// comes from the locked Task, and the end is written by [`end_task_in`] and
+/// [`RunEnd::commit_in`] as every other one. A replay returns the stored record;
+/// another end of the attempt conflicts.
+///
+/// Only an end these rows can prove is taken. A Run on another Node ends with
+/// the record that Node froze, and a Queue Item with its Fold, so both have
+/// their own callers of [`end_task_in`] and are refused here.
 pub(crate) async fn apply_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -1216,11 +1226,7 @@ pub(crate) async fn apply_in(
 	if task.revision != fence.task_revision || task.status.is_terminal() {
 		return Err(Error::Conflict("Task changed".into()));
 	}
-	let named = match given.outcome() {
-		SettlementOutcome::RunAttempt { run_id, .. } => Some(*run_id),
-		_ => None,
-	};
-	let attempt = attempt_in(&mut *tx, &task, named).await?;
+	let attempt = attempt_in(&mut *tx, &task, None).await?;
 	attempt.answers_for(given.outcome())?;
 	if attempt.tenant != tenant || attempt.local_run().is_some() != fence.run_revision.is_some() {
 		return Err(Error::Conflict(
@@ -1228,107 +1234,82 @@ pub(crate) async fn apply_in(
 		));
 	}
 	require_proof_in(&mut *tx, &task, &attempt, given.outcome()).await?;
-	let calls = match (attempt.local_run(), attempt.id) {
-		(Some(run), Some(id)) => recover_calls(&mut *tx, run, id).await?,
-		_ => Vec::new(),
+	let run = attempt.local_run().zip(fence.run_revision);
+	let settled = match attempt.id {
+		Some(id) => SettlementId::for_attempt(id),
+		None => SettlementId::for_pre_start(task.id, task.revision + 1),
 	};
-	let (id, children, produced) = match attempt.id {
-		Some(id) => (
-			SettlementId::for_attempt(id),
-			abandoned_children_in(&mut *tx, task.id, id).await?,
-			outputs::manifest_in(&mut *tx, tenant, task.id, id).await?,
-		),
-		None => (
-			SettlementId::for_pre_start(task.id, task.revision + 1),
-			Vec::new(),
-			Vec::new(),
-		),
+	let ending = Ending {
+		decided: Some(given.outcome()),
+		message: given.completion_message_id(),
+		..Ending::default()
 	};
-	let transition = TerminalTransition::from_settlement(SettlementRecord::new(
-		id,
-		given.outcome().clone(),
-		produced,
-		children
-			.into_iter()
-			.map(|(task_id, title)| AbandonedChildRecord {
-				task_id,
-				title,
-				early_abandonment: true,
-			})
-			.collect(),
-		calls,
-		given.completion_message_id(),
-		Utc::now(),
-	)?)?;
-	let state = transition.next_state();
-	if let (Some(run), Some(revision)) = (attempt.local_run(), fence.run_revision)
-		&& let TerminalTargetState::RunAndTask { run_phase, .. } = state
-	{
-		let ended: Option<RawRun> = query_as(
-			&Query::update()
-				.table(Alias::new("task_executions"))
-				.value_expr(Alias::new("phase"), Expr::value(run_phase.as_str()))
-				.value_expr(
-					Alias::new("pending"),
-					Expr::value(aidash_domain::run_state::encode(
-						&ended_state(run_phase)?,
-						&aidash_domain::RecoveryState::default(),
-					)?),
-				)
-				.value_expr(
-					Alias::new("revision"),
-					Expr::col("revision").add(Expr::value(1_i64)),
-				)
-				.value_expr(Alias::new("lease_owner"), Expr::value(None::<Uuid>))
-				.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
-				.and_where(Expr::col("id").eq(Expr::value(run)))
-				.and_where(Expr::col("task_id").eq(Expr::value(fence.task_id)))
-				.and_where(Expr::col("revision").eq(Expr::value(revision)))
-				.returning_all()
-				.to_string(PostgresQueryBuilder),
+	let status = task_status(transition.next_state())?;
+	let mut update = Query::update();
+	update
+		.table(Alias::new("tasks"))
+		.value_expr(
+			Alias::new("revision"),
+			Expr::col("revision").add(Expr::value(1_i64)),
 		)
-		.fetch_optional(&mut *tx)
-		.await?;
-		if ended.is_none() {
-			return Err(Error::Conflict("Run changed".into()));
-		}
-	}
-	let ended: Option<Task> = query_as(
-		&Query::update()
-			.table(Alias::new("tasks"))
+		.and_where(Expr::col("id").eq(Expr::value(task.id)))
+		.and_where(Expr::col("revision").eq(Expr::value(fence.task_revision)));
+	end_task_in(&mut *tx, &task, attempt, status, &ending, &mut update)
+		.await?
+		.ok_or_else(|| Error::Conflict("Task changed".into()))?;
+	if let Some((run, revision)) = run {
+		let end = run_end_in(&mut *tx, run, run_phase(status)?).await?;
+		let mut update = Query::update();
+		update
+			.table(Alias::new("task_executions"))
 			.value_expr(
-				Alias::new("status"),
-				Expr::value(task_status(state)?.as_str()),
+				Alias::new("pending"),
+				Expr::value(aidash_domain::run_state::encode(
+					&ended_state(end.phase())?,
+					&aidash_domain::RecoveryState::default(),
+				)?),
 			)
 			.value_expr(
 				Alias::new("revision"),
 				Expr::col("revision").add(Expr::value(1_i64)),
 			)
-			.and_where(Expr::col("id").eq(Expr::value(fence.task_id)))
-			.and_where(Expr::col("revision").eq(Expr::value(fence.task_revision)))
-			.returning_all()
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut *tx)
-	.await?;
-	if ended.is_none() {
-		return Err(Error::Conflict("Task changed".into()));
+			.value_expr(Alias::new("lease_owner"), Expr::value(None::<Uuid>))
+			.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
+			.and_where(Expr::col("id").eq(Expr::value(run)))
+			.and_where(Expr::col("revision").eq(Expr::value(revision)));
+		end.commit_in(&mut *tx, &ending, &mut update)
+			.await?
+			.ok_or_else(|| Error::Conflict("Run changed".into()))?;
 	}
-	record_in(tx, tenant, fence.task_id, &transition).await
+	by_id_in(tx, tenant, settled)
+		.await?
+		.ok_or_else(|| Error::Internal("the settlement that was written is missing".into()))
 }
 
-/// Refuse an end that rests on something this Home did not decide. A verdict
-/// counts only as the Home adopted it, and an item is complete only once its
-/// Fold is, which happens with its Completion Message.
+/// Refuse an end that rests on something the locked rows do not show. A verdict
+/// counts only as the Home adopted it.
 async fn require_proof_in(
 	tx: &mut dyn TransactionExecutor,
 	task: &Task,
 	attempt: &Attempt,
 	outcome: &SettlementOutcome,
 ) -> Result<()> {
-	if outcome.is_completed() && matches!(attempt.subject, Subject::Item { .. }) {
+	match &attempt.subject {
+		Subject::Item { .. } => {
+			return Err(Error::Conflict(
+				"A Queue Item ends with its Fold or its Card's journal".into(),
+			));
+		}
+		Subject::Run { local: false, .. } => {
+			return Err(Error::Conflict(
+				"A Run of another Node ends with the record that Node froze".into(),
+			));
+		}
+		Subject::Run { local: true, .. } | Subject::Task | Subject::Unstarted => {}
+	}
+	if matches!(settlement_failure(outcome), Some(BoundaryFailure::Fold(_))) {
 		return Err(Error::Conflict(
-			"A Queue Item completes with its Fold and its Completion Message".into(),
+			"A Fold failure is settled with the Fold that failed".into(),
 		));
 	}
 	let wanted = if outcome.is_completed() {

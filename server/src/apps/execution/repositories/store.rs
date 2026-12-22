@@ -2916,6 +2916,7 @@ impl Store {
 			received,
 			abandoned_now: abandon,
 			message: Some(completion.message_id),
+			..Default::default()
 		};
 		let mut update = Query::update();
 		update
@@ -4294,13 +4295,12 @@ impl Store {
 						declared: run.context.task_outcome.as_ref(),
 						..Default::default()
 					},
-					received: None,
-					abandoned_now: &[],
 					message: run
 						.context
 						.final_completion
 						.as_ref()
 						.map(|completion| completion.message_id),
+					..Default::default()
 				};
 				end.commit_in(tx.as_mut(), &ending, &mut update)
 					.await?
