@@ -1964,30 +1964,6 @@
     },
     {
       "path": "server/src/apps/identity/services/access.rs",
-      "site": "impl Access::refresh_execution",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
-      "path": "server/src/apps/identity/services/access.rs",
-      "site": "impl Access::rejoin",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
-      "path": "server/src/apps/identity/services/access.rs",
-      "site": "impl Access::resume_inherited",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
-      "path": "server/src/apps/identity/services/access.rs",
       "site": "impl NativeAccess::begin",
       "kind": "tx-owner",
       "count": 1,
@@ -2057,6 +2033,14 @@
       "count": 2,
       "stage": "PR 8",
       "reason": "access_for_run_with_mode retained for Guard/drives/knowledge callers until PR 6-8 seal Access::begin*."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution.rs",
+      "site": "reopen_slot",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Reopens a released AuthoritySlot for the next DB phase (#2015, ADR 0234); sealed with Access::begin* in PR 8."
     },
     {
       "path": "server/src/apps/identity/services/execution/management.rs",

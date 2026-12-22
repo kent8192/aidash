@@ -1,7 +1,7 @@
 //! Current worker authority retains the inherited source scope through dependency commit.
 use crate::{
 	Error, Result as NativeResult,
-	apps::identity::services::access::Access,
+	apps::identity::services::execution::AuthoritySlot,
 	domain::{Run, Task},
 	federation::Federation,
 	registry::AgentConfig,
@@ -19,13 +19,13 @@ use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
 pub(crate) struct ContextRepository<'a> {
 	pub(crate) store: &'a Store,
 	pub(crate) remote: Option<&'a Federation>,
-	pub(crate) access: &'a Arc<RwLock<Access>>,
+	pub(crate) access: &'a Arc<RwLock<AuthoritySlot>>,
 	pub(crate) run: &'a Run,
 	pub(crate) agent: &'a AgentConfig,
 }
 struct Scope<'a> {
 	store: &'a Store,
-	access: OwnedRwLockWriteGuard<Access>,
+	access: OwnedRwLockWriteGuard<AuthoritySlot>,
 	run: &'a Run,
 	agent: &'a AgentConfig,
 }
@@ -33,17 +33,6 @@ struct Scope<'a> {
 impl RunSemanticRepository for ContextRepository<'_> {
 	fn remote(&self) -> bool {
 		self.remote.is_some()
-	}
-	async fn suspend(&self) -> Result<()> {
-		let result: NativeResult<()> = async {
-			let mut access = self.access.write().await;
-			if access.tx.is_active() {
-				access.suspend().await?;
-			}
-			Ok(())
-		}
-		.await;
-		result.map_err(Into::into)
 	}
 	async fn remote_context(
 		&self,
@@ -53,7 +42,12 @@ impl RunSemanticRepository for ContextRepository<'_> {
 		budget: usize,
 	) -> Result<Option<Value>> {
 		let federation = self.remote.ok_or(Error::Forbidden)?;
-		let tenancy = self.access.read().await.tenancy()?;
+		let tenancy = {
+			let mut slot = self.access.write().await;
+			let tenancy = slot.tenancy()?;
+			slot.release().await?;
+			tenancy
+		};
 		crate::apps::identity::services::peer::semantic::context(
 			federation, self.run, &tenancy, task, inputs, query, budget,
 		)
@@ -86,10 +80,7 @@ impl RunSemanticScope for Scope<'_> {
 		budget: usize,
 		partial: bool,
 	) -> Result<aidash_application::semantic::retrieval::ThreadContext> {
-		let was_active = self.access.tx.is_active();
-		if was_active {
-			self.access.suspend().await?;
-		}
+		let was_active = self.access.release().await?;
 		let result: NativeResult<_> = async {
 			let run_metadata = self.run.metadata();
 			let access = crate::apps::identity::services::execution::access_for_run(

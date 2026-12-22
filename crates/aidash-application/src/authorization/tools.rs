@@ -31,9 +31,6 @@ pub async fn refresh(repository: &dyn AgentToolRepository) -> Result<()> {
 		return Ok(());
 	}
 	let mut scope = repository.lease().await?;
-	if scope.transaction_active() {
-		scope.suspend().await?;
-	}
 	if !scope.replace_remote_authority().await? {
 		return Err(Error::Forbidden);
 	}

@@ -67,28 +67,9 @@ pub(crate) async fn require_live_subject(
 	snapshot: &Snapshot,
 	subject: &str,
 ) -> Result<()> {
-	require_live_subject_on(Some(tx), snapshot, subject).await
-}
-
-/// Variant for a lease that may be suspended. A plain user needs no database
-/// read, while a Node-backed subject is rejected instead of dereferencing a
-/// suspended authorization transaction.
-pub(crate) async fn require_live_subject_on(
-	tx: Option<&mut dyn TransactionExecutor>,
-	snapshot: &Snapshot,
-	subject: &str,
-) -> Result<()> {
-	let mut tx = tx;
 	for node in subject_nodes(snapshot, subject)? {
-		let transaction = tx
-			.as_deref_mut()
-			.ok_or_else(|| Error::Conflict("authorization transaction is suspended".into()))?;
-		crate::apps::identity::repositories::nodes::require_live(
-			transaction,
-			&snapshot.bundle.tenant,
-			node,
-		)
-		.await?;
+		crate::apps::identity::repositories::nodes::require_live(tx, &snapshot.bundle.tenant, node)
+			.await?;
 	}
 	Ok(())
 }

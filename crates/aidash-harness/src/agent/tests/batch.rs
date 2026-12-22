@@ -1066,8 +1066,8 @@ impl ExecutionAuthority for Bench {
 	) -> Result<Option<Box<dyn InferenceReservation>>> {
 		unexpected("ExecutionAuthority.admit_inference")
 	}
-	async fn suspend(&self) -> Result<()> {
-		self.lease("authority.suspend")
+	async fn release(&self) -> Result<()> {
+		self.lease("authority.release")
 	}
 	async fn recheck_inference(&self) -> Result<()> {
 		unexpected("ExecutionAuthority.recheck_inference")
@@ -1800,7 +1800,7 @@ async fn an_authority_change_runs_with_the_runs_authority_released(#[case] refus
 		lab.events.lock().unwrap().as_slice(),
 		[
 			"admit:p0".to_owned(),
-			"lease:authority.suspend".to_owned(),
+			"lease:authority.release".to_owned(),
 			"lease:visibility.suspend".to_owned(),
 			format!("dispatch:{}", key(&run, 0)),
 			"lease:visibility.resume".to_owned(),
@@ -1850,7 +1850,7 @@ async fn a_scratch_read_rechecks_visibility_before_reacquiring_authority() {
 		[
 			"lease:visibility.suspend".to_owned(),
 			format!("invoke:{}", key(&run, 0)),
-			"lease:authority.suspend".to_owned(),
+			"lease:authority.release".to_owned(),
 			"lease:visibility.resume".to_owned(),
 			"lease:authority.resume".to_owned(),
 		]

@@ -197,7 +197,7 @@ async fn listing_rechecks_visibility_before_reacquiring_authority(mut fixture: F
 	let calls = fixture.backend.calls();
 	let listed = position(&calls, "plugins.list");
 	let suspended = position(&calls, "visibility.suspend");
-	assert!(position(&calls, "authority.suspend") < suspended);
+	assert!(position(&calls, "authority.release") < suspended);
 	assert!(suspended < listed);
 	assert!(listed < position(&calls, "visibility.resume"));
 	assert!(position(&calls, "visibility.resume") < position(&calls, "authority.resume"));

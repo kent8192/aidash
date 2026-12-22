@@ -26,7 +26,6 @@ pub trait RunSemanticScope: Send {
 #[async_trait]
 pub trait RunSemanticRepository: Send + Sync {
 	fn remote(&self) -> bool;
-	async fn suspend(&self) -> Result<()>;
 	async fn remote_context(
 		&self,
 		task: &Task,

@@ -618,7 +618,9 @@ async fn exercise_queue(database: DatabaseFixture) {
 			.unwrap()
 			.unwrap();
 		let authority = super::super::super::WorkerAuthority {
-			access: Arc::new(RwLock::new(access)),
+			access: Arc::new(RwLock::new(super::super::super::AuthoritySlot::active(
+				access,
+			))),
 			remote: None,
 		};
 		assert_eq!(
@@ -685,7 +687,9 @@ async fn exercise_queue(database: DatabaseFixture) {
 					.unwrap()
 					.unwrap();
 				let authority = super::super::super::WorkerAuthority {
-					access: Arc::new(RwLock::new(access)),
+					access: Arc::new(RwLock::new(super::super::super::AuthoritySlot::active(
+						access,
+					))),
 					remote: None,
 				};
 				assert_eq!(crate::database::provider_io::open(), 1);
@@ -700,7 +704,7 @@ async fn exercise_queue(database: DatabaseFixture) {
 				.await;
 				assert_eq!(crate::database::provider_io::open(), 1);
 				let access = Arc::try_unwrap(authority.access).ok().unwrap().into_inner();
-				assert!(access.tx.is_active());
+				assert!(access.is_active());
 				access.finish(Ok(())).await.unwrap();
 				assert_eq!(crate::database::provider_io::open(), 0);
 				returned
@@ -935,7 +939,7 @@ async fn verify_access_scoped_post_commit(database: DatabaseFixture) {
 		Access::scoped(outside, &store, &identity, async |access| {
 			let state = super::super::saved(access, card.id).await?.unwrap();
 			PendingStarts::remember(access, &f, &state, "pages")?;
-			access.tx.try_native_mut()?.cancel_borrow();
+			access.tx.native_mut().cancel_borrow();
 			Ok(())
 		})
 		.await

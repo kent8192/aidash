@@ -106,7 +106,6 @@ pub(crate) async fn item_record(
 	if tenant.as_str() != access.identity.tenant {
 		return Err(Error::Forbidden);
 	}
-	access.tx.try_native_mut()?;
 
 	let mut evidence = Evidence {
 		publishes: run.context.publish_failures.clone(),

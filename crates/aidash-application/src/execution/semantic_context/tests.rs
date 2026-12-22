@@ -152,9 +152,6 @@ impl RunSemanticRepository for Repository {
 	fn remote(&self) -> bool {
 		self.0.lock().unwrap().remote
 	}
-	async fn suspend(&self) -> Result<()> {
-		self.0.lock().unwrap().record("suspend")
-	}
 	async fn remote_context(
 		&self,
 		task: &Task,
@@ -376,7 +373,7 @@ async fn a_remote_context_refreshes_admission_even_for_an_empty_home_response(
 		expected
 	);
 	let state = repository.0.lock().unwrap();
-	assert_eq!(state.calls, vec!["suspend", "remote", "refresh"]);
+	assert_eq!(state.calls, vec!["remote", "refresh"]);
 	assert_eq!(
 		state.query.as_deref(),
 		Some("title 東京\ndescription\nline one\nline two\n\nlast")
@@ -396,7 +393,6 @@ async fn an_empty_task_and_no_inputs_keep_the_original_single_newline_query(
 	assert_eq!(repository.0.lock().unwrap().query.as_deref(), Some("\n"));
 }
 #[rstest]
-#[case::suspend("suspend")]
 #[case::home("remote")]
 #[case::refresh("refresh")]
 #[tokio::test]
@@ -422,7 +418,7 @@ async fn a_remote_boundary_fault_returns_no_context_and_never_falls_back_locally
 		error.downcast_ref::<std::io::Error>().unwrap().to_string(),
 		format!("{boundary} fault")
 	);
-	let expected = ["suspend", "remote", "refresh"];
+	let expected = ["remote", "refresh"];
 	let last = expected.iter().position(|s| *s == boundary).unwrap();
 	assert_eq!(repository.0.lock().unwrap().calls, expected[..=last]);
 }

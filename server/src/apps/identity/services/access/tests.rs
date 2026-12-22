@@ -183,6 +183,10 @@ fn access() -> Access {
 		})).unwrap(),
 	};
 	let environment = json!({"node_id":"aidash://home", "transport":"federation", "source_node":"aidash://reader-peer", "request_id":"reader-request"});
+	let pool: Pool = sqlx::postgres::PgPoolOptions::new()
+		.connect_lazy("postgres://unused@127.0.0.1:1/unused")
+		.unwrap()
+		.into();
 	Access {
 		home_tool_request: None,
 		node: None,
@@ -209,7 +213,7 @@ fn access() -> Access {
 		dependency_frontier: None,
 		recheck_threads: Default::default(),
 		// Same-credential publisher checks perform no database I/O.
-		tx: AccessTransaction::default(),
+		tx: AccessTransaction::new(crate::database::native::Transaction::detached(pool.clone())),
 		identity,
 		snapshot,
 		subjects: vec!["alice".into()],
@@ -228,10 +232,7 @@ fn access() -> Access {
 		read_lookups: Default::default(),
 		last_policy_explicit_deny: false,
 		decision_serial: 0,
-		pool: sqlx::postgres::PgPoolOptions::new()
-			.connect_lazy("postgres://unused@127.0.0.1:1/unused")
-			.unwrap()
-			.into(),
+		pool,
 		journal_cache: Default::default(),
 		read_run: None,
 		read_grant: None,
@@ -886,10 +887,7 @@ async fn catalog_admissions_end_with_their_transaction_or_a_savepoint_rollback()
 	);
 	tx.admit(admission.clone(), entry.clone());
 	assert_eq!(tx.admitted(&admission), Some(entry.clone()));
-	drop(tx.take());
-	assert_eq!(tx.admitted(&admission), None);
-	tx.admit(admission.clone(), entry.clone());
-	tx.install(crate::database::native::Transaction::detached(pool));
+	tx.replace(crate::database::native::Transaction::detached(pool));
 	assert_eq!(
 		tx.admitted(&admission),
 		None,
@@ -947,11 +945,13 @@ async fn node_liveness_is_rechecked_after_a_savepoint_rollback(
 		tx.require_live_node("acme", node.as_str()).await,
 		Err(Error::Forbidden)
 	));
-	tx.take().unwrap().rollback().await.unwrap();
+	let (old, _) = tx.into_transaction();
+	old.rollback().await.unwrap();
 	// A new transaction must not inherit either the prior result or deletion.
-	tx.install(pool.begin(&tenancy).await.unwrap());
+	let mut tx = AccessTransaction::new(pool.begin(&tenancy).await.unwrap());
 	tx.require_live_node("acme", node.as_str()).await.unwrap();
-	tx.take().unwrap().rollback().await.unwrap();
+	let (old, _) = tx.into_transaction();
+	old.rollback().await.unwrap();
 }
 
 #[tokio::test]

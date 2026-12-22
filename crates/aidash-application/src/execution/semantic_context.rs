@@ -37,7 +37,6 @@ pub async fn retrieve_with_query(
 	degrade: bool,
 ) -> Result<Option<Value>> {
 	if repository.remote() {
-		repository.suspend().await?;
 		let result = repository
 			.remote_context(task, inputs, query, budget)
 			.await?;

@@ -575,7 +575,7 @@ impl Executor<'_> {
 						run.revision = waiting.revision;
 						saved_wait = true;
 					}
-					call.guard.suspend().await?;
+					call.guard.release().await?;
 					call.visibility.suspend().await?;
 					tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 					call.visibility.resume().await?;
@@ -839,7 +839,7 @@ impl Executor<'_> {
 				return Err(error);
 			}
 			let preparing = async {
-				call.guard.suspend().await?;
+				call.guard.release().await?;
 				call.visibility.suspend().await?;
 				store.start_inference(run, token, attempt).await
 			}

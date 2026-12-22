@@ -395,8 +395,8 @@ use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
 pub(crate) struct SelectedMedia<'a> {
 	pub(crate) store: &'a Store,
 	pub(crate) run: &'a Run,
-	pub(crate) access: Arc<RwLock<Access>>,
-	lease: Option<OwnedRwLockWriteGuard<Access>>,
+	pub(crate) access: Arc<RwLock<crate::apps::identity::services::execution::AuthoritySlot>>,
+	lease: Option<OwnedRwLockWriteGuard<crate::apps::identity::services::execution::AuthoritySlot>>,
 	files: Vec<FileEntry>,
 	home: Option<crate::federation::Home>,
 }
@@ -404,7 +404,7 @@ impl<'a> SelectedMedia<'a> {
 	pub(crate) fn new(
 		store: &'a Store,
 		run: &'a Run,
-		access: Arc<RwLock<Access>>,
+		access: Arc<RwLock<crate::apps::identity::services::execution::AuthoritySlot>>,
 		home: Option<crate::federation::Home>,
 	) -> Self {
 		Self {
@@ -432,7 +432,8 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		let access = self
 			.lease
 			.as_mut()
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::Forbidden)?
+			.active_mut()?;
 		crate::apps::drives::tools::model_file(self.store, access, selection)
 			.await
 			.map_err(Into::into)
@@ -444,7 +445,8 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		let access = self
 			.lease
 			.as_mut()
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::Forbidden)?
+			.active_mut()?;
 		use aidash_application::{
 			capabilities::files, ports::capabilities::files::FileScopePort as _,
 		};
@@ -478,21 +480,18 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		if self.lease.is_none() {
 			self.lease = Some(self.access.clone().write_owned().await);
 		}
-		let access = self
+		let slot = self
 			.lease
 			.as_mut()
 			.ok_or(aidash_application::Error::Forbidden)?;
 		let pod = crate::apps::execution::repositories::operations::pods::tool_context(
 			self.store,
-			access,
+			slot.active_mut()?,
 			&self.run.metadata(),
 		)
 		.await?
 		.ok_or_else(|| aidash_application::Error::NotFound("Execution Pod".into()))?;
-		let was_active = access.tx.is_active();
-		if was_active {
-			access.suspend().await?;
-		}
+		let was_active = slot.release().await?;
 		let read = aidash_application::capabilities::pod::files::read_snapshot(
 			outside, &pod, path, max_bytes,
 		)
@@ -500,7 +499,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		.map_err(crate::Error::from);
 		if was_active {
 			crate::apps::identity::services::execution::restore_outer(
-				access, self.store, self.run, read,
+				slot, self.store, self.run, read,
 			)
 			.await
 			.map_err(Into::into)
@@ -528,7 +527,8 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		let access = self
 			.lease
 			.as_mut()
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::Forbidden)?
+			.active_mut()?;
 		crate::apps::execution::repositories::files::reference_documents::holds_original(
 			access, snapshot, digest,
 		)
@@ -550,7 +550,8 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		let access = self
 			.lease
 			.as_mut()
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::Forbidden)?
+			.active_mut()?;
 		if let Some(attachment) = &selection.thread_attachment {
 			if !self
 				.run
@@ -595,7 +596,8 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		let access = self
 			.lease
 			.as_mut()
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::Forbidden)?
+			.active_mut()?;
 		let file = self
 			.files
 			.iter()
@@ -680,7 +682,8 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		let access = self
 			.lease
 			.as_mut()
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::Forbidden)?
+			.active_mut()?;
 		let thread = self.run.thread_id;
 		let query = Query::select()
 			.columns(

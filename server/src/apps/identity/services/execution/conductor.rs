@@ -19,7 +19,7 @@ pub(crate) mod stops;
 pub(crate) mod teams;
 #[path = "conductor/work_queues.rs"]
 pub(crate) mod work_queues;
-use super::{Access, WorkerAuthority};
+use super::{Access, AuthoritySlot, WorkerAuthority};
 use crate::{
 	Error, Result,
 	apps::{
@@ -842,16 +842,16 @@ pub(crate) async fn pin(
 
 impl WorkerAuthority {
 	pub(crate) async fn pending_playbook_omissions(&self, thread: Uuid) -> Result<Vec<String>> {
-		let mut access = self.access.write().await;
-		Ok(plan::playbooks(&mut access, thread, true)
+		let mut slot = self.access.write().await;
+		Ok(plan::playbooks(slot.active_mut()?, thread, true)
 			.await?
 			.map(plan::omission_keys)
 			.unwrap_or_default())
 	}
 
 	pub(crate) async fn receiving_card(&self, admission: Uuid) -> Result<aidash_domain::Task> {
-		let mut access = self.access.write().await;
-		Self::visible_receiving_root(&mut access, admission).await
+		let mut slot = self.access.write().await;
+		Self::visible_receiving_root(slot.active_mut()?, admission).await
 	}
 
 	async fn visible_receiving_root(
@@ -874,16 +874,17 @@ impl WorkerAuthority {
 		completion: &aidash_domain::deliverable::Completion,
 		abandon: &[Uuid],
 	) -> Result<()> {
-		let mut access = self.access.write().await;
+		let mut slot = self.access.write().await;
 		use crate::apps::execution::models::subnode_journal::batch;
 		batch::retry!(async {
-			let root = Self::visible_receiving_root(&mut access, run.id).await?;
+			let access = slot.active_mut()?;
+			let root = Self::visible_receiving_root(access, run.id).await?;
 			// Same-Deployment peers share Message IDs, but each Thread owns its
 			// own Completion Message.
 			let mut private = completion.clone();
 			private.message_id = Uuid::new_v5(&root.id, completion.message_id.as_bytes());
 			let owner = run.executor_subject(f.config.deployment.as_str());
-			let tx = access.tx.try_native_mut()?;
+			let tx = access.tx.native_mut();
 			// Closing the Card upgrades its Thread lock. Use the connection that
 			// already holds the authorization lock and roll back on a conflict.
 			let savepoint = "receiving_card_completion";
@@ -904,11 +905,13 @@ impl WorkerAuthority {
 				.await;
 			let result = batch::finish(&mut **tx, result).await;
 			if result.as_ref().is_err_and(batch::conflicted) {
-				access.rollback_attempt().await?;
+				if let Some(old) = slot.take() {
+					old.rollback_attempt().await?;
+				}
 				let (fresh, _) = crate::authorization::peer::admission::worker_lease(f, run)
 					.await?
 					.ok_or(Error::Forbidden)?;
-				*access = fresh;
+				slot.install(fresh);
 				return result.map(|_| ());
 			}
 			if result.as_ref().is_err_and(Error::is_transient_database) {
@@ -924,12 +927,12 @@ impl WorkerAuthority {
 		.await?;
 		// Make the receiver's result durable before the Home callback. A
 		// retry uses the same completion key and returns the existing row.
-		access.suspend().await?;
+		slot.release().await?;
 		let (fresh, _) = crate::authorization::peer::admission::worker_lease(f, run)
 			.await
 			.map_err(super::authority_gone_after_effect)?
 			.ok_or(Error::Forbidden)?;
-		*access = fresh;
+		slot.install(fresh);
 		Ok(())
 	}
 
@@ -941,7 +944,8 @@ impl WorkerAuthority {
 		if run.agent_id != aidash_domain::tool::conductor::ID {
 			return Err(Error::Forbidden);
 		}
-		let mut access = self.access.write().await;
+		let mut slot = self.access.write().await;
+		let access = slot.active_mut()?;
 		let task = goals::task(&mut **access.tx, id, false).await?;
 		let origin: Option<Uuid> = native::query_scalar(
 			&Query::select()
@@ -955,7 +959,7 @@ impl WorkerAuthority {
 		if origin != Some(run.id) || !access.task_visible(&task).await? {
 			return Ok(None);
 		}
-		crate::apps::workspaces::repositories::topology::visible_return(&mut access, &task).await
+		crate::apps::workspaces::repositories::topology::visible_return(access, &task).await
 	}
 	pub(crate) async fn conduct(
 		&self,
@@ -1035,14 +1039,15 @@ impl WorkerAuthority {
 			f, run, op, &input,
 		))
 		.await?;
-		let mut lease = self.access.write().await;
+		let mut slot = self.access.write().await;
+		let lease = slot.active_mut()?;
 		lease.set_node(run.node.clone());
 		// As for task_assign, pin the requester-visible Catalog before the
 		// nested tool transaction inherits its lock and admission set.
-		catalog::list_in(&mut lease, &Default::default()).await?;
+		catalog::list_in(lease, &Default::default()).await?;
 		use crate::apps::execution::models::subnode_journal::batch;
 		let result = batch::retry!(async {
-			let mut access = Access::under_lease(&lease).await?;
+			let mut access = Access::under_lease(slot.active_ref()?).await?;
 			batch::begin(&mut **access.tx).await?;
 			let received;
 			let local = if run.is_local(f.config.deployment.as_str()) {
@@ -1080,10 +1085,10 @@ impl WorkerAuthority {
 		})
 		.await;
 		if let Some(coordination) = coordination {
-			drop(lease);
+			drop(slot);
 			Box::pin(migration::nodes::finish(f, run, coordination)).await?;
-			lease = self.access.write().await;
-			lease.set_node(run.node.clone());
+			slot = self.access.write().await;
+			slot.active_mut()?.set_node(run.node.clone());
 		}
 		let mut output = match result {
 			Err(error) if batch::conflicted(&error) => {
@@ -1100,9 +1105,9 @@ impl WorkerAuthority {
 						crate::registry::digest(&json!([run.id, op, input])),
 					)
 				};
-				let tenant = lease.identity.tenant.clone();
+				let tenant = slot.active_ref()?.identity.tenant.clone();
 				crate::apps::execution::models::subnodes::SubnodeOperationReceipt::replay(
-					&mut **lease.tx,
+					&mut **slot.active_mut()?.tx,
 					&tenant,
 					run.id,
 					&receipt_key,
@@ -1131,8 +1136,8 @@ impl WorkerAuthority {
 				.unwrap_or_else(nodes::executor);
 			let child = serde_json::from_value(dispatch["task_id"].clone())?;
 			if run.is_local(f.config.deployment.as_str()) {
-				let tenant = lease.identity.tenancy()?;
-				drop(lease);
+				let tenant = slot.tenancy()?;
+				drop(slot);
 				let delegated = if let Some(conductor) = dispatch.get("playbook_conductor") {
 					// This child belongs to the Root Conductor. The Participant
 					// confirmed a result in a different Thread.
@@ -1144,7 +1149,9 @@ impl WorkerAuthority {
 						.await?
 						.ok_or(Error::Forbidden)?;
 					let authority = WorkerAuthority {
-						access: std::sync::Arc::new(tokio::sync::RwLock::new(access)),
+						access: std::sync::Arc::new(tokio::sync::RwLock::new(
+							AuthoritySlot::active(access),
+						)),
 						remote: None,
 					};
 					authority
@@ -1173,17 +1180,22 @@ impl WorkerAuthority {
 						other?;
 					}
 				}
-				lease = self.access.write().await;
+				slot = self.access.write().await;
 			} else {
+				let (actor, chain) = {
+					let lease = slot.active_ref()?;
+					(
+						crate::authorization::identity::Actor::Subject(lease.identity.clone()),
+						lease.subjects.clone(),
+					)
+				};
 				let repository = crate::apps::identity::repositories::home_execution::Repository {
 					runtime: f.clone(),
-					actor: Some(crate::authorization::identity::Actor::Subject(
-						lease.identity.clone(),
-					)),
+					actor: Some(actor),
 					worker: None,
-					chain: Some(lease.subjects.clone()),
+					chain: Some(chain),
 				};
-				lease.suspend().await?;
+				slot.release().await?;
 				let result = aidash_application::authorization::home::delegate_with_model(
 					&repository,
 					child,
@@ -1198,7 +1210,7 @@ impl WorkerAuthority {
 						.await
 						.map_err(super::authority_gone_after_effect)?
 						.ok_or(Error::Forbidden)?;
-				*lease = fresh;
+				slot.install(fresh);
 				result?;
 			}
 			if let Some(join) = dispatch.get("queue_join")
@@ -1207,7 +1219,8 @@ impl WorkerAuthority {
 					.any(|failed| failed["task_id"] == dispatch["task_id"])
 			{
 				let (card, key): (Uuid, String) = serde_json::from_value(join.clone())?;
-				work_queues::deliveries::acknowledge_join(&lease, card, &key, child).await?;
+				work_queues::deliveries::acknowledge_join(slot.active_ref()?, card, &key, child)
+					.await?;
 			}
 		}
 		if !failed_dispatches.is_empty() {
@@ -1222,8 +1235,8 @@ impl WorkerAuthority {
 			// transaction before settling the queue, which may call the Goal
 			// Judge model provider (ADR 0224). Recovery must never turn a
 			// successful transfer into a retry of the originating operation.
-			let scope = lease.tenancy()?;
-			drop(lease);
+			let scope = slot.tenancy()?;
+			drop(slot);
 			let task_id = run.task_id;
 			let thread_id = run.thread_id;
 			self.outside_transaction(&f.store, Some(run), async {

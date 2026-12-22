@@ -1154,9 +1154,9 @@ async fn run_recheck_once(
 				latch.notify_one();
 				std::future::pending::<()>().await;
 			}
-			let suspended = guard.suspend().await;
+			let released = guard.release().await;
 			authorized?;
-			suspended.map_err(Into::into)
+			released.map_err(Into::into)
 		},
 	));
 	let output = futures_util::FutureExt::catch_unwind(outcome).await;
@@ -1343,10 +1343,10 @@ impl ExecutionAuthority for Authority<'_> {
 			})
 			.map_err(Into::into)
 	}
-	async fn suspend(&self) -> Result<()> {
+	async fn release(&self) -> Result<()> {
 		self.drain_recheck().await;
 		let _idle = self.recheck.lock().await;
-		self.guard.suspend().await.map_err(Into::into)
+		self.guard.release().await.map_err(Into::into)
 	}
 	/// Hold the authority boundary only for this check so the provider call
 	/// stays suspended, whether or not the Run may still infer.

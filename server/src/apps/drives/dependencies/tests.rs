@@ -469,7 +469,10 @@ async fn pinned_reads_reject_recreation_absence_and_prefix_phantoms(
 async fn absent_drive_page_keeps_the_original_step_lease(
 	#[from(test_database::database)] database: test_database::DatabaseFuture,
 ) {
-	use crate::{apps::identity::services::execution::WorkerAuthority, database::native};
+	use crate::{
+		apps::identity::services::execution::{AuthoritySlot, WorkerAuthority},
+		database::native,
+	};
 	use reinhardt::query::{LockBehavior, LockType};
 	use std::sync::Arc;
 	use tokio::sync::RwLock;
@@ -503,7 +506,7 @@ async fn absent_drive_page_keeps_the_original_step_lease(
 		.await
 		.unwrap();
 	assert_eq!(size, 1);
-	let lease = Arc::new(RwLock::new(lease));
+	let lease = Arc::new(RwLock::new(AuthoritySlot::active(lease)));
 	let worker = WorkerAuthority::with_local_lease(lease.clone());
 	let result = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 		async |outside| {
@@ -531,7 +534,7 @@ async fn absent_drive_page_keeps_the_original_step_lease(
 		result.unwrap(),
 		json!({"status":"absent", "path":"missing.pdf", "version":version})
 	);
-	lease.write().await.suspend().await.unwrap();
+	lease.write().await.release().await.unwrap();
 	let mut observer = f.database.begin_fixture().await;
 	let size: i64 = native::query_scalar(&marker)
 		.scalar_one(&mut *observer)

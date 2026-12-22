@@ -245,7 +245,7 @@ impl Executor<'_> {
 				})
 			}) {
 			if let Some(guard) = guard {
-				guard.suspend().await?;
+				guard.release().await?;
 			}
 			visibility.suspend().await?;
 			let pinned = self

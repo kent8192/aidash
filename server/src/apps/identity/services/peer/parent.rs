@@ -127,7 +127,7 @@ async fn mapped_in<'a>(
 	let subject = description.source_subject.as_str();
 	identifier(subject)?;
 	let tenant = TenantName::new(owner.identity.tenant.clone())?;
-	let tx = owner.tx.try_native_mut()?;
+	let tx = owner.tx.native_mut();
 	if node_registrations::name_tenant(&mut **tx, receiver.as_str())
 		.await?
 		.as_deref()
@@ -290,26 +290,32 @@ async fn worker_lease_in(
 /// release the worker locks before erasing quotations or retiring an Identity.
 pub(crate) async fn require(
 	f: &Federation,
-	owner: &mut Access,
+	mut owner: Access,
 	id: Uuid,
 	prepared: Option<Box<Prepared>>,
-) -> Result<()> {
+) -> Result<Access> {
 	let parent = match RunInput::read_run(&mut **owner.tx, id).await {
 		Ok(parent) => parent,
-		Err(error) => return owner.reject_worker(error).await,
+		Err(error) => {
+			return Err(owner
+				.reject_worker(error)
+				.await
+				.err()
+				.unwrap_or(Error::Forbidden));
+		}
 	};
 	let run = &parent.metadata();
 	let mut retire = None;
 	let result = native::borrowed(Box::pin(worker_lease_in(
 		f,
-		owner,
+		&mut owner,
 		run,
 		prepared,
 		&mut retire,
 	)))
 	.await;
 	let Err(error) = result else {
-		return Ok(());
+		return Ok(owner);
 	};
 	let erase = matches!(
 		error,
@@ -330,5 +336,5 @@ pub(crate) async fn require(
 	if let Some(id) = retire {
 		SubjectIdentity::retire_binding(&f.store.pool, id).await?;
 	}
-	rejected
+	Err(rejected.err().unwrap_or(Error::Forbidden))
 }

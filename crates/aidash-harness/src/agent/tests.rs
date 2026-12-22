@@ -1376,8 +1376,8 @@ impl ExecutionAuthority for Backend {
 		Ok(Some(Box::new(self.clone())))
 	}
 
-	async fn suspend(&self) -> Result<()> {
-		self.record("authority.suspend");
+	async fn release(&self) -> Result<()> {
+		self.record("authority.release");
 		Ok(())
 	}
 	async fn resume(&self) -> Result<()> {
@@ -2709,11 +2709,11 @@ async fn inference_rechecks_authority_and_settles_usage_before_accepting_output(
 			"authority.inference",
 			"reservation.admit",
 			"usage.dispatch",
-			"authority.suspend",
+			"authority.release",
 			"visibility.suspend",
 			"inference.start",
 			"provider.infer",
-			"authority.suspend",
+			"authority.release",
 			"visibility.resume",
 			"usage.complete",
 			"reservation.settle",

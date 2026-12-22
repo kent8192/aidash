@@ -187,8 +187,8 @@ impl super::StepAuthority {
 		}
 		// The harness opens the execution lease again before dispatching a tool.
 		{
-			let mut access = self.0.access.write().await;
-			super::refresh_access_for_run(&mut access, &f.store, run).await?;
+			let mut slot = self.0.access.write().await;
+			super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
 		}
 		let result = crate::database::provider_io::run_owner(
 			crate::database::provider_io::run_root(async |outside| {
@@ -198,10 +198,7 @@ impl super::StepAuthority {
 			}),
 		)
 		.await;
-		let mut access = self.0.access.write().await;
-		if access.tx.is_active() {
-			access.suspend().await?;
-		}
+		self.0.access.write().await.release().await?;
 		result
 	}
 
@@ -224,8 +221,8 @@ impl super::StepAuthority {
 			return Err(Error::Forbidden);
 		}
 		{
-			let mut access = self.0.access.write().await;
-			super::refresh_access_for_run(&mut access, &f.store, run).await?;
+			let mut slot = self.0.access.write().await;
+			super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
 		}
 		let result = crate::database::provider_io::run_owner(
 			crate::database::provider_io::run_root(async |outside| {
@@ -235,10 +232,7 @@ impl super::StepAuthority {
 			}),
 		)
 		.await;
-		let mut access = self.0.access.write().await;
-		if access.tx.is_active() {
-			access.suspend().await?;
-		}
+		self.0.access.write().await.release().await?;
 		result
 	}
 
@@ -253,11 +247,12 @@ impl super::StepAuthority {
 		key: &str,
 	) -> Result<serde_json::Value> {
 		use crate::apps::execution::models::subnode_journal::batch;
-		let mut lease = self.0.access.write().await;
-		super::refresh_access_for_run(&mut lease, &f.store, run).await?;
+		let mut slot = self.0.access.write().await;
+		super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
 		let result = batch::scope(async {
-			crate::authorization::catalog::list_in(&mut lease, &Default::default()).await?;
-			let mut access = Access::under_lease(&lease).await?;
+			let lease = slot.active_mut()?;
+			crate::authorization::catalog::list_in(lease, &Default::default()).await?;
+			let mut access = Access::under_lease(lease).await?;
 			batch::begin(&mut **access.tx).await?;
 			let result = conductor::invoke(&mut access, f, run, "work_handoff", input, key).await;
 			let result = batch::finish(&mut **access.tx, result).await;
@@ -265,7 +260,7 @@ impl super::StepAuthority {
 			access.finish(result).await
 		})
 		.await;
-		lease.suspend().await?;
+		slot.release().await?;
 		let mut receipt = result?;
 		// conduct consumes this internal list before returning the receipt.
 		if let Some(map) = receipt.as_object_mut() {
@@ -278,12 +273,10 @@ impl super::StepAuthority {
 	/// excluding tool dispatch and receipt persistence.
 	#[doc(hidden)]
 	pub async fn plan_view(&self, f: &Federation, run: &Run) -> Result<serde_json::Value> {
-		let mut access = self.0.access.write().await;
-		super::refresh_access_for_run(&mut access, &f.store, run).await?;
-		let result = Box::pin(conductor::plan::view(&mut access, run.thread_id)).await;
-		if access.tx.is_active() {
-			access.suspend().await?;
-		}
+		let mut slot = self.0.access.write().await;
+		super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
+		let result = Box::pin(conductor::plan::view(slot.active_mut()?, run.thread_id)).await;
+		slot.release().await?;
 		Ok(serde_json::to_value(result?)?)
 	}
 
@@ -296,8 +289,8 @@ impl super::StepAuthority {
 		key: &str,
 	) -> Result<serde_json::Value> {
 		{
-			let mut access = self.0.access.write().await;
-			super::refresh_access_for_run(&mut access, &f.store, run).await?;
+			let mut slot = self.0.access.write().await;
+			super::reopen_slot(&mut slot, &f.store, Some(run)).await?;
 		}
 		let result = crate::database::provider_io::run_owner(
 			crate::database::provider_io::run_root(async |outside| {
@@ -314,10 +307,7 @@ impl super::StepAuthority {
 			}),
 		)
 		.await;
-		let mut access = self.0.access.write().await;
-		if access.tx.is_active() {
-			access.suspend().await?;
-		}
+		self.0.access.write().await.release().await?;
 		result
 	}
 }
@@ -446,10 +436,10 @@ pub async fn recheck_admitting_run(
 	.ok_or(Error::Forbidden)?;
 	let prepared = parent::describe(f, record).await;
 	after_describe().await;
-	let mut owner = Access::begin(&f.store, child).await?;
+	let owner = Access::begin(&f.store, child).await?;
 	let subjects = owner.subjects.clone();
 	let context = owner.context.clone();
-	parent::require(f, &mut owner, parent_run.id, Some(prepared)).await?;
+	let owner = parent::require(f, owner, parent_run.id, Some(prepared)).await?;
 	if owner.subjects != subjects
 		|| owner.context != context
 		|| owner.identity.credential_id != child.credential_id

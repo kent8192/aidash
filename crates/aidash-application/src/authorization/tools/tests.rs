@@ -433,7 +433,6 @@ struct Repository {
 	missing_request: bool,
 	unreadable_task: bool,
 	remote: bool,
-	active: bool,
 	replace: bool,
 	fault: Option<&'static str>,
 	stall: Option<String>,
@@ -459,7 +458,6 @@ fn repository() -> Repository {
 		missing_request: false,
 		unreadable_task: false,
 		remote: false,
-		active: true,
 		replace: true,
 		fault: None,
 		stall: None,
@@ -554,14 +552,6 @@ impl AgentToolScope for Scope<'_> {
 				routed: None,
 			}
 		}))
-	}
-	fn transaction_active(&self) -> bool {
-		self.0.record("active");
-		self.0.active
-	}
-	async fn suspend(&mut self) -> Result<()> {
-		self.0.record("suspend");
-		self.0.check("suspend")
 	}
 	async fn replace_remote_authority(&mut self) -> Result<bool> {
 		self.0.record("replace");
@@ -734,28 +724,19 @@ async fn disabled_local_tool_flags_precede_acquiring_authority(
 	assert!(repository.calls().is_empty());
 }
 #[rstest]
-#[case::active(true)]
-#[case::suspended(false)]
 #[tokio::test]
 async fn remote_refresh_precedes_even_a_disabled_tool_flag(
 	mut repository: Repository,
 	run: RunMetadata,
 	mut agent: AgentConfig,
-	#[case] active: bool,
 ) {
 	repository.remote = true;
-	repository.active = active;
 	agent.operations.remove("task_create");
 	assert!(matches!(
 		authorize(&repository, &run, &agent, &call("task_create", json!({}))).await,
 		Err(Error::AuthorityRefused(ref refusal)) if refusal.check == RefusalCheck::AgentFlag
 	));
-	let mut expected = vec!["lease", "active"];
-	if active {
-		expected.push("suspend");
-	}
-	expected.extend(["replace", "release"]);
-	assert_eq!(repository.calls(), expected);
+	assert_eq!(repository.calls(), vec!["lease", "replace", "release"]);
 	assert!(repository.decisions().is_empty());
 }
 #[rstest]
@@ -783,15 +764,11 @@ async fn missing_remote_lease_denies_before_tool_authorization(
 		.await,
 		Err(Error::AuthorityRefused(ref refusal)) if refusal.check == RefusalCheck::RemoteAuthority
 	));
-	assert_eq!(
-		repository.calls(),
-		vec!["lease", "active", "suspend", "replace", "release"]
-	);
+	assert_eq!(repository.calls(), vec!["lease", "replace", "release"]);
 	assert!(repository.decisions().is_empty());
 }
 #[rstest]
-#[case::suspend("suspend",vec!["lease","active","suspend","release"])]
-#[case::replace("replace",vec!["lease","active","suspend","replace","release"])]
+#[case::replace("replace", vec!["lease", "replace", "release"])]
 #[tokio::test]
 async fn refresh_failures_release_authority_and_keep_the_adapter_fault(
 	mut repository: Repository,
@@ -836,8 +813,6 @@ async fn remote_tool_evaluation_reacquires_after_releasing_its_refresh_lease(
 		repository.calls(),
 		vec![
 			"lease",
-			"active",
-			"suspend",
 			"replace",
 			"release",
 			"lease",
@@ -2020,10 +1995,7 @@ async fn explicit_remote_thread_actions_refresh_and_keep_current_context(
 	);
 	assert_eq!(decision.0.attributes, repository.context);
 	assert_eq!(decision.1, "thread.read");
-	assert_eq!(
-		repository.calls()[..5],
-		vec!["lease", "active", "suspend", "replace", "release"]
-	);
+	assert_eq!(repository.calls()[..3], vec!["lease", "replace", "release"]);
 }
 #[rstest]
 #[case::thread("thread")]
@@ -2042,9 +2014,7 @@ async fn explicit_remote_actions_cannot_escape_the_admitted_resource(
 	));
 	assert_eq!(
 		repository.calls(),
-		vec![
-			"lease", "active", "suspend", "replace", "release", "lease", "release"
-		]
+		vec!["lease", "replace", "release", "lease", "release"]
 	);
 	assert!(repository.decisions().is_empty());
 }

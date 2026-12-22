@@ -1961,6 +1961,76 @@ class DriveIndexSingleSendTests(unittest.TestCase):
         self.assertIn("expected 1 non-test with_single_send call(s), found 2", joined)
 
 
+class NoAccessSuspendTests(unittest.TestCase):
+    def test_allows_non_access_suspend_comments_and_tests(self):
+        tree = Tree()
+        tree.write(
+            "server/src/apps/identity/services/access.rs",
+            "pub struct AccessTransaction { transaction: Transaction }\n"
+            "// fn suspend(&mut self) is removed\n"
+            "#[cfg(test)]\nmod tests { fn suspend() {} }\n",
+        )
+        tree.write(
+            "crates/aidash-application/src/ports/execution.rs",
+            "pub trait ExecutionAuthority { async fn release(&self); }\n"
+            "pub trait ExecutionVisibility { async fn suspend(&mut self); }\n",
+        )
+        tree.write(
+            "crates/aidash-application/src/ports/authorization/tools.rs",
+            "pub trait AgentToolScope { async fn replace_remote_authority(&mut self); }\n",
+        )
+        tree.write(
+            "crates/aidash-harness/src/agent.rs",
+            "async fn run() { visibility.suspend().await; run.suspend(x); accounts.suspend(a).await; }\n",
+        )
+        self.assertEqual(static_checks.check_no_access_suspend(tree.root), [])
+
+    def test_rejects_reintroduced_access_suspend_and_optional_tx(self):
+        tree = Tree()
+        tree.write(
+            "server/src/apps/identity/services/access.rs",
+            "pub struct AccessTransaction { transaction: Option<Transaction> }\n"
+            "impl Access { pub async fn suspend(&mut self) {} }\n"
+            "fn err() { let _ = \"authorization transaction is suspended\"; }\n",
+        )
+        tree.write(
+            "crates/aidash-application/src/ports/authorization/tools.rs",
+            "pub trait AgentToolScope { async fn suspend(&mut self); }\n",
+        )
+        tree.write(
+            "crates/aidash-application/src/ports/semantic/run_context.rs",
+            "pub trait RunSemanticRepository { async fn suspend(&self); }\n",
+        )
+        tree.write(
+            "crates/aidash-application/src/ports/execution/admission.rs",
+            "pub trait InferenceAdmissionRepository { async fn suspend(&self); }\n",
+        )
+        tree.write(
+            "crates/aidash-application/src/ports/execution.rs",
+            "pub trait ExecutionAuthority { async fn suspend(&self); }\n"
+            "pub trait ExecutionVisibility { async fn suspend(&mut self); }\n",
+        )
+        tree.write(
+            "server/src/apps/identity/services/other.rs",
+            "async fn f() { Access::suspend(x); NativeAccess::suspend(x); guard.suspend().await; outer.suspend().await; let _ = \"authorization transaction is suspended\"; }\n",
+        )
+        errors = static_checks.check_no_access_suspend(tree.root)
+        joined = "\n".join(errors)
+        self.assertIn("fn suspend must not return to access.rs", joined)
+        self.assertIn("AccessTransaction.transaction must be non-optional", joined)
+        self.assertIn("access.rs:3: suspended Access error must not return", joined)
+        self.assertIn("tools.rs:1: port trait must not declare fn suspend", joined)
+        self.assertIn("run_context.rs:1: port trait must not declare fn suspend", joined)
+        self.assertIn("admission.rs:1: port trait must not declare fn suspend", joined)
+        self.assertIn("execution.rs:1: ExecutionAuthority must use release, not suspend", joined)
+        self.assertNotIn("execution.rs:2:", joined)
+        self.assertIn("Access::suspend", joined)
+        self.assertIn("NativeAccess::suspend", joined)
+        self.assertIn("guard.suspend(", joined)
+        self.assertIn("outer.suspend(", joined)
+        self.assertIn("other.rs:1: suspended Access error must not return", joined)
+
+
 class CommandTests(unittest.TestCase):
     def test_the_repository_passes_every_check(self):
         self.assertEqual(static_checks.main(["all", "--root", str(ROOT)]), 0)

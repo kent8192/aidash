@@ -169,7 +169,7 @@ impl SendPhases for Local<'_> {
 	) -> Result<Option<Admitted>> {
 		let prepared: Result<Option<(String, _)>> = {
 			let outer = self.worker.access.read().await;
-			let mut access = Access::under_lease(&outer).await?;
+			let mut access = Access::under_lease(outer.active_ref()?).await?;
 			let prepare: Result<Option<(String, _)>> = async {
 				self.writable(&mut access).await?;
 				// Older successful posts predate the receipt. The invocation
@@ -225,7 +225,7 @@ impl SendPhases for Local<'_> {
 			.capabilities
 			.check_object_volume(i64::try_from(total).unwrap_or(i64::MAX))?;
 		let outer = self.worker.access.read().await;
-		let mut access = Access::under_lease(&outer).await?;
+		let mut access = Access::under_lease(outer.active_ref()?).await?;
 		let fits = async {
 			if self
 				.store
@@ -271,7 +271,7 @@ impl SendPhases for Local<'_> {
 			return Err(Error::Conflict("RUN_NOT_ACTIVE".into()));
 		}
 		let outer = self.worker.access.read().await;
-		let mut access = Access::under_lease(&outer).await?;
+		let mut access = Access::under_lease(outer.active_ref()?).await?;
 		let checked: Result<bool> = async {
 			self.writable(&mut access).await?;
 			self.posted(&mut access).await

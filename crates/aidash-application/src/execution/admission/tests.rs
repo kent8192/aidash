@@ -64,9 +64,6 @@ impl InferenceAdmissionRepository<u64> for Repository {
 	fn remote(&self) -> bool {
 		self.remote
 	}
-	async fn suspend(&self) -> Result<()> {
-		self.record("suspend")
-	}
 	async fn admit_remote(&self, attempt: Uuid, digest: String, summary: bool) -> Result<u64> {
 		self.record("remote")?;
 		self.summary.lock().unwrap().push(summary);
@@ -87,7 +84,7 @@ async fn local_inference_needs_no_token_reservation(repository: Repository, requ
 }
 #[rstest]
 #[tokio::test]
-async fn home_admission_binds_attempt_and_digest_after_suspending_the_worker_scope(
+async fn home_admission_binds_attempt_and_digest(
 	mut repository: Repository,
 	request: ModelRequest,
 ) {
@@ -96,7 +93,7 @@ async fn home_admission_binds_attempt_and_digest_after_suspending_the_worker_sco
 		admit(&repository, attempt(), &request).await.unwrap(),
 		Some(9)
 	);
-	assert_eq!(*repository.calls.lock().unwrap(), vec!["suspend", "remote"]);
+	assert_eq!(*repository.calls.lock().unwrap(), vec!["remote"]);
 	assert_eq!(*repository.summary.lock().unwrap(), vec![false]);
 	assert_eq!(
 		*repository.admitted.lock().unwrap(),
@@ -117,7 +114,6 @@ async fn home_admission_identifies_a_summary_request(
 	assert_eq!(*repository.summary.lock().unwrap(), vec![true]);
 }
 #[rstest]
-#[case::suspension("suspend", true)]
 #[case::home("remote", true)]
 #[tokio::test]
 async fn an_admission_fault_preserves_its_identity_without_switching_accounting_mode(
@@ -138,8 +134,7 @@ async fn an_admission_fault_preserves_its_identity_without_switching_accounting_
 	assert_eq!(
 		*repository.calls.lock().unwrap(),
 		match boundary {
-			"suspend" => vec!["suspend"],
-			"remote" => vec!["suspend", "remote"],
+			"remote" => vec!["remote"],
 			_ => vec!["local"],
 		}
 	);

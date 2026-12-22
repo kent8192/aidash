@@ -105,7 +105,7 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 		.provider(serde_json::from_value(config).unwrap())
 		.unwrap();
 	let authority = environment.authority.as_mut().unwrap();
-	authority.suspend().await.unwrap();
+	authority.release().await.unwrap();
 
 	// Complete the provider only after real resume and inference authorization,
 	// while the recheck still holds the policy row FOR SHARE, and pause physical
@@ -150,7 +150,7 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 		}
 		assert!(
 			!guard.transaction_active().await,
-			"caller must stay suspended"
+			"caller must stay released"
 		);
 
 		timeout(Duration::from_secs(2), async {
@@ -181,15 +181,15 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 			"expected lock_not_available (55P03), got {locked:?}"
 		);
 
-		// Clone the DrainSupervisor before polling suspend() because drain_recheck
+		// Clone the DrainSupervisor before polling release() because drain_recheck
 		// holds the recheck_drain mutex while awaiting abort_and_drain().
 		let recheck_supervisor = authority.recheck_drain.lock().await.clone();
-		let mut suspend = Box::pin(authority.suspend());
+		let mut release = Box::pin(authority.release());
 		assert!(
-			timeout(Duration::from_millis(200), &mut suspend)
+			timeout(Duration::from_millis(200), &mut release)
 				.await
 				.is_err(),
-			"authority.suspend must remain fenced while recheck rollback is paused"
+			"authority.release must remain fenced while recheck rollback is paused"
 		);
 		assert_eq!(recheck_supervisor.active_count(), 1);
 		let mut observer = database.begin_in(&tenant).await;
@@ -204,9 +204,9 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 		);
 
 		drop(pause_slot.lock().await.take());
-		timeout(Duration::from_secs(5), suspend)
+		timeout(Duration::from_secs(5), release)
 			.await
-			.expect("authority.suspend must finish once physical rollback completes")
+			.expect("authority.release must finish once physical rollback completes")
 			.unwrap();
 		assert_eq!(provider_io::open(), 0);
 		assert_eq!(recheck_supervisor.active_count(), 0);
@@ -220,13 +220,13 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 				.scalar_one(&mut *observer),
 		)
 		.await
-		.expect("NOWAIT policy lock must succeed immediately after suspend drains")
+		.expect("NOWAIT policy lock must succeed immediately after release drains")
 		.unwrap();
 		assert_eq!(tenant_locked, "acme");
 		observer.rollback().await.unwrap();
 		authority.resume().await.unwrap();
 		authority.inference().await.unwrap();
-		authority.suspend().await.unwrap();
+		authority.release().await.unwrap();
 		assert_eq!(provider_io::open(), 0);
 	})
 	.await

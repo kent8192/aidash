@@ -1496,7 +1496,7 @@ impl<'a> Executor<'a> {
 			};
 			// Release the authority transaction and pause visibility checks during provider I/O.
 			if let Some(guard) = guard {
-				guard.suspend().await?;
+				guard.release().await?;
 			}
 			visibility.suspend().await?;
 			// The compaction journal tracks adoption, while this Usage Record tracks
@@ -1930,7 +1930,7 @@ impl<'a> Executor<'a> {
 		}
 		// Release the authority transaction and pause visibility checks during plugin discovery.
 		if let Some(guard) = guard {
-			guard.suspend().await?;
+			guard.release().await?;
 		}
 		visibility.suspend().await?;
 		let pinned = self.environment.pin_plugin_tools(outside, run).await;
@@ -3216,11 +3216,11 @@ impl<'a> Executor<'a> {
 					// Release the authority transaction and pause visibility checks during inference.
 					// Recheck the Visibility Epoch and authority before accepting output.
 					if let Some(guard) = guard {
-						guard.suspend().await?;
+						guard.release().await?;
 					}
 					visibility.suspend().await?;
 					// Recording the attempt locks the Run row, which the authority scope
-					// can hold until it is suspended.
+					// can hold until it is released.
 					if let Err(error) = store.start_inference(run, token, attempt).await {
 						visibility.resume().await?;
 						return Err(error);
@@ -3379,7 +3379,7 @@ impl<'a> Executor<'a> {
 					// A recheck dropped by another branch can stop after reacquiring the
 					// authority scope; release it before outcome writes lock the Run row.
 					if let Some(guard) = guard
-						&& let Err(error) = guard.suspend().await
+						&& let Err(error) = guard.release().await
 					{
 						visibility.resume().await?;
 						return Err(error);
@@ -5958,7 +5958,7 @@ async fn invoke_sequential(
 			Ok(input) => input,
 			Err(error) => return Ok((Err(error), note)),
 		};
-		guard.suspend().await?;
+		guard.release().await?;
 		visibility.suspend().await?;
 		refusal_note::scoped(timings::tool(tool.dispatch(outside, run, admitted, key))).await
 	} else if contract.is_web_request() || pod_file_call(run, &contract.identity, &call.arguments) {
@@ -5966,7 +5966,7 @@ async fn invoke_sequential(
 		// reacquires it to settle. Drop it before retaking visibility.
 		visibility.suspend().await?;
 		let outcome = invoke().await;
-		guard.suspend().await?;
+		guard.release().await?;
 		outcome
 	} else {
 		return Ok(invoke().await);

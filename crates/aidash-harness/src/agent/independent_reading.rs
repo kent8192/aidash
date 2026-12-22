@@ -1017,7 +1017,7 @@ mod tests {
 		) -> Result<Option<Box<dyn InferenceReservation>>> {
 			Ok(Some(Box::new(self.clone())))
 		}
-		async fn suspend(&self) -> Result<()> {
+		async fn release(&self) -> Result<()> {
 			Ok(())
 		}
 		async fn recheck_inference(&self) -> Result<()> {

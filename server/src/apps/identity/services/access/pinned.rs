@@ -1,9 +1,9 @@
 //! An authority kept between transactions, for work that waits on a provider.
 use super::{Access, Pool, Within};
+use crate::Result;
 use crate::apps::{
 	federation::remote::services::wire::Wire, identity::services::identity::SubjectIdentity,
 };
-use crate::{Error, Result};
 use aidash_application::{OutsideTx, tenancy::TenancyScope};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
@@ -36,11 +36,6 @@ impl Access {
 	/// Keep this authority for later transactions on `pool`. Pinning itself
 	/// opens none, so a caller may do it while its own transaction is open.
 	pub(crate) fn pinned(&self, pool: &Pool) -> Result<PinnedAuthority> {
-		if !self.tx.is_active() {
-			return Err(Error::Conflict(
-				"authorization transaction is suspended".into(),
-			));
-		}
 		self.tx.ensure_usable()?;
 		Ok(PinnedAuthority {
 			pool: pool.clone(),

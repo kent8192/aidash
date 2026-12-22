@@ -99,7 +99,7 @@ impl Executor<'_> {
 				return Err(error);
 			}
 			if let Some(guard) = guard {
-				guard.suspend().await?;
+				guard.release().await?;
 			}
 			visibility.suspend().await?;
 			enum AuxiliaryRace {
@@ -209,8 +209,8 @@ impl Executor<'_> {
 				}
 			};
 			if let Some(guard) = guard {
-				let suspended = guard.suspend().await;
-				if let Err(error) = suspended {
+				let released = guard.release().await;
+				if let Err(error) = released {
 					visibility.resume().await?;
 					return Err(error);
 				}

@@ -240,7 +240,7 @@ impl super::WorkerAuthority {
 			return Err(Error::Forbidden);
 		}
 		let lease = self.access.read().await;
-		let mut access = Access::under_lease(&lease).await?;
+		let mut access = Access::under_lease(lease.active_ref()?).await?;
 		let result = ask(&mut access, run, participant, kind, prompt, key).await;
 		access.finish(result).await
 	}

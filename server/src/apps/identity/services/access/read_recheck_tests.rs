@@ -3214,7 +3214,6 @@ async fn refresh_drops_an_interrupted_members_read_walk(#[future] database: Data
 	assert!(access.recheck_reaches(opened));
 
 	// A cancelled walk never reached leave_run or close_run_reads. Resume the original worker.
-	access.suspend().await.unwrap();
 	access.refresh_execution(fixture.run).await.unwrap();
 
 	assert_eq!(access.read_run, Some(fixture.run));

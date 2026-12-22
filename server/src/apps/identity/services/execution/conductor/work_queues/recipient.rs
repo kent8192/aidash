@@ -20,7 +20,7 @@ impl<'a> Recipient<'a> {
 	) -> Result<Option<BorrowedAccess<'a>>> {
 		let tx = match &mut self {
 			Self::Proof(tx) => &mut **tx,
-			Self::Recheck(owner, _) => owner.tx.try_native_mut()?,
+			Self::Recheck(owner, _) => owner.tx.native_mut(),
 		};
 		let Some(grant) = Grant::lookup(&mut **tx, run.id).await? else {
 			return Ok(None);

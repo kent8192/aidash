@@ -864,8 +864,10 @@ pub trait ExecutionAuthority: Send + Sync {
 		token: Uuid,
 		request: &ModelRequest,
 	) -> Result<Option<Box<dyn InferenceReservation>>>;
-	async fn suspend(&self) -> Result<()>;
-	/// While suspended for inference, briefly reacquire the authority boundary,
+	/// Drain any in-flight authority recheck and release the active
+	/// database transaction before external I/O or visibility waits.
+	async fn release(&self) -> Result<()>;
+	/// While released for inference, briefly acquire a fresh authority boundary,
 	/// authorize inference again, and release it. Failure means the Run may no
 	/// longer receive or publish provider output.
 	async fn recheck_inference(&self) -> Result<()>;

@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|outside-tx-roots|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
 """
 
 import argparse
@@ -2710,12 +2710,127 @@ def check_drive_index_single_send_sole_callers(root):
     return errors
 
 
+ACCESS_FILE = "server/src/apps/identity/services/access.rs"
+ACCESS_SUSPEND_CALL = re.compile(
+    r"\b(?:Access|NativeAccess)\s*::\s*suspend\b"
+    r"|\b(?:access|outer|lease|guard|scope|repository)\s*\.\s*suspend\s*\("
+)
+ACCESS_SUSPENDED_ERROR = "authorization transaction is suspended"
+ACCESS_TRANSACTION_STRUCT = re.compile(r"\bstruct\s+AccessTransaction\b")
+ACCESS_TRANSACTION_OPTIONAL = re.compile(r"\btransaction\s*:\s*Option\s*<")
+NO_SUSPEND_PORT_FILES = (
+    "crates/aidash-application/src/ports/authorization/tools.rs",
+    "crates/aidash-application/src/ports/semantic/run_context.rs",
+    "crates/aidash-application/src/ports/execution/admission.rs",
+)
+EXECUTION_PORT_FILE = "crates/aidash-application/src/ports/execution.rs"
+EXECUTION_AUTHORITY_TRAIT = re.compile(r"\btrait\s+ExecutionAuthority\b")
+FN_SUSPEND_DEF = re.compile(r"\bfn\s+suspend\s*\(")
+
+
+def _braced_block(text, pattern):
+    match = pattern.search(text)
+    if match is None:
+        return None
+    brace = text.find("{", match.end())
+    semi = text.find(";", match.end())
+    if brace == -1 or (semi != -1 and semi < brace):
+        return None
+    depth = 0
+    for idx in range(brace, len(text)):
+        ch = text[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return (brace, idx + 1)
+    return None
+
+
+def check_no_access_suspend(root):
+    """ADR 0234 / #2015: forbid reintroducing Access::suspend or optional AccessTransaction."""
+    errors = []
+    access_path = root / ACCESS_FILE
+    if access_path.is_file():
+        with_strings, without_strings = _strip_test_items(*_scan_rust_lex(access_path.read_text()))
+        for match in FN_SUSPEND_DEF.finditer(without_strings):
+            line = without_strings.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{ACCESS_FILE}:{line}: fn suspend must not return to access.rs (#2015, ADR 0234)"
+            )
+        block = _braced_block(without_strings, ACCESS_TRANSACTION_STRUCT)
+        if block is not None:
+            start, end = block
+            for match in ACCESS_TRANSACTION_OPTIONAL.finditer(without_strings, start, end):
+                line = without_strings.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{ACCESS_FILE}:{line}: AccessTransaction.transaction must be non-optional (#2015, ADR 0234)"
+                )
+        idx = with_strings.find(ACCESS_SUSPENDED_ERROR)
+        if idx != -1:
+            line = with_strings.count("\n", 0, idx) + 1
+            errors.append(
+                f"{ACCESS_FILE}:{line}: suspended Access error must not return (#2015, ADR 0234)"
+            )
+
+    for rel in NO_SUSPEND_PORT_FILES:
+        path = root / rel
+        if not path.is_file():
+            continue
+        _, without_strings = _strip_test_items(*_scan_rust_lex(path.read_text()))
+        for match in FN_SUSPEND_DEF.finditer(without_strings):
+            line = without_strings.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{rel}:{line}: port trait must not declare fn suspend (#2015, ADR 0234)"
+            )
+
+    exec_port = root / EXECUTION_PORT_FILE
+    if exec_port.is_file():
+        _, without_strings = _strip_test_items(*_scan_rust_lex(exec_port.read_text()))
+        block = _braced_block(without_strings, EXECUTION_AUTHORITY_TRAIT)
+        if block is not None:
+            start, end = block
+            for match in FN_SUSPEND_DEF.finditer(without_strings, start, end):
+                line = without_strings.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{EXECUTION_PORT_FILE}:{line}: ExecutionAuthority must use release, not suspend (#2015, ADR 0234)"
+                )
+
+    for scan_rel in _outside_tx_scan_roots(root):
+        scan_dir = root / scan_rel
+        if not scan_dir.exists():
+            continue
+        for path in sorted(scan_dir.rglob("*.rs")):
+            rel = path.relative_to(root).as_posix()
+            if is_test_rs(rel):
+                continue
+            raw = path.read_text()
+            if "suspend" not in raw:
+                continue
+            with_strings, without_strings = _strip_test_items(*_scan_rust_lex(raw))
+            for match in ACCESS_SUSPEND_CALL.finditer(without_strings):
+                line = without_strings.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{rel}:{line}: do not call {match.group(0).strip()}; use consuming finish or AuthoritySlot::release (#2015, ADR 0234)"
+                )
+            idx = with_strings.find(ACCESS_SUSPENDED_ERROR)
+            if idx != -1 and rel != ACCESS_FILE:
+                line = with_strings.count("\n", 0, idx) + 1
+                errors.append(
+                    f"{rel}:{line}: suspended Access error must not return (#2015, ADR 0234)"
+                )
+
+    return errors
+
+
 CHECKS = {
     "auxiliary-audit": check_auxiliary_audit,
     "event-writers": check_event_writers,
     "lock-waits": check_lock_waits,
     "transaction-ownership": check_transaction_ownership,
     "outside-tx-roots": check_outside_tx_roots,
+    "no-access-suspend": check_no_access_suspend,
     "drive-index-single-send": check_drive_index_single_send_sole_callers,
     "conductor-queue-writes": check_conductor_queue_writes,
     "conductor-task-sql": check_conductor_task_sql,
