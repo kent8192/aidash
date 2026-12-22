@@ -521,7 +521,8 @@ async fn operate_staged_held(
 		Done(Outcome),
 		Run {
 			policy: Policy,
-			models: super::memory_models::Models,
+			models: super::memory_models::PreparedModels,
+			cycle: i32,
 			learning: Option<(String, Vec<Evidence>)>,
 			derive_units: Vec<Unit>,
 		},
@@ -741,7 +742,7 @@ async fn operate_staged_held(
 			}
 		}
 		let cycle = retry_cycle(&mut lease, run).await?;
-		let mut models = super::memory_models::Models::resolve(
+		let models = super::memory_models::Models::resolve(
 			store,
 			&mut lease,
 			input.provider.clone(),
@@ -752,8 +753,6 @@ async fn operate_staged_held(
 			model_run,
 		)
 		.await?;
-		models.work_run = run;
-		models.cycle = cycle;
 		let derive_units = if let Action::Derive {
 			mutation, sources, ..
 		} = &input.action
@@ -764,7 +763,7 @@ async fn operate_staged_held(
 				input.bank.thread,
 				sources,
 				policy.bounds.max_graph_visits,
-				models.run,
+				model_run,
 			)
 			.await?;
 			let mut derive_units = Vec::new();
@@ -789,21 +788,26 @@ async fn operate_staged_held(
 		Ok(Prepared::Run {
 			policy,
 			models,
+			cycle,
 			learning,
 			derive_units,
 		})
 	}
 	.await;
 	saved.drain(&mut lease);
-	let (policy, models, learning, derive_units) = match lease.finish(setup).await? {
+	let (policy, models, cycle, learning, derive_units) = match lease.finish(setup).await? {
 		Prepared::Done(outcome) => return Ok(outcome),
 		Prepared::Run {
 			policy,
 			models,
+			cycle,
 			learning,
 			derive_units,
-		} => (policy, models, learning, derive_units),
+		} => (policy, models, cycle, learning, derive_units),
 	};
+	let mut models = models.resolve_origins(outside).await?;
+	models.work_run = run;
+	models.cycle = cycle;
 	let engine = aidash_application::memory::Engine {
 		provider: &input.provider,
 		policy: &policy,

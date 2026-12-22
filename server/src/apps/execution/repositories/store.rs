@@ -363,10 +363,29 @@ impl Store {
 	/// The scope of a Run that a caller names only by id: the Tenant its row
 	/// records, found across Tenants.
 	pub(crate) async fn run_tenancy(&self, run: Uuid) -> Result<TenancyScope> {
+		let lookup = TenancyScope::Deployment(DeploymentScopeReason::RunTenant);
+		self.run_tenancy_in(self.pool.in_scope(&lookup), run).await
+	}
+
+	/// Like [`Self::run_tenancy`], for a caller that holds no transaction.
+	pub(crate) async fn run_tenancy_with(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: Uuid,
+	) -> Result<TenancyScope> {
+		let lookup = TenancyScope::Deployment(DeploymentScopeReason::RunTenant);
+		self.run_tenancy_in(self.pool.in_scope_with(outside, &lookup), run)
+			.await
+	}
+
+	async fn run_tenancy_in(
+		&self,
+		lookup: crate::database::native::InScope<'_>,
+		run: Uuid,
+	) -> Result<TenancyScope> {
 		if let Some(tenant) = self.tenancies.run(run) {
 			return Ok(tenant.into());
 		}
-		let lookup = TenancyScope::Deployment(DeploymentScopeReason::RunTenant);
 		let tenant: Option<String> = crate::database::native::query_scalar(
 			&Query::select()
 				.column(Alias::new("tenant"))
@@ -374,7 +393,7 @@ impl Store {
 				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run)))
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_optional(self.pool.in_scope(&lookup))
+		.scalar_optional(lookup)
 		.await?;
 		let tenant = aidash_domain::tenancy::TenantName::new(
 			tenant.ok_or_else(|| Error::NotFound("run".into()))?,

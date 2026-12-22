@@ -346,7 +346,7 @@ async fn retrieve_once(
 						&json!({"operation":operation,"bank":declared.bank,"provider":declared.provider,"query":query}),
 					);
 					let id = memory::request_id(operation.id, &digest)?;
-					let mut models = Models::resolve(
+					let models = Models::resolve(
 						&runtime.store,
 						&mut lease,
 						declared.provider.entry.clone(),
@@ -357,15 +357,6 @@ async fn retrieve_once(
 						None,
 					)
 					.await?;
-					// A resume keeps the remote operation ID but opens a new journal
-					// cycle, which renews this Home's memory retry ledger (ADR 0057).
-					models.cycle = cycle;
-					models.remote = Some(super::remote_memory_models::Origin {
-						runtime: runtime.clone(),
-						receiver: receiver.into(),
-						operation: operation.clone(),
-						binding: binding.clone(),
-					});
 					Ok(Some((policy, query, models)))
 				}
 				.await;
@@ -384,6 +375,16 @@ async fn retrieve_once(
 				}
 				continue;
 			};
+			let mut models = models.resolve_origins(outside).await?;
+			// A resume keeps the remote operation ID but opens a new journal
+			// cycle, which renews this Home's memory retry ledger (ADR 0057).
+			models.cycle = cycle;
+			models.remote = Some(super::remote_memory_models::Origin {
+				runtime: runtime.clone(),
+				receiver: receiver.into(),
+				operation: operation.clone(),
+				binding: binding.clone(),
+			});
 			let engine = aidash_application::memory::Engine {
 				provider: &declared.provider.entry,
 				policy: &policy,

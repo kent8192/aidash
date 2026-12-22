@@ -9,12 +9,14 @@ use crate::database::native::{Pool, SavepointMark};
 use crate::{Error, Result, store::Store};
 use aidash_application::authorization::refusal_note;
 use aidash_domain::tool::RefusalCheck;
+use futures_util::future::BoxFuture;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -25,6 +27,10 @@ pub(crate) use auxiliary::{StepHandle, audit_worker_step, before_effect as befor
 
 #[path = "access/drive.rs"]
 mod drive;
+
+#[path = "access/pinned.rs"]
+mod pinned;
+pub(crate) use pinned::PinnedAuthority;
 
 #[path = "visibility.rs"]
 mod visibility;
@@ -121,10 +127,15 @@ pub(super) struct RunThreads {
 	pub(super) delivered: Arc<[Uuid]>,
 }
 
+type QueueStarts = Box<crate::authorization::execution::conductor::work_queues::PendingStarts>;
+
+/// Tells rustc that a borrow of `'o` outlives `'a`, so a closure that is given
+/// an `Access` for any `'a` can also use what it captured by reference.
+pub(crate) type Within<'a, 'o> = PhantomData<&'a &'o ()>;
+
 #[derive(Default)]
 pub(crate) struct AccessTransaction {
-	pub(crate) queue_starts:
-		Option<Box<crate::authorization::execution::conductor::work_queues::PendingStarts>>,
+	pub(crate) queue_starts: Option<QueueStarts>,
 	transaction: Option<crate::database::native::Transaction>,
 	/// Admissions proven on this physical transaction. Their distribution, catalog and
 	/// policy locks last exactly as long, so the record ends with the transaction or
@@ -775,26 +786,60 @@ impl Access {
 					}
 				};
 				let outcome = work(&mut access).await;
-				let starts = if outcome.is_ok() {
-					access.tx.queue_starts.take()
-				} else {
-					access.tx.queue_starts = None;
-					None
-				};
-				let tx = access.tx.take();
-				let (completed, disposed) = access.complete_disposing(tx, outcome).await;
-				let starts = if completed.is_ok() && disposed {
-					starts
-				} else {
-					None
-				};
-				(completed.map(|value| (Some(value), starts)), disposed)
+				access.settle(outcome).await
 			})
 			.await?;
 		if let Some(starts) = starts {
 			Box::pin(starts.after_commit(outside)).await;
 		}
 		Ok(value)
+	}
+
+	/// [`Self::scoped_with_setup`] for a caller whose own future must be
+	/// `Send`. Both phases come boxed, so that proof ends at each of them and
+	/// does not go through async closures nested over a borrowed `Access`.
+	pub(crate) fn scoped_boxed<'o, T: Send + 'o>(
+		outside: &'o mut aidash_application::OutsideTx,
+		setup: BoxFuture<'o, Result<Option<Self>>>,
+		work: impl for<'a> FnOnce(&'a mut Self, Within<'a, 'o>) -> BoxFuture<'a, Result<T>> + Send + 'o,
+	) -> BoxFuture<'o, Result<Option<T>>> {
+		let operation: BoxFuture<'o, _> = Box::pin(async move {
+			let mut access = match setup.await {
+				Ok(Some(access)) => access,
+				Ok(None) => return (Ok((None, None)), true),
+				Err(error) => {
+					let disposed = !crate::database::native::is_unconfirmed_disposal(&error);
+					return (Err(error), disposed);
+				}
+			};
+			let outcome = work(&mut access, PhantomData).await;
+			access.settle(outcome).await
+		});
+		Box::pin(async move {
+			let (value, starts) = crate::database::native::with_disposal_fence(
+				outside,
+				"Access::scoped",
+				async move || operation.await,
+			)
+			.await?;
+			if let Some(starts) = starts {
+				Box::pin(starts.after_commit(outside)).await;
+			}
+			Ok(value)
+		})
+	}
+
+	/// End a scoped transaction by its outcome. The queue starts it leaves run
+	/// only after a commit whose disposal is confirmed.
+	async fn settle<T>(
+		mut self,
+		outcome: Result<T>,
+	) -> (Result<(Option<T>, Option<QueueStarts>)>, bool) {
+		let starts = self.tx.queue_starts.take().filter(|_| outcome.is_ok());
+		let tx = self.tx.take();
+		let (completed, disposed) = self.complete_disposing(tx, outcome).await;
+		let starts = starts.filter(|_| completed.is_ok() && disposed);
+		(completed.map(|value| (Some(value), starts)), disposed)
 	}
 
 	pub async fn begin(store: &Store, identity: &SubjectIdentity) -> Result<Self> {

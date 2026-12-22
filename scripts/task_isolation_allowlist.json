@@ -2083,6 +2083,14 @@
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
     },
     {
+      "path": "server/src/apps/identity/services/access/pinned.rs",
+      "site": "impl PinnedAuthority::scoped",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Opens only as the setup of Access::scoped_boxed on the caller's OutsideTx (#2144); sealed with Access::begin* in PR 8."
+    },
+    {
       "path": "server/src/apps/identity/services/approval_preferences.rs",
       "site": "impl ApprovalPreferences::session",
       "kind": "tx-owner",

@@ -24,6 +24,9 @@ use reinhardt::query::{
 use serde_json::Value;
 use uuid::Uuid;
 
+#[cfg(test)]
+mod origin_tests;
+
 /// Finding the entries that are due for indexing reads every Tenant's entries.
 const INDEXING: TenancyScope = TenancyScope::Deployment(DeploymentScopeReason::SemanticIndexing);
 /// Revoking entries and cleaning up retired points writes every Tenant's rows.
@@ -55,7 +58,8 @@ struct Cleanup {
 struct UnitEmbedding {
 	store: Store,
 	replacement: Option<super::paid::Replacement>,
-	models: crate::semantic::services::memory_models::Models,
+	entry: Uuid,
+	models: crate::semantic::services::memory_models::PreparedModels,
 	role: aidash_domain::registry::EntityRef,
 	text: String,
 	allowance: aidash_application::ports::memory::Allowance,
@@ -69,11 +73,19 @@ impl embedding::PendingEmbedding for UnitEmbedding {
 		let Self {
 			store,
 			replacement,
-			mut models,
+			entry,
+			models,
 			role,
 			text,
 			allowance,
 		} = *self;
+		let mut models = models.resolve_origins(outside).await?;
+		models.embedding_origin = Some(crate::generation::embedding::Origin::Index(entry));
+		// A switch replays a saved vector without asking the models, so refuse
+		// a revoked origin before it can replay one or record an attempt.
+		if replacement.is_some() {
+			models.require_origins(outside, None).await?;
+		}
 		super::paid::run_index(&store, replacement, |dispatch| async move {
 			models.embedding_dispatch = dispatch;
 			let produced = models.embed(outside, &role, &text, allowance).await?;
@@ -84,15 +96,15 @@ impl embedding::PendingEmbedding for UnitEmbedding {
 }
 
 /// A Unit embedded with its Thread's index embedding. The Tenant's budget
-/// admitted it before the call; the unpriced call is recorded after it,
-/// independently of vector publication.
+/// admits it before the call reserves anything; the unpriced call is recorded
+/// after it, independently of vector publication.
 struct ChargedEmbedding {
+	store: Store,
+	tenant: String,
+	thread: Uuid,
 	call: service::EmbeddingCall,
-	charge: Option<(
-		Store,
-		TenancyScope,
-		crate::apps::identity::repositories::budgets::Charge,
-	)>,
+	/// A switch files the unpriced call itself before dispatch.
+	switching: bool,
 }
 #[async_trait]
 impl embedding::PendingEmbedding for ChargedEmbedding {
@@ -100,13 +112,29 @@ impl embedding::PendingEmbedding for ChargedEmbedding {
 		self: Box<Self>,
 		outside: &mut aidash_application::OutsideTx,
 	) -> Result<Vec<f32>> {
-		let Self { call, charge } = *self;
+		use crate::apps::identity::repositories::budgets;
+		let Self {
+			store,
+			tenant,
+			thread,
+			call,
+			switching,
+		} = *self;
+		let scope = TenancyScope::tenant(&tenant)?;
+		let charge = store
+			.control_pool
+			.atomic_with(outside, &scope, async |tx| {
+				let charge = budgets::thread_charge(tx, &tenant, thread).await?;
+				let (gate, _) = budgets::gate_for(tx, &charge, chrono::Utc::now()).await?;
+				budgets::admit(gate)?;
+				Ok(charge)
+			})
+			.await?;
 		let vector = embedding::PendingEmbedding::embed(Box::new(call), outside).await?;
-		if let Some((store, scope, charge)) = charge {
-			use crate::apps::identity::repositories::budgets;
+		if !switching {
 			store
 				.control_pool
-				.atomic(&scope, async |tx| {
+				.atomic_with(outside, &scope, async |tx| {
 					budgets::record_charge(tx, &charge, None, chrono::Utc::now()).await
 				})
 				.await?;
@@ -701,19 +729,6 @@ impl SemanticIndexingSession for Session<'_> {
 				{
 					return Err(Error::Forbidden.into());
 				}
-				use crate::apps::identity::repositories::budgets;
-				let scope = TenancyScope::tenant(&bank.tenant)?;
-				let charge = self
-					.store
-					.control_pool
-					.atomic(&scope, async |tx| {
-						let charge = budgets::thread_charge(tx, &bank.tenant, thread).await?;
-						let (gate, _) = budgets::gate_for(tx, &charge, chrono::Utc::now()).await?;
-						budgets::admit(gate)?;
-						Ok(charge)
-					})
-					.await?;
-				// A switch already filed the unpriced call before dispatch.
 				let switching = self.replacement.is_some();
 				let call = service::prepare_embedding_input(
 					&self.store,
@@ -726,8 +741,11 @@ impl SemanticIndexingSession for Session<'_> {
 				)
 				.await?;
 				return Ok(Box::new(ChargedEmbedding {
+					store: self.store.clone(),
+					tenant: bank.tenant,
+					thread,
 					call,
-					charge: (!switching).then(|| (self.store.clone(), scope, charge)),
+					switching,
 				}));
 			}
 			let role = policy
@@ -759,25 +777,21 @@ impl SemanticIndexingSession for Session<'_> {
 			if Some(origin.revision) != row.metadata["unit_revision"].as_i64() {
 				return Err(Error::Forbidden.into());
 			}
-			let mut models =
-				crate::semantic::services::memory_models::Models::resolve_index_origin(
-					&self.store,
-					&mut self.lease,
-					provider,
-					bank,
-					policy.clone(),
-					crate::semantic::native_memory::request_id(entry, &key)?,
-					aidash_domain::semantic::indexing::content_digest(&key),
-					&origin.runs,
-				)
-				.await?;
-			models.embedding_origin = Some(crate::generation::embedding::Origin::Index(entry));
-			if self.replacement.is_some() {
-				models.require_origins(None).await?;
-			}
+			let models = crate::semantic::services::memory_models::Models::resolve_index_origin(
+				&self.store,
+				&mut self.lease,
+				provider,
+				bank,
+				policy.clone(),
+				crate::semantic::native_memory::request_id(entry, &key)?,
+				aidash_domain::semantic::indexing::content_digest(&key),
+				&origin.runs,
+			)
+			.await?;
 			return Ok(Box::new(UnitEmbedding {
 				store: self.store.clone(),
 				replacement: self.replacement.take(),
+				entry,
 				models,
 				role: role.clone(),
 				text: text.to_owned(),
