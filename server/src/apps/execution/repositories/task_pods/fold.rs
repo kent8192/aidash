@@ -1001,17 +1001,7 @@ async fn lock_item_card(tx: &mut Transaction, task: Uuid) -> Result<()> {
 	if !settles_item(tx, task).await? {
 		return Ok(());
 	}
-	// An item's own Task lives on the Card's Thread.
-	let card: Option<Uuid> = crate::database::native::query_scalar(
-		&Query::select()
-			.column("thread_id")
-			.from("tasks")
-			.and_where(Expr::col("id").eq(Expr::value(task)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut **tx)
-	.await?;
-	if let Some(card) = card {
+	if let Some(card) = work_queues::card_of_task_in(&mut **tx, task).await? {
 		// A Card that is gone has nothing to write, which settling finds as well.
 		CardHead::lock(&mut **tx, card).await?;
 	}

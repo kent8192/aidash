@@ -1171,13 +1171,14 @@ pub(crate) struct ItemOfTask {
 	pub(crate) item: String,
 }
 
-/// The queue and item an Item Task was dispatched for, read from its Card's
-/// journal. It stays known after the item settled or moved to another Task.
-pub(crate) async fn item_of_task_in(
+/// The Card whose team works on `task`. A Work Queue item's Task lives in a
+/// Thread nested in the Card, and a Task handed to another Node keeps the Card
+/// it came from. A Task of neither kind stands for its own Thread.
+pub(crate) async fn card_of_task_in(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	task: Uuid,
-) -> Result<Option<ItemOfTask>> {
-	let card: Option<Uuid> = crate::database::native::query_scalar(
+) -> Result<Option<Uuid>> {
+	crate::database::native::query_scalar(
 		&Query::select()
 			.expr(reinhardt::query::Func::coalesce(vec![
 				Expr::col(("tasks", "node_handoff_card_id")).into(),
@@ -1192,9 +1193,17 @@ pub(crate) async fn item_of_task_in(
 			.and_where(Expr::col(("tasks", "id")).eq(Expr::value(task)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(&mut *tx)
-	.await?;
-	let Some(card) = card else {
+	.scalar_optional(tx)
+	.await
+}
+
+/// The queue and item an Item Task was dispatched for, read from its Card's
+/// journal. It stays known after the item settled or moved to another Task.
+pub(crate) async fn item_of_task_in(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	task: Uuid,
+) -> Result<Option<ItemOfTask>> {
+	let Some(card) = card_of_task_in(&mut *tx, task).await? else {
 		return Ok(None);
 	};
 	Ok(super::journal::read(tx, card).await?.and_then(|saved| {
@@ -6629,8 +6638,9 @@ async fn settle_in_tx_inner(
 	.scalar_optional(&mut **tx)
 	.await?
 	.flatten();
-	// Item Tasks live on the Subnode thread itself. Only descendants use
-	// a Participant thread whose card_thread_id points back to it.
+	// The Subnode of an Item Task and the Threads of its Participants are all
+	// nested in the Thread that has the team's journal. Only an Item Task that
+	// is in that Thread itself has no `card_thread_id` to follow.
 	let root_thread_id = if let Some(card) = card_thread {
 		card
 	} else if work_queue_signals::queue_item_root(tx, task.id).await? == Some(task.id) {
