@@ -70,7 +70,38 @@ pub(super) async fn archive(
 		thread: message.thread_id,
 		publisher: run.id,
 		sender,
+		request_id: None,
 	})
+}
+
+/// The copies of `exchange` that go with `notices` to `recipient`. An External
+/// Agent seat gets one for each Ask that carries `text`, so that no Ask reads the
+/// files of another one. Everyone else gets one.
+pub(super) fn addressed(
+	work: &aidash_domain::topology::team::Work,
+	notices: &[Notice],
+	recipient: &str,
+	text: &str,
+	exchange: &Exchange,
+) -> Vec<Exchange> {
+	let messages = notices
+		.iter()
+		.filter(|notice| notice.recipient.as_deref() == Some(recipient))
+		.flat_map(|notice| notice.messages.iter().cloned())
+		.collect();
+	let mut copies: Vec<_> = work
+		.split_by_request(recipient, messages)
+		.into_iter()
+		.filter(|(_, messages)| messages.iter().any(|message| message.ends_with(text)))
+		.map(|(request_id, _)| Exchange {
+			request_id,
+			..exchange.clone()
+		})
+		.collect();
+	if copies.is_empty() {
+		copies.push(exchange.clone());
+	}
+	copies
 }
 
 pub(super) async fn deliver(
@@ -81,11 +112,14 @@ pub(super) async fn deliver(
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
 	let run = RunInput::inbox_receiver(&mut **tx, receiver).await?;
-	let key = format!(
-		"{}item-files:{}:{receiver}{}",
-		aidash_domain::run_input::TEAM_NOTICE_PREFIX,
-		exchange.source,
-		aidash_domain::run_input::TEAM_FILE_EXCHANGE_SUFFIX
+	let key = aidash_domain::run_input::ask_notice_key(
+		&format!(
+			"{}item-files:{}:{receiver}{}",
+			aidash_domain::run_input::TEAM_NOTICE_PREFIX,
+			exchange.source,
+			aidash_domain::run_input::TEAM_FILE_EXCHANGE_SUFFIX
+		),
+		exchange.request_id.as_deref(),
 	);
 	let mut files = ChannelAttachment::objects()
 		.filter(ChannelAttachment::field_thread_id().eq(exchange.thread))

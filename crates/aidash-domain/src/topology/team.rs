@@ -56,6 +56,10 @@ struct Piece {
 	ask_thread: Option<String>,
 	rounds: BTreeMap<String, u64>,
 	message: String,
+	/// The delivered text, kept for an External Agent seat only. A replacement Run
+	/// of that seat has no tool to read what its predecessor was sent (ADR 0252).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	given: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -89,16 +93,18 @@ impl Piece {
 			None => PieceOrigin::Handoff,
 		}
 	}
-	fn take_delivery(&mut self) -> String {
+	fn take_delivery(&mut self, keep: bool) -> String {
 		let body = std::mem::take(&mut self.message);
 		// Work Queue progress stored before keyed Asks kept the rendered
 		// header in the message. Deliver it once.
 		let header = self.origin().render("");
-		if !header.is_empty() && body.starts_with(&header) {
+		let text = if !header.is_empty() && body.starts_with(&header) {
 			body
 		} else {
 			self.origin().render(&body)
-		}
+		};
+		self.given = keep.then(|| text.clone());
+		text
 	}
 
 	/// Delivered work a Node notice can bind, as in `Work::bind_node`.
@@ -801,6 +807,7 @@ impl Work {
 			ask_thread,
 			rounds,
 			message: text.into(),
+			given: None,
 		});
 	}
 
@@ -1083,6 +1090,56 @@ impl Work {
 			.collect::<Vec<_>>()
 			.join("\n\n")
 	}
+	/// The texts an External Agent seat was given for the work it still holds, each
+	/// with the request ID when it is a keyed Ask.
+	pub fn given(&self, seat: &str) -> impl Iterator<Item = (Option<&str>, &str)> {
+		self.pieces
+			.iter()
+			.filter(move |piece| piece.holder == seat && piece.message.is_empty())
+			.filter_map(|piece| {
+				let request = piece.asker.as_ref().and(piece.request_id.as_deref());
+				Some((request, piece.given.as_deref()?))
+			})
+	}
+
+	/// Split what one notice brings to an External Agent seat by the Ask it belongs
+	/// to, so that the host can name the Ask in each delivery's key. The request ID
+	/// comes from the held work and never from a header a Participant wrote.
+	/// For every other recipient the notice stays in one part.
+	pub fn split_by_request(
+		&self,
+		seat: &str,
+		messages: Vec<String>,
+	) -> Vec<(Option<String>, Vec<String>)> {
+		let given: Vec<_> = self.given(seat).collect();
+		let mut asks = Vec::new();
+		let mut rest = Vec::new();
+		let mut handed_off = false;
+		for message in messages {
+			match given.iter().find(|(_, text)| *text == message) {
+				Some((Some(request), _)) => {
+					asks.push((Some((*request).to_owned()), vec![message]));
+				}
+				found => {
+					handed_off |= found.is_some();
+					rest.push(message);
+				}
+			}
+		}
+		if asks.is_empty() {
+			return vec![(None, rest)];
+		}
+		if handed_off {
+			asks.insert(0, (None, rest));
+		} else {
+			// The host added this to the Asks. Alone it would look like other work.
+			for (_, messages) in &mut asks {
+				messages.extend(rest.iter().cloned());
+			}
+		}
+		asks
+	}
+
 	pub fn held_requests(&self, holder: &str) -> Vec<HeldRequest> {
 		self.ready_origins(holder, None)
 			.collect::<BTreeSet<_>>()
@@ -1525,11 +1582,12 @@ impl Work {
 			{
 				continue;
 			}
+			let keep = matches!(p, super::Participant::ExternalAgent { .. });
 			let messages = self
 				.pieces
 				.iter_mut()
 				.filter(|p| p.holder == id && !p.message.is_empty())
-				.map(Piece::take_delivery)
+				.map(|piece| piece.take_delivery(keep))
 				.collect();
 			self.moved(id);
 			notices.push(Notice {

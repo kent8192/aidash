@@ -15,6 +15,9 @@ pub struct Exchange {
 	pub thread: Uuid,
 	pub publisher: Uuid,
 	pub sender: String,
+	/// The Ask these files belong to. Its receiver must not use them for another one.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub request_id: Option<String>,
 }
 
 /// Lifecycle phase of one isolated Work Queue Item internal Topology execution (ADR 0209).
@@ -503,6 +506,7 @@ mod tests {
 			thread: Uuid::new_v4(),
 			publisher: Uuid::new_v4(),
 			sender: "agent:a".into(),
+			request_id: None,
 		}
 	}
 

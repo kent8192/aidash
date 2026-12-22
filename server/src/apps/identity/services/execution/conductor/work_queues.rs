@@ -2307,12 +2307,13 @@ async fn deliver_pending_item_work_inner(
 	let doc_json = serde_json::to_string(&pinned_doc)?;
 	let creator_meta = creator_run.metadata();
 	let mut delivered_any = false;
+	// Asks a new Run got with its start. A later notice of this pass may repeat them.
+	let mut started_with = BTreeSet::<String>::new();
 
 	for notice in pending {
 		let Some(recipient) = notice.recipient.clone() else {
 			continue;
 		};
-		let joined = notice.messages.join("\n\n");
 		let exec = &state.runtime.queues[queue_name].executions[item_id];
 		let assigned = readings::pages(exec, &recipient);
 		let waiting = readings::waiting(exec, &recipient);
@@ -2352,26 +2353,29 @@ async fn deliver_pending_item_work_inner(
 			if !assigned.is_empty() {
 				readings::release(access, run_id).await?;
 			}
-			let msg_key = format!(
-				"{}wq:{}:{}:{}:{}",
-				aidash_domain::run_input::TEAM_NOTICE_PREFIX,
-				queue_name,
-				item_id,
-				recipient,
-				Uuid::new_v4().simple()
-			);
-			deliver_item_notice_in(
-				&f.store,
-				access.tx.native_mut(),
-				subnode.thread_id,
-				run_id,
-				&creator_meta.executor_subject(f.config.deployment.as_str()),
-				&joined,
-				&msg_key,
-				Some(creator_run.id),
-				state.cause(),
-			)
-			.await?;
+			let parts = state.runtime.queues[queue_name].executions[item_id]
+				.work
+				.split_by_request(&recipient, notice.messages);
+			for (request, messages) in parts {
+				if request
+					.as_ref()
+					.is_some_and(|request| started_with.contains(request))
+				{
+					continue;
+				}
+				deliver_item_notice_in(
+					&f.store,
+					access.tx.native_mut(),
+					subnode.thread_id,
+					run_id,
+					&creator_meta.executor_subject(f.config.deployment.as_str()),
+					&messages.join("\n\n"),
+					&item_notice_key(queue_name, item_id, &recipient, request.as_deref()),
+					Some(creator_run.id),
+					state.cause(),
+				)
+				.await?;
+			}
 			journal_item_participant_updated(
 				&f.store,
 				&mut **access.tx,
@@ -2459,6 +2463,15 @@ async fn deliver_pending_item_work_inner(
 			Uuid::new_v4().simple()
 		);
 		let part_title = format!("{queue_name}/{item_id}/{recipient}");
+		let (incoming, asks) = if external_seat.is_some() {
+			seat_start(
+				&state.runtime.queues[queue_name].executions[item_id].work,
+				&recipient,
+				notice.messages.clone(),
+			)
+		} else {
+			(notice.messages.join("\n\n"), Vec::new())
+		};
 		let mut request_text = participant_request(
 			item_task_instruction(
 				queue_name,
@@ -2469,7 +2482,7 @@ async fn deliver_pending_item_work_inner(
 				&criteria,
 				&doc_json,
 			),
-			&joined,
+			&incoming,
 			predecessor_task.is_some(),
 		);
 		if let Some(written) = state.runtime.queues[queue_name].executions[item_id]
@@ -2623,6 +2636,21 @@ async fn deliver_pending_item_work_inner(
 		if let Some(run_id) = child_run
 			&& assigned.is_empty()
 		{
+			for (request, text) in asks {
+				deliver_item_notice_in(
+					&f.store,
+					access.tx.native_mut(),
+					subnode.thread_id,
+					run_id,
+					&creator_meta.executor_subject(f.config.deployment.as_str()),
+					&text,
+					&item_notice_key(queue_name, item_id, &recipient, Some(&request)),
+					Some(creator_run.id),
+					state.cause(),
+				)
+				.await?;
+				started_with.insert(request);
+			}
 			files::flush(
 				&f.store,
 				access.tx.native_mut(),
@@ -2638,6 +2666,49 @@ async fn deliver_pending_item_work_inner(
 	}
 
 	Ok(delivered_any)
+}
+
+fn item_notice_key(queue: &str, item: &str, recipient: &str, request: Option<&str>) -> String {
+	aidash_domain::run_input::ask_notice_key(
+		&format!(
+			"{}wq:{queue}:{item}:{recipient}:{}",
+			aidash_domain::run_input::TEAM_NOTICE_PREFIX,
+			Uuid::new_v4().simple()
+		),
+		request,
+	)
+}
+
+/// What a new Run of an External Agent seat starts with: the work its Task
+/// describes, and each Ask it still has to answer as `(request ID, text)`.
+///
+/// An Ask is an input of its own and never a part of the Task, because every turn
+/// reads the Task. A replacement Run gets again what its predecessor was given.
+fn seat_start(
+	work: &aidash_domain::topology::team::Work,
+	seat: &str,
+	messages: Vec<String>,
+) -> (String, Vec<(String, String)>) {
+	let mut incoming: Vec<String> = work
+		.split_by_request(seat, messages)
+		.into_iter()
+		.filter(|(request, _)| request.is_none())
+		.flat_map(|(_, messages)| messages)
+		.collect();
+	let mut asks = Vec::new();
+	for (request, text) in work.given(seat) {
+		match request {
+			Some(request) => asks.push((request.to_owned(), text.to_owned())),
+			None if !incoming.iter().any(|message| message == text) => {
+				incoming.push(text.to_owned());
+			}
+			None => {}
+		}
+	}
+	if incoming.is_empty() {
+		incoming.push("Each request to this seat is an input of its own.".into());
+	}
+	(incoming.join("\n\n"), asks)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4433,7 +4504,7 @@ async fn participate_in_item_inner(
 			}
 
 			let drive_job = if let Some(ex_id) = file_exchange {
-				let exchange = files::archive(
+				let mut exchange = files::archive(
 					access,
 					f,
 					run,
@@ -4445,6 +4516,7 @@ async fn participate_in_item_inner(
 					state.cause(),
 				)
 				.await?;
+				exchange.request_id = Some(req_id.clone());
 				if !target_in_same_item {
 					let member = state
 						.runtime
@@ -4929,10 +5001,14 @@ async fn participate_in_item_inner(
 						pass_res.destinations.values().flatten().cloned().collect();
 					queue_rt.update_progress(&item_id, |prog| {
 						for recipient in targets {
-							prog.files
-								.entry(recipient)
-								.or_default()
-								.push(exchange.clone());
+							let copies = files::addressed(
+								&prog.work,
+								&pass_res.notices,
+								&recipient,
+								text,
+								&exchange,
+							);
+							prog.files.entry(recipient).or_default().extend(copies);
 						}
 					});
 				}
@@ -8990,6 +9066,52 @@ mod tests {
 		assert!(next.contains("new Run"));
 		assert!(next.contains("permitted reads"));
 		assert!(next.contains("item limits"));
+	}
+
+	#[test]
+	fn an_ask_and_its_files_reach_an_external_agent_seat_under_the_hosts_request_key() {
+		let mut doc = external_agent_queued_doc();
+		doc.threads[0].ask.push(["lead".into(), "worker".into()]);
+		let mut work = aidash_domain::topology::team::Work::default();
+		work.handoff(&doc, "start").unwrap();
+		let notices = work
+			.ask_request(&doc, "lead", "dispatch", "worker", "q1", "req-1")
+			.unwrap();
+		// The Task never shows the Ask, because every turn reads the Task.
+		let (incoming, asks) = seat_start(&work, "worker", notices[0].messages.clone());
+		assert!(!incoming.contains("q1"));
+		assert_eq!(
+			asks,
+			[("req-1".to_owned(), "[request_id: req-1]\nq1".to_owned())]
+		);
+		// A replacement Run is asked again although its notice is only the retry text.
+		let retry = "Retry attempt 2".to_owned();
+		assert_eq!(
+			seat_start(&work, "worker", vec![retry.clone()]),
+			(retry, asks)
+		);
+		assert!(
+			item_notice_key("pages", "p1", "worker", Some("req-1"))
+				.starts_with("team-notice:seat-ask:req-1:wq:pages:p1:worker:")
+		);
+
+		let exchange = aidash_domain::topology::work_queue::execution::Exchange {
+			source: Uuid::from_u128(1),
+			thread: Uuid::from_u128(2),
+			publisher: Uuid::from_u128(3),
+			sender: "agent:lead".into(),
+			request_id: None,
+		};
+		let requests = |recipient: &str, text: &str| {
+			files::addressed(&work, &notices, recipient, text, &exchange)
+				.into_iter()
+				.map(|copy| copy.request_id)
+				.collect::<Vec<_>>()
+		};
+		assert_eq!(requests("worker", "q1"), [Some("req-1".to_owned())]);
+		// Files of another message do not join this Ask.
+		assert_eq!(requests("worker", "other"), [None]);
+		assert_eq!(requests("collector", "q1"), [None]);
 	}
 
 	#[test]

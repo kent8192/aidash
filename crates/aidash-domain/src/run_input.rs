@@ -17,6 +17,9 @@ pub const TEAM_CONTEXT_PREFIX: &str = "team-context:";
 pub const EXTERNAL_ASK_KEY: &str = "wq-ext-ask:v2:";
 pub const EXTERNAL_ASK_AGAIN_KEY: &str = "wq-expert-redeliver";
 pub const EXTERNAL_ASK_REMINDER_KEY: &str = "wq-expert-missing-reply";
+/// The rest of a team notice's key, before the request ID, when the notice carries
+/// one Ask to an External Agent seat. The host writes these keys.
+const SEAT_ASK_KEY: &str = "seat-ask:";
 /// The published message of a file exchange on a Topology Thread.
 pub const TEAM_FILE_EXCHANGE_SUFFIX: &str = ":exchange-files";
 /// An already published result explicitly delivered to a planned Task.
@@ -28,6 +31,15 @@ pub const CHANNEL_MESSAGE_PREFIX: &str = "channel-message:";
 /// The first composer input of a new Root Task carries the Thread's history
 /// as data through the normal authorized Thread observation.
 pub const THREAD_CONTINUATION_PREFIX: &str = "thread-continuation:";
+
+/// `key` of a notice, marked with the Ask the notice carries.
+pub fn ask_notice_key(key: &str, request: Option<&str>) -> String {
+	let Some(request) = request else {
+		return key.to_owned();
+	};
+	let rest = key.strip_prefix(TEAM_NOTICE_PREFIX).unwrap_or(key);
+	format!("{TEAM_NOTICE_PREFIX}{SEAT_ASK_KEY}{request}:{rest}")
+}
 
 #[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct RunInput {
@@ -50,36 +62,24 @@ impl RunInput {
 	}
 
 	/// The Ask this input carries, read from the host's key and never from what a
-	/// Participant wrote. A Work Queue item's own Asks have no such key.
+	/// Participant wrote.
 	pub fn ask_request(&self) -> Option<String> {
 		let rest = self.idempotency_key.strip_prefix(TEAM_NOTICE_PREFIX)?;
 		if let Some(delivery) = rest.strip_prefix(EXTERNAL_ASK_KEY) {
 			let delivery: serde_json::Value = serde_json::from_str(delivery).ok()?;
 			return delivery["request_id"].as_str().map(str::to_owned);
 		}
+		if let Some(delivery) = rest.strip_prefix(SEAT_ASK_KEY) {
+			return delivery.split(':').next().map(str::to_owned);
+		}
 		let mut parts = rest.split(':');
 		match parts.next()? {
 			// `<queue>:<item>:<request>:<run>`
-			EXTERNAL_ASK_AGAIN_KEY => return parts.nth(2).map(str::to_owned),
+			EXTERNAL_ASK_AGAIN_KEY => parts.nth(2).map(str::to_owned),
 			// `<run>:<request>`
-			EXTERNAL_ASK_REMINDER_KEY => return parts.nth(1).map(str::to_owned),
-			_ => {}
+			EXTERNAL_ASK_REMINDER_KEY => parts.nth(1).map(str::to_owned),
+			_ => None,
 		}
-		// `<asking run>:<operation>:<index>` is the key of every notice that Run
-		// caused. It is an Ask when it shows the ID this operation gives an Ask.
-		let (delivery, index) = rest.rsplit_once(':')?;
-		index.parse::<usize>().ok()?;
-		let (asker, operation) = delivery.split_once(':')?;
-		let id = crate::topology::team::ask_request_id(asker.parse().ok()?, operation);
-		self.shows_request(&id).then_some(id)
-	}
-
-	/// Whether the text has the header the host puts above the Ask `id`.
-	pub fn shows_request(&self, id: &str) -> bool {
-		self.content
-			.lines()
-			.filter_map(|line| line.strip_prefix("[request_id: ")?.strip_suffix(']'))
-			.any(|shown| shown == id)
 	}
 
 	pub fn is_channel_message(&self) -> bool {

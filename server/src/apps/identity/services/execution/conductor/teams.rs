@@ -1888,6 +1888,45 @@ pub(super) async fn deliver_queue_notice(
 	producer: Option<Uuid>,
 ) -> Result<()> {
 	instruct_seat(tx, state, &mut notice).await?;
+	for (request, notice) in by_request(state, notice) {
+		let key = aidash_domain::run_input::ask_notice_key(&key, request.as_deref());
+		deliver_queue_part(store, tx, state, notice, key, producer).await?;
+	}
+	Ok(())
+}
+
+/// The notice's parts for an External Agent seat, one for each Ask it brings.
+fn by_request(state: &Saved, notice: Notice) -> Vec<(Option<String>, Notice)> {
+	let Notice {
+		recipient,
+		messages,
+	} = notice;
+	let parts = match &recipient {
+		Some(who) => state.runtime.work.split_by_request(who, messages),
+		None => vec![(None, messages)],
+	};
+	parts
+		.into_iter()
+		.map(|(request, messages)| {
+			(
+				request,
+				Notice {
+					recipient: recipient.clone(),
+					messages,
+				},
+			)
+		})
+		.collect()
+}
+
+async fn deliver_queue_part(
+	store: &crate::store::Store,
+	tx: &mut crate::database::native::Transaction,
+	state: &mut Saved,
+	notice: Notice,
+	key: String,
+	producer: Option<Uuid>,
+) -> Result<()> {
 	let content = notice.messages.join("\n\n");
 	let Some(who) = notice.recipient else {
 		let conductor = state.runtime.conductor.ok_or(Error::Forbidden)?;
@@ -2023,6 +2062,65 @@ fn append_exchange_summary(content: &mut String, files: &[ChannelAttachment], ke
 	reason = "The cause names the originating Journal event across the entire fan-out"
 )]
 async fn deliver_local(
+	access: &mut Access,
+	f: &Federation,
+	causing_sequence: u64,
+	state: &mut Saved,
+	notice: Notice,
+	sender: &str,
+	origin: NoticeOrigin<'_>,
+	key: String,
+) -> Result<()> {
+	let parts = by_request(state, notice);
+	// The files of an Ask go with that Ask, not with older ones that were held back.
+	let own = match origin {
+		NoticeOrigin::Exchange(run, ..) => own_ask(&key, run).filter(|own| {
+			parts
+				.iter()
+				.any(|(request, _)| request.as_ref() == Some(own))
+		}),
+		_ => None,
+	};
+	for (request, notice) in parts {
+		let origin = match origin {
+			NoticeOrigin::Exchange(run, ..) if own.is_some() && request != own => {
+				NoticeOrigin::Run(run)
+			}
+			// The person wrote the rest of the notice, not another one's Ask.
+			NoticeOrigin::Requester(_) if request.is_some() => NoticeOrigin::System,
+			origin => origin,
+		};
+		let key = aidash_domain::run_input::ask_notice_key(&key, request.as_deref());
+		deliver_local_part(
+			access,
+			f,
+			causing_sequence,
+			state,
+			notice,
+			sender,
+			origin,
+			key,
+		)
+		.await?;
+	}
+	Ok(())
+}
+
+/// The ID of the Ask that `run` made in the operation of a notice key
+/// `<prefix><run>:<operation>:<index>`.
+fn own_ask(key: &str, run: Uuid) -> Option<String> {
+	let (operation, _) = key
+		.strip_prefix(aidash_domain::run_input::TEAM_NOTICE_PREFIX)?
+		.strip_prefix(&format!("{run}:"))?
+		.rsplit_once(':')?;
+	Some(topology::team::ask_request_id(run, operation))
+}
+
+#[expect(
+	clippy::too_many_arguments,
+	reason = "The cause names the originating Journal event across the entire fan-out"
+)]
+async fn deliver_local_part(
 	access: &mut Access,
 	f: &Federation,
 	causing_sequence: u64,

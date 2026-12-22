@@ -240,6 +240,7 @@ impl Work {
 					ask_thread: template.ask_thread.clone(),
 					rounds: rounds.clone(),
 					message: format_handoff_message(plan, dest, &prior_messages),
+					given: None,
 				});
 			}
 		}

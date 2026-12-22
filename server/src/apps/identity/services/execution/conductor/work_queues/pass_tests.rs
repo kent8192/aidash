@@ -297,6 +297,7 @@ fn retry_replays_inputs_without_reusing_a_previous_attempts_output() {
 			thread: Uuid::new_v4(),
 			publisher: Uuid::new_v4(),
 			sender: "feeder".into(),
+			request_id: None,
 		}],
 	);
 	progress
