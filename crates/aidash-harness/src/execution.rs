@@ -10,10 +10,20 @@ use aidash_application::{
 			worker::{WorkerLeases, WorkerStep},
 		},
 	},
-	task_group::{CleanupOwner, DrainSupervisor, try_spawn_independent_root},
+	task_group::{
+		CleanupOwner, DrainSupervisor, try_spawn_independent_root, under_drain_supervisor,
+	},
 };
-use futures_util::future::{AbortHandle, Abortable, Aborted};
-use std::{future::Future, sync::Arc, time::Duration};
+use futures_util::{
+	FutureExt as _,
+	future::{AbortHandle, Abortable, Aborted},
+};
+use std::{
+	future::Future,
+	panic::{AssertUnwindSafe, resume_unwind},
+	sync::Arc,
+	time::Duration,
+};
 use tokio::{
 	sync::{RwLock, watch},
 	task::JoinSet,
@@ -75,9 +85,19 @@ async fn heartbeat(
 /// Root check for the heartbeat child. The child is a fresh task that holds
 /// none of the step's transactions; each renewal opens and closes its own
 /// isolated transaction (the server's `WorkerLeases::renew` runs under
-/// `provider_io::isolated_task`, #1983). The harness cannot name the server's
+/// `provider_io::try_isolated_task`, #1983). The harness cannot name the server's
 /// transaction check across the crate boundary (ADR 0234).
 fn heartbeat_root(_operation: &'static str) {}
+
+/// Cancels the step whenever the heartbeat task ends, also by a panic: a step
+/// must not go on without renewals.
+struct CancelStep(AbortHandle);
+
+impl Drop for CancelStep {
+	fn drop(&mut self) {
+		self.0.abort();
+	}
+}
 
 /// Losing the lease cancels the in-flight operation before any recovery or finish write.
 async fn keepalive<T>(
@@ -96,9 +116,14 @@ async fn keepalive<T>(
 /// stop the step from committing and releasing it. The step stays on the
 /// caller's task because it borrows the caller's scope.
 ///
-/// - Lease loss or a permanent renewal error aborts the step in place.
-/// - When the step ends first, the heartbeat is cancelled and joined before
-///   this returns, so recovery and settlement never overlap a renewal.
+/// - Lease loss, a permanent renewal error or a panic ends the heartbeat and
+///   aborts the step in place. An ended heartbeat decides the outcome even when
+///   the step's last poll finished at the same moment.
+/// - When the step ends first, the heartbeat is cancelled. `supervisor` also
+///   owns every isolated task the step and the renewals started, and it is
+///   drained before this returns or a panic goes on. Recovery and settlement
+///   therefore never overlap a renewal, a progress write, a control poll, or
+///   the physical rollback of one.
 /// - Dropping this future drops the child's handle, which aborts the child
 ///   and lets `supervisor.drain()` prove it has finished.
 async fn keepalive_under<T>(
@@ -118,16 +143,13 @@ async fn keepalive_under<T>(
 		None,
 		move |_outside| {
 			Box::pin(async move {
+				let _cancel_step = CancelStep(cancel_step);
 				let _ = started.send(());
-				let ended = Abortable::new(
+				Abortable::new(
 					heartbeat(leases, run, token, seconds),
 					heartbeat_registration,
 				)
-				.await;
-				if ended.is_ok() {
-					cancel_step.abort();
-				}
-				ended
+				.await
 			})
 		},
 	)
@@ -136,17 +158,24 @@ async fn keepalive_under<T>(
 	// worker thread could otherwise keep the freshly spawned child from its
 	// first poll.
 	let _ = running.await;
-	let step = Abortable::new(work, step_registration).await;
+	let step = AssertUnwindSafe(under_drain_supervisor(
+		supervisor.clone(),
+		Abortable::new(work, step_registration),
+	))
+	.catch_unwind()
+	.await;
 	stop_heartbeat.abort();
-	let ended = renewal
-		.try_join()
-		.await
+	let ended = AssertUnwindSafe(renewal.try_join()).catch_unwind().await;
+	supervisor.abort_and_drain().await;
+	let step = step.unwrap_or_else(|panic| resume_unwind(panic));
+	let ended = ended
+		.unwrap_or_else(|panic| resume_unwind(panic))
 		.map_err(|cancelled| Error::Internal(format!("worker heartbeat: {cancelled}")))?
 		.value;
 	match (step, ended) {
-		(Ok(result), _) => Ok(Completion::Completed(result)),
-		(Err(Aborted), Ok(Ok(()))) => Ok(Completion::Lost),
-		(Err(Aborted), Ok(Err(error))) => Err(error),
+		(_, Ok(Ok(()))) => Ok(Completion::Lost),
+		(_, Ok(Err(error))) => Err(error),
+		(Ok(result), Err(Aborted)) => Ok(Completion::Completed(result)),
 		(Err(Aborted), Err(Aborted)) => Err(Error::Internal(
 			"worker step was cancelled while its heartbeat was still running".into(),
 		)),
