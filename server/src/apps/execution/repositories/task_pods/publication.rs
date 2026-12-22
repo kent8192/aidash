@@ -352,6 +352,12 @@ impl std::fmt::Debug for Staged {
 }
 
 impl Staged {
+	/// Take the digest locks [`Self::promote`] needs. They come before the
+	/// Space (ADR 0256), so a transaction that locks the Space calls this first.
+	pub(super) async fn lock(&self, tx: &mut Transaction) -> Result<()> {
+		staging::lock(tx, &self.reservations).await
+	}
+
 	/// Catalogue the bytes in the caller's transaction, before it records the
 	/// versions that name them.
 	pub(super) async fn promote(&self, tx: &mut Transaction) -> Result<()> {

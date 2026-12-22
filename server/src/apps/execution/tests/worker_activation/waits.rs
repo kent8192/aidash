@@ -101,11 +101,26 @@ async fn thread_wait_wakes_for_child_input_and_resume(
 			let child = Uuid::parse_str(child["id"].as_str().unwrap()).unwrap();
 			let db = f.store.pool.fixture_driver();
 			sqlx::query("INSERT INTO authorization_task_origins (task_id, tenant, source_run_id, root_subject, subject_chain) VALUES ($1, 'acme', $2, 'alice', ARRAY['alice','fixture-agent'])").bind(child).bind(run).execute(db).await.unwrap();
-			sqlx::query("UPDATE tasks SET status = 'RUNNING', owner = 'alice' WHERE id = $1")
-				.bind(child)
-				.execute(db)
-				.await
-				.unwrap();
+			let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+			aidash_server::database::lock_order::execute_update_for_mode(
+				&mut *tx,
+				aidash_server::database::lock_order::LockResource::Tasks,
+				vec![aidash_server::database::lock_order::LockKey::Uuid(child)],
+				aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value("status", "RUNNING")
+						.value("owner", "alice")
+						.and_where(
+							reinhardt::query::Expr::col("id")
+								.eq(reinhardt::query::Expr::value(child)),
+						);
+				},
+			)
+			.await
+			.unwrap();
+			tx.commit().await.unwrap();
 			tokio::time::sleep(Duration::from_secs(2)).await;
 			assert_eq!(
 				calls.load(Ordering::SeqCst),
@@ -113,17 +128,40 @@ async fn thread_wait_wakes_for_child_input_and_resume(
 				"starting a child must not wake the parent"
 			);
 			if scenario == "paused" {
-				sqlx::query("UPDATE task_executions SET control = 'PAUSED' WHERE id = $1")
-					.bind(run)
-					.execute(db)
-					.await
-					.unwrap();
-			}
-			sqlx::query("UPDATE tasks SET status = 'COMPLETED' WHERE id = $1")
-				.bind(child)
-				.execute(db)
+				let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+				aidash_server::database::lock_order::execute_update_for_mode(
+					&mut *tx,
+					aidash_server::database::lock_order::LockResource::TaskExecutions,
+					vec![aidash_server::database::lock_order::LockKey::Uuid(run)],
+					aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+					true,
+					|update| {
+						update.value("control", "PAUSED").and_where(
+							reinhardt::query::Expr::col("id")
+								.eq(reinhardt::query::Expr::value(run)),
+						);
+					},
+				)
 				.await
 				.unwrap();
+				tx.commit().await.unwrap();
+			}
+			let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+			aidash_server::database::lock_order::execute_update_for_mode(
+				&mut *tx,
+				aidash_server::database::lock_order::LockResource::Tasks,
+				vec![aidash_server::database::lock_order::LockKey::Uuid(child)],
+				aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update.value("status", "COMPLETED").and_where(
+						reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(child)),
+					);
+				},
+			)
+			.await
+			.unwrap();
+			tx.commit().await.unwrap();
 			if scenario == "paused" {
 				tokio::time::sleep(Duration::from_secs(2)).await;
 				assert_eq!(
@@ -131,11 +169,23 @@ async fn thread_wait_wakes_for_child_input_and_resume(
 					before,
 					"paused Run must remain asleep"
 				);
-				sqlx::query("UPDATE task_executions SET control = 'ACTIVE' WHERE id = $1")
-					.bind(run)
-					.execute(db)
-					.await
-					.unwrap();
+				let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+				aidash_server::database::lock_order::execute_update_for_mode(
+					&mut *tx,
+					aidash_server::database::lock_order::LockResource::TaskExecutions,
+					vec![aidash_server::database::lock_order::LockKey::Uuid(run)],
+					aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+					true,
+					|update| {
+						update.value("control", "ACTIVE").and_where(
+							reinhardt::query::Expr::col("id")
+								.eq(reinhardt::query::Expr::value(run)),
+						);
+					},
+				)
+				.await
+				.unwrap();
+				tx.commit().await.unwrap();
 			}
 		}
 		complete(&f, run).await;

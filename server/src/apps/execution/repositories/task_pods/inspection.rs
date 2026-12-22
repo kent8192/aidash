@@ -321,21 +321,29 @@ pub(super) async fn task_info(
 	lock: bool,
 ) -> Result<Option<(Uuid, TaskStatus)>> {
 	use reinhardt::query::{
-		Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	};
 	let mut query = Query::select();
 	query
 		.columns(["thread_id", "status"])
 		.from("tasks")
 		.and_where(Expr::col("id").eq(Expr::value(task)));
-	if lock {
-		query
-			.lock(LockType::Update)
-			.lock_behavior(reinhardt::query::LockBehavior::Nowait);
-	}
-	let row = crate::database::native::query(&query.to_string(PostgresQueryBuilder))
-		.fetch_optional(tx)
-		.await?;
+	let row = if lock {
+		crate::database::lock_order::query_optional(
+			tx,
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(task)],
+			crate::database::lock_order::LockMode::Update,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			query,
+			None,
+		)
+		.await?
+	} else {
+		crate::database::native::query(&query.to_string(PostgresQueryBuilder))
+			.fetch_optional(tx)
+			.await?
+	};
 	row.map(|row| {
 		Ok((
 			row.try_get("thread_id")?,

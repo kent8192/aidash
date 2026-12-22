@@ -26,7 +26,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use reinhardt::query::ColumnRef::Asterisk;
 use reinhardt::query::{
-	Alias, Expr, LockType, Order, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+	Alias, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	SimpleExpr,
 };
 use serde_json::Value;
 
@@ -145,22 +146,25 @@ impl GenerationReservationSession for Session {
 	}
 	async fn lock_budget(&mut self, job: &Request) -> Result<()> {
 		let tx = &mut self.transaction;
-		let _: Uuid = {
-			let query_bind_1 = job.id;
-			crate::database::native::query_scalar(
-				&Query::select()
-					.column(Alias::new("request_id"))
-					.from(Alias::new("generation_budgets"))
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(request_id=?)".to_owned(),
-						vec![Expr::value(query_bind_1.to_owned()).into()],
-					))
-					.lock(LockType::Update)
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_one(&mut **tx)
-			.await?
-		};
+		let mut budget_query = Query::select();
+		budget_query
+			.column(Alias::new("request_id"))
+			.from(Alias::new("generation_budgets"))
+			.and_where(Expr::col("request_id").eq(Expr::value(job.id)));
+		// The attempt is locked first, so that a finished one is never charged,
+		// and one attempt charges the budgets of several ancestors.
+		let resource = crate::database::lock_order::LockResource::GenerationBudgets;
+		let keys = vec![crate::database::lock_order::LockKey::Uuid(job.id)];
+		let behavior = crate::database::lock_order::late(tx, resource, &keys);
+		let _: Uuid = crate::database::lock_order::scalar_one(
+			tx.as_mut(),
+			resource,
+			keys,
+			crate::database::lock_order::LockMode::Update,
+			behavior,
+			budget_query,
+		)
+		.await?;
 		Ok(())
 	}
 	async fn existing(

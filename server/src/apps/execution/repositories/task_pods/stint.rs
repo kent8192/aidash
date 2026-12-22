@@ -92,15 +92,17 @@ pub(super) async fn pending(
 	space: Uuid,
 	parent: Uuid,
 ) -> Result<Vec<TaskLayer>> {
-	let ids = crate::database::native::query_scalar::<Uuid>(
-		&pending_layers(space, parent)
+	let ids = crate::database::lock_order::scalar_all::<Uuid>(
+		&mut **tx,
+		crate::database::lock_order::LockResource::ExecutionTaskLayers,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		pending_layers(space, parent)
 			.order_by("last_active_at", reinhardt::query::Order::Asc)
 			.order_by("id", reinhardt::query::Order::Asc)
-			.lock(reinhardt::query::LockType::Update)
-			.lock_behavior(reinhardt::query::LockBehavior::Nowait)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.scalar_all(&mut **tx)
 	.await?;
 	locks::fold_children(&mut **tx, &ids).await?;
 	let mut result = Vec::new();
@@ -787,6 +789,9 @@ async fn attempt(
 	}
 	let space = layer.scratch_space_id;
 	let wipe = held.map(|held| same_space(&held, space)).transpose()?;
+	if let Some(staged) = rebased.and_then(|rebased| rebased.staged.as_ref()) {
+		staged.lock(&mut tx).await?;
+	}
 	locks::space(&mut *tx, tenant, space)
 		.await
 		.map_err(|error| match error {
@@ -824,26 +829,39 @@ async fn start_locked(
 	rebased: Option<&Rebased>,
 ) -> Result<Step> {
 	let tx = locked.tx();
-	let pod = TaskPod::objects()
-		.filter(TaskPod::field_layer_id().eq(Some(expected.id)))
-		.filter(TaskPod::field_task_id().eq(Some(expected.task_id)))
-		.select_for_update()
-		.nowait()
-		.all_with_executor(&mut **tx)
-		.await
-		.map_err(DbError::from)?
-		.pop();
-	let mut layer = TaskLayer::objects()
-		.filter(TaskLayer::field_id().eq(expected.id))
-		.filter(TaskLayer::field_task_id().eq(expected.task_id))
-		.filter(TaskLayer::field_task_generation().eq(expected.task_generation))
-		.select_for_update()
-		.nowait()
-		.all_with_executor(&mut **tx)
-		.await
-		.map_err(DbError::from)?
-		.pop()
-		.ok_or(Error::TransactionPending)?;
+	let pod: Option<TaskPod> = crate::database::lock_order::queries::query_all_models(
+		&mut **tx,
+		crate::database::lock_order::LockResource::ExecutionTaskPods,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(TaskPod::table_name()))
+			.and_where(reinhardt::query::Expr::col("layer_id").eq(Expr::value(expected.id)))
+			.and_where(reinhardt::query::Expr::col("task_id").eq(Expr::value(expected.task_id)))
+			.order_by("id", reinhardt::query::Order::Asc)
+			.to_owned(),
+		Some("id"),
+	)
+	.await?
+	.pop();
+	let mut layer: TaskLayer = crate::database::lock_order::queries::query_optional_model(
+		&mut **tx,
+		crate::database::lock_order::LockResource::ExecutionTaskLayers,
+		vec![crate::database::lock_order::LockKey::Uuid(expected.id)],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(TaskLayer::table_name()))
+			.and_where(reinhardt::query::Expr::col("id").eq(Expr::value(expected.id)))
+			.and_where(reinhardt::query::Expr::col("task_id").eq(Expr::value(expected.task_id)))
+			.and_where(reinhardt::query::Expr::col("task_generation").eq(expected.task_generation))
+			.to_owned(),
+	)
+	.await?
+	.ok_or(Error::TransactionPending)?;
 	if layer.last_stint_id == Some(stint) {
 		return notices(&layer).map(Step::Done);
 	}

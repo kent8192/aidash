@@ -4,18 +4,26 @@
 //! Lost edges (including a restart) are covered by the persisted deadline.
 use super::{
 	RunRecord,
-	candidates::{Candidate, eligible},
-	clock,
+	candidates::{Candidate, eligible_read_only},
 };
-use crate::{Result, database::native::query, store::Store};
+use crate::{
+	Result,
+	database::{
+		lock_order::{self, LockKey, LockMode, LockResource, NonBlocking},
+		native::ReadOnlyTx,
+	},
+	store::Store,
+};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use chrono::{DateTime, Utc};
+use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, LockBehavior, LockType, PostgresQueryBuilder, Query,
-	QueryStatementBuilder, SimpleExpr,
+	Alias, Condition, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	SimpleExpr,
 };
 use std::{
 	collections::{HashMap, HashSet},
+	sync::Arc,
 	time::Duration,
 };
 use tokio::sync::{Notify, watch};
@@ -29,19 +37,42 @@ const MAINTENANCE: TenancyScope =
 pub(crate) struct Observer {
 	// Process-local and disposable. A ticket is never reused across attempts.
 	busy: HashSet<Uuid>,
+	/// Raised after a release committed, so that this process looks for the
+	/// waiting Run at once. The broker message may be late or lost.
+	commits: Arc<Notify>,
+}
+
+async fn clock_read_only(tx: &mut ReadOnlyTx) -> Result<DateTime<Utc>> {
+	let sql = Query::select()
+		.expr_as(Expr::current_timestamp(), Alias::new("now"))
+		.to_string(PostgresQueryBuilder);
+	Ok(tx
+		.fetch_one(&sql, vec![])
+		.await?
+		.get("now")
+		.map_err(FrameworkError::from)?)
 }
 
 impl Observer {
+	pub(crate) fn new(commits: Arc<Notify>) -> Self {
+		Self {
+			busy: HashSet::new(),
+			commits,
+		}
+	}
 	pub(crate) async fn scan(&mut self, store: &Store) -> Result<()> {
-		let (now, candidates) = store
-			.pool
-			.scoped(&MAINTENANCE, async |tx| {
-				Ok((
-					clock(tx.as_mut()).await?,
-					eligible(tx.as_mut(), None).await?,
-				))
-			})
-			.await?;
+		// Discovery runs inside a PostgreSQL READ ONLY snapshot so monitoring
+		// can never acquire row or advisory locks on candidate rows (ADR 0257).
+		let mut ro = store.pool.begin_read_only(&MAINTENANCE).await?;
+		let result = async {
+			Ok::<_, crate::Error>((
+				clock_read_only(&mut ro).await?,
+				eligible_read_only(&mut ro, None).await?,
+			))
+		}
+		.await;
+		let _ = ro.rollback().await;
+		let (now, candidates) = result?;
 		metrics::gauge!("aidash_placement_oldest_eligible_seconds").set(
 			candidates
 				.iter()
@@ -80,8 +111,11 @@ impl Observer {
 					release = self.busy.contains(&wait.ticket);
 				}
 			}
-			if release || wait.warning_due(now) {
-				signal(store, &candidate, now, release).await?;
+			if (release || wait.warning_due(now))
+				&& signal(store, &candidate, now, release).await?
+				&& release
+			{
+				self.commits.notify_waiters();
 			}
 		}
 		self.busy = next;
@@ -90,13 +124,14 @@ impl Observer {
 }
 
 /// Compare the complete wait (including its ticket). No notification can
-/// change a leased, cancelled, already resumed or superseded operation.
+/// change a leased, cancelled, already resumed or superseded operation. Returns
+/// whether the change was committed.
 async fn signal(
 	store: &Store,
 	candidate: &Candidate,
 	now: DateTime<Utc>,
 	release: bool,
-) -> Result<()> {
+) -> Result<bool> {
 	let mut wait = candidate.wait.clone();
 	let warn = wait.warning_due(now);
 	if warn {
@@ -151,45 +186,60 @@ async fn signal(
 	let changed = store
 		.pool
 		.scoped(&TenancyScope::tenant(&candidate.tenant)?, async |tx| {
-			let locked = query(
-				&Query::select()
+			let resource = if candidate.generation.is_some() {
+				LockResource::CoreOperations
+			} else {
+				LockResource::TaskExecutions
+			};
+			let locked = lock_order::query_optional(
+				&mut **tx,
+				resource,
+				vec![LockKey::Uuid(candidate.id)],
+				LockMode::NoKeyUpdate,
+				Some(NonBlocking::SkipLocked),
+				Query::select()
 					.column("id")
 					.from(table)
 					.cond_where(matches.clone())
-					.lock(LockType::NoKeyUpdate)
-					.lock_behavior(LockBehavior::SkipLocked)
-					.to_string(PostgresQueryBuilder),
+					.to_owned(),
+				None,
 			)
-			.fetch_optional(&mut **tx)
 			.await?;
 			if locked.is_none() {
 				return Ok(false);
 			}
-			let mut update = Query::update();
-			update
-				.table(table)
-				.value_expr(
-					Alias::new(field),
-					SimpleExpr::CustomWithExpr(
-						path.into(),
-						vec![Expr::value(serde_json::to_value(&wait)?).into()],
-					),
-				)
-				.cond_where(matches.clone());
 			if candidate.generation.is_none() {
 				// The ordinary activation trigger publishes this transition. No
 				// separate notification transaction or execution event is needed.
 				RunRecord::worker_context(tx.as_mut()).await?;
-				update.value_expr(
-					Alias::new("revision"),
-					Expr::col("revision").add(Expr::value(1_i64)),
-				);
 			}
-			Ok(query(&update.to_string(PostgresQueryBuilder))
-				.execute(&mut **tx)
-				.await?
-				.rows_affected()
-				== 1)
+			let value = serde_json::to_value(&wait)?;
+			let changed = lock_order::execute_update_for_mode(
+				&mut **tx,
+				resource,
+				vec![LockKey::Uuid(candidate.id)],
+				LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value_expr(
+							Alias::new(field),
+							SimpleExpr::CustomWithExpr(
+								path.into(),
+								vec![Expr::value(value).into()],
+							),
+						)
+						.cond_where(matches.clone());
+					if candidate.generation.is_none() {
+						update.value_expr(
+							Alias::new("revision"),
+							Expr::col("revision").add(Expr::value(1_i64)),
+						);
+					}
+				},
+			)
+			.await?;
+			Ok(changed == 1)
 		})
 		.await?;
 	if changed && warn {
@@ -200,14 +250,15 @@ async fn signal(
 	if changed && release {
 		metrics::counter!("aidash_placement_releases_total").increment(1);
 	}
-	Ok(())
+	Ok(changed)
 }
 
 pub(crate) async fn watch_releases(
 	store: &Store,
+	commits: Arc<Notify>,
 	mut stopping: watch::Receiver<bool>,
 ) -> aidash_application::Result<()> {
-	let mut observer = Observer::default();
+	let mut observer = Observer::new(commits);
 	let mut repeats = aidash_application::repeats::Repeats::new();
 	while !*stopping.borrow() {
 		match observer.scan(store).await {

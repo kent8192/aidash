@@ -111,7 +111,7 @@ async fn participant(
 	grant: Uuid,
 ) -> Result<(MemoryScope, Uuid)> {
 	let mut lease = Lease::Inherited(access);
-	let binding = super::remote_memory::tools::binding(store, &mut lease, grant).await?;
+	let binding = super::remote_memory::tools::binding(store, &mut lease, grant, false).await?;
 	if !binding.writes_private_bank() {
 		return Err(Error::Forbidden);
 	}

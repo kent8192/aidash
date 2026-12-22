@@ -34,11 +34,13 @@ mod row;
 mod summary;
 #[cfg(test)]
 mod tests;
+mod wake;
 pub use capability::{LeaseWait, PersistedCapability, StateRequirements};
 pub use reads::RunReadsBlock;
 pub use row::RawRun;
 pub use row::{RunInspection, RunMetadata};
 pub use summary::RunSummary;
+pub use wake::{WakeKind, WakeSchedule, wake_schedule};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]

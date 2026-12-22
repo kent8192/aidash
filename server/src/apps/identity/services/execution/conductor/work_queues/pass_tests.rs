@@ -373,9 +373,9 @@ async fn settle_items_under_one_run(database: DatabaseFixture) {
 	use reinhardt::query::UpdateStatement;
 
 	fn ends(task: Uuid) -> UpdateStatement {
+		// The settlement names the table and locks the row (ADR 0256).
 		let mut update = Query::update();
 		update
-			.table(Alias::new("tasks"))
 			.value_expr(
 				Alias::new("revision"),
 				Expr::col("revision").add(Expr::value(1_i64)),

@@ -121,6 +121,12 @@ without it every Tenant creation fails the `registry_tool_config` check. The
 reverse migration checks every Tenant and refuses while any registered tool
 declares `request_reply`.
 
+For #2016, `registry/0135_extraction_claims` adds `claim_id` to
+`agent_knowledge_extractions`. The ID names one claim of a Reference Document
+extraction, so a worker can tell its own claim from a later one after a lapse,
+a cancellation or a lost COMMIT reply (ADR 0233, section 4). A typed operation
+adds the nullable column; there is no backfill.
+
 For #1289, `execution/0296_tenant_references` and
 `workspaces/0141_tenant_references` add direct foreign keys to `tenants(name)`
 for Task capacity waits, Task Layer sources, Duty plan waits, Task Plan node
@@ -1714,3 +1720,23 @@ reversing, stop the
 Materializer and let it drain: the downgrade refuses while any materialize
 command or version under construction remains, because an older binary
 cannot parse the command and would read the version as published.
+
+For #2016, `execution/0331_activation_wake_schedule` stores on each Run what
+wakes it (`wake_kind`) and when (`next_wake_at`), so that an activation scan
+finds its candidates read-only through an index (ADR 0257). Typed operations add
+both columns. Raw SQL is used for the CHECK constraint, the partial and
+expression indexes, the PL/pgSQL functions and triggers that keep the columns
+current, and the backfill of existing Runs. A wait that the domain cannot decode
+is due at once, so that it is repaired. `aidash_compute_task_execution_wake`
+repeats the domain's wake rules: a change to `due()` or to a waiting state needs
+a migration that replaces the function. The reverse migration restores the
+earlier activation triggers.
+
+`execution/0332_card_judge_requests` adds the queue through which a Work Queue
+judgment reaches the Card Writer (ADR 0233, section 3). Its `card_id` only
+routes the request and has no foreign key, because a worker that adds a request
+must not lock the Card. A typed operation creates the table. Raw SQL is used for
+the Tenant-scoped foreign keys, the CHECK and uniqueness constraints, the
+partial indexes, the default of `created_at` and row level security. Before
+reversing, stop the judges and let the Card Writer apply every waiting request:
+the reverse migration drops the table with the requests it still holds.

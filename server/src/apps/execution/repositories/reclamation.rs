@@ -4,7 +4,11 @@ use crate::apps::execution::capabilities::services::{
 	records::{self, Record as NativeRecord},
 	sessions,
 };
-use crate::{Result as NativeResult, store::Store};
+use crate::{
+	Result as NativeResult,
+	database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking},
+	store::Store,
+};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_application::{
 	Result,
@@ -13,7 +17,7 @@ use aidash_application::{
 use aidash_domain::capabilities::records::Record;
 use async_trait::async_trait;
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait as _, LockBehavior, LockType, PostgresQueryBuilder, Query,
+	Alias, Condition, Expr, ExprTrait as _, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
 };
 use uuid::Uuid;
@@ -88,12 +92,15 @@ fn reclaimable_working() -> Condition {
 pub(crate) struct Repository<'a> {
 	store: &'a Store,
 	orphan_cursor: tokio::sync::Mutex<Option<tokio::fs::ReadDir>>,
+	/// Unlocked keyset cursor over `(tenant, digest)` so stuck/busy blobs never starve later rows.
+	blob_cursor: tokio::sync::Mutex<Option<(String, String)>>,
 }
 impl<'a> Repository<'a> {
 	pub(crate) fn new(store: &'a Store) -> Self {
 		Self {
 			store,
 			orphan_cursor: tokio::sync::Mutex::new(None),
+			blob_cursor: tokio::sync::Mutex::new(None),
 		}
 	}
 }
@@ -184,7 +191,9 @@ let ids: Vec<Uuid> = {
 			.reconcile_orphan_batch(&self.store.pool, &mut cursor)
 			.await;
 		drop(cursor);
-		let reclamation = reclaim_unreferenced_blobs(self.store).await;
+		let mut blob_cursor = self.blob_cursor.lock().await;
+		let reclamation = reclaim_unreferenced_blobs(self.store, &mut blob_cursor).await;
+		drop(blob_cursor);
 		reconciliation?;
 		reclamation.map_err(Into::into)
 	}
@@ -250,20 +259,54 @@ pub(crate) async fn unreferenced_blobs(
 		.collect()
 }
 
+const BLOB_RECLAIM_BATCH: u64 = 16;
+
+/// Unlocked, keyset-paginated discovery query for unreferenced blobs so busy
+/// rows at the front never starve later blobs.
+fn unreferenced_blobs_page_query(
+	after: Option<(&str, &str)>,
+	limit: u64,
+) -> reinhardt::query::SelectStatement {
+	let mut query = unreferenced_blobs_query();
+	query
+		.columns(["tenant", "digest"].map(Alias::new))
+		.order_by(Alias::new("tenant"), reinhardt::query::Order::Asc)
+		.order_by(Alias::new("digest"), reinhardt::query::Order::Asc)
+		.limit(limit);
+	if let Some((tenant, digest)) = after {
+		query.cond_where(
+			Condition::any()
+				.add(Expr::col(Alias::new("tenant")).gt(Expr::value(tenant.to_owned())))
+				.add(
+					Condition::all()
+						.add(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant.to_owned())))
+						.add(Expr::col(Alias::new("digest")).gt(Expr::value(digest.to_owned()))),
+				),
+		);
+	}
+	query
+}
+
 /// Reap only blobs whose object and reference removals already committed.
 /// Each blob's bytes are deleted outside any transaction behind a deleting
 /// marker (ADR 0255 §1a); markers a stopped collector left are finished here.
-async fn reclaim_unreferenced_blobs(store: &Store) -> NativeResult<()> {
+async fn reclaim_unreferenced_blobs(
+	store: &Store,
+	cursor: &mut Option<(String, String)>,
+) -> NativeResult<()> {
 	use super::blob_fencing::deletion;
+	let after = cursor
+		.as_ref()
+		.map(|(tenant, digest)| (tenant.as_str(), digest.as_str()));
 	let candidates: Vec<(String, String)> = crate::database::native::query_as(
-		&unreferenced_blobs_query()
-			.columns(["tenant", "digest"].map(Alias::new))
-			.limit(16)
-			.to_string(PostgresQueryBuilder),
+		&unreferenced_blobs_page_query(after, BLOB_RECLAIM_BATCH).to_string(PostgresQueryBuilder),
 	)
 	.columns(&["tenant", "digest"])
 	.fetch_all(store.pool.in_scope(&MAINTENANCE))
 	.await?;
+	*cursor = (candidates.len() == BLOB_RECLAIM_BATCH as usize)
+		.then(|| candidates.last().cloned())
+		.flatten();
 	let blobs = store.capabilities.blob_store().await?;
 	for (tenant, digest) in candidates {
 		let mut tx = store.pool.begin(&MAINTENANCE).await?;
@@ -285,8 +328,13 @@ impl ReclamationScope for Scope<'_> {
 		let result: NativeResult<NativeRecord> = async {
 			let record: NativeRecord = {
 				let query_bind_1 = id;
-				crate::database::native::query_as(
-					&sessions::select("core_records")
+				lock_order::queries::query_one_as(
+					&mut *self.tx,
+					LockResource::CoreRecords,
+					vec![LockKey::Uuid(query_bind_1)],
+					LockMode::Update,
+					None,
+					sessions::select("core_records")
 						.and_where(
 							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("id"))).eq(
 								SimpleExpr::CustomWithExpr(
@@ -295,10 +343,8 @@ impl ReclamationScope for Scope<'_> {
 								),
 							),
 						)
-						.lock(LockType::Update)
-						.to_string(PostgresQueryBuilder),
+						.to_owned(),
 				)
-				.fetch_one(&mut *self.tx)
 				.await?
 			};
 			Ok(record)
@@ -415,13 +461,14 @@ impl ReclamationScope for Scope<'_> {
 				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
 				.to_owned()
 		};
-		let locked: Option<Uuid> = crate::database::native::query_scalar(
-			&object()
-				.lock(LockType::Update)
-				.lock_behavior(LockBehavior::SkipLocked)
-				.to_string(PostgresQueryBuilder),
+		let locked: Option<Uuid> = lock_order::scalar_optional(
+			&mut *self.tx,
+			LockResource::CoreObjects,
+			vec![LockKey::Uuid(id)],
+			LockMode::Update,
+			Some(NonBlocking::SkipLocked),
+			object(),
 		)
-		.scalar_optional(&mut *self.tx)
 		.await?;
 		if locked.is_none() {
 			let existing: Option<Uuid> =
@@ -447,8 +494,13 @@ impl ReclamationScope for Scope<'_> {
 		let result: NativeResult<Option<String>> = async {
 			let tenant: Option<String> = {
 				let query_bind_1 = id;
-				crate::database::native::query_scalar(
-					&Query::select()
+				lock_order::scalar_optional(
+					&mut *self.tx,
+					LockResource::CoreObjects,
+					vec![LockKey::Uuid(query_bind_1)],
+					LockMode::Update,
+					None,
+					Query::select()
 						.column(Alias::new("tenant"))
 						.from(Alias::new("core_objects"))
 						.and_where(
@@ -458,10 +510,8 @@ impl ReclamationScope for Scope<'_> {
 						// A hold written between the selection and this lock refuses the
 						// erase instead of dropping the bytes a reference still names.
 						.and_where(no_revision_references())
-						.lock(LockType::Update)
-						.to_string(PostgresQueryBuilder),
+						.to_owned(),
 				)
-				.scalar_optional(&mut *self.tx)
 				.await?
 			};
 			Ok(tenant)
@@ -491,3 +541,7 @@ impl ReclamationScope for Scope<'_> {
 		}
 	}
 }
+
+#[cfg(test)]
+#[path = "reclamation/tests.rs"]
+mod tests;

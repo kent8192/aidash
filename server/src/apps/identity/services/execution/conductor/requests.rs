@@ -297,7 +297,7 @@ pub(crate) async fn lock(
 	tx: &mut dyn TransactionExecutor,
 	card: Uuid,
 ) -> Result<Option<CardLedger>> {
-	if !CardHead::lock(&mut *tx, card).await? {
+	if !CardHead::lock_ordered(&mut *tx, card).await? {
 		return Ok(None);
 	}
 	Ok(Some(read(tx, card).await?))
@@ -356,6 +356,7 @@ pub(crate) async fn decide(
 	by: Option<Uuid>,
 	mut held: Option<HeldTeam<'_>>,
 ) -> Result<Vec<ConductorRequestEffect>> {
+	hold_streams(&mut *tx, &ledger.ledger, held.as_ref()).await?;
 	let before = ledger.ledger.clone();
 	let mut effects = refresh(store, tx, ledger, held.as_mut()).await?;
 	let (next, decided) = ledger.ledger.decide_as(command, by).map_err(refusal)?;
@@ -375,10 +376,33 @@ pub(crate) async fn reconcile(
 	ledger: &mut CardLedger,
 	mut held: Option<HeldTeam<'_>>,
 ) -> Result<Vec<ConductorRequestEffect>> {
+	hold_streams(&mut *tx, &ledger.ledger, held.as_ref()).await?;
 	let before = ledger.ledger.clone();
 	let effects = refresh(store, tx, ledger, held.as_mut()).await?;
 	finish(store, tx, ledger, &before, held).await?;
 	Ok(effects)
+}
+
+/// Take the heads of the teams whose Journals [`mirror`] may write, before the
+/// effects of a decision reach a Run's inbox. The Card's head is held, and a
+/// team's follows it. A call that already holds a later lock takes them when
+/// it writes them instead, so a decision that changes no stage never waits.
+async fn hold_streams(
+	tx: &mut dyn TransactionExecutor,
+	ledger: &ConductorRequestLedger,
+	held: Option<&HeldTeam<'_>>,
+) -> Result<()> {
+	let subnodes: BTreeSet<Uuid> = ledger
+		.requests()
+		.filter(|request| request.stage().is_outstanding())
+		.filter_map(|request| request.journal().map(|link| link.subnode))
+		.filter(|subnode| held.is_none_or(|held| held.subnode != *subnode))
+		.collect();
+	let mut streams = BTreeSet::new();
+	for subnode in subnodes {
+		streams.extend(team_card(&mut *tx, subnode).await?);
+	}
+	CardHead::lock_following(tx, streams).await
 }
 
 /// Take the Card's head for an operation that can bind a successor Run on the
@@ -910,8 +934,9 @@ async fn mirror(
 		}
 	}
 	for (stream, stages) in by_stream {
-		// Subnode heads come after the Card's head, in ascending stream order.
-		if !CardHead::lock(&mut *tx, stream).await? {
+		// Held already unless this call took later locks before it decided: then
+		// a busy team refuses the call instead of making it wait (ADR 0256 §1.8).
+		if !CardHead::lock_ordered(&mut *tx, stream).await? {
 			continue;
 		}
 		let Some(mut team) = super::journal::read(tx, stream).await? else {

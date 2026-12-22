@@ -3,7 +3,7 @@ use super::{index, jobs, repository as db, tools::MAINTENANCE};
 use crate::{Error, Result, store::Store};
 use aidash_application::{drive::Change, tenancy::TenancyScope};
 use chrono::Utc;
-use reinhardt::query::{Alias, Expr, ExprTrait, LockType, Query};
+use reinhardt::query::{Alias, Expr, ExprTrait, Query};
 use serde::Deserialize;
 use std::{collections::BTreeMap, time::Duration};
 use uuid::Uuid;
@@ -106,9 +106,17 @@ async fn retain_drive(
 	{
 		let query = db::select("drives", tenant)
 			.and_where(db::col("id").eq(Expr::value(drive)))
-			.lock(LockType::Update)
 			.to_owned();
-		let Some(drive) = db::rows::<db::Drive>(tx, &query).await?.pop() else {
+		let Some(drive) = crate::database::lock_order::queries::query_optional_model::<db::Drive>(
+			tx,
+			crate::database::lock_order::LockResource::Drives,
+			vec![crate::database::lock_order::LockKey::Uuid(drive)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			query,
+		)
+		.await?
+		else {
 			return Ok(());
 		};
 		let mut query = db::snapshot(&drive, tenant, drive.head)?;

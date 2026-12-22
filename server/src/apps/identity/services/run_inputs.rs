@@ -431,18 +431,19 @@ pub(crate) async fn publish_peer_task(
 
 // Transaction scoped, independent of the compatible locks on threads.
 // Acquire before publication inserts and before the admission history snapshot.
-async fn guard_thread(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<()> {
-	let (sql, values) = Query::select()
-		.expr(reinhardt::query::SimpleExpr::CustomWithExpr(
-			"pg_advisory_xact_lock(hashtextextended(?, ?))".into(),
-			vec![
-				Expr::value(format!("aidash:thread-audience:{thread}")).into(),
-				Expr::value(71_500_221_i64).into(),
-			],
-		))
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values)).await?;
-	Ok(())
+// A pass that tells several Runs reaches a later Thread after an inbox head.
+pub(crate) async fn guard_thread(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<()> {
+	let key = format!("aidash:thread-audience:{thread}");
+	crate::database::lock_order::queries::advisory_xact_late(
+		tx,
+		crate::database::lock_order::LockResource::AdvisoryRunInput,
+		crate::database::lock_order::LockKey::Uuid(thread),
+		vec![reinhardt::query::SimpleExpr::FunctionCall(
+			reinhardt::query::IntoIden::into_iden("hashtextextended"),
+			vec![Expr::value(key).into(), Expr::value(71_500_221_i64).into()],
+		)],
+	)
+	.await
 }
 
 async fn publish_in_tenant(

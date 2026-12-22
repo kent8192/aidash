@@ -3,47 +3,47 @@ use reinhardt::query::{IntoIden, SimpleExpr};
 
 pub(super) async fn lock(tx: &mut Tx, job: &Job, path: &str) -> Result<()> {
 	let identity = serde_json::to_string(&(&job.tenant, &job.scope, path))?;
-	native::query(
-		&Query::select()
-			.expr(SimpleExpr::FunctionCall(
-				"pg_advisory_xact_lock".into_iden(),
-				vec![SimpleExpr::FunctionCall(
-					"hashtextextended".into_iden(),
-					vec![Expr::value(identity).into(), Expr::value(1976_i64).into()],
-				)],
-			))
-			.to_string(PostgresQueryBuilder),
+	let resource = if path.is_empty() {
+		LockResource::AdvisoryMemoryIndex
+	} else {
+		LockResource::AdvisoryMemoryTopic
+	};
+	lock_order::queries::advisory_xact_late(
+		&mut **tx,
+		resource,
+		LockKey::Text(identity.clone()),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![Expr::value(identity).into(), Expr::value(1976_i64).into()],
+		)],
 	)
-	.execute(&mut **tx)
-	.await?;
-	Ok(())
+	.await
 }
 
 async fn matches_revision(tx: &mut Tx, d: &Document, expected_revision: i64) -> Result<bool> {
 	// No key column changes. Readers hold a key share lock on the row, and must
 	// not turn two writers that both read it into a deadlock.
-	matches_revision_lock(tx, d, expected_revision, LockType::NoKeyUpdate).await
-}
-async fn matches_revision_share(tx: &mut Tx, d: &Document, expected_revision: i64) -> Result<bool> {
-	matches_revision_lock(tx, d, expected_revision, LockType::Share).await
+	matches_revision_lock(tx, d, expected_revision, LockMode::NoKeyUpdate).await
 }
 async fn matches_revision_lock(
 	tx: &mut Tx,
 	d: &Document,
 	expected_revision: i64,
-	lock_type: LockType,
+	mode: LockMode,
 ) -> Result<bool> {
-	Ok(native::query(
-		&Query::select()
+	Ok(lock_order::late::query_optional(
+		&mut **tx,
+		LockResource::MemoryDocuments,
+		vec![LockKey::Uuid(d.id)],
+		mode,
+		Query::select()
 			.column("id")
 			.from("memory_documents")
 			.and_where(Expr::col("tenant").eq(d.tenant.as_str()))
 			.and_where(Expr::col("id").eq(Expr::value(d.id)))
 			.and_where(Expr::col("revision").eq(expected_revision))
-			.lock(lock_type)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_optional(&mut **tx)
 	.await?
 	.is_some())
 }
@@ -164,16 +164,24 @@ pub(super) async fn commit(
 	let mut draft_status = candidates::DraftStatus::Skipped;
 	if !job.path.is_empty() {
 		lock(tx, job, &job.path).await?;
-		for d in &input.external_docs {
-			if !matches_revision_share(tx, d, d.revision).await? {
+		// The index follows the rows of the topic below, and every writer takes
+		// its lock before any row.
+		lock(tx, job, "").await?;
+		// Several rows are locked in the order of their IDs.
+		let mut rows: Vec<_> = input
+			.external_docs
+			.iter()
+			.map(|d| (d, LockMode::Share))
+			.chain(input.docs.iter().map(|d| (d, LockMode::NoKeyUpdate)))
+			.collect();
+		rows.sort_unstable_by_key(|(d, _)| d.id);
+		for (d, mode) in rows {
+			if !matches_revision_lock(tx, d, d.revision, mode).await? {
 				return Ok((Attempt::Changed, candidates::DraftStatus::Skipped));
 			}
 		}
 		let mut current = BTreeMap::new();
 		for mut d in input.docs {
-			if !matches_revision(tx, &d, d.revision).await? {
-				return Ok((Attempt::Changed, candidates::DraftStatus::Skipped));
-			}
 			if d.revoked {
 				if d.metadata.0["rebuild"] == true {
 					d.metadata.0["rebuild"] = json!(false);

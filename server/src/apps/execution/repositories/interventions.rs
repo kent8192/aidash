@@ -1,6 +1,12 @@
 //! Run transition boundary. The caller already owns the Run row. No Card,
 //! Task, recipient or inbox lock is acquired here (ADR 0227 I-1, I-2).
-use crate::{Error, Result, database::native};
+use crate::{
+	Error, Result,
+	database::{
+		lock_order::{self, LockKey, LockMode, LockResource, NonBlocking},
+		native,
+	},
+};
 use aidash_domain::{
 	Run, RunControl,
 	intervention::{Intervention, Kind, Protection, Recovery, State, Summary},
@@ -676,18 +682,21 @@ pub(crate) async fn task_protected(
 	task: Uuid,
 	parent: bool,
 ) -> Result<bool> {
-	let ids = native::query_scalar::<Uuid>(
-		&Query::select()
+	let ids = lock_order::locked_ids(
+		&mut *tx,
+		LockResource::TaskExecutions,
+		vec![LockKey::All],
+		LockMode::NoKeyUpdate,
+		Some(NonBlocking::Nowait),
+		Query::select()
 			.column("id")
 			.from("task_executions")
 			.and_where(Expr::col("task_id").eq(Expr::value(task)))
 			.and_where(Expr::col("phase").is_not_in(["FAILED", "COMPLETED", "CANCELLED"]))
 			.order_by("id", Order::Asc)
-			.lock(reinhardt::query::LockType::NoKeyUpdate)
-			.lock_behavior(reinhardt::query::LockBehavior::Nowait)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
+		"id",
 	)
-	.scalar_all(&mut *tx)
 	.await?;
 	for id in ids {
 		let current = crate::apps::execution::models::RunInput::read_run(tx, id).await?;

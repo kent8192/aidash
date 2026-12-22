@@ -315,14 +315,23 @@ impl Placement {
 		tenant: &str,
 		node: &str,
 	) -> Result<()> {
-		let sql = Query::select()
+		let query = Query::select()
 			.columns(["phase", "shared_revision"].map(Alias::new))
 			.from(Alias::new("cell_node_copies"))
 			.and_where(Expr::col("tenant").eq(tenant))
 			.and_where(Expr::col("node").eq(node))
-			.lock(reinhardt::query::LockType::Share)
-			.to_string(PostgresQueryBuilder);
-		let active = match native::query(&sql).fetch_optional(tx).await? {
+			.to_owned();
+		let active = match super::lock_order::query_optional(
+			tx,
+			super::lock_order::LockResource::CellNodeCopies,
+			vec![super::lock_order::LockKey::Text(format!("{tenant}:{node}"))],
+			super::lock_order::LockMode::Share,
+			None,
+			query,
+			None,
+		)
+		.await?
+		{
 			Some(row) => {
 				row.try_get::<String>("phase")? == "active"
 					&& (self.home.is_none()

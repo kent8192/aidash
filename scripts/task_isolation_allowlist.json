@@ -100,7 +100,7 @@
     },
     {
       "path": "server/src/database/limits.rs",
-      "site": "impl Bounded::start",
+      "site": "pool_backend_with_deadline::impl Bounded::begin_physical",
       "kind": "tx-owner",
       "count": 1,
       "stage": "permanent",
@@ -238,9 +238,9 @@
       "path": "crates/aidash-harness/src/activation.rs",
       "site": "impl Runtime::worker",
       "kind": "mux",
-      "count": 3,
+      "count": 11,
       "stage": "PR 4",
-      "reason": "Provisional baseline; migrated with WorkerAuthority and Conductor in Stack PR 4."
+      "reason": "Timers, stop signals, transport changes and step admission only; no arm holds or opens a transaction beside another (ADR 0257)."
     },
     {
       "path": "crates/aidash-harness/src/agent.rs",
@@ -1220,14 +1220,6 @@
     },
     {
       "path": "server/src/apps/execution/repositories/capability_objects.rs",
-      "site": "impl PendingObject::seal",
-      "kind": "tx-owner",
-      "count": 2,
-      "stage": "PR 8",
-      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
-      "path": "server/src/apps/execution/repositories/capability_objects.rs",
       "site": "impl Runtime::purge_tenant_intents",
       "kind": "tx-owner",
       "count": 1,
@@ -1244,7 +1236,7 @@
     },
     {
       "path": "server/src/apps/execution/repositories/capability_objects.rs",
-      "site": "impl Runtime::release_row",
+      "site": "impl Runtime::try_release_row",
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",
@@ -1268,7 +1260,7 @@
     },
     {
       "path": "server/src/apps/execution/repositories/capability_objects/transfer.rs",
-      "site": "impl Reservation::during",
+      "site": "keep_alive",
       "kind": "mux",
       "count": 1,
       "stage": "PR 7",
@@ -1276,7 +1268,7 @@
     },
     {
       "path": "server/src/apps/execution/repositories/capability_objects/transfer.rs",
-      "site": "impl Reservation::during",
+      "site": "impl Reservation::renew",
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",
@@ -1932,7 +1924,7 @@
     },
     {
       "path": "server/src/apps/execution/repositories/settle.rs",
-      "site": "waiting",
+      "site": "waiting_after",
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",
@@ -2173,14 +2165,6 @@
     {
       "path": "server/src/apps/execution/repositories/store.rs",
       "site": "impl Store::invocations_refused",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
-      "path": "server/src/apps/execution/repositories/store.rs",
-      "site": "impl Store::lease_run",
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",
@@ -3932,9 +3916,17 @@
     },
     {
       "path": "server/src/apps/identity/services/execution/testing.rs",
+      "site": "binding_waits",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution/testing.rs",
       "site": "binding_waits_for_the_card",
       "kind": "tx-owner",
-      "count": 2,
+      "count": 1,
       "stage": "PR 8",
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
     },
@@ -4742,7 +4734,7 @@
       "path": "server/src/apps/knowledge/repositories/engine_jobs.rs",
       "site": "process",
       "kind": "tx-owner",
-      "count": 2,
+      "count": 1,
       "stage": "PR 8",
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
     },
@@ -4750,7 +4742,7 @@
       "path": "server/src/apps/knowledge/repositories/engine_jobs/closing.rs",
       "site": "schedule_run",
       "kind": "tx-owner",
-      "count": 2,
+      "count": 3,
       "stage": "PR 8",
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
     },
@@ -4916,7 +4908,7 @@
     },
     {
       "path": "server/src/apps/knowledge/repositories/remote_memory_reads.rs",
-      "site": "erase_receiver_body",
+      "site": "erase_receiver_body_once",
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",
@@ -4980,7 +4972,7 @@
     },
     {
       "path": "server/src/apps/knowledge/services/memory_models.rs",
-      "site": "impl Models::settle",
+      "site": "impl Models::settle_once",
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",
@@ -6297,6 +6289,86 @@
       "count": 1,
       "stage": "PR 8",
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/capability_objects.rs",
+      "site": "impl PendingObject::bind",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "One short transaction of a leased settlement (ADR 0233); it holds no other and spans no provider I/O."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/capability_objects.rs",
+      "site": "impl PendingObject::catalogue",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "One short transaction of a leased settlement (ADR 0233); it holds no other and spans no provider I/O."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/settle.rs",
+      "site": "judge_failed",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "One short transaction of a leased settlement (ADR 0233); it holds no other and spans no provider I/O."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/settle.rs",
+      "site": "next_judge_intervention",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "One read of the next failed Judge request, closed before the Card Writer opens its own transaction (ADR 0233)."
+    },
+    {
+      "path": "server/src/apps/identity/services/execution/conductor/work_queues/judge.rs",
+      "site": "apply_next_card_judge_request",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "One short transaction of a leased settlement (ADR 0233); it holds no other and spans no provider I/O."
+    },
+    {
+      "path": "server/src/apps/knowledge/repositories/engine_jobs.rs",
+      "site": "impl Settlement::store",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "One short transaction of a leased settlement (ADR 0233); it holds no other and spans no provider I/O."
+    },
+    {
+      "path": "server/src/apps/knowledge/repositories/engine_jobs.rs",
+      "site": "process",
+      "kind": "raw-spawn",
+      "count": 1,
+      "stage": "PR 7",
+      "reason": "Detached after the claim is settled or released: database work only, on its own task, which holds no transaction and ends with the claim (ADR 0233)."
+    },
+    {
+      "path": "server/src/apps/drives/index.rs",
+      "site": "run_plan",
+      "kind": "raw-spawn",
+      "count": 1,
+      "stage": "PR 7",
+      "reason": "Detached after the claim is settled or released: database work only, on its own task, which holds no transaction and ends with the claim (ADR 0233)."
+    },
+    {
+      "path": "server/src/apps/registry/services/reference_documents.rs",
+      "site": "work_once",
+      "kind": "raw-spawn",
+      "count": 1,
+      "stage": "PR 7",
+      "reason": "Detached after the claim is settled or released: database work only, on its own task, which holds no transaction and ends with the claim (ADR 0233)."
+    },
+    {
+      "path": "server/src/apps/execution/activation/services/runtime.rs",
+      "site": "impl Runtime::run",
+      "kind": "mux",
+      "count": 1,
+      "stage": "PR 7",
+      "reason": "The activation driver beside its listener for committed events; the listener only forwards a notification (ADR 0257)."
     }
   ]
 }

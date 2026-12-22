@@ -20,6 +20,7 @@ use common::{
 	upstream_fixtures::{self, reply},
 };
 use reinhardt::ServerRouter as Router;
+use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
 use reinhardt::test::fixtures::server::TestServerGuard;
 use serde_json::{Value, json};
 use std::{
@@ -781,8 +782,7 @@ async fn batched_reads_share_the_working_area_row(
 	#[future(awt)] scripted_model: ScriptedModel,
 ) {
 	use reinhardt::query::{
-		Alias, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query,
-		QueryStatementBuilder as _,
+		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	};
 	// Arrange: a Run positioned at a search plus read response. The search page
 	// is JSON-bounded and the read is bounded, so both share one batch.
@@ -809,17 +809,19 @@ async fn batched_reads_share_the_working_area_row(
 	}
 	// Another reader holds a shared lock on the Working Area row.
 	let area: Uuid = serde_json::from_value(run_area(&b, &run).await).unwrap();
-	let pool = b.f.store.pool.fixture_driver().clone();
-	let mut reader = pool.begin().await.unwrap();
-	sqlx::query(
-		&Query::select()
+	let mut reader = b.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::scalar_one::<Uuid>(
+		&mut *reader,
+		aidash_server::database::lock_order::LockResource::CoreExecutionScopes,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(area)],
+		aidash_server::database::lock_order::LockMode::Share,
+		None,
+		Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new("core_execution_scopes"))
 			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(area)))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.execute(&mut *reader)
 	.await
 	.unwrap();
 	// Act: the batch runs while the shared lock is held.
@@ -842,23 +844,40 @@ async fn hold_batch_row(
 	table: &'static str,
 	row: reinhardt::query::SimpleExpr,
 ) -> (aidash_server::database::native::Transaction, i32) {
-	use reinhardt::query::{
-		IntoIden, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder as _, SimpleExpr,
+	use reinhardt::query::{IntoIden, Query, SimpleExpr};
+	let resource = match table {
+		"authorization_bundles" => {
+			aidash_server::database::lock_order::LockResource::AuthorizationBundles
+		}
+		"authorization_execution" => {
+			aidash_server::database::lock_order::LockResource::AuthorizationExecution
+		}
+		"core_execution_scopes" => {
+			aidash_server::database::lock_order::LockResource::CoreExecutionScopes
+		}
+		"tasks" => aidash_server::database::lock_order::LockResource::Tasks,
+		"task_executions" => aidash_server::database::lock_order::LockResource::TaskExecutions,
+		"threads" => aidash_server::database::lock_order::LockResource::Threads,
+		other => panic!("unexpected table in hold_batch_row: {other}"),
 	};
 	let mut holder = store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	let query = Query::select()
-		.expr(SimpleExpr::FunctionCall(
-			"pg_backend_pid".into_iden(),
-			vec![],
-		))
-		.from(table)
-		.and_where(row)
-		.lock(LockType::NoKeyUpdate)
-		.to_string(PostgresQueryBuilder);
-	let pid = aidash_server::database::native::query_scalar(&query)
-		.scalar_one(&mut holder)
-		.await
-		.unwrap();
+	let pid: i32 = aidash_server::database::lock_order::scalar_one(
+		&mut holder,
+		resource,
+		vec![aidash_server::database::lock_order::LockKey::All],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		None,
+		Query::select()
+			.expr(SimpleExpr::FunctionCall(
+				"pg_backend_pid".into_iden(),
+				vec![],
+			))
+			.from(table)
+			.and_where(row)
+			.to_owned(),
+	)
+	.await
+	.unwrap();
 	(holder, pid)
 }
 
@@ -1493,13 +1512,34 @@ async fn tool_batch_latency_benchmark(
 				.unwrap();
 		}
 		separate.push(started.elapsed());
-		sqlx::query(
-			"WITH released AS (DELETE FROM run_leases WHERE run_id = $1) UPDATE task_executions SET phase = 'COMPLETED', lease_owner = NULL WHERE id = $1",
+		let mut release = b.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *release,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(Alias::new("phase"), "COMPLETED")
+					.value(Alias::new("lease_owner"), Option::<Uuid>::None)
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)));
+			},
 		)
-		.bind(run.id)
-		.execute(b.f.store.pool.fixture_driver())
 		.await
 		.unwrap();
+		aidash_server::database::lock_order::execute_delete_for(
+			&mut *release,
+			aidash_server::database::lock_order::LockResource::RunLeases,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+			true,
+			|delete| {
+				delete.and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(run.id)));
+			},
+		)
+		.await
+		.unwrap();
+		release.commit().await.unwrap();
 	}
 	report(
 		&format!("admission of {READS} calls (one batch tx)"),
@@ -2154,22 +2194,25 @@ async fn dreaming_sweep_isolates_provider_dispatch_from_a_sibling_read(
 	#[future(awt)] scripted_model: ScriptedModel,
 ) {
 	use reinhardt::query::{
-		Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+		Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 	};
 	async fn hold(
-		pool: &sqlx::PgPool,
+		pool: &aidash_server::database::native::Pool,
 		thread: Uuid,
-	) -> (sqlx::Transaction<'static, sqlx::Postgres>, i32) {
-		let mut tx = pool.begin().await.unwrap();
-		let pid = sqlx::query_scalar(
-			&Query::select()
+	) -> (aidash_server::database::native::Transaction, i32) {
+		let mut tx = pool.begin(&TEST_FIXTURE).await.unwrap();
+		let pid = aidash_server::database::lock_order::scalar_one::<i32>(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::Threads,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(thread)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			None,
+			Query::select()
 				.expr(Expr::cust("pg_backend_pid()"))
 				.from("threads")
 				.and_where(Expr::col("id").eq(Expr::value(thread)))
-				.lock(LockType::NoKeyUpdate)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
 		)
-		.fetch_one(&mut *tx)
 		.await
 		.unwrap();
 		(tx, pid)
@@ -2229,7 +2272,7 @@ async fn dreaming_sweep_isolates_provider_dispatch_from_a_sibling_read(
 		async move { aidash_server::semantic::worker::sweep(&store).await }
 	};
 	tokio::time::timeout(Duration::from_secs(60), async {
-		let (gate, pid) = hold(&pool, stop).await;
+		let (gate, pid) = hold(&b.f.store.pool, stop).await;
 		sweeps.spawn(sweep());
 		blocked(&pool, pid).await;
 		sweeps.shutdown().await;
@@ -2265,8 +2308,8 @@ async fn dreaming_sweep_isolates_provider_dispatch_from_a_sibling_read(
 				})
 				.count()
 		};
-		let (a_lock, a_pid) = hold(&pool, a).await;
-		let (b_lock, b_pid) = hold(&pool, second).await;
+		let (a_lock, a_pid) = hold(&b.f.store.pool, a).await;
+		let (b_lock, b_pid) = hold(&b.f.store.pool, second).await;
 		sweeps.spawn(sweep());
 		blocked(&pool, a_pid).await;
 		blocked(&pool, b_pid).await;
@@ -2381,17 +2424,43 @@ async fn closing_extraction_calls_its_model_outside_any_transaction(
 		.expect("Closing Extraction must call its model");
 
 	// While the model answers, a Run step takes the locks it needs at once.
-	let mut step = pool.begin().await.unwrap();
-	sqlx::query("SELECT 1 FROM task_executions WHERE id = $1 FOR UPDATE NOWAIT")
-		.bind(run.id)
-		.execute(&mut *step)
-		.await
-		.expect("the Run row is free during the model call");
-	sqlx::query("SELECT 1 FROM threads WHERE id = $1 FOR NO KEY UPDATE NOWAIT")
-		.bind(task.thread_id)
-		.execute(&mut *step)
-		.await
-		.expect("the Thread row is free during the model call");
+	let mut step = b.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::scalar_one::<i32>(
+		&mut *step,
+		aidash_server::database::lock_order::LockResource::Threads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			task.thread_id,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		Some(aidash_server::database::lock_order::NonBlocking::Nowait),
+		Query::select()
+			.expr(reinhardt::query::Expr::value(1_i32))
+			.from(reinhardt::query::Alias::new("threads"))
+			.and_where(
+				reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+					.eq(reinhardt::query::Expr::value(task.thread_id)),
+			)
+			.to_owned(),
+	)
+	.await
+	.expect("the Thread row is free during the model call");
+	aidash_server::database::lock_order::scalar_one::<i32>(
+		&mut *step,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::Update,
+		Some(aidash_server::database::lock_order::NonBlocking::Nowait),
+		Query::select()
+			.expr(reinhardt::query::Expr::value(1_i32))
+			.from(reinhardt::query::Alias::new("task_executions"))
+			.and_where(
+				reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+					.eq(reinhardt::query::Expr::value(run.id)),
+			)
+			.to_owned(),
+	)
+	.await
+	.expect("the Run row is free during the model call");
 	step.rollback().await.unwrap();
 	// A transaction held across the call would be idle for longer than the
 	// check's 500 ms threshold by now.
@@ -2491,11 +2560,29 @@ async fn closing_extraction_calls_its_model_outside_any_transaction(
 	}
 	if change_run {
 		// The Run moved on while the model answered.
-		sqlx::query("UPDATE task_executions SET revision = revision + 1 WHERE id = $1")
-			.bind(run.id)
-			.execute(&pool)
-			.await
-			.unwrap();
+		let mut advance = b.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *advance,
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value_expr(
+						reinhardt::query::Alias::new("revision"),
+						reinhardt::query::Expr::col(reinhardt::query::Alias::new("revision"))
+							.add(1_i64),
+					)
+					.and_where(
+						reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+							.eq(reinhardt::query::Expr::value(run.id)),
+					);
+			},
+		)
+		.await
+		.unwrap();
+		advance.commit().await.unwrap();
 	}
 	b.gate.release.notify_one();
 	sweep.await.unwrap().unwrap();
@@ -2739,10 +2826,25 @@ async fn an_answer_that_saw_a_withdrawn_hint_is_asked_for_again(
 			.collect()
 	};
 	// Maintenance comes first in a sweep and would stop at the same tables.
-	sqlx::query("UPDATE memory_bank_settings SET next_maintenance = now() + interval '1 hour'")
-		.execute(&pool)
+	{
+		let mut tx = b.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			&mut *tx,
+			aidash_server::database::lock_order::LockResource::MemoryBankSettings,
+			vec![aidash_server::database::lock_order::LockKey::All],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update.value_expr(
+					reinhardt::query::Alias::new("next_maintenance"),
+					reinhardt::query::Expr::cust("now() + interval '1 hour'"),
+				);
+			},
+		)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
+	}
 	// The job has its hints when it reserves the call, and stops there. It checks
 	// them between the writes to the two tables.
 	let mut reservation = pool.begin().await.unwrap();
@@ -3169,8 +3271,7 @@ async fn a_consolidation_that_waited_on_its_model_rechecks_the_group(
 
 	// Act: the first job asks for the Observation of the two facts it read.
 	use reinhardt::query::{
-		Expr, ExprTrait as _, LockBehavior, LockType, PostgresQueryBuilder, Query,
-		QueryStatementBuilder, SimpleExpr,
+		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 	};
 	let bank_id: Uuid = sqlx::query_scalar(
 		&Query::select()
@@ -3182,32 +3283,33 @@ async fn a_consolidation_that_waited_on_its_model_rechecks_the_group(
 	.fetch_one(&pool)
 	.await
 	.unwrap();
-	let lock = |table: &'static str, id: Uuid, nowait: bool| {
-		let mut query = Query::select();
-		query
-			.expr(Expr::cust("pg_backend_pid()"))
-			.from(table)
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.lock(LockType::NoKeyUpdate);
-		if nowait {
-			query.lock_behavior(LockBehavior::Nowait);
-		}
-		query.to_string(PostgresQueryBuilder)
+	let lock_tx = async |table: &'static str, id: Uuid, nowait: bool| {
+		let resource = match table {
+			"threads" => aidash_server::database::lock_order::LockResource::Threads,
+			"memory_banks" => aidash_server::database::lock_order::LockResource::MemoryBanks,
+			"memory_units" => aidash_server::database::lock_order::LockResource::MemoryUnits,
+			other => panic!("unexpected lock table: {other}"),
+		};
+		let mut tx = b.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		let pid = aidash_server::database::lock_order::scalar_one::<i32>(
+			&mut *tx,
+			resource,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(id)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			nowait.then_some(aidash_server::database::lock_order::NonBlocking::Nowait),
+			Query::select()
+				.expr(Expr::cust("pg_backend_pid()"))
+				.from(table)
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.to_owned(),
+		)
+		.await;
+		pid.map(|pid| (tx, pid))
 	};
-	let bump = Query::update()
-		.table("memory_banks")
-		.value_expr("revision", Expr::col("revision").add(1_i64))
-		.and_where(Expr::col("id").eq(Expr::value(bank_id)))
-		.to_string(PostgresQueryBuilder);
 	let writer = if correct_neighbor {
 		None
 	} else {
-		let mut writer = pool.begin().await.unwrap();
-		let pid: i32 = sqlx::query_scalar(&lock("threads", task.thread_id, false))
-			.fetch_one(&mut *writer)
-			.await
-			.unwrap();
-		Some((writer, pid))
+		Some(lock_tx("threads", task.thread_id, false).await.unwrap())
 	};
 	let store = b.f.store.clone();
 	let sweep = tokio::spawn(async move { aidash_server::semantic::worker::sweep(&store).await });
@@ -3238,11 +3340,20 @@ async fn a_consolidation_that_waited_on_its_model_rechecks_the_group(
 		.expect("Observation reader must wait for the Thread writer");
 		assert_eq!(job_claim(&pool, waiting).await.0, "running");
 		assert_eq!(
-			sqlx::query(&bump)
-				.execute(&mut *writer)
-				.await
-				.expect("same-bank writer must finish without 40P01")
-				.rows_affected(),
+			aidash_server::database::lock_order::execute_update_for_mode(
+				&mut *writer,
+				aidash_server::database::lock_order::LockResource::MemoryBanks,
+				vec![aidash_server::database::lock_order::LockKey::Uuid(bank_id)],
+				aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value_expr("revision", Expr::col("revision").add(1_i64))
+						.and_where(Expr::col("id").eq(Expr::value(bank_id)));
+				},
+			)
+			.await
+			.expect("same-bank writer must finish without 40P01"),
 			1
 		);
 		writer.commit().await.unwrap();
@@ -3250,45 +3361,50 @@ async fn a_consolidation_that_waited_on_its_model_rechecks_the_group(
 	tokio::time::timeout(Duration::from_secs(60), b.gate.entered.notified())
 		.await
 		.expect("the first consolidation job must ask its derivation model");
-	let mut probe = pool.begin().await.unwrap();
 	for (table, id) in [("threads", task.thread_id), ("memory_banks", bank_id)] {
-		sqlx::query(&lock(table, id, true))
-			.fetch_one(&mut *probe)
+		let (probe, _) = lock_tx(table, id, true)
 			.await
 			.expect("both locks must be free during provider I/O");
+		probe.rollback().await.unwrap();
 	}
 	if correct_neighbor {
 		let neighbor: Uuid = serde_json::from_value(two["id"].clone()).unwrap();
-		let correction = Query::update()
-			.table("memory_units")
-			.value_expr("revision", Expr::col("revision").add(1_i64))
-			.value_expr(
-				"text",
-				Expr::value("Kestrel is calibrated against the backup cell."),
-			)
-			.and_where(Expr::col("id").eq(Expr::value(neighbor)))
-			.to_string(PostgresQueryBuilder);
 		// A correction preserves the source Run and advances its origin
 		// revision with the Unit. Publication checks this exact pair.
-		let origin = Query::update()
-			.table("memory_unit_origins")
-			.value_expr("revision", Expr::col("revision").add(1_i64))
-			.and_where(Expr::col("unit_id").eq(Expr::value(neighbor)))
-			.to_string(PostgresQueryBuilder);
-		let correct = async |tx: &mut sqlx::PgConnection| {
-			for statement in [&correction, &origin, &bump] {
-				assert_eq!(
-					sqlx::query(statement)
-						.execute(&mut *tx)
-						.await
-						.unwrap()
-						.rows_affected(),
-					1
-				);
+		let correct = async |mut tx: aidash_server::database::native::Transaction| {
+			use aidash_server::database::lock_order::{
+				LockKey, LockMode, LockResource, execute_update_for_mode,
+			};
+			for (resource, key, id) in [
+				(LockResource::MemoryBanks, "id", bank_id),
+				(LockResource::MemoryUnits, "id", neighbor),
+				(LockResource::MemoryUnitOrigins, "unit_id", neighbor),
+			] {
+				let changed = execute_update_for_mode(
+					&mut *tx,
+					resource,
+					vec![LockKey::Uuid(id)],
+					LockMode::NoKeyUpdate,
+					true,
+					|update| {
+						update
+							.value_expr("revision", Expr::col("revision").add(1_i64))
+							.and_where(Expr::col(key).eq(Expr::value(id)));
+						if resource == LockResource::MemoryUnits {
+							update.value_expr(
+								"text",
+								Expr::value("Kestrel is calibrated against the backup cell."),
+							);
+						}
+					},
+				)
+				.await
+				.unwrap();
+				assert_eq!(changed, 1);
 			}
+			tx.commit().await.unwrap();
 		};
-		correct(&mut probe).await;
-		probe.commit().await.unwrap();
+		correct(b.f.store.pool.begin(&TEST_FIXTURE).await.unwrap()).await;
 		let derivations = || {
 			b.requests
 				.lock()
@@ -3348,13 +3464,8 @@ async fn a_consolidation_that_waited_on_its_model_rechecks_the_group(
 				.await
 				.expect("B must ask for its own answer after A settles");
 			assert_eq!(derivations(), 2);
-			let mut edit = pool.begin().await.unwrap();
-			sqlx::query(&lock("threads", task.thread_id, true))
-				.fetch_one(&mut *edit)
-				.await
-				.unwrap();
-			correct(&mut edit).await;
-			edit.commit().await.unwrap();
+			let (edit, _) = lock_tx("threads", task.thread_id, true).await.unwrap();
+			correct(edit).await;
 			b.gate.release.notify_one();
 			second.await.unwrap().unwrap();
 			assert!(
@@ -3411,7 +3522,6 @@ async fn a_consolidation_that_waited_on_its_model_rechecks_the_group(
 		b.close().await;
 		return;
 	}
-	probe.rollback().await.unwrap();
 	// Meanwhile the later Run learns a third fact, and its own job publishes
 	// the Observation of all three.
 	due(later_job).await.unwrap();
@@ -4320,11 +4430,25 @@ async fn a_recalled_builtin_unit_leaving_the_bank_does_not_stop_the_run(
 
 					// Act: the first fact leaves the bank, then the Run uses a tool, whose
 					// result never carries memory text.
-					sqlx::query("UPDATE memory_units SET deleted = true WHERE id = $1")
-						.bind(units[0])
-						.execute(&pool)
-						.await
-						.unwrap();
+					let mut drop_fact = b.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+					aidash_server::database::lock_order::execute_update_for_mode(
+						&mut *drop_fact,
+						aidash_server::database::lock_order::LockResource::MemoryUnits,
+						vec![aidash_server::database::lock_order::LockKey::Uuid(units[0])],
+						aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+						true,
+						|update| {
+							update
+								.value(reinhardt::query::Alias::new("deleted"), true)
+								.and_where(
+									reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+										.eq(reinhardt::query::Expr::value(units[0])),
+								);
+						},
+					)
+					.await
+					.unwrap();
+					drop_fact.commit().await.unwrap();
 					let seen = b.requests.lock().unwrap().len();
 					b.script(&[(
 						"after",
@@ -4563,12 +4687,26 @@ async fn duty_task_in(
 			.await
 			.unwrap()
 			.id;
-	sqlx::query("UPDATE tasks SET duty_id=$1 WHERE id=$2")
-		.bind(owner)
-		.bind(task)
-		.execute(pool)
-		.await
-		.unwrap();
+	let mut set_duty = b.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *set_duty,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(task)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(reinhardt::query::Alias::new("duty_id"), owner)
+				.and_where(
+					reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+						.eq(reinhardt::query::Expr::value(task)),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	set_duty.commit().await.unwrap();
+	let _ = pool;
 	task
 }
 
@@ -4627,12 +4765,25 @@ async fn requester_and_duty(runtime: RuntimeFixture, scripted_model: ScriptedMod
 	let duty = register("Key rotation").await;
 	let other = register("Release checks").await;
 	// Place the source Task under the Duty so its facts belong to the Duty.
-	sqlx::query("UPDATE tasks SET duty_id=$1 WHERE id=$2")
-		.bind(duty)
-		.bind(b.task)
-		.execute(&pool)
-		.await
-		.unwrap();
+	let mut set_duty = b.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *set_duty,
+		aidash_server::database::lock_order::LockResource::Tasks,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(b.task)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(reinhardt::query::Alias::new("duty_id"), duty)
+				.and_where(
+					reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+						.eq(reinhardt::query::Expr::value(b.task)),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	set_duty.commit().await.unwrap();
 	let source = b.delegate(b.task).await;
 	let title = "Rotate the staging deploy key";
 	let description = "Find the staging deploy key schedule";
@@ -4704,11 +4855,30 @@ async fn requester_and_duty(runtime: RuntimeFixture, scripted_model: ScriptedMod
 			.await
 			.contains(fact_text)
 	);
-	sqlx::query("UPDATE threads SET deleted_at=now() WHERE id=$1")
-		.bind(source.thread_id)
-		.execute(&pool)
-		.await
-		.unwrap();
+	let mut delete_thread = b.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *delete_thread,
+		aidash_server::database::lock_order::LockResource::Threads,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			source.thread_id,
+		)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(
+					reinhardt::query::Alias::new("deleted_at"),
+					reinhardt::query::Expr::cust("now()"),
+				)
+				.and_where(
+					reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+						.eq(reinhardt::query::Expr::value(source.thread_id)),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	delete_thread.commit().await.unwrap();
 	assert!(!duty_task(Some(duty)).await.contains(&fact));
 	b.close().await;
 }
@@ -4788,11 +4958,25 @@ async fn narrowing_the_scope_stops_a_run_that_recalled_a_changed_foreign_fact(
 					);
 
 					// Act: the fact leaves its bank and the Tenant narrows the scope.
-					sqlx::query("UPDATE memory_units SET deleted = true WHERE id = $1")
-						.bind(unit)
-						.execute(&pool)
-						.await
-						.unwrap();
+					let mut drop_fact = b.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+					aidash_server::database::lock_order::execute_update_for_mode(
+						&mut *drop_fact,
+						aidash_server::database::lock_order::LockResource::MemoryUnits,
+						vec![aidash_server::database::lock_order::LockKey::Uuid(unit)],
+						aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+						true,
+						|update| {
+							update
+								.value(reinhardt::query::Alias::new("deleted"), true)
+								.and_where(
+									reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+										.eq(reinhardt::query::Expr::value(unit)),
+								);
+						},
+					)
+					.await
+					.unwrap();
+					drop_fact.commit().await.unwrap();
 					sqlx::query(
 						"UPDATE memory_tenant_scope SET scope = 'workspace', revision = 2 \
 						 WHERE tenant = 'acme'",

@@ -1,6 +1,7 @@
 //! The one place where a Task or a Run becomes terminal (ADR 0253 Section 5.1).
 //!
-//! A caller brings its own `UPDATE` with its fences and its other columns. This
+//! A caller brings its own `UPDATE` with its fences and its other columns, but
+//! without a table: the lock order names it (ADR 0256). This
 //! module works out which attempt ends, recovers the calls whose outcome was
 //! never recorded, adds the terminal `status` or `phase`, and stores the
 //! settlement, all in the caller's transaction. `scripts/static_checks.py`
@@ -17,7 +18,11 @@ use crate::{
 		goals,
 		lineage::{self, outputs},
 	},
-	database::{contention, native, query_as},
+	database::{
+		contention,
+		lock_order::{self, LockKey, LockMode, LockResource, NonBlocking},
+		native,
+	},
 };
 use aidash_domain::{
 	RunPhase, Task, TaskStatus,
@@ -36,8 +41,8 @@ use aidash_domain::{
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, Func, LockBehavior, LockType, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder, UpdateStatement,
+	Alias, Expr, ExprTrait, Func, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	UpdateStatement,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -382,7 +387,7 @@ async fn local_run(
 	let Some(id) = id else {
 		return Ok(None);
 	};
-	let sql = Query::select()
+	let query = Query::select()
 		.columns(
 			[
 				"created_at",
@@ -396,13 +401,18 @@ async fn local_run(
 		)
 		.from(Alias::new("task_executions"))
 		.and_where(Expr::col("id").eq(Expr::value(id)))
-		.lock(LockType::NoKeyUpdate)
-		.lock_behavior(LockBehavior::Nowait)
-		.to_string(PostgresQueryBuilder);
+		.to_owned();
 	let row = contention::row(
 		"task_executions",
 		id,
-		native::query(&sql).fetch_one(&mut *tx),
+		lock_order::query_one(
+			tx,
+			LockResource::TaskExecutions,
+			vec![LockKey::Uuid(id)],
+			LockMode::NoKeyUpdate,
+			Some(NonBlocking::Nowait),
+			query,
+		),
 	)
 	.await?;
 	Ok(Some(LocalRun {
@@ -897,7 +907,7 @@ pub(crate) async fn end_task_in(
 		&& status == TaskStatus::Completed
 		&& matches!(attempt.subject, Subject::Item { .. })
 	{
-		return write_end_in(tx, status, update).await;
+		return write_end_in(tx, task.id, status, update).await;
 	}
 	let (transition, fresh) = match stored {
 		Some(record) => (TerminalTransition::from_settlement(record)?, false),
@@ -925,7 +935,7 @@ pub(crate) async fn end_task_in(
 			"The attempt settles as {next}, not {status}"
 		)));
 	}
-	let ended = write_end_in(&mut *tx, next, update).await?;
+	let ended = write_end_in(&mut *tx, task.id, next, update).await?;
 	if ended.is_some() && fresh {
 		if ending.received.is_some() {
 			outputs::adopt_in(
@@ -945,16 +955,15 @@ pub(crate) async fn end_task_in(
 	Ok(ended)
 }
 
-/// Write `status` on the Task row with the caller's `update`.
+/// Write `status` on the row of `task` with the caller's `update`.
 async fn write_end_in(
 	tx: &mut dyn TransactionExecutor,
+	task: Uuid,
 	status: TaskStatus,
 	update: &mut UpdateStatement,
 ) -> Result<Option<Task>> {
 	update.value_expr(Alias::new("status"), Expr::value(status.as_str()));
-	query_as(&update.returning_all().to_string(PostgresQueryBuilder))
-		.fetch_optional(tx)
-		.await
+	lock_order::execute_built_row_update(tx, LockResource::Tasks, task, update).await
 }
 
 /// Settle the attempt of the Queue Item whose own Task `task` completed before
@@ -1002,14 +1011,15 @@ pub(crate) async fn settle_folded_item_in(
 
 /// End a Task again with `record`, the settlement it already has. Only a resume
 /// that never started an attempt is undone this way, so nothing new settles.
-/// `update` carries the caller's fences and other columns.
+/// `update` carries the caller's fences and other columns for the row `task`.
 pub(crate) async fn restore_in(
 	tx: &mut dyn TransactionExecutor,
+	task: Uuid,
 	record: SettlementRecord,
 	update: &mut UpdateStatement,
 ) -> Result<Option<Task>> {
 	let status = task_status(TerminalTransition::from_settlement(record)?.next_state())?;
-	write_end_in(tx, status, update).await
+	write_end_in(tx, task, status, update).await
 }
 
 /// Abandon `task`, whose row the caller has locked. Its attempt, if it had
@@ -1038,7 +1048,6 @@ pub(crate) async fn abandon_in(
 		};
 	let mut update = Query::update();
 	update
-		.table(Alias::new("tasks"))
 		.value_expr(
 			Alias::new("status"),
 			Expr::value(TaskStatus::Abandoned.as_str()),
@@ -1056,9 +1065,10 @@ pub(crate) async fn abandon_in(
 				parent.id().map(AttemptId::as_uuid),
 			);
 	}
-	let abandoned = query_as(&update.returning_all().to_string(PostgresQueryBuilder))
-		.fetch_one(&mut *tx)
-		.await?;
+	let abandoned =
+		lock_order::execute_built_row_update(&mut *tx, LockResource::Tasks, task.id, &mut update)
+			.await?
+			.ok_or_else(|| Error::NotFound("Task".into()))?;
 	if let Some(record) = record {
 		record_in(tx, &attempt.tenant, task.id, &record).await?;
 	}
@@ -1080,8 +1090,15 @@ pub(crate) async fn run_end_in(
 	run: Uuid,
 	phase: RunPhase,
 ) -> Result<RunEnd> {
-	let row = native::query(
-		&Query::select()
+	let key = vec![LockKey::Uuid(run)];
+	let behavior = lock_order::late_in(&mut *tx, LockResource::TaskExecutions, &key).await?;
+	let row = lock_order::query_optional(
+		&mut *tx,
+		LockResource::TaskExecutions,
+		key,
+		LockMode::NoKeyUpdate,
+		behavior,
+		Query::select()
 			.columns(
 				[
 					"tenant",
@@ -1095,10 +1112,9 @@ pub(crate) async fn run_end_in(
 			)
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("id").eq(Expr::value(run)))
-			.lock(LockType::NoKeyUpdate)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
+		None,
 	)
-	.fetch_optional(&mut *tx)
 	.await?
 	.ok_or_else(|| Error::Conflict("run unavailable".into()))?;
 	let facts = facts(&row)?;
@@ -1168,10 +1184,13 @@ impl RunEnd {
 			}
 		};
 		update.value_expr(Alias::new("phase"), Expr::value(self.phase.as_str()));
-		let saved: Option<RawRun> =
-			query_as(&update.returning_all().to_string(PostgresQueryBuilder))
-				.fetch_optional(&mut *tx)
-				.await?;
+		let saved: Option<RawRun> = lock_order::execute_built_row_update(
+			&mut *tx,
+			LockResource::TaskExecutions,
+			run,
+			update,
+		)
+		.await?;
 		if saved.is_some()
 			&& let Some(transition) = transition
 		{
@@ -1220,20 +1239,25 @@ pub(crate) async fn freeze_in(
 		.await?
 		.into_parts();
 	let frozen = FrozenSettlement { version, record };
-	native::query(
-		&Query::update()
-			.table(Alias::new("task_executions"))
-			.value_expr(
-				Alias::new("context"),
-				Expr::cust_with_values(
-					"jsonb_set(context, '{final_settlement}', ?::jsonb, true)",
-					[Expr::value(serde_json::to_value(&frozen)?)],
-				),
-			)
-			.and_where(Expr::col("id").eq(Expr::value(run)))
-			.to_string(PostgresQueryBuilder),
+	let saved = serde_json::to_value(&frozen)?;
+	lock_order::execute_update_for_mode(
+		tx,
+		LockResource::TaskExecutions,
+		vec![LockKey::Uuid(run)],
+		LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value_expr(
+					Alias::new("context"),
+					Expr::cust_with_values(
+						"jsonb_set(context, '{final_settlement}', ?::jsonb, true)",
+						[Expr::value(saved)],
+					),
+				)
+				.and_where(Expr::col("id").eq(Expr::value(run)));
+		},
 	)
-	.execute(tx)
 	.await?;
 	Ok(frozen)
 }
@@ -1339,7 +1363,6 @@ pub(crate) async fn apply_in(
 	let status = task_status(transition.next_state())?;
 	let mut update = Query::update();
 	update
-		.table(Alias::new("tasks"))
 		.value_expr(
 			Alias::new("revision"),
 			Expr::col("revision").add(Expr::value(1_i64)),
@@ -1353,7 +1376,6 @@ pub(crate) async fn apply_in(
 		let end = run_end_in(&mut *tx, run, run_phase(status)?).await?;
 		let mut update = Query::update();
 		update
-			.table(Alias::new("task_executions"))
 			.value_expr(
 				Alias::new("pending"),
 				Expr::value(aidash_domain::run_state::encode(

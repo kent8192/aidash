@@ -25,30 +25,36 @@ pub(super) async fn pause_for_summary_exhaustion(
 		.unwrap(),
 	);
 	let pending = aidash_domain::run_state::encode(&paused.state, &paused.recovery).unwrap();
-	let query = Query::update()
-		.table(Alias::new("task_executions"))
-		.value(Alias::new("control"), "PAUSED")
-		.value(Alias::new("control_source"), control_source)
-		.value_expr(Alias::new("lease_owner"), Expr::value(Option::<Uuid>::None))
-		.value(
-			Alias::new("causes"),
-			serde_json::to_value(aidash_domain::run_state::CurrentWait::paused(
-				"summary allowance exhausted",
-			))
-			.map(|wait| json!({"current_wait": wait}))
-			.unwrap(),
-		)
-		.value_expr(Alias::new("pending"), Expr::value(pending))
-		.and_where(Expr::col("id").eq(Expr::value(run)))
-		.to_string(PostgresQueryBuilder);
+	let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	assert_eq!(
-		sqlx::query(&query)
-			.execute(f.store.pool.fixture_driver())
-			.await
-			.unwrap()
-			.rows_affected(),
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(run)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(Alias::new("control"), "PAUSED")
+					.value(Alias::new("control_source"), control_source)
+					.value_expr(Alias::new("lease_owner"), Expr::value(Option::<Uuid>::None))
+					.value(
+						Alias::new("causes"),
+						serde_json::to_value(aidash_domain::run_state::CurrentWait::paused(
+							"summary allowance exhausted",
+						))
+						.map(|wait| json!({"current_wait": wait}))
+						.unwrap(),
+					)
+					.value_expr(Alias::new("pending"), Expr::value(pending))
+					.and_where(Expr::col("id").eq(Expr::value(run)));
+			},
+		)
+		.await
+		.unwrap(),
 		1
 	);
+	tx.commit().await.unwrap();
 	let release = Query::delete()
 		.from_table(Alias::new("run_leases"))
 		.and_where(Expr::col("run_id").eq(Expr::value(run)))

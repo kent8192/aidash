@@ -1501,23 +1501,46 @@ async fn a_member_that_could_not_settles_through_the_card_writer_while_its_card_
 		vec![],
 	);
 	scenario.advance_until(|run| run.recovery.team_wait).await;
-	let driver = scenario.runtime.store.pool.fixture_driver();
 	// Another Card writer holds every Card until the member has asked.
-	let mut holder = driver.begin().await.unwrap();
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut *holder)
+	let mut holder = scenario
+		.runtime
+		.store
+		.pool
+		.begin(&TEST_FIXTURE)
 		.await
 		.unwrap();
-	let held = sqlx::query(
-		"INSERT INTO card_heads (card_id, tenant) \
-		 SELECT id, tenant FROM threads WHERE id IN \
-		 (SELECT card_thread_id FROM threads WHERE card_thread_id IS NOT NULL) \
-		 ON CONFLICT (card_id) DO UPDATE SET tenant = EXCLUDED.tenant",
+	let source = reinhardt::query::Query::select()
+		.columns(["id", "tenant"])
+		.from("threads")
+		.and_where(
+			reinhardt::query::Expr::col("id").in_subquery(
+				reinhardt::query::Query::select()
+					.column("card_thread_id")
+					.from("threads")
+					.and_where(reinhardt::query::Expr::col("card_thread_id").is_not_null())
+					.to_owned(),
+			),
+		)
+		.to_owned();
+	let held = aidash_server::database::lock_order::execute_insert_for_mode(
+		&mut *holder,
+		aidash_server::database::lock_order::LockResource::CardHeads,
+		vec![aidash_server::database::lock_order::LockKey::All],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|insert| {
+			insert
+				.columns(["card_id", "tenant"])
+				.from_subquery(source)
+				.on_conflict(
+					reinhardt::query::OnConflict::column("card_id")
+						.update_column("tenant")
+						.to_owned(),
+				);
+		},
 	)
-	.execute(&mut *holder)
 	.await
-	.unwrap()
-	.rows_affected();
+	.unwrap();
 	assert!(held > 0, "the team has a Card");
 	// Only the right to write the Card (ADR 0222). The Card's Thread row
 	// stays free: the Task triggers still lock it until #1847's PR 4, and the
@@ -4346,25 +4369,35 @@ async fn seat_run(scenario: &Scenario, id: &str) -> Option<Uuid> {
 	None
 }
 
-/// Hold a row-level lock on `run_id` in `task_executions` using Reinhardt Query.
-async fn lock_run_row(holder: &mut sqlx::Transaction<'_, sqlx::Postgres>, run_id: Uuid) {
-	use reinhardt::query::{
-		Alias, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	};
-	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
-		.execute(&mut **holder)
+/// Hold the row of `run_id` in `task_executions`, as a concurrent Writer step would.
+async fn hold_run_row(
+	scenario: &Scenario,
+	run_id: Uuid,
+) -> aidash_server::database::native::Transaction {
+	use reinhardt::query::{Alias, Expr, ExprTrait as _, Query};
+	let mut holder = scenario
+		.runtime
+		.store
+		.pool
+		.begin(&TEST_FIXTURE)
 		.await
 		.unwrap();
-	let lock_sql = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("task_executions"))
-		.and_where(Expr::col("id").eq(Expr::value(run_id)))
-		.lock(LockType::Update)
-		.to_string(PostgresQueryBuilder);
-	sqlx::query(&lock_sql)
-		.fetch_one(&mut **holder)
-		.await
-		.unwrap();
+	let held: Uuid = aidash_server::database::lock_order::scalar_one(
+		&mut *holder,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run_id)],
+		aidash_server::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").eq(Expr::value(run_id)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
+	assert_eq!(held, run_id);
+	holder
 }
 
 /// Queue item IDs delivered to the Conductor Run on `card_id` for `queue`.
@@ -4427,15 +4460,7 @@ async fn a_review_reaches_its_busy_recipient_once_the_row_is_free(
 
 	// A second connection holds the recipient's Run row, as a concurrent
 	// Writer step would.
-	let mut holder = scenario
-		.runtime
-		.store
-		.pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
-	lock_run_row(&mut holder, collector).await;
+	let holder = hold_run_row(&scenario, collector).await;
 	// Every wait on the held row must be a refusal, never a block: a step
 	// that waits would hold this test's worker until the row is free.
 	let mut escaped = Vec::new();
@@ -4645,15 +4670,7 @@ async fn a_conductor_notice_reaches_a_busy_conductor_once_the_row_is_free(
 	let worker = Harness {
 		federation: scenario.runtime.clone(),
 	};
-	let mut holder = scenario
-		.runtime
-		.store
-		.pool
-		.fixture_driver()
-		.begin()
-		.await
-		.unwrap();
-	lock_run_row(&mut holder, scenario.run).await;
+	let holder = hold_run_row(&scenario, scenario.run).await;
 	let mut escaped = Vec::new();
 	let mut blocked = false;
 	for _ in 0..80 {

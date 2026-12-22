@@ -31,7 +31,7 @@ use aidash_application::{
 	},
 };
 use aidash_domain::scratch::lifecycle::CheckpointState;
-use reinhardt::query::{Expr, PostgresQueryBuilder, Query};
+use reinhardt::query::Expr;
 use serde_json::json;
 use std::collections::HashSet;
 
@@ -429,21 +429,27 @@ pub(super) async fn retried(rig: &Rig) -> (Uuid, Uuid) {
 		"goal": "ship",
 	});
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	for (task, failed) in [(failed, true), (retry, false)] {
-		let mut update = Query::update();
-		update
-			.table("tasks")
-			.value("node_handoff", handoff.clone())
-			.and_where(Expr::col("id").eq(Expr::value(task)));
-		if failed {
-			update
-				.value("status", "FAILED")
-				.value("owner", Option::<String>::None);
-		}
-		crate::database::native::query(&update.to_string(PostgresQueryBuilder))
-			.execute(&mut *tx)
-			.await
-			.unwrap();
+	let mut tasks = [(failed, true), (retry, false)];
+	tasks.sort_unstable_by_key(|&(task, _)| task);
+	for (task, failed) in tasks {
+		crate::database::lock_order::execute_update_for(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(task)],
+			true,
+			|update| {
+				update
+					.value("node_handoff", handoff.clone())
+					.and_where(Expr::col("id").eq(Expr::value(task)));
+				if failed {
+					update
+						.value("status", "FAILED")
+						.value("owner", Option::<String>::None);
+				}
+			},
+		)
+		.await
+		.unwrap();
 	}
 	tx.commit().await.unwrap();
 	(layer, retry)

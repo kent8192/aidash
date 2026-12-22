@@ -1471,8 +1471,11 @@ async fn tenant_embedding_switch_preserves_search_until_the_replacement_is_ready
 				Alias, Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query,
 				QueryStatementBuilder, SimpleExpr,
 			};
-			let lock = SimpleExpr::FunctionCall(
-				"pg_try_advisory_xact_lock".into_iden(),
+			let mut probe = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+			let lock_free = aidash_server::database::lock_order::try_advisory_xact(
+				probe.as_mut(),
+				aidash_server::database::lock_order::LockResource::AdvisoryLegacyReembedding,
+				aidash_server::database::lock_order::LockKey::Text("acme".into()),
 				vec![SimpleExpr::FunctionCall(
 					"hashtextextended".into_iden(),
 					vec![
@@ -1480,18 +1483,24 @@ async fn tenant_embedding_switch_preserves_search_until_the_replacement_is_ready
 						Expr::value(1_019_022_i64).into(),
 					],
 				)],
-			);
-			let sql = Query::select()
-				.expr(lock)
+			)
+			.await
+			.unwrap();
+			let retry_sql = Query::select()
 				.expr(Expr::col("next_attempt").gt(Expr::cust("clock_timestamp()")))
 				.from(Alias::new("tenant_embedding_settings"))
 				.and_where(Expr::col("tenant").eq("acme"))
 				.to_string(PostgresQueryBuilder);
-			let state: (bool, bool) = sqlx::query_as(&sql)
-				.fetch_one(f.store.pool.fixture_driver())
+			let retry_scheduled: bool = aidash_server::database::native::query_scalar(&retry_sql)
+				.scalar_one(&mut *probe)
 				.await
 				.unwrap();
-			assert_eq!(state, (true, true), "job lock free and retry scheduled");
+			probe.rollback().await.unwrap();
+			assert_eq!(
+				(lock_free, retry_scheduled),
+				(true, true),
+				"job lock free and retry scheduled"
+			);
 			let spare = worker_store.pool.begin(&TEST_FIXTURE).await.unwrap();
 			spare.commit().await.unwrap();
 			let (status, current) = admin.send("GET", path, Value::Null).await;

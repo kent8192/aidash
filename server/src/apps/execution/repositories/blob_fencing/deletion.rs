@@ -29,7 +29,10 @@
 use super::{deleting, fresh_generation, try_lock_digest};
 use crate::{
 	Error, Result,
-	database::native::{self, Pool, Transaction},
+	database::{
+		lock_order::{self, LockKey, LockMode, LockResource, NonBlocking},
+		native::{self, Pool, Transaction},
+	},
 };
 use aidash_application::{
 	OutsideTx,
@@ -38,8 +41,8 @@ use aidash_application::{
 };
 use aidash_domain::capabilities::Digest;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait as _, LockBehavior, LockType, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder as _, SimpleExpr,
+	Alias, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	SimpleExpr,
 };
 use std::{sync::Arc, time::Duration};
 
@@ -146,16 +149,17 @@ pub(crate) async fn mark_unreferenced(
 	// A new reference takes a key-share lock on this row. Lock it before
 	// checking owners so that no reference commits between the check and
 	// the row's removal.
-	let locked: Option<(i64, i64)> = native::query_as(
-		&row()
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::SkipLocked)
-			.to_string(PostgresQueryBuilder),
+	let locked = lock_order::query_optional(
+		tx.as_mut(),
+		LockResource::CoreBlobs,
+		vec![LockKey::Text(format!("{tenant}:{digest}"))],
+		LockMode::Update,
+		Some(NonBlocking::SkipLocked),
+		row(),
+		None,
 	)
-	.columns(&["size", "storage_generation"])
-	.fetch_optional(&mut **tx)
 	.await?;
-	let Some((size, generation)) = locked else {
+	let Some(locked) = locked else {
 		// SKIP LOCKED also returns no row when another transaction owns it.
 		let exists: Option<(i64, i64)> = native::query_as(&row().to_string(PostgresQueryBuilder))
 			.columns(&["size", "storage_generation"])
@@ -167,6 +171,10 @@ pub(crate) async fn mark_unreferenced(
 			Collection::Retained
 		});
 	};
+	let (size, generation): (i64, i64) = (
+		locked.try_get("size")?,
+		locked.try_get("storage_generation")?,
+	);
 	// One snapshot for every owner: a handoff (a reservation becoming a
 	// part, an upload becoming an object) cannot fall between two reads.
 	let unowned: Option<String> = native::query_scalar(

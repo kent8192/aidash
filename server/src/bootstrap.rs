@@ -849,9 +849,12 @@ impl RuntimeTasks {
 		if recovery_runtime.store.capabilities.0.runner.is_some() {
 			let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
 			let (observer, shutdown) = (store.clone(), stopping.clone());
+			let commits = recovery_runtime.notify.clone();
 			tasks.spawn_service("Task Pod placement", async move {
-				crate::apps::execution::repositories::placement::watch_releases(&observer, shutdown)
-					.await
+				crate::apps::execution::repositories::placement::watch_releases(
+					&observer, commits, shutdown,
+				)
+				.await
 			});
 			tasks.spawn_service("Task Pod leases", async move {
 				crate::apps::execution::capabilities::services::operations::task_pod_leases(
@@ -2118,7 +2121,11 @@ pub(crate) fn execution_admission_scope<'a>(
 	f: &'a Federation,
 	access: &'a mut crate::authorization::access::Access,
 ) -> crate::apps::identity::repositories::admission::Admission<'a> {
-	crate::apps::identity::repositories::admission::Admission { f, access }
+	crate::apps::identity::repositories::admission::Admission {
+		f,
+		access,
+		pending_claim: None,
+	}
 }
 
 /// Disclosure adapters borrow the caller's transaction; no second policy lease is opened.
@@ -2702,7 +2709,11 @@ pub(crate) fn semantic_journal_repository(
 	store: &Store,
 	scope: aidash_application::tenancy::TenancyScope,
 ) -> crate::apps::knowledge::repositories::remote_journal::Repository<'_> {
-	crate::apps::knowledge::repositories::remote_journal::Repository { store, scope }
+	crate::apps::knowledge::repositories::remote_journal::Repository {
+		store,
+		scope,
+		deadline: None,
+	}
 }
 pub(crate) fn semantic_journal_scope<'a>(
 	store: &'a Store,
@@ -2713,6 +2724,7 @@ pub(crate) fn semantic_journal_scope<'a>(
 		transaction: crate::apps::knowledge::repositories::remote_journal::Transaction::Borrowed(
 			tx,
 		),
+		deadline: None,
 	}
 }
 

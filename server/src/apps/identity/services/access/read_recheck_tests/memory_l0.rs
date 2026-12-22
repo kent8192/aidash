@@ -241,16 +241,37 @@ async fn run_with_snapshot(
 			aidash_domain::agent_subject(&run.home_node, agent_id, version),
 		]
 	};
-	sqlx::query(
-		"UPDATE task_executions SET home_node = $1, agent_id = $2, agent_version = $3 WHERE id = $4",
-	)
-	.bind(&run.home_node)
-	.bind(agent_id)
-	.bind(version)
-	.bind(f.run)
-	.execute(f.driver())
-	.await
-	.unwrap();
+	{
+		let mut tx = f
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		crate::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(f.run)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(
+						reinhardt::query::Alias::new("home_node"),
+						run.home_node.as_str(),
+					)
+					.value(reinhardt::query::Alias::new("agent_id"), agent_id)
+					.value(reinhardt::query::Alias::new("agent_version"), version)
+					.and_where(
+						reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+							.eq(reinhardt::query::Expr::value(f.run)),
+					);
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+	}
 	sqlx::query("UPDATE authorization_execution SET subject_chain = $1 WHERE run_id = $2")
 		.bind(&subject_chain)
 		.bind(f.run)
@@ -398,21 +419,63 @@ async fn l0_run_shape_separates_individual_cross_agent_share_intended_and_collab
 	assert!(!shared.content.to_string().contains("personal-secret"));
 
 	// node_readable Thread omits Personal L0 even when policy lists only reader.
-	sqlx::query("UPDATE threads SET node_readable = true WHERE id = $1")
-		.bind(f.thread)
-		.execute(f.driver())
+	{
+		let mut tx = f
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		crate::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(f.thread)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(reinhardt::query::Alias::new("node_readable"), true)
+					.and_where(
+						reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+							.eq(reinhardt::query::Expr::value(f.thread)),
+					);
+			},
+		)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
+	}
 	let node_shared = start_l0(&f.store, &private_run, &task_for(&f, false))
 		.await
 		.unwrap()
 		.unwrap();
 	assert!(!node_shared.content.to_string().contains("personal-secret"));
-	sqlx::query("UPDATE threads SET node_readable = false WHERE id = $1")
-		.bind(f.thread)
-		.execute(f.driver())
+	{
+		let mut tx = f
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		crate::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(f.thread)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			true,
+			|update| {
+				update
+					.value(reinhardt::query::Alias::new("node_readable"), false)
+					.and_where(
+						reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+							.eq(reinhardt::query::Expr::value(f.thread)),
+					);
+			},
+		)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
+	}
 
 	// Before Personal L0 is delivered, viewer passes Read Recheck on L0 reads.
 	let viewer_cred = Authorization {

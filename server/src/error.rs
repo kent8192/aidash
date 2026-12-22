@@ -61,6 +61,8 @@ impl HandedBack {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+	#[error("database lock order violation")]
+	LockOrderViolation,
 	#[error(transparent)]
 	TaskModel(#[from] aidash_domain::TaskModelRefusal),
 	#[error("{}", .0.code())]
@@ -287,6 +289,12 @@ impl From<FrameworkError> for Error {
 			error.code() == Some(crate::database::visibility::VISIBILITY_CHANGED_CODE)
 		}) {
 			return Self::StaleInference;
+		}
+		if error
+			.database_error()
+			.is_some_and(|error| error.code() == Some(crate::database::lock_order::VIOLATION_CODE))
+		{
+			return Self::LockOrderViolation;
 		}
 		Self::Framework(error)
 	}

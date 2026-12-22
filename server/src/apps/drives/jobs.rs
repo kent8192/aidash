@@ -36,8 +36,7 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 use ownership::Claim;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, BinOper, Expr, ExprTrait, LockBehavior, LockType, Order, Query, SimpleExpr,
-	types::PgBinOper,
+	Alias, BinOper, Expr, ExprTrait, Order, Query, SimpleExpr, types::PgBinOper,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -459,10 +458,17 @@ async fn publishing_node(access: &mut Access, run: &RunMetadata) -> Result<NodeN
 	let tenant = access.identity.tenant.clone();
 	let query = db::select("subnodes", &tenant)
 		.and_where(db::col("thread_id").eq(Expr::value(run.thread_id)))
-		.lock(LockType::Share)
-		.lock_behavior(LockBehavior::Nowait)
 		.to_owned();
-	let Some(row) = db::rows::<Subnode>(access.tx.as_mut(), &query).await?.pop() else {
+	let Some(row) = crate::database::lock_order::queries::query_optional_model::<Subnode>(
+		access.tx.as_mut(),
+		crate::database::lock_order::LockResource::Subnodes,
+		vec![crate::database::lock_order::LockKey::Uuid(run.thread_id)],
+		crate::database::lock_order::LockMode::Share,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		query,
+	)
+	.await?
+	else {
 		return Ok(run.node.clone());
 	};
 	let query = db::select("authorization_execution", &tenant)
@@ -680,13 +686,16 @@ async fn report_exchange_issue(
 	tx: &mut dyn TransactionExecutor,
 	job: &Job,
 ) -> Result<()> {
-	use reinhardt::query::{PostgresQueryBuilder, QueryStatementBuilder as _};
-
 	let Some(exchange) = &job.plan.exchange else {
 		return Ok(());
 	};
-	let run: Option<Uuid> = crate::database::native::query_scalar(
-		&Query::select()
+	let run: Option<Uuid> = crate::database::lock_order::scalar_optional(
+		&mut *tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::NoKeyUpdate,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("tenant").eq(job.tenant.as_str()))
@@ -696,11 +705,8 @@ async fn report_exchange_issue(
 			.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
 			.order_by(Alias::new("created_at"), Order::Desc)
 			.limit(1)
-			.lock(LockType::NoKeyUpdate)
-			.lock_behavior(LockBehavior::Nowait)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.scalar_optional(&mut *tx)
 	.await?;
 	if let Some(run) = run {
 		let key = format!(
@@ -898,13 +904,20 @@ pub(super) async fn tick(store: &Store) -> Result<()> {
 		.order_by(Alias::new("created_at"), Order::Asc)
 		.order_by(Alias::new("id"), Order::Asc)
 		.limit(8)
-		.lock(LockType::NoKeyUpdate)
-		.lock_behavior(LockBehavior::SkipLocked)
 		.to_owned();
 	let jobs = store
 		.pool
 		.atomic(&MAINTENANCE, async |tx| {
-			db::rows::<Candidate>(tx, &query).await
+			crate::database::lock_order::queries::query_all_models::<Candidate>(
+				tx,
+				crate::database::lock_order::LockResource::DriveJobs,
+				vec![crate::database::lock_order::LockKey::All],
+				crate::database::lock_order::LockMode::NoKeyUpdate,
+				Some(crate::database::lock_order::NonBlocking::SkipLocked),
+				query,
+				Some("id"),
+			)
+			.await
 		})
 		.await?;
 	for job in jobs {
@@ -927,10 +940,19 @@ async fn check_run_fence(tx: &mut dyn TransactionExecutor, job: &Job) -> Result<
 		.and_where(db::col("control").eq(Expr::value("ACTIVE")))
 		.and_where(db::col("control_revision").eq(Expr::value(job.plan.control_revision)))
 		.and_where(db::col("phase").is_not_in(["FAILED", "CANCELLED"]))
-		.lock(LockType::Share)
-		.lock_behavior(LockBehavior::Nowait)
 		.to_owned();
-	if db::rows::<Value>(tx, &query).await?.is_empty() {
+	if crate::database::lock_order::query_optional(
+		tx,
+		crate::database::lock_order::LockResource::TaskExecutions,
+		vec![crate::database::lock_order::LockKey::Uuid(job.run_id)],
+		crate::database::lock_order::LockMode::Share,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		query,
+		None,
+	)
+	.await?
+	.is_none()
+	{
 		return Err(Error::Conflict(
 			"Drive publication Run authority changed".into(),
 		));

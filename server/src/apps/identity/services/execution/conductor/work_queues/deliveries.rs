@@ -227,19 +227,12 @@ pub(crate) fn authorize(state: &Saved, run: &Run, who: &str, input: &Value) -> R
 	Ok(())
 }
 
-/// As for a handoff, an inherited lease can check the source Threads only
-/// during the proof. Derive every ID from journaled work. The original
-/// subject chain, policies, Read Recheck and any grant still apply.
-pub(super) async fn proof_context(
-	access: &mut Access,
+pub(super) async fn collect_proof_threads(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	q: &WorkQueueRuntime,
 	items: &[&str],
 	recipients: Option<&teams::Runtime>,
-) -> Result<Value> {
-	let mut context = access.context.clone();
-	if !access.inherited_lease {
-		return Ok(context);
-	}
+) -> Result<BTreeSet<Uuid>> {
 	let mut tasks = BTreeSet::new();
 	let mut threads = BTreeSet::<Uuid>::new();
 	for &item in items {
@@ -292,13 +285,92 @@ pub(super) async fn proof_context(
 				.and_where(Expr::col("deleted_at").is_null())
 				.to_string(PostgresQueryBuilder),
 		)
-		.fetch_all(&mut **access.tx)
+		.fetch_all(tx)
 		.await?;
 		for row in rows {
 			threads.insert(row.try_get::<Uuid>("id")?);
 			threads.extend(row.try_get::<Option<Uuid>>("card_thread_id")?);
 		}
 	}
+	Ok(threads)
+}
+
+pub(super) async fn lock_authorization_threads(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	threads: BTreeSet<Uuid>,
+) -> Result<()> {
+	if threads.is_empty() {
+		return Ok(());
+	}
+	let ids: Vec<Uuid> = threads.into_iter().collect();
+	let query = Query::select()
+		.column(Alias::new("thread_id"))
+		.from(Alias::new("authorization_threads"))
+		.and_where(Expr::col("thread_id").is_in(ids.iter().copied().map(Expr::value)))
+		.order_by(Alias::new("thread_id"), reinhardt::query::Order::Asc)
+		.to_owned();
+	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+	let keys: Vec<_> = ids.into_iter().map(LockKey::Uuid).collect();
+	// One pass can check several recipients after it told an earlier one.
+	let behavior = lock_order::late_in(tx, LockResource::AuthorizationThreads, &keys).await?;
+	let _ = lock_order::query_all(
+		tx,
+		LockResource::AuthorizationThreads,
+		keys,
+		LockMode::Share,
+		behavior,
+		query,
+		None,
+		None,
+	)
+	.await?;
+	Ok(())
+}
+
+/// Pre-locks all `AuthorizationThreads` that `recheck` will inspect so
+/// multiple deliveries and `Recipient::Recheck` share one ascending lock pass.
+pub(super) async fn prelock_recheck_threads(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	runtime: &teams::Runtime,
+	extra_threads: &[Uuid],
+) -> Result<()> {
+	let mut threads: BTreeSet<Uuid> = extra_threads.iter().copied().collect();
+	for (name, q) in &runtime.queues {
+		for (item, exec) in &q.executions {
+			if !exec.needs_follow_up(name) {
+				continue;
+			}
+			for d in exec.deliveries.values() {
+				if !d.delivered() || !d.waiting_for_evidence {
+					continue;
+				}
+				let Some(run_id) = current_run(runtime, d) else {
+					continue;
+				};
+				if let Ok(run) = RunInput::read_run(tx, run_id).await {
+					threads.insert(run.thread_id);
+				}
+				threads.extend(collect_proof_threads(tx, q, &[item.as_str()], None).await?);
+			}
+		}
+	}
+	lock_authorization_threads(tx, threads).await
+}
+
+/// As for a handoff, an inherited lease can check the source Threads only
+/// during the proof. Derive every ID from journaled work. The original
+/// subject chain, policies, Read Recheck and any grant still apply.
+pub(super) async fn proof_context(
+	access: &mut Access,
+	q: &WorkQueueRuntime,
+	items: &[&str],
+	recipients: Option<&teams::Runtime>,
+) -> Result<Value> {
+	let mut context = access.context.clone();
+	if !access.inherited_lease {
+		return Ok(context);
+	}
+	let mut threads = collect_proof_threads(&mut **access.tx, q, items, recipients).await?;
 	if let Some(prior) = context["subnode_read_threads"].as_array() {
 		threads.extend(
 			prior
@@ -826,6 +898,7 @@ pub(super) async fn recheck(
 	retire: &mut BTreeSet<Uuid>,
 	state: &mut Saved,
 ) -> Result<()> {
+	prelock_recheck_threads(&mut **access.tx, &state.runtime, &[]).await?;
 	let mut notices = BTreeMap::<Uuid, Vec<Value>>::new();
 	let mut changes = Vec::new();
 	for (name, q) in &state.runtime.queues {

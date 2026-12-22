@@ -3,7 +3,6 @@
 use super::super::super::super::settle_trees;
 use super::super::super::pending_checkpoint;
 use super::*;
-use reinhardt::query::LockType;
 
 #[derive(Clone, Copy, Debug)]
 enum Required {
@@ -183,19 +182,31 @@ async fn busy_placement_row_releases_the_whole_attempt(
 	let sibling = queue.fence(queue.sibling).await;
 	let wait = queue.capacity_wait().await;
 	let mut blocker = queue.other_session().await;
-	let lock = Query::select()
-		.column(key)
-		.from(table)
-		.and_where(Expr::col(key).eq(Expr::value(id)))
-		.lock(LockType::Update)
-		.to_string(PostgresQueryBuilder);
-	assert_eq!(
-		native::query_scalar::<Uuid>(&lock)
-			.scalar_one(&mut *blocker)
-			.await
-			.unwrap(),
-		id
-	);
+	let resource = match table {
+		"tasks" => crate::database::lock_order::LockResource::Tasks,
+		"task_executions" => crate::database::lock_order::LockResource::TaskExecutions,
+		"execution_task_capacity_waits" => {
+			crate::database::lock_order::LockResource::ExecutionTaskCapacityWaits
+		}
+		"execution_task_layers" => crate::database::lock_order::LockResource::ExecutionTaskLayers,
+		"execution_task_pods" => crate::database::lock_order::LockResource::ExecutionTaskPods,
+		other => panic!("unexpected table in test fixture: {other}"),
+	};
+	let locked: Uuid = crate::database::lock_order::scalar_one(
+		&mut *blocker,
+		resource,
+		vec![crate::database::lock_order::LockKey::Uuid(id)],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		Query::select()
+			.column(key)
+			.from(table)
+			.and_where(Expr::col(key).eq(Expr::value(id)))
+			.to_owned(),
+	)
+	.await
+	.unwrap();
+	assert_eq!(locked, id);
 
 	timeout(WATCHDOG, async {
 		let mut tool = queue.tool().await;

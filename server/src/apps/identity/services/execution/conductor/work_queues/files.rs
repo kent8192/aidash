@@ -141,7 +141,15 @@ pub(super) async fn deliver(
 	exchange: &Exchange,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
-	let run = RunInput::inbox_receiver(&mut **tx, receiver).await?;
+	let run = RunInput::read_run(&mut **tx, receiver).await?;
+	// Lock AuthorizationThreads (1570) before publishing (AdvisoryRunInput 2035)
+	// and before `RunInput::team_message` locks RunInboxHeads (3500) (ADR 0256).
+	crate::apps::identity::models::AuthorizationRunRead::lock_source_in(
+		&mut **tx,
+		receiver,
+		run.thread_id,
+	)
+	.await?;
 	let key = aidash_domain::run_input::ask_notice_key(
 		&format!(
 			"{}item-files:{}:{receiver}{}",

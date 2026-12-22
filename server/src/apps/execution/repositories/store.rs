@@ -29,10 +29,9 @@ use aidash_domain::{
 	settlement::SettlementRecord,
 };
 use reinhardt::db::backends::TransactionExecutor;
-use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::OnConflict;
 use reinhardt::query::SimpleExpr;
-use reinhardt::query::{Alias, Expr, LockType, PostgresQueryBuilder, Query};
+use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
 use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 use serde_json::{Value, json};
 use std::future::Future;
@@ -270,6 +269,19 @@ pub(crate) enum RunFence {
 	Settle(Uuid),
 }
 
+/// High-rank tail of `Store::claim_in`, deferred until after
+/// `bindings::claimed` finishes memory admission (2650..2730) so lock
+/// acquisition stays strictly ordered before `semantic_indexes` (2740) and
+/// `run_inbox_heads` (3500).
+pub(crate) struct ClaimFinalization {
+	run_id: Uuid,
+	binding_snapshot: aidash_domain::registry::bindings::BindingSnapshot,
+	plan_admission: crate::apps::identity::repositories::provider_credentials::PlanAdmission,
+	preloaded_embedding: Option<
+		crate::apps::identity::repositories::provider_credentials::PreloadedEmbeddingProviders,
+	>,
+}
+
 /// How a Run's message is attributed. `run` is the Run that published it on
 /// this Node, recorded on the message itself; `tracked` also records it for
 /// Run output visibility, which only scoped execution authority needs.
@@ -360,6 +372,9 @@ impl Store {
 			key,
 		} = request;
 		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
+		// The Run, its Subnode, then its inbox (ADR 0256). An ended Subnode
+		// refuses as Forbidden ahead of a lost lease.
+		RunRecord::hold_worker_lease(tx.as_mut(), run.id, worker).await?;
 		super::subnodes::require_writable(tx.as_mut(), run.thread_id).await?;
 		RunRecord::ensure_response_current(tx.as_mut(), run.id, worker, included_input_seq).await?;
 		RunRecord::worker_context(tx.as_mut()).await?;
@@ -1254,12 +1269,13 @@ impl Store {
 			created_by,
 		} = input;
 		nonempty(title, "title")?;
-		let w: Thread = {
-			let query_bind_1 = id;
-			let query_bind_2 = title;
-			aidash_server::database::query_as(
-				&Query::insert()
-					.into_table(Alias::new("threads"))
+		let w_row = crate::database::lock_order::execute_fresh_row_returning_optional(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::Threads,
+			crate::database::lock_order::LockKey::Uuid(id),
+			None,
+			|insert| {
+				insert
 					.columns([
 						Alias::new("id"),
 						Alias::new("node"),
@@ -1273,12 +1289,12 @@ impl Store {
 						Query::select()
 							.expr(SimpleExpr::CustomWithExpr(
 								"(?)".to_owned(),
-								vec![Expr::value(query_bind_1.to_owned()).into()],
+								vec![Expr::value(id).into()],
 							))
 							.expr(Expr::value(node.as_str().to_owned()))
 							.expr(SimpleExpr::CustomWithExpr(
 								"(?)".to_owned(),
-								vec![Expr::value(query_bind_2.to_owned()).into()],
+								vec![Expr::value(title.to_owned()).into()],
 							))
 							.expr(Expr::value(tenant.to_owned()))
 							.expr(Expr::value(scratch_space_id))
@@ -1286,12 +1302,12 @@ impl Store {
 							.expr(Expr::value(card_thread_id))
 							.to_owned(),
 					)
-					.returning_all()
-					.to_string(PostgresQueryBuilder),
-			)
-			.fetch_one(&mut **tx)
-			.await?
-		};
+					.returning_all();
+			},
+		)
+		.await?
+		.ok_or_else(|| Error::Conflict("thread creation returned no row".into()))?;
+		let w: Thread = crate::database::Record::decode(&w_row)?;
 		self.event(tx, Some(w.id), "thread.created", json!(w))
 			.await?;
 		Ok(w)
@@ -1332,39 +1348,35 @@ impl Store {
 		title: &str,
 	) -> Result<Thread> {
 		nonempty(title, "title")?;
-		let w = {
-			let query_bind_1 = id;
-			let query_bind_2 = revision;
-			let query_bind_3 = title;
-			aidash_server::database::query_as(
-				&Query::update()
-					.table(Alias::new("threads"))
+		let w_row = crate::database::lock_order::execute_update_returning_optional(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			|update| {
+				update
 					.value_expr(
 						Alias::new("title"),
 						SimpleExpr::CustomWithExpr(
 							"(?)".to_owned(),
-							vec![Expr::value(query_bind_3.to_owned()).into()],
+							vec![Expr::value(title.to_owned()).into()],
 						),
 					)
 					.value_expr(Alias::new("revision"), Expr::cust("revision + 1"))
 					.and_where(SimpleExpr::CustomWithExpr(
 						"(id = ? AND revision = ?)".to_owned(),
-						vec![
-							Expr::value(query_bind_1.to_owned()).into(),
-							Expr::value(query_bind_2.to_owned()).into(),
-						],
+						vec![Expr::value(id).into(), Expr::value(revision).into()],
 					))
 					.and_where(Expr::col("closed_at").is_null())
 					// Rechecked on the row a concurrent deletion wrote, so a
 					// deleted Thread is never renamed (#1008).
 					.and_where(Expr::col(Alias::new("deleted_at")).is_null())
-					.returning_all()
-					.to_string(PostgresQueryBuilder),
-			)
-			.fetch_optional(&mut **tx)
-			.await?
-		}
+					.returning_all();
+			},
+		)
+		.await?
 		.ok_or_else(|| Error::Conflict("thread revision changed".into()))?;
+		let w: Thread = crate::database::Record::decode(&w_row)?;
 		self.event(tx, Some(id), "thread.updated", json!(w)).await?;
 		Ok(w)
 	}
@@ -1587,92 +1599,98 @@ impl Store {
 			let query_bind_7 = &input.dependencies;
 			let query_bind_8 = input.parent_id;
 			let query_bind_9 = key;
-			aidash_server::database::query_as(
-				&reinhardt::query::Query::insert()
-					.into_table(reinhardt::query::Alias::new("tasks"))
-					.columns([
-						reinhardt::query::Alias::new("id"),
-						reinhardt::query::Alias::new("thread_id"),
-						reinhardt::query::Alias::new("title"),
-						reinhardt::query::Alias::new("description"),
-						reinhardt::query::Alias::new("goal"),
-						reinhardt::query::Alias::new("requirements"),
-						reinhardt::query::Alias::new("created_by"),
-						reinhardt::query::Alias::new("dependencies"),
-						reinhardt::query::Alias::new("parent_id"),
-						reinhardt::query::Alias::new("creation_key"),
-						reinhardt::query::Alias::new("duty_id"),
-						reinhardt::query::Alias::new("started_by_duty"),
-						reinhardt::query::Alias::new("task_model"),
-						reinhardt::query::Alias::new("tenant"),
-					])
-					.from_subquery(
-						reinhardt::query::Query::select()
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_1.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_2.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_3.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_4.to_owned()).into()],
-							))
-							.expr(Expr::value(goal.clone()))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_5.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_6.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![crate::database::uuid_array(query_bind_7.to_owned())],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_8.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_9.to_owned()).into()],
-							))
-							.expr(Expr::value(duty_id))
-							.expr(Expr::value(started_by_duty))
-							.expr(Expr::value(
-								input
-									.task_model
-									.as_ref()
-									.map(serde_json::to_value)
-									.transpose()?,
-							))
-							.expr(crate::database::scope::tenant_of(
-								"threads",
-								"id",
-								query_bind_2,
-							))
+			let task_model = input
+				.task_model
+				.as_ref()
+				.map(serde_json::to_value)
+				.transpose()?;
+			let tenant = crate::database::scope::tenant_of("threads", "id", query_bind_2);
+			// The caller holds the Thread. Nobody can hold the new UUID, and one
+			// creation key belongs to one Thread, so the key check waits only for
+			// a creator that this Thread lock lets in too.
+			let row = crate::database::lock_order::execute_insert_returning_optional(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::Tasks,
+				vec![crate::database::lock_order::LockKey::Uuid(query_bind_1)],
+				crate::database::lock_order::LockMode::Update,
+				Some(crate::database::lock_order::FreshInsert::Root),
+				|insert| {
+					insert
+						.columns([
+							reinhardt::query::Alias::new("id"),
+							reinhardt::query::Alias::new("thread_id"),
+							reinhardt::query::Alias::new("title"),
+							reinhardt::query::Alias::new("description"),
+							reinhardt::query::Alias::new("goal"),
+							reinhardt::query::Alias::new("requirements"),
+							reinhardt::query::Alias::new("created_by"),
+							reinhardt::query::Alias::new("dependencies"),
+							reinhardt::query::Alias::new("parent_id"),
+							reinhardt::query::Alias::new("creation_key"),
+							reinhardt::query::Alias::new("duty_id"),
+							reinhardt::query::Alias::new("started_by_duty"),
+							reinhardt::query::Alias::new("task_model"),
+							reinhardt::query::Alias::new("tenant"),
+						])
+						.from_subquery(
+							reinhardt::query::Query::select()
+								.expr(SimpleExpr::CustomWithExpr(
+									"(?)".to_owned(),
+									vec![Expr::value(query_bind_1.to_owned()).into()],
+								))
+								.expr(SimpleExpr::CustomWithExpr(
+									"(?)".to_owned(),
+									vec![Expr::value(query_bind_2.to_owned()).into()],
+								))
+								.expr(SimpleExpr::CustomWithExpr(
+									"(?)".to_owned(),
+									vec![Expr::value(query_bind_3.to_owned()).into()],
+								))
+								.expr(SimpleExpr::CustomWithExpr(
+									"(?)".to_owned(),
+									vec![Expr::value(query_bind_4.to_owned()).into()],
+								))
+								.expr(Expr::value(goal.clone()))
+								.expr(SimpleExpr::CustomWithExpr(
+									"(?)".to_owned(),
+									vec![Expr::value(query_bind_5.to_owned()).into()],
+								))
+								.expr(SimpleExpr::CustomWithExpr(
+									"(?)".to_owned(),
+									vec![Expr::value(query_bind_6.to_owned()).into()],
+								))
+								.expr(SimpleExpr::CustomWithExpr(
+									"(?)".to_owned(),
+									vec![crate::database::uuid_array(query_bind_7.to_owned())],
+								))
+								.expr(SimpleExpr::CustomWithExpr(
+									"(?)".to_owned(),
+									vec![Expr::value(query_bind_8.to_owned()).into()],
+								))
+								.expr(SimpleExpr::CustomWithExpr(
+									"(?)".to_owned(),
+									vec![Expr::value(query_bind_9.to_owned()).into()],
+								))
+								.expr(Expr::value(duty_id))
+								.expr(Expr::value(started_by_duty))
+								.expr(Expr::value(task_model))
+								.expr(tenant)
+								.to_owned(),
+						)
+						.on_conflict(
+							reinhardt::query::OnConflict::columns([reinhardt::query::Alias::new(
+								"creation_key",
+							)])
+							.do_nothing()
 							.to_owned(),
-					)
-					.on_conflict(
-						reinhardt::query::OnConflict::columns([reinhardt::query::Alias::new(
-							"creation_key",
-						)])
-						.do_nothing()
-						.to_owned(),
-					)
-					.returning_all()
-					.to_string(reinhardt::query::PostgresQueryBuilder),
+						)
+						.returning_all();
+				},
 			)
-			.fetch_optional(&mut **tx)
-			.await?
+			.await?;
+			row.as_ref()
+				.map(crate::database::Record::decode)
+				.transpose()?
 		};
 		let task = match task {
 			Some(t) => {
@@ -1727,7 +1745,7 @@ impl Store {
 	) -> Result<Task> {
 		let task = self.task(scope, id).await?;
 		let mut tx = self.pool.begin(scope).await?;
-		let claimed = self
+		let (claimed, finalization) = self
 			.claim_in(&mut tx, &task, revision, owner, agent, None)
 			.await?;
 		crate::semantic::repositories::bindings::claimed(
@@ -1737,6 +1755,8 @@ impl Store {
 			agent,
 		)
 		.await?;
+		self.finish_claim_in(&mut tx, &claimed, finalization)
+			.await?;
 		tx.commit().await?;
 		Ok(claimed)
 	}
@@ -1756,6 +1776,21 @@ impl Store {
 		.await?;
 		Ok(aidash_domain::nodes::NodeName::parse(&name)?)
 	}
+	async fn thread_node_and_tenant_in(
+		tx: &mut crate::database::native::Transaction,
+		thread: Uuid,
+	) -> Result<(aidash_domain::nodes::NodeName, String)> {
+		let sql = Query::select()
+			.columns([Alias::new("node"), Alias::new("tenant")])
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(thread)))
+			.to_string(PostgresQueryBuilder);
+		let (name, tenant): (String, String) = crate::database::native::query_as(&sql)
+			.columns(&["node", "tenant"])
+			.fetch_one(&mut **tx)
+			.await?;
+		Ok((aidash_domain::nodes::NodeName::parse(&name)?, tenant))
+	}
 	pub(crate) async fn claim_in(
 		&self,
 		tx: &mut crate::database::native::Transaction,
@@ -1764,8 +1799,52 @@ impl Store {
 		owner: &str,
 		agent: &Entry,
 		admitted: Option<&aidash_domain::registry::bindings::BindingSnapshot>,
-	) -> Result<Task> {
+	) -> Result<(Task, Option<ClaimFinalization>)> {
 		let id = task.id;
+		// Resolve Registry bindings (1300) and Tenant embedding definitions
+		// before locking Tasks (1690) when no admitted snapshot is supplied (ADR 0256).
+		// Every pin of a local Run needs the Tenant (160) and the Provider
+		// Credential key (390) too, whichever way its snapshot was resolved.
+		use crate::apps::identity::repositories::provider_credentials;
+		let mut admitted_embedding = None;
+		let pre_snapshot = if let Ok((node, tenant)) =
+			Self::thread_node_and_tenant_in(tx, task.thread_id).await
+			&& owner == qualified_agent(&self.deployment.node(node), &agent.id, &agent.version)
+		{
+			provider_credentials::prelock_admission(
+				&mut **tx,
+				&tenant,
+				self.provider_credentials.is_some(),
+			)
+			.await?;
+			let embedding_refs =
+				provider_credentials::tenant_embedding_refs(&mut **tx, &tenant).await?;
+			if admitted.is_some() {
+				let providers =
+					provider_credentials::embedding_providers(&mut **tx, &tenant, &embedding_refs)
+						.await?;
+				admitted_embedding = Some((embedding_refs, providers));
+				None
+			} else {
+				Some((
+					task.task_model.clone(),
+					embedding_refs.clone(),
+					crate::apps::registry::repositories::bindings::snapshot_mode_with_embeddings(
+						tx,
+						self.deployment.as_str(),
+						agent,
+						false,
+						true,
+						self.provider_credentials.is_some(),
+						task.task_model.as_ref(),
+						&embedding_refs,
+					)
+					.await,
+				))
+			}
+		} else {
+			None
+		};
 		let locked = finalization::task(tx, id).await?;
 		if locked.thread_id != task.thread_id
 			|| locked.revision != revision
@@ -1776,7 +1855,6 @@ impl Store {
 			));
 		}
 		super::node_cancellations::require_task_open(&mut **tx, id).await?;
-		finalization::run_inboxes(tx, id).await?;
 		let task = &locked;
 		let mut requirements: Search =
 			aidash_domain::deliverable::search_requirements(&task.requirements)?;
@@ -1786,24 +1864,57 @@ impl Store {
 				"agent does not satisfy task requirements".into(),
 			));
 		}
-		let claimed: Task = { let query_bind_1 = id; let query_bind_2 = revision; let query_bind_3 = owner; aidash_server::database::query_as(&Query::update().table(Alias::new("tasks")).value_expr(Alias::new("status"), Expr::cust("'CLAIMED'")).value_expr(Alias::new("owner"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_3.to_owned()).into()])).value_expr(Alias::new("revision"), Expr::cust("revision + 1")).and_where(SimpleExpr::CustomWithExpr("(id = ? AND revision = ? AND status = 'OPEN' AND NOT EXISTS(SELECT 1 FROM delegations AS d WHERE d.task_id = tasks.id AND d.node_id || '/agents/' || d.agent_id || '@' || d.agent_version <> ?) AND NOT EXISTS(SELECT 1 FROM tasks AS d WHERE d.id = ANY(tasks.dependencies) AND d.status <> 'COMPLETED'))".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into(), Expr::value(query_bind_2.to_owned()).into(), Expr::value(query_bind_3.to_owned()).into()])).returning_all().to_string(PostgresQueryBuilder)).fetch_optional(&mut **tx).await? }.ok_or_else(|| Error::Conflict("task already claimed, revision changed, or dependencies are incomplete".into()))?;
+		let claimed_row = crate::database::lock_order::execute_update_returning_optional(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			|update| {
+				update
+					.value_expr(Alias::new("status"), Expr::cust("'CLAIMED'"))
+					.value_expr(
+						Alias::new("owner"),
+						SimpleExpr::CustomWithExpr(
+							"(?)".to_owned(),
+							vec![Expr::value(owner.to_owned()).into()],
+						),
+					)
+					.value_expr(Alias::new("revision"), Expr::cust("revision + 1"))
+					.and_where(SimpleExpr::CustomWithExpr(
+						"(id = ? AND revision = ? AND status = 'OPEN' AND NOT EXISTS(SELECT 1 FROM delegations AS d WHERE d.task_id = tasks.id AND d.node_id || '/agents/' || d.agent_id || '@' || d.agent_version <> ?) AND NOT EXISTS(SELECT 1 FROM tasks AS d WHERE d.id = ANY(tasks.dependencies) AND d.status <> 'COMPLETED'))".to_owned(),
+						vec![
+							Expr::value(id).into(),
+							Expr::value(revision).into(),
+							Expr::value(owner.to_owned()).into(),
+						],
+					))
+					.returning_all();
+			},
+		)
+		.await?
+		.ok_or_else(|| {
+			Error::Conflict("task already claimed, revision changed, or dependencies are incomplete".into())
+		})?;
+		let claimed: Task = crate::database::Record::decode(&claimed_row)?;
 		let node = Self::thread_node_in(tx, claimed.thread_id).await?;
 		let node_name = node.as_str().to_owned();
 		let address = self.deployment.node(node);
-		if owner == qualified_agent(&address, &agent.id, &agent.version) {
-			let snapshot = if let Some(snapshot) = admitted {
-				snapshot.clone()
+		let finalization = if owner == qualified_agent(&address, &agent.id, &agent.version) {
+			let (snapshot, preloaded_embedding) = if let Some(snapshot) = admitted {
+				(snapshot.clone(), admitted_embedding)
+			} else if let Some((resolved_model, embedding_refs, snapshot)) = pre_snapshot {
+				if resolved_model != claimed.task_model {
+					return Err(Error::Conflict(
+						"task already claimed, revision changed, or dependencies are incomplete"
+							.into(),
+					));
+				}
+				let (snapshot, embedding_providers) = snapshot?;
+				(snapshot, Some((embedding_refs, embedding_providers)))
 			} else {
-				crate::apps::registry::repositories::bindings::snapshot_mode(
-					tx,
-					self.deployment.as_str(),
-					agent,
-					false,
-					true,
-					self.provider_credentials.is_some(),
-					claimed.task_model.as_ref(),
-				)
-				.await?
+				return Err(Error::Conflict(
+					"task already claimed, revision changed, or dependencies are incomplete".into(),
+				));
 			};
 			let config = aidash_domain::registry::AgentConfig::from_snapshot(&snapshot)?;
 			config.required_model()?;
@@ -1918,17 +2029,17 @@ impl Store {
 				aidash_domain::memory::l0::task_requests_share_intended(&claimed.requirements);
 			// Persist the local execution with the claim; no crash can strand a
 			// claimed task between the control API and its worker queue.
-			{
-				let query_bind_1 = Uuid::new_v4();
-				let query_bind_2 = id;
-				let query_bind_3 = claimed.thread_id;
-				let query_bind_4 = address.to_string();
-				let query_bind_5 = &agent.id;
-				let query_bind_6 = &agent.version;
-				let query_bind_7 = serde_json::to_value(&context)?;
-				crate::database::native::query(
-					&Query::insert()
-						.into_table(Alias::new("task_executions"))
+			// Lock existing runs before run_inboxes so tasks -> task_executions
+			// -> run_inbox_heads stays strictly increasing (ADR 0256).
+			let new_run_id = Uuid::new_v4();
+			let address_str = address.to_string();
+			let context_json = serde_json::to_value(&context)?;
+			crate::database::lock_order::execute_checked_insert_for(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::TaskExecutions,
+				crate::database::lock_order::LockKey::Uuid(new_run_id),
+				|insert| {
+					insert
 						.columns([
 							Alias::new("id"),
 							Alias::new("task_id"),
@@ -1944,34 +2055,34 @@ impl Store {
 							Query::select()
 								.expr(SimpleExpr::CustomWithExpr(
 									"(?)".to_owned(),
-									vec![Expr::value(query_bind_1.to_owned()).into()],
+									vec![Expr::value(new_run_id).into()],
 								))
 								.expr(SimpleExpr::CustomWithExpr(
 									"(?)".to_owned(),
-									vec![Expr::value(query_bind_2.to_owned()).into()],
+									vec![Expr::value(id).into()],
 								))
 								.expr(SimpleExpr::CustomWithExpr(
 									"(?)".to_owned(),
-									vec![Expr::value(query_bind_3.to_owned()).into()],
+									vec![Expr::value(claimed.thread_id).into()],
 								))
 								.expr(SimpleExpr::CustomWithExpr(
 									"(?)".to_owned(),
-									vec![Expr::value(query_bind_4.to_owned()).into()],
+									vec![Expr::value(address_str.clone()).into()],
 								))
 								.expr(Expr::value(address.node.as_str().to_owned()))
 								.expr(SimpleExpr::CustomWithExpr(
 									"(?)".to_owned(),
-									vec![Expr::value(query_bind_5.to_owned()).into()],
+									vec![Expr::value(agent.id.clone()).into()],
 								))
 								.expr(SimpleExpr::CustomWithExpr(
 									"(?)".to_owned(),
-									vec![Expr::value(query_bind_6.to_owned()).into()],
+									vec![Expr::value(agent.version.clone()).into()],
 								))
-								.expr(Expr::value(query_bind_7))
+								.expr(Expr::value(context_json))
 								.expr(crate::database::scope::tenant_of(
 									"threads",
 									"id",
-									query_bind_3,
+									claimed.thread_id,
 								))
 								.to_owned(),
 						)
@@ -1979,49 +2090,50 @@ impl Store {
 							OnConflict::columns([Alias::new("home_node"), Alias::new("task_id")])
 								.do_nothing()
 								.to_owned(),
-						)
-						.to_string(PostgresQueryBuilder),
-				)
-				.execute(&mut **tx)
-				.await?
-			};
-			let executor: (String, String) = {
-				let query_bind_1 = address.to_string();
-				let query_bind_2 = id;
-				crate::database::native::query_as(
-					&Query::select()
-						.expr(SimpleExpr::from(Expr::col(Alias::new("agent_id"))))
-						.expr(SimpleExpr::from(Expr::col(Alias::new("agent_version"))))
-						.from(Alias::new("task_executions"))
-						.and_where(SimpleExpr::CustomWithExpr(
-							"(home_node = ? AND task_id = ?)".to_owned(),
-							vec![
-								Expr::value(query_bind_1.to_owned()).into(),
-								Expr::value(query_bind_2.to_owned()).into(),
-							],
-						))
-						.lock(LockType::Update)
-						.to_string(PostgresQueryBuilder),
-				)
-				.columns(&["agent_id", "agent_version"])
-				.fetch_one(&mut **tx)
-				.await?
-			};
-			if executor != (agent.id.clone(), agent.version.clone()) {
-				return Err(Error::Conflict(
-					"task has a queued run for a different agent".into(),
-				));
-			}
-			let run_id: Uuid = crate::database::native::query_scalar(
+						);
+				},
+			)
+			.await?;
+			let existing_id: Uuid = crate::database::native::query_scalar(
 				&Query::select()
 					.column(Alias::new("id"))
 					.from(Alias::new("task_executions"))
-					.and_where(Expr::col("home_node").eq(Expr::value(address.to_string())))
+					.and_where(Expr::col("home_node").eq(Expr::value(address_str.clone())))
 					.and_where(Expr::col("task_id").eq(Expr::value(id)))
 					.to_string(PostgresQueryBuilder),
 			)
 			.scalar_one(&mut **tx)
 			.await?;
+			let mut exec_query = Query::select();
+			exec_query
+				.columns([
+					Alias::new("id"),
+					Alias::new("agent_id"),
+					Alias::new("agent_version"),
+				])
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("id").eq(Expr::value(existing_id)))
+				.and_where(Expr::col("home_node").eq(Expr::value(address_str)))
+				.and_where(Expr::col("task_id").eq(Expr::value(id)));
+			let exec_row = crate::database::lock_order::query_one(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::TaskExecutions,
+				vec![crate::database::lock_order::LockKey::Uuid(existing_id)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				exec_query,
+			)
+			.await?;
+			let executor: (String, String) = (
+				exec_row.try_get("agent_id")?,
+				exec_row.try_get("agent_version")?,
+			);
+			if executor != (agent.id.clone(), agent.version.clone()) {
+				return Err(Error::Conflict(
+					"task has a queued run for a different agent".into(),
+				));
+			}
+			let run_id: Uuid = exec_row.try_get("id")?;
 			{
 				use aidash_domain::provenance::{Audience, Content, ContentKind, Publication};
 				let producer: Option<Uuid> = crate::database::native::query_scalar(
@@ -2085,30 +2197,54 @@ impl Store {
 				crate::apps::identity::services::run_inputs::admit(&mut **tx, run_id, &audiences)
 					.await?;
 			}
-			crate::apps::identity::repositories::provider_credentials::admit_thread(
-				&mut **tx,
+			Some(ClaimFinalization {
 				run_id,
-				claimed.thread_id,
-				context
+				binding_snapshot: context
 					.binding_snapshot
 					.as_deref()
-					.expect("admitted Binding snapshot"),
-				self.provider_credentials.is_some(),
-				self.data_protection_floor,
-				&self.keyless,
+					.expect("admitted Binding snapshot")
+					.clone(),
 				// Only a subject's own admission passes its Binding snapshot;
 				// its grant pins the Plan Connection next (ADR 0007).
-				if admitted.is_some() {
+				plan_admission: if admitted.is_some() {
 					crate::apps::identity::repositories::provider_credentials::PlanAdmission::Deferred
 				} else {
 					crate::apps::identity::repositories::provider_credentials::PlanAdmission::Refused
 				},
+				preloaded_embedding,
+			})
+		} else {
+			None
+		};
+		Ok((claimed, finalization))
+	}
+	/// Runs the high-rank tail of claiming after `bindings::claimed` finishes
+	/// memory admission (2650..2730): `admit_thread` (`SemanticIndexes` 2740),
+	/// `run_inboxes` (`RunInboxHeads` 3500), and the `task.claimed` event (3510).
+	pub(crate) async fn finish_claim_in(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		claimed: &Task,
+		finalization: Option<ClaimFinalization>,
+	) -> Result<()> {
+		if let Some(finalization) = finalization {
+			crate::apps::identity::repositories::provider_credentials::admit_thread_with_preloaded(
+				&mut **tx,
+				finalization.run_id,
+				claimed.thread_id,
+				&finalization.binding_snapshot,
+				self.provider_credentials.is_some(),
+				self.data_protection_floor,
+				&self.keyless,
+				finalization.plan_admission,
+				finalization.preloaded_embedding.as_ref(),
 			)
 			.await?;
+			finalization::run_inboxes(tx, claimed.id).await?;
 		}
 		self.event(tx, Some(claimed.thread_id), "task.claimed", json!(claimed))
 			.await?;
-		Ok(claimed)
+		Ok(())
 	}
 
 	/// Claim a Task directly for a `kind = "external_agent"` seat without an
@@ -2133,7 +2269,6 @@ impl Store {
 			));
 		}
 		super::node_cancellations::require_task_open(&mut **tx, id).await?;
-		finalization::run_inboxes(tx, id).await?;
 		let task = &locked;
 		let mut requirements: Search =
 			aidash_domain::deliverable::search_requirements(&task.requirements)?;
@@ -2171,30 +2306,34 @@ impl Store {
 					.ne(Expr::value(TaskStatus::Completed.as_str())),
 			)
 			.to_owned();
-		let claimed: Task = aidash_server::database::query_as(
-			&Query::update()
-				.table(Alias::new("tasks"))
-				.value(Alias::new("status"), TaskStatus::Claimed.as_str())
-				.value(Alias::new("owner"), owner)
-				.value_expr(
-					Alias::new("revision"),
-					Expr::col("revision").add(Expr::value(1_i64)),
-				)
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.and_where(Expr::col("revision").eq(Expr::value(revision)))
-				.and_where(Expr::col("status").eq(Expr::value(TaskStatus::Open.as_str())))
-				.and_where(Expr::not_exists(delegated_elsewhere))
-				.and_where(Expr::not_exists(incomplete_dependency))
-				.returning_all()
-				.to_string(PostgresQueryBuilder),
+		let claimed_row = crate::database::lock_order::execute_update_returning_optional(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::Tasks,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			|update| {
+				update
+					.value(Alias::new("status"), TaskStatus::Claimed.as_str())
+					.value(Alias::new("owner"), owner)
+					.value_expr(
+						Alias::new("revision"),
+						Expr::col("revision").add(Expr::value(1_i64)),
+					)
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.and_where(Expr::col("revision").eq(Expr::value(revision)))
+					.and_where(Expr::col("status").eq(Expr::value(TaskStatus::Open.as_str())))
+					.and_where(Expr::not_exists(delegated_elsewhere))
+					.and_where(Expr::not_exists(incomplete_dependency))
+					.returning_all();
+			},
 		)
-		.fetch_optional(&mut **tx)
 		.await?
 		.ok_or_else(|| {
 			Error::Conflict(
 				"task already claimed, revision changed, or dependencies are incomplete".into(),
 			)
 		})?;
+		let claimed: Task = crate::database::Record::decode(&claimed_row)?;
 		let node = Self::thread_node_in(tx, claimed.thread_id).await?;
 		let node_name = node.as_str().to_owned();
 		let address = self.deployment.node(node);
@@ -2240,45 +2379,48 @@ impl Store {
 		let mut context = crate::context::Context::admitted_external_agent(seat.clone(), standing);
 		context.role_prompt = parked_role_prompt;
 		let run_uuid = Uuid::new_v4();
-		crate::database::native::query(
-			&Query::insert()
-				.into_table(Alias::new("task_executions"))
-				.columns([
-					Alias::new("id"),
-					Alias::new("task_id"),
-					Alias::new("thread_id"),
-					Alias::new("home_node"),
-					Alias::new("node"),
-					Alias::new("agent_id"),
-					Alias::new("agent_version"),
-					Alias::new("context"),
-					Alias::new("tenant"),
-				])
-				.from_subquery(
-					Query::select()
-						.expr(Expr::value(run_uuid))
-						.expr(Expr::value(id))
-						.expr(Expr::value(claimed.thread_id))
-						.expr(Expr::value(address.to_string()))
-						.expr(Expr::value(address.node.as_str().to_owned()))
-						.expr(Expr::value(entry.id.clone()))
-						.expr(Expr::value(entry.version.clone()))
-						.expr(Expr::value(serde_json::to_value(&context)?))
-						.expr(crate::database::scope::tenant_of(
-							"threads",
-							"id",
-							claimed.thread_id,
-						))
-						.to_owned(),
-				)
-				.on_conflict(
-					OnConflict::columns([Alias::new("home_node"), Alias::new("task_id")])
-						.do_nothing()
-						.to_owned(),
-				)
-				.to_string(PostgresQueryBuilder),
+		let context = serde_json::to_value(&context)?;
+		crate::database::lock_order::execute_checked_insert_for(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::TaskExecutions,
+			crate::database::lock_order::LockKey::Uuid(run_uuid),
+			|insert| {
+				insert
+					.columns([
+						Alias::new("id"),
+						Alias::new("task_id"),
+						Alias::new("thread_id"),
+						Alias::new("home_node"),
+						Alias::new("node"),
+						Alias::new("agent_id"),
+						Alias::new("agent_version"),
+						Alias::new("context"),
+						Alias::new("tenant"),
+					])
+					.from_subquery(
+						Query::select()
+							.expr(Expr::value(run_uuid))
+							.expr(Expr::value(id))
+							.expr(Expr::value(claimed.thread_id))
+							.expr(Expr::value(address.to_string()))
+							.expr(Expr::value(address.node.as_str().to_owned()))
+							.expr(Expr::value(entry.id.clone()))
+							.expr(Expr::value(entry.version.clone()))
+							.expr(Expr::value(context))
+							.expr(crate::database::scope::tenant_of(
+								"threads",
+								"id",
+								claimed.thread_id,
+							))
+							.to_owned(),
+					)
+					.on_conflict(
+						OnConflict::columns([Alias::new("home_node"), Alias::new("task_id")])
+							.do_nothing()
+							.to_owned(),
+					);
+			},
 		)
-		.execute(&mut **tx)
 		.await?;
 		let run_id: Uuid = crate::database::native::query_scalar(
 			&Query::select()
@@ -2353,6 +2495,8 @@ impl Store {
 			crate::apps::identity::services::run_inputs::admit(&mut **tx, run_id, &audiences)
 				.await?;
 		}
+		// Inbox heads rank above every row this claim locked before (ADR 0256).
+		finalization::run_inboxes(tx, claimed.id).await?;
 		self.event(tx, Some(claimed.thread_id), "task.claimed", json!(claimed))
 			.await?;
 		Ok(claimed)
@@ -2475,7 +2619,6 @@ impl Store {
 		}
 		let mut update = Query::update();
 		update
-			.table(Alias::new("tasks"))
 			.value_expr(
 				Alias::new("revision"),
 				Expr::col("revision").add(Expr::value(1_i64)),
@@ -2493,13 +2636,13 @@ impl Store {
 			let attempt = terminal_port::attempt_in(&mut *tx, &task, None).await?;
 			terminal_port::end_task_in(&mut *tx, &task, attempt, after, ending, &mut update).await?
 		} else {
-			aidash_server::database::query_as(
-				&update
-					.value_expr(Alias::new("status"), Expr::value(after.as_str()))
-					.returning_all()
-					.to_string(PostgresQueryBuilder),
+			update.value_expr(Alias::new("status"), Expr::value(after.as_str()));
+			crate::database::lock_order::execute_built_row_update(
+				&mut *tx,
+				crate::database::lock_order::LockResource::Tasks,
+				id,
+				&mut update,
 			)
-			.fetch_optional(&mut *tx)
 			.await?
 		}
 		.ok_or_else(|| Error::Conflict("task revision changed".into()))?;
@@ -3283,7 +3426,6 @@ impl Store {
 		};
 		let mut update = Query::update();
 		update
-			.table(Alias::new("tasks"))
 			.value_expr(
 				Alias::new("outcome"),
 				Expr::value(completion.outcome.map(|outcome| outcome.as_str())),
@@ -3569,22 +3711,23 @@ impl Store {
 			return Err(Error::Invalid("invalid included input sequence".into()));
 		}
 		let task: Task = {
-			let query_bind_1 = task_id;
-			aidash_server::database::query_as(
-				&reinhardt::query::Query::select()
-					.expr(reinhardt::query::Expr::col(
-						reinhardt::query::ColumnRef::Asterisk,
-					))
-					.from(reinhardt::query::Alias::new("tasks"))
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id = ?)".to_owned(),
-						vec![Expr::value(query_bind_1.to_owned()).into()],
-					))
-					.lock(reinhardt::query::LockType::Update)
-					.to_string(reinhardt::query::PostgresQueryBuilder),
+			let mut task_query = reinhardt::query::Query::select();
+			task_query
+				.expr(reinhardt::query::Expr::col(
+					reinhardt::query::ColumnRef::Asterisk,
+				))
+				.from(reinhardt::query::Alias::new("tasks"))
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(task_id)));
+			let row = crate::database::lock_order::query_one(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::Tasks,
+				vec![crate::database::lock_order::LockKey::Uuid(task_id)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				task_query,
 			)
-			.fetch_one(&mut **tx)
-			.await?
+			.await?;
+			crate::database::Record::decode(&row)?
 		};
 		if task.thread_id != thread {
 			return Err(Error::Unauthorized);
@@ -3868,25 +4011,30 @@ impl Store {
 		let mut tx = self.pool.begin(scope).await?;
 		// `FOR NO KEY UPDATE`, as `Run::hold_worker_lease`: only `pending` and
 		// `context` change, so `FOR KEY SHARE` readers need not wait (#1157).
-		let mut current: Run = {
-			let query_bind_1 = run.id;
-			aidash_server::database::query_as(
-				&reinhardt::query::Query::select()
-					.expr(reinhardt::query::Expr::col(
-						reinhardt::query::ColumnRef::Asterisk,
-					))
-					.from(reinhardt::query::Alias::new("task_executions"))
-					.and_where(Expr::col("id").eq(Expr::value(query_bind_1)))
-					.and_where(crate::apps::execution::models::RunLease::live(
-						"task_executions",
-					))
-					.lock(reinhardt::query::LockType::NoKeyUpdate)
-					.to_string(reinhardt::query::PostgresQueryBuilder),
+		let current_row = {
+			let mut run_query = reinhardt::query::Query::select();
+			run_query
+				.expr(reinhardt::query::Expr::col(
+					reinhardt::query::ColumnRef::Asterisk,
+				))
+				.from(reinhardt::query::Alias::new("task_executions"))
+				.and_where(Expr::col("id").eq(Expr::value(run.id)))
+				.and_where(crate::apps::execution::models::RunLease::live(
+					"task_executions",
+				));
+			crate::database::lock_order::query_optional(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::TaskExecutions,
+				vec![crate::database::lock_order::LockKey::Uuid(run.id)],
+				crate::database::lock_order::LockMode::NoKeyUpdate,
+				None,
+				run_query,
+				None,
 			)
-			.fetch_optional(&mut *tx)
 			.await?
 		}
 		.ok_or_else(|| Error::Conflict("worker lease lost".into()))?;
+		let mut current: Run = crate::database::Record::decode(&current_row)?;
 		if current.lease_owner != Some(worker)
 			|| current.phase() != crate::domain::RunPhase::ToolCall
 			|| current.control == crate::domain::RunControl::Cancelled
@@ -3896,7 +4044,7 @@ impl Store {
 		}
 		// Finalizing closes the Run to input. Wait for a sender that is
 		// admitting on the inbox head first, so the check sees its input (#1847).
-		crate::apps::execution::models::RunInbox::lock(&mut *tx, run.id).await?;
+		crate::apps::execution::models::RunInbox::lock_ordered(&mut *tx, run.id).await?;
 		let stale: bool = {
 			let query_bind_1 = run.id;
 			let query_bind_2 = run.observed_input_seq;
@@ -3940,33 +4088,33 @@ impl Store {
 			let query_bind_1 = run.id;
 			let query_bind_2 = worker;
 			let query_bind_3 = current.stored_pending()?;
-			let mut update = reinhardt::query::Query::update();
-			update
-				.table(reinhardt::query::Alias::new("task_executions"))
-				.value_expr(
-					reinhardt::query::Alias::new("pending"),
-					SimpleExpr::CustomWithExpr(
-						"(?)".to_owned(),
-						vec![Expr::value(query_bind_3.to_owned()).into()],
-					),
-				);
-			update.value_expr(
-				Alias::new("context"),
-				Expr::value(serde_json::to_value(&current.context)?),
-			);
-			update
-				.and_where(Expr::col("id").eq(Expr::value(query_bind_1)))
-				.and_where(Expr::col("lease_owner").eq(Expr::value(query_bind_2)))
-				.and_where(crate::apps::execution::models::RunLease::live(
-					"task_executions",
-				));
-			crate::database::native::query(
-				&update.to_string(reinhardt::query::PostgresQueryBuilder),
+			let context = serde_json::to_value(&current.context)?;
+			crate::database::lock_order::execute_update_for_mode(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::TaskExecutions,
+				vec![crate::database::lock_order::LockKey::Uuid(run.id)],
+				crate::database::lock_order::LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update.value_expr(
+						reinhardt::query::Alias::new("pending"),
+						SimpleExpr::CustomWithExpr(
+							"(?)".to_owned(),
+							vec![Expr::value(query_bind_3.to_owned()).into()],
+						),
+					);
+					update.value_expr(Alias::new("context"), Expr::value(context));
+					update
+						.and_where(Expr::col("id").eq(Expr::value(query_bind_1)))
+						.and_where(Expr::col("lease_owner").eq(Expr::value(query_bind_2)))
+						.and_where(crate::apps::execution::models::RunLease::live(
+							"task_executions",
+						));
+				},
 			)
-			.execute(&mut *tx)
 			.await?
 		};
-		if changed.rows_affected() != 1 {
+		if changed != 1 {
 			return Err(Error::Conflict("worker lease lost".into()));
 		}
 		tx.commit().await?;
@@ -4315,25 +4463,16 @@ impl Store {
 			.filter_map(|raw| raw.decode().ok())
 			.collect())
 	}
+	/// Claims the next due Run through the recovery pass, without the activation
+	/// obligation that worker recovery records beside it.
 	pub async fn lease_run(&self, worker: Uuid, seconds: i32) -> Result<Option<Run>> {
-		let scope = &TenancyScope::Deployment(DeploymentScopeReason::ActivationClaim);
-		let mut cursor = self.recovery_cursors.execution.lock().await;
-		let mut tx = crate::database::sweep::bounded(self.pool.begin(scope))
-			.await?
-			.into_executor()
-			.await?;
-		let run = Self::lease_run_in(
-			tx.as_mut(),
-			worker,
-			seconds,
-			None,
-			self.deployment.as_str(),
-			&mut cursor,
-			self.recovery_cursors.outage.holds_recoveries(seconds),
-		)
-		.await?;
-		tx.commit().await?;
-		Ok(run)
+		use crate::apps::execution::activation::repositories::durable::{
+			RecoveryPass, recovery_pass,
+		};
+		Ok(match recovery_pass(self, worker, seconds, false).await? {
+			RecoveryPass::Claimed(run, _) => Some(*run),
+			RecoveryPass::Idle { .. } => None,
+		})
 	}
 	pub async fn renew_lease(
 		&self,
@@ -4588,38 +4727,42 @@ impl Store {
 			let worker = worker.ok_or_else(|| {
 				Error::Invalid("only a worker applies control effects here".into())
 			})?;
-			let mut update = Query::update();
-			update
-				.table(Alias::new("task_executions"))
-				.value(Alias::new("control"), to.as_str())
-				.value(Alias::new("control_source"), source.as_str())
-				.value_expr(
-					Alias::new("control_revision"),
-					Expr::col("control_revision").add(Expr::value(1_i64)),
-				)
-				.and_where(Expr::col("id").eq(Expr::value(run.id)))
-				.and_where(Expr::col("lease_owner").eq(Expr::value(worker)));
-			if require_active {
-				update.and_where(Expr::col("control").eq("ACTIVE"));
-			} else if to == RunControl::Paused && source != ControlSource::DeploymentAdministrator {
-				// A Safety Stop placed after the worker read the Run stays (ADR 0101).
-				update.and_where(
-					Expr::col("control")
-						.eq("PAUSED")
-						.and(
-							Expr::col("control_source")
-								.eq(ControlSource::DeploymentAdministrator.as_str()),
+			let changed = crate::database::lock_order::execute_update_for_mode(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::TaskExecutions,
+				vec![crate::database::lock_order::LockKey::Uuid(run.id)],
+				crate::database::lock_order::LockMode::NoKeyUpdate,
+				false,
+				|update| {
+					update
+						.value(Alias::new("control"), to.as_str())
+						.value(Alias::new("control_source"), source.as_str())
+						.value_expr(
+							Alias::new("control_revision"),
+							Expr::col("control_revision").add(Expr::value(1_i64)),
 						)
-						.not(),
-				);
-			}
-			let (sql, values) = update.build(PostgresQueryBuilder);
-			if tx
-				.execute(&sql, convert_values(values))
-				.await?
-				.rows_affected
-				!= 1
-			{
+						.and_where(Expr::col("id").eq(Expr::value(run.id)))
+						.and_where(Expr::col("lease_owner").eq(Expr::value(worker)));
+					if require_active {
+						update.and_where(Expr::col("control").eq("ACTIVE"));
+					} else if to == RunControl::Paused
+						&& source != ControlSource::DeploymentAdministrator
+					{
+						// A Safety Stop placed after the worker read the Run stays (ADR 0101).
+						update.and_where(
+							Expr::col("control")
+								.eq("PAUSED")
+								.and(
+									Expr::col("control_source")
+										.eq(ControlSource::DeploymentAdministrator.as_str()),
+								)
+								.not(),
+						);
+					}
+				},
+			)
+			.await?;
+			if changed != 1 {
 				return Err(Error::Conflict(
 					"worker lease or Run control changed".into(),
 				));
@@ -4631,22 +4774,22 @@ impl Store {
 		}
 		if effects.require_fresh_input {
 			let _: Uuid = {
-				let query_bind_1 = run.id;
-				crate::database::native::query_scalar(
-					&reinhardt::query::Query::select()
-						.column(reinhardt::query::Alias::new("id"))
-						.from(reinhardt::query::Alias::new("task_executions"))
-						.and_where(SimpleExpr::CustomWithExpr(
-							"(id = ?)".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.lock(reinhardt::query::LockType::NoKeyUpdate)
-						.to_string(reinhardt::query::PostgresQueryBuilder),
+				let mut run_query = reinhardt::query::Query::select();
+				run_query
+					.column(reinhardt::query::Alias::new("id"))
+					.from(reinhardt::query::Alias::new("task_executions"))
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)));
+				crate::database::lock_order::scalar_one(
+					tx.as_mut(),
+					crate::database::lock_order::LockResource::TaskExecutions,
+					vec![crate::database::lock_order::LockKey::Uuid(run.id)],
+					crate::database::lock_order::LockMode::NoKeyUpdate,
+					None,
+					run_query,
 				)
-				.scalar_one(&mut **tx)
 				.await?
 			};
-			crate::apps::execution::models::RunInbox::lock(&mut **tx, run.id).await?;
+			crate::apps::execution::models::RunInbox::lock_ordered(&mut **tx, run.id).await?;
 			let stale: bool = {
 				let query_bind_1 = run.id;
 				let query_bind_2 = run.included_input_seq();
@@ -4709,7 +4852,6 @@ impl Store {
 		// Keep the control-owned Egress flag from the locked row in either case.
 		let mut update = Query::update();
 		update
-			.table(Alias::new("task_executions"))
 			.value_expr(Alias::new("context"), context)
 			.value_expr(
 				Alias::new("pending"),
@@ -4797,16 +4939,16 @@ impl Store {
 					.transpose()?
 			}
 			None => {
-				aidash_server::database::query_as(
-					&update
-						.value_expr(
-							Alias::new("phase"),
-							Expr::value(slot.state.phase().as_str()),
-						)
-						.returning_all()
-						.to_string(PostgresQueryBuilder),
+				update.value_expr(
+					Alias::new("phase"),
+					Expr::value(slot.state.phase().as_str()),
+				);
+				crate::database::lock_order::execute_built_row_update(
+					tx.as_mut(),
+					crate::database::lock_order::LockResource::TaskExecutions,
+					run.id,
+					&mut update,
 				)
-				.fetch_optional(&mut **tx)
 				.await?
 			}
 		};
@@ -5044,28 +5186,31 @@ impl Store {
 			None
 		};
 		let valid: Option<Uuid> = {
-			let query_bind_1 = run.id;
-			let query_bind_2 = worker;
-			let sql = reinhardt::query::Query::select()
+			let mut run_query = reinhardt::query::Query::select();
+			run_query
 				.expr(reinhardt::query::SimpleExpr::from(
 					reinhardt::query::Expr::col(reinhardt::query::Alias::new("id")),
 				))
 				.from(reinhardt::query::Alias::new("task_executions"))
-				.and_where(Expr::col("id").eq(Expr::value(query_bind_1)))
-				.and_where(Expr::col("lease_owner").eq(Expr::value(query_bind_2)))
+				.and_where(Expr::col("id").eq(Expr::value(run.id)))
+				.and_where(Expr::col("lease_owner").eq(Expr::value(worker)))
 				.and_where(crate::apps::execution::models::RunLease::live_now(
 					"task_executions",
 				))
 				.and_where(Expr::col("control").eq(Expr::value("CANCELLED")))
 				.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
-				.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
-				.lock(reinhardt::query::LockType::Update)
-				.lock_behavior(reinhardt::query::LockBehavior::Nowait)
-				.to_string(reinhardt::query::PostgresQueryBuilder);
+				.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)));
 			crate::database::contention::row(
 				"task_executions",
 				run.id,
-				crate::database::native::query_scalar(&sql).scalar_optional(&mut *tx),
+				crate::database::lock_order::scalar_optional(
+					tx.as_mut(),
+					crate::database::lock_order::LockResource::TaskExecutions,
+					vec![crate::database::lock_order::LockKey::Uuid(run.id)],
+					crate::database::lock_order::LockMode::Update,
+					Some(crate::database::lock_order::NonBlocking::Nowait),
+					run_query,
+				),
 			)
 			.await?
 		};
@@ -5149,7 +5294,6 @@ impl Store {
 				};
 				let mut update = Query::update();
 				update
-					.table(Alias::new("tasks"))
 					.value_expr(
 						Alias::new("outcome"),
 						Expr::value(declared.as_ref().map(|d| d.outcome.as_str())),
@@ -5237,7 +5381,6 @@ impl Store {
 		{
 			let mut update = Query::update();
 			update
-				.table(Alias::new("task_executions"))
 				.value_expr(
 					Alias::new("pending"),
 					Expr::value(crate::domain::run_state::encode(
@@ -5550,18 +5693,23 @@ impl Store {
 		}
 		// Every control write takes this lock first, so the Safety Stop it reads
 		// is the one its UPDATE below replaces (ADR 0101).
-		let current: Option<(String, String)> = crate::database::native::query_as(
-			&Query::select()
-				.columns(["control", "control_source"].map(Alias::new))
-				.from(Alias::new("task_executions"))
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.lock(reinhardt::query::LockType::NoKeyUpdate)
-				.to_string(PostgresQueryBuilder),
+		let mut held = Query::select();
+		held.columns(["control", "control_source"].map(Alias::new))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").eq(Expr::value(id)));
+		let held = crate::database::lock_order::query_optional(
+			&mut *tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			None,
+			held,
+			vec![],
 		)
-		.columns(&["control", "control_source"])
-		.fetch_optional(&mut *tx)
 		.await?;
-		if let Some((held, held_by)) = current {
+		if let Some(held) = held {
+			let (held, held_by): (String, String) =
+				(held.try_get("control")?, held.try_get("control_source")?);
 			aidash_domain::run_state::keep_safety_stop(
 				held.try_into()?,
 				held_by.try_into()?,
@@ -5574,22 +5722,23 @@ impl Store {
 		let mut resumed_pending = None;
 		let mut semantic_retry = None;
 		if action == RunControlAction::Resume {
-			let raw: RawRun = {
-				let query_bind_1 = id;
-				aidash_server::database::query_as(
-					&reinhardt::query::Query::select()
-						.column(reinhardt::query::ColumnRef::Asterisk)
-						.from(reinhardt::query::Alias::new("task_executions"))
-						.and_where(SimpleExpr::CustomWithExpr(
-							"(id=?)".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.lock(reinhardt::query::LockType::NoKeyUpdate)
-						.to_string(reinhardt::query::PostgresQueryBuilder),
+			let raw_row = {
+				let mut run_query = reinhardt::query::Query::select();
+				run_query
+					.column(reinhardt::query::ColumnRef::Asterisk)
+					.from(reinhardt::query::Alias::new("task_executions"))
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)));
+				crate::database::lock_order::query_one(
+					tx,
+					crate::database::lock_order::LockResource::TaskExecutions,
+					vec![crate::database::lock_order::LockKey::Uuid(id)],
+					crate::database::lock_order::LockMode::NoKeyUpdate,
+					None,
+					run_query,
 				)
-				.fetch_one(&mut *tx)
 				.await?
 			};
+			let raw: RawRun = crate::database::Record::decode(&raw_row)?;
 			resumed_pending = raw.resumed_pending_with_recompaction(manual_recompaction)?;
 			if manual_recompaction.is_some() && resumed_pending.is_none() {
 				return Err(Error::Conflict(
@@ -5609,16 +5758,68 @@ impl Store {
 		)
 		.scalar_one(&mut *tx)
 		.await?;
-		let r: RawRun = { let query_bind_1 = id; let query_bind_2 = control; let query_bind_3 = resumed_pending; let query_bind_4 = source.as_str(); aidash_server::database::query_as(&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("task_executions")).value_expr(reinhardt::query::Alias::new("pending"), SimpleExpr::CustomWithExpr("(COALESCE(?::jsonb, pending))".to_owned(), vec![Expr::value(query_bind_3.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("control"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_2.as_str()).into()])).value_expr(reinhardt::query::Alias::new("causes"), SimpleExpr::CustomWithExpr("(CASE WHEN ?::jsonb IS NOT NULL OR (? = 'PAUSED' AND causes->'current_wait'->>'kind' = 'identity_status') THEN causes - 'current_wait' ELSE causes END)".to_owned(), vec![Expr::value(query_bind_3.to_owned()).into(), Expr::value(query_bind_2.as_str()).into()])).value_expr(reinhardt::query::Alias::new("revision"), reinhardt::query::Expr::cust("revision + 1")).value_expr(reinhardt::query::Alias::new("control_revision"), reinhardt::query::Expr::cust("control_revision + 1")).value_expr(reinhardt::query::Alias::new("control_source"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_4).into()])).value_expr(reinhardt::query::Alias::new("updated_at"), reinhardt::query::Expr::cust("CURRENT_TIMESTAMP"))
-				.and_where(SimpleExpr::CustomWithExpr("(id = ? AND NOT phase IN ('COMPLETED', 'FAILED', 'CANCELLED') AND control <> 'CANCELLED')".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into()]))
-				.returning_all()
-				.to_string(reinhardt::query::PostgresQueryBuilder))
-		.fetch_optional(&mut *tx)
-		.await? }
+		let r_row = crate::database::lock_order::execute_update_returning_optional(
+			tx,
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			|update| {
+				update
+					.value_expr(
+						reinhardt::query::Alias::new("pending"),
+						SimpleExpr::CustomWithExpr(
+							"(COALESCE(?::jsonb, pending))".to_owned(),
+							vec![Expr::value(resumed_pending.clone()).into()],
+						),
+					)
+					.value_expr(
+						reinhardt::query::Alias::new("control"),
+						SimpleExpr::CustomWithExpr(
+							"(?)".to_owned(),
+							vec![Expr::value(control.as_str()).into()],
+						),
+					)
+					.value_expr(
+						reinhardt::query::Alias::new("causes"),
+						SimpleExpr::CustomWithExpr(
+							"(CASE WHEN ?::jsonb IS NOT NULL OR (? = 'PAUSED' AND causes->'current_wait'->>'kind' = 'identity_status') THEN causes - 'current_wait' ELSE causes END)".to_owned(),
+							vec![
+								Expr::value(resumed_pending).into(),
+								Expr::value(control.as_str()).into(),
+							],
+						),
+					)
+					.value_expr(
+						reinhardt::query::Alias::new("revision"),
+						reinhardt::query::Expr::cust("revision + 1"),
+					)
+					.value_expr(
+						reinhardt::query::Alias::new("control_revision"),
+						reinhardt::query::Expr::cust("control_revision + 1"),
+					)
+					.value_expr(
+						reinhardt::query::Alias::new("control_source"),
+						SimpleExpr::CustomWithExpr(
+							"(?)".to_owned(),
+							vec![Expr::value(source.as_str()).into()],
+						),
+					)
+					.value_expr(
+						reinhardt::query::Alias::new("updated_at"),
+						reinhardt::query::Expr::cust("CURRENT_TIMESTAMP"),
+					)
+					.and_where(SimpleExpr::CustomWithExpr(
+						"(id = ? AND NOT phase IN ('COMPLETED', 'FAILED', 'CANCELLED') AND control <> 'CANCELLED')".to_owned(),
+						vec![Expr::value(id).into()],
+					))
+					.returning_all();
+			},
+		)
+		.await?
 		.ok_or_else(|| {
 			Error::Conflict("run is terminal or cancellation is already requested".into())
 		})?;
+		let r: RawRun = crate::database::Record::decode(&r_row)?;
 		use aidash_domain::intervention::{Kind, Recovery};
 		let decision = match action {
 			RunControlAction::Pause => Recovery::NeedsDecision(match source {
@@ -5666,19 +5867,24 @@ impl Store {
 			// An authorized manual retry of a semantic pause opens the Run's next
 			// Retry Cycle, so its memory operations get a fresh retry ledger while
 			// keeping their operation IDs and durable budgets (ADR 0057).
-			let cycle: i32 = crate::database::native::query_scalar(
-				&Query::update()
-					.table(Alias::new("task_executions"))
-					.value_expr(
-						Alias::new("semantic_retry_cycle"),
-						Expr::col(Alias::new("semantic_retry_cycle")).add(Expr::value(1_i32)),
-					)
-					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
-					.returning([Alias::new("semantic_retry_cycle")])
-					.to_string(PostgresQueryBuilder),
+			let cycle_row = crate::database::lock_order::execute_update_returning_optional(
+				tx,
+				crate::database::lock_order::LockResource::TaskExecutions,
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				crate::database::lock_order::LockMode::NoKeyUpdate,
+				|update| {
+					update
+						.value_expr(
+							Alias::new("semantic_retry_cycle"),
+							Expr::col(Alias::new("semantic_retry_cycle")).add(Expr::value(1_i32)),
+						)
+						.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
+						.returning([Alias::new("semantic_retry_cycle")]);
+				},
 			)
-			.scalar_one(&mut *tx)
-			.await?;
+			.await?
+			.ok_or_else(|| Error::NotFound("run".into()))?;
+			let cycle: i32 = cycle_row.try_get("semantic_retry_cycle")?;
 			event_records::append_run(
 				tx,
 				id,
@@ -5746,11 +5952,13 @@ impl Store {
 		key: &str,
 	) -> Result<HumanRequest> {
 		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		// Match a Subnode end, which locks the Subnode before its member Runs:
-		// take the Subnode's share lock first, then the Run. An ended Subnode
-		// therefore refuses as Forbidden ahead of the Run's own end.
-		super::subnodes::require_writable(tx.as_mut(), run.thread_id).await?;
-		HumanRequestRecord::require_active_run(tx.as_mut(), run.id).await?;
+		// The Run comes before its Subnode (ADR 0256), but an ended Subnode
+		// refuses as Forbidden ahead of the Run's own end.
+		let active = HumanRequestRecord::require_active_run(tx.as_mut(), run.id).await;
+		if matches!(&active, Ok(()) | Err(Error::Conflict(_))) {
+			super::subnodes::require_writable(tx.as_mut(), run.thread_id).await?;
+		}
+		active?;
 		let request = self
 			.human_request_in(tx.as_mut(), run, kind, prompt, key)
 			.await?;
@@ -5844,31 +6052,34 @@ impl Store {
 			let query_bind_1 = run.id;
 			let query_bind_2 = worker;
 			let query_bind_3 = run.stored_pending()?;
-			crate::database::native::query(
-				&reinhardt::query::Query::update()
-					.table(reinhardt::query::Alias::new("task_executions"))
-					.value_expr(
-						reinhardt::query::Alias::new("pending"),
-						SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_3.to_owned()).into()],
-						),
-					)
-					.value_expr(
-						reinhardt::query::Alias::new("phase"),
-						reinhardt::query::Expr::cust("'WAITING'"),
-					)
-					.and_where(Expr::col("id").eq(Expr::value(query_bind_1)))
-					.and_where(Expr::col("lease_owner").eq(Expr::value(query_bind_2)))
-					.and_where(crate::apps::execution::models::RunLease::live(
-						"task_executions",
-					))
-					.to_string(reinhardt::query::PostgresQueryBuilder),
+			crate::database::lock_order::execute_update_for_mode(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::TaskExecutions,
+				vec![crate::database::lock_order::LockKey::Uuid(run.id)],
+				crate::database::lock_order::LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value_expr(
+							reinhardt::query::Alias::new("pending"),
+							SimpleExpr::CustomWithExpr(
+								"(?)".to_owned(),
+								vec![Expr::value(query_bind_3.to_owned()).into()],
+							),
+						)
+						.value_expr(
+							reinhardt::query::Alias::new("phase"),
+							reinhardt::query::Expr::cust("'WAITING'"),
+						)
+						.and_where(Expr::col("id").eq(Expr::value(query_bind_1)))
+						.and_where(Expr::col("lease_owner").eq(Expr::value(query_bind_2)))
+						.and_where(crate::apps::execution::models::RunLease::live(
+							"task_executions",
+						));
+				},
 			)
-			.execute(&mut *tx)
 			.await?
-		}
-		.rows_affected();
+		};
 		if changed != 1 {
 			return Err(Error::Conflict("worker lease lost".into()));
 		}
@@ -6181,44 +6392,47 @@ impl Store {
 			let query_bind_1 = run.id;
 			let query_bind_2 = worker;
 			let query_bind_3 = run.stored_pending()?;
-			crate::database::native::query(
-				&reinhardt::query::Query::update()
-					.table(reinhardt::query::Alias::new("task_executions"))
-					.value(reinhardt::query::Alias::new("phase"), run.phase().as_str())
-					.value_expr(
-						reinhardt::query::Alias::new("pending"),
-						SimpleExpr::CustomWithExpr(
-							"(?)".to_owned(),
-							vec![Expr::value(query_bind_3.to_owned()).into()],
-						),
-					)
-					.value_expr(
-						reinhardt::query::Alias::new("revision"),
-						reinhardt::query::Expr::cust("revision + 1"),
-					)
-					.value_expr(
-						reinhardt::query::Alias::new("updated_at"),
-						reinhardt::query::Expr::cust("CURRENT_TIMESTAMP"),
-					)
-					.and_where(Expr::col("id").eq(Expr::value(query_bind_1)))
-					.and_where(Expr::col("lease_owner").eq(Expr::value(query_bind_2)))
-					.and_where(crate::apps::execution::models::RunLease::live(
-						"task_executions",
-					))
-					.and_where(
-						reinhardt::query::Expr::col(reinhardt::query::Alias::new("phase"))
-							.is_not_in([
-								RunPhase::Completed.as_str(),
-								RunPhase::Failed.as_str(),
-								RunPhase::Cancelled.as_str(),
-							]),
-					)
-					.to_string(reinhardt::query::PostgresQueryBuilder),
+			crate::database::lock_order::execute_update_for_mode(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::TaskExecutions,
+				vec![crate::database::lock_order::LockKey::Uuid(run.id)],
+				crate::database::lock_order::LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value(reinhardt::query::Alias::new("phase"), run.phase().as_str())
+						.value_expr(
+							reinhardt::query::Alias::new("pending"),
+							SimpleExpr::CustomWithExpr(
+								"(?)".to_owned(),
+								vec![Expr::value(query_bind_3.to_owned()).into()],
+							),
+						)
+						.value_expr(
+							reinhardt::query::Alias::new("revision"),
+							reinhardt::query::Expr::cust("revision + 1"),
+						)
+						.value_expr(
+							reinhardt::query::Alias::new("updated_at"),
+							reinhardt::query::Expr::cust("CURRENT_TIMESTAMP"),
+						)
+						.and_where(Expr::col("id").eq(Expr::value(query_bind_1)))
+						.and_where(Expr::col("lease_owner").eq(Expr::value(query_bind_2)))
+						.and_where(crate::apps::execution::models::RunLease::live(
+							"task_executions",
+						))
+						.and_where(
+							reinhardt::query::Expr::col(reinhardt::query::Alias::new("phase"))
+								.is_not_in([
+									RunPhase::Completed.as_str(),
+									RunPhase::Failed.as_str(),
+									RunPhase::Cancelled.as_str(),
+								]),
+						);
+				},
 			)
-			.execute(&mut *tx)
 			.await?
-		}
-		.rows_affected();
+		};
 		if persisted != 1 {
 			return Err(Error::Conflict(
 				"worker lease lost before persisting tool input".into(),
@@ -6727,7 +6941,6 @@ impl Store {
 		// then rejects this update instead of losing the correction.
 		let mut update = Query::update();
 		update
-			.table(Alias::new("tasks"))
 			.value_expr(Alias::new("owner"), Expr::value(owner))
 			.value_expr(
 				Alias::new("revision"),
@@ -6761,60 +6974,74 @@ impl Store {
 			message_key,
 		} = delivery;
 		let task: Task = {
-			let query_bind_1 = task_id;
-			aidash_server::database::query_as(
-				&reinhardt::query::Query::select()
-					.expr(reinhardt::query::Expr::col(
-						reinhardt::query::ColumnRef::Asterisk,
-					))
-					.from(reinhardt::query::Alias::new("tasks"))
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id = ?)".to_owned(),
-						vec![Expr::value(query_bind_1.to_owned()).into()],
-					))
-					.lock(reinhardt::query::LockType::Update)
-					.to_string(reinhardt::query::PostgresQueryBuilder),
+			let mut task_query = reinhardt::query::Query::select();
+			task_query
+				.expr(reinhardt::query::Expr::col(
+					reinhardt::query::ColumnRef::Asterisk,
+				))
+				.from(reinhardt::query::Alias::new("tasks"))
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(task_id)));
+			let row = crate::database::lock_order::query_one(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::Tasks,
+				vec![crate::database::lock_order::LockKey::Uuid(task_id)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				task_query,
 			)
-			.fetch_one(&mut **tx)
-			.await?
+			.await?;
+			crate::database::Record::decode(&row)?
 		};
 		if task.thread_id != thread {
 			return Err(Error::Unauthorized);
 		}
 		let reservation: Option<(Uuid, String, bool, bool, bool)> = {
-			let query_bind_1 = task_id;
-			let query_bind_2 = run_id;
-			let query_bind_3 = input_key;
-			crate::database::native::query_as(
-				&reinhardt::query::Query::select()
-					.column(reinhardt::query::Alias::new("run_id"))
-					.column(reinhardt::query::Alias::new("content"))
-					.expr_as(
-						reinhardt::query::Expr::cust("expires_at IS NULL"),
-						reinhardt::query::Alias::new("permanent"),
-					)
-					.expr_as(
-						reinhardt::query::Expr::cust(
-							"expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP",
-						),
-						reinhardt::query::Alias::new("unexpired"),
-					)
-					.column(reinhardt::query::Alias::new("consumed"))
-					.from(reinhardt::query::Alias::new("remote_run_message_fences"))
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(task_id = ? AND run_id = ? AND idempotency_key = ?)".to_owned(),
-						vec![
-							Expr::value(query_bind_1.to_owned()).into(),
-							Expr::value(query_bind_2.to_owned()).into(),
-							Expr::value(query_bind_3.to_owned()).into(),
-						],
-					))
-					.lock(reinhardt::query::LockType::Update)
-					.to_string(reinhardt::query::PostgresQueryBuilder),
+			let mut fence_query = reinhardt::query::Query::select();
+			fence_query
+				.column(reinhardt::query::Alias::new("run_id"))
+				.column(reinhardt::query::Alias::new("content"))
+				.expr_as(
+					reinhardt::query::Expr::cust("expires_at IS NULL"),
+					reinhardt::query::Alias::new("permanent"),
+				)
+				.expr_as(
+					reinhardt::query::Expr::cust(
+						"expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP",
+					),
+					reinhardt::query::Alias::new("unexpired"),
+				)
+				.column(reinhardt::query::Alias::new("consumed"))
+				.from(reinhardt::query::Alias::new("remote_run_message_fences"))
+				.and_where(SimpleExpr::CustomWithExpr(
+					"(task_id = ? AND run_id = ? AND idempotency_key = ?)".to_owned(),
+					vec![
+						Expr::value(task_id).into(),
+						Expr::value(run_id).into(),
+						Expr::value(input_key).into(),
+					],
+				));
+			crate::database::lock_order::query_optional(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::RemoteRunMessageFences,
+				vec![crate::database::lock_order::LockKey::Text(format!(
+					"{task_id}:{run_id}:{input_key}"
+				))],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				fence_query,
+				None,
 			)
-			.columns(&["run_id", "content", "permanent", "unexpired", "consumed"])
-			.fetch_optional(&mut **tx)
 			.await?
+			.map(|row| {
+				Ok::<_, Error>((
+					row.try_get("run_id")?,
+					row.try_get("content")?,
+					row.try_get("permanent")?,
+					row.try_get("unexpired")?,
+					row.try_get("consumed")?,
+				))
+			})
+			.transpose()?
 		};
 		let Some((reserved_run, reserved_content, committed, active, consumed)) = reservation
 		else {
@@ -6885,22 +7112,23 @@ impl Store {
 		content: &str,
 	) -> Result<()> {
 		let task: Task = {
-			let query_bind_1 = task_id;
-			aidash_server::database::query_as(
-				&reinhardt::query::Query::select()
-					.expr(reinhardt::query::Expr::col(
-						reinhardt::query::ColumnRef::Asterisk,
-					))
-					.from(reinhardt::query::Alias::new("tasks"))
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id = ?)".to_owned(),
-						vec![Expr::value(query_bind_1.to_owned()).into()],
-					))
-					.lock(reinhardt::query::LockType::Update)
-					.to_string(reinhardt::query::PostgresQueryBuilder),
+			let mut task_query = reinhardt::query::Query::select();
+			task_query
+				.expr(reinhardt::query::Expr::col(
+					reinhardt::query::ColumnRef::Asterisk,
+				))
+				.from(reinhardt::query::Alias::new("tasks"))
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(task_id)));
+			let row = crate::database::lock_order::query_one(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::Tasks,
+				vec![crate::database::lock_order::LockKey::Uuid(task_id)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				task_query,
 			)
-			.fetch_one(&mut **tx)
-			.await?
+			.await?;
+			crate::database::Record::decode(&row)?
 		};
 		let terminal = matches!(
 			task.status,
@@ -7091,56 +7319,69 @@ impl Store {
 			return Err(Error::Invalid("invalid admitted input sequence".into()));
 		}
 		let task: Task = {
-			let query_bind_1 = task_id;
-			aidash_server::database::query_as(
-				&reinhardt::query::Query::select()
-					.expr(reinhardt::query::Expr::col(
-						reinhardt::query::ColumnRef::Asterisk,
-					))
-					.from(reinhardt::query::Alias::new("tasks"))
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id = ?)".to_owned(),
-						vec![Expr::value(query_bind_1.to_owned()).into()],
-					))
-					.lock(reinhardt::query::LockType::Update)
-					.to_string(reinhardt::query::PostgresQueryBuilder),
+			let mut task_query = reinhardt::query::Query::select();
+			task_query
+				.expr(reinhardt::query::Expr::col(
+					reinhardt::query::ColumnRef::Asterisk,
+				))
+				.from(reinhardt::query::Alias::new("tasks"))
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(task_id)));
+			let row = crate::database::lock_order::query_one(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::Tasks,
+				vec![crate::database::lock_order::LockKey::Uuid(task_id)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				task_query,
 			)
-			.fetch_one(&mut **tx)
-			.await?
+			.await?;
+			crate::database::Record::decode(&row)?
 		};
 		let reservation: Option<(String, bool, bool, Option<i64>)> = {
-			let query_bind_1 = task_id;
-			let query_bind_2 = run_id;
-			let query_bind_3 = key;
-			crate::database::native::query_as(
-				&reinhardt::query::Query::select()
-					.column(reinhardt::query::Alias::new("content"))
-					.expr_as(
-						reinhardt::query::Expr::cust("expires_at IS NULL"),
-						reinhardt::query::Alias::new("permanent"),
-					)
-					.expr_as(
-						reinhardt::query::Expr::cust(
-							"expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP",
-						),
-						reinhardt::query::Alias::new("unexpired"),
-					)
-					.column(reinhardt::query::Alias::new("input_seq"))
-					.from(reinhardt::query::Alias::new("remote_run_message_fences"))
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(task_id = ? AND run_id = ? AND idempotency_key = ?)".to_owned(),
-						vec![
-							Expr::value(query_bind_1.to_owned()).into(),
-							Expr::value(query_bind_2.to_owned()).into(),
-							Expr::value(query_bind_3.to_owned()).into(),
-						],
-					))
-					.lock(reinhardt::query::LockType::Update)
-					.to_string(reinhardt::query::PostgresQueryBuilder),
+			let mut fence_query = reinhardt::query::Query::select();
+			fence_query
+				.column(reinhardt::query::Alias::new("content"))
+				.expr_as(
+					reinhardt::query::Expr::cust("expires_at IS NULL"),
+					reinhardt::query::Alias::new("permanent"),
+				)
+				.expr_as(
+					reinhardt::query::Expr::cust(
+						"expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP",
+					),
+					reinhardt::query::Alias::new("unexpired"),
+				)
+				.column(reinhardt::query::Alias::new("input_seq"))
+				.from(reinhardt::query::Alias::new("remote_run_message_fences"))
+				.and_where(SimpleExpr::CustomWithExpr(
+					"(task_id = ? AND run_id = ? AND idempotency_key = ?)".to_owned(),
+					vec![
+						Expr::value(task_id).into(),
+						Expr::value(run_id).into(),
+						Expr::value(key).into(),
+					],
+				));
+			crate::database::lock_order::query_optional(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::RemoteRunMessageFences,
+				vec![crate::database::lock_order::LockKey::Text(format!(
+					"{task_id}:{run_id}:{key}"
+				))],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				fence_query,
+				None,
 			)
-			.columns(&["content", "permanent", "unexpired", "input_seq"])
-			.fetch_optional(&mut **tx)
 			.await?
+			.map(|row| {
+				Ok::<_, Error>((
+					row.try_get("content")?,
+					row.try_get("permanent")?,
+					row.try_get("unexpired")?,
+					row.try_get("input_seq")?,
+				))
+			})
+			.transpose()?
 		};
 		let Some((reserved_content, committed, active, previous_seq)) = reservation else {
 			return Err(Error::Conflict(
@@ -7225,22 +7466,23 @@ impl Store {
 	) -> Result<()> {
 		// Deletion and task termination must use the same lock order.
 		let task: Task = {
-			let query_bind_1 = task_id;
-			aidash_server::database::query_as(
-				&reinhardt::query::Query::select()
-					.expr(reinhardt::query::Expr::col(
-						reinhardt::query::ColumnRef::Asterisk,
-					))
-					.from(reinhardt::query::Alias::new("tasks"))
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id = ?)".to_owned(),
-						vec![Expr::value(query_bind_1.to_owned()).into()],
-					))
-					.lock(reinhardt::query::LockType::Update)
-					.to_string(reinhardt::query::PostgresQueryBuilder),
+			let mut task_query = reinhardt::query::Query::select();
+			task_query
+				.expr(reinhardt::query::Expr::col(
+					reinhardt::query::ColumnRef::Asterisk,
+				))
+				.from(reinhardt::query::Alias::new("tasks"))
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(task_id)));
+			let row = crate::database::lock_order::query_one(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::Tasks,
+				vec![crate::database::lock_order::LockKey::Uuid(task_id)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				task_query,
 			)
-			.fetch_one(&mut **tx)
-			.await?
+			.await?;
+			crate::database::Record::decode(&row)?
 		};
 		for key in keys {
 			let full_key = format!("{peer_node}:{task_id}:{key}");
@@ -7573,18 +7815,22 @@ impl Store {
 				// Lock the owned lease even if a human stop has won, so a
 				// simultaneous Resume cannot race the ACTIVE check below.
 				// Only the worker's ACTIVE -> PAUSED transition opens an Intervention.
-				let leased: Option<(String, String)> = crate::database::native::query_as(
-					&Query::select()
-						.columns(["tenant", "control"].map(Alias::new))
-						.from("task_executions")
-						.and_where(Expr::col("id").eq(Expr::value(run.id)))
-						.and_where(Expr::col("lease_owner").eq(Expr::value(worker)))
-						.lock(LockType::NoKeyUpdate)
-						.to_string(PostgresQueryBuilder),
-				)
-				.columns(&["tenant", "control"])
-				.fetch_optional(&mut *tx)
-				.await?;
+				let leased: Option<(String, String)> =
+					crate::database::lock_order::query_optional_columns(
+						tx.as_mut(),
+						crate::database::lock_order::LockResource::TaskExecutions,
+						vec![crate::database::lock_order::LockKey::Uuid(run.id)],
+						crate::database::lock_order::LockMode::NoKeyUpdate,
+						None,
+						Query::select()
+							.columns(["tenant", "control"].map(Alias::new))
+							.from("task_executions")
+							.and_where(Expr::col("id").eq(Expr::value(run.id)))
+							.and_where(Expr::col("lease_owner").eq(Expr::value(worker)))
+							.to_owned(),
+						&["tenant", "control"],
+					)
+					.await?;
 				if let Some((tenant, control)) = leased
 					&& control == "ACTIVE"
 				{
@@ -7627,16 +7873,18 @@ impl Store {
 			(reason, _) => reason,
 		};
 		// Serialize with human control before deciding whether this worker won.
-		let active = crate::database::native::query_scalar::<String>(
-			&Query::select()
+		let active = crate::database::lock_order::scalar_one::<String>(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::TaskExecutions,
+			vec![crate::database::lock_order::LockKey::Uuid(run.id)],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			Query::select()
 				.column("control")
 				.from("task_executions")
 				.and_where(Expr::col("id").eq(Expr::value(run.id)))
-				.lock(reinhardt::query::LockType::NoKeyUpdate)
-				.lock_behavior(reinhardt::query::LockBehavior::Nowait)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
 		)
-		.scalar_one(&mut *tx)
 		.await? == "ACTIVE";
 		let (kind, event_kind) = pause;
 		// Patch only the worker's diagnostics. Control and input processing
@@ -7648,17 +7896,19 @@ impl Store {
 			),
 			None => Expr::col("pending").into(),
 		};
-		let changed = { let query_bind_1 = run.id; let query_bind_2 = worker; let query_bind_3 = serde_json::to_value(aidash_domain::run_state::CurrentWait::paused(reason))?; crate::database::native::query(&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("task_executions")).value_expr(reinhardt::query::Alias::new("pending"), pending).value_expr(reinhardt::query::Alias::new("control"), reinhardt::query::Expr::cust(
+		let changed = {
+			let query_bind_1 = run.id;
+			let query_bind_2 = worker;
+			let query_bind_3 =
+				serde_json::to_value(aidash_domain::run_state::CurrentWait::paused(reason))?;
+			crate::database::lock_order::execute_update_for_mode(tx.as_mut(), crate::database::lock_order::LockResource::TaskExecutions, vec![crate::database::lock_order::LockKey::Uuid(run.id)], crate::database::lock_order::LockMode::NoKeyUpdate, true, |update| { update.value_expr(reinhardt::query::Alias::new("pending"), pending).value_expr(reinhardt::query::Alias::new("control"), reinhardt::query::Expr::cust(
 						"CASE WHEN control = 'CANCELLED' THEN control ELSE 'PAUSED' END",
 					)).value_expr(reinhardt::query::Alias::new("control_revision"), reinhardt::query::Expr::cust("CASE WHEN control = 'ACTIVE' THEN control_revision + 1 ELSE control_revision END")).value_expr(reinhardt::query::Alias::new("control_source"), reinhardt::query::Expr::cust("CASE WHEN control = 'ACTIVE' THEN 'system' ELSE control_source END")).value_expr(reinhardt::query::Alias::new("causes"), SimpleExpr::CustomWithExpr("(CASE WHEN control = 'PAUSED' AND (causes->'current_wait'->>'kind') IS DISTINCT FROM 'identity_status' THEN causes ELSE jsonb_set(causes, '{current_wait}', ?::jsonb, true) END)".to_owned(), vec![Expr::value(query_bind_3.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("revision"), reinhardt::query::Expr::cust("revision + 1")).value_expr(reinhardt::query::Alias::new("updated_at"), reinhardt::query::Expr::cust("CURRENT_TIMESTAMP")).value_expr(reinhardt::query::Alias::new("lease_owner"), reinhardt::query::Expr::cust("NULL"))
 				.and_where(Expr::col("id").eq(Expr::value(query_bind_1)))
 				.and_where(Expr::col("lease_owner").eq(Expr::value(query_bind_2)))
-				.and_where(crate::apps::execution::models::RunLease::live("task_executions"))
-				.to_string(reinhardt::query::PostgresQueryBuilder))
-		.execute(&mut *tx)
-		.await? }
-		.rows_affected();
+				.and_where(crate::apps::execution::models::RunLease::live("task_executions")); })
+		.await?
+		};
 		if changed == 0 {
 			return Err(Error::Conflict("worker lease lost".into()));
 		}

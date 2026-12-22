@@ -25,7 +25,10 @@ use crate::{
 		},
 		workspaces::models::{DutyRecord, Message, Task, Thread},
 	},
-	database::native,
+	database::{
+		lock_order::{self, LockKey, LockMode, LockResource, NonBlocking},
+		native,
+	},
 };
 use aidash_domain::{
 	memory::{
@@ -45,8 +48,8 @@ use reinhardt::{
 		orm::{Model, execution::convert_values},
 	},
 	query::{
-		Alias, Condition, Expr, ExprTrait, LockBehavior, LockType, Order, PostgresQueryBuilder,
-		Query, QueryStatementBuilder,
+		Alias, Condition, Expr, ExprTrait, Order, PostgresQueryBuilder, Query,
+		QueryStatementBuilder,
 	},
 };
 use serde_json::json;
@@ -115,16 +118,31 @@ pub(crate) async fn active(
 		}
 		return Ok(vec![]);
 	}
+	let ids: BTreeSet<Uuid> = sections.keys().copied().collect();
+	if lock {
+		lock_order::late::query_all(
+			&mut **tx,
+			LockResource::MemoryAmendments,
+			ids.iter().copied().map(LockKey::Uuid).collect(),
+			LockMode::Update,
+			Query::select()
+				.column("id")
+				.from(Amendment::table_name())
+				.and_where(Expr::col("tenant").eq(doc.tenant.as_str()))
+				.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
+				.order_by("id", Order::Asc)
+				.to_owned(),
+			Some("id"),
+		)
+		.await?;
+	}
 	let rows = Amendment::objects()
 		.filter(Amendment::field_tenant().eq(&doc.tenant))
-		.filter(Amendment::field_id().is_in(sections.keys().copied().collect::<Vec<_>>()))
-		.order_by(&["id"]);
-	let rows = if lock {
-		rows.select_for_update().all_with_executor(&mut **tx).await
-	} else {
-		rows.all_with_executor(&mut **tx).await
-	}
-	.map_err(FrameworkError::from)?;
+		.filter(Amendment::field_id().is_in(ids.into_iter().collect::<Vec<_>>()))
+		.order_by(&["id"])
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(FrameworkError::from)?;
 	let found: Vec<_> = rows
 		.into_iter()
 		.filter(phase2::in_force)
@@ -595,17 +613,25 @@ impl Inputs {
 			.and_where(Expr::col("id").is_in(threads.iter().map(|id| Expr::value(*id))))
 			.and_where(Expr::col("deleted_at").is_null())
 			.order_by(Alias::new("id"), Order::Asc);
-		let mut held = live.clone();
+		let found: Vec<Uuid> = native::query_scalar(&live.to_string(PostgresQueryBuilder))
+			.scalar_all(&mut **tx)
+			.await?;
+		if found.len() != threads.len() {
+			return Err(Error::Forbidden);
+		}
 		// A deletion takes the full row lock. Ordinary updates of a Thread go on.
-		held.lock(LockType::KeyShare)
-			.lock_behavior(LockBehavior::SkipLocked);
-		for (query, missing) in [(live, Error::Forbidden), (held, busy())] {
-			let found: Vec<Uuid> = native::query_scalar(&query.to_string(PostgresQueryBuilder))
-				.scalar_all(&mut **tx)
-				.await?;
-			if found.len() != threads.len() {
-				return Err(missing);
-			}
+		let held = lock_order::locked_ids(
+			&mut **tx,
+			LockResource::Threads,
+			threads.iter().copied().map(LockKey::Uuid).collect(),
+			LockMode::KeyShare,
+			Some(NonBlocking::SkipLocked),
+			live,
+			"id",
+		)
+		.await?;
+		if held.len() != threads.len() {
+			return Err(busy());
 		}
 		match drives::hold_files(tx, tenant, &self.drive_entries).await? {
 			drives::Hold::Held => Ok(()),

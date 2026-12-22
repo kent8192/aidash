@@ -195,12 +195,31 @@ async fn state_statement_count_is_bounded_with_denied_provenance_and_human_reque
 					resume: aidash_domain::ResumeState::Ready(aidash_domain::ReadyState {}),
 				}));
 			let pending = aidash_domain::run_state::encode(&state, &Default::default()).unwrap();
-			sqlx::query("UPDATE task_executions SET phase = 'WAITING', pending = $1 WHERE id = $2")
-				.bind(pending)
-				.bind(run)
-				.execute(db)
+			let mut tx = f
+				.store
+				.pool
+				.begin(&aidash_application::tenancy::TEST_FIXTURE)
 				.await
 				.unwrap();
+			{
+				use reinhardt::query::{Alias, Expr, ExprTrait as _};
+				aidash_server::database::lock_order::execute_update_for_mode(
+					tx.as_mut(),
+					aidash_server::database::lock_order::LockResource::TaskExecutions,
+					vec![aidash_server::database::lock_order::LockKey::Uuid(run)],
+					aidash_server::database::lock_order::LockMode::Update,
+					true,
+					|update| {
+						update
+							.value(Alias::new("phase"), "WAITING")
+							.value(Alias::new("pending"), pending)
+							.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run)));
+					},
+				)
+				.await
+				.unwrap();
+			}
+			tx.commit().await.unwrap();
 		}
 		if index == 2 || index == 29 {
 			let (status, body) =
@@ -362,12 +381,31 @@ async fn state_statement_count_does_not_grow_with_runs_waiting_on_a_person(
 				resume: aidash_domain::ResumeState::Ready(aidash_domain::ReadyState {}),
 			}));
 		let pending = aidash_domain::run_state::encode(&state, &Default::default()).unwrap();
-		sqlx::query("UPDATE task_executions SET phase = 'WAITING', pending = $1 WHERE id = $2")
-			.bind(pending)
-			.bind(run)
-			.execute(db)
+		let mut tx = f
+			.store
+			.pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
 			.await
 			.unwrap();
+		{
+			use reinhardt::query::{Alias, Expr, ExprTrait as _};
+			aidash_server::database::lock_order::execute_update_for_mode(
+				tx.as_mut(),
+				aidash_server::database::lock_order::LockResource::TaskExecutions,
+				vec![aidash_server::database::lock_order::LockKey::Uuid(run)],
+				aidash_server::database::lock_order::LockMode::Update,
+				true,
+				|update| {
+					update
+						.value(Alias::new("phase"), "WAITING")
+						.value(Alias::new("pending"), pending)
+						.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run)));
+				},
+			)
+			.await
+			.unwrap();
+		}
+		tx.commit().await.unwrap();
 		if index == 2 || index == 29 {
 			let (status, body) =
 				common::request(&app, &token, "GET", "/api/state", Value::Null).await;

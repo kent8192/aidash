@@ -2787,14 +2787,19 @@ async fn deliver_pending_item_work_inner(
 					})
 					.collect::<Result<Vec<_>>>()?;
 			}
-			native::query(
-				&Query::update()
-					.table(Alias::new("task_executions"))
-					.value(Alias::new("context"), serde_json::to_value(&run.context)?)
-					.and_where(Expr::col("id").eq(Expr::value(run_id)))
-					.to_string(PostgresQueryBuilder),
+			let context = serde_json::to_value(&run.context)?;
+			crate::database::lock_order::execute_update_for_mode(
+				&mut **access.tx,
+				crate::database::lock_order::LockResource::TaskExecutions,
+				vec![crate::database::lock_order::LockKey::Uuid(run_id)],
+				crate::database::lock_order::LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value(Alias::new("context"), context)
+						.and_where(Expr::col("id").eq(Expr::value(run_id)));
+				},
 			)
-			.execute(&mut **access.tx)
 			.await?;
 		}
 
@@ -3007,7 +3012,12 @@ pub(super) async fn deliver_item_notice_in(
 	publisher: Option<Uuid>,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
-	let _receiver = RunInput::inbox_receiver(&mut **tx, run_id).await?;
+	// Lock AuthorizationThreads (1570) before publishing (AdvisoryRunInput 2035)
+	// and before `RunInput::team_message` locks RunInboxHeads (3500) (ADR 0256).
+	crate::apps::identity::models::AuthorizationRunRead::lock_source_in(
+		&mut **tx, run_id, thread_id,
+	)
+	.await?;
 	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
 	let message = Message::publish_message(
 		&mut **tx,
@@ -8315,11 +8325,30 @@ pub(super) async fn notify_run_caused(
 	key: String,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
-	let receiver = RunInput::inbox_receiver(&mut **tx, run_id).await?;
+	notify_run_if_open(store, tx, run_id, content, key, cause)
+		.await
+		.map(|_| ())
+}
+
+/// [`notify_run_caused`], reporting whether the Run's input ledger holds the
+/// notice. A Run that is ending receives nothing and answers `false`.
+async fn notify_run_if_open(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	run_id: Uuid,
+	content: &str,
+	key: String,
+	cause: Option<(i64, &str, Uuid)>,
+) -> Result<bool> {
+	let receiver = RunInput::read_run(&mut **tx, run_id).await?;
 	if crate::apps::execution::services::input_ledger::closing(&receiver) {
-		return Ok(());
+		return Ok(false);
 	}
 	let thread = notice_thread(&mut **tx, store.deployment.as_str(), &receiver).await?;
+	// Lock AuthorizationThreads (1570) before publishing (AdvisoryRunInput 2035)
+	// and before `RunInput::team_message` locks RunInboxHeads (3500) (ADR 0256).
+	crate::apps::identity::models::AuthorizationRunRead::lock_source_in(&mut **tx, run_id, thread)
+		.await?;
 	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
 	let message = Message::publish_message(
 		&mut **tx,
@@ -8350,7 +8379,7 @@ pub(super) async fn notify_run_caused(
 		&[("message".into(), message.id)],
 	)
 	.await?;
-	Ok(())
+	Ok(true)
 }
 
 /// [`notify_run_caused`] for a text that `producer` wrote. The receiver's
@@ -8364,7 +8393,7 @@ pub(super) async fn relay_run_text(
 	producer: Uuid,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
-	let receiver = RunInput::inbox_receiver(&mut **tx, run_id).await?;
+	let receiver = RunInput::read_run(&mut **tx, run_id).await?;
 	if crate::apps::execution::services::input_ledger::closing(&receiver) {
 		return Ok(());
 	}
@@ -8438,8 +8467,12 @@ pub(crate) async fn deliver_notice_in(
 	producer: Option<Uuid>,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
-	let receiver = RunInput::inbox_receiver(&mut *tx, run_id).await?;
+	let receiver = RunInput::read_run(&mut *tx, run_id).await?;
 	let thread = notice_thread(&mut *tx, store.deployment.as_str(), &receiver).await?;
+	// Lock AuthorizationThreads (1570) before publishing (AdvisoryRunInput 2035)
+	// and before `RunInput::team_message` locks RunInboxHeads (3500) (ADR 0256).
+	crate::apps::identity::models::AuthorizationRunRead::lock_source_in(&mut *tx, run_id, thread)
+		.await?;
 	let message = Message::publish_message(
 		&mut *tx,
 		NewMessage {
@@ -8696,10 +8729,18 @@ async fn during_pass<F: std::future::Future>(evaluating: bool, work: F) -> F::Ou
 	}
 }
 
-async fn pass_access(store: &Store, creator: &Run, evaluating: bool) -> Result<Option<Access>> {
+/// The authority of a pass that writes the Card `root`, whose head and Thread
+/// are already held.
+async fn pass_access(
+	store: &Store,
+	creator: &Run,
+	root: Uuid,
+	evaluating: bool,
+	deadline: Option<tokio::time::Instant>,
+) -> Result<Option<Access>> {
 	during_pass(
 		evaluating,
-		super::super::access_for_run(store, &creator.metadata(), true),
+		super::super::access_for_card_pass(store, &creator.metadata(), root, deadline),
 	)
 	.await
 }
@@ -8775,7 +8816,15 @@ async fn subnode_pass_once(
 		Err(Error::NotFound(_)) => return Ok(None),
 		Err(e) => return Err(e),
 	};
-	let Some(mut access) = pass_access(&f.store, &creator_run, evaluate_at.is_some()).await? else {
+	let Some(mut access) = pass_access(
+		&f.store,
+		&creator_run,
+		root_thread_id,
+		evaluate_at.is_some(),
+		None,
+	)
+	.await?
+	else {
 		return Ok(None);
 	};
 	// Scaling changes are counted only once the pass commits (#1455).
@@ -9029,6 +9078,7 @@ async fn drain_card_profile_wakes(
 	now: DateTime<Utc>,
 ) -> Result<()> {
 	use crate::apps::execution::models::subnode_journal::batch;
+	use external_agent_profiles::SeenWait;
 	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
 	let creator: Option<Uuid> = {
 		let mut tx = f.store.pool.begin(&scope).await?;
@@ -9058,8 +9108,8 @@ async fn drain_card_profile_wakes(
 		let waits =
 			external_agent_profiles::ready_waits_for_card(tx.as_mut(), tenant, root_thread_id)
 				.await?;
-		let ids: Vec<Uuid> = waits.into_iter().map(|w| w.id).collect();
-		external_agent_profiles::mark_waits_delivered(tx.as_mut(), tenant, &ids, now).await?;
+		let seen: Vec<SeenWait> = waits.iter().map(SeenWait::from).collect();
+		external_agent_profiles::mark_waits_delivered(tx.as_mut(), tenant, &seen, now).await?;
 		tx.commit().await?;
 		return Ok(());
 	};
@@ -9069,7 +9119,9 @@ async fn drain_card_profile_wakes(
 		Err(e) => return Err(e),
 	};
 	let should_dispatch = batch::retry!(async {
-		let Some(mut access) = pass_access(&f.store, &creator_run, true).await? else {
+		let Some(mut access) =
+			pass_access(&f.store, &creator_run, root_thread_id, true, None).await?
+		else {
 			return Ok(false);
 		};
 		let mut dispatch = false;
@@ -9082,11 +9134,11 @@ async fn drain_card_profile_wakes(
 					root_thread_id,
 				)
 				.await?;
-				let ids: Vec<Uuid> = waits.into_iter().map(|w| w.id).collect();
+				let seen: Vec<SeenWait> = waits.iter().map(SeenWait::from).collect();
 				external_agent_profiles::mark_waits_delivered(
 					&mut **access.tx,
 					tenant,
-					&ids,
+					&seen,
 					now,
 				)
 				.await?;
@@ -9105,11 +9157,12 @@ async fn drain_card_profile_wakes(
 			if waits.is_empty() {
 				return Ok(());
 			}
-			let mut delivered_ids = Vec::with_capacity(waits.len());
+			let mut delivered: Vec<SeenWait> = Vec::with_capacity(waits.len());
 			let mut changed = false;
 			for wait in waits {
+				let seen = SeenWait::from(&wait);
 				let Some(queue_name) = wait.queue_name.clone() else {
-					delivered_ids.push(wait.id);
+					delivered.push(seen);
 					continue;
 				};
 				let Some(resolution_json) = wait.resolution.as_ref().map(|r| &r.0) else {
@@ -9125,7 +9178,7 @@ async fn drain_card_profile_wakes(
 				)
 				.await?
 				else {
-					delivered_ids.push(wait.id);
+					delivered.push(seen);
 					continue;
 				};
 				let hold_generation = u64::try_from(wait.hold_generation.max(1)).unwrap_or(1);
@@ -9190,13 +9243,13 @@ async fn drain_card_profile_wakes(
 						| JournalRefusal::UnknownQueue
 						| JournalRefusal::UnknownItem,
 					) => {
-						delivered_ids.push(wait.id);
+						delivered.push(seen);
 					}
 					JournalChange::Refused(other) => {
 						tracing::debug!(card = %root_thread_id, wait = %wait.id, ?other, "ProfileHoldResolved deferred");
 					}
 					_ => {
-						delivered_ids.push(wait.id);
+						delivered.push(seen);
 						changed = true;
 						if released {
 							dispatch = true;
@@ -9256,7 +9309,7 @@ async fn drain_card_profile_wakes(
 			external_agent_profiles::mark_waits_delivered(
 				&mut **access.tx,
 				tenant,
-				&delivered_ids,
+				&delivered,
 				now,
 			)
 			.await?;

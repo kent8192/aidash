@@ -141,17 +141,27 @@ pub(crate) async fn write_hold(store: &Store, tenant: &str, task: Uuid) -> Resul
 /// operator may have expanded one above today's default.
 pub(crate) async fn pin_existing(store: &Store, policy: &PodCapacityPolicy) -> Result<()> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
-	let mut tx = store.pool.begin(&scope).await?;
 	let mut ceilings = std::collections::HashMap::new();
 	loop {
-		let rows = TaskLayer::objects()
-			.filter(TaskLayer::field_storage_ceiling_bytes().is_null())
-			.order_by(&["id"])
-			.limit(128)
-			.select_for_update()
-			.all_with_executor(&mut *tx)
-			.await
-			.map_err(DbError::from)?;
+		// One transaction per batch: a second read of the table would ask again
+		// for rows this one still holds, and a batch keeps its result alone.
+		let mut tx = store.pool.begin(&scope).await?;
+		let rows: Vec<TaskLayer> = crate::database::lock_order::queries::query_all_models(
+			&mut *tx,
+			crate::database::lock_order::LockResource::ExecutionTaskLayers,
+			vec![crate::database::lock_order::LockKey::All],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			reinhardt::query::Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(reinhardt::query::Alias::new(TaskLayer::table_name()))
+				.and_where(reinhardt::query::Expr::col("storage_ceiling_bytes").is_null())
+				.order_by("id", reinhardt::query::Order::Asc)
+				.limit(128)
+				.to_owned(),
+			Some("id"),
+		)
+		.await?;
 		if rows.is_empty() {
 			tx.commit().await?;
 			return Ok(());
@@ -178,6 +188,7 @@ pub(crate) async fn pin_existing(store: &Store, policy: &PodCapacityPolicy) -> R
 				.await
 				.map_err(DbError::from)?;
 		}
+		tx.commit().await?;
 	}
 }
 
@@ -257,23 +268,25 @@ async fn history(
 	space: Uuid,
 	key: &str,
 ) -> Result<Option<(TaskLayer, History)>> {
-	let required = TaskLayer::objects()
-		.filter(TaskLayer::field_scratch_space_id().eq(space))
-		.filter(TaskLayer::field_history_key().eq(Some(key.to_owned())))
-		.filter(TaskLayer::field_storage_history().is_not_null())
-		.limit(1);
-	let Some(layer) = if crate::database::sweep::active() {
-		required
-			.select_for_update()
-			.nowait()
-			.all_with_executor(tx)
-			.await
-	} else {
-		// lock-wait: foreground placement reads its sizing history under the Space lock.
-		let locked = required.select_for_update();
-		locked.all_with_executor(tx).await
-	}
-	.map_err(DbError::from)?
+	let Some(layer) = crate::database::lock_order::queries::query_all_models::<TaskLayer>(
+		tx,
+		crate::database::lock_order::LockResource::ExecutionTaskLayers,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		crate::database::sweep::active()
+			.then_some(crate::database::lock_order::NonBlocking::Nowait),
+		reinhardt::query::Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(reinhardt::query::Alias::new(TaskLayer::table_name()))
+			.and_where(reinhardt::query::Expr::col("scratch_space_id").eq(Expr::value(space)))
+			.and_where(reinhardt::query::Expr::col("history_key").eq(key.to_owned()))
+			.and_where(reinhardt::query::Expr::col("storage_history").is_not_null())
+			.order_by("id", reinhardt::query::Order::Asc)
+			.limit(1)
+			.to_owned(),
+		Some("id"),
+	)
+	.await?
 	.pop() else {
 		return Ok(None);
 	};

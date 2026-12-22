@@ -56,6 +56,7 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	let cell_uncertain = Arc::new(AtomicBool::new(false));
 	let uncertain = cell_uncertain.clone();
 	let driver = c.f.store.pool.fixture_driver().clone();
+	let pool = c.f.store.pool.clone();
 	let run_id = run.id;
 	let profile = (*c.f.store.capabilities.0).clone();
 	let health = runner_health(&profile);
@@ -102,6 +103,7 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		};
 		let change = path.ends_with("/query") && change.swap(false, Ordering::SeqCst);
 		let driver = driver.clone();
+		let pool = pool.clone();
 		let terminal_stops = observed_stops.clone();
 		async move {
 			if response["status"] == "cancelling" && body.get("chunk").is_none() {
@@ -113,21 +115,40 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 			if path.starts_with("/v1/sessions/") || path.ends_with("/cancel") || path.ends_with("/ack") {
 				// An independent writer must be able to take both locks before
 				// the Runner answers, even during reclamation.
-				use reinhardt::query::{LockBehavior, LockType};
-				for (table, filter) in [
-					("task_executions", Expr::col("id").eq(Expr::value(run_id))),
-					("core_records", Expr::col("kind").eq("journal_session")),
+				use aidash_server::database::lock_order::{
+					LockKey, LockMode, LockResource, NonBlocking, scalar_one,
+				};
+				let mut probe = pool.begin(&TEST_FIXTURE).await.unwrap();
+				for (resource, key, table, filter) in [
+					(
+						LockResource::TaskExecutions,
+						LockKey::Uuid(run_id),
+						"task_executions",
+						Expr::col("id").eq(Expr::value(run_id)),
+					),
+					(
+						LockResource::CoreRecords,
+						LockKey::All,
+						"core_records",
+						Expr::col("kind").eq("journal_session"),
+					),
 				] {
-					let query = Query::select()
-						.column(Alias::new("id"))
-						.from(Alias::new(table))
-						.and_where(filter)
-						.lock(LockType::Update)
-						.lock_behavior(LockBehavior::Nowait)
-						.to_string(PostgresQueryBuilder);
-					sqlx::query(&query).fetch_one(&driver).await
-						.unwrap_or_else(|error| panic!("{table} locked during {path}: {error}"));
+					scalar_one::<Uuid>(
+						&mut *probe,
+						resource,
+						vec![key],
+						LockMode::Update,
+						Some(NonBlocking::Nowait),
+						Query::select()
+							.column(Alias::new("id"))
+							.from(Alias::new(table))
+							.and_where(filter)
+							.to_owned(),
+					)
+					.await
+					.unwrap_or_else(|error| panic!("{table} locked during {path}: {error}"));
 				}
+				probe.rollback().await.unwrap();
 			}
 			if path.ends_with("/stop") {
 				let phase: String = sqlx::query_scalar(&Query::select()
@@ -594,16 +615,22 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	};
-	sqlx::query(
-		&Query::update()
-			.table(Alias::new("task_executions"))
-			.value(Alias::new("phase"), "COMPLETED")
-			.and_where(Expr::col("id").eq(Expr::value(run.id)))
-			.to_string(PostgresQueryBuilder),
+	let mut tx = c.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		&mut *tx,
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(run.id)],
+		aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+		true,
+		|update| {
+			update
+				.value(Alias::new("phase"), "COMPLETED")
+				.and_where(Expr::col("id").eq(Expr::value(run.id)));
+		},
 	)
-	.execute(c.f.store.pool.fixture_driver())
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
 	loop {
 		let count: i64 = sqlx::query_scalar(

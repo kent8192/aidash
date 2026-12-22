@@ -1,11 +1,11 @@
 //! Fenced execution completion on a caller-owned native transaction.
 use super::Run;
 use crate::apps::execution::repositories::settlement::terminal;
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::{Error, Result};
-use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::backends::TransactionExecutor;
-use reinhardt::db::orm::Model;
-use reinhardt::query::{Alias, Expr, ExprTrait, Query};
+use reinhardt::db::orm::{Model, QueryRow};
+use reinhardt::query::{Alias, ColumnRef, Expr, ExprTrait, Query};
 use uuid::Uuid;
 
 impl Run {
@@ -13,14 +13,23 @@ impl Run {
 		tx: &mut dyn TransactionExecutor,
 		id: Uuid,
 	) -> Result<(Self, bool)> {
-		let run = Self::objects()
-			.filter(Self::field_id().eq(id))
-			.select_for_update()
-			.all_with_executor(tx)
-			.await
-			.map_err(FrameworkError::from)?
-			.pop()
-			.ok_or_else(|| Error::Conflict("run unavailable".into()))?;
+		let mut query = Query::select();
+		query
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new(Self::table_name()))
+			.and_where(Expr::col("id").eq(Expr::value(id)));
+		let row = lock_order::query_optional(
+			tx,
+			LockResource::TaskExecutions,
+			vec![LockKey::Uuid(id)],
+			LockMode::Update,
+			None,
+			query,
+			None,
+		)
+		.await?
+		.ok_or_else(|| Error::Conflict("run unavailable".into()))?;
+		let run: Self = serde_json::from_value(QueryRow::from_backend_row(row.into_inner()).data)?;
 		// Treat an in-flight renewal as leased. A successful quiescence
 		// check holds the expired clock until FinishRun commits.
 		let leased = !super::RunLease::lock_quiescent(tx, id).await?;
@@ -35,7 +44,6 @@ impl Run {
 		}
 		let mut update = Query::update();
 		update
-			.table(Alias::new(Self::table_name()))
 			.value_expr(
 				Alias::new("pending"),
 				Expr::value(crate::domain::run_state::encode(

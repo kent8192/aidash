@@ -1,6 +1,7 @@
 //! Lease and acknowledge durable events through the native ORM.
 use super::{Event, Inbox};
 use crate::Result;
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking};
 use crate::database::native::Pool;
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use chrono::{DateTime, Duration, Utc};
@@ -10,7 +11,8 @@ use reinhardt::db::orm::execution::convert_values;
 use reinhardt::db::orm::query::FieldAssignment;
 use reinhardt::db::orm::{AtomicTransaction, Model};
 use reinhardt::query::{
-	Alias, Expr, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, ColumnRef, Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder,
 };
 use uuid::Uuid;
 
@@ -31,16 +33,35 @@ impl Event {
 	pub(crate) async fn claim_outbox(pool: &Pool) -> Result<Vec<Self>> {
 		pool.atomic(&OUTBOX, async |tx| {
 			let now = database_time(tx).await?;
-			let mut events = Self::objects()
-				.filter(Self::field_published_at().is_null())
-				.filter(Self::field_next_attempt_at().lte(now))
-				.order_by(&["next_attempt_at", "sequence"])
-				.limit(100)
-				.select_for_update()
-				.skip_locked()
-				.all_with_executor(tx)
-				.await
-				.map_err(FrameworkError::from)?;
+			let mut query = Query::select();
+			query
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new(Self::table_name()))
+				.and_where(Expr::col("published_at").is_null())
+				.and_where(Expr::col("next_attempt_at").lte(Expr::value(now)))
+				.order_by(Alias::new("next_attempt_at"), Order::Asc)
+				.order_by(Alias::new("sequence"), Order::Asc)
+				.limit(100);
+			let rows = lock_order::query_all(
+				tx,
+				LockResource::Events,
+				vec![LockKey::All],
+				LockMode::Update,
+				Some(NonBlocking::SkipLocked),
+				query,
+				None,
+				None,
+			)
+			.await?;
+			let mut events: Vec<Self> = rows
+				.into_iter()
+				.map(|row| {
+					serde_json::from_value(
+						reinhardt::db::orm::QueryRow::from_backend_row(row.into_inner()).data,
+					)
+					.map_err(Into::into)
+				})
+				.collect::<crate::Result<_>>()?;
 			if !events.is_empty() {
 				let retry_at = now + Duration::seconds(30);
 				Self::objects()

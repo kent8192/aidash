@@ -15,23 +15,40 @@ use reinhardt::db::orm::execution::convert_values;
 use reinhardt::db::orm::query::FieldAssignment;
 use reinhardt::db::orm::{AtomicTransaction, Model, OrmExecutor, QueryRow};
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, IntoIden, JoinType, LockType, OnConflict,
-	PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr, TableRef,
+	Alias, Condition, Expr, ExprTrait, JoinType, OnConflict, PostgresQueryBuilder, Query,
+	QueryStatementBuilder, SimpleExpr, TableRef,
 };
 use std::{result::Result as StdResult, time::Instant};
 use uuid::Uuid;
 
+fn state_lock_key(state: &[u8]) -> String {
+	use std::fmt::Write as _;
+	let mut key = String::with_capacity(state.len() * 2);
+	for byte in state {
+		let _ = write!(&mut key, "{byte:02x}");
+	}
+	key
+}
+
 impl DashboardLoginTransaction {
 	pub(crate) async fn consume_bound(db: &Pool, state: Vec<u8>, browser: Vec<u8>) -> Result<Self> {
 		db.atomic(&TenancyScope::NoTenant, async |tx| {
-			let row = Self::objects()
-				.filter(Self::field_state_hash().eq(super::byte_key::ByteKey(state)))
-				.select_for_update()
-				.all_with_executor(tx)
-				.await
-				.map_err(FrameworkError::from)?
-				.pop()
-				.ok_or(Error::Unauthorized)?;
+			let row = crate::database::lock_order::queries::query_optional_model::<Self>(
+				tx,
+				crate::database::lock_order::LockResource::DashboardLoginTransactions,
+				vec![crate::database::lock_order::LockKey::Text(state_lock_key(
+					&state,
+				))],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				Query::select()
+					.column(reinhardt::query::ColumnRef::Asterisk)
+					.from(Alias::new(Self::table_name()))
+					.and_where(Expr::col("state_hash").eq(Expr::value(state)))
+					.to_owned(),
+			)
+			.await?
+			.ok_or(Error::Unauthorized)?;
 			if row.browser_hash != browser
 				|| row.expires_at <= database_time(tx).await?
 				|| row.issuer.is_none()
@@ -50,13 +67,13 @@ impl DashboardLoginTransaction {
 	pub(crate) async fn reserve(&self, db: &Pool) -> Result<()> {
 		db.atomic(&TenancyScope::NoTenant, async |tx| {
 			// Keep capacity admission short; discovery happens after commit.
-			let (sql, values) = Query::select()
-				.expr(SimpleExpr::FunctionCall(
-					Alias::new("pg_advisory_xact_lock").into_iden(),
-					vec![Expr::value(71_003_204_i64).into()],
-				))
-				.build(PostgresQueryBuilder);
-			TransactionExecutor::execute(tx, &sql, convert_values(values)).await?;
+			crate::database::lock_order::advisory_xact(
+				tx,
+				crate::database::lock_order::LockResource::AdvisoryDashboardAuthentication,
+				crate::database::lock_order::LockKey::Int(71_003_204),
+				vec![Expr::value(71_003_204_i64).into()],
+			)
+			.await?;
 			let now = database_time(tx).await?;
 			Self::objects()
 				.filter(Self::field_expires_at().lte(now))
@@ -86,14 +103,22 @@ impl DashboardLoginTransaction {
 
 	pub(crate) async fn consume(db: &Pool, state: Vec<u8>) -> Result<Self> {
 		db.atomic(&TenancyScope::NoTenant, async |tx| {
-			let row = Self::objects()
-				.filter(Self::field_state_hash().eq(super::byte_key::ByteKey(state)))
-				.select_for_update()
-				.all_with_executor(tx)
-				.await
-				.map_err(FrameworkError::from)?
-				.pop()
-				.ok_or(Error::Unauthorized)?;
+			let row = crate::database::lock_order::queries::query_optional_model::<Self>(
+				tx,
+				crate::database::lock_order::LockResource::DashboardLoginTransactions,
+				vec![crate::database::lock_order::LockKey::Text(state_lock_key(
+					&state,
+				))],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				Query::select()
+					.column(reinhardt::query::ColumnRef::Asterisk)
+					.from(Alias::new(Self::table_name()))
+					.and_where(Expr::col("state_hash").eq(Expr::value(state)))
+					.to_owned(),
+			)
+			.await?
+			.ok_or(Error::Unauthorized)?;
 			Self::objects()
 				.filter(Self::field_state_hash().eq(row.state_hash.clone()))
 				.delete_with_conn(tx)
@@ -112,20 +137,28 @@ impl DashboardIdentity {
 		tx: &mut AtomicTransaction,
 		filter: SimpleExpr,
 	) -> Result<Option<Self>> {
-		let (sql, values) = Query::select()
+		let query = Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new(Self::table_name()))
 			.and_where(filter)
-			.lock(LockType::NoKeyUpdate)
-			.build(PostgresQueryBuilder);
+			.to_owned();
 		let lock_started = Instant::now();
-		let row = TransactionExecutor::fetch_optional(tx, &sql, convert_values(values)).await?;
+		let row = crate::database::lock_order::query_optional(
+			tx,
+			crate::database::lock_order::LockResource::DashboardIdentities,
+			vec![crate::database::lock_order::LockKey::All],
+			crate::database::lock_order::LockMode::NoKeyUpdate,
+			None,
+			query,
+			None,
+		)
+		.await?;
 		tracing::debug!(
 			wait_ms = lock_started.elapsed().as_millis() as u64,
 			"dashboard identity sign-in write lock acquired"
 		);
 		let Some(row) = row else { return Ok(None) };
-		let id = row.get::<Uuid>("id").map_err(FrameworkError::from)?;
+		let id = row.try_get::<Uuid>("id")?;
 		Ok(Some(Self::find(tx, id).await?))
 	}
 
@@ -283,13 +316,19 @@ impl DashboardIdentity {
 		checked_at: Option<DateTime<Utc>>,
 	) -> Result<bool> {
 		db.atomic(&TenancyScope::NoTenant, async |tx| {
-			let row = Self::objects()
-				.filter(Self::field_id().eq(id))
-				.select_for_update()
-				.all_with_executor(tx)
-				.await
-				.map_err(FrameworkError::from)?
-				.pop();
+			let row = crate::database::lock_order::queries::query_optional_model::<Self>(
+				tx,
+				crate::database::lock_order::LockResource::DashboardIdentities,
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				Query::select()
+					.column(reinhardt::query::ColumnRef::Asterisk)
+					.from(Alias::new(Self::table_name()))
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.to_owned(),
+			)
+			.await?;
 			let Some(row) = row else {
 				return Ok(false);
 			};
@@ -423,17 +462,23 @@ impl DashboardSession {
 		db.atomic(&TenancyScope::NoTenant, async |tx| {
 			// Session creation does not change identity state. Share the row with
 			// existing requests, while still serializing with disable and logout-all.
-			let (sql, values) = Query::select()
-				.columns(["disabled_at", "valid_since"].map(Alias::new))
-				.from(Alias::new(DashboardIdentity::table_name()))
-				.and_where(Expr::col("id").eq(Expr::value(identity)))
-				.lock(LockType::Share)
-				.build(PostgresQueryBuilder);
 			let lock_started = Instant::now();
-			let identity_row =
-				TransactionExecutor::fetch_optional(tx, &sql, convert_values(values))
-					.await?
-					.ok_or(Error::Forbidden)?;
+			let identity_row = crate::database::lock_order::query_optional(
+				tx,
+				crate::database::lock_order::LockResource::DashboardIdentities,
+				vec![crate::database::lock_order::LockKey::Uuid(identity)],
+				crate::database::lock_order::LockMode::Share,
+				None,
+				Query::select()
+					.columns(["disabled_at", "valid_since"].map(Alias::new))
+					.from(Alias::new(DashboardIdentity::table_name()))
+					.and_where(Expr::col("id").eq(Expr::value(identity)))
+					.to_owned(),
+				None,
+			)
+			.await?
+			.ok_or(Error::Forbidden)?
+			.into_inner();
 			tracing::debug!(
 				wait_ms = lock_started.elapsed().as_millis() as u64,
 				"dashboard identity session lock acquired"
@@ -479,13 +524,19 @@ impl DashboardSession {
 	pub(crate) async fn revoke(db: &Pool, id: Uuid, all_for_identity: bool) -> Result<()> {
 		db.atomic(&TenancyScope::NoTenant, async |tx| {
 			if all_for_identity {
-				let (sql, values) = Query::select()
-					.column(Alias::new("id"))
-					.from(Alias::new("dashboard_identities"))
-					.and_where(Expr::col("id").eq(Expr::value(id)))
-					.lock(LockType::Update)
-					.build(PostgresQueryBuilder);
-				TransactionExecutor::fetch_one(tx, &sql, convert_values(values)).await?;
+				crate::database::lock_order::query_one(
+					tx,
+					crate::database::lock_order::LockResource::DashboardIdentities,
+					vec![crate::database::lock_order::LockKey::Uuid(id)],
+					crate::database::lock_order::LockMode::Update,
+					None,
+					Query::select()
+						.column(Alias::new("id"))
+						.from(Alias::new("dashboard_identities"))
+						.and_where(Expr::col("id").eq(Expr::value(id)))
+						.to_owned(),
+				)
+				.await?;
 			}
 			let now = database_time(tx).await?;
 			let mut rows = Self::objects().filter(Self::field_revoked_at().is_null());
@@ -528,15 +579,21 @@ impl DashboardSession {
 						.mul(Expr::cust("interval '1 second'")),
 				)),
 			)
-			.lock(LockType::Share)
 			.to_owned();
 		if let Some(expires) = access_expires_at {
 			current.and_where(Expr::value(expires).gt(Expr::cust("clock_timestamp()")));
 		}
-		let (sql, values) = current.build(PostgresQueryBuilder);
-		if TransactionExecutor::fetch_optional(tx, &sql, convert_values(values))
-			.await?
-			.is_none()
+		if crate::database::lock_order::query_optional(
+			tx,
+			crate::database::lock_order::LockResource::DashboardSessions,
+			vec![crate::database::lock_order::LockKey::Uuid(id)],
+			crate::database::lock_order::LockMode::Share,
+			None,
+			current,
+			None,
+		)
+		.await?
+		.is_none()
 		{
 			return Err(Error::Unauthorized);
 		}
@@ -610,10 +667,18 @@ impl DashboardLogoutToken {
 				identities.and_where(Expr::col("id").in_subquery(sessions));
 			}
 			let mut lock = identities.clone();
-			lock.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
-				.lock(LockType::Update);
-			let (sql, values) = lock.build(PostgresQueryBuilder);
-			TransactionExecutor::fetch_all(tx, &sql, convert_values(values)).await?;
+			lock.order_by(Alias::new("id"), reinhardt::query::Order::Asc);
+			crate::database::lock_order::query_all(
+				tx,
+				crate::database::lock_order::LockResource::DashboardIdentities,
+				vec![crate::database::lock_order::LockKey::All],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				lock,
+				None,
+				Some("id"),
+			)
+			.await?;
 			let mut update = Query::update();
 			update
 				.table(Alias::new(DashboardSession::table_name()))

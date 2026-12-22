@@ -14,7 +14,10 @@ use crate::{
 		MemoryDocument, MemoryDocumentVersion, MemoryRevocationFence, MemorySharingGrant,
 		MemorySource,
 	},
-	database::native::{self, Transaction as Tx},
+	database::{
+		lock_order,
+		native::{self, Transaction as Tx},
+	},
 };
 use aidash_domain::{
 	Run,
@@ -37,7 +40,7 @@ use reinhardt::{
 	core::exception::Error as FrameworkError,
 	db::{associations::ForeignKeyField, orm::Model},
 	query::{
-		Alias, BinOper, ColumnRef, Expr, ExprTrait, LockType, Order, PostgresQueryBuilder, Query,
+		Alias, BinOper, ColumnRef, Expr, ExprTrait, Order, PostgresQueryBuilder, Query,
 		QueryStatementBuilder, types::PgBinOper,
 	},
 };
@@ -196,8 +199,12 @@ pub(crate) async fn load_source_context(
 	if !matches!(run.state, RunState::Completed(_)) {
 		thread_blocks.insert(PromotionBlockReason::NotCompleted);
 	}
-	let thread_row = native::query(
-		&Query::select()
+	let thread_row = lock_order::late::query_optional(
+		&mut **tx,
+		lock_order::LockResource::Threads,
+		vec![lock_order::LockKey::Uuid(thread_id)],
+		lock_order::LockMode::Share,
+		Query::select()
 			.columns([
 				"created_by",
 				"node_readable",
@@ -210,10 +217,8 @@ pub(crate) async fn load_source_context(
 			.and_where(Expr::col("tenant").eq(tenant))
 			.and_where(Expr::col("id").eq(Expr::value(thread_id)))
 			.and_where(Expr::col("deleted_at").is_null())
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_optional(&mut **tx)
 	.await?
 	.ok_or_else(|| Error::NotFound("thread not found".into()))?;
 	let node_name: String = thread_row.try_get("node")?;
@@ -415,17 +420,19 @@ async fn check_provenance_source(
 	prov: &ProvenanceRef,
 ) -> Result<(bool, bool, bool)> {
 	// Returns (has_restricted, has_unavailable, exceeds_target_scope).
-	let row = native::query(
-		&Query::select()
+	let row = lock_order::late::query_optional(
+		&mut **tx,
+		lock_order::LockResource::MemorySources,
+		vec![lock_order::LockKey::Uuid(prov.source_id)],
+		lock_order::LockMode::Share,
+		Query::select()
 			.columns(["do_not_relearn", "status", "metadata"])
 			.from("memory_sources")
 			.and_where(Expr::col("tenant").eq(tenant))
 			.and_where(Expr::col("id").eq(Expr::value(prov.source_id)))
 			.and_where(Expr::col("source_revision").eq(prov.source_revision))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_optional(&mut **tx)
 	.await?;
 	let Some(row) = row else {
 		return Ok((false, true, false));
@@ -438,18 +445,20 @@ async fn check_provenance_source(
 	let mut unavailable = do_not_relearn || status == "revoked";
 	let mut exceeds = false;
 	if let Some(grant_id) = prov.grant_id {
-		let grant = native::query(
-			&Query::select()
+		let grant = lock_order::late::query_optional(
+			&mut **tx,
+			lock_order::LockResource::MemorySharingGrants,
+			vec![lock_order::LockKey::Uuid(grant_id)],
+			lock_order::LockMode::Share,
+			Query::select()
 				.columns(["scope_kind", "node", "revoked_at"])
 				.from("memory_sharing_grants")
 				.and_where(Expr::col("tenant").eq(tenant))
 				.and_where(Expr::col("id").eq(Expr::value(grant_id)))
 				.and_where(Expr::col("source_id").eq(Expr::value(prov.source_id)))
 				.and_where(Expr::col("source_revision").eq(prov.source_revision))
-				.lock(LockType::Share)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
 		)
-		.fetch_optional(&mut **tx)
 		.await?;
 		match grant {
 			None => unavailable = true,
@@ -718,16 +727,18 @@ pub(crate) async fn inspect_run_dependencies(
 					serde_json::from_value(row.try_get::<Value>("scope")?)?;
 				let provs: Vec<ProvenanceRef> =
 					serde_json::from_value(row.try_get::<Value>("provenance")?)?;
-				let doc_row = native::query(
-					&Query::select()
+				let doc_row = lock_order::late::query_optional(
+					&mut **tx,
+					lock_order::LockResource::MemoryDocuments,
+					vec![lock_order::LockKey::Uuid(doc_id)],
+					lock_order::LockMode::Share,
+					Query::select()
 						.columns(["revoked", "metadata"])
 						.from("memory_documents")
 						.and_where(Expr::col("tenant").eq(tenant))
 						.and_where(Expr::col("id").eq(Expr::value(doc_id)))
-						.lock(LockType::Share)
-						.to_string(PostgresQueryBuilder),
+						.to_owned(),
 				)
-				.fetch_optional(&mut **tx)
 				.await?;
 				let (mut has_restricted, mut has_unavailable) = match doc_row {
 					None => (false, true),
@@ -1274,8 +1285,12 @@ pub(crate) async fn load_grant_for_update(
 	// Readers of shared text and withdrawals lock the source before its grants.
 	// Take the source first here too, or an Unshare and a read of the same
 	// document can wait for each other. A grant never moves to another source.
-	native::query(
-		&Query::select()
+	lock_order::late::query_all(
+		&mut **tx,
+		lock_order::LockResource::MemorySources,
+		vec![lock_order::LockKey::All],
+		lock_order::LockMode::NoKeyUpdate,
+		Query::select()
 			.column("id")
 			.from("memory_sources")
 			.and_where(Expr::col("tenant").eq(tenant))
@@ -1289,10 +1304,9 @@ pub(crate) async fn load_grant_for_update(
 						.to_owned(),
 				),
 			)
-			.lock(LockType::NoKeyUpdate)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
+		Some("id"),
 	)
-	.fetch_optional(&mut **tx)
 	.await?;
 	fences::hold_exclusively(tx, tenant, "memory_sharing_grants", grant_id).await?;
 	MemorySharingGrant::objects()

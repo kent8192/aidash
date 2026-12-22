@@ -13,7 +13,7 @@ use aidash_domain::{
 };
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use reinhardt::query::{Alias, Expr, ExprTrait, LockType, Order};
+use reinhardt::query::{Alias, Expr, ExprTrait, Order};
 use reinhardt::{Path, Query, Request, Response, get, http::ViewResult, post};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -567,19 +567,38 @@ async fn move_drive(
 		.and_where(db::col("node").eq(Expr::value(source.as_str())))
 		.and_where(db::col("restored_at").is_null())
 		.and_where(db::col("purged_at").is_null())
-		.lock(LockType::Update)
 		.to_owned();
-	let deletion = db::rows::<NodeDeletion>(access.tx.as_mut(), &deletion)
-		.await?
-		.pop()
-		.ok_or_else(|| Error::Conflict("Drive move requires an open Node deletion".into()))?;
+	let deletion = crate::database::lock_order::queries::query_optional_model::<NodeDeletion>(
+		access.tx.as_mut(),
+		crate::database::lock_order::LockResource::NodeDeletions,
+		vec![crate::database::lock_order::LockKey::Text(format!(
+			"{tenant}:{source}"
+		))],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		deletion,
+	)
+	.await?
+	.ok_or_else(|| Error::Conflict("Drive move requires an open Node deletion".into()))?;
 	if deletion.purge_step.is_some() || deletion.purge_after <= Utc::now() {
 		return Err(Error::Conflict(
 			"the Node deletion grace period has ended".into(),
 		));
 	}
-	let incoming = db::by_node(access.tx.as_mut(), &tenant, source, true).await?;
-	let current = db::by_node(access.tx.as_mut(), &tenant, destination, true).await?;
+	let (drive_id, other_id) = {
+		let source_drive = db::by_node(access.tx.as_mut(), &tenant, source, false).await?;
+		let dest_drive = db::by_node(access.tx.as_mut(), &tenant, destination, false).await?;
+		(source_drive.id, dest_drive.id)
+	};
+	access
+		.tx
+		.lock_scope()
+		.lock::<crate::database::lock_order::Drives, crate::database::lock_order::Update>(
+			crate::database::lock_order::SortedIds::new([drive_id, other_id]),
+		)
+		.await?;
+	let incoming = db::by_node(access.tx.as_mut(), &tenant, source, false).await?;
+	let current = db::by_node(access.tx.as_mut(), &tenant, destination, false).await?;
 	if current.head != 0 {
 		return Err(Error::Conflict(
 			"destination Node Drive already contains work".into(),

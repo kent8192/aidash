@@ -6,7 +6,7 @@ use aidash_domain::memory::{Retention, Unit};
 use chrono::{Duration, Utc};
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait, LockType, OnConflict, Order, PostgresQueryBuilder, Query,
+	Alias, ColumnRef, Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder,
 };
 mod dependencies;
@@ -133,18 +133,30 @@ pub(crate) async fn sweep(store: &Store) -> Result<usize> {
 			.await?
 			.ok_or(Error::Forbidden)?;
 			repository::lock_thread(&mut lease, thread, true).await?;
-			let unit = units::load(&mut lease, id, false)
+			// The bank settings (2650) and the bank (2660), then every Unit and
+			// gate this purge writes (2800 to 2865), then its job (2980).
+			repository::claim_bank_by_id(&mut lease, bank).await?;
+			let settings = super::bank_settings::get_by_id(&mut lease, bank)
 				.await?
 				.ok_or(Error::Forbidden)?;
-			let job = native::query(
-				&Query::select()
-					.column(ColumnRef::Asterisk)
-					.from(Alias::new("memory_purge_jobs"))
-					.and_where(Expr::col("unit_id").eq(Expr::value(id)))
-					.lock(LockType::Update)
-					.to_string(PostgresQueryBuilder),
+			let unit = units::load(&mut lease, id, true)
+				.await?
+				.ok_or(Error::Forbidden)?;
+			// A person's deletion copied the quote into marks and notices.
+			let copies = super::deletion_marks::hold_copies(&mut lease, id).await?;
+			let mut job_query = Query::select();
+			job_query
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new("memory_purge_jobs"))
+				.and_where(Expr::col("unit_id").eq(Expr::value(id)));
+			let job = crate::database::lock_order::query_one(
+				lease.tx().as_mut(),
+				crate::database::lock_order::LockResource::MemoryPurgeJobs,
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				job_query,
 			)
-			.fetch_one(&mut **lease.tx())
 			.await?;
 			if job.try_get::<String>("state")? != "pending"
 				|| job.try_get::<i32>("attempts")? != attempts
@@ -154,9 +166,6 @@ pub(crate) async fn sweep(store: &Store) -> Result<usize> {
 			if !unit.deleted || job.try_get::<i64>("revision")? != unit.revision {
 				return Err(Error::Conflict("purge deletion fence changed".into()));
 			}
-			let settings = super::bank_settings::get(&mut lease, &unit.bank)
-				.await?
-				.ok_or(Error::Forbidden)?;
 			let policy = crate::semantic::native_memory::policy(
 				&mut lease,
 				&unit.bank.tenant,
@@ -164,8 +173,7 @@ pub(crate) async fn sweep(store: &Store) -> Result<usize> {
 			)
 			.await?;
 			max_retries = Some(policy.bounds.max_retries);
-			// A person's deletion copied the quote into marks and notices.
-			super::deletion_marks::redact(&mut lease, id).await?;
+			super::deletion_marks::redact(&mut lease, id, copies).await?;
 			native::query(
 				&Query::delete()
 					.from_table(Alias::new("memory_unit_retention"))

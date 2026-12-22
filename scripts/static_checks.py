@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|outside-tx-roots|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|forbidden-reasons|terminal-writes|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers|registry-policies] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-order|lock-waits|runtime-table-dml|transaction-ownership|outside-tx-roots|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|runner-proof-boundary|shared-manifests|runner-docker-manifests|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|blocking-io|flattened-errors|forbidden-reasons|terminal-writes|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers|registry-policies] [--root DIR]
 """
 
 import argparse
@@ -3633,6 +3633,293 @@ def check_transient_retries(root):
     return errors
 
 
+# ADR 0256. Count occurrences, not files. A second identical acquisition in
+# an existing repository is a new lock site. Delete entries as callers migrate.
+CORE_TABLES = (
+    r"card_heads|subnodes|threads|tasks|task_executions|memory_banks|"
+    r"memory_bank_settings|memory_participants|memory_units|run_inbox_heads"
+)
+CORE_MODELS = (
+    r"CardHead|Subnode(?:Record)?|Thread(?:Record)?|Task(?:Record)?|Run(?:Record)?|"
+    r"MemoryBank(?:Settings)?|MemoryParticipant|MemoryUnit|RunInbox"
+)
+ORM_WRITE = (
+    r"::(?:objects\(\)[^;]*?\.)?"
+    r"(?:update(?:_fields)?|delete|create|bulk_create|insert|save|upsert)(?:_with_conn)?\s*\("
+)
+LOCK_SITE = re.compile(
+    r"\bLockType\s*::\s*(?:\w+|\{[^}]*\}|\*)|\bFOR\s+(?:NO\s+KEY\s+UPDATE|UPDATE|KEY\s+SHARE|SHARE)\b"
+    r"|\b(?:public\s*\.\s*)?aidash_lock_(?!refusals_total\b)\w+|\bpg_(?:try_)?advisory_xact_lock\w*"
+    r"|\.(?:select_for_update|lock_exclusive|lock_shared|for_update|for_share)\s*\("
+    rf'|\b(?:UPDATE|DELETE\s+FROM|INSERT\s+INTO)\s+(?:"?\w+"?\s*\.\s*)?"?(?:{CORE_TABLES})\b'
+    rf'|\.(?:table|into_table|from_table)\s*\(\s*(?:Alias::new\s*\(\s*)?"?(?:{CORE_TABLES}|{CORE_MODELS})\b'
+    rf'|\bQuery::delete\s*\(\s*\)\s*\.from(?:_table)?\s*\(\s*(?:Alias::new\s*\(\s*)?"?(?:{CORE_TABLES}|{CORE_MODELS})\b'
+    r"|\b(?:CardHead|RunInbox)::lock\s*\(|\bbump_bank\s*\(",
+    re.I,
+)
+MODEL_WRITE = re.compile(rf"\b(?:{CORE_MODELS}){ORM_WRITE}")
+SELF_WRITE = re.compile(r"Self" + ORM_WRITE + r"|\.(?:table|into_table|from_table)\s*\(\s*(?:Alias::new\()?Self::table_name")
+
+
+# ADR 0256 strict mode allowlist: exact (path, function, token) -> count.
+# No baseline file remains; every other acquisition outside database::lock_order
+# is rejected. Add an entry only for pure SQL builders, non-Remembering
+# connections, deliberate test-only DDL/upgrade simulations, or string assertions.
+LOCK_ORDER_ALLOWLIST = {
+    # Pure SQL migration-seed string builders (never execute directly).
+    "server/src/apps/operations/services/migration_seeds/playbooks.rs threads_forward .table(Alias::new(\"threads": 1,
+    "server/src/apps/operations/services/migration_seeds/playbooks.rs threads_backward .table(Alias::new(\"threads": 1,
+    "server/src/apps/workspaces/services/duty_start_backfill.rs forward .table(Alias::new(\"tasks": 1,
+    # Raw non-Remembering connections (migrations & pre-transaction probes).
+    "server/src/bootstrap/migrations.rs run pg_advisory_xact_lock": 1,
+    "server/src/database/authority_change.rs is_clear pg_try_advisory_xact_lock_shared": 1,
+    "server/src/database/visibility.rs share_in pg_try_advisory_xact_lock_shared": 1,
+    # Test-only ad-hoc DDL tables / ledger marker locks inside database tests.
+    "server/src/database/contention/tests.rs reads_the_relation_of_a_refusal FORUPDATE": 1,
+    "server/src/database/contention/tests.rs reads_the_relation_of_a_refusal FORSHARE": 1,
+    "server/src/database/contention/tests.rs row_lock FORUPDATE": 1,
+    "server/src/database/native/ownership/tests.rs a_transaction_beside_a_held_one_refuses_its_locks FORUPDATE": 1,
+    "server/src/database/native/poison/tests.rs a_busy_recovery_ledger_returns_the_database_owner_before_release pg_try_advisory_xact_lock": 1,
+    # Deliberate mid-check Share -> Update upgrade simulation in test.
+    "server/src/apps/identity/services/access/read_recheck_tests.rs a_write_a_subnode_fences_is_checked_afresh_inside_a_check UPDATEsubnodes": 1,
+    # Tests that change a live fact inside the transaction under test. The change is not one of its locks.
+    "server/src/apps/execution/tests/settlements.rs a_resume_reads_every_live_fact_in_its_own_transaction UPDATEtask_executions": 1,
+    "server/src/apps/execution/tests/settlements.rs a_resume_reads_every_live_fact_in_its_own_transaction UPDATEthreads": 1,
+    "server/src/apps/execution/tests/settlements.rs the_executing_node_checks_a_resume_again_before_it_restarts UPDATEtask_executions": 1,
+    # A stand-in table of a migration test, which has only the migrated column.
+    "server/src/apps/execution/tests/migrations.rs the_retired_query_policy_refuses_the_upgrade_while_still_stored INSERTINTOpublic.task_executions": 1,
+    "server/src/apps/execution/tests/migrations.rs the_retired_query_policy_refuses_the_upgrade_while_still_stored DELETEFROMpublic.task_executions": 1,
+    # Fixture statements that change one row and commit alone, or wait for nothing else in their transaction.
+    "server/src/apps/execution/tests/settle_writer.rs a_deleted_cards_broken_stop_effect_is_given_up UPDATEthreads": 1,
+    "server/src/apps/execution/tests/settle_writer.rs a_delegated_allowance_wait_shares_the_outage_of_its_account UPDATEtask_executions": 1,
+    "server/src/apps/execution/tests/settle_writer.rs settle_wait_preserves_resume_state_stint_and_all_four_gates UPDATEtask_executions": 4,
+    "server/src/apps/workspaces/tests/conductor_e2e/conductor_requests.rs defer_inputs UPDATEtask_executions": 2,
+    "server/src/apps/workspaces/tests/conductor_e2e/conductor_requests.rs show_assigned_pages UPDATEtask_executions": 1,
+    "server/src/apps/execution/repositories/task_pods/materialize/tests.rs a_checkpoint_wait_progresses_only_while_its_tree_is_pending UPDATEtask_executions": 1,
+    "server/src/apps/execution/repositories/task_pods/tests/final_completion.rs a_fold_is_recorded_on_the_completion_it_belongs_to UPDATEthreads": 1,
+    "server/src/apps/execution/repositories/task_pods/tests/final_completion.rs a_fold_is_recorded_on_the_completion_it_belongs_to UPDATEtasks": 1,
+    "server/src/apps/execution/repositories/task_pods/tests/machines.rs leased INSERTINTOtask_executions": 1,
+    "server/src/apps/execution/repositories/task_pods/tests/machines.rs take_over UPDATEtask_executions": 1,
+    "server/src/apps/execution/repositories/task_pods/tests/machines.rs a_run_without_authority_is_neither_placed_nor_mounted UPDATEtask_executions": 2,
+    "server/src/apps/execution/repositories/task_pods/tests/retry.rs run .into_table(\"task_executions": 1,
+    "server/src/apps/execution/tests/agent_recheck.rs provider_completion_cancels_open_recheck UPDATEtask_executions": 1,
+    "server/src/apps/execution/tests/settle_writer.rs save UPDATEtask_executions": 1,
+    "server/src/apps/execution/tests/settle_writer.rs a_seat_that_a_person_ended_settles_from_its_wait UPDATEtask_executions": 1,
+    "server/src/apps/identity/services/execution/conductor/work_queues/pass_tests.rs dispatched_item INSERTINTOtask_executions": 1,
+    # Rows of an earlier schema, which the current helpers and models cannot write.
+    "server/src/apps/execution/tests/migrations.rs settle_wait_migration_upgrades_in_flight_requests_and_rolls_back INSERTINTOthreads": 1,
+    "server/src/apps/execution/tests/migrations.rs settle_wait_migration_upgrades_in_flight_requests_and_rolls_back INSERTINTOtasks": 1,
+    "server/src/apps/execution/tests/migrations.rs settle_wait_migration_upgrades_in_flight_requests_and_rolls_back INSERTINTOtask_executions": 1,
+    "server/src/apps/execution/tests/migrations.rs checkpoint_trees_refuse_inconsistent_rows_and_an_undrained_downgrade INSERTINTOthreads": 2,
+    "server/src/apps/execution/tests/migrations.rs checkpoint_trees_refuse_inconsistent_rows_and_an_undrained_downgrade INSERTINTOtasks": 2,
+    # Locks on the file of the recovery ledger, not on a row.
+    "server/src/apps/knowledge/repositories/memory_documents/phase2/tests.rs readers_of_the_withdrawal_ledger_do_not_exclude_each_other .lock_shared(": 1,
+    "server/src/apps/knowledge/repositories/recovery.rs read_lock .lock_shared(": 1,
+    # Observers of a disposal test: one lock in a transaction of their own, to see whether the abandoned one is gone.
+    "server/src/apps/execution/capabilities/services/reclamation.rs drop .lock_exclusive(": 1,
+    "server/src/apps/execution/capabilities/services/reclamation.rs drop LockType::Update": 1,
+    "server/src/apps/execution/capabilities/services/reclamation.rs join_isolated_drains_physical_rollback_before_propagating_panic LockType::Update": 1,
+    "server/src/apps/execution/tests/agent_recheck.rs provider_completion_cancels_open_recheck LockType::Update": 1,
+    "server/src/apps/execution/tests/agent_recheck.rs provider_completion_cancels_open_recheck FORUPDATE": 2,
+    "server/src/database/disposal.rs nowait_label_sql LockType::Update": 1,
+    "server/src/database/disposal.rs failover_probe_to_standby_with_same_cluster_id_keeps_hold_until_original_terminates LockType::Update": 1,
+    "server/src/database/disposal.rs failover_probe_to_standby_with_same_cluster_id_keeps_hold_until_original_terminates FORUPDATE": 2,
+    "server/src/database/disposal.rs try_exclusive_gate_lock pg_try_advisory_xact_lock": 1,
+    "server/src/database/native/tests/outside_tx.rs lock_label LockType::Update": 1,
+    "server/src/database/native/tests/outside_tx.rs cancelled_atomic_and_in_scope_operations_poison_the_root LockType::Update": 1,
+    # String assertions / pg_stat_activity LIKE patterns in tests.
+    "server/src/apps/identity/services/access/read_recheck_tests.rs auxiliary_counts_follow_the_cursor_across_two_rechecks_and_an_effect pg_advisory_xact_lock": 1,
+    "server/src/apps/identity/tests/execution_authorization.rs child_execution_retains_parent_authority_and_supports_credential_rotation_and_cancellation pg_advisory_xact_lock": 1,
+    "server/src/apps/identity/tests/execution_authorization.rs a_call_after_the_end_is_refused FORSHARE": 1,
+    "server/src/apps/marketplace/tests/marketplace_authorization.rs revoked_authority_cannot_commit_a_waiting_installation aidash_lock_credential": 1,
+    "server/src/apps/marketplace/tests/marketplace_authorization.rs revoked_authority_cannot_commit_a_waiting_installation aidash_lock_policy": 1,
+    "server/src/apps/marketplace/tests/marketplace_authorization.rs live_dependency_and_consent_leases_order_installation_with_revocation aidash_lock_policy": 1,
+}
+RUST_IMPL_FOR_LOCK_TYPE = re.compile(r"\bimpl\b[^\n;\"{}]*\bfor\s+(?:Update|Share)\s*(?:<|\{|where\b)")
+
+
+# DML that names its table outside the patterns above. Tests seed core rows
+# through both forms, so these two rules cover production sources only.
+_DML_TABLE = r"\.(?:table|into_table|from_table)\s*\(\s*"
+QUALIFIED_CORE_DML = re.compile(rf'{_DML_TABLE}(?:\w+\s*::\s*)+Alias\s*::\s*new\s*\(\s*"(?:{CORE_TABLES})"')
+RUNTIME_TABLE_DML = re.compile(
+    rf"{_DML_TABLE}(?:(?:\w+\s*::\s*)*Alias\s*::\s*new\s*\(\s*)?"
+    r"\*?[a-z_]\w*(?:\s*\.\s*\w+(?:\s*\(\s*\))?)*\s*\)"
+)
+# A table named by a constant: `TABLE`, `Alias::new(TABLE)`, `schema::TABLE`.
+CONSTANT_TABLE_DML = re.compile(
+    rf"{_DML_TABLE}(?:(?:\w+\s*::\s*)*Alias\s*::\s*new\s*\(\s*)?\*?((?:\w+\s*::\s*)*[A-Z][A-Z0-9_]*)\s*\)"
+)
+STRING_CONSTANT = re.compile(r"""\bconst\s+([A-Z][A-Z0-9_]*)\s*:\s*&(?:'static\s+)?str\s*=\s*"(\w+)"\s*;""")
+# Reviewed statements whose table is a run-time value: path -> count. None of
+# them can name a core table, except in the purges and the Node copy. The purges
+# run theirs through lock_order::execute_table_dml. The Node copy writes a
+# target Cell whose rows clear_previous has locked in rank order.
+# Name a core table to a lock_order helper instead of adding an entry.
+RUNTIME_TABLE_ALLOWLIST = {
+    "server/src/apps/collections/maintenance.rs": 1,
+    "server/src/apps/drives/dependencies.rs": 1,
+    "server/src/apps/drives/repository.rs": 4,
+    "server/src/apps/execution/models/run_leases.rs": 2,
+    "server/src/apps/execution/repositories/reclamation.rs": 1,
+    "server/src/apps/execution/services/area_queue_sleep_backfill.rs": 1,
+    "server/src/apps/federation/remote/models/federation_token_ids.rs": 2,
+    "server/src/apps/federation/services/transaction_journal_reset.rs": 1,
+    "server/src/apps/federation/transactions/repositories/authority/persistence.rs": 2,
+    "server/src/apps/identity/repositories/catalog_carry.rs": 1,
+    "server/src/apps/identity/repositories/catalog_mutation.rs": 3,
+    "server/src/apps/identity/repositories/catalog_node_copy.rs": 1,
+    "server/src/apps/identity/repositories/manual_keys.rs": 1,
+    "server/src/apps/identity/repositories/receiving_keys.rs": 1,
+    "server/src/apps/identity/repositories/standing_instructions.rs": 1,
+    "server/src/apps/identity/repositories/tool_asks.rs": 1,
+    "server/src/apps/identity/services/data_protection_backfill.rs": 3,
+    "server/src/apps/identity/services/node_purge/copy/shared.rs": 3,
+    "server/src/apps/identity/services/node_purge/copy/stage.rs": 1,
+    "server/src/apps/identity/services/node_purge/rows.rs": 1,
+    "server/src/apps/identity/services/node_purge.rs": 1,
+    "server/src/apps/knowledge/repositories/deletion_marks.rs": 3,
+    "server/src/apps/knowledge/repositories/memory_lookup.rs": 2,
+    "server/src/apps/knowledge/repositories/paid/admission.rs": 2,
+    "server/src/apps/marketplace/repositories/storage.rs": 2,
+    "server/src/apps/registry/services/keyless_provider_backfill.rs": 2,
+    "server/src/apps/uploads/maintenance.rs": 1,
+    "server/src/apps/uploads/repository.rs": 2,
+    "server/src/apps/workspaces/services/thread_backfill.rs": 1,
+    "server/src/database/purge.rs": 2,
+}
+
+
+def is_test_source(path):
+    parts = pathlib.PurePosixPath(path)
+    return "tests" in parts.parts or parts.stem == "tests" or parts.stem.endswith("_tests")
+
+
+def runtime_table_sites(clean):
+    """Statements whose table only a reader can tell. A constant of the same file that names a table
+    outside the core ones is as plain as a literal; one that names a core table, or that another
+    file declares, is not."""
+    named = {}
+    for name, table in STRING_CONSTANT.findall(clean):
+        named.setdefault(name, set()).add(table)
+    count = sum(1 for _ in RUNTIME_TABLE_DML.finditer(clean))
+    for match in CONSTANT_TABLE_DML.finditer(clean):
+        tables = named.get(match[1])
+        if not tables or any(re.fullmatch(CORE_TABLES, table) for table in tables):
+            count += 1
+    return count
+
+
+def runtime_table_errors(root, allowlist=None):
+    allowed = RUNTIME_TABLE_ALLOWLIST if allowlist is None else allowlist
+    errors, seen = [], set()
+    for path, file in rust_files_under(root, "server/src"):
+        if is_test_source(path) or path.startswith("server/src/database/lock_order"):
+            continue
+        clean = strip_rust_comments(file.read_text())
+        count = runtime_table_sites(clean)
+        if count:
+            seen.add(path)
+        if count != allowed.get(path, 0):
+            errors.append(
+                f"{path}: {count} statement(s) name their table at run time, {allowed.get(path, 0)} reviewed; "
+                "use a database::lock_order helper for a core table, or review RUNTIME_TABLE_ALLOWLIST"
+            )
+    errors.extend(f"remove stale run-time table allowance for {path}" for path in sorted(set(allowed) - seen))
+    return errors
+
+
+def lock_sites(root):
+    for path, file in rust_files_under(root, "server/src"):
+        if path == "server/src/database/lock_order.rs" or path.startswith("server/src/database/lock_order/"):
+            continue
+        source = file.read_text()
+        qualified = not is_test_source(path) and QUALIFIED_CORE_DML.search(source)
+        if not (
+            qualified
+            or LOCK_SITE.search(source)
+            or MODEL_WRITE.search(source)
+            or SELF_WRITE.search(source)
+            or r'\"' in source
+        ):
+            continue
+        clean = strip_rust_comments(source).replace(r'\"', ' "')
+        matches = [*LOCK_SITE.finditer(clean), *MODEL_WRITE.finditer(clean)]
+        if qualified:
+            matches.extend(QUALIFIED_CORE_DML.finditer(clean))
+        if re.search(rf'table_name\s*=\s*"(?:{CORE_TABLES})"', clean):
+            matches.extend(SELF_WRITE.finditer(clean))
+        if not matches:
+            continue
+        functions = iter(re.finditer(r"\bfn\s+(\w+)\s*[(<]", clean))
+        following = next(functions, None)
+        function = "-"
+        for match in sorted(matches, key=lambda m: m.start()):
+            while following and following.start() <= match.start():
+                function = following[1]
+                following = next(functions, None)
+            line = clean.count("\n", 0, match.start()) + 1
+            token = "".join(match.group().split())
+            if token.lower() in {"forupdate", "forshare"}:
+                line_start = clean.rfind("\n", 0, match.start()) + 1
+                line_end = clean.find("\n", match.end())
+                if line_end == -1:
+                    line_end = len(clean)
+                if RUST_IMPL_FOR_LOCK_TYPE.search(clean[line_start:line_end]):
+                    continue
+            if "::objects()" in token:
+                token = token.split("::objects()")[0] + "::objects()." + token.rsplit(".", 1)[1]
+            yield f"{path} {function} {token}", line
+
+
+def check_lock_order(root, allowlist=None):
+    from collections import Counter
+
+    allowed = Counter(LOCK_ORDER_ALLOWLIST if allowlist is None else allowlist)
+    errors = []
+    for site, line in lock_sites(root):
+        if allowed[site]:
+            allowed[site] -= 1
+        else:
+            path, function, token = site.split(" ", 2)
+            errors.append(f"{path}:{line}: unguarded lock in {function} ({token}), use database::lock_order")
+    for site, unused in allowed.items():
+        if unused:
+            errors.append(f"remove {unused} stale lock-order allowance(s) for {site}")
+    return errors
+
+
+def check_runtime_tables(root):
+    """ADR 0256: no production DML may reach a core table through a name the lock-order check cannot read."""
+    return runtime_table_errors(root)
+
+
+PURGE_EXCLUDED_PATHS = (
+    "server/src/apps/identity/services/node_purge.rs",
+    "server/src/apps/identity/services/tenant_purge.rs",
+)
+PURGE_EXCLUDED_PREFIXES = (
+    "server/src/apps/identity/services/node_purge/",
+    "server/src/apps/identity/services/tenant_purge/",
+)
+
+
+def check_purge_settlement_exclusion(root):
+    """ADR 0233 §4: node_purge and tenant_purge must stay outside LeasedSettlement."""
+    errors = []
+    for path, file in rust_files_under(root, "server/src/apps/identity/services"):
+        if path not in PURGE_EXCLUDED_PATHS and not path.startswith(PURGE_EXCLUDED_PREFIXES):
+            continue
+        clean = strip_rust_comments(file.read_text())
+        for match in re.finditer(r"\bleased_settlement\b", clean):
+            line = clean.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{path}:{line}: purge services are intentionally excluded from "
+                "leased_settlement to preserve in-transaction Restore exclusion (ADR 0233 §4)"
+            )
+    return errors
+
+
 def check_interventions(root):
     """ADR 0227. The Run writes facts and appends requests. Only Card Writer receipts mutate."""
     base = "server/src/apps/execution/repositories/"
@@ -3653,26 +3940,27 @@ def check_interventions(root):
             for table, model in (("run_interventions", "RunIntervention"),
                                  ("card_intervention_requests", "CardInterventionRequest")):
                 handoff = table.startswith("card_")
-                if table not in statement and model not in statement and not (
+                resource = "LockResource::" + model + "s"
+                if table not in statement and model not in statement and resource not in statement and not (
                     handoff and name == writer and "REQUESTS" in statement
                 ):
                     continue
-                insert = re.search(r"\.into_table\s*\(|\binsert\s+into\b|\.create\w*\(", statement, re.I)
+                insert = re.search(r"\.into_table\s*\(|\binsert\s+into\b|\.create\w*\(|\bexecute_\w*insert\w*\(", statement, re.I)
                 change = re.search(r"Query::(?:update|delete)\(|\.table\(|\b(?:update|delete\s+from)\s+(?:public\.)?" + table +
-                                   r"|\.(?:update|delete|save|on_conflict)\w*\(|\bon\s+conflict\b", statement, re.I)
+                                   r"|\.(?:update|delete|save|on_conflict)\w*\(|\bon\s+conflict\b|\bexecute_\w*(?:update|delete)\w*\(", statement, re.I)
                 if (insert and name != owner) or (change and name != (writer if handoff else owner)):
                     errors.append(f"{name}: unauthorized write to {table} (ADR 0227)")
                 if handoff and re.search(r"on[_ ]conflict|upsert", statement, re.I):
                     errors.append(f"{name}: Intervention handoff must never upsert")
-                if not handoff and re.search(r"\.lock\(|select_for_update|\bfor\s+(?:no key )?(?:update|share)\b", statement, re.I):
+                if not handoff and re.search(r"\.lock\(|select_for_update|\bfor\s+(?:no key )?(?:update|share)\b|LockResource::", statement, re.I):
                     errors.append(f"{name}: Intervention projections must use MVCC")
         if projection:
             for item in re.split(r"(?m)^(?=(?:pub(?:\([^)]*\))? )?(?:async )?fn )", source):
                 if re.match(r".*fn (?:progress|member_details|plan_participants|batch_member_runs|has_intervention)\(", item):
-                    if re.search(r"\.lock\(LockType|\.lock\(reinhardt|select_for_update|FOR (?:NO KEY )?(?:UPDATE|SHARE)|locked_run", item):
+                    if re.search(r"\.lock\(LockType|\.lock\(reinhardt|select_for_update|FOR (?:NO KEY )?(?:UPDATE|SHARE)|locked_run|LockResource::", item):
                         errors.append(f"{name}: Task Plan and Kanban progress must use MVCC")
         if name == writer:
-            if re.search(r"control_in|interventions::transition|locked_run|task_protected", source):
+            if re.search(r"control_in|interventions::transition|locked_run|task_protected|LockResource::TaskExecutions", source):
                 errors.append(f"{name}: Card delivery cannot control or lock the source Run")
             for statement in source.split(";"):
                 if "task_executions" in statement and re.search(
@@ -3681,7 +3969,7 @@ def check_interventions(root):
                     errors.append(f"{name}: use MVCC to read source Runs")
         if name == owner:
             projection = source.split("pub(crate) async fn protected(")[0]
-            if re.search(r"\.lock\(|select_for_update|card_heads|run_inbox_heads|control_revision|current_timestamp", projection, re.I):
+            if re.search(r"\.lock\(|select_for_update|LockResource::|card_heads|run_inbox_heads|control_revision|current_timestamp", projection, re.I):
                 errors.append(f"{name}: Run handoff and projections must be lock-free and generation-based")
     sql = (root / "server/migrations/execution/sql/forward/0317_run_interventions.sql").read_text()
     sql = " ".join(sql.lower().split())
@@ -3797,9 +4085,11 @@ def check_wait_resolvers(root):
                 f"{name}: do not gate execution on diagnostic causes.current_wait.detail (ADR 0231)"
             )
         for statement in source.split(";"):
-            if "task_executions" not in statement or not re.search(
+            # A `database::lock_order` helper names the table and hands the statement to a closure.
+            guarded = "LockResource::TaskExecutions" in source and re.search(r"\|\s*update\s*\|", statement)
+            if not guarded and ("task_executions" not in statement or not re.search(
                 r"Query::update\s*\(|\bupdate\s+(?:public\.)?task_executions\b", statement, re.I
-            ):
+            )):
                 continue
             assignment = re.search(
                 r'\.(?:value|value_expr)\s*\(\s*(?:(?:reinhardt::query::)?Alias::new\s*\(\s*)?"control"\s*\)?\s*,(.*?)(?=\.(?:value|and_where|returning|build|to_string)|$)'
@@ -3906,7 +4196,7 @@ def check_task_wait_entry(root):
 # Constructions of the reasonless `Error::Forbidden` left in the workspace, tests included
 # (#2075). New refusals return `Error::ForbiddenBecause(reason)`. This number only goes down:
 # a change that removes constructions lowers it by as many, and the check holds it to that.
-FORBIDDEN_BASELINE = 2917
+FORBIDDEN_BASELINE = 2916
 # These crates declare an `Error` of their own whose `Forbidden` has no reason to carry.
 OWN_ERROR_CRATES = ("enterprise/auth/", "enterprise/marketplace/")
 ERROR_ALIAS = re.compile(r"\bError\s+as\s+(\w+)")
@@ -4236,11 +4526,14 @@ COMPUTED_LIFECYCLE_WRITES = {
     ("server/src/apps/execution/repositories/settle.rs", "hand_back"),
     # Admits a tool call of a Run that is about to make it.
     ("server/src/apps/execution/repositories/store.rs", "persist_tool_input_in"),
+    # Only tests call it: a Run that ended and whose Card ledger has not heard of it.
+    ("server/src/apps/identity/services/execution/testing.rs", "end_run_before_the_sweep"),
 }
 LIFECYCLE_SQL = re.compile(
     r"""\bUPDATE\s+(?:ONLY\s+)?["\\]*(tasks|task_executions)\b(?P<rest>.*)""", re.I | re.S
 )
 LIFECYCLE_MODELS = {"Task", "TaskRecord", "Run", "RunRecord"}
+LOCKED_TABLES = {"Tasks": "tasks", "TaskExecutions": "task_executions"}
 
 
 def _string_value(token):
@@ -4285,6 +4578,20 @@ def _lifecycle_tables(tokens, calls):
         for text in tokens.text[opener + 1 : tokens.end(opener)]
     ]
     return {name for name in names if name in LIFECYCLE_COLUMNS}, any(name == "table" for name, _ in calls)
+
+
+def _locked_tables(tokens, index):
+    """The guarded table whose `database::lock_order` helper builds the statement around `index` in
+    a closure, and whether such a helper does: the helper names the table, the closure does not."""
+    opener = tokens.parent[index]
+    while opener >= 0:
+        if tokens.at(opener) == "(":
+            for cursor in range(opener + 1, index):
+                if tokens.at(cursor) == "LockResource" and tokens.at(cursor + 1) == "::":
+                    table = LOCKED_TABLES.get(tokens.at(cursor + 2))
+                    return {table} - {None}, True
+        opener = tokens.parent[opener]
+    return set(), False
 
 
 def _enclosing_function(tokens, index):
@@ -4372,6 +4679,8 @@ def lifecycle_writes(source):
             continue
         tables, named = _lifecycle_tables(tokens, calls)
         if not named:
+            tables, named = _locked_tables(tokens, index)
+        if not named:
             # The builder lives in a variable: `update.table(..)` or `let mut update = ..table(..)`.
             first, last = _enclosing_function(tokens, index)
             for other in range(first, last):
@@ -4405,7 +4714,7 @@ def check_terminal_writes(root):
         if name == TERMINAL_PORT or is_test_rs(name):
             continue
         source = (root / name).read_text()
-        if "tasks" not in source and "task_executions" not in source and "UpdateStatement" not in source:
+        if not re.search(r"\btasks\b|\btask_executions\b|UpdateStatement|LockResource::Task", source):
             continue
         for line, table, function in lifecycle_writes(source):
             if (name, function) in COMPUTED_LIFECYCLE_WRITES:
@@ -4507,9 +4816,10 @@ def check_registry_policies(root):
         if (name, finding) not in found
     ]
     return errors
-
-
 CHECKS = {
+    "lock-order": check_lock_order,
+    "runtime-table-dml": check_runtime_tables,
+    "purge-settlement-exclusion": check_purge_settlement_exclusion,
     "run-fsm-guards": check_run_fsm_guards,
     "task-wait-entry": check_task_wait_entry,
     "no-completion-message-retry": check_no_completion_message_retry,

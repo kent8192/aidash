@@ -432,17 +432,20 @@ async fn settle(
 		.await?;
 		return Ok(());
 	}
-	let resumed = goals::restart(&mut **access.tx, run.clone(), message.id).await?;
 	let owner = run.metadata().executor_subject(f.store.deployment.as_str());
-	native::query(
-		&Query::update()
-			.table(Alias::new("tasks"))
-			.value(Alias::new("status"), "RUNNING")
-			.value(Alias::new("owner"), owner)
-			.and_where(Expr::col("id").eq(Expr::value(task.id)))
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_update_for_mode(
+		&mut **access.tx,
+		crate::database::lock_order::LockResource::Tasks,
+		vec![crate::database::lock_order::LockKey::Uuid(task.id)],
+		crate::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(Alias::new("status"), "RUNNING")
+				.value(Alias::new("owner"), owner)
+				.and_where(Expr::col("id").eq(Expr::value(task.id)));
+		},
 	)
-	.execute(&mut **access.tx)
 	.await?;
 	let reopened = goals::task(&mut **access.tx, task.id, true).await?;
 	goals::change(
@@ -457,6 +460,7 @@ async fn settle(
 		},
 	)
 	.await?;
+	let resumed = goals::restart(&mut **access.tx, run.clone(), message.id).await?;
 	let media = crate::apps::workspaces::models::ChannelAttachment::has_media_in(
 		&mut **access.tx,
 		message.id,

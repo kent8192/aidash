@@ -653,8 +653,20 @@ async fn verify_recipient_permissions(
 	contents: &Contents<'_>,
 	run: &Run,
 ) -> Result<Option<&'static str>> {
+	let mut proof_threads = BTreeSet::from([run.thread_id]);
+	for (queue, item) in &contents.items {
+		let Some(q) = state.runtime.queues.get(queue) else {
+			return Ok(Some(BLOCKER_DENIED));
+		};
+		proof_threads.extend(
+			deliveries::collect_proof_threads(&mut **tx, q, &[item.as_str()], Some(&state.runtime))
+				.await?,
+		);
+	}
+	proof_threads.extend(contents.files.iter().map(|exchange| exchange.thread));
+	proof_threads.extend(contents.message.map(|(message, _)| message.thread_id));
 	match super::recipient::Recipient::Proof(tx)
-		.bind(store, run)
+		.bind_with_threads(store, run, &proof_threads)
 		.await
 	{
 		Ok(Some(mut reader)) => {
@@ -821,7 +833,7 @@ async fn inspect_recipient(
 			notify_conductor: false,
 		});
 	};
-	let run = match RunInput::inbox_receiver(&mut **tx, run_id).await {
+	let run = match RunInput::read_run(&mut **tx, run_id).await {
 		Ok(run) => run,
 		Err(Error::NotFound(_)) => {
 			return Ok(RecipientCheck::Hold {
@@ -831,27 +843,15 @@ async fn inspect_recipient(
 		}
 		Err(err) => return Err(err),
 	};
-	if run.phase().is_terminal()
-		|| run.control == RunControl::Cancelled
-		|| run.state.failure_delivery()
-	{
+	if let Some((code, notify_conductor)) = recipient_run_blocker(&run) {
 		return Ok(RecipientCheck::Hold {
-			code: BLOCKER_ENDED,
-			notify_conductor: true,
+			code,
+			notify_conductor,
 		});
 	}
-	if input_ledger::closing(&run) {
-		return Ok(RecipientCheck::Hold {
-			code: BLOCKER_CLOSING,
-			notify_conductor: true,
-		});
-	}
-	if !run.ledger_worker_ready && run.lease_owner.is_some() {
-		return Ok(RecipientCheck::Hold {
-			code: BLOCKER_LEASED,
-			notify_conductor: false,
-		});
-	}
+	// Verify recipient authority (AuthorizationBundles 140 .. AuthorizationThreads 1570)
+	// before delivery publishes the notice (AdvisoryRunInput 2035) and locks
+	// RunInboxHeads (3500) inside `RunInput::team_message` (ADR 0256).
 	if let Some(denied_or_pending) =
 		verify_recipient_permissions(store, tx, state, contents, &run).await?
 	{
@@ -865,6 +865,22 @@ async fn inspect_recipient(
 		thread_id: task.thread_id,
 		run: Box::new(run),
 	})
+}
+
+fn recipient_run_blocker(run: &Run) -> Option<(&'static str, bool)> {
+	if run.phase().is_terminal()
+		|| run.control == RunControl::Cancelled
+		|| run.state.failure_delivery()
+	{
+		return Some((BLOCKER_ENDED, true));
+	}
+	if input_ledger::closing(run) {
+		return Some((BLOCKER_CLOSING, true));
+	}
+	if !run.ledger_worker_ready && run.lease_owner.is_some() {
+		return Some((BLOCKER_LEASED, false));
+	}
+	None
 }
 
 fn push_unique_event(
@@ -1211,7 +1227,7 @@ async fn try_deliver_conductor_notice(
 	let Some(conductor) = state.runtime.conductor else {
 		return Ok(Some(BLOCKER_MISSING));
 	};
-	let run = match RunInput::inbox_receiver(&mut **tx, conductor).await {
+	let run = match RunInput::read_run(&mut **tx, conductor).await {
 		Ok(run) => run,
 		Err(Error::NotFound(_)) => return Ok(Some(BLOCKER_ENDED)),
 		Err(err) => return Err(err),
@@ -3052,27 +3068,35 @@ mod tests {
 				SeedState::TerminalFailed => {
 					let pending =
 						encode(&RunState::Failed(TerminalState {}), &Default::default()).unwrap();
-					native::query(
-						&Query::update()
-							.table(Alias::new("task_executions"))
-							.value(Alias::new("phase"), "FAILED")
-							.value(Alias::new("pending"), pending)
-							.and_where(Expr::col("id").eq(Expr::value(run.id)))
-							.to_string(PostgresQueryBuilder),
+					crate::database::lock_order::execute_update_for_mode(
+						&mut *tx,
+						crate::database::lock_order::LockResource::TaskExecutions,
+						vec![crate::database::lock_order::LockKey::Uuid(run.id)],
+						crate::database::lock_order::LockMode::NoKeyUpdate,
+						true,
+						|update| {
+							update
+								.value(Alias::new("phase"), "FAILED")
+								.value(Alias::new("pending"), pending)
+								.and_where(Expr::col("id").eq(Expr::value(run.id)));
+						},
 					)
-					.execute(&mut *tx)
 					.await
 					.unwrap();
 				}
 				SeedState::CancelledControl => {
-					native::query(
-						&Query::update()
-							.table(Alias::new("task_executions"))
-							.value(Alias::new("control"), "CANCELLED")
-							.and_where(Expr::col("id").eq(Expr::value(run.id)))
-							.to_string(PostgresQueryBuilder),
+					crate::database::lock_order::execute_update_for_mode(
+						&mut *tx,
+						crate::database::lock_order::LockResource::TaskExecutions,
+						vec![crate::database::lock_order::LockKey::Uuid(run.id)],
+						crate::database::lock_order::LockMode::NoKeyUpdate,
+						true,
+						|update| {
+							update
+								.value(Alias::new("control"), "CANCELLED")
+								.and_where(Expr::col("id").eq(Expr::value(run.id)));
+						},
 					)
-					.execute(&mut *tx)
 					.await
 					.unwrap();
 				}
@@ -3086,15 +3110,19 @@ mod tests {
 						&Default::default(),
 					)
 					.unwrap();
-					native::query(
-						&Query::update()
-							.table(Alias::new("task_executions"))
-							.value(Alias::new("phase"), "TOOL_CALL")
-							.value(Alias::new("pending"), pending)
-							.and_where(Expr::col("id").eq(Expr::value(run.id)))
-							.to_string(PostgresQueryBuilder),
+					crate::database::lock_order::execute_update_for_mode(
+						&mut *tx,
+						crate::database::lock_order::LockResource::TaskExecutions,
+						vec![crate::database::lock_order::LockKey::Uuid(run.id)],
+						crate::database::lock_order::LockMode::NoKeyUpdate,
+						true,
+						|update| {
+							update
+								.value(Alias::new("phase"), "TOOL_CALL")
+								.value(Alias::new("pending"), pending)
+								.and_where(Expr::col("id").eq(Expr::value(run.id)));
+						},
 					)
-					.execute(&mut *tx)
 					.await
 					.unwrap();
 				}
@@ -3108,15 +3136,19 @@ mod tests {
 						&Default::default(),
 					)
 					.unwrap();
-					native::query(
-						&Query::update()
-							.table(Alias::new("task_executions"))
-							.value(Alias::new("phase"), "WAITING")
-							.value(Alias::new("pending"), pending)
-							.and_where(Expr::col("id").eq(Expr::value(run.id)))
-							.to_string(PostgresQueryBuilder),
+					crate::database::lock_order::execute_update_for_mode(
+						&mut *tx,
+						crate::database::lock_order::LockResource::TaskExecutions,
+						vec![crate::database::lock_order::LockKey::Uuid(run.id)],
+						crate::database::lock_order::LockMode::NoKeyUpdate,
+						true,
+						|update| {
+							update
+								.value(Alias::new("phase"), "WAITING")
+								.value(Alias::new("pending"), pending)
+								.and_where(Expr::col("id").eq(Expr::value(run.id)));
+						},
 					)
-					.execute(&mut *tx)
 					.await
 					.unwrap();
 				}
@@ -4704,6 +4736,9 @@ mod tests {
 
 		// The pass owner can read this Thread. The recipient's agent cannot.
 		let mut owner = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		deliveries::prelock_recheck_threads(&mut **owner.tx, &saved.runtime, &[thread])
+			.await
+			.unwrap();
 		let resource = owner.thread(thread).await.unwrap();
 		owner.require(&resource, "thread.read").await.unwrap();
 		native::borrowed(deliveries::recheck(
@@ -4826,16 +4861,18 @@ mod tests {
 		let f = fx._database.federation(fx.store.clone());
 		let (mut saved, run, _, id) = held_result(&fx).await;
 		let mut holder = fx.store.pool.begin(&fx.scope).await.unwrap();
-		native::query(
-			&Query::select()
+		crate::database::lock_order::query_one(
+			&mut *holder,
+			crate::database::lock_order::LockResource::AuthorizationExecution,
+			vec![crate::database::lock_order::LockKey::Uuid(run)],
+			crate::database::lock_order::LockMode::Update,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			Query::select()
 				.column(Alias::new("run_id"))
 				.from(Alias::new("authorization_execution"))
 				.and_where(Expr::col("run_id").eq(Expr::value(run)))
-				.lock(reinhardt::query::LockType::Update)
-				.lock_behavior(reinhardt::query::LockBehavior::Nowait)
-				.to_string(PostgresQueryBuilder),
+				.to_owned(),
 		)
-		.fetch_one(&mut *holder)
 		.await
 		.unwrap();
 

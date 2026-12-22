@@ -495,21 +495,52 @@ async fn a_list_holder_can_answer_a_real_remote_tool_ask(
 	assert_eq!(status, 409, "{stale}");
 	// Each side's resume must respect a pause imposed by a person or a Safety Stop.
 	for source in ["tenant", "deployment_administrator"] {
-		sqlx::query("UPDATE task_executions SET control_source = $1 WHERE id = $2")
-			.bind(source)
-			.bind(p.admission)
-			.execute(p.b.store.pool.fixture_driver())
-			.await
-			.unwrap();
+		let mut tx = p.b.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				p.admission,
+			)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value(reinhardt::query::Alias::new("control_source"), source)
+					.and_where(
+						reinhardt::query::Expr::col("id")
+							.eq(reinhardt::query::Expr::value(p.admission)),
+					);
+			},
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
 		let (status, refused) = administrator.send("POST", &answer, response.clone()).await;
 		assert_eq!(status, 409, "{source}: {refused}");
 		assert_eq!(p.run().await.control.as_str(), "PAUSED");
 	}
-	sqlx::query("UPDATE task_executions SET control_source = 'system' WHERE id = $1")
-		.bind(p.admission)
-		.execute(p.b.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	let mut tx = p.b.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::lock_order::execute_update_for_mode(
+		tx.as_mut(),
+		aidash_server::database::lock_order::LockResource::TaskExecutions,
+		vec![aidash_server::database::lock_order::LockKey::Uuid(
+			p.admission,
+		)],
+		aidash_server::database::lock_order::LockMode::Update,
+		true,
+		|update| {
+			update
+				.value(reinhardt::query::Alias::new("control_source"), "system")
+				.and_where(
+					reinhardt::query::Expr::col("id")
+						.eq(reinhardt::query::Expr::value(p.admission)),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 
 	let policy = if home {
 		&p.source_policy
@@ -687,16 +718,22 @@ async fn the_home_checks_its_request_before_staging_a_message_without_a_delegati
 				.await
 				.unwrap()
 				.thread_id;
-		sqlx::query(
-			&Query::update()
-				.table(Alias::new("threads"))
-				.value_expr(Alias::new("incoming_admission"), Expr::value(run))
-				.and_where(Expr::col("id").eq(Expr::value(thread)))
-				.to_string(PostgresQueryBuilder),
+		let mut tx = p.a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		aidash_server::database::lock_order::execute_update_for_mode(
+			tx.as_mut(),
+			aidash_server::database::lock_order::LockResource::Threads,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(thread)],
+			aidash_server::database::lock_order::LockMode::Update,
+			true,
+			|update| {
+				update
+					.value_expr(Alias::new("incoming_admission"), Expr::value(run))
+					.and_where(Expr::col("id").eq(Expr::value(thread)));
+			},
 		)
-		.execute(home)
 		.await
 		.unwrap();
+		tx.commit().await.unwrap();
 	}
 	let path = "/federation/v0.1/scoped/execution/deliveries/commit";
 	let (status, committed) =

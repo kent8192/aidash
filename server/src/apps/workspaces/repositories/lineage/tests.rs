@@ -82,15 +82,18 @@ async fn store_plan_json(
 		"results": [],
 		"proposals": [],
 	});
-	native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("task_plan"), doc)
-			.and_where(Expr::col("id").eq(Expr::value(thread_id)))
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_row_update::<crate::domain::Thread>(
+		&mut **tx,
+		crate::database::lock_order::LockResource::Threads,
+		thread_id,
+		|update| {
+			update
+				.value(Alias::new("task_plan"), doc)
+				.and_where(Expr::col("id").eq(Expr::value(thread_id)));
+		},
 	)
-	.execute(&mut **tx)
 	.await
+	.unwrap()
 	.unwrap();
 }
 
@@ -990,20 +993,32 @@ async fn close_goal_met(
 	card: Uuid,
 	root_task: Uuid,
 ) {
-	for sql in [
-		Query::update()
-			.table(Alias::new("tasks"))
-			.value(Alias::new("status"), "COMPLETED")
-			.and_where(Expr::col("id").eq(Expr::value(root_task)))
-			.to_string(PostgresQueryBuilder),
-		Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("closed_at"), Utc::now())
-			.and_where(Expr::col("id").eq(Expr::value(card)))
-			.to_string(PostgresQueryBuilder),
-	] {
-		native::query(&sql).execute(&mut **tx).await.unwrap();
-	}
+	crate::database::lock_order::execute_row_update::<crate::domain::Thread>(
+		&mut **tx,
+		crate::database::lock_order::LockResource::Threads,
+		card,
+		|update| {
+			update
+				.value(Alias::new("closed_at"), Utc::now())
+				.and_where(Expr::col("id").eq(Expr::value(card)));
+		},
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	crate::database::lock_order::execute_row_update::<crate::domain::Task>(
+		&mut **tx,
+		crate::database::lock_order::LockResource::Tasks,
+		root_task,
+		|update| {
+			update
+				.value(Alias::new("status"), "COMPLETED")
+				.and_where(Expr::col("id").eq(Expr::value(root_task)));
+		},
+	)
+	.await
+	.unwrap()
+	.unwrap();
 }
 
 async fn count_messages(
@@ -1069,16 +1084,19 @@ async fn producing_task(
 		.await
 		.unwrap();
 	let run = env.seed_agent_run(tx, card, producer.id, "research").await;
-	native::query(
-		&Query::update()
-			.table(Alias::new("tasks"))
-			.value(Alias::new("status"), "RUNNING")
-			.value(Alias::new("owner"), "research")
-			.and_where(Expr::col("id").eq(Expr::value(producer.id)))
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_row_update::<crate::domain::Task>(
+		&mut **tx,
+		crate::database::lock_order::LockResource::Tasks,
+		producer.id,
+		|update| {
+			update
+				.value(Alias::new("status"), "RUNNING")
+				.value(Alias::new("owner"), "research")
+				.and_where(Expr::col("id").eq(Expr::value(producer.id)));
+		},
 	)
-	.execute(&mut **tx)
 	.await
+	.unwrap()
 	.unwrap();
 	(producer, run)
 }
@@ -2180,15 +2198,18 @@ async fn one_file_keeps_its_id_and_each_handover_names_only_its_own(
 		"cards": {"review_all": team},
 		"results": [],
 	});
-	native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("task_plan"), plan)
-			.and_where(Expr::col("id").eq(Expr::value(card)))
-			.to_string(PostgresQueryBuilder),
+	crate::database::lock_order::execute_row_update::<crate::domain::Thread>(
+		tx.as_mut(),
+		crate::database::lock_order::LockResource::Threads,
+		card,
+		|update| {
+			update
+				.value(Alias::new("task_plan"), plan)
+				.and_where(Expr::col("id").eq(Expr::value(card)));
+		},
 	)
-	.execute(&mut *tx)
 	.await
+	.unwrap()
 	.unwrap();
 
 	let mut held = Vec::new();

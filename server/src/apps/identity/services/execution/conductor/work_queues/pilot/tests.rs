@@ -2029,12 +2029,19 @@ fn a_queue_name_of_two_teams_is_not_guessed(#[from(database)] database: Database
 			"cards": {"other": other},
 			"results": [],
 		});
-		let (sql, values) = Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("task_plan"), plan)
-			.and_where(Expr::col("id").eq(Expr::value(card.thread)))
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values)).await.unwrap();
+		crate::database::lock_order::execute_row_update::<crate::domain::Thread>(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::Threads,
+			card.thread,
+			|update| {
+				update
+					.value(Alias::new("task_plan"), plan)
+					.and_where(Expr::col("id").eq(Expr::value(card.thread)));
+			},
+		)
+		.await
+		.unwrap()
+		.unwrap();
 		tx.commit().await.unwrap();
 		let shared = resume().await;
 		assert_eq!(shared["status"], "refused");

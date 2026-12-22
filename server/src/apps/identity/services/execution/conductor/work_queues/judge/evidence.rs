@@ -299,9 +299,13 @@ pub(super) async fn collect(
 ) -> Result<Snapshot> {
 	let files = prefetch(f, scope, c).await?;
 	let creator = f.store.run(scope, c.creator_run_id).await?;
-	let mut access = super::super::pass_access(&f.store, &creator, nonblocking_lock)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	// This reads the evidence and writes nothing, so it leaves the Card free.
+	let mut access = super::super::during_pass(
+		nonblocking_lock,
+		crate::authorization::execution::access_for_run(&f.store, &creator.metadata(), true),
+	)
+	.await?
+	.ok_or(Error::Forbidden)?;
 	let result =
 		crate::database::native::borrowed(assemble(f, scope, &mut access, c, &files)).await;
 	access.finish(result).await

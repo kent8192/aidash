@@ -339,12 +339,48 @@ async fn bounded<T>(
 		.unwrap_or_else(|_| Err(unanswered()))
 }
 
+/// The time left for the next database step: the pool's own limit, or less inside
+/// a settlement attempt, whose absolute deadline covers all of its steps (#2016).
+fn within(limit: Option<Duration>) -> Option<Duration> {
+	let settlement = super::leased_settlement::active().map(|deadline| deadline.remaining());
+	match (limit, settlement) {
+		(Some(limit), Some(settlement)) => Some(limit.min(settlement)),
+		(limit, settlement) => limit.or(settlement),
+	}
+}
+
+/// How long the answer to a COMMIT or ROLLBACK is waited for at least, also when a
+/// settlement has less time left. A settlement's budget (200 ms by default) bounds
+/// waits that can be tried again. The end of a transaction cannot: once it is sent,
+/// giving up only turns a slow answer into an unknown outcome or into locks that
+/// may still be held, and its owner has to look that up. An answer later than this
+/// is no longer a busy disk but a lost connection.
+const END_ANSWER: Duration = Duration::from_secs(5);
+
+/// The time to wait for the answer to a COMMIT or ROLLBACK.
+fn within_end(limit: Option<Duration>) -> Option<Duration> {
+	match (limit, within(limit)) {
+		(Some(limit), Some(left)) => Some(left.max(END_ANSWER).min(limit)),
+		(None, left) => left.map(|left| left.max(END_ANSWER)),
+		(limit, None) => limit,
+	}
+}
+
+/// Refuse a COMMIT that a settlement attempt has no time left to wait for. The
+/// caller rolls back, so the attempt is known not to have been committed.
+pub(super) fn time_to_commit() -> DriverResult<()> {
+	match super::leased_settlement::active() {
+		Some(deadline) if deadline.remaining().as_millis() == 0 => Err(unanswered()),
+		_ => Ok(()),
+	}
+}
+
 fn bounded_stream<'a>(deadline: Option<Duration>, stream: RowStream<'a>) -> RowStream<'a> {
 	Box::pin(futures_util::stream::unfold(
 		Some(stream),
 		move |state| async move {
 			let mut stream = state?;
-			match bounded(deadline, async { Ok(stream.next().await) }).await {
+			match bounded(within(deadline), async { Ok(stream.next().await) }).await {
 				Ok(Some(row)) => Some((row, Some(stream))),
 				Ok(None) => None,
 				Err(error) => Some((Err(error), None)),
@@ -528,6 +564,28 @@ struct Opening {
 	tx: BoundedTransaction,
 }
 
+impl Opening {
+	/// Roll back a transaction whose first check failed with `error`, and return
+	/// the error its caller gets.
+	async fn abandon(
+		self,
+		error: reinhardt::core::exception::Error,
+	) -> reinhardt::core::exception::Error {
+		let Self { mut disposal, tx } = self;
+		if let Some(d) = disposal.as_mut() {
+			d.register_before_terminal();
+		}
+		if let Err(rollback_error) = Box::new(tx).rollback().await {
+			tracing::warn!(%rollback_error, "rolling back after visibility check failed");
+			return unconfirmed_rollback_with(error, rollback_error);
+		}
+		if let Some(d) = disposal.as_mut() {
+			d.confirm();
+		}
+		error
+	}
+}
+
 impl Bounded {
 	#[cfg(test)]
 	pub(super) fn pause_next_begin(&self, pause: TestBeginPause) {
@@ -556,8 +614,8 @@ impl Bounded {
 	}
 
 	async fn run<T>(&self, work: impl Future<Output = DriverResult<T>>) -> DriverResult<T> {
-		let _permit = self.admit().await?;
-		bounded(self.deadline, work)
+		let _permit = bounded(within(None), self.admit()).await?;
+		bounded(within(self.deadline), work)
 			.await
 			.map_err(|error| named_acquire_error(self.name, self.size, error))
 	}
@@ -569,17 +627,57 @@ impl Bounded {
 		self.start(isolation).await
 	}
 
-	async fn start(&self, isolation: Option<IsolationLevel>) -> DriverResult<Box<Remembering>> {
-		let permit = self.admit().await?;
-		if super::disposal::should_track() {
-			return self.start_tracked(permit, isolation).await;
+	/// Open a PostgreSQL READ ONLY transaction without event staging (ADR 0257).
+	/// It reads one repeatable snapshot. A unit of work, or a child task that
+	/// inherited its parent's epoch, has that snapshot checked against the
+	/// Visibility Epoch (ADR 0153) like any other transaction, but without the
+	/// gate's lock: nothing that commits later can show up in a snapshot that was
+	/// already checked.
+	pub(super) async fn open_read_only(&self) -> DriverResult<Box<Remembering>> {
+		let (mut opening, _) = self.begin_physical(None).await?;
+		// PostgreSQL requires SET TRANSACTION before any other statement.
+		let ready = async {
+			opening
+				.tx
+				.execute(
+					"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+					vec![],
+				)
+				.await?;
+			super::visibility::check_snapshot(&mut opening.tx).await
 		}
+		.await;
+		if let Err(error) = ready {
+			return Err(opening.abandon(error).await);
+		}
+		let Opening { disposal, tx } = opening;
+		Ok(Box::new(Remembering::new_with_disposal(
+			Box::new(tx),
+			disposal,
+		)))
+	}
+
+	async fn start(&self, isolation: Option<IsolationLevel>) -> DriverResult<Box<Remembering>> {
+		let (opening, identified) = self.begin_physical(isolation).await?;
+		self.finish_start(opening, identified).await
+	}
+
+	/// Send `BEGIN`, and say whether the backend was identified before it.
+	async fn begin_physical(
+		&self,
+		isolation: Option<IsolationLevel>,
+	) -> DriverResult<(Opening, bool)> {
+		let permit = bounded(within(None), self.admit()).await?;
+		if super::disposal::should_track() {
+			return Ok((self.begin_tracked(permit, isolation).await?, true));
+		}
+		let limit = within(self.deadline);
 		let inner = match isolation {
-			Some(level) => bounded(self.deadline, self.inner.begin_with_isolation(level)).await,
-			None => bounded(self.deadline, self.inner.begin()).await,
+			Some(level) => bounded(limit, self.inner.begin_with_isolation(level)).await,
+			None => bounded(limit, self.inner.begin()).await,
 		}
 		.map_err(|error| named_acquire_error(self.name, self.size, error))?;
-		self.finish_start(
+		Ok((
 			Opening {
 				disposal: None,
 				tx: BoundedTransaction {
@@ -591,20 +689,19 @@ impl Bounded {
 				},
 			},
 			false,
-		)
-		.await
+		))
 	}
 
 	/// Acquire the connection and capture exact backend identity *before*
 	/// sending `BEGIN` so cancellation anywhere in `BEGIN`, `visibility::check_in`,
 	/// `stage_events`, or `scope::enter` retains the exact `DisposalKey` and
 	/// supervisor `DisposalHold` until physical rollback completes (ADR 0234).
-	async fn start_tracked(
+	async fn begin_tracked(
 		&self,
 		permit: Admission,
 		isolation: Option<IsolationLevel>,
-	) -> DriverResult<Box<Remembering>> {
-		let mut conn = bounded(self.deadline, async {
+	) -> DriverResult<Opening> {
+		let mut conn = bounded(within(self.deadline), async {
 			self.inner.pool().acquire().await.map_err(map_sqlx_error)
 		})
 		.await
@@ -613,7 +710,7 @@ impl Bounded {
 		let mut select = Query::select();
 		super::disposal::select_backend_identity(&mut select);
 		let lookup = select.to_string(PostgresQueryBuilder);
-		let row: super::disposal::BackendIdentityRow = bounded(self.deadline, async {
+		let row: super::disposal::BackendIdentityRow = bounded(within(self.deadline), async {
 			sqlx::query_as(&lookup)
 				.fetch_one(&mut *conn)
 				.await
@@ -661,7 +758,7 @@ impl Bounded {
 			disposal,
 			future: Box::pin(sqlx::Transaction::begin(conn, statement)),
 		};
-		let tx = match timed(self.deadline, &mut guarded.future).await {
+		let tx = match timed(within(self.deadline), &mut guarded.future).await {
 			Ok(Ok(tx)) => {
 				if let Some(d) = guarded.disposal.as_mut() {
 					d.clear_begin_pending();
@@ -688,20 +785,16 @@ impl Bounded {
 		};
 		let inner: Box<dyn TransactionExecutor> =
 			Box::new(reinhardt::db::backends::dialect::postgres::PgTransactionExecutor::new(tx));
-		self.finish_start(
-			Opening {
-				disposal: guarded.disposal.take(),
-				tx: BoundedTransaction {
-					_held: super::provider_io::Held::enter(),
-					inner,
-					deadline: self.deadline,
-					unanswered: false,
-					_permit: permit,
-				},
+		Ok(Opening {
+			disposal: guarded.disposal.take(),
+			tx: BoundedTransaction {
+				_held: super::provider_io::Held::enter(),
+				inner,
+				deadline: self.deadline,
+				unanswered: false,
+				_permit: permit,
 			},
-			true,
-		)
-		.await
+		})
 	}
 
 	async fn finish_start(
@@ -721,18 +814,7 @@ impl Bounded {
 				.err(),
 		};
 		if let Some(error) = visibility_error {
-			let Opening { mut disposal, tx } = opening;
-			if let Some(d) = disposal.as_mut() {
-				d.register_before_terminal();
-			}
-			if let Err(rollback_error) = Box::new(tx).rollback().await {
-				tracing::warn!(%rollback_error, "rolling back after visibility check failed");
-				return Err(unconfirmed_rollback_with(error, rollback_error));
-			}
-			if let Some(d) = disposal.as_mut() {
-				d.confirm();
-			}
-			return Err(error);
+			return Err(opening.abandon(error).await);
 		}
 		let Opening { disposal, tx } = opening;
 		let mut owner = Box::new(Remembering::new_with_disposal(Box::new(tx), disposal));
@@ -979,7 +1061,12 @@ impl BoundedTransaction {
 		if *gone {
 			return Err(unanswered());
 		}
-		match timed(deadline, work).await {
+		let limit = within(deadline);
+		// Nothing was sent, so the connection can still roll back in order.
+		if limit.is_some_and(|limit| limit.is_zero()) {
+			return Err(unanswered());
+		}
+		match timed(limit, work).await {
 			Ok(result) => result,
 			Err(_) => {
 				*gone = true;
@@ -1262,7 +1349,9 @@ impl TransactionExecutor for BoundedTransaction {
 		if self.unanswered {
 			return Err(unanswered());
 		}
-		bounded(self.deadline, self.inner.commit()).await
+		// Once sent, a COMMIT without an answer may have taken effect.
+		// `Publication::committed` reports it as unknown, never as retryable.
+		bounded(within_end(self.deadline), self.inner.commit()).await
 	}
 	async fn rollback(self: Box<Self>) -> DriverResult<()> {
 		// The server rolls back on its own once the connection is gone, but
@@ -1270,7 +1359,9 @@ impl TransactionExecutor for BoundedTransaction {
 		if self.unanswered {
 			return Err(unconfirmed_rollback(unanswered()));
 		}
-		bounded(self.deadline, self.inner.rollback()).await
+		// Only an answered ROLLBACK proves that the locks are gone, so it gets the
+		// time a COMMIT gets, also when a settlement has none left.
+		bounded(within_end(self.deadline), self.inner.rollback()).await
 	}
 	async fn savepoint(&mut self, name: &str) -> DriverResult<()> {
 		Self::call(

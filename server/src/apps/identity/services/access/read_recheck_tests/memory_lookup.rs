@@ -23,12 +23,35 @@ impl Fixture {
 			self.replace_policy(revision, raw).await;
 		}
 		let chain = vec!["reader".to_owned(), agent];
-		sqlx::query("UPDATE task_executions SET home_node = $1 WHERE id = $2")
-			.bind(&run.home_node)
-			.bind(self.run)
-			.execute(self.driver())
+		{
+			let mut tx = self
+				.store
+				.pool
+				.begin(&aidash_application::tenancy::TEST_FIXTURE)
+				.await
+				.unwrap();
+			crate::database::lock_order::execute_update_for_mode(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::TaskExecutions,
+				vec![crate::database::lock_order::LockKey::Uuid(self.run)],
+				crate::database::lock_order::LockMode::NoKeyUpdate,
+				true,
+				|update| {
+					update
+						.value(
+							reinhardt::query::Alias::new("home_node"),
+							run.home_node.as_str(),
+						)
+						.and_where(
+							reinhardt::query::Expr::col(reinhardt::query::Alias::new("id"))
+								.eq(reinhardt::query::Expr::value(self.run)),
+						);
+				},
+			)
 			.await
 			.unwrap();
+			tx.commit().await.unwrap();
+		}
 		sqlx::query("UPDATE authorization_execution SET subject_chain = $1 WHERE run_id = $2")
 			.bind(&chain)
 			.bind(self.run)

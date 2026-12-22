@@ -204,6 +204,14 @@ enum Adoption {
 }
 
 impl Prepared {
+	/// Take the digest locks a promotion of the new blobs needs, before the Space.
+	pub(super) async fn lock(&self, tx: &mut crate::database::native::Transaction) -> Result<()> {
+		match &self.staged {
+			Some(staged) => staged.lock(tx).await,
+			None => Ok(()),
+		}
+	}
+
 	/// The new blobs, once: the transaction that takes them promotes them.
 	pub(super) fn take_staged(&mut self) -> Option<Staged> {
 		self.staged.take()
