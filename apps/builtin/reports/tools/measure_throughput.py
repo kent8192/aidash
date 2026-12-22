@@ -380,8 +380,8 @@ def scripted(
             continue
         history = list(collection.history(record["id"]))
 
-        def accepted(field: str) -> bool:
-            writer = field_provenance(history, field)
+        def accepted(field: str, hist: list[dict[str, Any]] = history) -> bool:
+            writer = field_provenance(hist, field)
             if tool := writer.get("scriptToolVersion"):
                 return named(tool, parse_time(writer["changedAt"]))
             corrected = field in ("value", "status") and writer.get("changedBy") and not writer.get("runId")
