@@ -3766,9 +3766,9 @@ mod tests {
 				],
 			)
 			.unwrap();
-		q_state.bind_child_task("p_future", t_future);
-		q_state.bind_child_task("p_exhausted", t_exhausted);
-		q_state.bind_child_task("p_due", t_due);
+		q_state.bind_child_task("p_future", t_future, None);
+		q_state.bind_child_task("p_exhausted", t_exhausted, None);
+		q_state.bind_child_task("p_due", t_due, None);
 		q_state.items.get_mut("p_future").unwrap().status = QueueItemStatus::Running;
 		q_state.items.get_mut("p_exhausted").unwrap().status = QueueItemStatus::Pending;
 		q_state.items.get_mut("p_exhausted").unwrap().judgment_hold = true;
