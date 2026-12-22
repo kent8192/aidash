@@ -331,9 +331,7 @@ pub(crate) async fn verify_wait_resolver(
 	} else {
 		None
 	};
-	// Settle Wait is decided by `WaitingState::Settle`, never by the
-	// diagnostic wait cause (ADR 0227 §1).
-	let activity = run.activity(pause_owner, run.state.settle_wait().is_some())?;
+	let activity = run.activity(pause_owner)?;
 	verify_wait_backing(tx, run.id, &run.state, run.is_local(deployment)).await?;
 	if let RunActivity::Suspended(resolver) = &activity {
 		match resolver {
@@ -345,13 +343,16 @@ pub(crate) async fn verify_wait_resolver(
 					)));
 				}
 			}
-			WaitResolver::CardSettle { .. } => {
+			WaitResolver::CardSettle { request_id } => {
+				// The Card Writer settles only the request the Run names, so
+				// another generation's row is no owner of this wait.
 				let exists = native::query_scalar::<Uuid>(
 					&Query::select()
 						.column("run_id")
 						.from("settle_requests")
 						.and_where(Expr::col("failed_at").is_null())
 						.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+						.and_where(Expr::col("request_id").eq(Expr::value(*request_id)))
 						.limit(1)
 						.to_string(PostgresQueryBuilder),
 				)
@@ -360,7 +361,7 @@ pub(crate) async fn verify_wait_resolver(
 				.is_some();
 				if !exists {
 					return Err(Error::Conflict(format!(
-						"Run {} entered CardSettle wait without settle_requests row",
+						"Run {} entered CardSettle wait without settle_requests row {request_id:?}",
 						run.id
 					)));
 				}

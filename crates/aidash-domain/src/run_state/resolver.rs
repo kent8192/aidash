@@ -510,19 +510,18 @@ impl WaitingState {
 impl Run {
 	/// Derive [`RunActivity`] from this Run and its explicitly loaded [`PauseOwner`].
 	///
+	/// Settle Wait is read from the state, with the ID of the one Settle
+	/// Request that may end it (ADR 0227 §1).
+	///
 	/// Fails with [`Error::Invalid`] if the Run is `Paused` without a [`PauseOwner`].
-	pub fn activity(
-		&self,
-		pause_owner: Option<PauseOwner>,
-		settle_wait: bool,
-	) -> Result<RunActivity> {
+	pub fn activity(&self, pause_owner: Option<PauseOwner>) -> Result<RunActivity> {
 		if self.phase().is_terminal() {
 			return Ok(RunActivity::Terminal {
 				phase: self.phase(),
 			});
 		}
 		let control = RunControlState::from_parts(self.control, pause_owner)?;
-		let settle_request = settle_wait.then_some(None);
+		let settle_request = self.state.settle_wait().map(|(request, _)| Some(request));
 		Ok(RunActivity::derive(
 			&self.state,
 			&self.recovery,

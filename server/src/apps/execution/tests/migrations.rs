@@ -13735,8 +13735,31 @@ async fn settle_wait_migration_upgrades_in_flight_requests_and_rolls_back(
 	.await
 	.unwrap();
 
+	// The Run's Stint is open. The upgrade writes Settle Wait and must not end
+	// it, as entering Settle Wait does not.
+	let stint = Uuid::new_v4();
+	sqlx::query(
+		"INSERT INTO stints (id, tenant, run_id, agent_id, agent_version, node, started_at) \
+		 VALUES ($1, $2, $3, 'agent', '1', $4, now())",
+	)
+	.bind(stint)
+	.bind(tenant)
+	.bind(run_id)
+	.bind(&node)
+	.execute(&pool)
+	.await
+	.unwrap();
+
 	// Forward migration upgrades the in-flight row into WaitingState::Settle.
 	fixture.migrate().await;
+	assert!(
+		sqlx::query_scalar::<_, bool>("SELECT ended_at IS NULL FROM stints WHERE id = $1")
+			.bind(stint)
+			.fetch_one(&pool)
+			.await
+			.unwrap(),
+		"the upgrade must not end the Stint of a Run in Settle Wait"
+	);
 	let (request_id, phase, pending): (Uuid, String, Value) = sqlx::query_as(
 		"SELECT sr.request_id, te.phase::text, te.pending \
 		 FROM settle_requests sr JOIN task_executions te ON te.id = sr.run_id \

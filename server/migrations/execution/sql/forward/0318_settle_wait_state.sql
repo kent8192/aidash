@@ -16,42 +16,8 @@ ALTER TABLE public.settle_requests
     ALTER COLUMN request_id DROP DEFAULT,
     ADD CONSTRAINT settle_requests_request_id_key UNIQUE (request_id);
 
-UPDATE public.task_executions AS te
-SET phase = 'WAITING',
-    pending = jsonb_set(
-        jsonb_set(
-            te.pending,
-            '{data}',
-            jsonb_build_object(
-                'reason', 'settle',
-                'request_id', sr.request_id,
-                'resume', jsonb_build_object(
-                    'phase', te.phase,
-                    'data', te.pending->'data'
-                )
-            ),
-            true
-        ),
-        '{requires}',
-        CASE
-            WHEN te.pending ? 'requires'
-                AND jsonb_typeof(te.pending->'requires') = 'array'
-                AND NOT (te.pending->'requires' ? 'settle_wait')
-                THEN (te.pending->'requires') || '["settle_wait"]'::jsonb
-            WHEN te.pending ? 'requires'
-                AND jsonb_typeof(te.pending->'requires') = 'array'
-                THEN te.pending->'requires'
-            ELSE '["settle_wait"]'::jsonb
-        END,
-        true
-    )
-FROM public.settle_requests AS sr
-WHERE sr.tenant = te.tenant
-  AND sr.run_id = te.id
-  AND sr.failed_at IS NULL
-  AND te.causes->'current_wait'->>'kind' = 'settle'
-  AND te.phase IN ('READY', 'THINKING', 'TOOL_CALL');
-
+-- The trigger function comes first: the update below moves Runs to WAITING, and
+-- the old function would end their open Stints and close their Task Layers.
 CREATE OR REPLACE FUNCTION public.aidash_stint_transition() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
@@ -92,3 +58,39 @@ BEGIN
     RETURN NULL;
 END;
 $$;
+
+UPDATE public.task_executions AS te
+SET phase = 'WAITING',
+    pending = jsonb_set(
+        jsonb_set(
+            te.pending,
+            '{data}',
+            jsonb_build_object(
+                'reason', 'settle',
+                'request_id', sr.request_id,
+                'resume', jsonb_build_object(
+                    'phase', te.phase,
+                    'data', te.pending->'data'
+                )
+            ),
+            true
+        ),
+        '{requires}',
+        CASE
+            WHEN te.pending ? 'requires'
+                AND jsonb_typeof(te.pending->'requires') = 'array'
+                AND NOT (te.pending->'requires' ? 'settle_wait')
+                THEN (te.pending->'requires') || '["settle_wait"]'::jsonb
+            WHEN te.pending ? 'requires'
+                AND jsonb_typeof(te.pending->'requires') = 'array'
+                THEN te.pending->'requires'
+            ELSE '["settle_wait"]'::jsonb
+        END,
+        true
+    )
+FROM public.settle_requests AS sr
+WHERE sr.tenant = te.tenant
+  AND sr.run_id = te.id
+  AND sr.failed_at IS NULL
+  AND te.causes->'current_wait'->>'kind' = 'settle'
+  AND te.phase IN ('READY', 'THINKING', 'TOOL_CALL');

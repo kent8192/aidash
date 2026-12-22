@@ -883,19 +883,11 @@ fn apply_step_saved(mut slot: RunSlot, kind: RunEventKind) -> Result<RunTransiti
 		);
 	}
 	if kind.is_pause_event() {
-		// Guard: a pause save never overwrites Cancelled or a terminal phase.
-		if slot.state.phase().is_terminal() || slot.control == RunControl::Cancelled {
-			return Err(Error::Conflict(
-				"cannot pause a terminal or cancelled Run".into(),
-			));
-		}
-		effects.control = ControlEffect::Change {
-			to: RunControl::Paused,
-			source: ControlSource::System,
-			require_active: true,
-		};
-		effects.detach_outages = true;
-		effects.inference_close = InferenceCloseEffect::Orphaned;
+		// A step save carries no owner, so it could only make a Pause that
+		// nobody can lift (ADR 0226, typed resolver §1).
+		return Err(Error::Invalid(format!(
+			"{kind} pauses a Run and must name its owner through PauseRequested"
+		)));
 	}
 	apply_clearing_and_effects(&mut slot, &mut effects);
 	if slot.state.phase().is_terminal() || slot.control == RunControl::Active {
@@ -1267,10 +1259,13 @@ fn apply_observation(
 	}
 }
 
+/// The strongest [`protection_rank`]: a Deployment Administrator's stop.
+const SAFETY_STOP_RANK: u8 = 3;
+
 fn protection_rank(source: ControlSource, kind: Option<intervention::Kind>) -> u8 {
 	match (source, kind) {
 		(ControlSource::DeploymentAdministrator, _) | (_, Some(intervention::Kind::SafetyStop)) => {
-			3
+			SAFETY_STOP_RANK
 		}
 		(_, Some(intervention::Kind::BudgetStop)) => 2,
 		(ControlSource::Tenant, _) | (_, Some(intervention::Kind::ManualPause)) => 2,
@@ -1290,14 +1285,27 @@ fn apply_control(
 			"run is terminal or cancellation is already requested".into(),
 		));
 	}
-	if action == RunControlAction::Resume
-		&& slot.control == RunControl::Paused
-		&& slot.control_source == ControlSource::DeploymentAdministrator
-		&& source == ControlSource::System
-	{
+	// ADR 0101: an administrator only pauses or cancels, and only fresh Tenant
+	// authority lifts a Safety Stop.
+	if action == RunControlAction::Resume && source == ControlSource::DeploymentAdministrator {
 		return Err(Error::Conflict(
-			"system recovery cannot resume a Safety Stop".into(),
+			"a Deployment Administrator cannot resume a Run".into(),
 		));
+	}
+	if slot.control == RunControl::Paused
+		&& protection_rank(slot.control_source, slot.active_intervention) == SAFETY_STOP_RANK
+	{
+		if action == RunControlAction::Resume && source != ControlSource::Tenant {
+			return Err(Error::Conflict(
+				"system recovery cannot resume a Safety Stop".into(),
+			));
+		}
+		// A weaker Pause would hide the Safety Stop from the next Resume.
+		if action == RunControlAction::Pause && source != ControlSource::DeploymentAdministrator {
+			return Err(Error::Conflict(
+				"a weaker pause cannot replace a Safety Stop".into(),
+			));
+		}
 	}
 	let to = action.control();
 	slot.control = to;

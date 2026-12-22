@@ -132,7 +132,6 @@ fn only_a_scheduled_node_retry_carries_its_count_to_the_next_lease(mut run: Run)
 	for event in [
 		RunEventKind::Retrying,
 		RunEventKind::DeciderRetrying,
-		RunEventKind::NodeUnreachable,
 		RunEventKind::ModelCompleted,
 	] {
 		let snapshot = run.worker_snapshot(event).unwrap();
@@ -142,6 +141,31 @@ fn only_a_scheduled_node_retry_carries_its_count_to_the_next_lease(mut run: Run)
 			"{event}"
 		);
 	}
+}
+#[rstest]
+fn a_node_pause_drops_the_retry_count_and_never_comes_from_a_step_save(mut run: Run) {
+	run.recovery.node_retry = 3;
+	assert!(run.worker_snapshot(RunEventKind::NodeUnreachable).is_err());
+	let paused = machine::next(
+		RunSlot::from_run(&run),
+		RunEvent::Observed(machine::StepObservation::PauseRequested {
+			kind: crate::intervention::Kind::OutageExhausted,
+			event_kind: RunEventKind::NodeUnreachable,
+			source: crate::entities::ControlSource::System,
+			detail: "Node unreachable".into(),
+			identity_refresh_scheduled: false,
+			account_suspension_epoch: None,
+			semantic_reason: None,
+			context_reason: None,
+		}),
+		run.updated_at,
+	)
+	.unwrap();
+	assert_eq!(paused.slot.recovery.node_retry, 0);
+	assert_eq!(
+		paused.slot.active_intervention,
+		Some(crate::intervention::Kind::OutageExhausted)
+	);
 }
 #[rstest]
 fn absent_diagnostics_and_retries_remain_absent_for_retry_events(mut run: Run) {

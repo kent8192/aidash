@@ -337,25 +337,35 @@ async fn tool_retry_jitters_local_backoff_and_honors_the_service_minimum(
 }
 
 #[rstest]
+#[case::tool(ExecutionFailure::ToolRetry {
+	count: 1,
+	retry_after: None,
+	message: "not delivered".into(),
+})]
+// A cancel that commits before the step's save reaches recovery as this one.
+#[case::lost_save(ExecutionFailure::DatabaseUnavailable)]
+#[case::deferred(ExecutionFailure::Deferred)]
+#[case::semantic(ExecutionFailure::Semantic(SemanticFailure::Pending))]
+#[case::service(ExecutionFailure::ServiceOutage("Search".into()))]
+#[case::allowance(ExecutionFailure::PlanAllowance("used up".into()))]
+#[case::media(ExecutionFailure::MediaRoute("no route".into()))]
+#[case::authority(ExecutionFailure::Authority(AuthorityFailure::Denied(None)))]
 #[tokio::test]
-async fn a_cancelled_run_does_not_schedule_a_tool_retry(
+async fn a_cancelled_run_delivers_the_cancel_after_any_failure(
 	repository: Repository,
 	now: DateTime<Utc>,
+	#[case] failure: ExecutionFailure,
 ) {
 	repository.run.lock().unwrap().as_mut().unwrap().control = RunControl::Cancelled;
 	assert!(
-		!recover(
-			&repository,
-			repository.token,
-			ExecutionFailure::ToolRetry {
-				count: 1,
-				retry_after: None,
-				message: "not delivered".into()
-			},
-			now
-		)
-		.await
-		.unwrap()
+		!recover(&repository, repository.token, failure, now)
+			.await
+			.unwrap()
+	);
+	assert_eq!(
+		*repository.writes.lock().unwrap(),
+		vec![Write::Save("execution.failure_pending".into())],
+		"the Run is saved once, which releases its lease"
 	);
 	let run = repository.run.lock().unwrap();
 	assert!(

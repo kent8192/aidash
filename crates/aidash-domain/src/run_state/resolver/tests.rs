@@ -626,11 +626,30 @@ fn paused_raw() -> crate::run_state::RawRun {
 }
 
 #[test]
+fn a_settle_wait_names_its_own_request_even_under_a_pause() {
+	let request_id = Uuid::from_u128(0x5e);
+	let mut run = paused_raw().decode().unwrap();
+	run.state = RunState::Waiting(Box::new(WaitingState::Settle {
+		request_id,
+		resume: ResumeState::Ready(Default::default()),
+	}));
+	assert_eq!(
+		run.activity(Some(PauseOwner::Intervention {
+			kind: intervention::Kind::ManualPause,
+		}))
+		.unwrap(),
+		RunActivity::Suspended(WaitResolver::CardSettle {
+			request_id: Some(request_id),
+		})
+	);
+}
+
+#[test]
 fn terminal_after_pause_needs_no_owner() {
 	let mut run = paused_raw().decode().unwrap();
 	run.state = RunState::Completed(TerminalState {});
 	assert_eq!(
-		run.activity(None, false).unwrap(),
+		run.activity(None).unwrap(),
 		RunActivity::Terminal {
 			phase: RunPhase::Completed
 		}
