@@ -34,6 +34,29 @@ fn pinned_failures_fail_and_media_failures_pause_with_their_reasons() {
 	}
 }
 
+/// A worker that only has the classification still settles the boundary (ADR 0253).
+#[test]
+fn placement_and_recipient_limits_keep_their_boundary() {
+	for (error, boundary) in [
+		(
+			NativeError::StaleTaskPodRead,
+			BoundaryFailure::Placement(PlacementFailureCode::StaleGeneration),
+		),
+		(
+			NativeError::RecipientInputLimit("no room".into()),
+			BoundaryFailure::Context(ContextFailureCode::RecipientInputLimit),
+		),
+	] {
+		let failure = classify_failure(&error);
+		assert_eq!(failure.message(), error.to_string());
+		assert!(!failure.retryable() && failure.transient_error().is_none());
+		assert_eq!(
+			aidash_application::recovery::StepFailure::from(failure).boundary,
+			boundary
+		);
+	}
+}
+
 #[test]
 fn a_refused_authority_change_never_fails_a_run() {
 	assert!(matches!(

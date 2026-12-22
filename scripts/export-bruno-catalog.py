@@ -33,6 +33,11 @@ ADDITIONS = {
     ("POST", "/api/threads/{id}/topology/send-holds/{hold}/lift"): ("thread-send-hold-lift", "workspaces/management"),
     ("POST", "/api/marketplace/packages/{key}/recall"): ("marketplace-playbook-recall", "marketplace/management"),
     ("PUT", "/api/threads/{id}/queues/{queue}/limit"): ("thread-queue-limit", "workspaces/management"),
+    ("POST", "/api/threads/{id}/queues/{queue}/resume"): ("thread-queue-resume", "workspaces/management"),
+    ("POST", "/api/threads/{id}/queues/{queue}/pilot"): ("thread-queue-pilot", "workspaces/management"),
+    ("POST", "/api/threads/{id}/queues/{queue}/close"): ("thread-queue-close", "workspaces/management"),
+    ("POST", "/api/threads/{id}/corrections"): ("thread-correct", "workspaces/management"),
+    ("POST", "/api/tasks/{id}/unrecorded-calls/{call}/acknowledge"): ("task-call-acknowledge", "workspaces/management"),
     ("GET", "/api/threads/{id}/topology/history"): ("thread-topology-history", "workspaces/management"),
     ("POST", "/api/threads/{id}/topology/requests"): ("thread-topology-request", "workspaces/management"),
     ("POST", "/api/threads/{id}/topology/drafts"): ("thread-topology-save", "workspaces/management"),
@@ -43,6 +48,7 @@ ADDITIONS = {
     ("GET", "/api/tenants/{tenant}/conductor-model"): ("tenant-conductor-model", "execution_settings"),
     ("PUT", "/api/tenants/{tenant}/conductor-model"): ("tenant-conductor-model-update", "execution_settings"),
     ("GET", "/api/nodes/{node}/kanban"): ("node-kanban", "workspaces/management"),
+    ("GET", "/api/nodes/{node}/reports"): ("node-reports", "workspaces/management"),
     ("PUT", "/api/nodes/{node}/thread-visibility"): ("node-thread-visibility-update", "workspaces/management"),
     ("GET", "/api/scratch-spaces/{id}/threads"): ("scratch-threads", "server/src/apps/workspaces/views/scratch.rs"),
     ("GET", "/api/threads/{thread}/memory/learning"): ("memory-learning-read", "server/src/apps/knowledge/views/memory.rs"),
@@ -125,6 +131,8 @@ ADDITIONS = {
     ("POST", "/api/tenants/{tenant}/flows/{root_task}/stop"): ("flow-stop", "org_chart"),
     ("POST", "/federation/v0.1/scoped/duty-events"): ("duty-node-event", "duty_events"),
     ("POST", "/api/duties/{id}/events/{event}/redeliver"): ("duty-event-redeliver", "server/src/apps/workspaces/views/duty_events.rs"),
+    ("POST", "/api/app"): ("app-graphql", "server/src/apps/collections/graphql.rs"),
+    ("GET", "/api/app/drive/content"): ("app-drive-content", "server/src/apps/collections/drive_content.rs"),
 }
 # An existing method/path whose stale catalog spelling predates both normal
 # native exports. This migration is exact; arbitrary name drift still fails.

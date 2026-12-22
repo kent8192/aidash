@@ -9,6 +9,8 @@ import { ConnectionRequestActions } from "../connections/connection-actions";
 import { connectionAction } from "../notifications/connection";
 import { useTenantAdministration } from "../tenant-administration";
 import { ExternalAgentSignIn } from "./external-agent-sign-in";
+import { ExternalAgentChoice } from "./external-agent-choice";
+import { parseExternalAgentChoice } from "./external-agent-choice-model";
 import { RunPlanUsage } from "../model-source";
 import { X } from "lucide-react";
 import { Button } from "../components/ui/button";
@@ -24,6 +26,8 @@ import { DeclineCall } from "./decline-call";
 import { offeredDecline } from "./decline-call-model";
 import { RemoteExecutions } from "./remote-executions";
 import { FlowStopButton } from "../org-chart";
+import { PromoteEpisodeButton } from "../memory-promotion";
+import { canOfferPromotion } from "../memory-promotion-model";
 import { ReferenceName } from "../record-view";
 import {
   Alert,
@@ -187,6 +191,7 @@ export function OperationsDialog({
     Boolean(subjectTenant) &&
     administration.data?.actions.includes("tenant.update") === true &&
     administration.data.actions.includes("secret.manage");
+  const externalAgentChoice = request && parseExternalAgentChoice(request);
   const pendingConnection =
     request?.kind === "MCP_CONNECTION"
       ? connectionAction(request, subjectTenant)
@@ -364,6 +369,13 @@ export function OperationsDialog({
                   <ExternalAgentSignIn
                     key={request.id}
                     request={request}
+                    submit={submit}
+                  />
+                ) : externalAgentChoice ? (
+                  <ExternalAgentChoice
+                    key={request.id}
+                    request={request}
+                    prompt={externalAgentChoice}
                     submit={submit}
                   />
                 ) : request.kind === "MCP_ELICITATION" ? (
@@ -836,6 +848,17 @@ function RunPanel({
         </div>
       )}
       {controllable && administrator && <SafetyStopPanel run={id} />}
+      {canOfferPromotion(run.phase) &&
+        home &&
+        !administrator &&
+        data.access.kind === "subject" && (
+          <div className="flex flex-wrap gap-2">
+            <PromoteEpisodeButton
+              thread={run.thread_id}
+              source={{ kind: "run", run_id: run.id }}
+            />
+          </div>
+        )}
       {run.control !== "ACTIVE" &&
         run.control_source === "deployment_administrator" && (
           <Hint role="status">
@@ -846,11 +869,7 @@ function RunPanel({
         )}
       <RunPlanUsage run={run} data={data} />
       {run.state_error && <Alert>{run.state_error}</Alert>}
-      {run.error && (
-        <p className="text-xs leading-relaxed text-destructive [overflow-wrap:anywhere]">
-          {run.error}
-        </p>
-      )}
+      <RunCauses causes={run.causes} copy={copy.causes} />
       {query.data?.pages[0].memory_notice_received && (
         <Hint role="status">
           {locale === "ja-JP"
@@ -1139,5 +1158,57 @@ function RunPanel({
         <JsonView value={query.data?.pages[0].memory ?? {}} />
       </Disclosure>
     </>
+  );
+}
+
+/** Why the Run waits, what it last retried after and why it ended (#1848). */
+function RunCauses({
+  causes,
+  copy,
+}: {
+  causes: Run["causes"] | undefined;
+  copy: (typeof collaborationCopy)[keyof typeof collaborationCopy]["causes"];
+}) {
+  const wait = causes?.current_wait;
+  const transient = causes?.last_transient_error;
+  const terminal = causes?.terminal_cause;
+  const unrecorded = causes?.unrecorded_calls ?? [];
+  if (!wait && !transient && !terminal && unrecorded.length === 0) return null;
+  return (
+    <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs leading-relaxed">
+      {wait && (
+        <>
+          <dt className="text-muted-foreground">{copy.currentWait}</dt>
+          <dd className="[overflow-wrap:anywhere]">
+            {copy.wait[wait.kind]}: {wait.detail}
+          </dd>
+        </>
+      )}
+      {terminal && (
+        <>
+          <dt className="text-muted-foreground">{copy.terminalCause}</dt>
+          <dd className="text-destructive [overflow-wrap:anywhere]">
+            {copy.terminal[terminal.kind]}
+            {terminal.detail && `: ${terminal.detail}`}
+          </dd>
+        </>
+      )}
+      {transient && (
+        <>
+          <dt className="text-muted-foreground">{copy.lastTransientError}</dt>
+          <dd>{copy.transient[transient]}</dd>
+        </>
+      )}
+      {unrecorded.length > 0 && (
+        <>
+          <dt className="text-muted-foreground">{copy.unrecordedCalls}</dt>
+          <dd className="[overflow-wrap:anywhere]">
+            {unrecorded
+              .map((call) => copy.unrecordedCall(call.tool, call.moved_on))
+              .join(" ")}
+          </dd>
+        </>
+      )}
+    </dl>
   );
 }

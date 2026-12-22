@@ -96,6 +96,7 @@ impl ScratchAuthority {
 			run: (kind != credentials::PREPARATION).then_some(owner),
 			id: owner,
 			subject: None,
+			key_owner: None,
 			expires: None,
 		}
 		.issue(&mut tx)

@@ -136,7 +136,19 @@ impl Management {
 				&subject,
 			)
 			.await;
-		access.finish(result.map_err(Into::into)).await
+		let saved = access.finish(result.map_err(Into::into)).await?;
+		if name == aidash_domain::external_agent::CLAUDE_API_KEY_SECRET
+			&& let Err(error) =
+				crate::apps::execution::repositories::external_agent_profiles::api_key_changed(
+					&self.runtime.store,
+					&tenant,
+				)
+				.await
+		{
+			// The hold checks its secret again within a minute anyway.
+			tracing::warn!(%tenant, %name, %error, "failed to announce a new External Agent API key");
+		}
+		Ok(saved)
 	}
 	pub async fn delete(
 		&self,

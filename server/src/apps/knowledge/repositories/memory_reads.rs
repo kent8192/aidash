@@ -838,7 +838,7 @@ async fn read_allowed(
 	}
 	match super::sharing::require_unit_in(lease, unit, run, max_visits, true).await {
 		Ok(()) => Ok(true),
-		Err(Error::Forbidden) => Ok(false),
+		Err(Error::Forbidden | Error::ForbiddenBecause(_)) => Ok(false),
 		Err(error) => Err(error),
 	}
 }
@@ -879,7 +879,24 @@ pub(crate) async fn has_reads(
 ///
 /// This judges the Run's own recall by the recall rule; [`walk_invalidity`] is the read walk's.
 pub(crate) async fn invalidity(lease: &mut Lease<'_>, run_id: Uuid) -> Result<Option<Failure>> {
+	if let Some(reason) = check_documents(lease, run_id).await? {
+		return Ok(Some(reason));
+	}
 	own_invalidity(lease, run_id).await
+}
+
+async fn check_documents(lease: &mut Lease<'_>, run_id: Uuid) -> Result<Option<Failure>> {
+	if let Some(access) = lease.access()
+		&& !crate::apps::knowledge::services::memory_lookup::visible(
+			access,
+			super::memory_lookup::Reader::Run(run_id),
+			None,
+		)
+		.await?
+	{
+		return Ok(Some(Failure::Authority));
+	}
+	Ok(None)
 }
 
 /// The reader comes from the authenticated execution lease. A producer can be
@@ -892,6 +909,11 @@ pub(crate) async fn walk_invalidity(
 		access.memory_cause = None;
 		access.read_run != Some(run_id)
 	});
+	// A consumer without legacy Unit reads returns early below. Document
+	// dependencies apply even to that common case.
+	if let Some(reason) = check_documents(lease, run_id).await? {
+		return Ok(Some(reason));
+	}
 	if consumer && let Some(failure) = consumer_invalidity(lease, run_id).await? {
 		return Ok(failure);
 	}
@@ -907,14 +929,14 @@ async fn own_invalidity(lease: &mut Lease<'_>, run_id: Uuid) -> Result<Option<Fa
 	// source, `Forbidden` lost authority.
 	let source = |error: Error| match error {
 		Error::Conflict(_) => Ok(Some(Failure::Invalidated)),
-		Error::Forbidden => Ok(Some(Failure::Authority)),
+		Error::Forbidden | Error::ForbiddenBecause(_) => Ok(Some(Failure::Authority)),
 		error => Err(error),
 	};
 	let binding_change = |error: Error| match error {
 		Error::Conflict(_) | Error::NotFound(_) | Error::Invalid(_) => {
 			Ok(Some(Failure::Configuration))
 		}
-		Error::Forbidden => Ok(Some(Failure::Authority)),
+		Error::Forbidden | Error::ForbiddenBecause(_) => Ok(Some(Failure::Authority)),
 		error => Err(error),
 	};
 	let cached_run = lease
@@ -1324,7 +1346,7 @@ async fn source_read(
 					}
 					_ => match historical_sources(lease, tenant, id, revision).await {
 						Ok(sources) if sources.bank == references.bank => Some(sources.evidence),
-						Ok(_) | Err(Error::Forbidden) => None,
+						Ok(_) | Err(Error::Forbidden | Error::ForbiddenBecause(_)) => None,
 						Err(error) => return Err(error),
 					},
 				};
@@ -1345,7 +1367,7 @@ async fn source_read(
 		},
 		(None, _) => match historical_sources(lease, tenant, id, revision).await {
 			Ok(sources) => sources,
-			Err(Error::Forbidden) => return withdrawn(),
+			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => return withdrawn(),
 			Err(error) => return Err(error),
 		},
 	};
@@ -1374,7 +1396,9 @@ async fn source_read(
 					Some(unit) if unit.revision == revision => unit.content.evidence,
 					_ => match historical_sources(lease, tenant, id, revision).await {
 						Ok(sources) if sources.bank == bank => sources.evidence,
-						Ok(_) | Err(Error::Forbidden) => return withdrawn(),
+						Ok(_) | Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
+							return withdrawn();
+						}
 						Err(error) => return Err(error),
 					},
 				};
@@ -1415,7 +1439,7 @@ async fn source_read(
 		let nested = access.read_block.take();
 		match result {
 			Ok(()) => continue,
-			Err(Error::Forbidden)
+			Err(Error::Forbidden | Error::ForbiddenBecause(_))
 				if matches!(
 					nested,
 					Some(ReadBlock::Memory {
@@ -1426,7 +1450,7 @@ async fn source_read(
 			{
 				return refuse(MemoryCause::Bound);
 			}
-			Err(Error::Forbidden) => {}
+			Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {}
 			Err(Error::Conflict(_)) => return withdrawn(),
 			Err(Error::Invalid(message)) if message == units::TRAVERSAL_BOUND => {
 				return refuse(MemoryCause::Bound);
@@ -1490,7 +1514,7 @@ async fn bank_source(
 	access.recheck_threads.pop();
 	let readable = match resource {
 		Ok(resource) => access.decide(&resource, "thread.read").await?,
-		Err(Error::Forbidden | Error::NotFound(_)) => false,
+		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => false,
 		Err(error) => return Err(error),
 	};
 	if readable {

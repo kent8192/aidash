@@ -204,6 +204,19 @@ export function sortedItemHistory(
   return [...history].sort((a, b) => a.seq - b.seq);
 }
 
+/**
+ * Whether the queue waits out an outage. `waiting_outage` counts every waiting
+ * item, also one that waits for a sign-in, an API key or a person's decision.
+ */
+export function waitsOutOutage(summary?: WorkQueueSummary): boolean {
+  if (!summary) return false;
+  return (
+    !!summary.outage_hold ||
+    !!summary.profile_holds?.some((hold) => hold.kind === "allowance_outage") ||
+    summary.items.some((item) => item.status === "waiting_outage")
+  );
+}
+
 export function resolveSelectedQueue(
   selectedQueue: string,
   doc: Topology,

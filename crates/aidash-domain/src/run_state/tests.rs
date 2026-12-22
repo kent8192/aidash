@@ -67,6 +67,34 @@ fn current_storage_covers_every_phase_and_wait_continuation() {
 		assert_eq!(encode(&state, &recovery).unwrap(), input);
 	}
 }
+
+#[rstest::rstest]
+fn settle_wait_round_trips_all_resume_states_and_keeps_stint_open() {
+	let id = "0b31d0f7-cd83-4f5a-adb8-0d23abb44ebf";
+	let resumes = [
+		json!({"phase":"READY","data":{}}),
+		json!({"phase":"THINKING","data":thinking_data()}),
+		json!({"phase":"TOOL_CALL","data":tool_data()}),
+	];
+	for resume in resumes {
+		let mut input = envelope(json!({"reason":"settle","request_id":id,"resume":resume}));
+		input["requires"] = json!(["settle_wait"]);
+		let (state, recovery) = decode(RunPhase::Waiting, input.clone()).unwrap();
+		assert_eq!(state.phase(), RunPhase::Waiting);
+		assert!(matches!(
+			&state,
+			RunState::Waiting(wait) if !wait.ends_stint() && wait.reason() == "settle" && wait.settle_request_id() == Some(Uuid::parse_str(id).unwrap())
+		));
+		assert_eq!(encode(&state, &recovery).unwrap(), input);
+	}
+	for invalid in [
+		json!({"reason":"settle","resume":{"phase":"READY","data":{}}}),
+		json!({"reason":"settle","request_id":id,"resume":{"phase":"COMPLETED","data":{}}}),
+		json!({"reason":"settle","request_id":"not-a-uuid","resume":{"phase":"READY","data":{}}}),
+	] {
+		assert!(decode(RunPhase::Waiting, envelope(invalid)).is_err());
+	}
+}
 #[rstest::rstest]
 fn unsupported_or_incomplete_machine_payloads_cannot_become_executable() {
 	for input in [
@@ -327,6 +355,79 @@ fn early_abandoned_tasks_require_a_worker_that_can_preserve_them() {
 	assert!(decode(RunPhase::Thinking, pending).is_ok());
 }
 
+#[test]
+fn a_public_skill_rendering_keeps_pinned_renderers_away_for_the_rest_of_the_run() {
+	// Arrange: a provider saw the Run's Skill envelopes without their pins (#2014).
+	let state = RunState::Thinking(ThinkingState::default());
+	let recovery = RecoveryState {
+		public_skill_rendering: true,
+		..Default::default()
+	};
+	let pinned_renderer: Vec<_> = PersistedCapability::ALL
+		.iter()
+		.copied()
+		.filter(|capability| *capability != PersistedCapability::PublicSkillRendering)
+		.collect();
+
+	// Act
+	let pending = encode(&state, &recovery).unwrap();
+	let requires = StateRequirements::from_pending(&pending).unwrap();
+
+	// Assert: only a Worker that renders envelopes without pins may lease it, the
+	// marker survives a reload, and an envelope that omits the requirement is corrupt.
+	assert_eq!(requires.names(), ["public_skill_rendering"]);
+	assert_eq!(requires.unmet(&pinned_renderer), ["public_skill_rendering"]);
+	assert!(requires.unmet(PersistedCapability::supported()).is_empty());
+	let (_, reloaded) = decode(RunPhase::Thinking, pending.clone()).unwrap();
+	assert!(reloaded.public_skill_rendering);
+	let mut short = pending;
+	short.as_object_mut().unwrap().remove("requires");
+	assert!(matches!(
+		decode(RunPhase::Thinking, short).unwrap_err(),
+		Error::Invalid(message) if message.contains("does not cover")
+	));
+	assert!(
+		encode(&state, &RecoveryState::default())
+			.unwrap()
+			.get("requires")
+			.is_none()
+	);
+}
+
+#[rstest::rstest]
+#[case::parked_participant(true)]
+#[case::refused_conductor(false)]
+fn conductor_request_state_requires_a_worker_that_knows_conductor_requests(
+	#[case] participant: bool,
+) {
+	// Arrange: a Participant parked on its Conductor Request, or a Conductor
+	// counting refused turn ends over open requests (ADR 0240).
+	let state = RunState::Thinking(ThinkingState::default());
+	let mut recovery = RecoveryState::default();
+	let request = crate::conductor_request::ConductorRequestId::mint(Uuid::from_u128(1), "ask");
+	if participant {
+		recovery.conductor_request =
+			Some(crate::conductor_request::ConductorRequestGate::awaiting_decision(request));
+	} else {
+		crate::conductor_request::ConductorRefusals::record(
+			&mut recovery.conductor_refusals,
+			vec![request],
+		);
+	}
+
+	// Act
+	let pending = encode(&state, &recovery).unwrap();
+	let requires = StateRequirements::from_pending(&pending).unwrap();
+
+	// Assert: an older worker cannot lease it, and the state round-trips.
+	assert_eq!(requires.names(), ["conductor_requests"]);
+	assert_eq!(requires.unmet(&[]), ["conductor_requests"]);
+	assert!(requires.unmet(PersistedCapability::supported()).is_empty());
+	let (_, decoded) = decode(RunPhase::Thinking, pending).unwrap();
+	assert_eq!(decoded.conductor_request, recovery.conductor_request);
+	assert_eq!(decoded.conductor_refusals, recovery.conductor_refusals);
+}
+
 #[rstest::rstest]
 fn a_requirement_that_falls_short_is_invalid() {
 	// Arrange: a Tool Batch whose envelope does not declare `tool_batch_state`,
@@ -379,9 +480,8 @@ fn a_runnable_run_that_needs_capabilities_is_waiting_for_a_capable_worker() {
 		ledger_worker_ready: false,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: None,
-		lease_until: None,
 		updated_at: Utc::now(),
 	};
 
@@ -392,9 +492,9 @@ fn a_runnable_run_that_needs_capabilities_is_waiting_for_a_capable_worker() {
 		})
 	);
 	assert_eq!(run.lease_wait(&StateRequirements::default()), None);
-	run.lease_until = Some(Utc::now() + chrono::Duration::seconds(30));
+	run.lease_owner = Some(Uuid::nil());
 	assert_eq!(run.lease_wait(&requires), None);
-	run.lease_until = None;
+	run.lease_owner = None;
 	run.control = crate::RunControl::Paused;
 	assert_eq!(run.lease_wait(&requires), None);
 	run.control = crate::RunControl::Cancelled;
