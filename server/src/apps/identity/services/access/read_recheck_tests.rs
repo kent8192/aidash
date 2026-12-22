@@ -1321,6 +1321,15 @@ async fn task_pod_space(fixture: &Fixture) -> Uuid {
 		docker_enabled: false,
 		tenant_id: Some("acme".to_string()),
 	};
+	tx.commit().await.unwrap();
+	crate::apps::execution::repositories::task_pods::ensure_base(&fixture.store, "acme", space)
+		.await;
+	let mut tx = fixture
+		.store
+		.control_pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
 	crate::apps::execution::repositories::task_pods::place(
 		&fixture.store,
 		&mut tx,
@@ -1610,6 +1619,15 @@ async fn stdio_sessions_stay_in_read_recheck_until_the_runner_acknowledges_the_s
 		docker_enabled: false,
 		tenant_id: Some("acme".to_string()),
 	};
+	tx.commit().await.unwrap();
+	crate::apps::execution::repositories::task_pods::ensure_base(&fixture.store, "acme", space_id)
+		.await;
+	let mut tx = fixture
+		.store
+		.control_pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
 	let binding = crate::apps::execution::repositories::task_pods::place(
 		&fixture.store,
 		&mut tx,

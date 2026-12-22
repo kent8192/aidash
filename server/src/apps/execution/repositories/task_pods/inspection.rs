@@ -1,8 +1,9 @@
 //! Inspect and clear Task-affine layers under the Scratch Space access transaction.
 use super::*;
 use crate::authorization::access::Access;
-use aidash_domain::TaskStatus;
+use aidash_domain::{TaskStatus, scratch::lifecycle::MaterializationState};
 use futures_util::{StreamExt as _, stream};
+use materialize::read::ReadyTree;
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct LayerUsage {
@@ -67,8 +68,10 @@ pub(super) fn volume_status(layer: &TaskLayer) -> Option<String> {
 	})
 }
 
+/// The newest of `layer`'s folded and retained trees whose manifest and files
+/// are all stored. Answered from the catalogue alone: a blob is stored while
+/// it is catalogued and no deletion fences it (ADR 0239 §1a).
 pub(super) async fn readable(
-	store: &Store,
 	tx: &mut dyn TransactionExecutor,
 	layer: &TaskLayer,
 ) -> Result<Option<SpaceBaseVersion>> {
@@ -87,37 +90,51 @@ pub(super) async fn readable(
 		else {
 			continue;
 		};
-		let blobs = store.capabilities.blob_store().await?;
-		let manifest = version
-			.digest
-			.parse()
-			.map_err(|_| Error::Invalid("invalid saved tree digest".into()))?;
-		if !blobs.exists(&layer.tenant, manifest).await? {
-			continue;
-		}
-		let files = fold::load_base(
-			store,
-			&layer.tenant,
-			&version.digest,
-			version.manifest_bytes as u64,
-		)
-		.await?;
-		let mut present = true;
-		for digest in files.values() {
-			if !blobs.exists(&layer.tenant, *digest).await? {
-				present = false;
-				break;
-			}
-		}
-		if present {
+		if stored(&mut *tx, &version).await? {
 			return Ok(Some(version));
 		}
 	}
 	Ok(None)
 }
 
+/// Whether the catalogue holds `version`'s manifest and every file it names.
+async fn stored(tx: &mut dyn TransactionExecutor, version: &SpaceBaseVersion) -> Result<bool> {
+	use reinhardt::query::{
+		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+	let mut wanted = bases::members(&mut *tx, version.id).await?;
+	wanted.insert(version.digest.clone());
+	let wanted: Vec<_> = wanted.into_iter().collect();
+	for chunk in wanted.chunks(512) {
+		let fenced = Query::select()
+			.expr(Expr::value(1))
+			.from("core_blob_deletions")
+			.and_where(
+				Expr::col(("core_blob_deletions", "tenant")).equals(("core_blobs", "tenant")),
+			)
+			.and_where(
+				Expr::col(("core_blob_deletions", "digest")).equals(("core_blobs", "digest")),
+			)
+			.to_owned();
+		let held = crate::database::native::query_scalar::<String>(
+			&Query::select()
+				.column("digest")
+				.from("core_blobs")
+				.and_where(Expr::col("tenant").eq(version.tenant.clone()))
+				.and_where(Expr::col("digest").is_in(chunk.iter().cloned()))
+				.and_where(Expr::not_exists(fenced))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_all(&mut *tx)
+		.await?;
+		if held.len() != chunk.len() {
+			return Ok(false);
+		}
+	}
+	Ok(true)
+}
+
 pub(crate) async fn restart_notice(
-	store: &Store,
 	tx: &mut dyn TransactionExecutor,
 	task: Uuid,
 ) -> Result<Option<String>> {
@@ -133,7 +150,7 @@ pub(crate) async fn restart_notice(
 	let Some(reason) = reason(&layer) else {
 		return Ok(None);
 	};
-	let availability = match readable(store, tx, &layer).await {
+	let availability = match readable(tx, &layer).await {
 		Ok(Some(_)) => "An earlier saved tree is readable. It may lack final changes.",
 		Ok(None) => "No saved tree is readable.",
 		Err(_) => "Saved tree availability could not be confirmed.",
@@ -161,7 +178,6 @@ pub(crate) struct PreparedLayer {
 }
 
 pub(crate) async fn prepare_list(
-	store: &Store,
 	access: &mut Access,
 	space: Uuid,
 	administrator: bool,
@@ -200,7 +216,9 @@ pub(crate) async fn prepare_list(
 				&& access.allowed(thread, "message.create").await?;
 			let participant = ended && can_act;
 			let open = super::unsaved::discardable(&layer);
-			let may_clear = participant && layer.state == LayerState::Released.as_str();
+			let may_clear = participant
+				&& layer.state == LayerState::Released.as_str()
+				&& !folding(access.tx.native_mut(), &layer, status).await?;
 			let may_discard = ended && open && (administrator || participant);
 			let may_save_again = unsaved && (administrator || can_act);
 			(may_clear, may_discard, may_save_again)
@@ -208,7 +226,7 @@ pub(crate) async fn prepare_list(
 			(false, false, false)
 		};
 		let readable_version = if layer.lost {
-			readable(store, &mut **access.tx, &layer)
+			readable(&mut **access.tx, &layer)
 				.await
 				.ok()
 				.map(|v| v.is_some())
@@ -353,7 +371,42 @@ pub(crate) async fn clear(access: &mut Access, space: Uuid, task: Uuid) -> Resul
 		false
 	};
 	locks::space(&mut **access.tx, &tenant, space).await?;
+	let layer = TaskLayer::objects()
+		.filter(TaskLayer::field_scratch_space_id().eq(space))
+		.filter(TaskLayer::field_task_id().eq(task))
+		.all_with_executor(&mut **access.tx)
+		.await
+		.map_err(DbError::from)?
+		.pop();
+	if let Some(layer) = &layer
+		&& folding(access.tx.native_mut(), layer, status).await?
+	{
+		return Err(Error::Conflict(
+			"The Task Layer's changes are still being folded. Clear it once they are.".into(),
+		));
+	}
 	purge(&mut access.tx, space, task, preserve).await
+}
+
+/// Whether a completed Task's Layer still holds changes that are about to be
+/// folded; clearing it now would lose them. One whose copy waits for storage
+/// can be cleared: that may be what frees the storage.
+async fn folding(
+	tx: &mut crate::database::native::Transaction,
+	layer: &TaskLayer,
+	status: TaskStatus,
+) -> Result<bool> {
+	if !layer.fold_pending || status != TaskStatus::Completed {
+		return Ok(false);
+	}
+	let copy = if layer.discarded {
+		None
+	} else {
+		inherit::choose(tx, None, layer).await?
+	};
+	Ok(copy.is_none_or(|copy| {
+		copy.materialization_state != MaterializationState::QuotaBlocked.as_str()
+	}))
 }
 
 /// Forget the Released Layer of an ended Task (ADR 0180): its rows and
@@ -411,7 +464,7 @@ pub(super) async fn purge(
 	Ok(())
 }
 
-#[derive(serde::Serialize, schemars::JsonSchema)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct SystemChange {
 	pub path: String,
 	pub removed: bool,
@@ -438,91 +491,124 @@ pub(crate) struct SystemChangesPlan(SystemSource);
 
 enum SystemSource {
 	Ready(Vec<SystemChange>),
-	Copy(Box<super::snapshot::Snapshot>),
+	/// The upper of a saved copy.
+	Copy {
+		tenant: String,
+		tree: Box<ReadyTree>,
+	},
+	/// A saved copy whose tree is not ready: asked for, then retried.
+	Waiting {
+		tenant: String,
+		layer: Uuid,
+		wait: inherit::TreeWait,
+	},
+	/// A saved copy that will never be readable.
+	Failed(Error),
+	/// Nothing was saved: what the Layer inherited.
+	Inherited {
+		tenant: String,
+		version: Box<SpaceBaseVersion>,
+	},
 	Volume(Box<TaskPlacement>),
 }
 
+/// Decide where `task`'s system changes are read from, using the database
+/// alone. A volume is read wherever the Layer holds it, live or not, so
+/// writes after its last checkpoint are seen. A Layer without one answers
+/// from its saved copy, else from what it inherited.
 pub(crate) async fn prepare_system_changes(
-	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	space: Uuid,
 	task: Uuid,
 ) -> Result<SystemChangesPlan> {
-	// The volume is read wherever the Layer holds it, live or not; a Layer
-	// without one answers from its saved copy, else from what it inherited.
-	let pod = TaskPod::objects()
-		.filter(TaskPod::field_scratch_space_id().eq(space))
-		.filter(TaskPod::field_task_id().eq(Some(task)))
+	let layer = TaskLayer::objects()
+		.filter(TaskLayer::field_scratch_space_id().eq(space))
+		.filter(TaskLayer::field_task_id().eq(task))
 		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
-		.pop()
-		.filter(|pod| pod.layer_id.is_some());
-	if let Some(pod) = pod
-		&& let Some(copy) = super::snapshot::Snapshot::of_copy(store, &mut **tx, &pod).await?
-	{
-		return Ok(SystemChangesPlan(SystemSource::Copy(Box::new(copy))));
-	}
-	let binding = match super::volume_placement(&mut **tx, space, task).await {
-		Err(Error::NotFound(_)) => {
-			if let Some(layer) = TaskLayer::objects()
-				.filter(TaskLayer::field_scratch_space_id().eq(space))
-				.filter(TaskLayer::field_task_id().eq(task))
-				.all_with_executor(&mut **tx)
-				.await
-				.map_err(DbError::from)?
-				.pop()
-			{
-				if !layer.discarded
-					&& let Some(inherited_id) = layer.inherited_version_id
-				{
-					let inherited = stint::version(tx, inherited_id).await?;
-					let manifest = fold::load_base(
-						store,
-						&layer.tenant,
-						&inherited.digest,
-						inherited.manifest_bytes as u64,
-					)
-					.await?;
-					if let Some(layout_digest) = manifest.get("layout.json") {
-						let layout: std::collections::BTreeMap<String, serde_json::Value> =
-							serde_json::from_slice(
-								&fold::blob(
-									store,
-									&layer.tenant,
-									*layout_digest,
-									aidash_domain::scratch::fold::MAX_BYTES,
-								)
-								.await?,
-							)?;
-						return Ok(SystemChangesPlan(SystemSource::Ready(
-							layout
-								.into_iter()
-								.filter(|(p, _)| is_system_change_path(p))
-								.map(|(path, item)| SystemChange {
-									path: format!("/{path}"),
-									removed: item["kind"].as_str() == Some("deleted"),
-								})
-								.collect(),
-						)));
-					}
-				}
-				return Ok(SystemChangesPlan(SystemSource::Ready(Vec::new())));
+		.pop();
+	if let Some(layer) = layer.as_ref().filter(|layer| !layer.has_volume) {
+		let tenant = layer.tenant.clone();
+		match inherit::stowed(tx, layer).await? {
+			inherit::Stowed::Ready(tree) => {
+				return Ok(SystemChangesPlan(SystemSource::Copy {
+					tenant,
+					tree: Box::new(tree),
+				}));
 			}
-			return Err(Error::NotFound("Task Pod".into()));
+			inherit::Stowed::Waiting(wait) => {
+				return Ok(SystemChangesPlan(SystemSource::Waiting {
+					tenant,
+					layer: layer.id,
+					wait,
+				}));
+			}
+			inherit::Stowed::Failed(error) => {
+				return Ok(SystemChangesPlan(SystemSource::Failed(error)));
+			}
+			inherit::Stowed::Unsaved => {}
 		}
-		result => result?,
-	};
-	Ok(SystemChangesPlan(SystemSource::Volume(Box::new(binding))))
+	}
+	match super::volume_placement(&mut **tx, space, task).await {
+		Err(Error::NotFound(_)) => {}
+		found => return Ok(SystemChangesPlan(SystemSource::Volume(Box::new(found?)))),
+	}
+	let layer = layer.ok_or_else(|| Error::NotFound("Task Pod".into()))?;
+	Ok(SystemChangesPlan(
+		match layer.inherited_version_id.filter(|_| !layer.discarded) {
+			Some(id) => SystemSource::Inherited {
+				version: Box::new(stint::version(tx, id).await?),
+				tenant: layer.tenant,
+			},
+			None => SystemSource::Ready(Vec::new()),
+		},
+	))
 }
 
+/// Read what [`prepare_system_changes`] planned, with no transaction open.
 pub(crate) async fn finish_system_changes(
 	store: &Store,
 	plan: SystemChangesPlan,
 ) -> Result<Vec<SystemChange>> {
+	crate::database::provider_io::require_no_transaction("Task Layer system changes");
 	match plan.0 {
 		SystemSource::Ready(changes) => Ok(changes),
-		SystemSource::Copy(snapshot) => system_changes_of(&snapshot).await,
+		SystemSource::Copy { tenant, tree } => {
+			let blobs = store.capabilities.blob_store().await?;
+			let upper = materialize::read::upper_manifest(blobs.as_ref(), &tenant, &tree).await?;
+			Ok(system_changes_in(upper))
+		}
+		SystemSource::Waiting {
+			tenant,
+			layer,
+			wait,
+		} => {
+			inherit::request_stowed(store, &tenant, layer, &wait).await?;
+			Err(wait.pending())
+		}
+		SystemSource::Failed(error) => Err(error),
+		SystemSource::Inherited { tenant, version } => {
+			let manifest = fold::load_base(
+				store,
+				&tenant,
+				&version.digest,
+				version.manifest_bytes as u64,
+			)
+			.await?;
+			let Some(layout) = manifest.get("layout.json") else {
+				return Ok(Vec::new());
+			};
+			Ok(system_changes_in(serde_json::from_slice(
+				&fold::blob(
+					store,
+					&tenant,
+					*layout,
+					aidash_domain::scratch::fold::MAX_BYTES,
+				)
+				.await?,
+			)?))
+		}
 		SystemSource::Volume(binding) => {
 			let snapshot = super::snapshot::Snapshot::from_volume(
 				crate::bootstrap::operation_runner(store)?,
@@ -531,6 +617,20 @@ pub(crate) async fn finish_system_changes(
 			system_changes_of(&snapshot).await
 		}
 	}
+}
+
+/// The system changes a stored layout or Upper manifest lists.
+fn system_changes_in(
+	layout: std::collections::BTreeMap<String, serde_json::Value>,
+) -> Vec<SystemChange> {
+	layout
+		.into_iter()
+		.filter(|(p, _)| is_system_change_path(p))
+		.map(|(path, item)| SystemChange {
+			path: format!("/{path}"),
+			removed: item["kind"].as_str() == Some("deleted"),
+		})
+		.collect()
 }
 
 async fn system_changes_of(snapshot: &super::snapshot::Snapshot) -> Result<Vec<SystemChange>> {

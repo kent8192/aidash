@@ -472,6 +472,7 @@ impl Publication {
 			tenant_id: Some(TENANT.into()),
 		};
 		let scope = TenancyScope::tenant(TENANT).unwrap();
+		crate::apps::execution::repositories::task_pods::ensure_base(&store, TENANT, space).await;
 		let mut tx = store.control_pool.begin(&scope).await.unwrap();
 		let placement = crate::apps::execution::repositories::task_pods::place(
 			&store,

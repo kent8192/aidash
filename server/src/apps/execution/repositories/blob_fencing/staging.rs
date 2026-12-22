@@ -46,10 +46,6 @@ use uuid::Uuid;
 pub(crate) const CHUNK: usize = 256;
 
 /// What a staging reservation protects bytes for.
-#[allow(
-	dead_code,
-	reason = "the Checkpoint Tree, Fold, Stint Rebase and Space Base writers (ADR 0239 PR 1B) use these; the snapshot outbox uses the rest"
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Purpose {
 	Snapshot,
@@ -164,7 +160,7 @@ pub(crate) struct Planned {
 /// A table whose rows durably name a digest by `(tenant, id, digest)`.
 #[allow(
 	dead_code,
-	reason = "the Checkpoint Tree, Fold, Stint Rebase and Space Base writers (ADR 0239 PR 1B) use these; the snapshot outbox uses the rest"
+	reason = "every table that can stand in for a pin (ADR 0239 §1b); the current writers pin instead"
 )]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OwnerTable {
@@ -221,21 +217,9 @@ pub(crate) struct Reservations {
 	items: Vec<Reserved>,
 }
 
-#[allow(
-	dead_code,
-	reason = "the Checkpoint Tree, Fold, Stint Rebase and Space Base writers (ADR 0239 PR 1B) use these; the snapshot outbox uses the rest"
-)]
 impl Reservations {
 	pub(crate) fn tenant(&self) -> &str {
 		&self.tenant
-	}
-
-	pub(crate) fn purpose(&self) -> Purpose {
-		self.purpose
-	}
-
-	pub(crate) fn owner(&self) -> Uuid {
-		self.owner
 	}
 
 	pub(crate) fn items(&self) -> &[Reserved] {
@@ -572,10 +556,6 @@ pub(crate) async fn reserve(
 }
 
 /// Extend every reservation's lease. Refuses when any already lapsed.
-#[allow(
-	dead_code,
-	reason = "the Checkpoint Tree, Fold, Stint Rebase and Space Base writers (ADR 0239 PR 1B) use these; the snapshot outbox uses the rest"
-)]
 pub(crate) async fn renew(
 	pool: &Pool,
 	outside: &mut OutsideTx,
@@ -614,10 +594,6 @@ pub(crate) async fn renew(
 
 /// Step 2 for known digests: upload what is missing outside any
 /// transaction with the caller's lent token, at most `concurrency` at once.
-#[allow(
-	dead_code,
-	reason = "the Checkpoint Tree, Fold, Stint Rebase and Space Base writers (ADR 0239 PR 1B) use these; the snapshot outbox uses the rest"
-)]
 pub(crate) async fn upload(
 	blobs: Arc<dyn BlobStore>,
 	outside: &mut OutsideTx,

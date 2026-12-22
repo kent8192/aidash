@@ -168,7 +168,7 @@ async fn place(
 					placement_tx.commit().await?;
 					return Ok(Attempt::Done(binding));
 				}
-				Ok(Err(PlacementWait::Inherit(preparation))) if may_prepare => {
+				Ok(Err(PlacementWait::Prepare(preparation))) if may_prepare => {
 					placement_tx.rollback().await?;
 					return Ok(Attempt::Prepare(preparation));
 				}
@@ -1532,10 +1532,10 @@ pub(crate) async fn capacity_wait_with_live(
 		PlacementWait::Budget => (WaitKind::Budget, None, None),
 		PlacementWait::Cluster(reason) => (WaitKind::Cluster, Some(reason), None),
 		PlacementWait::Checkpoint(pinned) => (WaitKind::Checkpoint, None, pinned),
-		// A tree the caller could not prepare again: it waits on that
-		// checkpoint like any other.
-		PlacementWait::Inherit(preparation) => {
-			(WaitKind::Checkpoint, None, Some(preparation.checkpoint()))
+		// Files the caller could not prepare again: the Task waits like any
+		// other, on the checkpoint they come from when they have one.
+		PlacementWait::Prepare(preparation) => {
+			(WaitKind::Checkpoint, None, preparation.checkpoint())
 		}
 	};
 	let wait = if kind == WaitKind::Checkpoint {

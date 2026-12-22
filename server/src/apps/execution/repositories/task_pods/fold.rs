@@ -1,29 +1,45 @@
 //! Return eligible upper entries to the current Space Base at Task completion.
+//!
+//! The transaction that completes a Task reads only the database: either
+//! nothing is left to fold, or it marks the Layer `fold_pending` and asks for
+//! the copy and the Checkpoint Tree the Fold reads. [`complete_pending`]
+//! folds a marked Layer: one transaction plans, the blobs are read, merged
+//! and staged with no transaction open, and another records the result while
+//! the inputs still hold (ADR 0239 §1b, §2c).
 use super::{
-	snapshot::{Entry, SavedSnapshot, Snapshot, VerifiedSpool},
+	materialize::read::{self, ReadyTree, TreeStatus},
+	publication::{Draft, NewVersion, Staged, contended, sha},
+	snapshot::{self, VerifiedSpool},
 	*,
 };
-use crate::database::native::Transaction;
+use crate::apps::execution::repositories::blob_fencing::staging::Purpose;
+use crate::apps::{execution::models::task_pods::LayerCheckpoint, workspaces::models::Message};
+use crate::database::{native::Transaction, provider_io};
 mod final_children;
-use aidash_domain::scratch::fold::FoldIgnores;
+use aidash_application::{
+	ports::blob_store::BlobStore, scratch::space_base::LayerPatch, tenancy::TenancyScope,
+};
 use aidash_domain::scratch::fold::children::FinalChildren;
+use aidash_domain::scratch::fold::{
+	FoldIgnores, FoldScope, MAX_BYTES, exceeds_limit, file_directory_conflict, regenerable,
+};
 use aidash_domain::{
 	Task,
 	capabilities::Digest,
 	merge::{self, ContentLoader, Resolution},
-	scratch::lifecycle::CheckpointState,
+	scratch::lifecycle::{CheckpointState, MaterializationState},
 };
-use sha2::{Digest as _, Sha256};
-use std::collections::BTreeSet;
-use std::{collections::BTreeMap, io::Cursor};
+use reinhardt::query::{
+	ColumnRef, Expr, ExprTrait as _, JoinType, LockBehavior, LockType, Order, PostgresQueryBuilder,
+	Query, QueryStatementBuilder as _,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tokio::io::AsyncReadExt as _;
 
 pub(super) type Files = BTreeMap<String, Digest>;
-use aidash_domain::scratch::fold::{
-	FoldScope, MAX_BYTES, exceeds_limit, file_directory_conflict, regenerable,
-};
 
-use aidash_application::ports::blob_store::BlobStore;
+/// How often a Fold is computed again after its inputs changed.
+const FOLDS: usize = 3;
 
 pub(super) async fn load_base(
 	store: &Store,
@@ -41,6 +57,7 @@ pub(super) async fn load_base_with(
 	digest: &str,
 	size: u64,
 ) -> Result<Files> {
+	provider_io::require_no_transaction("Space Base manifest read");
 	let manifest = aidash_application::scratch::space_base::read_manifest(
 		blobs,
 		tenant,
@@ -69,6 +86,7 @@ pub(super) async fn blob_with(
 	digest: Digest,
 	limit: u64,
 ) -> Result<Vec<u8>> {
+	provider_io::require_no_transaction("Task Layer blob read");
 	let mut bytes = Vec::new();
 	blobs
 		.get(tenant, digest, None)
@@ -80,7 +98,7 @@ pub(super) async fn blob_with(
 	if bytes.len() as u64 > limit {
 		return Err(Error::Invalid("Fold input exceeds its size limit".into()));
 	}
-	if Digest::from_bytes(Sha256::digest(&bytes).into()) != digest {
+	if sha(&bytes) != digest {
 		return Err(Error::Conflict("Task Layer content digest mismatch".into()));
 	}
 	Ok(bytes)
@@ -105,59 +123,107 @@ fn work_path(path: &str) -> Option<&str> {
 	}
 }
 
-fn hidden(entries: &BTreeMap<String, Entry>, path: &str) -> bool {
-	if matches!(
-		entries.get(""),
-		Some(Entry::Opaque | Entry::Deleted | Entry::Unsupported | Entry::File { .. })
-	) {
-		return true;
-	}
-	path.match_indices('/').any(|(i, _)| {
-		matches!(
-			entries.get(&path[..i]),
-			Some(Entry::Opaque | Entry::Deleted | Entry::Unsupported | Entry::File { .. })
-		)
-	})
+/// A member of an upper, as its archive or its Upper manifest describes it.
+trait Member {
+	/// Whether the lower shows through below this member.
+	fn merges(&self) -> bool;
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn ignore_rules_with(
-	blobs: &dyn BlobStore,
-	tenant: &str,
-	snapshot: Option<&SavedSnapshot>,
+impl Member for snapshot::Entry {
+	fn merges(&self) -> bool {
+		matches!(self, Self::Directory)
+	}
+}
+
+/// A member under `work/` as an Upper manifest records it.
+#[derive(Clone, Copy, Debug)]
+enum Entry {
+	File { digest: Digest, size: u64 },
+	Deleted,
+	Opaque,
+	Directory,
+	Unsupported,
+}
+
+impl Member for Entry {
+	fn merges(&self) -> bool {
+		matches!(self, Self::Directory)
+	}
+}
+
+/// The members a Task physically wrote under `work/`.
+#[derive(Default)]
+struct Upper {
+	entries: BTreeMap<String, Entry>,
+	ctimes: BTreeMap<String, i64>,
+}
+
+impl Upper {
+	fn of(manifest: &BTreeMap<String, serde_json::Value>) -> Result<Self> {
+		let mut upper = Self::default();
+		for (path, item) in manifest {
+			let Some(path) = work_path(path) else {
+				continue;
+			};
+			let invalid = || Error::Invalid(format!("invalid Upper manifest entry work/{path}"));
+			let entry = match item["kind"].as_str() {
+				Some("file") => Entry::File {
+					digest: item["digest"]
+						.as_str()
+						.and_then(|digest| digest.parse().ok())
+						.ok_or_else(invalid)?,
+					size: item["size"].as_u64().ok_or_else(invalid)?,
+				},
+				Some("directory") => Entry::Directory,
+				Some("opaque") => Entry::Opaque,
+				Some("deleted") => Entry::Deleted,
+				Some("symlink" | "fifo" | UNSUPPORTED_KIND) => Entry::Unsupported,
+				_ => return Err(invalid()),
+			};
+			if let Some(ctime) = item["ctime_ns"].as_i64() {
+				upper.ctimes.insert(path.to_owned(), ctime);
+			}
+			upper.entries.insert(path.to_owned(), entry);
+		}
+		Ok(upper)
+	}
+}
+
+fn hidden<E: Member>(entries: &BTreeMap<String, E>, path: &str) -> bool {
+	std::iter::once("")
+		.chain(path.match_indices('/').map(|(i, _)| &path[..i]))
+		.any(|above| entries.get(above).is_some_and(|entry| !entry.merges()))
+}
+
+async fn ignore_rules(
+	draft: &Draft,
 	children: &FinalChildren,
 	ancestor: &Files,
 	entries: &BTreeMap<String, Entry>,
 	thread: &str,
 ) -> Result<FoldIgnores> {
 	let mut rules = FoldIgnores::default();
-	let names: std::collections::BTreeSet<_> = ancestor
+	let names: BTreeSet<_> = ancestor
 		.keys()
 		.chain(entries.keys())
 		.chain(children.edits.keys())
 		.filter(|p| p.starts_with(thread) && p.ends_with("/.gitignore") && !regenerable(p))
 		.collect();
 	for path in names {
-		let bytes = if let Some(edit) = children.edits.get(path) {
+		let digest = if let Some(edit) = children.edits.get(path) {
 			let Some(digest) = edit else { continue };
-			blob_with(blobs, tenant, *digest, 1 << 20).await?
+			*digest
 		} else {
 			match entries.get(path) {
-				Some(Entry::File { offset, size }) if *size <= 1 << 20 => {
-					snapshot
-						.ok_or(Error::Forbidden)?
-						.read(*offset, *size)
-						.await?
-				}
+				Some(Entry::File { digest, size }) if *size <= 1 << 20 => *digest,
 				Some(Entry::File { .. }) => {
 					return Err(Error::Invalid("Task .gitignore exceeds 1 MiB".into()));
 				}
-				None if !hidden(entries, path) => {
-					blob_with(blobs, tenant, ancestor[path], 1 << 20).await?
-				}
+				None if !hidden(entries, path) => ancestor[path],
 				_ => continue,
 			}
 		};
+		let bytes = draft.read(digest, 1 << 20).await?;
 		let (dir, _) = path.rsplit_once('/').unwrap();
 		rules
 			.add(dir, &bytes)
@@ -199,71 +265,120 @@ fn changes(
 	changes
 }
 
-enum Change {
-	Upper(Entry),
-	Stored(Digest, u64),
+/// What a Fold reads, as one transaction saw it.
+struct Inputs {
+	task: Task,
+	layer: Uuid,
+	source: Source,
+	/// The Layer's own base.
+	lower: SpaceBaseVersion,
+	/// The current Space Base.
+	prior: SpaceBaseVersion,
+	/// The Space Base a root Task's starting snapshot was built over, when
+	/// that is not the Layer's base.
+	space_ancestor: Option<SpaceBaseVersion>,
+	inherited: Option<SpaceBaseVersion>,
+	children: Vec<stint::ChildInput>,
+	agents: BTreeSet<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn publish_with(
-	blobs: &dyn BlobStore,
-	tx: &mut Transaction,
-	task: &Task,
-	layer: &mut TaskLayer,
-	snapshot: Option<&SavedSnapshot>,
+/// What the Layer itself wrote.
+enum Source {
+	/// The upper of its saved copy.
+	Saved {
+		tree: Box<ReadyTree>,
+		uninstalled: Option<LayerPatch>,
+	},
+	/// The Layer has no volume and no copy: the patch it would restore.
+	Patch(SpaceBaseVersion),
+	/// Nothing: only completed children's results are folded.
+	Nothing,
+}
+
+impl Source {
+	fn same(&self, other: &Self) -> bool {
+		match (self, other) {
+			(
+				Self::Saved { tree, uninstalled },
+				Self::Saved {
+					tree: other,
+					uninstalled: patch,
+				},
+			) => {
+				tree.checkpoint == other.checkpoint
+					&& tree.upper_manifest.id == other.upper_manifest.id
+					&& uninstalled == patch
+			}
+			(Self::Patch(patch), Self::Patch(other)) => patch.id == other.id,
+			(Self::Nothing, Self::Nothing) => true,
+			_ => false,
+		}
+	}
+}
+
+impl Inputs {
+	fn same(&self, other: &Self) -> bool {
+		let id = |version: &Option<SpaceBaseVersion>| version.as_ref().map(|v| v.id);
+		self.task.id == other.task.id
+			&& self.layer == other.layer
+			&& self.source.same(&other.source)
+			&& self.lower.id == other.lower.id
+			&& self.prior.id == other.prior.id
+			&& id(&self.space_ancestor) == id(&other.space_ancestor)
+			&& id(&self.inherited) == id(&other.inherited)
+			&& stint::same_children(&self.children, &other.children)
+			&& self.agents == other.agents
+	}
+}
+
+/// A computed Fold, valid for the inputs it was computed from.
+struct Folded {
+	inputs: Inputs,
+	/// Appended to the Completion Message.
+	report: String,
+	published: Option<Published>,
+	/// What was not published: conflicting versions and ineligible edits.
+	retained: Option<(NewVersion, i64)>,
+	children: Vec<stint::ChildFold>,
+	staged: Option<Staged>,
+}
+
+/// The files after a Fold: the next Space Base, or a child's result.
+struct Published {
+	version: NewVersion,
+	/// The physical bytes each accepted path was read from.
+	receipt: serde_json::Value,
+}
+
+/// Merge the eligible changes over the current files and add what results to
+/// `draft`. Returns the accepted paths too. A Fold that cannot be evaluated
+/// publishes nothing and says why in `report`.
+async fn publish(
+	draft: &mut Draft,
+	inputs: &Inputs,
+	upper: &Upper,
 	ancestor: &Files,
 	children: &FinalChildren,
 	report: &mut String,
-) -> Result<BTreeSet<String>> {
-	let tenant = &layer.tenant;
-	let members: BTreeMap<_, _> = match snapshot {
-		Some(snapshot) => snapshot
-			.members()
-			.await?
-			.into_iter()
-			.filter_map(|(path, member)| work_path(&path).map(|p| (p.to_owned(), member)))
-			.collect(),
-		None => BTreeMap::new(),
-	};
-	let entries: BTreeMap<_, _> = members.iter().map(|(p, m)| (p.clone(), m.entry)).collect();
-	use reinhardt::query::{
-		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-	};
-	let agents = crate::database::native::query_scalar::<String>(
-		&Query::select()
-			.distinct()
-			.column("agent_id")
-			.from("task_executions")
-			.and_where(Expr::col("task_id").eq(Expr::value(task.id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_all(&mut **tx)
-	.await?;
+) -> Result<(Option<Published>, BTreeSet<String>)> {
+	let task = &inputs.task;
+	let entries = &upper.entries;
 	let scope = FoldScope::new(
 		task.thread_id,
 		task.started_by_duty,
-		agents.iter().map(String::as_str),
+		inputs.agents.iter().map(String::as_str),
 	);
-	let rules = match ignore_rules_with(
-		blobs,
-		tenant,
-		snapshot,
-		children,
-		ancestor,
-		&entries,
-		&scope.thread_directory,
-	)
-	.await
-	{
-		Ok(rules) => rules,
-		Err(Error::Invalid(reason)) => {
-			report.push_str(&format!(
-				"\nTask Layer retained: .gitignore could not be evaluated ({reason})."
-			));
-			return Ok(BTreeSet::new());
-		}
-		Err(error) => return Err(error),
-	};
+	let rules =
+		match ignore_rules(draft, children, ancestor, entries, &scope.thread_directory).await {
+			Ok(rules) => rules,
+			Err(Error::Invalid(reason)) => {
+				report.push_str(&format!(
+					"\nTask Layer retained: .gitignore could not be evaluated ({reason})."
+				));
+				return Ok((None, BTreeSet::new()));
+			}
+			Err(error) => return Err(error),
+		};
 	// Files the Task wrote outside the Fold Scope are not published; name them
 	// in the Completion Message instead of dropping them silently (#1448).
 	let not_folded = scope.not_folded(
@@ -274,55 +389,47 @@ async fn publish_with(
 		children,
 		&rules,
 	);
-	let mut changes: BTreeMap<_, _> = changes(&scope, ancestor, &entries, &rules)
-		.into_iter()
-		.map(|(p, entry)| (p, Change::Upper(entry)))
-		.collect();
-	let sizes = final_children::sizes(tx, tenant, children.edits.values().flatten()).await?;
+	let mut changes = changes(&scope, ancestor, entries, &rules);
+	let sizes = final_children::sizes(draft, children.edits.values().flatten().copied()).await?;
 	for (p, edit) in &children.edits {
 		if scope.includes(p) && !rules.ignored(p) {
 			let change = match edit {
-				Some(d) => Change::Stored(*d, sizes[&d.to_string()] as u64),
-				None => Change::Upper(Entry::Deleted),
+				Some(digest) => Entry::File {
+					digest: *digest,
+					size: sizes[digest],
+				},
+				None => Entry::Deleted,
 			};
 			changes.insert(p.clone(), change);
 		}
 	}
 	changes.retain(|p, _| !children.blocked(p));
 	let bytes = changes.values().fold(0u64, |n, e| match e {
-		Change::Upper(Entry::File { size, .. }) | Change::Stored(_, size) => {
-			n.saturating_add(*size)
-		}
+		Entry::File { size, .. } => n.saturating_add(*size),
 		_ => n,
 	});
 	if exceeds_limit(bytes, changes.len()) {
 		report.push_str("\n\nTask Layer Fold exceeded 2 GiB or 50,000 files. Publish to the Drive or use the Shared Directory instead.");
-		return Ok(BTreeSet::new());
+		return Ok((None, BTreeSet::new()));
 	}
-	let prior = super::base_with(blobs, tx, tenant, layer.scratch_space_id).await?;
 	let mut current = if task.parent_id.is_some() {
 		ancestor.clone()
 	} else {
-		load_base_with(blobs, tenant, &prior.digest, prior.manifest_bytes as u64).await?
+		draft.files(&inputs.prior).await?
 	};
 	// When a root Task (such as a Work Queue item) started from another Task's
 	// unfolded Layer, `ancestor` tracks its starting snapshot while
 	// `space_ancestor_id` records the Space Base that snapshot was built over.
-	let space_ancestor = if task.parent_id.is_none()
-		&& let Some(id) = layer.space_ancestor_id
-		&& id != layer.base_version_id
-	{
-		let row = stint::version(tx, id).await?;
-		Some(load_base_with(blobs, tenant, &row.digest, row.manifest_bytes as u64).await?)
-	} else {
-		None
+	let space_ancestor = match &inputs.space_ancestor {
+		Some(version) => Some(draft.files(version).await?),
+		None => None,
 	};
 	let merge_ancestor = space_ancestor.as_ref().unwrap_or(ancestor);
 	let mut accepted = BTreeSet::new();
 	let mut receipt = BTreeMap::new();
 	// Apply deletions before file/directory replacements.
 	let mut changes: Vec<_> = changes.into_iter().collect();
-	changes.sort_by_key(|(_, e)| !matches!(e, Change::Upper(Entry::Deleted)));
+	changes.sort_by_key(|(_, e)| !matches!(e, Entry::Deleted));
 	for (p, entry) in changes {
 		if aidash_domain::registry::rules::validate_path(&p).is_err() {
 			report.push_str(&format!("\nFold conflict: {p:?} (invalid_path)"));
@@ -330,37 +437,27 @@ async fn publish_with(
 		}
 		let base = merge_ancestor.get(&p).copied();
 		let theirs = current.get(&p).copied();
-		let mut input = None;
-		if matches!(
-			entry,
-			Change::Upper(Entry::File { .. }) | Change::Stored(..)
-		) && file_directory_conflict(&current, &p)
-		{
+		if matches!(entry, Entry::File { .. }) && file_directory_conflict(&current, &p) {
 			report.push_str(&format!("\nFold conflict: {p} (file_directory)"));
 			continue;
 		}
 		let ours = match entry {
-			Change::Stored(d, _) => Some(d),
-			Change::Upper(Entry::File { offset, size }) => {
-				if scope.plugin_data(&p)
-					&& size > aidash_domain::agent_plugin::stdio_session::MAX_PACKED_DATA_BYTES
-				{
-					report.push_str(&format!("\nFold conflict: {p} (plugin_data_too_large)"));
-					continue;
-				}
-				let upper = snapshot.ok_or(Error::Forbidden)?;
-				let d = upper.digest(offset, size).await?;
-				if scope.plugin_data(&p) {
-					let bytes = upper.read(offset, size).await?;
+			Entry::File { digest, size } => {
+				// A child's result passed this check when the child was folded.
+				if scope.plugin_data(&p) && !children.edits.contains_key(&p) {
+					if size > aidash_domain::agent_plugin::stdio_session::MAX_PACKED_DATA_BYTES {
+						report.push_str(&format!("\nFold conflict: {p} (plugin_data_too_large)"));
+						continue;
+					}
+					let bytes = draft.read(digest, size).await?;
 					if aidash_domain::agent_plugin::stdio_session::unpack_data(&bytes).is_none() {
 						report.push_str(&format!("\nFold conflict: {p} (invalid_plugin_data)"));
 						continue;
 					}
 				}
-				input = Some((upper, offset, size));
-				Some(d)
+				Some(digest)
 			}
-			Change::Upper(Entry::Deleted) => None,
+			Entry::Deleted => None,
 			_ => {
 				report.push_str(&format!("\nFold conflict: {p} (unsupported_file_type)"));
 				continue;
@@ -374,17 +471,11 @@ async fn publish_with(
 			&& ours != theirs
 			&& let (Some(b), Some(o), Some(t)) = (base, ours, theirs)
 		{
-			for d in [b, t] {
+			for d in [b, o, t] {
 				loaded
 					.0
-					.insert(d.to_string(), blob_with(blobs, tenant, d, MAX_BYTES).await?);
+					.insert(d.to_string(), draft.read(d, MAX_BYTES).await?);
 			}
-			let bytes = if let Some((upper, offset, size)) = input {
-				upper.read(offset, size).await?
-			} else {
-				blob_with(blobs, tenant, o, MAX_BYTES).await?
-			};
-			loaded.0.insert(o.to_string(), bytes);
 		}
 		let result = if last_writer {
 			Resolution::TakeOurs
@@ -402,7 +493,7 @@ async fn publish_with(
 			accepted.insert(p.clone());
 			// The running preview may still edit the physical upper. Its receipt
 			// must match the observed parent bytes, even if a child changed them.
-			if !children.edits.contains_key(&p) || members.contains_key(&p) {
+			if !children.edits.contains_key(&p) || entries.contains_key(&p) {
 				let physical = if children.edits.contains_key(&p) {
 					children.prior.get(&p).copied()
 				} else {
@@ -412,7 +503,7 @@ async fn publish_with(
 					p.clone(),
 					serde_json::json!({
 						"digest": physical.map(|d|d.to_string()),
-						"ctime_ns":members.get(&p).and_then(|m|m.metadata["ctime_ns"].as_i64()),
+						"ctime_ns": upper.ctimes.get(&p),
 					}),
 				);
 			}
@@ -420,28 +511,13 @@ async fn publish_with(
 		match result {
 			Resolution::TakeOurs => {
 				if let Some(d) = ours {
-					if let Some((upper, offset, size)) = input {
-						let reader = upper.reader(offset, size).await?;
-						bases::store_content_with(blobs, tx, tenant, d, size, Box::pin(reader))
-							.await?;
-					}
 					current.insert(p, d);
 				} else {
 					current.remove(&p);
 				}
 			}
 			Resolution::Merged(bytes) => {
-				let d = Digest::from_bytes(Sha256::digest(&bytes).into());
-				bases::store_content_with(
-					blobs,
-					tx,
-					tenant,
-					d,
-					bytes.len() as u64,
-					Box::pin(Cursor::new(bytes)),
-				)
-				.await?;
-				current.insert(p, d);
+				current.insert(p, draft.add(bytes));
 			}
 			Resolution::Conflict(c) => {
 				report.push_str(&format!(
@@ -452,323 +528,597 @@ async fn publish_with(
 			_ => {}
 		}
 	}
-	let manifest = SpaceBaseManifest::new(current)?;
-	if task.parent_id.is_some() {
-		let version =
-			bases::version_with(blobs, tx, tenant, layer.scratch_space_id, &manifest, false)
-				.await?;
-		layer.result_version_id = Some(version.id);
-		if let Some(parent) = task.parent_id
-			&& inspection::task_info(&mut **tx, parent, false)
-				.await?
-				.is_some_and(|(_, status)| status.is_terminal())
-		{
-			layer.result_parked = Some(true);
-		}
-		layer.last_active_at = Utc::now();
-	} else {
-		bases::replace_with(
-			blobs,
-			tx,
-			tenant,
-			layer.scratch_space_id,
-			Some(prior),
-			&manifest,
-		)
-		.await?;
-	}
-	layer.cleanup_receipt = Some(reinhardt::db::orm::Json(serde_json::to_value(receipt)?));
+	let version = draft.version(current)?;
 	if let Some(notice) = aidash_domain::scratch::fold::not_folded_notice(&not_folded) {
 		report.push_str(&notice);
 	}
-	Ok(accepted)
+	Ok((
+		Some(Published {
+			version,
+			receipt: serde_json::to_value(receipt)?,
+		}),
+		accepted,
+	))
 }
 
-pub(crate) async fn complete(
-	store: &Store,
-	tx: &mut Transaction,
-	task: &Task,
-	report: &mut String,
-) -> Result<()> {
-	if remote_with(&store.deployment, tx, task.id).await? {
-		return Ok(());
-	}
-	let blobs = store.capabilities.blob_store().await?;
-	// Completion holds the Task row. Serialize with Stint starts, participant
-	// clears, placement, and other publications before reading any pending result.
-	let (locked, tenant, space) = Locked::thread_space_in(tx, task.thread_id).await?;
-	let mut locked = locked.with_blobs(blobs);
-	complete_locked(&mut locked, &tenant, space, task, report).await
-}
-
-async fn complete_locked(
-	locked: &mut Locked<'_>,
-	tenant: &str,
-	space: Uuid,
-	task: &Task,
-	report: &mut String,
-) -> Result<()> {
-	let blobs = locked.blob_arc()?;
-	let waiting = {
-		let tx = locked.tx();
-		stint::pending(tx, space, task.id).await?
+/// Read, merge and stage a Fold with no transaction open.
+async fn compute(store: &Store, tenant: &str, inputs: Inputs) -> Result<Folded> {
+	let mut draft = Draft::new(store, tenant).await?;
+	let ancestor = draft.files(&inputs.lower).await?;
+	let manifest = match &inputs.source {
+		Source::Saved { tree, .. } => read::upper_manifest(draft.blobs(), tenant, tree).await?,
+		Source::Patch(_) | Source::Nothing => BTreeMap::new(),
 	};
-	let (pod, mut layer) = {
-		let tx = locked.tx();
-		let required = TaskPod::objects()
-			.filter(TaskPod::field_task_id().eq(Some(task.id)))
-			.filter(TaskPod::field_scratch_space_id().eq(space));
-		let pod = if crate::database::sweep::active() {
-			required
-				.select_for_update()
-				.nowait()
-				.all_with_executor(&mut **tx)
-				.await
-		} else {
-			// lock-wait: foreground completion owns the Task until the entire Fold commits.
-			let locked = required.select_for_update();
-			locked.all_with_executor(&mut **tx).await
-		}
-		.map_err(DbError::from)?
-		.pop();
-		let required = TaskLayer::objects()
-			.filter(TaskLayer::field_task_id().eq(task.id))
-			.filter(TaskLayer::field_scratch_space_id().eq(space));
-		let layer = if crate::database::sweep::active() {
-			required
-				.select_for_update()
-				.nowait()
-				.all_with_executor(&mut **tx)
-				.await
-		} else {
-			// lock-wait: foreground completion owns the Task until the entire Fold commits.
-			let locked = required.select_for_update();
-			locked.all_with_executor(&mut **tx).await
-		}
-		.map_err(DbError::from)?
-		.pop();
-		(pod, layer)
-	};
-	let had_pod = pod.is_some();
-	// A completion commits even if there is no saved copy yet. The outbox
-	// and the maintenance pass both resume through this same locked path.
-	let snapshot = if let Some(l) = &mut layer {
-		let tx = locked.tx();
-		let saved = Snapshot::saved_of(blobs, &mut **tx, l).await?;
-		if saved.is_none() && l.has_volume && l.claim_uid.is_some() && !l.discarded && !l.lost {
-			if !l.fold_pending {
-				l.fold_pending = true;
-				TaskLayer::objects()
-					.save_with_executor(&mut **tx, l)
-					.await
-					.map_err(DbError::from)?;
-			}
-			if l.state == LayerState::Active.as_str() {
-				request_copy_if_needed(tx, l).await?;
-			}
-			return Ok(());
-		}
-		saved
-	} else {
-		None
-	};
-	finish_complete(
-		locked, tenant, space, task, had_pod, layer, waiting, snapshot, report,
-	)
-	.await
-}
-
-/// Complete a deferred completion Fold once the Task Layer's saved copy (or
-/// terminal recovery/loss state) has landed outside Space locks (#1735).
-pub(crate) async fn complete_pending(store: &Store, layer_id: Uuid) -> Result<()> {
-	let Some(initial) = ({
-		let scope = aidash_application::tenancy::TenancyScope::Deployment(
-			aidash_application::tenancy::DeploymentScopeReason::CapabilityMaintenance,
-		);
-		let mut tx = store.control_pool.begin(&scope).await?;
-		let layer = TaskLayer::objects()
-			.filter(TaskLayer::field_id().eq(layer_id))
-			.all_with_executor(&mut *tx)
-			.await
-			.map_err(DbError::from)?
-			.pop();
-		tx.commit().await?;
-		layer.filter(|l| l.fold_pending)
-	}) else {
-		return Ok(());
-	};
-	let blobs = store.capabilities.blob_store().await?;
-	let tx = store
-		.control_pool
-		.begin(&aidash_application::tenancy::TenancyScope::tenant(
-			&initial.tenant,
-		)?)
-		.await?;
-	let mut locked = Locked::space(tx, &initial.tenant, initial.scratch_space_id)
-		.await?
-		.with_blobs(blobs);
-	let tenant = initial.tenant;
-	let space = initial.scratch_space_id;
-	let tx = locked.tx();
-	use reinhardt::query::{
-		ColumnRef, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-	};
-	let Some(task): Option<Task> = crate::database::query_as(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from("tasks")
-			.and_where(Expr::col("id").eq(Expr::value(initial.task_id)))
-			.lock(reinhardt::query::LockType::Update)
-			.lock_behavior(reinhardt::query::LockBehavior::Nowait)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut **tx)
-	.await?
-	else {
-		return Ok(());
-	};
-	// A competing worker may have consumed the Fold or handed the Layer
-	// over. Protect the entire slot, including the newest saved checkpoint,
-	// before choosing a digest or consuming any pending children.
-	let Some(current) = lifecycle::load(tx, layer_id).await? else {
-		return Ok(());
-	};
-	if current.layer.task_id != task.id
-		|| !current.layer.fold_pending
-		|| current.layer.scratch_space_id != space
-		|| current.layer.tenant != tenant
-		|| task.status != aidash_domain::TaskStatus::Completed
-	{
-		return Ok(());
-	}
 	let mut report = String::new();
-	complete_locked(&mut locked, &tenant, space, &task, &mut report).await?;
-	if !report.is_empty() {
-		crate::apps::workspaces::models::Message::extend_completion(
-			&mut **locked.tx(),
-			task.thread_id,
-			task.id,
-			&report,
-		)
-		.await?;
-	}
-	locked.commit().await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn finish_complete(
-	locked: &mut Locked<'_>,
-	tenant: &str,
-	space: Uuid,
-	task: &Task,
-	had_pod: bool,
-	mut layer: Option<TaskLayer>,
-	waiting: Vec<TaskLayer>,
-	snapshot: Option<SavedSnapshot>,
-	report: &mut String,
-) -> Result<()> {
-	let blobs = locked.blob_arc()?;
-	let tx = locked.tx();
-	let released_with_patch = layer
-		.as_ref()
-		.is_some_and(|l| !l.has_volume && l.patch_version_id.is_some());
-	if snapshot.is_none() && waiting.is_empty() && !released_with_patch {
-		if let Some(mut l) = layer
-			&& l.fold_pending
-		{
-			l.fold_pending = false;
-			TaskLayer::objects()
-				.save_with_executor(&mut **tx, &l)
-				.await
-				.map_err(DbError::from)?;
-		}
-		return Ok(());
-	}
-	if !had_pod && layer.is_some() {
-		// A logical parent can be collected during this Fold. Protect its
-		// checkpoint and capture cascades before publishing the result.
-		locks::before_delete(&mut **tx, space, task.id).await?;
-	}
-	if layer.is_none() {
-		// A parent may have delegated all work without ever provisioning a Pod.
-		let current = super::base_with(blobs.as_ref(), tx, tenant, space).await?;
-		let logical = new_layer(
-			Uuid::new_v4(),
-			tenant,
-			space,
-			task.id,
-			current.id,
-			&current,
-			None,
-			0,
-		);
-		layer = Some(lifecycle::insert_without_volume(tx, logical).await?);
-	}
-	let mut layer = layer.ok_or(Error::Forbidden)?;
-	layer.fold_pending = false;
-	let lower = stint::version(tx, layer.base_version_id).await?;
-	let ancestor = load_base_with(
-		blobs.as_ref(),
-		tenant,
-		&lower.digest,
-		lower.manifest_bytes as u64,
-	)
-	.await?;
-	let final_children = if waiting.is_empty() && !released_with_patch {
+	let mut folds = Vec::new();
+	let children = if inputs.children.is_empty() && !matches!(inputs.source, Source::Patch(_)) {
 		FinalChildren::default()
 	} else {
-		let (before, special) = match &snapshot {
-			Some(snapshot) => {
-				let pending_patch = uninstalled_patch(&layer)?;
-				effective_work_with(blobs.as_ref(), tx, tenant, snapshot, pending_patch.as_ref())
-					.await?
+		let (before, special) = match &inputs.source {
+			Source::Saved { uninstalled, .. } => {
+				let work = effective_work(
+					&draft,
+					&ancestor,
+					inputs.inherited.as_ref(),
+					&manifest,
+					uninstalled.as_ref(),
+				)
+				.await?;
+				(work.files, work.special)
 			}
-			None if released_with_patch => {
-				recovered_work_with(blobs.as_ref(), tx, tenant, &layer, &ancestor).await?
+			Source::Patch(patch) => {
+				recovered_work(
+					&draft,
+					ancestor.clone(),
+					Some(patch),
+					inputs.inherited.as_ref(),
+				)
+				.await?
 			}
-			None => (ancestor.clone(), BTreeSet::new()),
+			Source::Nothing => (ancestor.clone(), BTreeSet::new()),
 		};
 		let mut after = before.clone();
-		let conflicts = if waiting.is_empty() {
-			Vec::new()
-		} else {
-			let folded = stint::children_with(
-				blobs.as_ref(),
-				tx,
-				tenant,
-				waiting,
-				&mut after,
-				&special,
-				true,
-			)
-			.await?;
-			for notice in folded.notices {
-				report.push_str("\n\n");
-				report.push_str(&notice);
-			}
-			folded.conflicts
-		};
-		let baseline = if snapshot.is_some() {
+		let (merged, conflicts) =
+			stint::merge_children(&mut draft, &inputs.children, &mut after, &special).await?;
+		for notice in merged.iter().filter_map(|fold| fold.notice.as_ref()) {
+			report.push_str("\n\n");
+			report.push_str(notice);
+		}
+		folds = merged;
+		let baseline = if matches!(inputs.source, Source::Saved { .. }) {
 			before
 		} else {
 			ancestor.clone()
 		};
 		FinalChildren::from_views(baseline, &after, conflicts)
 	};
-	let accepted = publish_with(
-		blobs.as_ref(),
-		tx,
-		task,
-		&mut layer,
-		snapshot.as_ref(),
+	let (published, accepted) = publish(
+		&mut draft,
+		&inputs,
+		&Upper::of(&manifest)?,
 		&ancestor,
-		&final_children,
-		report,
+		&children,
+		&mut report,
 	)
 	.await?;
-	final_children::retain(final_children, blobs.as_ref(), tx, &mut layer, &accepted).await?;
+	let retained = final_children::retain(children, &mut draft, &accepted).await?;
+	let staged = if draft.is_empty() {
+		None
+	} else {
+		// Every other file the new versions name belongs to a version the
+		// inputs name, and those are the same rows when this is recorded.
+		Some(
+			draft
+				.stage(
+					Purpose::Fold,
+					BTreeSet::new(),
+					"a folded file is not stored",
+				)
+				.await?,
+		)
+	};
+	Ok(Folded {
+		inputs,
+		report,
+		published,
+		retained,
+		children: folds,
+		staged,
+	})
+}
+
+/// The saved copy a Fold reads; none for a Layer a person discarded.
+async fn selected(tx: &mut Transaction, layer: &TaskLayer) -> Result<Option<LayerCheckpoint>> {
+	if layer.discarded {
+		return Ok(None);
+	}
+	inherit::choose(tx, None, layer).await
+}
+
+/// Whether a volume without a saved copy can still give one.
+fn awaits_copy(layer: &TaskLayer) -> bool {
+	layer.has_volume && layer.claim_uid.is_some() && !layer.discarded && !layer.lost
+}
+
+/// The Layers of `parent`'s completed children whose own Fold has not
+/// settled. Their results are still to come, so `parent`'s Fold waits.
+pub(super) async fn unfolded_children(
+	tx: &mut Transaction,
+	space: Uuid,
+	parent: Uuid,
+) -> Result<Vec<TaskLayer>> {
+	let completed = Query::select()
+		.column("id")
+		.from("tasks")
+		.and_where(Expr::col("parent_id").eq(Expr::value(parent)))
+		.and_where(Expr::col("status").eq("COMPLETED"))
+		.to_owned();
+	let ids = crate::database::native::query_scalar::<Uuid>(
+		&Query::select()
+			.column("id")
+			.from("execution_task_layers")
+			.and_where(Expr::col("scratch_space_id").eq(Expr::value(space)))
+			.and_where(Expr::col("fold_pending").eq(true))
+			.and_where(Expr::col("task_id").in_subquery(completed))
+			.order_by("id", Order::Asc)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut **tx)
+	.await?;
+	if ids.is_empty() {
+		return Ok(Vec::new());
+	}
+	TaskLayer::objects()
+		.filter(TaskLayer::field_id().is_in(ids))
+		.order_by(&["id"])
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(|error| DbError::from(error).into())
+}
+
+/// Settle a completing Task's Layer from the database alone, inside the
+/// transaction that completes the Task. With nothing to fold this changes
+/// nothing; otherwise the Layer is left `fold_pending` with its copy and
+/// Checkpoint Tree asked for, and [`complete_pending`] folds it.
+pub(crate) async fn complete(store: &Store, tx: &mut Transaction, task: &Task) -> Result<()> {
+	if remote_with(&store.deployment, tx, task.id).await? {
+		return Ok(());
+	}
+	// Completion holds the Task row. Serialize with Stint starts, participant
+	// clears, placement, and other publications before reading any pending result.
+	let (mut locked, tenant, space) = Locked::thread_space_in(tx, task.thread_id).await?;
+	let tx = locked.tx();
+	let waiting = stint::pending(tx, space, task.id).await?;
+	let unfolded = unfolded_children(tx, space, task.id).await?;
+	let found = TaskLayer::objects()
+		.filter(TaskLayer::field_task_id().eq(task.id))
+		.filter(TaskLayer::field_scratch_space_id().eq(space))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?
+		.pop();
+	let rows = match found {
+		Some(layer) => lifecycle::load(tx, layer.id).await?,
+		None => None,
+	};
+	let Some(lifecycle::Rows { mut layer, .. }) = rows else {
+		let Some(child) = waiting.first().or(unfolded.first()) else {
+			return Ok(());
+		};
+		// A parent may have delegated all work without ever provisioning a
+		// Pod. A Space without a current base folds over the one its child
+		// started from.
+		let base = match bases::current_version(&mut **tx, space).await? {
+			Some(version) => version,
+			None => {
+				let ancestor = child.space_ancestor_id.unwrap_or(child.base_version_id);
+				stint::version(tx, ancestor).await?
+			}
+		};
+		let mut logical = new_layer(
+			Uuid::new_v4(),
+			&tenant,
+			space,
+			task.id,
+			base.id,
+			&base,
+			None,
+			0,
+		);
+		logical.fold_pending = true;
+		lifecycle::insert_without_volume(tx, logical).await?;
+		return Ok(());
+	};
+	let saved = selected(tx, &layer).await?;
+	let copying = saved.is_none() && awaits_copy(&layer);
+	let pending = saved.is_some()
+		|| copying
+		|| !waiting.is_empty()
+		|| !unfolded.is_empty()
+		|| (!layer.has_volume && layer.patch_version_id.is_some());
+	if layer.fold_pending != pending {
+		layer.fold_pending = pending;
+		TaskLayer::objects()
+			.save_with_executor(&mut **tx, &layer)
+			.await
+			.map_err(DbError::from)?;
+	}
+	if let Some(saved) = saved {
+		if saved.materialization_state == MaterializationState::NotRequested.as_str() {
+			inherit::request(tx, layer.id, saved.id).await?;
+		}
+	} else if copying && layer.state == LayerState::Active.as_str() {
+		inherit::request_copy(tx, &layer).await?;
+	}
+	Ok(())
+}
+
+/// Fold a Task's Layer right after its completion committed, when what the
+/// Fold reads is already there, and answer the Completion Message as it then
+/// reads. The completion stands whatever happens here: a Fold that cannot run
+/// now stays pending for maintenance.
+pub(crate) async fn settle_completed(
+	store: &Store,
+	scope: &TenancyScope,
+	task: Uuid,
+	message: Uuid,
+) -> Option<String> {
+	let (store, scope) = (store.clone(), scope.clone());
+	provider_io::isolated_task(async move {
+		wake_checkpoint_work();
+		if let Err(error) = settle_now(&store, &scope, task).await {
+			report_deferred(&error, task);
+		}
+		match message_text(&store, &scope, message).await {
+			Ok(text) => text,
+			Err(error) => {
+				tracing::warn!(%error, %task, "Completion Message read failed");
+				None
+			}
+		}
+	})
+	.await
+}
+
+async fn settle_now(store: &Store, scope: &TenancyScope, task: Uuid) -> Result<()> {
+	let mut tx = store.control_pool.begin(scope).await?;
+	let pending = TaskLayer::objects()
+		.filter(TaskLayer::field_task_id().eq(task))
+		.filter(TaskLayer::field_fold_pending().eq(true))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(DbError::from)?;
+	tx.commit().await?;
+	for layer in pending {
+		crate::database::sweep::bounded(complete_pending(store, layer.id)).await?;
+	}
+	Ok(())
+}
+
+async fn message_text(store: &Store, scope: &TenancyScope, id: Uuid) -> Result<Option<String>> {
+	let mut tx = store.control_pool.begin(scope).await?;
+	let message = Message::objects()
+		.filter(Message::field_id().eq(id))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(DbError::from)?
+		.pop();
+	tx.commit().await?;
+	Ok(message.map(|message| message.content))
+}
+
+/// Log a Fold left for maintenance: contention quietly, a fault aloud.
+pub(super) fn report_deferred(error: &Error, owner: Uuid) {
+	if crate::database::sweep::busy(error) || contended(error) {
+		tracing::debug!(%error, %owner, "Task Layer Fold deferred");
+	} else {
+		tracing::warn!(%error, %owner, "Task Layer Fold failed; maintenance retries it");
+	}
+}
+
+/// Fold a completed Task's Layer once its saved copy's Checkpoint Tree, or
+/// its loss, is known (#1735). A no-op while the tree is being prepared.
+/// Runs outside any transaction.
+pub(crate) async fn complete_pending(store: &Store, layer_id: Uuid) -> Result<()> {
+	provider_io::require_no_transaction("Task Layer Fold");
+	let scope = TenancyScope::Deployment(
+		aidash_application::tenancy::DeploymentScopeReason::CapabilityMaintenance,
+	);
+	let mut tx = store.control_pool.begin(&scope).await?;
+	let layer = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(layer_id))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(DbError::from)?
+		.pop();
+	tx.commit().await?;
+	let Some(initial) = layer.filter(|layer| layer.fold_pending) else {
+		return Ok(());
+	};
+	let tenant = initial.tenant.as_str();
+	let mut folded: Option<Folded> = None;
+	for _ in 0..=FOLDS {
+		let step = attempt(store, &initial, folded.as_ref()).await;
+		let computed = folded.take();
+		let retry = computed.is_some();
+		if let Some(staged) = computed.and_then(|folded| folded.staged) {
+			staged.release().await;
+		}
+		match step {
+			Ok(Step::Settled) => return Ok(()),
+			Ok(Step::NoBase) => {
+				bases::ensure(store, tenant, initial.scratch_space_id).await?;
+			}
+			Ok(Step::Fold(inputs)) => folded = Some(compute(store, tenant, *inputs).await?),
+			Err(error) if retry && contended(&error) => {}
+			Err(error) => return Err(error),
+		}
+	}
+	if let Some(staged) = folded.and_then(|folded| folded.staged) {
+		staged.release().await;
+	}
+	Err(Error::TransactionPending)
+}
+
+enum Step {
+	/// Folded, refused, or waiting for something that asks again.
+	Settled,
+	/// The Space has no base yet.
+	NoBase,
+	/// The Layer folds these inputs, or other ones than were computed.
+	Fold(Box<Inputs>),
+}
+
+async fn attempt(store: &Store, initial: &TaskLayer, folded: Option<&Folded>) -> Result<Step> {
+	let tenant = initial.tenant.as_str();
+	let space = initial.scratch_space_id;
+	let tx = store
+		.control_pool
+		.begin(&TenancyScope::tenant(tenant)?)
+		.await?;
+	let mut locked = Locked::space(tx, tenant, space).await?;
+	let tx = locked.tx();
+	let Some(task): Option<Task> = crate::database::query_as(
+		&Query::select()
+			.column(ColumnRef::Asterisk)
+			.from("tasks")
+			.and_where(Expr::col("id").eq(Expr::value(initial.task_id)))
+			.lock(LockType::Update)
+			.lock_behavior(LockBehavior::Nowait)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **tx)
+	.await?
+	else {
+		return Ok(Step::Settled);
+	};
+	// A competing worker may have consumed the Fold or handed the Layer
+	// over. Protect the entire slot, including the newest saved checkpoint,
+	// before choosing a copy or consuming any pending children.
+	let Some(rows) = lifecycle::load(tx, initial.id).await? else {
+		return Ok(Step::Settled);
+	};
+	if rows.layer.task_id != task.id
+		|| !rows.layer.fold_pending
+		|| rows.layer.scratch_space_id != space
+		|| rows.layer.tenant != tenant
+		|| task.status != aidash_domain::TaskStatus::Completed
+	{
+		return Ok(Step::Settled);
+	}
+	if !unfolded_children(tx, space, task.id).await?.is_empty() {
+		return Ok(Step::Settled);
+	}
+	let waiting = stint::pending(tx, space, task.id).await?;
+	let layer = &rows.layer;
+	let source = match selected(tx, layer).await? {
+		Some(saved) => match read::tree_of(&mut **tx, saved.id)
+			.await?
+			.ok_or(Error::TransactionPending)?
+		{
+			TreeStatus::Ready(tree) => Source::Saved {
+				tree: Box::new(tree),
+				uninstalled: uninstalled_patch(layer)?,
+			},
+			TreeStatus::NotRequested => {
+				inherit::request(tx, layer.id, saved.id).await?;
+				locked.commit().await?;
+				wake_checkpoint_work();
+				return Ok(Step::Settled);
+			}
+			TreeStatus::Pending | TreeStatus::QuotaBlocked => return Ok(Step::Settled),
+			TreeStatus::Failed(error) => {
+				refuse(tx, &task, rows.layer, &waiting, &error).await?;
+				locked.commit().await?;
+				notify_parent(&task);
+				return Ok(Step::Settled);
+			}
+		},
+		None if awaits_copy(layer) => {
+			if layer.state == LayerState::Active.as_str() {
+				inherit::request_copy(tx, layer).await?;
+			}
+			locked.commit().await?;
+			wake_checkpoint_work();
+			return Ok(Step::Settled);
+		}
+		None => match layer.patch_version_id.filter(|_| !layer.has_volume) {
+			Some(id) => Source::Patch(stint::version(tx, id).await?),
+			None if waiting.is_empty() => {
+				settle_empty(tx, space, &task, rows).await?;
+				locked.commit().await?;
+				notify_parent(&task);
+				return Ok(Step::Settled);
+			}
+			None => Source::Nothing,
+		},
+	};
+	let Some(prior) = bases::current_version(&mut **tx, space).await? else {
+		return Ok(Step::NoBase);
+	};
+	let space_ancestor = match layer.space_ancestor_id {
+		Some(id) if task.parent_id.is_none() && id != layer.base_version_id => {
+			Some(stint::version(tx, id).await?)
+		}
+		_ => None,
+	};
+	let inherited = match layer.inherited_version_id {
+		Some(id) => Some(stint::version(tx, id).await?),
+		None => None,
+	};
+	let agents = crate::database::native::query_scalar::<String>(
+		&Query::select()
+			.distinct()
+			.column("agent_id")
+			.from("task_executions")
+			.and_where(Expr::col("task_id").eq(Expr::value(task.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut **tx)
+	.await?
+	.into_iter()
+	.collect();
+	let inputs = Inputs {
+		layer: layer.id,
+		source,
+		lower: stint::version(tx, layer.base_version_id).await?,
+		prior,
+		space_ancestor,
+		inherited,
+		children: stint::child_inputs(tx, &waiting).await?,
+		agents,
+		task,
+	};
+	let Some(folded) = folded.filter(|folded| folded.inputs.same(&inputs)) else {
+		return Ok(Step::Fold(Box::new(inputs)));
+	};
+	record(tx, tenant, space, rows, waiting, folded).await?;
+	locked.commit().await?;
+	notify_parent(&inputs.task);
+	Ok(Step::Settled)
+}
+
+/// A settled child may be what its parent's own Fold waits for.
+fn notify_parent(task: &Task) {
+	if task.parent_id.is_some() {
+		wait_release::notify();
+	}
+}
+
+/// End a pending Fold that has nothing left to fold. A Layer that only stood
+/// for the Task's completed children goes with it.
+async fn settle_empty(
+	tx: &mut Transaction,
+	space: Uuid,
+	task: &Task,
+	rows: lifecycle::Rows,
+) -> Result<()> {
+	let lifecycle::Rows {
+		mut layer,
+		pod,
+		checkpoints,
+		..
+	} = rows;
+	let logical = pod.is_none()
+		&& checkpoints.is_empty()
+		&& !layer.has_volume
+		&& layer.result_version_id.is_none()
+		&& layer.retained_version_id.is_none();
+	if logical {
+		locks::before_delete(&mut **tx, space, task.id).await?;
+		TaskLayer::objects()
+			.delete_with_executor(&mut **tx, layer.id)
+			.await
+			.map_err(DbError::from)?;
+		return bases::collect_versions(&mut **tx, space).await;
+	}
+	layer.fold_pending = false;
+	TaskLayer::objects()
+		.save_with_executor(&mut **tx, &layer)
+		.await
+		.map_err(DbError::from)?;
+	Ok(())
+}
+
+/// End a Fold whose saved copy will never be readable (ADR 0239 §3c). The
+/// checkpoint stays saved, the Layer and its children's results stay where
+/// they are, and the Completion Message says why nothing was folded.
+async fn refuse(
+	tx: &mut Transaction,
+	task: &Task,
+	mut layer: TaskLayer,
+	waiting: &[TaskLayer],
+	error: &aidash_domain::scratch::lifecycle::MaterializationError,
+) -> Result<()> {
+	layer.fold_pending = false;
+	TaskLayer::objects()
+		.save_with_executor(&mut **tx, &layer)
+		.await
+		.map_err(DbError::from)?;
+	if !waiting.is_empty() {
+		stint::park_pending(&mut **tx, task).await?;
+	}
+	Message::extend_completion(
+		&mut **tx,
+		task.thread_id,
+		task.id,
+		&format!(
+			"\n\nTask Layer retained: its changes were not folded because its saved checkpoint cannot be read ({}: {}).",
+			error.kind.as_str(),
+			error.detail
+		),
+	)
+	.await
+}
+
+/// Record a computed Fold whose inputs still hold.
+async fn record(
+	tx: &mut Transaction,
+	tenant: &str,
+	space: Uuid,
+	rows: lifecycle::Rows,
+	waiting: Vec<TaskLayer>,
+	folded: &Folded,
+) -> Result<()> {
+	let lifecycle::Rows { mut layer, pod, .. } = rows;
+	let task = &folded.inputs.task;
+	if pod.is_none() {
+		// A logical parent can be collected during this Fold. Protect its
+		// checkpoint and capture cascades before publishing the result.
+		locks::before_delete(&mut **tx, space, task.id).await?;
+	}
+	if let Some(staged) = &folded.staged {
+		staged.promote(tx).await?;
+	}
+	layer.fold_pending = false;
+	if let Some(Published { version, receipt }) = &folded.published {
+		if let Some(parent) = task.parent_id {
+			layer.result_version_id = Some(version.record(tx, tenant, space).await?.id);
+			// A parent that ended takes the result only while its own Fold
+			// still waits for it.
+			if inspection::task_info(&mut **tx, parent, false)
+				.await?
+				.is_some_and(|(_, status)| status.is_terminal())
+				&& !folding(tx, space, parent).await?
+			{
+				layer.result_parked = Some(true);
+			}
+			layer.last_active_at = Utc::now();
+		} else {
+			// Swapping collects unreferenced versions, so the retained one is
+			// recorded after it.
+			let prior = Some(folded.inputs.prior.clone());
+			bases::swap(tx, tenant, space, prior, version).await?;
+		}
+		layer.cleanup_receipt = Some(reinhardt::db::orm::Json(receipt.clone()));
+	}
+	if let Some((version, bytes)) = &folded.retained {
+		layer.retained_version_id = Some(version.record(tx, tenant, space).await?.id);
+		layer.retained_bytes = Some(*bytes);
+	}
+	stint::consume_children(tx, waiting, &folded.children, true).await?;
 	// A Layer row a Pod row still names stays; the machines release it.
-	if !had_pod && layer.retained_version_id.is_none() && layer.result_version_id.is_none() {
+	if pod.is_none() && layer.retained_version_id.is_none() && layer.result_version_id.is_none() {
 		TaskLayer::objects()
 			.delete_with_executor(&mut **tx, layer.id)
 			.await
@@ -779,8 +1129,21 @@ async fn finish_complete(
 			.await
 			.map_err(DbError::from)?;
 	}
-	bases::collect_versions(&mut **tx, space).await?;
-	Ok(())
+	Message::extend_completion(&mut **tx, task.thread_id, task.id, &folded.report).await?;
+	bases::collect_versions(&mut **tx, space).await
+}
+
+/// Whether `task` completed and its own Fold has not settled.
+async fn folding(tx: &mut Transaction, space: Uuid, task: Uuid) -> Result<bool> {
+	Ok(!TaskLayer::objects()
+		.filter(TaskLayer::field_scratch_space_id().eq(space))
+		.filter(TaskLayer::field_task_id().eq(task))
+		.filter(TaskLayer::field_fold_pending().eq(true))
+		.limit(1)
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?
+		.is_empty())
 }
 
 /// Ask `layer` for an on-demand copy and name the checkpoint that answers
@@ -833,10 +1196,6 @@ pub(super) async fn child_base(
 	task: Uuid,
 	base: SpaceBaseVersion,
 ) -> Result<ChildBase> {
-	use reinhardt::query::{
-		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-	};
-	let blobs = locked.blob_arc()?;
 	let deployment = locked
 		.deployment()
 		.cloned()
@@ -872,9 +1231,12 @@ pub(super) async fn child_base(
 			// A released volume (#1384 decision 6) left its tree stored.
 			if let Some(layer) = locked_source(tx, space, predecessor, None).await? {
 				inspection::require_complete(&layer)?;
-				if let Some(version) =
-					recovered_version_with(blobs.as_ref(), tx, tenant, space, &layer).await?
-				{
+				let recovered = match inherit::recovered(locked, tenant, space, &layer).await? {
+					Ok(version) => version,
+					Err(wait) => return Ok(Err(wait)),
+				};
+				if let Some(version) = recovered {
+					let tx = locked.tx();
 					let inherited = match layer.inherited_version_id {
 						Some(id) => Some(stint::version(tx, id).await?),
 						None => None,
@@ -901,9 +1263,13 @@ pub(super) async fn child_base(
 			inspection::require_complete(&layer)?;
 			let space_ancestor = layer.space_ancestor_id.unwrap_or(layer.base_version_id);
 			match inherit::from_layer(locked, tenant, space, task, &layer).await? {
-				inherit::Inherited::Adopted { work, inherited } => {
+				inherit::Inherited::Adopted {
+					work,
+					inherited,
+					space_ancestor: captured,
+				} => {
 					return Ok(Ok((
-						space_ancestor,
+						captured.unwrap_or(space_ancestor),
 						work,
 						Some(inherited),
 						Some("This Task continues from the previous attempt's Task Layer.".into()),
@@ -912,10 +1278,11 @@ pub(super) async fn child_base(
 				inherit::Inherited::Wait(wait) => return Ok(Err(wait)),
 				inherit::Inherited::Unsaved => {}
 			}
-			let tx = locked.tx();
-			if let Some(version) =
-				recovered_version_with(blobs.as_ref(), tx, tenant, space, &layer).await?
-			{
+			let recovered = match inherit::recovered(locked, tenant, space, &layer).await? {
+				Ok(version) => version,
+				Err(wait) => return Ok(Err(wait)),
+			};
+			if let Some(version) = recovered {
 				return Ok(Ok((
 					space_ancestor,
 					version,
@@ -1014,7 +1381,6 @@ async fn snapshot_of(
 	base: SpaceBaseVersion,
 	announce: bool,
 ) -> Result<ChildBase> {
-	let blobs = locked.blob_arc()?;
 	let tx = locked.tx();
 	let pod = TaskPod::objects()
 		.filter(TaskPod::field_scratch_space_id().eq(space))
@@ -1036,9 +1402,13 @@ async fn snapshot_of(
 			&& source_layer.retained_version_id.is_none();
 		if source_layer.has_volume || unfolded_copy {
 			match inherit::from_layer(locked, tenant, space, task, source_layer).await? {
-				inherit::Inherited::Adopted { work, inherited } => {
-					let space_ancestor = source_layer
-						.space_ancestor_id
+				inherit::Inherited::Adopted {
+					work,
+					inherited,
+					space_ancestor,
+				} => {
+					let space_ancestor = space_ancestor
+						.or(source_layer.space_ancestor_id)
 						.unwrap_or(source_layer.base_version_id);
 					return Ok(Ok((
 						space_ancestor,
@@ -1056,11 +1426,14 @@ async fn snapshot_of(
 			}
 		}
 	}
-	let tx = locked.tx();
 	// A released Layer (#1384 decision 6) or a volume that has not claimed a
 	// mount yet is read from its stored tree.
 	if let Some(layer) = layer {
-		let recovered = recovered_version_with(blobs.as_ref(), tx, tenant, space, &layer).await?;
+		let recovered = match inherit::recovered(locked, tenant, space, &layer).await? {
+			Ok(version) => version,
+			Err(wait) => return Ok(Err(wait)),
+		};
+		let tx = locked.tx();
 		let version = match recovered {
 			Some(version) => Some(version),
 			None if !layer.has_volume || layer.inherited_version_id.is_some() => {
@@ -1114,9 +1487,6 @@ async fn retry_source(
 	parent: Uuid,
 	space: Uuid,
 ) -> Result<RetrySource> {
-	use reinhardt::query::{
-		Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-	};
 	let handoff = crate::database::native::query_scalar::<Option<serde_json::Value>>(
 		&Query::select()
 			.column("node_handoff")
@@ -1174,130 +1544,163 @@ async fn retry_source(
 	Ok(RetrySource::Layer(Box::new((pod, layer))))
 }
 
-async fn apply_patch_manifest_with(
-	blobs: &dyn BlobStore,
-	tenant: &str,
-	manifest: &Files,
+/// Lay the changes a recorded patch version carries over `work`.
+pub(super) async fn apply_patch(
+	draft: &Draft,
+	patch: &SpaceBaseVersion,
 	work: &mut Files,
-) -> Result<bool> {
-	let mut patched = false;
-	if let Some(paths) = manifest.get("paths.json") {
-		let changes: BTreeMap<String, Option<String>> =
-			serde_json::from_slice(&blob_with(blobs, tenant, *paths, MAX_BYTES).await?)?;
-		for (path, digest) in changes {
-			patched = true;
-			match digest {
-				Some(digest) => {
-					work.insert(
-						path,
-						digest.parse().map_err(|_| {
-							Error::Invalid("invalid Task Layer patch digest".into())
-						})?,
-					);
-				}
-				None => {
-					work.remove(&path);
-				}
+) -> Result<()> {
+	let manifest = draft.files(patch).await?;
+	apply_patch_manifest(draft, &manifest, work).await
+}
+
+async fn apply_patch_manifest(draft: &Draft, manifest: &Files, work: &mut Files) -> Result<()> {
+	let Some(paths) = manifest.get("paths.json") else {
+		return Ok(());
+	};
+	let changes: BTreeMap<String, Option<String>> =
+		serde_json::from_slice(&draft.read(*paths, MAX_BYTES).await?)?;
+	for (path, digest) in changes {
+		match digest {
+			Some(digest) => {
+				work.insert(
+					path,
+					digest
+						.parse()
+						.map_err(|_| Error::Invalid("invalid Task Layer patch digest".into()))?,
+				);
+			}
+			None => {
+				work.remove(&path);
 			}
 		}
 	}
-	Ok(patched)
+	Ok(())
 }
 
-pub(super) async fn apply_saved_patch_with(
-	blobs: &dyn BlobStore,
-	tx: &mut Transaction,
-	tenant: &str,
-	layer: &TaskLayer,
-	mut work: Files,
-) -> Result<(Files, bool)> {
-	let mut patched = false;
-	if let Some(id) = layer.patch_version_id {
-		let patch = stint::version(tx, id).await?;
-		let manifest =
-			load_base_with(blobs, tenant, &patch.digest, patch.manifest_bytes as u64).await?;
-		patched = apply_patch_manifest_with(blobs, tenant, &manifest, &mut work).await?;
-	}
-	Ok((work, patched))
+/// The layout an inherited snapshot version restores, if it records one.
+async fn inherited_layout(
+	draft: &Draft,
+	inherited: &SpaceBaseVersion,
+) -> Result<Option<BTreeMap<String, serde_json::Value>>> {
+	let manifest = draft.files(inherited).await?;
+	let Some(layout) = manifest.get("layout.json") else {
+		return Ok(None);
+	};
+	Ok(Some(serde_json::from_slice(
+		&draft.read(*layout, MAX_BYTES).await?,
+	)?))
 }
 
+/// The paths of an inherited layout that no merged file may replace.
+fn special_paths(layout: &BTreeMap<String, serde_json::Value>) -> impl Iterator<Item = &str> {
+	layout.iter().filter_map(|(path, item)| {
+		work_path(path).filter(|_| {
+			matches!(
+				item["kind"].as_str(),
+				Some("opaque" | "symlink" | "fifo" | "deleted")
+			)
+		})
+	})
+}
+
+/// The work of a Layer that kept no upper: `work`, its base, with its saved
+/// patch laid over it, and the paths no merged file may replace.
 pub(super) async fn recovered_work(
-	store: &Store,
-	tx: &mut Transaction,
-	tenant: &str,
-	layer: &TaskLayer,
-	ancestor: &Files,
+	draft: &Draft,
+	mut work: Files,
+	patch: Option<&SpaceBaseVersion>,
+	inherited: Option<&SpaceBaseVersion>,
 ) -> Result<(Files, BTreeSet<String>)> {
-	let blobs = store.capabilities.blob_store().await?;
-	recovered_work_with(blobs.as_ref(), tx, tenant, layer, ancestor).await
-}
-
-pub(super) async fn recovered_work_with(
-	blobs: &dyn BlobStore,
-	tx: &mut Transaction,
-	tenant: &str,
-	layer: &TaskLayer,
-	ancestor: &Files,
-) -> Result<(Files, BTreeSet<String>)> {
-	let (work, _) = apply_saved_patch_with(blobs, tx, tenant, layer, ancestor.clone()).await?;
-	let mut special = BTreeSet::new();
-	if let Some(id) = layer.inherited_version_id {
-		let inherited = stint::version(tx, id).await?;
-		let manifest = load_base_with(
-			blobs,
-			tenant,
-			&inherited.digest,
-			inherited.manifest_bytes as u64,
-		)
-		.await?;
-		if let Some(layout) = manifest.get("layout.json") {
-			let meta: BTreeMap<String, serde_json::Value> =
-				serde_json::from_slice(&blob_with(blobs, tenant, *layout, MAX_BYTES).await?)?;
-			for (path, item) in meta {
-				if let Some(p) = work_path(&path)
-					&& matches!(
-						item["kind"].as_str(),
-						Some("opaque" | "symlink" | "fifo" | "deleted")
-					) {
-					special.insert(p.to_owned());
-				}
-			}
-		}
+	if let Some(patch) = patch {
+		apply_patch(draft, patch, &mut work).await?;
 	}
+	let layout = match inherited {
+		Some(inherited) => inherited_layout(draft, inherited)
+			.await?
+			.unwrap_or_default(),
+		None => BTreeMap::new(),
+	};
+	let special = special_paths(&layout).map(str::to_owned).collect();
 	Ok((work, special))
 }
 
-/// The predecessor's last verified tree: its folded result, a retained result,
-/// or its base with the latest observed patch applied. `None` when it never
-/// wrote anything verifiable.
-pub(super) async fn recovered_version_with(
-	blobs: &dyn BlobStore,
-	tx: &mut Transaction,
-	tenant: &str,
-	space: Uuid,
-	layer: &TaskLayer,
-) -> Result<Option<SpaceBaseVersion>> {
-	if let Some(id) = layer.result_version_id.or(layer.retained_version_id) {
-		return Ok(Some(stint::version(tx, id).await?));
+/// The work a Layer with a kept upper shows.
+pub(super) struct Work {
+	/// With the uninstalled patch, when it applies.
+	pub files: Files,
+	/// Without it: what the upper alone shows over its lower.
+	pub kept: Files,
+	/// Whether the uninstalled patch applies, so `files` has its changes.
+	pub patched: bool,
+	/// Paths no merged file may replace.
+	pub special: BTreeSet<String>,
+}
+
+/// Lay an Upper manifest over `lower`, the files the Layer mounts now. An
+/// uninstalled patch lies under an upper that wrote nothing under `work/`,
+/// as the next mount would install it.
+pub(super) async fn effective_work(
+	draft: &Draft,
+	lower: &Files,
+	inherited: Option<&SpaceBaseVersion>,
+	upper: &BTreeMap<String, serde_json::Value>,
+	uninstalled: Option<&LayerPatch>,
+) -> Result<Work> {
+	let Upper { entries, .. } = Upper::of(upper)?;
+	let mut special = BTreeSet::new();
+	if let Some(inherited) = inherited {
+		let layout = inherited_layout(draft, inherited)
+			.await?
+			.ok_or_else(|| Error::Invalid("missing child snapshot layout".into()))?;
+		special.extend(
+			special_paths(&layout)
+				.filter(|p| !entries.contains_key(*p) && !hidden(&entries, p))
+				.map(str::to_owned),
+		);
 	}
-	let lower = stint::version(tx, layer.base_version_id).await?;
-	let base_files =
-		load_base_with(blobs, tenant, &lower.digest, lower.manifest_bytes as u64).await?;
-	let (work, patched) = apply_saved_patch_with(blobs, tx, tenant, layer, base_files).await?;
-	if work.is_empty() && !patched {
-		return Ok(None);
+	special.extend(
+		entries
+			.iter()
+			.filter(|(_, e)| matches!(e, Entry::Unsupported | Entry::Opaque | Entry::Deleted))
+			.map(|(p, _)| p.clone()),
+	);
+	for (path, entry) in &entries {
+		if matches!(entry, Entry::File { .. }) {
+			aidash_domain::registry::rules::validate_path(path)?;
+		}
 	}
-	Ok(Some(
-		bases::version_with(
-			blobs,
-			tx,
-			tenant,
-			space,
-			&SpaceBaseManifest::new(work)?,
-			false,
-		)
-		.await?,
-	))
+	let over = |mut files: Files| {
+		files.retain(|p, _| !hidden(&entries, p) && !entries.contains_key(p));
+		files.extend(entries.iter().filter_map(|(p, entry)| match entry {
+			Entry::File { digest, .. } => Some((p.clone(), *digest)),
+			_ => None,
+		}));
+		files
+	};
+	let kept = over(lower.clone());
+	let applied = uninstalled.filter(|_| entries.keys().all(String::is_empty));
+	let files = match applied {
+		Some(patch) => {
+			let mut patched = lower.clone();
+			let manifest = load_base_with(
+				draft.blobs(),
+				draft.tenant(),
+				&patch.digest,
+				patch.manifest_bytes,
+			)
+			.await?;
+			apply_patch_manifest(draft, &manifest, &mut patched).await?;
+			over(patched)
+		}
+		None => kept.clone(),
+	};
+	Ok(Work {
+		files,
+		kept,
+		patched: applied.is_some(),
+		special,
+	})
 }
 
 /// One distinct file of an acquired release: its range in the release's
@@ -1315,7 +1718,7 @@ pub(super) struct AcquiredRelease {
 	pub work: Files,
 	pub layout: BTreeMap<String, serde_json::Value>,
 	pub spool: VerifiedSpool,
-	pub files: std::collections::HashMap<Digest, AcquiredBlob>,
+	pub files: HashMap<Digest, AcquiredBlob>,
 }
 
 /// The work files of a base manifest and the layout of an inherited
@@ -1342,7 +1745,7 @@ pub(super) async fn load_release_inputs_with(
 pub(super) async fn apply_uninstalled_patch_with(
 	blobs: &dyn BlobStore,
 	tenant: &str,
-	patch: &aidash_application::scratch::space_base::LayerPatch,
+	patch: &LayerPatch,
 	work: &mut Files,
 	layout: &mut BTreeMap<String, serde_json::Value>,
 ) -> Result<()> {
@@ -1380,14 +1783,14 @@ pub(super) const UNSUPPORTED_KIND: &str = "unsupported";
 
 fn finish_layout_member(
 	p: &str,
-	member_entry: Entry,
+	member_entry: snapshot::Entry,
 	mut meta: serde_json::Value,
 	file_digest: Option<Digest>,
 	work: &mut Files,
 	layout: &mut BTreeMap<String, serde_json::Value>,
 ) -> Result<()> {
 	let kind = match member_entry {
-		Entry::File { .. } => {
+		snapshot::Entry::File { .. } => {
 			let d = file_digest.ok_or(Error::Forbidden)?;
 			if let Some(expected) = meta.get("digest").and_then(|v| v.as_str()) {
 				let expected: Digest = expected
@@ -1403,14 +1806,14 @@ fn finish_layout_member(
 			}
 			"file"
 		}
-		Entry::Directory => "directory",
-		Entry::Opaque => "opaque",
-		Entry::Deleted => "deleted",
-		Entry::Unsupported if meta["symlink"].is_string() => "symlink",
-		Entry::Unsupported if meta["fifo"] == true => "fifo",
+		snapshot::Entry::Directory => "directory",
+		snapshot::Entry::Opaque => "opaque",
+		snapshot::Entry::Deleted => "deleted",
+		snapshot::Entry::Unsupported if meta["symlink"].is_string() => "symlink",
+		snapshot::Entry::Unsupported if meta["fifo"] == true => "fifo",
 		// A Checkpoint Tree keeps every physical member; the readers that
 		// restore it refuse the path (ADR 0239 §2b).
-		Entry::Unsupported => UNSUPPORTED_KIND,
+		snapshot::Entry::Unsupported => UNSUPPORTED_KIND,
 	};
 	meta["kind"] = serde_json::json!(kind);
 	layout.insert(p.to_owned(), meta);
@@ -1422,9 +1825,7 @@ pub(super) fn cannot_represent(path: &str) -> Error {
 	Error::Conflict(format!("Child snapshot cannot represent {path}"))
 }
 
-pub(super) fn uninstalled_patch(
-	layer: &TaskLayer,
-) -> Result<Option<aidash_application::scratch::space_base::LayerPatch>> {
+pub(super) fn uninstalled_patch(layer: &TaskLayer) -> Result<Option<LayerPatch>> {
 	let Some(patch) = layer.boot_patch.as_ref() else {
 		return Ok(None);
 	};
@@ -1441,7 +1842,7 @@ pub(super) fn uninstalled_patch(
 /// file range is hashed once.
 pub(super) async fn derive_release(
 	spool: VerifiedSpool,
-	members: BTreeMap<String, super::snapshot::Member>,
+	members: BTreeMap<String, snapshot::Member>,
 	mut work: Files,
 	mut layout: BTreeMap<String, serde_json::Value>,
 ) -> Result<AcquiredRelease> {
@@ -1454,14 +1855,14 @@ pub(super) async fn derive_release(
 	// Hardlinks share a range: each distinct range is hashed once.
 	let digests = spool
 		.digests(members.values().filter_map(|member| match member.entry {
-			Entry::File { offset, size } => Some((offset, size)),
+			snapshot::Entry::File { offset, size } => Some((offset, size)),
 			_ => None,
 		}))
 		.await?;
-	let mut files = std::collections::HashMap::new();
+	let mut files = HashMap::new();
 	for (p, member) in members {
 		aidash_domain::registry::rules::validate_path(&p)?;
-		let file_digest = if let Entry::File { offset, size } = member.entry {
+		let file_digest = if let snapshot::Entry::File { offset, size } = member.entry {
 			let d = digests[&(offset, size)];
 			files.entry(d).or_insert(AcquiredBlob {
 				digest: d,
@@ -1492,23 +1893,18 @@ pub(super) async fn derive_release(
 fn uncompressed_restore_bytes(
 	base: &Files,
 	layout: &BTreeMap<String, serde_json::Value>,
-	patch_paths: Option<&BTreeMap<String, Option<String>>>,
-	sizes: &std::collections::HashMap<Digest, u64>,
+	changes: &BTreeMap<String, Option<Digest>>,
+	sizes: &HashMap<Digest, u64>,
 ) -> Result<i64> {
 	let mut total = 0u64;
-	if let Some(paths) = patch_paths {
-		for digest in paths.values().flatten() {
-			let d: Digest = digest
-				.parse()
-				.map_err(|_| Error::Invalid("invalid patch digest".into()))?;
-			let size = sizes
-				.get(&d)
-				.copied()
-				.ok_or_else(|| Error::NotFound(format!("missing patch object {d} size")))?;
-			total = total
-				.checked_add(size)
-				.ok_or_else(|| Error::Invalid("restore size overflow".into()))?;
-		}
+	for digest in changes.values().flatten() {
+		let size = sizes
+			.get(digest)
+			.copied()
+			.ok_or_else(|| Error::NotFound(format!("missing patch object {digest} size")))?;
+		total = total
+			.checked_add(size)
+			.ok_or_else(|| Error::Invalid("restore size overflow".into()))?;
 	}
 
 	let opaque_work: Vec<&str> = layout
@@ -1526,7 +1922,7 @@ fn uncompressed_restore_bytes(
 			continue;
 		}
 		if let Some(rel) = name.strip_prefix("work/") {
-			if patch_paths.is_some_and(|paths| paths.contains_key(rel)) {
+			if changes.contains_key(rel) {
 				continue;
 			}
 			let Some(base_digest) = base.get(rel).copied() else {
@@ -1604,250 +2000,130 @@ fn uncompressed_restore_bytes(
 	i64::try_from(total).map_err(|_| Error::Invalid("restore size overflow".into()))
 }
 
-/// Compute the uncompressed restore size in bytes for a released or ended Layer.
-/// Returns `None` when no durable size information is available.
-pub(crate) async fn compute_restore_bytes_with(
-	blobs: &dyn BlobStore,
+/// What a Layer without a volume restores when nothing is laid over its
+/// base, as one transaction saw it.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum RestoreSource {
+	/// Known from the database, or known to be unknown.
+	Bytes(Option<i64>),
+	/// A folded or retained version, whose files are added up.
+	Version(Box<SpaceBaseVersion>),
+}
+
+/// Where the uncompressed restore size of a released or ended Layer comes
+/// from. A saved copy's size is the one its Checkpoint Tree verified; until
+/// the tree is ready the archive's stored size stands in for it. No archive
+/// is read.
+pub(super) async fn restore_source(
 	tx: &mut Transaction,
-	tenant: &str,
 	layer: &TaskLayer,
-) -> Result<Option<i64>> {
-	use reinhardt::query::{
-		Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-	};
-
-	if layer.inherited_version_id.is_some() || layer.patch_version_id.is_some() {
-		let base_row = stint::version(tx, layer.base_version_id).await?;
-		let base_digest: Digest = base_row
-			.digest
-			.parse()
-			.map_err(|_| Error::Invalid("invalid base manifest digest".into()))?;
-		let Ok(base_manifest) = aidash_application::scratch::space_base::read_manifest(
-			blobs,
-			tenant,
-			base_digest,
-			base_row.manifest_bytes as u64,
-		)
-		.await
-		else {
-			return Ok(None);
-		};
-		let base_files: Files = base_manifest
-			.files()
-			.map(|(p, d)| (p.to_owned(), d))
-			.collect();
-		let mut needed: std::collections::HashSet<Digest> = base_files.values().copied().collect();
-
-		let layout = if let Some(inherited_id) = layer.inherited_version_id {
-			let inherited_row = stint::version(tx, inherited_id).await?;
-			let inherited_digest: Digest = inherited_row
-				.digest
-				.parse()
-				.map_err(|_| Error::Invalid("invalid inherited manifest digest".into()))?;
-			let Ok(inherited_manifest) = aidash_application::scratch::space_base::read_manifest(
-				blobs,
-				tenant,
-				inherited_digest,
-				inherited_row.manifest_bytes as u64,
-			)
-			.await
-			else {
-				return Ok(None);
-			};
-			let inherited_files: Files = inherited_manifest
-				.files()
-				.map(|(p, d)| (p.to_owned(), d))
-				.collect();
-			let Some(layout_digest) = inherited_files.get("layout.json").copied() else {
-				return Ok(None);
-			};
-			let Ok(raw) = blob_with(blobs, tenant, layout_digest, MAX_BYTES).await else {
-				return Ok(None);
-			};
-			let layout: BTreeMap<String, serde_json::Value> = serde_json::from_slice(&raw)?;
-			for item in layout.values() {
-				if item["kind"].as_str() == Some("file")
-					&& let Some(d) = item["digest"].as_str().and_then(|s| s.parse().ok())
-				{
-					needed.insert(d);
-				}
-			}
-			layout
-		} else {
-			BTreeMap::new()
-		};
-
-		let patch_paths = if let Some(patch_id) = layer.patch_version_id {
-			let patch_row = stint::version(tx, patch_id).await?;
-			let patch_digest: Digest = patch_row
-				.digest
-				.parse()
-				.map_err(|_| Error::Invalid("invalid patch manifest digest".into()))?;
-			let Ok(patch_manifest) = aidash_application::scratch::space_base::read_manifest(
-				blobs,
-				tenant,
-				patch_digest,
-				patch_row.manifest_bytes as u64,
-			)
-			.await
-			else {
-				return Ok(None);
-			};
-			let patch_files: Files = patch_manifest
-				.files()
-				.map(|(p, d)| (p.to_owned(), d))
-				.collect();
-			let Some(paths_digest) = patch_files.get("paths.json").copied() else {
-				return Ok(None);
-			};
-			let Ok(raw) = blob_with(blobs, tenant, paths_digest, MAX_BYTES).await else {
-				return Ok(None);
-			};
-			let paths: BTreeMap<String, Option<String>> = serde_json::from_slice(&raw)?;
-			for d in paths.values().flatten() {
-				if let Ok(parsed) = d.parse() {
-					needed.insert(parsed);
-				}
-			}
-			Some(paths)
-		} else {
-			None
-		};
-
-		let sizes = optional_blob_sizes(blobs, tx, tenant, &needed).await?;
-		return uncompressed_restore_bytes(&base_files, &layout, patch_paths.as_ref(), &sizes)
-			.map(Some);
-	}
-
+) -> Result<RestoreSource> {
 	if let Some(retained) = layer.retained_bytes {
-		return Ok(Some(retained));
+		return Ok(RestoreSource::Bytes(Some(retained)));
 	}
-	if let Some(version_id) = layer.retained_version_id.or(layer.result_version_id) {
-		let row = stint::version(tx, version_id).await?;
-		let digest: Digest = row
-			.digest
-			.parse()
-			.map_err(|_| Error::Invalid("invalid version manifest digest".into()))?;
-		if let Ok(manifest) = aidash_application::scratch::space_base::read_manifest(
-			blobs,
-			tenant,
-			digest,
-			row.manifest_bytes as u64,
-		)
+	if let Some(id) = layer.retained_version_id.or(layer.result_version_id) {
+		return Ok(RestoreSource::Version(Box::new(
+			stint::version(tx, id).await?,
+		)));
+	}
+	let checkpoints = LayerCheckpoint::objects()
+		.filter(LayerCheckpoint::field_layer_id().eq(layer.id))
+		.all_with_executor(&mut **tx)
 		.await
-		{
-			let needed: std::collections::HashSet<Digest> =
-				manifest.files().map(|(_, d)| d).collect();
-			let sizes = optional_blob_sizes(blobs, tx, tenant, &needed).await?;
-			let mut total = 0u64;
-			for (_, d) in manifest.files() {
-				let Some(&sz) = sizes.get(&d) else {
-					return Ok(None);
-				};
-				total = total
-					.checked_add(sz)
-					.ok_or_else(|| Error::Invalid("restore size overflow".into()))?;
-			}
-			return i64::try_from(total)
-				.map(Some)
-				.map_err(|_| Error::Invalid("restore size overflow".into()));
-		}
-		return Ok(None);
+		.map_err(DbError::from)?;
+	let saved = checkpoints
+		.iter()
+		.filter(|row| row.state == CheckpointState::Saved.as_str() && row.digest.is_some())
+		.filter(|row| layer.stint_delta.is_none() || row.digest == layer.stint_delta)
+		.max_by_key(|row| (row.ended_at, row.id));
+	if let Some(bytes) = saved
+		.filter(|row| row.materialization_state == MaterializationState::Ready.as_str())
+		.and_then(|row| row.restore_uncompressed_bytes)
+	{
+		return Ok(RestoreSource::Bytes(Some(bytes)));
 	}
-
-	let checkpoint_digest = if let Some(d) = layer.stint_delta.as_deref() {
-		d.parse::<Digest>().ok()
-	} else {
-		crate::database::native::query_scalar::<Option<String>>(
-			&Query::select()
-				.column("digest")
-				.from("execution_layer_checkpoints")
-				.and_where(Expr::col("layer_id").eq(Expr::value(layer.id)))
-				.and_where(Expr::col("state").eq("saved"))
-				.order_by("ended_at", Order::Desc)
-				.order_by("id", Order::Desc)
-				.limit(1)
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut **tx)
-		.await?
-		.flatten()
-		.and_then(|s| s.parse::<Digest>().ok())
-	};
-	if let Some(digest) = checkpoint_digest {
-		if let Ok(spool) = snapshot::spool_verified_blob(blobs, tenant, digest).await {
-			let bytes = spool.restore_bytes().await?;
-			return i64::try_from(bytes)
-				.map(Some)
-				.map_err(|_| Error::Invalid("restore size overflow".into()));
-		}
+	let archive = layer
+		.stint_delta
+		.clone()
+		.or_else(|| saved.and_then(|row| row.digest.clone()));
+	if let Some(digest) = archive {
 		let size = crate::database::native::query_scalar::<i64>(
 			&Query::select()
 				.column("size")
 				.from("core_blobs")
-				.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-				.and_where(Expr::col("digest").eq(digest.to_string()))
+				.and_where(Expr::col("tenant").eq(layer.tenant.clone()))
+				.and_where(Expr::col("digest").eq(digest))
 				.to_string(PostgresQueryBuilder),
 		)
 		.scalar_optional(&mut **tx)
 		.await?;
-		return Ok(size);
+		return Ok(RestoreSource::Bytes(size));
 	}
-
-	if layer.last_stint_id.is_none() {
-		let has_checkpoint = crate::database::native::query_scalar::<Uuid>(
-			&Query::select()
-				.column("id")
-				.from("execution_layer_checkpoints")
-				.and_where(Expr::col("layer_id").eq(Expr::value(layer.id)))
-				.limit(1)
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut **tx)
-		.await?
-		.is_some();
-		if !has_checkpoint {
-			return Ok(Some(0));
-		}
-	}
-	Ok(None)
+	let never_ran = layer.last_stint_id.is_none() && checkpoints.is_empty();
+	Ok(RestoreSource::Bytes(never_ran.then_some(0)))
 }
 
-async fn optional_blob_sizes(
-	blobs: &dyn aidash_application::ports::blob_store::BlobStore,
-	tx: &mut Transaction,
-	tenant: &str,
-	digests: &std::collections::HashSet<Digest>,
-) -> Result<std::collections::HashMap<Digest, u64>> {
-	use reinhardt::query::{
-		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-	};
-	let keys: Vec<String> = digests.iter().map(ToString::to_string).collect();
-	let mut sizes = std::collections::HashMap::new();
-	for batch in keys.chunks(512) {
-		let rows = crate::database::native::query(
-			&Query::select()
-				.columns(["digest", "size"])
-				.from("core_blobs")
-				.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-				.and_where(Expr::col("digest").is_in(batch.iter().cloned()))
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_all(&mut **tx)
-		.await?;
-		for row in rows {
-			let hash: String = row.try_get("digest")?;
-			let size: i64 = row.try_get("size")?;
-			if size >= 0
-				&& let Ok(parsed) = hash.parse()
-			{
-				sizes.insert(parsed, size as u64);
-			}
-		}
+/// The uncompressed restore size in bytes of a Layer without a volume that
+/// mounts `base`, the snapshot it inherited and `changes` over them. `None`
+/// when no durable size information is available.
+pub(super) async fn restore_bytes(
+	draft: &Draft,
+	source: &RestoreSource,
+	base: &Files,
+	inherited: Option<&SpaceBaseVersion>,
+	changes: &BTreeMap<String, Option<Digest>>,
+) -> Result<Option<i64>> {
+	if inherited.is_some() || !changes.is_empty() {
+		let layout = match inherited {
+			Some(inherited) => match inherited_layout(draft, inherited).await {
+				Ok(Some(layout)) => layout,
+				Ok(None) | Err(_) => return Ok(None),
+			},
+			None => BTreeMap::new(),
+		};
+		let needed = base
+			.values()
+			.copied()
+			.chain(changes.values().flatten().copied())
+			.chain(layout.values().filter_map(|item| {
+				(item["kind"].as_str() == Some("file"))
+					.then(|| item["digest"].as_str()?.parse().ok())
+					.flatten()
+			}))
+			.collect();
+		let sizes = blob_sizes(draft, needed).await?;
+		return uncompressed_restore_bytes(base, &layout, changes, &sizes).map(Some);
 	}
-	for &digest in digests {
+	let version = match source {
+		RestoreSource::Bytes(bytes) => return Ok(*bytes),
+		RestoreSource::Version(version) => version,
+	};
+	let Ok(files) = draft.files(version).await else {
+		return Ok(None);
+	};
+	let sizes = blob_sizes(draft, files.values().copied().collect()).await?;
+	let mut total = 0u64;
+	for digest in files.values() {
+		let Some(size) = sizes.get(digest) else {
+			return Ok(None);
+		};
+		total = total
+			.checked_add(*size)
+			.ok_or_else(|| Error::Invalid("restore size overflow".into()))?;
+	}
+	i64::try_from(total)
+		.map(Some)
+		.map_err(|_| Error::Invalid("restore size overflow".into()))
+}
+
+/// The size of each of `digests`: from the draft or the catalogue, else
+/// measured by streaming the object. One that cannot be read is left out.
+async fn blob_sizes(draft: &Draft, digests: BTreeSet<Digest>) -> Result<HashMap<Digest, u64>> {
+	let mut sizes = draft.sizes(digests.iter().copied()).await?;
+	for digest in digests {
 		if !sizes.contains_key(&digest)
-			&& let Ok(size) = snapshot::stream_verified_blob(blobs, tenant, digest).await
+			&& let Ok(size) =
+				snapshot::stream_verified_blob(draft.blobs(), draft.tenant(), digest).await
 		{
 			sizes.insert(digest, size);
 		}
@@ -1855,92 +2131,11 @@ async fn optional_blob_sizes(
 	Ok(sizes)
 }
 
-pub(super) async fn effective_work_with(
-	blobs: &dyn BlobStore,
-	tx: &mut Transaction,
-	tenant: &str,
-	snapshot: &SavedSnapshot,
-	uninstalled_patch: Option<&aidash_application::scratch::space_base::LayerPatch>,
-) -> Result<(Files, std::collections::BTreeSet<String>)> {
-	let binding = &snapshot.binding;
-	let mut files = load_base_with(
-		blobs,
-		tenant,
-		&binding.base_manifest,
-		binding.manifest_bytes,
-	)
-	.await?;
-	let entries: BTreeMap<_, _> = snapshot
-		.entries()
-		.await?
-		.into_iter()
-		.filter_map(|(p, e)| work_path(&p).map(|p| (p.to_owned(), e)))
-		.collect();
-	if !entries.keys().any(|p| !p.is_empty())
-		&& let Some(patch) = uninstalled_patch
-	{
-		let manifest = load_base_with(blobs, tenant, &patch.digest, patch.manifest_bytes).await?;
-		apply_patch_manifest_with(blobs, tenant, &manifest, &mut files).await?;
-	}
-	let mut special = std::collections::BTreeSet::new();
-	if let Some(inherited) = &binding.inherited {
-		let manifest =
-			load_base_with(blobs, tenant, &inherited.digest, inherited.manifest_bytes).await?;
-		let layout = manifest
-			.get("layout.json")
-			.ok_or_else(|| Error::Invalid("missing child snapshot layout".into()))?;
-		let meta: BTreeMap<String, serde_json::Value> =
-			serde_json::from_slice(&blob_with(blobs, tenant, *layout, MAX_BYTES).await?)?;
-		for (path, item) in meta {
-			if let Some(p) = work_path(&path)
-				&& !entries.contains_key(p)
-				&& !hidden(&entries, p)
-				&& matches!(
-					item["kind"].as_str(),
-					Some("opaque" | "symlink" | "fifo" | "deleted")
-				) {
-				special.insert(p.to_owned());
-			}
-		}
-	}
-	special.extend(
-		entries
-			.iter()
-			.filter(|(_, e)| matches!(e, Entry::Unsupported | Entry::Opaque | Entry::Deleted))
-			.map(|(p, _)| p.clone()),
-	);
-	files.retain(|p, _| !hidden(&entries, p) && !entries.contains_key(p));
-	// Hardlinks share a range: each distinct range is hashed once and each
-	// distinct digest stored once.
-	let digests = snapshot
-		.digests(entries.values().filter_map(|entry| match *entry {
-			Entry::File { offset, size } => Some((offset, size)),
-			_ => None,
-		}))
-		.await?;
-	let mut stored = std::collections::HashSet::new();
-	for (p, entry) in entries {
-		if let Entry::File { offset, size } = entry {
-			aidash_domain::registry::rules::validate_path(&p)?;
-			let digest = digests[&(offset, size)];
-			if stored.insert(digest) {
-				let input = snapshot.reader(offset, size).await?;
-				bases::store_content_with(blobs, tx, tenant, digest, size, Box::pin(input)).await?;
-			}
-			files.insert(p, digest);
-		}
-	}
-	Ok((files, special))
-}
-
 async fn remote_with(
 	deployment: &aidash_domain::nodes::DeploymentId,
 	tx: &mut Transaction,
 	task: Uuid,
 ) -> Result<bool> {
-	use reinhardt::query::{
-		Expr, ExprTrait as _, JoinType, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-	};
 	let Some(node) =
 		crate::apps::federation::remote::models::Delegation::node_for_task(&mut **tx, task).await?
 	else {
@@ -1983,7 +2178,7 @@ mod tests {
 			("shared/prior".into(), old),
 		]);
 		let file = Entry::File {
-			offset: 0,
+			digest: old,
 			size: 10,
 		};
 		let entries = BTreeMap::from([

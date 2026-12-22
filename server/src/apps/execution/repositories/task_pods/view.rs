@@ -10,7 +10,6 @@
 use super::*;
 use crate::apps::execution::repositories::operations::pods::{OutsideDone, OutsideWork};
 use aidash_application::{
-	CapacityPending,
 	capabilities::pod::version::{StoredFile, StoredTree},
 	ports::capabilities::{
 		execution_pod::ExecutionPodSettings, files::ScratchSource, pod_operations::PodContext,
@@ -24,7 +23,10 @@ use reinhardt::query::{
 	Expr, ExprTrait as _, JoinType, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+	collections::{BTreeMap, BTreeSet},
+	sync::Arc,
+};
 
 /// The most other Tasks a Space Base read lists as holding unfolded work.
 const UNFOLDED: usize = 10;
@@ -155,10 +157,9 @@ pub(super) async fn saved_layer(
 				tree: Box::new(tree),
 				patch: fold::uninstalled_patch(layer)?,
 			},
-			inherit::Stowed::Waiting { checkpoint, since } => Source::Request {
+			inherit::Stowed::Waiting(wait) => Source::Request {
 				layer: layer.id,
-				checkpoint,
-				since,
+				wait,
 			},
 			inherit::Stowed::Failed(error) => return Err(error.into()),
 			inherit::Stowed::Unsaved => Source::Recovered(Box::new(layer.clone())),
@@ -227,8 +228,8 @@ enum Source {
 		layer: Box<TaskLayer>,
 		reason: &'static str,
 	},
-	/// A released Layer's work over its base, recorded as a version when it
-	/// has any; its base otherwise.
+	/// A released Layer's last verified tree: a kept result, or its base with
+	/// its saved patch over it.
 	Recovered(Box<TaskLayer>),
 	/// A Stowed Layer's ready Checkpoint Tree and its uninstalled patch.
 	Stowed {
@@ -238,8 +239,7 @@ enum Source {
 	/// A Stowed Layer whose tree is not built yet: ask for it.
 	Request {
 		layer: Uuid,
-		checkpoint: Uuid,
-		since: Option<DateTime<Utc>>,
+		wait: inherit::TreeWait,
 	},
 }
 
@@ -255,7 +255,7 @@ impl Source {
 				"upper": tree.upper_manifest.id,
 				"patch": patch,
 			}),
-			Self::Request { checkpoint, .. } => json!({"requested": checkpoint}),
+			Self::Request { wait, .. } => json!({"requested": wait.checkpoint}),
 		}
 	}
 }
@@ -283,10 +283,7 @@ enum Outcome {
 		files: BTreeMap<String, Digest>,
 	},
 	/// The Stowed Layer's tree was asked for.
-	Requested {
-		checkpoint: Uuid,
-		since: Option<DateTime<Utc>>,
-	},
+	Requested(inherit::TreeWait),
 }
 
 impl Read {
@@ -303,7 +300,7 @@ impl Read {
 					.control_pool
 					.begin(&TenancyScope::tenant(tenant)?)
 					.await?;
-				let version = inspection::readable(store, &mut *tx, &layer).await?;
+				let version = inspection::readable(&mut *tx, &layer).await?;
 				tx.commit().await?;
 				let version = version.ok_or_else(|| {
 					Error::NotFound(format!(
@@ -314,37 +311,24 @@ impl Read {
 				files_of(store, tenant, &version).await?
 			}
 			Source::Recovered(layer) => {
-				let blobs = store.capabilities.blob_store().await?;
 				let mut tx = store
 					.control_pool
 					.begin(&TenancyScope::tenant(tenant)?)
 					.await?;
-				let version = match fold::recovered_version_with(
-					blobs.as_ref(),
-					&mut tx,
-					tenant,
-					self.space,
-					&layer,
-				)
-				.await?
-				{
-					Some(version) => version,
-					None => stint::version(&mut tx, layer.base_version_id).await?,
-				};
+				let tree = SavedTree::of(&mut tx, &layer).await?;
 				tx.commit().await?;
-				files_of(store, tenant, &version).await?
+				Outcome::Files {
+					version: tree.named,
+					files: tree.draw(store).await?.0,
+				}
 			}
 			Source::Stowed { tree, patch } => Outcome::Files {
 				version: tree.effective_work.id,
 				files: inherit::stowed_work(store, tenant, &tree, patch.as_ref()).await?,
 			},
-			Source::Request {
-				layer,
-				checkpoint,
-				since,
-			} => {
-				inherit::request_stowed(store, tenant, layer, checkpoint).await?;
-				Outcome::Requested { checkpoint, since }
+			Source::Request { layer, wait } => {
+				inherit::request_stowed(store, tenant, layer, &wait).await?;
+				Outcome::Requested(wait)
 			}
 		};
 		Ok(Drawn {
@@ -395,18 +379,7 @@ async fn answer(
 		.into());
 	}
 	match &drawn.outcome {
-		Outcome::Requested { checkpoint, since } => {
-			let waited = since
-				.and_then(|since| (Utc::now() - since).to_std().ok())
-				.unwrap_or_default();
-			Err(Error::TaskPodCapacityPending(CapacityPending {
-				reason: format!(
-					"CHECKPOINT_TREE_PENDING: saved checkpoint {checkpoint} is still being prepared for reading."
-				),
-				waited_seconds: waited.as_secs(),
-			})
-			.into())
-		}
+		Outcome::Requested(wait) => Err(wait.pending().into()),
 		Outcome::Files { version, files } => {
 			let files = sized(&mut **access.tx, &plan.tenant, files).await?;
 			Ok(ScratchSource::Elsewhere {
@@ -683,82 +656,124 @@ async fn found_digest_stat(
 	})
 }
 
-async fn load_version_files(
-	store: &Store,
-	tx: &mut crate::database::native::Transaction,
-	tenant: &str,
-	version_id: Uuid,
-) -> Result<Option<super::fold::Files>> {
-	let version = match super::stint::version(tx, version_id).await {
-		Ok(v) => v,
-		Err(Error::NotFound(_)) => return Ok(None),
-		Err(error) => return Err(error),
-	};
-	match super::fold::load_base(
-		store,
-		tenant,
-		&version.digest,
-		version.manifest_bytes as u64,
-	)
-	.await
-	{
-		Ok(files) => Ok(Some(files)),
-		Err(Error::NotFound(_)) => Ok(None),
-		Err(error) => Err(error),
+/// The recorded versions a Layer without a readable volume shows its files
+/// from, read from the database so that a transaction can name them and the
+/// blobs behind them be read with none open.
+#[derive(Clone, Debug)]
+pub(crate) struct SavedTree {
+	tenant: String,
+	/// The version an answer from this tree cites.
+	named: Uuid,
+	base: SpaceBaseVersion,
+	/// Laid over `base`.
+	patch: Option<SpaceBaseVersion>,
+	/// What the Layer inherited beside it.
+	inherited: Option<SpaceBaseVersion>,
+}
+
+/// Names a [`SavedTree`]. Recorded versions never change, so equal keys
+/// show equal files.
+pub(crate) type SavedTreeKey = (Uuid, Option<Uuid>, Option<Uuid>);
+
+impl SavedTree {
+	/// A folded or retained result, else the Layer's base with its saved
+	/// patch.
+	async fn of(tx: &mut crate::database::native::Transaction, layer: &TaskLayer) -> Result<Self> {
+		if let Some(id) = layer.result_version_id.or(layer.retained_version_id) {
+			return Ok(Self {
+				tenant: layer.tenant.clone(),
+				named: id,
+				base: stint::version(tx, id).await?,
+				patch: None,
+				inherited: None,
+			});
+		}
+		let patch = match layer.patch_version_id {
+			Some(id) => Some(stint::version(tx, id).await?),
+			None => None,
+		};
+		let inherited = match layer.inherited_version_id {
+			Some(id) => Some(stint::version(tx, id).await?),
+			None => None,
+		};
+		Ok(Self {
+			tenant: layer.tenant.clone(),
+			named: patch
+				.as_ref()
+				.map_or(layer.base_version_id, |patch| patch.id),
+			base: stint::version(tx, layer.base_version_id).await?,
+			patch,
+			inherited,
+		})
+	}
+
+	pub(crate) fn key(&self) -> SavedTreeKey {
+		(
+			self.base.id,
+			self.patch.as_ref().map(|v| v.id),
+			self.inherited.as_ref().map(|v| v.id),
+		)
+	}
+
+	/// The files, and the paths an inherited member hides. Reads blobs; the
+	/// caller holds no transaction.
+	async fn draw(&self, store: &Store) -> Result<(fold::Files, BTreeSet<String>)> {
+		let draft = publication::Draft::new(store, &self.tenant).await?;
+		let base = draft.files(&self.base).await?;
+		fold::recovered_work(&draft, base, self.patch.as_ref(), self.inherited.as_ref()).await
+	}
+
+	/// The digest of each of `paths` that is a regular file here; `None` when
+	/// a stored blob of the tree is gone.
+	pub(crate) async fn digests(
+		&self,
+		store: &Store,
+		paths: &BTreeSet<String>,
+	) -> Result<Option<BTreeMap<String, Digest>>> {
+		let (files, special) = match self.draw(store).await {
+			Ok(drawn) => drawn,
+			Err(Error::NotFound(_)) => return Ok(None),
+			Err(error) => return Err(error),
+		};
+		Ok(Some(
+			paths
+				.iter()
+				.filter(|path| !special.contains(*path))
+				.filter_map(|path| Some((path.clone(), *files.get(path)?)))
+				.collect(),
+		))
+	}
+
+	/// The metadata of a file [`SavedTree::digests`] found.
+	pub(crate) async fn stat(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		digest: Digest,
+	) -> Result<TaskLayerFileLookup> {
+		found_digest_stat(tx, &self.tenant, self.named, digest).await
 	}
 }
 
-/// Inspect one regular file inside a persisted [`TaskLayer`] without mutating state.
-pub(crate) async fn task_layer_file_stat(
-	store: &Store,
+/// Where the files of `layer`, which no live Pod serves, are read from; the
+/// answer for every path when that takes no stored tree.
+pub(crate) async fn saved_tree(
 	tx: &mut crate::database::native::Transaction,
-	tenant: &str,
 	layer: &TaskLayer,
-	path: &str,
-) -> Result<TaskLayerFileLookup> {
+) -> Result<std::result::Result<SavedTree, TaskLayerFileLookup>> {
 	if layer.discarded || layer.state == LayerState::Unsaved.as_str() {
-		return Ok(TaskLayerFileLookup::Unavailable);
+		return Ok(Err(TaskLayerFileLookup::Unavailable));
 	}
-	if let Some(version_id) = layer.result_version_id.or(layer.retained_version_id) {
-		let Some(files) = load_version_files(store, tx, tenant, version_id).await? else {
-			return Ok(TaskLayerFileLookup::Unavailable);
-		};
-		let Some(&digest) = files.get(path) else {
-			return Ok(TaskLayerFileLookup::Missing);
-		};
-		return found_digest_stat(tx, tenant, version_id, digest).await;
+	let kept = layer.result_version_id.is_some() || layer.retained_version_id.is_some();
+	let untouched = layer.last_stint_id.is_none();
+	let started = layer.patch_version_id.is_some() || layer.inherited_version_id.is_some();
+	if kept || !layer.has_volume || (untouched && started) {
+		return Ok(Ok(SavedTree::of(tx, layer).await?));
 	}
-	if !layer.has_volume
-		|| (layer.last_stint_id.is_none()
-			&& (layer.patch_version_id.is_some() || layer.inherited_version_id.is_some()))
-	{
-		let Some(ancestor) = load_version_files(store, tx, tenant, layer.base_version_id).await?
-		else {
-			return Ok(TaskLayerFileLookup::Unavailable);
-		};
-		let (work, special) =
-			match super::fold::recovered_work(store, tx, tenant, layer, &ancestor).await {
-				Ok(recovered) => recovered,
-				Err(Error::NotFound(_)) => return Ok(TaskLayerFileLookup::Unavailable),
-				Err(error) => return Err(error),
-			};
-		if special.contains(path) {
-			return Ok(TaskLayerFileLookup::Missing);
-		}
-		let Some(&digest) = work.get(path) else {
-			return Ok(TaskLayerFileLookup::Missing);
-		};
-		let version_id = layer.patch_version_id.unwrap_or(layer.base_version_id);
-		return found_digest_stat(tx, tenant, version_id, digest).await;
-	}
-	if layer.last_stint_id.is_none()
-		&& layer.patch_version_id.is_none()
-		&& layer.inherited_version_id.is_none()
-		&& layer.has_volume
-	{
-		return Ok(TaskLayerFileLookup::Missing);
-	}
-	Ok(TaskLayerFileLookup::Unavailable)
+	Ok(Err(if untouched {
+		TaskLayerFileLookup::Missing
+	} else {
+		TaskLayerFileLookup::Unavailable
+	}))
 }
 
 async fn stored(

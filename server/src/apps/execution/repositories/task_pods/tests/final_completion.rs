@@ -1,5 +1,6 @@
 //! Completion without another Stint, with real completion events and immutable child deltas.
 use super::*;
+use crate::apps::execution::repositories::task_pods::publication::fixtures;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::{NewTask, Task, TaskStatus, Thread, deliverable::Completion};
 use serde_json::json;
@@ -65,31 +66,12 @@ impl Family {
 			Some(self.parent.id),
 		)
 		.await;
-		let d = Digest::from_bytes(sha2::Sha256::digest(bytes).into());
-		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 		let space = self.thread.scratch_space_id;
-		let lower = base(&self.store, &mut tx, "acme", space).await.unwrap();
-		bases::store_content(
-			&self.store,
-			&mut tx,
-			"acme",
-			d,
-			bytes.len() as u64,
-			Box::pin(std::io::Cursor::new(bytes)),
-		)
-		.await
-		.unwrap();
+		let lower = bases::ensure(&self.store, "acme", space).await.unwrap();
+		let d = fixtures::store_blobs(&self.store, "acme", [bytes.to_vec()]).await[0];
 		let files = paths.iter().map(|p| (p.to_string(), d)).collect();
-		let version = bases::version(
-			&self.store,
-			&mut tx,
-			"acme",
-			space,
-			&SpaceBaseManifest::new(files).unwrap(),
-			false,
-		)
-		.await
-		.unwrap();
+		let version = fixtures::store_version(&self.store, "acme", space, files, false).await;
+		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 		let mut layer = new_layer(
 			Uuid::new_v4(),
 			"acme",
@@ -174,8 +156,7 @@ impl Family {
 	}
 
 	async fn current_files(&self) -> fold::Files {
-		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
-		let row = base(&self.store, &mut tx, "acme", self.thread.scratch_space_id)
+		let row = bases::ensure(&self.store, "acme", self.thread.scratch_space_id)
 			.await
 			.unwrap();
 		fold::load_base(&self.store, "acme", &row.digest, row.manifest_bytes as u64)
@@ -271,8 +252,12 @@ async fn publication_orders_pending_children_after_a_historical_result_before_sa
 		);
 	}
 	f.complete_in(&mut tx, f.parent.id).await;
-	// The Fold deletes the child Layers before the deferred INSERT.
+	// The completing transaction leaves the Fold to the feed, which orders
+	// the children by the sequences this commit publishes.
 	tx.commit().await.unwrap();
+	assert!(f.layer(f.parent.id).await.unwrap().fold_pending);
+	assert!(f.current_files().await.is_empty());
+	events::deliver(&f.store).await.unwrap();
 	for task in [old, a, b] {
 		assert!(f.layer(task).await.is_none());
 	}
@@ -334,6 +319,7 @@ async fn parent_completion_consumes_children_in_completion_order_and_keeps_confl
 	assert!(layer.retained_bytes.unwrap() > 0);
 	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
 	let version = stint::version(&mut tx, retained).await.unwrap();
+	tx.commit().await.unwrap();
 	let files = fold::load_base(
 		&f.store,
 		"acme",
@@ -355,7 +341,6 @@ async fn parent_completion_consumes_children_in_completion_order_and_keeps_confl
 	for d in [a, b] {
 		assert_eq!(files[&format!("files/{d}")], d);
 	}
-	tx.commit().await.unwrap();
 	assert_eq!(f.complete(f.parent.id).await, message);
 	// The Task end reaches the Layer, which is then Released and can be cleared.
 	events::deliver(&f.store).await.unwrap();

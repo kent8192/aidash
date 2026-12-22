@@ -12,7 +12,7 @@
 //! `command.attempts` counts claims (including lost ones and contention);
 //! the checkpoint's `materialization_attempts`, which the reducer owns,
 //! counts only archive failures.
-use super::{bases, lifecycle, locks, snapshot};
+use super::{bases, fold, lifecycle, locks, snapshot};
 use crate::{
 	Error, Result,
 	apps::execution::models::task_pods::{LayerCheckpoint, SpaceBaseVersion},
@@ -281,35 +281,51 @@ pub(super) async fn once(
 		Ok(built) => construct::finalize(store, &claimed, built).await,
 		Err(failure) => Err(failure),
 	};
-	if let Err(failure) = outcome {
-		settle(store, &claimed, failure, timing).await?;
-	}
+	let terminal = match outcome {
+		Ok(()) => true,
+		Err(failure) => settle(store, &claimed, failure, timing).await?,
+	};
 	drop(heartbeat);
+	if terminal {
+		// The tree is committed whatever happens to the Fold it unblocks; a
+		// Fold that cannot run now stays pending for the maintenance feed.
+		if let Err(error) =
+			crate::database::sweep::bounded(fold::complete_pending(store, claimed.layer)).await
+		{
+			fold::report_deferred(&error, claimed.layer);
+		}
+	}
 	Ok(true)
 }
 
 /// Record a materialization that did not publish, in one transaction
-/// fenced by the claim.
-async fn settle(store: &Store, claimed: &Claimed, failure: Failure, timing: Timing) -> Result<()> {
+/// fenced by the claim. `true` when the tree will never be built.
+async fn settle(
+	store: &Store,
+	claimed: &Claimed,
+	failure: Failure,
+	timing: Timing,
+) -> Result<bool> {
 	let mut tx = store.control_pool.begin(&claim::scope()).await?;
 	let Some(rows) = lifecycle::load(&mut *tx, claimed.layer).await? else {
 		// The Layer is gone with its checkpoints and commands.
 		tx.commit().await?;
-		return Ok(());
+		return Ok(false);
 	};
 	if !claim::hold(&mut *tx, claimed).await? {
 		// Another worker owns the command now; its outcome counts.
 		tx.commit().await?;
-		return Ok(());
+		return Ok(false);
 	}
 	let now = Utc::now();
+	let fails = matches!(failure, Failure::Failed(..));
 	let event = match failure {
 		Failure::Stale => None,
 		Failure::Busy(detail) => {
 			tracing::debug!(checkpoint = %claimed.checkpoint, %detail, "Checkpoint Tree materialization deferred");
 			claim::release(&mut *tx, claimed, timing.busy_retry).await?;
 			tx.commit().await?;
-			return Ok(());
+			return Ok(false);
 		}
 		Failure::Blocked(detail) => Some(Event::MaterializationBlocked {
 			checkpoint: claimed.checkpoint,
@@ -334,7 +350,7 @@ async fn settle(store: &Store, claimed: &Claimed, failure: Failure, timing: Timi
 			.any(aidash_domain::scratch::lifecycle::Command::materializes)
 		{
 			tx.commit().await?;
-			return Ok(());
+			return Ok(false);
 		}
 	}
 	claim::finish(&mut *tx, claimed).await?;
@@ -342,7 +358,7 @@ async fn settle(store: &Store, claimed: &Claimed, failure: Failure, timing: Timi
 	if settled {
 		super::wait_release::notify();
 	}
-	Ok(())
+	Ok(settled && fails)
 }
 
 use claim::Claimed;

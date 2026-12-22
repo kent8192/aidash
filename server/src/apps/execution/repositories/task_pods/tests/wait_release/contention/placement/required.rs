@@ -30,11 +30,11 @@ impl Queue {
 			Some(self.reader.task_id),
 		)
 		.await;
-		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-		task_pods::Locked::slot_in(&mut *tx, "acme", rig.space)
+		let lower = task_pods::bases::ensure(&rig.store, "acme", rig.space)
 			.await
 			.unwrap();
-		let lower = task_pods::base(&rig.store, &mut tx, "acme", rig.space)
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		task_pods::Locked::slot_in(&mut *tx, "acme", rig.space)
 			.await
 			.unwrap();
 		let mut layer = task_pods::new_layer(

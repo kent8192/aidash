@@ -1,13 +1,12 @@
-//! Space-locked database context with Runner-free dependencies (#1735).
+//! Space-locked database context without external I/O (#1735, ADR 0239).
 //!
 //! Only [`Locked`] acquires the Scratch Space advisory lock. It holds no
-//! `Store` and no Runner client, so functions that take `&mut Locked<'_>`
-//! cannot reach the Runner while holding the lock.
+//! `Store`, no Runner client and no `BlobStore`, so functions that take
+//! `&mut Locked<'_>` can reach neither the Runner nor the object store while
+//! holding the lock.
 use crate::{Error, Result, database::native::Transaction};
-use aidash_application::ports::blob_store::BlobStore;
 use aidash_domain::{nodes::DeploymentId, scratch::execution_pod::PodCapacityPolicy};
 use reinhardt::db::backends::TransactionExecutor;
-use std::sync::Arc;
 use uuid::Uuid;
 
 enum Tx<'s> {
@@ -16,10 +15,9 @@ enum Tx<'s> {
 }
 
 /// A database transaction that holds the Scratch Space advisory lock together
-/// with only Runner-free dependencies.
+/// with only dependencies that do no external I/O.
 pub(crate) struct Locked<'s> {
 	tx: Tx<'s>,
-	blobs: Option<Arc<dyn BlobStore>>,
 	deployment: Option<DeploymentId>,
 	storage_profile: Option<super::storage::Profile>,
 	capacity_policy: Option<PodCapacityPolicy>,
@@ -36,7 +34,6 @@ impl<'s> Locked<'s> {
 		Self::slot_in(&mut *tx, tenant, space).await?;
 		Ok(Locked {
 			tx: Tx::Owned(tx),
-			blobs: None,
 			deployment: None,
 			storage_profile: None,
 			capacity_policy: None,
@@ -49,7 +46,6 @@ impl<'s> Locked<'s> {
 		Self::slot_in(tx, tenant, space).await?;
 		Ok(Self {
 			tx: Tx::Borrowed(tx),
-			blobs: None,
 			deployment: None,
 			storage_profile: None,
 			capacity_policy: None,
@@ -66,7 +62,6 @@ impl<'s> Locked<'s> {
 		Ok((
 			Self {
 				tx: Tx::Borrowed(tx),
-				blobs: None,
 				deployment: None,
 				storage_profile: None,
 				capacity_policy: None,
@@ -80,11 +75,6 @@ impl<'s> Locked<'s> {
 	/// Acquire the PV storage pool lock after the Scratch Space lock.
 	pub(crate) async fn storage_pool(tx: &mut dyn TransactionExecutor, pool: &str) -> Result<()> {
 		Self::slot_in(tx, &format!("storage-pool:{pool}"), Uuid::nil()).await
-	}
-
-	pub(crate) fn with_blobs(mut self, blobs: Arc<dyn BlobStore>) -> Self {
-		self.blobs = Some(blobs);
-		self
 	}
 
 	pub(crate) fn with_deployment(mut self, deployment: DeploymentId) -> Self {
@@ -102,7 +92,7 @@ impl<'s> Locked<'s> {
 		self
 	}
 
-	/// The inherited tree the transaction's owner prepared outside it.
+	/// The blob work the transaction's owner did outside it.
 	pub(super) fn with_prepared(mut self, prepared: Option<super::inherit::Prepared>) -> Self {
 		self.prepared = prepared;
 		self
@@ -112,17 +102,24 @@ impl<'s> Locked<'s> {
 		self.prepared.as_ref()
 	}
 
+	/// Catalogue the prepared blobs, once, before a version naming them is
+	/// recorded.
+	pub(super) async fn promote_prepared(&mut self) -> Result<()> {
+		if let Some(staged) = self
+			.prepared
+			.as_mut()
+			.and_then(super::inherit::Prepared::take_staged)
+		{
+			staged.promote(self.tx()).await?;
+		}
+		Ok(())
+	}
+
 	pub(crate) fn tx(&mut self) -> &mut Transaction {
 		match &mut self.tx {
 			Tx::Owned(tx) => tx,
 			Tx::Borrowed(tx) => tx,
 		}
-	}
-
-	pub(crate) fn blob_arc(&self) -> Result<Arc<dyn BlobStore>> {
-		self.blobs
-			.clone()
-			.ok_or_else(|| Error::Conflict("blob store unavailable under Space lock".into()))
 	}
 
 	pub(crate) fn deployment(&self) -> Option<&DeploymentId> {

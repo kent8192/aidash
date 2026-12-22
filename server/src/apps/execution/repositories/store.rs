@@ -2489,24 +2489,40 @@ impl Store {
 		remote_run_fence: Option<(Uuid, i64)>,
 		abandon: &[Uuid],
 	) -> Result<(Task, aidash_domain::deliverable::Completion)> {
-		crate::apps::execution::models::subnode_journal::batch::transaction!(
-			&self.pool,
-			scope,
-			async |tx| {
-				self.complete_in(
-					tx,
-					id,
-					owner,
-					key,
-					completion,
-					publication,
-					remote_run_fence,
-					abandon,
-				)
-				.await
-			},
-		)
-		.await
+		let (task, mut completion) =
+			crate::apps::execution::models::subnode_journal::batch::transaction!(
+				&self.pool,
+				scope,
+				async |tx| {
+					self.complete_in(
+						tx,
+						id,
+						owner,
+						key,
+						completion,
+						publication,
+						remote_run_fence,
+						abandon,
+					)
+					.await
+				},
+			)
+			.await?;
+		if remote_run_fence.is_none() && !completion.failed() {
+			// The Task is complete; what its Fold adds to the Completion
+			// Message is returned when it can run at once.
+			let settled = super::task_pods::fold::settle_completed(
+				self,
+				scope,
+				task.id,
+				completion.message_id,
+			)
+			.await;
+			if let Some(text) = settled {
+				completion.text = text;
+			}
+		}
+		Ok((task, completion))
 	}
 	// Preserve the existing fenced store contract while sharing the caller authority transaction.
 	#[allow(clippy::too_many_arguments)]
@@ -2688,7 +2704,7 @@ impl Store {
 			};
 		}
 		if !impossible && remote_run_fence.is_none() {
-			super::task_pods::fold::complete(self, tx, &t, &mut completion.text).await?;
+			super::task_pods::fold::complete(self, tx, &t).await?;
 		} else if impossible {
 			super::task_pods::stint::park_pending(&mut **tx, &t).await?;
 		}

@@ -6,7 +6,14 @@
 //! without being asked for again; a Stowed Layer's read waits for its tree;
 //! and the uninstalled patch and unrepresentable members behave as a live
 //! hand-off's do.
-use super::super::super::{PlacementWait, record_layer_source, tests::place_inheriting, view};
+use super::super::super::{
+	PlacementWait, record_layer_source,
+	tests::{
+		counting::{Counting, counted as counted_store},
+		place_inheriting,
+	},
+	view,
+};
 use super::*;
 use crate::{
 	apps::execution::{
@@ -16,178 +23,21 @@ use crate::{
 	authorization::access::Access,
 	config::ScratchOperatorPolicy,
 };
-use aidash_application::ports::{
-	blob_store::{BlobReader, OutsideIo, PutResult, StagedBlob, StorageGeneration},
-	capabilities::{execution_pod::ExecutionPodSettings, files::ScratchSource},
+use aidash_application::ports::capabilities::{
+	execution_pod::ExecutionPodSettings, files::ScratchSource,
 };
 use aidash_domain::scratch::lifecycle::CheckpointState;
 use reinhardt::query::{Expr, PostgresQueryBuilder, Query};
 use serde_json::json;
-use std::{
-	collections::HashSet,
-	sync::{
-		Mutex,
-		atomic::{AtomicUsize, Ordering},
-	},
-};
-
-/// A blob store that records every digest read, counts writes, and counts
-/// calls made while the calling task held a database transaction.
-struct Counting {
-	inner: Arc<dyn BlobStore>,
-	reads: Mutex<Vec<Digest>>,
-	writes: AtomicUsize,
-	under_transaction: AtomicUsize,
-}
-
-impl Counting {
-	fn note(&self) {
-		if crate::database::provider_io::open() != 0 {
-			self.under_transaction.fetch_add(1, Ordering::SeqCst);
-		}
-	}
-	fn read(&self, digest: Digest) {
-		self.note();
-		self.reads.lock().unwrap().push(digest);
-	}
-	fn write(&self) {
-		self.note();
-		self.writes.fetch_add(1, Ordering::SeqCst);
-	}
-	fn was_read(&self, digest: Digest) -> bool {
-		self.reads.lock().unwrap().contains(&digest)
-	}
-	fn writes(&self) -> usize {
-		self.writes.load(Ordering::SeqCst)
-	}
-	fn under_transaction(&self) -> usize {
-		self.under_transaction.load(Ordering::SeqCst)
-	}
-}
-
-#[async_trait::async_trait]
-impl BlobStore for Counting {
-	async fn put_if_absent(
-		&self,
-		tenant: &str,
-		digest: Digest,
-		size: u64,
-		input: BlobReader,
-	) -> aidash_application::Result<PutResult> {
-		self.write();
-		self.inner.put_if_absent(tenant, digest, size, input).await
-	}
-	async fn get(
-		&self,
-		tenant: &str,
-		digest: Digest,
-		range: Option<std::ops::Range<u64>>,
-	) -> aidash_application::Result<Option<BlobReader>> {
-		self.read(digest);
-		self.inner.get(tenant, digest, range).await
-	}
-	async fn exists(&self, tenant: &str, digest: Digest) -> aidash_application::Result<bool> {
-		self.note();
-		self.inner.exists(tenant, digest).await
-	}
-	async fn delete(&self, tenant: &str, digest: Digest) -> aidash_application::Result<()> {
-		self.write();
-		self.inner.delete(tenant, digest).await
-	}
-	async fn delete_tenant(&self, tenant: &str) -> aidash_application::Result<()> {
-		self.write();
-		self.inner.delete_tenant(tenant).await
-	}
-	async fn put_if_absent_at(
-		&self,
-		io: OutsideIo<'_>,
-		tenant: &str,
-		digest: Digest,
-		size: u64,
-		generation: Option<StorageGeneration>,
-		input: BlobReader,
-	) -> aidash_application::Result<PutResult> {
-		self.write();
-		self.inner
-			.put_if_absent_at(io, tenant, digest, size, generation, input)
-			.await
-	}
-	async fn get_at(
-		&self,
-		io: OutsideIo<'_>,
-		tenant: &str,
-		digest: Digest,
-		generation: Option<StorageGeneration>,
-		range: Option<std::ops::Range<u64>>,
-	) -> aidash_application::Result<Option<BlobReader>> {
-		self.read(digest);
-		self.inner
-			.get_at(io, tenant, digest, generation, range)
-			.await
-	}
-	async fn exists_at(
-		&self,
-		io: OutsideIo<'_>,
-		tenant: &str,
-		digest: Digest,
-		generation: Option<StorageGeneration>,
-	) -> aidash_application::Result<bool> {
-		self.note();
-		self.inner.exists_at(io, tenant, digest, generation).await
-	}
-	async fn delete_at(
-		&self,
-		io: OutsideIo<'_>,
-		tenant: &str,
-		digest: Digest,
-		generation: Option<StorageGeneration>,
-	) -> aidash_application::Result<()> {
-		self.write();
-		self.inner.delete_at(io, tenant, digest, generation).await
-	}
-	async fn stage_stream_at(
-		&self,
-		io: OutsideIo<'_>,
-		tenant: &str,
-		input: BlobReader,
-	) -> aidash_application::Result<StagedBlob> {
-		self.write();
-		self.inner.stage_stream_at(io, tenant, input).await
-	}
-	async fn publish_staged_at(
-		&self,
-		io: OutsideIo<'_>,
-		staged: StagedBlob,
-		generation: StorageGeneration,
-	) -> aidash_application::Result<PutResult> {
-		self.write();
-		self.inner.publish_staged_at(io, staged, generation).await
-	}
-	async fn abort_staged_at(
-		&self,
-		io: OutsideIo<'_>,
-		staged: StagedBlob,
-	) -> aidash_application::Result<()> {
-		self.write();
-		self.inner.abort_staged_at(io, staged).await
-	}
-}
+use std::collections::HashSet;
 
 /// The Rig's store over a [`Counting`] view of its blob store.
-async fn counted(rig: &Rig) -> (Store, Arc<Counting>) {
-	let blobs = Arc::new(Counting {
-		inner: rig.store.capabilities.blob_store().await.unwrap(),
-		reads: Mutex::default(),
-		writes: AtomicUsize::new(0),
-		under_transaction: AtomicUsize::new(0),
-	});
-	let mut store = rig.store.clone();
-	store.capabilities = store.capabilities.clone().with_blob_store(blobs.clone());
-	(store, blobs)
+pub(super) async fn counted(rig: &Rig) -> (Store, Arc<Counting>) {
+	counted_store(&rig.store).await
 }
 
 /// Settings with room for a parent's Pod and several children's.
-fn roomy(rig: &Rig) -> ExecutionPodSettings {
+pub(super) fn roomy(rig: &Rig) -> ExecutionPodSettings {
 	let mut settings = rig.settings.clone();
 	settings.cpu = 8;
 	settings.memory_bytes = 32 << 30;
@@ -195,7 +45,7 @@ fn roomy(rig: &Rig) -> ExecutionPodSettings {
 	settings
 }
 
-async fn place(
+pub(super) async fn place(
 	store: &Store,
 	rig: &Rig,
 	task: Uuid,
@@ -222,7 +72,7 @@ async fn record_wait(rig: &Rig, task: Uuid, checkpoint: Option<Uuid>) {
 	tx.commit().await.unwrap();
 }
 
-async fn layer_row(rig: &Rig, task: Uuid) -> Option<TaskLayer> {
+pub(super) async fn layer_row(rig: &Rig, task: Uuid) -> Option<TaskLayer> {
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 	let row = TaskLayer::objects()
 		.filter(TaskLayer::field_task_id().eq(task))
@@ -280,7 +130,7 @@ async fn past_deadline(
 }
 
 /// An archive whose upper wrote nothing under `work/`.
-fn home_only() -> Vec<u8> {
+pub(super) fn home_only() -> Vec<u8> {
 	let mut out = Vec::new();
 	member(&mut out, "home/.profile", b'0', b"export X=1\n", "");
 	finish(out)
@@ -295,7 +145,7 @@ fn with_device() -> Vec<u8> {
 }
 
 /// A running parent whose newest copy of `bytes` has a ready tree.
-async fn ready_parent(rig: &Rig, bytes: &[u8]) -> (Uuid, Uuid, read::ReadyTree) {
+pub(super) async fn ready_parent(rig: &Rig, bytes: &[u8]) -> (Uuid, Uuid, read::ReadyTree) {
 	let (parent, layer, _) = placed_layer(rig).await;
 	let id = save_copy(rig, layer, bytes, true).await;
 	request(rig, layer, id).await;
@@ -487,7 +337,7 @@ async fn a_child_keeps_the_capture_it_pinned_through_newer_copies(
 
 /// The Layer of a failed Node Task, still placed and running, and the Task's
 /// retry under the same parent.
-async fn retried(rig: &Rig) -> (Uuid, Uuid) {
+pub(super) async fn retried(rig: &Rig) -> (Uuid, Uuid) {
 	let root = rig.task().await;
 	let failed = rig.child(root).await;
 	let (layer, placed) = rig.place(failed).await;
@@ -671,7 +521,7 @@ async fn a_paused_tree_is_waited_on_without_asking_again(#[future] database: Dat
 /// Stow a running Layer as the outbox and the Runner would, its copy an
 /// archive of `bytes`; `provenance` false leaves the copy without capture
 /// inputs. Returns the Stow copy's checkpoint.
-async fn stow(
+pub(super) async fn stow(
 	rig: &Rig,
 	layer: Uuid,
 	placed: &TaskPlacement,
@@ -758,7 +608,7 @@ async fn stow(
 
 /// One pass of a Scratch Space read of `layer`'s saved tree under a short
 /// Access transaction, as a tool's authority makes it.
-async fn read_pass(
+pub(super) async fn read_pass(
 	store: &Store,
 	layer: &TaskLayer,
 	drawn: Option<&OutsideDone>,
@@ -773,7 +623,7 @@ async fn read_pass(
 }
 
 /// The work a first pass handed to the transaction's owner.
-fn handed_back(result: crate::Result<ScratchSource>) -> Box<OutsideWork> {
+pub(super) fn handed_back(result: crate::Result<ScratchSource>) -> Box<OutsideWork> {
 	match result {
 		Err(crate::Error::OutsideTransaction(work)) => work.into_work(),
 		Err(other) => panic!("expected work for the transaction's owner, got {other:?}"),
@@ -875,20 +725,23 @@ async fn a_stowed_read_of_an_unbuildable_tree_fails(#[future] database: Database
 
 /// Give `layer` an uninstalled patch that writes `patched.txt`, returning
 /// the file's digest.
-async fn give_patch(rig: &Rig, layer: Uuid) -> Digest {
+pub(super) async fn give_patch(rig: &Rig, layer: Uuid) -> Digest {
 	let file = store_archive(rig, b"patched").await;
 	let paths = serde_json::to_vec(&json!({"patched.txt": file.to_string()})).unwrap();
 	let patch = loose_version(rig, &[("paths.json", paths.as_slice())]).await;
-	sqlx::query("UPDATE execution_task_layers SET boot_patch = $1 WHERE id = $2")
-		.bind(json!({
-			"id": patch.id,
-			"digest": patch.digest,
-			"manifest_bytes": patch.manifest_bytes,
-		}))
-		.bind(layer)
-		.execute(rig.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	sqlx::query(
+		"UPDATE execution_task_layers SET boot_patch = $1, patch_version_id = $2 WHERE id = $3",
+	)
+	.bind(json!({
+		"id": Uuid::new_v4(),
+		"digest": patch.digest,
+		"manifest_bytes": patch.manifest_bytes,
+	}))
+	.bind(patch.id)
+	.bind(layer)
+	.execute(rig.store.pool.fixture_driver())
+	.await
+	.unwrap();
 	file
 }
 

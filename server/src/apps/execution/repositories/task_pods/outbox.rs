@@ -379,7 +379,13 @@ impl Settled {
 			super::materialize::wake();
 		}
 		if let Some(layer) = self.fold_layer {
-			super::fold::complete_pending(store, layer).await?;
+			// Up to eight commands share this task, so a sibling's open
+			// transaction would count as this Fold's own.
+			let store = store.clone();
+			crate::database::provider_io::isolated_task(async move {
+				crate::database::sweep::bounded(super::fold::complete_pending(&store, layer)).await
+			})
+			.await?;
 		}
 		Ok(())
 	}

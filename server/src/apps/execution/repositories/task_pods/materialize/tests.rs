@@ -11,6 +11,7 @@ use super::super::{
 	waits,
 };
 use super::*;
+use crate::apps::execution::repositories::task_pods::publication::fixtures;
 use crate::apps::execution::{
 	models::task_pods::TaskLayerCommand,
 	test_database::{DatabaseFixture, database},
@@ -250,20 +251,7 @@ async fn drop_lifecycle_commands(rig: &Rig) {
 
 /// Store `bytes` as a durable archive blob.
 async fn store_archive(rig: &Rig, bytes: &[u8]) -> Digest {
-	let digest = sha(bytes);
-	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	bases::store_content(
-		&rig.store,
-		&mut tx,
-		"acme",
-		digest,
-		bytes.len() as u64,
-		Box::pin(std::io::Cursor::new(bytes.to_vec())),
-	)
-	.await
-	.unwrap();
-	tx.commit().await.unwrap();
-	digest
+	fixtures::store_blobs(&rig.store, "acme", [bytes.to_vec()]).await[0]
 }
 
 /// Save a copy of `layer` whose archive is `bytes`, as the outbox's snapshot
@@ -401,19 +389,7 @@ async fn loose_version(rig: &Rig, files: &[(&str, &[u8])]) -> SpaceBaseVersion {
 	for (path, bytes) in files {
 		manifest.insert((*path).to_owned(), store_archive(rig, bytes).await);
 	}
-	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	let version = bases::version(
-		&rig.store,
-		&mut tx,
-		"acme",
-		rig.space,
-		&aidash_domain::scratch::space_base::SpaceBaseManifest::new(manifest).unwrap(),
-		false,
-	)
-	.await
-	.unwrap();
-	tx.commit().await.unwrap();
-	version
+	fixtures::store_version(&rig.store, "acme", rig.space, manifest, false).await
 }
 
 async fn set_retained_limit(rig: &Rig, limit: Option<i64>) {
@@ -1441,4 +1417,5 @@ async fn a_snapshot_pins_the_ancestor_and_patch_its_provenance_names(
 	assert!(matches!(refused, crate::Error::Conflict(_)), "{refused:?}");
 }
 
+mod consumers;
 mod inheritance;

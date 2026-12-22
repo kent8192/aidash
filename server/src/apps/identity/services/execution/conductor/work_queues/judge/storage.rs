@@ -8,7 +8,7 @@ use crate::apps::execution::{
 	},
 	repositories::task_pods::{
 		self,
-		view::{TaskLayerFileLookup, task_layer_file_stat},
+		view::{SavedTree, SavedTreeKey, TaskLayerFileLookup, saved_tree},
 	},
 };
 use crate::apps::identity::services::execution::conductor::Federation;
@@ -20,6 +20,7 @@ use aidash_application::ports::capabilities::execution_pod::{
 };
 use aidash_domain::{
 	Run,
+	capabilities::Digest,
 	context::ContextEvent,
 	registry::{
 		bindings::BindingSnapshot,
@@ -33,7 +34,7 @@ use reinhardt::query::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 /// Outcome of verifying a `File` or `ReadBack` requirement against `/work`.
@@ -47,7 +48,7 @@ pub(super) enum Check {
 	Unread,
 	/// Host could not verify rights, locality, Task Layer, or Runner state right now.
 	Unavailable,
-	/// A live pod's state or generation changed since manifests were fetched outside locks.
+	/// The placement or saved tree changed since its files were read outside locks.
 	Stale,
 }
 
@@ -71,6 +72,18 @@ pub(super) struct LivePodTarget {
 	tenant: String,
 	binding: aidash_application::scratch::space_base::TaskPlacement,
 	rel: String,
+}
+
+/// A read of one Task's files, planned under the judge's authority and made
+/// with no transaction open.
+pub(super) enum FileTarget {
+	/// The Runner answers for a live Pod.
+	Pod(Box<LivePodTarget>),
+	/// The stored tree of a Layer no Pod serves.
+	Saved {
+		tree: Box<SavedTree>,
+		paths: BTreeSet<String>,
+	},
 }
 
 // This is read-only evidence, never a Task Layer transition. A new placement
@@ -100,23 +113,50 @@ impl ManifestKey {
 	}
 }
 
+/// The files read outside the judge's transaction.
 #[derive(Default)]
-pub(super) struct LivePodManifests {
-	entries: BTreeMap<ManifestKey, StorageProbe>,
+pub(super) struct FetchedFiles {
+	pods: BTreeMap<ManifestKey, StorageProbe>,
+	/// The digest of each path read from a saved tree, `None` when the tree
+	/// has no such file. The whole tree is `None` when it is not readable.
+	saved: BTreeMap<SavedTreeKey, Option<BTreeMap<String, Option<Digest>>>>,
 }
 
-impl LivePodManifests {
+/// What a saved tree holds at a path.
+#[derive(Debug, PartialEq, Eq)]
+enum SavedFile {
+	Found(Digest),
+	Missing,
+	Unavailable,
+	/// The tree or the path was not read.
+	Stale,
+}
+
+impl FetchedFiles {
 	/// A missing answer for the current placement invalidates this judgment.
 	/// It says nothing about whether the file exists on the new Pod.
-	fn probe(
+	fn pod(
 		&self,
 		binding: &aidash_application::scratch::space_base::TaskPlacement,
 		path: &str,
 	) -> StorageProbe {
-		self.entries
+		self.pods
 			.get(&ManifestKey::new(binding, path))
 			.cloned()
 			.unwrap_or(StorageProbe::Stale)
+	}
+
+	/// The same for a saved tree: only the tree the Layer shows now counts.
+	fn saved(&self, tree: &SavedTreeKey, path: &str) -> SavedFile {
+		match self.saved.get(tree) {
+			None => SavedFile::Stale,
+			Some(None) => SavedFile::Unavailable,
+			Some(Some(files)) => match files.get(path) {
+				None => SavedFile::Stale,
+				Some(None) => SavedFile::Missing,
+				Some(Some(digest)) => SavedFile::Found(*digest),
+			},
+		}
 	}
 }
 
@@ -147,7 +187,7 @@ pub(super) async fn check(
 	run: &Run,
 	path: &str,
 	participant_read: bool,
-	manifests: &LivePodManifests,
+	files: &FetchedFiles,
 ) -> Result<Check> {
 	let Some(rel) = normalize_work_path(path) else {
 		return Ok(Check::Missing);
@@ -155,7 +195,7 @@ pub(super) async fn check(
 	let Some(space_id) = verify_access(f, access, run).await? else {
 		return Ok(Check::Unavailable);
 	};
-	let file = match inspect_work_file(f, access, run, space_id, &rel, manifests).await? {
+	let file = match inspect_work_file(f, access, run, space_id, &rel, files).await? {
 		StorageProbe::Found(file) => file,
 		StorageProbe::Missing => return Ok(Check::Missing),
 		StorageProbe::Unavailable => return Ok(Check::Unavailable),
@@ -309,13 +349,18 @@ async fn load_pod_and_layer(
 	Ok((pod, layer))
 }
 
-pub(super) async fn plan_live_pod_targets(
+/// Name the files a judgment reads, using the database alone.
+pub(super) async fn plan_files(
 	f: &Federation,
 	access: &mut Access,
 	run: &Run,
 	paths: &[String],
-) -> Result<Vec<LivePodTarget>> {
-	if paths.is_empty() || f.store.capabilities.0.runner.is_none() {
+) -> Result<Vec<FileTarget>> {
+	let paths: BTreeSet<String> = paths
+		.iter()
+		.filter_map(|raw| normalize_work_path(raw))
+		.collect();
+	if paths.is_empty() {
 		return Ok(Vec::new());
 	}
 	let Some(space_id) = verify_access(f, access, run).await? else {
@@ -327,6 +372,18 @@ pub(super) async fn plan_live_pod_targets(
 		return Ok(Vec::new());
 	}
 	if !pod.is_some_and(|p| matches!(p.state.as_str(), "running" | "provisioning")) {
+		let Some(layer) = layer else {
+			return Ok(Vec::new());
+		};
+		return Ok(match saved_tree(access.tx.native_mut(), &layer).await? {
+			Ok(tree) => vec![FileTarget::Saved {
+				tree: Box::new(tree),
+				paths,
+			}],
+			Err(_) => Vec::new(),
+		});
+	}
+	if f.store.capabilities.0.runner.is_none() {
 		return Ok(Vec::new());
 	}
 	let binding = match task_pods::existing(&mut **access.tx, space_id, run.task_id).await {
@@ -336,34 +393,49 @@ pub(super) async fn plan_live_pod_targets(
 		}
 		Err(error) => return Err(error),
 	};
-	let mut seen = std::collections::BTreeSet::new();
-	let mut targets = Vec::new();
-	for raw in paths {
-		if let Some(rel) = normalize_work_path(raw)
-			&& seen.insert(rel.clone())
-		{
-			targets.push(LivePodTarget {
+	Ok(paths
+		.into_iter()
+		.map(|rel| {
+			FileTarget::Pod(Box::new(LivePodTarget {
 				tenant: tenant.clone(),
 				binding: binding.clone(),
 				rel,
-			});
-		}
-	}
-	Ok(targets)
+			}))
+		})
+		.collect())
 }
 
-pub(super) async fn fetch_live_pod_manifests(
-	f: &Federation,
-	targets: Vec<LivePodTarget>,
-) -> Result<LivePodManifests> {
-	let mut manifests = LivePodManifests::default();
+/// Read the planned files from the Runner and the object store. The caller
+/// holds no transaction.
+pub(super) async fn fetch_files(f: &Federation, targets: Vec<FileTarget>) -> Result<FetchedFiles> {
+	crate::database::provider_io::require_no_transaction("judge file evidence");
+	let mut fetched = FetchedFiles::default();
 	for target in targets {
-		let key = ManifestKey::new(&target.binding, &target.rel);
-		if let std::collections::btree_map::Entry::Vacant(entry) = manifests.entries.entry(key) {
-			entry.insert(inspect_live_pod(f, target).await?);
+		match target {
+			FileTarget::Pod(target) => {
+				let key = ManifestKey::new(&target.binding, &target.rel);
+				if let std::collections::btree_map::Entry::Vacant(entry) = fetched.pods.entry(key) {
+					entry.insert(inspect_live_pod(f, *target).await?);
+				}
+			}
+			FileTarget::Saved { tree, paths } => {
+				let found = tree.digests(&f.store, &paths).await?;
+				fetched.saved.insert(
+					tree.key(),
+					found.map(|found| {
+						paths
+							.into_iter()
+							.map(|path| {
+								let digest = found.get(&path).copied();
+								(path, digest)
+							})
+							.collect()
+					}),
+				);
+			}
 		}
 	}
-	Ok(manifests)
+	Ok(fetched)
 }
 
 async fn inspect_work_file(
@@ -372,7 +444,7 @@ async fn inspect_work_file(
 	run: &Run,
 	space_id: Uuid,
 	rel: &str,
-	manifests: &LivePodManifests,
+	files: &FetchedFiles,
 ) -> Result<StorageProbe> {
 	let tenant = access.identity.tenant.clone();
 	let (pod, layer) = load_pod_and_layer(access, &tenant, space_id, run.task_id).await?;
@@ -396,12 +468,21 @@ async fn inspect_work_file(
 			) => return Ok(StorageProbe::Unavailable),
 			Err(error) => return Err(error),
 		};
-		return Ok(manifests.probe(&binding, rel));
+		return Ok(files.pod(&binding, rel));
 	}
 	let Some(layer) = layer.as_ref() else {
 		return Ok(StorageProbe::Unavailable);
 	};
-	match task_layer_file_stat(&f.store, access.tx.native_mut(), &tenant, layer, rel).await? {
+	let lookup = match saved_tree(access.tx.native_mut(), layer).await? {
+		Err(answer) => answer,
+		Ok(tree) => match files.saved(&tree.key(), rel) {
+			SavedFile::Found(digest) => tree.stat(&mut **access.tx, digest).await?,
+			SavedFile::Missing => TaskLayerFileLookup::Missing,
+			SavedFile::Unavailable => TaskLayerFileLookup::Unavailable,
+			SavedFile::Stale => return Ok(StorageProbe::Stale),
+		},
+	};
+	match lookup {
 		TaskLayerFileLookup::Found {
 			version,
 			sha256,
@@ -936,15 +1017,15 @@ mod tests {
 			inherited: None,
 			manifest_bytes: 0,
 		};
-		let mut manifests = LivePodManifests::default();
+		let mut files = FetchedFiles::default();
 		let path = "shared/answer.txt";
 		let file = StorageProbe::Found(sample_file(5));
-		manifests
-			.entries
+		files
+			.pods
 			.insert(ManifestKey::new(&original, path), file.clone());
-		assert_eq!(manifests.probe(&original, path), file);
+		assert_eq!(files.pod(&original, path), file);
 		assert_eq!(
-			manifests.probe(&original, "shared/other.txt"),
+			files.pod(&original, "shared/other.txt"),
 			StorageProbe::Stale
 		);
 		for change in [
@@ -957,8 +1038,33 @@ mod tests {
 		] {
 			let mut current = original.clone();
 			change(&mut current);
-			assert_eq!(manifests.probe(&current, path), StorageProbe::Stale);
+			assert_eq!(files.pod(&current, path), StorageProbe::Stale);
 		}
+	}
+
+	#[test]
+	fn judgment_uses_only_the_saved_tree_it_prefetched() {
+		let digest = Digest::from_bytes(Sha256::digest(b"kept").into());
+		let tree = (Uuid::new_v4(), Some(Uuid::new_v4()), None);
+		let gone = (Uuid::new_v4(), None, None);
+		let mut files = FetchedFiles::default();
+		files.saved.insert(
+			tree,
+			Some(BTreeMap::from([
+				("kept.txt".to_owned(), Some(digest)),
+				("absent.txt".to_owned(), None),
+			])),
+		);
+		files.saved.insert(gone, None);
+
+		assert_eq!(files.saved(&tree, "kept.txt"), SavedFile::Found(digest));
+		assert_eq!(files.saved(&tree, "absent.txt"), SavedFile::Missing);
+		assert_eq!(files.saved(&tree, "unread.txt"), SavedFile::Stale);
+		assert_eq!(files.saved(&gone, "kept.txt"), SavedFile::Unavailable);
+		assert_eq!(
+			files.saved(&(tree.0, None, None), "kept.txt"),
+			SavedFile::Stale
+		);
 	}
 
 	fn tool_record(seq: u64, name: &str, arguments: Value, result: Value) -> JournalRecord {

@@ -111,20 +111,11 @@ impl Rig {
 	/// Place `task` through the production path; the Layer and its Pod row
 	/// come from the seam.
 	pub(in super::super) async fn place(&self, task: Uuid) -> (Uuid, TaskPlacement) {
-		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
-		let placed = try_place(
-			&self.store,
-			&mut tx,
-			"acme",
-			self.space,
-			task,
-			&self.settings,
-			None,
-		)
-		.await
-		.unwrap()
-		.expect("an empty Space fits one Task Pod");
-		tx.commit().await.unwrap();
+		let placed =
+			super::place_inheriting(&self.store, &self.scope, self.space, task, &self.settings)
+				.await
+				.unwrap()
+				.expect("an empty Space fits one Task Pod");
 		let layer = self.layer_of(task).await;
 		(layer, placed)
 	}

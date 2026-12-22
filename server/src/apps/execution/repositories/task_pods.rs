@@ -83,36 +83,6 @@ pub(crate) async fn lock_generation(
 	Ok(())
 }
 
-#[cfg(test)]
-pub(super) async fn base(
-	store: &Store,
-	tx: &mut crate::database::native::Transaction,
-	tenant: &str,
-	space: Uuid,
-) -> Result<SpaceBaseVersion> {
-	let blobs = store.capabilities.blob_store().await?;
-	base_with(blobs.as_ref(), tx, tenant, space).await
-}
-
-async fn base_with(
-	blobs: &dyn aidash_application::ports::blob_store::BlobStore,
-	tx: &mut crate::database::native::Transaction,
-	tenant: &str,
-	space: Uuid,
-) -> Result<SpaceBaseVersion> {
-	if let Some(version) = SpaceBaseVersion::objects()
-		.filter(SpaceBaseVersion::field_scratch_space_id().eq(space))
-		.filter(SpaceBaseVersion::field_is_current().eq(true))
-		.all_with_executor(&mut **tx)
-		.await
-		.map_err(DbError::from)?
-		.pop()
-	{
-		return Ok(version);
-	}
-	bases::install_with(blobs, tx, tenant, space, &SpaceBaseManifest::default()).await
-}
-
 pub(super) fn to_binding(
 	pod: &TaskPod,
 	layer: &TaskLayer,
@@ -374,6 +344,12 @@ pub(crate) async fn hand_over(
 	Ok(true)
 }
 
+/// Give `space` its first base, which [`place`] refuses to do without.
+#[cfg(test)]
+pub(crate) async fn ensure_base(store: &Store, tenant: &str, space: Uuid) {
+	bases::ensure(store, tenant, space).await.unwrap();
+}
+
 /// A wipe can retry any deferred placement without reclaiming other Pods.
 /// The caller owns `tx`, so a placement that must first prepare an inherited
 /// Checkpoint Tree outside any transaction is refused; [`try_place`] lets
@@ -388,9 +364,8 @@ pub(crate) async fn place(
 ) -> Result<Option<TaskPlacement>> {
 	match try_place(store, tx, tenant, space, task, settings, None).await? {
 		Ok(placement) => Ok(Some(placement)),
-		Err(PlacementWait::Inherit(preparation)) => Err(Error::Conflict(format!(
-			"Task {task} inherits Checkpoint Tree {} that must be prepared outside this transaction",
-			preparation.checkpoint()
+		Err(PlacementWait::Prepare(_)) => Err(Error::Conflict(format!(
+			"Task {task} starts from files that must be prepared outside this transaction"
 		))),
 		Err(_) => Ok(None),
 	}
@@ -405,10 +380,10 @@ pub(crate) enum PlacementWait {
 	/// The Task waits for a checkpoint: the copy it asked another Layer for,
 	/// when it knows which one (ADR 0239 §3c), or its own Layer's save.
 	Checkpoint(Option<Uuid>),
-	/// The Task inherits a ready Checkpoint Tree that needs blob work first.
-	/// The transaction's owner rolls back, runs [`inherit::prepare`] outside
-	/// any transaction and places again with the result.
-	Inherit(Box<inherit::Preparation>),
+	/// The files the Task starts from need blob work first. The transaction's
+	/// owner rolls back, runs [`inherit::prepare`] outside any transaction and
+	/// places again with the result.
+	Prepare(Box<inherit::Preparation>),
 }
 
 impl PlacementWait {
@@ -416,7 +391,7 @@ impl PlacementWait {
 	pub(crate) fn checkpoint(&self) -> Option<Option<Uuid>> {
 		match self {
 			Self::Checkpoint(pinned) => Some(*pinned),
-			Self::Inherit(preparation) => Some(Some(preparation.checkpoint())),
+			Self::Prepare(preparation) => Some(preparation.checkpoint()),
 			Self::Budget | Self::Cluster(_) => None,
 		}
 	}
@@ -517,10 +492,8 @@ async fn allocate(
 	mode: PlacementMode,
 	prepared: Option<&inherit::Prepared>,
 ) -> Result<std::result::Result<TaskPlacement, PlacementWait>> {
-	let blobs = store.capabilities.blob_store().await?;
 	let mut locked = Locked::borrow(tx, tenant, space)
 		.await?
-		.with_blobs(blobs)
 		.with_prepared(prepared.cloned())
 		.with_deployment(store.deployment.clone())
 		.with_storage(
@@ -544,7 +517,6 @@ async fn place_locked(
 	settings: &mut ExecutionPodSettings,
 	mode: PlacementMode,
 ) -> Result<std::result::Result<TaskPlacement, PlacementWait>> {
-	let blobs = locked.blob_arc()?;
 	let tx = locked.tx();
 	let now = lifecycle::clock(Utc::now());
 	let ledger = TaskPod::objects()
@@ -779,12 +751,42 @@ async fn place_locked(
 		}
 		None => {
 			let waiting = stint::pending_for(tx, space, task).await?;
-			let version = base_with(blobs.as_ref(), tx, tenant, space).await?;
+			let children = stint::child_inputs(tx, &waiting).await?;
+			let Some(version) = bases::current_version(&mut **tx, space).await? else {
+				return Ok(Err(PlacementWait::Prepare(inherit::Preparation::new(
+					tenant,
+					space,
+					inherit::Lower::Empty,
+				))));
+			};
 			let (space_ancestor_id, version, inherited, retry_notice) =
 				match fold::child_base(locked, tenant, space, task, version).await? {
 					Ok(base) => base,
+					Err(PlacementWait::Prepare(preparation)) => {
+						return Ok(Err(PlacementWait::Prepare(
+							preparation.with_children(children),
+						)));
+					}
 					Err(wait) => return Ok(Err(wait)),
 				};
+			// Completed children lie over the first lower; merging them reads
+			// blobs, so it was prepared for exactly this lower and these results.
+			let first = if children.is_empty() {
+				None
+			} else {
+				let prepared = locked.prepared();
+				let Some(first) = prepared.and_then(|p| p.first(&version, &children)) else {
+					let lower = prepared
+						.and_then(|p| p.source_of(&version))
+						.unwrap_or(inherit::Lower::Stored(version));
+					return Ok(Err(PlacementWait::Prepare(
+						inherit::Preparation::new(tenant, space, lower).with_children(children),
+					)));
+				};
+				let first = first.clone();
+				locked.promote_prepared().await?;
+				Some(first)
+			};
 			let tx = locked.tx();
 			let mut l = new_layer(
 				pooled.map_or_else(Uuid::new_v4, |p| p.id),
@@ -799,7 +801,9 @@ async fn place_locked(
 			let sizing = sizing.ok_or(Error::Forbidden)?;
 			l.storage_ceiling_bytes = Some(sizing.ceiling as i64);
 			l.history_key = sizing.history_key;
-			stint::first(blobs.as_ref(), tx, &mut l, &version, waiting).await?;
+			if let Some(first) = &first {
+				stint::apply_first(tx, &mut l, first, waiting).await?;
+			}
 			if let Some(notice) = retry_notice {
 				let mut notices: Vec<String> = l
 					.stint_notices
@@ -1244,6 +1248,7 @@ pub(crate) use locked::Locked;
 pub(crate) mod observations;
 pub(crate) mod outbox;
 mod preservation;
+mod publication;
 mod snapshot;
 pub(crate) mod stint;
 pub(crate) mod unsaved;

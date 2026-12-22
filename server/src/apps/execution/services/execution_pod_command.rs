@@ -215,7 +215,7 @@ async fn try_place(
 						tx.commit().await?;
 						return Ok(Attempt::Done(Ok((binding, settings))));
 					}
-					Err(PlacementWait::Inherit(preparation)) if may_prepare => {
+					Err(PlacementWait::Prepare(preparation)) if may_prepare => {
 						tx.rollback().await?;
 						return Ok(Attempt::Prepare(preparation));
 					}

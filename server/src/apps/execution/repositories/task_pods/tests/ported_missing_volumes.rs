@@ -187,23 +187,26 @@ async fn ended_layer_with_saved_stint_recovers_missing_volume_and_keeps_blob_unt
 	let reclamation = reclamation::Repository::new(&rig.store);
 	reclamation.orphans().await.unwrap();
 	let blobs = rig.store.capabilities.blob_store().await.unwrap();
-	assert!(blobs.exists("acme", saved_digest).await.unwrap());
+	let mut archive = Vec::new();
+	blobs
+		.get("acme", saved_digest, None)
+		.await
+		.unwrap()
+		.expect("the saved Stint archive stays stored")
+		.read_to_end(&mut archive)
+		.await
+		.unwrap();
+	assert_eq!(archive, tar(&[("work/saved.txt", b"preserved")]));
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-		// A raw Stint tar archive is not a folded SpaceBaseVersion (`readable`
-		// checks result/retained_version_id), while Snapshot::of_copy still reads it.
-		let notice = inspection::restart_notice(&rig.store, &mut tx, task)
+		// A raw Stint archive is not a folded version, so `readable` does not
+		// count it, although the archive itself is kept.
+		let notice = inspection::restart_notice(&mut *tx, task)
 			.await
 			.unwrap()
 			.unwrap();
 		assert!(notice.contains("The Task Layer volume is missing."));
 		assert!(notice.contains("No saved tree is readable."));
-		let rows = rig.rows(layer).await;
-		let copy = snapshot::Snapshot::of_copy(&rig.store, &mut *tx, rows.pod.as_ref().unwrap())
-			.await
-			.unwrap()
-			.expect("saved Stint archive stays readable via Snapshot::of_copy");
-		assert!(copy.entries().await.unwrap().contains_key("work/saved.txt"));
 		inspection::purge(&mut tx, rig.space, task, false)
 			.await
 			.unwrap();
@@ -377,7 +380,7 @@ async fn missing_saved_blob_resolves_missing_and_blocks_hand_over(
 
 	let successor = rig.task().await;
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	let notice = inspection::restart_notice(&rig.store, &mut tx, task)
+	let notice = inspection::restart_notice(&mut *tx, task)
 		.await
 		.unwrap()
 		.unwrap();

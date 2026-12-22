@@ -947,6 +947,7 @@ async fn wipe_pending_space_commits_discards_before_legacy_purge_without_holding
 	.await
 	.unwrap();
 
+	crate::apps::execution::repositories::task_pods::ensure_base(&store, "acme", space).await;
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	let settings = place_wipe_task(&store, &mut tx, space, task).await;
 	let warm_id = Uuid::new_v4();
@@ -1140,6 +1141,12 @@ async fn wipe_pending_thread_releases_row_lock_before_runner_and_wipe_thread(
 	.await
 	.unwrap();
 	// stop_run only contacts the Runner for placements with a volume.
+	crate::apps::execution::repositories::task_pods::ensure_base(
+		&store,
+		"acme",
+		thread.scratch_space_id,
+	)
+	.await;
 	let mut tx = store.control_pool.begin(&scope).await.unwrap();
 	place_wipe_task(&store, &mut tx, thread.scratch_space_id, task).await;
 	tx.commit().await.unwrap();

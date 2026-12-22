@@ -2,6 +2,7 @@
 //! Scratch Space available. Placement and Stint start only queue Runner work.
 use super::machines::{Gate, Rig, observed, started};
 use super::*;
+use crate::apps::execution::repositories::task_pods::publication::fixtures;
 use crate::{apps::execution::models::task_pods::TaskLayerCommand, database::sweep};
 use aidash_domain::scratch::lifecycle::{Command, Outcome};
 use bytes::Bytes;
@@ -157,20 +158,8 @@ async fn place_during_call(rig: &Rig, first_layer: Uuid, gate: &Gate) {
 }
 
 async fn advance_base(rig: &Rig, expected: &str) {
-	let content = b"folded by another Task";
-	let digest = Digest::from_bytes(sha2::Sha256::digest(content).into());
-	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	bases::store_content(
-		&rig.store,
-		&mut tx,
-		"acme",
-		digest,
-		content.len() as u64,
-		Box::pin(std::io::Cursor::new(content.as_slice())),
-	)
-	.await
-	.unwrap();
-	tx.commit().await.unwrap();
+	let digest =
+		fixtures::store_blobs(&rig.store, "acme", [b"folded by another Task".to_vec()]).await[0];
 	let next = SpaceBaseManifest::new([("dir/file".to_string(), digest)].into()).unwrap();
 	rig.store
 		.publish("acme", rig.space, Some(expected.parse().unwrap()), &next)
@@ -336,6 +325,7 @@ async fn child_task_placement_waits_for_parent_take_snapshot_then_places_from_sa
 	let blobs = rig.store.capabilities.blob_store().await.unwrap();
 	assert!(blobs.exists("acme", expected).await.unwrap());
 
+	settle_trees(&rig.store).await;
 	let (_, placed_child) = rig.place(child).await;
 	assert_eq!(control.calls(), calls, "retry must use the saved copy");
 	let manifest = aidash_application::scratch::space_base::read_manifest(

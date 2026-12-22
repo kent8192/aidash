@@ -1,6 +1,7 @@
 //! Stint start pins a live Layer until the outbox has stopped the idle Pod
 //! and saved its copy. Placement, Fold and Rebase read from the blob store.
 use super::{final_completion::running, *};
+use crate::apps::execution::repositories::task_pods::publication::fixtures;
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::deliverable::Completion;
 use serde_json::{Value, json};
@@ -181,38 +182,23 @@ impl Rig {
 	}
 
 	async fn place(&self) -> TaskPlacement {
-		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
-		let placement = place(
+		super::place_inheriting(
 			&self.store,
-			&mut tx,
-			"acme",
+			&self.scope,
 			self.space,
 			self.task,
 			&self.settings,
 		)
 		.await
 		.unwrap()
-		.unwrap();
-		tx.commit().await.unwrap();
-		placement
+		.unwrap()
 	}
 
 	/// Another Task's Fold: the Space Base gains a file.
 	async fn advance_base(&self, expected: &str) {
-		let content = b"folded by another Task";
-		let digest = Digest::from_bytes(sha2::Sha256::digest(content).into());
-		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
-		bases::store_content(
-			&self.store,
-			&mut tx,
-			"acme",
-			digest,
-			content.len() as u64,
-			Box::pin(std::io::Cursor::new(content.as_slice())),
-		)
-		.await
-		.unwrap();
-		tx.commit().await.unwrap();
+		let digest =
+			fixtures::store_blobs(&self.store, "acme", [b"folded by another Task".to_vec()]).await
+				[0];
 		let next = SpaceBaseManifest::new([("dir/file".to_string(), digest)].into()).unwrap();
 		self.store
 			.publish("acme", self.space, Some(expected.parse().unwrap()), &next)
@@ -339,8 +325,7 @@ impl Rig {
 	}
 
 	async fn current_files(&self) -> fold::Files {
-		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
-		let row = base(&self.store, &mut tx, "acme", self.space)
+		let row = bases::ensure(&self.store, "acme", self.space)
 			.await
 			.unwrap();
 		fold::load_base(&self.store, "acme", &row.digest, row.manifest_bytes as u64)
@@ -368,6 +353,10 @@ async fn rebase_pins_until_the_outbox_stops_the_idle_pod_and_saves_a_copy(
 	assert!(calls.lock().unwrap().is_empty());
 	rig.dispatch().await;
 	assert_eq!(rig.start(first_stint).await, [stint::RUNNER_PIN_NOTICE]);
+	// The copy is saved, but its Checkpoint Tree is still being built.
+	assert_eq!(rig.start(Uuid::new_v4()).await, [stint::TREE_PIN_NOTICE]);
+	assert_eq!(rig.layer().await.base_version_id, before.base_version_id);
+	super::settle_trees(&rig.store).await;
 	let notices = rig.start(Uuid::new_v4()).await;
 	assert!(notices.is_empty(), "{notices:?}");
 	let layer = rig.layer().await;
@@ -441,6 +430,7 @@ async fn a_runner_refusal_pins_the_stint_and_the_next_stint_retries(
 	.unwrap();
 	tx.commit().await.unwrap();
 	rig.dispatch().await;
+	super::settle_trees(&rig.store).await;
 	let notices = rig.start(Uuid::new_v4()).await;
 	assert!(notices.is_empty(), "{notices:?}");
 	assert_ne!(rig.layer().await.base_version_id, before.base_version_id);
@@ -461,6 +451,9 @@ async fn completion_resumes_fold_after_outbox_saves_the_live_layer(
 	assert!(calls.lock().unwrap().is_empty());
 	assert!(rig.current_files().await.is_empty());
 	rig.dispatch().await;
+	// The saved copy is folded once its Checkpoint Tree is built.
+	assert!(rig.layer().await.fold_pending);
+	super::settle_trees(&rig.store).await;
 	assert!(!rig.layer().await.fold_pending);
 	assert_eq!(
 		rig.current_files().await.get("shared/saved.txt"),
@@ -541,6 +534,8 @@ async fn a_stowed_layer_is_rebased_from_its_saved_copy(#[future] database: Datab
 	let before = rig.layer().await;
 	rig.advance_base(&first.base_manifest).await;
 
+	assert_eq!(rig.start(Uuid::new_v4()).await, [stint::TREE_PIN_NOTICE]);
+	super::settle_trees(&rig.store).await;
 	let notices = rig.start(Uuid::new_v4()).await;
 
 	// Only the saved copy holds the Task's `dir/file`, which another Task's
@@ -572,6 +567,8 @@ async fn a_task_that_ends_stowed_folds_its_saved_copy(#[future] database: Databa
 	rig.stow(&[("work/shared/notes.txt", content)]).await;
 
 	rig.complete().await;
+	assert!(rig.layer().await.fold_pending);
+	super::settle_trees(&rig.store).await;
 
 	// The root Task's Fold read the saved copy: its file is in the Space Base.
 	let expected = Digest::from_bytes(sha2::Sha256::digest(content).into());
@@ -658,6 +655,7 @@ async fn publication_binds_child_completion_before_the_outbox_finishes_its_fold(
 	assert_eq!(completions.len(), 1);
 	assert_eq!(pending.completion_sequence, Some(completions[0].sequence));
 	rig.dispatch().await;
+	super::settle_trees(&rig.store).await;
 	let saved = rig.layer().await;
 	assert!(!saved.fold_pending);
 	assert!(saved.result_version_id.is_some());
