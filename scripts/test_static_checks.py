@@ -2075,6 +2075,8 @@ class TaskIsolationTests(unittest.TestCase):
             "  let _o = FuturesOrdered::new();\n"
             "  s.buffered(2).for_each_concurrent(2, f);\n"
             "  s.buffer_unordered(2).try_for_each_concurrent(2, f);\n"
+            "  let _ = runs.collect::<futures_util::stream::FuturesUnordered<_>>();\n"
+            "  let _ = runs.collect::<futures_util::stream::FuturesOrdered<_>>();\n"
             "}\n",
         )
         tree.write(
@@ -2115,6 +2117,8 @@ class TaskIsolationTests(unittest.TestCase):
             "forbidden mux (future::select)",
             "forbidden mux (FuturesUnordered)",
             "forbidden mux (FuturesOrdered)",
+            "bad_mux.rs:16: forbidden mux (FuturesUnordered)",
+            "bad_mux.rs:17: forbidden mux (FuturesOrdered)",
             "forbidden mux (.buffered()",
             "forbidden mux (.for_each_concurrent()",
             "forbidden mux (.buffer_unordered()",
@@ -2344,6 +2348,7 @@ class TaskIsolationTests(unittest.TestCase):
             "  typed.begin(&scope).await?;\n"
             "  open(&url(&host(&name(&id())))).await?.begin(&scope).await?;\n"
             "  let label = connected::<Postgres>().await?.label();\n"
+            f"  connected::<Postgres> /* {'long ' * 100}*/ ().await?.begin(&scope).await?;\n"
             "}\n"
             "async fn connected<T>() -> Result<Pool> { todo!() }\n"
             "impl Routes {\n"
@@ -2358,9 +2363,9 @@ class TaskIsolationTests(unittest.TestCase):
             "}\n",
         )
         joined = "\n".join(static_checks.check_task_isolation(tree.root, allowlist={}))
-        for line in (5, 6, 7, 9, 11, 13, 14, 15, 17, 19, 20, 21, 22, 23, 25, 26):
+        for line in (5, 6, 7, 9, 11, 13, 14, 15, 17, 19, 20, 21, 22, 23, 25, 26, 28):
             self.assertIn(f"copy.rs:{line}: forbidden tx-owner", joined)
-        self.assertEqual(joined.count("forbidden tx-owner"), 16)
+        self.assertEqual(joined.count("forbidden tx-owner"), 17)
         self.assertNotIn("ports.rs", joined)
 
     def test_rejects_spawns_through_type_aliases_and_type_arguments(self):
@@ -2396,12 +2401,13 @@ class TaskIsolationTests(unittest.TestCase):
             "  >::spawn(&mut own, async {});\n"
             "  Jobs::<[[[u8; 2]; 2]; 2]>::len(&own);\n"
             "  futures.for_each(tokio::spawn::<Boxed<()>>);\n"
+            f"  Jobs::<u8> /* {'long ' * 100}*/ ::spawn(&mut own, async {{ 1u8 }});\n"
             "}\n",
         )
         joined = "\n".join(static_checks.check_task_isolation(tree.root, allowlist={}))
-        for line in (6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 19, 20, 21, 22, 23, 24, 28):
+        for line in (6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 19, 20, 21, 22, 23, 24, 28, 29):
             self.assertIn(f"aliased.rs:{line}: forbidden raw-spawn", joined)
-        self.assertEqual(joined.count("forbidden raw-spawn"), 18)
+        self.assertEqual(joined.count("forbidden raw-spawn"), 19)
 
     def test_rejects_locked_and_borrowed_joinset_field_spawns(self):
         tree = Tree()
