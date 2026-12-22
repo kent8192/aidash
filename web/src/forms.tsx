@@ -661,7 +661,7 @@ export function EntityForm({
               reasoning_effort: string | null;
               context_window: number;
               compaction_threshold?: CompactionThreshold;
-              provider_max_output_tokens: number;
+              provider_max_output_tokens?: number;
               modalities: unknown;
               media_routes: unknown;
               cost: unknown;
@@ -673,9 +673,13 @@ export function EntityForm({
               ...(thresholdCheck.value !== undefined
                 ? { compaction_threshold: thresholdCheck.value }
                 : {}),
-              provider_max_output_tokens: Number(
-                s("provider_max_output_tokens"),
-              ),
+              ...(s("provider_max_output_tokens")
+                ? {
+                    provider_max_output_tokens: Number(
+                      s("provider_max_output_tokens"),
+                    ),
+                  }
+                : {}),
               modalities: JSON.parse(s("modalities")),
               media_routes: JSON.parse(s("media_routes") || "[]"),
               cost: JSON.parse(s("cost")),
@@ -1058,10 +1062,10 @@ export function EntityForm({
                         name="provider_max_output_tokens"
                         type="number"
                         min={1}
-                        required
                       />
                     </Field>
                   </div>
+                  <Hint>{t("modelKeylessOutputHelp")}</Hint>
                   {showKeylessWindowError && (
                     <Alert>{keylessWindowError}</Alert>
                   )}

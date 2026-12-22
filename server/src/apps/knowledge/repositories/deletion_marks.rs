@@ -1,6 +1,6 @@
 //! Reverse lineage for a person's deletion in Built-in Memory.
 use super::{access::Lease, units};
-use crate::database::lock_order::{self, LockKey, LockMode, LockResource, SortedIds};
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::{Error, Result, database::native};
 use aidash_domain::memory::{Bank, DeletionMark, DeletionNotice, Evidence, MarkedFact, Unit};
 use reinhardt::query::{
@@ -33,24 +33,7 @@ async fn walk(lease: &mut Lease<'_>, root: Uuid, cap: usize, marking: bool) -> R
 	// order when marking so concurrent deletions never invert row IDs.
 	let impact = discover_impact(lease, root, cap).await?;
 	if marking && !impact.facts.is_empty() {
-		let ids: SortedIds<Uuid> = impact.facts.iter().copied().collect();
-		let mut query = Query::select();
-		query
-			.column(Alias::new("id"))
-			.from(Alias::new("memory_units"))
-			.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
-			.order_by(Alias::new("id"), Order::Asc);
-		lock_order::query_all(
-			lease.tx().as_mut(),
-			LockResource::MemoryUnits,
-			ids.iter().copied().map(LockKey::Uuid).collect(),
-			LockMode::Update,
-			None,
-			query,
-			None,
-			Some("id"),
-		)
-		.await?;
+		units::hold_as(lease, impact.facts.iter().copied(), LockMode::Update).await?;
 		let verified = discover_impact(lease, root, cap).await?;
 		if verified.facts != impact.facts {
 			return Err(Error::Conflict(
@@ -466,7 +449,7 @@ async fn can_read(lease: &mut Lease<'_>, id: Uuid, disclose: bool) -> Result<boo
 	};
 	match authorize_quote(lease, &source.bank, disclose).await {
 		Ok(()) => Ok(true),
-		Err(Error::Forbidden | Error::Conflict(_)) => Ok(false),
+		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) => Ok(false),
 		Err(error) => Err(error),
 	}
 }
@@ -515,32 +498,21 @@ pub(crate) async fn inherited(
 						Expr::col("grant_id").in_subquery(grant).into(),
 					),
 				] {
-					let read_units = Query::select()
-						.column(Alias::new("unit_id"))
-						.from(Alias::new(table))
-						.and_where(scope.clone())
-						.to_owned();
+					let read_units: Vec<Uuid> = native::query_scalar(
+						&Query::select()
+							.distinct()
+							.column(Alias::new("unit_id"))
+							.from(Alias::new(table))
+							.and_where(scope.clone())
+							.limit(cap as u64 + 1)
+							.to_string(PostgresQueryBuilder),
+					)
+					.scalar_all(&mut **lease.tx())
+					.await?;
+					check_bound(read_units.len(), cap)?;
 					// A cross-Thread learner shares the source boundary with recall.
 					// If deletion held that boundary, the next statement sees its causes.
-					let mut lock_query = Query::select();
-					lock_query
-						.column(Alias::new("id"))
-						.from(Alias::new("memory_units"))
-						.and_where(Expr::col("id").in_subquery(read_units))
-						.order_by(Alias::new("id"), Order::Asc)
-						.limit(cap as u64 + 1);
-					let locked = lock_order::query_all(
-						lease.tx().as_mut(),
-						LockResource::MemoryUnits,
-						vec![LockKey::All],
-						LockMode::Share,
-						None,
-						lock_query,
-						None,
-						Some("id"),
-					)
-					.await?;
-					check_bound(locked.len(), cap)?;
+					units::hold(lease, read_units).await?;
 					let reads: Vec<Option<Vec<Uuid>>> = native::query_scalar(
 						&Query::select()
 							.column(Alias::new("deletion_causes"))
@@ -570,13 +542,107 @@ pub(crate) async fn inherited(
 	}
 	for id in causes {
 		if !marks.contains_key(&id)
-			&& let Some(quote) = deleted_quote(lease, id).await?
 			&& let Some(unit) = units::load(lease, id, false).await?
+			&& let Some(quote) = deleted_quote(lease, id).await?
 		{
 			marks.insert(id, DeletionMark::new(id, unit.bank, quote));
 		}
 	}
 	Ok(marks.into_values().collect())
+}
+
+/// Where a deleted Unit's quote was copied to.
+#[derive(Default)]
+pub(crate) struct Copies {
+	marks: BTreeSet<Uuid>,
+	runs: BTreeSet<Uuid>,
+	grants: BTreeSet<Uuid>,
+}
+
+const COPIES: [(&str, &str, &str, LockResource); 3] = [
+	(
+		"memory_units",
+		"id",
+		"deletion_marks",
+		LockResource::MemoryUnits,
+	),
+	(
+		"memory_run_read_gates",
+		"run_id",
+		"deletion_notices",
+		LockResource::MemoryRunReadGates,
+	),
+	(
+		"memory_remote_read_gates",
+		"grant_id",
+		"deletion_notices",
+		LockResource::MemoryRemoteReadGates,
+	),
+];
+
+impl Copies {
+	fn ids(&mut self, resource: LockResource) -> &mut BTreeSet<Uuid> {
+		match resource {
+			LockResource::MemoryRunReadGates => &mut self.runs,
+			LockResource::MemoryRemoteReadGates => &mut self.grants,
+			_ => &mut self.marks,
+		}
+	}
+}
+
+// Marks and notices share the `deleted_unit` and `deleted_text` fields.
+fn quotes(column: &str, unit: Uuid) -> reinhardt::query::SimpleExpr {
+	Expr::col(Alias::new(column)).binary(
+		reinhardt::query::BinOper::PgOperator(reinhardt::query::types::PgBinOper::Contains),
+		Expr::value(serde_json::json!([{ "deleted_unit": unit }])),
+	)
+}
+
+/// Lock every row [`redact`] changes, by id. The caller holds the Unit for
+/// update, so no new mark is made from it; one copied from a marked fact is
+/// found by reading again until nothing new appears.
+pub(crate) async fn hold_copies(lease: &mut Lease<'_>, unit: Uuid) -> Result<Copies> {
+	let mut copies = Copies::default();
+	for (table, identity, column, resource) in COPIES {
+		loop {
+			let mut query = Query::select();
+			query
+				.column(Alias::new(identity))
+				.from(Alias::new(table))
+				.and_where(quotes(column, unit))
+				.order_by(Alias::new(identity), Order::Asc);
+			let found: Vec<Uuid> = native::query_scalar(&query.to_string(PostgresQueryBuilder))
+				.scalar_all(&mut **lease.tx())
+				.await?;
+			let known = copies.ids(resource);
+			let keys: Vec<LockKey> = found
+				.into_iter()
+				.filter(|id| known.insert(*id))
+				.map(LockKey::Uuid)
+				.collect();
+			if keys.is_empty() {
+				break;
+			}
+			query.and_where(
+				Expr::col(Alias::new(identity)).is_in(keys.iter().filter_map(|key| match key {
+					LockKey::Uuid(id) => Some(Expr::value(*id)),
+					_ => None,
+				})),
+			);
+			let behavior = lock_order::late(lease.tx(), resource, &keys);
+			lock_order::locked_ids(
+				lease.tx().as_mut(),
+				resource,
+				keys,
+				LockMode::Update,
+				behavior,
+				query,
+				identity,
+			)
+			.await?;
+		}
+	}
+	Ok(copies)
 }
 
 /// Drops a purged Unit's quote from every copy this module made: its tombstone,
@@ -586,7 +652,7 @@ pub(crate) async fn inherited(
 /// The tombstone keeps a placeholder instead of NULL. `deleted_quote` returning
 /// `Some` is what identifies a person's deletion for later inherited marks and
 /// for remote reads of the tombstone.
-pub(crate) async fn redact(lease: &mut Lease<'_>, unit: Uuid) -> Result<()> {
+pub(crate) async fn redact(lease: &mut Lease<'_>, unit: Uuid, mut copies: Copies) -> Result<()> {
 	lock_order::execute_update_for(
 		lease.tx().as_mut(),
 		LockResource::MemoryUnits,
@@ -600,22 +666,12 @@ pub(crate) async fn redact(lease: &mut Lease<'_>, unit: Uuid) -> Result<()> {
 		},
 	)
 	.await?;
-	// Marks and notices share the `deleted_unit` and `deleted_text` fields.
-	// Order matches the DAG: memory_units (2800) -> memory_run_read_gates (2860)
-	// -> memory_remote_read_gates (2865).
-	for (table, column, resource) in [
-		("memory_units", "deletion_marks", LockResource::MemoryUnits),
-		(
-			"memory_run_read_gates",
-			"deletion_notices",
-			LockResource::MemoryRunReadGates,
-		),
-		(
-			"memory_remote_read_gates",
-			"deletion_notices",
-			LockResource::MemoryRemoteReadGates,
-		),
-	] {
+	for (table, identity, column, resource) in COPIES {
+		let ids = copies.ids(resource);
+		if ids.is_empty() {
+			continue;
+		}
+		let keys = ids.iter().copied().map(LockKey::Uuid).collect();
 		let mut update = Query::update();
 		update
 			.table(Alias::new(table))
@@ -634,18 +690,10 @@ pub(crate) async fn redact(lease: &mut Lease<'_>, unit: Uuid) -> Result<()> {
 					],
 				),
 			)
-			.and_where(Expr::col(Alias::new(column)).binary(
-				reinhardt::query::BinOper::PgOperator(reinhardt::query::types::PgBinOper::Contains),
-				Expr::value(serde_json::json!([{ "deleted_unit": unit }])),
-			));
-		lock_order::queries::execute_update(
-			lease.tx().as_mut(),
-			resource,
-			vec![LockKey::All],
-			&update,
-			true,
-		)
-		.await?;
+			.and_where(Expr::col(Alias::new(identity)).is_in(ids.iter().copied().map(Expr::value)))
+			.and_where(quotes(column, unit));
+		lock_order::queries::execute_update(lease.tx().as_mut(), resource, keys, &update, true)
+			.await?;
 	}
 	Ok(())
 }

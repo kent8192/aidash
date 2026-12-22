@@ -37,6 +37,20 @@ impl TenantAdministrator {
 		Ok((snapshot, decision))
 	}
 
+	/// [`Self::locked_authorized`] for a change of the Tenant's own settings.
+	/// The Tenant row serializes such changes and ranks between the policy and
+	/// this administrator's credential, so it is taken between them.
+	pub(crate) async fn locked_settings(
+		&self,
+		tx: &mut AtomicTransaction,
+		action: &str,
+		exclusive: bool,
+	) -> Result<(Snapshot, (Evaluation, Decision))> {
+		let snapshot = self.lock_settings(tx, exclusive).await?;
+		let decision = self.authorize(&snapshot, action, rules::COLLECTION, json!({}))?;
+		Ok((snapshot, decision))
+	}
+
 	/// [`Self::locked_for`] for an Authority Change decided by [`Self::may_change`].
 	pub(crate) async fn locked_change_authorized(
 		&self,

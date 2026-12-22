@@ -61,5 +61,10 @@ pub trait JournalScope: Send {
 pub trait JournalRepository: Send + Sync {
 	async fn begin(&self) -> Result<Box<dyn JournalScope + '_>>;
 	async fn bound(&self, id: Uuid) -> Result<Record>;
-	async fn expire_cached(&self, id: Uuid) -> Result<()>;
+	/// Forget the READY receipt stored under `fence`. A receipt that a newer
+	/// attempt stored since is kept.
+	async fn expire_cached(&self, id: Uuid, fence: i64) -> Result<()>;
+	/// Complete `attempt` with a receipt whose provider work is already paid.
+	/// An adapter whose store can refuse for a moment repeats this same save.
+	async fn save(&self, attempt: &Attempt, receipt: &Receipt, corpus_digest: &str) -> Result<()>;
 }

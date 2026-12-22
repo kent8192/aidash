@@ -4,7 +4,6 @@ use aidash_application::tenancy::TenancyScope;
 use aidash_server::{Error, database::visibility::VisibilityEpoch};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	SimpleExpr,
 };
 use rstest::rstest;
 
@@ -80,6 +79,38 @@ async fn a_commit_refuses_the_unit_until_its_holder_resumes(#[future] endpoint: 
 			.commit()
 			.await
 			.unwrap();
+	})
+	.await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_read_only_snapshot_under_a_unit_is_checked_without_the_gate_lock(
+	#[future] endpoint: EndpointFixture,
+) {
+	let app = endpoint.await;
+	in_task(async move {
+		let store = &app.runtime.store;
+		let _unit = VisibilityEpoch::begin_for(store, "test").await.unwrap();
+		let snapshot = store
+			.pool
+			.begin_read_only(&TenancyScope::NoTenant)
+			.await
+			.unwrap();
+		// The open snapshot does not keep a commit out.
+		let mut commit = store
+			.control_pool
+			.begin(&aidash_application::tenancy::TEST_FIXTURE)
+			.await
+			.unwrap();
+		assert!(try_exclusive_gate(commit.as_mut()).await);
+		commit.rollback().await.unwrap();
+		snapshot.rollback().await.unwrap();
+
+		commit_atomic_transaction(&app).await;
+		let refused = store.pool.begin_read_only(&TenancyScope::NoTenant).await;
+
+		assert!(matches!(refused, Err(Error::StaleInference)));
 	})
 	.await;
 }

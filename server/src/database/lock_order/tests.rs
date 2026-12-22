@@ -4,13 +4,13 @@ use aidash_application::tenancy::TEST_FIXTURE;
 use rstest::rstest;
 
 #[test]
-fn postgres_strength_is_a_diamond() {
+fn postgres_strength_is_a_total_order() {
 	use LockMode::*;
 	let modes = [KeyShare, Share, NoKeyUpdate, Update];
 	let expected = [
 		[true, false, false, false],
 		[true, true, false, false],
-		[true, false, true, false],
+		[true, true, true, false],
 		[true; 4],
 	];
 	for (mode, row) in modes.into_iter().zip(expected) {
@@ -221,8 +221,8 @@ async fn physical_order_and_proof_lifetime(#[future] database: DatabaseFixture) 
 	for (from, to) in [
 		(LockMode::Share, LockMode::Update),
 		(LockMode::Share, LockMode::NoKeyUpdate),
-		(LockMode::NoKeyUpdate, LockMode::Share),
 		(LockMode::KeyShare, LockMode::Share),
+		(LockMode::NoKeyUpdate, LockMode::Update),
 	] {
 		let mut tx = pool.begin(&TEST_FIXTURE).await.unwrap();
 		tx.lock_tracker().production = true;
@@ -246,6 +246,86 @@ async fn physical_order_and_proof_lifetime(#[future] database: DatabaseFixture) 
 		assert!(matches!(tx.commit().await, Err(Error::LockOrderViolation)));
 	}
 	assert!(VIOLATIONS.load(Ordering::Relaxed) >= before + 4);
+
+	// A row found late refuses a wait only when it precedes a held lock.
+	let mut holder = pool.begin(&TEST_FIXTURE).await.unwrap();
+	holder
+		.lock_scope()
+		.lock::<First, Update>(ids(&[1]))
+		.await
+		.unwrap();
+	let mut tx = pool.begin(&TEST_FIXTURE).await.unwrap();
+	let key = |n| LockKey::Uuid(Uuid::from_u128(n));
+	let first = First::RESOURCE;
+	assert_eq!(late(&mut tx, first, &[key(1), key(2)]), None);
+	assert_eq!(
+		late(&mut tx, first, &[key(2), key(1)]),
+		Some(NonBlocking::Nowait)
+	);
+	tx.lock_scope()
+		.lock::<First, Share>(ids(&[2]))
+		.await
+		.unwrap();
+	assert_eq!(late(&mut tx, first, &[key(2), key(3)]), None);
+	assert_eq!(late(&mut tx, Last::RESOURCE, &[LockKey::All]), None);
+	for keys in [&[key(1)], &[LockKey::All]] {
+		assert_eq!(late(&mut tx, first, keys), Some(NonBlocking::Nowait));
+	}
+	// An erased executor of the same transaction gets the same answers.
+	for (resource, key) in [(first, key(1)), (first, key(3)), (Last::RESOURCE, key(1))] {
+		let expected = late(&mut tx, resource, std::slice::from_ref(&key));
+		let erased = late_in(tx.as_mut(), resource, &[key]).await.unwrap();
+		assert_eq!(erased, expected);
+	}
+	assert!(matches!(
+		execute_table_dml(
+			tx.as_mut(),
+			"lock_probe_unranked",
+			"SELECT 1",
+			reinhardt::query::Values(Vec::new()),
+		)
+		.await,
+		Err(Error::Conflict(_))
+	));
+	let behavior = late(&mut tx, first, &[key(1)]);
+	let refused = tx
+		.lock_scope()
+		.try_escalate_nowait::<First, Share>(ids(&[1]), behavior.unwrap())
+		.await;
+	assert!(refused.err().unwrap().has_database_code("55P03"));
+	tx.rollback().await.unwrap();
+	holder.rollback().await.unwrap();
+
+	// PostgreSQL grants a weaker mode on a row the transaction already holds.
+	let mut tx = pool.begin(&TEST_FIXTURE).await.unwrap();
+	tx.lock_scope()
+		.lock::<First, NoKeyUpdate>(ids(&[1]))
+		.await
+		.unwrap();
+	tx.lock_scope()
+		.lock::<First, Share>(ids(&[1]))
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+}
+
+/// The purges find their tables in the classification, so a table without a
+/// resource stops every purge, even one that has no row of it to delete.
+#[test]
+fn every_purged_table_has_a_lock_resource() {
+	use crate::database::classification::{TABLES, node};
+	let missing: Vec<_> = TABLES
+		.iter()
+		.filter(|table| table.purged() || table.audit_history() || node::erased(table.name))
+		.map(|table| table.name)
+		.chain(
+			crate::database::classification::UNLINKED
+				.iter()
+				.map(|(table, _)| *table),
+		)
+		.filter(|table| LockResource::from_table(table).is_none())
+		.collect();
+	assert!(missing.is_empty(), "add a LockResource for {missing:?}");
 }
 
 #[test]

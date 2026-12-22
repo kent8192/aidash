@@ -37,9 +37,12 @@ pub(crate) async fn control(
 	(task, id): (Uuid, Uuid),
 	input: RemoteExecutionControlInput,
 ) -> Result<RemoteExecutionActivation> {
-	if matches!(input.action, RemoteExecutionControl::ResumeGoal { .. }) {
+	if matches!(
+		input.action,
+		RemoteExecutionControl::ResumeSettlement { .. }
+	) {
 		return Err(crate::Error::Invalid(
-			"Resume the Task with a rewritten Goal".into(),
+			"Resume the Task through its goal endpoint".into(),
 		));
 	}
 	// Resuming waits behind an Authority Change before its Visibility Epoch begins.

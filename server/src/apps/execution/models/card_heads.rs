@@ -8,7 +8,9 @@ use crate::Result;
 use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::model;
-use reinhardt::query::{Alias, Expr, ExprTrait, OnConflict, Query};
+use reinhardt::query::{
+	Alias, Expr, ExprTrait, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -22,10 +24,96 @@ pub struct CardHead {
 }
 
 impl CardHead {
+	/// Where the head of `card` stands among the heads one transaction takes: a
+	/// Card before every Subnode it started (ADR 0240 §6), and then by ID. The
+	/// parent of a Thread never changes, so a head keeps its place.
+	async fn order_keys(
+		tx: &mut dyn TransactionExecutor,
+		cards: &[Uuid],
+	) -> Result<Vec<(LockKey, Uuid)>> {
+		if cards.is_empty() {
+			return Ok(Vec::new());
+		}
+		let parents: std::collections::BTreeMap<Uuid, Option<Uuid>> =
+			crate::database::native::query_as(
+				&Query::select()
+					.columns(["id", "card_thread_id"].map(Alias::new))
+					.from(Alias::new("threads"))
+					.and_where(Expr::col("id").is_in(cards.iter().copied().map(Expr::value)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.columns(&["id", "card_thread_id"])
+			.fetch_all(&mut *tx)
+			.await?
+			.into_iter()
+			.collect();
+		let mut keys: Vec<(LockKey, Uuid)> = cards
+			.iter()
+			.map(|card| {
+				let key = match parents.get(card).copied().flatten() {
+					Some(parent) => LockKey::Pair(parent, *card),
+					None => LockKey::Uuid(*card),
+				};
+				(key, *card)
+			})
+			.collect();
+		keys.sort_unstable();
+		keys.dedup();
+		Ok(keys)
+	}
+
+	/// [`Self::lock_ordered`] for several Cards, each Card before its Subnodes.
+	/// A Card without a Thread is passed over.
+	pub(crate) async fn lock_all_ordered(
+		tx: &mut dyn TransactionExecutor,
+		cards: impl IntoIterator<Item = Uuid>,
+	) -> Result<()> {
+		let cards: Vec<Uuid> = cards.into_iter().collect();
+		for (key, card) in Self::order_keys(&mut *tx, &cards).await? {
+			Self::lock_at(&mut *tx, key, card).await?;
+		}
+		Ok(())
+	}
+
+	/// [`Self::lock_all_ordered`] for the Cards whose heads can still be waited
+	/// for. A head that precedes a lock held now is left for its writer.
+	pub(crate) async fn lock_following(
+		tx: &mut dyn TransactionExecutor,
+		cards: impl IntoIterator<Item = Uuid>,
+	) -> Result<()> {
+		let cards: Vec<Uuid> = cards.into_iter().collect();
+		for (key, card) in Self::order_keys(&mut *tx, &cards).await? {
+			let late = lock_order::late_in(
+				&mut *tx,
+				LockResource::CardHeads,
+				std::slice::from_ref(&key),
+			)
+			.await?;
+			if late.is_none() {
+				Self::lock_at(&mut *tx, key, card).await?;
+			}
+		}
+		Ok(())
+	}
+
 	/// Waits for and takes the right to write the team state of `card` until
 	/// the transaction ends, creating the head on first use. `false` when the
-	/// Card's Thread does not exist or was deleted.
+	/// Card's Thread does not exist or was deleted. A transaction that already
+	/// holds a later lock is refused instead of waiting (ADR 0256 §1.8), so a
+	/// writer names its Cards before anything else.
 	pub(crate) async fn lock_ordered(tx: &mut dyn TransactionExecutor, card: Uuid) -> Result<bool> {
+		let key = Self::key(&mut *tx, card).await?;
+		Self::lock_at(tx, key, card).await
+	}
+
+	async fn key(tx: &mut dyn TransactionExecutor, card: Uuid) -> Result<LockKey> {
+		Ok(Self::order_keys(tx, &[card])
+			.await?
+			.pop()
+			.map_or(LockKey::Uuid(card), |(key, _)| key))
+	}
+
+	async fn lock_at(tx: &mut dyn TransactionExecutor, key: LockKey, card: Uuid) -> Result<bool> {
 		let source = Query::select()
 			.column(Alias::new("id"))
 			.column(Alias::new("tenant"))
@@ -34,12 +122,11 @@ impl CardHead {
 			.and_where(Expr::col("deleted_at").is_null())
 			.to_owned();
 		// Rewriting `tenant` with itself only takes the row lock.
-		let affected = lock_order::execute_insert_for_mode(
+		let affected = lock_order::queries::execute_insert_late(
 			tx,
 			LockResource::CardHeads,
-			vec![LockKey::Uuid(card)],
+			key,
 			LockMode::NoKeyUpdate,
-			true,
 			|insert| {
 				insert
 					.columns(["card_id", "tenant"].map(Alias::new))
@@ -60,6 +147,7 @@ impl CardHead {
 	/// 0222). `false` when the Card's Thread does not exist or was deleted.
 	#[cfg(test)]
 	pub(crate) async fn lock_nowait(tx: &mut dyn TransactionExecutor, card: Uuid) -> Result<bool> {
+		let key = Self::key(&mut *tx, card).await?;
 		let source = Query::select()
 			.column(Alias::new("id"))
 			.column(Alias::new("tenant"))
@@ -77,7 +165,7 @@ impl CardHead {
 		lock_order::execute_checked_insert_for(
 			tx,
 			LockResource::CardHeads,
-			LockKey::Uuid(card),
+			key.clone(),
 			|insert| {
 				insert
 					.columns(["card_id", "tenant"].map(Alias::new))
@@ -102,7 +190,7 @@ impl CardHead {
 			lock_order::scalar_optional(
 				tx,
 				LockResource::CardHeads,
-				vec![LockKey::Uuid(card)],
+				vec![key],
 				LockMode::NoKeyUpdate,
 				Some(lock_order::NonBlocking::Nowait),
 				query,

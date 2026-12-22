@@ -2,7 +2,7 @@
 use crate::apps::execution::models::RunLease;
 use crate::apps::execution::{
 	models::{InferenceUsage, Run as RunRecord},
-	repositories::store::run_state::run_unblocked,
+	repositories::{store::run_state::run_unblocked, wait_events},
 };
 use crate::database::native::ReadOnlyTx;
 use crate::{Error, Result};
@@ -10,8 +10,10 @@ use aidash_application::ports::activation::{
 	Approval, AuditCursor, DiscoveryScope, RecoveryCursor, SchedulingScope, WakeDeadlines,
 };
 use aidash_domain::{
-	Run, RunMetadata, RunState, TaskStatus,
+	Run, RunMetadata, RunState, TaskStatus, WaitFilter,
+	run_input::{InputWakeFilter, RunInputKind},
 	run_state::{PersistedCapability, RawRun, TerminalCause, TerminalKind, WaitKind},
+	settlement::{ApplicationFailureCode, BoundaryFailure},
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -139,6 +141,17 @@ fn selectable_by(capabilities: &[PersistedCapability]) -> Condition {
 		.add(requirements_covered(capabilities))
 }
 
+/// A Run in Settle Wait belongs to its Card Writer, even when cancelled (#1847,
+/// ADR 0222, ADR 0227 §1). Matches `SchedulingContract::CardWriter`. A wait whose
+/// data names no reason must stay selectable, so the state decoder can report it:
+/// `IS DISTINCT FROM` reads a missing one as such.
+fn outside_settle_wait() -> SimpleExpr {
+	Expr::cust(
+		"(task_executions.phase <> 'WAITING' OR task_executions.pending->'data'->>'reason' IS DISTINCT FROM 'settle')",
+	)
+	.into()
+}
+
 /// Runs no live lease holds that are runnable now, before the capability filter.
 fn leasable() -> SelectStatement {
 	Query::select()
@@ -147,18 +160,37 @@ fn leasable() -> SelectStatement {
 		.and_where(Expr::col("control").ne(Expr::value("PAUSED")))
 		.and_where(Expr::col("revision").lt(Expr::value(i64::MAX - 2)))
 		.and_where(RunLease::open("task_executions"))
-		// A Run in Settle Wait belongs to its Card Writer, even when cancelled
-		// (#1847, ADR 0222).
-		.and_where(Expr::cust(
-			"task_executions.causes->'current_wait'->>'kind' IS DISTINCT FROM 'settle'",
-		))
+		.and_where(outside_settle_wait())
+		.to_owned()
+}
+
+/// Counts the runnable Runs whose requirement exceeds `capabilities`. The candidate
+/// pre-filter bounds it, so a Run that waits for a later time costs nothing here.
+fn uncovered(capabilities: &[PersistedCapability]) -> SelectStatement {
+	leasable()
+		.expr_as(
+			Func::count(Expr::col(ColumnRef::Asterisk).into()),
+			Alias::new("waiting"),
+		)
+		.cond_where(selectable_by(capabilities).not())
+		.and_where(Expr::col("id").in_subquery(candidate_union()))
+		.to_owned()
+}
+
+/// Which of `runs` the Phase 1 pre-filter admits.
+fn offered_query(runs: &[Uuid]) -> SelectStatement {
+	Query::select()
+		.with_cte("candidate_ids", candidate_union())
+		.column(Alias::new("id"))
+		.from(Alias::new("candidate_ids"))
+		.and_where(Expr::col("id").is_in(runs.iter().copied().map(Expr::value)))
 		.to_owned()
 }
 
 /// How many Runs one candidate scan offers `activation::lease` / `discover`.
 const CANDIDATE_LIMIT: u64 = 128;
 
-/// Index-backed sound-superset union of candidate Run IDs (ADR 0232):
+/// Index-backed sound-superset union of candidate Run IDs (ADR 0257):
 /// 1. `immediate` / `repair` rows (`task_executions_wake_immediate_idx`)
 /// 2. due `timed` rows (`task_executions_wake_timed_idx`)
 /// 3a. due `run_activations` with explicit `due_at` (`run_activations_due_eligible_idx`)
@@ -204,21 +236,32 @@ fn candidate_union() -> SelectStatement {
 		"CASE \
 		   WHEN (task_executions.pending->'data'->>'reason') IN ('task_wait', 'workspace') \
 		        AND (task_executions.pending->'data'->'resume'->>'phase') = 'TOOL_CALL' \
-		     THEN COALESCE(public.aidash_try_bigint(task_executions.pending->'data'->'resume'->'data'->>'included_input_seq'), -1) \
+		     THEN GREATEST( \
+		       COALESCE(public.aidash_try_bigint(task_executions.pending->'data'->'resume'->'data'->>'included_input_seq'), -1), \
+		       CASE WHEN (task_executions.pending->'recovery'->'team_wait') = 'true'::jsonb \
+		         THEN task_executions.observed_input_seq END) \
 		   WHEN (task_executions.pending->'data'->>'reason') IN ('task_wait', 'workspace') \
 		     THEN task_executions.observed_input_seq \
 		   ELSE COALESCE(public.aidash_try_bigint(task_executions.pending->'data'->'resume'->>'included_input_seq'), -1) \
 		 END",
 	);
-	let team_filter = format!(
-		"(COALESCE(task_executions.pending->'data'->>'reason', '') NOT IN ('task_wait', 'workspace') \
-		  OR COALESCE((task_executions.pending->'recovery'->'team_wait') = 'true'::jsonb, false) = false \
-		  OR (ri.idempotency_key NOT LIKE '{}%' \
-		      AND ri.idempotency_key NOT LIKE '{}%' \
-		      AND ri.idempotency_key NOT LIKE '{}%'))",
-		aidash_domain::run_input::SUBNODE_RESULT_PREFIX,
-		aidash_domain::run_input::TEAM_CONTEXT_PREFIX,
-		crate::apps::execution::models::input_ledger::BACKGROUND_EXIT_PREFIX,
+	// Mirrors `WaitFilter::from_recovery` and `InputWakeFilter`. A Run with an
+	// unread page of wait events is `immediate`, so the first branch has it.
+	let wakes = format!(
+		"(CASE \
+		   WHEN COALESCE(task_executions.pending->'data'->>'reason', '') NOT IN ('task_wait', 'workspace') THEN true \
+		   WHEN public.aidash_waits_for_reply(task_executions.pending->'recovery') \
+		     THEN starts_with(ri.idempotency_key, '{}') \
+		   WHEN public.aidash_watches_tasks(task_executions.pending->'recovery') THEN {} \
+		   ELSE true \
+		 END)",
+		aidash_domain::run_input::CONDUCTOR_REPLY_PREFIX,
+		RunInputKind::PREFIXES
+			.iter()
+			.filter(|(_, kind)| !kind.wakes(InputWakeFilter::TeamOrHandoff))
+			.map(|(prefix, _)| format!("NOT starts_with(ri.idempotency_key, '{prefix}')"))
+			.collect::<Vec<_>>()
+			.join(" AND "),
 	);
 	let unread_input = Query::select()
 		.expr(Expr::value(1_i64))
@@ -228,7 +271,7 @@ fn candidate_union() -> SelectStatement {
 				.equals((Alias::new("task_executions"), Alias::new("id"))),
 		)
 		.and_where(Expr::col((Alias::new("ri"), Alias::new("seq"))).gt(observed_seq))
-		.and_where(Expr::cust(team_filter))
+		.and_where(Expr::cust(wakes))
 		.to_owned();
 	let unread_inputs = Query::select()
 		.column(Alias::new("id"))
@@ -250,7 +293,7 @@ fn candidate_union() -> SelectStatement {
 	unioned
 }
 
-/// The pre-filtered, deduplicated, eligible Runs with their per-Card claim rank (#1403, ADR 0232).
+/// The pre-filtered, deduplicated, eligible Runs with their per-Card claim rank (#1403, ADR 0257).
 /// Candidate pre-filtering and per-Run deduplication run BEFORE `row_number()` so future-waiting
 /// Runs in Card A never push Card A's single due Run behind Card B's queue.
 fn ranked(capabilities: &[PersistedCapability]) -> SelectStatement {
@@ -281,9 +324,7 @@ fn ranked(capabilities: &[PersistedCapability]) -> SelectStatement {
 		.and_where(Expr::col(("task_executions", "control")).ne(Expr::value("PAUSED")))
 		.and_where(Expr::col(("task_executions", "revision")).lt(Expr::value(i64::MAX - 2)))
 		.and_where(RunLease::open("task_executions"))
-		.and_where(Expr::cust(
-			"task_executions.causes->'current_wait'->>'kind' IS DISTINCT FROM 'settle'",
-		))
+		.and_where(outside_settle_wait())
 		.and_where(Expr::cust(
 			"(task_executions.wake_kind = 'repair' OR task_executions.pending->'data'->>'reason' IS DISTINCT FROM 'failure_delivery')",
 		))
@@ -291,7 +332,7 @@ fn ranked(capabilities: &[PersistedCapability]) -> SelectStatement {
 		.to_owned()
 }
 
-/// Unlocked page of the fair claim order (#1403, ADR 0232):
+/// Unlocked page of the fair claim order (#1403, ADR 0257):
 /// `candidate_ids (UNION) -> task_executions filter -> per-Card row_number() -> keyset pagination`.
 fn fair_page(capabilities: &[PersistedCapability], cursor: RecoveryCursor) -> SelectStatement {
 	let candidates = candidate_union();
@@ -348,7 +389,7 @@ fn fair_page(capabilities: &[PersistedCapability], cursor: RecoveryCursor) -> Se
 }
 
 /// Earliest future wake deadlines across `task_executions.next_wake_at`,
-/// scheduled `run_activations.due_at`, and expiring `run_leases.until` (ADR 0232 §3).
+/// scheduled `run_activations.due_at`, and expiring `run_leases.until` (ADR 0257 §3).
 fn wake_deadlines_query(now: DateTime<Utc>) -> SelectStatement {
 	let runs_min = Query::select()
 		.expr(Func::min(Expr::col(Alias::new("next_wake_at")).into()))
@@ -359,9 +400,7 @@ fn wake_deadlines_query(now: DateTime<Utc>) -> SelectStatement {
 		.and_where(Expr::col("wake_kind").eq(Expr::value("timed")))
 		.and_where(Expr::col("next_wake_at").is_not_null())
 		.and_where(Expr::col("next_wake_at").gt(Expr::value(now)))
-		.and_where(Expr::cust(
-			"task_executions.causes->'current_wait'->>'kind' IS DISTINCT FROM 'settle'",
-		))
+		.and_where(outside_settle_wait())
 		.to_owned();
 	let obligations_min = Query::select()
 		.expr(Func::min(
@@ -396,9 +435,7 @@ fn wake_deadlines_query(now: DateTime<Utc>) -> SelectStatement {
 			Expr::col((Alias::new("task_executions"), Alias::new("revision")))
 				.lt(Expr::value(i64::MAX - 2)),
 		)
-		.and_where(Expr::cust(
-			"task_executions.causes->'current_wait'->>'kind' IS DISTINCT FROM 'settle'",
-		))
+		.and_where(outside_settle_wait())
 		.to_owned();
 	let leases_min = Query::select()
 		.expr(Func::min(
@@ -426,9 +463,7 @@ fn wake_deadlines_query(now: DateTime<Utc>) -> SelectStatement {
 			Expr::col((Alias::new("task_executions"), Alias::new("revision")))
 				.lt(Expr::value(i64::MAX - 2)),
 		)
-		.and_where(Expr::cust(
-			"task_executions.causes->'current_wait'->>'kind' IS DISTINCT FROM 'settle'",
-		))
+		.and_where(outside_settle_wait())
 		.to_owned();
 	Query::select()
 		.expr_as(Expr::subquery(runs_min), Alias::new("next_wake_at"))
@@ -441,8 +476,10 @@ fn wake_deadlines_query(now: DateTime<Utc>) -> SelectStatement {
 }
 
 /// Unlocked primary-key-ordered scan of non-paused `WAITING` Runs for the
-/// independent 60-second safety-net audit (ADR 0232 §2.4).
+/// independent 60-second safety-net audit (ADR 0257 §2.4).
 /// Bypasses `candidate_union()` so unforeseen producer omissions are still caught.
+/// It also returns failure deliveries: the audit decodes each one, leaves the
+/// valid ones to their own worker and offers the rest for repair.
 fn waiting_audit_page_query(
 	capabilities: &[PersistedCapability],
 	after: AuditCursor,
@@ -455,12 +492,7 @@ fn waiting_audit_page_query(
 		.and_where(Expr::col("control").ne(Expr::value("PAUSED")))
 		.and_where(Expr::col("revision").lt(Expr::value(i64::MAX - 2)))
 		.and_where(RunLease::open("task_executions"))
-		.and_where(Expr::cust(
-			"task_executions.causes->'current_wait'->>'kind' IS DISTINCT FROM 'settle'",
-		))
-		.and_where(Expr::cust(
-			"(task_executions.wake_kind = 'repair' OR task_executions.pending->'data'->>'reason' IS DISTINCT FROM 'failure_delivery')",
-		))
+		.and_where(outside_settle_wait())
 		.cond_where(selectable_by(capabilities))
 		.order_by(Alias::new("id"), Order::Asc)
 		.limit(CANDIDATE_LIMIT);
@@ -507,13 +539,7 @@ impl<E: Executor> Scope<E> {
 	/// requirement exceeds its capabilities. `lease` never sees them, so a recovery scan
 	/// counts them here.
 	pub(crate) async fn capability_waits(&mut self) -> Result<u64> {
-		let (sql, values) = leasable()
-			.expr_as(
-				Func::count(Expr::col(ColumnRef::Asterisk).into()),
-				Alias::new("waiting"),
-			)
-			.cond_where(selectable_by(self.capabilities).not())
-			.build(PostgresQueryBuilder);
+		let (sql, values) = uncovered(self.capabilities).build(PostgresQueryBuilder);
 		let waiting: i64 = self
 			.tx
 			.executor()
@@ -531,12 +557,15 @@ impl<E: Executor> Scope<E> {
 		owned: &RunMetadata,
 		token: Uuid,
 		state: &RunState,
-		failure: Option<&str>,
+		failure: Option<(&str, BoundaryFailure)>,
 	) -> Result<()> {
 		let mut causes = owned.causes.clone();
 		match failure {
-			Some(failure) => {
-				causes.end(TerminalCause::failed(TerminalKind::HarnessFailure, failure));
+			Some((failure, boundary)) => {
+				causes.end(
+					TerminalCause::failed(TerminalKind::HarnessFailure, failure)
+						.from_boundary(boundary),
+				);
 				causes.wait(WaitKind::Delivery, failure, None);
 			}
 			None => causes.end(TerminalCause::new(TerminalKind::Cancelled)),
@@ -734,8 +763,37 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn input_after(&mut self, run: Uuid, seq: i64) -> aidash_application::Result<bool> {
-		read_input_after(Reader::Write(self.tx.executor()), run, seq)
+	async fn profile_hold_resolved(
+		&mut self,
+		run: Uuid,
+		hold_id: Uuid,
+		hold_generation: u64,
+	) -> aidash_application::Result<bool> {
+		read_profile_hold_resolved(
+			Reader::Write(self.tx.executor()),
+			run,
+			hold_id,
+			hold_generation,
+		)
+		.await
+		.map_err(Into::into)
+	}
+	async fn external_agent_allowance_released(
+		&mut self,
+		run: Uuid,
+		operation: Uuid,
+	) -> aidash_application::Result<Option<bool>> {
+		read_allowance_released(&mut Reader::Write(self.tx.executor()), run, operation)
+			.await
+			.map_err(Into::into)
+	}
+	async fn input_after(
+		&mut self,
+		run: Uuid,
+		seq: i64,
+		filter: InputWakeFilter,
+	) -> aidash_application::Result<bool> {
+		read_input_after(Reader::Write(self.tx.executor()), run, seq, filter)
 			.await
 			.map_err(Into::into)
 	}
@@ -748,27 +806,13 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn team_input_after(&mut self, run: Uuid, seq: i64) -> aidash_application::Result<bool> {
-		read_team_input_after(Reader::Write(self.tx.executor()), run, seq)
-			.await
-			.map_err(Into::into)
-	}
-	async fn team_event_after(
+	async fn next_wait_event(
 		&mut self,
 		run: Uuid,
 		cursor: i64,
-		tasks: &[Uuid],
+		filter: &WaitFilter,
 	) -> aidash_application::Result<Option<DateTime<Utc>>> {
-		read_team_event_after(&mut Reader::Write(self.tx.executor()), run, cursor, tasks)
-			.await
-			.map_err(Into::into)
-	}
-	async fn thread_event_after(
-		&mut self,
-		run: Uuid,
-		cursor: i64,
-	) -> aidash_application::Result<Option<DateTime<Utc>>> {
-		read_thread_event_after(&mut Reader::Write(self.tx.executor()), run, cursor)
+		read_next_wait_event(&mut Reader::Write(self.tx.executor()), run, cursor, filter)
 			.await
 			.map_err(Into::into)
 	}
@@ -916,7 +960,8 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 		reason: &str,
 		node: &str,
 	) -> aidash_application::Result<()> {
-		self.deliver_failure(owned, token, state, Some(reason))
+		let boundary = BoundaryFailure::Application(ApplicationFailureCode::MalformedData);
+		self.deliver_failure(owned, token, state, Some((reason, boundary)))
 			.await?;
 		// Preserve the original trigger/event transaction; damaged Context is never read.
 		crate::apps::execution::models::event_records::activation(
@@ -940,7 +985,9 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 		node: &str,
 		lease_recoveries: u32,
 	) -> aidash_application::Result<()> {
-		self.deliver_failure(owned, token, state, Some(reason))
+		// Nothing says why the worker kept losing the step, so no cause is guessed.
+		let boundary = BoundaryFailure::Application(ApplicationFailureCode::Unclassified);
+		self.deliver_failure(owned, token, state, Some((reason, boundary)))
 			.await?;
 		// Record the Crash Loop Failure in the same transaction as failure delivery.
 		crate::apps::execution::models::event_records::activation(
@@ -1015,14 +1062,70 @@ async fn read_human_answered(reader: Reader<'_>, id: Uuid) -> Result<bool> {
 	exists(reader, answered).await
 }
 
-async fn read_input_after(reader: Reader<'_>, run: Uuid, seq: i64) -> Result<bool> {
-	let newer = Query::select()
+async fn read_input_after(
+	reader: Reader<'_>,
+	run: Uuid,
+	seq: i64,
+	filter: InputWakeFilter,
+) -> Result<bool> {
+	let mut newer = Query::select()
 		.expr(Expr::value(1_i64))
 		.from(Alias::new("run_inputs"))
 		.and_where(Expr::col("run_id").eq(Expr::value(run)))
 		.and_where(Expr::col("seq").gt(Expr::value(seq)))
 		.to_owned();
+	let condition = wait_events::inputs(filter);
+	if !condition.is_empty() {
+		newer.cond_where(condition);
+	}
 	exists(reader, newer).await
+}
+
+async fn read_profile_hold_resolved(
+	reader: Reader<'_>,
+	run: Uuid,
+	hold_id: Uuid,
+	hold_generation: u64,
+) -> Result<bool> {
+	let generation = i64::try_from(hold_generation).unwrap_or(i64::MAX);
+	let open = Query::select()
+		.expr(Expr::value(1_i64))
+		.from(Alias::new("external_agent_profile_waits"))
+		.and_where(Expr::col("run_id").eq(Expr::value(run)))
+		.and_where(Expr::col("hold_id").eq(Expr::value(hold_id)))
+		.and_where(Expr::col("hold_generation").eq(Expr::value(generation)))
+		.and_where(Expr::col("status").eq(Expr::value("waiting")))
+		.to_owned();
+	Ok(!exists(reader, open).await?)
+}
+
+/// Whether the outage `operation` subscribed its Run to is over. The Run waits
+/// for it while one subscription is open; `None` when it joined no outage.
+async fn read_allowance_released(
+	reader: &mut Reader<'_>,
+	run: Uuid,
+	operation: Uuid,
+) -> Result<Option<bool>> {
+	let (sql, values) = Query::select()
+		.column(Alias::new("status"))
+		.from(Alias::new("external_agent_profile_waits"))
+		.and_where(Expr::col("run_id").eq(Expr::value(run)))
+		.and_where(Expr::col("operation_id").eq(Expr::value(operation)))
+		.and_where(Expr::col("hold_kind").eq(Expr::value("allowance_outage")))
+		.and_where(Expr::col("status").is_in(["waiting", "ready"]))
+		// "waiting" sorts after "ready", and an open subscription decides.
+		.order_by(Alias::new("status"), Order::Desc)
+		.limit(1)
+		.build(PostgresQueryBuilder);
+	reader
+		.fetch_optional(&sql, convert_values(values))
+		.await?
+		.map(|row| {
+			row.get::<String>("status")
+				.map(|status| status == "ready")
+				.map_err(|error| Error::from(FrameworkError::from(error)))
+		})
+		.transpose()
 }
 
 async fn read_operation_finished(reader: Reader<'_>, run: Uuid, operation: Uuid) -> Result<bool> {
@@ -1036,73 +1139,15 @@ async fn read_operation_finished(reader: Reader<'_>, run: Uuid, operation: Uuid)
 	Ok(!exists(reader, active).await?)
 }
 
-async fn read_team_input_after(reader: Reader<'_>, run: Uuid, seq: i64) -> Result<bool> {
-	use aidash_domain::run_input::{SUBNODE_RESULT_PREFIX, TEAM_CONTEXT_PREFIX};
-	let mut wakes = Condition::all();
-	for prefix in [
-		SUBNODE_RESULT_PREFIX,
-		TEAM_CONTEXT_PREFIX,
-		crate::apps::execution::models::input_ledger::BACKGROUND_EXIT_PREFIX,
-	] {
-		wakes = wakes.add(Expr::col("idempotency_key").not_like(format!("{prefix}%")));
-	}
-	let newer = Query::select()
-		.expr(Expr::value(1_i64))
-		.from(Alias::new("run_inputs"))
-		.and_where(Expr::col("run_id").eq(Expr::value(run)))
-		.and_where(Expr::col("seq").gt(Expr::value(seq)))
-		.cond_where(wakes)
-		.to_owned();
-	exists(reader, newer).await
-}
-
-async fn read_team_event_after(
+/// First undelivered wait event's coalesced wake time.
+async fn read_next_wait_event(
 	reader: &mut Reader<'_>,
 	run: Uuid,
 	cursor: i64,
-	tasks: &[Uuid],
+	filter: &WaitFilter,
 ) -> Result<Option<DateTime<Utc>>> {
-	const ENDING: [&str; 5] = ["COMPLETED", "FAILED", "CANCELLED", "ABANDONED", "BLOCKED"];
-	let mut reasons = Condition::any().add(Expr::col("reason").like("duty_event:%"));
-	for task in tasks {
-		for status in ENDING {
-			reasons = reasons.add(Expr::col("reason").eq(format!("thread_task:{task}:{status}")));
-		}
-	}
-	let (sql, values) = Query::select()
+	let (sql, values) = wait_events::matching(run, cursor, filter)
 		.column(Alias::new("created_at"))
-		.from(Alias::new("run_activations"))
-		.and_where(Expr::col("run_id").eq(Expr::value(run)))
-		.and_where(Expr::col("generation").gt(Expr::value(cursor)))
-		.cond_where(reasons)
-		.order_by(Alias::new("generation"), Order::Asc)
-		.limit(1)
-		.build(PostgresQueryBuilder);
-	let row = reader.fetch_optional(&sql, convert_values(values)).await?;
-	row.map(|row| {
-		let value = QueryRow::from_backend_row(row).data;
-		let at: DateTime<Utc> =
-			serde_json::from_value(value["created_at"].clone()).map_err(Error::from)?;
-		Ok::<DateTime<Utc>, Error>(at + chrono::Duration::seconds(2))
-	})
-	.transpose()
-}
-
-async fn read_thread_event_after(
-	reader: &mut Reader<'_>,
-	run: Uuid,
-	cursor: i64,
-) -> Result<Option<DateTime<Utc>>> {
-	let (sql, values) = Query::select()
-		.column(Alias::new("created_at"))
-		.from(Alias::new("run_activations"))
-		.and_where(Expr::col("run_id").eq(Expr::value(run)))
-		.and_where(Expr::col("generation").gt(Expr::value(cursor)))
-		.cond_where(
-			Condition::any()
-				.add(Expr::col("reason").like("thread_task:%"))
-				.add(Expr::col("reason").like("duty_event:%")),
-		)
 		.order_by(Alias::new("generation"), Order::Asc)
 		.limit(1)
 		.build(PostgresQueryBuilder);
@@ -1170,7 +1215,7 @@ async fn read_dependencies_ready(reader: &mut Reader<'_>, task: Uuid) -> Result<
 		.map_err(FrameworkError::from)?)
 }
 
-/// Phase 1 `READ ONLY` discovery scope (ADR 0232).
+/// Phase 1 `READ ONLY` discovery scope (ADR 0257).
 /// Wraps [`ReadOnlyTx`], so neither row locks nor advisory locks can be called here.
 pub(crate) struct Discovery<'a> {
 	pub tx: &'a mut ReadOnlyTx,
@@ -1204,13 +1249,7 @@ impl DiscoveryScope for Discovery<'_> {
 		cursor: RecoveryCursor,
 	) -> aidash_application::Result<Vec<RawRun>> {
 		if cursor.is_none() {
-			let (sql, values) = leasable()
-				.expr_as(
-					Func::count(Expr::col(ColumnRef::Asterisk).into()),
-					Alias::new("waiting"),
-				)
-				.cond_where(selectable_by(self.capabilities).not())
-				.build(PostgresQueryBuilder);
+			let (sql, values) = uncovered(self.capabilities).build(PostgresQueryBuilder);
 			let waiting: i64 = self
 				.tx
 				.fetch_one(&sql, convert_values(values))
@@ -1258,6 +1297,17 @@ impl DiscoveryScope for Discovery<'_> {
 			.collect::<Result<Vec<_>>>()
 			.map_err(Into::into)
 	}
+	async fn offered(&mut self, runs: &[Uuid]) -> aidash_application::Result<Vec<Uuid>> {
+		let (sql, values) = offered_query(runs).build(PostgresQueryBuilder);
+		self.tx
+			.fetch_all(&sql, convert_values(values))
+			.await?
+			.into_iter()
+			.map(|row| row.get("id").map_err(FrameworkError::from))
+			.collect::<std::result::Result<Vec<Uuid>, _>>()
+			.map_err(Error::from)
+			.map_err(Into::into)
+	}
 	async fn placement_eligible(
 		&mut self,
 		run: Uuid,
@@ -1276,8 +1326,13 @@ impl DiscoveryScope for Discovery<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn input_after(&mut self, run: Uuid, seq: i64) -> aidash_application::Result<bool> {
-		read_input_after(Reader::ReadOnly(self.tx), run, seq)
+	async fn input_after(
+		&mut self,
+		run: Uuid,
+		seq: i64,
+		filter: InputWakeFilter,
+	) -> aidash_application::Result<bool> {
+		read_input_after(Reader::ReadOnly(self.tx), run, seq, filter)
 			.await
 			.map_err(Into::into)
 	}
@@ -1290,27 +1345,32 @@ impl DiscoveryScope for Discovery<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn team_input_after(&mut self, run: Uuid, seq: i64) -> aidash_application::Result<bool> {
-		read_team_input_after(Reader::ReadOnly(self.tx), run, seq)
+	async fn profile_hold_resolved(
+		&mut self,
+		run: Uuid,
+		hold_id: Uuid,
+		hold_generation: u64,
+	) -> aidash_application::Result<bool> {
+		read_profile_hold_resolved(Reader::ReadOnly(self.tx), run, hold_id, hold_generation)
 			.await
 			.map_err(Into::into)
 	}
-	async fn team_event_after(
+	async fn external_agent_allowance_released(
 		&mut self,
 		run: Uuid,
-		cursor: i64,
-		tasks: &[Uuid],
-	) -> aidash_application::Result<Option<DateTime<Utc>>> {
-		read_team_event_after(&mut Reader::ReadOnly(self.tx), run, cursor, tasks)
+		operation: Uuid,
+	) -> aidash_application::Result<Option<bool>> {
+		read_allowance_released(&mut Reader::ReadOnly(self.tx), run, operation)
 			.await
 			.map_err(Into::into)
 	}
-	async fn thread_event_after(
+	async fn next_wait_event(
 		&mut self,
 		run: Uuid,
 		cursor: i64,
+		filter: &WaitFilter,
 	) -> aidash_application::Result<Option<DateTime<Utc>>> {
-		read_thread_event_after(&mut Reader::ReadOnly(self.tx), run, cursor)
+		read_next_wait_event(&mut Reader::ReadOnly(self.tx), run, cursor, filter)
 			.await
 			.map_err(Into::into)
 	}

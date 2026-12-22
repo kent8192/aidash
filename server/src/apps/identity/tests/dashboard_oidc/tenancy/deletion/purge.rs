@@ -579,10 +579,11 @@ async fn purge_removes_uncommitted_blob_keys_and_intents_only_for_the_deleted_te
 			.path()
 			.join("tenants")
 			.join(&hash)
-			.join("sha256")
+			.join("sha256-g")
 			.join(&digest[..2])
 			.join(&digest[2..4])
-			.join(&digest);
+			.join(&digest)
+			.join("g1");
 		let temporary = directory
 			.path()
 			.join("temporary")

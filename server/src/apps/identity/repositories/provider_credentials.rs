@@ -511,6 +511,46 @@ pub(crate) async fn check_task_route(
 	Ok(())
 }
 
+/// The Tenant's one Provider Credential key (390), which a credential or
+/// binding change takes alone. Admissions only read what they pin, so they share
+/// it and never wait for each other. A local claim takes it before the Task; a
+/// peer admission already holds its credential (520) and yields to a change.
+async fn lock_credentials(tx: &mut dyn TransactionExecutor, tenant: &str) -> crate::Result<()> {
+	crate::database::lock_order::queries::advisory_xact_shared_late(
+		tx,
+		crate::database::lock_order::LockResource::AdvisoryProviderCredential,
+		crate::database::lock_order::LockKey::Text(tenant.to_owned()),
+		vec![SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![Expr::value(tenant).into(), Expr::value(71003236_i64).into()],
+		)],
+	)
+	.await
+}
+
+/// Take what every admission of a Run in `tenant` locks later, at its rank:
+/// the Tenant row, which keeps the embedding generation, and the credential
+/// key. The caller has not locked the Task or the peer admission yet.
+pub(crate) async fn prelock_admission(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	configured: bool,
+) -> crate::Result<()> {
+	use crate::database::lock_order::LockMode;
+	if tenant.is_empty() {
+		return Ok(());
+	}
+	match super::embedding_settings::lock_tenant(tx, tenant, LockMode::KeyShare).await {
+		// Such a Tenant has no embedding settings and no credential to pin.
+		Err(crate::Error::NotFound(_)) => return Ok(()),
+		locked => locked?,
+	}
+	if configured {
+		lock_credentials(tx, tenant).await?;
+	}
+	Ok(())
+}
+
 async fn admit_providers(
 	tx: &mut dyn TransactionExecutor,
 	run: Uuid,
@@ -533,17 +573,11 @@ async fn admit_providers(
 		}
 		return Ok(());
 	}
+	if providers.is_empty() {
+		return Ok(());
+	}
+	lock_credentials(tx, tenant).await?;
 	for (provider, requirement) in providers {
-		crate::database::lock_order::advisory_xact(
-			tx,
-			crate::database::lock_order::LockResource::AdvisoryProviderCredential,
-			crate::database::lock_order::LockKey::Text(tenant.to_owned()),
-			vec![SimpleExpr::FunctionCall(
-				"hashtextextended".into_iden(),
-				vec![Expr::value(tenant).into(), Expr::value(71003236_i64).into()],
-			)],
-		)
-		.await?;
 		let pin = pinned_credential_id(tx, tenant, run, &provider).await?;
 		let credential_id = match pin {
 			Some(id) => id,
@@ -608,6 +642,28 @@ pub(crate) async fn pinned_credential_id(
 		Some(pin) => Ok(Some(pin.provider_credential_id)),
 		None => Ok(None),
 	}
+}
+
+/// Check the account approved for this Run, including key rotations. Never
+/// use a replacement binding or send credential metadata to another Node.
+pub(crate) async fn delivery_credential(
+	store: &crate::store::Store,
+	tenant: &str,
+	run: Uuid,
+) -> crate::Result<Option<(Uuid, i64)>> {
+	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+	let mut tx = store.control_pool.begin(&scope).await?;
+	let provider = aidash_domain::provider_credentials::Provider::Openrouter.id();
+	let pin = match pinned_credential_id(tx.as_mut(), tenant, run, provider).await? {
+		Some(id) => {
+			let record = credential_for_provider(tx.as_mut(), tenant, provider, id).await?;
+			record.require_active()?;
+			Some((id, record.revision))
+		}
+		None => None,
+	};
+	tx.commit().await?;
+	Ok(pin)
 }
 
 pub struct AdmittedAccess {
@@ -966,7 +1022,7 @@ async fn tenant_embedding_providers_with_preloaded(
 	tenant: &str,
 	preloaded: Option<&PreloadedEmbeddingProviders>,
 ) -> crate::Result<std::collections::BTreeSet<String>> {
-	use super::embedding_settings::{embedding_config, lock_tenant};
+	use super::embedding_settings::lock_tenant;
 	use crate::database::lock_order::LockMode;
 	if tenant.is_empty() {
 		return Ok(Default::default());
@@ -988,8 +1044,23 @@ async fn tenant_embedding_providers_with_preloaded(
 			"tenant embedding settings changed during claim".into(),
 		));
 	}
+	embedding_providers(tx, tenant, &refs).await
+}
+
+/// The Provider Credential providers of `refs`, whose definitions (1300) stay
+/// locked. An admission with a finished Binding snapshot reads them before it
+/// locks the Task.
+pub(crate) async fn embedding_providers(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	refs: &[aidash_application::embedding::EmbeddingRef],
+) -> crate::Result<std::collections::BTreeSet<String>> {
+	use super::embedding_settings::embedding_config;
+	let mut refs: Vec<_> = refs.iter().collect();
+	refs.sort_by_key(|reference| format!("{}@{}", reference.id, reference.version));
+	refs.dedup_by_key(|reference| format!("{}@{}", reference.id, reference.version));
 	let mut providers = std::collections::BTreeSet::new();
-	for reference in &refs {
+	for reference in refs {
 		match embedding_config(tx, tenant, reference).await {
 			Ok(config) => {
 				if let Some(provider) = config.provider_credential {

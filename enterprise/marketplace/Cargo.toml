@@ -60,7 +60,7 @@ uuid.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 cookie = "0.18.2"
-reinhardt-test = { git = "https://github.com/kent8192/reinhardt-web", rev = "b1941d9c2239319ce8cd93c1638b2fcee614fc27", default-features = false, features = [
+reinhardt-test = { git = "https://github.com/kent8192/reinhardt-web", rev = "4660a68ed59bd790103feca71786b834fe0a762e", default-features = false, features = [
   "e2e",
 ] }
 reinhardt = { workspace = true, features = ["test", "testcontainers"] }
@@ -70,7 +70,7 @@ name = "aidash-marketplace-server"
 path = "src/bin/manage.rs"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-reinhardt = { package = "reinhardt-web", git = "https://github.com/kent8192/reinhardt-web", rev = "b1941d9c2239319ce8cd93c1638b2fcee614fc27", default-features = false, features = [
+reinhardt = { package = "reinhardt-web", git = "https://github.com/kent8192/reinhardt-web", rev = "4660a68ed59bd790103feca71786b834fe0a762e", default-features = false, features = [
   "pages",
   "client-router",
 ] }

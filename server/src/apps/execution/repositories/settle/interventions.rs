@@ -1,0 +1,207 @@
+//! Card-side receipts and admission (ADR 0227 I-3 through I-7).
+//! Keep the applied terminal row as a tombstone. The latest open row is
+//! also the receipt and remains discoverable for a successor Conductor.
+use super::super::interventions;
+use super::{CardHead, Store, TenancyScope, native};
+use crate::{Error, Result};
+use reinhardt::query::{
+	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+};
+use std::collections::BTreeMap;
+use uuid::Uuid;
+
+const REQUESTS: &str = "card_intervention_requests";
+
+pub(super) fn recipient_run(
+	card: reinhardt::query::SimpleExpr,
+) -> reinhardt::query::SelectStatement {
+	Query::select()
+		.column("id")
+		.from("task_executions")
+		.and_where(Expr::col("thread_id").eq(card))
+		.and_where(Expr::col("agent_id").eq(aidash_domain::tool::conductor::ID))
+		.and_where(Expr::col("phase").is_not_in(["COMPLETED", "CANCELLED", "FAILED"]))
+		.and_where(Expr::col("control").ne("CANCELLED"))
+		.order_by("created_at", Order::Desc)
+		.order_by("id", Order::Desc)
+		.limit(1)
+		.to_owned()
+}
+
+pub(super) async fn turn(store: &Store, scope: &TenancyScope, card: Uuid) -> Result<()> {
+	let mut tx = store.pool.begin(scope).await?;
+	let Some(tenant) = scope.tenant_name() else {
+		return Err(Error::Forbidden);
+	};
+	crate::authorization::Authorization::load(&mut tx, tenant.as_str()).await?;
+	crate::transactions::gate::read_in(&mut tx).await?;
+	let open = CardHead::lock_ordered(&mut *tx, card).await?
+		&& crate::database::lock_order::scalar_optional::<bool>(
+			&mut *tx,
+			crate::database::lock_order::LockResource::Threads,
+			vec![crate::database::lock_order::LockKey::Uuid(card)],
+			crate::database::lock_order::LockMode::Share,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			Query::select()
+				.expr(
+					Expr::col("closed_at")
+						.is_null()
+						.and(Expr::col("deleted_at").is_null()),
+				)
+				.from("threads")
+				.and_where(Expr::col("id").eq(Expr::value(card)))
+				.to_owned(),
+		)
+		.await?
+		.unwrap_or(false);
+	let rows = crate::database::lock_order::query_all(
+		&mut *tx,
+		crate::database::lock_order::LockResource::CardInterventionRequests,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		Some(crate::database::lock_order::NonBlocking::Nowait),
+		Query::select()
+			.columns(
+				[
+					"id",
+					"run_id",
+					"intervention_id",
+					"generation",
+					"change_kind",
+					"delivered_to",
+				]
+				.map(Alias::new),
+			)
+			.from(REQUESTS)
+			.and_where(Expr::col("card_id").eq(Expr::value(card)))
+			.and_where(Expr::col("obsolete").eq(false))
+			.order_by("run_id", Order::Asc)
+			.order_by("generation", Order::Desc)
+			.order_by("change_kind", Order::Desc)
+			.to_owned(),
+		None,
+		None,
+	)
+	.await?;
+	if rows.is_empty() {
+		return Ok(());
+	}
+	let mut obsolete = Vec::new();
+	let mut latest = BTreeMap::new();
+	for row in rows {
+		let id: Uuid = row.try_get("id")?;
+		let run: Uuid = row.try_get("run_id")?;
+		let order = (
+			row.try_get::<i64>("generation")?,
+			row.try_get::<String>("change_kind")? != "open",
+		);
+		if !open
+			|| latest
+				.get(&run)
+				.is_some_and(|(prior, _, _, _)| *prior >= order)
+		{
+			obsolete.push(id);
+			continue;
+		}
+		if let Some((_, old, _, _)) = latest.insert(
+			run,
+			(
+				order,
+				id,
+				row.try_get::<Uuid>("intervention_id")?,
+				row.try_get::<Option<Uuid>>("delivered_to")?,
+			),
+		) {
+			obsolete.push(old);
+		}
+	}
+	let recipient = native::query_scalar::<Uuid>(
+		&recipient_run(Expr::value(card).into()).to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?;
+	let ids = latest.keys().copied().collect::<Vec<_>>();
+	let current = interventions::summaries(&mut *tx, &ids).await?;
+	let mut batch = Vec::new();
+	let mut receipts = Vec::new();
+	for (run, ((_, terminal), id, intervention, delivered)) in latest {
+		if terminal || (delivered.is_some() && delivered == recipient) {
+			continue;
+		}
+		let Some(summary) = current
+			.get(&run)
+			.filter(|s| s.intervention_id == intervention)
+		else {
+			obsolete.push(id);
+			continue;
+		};
+		let (_, route, child) = interventions::route(&mut *tx, run).await?;
+		if child && route != Some(card) {
+			// A routing hint is not authority. Give the new Card the turn.
+			native::query(
+				&Query::update()
+					.table(REQUESTS)
+					.value("card_id", route)
+					.value_expr("delivered_to", Expr::cust("NULL"))
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut *tx)
+			.await?;
+			continue;
+		}
+		if !child || recipient == Some(run) {
+			obsolete.push(id);
+			continue;
+		}
+		if recipient.is_some() && delivered != recipient {
+			batch.push(summary);
+			receipts.push(id);
+		}
+	}
+	if !obsolete.is_empty() {
+		native::query(
+			&Query::update()
+				.table(REQUESTS)
+				.value("obsolete", true)
+				.value_expr("delivered_to", Expr::cust("NULL"))
+				.and_where(Expr::col("id").is_in(obsolete.into_iter().map(Expr::value)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await?;
+	}
+	if let Some(recipient) = recipient
+		&& !batch.is_empty()
+	{
+		// Reserve the FK parent before inbox admission. Any conflict rolls the
+		// entire turn back, including provisional receipts.
+		crate::apps::execution::models::RunInput::reserve_recipient(&mut *tx, recipient).await?;
+		crate::apps::identity::models::AuthorizationRunRead::lock_source_in(
+			&mut *tx, recipient, card,
+		)
+		.await?;
+		native::query(
+			&Query::update()
+				.table(REQUESTS)
+				.value("delivered_to", recipient)
+				.and_where(Expr::col("id").is_in(receipts.into_iter().map(Expr::value)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await?;
+		let key = format!(
+			"team-notice:intervention:{recipient}:{}",
+			batch[0].intervention_id
+		);
+		let content = format!(
+			"Open interventions. Read task_plan_read for affected participants. {}",
+			serde_json::to_string(&batch)?
+		);
+		crate::authorization::execution::conductor::work_queues::deliver_notice_in(
+			store, &mut *tx, recipient, &content, key, None, None,
+		)
+		.await?;
+	}
+	tx.commit().await
+}

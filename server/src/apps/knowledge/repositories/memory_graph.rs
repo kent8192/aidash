@@ -16,7 +16,7 @@ async fn index(
 	embedding: &EmbeddingConfig,
 ) -> Result<crate::apps::knowledge::serializers::contracts::Index> {
 	let index =
-		crate::semantic::models::SemanticIndexe::locked(&mut **lease.tx(), bank.thread, false)
+		crate::semantic::models::SemanticIndexe::locked_late(lease.tx(), bank.thread, false)
 			.await?
 			.ok_or(Error::SemanticUnavailable)?;
 	let spec = index.configuration()?;
@@ -40,12 +40,14 @@ async fn vector(
 		.from(Alias::new("semantic_entries"))
 		.and_where(Expr::col("id").eq(Expr::value(unit.id)))
 		.and_where(Expr::col("deleted").eq(false));
+	let keys = vec![LockKey::Uuid(unit.id)];
+	let behavior = lock_order::late(lease.tx(), LockResource::SemanticEntries, &keys);
 	let Some(entry) = lock_order::query_optional(
 		lease.tx().as_mut(),
 		LockResource::SemanticEntries,
-		vec![LockKey::Uuid(unit.id)],
+		keys,
 		LockMode::Share,
-		None,
+		behavior,
 		query,
 		None,
 	)

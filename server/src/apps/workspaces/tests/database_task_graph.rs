@@ -2,6 +2,7 @@ use crate::native_database::{DatabaseFixture, database};
 use aidash_server::apps::workspaces::models::{Task, TaskDependency};
 use aidash_server::{Error, domain::NewTask, store::Store};
 use reinhardt::db::orm::Model;
+use reinhardt::query::ExprTrait as _;
 use rstest::{fixture, rstest};
 use serde_json::json;
 

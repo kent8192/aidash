@@ -39,6 +39,16 @@ pub(crate) async fn reader(
 	.await
 	.map_err(Into::into)
 }
+pub(crate) async fn request_pointer_visible(access: &mut Access, record: &Record) -> Result<bool> {
+	let mut scope = crate::bootstrap::approval_scope(None, access);
+	aidash_application::capabilities::approvals::request_pointer_visible(
+		&mut scope,
+		&crate::apps::execution::repositories::capability_records::domain(record.clone()),
+	)
+	.await
+	.map_err(Into::into)
+}
+
 pub(crate) async fn prepare(
 	store: &Store,
 	access: &mut Access,

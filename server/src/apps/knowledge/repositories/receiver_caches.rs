@@ -1,4 +1,5 @@
 //! Disposable receiver quotations have a Home-pinned deadline and durable cleanup intent.
+use crate::database::leased_settlement::{self, SettlementDeadline};
 use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::{Error, Result, database::native, store::Store};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
@@ -53,13 +54,22 @@ pub(super) struct Gate {
 	pub invalidated: bool,
 	pub expires_at: chrono::DateTime<Utc>,
 }
-pub(super) async fn lock(tx: &mut native::Transaction, run: Uuid) -> Result<Option<Gate>> {
+pub(super) async fn lock_with_deadline(
+	tx: &mut native::Transaction,
+	run: Uuid,
+	deadline: Option<&SettlementDeadline>,
+	stage: &'static str,
+) -> Result<Option<Gate>> {
 	let mut query = Query::select();
 	query
 		.column(ColumnRef::Asterisk)
 		.from(Alias::new("memory_receiver_caches"))
 		.and_where(Expr::col("run_id").eq(Expr::value(run)));
-	let row = lock_order::query_optional(
+	let guard = match deadline {
+		Some(deadline) => Some(deadline.begin_lock(stage, tx.as_mut()).await?),
+		None => None,
+	};
+	let held = lock_order::query_optional(
 		tx.as_mut(),
 		LockResource::MemoryReceiverCaches,
 		vec![LockKey::Uuid(run)],
@@ -68,7 +78,11 @@ pub(super) async fn lock(tx: &mut native::Transaction, run: Uuid) -> Result<Opti
 		query,
 		None,
 	)
-	.await?;
+	.await;
+	let row = match guard {
+		Some(guard) => guard.settle(tx.as_mut(), held).await?,
+		None => held?,
+	};
 	row.map(|row| {
 		Ok(Gate {
 			state: row.try_get("state")?,
@@ -175,7 +189,9 @@ pub(crate) async fn record(
 	)
 	.execute(&mut **tx)
 	.await?;
-	let gate = lock(tx, run).await?.ok_or(Error::Forbidden)?;
+	let gate = lock_with_deadline(tx, run, None, "receiver_cache_record")
+		.await?
+		.ok_or(Error::Forbidden)?;
 	if gate.invalidated || gate.state != "pending" || gate.expires_at <= Utc::now() {
 		return Err(Error::RemoteSemantic(
 			aidash_domain::semantic::Failure::Invalidated,
@@ -216,56 +232,97 @@ pub(super) async fn complete(tx: &mut native::Transaction, run: Uuid) -> Result<
 }
 
 pub(super) async fn purge(store: &Store, run: &RunMetadata) -> Result<()> {
-	match super::remote_memory_reads::erase_receiver_body(store, run).await {
+	match super::remote_memory_reads::erase_receiver_body_with_policy(
+		store,
+		run,
+		super::remote_memory_reads::SETTLE_POLICY,
+	)
+	.await
+	{
 		Ok(()) => Ok(()),
-		Err(error) => {
+		Err(settlement_error) => {
+			let action = super::remote_memory_reads::classify_erase_failure(&settlement_error);
 			let scope = store.run_tenancy(run.id).await?;
-			let mut tx = store.control_pool.begin(&scope).await?;
-			let mut query = Query::select();
-			query
-				.column(ColumnRef::Asterisk)
-				.from(Alias::new("memory_receiver_caches"))
-				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
-				.and_where(Expr::col("state").eq("pending"));
-			if let Some(row) = lock_order::query_optional(
-				tx.as_mut(),
-				LockResource::MemoryReceiverCaches,
-				vec![LockKey::Uuid(run.id)],
-				LockMode::Update,
-				None,
-				query,
-				None,
+			let record_result = leased_settlement::retry_settlement(
+				"receiver_cache_purge_record",
+				super::remote_memory_reads::SETTLE_POLICY,
+				|deadline| {
+					let scope = &scope;
+					async move {
+						let mut tx = store.control_pool.begin(scope).await?;
+						let mut query = Query::select();
+						query
+							.column(ColumnRef::Asterisk)
+							.from(Alias::new("memory_receiver_caches"))
+							.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+							.and_where(Expr::col("state").eq("pending"));
+						let guard = deadline
+							.begin_lock("receiver_cache_purge_record", tx.as_mut())
+							.await?;
+						let held = lock_order::query_optional(
+							tx.as_mut(),
+							LockResource::MemoryReceiverCaches,
+							vec![LockKey::Uuid(run.id)],
+							LockMode::Update,
+							None,
+							query,
+							None,
+						)
+						.await;
+						if let Some(row) = guard.settle(tx.as_mut(), held).await? {
+							let current_attempts = row.try_get::<i32>("attempts")?;
+							let maximum = row.try_get::<i32>("max_attempts")?;
+							let (attempts, state) = match action {
+								super::remote_memory_reads::EraseFailureAction::DeferWithoutConsumingAttempt {
+									outcome,
+									reason,
+								} => {
+									tracing::warn!(
+										run = %run.id,
+										commit_outcome = ?outcome,
+										retention_reason = reason.as_str(),
+										"deferring receiver quotation cleanup without consuming attempts"
+									);
+									(current_attempts.min(maximum), "pending")
+								}
+								super::remote_memory_reads::EraseFailureAction::ConsumeAttempt => {
+									let next = current_attempts.saturating_add(1);
+									(
+										next.min(maximum),
+										if next >= maximum { "failed" } else { "pending" },
+									)
+								}
+							};
+							native::query(
+								&Query::update()
+									.table(Alias::new("memory_receiver_caches"))
+									.value(Alias::new("attempts"), attempts)
+									.value(Alias::new("invalidated"), true)
+									.value(Alias::new("state"), state)
+									.value(Alias::new("last_error"), "receiver_storage_unavailable")
+									.value(
+										Alias::new("next_attempt"),
+										Utc::now() + Duration::seconds(30),
+									)
+									.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+									.to_string(PostgresQueryBuilder),
+							)
+							.execute(&mut *tx)
+							.await?;
+						}
+						tx.commit().await
+					}
+				},
 			)
-			.await?
-			{
-				let attempts = row.try_get::<i32>("attempts")?.saturating_add(1);
-				let maximum = row.try_get::<i32>("max_attempts")?;
-				native::query(
-					&Query::update()
-						.table(Alias::new("memory_receiver_caches"))
-						.value(Alias::new("attempts"), attempts.min(maximum))
-						.value(Alias::new("invalidated"), true)
-						.value(
-							Alias::new("state"),
-							if attempts >= maximum {
-								"failed"
-							} else {
-								"pending"
-							},
-						)
-						.value(Alias::new("last_error"), "receiver_storage_unavailable")
-						.value(
-							Alias::new("next_attempt"),
-							Utc::now() + Duration::seconds(30),
-						)
-						.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
-						.to_string(PostgresQueryBuilder),
-				)
-				.execute(&mut *tx)
-				.await?;
+			.await;
+			if let Err(record_error) = record_result {
+				tracing::warn!(
+					run = %run.id,
+					%record_error,
+					"failed to record receiver quotation cleanup deferral"
+				);
 			}
-			tx.commit().await?;
-			Err(error)
+			Err(settlement_error.into_error())
 		}
 	}
 }

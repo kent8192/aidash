@@ -170,6 +170,14 @@ impl AccessTransaction {
 		self.transaction.is_some()
 	}
 
+	/// Whether this holds a transaction it may end itself: one lent by a
+	/// caller goes back to it.
+	fn owns(&self) -> bool {
+		self.transaction
+			.as_ref()
+			.is_some_and(|transaction| !transaction.is_lent())
+	}
+
 	/// Independent evidence is a prerequisite of any effect on a live owner.
 	/// A suspended authority has no business transaction left to invalidate.
 	async fn audit_dependency(&mut self, write: impl Future<Output = Result<()>>) -> Result<()> {
@@ -266,6 +274,7 @@ impl AccessTransaction {
 		self.subnode_creators.insert(thread, Some(run));
 	}
 
+	#[cfg(test)]
 	pub(super) async fn subnode_creator(
 		&mut self,
 		tenant: &str,
@@ -515,6 +524,9 @@ pub(crate) struct Access {
 		Option<aidash_application::ports::authorization::visibility::provenance::MemoryCause>,
 	/// Remaining visits while checking recalled sources, including nested Run walks.
 	pub(crate) memory_source_budget: Option<usize>,
+	/// Live Deployment gate for the ADR 0240 Conductor Request contract, shared
+	/// with `Store` so `conductor_ask` exposure matches intake admission.
+	pub(crate) conductor_requests: std::sync::Arc<std::sync::atomic::AtomicBool>,
 	/// How this authority's reads reach other Nodes. A transaction lent to a
 	/// disclosure check holds none, so its remote proofs are unavailable.
 	pub(crate) wire: Option<crate::apps::federation::remote::services::wire::Wire>,
@@ -911,6 +923,7 @@ impl Access {
 			read_block: None,
 			memory_cause: None,
 			memory_source_budget: None,
+			conductor_requests: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
 			walking_run: None,
 			dependency_frontier: None,
 			recheck_threads: Default::default(),
@@ -1155,7 +1168,17 @@ impl Access {
 		let mut tx = pool.begin_under_lease(&lease.identity.tenancy()?).await?;
 		// The lease retains its distribution lock until this authority is done with it.
 		tx.inherit_distribution(lease.tx.distribution_hold());
-		Ok(Self {
+		Ok(Self::fork(lease, pool, AccessTransaction::new(tx), true))
+	}
+
+	/// Copy the worker identity into a suspended scope. Resume must acquire
+	/// its own locks and refresh the policy before any authorization check.
+	pub(super) fn for_inference_recheck(&self) -> Self {
+		Self::fork(self, &self.pool, AccessTransaction::default(), false)
+	}
+
+	fn fork(lease: &Self, pool: &Pool, tx: AccessTransaction, inherited_lease: bool) -> Self {
+		Self {
 			marketplace_audit: None,
 			core_gc_complete: false,
 			remote_read_cache: Default::default(),
@@ -1172,6 +1195,7 @@ impl Access {
 			read_block: None,
 			memory_cause: None,
 			memory_source_budget: None,
+			conductor_requests: lease.conductor_requests.clone(),
 			walking_run: None,
 			dependency_frontier: None,
 			recheck_threads: Default::default(),
@@ -1180,7 +1204,7 @@ impl Access {
 			node_id: lease.node_id.clone(),
 			node: lease.node.clone(),
 			node_address: lease.node_address.clone(),
-			tx: AccessTransaction::new(tx),
+			tx,
 			identity: lease.identity.clone(),
 			snapshot: lease.snapshot.clone(),
 			subjects: lease.subjects.clone(),
@@ -1188,7 +1212,7 @@ impl Access {
 			durable_audit: false,
 			audit: true,
 			context: lease.context.clone(),
-			inherited_lease: true,
+			inherited_lease,
 			approved_catalog: lease.approved_catalog.clone(),
 			cached_runs: Default::default(),
 			cached_humans: Default::default(),
@@ -1208,7 +1232,14 @@ impl Access {
 			home_corpus_digest: None,
 			home_tool_request: None,
 			environment: lease.environment.clone(),
-		})
+		}
+	}
+
+	/// Whether suspending this authority releases every transaction behind
+	/// it: it holds its own, not one lent by a caller or forked under a lease
+	/// that stays open.
+	pub(crate) fn owns_transaction(&self) -> bool {
+		!self.inherited_lease && self.tx.owns()
 	}
 
 	pub(crate) async fn resume_inherited(&mut self) -> Result<()> {
@@ -2037,7 +2068,7 @@ impl Access {
 				.flatten(),
 		};
 		match (&error, silent) {
-			(Error::Forbidden, Some(node)) => Error::NodeUnreachable {
+			(Error::Forbidden | Error::ForbiddenBecause(_), Some(node)) => Error::NodeUnreachable {
 				node: node.clone(),
 				after_effect: false,
 			},
@@ -2168,6 +2199,7 @@ impl Access {
 				|| matches!(
 					result,
 					Err(Error::Forbidden
+						| Error::ForbiddenBecause(_)
 						| Error::AuthorityRefused(_)
 						| Error::RemoteExecutionRefused(_)
 						| Error::ResumeBlocked(_)
@@ -2404,7 +2436,7 @@ impl Access {
 	pub(crate) async fn classify_row(&mut self, outcome: Result<bool>) -> Result<RowVisibility> {
 		match outcome {
 			Ok(true) => Ok(RowVisibility::Visible),
-			Ok(false) | Err(Error::Forbidden | Error::NotFound(_)) => {
+			Ok(false) | Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => {
 				Ok(match self.take_row_silence() {
 					Some(node) => RowVisibility::Unconfirmed(node),
 					None => RowVisibility::Hidden,

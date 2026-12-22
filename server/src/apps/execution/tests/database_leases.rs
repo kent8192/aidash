@@ -9,6 +9,7 @@ use aidash_server::{
 };
 use chrono::{Duration, Utc};
 use reinhardt::db::orm::Model;
+use reinhardt::query::ExprTrait as _;
 use rstest::rstest;
 use serde_json::json;
 use uuid::Uuid;
@@ -487,7 +488,7 @@ async fn a_busy_event_writer_rolls_back_the_entire_recovery_claim(
 	mut run: Run,
 ) {
 	use aidash_server::apps::execution::models::Event;
-	use reinhardt::query::{Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+	use reinhardt::query::{Expr, Query};
 
 	let database = database.await;
 	database.tenant("acme").await;

@@ -33,9 +33,10 @@ impl<'a> Recipient<'a> {
 		let identity = grant.identity();
 		let initial = ExecutionGrant::from(grant);
 		let metadata = run.metadata();
-		if tx.scope() != Some(&identity.tenancy()?)
-			|| !initial.matches_worker(store.deployment.as_str(), &metadata)
-		{
+		let grant_matched = initial.matches_worker(store.deployment.as_str(), &metadata)
+			|| (run.context.is_external_agent_seat()
+				&& initial.matches_external_worker(store.deployment.as_str(), &metadata));
+		if tx.scope() != Some(&identity.tenancy()?) || !grant_matched {
 			return Err(Error::Forbidden);
 		}
 
@@ -84,7 +85,7 @@ impl<'a> Recipient<'a> {
 			}
 			// Pre-lock proof source Threads in ascending UUID order after
 			// AuthorizationBundles (140) and AuthorizationCredentials (520) and
-			// before bind_worker locks AuthorizationThreads(run.thread_id) (ADR 0231).
+			// before bind_worker locks AuthorizationThreads(run.thread_id) (ADR 0256).
 			if !proof_threads.is_empty() {
 				super::deliveries::lock_authorization_threads(
 					&mut **access.tx,

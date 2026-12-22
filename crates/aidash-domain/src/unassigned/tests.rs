@@ -315,3 +315,17 @@ fn an_old_summary_without_the_field_reads_as_empty() {
 	let read: ChildTaskSummary = serde_json::from_value(value).unwrap();
 	assert!(read.unassigned.is_empty());
 }
+
+/// An answer may quote an earlier notice. None of its words are taken for one.
+#[test]
+fn an_answer_that_quotes_the_sentence_is_kept_whole() {
+	let quoted = answer_with_abandoned("Before:", &[unassigned(1, true, false)]);
+	let answer = format!("{quoted}\n\nThis time they ran. Nothing is open.");
+	assert_eq!(answer_with_abandoned(&answer, &[]), answer);
+	assert_eq!(
+		answer_with_abandoned(&answer, &[unassigned(2, true, false)]),
+		format!(
+			"{answer}\n\nNobody was given these subtasks, so they were abandoned during this Run: \"Task 2\"."
+		)
+	);
+}

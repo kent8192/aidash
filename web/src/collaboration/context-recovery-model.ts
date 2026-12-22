@@ -7,7 +7,7 @@ import type {
 
 export type ContextRecoveryStateLike = Pick<
   RecoveryState,
-  "context_reason" | "summary_exhaustion"
+  "context_reason" | "summary_exhaustion" | "context_retry_intervention"
 >;
 
 export type LocaleCode = "en-US" | "ja-JP";
@@ -73,8 +73,8 @@ const CONTEXT_FAILURE_COPY: Record<
     "この Run のコンテキスト要約ステージが利用できないか未承認です。承認・権限・プロバイダーの状態を確認してから通常の再開を行ってください。",
   ],
   context_unreducible: [
-    "Mandatory context cannot fit the model window. Reduce instructions, tools, or pinned context.",
-    "必須コンテキストがモデルのコンテキスト長に収まりません。指示文・ツール・固定コンテキストを減らしてください。",
+    "The provider rejected the minimum request. Reduce instructions, tools, or pinned context.",
+    "必須の入力だけに絞ってもプロバイダーに拒否されました。指示文・ツール・固定コンテキストを減らしてください。",
   ],
   summary_invalid: [
     "The context summary was invalid or did not reduce the context.",
@@ -107,6 +107,18 @@ const CONTEXT_FAILURE_COPY: Record<
   source_selection_calls_exhausted: [
     "The source selection Decider call allowance is exhausted.",
     "ソース選択 Decider の呼び出し上限に達しました。",
+  ],
+  context_retry_exhausted: [
+    "This Run used all input retries. Reduce the input or change the model before resuming.",
+    "入力の再試行回数が上限に達しました。入力を減らすかモデルを変更してから再開してください。",
+  ],
+  source_too_large: [
+    "Required source data exceeds the delivery byte limit. Reduce the source selection.",
+    "必要なソースが送信可能なバイト数を超えています。ソースの選択範囲を狭めてください。",
+  ],
+  model_context_window_exceeded: [
+    "The model reached its context window while generating. No tool calls were executed.",
+    "モデルが生成中にコンテキスト長の上限に達しました。ツール呼び出しは実行されませんでした。",
   ],
   overflow_retries_exhausted: [
     "The provider still reported a context overflow after bounded recovery.",
@@ -160,6 +172,29 @@ export type SummaryExhaustionFact = readonly [
   value: string,
   mono: boolean,
 ];
+
+export function contextRetryFacts(
+  state: ContextRecoveryStateLike | null | undefined,
+  control: string,
+  locale: LocaleCode,
+): SummaryExhaustionFact[] {
+  const retry = state?.context_retry_intervention;
+  if (
+    !retry ||
+    contextPauseReason(state, control) !== "context_retry_exhausted"
+  )
+    return [];
+  const ja = locale === "ja-JP";
+  return [
+    [ja ? "拒否の分類" : "Rejection", retry.rejection_class, true],
+    [
+      ja ? "初回を含む試行回数" : "Attempts including first request",
+      String(retry.attempts_used),
+      true,
+    ],
+    [ja ? "再試行の上限" : "Retry limit", String(retry.retry_limit), true],
+  ];
+}
 
 /**
  * Structured facts for `SummaryExhaustion`: scope, usage, limit, last summary

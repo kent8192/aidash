@@ -216,7 +216,7 @@ pub(crate) const BLOB_OWNERS: [&str; 11] = [
 ];
 
 /// Blobs nothing names any more: no object, reference or upload.
-fn unreferenced_blobs_query() -> reinhardt::query::SelectStatement {
+pub(crate) fn unreferenced_blobs_query() -> reinhardt::query::SelectStatement {
 	let mut query = Query::select();
 	query.from(Alias::new("core_blobs"));
 	for table in BLOB_OWNERS {
@@ -288,10 +288,13 @@ fn unreferenced_blobs_page_query(
 }
 
 /// Reap only blobs whose object and reference removals already committed.
+/// Each blob's bytes are deleted outside any transaction behind a deleting
+/// marker (ADR 0255 §1a); markers a stopped collector left are finished here.
 async fn reclaim_unreferenced_blobs(
 	store: &Store,
 	cursor: &mut Option<(String, String)>,
 ) -> NativeResult<()> {
+	use super::blob_fencing::deletion;
 	let after = cursor
 		.as_ref()
 		.map(|(tenant, digest)| (tenant.as_str(), digest.as_str()));
@@ -304,123 +307,19 @@ async fn reclaim_unreferenced_blobs(
 	*cursor = (candidates.len() == BLOB_RECLAIM_BATCH as usize)
 		.then(|| candidates.last().cloned())
 		.flatten();
+	let blobs = store.capabilities.blob_store().await?;
 	for (tenant, digest) in candidates {
 		let mut tx = store.pool.begin(&MAINTENANCE).await?;
-		reclaim_blob(store, &mut tx, &tenant, &digest).await?;
+		let collection = deletion::mark_unreferenced(&mut tx, &tenant, &digest).await?;
 		tx.commit().await?;
+		if let deletion::Collection::Marked(marked) = collection
+			&& let Err(error) = deletion::finish_isolated(&store.pool, blobs.clone(), marked).await
+		{
+			tracing::warn!(%error, %tenant, %digest, "blob deletion pending reconciliation");
+		}
 	}
+	deletion::reconcile(&store.pool, blobs, deletion::RECONCILE_AFTER, 16).await?;
 	Ok(())
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BlobReclamation {
-	Reclaimed,
-	Retained,
-	Busy,
-}
-
-/// Reclaim an already unreferenced committed blob under the publication lock.
-pub(crate) async fn reclaim_blob(
-	store: &Store,
-	tx: &mut crate::database::native::Transaction,
-	tenant: &str,
-	digest: &str,
-) -> NativeResult<BlobReclamation> {
-	let lock = format!("core-blob:{tenant}:{digest}");
-	let acquired = lock_order::try_advisory_xact(
-		&mut **tx,
-		LockResource::AdvisoryBlob,
-		LockKey::Text(lock.clone()),
-		vec![SimpleExpr::FunctionCall(
-			reinhardt::query::IntoIden::into_iden("hashtextextended"),
-			vec![Expr::value(lock).into(), Expr::value(0_i64).into()],
-		)],
-	)
-	.await?;
-	if !acquired {
-		return Ok(BlobReclamation::Busy);
-	}
-	// A new logical reference takes a foreign-key key-share lock on this row.
-	// Lock it before checking references and deleting bytes so that publication
-	// cannot commit a reference between the check and physical deletion.
-	let size: Option<i64> = lock_order::scalar_optional(
-		&mut **tx,
-		LockResource::CoreBlobs,
-		vec![LockKey::Text(format!("{tenant}:{digest}"))],
-		LockMode::Update,
-		Some(NonBlocking::SkipLocked),
-		Query::select()
-			.column(Alias::new("size"))
-			.from(Alias::new("core_blobs"))
-			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-			.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(digest)))
-			.to_owned(),
-	)
-	.await?;
-	let Some(size) = size else {
-		// SKIP LOCKED also returns no row when another transaction owns it.
-		let exists: Option<i64> = crate::database::native::query_scalar(
-			&Query::select()
-				.column(Alias::new("size"))
-				.from(Alias::new("core_blobs"))
-				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-				.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(digest)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut **tx)
-		.await?;
-		return Ok(if exists.is_some() {
-			BlobReclamation::Busy
-		} else {
-			BlobReclamation::Retained
-		});
-	};
-	// Use one snapshot for every owner. A handoff (for example from a
-	// reservation to a part, or an upload to an object) can commit between
-	// two independent reads, leaving both reads apparently empty.
-	let unowned: Option<String> = crate::database::native::query_scalar(
-		&unreferenced_blobs_query()
-			.column("digest")
-			.and_where(Expr::col("tenant").eq(tenant))
-			.and_where(Expr::col("digest").eq(digest))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut **tx)
-	.await?;
-	if unowned.is_some() {
-		let parsed = digest
-			.parse()
-			.map_err(|_| crate::Error::Conflict("OBJECT_INTEGRITY".into()))?;
-		store
-			.capabilities
-			.blob_store()
-			.await?
-			.delete(tenant, parsed)
-			.await?;
-		crate::database::native::query(
-			&Query::delete()
-				.from_table(Alias::new("core_blobs"))
-				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-				.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(digest)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut **tx)
-		.await?;
-		super::capability_objects::lock_tenant_quota(tx, tenant).await?;
-		crate::database::native::query(
-			&Query::update()
-				.table(Alias::new("core_quotas"))
-				.value_expr(
-					Alias::new("used_bytes"),
-					Expr::col(Alias::new("used_bytes")).sub(Expr::value(size)),
-				)
-				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut **tx)
-		.await?;
-		return Ok(BlobReclamation::Reclaimed);
-	}
-	Ok(BlobReclamation::Retained)
 }
 
 #[async_trait]
