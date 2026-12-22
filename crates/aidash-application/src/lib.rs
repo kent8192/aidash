@@ -39,6 +39,7 @@ pub mod research;
 pub mod route_refusal;
 pub mod safety_stop;
 pub mod scratch;
+pub mod script_tools;
 pub mod site_signins;
 pub mod subnode_journal;
 pub mod tenancy;
