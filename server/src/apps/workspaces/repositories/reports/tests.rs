@@ -22,8 +22,8 @@ use aidash_domain::{
 	settlement::{
 		AttemptId, BoundaryFailure, DeliverableId, DeliverableKind, ExternalEffectAcknowledgement,
 		ForbiddenReason, NonEmptyReason, ProducedDeliverable, ProviderFailureCode,
-		QueueOutcomeCounts, RetryClass, RunDisposition, SettlementOutcome, SettlementRecord,
-		Sha256Digest, TerminalTransition, UnrecordedCallRecord,
+		QueueOutcomeCounts, RetryClass, RunDisposition, RunnerFailureCode, SettlementOutcome,
+		SettlementRecord, Sha256Digest, TerminalTransition, UnrecordedCallRecord,
 	},
 	threads::kanban::{Card as KanbanCard, Column as BoardColumn, Cursors},
 	topology::{
@@ -602,9 +602,19 @@ async fn queue_progress_and_report_separate_failed_fold_conflict_and_cancelled(
 	assert_eq!(q.left, 0);
 
 	let read = plan::view(&mut access, card_thread).await.unwrap();
-	let woken = plan::settlement_for_conductor(&mut access, card_thread)
+	let wake = plan::wake_for_conductor(&mut access, card_thread)
 		.await
 		.unwrap()
+		.expect("a Card with a plan has a wake summary");
+	// `task_plan_read` and the wake show the same progress, beside the counts of
+	// the same state.
+	assert_eq!(wake.tasks[0].queue, Some(q));
+	assert_eq!(
+		json!(read)["activity"][0]["queue"],
+		json!({"done":6,"completed":0,"failed":5,"cancelled":1,"running":0,"left":0})
+	);
+	let woken = wake
+		.settlement
 		.expect("a Card with a plan has a settlement summary");
 	access.finish(Ok::<(), crate::Error>(())).await.unwrap();
 
@@ -1193,6 +1203,69 @@ async fn a_hidden_run_gives_no_failure_facts(#[future] database: DatabaseFixture
 	assert_eq!(hidden.failed[0].settlement, None);
 	assert_eq!(hidden.outcomes, SettledOutcomeCounts::default());
 	assert_eq!(hidden.rollup.historical_failed_attempts, 0);
+}
+
+/// A Conductor that wakes learns which boundary failed each Task, even when the
+/// Task could store no Completion Message (#1736). A Run it may not read tells
+/// it nothing.
+#[rstest]
+#[tokio::test]
+async fn a_wake_tells_a_provider_failure_from_a_runner_failure(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "reports-wake-causes").await;
+	let queue = seed_queue_card(&env).await;
+	let mut tx = env.begin().await;
+	let mut ended = Vec::new();
+	for (title, failure) in [
+		(
+			"Provider",
+			BoundaryFailure::Provider(ProviderFailureCode::ServiceUnavailable),
+		),
+		(
+			"Runner",
+			BoundaryFailure::Runner(RunnerFailureCode::DiskFull),
+		),
+	] {
+		let task =
+			seed_child_task(&env, &mut tx, queue.team, None, title, TaskStatus::Failed).await;
+		let run = seed_run(&env, &mut tx, queue.team, task, RunControl::Active, false).await;
+		let disposition = RunDisposition::Failed {
+			failure: failure.clone(),
+		};
+		settle(&env, &mut tx, task, run, disposition).await;
+		ended.push((task, run, failure));
+	}
+	tx.commit().await.unwrap();
+	env.hide_run_from(1, "bob", ended[1].1).await;
+
+	let told = async |viewer: &SubjectIdentity| {
+		let mut access = Access::begin(&env.store, viewer).await.unwrap();
+		let wake = plan::wake_for_conductor(&mut access, queue.card).await;
+		let settled = access.finish(wake).await.unwrap().unwrap().settlement;
+		settled
+			.unwrap()
+			.failures
+			.iter()
+			.map(|failure| {
+				assert_eq!(failure.thread_id, queue.team);
+				let cause = failure.cause().same_node_failure().cloned().unwrap();
+				(failure.task_id, cause)
+			})
+			.collect::<BTreeMap<_, _>>()
+	};
+	assert_eq!(
+		told(&env.alice).await,
+		ended
+			.iter()
+			.map(|(task, _, failure)| (*task, failure.clone()))
+			.collect::<BTreeMap<_, _>>()
+	);
+	assert_eq!(
+		told(&env.bob).await,
+		BTreeMap::from([(ended[0].0, ended[0].2.clone())])
+	);
 }
 
 /// A Work Queue settles its Item Task without naming a Run. The end still rests

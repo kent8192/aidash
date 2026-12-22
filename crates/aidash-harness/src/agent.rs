@@ -5215,8 +5215,26 @@ impl<'a> Executor<'a> {
 						let dropped = if home.local() { dropped } else { 0 };
 						// How long each Task Plan Task has run and how long since it changed, so a
 						// quiet wake is not read as a stall (#1418 decision 6).
-						let mut task_plan = if home.local() { store.task_plan_activity(run).await? } else { None };
-						if let Some(plan) = &mut task_plan { plan.settlement = home.plan_settlement().await?; }
+						// The progress and the settled counts come from one read, or the
+						// wake goes without the counts.
+						let task_plan = if home.local() {
+							match home.plan_wake().await? {
+								Some(plan) => Some(plan),
+								None => store.task_plan_activity(run).await?,
+							}
+						} else { None };
+						for failure in task_plan.iter().filter_map(|plan| plan.settlement.as_ref()).flat_map(|settled| &settled.failures) {
+							let cause = failure.cause();
+							tracing::info!(
+								run = %run.id,
+								task = %failure.task_id,
+								thread = %failure.thread_id,
+								public_code = cause.public_code(),
+								failure = ?cause.same_node_failure(),
+								retry_class = ?cause.retry_class(),
+								"a Task of the Conductor's plan failed"
+							);
+						}
 						if let ResumeState::ToolCall(state) = &mut resume {
 							let mut result = json!({"reason":reason,"changes":changes,"dropped_changes":dropped,"open_tasks":open_tasks});
 							if let Some(plan) = &task_plan { result["task_plan"] = json!(plan); }

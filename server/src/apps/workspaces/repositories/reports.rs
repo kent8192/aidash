@@ -22,6 +22,7 @@ use crate::{
 	},
 	database::native,
 };
+use aidash_application::ports::execution::PlanFailure;
 use aidash_domain::{
 	RunControl, RunMetadata, Task, TaskStatus,
 	nodes::NodeName,
@@ -31,7 +32,7 @@ use aidash_domain::{
 		ReportSnapshot, ScopedWorkProjection, SettledDisposition, SettledOutcomeCounts,
 		SettlementFacts, SettlementId, StopReason, StoppedCardSummary, ViewerProjectionScope,
 		WorkItemRollupInput, build_rollup, current_state_from_task_and_settlement,
-		current_state_of_running_item, summarize_queue_items,
+		current_state_of_running_item, settlement_failure, summarize_queue_items,
 	},
 	threads::kanban::{Column, Ending},
 	topology::{
@@ -77,6 +78,8 @@ pub(crate) struct CardProjection {
 	pub(crate) deliverables: DeliverableCounts,
 	pub(crate) outcomes: SettledOutcomeCounts,
 	pub(crate) failed: Vec<FailedWorkSummary>,
+	/// The technical failures that ended Tasks of the Card, newest first.
+	pub(crate) causes: Vec<PlanFailure>,
 	/// How the Root's current attempt ended.
 	root: Option<SettlementFacts>,
 	root_tainted: bool,
@@ -583,7 +586,14 @@ pub(crate) async fn collect(
 
 	let mut answered = Vec::<SettlementId>::new();
 	for (rows, out) in shown.iter_mut().zip(&mut projections) {
+		let mut causes = Vec::new();
 		for (&id, task) in &rows.tasks {
+			// The failure of an attempt says why the Task ended when it is the
+			// one that ended it.
+			let last = settled.get(&id).filter(|end| {
+				task.status == TaskStatus::Failed
+					&& end.run.is_none_or(|run| runs.latest.get(&id) == Some(&run))
+			});
 			if !task.status.is_terminal()
 				&& let Some(run) = runs.latest(id).map(|run| run.id)
 				&& runs.suspended.contains(&run)
@@ -601,6 +611,14 @@ pub(crate) async fn collect(
 				};
 				if readable {
 					*rows.failures.entry(id).or_default() += attempts;
+					if let Some(end) = last.filter(|end| end.run == *run)
+						&& let Some(failure) = settlement_failure(end.record.outcome())
+					{
+						causes.push((
+							end.record.settled_at(),
+							PlanFailure::new(id, task.thread_id, failure),
+						));
+					}
 				}
 			}
 			let Some(end) = settled.get(&id).filter(|_| task.status.is_terminal()) else {
@@ -622,6 +640,8 @@ pub(crate) async fn collect(
 				answered.push(end.record.id());
 			}
 		}
+		causes.sort_by(|(left, _), (right, _)| right.cmp(left));
+		out.causes = causes.into_iter().map(|(_, cause)| cause).collect();
 	}
 	let answers = if detail == Detail::Facts {
 		settlement::acknowledgements_of_in(&mut **access.tx, &answered).await?

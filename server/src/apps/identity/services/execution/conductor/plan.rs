@@ -12,7 +12,7 @@ use super::*;
 use crate::apps::workspaces::models::Publisher;
 use crate::authorization::access::{RowVisibility, read_lookups::PlanSources};
 use aidash_application::ports::execution::{
-	PlanActivity, PlanSettlement, PlanTaskActivity, QueueProgress,
+	PlanActivity, PlanFailure, PlanSettlement, PlanTaskActivity, QueueProgress,
 };
 use aidash_domain::threads::playbooks::{
 	FilledSeat, PendingTask, PendingTaskStatus, PlaybookItem, PlaybookUse, PlaybookView,
@@ -503,15 +503,20 @@ pub(crate) async fn activity_cached(
 	cache: &crate::cache::JournalCache,
 ) -> Result<Option<PlanActivity>> {
 	let (state, teams) = read_cached_teams(tx, thread, deployment, cache).await?;
+	activity_of(&state, &teams)
+}
+
+/// `None` without a Task Plan.
+fn activity_of(state: &State, teams: &Teams) -> Result<Option<PlanActivity>> {
 	if state.plan.entries.is_empty() {
 		return Ok(None);
 	}
 	let now = chrono::Utc::now();
 	Ok(Some(PlanActivity {
 		now,
-		wait_tasks: active_team_tasks(&state, &teams).into_iter().collect(),
-		not_started: not_started(&state),
-		tasks: task_activities(&teams, &state, now)?,
+		wait_tasks: active_team_tasks(state, teams).into_iter().collect(),
+		not_started: not_started(state),
+		tasks: task_activities(teams, state, now)?,
 		settlement: None,
 	}))
 }
@@ -1290,14 +1295,25 @@ async fn settlement(
 	Ok(PlanSettlement {
 		rollup: aidash_domain::settlement::build_rollup(&scoped),
 		deliverables: collected.deliverables,
+		failures_omitted: collected
+			.causes
+			.len()
+			.saturating_sub(PlanFailure::LIST_LIMIT),
+		failures: collected
+			.causes
+			.into_iter()
+			.take(PlanFailure::LIST_LIMIT)
+			.collect(),
 	})
 }
 
-/// [`settlement`] for the Conductor's own Run when it wakes.
-pub(crate) async fn settlement_for_conductor(
+/// The plan as the Conductor's own Run is told of it when it wakes. The progress
+/// and the settled counts come from one state of the plan and its teams, so an
+/// item that ends in between cannot be open in one and settled in the other.
+pub(crate) async fn wake_for_conductor(
 	access: &mut Access,
 	thread: Uuid,
-) -> Result<Option<PlanSettlement>> {
+) -> Result<Option<PlanActivity>> {
 	let read = PlanRead {
 		original: access.context.clone(),
 		access,
@@ -1314,14 +1330,14 @@ pub(crate) async fn settlement_for_conductor(
 				&access.journal_cache,
 			)
 			.await?;
-			if state.plan.entries.is_empty() {
+			let Some(mut activity) = activity_of(&state, &teams)? else {
 				return Ok(None);
-			}
+			};
 			admit_subnode_threads(access, &state).await?;
 			let owner = access.thread(thread).await?.attributes["owner"] == access.identity.subject;
-			Box::pin(settlement(access, thread, &state, &teams, owner))
-				.await
-				.map(Some)
+			activity.settlement =
+				Some(Box::pin(settlement(access, thread, &state, &teams, owner)).await?);
+			Ok(Some(activity))
 		},
 	)
 	.await

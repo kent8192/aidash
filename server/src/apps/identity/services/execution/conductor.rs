@@ -866,17 +866,17 @@ pub(crate) async fn pin(
 }
 
 impl WorkerAuthority {
-	/// What has settled in the Task Plan on `thread`, with the same nested
+	/// The Task Plan on `thread` with what has settled in it, with the same nested
 	/// authority a `task_plan_read` of this Run gets. The wake must reach the
 	/// Conductor, so a read that takes too long leaves the counts out; the
 	/// Conductor then gets them from `task_plan_read`.
-	pub(crate) async fn plan_settlement(
+	pub(crate) async fn plan_wake(
 		&self,
 		thread: Uuid,
-	) -> Result<Option<aidash_application::ports::execution::PlanSettlement>> {
+	) -> Result<Option<aidash_application::ports::execution::PlanActivity>> {
 		let lease = self.access.write().await;
 		let mut access = Access::under_lease(&lease).await?;
-		let result = plan::settlement_for_conductor(&mut access, thread).await;
+		let result = plan::wake_for_conductor(&mut access, thread).await;
 		match access.finish(result).await {
 			Err(Error::ReadTimeout(message)) => {
 				tracing::warn!(%thread, %message, "the wake goes without its settled counts");

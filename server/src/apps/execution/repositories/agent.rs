@@ -952,9 +952,9 @@ impl ExecutionHome for NativeHome {
 		}))
 	}
 
-	async fn plan_settlement(
+	async fn plan_wake(
 		&self,
-	) -> Result<Option<aidash_application::ports::execution::PlanSettlement>> {
+	) -> Result<Option<aidash_application::ports::execution::PlanActivity>> {
 		if self.0.run.agent_id != aidash_domain::tool::conductor::ID {
 			return Ok(None);
 		}
@@ -965,7 +965,7 @@ impl ExecutionHome for NativeHome {
 				.ok_or(aidash_application::Error::ForbiddenBecause(
 					aidash_domain::ForbiddenReason::PolicyDenied,
 				))?;
-		Ok(authority.plan_settlement(self.0.run.thread_id).await?)
+		Ok(authority.plan_wake(self.0.run.thread_id).await?)
 	}
 
 	async fn pending_playbook_omissions(&self) -> Result<Vec<String>> {
