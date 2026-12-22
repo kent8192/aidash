@@ -905,7 +905,7 @@ impl WorkerAuthority {
 				.await;
 			let result = batch::finish(&mut **tx, result).await;
 			if result.as_ref().is_err_and(batch::conflicted) {
-				if let Some(old) = slot.take() {
+				if let Some(old) = slot.take().await {
 					old.rollback_attempt().await?;
 				}
 				let (fresh, _) = crate::authorization::peer::admission::worker_lease(f, run)

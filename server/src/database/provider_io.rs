@@ -216,6 +216,7 @@ fn child_context(supervisor: &DrainSupervisor) -> aidash_application::task_group
 	aidash_application::task_group::ChildContext {
 		expected_visibility_epoch: super::visibility::inherited(),
 		cleanup: CleanupOwner::AbortUnder(supervisor.clone()),
+		lease: None,
 	}
 }
 
@@ -566,6 +567,29 @@ impl Drop for Held {
 	}
 }
 
+/// Proof that children work under the authority lease this task opened (ADR
+/// 0010). Until it is dropped, [`require_closed`] leaves one open transaction of
+/// this task out: the lease. Any other one still refuses the spawn.
+pub(crate) struct LeaseLent {
+	#[cfg(any(debug_assertions, test))]
+	key: counted::Key,
+}
+
+/// Call it only while this task holds the lease.
+pub(crate) fn lend_lease() -> LeaseLent {
+	LeaseLent {
+		#[cfg(any(debug_assertions, test))]
+		key: counted::lend(),
+	}
+}
+
+#[cfg(any(debug_assertions, test))]
+impl Drop for LeaseLent {
+	fn drop(&mut self) {
+		counted::take_back(self.key);
+	}
+}
+
 /// The number of transactions this task holds open, for tests.
 #[cfg(test)]
 pub(crate) fn open() -> usize {
@@ -591,6 +615,8 @@ mod counted {
 	}
 
 	static OPEN: LazyLock<Mutex<HashMap<Key, usize>>> = LazyLock::new(Default::default);
+	/// Tasks whose one open lease children work under now.
+	static LENT: LazyLock<Mutex<HashSet<Key>>> = LazyLock::new(Default::default);
 	#[cfg(test)]
 	static NESTED: LazyLock<Mutex<HashMap<Key, usize>>> = LazyLock::new(Default::default);
 	/// Backtraces already warned about. A disabled backtrace prints the same
@@ -607,11 +633,32 @@ mod counted {
 
 	pub(super) fn open() -> usize {
 		let key = current();
+		let lent = LENT
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner())
+			.contains(&key);
 		OPEN.lock()
 			.unwrap_or_else(|poisoned| poisoned.into_inner())
 			.get(&key)
 			.copied()
 			.unwrap_or(0)
+			.saturating_sub(usize::from(lent))
+	}
+
+	pub(super) fn lend() -> Key {
+		let key = current();
+		let first = LENT
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner())
+			.insert(key);
+		assert!(first, "this task lent its authority lease already");
+		key
+	}
+
+	pub(super) fn take_back(key: Key) {
+		LENT.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner())
+			.remove(&key);
 	}
 
 	pub(super) fn enter() -> Option<Key> {
@@ -690,6 +737,22 @@ mod tests {
 	async fn a_provider_call_inside_a_transaction_panics() {
 		let _held = Held::enter();
 		require_no_transaction("test provider call");
+	}
+
+	#[tokio::test]
+	async fn a_lent_lease_excuses_no_other_transaction() {
+		let _lease = Held::enter();
+		let lent = lend_lease();
+		require_no_transaction("a child under the lease");
+		let other = Held::enter();
+		assert_eq!(open(), 1, "a second transaction still refuses the spawn");
+		drop(other);
+		drop(lent);
+		assert_eq!(
+			open(),
+			1,
+			"the lease counts again once it is no longer lent"
+		);
 	}
 
 	#[tokio::test]

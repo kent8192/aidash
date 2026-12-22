@@ -1228,6 +1228,9 @@ impl ExecutionHome for Backend {
 
 #[async_trait]
 impl ExecutionAuthority for Backend {
+	async fn share_lease(&self) -> aidash_application::task_group::LentLease {
+		aidash_application::task_group::LentLease::unheld()
+	}
 	async fn action(&self, action: &str, kind: &str, id: Uuid) -> Result<()> {
 		let _ = (kind, id);
 		self.record("authority.action");

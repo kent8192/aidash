@@ -2069,6 +2069,17 @@ class NoAccessSuspendTests(unittest.TestCase):
 
 
 class DeploymentAdministratorRevocationTests(unittest.TestCase):
+    def test_only_the_worker_authority_lends_its_lease(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        lend = "fn share() { LentLease::new(lease, provider_io::lend_lease()) }\n"
+        tree.write("server/src/apps/identity/services/execution.rs", lend)
+        self.assertEqual(static_checks.check_lent_lease(tree.root), [])
+        tree.write("server/src/apps/demo/service.rs", lend)
+        errors = static_checks.check_lent_lease(tree.root)
+        self.assertEqual(len(errors), 2)
+        self.assertTrue(errors[0].startswith("server/src/apps/demo/service.rs:1:"))
+
     def test_da_revocation_check_flags_missing_and_unchecked_mutating_routes(self):
         tree = Tree()
         self.addCleanup(tree.cleanup)

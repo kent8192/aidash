@@ -982,6 +982,9 @@ impl ExecutionHome for Bench {
 
 #[async_trait]
 impl ExecutionAuthority for Bench {
+	async fn share_lease(&self) -> aidash_application::task_group::LentLease {
+		aidash_application::task_group::LentLease::unheld()
+	}
 	fn is_remote(&self) -> bool {
 		false
 	}

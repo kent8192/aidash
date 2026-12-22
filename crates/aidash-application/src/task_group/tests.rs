@@ -1017,3 +1017,52 @@ async fn a_loop_starts_over_on_a_new_owner_only_after_unconfirmed_cleanup() {
 	assert_eq!(ended, Some(Err("a failure that ends the loop")));
 	assert_eq!(passes.load(Ordering::SeqCst), 2);
 }
+
+/// The end of a lease that outlives its step: it is dropped with the last child.
+struct LeaseDropped(Arc<AtomicBool>);
+
+impl Drop for LeaseDropped {
+	fn drop(&mut self) {
+		self.0.store(true, Ordering::SeqCst);
+	}
+}
+
+#[tokio::test]
+async fn a_shared_lease_outlasts_a_transaction_that_still_ends_after_the_join() {
+	let dropped = Arc::new(AtomicBool::new(false));
+	let uses = LeaseUse::default();
+	let owner = Arc::new(LeaseDropped(Arc::clone(&dropped)));
+	let lent = LentLease::new(SharedLease::new(uses.clone(), owner), ());
+	let (ending_tx, ending_rx) = tokio::sync::oneshot::channel();
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			let mut group = TaskGroup::new();
+			group
+				.try_spawn_with_context(outside, ChildContext::new().under_lease(&lent), async {
+					// What the database adapter does when a cancelled transaction
+					// starts its rollback.
+					let lease = current_shared_lease().expect("the child works under the lease");
+					let _ = ending_tx.send(lease.ending());
+					std::future::pending::<()>().await;
+				})
+				.unwrap();
+			let ending = ending_rx.await.unwrap();
+			group.abort_and_join().await;
+			assert!(
+				tokio::time::timeout(Duration::from_millis(20), uses.ended())
+					.await
+					.is_err(),
+				"the step may not end the lease while the rollback is under way"
+			);
+			// A cancelled step drops its own part; the rollback still keeps it.
+			drop(lent);
+			assert!(!dropped.load(Ordering::SeqCst));
+			drop(ending);
+			uses.ended().await;
+			assert!(dropped.load(Ordering::SeqCst));
+		},
+	))
+	.await;
+	assert!(current_shared_lease().is_none());
+}

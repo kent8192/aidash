@@ -687,6 +687,13 @@ impl<'a> Executor<'a> {
 		}
 		let slots = self.environment.tool_slots().cloned();
 		let task_scope = self.environment.capture_task_scope();
+		// Every call runs under the step's authority lease. Joining the calls does
+		// not end their transactions, so the lease itself waits for those: on this
+		// step's own end, and beyond it when the step is cancelled (ADR 0234).
+		let lease = match guard {
+			Some(guard) => Some(guard.share_lease().await),
+			None => None,
+		};
 		let mut group: aidash_application::TaskGroup<()> = aidash_application::TaskGroup::new();
 		let mut watcher: aidash_application::TaskGroup<()> = aidash_application::TaskGroup::new();
 		let (done_tx, mut done_rx) = tokio::sync::mpsc::channel(dispatch.len().max(1) + 1);
@@ -718,7 +725,7 @@ impl<'a> Executor<'a> {
 			let step_times = timings::share();
 			if let Err(error) = group.try_spawn_root_with_context(
 				outside,
-				child_context(expected_epoch),
+				child_context(expected_epoch).under_lease(lease.as_ref()),
 				move |child| {
 					Box::pin(async move {
 						aidash_application::ports::execution::worker::run_in_task_scope(

@@ -778,6 +778,10 @@ impl<'a> MediaRequest<'a> {
 #[async_trait]
 pub trait ExecutionAuthority: Send + Sync {
 	fn is_remote(&self) -> bool;
+	/// The step's authority lease, for children that read or write under it
+	/// (ADR 0010). Keep the value while such children start: it is what lets
+	/// them start beside the lease, and it covers no other transaction.
+	async fn share_lease(&self) -> crate::task_group::LentLease;
 	async fn action(&self, action: &str, kind: &str, id: Uuid) -> Result<()>;
 	async fn inference(&self) -> Result<()>;
 	async fn tool(

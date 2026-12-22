@@ -38,6 +38,8 @@ pub struct RunStore {
 	pub scope: TenancyScope,
 	pub(crate) offloaded:
 		std::sync::Arc<std::sync::Mutex<Vec<aidash_application::context::offload::JournalRange>>>,
+	/// A Journal Query answer was saved, so its Runner receipt can be sent.
+	pub(crate) receipt_due: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub(crate) struct ThreadInsert<'a> {
@@ -562,6 +564,7 @@ impl Store {
 			store: self.clone(),
 			scope,
 			offloaded: Default::default(),
+			receipt_due: Default::default(),
 		}
 	}
 

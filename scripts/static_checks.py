@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|flattened-errors|migrations|boundaries|da-revocation|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|outside-tx-roots|no-access-suspend|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|flattened-errors|migrations|boundaries|da-revocation|lent-lease|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
 """
 
 import argparse
@@ -3308,6 +3308,36 @@ def _function_body_text(root, rel, site):
     return None
 
 
+LENT_LEASE = re.compile(r"\b(?:lend_lease|LentLease\s*::\s*new)\s*\(")
+LENT_LEASE_FILES = {
+    "server/src/database/provider_io.rs",
+    "server/src/apps/identity/services/execution.rs",
+}
+
+
+def check_lent_lease(root):
+    """Only the worker's authority lends its lease to children (ADR 0010, ADR 0234).
+
+    A lent lease lets children start while their parent holds a transaction, so
+    anywhere else it would switch the open-transaction check off.
+    """
+    errors = []
+    for rel, path in rust_files_under(root, *_task_isolation_scan_roots(root)):
+        if rel in LENT_LEASE_FILES or is_test_rs(rel):
+            continue
+        source = path.read_text()
+        if "lend_lease" not in source and "LentLease" not in source:
+            continue
+        _, cleaned = _strip_test_items(*_scan_rust_lex(source))
+        for match in LENT_LEASE.finditer(cleaned):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{rel}:{line}: only the worker's authority lends its lease; "
+                "start children with no transaction open (ADR 0234)"
+            )
+    return errors
+
+
 def check_da_revocation(root, route_checks=None, public_checks=None):
     """Ensure every mutating DA/administered route checks DA revocation inside its tx (ADR 0234)."""
     errors = []
@@ -3375,6 +3405,7 @@ def check_da_revocation(root, route_checks=None, public_checks=None):
 
 CHECKS = {
     "da-revocation": check_da_revocation,
+    "lent-lease": check_lent_lease,
     "auxiliary-audit": check_auxiliary_audit,
     "event-writers": check_event_writers,
     "lock-waits": check_lock_waits,

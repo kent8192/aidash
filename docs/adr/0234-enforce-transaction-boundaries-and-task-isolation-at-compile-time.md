@@ -125,7 +125,11 @@ parent can release.
 - **Tool Batch** keeps [one authority lease](0010-tool-batches-share-one-authority-lease.md).
   Check and admit every call before dispatch. Budget the inner transactions
   at step admission and retain the shared locks until the slowest call and
-  its cleanup finish. An [Authority Change](0121-an-authority-change-raises-a-flag-and-new-work-checks-it-at-its-entrance.md)
+  its cleanup finish. The step lends the lease to the calls: that lets them
+  start while it is open, and excuses no other transaction. The disposal hold
+  of each inner transaction keeps the lease, so the step cannot end it before
+  the last physical rollback, and a cancelled step leaves it to that rollback.
+  An [Authority Change](0121-an-authority-change-raises-a-flag-and-new-work-checks-it-at-its-entrance.md)
   still stops new work at entry and withdrawal waits for admitted calls.
 - **Cross-Cell** gives `cells.rs` and `credential_cells.rs` one coordinator.
   Specify the participating Cells and lock order before acquisition,

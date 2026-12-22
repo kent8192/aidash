@@ -120,6 +120,7 @@ pub(crate) struct Step {
 	/// The Run's Tenant, known once the step is admitted.
 	pub(crate) tenant: Option<String>,
 	pub(crate) offloaded: Vec<aidash_application::context::offload::JournalRange>,
+	pub(crate) receipt_due: bool,
 }
 impl Step {
 	/// A lease is only a scheduling claim. Open the Stint after entry
@@ -437,6 +438,7 @@ impl WorkerStep for Step {
 			.advance(outside, &mut self.run, token, &mut visibility)
 			.await;
 		self.offloaded = environment.take_offloaded();
+		self.receipt_due = environment.take_receipt_due();
 		result
 	}
 	async fn finish_authority(&mut self, result: Result<()>) -> Result<()> {
@@ -448,6 +450,19 @@ impl WorkerStep for Step {
 		} else {
 			result
 		};
+		if std::mem::take(&mut self.receipt_due) && result.is_ok() {
+			let store = self.federation.store.clone();
+			let run = self.run.clone();
+			// The step is saved. A receipt that is not sent now stays pending, and
+			// the reaper of discarded outputs sends it.
+			let sent = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move { store.acknowledge_journal_query(outside, &run).await })
+			})
+			.await;
+			if let Err(error) = sent {
+				tracing::debug!(%error, "Journal Query receipt waits for the reaper");
+			}
+		}
 		if result.is_ok() && !self.offloaded.is_empty() {
 			let queue = std::sync::Arc::new(
 				crate::apps::knowledge::repositories::engine_jobs::offloads::OffloadQueue {

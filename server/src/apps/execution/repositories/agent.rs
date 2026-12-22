@@ -708,15 +708,17 @@ impl ExecutionStore for RunStore {
 			.await
 			.map_err(Into::into)
 	}
+	/// The step holds its authority lease here, and the receipt is a call to the
+	/// Runner. The worker sends it once the step has ended (ADR 0224); if the
+	/// step fails first, the reaper of discarded outputs sends it.
 	async fn acknowledge_journal_query(
 		&self,
-		outside: &mut aidash_application::OutsideTx,
-		run: &Run,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
 	) -> Result<()> {
-		self.store
-			.acknowledge_journal_query(outside, run)
-			.await
-			.map_err(Into::into)
+		self.receipt_due
+			.store(true, std::sync::atomic::Ordering::Relaxed);
+		Ok(())
 	}
 	async fn reconciliation_request(
 		&self,
@@ -1255,6 +1257,9 @@ async fn run_recheck_once(
 
 #[async_trait]
 impl ExecutionAuthority for Authority<'_> {
+	async fn share_lease(&self) -> aidash_application::task_group::LentLease {
+		self.guard.share_lease().await
+	}
 	async fn action(&self, action: &str, kind: &str, id: Uuid) -> Result<()> {
 		self.guard
 			.action(action, kind, id)
@@ -1598,6 +1603,11 @@ impl<'a> Environment<'a> {
 				.lock()
 				.unwrap_or_else(|error| error.into_inner()),
 		)
+	}
+	pub(crate) fn take_receipt_due(&self) -> bool {
+		self.run_store
+			.receipt_due
+			.swap(false, std::sync::atomic::Ordering::Relaxed)
 	}
 	fn native_home(&self) -> Home {
 		Home::new(self.federation.clone(), self.step_run.clone())

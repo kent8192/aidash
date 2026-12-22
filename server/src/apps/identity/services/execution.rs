@@ -521,9 +521,13 @@ impl AuthorityMeta {
 /// Holds either a live `Access` (always backed by a non-optional physical
 /// `Transaction`) or no transaction (`active: None`) alongside the
 /// transaction-free metadata needed to open the next phase.
+///
+/// Children of a step can work under the live `Access` (ADR 0010). Nothing ends
+/// it before their last transaction has physically ended (ADR 0234).
 pub(crate) struct AuthoritySlot {
 	active: Option<Access>,
 	meta: AuthorityMeta,
+	uses: aidash_application::task_group::LeaseUse,
 }
 
 impl AuthoritySlot {
@@ -532,11 +536,16 @@ impl AuthoritySlot {
 		Self {
 			active: Some(access),
 			meta,
+			uses: Default::default(),
 		}
 	}
 
 	pub(crate) fn released(meta: AuthorityMeta) -> Self {
-		Self { active: None, meta }
+		Self {
+			active: None,
+			meta,
+			uses: Default::default(),
+		}
 	}
 
 	pub(crate) fn is_active(&self) -> bool {
@@ -606,14 +615,19 @@ impl AuthoritySlot {
 		self.active = Some(access);
 	}
 
-	pub(crate) fn take(&mut self) -> Option<Access> {
+	/// Every end of the lease passes here. A child that was joined can still be
+	/// rolling back, and its rows must not outlive the locks that justify them.
+	pub(crate) async fn take(&mut self) -> Option<Access> {
+		if self.active.is_some() {
+			self.uses.ended().await;
+		}
 		let access = self.active.take()?;
 		self.meta = AuthorityMeta::from_access(&access);
 		Some(access)
 	}
 
 	pub(crate) async fn release(&mut self) -> Result<bool> {
-		match self.take() {
+		match self.take().await {
 			Some(access) => {
 				access.finish(Ok(())).await?;
 				Ok(true)
@@ -623,13 +637,13 @@ impl AuthoritySlot {
 	}
 
 	pub(crate) async fn discard(&mut self) {
-		if let Some(access) = self.take() {
+		if let Some(access) = self.take().await {
 			access.discard_failed_execution_refresh().await;
 		}
 	}
 
 	pub(crate) async fn finish<T>(mut self, result: Result<T>) -> Result<T> {
-		match self.take() {
+		match self.take().await {
 			Some(access) => access.finish(result).await,
 			None => result,
 		}
@@ -4229,6 +4243,18 @@ impl Guard {
 		self.resume(f).await?;
 		mounted
 	}
+	/// Lend the step's lease to children that work under it. The slot itself is
+	/// what a child keeps alive, so a cancelled step does not end the lease while
+	/// a child's transaction is still rolling back.
+	pub(crate) async fn share_lease(&self) -> aidash_application::task_group::LentLease {
+		use aidash_application::task_group::{LentLease, SharedLease};
+		let slot = self.access.read().await;
+		LentLease::new(
+			SharedLease::new(slot.uses.clone(), self.access.clone()),
+			slot.is_active()
+				.then(crate::database::provider_io::lend_lease),
+		)
+	}
 	pub async fn release(&self) -> Result<()> {
 		let mut slot = self.access.write().await;
 		slot.release().await?;
@@ -4253,7 +4279,7 @@ impl Guard {
 		.await?;
 		if self.remote.is_none() {
 			let mut slot = self.access.write().await;
-			let access = slot.take().ok_or(Error::Forbidden)?;
+			let access = slot.take().await.ok_or(Error::Forbidden)?;
 			let access = Self::require_node_inputs(f, access, &self.run.metadata(), parent).await?;
 			slot.install(access);
 		}
@@ -4764,6 +4790,9 @@ impl Guard {
 	}
 
 	pub async fn finish(self, result: Result<()>) -> Result<()> {
+		// A child that is still rolling back also holds the slot.
+		let uses = self.access.read().await.uses.clone();
+		uses.ended().await;
 		let access = Arc::try_unwrap(self.access)
 			.map_err(|_| Error::Conflict("execution boundary still in use".into()))?
 			.into_inner();

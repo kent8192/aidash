@@ -1,8 +1,9 @@
-//! Real PostgreSQL regression tests proving that cancelling a Tool Batch parent
-//! while admitted children are rolling back through `DelayProxy` keeps the
-//! surviving `DrainSupervisor` barrier, PostgreSQL row locks, recovery claim
-//! fence, and ADR 0121 authority withdrawal blocked until physical rollback
-//! completes (ADR 0010, ADR 0121, ADR 0153, ADR 0234).
+//! Real PostgreSQL regression tests for the end of a Tool Batch whose children
+//! are still rolling back. Only the connections of the children go through the
+//! `DelayProxy`, and no child locks the authority itself, so the step's own
+//! lease is all that keeps a withdrawal waiting. It must do so until the last
+//! child's physical rollback, when the step is cancelled from outside and when
+//! the step ends its batch itself (ADR 0010, ADR 0121, ADR 0153, ADR 0234).
 use super::{Environment, Guard, Visibility};
 use crate::{
 	apps::execution::test_database::{DatabaseFixture, database},
@@ -121,21 +122,22 @@ impl ExecutionTool for DelayedReadTool {
 			.begin(&self.tenant)
 			.await
 			.map_err(|error| aidash_application::Error::Conflict(error.to_string()))?;
-		let lock_policy = Query::select()
+		// A plain read takes no row lock: the authority stays protected by the
+		// step's lease only.
+		let read = Query::select()
 			.column(Alias::new("tenant"))
 			.from(Alias::new("authorization_bundles"))
 			.and_where(Expr::col("tenant").eq("acme"))
-			.lock(LockType::Share)
 			.to_string(PostgresQueryBuilder);
-		let _: String = native::query_scalar(&lock_policy)
+		let _: String = native::query_scalar(&read)
 			.scalar_one(&mut *tx)
 			.await
 			.map_err(|error| aidash_application::Error::Conflict(error.to_string()))?;
 		if self.entered_count.fetch_add(1, Ordering::SeqCst) + 1 == self.expected_children {
 			self.all_entered.notify_one();
 		}
-		// Keep the transaction and FOR SHARE policy lock open until the parent
-		// is cancelled while DelayProxy pauses rollback bytes on the wire.
+		// Keep the transaction open until this child is cancelled, while the
+		// DelayProxy holds its rollback back on the wire.
 		let _held = &tx;
 		std::future::pending::<()>().await;
 		unreachable!("cancelled before resuming")
@@ -146,6 +148,7 @@ struct DelayedBatchEnv<'env, 'inner> {
 	inner: &'env Environment<'inner>,
 	slots: ToolSlots,
 	tool: Arc<dyn ExecutionTool>,
+	run_cancelled: Arc<Notify>,
 }
 
 #[async_trait]
@@ -309,8 +312,12 @@ impl ExecutionEnvironment for DelayedBatchEnv<'_, '_> {
 				+ 'static,
 		>,
 	> {
-		self.inner
-			.watch_inference_interruption(run, included_input_seq)
+		let _ = (run, included_input_seq);
+		let cancelled = Arc::clone(&self.run_cancelled);
+		Box::pin(async move {
+			cancelled.notified().await;
+			Ok(aidash_application::ports::execution::InferenceInterruption::Cancelled)
+		})
 	}
 
 	async fn summary_dependencies_current(
@@ -324,20 +331,37 @@ impl ExecutionEnvironment for DelayedBatchEnv<'_, '_> {
 	}
 }
 
+enum End {
+	/// The step is dropped, as when its worker lease is lost.
+	StepDropped,
+	/// The Run is cancelled: the step joins its calls and ends its own authority.
+	RunCancelled,
+}
+
 #[rstest::rstest]
+#[case::step_dropped(End::StepDropped)]
+#[case::run_cancelled(End::RunCancelled)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancelled_tool_batch_parent_blocks_recovery_and_withdrawal_until_child_rollback_completes(
+async fn a_tool_batch_keeps_its_lease_until_the_last_child_has_rolled_back(
 	#[future] database: DatabaseFixture,
+	#[case] end: End,
 ) {
 	let database = database.await;
 	let _serial = disposal::test_lock().await;
 	let proxy = native::tests::DelayProxy::start(&database.url).await;
-	let proxied_connection = crate::database::runtime::connect(&proxy.url, 8)
+	let child_pool = Pool::from(
+		crate::database::runtime::connect(&proxy.url, 4)
+			.await
+			.unwrap()
+			.into_postgres()
+			.unwrap(),
+	);
+	let context = reinhardt::InjectionContext::builder(reinhardt::SingletonScope::new()).build();
+	let settings = settings::settings_for(&database.url);
+	let connection = crate::database::runtime::connect(&database.url, 8)
 		.await
 		.unwrap();
-	let context = reinhardt::InjectionContext::builder(reinhardt::SingletonScope::new()).build();
-	let settings = settings::settings_for(&proxy.url);
-	let f = crate::bootstrap::initialize(&context, &settings, proxied_connection)
+	let f = crate::bootstrap::initialize(&context, &settings, connection)
 		.await
 		.unwrap();
 	let tenant = tenant_roots::tenant_scope(&f.store, "acme").await;
@@ -435,9 +459,6 @@ async fn cancelled_tool_batch_parent_blocks_recovery_and_withdrawal_until_child_
 		..Default::default()
 	}));
 
-	// Use a direct pool (bypassing DelayProxy) for the observer and ADR 0121
-	// authority withdrawal so only the cancelled Tool Batch children's rollback
-	// bytes are stalled on the wire.
 	let direct_pool = native::Pool::from(database.connection.clone().into_postgres().unwrap());
 	let policy = crate::authorization::Authorization {
 		pool: direct_pool.clone(),
@@ -472,6 +493,8 @@ async fn cancelled_tool_batch_parent_blocks_recovery_and_withdrawal_until_child_
 	let entered_parent = Arc::clone(&entered_count);
 	let all_entered_parent = Arc::clone(&all_entered);
 	let sup_parent = supervisor.clone();
+	let run_cancelled = Arc::new(Notify::new());
+	let cancelled_parent = Arc::clone(&run_cancelled);
 	let mut parent = Box::pin(provider_io::run_owner(provider_io::run_root(
 		async move |outside| {
 			let mut group = TaskGroup::new();
@@ -487,27 +510,35 @@ async fn cancelled_tool_batch_parent_blocks_recovery_and_withdrawal_until_child_
 									.await
 									.unwrap();
 							let expected = ExpectedVisibilityEpoch(visibility_epoch.commit_epoch());
-							let inner = Environment::new(&f_parent, Some(&guard), &leased);
-							let env = DelayedBatchEnv {
-								inner: &inner,
-								slots: ToolSlots::new(2),
-								tool: Arc::new(DelayedReadTool {
-									pool: f_parent.store.pool.clone(),
-									tenant: tenant_parent,
-									expected_epoch: expected,
-									entered_count: entered_parent,
-									expected_children: 2,
-									all_entered: all_entered_parent,
-								}),
+							let result = {
+								let inner = Environment::new(&f_parent, Some(&guard), &leased);
+								let env = DelayedBatchEnv {
+									inner: &inner,
+									slots: ToolSlots::new(2),
+									tool: Arc::new(DelayedReadTool {
+										pool: child_pool,
+										tenant: tenant_parent,
+										expected_epoch: expected,
+										entered_count: entered_parent,
+										expected_children: 2,
+										all_entered: all_entered_parent,
+									}),
+									run_cancelled: cancelled_parent,
+								};
+								let mut vis = Visibility {
+									visibility: &mut visibility_epoch,
+									store: &f_parent.store,
+									tenant: Some("acme"),
+								};
+								aidash_harness::agent::Executor::new(&env)
+									.advance(child, &mut leased, token, &mut vis)
+									.await
 							};
-							let mut vis = Visibility {
-								visibility: &mut visibility_epoch,
-								store: &f_parent.store,
-								tenant: Some("acme"),
-							};
-							let _ = aidash_harness::agent::Executor::new(&env)
-								.advance(child, &mut leased, token, &mut vis)
-								.await;
+							// As the worker does after every step.
+							guard
+								.finish(result.map_err(crate::Error::from))
+								.await
+								.expect_err("a cancelled batch fails its step");
 						}))
 					},
 				)
@@ -529,9 +560,18 @@ async fn cancelled_tool_batch_parent_blocks_recovery_and_withdrawal_until_child_
 			() = &mut parent => panic!("Tool Batch parent finished before both children entered"),
 			() = all_entered.notified() => proxy.pause().await,
 		};
-		// Cancel the parent directly while both admitted children hold FOR SHARE
-		// policy locks and rollback wire bytes are paused by DelayProxy.
-		drop(parent);
+		// Both children have a transaction open. Their rollback cannot reach the
+		// database from here on.
+		let parent = match end {
+			End::StepDropped => {
+				drop(parent);
+				None
+			}
+			End::RunCancelled => {
+				run_cancelled.notify_one();
+				Some(parent)
+			}
+		};
 
 		timeout(Duration::from_secs(2), async {
 			while disposal::in_flight_count() == baseline {
@@ -541,12 +581,14 @@ async fn cancelled_tool_batch_parent_blocks_recovery_and_withdrawal_until_child_
 		.await
 		.expect("cancelled Tool Batch children must register physical disposal holds");
 		assert!(supervisor.active_count() >= 1);
+		// Give the step time to join its children and to try to end its lease.
+		tokio::time::sleep(Duration::from_millis(200)).await;
 
 		let mut observer = database.begin_in(&tenant).await;
 		let locked = native::query_scalar::<String>(&nowait_policy)
 			.scalar_one(&mut *observer)
 			.await
-			.expect_err("policy lock must remain held while child rollback is paused");
+			.expect_err("the step's lease must stay while a child's rollback is paused");
 		observer.rollback().await.unwrap();
 		assert!(
 			locked.has_database_code("55P03"),
@@ -591,6 +633,11 @@ async fn cancelled_tool_batch_parent_blocks_recovery_and_withdrawal_until_child_
 			.expect("recovery must finish once child rollback completes")
 			.expect("claim revision 2 must advance after drain");
 		assert_eq!(next.claim_revision(), 2);
+		if let Some(parent) = parent {
+			timeout(Duration::from_secs(5), parent)
+				.await
+				.expect("the step ends once its children have rolled back");
+		}
 		let after = timeout(Duration::from_secs(5), withdrawal)
 			.await
 			.expect("authority withdrawal must finish once child rollback completes")

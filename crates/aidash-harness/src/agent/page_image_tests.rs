@@ -460,6 +460,9 @@ impl InferenceReservation for HarnessBackend {
 
 #[async_trait]
 impl ExecutionAuthority for HarnessBackend {
+	async fn share_lease(&self) -> aidash_application::task_group::LentLease {
+		aidash_application::task_group::LentLease::unheld()
+	}
 	fn is_remote(&self) -> bool {
 		false
 	}

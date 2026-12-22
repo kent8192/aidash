@@ -233,6 +233,10 @@ impl Executor<'_> {
 				let expected_epoch = call.visibility.expected_epoch();
 				let mut round_group: aidash_application::TaskGroup<()> =
 					aidash_application::TaskGroup::new();
+				// The round reads under the step's lease. A live input can make the
+				// step give the lease up and take it again while the round waits, so
+				// it is lent only for the start of the round.
+				let lease = call.guard.share_lease().await;
 				let forward_tx = event_tx.clone();
 				if let Err(error) = round_group.try_spawn_with_context(
 					outside,
@@ -250,7 +254,7 @@ impl Executor<'_> {
 				let round_tx = event_tx;
 				if let Err(error) = round_group.try_spawn_root_with_context(
 					outside,
-					child_context(expected_epoch),
+					child_context(expected_epoch).under_lease(&lease),
 					move |child| {
 						Box::pin(async move {
 							let (result, refusal_note) =
@@ -285,6 +289,7 @@ impl Executor<'_> {
 					round_group.abort_and_join().await;
 					return Err(Error::Conflict(error.to_string()));
 				}
+				drop(lease);
 				let mut wire_remaining = std::time::Duration::from_secs(120);
 				let mut round_stale = false;
 				let result = loop {

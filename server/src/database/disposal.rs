@@ -1,6 +1,9 @@
 //! Tracks unconfirmed `OutsideTx` database disposals until PostgreSQL's
 //! `after_release` confirms rollback and session reset (ADR 0234).
-use aidash_application::{outside_tx::DisposalFence, task_group::DisposalHold};
+use aidash_application::{
+	outside_tx::DisposalFence,
+	task_group::{DisposalHold, LeaseEnding, SharedLease},
+};
 use sqlx::Connection as _;
 use std::{
 	collections::{HashMap, HashSet, VecDeque},
@@ -416,7 +419,7 @@ static RETIRE_BARRIERS: LazyLock<Mutex<HashMap<EndpointKey, RetirementBarrier>>>
 struct Entry {
 	owner_id: Option<u64>,
 	fence: Option<DisposalFence>,
-	hold: Option<DisposalHold>,
+	hold: Option<Keep>,
 	endpoint: Option<EndpointKey>,
 	probe_options: Option<Arc<sqlx::postgres::PgConnectOptions>>,
 	next_poll_at: Option<Instant>,
@@ -1142,7 +1145,7 @@ pub(super) fn has_slot() -> bool {
 }
 
 pub(super) fn should_track() -> bool {
-	has_slot() || aidash_application::task_group::has_disposal_hold()
+	has_slot() || Keep::current().is_some()
 }
 
 #[cfg(test)]
@@ -1175,7 +1178,7 @@ fn take_slot_inner(
 		Some((slot, fence)) => (Some((slot, fence.sibling())), Some(fence)),
 		None => (None, None),
 	};
-	let hold = aidash_application::task_group::current_disposal_hold();
+	let hold = Keep::current();
 	if fence.is_none() && hold.is_none() {
 		return None;
 	}
@@ -1344,10 +1347,53 @@ fn has_identity_entry(identity: &BackendIdentity) -> bool {
 		.any(|storage_key| storage_key.disposal == target)
 }
 
+/// What the end of a transaction keeps held until the backend confirms it.
+pub(super) struct Keep {
+	/// The authority lease the transaction worked under (ADR 0234).
+	lease: Option<SharedLease>,
+	ending: Option<LeaseEnding>,
+	/// The drain barrier. It goes last, so the end of the lease is registered
+	/// before the barrier opens.
+	drain: Option<DisposalHold>,
+}
+
+impl Keep {
+	fn current() -> Option<Self> {
+		Self::new(
+			aidash_application::task_group::current_shared_lease(),
+			aidash_application::task_group::current_disposal_hold(),
+		)
+	}
+
+	fn new(lease: Option<SharedLease>, drain: Option<DisposalHold>) -> Option<Self> {
+		(lease.is_some() || drain.is_some()).then_some(Self {
+			lease,
+			ending: None,
+			drain,
+		})
+	}
+
+	/// From here on the owner of the lease waits for this transaction.
+	fn end(&mut self) {
+		if let Some(lease) = self.lease.take() {
+			self.ending = Some(lease.ending());
+		}
+	}
+}
+
+impl Drop for Keep {
+	fn drop(&mut self) {
+		// Drop them in this order whatever the field order is.
+		drop(self.ending.take());
+		drop(self.lease.take());
+		drop(self.drain.take());
+	}
+}
+
 enum PendingState {
 	Local {
 		fence: Option<DisposalFence>,
-		hold: Option<DisposalHold>,
+		hold: Option<Keep>,
 	},
 	Registered,
 	Confirmed,
@@ -1379,7 +1425,14 @@ impl PendingDisposal {
 	}
 
 	fn register(&mut self, next: PendingState) {
-		if let PendingState::Local { mut fence, hold } = std::mem::replace(&mut self.state, next) {
+		if let PendingState::Local {
+			mut fence,
+			mut hold,
+		} = std::mem::replace(&mut self.state, next)
+		{
+			if let Some(hold) = hold.as_mut() {
+				hold.end();
+			}
 			if let Some(fence) = fence.as_mut() {
 				fence.activate();
 			}
@@ -3349,7 +3402,7 @@ mod tests {
 					Entry {
 						owner_id: None,
 						fence: None,
-						hold: task_hold,
+						hold: Keep::new(None, task_hold),
 						endpoint: Some(endpoint.clone()),
 						probe_options: Some(Arc::clone(&options)),
 						next_poll_at: Some(base_time),

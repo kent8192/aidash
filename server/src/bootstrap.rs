@@ -3185,6 +3185,7 @@ pub(crate) fn worker_step(
 		visibility,
 		tenant: None,
 		offloaded: Vec::new(),
+		receipt_due: false,
 	})
 }
 

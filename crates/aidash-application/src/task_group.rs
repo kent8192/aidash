@@ -37,6 +37,7 @@
 //! }
 //! ```
 pub mod drain;
+mod lease;
 mod restriction;
 pub mod visibility;
 
@@ -45,6 +46,7 @@ pub use drain::{
 	DrainSupervisor, DrainedGeneration, RunDrains, RunSlot, current_disposal_hold,
 	current_drain_supervisor, has_disposal_hold,
 };
+pub use lease::{LeaseEnding, LeaseUse, LentLease, SharedLease, current_shared_lease};
 pub use restriction::{restricted, restriction};
 pub use visibility::{
 	ExpectedVisibilityEpoch, StaleAdoption, StaleVisibilityEpoch, adopt_fresh, adopt_fresh_ordered,
@@ -135,6 +137,8 @@ pub struct TaskCancelled {
 pub struct ChildContext {
 	pub expected_visibility_epoch: Option<ExpectedVisibilityEpoch>,
 	pub cleanup: CleanupOwner,
+	/// The parent's authority lease, if the child works under it.
+	pub lease: Option<SharedLease>,
 }
 
 impl ChildContext {
@@ -149,6 +153,14 @@ impl ChildContext {
 
 	pub fn abort_under(mut self, supervisor: DrainSupervisor) -> Self {
 		self.cleanup = CleanupOwner::AbortUnder(supervisor);
+		self
+	}
+
+	/// Let the child work under the authority lease its parent holds. The lease
+	/// then ends only after the child's last transaction has physically ended,
+	/// also when the parent is cancelled (ADR 0234).
+	pub fn under_lease<'a>(mut self, lease: impl Into<Option<&'a LentLease>>) -> Self {
+		self.lease = lease.into().map(LentLease::share);
 		self
 	}
 }
@@ -351,6 +363,7 @@ fn lend_root<T: Send + 'static>(
 struct Inherited {
 	expected: Option<ExpectedVisibilityEpoch>,
 	restriction: Option<restriction::Restriction>,
+	lease: Option<SharedLease>,
 }
 
 impl Inherited {
@@ -358,7 +371,15 @@ impl Inherited {
 		Self {
 			expected,
 			restriction: restriction::inherited(),
+			lease: current_shared_lease(),
 		}
+	}
+
+	fn under_lease(mut self, lease: Option<SharedLease>) -> Self {
+		if lease.is_some() {
+			self.lease = lease;
+		}
+		self
 	}
 }
 
@@ -370,6 +391,7 @@ async fn run_child_body<T>(
 		inherited.restriction,
 		OutsideTx::with_owner(async move { refusal_note::scoped(work()).await }),
 	);
+	let run = lease::under(inherited.lease, run);
 	let ((value, refusal_note), visibility_stale) = match inherited.expected {
 		Some(epoch) => visibility::scope_expected_epoch(epoch, run).await,
 		None => (run.await, false),
@@ -382,7 +404,7 @@ async fn run_child_body<T>(
 }
 
 fn spawn_inner<T>(
-	expected: Option<ExpectedVisibilityEpoch>,
+	inherited: Inherited,
 	supervisor: Option<&DrainSupervisor>,
 	policy: CancelPolicy,
 	work: impl FnOnce(CancelSignal) -> ChildFuture<T> + Send + 'static,
@@ -392,12 +414,7 @@ where
 {
 	let registered = register_child(supervisor, policy)?;
 	let holds = child_holds(registered.lease.as_ref(), supervisor);
-	Ok(spawn_registered(
-		Inherited::by_child(expected),
-		registered,
-		holds,
-		work,
-	))
+	Ok(spawn_registered(inherited, registered, holds, work))
 }
 
 fn spawn_registered<T>(
@@ -453,9 +470,12 @@ where
 	F::Output: Send + 'static,
 {
 	outside.assert_current_task("spawn_isolated");
-	spawn_inner(None, None, CancelPolicy::AbortTask, move |_cancel| {
-		Box::pin(work)
-	})
+	spawn_inner(
+		Inherited::by_child(None),
+		None,
+		CancelPolicy::AbortTask,
+		move |_cancel| Box::pin(work),
+	)
 	.expect("default cleanup owner has no supervisor")
 }
 
@@ -472,7 +492,7 @@ where
 {
 	outside.assert_current_task("spawn_isolated_with_epoch");
 	spawn_inner(
-		Some(expected),
+		Inherited::by_child(Some(expected)),
 		None,
 		CancelPolicy::AbortTask,
 		move |_cancel| Box::pin(work),
@@ -493,7 +513,7 @@ where
 {
 	outside.assert_current_task("spawn_isolated_root");
 	spawn_inner(
-		None,
+		Inherited::by_child(None),
 		None,
 		CancelPolicy::AbortTask,
 		lend_root(outside.root_check(), move |child, _cancel| work(child)),
@@ -514,7 +534,7 @@ where
 {
 	outside.assert_current_task("try_spawn_isolated_with_context");
 	spawn_inner(
-		context.expected_visibility_epoch,
+		Inherited::by_child(context.expected_visibility_epoch).under_lease(context.lease),
 		context.cleanup.supervisor(),
 		CancelPolicy::AbortTask,
 		move |_cancel| Box::pin(work),
@@ -536,7 +556,7 @@ where
 {
 	outside.assert_current_task("try_spawn_isolated_cancellable");
 	spawn_inner(
-		expected,
+		Inherited::by_child(expected),
 		Some(&supervisor),
 		CancelPolicy::AwaitCleanup,
 		move |cancel| Box::pin(work(cancel)),
@@ -559,7 +579,7 @@ where
 	T: Send + 'static,
 {
 	spawn_inner(
-		expected,
+		Inherited::by_child(expected),
 		cleanup.supervisor(),
 		CancelPolicy::AbortTask,
 		lend_root(check, move |child, _cancel| work(child)),
@@ -578,7 +598,7 @@ where
 	F::Output: Send + 'static,
 {
 	spawn_inner(
-		expected,
+		Inherited::by_child(expected),
 		cleanup.supervisor(),
 		CancelPolicy::AbortTask,
 		move |_cancel| Box::pin(work),
@@ -672,7 +692,7 @@ impl<T: 'static> TaskGroup<T> {
 
 	fn push_inner(
 		&mut self,
-		expected: Option<ExpectedVisibilityEpoch>,
+		inherited: Inherited,
 		supervisor: Option<&DrainSupervisor>,
 		policy: CancelPolicy,
 		work: impl FnOnce(CancelSignal) -> ChildFuture<T> + Send + 'static,
@@ -681,7 +701,6 @@ impl<T: 'static> TaskGroup<T> {
 		T: Send + 'static,
 	{
 		let index = self.children.len();
-		let inherited = Inherited::by_child(expected);
 		let span = tracing::Span::current();
 		let registered = register_child(supervisor, policy)?;
 		let cancel_signal = registered.cancel_signal;
@@ -723,9 +742,12 @@ impl<T: 'static> TaskGroup<T> {
 		T: Send + 'static,
 	{
 		outside.assert_current_task("TaskGroup::spawn");
-		self.push_inner(None, None, CancelPolicy::AbortTask, move |_cancel| {
-			Box::pin(work)
-		})
+		self.push_inner(
+			Inherited::by_child(None),
+			None,
+			CancelPolicy::AbortTask,
+			move |_cancel| Box::pin(work),
+		)
 		.expect("default cleanup owner has no supervisor")
 	}
 
@@ -743,7 +765,7 @@ impl<T: 'static> TaskGroup<T> {
 	{
 		outside.assert_current_task("TaskGroup::spawn_with_epoch");
 		self.push_inner(
-			Some(expected),
+			Inherited::by_child(Some(expected)),
 			None,
 			CancelPolicy::AbortTask,
 			move |_cancel| Box::pin(work),
@@ -765,7 +787,7 @@ impl<T: 'static> TaskGroup<T> {
 	{
 		outside.assert_current_task("TaskGroup::spawn_root");
 		self.push_inner(
-			None,
+			Inherited::by_child(None),
 			None,
 			CancelPolicy::AbortTask,
 			lend_root(outside.root_check(), move |child, _cancel| work(child)),
@@ -789,7 +811,7 @@ impl<T: 'static> TaskGroup<T> {
 	{
 		outside.assert_current_task("TaskGroup::try_spawn_root_with_context");
 		self.push_inner(
-			context.expected_visibility_epoch,
+			Inherited::by_child(context.expected_visibility_epoch).under_lease(context.lease),
 			context.cleanup.supervisor(),
 			CancelPolicy::AbortTask,
 			lend_root(outside.root_check(), move |child, _cancel| work(child)),
@@ -810,7 +832,7 @@ impl<T: 'static> TaskGroup<T> {
 	{
 		outside.assert_current_task("TaskGroup::try_spawn_with_context");
 		self.push_inner(
-			context.expected_visibility_epoch,
+			Inherited::by_child(context.expected_visibility_epoch).under_lease(context.lease),
 			context.cleanup.supervisor(),
 			CancelPolicy::AbortTask,
 			move |_cancel| Box::pin(work),
@@ -832,7 +854,7 @@ impl<T: 'static> TaskGroup<T> {
 	{
 		outside.assert_current_task("TaskGroup::try_spawn_cancellable");
 		self.push_inner(
-			expected,
+			Inherited::by_child(expected),
 			Some(&supervisor),
 			CancelPolicy::AwaitCleanup,
 			move |cancel| Box::pin(work(cancel)),
