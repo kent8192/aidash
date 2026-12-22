@@ -394,7 +394,7 @@ impl CollaborationManagement {
 		};
 		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 			async |outside| {
-				batch::retry!(async {
+				batch::retry!(outside; async {
 					Access::scoped(outside, &self.runtime.store, &identity, async |access| {
 						batch::begin(&mut **access.tx).await?;
 						let result = async {
@@ -565,7 +565,7 @@ impl CollaborationManagement {
 		let operation_key = format!("person-limit:{}", Uuid::new_v4());
 		let applied = crate::database::provider_io::run_owner(
 			crate::database::provider_io::run_root(async |outside| {
-				batch::retry!(async {
+				batch::retry!(outside; async {
 					crate::apps::workspaces::access::Lease::scoped(
 						outside,
 						&f.store,

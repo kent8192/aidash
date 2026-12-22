@@ -274,6 +274,9 @@ pub async fn reconcile_local(
 			)
 			.await
 		};
+		if !outside.is_usable() {
+			return result.map(|()| count);
+		}
 		next_pass_if_busy(result)?;
 	}
 	if count > 0 {

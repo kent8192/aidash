@@ -291,6 +291,9 @@ pub(super) async fn drive_settlement(
 		pass.visited.append(&mut pass.selected);
 		match advanced {
 			Err(error) => {
+				if !outside.is_usable() {
+					return Err(error);
+				}
 				defer_error(&mut deferred, error);
 				if !selected {
 					break;
@@ -302,12 +305,19 @@ pub(super) async fn drive_settlement(
 			Ok(Some(candidate)) => {
 				pass.judged.insert(candidate.item_task_id);
 				let outcome = judge_item(outside, f, scope, &candidate, nonblocking_lock).await;
+				if !outside.is_usable() {
+					// The lease of this attempt lapses, and a later pass judges again.
+					return outcome.map(drop);
+				}
 				if let Err(error) = super::during_pass(
 					nonblocking_lock,
 					settle_candidate(outside, f, scope, &candidate, outcome, nonblocking_lock),
 				)
 				.await
 				{
+					if !outside.is_usable() {
+						return Err(error);
+					}
 					defer_error(&mut deferred, error);
 					continue;
 				}
@@ -324,6 +334,9 @@ pub(super) async fn drive_settlement(
 			)
 			.await
 		{
+			if !outside.is_usable() {
+				return Err(error);
+			}
 			defer_error(&mut deferred, error);
 			wake_failed = true;
 		}
@@ -462,7 +475,7 @@ async fn advance_under_lock(
 	nonblocking_lock: bool,
 	pass: &mut SettlementPass,
 ) -> Result<Option<JudgeCandidate>> {
-	batch::retry!(async {
+	batch::retry!(outside; async {
 		pass.selected.clear();
 		pass.wake = false;
 		let creator_run = match f.store.run(scope, creator_run_id).await {
@@ -1475,7 +1488,7 @@ async fn record_judge_failure(
 	let error = cause.to_string();
 	let root_thread_id = candidate.root;
 	let creator_run_id = candidate.creator_run_id;
-	batch::retry!(async {
+	batch::retry!(outside; async {
 		let creator_run = match f.store.run(scope, creator_run_id).await {
 			Ok(run) => run,
 			Err(Error::NotFound(_)) => return Ok(()),
@@ -1590,7 +1603,7 @@ async fn apply_judgment(
 ) -> Result<()> {
 	let root_thread_id = candidate.root;
 	let creator_run_id = candidate.creator_run_id;
-	batch::retry!(async {
+	batch::retry!(outside; async {
 		// The Journal owner may roll back and retry. Fetch a fresh manifest
 		// before opening Access on every attempt, then recheck its authority
 		// and generation under the Card lock below.

@@ -168,7 +168,9 @@ impl Runtime {
 									self.progress.store(true, Ordering::Release);
 								}
 								if observation.elapsed() >= Duration::from_secs(1) {
-									let _ = self.repository.observe(outside).await;
+									if let Err(error) = self.repository.observe(outside).await {
+										outside.continue_after(error)?;
+									}
 									observation = Instant::now();
 								}
 								// Subscription readiness is distinct from observed delivery.
@@ -181,6 +183,7 @@ impl Runtime {
 							Err(aidash_application::Error::TransactionPending) => {}
 							Err(error) => {
 								tracing::warn!(%error, "activation publication failed; durable obligations retained");
+								outside.continue_after(error)?;
 								break;
 							}
 						}
@@ -285,6 +288,7 @@ impl Runtime {
 				.await;
 				if let Err(error) = result {
 					tracing::warn!(%error,"activation recovery deferred");
+					outside.continue_after(error)?;
 				} else if startup {
 					startup = false;
 					tracing::info!(
@@ -353,6 +357,9 @@ impl Runtime {
 				}
 				Err(error) => Err(error),
 			};
+			if !outside.is_usable() {
+				return result;
+			}
 			match result {
 				Err(aidash_application::Error::ActivationObligationBusy) => {
 					// receive() already deferred the message. The repository

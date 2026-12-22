@@ -571,9 +571,7 @@ async fn request_mail_recipients(
 		.await
 		{
 			Ok(eligible) => eligible,
-			Err(error) if crate::database::native::is_unconfirmed_disposal(&error) => {
-				return Err(error);
-			}
+			Err(error) if !outside.is_usable() => return Err(error),
 			Err(_) => continue,
 		};
 		if eligible {

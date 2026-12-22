@@ -1181,5 +1181,46 @@ where
 	})
 }
 
+/// [`run_under_drain_slot`] for a loop that runs until the process stops. When
+/// a database session ends without confirming its cleanup, the loop's owner
+/// refuses all further work and the loop returns the error. The slot then
+/// waits for that cleanup and `work` starts over on a new owner.
+pub async fn run_loop_under_drain_slot<T, E>(
+	outside: &mut OutsideTx,
+	slot: &std::sync::Arc<tokio::sync::Mutex<DrainSupervisor>>,
+	work: impl for<'a> Fn(
+		&'a mut OutsideTx,
+	) -> Pin<Box<dyn Future<Output = std::result::Result<T, E>> + Send + 'a>>
+	+ Send
+	+ Sync
+	+ 'static,
+) -> Option<std::result::Result<T, E>>
+where
+	T: Send + 'static,
+	E: std::fmt::Display + Send + 'static,
+{
+	let work = std::sync::Arc::new(work);
+	loop {
+		let work = std::sync::Arc::clone(&work);
+		let (result, usable) = run_under_drain_slot(outside, slot, move |child| {
+			Box::pin(async move {
+				let result = work(&mut *child).await;
+				(result, child.is_usable())
+			})
+		})
+		.await?;
+		match result {
+			Err(error) if !usable => {
+				tracing::warn!(%error, "a database session ended unconfirmed; its loop starts over");
+				tokio::time::sleep(LOOP_RESTART_DELAY).await;
+			}
+			result => return Some(result),
+		}
+	}
+}
+
+/// Keeps a loop that cannot confirm its cleanup from starting over in a hurry.
+const LOOP_RESTART_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+
 #[cfg(test)]
 mod tests;

@@ -702,6 +702,7 @@ pub async fn sweep(
 		cursor.active = id;
 		if let Err(error) = Box::pin(drive(outside, repository, id)).await {
 			tracing::warn!(%id,%error,"reference extraction pending");
+			outside.continue_after(error)?;
 		}
 	}
 	let receipts = repository.receipts(cursor.receipt).await?;

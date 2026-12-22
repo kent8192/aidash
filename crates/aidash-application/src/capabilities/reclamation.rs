@@ -268,12 +268,14 @@ pub async fn sweep(
 ) -> Result<()> {
 	if let Err(error) = working_objects(outside, repository, &mut cursor.working).await {
 		tracing::warn!(%error,"superseded working bytes reclamation pending");
+		outside.continue_after(error)?;
 	}
 	if let Err(error) = repository.journal(&mut cursor.journal).await {
 		tracing::warn!(%error, "Journal kernel reclamation pending");
 	}
 	if let Err(error) = repository.orphans(outside).await {
 		tracing::warn!(%error,"object ownership reconciliation pending");
+		outside.continue_after(error)?;
 	}
 	if let Err(error) = repository.expire_previews().await {
 		tracing::warn!(%error,"preview ticket and session expiry pending");
@@ -286,6 +288,7 @@ pub async fn sweep(
 		cursor.records = id;
 		if let Err(error) = Box::pin(reclaim(outside, repository, runner, id)).await {
 			tracing::warn!(%id,%error,"retained object reconciliation pending");
+			outside.continue_after(error)?;
 		}
 	}
 	Ok(())

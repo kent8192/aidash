@@ -29,6 +29,7 @@ pub async fn sweep(outside: &mut aidash_application::OutsideTx, store: &Store) -
 	// Closing idle failed Threads must never hold back archiving and deletion.
 	if let Err(error) = close_idle_failures(outside, store).await {
 		tracing::warn!(%error, "idle failed Threads were not checked");
+		outside.continue_after(error)?;
 	}
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::Retention);
 	let due = store
@@ -82,6 +83,7 @@ pub async fn sweep(outside: &mut aidash_application::OutsideTx, store: &Store) -
 	for (tenant, id) in due {
 		if let Err(error) = expire(outside, store, &tenant, id).await {
 			tracing::warn!(%error,%id,"archived Thread deletion failed");
+			outside.continue_after(error)?;
 		}
 	}
 	Ok(())
@@ -208,6 +210,7 @@ async fn close_idle_failures(
 	for (tenant, id) in due {
 		if let Err(error) = close_idle_failure(outside, store, &tenant, id).await {
 			tracing::warn!(%error, %id, "idle failed Thread was not closed");
+			outside.continue_after(error)?;
 		}
 	}
 	Ok(())

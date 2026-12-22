@@ -106,6 +106,9 @@ async fn end_removed_creators(
 					%creator,
 					"could not end the Subnodes of a disabled creating Agent"
 				);
+				if !outside.is_usable() {
+					return Err(error);
+				}
 				failure.get_or_insert(error);
 			}
 		}

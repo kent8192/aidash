@@ -83,6 +83,9 @@ pub(super) async fn schedule(
 		.await?;
 	for row in rows {
 		let result = scan(outside, store, &row).await;
+		if !outside.is_usable() {
+			return result;
+		}
 		match result {
 			Ok(())
 			| Err(
@@ -150,7 +153,11 @@ async fn scan(
 	})
 	.await?;
 	for run in discovered.runs {
-		match super::closing::schedule_run(outside, store, run).await {
+		let scheduled = super::closing::schedule_run(outside, store, run).await;
+		if !outside.is_usable() {
+			return scheduled;
+		}
+		match scheduled {
 			Ok(()) | Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Conflict(_)) => {
 			}
 			Err(error) if error.is_transient_database() => return Err(error),
@@ -160,7 +167,11 @@ async fn scan(
 		}
 	}
 	for (thread, kind) in discovered.sources {
-		match enqueue_source(outside, store, &identity, &node, thread, &pin, kind).await {
+		let enqueued = enqueue_source(outside, store, &identity, &node, thread, &pin, kind).await;
+		if !outside.is_usable() {
+			return enqueued;
+		}
+		match enqueued {
 			Ok(())
 			| Err(
 				Error::Forbidden

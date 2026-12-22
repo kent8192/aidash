@@ -149,7 +149,7 @@ impl Channels {
 		use crate::apps::execution::models::subnode_journal::batch;
 		let (message, delivered) = crate::database::provider_io::run_owner(
 			crate::database::provider_io::run_root(async |outside| {
-				batch::retry!(async {
+				batch::retry!(outside; async {
 					self.with_open(
 						outside,
 						thread,

@@ -1285,18 +1285,19 @@ pub async fn pass(f: &Federation, now: DateTime<Utc>) -> Result<Pass> {
 					Ok(false) => {}
 					Err(error) => {
 						tracing::warn!(%error, tick = %ended.tick, "a Duty tick could not be settled");
+						outside.continue_after(error)?;
 					}
 				}
 			}
 			// What Routers decided and Watchers found (#1011).
-			report.scripts_settled = super::duty_scripts::settle_all(outside, f, now).await;
+			report.scripts_settled = super::duty_scripts::settle_all(outside, f, now).await?;
 			if super::duty_events::deliver_due_delayed(outside, f, now).await? > 0 {
 				f.notify.notify_waiters();
 			}
 			if super::duty_events::deliver_pending(outside, f, now).await? {
 				f.notify.notify_waiters();
 			}
-			forget(outside, f, now).await;
+			forget(outside, f, now).await?;
 			// A tick that failed transiently stays due, oldest first. Paging past it
 			// tries each due Duty at most once per pass, so a few that keep
 			// failing cannot hold back the rest of the Deployment; only ticks that
@@ -1311,6 +1312,7 @@ pub async fn pass(f: &Federation, now: DateTime<Utc>) -> Result<Pass> {
 					let before = report.handled();
 					if let Err(error) = fire(outside, f, &tenant, id, now, &mut report).await {
 						tracing::warn!(%error, duty = %id, "a due Duty could not be handled");
+						outside.continue_after(error)?;
 					}
 					if report.handled() > before {
 						handled += 1;
@@ -1324,7 +1326,7 @@ pub async fn pass(f: &Federation, now: DateTime<Utc>) -> Result<Pass> {
 				}
 			}
 			// Watchers run on their own interval, apart from the time trigger.
-			report.watchers_started = super::duty_scripts::run_watchers(outside, f, now).await;
+			report.watchers_started = super::duty_scripts::run_watchers(outside, f, now).await?;
 			Ok::<(), Error>(())
 		},
 	))
@@ -1431,7 +1433,11 @@ async fn dispatch_node_handoffs(f: &Federation) -> Result<()> {
 
 /// Rows a Duty keeps only for a while (#1011): webhook deliveries past their
 /// retention, and bookings whose Run ended, which no event can reach.
-async fn forget(outside: &mut aidash_application::OutsideTx, f: &Federation, now: DateTime<Utc>) {
+async fn forget(
+	outside: &mut aidash_application::OutsideTx,
+	f: &Federation,
+	now: DateTime<Utc>,
+) -> Result<()> {
 	use crate::apps::workspaces::repositories::duty_events;
 	/// Rows of each kind forgotten per pass; the rest wait for the next.
 	const FORGET: u64 = 1000;
@@ -1441,10 +1447,12 @@ async fn forget(outside: &mut aidash_application::OutsideTx, f: &Federation, now
 	}
 	if let Err(error) = duty_events::finish_plan_observations(outside, &f.store.pool).await {
 		tracing::warn!(%error, "ended Task Plan observations could not be settled");
+		outside.continue_after(error)?;
 	}
 	if let Err(error) = duty_events::forget_ended_bookings(&f.store.pool, FORGET).await {
 		tracing::warn!(%error, "bookings of ended Runs could not be dropped");
 	}
+	Ok(())
 }
 
 /// Settles one ended tick and counts a failure toward the Duty's pause.

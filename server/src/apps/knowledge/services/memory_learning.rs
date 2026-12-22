@@ -154,9 +154,7 @@ pub(crate) async fn enrollment(
 		})
 		.await;
 		let probe = match (outcome, needed) {
-			(Err(error), Some(_)) if crate::database::native::is_unconfirmed_disposal(&error) => {
-				return Err(error);
-			}
+			(Err(error), Some(_)) if !outside.is_usable() => return Err(error),
 			(_, Some(probe)) => probe,
 			(outcome, None) => return outcome,
 		};

@@ -383,6 +383,12 @@ impl OutsideTx {
 		self.poisoned.is_none()
 	}
 
+	/// Lets a loop go on with its next item after `error`, or ends it with that
+	/// error if this owner may not start another operation.
+	pub fn continue_after<E>(&self, error: E) -> std::result::Result<(), E> {
+		if self.is_usable() { Ok(()) } else { Err(error) }
+	}
+
 	/// Limit work on this token to `limit`, and keep the token usable after.
 	///
 	/// ```ignore

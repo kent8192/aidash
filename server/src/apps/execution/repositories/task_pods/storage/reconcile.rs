@@ -228,7 +228,7 @@ pub(in crate::apps::execution::repositories::task_pods) async fn poll(
 	work.sort_by_key(|(priority, pod, _)| (*priority, pod.id));
 	let mut reclaimed = HashMap::new();
 	for (_, pod, reading) in work {
-		if let Err(error) = sweep::attempt(
+		let result = sweep::attempt(
 			"storage_pressure",
 			pod.id,
 			reconcile(
@@ -242,9 +242,12 @@ pub(in crate::apps::execution::repositories::task_pods) async fn poll(
 				config,
 			),
 		)
-		.await && !sweep::busy(&error)
-		{
-			tracing::warn!(%error,pod=%pod.id,"Task Layer storage deferred");
+		.await;
+		if let Err(error) = result {
+			if !sweep::busy(&error) {
+				tracing::warn!(%error,pod=%pod.id,"Task Layer storage deferred");
+			}
+			outside.continue_after(error)?;
 		}
 	}
 	reply?;

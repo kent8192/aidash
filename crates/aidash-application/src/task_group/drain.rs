@@ -265,7 +265,13 @@ pub struct RunSlot {
 	supervisor: DrainSupervisor,
 	claimed_revision: Option<i64>,
 	claimed_token: Option<uuid::Uuid>,
+	claimed_at: tokio::time::Instant,
 }
+
+/// How long an idle Run's last claim is remembered. A claim that committed
+/// before it can reach this process late by a scheduling delay, not by an hour,
+/// and its lease in the database is long gone by then.
+const CLAIM_MEMORY: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 impl RunSlot {
 	fn new() -> Self {
@@ -273,6 +279,7 @@ impl RunSlot {
 			supervisor: DrainSupervisor::new(1),
 			claimed_revision: None,
 			claimed_token: None,
+			claimed_at: tokio::time::Instant::now(),
 		}
 	}
 }
@@ -354,7 +361,9 @@ impl RunDrains {
 			*id == run
 				|| Arc::strong_count(slot) > 1
 				|| slot.try_lock().map_or(true, |state| {
-					state.supervisor.is_draining() || state.supervisor.active_count() > 0
+					state.supervisor.is_draining()
+						|| state.supervisor.active_count() > 0
+						|| state.claimed_at.elapsed() < CLAIM_MEMORY
 				})
 		});
 		map.entry(run)
@@ -389,6 +398,7 @@ impl RunDrains {
 		guard.supervisor = next.clone();
 		guard.claimed_revision = Some(claim_revision);
 		guard.claimed_token = Some(claim_token);
+		guard.claimed_at = tokio::time::Instant::now();
 		Some(AdmittedRun {
 			slot: Arc::clone(&slot),
 			supervisor: next,

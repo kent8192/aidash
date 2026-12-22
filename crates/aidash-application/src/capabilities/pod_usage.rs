@@ -153,6 +153,7 @@ pub async fn sweep(
 					),
 				)
 			});
+			outside.continue_after(error)?;
 		}
 	}
 	// Advance despite individual failures; wrapping retries retained receipts and new lower UUIDs.

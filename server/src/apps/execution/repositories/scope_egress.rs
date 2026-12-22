@@ -921,6 +921,9 @@ impl EgressScopes for CallerTask {
 					.await;
 					if let Err(error) = result {
 						failed.get_or_insert(application_error(error));
+						if !outside.is_usable() {
+							break;
+						}
 					}
 				}
 			},

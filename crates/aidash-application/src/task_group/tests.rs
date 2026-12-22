@@ -6,7 +6,7 @@ use std::{
 	panic::AssertUnwindSafe,
 	sync::{
 		Arc, Mutex,
-		atomic::{AtomicBool, Ordering},
+		atomic::{AtomicBool, AtomicUsize, Ordering},
 	},
 	time::Duration,
 };
@@ -964,4 +964,51 @@ async fn a_drain_of_the_parent_waits_for_children_without_a_supervisor_of_their_
 	supervisor.abort_and_drain().await;
 
 	assert!(dropped.iter().all(|flag| flag.load(Ordering::SeqCst)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_run_does_not_make_the_registry_forget_a_claim() {
+	let drains = RunDrains::new();
+	let run = uuid::Uuid::new_v4();
+	let claim = async |run, revision| {
+		drains
+			.try_claim_run(run, revision, uuid::Uuid::new_v4())
+			.await
+			.is_some()
+	};
+	assert!(claim(run, 11).await);
+	assert!(claim(uuid::Uuid::new_v4(), 1).await);
+	assert!(!claim(run, 10).await, "a delayed older claim stays refused");
+	tokio::time::advance(Duration::from_secs(2 * 60 * 60)).await;
+	assert!(claim(uuid::Uuid::new_v4(), 1).await);
+	assert!(claim(run, 10).await, "an idle Run is forgotten in the end");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_loop_starts_over_on_a_new_owner_only_after_unconfirmed_cleanup() {
+	let slot = RunDrains::new().service_slot("loop");
+	let passes = Arc::new(AtomicUsize::new(0));
+	let seen = passes.clone();
+	let ended = OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async move |outside| {
+			run_loop_under_drain_slot(outside, &slot, move |child| {
+				let seen = seen.clone();
+				Box::pin(async move {
+					if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+						child
+							.exclusive_disposing("lost session", async || ((), false))
+							.await;
+						child.continue_after("the session was lost")?;
+					}
+					child.continue_after("an ordinary failure")?;
+					Err::<(), _>("a failure that ends the loop")
+				})
+			})
+			.await
+		},
+	))
+	.await;
+	assert_eq!(ended, Some(Err("a failure that ends the loop")));
+	assert_eq!(passes.load(Ordering::SeqCst), 2);
 }

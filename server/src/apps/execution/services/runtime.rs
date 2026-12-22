@@ -121,11 +121,19 @@ impl Harness {
 			.run_drains
 			.service_slot("terminal_delivery");
 		crate::database::run_owner(crate::database::run_root(async move |outside| {
-			aidash_application::task_group::run_under_drain_slot(outside, &slot, move |child| {
-				Box::pin(aidash_harness::execution::deliver_terminal_until(
-					child, terminal, leases, seconds, stopping,
-				))
-			})
+			aidash_application::task_group::run_loop_under_drain_slot(
+				outside,
+				&slot,
+				move |child| {
+					Box::pin(aidash_harness::execution::deliver_terminal_until(
+						child,
+						terminal.clone(),
+						leases.clone(),
+						seconds,
+						stopping.clone(),
+					))
+				},
+			)
 			.await
 			.unwrap_or(Ok(()))
 			.map_err(Into::into)

@@ -185,6 +185,7 @@ async fn stop_producers(
 				grant,
 				match outcome {
 					Ok(outcome) => stopped(grant, outcome),
+					Err(error) if !outside.is_usable() => return Err(error),
 					Err(error) => failed(grant, error),
 				},
 			);
@@ -341,6 +342,10 @@ impl TenantAdministrations {
 					Ok(())
 				})
 				.await;
+			let ended = match ended {
+				Err(error) if !outside.is_usable() => return Err(error),
+				ended => ended,
+			};
 			for id in ids {
 				subnodes.push(match &ended {
 					Ok(()) => stopped(id, StopOutcome::Stopped),

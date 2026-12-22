@@ -413,7 +413,8 @@ pub async fn backup_all(
 		.await;
 		let state = match result {
 			Ok(state) => state,
-			Err(_) => {
+			Err(error) => {
+				outside.continue_after(error)?;
 				report.complete = false;
 				report.event = "memory_recovery_archive_failed";
 				tracing::error!(event = "memory_recovery_archive_failed", bank_id = %bank.id, "memory recovery archive failed");
@@ -481,7 +482,8 @@ pub async fn prune_remote(
 			Ok(())
 		}
 		.await;
-		if result.is_err() {
+		if let Err(error) = result {
+			outside.continue_after(error)?;
 			report.failed += 1;
 			report.complete = false;
 		}
@@ -616,7 +618,10 @@ pub async fn reconcile_all(
 				.await;
 				match copied {
 					Ok(copied) => archives = copied,
-					Err(_) => report.archive_unavailable = true,
+					Err(error) => {
+						outside.continue_after(error)?;
+						report.archive_unavailable = true;
+					}
 				}
 			}
 		}

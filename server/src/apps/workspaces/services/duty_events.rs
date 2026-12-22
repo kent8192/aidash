@@ -418,6 +418,9 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 						event = %replay.id,
 						"redelivered Duty event processing deferred; staying pending",
 					);
+					if !outside.is_usable() {
+						return Err(error);
+					}
 				}
 				f.notify.notify_waiters();
 				if let Some(updated) =
@@ -924,6 +927,9 @@ pub async fn emit(
 					%event_id,
 					"topic event delivery deferred; staying pending",
 				);
+				if !outside.is_usable() {
+					break;
+				}
 			}
 		}
 		f.notify.notify_waiters();
@@ -979,6 +985,7 @@ pub(super) async fn deliver_due_delayed(
 				Ok(false) => {}
 				Err(error) => {
 					tracing::warn!(%error, delayed = %item.id, "due delayed Duty event failed to fan out");
+					outside.continue_after(error)?;
 				}
 			}
 		}
@@ -1142,6 +1149,7 @@ pub(super) async fn deliver_pending(
 				Ok(count) => delivered += count,
 				Err(error) => {
 					tracing::warn!(%error, duty = %pending.duty_id, "pending Duty event delivery will retry");
+					outside.continue_after(error)?;
 				}
 			}
 			if delivered >= BATCH as usize {

@@ -333,6 +333,9 @@ async fn settle(
 		.map(|(id, _)| id.clone())
 		.collect();
 	for operation_id in abandoned {
+		if !outside.is_usable() {
+			return;
+		}
 		match account(outside, pod, run, &operation_id).await {
 			Accounting::Confirmed => {
 				state.processes.remove(&operation_id);

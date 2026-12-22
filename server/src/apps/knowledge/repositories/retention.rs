@@ -278,7 +278,8 @@ pub(crate) async fn sweep(
 			},
 		)
 		.await;
-		if result.is_err() {
+		if let Err(error) = result {
+			outside.continue_after(error)?;
 			// A broken bank cannot monopolize the oldest due page. Advance
 			// only the exact observed provider/revision after rolling back.
 			store

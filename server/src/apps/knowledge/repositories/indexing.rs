@@ -157,14 +157,14 @@ impl SemanticIndexingRepository for NativeIndexing {
 	async fn maintenance(&self, outside: &mut aidash_application::OutsideTx) -> Result<()> {
 		super::receiver_caches::sweep(&self.store).await?;
 		if let Some(directory) = std::env::var_os("AIDASH_MEMORY_RECOVERY_DIR")
-			&& crate::semantic::services::memory_recovery::prune_expired(
+			&& let Err(error) = crate::semantic::services::memory_recovery::prune_expired(
 				outside,
 				&self.store,
 				std::path::Path::new(&directory),
 			)
 			.await
-			.is_err()
 		{
+			outside.continue_after(error)?;
 			// Remote body expiry has an independent Job. A missing local disk
 			// must not prevent unrelated semantic cleanup in this sweep.
 			tracing::warn!("local memory archive pruning unavailable");

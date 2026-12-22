@@ -856,6 +856,7 @@ pub(super) async fn tick(store: &Store) -> Result<()> {
 async fn tick_with(outside: &mut OutsideTx, store: &Store) -> Result<()> {
 	if let Err(error) = reconcile::reap_expired_staging(outside, store).await {
 		tracing::warn!(%error, "expired Drive staging sweep failed");
+		outside.continue_after(error)?;
 	}
 	#[derive(Deserialize)]
 	struct Candidate {
@@ -885,6 +886,7 @@ async fn tick_with(outside: &mut OutsideTx, store: &Store) -> Result<()> {
 	for job in jobs {
 		if let Err(error) = process(outside, store, &job.tenant, job.id).await {
 			tracing::warn!(job = %job.id, %error, "Drive publication will retry");
+			outside.continue_after(error)?;
 		}
 	}
 	Ok(())

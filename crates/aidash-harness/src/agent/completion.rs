@@ -116,6 +116,7 @@ impl Executor<'_> {
 					{
 						return Err(Error::Port(source));
 					}
+					Err(error) if !outside.is_usable() => return Err(error),
 					Err(error) => last_error = Some(error),
 				}
 			}

@@ -382,7 +382,11 @@ pub async fn deliver_terminal_until(
 	mut stopping: watch::Receiver<bool>,
 ) -> Result<()> {
 	while !*stopping.borrow() && stopping.has_changed().is_ok() {
-		match terminal_once(outside, repository.as_ref(), leases.clone(), seconds).await {
+		let delivered = terminal_once(outside, repository.as_ref(), leases.clone(), seconds).await;
+		if !outside.is_usable() {
+			return delivered.map(drop);
+		}
+		match delivered {
 			Ok(true) => continue,
 			Ok(false) => {}
 			// An Atomic Transaction committed mid-delivery (ADR 0153); the claim's
@@ -464,12 +468,19 @@ pub async fn run_worker(
 		RunDrains::drain_if_current(&terminal_drain, &terminal_sup).await;
 		return Err(Error::Conflict(error.to_string()));
 	}
-	let result =
-		aidash_application::task_group::run_under_drain_slot(outside, &slot_drain, move |child| {
-			Box::pin(activation.worker(child, repository, stopping))
-		})
-		.await
-		.unwrap_or(Ok(()));
+	let result = aidash_application::task_group::run_loop_under_drain_slot(
+		outside,
+		&slot_drain,
+		move |child| {
+			Box::pin(
+				activation
+					.clone()
+					.worker(child, repository.clone(), stopping.clone()),
+			)
+		},
+	)
+	.await
+	.unwrap_or(Ok(()));
 	background.abort_and_join().await;
 	RunDrains::drain_if_current(&activation_drain, &activation_sup).await;
 	RunDrains::drain_if_current(&terminal_drain, &terminal_sup).await;

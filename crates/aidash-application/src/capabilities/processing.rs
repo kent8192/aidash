@@ -41,12 +41,14 @@ pub async fn sweep(
 		if let Err(error) = super::pod_usage::sweep(outside, usage, &mut cursor.allocation).await {
 			tracing::warn!(%error, "allocation usage delivery pending");
 			cursor.allocation_retry_at = Some(Instant::now() + ALLOCATION_RETRY_INTERVAL);
+			outside.continue_after(error)?;
 		}
 	}
 	if let Some(pods) = repository.pods()
 		&& let Err(error) = super::pod::sweep(outside, pods).await
 	{
 		tracing::warn!(%error, "pod operation sweep pending");
+		outside.continue_after(error)?;
 	}
 	let ids = repository.active_operations().await?;
 	for id in ids {
@@ -59,10 +61,12 @@ pub async fn sweep(
 				repository.storage_blocked(id, detail).await?;
 			}
 			tracing::warn!(%id,%error,"capability operation reconciliation pending");
+			outside.continue_after(error)?;
 		}
 	}
 	if let Err(error) = acknowledge(outside, repository, cursor).await {
 		tracing::warn!(%error,"runner receipt acknowledgement pending");
+		outside.continue_after(error)?;
 	}
 	Ok(())
 }
@@ -150,6 +154,7 @@ pub async fn acknowledge(
 				}
 				Err(error) => {
 					tracing::warn!(id=%receipt.id,%error,"stopped output adoption pending");
+					outside.continue_after(error)?;
 					continue;
 				}
 			}

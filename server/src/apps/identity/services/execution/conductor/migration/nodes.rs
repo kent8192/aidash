@@ -895,6 +895,7 @@ pub(in super::super) async fn reconcile(f: &Federation, scope: &TenancyScope) ->
 				reread_from_coordinator(outside, f, &tenant, &local, subnode, &id).await
 			{
 				tracing::warn!(%subnode, %error, "Node migration decision remains pending");
+				outside.continue_after(error)?;
 			}
 		}
 		Ok(())

@@ -1279,6 +1279,7 @@ pub async fn sweep(
 	for id in repository.pending().await? {
 		if let Err(error) = Box::pin(drive(outside, repository, id)).await {
 			tracing::warn!(%id, %error, "pod operation pending");
+			outside.continue_after(error)?;
 		}
 	}
 	Ok(())

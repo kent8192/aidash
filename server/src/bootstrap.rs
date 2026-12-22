@@ -1150,10 +1150,10 @@ pub(crate) fn spawn_activation_service(
 		"activation",
 		runtime_task(async move {
 			crate::database::run_owner(crate::database::run_root(async move |outside| {
-				aidash_application::task_group::run_under_drain_slot(
+				aidash_application::task_group::run_loop_under_drain_slot(
 					outside,
 					&activation_drain,
-					move |child| Box::pin(activation.run(child, receiver)),
+					move |child| Box::pin(activation.clone().run(child, receiver.clone())),
 				)
 				.await
 				.unwrap_or(Ok(()))
@@ -1183,10 +1183,16 @@ pub(crate) fn spawn_activation_workers(
 			"activation worker",
 			runtime_task(async move {
 				crate::database::run_owner(crate::database::run_root(async move |outside| {
-					aidash_application::task_group::run_under_drain_slot(
+					aidash_application::task_group::run_loop_under_drain_slot(
 						outside,
 						&slot_drain,
-						move |child| Box::pin(activation.worker(child, harness, receiver)),
+						move |child| {
+							Box::pin(activation.clone().worker(
+								child,
+								harness.clone(),
+								receiver.clone(),
+							))
+						},
 					)
 					.await
 					.unwrap_or(Ok(()))

@@ -253,6 +253,7 @@ pub(crate) async fn sweep(
 				} else {
 					"failed"
 				};
+				outside.continue_after(error)?;
 				store
 					.pool
 					.scoped_with(outside, &MAINTENANCE, async |tx| {

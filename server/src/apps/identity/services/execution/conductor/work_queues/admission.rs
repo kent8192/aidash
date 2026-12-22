@@ -135,6 +135,9 @@ impl PendingStarts {
 					tracing::warn!(card = %turn.root, %error, "Work Queue start deferred until the next evaluation")
 				}
 			}
+			if !outside.is_usable() {
+				return;
+			}
 		}
 	}
 }
@@ -191,7 +194,8 @@ impl Turn {
 		// Retry only this start on a Journal sequence conflict. A committed
 		// prefix, including evaluation, can never enter the retry closure.
 		let next =
-			batch::retry!(async { self.start_one(outside, f, scope, evaluation).await }).await?;
+			batch::retry!(outside; async { self.start_one(outside, f, scope, evaluation).await })
+				.await?;
 		let Some((queue, remaining)) = next else {
 			return Ok(false);
 		};

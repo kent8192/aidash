@@ -43,6 +43,7 @@ pub async fn sweep(
 		let node = deletion.node.clone();
 		if let Err(error) = purge_node(outside, store, deletion).await {
 			tracing::warn!(%tenant,%node,%error,"Node purge stalled; retry after its blocker is resolved");
+			outside.continue_after(error)?;
 		}
 	}
 	erase_audit(store, audit_retention_days).await
@@ -136,6 +137,10 @@ pub async fn purge_node(
 		.unwrap_or(PurgeStep::FIRST);
 	loop {
 		if let Err(error) = run_step(outside, store, &deletion, step).await {
+			// The claim lapses and another pass retries the step.
+			if !outside.is_usable() {
+				return Err(error);
+			}
 			// Errors from the filesystem/DB may carry private values. Persist only a
 			// known blocker message or a generic retry message, never those details.
 			let message = match &error {

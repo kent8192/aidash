@@ -669,6 +669,10 @@ async fn process(
 		),
 	)
 	.await;
+	if !outside.is_usable() {
+		// Like a crash, this leaves the attempt counted and the claim to lapse.
+		return outcome.map(|()| true);
+	}
 	let (state, error, consumed) = settled(&outcome, attempts + 1 >= limit);
 	let detail = outcome.as_ref().err().map(error_detail);
 	// Only this write restores an attempt the outcome did not use, and a crash leaves
@@ -713,6 +717,7 @@ async fn process(
 			.await;
 		match written {
 			Ok(()) => break,
+			Err(error) if !outside.is_usable() => return Err(error),
 			Err(error) => outage.wait_out(error).await?,
 		}
 	}

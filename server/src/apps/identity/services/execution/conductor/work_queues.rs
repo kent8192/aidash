@@ -7345,7 +7345,7 @@ async fn card_pass(
 	evaluate_at: Option<DateTime<Utc>>,
 ) -> Result<()> {
 	use crate::apps::execution::models::subnode_journal::batch;
-	let prepared = batch::retry!(async {
+	let prepared = batch::retry!(outside; async {
 		subnode_pass_once(
 			outside,
 			f,
@@ -7667,13 +7667,13 @@ pub(crate) async fn evaluation_pass_at(f: &Federation, now: DateTime<Utc>) -> Re
 				let tenant: String = row.try_get("tenant")?;
 				seen_cards.insert(id);
 				after = Some(id);
-				evaluate_one(outside, f, &tenant, id, now).await;
+				evaluate_one(outside, f, &tenant, id, now).await?;
 			}
 			if !more {
 				for (id, tenant, sequence) in
 					outbox::legacy_recovery_cards(&f.store, &scope, &seen_cards).await?
 				{
-					if evaluate_one(outside, f, &tenant, id, now).await {
+					if evaluate_one(outside, f, &tenant, id, now).await? {
 						outbox::mark_legacy_checked(id, sequence);
 					}
 				}
@@ -7686,23 +7686,26 @@ pub(crate) async fn evaluation_pass_at(f: &Federation, now: DateTime<Utc>) -> Re
 
 /// Current projections and legacy recovery both retry on the next tick.
 /// In particular, never advance the legacy cursor on a transient refusal.
+/// Fails only when `outside` may not evaluate another Card.
 async fn evaluate_one(
 	outside: &mut aidash_application::OutsideTx,
 	f: &Federation,
 	tenant: &str,
 	id: Uuid,
 	now: DateTime<Utc>,
-) -> bool {
+) -> Result<bool> {
 	let result = Box::pin(evaluate_card(outside, f, tenant, id, now)).await;
 	sweep::record("queue_evaluation", id, &result);
-	match result {
-		Ok(()) => return true,
-		Err(error) if error.is_transient_database() => {
-			tracing::debug!(card = %id, %error, "Work Queue evaluation skipped this tick");
-		}
-		Err(error) => tracing::warn!(card = %id, %error, "Work Queue evaluation failed"),
+	let Err(error) = result else {
+		return Ok(true);
+	};
+	if error.is_transient_database() {
+		tracing::debug!(card = %id, %error, "Work Queue evaluation skipped this tick");
+	} else {
+		tracing::warn!(card = %id, %error, "Work Queue evaluation failed");
 	}
-	false
+	outside.continue_after(error)?;
+	Ok(false)
 }
 
 /// Evaluate one Card's queues in the Card's Tenant scope.
