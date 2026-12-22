@@ -1,8 +1,8 @@
 //! PostgreSQL integration tests for Pilot Gate `OutsideTx` consumer-authority
 //! verification, `ConfirmedDigestMismatch` taint, zero-taint `Unverifiable`
-//! bounded Intervention escalation, `config_generation` invalidation, explicit
-//! waivers, #1342 `reference_only` delivery & idempotent retry, and #1344
-//! immutable deliverable resolution (ADR 0238 Sections 4 & 6).
+//! bounded Intervention escalation, a person's waiver, #1342 `reference_only`
+//! delivery & idempotent retry, and #1344 immutable deliverable resolution
+//! (ADR 0253 Sections 4 & 6).
 
 use super::*;
 use crate::apps::{
@@ -21,14 +21,15 @@ use crate::apps::{
 use aidash_domain::{
 	provenance::Audience,
 	settlement::{
-		AttemptId, BoundaryFailure, ContextFailureCode, DeliverableBinding, DeliverableId,
-		DeliverableKind, NonEmptyReason, PilotGateConfig, PilotInterventionReason,
-		PilotVerificationOutcome, ProducedDeliverable, QueueAdmissionDecision, Sha256Digest,
-		TaintTrigger, UnverifiableReason, VerificationAuthority,
+		AttemptEnd, AttemptId, BoundaryFailure, ContextFailureCode, DeliverableBinding,
+		DeliverableId, DeliverableKind, NonEmptyReason, PilotDelivery, PilotEndpoints,
+		PilotGateConfig, PilotGateInput, PilotInterventionReason, PilotVerificationOutcome,
+		ProducedDeliverable, QueueAdmissionDecision, QueueId, Sha256Digest, TaintTrigger,
+		UnverifiableReason, VerificationAuthority,
 	},
 	topology::{
 		QueueItemSpec,
-		journal::{Change, Command, PilotBindingUpdate},
+		journal::{Change, Command},
 		work_queue::delivery::{Delivery, Destination},
 	},
 };
@@ -139,19 +140,32 @@ fn queue_doc_json(items: usize) -> serde_json::Value {
 	})
 }
 
-async fn seed_pilot_card(
-	env: &FixtureEnv,
-	bytes: &[u8],
-	item_count: usize,
-) -> (
-	Federation,
-	Uuid,
-	Uuid,
-	DeliverableId,
-	Sha256Digest,
-	u64,
-	Uuid,
-) {
+struct PilotCard {
+	federation: Federation,
+	card_thread: Uuid,
+	root_task: Uuid,
+	deliverable_id: DeliverableId,
+	digest: Sha256Digest,
+	delivery_id: Uuid,
+}
+
+impl PilotCard {
+	fn request(&self, now: chrono::DateTime<Utc>) -> PilotVerificationRequest {
+		PilotVerificationRequest {
+			root_thread_id: self.card_thread,
+			queue_name: "bulk-ocr".into(),
+			delivery_ref: Some(self.delivery_id),
+			authority: VerificationAuthority::IntendedConsumerRole {
+				role: "collector".into(),
+			},
+			now,
+		}
+	}
+}
+
+/// A queue above the threshold whose first item is the pilot sample, has
+/// succeeded, and has one delivered result that nobody has read yet.
+async fn seed_pilot_card(env: &FixtureEnv, bytes: &[u8], item_count: usize) -> PilotCard {
 	let mut tx = env.begin().await;
 	let (card_thread, root_run) = env.seed_conducted_card(&mut tx, "Pilot Gate").await;
 	let root_task = root_run.task_id;
@@ -175,23 +189,28 @@ async fn seed_pilot_card(
 		subnode: card_thread,
 	};
 	let now = Utc::now();
+	let command = |expected_sequence, dedup_key: &str, change| Command {
+		sender_task: None,
+		expected_sequence,
+		cause: None,
+		dedup_key: dedup_key.into(),
+		trace_id: card_thread,
+		at: now,
+		change,
+	};
 	let res = stream
 		.append(
 			tx.as_mut(),
-			Command {
-				sender_task: None,
-				expected_sequence: 1,
-				cause: None,
-				dedup_key: "pilot-seed:enqueue".into(),
-				trace_id: card_thread,
-				at: now,
-				change: Change::Enqueued {
+			command(
+				1,
+				"pilot-seed:enqueue",
+				Change::Enqueued {
 					queue: "bulk-ocr".into(),
 					waiter: None,
 					wave: Some("wave-1".into()),
 					items,
 				},
-			},
+			),
 			None,
 		)
 		.await
@@ -200,35 +219,81 @@ async fn seed_pilot_card(
 		res,
 		Append::Written(ref ev, _, _) if !matches!(ev.change, Change::Refused(_))
 	));
+
+	// Register the produced Deliverable with its expected SHA-256 digest.
+	let deliverable_id = DeliverableId::new();
+	let digest = sha256_digest(bytes).unwrap();
+	let attempt_id = AttemptId::new();
+	let produced = ProducedDeliverable::new(
+		deliverable_id,
+		attempt_id,
+		"worker",
+		DeliverableKind::DriveFile,
+		Some(digest.clone()),
+		Some(bytes.len() as u64),
+	)
+	.unwrap();
+	lineage::record_produced_in(tx.as_mut(), &env.tenant, root_task, &produced)
+		.await
+		.unwrap();
+
+	let gate = QueueId::new(env.tenant.clone(), card_thread, "bulk-ocr").unwrap();
+	let mut queue = super::super::super::journal::read(tx.as_mut(), card_thread)
+		.await
+		.unwrap()
+		.unwrap()
+		.state
+		.queues["bulk-ocr"]
+		.state
+		.clone();
+	let mut events = Vec::new();
+	for input in [
+		PilotGateInput::Activate {
+			config: PilotGateConfig {
+				bulk_threshold: 10,
+				max_repair_attempts: 2,
+				unverifiable_deadline_secs: 60,
+			},
+			endpoints: PilotEndpoints::new("worker", "collector", "tools-v1", "drive://out")
+				.unwrap(),
+		},
+		PilotGateInput::WaveAccepted {
+			wave: "wave-1".into(),
+			items: item_count as u32,
+		},
+		PilotGateInput::AttemptStarted {
+			item_id: "item-0001".into(),
+			attempt_id,
+		},
+		PilotGateInput::AttemptEnded {
+			item_id: "item-0001".into(),
+			attempt_id,
+			end: AttemptEnd::Succeeded,
+		},
+		PilotGateInput::DeliveryRecorded(PilotDelivery {
+			item_id: "item-0001".into(),
+			attempt_id,
+			deliverable_id,
+			delivery_version: 0,
+			digest: digest.clone(),
+		}),
+	] {
+		let step = queue.decide_pilot(&gate, &input, now).unwrap();
+		queue.record_pilot(&gate, &step).unwrap();
+		events.extend(step);
+	}
 	let res = stream
 		.append(
 			tx.as_mut(),
-			Command {
-				sender_task: None,
-				expected_sequence: 2,
-				cause: None,
-				dedup_key: "pilot-seed:cfg".into(),
-				trace_id: card_thread,
-				at: now,
-				change: Change::PilotGateUpdated {
+			command(
+				2,
+				"pilot-seed:gate",
+				Change::PilotGateRecorded {
 					queue: "bulk-ocr".into(),
-					expected_config_generation: 1,
-					config: Some(PilotGateConfig {
-						bulk_threshold: 10,
-						max_repair_attempts: 2,
-						unverifiable_deadline_secs: 60,
-					}),
-					binding: Some(PilotBindingUpdate {
-						producer: "worker".into(),
-						consumer: "collector".into(),
-						tools_fingerprint: "tools-v1".into(),
-						destination: "drive://out".into(),
-					}),
-					pilot_items: BTreeSet::from(["item-0001".into()]),
-					pilot_verifier_items: BTreeSet::new(),
-					verification: None,
+					gate,
+					events,
 				},
-			},
+			),
 			None,
 		)
 		.await
@@ -242,10 +307,10 @@ async fn seed_pilot_card(
 		.await
 		.unwrap()
 		.unwrap();
-	let config_gen = state.state.queues["bulk-ocr"]
-		.state
-		.pilot_gate
-		.config_generation;
+	assert_eq!(
+		state.state.queues["bulk-ocr"].state.pilot_gate, queue.pilot_gate,
+		"replaying the journal reaches the decided state"
+	);
 	state.runtime.conductor = Some(root_run.id);
 
 	// Attach one delivered WorkQueueDelivery on item-0001 so verification binds directly without a wave manifest.
@@ -270,33 +335,16 @@ async fn seed_pilot_card(
 	persist_state_in_tx(tx.as_mut(), card_thread, &mut state)
 		.await
 		.unwrap();
-
-	// Register the produced Deliverable with its expected SHA-256 digest.
-	let deliverable_id = DeliverableId::new();
-	let expected_digest = sha256_digest(bytes);
-	let produced = ProducedDeliverable::new(
-		deliverable_id,
-		AttemptId::new(),
-		"worker",
-		DeliverableKind::DriveFile,
-		Some(expected_digest.clone()),
-		Some(bytes.len() as u64),
-	)
-	.unwrap();
-	lineage::record_produced_in(tx.as_mut(), &env.tenant, root_task, &produced)
-		.await
-		.unwrap();
 	tx.commit().await.unwrap();
 
-	(
-		test_federation(env.store.clone()),
+	PilotCard {
+		federation: test_federation(env.store.clone()),
 		card_thread,
 		root_task,
 		deliverable_id,
-		expected_digest,
-		config_gen,
+		digest,
 		delivery_id,
-	)
+	}
 }
 
 #[rstest]
@@ -317,21 +365,7 @@ async fn outside_tx_consumer_verification_clears_pilot_mismatch_taints_and_unver
 				.block_on(async move {
 					let env = FixtureEnv::new(&database, "pilot-outside-tx").await;
 					let expected_bytes = b"pilot deliverable body";
-					let (
-						f,
-						card_thread,
-						root_task,
-						deliverable_id,
-						expected_digest,
-						config_gen,
-						delivery_id,
-					) = seed_pilot_card(&env, expected_bytes, 15).await;
 					let now = Utc::now();
-					let authority = VerificationAuthority::IntendedConsumerRole {
-						role: "collector".into(),
-					};
-
-					// 1. Transient Unverifiable creates ZERO taint and escalates past unverifiable_deadline_secs.
 					let saw_no_tx = Arc::new(AtomicBool::new(false));
 					let unverifiable_reader = ScriptedReader {
 						outcome: PilotReadOutcome::Unverifiable {
@@ -340,19 +374,17 @@ async fn outside_tx_consumer_verification_clears_pilot_mismatch_taints_and_unver
 						},
 						saw_no_tx: saw_no_tx.clone(),
 					};
+					let ok_reader = ScriptedReader {
+						outcome: PilotReadOutcome::Bytes(expected_bytes.to_vec()),
+						saw_no_tx: Arc::new(AtomicBool::new(false)),
+					};
+
+					// 1. A transient Unverifiable creates no taint, and the next check may still pass.
+					let card = seed_pilot_card(&env, expected_bytes, 15).await;
 					let first = verify_pilot_delivery_outside_tx(
-						&f,
+						&card.federation,
 						&env.bob,
-						&PilotVerificationRequest {
-							root_thread_id: card_thread,
-							queue_name: "bulk-ocr".into(),
-							item_id: "item-0001".into(),
-							delivery_ref: Some(delivery_id),
-							deliverable_id,
-							expected_config_generation: config_gen,
-							authority: authority.clone(),
-							now,
-						},
+						&card.request(now),
 						&unverifiable_reader,
 					)
 					.await
@@ -361,128 +393,16 @@ async fn outside_tx_consumer_verification_clears_pilot_mismatch_taints_and_unver
 					assert!(matches!(
 						first,
 						PilotVerificationStepResult::Unverifiable {
-							attempts: 1,
 							reason: UnverifiableReason::PermissionPending,
-							intervention: None,
-							..
-						}
-					));
-					{
-						let mut tx = env.begin().await;
-						let graph = lineage::load_graph_in(tx.as_mut(), &env.tenant, root_task)
-							.await
-							.unwrap();
-						assert!(graph.taints().is_empty(), "Unverifiable must never taint");
-					}
-					let escalated = verify_pilot_delivery_outside_tx(
-						&f,
-						&env.bob,
-						&PilotVerificationRequest {
-							root_thread_id: card_thread,
-							queue_name: "bulk-ocr".into(),
-							item_id: "item-0001".into(),
-							delivery_ref: Some(delivery_id),
-							deliverable_id,
-							expected_config_generation: config_gen,
-							authority: authority.clone(),
-							now: now + Duration::seconds(60),
-						},
-						&unverifiable_reader,
-					)
-					.await
-					.unwrap();
-					assert!(matches!(
-						escalated,
-						PilotVerificationStepResult::Unverifiable {
-							attempts: 2,
-							intervention: Some(
-								PilotInterventionReason::UnverifiableDeadlineExceeded
-							),
-							..
-						}
-					));
-
-					// 2. Confirmed digest mismatch records ConfirmedDigestMismatch taint and escalates on repair exhaustion.
-					let mismatch_reader = ScriptedReader {
-						outcome: PilotReadOutcome::Bytes(b"corrupted bytes".to_vec()),
-						saw_no_tx: Arc::new(AtomicBool::new(false)),
-					};
-					let r1 = verify_pilot_delivery_outside_tx(
-						&f,
-						&env.bob,
-						&PilotVerificationRequest {
-							root_thread_id: card_thread,
-							queue_name: "bulk-ocr".into(),
-							item_id: "item-0001".into(),
-							delivery_ref: Some(delivery_id),
-							deliverable_id,
-							expected_config_generation: config_gen,
-							authority: authority.clone(),
-							now: now + Duration::seconds(61),
-						},
-						&mismatch_reader,
-					)
-					.await
-					.unwrap();
-					assert!(matches!(
-						r1,
-						PilotVerificationStepResult::RepairableFailure {
-							attempts: 1,
-							taint_recorded: true,
+							deadline_at: Some(_),
 							intervention: None,
 						}
 					));
-					{
-						let mut tx = env.begin().await;
-						let graph = lineage::load_graph_in(tx.as_mut(), &env.tenant, root_task)
-							.await
-							.unwrap();
-						assert_eq!(graph.taints().len(), 1);
-						let taint = graph.taints().values().next().unwrap();
-						assert!(matches!(
-							&taint.trigger,
-							TaintTrigger::ConfirmedDigestMismatch { expected, .. } if expected == &expected_digest
-						));
-					}
-
-					// 3. Stale config_generation is rejected without mutating queue state.
-					let stale = verify_pilot_delivery_outside_tx(
-						&f,
-						&env.bob,
-						&PilotVerificationRequest {
-							root_thread_id: card_thread,
-							queue_name: "bulk-ocr".into(),
-							item_id: "item-0001".into(),
-							delivery_ref: Some(delivery_id),
-							deliverable_id,
-							expected_config_generation: config_gen.saturating_add(99),
-							authority: authority.clone(),
-							now: now + Duration::seconds(62),
-						},
-						&mismatch_reader,
-					)
-					.await
-					.unwrap();
-					assert_eq!(stale, PilotVerificationStepResult::StaleGeneration);
-
-					// 4. Matching bytes bind ConsumerVerified + WorkQueueDelivery directly without a wave manifest.
-					let ok_reader = ScriptedReader {
-						outcome: PilotReadOutcome::Bytes(expected_bytes.to_vec()),
-						saw_no_tx: Arc::new(AtomicBool::new(false)),
-					};
+					assert!(taints(&env, &card).await.is_empty());
 					let verified = verify_pilot_delivery_outside_tx(
-						&f,
+						&card.federation,
 						&env.bob,
-						&PilotVerificationRequest {
-							root_thread_id: card_thread,
-							queue_name: "bulk-ocr".into(),
-							item_id: "item-0001".into(),
-							delivery_ref: Some(delivery_id),
-							deliverable_id,
-							expected_config_generation: config_gen,
-							authority,
-							now: now + Duration::seconds(63),
-						},
+						&card.request(now + Duration::seconds(1)),
 						&ok_reader,
 					)
 					.await
@@ -496,8 +416,8 @@ async fn outside_tx_consumer_verification_clears_pilot_mismatch_taints_and_unver
 						let refs = lineage::resolve_settled_deliverable_refs_in(
 							tx.as_mut(),
 							&env.tenant,
-							root_task,
-							&[deliverable_id],
+							card.root_task,
+							&[card.deliverable_id],
 						)
 						.await
 						.unwrap();
@@ -517,21 +437,95 @@ async fn outside_tx_consumer_verification_clears_pilot_mismatch_taints_and_unver
 					}
 					{
 						let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
-						let saved = super::super::super::saved(&mut access, card_thread)
+						let saved = super::super::super::saved(&mut access, card.card_thread)
 							.await
 							.unwrap()
 							.unwrap();
 						let q = &saved.runtime.queues["bulk-ocr"].state;
 						assert!(matches!(
-							q.pilot_gate.verification,
-							PilotVerificationOutcome::Verified { .. }
+							q.pilot_gate.as_ref().and_then(PilotGate::verification),
+							Some(PilotVerificationOutcome::Verified { .. })
 						));
 						assert!(matches!(
-							q.evaluate_admission("item-0002", DispatchRole::BulkItem, now),
-							QueueAdmissionDecision::Admit(_)
+							q.pilot_admission("item-0002", now),
+							Some(QueueAdmissionDecision::Admit(_))
 						));
 						access.finish(Ok::<(), Error>(())).await.unwrap();
 					}
+					// A verified queue has no check to start.
+					let again = verify_pilot_delivery_outside_tx(
+						&card.federation,
+						&env.bob,
+						&card.request(now + Duration::seconds(2)),
+						&ok_reader,
+					)
+					.await
+					.unwrap();
+					assert_eq!(again, PilotVerificationStepResult::Stale);
+
+					// 2. The deadline of the first unverifiable check raises an Intervention.
+					let card = seed_pilot_card(&env, expected_bytes, 15).await;
+					for (seconds, expected) in [
+						(0, None),
+						(
+							60,
+							Some(PilotInterventionReason::UnverifiableDeadlineExceeded),
+						),
+					] {
+						let step = verify_pilot_delivery_outside_tx(
+							&card.federation,
+							&env.bob,
+							&card.request(now + Duration::seconds(seconds)),
+							&unverifiable_reader,
+						)
+						.await
+						.unwrap();
+						let PilotVerificationStepResult::Unverifiable { intervention, .. } = step
+						else {
+							panic!("expected an unverifiable step, got {step:?}");
+						};
+						assert_eq!(intervention, expected);
+					}
+					assert!(taints(&env, &card).await.is_empty());
+
+					// 3. A confirmed digest mismatch taints the Deliverable and ends the sample.
+					let card = seed_pilot_card(&env, expected_bytes, 15).await;
+					let mismatch_reader = ScriptedReader {
+						outcome: PilotReadOutcome::Bytes(b"corrupted bytes".to_vec()),
+						saw_no_tx: Arc::new(AtomicBool::new(false)),
+					};
+					let mismatch = verify_pilot_delivery_outside_tx(
+						&card.federation,
+						&env.bob,
+						&card.request(now),
+						&mismatch_reader,
+					)
+					.await
+					.unwrap();
+					assert_eq!(
+						mismatch,
+						PilotVerificationStepResult::RepairableFailure {
+							attempts: 1,
+							taint_recorded: true,
+							intervention: None,
+						}
+					);
+					let recorded = taints(&env, &card).await;
+					assert_eq!(recorded.len(), 1);
+					assert!(matches!(
+						&recorded[0],
+						TaintTrigger::ConfirmedDigestMismatch { expected, .. } if *expected == card.digest
+					));
+					// The next sample has not run yet, so there is nothing to read.
+					let next = verify_pilot_delivery_outside_tx(
+						&card.federation,
+						&env.bob,
+						&card.request(now + Duration::seconds(1)),
+						&mismatch_reader,
+					)
+					.await
+					.unwrap();
+					assert_eq!(next, PilotVerificationStepResult::Stale);
 				});
 		})
 		.unwrap()
@@ -539,9 +533,20 @@ async fn outside_tx_consumer_verification_clears_pilot_mismatch_taints_and_unver
 		.unwrap();
 }
 
+async fn taints(env: &FixtureEnv, card: &PilotCard) -> Vec<TaintTrigger> {
+	let mut tx = env.begin().await;
+	lineage::load_graph_in(tx.as_mut(), &env.tenant, card.root_task)
+		.await
+		.unwrap()
+		.taints()
+		.values()
+		.map(|taint| taint.trigger.clone())
+		.collect()
+}
+
 #[rstest]
 #[tokio::test]
-async fn waive_pilot_gate_binds_to_config_generation(#[future] database: DatabaseFixture) {
+async fn a_waiver_needs_the_gate_state_the_person_saw(#[future] database: DatabaseFixture) {
 	let database = database.await;
 	// Run on a 16 MiB stack to avoid debug-mode stack overflow in nested async waiver futures.
 	std::thread::Builder::new()
@@ -552,49 +557,59 @@ async fn waive_pilot_gate_binds_to_config_generation(#[future] database: Databas
 				.build()
 				.unwrap()
 				.block_on(async move {
-	let env = FixtureEnv::new(&database, "pilot-waive").await;
-	let (f, card_thread, _root_task, _deliverable_id, _digest, config_gen, _delivery_id) =
-		seed_pilot_card(&env, b"data", 15).await;
+					let env = FixtureEnv::new(&database, "pilot-waive").await;
+					let card = seed_pilot_card(&env, b"data", 15).await;
+					let epoch = verification(&env, &card).await.1;
 
-	let err = waive_pilot_gate(
-		&f,
-		&env.alice,
-		card_thread,
-		"bulk-ocr",
-		config_gen + 1,
-		"alice",
-		NonEmptyReason::parse("Stale generation waiver").unwrap(),
-	)
-	.await;
-	assert!(err.is_err());
+					let stale = waive_pilot_gate(
+						&card.federation,
+						&env.alice,
+						card.card_thread,
+						"bulk-ocr",
+						epoch + 1,
+						NonEmptyReason::parse("Waiver for another state").unwrap(),
+					)
+					.await;
+					assert!(matches!(stale, Err(Error::Conflict(_))), "{stale:?}");
 
-	waive_pilot_gate(
-		&f,
-		&env.alice,
-		card_thread,
-		"bulk-ocr",
-		config_gen,
-		"alice",
-		NonEmptyReason::parse("Explicit operator waiver").unwrap(),
-	)
-	.await
-	.unwrap();
-
-	let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
-	let saved = super::super::super::saved(&mut access, card_thread)
-		.await
-		.unwrap()
-		.unwrap();
-	assert!(matches!(
-		saved.runtime.queues["bulk-ocr"].state.pilot_gate.verification,
-		PilotVerificationOutcome::ExplicitWaiver { config_generation, .. } if config_generation == config_gen
-	));
-	access.finish(Ok::<(), Error>(())).await.unwrap();
+					waive_pilot_gate(
+						&card.federation,
+						&env.alice,
+						card.card_thread,
+						"bulk-ocr",
+						epoch,
+						NonEmptyReason::parse("Explicit operator waiver").unwrap(),
+					)
+					.await
+					.unwrap();
+					assert!(matches!(
+						verification(&env, &card).await.0,
+						Some(PilotVerificationOutcome::ExplicitWaiver { waived_by, .. })
+							if waived_by == "alice"
+					));
 				});
 		})
 		.unwrap()
 		.join()
 		.unwrap();
+}
+
+async fn verification(
+	env: &FixtureEnv,
+	card: &PilotCard,
+) -> (Option<PilotVerificationOutcome>, u64) {
+	let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
+	let saved = super::super::super::saved(&mut access, card.card_thread)
+		.await
+		.unwrap()
+		.unwrap();
+	let gate = saved.runtime.queues["bulk-ocr"]
+		.state
+		.pilot_gate
+		.clone()
+		.unwrap();
+	access.finish(Ok::<(), Error>(())).await.unwrap();
+	(gate.verification(), gate.epoch().unwrap())
 }
 
 #[rstest]
@@ -747,15 +762,8 @@ async fn drive_consumer_authority_reader_handles_missing_and_authorized_files(
 						.unwrap();
 					assert_eq!(streamed.size, expected_bytes.len() as u64);
 
-					let (
-						f,
-						card_thread,
-						root_task,
-						deliverable_id,
-						_expected_digest,
-						config_gen,
-						delivery_id,
-					) = seed_pilot_card(&env, expected_bytes, 15).await;
+					let missing_card = seed_pilot_card(&env, expected_bytes, 15).await;
+					let card = seed_pilot_card(&env, expected_bytes, 15).await;
 
 					// Reuse the tenant Node's Drive (created on tenant setup) or insert one,
 					// seed a version with no run_id (so consumer read passes producer_readable),
@@ -867,10 +875,6 @@ async fn drive_consumer_authority_reader_handles_missing_and_authorized_files(
 					tx.execute(&sql, convert_values(values)).await.unwrap();
 					tx.commit().await.unwrap();
 
-					let authority = VerificationAuthority::IntendedConsumerRole {
-						role: "collector".into(),
-					};
-
 					// 1. Missing Drive path -> MissingExpectedOutput -> RepairableFailure (no taint).
 					let missing_reader = DriveConsumerAuthorityReader::new(
 						env.store.clone(),
@@ -880,40 +884,25 @@ async fn drive_consumer_authority_reader_handles_missing_and_authorized_files(
 						Some(version),
 					);
 					let missing = verify_pilot_delivery_outside_tx(
-						&f,
+						&missing_card.federation,
 						&env.bob,
-						&PilotVerificationRequest {
-							root_thread_id: card_thread,
-							queue_name: "bulk-ocr".into(),
-							item_id: "item-0001".into(),
-							delivery_ref: Some(delivery_id),
-							deliverable_id,
-							expected_config_generation: config_gen,
-							authority: authority.clone(),
-							now,
-						},
+						&missing_card.request(now),
 						&missing_reader,
 					)
 					.await
 					.unwrap();
-					assert!(matches!(
+					assert_eq!(
 						missing,
 						PilotVerificationStepResult::RepairableFailure {
 							attempts: 1,
 							taint_recorded: false,
 							intervention: None,
 						}
-					));
-					{
-						let mut tx = env.begin().await;
-						let graph = lineage::load_graph_in(tx.as_mut(), &env.tenant, root_task)
-							.await
-							.unwrap();
-						assert!(
-							graph.taints().is_empty(),
-							"MissingExpectedOutput must not record Deliverable Taint"
-						);
-					}
+					);
+					assert!(
+						taints(&env, &missing_card).await.is_empty(),
+						"MissingExpectedOutput must not record Deliverable Taint"
+					);
 
 					// 2. Authorized Drive file read -> Bytes -> Verified with ConsumerVerified binding.
 					let ok_reader = DriveConsumerAuthorityReader::new(
@@ -924,18 +913,9 @@ async fn drive_consumer_authority_reader_handles_missing_and_authorized_files(
 						Some(version),
 					);
 					let verified = verify_pilot_delivery_outside_tx(
-						&f,
+						&card.federation,
 						&env.bob,
-						&PilotVerificationRequest {
-							root_thread_id: card_thread,
-							queue_name: "bulk-ocr".into(),
-							item_id: "item-0001".into(),
-							delivery_ref: Some(delivery_id),
-							deliverable_id,
-							expected_config_generation: config_gen,
-							authority,
-							now: now + Duration::seconds(1),
-						},
+						&card.request(now + Duration::seconds(1)),
 						&ok_reader,
 					)
 					.await

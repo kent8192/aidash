@@ -56,6 +56,7 @@ use aidash_domain::{
 	registry::EntityRef,
 	role_prompts::Pinned as RolePrompt,
 	scratch::fold::FoldScope,
+	settlement::{GateRefusal, PilotGateInput},
 	subnodes::Allowance,
 	topology::{
 		Participant, QueueItemInput, QueueItemSpec, QueueSource, Topology,
@@ -1364,37 +1365,27 @@ pub(super) async fn enqueue_pass_notices(
 			})
 			.ok_or_else(|| Error::Internal("Missing admitted pass execution".into()))?;
 		emit_queue_gauges(&queue_rt.state);
+		// A pass inside one queue may be the work that reads the pilot sample. A
+		// pass to another queue meets that queue's own gate, which always keeps
+		// one of its items moving.
 		if let Some(link) = &source_link
-			&& let (Some(from_queue), Some(from_item)) = (&link.from_queue, &link.from_item_id)
-			&& state.runtime.queues.get(from_queue).is_some_and(|src_q| {
-				src_q.state.is_pilot_item(from_item)
-					&& !matches!(
-						src_q.state.pilot_gate.verification,
-						aidash_domain::settlement::PilotVerificationOutcome::Verified { .. }
-							| aidash_domain::settlement::PilotVerificationOutcome::ExplicitWaiver { .. }
-					)
-			}) {
-			let expected_gen = state.state.queues[&queue_name]
-				.state
-				.pilot_gate
-				.config_generation;
-			state
-				.change_in(
-					store,
-					tx,
-					JournalChange::PilotGateUpdated {
-						queue: queue_name.clone(),
-						expected_config_generation: expected_gen,
-						config: None,
-						binding: None,
-						pilot_items: BTreeSet::new(),
-						pilot_verifier_items: BTreeSet::from([item_id.clone()]),
-						verification: None,
-					},
-					format!("pilot-verifier:{queue_name}:{item_id}:{expected_gen}"),
-				)
-				.await?;
-			sync_queue(state, &queue_name)?;
+			&& link.from_queue.as_deref() == Some(queue_name.as_str())
+			&& let Some(from_item) = &link.from_item_id
+			&& queue_rt.state.is_pilot_item(from_item)
+		{
+			let input = PilotGateInput::DesignateVerifier {
+				item_id: item_id.clone(),
+			};
+			match pilot::decide(state, &queue_name, &input, Utc::now())? {
+				Ok(events) => {
+					let key = format!("pilot-verifier:{queue_name}:{from_item}:{item_id}");
+					pilot::record_in(store, tx, state, &queue_name, events, key).await?;
+				}
+				// The sample already has its verifier, or this item cannot be
+				// one: it waits like any other item.
+				Err(GateRefusal::VerifierRefused | GateRefusal::Closed) => {}
+				Err(refusal) => return Err(Error::Conflict(refusal.to_string())),
+			}
 		}
 		if let Some(link) = &source_link
 			&& let Some(stream) = &state.stream

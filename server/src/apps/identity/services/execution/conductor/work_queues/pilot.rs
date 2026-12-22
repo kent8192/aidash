@@ -1,5 +1,5 @@
-//! Consumer-authority `OutsideTx` verification, explicit `config_generation`-bound
-//! waivers, and pilot progress/intervention Conductor wakes (ADR 0238 Section 4, #1846, #1849).
+//! Consumer-authority `OutsideTx` verification, a person's waiver, and the Conductor
+//! wakes of the Pilot Gate (ADR 0253 Section 4, #1846, #1849).
 
 use super::{
 	Access, Error, Federation, JournalChange, Result, Saved, notify_run_caused,
@@ -7,23 +7,23 @@ use super::{
 };
 use crate::{
 	apps::{drives, execution::models::subnode_journal::batch, workspaces::repositories::lineage},
-	authorization::identity::SubjectIdentity,
+	authorization::identity::{Actor, SubjectIdentity},
 	database::{native, provider_io},
 	store::Store,
 };
 use aidash_domain::{
+	ForbiddenReason,
 	nodes::NodeName,
 	settlement::{
-		ConsumerReceipt, DeliverableBinding, DeliverableId, DispatchRole, NonEmptyReason,
-		PilotInterventionReason, PilotVerificationOutcome, QueueAdmissionDecision, Sha256Digest,
-		UnverifiableReason, VerificationAuthority,
+		CheckFinding, ConsumerReceipt, DeliverableBinding, DeliverableId, GateOperator,
+		GateOperatorKind, GateRefusal, NonEmptyReason, PilotCheck, PilotExit, PilotGate,
+		PilotGateEvent, PilotGateInput, PilotInterventionReason, PilotVerificationOutcome, QueueId,
+		Sha256Digest, UnverifiableReason, VerificationAuthority,
 	},
-	topology::work_queue::WorkQueueState,
 };
 use chrono::{DateTime, Utc};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
-use std::collections::BTreeSet;
 use tokio::io::AsyncReadExt as _;
 use uuid::Uuid;
 
@@ -45,7 +45,7 @@ pub enum PilotReadOutcome {
 }
 
 /// Port executing consumer-authority byte reads strictly outside open DB
-/// transactions (ADR 0219 / ADR 0234 / ADR 0238 Section 4).
+/// transactions (ADR 0219 / ADR 0234 / ADR 0253 Section 4).
 #[async_trait::async_trait]
 pub trait ConsumerAuthorityReader: Send + Sync {
 	async fn read_under_consumer_authority(
@@ -113,7 +113,7 @@ impl ConsumerAuthorityReader for DriveConsumerAuthorityReader {
 					self.path
 				));
 			}
-			Err(Error::Forbidden) => {
+			Err(error) if error.is_forbidden() => {
 				return PilotReadOutcome::Unverifiable {
 					reason: UnverifiableReason::PermissionPending,
 					detail: "Consumer role does not yet hold read authority for the deliverable."
@@ -179,14 +179,13 @@ impl ConsumerAuthorityReader for DriveConsumerAuthorityReader {
 	}
 }
 
+/// One consumer read of the current pilot sample.
 #[derive(Debug, Clone)]
 pub struct PilotVerificationRequest {
 	pub root_thread_id: Uuid,
 	pub queue_name: String,
-	pub item_id: String,
+	/// The Work Queue Delivery the proof is bound to, when there is one.
 	pub delivery_ref: Option<Uuid>,
-	pub deliverable_id: DeliverableId,
-	pub expected_config_generation: u64,
 	pub authority: VerificationAuthority,
 	pub now: DateTime<Utc>,
 }
@@ -194,70 +193,149 @@ pub struct PilotVerificationRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PilotVerificationStepResult {
 	Verified {
-		receipt: ConsumerReceipt,
+		receipt: Box<ConsumerReceipt>,
 	},
+	/// The sample ended without proof.
 	RepairableFailure {
 		attempts: u32,
 		taint_recorded: bool,
 		intervention: Option<PilotInterventionReason>,
 	},
 	Unverifiable {
-		attempts: u32,
 		reason: UnverifiableReason,
 		deadline_at: Option<DateTime<Utc>>,
 		intervention: Option<PilotInterventionReason>,
 	},
-	StaleGeneration,
+	/// The sample, its result or the configuration changed during the read.
+	/// Nothing was recorded.
+	Stale,
 }
 
-struct ReadSnapshot {
-	root_task_id: Uuid,
-	expected_digest: Sha256Digest,
-	producer: String,
-	consumer: String,
-	tools_fingerprint: String,
-	destination: String,
-	config_generation: u64,
+fn sha256_digest(bytes: &[u8]) -> Result<Sha256Digest> {
+	Ok(Sha256Digest::parse(&format!(
+		"{:x}",
+		Sha256::digest(bytes)
+	))?)
 }
 
-fn sha256_digest(bytes: &[u8]) -> Sha256Digest {
-	let hex = format!("{:x}", Sha256::digest(bytes));
-	Sha256Digest::parse(&hex).expect("sha2 hex output is always 64 lowercase hex chars")
-}
-
-fn intervention_for(state: &WorkQueueState, now: DateTime<Utc>) -> Option<PilotInterventionReason> {
-	match state.evaluate_admission("", DispatchRole::BulkItem, now) {
-		QueueAdmissionDecision::RequireIntervention { reason } => Some(reason),
-		_ => None,
-	}
-}
-
-fn deadline_for(state: &WorkQueueState, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-	match state.evaluate_admission("", DispatchRole::BulkItem, now) {
-		QueueAdmissionDecision::HoldUnverifiable { deadline_at, .. } => Some(deadline_at),
-		_ => None,
-	}
-}
-
-fn mismatch_source_event_id(
-	queue_name: &str,
-	item_id: &str,
-	deliverable_id: DeliverableId,
-	observed: &Sha256Digest,
-) -> Uuid {
+fn mismatch_source_event_id(check: &PilotCheck, observed: &Sha256Digest) -> Uuid {
 	Uuid::new_v5(
 		&PILOT_TAINT_NAMESPACE,
 		format!(
-			"{queue_name}:{item_id}:{}:{}",
-			deliverable_id.as_uuid(),
+			"{}:{}:{}",
+			check.route.queue.root_thread_id(),
+			check.sequence,
 			observed.as_str()
 		)
 		.as_bytes(),
 	)
 }
 
-/// Emit an explicit Conductor wake notice for pilot completion, failure, or
-/// Intervention escalation (overriding ADR 0215's silent ordinary-item completion).
+fn refused(refusal: GateRefusal) -> Error {
+	match refusal {
+		GateRefusal::Unauthorized => Error::ForbiddenBecause(ForbiddenReason::PolicyDenied),
+		GateRefusal::Invalid => Error::Invalid(refusal.to_string()),
+		_ => Error::Conflict(refusal.to_string()),
+	}
+}
+
+fn queue_id(state: &Saved, queue_name: &str) -> Result<QueueId> {
+	let stream = state
+		.stream
+		.as_ref()
+		.ok_or_else(|| Error::NotFound("Conducted Card not found".into()))?;
+	Ok(QueueId::new(
+		stream.tenant.clone(),
+		stream.subnode,
+		queue_name,
+	)?)
+}
+
+fn gate<'a>(state: &'a Saved, queue_name: &str) -> Result<Option<&'a PilotGate>> {
+	Ok(state
+		.state
+		.queues
+		.get(queue_name)
+		.ok_or_else(|| Error::NotFound("Work Queue not found".into()))?
+		.state
+		.pilot_gate
+		.as_ref())
+}
+
+/// Decide one gate input on the journaled queue. Changes nothing.
+pub(crate) fn decide(
+	state: &Saved,
+	queue_name: &str,
+	input: &PilotGateInput,
+	now: DateTime<Utc>,
+) -> Result<std::result::Result<Vec<PilotGateEvent>, GateRefusal>> {
+	let queue = queue_id(state, queue_name)?;
+	Ok(state
+		.state
+		.queues
+		.get(queue_name)
+		.ok_or_else(|| Error::NotFound("Work Queue not found".into()))?
+		.state
+		.decide_pilot(&queue, input, now))
+}
+
+/// Journal decided gate events and refresh the queue the dispatcher reads.
+pub(crate) async fn record_in(
+	store: &Store,
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	state: &mut Saved,
+	queue_name: &str,
+	events: Vec<PilotGateEvent>,
+	key: String,
+) -> Result<()> {
+	if events.is_empty() {
+		return Ok(());
+	}
+	let gate = queue_id(state, queue_name)?;
+	state
+		.change_in(
+			store,
+			tx,
+			JournalChange::PilotGateRecorded {
+				queue: queue_name.to_owned(),
+				gate,
+				events,
+			},
+			key,
+		)
+		.await?;
+	sync_queue(state, queue_name)?;
+	Ok(())
+}
+
+/// Tell the Conductor how a pilot goes on. Ordinary items complete silently
+/// (ADR 0215); a pilot never does, because the whole queue waits for it.
+#[allow(clippy::too_many_arguments)]
+async fn notify_conductor(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	state: &Saved,
+	root_thread_id: Uuid,
+	queue_name: &str,
+	item_id: &str,
+	status_label: &str,
+	detail: &str,
+	occasion: &str,
+) -> Result<()> {
+	let Some(conductor) = state.runtime.conductor else {
+		return Ok(());
+	};
+	let msg = format!("Work Queue {queue_name:?} pilot item {item_id:?} {status_label}: {detail}");
+	let key = format!(
+		"{}wq-pilot:{root_thread_id}:{queue_name}:{item_id}:{status_label}:{occasion}",
+		aidash_domain::run_input::TEAM_NOTICE_PREFIX,
+	);
+	notify_run_caused(store, tx, conductor, &msg, key, state.cause()).await
+}
+
+/// Notify the Conductor about the attempt of `item_id` when it is the current
+/// pilot sample.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn notify_pilot_progress_if_needed(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
@@ -268,468 +346,71 @@ pub(crate) async fn notify_pilot_progress_if_needed(
 	status_label: &str,
 	detail: &str,
 ) -> Result<()> {
-	let Some(conductor) = state.runtime.conductor else {
+	let Some(queue) = state.runtime.queues.get(queue_name) else {
 		return Ok(());
 	};
-	let Some(queue_rt) = state.runtime.queues.get(queue_name) else {
-		return Ok(());
-	};
-	if !queue_rt.state.is_pilot_item(item_id) {
+	if !queue.state.is_pilot_item(item_id) {
 		return Ok(());
 	}
-	let msg = format!("Work Queue {queue_name:?} pilot item {item_id:?} {status_label}: {detail}");
-	let key = format!(
-		"{}wq-pilot:{root_thread_id}:{queue_name}:{item_id}:{status_label}:{}",
-		aidash_domain::run_input::TEAM_NOTICE_PREFIX,
-		queue_rt.state.pilot_gate.config_generation
-	);
-	notify_run_caused(store, tx, conductor, &msg, key, state.cause()).await
+	let epoch = queue
+		.state
+		.pilot_gate
+		.as_ref()
+		.and_then(PilotGate::epoch)
+		.unwrap_or_default();
+	notify_conductor(
+		store,
+		tx,
+		state,
+		root_thread_id,
+		queue_name,
+		item_id,
+		status_label,
+		detail,
+		&format!("e{epoch}"),
+	)
+	.await
 }
 
-/// Verify one settled pilot deliverable outside any DB transaction under
-/// consumer authority, then re-check `config_generation` and commit in a short
-/// write transaction (ADR 0219, ADR 0234, ADR 0238 Section 4).
-pub async fn verify_pilot_delivery_outside_tx(
+/// Start the check of the current sample, or take over one whose reader was
+/// lost: reading again is harmless and only the first conclusion counts.
+async fn start_check(
 	f: &Federation,
 	identity: &SubjectIdentity,
 	request: &PilotVerificationRequest,
-	reader: &dyn ConsumerAuthorityReader,
-) -> Result<PilotVerificationStepResult> {
-	provider_io::require_no_transaction("pilot gate verification");
-
-	// Phase 1: short read transaction to capture immutable expectations and binding.
-	let snapshot = {
-		let mut access = Access::begin(&f.store, identity).await?;
-		let result = native::borrowed(async {
-			let Some(saved) = super::super::saved(&mut access, request.root_thread_id).await?
-			else {
-				return Err(Error::NotFound("Conducted Card not found".into()));
-			};
-			let queue = saved
-				.runtime
-				.queues
-				.get(&request.queue_name)
-				.ok_or_else(|| Error::NotFound("Work Queue not found".into()))?;
-			let pg = &queue.state.pilot_gate;
-			if pg.config_generation != request.expected_config_generation {
-				return Ok(None);
-			}
-			let root_task_id = lineage::owning_root_task_id_of_thread_in(
-				&mut **access.tx,
-				&access.identity.tenant,
-				request.root_thread_id,
-			)
-			.await?
-			.ok_or_else(|| Error::NotFound("Owning Root Task not found".into()))?;
-			let graph =
-				lineage::load_graph_in(&mut **access.tx, &access.identity.tenant, root_task_id)
-					.await?;
-			let produced = graph
-				.produced()
-				.get(&request.deliverable_id)
-				.ok_or_else(|| Error::NotFound("Produced Deliverable not found".into()))?;
-			let expected_digest = produced.digest().cloned().ok_or_else(|| {
-				Error::Invalid("Deliverable has no SHA-256 digest to verify".into())
-			})?;
-			Ok(Some(ReadSnapshot {
-				root_task_id,
-				expected_digest,
-				producer: pg.producer.clone(),
-				consumer: pg.consumer.clone(),
-				tools_fingerprint: pg.tools_fingerprint.clone(),
-				destination: pg.destination.clone(),
-				config_generation: pg.config_generation,
-			}))
-		})
-		.await;
-		access.finish(result).await?
-	};
-	let Some(snapshot) = snapshot else {
-		return Ok(PilotVerificationStepResult::StaleGeneration);
-	};
-
-	// Phase 2: consumer-authority byte read strictly outside any DB transaction.
-	let read_outcome = reader
-		.read_under_consumer_authority(
-			request.deliverable_id,
-			&request.authority,
-			&snapshot.destination,
-		)
-		.await;
-
-	// Phase 3: short write transaction re-checking live state and config_generation.
+) -> Result<Option<PilotCheck>> {
 	batch::retry!(async {
 		let mut access = Access::begin(&f.store, identity).await?;
 		batch::begin(&mut **access.tx).await?;
 		let result = native::borrowed(async {
 			if !teams::lock_open_root(&mut access, request.root_thread_id).await? {
-				return Ok(PilotVerificationStepResult::StaleGeneration);
+				return Ok(None);
 			}
 			let Some(mut state) = super::super::saved(&mut access, request.root_thread_id).await?
 			else {
-				return Ok(PilotVerificationStepResult::StaleGeneration);
+				return Err(Error::NotFound("Conducted Card not found".into()));
 			};
-			let current_pg = match state.runtime.queues.get(&request.queue_name) {
-				Some(q) => q.state.pilot_gate.clone(),
-				None => return Err(Error::NotFound("Work Queue not found".into())),
+			let queue = &request.queue_name;
+			if let Some(check) = gate(&state, queue)?.and_then(PilotGate::pending_check) {
+				return Ok(Some(check.clone()));
+			}
+			let events = match decide(&state, queue, &PilotGateInput::StartCheck, request.now)? {
+				Ok(events) => events,
+				Err(
+					GateRefusal::CheckNotReady | GateRefusal::NotActivated | GateRefusal::Closed,
+				) => return Ok(None),
+				Err(refusal) => return Err(refused(refusal)),
 			};
-			if current_pg.config_generation != snapshot.config_generation
-				|| current_pg.producer != snapshot.producer
-				|| current_pg.consumer != snapshot.consumer
-				|| current_pg.tools_fingerprint != snapshot.tools_fingerprint
-				|| current_pg.destination != snapshot.destination
-			{
-				return Ok(PilotVerificationStepResult::StaleGeneration);
+			let check = events.iter().find_map(|event| match event {
+				PilotGateEvent::CheckStarted(check) => Some(check.clone()),
+				_ => None,
+			});
+			if let Some(check) = &check {
+				let key = format!("pilot-check:{queue}:{}:start", check.sequence);
+				record_in(&f.store, &mut **access.tx, &mut state, queue, events, key).await?;
+				persist_state_in_tx(&mut **access.tx, request.root_thread_id, &mut state).await?;
 			}
-			let tenant = access.identity.tenant.clone();
-			match &read_outcome {
-				PilotReadOutcome::Bytes(bytes) => {
-					let observed_digest = sha256_digest(bytes);
-					if observed_digest == snapshot.expected_digest {
-						let receipt = ConsumerReceipt::new(
-							request.deliverable_id,
-							snapshot.producer.clone(),
-							snapshot.consumer.clone(),
-							snapshot.tools_fingerprint.clone(),
-							snapshot.destination.clone(),
-							snapshot.config_generation,
-							observed_digest,
-							request.authority.clone(),
-							request.now,
-						)?;
-						if let Some(delivery_ref) = request.delivery_ref {
-							let wq_binding = state
-								.runtime
-								.queues
-								.get_mut(&request.queue_name)
-								.and_then(|q| {
-									q.update_progress(&request.item_id, |prog| {
-										prog.deliveries.get_mut(&delivery_ref).map(|d| {
-											d.bind_consumer_receipt(
-												&request.queue_name,
-												&request.item_id,
-												receipt.clone(),
-											)
-										})
-									})
-								})
-								.flatten()
-								.ok_or_else(|| {
-									Error::NotFound("Work Queue Delivery not found".into())
-								})?
-								.map_err(|why| Error::Conflict(why.into()))?;
-							lineage::record_binding_in(
-								&mut **access.tx,
-								&tenant,
-								snapshot.root_task_id,
-								&wq_binding,
-							)
-							.await?;
-						}
-						lineage::record_binding_in(
-							&mut **access.tx,
-							&tenant,
-							snapshot.root_task_id,
-							&DeliverableBinding::ConsumerVerified {
-								receipt: receipt.clone(),
-							},
-						)
-						.await?;
-						state
-							.change_in(
-								&f.store,
-								&mut **access.tx,
-								JournalChange::PilotGateUpdated {
-									queue: request.queue_name.clone(),
-									expected_config_generation: snapshot.config_generation,
-									config: None,
-									binding: None,
-									pilot_items: BTreeSet::new(),
-									pilot_verifier_items: BTreeSet::new(),
-									verification: Some(PilotVerificationOutcome::Verified {
-										receipt: receipt.clone(),
-									}),
-								},
-								format!(
-									"pilot-verify:{}:{}:g{}",
-									request.queue_name, request.item_id, snapshot.config_generation
-								),
-							)
-							.await?;
-						sync_queue(&mut state, &request.queue_name)?;
-						notify_pilot_progress_if_needed(
-							&f.store,
-							access.tx.native_mut(),
-							&state,
-							request.root_thread_id,
-							&request.queue_name,
-							&request.item_id,
-							"verified",
-							"Consumer verification matched SHA-256 digest; bulk dispatch cleared.",
-						)
-						.await?;
-						f.store
-							.event(
-								access.tx.native_mut(),
-								Some(request.root_thread_id),
-								"work_queue.pilot_verified",
-								json!({
-									"queue": request.queue_name,
-									"item_id": request.item_id,
-									"deliverable_id": request.deliverable_id,
-									"config_generation": snapshot.config_generation,
-								}),
-							)
-							.await?;
-						persist_state_in_tx(&mut **access.tx, request.root_thread_id, &mut state)
-							.await?;
-						Ok(PilotVerificationStepResult::Verified { receipt })
-					} else {
-						let reason = NonEmptyReason::parse(format!(
-							"Consumer digest mismatch: expected {}, observed {}",
-							snapshot.expected_digest.as_str(),
-							observed_digest.as_str()
-						))?;
-						let source_event_id = mismatch_source_event_id(
-							&request.queue_name,
-							&request.item_id,
-							request.deliverable_id,
-							&observed_digest,
-						);
-						lineage::record_digest_mismatch_taint_in(
-							&mut **access.tx,
-							&tenant,
-							snapshot.root_task_id,
-							source_event_id,
-							request.deliverable_id,
-							snapshot.expected_digest.clone(),
-							observed_digest,
-							&reason,
-							request.now,
-						)
-						.await?;
-						let attempts = match &current_pg.verification {
-							PilotVerificationOutcome::RepairableFailure { attempts, .. } => {
-								attempts.saturating_add(1)
-							}
-							_ => 1,
-						};
-						state
-							.change_in(
-								&f.store,
-								&mut **access.tx,
-								JournalChange::PilotGateUpdated {
-									queue: request.queue_name.clone(),
-									expected_config_generation: snapshot.config_generation,
-									config: None,
-									binding: None,
-									pilot_items: BTreeSet::new(),
-									pilot_verifier_items: BTreeSet::new(),
-									verification: Some(
-										PilotVerificationOutcome::RepairableFailure {
-											attempts,
-											reason: reason.clone(),
-										},
-									),
-								},
-								format!(
-									"pilot-mismatch:{}:{}:g{}:a{attempts}",
-									request.queue_name, request.item_id, snapshot.config_generation
-								),
-							)
-							.await?;
-						sync_queue(&mut state, &request.queue_name)?;
-						let intervention = intervention_for(
-							&state.runtime.queues[&request.queue_name].state,
-							request.now,
-						);
-						let label = if intervention.is_some() {
-							"intervention"
-						} else {
-							"repair_required"
-						};
-						notify_pilot_progress_if_needed(
-							&f.store,
-							access.tx.native_mut(),
-							&state,
-							request.root_thread_id,
-							&request.queue_name,
-							&request.item_id,
-							label,
-							reason.as_str(),
-						)
-						.await?;
-						if let Some(reason_code) = intervention {
-							f.store
-								.event(
-									access.tx.native_mut(),
-									Some(request.root_thread_id),
-									"work_queue.pilot_intervention",
-									json!({
-										"queue": request.queue_name,
-										"item_id": request.item_id,
-										"reason": reason_code,
-										"attempts": attempts,
-									}),
-								)
-								.await?;
-						}
-						persist_state_in_tx(&mut **access.tx, request.root_thread_id, &mut state)
-							.await?;
-						Ok(PilotVerificationStepResult::RepairableFailure {
-							attempts,
-							taint_recorded: true,
-							intervention,
-						})
-					}
-				}
-				PilotReadOutcome::MissingExpectedOutput(detail) => {
-					let reason = NonEmptyReason::parse(detail.clone())?;
-					let attempts = match &current_pg.verification {
-						PilotVerificationOutcome::RepairableFailure { attempts, .. } => {
-							attempts.saturating_add(1)
-						}
-						_ => 1,
-					};
-					state
-						.change_in(
-							&f.store,
-							&mut **access.tx,
-							JournalChange::PilotGateUpdated {
-								queue: request.queue_name.clone(),
-								expected_config_generation: snapshot.config_generation,
-								config: None,
-								binding: None,
-								pilot_items: BTreeSet::new(),
-								pilot_verifier_items: BTreeSet::new(),
-								verification: Some(PilotVerificationOutcome::RepairableFailure {
-									attempts,
-									reason: reason.clone(),
-								}),
-							},
-							format!(
-								"pilot-missing:{}:{}:g{}:a{attempts}",
-								request.queue_name, request.item_id, snapshot.config_generation
-							),
-						)
-						.await?;
-					sync_queue(&mut state, &request.queue_name)?;
-					let intervention = intervention_for(
-						&state.runtime.queues[&request.queue_name].state,
-						request.now,
-					);
-					let label = if intervention.is_some() {
-						"intervention"
-					} else {
-						"repair_required"
-					};
-					notify_pilot_progress_if_needed(
-						&f.store,
-						access.tx.native_mut(),
-						&state,
-						request.root_thread_id,
-						&request.queue_name,
-						&request.item_id,
-						label,
-						reason.as_str(),
-					)
-					.await?;
-					if let Some(reason_code) = intervention {
-						f.store
-							.event(
-								access.tx.native_mut(),
-								Some(request.root_thread_id),
-								"work_queue.pilot_intervention",
-								json!({
-									"queue": request.queue_name,
-									"item_id": request.item_id,
-									"reason": reason_code,
-									"attempts": attempts,
-								}),
-							)
-							.await?;
-					}
-					persist_state_in_tx(&mut **access.tx, request.root_thread_id, &mut state)
-						.await?;
-					Ok(PilotVerificationStepResult::RepairableFailure {
-						attempts,
-						taint_recorded: false,
-						intervention,
-					})
-				}
-				PilotReadOutcome::Unverifiable { reason, detail } => {
-					let (attempts, first_observed_at) = match &current_pg.verification {
-						PilotVerificationOutcome::Unverifiable {
-							attempts,
-							first_observed_at,
-							..
-						} => (attempts.saturating_add(1), *first_observed_at),
-						_ => (1, request.now),
-					};
-					state
-						.change_in(
-							&f.store,
-							&mut **access.tx,
-							JournalChange::PilotGateUpdated {
-								queue: request.queue_name.clone(),
-								expected_config_generation: snapshot.config_generation,
-								config: None,
-								binding: None,
-								pilot_items: BTreeSet::new(),
-								pilot_verifier_items: BTreeSet::new(),
-								verification: Some(PilotVerificationOutcome::Unverifiable {
-									attempts,
-									first_observed_at,
-									reason: *reason,
-								}),
-							},
-							format!(
-								"pilot-unverifiable:{}:{}:g{}:a{attempts}",
-								request.queue_name, request.item_id, snapshot.config_generation
-							),
-						)
-						.await?;
-					sync_queue(&mut state, &request.queue_name)?;
-					let queue_state = &state.runtime.queues[&request.queue_name].state;
-					let intervention = intervention_for(queue_state, request.now);
-					let deadline_at = deadline_for(queue_state, request.now);
-					if let Some(reason_code) = intervention {
-						notify_pilot_progress_if_needed(
-							&f.store,
-							access.tx.native_mut(),
-							&state,
-							request.root_thread_id,
-							&request.queue_name,
-							&request.item_id,
-							"intervention",
-							detail,
-						)
-						.await?;
-						f.store
-							.event(
-								access.tx.native_mut(),
-								Some(request.root_thread_id),
-								"work_queue.pilot_intervention",
-								json!({
-									"queue": request.queue_name,
-									"item_id": request.item_id,
-									"reason": reason_code,
-									"attempts": attempts,
-									"unverifiable_reason": reason,
-								}),
-							)
-							.await?;
-					}
-					persist_state_in_tx(&mut **access.tx, request.root_thread_id, &mut state)
-						.await?;
-					Ok(PilotVerificationStepResult::Unverifiable {
-						attempts,
-						reason: *reason,
-						deadline_at,
-						intervention,
-					})
-				}
-			}
+			Ok(check)
 		})
 		.await;
 		let result = batch::finish(&mut **access.tx, result).await;
@@ -738,65 +419,354 @@ pub async fn verify_pilot_delivery_outside_tx(
 	.await
 }
 
-/// Record an explicit Conductor Pilot Gate waiver bound to the live
-/// `config_generation` with a validated [`NonEmptyReason`].
-#[allow(clippy::too_many_arguments)]
+/// What the read means to the gate.
+fn finding(
+	request: &PilotVerificationRequest,
+	outcome: PilotReadOutcome,
+) -> Result<(CheckFinding, String)> {
+	Ok(match outcome {
+		PilotReadOutcome::Bytes(bytes) => (
+			CheckFinding::Read {
+				observed: sha256_digest(&bytes)?,
+				authority: request.authority.clone(),
+			},
+			"The consumer read the pilot result.".into(),
+		),
+		PilotReadOutcome::MissingExpectedOutput(detail) => (
+			CheckFinding::Missing {
+				reason: NonEmptyReason::parse(detail.clone())?,
+			},
+			detail,
+		),
+		PilotReadOutcome::Unverifiable { reason, detail } => {
+			(CheckFinding::Unverifiable { reason }, detail)
+		}
+	})
+}
+
+/// Verify the current pilot sample under consumer authority: journal the check,
+/// read outside any DB transaction, then conclude against the live gate in a
+/// short write transaction (ADR 0219, ADR 0234, ADR 0253 Section 4).
+pub async fn verify_pilot_delivery_outside_tx(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	request: &PilotVerificationRequest,
+	reader: &dyn ConsumerAuthorityReader,
+) -> Result<PilotVerificationStepResult> {
+	provider_io::require_no_transaction("pilot gate verification");
+	let Some(check) = start_check(f, identity, request).await? else {
+		return Ok(PilotVerificationStepResult::Stale);
+	};
+	let outcome = match &check.delivery {
+		Some(delivery) => {
+			reader
+				.read_under_consumer_authority(
+					delivery.deliverable_id,
+					&request.authority,
+					check.route.endpoints.destination(),
+				)
+				.await
+		}
+		None => PilotReadOutcome::Unverifiable {
+			reason: UnverifiableReason::PublicationPending,
+			detail: "The pilot sample has no delivered result yet.".into(),
+		},
+	};
+	let (finding, detail) = finding(request, outcome)?;
+
+	batch::retry!(async {
+		let mut access = Access::begin(&f.store, identity).await?;
+		batch::begin(&mut **access.tx).await?;
+		let result = native::borrowed(async {
+			if !teams::lock_open_root(&mut access, request.root_thread_id).await? {
+				return Ok(PilotVerificationStepResult::Stale);
+			}
+			let Some(mut state) = super::super::saved(&mut access, request.root_thread_id).await?
+			else {
+				return Ok(PilotVerificationStepResult::Stale);
+			};
+			conclude_in(
+				f,
+				&mut access,
+				&mut state,
+				request,
+				&check,
+				&finding,
+				&detail,
+			)
+			.await
+		})
+		.await;
+		let result = batch::finish(&mut **access.tx, result).await;
+		access.finish(result).await
+	})
+	.await
+}
+
+async fn conclude_in(
+	f: &Federation,
+	access: &mut Access,
+	state: &mut Saved,
+	request: &PilotVerificationRequest,
+	check: &PilotCheck,
+	finding: &CheckFinding,
+	detail: &str,
+) -> Result<PilotVerificationStepResult> {
+	let queue = &request.queue_name;
+	let root = request.root_thread_id;
+	let input = PilotGateInput::ConcludeCheck {
+		check: Box::new(check.clone()),
+		finding: finding.clone(),
+	};
+	let events = match decide(state, queue, &input, request.now)? {
+		Ok(events) => events,
+		Err(GateRefusal::Stale | GateRefusal::Closed | GateRefusal::Conflict) => {
+			return Ok(PilotVerificationStepResult::Stale);
+		}
+		Err(refusal) => return Err(refused(refusal)),
+	};
+	if events.is_empty() {
+		// Another reader already recorded this conclusion.
+		return step_result(state, queue, finding, false);
+	}
+	let failure = events.iter().find_map(|event| match event {
+		PilotGateEvent::SampleFailed { reason } => Some(reason.clone()),
+		_ => None,
+	});
+	let mut taint_recorded = false;
+	if let Some(receipt) = events.iter().find_map(|event| match event {
+		PilotGateEvent::ClearanceGranted(receipt) => Some(receipt.clone()),
+		_ => None,
+	}) {
+		bind_receipt_in(access, state, request, check, receipt).await?;
+	} else if let (CheckFinding::Read { observed, .. }, Some(delivery), Some(reason)) =
+		(finding, &check.delivery, &failure)
+	{
+		let tenant = access.identity.tenant.clone();
+		let root_task_id = owning_root_task(access, root).await?;
+		lineage::record_digest_mismatch_taint_in(
+			&mut **access.tx,
+			&tenant,
+			root_task_id,
+			mismatch_source_event_id(check, observed),
+			delivery.deliverable_id,
+			delivery.digest.clone(),
+			observed.clone(),
+			reason,
+			request.now,
+		)
+		.await?;
+		taint_recorded = true;
+	}
+	let key = format!("pilot-check:{queue}:{}:conclude", check.sequence);
+	record_in(&f.store, &mut **access.tx, state, queue, events, key).await?;
+	if taint_recorded && let Some(delivery) = &check.delivery {
+		// The same bytes delivered again must not become a sample.
+		let tainted = PilotGateInput::DeliverableTainted(delivery.deliverable_id);
+		let events = decide(state, queue, &tainted, request.now)?.map_err(refused)?;
+		let key = format!("pilot-check:{queue}:{}:taint", check.sequence);
+		record_in(&f.store, &mut **access.tx, state, queue, events, key).await?;
+	}
+
+	let result = step_result(state, queue, finding, taint_recorded)?;
+	let detail = failure.as_ref().map_or(detail, NonEmptyReason::as_str);
+	let (label, event, attempts) = match &result {
+		PilotVerificationStepResult::Verified { .. } => {
+			(Some("verified"), Some("work_queue.pilot_verified"), 0)
+		}
+		PilotVerificationStepResult::RepairableFailure {
+			attempts,
+			intervention,
+			..
+		} => match intervention {
+			Some(_) => (
+				Some("intervention"),
+				Some("work_queue.pilot_intervention"),
+				*attempts,
+			),
+			None => (Some("repair_required"), None, *attempts),
+		},
+		PilotVerificationStepResult::Unverifiable {
+			intervention: Some(_),
+			..
+		} => (
+			Some("intervention"),
+			Some("work_queue.pilot_intervention"),
+			0,
+		),
+		PilotVerificationStepResult::Unverifiable { .. } | PilotVerificationStepResult::Stale => {
+			(None, None, 0)
+		}
+	};
+	if let Some(label) = label {
+		notify_conductor(
+			&f.store,
+			access.tx.native_mut(),
+			state,
+			root,
+			queue,
+			&check.item_id,
+			label,
+			detail,
+			&format!("c{}", check.sequence),
+		)
+		.await?;
+	}
+	if let Some(event) = event {
+		f.store
+			.event(
+				access.tx.native_mut(),
+				Some(root),
+				event,
+				json!({
+					"queue": queue,
+					"item_id": check.item_id,
+					"deliverable_id": check.delivery.as_ref().map(|d| d.deliverable_id),
+					"config_generation": check.route.config_generation,
+					"attempts": attempts,
+				}),
+			)
+			.await?;
+	}
+	persist_state_in_tx(&mut **access.tx, root, state).await?;
+	Ok(result)
+}
+
+async fn owning_root_task(access: &mut Access, root_thread_id: Uuid) -> Result<Uuid> {
+	lineage::owning_root_task_id_of_thread_in(
+		&mut **access.tx,
+		&access.identity.tenant,
+		root_thread_id,
+	)
+	.await?
+	.ok_or_else(|| Error::NotFound("Owning Root Task not found".into()))
+}
+
+/// Bind the proof to the Delivery it was read through and to the lineage of the
+/// Deliverable, without waiting for a wave manifest.
+async fn bind_receipt_in(
+	access: &mut Access,
+	state: &mut Saved,
+	request: &PilotVerificationRequest,
+	check: &PilotCheck,
+	receipt: ConsumerReceipt,
+) -> Result<()> {
+	let tenant = access.identity.tenant.clone();
+	let root_task_id = owning_root_task(access, request.root_thread_id).await?;
+	if let Some(delivery_ref) = request.delivery_ref {
+		let binding = state
+			.runtime
+			.queues
+			.get_mut(&request.queue_name)
+			.and_then(|queue| {
+				queue.update_progress(&check.item_id, |progress| {
+					progress.deliveries.get_mut(&delivery_ref).map(|delivery| {
+						delivery.bind_consumer_receipt(
+							&request.queue_name,
+							&check.item_id,
+							receipt.clone(),
+						)
+					})
+				})
+			})
+			.flatten()
+			.ok_or_else(|| Error::NotFound("Work Queue Delivery not found".into()))?
+			.map_err(|why| Error::Conflict(why.into()))?;
+		lineage::record_binding_in(&mut **access.tx, &tenant, root_task_id, &binding).await?;
+	}
+	lineage::record_binding_in(
+		&mut **access.tx,
+		&tenant,
+		root_task_id,
+		&DeliverableBinding::ConsumerVerified {
+			receipt: Box::new(receipt),
+		},
+	)
+	.await
+}
+
+/// Report where the gate stands after the conclusion.
+fn step_result(
+	state: &Saved,
+	queue_name: &str,
+	finding: &CheckFinding,
+	taint_recorded: bool,
+) -> Result<PilotVerificationStepResult> {
+	let Some(gate) = gate(state, queue_name)? else {
+		return Ok(PilotVerificationStepResult::Stale);
+	};
+	let verification = gate.verification();
+	let intervention = match &verification {
+		Some(PilotVerificationOutcome::InterventionRequired { reason }) => Some(*reason),
+		_ => None,
+	};
+	Ok(match (verification, finding) {
+		(Some(PilotVerificationOutcome::Verified { receipt }), _) => {
+			PilotVerificationStepResult::Verified { receipt }
+		}
+		(_, CheckFinding::Unverifiable { reason }) => PilotVerificationStepResult::Unverifiable {
+			reason: *reason,
+			deadline_at: gate.unverifiable_window().map(|window| window.deadline_at),
+			intervention,
+		},
+		_ => PilotVerificationStepResult::RepairableFailure {
+			attempts: gate.repair_attempts_used().unwrap_or_default(),
+			taint_recorded,
+			intervention,
+		},
+	})
+}
+
+/// A person waives the Pilot Gate for its current configuration. The person's
+/// access to the Card is read again in the transaction that records the waiver.
 pub async fn waive_pilot_gate(
 	f: &Federation,
 	identity: &SubjectIdentity,
 	root_thread_id: Uuid,
 	queue_name: &str,
-	expected_config_generation: u64,
-	waived_by: &str,
+	expected_epoch: u64,
 	reason: NonEmptyReason,
 ) -> Result<()> {
-	if waived_by.trim().is_empty() {
-		return Err(Error::Invalid("waived_by must not be empty".into()));
-	}
 	batch::retry!(async {
-		let mut access = Access::begin(&f.store, identity).await?;
-		batch::begin(&mut **access.tx).await?;
+		let mut lease = crate::apps::workspaces::access::Lease::begin(
+			&f.store,
+			Actor::Subject(identity.clone()),
+			root_thread_id,
+			"message.create",
+		)
+		.await?;
+		batch::begin(&mut **lease.access_mut().tx).await?;
 		let result = native::borrowed(async {
-			if !teams::lock_open_root(&mut access, root_thread_id).await? {
+			let access = lease.access_mut();
+			crate::apps::identity::services::person::require_person(access).await?;
+			if !teams::lock_open_root(access, root_thread_id).await? {
 				return Err(Error::Conflict("Conducted Card is not open.".into()));
 			}
-			let Some(mut state) = super::super::saved(&mut access, root_thread_id).await? else {
+			let Some(mut state) = super::super::saved(access, root_thread_id).await? else {
 				return Err(Error::NotFound("Conducted Card not found".into()));
 			};
-			let current_gen = state
-				.runtime
-				.queues
-				.get(queue_name)
-				.ok_or_else(|| Error::NotFound("Work Queue not found".into()))?
-				.state
-				.pilot_gate
-				.config_generation;
-			if current_gen != expected_config_generation {
-				return Err(Error::Conflict(
-					"Pilot Gate configuration changed; reload before recording a waiver.".into(),
-				));
-			}
-			state
-				.change_in(
-					&f.store,
-					&mut **access.tx,
-					JournalChange::PilotGateUpdated {
-						queue: queue_name.to_owned(),
-						expected_config_generation,
-						config: None,
-						binding: None,
-						pilot_items: BTreeSet::new(),
-						pilot_verifier_items: BTreeSet::new(),
-						verification: Some(PilotVerificationOutcome::ExplicitWaiver {
-							config_generation: expected_config_generation,
-							waived_by: waived_by.to_owned(),
-							reason: reason.clone(),
-						}),
-					},
-					format!("pilot-waive:{queue_name}:g{expected_config_generation}"),
-				)
-				.await?;
-			sync_queue(&mut state, queue_name)?;
+			let waived_by = access.identity.subject.clone();
+			let input = PilotGateInput::Operator {
+				epoch: expected_epoch,
+				operator: GateOperator {
+					kind: GateOperatorKind::Person,
+					subject: waived_by.clone(),
+					authority_current: true,
+				},
+				exit: PilotExit::Waive {
+					reason: reason.clone(),
+				},
+			};
+			let events = decide(&state, queue_name, &input, Utc::now())?.map_err(refused)?;
+			record_in(
+				&f.store,
+				&mut **access.tx,
+				&mut state,
+				queue_name,
+				events,
+				format!("pilot-waive:{queue_name}:e{expected_epoch}"),
+			)
+			.await?;
 			f.store
 				.event(
 					access.tx.native_mut(),
@@ -804,7 +774,7 @@ pub async fn waive_pilot_gate(
 					"work_queue.pilot_waived",
 					json!({
 						"queue": queue_name,
-						"config_generation": expected_config_generation,
+						"epoch": expected_epoch,
 						"waived_by": waived_by,
 						"reason": reason.as_str(),
 					}),
@@ -812,7 +782,7 @@ pub async fn waive_pilot_gate(
 				.await?;
 			if let Some(conductor) = state.runtime.conductor {
 				let msg = format!(
-					"Work Queue {queue_name:?} Pilot Gate waived for generation {expected_config_generation} by {waived_by}: {}",
+					"Work Queue {queue_name:?} Pilot Gate waived by {waived_by}: {}",
 					reason.as_str()
 				);
 				notify_run_caused(
@@ -820,7 +790,10 @@ pub async fn waive_pilot_gate(
 					access.tx.native_mut(),
 					conductor,
 					&msg,
-					format!("{}wq-pilot-waive:{root_thread_id}:{queue_name}:g{expected_config_generation}", aidash_domain::run_input::TEAM_NOTICE_PREFIX),
+					format!(
+						"{}wq-pilot-waive:{root_thread_id}:{queue_name}:e{expected_epoch}",
+						aidash_domain::run_input::TEAM_NOTICE_PREFIX
+					),
 					state.cause(),
 				)
 				.await?;
@@ -829,8 +802,8 @@ pub async fn waive_pilot_gate(
 			Ok(())
 		})
 		.await;
-		let result = batch::finish(&mut **access.tx, result).await;
-		access.finish(result).await
+		let result = batch::finish(&mut **lease.access_mut().tx, result).await;
+		lease.finish(result).await
 	})
 	.await
 }

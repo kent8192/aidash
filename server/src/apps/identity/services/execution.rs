@@ -70,7 +70,7 @@ pub mod taint {
 }
 
 /// Public Pilot Gate consumer-authority verification and waiver entry points
-/// (ADR 0238 Section 4, #1846, #1849).
+/// (ADR 0253 Section 4, #1846, #1849).
 pub mod pilot {
 	pub use super::conductor::work_queues::pilot::{
 		ConsumerAuthorityReader, DriveConsumerAuthorityReader, PilotReadOutcome,
