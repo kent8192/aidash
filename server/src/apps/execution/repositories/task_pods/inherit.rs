@@ -643,6 +643,21 @@ pub(super) async fn request_stowed(
 	Ok(())
 }
 
+/// Ask, in the caller's transaction, for the tree of the copy `layer`
+/// restores. `None` when that tree is ready or will never be.
+pub(super) async fn request_restored(
+	tx: &mut Transaction,
+	layer: &TaskLayer,
+) -> Result<Option<Uuid>> {
+	let Stowed::Waiting(wait) = stowed(tx, layer).await? else {
+		return Ok(None);
+	};
+	if wait.unrequested {
+		request(tx, layer.id, wait.checkpoint).await?;
+	}
+	Ok(Some(wait.checkpoint))
+}
+
 /// The work files a Stowed Layer's ready tree reads as: the tree's upper laid
 /// over the base the Layer has now, which a Rebase may have replaced since the
 /// capture, with the Layer's uninstalled patch where a restore would install

@@ -624,7 +624,7 @@ async fn place_locked(
 	let mut sizing = None;
 	let mut warm = size;
 	if !has_volume {
-		let target = storage::size(
+		let target = match storage::size(
 			locked,
 			tenant,
 			space,
@@ -632,7 +632,13 @@ async fn place_locked(
 			size.storage_bytes,
 			rows.as_ref().map(|r| &r.layer),
 		)
-		.await?;
+		.await?
+		{
+			storage::Sizing::Volume(target) => target,
+			storage::Sizing::Checkpoint(checkpoint) => {
+				return Ok(Err(PlacementWait::Checkpoint(Some(checkpoint))));
+			}
+		};
 		size.storage_bytes = target.bytes;
 		if let PlacementMode::Tool { .. } = mode {
 			settings.task_capacity = Some(size);

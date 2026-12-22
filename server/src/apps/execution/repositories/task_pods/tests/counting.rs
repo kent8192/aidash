@@ -21,6 +21,8 @@ const PATIENCE: Duration = Duration::from_secs(30);
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in super::super) enum Op {
 	Read,
+	/// A read of this digest.
+	ReadOf(Digest),
 	Write,
 }
 
@@ -31,11 +33,12 @@ pub(in super::super) struct Held {
 	release: Arc<Notify>,
 }
 
-/// A blob store that records every digest read, counts writes, and counts
+/// A blob store that records every digest read or put, counts writes, and counts
 /// calls made while the calling task held a database transaction.
 pub(in super::super) struct Counting {
 	inner: Arc<dyn BlobStore>,
 	reads: Mutex<Vec<Digest>>,
+	puts: Mutex<Vec<Digest>>,
 	writes: AtomicUsize,
 	under_transaction: AtomicUsize,
 	held: Mutex<Option<(Op, Held)>>,
@@ -51,6 +54,11 @@ impl Counting {
 		self.note();
 		self.reads.lock().unwrap().push(digest);
 		self.pause(Op::Read).await;
+		self.pause(Op::ReadOf(digest)).await;
+	}
+	async fn put(&self, digest: Digest) {
+		self.puts.lock().unwrap().push(digest);
+		self.write().await;
 	}
 	async fn write(&self) {
 		self.note();
@@ -80,6 +88,9 @@ impl Counting {
 	pub(in super::super) fn was_read(&self, digest: Digest) -> bool {
 		self.reads.lock().unwrap().contains(&digest)
 	}
+	pub(in super::super) fn was_put(&self, digest: Digest) -> bool {
+		self.puts.lock().unwrap().contains(&digest)
+	}
 	pub(in super::super) fn writes(&self) -> usize {
 		self.writes.load(Ordering::SeqCst)
 	}
@@ -97,7 +108,7 @@ impl BlobStore for Counting {
 		size: u64,
 		input: BlobReader,
 	) -> aidash_application::Result<PutResult> {
-		self.write().await;
+		self.put(digest).await;
 		self.inner.put_if_absent(tenant, digest, size, input).await
 	}
 	async fn get(
@@ -130,7 +141,7 @@ impl BlobStore for Counting {
 		generation: Option<StorageGeneration>,
 		input: BlobReader,
 	) -> aidash_application::Result<PutResult> {
-		self.write().await;
+		self.put(digest).await;
 		self.inner
 			.put_if_absent_at(io, tenant, digest, size, generation, input)
 			.await
@@ -201,6 +212,7 @@ pub(in super::super) async fn counted(store: &Store) -> (Store, Arc<Counting>) {
 	let blobs = Arc::new(Counting {
 		inner: store.capabilities.blob_store().await.unwrap(),
 		reads: Mutex::default(),
+		puts: Mutex::default(),
 		writes: AtomicUsize::new(0),
 		under_transaction: AtomicUsize::new(0),
 		held: Mutex::default(),

@@ -9,7 +9,7 @@
 use super::super::super::{
 	PlacementWait, record_layer_source,
 	tests::{
-		counting::{Counting, counted as counted_store},
+		counting::{Counting, Op, counted as counted_store, unlocked_while_held},
 		place_inheriting,
 	},
 	view,
@@ -202,6 +202,66 @@ async fn children_adopt_a_ready_tree_by_version_id(#[future] database: DatabaseF
 		"no blob is read under a transaction"
 	);
 	assert_eq!(crate::database::provider_io::open(), 0);
+}
+
+/// A second checkpoint whose members are mostly stored already, over a slow
+/// object store (#2101): while its archive is being read nobody holds the
+/// Space, its Layers or its versions, no stored member is uploaded again, and
+/// the tree it publishes reads back complete.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_slow_archive_of_stored_members_locks_nothing_and_uploads_only_what_is_new(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let (_, layer, _) = ready_parent(&rig, &archive(b"stored")).await;
+	let mut bytes = Vec::new();
+	member(&mut bytes, "work/a.txt", b'0', b"stored", "");
+	member(&mut bytes, "work/new.txt", b'0', b"new", "");
+	member(&mut bytes, "home/.profile", b'0', b"export X=1\n", "");
+	let bytes = finish(bytes);
+	let id = save_copy(&rig, layer, &bytes, true).await;
+	request(&rig, layer, id).await;
+	drop_lifecycle_commands(&rig).await;
+	let (store, blobs) = counted(&rig).await;
+	let held = blobs.hold(Op::ReadOf(sha(&bytes)));
+
+	let ran = unlocked_while_held(
+		&rig.store,
+		rig.space,
+		held,
+		async move {
+			let (_stop, stopping) = watch::channel(false);
+			once(&store, FAST, &stopping).await.unwrap()
+		},
+		async {
+			assert!(matches!(tree(&rig, id).await, read::TreeStatus::Pending));
+		},
+	)
+	.await;
+
+	assert!(ran, "the worker ran the command");
+	for stored in [b"stored".as_slice(), b"export X=1\n"] {
+		assert!(!blobs.was_put(sha(stored)), "a stored member is reused");
+	}
+	assert!(blobs.was_put(sha(b"new")), "a new member is uploaded");
+	assert_eq!(blobs.under_transaction(), 0);
+	let published = ready(&rig, id).await;
+	let durable = rig.store.capabilities.blob_store().await.unwrap();
+	let files = read::effective_work(durable.as_ref(), "acme", &published)
+		.await
+		.unwrap();
+	for contents in [b"stored".as_slice(), b"new"] {
+		let digest = sha(contents);
+		assert!(files.values().any(|file| *file == digest));
+		assert_eq!(
+			fold::blob(&rig.store, "acme", digest, 1 << 10)
+				.await
+				.unwrap(),
+			contents
+		);
+	}
 }
 
 /// Participants of one Work Queue item share its input: the first one placed

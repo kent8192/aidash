@@ -7,7 +7,7 @@
 //! tree that is still being built is waited for, and one that never will be
 //! is reported without losing what was saved.
 use super::super::super::{
-	cluster, events,
+	PlacementWait, cluster, events,
 	fold::Files,
 	inspection, new_layer,
 	publication::Draft,
@@ -524,7 +524,9 @@ async fn inspection_a_stowed_read_and_restore_sizing_agree_on_every_kind_of_memb
 }
 
 /// A Stowed Layer comes back on a volume sized for what its ready tree
-/// restores and the patch waiting to be installed, not for its archive.
+/// restores and the patch waiting to be installed, not for its archive. An
+/// archive above the ceiling asks for that tree and waits instead of being
+/// refused.
 #[rstest::rstest]
 #[tokio::test]
 async fn a_stowed_layer_is_placed_for_what_its_tree_and_patch_restore(
@@ -532,7 +534,7 @@ async fn a_stowed_layer_is_placed_for_what_its_tree_and_patch_restore(
 ) {
 	let db = database.await;
 	let rig = Rig::new(&db, None).await;
-	let (task, layer, tree) = stowed_ready(&rig, &home_only()).await;
+	let (task, layer, saved) = stowed(&rig, &home_only(), true).await;
 	let patched = give_patch(&rig, layer).await;
 	// An archive too large for the 20 GiB ceiling, of a tree that is not.
 	let pool = rig.store.pool.fixture_driver();
@@ -542,14 +544,6 @@ async fn a_stowed_layer_is_placed_for_what_its_tree_and_patch_restore(
 		.execute(pool)
 		.await
 		.unwrap();
-	sqlx::query(
-		"UPDATE execution_layer_checkpoints SET restore_uncompressed_bytes = $1 WHERE id = $2",
-	)
-	.bind((4_i64 << 30) - (1 << 20))
-	.bind(tree.checkpoint)
-	.execute(pool)
-	.await
-	.unwrap();
 	sqlx::query("UPDATE core_blobs SET size = $1 WHERE tenant = 'acme' AND digest = $2")
 		.bind(2_i64 << 30)
 		.bind(patched.to_string())
@@ -577,6 +571,22 @@ async fn a_stowed_layer_is_placed_for_what_its_tree_and_patch_restore(
 			"layers": [],
 		}),
 	);
+
+	let outcome = place(&store, &rig, task, &roomy(&rig)).await.unwrap();
+	assert!(
+		matches!(outcome, Err(PlacementWait::Checkpoint(Some(id))) if id == saved),
+		"the archive's size alone refuses nothing"
+	);
+	drain(&rig).await;
+	ready(&rig, saved).await;
+	sqlx::query(
+		"UPDATE execution_layer_checkpoints SET restore_uncompressed_bytes = $1 WHERE id = $2",
+	)
+	.bind((4_i64 << 30) - (1 << 20))
+	.bind(saved)
+	.execute(pool)
+	.await
+	.unwrap();
 
 	let placed = place(&store, &rig, task, &roomy(&rig))
 		.await
