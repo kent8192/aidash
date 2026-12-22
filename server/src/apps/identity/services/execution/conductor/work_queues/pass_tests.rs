@@ -28,6 +28,37 @@ fn run_settlement_test<F: std::future::Future<Output = ()> + 'static>(
 		.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
 
+#[test]
+fn work_queue_evaluation_and_settlement_futures_stay_bounded() {
+	// Keep each async state machine well below the 16 MiB debug worker stack
+	// and 8 MiB macOS main-thread stack (#2126, #2127).
+	const MAX_FUTURE_BYTES: usize = 64 * 1024;
+	fn assert_future_size<'a, Fut: std::future::Future>(
+		name: &str,
+		_: impl FnOnce(&'a Federation, &'a TenancyScope, &'a str) -> Fut,
+	) {
+		let bytes = std::mem::size_of::<Fut>();
+		assert!(
+			bytes <= MAX_FUTURE_BYTES,
+			"{name} future is {bytes} bytes (limit {MAX_FUTURE_BYTES} bytes); box inner phases"
+		);
+	}
+
+	assert_future_size("work_queues::evaluation_pass", |f, _, _| evaluation_pass(f));
+	assert_future_size("work_queues::evaluate_card", |f, _, tenant| {
+		evaluate_card(f, tenant, Uuid::nil(), Utc::now())
+	});
+	assert_future_size("work_queues::card_pass", |f, scope, _| {
+		card_pass(f, scope, Uuid::nil(), Uuid::nil(), None)
+	});
+	assert_future_size("judge::settle_ready_items", |f, scope, _| {
+		judge::settle_ready_items(f, scope, Uuid::nil(), false)
+	});
+	assert_future_size("judge::drive_settlement", |f, scope, _| {
+		judge::drive_settlement(f, scope, Uuid::nil(), false, None)
+	});
+}
+
 async fn queue_card(database: &DatabaseFixture, entries: &[&str]) -> (Store, TenancyScope, Uuid) {
 	database.tenant("acme").await;
 	let store = Store::from_pool(

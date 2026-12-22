@@ -7401,7 +7401,7 @@ async fn dispatch_pending_for_thread_inner(
 	let (Some(root_thread_id), Some(creator_run_id)) = (card_thread, subnode_creator) else {
 		return Ok(());
 	};
-	card_pass(f, scope, root_thread_id, creator_run_id, None).await
+	Box::pin(card_pass(f, scope, root_thread_id, creator_run_id, None)).await
 }
 
 /// Limit only evaluator transactions. Keep external provider calls and
@@ -7449,18 +7449,25 @@ async fn card_pass(
 		Ok(Some((creator, dispatches, pending))) => {
 			async {
 				for (key, delivery) in dispatches {
-					dispatch_node(
+					Box::pin(dispatch_node(
 						f,
 						&creator,
 						root_thread_id,
 						key,
 						delivery,
 						evaluate_at.is_some(),
-					)
+					))
 					.await?;
 				}
 				if pending {
-					admission::fill(f, scope, root_thread_id, creator_run_id, evaluate_at).await?;
+					Box::pin(admission::fill(
+						f,
+						scope,
+						root_thread_id,
+						creator_run_id,
+						evaluate_at,
+					))
+					.await?;
 				}
 				Ok(())
 			}
@@ -7471,13 +7478,14 @@ async fn card_pass(
 		Err(error) if error.has_database_code("55P03") => Err(error),
 		Err(error) => return Err(error),
 	};
-	match admission {
-		Ok(()) => judge::settle_ready_items(f, scope, root_thread_id, evaluate_at.is_some()).await,
-		Err(error) => {
-			judge::drive_settlement(f, scope, root_thread_id, evaluate_at.is_some(), Some(error))
-				.await
-		}
-	}
+	Box::pin(judge::drive_settlement(
+		f,
+		scope,
+		root_thread_id,
+		evaluate_at.is_some(),
+		admission.err(),
+	))
+	.await
 }
 
 async fn subnode_pass_once(
@@ -7779,7 +7787,14 @@ async fn evaluate_card(
 	let Some(creator_run_id) = creator else {
 		return Ok(());
 	};
-	card_pass(f, &scope, root_thread_id, creator_run_id, Some(now)).await
+	Box::pin(card_pass(
+		f,
+		&scope,
+		root_thread_id,
+		creator_run_id,
+		Some(now),
+	))
+	.await
 }
 
 /// Tell the Conductor that a queue entered a Breaker Hold, which items

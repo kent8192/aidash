@@ -451,7 +451,14 @@ pub(crate) async fn settle_ready_items(
 	root_thread_id: Uuid,
 	nonblocking_lock: bool,
 ) -> Result<()> {
-	drive_settlement(f, scope, root_thread_id, nonblocking_lock, None).await
+	Box::pin(drive_settlement(
+		f,
+		scope,
+		root_thread_id,
+		nonblocking_lock,
+		None,
+	))
+	.await
 }
 
 pub(super) async fn drive_settlement(
@@ -475,14 +482,14 @@ pub(super) async fn drive_settlement(
 	for _ in 0..MAX_SETTLE_PASSES {
 		let advanced = super::during_pass(
 			nonblocking_lock,
-			advance_under_lock(
+			Box::pin(advance_under_lock(
 				f,
 				scope,
 				root_thread_id,
 				creator_run_id,
 				nonblocking_lock,
 				&mut pass,
-			),
+			)),
 		)
 		.await;
 		// Keep a busy recipient out of the rest of this activation without
@@ -501,17 +508,29 @@ pub(super) async fn drive_settlement(
 			Ok(None) => {}
 			Ok(Some(candidate)) => {
 				pass.judged.insert(candidate.item_task_id);
-				let outcome = judge_item(f, scope, &candidate, nonblocking_lock).await;
+				let outcome = Box::pin(judge_item(f, scope, &candidate, nonblocking_lock)).await;
 				let release_on_transient = outcome.as_ref().is_err_and(needs_owner);
 				if let Err(error) = super::during_pass(
 					nonblocking_lock,
-					settle_candidate(f, scope, &candidate, outcome, nonblocking_lock),
+					Box::pin(settle_candidate(
+						f,
+						scope,
+						&candidate,
+						outcome,
+						nonblocking_lock,
+					)),
 				)
 				.await
 				{
 					if release_on_transient && is_transient(&error) {
-						release_unpaid_judge_lease(f, scope, &candidate, nonblocking_lock, true)
-							.await;
+						Box::pin(release_unpaid_judge_lease(
+							f,
+							scope,
+							&candidate,
+							nonblocking_lock,
+							true,
+						))
+						.await;
 					}
 					defer_error(&mut deferred, error);
 					continue;
@@ -525,7 +544,12 @@ pub(super) async fn drive_settlement(
 			&& !wake_failed
 			&& let Err(error) = super::during_pass(
 				nonblocking_lock,
-				super::continue_pending(f, scope, root_thread_id, creator_run_id),
+				Box::pin(super::continue_pending(
+					f,
+					scope,
+					root_thread_id,
+					creator_run_id,
+				)),
 			)
 			.await
 		{
@@ -542,7 +566,7 @@ async fn judge_item(
 	candidate: &JudgeCandidate,
 	nonblocking_lock: bool,
 ) -> Result<(Decision, Option<evidence::Snapshot>)> {
-	match evidence::collect(f, scope, candidate, nonblocking_lock).await {
+	match Box::pin(evidence::collect(f, scope, candidate, nonblocking_lock)).await {
 		Err(err) => unavailable(err).map(|d| (d, None)),
 		Ok(snapshot) => {
 			let decision = if let Some(receipt) = &candidate.receipt {
@@ -550,7 +574,7 @@ async fn judge_item(
 			} else if let Some(judgment) = snapshot.refusal() {
 				Ok(Decision::Verdict(judgment))
 			} else if candidate.goal.is_some() {
-				run_item_goal_judge(
+				Box::pin(run_item_goal_judge(
 					f,
 					scope,
 					candidate,
@@ -565,7 +589,7 @@ async fn judge_item(
 							None,
 						)
 					},
-				)
+				))
 				.await
 			} else {
 				Ok(Decision::Verdict(Judgment {
@@ -607,17 +631,26 @@ async fn settle_candidate(
 ) -> Result<()> {
 	match outcome {
 		Ok((decision, snapshot)) => {
-			apply_judgment(
+			Box::pin(apply_judgment(
 				f,
 				scope,
 				candidate,
 				&decision,
 				snapshot.as_ref(),
 				nonblocking_lock,
-			)
+			))
 			.await
 		}
-		Err(cause) => record_judge_failure(f, scope, candidate, cause, nonblocking_lock).await,
+		Err(cause) => {
+			Box::pin(record_judge_failure(
+				f,
+				scope,
+				candidate,
+				cause,
+				nonblocking_lock,
+			))
+			.await
+		}
 	}
 }
 
@@ -888,12 +921,22 @@ async fn advance_under_lock_at(
 				.find(|k| !pass.visited.contains(k))
 			{
 				pass.selected.insert(target.clone());
-				changed =
-					process_item_transition(&mut access, f, &mut state, &creator_run, &target)
-						.await?;
-				pass.wake =
-					process_cross_queue_handoff(&mut access, f, &mut state, &creator_run, target)
-						.await?;
+				changed = Box::pin(process_item_transition(
+					&mut access,
+					f,
+					&mut state,
+					&creator_run,
+					&target,
+				))
+				.await?;
+				pass.wake = Box::pin(process_cross_queue_handoff(
+					&mut access,
+					f,
+					&mut state,
+					&creator_run,
+					target,
+				))
+				.await?;
 			}
 			if !pass.selected.is_empty() {
 				if changed || pass.wake {
@@ -905,7 +948,7 @@ async fn advance_under_lock_at(
 			// receipt into a durable unknown-outcome JudgmentHold before
 			// choosing the next candidate, freeing its slot for siblings while
 			// preserving the no-redispatch fence on that exact generation.
-			if reconcile_expired_started_judge(
+			if Box::pin(reconcile_expired_started_judge(
 				&mut access,
 				f,
 				&mut state,
@@ -913,7 +956,7 @@ async fn advance_under_lock_at(
 				root_thread_id,
 				now,
 				pass,
-			)
+			))
 			.await?
 			{
 				persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
@@ -921,14 +964,14 @@ async fn advance_under_lock_at(
 			}
 			// Reserve a generation under the card lock. A crashed caller cannot keep the
 			// item forever, and a late reply cannot settle a subsequent generation.
-			chosen = next_judge_candidate_at(
+			chosen = Box::pin(next_judge_candidate_at(
 				access.tx.native_mut(),
 				&mut state,
 				creator_run.id,
 				root_thread_id,
 				&pass.judged,
 				now,
-			)
+			))
 			.await?;
 			if let Some(candidate) = &mut chosen
 				&& candidate.receipt.is_none()
@@ -2420,7 +2463,7 @@ async fn record_judge_failure(
 		"judge_failure_record",
 		SETTLE_RETRY,
 		|deadline| {
-			record_judge_failure_once(
+			Box::pin(record_judge_failure_once(
 				f,
 				scope,
 				candidate,
@@ -2430,18 +2473,18 @@ async fn record_judge_failure(
 					deadline,
 					root_locked: &root_locked,
 				},
-			)
+			))
 		},
 	)
 	.await;
 	if result.as_ref().is_err_and(is_transient) {
-		release_unpaid_judge_lease(
+		Box::pin(release_unpaid_judge_lease(
 			f,
 			scope,
 			candidate,
 			nonblocking_lock,
 			root_locked.load(Ordering::Relaxed),
-		)
+		))
 		.await;
 	}
 	result
@@ -2570,7 +2613,7 @@ async fn apply_judgment(
 	let root_locked = AtomicBool::new(false);
 	let result =
 		crate::database::retry::transient_bounded("judge_apply", SETTLE_RETRY, |deadline| {
-			apply_judgment_once(
+			Box::pin(apply_judgment_once(
 				f,
 				scope,
 				candidate,
@@ -2581,17 +2624,17 @@ async fn apply_judgment(
 					deadline,
 					root_locked: &root_locked,
 				},
-			)
+			))
 		})
 		.await;
 	if result.as_ref().is_err_and(is_transient) {
-		release_unpaid_judge_lease(
+		Box::pin(release_unpaid_judge_lease(
 			f,
 			scope,
 			candidate,
 			nonblocking_lock,
 			root_locked.load(Ordering::Relaxed),
-		)
+		))
 		.await;
 	}
 	result
