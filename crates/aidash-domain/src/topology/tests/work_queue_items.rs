@@ -317,13 +317,16 @@ fn an_external_agent_seat_gets_each_ask_apart_and_can_be_asked_again() {
 	);
 }
 
-/// Two seats can pass the same Ask on with the same text. Each text stays with the Run
-/// that wrote it, whoever sends the Ask to the seat, and however often.
-#[test]
-fn one_ask_that_two_runs_pass_on_keeps_both_authors() {
+/// Two seats can pass the same work on with the same text. Each text stays with the Run
+/// that wrote it, whoever sends the work to the seat, and however often.
+#[rstest::rstest]
+#[case::an_ask(Some("req-1"))]
+#[case::a_hand_off(None)]
+fn work_that_two_runs_pass_on_keeps_both_authors(#[case] request: Option<&str>) {
+	let entry = if request.is_some() { "lead" } else { "hub" };
 	let mut doc = flow(
 		&["lead", "hub", "a", "b", "ext"],
-		&["lead"],
+		&[entry],
 		&["lead"],
 		&[("lead", "hub")],
 		&[("hub", "a"), ("hub", "b"), ("a", "ext"), ("b", "ext")],
@@ -337,8 +340,10 @@ fn one_ask_that_two_runs_pass_on_keeps_both_authors() {
 	.unwrap();
 	let mut work = Work::default();
 	work.handoff(&doc, "start").unwrap();
-	work.ask_request(&doc, "lead", "link-0", "hub", "q", "req-1")
-		.unwrap();
+	if let Some(request) = request {
+		work.ask_request(&doc, "lead", "link-0", "hub", "q", request)
+			.unwrap();
+	}
 	let fork = work.pass(&doc, "hub", "look", None, 32).unwrap();
 	assert_eq!(fork.added, 2);
 	work.record_author(fork.added, uuid::Uuid::from_u128(6));
@@ -349,7 +354,7 @@ fn one_ask_that_two_runs_pass_on_keeps_both_authors() {
 	assert!(first.notices.is_empty());
 	let second = work.pass(&doc, "b", "same", None, 32).unwrap();
 	work.record_author(second.added, authors[1]);
-	let messages = second.notices[0].messages.clone();
+	let mut messages = second.notices[0].messages.clone();
 	assert_eq!(messages[0], messages[1]);
 	let named = |parts: Vec<team::NoticePart>| {
 		parts
@@ -357,7 +362,7 @@ fn one_ask_that_two_runs_pass_on_keeps_both_authors() {
 			.map(|part| (part.request, part.author))
 			.collect::<Vec<_>>()
 	};
-	let both = authors.map(|author| (Some("req-1".to_owned()), Some(author)));
+	let both = authors.map(|author| (request.map(str::to_owned), Some(author)));
 	assert_eq!(
 		named(work.split_by_request("ext", messages.clone())),
 		both.clone()
@@ -365,8 +370,21 @@ fn one_ask_that_two_runs_pass_on_keeps_both_authors() {
 	// One message alone does not tell whose it is, so both authors are named.
 	assert_eq!(
 		named(work.split_by_request("ext", messages[..1].to_vec())),
-		both
+		both.clone()
 	);
+	// What the host adds goes with each Ask. For other work it is a part of its own.
+	messages.push("playbook".into());
+	let mut expected = both.to_vec();
+	if request.is_none() {
+		expected.push((None, None));
+	}
+	let parts = work.split_by_request("ext", messages);
+	assert!(
+		parts
+			.last()
+			.is_some_and(|part| part.messages.last().is_some_and(|text| text == "playbook"))
+	);
+	assert_eq!(named(parts), expected);
 	assert_eq!(
 		work.given("ext")
 			.map(|given| given.author)

@@ -222,11 +222,11 @@ pub struct Given<'a> {
 	pub text: &'a str,
 }
 
-/// What one notice brings for one Ask, or for all other work.
+/// What one Run wrote in a notice for one Ask, or for other work.
 #[derive(Debug, PartialEq, Eq)]
 pub struct NoticePart {
 	pub request: Option<String>,
-	/// The Run that wrote the Ask. `None` for other work and for a text of the host.
+	/// The Run that wrote the texts, or `None` when the host did.
 	pub author: Option<uuid::Uuid>,
 	pub messages: Vec<String>,
 }
@@ -1153,60 +1153,59 @@ impl Work {
 		}
 	}
 
-	/// Split what one notice brings to an External Agent seat by the Ask it belongs
-	/// to, so that the host can name the Ask in each delivery's key. The request ID
-	/// and the author come from the held work and never from a header a Participant
-	/// wrote. One Ask can reach the seat on several ways with the same text: each held
-	/// piece makes its own part, so no author is lost.
+	/// Split what one notice brings to an External Agent seat by the Ask it belongs to
+	/// and by the Run that wrote it, so that the host can name the Ask in each
+	/// delivery's key and keep each producer. The request ID and the author come from
+	/// the held work and never from a header a Participant wrote. Two Runs can write
+	/// the same text: each has a part of its own, so no author is lost.
 	/// For every other recipient the notice stays in one part.
 	pub fn split_by_request(&self, seat: &str, messages: Vec<String>) -> Vec<NoticePart> {
 		let given: Vec<_> = self.given(seat).collect();
-		let mut sent = BTreeSet::new();
-		let mut asks = Vec::new();
-		let mut rest = Vec::new();
-		let mut handed_off = false;
+		let mut parts = Vec::<NoticePart>::new();
+		let mut added = Vec::new();
 		for message in messages {
-			let mut asked = false;
-			let mut other = false;
-			for (index, piece) in given.iter().enumerate() {
-				if piece.text != message {
-					continue;
-				}
-				let Some(request) = piece.request else {
-					other = true;
-					continue;
-				};
-				asked = true;
-				if sent.insert(index) {
-					asks.push(NoticePart {
-						request: Some(request.to_owned()),
+			let mut held = false;
+			for piece in given.iter().filter(|piece| piece.text == message) {
+				held = true;
+				let same = parts.iter_mut().find(|part| {
+					part.request.as_deref() == piece.request && part.author == piece.author
+				});
+				match same {
+					Some(part) if part.messages.contains(&message) => {}
+					Some(part) => part.messages.push(message.clone()),
+					None => parts.push(NoticePart {
+						request: piece.request.map(str::to_owned),
 						author: piece.author,
 						messages: vec![message.clone()],
-					});
+					}),
 				}
 			}
-			handed_off |= other;
-			if other || !asked {
-				rest.push(message);
+			if !held {
+				added.push(message);
 			}
 		}
-		let part = |messages| NoticePart {
-			request: None,
-			author: None,
-			messages,
-		};
-		if asks.is_empty() {
-			return vec![part(rest)];
-		}
-		if handed_off {
-			asks.insert(0, part(rest));
-		} else {
+		if !parts.is_empty() && parts.iter().all(|part| part.request.is_some()) {
 			// The host added this to the Asks. Alone it would look like other work.
-			for ask in &mut asks {
-				ask.messages.extend(rest.iter().cloned());
+			for part in &mut parts {
+				part.messages.extend(added.iter().cloned());
 			}
+			return parts;
 		}
-		asks
+		let host = parts
+			.iter()
+			.position(|part| part.request.is_none() && part.author.is_none());
+		if let Some(index) = host {
+			parts[index].messages.extend(added);
+		} else if parts.is_empty() || !added.is_empty() {
+			parts.push(NoticePart {
+				request: None,
+				author: None,
+				messages: added,
+			});
+		}
+		// Other work goes before the Asks.
+		parts.sort_by_key(|part| part.request.is_some());
+		parts
 	}
 
 	pub fn held_requests(&self, holder: &str) -> Vec<HeldRequest> {

@@ -1899,8 +1899,9 @@ pub(super) async fn deliver_queue_notice(
 	Ok(())
 }
 
-/// The notice's parts for an External Agent seat, one for each Ask it brings, with the
-/// key of each part. An Ask that reached the seat from two Runs has two parts.
+/// The notice's parts for an External Agent seat, one for each Ask and each Run that
+/// wrote for it, with the key of each part. Every key is its own, so no part replaces
+/// another one.
 fn by_request(state: &Saved, notice: Notice, key: &str) -> Vec<(String, NoticePart)> {
 	let Notice {
 		recipient,
@@ -2092,8 +2093,20 @@ async fn deliver_local(
 		}),
 		_ => None,
 	};
+	// The host's own words of a Pass need no second copy of the files.
+	let passed = match origin {
+		NoticeOrigin::Exchange(run, ..) => parts
+			.iter()
+			.any(|(_, part)| part.request.is_none() && part.author == Some(run)),
+		_ => false,
+	};
 	for (key, part) in parts {
 		let origin = match origin {
+			NoticeOrigin::Exchange(run, ..)
+				if passed && part.request.is_none() && part.author.is_none() =>
+			{
+				NoticeOrigin::Run(run)
+			}
 			NoticeOrigin::Exchange(run, ..) if own.is_some() && part.request != own => {
 				NoticeOrigin::Run(run)
 			}
@@ -2101,8 +2114,8 @@ async fn deliver_local(
 			NoticeOrigin::Requester(_) if part.request.is_some() => NoticeOrigin::System,
 			origin => origin,
 		};
-		// An Ask can wait at a join until another Run releases it. The Run that wrote
-		// it stays its producer, because the Read Recheck follows the producer's reads
+		// Work can wait at a join until another Run releases it. The Run that wrote it
+		// stays its producer, because the Read Recheck follows the producer's reads
 		// (ADR 0221). The files of an exchange belong to the Run that sent them.
 		let author = part.author.filter(|author| {
 			!matches!(origin, NoticeOrigin::Run(run) | NoticeOrigin::Exchange(run, ..) if run == *author)
@@ -5065,8 +5078,14 @@ mod tests {
 		assert!(content.contains("SHA-256 deadbeef (256 bytes)"));
 	}
 
-	#[test]
-	fn one_ask_that_reaches_an_external_agent_seat_from_two_runs_names_both_authors() {
+	#[rstest::rstest]
+	#[case::an_ask(Some("req-1"), "team-notice:seat-ask:req-1:run:key:0")]
+	#[case::a_hand_off(None, "team-notice:run:key:0")]
+	fn work_that_reaches_an_external_agent_seat_from_two_runs_names_both_authors(
+		#[case] request: Option<&str>,
+		#[case] first: &str,
+	) {
+		let entry = if request.is_some() { "lead" } else { "hub" };
 		let link = |from: &str, to: &str, ask: bool| {
 			let pair = json!([[from, to]]);
 			json!({
@@ -5087,14 +5106,16 @@ mod tests {
 				link("hub", "left", false), link("hub", "right", false),
 				link("left", "ext", false), link("right", "ext", false),
 			],
-			"entry_points": ["lead"], "exit_points": ["lead"], "why_entry_exit": "Test",
+			"entry_points": [entry], "exit_points": ["lead"], "why_entry_exit": "Test",
 		}))
 		.unwrap();
 		let mut saved = make_saved(doc.clone());
 		let work = &mut saved.runtime.work;
 		work.handoff(&doc, "start").unwrap();
-		work.ask_request(&doc, "lead", "lead-hub", "hub", "q", "req-1")
-			.unwrap();
+		if let Some(request) = request {
+			work.ask_request(&doc, "lead", "lead-hub", "hub", "q", request)
+				.unwrap();
+		}
 		work.pass(&doc, "hub", "look", None, 1).unwrap();
 		let authors = [Uuid::from_u128(7), Uuid::from_u128(8)];
 		let mut notices = Vec::new();
@@ -5111,11 +5132,8 @@ mod tests {
 				.map(|(key, part)| (key.as_str(), part.author))
 				.collect::<Vec<_>>(),
 			[
-				("team-notice:seat-ask:req-1:run:key:0", Some(authors[0])),
-				(
-					"team-notice:seat-ask:req-1:run:key:0:copy-1",
-					Some(authors[1])
-				),
+				(first, Some(authors[0])),
+				(format!("{first}:copy-1").as_str(), Some(authors[1])),
 			]
 		);
 	}

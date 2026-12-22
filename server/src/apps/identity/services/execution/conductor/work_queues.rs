@@ -2307,8 +2307,9 @@ async fn deliver_pending_item_work_inner(
 	let doc_json = serde_json::to_string(&pinned_doc)?;
 	let creator_meta = creator_run.metadata();
 	let mut delivered_any = false;
-	// Asks a new Run got with its start. A later notice of this pass may repeat them.
-	let mut started_with = BTreeSet::<String>::new();
+	// Seats whose new Run got every text it holds with its start. A later notice of
+	// this pass may repeat them.
+	let mut started = BTreeSet::<String>::new();
 
 	for notice in pending {
 		let Some(recipient) = notice.recipient.clone() else {
@@ -2357,10 +2358,7 @@ async fn deliver_pending_item_work_inner(
 				.work
 				.split_by_request(&recipient, notice.messages);
 			for part in parts {
-				if part
-					.request
-					.as_ref()
-					.is_some_and(|request| started_with.contains(request))
+				if started.contains(&recipient) && (part.request.is_some() || part.author.is_some())
 				{
 					continue;
 				}
@@ -2466,7 +2464,7 @@ async fn deliver_pending_item_work_inner(
 			Uuid::new_v4().simple()
 		);
 		let part_title = format!("{queue_name}/{item_id}/{recipient}");
-		let (incoming, asks) = if external_seat.is_some() {
+		let (incoming, inputs) = if external_seat.is_some() {
 			seat_start(
 				&state.runtime.queues[queue_name].executions[item_id].work,
 				&recipient,
@@ -2639,11 +2637,11 @@ async fn deliver_pending_item_work_inner(
 		if let Some(run_id) = child_run
 			&& assigned.is_empty()
 		{
-			for StartingAsk {
+			for StartingInput {
 				request,
 				author,
 				text,
-			} in asks
+			} in inputs
 			{
 				let (sender, publisher) =
 					input_author(&mut **access.tx, f, author, creator_run).await?;
@@ -2654,12 +2652,14 @@ async fn deliver_pending_item_work_inner(
 					run_id,
 					&sender,
 					&text,
-					&seat_input_key(queue_name, item_id, &recipient, Some(&request)),
+					&seat_input_key(queue_name, item_id, &recipient, request.as_deref()),
 					Some(publisher),
 					state.cause(),
 				)
 				.await?;
-				started_with.insert(request);
+			}
+			if external_seat.is_some() {
+				started.insert(recipient.clone());
 			}
 			files::flush(
 				&f.store,
@@ -2678,7 +2678,7 @@ async fn deliver_pending_item_work_inner(
 	Ok(delivered_any)
 }
 
-/// The sender and the producer of an item input. The Run that wrote an Ask stays its
+/// The sender and the producer of an item input. The Run that wrote a text stays its
 /// producer however often the host sends it, because the Read Recheck follows the
 /// producer's reads (ADR 0221). The host writes everything else for the creator.
 async fn input_author(
@@ -2722,49 +2722,52 @@ fn seat_input_key(queue: &str, item: &str, recipient: &str, request: Option<&str
 	)
 }
 
-/// An Ask that a new Run of an External Agent seat still has to answer.
+/// A text that a new Run of an External Agent seat gets as an input of its own.
 #[derive(Debug, PartialEq, Eq)]
-struct StartingAsk {
-	request: String,
+struct StartingInput {
+	/// The Ask the seat still has to answer, or `None` for other work.
+	request: Option<String>,
 	/// The Run that wrote `text`, or `None` when the host did.
 	author: Option<Uuid>,
 	text: String,
 }
 
-/// What a new Run of an External Agent seat starts with: the work its Task
-/// describes, and each Ask it still has to answer.
+/// What a new Run of an External Agent seat starts with: the host's words for its
+/// Task, and an input for each Ask and each text that another Run wrote.
 ///
-/// An Ask is an input of its own and never a part of the Task, because every turn
-/// reads the Task. A replacement Run gets again what its predecessor was given.
+/// An Ask is never a part of the Task, because every turn reads the Task. Another
+/// Run's text is not one either, because the Task names no producer whose reads can
+/// be checked (ADR 0221). A replacement Run gets again what its predecessor was given.
 fn seat_start(
 	work: &aidash_domain::topology::team::Work,
 	seat: &str,
 	messages: Vec<String>,
-) -> (String, Vec<StartingAsk>) {
-	let mut incoming: Vec<String> = work
-		.split_by_request(seat, messages)
+) -> (String, Vec<StartingInput>) {
+	let mut incoming: Vec<String> = messages
 		.into_iter()
-		.filter(|part| part.request.is_none())
-		.flat_map(|part| part.messages)
+		.filter(|message| !work.given(seat).any(|given| given.text == message))
 		.collect();
-	let mut asks = Vec::new();
+	let mut inputs = Vec::new();
 	for given in work.given(seat) {
-		match given.request {
-			Some(request) => asks.push(StartingAsk {
-				request: request.to_owned(),
-				author: given.author,
-				text: given.text.to_owned(),
-			}),
-			None if !incoming.iter().any(|message| message == given.text) => {
+		if given.request.is_none() && given.author.is_none() {
+			if !incoming.iter().any(|message| message == given.text) {
 				incoming.push(given.text.to_owned());
 			}
-			None => {}
+			continue;
+		}
+		let input = StartingInput {
+			request: given.request.map(str::to_owned),
+			author: given.author,
+			text: given.text.to_owned(),
+		};
+		if !inputs.contains(&input) {
+			inputs.push(input);
 		}
 	}
 	if incoming.is_empty() {
-		incoming.push("Each request to this seat is an input of its own.".into());
+		incoming.push("The work for this seat arrives as inputs of its own.".into());
 	}
-	(incoming.join("\n\n"), asks)
+	(incoming.join("\n\n"), inputs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9211,8 +9214,8 @@ mod tests {
 		assert!(!incoming.contains("q1"));
 		assert_eq!(
 			asks,
-			[StartingAsk {
-				request: "req-1".into(),
+			[StartingInput {
+				request: Some("req-1".into()),
 				author: Some(author),
 				text: "[request_id: req-1]\nq1".into(),
 			}]
@@ -9222,6 +9225,26 @@ mod tests {
 		assert_eq!(
 			seat_start(&work, "worker", vec![retry.clone()]),
 			(retry, asks)
+		);
+		// Two Runs that passed the same text on are both named, also without an Ask.
+		let mut passed = aidash_domain::topology::team::Work::default();
+		let authors = [Uuid::from_u128(8), Uuid::from_u128(9)];
+		let mut messages = Vec::new();
+		for author in authors {
+			passed.handoff(&doc, "start").unwrap();
+			let pass = passed.pass(&doc, "lead", "same", None, 1).unwrap();
+			passed.record_author(pass.added, author);
+			messages.clone_from(&pass.notices[0].messages);
+		}
+		let (incoming, inputs) = seat_start(&passed, "worker", messages);
+		assert!(!incoming.contains("same"));
+		assert_eq!(
+			inputs,
+			authors.map(|author| StartingInput {
+				request: None,
+				author: Some(author),
+				text: "same".into(),
+			})
 		);
 		assert!(
 			seat_input_key("pages", "p1", "worker", Some("req-1"))
