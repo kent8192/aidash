@@ -1028,7 +1028,6 @@ impl WorkerAuthority {
 			unavailable_thread_search(run.thread_id, spec.is_some())
 		};
 		if reference.is_some() {
-			use aidash_application::ports::semantic::retrieval::SemanticRetrievalSession;
 			let limit = limit.min(8);
 			// The same image query, read under the same rules as the Thread
 			// search, against this agent version's private Reference Documents.
