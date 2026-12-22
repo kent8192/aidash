@@ -1167,6 +1167,138 @@ async fn a_standalone_seat_runs_its_hand_off_over_acp_and_returns_the_answer(
 	);
 }
 
+/// How a person ends a standalone seat that still holds the hand-off.
+#[derive(Clone, Copy, Debug)]
+enum PersonEnds {
+	/// They decline the sign-in of the seat's account.
+	SignIn,
+	/// The connection was lost after the prompt, and they give that turn up.
+	UncertainTurn,
+}
+
+/// Such a seat holds team work, so the Card Writer ends its Run. The person's
+/// decision is what ends the Task, and the prompt is not sent again.
+#[rstest::rstest]
+#[case::declined_sign_in(PersonEnds::SignIn, 0)]
+#[case::reconciled_as_failed(PersonEnds::UncertainTurn, 1)]
+#[tokio::test]
+async fn a_person_ends_a_seat_that_holds_team_work(
+	acp_host: Arc<Mutex<AcpHost>>,
+	#[from(acp_runner)]
+	#[with(acp_host.clone())]
+	_runner: Arc<FakeRunner>,
+	runner_storage: Arc<tempfile::TempDir>,
+	#[from(acp_runtime)]
+	#[with(_runner.clone(), runner_storage.clone())]
+	_runtime: common::RuntimeFuture,
+	#[future(awt)]
+	#[from(common::native_application)]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(), aidash_server::sse::Service::new(Default::default()), Arc::new(|router| router), _runtime.clone())]
+	fixture: common::ApplicationFixture,
+	#[case] ends: PersonEnds,
+	#[case] sent: usize,
+) {
+	const HAND_OFF: &str = "Item ID: report\nSummarize the latest findings.";
+	if let PersonEnds::UncertainTurn = ends {
+		let mut host = acp_host.lock().unwrap();
+		host.signed_in.insert("claude_code".into());
+		host.broken
+			.insert("report".into(), VecDeque::from([Broken::Disconnected]));
+	}
+	let scenario = Scenario::open(&fixture, false, vec![]).await;
+	raise_scratch_limits(&scenario).await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	register_and_approve_external_agent(
+		&scenario.app,
+		&scenario.token,
+		&node,
+		"claude-ext",
+		"claude_code",
+	)
+	.await;
+	let calls = request_topology(
+		&scenario,
+		&standalone_topology(),
+		"Produce the requested report.",
+		HAND_OFF,
+	)
+	.await;
+	let mut plan = RouterPlan::new(&[], &[]);
+	plan.conductor = VecDeque::from(calls);
+	plan.conductor
+		.extend((0..12).map(|_| say("The report is on its way.")));
+	install_router(&scenario, Arc::new(Mutex::new(plan)));
+
+	let asked = || async {
+		match ends {
+			PersonEnds::SignIn => open_sign_ins(&scenario).await.first().map(|(id, _)| *id),
+			PersonEnds::UncertainTurn => open_confirmations(&scenario, RECONCILIATION_PROMPT_KIND)
+				.await
+				.first()
+				.map(|(id, _)| *id),
+		}
+	};
+	let operations = Operations::start(&scenario.runtime);
+	drive_until(&scenario, &acp_host, "the seat asked a person", || async {
+		asked().await.is_some()
+	})
+	.await;
+	let decision = match ends {
+		PersonEnds::SignIn => json!({"done": false}),
+		PersonEnds::UncertainTurn => json!("fail"),
+	};
+	answer(&scenario, asked().await.unwrap(), decision).await;
+
+	let seat: Uuid = query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("agent_id").eq("claude-ext"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+	.await
+	.unwrap();
+	let run = || async {
+		scenario
+			.runtime
+			.store
+			.run(&TEST_FIXTURE, seat)
+			.await
+			.unwrap()
+	};
+	drive_until(&scenario, &acp_host, "the seat's Run ended", || async {
+		run().await.phase().is_terminal()
+	})
+	.await;
+	operations.stop().await;
+
+	let run = run().await;
+	assert_eq!(run.phase(), RunPhase::Failed);
+	assert_eq!(
+		run.causes.ended_by(),
+		Some(aidash_domain::run_state::TerminalKind::CouldNot),
+		"the person's decision ended it, not a failure of the worker: {:?}",
+		run.causes
+	);
+	let settled: i64 = query_scalar(
+		&Query::select()
+			.expr(Expr::cust("count(*)"))
+			.from(Alias::new("events"))
+			.and_where(Expr::col("kind").eq("execution.failed"))
+			.and_where(Expr::cust_with_values(
+				"data->>'run_id' = ? AND data->>'settled_by' = 'card_writer'",
+				[Expr::value(seat.to_string())],
+			))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+	.await
+	.unwrap();
+	assert_eq!(settled, 1, "the Card Writer ended the seat's Run");
+	assert_eq!(acp_host.lock().unwrap().queued_prompts("report"), sent);
+}
+
 /// #1938 through real workers. Every item meets one failure of its account:
 ///
 /// - `p1` loses the connection after its prompt was sent. Only a person can say
