@@ -422,7 +422,7 @@ async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
 				.await
 				.map_err(FrameworkError::from)?
 			{
-				if a.erased_at.is_some() || a.superseded_by.is_some() {
+				if a.erased_at.is_some() || a.cleared_at.is_some() || a.superseded_by.is_some() {
 					continue;
 				}
 				let refs: Sources = a.inherited_provenance.0.into_iter().collect();

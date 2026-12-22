@@ -555,8 +555,15 @@ pub(crate) async fn persist(
 	} else {
 		None
 	};
+	// The index labels a verified document's summary `[Verified]`, so an edit
+	// nobody confirmed must not replace it.
 	let summary = verified_summary
-		.or_else(|| edit.summary.as_deref().and_then(sanitize_summary))
+		.or_else(|| {
+			edit.summary
+				.as_deref()
+				.filter(|_| is_confirmation || doc.verification != "verified")
+				.and_then(sanitize_summary)
+		})
 		.or_else(|| {
 			doc.metadata.0["summary"]
 				.as_str()

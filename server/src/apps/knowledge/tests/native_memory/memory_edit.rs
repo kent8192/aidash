@@ -215,8 +215,25 @@ async fn memory_amend_confirmation_and_source_boundary(
 		modified_index_body.contains("[Verified] Run checks twice"),
 		"INDEX.md should reflect modified Verified wording: {modified_index_body}"
 	);
+	// An edit nobody confirmed cannot put its own summary under [Verified].
+	let unconfirmed = json!({"scope":"tenant","path":"deploy.md","operation":"append_amendment","expected_revision":4,"content":"Rotate logs","summary":"Checks are optional","reason":"audit","idempotency_key":"unconfirmed"});
+	tool.invoke(&ctx, unconfirmed, "unconfirmed").await.unwrap();
+	let index_after_append = read_tool
+		.invoke(
+			&ctx,
+			json!({"scope":"tenant","path":"INDEX.md"}),
+			"read-index-after-append",
+		)
+		.await
+		.unwrap();
+	let appended_index_body = index_after_append["content"].as_str().unwrap_or_default();
+	assert!(
+		appended_index_body.contains("[Verified] Run checks twice")
+			&& !appended_index_body.contains("Checks are optional"),
+		"INDEX.md should keep the confirmed summary: {appended_index_body}"
+	);
 	proposal["proposal"] = json!("clear");
-	proposal["expected_revision"] = json!(4);
+	proposal["expected_revision"] = json!(5);
 	proposal["idempotency_key"] = json!("clear");
 	proposal.as_object_mut().unwrap().remove("content");
 	proposal.as_object_mut().unwrap().remove("applicability");
@@ -234,10 +251,10 @@ async fn memory_amend_confirmation_and_source_boundary(
 		cleared_index_body.contains("deploy.md") && !cleared_index_body.contains("[Verified]"),
 		"INDEX.md should drop [Verified] prefix after clear: {cleared_index_body}"
 	);
-	replace["expected_revision"] = json!(5);
+	replace["expected_revision"] = json!(6);
 	assert_eq!(
 		tool.invoke(&ctx, replace, "after-clear").await.unwrap()["revision"],
-		6
+		7
 	);
 
 	// Wildcard authority still cannot publish what was read in a limited Thread.
@@ -279,7 +296,7 @@ async fn memory_amend_confirmation_and_source_boundary(
 	}
 	// Human confirmation is not a publication bypass, even on an existing path.
 	proposal["proposal"] = json!("promote");
-	proposal["expected_revision"] = json!(6);
+	proposal["expected_revision"] = json!(7);
 	proposal["idempotency_key"] = json!("restricted-confirm");
 	proposal["applicability"] = json!("production");
 	let refused = tool
