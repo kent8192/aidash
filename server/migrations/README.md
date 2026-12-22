@@ -1567,12 +1567,9 @@ privileges and SECURITY DEFINER are outside Reinhardt's typed schema operations.
 Apply before starting the new binary. Old cache entries expire under their
 old keys. Roll the binaries back before dropping the function.
 
-`execution/0310_external_agent_profile_holds` (database-only, after
-`0309_merge_placement_and_cache`) creates `external_agent_profiles`,
+`execution/0323_external_agent_profile_holds` (database-only, after
+`0322_merge_provider_usage`) creates `external_agent_profiles`,
 `external_agent_profile_waits`, and `external_agent_aimd_signals` with Tenant
 foreign keys, check constraints, lookup indexes, and forced Tenant RLS policies
-in SQL assets (ADR 0252). `execution/0311_external_agent_profile_holds_state`
+in SQL assets (ADR 0252). `execution/0324_external_agent_profile_holds_state`
 records the matching ORM state.
-
-`execution/0323_merge_external_agent_profile_holds` joins that branch with
-`0322_merge_provider_usage`. It changes no schema.

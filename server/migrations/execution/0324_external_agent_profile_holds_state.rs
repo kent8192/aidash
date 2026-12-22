@@ -1,11 +1,11 @@
 // reinhardt-migration-source: 1
-// ORM state for 0310_external_agent_profile_holds (ADR 0252).
-// Physical tenant foreign keys, check constraints, indexes, and RLS live in 0310.
+// ORM state for 0323_external_agent_profile_holds (ADR 0252).
+// Physical tenant foreign keys, check constraints, indexes, and RLS live in 0323.
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0311_external_agent_profile_holds_state", "execution")
-		.add_dependency("execution", "0310_external_agent_profile_holds")
+	Migration::new("0324_external_agent_profile_holds_state", "execution")
+		.add_dependency("execution", "0323_external_agent_profile_holds")
 		.state_only(true)
 		.atomic(true)
 		.add_operation(Operation::CreateTable {

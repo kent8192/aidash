@@ -351,11 +351,9 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0304_cache_retention"),
 	("execution", "0309_merge_placement_and_cache"),
 	("execution", "0310_ask_delivery"),
-	("execution", "0310_external_agent_profile_holds"),
 	("execution", "0310_merge_placement_and_journals"),
 	("execution", "0310_merge_task_pod_base_update"),
 	("execution", "0310_run_causes"),
-	("execution", "0311_external_agent_profile_holds_state"),
 	("execution", "0311_run_leases"),
 	("execution", "0312_run_inbox_heads"),
 	("execution", "0313_card_heads"),
@@ -368,7 +366,8 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0320_merge_ask_delivery"),
 	("execution", "0321_merge_context_journals"),
 	("execution", "0322_merge_provider_usage"),
-	("execution", "0323_merge_external_agent_profile_holds"),
+	("execution", "0323_external_agent_profile_holds"),
+	("execution", "0324_external_agent_profile_holds_state"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -639,11 +638,9 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0304_cache_retention"),
 	("execution", "0309_merge_placement_and_cache"),
 	("execution", "0310_ask_delivery"),
-	("execution", "0310_external_agent_profile_holds"),
 	("execution", "0310_merge_placement_and_journals"),
 	("execution", "0310_merge_task_pod_base_update"),
 	("execution", "0310_run_causes"),
-	("execution", "0311_external_agent_profile_holds_state"),
 	("execution", "0311_run_leases"),
 	("execution", "0312_run_inbox_heads"),
 	("execution", "0313_card_heads"),
@@ -656,7 +653,8 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0320_merge_ask_delivery"),
 	("execution", "0321_merge_context_journals"),
 	("execution", "0322_merge_provider_usage"),
-	("execution", "0323_merge_external_agent_profile_holds"),
+	("execution", "0323_external_agent_profile_holds"),
+	("execution", "0324_external_agent_profile_holds_state"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -952,11 +950,9 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0304_cache_retention"),
 	("execution", "0309_merge_placement_and_cache"),
 	("execution", "0310_ask_delivery"),
-	("execution", "0310_external_agent_profile_holds"),
 	("execution", "0310_merge_placement_and_journals"),
 	("execution", "0310_merge_task_pod_base_update"),
 	("execution", "0310_run_causes"),
-	("execution", "0311_external_agent_profile_holds_state"),
 	("execution", "0311_run_leases"),
 	("execution", "0312_run_inbox_heads"),
 	("execution", "0313_card_heads"),
@@ -969,7 +965,8 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0320_merge_ask_delivery"),
 	("execution", "0321_merge_context_journals"),
 	("execution", "0322_merge_provider_usage"),
-	("execution", "0323_merge_external_agent_profile_holds"),
+	("execution", "0323_external_agent_profile_holds"),
+	("execution", "0324_external_agent_profile_holds_state"),
 ];
 
 /// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each
@@ -1182,7 +1179,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	assert_eq!(head("identity"), ["0185_cache_placement"]);
 	assert_eq!(
 		head("execution"),
-		["0323_merge_external_agent_profile_holds"]
+		["0324_external_agent_profile_holds_state"]
 	);
 	assert_eq!(head("knowledge"), ["0082_merge_drive_and_tenant_dreaming"]);
 	assert_eq!(head("workspaces"), ["0153_merge_heartbeats_and_app_data"]);
@@ -2516,14 +2513,14 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0324_policy_probe")
+		.get_migration("execution", "0325_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
 		vec![(
 			"execution".to_owned(),
-			"0323_merge_external_agent_profile_holds".to_owned()
+			"0324_external_agent_profile_holds_state".to_owned()
 		)]
 	);
 	assert!(generated.operations.is_empty());
@@ -2773,11 +2770,9 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_ask_delivery"),
-			("execution", "0310_external_agent_profile_holds"),
 			("execution", "0310_merge_placement_and_journals"),
 			("execution", "0310_merge_task_pod_base_update"),
 			("execution", "0310_run_causes"),
-			("execution", "0311_external_agent_profile_holds_state"),
 			("execution", "0311_run_leases"),
 			("execution", "0312_run_inbox_heads"),
 			("execution", "0313_card_heads"),
@@ -2790,7 +2785,8 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
-			("execution", "0323_merge_external_agent_profile_holds"),
+			("execution", "0323_external_agent_profile_holds"),
+			("execution", "0324_external_agent_profile_holds_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -5096,11 +5092,9 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_ask_delivery"),
-			("execution", "0310_external_agent_profile_holds"),
 			("execution", "0310_merge_placement_and_journals"),
 			("execution", "0310_merge_task_pod_base_update"),
 			("execution", "0310_run_causes"),
-			("execution", "0311_external_agent_profile_holds_state"),
 			("execution", "0311_run_leases"),
 			("execution", "0312_run_inbox_heads"),
 			("execution", "0313_card_heads"),
@@ -5113,7 +5107,8 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
-			("execution", "0323_merge_external_agent_profile_holds"),
+			("execution", "0323_external_agent_profile_holds"),
+			("execution", "0324_external_agent_profile_holds_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8505,11 +8500,9 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_ask_delivery"),
-			("execution", "0310_external_agent_profile_holds"),
 			("execution", "0310_merge_placement_and_journals"),
 			("execution", "0310_merge_task_pod_base_update"),
 			("execution", "0310_run_causes"),
-			("execution", "0311_external_agent_profile_holds_state"),
 			("execution", "0311_run_leases"),
 			("execution", "0312_run_inbox_heads"),
 			("execution", "0313_card_heads"),
@@ -8522,7 +8515,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
-			("execution", "0323_merge_external_agent_profile_holds"),
+			("execution", "0323_external_agent_profile_holds"),
+			("execution", "0324_external_agent_profile_holds_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8792,11 +8786,9 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_ask_delivery"),
-			("execution", "0310_external_agent_profile_holds"),
 			("execution", "0310_merge_placement_and_journals"),
 			("execution", "0310_merge_task_pod_base_update"),
 			("execution", "0310_run_causes"),
-			("execution", "0311_external_agent_profile_holds_state"),
 			("execution", "0311_run_leases"),
 			("execution", "0312_run_inbox_heads"),
 			("execution", "0313_card_heads"),
@@ -8809,7 +8801,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
-			("execution", "0323_merge_external_agent_profile_holds"),
+			("execution", "0323_external_agent_profile_holds"),
+			("execution", "0324_external_agent_profile_holds_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -9087,11 +9080,9 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_ask_delivery"),
-			("execution", "0310_external_agent_profile_holds"),
 			("execution", "0310_merge_placement_and_journals"),
 			("execution", "0310_merge_task_pod_base_update"),
 			("execution", "0310_run_causes"),
-			("execution", "0311_external_agent_profile_holds_state"),
 			("execution", "0311_run_leases"),
 			("execution", "0312_run_inbox_heads"),
 			("execution", "0313_card_heads"),
@@ -9104,7 +9095,8 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
-			("execution", "0323_merge_external_agent_profile_holds"),
+			("execution", "0323_external_agent_profile_holds"),
+			("execution", "0324_external_agent_profile_holds_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -9852,11 +9844,9 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_ask_delivery"),
-			("execution", "0310_external_agent_profile_holds"),
 			("execution", "0310_merge_placement_and_journals"),
 			("execution", "0310_merge_task_pod_base_update"),
 			("execution", "0310_run_causes"),
-			("execution", "0311_external_agent_profile_holds_state"),
 			("execution", "0311_run_leases"),
 			("execution", "0312_run_inbox_heads"),
 			("execution", "0313_card_heads"),
@@ -9869,7 +9859,8 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
-			("execution", "0323_merge_external_agent_profile_holds"),
+			("execution", "0323_external_agent_profile_holds"),
+			("execution", "0324_external_agent_profile_holds_state"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -10047,11 +10038,9 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_ask_delivery"),
-			("execution", "0310_external_agent_profile_holds"),
 			("execution", "0310_merge_placement_and_journals"),
 			("execution", "0310_merge_task_pod_base_update"),
 			("execution", "0310_run_causes"),
-			("execution", "0311_external_agent_profile_holds_state"),
 			("execution", "0311_run_leases"),
 			("execution", "0312_run_inbox_heads"),
 			("execution", "0313_card_heads"),
@@ -10064,7 +10053,8 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
-			("execution", "0323_merge_external_agent_profile_holds"),
+			("execution", "0323_external_agent_profile_holds"),
+			("execution", "0324_external_agent_profile_holds_state"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -10219,11 +10209,9 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_ask_delivery"),
-			("execution", "0310_external_agent_profile_holds"),
 			("execution", "0310_merge_placement_and_journals"),
 			("execution", "0310_merge_task_pod_base_update"),
 			("execution", "0310_run_causes"),
-			("execution", "0311_external_agent_profile_holds_state"),
 			("execution", "0311_run_leases"),
 			("execution", "0312_run_inbox_heads"),
 			("execution", "0313_card_heads"),
@@ -10236,7 +10224,8 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
-			("execution", "0323_merge_external_agent_profile_holds"),
+			("execution", "0323_external_agent_profile_holds"),
+			("execution", "0324_external_agent_profile_holds_state"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -10391,11 +10380,9 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_ask_delivery"),
-			("execution", "0310_external_agent_profile_holds"),
 			("execution", "0310_merge_placement_and_journals"),
 			("execution", "0310_merge_task_pod_base_update"),
 			("execution", "0310_run_causes"),
-			("execution", "0311_external_agent_profile_holds_state"),
 			("execution", "0311_run_leases"),
 			("execution", "0312_run_inbox_heads"),
 			("execution", "0313_card_heads"),
@@ -10408,7 +10395,8 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
-			("execution", "0323_merge_external_agent_profile_holds"),
+			("execution", "0323_external_agent_profile_holds"),
+			("execution", "0324_external_agent_profile_holds_state"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -10675,11 +10663,9 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_ask_delivery"),
-			("execution", "0310_external_agent_profile_holds"),
 			("execution", "0310_merge_placement_and_journals"),
 			("execution", "0310_merge_task_pod_base_update"),
 			("execution", "0310_run_causes"),
-			("execution", "0311_external_agent_profile_holds_state"),
 			("execution", "0311_run_leases"),
 			("execution", "0312_run_inbox_heads"),
 			("execution", "0313_card_heads"),
@@ -10692,7 +10678,8 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
-			("execution", "0323_merge_external_agent_profile_holds"),
+			("execution", "0323_external_agent_profile_holds"),
+			("execution", "0324_external_agent_profile_holds_state"),
 		])
 		.await;
 
@@ -10874,11 +10861,9 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_ask_delivery"),
-			("execution", "0310_external_agent_profile_holds"),
 			("execution", "0310_merge_placement_and_journals"),
 			("execution", "0310_merge_task_pod_base_update"),
 			("execution", "0310_run_causes"),
-			("execution", "0311_external_agent_profile_holds_state"),
 			("execution", "0311_run_leases"),
 			("execution", "0312_run_inbox_heads"),
 			("execution", "0313_card_heads"),
@@ -10891,7 +10876,8 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
-			("execution", "0323_merge_external_agent_profile_holds"),
+			("execution", "0323_external_agent_profile_holds"),
+			("execution", "0324_external_agent_profile_holds_state"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -11611,11 +11597,9 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_ask_delivery"),
-			("execution", "0310_external_agent_profile_holds"),
 			("execution", "0310_merge_placement_and_journals"),
 			("execution", "0310_merge_task_pod_base_update"),
 			("execution", "0310_run_causes"),
-			("execution", "0311_external_agent_profile_holds_state"),
 			("execution", "0311_run_leases"),
 			("execution", "0312_run_inbox_heads"),
 			("execution", "0313_card_heads"),
@@ -11628,7 +11612,8 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0320_merge_ask_delivery"),
 			("execution", "0321_merge_context_journals"),
 			("execution", "0322_merge_provider_usage"),
-			("execution", "0323_merge_external_agent_profile_holds"),
+			("execution", "0323_external_agent_profile_holds"),
+			("execution", "0324_external_agent_profile_holds_state"),
 		])
 		.await;
 	let tenant = "call-owner";
@@ -13813,6 +13798,22 @@ async fn run_leases_carry_over_lease_clocks_and_reverse(
 		.rollback_migrations(&[migration_in(
 			&history,
 			"execution",
+			"0324_external_agent_profile_holds_state",
+		)])
+		.await
+		.unwrap();
+	executor
+		.rollback_migrations(&[migration_in(
+			&history,
+			"execution",
+			"0323_external_agent_profile_holds",
+		)])
+		.await
+		.unwrap();
+	executor
+		.rollback_migrations(&[migration_in(
+			&history,
+			"execution",
 			"0322_merge_provider_usage",
 		)])
 		.await
@@ -14071,6 +14072,22 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
 		.with_migration_history(history.clone());
 	// Reverse the merge and Card Writer migrations before the trigger locks.
+	executor
+		.rollback_migrations(&[migration_in(
+			&history,
+			"execution",
+			"0324_external_agent_profile_holds_state",
+		)])
+		.await
+		.unwrap();
+	executor
+		.rollback_migrations(&[migration_in(
+			&history,
+			"execution",
+			"0323_external_agent_profile_holds",
+		)])
+		.await
+		.unwrap();
 	executor
 		.rollback_migrations(&[migration_in(
 			&history,
