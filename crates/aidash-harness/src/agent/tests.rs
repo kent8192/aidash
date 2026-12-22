@@ -126,6 +126,8 @@ struct State {
 	/// The Task Plan activity the store reports for a Conductor Run.
 	held_work_revision: Mutex<Option<u64>>,
 	plan_activity: Mutex<Option<aidash_application::ports::execution::PlanActivity>>,
+	/// What the Home says has settled in the Conductor's Task Plan.
+	plan_wake: Mutex<Option<aidash_application::ports::execution::PlanActivity>>,
 	/// How many older events the store left out of `workspace_events`.
 	events_dropped: AtomicU64,
 	owned_tasks_pending: AtomicBool,
@@ -969,6 +971,11 @@ impl ExecutionHome for Backend {
 	}
 	async fn node_handoff_origin(&self) -> Result<Option<NodeHandoffOrigin>> {
 		Ok(self.0.node_handoff_origin.clone())
+	}
+	async fn plan_wake(
+		&self,
+	) -> Result<Option<aidash_application::ports::execution::PlanActivity>> {
+		Ok(self.0.plan_wake.lock().unwrap().clone())
 	}
 	async fn task(&self) -> Result<Task> {
 		self.record("home.task");
@@ -1953,6 +1960,7 @@ fn fixture() -> Fixture {
 		workspace_events: Mutex::new(vec![]),
 		held_work_revision: Mutex::new(None),
 		plan_activity: Mutex::new(None),
+		plan_wake: Mutex::new(None),
 		events_dropped: AtomicU64::new(0),
 		owned_tasks_pending: AtomicBool::new(false),
 		token,
@@ -2148,6 +2156,45 @@ async fn refused_tool_call_is_a_model_correctable_result(fixture: Fixture) {
 	assert_eq!(
 		result,
 		json!({"error":"member needs a tool outside the allowance"})
+	);
+}
+
+/// A moved Task Pod and a recipient without room are the model's to answer: the
+/// call ends with its reason instead of ending the Run with the call open.
+#[rstest]
+#[case::moved_pod("file_search", Error::StaleTaskPodRead, "STALE_TASK_POD_READ")]
+#[case::full_recipient(
+	"thread_send",
+	Error::RecipientInputLimit("the recipient has no room".into()),
+	"the recipient has no room"
+)]
+#[tokio::test]
+async fn a_typed_refusal_before_the_effect_ends_the_call_and_not_the_run(
+	fixture: Fixture,
+	#[case] name: &str,
+	#[case] error: Error,
+	#[case] reason: &str,
+) {
+	let result = Executor::tool_delivery_result(
+		&fixture.backend,
+		&fixture.run,
+		Uuid::nil(),
+		"typed-refusal",
+		DeliveredTool {
+			name,
+			arguments: &Value::Null,
+			index: 0,
+			replay_safe: true,
+		},
+		(Err(error), None),
+	)
+	.await
+	.unwrap();
+	assert!(
+		result["error"]
+			.as_str()
+			.is_some_and(|text| text.contains(reason)),
+		"{result}"
 	);
 }
 
@@ -6891,6 +6938,113 @@ async fn a_completion_refused_for_children_sleeps_only_as_long_as_something_can_
 	assert!(*wake_at <= chrono::Utc::now() + chrono::Duration::seconds(seconds));
 }
 
+/// A wake says what has settled under the names `task_plan_read` gives it (ADR
+/// 0253 Section 5.6).
+#[rstest]
+#[tokio::test]
+async fn a_wake_carries_what_has_settled_in_the_plan(mut fixture: Fixture) {
+	use aidash_application::ports::execution::{PlanFailure, PlanSettlement};
+	use aidash_domain::settlement::{
+		BoundaryFailure, DeliverableCounts, ForbiddenReason, RetryClass, RunnerFailureCode,
+		WorkRollupSnapshot,
+	};
+
+	let wait = Scripted::new(
+		ToolSpec {
+			name: "workspace_wait".into(),
+			description: "Wait".into(),
+			parameters: json!({"type":"object"}),
+		},
+		"workspace_wait",
+	);
+	*wait.outputs.lock().unwrap() = [json!({"wait_seconds":300})].into();
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.custom.insert("workspace_wait".into(), wait);
+	state.workspace_events.lock().unwrap().push(ThreadEvent {
+		thread_id: None,
+		completion_message_id: None,
+		generation: 42,
+		task_id: Uuid::new_v4(),
+		status: "FAILED".into(),
+		outcome: None,
+		outcome_reason: None,
+		duty_event: None,
+	});
+	// Another read of the plan, as it was a moment earlier. The wake never mixes
+	// it with the counts.
+	*state.plan_activity.lock().unwrap() = Some(plan_activity(vec![], vec!["earlier"]));
+	let (disk, denied, thread) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+	let failures = vec![
+		PlanFailure::new(
+			disk,
+			thread,
+			&BoundaryFailure::Runner(RunnerFailureCode::DiskFull),
+			RetryClass::RequiresHuman,
+		),
+		PlanFailure::new(
+			denied,
+			thread,
+			&BoundaryFailure::Authority(ForbiddenReason::ReadRecheckFailed),
+			RetryClass::RequiresHuman,
+		),
+	];
+	// The Run on this Node knows the origin, the code and the Thread. A hidden
+	// reason stays hidden from it too (ADR 0120).
+	let cause = failures[0].cause();
+	assert_eq!(
+		cause.same_node_failure(),
+		Some(&BoundaryFailure::Runner(RunnerFailureCode::DiskFull))
+	);
+	assert_eq!(failures[0].retry_class(), RetryClass::RequiresHuman);
+	assert_eq!(cause.subject_thread_id(), Some(thread));
+	assert_eq!(failures[1].cause().same_node_failure(), None);
+	let mut wake = plan_activity(vec![], vec!["now"]);
+	wake.settlement = Some(PlanSettlement {
+		rollup: WorkRollupSnapshot {
+			total: 3,
+			failed: 1,
+			..Default::default()
+		},
+		deliverables: DeliverableCounts {
+			produced: 2,
+			tainted: 1,
+		},
+		failures,
+		failures_omitted: 0,
+	});
+	*state.plan_wake.lock().unwrap() = Some(wake);
+	respond(
+		&mut fixture.run,
+		vec![call("call-1", "workspace_wait", json!({}))],
+	);
+	for _ in 0..3 {
+		advance_sources(&mut fixture).await.unwrap();
+	}
+	let plan = fixture
+		.run
+		.context
+		.events()
+		.find_map(|event| match event {
+			ContextEvent::Tool { result, .. } if result["reason"] == "thread_event" => {
+				Some(result["task_plan"].clone())
+			}
+			_ => None,
+		})
+		.expect("the wake result");
+	assert_eq!(plan["settlement_rollup"]["total"], 3);
+	assert_eq!(plan["settlement_rollup"]["failed"], 1);
+	assert_eq!(plan["deliverables"], json!({"produced":2,"tainted":1}));
+	assert_eq!(plan["not_started"], json!(["now"]));
+	// The model gets the public code and nothing else of a failure.
+	assert_eq!(
+		plan["failed_tasks"],
+		json!([
+			{"task_id":disk,"thread_id":thread,"public_code":"runner.disk_full"},
+			{"task_id":denied,"thread_id":thread,"public_code":"authority.denied"},
+		])
+	);
+}
+
 #[rstest]
 #[tokio::test]
 async fn a_wake_says_how_many_older_changes_it_left_out(mut fixture: Fixture) {
@@ -10055,6 +10209,7 @@ fn plan_activity(
 		wait_tasks,
 		not_started: not_started.into_iter().map(str::to_owned).collect(),
 		tasks: vec![],
+		settlement: None,
 	}
 }
 

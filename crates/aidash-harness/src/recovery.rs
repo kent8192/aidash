@@ -1,6 +1,9 @@
 //! Durable worker recovery. Retrying an outbox never repeats a failed tool.
 use aidash_application::{
-	Result, authorization::refusal_note, ports::ExecutionRecoveryStore, recovery::ExecutionFailure,
+	Result,
+	authorization::refusal_note,
+	ports::ExecutionRecoveryStore,
+	recovery::{ExecutionFailure, StepFailure},
 };
 use aidash_domain::run_state::{
 	OutageCadence, OutageTracking, SEMANTIC_CONTEXT_OUTAGE, TerminalCause, TerminalKind,
@@ -169,9 +172,10 @@ fn stage(run: &Run) -> String {
 pub async fn recover(
 	store: &dyn ExecutionRecoveryStore,
 	token: Uuid,
-	failure: ExecutionFailure,
+	failure: impl Into<StepFailure>,
 	now: DateTime<Utc>,
 ) -> Result<bool> {
+	let StepFailure { failure, boundary } = failure.into();
 	let Some(mut current) = store.leased_run(token).await? else {
 		return Ok(false);
 	};
@@ -812,7 +816,7 @@ pub async fn recover(
 		}));
 		current.causes.end(match ending {
 			TerminalKind::Cancelled => TerminalCause::new(ending),
-			_ => TerminalCause::failed(ending, failure.message()),
+			_ => TerminalCause::failed(ending, failure.message()).from_boundary(boundary),
 		});
 		current
 			.causes

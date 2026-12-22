@@ -532,6 +532,48 @@ async fn unacknowledged_terminal_delivery_remains_durable(
 		[Write::Save("execution.failure_pending".into())]
 	);
 }
+/// The boundary an adapter named survives into the Run's cause, where its
+/// settlement reads it (ADR 0253).
+#[rstest]
+#[tokio::test]
+async fn a_typed_boundary_ends_the_run_with_that_boundary(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	use aidash_domain::settlement::{BoundaryFailure, PlacementFailureCode};
+	let boundary = BoundaryFailure::Placement(PlacementFailureCode::StaleGeneration);
+	let retry = recover(
+		&repository,
+		repository.token,
+		ExecutionFailure::Boundary {
+			failure: boundary.clone(),
+			message: "the Task Pod moved".into(),
+		},
+		now,
+	)
+	.await
+	.unwrap();
+	assert!(!retry);
+	let run = repository.run.lock().unwrap();
+	let run = run.as_ref().unwrap();
+	assert!(run.state.failure_delivery());
+	assert_eq!(
+		run.causes.ended_by(),
+		Some(aidash_domain::run_state::TerminalKind::HarnessFailure)
+	);
+	assert_eq!(
+		run.causes
+			.terminal_cause
+			.as_ref()
+			.and_then(|cause| cause.failure.as_ref()),
+		Some(&boundary)
+	);
+	assert_eq!(
+		*repository.writes.lock().unwrap(),
+		[Write::Save("execution.failure_pending".into())]
+	);
+}
+
 #[rstest]
 #[tokio::test]
 async fn a_new_lease_owner_prevents_any_recovery_write(repository: Repository, now: DateTime<Utc>) {

@@ -230,6 +230,7 @@ impl Fixture {
 				run_id: None,
 				operation_id: None,
 				task_id: None,
+				sources: None,
 			},
 		)
 		.await;

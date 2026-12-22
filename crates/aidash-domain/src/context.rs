@@ -226,6 +226,14 @@ pub struct Context {
 	pub completion_attempt: u32,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub goal_resume_message: Option<uuid::Uuid>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub goal_resume_settlement: Option<uuid::Uuid>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub goal_resume_operation: Option<uuid::Uuid>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	/// What this Node froze about the current attempt before it told the Home.
+	/// Only the row's value counts; a worker may hold an older one.
+	pub final_settlement: Option<Box<crate::federation::execution::settlement::FrozenSettlement>>,
 	/// The plugin tools the Run pinned at its first step (ADR 0073). `None` means not pinned yet;
 	/// a Run without Agent Plugins never sets it.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -330,6 +338,12 @@ struct StoredContext {
 	completion_attempt: u32,
 	#[serde(default)]
 	goal_resume_message: Option<uuid::Uuid>,
+	#[serde(default)]
+	goal_resume_settlement: Option<uuid::Uuid>,
+	#[serde(default)]
+	goal_resume_operation: Option<uuid::Uuid>,
+	#[serde(default)]
+	final_settlement: Option<Box<crate::federation::execution::settlement::FrozenSettlement>>,
 	#[serde(default)]
 	plugin_tools: Option<crate::agent_plugin::PluginTools>,
 	#[serde(default)]
@@ -478,6 +492,9 @@ impl<'de> Deserialize<'de> for Context {
 			final_completion: stored.final_completion,
 			completion_attempt: stored.completion_attempt,
 			goal_resume_message: stored.goal_resume_message,
+			goal_resume_settlement: stored.goal_resume_settlement,
+			goal_resume_operation: stored.goal_resume_operation,
+			final_settlement: stored.final_settlement,
 			plugin_tools: stored.plugin_tools,
 			standing_instructions: stored.standing_instructions,
 			role_prompt: stored.role_prompt,

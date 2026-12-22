@@ -7,6 +7,7 @@ use crate::apps::execution::{models::RunInput, repositories::goal_evidence};
 use aidash_domain::{
 	goal::{Judgment, Verdict},
 	registry::rules::digest,
+	settlement::Sha256Digest,
 	topology::EvidenceRequirement as Requirement,
 };
 use aidash_domain::{
@@ -59,6 +60,13 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
+	/// Digest of what the judge was shown.
+	pub fn digest(&self) -> Sha256Digest {
+		Sha256Digest::of(&[
+			self.data.to_string().as_bytes(),
+			self.history.to_string().as_bytes(),
+		])
+	}
 	pub fn refusal(&self) -> Option<Judgment> {
 		(!self.failures.is_empty()).then(|| Judgment {
 			verdict: Verdict::NotYet,
@@ -414,9 +422,8 @@ pub(super) async fn assemble(
 			Ok(storage::Check::Stale) => {
 				return Err(Error::Conflict(STALE_MANIFEST.into()));
 			}
-			Ok(storage::Check::Unavailable) | Err(Error::Forbidden | Error::NotFound(_)) => {
-				packet.omitted += 1
-			}
+			Ok(storage::Check::Unavailable)
+			| Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => packet.omitted += 1,
 			Err(e) => return Err(e),
 		}
 	}

@@ -51,6 +51,12 @@ existing task plan read contract. Reinhardt has no typed operation for
 PostgreSQL function bodies. The reverse migration checks every Tenant and
 refuses to remove the validator while any registered tool uses the operation.
 
+For #2075 (ADR 0253), `registry/0133_conductor_decision_tools` extends the same
+validator after `registry/0132_accepted_inputs_query_policy` to admit
+the Conductor's `taint_confirm`, `taint_waive` and `pilot_decide`. Reinhardt has
+no typed operation for PostgreSQL function bodies. The reverse migration checks
+every Tenant and refuses while any registered tool uses one of them.
+
 `execution/0310_merge_placement_and_journals` joins the placement and cache
 history with Context Journals. `knowledge/0082_merge_drive_and_tenant_dreaming`
 joins Drive index staging with Tenant Dreaming. Both preserve the migration
@@ -1566,6 +1572,35 @@ Tenant-scoped placement digest for ADR 0116 cache keys. PostgreSQL function
 privileges and SECURITY DEFINER are outside Reinhardt's typed schema operations.
 Apply before starting the new binary. Old cache entries expire under their
 old keys. Roll the binaries back before dropping the function.
+
+`execution/0323_task_settlements` (after `execution/0322_merge_provider_usage`)
+creates `execution_task_settlements` and
+`execution_external_effect_acknowledgements` (ADR 0253, #2075). Both are keyed
+by Tenant first, because one database can hold the Home and the executing side
+of a Run in different Tenants. Checks tie each subject to its identifiers and
+its dispositions. It also adds the nullable `space_ancestor_seq` to
+`execution_task_layers`, which records the Folds that the Space Base of a layer
+rests on. `workspaces/0154_task_abandoned_by_run` records which Run and
+which attempt gave a child Task up. `workspaces/0155_deliverable_lineage_taint`
+(after both) creates `workspace_deliverable_lineage_events`, adds the nullable
+`deliverable_id` to `channel_attachments`, which names the Deliverable an
+attachment is a copy of, and lets a Task name the deliverable of a closed Root
+that it corrects. The raw SQL of 0323 and 0155
+covers only what Reinhardt has no typed operation for: forced row-level
+security, Tenant policies, identity and expression indexes, partial and
+descending indexes, and `CURRENT_TIMESTAMP` defaults. There is no backfill: a
+Task that failed before 0323 has no settlement and cannot be resumed (ADR 0253
+Section 1). This is an intentional breaking change before the first deployment.
+Reversal drops the recorded settlements. Reversing 0155 is refused with
+SQLSTATE `55000` while a Task corrects a closed Root or a confirmed Deliverable
+Taint exists, because the older schema has no place for either. That guard is a
+read-only block that runs before any DDL, which Reinhardt cannot express.
+
+`identity/0186_remote_execution_resume` (after `identity/0185_cache_placement`)
+adds the nullable `resume` column to `authorization_remote_execution` (ADR 0253
+Section 5). The Home keeps the last resume it sent for a grant there, so it can
+send the same one again or end the Task as it was when the Node refuses.
+Reversal drops it, and a resume whose answer was lost can no longer be repeated.
 
 `registry/0132_accepted_inputs_query_policy` replaces
 `public.aidash_source_declaration_is_valid(jsonb,text)` so a Context Source

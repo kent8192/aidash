@@ -368,9 +368,9 @@ impl application::Scope for Scope<'_> {
 		authorize_live(self.access, live.run_id)
 			.await
 			.map_err(|error| match error {
-				NativeError::Forbidden | NativeError::NotFound(_) => {
-					NativeError::NotFound("live preview unavailable".into())
-				}
+				NativeError::Forbidden
+				| NativeError::ForbiddenBecause(_)
+				| NativeError::NotFound(_) => NativeError::NotFound("live preview unavailable".into()),
 				error => error,
 			})?;
 		let preview = match preview_of_live(self.access, id).await? {
@@ -857,7 +857,7 @@ impl Gateway {
 	) -> NativeResult<Option<application::Proxy>> {
 		let resolved = match self.resolve(host).await {
 			Ok(resolved) => resolved,
-			Err(NativeError::Forbidden) => return Ok(None),
+			Err(NativeError::Forbidden | NativeError::ForbiddenBecause(_)) => return Ok(None),
 			Err(error) => return Err(error),
 		};
 		if resolved.kind == aidash_domain::preview::HANDOVER_KIND {
@@ -967,6 +967,7 @@ impl Gateway {
 				Ok(()) => {}
 				Err(
 					error @ (NativeError::Forbidden
+					| NativeError::ForbiddenBecause(_)
 					| NativeError::Unauthorized
 					| NativeError::CredentialUnauthorized(_)
 					| NativeError::CredentialForbidden(_)

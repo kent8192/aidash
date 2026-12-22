@@ -1,5 +1,7 @@
 //! Tenant-scoped Drive manifests. Mutations hold the Drive row through commit.
-use crate::{Error, Result, authorization::access::Access};
+use crate::{
+	Error, Result, apps::workspaces::repositories::lineage, authorization::access::Access,
+};
 use aidash_application::drive::{Change, PathState};
 use aidash_domain::{
 	drive::{self, Authority, File, PublishBase, Version, VersionRef},
@@ -289,6 +291,21 @@ pub(super) async fn find_file(
 	Ok(Some(entry))
 }
 
+/// Authorize reading a specific Drive file under the caller's live `Access`
+/// scope and return its content digest without holding a DB transaction across
+/// BlobStore I/O (ADR 0253 Section 4).
+pub(crate) async fn authorize_drive_file_digest(
+	access: &mut Access,
+	node: &NodeName,
+	path: &str,
+	version: Option<i64>,
+) -> Result<Option<String>> {
+	let (drive, grant) = drive(access, node, false).await?;
+	Ok(find_file(access, &drive, &grant, path, version)
+		.await?
+		.map(|entry| entry.file.digest))
+}
+
 pub(crate) async fn readable_version_counts(
 	tx: &mut dyn TransactionExecutor,
 	drive: &Drive,
@@ -369,6 +386,9 @@ pub(super) struct Provenance<'a> {
 	pub task_id: Option<Uuid>,
 	pub run_id: Option<Uuid>,
 	pub operation_id: Option<Uuid>,
+	/// The file each published path was read from, where the publisher took it
+	/// from one that has its own Deliverable.
+	pub sources: Option<&'a BTreeMap<String, lineage::outputs::Source>>,
 }
 
 struct ManifestDelta {
@@ -523,6 +543,7 @@ async fn write_manifest(
 	let mut removed = Vec::new();
 	let mut changed = Vec::new();
 	let mut puts = Vec::new();
+	let mut outputs = Vec::new();
 	let mut trash = Vec::new();
 	let mut needs_index = false;
 	let now = Utc::now();
@@ -552,6 +573,19 @@ async fn write_manifest(
 				if prior.is_some() {
 					removed.push(path.clone());
 				}
+				outputs.push(lineage::outputs::Output {
+					place: lineage::outputs::Place::Drive {
+						drive_id: drive.id,
+						version,
+						path: path.clone(),
+						source: provenance
+							.sources
+							.and_then(|sources| sources.get(&path))
+							.cloned(),
+					},
+					digest: Some(digest.clone()),
+					bytes: u64::try_from(size).ok(),
+				});
 				puts.push([
 					id.into(),
 					tenant.to_owned().into(),
@@ -691,13 +725,16 @@ async fn write_manifest(
 		.await?;
 	}
 	update(
-		tx,
+		&mut *tx,
 		"drives",
 		tenant,
 		drive.id,
 		[("head", Expr::value(version).into())],
 	)
 	.await?;
+	if let Some(task) = provenance.task_id {
+		lineage::outputs::record_in(tx, tenant, task, provenance.run_id, &outputs).await?;
+	}
 	Ok(VersionRef {
 		drive_id: drive.id,
 		version,
@@ -778,15 +815,15 @@ pub(crate) async fn published_versions(
 	Ok(publications)
 }
 
-pub(crate) async fn correction_files(
+pub(crate) async fn correction_files_for_versions(
 	access: &mut Access,
-	request: &aidash_domain::deliverable::CorrectionRequest,
+	drive_versions: &[aidash_domain::deliverable::DriveVersionRef],
 	run: Option<&aidash_domain::Run>,
 ) -> Result<Vec<aidash_domain::deliverable::CorrectionFile>> {
 	use aidash_domain::deliverable::CorrectionFile;
 	let tenant = access.identity.tenant.clone();
 	let mut files = Vec::new();
-	for selected in &request.drive_versions {
+	for selected in drive_versions {
 		let query = select("drives", &tenant)
 			.and_where(col("id").eq(Expr::value(selected.drive_id)))
 			.to_owned();
@@ -1184,7 +1221,9 @@ pub(crate) async fn source_visible(access: &mut Access, file: Uuid) -> Result<bo
 			Some(run) => Box::pin(access.run_reads_visible(run)).await,
 			None => Ok(true),
 		},
-		Ok(false) | Err(Error::NotFound(_) | Error::Forbidden) => Ok(false),
+		Ok(false) | Err(Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => {
+			Ok(false)
+		}
 		Err(error) => Err(error),
 	}
 }
@@ -1328,40 +1367,91 @@ pub(crate) async fn published_files(
 
 #[cfg(test)]
 pub(crate) async fn publish_test_file(access: &mut Access) -> drive::FileEvidence {
+	let digest = "a".repeat(64);
+	let path = "rotation.txt";
+	let version = publish_test_files(access, None, &[(path, 'a')]).await;
+	let node = NodeName::derived(&access.identity.tenant);
+	let (drive, grant) = drive(access, &node, false).await.unwrap();
+	let entry = file(access, &drive, &grant, path, None).await.unwrap();
+	drive::FileEvidence {
+		drive_id: drive.id,
+		version: version.version,
+		entry_id: entry.id,
+		digest,
+	}
+}
+
+/// Publish new one-byte files in one version, as the work of `producer`, a Task
+/// and its Run. Each digest repeats the given character. Each file is published
+/// from the same path in the sandbox of its producer.
+#[cfg(test)]
+pub(crate) async fn publish_test_files(
+	access: &mut Access,
+	producer: Option<(Uuid, Uuid)>,
+	files: &[(&str, char)],
+) -> aidash_domain::deliverable::DriveVersionRef {
+	publish_test_files_of(access, producer, files, None).await
+}
+
+/// As [`publish_test_files`], of files that the producer left as `unchanged_in` has
+/// them.
+#[cfg(test)]
+pub(crate) async fn publish_test_files_of(
+	access: &mut Access,
+	producer: Option<(Uuid, Uuid)>,
+	files: &[(&str, char)],
+	unchanged_in: Option<lineage::outputs::SpaceBaseAt>,
+) -> aidash_domain::deliverable::DriveVersionRef {
 	let node = NodeName::derived(&access.identity.tenant);
 	let (drive, grant) = drive(access, &node, true).await.unwrap();
-	let digest = "a".repeat(64);
-	insert(
-		access.tx.as_mut(),
-		"core_blobs",
-		["tenant", "digest", "size"],
-		[
-			grant.tenant.clone().into(),
-			digest.clone().into(),
-			1_i64.into(),
-		],
-	)
-	.await
-	.unwrap();
-	let path = "rotation.txt";
+	let mut changes = Vec::with_capacity(files.len());
+	for (path, content) in files {
+		let digest = content.to_string().repeat(64);
+		insert(
+			access.tx.as_mut(),
+			"core_blobs",
+			["tenant", "digest", "size"],
+			[
+				grant.tenant.clone().into(),
+				digest.clone().into(),
+				1_i64.into(),
+			],
+		)
+		.await
+		.unwrap();
+		changes.push(Change::Put {
+			path: (*path).into(),
+			digest,
+			size: 1,
+			media_type: "text/plain".into(),
+			index: false,
+		});
+	}
+	let sources: BTreeMap<String, lineage::outputs::Source> = files
+		.iter()
+		.map(|(path, content)| {
+			let source = lineage::outputs::Source::Sandbox {
+				path: (*path).into(),
+				digest: content.to_string().repeat(64),
+				bytes: Some(1),
+				unchanged_in,
+			};
+			((*path).into(), source)
+		})
+		.collect();
 	let publication = publish(
 		access.tx.native_mut(),
 		&drive,
 		&grant,
 		&PublishBase::New(drive::NewFile::New),
-		vec![Change::Put {
-			path: path.into(),
-			digest: digest.clone(),
-			size: 1,
-			media_type: "text/plain".into(),
-			index: false,
-		}],
+		changes,
 		Provenance {
 			author: &grant.person,
 			requester: &grant.person,
-			task_id: None,
-			run_id: None,
+			task_id: producer.map(|(task, _)| task),
+			run_id: producer.map(|(_, run)| run),
 			operation_id: None,
+			sources: producer.is_some().then_some(&sources),
 		},
 	)
 	.await
@@ -1369,12 +1459,9 @@ pub(crate) async fn publish_test_file(access: &mut Access) -> drive::FileEvidenc
 	let Publication::Published { version } = publication else {
 		panic!("unexpected publication conflict: {publication:?}");
 	};
-	let (drive, grant) = self::drive(access, &node, false).await.unwrap();
-	let entry = file(access, &drive, &grant, path, None).await.unwrap();
-	drive::FileEvidence {
-		drive_id: drive.id,
+	aidash_domain::deliverable::DriveVersionRef {
+		drive_id: version.drive_id,
 		version: version.version,
-		entry_id: entry.id,
-		digest,
+		paths: version.paths,
 	}
 }

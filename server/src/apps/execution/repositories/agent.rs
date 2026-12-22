@@ -334,7 +334,9 @@ impl ExecutionStore for RunStore {
 					)
 				}
 				Ok(task) => (Some(task.thread_id), None, None, None),
-				Err(crate::Error::Forbidden) => (None, None, None, None),
+				Err(crate::Error::Forbidden | crate::Error::ForbiddenBecause(_)) => {
+					(None, None, None, None)
+				}
 				Err(error) => return Err(error.into()),
 			};
 			events.push(ThreadEvent {
@@ -948,6 +950,22 @@ impl ExecutionHome for NativeHome {
 		} else {
 			NodeHandoffOrigin::OtherTenant { goal: handoff.goal }
 		}))
+	}
+
+	async fn plan_wake(
+		&self,
+	) -> Result<Option<aidash_application::ports::execution::PlanActivity>> {
+		if self.0.run.agent_id != aidash_domain::tool::conductor::ID {
+			return Ok(None);
+		}
+		let authority =
+			self.0
+				.authority
+				.as_ref()
+				.ok_or(aidash_application::Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::PolicyDenied,
+				))?;
+		Ok(authority.plan_wake(self.0.run.thread_id).await?)
 	}
 
 	async fn pending_playbook_omissions(&self) -> Result<Vec<String>> {
@@ -1941,7 +1959,7 @@ impl ExecutionEnvironment for Environment<'_> {
 			return Err(aidash_application::Error::Forbidden);
 		}
 		let Some(request) =
-			aidash_domain::deliverable::CorrectionRequest::from_requirements(&task.requirements)?
+			aidash_domain::deliverable::Correction::from_requirements(&task.requirements)?
 		else {
 			return Ok(None);
 		};
@@ -2166,7 +2184,7 @@ impl ExecutionEnvironment for Environment<'_> {
 				.recheck_source_observation(&self.federation.store, content)
 				.await?;
 			if let Some(observed) = content.get("deliverable_correction") {
-				let request = aidash_domain::deliverable::CorrectionRequest::from_requirements(
+				let request = aidash_domain::deliverable::Correction::from_requirements(
 					&content["task"]["requirements"],
 				)?
 				.ok_or(aidash_application::Error::Forbidden)?;
@@ -2375,7 +2393,11 @@ impl ExecutionEnvironment for Environment<'_> {
 				.await
 			{
 				Ok(_) => {}
-				Err(crate::Error::NotFound(_) | crate::Error::Forbidden) => return Ok(false),
+				Err(
+					crate::Error::NotFound(_)
+					| crate::Error::Forbidden
+					| crate::Error::ForbiddenBecause(_),
+				) => return Ok(false),
 				Err(error) => return Err(error.into()),
 			}
 		}

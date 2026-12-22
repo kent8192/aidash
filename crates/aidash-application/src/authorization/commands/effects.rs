@@ -16,8 +16,54 @@ use aidash_domain::{
 	policy::Resource,
 	registry::{EntityRef, Entry, Search},
 };
+use aidash_domain::{
+	federation::execution::settlement::SettlementVersion,
+	settlement::{SettlementOutcome, SettlementRecord, TerminalTargetState, TerminalTransition},
+};
 use serde_json::{Value, json};
 use uuid::Uuid;
+
+fn settlement_version(value: &Value) -> Result<SettlementVersion> {
+	value
+		.as_u64()
+		.and_then(|version| SettlementVersion::try_from(version).ok())
+		.ok_or_else(|| Error::Invalid("Unsupported completion settlement version".into()))
+}
+
+/// The settlement the executing Node froze, which its version has to carry and
+/// no other may. The Home still compares it with the attempt it knows.
+fn frozen_settlement(
+	data: &Value,
+	version: SettlementVersion,
+	task: Uuid,
+	run: Uuid,
+) -> Result<Option<SettlementRecord>> {
+	match (version, data.get("settlement")) {
+		(SettlementVersion::HomeOnly, None) => return Ok(None),
+		(SettlementVersion::HomeOnly, Some(_)) => {
+			return Err(Error::Invalid(
+				"This settlement version carries no settlement record".into(),
+			));
+		}
+		(SettlementVersion::Frozen, _) => {}
+	}
+	let record: SettlementRecord = serde_json::from_value(data["settlement"].clone())
+		.map_err(|_| Error::Invalid("Invalid v3 completion settlement record".into()))?;
+	let SettlementOutcome::RunAttempt {
+		task_id, run_id, ..
+	} = record.outcome()
+	else {
+		return Err(Error::Invalid(
+			"v3 completion settlement must be a RunAttempt".into(),
+		));
+	};
+	if *task_id != task || *run_id != run {
+		return Err(Error::Invalid(
+			"v3 completion settlement target mismatch".into(),
+		));
+	}
+	Ok(Some(record))
+}
 pub async fn execute(
 	scope: &mut dyn RemoteCommandEffects,
 	input: Command<'_>,
@@ -459,6 +505,20 @@ pub async fn execute(
 			} else {
 				None
 			};
+			let version = match data.get("settlement_version") {
+				None => SettlementVersion::HomeOnly,
+				Some(value) => settlement_version(value)?,
+			};
+			let settlement = frozen_settlement(data, version, task.id, input.admission_id)?;
+			if let Some(record) = &settlement
+				&& !matches!(
+					TerminalTransition::from_settlement(record.clone())?.next_state(),
+					TerminalTargetState::RunAndTask { task_status, .. } if task_status == next
+				) {
+				return Err(Error::Invalid(
+					"The settlement does not end the Task that way".into(),
+				));
+			}
 			scope
 				.apply(
 					context(),
@@ -467,6 +527,7 @@ pub async fn execute(
 						next,
 						through,
 						reason,
+						settlement: settlement.as_ref(),
 					},
 				)
 				.await?
@@ -512,11 +573,7 @@ pub async fn execute(
 				.value
 		}
 		"run_message_complete" => {
-			if data["settlement_version"] != 2 {
-				return Err(Error::Invalid(
-					"Unsupported completion settlement version".into(),
-				));
-			}
+			let version = settlement_version(&data["settlement_version"])?;
 			scope.require(&task_resource, "task.complete").await?;
 			let completion: aidash_domain::deliverable::Completion =
 				serde_json::from_value(data["completion"].clone())?;
@@ -531,6 +588,7 @@ pub async fn execute(
 					"Invalid completion settlement identity".into(),
 				));
 			}
+			let settlement = frozen_settlement(data, version, task.id, input.admission_id)?;
 			let abandon = abandon_list(data)?;
 			require_abandonment(scope, &task, &abandon).await?;
 			let result = scope
@@ -540,6 +598,7 @@ pub async fn execute(
 						completion: &completion,
 						through,
 						abandon: &abandon,
+						settlement: settlement.as_ref(),
 					},
 				)
 				.await?;
@@ -616,7 +675,9 @@ pub async fn execute(
 			track(scope, &result, input.grant_id, task.thread_id, "message").await?;
 			json!({"sent":true})
 		}
-		"run_message_delivery_capability" => json!({"protocol":2}),
+		"run_message_delivery_capability" => {
+			json!({"protocol":2,"settlement_version":SettlementVersion::Frozen})
+		}
 		"run_message_reserve" | "run_message_commit" | "run_message_delivery" => {
 			let run = scope.resource(
 				"run",

@@ -240,6 +240,12 @@ impl<'a> Executor<'a> {
 					};
 				return Ok(Err(message));
 			}
+			// Both refuse the call before it takes effect and name what the model
+			// can do instead, so the invocation ends and the Run goes on (#1342, #1344).
+			Err(error @ (Error::StaleTaskPodRead | Error::RecipientInputLimit(_))) => {
+				tracing::info!(run_id = %run.id, agent = %run.agent_id, tool = tool.name, %error, "tool call refused");
+				return Ok(Err(error.to_string()));
+			}
 			// Arguments that do not deserialize are the model's to fix, not a
 			// reason to fail the Run (#1155 live check: a path given as a file id).
 			Err(Error::Json(error)) => {
@@ -249,32 +255,34 @@ impl<'a> Executor<'a> {
 				)));
 			}
 			Err(Error::AuthorityRefused(refusal)) => *refusal,
-			Err(Error::Forbidden | Error::Unauthorized) => match note {
-				Some(note) => AuthorityRefusal {
-					tool: tool.name.to_owned(),
-					check: note.check,
-					action: note.action,
-					subject: note.subject,
-					call: None,
-				},
-				None => {
-					tracing::warn!(
-						run_id = %run.id,
-						tool = tool.name,
-						key,
-						"unclassified tool refusal returned to the model"
-					);
-					let partly = if !tool.replay_safe {
-						PARTLY_HAPPENED
-					} else {
-						""
-					};
-					return Ok(Err(format!(
-						"An internal check refused this call. Changing authority will not help, so \
+			Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized) => {
+				match note {
+					Some(note) => AuthorityRefusal {
+						tool: tool.name.to_owned(),
+						check: note.check,
+						action: note.action,
+						subject: note.subject,
+						call: None,
+					},
+					None => {
+						tracing::warn!(
+							run_id = %run.id,
+							tool = tool.name,
+							key,
+							"unclassified tool refusal returned to the model"
+						);
+						let partly = if !tool.replay_safe {
+							PARTLY_HAPPENED
+						} else {
+							""
+						};
+						return Ok(Err(format!(
+							"An internal check refused this call. Changing authority will not help, so \
 						 another way is needed.{partly} {DO_NOT_REPEAT}"
-					)));
+						)));
+					}
 				}
-			},
+			}
 			Err(error) => return Err(error),
 		};
 		if refusal.tool.is_empty() {
@@ -1171,7 +1179,13 @@ impl<'a> Executor<'a> {
 		match summary_dependencies_current(self.environment, guard, home, run, &dependencies).await
 		{
 			Ok(true) => {}
-			Ok(false) => return unauthorized(run, Error::Forbidden).await,
+			Ok(false) => {
+				return unauthorized(
+					run,
+					Error::ForbiddenBecause(aidash_domain::ForbiddenReason::ReadRecheckFailed),
+				)
+				.await;
+			}
 			Err(error) => return unauthorized(run, error).await,
 		}
 		let mut plan_retry = aidash_application::model_calls::PlanRetry::default();
@@ -1188,7 +1202,10 @@ impl<'a> Executor<'a> {
 				{
 					Ok(reservation) => reservation,
 					Err(error) => {
-						let outcome = if matches!(error, Error::Forbidden | Error::Unauthorized) {
+						let outcome = if matches!(
+							error,
+							Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized
+						) {
 							Outcome::Unauthorized
 						} else {
 							Outcome::Unavailable
@@ -1215,7 +1232,13 @@ impl<'a> Executor<'a> {
 				summary_dependencies_current(self.environment, guard, home, run, &dependencies)
 					.await;
 			if !matches!(current, Ok(true)) {
-				let blocked = unauthorized(run, current.err().unwrap_or(Error::Forbidden)).await;
+				let blocked = unauthorized(
+					run,
+					current.err().unwrap_or(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::ReadRecheckFailed,
+					)),
+				)
+				.await;
 				if let Some(reservation) = reservation {
 					reservation.abort().await?;
 				}
@@ -1455,7 +1478,13 @@ impl<'a> Executor<'a> {
 		.await;
 		match current {
 			Ok(true) => {}
-			Ok(false) => return unauthorized(run, Error::Forbidden).await,
+			Ok(false) => {
+				return unauthorized(
+					run,
+					Error::ForbiddenBecause(aidash_domain::ForbiddenReason::ReadRecheckFailed),
+				)
+				.await;
+			}
 			Err(error) => return unauthorized(run, error).await,
 		}
 		match summary_candidate(&plan, &response.text, dependencies, summarizer, fitting) {
@@ -1526,7 +1555,9 @@ impl<'a> Executor<'a> {
 	) -> Result<()> {
 		if let Some(revoked) = &context.revoked_summary_dependencies {
 			if !summary_dependencies_current(self.environment, guard, home, run, revoked).await? {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ReadRecheckFailed,
+				));
 			}
 			context.revoked_summary_dependencies = None;
 		}
@@ -1547,7 +1578,9 @@ impl<'a> Executor<'a> {
 		store
 			.save_run(run, token, "context.summary_revoked")
 			.await?;
-		Err(Error::Forbidden)
+		Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::ReadRecheckFailed,
+		))
 	}
 	pub async fn advance(
 		&self,
@@ -3182,7 +3215,7 @@ impl<'a> Executor<'a> {
 						))
 						.await?;
 						if again.inference_digest() != original {
-							return Err(Error::Forbidden);
+							return Err(Error::ForbiddenBecause(aidash_domain::ForbiddenReason::ReadRecheckFailed));
 						}
 					}
 					request = again;
@@ -3985,13 +4018,10 @@ impl<'a> Executor<'a> {
 							};
 							verdict
 						};
-						// What people and coordinating Agents read says what was
-						// abandoned. The Model Turn keeps the model's own words.
-						let published = unassigned::completion_answer(
-							&answer.text, &run.recovery.early_abandoned_tasks, &abandoning,
-						);
+						// The Home names the abandoned subtasks when it completes the
+						// Task: it alone knows which ones this attempt gave up (#1952).
 						let key = run.completion_key();
-						let mut completion = aidash_domain::deliverable::Completion::new(run.task_id, &key, published, verdict);
+						let mut completion = aidash_domain::deliverable::Completion::new(run.task_id, &key, answer.text.clone(), verdict);
 						if let Some(declaration) = declaration {
 							completion.outcome = Some(declaration.outcome);
 							completion.outcome_reason = declaration.reason;
@@ -4862,7 +4892,7 @@ impl<'a> Executor<'a> {
 								output["findings_exchange_id"] = json!(exchange);
 							}
 							Ok(_) => {}
-							Err(error @ (Error::Forbidden | Error::Unauthorized | Error::TransactionPending)) => return Err(error),
+							Err(error @ (Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized | Error::TransactionPending)) => return Err(error),
 							Err(_) => tracing::info!(run_id=%run.id, %exchange, "External Agent findings unavailable"),
 						}
 					}
@@ -5194,7 +5224,26 @@ impl<'a> Executor<'a> {
 						let dropped = if home.local() { dropped } else { 0 };
 						// How long each Task Plan Task has run and how long since it changed, so a
 						// quiet wake is not read as a stall (#1418 decision 6).
-						let task_plan = if home.local() { store.task_plan_activity(run).await? } else { None };
+						// The progress and the settled counts come from one read, or the
+						// wake goes without the counts.
+						let task_plan = if home.local() {
+							match home.plan_wake().await? {
+								Some(plan) => Some(plan),
+								None => store.task_plan_activity(run).await?,
+							}
+						} else { None };
+						for failure in task_plan.iter().filter_map(|plan| plan.settlement.as_ref()).flat_map(|settled| &settled.failures) {
+							let cause = failure.cause();
+							tracing::info!(
+								run = %run.id,
+								task = %failure.task_id,
+								thread = %failure.thread_id,
+								public_code = cause.public_code(),
+								failure = ?cause.same_node_failure(),
+								retry_class = ?failure.retry_class(),
+								"a Task of the Conductor's work failed"
+							);
+						}
 						if let ResumeState::ToolCall(state) = &mut resume {
 							let mut result = json!({"reason":reason,"changes":changes,"dropped_changes":dropped,"open_tasks":open_tasks});
 							if let Some(plan) = &task_plan { result["task_plan"] = json!(plan); }
@@ -5320,7 +5369,7 @@ impl<'a> Executor<'a> {
 /// the Run's pause for `stage`, with the check its note recorded.
 fn at_stage(stage: &'static str) -> impl FnOnce(Error) -> Error {
 	move |error| match error {
-		Error::Forbidden | Error::Unauthorized => {
+		Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized => {
 			let note = refusal_note::take()
 				.unwrap_or_else(|| RefusalNote::new(RefusalCheck::Unnamed, None));
 			Error::AuthorityRefused(Box::new(AuthorityRefusal {
@@ -6238,7 +6287,12 @@ async fn summary_dependencies_current(
 	for id in &dependencies.message_ids {
 		match home.read_record("message", &id.to_string()).await {
 			Ok(_) => {}
-			Err(Error::NotFound(_) | Error::Forbidden | Error::Unauthorized) => return Ok(false),
+			Err(
+				Error::NotFound(_)
+				| Error::Forbidden
+				| Error::ForbiddenBecause(_)
+				| Error::Unauthorized,
+			) => return Ok(false),
 			Err(error) => return Err(error),
 		}
 	}

@@ -715,7 +715,9 @@ pub struct RecoveryState {
 	/// resume; people never read it, only whether they may decline.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub paused_call: Option<PausedCall>,
-	/// Unassigned Tasks this Run abandoned before it could finish.
+	/// Unassigned Tasks this attempt abandoned before it could finish, as people
+	/// see them on the Run. The Home's own rows decide what the settlement and
+	/// the published answer name (#1952).
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub early_abandoned_tasks: Vec<crate::unassigned::UnassignedTask>,
 	/// Calls a person declined, kept until the worker has answered them. Separate from

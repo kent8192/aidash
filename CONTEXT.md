@@ -357,7 +357,7 @@ An open Task that nobody is working on or can start: none of its Runs is under w
 _Avoid_: orphan Task, unstarted child, undelegated Task
 
 **Run**:
-One attempt by one agent version at one Task. Authority, budgets, cancellation and recovery all apply per Run. A Task can have several Runs, such as a follow-up after new input or a delegated attempt elsewhere. A Run is not tied to any container: the place its commands execute outlives it.
+One execution life of one agent version at one Task. Authority, budgets, cancellation and recovery all apply per Run, and a Run that is retried after an eligible failure or a rewritten Goal keeps its history and records a separate Task Settlement for each terminal attempt. A Task can have several Runs, such as a follow-up after new input or a delegated attempt elsewhere. A Run is not tied to any container: the place its commands execute outlives it.
 _Avoid_: session, job, execution (unqualified), container, Sprint (considered and rejected in #1271)
 
 **Current Wait** (#1848):
@@ -1218,13 +1218,25 @@ _Avoid_: reindex (same model), migration (schema)
 A current administrator's separate consent to risk a second charge for part of a switch they have authority to make. An explicit refusal cancels that switch, while an unanswered request keeps new paid work for it on hold.
 _Avoid_: Drive indexing confirmation, estimate approval
 
-**Deliverable**:
-The Drive versions, Completion Message attachments and Outside Versions that a Task presents as its result.
+**Deliverable** (updated for #2075):
+A result a Task produces, assigned an immutable identity at generation time and verified by content digest; Drive versions, Fold targets, Completion Message attachments, deliveries and Outside Versions attach to that identity as each stage commits.
 _Avoid_: artifact, output, result (unqualified)
 
 **Correction Request**:
 A person's request in a Thread to change one Deliverable, naming the exact Drive Versions it concerns. It starts a new Task that records what it corrects; the corrected Drive Versions stay as they were, and nothing the earlier Task did outside Aidash is repeated or approved again without a fresh approval.
 _Avoid_: revision (use Drive Version), redo, rerun, retry
+
+**Deliverable Taint** (#2075, #1510):
+A confirmed mark in a Task Plan that a specific settled Deliverable (or Drive path) is invalid or superseded, raised by a Correction Request, a Conductor `Replace` with explicit deliverable invalidation, a confirmed Consumer Receipt digest mismatch, or a Conductor confirming a Taint Dispute. Transient unverifiability and ordinary plan-improvement `Replace` never create taint; confirmed taint never mutates the immutable Task Settlement and propagates along recorded consumption links to block downstream dispatch, reuse and parent completion without cancelling running Tasks.
+_Avoid_: mutable Deliverable status, corrupted Task
+
+**Taint Dispute** (#2075, #1510):
+A downstream Task's typed report that a specific upstream Deliverable it consumed is invalid. It wakes the Conductor for review without blocking sibling work until the Conductor confirms it as Deliverable Taint or explicitly invalidates the producer's deliverable.
+_Avoid_: Deliverable Taint, prose complaint
+
+**Taint Waiver** (#2075, #1510):
+The Conductor's explicit, reason-bearing decision bound to one specific Deliverable Taint, target, operation kind and input version to accept a Deliverable Taint without re-running the target. Once recorded, that bound taint does not re-block the waived target while leaving every other taint visible, including one raised by the same event.
+_Avoid_: silent ignore, override (unqualified)
 
 **Schedule**:
 A recurring trigger, a cron expression in a time zone or a fixed interval, that starts a Task for one Agent of its Tenant with a fixed request, each time as a Run whose delegation chain starts at its Registrant. A tick missed while Aidash was down runs once late, unless it is later than the Schedule allows; a tick that comes while the previous Run is unfinished is skipped. A person registers one directly, or an Agent registers one for the person at the root of its Run's chain; a Run started by a Schedule never registers or changes one. There are no Tenant-owned Schedules.
@@ -1356,9 +1368,17 @@ _Avoid_: bare Goal string, Audience, queue-wide criteria
 A shell command whose newest matching execution must succeed for the Goal to be met. An Item Task names it in an Evidence Requirement, while other Tasks name it in an inline code span in the Goal.
 _Avoid_: command example, suggested command
 
-**Completion Message**:
-The Thread message that records a Task's final answer, Deliverable, any declared outcome and reason, and any terminal Goal verdict. A `could_not` declaration produces a Completion Message with the Agent's reason.
-_Avoid_: completion report, Report, artifact, result message
+**Task Settlement** (#2075):
+The immutable terminal record committed once with the terminal transition of each Run attempt, Work Queue Item attempt, or pre-start Task/Item termination, whether or not the model produced prose. Identified by an immutable attempt ID with a subject-coupled terminal disposition, it records any Boundary Failure and failure-time retry classification, produced Deliverable identities and digests settled at that moment, Home-reconciled abandoned Unassigned Tasks, and recovered unrecorded external calls; post-settlement stages (Fold, Drive publication, delivery and consumer verification) attach as subsequent bindings to the same Deliverable identity. An outcome a Goal judge decided names the adopted verdict. Erasure redacts its reasons and titles while IDs, outcome kind and times stay.
+_Avoid_: SettlementEnvelope (implementation type), LeasedSettlement (the leased work-queue judgment handoff protocol), Completion Message
+
+**Boundary Failure** (#2075, #1736, ADR 0196):
+A nested, origin-indexed failure provenance record for technical failures across Runner, Provider, Goal judge, Tool, Authority, Fold, Drive publication, Placement, Budget, Context and Database boundaries without flattening to bare strings, kept distinct from logical terminal outcomes (`could_not`, `goal_impossible`, `cancelled`). Unknown external codes are represented explicitly as non-retryable, and disclosure follows three tiers (logs, authorized requester or same-Node Conductor, and fixed public code for lists, models and other Nodes).
+_Avoid_: external error string, flattened error, bare error message, logical outcome
+
+**Completion Message** (updated for #2075):
+The optional Thread message that carries a Task's human-facing final answer prose and attachments, linked to its Task Settlement. Absence of a Completion Message never prevents settlement or an eligible technical retry.
+_Avoid_: completion report, Report, artifact, result message, Task Settlement
 
 **Agent-declared outcome**:
 The Agent's optional declaration of `done` or `could_not` for its Task. The last declaration applies when the Agent stops. A `could_not` declaration includes a reason and fails the Task without a judge call. The Task lifecycle records Harness failures, Budget stops, and human waits independently of the declaration.
@@ -1503,6 +1523,14 @@ _Avoid_: Send Hold, missing delivery, no decision
 **Work Queue Dispatch** (ADR 0215):
 The start of one eligible Work Queue Item, including delivery to all its entries. A Work Queue Wave can span several dispatches.
 _Avoid_: Work Queue Wave, concurrency limit
+
+**Pilot Gate** (#2075, #1849):
+A Work Queue safeguard that holds bulk items above a size threshold until one sample item has a Consumer Receipt. It amends ADR 0244, which only recommended a trial. The threshold counts every item the queue ever accepted, so small waves do not get around it. A sample that ends without proof is replaced by the next pending item; after a fixed number of such losses, or when results stay unverifiable past a fixed deadline, the gate waits for an operator, who retries, waives it with a recorded reason, or closes the queue. A Breaker Hold comes before it.
+_Avoid_: Breaker Hold (stops after consecutive failures), Send Hold
+
+**Consumer Receipt** (#2075, #1849):
+A record proving that the intended consuming role (or a verifier acting under that role's authority) read one delivered result and matched its content digest. It counts only for the exact queue, item, attempt, delivery version, producer, consumer, tool set, destination and configuration it names, and is distinct from the producer's own claim of saving output and from transient unverifiability.
+_Avoid_: Ask Evidence, Recipient Decision (an optional acceptance judgment after delivery)
 
 **Work Queue readmission** (ADR 0215):
 The return of an existing Item Task to a running slot. Resuming an attempt keeps its identity and takes the same turn as starting a new item.

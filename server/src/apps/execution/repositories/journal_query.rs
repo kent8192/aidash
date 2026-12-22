@@ -470,7 +470,10 @@ pub(crate) async fn execute(
 		Ok(current) => (current.generation != snapshot.generation)
 			.then(|| Error::Conflict("JOURNAL_GENERATION_CHANGED".into())),
 		Err(
-			error @ (Error::Forbidden | Error::JournalExpired | Error::AccountSuspended { .. }),
+			error @ (Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::JournalExpired
+			| Error::AccountSuspended { .. }),
 		) => Some(error),
 		Err(error) => return Err(error),
 	};

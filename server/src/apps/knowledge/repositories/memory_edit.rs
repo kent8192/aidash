@@ -738,7 +738,9 @@ impl Inputs {
 				Ok(()) => self.boundaries.extend(behind.boundaries),
 				// Gone, withdrawn or no longer readable. The reader keeps the
 				// source, but nobody can show that it may be published.
-				Err(Error::Forbidden) => self.boundaries.push(Publication::Restricted),
+				Err(Error::Forbidden | Error::ForbiddenBecause(_)) => {
+					self.boundaries.push(Publication::Restricted);
+				}
 				Err(error) => return Err(error),
 			}
 		}

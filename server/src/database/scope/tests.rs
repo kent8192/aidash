@@ -140,6 +140,7 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			"migrations/registry/sql/backward/0129_internal_preinstalled_tools.sql",
 			"migrations/registry/sql/backward/0129_keyless_output.sql",
 			"migrations/registry/sql/backward/0129_queue_resume_tool.sql",
+			"migrations/registry/sql/backward/0133_conductor_decision_tools.sql",
 			"migrations/registry/sql/forward/0054_remove_agent_cluster.sql",
 			"migrations/registry/sql/forward/0055_remove_structured_harness_contracts.sql",
 			"migrations/registry/sql/forward/0070_remove_package_index_draft_bindings.sql",
@@ -156,6 +157,7 @@ fn only_the_transaction_opener_writes_the_scope_settings() {
 			// Every Thread's saved Topology reference becomes its Playbook record, and back.
 			"migrations/workspaces/sql/backward/0097_playbooks.sql",
 			"migrations/workspaces/sql/backward/0140_durable_event_intake_move.sql",
+			"migrations/workspaces/sql/backward/0155_deliverable_lineage_taint_preflight.sql",
 			"migrations/workspaces/sql/forward/0021_conversation_scratch_space.sql",
 			"migrations/workspaces/sql/forward/0024_workspace_scratch_space.sql",
 			"migrations/workspaces/sql/forward/0033_duty_halts.sql",

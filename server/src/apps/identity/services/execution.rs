@@ -3,6 +3,7 @@ pub(crate) mod conductor;
 #[doc(hidden)]
 #[path = "execution/testing.rs"]
 pub mod testing;
+
 use super::{access::Access, catalog, identity::SubjectIdentity};
 use crate::apps::identity::repositories::execution::Grant;
 use crate::{
@@ -27,6 +28,7 @@ use uuid::Uuid;
 fn authority_gone_after_effect(error: Error) -> Error {
 	match error {
 		Error::Forbidden
+		| Error::ForbiddenBecause(_)
 		| Error::Unauthorized
 		| Error::CredentialForbidden(_)
 		| Error::CredentialUnauthorized(_) => {
@@ -50,6 +52,7 @@ fn blocked(key: &str, error: Error) -> Result<Value> {
 		| Error::Conflict(_)
 		| Error::NotFound(_)
 		| Error::Forbidden
+		| Error::ForbiddenBecause(_)
 		| Error::ScratchAccessDenied(_)) => {
 			let status = match &error {
 				Error::Invalid(_) => 400,
@@ -181,6 +184,27 @@ async fn access_for_run_with_mode(
 	)
 	.await?;
 	Ok(Some(access))
+}
+
+/// Open the Thread of an attachment that was delivered to `run` from another
+/// team, for the reads that follow in this access. `None` when it was not.
+pub(crate) async fn open_delivered_attachment(
+	access: &mut Access,
+	run: Uuid,
+	attachment: Uuid,
+) -> Result<Option<Uuid>> {
+	let source = crate::apps::execution::models::RunInput::delivered_input_thread(
+		&mut **access.tx,
+		run,
+		"attachment",
+		attachment,
+	)
+	.await?;
+	if let Some(source) = source {
+		access.context["subnode_read_threads"] =
+			json!(conductor::teams::delivery_proof_threads(access, source).await?);
+	}
+	Ok(source)
 }
 
 pub(crate) async fn inherit_run_authority(access: &mut Access, run: &Run) -> Result<()> {
@@ -1140,18 +1164,8 @@ impl WorkerAuthority {
 				{
 					return Err(Error::Conflict("RUN_NOT_ACTIVE".into()));
 				}
-				let local_input = crate::apps::execution::models::RunInput::delivered_input_thread(
-					&mut **access.tx,
-					run.id,
-					"attachment",
-					attachment_id,
-				)
-				.await?;
+				let local_input = open_delivered_attachment(access, run.id, attachment_id).await?;
 				let source_thread = local_input.unwrap_or(run.thread_id);
-				if let Some(source) = local_input {
-					access.context["subnode_read_threads"] =
-						json!(conductor::teams::delivery_proof_threads(access, source).await?);
-				}
 				let record = match &remote_attachment {
 					Some((record, _)) => {
 						if conductor::teams::node_input_admission(access, &metadata).await?.is_none() {
@@ -1226,7 +1240,7 @@ impl WorkerAuthority {
 						access.audit = audit;
 						match readable {
 							Ok(_) => {}
-							Err(Error::NotFound(_) | Error::Forbidden) => {
+							Err(Error::NotFound(_) | Error::Forbidden | Error::ForbiddenBecause(_)) => {
 								return Ok(copy_would_disclose());
 							}
 							Err(error) => return Err(error),
@@ -1340,7 +1354,7 @@ impl WorkerAuthority {
 		if aidash_domain::tool::concurrency::pod_file_call(name, &input) {
 			return match self.pod_file_tool(store, run, name, input, key).await {
 				Ok(result) => Ok(result),
-				Err(Error::Forbidden) => blocked(
+				Err(Error::Forbidden | Error::ForbiddenBecause(_)) => blocked(
 					key,
 					scratch_access_denied(run.id, "the Run lacks authority for this Scratch tool")
 						.into(),
@@ -1374,7 +1388,11 @@ impl WorkerAuthority {
 							&mut outer,
 							store,
 							run,
-							|| Error::Forbidden,
+							|| {
+								Error::ForbiddenBecause(
+									aidash_domain::ForbiddenReason::PolicyDenied,
+								)
+							},
 							async { plan.execute(store).await.map_err(Into::into) },
 						)
 						.await?;
@@ -1666,19 +1684,21 @@ impl WorkerAuthority {
 		&self,
 		federation: &crate::federation::Federation,
 		run: &Run,
-		request: &aidash_domain::deliverable::CorrectionRequest,
+		request: &aidash_domain::deliverable::Correction,
 	) -> Result<Value> {
 		use crate::apps::{
-			drives::repository::correction_files, execution::repositories::external_agent_history,
+			drives::repository::correction_files_for_versions,
+			execution::repositories::external_agent_history,
 			identity::repositories::execution::details,
-			workspaces::repositories::corrections::source,
+			workspaces::repositories::corrections::corrected,
 		};
 		let outer = self.access.read().await;
 		let mut access = Access::under_lease(&outer).await?;
 		let result = async {
-			let message = source(&mut access, run.thread_id, request).await?;
-			let completion = message.completion.expect("validated Completion Message");
-			let files = correction_files(&mut access, request, Some(run)).await?;
+			let corrected = corrected(&mut access, run.thread_id, request).await?;
+			let files =
+				correction_files_for_versions(&mut access, request.drive_versions(), Some(run))
+					.await?;
 			let tenant = access.identity.tenant.clone();
 			let mut producers = std::collections::BTreeMap::<Uuid, Vec<&str>>::new();
 			for file in &files {
@@ -1696,11 +1716,12 @@ impl WorkerAuthority {
 						Ok(original) => original,
 						Err(
 							aidash_application::Error::Forbidden
+							| aidash_application::Error::ForbiddenBecause(_)
 							| aidash_application::Error::NotFound(_),
 						) => continue,
 						Err(error) => return Err(error.into()),
 					};
-				if original.thread_id != run.thread_id || original.task_id != completion.task_id {
+				if original.thread_id != corrected.thread || original.task_id != corrected.task {
 					continue;
 				}
 				let matching = external_agent_history::correction_findings(
@@ -1722,7 +1743,7 @@ impl WorkerAuthority {
 				}
 			}
 			Ok(
-				json!({"corrects_task_id":completion.task_id,"completion_message_id":message.id,
+				json!({"corrects_task_id":corrected.task,"completion_message_id":corrected.message,
 				"files":files,"findings":findings}),
 			)
 		}
@@ -1733,21 +1754,24 @@ impl WorkerAuthority {
 	pub(crate) async fn recheck_deliverable_correction(
 		&self,
 		run: &Run,
-		request: &aidash_domain::deliverable::CorrectionRequest,
+		request: &aidash_domain::deliverable::Correction,
 		observed: &Value,
 	) -> Result<()> {
 		let outer = self.access.read().await;
 		let mut access = Access::under_lease(&outer).await?;
 		let result = async {
-			crate::apps::workspaces::repositories::corrections::source(
+			crate::apps::workspaces::repositories::corrections::corrected(
 				&mut access,
 				run.thread_id,
 				request,
 			)
 			.await?;
-			let files =
-				crate::apps::drives::repository::correction_files(&mut access, request, None)
-					.await?;
+			let files = crate::apps::drives::repository::correction_files_for_versions(
+				&mut access,
+				request.drive_versions(),
+				None,
+			)
+			.await?;
 			if serde_json::to_value(files)? != observed["files"]
 				|| !access.run_reads_visible(run.id).await?
 			{
@@ -1870,7 +1894,11 @@ impl WorkerAuthority {
 							&mut outer,
 							store,
 							run,
-							|| Error::Forbidden,
+							|| {
+								Error::ForbiddenBecause(
+									aidash_domain::ForbiddenReason::PolicyDenied,
+								)
+							},
 							async { plan.execute(store).await.map_err(Into::into) },
 						)
 						.await?;
@@ -2943,12 +2971,16 @@ impl WorkerAuthority {
 					}
 					match crate::marketplace::check_pinned(&mut lease, &entry).await {
 						Ok(()) => usable.bindings.push(binding.clone()),
-						Err(Error::Forbidden | Error::NotFound(_) | Error::AuthorityRefused(_)) => {
-						}
+						Err(
+							Error::Forbidden
+							| Error::ForbiddenBecause(_)
+							| Error::NotFound(_)
+							| Error::AuthorityRefused(_),
+						) => {}
 						Err(error) => return Err(error),
 					}
 				}
-				Err(Error::Forbidden)
+				Err(Error::Forbidden | Error::ForbiddenBecause(_))
 				| Err(Error::NotFound(_))
 				| Err(Error::AuthorityRefused(_)) => {}
 				Err(error) => return Err(error),
@@ -3183,6 +3215,7 @@ impl WorkerAuthority {
 								goal: Some(goal.clone()),
 								expected_revision: child.revision,
 								resume: false,
+								operation_id: None,
 							},
 						)
 						.await?;
@@ -3506,7 +3539,7 @@ impl WorkerAuthority {
 			.delegation_task_read(task, &run.metadata())
 			.await
 			.map_err(|error| match error {
-				Error::Forbidden => not_visible(),
+				Error::Forbidden | Error::ForbiddenBecause(_) => not_visible(),
 				error => error,
 			})?;
 		if record.thread_id != run.thread_id {
@@ -4539,17 +4572,23 @@ impl WorkerAuthority {
 			.await?
 			.ok_or_else(|| Error::Conflict("Scratch Space Execution Pod is unavailable".into()))?;
 		let (attachments, _visibility) = self
-			.without_pod_file_authority(&mut outer, store, run, || Error::Forbidden, async {
-				let mut attachments = Vec::with_capacity(paths.len());
-				for path in paths.iter().rev() {
-					let file = deliverables::attachment_file(&pod, path).await?;
-					attachments.push(Attachment {
-						name: path.rsplit('/').next().unwrap_or(path).to_owned(),
-						bytes: file.size,
-					});
-				}
-				Ok(attachments)
-			})
+			.without_pod_file_authority(
+				&mut outer,
+				store,
+				run,
+				|| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
+				async {
+					let mut attachments = Vec::with_capacity(paths.len());
+					for path in paths.iter().rev() {
+						let file = deliverables::attachment_file(&pod, path).await?;
+						attachments.push(Attachment {
+							name: path.rsplit('/').next().unwrap_or(path).to_owned(),
+							bytes: file.size,
+						});
+					}
+					Ok(attachments)
+				},
+			)
 			.await?;
 		pods::recheck_attachment_space(store, &mut outer, &metadata, &pod).await?;
 		Ok(attachments)
@@ -4575,7 +4614,10 @@ impl WorkerAuthority {
 		message: Uuid,
 		paths: &[String],
 	) -> Result<Vec<Uuid>> {
-		use crate::apps::execution::repositories::{deliverables, operations::pods};
+		use crate::apps::{
+			execution::repositories::{deliverables, operations::pods},
+			workspaces::repositories::lineage,
+		};
 		use reinhardt::query::{
 			Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 		};
@@ -4614,11 +4656,24 @@ impl WorkerAuthority {
 			.await?
 			.ok_or_else(|| Error::Conflict("Scratch Space Execution Pod is unavailable".into()))?;
 		let ((staged, uploads), _visibility) = self
-			.without_pod_file_authority(&mut outer, store, run, || Error::Forbidden, async {
-				deliverables::stage_attachments(store, &tenant, &pod, message, paths)
+			.without_pod_file_authority(
+				&mut outer,
+				store,
+				run,
+				|| Error::ForbiddenBecause(aidash_domain::ForbiddenReason::PolicyDenied),
+				async {
+					deliverables::stage_attachments(
+						store,
+						&tenant,
+						&pod,
+						run.task_id,
+						message,
+						paths,
+					)
 					.await
 					.map_err(Into::into)
-			})
+				},
+			)
 			.await?;
 		if let Some(home) = home.filter(|home| !home.local()) {
 			// The Home checks its Grant, but only the receiver can verify the
@@ -4663,6 +4718,21 @@ impl WorkerAuthority {
 							digest: &digest, size: attachment.size, object,
 						}
 					).await?;
+					lineage::outputs::record_attached_in(
+						&mut **access.tx,
+						&tenant,
+						&lineage::outputs::AttachedFile {
+							task: run.task_id,
+							run: Some(run.id),
+							path: &attachment.path,
+							digest: &digest,
+							bytes: attachment.size,
+							unchanged_in: attachment.unchanged_in,
+							thread: run.thread_id,
+							attachment: attachment.id,
+						},
+					)
+					.await?;
 				}
 				ids.push(attachment.id);
 			}

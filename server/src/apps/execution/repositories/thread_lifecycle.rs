@@ -334,6 +334,10 @@ impl ThreadScope for Scope<'_> {
 						task.revision,
 						task.owner.as_deref().unwrap_or("thread-deletion"),
 						aidash_domain::TaskStatus::Cancelled,
+						// Whoever deletes a Thread ends its Tasks.
+						&super::settlement::terminal::Ending::cancelled(
+							aidash_domain::settlement::CancelReason::RequesterCancelled,
+						),
 					)
 					.await?;
 			}

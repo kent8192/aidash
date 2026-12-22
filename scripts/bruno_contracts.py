@@ -1012,6 +1012,27 @@ def render():
             add(endpoint, "Typed Send Hold IDs reject non-integers", 400,
                 path=path.replace("{id}", "{{thread_id}}").replace("{hold}", "invalid"), headers=SUBJECT)
             continue
+        if route["name"] == "thread-correct":
+            uri = path.replace("{id}", MISSING)
+            body = json.dumps({"reason": "The total in row 12 is wrong", "deliverable_ids": [MISSING]})
+            add(endpoint, "Anonymous correction is rejected", 401, path=uri, body=body)
+            add(endpoint, "An unavailable Thread takes no correction", 404,
+                path=uri, headers=SUBJECT, body=body)
+            add(endpoint, "A correction names what it corrects", 400,
+                path=uri, headers=SUBJECT, body='{"reason": "The total in row 12 is wrong"}')
+            continue
+        if route["name"] == "task-call-acknowledge":
+            uri = path.replace("{id}", MISSING).replace("{call}", MISSING)
+            body = json.dumps({"settlement_id": MISSING, "note": "Checked by hand"})
+            add(endpoint, "Anonymous call check is rejected", 401, path=uri, body=body)
+            add(endpoint, "An unavailable Task has no calls to check", 404,
+                path=uri, headers=SUBJECT, body=body)
+            add(endpoint, "Typed call IDs reject invalid UUIDs", 400,
+                path=path.replace("{id}", MISSING).replace("{call}", "not-a-uuid"),
+                headers=SUBJECT, body=body)
+            add(endpoint, "A call check requires the settlement and a note", 422,
+                path=uri, headers=SUBJECT, body="{}")
+            continue
         if route["name"] == "thread-topology-history":
             uri = path.replace("{id}", "{{thread_id}}")
             add(endpoint, "Anonymous replay is rejected", 401, path=uri)
@@ -1048,6 +1069,15 @@ def render():
             add(endpoint, "A queue ceiling must be positive", 400, path=uri, headers=SUBJECT,
                 body='{"expected_revision":0,"max_concurrency":0,"why_limit":"Protect capacity"}')
             continue
+        if route["name"] == "thread-queue-pilot":
+            uri = path.replace("{id}", "{{thread_id}}").replace("{queue}", "missing")
+            body = '{"epoch":1,"decision":"retry","reason":"The input was corrected."}'
+            add(endpoint, "Anonymous Pilot Gate decisions are rejected", 401, path=uri, body=body)
+            add(endpoint, "A direct Thread does not have a Pilot Gate", 404,
+                path=uri, headers=SUBJECT, body=body)
+            add(endpoint, "Closing a queue is not a Pilot Gate decision", 400, path=uri,
+                headers=SUBJECT, body='{"epoch":1,"decision":"close","reason":"Stop here."}')
+            continue
         if route["name"] in {"thread-queue-resume", "thread-queue-close"}:
             uri = path.replace("{id}", "{{thread_id}}").replace("{queue}", "missing")
             add(endpoint, "Anonymous queue resume or close is rejected", 401, path=uri)
@@ -1065,15 +1095,18 @@ def render():
                 path=path.replace("{id}", "{{thread_id}}"), headers=SUBJECT,
                 checks="expect(res.getBody().conducted).to.equal(false); expect(res.getBody().conductor).to.equal(null); expect(res.getBody().participants).to.deep.equal([]);")
             continue
-        if route["name"] in {"node-kanban", "node-thread-visibility-update"}:
+        if route["name"] in {"node-kanban", "node-reports", "node-thread-visibility-update"}:
             uri = path.replace("{node}", "{{tenant_node}}")
             body = '{"node_readable":false}' if method == "PUT" else None
             add(endpoint, "Anonymous request is rejected", 401, path=uri, body=body)
             add(endpoint, "Deployment credentials cannot read Tenant content or change its visibility",
                 403, path=uri, headers=DEPLOYMENT_ADMINISTRATOR, body=body)
-            if method == "GET":
+            if route["name"] == "node-kanban":
                 add(endpoint, "Members can read a page in every column", 200, path=uri, headers=SUBJECT,
                     checks='for(const column of ["planning","your_turn","doing","stuck","ended"]){expect(res.getBody()[column].cards).to.be.an("array");}')
+            elif route["name"] == "node-reports":
+                add(endpoint, "Members can read the viewer-scoped Node report snapshot", 200, path=uri, headers=SUBJECT,
+                    checks='expect(res.getBody().rollup).to.be.an("object"); expect(res.getBody().kanban_columns).to.be.an("object"); expect(res.getBody().stopped).to.be.an("array");')
             else:
                 add(endpoint, "An incomplete visibility setting is refused", 422,
                     path=uri, headers=SUBJECT, body="{}")

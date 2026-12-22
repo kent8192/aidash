@@ -1,5 +1,8 @@
 //! Ports describe atomic business operations, not database query syntax.
 pub mod cache;
+pub mod lineage;
+pub mod reporting;
+pub mod settlement;
 use crate::tenancy::TenancyScope;
 use crate::{Result, authorization::Snapshot};
 use aidash_domain::policy::{Decision, Evaluation, PolicyBundle};

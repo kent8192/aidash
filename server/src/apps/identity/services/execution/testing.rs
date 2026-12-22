@@ -62,6 +62,7 @@ pub async fn start_conducted_handoff(
 				use_: aidash_domain::threads::playbooks::PlaybookUse::AsWritten,
 			},
 			scratch_space_id: None,
+			correction: None,
 			share_intended: false,
 		},
 	)
@@ -91,6 +92,7 @@ pub async fn start_conducted_handoff(
 				goal: Some(goal.into()),
 				expected_revision: task.revision,
 				resume: false,
+				operation_id: None,
 			},
 		)
 		.await
@@ -219,6 +221,10 @@ impl super::StepAuthority {
 				| "work_handoff"
 				| "queue_enqueue"
 				| "queue_resume"
+				| "taint_confirm"
+				| "taint_waive"
+				| "pilot_decide"
+				| "report_invalid_input"
 		) {
 			return Err(Error::Forbidden);
 		}
@@ -319,6 +325,76 @@ pub async fn work_queue_evaluation_pass(
 	now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
 	conductor::work_queues::evaluation_pass_at(f, now).await
+}
+
+/// Put the threshold of an activated Pilot Gate out of reach, so scaling and
+/// Breaker E2E fixtures with more than ten items can exercise bulk concurrency.
+/// It is no waiver: that needs an Intervention.
+#[doc(hidden)]
+pub async fn raise_pilot_threshold_for_test(
+	f: &Federation,
+	root_thread_id: Uuid,
+	queue_name: &str,
+) -> Result<()> {
+	use aidash_domain::settlement::{PilotGate, PilotGateConfig, PilotGateInput, QueueId};
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme")?;
+	let mut tx = f.store.pool.begin(&scope).await?;
+	let mut saved = conductor::journal::read(&mut *tx, root_thread_id)
+		.await?
+		.ok_or_else(|| Error::NotFound("Conducted Card not found".into()))?;
+	let stream = saved
+		.stream
+		.clone()
+		.ok_or_else(|| Error::NotFound("Conducted Card not found".into()))?;
+	let gate = QueueId::new(stream.tenant, stream.subnode, queue_name)?;
+	let state = &saved
+		.state
+		.queues
+		.get(queue_name)
+		.ok_or_else(|| Error::NotFound("Work Queue not found".into()))?
+		.state;
+	// Without an activated gate every item may start.
+	let Some((expected_generation, config, endpoints)) =
+		state.pilot_gate.as_ref().and_then(|gate| {
+			Some((
+				gate.config_generation()?,
+				gate.config()?,
+				gate.endpoints()?.clone(),
+			))
+		})
+	else {
+		return Ok(());
+	};
+	let events = state
+		.decide_pilot(
+			&gate,
+			&PilotGateInput::Reconfigure {
+				expected_generation,
+				config: PilotGateConfig {
+					bulk_threshold: u32::MAX,
+					..config
+				},
+				endpoints,
+			},
+			chrono::Utc::now(),
+		)
+		.map_err(|refusal| Error::Conflict(refusal.to_string()))?;
+	if events.is_empty() {
+		return Ok(());
+	}
+	saved
+		.change(
+			&mut *tx,
+			aidash_domain::topology::journal::Change::PilotGateRecorded {
+				queue: queue_name.to_owned(),
+				gate,
+				events,
+			},
+			format!("pilot-threshold-test:{queue_name}:{expected_generation}"),
+		)
+		.await?;
+	tx.commit().await?;
+	Ok(())
 }
 
 /// Settle ready Work Queue items on `root_thread_id` directly so E2E tests

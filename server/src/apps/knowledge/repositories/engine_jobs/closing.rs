@@ -412,7 +412,10 @@ pub(crate) fn scheduled_after_terminal(store: &Store, run: &Run) {
 		let _permit = permit;
 		if let Err(error) = schedule_run(&store, id).await {
 			match error {
-				Error::Forbidden | Error::CredentialForbidden(_) | Error::Conflict(_) => {}
+				Error::Forbidden
+				| Error::ForbiddenBecause(_)
+				| Error::CredentialForbidden(_)
+				| Error::Conflict(_) => {}
 				_ => tracing::warn!(run_id = %id, %error, "closing extraction enqueue failed"),
 			}
 		}

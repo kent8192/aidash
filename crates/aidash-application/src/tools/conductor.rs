@@ -144,13 +144,18 @@ pub(super) fn invocation_schema<'a>(
 	run: &'a aidash_domain::Run,
 ) -> &'a serde_json::Value {
 	use aidash_domain::tool::conductor::{
-		ASK_VERIFICATION_VERSION, DISCOVERY_VERSION, ID, MEDIA_EVIDENCE_VERSION, MIGRATION_VERSION,
-		PLAYBOOK_VERSION, SETTLEMENT_VERSION, VERSION, WORK_QUEUE_ITEMS_VERSION, uses_playbooks,
+		ASK_VERIFICATION_VERSION, BREAKER_HOLD_VERSION, DISCOVERY_VERSION, ID,
+		MEDIA_EVIDENCE_VERSION, MIGRATION_VERSION, PLAYBOOK_VERSION, SETTLEMENT_VERSION, VERSION,
+		WORK_QUEUE_ITEMS_VERSION, uses_playbooks,
 	};
 	if run.agent_id != ID
 		|| matches!(
 			run.agent_version.as_str(),
-			VERSION | MEDIA_EVIDENCE_VERSION | SETTLEMENT_VERSION | MIGRATION_VERSION
+			VERSION
+				| BREAKER_HOLD_VERSION
+				| MEDIA_EVIDENCE_VERSION
+				| SETTLEMENT_VERSION
+				| MIGRATION_VERSION
 		) {
 		return &tool.schema;
 	}
@@ -249,7 +254,12 @@ pub(super) fn builtins() -> impl Iterator<Item = Builtin> {
 				.iter()
 				.copied(),
 		)
-		.chain([aidash_domain::tool::conductor::BREAKER_RESUME]);
+		.chain([aidash_domain::tool::conductor::BREAKER_RESUME])
+		.chain(
+			aidash_domain::tool::conductor::DECISION_TOOLS
+				.iter()
+				.copied(),
+		);
 	operations.map(|name| {
 		if name == "playbook_draft" {
 			return Builtin {
@@ -286,6 +296,32 @@ pub(super) fn builtins() -> impl Iterator<Item = Builtin> {
 			"task_plan_observe" => ("Wait on a matching observation from an authorized Duty of the requester. The observation does not book or consume work delivery.",json!({"duty":{"type":"string","format":"uuid"},"trigger":{"type":"string","format":"uuid"},"condition":{"type":"string"},"matches":{"type":"object"},"observation_only":{"type":"boolean","description":"Stop a Duty created by this Task Plan when its last observation ends."}}),"duty,trigger,condition"),
 			"team_stop" => ("Stop this Thread's own team: cancel its members' Runs, close its Work Queues and stop its Nodes. Use it before starting Task Plan work while the team still runs. The result lists the Runs that have not ended yet.",json!({"reason":{"type":"string","minLength":1}}),"reason"),
 			"queue_resume" => ("Resume one of this Thread's Work Queues from a Breaker Hold once you have found the cause. Held items run first and continue from their failed work. You can resume a queue twice; after that a person decides.",json!({"queue":{"type":"string","pattern":"^[a-z][a-z0-9_-]{0,63}$","description":"Work Queue name."}}),"queue"),
+			"taint_confirm" => ("Confirm a reported invalid input as a Deliverable Taint. Work that has not started on it waits, and running work goes on. Leave a report you do not believe unconfirmed.",json!({
+				"dispute_id":{"type":"string","format":"uuid","description":"The dispute_id in the report notice or in open_disputes of task_plan_read."},
+				"reason":{"type":"string","minLength":1,"maxLength":2000,"description":"What you checked and found wrong."}
+			}),"dispute_id,reason"),
+			"taint_waive" => ("Accept a Deliverable Taint for the uses you name. Each entry covers one taint, one consumer and one operation; every other use stays held.",json!({
+				"reason":{"type":"string","minLength":1,"maxLength":2000,"description":"Why these uses may go on with the tainted input."},
+				"uses":{"type":"array","minItems":1,"maxItems":100,"items":{
+					"type":"object",
+					"properties":{
+						"taint_id":{"type":"string","format":"uuid"},
+						"operation":{"type":"string","enum":["dispatch","reuse_deliverable","complete_parent"],"description":"dispatch starts the consumer, reuse_deliverable lets it go on from its own earlier work, and complete_parent lets this Thread complete."},
+						"task":{"type":"string","minLength":1,"maxLength":128,"description":"The consumer: a Task Plan ID, or the Task Plan ID whose team runs the queue below. Omit for complete_parent."},
+						"queue":{"type":"string","pattern":"^[a-z][a-z0-9_-]{0,63}$","description":"The Work Queue of the consumer, together with item."},
+						"item":{"type":"string","minLength":1,"maxLength":128},
+						"pinned_input":{"type":"string","format":"uuid","description":"The Deliverable the consumer takes in. Omit it to cover each current input the taint reaches."}
+					},
+					"required":["taint_id","operation"],"additionalProperties":false
+				}}
+			}),"reason,uses"),
+			"pilot_decide" => ("Take an exit of a Work Queue's Pilot Gate that needs a decision. retry starts a new round with a fresh sample and budget. waive admits the other items for the present configuration without proof. Only a person can close the queue.",json!({
+				"queue":{"type":"string","pattern":"^[a-z][a-z0-9_-]{0,63}$","description":"Work Queue name."},
+				"team":{"type":"string","format":"uuid","description":"The team in the notice. Another team may have a queue of the same name."},
+				"epoch":{"type":"integer","minimum":0,"description":"The epoch in the notice you decide about. A gate that moved on since refuses the decision."},
+				"decision":{"type":"string","enum":["retry","waive"]},
+				"reason":{"type":"string","minLength":1,"maxLength":2000}
+			}),"team,queue,epoch,decision,reason"),
 			_ => unreachable!()
 		};
 		if matches!(name, "task_plan_apply" | "topology_apply") {
@@ -352,6 +388,10 @@ pub(super) fn team_tools() -> impl Iterator<Item = Builtin> {
                 "wave":{"type":"string","minLength":1,"description":"Host-generated wave ID returned on admission or in the wave manifest."},
                 "recipients":{"type":"array","items":text,"description":"Optional recipient Participant IDs to compute combined acceptance counts for."}
             }),vec!["queue","wave"]),
+            "report_invalid_input"=>("Report that an input you were given is wrong, such as the output of an earlier Task. The Conductor decides about it. Your report stops nobody, so go on with what you can do.",json!({
+                "input":{"type":"string","minLength":1,"description":"The input: its path, its attachment ID or its Deliverable ID."},
+                "reason":{"type":"string","minLength":1,"maxLength":2000,"description":"What is wrong with it and how you can tell."}
+            }),vec!["input","reason"]),
             _=>unreachable!()
         };
         if matches!(name, "ask" | "pass" | "work_return" | "write_note") {

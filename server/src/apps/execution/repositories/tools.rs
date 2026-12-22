@@ -14,9 +14,10 @@ mod configurator;
 pub(crate) struct Operations(pub(crate) crate::tool::ToolContext);
 fn operation_error(error: crate::Error) -> aidash_application::Error {
 	match error {
-		crate::Error::NotFound(_) | crate::Error::Conflict(_) | crate::Error::Forbidden => {
-			aidash_application::Error::Invalid(error.to_string())
-		}
+		crate::Error::NotFound(_)
+		| crate::Error::Conflict(_)
+		| crate::Error::Forbidden
+		| crate::Error::ForbiddenBecause(_) => aidash_application::Error::Invalid(error.to_string()),
 		other => other.into(),
 	}
 }
@@ -534,7 +535,7 @@ impl ToolOperations for Operations {
 			.copy_thread_attachment(&self.0.store, &self.0.run, &self.0.home, input)
 			.await
 			.map_err(|error| match error {
-				crate::Error::Forbidden => error.into(),
+				crate::Error::Forbidden | crate::Error::ForbiddenBecause(_) => error.into(),
 				other => operation_error(other),
 			})
 	}

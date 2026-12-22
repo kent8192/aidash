@@ -20,7 +20,10 @@ use aidash_application::{
 	},
 	recovery::{AuthorityFailure, DependencyWait, ExecutionFailure},
 };
-use aidash_domain::{Run, RunControl, RunMetadata, Task, TaskStatus};
+use aidash_domain::{
+	Run, RunControl, RunMetadata, Task, TaskStatus,
+	settlement::{BoundaryFailure, ContextFailureCode, PlacementFailureCode},
+};
 use async_trait::async_trait;
 use uuid::Uuid;
 
@@ -618,7 +621,7 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		NativeError::ContextOverflow => ExecutionFailure::Context(
 			aidash_domain::context::recovery::Failure::OverflowRetriesExhausted,
 		),
-		NativeError::Forbidden
+		NativeError::Forbidden | NativeError::ForbiddenBecause(_)
 		| NativeError::ScratchAccessDenied(_)
 		| NativeError::Unauthorized
 		| NativeError::CredentialForbidden(_) => {
@@ -682,6 +685,15 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		NativeError::Plan(_) => ExecutionFailure::Inference {
 			transport: false,
 			status: None,
+			message: error.to_string(),
+		},
+		// Typed at their source, so a settlement never reads them back from text.
+		NativeError::StaleTaskPodRead => ExecutionFailure::Boundary {
+			failure: BoundaryFailure::Placement(PlacementFailureCode::StaleGeneration),
+			message: error.to_string(),
+		},
+		NativeError::RecipientInputLimit(_) => ExecutionFailure::Boundary {
+			failure: BoundaryFailure::Context(ContextFailureCode::RecipientInputLimit),
 			message: error.to_string(),
 		},
 		// Every remaining variant is a caller, authority or configuration error

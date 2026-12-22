@@ -115,6 +115,7 @@ pub fn operations() -> impl Iterator<Item = &'static str> {
 		)
 		.chain(aidash_domain::tool::conductor::TASK_PLAN_TOOLS.iter().copied())
 		.chain(["queue_wave_read", aidash_domain::tool::conductor::BREAKER_RESUME])
+		.chain(aidash_domain::tool::conductor::DECISION_TOOLS.iter().copied())
 		// The Workspace tools the Thread tools replace (#1008): saved Agent
 		// versions pin them, so they stay declared with their original bytes.
 		.chain(aidash_domain::tool::thread_tools::WORKSPACE_TOOLS)

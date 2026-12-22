@@ -713,7 +713,12 @@ async fn read_inner(
 	let can_write = !super::conducted::read_only(&mut access.tx, id).await?
 		&& match access.decide_hint(&thread, "message.create").await {
 			Ok(allowed) => allowed,
-			Err(Error::Forbidden | Error::Conflict(_) | Error::AuthorityRefused(_)) => false,
+			Err(
+				Error::Forbidden
+				| Error::ForbiddenBecause(_)
+				| Error::Conflict(_)
+				| Error::AuthorityRefused(_),
+			) => false,
 			Err(error) => return Err(error),
 		};
 	let mut card = CardTopology {
@@ -790,7 +795,7 @@ async fn read_inner(
 					let resource = access.task_resource(&task).await?;
 					card.can_lift_send_hold = access.decide_hint(&resource, "task.abandon").await?;
 				}
-				Err(Error::Forbidden | Error::Unauthorized) => {}
+				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Unauthorized) => {}
 				Err(error) => return Err(error),
 			}
 		}
@@ -918,7 +923,7 @@ async fn read_inner(
 
 #[cfg(test)]
 #[path = "topology_test_fixtures.rs"]
-pub(super) mod test_fixtures;
+pub(crate) mod test_fixtures;
 
 #[cfg(test)]
 mod tests {

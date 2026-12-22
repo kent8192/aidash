@@ -15,10 +15,14 @@ mod files;
 pub(crate) mod judge;
 #[path = "work_queues/outbox.rs"]
 pub(crate) mod outbox;
+#[path = "work_queues/pilot.rs"]
+pub(crate) mod pilot;
 #[path = "work_queues/readings.rs"]
 mod readings;
 #[path = "work_queues/recipient.rs"]
 mod recipient;
+#[path = "work_queues/taint.rs"]
+mod taint;
 
 use super::{Access, Error, Federation, Result, Saved, nodes, plan, teams};
 use crate::{
@@ -54,6 +58,7 @@ use aidash_domain::{
 	registry::EntityRef,
 	role_prompts::Pinned as RolePrompt,
 	scratch::fold::FoldScope,
+	settlement::{GateRefusal, PilotGateInput},
 	subnodes::Allowance,
 	topology::{
 		Participant, QueueItemInput, QueueItemSpec, QueueSource, Topology,
@@ -1125,6 +1130,63 @@ pub(crate) fn item_task_location(
 	})
 }
 
+/// What an Item Task was dispatched for.
+pub(crate) struct ItemOfTask {
+	/// The Thread the team's journal is on, which names the item on record. The
+	/// Item Task itself is in a Thread nested in it.
+	pub(crate) team: Uuid,
+	pub(crate) queue: String,
+	pub(crate) item: String,
+}
+
+/// The queue and item an Item Task was dispatched for, read from its Card's
+/// journal. It stays known after the item settled or moved to another Task.
+pub(crate) async fn item_of_task_in(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	task: Uuid,
+) -> Result<Option<ItemOfTask>> {
+	let card: Option<Uuid> = crate::database::native::query_scalar(
+		&Query::select()
+			.expr(reinhardt::query::Func::coalesce(vec![
+				Expr::col(("tasks", "node_handoff_card_id")).into(),
+				Expr::col(("threads", "card_thread_id")).into(),
+				Expr::col(("tasks", "thread_id")).into(),
+			]))
+			.from("tasks")
+			.inner_join(
+				"threads",
+				Expr::col(("threads", "id")).equals(("tasks", "thread_id")),
+			)
+			.and_where(Expr::col(("tasks", "id")).eq(Expr::value(task)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?;
+	let Some(card) = card else {
+		return Ok(None);
+	};
+	Ok(super::journal::read(tx, card).await?.and_then(|saved| {
+		saved
+			.state
+			.item_of_task(task)
+			.map(|(queue, item)| ItemOfTask {
+				team: card,
+				queue: queue.to_owned(),
+				item: item.to_owned(),
+			})
+	}))
+}
+
+/// The conflicts a Fold wrote into a completion's report, if it left any.
+pub(crate) fn fold_conflict(completion: &Completion) -> Option<String> {
+	let conflicts = completion
+		.text
+		.lines()
+		.filter(|line| line.contains("Fold conflict"))
+		.collect::<Vec<_>>();
+	(!conflicts.is_empty()).then(|| conflicts.join("; "))
+}
+
 /// Find the Participant ID owning a running Work Queue child Task, if any.
 pub(crate) fn participant_for_task(runtime: &teams::Runtime, task_id: Uuid) -> Option<String> {
 	if let Some((_, _, participant)) = participant_location(runtime, task_id) {
@@ -1206,6 +1268,7 @@ pub(super) async fn enqueue_pass_notices(
 	source: Uuid,
 	initial_work: Option<&aidash_domain::topology::team::Work>,
 	source_link: Option<ItemSourceLink>,
+	files: &[Uuid],
 ) -> Result<Vec<String>> {
 	let by_queue = group_pass_notices_by_queue(state, notices);
 	if by_queue.is_empty() {
@@ -1238,6 +1301,20 @@ pub(super) async fn enqueue_pass_notices(
 			}) {
 			carried_files = extracted;
 		}
+		let carried: Vec<Uuid> = carried_files
+			.values()
+			.flatten()
+			.map(
+				|exchange: &aidash_domain::topology::work_queue::execution::Exchange| {
+					exchange.source
+				},
+			)
+			.collect();
+		let handed = Handed {
+			task: source,
+			files,
+			messages: &carried,
+		};
 		// A reply to a corrective Back Pass resumes its original Goal. It
 		// must not create a second successful result or restart the round limit.
 		if let Some(link) = &source_link
@@ -1308,6 +1385,7 @@ pub(super) async fn enqueue_pass_notices(
 					None,
 				);
 			});
+			record_pass_lineage(tx, state, &queue_name, &original_id, &handed, false).await?;
 			touched_queues.push(queue_name);
 			continue;
 		}
@@ -1362,9 +1440,78 @@ pub(super) async fn enqueue_pass_notices(
 			})
 			.ok_or_else(|| Error::Internal("Missing admitted pass execution".into()))?;
 		emit_queue_gauges(&queue_rt.state);
+		// A pass inside one queue may be the work that reads the pilot sample. A
+		// pass to another queue meets that queue's own gate, which always keeps
+		// one of its items moving.
+		if let Some(link) = &source_link
+			&& link.from_queue.as_deref() == Some(queue_name.as_str())
+			&& let Some(from_item) = &link.from_item_id
+			&& queue_rt.state.is_pilot_item(from_item)
+		{
+			let input = PilotGateInput::DesignateVerifier {
+				item_id: item_id.clone(),
+			};
+			match pilot::decide(state, &queue_name, &input, Utc::now())? {
+				Ok(events) => {
+					let key = format!("pilot-verifier:{queue_name}:{from_item}:{item_id}");
+					pilot::record_in(store, tx, state, &queue_name, events, key).await?;
+				}
+				// The sample already has its verifier, or this item cannot be
+				// one: it waits like any other item.
+				Err(GateRefusal::VerifierRefused | GateRefusal::Closed) => {}
+				Err(refusal) => return Err(Error::Conflict(refusal.to_string())),
+			}
+		}
+		let is_back = source_link.as_ref().is_some_and(|link| link.is_back);
+		record_pass_lineage(tx, state, &queue_name, &item_id, &handed, is_back).await?;
 		touched_queues.push(queue_name);
 	}
 	Ok(touched_queues)
+}
+
+/// What one Pass carries.
+struct Handed<'a> {
+	task: Uuid,
+	/// Thread Attachments the Pass names.
+	files: &'a [Uuid],
+	/// Messages whose files travel with the Pass.
+	messages: &'a [Uuid],
+}
+
+/// Pin what a Pass handed to `item`, whichever way it was made.
+async fn record_pass_lineage(
+	tx: &mut crate::database::native::Transaction,
+	state: &Saved,
+	queue: &str,
+	item: &str,
+	handed: &Handed<'_>,
+	is_back: bool,
+) -> Result<()> {
+	use crate::apps::workspaces::repositories::lineage;
+	let Some(stream) = &state.stream else {
+		return Ok(());
+	};
+	let Some(root) =
+		lineage::owning_root_task_id_of_thread_in(&mut **tx, &stream.tenant, stream.subnode)
+			.await?
+	else {
+		return Ok(());
+	};
+	lineage::record_work_queue_pass_in(
+		&mut **tx,
+		&stream.tenant,
+		root,
+		&lineage::QueuePass {
+			thread: stream.subnode,
+			queue,
+			item,
+			source_task: handed.task,
+			attachments: handed.files,
+			messages: handed.messages,
+			is_back,
+		},
+	)
+	.await
 }
 
 /// Enqueue a wave into `queue` from an authorized upstream Participant (`queue_enqueue` tool).
@@ -1738,17 +1885,25 @@ async fn dispatch_queue_batch_at(
 	now: DateTime<Utc>,
 ) -> Result<Vec<Uuid>> {
 	let subnode_id = state.subnode.ok_or(Error::Forbidden)?;
-	let Some(stream) = &state.stream else {
+	let Some(stream_subnode) = state.stream.as_ref().map(|stream| stream.subnode) else {
 		return Err(Error::Internal("Missing Subnode stream".into()));
 	};
-	state.persist_in(&mut **access.tx, stream.subnode).await?;
+	state.persist_in(&mut **access.tx, stream_subnode).await?;
+	taint::refresh_holds(access, f, state, queue_name).await?;
+	let gate = pilot::GateAt {
+		root_thread_id: stream_subnode,
+		queue_name: queue_name.to_owned(),
+		now,
+	};
+	let consumer = pilot::reader::ConsumerRunReader::new(f);
+	pilot::recheck_proof_in(access, f, state, &gate, &consumer).await?;
 	// Ask the Budgets only when an item could start: the gate reads every
 	// covering Budget.
 	let wants_items = state
 		.runtime
 		.queues
 		.get(queue_name)
-		.is_some_and(admission::has_work);
+		.is_some_and(|q| admission::has_work_at(q, now));
 	if !wants_items
 		|| state.runtime.stopped.is_some()
 		|| state.state.stopped.is_some()
@@ -2721,7 +2876,6 @@ pub(crate) async fn complete_item_participants_in_tx(
 			.cloned()
 			.unwrap_or_else(|| format!("Participant {name} finished item {exec_item_id}."));
 		let completion = Completion::new(task_id, &key, text, None);
-		let pub_run = run_opt.unwrap_or(task_id);
 		store
 			.complete_in(
 				tx,
@@ -2729,7 +2883,10 @@ pub(crate) async fn complete_item_participants_in_tx(
 				&owner,
 				&key,
 				&completion,
-				crate::store::Publication::by(pub_run, false),
+				crate::store::Publication {
+					run: run_opt,
+					tracked: false,
+				},
 				None,
 				&[],
 			)
@@ -3498,13 +3655,19 @@ pub(crate) async fn fail_item_in_tx(
 		.await?;
 
 	if let Some(conductor) = state.runtime.conductor {
+		let is_pilot = state
+			.runtime
+			.queues
+			.get(queue_name)
+			.is_some_and(|q| q.state.is_pilot_item(item_id));
 		// A retry fails as a new Item Task, which needs its own notice.
 		let mut key = item_notice_key(root_thread_id, queue_name, item_id, "wq-item-fail", 0);
 		if let Some(task) = item_task_id {
 			key.push_str(&format!(":{task}"));
 		}
+		let kind = if is_pilot { " pilot item" } else { " item" };
 		let msg = format!(
-			"Work Queue {:?} item {:?} failed (no result produced): {}",
+			"Work Queue {:?}{kind} {:?} failed (no result produced): {}",
 			queue_name, item_id, reason
 		);
 		notify_run_caused(store, tx, conductor, &msg, key, state.cause()).await?;
@@ -5326,13 +5489,9 @@ const DISCONNECT_TOKEN: &str = "EXTERNAL_AGENT_UNKNOWN_DISCONNECT";
 fn classify_outcome(completion: &Completion) -> ItemOutcome {
 	let text = completion.text.as_str();
 	if !completion.failed() {
-		let fold_conflict = text
-			.lines()
-			.filter(|line| line.starts_with("Fold conflict:") || line.contains("Fold conflict"))
-			.collect::<Vec<_>>();
 		return ItemOutcome::Completed {
 			summary: (!text.trim().is_empty()).then(|| text.to_owned()),
-			fold_conflict: (!fold_conflict.is_empty()).then(|| fold_conflict.join("; ")),
+			fold_conflict: fold_conflict(completion),
 			acp: None,
 		};
 	}
@@ -6311,6 +6470,7 @@ async fn settle_in_tx_inner(
 
 	// Case B: The Item Task (`child_task_id`) itself completed or failed (via Judge/Fold/Cancel).
 	let outcome = classify_outcome(completion);
+	let sampled = pilot::sampled(&state, &queue_name, &item_id);
 	state.runtime.last_change_at = Some(chrono::Utc::now());
 
 	// Legacy fallback if this Item had no `ItemExecution` record yet.
@@ -6363,6 +6523,45 @@ async fn settle_in_tx_inner(
 				prior_trips,
 			)
 		};
+		let (pilot_status, pilot_detail) = match &outcome {
+			ItemOutcome::Completed {
+				fold_conflict: None,
+				..
+			} => (
+				"completed",
+				"Pilot item settled; ready for consumer verification.",
+			),
+			ItemOutcome::Completed {
+				fold_conflict: Some(detail),
+				..
+			} => ("fold_conflict", detail.as_str()),
+			ItemOutcome::LogicalFailure { error } | ItemOutcome::TransientFailure { error } => {
+				("failed", error.as_str())
+			}
+			ItemOutcome::AcpSignInRequired { .. } => {
+				("waiting_sign_in", "External Agent requires sign-in.")
+			}
+			ItemOutcome::AcpAllowanceExhausted { reason, .. } => {
+				("waiting_outage", reason.as_str())
+			}
+			ItemOutcome::AcpUnknownDisconnect { detail } => {
+				("needs_reconciliation", detail.as_str())
+			}
+		};
+		if let Some(epoch) = sampled {
+			pilot::notify_pilot_progress(
+				store,
+				tx,
+				&state,
+				root_thread_id,
+				&queue_name,
+				&item_id,
+				epoch,
+				pilot_status,
+				pilot_detail,
+			)
+			.await?;
+		}
 		if decision.breaker_held {
 			notify_breaker_hold(store, tx, &state, root_thread_id, &queue_name).await?;
 		}
@@ -6476,9 +6675,17 @@ async fn settle_in_tx_inner(
 						.await?;
 					}
 				}
-				let _ =
-					enqueue_pass_notices(store, tx, &mut state, &pass.notices, task.id, None, None)
-						.await?;
+				let _ = enqueue_pass_notices(
+					store,
+					tx,
+					&mut state,
+					&pass.notices,
+					task.id,
+					None,
+					None,
+					&[],
+				)
+				.await?;
 				outbox::deliver_or_defer_pass_notices(
 					store,
 					tx,
@@ -6678,6 +6885,43 @@ async fn settle_in_tx_inner(
 			waits::clear(tx, task.id).await?;
 			return Ok(());
 		}
+		let pilot_status_label = match &outcome {
+			ItemOutcome::Completed {
+				fold_conflict: None,
+				..
+			} => "completed",
+			ItemOutcome::Completed {
+				fold_conflict: Some(_),
+				..
+			} => "fold_conflict",
+			ItemOutcome::LogicalFailure { .. } | ItemOutcome::TransientFailure { .. } => "failed",
+			ItemOutcome::AcpSignInRequired { .. } => "waiting_sign_in",
+			ItemOutcome::AcpAllowanceExhausted { .. } => "waiting_outage",
+			ItemOutcome::AcpUnknownDisconnect { .. } => "needs_reconciliation",
+		};
+		let pilot_detail = fail_msg
+			.as_deref()
+			.or(conflict_msg.as_deref())
+			.unwrap_or("Pilot item settled; ready for consumer verification.");
+		if let Some(epoch) = sampled {
+			pilot::notify_pilot_progress(
+				store,
+				tx,
+				&state,
+				root_thread_id,
+				&queue_name,
+				&item_id,
+				epoch,
+				pilot_status_label,
+				pilot_detail,
+			)
+			.await?;
+		}
+		let queue_rt = state
+			.runtime
+			.queues
+			.get_mut(&queue_name)
+			.ok_or(Error::Forbidden)?;
 		let fallback_doc = state.document.clone();
 		let (cross_queue, held_outside, pinned_doc) = queue_rt
 			.update_progress(&item_id, |prog| {
@@ -6824,6 +7068,7 @@ async fn settle_in_tx_inner(
 				member: cross.source_member,
 				is_back: cross.is_back,
 			}),
+			&[],
 		)
 		.await?;
 	} else if !held_outside.is_empty() {
@@ -6844,6 +7089,7 @@ async fn settle_in_tx_inner(
 				member: None,
 				is_back: false,
 			}),
+			&[],
 		)
 		.await?;
 		outbox::deliver_or_defer_item_notices(
@@ -6957,8 +7203,17 @@ async fn settle_in_tx_inner(
 					.await?;
 				}
 			}
-			let _ = enqueue_pass_notices(store, tx, &mut state, &pass.notices, task.id, None, None)
-				.await?;
+			let _ = enqueue_pass_notices(
+				store,
+				tx,
+				&mut state,
+				&pass.notices,
+				task.id,
+				None,
+				None,
+				&[],
+			)
+			.await?;
 			outbox::deliver_or_defer_pass_notices(
 				store,
 				tx,
@@ -7074,7 +7329,7 @@ pub(crate) async fn notify_run(
 	notify_run_caused(store, tx, run_id, content, key, None).await
 }
 
-async fn notify_run_caused(
+pub(super) async fn notify_run_caused(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	run_id: Uuid,
@@ -7558,6 +7813,13 @@ async fn subnode_pass_once(
 				.await?;
 			persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
 		}
+		if evaluate_at.is_some() {
+			// A waiver or a new taint changes what may start although no item did.
+			let queues: Vec<String> = state.runtime.queues.keys().cloned().collect();
+			for queue in queues {
+				taint::refresh_holds(&mut access, f, &mut state, &queue).await?;
+			}
+		}
 		pending = state.runtime.queues.values().any(admission::has_work);
 		prepare_node_deliveries(&mut access, f, &creator_run, root_thread_id, &mut state).await
 	});
@@ -7764,11 +8026,13 @@ async fn evaluate_card(
 	now: DateTime<Utc>,
 ) -> Result<()> {
 	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
-	let creator: Option<Uuid> = {
+	let (creator, gates): (Option<Uuid>, bool) = {
 		let mut tx = f.store.pool.begin(&scope).await?;
-		let subnode = super::journal::read(&mut *tx, root_thread_id)
-			.await?
-			.and_then(|s| s.subnode);
+		let saved = super::journal::read(&mut *tx, root_thread_id).await?;
+		let gates = saved
+			.as_ref()
+			.is_some_and(|state| !pilot::live_gates(state).is_empty());
+		let subnode = saved.and_then(|s| s.subnode);
 		let creator = match subnode {
 			Some(subnode) => {
 				native::query_scalar(
@@ -7785,12 +8049,17 @@ async fn evaluate_card(
 			None => None,
 		};
 		tx.commit().await?;
-		creator
+		(creator, gates)
 	};
 	let Some(creator_run_id) = creator else {
 		return Ok(());
 	};
-	card_pass(f, &scope, root_thread_id, creator_run_id, Some(now)).await
+	let passed = card_pass(f, &scope, root_thread_id, creator_run_id, Some(now)).await;
+	// An item that cannot settle must not stop the queue's pilot as well.
+	if gates {
+		pilot::verify_samples(f, &scope, root_thread_id, creator_run_id, now).await?;
+	}
+	passed
 }
 
 /// Tell the Conductor that a queue entered a Breaker Hold, which items

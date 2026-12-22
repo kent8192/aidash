@@ -375,6 +375,13 @@ pub(super) async fn end_replaced_task_in(
 			task.revision,
 			&owner,
 			aidash_domain::TaskStatus::Cancelled,
+			&crate::apps::execution::repositories::settlement::terminal::Ending::cancelled(
+				aidash_domain::settlement::CancelReason::ConductorStopped {
+					reason: aidash_domain::settlement::NonEmptyReason::parse(
+						"A Topology change replaced or removed this Participant.",
+					)?,
+				},
+			),
 		)
 		.await?;
 	Ok(())
@@ -1485,6 +1492,10 @@ async fn deliver(
 ) -> Result<Vec<Value>> {
 	let route_sequence = state.state.sequence;
 	let mut dispatch = vec![];
+	let files: Vec<Uuid> = exchange
+		.into_iter()
+		.flat_map(|exchange| exchange.files.iter().map(|file| file.id))
+		.collect();
 	let touched_queues = work_queues::enqueue_pass_notices(
 		&f.store,
 		access.tx.native_mut(),
@@ -1493,6 +1504,7 @@ async fn deliver(
 		sender.task_id,
 		None,
 		None,
+		&files,
 	)
 	.await?;
 	if !touched_queues.is_empty() {
@@ -1646,7 +1658,10 @@ async fn complete_member_tasks(
 			&owner,
 			&key,
 			&completion,
-			crate::store::Publication::by(run.unwrap_or(id), false),
+			crate::store::Publication {
+				run,
+				tracked: false,
+			},
 			None,
 			&[],
 		))
@@ -2952,6 +2967,19 @@ async fn participate_inner(
 	)
 	.await?
 	{
+		return Ok(result);
+	}
+	if op == "report_invalid_input" {
+		let result = taint::report_invalid_input(access, &f.store, run, &input, &key).await?;
+		SubnodeOperationReceipt::save(
+			&mut **access.tx,
+			&access.identity.tenant,
+			run.id,
+			&key,
+			&signature,
+			result.clone(),
+		)
+		.await?;
 		return Ok(result);
 	}
 	if op == "queue_delivery_decide" {
@@ -4791,6 +4819,7 @@ mod tests {
 			message_key: None,
 			planned_completion: None,
 			description: None,
+			deliverable_id: None,
 		};
 		let mut content = String::from("Reply text");
 		append_exchange_summary(&mut content, &[file], key);

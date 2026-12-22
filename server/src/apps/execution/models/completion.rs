@@ -1,13 +1,11 @@
 //! Fenced execution completion on a caller-owned native transaction.
 use super::Run;
+use crate::apps::execution::repositories::settlement::terminal;
 use crate::{Error, Result};
 use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::Model;
-use reinhardt::db::orm::execution::convert_values;
-use reinhardt::query::{
-	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
-};
+use reinhardt::query::{Alias, Expr, ExprTrait, Query};
 use uuid::Uuid;
 
 impl Run {
@@ -31,13 +29,17 @@ impl Run {
 
 	/// Complete only after the caller has locked and validated the execution.
 	pub(crate) async fn complete(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<()> {
-		let (sql, values) = Query::update()
+		let end = terminal::run_end_in(&mut *tx, id, aidash_domain::RunPhase::Completed).await?;
+		if end.phase() != aidash_domain::RunPhase::Completed {
+			return Err(Error::Conflict("The Run's Task ended another way".into()));
+		}
+		let mut update = Query::update();
+		update
 			.table(Alias::new(Self::table_name()))
-			.value_expr(Alias::new("phase"), Expr::value("COMPLETED"))
 			.value_expr(
 				Alias::new("pending"),
 				Expr::value(crate::domain::run_state::encode(
-					&crate::domain::RunState::Completed(crate::domain::TerminalState {}),
+					&terminal::ended_state(end.phase())?,
 					&crate::domain::RecoveryState::default(),
 				)?),
 			)
@@ -49,29 +51,20 @@ impl Run {
 			)
 			.value_expr(Alias::new("lease_owner"), Expr::value(None::<Uuid>))
 			.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values)).await?;
+			.and_where(Expr::col("id").eq(Expr::value(id)));
+		let ended = end
+			.commit_in(&mut *tx, &terminal::Ending::default(), &mut update)
+			.await?
+			.ok_or_else(|| Error::Conflict("run unavailable".into()))?;
 		super::RunLease::clear(tx, id).await?;
 		super::HumanRequest::close_for_run(tx, id).await?;
-		let task_id: Option<Uuid> = crate::database::native::query_scalar(
-			&Query::select()
-				.column(Alias::new("task_id"))
-				.from(Alias::new(Self::table_name()))
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.to_string(PostgresQueryBuilder),
+		crate::authorization::execution::conductor::journal::record_run_ended_in(
+			tx,
+			id,
+			ended.metadata.task_id,
+			aidash_domain::RunPhase::Completed,
 		)
-		.scalar_optional(&mut *tx)
 		.await?;
-		if let Some(task_id) = task_id {
-			crate::authorization::execution::conductor::journal::record_run_ended_in(
-				tx,
-				id,
-				task_id,
-				aidash_domain::RunPhase::Completed,
-			)
-			.await?;
-		}
 		Ok(())
 	}
 }

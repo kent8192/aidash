@@ -1,3 +1,4 @@
+#![recursion_limit = "256"] // Layout of nested async duty test futures exceeds 128 queries.
 #![allow(clippy::disallowed_methods)] // Fixtures reach the database outside a tenancy scope.
 #[path = "../../tests/support/fixtures.rs"]
 mod common;

@@ -473,7 +473,12 @@ async fn schedule_run(store: &Store, run_id: Uuid) -> Result<Option<Uuid>> {
 	let mut lease = match access {
 		Ok(Some(access)) => Lease::Scoped(Box::new(access)),
 		Ok(None) => Lease::within(store, &store.thread_tenancy(run.thread_id).await?).await?,
-		Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Conflict(_)) => {
+		Err(
+			Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::CredentialForbidden(_)
+			| Error::Conflict(_),
+		) => {
 			return Ok(None);
 		}
 		Err(e) => return Err(e),
@@ -513,7 +518,7 @@ async fn schedule_run(store: &Store, run_id: Uuid) -> Result<Option<Uuid>> {
 	.await;
 	match lease.finish(result).await {
 		Ok(bank) => Ok(bank),
-		Err(Error::Forbidden | Error::Conflict(_)) => Ok(None),
+		Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) => Ok(None),
 		Err(e) => Err(e),
 	}
 }
@@ -807,9 +812,12 @@ fn settled(outcome: &Result<()>, last: bool) -> (&'static str, Option<&'static s
 				("pending", Some("sources_changed_during_call"), true)
 			}
 		}
-		Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Conflict(_)) => {
-			("blocked", Some("authority_or_source_changed"), true)
-		}
+		Err(
+			Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::CredentialForbidden(_)
+			| Error::Conflict(_),
+		) => ("blocked", Some("authority_or_source_changed"), true),
 		// A model call whose retry ledger is spent cannot succeed on a later claim.
 		Err(
 			Error::Invalid(_)
@@ -937,9 +945,12 @@ impl Claimed<'_> {
 			memory_learning::duty_authority(self.store, access, &node, duty).await
 		};
 		match authorized {
-			Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Plan(_)) => {
-				Err(Error::Conflict(DUTY_AUTHORITY_UNAVAILABLE.into()))
-			}
+			Err(
+				Error::Forbidden
+				| Error::ForbiddenBecause(_)
+				| Error::CredentialForbidden(_)
+				| Error::Plan(_),
+			) => Err(Error::Conflict(DUTY_AUTHORITY_UNAVAILABLE.into())),
 			result => result,
 		}
 	}

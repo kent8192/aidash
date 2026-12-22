@@ -13,6 +13,9 @@ use std::collections::BTreeMap;
 #[path = "scaling/expansion.rs"]
 mod expansion;
 
+#[path = "scaling/pilot.rs"]
+mod pilot;
+
 #[path = "scaling/publication.rs"]
 mod publication;
 
@@ -141,6 +144,34 @@ async fn open_queue_with(
 
 /// `open_queue_with`, with the Conductor pinned at `conductor` when given.
 async fn open_queue_pinned(
+	fixture: &common::ApplicationFixture,
+	doc: Value,
+	limit: Option<u32>,
+	plan: Plan,
+	conductor: Option<&str>,
+) -> (Scenario, Shared) {
+	let (scenario, plan) = open_gated_queue(fixture, doc, limit, plan, conductor).await;
+	if !queue(&scenario).await["pilot"].is_null() {
+		pass_pilot(&scenario).await;
+		work_queue_evaluation_pass(&scenario.runtime, Utc::now())
+			.await
+			.unwrap();
+	}
+	(scenario, plan)
+}
+
+/// These tests are about the items after the pilot. A queue with ten items or
+/// fewer has none, and then this changes nothing.
+async fn pass_pilot(s: &Scenario) {
+	aidash_server::authorization::services::execution::testing::raise_pilot_threshold_for_test(
+		&s.runtime, s.thread, QUEUE,
+	)
+	.await
+	.unwrap();
+}
+
+/// `open_queue_pinned`, with the Pilot Gate that production starts.
+async fn open_gated_queue(
 	fixture: &common::ApplicationFixture,
 	doc: Value,
 	limit: Option<u32>,

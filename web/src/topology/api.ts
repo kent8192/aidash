@@ -193,6 +193,15 @@ export type TaskPlanSnapshot = {
     released: boolean;
   }[];
   results: { task: string; name: string; version: string; by: Confirmer }[];
+  /** Tasks that used a Deliverable known to be wrong (ADR 0253). */
+  tainted_tasks?: string[];
+  /** A reader who may not see who reported the taint gets no reason. */
+  confirmed_taints?: {
+    taint_id: string;
+    deliverable_id: string;
+    reason?: string;
+    source_hidden?: boolean;
+  }[];
   unconfirmed?: boolean;
   /** The Playbooks this Thread used and each change from them (#1497 §4). */
   playbooks: PlaybookPlanView | null;

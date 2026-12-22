@@ -928,7 +928,9 @@ async fn answer_permissions(
 			verdict = match scope.external_agent_permission(request).await {
 				Ok(verdict) => verdict,
 				// Authority is gone or the Run ended: nothing is allowed.
-				Err(Error::Forbidden | Error::Conflict(_)) => PermissionVerdict::Reject,
+				Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::Conflict(_)) => {
+					PermissionVerdict::Reject
+				}
 				Err(error) => return Err(error),
 			};
 			Ok(())

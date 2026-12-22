@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("static_checks", ROOT / "scripts" / "static_checks.py")
@@ -1789,6 +1790,260 @@ class WaitResolverTests(unittest.TestCase):
         self.assertEqual(len(errors), 3, errors)
         self.assertTrue(any("current_wait.detail" in e and "accounting.rs" in e for e in errors), errors)
         self.assertTrue(any("unauthorized direct PAUSED write" in e and "rogue.rs" in e for e in errors), errors)
+
+
+class ForbiddenReasonTests(unittest.TestCase):
+    def errors(self, source, path="server/src/apps/new.rs", baseline=None):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(path, textwrap.dedent(source)).commit()
+        if baseline is None:
+            uses = static_checks.forbidden_uses(path, textwrap.dedent(source))
+            baseline = sum(constructed for _, constructed, _ in uses)
+        with mock.patch.object(static_checks, "FORBIDDEN_BASELINE", baseline):
+            return static_checks.check_forbidden_reasons(tree.root)
+
+    def lines(self, source, **options):
+        return [int(error.split(":")[1]) for error in self.errors(source, **options)]
+
+    def test_each_pattern_that_misses_a_reason_fails(self):
+        long = " ".join(f"let value_{number} = {number};" for number in range(60))
+        for name, source in {
+            "arm": "match e { Error::Forbidden => a(), _ => b() }",
+            "arm after a block arm": "match e { Ok(()) => { a() } Err(Error::Forbidden) => b(), _ => c() }",
+            "arm after an if arm": "match e { Ok(_) => if a { b } else { c }, Err(Error::Forbidden) => d, _ => c }",
+            "guarded arm": "match e { Err(Error::Forbidden) if early => a(), other => b(other) }",
+            "or-pattern": "match e { Err(Error::NotFound(_) | Error::Forbidden) => a(), _ => b() }",
+            "binding": "match e { Err(error @ (Error::Forbidden | Error::Unauthorized)) => a(), _ => b() }",
+            "tuple": "match (e, n) { (Error::Forbidden, Some(node)) => a(node), _ => b() }",
+            "struct field": "match e { Failure { error: Error::Forbidden, .. } => a(), _ => b() }",
+            "nested match": "match a { X => match e { Error::Forbidden => b(), _ => c() }, _ => d() }",
+            "select": "tokio::select! { Err(Error::Forbidden) = call() => a(), else => b() }",
+            "if let": "if let Err(Error::Forbidden) = e { a() }",
+            "let chain": "if ready && let Err(Error::Forbidden) = call(1) { a() }",
+            "let else": "let Err(Error::Forbidden) = e else { return };",
+            "while let": "while let Err(Error::Forbidden) = next() { a() }",
+            "matches()": "let _ = matches!(e, Err(Error::Forbidden));",
+            "matches{}": "let _ = matches!{e, Err(Error::Forbidden)};",
+            "matches[]": "let _ = matches![e, Err(Error::Forbidden)];",
+            "matches with a turbofish": "let _ = matches!(e.map::<A, B>(f), Err(Error::Forbidden));",
+            "matches in a guard": "match e { x if matches!(x, Error::Forbidden) => a(), _ => b() }",
+            "long scrutinee": f"let _ = matches!({{ {long} e }}, Err(Error::Forbidden));",
+            "long arm": f"match e {{ Ok(()) => {{ {long} }} Err(Error::Forbidden) => a(), _ => b() }}",
+            "qualified": "if let Err(aidash_application::Error::Forbidden) = e { a() }",
+            "one reason only": (
+                "match e { Error::Forbidden | Error::ForbiddenBecause(ForbiddenReason::PolicyDenied) => a(), _ => b() }"
+            ),
+            "reason in another place": "match e { (Err(Error::Forbidden), Err(Error::ForbiddenBecause(_))) => a(), _ => b() }",
+            "guarded arm with a covered sibling": (
+                "match e { Error::Forbidden if early => a(), Error::Forbidden | Error::ForbiddenBecause(_) => b(), _ => c() }"
+            ),
+            "reason only in a guarded arm": (
+                "match e { Error::Forbidden => a(), Error::ForbiddenBecause(_) if early => a(), _ => b() }"
+            ),
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(self.lines(f"fn f() {{\n{source}\n}}\n"), [2])
+
+    def test_multi_line_patterns_report_the_line_of_the_variant(self):
+        source = """\
+            fn f() -> bool {
+                matches!(
+                    e,
+                    Err(
+                        Error::Unauthorized
+                            // A comment naming Error::ForbiddenBecause(_) covers nothing.
+                            | Error::Forbidden
+                            | Error::NotFound(_),
+                    )
+                )
+            }
+            """
+        self.assertEqual(self.lines(source), [7])
+
+    def test_aliases_and_self_are_the_same_error(self):
+        self.assertEqual(
+            self.lines("use crate::{Error as NativeError, Result};\nfn f() { if let Err(NativeError::Forbidden) = e {} }\n"),
+            [2],
+        )
+        self.assertEqual(
+            self.lines("impl Error {\nfn f(&self) -> bool { matches!(self, Self::Forbidden) }\n}\n"), [2]
+        )
+        self.assertEqual(self.lines("impl Destination {\nfn f(&self) { matches!(self, Self::Forbidden) }\n}\n"), [])
+
+    def test_patterns_that_take_every_reason_pass(self):
+        for source in (
+            "match e { Err(Error::Forbidden | Error::ForbiddenBecause(_)) => a(), _ => b() }",
+            "match e { Err(Error::Forbidden) | Err(Error::ForbiddenBecause(_)) => a(), _ => b() }",
+            "match e { Error::Forbidden => Self::Forbidden, Error::ForbiddenBecause(why) => Self::ForbiddenBecause(why) }",
+            "match e { Err(error @ (Error::Forbidden | Error::ForbiddenBecause(_))) if early => a(), _ => b() }",
+            "if let Err(Error::ForbiddenBecause(..) | Error::Forbidden) = e { a() }",
+            "matches!(e, Error::Forbidden | Error::ForbiddenBecause(_))",
+            "match why { Destination::Forbidden => a(), Reason::Forbidden => b() }",
+        ):
+            with self.subTest(source):
+                self.assertEqual(self.errors(f"fn f() {{ {source} }}\n"), [])
+
+    def test_only_production_patterns_are_checked(self):
+        pattern = "assert!(matches!(e, Err(Error::Forbidden)));"
+        self.assertEqual(self.errors(f"fn f() {{ {pattern} }}\n", path="server/src/apps/new/tests/a.rs"), [])
+        self.assertEqual(self.errors(f"fn f() {{ {pattern} }}\n", path="server/src/apps/read_tests/a.rs"), [])
+        source = f"""\
+            #[cfg(test)]
+            mod tests {{ const OPEN: &str = "{{"; fn f() {{ {pattern} }} }}
+            fn production() {{ {pattern} }}
+            """
+        self.assertEqual(self.lines(source), [3])
+
+    def test_crates_with_an_error_of_their_own_only_answer_for_the_shared_one(self):
+        source = """\
+            match e {
+                Error::Forbidden => a(),
+                Error::Application(aidash_application::Error::Forbidden) => b(),
+            }
+            """
+        self.assertEqual(self.lines(source, path="enterprise/auth/src/views.rs"), [3])
+
+    def test_constructions_match_the_baseline_exactly(self):
+        # Five constructions, two of them next to a pattern; text, comments and patterns do not count.
+        source = """\
+            /// Error::Forbidden /* nested /* Error::Forbidden */ */
+            fn f() -> Result<()> {
+                let _ = (r#"Error::Forbidden"#, '"', "\\"Error::Forbidden");
+                let _ = matches!(named(Error::Forbidden), Error::Forbidden | Error::ForbiddenBecause(_));
+                match e {
+                    Error::Forbidden | Error::ForbiddenBecause(_) => Err(Error::Forbidden),
+                    Error::NotFound(_) => row.ok_or(Error::Forbidden)?,
+                    x if x == Error::Forbidden => |a, b| Error::Forbidden,
+                }
+            }
+            """
+        self.assertEqual(self.errors(source, baseline=5), [])
+        [error] = self.errors(source, baseline=4)
+        self.assertIn("constructed 5 times, up from 4", error)
+        [error] = self.errors(source, baseline=6)
+        self.assertIn("set FORBIDDEN_BASELINE to 5", error)
+        test_file = "fn f() { call(Err(Error::Forbidden)) }\n"
+        self.assertEqual(len(self.errors(test_file, path="server/src/tests/a.rs", baseline=0)), 1)
+
+
+class TerminalWriteTests(unittest.TestCase):
+    PORT = "server/src/apps/execution/repositories/settlement/terminal.rs"
+
+    def errors(self, source, path="server/src/apps/new.rs"):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(path, textwrap.dedent(source)).commit()
+        return static_checks.check_terminal_writes(tree.root)
+
+    def lines(self, source, **options):
+        return [int(error.split(":")[1]) for error in self.errors(source, **options)]
+
+    def test_each_way_to_end_a_row_outside_the_port_fails(self):
+        for name, source in {
+            "chain": 'Query::update().table(Alias::new("tasks")).value(Alias::new("status"), "FAILED");',
+            "expression": 'Query::update().table("tasks").value_expr("status", Expr::value(TaskStatus::Cancelled.as_str()));',
+            "computed": 'Query::update().table(Alias::new("tasks")).value(Alias::new("status"), status.as_str());',
+            "run": 'Query::update().table(Alias::new("task_executions")).value(Alias::new("phase"), RunPhase::Completed.as_str());',
+            "custom": """Query::update().table(Alias::new("tasks")).value_expr(Alias::new("status"), Expr::cust("'ABANDONED'"));""",
+            "either": 'Query::update().table(Alias::new("tasks")).value(Alias::new("status"), if a { "RUNNING" } else { "FAILED" });',
+            "column before table": 'Query::update().value(Alias::new("status"), "FAILED").table(Alias::new("tasks"));',
+            "calls between": 'Query::update().table(Alias::new("tasks")).and_where(Expr::col("id").eq(id)).value(Alias::new("status"), "FAILED");',
+            "builder": 'let mut u = Query::update(); u.table(Alias::new("tasks")).and_where(id); if a { u.value(Alias::new("status"), "FAILED"); }',
+            "bound chain": 'let mut u = Query::update().table(Alias::new("tasks")).to_owned(); u.value(Alias::new("status"), "FAILED");',
+            "builder from outside": 'fn g(u: &mut UpdateStatement) { u.value(Alias::new("status"), "FAILED"); }',
+            "qualified": 'reinhardt::query::Query::update().table(reinhardt::query::Alias::new("tasks")).value(reinhardt::query::Alias::new("status"), "FAILED");',
+            "sql": """sqlx::query("UPDATE tasks SET revision = revision + 1, status = 'FAILED' WHERE id = $1");""",
+            "bound sql": 'sqlx::query(r#"update "task_executions" set phase=$1 where id=$2"#);',
+            "whole row": "TaskRecord::objects().update_with_conn(tx, &task);",
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(self.lines(f"fn f() {{\n{source}\n}} // tasks\n"), [2])
+
+    def test_live_states_other_tables_and_reads_pass(self):
+        for source in (
+            'Query::update().table(Alias::new("tasks")).value(Alias::new("status"), "RUNNING");',
+            'Query::update().table(Alias::new("tasks")).value(Alias::new("status"), TaskStatus::Blocked.as_str());',
+            """Query::update().table(Alias::new("task_executions")).value_expr(Alias::new("phase"), Expr::cust("'TOOL_CALL'"));""",
+            'Query::update().table(Alias::new("tasks")).value(Alias::new("goal"), goal).and_where(Expr::col("status").eq("FAILED"));',
+            'Query::update().table(Alias::new("invocations")).value(Alias::new("status"), "COMPLETED"); read("tasks");',
+            'Query::insert().into_table(Alias::new("tasks")).value(Alias::new("status"), "COMPLETED");',
+            """sqlx::query("UPDATE tasks SET status = 'RUNNING' WHERE status = 'FAILED'");""",
+            """// UPDATE tasks SET status = 'FAILED'""",
+        ):
+            with self.subTest(source):
+                self.assertEqual(self.errors(f"fn f() {{\n{source}\n}}\n"), [])
+
+    def test_the_port_and_tests_may_end_a_row(self):
+        write = 'Query::update().table(Alias::new("tasks")).value(Alias::new("status"), "FAILED");'
+        for path in (self.PORT, "server/src/apps/new/tests/a.rs"):
+            self.assertEqual(self.errors(f"fn f() {{ {write} }}\n", path=path), [])
+        self.assertEqual(
+            self.lines(f"#[cfg(test)]\nmod tests {{ fn f() {{ {write} }} }}\nfn f() {{ {write} }}\n"), [3]
+        )
+
+    def test_a_reviewed_computed_write_covers_its_function_only(self):
+        write = 'Query::update().table(Alias::new("tasks")).value(Alias::new("status"), next.as_str());'
+        source = f"fn go() {{ {write} }}\nfn stop() {{ {write} }}\n"
+        path = "server/src/apps/new.rs"
+        with mock.patch.object(static_checks, "COMPUTED_LIFECYCLE_WRITES", {(path, "go")}):
+            self.assertEqual(self.lines(source), [2])
+            [unused] = self.errors("fn go() {}\n")
+        self.assertIn("go no longer writes a computed state", unused)
+
+
+class SettlementSourceTests(unittest.TestCase):
+    def test_resume_never_reads_the_completion_message(self):
+        for path in ("goals.rs", "goals/resume.rs"):
+            tree = Tree()
+            self.addCleanup(tree.cleanup)
+            tree.write(
+                f"server/src/apps/workspaces/repositories/{path}",
+                "// last_completion_message is gone\nfn f() { run.last_completion_message(); }\n",
+            )
+            [error] = static_checks.check_no_completion_message_retry(tree.root)
+            self.assertIn(":2: resume must use", error)
+
+    def test_a_boundary_mapper_has_no_arm_for_the_rest(self):
+        for arm, expected in {
+            "_ => c()": 1,
+            "_ if early => c()": 1,
+            "other => c(other)": 1,
+            "Code::Other(_) => c()": 0,
+            "Code::A | Code::B => c()": 0,
+        }.items():
+            with self.subTest(arm):
+                tree = Tree()
+                self.addCleanup(tree.cleanup)
+                tree.write(
+                    "crates/aidash-application/src/settlement_mappers.rs",
+                    f"fn f() {{ match e {{ Code::X => {{ a() }} {arm}, }} }} // _ => b()\n",
+                )
+                self.assertEqual(len(static_checks.check_boundary_mapper_wildcards(tree.root)), expected)
+
+    def test_a_boundary_mapper_keeps_the_typed_cause(self):
+        for arm, expected in {
+            "Error::Runner(_) => c()": 1,
+            "Error::Forbidden | Error::ForbiddenBecause(_) => c()": 1,
+            "Error::TerminalResponse(_, text) => c(text)": 1,
+            "Error::Upstream(..) => c()": 1,
+            "Failure::Boundary { .. } => c()": 1,
+            "Failure::Boundary { failure: _, message } => c(message)": 1,
+            "Error::Runner(refusal) => c(&refusal.code)": 0,
+            "Error::TerminalResponse(failure, _) => c(failure)": 0,
+            "Failure::Boundary { failure, .. } => failure.clone()": 0,
+            "Failure::Inference { transport: false, .. } => c()": 0,
+            # Text and counts say nothing the variant does not.
+            "Error::Internal(_) => c()": 0,
+        }.items():
+            with self.subTest(arm):
+                tree = Tree()
+                self.addCleanup(tree.cleanup)
+                tree.write(
+                    "crates/aidash-application/src/settlement_mappers.rs",
+                    f"fn f() {{ match e {{ Error::Json(e) => {{ g(Runner(_)) }} {arm}, }} }} // Runner(_) => b()\n",
+                )
+                self.assertEqual(len(static_checks.check_boundary_mapper_causes(tree.root)), expected)
 
 
 class RegistryPolicyTests(unittest.TestCase):

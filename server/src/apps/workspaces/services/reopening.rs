@@ -453,6 +453,7 @@ async fn settle(
 			goal: None,
 			expected_revision: reopened.revision,
 			resume: false,
+			operation_id: None,
 		},
 	)
 	.await?;

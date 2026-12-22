@@ -31,6 +31,8 @@ impl State {
 			| Evaluated { queue, .. }
 			| LimitChanged { queue, .. }
 			| HoldReleased { queue, .. }
+			| PilotGateRecorded { queue, .. }
+			| TaintHoldsRecorded { queue, .. }
 			| BreakerResumed { queue, .. }
 			| Readmitted { queue, .. }
 			| JudgeLease { queue, .. }
@@ -263,7 +265,7 @@ impl State {
 				thread,
 				..
 			} => {
-				if q.has_earlier_runnable_item(item) {
+				if q.next_runnable(now) != Some(item.as_str()) {
 					return Err(Refusal::Invalid("Dispatch skipped an eligible item".into()));
 				}
 				// A correction with an ended Task must take a fresh slot. Its
@@ -350,13 +352,18 @@ impl State {
 				{
 					return Err(Refusal::StaleHolder);
 				}
-				// Readmission uses the same recorded window as a fresh start.
-				// The record itself identifies the correction being resumed.
-				if q.state.available_slots(DispatchAdmission {
-					budget_refused: false,
-					capacity_waiting: q.capacity_waiting,
-					now,
-				}) == 0 || q.has_earlier_runnable_item(item)
+				// Readmission uses the same recorded window and unified admission
+				// decision as a fresh start. The host brings the item back, so a
+				// correction needs no reply to be its own candidate.
+				let next = q
+					.state
+					.next_runnable(|id| id == item || q.correction_ready(id), now);
+				if next != Some(item.as_str())
+					|| q.state.available_slots(DispatchAdmission {
+						budget_refused: false,
+						capacity_waiting: q.capacity_waiting,
+						now,
+					}) == 0
 				{
 					return Err(Refusal::Invalid(
 						"Readmission must take the first eligible slot".into(),
@@ -738,6 +745,16 @@ impl State {
 					q.state.resume_after_outage();
 				}
 			}
+			PilotGateRecorded { gate, events, .. } => q
+				.state
+				.record_pilot(gate, events)
+				.map_err(|error| Refusal::Invalid(error.to_string()))?,
+			TaintHoldsRecorded { items, .. } => {
+				if !items.iter().all(|id| q.state.items.contains_key(id)) {
+					return Err(Refusal::UnknownItem);
+				}
+				q.state.taint_held.clone_from(items);
+			}
 			BreakerResumed { by, .. } => {
 				let by = match by {
 					LiftBy::Person { subject } if !subject.is_empty() => BreakerResumer::Person,
@@ -901,17 +918,44 @@ impl Queue {
 	}
 
 	/// Corrections become runnable when the pending delivery reaches the
-	/// Journal. They compete with fresh items in the same item ID order.
-	fn has_earlier_runnable_item(&self, item: &str) -> bool {
+	/// Journal, and compete with the other items in the queue's one order.
+	fn next_runnable(&self, now: DateTime<Utc>) -> Option<&str> {
 		self.state
-			.items
-			.values()
-			.take_while(|i| i.item_id.as_str() < item)
-			.any(|i| {
-				i.status == QueueItemStatus::Pending
-					&& !i.judgment_hold
-					&& (!i.awaiting_correction || self.correction_ready(&i.item_id))
-			})
+			.next_runnable(|id| self.correction_ready(id), now)
+	}
+
+	/// The gate events one input leads to, with the corrections that are ready
+	/// among the waiting items.
+	pub fn decide_pilot(
+		&self,
+		queue: &crate::settlement::QueueId,
+		input: &crate::settlement::PilotGateInput,
+		now: DateTime<Utc>,
+	) -> Result<Vec<crate::settlement::PilotGateEvent>, crate::settlement::GateRefusal> {
+		self.state
+			.decide_pilot_with_corrections(queue, input, |id| self.correction_ready(id), now)
+	}
+}
+
+impl Queue {
+	/// The gate events the queue's current rows lead to, with the corrections
+	/// that are ready among the waiting items.
+	pub fn observe_pilot(
+		&self,
+		queue: &crate::settlement::QueueId,
+		config: crate::settlement::PilotGateConfig,
+		endpoints: &crate::settlement::PilotEndpoints,
+		occasion: crate::topology::work_queue::PilotOccasion,
+		now: DateTime<Utc>,
+	) -> Result<Vec<crate::settlement::PilotGateEvent>, crate::settlement::GateRefusal> {
+		self.state.observe_pilot(
+			queue,
+			config,
+			endpoints,
+			occasion,
+			|id| self.correction_ready(id),
+			now,
+		)
 	}
 }
 

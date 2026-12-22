@@ -476,7 +476,12 @@ pub(crate) async fn authorize(
 		.ok_or_else(unavailable)?;
 	let live = match current_payer(access, store, &selection, std::slice::from_ref(&model)).await {
 		Ok(payer) => payer,
-		Err(Error::Forbidden | Error::Plan(_) | Error::CredentialForbidden(_)) => {
+		Err(
+			Error::Forbidden
+			| Error::ForbiddenBecause(_)
+			| Error::Plan(_)
+			| Error::CredentialForbidden(_),
+		) => {
 			return Err(unavailable());
 		}
 		Err(error) => return Err(error),

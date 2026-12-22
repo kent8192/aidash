@@ -146,7 +146,7 @@ pub enum InferenceInterruption {
 
 /// Work Queue progress of one Task Plan Task. `done` counts every item that
 /// ended; `completed`, `failed` and `cancelled` say how (#1902).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct QueueProgress {
 	pub done: u32,
 	#[serde(default)]
@@ -157,6 +157,32 @@ pub struct QueueProgress {
 	pub cancelled: u32,
 	pub running: u32,
 	pub left: u32,
+}
+
+impl From<aidash_domain::settlement::QueueOutcomeCounts> for QueueProgress {
+	fn from(counts: aidash_domain::settlement::QueueOutcomeCounts) -> Self {
+		Self {
+			done: counts.done,
+			completed: counts.completed,
+			failed: counts.failed,
+			cancelled: counts.cancelled,
+			running: counts.running,
+			left: counts.left,
+		}
+	}
+}
+
+impl From<QueueProgress> for aidash_domain::settlement::QueueOutcomeCounts {
+	fn from(progress: QueueProgress) -> Self {
+		Self {
+			done: progress.done,
+			completed: progress.completed,
+			failed: progress.failed,
+			cancelled: progress.cancelled,
+			running: progress.running,
+			left: progress.left,
+		}
+	}
 }
 
 /// What one Task Plan Task is doing and for how long (#1418 decision 6).
@@ -173,7 +199,7 @@ pub struct PlanTaskActivity {
 }
 
 /// A Conductor's Task Plan as the wait logic and the wake results read it.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct PlanActivity {
 	pub now: chrono::DateTime<chrono::Utc>,
 	/// Tasks the Conductor waits on: member Tasks of Running or Stopping plan Tasks,
@@ -182,6 +208,76 @@ pub struct PlanActivity {
 	/// Plan Tasks that are Ready with all dependencies met.
 	pub not_started: Vec<String>,
 	pub tasks: Vec<PlanTaskActivity>,
+	/// Set by [`ExecutionHome::plan_wake`], which reads it with the activity.
+	#[serde(flatten, skip_serializing_if = "Option::is_none")]
+	pub settlement: Option<PlanSettlement>,
+}
+
+fn is_zero(count: &usize) -> bool {
+	*count == 0
+}
+
+/// What has settled in the Conductor's work, under the names `task_plan_read`
+/// gives it, with the same counts for the same Run.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PlanSettlement {
+	#[serde(rename = "settlement_rollup")]
+	pub rollup: aidash_domain::settlement::WorkRollupSnapshot,
+	pub deliverables: aidash_domain::settlement::DeliverableCounts,
+	/// The newest technical failures, at most [`PlanFailure::LIST_LIMIT`].
+	#[serde(rename = "failed_tasks", skip_serializing_if = "Vec::is_empty")]
+	pub failures: Vec<PlanFailure>,
+	/// How many older ones that limit left out.
+	#[serde(rename = "failed_tasks_omitted", skip_serializing_if = "is_zero")]
+	pub failures_omitted: usize,
+}
+
+/// The technical failure that ended one Task of the Conductor's work.
+///
+/// The Conductor's Run may use the whole cause on its own Node (ADR 0253 Section
+/// 2). The serialized form goes to the model, so it has the public code alone.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PlanFailure {
+	pub task_id: Uuid,
+	pub thread_id: Uuid,
+	#[serde(flatten)]
+	public: aidash_domain::settlement::PublicFailure,
+	#[serde(skip)]
+	cause: aidash_domain::settlement::FailureDisclosure,
+	#[serde(skip)]
+	retry_class: aidash_domain::settlement::RetryClass,
+}
+
+impl PlanFailure {
+	pub const LIST_LIMIT: usize = 20;
+
+	/// `retry_class` is the one of the whole settlement: a call that nobody
+	/// recorded keeps a failure with a person that its cause alone would retry.
+	pub fn new(
+		task_id: Uuid,
+		thread_id: Uuid,
+		failure: &aidash_domain::settlement::BoundaryFailure,
+		retry_class: aidash_domain::settlement::RetryClass,
+	) -> Self {
+		Self {
+			task_id,
+			thread_id,
+			public: failure.disclose_external_or_model(),
+			cause: failure.disclose_same_node_authorized(Some(thread_id), None, false),
+			retry_class,
+		}
+	}
+
+	/// Origin and code, for this Node only.
+	pub fn cause(&self) -> &aidash_domain::settlement::FailureDisclosure {
+		&self.cause
+	}
+
+	/// Who may retry the Task, as Reports and a Goal resume judge it. For this
+	/// Node only.
+	pub fn retry_class(&self) -> aidash_domain::settlement::RetryClass {
+		self.retry_class
+	}
 }
 
 #[async_trait]
@@ -577,6 +673,13 @@ pub trait ExecutionHome: Send + Sync {
 		Ok(None)
 	}
 	async fn task(&self) -> Result<Task>;
+	/// The Conductor's Task Plan with what has settled in it, both from one state
+	/// of the plan and with the authority of its Run. Work it handed out without
+	/// a Task Plan comes with an empty plan. `None` when it handed out nothing,
+	/// or when the read took too long.
+	async fn plan_wake(&self) -> Result<Option<PlanActivity>> {
+		Ok(None)
+	}
 	/// Reasons still needed before the Conductor can finish an adapted Playbook.
 	async fn pending_playbook_omissions(&self) -> Result<Vec<String>> {
 		Ok(Vec::new())
