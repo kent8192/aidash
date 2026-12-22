@@ -2356,6 +2356,19 @@ async fn responses_rejects_unbounded_or_provider_side_authority_before_key_looku
 			]);
 			body
 		}),
+		("remote content in a reasoning item", {
+			let mut body = responses();
+			body["input"] = json!([{"type":"reasoning","id":"rs-1","content":[
+				{"type":"input_image","image_url":"https://example.invalid/x.png"}
+			]}]);
+			body
+		}),
+		("unknown key in a reasoning item", {
+			let mut body = responses();
+			body["input"] =
+				json!([{"type":"reasoning","id":"rs-1","tools":[{"type":"web_search"}]}]);
+			body
+		}),
 		("top level cache control", {
 			let mut body = responses();
 			body["cache_control"] = json!({"type":"ephemeral"});

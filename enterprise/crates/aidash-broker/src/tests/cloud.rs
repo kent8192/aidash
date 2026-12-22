@@ -19,6 +19,8 @@ use aidash_gcp::capability::issuer::{CapabilityIssuer, WorkerConfiguration};
 use base64::Engine;
 use uuid::Uuid;
 
+mod live;
+
 #[derive(Clone, Default)]
 struct Repo {
 	rows: Arc<Mutex<HashMap<Uuid, ProviderCredential>>>,
@@ -157,6 +159,30 @@ impl Cloud {
 		requests_per_second: f64,
 	) -> Self {
 		let fixture = Fixture::new().await;
+		let source = fixture.source.clone();
+		let catalog = fixture.broker.catalog.clone();
+		Self::with_upstream(
+			fixture,
+			source,
+			catalog,
+			expired_broker,
+			deadline,
+			burst,
+			requests_per_second,
+		)
+		.await
+	}
+	/// `source` and `catalog` name the Provider the Broker calls: the fake one,
+	/// or the real one in [`live`].
+	async fn with_upstream(
+		fixture: Fixture,
+		source: Arc<dyn KeyMaterialSource>,
+		catalog: HashMap<String, String>,
+		expired_broker: bool,
+		deadline: Duration,
+		burst: u32,
+		requests_per_second: f64,
+	) -> Self {
 		let signer = Arc::new(Signer {
 			inner: InMemorySigner::new("kms/1".into(), [7; 32]),
 			claims: Mutex::new(vec![]),
@@ -169,14 +195,8 @@ impl Cloud {
 		configuration.inference_deadline = deadline;
 		configuration.burst = burst;
 		configuration.requests_per_second = requests_per_second;
-		let mut broker = Broker::new(
-			configuration,
-			keys,
-			fixture.source.clone(),
-			fixture.logs.clone(),
-		)
-		.unwrap();
-		broker.catalog = fixture.broker.catalog.clone();
+		let mut broker = Broker::new(configuration, keys, source, fixture.logs.clone()).unwrap();
+		broker.catalog = catalog;
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let endpoint = format!("http://{}/api/v1", listener.local_addr().unwrap());
 		let router = if expired_broker {
@@ -835,6 +855,61 @@ async fn cloud_responses_admit_the_breakpoint_wherever_the_history_ends(
 		.unwrap();
 	assert_eq!(kind, marked, "{items:?}");
 	assert_eq!(part["type"], "input_text");
+}
+
+/// A step resends the reasoning of every earlier turn (#942). Each family
+/// returns its own shape of a Responses `reasoning` item, and the Provider must
+/// receive it unchanged.
+#[rstest::rstest]
+#[case::gpt(json!({"type":"reasoning","id":"rs-1","status":"completed","summary":[],"encrypted_content":"opaque"}))]
+#[case::claude(json!({"type":"reasoning","id":"rs-1","status":"completed","signature":"opaque","content":[{"type":"reasoning_text","text":"I look it up."}]}))]
+#[case::gemini(json!({"type":"reasoning","id":"rs-1","status":"completed","content":[{"type":"reasoning_text","text":"I look it up."}],"encrypted_content":"opaque"}))]
+#[tokio::test]
+async fn cloud_responses_resend_the_reasoning_of_earlier_turns(#[case] item: Value) {
+	use aidash_domain::{
+		context::{Context as RunContext, ContextEvent},
+		projection::native::native_context,
+		provider::{InputFormat, ModelContext, ToolCall, reasoning::Reasoning},
+	};
+
+	// Arrange
+	let c = Cloud::new(false).await;
+	let provider = c.responses_provider("image", "image/png");
+	let mut run = RunContext::default();
+	run.push(ContextEvent::Assistant {
+		epoch: 1,
+		calls: vec!["call-1".into()],
+		text: String::new(),
+		provider_activity: vec![],
+		reasoning: Some(Reasoning::Responses {
+			items: vec![item.clone()],
+		}),
+	});
+	run.push(ContextEvent::Tool {
+		call: ToolCall {
+			id: "call-1".into(),
+			name: "file_read".into(),
+			arguments: json!({}),
+		},
+		result: json!({"status":"completed"}),
+		media: None,
+	});
+	let request = aidash_domain::provider::ModelRequest {
+		context: ModelContext::Native(native_context(&run, &Value::Null)),
+		input_format: InputFormat::Responses,
+		cache_breakpoints: true,
+		..Cloud::request()
+	};
+
+	// Act
+	let answer = provider.infer(request, &NoProgress).await.unwrap();
+
+	// Assert
+	assert_eq!(answer.text, "ok");
+	let received = c.fixture.provider.responses.lock().unwrap();
+	let input = received[0]["input"].as_array().unwrap();
+	let at = input.iter().position(|sent| *sent == item).unwrap();
+	assert_eq!(input[at + 1]["type"], "function_call");
 }
 
 /// ADR 0251: one step of a Run over the Responses API, with a marked Stable

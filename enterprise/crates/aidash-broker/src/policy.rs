@@ -308,9 +308,9 @@ fn response_audio(part: &Value) -> Result<ContentPart, Failure> {
 	media(part)
 }
 
-/// A Responses body may carry only model-visible messages and the client's own
-/// function calls. It has no `messages` field. At most four breakpoints are
-/// allowed: `prompt_cache_breakpoint` on an `input_text` part, or
+/// A Responses body may carry only model-visible messages, the client's own
+/// function calls and the reasoning and provider items replayed with them. It
+/// has no `messages` field. At most four breakpoints are allowed: `prompt_cache_breakpoint` on an `input_text` part, or
 /// `cache_control` on an `input_text` or `output_text` part. A breakpoint key
 /// anywhere else is rejected below.
 pub(crate) fn responses_input(
@@ -342,6 +342,9 @@ pub(crate) fn responses_input(
 						}
 						response_output(item.get("output"), cache_breakpoints, &mut breakpoints)?;
 					}
+					// Each turn's reasoning is sent back with it (#942).
+					Some("reasoning")
+						if aidash_domain::provider::reasoning::responses_item_is_closed(item) => {}
 					// Replayed provider items are model-authored history. They must
 					// stay inside the closed shape the inference adapter produces.
 					Some(kind)
