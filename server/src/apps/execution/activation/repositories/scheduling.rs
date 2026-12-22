@@ -543,6 +543,25 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 			.await
 			.map_err(Into::into)
 	}
+	async fn profile_hold_resolved(
+		&mut self,
+		run: Uuid,
+		hold_id: Uuid,
+		hold_generation: u64,
+	) -> aidash_application::Result<bool> {
+		let generation = i64::try_from(hold_generation).unwrap_or(i64::MAX);
+		let open = Query::select()
+			.expr(Expr::value(1_i64))
+			.from(Alias::new("external_agent_profile_waits"))
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.and_where(Expr::col("hold_id").eq(Expr::value(hold_id)))
+			.and_where(Expr::col("hold_generation").eq(Expr::value(generation)))
+			.and_where(Expr::col("status").eq(Expr::value("waiting")))
+			.to_owned();
+		Ok(!exists(self.tx.executor(), open)
+			.await
+			.map_err(aidash_application::Error::from)?)
+	}
 	async fn input_after(&mut self, run: Uuid, seq: i64) -> aidash_application::Result<bool> {
 		let newer = Query::select()
 			.expr(Expr::value(1_i64))

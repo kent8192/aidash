@@ -22,6 +22,7 @@ pub(super) fn migration() -> Migration {
 					.with_not_null(true)
 					.with_default(Some("1".into())),
 				ColumnDefinition::new("state", FieldType::Jsonb).with_not_null(true),
+				ColumnDefinition::new("due_at", FieldType::TimestampTz),
 				ColumnDefinition::new("updated_at", FieldType::TimestampTz).with_not_null(true),
 			],
 			constraints: vec![
@@ -46,6 +47,18 @@ pub(super) fn migration() -> Migration {
 			without_rowid: None,
 			interleave_in_parent: None,
 			partition: None,
+		})
+		.add_operation(Operation::CreateNamedIndex {
+			table: "external_agent_profiles".into(),
+			name: "external_agent_profiles_due_idx".into(),
+			columns: vec!["due_at".into(), "id".into()],
+			unique: false,
+			index_type: Some(IndexType::BTree),
+			where_clause: Some("due_at IS NOT NULL".into()),
+			concurrently: false,
+			expressions: None,
+			mysql_options: None,
+			operator_class: None,
 		})
 		.add_operation(Operation::CreateTable {
 			name: "external_agent_profile_waits".into(),
@@ -135,7 +148,7 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("tenant", FieldType::Text).with_not_null(true),
 				ColumnDefinition::new("run_id", FieldType::Uuid).with_not_null(true),
 				ColumnDefinition::new("kind", FieldType::Text).with_not_null(true),
-				ColumnDefinition::new("retry_after_ms", FieldType::BigInteger),
+				ColumnDefinition::new("retry_after_until", FieldType::TimestampTz),
 				ColumnDefinition::new("observed_at", FieldType::TimestampTz).with_not_null(true),
 			],
 			constraints: vec![

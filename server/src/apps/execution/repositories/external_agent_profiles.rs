@@ -4,23 +4,39 @@
 //! allowance-outage holds, durable per-Run / per-Work-Queue wait subscriptions,
 //! and uncertain-Operation reconciliation requests.
 //!
-//! Lock hierarchy invariant: coordinator mutations NEVER acquire Card head
-//! locks. The Card-locked wake drainer queries `external_agent_profile_waits`
-//! (never locking `external_agent_profiles`) and applies
-//! `JournalChange::ProfileHoldResolved` under the Card lock.
+//! Lock order: Card, Run, profile, then human request and wait rows. Coordinator
+//! changes never take a Card lock. The Card-locked wake drainer reads
+//! `external_agent_profile_waits` (never locking `external_agent_profiles`) and
+//! applies `JournalChange::ProfileHoldResolved` under the Card lock.
+//!
+//! Every open hold names in `due_at` when [`tick`] must look at it again. The
+//! tick is what opens a person's request, hands a sign-in over and tries an
+//! account again, so nothing depends on a callback that may be lost.
 
-use super::super::models::external_agent_profiles::{
-	ExternalAgentProfile, ExternalAgentProfileWait,
+use super::super::models::{
+	HumanRequest as HumanRequestRecord, Run as RunRecord,
+	external_agent_profiles::{ExternalAgentProfile, ExternalAgentProfileWait},
+	subnodes::SubnodeRecord,
 };
 use super::outages;
-use crate::{Error, Result, authorization::access::Access, store::Store};
-use aidash_application::{recovery::DependencyWait, tenancy::TenancyScope};
+use crate::{
+	Error, Result,
+	authorization::access::Access,
+	domain::{HumanRequest, Run},
+	store::Store,
+};
+use aidash_application::{
+	ports::{
+		capabilities::reconciliation::{SignInEnd, SignInStart},
+		execution::ExternalAgentSeatHoldState,
+	},
+	tenancy::TenancyScope,
+};
 use aidash_domain::{
-	HumanRequest, Run,
 	external_agent::{
-		AcpProfileKey, CLAUDE_API_ORIGIN, DispatchProof, ExternalAgentSignal, Harness,
-		ProfileHoldKind, ProfileHoldResolution, RECONCILIATION_CHOICES, ReconciliationChoice,
-		SIGN_IN_SECONDS, SecretOwnerScope,
+		AcpProfileKey, CLAUDE_API_KEY_SECRET, CLAUDE_API_ORIGIN, Harness, HoldChoice, HoldPrompt,
+		ProfileHoldKind, ProfileHoldResolution, RECONCILIATION_CHOICES, RECONCILIATION_PROMPT_KIND,
+		SIGN_IN_REQUEST_KIND, SIGN_IN_SECONDS, SecretOwnerScope,
 	},
 	topology::work_queue::ProfileHoldRecord,
 };
@@ -48,6 +64,18 @@ const HOLD_KIND_SIGN_IN: &str = "sign_in";
 const HOLD_KIND_API_KEY: &str = "api_key";
 const HOLD_KIND_ALLOWANCE_OUTAGE: &str = "allowance_outage";
 
+/// How often an open hold that needs a person is looked at again: its request may
+/// have closed with its Run, and its secret may have changed.
+const RECHECK_SECS: i64 = 60;
+/// A sign-in job ends by itself after `SIGN_IN_SECONDS`. One that is silent for
+/// longer has lost its Operation.
+const LOGIN_GRACE_SECS: i64 = 300;
+/// Back-off between trials of an allowance whose reset time nobody reported.
+const FIRST_PROBE_SECS: i64 = 300;
+const MAX_PROBE_SECS: i64 = 3_600;
+
+/// Deterministic namespace for `external_agent_profile_waits.id`.
+const WAIT_ID_NAMESPACE: Uuid = Uuid::from_u128(0x2076_0238_0002_4000_8000_0000_0000_0001);
 /// Deterministic namespace for `external_agent_profiles.id`.
 const PROFILE_ID_NAMESPACE: Uuid = Uuid::from_u128(0x2076_0238_0001_4000_8000_0000_0000_0001);
 
@@ -81,7 +109,7 @@ fn parse_harness(raw: &str) -> Result<Harness> {
 	}
 }
 
-/// Metadata persisted per active hold kind inside `external_agent_profiles.state`.
+/// One open hold in `external_agent_profiles.state`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ProfileHoldEntry {
 	pub hold_id: Uuid,
@@ -89,22 +117,67 @@ pub(crate) struct ProfileHoldEntry {
 	pub credential_generation: u64,
 	pub kind: ProfileHoldKind,
 	pub reason: String,
+	/// The one request a person can act on: the sign-in job's own request, or a
+	/// [`HoldPrompt`].
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub human_request_id: Option<Uuid>,
+	/// How many [`HoldPrompt`] requests this hold opened, for their keys.
+	#[serde(default)]
+	pub asked: u32,
+	/// A person just answered, or a sign-in was just handed over. Ask nobody
+	/// again before the waiter that was let through reports back.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub login_job_id: Option<Uuid>,
+	pub ask_after: Option<DateTime<Utc>>,
+	/// The job that drives the sign-in now, and since when.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub secret_name: Option<String>,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub outage_scope: Option<String>,
+	pub login: Option<LoginOwner>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub resets_at: Option<DateTime<Utc>>,
+	/// When to let one waiter try the account without asking anyone.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub probe_at: Option<DateTime<Utc>>,
+	#[serde(default)]
+	pub probes: u32,
 	#[serde(default)]
 	pub expired: bool,
 	pub opened_at: DateTime<Utc>,
+	/// When [`tick`] looks at this hold again.
+	pub check_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LoginOwner {
+	pub job: Uuid,
+	pub since: DateTime<Utc>,
 }
 
 impl ProfileHoldEntry {
+	fn open(
+		kind: ProfileHoldKind,
+		hold_generation: u64,
+		credential_generation: u64,
+		reason: String,
+		now: DateTime<Utc>,
+	) -> Self {
+		Self {
+			hold_id: Uuid::new_v4(),
+			hold_generation,
+			credential_generation,
+			kind,
+			reason,
+			human_request_id: None,
+			asked: 0,
+			ask_after: None,
+			login: None,
+			resets_at: None,
+			probe_at: None,
+			probes: 0,
+			expired: false,
+			opened_at: now,
+			check_at: now,
+		}
+	}
+
 	pub(crate) fn to_record(&self, profile: &AcpProfileKey) -> ProfileHoldRecord {
 		ProfileHoldRecord {
 			hold_id: self.hold_id,
@@ -117,9 +190,65 @@ impl ProfileHoldEntry {
 			expired: self.expired,
 		}
 	}
+
+	/// Whether only a person can end this hold. A running sign-in has its own
+	/// request, and an outage with a known reset ends by itself.
+	fn needs_person(&self) -> bool {
+		match self.kind {
+			ProfileHoldKind::SignIn => self.login.is_none(),
+			ProfileHoldKind::ApiKey => true,
+			ProfileHoldKind::AllowanceOutage => self.resets_at.is_none(),
+		}
+	}
+
+	/// Let a waiter through now, and give it a moment before asking a person.
+	fn hand_over(&mut self, now: DateTime<Utc>) {
+		self.human_request_id = None;
+		self.probe_at = Some(now);
+		self.check_at = now;
+	}
+
+	/// Take the hold's due trial, and schedule the next one if it retries alone.
+	fn take_probe(&mut self, now: DateTime<Utc>) -> bool {
+		if self.probe_at.is_none_or(|at| at > now) {
+			return false;
+		}
+		self.probes = self.probes.saturating_add(1);
+		self.ask_after = Some(now + Duration::seconds(RECHECK_SECS));
+		self.probe_at = (self.kind == ProfileHoldKind::AllowanceOutage && self.resets_at.is_none())
+			.then(|| now + probe_delay(self.probes));
+		true
+	}
+
+	fn login_deadline(&self) -> Option<DateTime<Utc>> {
+		self.login
+			.as_ref()
+			.map(|login| login.since + Duration::seconds(SIGN_IN_SECONDS + LOGIN_GRACE_SECS))
+	}
+
+	/// The next moment at which something about this hold can change by itself.
+	fn next_check(&self, now: DateTime<Utc>) -> DateTime<Utc> {
+		if let Some(deadline) = self.login_deadline() {
+			return deadline;
+		}
+		let recheck = now + Duration::seconds(RECHECK_SECS);
+		if self.needs_person() {
+			[self.probe_at, self.ask_after.filter(|at| *at > now)]
+				.into_iter()
+				.flatten()
+				.fold(recheck, DateTime::min)
+		} else {
+			self.resets_at.unwrap_or(recheck)
+		}
+	}
 }
 
-/// Structured coordinator state stored in `external_agent_profiles.state`.
+/// 5, 10, 20, 40, then 60 minutes.
+fn probe_delay(probes: u32) -> Duration {
+	Duration::seconds((FIRST_PROBE_SECS << probes.min(4)).min(MAX_PROBE_SECS))
+}
+
+/// Coordinator state stored in `external_agent_profiles.state`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ProfileCoordinatorState {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -128,6 +257,10 @@ pub(crate) struct ProfileCoordinatorState {
 	pub api_key: Option<ProfileHoldEntry>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub allowance_outage: Option<ProfileHoldEntry>,
+	/// The secret version that last released an API-key hold. One that is listed
+	/// but cannot be used must not release the hold over and over.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub api_key_tried: Option<EffectiveKey>,
 	/// Highest generation ever assigned per hold kind so reopening after
 	/// resolution always advances strictly monotonically.
 	#[serde(default)]
@@ -137,6 +270,12 @@ pub(crate) struct ProfileCoordinatorState {
 	#[serde(default)]
 	pub next_allowance_generation: u64,
 }
+
+const KINDS: [ProfileHoldKind; 3] = [
+	ProfileHoldKind::SignIn,
+	ProfileHoldKind::ApiKey,
+	ProfileHoldKind::AllowanceOutage,
+];
 
 impl ProfileCoordinatorState {
 	fn allocate_generation(&mut self, kind: ProfileHoldKind) -> u64 {
@@ -148,6 +287,56 @@ impl ProfileCoordinatorState {
 		let next = slot.saturating_add(1).max(1);
 		*slot = next;
 		next
+	}
+
+	fn hold(&self, kind: ProfileHoldKind) -> Option<&ProfileHoldEntry> {
+		match kind {
+			ProfileHoldKind::SignIn => self.sign_in.as_ref(),
+			ProfileHoldKind::ApiKey => self.api_key.as_ref(),
+			ProfileHoldKind::AllowanceOutage => self.allowance_outage.as_ref(),
+		}
+	}
+
+	fn slot(&mut self, kind: ProfileHoldKind) -> &mut Option<ProfileHoldEntry> {
+		match kind {
+			ProfileHoldKind::SignIn => &mut self.sign_in,
+			ProfileHoldKind::ApiKey => &mut self.api_key,
+			ProfileHoldKind::AllowanceOutage => &mut self.allowance_outage,
+		}
+	}
+
+	/// The open hold of `kind`, opened first when there is none.
+	fn join(
+		&mut self,
+		kind: ProfileHoldKind,
+		credential_generation: u64,
+		reason: &str,
+		now: DateTime<Utc>,
+	) -> (&mut ProfileHoldEntry, bool) {
+		let is_new = self.hold(kind).is_none();
+		if is_new {
+			let generation = self.allocate_generation(kind);
+			*self.slot(kind) = Some(ProfileHoldEntry::open(
+				kind,
+				generation,
+				credential_generation,
+				reason.to_owned(),
+				now,
+			));
+		}
+		let hold = self.slot(kind).as_mut().expect("hold is open");
+		// Whoever was let through is back, so a person may be asked at once.
+		hold.ask_after = None;
+		hold.check_at = hold.check_at.min(now);
+		(hold, is_new)
+	}
+
+	fn due_at(&self) -> Option<DateTime<Utc>> {
+		KINDS
+			.into_iter()
+			.filter_map(|kind| self.hold(kind))
+			.map(|hold| hold.check_at)
+			.min()
 	}
 }
 
@@ -162,32 +351,52 @@ pub(crate) struct WaitSubscriptionTarget {
 	pub participant: Option<String>,
 }
 
+impl WaitSubscriptionTarget {
+	pub(crate) fn run(run: Uuid) -> Self {
+		Self {
+			run_id: Some(run),
+			..Self::default()
+		}
+	}
+
+	/// The same target of the same hold is one subscription, however often it is
+	/// registered.
+	fn wait_id(&self, profile: &AcpProfileKey, hold: &ProfileHoldEntry) -> Uuid {
+		Uuid::new_v5(
+			&WAIT_ID_NAMESPACE,
+			json!([
+				profile.tenant,
+				profile.scope_key(),
+				hold.hold_id,
+				hold.hold_generation,
+				// A Card's item keeps its place when another Run continues it.
+				self.card_thread_id.is_none().then_some(self.run_id),
+				self.card_thread_id,
+				self.queue_name,
+				self.item_id,
+				self.attempt,
+				self.participant,
+			])
+			.to_string()
+			.as_bytes(),
+		)
+	}
+}
+
 /// Result of attempting to open or join a coalesced `SignIn` hold.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SignInHoldJoin {
-	StaleGeneration {
-		current_generation: u64,
-	},
-	Opened {
-		hold: ProfileHoldRecord,
-		is_new_hold: bool,
-	},
+	StaleGeneration { current_generation: u64 },
+	Opened(HoldJoin),
 }
 
-/// Result of attempting to open or join a coalesced `ApiKey` hold.
+/// The hold a target subscribed to.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ApiKeyHoldJoin {
+pub(crate) struct HoldJoin {
 	pub hold: ProfileHoldRecord,
 	pub is_new_hold: bool,
-}
-
-/// Result of attempting to open or join a shared `AllowanceOutage` hold.
-#[derive(Clone, Debug)]
-pub(crate) struct AllowanceOutageJoin {
-	pub hold: ProfileHoldRecord,
-	pub is_new_hold: bool,
-	#[allow(dead_code)] // Consumed by direct-seat Run suspension in PR 4.
-	pub dependency_wait: DependencyWait,
+	/// Tells this subscription from the target's earlier ones to the same hold.
+	pub subscription: i64,
 }
 
 fn profile_row_id(tenant: &str, scope_key: &str) -> Uuid {
@@ -201,27 +410,62 @@ fn db_err(error: impl Into<FrameworkError>) -> Error {
 	Error::from(error.into())
 }
 
-async fn load_or_create_profile_for_update(
-	tx: &mut dyn TransactionExecutor,
-	profile: &AcpProfileKey,
-) -> Result<(ExternalAgentProfile, ProfileCoordinatorState)> {
-	profile.validate()?;
-	let scope_key = profile.scope_key();
-	let now = Utc::now();
-	let load = || {
-		ExternalAgentProfile::objects()
+fn stored_generation(generation: u64) -> i64 {
+	i64::try_from(generation).unwrap_or(i64::MAX)
+}
+
+fn credential_generation(row: &ExternalAgentProfile) -> u64 {
+	u64::try_from(row.credential_generation.max(1)).unwrap_or(1)
+}
+
+fn profile_of(row: &ExternalAgentProfile) -> Result<AcpProfileKey> {
+	AcpProfileKey::new(
+		row.tenant.clone(),
+		row.requester_subject.clone(),
+		parse_harness(&row.harness)?,
+	)
+	.map_err(Into::into)
+}
+
+/// A profile whose row this transaction has locked.
+struct Locked {
+	row: ExternalAgentProfile,
+	state: ProfileCoordinatorState,
+	profile: AcpProfileKey,
+}
+
+impl Locked {
+	async fn load(
+		tx: &mut dyn TransactionExecutor,
+		profile: &AcpProfileKey,
+	) -> Result<Option<Self>> {
+		profile.validate()?;
+		let row = ExternalAgentProfile::objects()
 			.filter(ExternalAgentProfile::field_tenant().eq(profile.tenant.clone()))
-			.filter(ExternalAgentProfile::field_scope_key().eq(scope_key.clone()))
+			.filter(ExternalAgentProfile::field_scope_key().eq(profile.scope_key()))
 			.select_for_update()
-	};
-	let mut row = load()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(db_err)?
-		.pop();
-	if row.is_none() {
-		let id = profile_row_id(&profile.tenant, &scope_key);
-		let initial_state = serde_json::to_value(ProfileCoordinatorState::default())?;
+			.all_with_executor(tx)
+			.await
+			.map_err(db_err)?
+			.pop();
+		row.map(|row| {
+			Ok(Self {
+				state: serde_json::from_value(row.state.0.clone())?,
+				row,
+				profile: profile.clone(),
+			})
+		})
+		.transpose()
+	}
+
+	async fn load_or_create(
+		tx: &mut dyn TransactionExecutor,
+		profile: &AcpProfileKey,
+	) -> Result<Self> {
+		if let Some(found) = Self::load(&mut *tx, profile).await? {
+			return Ok(found);
+		}
+		let scope_key = profile.scope_key();
 		let (sql, values) = Query::insert()
 			.into_table(Alias::new(ExternalAgentProfile::table_name()))
 			.columns(
@@ -238,14 +482,14 @@ async fn load_or_create_profile_for_update(
 				.map(Alias::new),
 			)
 			.values_panic([
-				IntoValue::into_value(id),
+				IntoValue::into_value(profile_row_id(&profile.tenant, &scope_key)),
 				IntoValue::into_value(profile.tenant.as_str()),
 				IntoValue::into_value(scope_key.as_str()),
 				IntoValue::into_value(profile.requester_subject.as_str()),
 				IntoValue::into_value(profile.harness.as_str()),
 				IntoValue::into_value(1_i64),
-				IntoValue::into_value(initial_state),
-				IntoValue::into_value(now),
+				IntoValue::into_value(serde_json::to_value(ProfileCoordinatorState::default())?),
+				IntoValue::into_value(Utc::now()),
 			])
 			.on_conflict(
 				OnConflict::columns([Alias::new("tenant"), Alias::new("scope_key")])
@@ -254,49 +498,220 @@ async fn load_or_create_profile_for_update(
 			)
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, convert_values(values)).await?;
-		row = load()
-			.all_with_executor(&mut *tx)
-			.await
-			.map_err(db_err)?
-			.pop();
+		Self::load(tx, profile)
+			.await?
+			.ok_or_else(|| Error::Conflict("External Agent profile row missing".into()))
 	}
-	let row = row.ok_or_else(|| Error::Conflict("External Agent profile row missing".into()))?;
-	let state: ProfileCoordinatorState = serde_json::from_value(row.state.0.clone())?;
-	Ok((row, state))
+
+	async fn save(mut self, tx: &mut dyn TransactionExecutor, now: DateTime<Utc>) -> Result<()> {
+		self.row.state = Json(serde_json::to_value(&self.state)?);
+		self.row.due_at = self.state.due_at();
+		self.row.updated_at = now;
+		ExternalAgentProfile::objects()
+			.save_with_executor(tx, &mut self.row)
+			.await
+			.map_err(db_err)?;
+		Ok(())
+	}
+
+	/// Settle every subscription of the open hold of `kind` and forget the hold.
+	/// The profile lock covers joins, so nobody can subscribe in between.
+	async fn close_hold(
+		&mut self,
+		store: &Store,
+		tx: &mut dyn TransactionExecutor,
+		kind: ProfileHoldKind,
+		resolution: &ProfileHoldResolution,
+		now: DateTime<Utc>,
+	) -> Result<()> {
+		let Some(hold) = self.state.slot(kind).take() else {
+			return Ok(());
+		};
+		if let Some(request) = hold.human_request_id {
+			let done = matches!(resolution, ProfileHoldResolution::Released { .. });
+			close_request(store, &mut *tx, request, done).await?;
+		}
+		if kind == ProfileHoldKind::AllowanceOutage {
+			outages::resolve_allowance_in(
+				&mut *tx,
+				&self.profile.tenant,
+				&self.profile.scope_key(),
+			)
+			.await?;
+		}
+		let waits = waiting(&mut *tx, &self.profile, &hold, None).await?;
+		wake(tx, waits, resolution, now).await
+	}
+
+	fn released(&self) -> ProfileHoldResolution {
+		ProfileHoldResolution::Released {
+			credential_generation: credential_generation(&self.row),
+		}
+	}
+
+	/// Let the oldest waiter try the account. The others keep waiting for it.
+	async fn elect(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		hold: &ProfileHoldEntry,
+		now: DateTime<Utc>,
+	) -> Result<()> {
+		let mut waits = waiting(&mut *tx, &self.profile, hold, None).await?;
+		let Some(first) = waits.first() else {
+			return Ok(());
+		};
+		let (id, card) = (first.id, first.card_thread_id);
+		let item = (first.queue_name.clone(), first.item_id.clone());
+		// Every Participant of an item goes on together with it.
+		waits.retain(|wait| {
+			wait.id == id
+				|| card.is_some()
+					&& wait.card_thread_id == card
+					&& (&wait.queue_name, &wait.item_id) == (&item.0, &item.1)
+		});
+		let trial = ProfileHoldResolution::Trial {
+			credential_generation: credential_generation(&self.row),
+		};
+		wake(tx, waits, &trial, now).await
+	}
 }
 
-async fn save_profile(
+/// The subscriptions of one hold that are still waiting, oldest first.
+async fn waiting(
 	tx: &mut dyn TransactionExecutor,
-	row: &mut ExternalAgentProfile,
-	state: &ProfileCoordinatorState,
+	profile: &AcpProfileKey,
+	hold: &ProfileHoldEntry,
+	limit: Option<usize>,
+) -> Result<Vec<ExternalAgentProfileWait>> {
+	let mut query = ExternalAgentProfileWait::objects()
+		.filter(ExternalAgentProfileWait::field_tenant().eq(profile.tenant.clone()))
+		.filter(ExternalAgentProfileWait::field_scope_key().eq(profile.scope_key()))
+		.filter(ExternalAgentProfileWait::field_hold_id().eq(hold.hold_id))
+		.filter(
+			ExternalAgentProfileWait::field_hold_generation()
+				.eq(stored_generation(hold.hold_generation)),
+		)
+		.filter(ExternalAgentProfileWait::field_status().eq(WAIT_WAITING))
+		.order_by(&["created_at", "id"]);
+	if let Some(limit) = limit {
+		query = query.limit(limit);
+	}
+	query
+		.select_for_update()
+		.all_with_executor(tx)
+		.await
+		.map_err(db_err)
+}
+
+/// Record the outcome on each subscription and, for a Run of its own, ask for the
+/// Run in the same transaction. A Card's rows wait for the Card Writer.
+async fn wake(
+	tx: &mut dyn TransactionExecutor,
+	waits: Vec<ExternalAgentProfileWait>,
+	resolution: &ProfileHoldResolution,
 	now: DateTime<Utc>,
 ) -> Result<()> {
-	row.state = Json(serde_json::to_value(state)?);
-	row.updated_at = now;
-	ExternalAgentProfile::objects()
-		.save_with_executor(&mut *tx, row)
-		.await
-		.map_err(db_err)?;
+	let Some(first) = waits.first() else {
+		return Ok(());
+	};
+	let (sql, values) = Query::update()
+		.table(Alias::new(ExternalAgentProfileWait::table_name()))
+		.value_expr(Alias::new("status"), Expr::value(WAIT_READY))
+		.value_expr(
+			Alias::new("resolution"),
+			Expr::value(serde_json::to_value(resolution)?),
+		)
+		.value_expr(Alias::new("resolved_at"), Expr::value(now))
+		.and_where(Expr::col("tenant").eq(Expr::value(first.tenant.clone())))
+		.and_where(Expr::col("id").is_in(waits.iter().map(|wait| Expr::value(wait.id))))
+		.build(PostgresQueryBuilder);
+	tx.execute(&sql, convert_values(values)).await?;
+	for wait in waits {
+		if wait.card_thread_id.is_none()
+			&& let Some(run) = wait.run_id
+		{
+			match crate::apps::execution::activation::repositories::durable::request_native(
+				&mut *tx, run,
+			)
+			.await
+			{
+				// The Run is gone, so nobody is left to wake.
+				Ok(_) | Err(Error::NotFound(_)) => {}
+				Err(error) => return Err(error),
+			}
+		}
+	}
 	Ok(())
 }
 
-async fn insert_wait(
+/// Close a request that no longer matters. The caller holds the profile lock, so
+/// this never locks the request's Run (see the lock order above).
+async fn close_request(
+	store: &Store,
+	tx: &mut dyn TransactionExecutor,
+	request: Uuid,
+	done: bool,
+) -> Result<()> {
+	let Some(open) = HumanRequestRecord::read_in(&mut *tx, request, true)
+		.await?
+		.filter(|request| request.response.is_none())
+	else {
+		return Ok(());
+	};
+	let thread = RunRecord::read_in(&mut *tx, open.run_id, None)
+		.await?
+		.filter(|run| run.is_local(store.deployment.as_str()))
+		.map(|run| run.thread_id);
+	HumanRequestRecord::record_answer(tx, request, json!({"done": done}), "system", thread).await?;
+	Ok(())
+}
+
+/// Subscribe `target` to `hold`. A target that was let through and is back waits
+/// again, behind the others. Returns what tells this subscription from its
+/// earlier ones, for the Journal's keys.
+async fn subscribe(
 	tx: &mut dyn TransactionExecutor,
 	profile: &AcpProfileKey,
-	hold_id: Uuid,
-	hold_generation: u64,
-	kind: ProfileHoldKind,
+	hold: &ProfileHoldEntry,
 	target: WaitSubscriptionTarget,
 	now: DateTime<Utc>,
-) -> Result<Uuid> {
-	let wait_id = Uuid::new_v4();
+) -> Result<i64> {
+	let subscription = now.timestamp_micros();
+	// PostgreSQL keeps microseconds, and `subscription` must match the row.
+	let created_at = DateTime::from_timestamp_micros(subscription).unwrap_or(now);
+	let id = target.wait_id(profile, hold);
+	let existing = ExternalAgentProfileWait::objects()
+		.filter(ExternalAgentProfileWait::field_tenant().eq(profile.tenant.clone()))
+		.filter(ExternalAgentProfileWait::field_id().eq(id))
+		.select_for_update()
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(db_err)?
+		.pop();
+	if let Some(mut wait) = existing {
+		if wait.status == WAIT_READY {
+			// Its answer is on the way.
+			return Ok(wait.created_at.timestamp_micros());
+		}
+		wait.status = WAIT_WAITING.into();
+		wait.run_id = target.run_id;
+		wait.resolution = None;
+		wait.resolved_at = None;
+		wait.delivered_at = None;
+		wait.created_at = created_at;
+		ExternalAgentProfileWait::objects()
+			.save_with_executor(tx, &mut wait)
+			.await
+			.map_err(db_err)?;
+		return Ok(subscription);
+	}
 	let row = ExternalAgentProfileWait {
-		id: wait_id,
+		id,
 		tenant: profile.tenant.clone(),
 		scope_key: profile.scope_key(),
-		hold_id,
-		hold_generation: i64::try_from(hold_generation).unwrap_or(i64::MAX),
-		hold_kind: hold_kind_str(kind).to_owned(),
+		hold_id: hold.hold_id,
+		hold_generation: stored_generation(hold.hold_generation),
+		hold_kind: hold_kind_str(hold.kind).to_owned(),
 		run_id: target.run_id,
 		card_thread_id: target.card_thread_id,
 		queue_name: target.queue_name,
@@ -305,63 +720,15 @@ async fn insert_wait(
 		participant: target.participant,
 		status: WAIT_WAITING.to_owned(),
 		resolution: None,
-		created_at: now,
+		created_at,
 		resolved_at: None,
 		delivered_at: None,
 	};
 	ExternalAgentProfileWait::objects()
-		.insert_with_executor(&mut *tx, &row)
+		.insert_with_executor(tx, &row)
 		.await
 		.map_err(db_err)?;
-	Ok(wait_id)
-}
-
-async fn mark_waits_ready(
-	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	scope_key: &str,
-	hold_id: Uuid,
-	hold_generation: u64,
-	resolution: &ProfileHoldResolution,
-	now: DateTime<Utc>,
-) -> Result<Vec<Uuid>> {
-	let gen_i64 = i64::try_from(hold_generation).unwrap_or(i64::MAX);
-	let waits = ExternalAgentProfileWait::objects()
-		.filter(ExternalAgentProfileWait::field_tenant().eq(tenant.to_owned()))
-		.filter(ExternalAgentProfileWait::field_scope_key().eq(scope_key.to_owned()))
-		.filter(ExternalAgentProfileWait::field_hold_id().eq(hold_id))
-		.filter(ExternalAgentProfileWait::field_hold_generation().eq(gen_i64))
-		.filter(ExternalAgentProfileWait::field_status().eq(WAIT_WAITING))
-		.select_for_update()
-		.skip_locked()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(db_err)?;
-	if waits.is_empty() {
-		return Ok(Vec::new());
-	}
-	let ids: Vec<Uuid> = waits.iter().map(|w| w.id).collect();
-	let resolution_json = serde_json::to_value(resolution)?;
-	let (sql, values) = Query::update()
-		.table(Alias::new(ExternalAgentProfileWait::table_name()))
-		.value_expr(Alias::new("status"), Expr::value(WAIT_READY))
-		.value_expr(Alias::new("resolution"), Expr::value(resolution_json))
-		.value_expr(Alias::new("resolved_at"), Expr::value(now))
-		.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
-		.and_where(Expr::col("id").is_in(ids.into_iter().map(Expr::value)))
-		.and_where(Expr::col("status").eq(Expr::value(WAIT_WAITING)))
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values)).await?;
-
-	let mut cards = Vec::new();
-	for wait in waits {
-		if let Some(card) = wait.card_thread_id
-			&& !cards.contains(&card)
-		{
-			cards.push(card);
-		}
-	}
-	Ok(cards)
+	Ok(subscription)
 }
 
 /// Returns the profile's current `credential_generation` (defaulting to `1`).
@@ -371,16 +738,14 @@ pub(crate) async fn current_credential_generation(
 	profile: &AcpProfileKey,
 ) -> Result<u64> {
 	profile.validate()?;
-	let row = ExternalAgentProfile::objects()
+	Ok(ExternalAgentProfile::objects()
 		.filter(ExternalAgentProfile::field_tenant().eq(tenant.to_owned()))
 		.filter(ExternalAgentProfile::field_scope_key().eq(profile.scope_key()))
-		.all_with_executor(&mut *tx)
+		.all_with_executor(tx)
 		.await
 		.map_err(db_err)?
-		.pop();
-	Ok(row
-		.map(|r| u64::try_from(r.credential_generation.max(1)).unwrap_or(1))
-		.unwrap_or(1))
+		.pop()
+		.map_or(1, |row| credential_generation(&row)))
 }
 
 /// The current generation of the credentials `access`'s person uses for `harness`.
@@ -393,632 +758,789 @@ pub(crate) async fn credential_generation_for(
 	current_credential_generation(access.tx.as_mut(), &tenant, &profile).await
 }
 
-/// Advance the credential generation after a sign-in job succeeded.
-///
-/// An open `SignIn` hold on the same profile is released, whichever job opened
-/// it: they share the account.
-pub(crate) async fn record_signed_in(
+/// Claim the account's one sign-in for `job`.
+pub(crate) async fn begin_sign_in(
+	store: &Store,
 	tx: &mut dyn TransactionExecutor,
 	profile: &AcpProfileKey,
-) -> Result<Vec<Uuid>> {
-	let (mut row, state) = load_or_create_profile_for_update(tx, profile).await?;
-	let current = u64::try_from(row.credential_generation.max(1)).unwrap_or(1);
-	if let Some(hold) = &state.sign_in {
-		return resolve_sign_in(
-			tx,
-			&profile.tenant,
-			profile,
-			hold.hold_id,
-			hold.hold_generation,
-			ProfileHoldResolution::Released {
-				credential_generation: current,
-			},
-		)
-		.await;
+	job: Uuid,
+	observed_generation: u64,
+) -> Result<SignInStart> {
+	let mut locked = Locked::load_or_create(&mut *tx, profile).await?;
+	let current = credential_generation(&locked.row);
+	if observed_generation < current {
+		return Ok(SignInStart::Renewed);
 	}
-	row.credential_generation = i64::try_from(current.saturating_add(1)).unwrap_or(i64::MAX);
-	save_profile(tx, &mut row, &state, Utc::now()).await?;
-	Ok(Vec::new())
+	let now = Utc::now();
+	let (hold, _) = locked.state.join(
+		ProfileHoldKind::SignIn,
+		current,
+		&sign_in_reason(profile),
+		now,
+	);
+	if hold.login.as_ref().is_some_and(|login| login.job != job) {
+		return Ok(SignInStart::Busy);
+	}
+	let replaced = hold.human_request_id.take();
+	hold.login = Some(LoginOwner { job, since: now });
+	hold.expired = false;
+	hold.probe_at = None;
+	hold.check_at = hold.next_check(now);
+	if let Some(request) = replaced {
+		close_request(store, &mut *tx, request, false).await?;
+	}
+	locked.save(tx, now).await?;
+	Ok(SignInStart::Own)
 }
 
-/// Coalesce onto an active `SignIn` hold or open a new `(hold_id, hold_generation)`.
-/// Rejects stale `observed_credential_generation < current` without opening a hold.
+/// Bind the request in which the person signs in to the hold everyone waits for.
+pub(crate) async fn sign_in_asked(
+	tx: &mut dyn TransactionExecutor,
+	profile: &AcpProfileKey,
+	job: Uuid,
+	request: Uuid,
+) -> Result<()> {
+	let Some(mut locked) = Locked::load(&mut *tx, profile).await? else {
+		return Ok(());
+	};
+	if let Some(hold) = locked.state.sign_in.as_mut()
+		&& hold.login.as_ref().is_some_and(|login| login.job == job)
+	{
+		hold.human_request_id = Some(request);
+		locked.save(tx, Utc::now()).await?;
+	}
+	Ok(())
+}
+
+/// Settle the hold that `job` drove. A success renews the account whichever job
+/// reports it. Every other end counts only for the job that owns the sign-in.
+pub(crate) async fn sign_in_ended(
+	store: &Store,
+	tx: &mut dyn TransactionExecutor,
+	profile: &AcpProfileKey,
+	job: Uuid,
+	request: Option<Uuid>,
+	end: SignInEnd,
+) -> Result<()> {
+	let mut locked = Locked::load_or_create(&mut *tx, profile).await?;
+	let now = Utc::now();
+	let owns = locked
+		.state
+		.sign_in
+		.as_ref()
+		.and_then(|hold| hold.login.as_ref())
+		.is_some_and(|login| login.job == job);
+	match end {
+		SignInEnd::SignedIn => {
+			let next = credential_generation(&locked.row).saturating_add(1);
+			locked.row.credential_generation = stored_generation(next);
+			let released = locked.released();
+			locked
+				.close_hold(store, &mut *tx, ProfileHoldKind::SignIn, &released, now)
+				.await?;
+		}
+		SignInEnd::Declined if owns => {
+			locked
+				.close_hold(
+					store,
+					&mut *tx,
+					ProfileHoldKind::SignIn,
+					&sign_in_declined(),
+					now,
+				)
+				.await?;
+		}
+		SignInEnd::Expired if owns => locked.expire_sign_in(&mut *tx, now).await?,
+		SignInEnd::Abandoned if owns => {
+			let hold = locked.state.sign_in.as_mut().expect("owner has a hold");
+			hold.login = None;
+			hold.hand_over(now);
+		}
+		SignInEnd::Declined | SignInEnd::Expired | SignInEnd::Abandoned => {}
+	}
+	if let Some(request) = request {
+		close_request(store, &mut *tx, request, end == SignInEnd::SignedIn).await?;
+	}
+	locked.save(tx, now).await
+}
+
+impl Locked {
+	/// Nobody signed in. The waiters stay, and a person decides how to go on.
+	async fn expire_sign_in(
+		&mut self,
+		tx: &mut dyn TransactionExecutor,
+		now: DateTime<Utc>,
+	) -> Result<()> {
+		let Some(hold) = self.state.sign_in.as_mut() else {
+			return Ok(());
+		};
+		hold.login = None;
+		hold.human_request_id = None;
+		hold.expired = true;
+		hold.reason = format!("External Agent sign-in expired after {SIGN_IN_SECONDS} seconds.");
+		hold.check_at = now;
+		let notice = ProfileHoldResolution::Expired {
+			reason: hold.reason.clone(),
+		};
+		// A notice on a row that keeps waiting: the Card shows the expiry, and the
+		// subscription itself is not consumed.
+		let (sql, values) = Query::update()
+			.table(Alias::new(ExternalAgentProfileWait::table_name()))
+			.value_expr(
+				Alias::new("resolution"),
+				Expr::value(serde_json::to_value(notice)?),
+			)
+			.and_where(Expr::col("tenant").eq(Expr::value(self.profile.tenant.clone())))
+			.and_where(Expr::col("hold_id").eq(Expr::value(hold.hold_id)))
+			.and_where(
+				Expr::col("hold_generation")
+					.eq(Expr::value(stored_generation(hold.hold_generation))),
+			)
+			.and_where(Expr::col("status").eq(Expr::value(WAIT_WAITING)))
+			.and_where(Expr::col("card_thread_id").is_not_null())
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(values)).await?;
+		Ok(())
+	}
+}
+
+fn sign_in_reason(profile: &AcpProfileKey) -> String {
+	format!(
+		"Sign in required for External Agent {}.",
+		profile.harness.as_str()
+	)
+}
+
+fn sign_in_declined() -> ProfileHoldResolution {
+	ProfileHoldResolution::Declined {
+		reason: "The requester declined the External Agent sign-in.".into(),
+	}
+}
+
+/// Subscribe to the account's sign-in. A refusal of older credentials opens no
+/// hold, because the account signed in again since.
 pub(crate) async fn open_or_join_sign_in(
 	tx: &mut dyn TransactionExecutor,
 	profile: &AcpProfileKey,
 	observed_credential_generation: u64,
-	login_job_id: Option<Uuid>,
-	human_request_id: Option<Uuid>,
 	target: WaitSubscriptionTarget,
 ) -> Result<SignInHoldJoin> {
-	let (mut row, mut state) = load_or_create_profile_for_update(tx, profile).await?;
-	let current_generation = u64::try_from(row.credential_generation.max(1)).unwrap_or(1);
+	let mut locked = Locked::load_or_create(&mut *tx, profile).await?;
+	let current_generation = credential_generation(&locked.row);
 	if observed_credential_generation < current_generation {
 		return Ok(SignInHoldJoin::StaleGeneration { current_generation });
 	}
 	let now = Utc::now();
-	let (entry, is_new_hold) = match state.sign_in.as_mut() {
-		Some(existing) if !existing.expired => {
-			if existing.login_job_id.is_none() {
-				existing.login_job_id = login_job_id;
-			}
-			if existing.human_request_id.is_none() {
-				existing.human_request_id = human_request_id;
-			}
-			(existing.clone(), false)
-		}
-		_ => {
-			let hold_generation = state.allocate_generation(ProfileHoldKind::SignIn);
-			let entry = ProfileHoldEntry {
-				hold_id: Uuid::new_v4(),
-				hold_generation,
-				credential_generation: current_generation,
-				kind: ProfileHoldKind::SignIn,
-				reason: format!(
-					"Sign in required for External Agent {}.",
-					profile.harness.as_str()
-				),
-				human_request_id,
-				login_job_id,
-				secret_name: None,
-				outage_scope: None,
-				resets_at: None,
-				expired: false,
-				opened_at: now,
-			};
-			state.sign_in = Some(entry.clone());
-			(entry, true)
-		}
-	};
-	save_profile(tx, &mut row, &state, now).await?;
-	insert_wait(
-		tx,
-		profile,
-		entry.hold_id,
-		entry.hold_generation,
+	let (hold, is_new_hold) = locked.state.join(
 		ProfileHoldKind::SignIn,
-		target,
+		current_generation,
+		&sign_in_reason(profile),
 		now,
-	)
-	.await?;
-	Ok(SignInHoldJoin::Opened {
-		hold: entry.to_record(profile),
+	);
+	let hold = hold.clone();
+	let subscription = subscribe(&mut *tx, profile, &hold, target, now).await?;
+	locked.save(tx, now).await?;
+	Ok(SignInHoldJoin::Opened(HoldJoin {
+		hold: hold.to_record(profile),
 		is_new_hold,
-	})
+		subscription,
+	}))
 }
 
-/// Resolve an active `SignIn` hold strictly fenced on `(hold_id, hold_generation)`.
-/// Returns distinct affected `card_thread_id`s for post-commit wake hints.
-pub(crate) async fn resolve_sign_in(
-	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	profile: &AcpProfileKey,
-	hold_id: Uuid,
-	hold_generation: u64,
-	resolution: ProfileHoldResolution,
-) -> Result<Vec<Uuid>> {
-	profile.validate()?;
-	let scope_key = profile.scope_key();
-	let Some(mut row) = ExternalAgentProfile::objects()
-		.filter(ExternalAgentProfile::field_tenant().eq(tenant.to_owned()))
-		.filter(ExternalAgentProfile::field_scope_key().eq(scope_key.clone()))
-		.select_for_update()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(db_err)?
-		.pop()
-	else {
-		return Ok(Vec::new());
-	};
-	let mut state: ProfileCoordinatorState = serde_json::from_value(row.state.0.clone())?;
-	let matches = state
-		.sign_in
-		.as_ref()
-		.is_some_and(|h| h.hold_id == hold_id && h.hold_generation == hold_generation);
-	if !matches {
-		return Ok(Vec::new());
-	}
-	let now = Utc::now();
-	let effective_resolution = match resolution {
-		ProfileHoldResolution::Released {
-			credential_generation,
-		} => {
-			let current = u64::try_from(row.credential_generation.max(1)).unwrap_or(1);
-			let next = current.saturating_add(1).max(credential_generation);
-			row.credential_generation = i64::try_from(next).unwrap_or(i64::MAX);
-			state.sign_in = None;
-			ProfileHoldResolution::Released {
-				credential_generation: next,
-			}
-		}
-		ProfileHoldResolution::Declined { reason } => {
-			state.sign_in = None;
-			ProfileHoldResolution::Declined { reason }
-		}
-		ProfileHoldResolution::Expired { reason } => {
-			if let Some(active) = state.sign_in.as_mut() {
-				active.expired = true;
-				active.reason.clone_from(&reason);
-			}
-			ProfileHoldResolution::Expired { reason }
-		}
-	};
-	save_profile(tx, &mut row, &state, now).await?;
-	mark_waits_ready(
-		tx,
-		tenant,
-		&scope_key,
-		hold_id,
-		hold_generation,
-		&effective_resolution,
-		now,
-	)
-	.await
-}
-
-/// Resolve any active `SignIn` hold bound to `request_id` (used when OAuth
-/// completes or is declined via `close_external_agent_sign_in`).
-pub(crate) async fn resolve_sign_in_for_request(
-	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	request_id: Uuid,
-	done: bool,
-) -> Result<Vec<Uuid>> {
-	let target_id = request_id.to_string();
-	let rows = ExternalAgentProfile::objects()
-		.filter(ExternalAgentProfile::field_tenant().eq(tenant.to_owned()))
-		.select_for_update()
-		.skip_locked()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(db_err)?;
-	let mut cards = Vec::new();
-	for row in rows {
-		let state: ProfileCoordinatorState = serde_json::from_value(row.state.0.clone())?;
-		let Some(sign_in) = state.sign_in else {
-			continue;
-		};
-		if sign_in.human_request_id != Some(request_id)
-			&& row.state.0["sign_in"]["human_request_id"].as_str() != Some(target_id.as_str())
-		{
-			continue;
-		}
-		let profile = AcpProfileKey::new(
-			row.tenant.clone(),
-			row.requester_subject.clone(),
-			parse_harness(&row.harness)?,
-		)?;
-		let resolution = if done {
-			ProfileHoldResolution::Released {
-				credential_generation: u64::try_from(row.credential_generation.max(1)).unwrap_or(1),
-			}
-		} else {
-			ProfileHoldResolution::Declined {
-				reason: "Requester declined External Agent sign-in.".into(),
-			}
-		};
-		cards.extend(
-			resolve_sign_in(
-				tx,
-				tenant,
-				&profile,
-				sign_in.hold_id,
-				sign_in.hold_generation,
-				resolution,
-			)
-			.await?,
-		);
-	}
-	cards.sort_unstable();
-	cards.dedup();
-	Ok(cards)
-}
-
-/// Transition active `SignIn` holds older than `SIGN_IN_SECONDS` into a
-/// resumable expired hold without dropping waiting subscriptions (ADR 0252).
-pub(crate) async fn expire_stale_sign_in_holds(
-	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	now: DateTime<Utc>,
-) -> Result<Vec<Uuid>> {
-	let cutoff = now - Duration::seconds(SIGN_IN_SECONDS);
-	let rows = ExternalAgentProfile::objects()
-		.filter(ExternalAgentProfile::field_tenant().eq(tenant.to_owned()))
-		.select_for_update()
-		.skip_locked()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(db_err)?;
-	let mut cards = Vec::new();
-	for row in rows {
-		let state: ProfileCoordinatorState = serde_json::from_value(row.state.0.clone())?;
-		let Some(sign_in) = state.sign_in else {
-			continue;
-		};
-		if sign_in.expired || sign_in.opened_at > cutoff {
-			continue;
-		}
-		let profile = AcpProfileKey::new(
-			row.tenant.clone(),
-			row.requester_subject.clone(),
-			parse_harness(&row.harness)?,
-		)?;
-		cards.extend(
-			resolve_sign_in(
-				tx,
-				tenant,
-				&profile,
-				sign_in.hold_id,
-				sign_in.hold_generation,
-				ProfileHoldResolution::Expired {
-					reason: format!(
-						"External Agent sign-in expired after {SIGN_IN_SECONDS} seconds."
-					),
-				},
-			)
-			.await?,
-		);
-	}
-	cards.sort_unstable();
-	cards.dedup();
-	Ok(cards)
-}
-
-/// Release active `AllowanceOutage` holds whose `resets_at` deadline has passed
-/// so subscribed Cards and Runs resume automatically (ADR 0252 §6).
-pub(crate) async fn resolve_due_allowance_outages(
-	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	now: DateTime<Utc>,
-) -> Result<Vec<Uuid>> {
-	let rows = ExternalAgentProfile::objects()
-		.filter(ExternalAgentProfile::field_tenant().eq(tenant.to_owned()))
-		.select_for_update()
-		.skip_locked()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(db_err)?;
-	let mut cards = Vec::new();
-	for row in rows {
-		let state: ProfileCoordinatorState = serde_json::from_value(row.state.0.clone())?;
-		let Some(outage) = state.allowance_outage else {
-			continue;
-		};
-		if !outage.resets_at.is_some_and(|at| at <= now) {
-			continue;
-		}
-		let profile = AcpProfileKey::new(
-			row.tenant.clone(),
-			row.requester_subject.clone(),
-			parse_harness(&row.harness)?,
-		)?;
-		cards.extend(
-			resolve_allowance_outage(tx, tenant, &profile, outage.hold_id, outage.hold_generation)
-				.await?,
-		);
-	}
-	cards.sort_unstable();
-	cards.dedup();
-	Ok(cards)
-}
-
-/// Open or join a coalesced `ApiKey` hold for a missing secret only (ADR 0188).
+/// Subscribe to a hold for a missing secret (ADR 0188). The next [`tick`] checks
+/// the secret again, so a key saved just before this commit is not missed.
 pub(crate) async fn open_or_join_api_key_hold(
 	tx: &mut dyn TransactionExecutor,
 	profile: &AcpProfileKey,
-	secret_name: &str,
 	reason: &str,
-	human_request_id: Option<Uuid>,
 	target: WaitSubscriptionTarget,
-) -> Result<ApiKeyHoldJoin> {
-	let (mut row, mut state) = load_or_create_profile_for_update(tx, profile).await?;
-	let current_generation = u64::try_from(row.credential_generation.max(1)).unwrap_or(1);
+) -> Result<HoldJoin> {
+	let mut locked = Locked::load_or_create(&mut *tx, profile).await?;
 	let now = Utc::now();
-	let (entry, is_new_hold) = match state.api_key.as_mut() {
-		Some(existing)
-			if !existing.expired && existing.secret_name.as_deref() == Some(secret_name) =>
-		{
-			if existing.human_request_id.is_none() {
-				existing.human_request_id = human_request_id;
-			}
-			(existing.clone(), false)
-		}
-		_ => {
-			let hold_generation = state.allocate_generation(ProfileHoldKind::ApiKey);
-			let entry = ProfileHoldEntry {
-				hold_id: Uuid::new_v4(),
-				hold_generation,
-				credential_generation: current_generation,
-				kind: ProfileHoldKind::ApiKey,
-				reason: reason.to_owned(),
-				human_request_id,
-				login_job_id: None,
-				secret_name: Some(secret_name.to_owned()),
-				outage_scope: None,
-				resets_at: None,
-				expired: false,
-				opened_at: now,
-			};
-			state.api_key = Some(entry.clone());
-			(entry, true)
-		}
-	};
-	save_profile(tx, &mut row, &state, now).await?;
-	insert_wait(
-		tx,
-		profile,
-		entry.hold_id,
-		entry.hold_generation,
-		ProfileHoldKind::ApiKey,
-		target,
-		now,
-	)
-	.await?;
-	Ok(ApiKeyHoldJoin {
-		hold: entry.to_record(profile),
+	let generation = credential_generation(&locked.row);
+	let (hold, is_new_hold) = locked
+		.state
+		.join(ProfileHoldKind::ApiKey, generation, reason, now);
+	let hold = hold.clone();
+	let subscription = subscribe(&mut *tx, profile, &hold, target, now).await?;
+	locked.save(tx, now).await?;
+	Ok(HoldJoin {
+		hold: hold.to_record(profile),
 		is_new_hold,
+		subscription,
 	})
 }
 
-/// Produce an explicit `ExternalAgentSignal::ApiKeyRejected` for a refused
-/// entered key without entering `ApiKeyHold` (ADR 0188, ADR 0252).
-#[allow(dead_code)] // Consumed by direct-seat adapter observation mapping in PR 4.
-pub(crate) fn classify_api_key_rejected(
-	profile: AcpProfileKey,
-	secret_name: impl Into<String>,
-	owner_scope: SecretOwnerScope,
-	reason: impl Into<String>,
-	dispatch: DispatchProof,
-) -> ExternalAgentSignal {
-	ExternalAgentSignal::ApiKeyRejected {
-		profile,
-		secret_name: secret_name.into(),
-		owner_scope,
-		reason: reason.into(),
-		dispatch,
-	}
-}
-
-/// Re-evaluate open `ApiKey` holds on `secret_name` after a personal or Tenant
-/// Secret write, respecting personal-over-Tenant precedence via
-/// `call_secret_for`. Performs secret lookups outside database locks so no
-/// transaction is held across secret-store I/O.
-pub(crate) async fn re_evaluate_api_key_holds_for_secret(
-	store: &Store,
-	tenant: &str,
-	secret_name: &str,
-	affected_subject: Option<&str>,
-) -> Result<Vec<Uuid>> {
-	let Some(tenant_secrets) = store.tenant_secrets.as_ref() else {
-		return Ok(Vec::new());
-	};
-	let scope = TenancyScope::tenant(tenant)?;
-	let candidates: Vec<(AcpProfileKey, Uuid, u64, Option<Uuid>)> = {
-		let mut tx = store.pool.begin(&scope).await?;
-		let mut query = ExternalAgentProfile::objects()
-			.filter(ExternalAgentProfile::field_tenant().eq(tenant.to_owned()));
-		if let Some(subject) = affected_subject {
-			query = query.filter(ExternalAgentProfile::field_requester_subject().eq(subject));
-		}
-		let rows = query.all_with_executor(&mut *tx).await.map_err(db_err)?;
-		tx.commit().await?;
-		let mut found = Vec::new();
-		for row in rows {
-			let state: ProfileCoordinatorState = serde_json::from_value(row.state.0)?;
-			let Some(api_key) = state.api_key else {
-				continue;
-			};
-			if api_key.secret_name.as_deref() != Some(secret_name) {
-				continue;
-			}
-			let profile = AcpProfileKey::new(
-				row.tenant,
-				row.requester_subject,
-				parse_harness(&row.harness)?,
-			)?;
-			found.push((
-				profile,
-				api_key.hold_id,
-				api_key.hold_generation,
-				api_key.human_request_id,
-			));
-		}
-		found
-	};
-	if candidates.is_empty() {
-		return Ok(Vec::new());
-	}
-
-	let mut usable = Vec::new();
-	for (profile, hold_id, hold_generation, human_request_id) in candidates {
-		let probe_id = Uuid::new_v4();
-		let call = super::egress::claude_secret_call(probe_id, tenant);
-		if tenant_secrets
-			.call_secret_for(
-				tenant,
-				Some(&profile.requester_subject),
-				secret_name,
-				aidash_domain::tool::SecretOwner::Any,
-				CLAUDE_API_ORIGIN,
-				call,
-			)
-			.await
-			.is_ok()
-		{
-			usable.push((profile, hold_id, hold_generation, human_request_id));
-		}
-	}
-	if usable.is_empty() {
-		return Ok(Vec::new());
-	}
-
-	let mut tx = store.pool.begin(&scope).await?;
-	let mut cards = Vec::new();
-	let now = Utc::now();
-	for (profile, hold_id, hold_generation, human_request_id) in usable {
-		let scope_key = profile.scope_key();
-		let Some(mut row) = ExternalAgentProfile::objects()
-			.filter(ExternalAgentProfile::field_tenant().eq(tenant.to_owned()))
-			.filter(ExternalAgentProfile::field_scope_key().eq(scope_key.clone()))
-			.select_for_update()
-			.all_with_executor(&mut *tx)
-			.await
-			.map_err(db_err)?
-			.pop()
-		else {
-			continue;
-		};
-		let mut state: ProfileCoordinatorState = serde_json::from_value(row.state.0.clone())?;
-		let matches = state
-			.api_key
-			.as_ref()
-			.is_some_and(|h| h.hold_id == hold_id && h.hold_generation == hold_generation);
-		if !matches {
-			continue;
-		}
-		let credential_generation = u64::try_from(row.credential_generation.max(1)).unwrap_or(1);
-		state.api_key = None;
-		save_profile(&mut *tx, &mut row, &state, now).await?;
-		if let Some(req_id) = human_request_id
-			&& crate::apps::execution::models::HumanRequest::read_in(&mut *tx, req_id, false)
-				.await?
-				.is_some_and(|req| req.response.is_none())
-		{
-			store
-				.answer_in(&mut *tx, req_id, json!({"done": true}), "system")
-				.await?;
-		}
-		cards.extend(
-			mark_waits_ready(
-				&mut *tx,
-				tenant,
-				&scope_key,
-				hold_id,
-				hold_generation,
-				&ProfileHoldResolution::Released {
-					credential_generation,
-				},
-				now,
-			)
-			.await?,
-		);
-	}
-	tx.commit().await?;
-	cards.sort_unstable();
-	cards.dedup();
-	Ok(cards)
-}
-
-/// Open or join a shared `AllowanceOutage` hold and its ADR 0184
-/// `dependency_outages` record atomically inside the caller's transaction
-/// (never opening an isolated untracked DB transaction; ADR 0252).
+/// Subscribe to a shared `AllowanceOutage` hold and its ADR 0184
+/// `dependency_outages` record inside the caller's transaction (ADR 0252).
 pub(crate) async fn open_or_join_allowance_outage(
 	tx: &mut dyn TransactionExecutor,
 	profile: &AcpProfileKey,
 	resets_at: Option<DateTime<Utc>>,
 	reason: &str,
-	run_id: Uuid,
+	run_id: Option<Uuid>,
 	target: WaitSubscriptionTarget,
-) -> Result<AllowanceOutageJoin> {
-	let (mut row, mut state) = load_or_create_profile_for_update(tx, profile).await?;
-	let current_generation = u64::try_from(row.credential_generation.max(1)).unwrap_or(1);
-	let scope_key = profile.scope_key();
-	let (outage_id, dependency_wait) =
-		outages::refused_allowance_in(tx, &profile.tenant, &scope_key, run_id, reason, resets_at)
-			.await?;
+) -> Result<HoldJoin> {
+	let mut locked = Locked::load_or_create(&mut *tx, profile).await?;
+	if let Some(run) = run_id {
+		outages::refused_allowance_in(
+			&mut *tx,
+			&profile.tenant,
+			&profile.scope_key(),
+			run,
+			reason,
+			resets_at,
+		)
+		.await?;
+	}
 	let now = Utc::now();
-	let (entry, is_new_hold) = match state.allowance_outage.as_mut() {
-		Some(existing) if !existing.expired => {
-			if let Some(at) = resets_at {
-				existing.resets_at = Some(existing.resets_at.map_or(at, |prev| prev.max(at)));
-			}
-			existing.reason = reason.to_owned();
-			(existing.clone(), false)
-		}
-		_ => {
-			let hold_generation = state.allocate_generation(ProfileHoldKind::AllowanceOutage);
-			let entry = ProfileHoldEntry {
-				hold_id: Uuid::new_v4(),
-				hold_generation,
-				credential_generation: current_generation,
-				kind: ProfileHoldKind::AllowanceOutage,
-				reason: reason.to_owned(),
-				human_request_id: None,
-				login_job_id: None,
-				secret_name: None,
-				outage_scope: Some(outage_id),
-				resets_at,
-				expired: false,
-				opened_at: now,
-			};
-			state.allowance_outage = Some(entry.clone());
-			(entry, true)
-		}
+	let generation = credential_generation(&locked.row);
+	let (hold, is_new_hold) =
+		locked
+			.state
+			.join(ProfileHoldKind::AllowanceOutage, generation, reason, now);
+	reason.clone_into(&mut hold.reason);
+	hold.resets_at = match (hold.resets_at.filter(|at| *at > now), resets_at) {
+		(Some(known), Some(reported)) => Some(known.max(reported)),
+		(known, reported) => reported.or(known),
 	};
-	save_profile(tx, &mut row, &state, now).await?;
-	insert_wait(
-		tx,
-		profile,
-		entry.hold_id,
-		entry.hold_generation,
-		ProfileHoldKind::AllowanceOutage,
-		target,
-		now,
-	)
-	.await?;
-	Ok(AllowanceOutageJoin {
-		hold: entry.to_record(profile),
+	hold.probe_at = hold.resets_at.is_none().then(|| {
+		hold.probe_at
+			.unwrap_or_else(|| now + probe_delay(hold.probes))
+	});
+	hold.check_at = if hold.resets_at.is_some() {
+		hold.next_check(now)
+	} else {
+		now
+	};
+	let hold = hold.clone();
+	let subscription = subscribe(&mut *tx, profile, &hold, target, now).await?;
+	locked.save(tx, now).await?;
+	Ok(HoldJoin {
+		hold: hold.to_record(profile),
 		is_new_hold,
-		dependency_wait,
+		subscription,
 	})
 }
 
-/// Resolve an active `AllowanceOutage` hold fenced on `(hold_id, hold_generation)`.
-pub(crate) async fn resolve_allowance_outage(
+/// The secret a call for one person uses now: whose it is and which version.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct EffectiveKey {
+	pub owner: SecretOwnerScope,
+	pub secret: Uuid,
+	pub version: String,
+}
+
+/// Resolve `anthropic_api_key` for `subject` from its metadata, exactly as a call
+/// does: the person's own secret hides the Tenant's even when it cannot be used.
+pub(crate) async fn effective_api_key(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
-	profile: &AcpProfileKey,
+	subject: &str,
+) -> Result<Option<EffectiveKey>> {
+	use crate::apps::identity::models::tenant_secrets::TenantSecret;
+	use aidash_domain::tenant_secrets::{self, State};
+	let rows = TenantSecret::objects()
+		.filter(TenantSecret::field_tenant().eq(tenant.to_owned()))
+		.filter(TenantSecret::field_name().eq(CLAUDE_API_KEY_SECRET))
+		.filter(TenantSecret::field_state().ne("deleted"))
+		.all_with_executor(tx)
+		.await
+		.map_err(db_err)?
+		.into_iter()
+		.map(|row| Ok(serde_json::from_value(serde_json::to_value(row)?)?))
+		.collect::<Result<Vec<tenant_secrets::TenantSecret>>>()?;
+	let personal = rows
+		.iter()
+		.find(|row| row.owner.as_deref() == Some(subject));
+	let shared = rows.iter().find(|row| row.owner.is_none());
+	Ok(
+		tenant_secrets::pick_secret(personal, shared, aidash_domain::tool::SecretOwner::Any)
+			.filter(|row| {
+				row.state == State::Active
+					&& tenant_secrets::permits(&row.hosts, CLAUDE_API_ORIGIN).unwrap_or(false)
+			})
+			.and_then(|row| {
+				Some(EffectiveKey {
+					owner: if row.owner.is_some() {
+						SecretOwnerScope::Personal
+					} else {
+						SecretOwnerScope::Tenant
+					},
+					secret: row.id,
+					version: row.pinned_version.clone()?,
+				})
+			}),
+	)
+}
+
+/// Ask the next [`tick`] to look at the Tenant's API-key holds now. It checks the
+/// effective secret in the transaction that releases them, so this is only a hint.
+pub(crate) async fn api_key_changed(store: &Store, tenant: &str) -> Result<()> {
+	let mut tx = store.pool.begin(&TenancyScope::tenant(tenant)?).await?;
+	let profiles = ExternalAgentProfile::objects()
+		.filter(ExternalAgentProfile::field_tenant().eq(tenant.to_owned()))
+		.filter(ExternalAgentProfile::field_due_at().is_not_null())
+		.order_by(&["id"])
+		.select_for_update()
+		.all_with_executor(tx.as_mut())
+		.await
+		.map_err(db_err)?;
+	let now = Utc::now();
+	for row in profiles {
+		let mut locked = Locked {
+			state: serde_json::from_value(row.state.0.clone())?,
+			profile: profile_of(&row)?,
+			row,
+		};
+		if let Some(hold) = locked.state.api_key.as_mut() {
+			hold.check_at = now;
+			locked.save(tx.as_mut(), now).await?;
+		}
+	}
+	tx.commit().await
+}
+
+/// How the hold a seat's Run subscribed to was resolved. The answer stays the
+/// same until the Run joins the hold again.
+pub(crate) async fn run_hold(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	run: Uuid,
 	hold_id: Uuid,
 	hold_generation: u64,
-) -> Result<Vec<Uuid>> {
-	profile.validate()?;
-	let scope_key = profile.scope_key();
-	let Some(mut row) = ExternalAgentProfile::objects()
-		.filter(ExternalAgentProfile::field_tenant().eq(tenant.to_owned()))
-		.filter(ExternalAgentProfile::field_scope_key().eq(scope_key.clone()))
+	now: DateTime<Utc>,
+) -> Result<ExternalAgentSeatHoldState> {
+	let Some(mut wait) = ExternalAgentProfileWait::objects()
+		.filter(ExternalAgentProfileWait::field_tenant().eq(tenant.to_owned()))
+		.filter(ExternalAgentProfileWait::field_run_id().eq(run))
+		.filter(ExternalAgentProfileWait::field_card_thread_id().is_null())
+		.filter(ExternalAgentProfileWait::field_hold_id().eq(hold_id))
+		.filter(
+			ExternalAgentProfileWait::field_hold_generation()
+				.eq(stored_generation(hold_generation)),
+		)
 		.select_for_update()
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(db_err)?
 		.pop()
 	else {
-		return Ok(Vec::new());
+		// Without a subscription nothing would ever wake the Run.
+		return Ok(ExternalAgentSeatHoldState::Released);
 	};
-	let mut state: ProfileCoordinatorState = serde_json::from_value(row.state.0.clone())?;
-	let matches = state
-		.allowance_outage
-		.as_ref()
-		.is_some_and(|h| h.hold_id == hold_id && h.hold_generation == hold_generation);
-	if !matches {
-		return Ok(Vec::new());
+	if wait.status == WAIT_WAITING {
+		return Ok(ExternalAgentSeatHoldState::Open);
 	}
-	let credential_generation = u64::try_from(row.credential_generation.max(1)).unwrap_or(1);
+	let state = match wait
+		.resolution
+		.as_ref()
+		.map(|resolution| serde_json::from_value::<ProfileHoldResolution>(resolution.0.clone()))
+		.transpose()?
+	{
+		Some(ProfileHoldResolution::Declined { reason }) => {
+			ExternalAgentSeatHoldState::Declined { reason }
+		}
+		_ => ExternalAgentSeatHoldState::Released,
+	};
+	if wait.status == WAIT_READY {
+		wait.status = WAIT_DELIVERED.into();
+		wait.delivered_at = Some(now);
+		ExternalAgentProfileWait::objects()
+			.save_with_executor(tx, &mut wait)
+			.await
+			.map_err(db_err)?;
+	}
+	Ok(state)
+}
+
+/// The account whose hold an answer to `request` decides. The caller locks it
+/// before the request (see the lock order above).
+pub(crate) async fn answered_profile(
+	tx: &mut dyn TransactionExecutor,
+	request: &HumanRequest,
+) -> Result<Option<AcpProfileKey>> {
+	if let Some(prompt) = HoldPrompt::parse(&request.prompt) {
+		return Ok(Some(prompt.profile));
+	}
+	if request.kind != SIGN_IN_REQUEST_KIND {
+		return Ok(None);
+	}
+	use crate::apps::execution::capabilities::models::CoreOperations;
+	let facts = crate::apps::execution::services::human_interaction::external_agent_sign_in(
+		&request.prompt,
+	)?;
+	CoreOperations::objects()
+		.filter(CoreOperations::field_id().eq(facts.external_agent_operation))
+		.filter(CoreOperations::field_run_id().eq(request.run_id))
+		.all_with_executor(tx)
+		.await
+		.map_err(db_err)?
+		.pop()
+		.map(|row| AcpProfileKey::new(row.tenant, row.principal, facts.harness).map_err(Into::into))
+		.transpose()
+}
+
+pub(crate) async fn lock_profile(
+	tx: &mut dyn TransactionExecutor,
+	profile: &AcpProfileKey,
+) -> Result<()> {
+	Locked::load(tx, profile).await.map(|_| ())
+}
+
+/// Apply a person's answer to the hold it belongs to, in the transaction that
+/// saves the answer. An answer to a hold that ended meanwhile changes nothing.
+pub(crate) async fn apply_answer(
+	store: &Store,
+	tx: &mut dyn TransactionExecutor,
+	profile: &AcpProfileKey,
+	request: &HumanRequest,
+	response: &Value,
+) -> Result<()> {
+	let Some(mut locked) = Locked::load(&mut *tx, profile).await? else {
+		return Ok(());
+	};
+	let Some(kind) = KINDS.into_iter().find(|kind| {
+		locked
+			.state
+			.hold(*kind)
+			.is_some_and(|hold| hold.human_request_id == Some(request.id))
+	}) else {
+		return Ok(());
+	};
 	let now = Utc::now();
-	state.allowance_outage = None;
-	save_profile(tx, &mut row, &state, now).await?;
-	outages::resolve_allowance_in(tx, tenant, &scope_key).await?;
-	mark_waits_ready(
-		tx,
-		tenant,
-		&scope_key,
-		hold_id,
-		hold_generation,
-		&ProfileHoldResolution::Released {
-			credential_generation,
-		},
-		now,
-	)
-	.await
+	let choice = if HoldPrompt::parse(&request.prompt).is_some() {
+		HoldChoice::from_response(response)?
+	} else {
+		HoldChoice::Decline
+	};
+	match choice {
+		HoldChoice::Decline => {
+			let resolution = if kind == ProfileHoldKind::SignIn {
+				sign_in_declined()
+			} else {
+				ProfileHoldResolution::Declined {
+					reason: "The requester declined to continue this External Agent work.".into(),
+				}
+			};
+			locked
+				.close_hold(store, &mut *tx, kind, &resolution, now)
+				.await?;
+		}
+		HoldChoice::Retry => {
+			if kind == ProfileHoldKind::ApiKey {
+				locked.state.api_key_tried = None;
+			}
+			locked
+				.state
+				.slot(kind)
+				.as_mut()
+				.expect("hold is open")
+				.hand_over(now);
+		}
+	}
+	locked.save(tx, now).await
+}
+
+/// An Operation admitted while a hold was open finished its work, so the account
+/// answers again and everyone may go on.
+pub(crate) async fn account_answered(
+	store: &Store,
+	tx: &mut dyn TransactionExecutor,
+	profile: &AcpProfileKey,
+	operation: Uuid,
+) -> Result<()> {
+	use crate::apps::execution::capabilities::models::CoreOperations;
+	let open = ExternalAgentProfile::objects()
+		.filter(ExternalAgentProfile::field_tenant().eq(profile.tenant.clone()))
+		.filter(ExternalAgentProfile::field_scope_key().eq(profile.scope_key()))
+		.filter(ExternalAgentProfile::field_due_at().is_not_null())
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(db_err)?;
+	if open.is_empty() {
+		return Ok(());
+	}
+	let Some(admitted_at) = CoreOperations::objects()
+		.filter(CoreOperations::field_id().eq(operation))
+		.filter(CoreOperations::field_tenant().eq(profile.tenant.clone()))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(db_err)?
+		.pop()
+		.map(|row| row.created_at)
+	else {
+		return Ok(());
+	};
+	let Some(mut locked) = Locked::load(&mut *tx, profile).await? else {
+		return Ok(());
+	};
+	let now = Utc::now();
+	let released = locked.released();
+	for kind in KINDS {
+		// A running sign-in belongs to the person who is completing it.
+		if locked
+			.state
+			.hold(kind)
+			.is_some_and(|hold| hold.opened_at < admitted_at && hold.login.is_none())
+		{
+			locked
+				.close_hold(store, &mut *tx, kind, &released, now)
+				.await?;
+		}
+	}
+	locked.save(tx, now).await
+}
+
+/// Profiles whose holds need attention, in the order they became due.
+pub(crate) async fn due_profiles(
+	tx: &mut dyn TransactionExecutor,
+	now: DateTime<Utc>,
+	after: Option<(DateTime<Utc>, Uuid)>,
+	limit: u64,
+) -> Result<Vec<(DateTime<Utc>, Uuid, String)>> {
+	let mut query = Query::select();
+	query
+		.columns(["due_at", "id", "tenant"].map(Alias::new))
+		.from(Alias::new(ExternalAgentProfile::table_name()))
+		.and_where(Expr::col("due_at").lte(Expr::value(now)))
+		.order_by(Alias::new("due_at"), Order::Asc)
+		.order_by(Alias::new("id"), Order::Asc)
+		.limit(limit);
+	if let Some((due_at, id)) = after {
+		query.and_where(
+			Expr::col("due_at")
+				.gt(Expr::value(due_at))
+				.or(Expr::col("due_at")
+					.eq(Expr::value(due_at))
+					.and(Expr::col("id").gt(Expr::value(id)))),
+		);
+	}
+	let (sql, values) = query.build(PostgresQueryBuilder);
+	let rows = tx.fetch_all(&sql, convert_values(values)).await?;
+	rows.into_iter()
+		.map(|row| {
+			let data = reinhardt::db::orm::QueryRow::from_backend_row(row).data;
+			Ok((
+				serde_json::from_value(data["due_at"].clone())?,
+				serde_json::from_value(data["id"].clone())?,
+				serde_json::from_value(data["tenant"].clone())?,
+			))
+		})
+		.collect()
+}
+
+/// The Run in whose Thread a person sees the hold's request: a waiter itself, or
+/// the Conductor of the Card whose item waits.
+async fn asking_run(
+	tx: &mut dyn TransactionExecutor,
+	profile: &AcpProfileKey,
+	hold: &ProfileHoldEntry,
+) -> Result<Option<Run>> {
+	for wait in waiting(&mut *tx, profile, hold, None).await? {
+		let conductor = match wait.card_thread_id {
+			Some(card) => SubnodeRecord::creator_of_thread(&mut *tx, &profile.tenant, card).await?,
+			None => None,
+		};
+		for id in [conductor, wait.run_id].into_iter().flatten() {
+			if let Some(run) = RunRecord::read_in(&mut *tx, id, None).await?
+				&& !run.phase().is_terminal()
+			{
+				return Ok(Some(run));
+			}
+		}
+	}
+	Ok(None)
+}
+
+/// End the subscriptions of Runs that ended while they waited.
+async fn prune_ended_runs(
+	tx: &mut dyn TransactionExecutor,
+	profile: &AcpProfileKey,
+	hold: &ProfileHoldEntry,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	let live = Query::select()
+		.expr(Expr::value(1_i64))
+		.from(Alias::new("task_executions"))
+		.and_where(
+			Expr::col(("task_executions", "id")).equals(("external_agent_profile_waits", "run_id")),
+		)
+		.and_where(Expr::col(("task_executions", "phase")).is_not_in([
+			"COMPLETED",
+			"FAILED",
+			"CANCELLED",
+		]))
+		.to_owned();
+	let (sql, values) = Query::update()
+		.table(Alias::new(ExternalAgentProfileWait::table_name()))
+		.value_expr(Alias::new("status"), Expr::value(WAIT_DELIVERED))
+		.value_expr(Alias::new("delivered_at"), Expr::value(now))
+		.and_where(Expr::col("tenant").eq(Expr::value(profile.tenant.clone())))
+		.and_where(Expr::col("hold_id").eq(Expr::value(hold.hold_id)))
+		.and_where(Expr::col("status").eq(Expr::value(WAIT_WAITING)))
+		.and_where(Expr::col("card_thread_id").is_null())
+		.and_where(Expr::not_exists(live))
+		.build(PostgresQueryBuilder);
+	tx.execute(&sql, convert_values(values)).await?;
+	Ok(())
+}
+
+async fn request_open(tx: &mut dyn TransactionExecutor, request: Option<Uuid>) -> Result<bool> {
+	let Some(request) = request else {
+		return Ok(false);
+	};
+	Ok(HumanRequestRecord::read_in(tx, request, false)
+		.await?
+		.is_some_and(|request| request.response.is_none()))
+}
+
+/// Move one profile's holds on: release what is over, hand a sign-in over, try an
+/// account again, and keep one open request wherever only a person can help.
+pub(crate) async fn tick(store: &Store, tenant: &str, id: Uuid, now: DateTime<Utc>) -> Result<()> {
+	let mut tx = store.pool.begin(&TenancyScope::tenant(tenant)?).await?;
+	let Some(row) = ExternalAgentProfile::objects()
+		.filter(ExternalAgentProfile::field_tenant().eq(tenant.to_owned()))
+		.filter(ExternalAgentProfile::field_id().eq(id))
+		.all_with_executor(tx.as_mut())
+		.await
+		.map_err(db_err)?
+		.pop()
+	else {
+		return tx.commit().await;
+	};
+	let profile = profile_of(&row)?;
+	let seen: ProfileCoordinatorState = serde_json::from_value(row.state.0.clone())?;
+	// Runs are locked before the profile, so choose them from an unlocked read.
+	let mut askers = Vec::new();
+	for hold in KINDS.into_iter().filter_map(|kind| seen.hold(kind)) {
+		let expires = hold
+			.login_deadline()
+			.is_some_and(|deadline| deadline <= now);
+		if (hold.needs_person() || expires)
+			&& !request_open(tx.as_mut(), hold.human_request_id).await?
+			&& let Some(run) = asking_run(tx.as_mut(), &profile, hold).await?
+		{
+			askers.push((hold.kind, run));
+		}
+	}
+	askers.sort_by_key(|(_, run)| run.id);
+	let mut locked_askers = Vec::with_capacity(askers.len());
+	for (kind, run) in askers {
+		match HumanRequestRecord::require_active_run(tx.as_mut(), run.id).await {
+			Ok(()) => locked_askers.push((kind, run)),
+			// It ended meanwhile. The next look chooses another waiter.
+			Err(Error::Conflict(_)) => {}
+			Err(error) => return Err(error),
+		}
+	}
+	let Some(mut locked) = Locked::load(tx.as_mut(), &profile).await? else {
+		return tx.commit().await;
+	};
+	for kind in KINDS {
+		let asker = locked_askers
+			.iter()
+			.find(|(asked, _)| *asked == kind)
+			.map(|(_, run)| run);
+		locked
+			.tick_hold(store, tx.as_mut(), kind, asker, now)
+			.await?;
+	}
+	locked.save(tx.as_mut(), now).await?;
+	tx.commit().await
+}
+
+impl Locked {
+	async fn tick_hold(
+		&mut self,
+		store: &Store,
+		tx: &mut dyn TransactionExecutor,
+		kind: ProfileHoldKind,
+		asker: Option<&Run>,
+		now: DateTime<Utc>,
+	) -> Result<()> {
+		let Some(hold) = self
+			.state
+			.slot(kind)
+			.as_mut()
+			.filter(|hold| hold.check_at <= now)
+		else {
+			return Ok(());
+		};
+		if let Some(deadline) = hold.login_deadline() {
+			if deadline > now {
+				// Someone joined. The sign-in itself goes on.
+				hold.check_at = deadline;
+				return Ok(());
+			}
+			if let Some(request) = hold.human_request_id {
+				close_request(store, &mut *tx, request, false).await?;
+			}
+			self.expire_sign_in(&mut *tx, now).await?;
+		}
+		let mut hold = self.state.hold(kind).expect("hold is open").clone();
+		prune_ended_runs(&mut *tx, &self.profile, &hold, now).await?;
+		let released = self.released();
+		let over = match kind {
+			ProfileHoldKind::SignIn => false,
+			ProfileHoldKind::ApiKey => {
+				let key = effective_api_key(
+					&mut *tx,
+					&self.profile.tenant,
+					&self.profile.requester_subject,
+				)
+				.await?;
+				let usable = key.is_some() && key != self.state.api_key_tried;
+				if usable {
+					self.state.api_key_tried = key;
+				}
+				usable
+			}
+			ProfileHoldKind::AllowanceOutage => hold.resets_at.is_some_and(|at| at <= now),
+		};
+		// Without waiters the hold has nobody left to protect or to ask.
+		if over
+			|| waiting(&mut *tx, &self.profile, &hold, Some(1))
+				.await?
+				.is_empty()
+		{
+			return self.close_hold(store, tx, kind, &released, now).await;
+		}
+		if hold.take_probe(now) {
+			self.elect(&mut *tx, &hold, now).await?;
+		}
+		if hold.needs_person()
+			&& hold.ask_after.is_none_or(|at| at <= now)
+			&& !request_open(&mut *tx, hold.human_request_id).await?
+			&& let Some(run) = asker
+		{
+			hold.asked = hold.asked.saturating_add(1);
+			let prompt = HoldPrompt::new(
+				hold.hold_id,
+				hold.hold_generation,
+				kind,
+				self.profile.clone(),
+				hold.reason.clone(),
+			);
+			let request = store
+				.human_request_in(
+					&mut *tx,
+					run,
+					"CONFIRMATION",
+					&serde_json::to_string(&prompt)?,
+					&format!(
+						"external-agent-hold:{}:{}:{}",
+						hold.hold_id, hold.hold_generation, hold.asked
+					),
+				)
+				.await?;
+			hold.human_request_id = Some(request.id);
+			hold.ask_after = None;
+		}
+		hold.check_at = hold.next_check(now);
+		*self.state.slot(kind) = Some(hold);
+		Ok(())
+	}
 }
 
 /// Open a person-owned `HumanRequest` offering `ReconciliationChoice` for an
@@ -1034,7 +1556,7 @@ pub(crate) async fn open_reconciliation_request(
 ) -> Result<HumanRequest> {
 	profile.validate()?;
 	let prompt = json!({
-		"kind": "external_agent_reconciliation",
+		"kind": RECONCILIATION_PROMPT_KIND,
 		"operation_id": operation_id,
 		"exchange_id": exchange_id,
 		"profile": profile,
@@ -1051,31 +1573,6 @@ pub(crate) async fn open_reconciliation_request(
 			&format!("external-agent-reconcile:{operation_id}"),
 		)
 		.await
-}
-
-/// Strictly parse a person's answer to an uncertain External Agent Operation
-/// reconciliation request into [`ReconciliationChoice`].
-pub(crate) fn parse_reconciliation_choice(response: &Value) -> Result<ReconciliationChoice> {
-	let raw = if let Some(choice) = response.as_str() {
-		choice
-	} else if let Some(object) = response.as_object()
-		&& object.len() == 1
-		&& let Some(choice) = object.get("choice").and_then(Value::as_str)
-	{
-		choice
-	} else {
-		return Err(Error::Invalid(
-			"Choose one of: retry, accept_partial, fail.".into(),
-		));
-	};
-	match raw {
-		"retry" => Ok(ReconciliationChoice::Retry),
-		"accept_partial" => Ok(ReconciliationChoice::AcceptPartial),
-		"fail" => Ok(ReconciliationChoice::Fail),
-		_ => Err(Error::Invalid(
-			"Choose one of: retry, accept_partial, fail.".into(),
-		)),
-	}
 }
 
 /// Look up the concrete [`AcpProfileKey`] for `(tenant, scope_key)` without
@@ -1102,40 +1599,55 @@ pub(crate) async fn profile_key_for_scope(
 	)?))
 }
 
-/// List distinct `(tenant, card_thread_id)` pairs with `ready` wakes pending.
+/// A row the Card Writer still has to apply: a resolution, or the notice that a
+/// sign-in expired while its subscription keeps waiting.
+fn undelivered() -> reinhardt::query::SimpleExpr {
+	Expr::col("status")
+		.eq(Expr::value(WAIT_READY))
+		.or(Expr::col("status")
+			.eq(Expr::value(WAIT_WAITING))
+			.and(Expr::col("resolution").is_not_null()))
+}
+
+/// Cards with undelivered rows, after `after` in `(tenant, card)` order.
 pub(crate) async fn list_ready_cards(
 	tx: &mut dyn TransactionExecutor,
+	after: Option<&(String, Uuid)>,
 	limit: u64,
 ) -> Result<Vec<(String, Uuid)>> {
-	let (sql, values) = Query::select()
+	let mut query = Query::select();
+	query
 		.distinct()
 		.columns(["tenant", "card_thread_id"].map(Alias::new))
 		.from(Alias::new(ExternalAgentProfileWait::table_name()))
-		.and_where(Expr::col("status").eq(Expr::value(WAIT_READY)))
+		.and_where(undelivered())
 		.and_where(Expr::col("card_thread_id").is_not_null())
 		.order_by(Alias::new("tenant"), Order::Asc)
 		.order_by(Alias::new("card_thread_id"), Order::Asc)
-		.limit(limit)
-		.build(PostgresQueryBuilder);
-	let rows = tx.fetch_all(&sql, convert_values(values)).await?;
-	let mut out = Vec::with_capacity(rows.len());
-	for row in rows {
-		let data = reinhardt::db::orm::QueryRow::from_backend_row(row).data;
-		let Some(tenant) = data["tenant"].as_str() else {
-			continue;
-		};
-		let Some(card) = data["card_thread_id"]
-			.as_str()
-			.and_then(|s| Uuid::parse_str(s).ok())
-		else {
-			continue;
-		};
-		out.push((tenant.to_owned(), card));
+		.limit(limit);
+	if let Some((tenant, card)) = after {
+		query.and_where(
+			Expr::col("tenant")
+				.gt(Expr::value(tenant.clone()))
+				.or(Expr::col("tenant")
+					.eq(Expr::value(tenant.clone()))
+					.and(Expr::col("card_thread_id").gt(Expr::value(*card)))),
+		);
 	}
-	Ok(out)
+	let (sql, values) = query.build(PostgresQueryBuilder);
+	let rows = tx.fetch_all(&sql, convert_values(values)).await?;
+	rows.into_iter()
+		.map(|row| {
+			let data = reinhardt::db::orm::QueryRow::from_backend_row(row).data;
+			Ok((
+				serde_json::from_value(data["tenant"].clone())?,
+				serde_json::from_value(data["card_thread_id"].clone())?,
+			))
+		})
+		.collect()
 }
 
-/// Claim `ready` waits targeting `card_thread_id` with `SKIP LOCKED`.
+/// The undelivered rows of one Card. The caller holds the Card lock.
 pub(crate) async fn ready_waits_for_card(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -1144,86 +1656,22 @@ pub(crate) async fn ready_waits_for_card(
 	ExternalAgentProfileWait::objects()
 		.filter(ExternalAgentProfileWait::field_tenant().eq(tenant.to_owned()))
 		.filter(ExternalAgentProfileWait::field_card_thread_id().eq(card_thread_id))
-		.filter(ExternalAgentProfileWait::field_status().eq(WAIT_READY))
-		.order_by(&["resolved_at", "created_at"])
+		.filter(
+			ExternalAgentProfileWait::field_status().eq(WAIT_READY).or(
+				ExternalAgentProfileWait::field_status()
+					.eq(WAIT_WAITING)
+					.and(ExternalAgentProfileWait::field_resolution().is_not_null()),
+			),
+		)
+		.order_by(&["created_at", "id"])
 		.select_for_update()
-		.skip_locked()
-		.all_with_executor(&mut *tx)
+		.all_with_executor(tx)
 		.await
 		.map_err(db_err)
 }
 
-/// List distinct tenants that currently have `ready` standalone waits (no `card_thread_id`).
-pub(crate) async fn list_ready_standalone_tenants(
-	tx: &mut dyn TransactionExecutor,
-	limit: u64,
-) -> Result<Vec<String>> {
-	let (sql, values) = Query::select()
-		.distinct()
-		.column(Alias::new("tenant"))
-		.from(Alias::new(ExternalAgentProfileWait::table_name()))
-		.and_where(Expr::col("status").eq(Expr::value(WAIT_READY)))
-		.and_where(Expr::col("card_thread_id").is_null())
-		.order_by(Alias::new("tenant"), Order::Asc)
-		.limit(limit)
-		.build(PostgresQueryBuilder);
-	let rows = tx.fetch_all(&sql, convert_values(values)).await?;
-	let mut tenants = Vec::with_capacity(rows.len());
-	for row in rows {
-		let data = reinhardt::db::orm::QueryRow::from_backend_row(row).data;
-		if let Some(tenant) = data["tenant"].as_str() {
-			tenants.push(tenant.to_owned());
-		}
-	}
-	Ok(tenants)
-}
-
-/// Claim `ready` standalone waits (no `card_thread_id`) for `tenant` with `SKIP LOCKED`.
-pub(crate) async fn ready_standalone_waits(
-	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	limit: usize,
-) -> Result<Vec<ExternalAgentProfileWait>> {
-	ExternalAgentProfileWait::objects()
-		.filter(ExternalAgentProfileWait::field_tenant().eq(tenant.to_owned()))
-		.filter(ExternalAgentProfileWait::field_card_thread_id().is_null())
-		.filter(ExternalAgentProfileWait::field_status().eq(WAIT_READY))
-		.order_by(&["resolved_at", "created_at"])
-		.limit(limit)
-		.select_for_update()
-		.skip_locked()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(db_err)
-}
-
-/// List distinct tenants that currently have active `sign_in` or `allowance_outage` holds.
-pub(crate) async fn active_tenants_for_sweep(
-	tx: &mut dyn TransactionExecutor,
-	limit: u64,
-) -> Result<Vec<String>> {
-	let (sql, values) = Query::select()
-		.distinct()
-		.column(Alias::new("tenant"))
-		.from(Alias::new(ExternalAgentProfile::table_name()))
-		.and_where(Expr::cust(
-			"(state->'sign_in' IS NOT NULL OR state->'allowance_outage' IS NOT NULL)",
-		))
-		.order_by(Alias::new("tenant"), Order::Asc)
-		.limit(limit)
-		.build(PostgresQueryBuilder);
-	let rows = tx.fetch_all(&sql, convert_values(values)).await?;
-	let mut tenants = Vec::with_capacity(rows.len());
-	for row in rows {
-		let data = reinhardt::db::orm::QueryRow::from_backend_row(row).data;
-		if let Some(tenant) = data["tenant"].as_str() {
-			tenants.push(tenant.to_owned());
-		}
-	}
-	Ok(tenants)
-}
-
-/// Idempotently mark `ready` wait rows as `delivered`.
+/// Record that the Card Writer applied these rows. A resolved subscription ends,
+/// and one that only carried a notice waits on without it.
 pub(crate) async fn mark_waits_delivered(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -1233,12 +1681,23 @@ pub(crate) async fn mark_waits_delivered(
 	if ids.is_empty() {
 		return Ok(());
 	}
-	let (sql, values) = Query::update()
-		.table(Alias::new(ExternalAgentProfileWait::table_name()))
+	let rows = || {
+		let mut query = Query::update();
+		query
+			.table(Alias::new(ExternalAgentProfileWait::table_name()))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
+			.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)));
+		query
+	};
+	// Notices first: afterwards every matching row is delivered.
+	let (sql, values) = rows()
+		.value_expr(Alias::new("resolution"), Expr::null())
+		.and_where(Expr::col("status").eq(Expr::value(WAIT_WAITING)))
+		.build(PostgresQueryBuilder);
+	tx.execute(&sql, convert_values(values)).await?;
+	let (sql, values) = rows()
 		.value_expr(Alias::new("status"), Expr::value(WAIT_DELIVERED))
 		.value_expr(Alias::new("delivered_at"), Expr::value(now))
-		.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
-		.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
 		.and_where(Expr::col("status").eq(Expr::value(WAIT_READY)))
 		.build(PostgresQueryBuilder);
 	tx.execute(&sql, convert_values(values)).await?;
@@ -1248,7 +1707,14 @@ pub(crate) async fn mark_waits_delivered(
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use rstest::rstest;
+
+	fn at(seconds: i64) -> DateTime<Utc> {
+		DateTime::from_timestamp(1_800_000_000 + seconds, 0).unwrap()
+	}
+
+	fn entry(kind: ProfileHoldKind) -> ProfileHoldEntry {
+		ProfileHoldEntry::open(kind, 1, 1, "reason".into(), at(0))
+	}
 
 	#[test]
 	fn coordinator_state_allocates_monotonic_generations_per_kind() {
@@ -1265,43 +1731,87 @@ mod tests {
 		assert_eq!(decoded, state);
 	}
 
-	#[rstest]
-	#[case(json!("retry"), Some(ReconciliationChoice::Retry))]
-	#[case(json!("accept_partial"), Some(ReconciliationChoice::AcceptPartial))]
-	#[case(json!("fail"), Some(ReconciliationChoice::Fail))]
-	#[case(json!({"choice": "retry"}), Some(ReconciliationChoice::Retry))]
-	#[case(json!({"choice": "accept_partial"}), Some(ReconciliationChoice::AcceptPartial))]
-	#[case(json!({"choice": "fail"}), Some(ReconciliationChoice::Fail))]
-	#[case(json!({"choice": "ignore"}), None)]
-	#[case(json!({"choice": "retry", "extra": true}), None)]
-	#[case(json!({}), None)]
-	#[case(json!(true), None)]
-	fn parse_reconciliation_choice_is_closed(
-		#[case] input: Value,
-		#[case] expected: Option<ReconciliationChoice>,
-	) {
-		assert_eq!(parse_reconciliation_choice(&input).ok(), expected);
+	#[test]
+	fn a_profile_is_due_when_its_earliest_hold_is() {
+		let mut state = ProfileCoordinatorState::default();
+		assert_eq!(state.due_at(), None);
+		let (hold, is_new) = state.join(ProfileHoldKind::SignIn, 1, "sign in", at(0));
+		assert!(is_new);
+		hold.check_at = at(90);
+		let (hold, _) = state.join(ProfileHoldKind::ApiKey, 1, "key", at(0));
+		hold.check_at = at(30);
+		assert_eq!(state.due_at(), Some(at(30)));
+		// A second waiter joins the same hold and has it looked at again.
+		let first = state.sign_in.clone().unwrap();
+		let (hold, is_new) = state.join(ProfileHoldKind::SignIn, 1, "again", at(10));
+		assert!(!is_new);
+		assert_eq!(hold.hold_id, first.hold_id);
+		assert_eq!(state.due_at(), Some(at(10)));
 	}
 
 	#[test]
-	fn classify_api_key_rejected_preserves_owner_scope() {
-		let profile = AcpProfileKey::new("acme", "alice", Harness::ClaudeCode).unwrap();
-		let signal = classify_api_key_rejected(
-			profile.clone(),
-			"anthropic_api_key",
-			SecretOwnerScope::Personal,
-			"401 unauthorized",
-			DispatchProof::ProvenUnqueued,
-		);
+	fn an_unknown_reset_is_tried_with_a_growing_delay_and_a_known_one_is_not() {
+		let mut hold = entry(ProfileHoldKind::AllowanceOutage);
+		hold.probe_at = Some(at(300));
+		assert!(!hold.take_probe(at(299)));
+		assert!(hold.take_probe(at(300)));
+		assert_eq!(hold.probe_at, Some(at(300 + 600)));
+		assert_eq!(hold.ask_after, Some(at(360)));
 		assert_eq!(
-			signal,
-			ExternalAgentSignal::ApiKeyRejected {
-				profile,
-				secret_name: "anthropic_api_key".into(),
-				owner_scope: SecretOwnerScope::Personal,
-				reason: "401 unauthorized".into(),
-				dispatch: DispatchProof::ProvenUnqueued,
-			}
+			(0..6)
+				.map(|n| probe_delay(n).num_minutes())
+				.collect::<Vec<_>>(),
+			[5, 10, 20, 40, 60, 60]
+		);
+		assert!(hold.needs_person());
+		hold.resets_at = Some(at(5_000));
+		assert!(!hold.needs_person());
+		assert_eq!(hold.next_check(at(400)), at(5_000));
+	}
+
+	#[test]
+	fn a_sign_in_needs_a_person_only_while_no_job_drives_it() {
+		let mut hold = entry(ProfileHoldKind::SignIn);
+		assert!(hold.needs_person());
+		hold.login = Some(LoginOwner {
+			job: Uuid::from_u128(1),
+			since: at(0),
+		});
+		assert!(!hold.needs_person());
+		assert_eq!(
+			hold.next_check(at(1)),
+			at(SIGN_IN_SECONDS + LOGIN_GRACE_SECS)
+		);
+		// Its owner stops: one waiter takes over at once, and only one.
+		hold.login = None;
+		hold.hand_over(at(5));
+		assert!(hold.take_probe(at(5)));
+		assert!(!hold.take_probe(at(6)));
+	}
+
+	#[test]
+	fn one_target_has_one_subscription_per_hold() {
+		let profile = AcpProfileKey::new("acme", "alice", Harness::ClaudeCode).unwrap();
+		let hold = entry(ProfileHoldKind::SignIn);
+		let run = WaitSubscriptionTarget::run(Uuid::from_u128(1));
+		assert_eq!(run.wait_id(&profile, &hold), run.wait_id(&profile, &hold));
+		let other = WaitSubscriptionTarget::run(Uuid::from_u128(2));
+		assert_ne!(run.wait_id(&profile, &hold), other.wait_id(&profile, &hold));
+		let mut next = hold.clone();
+		next.hold_generation = 2;
+		assert_ne!(run.wait_id(&profile, &hold), run.wait_id(&profile, &next));
+		let item = |run| WaitSubscriptionTarget {
+			run_id: Some(run),
+			card_thread_id: Some(Uuid::from_u128(9)),
+			queue_name: Some("pages".into()),
+			item_id: Some("a".into()),
+			attempt: Some(1),
+			participant: Some("worker".into()),
+		};
+		// A readmitted item has a new Run and keeps its subscription.
+		assert_eq!(
+			item(Uuid::from_u128(1)).wait_id(&profile, &hold),
+			item(Uuid::from_u128(2)).wait_id(&profile, &hold)
 		);
 	}
 }

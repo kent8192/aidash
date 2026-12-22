@@ -470,6 +470,32 @@ impl StepAuthority {
 	}
 }
 
+/// Whose Anthropic API key a seat's call carries. A job keeps the owner it was
+/// admitted with, so replacing the key later does not rewrite who was refused.
+async fn seat_secret_scope(
+	access: &mut Access,
+	auth_mode: aidash_domain::external_agent::ExternalAgentAuthMode,
+	admitted: Option<&Value>,
+) -> Result<Option<aidash_domain::external_agent::SecretOwnerScope>> {
+	if auth_mode != aidash_domain::external_agent::ExternalAgentAuthMode::ApiKeyGateway {
+		return Ok(None);
+	}
+	if let Some(input) = admitted {
+		return Ok(serde_json::from_value(input["secret_scope"].clone())?);
+	}
+	let tenant = access.identity.tenant.clone();
+	let subject = access.identity.subject.clone();
+	Ok(
+		crate::apps::execution::repositories::external_agent_profiles::effective_api_key(
+			&mut **access.tx,
+			&tenant,
+			&subject,
+		)
+		.await?
+		.map(|key| key.owner),
+	)
+}
+
 fn unavailable_thread_search(thread: Uuid, disabled: bool) -> Value {
 	let mut result = json!({"thread_id":thread, "matches":[], "estimated_tokens":0,
 		"truncated":false, "thread":{"status":"unavailable", "cause":if disabled {"disabled"} else {"missing"}}});
@@ -1871,6 +1897,28 @@ impl WorkerAuthority {
 		.await?
 		.flatten();
 		let is_work_queue_item = item_task.is_some();
+		let session_continuation_supported = {
+			use crate::apps::execution::capabilities::models::CoreOperations;
+			use reinhardt::db::orm::Model as _;
+			CoreOperations::objects()
+				.filter(CoreOperations::field_run_id().eq(run.id))
+				.filter(CoreOperations::field_kind().eq(aidash_domain::external_agent::TOOL))
+				.filter(CoreOperations::field_state().eq("completed"))
+				.order_by(&["-created_at"])
+				.limit(1)
+				.all_with_executor(&mut **access.tx)
+				.await
+				.map_err(reinhardt::core::exception::Error::from)?
+				.pop()
+				.is_some_and(|latest| {
+					let result = &latest.result.0;
+					result["session"].as_str().is_some_and(|id| !id.is_empty())
+						&& serde_json::from_value::<
+							Option<aidash_domain::external_agent::AcpProfileMode>,
+						>(result["effective_profile_mode"].clone())
+						.is_ok_and(|mode| mode.is_none_or(|mode| mode.keeps_sessions()))
+				})
+		};
 		let continuation_scope = item_task
 			.map(|id| format!("item:{id}"))
 			.or_else(|| Some(format!("task:{}", run.task_id)));
@@ -1908,9 +1956,69 @@ impl WorkerAuthority {
 				is_work_queue_item,
 				output_prefix,
 				continuation_scope,
-				session_continuation_supported: true,
+				session_continuation_supported,
 			},
 		)
+	}
+
+	pub(crate) async fn external_agent_seat_work(
+		&self,
+		run: &Run,
+	) -> Result<aidash_application::ports::execution::ExternalAgentSeatWork> {
+		let mut access = Access::under_lease(&*self.access.read().await).await?;
+		let result = conductor::teams::seat_work(&mut access, run).await;
+		access.finish(result).await
+	}
+
+	/// Deliver a seat's answer through the same path as a Participant's `work_return`.
+	pub(crate) async fn external_agent_seat_return(
+		&self,
+		f: &Federation,
+		run: &Run,
+		answer: aidash_application::ports::execution::ExternalAgentSeatReturn,
+	) -> Result<aidash_application::ports::execution::ExternalAgentSeatReturned> {
+		use aidash_application::ports::execution::ExternalAgentSeatReturned as Returned;
+		if !run.context.is_external_agent_seat() {
+			return Err(Error::Forbidden);
+		}
+		let mut access = Access::under_lease(&*self.access.read().await).await?;
+		let in_team = conductor::teams::in_team(&mut access, run).await;
+		if !access.finish(in_team).await? {
+			return Ok(Returned::Refused);
+		}
+		let mut input = json!({"content": answer.text});
+		if let Some(request) = &answer.request_id {
+			input["request_id"] = json!(request);
+		}
+		let mut delivered = None;
+		if !answer.files.is_empty() {
+			let mut with_files = input.clone();
+			with_files["files"] = json!(answer.files);
+			match self
+				.conduct(f, run, "work_return", with_files, &answer.idempotency_key)
+				.await
+			{
+				// This receiver takes no files. The answer still has to arrive.
+				Err(Error::Refused(_) | Error::Invalid(_)) => {}
+				other => delivered = Some(other?),
+			}
+		}
+		let output = match delivered {
+			Some(output) => output,
+			None => {
+				let key = format!("{}:text", answer.idempotency_key);
+				match self.conduct(f, run, "work_return", input, &key).await {
+					Err(Error::Refused(_)) => return Ok(Returned::Refused),
+					other => other?,
+				}
+			}
+		};
+		Ok(match (output["status"].as_str(), output["code"].as_str()) {
+			(Some("refused"), Some("send_held")) => Returned::Held,
+			(Some("refused"), _) => Returned::Refused,
+			_ if output["team_wait"] == true => Returned::Waiting,
+			_ => Returned::Delivered,
+		})
 	}
 
 	pub(crate) async fn submit_external_agent_seat_job(
@@ -1919,11 +2027,30 @@ impl WorkerAuthority {
 		run: &Run,
 		request: aidash_application::ports::execution::ExternalAgentSeatJobRequest,
 	) -> Result<aidash_application::ports::execution::ExternalAgentSeatJobStatus> {
+		// A worker that stopped after the admission finds the same job. Its files are
+		// not read again: they may have changed since, and the job has its own copy.
+		let mut access = Access::under_lease(&*self.access.read().await).await?;
+		let admitted: Result<_> = async {
+			use crate::apps::execution::capabilities::models::CoreOperations;
+			use reinhardt::db::orm::Model as _;
+			Ok(CoreOperations::objects()
+				.filter(CoreOperations::field_run_id().eq(run.id))
+				.filter(CoreOperations::field_kind().eq(aidash_domain::external_agent::TOOL))
+				.filter(CoreOperations::field_request_key().eq(request.idempotency_key.clone()))
+				.limit(1)
+				.all_with_executor(&mut **access.tx)
+				.await
+				.map_err(reinhardt::core::exception::Error::from)?
+				.pop()
+				.map(|operation| operation.id))
+		}
+		.await;
+		if let Some(operation) = access.finish(admitted).await? {
+			return self.poll_external_agent_seat_job(run, operation).await;
+		}
 		let mut access = Access::under_lease(&*self.access.read().await).await?;
 		let result: Result<_> = async {
-			if !run.context.is_external_agent_seat() {
-				return Err(Error::Forbidden);
-			}
+			conductor::teams::require_current_seat(&mut access, run).await?;
 			let metadata = run.metadata();
 			let tenant = access.identity.tenant.clone();
 			let subject = access.identity.subject.clone();
@@ -1939,13 +2066,7 @@ impl WorkerAuthority {
 					&profile_key,
 				)
 				.await?;
-			let secret_scope = if request.seat.auth_mode
-				== aidash_domain::external_agent::ExternalAgentAuthMode::ApiKeyGateway
-			{
-				Some(aidash_domain::external_agent::SecretOwnerScope::Tenant)
-			} else {
-				None
-			};
+			let secret_scope = seat_secret_scope(&mut access, request.seat.auth_mode, None).await?;
 			if !store
 				.capabilities
 				.0
@@ -1958,67 +2079,9 @@ impl WorkerAuthority {
 				));
 			}
 			let mut area = crate::capabilities::sessions::for_run(&mut access, run).await?;
-			// ADR 0221: verify Read Recheck over admitted Run Input messages before
-			// staging any attachment into the ACP Pod.
-			let mut materials = Vec::new();
-			if !request.input_messages.is_empty() {
-				let mut seen_files = std::collections::BTreeSet::new();
-				for message_id in &request.input_messages {
-					let source = crate::apps::execution::models::RunInput::delivered_input_thread(
-						&mut **access.tx,
-						run.id,
-						"message",
-						*message_id,
-					)
+			let materials =
+				external_agent_materials::resolve(store, &mut access, run, &request.input_messages)
 					.await?;
-					let saved_context = access.context.clone();
-					if let Some(source_thread) = source {
-						access.context["subnode_read_threads"] = json!(
-							conductor::teams::delivery_proof_threads(&mut access, source_thread)
-								.await?
-						);
-					}
-					let source_thread = source.unwrap_or(run.thread_id);
-					let msg = access
-						.thread_record(source_thread, "message", *message_id)
-						.await;
-					access.context = saved_context;
-					msg?;
-					let rows = crate::database::native::query(
-						&reinhardt::query::Query::select()
-							.columns(["id", "sha256"].map(reinhardt::query::Alias::new))
-							.from(reinhardt::query::Alias::new("channel_attachments"))
-							.and_where(
-								reinhardt::query::Expr::col("thread_id")
-									.eq(reinhardt::query::Expr::value(source_thread)),
-							)
-							.and_where(
-								reinhardt::query::Expr::col("message_id")
-									.eq(reinhardt::query::Expr::value(*message_id)),
-							)
-							.to_string(reinhardt::query::PostgresQueryBuilder),
-					)
-					.fetch_all(&mut **access.tx)
-					.await?;
-					for row in rows {
-						let file_id: Uuid = row.try_get("id")?;
-						let expected_digest: String = row.try_get("sha256")?;
-						if !seen_files.insert(file_id) {
-							continue;
-						}
-						let resolved = aidash_application::external_agent::resolve_material(
-							&mut crate::bootstrap::file_scope(Some(store), &mut access, Some(run)),
-							&metadata,
-							aidash_domain::external_agent::Material::File {
-								file_id,
-								expected_digest,
-							},
-						)
-						.await?;
-						materials.push(resolved);
-					}
-				}
-			}
 			let profile_digest = aidash_domain::registry::rules::digest(&json!([
 				"external-agent-profile",
 				store.deployment.as_str(),
@@ -2040,6 +2103,7 @@ impl WorkerAuthority {
 					profile_id: profile_id.to_owned(),
 					profile_key: profile_key.clone(),
 					credential_generation,
+					secret_scope,
 					seat: request.seat,
 					key: request.idempotency_key,
 					seconds: store.capabilities.0.operation_seconds,
@@ -2101,13 +2165,8 @@ impl WorkerAuthority {
 					seat.harness,
 				)
 				.await?;
-			let secret_scope = if seat.auth_mode
-				== aidash_domain::external_agent::ExternalAgentAuthMode::ApiKeyGateway
-			{
-				Some(aidash_domain::external_agent::SecretOwnerScope::Tenant)
-			} else {
-				None
-			};
+			let secret_scope =
+				seat_secret_scope(&mut access, seat.auth_mode, Some(&operation.input)).await?;
 			let mut view = aidash_application::external_agent::view(
 				operation.id,
 				&operation.state,
@@ -2158,19 +2217,6 @@ impl WorkerAuthority {
 			.scalar_optional(&mut **access.tx)
 			.await?
 			.flatten();
-			if item_task.is_some() {
-				// Work Queue items settle via PR 3's non-destructive ProfileHoldOpened
-				// path inside `work_queues.rs` so healthy sibling Participants survive.
-				return Ok(ExternalAgentSeatHoldOutcome::CompleteWithSignal);
-			}
-			let target = profiles::WaitSubscriptionTarget {
-				run_id: Some(run.id),
-				card_thread_id: None,
-				queue_name: None,
-				item_id: None,
-				attempt: None,
-				participant: None,
-			};
 			if needs_reconciliation {
 				let exchange_id = match signal {
 					ExternalAgentSignal::UnknownDisconnect { exchange_id, .. } => *exchange_id,
@@ -2200,6 +2246,17 @@ impl WorkerAuthority {
 					request_id: req.id,
 				});
 			}
+			if item_task.is_some() {
+				// The Card Writer subscribes a Work Queue item, so its healthy
+				// siblings go on. Its prompt never left this host.
+				return Ok(ExternalAgentSeatHoldOutcome::CompleteWithSignal);
+			}
+			let target = profiles::WaitSubscriptionTarget::run(run.id);
+			let held = |joined: profiles::HoldJoin| ExternalAgentSeatHoldOutcome::ProfileHold {
+				hold_id: joined.hold.hold_id,
+				hold_generation: joined.hold.hold_generation,
+				hold: joined.hold.kind,
+			};
 			match signal {
 				ExternalAgentSignal::SignInRequired {
 					profile,
@@ -2209,8 +2266,6 @@ impl WorkerAuthority {
 					&mut **access.tx,
 					profile,
 					*credential_generation,
-					None,
-					None,
 					target,
 				)
 				.await?
@@ -2218,53 +2273,30 @@ impl WorkerAuthority {
 					profiles::SignInHoldJoin::StaleGeneration { .. } => {
 						Ok(ExternalAgentSeatHoldOutcome::StaleGeneration)
 					}
-					profiles::SignInHoldJoin::Opened { hold, .. } => {
-						Ok(ExternalAgentSeatHoldOutcome::ProfileHold {
-							hold_id: hold.hold_id,
-							request_id: None,
-						})
-					}
+					profiles::SignInHoldJoin::Opened(joined) => Ok(held(joined)),
 				},
 				ExternalAgentSignal::ApiKeyRequired {
-					profile,
-					secret_name,
-					reason,
-					..
-				} => {
-					let joined = profiles::open_or_join_api_key_hold(
-						&mut **access.tx,
-						profile,
-						secret_name,
-						reason,
-						None,
-						target,
-					)
-					.await?;
-					Ok(ExternalAgentSeatHoldOutcome::ProfileHold {
-						hold_id: joined.hold.hold_id,
-						request_id: None,
-					})
-				}
+					profile, reason, ..
+				} => Ok(held(
+					profiles::open_or_join_api_key_hold(&mut **access.tx, profile, reason, target)
+						.await?,
+				)),
 				ExternalAgentSignal::AllowanceExhausted {
 					profile,
 					resets_at,
 					reason,
 					..
-				} => {
-					let joined = profiles::open_or_join_allowance_outage(
+				} => Ok(held(
+					profiles::open_or_join_allowance_outage(
 						&mut **access.tx,
 						profile,
 						*resets_at,
 						reason,
-						run.id,
+						Some(run.id),
 						target,
 					)
-					.await?;
-					Ok(ExternalAgentSeatHoldOutcome::AllowanceOutage {
-						hold_id: joined.hold.hold_id,
-						resets_at: joined.hold.resets_at,
-					})
-				}
+					.await?,
+				)),
 				ExternalAgentSignal::ApiKeyRejected { .. }
 				| ExternalAgentSignal::RateLimited { .. }
 				| ExternalAgentSignal::UnknownDisconnect { .. } => {
@@ -2272,6 +2304,26 @@ impl WorkerAuthority {
 				}
 			}
 		}
+		.await;
+		access.finish(result).await
+	}
+
+	pub(crate) async fn external_agent_seat_hold(
+		&self,
+		run: &Run,
+		hold_id: Uuid,
+		hold_generation: u64,
+	) -> Result<aidash_application::ports::execution::ExternalAgentSeatHoldState> {
+		let mut access = Access::under_lease(&*self.access.read().await).await?;
+		let tenant = access.identity.tenant.clone();
+		let result = crate::apps::execution::repositories::external_agent_profiles::run_hold(
+			&mut **access.tx,
+			&tenant,
+			run.id,
+			hold_id,
+			hold_generation,
+			chrono::Utc::now(),
+		)
 		.await;
 		access.finish(result).await
 	}
@@ -4862,6 +4914,8 @@ impl DeliveryGuard {
 			.await
 	}
 }
+#[path = "execution/external_agent_materials.rs"]
+mod external_agent_materials;
 #[path = "execution/management.rs"]
 pub(crate) mod management;
 #[path = "execution/message_files.rs"]

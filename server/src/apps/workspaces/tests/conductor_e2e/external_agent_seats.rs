@@ -1,33 +1,47 @@
-//! ADR 0252 PR 4 E2E tests:
-//! - #1414: standalone External Agent Topology applies and admits without a
+//! ADR 0252 E2E tests:
+//! - #1414: a standalone External Agent Topology applies and admits without a
 //!   synthetic internal Agent subject or `BindingSnapshot`, and enforces live
 //!   `agent.execute` Catalog Approval via `UseRecheck`.
-//! - #1451: Work Queue External Agent seat `SignInRequired` -> coalesced
-//!   `ProfileHoldOpened` -> `WorkQueueSummary.profile_holds` -> sign-in
-//!   resolution -> Card-locked wake drainer -> automatic resume.
-//! - #1938: Work Queue External Agent seat `AllowanceExhausted` (ADR 0184
-//!   outage without tripping Circuit Breaker), `RateLimited` AIMD signal
-//!   ingestion, and `UnknownDisconnect` reconciliation policy.
+//! - #1451, #1938: real workers run Work Queue items over a fake ACP Runner. Two
+//!   items share one signed-out account and one item uses a healthy account. The
+//!   sign-in owner is cancelled, the server restarts, the other item takes the
+//!   sign-in over and resumes, and no prompt is dispatched twice.
 //! - ADR 0221: `work_handoff` / `Read Recheck` preserves requester visibility
 //!   without synthesizing an internal Agent subject.
 
+/// The fake Runner of the Execution Pod tests, for the item seats' Task Pods.
+#[path = "../../../execution/capabilities/tests/execution_pods/runner.rs"]
+#[allow(dead_code)]
+mod pod_runner;
+
+use super::work_queue_items::{
+	RouterPlan, install_router, item_record, item_runs_and_tasks, queue_summary,
+};
 use super::*;
-use aidash_domain::{
-	external_agent::{
-		AcpProfileKey, DispatchProof, ExternalAgentAuthMode, ExternalAgentAuthorizationBasis,
-		ExternalAgentSignal, Harness, OperationReplayability, ProfileHoldKind,
-		ProfileHoldResolution, RECONCILIATION_CHOICES, ReplayEvaluationInput,
-		ReplayableFailureKind, evaluate_replayability,
-	},
-	topology::work_queue::{ProfileHoldRecord, QueueItemStatus, WorkQueueState},
+use aidash_application::ports::{
+	capabilities::reconciliation::{SignInEnd, SignInStart},
+	execution::ExternalAgentSeatHoldState,
+};
+use aidash_domain::external_agent::{
+	AcpProfileKey, ExternalAgentAuthMode, ExternalAgentAuthorizationBasis, Harness as AcpHarness,
+	JOBS_PATH, SIGN_IN_REQUEST_KIND,
 };
 use aidash_server::authorization::services::execution::{
-	testing::work_queue_evaluation_pass, use_recheck_blocks,
+	testing::{ExternalAccount, work_queue_evaluation_pass},
+	use_recheck_blocks,
 };
 use aidash_server::database::native::{query, query_scalar};
+use futures_util::FutureExt as _;
+use pod_runner::FakeRunner;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
+use reinhardt_test::msw::{InterceptedRequest, MockResponse, UrlMatcher, rest};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// [`FakeRunner::with_staging`] asks its parent module to prepare the process.
+/// These seats read the Runner from the Store, so there is nothing to prepare.
+fn runner_profile() {}
 
 async fn register_and_approve_external_agent(
 	app: &common::TestApplication,
@@ -223,7 +237,7 @@ async fn standalone_external_agent_topology_admits_without_synthetic_subject_and
 		serde_json::from_value(ctx["external_agent_seat"].clone()).unwrap();
 	assert_eq!(seat.entry.id, "claude-ext");
 	assert_eq!(seat.entry.version, "1.0.0");
-	assert_eq!(seat.harness, Harness::ClaudeCode);
+	assert_eq!(seat.harness, AcpHarness::ClaudeCode);
 	assert_eq!(seat.auth_mode, ExternalAgentAuthMode::SubscriptionOAuth);
 	assert_eq!(
 		seat.authorization,
@@ -312,215 +326,958 @@ async fn standalone_external_agent_topology_admits_without_synthetic_subject_and
 	);
 }
 
-#[rstest::rstest]
-#[tokio::test]
-async fn work_queue_external_agent_sign_in_and_outage_multi_hold_summary_and_reconciliation_contracts(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
-) {
-	let scenario = Scenario::open(&fixture, false, vec![]).await;
-	let node = aidash_domain::nodes::NodeName::derived("acme");
-	register_and_approve_external_agent(
-		&scenario.app,
-		&scenario.token,
-		&node,
-		"claude-ext",
-		"claude_code",
-	)
-	.await;
+// ---------------------------------------------------------------------------
+// A fake ACP Runner: accounts, prompt jobs and sign-in jobs
+// ---------------------------------------------------------------------------
 
-	let doc = json!({
+const PAGES_QUEUE: &str = "pages";
+const NOTES_QUEUE: &str = "notes";
+const CALLBACK_PORT: u16 = 35_475;
+
+#[derive(Clone, Debug)]
+struct AcpJob {
+	harness: String,
+	operation: String,
+	/// The prompt. A sign-in job has none.
+	text: String,
+	status: &'static str,
+	reply: Value,
+	/// Whether the adapter got the prompt. This is what may have effects.
+	queued: bool,
+}
+
+/// Jobs by id, in the order they were first submitted. Submitting an id again
+/// returns the first job, as the Runner's journal does.
+#[derive(Default)]
+struct AcpHost {
+	signed_in: BTreeSet<String>,
+	jobs: BTreeMap<Uuid, AcpJob>,
+	order: Vec<Uuid>,
+}
+
+impl AcpHost {
+	fn submit(&mut self, body: &Value) -> Value {
+		let id: Uuid = serde_json::from_value(body["operation_id"].clone()).unwrap();
+		if !self.jobs.contains_key(&id) {
+			let request = &body["job"]["request"];
+			let harness = body["job"]["harness"].as_str().unwrap().to_owned();
+			let operation = request["operation"].as_str().unwrap().to_owned();
+			let text = request["text"].as_str().unwrap_or_default().to_owned();
+			let signed_in = self.signed_in.contains(&harness);
+			let (status, reply, queued) = match (operation.as_str(), signed_in) {
+				("prompt", true) => ("completed", finished_turn(id), true),
+				("prompt", false) => (
+					"completed",
+					json!({"status":"failed","reason":"authentication_required",
+						"prompt_queued":false,"history_truncated":false,"records":[]}),
+					false,
+				),
+				("authenticate", _) => ("dispatching", Value::Null, false),
+				(other, _) => panic!("unexpected ACP operation {other}"),
+			};
+			self.order.push(id);
+			self.jobs.insert(
+				id,
+				AcpJob {
+					harness,
+					operation,
+					text,
+					status,
+					reply,
+					queued,
+				},
+			);
+		}
+		self.observe(id).unwrap()
+	}
+
+	fn observe(&self, id: Uuid) -> Option<Value> {
+		let job = self.jobs.get(&id)?;
+		let mut seen = json!({"operation_id":id,"status":job.status});
+		if !job.reply.is_null() {
+			seen["reply"] = job.reply.clone();
+		}
+		Some(seen)
+	}
+
+	/// Jobs of one operation, oldest first.
+	fn of(&self, operation: &str) -> Vec<(Uuid, &AcpJob)> {
+		self.order
+			.iter()
+			.map(|id| (*id, &self.jobs[id]))
+			.filter(|(_, job)| job.operation == operation)
+			.collect()
+	}
+
+	/// How often the adapter of any account got the prompt for `item`.
+	fn queued_prompts(&self, item: &str) -> usize {
+		let line = format!("Item ID: {item}\n");
+		self.of("prompt")
+			.iter()
+			.filter(|(_, job)| job.queued && job.text.contains(&line))
+			.count()
+	}
+}
+
+/// The reply and history of one turn that ended normally.
+fn finished_turn(job: Uuid) -> Value {
+	let session = format!("session-{job}");
+	let record = |sequence: u64, source: &str, method: &str, payload: Value| {
+		json!({"actor":"external_agent","source":source,"sequence":sequence,
+			"observed_at_unix_ms":Utc::now().timestamp_millis(),"session_id":session,
+			"method":method,"payload":payload})
+	};
+	json!({"status":"stopped","reason":"end_turn","prompt_queued":true,"session":session,
+	"agent_name":"fake-adapter","agent_version":"1.0.0","history_truncated":false,
+	"records":[
+		record(1, "client", "session/prompt", json!({"phase":"queued"})),
+		record(2, "live", "session/update", json!({"sessionUpdate":"agent_message_chunk",
+			"content":{"type":"text","text":"The External Agent finished this item."}})),
+		record(3, "live", "session/prompt", json!({"phase":"response","stopReason":"end_turn"})),
+	]})
+}
+
+fn challenge_url(job: Uuid) -> String {
+	format!(
+		"https://claude.ai/oauth/authorize?response_type=code&redirect_uri=http%3A%2F%2Flocalhost%3A{CALLBACK_PORT}%2Fcallback&state={job}"
+	)
+}
+
+fn not_found() -> MockResponse {
+	MockResponse::json(json!({"code":"external_job_not_found","message":"no such job"}))
+		.with_status(404)
+}
+
+/// Serve the External Agent routes of `runner` from `host`.
+fn install_acp(runner: &FakeRunner, host: &Arc<Mutex<AcpHost>>) {
+	runner
+		.worker
+		.handle(rest::get(JOBS_PATH).respond_with(|_: &InterceptedRequest| {
+			MockResponse::json(
+				json!({"protocol":"aidash-external-agent-jobs/1","verified":true,
+				"sign_in":true,"capabilities":{"profile_modes":["master_serialized"],
+					"snapshot_strategy":"serialized","structured_failures":true,
+					"credential_generation":true,"gateway_ephemeral_profile":false}}),
+			)
+		}));
+	let state = host.clone();
+	runner.worker.handle(rest::post(JOBS_PATH).respond_with(
+		move |request: &InterceptedRequest| {
+			let body = request.body_json::<Value>().unwrap();
+			MockResponse::json(state.lock().unwrap().submit(&body))
+		},
+	));
+	let job_of = |request: &InterceptedRequest| -> (Uuid, String) {
+		let path = request.url.split('?').next().unwrap();
+		let rest = path.split_once(&format!("{JOBS_PATH}/")).unwrap().1;
+		let (id, action) = rest.split_once('/').unwrap_or((rest, ""));
+		(id.parse().unwrap(), action.to_owned())
+	};
+	let state = host.clone();
+	runner.worker.handle(
+		rest::get(UrlMatcher::regex(&format!(
+			"^{JOBS_PATH}/[0-9a-f-]+(/auth)?$"
+		)))
+		.respond_with(move |request: &InterceptedRequest| {
+			let (id, action) = job_of(request);
+			let host = state.lock().unwrap();
+			if action.is_empty() {
+				return host.observe(id).map_or_else(not_found, MockResponse::json);
+			}
+			match host.jobs.get(&id) {
+				Some(job) if job.operation == "authenticate" && job.status == "dispatching" => {
+					MockResponse::json(json!({"flow":"loopback_redirect","harness":job.harness,
+						"authorization_url":challenge_url(id),"callback_host":"localhost",
+						"callback_port":CALLBACK_PORT,"callback_path":"/callback"}))
+				}
+				_ => not_found(),
+			}
+		}),
+	);
+	let state = host.clone();
+	runner.worker.handle(
+		rest::post(UrlMatcher::regex(&format!(
+			"^{JOBS_PATH}/[0-9a-f-]+/(cancel|ack|auth/callback)$"
+		)))
+		.respond_with(move |request: &InterceptedRequest| {
+			let (id, action) = job_of(request);
+			let mut host = state.lock().unwrap();
+			let Some(job) = host.jobs.get_mut(&id) else {
+				return not_found();
+			};
+			match action.as_str() {
+				"ack" => return MockResponse::json(json!({"acknowledged":true})),
+				"cancel" => {
+					if job.status == "dispatching" {
+						job.status = "cancelled";
+					}
+				}
+				_ => {
+					assert_eq!(job.operation, "authenticate");
+					job.status = "completed";
+					job.reply = json!({"status":"authenticated","prompt_queued":false,
+						"history_truncated":false,"records":[]});
+					let harness = job.harness.clone();
+					host.signed_in.insert(harness);
+					return MockResponse::json(json!({"accepted":true}));
+				}
+			}
+			MockResponse::json(host.observe(id).unwrap())
+		}),
+	);
+}
+
+// ---------------------------------------------------------------------------
+// Fixtures: an application whose Store reaches the fake Runner
+// ---------------------------------------------------------------------------
+
+#[rstest::fixture]
+fn acp_host() -> Arc<Mutex<AcpHost>> {
+	Arc::default()
+}
+
+#[rstest::fixture]
+fn acp_runner(acp_host: Arc<Mutex<AcpHost>>) -> Arc<FakeRunner> {
+	let runner = FakeRunner::with_staging();
+	runner.lock().instance = Some(Uuid::from_u128(2_076));
+	install_acp(&runner, &acp_host);
+	runner
+}
+
+#[rstest::fixture]
+fn runner_storage(
+	#[from(reinhardt::test::fixtures::temp_dir)] directory: tempfile::TempDir,
+) -> Arc<tempfile::TempDir> {
+	Arc::new(directory)
+}
+
+#[rstest::fixture]
+fn acp_runtime(
+	acp_runner: Arc<FakeRunner>,
+	runner_storage: Arc<tempfile::TempDir>,
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) -> common::RuntimeFuture {
+	async move {
+		let mut owner = runtime.await;
+		let profile = aidash_server::capabilities::Profile {
+			admission: true,
+			outbound_origins: vec!["https://example.com".into()],
+			storage: runner_storage.path().to_owned(),
+			runner: Some(
+				serde_json::from_value(json!({
+					"endpoint": acp_runner.start().await, "image": "stub",
+					"runtime_class": "stub", "namespace": "stub", "external_agent_jobs": true,
+				}))
+				.unwrap(),
+			),
+			..Default::default()
+		};
+		let (capabilities, runner_fixture) = common::runner_stub(profile).await;
+		owner.federation.store.capabilities = capabilities;
+		owner.runner_fixture = Some(Arc::new(runner_fixture));
+		owner
+	}
+	.boxed()
+	.shared()
+}
+
+/// The server's supervised capability loops.
+struct Operations {
+	stop: tokio::sync::watch::Sender<bool>,
+	handle: tokio::task::JoinHandle<aidash_server::Result<()>>,
+}
+
+impl Operations {
+	fn start(runtime: &Federation) -> Self {
+		let (stop, receiver) = tokio::sync::watch::channel(false);
+		Self {
+			stop,
+			handle: tokio::spawn(aidash_server::capabilities::operations::run(
+				runtime.store.clone(),
+				receiver,
+			)),
+		}
+	}
+
+	/// Let the pass in flight end, so the next process starts from saved state.
+	async fn stop(self) {
+		self.stop.send(true).unwrap();
+		self.handle.await.unwrap().unwrap();
+	}
+}
+
+/// Run the worker and, when it has nothing to do, the queue evaluator, until
+/// `done`. The operations loop works beside them on its own clock.
+async fn drive_until<F, Fut>(s: &Scenario, host: &Mutex<AcpHost>, what: &str, mut done: F)
+where
+	F: FnMut() -> Fut,
+	Fut: Future<Output = bool>,
+{
+	let worker = Harness {
+		federation: s.runtime.clone(),
+	};
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
+	while !done().await {
+		if tokio::time::Instant::now() >= deadline {
+			let jobs = format!("{:?}", host.lock().unwrap().jobs);
+			panic!(
+				"never reached: {what}; jobs={jobs}; card={}",
+				s.card().await
+			);
+		}
+		if !Box::pin(worker.worker_once()).await.unwrap() {
+			Box::pin(work_queue_evaluation_pass(&s.runtime, Utc::now()))
+				.await
+				.unwrap();
+			tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+		}
+	}
+}
+
+fn has_items(card: &Value, queue: &str, count: usize) -> bool {
+	card["work_queues"].as_array().is_some_and(|queues| {
+		queues.iter().any(|row| {
+			row["queue"] == queue
+				&& row["items"]
+					.as_array()
+					.is_some_and(|items| items.len() == count)
+		})
+	})
+}
+
+/// Open sign-in requests as `(request, run)`.
+async fn open_sign_ins(s: &Scenario) -> Vec<(Uuid, Uuid)> {
+	let sql = Query::select()
+		.columns(["id", "run_id"].map(Alias::new))
+		.from(Alias::new("human_requests"))
+		.and_where(Expr::col("kind").eq(SIGN_IN_REQUEST_KIND))
+		.and_where(Expr::col("response").is_null())
+		.to_string(PostgresQueryBuilder);
+	query(&sql)
+		.fetch_all(s.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap()
+		.iter()
+		.map(|row| (row.try_get("id").unwrap(), row.try_get("run_id").unwrap()))
+		.collect()
+}
+
+/// The two queues, each with one External Agent seat on its own account.
+fn two_account_topology() -> Value {
+	json!({
 		"participants": [
-			{"id": "feeder", "agent": "research@1.0.0", "why": "Enqueue work items"},
-			{"id": "worker", "external_agent": "claude-ext@1.0.0", "why": "Execute queued items over ACP"},
-			{"id": "collector", "agent": "research@1.0.0", "why": "Collect completed queue manifest"}
+			{"id": "feeder", "agent": "research@1.0.0", "why": "Enqueue both waves"},
+			{"id": "writer", "external_agent": "claude-ext@1.0.0", "why": "Write each page over ACP"},
+			{"id": "noter", "external_agent": "codex-ext@1.0.0", "why": "Write each note over ACP"},
+			{"id": "collector", "agent": "research@1.0.0", "why": "Collect finished items"}
 		],
 		"threads": [
-			{
-				"id": "feed",
-				"participants": ["feeder", "worker"],
-				"writers": ["feeder", "worker"],
-				"ask": [],
-				"pass": [["feeder", "worker"]],
-				"why": "Submit items to worker queue"
-			},
-			{
-				"id": "collect",
-				"participants": ["worker", "collector"],
-				"writers": ["worker", "collector"],
-				"ask": [],
-				"pass": [["worker", "collector"]],
-				"why": "Deliver completed items to collector"
-			}
+			{"id": "feed_pages", "participants": ["feeder", "writer"], "writers": ["feeder", "writer"],
+				"ask": [], "pass": [["feeder", "writer"]], "why": "Submit pages"},
+			{"id": "feed_notes", "participants": ["feeder", "noter"], "writers": ["feeder", "noter"],
+				"ask": [], "pass": [["feeder", "noter"]], "why": "Submit notes"},
+			{"id": "collect_pages", "participants": ["writer", "collector"], "writers": ["writer", "collector"],
+				"ask": [], "pass": [["writer", "collector"]], "why": "Deliver pages"},
+			{"id": "collect_notes", "participants": ["noter", "collector"], "writers": ["noter", "collector"],
+				"ask": [], "pass": [["noter", "collector"]], "why": "Deliver notes"}
 		],
-		"load_balancing": [{
-			"queue": "pages",
-			"members": ["worker"],
-			"completion_criteria": "Write output artifact for item.",
-			"why": "Isolate each item under ACP"
-		}],
+		"load_balancing": [
+			{"queue": PAGES_QUEUE, "members": ["writer"], "completion_criteria": "Write the page.",
+				"why": "Isolate each page"},
+			{"queue": NOTES_QUEUE, "members": ["noter"], "completion_criteria": "Write the note.",
+				"why": "Keep notes apart from pages"}
+		],
 		"entry_points": ["feeder"],
 		"exit_points": ["collector"],
-		"why_entry_exit": "Feeder enqueues, External Agent worker executes, and collector exits."
-	});
+		"why_entry_exit": "Feeder enqueues and Collector returns the finished items."
+	})
+}
+
+/// Give the default Scratch Space room for every item's Pod, so an item waits
+/// for its account and never for capacity.
+async fn raise_scratch_limits(s: &Scenario) {
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let (status, spaces) = common::get(
+		&s.app,
+		&s.token,
+		&format!("/api/scratch-spaces?node={node}"),
+	)
+	.await;
+	assert_eq!(status, 200, "{spaces}");
+	let space = spaces
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|space| space["is_default"] == true)
+		.unwrap();
+	let pod = aidash_domain::scratch::execution_pod::PodCapacity::default();
+	let mut settings = space["settings"].clone();
+	settings["cpu_millis"] = json!(pod.cpu_millis * 8);
+	settings["memory_bytes"] = json!(pod.memory_bytes * 8);
+	settings["capacity_bytes"] = json!(pod.storage_bytes * 8);
+	let (status, saved) = common::request(
+		&s.app,
+		&s.token,
+		"PUT",
+		&format!(
+			"/api/scratch-spaces/{}/settings",
+			space["id"].as_str().unwrap()
+		),
+		json!({"revision": space["revision"], "settings": settings}),
+	)
+	.await;
+	assert_eq!(status, 200, "{saved}");
+}
+
+/// #1451 and #1938 through the real worker, operations loop, queue evaluator and
+/// HTTP API. Only the model provider and the Runner's wire protocol are fakes.
+///
+/// 1. `p1` and `p2` need the signed-out Claude Code account. One of them opens
+///    the only sign-in and the other joins its hold. `n1` completes on the Codex
+///    account meanwhile.
+/// 2. A person cancels the item that owns the sign-in.
+/// 3. The server restarts before the hand-over is settled.
+/// 4. The other item takes the sign-in over. The person completes it through the
+///    callback relay, and that item resumes and completes.
+/// 5. Every completed item's prompt reached its adapter exactly once, and the
+///    cancelled item's never did.
+#[rstest::rstest]
+#[tokio::test]
+async fn shared_sign_in_hold_survives_cancelling_its_owner_and_a_restart_without_a_second_dispatch(
+	acp_host: Arc<Mutex<AcpHost>>,
+	#[from(acp_runner)]
+	#[with(acp_host.clone())]
+	_runner: Arc<FakeRunner>,
+	runner_storage: Arc<tempfile::TempDir>,
+	#[from(acp_runtime)]
+	#[with(_runner.clone(), runner_storage.clone())]
+	_runtime: common::RuntimeFuture,
+	#[future(awt)]
+	#[from(common::native_application)]
+	#[with(aidash_server::http::Settings::from_env().unwrap_or_default(), aidash_server::sse::Service::new(Default::default()), Arc::new(|router| router), _runtime.clone())]
+	fixture: common::ApplicationFixture,
+) {
+	acp_host.lock().unwrap().signed_in.insert("codex".into());
+	let mut scenario = Scenario::open(&fixture, false, vec![]).await;
+	raise_scratch_limits(&scenario).await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	for (id, harness) in [("claude-ext", "claude_code"), ("codex-ext", "codex")] {
+		register_and_approve_external_agent(&scenario.app, &scenario.token, &node, id, harness)
+			.await;
+	}
+	let doc = two_account_topology();
 	let (status, posted) = common::post(
 		&scenario.app,
 		&scenario.token,
 		&format!("/api/threads/{}/topology/requests", scenario.thread),
-		json!({
-			"expected_revision": 0,
-			"document": doc,
-			"changes": [],
-			"reason": "Use approved External Agent worker in Work Queue.",
-			"summary": "Seat claude-ext@1.0.0 in pages queue."
-		}),
+		json!({"expected_revision": 0, "document": doc, "changes": [],
+			"reason": "Use the approved External Agents in both queues.",
+			"summary": "Seat claude-ext and codex-ext."}),
 	)
 	.await;
 	assert_eq!(status, 200, "{posted}");
-	scenario.responses.lock().unwrap().extend([
+
+	let mut plan = RouterPlan::new(&["writer", "noter"], &["feeder", "collector"]);
+	plan.conductor = VecDeque::from([
 		call(
 			"thread_read",
 			json!({"kind": "message", "id": posted["message_id"]}),
 		),
-		call("goal_propose", json!({"goal": "Process queued items."})),
+		call(
+			"goal_propose",
+			json!({"goal": "Write the pages and the note."}),
+		),
 		call(
 			"topology_apply",
-			json!({
-				"document": doc.to_string(),
-				"revision": 0,
-				"request": posted["message_id"]
-			}),
+			json!({"document": doc.to_string(), "revision": 0, "request": posted["message_id"]}),
 		),
-		say("Applied External Agent Work Queue topology."),
-		say(r#"{"verdict":"met","reason":"Applied External Agent Work Queue topology."}"#),
+		call(
+			"work_handoff",
+			json!({"instruction": "Write both pages and the note.", "question": null}),
+		),
 	]);
-	let conductor = scenario
-		.advance_until(|r| {
-			r.context.events().any(|e| {
-				matches!(
-					e,
-					aidash_domain::context::ContextEvent::Tool { call, .. }
-						if call.name == "topology_apply"
+	plan.conductor
+		.extend((0..12).map(|_| say("The queues are still working.")));
+	let wave = |queue: &str, items: Value| {
+		call(
+			"queue_enqueue",
+			json!({"queue": queue, "wave": format!("{queue}-wave"), "final": true, "items": items}),
+		)
+	};
+	let mut feeder = VecDeque::from([
+		wave(
+			PAGES_QUEUE,
+			json!([{"item_id": "p1", "instruction": "Write page one."},
+				{"item_id": "p2", "instruction": "Write page two."}]),
+		),
+		wave(
+			NOTES_QUEUE,
+			json!([{"item_id": "n1", "instruction": "Write the note."}]),
+		),
+	]);
+	feeder.extend((0..12).map(|_| say("Both waves are submitted.")));
+	plan.members.insert("feeder".into(), feeder);
+	plan.members.insert(
+		"collector".into(),
+		(0..12)
+			.map(|_| {
+				call(
+					"work_return",
+					json!({"content": "Collected a finished item."}),
 				)
 			})
-		})
-		.await;
-	let applied = conductor.context.events().find_map(|event| match event {
-		aidash_domain::context::ContextEvent::Tool { call, result, .. }
-			if call.name == "topology_apply" =>
-		{
-			Some(result.clone())
-		}
-		_ => None,
-	});
-	assert_eq!(
-		applied
-			.as_ref()
-			.and_then(|v| v.get("revision"))
-			.and_then(Value::as_i64),
-		Some(1),
-		"External Agent Work Queue topology must apply cleanly: {applied:?}"
+			.collect(),
 	);
+	install_router(&scenario, Arc::new(Mutex::new(plan)));
 
-	// Verify multi-hold summary serialization matches web/src/topology/api.ts (#1451, #1938).
-	let profile = AcpProfileKey::new("acme", "alice", Harness::ClaudeCode).unwrap();
-	let mut queue = WorkQueueState::new("pages", Some(4));
-	let (_, items) = queue
-		.enqueue_wave(
-			"worker",
-			None,
-			vec![
-				aidash_domain::topology::QueueItemSpec {
-					item_id: "p1".into(),
-					instruction: "Process p1".into(),
-					inputs: vec![],
-					completion_criteria: None,
-					evidence_requirements: vec![],
-				},
-				aidash_domain::topology::QueueItemSpec {
-					item_id: "p2".into(),
-					instruction: "Process p2".into(),
-					inputs: vec![],
-					completion_criteria: None,
-					evidence_requirements: vec![],
-				},
-			],
-		)
-		.unwrap();
-	let sign_in_hold = ProfileHoldRecord {
-		hold_id: Uuid::new_v4(),
-		profile: profile.clone(),
-		kind: ProfileHoldKind::SignIn,
-		hold_generation: 1,
-		credential_generation: 1,
-		reason: "Sign in required for claude_code.".into(),
-		resets_at: None,
-		expired: false,
-	};
-	let outage_hold = ProfileHoldRecord {
-		hold_id: Uuid::new_v4(),
-		profile: profile.clone(),
-		kind: ProfileHoldKind::AllowanceOutage,
-		hold_generation: 1,
-		credential_generation: 1,
-		reason: "Subscription allowance exhausted.".into(),
-		resets_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
-		expired: false,
-	};
-	assert!(queue.open_profile_hold(sign_in_hold.clone(), Some(&items[0])));
-	assert!(queue.open_profile_hold(outage_hold.clone(), Some(&items[1])));
-	assert!(!queue.circuit_breaker.hold.is_some());
-	let summary = queue.summary();
-	assert_eq!(summary.profile_holds.len(), 2);
-	let wire = serde_json::to_value(&summary).unwrap();
-	assert_eq!(wire["profile_holds"][0]["kind"], "sign_in");
-	assert_eq!(wire["profile_holds"][1]["kind"], "allowance_outage");
-	assert_eq!(wire["waiting_outage"], 2);
-
-	// Resolve sign-in hold with newer credential generation and verify outage hold stays intact.
-	let effect = queue.resolve_profile_hold(
-		sign_in_hold.hold_id,
-		sign_in_hold.hold_generation,
-		&ProfileHoldResolution::Released {
-			credential_generation: 2,
+	// 1. The healthy account finishes its item while both pages wait together.
+	let operations = Operations::start(&scenario.runtime);
+	drive_until(
+		&scenario,
+		&acp_host,
+		"n1 completed while one page signs in and the other waits for it",
+		|| async {
+			let card = scenario.card().await;
+			has_items(&card, NOTES_QUEUE, 1)
+				&& has_items(&card, PAGES_QUEUE, 2)
+				&& item_record(&card, NOTES_QUEUE, "n1")["status"] == "completed"
+				&& acp_host.lock().unwrap().of("prompt").len() == 3
+				&& queue_summary(&card, PAGES_QUEUE)["waiting_outage"] == 1
+				&& open_sign_ins(&scenario).await.len() == 1
 		},
+	)
+	.await;
+	let card = scenario.card().await;
+	let pages = queue_summary(&card, PAGES_QUEUE);
+	let holds = pages["profile_holds"].as_array().unwrap();
+	assert_eq!(holds.len(), 1, "one hold for the account: {pages}");
+	assert_eq!(holds[0]["kind"], "sign_in");
+	// The sign-in's owner keeps its job open; the other page waits for it.
+	assert_eq!(pages["running"], 1, "{pages}");
+	assert_eq!(pages["circuit_broken"], false, "{pages}");
+	assert!(
+		queue_summary(&card, NOTES_QUEUE)["profile_holds"].is_null(),
+		"the Codex account is not held: {card}"
 	);
-	assert!(effect.applied);
-	assert_eq!(queue.items["p1"].status, QueueItemStatus::Pending);
-	assert_eq!(queue.items["p2"].status, QueueItemStatus::WaitingOutage);
-	assert_eq!(queue.profile_holds.len(), 1);
-	assert_eq!(
-		queue.profile_holds[0].kind,
-		ProfileHoldKind::AllowanceOutage
-	);
+	let first_login = {
+		let host = acp_host.lock().unwrap();
+		let logins = host.of("authenticate");
+		assert_eq!(logins.len(), 1, "one sign-in for both pages: {logins:?}");
+		assert_eq!(
+			(host.queued_prompts("p1"), host.queued_prompts("p2")),
+			(0, 0)
+		);
+		logins[0].0
+	};
 
-	// UnknownDisconnect with prompt_queued == true requires human reconciliation (#1938).
-	assert_eq!(
-		evaluate_replayability(ReplayEvaluationInput {
-			failure: ReplayableFailureKind::UnknownDisconnect,
-			dispatch: DispatchProof::Queued,
-			idempotency_guaranteed: false,
-			side_effects_structurally_impossible: false,
-			history_complete: true,
-		}),
-		OperationReplayability::RequiresHumanReconciliation {
-			failure: ReplayableFailureKind::UnknownDisconnect,
-			choices: RECONCILIATION_CHOICES,
-		}
-	);
-	assert!(matches!(
-		ExternalAgentSignal::RateLimited {
-			profile,
-			retry_after: Some(chrono::Utc::now() + chrono::Duration::seconds(30)),
-			reason: "429".into(),
-			dispatch: DispatchProof::ProvenUnqueued,
-		},
-		ExternalAgentSignal::RateLimited { .. }
-	));
+	// 2. Cancel the item that owns the sign-in.
+	let (first_request, owner_run) = open_sign_ins(&scenario).await[0];
+	let (_, p1_runs) = item_runs_and_tasks(&scenario, PAGES_QUEUE, "p1").await;
+	let (owner, waiter) = if p1_runs.iter().any(|run| run.id == owner_run) {
+		("p1", "p2")
+	} else {
+		("p2", "p1")
+	};
+	let (status, cancelled) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/executions/{owner_run}/control"),
+		json!({"action": "cancel"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{cancelled}");
 
-	// Running the live evaluation pass including wake draining must succeed cleanly.
-	work_queue_evaluation_pass(&scenario.runtime, chrono::Utc::now())
+	// 3. Restart: only what is saved can hand the sign-in over.
+	operations.stop().await;
+	scenario.runtime = Federation::inject(&fixture.application.context)
 		.await
 		.unwrap();
+	let operations = Operations::start(&scenario.runtime);
+
+	// 4. The other item becomes the sign-in's owner.
+	drive_until(
+		&scenario,
+		&acp_host,
+		"the waiting item opened its own sign-in",
+		|| async {
+			let card = scenario.card().await;
+			item_record(&card, PAGES_QUEUE, owner)["status"] == "cancelled"
+				&& open_sign_ins(&scenario)
+					.await
+					.iter()
+					.any(|(request, _)| *request != first_request)
+		},
+	)
+	.await;
+	let open = open_sign_ins(&scenario).await;
+	assert_eq!(
+		open.len(),
+		1,
+		"the cancelled Run's request is closed: {open:?}"
+	);
+	let (request, next_owner) = open[0];
+	assert_ne!(request, first_request);
+	let (_, runs) = item_runs_and_tasks(&scenario, PAGES_QUEUE, waiter).await;
+	assert!(
+		runs.iter().any(|run| run.id == next_owner),
+		"{waiter} owns the sign-in now"
+	);
+	let login = {
+		let host = acp_host.lock().unwrap();
+		let logins = host.of("authenticate");
+		assert_eq!(
+			logins.len(),
+			2,
+			"one more sign-in, not one per wake: {logins:?}"
+		);
+		assert_eq!(host.jobs[&first_login].status, "cancelled");
+		assert_eq!(host.queued_prompts(waiter), 0);
+		logins[1].0
+	};
+	let path = format!("/api/human-requests/{request}/external-agent-sign-in");
+	let (status, challenge) = common::get(&scenario.app, &scenario.token, &path).await;
+	assert_eq!(status, 200, "{challenge}");
+	assert_eq!(challenge["authorization_url"], challenge_url(login));
+	let (status, accepted) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("{path}/callback"),
+		json!({"callback_url":
+			format!("http://localhost:{CALLBACK_PORT}/callback?code=one-use&state={login}")}),
+	)
+	.await;
+	assert_eq!(status, 200, "{accepted}");
+
+	drive_until(
+		&scenario,
+		&acp_host,
+		"the remaining page completed and no hold is left",
+		|| async {
+			let card = scenario.card().await;
+			let pages = queue_summary(&card, PAGES_QUEUE);
+			item_record(&card, PAGES_QUEUE, waiter)["status"] == "completed"
+				&& pages["profile_holds"].is_null()
+				&& open_sign_ins(&scenario).await.is_empty()
+		},
+	)
+	.await;
+
+	// 5. Nothing ran twice, also after more passes find nothing left to do.
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	for _ in 0..5 {
+		Box::pin(tick(&worker)).await;
+		Box::pin(work_queue_evaluation_pass(&scenario.runtime, Utc::now()))
+			.await
+			.unwrap();
+	}
+	operations.stop().await;
+	let card = scenario.card().await;
+	let pages = queue_summary(&card, PAGES_QUEUE);
+	assert_eq!(
+		(&pages["completed"], &pages["cancelled"]),
+		(&json!(1), &json!(1))
+	);
+	assert_eq!(item_record(&card, NOTES_QUEUE, "n1")["status"], "completed");
+	let host = acp_host.lock().unwrap();
+	assert_eq!(host.queued_prompts("n1"), 1);
+	assert_eq!(host.queued_prompts(waiter), 1);
+	assert_eq!(host.queued_prompts(owner), 0);
+	assert_eq!(host.of("authenticate").len(), 2);
+	assert_eq!(
+		host.jobs.values().filter(|job| job.queued).count(),
+		2,
+		"only the two completed items had effects: {:?}",
+		host.jobs
+	);
+}
+
+// ---------------------------------------------------------------------------
+// The account's coordinator, without a Runner
+// ---------------------------------------------------------------------------
+
+fn account<'a>(s: &'a Scenario, subject: &str) -> ExternalAccount<'a> {
+	ExternalAccount {
+		f: &s.runtime,
+		profile: AcpProfileKey::new("acme", subject, AcpHarness::ClaudeCode).unwrap(),
+	}
+}
+
+/// A second live Run in the Tenant. Nothing steps either Run in these tests.
+async fn another_run(s: &Scenario) -> Uuid {
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let (status, opened) = common::post(
+		&s.app,
+		&s.token,
+		"/api/threads",
+		json!({"request": "Check another report.", "node": node,
+			"task_model": {"model": {"id": "model", "version": "1.0.0"}}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{opened}");
+	let thread: Uuid = serde_json::from_value(opened["id"].clone()).unwrap();
+	s.runtime
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|run| run.thread_id == thread)
+		.unwrap()
+		.id
+}
+
+async fn sweep(s: &Scenario, after: Span) {
+	Box::pin(work_queue_evaluation_pass(&s.runtime, Utc::now() + after))
+		.await
+		.unwrap();
+}
+
+/// The sweep reads 64 due accounts at a time. The 65th must not wait forever.
+#[rstest::rstest]
+#[tokio::test]
+async fn every_due_account_is_checked_however_many_are_due(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let s = Scenario::open(&fixture, false, vec![]).await;
+	let subjects: Vec<String> = (0..65).map(|n| format!("person-{n}")).collect();
+	for subject in &subjects {
+		let account = account(&s, subject);
+		let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+		assert_eq!(
+			account.begin_sign_in(first, 1).await.unwrap(),
+			SignInStart::Own
+		);
+		assert_eq!(
+			account.begin_sign_in(second, 1).await.unwrap(),
+			SignInStart::Busy
+		);
+	}
+	// Every job is long past its limit, and nobody waits for these sign-ins.
+	sweep(&s, Span::days(1)).await;
+	for subject in &subjects {
+		assert_eq!(
+			account(&s, subject)
+				.begin_sign_in(Uuid::new_v4(), 1)
+				.await
+				.unwrap(),
+			SignInStart::Own,
+			"{subject}'s abandoned sign-in still blocks the account"
+		);
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn two_runs_share_one_sign_in_and_one_waiter_takes_it_over(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use ExternalAgentSeatHoldState::{Open, Released};
+	let s = Scenario::open(&fixture, false, vec![]).await;
+	let runs = [s.run, another_run(&s).await];
+	let account = account(&s, "alice");
+	let (owner, stranger) = (Uuid::new_v4(), Uuid::new_v4());
+	assert_eq!(
+		account.begin_sign_in(owner, 1).await.unwrap(),
+		SignInStart::Own
+	);
+	let hold = account.wait_for_sign_in(runs[0], 1).await.unwrap().unwrap();
+	let joined = account.wait_for_sign_in(runs[1], 1).await.unwrap().unwrap();
+	assert_eq!(
+		(hold.hold_id, hold.hold_generation),
+		(joined.hold_id, joined.hold_generation)
+	);
+
+	// A job that does not own the sign-in cannot end it for the others.
+	assert_eq!(
+		account.begin_sign_in(stranger, 1).await.unwrap(),
+		SignInStart::Busy
+	);
+	for end in [
+		SignInEnd::Declined,
+		SignInEnd::Expired,
+		SignInEnd::Abandoned,
+	] {
+		account.sign_in_ended(stranger, end).await.unwrap();
+	}
+	sweep(&s, Span::zero()).await;
+	for run in runs {
+		assert_eq!(account.hold_state(run, &hold).await.unwrap(), Open);
+	}
+
+	// The owner is cancelled: exactly one waiter may try, the other keeps waiting.
+	account
+		.sign_in_ended(owner, SignInEnd::Abandoned)
+		.await
+		.unwrap();
+	sweep(&s, Span::zero()).await;
+	sweep(&s, Span::zero()).await;
+	let states = [
+		account.hold_state(runs[0], &hold).await.unwrap(),
+		account.hold_state(runs[1], &hold).await.unwrap(),
+	];
+	let elected = runs[usize::from(states[0] != Released)];
+	assert_eq!(
+		states.iter().filter(|state| **state == Released).count(),
+		1,
+		"{states:?}"
+	);
+	assert!(states.contains(&Open), "{states:?}");
+
+	// It is refused as well, joins the same hold and owns the next sign-in.
+	let again = account.wait_for_sign_in(elected, 1).await.unwrap().unwrap();
+	assert_eq!(again.hold_id, hold.hold_id);
+	assert_eq!(account.hold_state(elected, &hold).await.unwrap(), Open);
+	let next = Uuid::new_v4();
+	assert_eq!(
+		account.begin_sign_in(next, 1).await.unwrap(),
+		SignInStart::Own
+	);
+	account
+		.sign_in_ended(next, SignInEnd::SignedIn)
+		.await
+		.unwrap();
+	for run in runs {
+		assert_eq!(account.hold_state(run, &hold).await.unwrap(), Released);
+	}
+
+	// A refusal of the old credentials opens nothing any more.
+	assert_eq!(
+		account.begin_sign_in(Uuid::new_v4(), 1).await.unwrap(),
+		SignInStart::Renewed
+	);
+	assert_eq!(account.wait_for_sign_in(runs[0], 1).await.unwrap(), None);
+}
+
+/// An unanswered sign-in keeps its waiters and asks a person how to go on. The
+/// person's refusal then ends every wait.
+#[rstest::rstest]
+#[tokio::test]
+async fn an_expired_sign_in_waits_for_a_person_and_a_decline_reaches_every_run(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let s = Scenario::open(&fixture, false, vec![]).await;
+	let runs = [s.run, another_run(&s).await];
+	let account = account(&s, "alice");
+	let job = Uuid::new_v4();
+	account.begin_sign_in(job, 1).await.unwrap();
+	let hold = account.wait_for_sign_in(runs[0], 1).await.unwrap().unwrap();
+	account.wait_for_sign_in(runs[1], 1).await.unwrap().unwrap();
+	account
+		.sign_in_ended(job, SignInEnd::Expired)
+		.await
+		.unwrap();
+	sweep(&s, Span::zero()).await;
+	sweep(&s, Span::zero()).await;
+	for run in runs {
+		assert_eq!(
+			account.hold_state(run, &hold).await.unwrap(),
+			ExternalAgentSeatHoldState::Open
+		);
+	}
+
+	let sql = Query::select()
+		.columns(["id", "prompt"].map(Alias::new))
+		.from(Alias::new("human_requests"))
+		.and_where(Expr::col("kind").eq("CONFIRMATION"))
+		.and_where(Expr::col("response").is_null())
+		.to_string(PostgresQueryBuilder);
+	let asked = query(&sql)
+		.fetch_all(s.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	assert_eq!(
+		asked.len(),
+		1,
+		"one question for the account, not one per Run"
+	);
+	let prompt: String = asked[0].try_get("prompt").unwrap();
+	let prompt: Value = serde_json::from_str(&prompt).unwrap();
+	assert_eq!(prompt["kind"], "external_agent_profile_hold");
+	assert_eq!(prompt["choices"], json!(["retry", "decline"]));
+	let request: Uuid = asked[0].try_get("id").unwrap();
+	let (status, answered) = common::post(
+		&s.app,
+		&s.token,
+		&format!("/api/human-requests/{request}/answer"),
+		json!({"answer": "decline"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{answered}");
+	for run in runs {
+		assert!(
+			matches!(
+				account.hold_state(run, &hold).await.unwrap(),
+				ExternalAgentSeatHoldState::Declined { .. }
+			),
+			"the decline reaches {run}"
+		);
+	}
+}
+
+/// A key can be saved just before or just after a Run starts to wait for it. The
+/// sweep finds it either way, also when the hint of the write is lost.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_key_saved_around_the_wait_releases_it(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use ExternalAgentSeatHoldState::{Open, Released};
+	use aidash_application::tenant_secrets::{Put, Service};
+	use aidash_server::apps::identity::repositories::{
+		secret_store::PostgresStore, tenant_secrets::NativeRepository,
+	};
+	let s = Scenario::open(&fixture, false, vec![]).await;
+	let (early, late) = (account(&s, "alice"), account(&s, "bob"));
+	let waiting = early.wait_for_api_key(s.run).await.unwrap();
+	sweep(&s, Span::zero()).await;
+	assert_eq!(early.hold_state(s.run, &waiting).await.unwrap(), Open);
+
+	let pool = s.runtime.store.control_pool.clone();
+	let store = Arc::new(
+		PostgresStore::new(pool.clone(), "33".repeat(32).into(), vec![])
+			.await
+			.unwrap(),
+	);
+	Service {
+		repository: Arc::new(NativeRepository { pool }),
+		store: store.clone(),
+		reader: Some(store),
+		calls: None,
+		fingerprint_key: Some("external-agent-account-at-least-32-bytes".into()),
+		max_per_tenant: 64,
+	}
+	.put(
+		"acme",
+		aidash_domain::external_agent::CLAUDE_API_KEY_SECRET,
+		Put {
+			expected_revision: 0,
+			value: Some("external-agent-account-canary".into()),
+			hosts: Some(vec!["api.anthropic.com".into()]),
+		},
+		"alice",
+	)
+	.await
+	.unwrap();
+
+	let run = another_run(&s).await;
+	let joined_after = late.wait_for_api_key(run).await.unwrap();
+	sweep(&s, Span::minutes(2)).await;
+	assert_eq!(early.hold_state(s.run, &waiting).await.unwrap(), Released);
+	assert_eq!(late.hold_state(run, &joined_after).await.unwrap(), Released);
+
+	// The key did not help. The same version must not release the wait again and
+	// again, and a person is asked instead.
+	let refused = early.wait_for_api_key(s.run).await.unwrap();
+	sweep(&s, Span::minutes(4)).await;
+	assert_eq!(early.hold_state(s.run, &refused).await.unwrap(), Open);
 }

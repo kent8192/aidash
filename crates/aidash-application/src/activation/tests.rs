@@ -143,6 +143,54 @@ async fn external_allowance_wait_uses_the_provider_reset_or_new_input(
 	);
 }
 
+/// Neither time nor a new input ends a profile hold: only this Run's own
+/// subscription does, so an open hold never sends the turn again (ADR 0252 §6).
+#[rstest]
+#[case::open(false, None)]
+#[case::resolved(true, Some(0))]
+#[tokio::test]
+async fn a_profile_hold_wakes_its_run_only_when_its_subscription_is_resolved(
+	now: DateTime<Utc>,
+	repository: Repository,
+	#[case] resolved: bool,
+	#[case] expected_in: Option<i64>,
+) {
+	let hold_id = Uuid::from_u128(77);
+	let mut row = raw(now);
+	row.metadata.phase = RunPhase::Waiting;
+	row.pending = aidash_domain::run_state::encode(
+		&RunState::Waiting(Box::new(WaitingState::ProfileHold {
+			hold_id,
+			hold_generation: 4,
+			hold: aidash_domain::external_agent::ProfileHoldKind::SignIn,
+			resume: Default::default(),
+		})),
+		&Default::default(),
+	)
+	.unwrap();
+	assert!(
+		row.pending["requires"]
+			.as_array()
+			.unwrap()
+			.contains(&serde_json::json!(PersistedCapability::ProfileHoldWait))
+	);
+	repository.0.input.store(true, Ordering::Release);
+	repository
+		.0
+		.operation_done
+		.store(resolved, Ordering::Release);
+	let mut scope = Scope {
+		state: repository.0.clone(),
+		committed: false,
+	};
+	assert_eq!(
+		due(&mut scope, &row, now, repository.node_id())
+			.await
+			.unwrap(),
+		expected_in.map(|seconds| now + chrono::Duration::seconds(seconds))
+	);
+}
+
 #[rstest]
 #[case::input(true, None, Some(0))]
 #[case::task_finished(false, Some(2), Some(2))]
@@ -556,6 +604,16 @@ impl SchedulingScope for Scope {
 	async fn input_after(&mut self, _: Uuid, seq: i64) -> Result<bool> {
 		self.state.record(format!("input_after:{seq}"));
 		Ok(self.state.input.load(Ordering::Acquire))
+	}
+	async fn profile_hold_resolved(
+		&mut self,
+		run: Uuid,
+		hold_id: Uuid,
+		hold_generation: u64,
+	) -> Result<bool> {
+		self.state
+			.record(format!("profile_hold:{run}:{hold_id}:{hold_generation}"));
+		Ok(self.state.operation_done.load(Ordering::Acquire))
 	}
 	async fn operation_finished(&mut self, _: Uuid, _: Uuid) -> Result<bool> {
 		Ok(self.state.operation_done.load(Ordering::Acquire))

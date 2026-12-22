@@ -22,6 +22,7 @@ pub(super) fn migration() -> Migration {
 					.with_not_null(true)
 					.with_default(Some("1".into())),
 				ColumnDefinition::new("state", FieldType::Jsonb).with_not_null(true),
+				ColumnDefinition::new("due_at", FieldType::TimestampTz),
 				ColumnDefinition::new("updated_at", FieldType::TimestampTz).with_not_null(true),
 			],
 			constraints: vec![],
@@ -66,7 +67,7 @@ pub(super) fn migration() -> Migration {
 				ColumnDefinition::new("tenant", FieldType::Text).with_not_null(true),
 				ColumnDefinition::new("run_id", FieldType::Uuid).with_not_null(true),
 				ColumnDefinition::new("kind", FieldType::Text).with_not_null(true),
-				ColumnDefinition::new("retry_after_ms", FieldType::BigInteger),
+				ColumnDefinition::new("retry_after_until", FieldType::TimestampTz),
 				ColumnDefinition::new("observed_at", FieldType::TimestampTz).with_not_null(true),
 			],
 			constraints: vec![Constraint::ForeignKey {

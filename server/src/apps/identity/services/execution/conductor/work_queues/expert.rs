@@ -27,7 +27,10 @@ use crate::database::Record as _;
 use crate::database::native;
 use crate::store::Store;
 use aidash_domain::Run;
-use aidash_domain::run_input::TEAM_NOTICE_PREFIX;
+use aidash_domain::run_input::{
+	EXTERNAL_ASK_AGAIN_KEY as REDELIVER_KEY_PART, EXTERNAL_ASK_KEY,
+	EXTERNAL_ASK_REMINDER_KEY as REMINDER_KEY_PART, TEAM_NOTICE_PREFIX,
+};
 use aidash_domain::topology::work_queue::QueueEvent;
 use aidash_domain::topology::work_queue::delivery::EvidenceStatus;
 use reinhardt::db::backends::TransactionExecutor;
@@ -40,9 +43,7 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-const REMINDER_KEY_PART: &str = "wq-expert-missing-reply";
 const ENDED_KEY_PART: &str = "wq-expert-ended";
-const REDELIVER_KEY_PART: &str = "wq-expert-redeliver";
 const REFUSED_KEY_PART: &str = "wq-expert-refused";
 const OP_EXPERT_ENDED: &str = "expert_ended";
 const OP_EXPERT_REDELIVERED: &str = "expert_redelivered";
@@ -1007,7 +1008,7 @@ impl AskDelivery {
 	// The pending member journal retains the host key until Run binding.
 	pub(super) fn pending_key(&self) -> Result<String> {
 		Ok(format!(
-			"{TEAM_NOTICE_PREFIX}wq-ext-ask:v2:{}",
+			"{TEAM_NOTICE_PREFIX}{EXTERNAL_ASK_KEY}{}",
 			serde_json::to_string(self)?
 		))
 	}
@@ -1017,7 +1018,8 @@ impl AskDelivery {
 		key: &str,
 		task: Uuid,
 	) -> Result<()> {
-		if let Some(payload) = key.strip_prefix(&format!("{TEAM_NOTICE_PREFIX}wq-ext-ask:v2:")) {
+		if let Some(payload) = key.strip_prefix(&format!("{TEAM_NOTICE_PREFIX}{EXTERNAL_ASK_KEY}"))
+		{
 			let delivery: Self = serde_json::from_str(payload)?;
 			if delivery.task != task || delivery.delivery_kind != DeliveryKind::Initial {
 				return Err(Error::Forbidden);

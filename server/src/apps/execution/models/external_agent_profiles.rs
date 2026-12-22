@@ -24,6 +24,9 @@ pub struct ExternalAgentProfile {
 	pub credential_generation: i64,
 	#[field]
 	pub state: Json<Value>,
+	/// When a hold in `state` must be looked at again; null without a hold.
+	#[field(null = true)]
+	pub due_at: Option<DateTime<Utc>>,
 	#[field]
 	pub updated_at: DateTime<Utc>,
 }
@@ -85,8 +88,9 @@ pub struct ExternalAgentAimdSignal {
 	pub run: ForeignKeyField<crate::apps::execution::models::Run>,
 	#[field(field_type = "text")]
 	pub kind: String,
+	/// Until when the harness asked to wait, when it said how long.
 	#[field(null = true)]
-	pub retry_after_ms: Option<i64>,
+	pub retry_after_until: Option<DateTime<Utc>>,
 	#[field]
 	pub observed_at: DateTime<Utc>,
 }

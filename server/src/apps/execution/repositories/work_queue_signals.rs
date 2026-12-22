@@ -12,7 +12,7 @@ use crate::database::native::{Decode, Executor, Transaction};
 use chrono::{DateTime, Duration, Utc};
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait as _, JoinType, Order, PostgresQueryBuilder, Query,
+	Alias, Condition, Expr, ExprTrait as _, Func, JoinType, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder, TableRef,
 };
 use uuid::Uuid;
@@ -193,8 +193,10 @@ pub(crate) async fn record_acp_signal(
 	kind: AcpSignalKind,
 	retry_after: Option<std::time::Duration>,
 ) -> Result<()> {
-	let retry_after_ms =
-		retry_after.map(|delay| i64::try_from(delay.as_millis()).unwrap_or(i64::MAX));
+	let observed_at = Utc::now();
+	let retry_after_until = retry_after
+		.and_then(|delay| Duration::from_std(delay).ok())
+		.and_then(|delay| observed_at.checked_add_signed(delay));
 	let (sql, values) = Query::insert()
 		.into_table(Alias::new("external_agent_aimd_signals"))
 		.columns(
@@ -203,7 +205,7 @@ pub(crate) async fn record_acp_signal(
 				"tenant",
 				"run_id",
 				"kind",
-				"retry_after_ms",
+				"retry_after_until",
 				"observed_at",
 			]
 			.map(Alias::new),
@@ -213,8 +215,8 @@ pub(crate) async fn record_acp_signal(
 			Expr::value(tenant.to_owned()).into(),
 			Expr::value(run_id).into(),
 			Expr::value(kind.as_str()).into(),
-			Expr::value(retry_after_ms).into(),
-			Expr::value(Utc::now()).into(),
+			Expr::value(retry_after_until).into(),
+			Expr::value(observed_at).into(),
 		])
 		.map_err(crate::Error::Internal)?
 		.build(PostgresQueryBuilder);
@@ -225,12 +227,12 @@ pub(crate) async fn record_acp_signal(
 struct AcpThrottleRow {
 	kind: String,
 	observed_at: DateTime<Utc>,
-	retry_after_ms: Option<i64>,
+	retry_after_until: Option<DateTime<Utc>>,
 }
 crate::native_record!(AcpThrottleRow {
 	kind,
 	observed_at,
-	retry_after_ms
+	retry_after_until
 });
 
 /// `FROM <table> x JOIN task_executions r JOIN tasks t` restricted to the
@@ -348,7 +350,10 @@ pub(crate) async fn queue_signals(
 	};
 	let mut acp_responses = acp_signals();
 	acp_responses
-		.expr_as(Expr::cust("COUNT(*)"), Alias::new("count"))
+		.expr_as(
+			Func::count(Expr::col(("a", "id")).into()),
+			Alias::new("count"),
+		)
 		.and_where(Expr::col(("a", "kind")).eq(Expr::value(AcpSignalKind::Response.as_str())))
 		.and_where(Expr::col(("a", "observed_at")).gt(Expr::value(since)))
 		.and_where(Expr::col(("a", "observed_at")).lte(Expr::value(now)));
@@ -395,7 +400,7 @@ pub(crate) async fn queue_signals(
 	acp_throttles
 		.column(("a", "kind"))
 		.column(("a", "observed_at"))
-		.column(("a", "retry_after_ms"))
+		.column(("a", "retry_after_until"))
 		.and_where(Expr::col(("a", "kind")).is_in([
 			AcpSignalKind::Throttle.as_str(),
 			AcpSignalKind::Disconnect.as_str(),
@@ -403,10 +408,7 @@ pub(crate) async fn queue_signals(
 		.cond_where(
 			Condition::any()
 				.add(Expr::col(("a", "observed_at")).gt(Expr::value(since - THROTTLE_SLACK)))
-				.add(Expr::cust_with_values(
-					"a.observed_at + a.retry_after_ms * interval '1 millisecond' > ?",
-					[Expr::value(now)],
-				)),
+				.add(Expr::col(("a", "retry_after_until")).gt(Expr::value(now))),
 		)
 		.order_by(("a", "observed_at"), Order::Desc)
 		.limit(THROTTLE_ROWS);
@@ -423,9 +425,7 @@ pub(crate) async fn queue_signals(
 						} else {
 							429
 						},
-						retry_after_until: row
-							.retry_after_ms
-							.map(|ms| row.observed_at + Duration::milliseconds(ms)),
+						retry_after_until: row.retry_after_until,
 					},
 				)
 			}),

@@ -262,6 +262,16 @@ impl WaitResolver {
 					},
 				}
 			}
+			WaitingState::ProfileHold {
+				hold_id,
+				hold_generation,
+				hold,
+				..
+			} => Self::ProfileHold {
+				hold_id: *hold_id,
+				hold_generation: *hold_generation,
+				hold: *hold,
+			},
 			WaitingState::Human {
 				request_id,
 				answer_by,

@@ -205,7 +205,7 @@ async fn admit_external_pinned(
 		scope.require(&task_resource, "task.delegate").await?;
 	}
 	scope.require_live_agent(task_id, &seat.entry).await?;
-	let _node = scope.thread_node(task.thread_id).await?;
+	let node = scope.thread_node(task.thread_id).await?;
 	// Preserve the delegating requester's subject chain verbatim without
 	// synthesizing an internal `kind == "agent"` subject.
 	scope.require(&thread, "thread.read").await?;
@@ -218,7 +218,11 @@ async fn admit_external_pinned(
 	}
 	scope.check_pinned_installation(&entry).await?;
 	scope.require(&task_resource, "task.execute").await?;
-	let owner = scope.subjects().last().cloned().ok_or(Error::Forbidden)?;
+	// The Task's owner names its executor, as it does for an internal Agent: every
+	// later claim, transition and completion compares it with the Run's own
+	// `executor_subject`. It grants nothing. Authority stays with the requester's
+	// unchanged subject chain, which is what the grant below records.
+	let owner = qualified_agent(&node, &entry.id, &entry.version);
 	let thread_id = scope.prepare_external_thread(&task, &entry).await?;
 	let claimed = scope
 		.claim_external(

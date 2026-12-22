@@ -1359,6 +1359,37 @@ impl WorkQueueState {
 		changed
 	}
 
+	/// Let `item_id` try the account while the hold stays open for the others.
+	/// The item joins the same hold again if the account still refuses.
+	pub fn try_profile_hold(
+		&mut self,
+		hold_id: uuid::Uuid,
+		hold_generation: u64,
+		item_id: &str,
+	) -> bool {
+		if self.stopped
+			|| !self
+				.profile_holds
+				.iter()
+				.any(|h| h.hold_id == hold_id && h.hold_generation == hold_generation)
+		{
+			return false;
+		}
+		let Some(item) = self
+			.items
+			.get_mut(item_id)
+			.filter(|item| !item.status.is_terminal() && item.held_by_hold_ids.remove(&hold_id))
+		else {
+			return false;
+		};
+		if item.held_by_hold_ids.is_empty() {
+			item.status = QueueItemStatus::Pending;
+		} else {
+			self.show_profile_wait(item_id);
+		}
+		true
+	}
+
 	/// Resolve a profile hold fenced strictly on both `hold_id` and `hold_generation`.
 	/// Stale or mismatched resolutions are no-ops (`applied == false`).
 	pub fn resolve_profile_hold(
@@ -1374,6 +1405,10 @@ impl WorkQueueState {
 		else {
 			return ProfileHoldReleaseEffect::default();
 		};
+		// A trial names one item, so it goes through `try_profile_hold`.
+		if matches!(resolution, ProfileHoldResolution::Trial { .. }) {
+			return ProfileHoldReleaseEffect::default();
+		}
 		let mut effect = ProfileHoldReleaseEffect {
 			applied: true,
 			..ProfileHoldReleaseEffect::default()
@@ -2666,6 +2701,64 @@ mod tests {
 		assert!(q.circuit_breaker.hold.is_none());
 		assert_eq!(q.circuit_breaker.consecutive_logical_failures, 0);
 		assert_eq!(q.items["i4"].status, QueueItemStatus::Running);
+	}
+
+	#[test]
+	fn a_trial_lets_one_item_through_and_keeps_the_hold_for_the_others() {
+		let mut q = WorkQueueState::new("q", Some(3));
+		q.enqueue_wave("worker", None, vec![spec("a"), spec("b"), spec("c")])
+			.unwrap();
+		q.next_dispatch_batch(admit(t(0)));
+		let hold = |id: u128, kind| ProfileHoldRecord {
+			hold_id: uuid::Uuid::from_u128(id),
+			profile: ext_profile("alice", crate::external_agent::Harness::ClaudeCode),
+			kind,
+			hold_generation: 1,
+			credential_generation: 1,
+			reason: "held".into(),
+			resets_at: None,
+			expired: false,
+		};
+		let sign_in = hold(1, ProfileHoldKind::SignIn);
+		let outage = hold(2, ProfileHoldKind::AllowanceOutage);
+		q.open_profile_hold(sign_in.clone(), Some("a"));
+		q.open_profile_hold(sign_in.clone(), Some("b"));
+		q.open_profile_hold(outage.clone(), Some("b"));
+
+		// Neither another generation, another hold nor an item outside it passes.
+		assert!(!q.try_profile_hold(sign_in.hold_id, 2, "a"));
+		assert!(!q.try_profile_hold(outage.hold_id, 1, "a"));
+		assert!(!q.try_profile_hold(sign_in.hold_id, 1, "c"));
+		assert_eq!(q.items["a"].status, QueueItemStatus::WaitingSignIn);
+
+		// A trial for everyone would release the hold without an answer.
+		let trial = ProfileHoldResolution::Trial {
+			credential_generation: 1,
+		};
+		assert!(!q.resolve_profile_hold(sign_in.hold_id, 1, &trial).applied);
+
+		assert!(q.try_profile_hold(sign_in.hold_id, 1, "a"));
+		assert_eq!(q.items["a"].status, QueueItemStatus::Pending);
+		assert_eq!(q.items["b"].status, QueueItemStatus::WaitingSignIn);
+		assert_eq!(q.profile_holds.len(), 2);
+		// The same wake again finds nothing to do.
+		assert!(!q.try_profile_hold(sign_in.hold_id, 1, "a"));
+
+		// An item that also waits for another hold keeps waiting for that one.
+		assert!(q.try_profile_hold(sign_in.hold_id, 1, "b"));
+		assert_eq!(q.items["b"].status, QueueItemStatus::WaitingOutage);
+
+		// The account refused again: the item joins the hold it came from.
+		assert!(!q.open_profile_hold(sign_in.clone(), Some("a")));
+		assert_eq!(q.items["a"].status, QueueItemStatus::WaitingSignIn);
+		let released = q.resolve_profile_hold(
+			sign_in.hold_id,
+			1,
+			&ProfileHoldResolution::Released {
+				credential_generation: 2,
+			},
+		);
+		assert_eq!(released.released_items, ["a"]);
 	}
 
 	#[test]

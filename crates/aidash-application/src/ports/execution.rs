@@ -901,26 +901,67 @@ pub struct ExternalAgentSeatJobStatus {
 	pub secret_scope: Option<aidash_domain::external_agent::SecretOwnerScope>,
 }
 
+/// What a seat holds in its team or Work Queue item. Nothing, outside a team.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExternalAgentSeatWork {
+	/// The Asks that wait for this seat, by request ID.
+	pub open_requests: std::collections::BTreeSet<String>,
+	/// A hand-off, or an Ask without an ID.
+	pub unkeyed: bool,
+}
+
+/// One answer of a direct External Agent seat, for one Ask or for the rest of its work.
+#[derive(Debug, Clone)]
+pub struct ExternalAgentSeatReturn {
+	pub request_id: Option<String>,
+	pub text: String,
+	/// Files of this answer in the Run's Scratch Space.
+	pub files: Vec<String>,
+	/// The same key never delivers twice.
+	pub idempotency_key: String,
+}
+
+/// What the team did with an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalAgentSeatReturned {
+	/// Delivered. The seat waits, because its team may ask it again.
+	Waiting,
+	/// Delivered, and the seat ends itself: it holds other work, or the team is done.
+	Delivered,
+	/// Nothing was waiting for this answer, or it has no route of this kind.
+	Refused,
+	/// The seat may not send for now.
+	Held,
+}
+
 /// Result of registering a standalone External Agent seat profile hold or reconciliation request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExternalAgentSeatHoldOutcome {
 	/// The failure was stale against a newer credential generation and may safely retry.
 	StaleGeneration,
-	/// Parked on a Coordinator-owned Sign-In or API-Key hold.
+	/// Subscribed to a Coordinator-owned hold: a sign-in, a missing API key or a
+	/// shared allowance outage.
 	ProfileHold {
 		hold_id: Uuid,
-		request_id: Option<Uuid>,
-	},
-	/// Parked on an ADR 0184 shared allowance outage.
-	AllowanceOutage {
-		hold_id: Uuid,
-		resets_at: Option<chrono::DateTime<chrono::Utc>>,
+		hold_generation: u64,
+		hold: aidash_domain::external_agent::ProfileHoldKind,
 	},
 	/// Parked on an operation-scoped human reconciliation request.
 	NeedsReconciliation { request_id: Uuid },
 	/// Complete the Task carrying the typed signal (used for Work Queue items
 	/// so PR 3 opens a non-destructive `ProfileHoldOpened` or item hold).
 	CompleteWithSignal,
+}
+
+/// What became of the hold a seat's Run subscribed to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalAgentSeatHoldState {
+	/// Nobody resolved it yet, or its request expired and waits for a person.
+	Open,
+	Released,
+	Declined {
+		reason: String,
+	},
 }
 
 /// Composition supplies concrete adapters without exposing their framework types.
@@ -1151,6 +1192,18 @@ pub trait ExecutionEnvironment: Send + Sync {
 	) -> Result<ExternalAgentSeatAttemptContext> {
 		Ok(ExternalAgentSeatAttemptContext::default())
 	}
+	/// Read which Asks and other work wait for this seat now.
+	async fn external_agent_seat_work(&self, _run: &Run) -> Result<ExternalAgentSeatWork> {
+		Ok(ExternalAgentSeatWork::default())
+	}
+	/// Deliver one answer of a direct External Agent seat the way `work_return` does.
+	async fn external_agent_seat_return(
+		&self,
+		_run: &Run,
+		_answer: ExternalAgentSeatReturn,
+	) -> Result<ExternalAgentSeatReturned> {
+		Ok(ExternalAgentSeatReturned::Refused)
+	}
 	/// Submit a direct External Agent seat ACP job using the Run's admitted
 	/// `RunTarget::ExternalAgent` authority and ADR 0221 `Run Input`s.
 	async fn submit_external_agent_seat_job(
@@ -1170,6 +1223,19 @@ pub trait ExecutionEnvironment: Send + Sync {
 	) -> Result<ExternalAgentSeatJobStatus> {
 		Err(crate::Error::Invalid(
 			"direct External Agent seat polling is unavailable".into(),
+		))
+	}
+	/// Read how the Run's own subscription to a profile hold was resolved. The
+	/// answer stays the same until the Run saves its next state, so a worker that
+	/// stops in between consumes it once.
+	async fn external_agent_seat_hold(
+		&self,
+		_run: &Run,
+		_hold_id: Uuid,
+		_hold_generation: u64,
+	) -> Result<ExternalAgentSeatHoldState> {
+		Err(crate::Error::Invalid(
+			"direct External Agent seat holds are unavailable".into(),
 		))
 	}
 	/// Record or park a typed [`aidash_domain::external_agent::ExternalAgentSignal`]

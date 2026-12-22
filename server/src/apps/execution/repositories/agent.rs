@@ -2371,6 +2371,41 @@ impl ExecutionEnvironment for Environment<'_> {
 			.await
 			.map_err(Into::into)
 	}
+	async fn external_agent_seat_work(
+		&self,
+		run: &Run,
+	) -> Result<aidash_application::ports::execution::ExternalAgentSeatWork> {
+		if run.id != self.step_run.id {
+			return Err(aidash_application::Error::Forbidden);
+		}
+		let authority = self
+			.authority
+			.as_ref()
+			.and_then(|authority| authority.guard.local_authority())
+			.ok_or(aidash_application::Error::Forbidden)?;
+		authority
+			.external_agent_seat_work(run)
+			.await
+			.map_err(Into::into)
+	}
+	async fn external_agent_seat_return(
+		&self,
+		run: &Run,
+		answer: aidash_application::ports::execution::ExternalAgentSeatReturn,
+	) -> Result<aidash_application::ports::execution::ExternalAgentSeatReturned> {
+		if run.id != self.step_run.id {
+			return Err(aidash_application::Error::Forbidden);
+		}
+		let authority = self
+			.authority
+			.as_ref()
+			.and_then(|authority| authority.guard.local_authority())
+			.ok_or(aidash_application::Error::Forbidden)?;
+		authority
+			.external_agent_seat_return(self.federation, run, answer)
+			.await
+			.map_err(Into::into)
+	}
 	async fn submit_external_agent_seat_job(
 		&self,
 		run: &Run,
@@ -2404,6 +2439,25 @@ impl ExecutionEnvironment for Environment<'_> {
 			.ok_or(aidash_application::Error::Forbidden)?;
 		authority
 			.poll_external_agent_seat_job(run, operation_id)
+			.await
+			.map_err(Into::into)
+	}
+	async fn external_agent_seat_hold(
+		&self,
+		run: &Run,
+		hold_id: uuid::Uuid,
+		hold_generation: u64,
+	) -> Result<aidash_application::ports::execution::ExternalAgentSeatHoldState> {
+		if run.id != self.step_run.id {
+			return Err(aidash_application::Error::Forbidden);
+		}
+		let authority = self
+			.authority
+			.as_ref()
+			.and_then(|authority| authority.guard.local_authority())
+			.ok_or(aidash_application::Error::Forbidden)?;
+		authority
+			.external_agent_seat_hold(run, hold_id, hold_generation)
 			.await
 			.map_err(Into::into)
 	}

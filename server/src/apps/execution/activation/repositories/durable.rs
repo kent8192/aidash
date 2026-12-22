@@ -74,7 +74,8 @@ pub async fn request_in(
 	Ok(id)
 }
 
-async fn request_native(tx: &mut dyn TransactionExecutor, run_id: Uuid) -> Result<Uuid> {
+/// Ask for the Run on the caller's transaction, whichever executor it uses.
+pub(crate) async fn request_native(tx: &mut dyn TransactionExecutor, run_id: Uuid) -> Result<Uuid> {
 	let id = Uuid::new_v4();
 	let (sql, values) = request_statement(id, run_id).build(PostgresQueryBuilder);
 	if tx

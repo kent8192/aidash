@@ -6,17 +6,20 @@ use aidash_application::external_agent::observations::{
 };
 use aidash_domain::{
 	external_agent::{
-		AcpProfileKey, DispatchProof, ExternalAgentSignal, ExternalAgentSnapshot, SignalRecovery,
+		AcpProfileKey, DispatchProof, ExternalAgentSignal, ExternalAgentSnapshot,
+		ReconciliationChoice, SignalRecovery,
 	},
 	run_input::RunInput,
 };
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 const SEAT_CALL_PREFIX: &str = "external_agent_seat:";
 const SEAT_TOOL_NAME: &str = "external_agent_seat";
 const POLL_INTERVAL_SECS: i64 = 5;
-const HOLD_POLL_SECS: i64 = 30;
 const RATE_LIMIT_FALLBACK_SECS: i64 = 15;
+const HELD_SEND_RETRY_SECS: i64 = 60;
 
 /// Pure ADR 0252 §3 session continuation policy.
 ///
@@ -55,15 +58,14 @@ pub(super) fn is_active_state(state: &str) -> bool {
 	)
 }
 
-/// Build the deterministic ACP prompt from the Task and its authorized unread
+/// Build the deterministic ACP prompt from the Task and this turn's own
 /// ADR 0221 `Run Input` messages without invoking any Aidash model.
 pub(super) fn build_seat_prompt(
 	task: &Task,
-	inputs: &[RunInput],
-	observed_seq: i64,
+	inputs: &[&RunInput],
 	seat: &ExternalAgentSnapshot,
 	attempt: &ExternalAgentSeatAttemptContext,
-) -> (String, i64, Vec<Uuid>) {
+) -> (String, Vec<Uuid>) {
 	let mut prompt = String::new();
 	if !task.title.trim().is_empty() {
 		prompt.push_str("# ");
@@ -85,16 +87,9 @@ pub(super) fn build_seat_prompt(
 		prompt.push_str(prefix);
 		prompt.push('\n');
 	}
-	let mut latest_seq = observed_seq;
-	let mut input_messages = Vec::new();
-	let unread: Vec<&RunInput> = inputs.iter().filter(|i| i.seq > observed_seq).collect();
-	if !unread.is_empty() {
+	if !inputs.is_empty() {
 		prompt.push_str("\n## Incoming Inputs\n");
-		for input in unread {
-			latest_seq = latest_seq.max(input.seq);
-			if let Some(message_id) = input.message_id {
-				input_messages.push(message_id);
-			}
+		for input in inputs {
 			prompt.push_str("\n- [seq ");
 			prompt.push_str(&input.seq.to_string());
 			prompt.push_str("] ");
@@ -108,7 +103,10 @@ pub(super) fn build_seat_prompt(
 			seat.entry.id, seat.entry.version, task.id
 		));
 	}
-	(prompt, latest_seq, input_messages)
+	(
+		prompt,
+		inputs.iter().filter_map(|input| input.message_id).collect(),
+	)
 }
 
 /// Extract a [`WireObservation`] from a settled External Agent operation result.
@@ -170,6 +168,25 @@ pub(super) fn wire_observation_from_result(
 	}
 }
 
+/// What the asker reads. A turn may end without a word, for example after it only
+/// wrote files, and an empty answer would leave the asker waiting.
+fn response_text(result: &Value) -> String {
+	match result["response"].as_str().map(str::trim) {
+		Some(text) if !text.is_empty() => text.to_owned(),
+		_ => "The External Agent finished without a written answer.".into(),
+	}
+}
+
+/// The files of this one turn.
+fn answer_files(result: &Value) -> Vec<String> {
+	result["artifacts"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.filter_map(|file| file["path"].as_str().map(str::to_owned))
+		.collect()
+}
+
 /// Send every failure whose prompt may have left the host to reconciliation.
 ///
 /// Without this, a fenced sign-in failure would run again at once, and an
@@ -203,50 +220,225 @@ fn settle_only_proven_failures(
 	}
 }
 
-fn seat_turn_state(
-	run: &Run,
-	turn: u64,
-	operation_id: Uuid,
-	exchange_id: Option<Uuid>,
-	continuation_scope: Option<&str>,
-	included_input_seq: i64,
-) -> Box<ToolCallState> {
-	Box::new(ToolCallState {
-		response: aidash_domain::provider::ModelResponse {
-			tool_calls: vec![aidash_domain::provider::ToolCall {
-				id: format!("{SEAT_CALL_PREFIX}{turn}"),
-				name: SEAT_TOOL_NAME.into(),
-				arguments: json!({
-					"turn": turn,
-					"operation_id": operation_id,
-					"exchange_id": exchange_id,
-					"continuation_scope": continuation_scope,
-				}),
-			}],
-			usage_complete: true,
-			..Default::default()
-		},
-		response_epoch: response_epoch(run.revision, run.step),
-		included_input_seq,
-		..Default::default()
-	})
+/// Whose work a turn does. Each Ask gets its own prompt, files, session and
+/// answer, so one asker never receives what another one sent (ADR 0252 §3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SeatOrigin {
+	/// The Task itself, a hand-off, and messages that belong to no Ask.
+	Task,
+	Ask(String),
 }
 
-fn prior_turn_meta(resume: &ToolCallState) -> (u64, Option<Uuid>, Option<String>) {
-	let Some(args) = resume
-		.response
-		.tool_calls
-		.first()
-		.map(|call| &call.arguments)
-	else {
-		return (0, None, None);
-	};
-	let turn = args["turn"].as_u64().unwrap_or(0);
-	let exchange = args["exchange_id"]
-		.as_str()
-		.and_then(|s| Uuid::parse_str(s).ok());
-	let scope = args["continuation_scope"].as_str().map(str::to_owned);
-	(turn, exchange, scope)
+/// The last finished turn for [`SeatOrigin::Task`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaskExchange {
+	operation: Uuid,
+	/// The scope a later turn has to share to continue this session.
+	scope: Option<String>,
+	/// The last input this session was given.
+	seen: i64,
+	/// The team has this answer.
+	returned: bool,
+}
+
+/// How a turn whose job is settled ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TurnEnd {
+	/// The job's own response is the answer.
+	Response,
+	/// The asker gets this reason instead.
+	CouldNot(String),
+}
+
+/// One turn of a direct seat, saved before its job is admitted.
+///
+/// The turn number, its inputs and its session are fixed here, so a worker that
+/// stops between the admission and the next save rebuilds the same request and
+/// finds the same Operation. A message that arrives later belongs to a later turn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SeatTurn {
+	turn: u64,
+	origin: SeatOrigin,
+	/// The inputs this turn sends, by sequence.
+	inputs: Vec<i64>,
+	/// The last input the Run looked at. It only keeps that input from waking the
+	/// Run again; `inputs` decides what is sent.
+	looked_at: i64,
+	/// The exchange whose ACP session this turn continues.
+	continue_from: Option<Uuid>,
+	continuation_scope: Option<String>,
+	/// An earlier session may already have done a part of this work.
+	repeats: bool,
+	/// The admitted job, once there is one.
+	operation_id: Option<Uuid>,
+	/// The job ended with a proof that its prompt was never sent, so the next
+	/// wake starts a new turn without asking anyone.
+	may_run_again: bool,
+	end: Option<TurnEnd>,
+	/// The team took the latest answer and may ask again, so the Run stays.
+	stays: bool,
+	/// Deliveries the team held back. Each new try needs its own key.
+	held_back: u32,
+	/// Every Ask this Run saw, and whether it is answered.
+	asks: BTreeMap<String, bool>,
+	task: Option<TaskExchange>,
+}
+
+impl SeatTurn {
+	fn key(&self, run: Uuid) -> String {
+		format!("external-agent-seat:{run}:{}", self.turn)
+	}
+
+	fn answer_key(&self, operation: Uuid) -> String {
+		format!("external-agent-seat-answer:{operation}:{}", self.held_back)
+	}
+
+	fn answered(&self, id: &str) -> bool {
+		self.asks.get(id) == Some(&true)
+	}
+
+	fn operation(&self) -> Result<Uuid> {
+		self.operation_id
+			.ok_or_else(|| Error::Invalid("External Agent turn has no operation".into()))
+	}
+
+	fn state(&self, run: &Run) -> Result<Box<ToolCallState>> {
+		Ok(Box::new(ToolCallState {
+			response: aidash_domain::provider::ModelResponse {
+				tool_calls: vec![aidash_domain::provider::ToolCall {
+					id: format!("{SEAT_CALL_PREFIX}{}", self.turn),
+					name: SEAT_TOOL_NAME.into(),
+					arguments: serde_json::to_value(self)?,
+				}],
+				usage_complete: true,
+				..Default::default()
+			},
+			response_epoch: response_epoch(run.revision, run.step),
+			included_input_seq: self.looked_at,
+			..Default::default()
+		}))
+	}
+
+	/// A turn that cannot be read is refused. Guessing a number could send an
+	/// already sent prompt again.
+	fn of(state: &ToolCallState) -> Result<Self> {
+		let call = state
+			.response
+			.tool_calls
+			.first()
+			.filter(|call| call.name == SEAT_TOOL_NAME)
+			.ok_or_else(|| Error::Invalid("External Agent seat has no saved turn".into()))?;
+		Ok(serde_json::from_value(call.arguments.clone())?)
+	}
+
+	fn next(&self) -> TurnStep {
+		match self.operation_id {
+			_ if self.end.is_some() => TurnStep::Finish,
+			None => TurnStep::Dispatch,
+			Some(_) if self.may_run_again => TurnStep::Repeat,
+			Some(operation) => TurnStep::Observe(operation),
+		}
+	}
+}
+
+/// What a saved turn needs next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TurnStep {
+	/// No job is known: admit it, or find the one a stopped worker admitted.
+	Dispatch,
+	/// A job is known and how it ended is not settled.
+	Observe(Uuid),
+	/// The job never sent its prompt: do the same work in a new turn.
+	Repeat,
+	/// The job is settled: deliver what is not delivered yet, then look for work.
+	Finish,
+}
+
+/// Which work `input` belongs to. The host's key decides. An item's own Asks have
+/// no such key, so for those the header of an Ask this seat holds or held decides.
+fn origin_of(input: &RunInput, asks: &BTreeMap<String, bool>) -> SeatOrigin {
+	input
+		.ask_request()
+		.or_else(|| asks.keys().find(|id| input.shows_request(id)).cloned())
+		.map_or(SeatOrigin::Task, SeatOrigin::Ask)
+}
+
+/// What waits for the seat at one moment.
+struct Survey {
+	/// Read before `inputs`: an Ask and its input commit together.
+	work: ExternalAgentSeatWork,
+	/// [`SeatTurn::asks`], with the Asks that arrived since.
+	asks: BTreeMap<String, bool>,
+	inputs: Vec<RunInput>,
+}
+
+impl Survey {
+	fn new(work: ExternalAgentSeatWork, inputs: Vec<RunInput>, last: Option<&SeatTurn>) -> Self {
+		let mut asks = last.map(|turn| turn.asks.clone()).unwrap_or_default();
+		for id in &work.open_requests {
+			asks.entry(id.clone()).or_insert(false);
+		}
+		Self { work, asks, inputs }
+	}
+
+	fn looked_at(&self, observed: i64) -> i64 {
+		self.inputs
+			.iter()
+			.map(|input| input.seq)
+			.fold(observed, i64::max)
+	}
+
+	fn is_open(&self, id: &str) -> bool {
+		self.work.open_requests.contains(id) && self.asks.get(id) != Some(&true)
+	}
+
+	/// The inputs of `origin` after `seen`.
+	fn inputs_of(&self, origin: &SeatOrigin, seen: i64) -> impl Iterator<Item = &RunInput> {
+		self.inputs
+			.iter()
+			.filter(move |input| input.seq > seen && origin_of(input, &self.asks) == *origin)
+	}
+
+	/// The work to do next. Asks go first, oldest first, because an asker waits.
+	fn next(&self, last: Option<&SeatTurn>) -> Option<SeatOrigin> {
+		let mut asked = false;
+		for input in &self.inputs {
+			let SeatOrigin::Ask(id) = origin_of(input, &self.asks) else {
+				continue;
+			};
+			asked = true;
+			if self.is_open(&id) {
+				return Some(SeatOrigin::Ask(id));
+			}
+		}
+		let wanted = match last.and_then(|turn| turn.task.as_ref()) {
+			Some(task) => self
+				.inputs_of(&SeatOrigin::Task, task.seen)
+				.any(RunInput::wakes_team),
+			// A seat that was only ever asked has no work of its own.
+			None => {
+				self.work.unkeyed
+					|| (!asked && self.asks.is_empty())
+					|| self
+						.inputs_of(&SeatOrigin::Task, 0)
+						.any(RunInput::wakes_team)
+			}
+		};
+		wanted.then_some(SeatOrigin::Task)
+	}
+}
+
+/// The step's fixed collaborators, so each helper names only what it decides.
+struct SeatStep<'a> {
+	token: Uuid,
+	guard: Option<&'a dyn ExecutionAuthority>,
+	home: &'a dyn ExecutionHome,
+	entry: &'a aidash_domain::registry::Entry,
+	seat: &'a ExternalAgentSnapshot,
 }
 
 impl Executor<'_> {
@@ -267,262 +459,626 @@ impl Executor<'_> {
 		{
 			return Err(Error::Forbidden);
 		}
-		let store = self.environment.store();
+		let step = SeatStep {
+			token,
+			guard,
+			home,
+			entry,
+			seat,
+		};
 		match run.state.clone() {
-			RunState::Ready(_) => {
-				let task = home.task().await?;
-				if !task.dependencies.is_empty() {
-					let mut waiting = false;
-					for id in &task.dependencies {
-						let dependency: Task = serde_json::from_value(
-							home.read_record("task", &id.to_string()).await?,
-						)?;
-						if matches!(
-							dependency.status,
-							TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Abandoned
-						) {
-							return Err(Error::Invalid(format!(
-								"dependency {} is {}",
-								dependency.id, dependency.status
-							)));
-						}
-						waiting |= dependency.status != TaskStatus::Completed;
-					}
-					if waiting {
-						run.state = RunState::Waiting(Box::new(WaitingState::Dependencies {
-							wake_at: Utc::now() + chrono::Duration::seconds(2),
-							resume: ReadyState {},
-						}));
-						timings::outcome("waiting_for_dependencies");
-						store.save_run(run, token, "execution.waiting").await?;
-						return Ok(());
-					}
-				}
-				home.claim(&task, entry).await?;
-				home.transition(TaskStatus::Running).await?;
-				self.submit_seat_turn(run, token, guard, home, seat, &task, 1, None, None, false)
-					.await
-			}
+			RunState::Ready(_) => self.begin_seat(run, &step).await,
+			RunState::ToolCall(state) => self.continue_seat_turn(run, &step, &state).await,
 			RunState::Waiting(waiting) => match *waiting {
-				WaitingState::Operation {
-					operation_id,
+				// The wake is only a hint: `begin_seat` reads every parent again.
+				WaitingState::Dependencies { .. } => self.begin_seat(run, &step).await,
+				WaitingState::Operation { resume, .. }
+				| WaitingState::ExternalAgentAllowance { resume, .. } => {
+					self.continue_seat_turn(run, &step, &resume).await
+				}
+				WaitingState::ProfileHold {
+					hold_id,
+					hold_generation,
 					resume,
 					..
 				} => {
-					let status = self
+					let turn = SeatTurn::of(&resume)?;
+					match self
 						.environment
-						.poll_external_agent_seat_job(run, operation_id)
-						.await?;
-					let (turn, _, scope) = prior_turn_meta(&resume);
-					if is_active_state(&status.state) {
-						run.state = RunState::Waiting(Box::new(WaitingState::Operation {
-							operation_id,
-							wake_at: Utc::now() + chrono::Duration::seconds(POLL_INTERVAL_SECS),
-							resume,
-						}));
-						store
-							.save_run(run, token, "execution.waiting_for_operation")
-							.await?;
-						return Ok(());
+						.external_agent_seat_hold(run, hold_id, hold_generation)
+						.await?
+					{
+						ExternalAgentSeatHoldState::Open => {
+							self.environment
+								.store()
+								.save_run(run, token, "execution.waiting_for_profile_hold")
+								.await
+						}
+						ExternalAgentSeatHoldState::Released => {
+							self.repeat_turn(run, &step, &turn).await
+						}
+						ExternalAgentSeatHoldState::Declined { reason } => {
+							self.refuse_seat(run, &step, reason).await
+						}
 					}
-					let task = home.task().await?;
-					let attempt = self
-						.environment
-						.external_agent_seat_attempt_context(run, &task)
-						.await?;
-					self.settle_seat_job(
-						run,
-						token,
-						guard,
-						home,
-						seat,
-						&task,
-						&attempt,
-						status,
-						turn.max(1),
-						scope.as_deref(),
-					)
-					.await
 				}
-				WaitingState::ExternalAgentAllowance { resume, .. }
-				| WaitingState::Reconciliation { resume, .. }
-				| WaitingState::Approval { resume, .. } => {
-					let task = home.task().await?;
-					let (turn, prior_exchange, prior_scope) = prior_turn_meta(&resume);
-					self.submit_seat_turn(
-						run,
-						token,
-						guard,
-						home,
-						seat,
-						&task,
-						turn.saturating_add(1).max(1),
-						prior_exchange,
-						prior_scope.as_deref(),
-						true,
-					)
-					.await
+				WaitingState::Reconciliation {
+					request_id, resume, ..
+				} => {
+					if let Some(guard) = guard {
+						guard.human_read(request_id).await?;
+					}
+					let Some(answer) = home.human_request_by_id(request_id).await?.response else {
+						return self
+							.environment
+							.store()
+							.save_run(run, token, "execution.waiting_for_reconciliation")
+							.await;
+					};
+					let mut turn = SeatTurn::of(&resume)?;
+					match ReconciliationChoice::from_response(&answer)? {
+						ReconciliationChoice::Retry => self.repeat_turn(run, &step, &turn).await,
+						ReconciliationChoice::AcceptPartial => {
+							turn.end = Some(TurnEnd::Response);
+							self.finish_turn(run, &step, turn).await
+						}
+						ReconciliationChoice::Fail => {
+							let reason = "A person ended this External Agent turn because its result was uncertain.";
+							if turn.origin == SeatOrigin::Task {
+								return self.refuse_seat(run, &step, reason.into()).await;
+							}
+							// Only this Ask fails. The others keep their answers.
+							turn.end = Some(TurnEnd::CouldNot(reason.into()));
+							self.finish_turn(run, &step, turn).await
+						}
+					}
 				}
-				WaitingState::Timer { .. }
-				| WaitingState::Human { .. }
-				| WaitingState::TaskWait { .. }
-				| WaitingState::Dependencies { .. }
-				| WaitingState::Outage { .. } => {
-					let task = home.task().await?;
-					self.submit_seat_turn(
-						run,
-						token,
-						guard,
-						home,
-						seat,
-						&task,
-						u64::try_from(run.step.max(0))
-							.unwrap_or(0)
-							.saturating_add(1),
-						None,
-						None,
-						true,
-					)
-					.await
+				WaitingState::TaskWait {
+					cursor,
+					resume: ResumeState::Ready(ready),
+					..
+				} => {
+					if run.recovery.team_wait && !self.seat_was_called(run).await? {
+						return self
+							.stay(run, &step, cursor, ResumeState::Ready(ready))
+							.await;
+					}
+					self.begin_seat(run, &step).await
 				}
+				WaitingState::Timer { resume, .. }
+				| WaitingState::Outage { resume, .. }
+				| WaitingState::Human { resume, .. }
+				| WaitingState::TaskWait { resume, .. } => match resume {
+					ResumeState::Ready(_) => self.begin_seat(run, &step).await,
+					ResumeState::ToolCall(state) => {
+						self.continue_seat_turn(run, &step, &state).await
+					}
+					ResumeState::Thinking(_) => Err(no_model_turn()),
+				},
+				WaitingState::Approval { .. } => Err(Error::Invalid(
+					"External Agent seat has no call to approve".into(),
+				)),
 				WaitingState::FailureDelivery { .. } => Err(Error::Invalid(
 					"failure delivery requires terminal handling".into(),
 				)),
 			},
-			RunState::Thinking(_) | RunState::ToolCall(_) => {
-				// Direct External Agent seats never execute internal LLM turns.
-				let task = home.task().await?;
-				self.submit_seat_turn(
-					run,
-					token,
-					guard,
-					home,
-					seat,
-					&task,
-					u64::try_from(run.step.max(0))
-						.unwrap_or(0)
-						.saturating_add(1),
-					None,
-					None,
-					false,
-				)
-				.await
-			}
+			RunState::Thinking(_) => Err(no_model_turn()),
 			RunState::Completed(_) | RunState::Failed(_) | RunState::Cancelled(_) => {
 				Err(Error::Conflict("run is not executable".into()))
 			}
 		}
 	}
 
-	#[allow(clippy::too_many_arguments)]
-	async fn submit_seat_turn(
+	/// Check the parents, claim the Task and fix the first turn.
+	async fn begin_seat(&self, run: &mut Run, step: &SeatStep<'_>) -> Result<()> {
+		let task = step.home.task().await?;
+		let mut waiting = false;
+		for id in &task.dependencies {
+			let dependency: Task =
+				serde_json::from_value(step.home.read_record("task", &id.to_string()).await?)?;
+			if matches!(
+				dependency.status,
+				TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Abandoned
+			) {
+				return Err(Error::Invalid(format!(
+					"dependency {} is {}",
+					dependency.id, dependency.status
+				)));
+			}
+			waiting |= dependency.status != TaskStatus::Completed;
+		}
+		if waiting {
+			run.state = RunState::Waiting(Box::new(WaitingState::Dependencies {
+				wake_at: Utc::now() + chrono::Duration::seconds(2),
+				resume: ReadyState {},
+			}));
+			timings::outcome("waiting_for_dependencies");
+			return self
+				.environment
+				.store()
+				.save_run(run, step.token, "execution.waiting")
+				.await;
+		}
+		step.home.claim(&task, step.entry).await?;
+		step.home.transition(TaskStatus::Running).await?;
+		self.advance(run, step, None).await
+	}
+
+	async fn survey(&self, run: &Run, last: Option<&SeatTurn>) -> Result<Survey> {
+		let work = self.environment.external_agent_seat_work(run).await?;
+		let inputs = self.environment.store().run_inputs(run.id).await?;
+		Ok(Survey::new(work, inputs, last))
+	}
+
+	/// Whether a member that was never asked got something since it was parked.
+	async fn seat_was_called(&self, run: &Run) -> Result<bool> {
+		let inputs = self.environment.store().run_inputs(run.id).await?;
+		Ok(inputs
+			.iter()
+			.any(|input| input.seq > run.observed_input_seq && input.wakes_team()))
+	}
+
+	/// Start the next turn, or deliver the Task's answer and end or wait.
+	async fn advance(
 		&self,
 		run: &mut Run,
-		token: Uuid,
-		guard: Option<&dyn ExecutionAuthority>,
-		home: &dyn ExecutionHome,
-		seat: &ExternalAgentSnapshot,
-		task: &Task,
-		turn: u64,
-		prior_exchange: Option<Uuid>,
-		prior_scope: Option<&str>,
-		is_retry: bool,
+		step: &SeatStep<'_>,
+		last: Option<SeatTurn>,
+	) -> Result<()> {
+		let survey = self.survey(run, last.as_ref()).await?;
+		if let Some(origin) = survey.next(last.as_ref()) {
+			return self
+				.start_turn(run, step, last.as_ref(), origin, &survey, false)
+				.await;
+		}
+		run.observed_input_seq = survey.looked_at(run.observed_input_seq);
+		let Some(mut turn) = last else {
+			// The Ask that woke this seat was withdrawn before the seat could start.
+			return self
+				.complete_seat(run, step, None, "Nothing waited for this seat.".into())
+				.await;
+		};
+		turn.looked_at = run.observed_input_seq;
+		if let Some(task) = turn.task.clone().filter(|task| !task.returned) {
+			match self
+				.send_answer(run, step, &turn, task.operation, None, &TurnEnd::Response)
+				.await?
+			{
+				ExternalAgentSeatReturned::Held => {
+					return self.wait_to_send(run, step, turn).await;
+				}
+				returned => {
+					turn.stays = returned == ExternalAgentSeatReturned::Waiting;
+					turn.task = Some(TaskExchange {
+						returned: true,
+						..task
+					});
+				}
+			}
+		}
+		if turn.stays {
+			let cursor = run.recovery.thread_event_cursor.unwrap_or(0);
+			let resume = ResumeState::ToolCall(turn.state(run)?);
+			return self.stay(run, step, cursor, resume).await;
+		}
+		let text = self.closing_text(run, &turn).await?;
+		self.complete_seat(run, step, Some(turn), text).await
+	}
+
+	/// Wait for the team. Its next Ask, a correction or the end of its work wakes
+	/// the Run, which keeps its answered Asks and the Task's session.
+	async fn stay(
+		&self,
+		run: &mut Run,
+		step: &SeatStep<'_>,
+		cursor: i64,
+		resume: ResumeState,
 	) -> Result<()> {
 		let store = self.environment.store();
-		let inputs = store.run_inputs(run.id).await?;
+		// Nothing in the Thread is work for a seat. Its work arrives as input.
+		let events = store.workspace_events(run, cursor).await?.events;
+		let cursor = events.last().map_or(cursor, |event| event.generation);
+		run.recovery.thread_event_cursor = Some(cursor);
+		run.recovery.team_wait = true;
+		run.recovery.team_tasks.clear();
+		run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+			wake_at: Utc::now() + chrono::Duration::hours(1),
+			cursor,
+			resume,
+		}));
+		store
+			.save_run(run, step.token, "execution.waiting_for_team")
+			.await
+	}
+
+	/// Fix and save the turn after `last`. The next step admits its job.
+	async fn start_turn(
+		&self,
+		run: &mut Run,
+		step: &SeatStep<'_>,
+		last: Option<&SeatTurn>,
+		origin: SeatOrigin,
+		survey: &Survey,
+		is_retry: bool,
+	) -> Result<()> {
+		let task = step.home.task().await?;
 		let attempt = self
 			.environment
-			.external_agent_seat_attempt_context(run, task)
+			.external_agent_seat_attempt_context(run, &task)
 			.await?;
-		let (prompt, latest_seq, input_messages) =
-			build_seat_prompt(task, &inputs, run.observed_input_seq, seat, &attempt);
-		let continue_from_exchange =
-			select_continuation(&attempt, prior_exchange, prior_scope, is_retry);
-		let idempotency_key = format!("external-agent-seat:{}:{turn}:{latest_seq}", run.id);
-		let status = self
-			.environment
-			.submit_external_agent_seat_job(
-				run,
-				ExternalAgentSeatJobRequest {
-					seat: seat.clone(),
-					idempotency_key,
-					prompt,
-					continue_from_exchange,
-					input_messages,
-					output_prefix: attempt.output_prefix.clone(),
-				},
-			)
-			.await?;
-		run.observed_input_seq = run.observed_input_seq.max(latest_seq);
+		let exchange = last.and_then(|turn| turn.task.as_ref());
+		// Only the Task's own work continues a session. An Ask always gets a new one.
+		let continued = exchange.filter(|_| origin == SeatOrigin::Task);
+		let continue_from = select_continuation(
+			&attempt,
+			continued.map(|exchange| exchange.operation),
+			continued.and_then(|exchange| exchange.scope.as_deref()),
+			is_retry,
+		);
+		// A new session knows nothing of the earlier ones, so it gets every input of
+		// its work again. A continued session gets only what it has not seen.
+		let seen = continued
+			.filter(|_| continue_from.is_some())
+			.map_or(0, |exchange| exchange.seen);
+		let turn = SeatTurn {
+			turn: last.map_or(1, |last| last.turn.saturating_add(1)),
+			inputs: survey
+				.inputs_of(&origin, seen)
+				.map(|input| input.seq)
+				.collect(),
+			looked_at: survey.looked_at(run.observed_input_seq),
+			repeats: is_retry || continued.is_some() && continue_from.is_none(),
+			continue_from,
+			continuation_scope: attempt.continuation_scope,
+			operation_id: None,
+			may_run_again: false,
+			end: None,
+			stays: false,
+			held_back: 0,
+			asks: survey.asks.clone(),
+			task: exchange.cloned(),
+			origin,
+		};
+		run.recovery.team_wait = false;
+		run.recovery.team_tasks.clear();
+		run.state = RunState::ToolCall(turn.state(run)?);
+		self.environment
+			.store()
+			.save_run(run, step.token, "execution.external_agent_turn_prepared")
+			.await
+	}
+
+	/// Do the work of `turn` again, unless its asker no longer waits.
+	async fn repeat_turn(&self, run: &mut Run, step: &SeatStep<'_>, turn: &SeatTurn) -> Result<()> {
+		let survey = self.survey(run, Some(turn)).await?;
+		if matches!(&turn.origin, SeatOrigin::Ask(id) if !survey.is_open(id)) {
+			return self.advance(run, step, Some(turn.clone())).await;
+		}
+		self.start_turn(run, step, Some(turn), turn.origin.clone(), &survey, true)
+			.await
+	}
+
+	async fn continue_seat_turn(
+		&self,
+		run: &mut Run,
+		step: &SeatStep<'_>,
+		state: &ToolCallState,
+	) -> Result<()> {
+		let mut turn = SeatTurn::of(state)?;
+		let status = match turn.next() {
+			TurnStep::Finish => return self.finish_turn(run, step, turn).await,
+			TurnStep::Repeat => return self.repeat_turn(run, step, &turn).await,
+			TurnStep::Observe(operation) => {
+				self.environment
+					.poll_external_agent_seat_job(run, operation)
+					.await?
+			}
+			TurnStep::Dispatch => self.dispatch_seat_turn(run, step, &turn).await?,
+		};
+		turn.operation_id = Some(status.operation_id);
 		if is_active_state(&status.state) {
-			let resume = seat_turn_state(
-				run,
-				turn,
-				status.operation_id,
-				continue_from_exchange,
-				attempt.continuation_scope.as_deref(),
-				latest_seq,
-			);
+			let store = self.environment.store();
+			// An input that arrives during the job waits for a later turn, so it must
+			// not wake the Run again and again until the job ends.
+			turn.looked_at = store
+				.run_inputs(run.id)
+				.await?
+				.iter()
+				.map(|input| input.seq)
+				.fold(turn.looked_at, i64::max);
 			run.state = RunState::Waiting(Box::new(WaitingState::Operation {
 				operation_id: status.operation_id,
 				wake_at: Utc::now() + chrono::Duration::seconds(POLL_INTERVAL_SECS),
-				resume,
+				resume: turn.state(run)?,
 			}));
-			store
-				.save_run(run, token, "execution.waiting_for_operation")
-				.await?;
-			return Ok(());
+			return store
+				.save_run(run, step.token, "execution.waiting_for_operation")
+				.await;
 		}
-		self.settle_seat_job(
-			run,
-			token,
-			guard,
-			home,
-			seat,
-			task,
-			&attempt,
-			status,
-			turn,
-			attempt.continuation_scope.as_deref(),
-		)
-		.await
+		self.settle_seat_job(run, step, turn, status).await
 	}
 
-	#[allow(clippy::too_many_arguments)]
+	async fn dispatch_seat_turn(
+		&self,
+		run: &Run,
+		step: &SeatStep<'_>,
+		turn: &SeatTurn,
+	) -> Result<ExternalAgentSeatJobStatus> {
+		let task = step.home.task().await?;
+		let inputs = self.environment.store().run_inputs(run.id).await?;
+		let sent: Vec<&RunInput> = inputs
+			.iter()
+			.filter(|input| turn.inputs.contains(&input.seq))
+			.collect();
+		if sent.len() != turn.inputs.len() {
+			return Err(Error::Invalid(
+				"an input of this External Agent turn is missing".into(),
+			));
+		}
+		let attempt = self
+			.environment
+			.external_agent_seat_attempt_context(run, &task)
+			.await?;
+		let (mut prompt, input_messages) = build_seat_prompt(&task, &sent, step.seat, &attempt);
+		if matches!(turn.origin, SeatOrigin::Ask(_)) {
+			prompt
+				.push_str("\nAnswer only this request. Your reply is sent to the one who asked.\n");
+		}
+		if turn.repeats {
+			prompt.push_str(
+				"\nAn earlier session may already have worked on this Task. Check the existing files before you start.\n",
+			);
+		}
+		self.environment
+			.submit_external_agent_seat_job(
+				run,
+				ExternalAgentSeatJobRequest {
+					seat: step.seat.clone(),
+					idempotency_key: turn.key(run.id),
+					prompt,
+					continue_from_exchange: turn.continue_from,
+					input_messages,
+					output_prefix: attempt.output_prefix,
+				},
+			)
+			.await
+	}
+
+	/// Deliver an Ask's answer or keep the Task's, then go on.
+	async fn finish_turn(
+		&self,
+		run: &mut Run,
+		step: &SeatStep<'_>,
+		mut turn: SeatTurn,
+	) -> Result<()> {
+		let operation = turn.operation()?;
+		match turn.origin.clone() {
+			SeatOrigin::Ask(id) if !turn.answered(&id) => {
+				let end = turn.end.clone().unwrap_or(TurnEnd::Response);
+				let returned = self
+					.send_answer(run, step, &turn, operation, Some(id.clone()), &end)
+					.await?;
+				match returned {
+					ExternalAgentSeatReturned::Held => {
+						return self.wait_to_send(run, step, turn).await;
+					}
+					ExternalAgentSeatReturned::Refused => {
+						let work = self.environment.external_agent_seat_work(run).await?;
+						if work.open_requests.contains(&id) {
+							let reason =
+								"The team did not accept the External Agent's answer to a request.";
+							return self.refuse_seat(run, step, reason.into()).await;
+						}
+						// The Ask was withdrawn: nobody waits for this answer.
+					}
+					ExternalAgentSeatReturned::Waiting => turn.stays = true,
+					ExternalAgentSeatReturned::Delivered => turn.stays = false,
+				}
+				turn.asks.insert(id, true);
+			}
+			SeatOrigin::Task
+				if turn
+					.task
+					.as_ref()
+					.is_none_or(|task| task.operation != operation) =>
+			{
+				let earlier = turn.task.as_ref().map_or(0, |task| task.seen);
+				turn.task = Some(TaskExchange {
+					operation,
+					scope: turn.continuation_scope.clone(),
+					seen: turn.inputs.last().copied().unwrap_or(0).max(earlier),
+					returned: false,
+				});
+			}
+			_ => {}
+		}
+		self.advance(run, step, Some(turn)).await
+	}
+
+	async fn send_answer(
+		&self,
+		run: &Run,
+		step: &SeatStep<'_>,
+		turn: &SeatTurn,
+		operation: Uuid,
+		request_id: Option<String>,
+		end: &TurnEnd,
+	) -> Result<ExternalAgentSeatReturned> {
+		let (text, files) = match end {
+			TurnEnd::CouldNot(reason) => (reason.clone(), Vec::new()),
+			TurnEnd::Response => {
+				let result = self
+					.environment
+					.poll_external_agent_seat_job(run, operation)
+					.await?
+					.result;
+				let mut files = answer_files(&result);
+				if !files.is_empty() {
+					let task = step.home.task().await?;
+					let attempt = self
+						.environment
+						.external_agent_seat_attempt_context(run, &task)
+						.await?;
+					// The item already owns what is in its output folder.
+					if attempt.output_prefix.is_some() {
+						files.clear();
+					}
+				}
+				(response_text(&result), files)
+			}
+		};
+		self.environment
+			.external_agent_seat_return(
+				run,
+				ExternalAgentSeatReturn {
+					request_id,
+					text,
+					files,
+					idempotency_key: turn.answer_key(operation),
+				},
+			)
+			.await
+	}
+
+	/// The team holds sends back for now. Try again later, under a new key because
+	/// the refusal is stored under this one.
+	async fn wait_to_send(
+		&self,
+		run: &mut Run,
+		step: &SeatStep<'_>,
+		mut turn: SeatTurn,
+	) -> Result<()> {
+		turn.held_back = turn.held_back.saturating_add(1);
+		run.state = RunState::Waiting(Box::new(WaitingState::Timer {
+			wake_at: Utc::now() + chrono::Duration::seconds(HELD_SEND_RETRY_SECS),
+			resume: ResumeState::ToolCall(turn.state(run)?),
+		}));
+		self.environment
+			.store()
+			.save_run(run, step.token, "execution.waiting_to_send")
+			.await
+	}
+
+	/// The Task's result. It shows no Ask's answer next to another one's.
+	async fn closing_text(&self, run: &Run, turn: &SeatTurn) -> Result<String> {
+		let only_ask = turn.asks.len() == 1 && turn.end == Some(TurnEnd::Response);
+		let operation = match &turn.task {
+			Some(task) => Some(task.operation),
+			None if only_ask => turn.operation_id,
+			None => None,
+		};
+		let Some(operation) = operation else {
+			let answered = turn.asks.values().filter(|answered| **answered).count();
+			return Ok(format!("The seat answered {answered} requests."));
+		};
+		let status = self
+			.environment
+			.poll_external_agent_seat_job(run, operation)
+			.await?;
+		Ok(response_text(&status.result))
+	}
+
+	async fn complete_seat(
+		&self,
+		run: &mut Run,
+		step: &SeatStep<'_>,
+		turn: Option<SeatTurn>,
+		text: String,
+	) -> Result<()> {
+		let key = run.completion_key();
+		let mut completion =
+			aidash_domain::deliverable::Completion::new(run.task_id, &key, text, None);
+		self.environment
+			.collect_deliverable(run, &mut completion, &[])
+			.await?;
+		if let Some(guard) = step.guard {
+			guard.action("task.complete", "task", run.task_id).await?;
+		}
+		match step.home.complete(&key, &completion, &[]).await {
+			Ok(_) => {}
+			// The Card Writer ends this Run; the worker no longer holds it.
+			Err(Error::Settling) => return Ok(()),
+			Err(
+				error @ (Error::Conflict(_) | Error::Domain(aidash_domain::Error::Conflict(_))),
+			) => {
+				// Another Ask may have arrived since the survey.
+				let survey = self.survey(run, turn.as_ref()).await?;
+				let Some(origin) = survey.next(turn.as_ref()) else {
+					return Err(error);
+				};
+				return self
+					.start_turn(run, step, turn.as_ref(), origin, &survey, false)
+					.await;
+			}
+			Err(error) => return Err(error),
+		}
+		run.state = RunState::Completed(TerminalState {});
+		timings::outcome("external_agent_seat_completed");
+		self.environment
+			.store()
+			.save_run(run, step.token, "execution.completed")
+			.await
+	}
+
+	/// End the Task as `could_not`. A person decided this, so nothing retries it.
+	async fn refuse_seat(&self, run: &mut Run, step: &SeatStep<'_>, reason: String) -> Result<()> {
+		let key = run.completion_key();
+		let mut completion =
+			aidash_domain::deliverable::Completion::new(run.task_id, &key, reason.clone(), None);
+		completion.outcome = Some(aidash_domain::goal::TaskOutcome::CouldNot);
+		completion.outcome_reason = Some(reason);
+		self.fail_seat(run, step, &key, &completion).await
+	}
+
+	async fn fail_seat(
+		&self,
+		run: &mut Run,
+		step: &SeatStep<'_>,
+		key: &str,
+		completion: &aidash_domain::deliverable::Completion,
+	) -> Result<()> {
+		if let Some(guard) = step.guard {
+			guard.action("task.complete", "task", run.task_id).await?;
+		}
+		match step.home.complete(key, completion, &[]).await {
+			// The Card Writer ends this Run; the worker no longer holds it.
+			Err(Error::Settling) => return Ok(()),
+			ended => ended?,
+		};
+		run.state = RunState::Failed(TerminalState {});
+		self.environment
+			.store()
+			.save_run(run, step.token, "execution.failed")
+			.await
+	}
+
 	async fn settle_seat_job(
 		&self,
 		run: &mut Run,
-		token: Uuid,
-		guard: Option<&dyn ExecutionAuthority>,
-		home: &dyn ExecutionHome,
-		seat: &ExternalAgentSnapshot,
-		task: &Task,
-		attempt: &ExternalAgentSeatAttemptContext,
+		step: &SeatStep<'_>,
+		mut turn: SeatTurn,
 		status: ExternalAgentSeatJobStatus,
-		turn: u64,
-		continuation_scope: Option<&str>,
 	) -> Result<()> {
 		let store = self.environment.store();
 		let now = Utc::now();
 		if status.state == "completed" && status.result["status"] == "completed" {
-			let response = status.result["response"]
-				.as_str()
-				.unwrap_or_default()
-				.to_owned();
-			let key = run.completion_key();
-			let mut completion =
-				aidash_domain::deliverable::Completion::new(run.task_id, &key, response, None);
-			self.environment
-				.collect_deliverable(run, &mut completion, &[])
-				.await?;
-			if let Some(guard) = guard {
-				guard.action("task.complete", "task", run.task_id).await?;
+			turn.end = Some(TurnEnd::Response);
+			return self.finish_turn(run, step, turn).await;
+		}
+		if status.result["prompt_queued"] == false {
+			// This turn's own job drove the account's sign-in.
+			if status.result["status"] == "authenticated" {
+				return self.repeat_turn(run, step, &turn).await;
 			}
-			home.complete(&key, &completion, &[]).await?;
-			run.state = RunState::Completed(TerminalState {});
-			timings::outcome("external_agent_seat_completed");
-			store.save_run(run, token, "execution.completed").await?;
-			return Ok(());
+			if status.result["sign_in_outcome"] == "declined" {
+				return self
+					.refuse_seat(
+						run,
+						step,
+						"The requester declined the External Agent sign-in.".into(),
+					)
+					.await;
+			}
 		}
 		let obs =
 			wire_observation_from_result(status.operation_id, &status.state, &status.result, now);
@@ -532,166 +1088,119 @@ impl Executor<'_> {
 			status.credential_generation,
 			status.secret_scope,
 		);
-		match settle_only_proven_failures(translation, &obs, status.profile) {
+		let signal = match settle_only_proven_failures(translation, &obs, status.profile) {
 			SignalTranslation::CancelledBeforePrompt => {
 				self.environment
 					.transition_terminal_run_messages(run, TaskStatus::Cancelled)
 					.await?;
 				run.state = RunState::Cancelled(TerminalState {});
-				store.save_run(run, token, "execution.cancelled").await?;
-				Ok(())
+				return store.save_run(run, step.token, "execution.cancelled").await;
 			}
+			// The prompt was never sent (`settle_only_proven_failures`), and the
+			// profile has newer credentials: no sign-in is needed (ADR 0252 §5).
 			SignalTranslation::StaleCredentialGeneration { .. } => {
-				// The prompt was never sent (`settle_only_proven_failures`). Fenced stale auth failure from an older credential generation:
-				// re-run immediately without reopening sign-in (ADR 0252 §5).
-				run.state = RunState::Ready(ReadyState {});
+				return self.repeat_turn(run, step, &turn).await;
+			}
+			SignalTranslation::Classified { signal } => signal,
+			SignalTranslation::Unclassified { code, detail, .. } => {
+				return Err(Error::Invalid(format!(
+					"External Agent seat {}@{} failed ({code}): {detail}",
+					step.seat.entry.id, step.seat.entry.version
+				)));
+			}
+			SignalTranslation::None => {
+				return Err(Error::Invalid(format!(
+					"External Agent seat {}@{} ended with unexpected state {}",
+					step.seat.entry.id, step.seat.entry.version, status.state
+				)));
+			}
+		};
+		let recovery = signal.recovery();
+		let task = step.home.task().await?;
+		let attempt = self
+			.environment
+			.external_agent_seat_attempt_context(run, &task)
+			.await?;
+		if recovery == SignalRecovery::Retry && !attempt.is_work_queue_item {
+			let wake_at = match &signal {
+				ExternalAgentSignal::RateLimited {
+					retry_after: Some(at),
+					..
+				} => *at,
+				_ => now + chrono::Duration::seconds(RATE_LIMIT_FALLBACK_SECS),
+			};
+			turn.may_run_again = true;
+			// A Timer, because a new input must not end a provider's back-off early.
+			run.state = RunState::Waiting(Box::new(WaitingState::Timer {
+				wake_at,
+				resume: ResumeState::ToolCall(turn.state(run)?),
+			}));
+			return store
+				.save_run(
+					run,
+					step.token,
+					"execution.waiting_for_external_agent_retry",
+				)
+				.await;
+		}
+		match self
+			.environment
+			.handle_external_agent_seat_signal(
+				run,
+				status.operation_id,
+				&signal,
+				recovery == SignalRecovery::Reconcile,
+			)
+			.await?
+		{
+			ExternalAgentSeatHoldOutcome::StaleGeneration => {
+				self.repeat_turn(run, step, &turn).await
+			}
+			ExternalAgentSeatHoldOutcome::ProfileHold {
+				hold_id,
+				hold_generation,
+				hold,
+			} => {
+				run.state = RunState::Waiting(Box::new(WaitingState::ProfileHold {
+					hold_id,
+					hold_generation,
+					hold,
+					resume: turn.state(run)?,
+				}));
 				store
-					.save_run(run, token, "execution.external_agent_stale_generation")
+					.save_run(run, step.token, "execution.waiting_for_profile_hold")
 					.await
 			}
-			SignalTranslation::Classified { signal } => {
-				let needs_reconciliation = signal.recovery() == SignalRecovery::Reconcile;
-				let exchange_id = match &signal {
-					ExternalAgentSignal::UnknownDisconnect { exchange_id, .. } => {
-						Some(*exchange_id)
-					}
-					_ => obs.session_id.as_ref().map(|_| obs.exchange_id),
-				};
-				if matches!(signal, ExternalAgentSignal::RateLimited { .. })
-					&& !needs_reconciliation
-					&& !attempt.is_work_queue_item
-				{
-					let wake_at = match &signal {
-						ExternalAgentSignal::RateLimited {
-							retry_after: Some(at),
-							..
-						} => *at,
-						_ => now + chrono::Duration::seconds(RATE_LIMIT_FALLBACK_SECS),
-					};
-					let resume = seat_turn_state(
-						run,
-						turn,
-						status.operation_id,
-						exchange_id,
-						continuation_scope,
-						run.observed_input_seq,
-					);
-					run.state = RunState::Waiting(Box::new(WaitingState::ExternalAgentAllowance {
-						resets_at: Some(wake_at),
-						resume,
-					}));
-					store
-						.save_run(run, token, "execution.waiting_for_external_agent_allowance")
-						.await?;
-					return Ok(());
-				}
-				match self
-					.environment
-					.handle_external_agent_seat_signal(
-						run,
-						status.operation_id,
-						&signal,
-						needs_reconciliation,
-					)
-					.await?
-				{
-					ExternalAgentSeatHoldOutcome::StaleGeneration => {
-						run.state = RunState::Ready(ReadyState {});
-						store
-							.save_run(run, token, "execution.external_agent_stale_generation")
-							.await
-					}
-					ExternalAgentSeatHoldOutcome::ProfileHold {
-						request_id: Some(request_id),
-						..
-					} => {
-						run.state = RunState::Waiting(Box::new(WaitingState::Human {
-							request_id,
-							answer_by: None,
-							resume: ResumeState::Ready(ReadyState {}),
-						}));
-						store
-							.save_run(run, token, "execution.waiting_for_profile_hold")
-							.await
-					}
-					ExternalAgentSeatHoldOutcome::ProfileHold {
-						request_id: None, ..
-					} => {
-						run.state = RunState::Waiting(Box::new(WaitingState::Timer {
-							wake_at: now + chrono::Duration::seconds(HOLD_POLL_SECS),
-							resume: ResumeState::Ready(ReadyState {}),
-						}));
-						store
-							.save_run(run, token, "execution.waiting_for_profile_hold")
-							.await
-					}
-					ExternalAgentSeatHoldOutcome::AllowanceOutage { resets_at, .. } => {
-						let resume = seat_turn_state(
-							run,
-							turn,
-							status.operation_id,
-							exchange_id,
-							continuation_scope,
-							run.observed_input_seq,
-						);
-						run.state =
-							RunState::Waiting(Box::new(WaitingState::ExternalAgentAllowance {
-								resets_at,
-								resume,
-							}));
-						store
-							.save_run(run, token, "execution.waiting_for_external_agent_allowance")
-							.await
-					}
-					ExternalAgentSeatHoldOutcome::NeedsReconciliation { request_id } => {
-						let resume = seat_turn_state(
-							run,
-							turn,
-							status.operation_id,
-							exchange_id,
-							continuation_scope,
-							run.observed_input_seq,
-						);
-						run.state = RunState::Waiting(Box::new(WaitingState::Reconciliation {
-							request_id,
-							key: status.operation_id.to_string(),
-							resume,
-						}));
-						store
-							.save_run(run, token, "execution.waiting_for_reconciliation")
-							.await
-					}
-					ExternalAgentSeatHoldOutcome::CompleteWithSignal => {
-						let key = run.completion_key();
-						let mut completion = aidash_domain::deliverable::Completion::new(
-							run.task_id,
-							&key,
-							format!(
-								"External Agent seat {}@{} raised signal.",
-								seat.entry.id, seat.entry.version
-							),
-							None,
-						);
-						completion.external_agent_signal = Some(signal);
-						if let Some(guard) = guard {
-							guard.action("task.complete", "task", task.id).await?;
-						}
-						home.complete(&key, &completion, &[]).await?;
-						run.state = RunState::Failed(TerminalState {});
-						store.save_run(run, token, "execution.failed").await
-					}
-				}
+			ExternalAgentSeatHoldOutcome::NeedsReconciliation { request_id } => {
+				run.state = RunState::Waiting(Box::new(WaitingState::Reconciliation {
+					request_id,
+					key: status.operation_id.to_string(),
+					resume: turn.state(run)?,
+				}));
+				store
+					.save_run(run, step.token, "execution.waiting_for_reconciliation")
+					.await
 			}
-			SignalTranslation::Unclassified { code, detail, .. } => Err(Error::Invalid(format!(
-				"External Agent seat {}@{} failed ({code}): {detail}",
-				seat.entry.id, seat.entry.version
-			))),
-			SignalTranslation::None => Err(Error::Invalid(format!(
-				"External Agent seat {}@{} ended with unexpected state {}",
-				seat.entry.id, seat.entry.version, status.state
-			))),
+			ExternalAgentSeatHoldOutcome::CompleteWithSignal => {
+				let key = run.completion_key();
+				let mut completion = aidash_domain::deliverable::Completion::new(
+					run.task_id,
+					&key,
+					format!(
+						"External Agent seat {}@{} raised signal.",
+						step.seat.entry.id, step.seat.entry.version
+					),
+					None,
+				);
+				completion.external_agent_signal = Some(signal);
+				self.fail_seat(run, step, &key, &completion).await
+			}
 		}
 	}
+}
+
+fn no_model_turn() -> Error {
+	Error::Invalid("a direct External Agent seat never runs a model turn".into())
 }
 
 #[cfg(test)]
@@ -763,9 +1272,181 @@ mod tests {
 		);
 	}
 
+	fn turn(origin: SeatOrigin) -> SeatTurn {
+		SeatTurn {
+			turn: 2,
+			origin,
+			inputs: vec![],
+			looked_at: 7,
+			continue_from: None,
+			continuation_scope: Some("task:1".into()),
+			repeats: false,
+			operation_id: None,
+			may_run_again: false,
+			end: None,
+			stays: false,
+			held_back: 0,
+			asks: BTreeMap::new(),
+			task: None,
+		}
+	}
+
+	fn input(seq: i64, key: &str, content: &str) -> RunInput {
+		RunInput {
+			seq,
+			sender: "host".into(),
+			content: content.into(),
+			idempotency_key: key.into(),
+			message_id: Some(Uuid::from_u128(seq as u128)),
+			reference_only: false,
+			is_data: true,
+		}
+	}
+
+	/// An Ask as another item sends it: the host's key names the request.
+	fn ask(seq: i64, id: &str, content: &str) -> RunInput {
+		let key = format!(
+			"{}{}{}",
+			aidash_domain::run_input::TEAM_NOTICE_PREFIX,
+			aidash_domain::run_input::EXTERNAL_ASK_KEY,
+			json!({"request_id": id})
+		);
+		input(seq, &key, content)
+	}
+
+	fn work(open: &[&str], unkeyed: bool) -> ExternalAgentSeatWork {
+		ExternalAgentSeatWork {
+			open_requests: open.iter().map(|id| (*id).to_owned()).collect(),
+			unkeyed,
+		}
+	}
+
 	#[test]
-	fn build_seat_prompt_includes_task_goal_output_prefix_and_unread_inputs() {
-		let task = Task {
+	fn a_saved_turn_keeps_its_key_and_never_guesses_what_to_do_next() {
+		let run = Uuid::from_u128(3);
+		let operation = Uuid::from_u128(4);
+		let mut turn = turn(SeatOrigin::Task);
+		// The key names the turn only, so a later message cannot make a second job.
+		assert_eq!(turn.key(run), format!("external-agent-seat:{run}:2"));
+		assert_eq!(turn.next(), TurnStep::Dispatch);
+		turn.operation_id = Some(operation);
+		assert_eq!(turn.next(), TurnStep::Observe(operation));
+		turn.may_run_again = true;
+		assert_eq!(turn.next(), TurnStep::Repeat);
+		turn.may_run_again = false;
+		turn.end = Some(TurnEnd::Response);
+		assert_eq!(turn.next(), TurnStep::Finish);
+		// The same delivery keeps its key. One the team held back gets a new one.
+		let key = turn.answer_key(operation);
+		assert_eq!(turn.answer_key(operation), key);
+		turn.held_back += 1;
+		assert_ne!(turn.answer_key(operation), key);
+		let saved: SeatTurn = serde_json::from_value(serde_json::to_value(&turn).unwrap()).unwrap();
+		assert_eq!(saved, turn);
+		// A state without a readable turn is refused instead of starting at one.
+		assert!(SeatTurn::of(&ToolCallState::default()).is_err());
+	}
+
+	#[test]
+	fn two_asks_never_share_a_prompt_and_are_answered_oldest_first() {
+		let inputs = vec![
+			ask(1, "ask-b", "MARKER-B"),
+			ask(2, "ask-a", "MARKER-A"),
+			ask(3, "ask-b", "MARKER-B again"),
+		];
+		let first = Survey::new(work(&["ask-a", "ask-b"], false), inputs.clone(), None);
+		let b = SeatOrigin::Ask("ask-b".into());
+		assert_eq!(first.next(None), Some(b.clone()));
+		let sent: Vec<&RunInput> = first.inputs_of(&b, 0).collect();
+		let (prompt, messages) = build_seat_prompt(
+			&sample_task(),
+			&sent,
+			&sample_seat(),
+			&ExternalAgentSeatAttemptContext::default(),
+		);
+		assert!(prompt.contains("MARKER-B") && prompt.contains("MARKER-B again"));
+		assert!(!prompt.contains("MARKER-A"));
+		// Attachments are read from these messages only.
+		assert_eq!(messages, vec![Uuid::from_u128(1), Uuid::from_u128(3)]);
+
+		let mut done = turn(b);
+		done.asks = first.asks;
+		done.asks.insert("ask-b".into(), true);
+		let second = Survey::new(work(&["ask-a"], false), inputs.clone(), Some(&done));
+		let a = SeatOrigin::Ask("ask-a".into());
+		assert_eq!(second.next(Some(&done)), Some(a.clone()));
+		let sent: Vec<i64> = second.inputs_of(&a, 0).map(|input| input.seq).collect();
+		assert_eq!(sent, vec![2]);
+
+		// Both are answered, and the seat has no work of its own.
+		done.asks.insert("ask-a".into(), true);
+		let last = Survey::new(work(&[], false), inputs, Some(&done));
+		assert_eq!(last.next(Some(&done)), None);
+	}
+
+	#[test]
+	fn a_withdrawn_ask_is_neither_answered_nor_mixed_into_other_work() {
+		let inputs = vec![ask(1, "gone", "MARKER-GONE"), input(2, "k2", "context")];
+		let survey = Survey::new(work(&[], false), inputs.clone(), None);
+		assert_eq!(survey.next(None), None);
+		// With a hand-off the seat works, but it never sees the withdrawn Ask.
+		let survey = Survey::new(work(&[], true), inputs, None);
+		assert_eq!(survey.next(None), Some(SeatOrigin::Task));
+		let sent: Vec<i64> = survey
+			.inputs_of(&SeatOrigin::Task, 0)
+			.map(|input| input.seq)
+			.collect();
+		assert_eq!(sent, vec![2]);
+	}
+
+	#[test]
+	fn an_items_own_ask_is_known_by_the_header_of_a_request_the_seat_holds() {
+		let own = input(4, "k4", "[request_id: own]\nMARKER-OWN");
+		let forged = input(5, "k5", "[request_id: other]\nnot a request of this seat");
+		let survey = Survey::new(work(&["own"], false), vec![own, forged], None);
+		assert_eq!(survey.next(None), Some(SeatOrigin::Ask("own".into())));
+		let task: Vec<i64> = survey
+			.inputs_of(&SeatOrigin::Task, 0)
+			.map(|input| input.seq)
+			.collect();
+		assert_eq!(task, vec![5]);
+	}
+
+	#[test]
+	fn later_task_input_continues_the_exchange_with_only_what_it_has_not_seen() {
+		let mut done = turn(SeatOrigin::Task);
+		done.task = Some(TaskExchange {
+			operation: Uuid::from_u128(9),
+			scope: Some("task:1".into()),
+			seen: 2,
+			returned: true,
+		});
+		let mut inputs = vec![input(1, "k1", "first"), input(2, "k2", "second")];
+		let quiet = Survey::new(work(&[], false), inputs.clone(), Some(&done));
+		assert_eq!(quiet.next(Some(&done)), None);
+		let mut correction = input(3, "k3", "not yet: add the summary");
+		correction.is_data = false;
+		inputs.push(correction);
+		let survey = Survey::new(work(&[], false), inputs, Some(&done));
+		assert_eq!(survey.next(Some(&done)), Some(SeatOrigin::Task));
+		let sent: Vec<i64> = survey
+			.inputs_of(&SeatOrigin::Task, 2)
+			.map(|input| input.seq)
+			.collect();
+		assert_eq!(sent, vec![3]);
+	}
+
+	#[test]
+	fn an_answer_has_text_and_only_its_own_files() {
+		let result = json!({"response":" ","artifacts":[{"path":"a.md"},{"path":"b/c.md"}]});
+		assert!(!response_text(&result).trim().is_empty());
+		assert_eq!(answer_files(&result), vec!["a.md", "b/c.md"]);
+		assert_eq!(response_text(&json!({"response":"done"})), "done");
+		assert!(answer_files(&json!({"response":"done"})).is_empty());
+	}
+
+	fn sample_task() -> Task {
+		Task {
 			task_model: None,
 			id: Uuid::from_u128(1),
 			thread_id: Uuid::from_u128(2),
@@ -783,41 +1464,24 @@ mod tests {
 			started_by_duty: None,
 			revision: 1,
 			created_at: Utc::now(),
-		};
-		let msg_id = Uuid::from_u128(99);
-		let inputs = vec![
-			RunInput {
-				seq: 1,
-				sender: "host".into(),
-				content: "already seen".into(),
-				idempotency_key: "k1".into(),
-				message_id: None,
-				reference_only: false,
-				is_data: true,
-			},
-			RunInput {
-				seq: 2,
-				sender: "host".into(),
-				content: "Fresh instruction".into(),
-				idempotency_key: "k2".into(),
-				message_id: Some(msg_id),
-				reference_only: false,
-				is_data: true,
-			},
-		];
+		}
+	}
+
+	#[test]
+	fn build_seat_prompt_includes_task_goal_output_prefix_and_its_inputs() {
 		let attempt = ExternalAgentSeatAttemptContext {
 			output_prefix: Some("queues/pages/p1".into()),
 			..Default::default()
 		};
-		let (prompt, seq, msgs) = build_seat_prompt(&task, &inputs, 1, &sample_seat(), &attempt);
-		assert_eq!(seq, 2);
-		assert_eq!(msgs, vec![msg_id]);
+		let fresh = input(2, "k2", "Fresh instruction");
+		let (prompt, messages) =
+			build_seat_prompt(&sample_task(), &[&fresh], &sample_seat(), &attempt);
+		assert_eq!(messages, vec![Uuid::from_u128(2)]);
 		assert!(prompt.contains("# Draft report"));
 		assert!(prompt.contains("Summarize findings."));
 		assert!(prompt.contains("Write summary.md"));
 		assert!(prompt.contains("Write output files under: queues/pages/p1"));
-		assert!(!prompt.contains("already seen"));
-		assert!(prompt.contains("Fresh instruction"));
+		assert!(prompt.contains("- [seq 2] Fresh instruction"));
 	}
 
 	#[test]

@@ -5289,6 +5289,12 @@ impl<'a> Executor<'a> {
 					}
 					WaitingState::Approval { resume, .. }
 					| WaitingState::Reconciliation { resume, .. } => RunState::ToolCall(resume),
+					// Only a direct External Agent seat waits for its account's hold.
+					WaitingState::ProfileHold { .. } => {
+						return Err(Error::Invalid(
+							"a profile hold belongs to an External Agent seat".into(),
+						));
+					}
 					WaitingState::FailureDelivery { .. } => {
 						return Err(Error::Invalid(
 							"failure delivery requires terminal handling".into(),

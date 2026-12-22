@@ -4,6 +4,7 @@ use crate::apps::execution::capabilities::{
 	serializers::contracts::Area as NativeArea,
 	services::{operations, service, sessions},
 };
+use crate::apps::execution::repositories::external_agent_profiles;
 use crate::{
 	Result as NativeResult,
 	authorization::{access::Access, identity::SubjectIdentity},
@@ -14,7 +15,7 @@ use aidash_application::{
 	Result,
 	ports::capabilities::reconciliation::{
 		ExternalAgentPermission, Loaded, OperationReconciliationRepository,
-		OperationReconciliationScope, PermissionVerdict,
+		OperationReconciliationScope, PermissionVerdict, SignInEnd, SignInStart,
 	},
 };
 use aidash_domain::{
@@ -44,6 +45,20 @@ struct Scope<'a> {
 	external_agent_phase: Option<&'static str>,
 	external_agent_state: Option<String>,
 	external_agent_transition: Option<observations::Transition>,
+}
+impl Scope<'_> {
+	/// The account this Operation's person uses for `harness`.
+	fn external_agent_profile(
+		&self,
+		harness: aidash_domain::external_agent::Harness,
+	) -> Result<aidash_domain::external_agent::AcpProfileKey> {
+		aidash_domain::external_agent::AcpProfileKey::new(
+			self.access.identity.tenant.clone(),
+			self.access.identity.subject.clone(),
+			harness,
+		)
+		.map_err(Into::into)
+	}
 }
 fn domain(operation: &Operation) -> Snapshot {
 	Snapshot {
@@ -410,9 +425,11 @@ impl OperationReconciliationScope for Scope<'_> {
 	}
 	async fn require_external_agent_seat(&mut self) -> Result<()> {
 		let run = self.run.as_ref().expect("reconciliation scope loaded");
-		if !run.context.is_external_agent_seat() {
-			return Err(aidash_application::Error::Forbidden);
-		}
+		crate::authorization::execution::conductor::teams::require_current_seat(
+			&mut self.access,
+			run,
+		)
+		.await?;
 		if crate::apps::identity::repositories::execution::guard::use_block(
 			&mut self.access,
 			&run.metadata(),
@@ -485,6 +502,20 @@ impl OperationReconciliationScope for Scope<'_> {
 					operation.run_id,
 					kind,
 					retry_after,
+				)
+				.await?;
+			}
+			if !was_settled
+				&& operation.state == "completed"
+				&& let Ok(harness) =
+					serde_json::from_value(operation.input["job"]["harness"].clone())
+			{
+				let profile = self.external_agent_profile(harness)?;
+				external_agent_profiles::account_answered(
+					self.store,
+					self.access.tx.as_mut(),
+					&profile,
+					operation.id,
 				)
 				.await?;
 			}
@@ -562,55 +593,54 @@ impl OperationReconciliationScope for Scope<'_> {
 				&format!("external-agent-login:{job}"),
 			)
 			.await?;
+		let profile = self.external_agent_profile(harness)?;
+		external_agent_profiles::sign_in_asked(self.access.tx.as_mut(), &profile, job, request.id)
+			.await?;
 		Ok(request.id)
 	}
-	async fn close_external_agent_sign_in(&mut self, request: Uuid, done: bool) -> Result<()> {
-		let tx = self.access.tx.as_mut();
-		use crate::apps::execution::models::HumanRequest as HumanRequestRecord;
-		if HumanRequestRecord::read_in(tx, request, false)
-			.await?
-			.is_some_and(|row| row.response.is_none())
-		{
-			self.store
-				.answer_in(tx, request, json!({"done": done}), "system")
-				.await?;
-		}
-		let tenant = self.access.identity.tenant.clone();
-		let _ = crate::apps::execution::repositories::external_agent_profiles::resolve_sign_in_for_request(
+	async fn external_agent_begin_sign_in(
+		&mut self,
+		job: Uuid,
+		harness: aidash_domain::external_agent::Harness,
+		observed_generation: u64,
+	) -> Result<SignInStart> {
+		let profile = self.external_agent_profile(harness)?;
+		external_agent_profiles::begin_sign_in(
+			self.store,
 			self.access.tx.as_mut(),
-			&tenant,
-			request,
-			done,
+			&profile,
+			job,
+			observed_generation,
 		)
-		.await?;
-		Ok(())
+		.await
+		.map_err(Into::into)
+	}
+	async fn external_agent_sign_in_ended(
+		&mut self,
+		job: Uuid,
+		request: Option<Uuid>,
+		harness: aidash_domain::external_agent::Harness,
+		end: SignInEnd,
+	) -> Result<()> {
+		let profile = self.external_agent_profile(harness)?;
+		external_agent_profiles::sign_in_ended(
+			self.store,
+			self.access.tx.as_mut(),
+			&profile,
+			job,
+			request,
+			end,
+		)
+		.await
+		.map_err(Into::into)
 	}
 	async fn external_agent_credential_generation(
 		&mut self,
 		harness: aidash_domain::external_agent::Harness,
 	) -> Result<u64> {
-		crate::apps::execution::repositories::external_agent_profiles::credential_generation_for(
-			&mut self.access,
-			harness,
-		)
-		.await
-		.map_err(Into::into)
-	}
-	async fn external_agent_signed_in(
-		&mut self,
-		harness: aidash_domain::external_agent::Harness,
-	) -> Result<()> {
-		let profile = aidash_domain::external_agent::AcpProfileKey::new(
-			self.access.identity.tenant.clone(),
-			self.access.identity.subject.clone(),
-			harness,
-		)?;
-		crate::apps::execution::repositories::external_agent_profiles::record_signed_in(
-			self.access.tx.as_mut(),
-			&profile,
-		)
-		.await?;
-		Ok(())
+		external_agent_profiles::credential_generation_for(&mut self.access, harness)
+			.await
+			.map_err(Into::into)
 	}
 	async fn external_agent_sign_in_declined(&mut self, request: Uuid) -> Result<bool> {
 		let tx = self.access.tx.as_mut();

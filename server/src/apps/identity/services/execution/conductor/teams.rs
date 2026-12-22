@@ -236,6 +236,31 @@ pub(crate) async fn delivery_proof_threads(access: &mut Access, source: Uuid) ->
 	Ok(threads)
 }
 
+/// Read a message that Run `run` received as input again, under its authority of
+/// now, and return the Thread that holds it (ADR 0221).
+pub(crate) async fn recheck_input_message(
+	access: &mut Access,
+	run: Uuid,
+	run_thread: Uuid,
+	message: Uuid,
+) -> Result<Uuid> {
+	let source =
+		RunInput::delivered_input_thread(&mut **access.tx, run, "message", message).await?;
+	let context = access.context.clone();
+	let result = async {
+		if let Some(source) = source {
+			access.context["subnode_read_threads"] =
+				json!(delivery_proof_threads(access, source).await?);
+		}
+		let thread = source.unwrap_or(run_thread);
+		access.thread_record(thread, "message", message).await?;
+		Ok(thread)
+	}
+	.await;
+	access.context = context;
+	result
+}
+
 /// Resolve the admitted Conductor for a local Entry Point to which the host
 /// handed confirmed inputs. A sibling, replacement or arbitrary Subnode Run
 /// never inherits this read path from the shared Node.
@@ -2133,6 +2158,112 @@ pub(super) struct ExternalItemTarget {
 	asker_task: Uuid,
 	asker_run: Option<Uuid>,
 	asker_agent: Option<EntityRef>,
+}
+
+/// The team a seat's Run works in, if it has one.
+async fn seat_team(access: &mut Access, run: &Run) -> Result<Option<Saved>> {
+	let Some(root) = parent_thread(access, run.thread_id).await? else {
+		return Ok(None);
+	};
+	saved(access, root).await
+}
+
+pub(crate) async fn in_team(access: &mut Access, run: &Run) -> Result<bool> {
+	Ok(parent_thread(access, run.thread_id).await?.is_some())
+}
+
+/// Refuse a direct seat's Run whose Topology no longer gives it that seat.
+pub(crate) async fn require_current_seat(access: &mut Access, run: &Run) -> Result<()> {
+	let seat = run.context.external_agent_seat().ok_or(Error::Forbidden)?;
+	let aidash_domain::external_agent::ExternalAgentAuthorizationBasis::DirectSeat {
+		seat_id, ..
+	} = &seat.authorization
+	else {
+		return Err(Error::Forbidden);
+	};
+	seat_team(access, run)
+		.await?
+		.is_some_and(|team| {
+			team.state
+				.seats_external_agent(run.id, seat_id, &seat.entry)
+		})
+		.then_some(())
+		.ok_or(Error::Forbidden)
+}
+
+/// What waits for this seat's answer: its item's work, or its team's work and the
+/// Asks other items sent to it.
+pub(crate) async fn seat_work(
+	access: &mut Access,
+	run: &Run,
+) -> Result<aidash_application::ports::execution::ExternalAgentSeatWork> {
+	let Some(team) = seat_team(access, run).await? else {
+		return Ok(Default::default());
+	};
+	let runtime = &team.runtime;
+	let mut held = aidash_application::ports::execution::ExternalAgentSeatWork::default();
+	let mut take = |requests: Vec<topology::team::HeldRequest>| {
+		for request in requests {
+			match request.request_id {
+				Some(id) => {
+					held.open_requests.insert(id);
+				}
+				None => held.unkeyed = true,
+			}
+		}
+	};
+	if let Some((queue, item, who)) = work_queues::participant_location(runtime, run.task_id) {
+		take(
+			runtime.queues[&queue].executions[&item]
+				.work
+				.held_requests(&who),
+		);
+		return Ok(held);
+	}
+	let Some(who) = runtime
+		.members
+		.iter()
+		.chain(&runtime.draining_members)
+		.find(|(_, member)| member.task == run.task_id && member.run == Some(run.id))
+		.map(|(who, _)| who)
+	else {
+		return Ok(held);
+	};
+	take(runtime.work.held_requests(who));
+	held.open_requests.extend(
+		runtime
+			.queues
+			.values()
+			.flat_map(|queue| queue.executions.values())
+			.filter(|item| !item.phase.is_terminal())
+			.flat_map(|item| &item.open_requests)
+			.filter(|request| {
+				request.target == *who
+					&& request.kind == work_queues::OpenRequestKind::ExternalMember
+			})
+			.map(|request| request.request_id.clone()),
+	);
+	Ok(held)
+}
+
+/// What the seat's Work Queue item declares as input, and the folder that holds
+/// what its participants wrote so far.
+pub(crate) async fn seat_item(
+	access: &mut Access,
+	run: &Run,
+) -> Result<Option<(Vec<topology::QueueItemInputValue>, String)>> {
+	let Some(team) = seat_team(access, run).await? else {
+		return Ok(None);
+	};
+	let Some((queue, item, _)) = work_queues::participant_location(&team.runtime, run.task_id)
+	else {
+		return Ok(None);
+	};
+	Ok(team.runtime.queues[&queue]
+		.state
+		.items
+		.get(&item)
+		.map(|item| (item.spec.inputs.clone(), item.output_dir.clone())))
 }
 
 fn find_external_item_request(

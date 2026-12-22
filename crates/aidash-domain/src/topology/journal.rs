@@ -1148,6 +1148,46 @@ impl State {
 			.any(|e| e.kind == EndKind::Run && e.id == run)
 	}
 
+	/// Whether `run` still works for the External Agent seat it was admitted to.
+	///
+	/// A Run that started before a Topology change keeps its seat while the seat
+	/// drains, and an item's Run keeps the seat its attempt pinned. A stopped team,
+	/// a replaced Run and a seat that now names another entry do not.
+	pub fn seats_external_agent(
+		&self,
+		run: Uuid,
+		seat: &str,
+		entry: &crate::registry::EntityRef,
+	) -> bool {
+		if self.stopped.is_some() {
+			return false;
+		}
+		let pinned = |snapshot: Option<&crate::external_agent::ExternalAgentSnapshot>| {
+			snapshot.is_some_and(|snapshot| snapshot.entry == *entry)
+		};
+		let member = self.members.get(seat).is_some_and(|member| {
+			member.run == Some(run)
+				&& !member.stopped
+				&& self
+					.topology
+					.as_ref()
+					.and_then(|applied| applied.bindings.get(seat))
+					.is_some_and(|binding| pinned(binding.external_agent.as_ref()))
+		});
+		member
+			|| self.draining.get(seat).is_some_and(|(member, binding)| {
+				member.run == Some(run)
+					&& !member.stopped
+					&& pinned(binding.external_agent.as_ref())
+			}) || self.queues.values().any(|queue| {
+			queue.executions.values().any(|item| {
+				item.participants.get(seat).is_some_and(|participant| {
+					participant.run == Some(run) && pinned(participant.external_agent.as_ref())
+				})
+			})
+		})
+	}
+
 	pub fn has_live_item_runs(&self) -> bool {
 		self.queues.values().any(|q| {
 			q.attempts
@@ -2171,5 +2211,93 @@ mod migration_tests {
 			submit(&after, migration, None),
 			Decision::Refused { .. }
 		));
+	}
+
+	/// A Run may act for an External Agent seat only while the seat is its own.
+	#[test]
+	fn an_external_agent_seat_belongs_to_its_current_run_and_entry() {
+		use crate::external_agent::{
+			ExternalAgentAuthMode, ExternalAgentAuthorizationBasis, ExternalAgentSnapshot, Harness,
+		};
+		let entry = crate::registry::EntityRef {
+			id: "claude-ext".into(),
+			version: "1.0.0".into(),
+		};
+		let other = crate::registry::EntityRef {
+			id: "codex-ext".into(),
+			version: "1.0.0".into(),
+		};
+		let document: Topology = serde_json::from_value(serde_json::json!({
+			"participants":[{"id":"writer","external_agent":"claude-ext@1.0.0","why":"Draft the report."}],
+			"entry_points":["writer"],"exit_points":["writer"],"threads":[],
+			"why_entry_exit":"The writer drafts and returns the report."
+		}))
+		.unwrap();
+		let binding = ParticipantBinding {
+			agent: entry.clone(),
+			model: None,
+			allowance: Default::default(),
+			role_prompt: None,
+			external_agent: Some(ExternalAgentSnapshot {
+				entry: entry.clone(),
+				harness: Harness::ClaudeCode,
+				model: None,
+				guidance: None,
+				auth_mode: ExternalAgentAuthMode::SubscriptionOAuth,
+				authorization: ExternalAgentAuthorizationBasis::DirectSeat {
+					seat_id: "writer".into(),
+					topology_revision: 1,
+				},
+			}),
+		};
+		let (task, run) = (Uuid::from_u128(1), Uuid::from_u128(2));
+		let (next_task, next_run) = (Uuid::from_u128(3), Uuid::from_u128(4));
+		let mut events = Vec::new();
+		for change in [
+			Change::TopologyApplied(Box::new(AppliedTopology {
+				document,
+				conductor: Uuid::from_u128(5),
+				links: Default::default(),
+				limits: Default::default(),
+				bindings: BTreeMap::from([("writer".to_owned(), binding)]),
+			})),
+			Change::ParticipantJoined {
+				participant: "writer".into(),
+				task,
+			},
+		] {
+			push(&mut events, change);
+		}
+		// The Run exists before the team is told of it, and gets nothing until then.
+		let joined = fold(&events).unwrap();
+		assert!(!joined.seats_external_agent(run, "writer", &entry));
+		push(
+			&mut events,
+			Change::RunBound {
+				participant: "writer".into(),
+				run,
+			},
+		);
+		let bound = fold(&events).unwrap();
+		assert!(bound.seats_external_agent(run, "writer", &entry));
+		assert!(!bound.seats_external_agent(run, "writer", &other));
+		assert!(!bound.seats_external_agent(run, "reviewer", &entry));
+		assert!(!bound.seats_external_agent(next_run, "writer", &entry));
+
+		push(
+			&mut events,
+			Change::MemberRestarted {
+				participant: "writer".into(),
+				previous: task,
+				task: next_task,
+				run: next_run,
+			},
+		);
+		let mut restarted = fold(&events).unwrap();
+		assert!(restarted.seats_external_agent(next_run, "writer", &entry));
+		assert!(!restarted.seats_external_agent(run, "writer", &entry));
+
+		restarted.stopped = Some("The requester stopped the team.".into());
+		assert!(!restarted.seats_external_agent(next_run, "writer", &entry));
 	}
 }

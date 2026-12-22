@@ -117,6 +117,18 @@ pub async fn due(
 				} else {
 					*resets_at
 				}
+			} else if let WaitingState::ProfileHold {
+				hold_id,
+				hold_generation,
+				..
+			} = wait.as_ref()
+			{
+				// The Run's own subscription decides, never a clock: polling would
+				// send the turn again while the hold is still open.
+				scope
+					.profile_hold_resolved(m.id, *hold_id, *hold_generation)
+					.await?
+					.then_some(now)
 			} else if let Some(id) = wait.request_id() {
 				if raw.context["binding_snapshot"]["remote"] == true {
 					// Home journals the answer. Poll it through the authorized worker

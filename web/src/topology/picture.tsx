@@ -37,6 +37,7 @@ import {
   summarizeDeliveries,
   summarizeItemDeliveries,
   translateItemLabel,
+  waitsOutOutage,
 } from "./work-queue-view";
 const memberRef = (p: Member) =>
   "node" in p
@@ -120,15 +121,16 @@ function WorkQueueBadge({
     !!summary?.sign_in_hold ||
     profileHolds.some((hold) => hold.kind === "sign_in");
   const hasApiKeyHold = profileHolds.some((hold) => hold.kind === "api_key");
-  const hasOutageHold =
-    !!summary?.outage_hold ||
-    profileHolds.some((hold) => hold.kind === "allowance_outage") ||
-    (summary?.waiting_outage ?? 0) > 0;
+  const hasOutageHold = waitsOutOutage(summary);
+  const needsReconciliation =
+    summary?.items.filter((item) => item.status === "needs_reconciliation")
+      .length ?? 0;
   const hasHold =
     summary?.circuit_broken ||
     hasSignInHold ||
     hasApiKeyHold ||
     hasOutageHold ||
+    needsReconciliation > 0 ||
     profileHolds.length > 0 ||
     !!summary?.capacity_waiting ||
     judgmentHoldCount > 0;
@@ -191,6 +193,11 @@ function WorkQueueBadge({
           {hasSignInHold && <span>· {t("wqSignInRequired")}</span>}
           {hasApiKeyHold && <span>· {t("wqApiKeyRequired")}</span>}
           {hasOutageHold && <span>· {t("wqOutage")}</span>}
+          {needsReconciliation > 0 && (
+            <span>
+              · {t("wqNeedsReconciliation")} {needsReconciliation}
+            </span>
+          )}
         </>
       )}
     </button>

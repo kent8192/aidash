@@ -1877,8 +1877,27 @@ EXTERNAL_AGENT_FORBIDDEN_TOKENS = re.compile(
     r"\b(?:EXTERNAL_AGENT_ALLOWANCE_EXHAUSTED|EXTERNAL_AGENT_UNKNOWN_DISCONNECT"
     r"|SIGN_IN_TOKEN|ALLOWANCE_TOKEN|DISCONNECT_TOKEN)\b"
 )
+# `EXTERNAL_AGENT_SIGN_IN` is also the kind of a human request, which stays. What must not
+# return is reading a failure from it: a substring call, a comparison with an error text, or
+# an error whose text is the token.
+SIGN_IN_TEXT = r'(?:"EXTERNAL_AGENT_SIGN_IN(?::[^"]*)?"|(?:\w+\s*::\s*)*SIGN_IN_REQUEST_KIND\b)'
+FAILURE_NAME = r"\b\w*(?:error|err|failure|reason|message|detail)(?:\s*\.\s*\w+(?:\(\))?)*"
+EXTERNAL_AGENT_SIGN_IN_AS_FAILURE = re.compile(
+    rf"\.\s*(?:contains|starts_with|ends_with|find|matches|strip_prefix|split_once)\s*\(\s*&?{SIGN_IN_TEXT}"
+    rf"|{FAILURE_NAME}\s*[!=]=\s*&?{SIGN_IN_TEXT}"
+    rf"|{SIGN_IN_TEXT}\s*[!=]=\s*&?{FAILURE_NAME}"
+    rf"|\bError\s*::\s*\w+\s*\(\s*{SIGN_IN_TEXT}"
+)
 EXTERNAL_AGENT_PLACEHOLDER_PROFILE = re.compile(
     r'requester\s*:\s*"requester"[\s\S]{0,120}harness\s*:\s*"external_agent"'
+)
+EXTERNAL_AGENT_PLACEHOLDER_PAIR = re.compile(
+    r'"requester"(?:\s*\.\s*\w+\(\))*\s*,\s*"external_agent"'
+)
+# `AcpProfileKey::new` refuses the pair, and its test names it.
+EXTERNAL_AGENT_PROFILE_KEY = "crates/aidash-domain/src/external_agent.rs"
+EXTERNAL_AGENT_WORDS = re.compile(
+    r'EXTERNAL_AGENT_|SIGN_IN_|ALLOWANCE_TOKEN|DISCONNECT_TOKEN|"external_agent"'
 )
 
 
@@ -1886,14 +1905,26 @@ def check_external_agent_tokens(root):
     """Deleted External Agent string tokens and placeholder profiles must not return (ADR 0252)."""
     errors = []
     for rel, path in rust_files_under(root, "crates", "server/src"):
-        cleaned = strip_rust_comments(path.read_text())
+        text = path.read_text()
+        if not EXTERNAL_AGENT_WORDS.search(text):
+            continue
+        cleaned = strip_rust_comments(text)
         for match in EXTERNAL_AGENT_FORBIDDEN_TOKENS.finditer(cleaned):
             line = cleaned.count("\n", 0, match.start()) + 1
             errors.append(
                 f"{rel}:{line}: do not reintroduce {match.group(0)}; use typed "
                 "ExternalAgentSignal values instead (ADR 0252)"
             )
-        for match in EXTERNAL_AGENT_PLACEHOLDER_PROFILE.finditer(cleaned):
+        for match in EXTERNAL_AGENT_SIGN_IN_AS_FAILURE.finditer(cleaned):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{rel}:{line}: do not read a failure from the text EXTERNAL_AGENT_SIGN_IN; "
+                "match ExternalAgentSignal::SignInRequired instead (ADR 0252)"
+            )
+        placeholders = [EXTERNAL_AGENT_PLACEHOLDER_PROFILE]
+        if rel != EXTERNAL_AGENT_PROFILE_KEY:
+            placeholders.append(EXTERNAL_AGENT_PLACEHOLDER_PAIR)
+        for match in (m for pattern in placeholders for m in pattern.finditer(cleaned)):
             line = cleaned.count("\n", 0, match.start()) + 1
             errors.append(
                 f"{rel}:{line}: do not construct placeholder AcpProfileKey "

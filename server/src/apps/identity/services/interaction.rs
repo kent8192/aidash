@@ -615,19 +615,6 @@ async fn answer_request(
 						return Err(Error::Forbidden);
 					}
 				}
-				if request.kind == "CONFIRMATION"
-					&& serde_json::from_str::<Value>(&request.prompt)
-						.ok()
-						.and_then(|value| {
-							value
-								.get("kind")
-								.and_then(Value::as_str)
-								.map(|kind| kind == "external_agent_reconciliation")
-						})
-						.unwrap_or(false)
-				{
-					let _ = crate::apps::execution::repositories::external_agent_profiles::parse_reconciliation_choice(&response)?;
-				}
 				f.store
 					.answer_in(access.tx.as_mut(), id, response, &identity.subject)
 					.await
@@ -647,38 +634,15 @@ async fn answer_request(
 			.response
 			.as_ref()
 			.is_some_and(|value| value.get("outcome").and_then(Value::as_str) == Some("saved"))
-		&& let Err(error) = crate::apps::execution::repositories::external_agent_profiles::re_evaluate_api_key_holds_for_secret(
-			&f.store,
-			&identity.tenant,
-			&name,
-			None,
-		)
-		.await
+		&& let Err(error) =
+			crate::apps::execution::repositories::external_agent_profiles::api_key_changed(
+				&f.store,
+				&identity.tenant,
+			)
+			.await
 	{
-		tracing::warn!(tenant = %identity.tenant, %name, %error, "failed to re-evaluate External Agent API key holds after setting request");
-	}
-	if response.kind == aidash_domain::external_agent::SIGN_IN_REQUEST_KIND
-		&& response.response == Some(json!({"done": false}))
-		&& let Ok(scope) = aidash_application::tenancy::TenancyScope::tenant(&identity.tenant)
-		&& let Ok(mut tx) = f.store.pool.begin(&scope).await
-	{
-		match crate::apps::execution::repositories::external_agent_profiles::resolve_sign_in_for_request(
-			tx.as_mut(),
-			&identity.tenant,
-			response.id,
-			false,
-		)
-		.await
-		{
-			Ok(_) => {
-				if let Err(error) = tx.commit().await {
-					tracing::warn!(request = %response.id, %error, "failed to commit declined External Agent sign-in resolution");
-				}
-			}
-			Err(error) => {
-				tracing::warn!(request = %response.id, %error, "failed to resolve declined External Agent sign-in holds");
-			}
-		}
+		// The hold checks its secret again within a minute anyway.
+		tracing::warn!(tenant = %identity.tenant, %name, %error, "failed to announce a new External Agent API key");
 	}
 	f.notify.notify_waiters();
 	Ok(response)

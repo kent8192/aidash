@@ -4,6 +4,7 @@
 //! retirement path without driving the Conductor through a model call. They
 //! are not production entry points: no route calls them.
 use super::{Access, Error, Federation, Result, conductor};
+use crate::apps::execution::repositories::external_agent_profiles as profiles;
 use crate::apps::identity::services::{identity::SubjectIdentity, interaction};
 use crate::apps::workspaces::repositories::goals;
 use aidash_domain::{
@@ -318,6 +319,102 @@ pub async fn work_queue_evaluation_pass(
 	now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
 	conductor::work_queues::evaluation_pass_at(f, now).await
+}
+
+/// The coordinator of one external account (ADR 0252 §6), called as the sign-in
+/// job and a waiting seat call it. Not a production entry point: no route calls it.
+#[doc(hidden)]
+pub struct ExternalAccount<'a> {
+	pub f: &'a Federation,
+	pub profile: aidash_domain::external_agent::AcpProfileKey,
+}
+
+#[doc(hidden)]
+impl ExternalAccount<'_> {
+	async fn begin(&self) -> Result<crate::database::native::Transaction> {
+		let scope = aidash_application::tenancy::TenancyScope::tenant(&self.profile.tenant)?;
+		self.f.store.pool.begin(&scope).await
+	}
+
+	pub async fn begin_sign_in(
+		&self,
+		job: Uuid,
+		observed_generation: u64,
+	) -> Result<aidash_application::ports::capabilities::reconciliation::SignInStart> {
+		let mut tx = self.begin().await?;
+		let start = profiles::begin_sign_in(
+			&self.f.store,
+			tx.as_mut(),
+			&self.profile,
+			job,
+			observed_generation,
+		)
+		.await?;
+		tx.commit().await?;
+		Ok(start)
+	}
+
+	pub async fn sign_in_ended(
+		&self,
+		job: Uuid,
+		end: aidash_application::ports::capabilities::reconciliation::SignInEnd,
+	) -> Result<()> {
+		let mut tx = self.begin().await?;
+		profiles::sign_in_ended(&self.f.store, tx.as_mut(), &self.profile, job, None, end).await?;
+		tx.commit().await
+	}
+
+	/// Subscribe `run` to the account's sign-in hold.
+	pub async fn wait_for_sign_in(
+		&self,
+		run: Uuid,
+		observed_generation: u64,
+	) -> Result<Option<aidash_domain::topology::work_queue::ProfileHoldRecord>> {
+		let mut tx = self.begin().await?;
+		let target = profiles::WaitSubscriptionTarget::run(run);
+		let join =
+			profiles::open_or_join_sign_in(tx.as_mut(), &self.profile, observed_generation, target)
+				.await?;
+		tx.commit().await?;
+		Ok(match join {
+			profiles::SignInHoldJoin::Opened(join) => Some(join.hold),
+			profiles::SignInHoldJoin::StaleGeneration { .. } => None,
+		})
+	}
+
+	/// Subscribe `run` to the hold for a missing API key.
+	pub async fn wait_for_api_key(
+		&self,
+		run: Uuid,
+	) -> Result<aidash_domain::topology::work_queue::ProfileHoldRecord> {
+		let mut tx = self.begin().await?;
+		let target = profiles::WaitSubscriptionTarget::run(run);
+		let join =
+			profiles::open_or_join_api_key_hold(tx.as_mut(), &self.profile, "missing", target)
+				.await?;
+		tx.commit().await?;
+		Ok(join.hold)
+	}
+
+	/// What the Run finds out about `hold` when it wakes.
+	pub async fn hold_state(
+		&self,
+		run: Uuid,
+		hold: &aidash_domain::topology::work_queue::ProfileHoldRecord,
+	) -> Result<aidash_application::ports::execution::ExternalAgentSeatHoldState> {
+		let mut tx = self.begin().await?;
+		let state = profiles::run_hold(
+			tx.as_mut(),
+			&self.profile.tenant,
+			run,
+			hold.hold_id,
+			hold.hold_generation,
+			chrono::Utc::now(),
+		)
+		.await?;
+		tx.commit().await?;
+		Ok(state)
+	}
 }
 
 /// Settle ready Work Queue items on `root_thread_id` directly so E2E tests

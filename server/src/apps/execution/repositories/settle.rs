@@ -747,6 +747,18 @@ async fn step(
 	let before = run.clone();
 	aidash_harness::agent::record_final_turn(&mut run)?;
 	let completion: Completion = serde_json::from_value(request.completion.0.clone())?;
+	if run.context.is_external_agent_seat()
+		&& !completion.failed()
+		&& crate::authorization::execution::conductor::settlement::seat_was_asked_again(
+			&mut **tx, card, run.id,
+		)
+		.await?
+	{
+		// The worker answers the new Ask on its own turn, then ends the Run.
+		forget(tx, request.run_id).await?;
+		hand_back(tx, request.run_id).await?;
+		return Ok(Step::Done(thread, None));
+	}
 	let abandon: Vec<Uuid> = serde_json::from_value(request.abandon.0.clone())?;
 	let (_, message) = store
 		.complete_in(

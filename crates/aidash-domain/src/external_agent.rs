@@ -107,6 +107,14 @@ pub enum AcpProfileMode {
 	MasterSerialized,
 }
 
+impl AcpProfileMode {
+	/// Whether a later Pod can continue a session that ran in this mode. The
+	/// master profile outlives its Pod, and a snapshot does not (ADR 0252 §3).
+	pub const fn keeps_sessions(self) -> bool {
+		matches!(self, Self::MasterSerialized)
+	}
+}
+
 /// Ownership scope of a Secret referenced by an External Agent signal (ADR 0188, ADR 0252).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -390,6 +398,23 @@ pub const RECONCILIATION_CHOICES: [ReconciliationChoice; 3] = [
 	ReconciliationChoice::Fail,
 ];
 
+impl ReconciliationChoice {
+	/// Read a person's answer, either the bare choice or `{"choice": …}`.
+	pub fn from_response(response: &serde_json::Value) -> Result<Self> {
+		read_choice(response)
+			.ok_or_else(|| Error::Invalid("Choose one of: retry, accept_partial, fail.".into()))
+	}
+}
+
+/// The `kind` in the prompt of a `CONFIRMATION` that offers these choices.
+pub const RECONCILIATION_PROMPT_KIND: &str = "external_agent_reconciliation";
+
+/// Whether a stored request prompt asks for a [`ReconciliationChoice`].
+pub fn asks_reconciliation(prompt: &str) -> bool {
+	serde_json::from_str::<serde_json::Value>(prompt)
+		.is_ok_and(|prompt| prompt["kind"] == RECONCILIATION_PROMPT_KIND)
+}
+
 /// Physical facts and structural guarantees fed into replayability classification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ReplayEvaluationInput {
@@ -590,9 +615,89 @@ pub enum ProfileHoldKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProfileHoldResolution {
-	Released { credential_generation: u64 },
-	Declined { reason: String },
-	Expired { reason: String },
+	Released {
+		credential_generation: u64,
+	},
+	/// One waiter may try the account. The hold stays open for everyone else.
+	Trial {
+		credential_generation: u64,
+	},
+	Declined {
+		reason: String,
+	},
+	Expired {
+		reason: String,
+	},
+}
+
+/// What a person decides about a profile hold that nothing resolves by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldChoice {
+	/// Let one waiter try the account again.
+	Retry,
+	/// Refuse the work of every waiter.
+	Decline,
+}
+
+/// The `kind` in the prompt of a `CONFIRMATION` about an open profile hold.
+pub const HOLD_PROMPT_KIND: &str = "external_agent_profile_hold";
+
+/// The prompt of the one request that a profile hold shows to a person.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HoldPrompt {
+	pub kind: String,
+	pub hold_id: Uuid,
+	pub hold_generation: u64,
+	pub hold: ProfileHoldKind,
+	pub profile: AcpProfileKey,
+	pub detail: String,
+	pub choices: [HoldChoice; 2],
+}
+
+impl HoldPrompt {
+	pub fn new(
+		hold_id: Uuid,
+		hold_generation: u64,
+		hold: ProfileHoldKind,
+		profile: AcpProfileKey,
+		detail: String,
+	) -> Self {
+		Self {
+			kind: HOLD_PROMPT_KIND.into(),
+			hold_id,
+			hold_generation,
+			hold,
+			profile,
+			detail,
+			choices: [HoldChoice::Retry, HoldChoice::Decline],
+		}
+	}
+
+	/// Read a stored request prompt. Any other prompt is not a hold request.
+	pub fn parse(prompt: &str) -> Option<Self> {
+		serde_json::from_str::<Self>(prompt)
+			.ok()
+			.filter(|prompt| prompt.kind == HOLD_PROMPT_KIND)
+	}
+}
+
+impl HoldChoice {
+	/// Read a person's answer, either the bare choice or `{"choice": …}`.
+	pub fn from_response(response: &serde_json::Value) -> Result<Self> {
+		read_choice(response).ok_or_else(|| Error::Invalid("Choose one of: retry, decline.".into()))
+	}
+}
+
+/// A choice given as the bare token or as the only field of an object.
+fn read_choice<T: serde::de::DeserializeOwned>(response: &serde_json::Value) -> Option<T> {
+	let choice = match response.as_object() {
+		Some(object) if object.len() == 1 => object.get("choice")?,
+		Some(_) => return None,
+		None => response,
+	};
+	serde_json::from_value(choice.clone()).ok()
 }
 
 /// Per-Run durable wait subscription referencing a Coordinator-owned profile hold (ADR 0231, ADR 0252).
@@ -627,6 +732,29 @@ pub enum Material {
 		path: String,
 		expected_digest: String,
 	},
+	/// A file of a message the Run received as input. Only the host selects it,
+	/// for a direct seat.
+	#[schemars(skip)]
+	Attachment {
+		attachment_id: Uuid,
+		message_id: Uuid,
+		expected_digest: String,
+	},
+	/// A Drive file a Work Queue item declares as input. Only the host selects it,
+	/// for a direct seat.
+	#[schemars(skip)]
+	Drive {
+		node: String,
+		path: String,
+		expected_digest: String,
+	},
+}
+
+impl Material {
+	/// Whether an Agent may name this source itself.
+	pub fn selectable(&self) -> bool {
+		matches!(self, Self::File { .. } | Self::Scratch { .. })
+	}
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -717,6 +845,42 @@ mod tests {
 	}
 
 	#[test]
+	fn an_agent_can_neither_select_nor_see_the_sources_of_the_host() {
+		let id = Uuid::from_u128(1);
+		let digest = "0".repeat(64);
+		let agent = [
+			Material::File {
+				file_id: id,
+				expected_digest: digest.clone(),
+			},
+			Material::Scratch {
+				path: "out/a.md".into(),
+				expected_digest: digest.clone(),
+			},
+		];
+		let host = [
+			Material::Attachment {
+				attachment_id: id,
+				message_id: id,
+				expected_digest: digest.clone(),
+			},
+			Material::Drive {
+				node: "acme".into(),
+				path: "a.pdf".into(),
+				expected_digest: digest,
+			},
+		];
+		assert!(agent.iter().all(Material::selectable));
+		assert!(!host.iter().any(Material::selectable));
+		let schema = serde_json::to_string(&schemars::schema_for!(Material)).unwrap();
+		assert!(schema.contains("file_id") && schema.contains("scratch"));
+		assert!(
+			!schema.contains("attachment_id") && !schema.contains("drive"),
+			"{schema}"
+		);
+	}
+
+	#[test]
 	fn claude_gateway_constants_match_contract() {
 		assert_eq!(CLAUDE_API_KEY_SECRET, "anthropic_api_key");
 		assert_eq!(CLAUDE_API_ORIGIN, "https://api.anthropic.com");
@@ -767,6 +931,51 @@ mod tests {
 		let ordered: BTreeSet<AcpProfileKey> =
 			[colon_left, colon_right, plain].into_iter().collect();
 		assert_eq!(ordered.len(), 3);
+	}
+
+	#[rstest::rstest]
+	#[case(serde_json::json!("retry"), Some(ReconciliationChoice::Retry))]
+	#[case(serde_json::json!("accept_partial"), Some(ReconciliationChoice::AcceptPartial))]
+	#[case(serde_json::json!("fail"), Some(ReconciliationChoice::Fail))]
+	#[case(serde_json::json!({"choice": "retry"}), Some(ReconciliationChoice::Retry))]
+	#[case(serde_json::json!({"choice": "accept_partial"}), Some(ReconciliationChoice::AcceptPartial))]
+	#[case(serde_json::json!({"choice": "fail"}), Some(ReconciliationChoice::Fail))]
+	#[case(serde_json::json!({"choice": "ignore"}), None)]
+	#[case(serde_json::json!({"choice": "retry", "extra": true}), None)]
+	#[case(serde_json::json!({}), None)]
+	#[case(serde_json::json!(true), None)]
+	fn reconciliation_answers_are_closed(
+		#[case] input: serde_json::Value,
+		#[case] expected: Option<ReconciliationChoice>,
+	) {
+		assert_eq!(ReconciliationChoice::from_response(&input).ok(), expected);
+	}
+
+	#[test]
+	fn a_hold_request_is_recognized_and_its_answers_are_closed() {
+		let prompt = HoldPrompt::new(
+			Uuid::from_u128(1),
+			2,
+			ProfileHoldKind::ApiKey,
+			AcpProfileKey::new("acme", "alice", Harness::ClaudeCode).unwrap(),
+			"Add the key.".into(),
+		);
+		let stored = serde_json::to_string(&prompt).unwrap();
+		assert_eq!(HoldPrompt::parse(&stored), Some(prompt));
+		assert_eq!(HoldPrompt::parse("Continue?"), None);
+		assert!(!asks_reconciliation(&stored));
+		for (answer, expected) in [
+			(serde_json::json!("retry"), Some(HoldChoice::Retry)),
+			(
+				serde_json::json!({"choice": "decline"}),
+				Some(HoldChoice::Decline),
+			),
+			(serde_json::json!({"choice": "retry", "also": 1}), None),
+			(serde_json::json!("fail"), None),
+			(serde_json::json!(true), None),
+		] {
+			assert_eq!(HoldChoice::from_response(&answer).ok(), expected);
+		}
 	}
 
 	#[test]

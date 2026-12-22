@@ -51,6 +51,8 @@ pub enum PersistedCapability {
 	OutageRetryState,
 	/// An external delegation waits for a subscription reset or new input.
 	ExternalAgentAllowanceWait,
+	/// A Run can wait for a hold the Profile Coordinator owns (ADR 0252 §6).
+	ProfileHoldWait,
 	/// A provider saw this Run's Skill source envelopes without their integrity
 	/// pins (#2014), so a Worker that renders them pinned must not resume it.
 	PublicSkillRendering,
@@ -69,6 +71,7 @@ impl PersistedCapability {
 		Self::OutageWait,
 		Self::OutageRetryState,
 		Self::ExternalAgentAllowanceWait,
+		Self::ProfileHoldWait,
 		Self::PublicSkillRendering,
 	];
 
@@ -90,6 +93,7 @@ impl PersistedCapability {
 			Self::OutageWait => "outage_wait",
 			Self::OutageRetryState => "outage_retry_state",
 			Self::ExternalAgentAllowanceWait => "external_agent_allowance_wait",
+			Self::ProfileHoldWait => "profile_hold_wait",
 			Self::PublicSkillRendering => "public_skill_rendering",
 		}
 	}
@@ -184,6 +188,7 @@ impl RunState {
 				WaitingState::Operation { resume, .. }
 				| WaitingState::Approval { resume, .. }
 				| WaitingState::ExternalAgentAllowance { resume, .. }
+				| WaitingState::ProfileHold { resume, .. }
 				| WaitingState::Reconciliation { resume, .. } => Some(resume),
 				WaitingState::Timer {
 					resume: ResumeState::ToolCall(s),
@@ -223,6 +228,7 @@ impl StateRequirements {
 			.chain(recovery.required_capabilities())
 			.chain(matches!(state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Outage { .. })).then_some(PersistedCapability::OutageWait))
 			.chain(matches!(state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::ExternalAgentAllowance { .. })).then_some(PersistedCapability::ExternalAgentAllowanceWait))
+			.chain(matches!(state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::ProfileHold { .. })).then_some(PersistedCapability::ProfileHoldWait))
 			.chain(matches!(state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Operation { .. } | WaitingState::TaskWait { .. })).then_some(PersistedCapability::EventWait))
 			.collect();
 		Self(needed.into_iter().map(|c| c.name().to_owned()).collect())

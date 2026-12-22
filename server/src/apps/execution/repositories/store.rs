@@ -59,6 +59,11 @@ pub(crate) enum DutyTaskStart {
 	Manual(Uuid),
 }
 
+/// `context -> 'role_prompt'`: the seat prompt a parked Run pinned, if any.
+fn pinned_role_prompt() -> SimpleExpr {
+	crate::apps::execution::models::context_journal::json_field(Expr::col("context"), "role_prompt")
+}
+
 /// Only standalone database operations with no external effects use this
 /// budget. A worker step or a Queue activation has its own retry owner.
 /// The attempt has already released its transaction before jitter starts.
@@ -1859,10 +1864,10 @@ impl Store {
 			// must keep that prompt instead of replacing it with the agent's
 			// standing position (#1357).
 			let sql = Query::select()
-				.expr(Expr::cust("context->'role_prompt'"))
+				.expr(pinned_role_prompt())
 				.from(Alias::new("task_executions"))
 				.and_where(Expr::col("task_id").eq(Expr::value(id)))
-				.and_where(Expr::cust("context ? 'role_prompt'"))
+				.and_where(pinned_role_prompt().is_not_null())
 				.order_by(Alias::new("created_at"), reinhardt::query::Order::Desc)
 				.limit(1)
 				.to_string(PostgresQueryBuilder);
@@ -2106,27 +2111,48 @@ impl Store {
 				"external_agent does not satisfy task requirements".into(),
 			));
 		}
+		// Another delegation, or a dependency that has not completed, refuses the claim.
+		let delegated_elsewhere = Query::select()
+			.expr(Expr::value(1_i64))
+			.from(Alias::new("delegations"))
+			.and_where(Expr::col("task_id").eq(Expr::value(id)))
+			.and_where(
+				Expr::col("agent_id")
+					.ne(Expr::value(entry.id.clone()))
+					.or(Expr::col("agent_version").ne(Expr::value(entry.version.clone()))),
+			)
+			.to_owned();
+		let incomplete_dependency = Query::select()
+			.expr(Expr::value(1_i64))
+			.from(Alias::new("task_dependencies"))
+			.inner_join(
+				Alias::new("tasks"),
+				Expr::col((Alias::new("tasks"), Alias::new("id")))
+					.equals((Alias::new("task_dependencies"), Alias::new("dependency_id"))),
+			)
+			.and_where(
+				Expr::col((Alias::new("task_dependencies"), Alias::new("task_id")))
+					.eq(Expr::value(id)),
+			)
+			.and_where(
+				Expr::col((Alias::new("tasks"), Alias::new("status")))
+					.ne(Expr::value(TaskStatus::Completed.as_str())),
+			)
+			.to_owned();
 		let claimed: Task = aidash_server::database::query_as(
 			&Query::update()
 				.table(Alias::new("tasks"))
-				.value_expr(Alias::new("status"), Expr::cust("'CLAIMED'"))
+				.value(Alias::new("status"), TaskStatus::Claimed.as_str())
+				.value(Alias::new("owner"), owner)
 				.value_expr(
-					Alias::new("owner"),
-					SimpleExpr::CustomWithExpr(
-						"(?)".to_owned(),
-						vec![Expr::value(owner.to_owned()).into()],
-					),
+					Alias::new("revision"),
+					Expr::col("revision").add(Expr::value(1_i64)),
 				)
-				.value_expr(Alias::new("revision"), Expr::cust("revision + 1"))
-				.and_where(SimpleExpr::CustomWithExpr(
-					"(id = ? AND revision = ? AND status = 'OPEN' AND NOT EXISTS(SELECT 1 FROM delegations AS d WHERE d.task_id = tasks.id AND (d.agent_id <> ? OR d.agent_version <> ?)) AND NOT EXISTS(SELECT 1 FROM tasks AS d WHERE d.id = ANY(tasks.dependencies) AND d.status <> 'COMPLETED'))".to_owned(),
-					vec![
-						Expr::value(id).into(),
-						Expr::value(revision).into(),
-						Expr::value(entry.id.clone()).into(),
-						Expr::value(entry.version.clone()).into(),
-					],
-				))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.and_where(Expr::col("revision").eq(Expr::value(revision)))
+				.and_where(Expr::col("status").eq(Expr::value(TaskStatus::Open.as_str())))
+				.and_where(Expr::not_exists(delegated_elsewhere))
+				.and_where(Expr::not_exists(incomplete_dependency))
 				.returning_all()
 				.to_string(PostgresQueryBuilder),
 		)
@@ -2166,10 +2192,10 @@ impl Store {
 			standing.duty = duty;
 		}
 		let sql = Query::select()
-			.expr(Expr::cust("context->'role_prompt'"))
+			.expr(pinned_role_prompt())
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("task_id").eq(Expr::value(id)))
-			.and_where(Expr::cust("context ? 'role_prompt'"))
+			.and_where(pinned_role_prompt().is_not_null())
 			.order_by(Alias::new("created_at"), reinhardt::query::Order::Desc)
 			.limit(1)
 			.to_string(PostgresQueryBuilder);
@@ -5388,6 +5414,16 @@ impl Store {
 		if original.response.is_none() {
 			HumanRequestRecord::require_active_run(tx, original.run_id).await?;
 		}
+		// A person's answer to an account's hold settles the hold with it. The
+		// profile is locked before the request, as every hold change does.
+		let profile = if original.response.is_none() && actor != "system" {
+			super::external_agent_profiles::answered_profile(tx, &original).await?
+		} else {
+			None
+		};
+		if let Some(profile) = &profile {
+			super::external_agent_profiles::lock_profile(tx, profile).await?;
+		}
 		let old = HumanRequestRecord::read_in(tx, id, true)
 			.await?
 			.ok_or_else(|| Error::NotFound("human request".into()))?;
@@ -5408,15 +5444,20 @@ impl Store {
 		else {
 			return Ok(old);
 		};
-		HumanRequestRecord::record_answer(
+		let answered = HumanRequestRecord::record_answer(
 			tx,
 			id,
-			response,
+			response.clone(),
 			&actor,
 			run.is_local(self.deployment.as_str())
 				.then_some(run.thread_id),
 		)
-		.await
+		.await?;
+		if let Some(profile) = &profile {
+			super::external_agent_profiles::apply_answer(self, tx, profile, &answered, &response)
+				.await?;
+		}
+		Ok(answered)
 	}
 
 	#[allow(clippy::too_many_arguments)] // The tenancy scope joins existing parameters.

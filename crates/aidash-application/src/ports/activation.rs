@@ -68,6 +68,15 @@ pub trait SchedulingScope: Send {
 	async fn input_after(&mut self, run: Uuid, seq: i64) -> Result<bool>;
 	/// An operation has reached a terminal state or no longer exists for this Run.
 	async fn operation_finished(&mut self, run: Uuid, operation: Uuid) -> Result<bool>;
+	/// Whether the Run's subscription to this hold generation is resolved and its
+	/// resolution not yet consumed. A subscription that no longer exists counts as
+	/// resolved, so the worker can settle a Run whose hold is gone.
+	async fn profile_hold_resolved(
+		&mut self,
+		run: Uuid,
+		hold_id: Uuid,
+		hold_generation: u64,
+	) -> Result<bool>;
 	/// First undelivered thread event's coalesced wake time.
 	async fn thread_event_after(&mut self, run: Uuid, cursor: i64)
 	-> Result<Option<DateTime<Utc>>>;

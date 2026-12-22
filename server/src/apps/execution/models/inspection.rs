@@ -57,7 +57,7 @@ impl Run {
 	) -> Result<Option<aidash_domain::external_agent::ExternalAgentSnapshot>> {
 		let (sql, values) = Query::select()
 			.expr_as(
-				Expr::cust("context->'external_agent_seat'"),
+				super::context_journal::json_field(Expr::col("context"), "external_agent_seat"),
 				Alias::new("seat"),
 			)
 			.from(Alias::new(Self::table_name()))
@@ -85,10 +85,8 @@ impl Run {
 	) -> Result<bool> {
 		let (sql, values) = Query::select()
 			.expr_as(
-				Expr::cust(
-					"COALESCE(jsonb_typeof(context->'external_agent_seat') = 'object', FALSE)",
-				),
-				Alias::new("is_ext"),
+				super::context_journal::json_field(Expr::col("context"), "external_agent_seat"),
+				Alias::new("seat"),
 			)
 			.from(Alias::new(Self::table_name()))
 			.and_where(Expr::col("id").eq(Expr::value(id)))
@@ -99,7 +97,9 @@ impl Run {
 		else {
 			return Ok(false);
 		};
-		Ok(row.try_get::<bool>("is_ext").unwrap_or(false))
+		Ok(row
+			.try_get::<Option<serde_json::Value>>("seat")?
+			.is_some_and(|seat| seat.is_object()))
 	}
 
 	/// Look up an admitted Run's immutable `context -> 'binding_snapshot'` in

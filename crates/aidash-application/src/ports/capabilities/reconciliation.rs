@@ -69,6 +69,28 @@ pub trait OperationReconciliationRepository: Send + Sync {
 		Err(crate::Error::Forbidden)
 	}
 }
+/// Whether an Operation drives the account's sign-in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignInStart {
+	Own,
+	/// Another job is signing in to the same account.
+	Busy,
+	/// The credentials are newer than the ones that were refused.
+	Renewed,
+}
+
+/// How a sign-in job ended. Only `Declined` is a person's refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignInEnd {
+	SignedIn,
+	Declined,
+	/// Nobody completed it in time, or the job failed.
+	Expired,
+	/// The Operation that drove it was cancelled. Someone else must take over.
+	Abandoned,
+}
+
 #[async_trait]
 pub trait OperationReconciliationScope: Send {
 	fn limits(&self) -> Limits;
@@ -109,20 +131,27 @@ pub trait OperationReconciliationScope: Send {
 	) -> Result<Uuid> {
 		Err(crate::Error::Forbidden)
 	}
-	async fn close_external_agent_sign_in(&mut self, _request: Uuid, _done: bool) -> Result<()> {
-		Err(crate::Error::Forbidden)
-	}
+	/// Claim the account's one sign-in for `job`. A sign-in that another job
+	/// already drives serves this Operation too, so only its owner asks a person.
+	async fn external_agent_begin_sign_in(
+		&mut self,
+		job: Uuid,
+		harness: aidash_domain::external_agent::Harness,
+		observed_generation: u64,
+	) -> Result<SignInStart>;
+	/// Record how the sign-in `job` ended, and settle everyone who waits for it.
+	async fn external_agent_sign_in_ended(
+		&mut self,
+		job: Uuid,
+		request: Option<Uuid>,
+		harness: aidash_domain::external_agent::Harness,
+		end: SignInEnd,
+	) -> Result<()>;
 	/// The Run's person's current credential generation for `harness`.
 	async fn external_agent_credential_generation(
 		&mut self,
 		harness: aidash_domain::external_agent::Harness,
 	) -> Result<u64>;
-	/// Record that a sign-in job renewed the credentials for `harness`, so
-	/// failures of jobs that started before it no longer ask for a sign-in.
-	async fn external_agent_signed_in(
-		&mut self,
-		harness: aidash_domain::external_agent::Harness,
-	) -> Result<()>;
 	async fn external_agent_sign_in_declined(&mut self, _request: Uuid) -> Result<bool> {
 		Ok(false)
 	}

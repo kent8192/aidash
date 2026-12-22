@@ -1571,5 +1571,8 @@ old keys. Roll the binaries back before dropping the function.
 `0322_merge_provider_usage`) creates `external_agent_profiles`,
 `external_agent_profile_waits`, and `external_agent_aimd_signals` with Tenant
 foreign keys, check constraints, lookup indexes, and forced Tenant RLS policies
-in SQL assets (ADR 0252). `execution/0324_external_agent_profile_holds_state`
+in SQL assets (ADR 0252). `external_agent_profiles.due_at` says when a hold must be
+looked at again and has a partial index, so the sweep reads only due accounts;
+`external_agent_aimd_signals.retry_after_until` says until when a throttled harness
+asked to wait. `execution/0324_external_agent_profile_holds_state`
 records the matching ORM state.

@@ -3532,6 +3532,55 @@ pub(crate) async fn fail_item_in_tx(
 	} else {
 		None
 	};
+	after_item_failed_in_tx(
+		store,
+		tx,
+		state,
+		root_thread_id,
+		queue_name,
+		item_id,
+		reason,
+		FailedItem {
+			wave: wave_id,
+			waiter: waiter_name,
+			task: item_task_id,
+			decision,
+			held_before,
+		},
+	)
+	.await
+}
+
+/// What a failed item looked like before its failure was journaled, and what the
+/// Journal decided about it.
+struct FailedItem {
+	wave: String,
+	waiter: Option<String>,
+	task: Option<Uuid>,
+	decision: Option<SettleDecision>,
+	held_before: BTreeSet<String>,
+}
+
+/// Tell everyone who waits for a failed item: its asker, the Conductor, the wave
+/// and the Card. The Journal already records the failure.
+#[allow(clippy::too_many_arguments)]
+async fn after_item_failed_in_tx(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	state: &mut Saved,
+	root_thread_id: Uuid,
+	queue_name: &str,
+	item_id: &str,
+	reason: &str,
+	failed: FailedItem,
+) -> Result<()> {
+	let FailedItem {
+		wave: wave_id,
+		waiter: waiter_name,
+		task: item_task_id,
+		decision,
+		held_before,
+	} = failed;
 	if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
 		queue_rt.update_progress(item_id, |prog| {
 			prog.open_requests.clear();
@@ -5531,6 +5580,22 @@ fn classify_outcome(completion: &Completion) -> ItemOutcome {
 	}
 }
 
+/// Lock order: Card, Run, profile, wait rows. A hold's outcome is told to the
+/// Conductor in the same transaction, so its Run is locked before the others.
+async fn lock_conductor_run(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	state: &Saved,
+) -> Result<()> {
+	let Some(conductor) = state.runtime.conductor else {
+		return Ok(());
+	};
+	match crate::apps::execution::models::HumanRequest::require_active_run(tx, conductor).await {
+		// An ended Conductor needs no lock: nothing is told to it.
+		Ok(()) | Err(Error::Conflict(_)) => Ok(()),
+		Err(error) => Err(error),
+	}
+}
+
 /// Register a Work Queue item/participant wait with the Profile Coordinator
 /// and append a non-destructive `JournalChange::ProfileHoldOpened` under the
 /// caller's Card lock without cancelling healthy sibling Participants (ADR 0252).
@@ -5548,7 +5613,6 @@ async fn open_acp_profile_hold_in_tx(
 	item_id: &str,
 	participant: Option<&str>,
 	run_id: Option<Uuid>,
-	fallback_run_id: Uuid,
 	outcome: &ItemOutcome,
 ) -> Result<Option<aidash_domain::topology::work_queue::ProfileHoldRecord>> {
 	use external_agent_profiles::{
@@ -5558,6 +5622,8 @@ async fn open_acp_profile_hold_in_tx(
 	if state.stream.is_none() {
 		return Err(Error::Internal("Missing Subnode stream".into()));
 	}
+	lock_conductor_run(&mut **tx, state).await?;
+	let run_id = run_id.or(state.runtime.conductor);
 	let attempt = item_attempt(state, queue_name, item_id);
 	let target = WaitSubscriptionTarget {
 		run_id,
@@ -5567,48 +5633,28 @@ async fn open_acp_profile_hold_in_tx(
 		attempt: Some(attempt),
 		participant: participant.map(str::to_owned),
 	};
-	let (hold, is_new_hold) = match outcome {
+	let external_agent_profiles::HoldJoin {
+		hold,
+		is_new_hold,
+		subscription,
+	} = match outcome {
 		ItemOutcome::AcpSignInRequired {
 			profile,
 			credential_generation,
-		} => match open_or_join_sign_in(
-			&mut **tx,
-			profile,
-			*credential_generation,
-			None,
-			None,
-			target,
-		)
-		.await?
-		{
+		} => match open_or_join_sign_in(&mut **tx, profile, *credential_generation, target).await? {
 			SignInHoldJoin::StaleGeneration { .. } => return Ok(None),
-			SignInHoldJoin::Opened { hold, is_new_hold } => (hold, is_new_hold),
+			SignInHoldJoin::Opened(joined) => joined,
 		},
 		ItemOutcome::AcpApiKeyRequired {
-			profile,
-			secret_name,
-			reason,
-		} => {
-			let joined =
-				open_or_join_api_key_hold(&mut **tx, profile, secret_name, reason, None, target)
-					.await?;
-			(joined.hold, joined.is_new_hold)
-		}
+			profile, reason, ..
+		} => open_or_join_api_key_hold(&mut **tx, profile, reason, target).await?,
 		ItemOutcome::AcpAllowanceExhausted {
 			profile,
 			resets_at,
 			reason,
 		} => {
-			let joined = open_or_join_allowance_outage(
-				&mut **tx,
-				profile,
-				*resets_at,
-				reason,
-				run_id.unwrap_or(fallback_run_id),
-				target,
-			)
-			.await?;
-			(joined.hold, joined.is_new_hold)
+			open_or_join_allowance_outage(&mut **tx, profile, *resets_at, reason, run_id, target)
+				.await?
 		}
 		_ => return Ok(None),
 	};
@@ -5624,7 +5670,7 @@ async fn open_acp_profile_hold_in_tx(
 				participant: participant.map(str::to_owned),
 			},
 			format!(
-				"profile-hold-opened:{}:{}:{queue_name}:{item_id}:a{attempt}:{}",
+				"profile-hold-opened:{}:{}:{queue_name}:{item_id}:a{attempt}:{}:{subscription}",
 				hold.hold_id,
 				hold.hold_generation,
 				participant.unwrap_or("item")
@@ -5653,6 +5699,14 @@ async fn open_acp_profile_hold_in_tx(
 			.await?;
 	}
 	Ok(Some(hold))
+}
+
+/// The account signed in again while the item ran, so no hold opens and nobody
+/// would wake the item. It is retried like any other unsent work.
+fn credentials_renewed() -> ItemOutcome {
+	ItemOutcome::TransientFailure {
+		error: "The External Agent account signed in again; retrying the item.".into(),
+	}
 }
 
 /// Before the worker fences its final answer, return an omitted loop decision
@@ -6128,7 +6182,6 @@ async fn settle_in_tx_inner(
 							&item_id,
 							Some(&participant_name),
 							participant_run,
-							task.id,
 							&acp,
 						)
 						.await?;
@@ -6647,7 +6700,7 @@ async fn settle_in_tx_inner(
 	}
 
 	// Case B: The Item Task (`child_task_id`) itself completed or failed (via Judge/Fold/Cancel).
-	let outcome = classify_outcome(completion);
+	let mut outcome = classify_outcome(completion);
 	state.runtime.last_change_at = Some(chrono::Utc::now());
 
 	// Legacy fallback if this Item had no `ItemExecution` record yet.
@@ -6678,7 +6731,7 @@ async fn settle_in_tx_inner(
 				| ItemOutcome::AcpApiKeyRequired { .. }
 				| ItemOutcome::AcpAllowanceExhausted { .. }
 		) {
-			let _ = open_acp_profile_hold_in_tx(
+			let opened = open_acp_profile_hold_in_tx(
 				store,
 				tx,
 				&mut state,
@@ -6687,13 +6740,15 @@ async fn settle_in_tx_inner(
 				&item_id,
 				None,
 				None,
-				task.id,
 				&outcome,
 			)
 			.await?;
-			persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
-			waits::clear(tx, task.id).await?;
-			return Ok(());
+			if opened.is_some() {
+				persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
+				waits::clear(tx, task.id).await?;
+				return Ok(());
+			}
+			outcome = credentials_renewed();
 		}
 		let prior_hold = state.state.queues[&queue_name].state.sign_in_hold.clone();
 		let prior_trips = state.state.queues[&queue_name].state.circuit_breaker.trips;
@@ -6988,7 +7043,7 @@ async fn settle_in_tx_inner(
 				| ItemOutcome::AcpApiKeyRequired { .. }
 				| ItemOutcome::AcpAllowanceExhausted { .. }
 		) {
-			let _ = open_acp_profile_hold_in_tx(
+			let opened = open_acp_profile_hold_in_tx(
 				store,
 				tx,
 				&mut state,
@@ -6997,13 +7052,15 @@ async fn settle_in_tx_inner(
 				&item_id,
 				None,
 				None,
-				task.id,
 				&outcome,
 			)
 			.await?;
-			persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
-			waits::clear(tx, task.id).await?;
-			return Ok(());
+			if opened.is_some() {
+				persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
+				waits::clear(tx, task.id).await?;
+				return Ok(());
+			}
+			outcome = credentials_renewed();
 		}
 		let decision = {
 			let prior_hold = state.state.queues[&queue_name].state.sign_in_hold.clone();
@@ -8069,102 +8126,63 @@ fn emit_scale_change(queue: &str, change: ScalingChange) {
 	.increment(1);
 }
 
-/// Expire overdue sign-in holds and drain `ready` durable wait obligations
-/// through the Card Writer (acquiring Card locks only here, never inside
-/// Profile Coordinator mutations; ADR 0252 §6).
+/// Move every due profile hold on, then hand its outcomes to the waiting Cards.
+/// Card locks are taken only here, never inside a Profile Coordinator change
+/// (ADR 0252 §6). A Run of its own is activated by the change that wakes it.
 pub(crate) async fn drain_external_agent_profile_wakes(
 	f: &Federation,
 	now: DateTime<Utc>,
 ) -> Result<()> {
 	use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 	const PAGE: u64 = 64;
-	let _pass = sweep::Pass::start("external_agent_profile_wakes");
+	const PASS: &str = "external_agent_profile_wakes";
+	let _pass = sweep::Pass::start(PASS);
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::WorkQueueEvaluation);
-
-	let active_tenants = {
-		let mut tx = f.store.pool.begin(&scope).await?;
-		let tenants = external_agent_profiles::active_tenants_for_sweep(tx.as_mut(), PAGE).await?;
-		tx.commit().await?;
-		tenants
-	};
-	for tenant in active_tenants {
-		let tenant_scope = TenancyScope::tenant(&tenant)?;
-		let mut tx = f.store.pool.begin(&tenant_scope).await?;
-		let _ =
-			external_agent_profiles::expire_stale_sign_in_holds(tx.as_mut(), &tenant, now).await?;
-		let _ = external_agent_profiles::resolve_due_allowance_outages(tx.as_mut(), &tenant, now)
-			.await?;
-		tx.commit().await?;
-	}
-
-	let ready_cards = {
-		let mut tx = f.store.pool.begin(&scope).await?;
-		let cards = external_agent_profiles::list_ready_cards(tx.as_mut(), PAGE).await?;
-		tx.commit().await?;
-		cards
-	};
-	for (tenant, card_thread_id) in ready_cards {
-		let result = Box::pin(drain_card_profile_wakes(f, &tenant, card_thread_id, now)).await;
-		sweep::record("external_agent_profile_wakes", card_thread_id, &result);
+	// One profile or Card that fails must not keep the others waiting.
+	let report = |id: Uuid, result: Result<()>| {
+		sweep::record(PASS, id, &result);
 		match result {
 			Ok(()) => {}
 			Err(error) if error.is_transient_database() => {
-				tracing::debug!(card = %card_thread_id, %error, "External Agent profile wake skipped this tick");
+				tracing::debug!(%id, %error, "External Agent profile wake skipped this tick");
 			}
-			Err(error) => {
-				tracing::warn!(card = %card_thread_id, %error, "External Agent profile wake failed");
-			}
+			Err(error) => tracing::warn!(%id, %error, "External Agent profile wake failed"),
+		}
+	};
+
+	let mut after = None;
+	loop {
+		let mut tx = f.store.pool.begin(&scope).await?;
+		let due = external_agent_profiles::due_profiles(tx.as_mut(), now, after, PAGE).await?;
+		tx.commit().await?;
+		let Some((due_at, id, _)) = due.last() else {
+			break;
+		};
+		after = Some((*due_at, *id));
+		for (_, id, tenant) in due {
+			report(
+				id,
+				external_agent_profiles::tick(&f.store, &tenant, id, now).await,
+			);
 		}
 	}
 
-	let standalone_tenants = {
+	let mut after = None;
+	loop {
 		let mut tx = f.store.pool.begin(&scope).await?;
-		let tenants =
-			external_agent_profiles::list_ready_standalone_tenants(tx.as_mut(), PAGE).await?;
+		let cards =
+			external_agent_profiles::list_ready_cards(tx.as_mut(), after.as_ref(), PAGE).await?;
 		tx.commit().await?;
-		tenants
-	};
-	for tenant in standalone_tenants {
-		let tenant_scope = TenancyScope::tenant(&tenant)?;
-		let mut tx = f.store.pool.begin(&tenant_scope).await?;
-		let waits =
-			external_agent_profiles::ready_standalone_waits(tx.as_mut(), &tenant, PAGE as usize)
-				.await?;
-		let mut delivered = Vec::with_capacity(waits.len());
-		for wait in waits {
-			if let Some(run_id) = wait.run_id {
-				let thread_id: Option<Uuid> = native::query_scalar(
-					&Query::select()
-						.column(Alias::new("thread_id"))
-						.from(Alias::new("task_executions"))
-						.and_where(Expr::col("tenant").eq(Expr::value(tenant.clone())))
-						.and_where(Expr::col("id").eq(Expr::value(run_id)))
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_optional(&mut *tx)
-				.await?;
-				if let Some(thread_id) = thread_id {
-					f.store
-						.event(
-							&mut tx,
-							Some(thread_id),
-							"external_agent.profile_hold_resolved",
-							json!({
-								"run_id": run_id,
-								"hold_id": wait.hold_id,
-								"hold_generation": wait.hold_generation,
-								"hold_kind": wait.hold_kind,
-								"resolution": wait.resolution.as_ref().map(|r| &r.0),
-							}),
-						)
-						.await?;
-				}
-			}
-			delivered.push(wait.id);
+		let Some(last) = cards.last() else {
+			break;
+		};
+		after = Some(last.clone());
+		for (tenant, card) in cards {
+			report(
+				card,
+				Box::pin(drain_card_profile_wakes(f, &tenant, card, now)).await,
+			);
 		}
-		external_agent_profiles::mark_waits_delivered(tx.as_mut(), &tenant, &delivered, now)
-			.await?;
-		tx.commit().await?;
 	}
 	Ok(())
 }
@@ -8242,6 +8260,7 @@ async fn drain_card_profile_wakes(
 			let Some(mut state) = super::saved(&mut access, root_thread_id).await? else {
 				return Ok(());
 			};
+			lock_conductor_run(&mut **access.tx, &state).await?;
 			let waits = external_agent_profiles::ready_waits_for_card(
 				&mut **access.tx,
 				tenant,
@@ -8275,10 +8294,37 @@ async fn drain_card_profile_wakes(
 					continue;
 				};
 				let hold_generation = u64::try_from(wait.hold_generation.max(1)).unwrap_or(1);
-				let released = matches!(resolution, ProfileHoldResolution::Released { .. });
+				let released = matches!(
+					resolution,
+					ProfileHoldResolution::Released { .. } | ProfileHoldResolution::Trial { .. }
+				);
+				let declined = match &resolution {
+					ProfileHoldResolution::Declined { reason } => Some(reason.clone()),
+					_ => None,
+				};
+				let held_before = held_items(&state, &queue_name);
+				let prior_trips = state
+					.state
+					.queues
+					.get(&queue_name)
+					.map_or(0, |q| q.state.circuit_breaker.trips);
+				let refused: Vec<String> = declined
+					.iter()
+					.flat_map(|_| state.state.queues.get(&queue_name))
+					.flat_map(|q| q.state.items.values())
+					.filter(|item| {
+						!item.status.is_terminal() && item.held_by_hold_ids.contains(&wait.hold_id)
+					})
+					.map(|item| item.item_id.clone())
+					.collect();
+				// An item that tried and was refused subscribes again under the same
+				// hold, so the key names the subscription and what happened to it.
 				let key = format!(
-					"profile-hold-resolved:{}:{hold_generation}:{}",
-					wait.hold_id, wait.id
+					"profile-hold-resolved:{}:{hold_generation}:{}:{}:{}",
+					wait.hold_id,
+					wait.id,
+					wait.created_at.timestamp_micros(),
+					wait.status
 				);
 				// A decline ends the item's live work, so its effects must run here.
 				let (event, _) = state
@@ -8320,11 +8366,56 @@ async fn drain_card_profile_wakes(
 						if released {
 							dispatch = true;
 						}
-						let _ = sync_queue(&mut state, &queue_name);
+						sync_queue(&mut state, &queue_name)?;
+						if let Some(reason) = declined {
+							let mut finished_waves = BTreeSet::new();
+							for item in refused {
+								let queue = &state.runtime.queues[&queue_name];
+								let Some(row) = queue
+									.state
+									.items
+									.get(&item)
+									.filter(|row| row.status == QueueItemStatus::Failed)
+								else {
+									continue;
+								};
+								let mut decision = settlement_effects(
+									&queue.state,
+									&item,
+									&JournalOutcome::Failed(reason.clone()),
+									queue.state.sign_in_hold.as_ref(),
+									prior_trips,
+								);
+								// One decline can end several items of a wave at once.
+								if !finished_waves.insert(row.wave.clone()) {
+									decision.wave_completed = None;
+								}
+								let failed = FailedItem {
+									wave: row.wave.clone(),
+									waiter: wave_waiter(&state, &queue_name, &row.wave),
+									task: row.child_task_id,
+									decision: Some(decision),
+									held_before: held_before.clone(),
+								};
+								after_item_failed_in_tx(
+									&f.store,
+									access.tx.native_mut(),
+									&mut state,
+									root_thread_id,
+									&queue_name,
+									&item,
+									&reason,
+									failed,
+								)
+								.await?;
+							}
+						}
 					}
 				}
 			}
 			if changed {
+				maybe_finish_card_in_tx(&f.store, access.tx.native_mut(), root_thread_id, &mut state)
+					.await?;
 				persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
 			}
 			external_agent_profiles::mark_waits_delivered(

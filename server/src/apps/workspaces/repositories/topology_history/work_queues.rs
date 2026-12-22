@@ -7,9 +7,10 @@ use crate::{
 };
 use aidash_domain::{
 	Event, Message, RunMetadata, Task,
+	external_agent::ProfileHoldKind,
 	topology::work_queue::{
-		AcpItemMetadata, ManifestEntry, QueueEvent, QueueItemStatus, QueueParticipant,
-		SharedOutageHold, SignInHold, WorkQueueSummary, delivery::DeliveryView,
+		AcpItemMetadata, ManifestEntry, ProfileHoldRecord, QueueEvent, QueueItemStatus,
+		QueueParticipant, SharedOutageHold, SignInHold, WorkQueueSummary, delivery::DeliveryView,
 	},
 };
 use chrono::{DateTime, Utc};
@@ -302,6 +303,10 @@ struct QueueDelta {
 	sign_in_hold: Option<FieldChange<SignInHold>>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	outage_hold: Option<FieldChange<SharedOutageHold>>,
+	/// The whole list, whenever it changes. Events from before it was recorded
+	/// have none.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	profile_holds: Option<FieldChange<Vec<ProfileHoldRecord>>>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	counts_override: Option<FieldChange<QueueCounts>>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -319,6 +324,7 @@ impl QueueDelta {
 			&& self.circuit_broken.is_none()
 			&& self.sign_in_hold.is_none()
 			&& self.outage_hold.is_none()
+			&& self.profile_holds.is_none()
 			&& self.counts_override.is_none()
 			&& self.items.is_empty()
 			&& self.removed_items.is_empty()
@@ -440,6 +446,10 @@ impl RecordedItem {
 	}
 }
 
+fn recorded_holds(queue: &WorkQueueSummary) -> Option<&Vec<ProfileHoldRecord>> {
+	Some(&queue.profile_holds).filter(|holds| !holds.is_empty())
+}
+
 #[derive(Clone, Debug, Default)]
 struct RecordedQueue {
 	queue: String,
@@ -450,6 +460,7 @@ struct RecordedQueue {
 	circuit_broken: bool,
 	sign_in_hold: Option<SignInHold>,
 	outage_hold: Option<SharedOutageHold>,
+	profile_holds: Option<Vec<ProfileHoldRecord>>,
 	counts_override: Option<QueueCounts>,
 	items: BTreeMap<String, RecordedItem>,
 }
@@ -479,6 +490,9 @@ impl RecordedQueue {
 		}
 		if let Some(change) = &delta.outage_hold {
 			change.apply(&mut self.outage_hold);
+		}
+		if let Some(change) = &delta.profile_holds {
+			change.apply(&mut self.profile_holds);
 		}
 		if let Some(change) = &delta.counts_override {
 			change.apply(&mut self.counts_override);
@@ -901,6 +915,22 @@ fn summarize_ledger_event(event: &mut QueueLedgerEvent) {
 		} else if matches!(q.sign_in_hold, Some(FieldChange::Clear)) {
 			details.push("sign-in resumed".to_owned());
 		}
+		match &q.profile_holds {
+			Some(FieldChange::Set(holds)) => {
+				for hold in holds {
+					let waits_for = match hold.kind {
+						ProfileHoldKind::SignIn => "Sign-in required",
+						ProfileHoldKind::ApiKey => "API key required",
+						ProfileHoldKind::AllowanceOutage => "Allowance used up",
+					};
+					let harness = hold.profile.harness.as_str();
+					details.push(format!("{} ({harness})", waits_for.to_lowercase()));
+					reasons.insert(format!("{waits_for} for {harness}"));
+				}
+			}
+			Some(FieldChange::Clear) => details.push("profile holds released".to_owned()),
+			None => {}
+		}
 		if q.current_concurrency.is_some() || q.max_concurrency.is_some() {
 			let cur = q
 				.current_concurrency
@@ -1135,6 +1165,7 @@ pub(crate) async fn record_queues(
 				circuit_broken: next_q.circuit_broken.then_some(true),
 				sign_in_hold: FieldChange::diff(None, next_q.sign_in_hold.as_ref()),
 				outage_hold: FieldChange::diff(None, next_q.outage_hold.as_ref()),
+				profile_holds: FieldChange::diff(None, recorded_holds(next_q)),
 				counts_override: FieldChange::diff(None, next_override.as_ref()),
 				items: item_deltas,
 				removed_items,
@@ -1162,6 +1193,10 @@ pub(crate) async fn record_queues(
 				outage_hold: FieldChange::diff(
 					prev.outage_hold.as_ref(),
 					next_q.outage_hold.as_ref(),
+				),
+				profile_holds: FieldChange::diff(
+					prev.profile_holds.as_ref(),
+					recorded_holds(next_q),
 				),
 				counts_override: FieldChange::diff(
 					prev.counts_override.as_ref(),
@@ -2432,7 +2467,7 @@ pub(super) async fn reconstruct_at(
 			breaker_hold: None,
 			sign_in_hold: recorded_q.sign_in_hold,
 			outage_hold: recorded_q.outage_hold,
-			profile_holds: Vec::new(),
+			profile_holds: recorded_q.profile_holds.unwrap_or_default(),
 			items,
 		});
 	}
@@ -2605,6 +2640,66 @@ mod tests {
 			&mut new_topologies,
 		);
 		assert!(d2_unchanged.is_empty());
+	}
+
+	#[test]
+	fn profile_holds_replay_as_they_were_and_old_events_have_none() {
+		let hold = |kind, generation| ProfileHoldRecord {
+			hold_id: Uuid::from_u128(u128::from(generation)),
+			profile: aidash_domain::external_agent::AcpProfileKey::new(
+				"acme",
+				"alice",
+				aidash_domain::external_agent::Harness::ClaudeCode,
+			)
+			.unwrap(),
+			kind,
+			hold_generation: generation,
+			credential_generation: 1,
+			reason: "sign in".into(),
+			resets_at: None,
+			expired: false,
+		};
+		let both = vec![
+			hold(ProfileHoldKind::SignIn, 1),
+			hold(ProfileHoldKind::AllowanceOutage, 2),
+		];
+		let one = vec![both[1].clone()];
+		let mut state = LedgerState::default();
+		let mut step = |holds: Option<&Vec<ProfileHoldRecord>>| {
+			let before = state
+				.queues
+				.get("ocr")
+				.and_then(|queue| queue.profile_holds.clone());
+			let mut event = QueueLedgerEvent {
+				queues: vec![QueueDelta {
+					queue: "ocr".into(),
+					profile_holds: FieldChange::diff(before.as_ref(), holds),
+					..QueueDelta::default()
+				}],
+				..QueueLedgerEvent::default()
+			};
+			summarize_ledger_event(&mut event);
+			// What was stored is what replays.
+			let stored: QueueLedgerEvent =
+				serde_json::from_value(serde_json::to_value(&event).unwrap()).unwrap();
+			state.apply(&stored, true);
+			(event.summary, state.queues["ocr"].profile_holds.clone())
+		};
+		let (summary, replayed) = step(Some(&both));
+		assert_eq!(replayed.as_ref(), Some(&both));
+		assert!(summary.contains("sign-in required"), "{summary}");
+		assert!(summary.contains("allowance used up"), "{summary}");
+		// One release leaves the other hold.
+		assert_eq!(step(Some(&one)).1, Some(one));
+		assert_eq!(step(None).1, None);
+
+		let old: QueueLedgerEvent = serde_json::from_value(
+			json!({"summary": "", "queues": [{"queue": "old", "circuit_broken": true}]}),
+		)
+		.unwrap();
+		let mut state = LedgerState::default();
+		state.apply(&old, true);
+		assert_eq!(state.queues["old"].profile_holds, None);
 	}
 
 	#[test]

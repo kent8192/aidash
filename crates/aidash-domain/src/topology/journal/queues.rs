@@ -788,7 +788,7 @@ impl State {
 					.filter(|open| *open != hold.hold_id);
 				let changed = q.state.open_profile_hold(hold.clone(), item.as_deref());
 				if changed && let Some(old) = superseded {
-					q.update_hold_waiters(old, |seat| {
+					q.update_hold_waiters(old, None, |seat| {
 						seat.held_by_hold_id = Some(hold.hold_id);
 						seat.wait_reason = Some(hold.reason.clone());
 					});
@@ -810,7 +810,7 @@ impl State {
 						&& !p.status.is_terminal()
 					{
 						p.held_by_hold_id = Some(hold.hold_id);
-						q.update_hold_waiters(hold.hold_id, |seat| {
+						q.update_hold_waiters(hold.hold_id, None, |seat| {
 							seat.status = execution::ItemParticipantStatus::Waiting;
 							seat.wait_reason = Some(hold.reason.clone());
 						});
@@ -823,6 +823,8 @@ impl State {
 				profile,
 				kind,
 				resolution,
+				item,
+				attempt,
 				..
 			} => {
 				if q.state.profile_holds.iter().any(|h| {
@@ -832,6 +834,26 @@ impl State {
 				}) {
 					return Err(Refusal::StaleHolder);
 				}
+				if matches!(resolution, ProfileHoldResolution::Trial { .. }) {
+					let item_id = item.as_deref().ok_or(Refusal::UnknownItem)?;
+					let row = q.state.items.get(item_id).ok_or(Refusal::UnknownItem)?;
+					if attempt.is_some_and(|att| row.attempts != att) {
+						return Err(Refusal::StaleHolder);
+					}
+					if q.state
+						.try_profile_hold(*hold_id, *hold_generation, item_id)
+					{
+						q.update_hold_waiters(*hold_id, Some(item_id), |seat| {
+							seat.status = execution::ItemParticipantStatus::RetryPending;
+							seat.wait_reason = None;
+							seat.held_by_hold_id = None;
+						});
+						if let Some(exec) = q.executions.get_mut(item_id) {
+							exec.last_error = None;
+						}
+					}
+					return Ok((vec![], vec![]));
+				}
 				let effect = q
 					.state
 					.resolve_profile_hold(*hold_id, *hold_generation, resolution);
@@ -840,7 +862,7 @@ impl State {
 				}
 				match resolution {
 					ProfileHoldResolution::Released { .. } => {
-						q.update_hold_waiters(*hold_id, |seat| {
+						q.update_hold_waiters(*hold_id, None, |seat| {
 							seat.status = execution::ItemParticipantStatus::RetryPending;
 							seat.wait_reason = None;
 							seat.held_by_hold_id = None;
@@ -854,7 +876,7 @@ impl State {
 						}
 					}
 					ProfileHoldResolution::Expired { reason } => {
-						q.update_hold_waiters(*hold_id, |seat| {
+						q.update_hold_waiters(*hold_id, None, |seat| {
 							seat.wait_reason = Some(reason.clone());
 						});
 						for id in &effect.expired_items {
@@ -879,6 +901,8 @@ impl State {
 						}
 						return Ok((vec![], effects));
 					}
+					// Handled above: it names one item and keeps the hold.
+					ProfileHoldResolution::Trial { .. } => {}
 				}
 			}
 			BreakerResumed { by, .. } => {
@@ -1060,9 +1084,13 @@ impl Queue {
 	fn update_hold_waiters(
 		&mut self,
 		hold_id: Uuid,
+		only: Option<&str>,
 		mut update: impl FnMut(&mut AttemptParticipant),
 	) {
 		for (item, attempts) in &mut self.attempts {
+			if only.is_some_and(|only| only != item) {
+				continue;
+			}
 			let Some(attempt) = self
 				.state
 				.items

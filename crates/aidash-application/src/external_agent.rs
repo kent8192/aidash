@@ -43,7 +43,7 @@ mod jobs;
 pub mod observations;
 pub use jobs::files::{
 	MaterialPartPlan, finish_part as finish_material_part, prepare_part as prepare_material_part,
-	resolve as resolve_material,
+	resolve as resolve_material, scratch_material,
 };
 pub use jobs::{
 	Continuation, DirectSeatAdmission, ExternalAgentGateway, ResolvedMaterial, TransferFile, admit,
