@@ -433,6 +433,15 @@ pub struct TaintWaiver {
 }
 
 impl TaintTarget {
+	/// The consumer that is held.
+	fn consumer(&self) -> &str {
+		match self {
+			Self::Task { task_id } => task_id,
+			Self::ParentCompletion { parent_task_id } => parent_task_id,
+			Self::DeliverableReuse { consumer_task_id } => consumer_task_id,
+		}
+	}
+
 	/// Each kind of target is held at one operation only.
 	fn takes(&self, operation: WaiverOperation) -> bool {
 		matches!(
@@ -456,6 +465,17 @@ impl TaintWaiver {
 			&& self.target == other.target
 			&& self.operation == other.operation
 			&& self.pinned_input == other.pinned_input
+	}
+}
+
+/// The inputs one piece of work rests on, each with the consumers whose waiver
+/// accepts a taint of it. See [`LineageGraph::work_inputs`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkInputs(BTreeMap<DeliverableId, BTreeSet<String>>);
+
+impl WorkInputs {
+	pub fn ids(&self) -> BTreeSet<DeliverableId> {
+		self.0.keys().copied().collect()
 	}
 }
 
@@ -941,20 +961,9 @@ impl LineageGraph {
 	) -> TaintEvaluation {
 		let mut unresolved: BTreeMap<TaintId, TaintRecord> = BTreeMap::new();
 		for &pinned in pinned_inputs {
-			let ancestors = self.upstream_closure(pinned);
-			for record in self.taints.values() {
-				if ancestors.contains(&record.deliverable_id) {
-					let is_waived = self.waivers.iter().any(|waiver| {
-						waiver.taint_id == record.taint_id
-							&& &waiver.target == target
-							&& waiver.operation == operation
-							&& waiver.pinned_input == pinned
-					});
-					if !is_waived {
-						unresolved.insert(record.taint_id, record.clone());
-					}
-				}
-			}
+			self.collect_unresolved(pinned, operation, &mut unresolved, |waived| {
+				waived == target
+			});
 		}
 		if unresolved.is_empty() {
 			TaintEvaluation::Clear
@@ -963,6 +972,66 @@ impl LineageGraph {
 				unresolved_taints: unresolved.into_values().collect(),
 			}
 		}
+	}
+
+	/// The taints that reach `pinned` and that no waiver for `operation` accepts
+	/// for this input and a target that `covers` it.
+	fn collect_unresolved(
+		&self,
+		pinned: DeliverableId,
+		operation: WaiverOperation,
+		unresolved: &mut BTreeMap<TaintId, TaintRecord>,
+		covers: impl Fn(&TaintTarget) -> bool,
+	) {
+		if self.taints.is_empty() {
+			return;
+		}
+		let ancestors = self.upstream_closure(pinned);
+		for record in self.taints.values() {
+			let waived = || {
+				self.waivers.iter().any(|waiver| {
+					waiver.taint_id == record.taint_id
+						&& waiver.operation == operation
+						&& waiver.pinned_input == pinned
+						&& covers(&waiver.target)
+				})
+			};
+			if ancestors.contains(&record.deliverable_id) && !waived() {
+				unresolved.insert(record.taint_id, record.clone());
+			}
+		}
+	}
+
+	/// What a piece of work rests on. `consumers` are the names it takes inputs
+	/// under, itself first and then the wider work it is part of, such as a Work
+	/// Queue item and the Task Plan entry of its team. A waiver for the wider work
+	/// covers all of its parts. One for a part covers only that part, also for an
+	/// input that came from the wider work.
+	pub fn work_inputs(&self, consumers: &[String]) -> WorkInputs {
+		let mut inputs = BTreeMap::new();
+		for (n, consumer) in consumers.iter().enumerate() {
+			for input in self.current_inputs(consumer) {
+				inputs
+					.entry(input)
+					.or_insert_with(|| consumers[..=n].iter().cloned().collect());
+			}
+		}
+		WorkInputs(inputs)
+	}
+
+	/// The taints of `inputs` that nobody accepted for `operation`.
+	pub fn unresolved_taints(
+		&self,
+		inputs: &WorkInputs,
+		operation: WaiverOperation,
+	) -> Vec<TaintRecord> {
+		let mut unresolved = BTreeMap::new();
+		for (input, consumers) in &inputs.0 {
+			self.collect_unresolved(*input, operation, &mut unresolved, |waived| {
+				consumers.contains(waived.consumer())
+			});
+		}
+		unresolved.into_values().collect()
 	}
 
 	/// Whether the confirmed taint is on `pinned` or on something it was made from.
@@ -1049,19 +1118,34 @@ impl LineageGraph {
 				.any(|record| self.reaches(record.taint_id, id))
 	}
 
-	/// Whether a confirmed taint reaches `result` that nobody accepted when they
-	/// let `worker`, who made it, start.
-	pub fn has_unaccepted_taint(&self, result: DeliverableId, worker: &str) -> bool {
-		let accepted = |taint: TaintId| {
-			self.waivers.iter().any(|waiver| {
-				waiver.taint_id == taint
-					&& waiver.operation == WaiverOperation::Dispatch
-					&& matches!(&waiver.target, TaintTarget::Task { task_id } if task_id == worker)
-			})
-		};
-		self.taints
-			.keys()
-			.any(|taint| self.reaches(*taint, result) && !accepted(*taint))
+	/// Whether a confirmed taint reaches `result` that nobody accepted when its
+	/// work started on `inputs`. A taint that comes in through several inputs has
+	/// to be accepted for each. One on the result itself, or on what the work made
+	/// on the way, was never part of that decision.
+	pub fn has_unaccepted_taint(&self, result: DeliverableId, inputs: &WorkInputs) -> bool {
+		if self.taints.is_empty() {
+			return false;
+		}
+		let wrong = self.tainted_deliverables();
+		let mut used = WorkInputs::default();
+		let mut seen = BTreeSet::from([result]);
+		let mut open = vec![result];
+		while let Some(id) = open.pop() {
+			if let Some(consumers) = inputs.0.get(&id) {
+				used.0.insert(id, consumers.clone());
+				continue;
+			}
+			if wrong.contains(&id) {
+				return true;
+			}
+			open.extend(
+				self.derived_from(id)
+					.filter(|made_from| seen.insert(*made_from)),
+			);
+		}
+		!self
+			.unresolved_taints(&used, WaiverOperation::Dispatch)
+			.is_empty()
 	}
 
 	/// What `attempt` produced, in generation order.

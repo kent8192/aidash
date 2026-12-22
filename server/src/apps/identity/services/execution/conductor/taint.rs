@@ -444,7 +444,7 @@ async fn consumer_of(
 		return Ok((root.to_string(), current));
 	}
 	let (plan, subnodes) = plan::stored_plan_and_subnodes(&mut **access.tx, run.thread_id).await?;
-	let consumer = match (&used.task, &used.queue, &used.item) {
+	let (thread, queue, item) = match (&used.task, &used.queue, &used.item) {
 		(Some(task), None, None) => {
 			let mut inputs = graph.current_inputs(task);
 			if let Some(entry) = plan.entries.get(task) {
@@ -483,7 +483,7 @@ async fn consumer_of(
 				}
 			}
 			match found.as_slice() {
-				[thread] => lineage::work_queue_consumer_key(*thread, queue, item),
+				[thread] => (*thread, queue, item),
 				[] => return Err(Error::NotFound("Work Queue Item not found".into())),
 				_ => {
 					return Err(Error::Invalid(
@@ -494,8 +494,21 @@ async fn consumer_of(
 		}
 		_ => return Err(incomplete()),
 	};
-	let inputs = graph.current_inputs(&consumer);
-	Ok((consumer, inputs))
+	let tenant = access.identity.tenant.clone();
+	let inputs = lineage::work_queue_inputs_in(
+		&mut **access.tx,
+		&tenant,
+		root,
+		graph,
+		thread,
+		queue,
+		std::slice::from_ref(item),
+	)
+	.await?;
+	Ok((
+		lineage::work_queue_consumer_key(thread, queue, item),
+		inputs.values().flat_map(|inputs| inputs.ids()).collect(),
+	))
 }
 
 /// `taint_waive`: accept taints for exactly the uses named. Every use becomes

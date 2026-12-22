@@ -24,7 +24,7 @@ pub use lineage::{
 	ConfirmedResult, ConsumedInput, ConsumptionSource, DeliverableBinding, DeliverableId,
 	DeliverableKind, LineageGraph, ProducedDeliverable, SettledDeliverableRef, TaintDispute,
 	TaintEvaluation, TaintEvent, TaintId, TaintRecord, TaintTarget, TaintTrigger, TaintWaiver,
-	WaiverOperation,
+	WaiverOperation, WorkInputs,
 };
 pub use pilot::{
 	AttemptEnd, CheckFinding, ConsumerReceipt, DispatchRole, GateOperator, GateOperatorKind,

@@ -14,7 +14,7 @@ use aidash_domain::{
 		AttemptId, ConfirmedResult, ConsumedInput, ConsumptionSource, DeliverableBinding,
 		DeliverableId, LineageGraph, NonEmptyReason, ProducedDeliverable, SettledDeliverableRef,
 		Sha256Digest, TaintDispute, TaintEvaluation, TaintEvent, TaintRecord, TaintTarget,
-		TaintTrigger, TaintWaiver, WaiverOperation,
+		TaintTrigger, TaintWaiver, WaiverOperation, WorkInputs,
 	},
 };
 use async_trait::async_trait;
@@ -806,16 +806,16 @@ pub async fn verify_unblocked_dispatch_in(
 	))
 }
 
-/// The names under which `task` is a consumer: the Task itself, the Work Queue
-/// item it works for, and the Task Plan entry whose Subnode it works in.
+/// The names under which `task` is a consumer: the Task itself, then the Work
+/// Queue item it works for, then the Task Plan entry whose Subnode it works in.
 pub(crate) async fn consumer_keys_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	root: Uuid,
 	task: &aidash_domain::Task,
-) -> Result<BTreeSet<String>> {
+) -> Result<Vec<String>> {
 	use crate::authorization::execution::conductor::work_queues;
-	let mut keys = BTreeSet::from([task.id.to_string()]);
+	let mut keys = vec![task.id.to_string()];
 	let row = native::query(
 		&Query::select()
 			.column(Alias::new("work_queue_item_task_id"))
@@ -832,7 +832,7 @@ pub(crate) async fn consumer_keys_in(
 			team = thread;
 		}
 		if let Some((queue, item)) = work_queues::item_of_task_in(&mut *tx, item_task).await? {
-			keys.insert(work_queue_consumer_key(team, &queue, &item));
+			keys.push(work_queue_consumer_key(team, &queue, &item));
 		}
 	}
 	keys.extend(plan_entries_in(tx, tenant, root, &[task.thread_id, team]).await?);
@@ -890,21 +890,34 @@ pub(crate) async fn task_has_unresolved_taint_in(
 	if graph.taints().is_empty() {
 		return Ok(false);
 	}
-	Ok(consumer_keys_in(tx, tenant, root, task)
-		.await?
-		.into_iter()
-		.any(|key| {
-			let inputs = graph.current_inputs(&key);
-			!graph
-				.evaluate_taint(
-					&TaintTarget::DeliverableReuse {
-						consumer_task_id: key,
-					},
-					WaiverOperation::ReuseDeliverable,
-					&inputs,
-				)
-				.is_clear()
-		}))
+	let inputs = graph.work_inputs(&consumer_keys_in(tx, tenant, root, task).await?);
+	Ok(!graph
+		.unresolved_taints(&inputs, WaiverOperation::ReuseDeliverable)
+		.is_empty())
+}
+
+/// What each of `items` rests on: what was passed to it, and what the Task Plan
+/// entry of its team took in, as its outputs do. The dispatcher, `taint_waive`
+/// and the Pilot Gate all decide about these inputs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn work_queue_inputs_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	root_task_id: Uuid,
+	graph: &LineageGraph,
+	thread: Uuid,
+	queue_name: &str,
+	items: &[String],
+) -> Result<BTreeMap<String, WorkInputs>> {
+	let entries = plan_entries_in(tx, tenant, root_task_id, &[thread]).await?;
+	Ok(items
+		.iter()
+		.map(|item| {
+			let mut consumers = vec![work_queue_consumer_key(thread, queue_name, item)];
+			consumers.extend(entries.iter().cloned());
+			(item.clone(), graph.work_inputs(&consumers))
+		})
+		.collect())
 }
 
 pub async fn verify_deliverable_reuse_in(
@@ -1028,37 +1041,24 @@ pub(crate) async fn tainted_work_queue_items_in(
 	if graph.taints().is_empty() {
 		return Ok(BTreeMap::new());
 	}
-	// The work of an item also rests on what the Task Plan entry of its team took
-	// in, as its outputs do. A waiver for that entry covers all of its items.
-	let mut inherited = BTreeSet::new();
-	for entry in plan_entries_in(tx, tenant, root_task_id, &[thread]).await? {
-		let target = TaintTarget::Task {
-			task_id: entry.clone(),
-		};
-		inherited.extend(graph.current_inputs(&entry).into_iter().filter(|input| {
-			!graph
-				.evaluate_taint(
-					&target,
-					WaiverOperation::Dispatch,
-					&BTreeSet::from([*input]),
-				)
-				.is_clear()
-		}));
-	}
-	let mut blocked = BTreeMap::new();
-	for item_id in candidate_item_ids {
-		let key = work_queue_consumer_key(thread, queue_name, item_id);
-		let mut pinned = graph.current_inputs(&key);
-		pinned.extend(&inherited);
-		if let TaintEvaluation::Blocked { unresolved_taints } = graph.evaluate_taint(
-			&TaintTarget::Task { task_id: key },
-			WaiverOperation::Dispatch,
-			&pinned,
-		) {
-			blocked.insert(item_id.clone(), unresolved_taints);
-		}
-	}
-	Ok(blocked)
+	let inputs = work_queue_inputs_in(
+		tx,
+		tenant,
+		root_task_id,
+		&graph,
+		thread,
+		queue_name,
+		candidate_item_ids,
+	)
+	.await?;
+	Ok(inputs
+		.into_iter()
+		.map(|(item, inputs)| {
+			let taints = graph.unresolved_taints(&inputs, WaiverOperation::Dispatch);
+			(item, taints)
+		})
+		.filter(|(_, taints)| !taints.is_empty())
+		.collect())
 }
 
 /// Return the subset of `root_task_ids` that carry at least one confirmed taint

@@ -1795,39 +1795,56 @@ async fn one_file_keeps_its_id_and_each_handover_names_only_its_own(
 	}
 	assert_eq!(held, [vec![], vec!["one"], vec!["one", "two"]]);
 
-	// Accepting that input for the plan entry covers the items of its team.
-	let waivers: Vec<TaintWaiver> = load_graph_in(tx.as_mut(), &env.tenant, root_task)
-		.await
-		.unwrap()
-		.taints()
-		.values()
-		.filter(|taint| taint.deliverable_id == ids[1])
-		.map(|taint| TaintWaiver {
-			taint_id: taint.taint_id,
-			target: TaintTarget::Task {
-				task_id: "review_all".into(),
-			},
-			operation: WaiverOperation::Dispatch,
-			pinned_input: ids[1],
-			reason: NonEmptyReason::parse("good enough to review").unwrap(),
-			waived_by: "conductor".into(),
-			waived_at: Utc::now(),
-		})
-		.collect();
-	assert_eq!(waivers.len(), 1);
-	record_waivers_in(tx.as_mut(), &env.tenant, root_task, &waivers)
+	// Accepting that input for one item covers that item only. For the plan entry
+	// it covers every item of the team.
+	let items = ["one", "two", "four"].map(str::to_owned);
+	for (consumer, left) in [
+		(
+			work_queue_consumer_key(team, queue, "two"),
+			vec!["four", "one"],
+		),
+		("review_all".to_owned(), vec!["one"]),
+	] {
+		let graph = load_graph_in(tx.as_mut(), &env.tenant, root_task)
+			.await
+			.unwrap();
+		let inputs = work_queue_inputs_in(
+			tx.as_mut(),
+			&env.tenant,
+			root_task,
+			&graph,
+			team,
+			queue,
+			&items,
+		)
 		.await
 		.unwrap();
-	let left = tainted_work_queue_items_in(
-		tx.as_mut(),
-		&env.tenant,
-		root_task,
-		team,
-		queue,
-		&["one".into(), "two".into()],
-	)
-	.await
-	.unwrap();
-	assert_eq!(left.into_keys().collect::<Vec<_>>(), ["one"]);
+		assert_eq!(inputs["two"].ids(), BTreeSet::from([ids[1]]));
+		let waivers: Vec<TaintWaiver> = graph
+			.taints()
+			.values()
+			.filter(|taint| taint.deliverable_id == ids[1])
+			.map(|taint| TaintWaiver {
+				taint_id: taint.taint_id,
+				target: TaintTarget::Task {
+					task_id: consumer.clone(),
+				},
+				operation: WaiverOperation::Dispatch,
+				pinned_input: ids[1],
+				reason: NonEmptyReason::parse("good enough to review").unwrap(),
+				waived_by: "conductor".into(),
+				waived_at: Utc::now(),
+			})
+			.collect();
+		assert_eq!(waivers.len(), 1);
+		record_waivers_in(tx.as_mut(), &env.tenant, root_task, &waivers)
+			.await
+			.unwrap();
+		let blocked =
+			tainted_work_queue_items_in(tx.as_mut(), &env.tenant, root_task, team, queue, &items)
+				.await
+				.unwrap();
+		assert_eq!(blocked.into_keys().collect::<Vec<_>>(), left);
+	}
 	tx.commit().await.unwrap();
 }

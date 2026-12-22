@@ -1049,6 +1049,78 @@ fn a_taint_reaches_what_was_made_from_its_deliverable_and_nothing_else() {
 	assert!(!graph.reaches(taint_id, unrelated));
 }
 
+/// One wrong source came in through two inputs, one of them passed to the item
+/// and one taken in by the Task Plan entry of its team.
+#[test]
+fn a_taint_is_accepted_for_each_input_it_comes_in_through() {
+	let attempt = AttemptId::new();
+	let outputs = ['a', 'b', 'c', 'd'].map(|digest| produced(attempt, digest));
+	let [source, passed, planned, result] = [0, 1, 2, 3].map(|n: usize| outputs[n].id());
+	let mut graph = LineageGraph::new();
+	for output in outputs {
+		graph.record_produced(output).unwrap();
+	}
+	for (derived, inputs) in [
+		(passed, BTreeSet::from([source])),
+		(planned, BTreeSet::from([source])),
+		(result, BTreeSet::from([passed, planned])),
+	] {
+		graph.record_derivation(derived, inputs).unwrap();
+	}
+	for (consumer, input) in [("item", passed), ("entry", planned)] {
+		graph
+			.record_consumption(ConsumedInput {
+				consumer_attempt: AttemptId::for_item_inputs(consumer, &BTreeSet::from([input])),
+				consumer_task: consumer.into(),
+				source: ConsumptionSource::WorkQueueCrossPass,
+				deliverables: BTreeSet::from([input]),
+			})
+			.unwrap();
+	}
+	let wrong = taint(&mut graph, source);
+	let of = |graph: &LineageGraph, item: &str| {
+		let inputs = graph.work_inputs(&[item.to_owned(), "entry".to_owned()]);
+		(
+			graph
+				.unresolved_taints(&inputs, WaiverOperation::Dispatch)
+				.len(),
+			graph.has_unaccepted_taint(result, &inputs),
+		)
+	};
+	let waive = |graph: &mut LineageGraph, consumer: &str, pinned_input| {
+		graph
+			.record_waiver(TaintWaiver {
+				taint_id: wrong,
+				target: TaintTarget::Task {
+					task_id: consumer.into(),
+				},
+				operation: WaiverOperation::Dispatch,
+				pinned_input,
+				reason: reason("Close enough"),
+				waived_by: "conductor".into(),
+				waived_at: Utc::now(),
+			})
+			.unwrap();
+	};
+	assert_eq!(of(&graph, "item"), (1, true));
+	waive(&mut graph, "item", passed);
+	assert_eq!(
+		of(&graph, "item"),
+		(1, true),
+		"the other input still brings it"
+	);
+	// The item may accept what came from the plan, for itself only.
+	waive(&mut graph, "item", planned);
+	assert_eq!(of(&graph, "item"), (0, false));
+	assert_eq!(of(&graph, "sibling").0, 1);
+	// The entry accepts it for all of its items.
+	waive(&mut graph, "entry", planned);
+	assert_eq!(of(&graph, "sibling").0, 0);
+	// Nobody accepted a result that is wrong itself.
+	taint(&mut graph, result);
+	assert_eq!(of(&graph, "item"), (0, true));
+}
+
 #[test]
 fn a_waiver_needs_the_operation_that_holds_its_target() {
 	let (mut graph, [source, _, _]) = small_lineage();

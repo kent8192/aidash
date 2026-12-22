@@ -656,12 +656,19 @@ async fn lost_in(
 		let tenant = access.identity.tenant.clone();
 		let root_task = owning_root_task(access, at.root_thread_id).await?;
 		let graph = lineage::load_graph_in(&mut **access.tx, &tenant, root_task).await?;
-		let item = lineage::work_queue_consumer_key(
+		let inputs = lineage::work_queue_inputs_in(
+			&mut **access.tx,
+			&tenant,
+			root_task,
+			&graph,
 			at.root_thread_id,
 			&at.queue_name,
-			&sample.check.item_id,
-		);
-		if graph.has_unaccepted_taint(delivery.deliverable_id, &item) {
+			std::slice::from_ref(&sample.check.item_id),
+		)
+		.await?
+		.remove(&sample.check.item_id)
+		.unwrap_or_default();
+		if graph.has_unaccepted_taint(delivery.deliverable_id, &inputs) {
 			return Ok(Some(Lost::Tainted(delivery.deliverable_id)));
 		}
 	}
