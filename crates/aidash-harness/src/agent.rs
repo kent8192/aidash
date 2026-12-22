@@ -240,6 +240,12 @@ impl<'a> Executor<'a> {
 					};
 				return Ok(Err(message));
 			}
+			// Both refuse the call before it takes effect and name what the model
+			// can do instead, so the invocation ends and the Run goes on (#1342, #1344).
+			Err(error @ (Error::StaleTaskPodRead | Error::RecipientInputLimit(_))) => {
+				tracing::info!(run_id = %run.id, agent = %run.agent_id, tool = tool.name, %error, "tool call refused");
+				return Ok(Err(error.to_string()));
+			}
 			// Arguments that do not deserialize are the model's to fix, not a
 			// reason to fail the Run (#1155 live check: a path given as a file id).
 			Err(Error::Json(error)) => {

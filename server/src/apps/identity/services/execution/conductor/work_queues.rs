@@ -6439,6 +6439,7 @@ async fn settle_in_tx_inner(
 
 	// Case B: The Item Task (`child_task_id`) itself completed or failed (via Judge/Fold/Cancel).
 	let outcome = classify_outcome(completion);
+	let sampled = pilot::sampled(&state, &queue_name, &item_id);
 	state.runtime.last_change_at = Some(chrono::Utc::now());
 
 	// Legacy fallback if this Item had no `ItemExecution` record yet.
@@ -6516,17 +6517,20 @@ async fn settle_in_tx_inner(
 				("needs_reconciliation", detail.as_str())
 			}
 		};
-		pilot::notify_pilot_progress_if_needed(
-			store,
-			tx,
-			&state,
-			root_thread_id,
-			&queue_name,
-			&item_id,
-			pilot_status,
-			pilot_detail,
-		)
-		.await?;
+		if let Some(epoch) = sampled {
+			pilot::notify_pilot_progress(
+				store,
+				tx,
+				&state,
+				root_thread_id,
+				&queue_name,
+				&item_id,
+				epoch,
+				pilot_status,
+				pilot_detail,
+			)
+			.await?;
+		}
 		if decision.breaker_held {
 			notify_breaker_hold(store, tx, &state, root_thread_id, &queue_name).await?;
 		}
@@ -6868,17 +6872,20 @@ async fn settle_in_tx_inner(
 			.as_deref()
 			.or(conflict_msg.as_deref())
 			.unwrap_or("Pilot item settled; ready for consumer verification.");
-		pilot::notify_pilot_progress_if_needed(
-			store,
-			tx,
-			&state,
-			root_thread_id,
-			&queue_name,
-			&item_id,
-			pilot_status_label,
-			pilot_detail,
-		)
-		.await?;
+		if let Some(epoch) = sampled {
+			pilot::notify_pilot_progress(
+				store,
+				tx,
+				&state,
+				root_thread_id,
+				&queue_name,
+				&item_id,
+				epoch,
+				pilot_status_label,
+				pilot_detail,
+			)
+			.await?;
+		}
 		let queue_rt = state
 			.runtime
 			.queues
@@ -7988,11 +7995,13 @@ async fn evaluate_card(
 	now: DateTime<Utc>,
 ) -> Result<()> {
 	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
-	let creator: Option<Uuid> = {
+	let (creator, gates): (Option<Uuid>, bool) = {
 		let mut tx = f.store.pool.begin(&scope).await?;
-		let subnode = super::journal::read(&mut *tx, root_thread_id)
-			.await?
-			.and_then(|s| s.subnode);
+		let saved = super::journal::read(&mut *tx, root_thread_id).await?;
+		let gates = saved
+			.as_ref()
+			.is_some_and(|state| !pilot::live_gates(state).is_empty());
+		let subnode = saved.and_then(|s| s.subnode);
 		let creator = match subnode {
 			Some(subnode) => {
 				native::query_scalar(
@@ -8009,12 +8018,17 @@ async fn evaluate_card(
 			None => None,
 		};
 		tx.commit().await?;
-		creator
+		(creator, gates)
 	};
 	let Some(creator_run_id) = creator else {
 		return Ok(());
 	};
-	card_pass(f, &scope, root_thread_id, creator_run_id, Some(now)).await
+	let passed = card_pass(f, &scope, root_thread_id, creator_run_id, Some(now)).await;
+	// An item that cannot settle must not stop the queue's pilot as well.
+	if gates {
+		pilot::verify_samples(f, &scope, root_thread_id, creator_run_id, now).await?;
+	}
+	passed
 }
 
 /// Tell the Conductor that a queue entered a Breaker Hold, which items

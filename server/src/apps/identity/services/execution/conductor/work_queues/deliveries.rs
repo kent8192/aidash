@@ -607,6 +607,16 @@ pub(crate) async fn apply_decision(
 			})
 		})
 		.ok_or(Error::Forbidden)?;
+	// A decision is a new version of the delivery, so a proof of the earlier one
+	// no longer clears the queue.
+	pilot::refresh_delivery_in(
+		&f.store,
+		&mut **access.tx,
+		state,
+		&queue,
+		chrono::Utc::now(),
+	)
+	.await?;
 	Ok(output)
 }
 
@@ -742,7 +752,7 @@ pub(crate) async fn conductor_wave(access: &mut Access, run: &Run, input: &Value
 	Err(Error::Forbidden)
 }
 
-fn current_run(runtime: &teams::Runtime, d: &Delivery) -> Option<Uuid> {
+pub(super) fn current_run(runtime: &teams::Runtime, d: &Delivery) -> Option<Uuid> {
 	match &d.destination {
 		Destination::Member { task, .. } => {
 			runtime

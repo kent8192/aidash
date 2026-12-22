@@ -1786,69 +1786,27 @@ async fn delete_only_apply_patch_requires_write_authority_during_storage_hold() 
 	assert!(matches!(err, Err(Error::Conflict(ref msg)) if msg == "RUN_NOT_ACTIVE"));
 }
 
+/// A search meets the same moved Pod as a read (#1344): one call, its typed end
+/// and no second attempt under it. The harness turns the error into the answer
+/// that lets the Run go on.
 #[tokio::test]
-async fn stale_generation_settles_typed_and_conductor_resolves_immutable_deliverable_binding() {
-	use aidash_domain::settlement::{
-		AttemptId, BoundaryFailure, DeliverableBinding, DeliverableId, DeliverableKind,
-		LineageGraph, PlacementFailureCode, ProducedDeliverable, Sha256Digest,
-	};
+async fn a_search_of_a_moved_task_pod_ends_typed_after_one_call() {
+	use aidash_domain::settlement::{BoundaryFailure, PlacementFailureCode};
 
 	let runtime = Arc::new(Runtime::default());
 	runtime.file("report.md", b"settled");
 	*runtime.stale.lock().unwrap() = 1;
-	let (mut scope, run, _) = invoke_fixture("file_read", json!({}));
+	let (mut scope, run, _) = invoke_fixture("file_search", json!({}));
 	scope.pod = Some(context(runtime.clone()));
-	let input = json!({"path":"report.md","task":Uuid::new_v4(),"representation":"metadata"});
+	let input = json!({"task":Uuid::new_v4(),"scope":"scratch","mode":"literal","query":"settled"});
 
-	// Invocation settles cleanly with typed StaleTaskPodRead instead of staying open.
-	let err = invoke(&mut scope, &run, "file_read", input, "final-check")
+	let error = invoke(&mut scope, &run, "file_search", input, "final-check")
 		.await
-		.expect_err("stale placement must finish with typed error");
-	assert!(matches!(err, Error::StaleTaskPodRead));
-	assert!(err.to_string().contains("STALE_TASK_POD_READ"));
+		.expect_err("a moved Task Pod must end the search");
+	assert!(matches!(error, Error::StaleTaskPodRead), "{error:?}");
 	assert_eq!(
-		crate::settlement_mappers::map_application_error(&err),
+		crate::settlement_mappers::map_application_error(&error),
 		BoundaryFailure::Placement(PlacementFailureCode::StaleGeneration)
 	);
-	assert_eq!(runtime.calls(), ["file_manifest"]);
-
-	// Conductor resolves immutable settled DeliverableId + binding directly without scratch reads.
-	let mut graph = LineageGraph::new();
-	let deliverable_id = DeliverableId::new();
-	let digest = Sha256Digest::parse(&"c".repeat(64)).unwrap();
-	let produced = ProducedDeliverable::new(
-		deliverable_id,
-		AttemptId::new(),
-		"worker",
-		DeliverableKind::DriveFile,
-		Some(digest.clone()),
-		Some(7),
-	)
-	.unwrap();
-	graph.record_produced(produced).unwrap();
-	let drive_id = Uuid::new_v4();
-	graph
-		.record_binding(DeliverableBinding::DriveVersion {
-			deliverable_id,
-			drive_id,
-			version: 1,
-			normalized_path: "report.md".into(),
-			digest: digest.clone(),
-		})
-		.unwrap();
-
-	let resolved = graph.resolve_settled_deliverable_references(&[deliverable_id], None);
-	assert_eq!(resolved.len(), 1);
-	assert_eq!(resolved[0].deliverable_id, deliverable_id);
-	assert_eq!(resolved[0].digest.as_ref(), Some(&digest));
-	assert!(!resolved[0].tainted);
-	assert!(matches!(
-		resolved[0].bindings.as_slice(),
-		[DeliverableBinding::DriveVersion {
-			drive_id: b_drive,
-			version: 1,
-			normalized_path,
-			..
-		}] if *b_drive == drive_id && normalized_path == "report.md"
-	));
+	assert_eq!(runtime.calls(), ["file_search"]);
 }

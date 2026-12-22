@@ -41,6 +41,11 @@ pub(crate) enum Place {
 	TaskLayer {
 		path: String,
 	},
+	/// As a [`Self::TaskLayer`] file, of a Task that folds into the Space Base.
+	SpaceBase {
+		space_id: Uuid,
+		path: String,
+	},
 	Attachment {
 		thread_id: Uuid,
 		attachment_id: Uuid,
@@ -65,7 +70,9 @@ impl Output {
 				version,
 				path,
 			} => format!("drive:{drive_id}:{version}:{path}"),
-			Place::TaskLayer { path } => layer_locator(digest, path),
+			Place::TaskLayer { path } | Place::SpaceBase { path, .. } => {
+				layer_locator(digest, path)
+			}
 			Place::Attachment { attachment_id, .. } => format!("attachment:{attachment_id}"),
 			Place::Outside(version) => format!("outside:{}", serde_json::to_string(version)?),
 		};
@@ -79,7 +86,9 @@ impl Output {
 			task.to_string(),
 			match &self.place {
 				Place::Drive { .. } => DeliverableKind::DriveFile,
-				Place::TaskLayer { .. } => DeliverableKind::TaskLayerOutput,
+				Place::TaskLayer { .. } | Place::SpaceBase { .. } => {
+					DeliverableKind::TaskLayerOutput
+				}
 				Place::Attachment { .. } => DeliverableKind::ThreadAttachment,
 				Place::Outside(_) => DeliverableKind::OutsideReference,
 			},
@@ -123,6 +132,12 @@ impl Output {
 				digest: produced.digest()?.clone(),
 			}),
 			Place::TaskLayer { .. } => None,
+			Place::SpaceBase { space_id, path } => Some(DeliverableBinding::SpaceFile {
+				deliverable_id,
+				space_id: *space_id,
+				path: path.clone(),
+				digest: produced.digest()?.clone(),
+			}),
 			Place::Attachment {
 				thread_id,
 				attachment_id,
@@ -138,6 +153,153 @@ impl Output {
 			}),
 		}
 	}
+}
+
+/// The locator of an item's whole result. An attempt has one.
+const ITEM_RESULT: &str = "queue_item_result";
+
+/// One file of a settled item, where its consumer reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ItemFile {
+	pub deliverable: DeliverableId,
+	pub digest: Sha256Digest,
+	pub place: DeliverableBinding,
+}
+
+/// Everything one settled Work Queue item handed over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ItemResult {
+	pub deliverable: DeliverableId,
+	pub digest: Sha256Digest,
+	pub files: Vec<ItemFile>,
+}
+
+/// The digest of an item's result: its text and each file with its content. A
+/// consumer that read the same files computes the same digest.
+pub(crate) fn item_result_digest<'a>(
+	text: &str,
+	files: impl IntoIterator<Item = (DeliverableId, &'a Sha256Digest)>,
+) -> Result<Sha256Digest> {
+	use sha2::{Digest as _, Sha256};
+	let files: BTreeMap<Uuid, &str> = files
+		.into_iter()
+		.map(|(id, digest)| (id.as_uuid(), digest.as_str()))
+		.collect();
+	let mut hasher = Sha256::new();
+	hasher.update(Sha256::digest(text.as_bytes()));
+	for (id, digest) in files {
+		hasher.update(format!("\n{id}:{digest}"));
+	}
+	Ok(Sha256Digest::parse(&format!("{:x}", hasher.finalize()))?)
+}
+
+/// Record the whole result of the Item Task `item`, made from the files a
+/// consumer can read. It belongs to the item's own attempt, so the settlement
+/// that follows lists it.
+pub(crate) async fn record_item_result_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	item: Uuid,
+	attempt: AttemptId,
+	text: &str,
+) -> Result<()> {
+	let Some(task) = local_task(&mut *tx, item).await? else {
+		return Ok(());
+	};
+	let Some(root) = owning_root_task_id_of_thread_in(&mut *tx, tenant, task.thread_id).await?
+	else {
+		return Ok(());
+	};
+	let id = DeliverableId::of_output(attempt, ITEM_RESULT);
+	let graph = load_graph_in(&mut *tx, tenant, root).await?;
+	if graph.produced().contains_key(&id) {
+		return Ok(());
+	}
+	let handed = handed_over_in(&mut *tx, &graph, item).await?;
+	let files = readable(&graph, handed);
+	let digest = item_result_digest(
+		text,
+		files.iter().map(|file| (file.deliverable, &file.digest)),
+	)?;
+	let produced = ProducedDeliverable::new(
+		id,
+		attempt,
+		item.to_string(),
+		DeliverableKind::QueueItemResult,
+		Some(digest),
+		None,
+	)?;
+	let mut events = vec![LineageEvent::new(
+		KIND_PRODUCED,
+		id.as_uuid(),
+		Some(id),
+		&produced,
+	)?];
+	let mut inputs = inputs_in(&mut *tx, tenant, root, &task, &graph).await?;
+	inputs.extend(files.iter().map(|file| file.deliverable));
+	if !inputs.is_empty() {
+		let derivation = super::DerivationPayload {
+			derived: id,
+			inputs,
+		};
+		events.push(LineageEvent::of_content(
+			KIND_DERIVATION,
+			Some(id),
+			&derivation,
+		)?);
+	}
+	append_events_in(tx, tenant, root, events).await
+}
+
+/// The result recorded for the Item Task `item`. `None` for an item that settled
+/// before results were recorded.
+pub(crate) async fn item_result_in(
+	tx: &mut dyn TransactionExecutor,
+	graph: &LineageGraph,
+	item: Uuid,
+) -> Result<Option<ItemResult>> {
+	let id = DeliverableId::of_output(AttemptId::for_queue_item(item), ITEM_RESULT);
+	let Some(digest) = graph.produced().get(&id).and_then(|made| made.digest()) else {
+		return Ok(None);
+	};
+	// The result is also derived from what the item took in, which is not its
+	// own work.
+	let mut workers: BTreeSet<String> = participants_of(tx, item)
+		.await?
+		.iter()
+		.map(Uuid::to_string)
+		.collect();
+	workers.insert(item.to_string());
+	let own = graph
+		.derived_from(id)
+		.filter(|id| workers.contains(graph.produced()[id].producer_task()));
+	Ok(Some(ItemResult {
+		deliverable: id,
+		digest: digest.clone(),
+		files: readable(graph, own),
+	}))
+}
+
+/// The Deliverables that lie where another Run can read them. What an item left
+/// in its own Task Layer was not handed over.
+fn readable(graph: &LineageGraph, ids: impl IntoIterator<Item = DeliverableId>) -> Vec<ItemFile> {
+	ids.into_iter()
+		.filter_map(|id| {
+			let place = graph.bindings_for(id).iter().find(|binding| {
+				matches!(
+					binding,
+					DeliverableBinding::DriveVersion { .. }
+						| DeliverableBinding::SpaceFile { .. }
+						| DeliverableBinding::ThreadAttachment { .. }
+				)
+			})?;
+			Some(ItemFile {
+				deliverable: id,
+				digest: place.digest()?.clone(),
+				place: place.clone(),
+			})
+		})
+		.collect()
 }
 
 fn layer_locator(digest: &str, path: &str) -> String {
@@ -204,7 +366,7 @@ pub(crate) async fn record_in(
 			graph.record_binding(binding)?;
 		}
 		let mut from = inputs.clone();
-		if let Place::TaskLayer { path } = &output.place {
+		if let Place::TaskLayer { path } | Place::SpaceBase { path, .. } = &output.place {
 			from.extend(folded.get(path.as_str()).into_iter().flatten());
 		}
 		if !from.is_empty() {
@@ -377,6 +539,20 @@ async fn attachments_where(
 	.collect()
 }
 
+/// The Tasks in which the Participants of an Item Task work.
+async fn participants_of(tx: &mut dyn TransactionExecutor, item: Uuid) -> Result<Vec<Uuid>> {
+	native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("work_queue_item_task_id").eq(Expr::value(item)))
+			.and_where(Expr::col("id").ne(Expr::value(item)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(tx)
+	.await
+}
+
 /// Everything `task` handed over so far on its current attempt. The work of an
 /// Item Task is done by its Participants, so theirs belongs to it.
 pub(crate) async fn handed_over_in(
@@ -387,16 +563,7 @@ pub(crate) async fn handed_over_in(
 	let Some(source) = local_task(&mut *tx, task).await? else {
 		return Ok(BTreeSet::new());
 	};
-	let participants: Vec<Uuid> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("tasks"))
-			.and_where(Expr::col("work_queue_item_task_id").eq(Expr::value(task)))
-			.and_where(Expr::col("id").ne(Expr::value(task)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_all(&mut *tx)
-	.await?;
+	let participants = participants_of(&mut *tx, task).await?;
 	let mut attempts: Vec<AttemptId> = attempt_in(&mut *tx, &source, None)
 		.await?
 		.id()

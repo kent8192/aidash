@@ -20,7 +20,10 @@ use aidash_application::{
 	},
 	recovery::{AuthorityFailure, DependencyWait, ExecutionFailure},
 };
-use aidash_domain::{Run, RunControl, RunMetadata, Task, TaskStatus};
+use aidash_domain::{
+	Run, RunControl, RunMetadata, Task, TaskStatus,
+	settlement::{BoundaryFailure, ContextFailureCode, PlacementFailureCode},
+};
 use async_trait::async_trait;
 use uuid::Uuid;
 
@@ -684,6 +687,15 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 			status: None,
 			message: error.to_string(),
 		},
+		// Typed at their source, so a settlement never reads them back from text.
+		NativeError::StaleTaskPodRead => ExecutionFailure::Boundary {
+			failure: BoundaryFailure::Placement(PlacementFailureCode::StaleGeneration),
+			message: error.to_string(),
+		},
+		NativeError::RecipientInputLimit(_) => ExecutionFailure::Boundary {
+			failure: BoundaryFailure::Context(ContextFailureCode::RecipientInputLimit),
+			message: error.to_string(),
+		},
 		// Every remaining variant is a caller, authority or configuration error
 		// that retrying the step would not fix. They are listed so a new variant
 		// cannot silently become an environment Outage.
@@ -711,8 +723,6 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		| NativeError::SemanticUnavailable
 		| NativeError::OrchestrationUnavailable
 		| NativeError::ConnectionStoreUnavailable
-		| NativeError::StaleTaskPodRead
-		| NativeError::RecipientInputLimit(_)
 		| NativeError::ToolNotDelivered { .. } => ExecutionFailure::Other(error.to_string()),
 		// The database, not the Run, could not continue. The Run waits and resumes
 		// from its last persisted phase, however long the outage lasts (#728).

@@ -726,6 +726,20 @@ async fn settle_attempt(
 					completion,
 				)
 				.await?;
+				// What the item hands over as a whole is what its consumer
+				// verifies (Section 4).
+				if matches!(attempt.subject, Subject::Item { .. }) && phase == RunPhase::Completed {
+					let text = &completion.text;
+					outputs::record_item_result_in(
+						&mut *tx,
+						&attempt.tenant,
+						attempt.task,
+						id,
+						// The queue's row keeps no blank summary.
+						if text.trim().is_empty() { "" } else { text },
+					)
+					.await?;
+				}
 			}
 			outputs::manifest_in(tx, &attempt.tenant, attempt.task, id).await?
 		}

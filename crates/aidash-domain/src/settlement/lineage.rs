@@ -75,6 +75,9 @@ pub enum DeliverableKind {
 	TaskLayerOutput,
 	ThreadAttachment,
 	OutsideReference,
+	/// Everything one settled Work Queue item hands over, as one value. It is
+	/// derived from the item's files, so a taint on one of them reaches it.
+	QueueItemResult,
 }
 
 /// Output recorded at settlement / generation time before later stages
@@ -199,6 +202,13 @@ pub enum DeliverableBinding {
 		path: String,
 		digest: Sha256Digest,
 	},
+	/// A file a Task without a parent folded into the Space Base of its Space.
+	SpaceFile {
+		deliverable_id: DeliverableId,
+		space_id: Uuid,
+		path: String,
+		digest: Sha256Digest,
+	},
 	ThreadAttachment {
 		deliverable_id: DeliverableId,
 		thread_id: Uuid,
@@ -226,6 +236,7 @@ impl DeliverableBinding {
 		match self {
 			Self::DriveVersion { deliverable_id, .. }
 			| Self::Folded { deliverable_id, .. }
+			| Self::SpaceFile { deliverable_id, .. }
 			| Self::ThreadAttachment { deliverable_id, .. }
 			| Self::WorkQueueDelivery { deliverable_id, .. }
 			| Self::OutsideVersion { deliverable_id, .. } => *deliverable_id,
@@ -237,6 +248,7 @@ impl DeliverableBinding {
 		match self {
 			Self::DriveVersion { digest, .. }
 			| Self::Folded { digest, .. }
+			| Self::SpaceFile { digest, .. }
 			| Self::ThreadAttachment { digest, .. } => Some(digest),
 			Self::ConsumerVerified { receipt } => Some(receipt.verified_digest()),
 			Self::WorkQueueDelivery { .. } | Self::OutsideVersion { .. } => None,
@@ -989,6 +1001,11 @@ impl LineageGraph {
 
 	pub fn confirmed_results(&self) -> &BTreeMap<Uuid, ConfirmedResult> {
 		&self.confirmed_results
+	}
+
+	/// What `id` was made from directly.
+	pub fn derived_from(&self, id: DeliverableId) -> impl Iterator<Item = DeliverableId> + '_ {
+		self.derivations.get(&id).into_iter().flatten().copied()
 	}
 
 	pub fn bindings_for(&self, id: DeliverableId) -> &[DeliverableBinding] {

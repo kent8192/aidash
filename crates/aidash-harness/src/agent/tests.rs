@@ -2136,6 +2136,45 @@ async fn refused_tool_call_is_a_model_correctable_result(fixture: Fixture) {
 	);
 }
 
+/// A moved Task Pod and a recipient without room are the model's to answer: the
+/// call ends with its reason instead of ending the Run with the call open.
+#[rstest]
+#[case::moved_pod("file_search", Error::StaleTaskPodRead, "STALE_TASK_POD_READ")]
+#[case::full_recipient(
+	"thread_send",
+	Error::RecipientInputLimit("the recipient has no room".into()),
+	"the recipient has no room"
+)]
+#[tokio::test]
+async fn a_typed_refusal_before_the_effect_ends_the_call_and_not_the_run(
+	fixture: Fixture,
+	#[case] name: &str,
+	#[case] error: Error,
+	#[case] reason: &str,
+) {
+	let result = Executor::tool_delivery_result(
+		&fixture.backend,
+		&fixture.run,
+		Uuid::nil(),
+		"typed-refusal",
+		DeliveredTool {
+			name,
+			arguments: &Value::Null,
+			index: 0,
+			replay_safe: true,
+		},
+		(Err(error), None),
+	)
+	.await
+	.unwrap();
+	assert!(
+		result["error"]
+			.as_str()
+			.is_some_and(|text| text.contains(reason)),
+		"{result}"
+	);
+}
+
 #[rstest]
 #[tokio::test]
 async fn a_node_that_did_not_answer_before_the_effect_remains_retryable(fixture: Fixture) {

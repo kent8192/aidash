@@ -31,7 +31,7 @@ pub use pilot::{
 	PilotDelivery, PilotEndpoints, PilotExit, PilotGate, PilotGateConfig, PilotGateEvent,
 	PilotGateInput, PilotGateStatus, PilotGateView, PilotInterventionReason, PilotRoute,
 	PilotVerificationOutcome, QueueAdmissionDecision, QueueAdmissionInput, QueueConditions,
-	QueueId, UnverifiableReason, UnverifiableWindow, VerificationAuthority,
+	QueueId, SampleProgress, UnverifiableReason, UnverifiableWindow, VerificationAuthority,
 	evaluate_queue_admission,
 };
 pub use record::{

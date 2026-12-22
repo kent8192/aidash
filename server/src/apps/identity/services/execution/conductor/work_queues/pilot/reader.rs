@@ -1,0 +1,442 @@
+//! Read a delivered result as the Run that receives it (ADR 0253 Section 4).
+//!
+//! The Run's own Grant opens every read, so the host cannot stand in for a
+//! consumer that may not see the result. Bytes are hashed while they stream,
+//! outside any transaction and never held whole.
+
+use super::{Access, Error, Federation, Result, Sample};
+use crate::{
+	apps::{
+		drives,
+		execution::models::task_pods::SpaceBaseVersion,
+		workspaces::{
+			models::ChannelAttachment,
+			repositories::{
+				lineage::outputs::{ItemFile, item_result_digest},
+				scratch,
+			},
+		},
+	},
+	database::{native, provider_io},
+};
+use aidash_application::ports::blob_store::BlobStore;
+use aidash_domain::{
+	nodes::NodeName,
+	settlement::{DeliverableBinding, DeliverableId, Sha256Digest, UnverifiableReason},
+};
+use reinhardt::db::orm::Model as _;
+use reinhardt::query::{
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+};
+use sha2::{Digest as _, Sha256};
+use std::collections::BTreeMap;
+use tokio::io::AsyncReadExt as _;
+use uuid::Uuid;
+
+/// A file whose content at its place is not what the item handed over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Mismatch {
+	pub deliverable: DeliverableId,
+	pub expected: Sha256Digest,
+	pub observed: Sha256Digest,
+}
+
+/// What reading a delivered result as its consumer showed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PilotReadOutcome {
+	/// The digest of the whole result as the consumer sees it.
+	Read {
+		observed: Sha256Digest,
+		mismatched: Vec<Mismatch>,
+	},
+	/// A file the item handed over is confirmed absent (repairable, no taint).
+	MissingExpectedOutput(String),
+	/// Nothing is known yet (never creates Deliverable Taint).
+	Unverifiable {
+		reason: UnverifiableReason,
+		detail: String,
+	},
+}
+
+/// Reads one sample as the Run the host resolved from the journaled delivery.
+#[async_trait::async_trait]
+pub(crate) trait ConsumerReader: Send + Sync {
+	async fn read(&self, sample: &Sample, consumer: Uuid) -> PilotReadOutcome;
+	/// Whether the consumer may still read the result, without reading bytes.
+	async fn may_read(&self, sample: &Sample, consumer: Uuid) -> bool;
+}
+
+/// Whose access opens the read.
+enum Authority {
+	/// The consumer Run's own Grant.
+	Grant,
+	/// Fixtures have no Grants. Production cannot name another subject.
+	#[cfg(test)]
+	Subject(crate::authorization::identity::SubjectIdentity),
+}
+
+pub(crate) struct ConsumerRunReader<'a> {
+	f: &'a Federation,
+	authority: Authority,
+}
+
+/// Where the consumer's access found one file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Found {
+	Blob(String),
+	/// A legacy attachment keeps its bytes in its row; this is their digest.
+	Inline(String),
+	Absent,
+}
+
+/// The Space Base version that is current while a file is looked up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Space {
+	digest: String,
+	bytes: u64,
+}
+
+enum Lookup {
+	Found(Found),
+	/// The path is looked up in the Space's manifest, outside the transaction.
+	InSpace {
+		space: Option<Space>,
+		path: String,
+	},
+}
+
+impl<'a> ConsumerRunReader<'a> {
+	pub(crate) fn new(f: &'a Federation) -> Self {
+		Self {
+			f,
+			authority: Authority::Grant,
+		}
+	}
+
+	#[cfg(test)]
+	pub(crate) fn as_subject(
+		f: &'a Federation,
+		subject: crate::authorization::identity::SubjectIdentity,
+	) -> Self {
+		Self {
+			f,
+			authority: Authority::Subject(subject),
+		}
+	}
+
+	/// Open the consumer's access and the Thread it works in.
+	async fn access(&self, tenant: &str, consumer: Uuid) -> Result<(Access, Uuid)> {
+		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+		let run = self.f.store.run(&scope, consumer).await?;
+		let access = match &self.authority {
+			Authority::Grant => {
+				super::super::super::super::access_for_run(&self.f.store, &run.metadata(), false)
+					.await?
+					.ok_or(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::CrossNodeGrantRevoked,
+					))?
+			}
+			#[cfg(test)]
+			Authority::Subject(subject) => Access::begin(&self.f.store, subject).await?,
+		};
+		Ok((access, run.thread_id))
+	}
+
+	/// Find every file through the consumer's current access.
+	async fn locate(&self, tenant: &str, consumer: Uuid, files: &[ItemFile]) -> Result<Vec<Found>> {
+		let (mut access, thread) = self.access(tenant, consumer).await?;
+		let lookups: Result<Vec<Lookup>> = async {
+			let mut lookups = Vec::with_capacity(files.len());
+			for file in files {
+				lookups.push(look_up(&mut access, tenant, thread, file).await?);
+			}
+			Ok(lookups)
+		}
+		.await;
+		let lookups = access.finish(lookups).await?;
+
+		let mut manifests: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+		let mut found = Vec::with_capacity(lookups.len());
+		for lookup in lookups {
+			found.push(match lookup {
+				Lookup::Found(found) => found,
+				Lookup::InSpace { space: None, .. } => Found::Absent,
+				Lookup::InSpace {
+					space: Some(space),
+					path,
+				} => {
+					if !manifests.contains_key(&space.digest) {
+						let files = self.manifest(tenant, &space).await?;
+						manifests.insert(space.digest.clone(), files);
+					}
+					match manifests[&space.digest].get(&path) {
+						Some(digest) => Found::Blob(digest.clone()),
+						None => Found::Absent,
+					}
+				}
+			});
+		}
+		Ok(found)
+	}
+
+	async fn manifest(&self, tenant: &str, space: &Space) -> Result<BTreeMap<String, String>> {
+		let blobs = self.f.store.capabilities.blob_store().await?;
+		let digest = space
+			.digest
+			.parse()
+			.map_err(|_| Error::Invalid("Invalid Space Base digest.".into()))?;
+		let manifest = aidash_application::scratch::space_base::read_manifest(
+			blobs.as_ref(),
+			tenant,
+			digest,
+			space.bytes,
+		)
+		.await?;
+		Ok(manifest
+			.files()
+			.map(|(path, digest)| (path.to_owned(), digest.to_string()))
+			.collect())
+	}
+
+	async fn read_files(&self, sample: &Sample, consumer: Uuid) -> Result<PilotReadOutcome> {
+		let tenant = sample.check.route.queue.tenant();
+		let Some(result) = &sample.result else {
+			return Ok(PilotReadOutcome::Unverifiable {
+				reason: UnverifiableReason::PublicationPending,
+				detail: "The pilot sample has no recorded result yet.".into(),
+			});
+		};
+		let found = self.locate(tenant, consumer, &result.files).await?;
+		let blobs = self.f.store.capabilities.blob_store().await?;
+		let mut observed: Vec<(DeliverableId, Sha256Digest)> = Vec::with_capacity(found.len());
+		let mut mismatched = Vec::new();
+		for (file, found) in result.files.iter().zip(&found) {
+			let digest = match found {
+				Found::Absent => {
+					return Ok(PilotReadOutcome::MissingExpectedOutput(format!(
+						"The consumer found no {}.",
+						place_name(&file.place)
+					)));
+				}
+				// Other content lies at the place; its bytes prove nothing more.
+				Found::Blob(digest) if digest != file.digest.as_str() => digest.clone(),
+				Found::Blob(digest) => match hash(blobs.as_ref(), tenant, digest).await? {
+					Some(read) => read,
+					None => {
+						return Ok(PilotReadOutcome::Unverifiable {
+							reason: UnverifiableReason::PublicationPending,
+							detail: format!(
+								"The content of {} is not in storage yet.",
+								place_name(&file.place)
+							),
+						});
+					}
+				},
+				Found::Inline(digest) => digest.clone(),
+			};
+			let digest = Sha256Digest::parse(&digest)?;
+			if digest != file.digest {
+				mismatched.push(Mismatch {
+					deliverable: file.deliverable,
+					expected: file.digest.clone(),
+					observed: digest.clone(),
+				});
+			}
+			observed.push((file.deliverable, digest));
+		}
+		// The read took time. What counts is what the consumer may read now.
+		if self.locate(tenant, consumer, &result.files).await? != found {
+			return Ok(PilotReadOutcome::Unverifiable {
+				reason: UnverifiableReason::PublicationPending,
+				detail: "The delivered result changed while the consumer read it.".into(),
+			});
+		}
+		Ok(PilotReadOutcome::Read {
+			observed: if mismatched.is_empty() {
+				result.digest.clone()
+			} else {
+				item_result_digest(
+					&sample.text,
+					observed.iter().map(|(id, digest)| (*id, digest)),
+				)?
+			},
+			mismatched,
+		})
+	}
+}
+
+#[async_trait::async_trait]
+impl ConsumerReader for ConsumerRunReader<'_> {
+	async fn read(&self, sample: &Sample, consumer: Uuid) -> PilotReadOutcome {
+		provider_io::require_no_transaction("pilot gate consumer read");
+		match self.read_files(sample, consumer).await {
+			Ok(outcome) => outcome,
+			Err(error) => unverifiable(&error),
+		}
+	}
+
+	async fn may_read(&self, sample: &Sample, consumer: Uuid) -> bool {
+		let files = sample.result.as_ref().map_or(&[][..], |r| &r.files);
+		let tenant = sample.check.route.queue.tenant();
+		// Only a refusal revokes. An outage says nothing about the authority.
+		!self
+			.locate(tenant, consumer, files)
+			.await
+			.is_err_and(|error| error.is_forbidden())
+	}
+}
+
+fn unverifiable(error: &Error) -> PilotReadOutcome {
+	let (reason, detail) = match error {
+		error if error.is_forbidden() => (
+			UnverifiableReason::PermissionPending,
+			"The consumer may not read the delivered result.".to_owned(),
+		),
+		Error::NodeUnreachable { .. } => (
+			UnverifiableReason::SilentNode,
+			"The Node that holds the delivered result did not answer.".to_owned(),
+		),
+		Error::NotFound(_) => (
+			UnverifiableReason::PublicationPending,
+			"The delivered result is not visible to the consumer yet.".to_owned(),
+		),
+		error => {
+			tracing::warn!(%error, "reading a pilot sample as its consumer failed");
+			(
+				UnverifiableReason::TemporaryStorageUnavailable,
+				"The delivered result could not be read just now.".to_owned(),
+			)
+		}
+	};
+	PilotReadOutcome::Unverifiable { reason, detail }
+}
+
+fn place_name(place: &DeliverableBinding) -> String {
+	match place {
+		DeliverableBinding::DriveVersion {
+			normalized_path,
+			version,
+			..
+		} => format!("Drive file {normalized_path:?} at version {version}"),
+		DeliverableBinding::SpaceFile { path, .. } => format!("file {path:?} in the Space Base"),
+		DeliverableBinding::ThreadAttachment { attachment_id, .. } => {
+			format!("Thread Attachment {attachment_id}")
+		}
+		_ => "delivered file".into(),
+	}
+}
+
+/// Find one file under the access of the Run that works in `thread`.
+async fn look_up(
+	access: &mut Access,
+	tenant: &str,
+	thread: Uuid,
+	file: &ItemFile,
+) -> Result<Lookup> {
+	Ok(match &file.place {
+		DeliverableBinding::DriveVersion {
+			drive_id,
+			version,
+			normalized_path,
+			..
+		} => {
+			let node: Option<String> = native::query_scalar(
+				&Query::select()
+					.column(Alias::new("node"))
+					.from(Alias::new("drives"))
+					.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+					.and_where(Expr::col("id").eq(Expr::value(*drive_id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut **access.tx)
+			.await?;
+			let Some(node) = node else {
+				return Ok(Lookup::Found(Found::Absent));
+			};
+			let node = NodeName::parse(&node)?;
+			let digest = drives::repository::authorize_drive_file_digest(
+				access,
+				&node,
+				normalized_path,
+				Some(*version),
+			)
+			.await?;
+			Lookup::Found(digest.map_or(Found::Absent, Found::Blob))
+		}
+		DeliverableBinding::SpaceFile { space_id, path, .. } => {
+			// The consumer's sandbox mounts the Space of its own Thread.
+			if scratch::thread_space_id(&mut **access.tx, tenant, thread).await? != *space_id {
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ThreadVisibilityDenied,
+				));
+			}
+			let space = SpaceBaseVersion::objects()
+				.filter(SpaceBaseVersion::field_scratch_space_id().eq(*space_id))
+				.filter(SpaceBaseVersion::field_is_current().eq(true))
+				.all_with_executor(&mut **access.tx)
+				.await
+				.map_err(reinhardt::core::exception::Error::from)?
+				.pop()
+				.map(|version| Space {
+					digest: version.digest,
+					bytes: version.manifest_bytes as u64,
+				});
+			Lookup::InSpace {
+				space,
+				path: path.clone(),
+			}
+		}
+		DeliverableBinding::ThreadAttachment {
+			thread_id,
+			attachment_id,
+			..
+		} => {
+			let resource = access.thread(*thread_id).await?;
+			if !access.decide(&resource, "thread.read").await? {
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::ThreadVisibilityDenied,
+				));
+			}
+			let attachment = ChannelAttachment::objects()
+				.filter(ChannelAttachment::field_tenant().eq(tenant.to_owned()))
+				.filter(ChannelAttachment::field_id().eq(*attachment_id))
+				.all_with_executor(&mut **access.tx)
+				.await
+				.map_err(reinhardt::core::exception::Error::from)?
+				.pop();
+			Lookup::Found(match attachment {
+				None => Found::Absent,
+				Some(ChannelAttachment {
+					content: Some(content),
+					..
+				}) => Found::Inline(format!("{:x}", Sha256::digest(&content))),
+				Some(attachment) => Found::Blob(attachment.sha256),
+			})
+		}
+		DeliverableBinding::Folded { .. }
+		| DeliverableBinding::WorkQueueDelivery { .. }
+		| DeliverableBinding::ConsumerVerified { .. }
+		| DeliverableBinding::OutsideVersion { .. } => Lookup::Found(Found::Absent),
+	})
+}
+
+/// The SHA-256 of a stored object, computed while it streams. `None` when it is
+/// not stored.
+async fn hash(blobs: &dyn BlobStore, tenant: &str, digest: &str) -> Result<Option<String>> {
+	const CHUNK: usize = 64 * 1024;
+	let digest = digest
+		.parse()
+		.map_err(|_| Error::Invalid("Invalid content digest.".into()))?;
+	let Some(mut reader) = blobs.get(tenant, digest, None).await? else {
+		return Ok(None);
+	};
+	let mut hasher = Sha256::new();
+	let mut chunk = vec![0; CHUNK];
+	loop {
+		let read = reader.read(&mut chunk).await?;
+		if read == 0 {
+			return Ok(Some(format!("{:x}", hasher.finalize())));
+		}
+		hasher.update(&chunk[..read]);
+	}
+}

@@ -64,6 +64,9 @@ impl QueueId {
 	}
 }
 
+/// No Participant ID contains a control character.
+const CONSUMER_SEPARATOR: &str = "\n";
+
 /// Who produces, who consumes, with which tools, and where the output goes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "PilotEndpointsWire")]
@@ -127,6 +130,21 @@ impl PilotEndpoints {
 
 	pub fn consumer(&self) -> &str {
 		&self.consumer
+	}
+
+	/// The consumer side of a queue whose results go to `consumers`. Reading by
+	/// any of them proves that the results arrive.
+	pub fn consumer_of<'a>(consumers: impl IntoIterator<Item = &'a str>) -> String {
+		consumers
+			.into_iter()
+			.collect::<Vec<_>>()
+			.join(CONSUMER_SEPARATOR)
+	}
+
+	pub fn is_consumer(&self, who: &str) -> bool {
+		self.consumer
+			.split(CONSUMER_SEPARATOR)
+			.any(|consumer| consumer == who)
 	}
 
 	pub fn tools_fingerprint(&self) -> &str {
@@ -241,7 +259,11 @@ impl ConsumerReceipt {
 		verified_at: DateTime<Utc>,
 	) -> Result<Self> {
 		require_text("ConsumerReceipt item", [&binding.delivery.item_id])?;
-		if authority.consumer_role() != binding.route.endpoints.consumer() {
+		if !binding
+			.route
+			.endpoints
+			.is_consumer(authority.consumer_role())
+		{
 			return Err(Error::Invalid(
 				"ConsumerReceipt requires the authority of its intended consumer".into(),
 			));

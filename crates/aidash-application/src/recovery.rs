@@ -204,6 +204,13 @@ pub enum ExecutionFailure {
 	/// A database failure that waiting cannot fix. The Run ends with it as
 	/// its Terminal Cause (#1848).
 	Database(String),
+	/// A failure whose boundary the adapter knows but that has no recovery of
+	/// its own. It ends the Run like [`Self::Other`], and its settlement keeps
+	/// the boundary (ADR 0253).
+	Boundary {
+		failure: BoundaryFailure,
+		message: String,
+	},
 	Other(String),
 }
 
@@ -267,6 +274,7 @@ impl ExecutionFailure {
 			| Self::MediaRoute(_)
 			| Self::QueueLimit
 			| Self::ProjectionRetired(_)
+			| Self::Boundary { .. }
 			| Self::Other(_) => WaitKind::Person,
 		}
 	}
@@ -299,6 +307,7 @@ impl ExecutionFailure {
 			| Self::Throttle { message, .. }
 			| Self::TaskPodCapacityExhausted(message)
 			| Self::Database(message)
+			| Self::Boundary { message, .. }
 			| Self::Other(message) => message.clone(),
 			Self::ProjectionRetired(reason) => format!("PROJECTION_RETIRED: {reason}"),
 			Self::TaskPodCapacityPending(pending) => {

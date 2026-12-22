@@ -2515,6 +2515,116 @@ async fn send_hold_refuses_the_fourth_send_and_the_requester_can_lift_it(
 	assert!(scenario.card().await["send_holds"].is_null());
 }
 
+/// A note larger than its recipient's input room arrives as a reference, not as a
+/// new Attachment, and the recipient reads it back with `thread_read` (#1342).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_note_past_the_recipients_room_arrives_as_a_reference_it_reads_back(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	const HEAD: &str = "LONG-REPORT-HEAD";
+	let team = board_team(&["a", "b"], "Review the report.");
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Check the report."})),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call("work_handoff", json!({"instruction":"Check the report."})),
+			ask_user("Standing by."),
+		],
+	)
+	.await;
+	let root = scenario.advance_until(|run| run.recovery.team_wait).await;
+	// Every Participant uses the Card's model, so this is `b`'s room too.
+	let room = scenario.runtime.run_message_limit(&root).await.unwrap();
+	let long = format!("{HEAD} {}", "x".repeat(room));
+	let note = |content: &str| {
+		call(
+			"write_note",
+			json!({"thread":"room","named":["b"],"content":content}),
+		)
+	};
+	let mut from_a = VecDeque::from([note("Start with this."), note(&long)]);
+	scenario.respond_with(move |request| {
+		if request["tools"].as_array().is_none_or(Vec::is_empty)
+			|| request["tools"].to_string().contains("goal_propose")
+		{
+			return None;
+		}
+		if let Some(read) = required_read(request) {
+			return Some(read);
+		}
+		if run_message_catch_up(request) {
+			return Some(say("The long report was read."));
+		}
+		let next = (participant_id(&request["messages"].to_string()) == Some("a"))
+			.then(|| from_a.pop_front())
+			.flatten();
+		Some(next.unwrap_or_else(|| ask_user("Standing by.")))
+	});
+
+	let files = || async {
+		sqlx::query_scalar::<_, i64>("SELECT count(*) FROM drive_entries")
+			.fetch_one(scenario.runtime.store.pool.fixture_driver())
+			.await
+			.unwrap()
+	};
+	let files_before = files().await;
+
+	// `b` saw the note only through its own read.
+	let read_back = || {
+		scenario.requests.lock().unwrap().iter().any(|request| {
+			let text = request["messages"].to_string();
+			participant_id(&text) == Some("b") && text.contains(HEAD) && {
+				let context = common::captured_context(request);
+				assert!(
+					context["history"]
+						.as_array()
+						.unwrap()
+						.iter()
+						.any(|event| event["call"]["name"] == "thread_read"),
+					"the note was given inline"
+				);
+				true
+			}
+		})
+	};
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	for _ in 0..200 {
+		if read_back() {
+			break;
+		}
+		tick(&worker).await;
+	}
+	assert!(read_back(), "{}", last_tool(&scenario).await);
+
+	let store = &scenario.runtime.store;
+	let mut delivered = Vec::new();
+	for run in store.runs(&TEST_FIXTURE).await.unwrap() {
+		delivered.extend(
+			store
+				.run_inputs(&TEST_FIXTURE, run.id)
+				.await
+				.unwrap()
+				.into_iter()
+				.filter(|input| input.content == long),
+		);
+	}
+	assert_eq!(delivered.len(), 1, "delivered once");
+	assert!(delivered[0].reference_only);
+	assert!(delivered[0].message_id.is_some());
+	assert_eq!(
+		files().await,
+		files_before,
+		"no file stands in for the note"
+	);
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn send_hold_refusal_does_not_publish_a_person_participants_message(

@@ -3,8 +3,10 @@
 //! concurrency and Shared Outage contracts (ADR 0193, ADR 0244).
 pub mod delivery;
 pub mod execution;
+mod pilot;
 pub mod resolver;
 
+pub use pilot::PilotOccasion;
 pub use resolver::{
 	ItemActivity, ItemWaitResolver, ParticipantActivity, ParticipantWaitResolver,
 	QueueAdmissionWait,

@@ -106,7 +106,8 @@ fn names_of(graph: &LineageGraph, id: DeliverableId) -> Vec<String> {
 			DeliverableBinding::DriveVersion {
 				normalized_path, ..
 			} => Some(normalized_path.clone()),
-			DeliverableBinding::Folded { path, .. } => Some(path.clone()),
+			DeliverableBinding::Folded { path, .. }
+			| DeliverableBinding::SpaceFile { path, .. } => Some(path.clone()),
 			DeliverableBinding::ThreadAttachment { attachment_id, .. } => {
 				Some(attachment_id.to_string())
 			}

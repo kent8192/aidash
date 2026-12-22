@@ -104,6 +104,11 @@ impl Default for PilotGateConfig {
 }
 
 impl PilotGateConfig {
+	/// The largest number of accepted items that needs no pilot.
+	pub fn threshold(self) -> usize {
+		usize::try_from(self.bulk_threshold).unwrap_or(usize::MAX)
+	}
+
 	/// Without one allowed attempt or a deadline ahead, a retry would end in the
 	/// same Intervention at once.
 	fn is_valid(self) -> bool {
@@ -412,6 +417,14 @@ enum SamplePhase {
 	},
 }
 
+/// How far the current sample is, for the host that observes its queue row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SampleProgress {
+	Waiting,
+	Running(AttemptId),
+	Finished(AttemptId),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Standing {
@@ -580,6 +593,19 @@ impl PilotGate {
 		self.active.as_ref().map(|active| active.config_generation)
 	}
 
+	pub fn config(&self) -> Option<PilotGateConfig> {
+		self.active.as_ref().map(|active| active.config)
+	}
+
+	pub fn endpoints(&self) -> Option<&PilotEndpoints> {
+		self.active.as_ref().map(|active| &active.endpoints)
+	}
+
+	/// Whether the items of `wave` are already counted.
+	pub fn knows_wave(&self, wave: &str) -> bool {
+		self.waves.contains_key(wave)
+	}
+
 	pub fn epoch(&self) -> Option<u64> {
 		self.active.as_ref().map(|active| active.epoch)
 	}
@@ -645,6 +671,20 @@ impl PilotGate {
 	pub fn sample_item(&self) -> Option<&str> {
 		let sample = self.active.as_ref()?.sample.as_ref()?;
 		Some(&sample.item_id)
+	}
+
+	pub fn sample_progress(&self) -> Option<SampleProgress> {
+		let sample = self.active.as_ref()?.sample.as_ref()?;
+		Some(match &sample.phase {
+			SamplePhase::Waiting => SampleProgress::Waiting,
+			SamplePhase::Running { attempt_id } => SampleProgress::Running(*attempt_id),
+			SamplePhase::Finished { attempt_id, .. } => SampleProgress::Finished(*attempt_id),
+		})
+	}
+
+	/// The delivered result of the current sample, once the host recorded it.
+	pub fn sample_delivery(&self) -> Option<&PilotDelivery> {
+		self.active.as_ref()?.delivery()
 	}
 
 	pub fn verifier_item(&self) -> Option<&str> {

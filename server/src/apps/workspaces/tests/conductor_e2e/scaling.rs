@@ -13,6 +13,9 @@ use std::collections::BTreeMap;
 #[path = "scaling/expansion.rs"]
 mod expansion;
 
+#[path = "scaling/pilot.rs"]
+mod pilot;
+
 #[path = "scaling/publication.rs"]
 mod publication;
 
@@ -147,6 +150,37 @@ async fn open_queue_pinned(
 	plan: Plan,
 	conductor: Option<&str>,
 ) -> (Scenario, Shared) {
+	let (scenario, plan) = open_gated_queue(fixture, doc, limit, plan, conductor).await;
+	if !queue(&scenario).await["pilot"].is_null() {
+		waive_pilot(&scenario).await;
+		work_queue_evaluation_pass(&scenario.runtime, Utc::now())
+			.await
+			.unwrap();
+	}
+	(scenario, plan)
+}
+
+/// These tests are about the items after the pilot. A queue with ten items or
+/// fewer has none, and then this changes nothing.
+async fn waive_pilot(s: &Scenario) {
+	aidash_server::authorization::services::execution::testing::waive_pilot_gate_for_test(
+		&s.runtime,
+		s.thread,
+		QUEUE,
+		"The scaling fixtures exercise bulk concurrency",
+	)
+	.await
+	.unwrap();
+}
+
+/// `open_queue_pinned`, with the Pilot Gate that production starts.
+async fn open_gated_queue(
+	fixture: &common::ApplicationFixture,
+	doc: Value,
+	limit: Option<u32>,
+	plan: Plan,
+	conductor: Option<&str>,
+) -> (Scenario, Shared) {
 	let mut plan = plan;
 	plan.conductor = VecDeque::from([
 		call("goal_propose", json!({"goal": "Process every item."})),
@@ -171,24 +205,6 @@ async fn open_queue_pinned(
 		scenario.pin_conductor(version).await;
 	}
 	scenario.advance_until(|run| run.recovery.team_wait).await;
-	if doc["load_balancing"][0]["source"]["items"]
-		.as_array()
-		.is_some_and(|items| {
-			items.len()
-				> aidash_domain::settlement::PilotGateConfig::default().bulk_threshold as usize
-		}) {
-		aidash_server::authorization::services::execution::testing::waive_pilot_gate_for_test(
-			&scenario.runtime,
-			scenario.thread,
-			QUEUE,
-			"AIMD scaling E2E fixture waives Pilot Gate to exercise bulk concurrency",
-		)
-		.await
-		.unwrap();
-		work_queue_evaluation_pass(&scenario.runtime, Utc::now())
-			.await
-			.unwrap();
-	}
 	(scenario, plan)
 }
 
@@ -1258,6 +1274,8 @@ async fn resume_as_person(s: &Scenario) -> (u16, Value) {
 		json!({}),
 	)
 	.await;
+	// A resume ends an earlier waiver: the reopened items are a new round.
+	waive_pilot(s).await;
 	// The server's evaluation loop starts the resumed items.
 	evaluate(s).await;
 	resumed
@@ -1279,6 +1297,7 @@ async fn resume_as_conductor(s: &Scenario, key: &str) -> Value {
 		)
 		.await
 		.unwrap();
+	waive_pilot(s).await;
 	evaluate(s).await;
 	result
 }

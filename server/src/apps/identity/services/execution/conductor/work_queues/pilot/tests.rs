@@ -1,66 +1,84 @@
-//! PostgreSQL integration tests for Pilot Gate `OutsideTx` consumer-authority
-//! verification, `ConfirmedDigestMismatch` taint, zero-taint `Unverifiable`
-//! bounded Intervention escalation, a person's waiver, #1342 `reference_only`
-//! delivery & idempotent retry, and #1344 immutable deliverable resolution
-//! (ADR 0253 Sections 4 & 6).
+//! PostgreSQL integration tests of the Pilot Gate: the consumer's own read, the
+//! taint of exactly the files that changed, the deadline, what voids a proof, the
+//! races between readers, dispatch and operators, and the #1342 `reference_only`
+//! delivery (ADR 0253 Sections 4 and 6).
 
 use super::*;
 use crate::apps::{
+	drives::models::DrivesRow,
 	execution::{
 		models::{
 			RunInput,
 			subnode_journal::{Append, Stream},
 		},
-		test_database::{DatabaseFixture, database},
+		repositories::work_queue_signals,
+		test_database::{DatabaseFixture, DatabaseFuture, database},
 	},
 	workspaces::{
 		models::{Message as MessageRecord, NewMessage, Publisher},
-		repositories::{lineage, topology::test_fixtures::FixtureEnv},
+		repositories::{
+			lineage::{
+				self,
+				outputs::{Output, Place},
+			},
+			topology::test_fixtures::FixtureEnv,
+		},
 	},
 };
+use aidash_application::ports::blob_store::BlobStore as _;
 use aidash_domain::{
+	NewTask,
 	provenance::Audience,
 	settlement::{
-		AttemptEnd, AttemptId, BoundaryFailure, ContextFailureCode, DeliverableBinding,
-		DeliverableId, DeliverableKind, NonEmptyReason, PilotDelivery, PilotEndpoints,
-		PilotGateConfig, PilotGateInput, PilotInterventionReason, PilotVerificationOutcome,
-		ProducedDeliverable, QueueAdmissionDecision, QueueId, Sha256Digest, TaintTrigger,
-		UnverifiableReason, VerificationAuthority,
+		AttemptId, BoundaryFailure, ContextFailureCode, DeliverableBinding, DeliverableId,
+		QueueAdmissionDecision, TaintTrigger,
 	},
 	topology::{
-		QueueItemSpec,
-		journal::{Change, Command},
-		work_queue::delivery::{Delivery, Destination},
+		ALL_PARTICIPANTS, QueueItemSpec,
+		journal::{AppliedTopology, Change, Command, Outcome, ParticipantBinding},
+		work_queue::delivery::{Action, Decision as RecipientDecision, Delivery},
 	},
 };
-use chrono::{Duration, Utc};
-use reinhardt::query::{
-	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+use aidash_integrations::blob_store::LocalBlobStore;
+use chrono::Duration;
+use reinhardt::{
+	db::{backends::TransactionExecutor as _, orm::Model as _, orm::execution::convert_values},
+	query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder},
 };
 use rstest::rstest;
-use serde_json::json;
-use std::sync::{
-	Arc,
-	atomic::{AtomicBool, Ordering},
+use std::{
+	collections::{BTreeMap, BTreeSet},
+	future::Future,
+	sync::{
+		Arc,
+		atomic::{AtomicBool, AtomicUsize, Ordering},
+	},
 };
-use uuid::Uuid;
 
-struct ScriptedReader {
-	outcome: PilotReadOutcome,
-	saw_no_tx: Arc<AtomicBool>,
-}
+const QUEUE: &str = "bulk-ocr";
+const TEXT: &str = "The page is transcribed.";
 
-#[async_trait::async_trait]
-impl ConsumerAuthorityReader for ScriptedReader {
-	async fn read_under_consumer_authority(
-		&self,
-		_deliverable_id: DeliverableId,
-		_authority: &VerificationAuthority,
-		_destination: &str,
-	) -> PilotReadOutcome {
-		provider_io::require_no_transaction("scripted consumer read");
-		self.saw_no_tx.store(true, Ordering::SeqCst);
-		self.outcome.clone()
+/// Debug builds need more stack for these futures than a test thread has. The
+/// one runtime on the deeper thread owns the fixture, its pools and the test.
+fn on_deep_stack<F>(
+	database: DatabaseFuture,
+	test: impl FnOnce(DatabaseFixture) -> F + Send + 'static,
+) where
+	F: Future<Output = ()>,
+{
+	let ran = std::thread::Builder::new()
+		.stack_size(16 * 1024 * 1024)
+		.spawn(move || {
+			tokio::runtime::Builder::new_current_thread()
+				.enable_all()
+				.build()
+				.unwrap()
+				.block_on(async move { test(database.await).await });
+		})
+		.unwrap()
+		.join();
+	if let Err(panic) = ran {
+		std::panic::resume_unwind(panic);
 	}
 }
 
@@ -140,477 +158,1025 @@ fn queue_doc_json(items: usize) -> serde_json::Value {
 	})
 }
 
+/// A conducted Card whose queue accepted its items through the journal, as in
+/// production, so its gate came to be there.
 struct PilotCard {
+	env: FixtureEnv,
 	federation: Federation,
-	card_thread: Uuid,
+	blobs: Arc<LocalBlobStore>,
+	_root: tempfile::TempDir,
+	thread: Uuid,
 	root_task: Uuid,
-	deliverable_id: DeliverableId,
-	digest: Sha256Digest,
-	delivery_id: Uuid,
+	conductor: Uuid,
+	collector_task: Uuid,
 }
 
 impl PilotCard {
-	fn request(&self, now: chrono::DateTime<Utc>) -> PilotVerificationRequest {
-		PilotVerificationRequest {
-			root_thread_id: self.card_thread,
-			queue_name: "bulk-ocr".into(),
-			delivery_ref: Some(self.delivery_id),
-			authority: VerificationAuthority::IntendedConsumerRole {
-				role: "collector".into(),
+	async fn new(database: &DatabaseFixture, tenant: &str, items: usize) -> Self {
+		let mut env = FixtureEnv::new(database, tenant).await;
+		let root = tempfile::tempdir().unwrap();
+		let blobs = Arc::new(LocalBlobStore::new(root.path()).unwrap());
+		env.store.capabilities = env
+			.store
+			.capabilities
+			.clone()
+			.with_blob_store(blobs.clone());
+		let mut tx = env.begin().await;
+		let (thread, conductor) = env.seed_conducted_card(&mut tx, "Pilot Gate").await;
+		let applied = Stream {
+			tenant: env.tenant.clone(),
+			node: env.node.as_str().into(),
+			card: thread,
+			subnode: thread,
+		}
+		.append(
+			tx.as_mut(),
+			Command {
+				sender_task: None,
+				expected_sequence: 0,
+				cause: None,
+				dedup_key: "apply".into(),
+				trace_id: thread,
+				at: Utc::now(),
+				change: Change::TopologyApplied(Box::new(AppliedTopology {
+					document: aidash_domain::topology::parse(
+						&queue_doc_json(1).to_string(),
+						&ALL_PARTICIPANTS,
+					)
+					.unwrap(),
+					conductor: conductor.id,
+					links: BTreeMap::new(),
+					limits: BTreeMap::from([(QUEUE.to_owned(), 1)]),
+					bindings: ["worker", "collector"]
+						.map(|member| (member.to_owned(), binding()))
+						.into(),
+				})),
 			},
+			None,
+		)
+		.await
+		.unwrap();
+		assert!(matches!(applied, Append::Written(ref event, ..)
+			if !matches!(event.change, Change::Refused(_))));
+		let collector_task = task(&env, &mut tx, thread, Some(conductor.task_id), "Collect").await;
+		let collector = env
+			.seed_agent_run(&mut tx, thread, collector_task, "research")
+			.await;
+		let mut state = read(&mut tx, thread).await;
+		for (key, change) in [
+			(
+				"join",
+				Change::ParticipantJoined {
+					participant: "collector".into(),
+					task: collector_task,
+				},
+			),
+			(
+				"run",
+				Change::RunBound {
+					participant: "collector".into(),
+					run: collector.id,
+				},
+			),
+			(
+				"enqueue",
+				Change::Enqueued {
+					queue: QUEUE.into(),
+					waiter: None,
+					wave: Some("pages".into()),
+					items: (1..=items)
+						.map(|n| QueueItemSpec {
+							item_id: item(n),
+							instruction: format!("Process item {n}"),
+							inputs: vec![],
+							completion_criteria: None,
+							evidence_requirements: vec![],
+						})
+						.collect(),
+				},
+			),
+		] {
+			state
+				.change_in(&env.store, tx.as_mut(), change, key.into())
+				.await
+				.unwrap();
+		}
+		tx.commit().await.unwrap();
+		Self {
+			federation: test_federation(env.store.clone()),
+			env,
+			blobs,
+			_root: root,
+			thread,
+			root_task: conductor.task_id,
+			conductor: conductor.id,
+			collector_task,
+		}
+	}
+
+	fn at(&self, now: DateTime<Utc>) -> GateAt {
+		GateAt {
+			root_thread_id: self.thread,
+			queue_name: QUEUE.into(),
 			now,
 		}
 	}
-}
 
-/// A queue above the threshold whose first item is the pilot sample, has
-/// succeeded, and has one delivered result that nobody has read yet.
-async fn seed_pilot_card(env: &FixtureEnv, bytes: &[u8], item_count: usize) -> PilotCard {
-	let mut tx = env.begin().await;
-	let (card_thread, root_run) = env.seed_conducted_card(&mut tx, "Pilot Gate").await;
-	let root_task = root_run.task_id;
-	let doc_json = queue_doc_json(item_count);
-	env.seed_saved_topology(&mut tx, card_thread, root_run.id, &doc_json, None)
+	async fn step(
+		&self,
+		now: DateTime<Utc>,
+		reader: &dyn ConsumerReader,
+	) -> PilotVerificationStepResult {
+		step(
+			&self.federation,
+			Host::Subject(&self.env.alice),
+			&self.at(now),
+			reader,
+		)
+		.await
+		.unwrap()
+	}
+
+	/// The production reader, with the access of the subject the consumer Run
+	/// acts for.
+	fn reader(&self) -> ConsumerRunReader<'_> {
+		ConsumerRunReader::as_subject(&self.federation, self.env.bob.clone())
+	}
+
+	async fn state(&self) -> Saved {
+		let mut tx = self.env.begin().await;
+		let state = read(&mut tx, self.thread).await;
+		tx.commit().await.unwrap();
+		state
+	}
+
+	async fn gate(&self) -> PilotGate {
+		self.state().await.runtime.queues[QUEUE]
+			.state
+			.pilot_gate
+			.clone()
+			.unwrap()
+	}
+
+	async fn admitted(&self, n: usize) -> bool {
+		matches!(
+			self.state().await.runtime.queues[QUEUE]
+				.state
+				.pilot_admission(&item(n), Utc::now()),
+			Some(QueueAdmissionDecision::Admit(_))
+		)
+	}
+
+	/// Start item `n` as the dispatcher does. The journal refuses an item that the
+	/// gate does not admit.
+	async fn dispatch(&self, n: usize) -> Result<Uuid> {
+		let mut access = Access::begin(&self.env.store, &self.env.alice).await?;
+		let result = async {
+			assert!(teams::lock_open_root(&mut access, self.thread).await?);
+			let created = task(&self.env, access.tx.native_mut(), self.thread, None, "Item").await;
+			work_queue_signals::mark_work_queue_item(
+				access.tx.native_mut(),
+				&self.env.tenant,
+				created,
+			)
+			.await?;
+			let mut state = read(access.tx.native_mut(), self.thread).await;
+			state
+				.change_in(
+					&self.env.store,
+					&mut **access.tx,
+					Change::ItemDispatched {
+						queue: QUEUE.into(),
+						item: item(n),
+						task: created,
+						budget_refused: false,
+						thread: Some(self.thread),
+					},
+					format!("dispatch:{created}"),
+				)
+				.await?;
+			Ok(created)
+		}
 		.await;
+		access.finish(result).await
+	}
 
-	let items: Vec<QueueItemSpec> = (1..=item_count)
-		.map(|i| QueueItemSpec {
-			item_id: format!("item-{i:04}"),
-			instruction: format!("Process item {i}"),
-			inputs: vec![],
-			completion_criteria: None,
-			evidence_requirements: vec![],
-		})
-		.collect();
-	let stream = Stream {
-		tenant: env.tenant.clone(),
-		node: env.node.as_str().into(),
-		card: card_thread,
-		subnode: card_thread,
-	};
-	let now = Utc::now();
-	let command = |expected_sequence, dedup_key: &str, change| Command {
-		sender_task: None,
-		expected_sequence,
-		cause: None,
-		dedup_key: dedup_key.into(),
-		trace_id: card_thread,
-		at: now,
-		change,
-	};
-	let res = stream
-		.append(
+	/// Dispatch item `n`, let it hand over `files` and settle it, then deliver its
+	/// result to the collector. Returns the Deliverables of the files.
+	async fn finish(&self, n: usize, files: &[Output]) -> Vec<DeliverableId> {
+		let worked = self.dispatch(n).await.unwrap();
+		let mut tx = self.env.begin().await;
+		let tenant = &self.env.tenant;
+		let ids = lineage::outputs::record_in(tx.as_mut(), tenant, worked, None, files)
+			.await
+			.unwrap();
+		lineage::outputs::record_item_result_in(
 			tx.as_mut(),
-			command(
-				1,
-				"pilot-seed:enqueue",
-				Change::Enqueued {
-					queue: "bulk-ocr".into(),
-					waiter: None,
-					wave: Some("wave-1".into()),
-					items,
-				},
-			),
-			None,
+			tenant,
+			worked,
+			AttemptId::for_queue_item(worked),
+			TEXT,
 		)
 		.await
 		.unwrap();
-	assert!(matches!(
-		res,
-		Append::Written(ref ev, _, _) if !matches!(ev.change, Change::Refused(_))
-	));
-
-	// Register the produced Deliverable with its expected SHA-256 digest.
-	let deliverable_id = DeliverableId::new();
-	let digest = sha256_digest(bytes).unwrap();
-	let attempt_id = AttemptId::new();
-	let produced = ProducedDeliverable::new(
-		deliverable_id,
-		attempt_id,
-		"worker",
-		DeliverableKind::DriveFile,
-		Some(digest.clone()),
-		Some(bytes.len() as u64),
-	)
-	.unwrap();
-	lineage::record_produced_in(tx.as_mut(), &env.tenant, root_task, &produced)
-		.await
-		.unwrap();
-
-	let gate = QueueId::new(env.tenant.clone(), card_thread, "bulk-ocr").unwrap();
-	let mut queue = super::super::super::journal::read(tx.as_mut(), card_thread)
-		.await
-		.unwrap()
-		.unwrap()
-		.state
-		.queues["bulk-ocr"]
-		.state
-		.clone();
-	let mut events = Vec::new();
-	for input in [
-		PilotGateInput::Activate {
-			config: PilotGateConfig {
-				bulk_threshold: 10,
-				max_repair_attempts: 2,
-				unverifiable_deadline_secs: 60,
-			},
-			endpoints: PilotEndpoints::new("worker", "collector", "tools-v1", "drive://out")
-				.unwrap(),
-		},
-		PilotGateInput::WaveAccepted {
-			wave: "wave-1".into(),
-			items: item_count as u32,
-		},
-		PilotGateInput::AttemptStarted {
-			item_id: "item-0001".into(),
-			attempt_id,
-		},
-		PilotGateInput::AttemptEnded {
-			item_id: "item-0001".into(),
-			attempt_id,
-			end: AttemptEnd::Succeeded,
-		},
-		PilotGateInput::DeliveryRecorded(PilotDelivery {
-			item_id: "item-0001".into(),
-			attempt_id,
-			deliverable_id,
-			delivery_version: 0,
-			digest: digest.clone(),
-		}),
-	] {
-		let step = queue.decide_pilot(&gate, &input, now).unwrap();
-		queue.record_pilot(&gate, &step).unwrap();
-		events.extend(step);
-	}
-	let res = stream
-		.append(
-			tx.as_mut(),
-			command(
-				2,
-				"pilot-seed:gate",
-				Change::PilotGateRecorded {
-					queue: "bulk-ocr".into(),
-					gate,
-					events,
+		let mut state = read(&mut tx, self.thread).await;
+		state
+			.change_in(
+				&self.env.store,
+				tx.as_mut(),
+				Change::Settled {
+					queue: QUEUE.into(),
+					item: item(n),
+					task: worked,
+					outcome: Outcome::Completed {
+						summary: Some(TEXT.into()),
+						acp: None,
+					},
 				},
+				format!("settle:{worked}"),
+			)
+			.await
+			.unwrap();
+		sync_queue(&mut state, QUEUE)
+			.unwrap()
+			.ensure_execution_with_progress(
+				&item(n),
+				|| super::super::ItemExecution::new(item(n), 1, BTreeSet::from(["worker".into()])),
+				|progress| {
+					let mut delivery = Delivery::new("collector".into(), None);
+					delivery.destination = Destination::Member {
+						task: self.collector_task,
+						message: Uuid::new_v4(),
+					};
+					progress.deliveries.insert(Uuid::new_v4(), delivery);
+				},
+			);
+		persist_state_in_tx(tx.as_mut(), self.thread, &mut state)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		ids
+	}
+
+	/// The collector decides about the delivery of item `n`, and the gate hears
+	/// of the new version in the same transaction.
+	async fn decide_delivery(&self, n: usize, decision: Action) {
+		let mut access = Access::begin(&self.env.store, &self.env.bob).await.unwrap();
+		let result = async {
+			assert!(teams::lock_open_root(&mut access, self.thread).await?);
+			let mut state = read(access.tx.native_mut(), self.thread).await;
+			state
+				.runtime
+				.queues
+				.get_mut(QUEUE)
+				.unwrap()
+				.update_progress(&item(n), |progress| {
+					let delivery = progress.deliveries.values_mut().next().unwrap();
+					let version = delivery.version();
+					delivery
+						.decide(
+							version,
+							RecipientDecision {
+								decision,
+								reason: (decision != Action::Accept).then_some(
+									aidash_domain::topology::work_queue::delivery::Reason::Access,
+								),
+								explanation: None,
+							},
+						)
+						.unwrap();
+				})
+				.unwrap();
+			refresh_delivery_in(
+				&self.env.store,
+				&mut **access.tx,
+				&mut state,
+				QUEUE,
+				Utc::now(),
+			)
+			.await?;
+			persist_state_in_tx(&mut **access.tx, self.thread, &mut state).await
+		}
+		.await;
+		access.finish(result).await.unwrap();
+	}
+
+	/// A Drive file of the tenant's Node, recorded with the digest of `recorded`.
+	async fn drive_file(&self, path: &str, content: &[u8], recorded: &[u8]) -> Output {
+		let stored = self
+			.blobs
+			.put_stream(
+				&self.env.tenant,
+				Box::pin(std::io::Cursor::new(content.to_vec())),
+			)
+			.await
+			.unwrap();
+		let mut tx = self.env.begin().await;
+		let (drive_id, version) = next_drive_version(&self.env, &mut tx).await;
+		let tenant = self.env.tenant.clone();
+		for (table, columns, values) in [
+			(
+				"core_blobs",
+				&["tenant", "digest", "size"][..],
+				vec![
+					reinhardt::query::Value::from(tenant.clone()),
+					stored.digest.to_string().into(),
+					(stored.size as i64).into(),
+				],
 			),
-			None,
+			(
+				"drive_entries",
+				&[
+					"id",
+					"tenant",
+					"drive_id",
+					"path",
+					"digest",
+					"size",
+					"media_type",
+					"added_in_version",
+					"indexed",
+				][..],
+				vec![
+					Uuid::new_v4().into(),
+					tenant.into(),
+					drive_id.into(),
+					path.to_owned().into(),
+					stored.digest.to_string().into(),
+					(stored.size as i64).into(),
+					"text/plain".into(),
+					version.into(),
+					false.into(),
+				],
+			),
+		] {
+			let (sql, values) = Query::insert()
+				.into_table(Alias::new(table))
+				.columns(columns.iter().map(|column| Alias::new(*column)))
+				.values_panic(values)
+				.build(PostgresQueryBuilder);
+			tx.execute(&sql, convert_values(values)).await.unwrap();
+		}
+		tx.commit().await.unwrap();
+		output(drive_id, version, path, recorded)
+	}
+
+	async fn tainted(&self) -> Vec<(DeliverableId, TaintTrigger)> {
+		let mut tx = self.env.begin().await;
+		let graph = lineage::load_graph_in(tx.as_mut(), &self.env.tenant, self.root_task)
+			.await
+			.unwrap();
+		graph
+			.taints()
+			.values()
+			.map(|taint| (taint.deliverable_id, taint.trigger.clone()))
+			.collect()
+	}
+
+	/// The gate events of the whole journal, in order.
+	async fn gate_events(&self) -> Vec<PilotGateEvent> {
+		let mut tx = self.env.begin().await;
+		let rows: Vec<serde_json::Value> = native::query_scalar(
+			&Query::select()
+				.column(Alias::new("event"))
+				.from(Alias::new("subnode_journal_events"))
+				.and_where(Expr::col("subnode").eq(Expr::value(self.thread)))
+				.order_by(Alias::new("sequence"), reinhardt::query::Order::Asc)
+				.to_string(PostgresQueryBuilder),
 		)
+		.scalar_all(tx.as_mut())
 		.await
 		.unwrap();
-	assert!(matches!(
-		res,
-		Append::Written(ref ev, _, _) if !matches!(ev.change, Change::Refused(_))
-	));
+		rows.into_iter()
+			.filter_map(|row| {
+				match serde_json::from_value::<journal::Event>(row)
+					.unwrap()
+					.change
+				{
+					Change::PilotGateRecorded { events, .. } => Some(events),
+					_ => None,
+				}
+			})
+			.flatten()
+			.collect()
+	}
 
-	let mut state = super::super::super::journal::read(tx.as_mut(), card_thread)
-		.await
-		.unwrap()
-		.unwrap();
-	assert_eq!(
-		state.state.queues["bulk-ocr"].state.pilot_gate, queue.pilot_gate,
-		"replaying the journal reaches the decided state"
-	);
-	state.runtime.conductor = Some(root_run.id);
-
-	// Attach one delivered WorkQueueDelivery on item-0001 so verification binds directly without a wave manifest.
-	let delivery_id = Uuid::new_v4();
-	state
-		.runtime
-		.queues
-		.get_mut("bulk-ocr")
-		.unwrap()
-		.ensure_execution_with_progress(
-			"item-0001",
-			|| super::super::ItemExecution::new("item-0001", 1, BTreeSet::from(["worker".into()])),
-			|prog| {
-				let mut d = Delivery::new("collector".into(), None);
-				d.destination = Destination::Member {
-					task: root_task,
-					message: Uuid::new_v4(),
-				};
-				prog.deliveries.insert(delivery_id, d);
-			},
-		);
-	persist_state_in_tx(tx.as_mut(), card_thread, &mut state)
-		.await
-		.unwrap();
-	tx.commit().await.unwrap();
-
-	PilotCard {
-		federation: test_federation(env.store.clone()),
-		card_thread,
-		root_task,
-		deliverable_id,
-		digest,
-		delivery_id,
+	async fn conductor_notices(&self, about: &str) -> usize {
+		let mut tx = self.env.begin().await;
+		RunInput::for_run(tx.as_mut(), self.conductor)
+			.await
+			.unwrap()
+			.iter()
+			.filter(|input| input.content.contains(about))
+			.count()
 	}
 }
 
-#[rstest]
-#[tokio::test]
-async fn outside_tx_consumer_verification_clears_pilot_mismatch_taints_and_unverifiable_escalates(
-	#[future] database: DatabaseFixture,
-) {
-	let database = database.await;
-	// Run on a 16 MiB stack to avoid debug-mode stack overflow in nested async verification futures
-	// (matching journal_hybrid_cache.rs / tool_batches.rs).
-	std::thread::Builder::new()
-		.stack_size(16 * 1024 * 1024)
-		.spawn(move || {
-			tokio::runtime::Builder::new_current_thread()
-				.enable_all()
-				.build()
-				.unwrap()
-				.block_on(async move {
-					let env = FixtureEnv::new(&database, "pilot-outside-tx").await;
-					let expected_bytes = b"pilot deliverable body";
-					let now = Utc::now();
-					let saw_no_tx = Arc::new(AtomicBool::new(false));
-					let unverifiable_reader = ScriptedReader {
-						outcome: PilotReadOutcome::Unverifiable {
-							reason: UnverifiableReason::PermissionPending,
-							detail: "ACL propagation pending".into(),
-						},
-						saw_no_tx: saw_no_tx.clone(),
-					};
-					let ok_reader = ScriptedReader {
-						outcome: PilotReadOutcome::Bytes(expected_bytes.to_vec()),
-						saw_no_tx: Arc::new(AtomicBool::new(false)),
-					};
-
-					// 1. A transient Unverifiable creates no taint, and the next check may still pass.
-					let card = seed_pilot_card(&env, expected_bytes, 15).await;
-					let first = verify_pilot_delivery_outside_tx(
-						&card.federation,
-						&env.bob,
-						&card.request(now),
-						&unverifiable_reader,
-					)
-					.await
-					.unwrap();
-					assert!(saw_no_tx.load(Ordering::SeqCst));
-					assert!(matches!(
-						first,
-						PilotVerificationStepResult::Unverifiable {
-							reason: UnverifiableReason::PermissionPending,
-							deadline_at: Some(_),
-							intervention: None,
-						}
-					));
-					assert!(taints(&env, &card).await.is_empty());
-					let verified = verify_pilot_delivery_outside_tx(
-						&card.federation,
-						&env.bob,
-						&card.request(now + Duration::seconds(1)),
-						&ok_reader,
-					)
-					.await
-					.unwrap();
-					assert!(matches!(
-						verified,
-						PilotVerificationStepResult::Verified { .. }
-					));
-					{
-						let mut tx = env.begin().await;
-						let refs = lineage::resolve_settled_deliverable_refs_in(
-							tx.as_mut(),
-							&env.tenant,
-							card.root_task,
-							&[card.deliverable_id],
-							None,
-						)
-						.await
-						.unwrap();
-						assert_eq!(refs.len(), 1);
-						assert!(
-							refs[0]
-								.bindings
-								.iter()
-								.any(|b| matches!(b, DeliverableBinding::ConsumerVerified { .. }))
-						);
-						assert!(
-							refs[0]
-								.bindings
-								.iter()
-								.any(|b| matches!(b, DeliverableBinding::WorkQueueDelivery { .. }))
-						);
-					}
-					{
-						let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
-						let saved = super::super::super::saved(&mut access, card.card_thread)
-							.await
-							.unwrap()
-							.unwrap();
-						let q = &saved.runtime.queues["bulk-ocr"].state;
-						assert!(matches!(
-							q.pilot_gate.as_ref().and_then(PilotGate::verification),
-							Some(PilotVerificationOutcome::Verified { .. })
-						));
-						assert!(matches!(
-							q.pilot_admission("item-0002", now),
-							Some(QueueAdmissionDecision::Admit(_))
-						));
-						access.finish(Ok::<(), Error>(())).await.unwrap();
-					}
-					// A verified queue has no check to start.
-					let again = verify_pilot_delivery_outside_tx(
-						&card.federation,
-						&env.bob,
-						&card.request(now + Duration::seconds(2)),
-						&ok_reader,
-					)
-					.await
-					.unwrap();
-					assert_eq!(again, PilotVerificationStepResult::Stale);
-
-					// 2. The deadline of the first unverifiable check raises an Intervention.
-					let card = seed_pilot_card(&env, expected_bytes, 15).await;
-					for (seconds, expected) in [
-						(0, None),
-						(
-							60,
-							Some(PilotInterventionReason::UnverifiableDeadlineExceeded),
-						),
-					] {
-						let step = verify_pilot_delivery_outside_tx(
-							&card.federation,
-							&env.bob,
-							&card.request(now + Duration::seconds(seconds)),
-							&unverifiable_reader,
-						)
-						.await
-						.unwrap();
-						let PilotVerificationStepResult::Unverifiable { intervention, .. } = step
-						else {
-							panic!("expected an unverifiable step, got {step:?}");
-						};
-						assert_eq!(intervention, expected);
-					}
-					assert!(taints(&env, &card).await.is_empty());
-
-					// 3. A confirmed digest mismatch taints the Deliverable and ends the sample.
-					let card = seed_pilot_card(&env, expected_bytes, 15).await;
-					let mismatch_reader = ScriptedReader {
-						outcome: PilotReadOutcome::Bytes(b"corrupted bytes".to_vec()),
-						saw_no_tx: Arc::new(AtomicBool::new(false)),
-					};
-					let mismatch = verify_pilot_delivery_outside_tx(
-						&card.federation,
-						&env.bob,
-						&card.request(now),
-						&mismatch_reader,
-					)
-					.await
-					.unwrap();
-					assert_eq!(
-						mismatch,
-						PilotVerificationStepResult::RepairableFailure {
-							attempts: 1,
-							taint_recorded: true,
-							intervention: None,
-						}
-					);
-					let recorded = taints(&env, &card).await;
-					assert_eq!(recorded.len(), 1);
-					assert!(matches!(
-						&recorded[0],
-						TaintTrigger::ConfirmedDigestMismatch { expected, .. } if *expected == card.digest
-					));
-					// The next sample has not run yet, so there is nothing to read.
-					let next = verify_pilot_delivery_outside_tx(
-						&card.federation,
-						&env.bob,
-						&card.request(now + Duration::seconds(1)),
-						&mismatch_reader,
-					)
-					.await
-					.unwrap();
-					assert_eq!(next, PilotVerificationStepResult::Stale);
-				});
-		})
-		.unwrap()
-		.join()
-		.unwrap();
+fn item(n: usize) -> String {
+	format!("item-{n:04}")
 }
 
-async fn taints(env: &FixtureEnv, card: &PilotCard) -> Vec<TaintTrigger> {
-	let mut tx = env.begin().await;
-	lineage::load_graph_in(tx.as_mut(), &env.tenant, card.root_task)
+fn binding() -> ParticipantBinding {
+	ParticipantBinding {
+		agent: aidash_domain::registry::EntityRef {
+			id: "research".into(),
+			version: "1.0.0".into(),
+		},
+		model: None,
+		allowance: aidash_domain::subnodes::Allowance {
+			tools: Default::default(),
+			secrets: Default::default(),
+		},
+		role_prompt: None,
+	}
+}
+
+fn output(drive_id: Uuid, version: i64, path: &str, content: &[u8]) -> Output {
+	use sha2::Digest as _;
+	Output {
+		place: Place::Drive {
+			drive_id,
+			version,
+			path: path.into(),
+		},
+		digest: Some(format!("{:x}", sha2::Sha256::digest(content))),
+		bytes: Some(content.len() as u64),
+	}
+}
+
+async fn read(tx: &mut native::Transaction, thread: Uuid) -> Saved {
+	super::super::super::journal::read(tx.as_mut(), thread)
 		.await
 		.unwrap()
-		.taints()
-		.values()
-		.map(|taint| taint.trigger.clone())
-		.collect()
-}
-
-#[rstest]
-#[tokio::test]
-async fn a_waiver_needs_the_gate_state_the_person_saw(#[future] database: DatabaseFixture) {
-	let database = database.await;
-	// Run on a 16 MiB stack to avoid debug-mode stack overflow in nested async waiver futures.
-	std::thread::Builder::new()
-		.stack_size(16 * 1024 * 1024)
-		.spawn(move || {
-			tokio::runtime::Builder::new_current_thread()
-				.enable_all()
-				.build()
-				.unwrap()
-				.block_on(async move {
-					let env = FixtureEnv::new(&database, "pilot-waive").await;
-					let card = seed_pilot_card(&env, b"data", 15).await;
-					let epoch = verification(&env, &card).await.1;
-
-					let stale = decide_as_person(
-						&card.federation,
-						Actor::Subject(env.alice.clone()),
-						card.card_thread,
-						"bulk-ocr",
-						epoch + 1,
-						&Decision::parse("waive", "Waiver for another state").unwrap(),
-					)
-					.await;
-					assert!(matches!(stale, Err(Error::Conflict(_))), "{stale:?}");
-
-					decide_as_person(
-						&card.federation,
-						Actor::Subject(env.alice.clone()),
-						card.card_thread,
-						"bulk-ocr",
-						epoch,
-						&Decision::parse("waive", "Explicit operator waiver").unwrap(),
-					)
-					.await
-					.unwrap();
-					assert!(matches!(
-						verification(&env, &card).await.0,
-						Some(PilotVerificationOutcome::ExplicitWaiver { waived_by, .. })
-							if waived_by == "alice"
-					));
-				});
-		})
 		.unwrap()
-		.join()
-		.unwrap();
 }
 
-async fn verification(
+async fn task(
 	env: &FixtureEnv,
-	card: &PilotCard,
-) -> (Option<PilotVerificationOutcome>, u64) {
-	let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
-	let saved = super::super::super::saved(&mut access, card.card_thread)
+	tx: &mut native::Transaction,
+	thread: Uuid,
+	parent_id: Option<Uuid>,
+	title: &str,
+) -> Uuid {
+	let new = NewTask {
+		task_model: None,
+		title: title.into(),
+		description: title.into(),
+		goal: Some("Complete".into()),
+		requirements: json!({}),
+		dependencies: vec![],
+		parent_id,
+	};
+	env.store
+		.create_task_in(tx, thread, &new, "alice", None)
 		.await
 		.unwrap()
+		.id
+}
+
+/// Add an empty version to the Drive of the tenant's Node. No Run wrote it, so
+/// every reader of the Drive may read it.
+async fn next_drive_version(env: &FixtureEnv, tx: &mut native::Transaction) -> (Uuid, i64) {
+	let known = DrivesRow::objects()
+		.filter(DrivesRow::field_tenant().eq(env.tenant.clone()))
+		.filter(DrivesRow::field_node().eq(env.node.as_str().to_owned()))
+		.all_with_executor(tx.as_mut())
+		.await
+		.unwrap()
+		.pop();
+	let (drive_id, version) = match known {
+		Some(row) => {
+			let version = row.head + 1;
+			let (sql, values) = Query::update()
+				.table(Alias::new("drives"))
+				.value_expr(Alias::new("closed"), Expr::value(false))
+				.value_expr(Alias::new("head"), Expr::value(version))
+				.and_where(Expr::col("tenant").eq(env.tenant.as_str()))
+				.and_where(Expr::col("id").eq(Expr::value(row.id)))
+				.build(PostgresQueryBuilder);
+			tx.execute(&sql, convert_values(values)).await.unwrap();
+			(row.id, version)
+		}
+		None => {
+			let id = Uuid::new_v4();
+			let (sql, values) = Query::insert()
+				.into_table(Alias::new("drives"))
+				.columns(["id", "tenant", "node", "closed", "head"].map(Alias::new))
+				.values_panic([
+					reinhardt::query::Value::from(id),
+					env.tenant.clone().into(),
+					env.node.as_str().into(),
+					false.into(),
+					1_i64.into(),
+				])
+				.build(PostgresQueryBuilder);
+			tx.execute(&sql, convert_values(values)).await.unwrap();
+			(id, 1)
+		}
+	};
+	let (sql, values) = Query::insert()
+		.into_table(Alias::new("drive_versions"))
+		.columns(
+			[
+				"id",
+				"tenant",
+				"drive_id",
+				"version",
+				"author",
+				"created_at",
+				"change_count",
+			]
+			.map(Alias::new),
+		)
+		.values_panic([
+			reinhardt::query::Value::from(Uuid::new_v4()),
+			env.tenant.clone().into(),
+			drive_id.into(),
+			version.into(),
+			"alice".into(),
+			Utc::now().into(),
+			1_i64.into(),
+		])
+		.build(PostgresQueryBuilder);
+	tx.execute(&sql, convert_values(values)).await.unwrap();
+	(drive_id, version)
+}
+
+/// A reader with a fixed answer. `meet` keeps it from answering before that many
+/// readers read, and `waives` lets a person waive the gate during the read.
+struct Scripted<'a> {
+	answer: Answer,
+	may_read: AtomicBool,
+	reads: AtomicUsize,
+	meet: Option<Arc<tokio::sync::Barrier>>,
+	waives: Option<&'a PilotCard>,
+}
+
+#[derive(Clone, Copy)]
+enum Answer {
+	Same,
+	Changed,
+	NotPermittedYet,
+}
+
+fn scripted<'a>(answer: Answer) -> Scripted<'a> {
+	Scripted {
+		answer,
+		may_read: AtomicBool::new(true),
+		reads: AtomicUsize::new(0),
+		meet: None,
+		waives: None,
+	}
+}
+
+#[async_trait::async_trait]
+impl ConsumerReader for Scripted<'_> {
+	async fn read(&self, sample: &Sample, _consumer: Uuid) -> PilotReadOutcome {
+		provider_io::require_no_transaction("scripted consumer read");
+		self.reads.fetch_add(1, Ordering::SeqCst);
+		if let Some(meet) = &self.meet {
+			meet.wait().await;
+		}
+		if let Some(card) = self.waives {
+			waive(card, card.gate().await.epoch().unwrap())
+				.await
+				.unwrap();
+		}
+		let result = sample.result.as_ref().unwrap();
+		match self.answer {
+			Answer::Same => PilotReadOutcome::Read {
+				observed: result.digest.clone(),
+				mismatched: Vec::new(),
+			},
+			Answer::Changed => PilotReadOutcome::Read {
+				observed: Sha256Digest::parse(&"c".repeat(64)).unwrap(),
+				mismatched: Vec::new(),
+			},
+			Answer::NotPermittedYet => PilotReadOutcome::Unverifiable {
+				reason: UnverifiableReason::PermissionPending,
+				detail: "The grant is on its way.".into(),
+			},
+		}
+	}
+
+	async fn may_read(&self, _sample: &Sample, _consumer: Uuid) -> bool {
+		self.may_read.load(Ordering::SeqCst)
+	}
+}
+
+async fn waive(card: &PilotCard, epoch: u64) -> Result<WorkQueueSummary> {
+	decide_as_person(
+		&card.federation,
+		Actor::Subject(card.env.alice.clone()),
+		card.thread,
+		QUEUE,
+		epoch,
+		&Decision::parse("waive", "The person read the page").unwrap(),
+	)
+	.await
+}
+
+fn granted(events: &[PilotGateEvent]) -> usize {
+	events
+		.iter()
+		.filter(|event| matches!(event, PilotGateEvent::ClearanceGranted(_)))
+		.count()
+}
+
+#[rstest]
+fn the_consumers_own_read_starts_the_bulk_and_its_later_rejection_stops_it(
+	#[from(database)] database: DatabaseFuture,
+) {
+	on_deep_stack(database, |database| async move {
+		let card = PilotCard::new(&database, "pilot-read", 15).await;
+		assert!(card.admitted(1).await);
+		assert!(!card.admitted(2).await);
+		let files = [
+			card.drive_file("out/a.txt", b"page a", b"page a").await,
+			card.drive_file("out/b.txt", b"page b", b"page b").await,
+		];
+		let ids = card.finish(1, &files).await;
+		// Without the Task Pod, the settled reference still names the bytes (#1344).
+		let settled = {
+			let mut tx = card.env.begin().await;
+			lineage::resolve_settled_deliverable_refs_in(
+				tx.as_mut(),
+				&card.env.tenant,
+				card.root_task,
+				&ids,
+				None,
+			)
+			.await
+			.unwrap()
+		};
+		assert_eq!(settled.len(), files.len());
+		for (reference, file) in settled.iter().zip(&files) {
+			assert!(!reference.tainted);
+			assert_eq!(
+				reference.digest.as_ref().map(|digest| digest.as_str()),
+				file.digest.as_deref()
+			);
+			assert!(
+				reference
+					.bindings
+					.iter()
+					.any(|binding| matches!(binding, DeliverableBinding::DriveVersion { .. })),
+				"{reference:?}"
+			);
+		}
+		// Success alone proves nothing (#1846).
+		assert!(card.dispatch(2).await.is_err());
+
+		let now = Utc::now();
+		let verified = card.step(now, &card.reader()).await;
+		let PilotVerificationStepResult::Verified { receipt } = verified else {
+			panic!("expected a proof, got {verified:?}");
+		};
+		assert_eq!(receipt.binding().delivery.item_id, item(1));
+		assert!(card.admitted(2).await);
+		let bound = {
+			let mut tx = card.env.begin().await;
+			lineage::load_graph_in(tx.as_mut(), &card.env.tenant, card.root_task)
+				.await
+				.unwrap()
+				.bindings_for(receipt.deliverable_id())
+				.to_vec()
+		};
+		assert!(
+			bound
+				.iter()
+				.any(|binding| matches!(binding, DeliverableBinding::ConsumerVerified { .. }))
+		);
+		assert!(
+			bound
+				.iter()
+				.any(|binding| matches!(binding, DeliverableBinding::WorkQueueDelivery { .. }))
+		);
+		// Nothing changed, so the proof stands and nothing is read again.
+		assert_eq!(
+			card.step(now, &card.reader()).await,
+			PilotVerificationStepResult::Stale
+		);
+		assert!(card.admitted(2).await);
+
+		card.decide_delivery(1, Action::Reject).await;
+		assert!(
+			!card.admitted(2).await,
+			"the proof was of the earlier version"
+		);
+		assert_eq!(
+			card.step(now, &card.reader()).await,
+			PilotVerificationStepResult::RepairableFailure {
+				attempts: 1,
+				taint_recorded: false,
+				intervention: None,
+			}
+		);
+		assert_eq!(card.gate().await.sample_item(), Some(item(2).as_str()));
+	});
+}
+
+#[rstest]
+fn a_changed_file_taints_only_itself_and_the_next_item_becomes_the_sample(
+	#[from(database)] database: DatabaseFuture,
+) {
+	on_deep_stack(database, |database| async move {
+		let card = PilotCard::new(&database, "pilot-mismatch", 15).await;
+		let files = [
+			card.drive_file("out/a.txt", b"page a", b"page a").await,
+			card.drive_file("out/b.txt", b"other content", b"page b")
+				.await,
+		];
+		let ids = card.finish(1, &files).await;
+		assert_eq!(
+			card.step(Utc::now(), &card.reader()).await,
+			PilotVerificationStepResult::RepairableFailure {
+				attempts: 1,
+				taint_recorded: true,
+				intervention: None,
+			}
+		);
+		let tainted = card.tainted().await;
+		assert_eq!(tainted.len(), 1);
+		assert_eq!(tainted[0].0, ids[1], "the unchanged sibling stays clean");
+		assert!(matches!(
+			&tainted[0].1,
+			TaintTrigger::ConfirmedDigestMismatch { expected, .. }
+				if Some(expected.as_str()) == files[1].digest.as_deref()
+		));
+		assert_eq!(card.gate().await.sample_item(), Some(item(2).as_str()));
+		assert!(card.admitted(2).await);
+		assert!(!card.admitted(3).await);
+	});
+}
+
+#[rstest]
+fn a_missing_file_uses_a_repair_attempt_and_taints_nothing(
+	#[from(database)] database: DatabaseFuture,
+) {
+	on_deep_stack(database, |database| async move {
+		let card = PilotCard::new(&database, "pilot-missing", 15).await;
+		let stored = card.drive_file("out/a.txt", b"page a", b"page a").await;
+		let Place::Drive {
+			drive_id, version, ..
+		} = stored.place
+		else {
+			unreachable!()
+		};
+		card.finish(1, &[output(drive_id, version, "out/absent.txt", b"page")])
+			.await;
+		assert_eq!(
+			card.step(Utc::now(), &card.reader()).await,
+			PilotVerificationStepResult::RepairableFailure {
+				attempts: 1,
+				taint_recorded: false,
+				intervention: None,
+			}
+		);
+		assert!(card.tainted().await.is_empty());
+	});
+}
+
+#[rstest]
+fn the_first_unverifiable_check_fixes_the_deadline_and_a_restarted_host_settles_it(
+	#[from(database)] database: DatabaseFuture,
+) {
+	on_deep_stack(database, |database| async move {
+		let card = PilotCard::new(&database, "pilot-deadline", 15).await;
+		let file = card.drive_file("out/a.txt", b"page a", b"page a").await;
+		card.finish(1, &[file]).await;
+		let start = Utc::now();
+		let reader = scripted(Answer::NotPermittedYet);
+		let mut deadlines = Vec::new();
+		for seconds in [0, 5, 899] {
+			let result = card.step(start + Duration::seconds(seconds), &reader).await;
+			let PilotVerificationStepResult::Unverifiable {
+				deadline_at,
+				intervention: None,
+				..
+			} = result
+			else {
+				panic!("expected an unverifiable check, got {result:?}");
+			};
+			deadlines.push(deadline_at.unwrap());
+		}
+		assert!(deadlines.iter().all(|deadline| *deadline == deadlines[0]));
+		// Each check has its own number, so none can stand for another one.
+		assert_eq!(card.gate().await.check_sequence(), Some(3));
+		assert!(card.tainted().await.is_empty());
+
+		// No callback of the earlier process is left. The next pass only has the
+		// journal and the time.
+		let reads = reader.reads.load(Ordering::SeqCst);
+		for _ in 0..2 {
+			let late = start + Duration::seconds(901);
+			assert_eq!(
+				card.step(late, &reader).await,
+				PilotVerificationStepResult::Stale
+			);
+		}
+		assert_eq!(reader.reads.load(Ordering::SeqCst), reads);
+		assert!(matches!(
+			card.gate().await.verification(),
+			Some(PilotVerificationOutcome::InterventionRequired {
+				reason: PilotInterventionReason::UnverifiableDeadlineExceeded
+			})
+		));
+		assert_eq!(card.conductor_notices("needs a decision").await, 1);
+	});
+}
+
+#[rstest]
+fn a_check_whose_reader_was_lost_is_taken_over_under_its_number(
+	#[from(database)] database: DatabaseFuture,
+) {
+	on_deep_stack(database, |database| async move {
+		let card = PilotCard::new(&database, "pilot-restart", 15).await;
+		let file = card.drive_file("out/a.txt", b"page a", b"page a").await;
+		card.finish(1, &[file]).await;
+		let host = Host::Subject(&card.env.alice);
+		let Next::Read(lost) = advance(&card.federation, host, &card.at(Utc::now()))
+			.await
+			.unwrap()
+		else {
+			panic!("the finished sample starts a check");
+		};
+		assert!(matches!(
+			card.step(Utc::now(), &card.reader()).await,
+			PilotVerificationStepResult::Verified { .. }
+		));
+		assert_eq!(
+			card.gate().await.check_sequence(),
+			Some(lost.check.sequence)
+		);
+		assert_eq!(granted(&card.gate_events().await), 1);
+	});
+}
+
+#[rstest]
+#[case::same(Answer::Same)]
+#[case::changed(Answer::Changed)]
+fn two_hosts_that_read_together_conclude_once(
+	#[from(database)] database: DatabaseFuture,
+	#[case] answer: Answer,
+) {
+	on_deep_stack(database, move |database| async move {
+		let card = PilotCard::new(&database, "pilot-two-hosts", 15).await;
+		let file = card.drive_file("out/a.txt", b"page a", b"page a").await;
+		card.finish(1, &[file]).await;
+		let reader = Scripted {
+			meet: Some(Arc::new(tokio::sync::Barrier::new(2))),
+			..scripted(answer)
+		};
+		let now = Utc::now();
+		tokio::join!(card.step(now, &reader), card.step(now, &reader));
+		assert_eq!(reader.reads.load(Ordering::SeqCst), 2);
+		let events = card.gate_events().await;
+		let failed = events
+			.iter()
+			.filter(|event| matches!(event, PilotGateEvent::SampleFailed { .. }))
+			.count();
+		let gate = card.gate().await;
+		match answer {
+			Answer::Same => assert_eq!((granted(&events), failed), (1, 0)),
+			_ => {
+				assert_eq!((granted(&events), failed), (0, 1));
+				assert_eq!(gate.repair_attempts_used(), Some(1));
+				assert_eq!(gate.sample_item(), Some(item(2).as_str()));
+				assert_eq!(card.tainted().await.len(), 1);
+			}
+		}
+	});
+}
+
+#[rstest]
+fn a_waiver_during_the_read_wins_over_its_conclusion(#[from(database)] database: DatabaseFuture) {
+	on_deep_stack(database, |database| async move {
+		let card = PilotCard::new(&database, "pilot-waive-race", 15).await;
+		let file = card.drive_file("out/a.txt", b"page a", b"page a").await;
+		card.finish(1, &[file]).await;
+		let reader = Scripted {
+			waives: Some(&card),
+			..scripted(Answer::Changed)
+		};
+		assert_eq!(
+			card.step(Utc::now(), &reader).await,
+			PilotVerificationStepResult::Stale
+		);
+		assert!(matches!(
+			card.gate().await.verification(),
+			Some(PilotVerificationOutcome::ExplicitWaiver { waived_by, .. }) if waived_by == "alice"
+		));
+		assert!(card.tainted().await.is_empty());
+		assert!(card.admitted(2).await);
+	});
+}
+
+#[rstest]
+fn a_waiver_needs_the_gate_state_the_person_saw(#[from(database)] database: DatabaseFuture) {
+	on_deep_stack(database, |database| async move {
+		let card = PilotCard::new(&database, "pilot-waive", 15).await;
+		let epoch = card.gate().await.epoch().unwrap();
+		let stale = waive(&card, epoch + 1).await;
+		assert!(matches!(stale, Err(Error::Conflict(_))), "{stale:?}");
+		assert!(!card.admitted(2).await);
+		// Of two persons who saw the same gate, one decides.
+		let (first, second) = tokio::join!(waive(&card, epoch), waive(&card, epoch));
+		assert_eq!(
+			usize::from(first.is_ok()) + usize::from(second.is_ok()),
+			1,
+			"{first:?} {second:?}"
+		);
+		assert!(card.admitted(2).await);
+	});
+}
+
+/// Dispatch and a decision that ends the proof lock the same Card. Whichever
+/// comes first, nothing starts on the ended proof.
+#[rstest]
+fn a_dispatch_never_starts_on_a_proof_that_a_decision_ended(
+	#[from(database)] database: DatabaseFuture,
+) {
+	on_deep_stack(database, |database| async move {
+		let card = PilotCard::new(&database, "pilot-admission-race", 15).await;
+		let file = card.drive_file("out/a.txt", b"page a", b"page a").await;
+		card.finish(1, &[file]).await;
+		assert!(matches!(
+			card.step(Utc::now(), &card.reader()).await,
+			PilotVerificationStepResult::Verified { .. }
+		));
+		let (started, ()) = tokio::join!(card.dispatch(2), card.decide_delivery(1, Action::Hold));
+		let queue = card.state().await.runtime.queues[QUEUE].state.clone();
+		assert_eq!(
+			queue.items[&item(2)].status == QueueItemStatus::Running,
+			started.is_ok(),
+			"{started:?}"
+		);
+		assert!(!card.admitted(3).await);
+		assert!(card.dispatch(3).await.is_err());
+	});
+}
+
+#[rstest]
+fn a_consumer_that_lost_its_access_ends_the_proof(#[from(database)] database: DatabaseFuture) {
+	on_deep_stack(database, |database| async move {
+		let card = PilotCard::new(&database, "pilot-revoked", 15).await;
+		let file = card.drive_file("out/a.txt", b"page a", b"page a").await;
+		card.finish(1, &[file]).await;
+		let reader = scripted(Answer::Same);
+		assert!(matches!(
+			card.step(Utc::now(), &reader).await,
+			PilotVerificationStepResult::Verified { .. }
+		));
+		reader.may_read.store(false, Ordering::SeqCst);
+		card.step(Utc::now(), &reader).await;
+		assert!(!card.admitted(2).await);
+	});
+}
+
+#[rstest]
+fn the_third_failed_sample_opens_an_intervention_that_a_retry_ends(
+	#[from(database)] database: DatabaseFuture,
+) {
+	on_deep_stack(database, |database| async move {
+		let card = PilotCard::new(&database, "pilot-rotation", 15).await;
+		let reader = scripted(Answer::Changed);
+		for n in 1..=3 {
+			let path = format!("out/{n}.txt");
+			let file = card
+				.drive_file(&path, path.as_bytes(), path.as_bytes())
+				.await;
+			card.finish(n, &[file]).await;
+			let result = card.step(Utc::now(), &reader).await;
+			assert_eq!(
+				result,
+				PilotVerificationStepResult::RepairableFailure {
+					attempts: n as u32,
+					taint_recorded: true,
+					intervention: (n == 3)
+						.then_some(PilotInterventionReason::RepairBudgetExhausted),
+				}
+			);
+		}
+		assert!(card.dispatch(4).await.is_err());
+		assert_eq!(card.conductor_notices("needs a decision").await, 1);
+		let epoch = card.gate().await.epoch().unwrap();
+		decide_as_person(
+			&card.federation,
+			Actor::Subject(card.env.alice.clone()),
+			card.thread,
+			QUEUE,
+			epoch,
+			&Decision::parse("retry", "The scanner is repaired").unwrap(),
+		)
+		.await
 		.unwrap();
-	let gate = saved.runtime.queues["bulk-ocr"]
-		.state
-		.pilot_gate
-		.clone()
-		.unwrap();
-	access.finish(Ok::<(), Error>(())).await.unwrap();
-	(gate.verification(), gate.epoch().unwrap())
+		let gate = card.gate().await;
+		assert_eq!(gate.repair_attempts_used(), Some(0));
+		let next = gate.sample_item().unwrap().to_owned();
+		let queue = card.state().await.runtime.queues[QUEUE].state.clone();
+		assert!(queue.item_admitted(&next, Utc::now()));
+	});
 }
 
 #[rstest]
@@ -722,212 +1288,4 @@ async fn conducted_hub_near_budget_stores_reference_only_idempotently_and_maps_r
 		aidash_application::settlement_mappers::map_application_error(&app_err),
 		BoundaryFailure::Context(ContextFailureCode::RecipientInputLimit)
 	);
-}
-
-#[rstest]
-#[tokio::test]
-async fn drive_consumer_authority_reader_handles_missing_and_authorized_files(
-	#[future] database: DatabaseFixture,
-) {
-	let database = database.await;
-	std::thread::Builder::new()
-		.stack_size(16 * 1024 * 1024)
-		.spawn(move || {
-			tokio::runtime::Builder::new_current_thread()
-				.enable_all()
-				.build()
-				.unwrap()
-				.block_on(async move {
-					use aidash_application::ports::blob_store::BlobStore as _;
-					use aidash_integrations::blob_store::LocalBlobStore;
-					use reinhardt::db::{
-						backends::TransactionExecutor as _, orm::execution::convert_values,
-					};
-
-					let mut env = FixtureEnv::new(&database, "pilot-drive-reader").await;
-					let tempdir = tempfile::tempdir().unwrap();
-					let blobs = Arc::new(LocalBlobStore::new(tempdir.path()).unwrap());
-					env.store.capabilities = env
-						.store
-						.capabilities
-						.clone()
-						.with_blob_store(blobs.clone());
-
-					let expected_bytes = b"authorized drive deliverable bytes";
-					let streamed = blobs
-						.put_stream(
-							&env.tenant,
-							Box::pin(std::io::Cursor::new(expected_bytes.to_vec())),
-						)
-						.await
-						.unwrap();
-					assert_eq!(streamed.size, expected_bytes.len() as u64);
-
-					let missing_card = seed_pilot_card(&env, expected_bytes, 15).await;
-					let card = seed_pilot_card(&env, expected_bytes, 15).await;
-
-					// Reuse the tenant Node's Drive (created on tenant setup) or insert one,
-					// seed a version with no run_id (so consumer read passes producer_readable),
-					// and add "out/result.txt" while leaving "out/missing.txt" absent.
-					let now = Utc::now();
-					let mut tx = env.begin().await;
-					use crate::apps::drives::models::DrivesRow;
-					use reinhardt::db::orm::Model as _;
-					let (drive_id, version) = match DrivesRow::objects()
-						.filter(DrivesRow::field_tenant().eq(env.tenant.clone()))
-						.filter(DrivesRow::field_node().eq(env.node.as_str().to_owned()))
-						.all_with_executor(tx.as_mut())
-						.await
-						.unwrap()
-						.pop()
-					{
-						Some(row) => {
-							let next_version = row.head + 1;
-							let (sql, values) = Query::update()
-								.table(Alias::new("drives"))
-								.value_expr(Alias::new("closed"), Expr::value(false))
-								.value_expr(Alias::new("head"), Expr::value(next_version))
-								.and_where(Expr::col("tenant").eq(env.tenant.as_str()))
-								.and_where(Expr::col("id").eq(Expr::value(row.id)))
-								.build(PostgresQueryBuilder);
-							tx.execute(&sql, convert_values(values)).await.unwrap();
-							(row.id, next_version)
-						}
-						None => {
-							let id = Uuid::new_v4();
-							let (sql, values) = Query::insert()
-								.into_table(Alias::new("drives"))
-								.columns(["id", "tenant", "node", "closed", "head"].map(Alias::new))
-								.values_panic([
-									reinhardt::query::Value::from(id),
-									env.tenant.clone().into(),
-									env.node.as_str().into(),
-									false.into(),
-									1_i64.into(),
-								])
-								.build(PostgresQueryBuilder);
-							tx.execute(&sql, convert_values(values)).await.unwrap();
-							(id, 1_i64)
-						}
-					};
-					let (sql, values) = Query::insert()
-						.into_table(Alias::new("drive_versions"))
-						.columns(
-							[
-								"id",
-								"tenant",
-								"drive_id",
-								"version",
-								"author",
-								"created_at",
-								"change_count",
-							]
-							.map(Alias::new),
-						)
-						.values_panic([
-							reinhardt::query::Value::from(Uuid::new_v4()),
-							env.tenant.clone().into(),
-							drive_id.into(),
-							version.into(),
-							"alice".into(),
-							now.into(),
-							1_i64.into(),
-						])
-						.build(PostgresQueryBuilder);
-					tx.execute(&sql, convert_values(values)).await.unwrap();
-					let (sql, values) = Query::insert()
-						.into_table(Alias::new("core_blobs"))
-						.columns(["tenant", "digest", "size"].map(Alias::new))
-						.values_panic([
-							reinhardt::query::Value::from(env.tenant.clone()),
-							streamed.digest.to_string().into(),
-							(expected_bytes.len() as i64).into(),
-						])
-						.build(PostgresQueryBuilder);
-					tx.execute(&sql, convert_values(values)).await.unwrap();
-					let (sql, values) = Query::insert()
-						.into_table(Alias::new("drive_entries"))
-						.columns(
-							[
-								"id",
-								"tenant",
-								"drive_id",
-								"path",
-								"digest",
-								"size",
-								"media_type",
-								"added_in_version",
-								"indexed",
-							]
-							.map(Alias::new),
-						)
-						.values_panic([
-							reinhardt::query::Value::from(Uuid::new_v4()),
-							env.tenant.clone().into(),
-							drive_id.into(),
-							"out/result.txt".into(),
-							streamed.digest.to_string().into(),
-							(expected_bytes.len() as i64).into(),
-							"text/plain".into(),
-							version.into(),
-							false.into(),
-						])
-						.build(PostgresQueryBuilder);
-					tx.execute(&sql, convert_values(values)).await.unwrap();
-					tx.commit().await.unwrap();
-
-					// 1. Missing Drive path -> MissingExpectedOutput -> RepairableFailure (no taint).
-					let missing_reader = DriveConsumerAuthorityReader::new(
-						env.store.clone(),
-						env.bob.clone(),
-						env.node.clone(),
-						"out/missing.txt",
-						Some(version),
-					);
-					let missing = verify_pilot_delivery_outside_tx(
-						&missing_card.federation,
-						&env.bob,
-						&missing_card.request(now),
-						&missing_reader,
-					)
-					.await
-					.unwrap();
-					assert_eq!(
-						missing,
-						PilotVerificationStepResult::RepairableFailure {
-							attempts: 1,
-							taint_recorded: false,
-							intervention: None,
-						}
-					);
-					assert!(
-						taints(&env, &missing_card).await.is_empty(),
-						"MissingExpectedOutput must not record Deliverable Taint"
-					);
-
-					// 2. Authorized Drive file read -> Bytes -> Verified with ConsumerVerified binding.
-					let ok_reader = DriveConsumerAuthorityReader::new(
-						env.store.clone(),
-						env.bob.clone(),
-						env.node.clone(),
-						"out/result.txt",
-						Some(version),
-					);
-					let verified = verify_pilot_delivery_outside_tx(
-						&card.federation,
-						&env.bob,
-						&card.request(now + Duration::seconds(1)),
-						&ok_reader,
-					)
-					.await
-					.unwrap();
-					assert!(matches!(
-						verified,
-						PilotVerificationStepResult::Verified { .. }
-					));
-				});
-		})
-		.unwrap()
-		.join()
-		.unwrap();
 }

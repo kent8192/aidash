@@ -155,7 +155,7 @@ impl Delivery {
 		if !self.delivered() {
 			return Err("Cannot bind a ConsumerReceipt before the delivery reaches its recipient.");
 		}
-		if receipt.binding().route.endpoints.consumer() != self.recipient {
+		if !binding.route.endpoints.is_consumer(&self.recipient) {
 			return Err("ConsumerReceipt consumer does not match this delivery's recipient.");
 		}
 		let deliverable_id = receipt.deliverable_id();
@@ -265,6 +265,8 @@ impl Delivery {
 			&& matches!(next.reason, Some(Reason::Access | Reason::UnconfirmedReply));
 		self.verified_at_acceptance = false;
 		self.reported_block = false;
+		// The receipt proves the version it was read at (ADR 0253 Section 4).
+		self.consumer_receipt = None;
 		self.decisions.push(next);
 		Ok(())
 	}

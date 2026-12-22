@@ -300,4 +300,12 @@ fn a_step_failure_without_its_error_stays_typed_or_unclassified() {
 		map_execution_failure(&ExecutionFailure::Database("corrupt".into())),
 		BoundaryFailure::Database(DatabaseFailureCode::InvariantViolation)
 	);
+	let stale = BoundaryFailure::Placement(PlacementFailureCode::StaleGeneration);
+	assert_eq!(
+		map_execution_failure(&ExecutionFailure::Boundary {
+			failure: stale.clone(),
+			message: "moved".into(),
+		}),
+		stale
+	);
 }

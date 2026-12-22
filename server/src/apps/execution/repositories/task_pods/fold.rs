@@ -464,7 +464,13 @@ async fn publish_with(
 		.filter_map(|path| {
 			let digest = current.get(path)?.to_string();
 			Some(Output {
-				place: Place::TaskLayer { path: path.clone() },
+				place: match task.parent_id {
+					Some(_) => Place::TaskLayer { path: path.clone() },
+					None => Place::SpaceBase {
+						space_id: layer.scratch_space_id,
+						path: path.clone(),
+					},
+				},
 				digest: Some(digest),
 				bytes: None,
 			})

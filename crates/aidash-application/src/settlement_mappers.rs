@@ -514,6 +514,7 @@ pub fn map_execution_failure(failure: &ExecutionFailure) -> BoundaryFailure {
 		ExecutionFailure::Database(_) => {
 			BoundaryFailure::Database(DatabaseFailureCode::InvariantViolation)
 		}
+		ExecutionFailure::Boundary { failure, .. } => failure.clone(),
 		ExecutionFailure::Other(_) => {
 			BoundaryFailure::Application(ApplicationFailureCode::Unclassified)
 		}

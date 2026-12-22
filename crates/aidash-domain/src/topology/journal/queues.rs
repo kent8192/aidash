@@ -937,6 +937,28 @@ impl Queue {
 	}
 }
 
+impl Queue {
+	/// The gate events the queue's current rows lead to, with the corrections
+	/// that are ready among the waiting items.
+	pub fn observe_pilot(
+		&self,
+		queue: &crate::settlement::QueueId,
+		config: crate::settlement::PilotGateConfig,
+		endpoints: &crate::settlement::PilotEndpoints,
+		occasion: crate::topology::work_queue::PilotOccasion,
+		now: DateTime<Utc>,
+	) -> Result<Vec<crate::settlement::PilotGateEvent>, crate::settlement::GateRefusal> {
+		self.state.observe_pilot(
+			queue,
+			config,
+			endpoints,
+			occasion,
+			|id| self.correction_ready(id),
+			now,
+		)
+	}
+}
+
 // A participant binding may precede the first progress delta. Materialize
 // its execution from the journaled item so later metadata keeps the binding.
 fn initial_execution(row: &QueueItemRecord, revision: i64) -> execution::ItemExecution {
