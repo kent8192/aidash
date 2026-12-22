@@ -1095,9 +1095,9 @@ fn named_in(graph: &LineageGraph, attempt: AttemptId, text: &str) -> Vec<Deliver
 		.collect()
 }
 
-/// Which of `paths` `text` writes out as a whole. An occurrence counts when every
-/// other known path that touches it lies inside it: a longer one there leaves the
-/// shorter one unnamed, whether or not the longer one counts itself. A path with
+/// Which of `paths` `text` writes out as a whole. An occurrence does not count when it
+/// lies inside that of a longer known path, whether or not the longer one counts
+/// itself. One that only runs into it is another path. A path with
 /// spaces counts in quotes or code marks only, as nobody can tell otherwise where
 /// it begins.
 fn written_paths<'a>(text: &str, paths: BTreeSet<&'a str>) -> BTreeSet<&'a str> {
@@ -1123,9 +1123,8 @@ fn written_paths<'a>(text: &str, paths: BTreeSet<&'a str>) -> BTreeSet<&'a str> 
 		.iter()
 		.filter(|(span, path)| {
 			stands_alone(span, path)
-				&& found.iter().all(|(other, _)| {
-					let apart = other.end <= span.start || span.end <= other.start;
-					apart || span.start <= other.start && other.end <= span.end
+				&& !found.iter().any(|(other, _)| {
+					other != span && other.start <= span.start && span.end <= other.end
 				})
 		})
 		.map(|(_, path)| *path)
