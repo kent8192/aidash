@@ -261,21 +261,11 @@ async fn readable<'a>(
 	out.silence.merge(&card.work.silence);
 	out.silence.merge(&card.waits.silence);
 	out.sources.merge(&card.waits.sources);
-	let mut threads = BTreeMap::from([(card.thread, true)]);
+	let mut threads = card.work.threads.clone();
 	let mut tasks = BTreeMap::new();
 	for task in card.work.tasks.values() {
-		let shown = match threads.get(&task.thread_id) {
-			Some(shown) => *shown,
-			None => {
-				let shown = out.silence.thread(access, task.thread_id).await?;
-				threads.insert(task.thread_id, shown);
-				shown
-			}
-		};
-		if shown {
-			out.sources.task(task);
-			tasks.insert(task.id, task);
-		}
+		out.sources.task(task);
+		tasks.insert(task.id, task);
 	}
 	let mut queues = BTreeMap::new();
 	let mut items = BTreeMap::new();

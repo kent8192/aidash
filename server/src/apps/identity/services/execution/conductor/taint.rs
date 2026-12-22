@@ -6,7 +6,7 @@ use crate::{
 	Error, Result,
 	apps::{
 		execution::repositories::settlement::terminal::attempt_in,
-		workspaces::repositories::{goals, lineage},
+		workspaces::repositories::{card_work::Silence, goals, lineage},
 	},
 	database::native,
 	store::Store,
@@ -15,16 +15,16 @@ use aidash_domain::{
 	ForbiddenReason, Run,
 	settlement::{
 		DeliverableBinding, DeliverableId, LineageGraph, NonEmptyReason, TaintDispute, TaintId,
-		TaintTarget, TaintWaiver, WaiverOperation,
+		TaintRecord, TaintTarget, TaintTrigger, TaintWaiver, WaiverOperation,
 	},
 };
 use chrono::Utc;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 /// Names the event that confirmed a dispute. One dispute is confirmed once.
@@ -65,6 +65,116 @@ pub(super) async fn conductor_of_root(
 	)
 	.scalar_optional(tx)
 	.await
+}
+
+/// A Deliverable Taint as one reader may see it. That a Deliverable is tainted
+/// concerns everyone who uses it. Who asked for the correction, in which Task
+/// and with which words belongs to the readers of that Task (ADR 0189).
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub(super) enum TaintView {
+	Whole(Box<TaintRecord>),
+	SourceHidden {
+		taint_id: TaintId,
+		deliverable_id: DeliverableId,
+		recorded_at: chrono::DateTime<Utc>,
+		source_hidden: bool,
+	},
+}
+
+impl TaintView {
+	fn hidden(taint: &TaintRecord) -> Self {
+		Self::SourceHidden {
+			taint_id: taint.taint_id,
+			deliverable_id: taint.deliverable_id,
+			recorded_at: taint.recorded_at,
+			source_hidden: true,
+		}
+	}
+}
+
+/// What of `taints` this reader may see. `whole_plan` is a reader who is shown
+/// every entry of the plan, so only a source outside it is checked.
+pub(super) async fn taint_views(
+	access: &mut Access,
+	graph: &LineageGraph,
+	taints: impl IntoIterator<Item = &TaintRecord>,
+	whole_plan: bool,
+	silence: &mut Silence,
+) -> Result<Vec<TaintView>> {
+	let mut readable = BTreeMap::new();
+	let mut views = Vec::new();
+	for taint in taints {
+		let source = match &taint.trigger {
+			TaintTrigger::HumanCorrectionRequest {
+				correction_task_id, ..
+			}
+			| TaintTrigger::HumanCorrectionDeliverable { correction_task_id } => Some(*correction_task_id),
+			TaintTrigger::ConductorConfirmedDispute { dispute_id, .. } if !whole_plan => {
+				match graph.disputes().get(dispute_id).and_then(reporting_task) {
+					Some(task) => Some(task),
+					None => {
+						views.push(TaintView::hidden(taint));
+						continue;
+					}
+				}
+			}
+			TaintTrigger::ConductorReplaceInvalidation { .. } if !whole_plan => {
+				views.push(TaintView::hidden(taint));
+				continue;
+			}
+			TaintTrigger::ConductorConfirmedDispute { .. }
+			| TaintTrigger::ConductorReplaceInvalidation { .. }
+			| TaintTrigger::ConfirmedDigestMismatch { .. } => None,
+		};
+		let shown = match source {
+			None => true,
+			Some(task) => reads(access, &mut readable, task, silence).await?,
+		};
+		views.push(if shown {
+			TaintView::Whole(Box::new(taint.clone()))
+		} else {
+			TaintView::hidden(taint)
+		});
+	}
+	Ok(views)
+}
+
+/// The disputes a reader who is not shown the whole plan may see: those whose
+/// reporting Task they can read.
+pub(super) async fn visible_disputes(
+	access: &mut Access,
+	disputes: Vec<TaintDispute>,
+	silence: &mut Silence,
+) -> Result<Vec<TaintDispute>> {
+	let mut readable = BTreeMap::new();
+	let mut shown = Vec::new();
+	for dispute in disputes {
+		if let Some(task) = reporting_task(&dispute)
+			&& reads(access, &mut readable, task, silence).await?
+		{
+			shown.push(dispute);
+		}
+	}
+	Ok(shown)
+}
+
+fn reporting_task(dispute: &TaintDispute) -> Option<Uuid> {
+	Uuid::parse_str(&dispute.reported_by_task).ok()
+}
+
+async fn reads(
+	access: &mut Access,
+	known: &mut BTreeMap<Uuid, bool>,
+	task: Uuid,
+	silence: &mut Silence,
+) -> Result<bool> {
+	if let Some(shown) = known.get(&task) {
+		return Ok(*shown);
+	}
+	let shown = silence.task_id(access, task).await?;
+	known.insert(task, shown);
+	Ok(shown)
 }
 
 /// Tell the Conductor of `root_task` once per `key`, in the transaction that

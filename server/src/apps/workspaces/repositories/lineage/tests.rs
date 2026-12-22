@@ -1119,7 +1119,7 @@ async fn an_ordinary_result_is_corrected_from_its_publication_to_the_closed_root
 	let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
 	let before = count_messages(&mut **access.tx, card, None).await;
 	access.finish(Ok::<_, Error>(())).await.unwrap();
-	let (correcting, _) = correct_closed(
+	let (correcting, asked) = correct_closed(
 		&env,
 		&ClosedRootCorrectionRequest {
 			root_thread_id: card,
@@ -1142,7 +1142,30 @@ async fn an_ordinary_result_is_corrected_from_its_publication_to_the_closed_root
 		before,
 		"a closed Thread is never written, even while its Run is ending"
 	);
+	let plan_text = async |access: &mut Access| {
+		serde_json::to_string(&plan::view(access, card).await.unwrap()).unwrap()
+	};
+	let open = plan_text(&mut access).await;
+	assert!(open.contains("Its header is wrong too"));
+	assert!(open.contains(&asked.id.to_string()));
 	access.finish(Ok::<_, Error>(())).await.unwrap();
+
+	// Who asked, where and why stays with the readers of the correcting Thread. The
+	// Card still shows that both files are tainted.
+	env.hide_from(1, "alice", "thread", correcting.id).await;
+	let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
+	let hidden = plan_text(&mut access).await;
+	access.finish(Ok::<_, Error>(())).await.unwrap();
+	assert!(!hidden.contains("Its header is wrong too"));
+	assert!(!hidden.contains(&asked.id.to_string()));
+	assert!(!hidden.contains(&correcting.id.to_string()));
+	let hidden: serde_json::Value = serde_json::from_str(&hidden).unwrap();
+	let taints = hidden["confirmed_taints"].as_array().unwrap();
+	assert_eq!(taints.len(), 2);
+	assert!(taints.iter().any(|taint| {
+		taint["deliverable_id"] == json!(b) && taint["source_hidden"] == json!(true)
+	}));
+	assert!(hidden.to_string().contains("The second column is wrong"));
 }
 
 #[rstest]

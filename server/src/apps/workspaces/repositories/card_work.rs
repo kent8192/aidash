@@ -46,6 +46,13 @@ impl Silence {
 		Ok(self.shows(access.classify_row(outcome).await?))
 	}
 
+	/// [`Self::task`] for a Task known only by its ID. A missing one is hidden.
+	pub(crate) async fn task_id(&mut self, access: &mut Access, task: Uuid) -> Result<bool> {
+		access.begin_row();
+		let outcome = access.task_read(task).await.map(|_| true);
+		Ok(self.shows(access.classify_row(outcome).await?))
+	}
+
 	pub(crate) async fn task(&mut self, access: &mut Access, task: &Task) -> Result<bool> {
 		access.begin_row();
 		let outcome = access.task_visible(task).await;
@@ -100,6 +107,8 @@ impl Sources {
 /// The Tasks of a Card this viewer can read, its Root among them.
 pub(crate) struct CardWork {
 	pub(crate) tasks: BTreeMap<Uuid, Task>,
+	/// The Threads checked for it and whether this viewer can read each.
+	pub(crate) threads: BTreeMap<Uuid, bool>,
 	pub(crate) silence: Silence,
 }
 
@@ -134,17 +143,30 @@ impl CardWork {
 		// current work; the nested Threads belong to it whole.
 		let mut children = BTreeMap::<Option<Uuid>, Vec<Task>>::new();
 		let mut queue = vec![root.clone()];
+		let mut work = Self {
+			tasks: BTreeMap::new(),
+			threads: BTreeMap::from([(thread, true)]),
+			silence: Silence::default(),
+		};
 		for task in rows {
 			if task.thread_id == thread {
 				children.entry(task.parent_id).or_default().push(task);
-			} else {
+				continue;
+			}
+			// Reading the Card says nothing about the Thread of a team. A Task its
+			// policy still lets through would otherwise count for a hidden one.
+			let shown = match work.threads.get(&task.thread_id) {
+				Some(shown) => *shown,
+				None => {
+					let shown = work.silence.thread(access, task.thread_id).await?;
+					work.threads.insert(task.thread_id, shown);
+					shown
+				}
+			};
+			if shown {
 				queue.push(task);
 			}
 		}
-		let mut work = Self {
-			tasks: BTreeMap::new(),
-			silence: Silence::default(),
-		};
 		let mut seen = BTreeSet::new();
 		while let Some(task) = queue.pop() {
 			if !seen.insert(task.id) {

@@ -1189,6 +1189,15 @@ async fn view_state(
 					|| visible_entries.contains(dispute.reported_by_task.as_str())
 			});
 		}
+		let mut silence = crate::apps::workspaces::repositories::card_work::Silence::default();
+		let confirmed_taints =
+			super::taint::taint_views(access, &graph, &confirmed_taints, owner, &mut silence)
+				.await?;
+		if !owner {
+			open_disputes =
+				super::taint::visible_disputes(access, open_disputes, &mut silence).await?;
+		}
+		projection.unconfirmed |= !silence.0.is_empty();
 		projection
 			.fields
 			.insert("tainted_tasks".into(), json!(tainted_tasks));
@@ -2958,8 +2967,17 @@ async fn apply_next_group(
 			result["tainted_tasks"] = json!(tainted_tasks);
 		}
 		if !graph.taints().is_empty() {
-			result["confirmed_taints"] =
-				json!(graph.taints().values().cloned().collect::<Vec<_>>());
+			// The Conductor is shown the whole plan, but a person may have asked for
+			// the correction in a Thread it cannot read.
+			let taints = super::taint::taint_views(
+				access,
+				graph,
+				graph.taints().values(),
+				true,
+				&mut crate::apps::workspaces::repositories::card_work::Silence::default(),
+			)
+			.await?;
+			result["confirmed_taints"] = json!(taints);
 		}
 	}
 	if !dispatch.is_empty() {

@@ -25,7 +25,7 @@ use aidash_domain::{
 		QueueOutcomeCounts, RetryClass, RunDisposition, SettlementOutcome, SettlementRecord,
 		Sha256Digest, TerminalTransition, UnrecordedCallRecord,
 	},
-	threads::kanban::Cursors,
+	threads::kanban::{Card as KanbanCard, Column as BoardColumn, Cursors},
 	topology::{
 		ALL_PARTICIPANTS, QueueItemSpec,
 		journal::{Change, Command, Outcome},
@@ -1096,6 +1096,64 @@ async fn a_queue_stays_hidden_from_a_viewer_who_cannot_read_a_members_run(
 	assert_eq!(owner.queue_counts, open.queue_counts);
 	assert!(!sources.records.contains(&(queue.team, "run", run)));
 	assert!(sources.owned);
+}
+
+/// The Card `thread` on the board as `viewer` reads it.
+async fn card_as(env: &FixtureEnv, viewer: &SubjectIdentity, thread: Uuid) -> KanbanCard {
+	let mut access = Access::begin(&env.store, viewer).await.unwrap();
+	access.lists = true;
+	let board = kanban::board(&mut access, env.node.clone(), &Cursors::default()).await;
+	let board = access.finish(board).await.unwrap();
+	[
+		board.planning,
+		board.your_turn,
+		board.doing,
+		board.stuck,
+		board.ended,
+	]
+	.into_iter()
+	.flat_map(|page| page.cards)
+	.find(|card| card.thread_id == thread)
+	.expect("the Card itself stays readable")
+}
+
+/// The policy may hide the Thread of a team and still let its Tasks through. The
+/// Card then shows neither those Tasks nor what waits in them, in both views.
+#[rstest]
+#[tokio::test]
+async fn work_in_a_hidden_team_thread_does_not_reach_its_card(#[future] database: DatabaseFixture) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "reports-hidden-team").await;
+	let queue = seed_queue_card(&env).await;
+	let mut tx = env.begin().await;
+	let task = seed_child_task(
+		&env,
+		&mut tx,
+		queue.team,
+		None,
+		"Secret work",
+		TaskStatus::Running,
+	)
+	.await;
+	let run = seed_run(&env, &mut tx, queue.team, task, RunControl::Paused, false).await;
+	ask(&env, &mut tx, queue.team, run).await;
+	tx.commit().await.unwrap();
+
+	let open = card_as(&env, &env.bob, queue.card).await;
+	assert_eq!(open.column, BoardColumn::YourTurn);
+	assert_eq!(open.open_questions, 1);
+
+	env.hide_from(1, "bob", "thread", queue.team).await;
+	let hidden = card_as(&env, &env.bob, queue.card).await;
+	assert_ne!(hidden.column, BoardColumn::YourTurn);
+	assert_eq!(hidden.open_questions, 0);
+	assert!(
+		hidden.tasks_by_status.values().sum::<u64>() < open.tasks_by_status.values().sum::<u64>(),
+		"no Task of the hidden Thread is counted"
+	);
+	let report = report_matching_board(&env, &env.bob).await;
+	assert_eq!(report.kanban_columns.your_turn, 0);
+	assert_eq!(report.queue_counts, Some(QueueOutcomeCounts::default()));
 }
 
 /// A readable Task keeps its own status, but what its hidden Run says about the

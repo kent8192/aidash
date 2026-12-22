@@ -287,6 +287,8 @@ pub(crate) async fn record_taint(
 		)
 		.await?;
 	}
+	let own_root =
+		lineage::root_task_id_of_thread_in(&mut **access.tx, &tenant, task.thread_id).await?;
 	let roots: BTreeSet<Uuid> = taints.iter().map(|(root, _)| *root).collect();
 	for root in roots {
 		let named: Vec<String> = taints
@@ -294,13 +296,19 @@ pub(crate) async fn record_taint(
 			.filter(|(tainted, _)| *tainted == root)
 			.map(|(_, taint)| taint.deliverable_id.as_uuid().to_string())
 			.collect();
+		// Another Root's Conductor may not be able to read this Thread, so it hears
+		// only what became unusable.
+		let place = if own_root == Some(root) {
+			format!(" in Task {}", task.id)
+		} else {
+			String::new()
+		};
 		crate::authorization::execution::conductor::taint::wake_root(
 			access.tx.native_mut(),
 			store,
 			root,
 			&format!(
-				"A person asked for a correction in Task {}. Tainted Deliverables: {}. Unstarted consumers, their reuse and your own completion are held until you replace them or waive the taint; running Tasks continue.",
-				task.id,
+				"A person asked for a correction{place}. Tainted Deliverables: {}. Unstarted consumers, their reuse and your own completion are held until you replace them or waive the taint; running Tasks continue.",
 				named.join(", ")
 			),
 			format!("correction-taint:{root}:{}", task.id),

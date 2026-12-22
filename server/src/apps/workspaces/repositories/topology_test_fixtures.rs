@@ -362,6 +362,11 @@ impl FixtureEnv {
 	}
 
 	pub async fn hide_run_from(&self, revision: i64, subject: &str, run_id: Uuid) {
+		self.hide_from(revision, subject, "run", run_id).await;
+	}
+
+	/// Deny `subject` to read one resource of `kind`, and nothing else.
+	pub async fn hide_from(&self, revision: i64, subject: &str, kind: &str, id: Uuid) {
 		let bundle = serde_json::from_value(json!({
 			"tenant": self.tenant,
 			"subjects": {"alice": {"kind": "user"}, "bob": {"kind": "user"}},
@@ -374,11 +379,11 @@ impl FixtureEnv {
 					"resources": {"kinds": ["*"]}
 				},
 				{
-					"id": "hide-run",
+					"id": "hide-one",
 					"effect": "deny",
 					"subjects": {"ids": [subject]},
-					"actions": ["run.read"],
-					"resources": {"kinds": ["run"], "ids": [run_id.to_string()]}
+					"actions": [format!("{kind}.read")],
+					"resources": {"kinds": [kind], "ids": [id.to_string()]}
 				}
 			]
 		}))

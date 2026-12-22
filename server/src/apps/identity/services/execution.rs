@@ -4,14 +4,6 @@ pub(crate) mod conductor;
 #[path = "execution/testing.rs"]
 pub mod testing;
 
-/// Public Pilot Gate consumer-authority verification and waiver entry points
-/// (ADR 0253 Section 4, #1846, #1849).
-pub mod pilot {
-	pub use super::conductor::work_queues::pilot::{
-		ConsumerAuthorityReader, DriveConsumerAuthorityReader, PilotReadOutcome,
-		PilotVerificationRequest, PilotVerificationStepResult, verify_pilot_delivery_outside_tx,
-	};
-}
 use super::{access::Access, catalog, identity::SubjectIdentity};
 use crate::apps::identity::repositories::execution::Grant;
 use crate::{
