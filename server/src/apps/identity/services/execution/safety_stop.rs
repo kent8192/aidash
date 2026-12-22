@@ -195,7 +195,7 @@ pub(crate) async fn stop(
 	input: SafetyStopInput,
 	operation: Uuid,
 ) -> Result<Receipt> {
-	let browser = browser.ok_or(Error::Forbidden)?;
+	let browser = crate::dashboard_auth::required_origin(browser)?;
 	let command = Command::new(
 		&input.tenant,
 		id,

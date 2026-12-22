@@ -39,13 +39,8 @@ pub(crate) fn still_allowed(
 /// connections and sign-ins.
 pub(crate) fn still_a_person() -> Check {
 	Arc::new(|access: &mut Access| -> BoxFuture<'_, Result<()>> {
-		let person = access
-			.snapshot
-			.bundle
-			.subjects
-			.get(&access.identity.subject)
-			.is_some_and(|subject| subject.kind == aidash_domain::policy::SubjectKind::User);
-		Box::pin(async move { person.then_some(()).ok_or(Error::Forbidden) })
+		let person = access.require_user();
+		Box::pin(async move { person })
 	})
 }
 

@@ -2469,7 +2469,7 @@ impl PolicyAdministration {
 		}
 		let warnings = PolicyWarning::for_bundle(&input.bundle);
 		let snapshot = if matches!(actor, Actor::DeploymentAdministrator) {
-			let origin = origin.as_ref().ok_or(Error::Forbidden)?;
+			let origin = crate::dashboard_auth::required_origin(origin.as_ref())?;
 			let revision_actor = format!("deployment_administrator:oidc:{}", origin.identity_id);
 			aidash_application::authorization::validate_replacement(
 				&tenant,
@@ -2542,7 +2542,7 @@ impl PolicyAdministration {
 		input: Evaluation,
 	) -> Result<Decision> {
 		let f = self.runtime.clone();
-		let origin = origin.ok_or(Error::Forbidden)?;
+		let origin = crate::dashboard_auth::required_origin(origin)?;
 		let scope = aidash_application::tenancy::TenancyScope::tenant(&tenant)?;
 		f.store
 			.control_pool

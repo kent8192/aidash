@@ -136,9 +136,7 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 	)
 	.await?;
 	for index in 0..=2 {
-		let mut access = execution::access_for_run(&f.store, &m, true)
-			.await?
-			.ok_or(Error::Forbidden)?;
+		let mut access = execution::required_access_for_run(&f.store, &m, true).await?;
 		if !conducted::closed(&mut access.tx, thread).await? {
 			return access.finish(Ok(())).await;
 		}

@@ -720,15 +720,7 @@ impl Threads {
 		policy: &crate::config::ScratchOperatorPolicy,
 	) -> Result<(Thread, Task)> {
 		Access::scoped(outside, &self.store, &self.identity, async |access| {
-			if access
-				.snapshot
-				.bundle
-				.subjects
-				.get(&self.identity.subject)
-				.is_none_or(|s| s.kind != aidash_domain::policy::SubjectKind::User)
-			{
-				return Err(crate::Error::Forbidden);
-			}
+			access.require_user()?;
 			let mut scope = crate::bootstrap::thread_mutations(access, &self.store);
 			scope.scratch_policy = Some(policy);
 			aidash_application::threads::mutations::open_conducted(

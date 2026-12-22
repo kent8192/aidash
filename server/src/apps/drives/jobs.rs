@@ -166,7 +166,9 @@ async fn admit_publish(
 	let node = publishing_node(access, &run.metadata()).await?;
 	let (drive, grant) = db::drive(access, &node, false).await?;
 	if !grant.may_request_work {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::DriveAccessDenied,
+		));
 	}
 	if let Some(existing) = load(access.tx.as_mut(), &tenant, operation).await? {
 		return status_value(access, &existing)
@@ -270,7 +272,9 @@ pub(super) async fn publish(
 		async |access| {
 			let (fresh, grant) = db::drive(access, &node, true).await?;
 			if fresh.id != drive.id || !grant.may_request_work {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::DriveAccessDenied,
+				));
 			}
 			if let Some(existing) = load(access.tx.as_mut(), &tenant, operation).await? {
 				return Ok(Enqueued::Existing(status_value(access, &existing).await?));
@@ -847,7 +851,9 @@ async fn publish_exchange(
 	let (drive, grant, evidence) =
 		dependencies::lock_and_validate(access, node, &job.plan.dependencies).await?;
 	if drive.id != job.drive_id || grant.person != job.author || !grant.may_request_work {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::DriveAccessDenied,
+		));
 	}
 	owner.require(access.tx.as_mut()).await?;
 	let sources = exchange
@@ -1249,7 +1255,9 @@ async fn authorize(access: &mut Access, run: &Run, job: &Job) -> Result<NodeName
 			.iter()
 			.any(|change| !grant.authority().writes(change.path()))
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::DriveAccessDenied,
+		));
 	}
 	Ok(node)
 }
@@ -1272,7 +1280,9 @@ async fn publish_prepared(
 	let (drive, grant, mut evidence) =
 		dependencies::lock_and_validate(access, &current_node, &job.plan.dependencies).await?;
 	if drive.id != job.drive_id || grant.person != job.author || !grant.may_request_work {
-		return Err(Error::Forbidden);
+		return Err(Error::ForbiddenBecause(
+			aidash_domain::ForbiddenReason::DriveAccessDenied,
+		));
 	}
 	owner.require(access.tx.as_mut()).await?;
 	prepared.revalidate(access, run, &drive, &grant).await?;

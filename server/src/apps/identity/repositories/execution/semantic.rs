@@ -84,13 +84,12 @@ impl RunSemanticScope for Scope<'_> {
 		let was_active = self.access.release().await?;
 		let result: NativeResult<_> = async {
 			let run_metadata = self.run.metadata();
-			let access = crate::apps::identity::services::execution::access_for_run(
+			let access = crate::apps::identity::services::execution::required_access_for_run(
 				self.store,
 				&run_metadata,
 				true,
 			)
-			.await?
-			.ok_or(Error::Forbidden)?;
+			.await?;
 			let saved = crate::semantic::native_memory::SavedLease::from_access(access).await?;
 			crate::semantic::service::context_in(
 				self.store, outside, &saved, self.run, query, budget, self.agent, partial,

@@ -106,10 +106,7 @@ fn subject<'a>(
 	tenant: &str,
 ) -> Result<&'a crate::authorization::identity::SubjectIdentity> {
 	aidash_domain::policy::identifier(tenant)?;
-	match actor {
-		Actor::Subject(identity) if identity.tenant == tenant => Ok(identity),
-		_ => Err(Error::Forbidden),
-	}
+	actor.in_tenant(tenant)
 }
 /// Path resources are canonical resource URIs encoded using unpadded base64url.
 pub fn decode_resource(encoded: &str) -> Result<String> {

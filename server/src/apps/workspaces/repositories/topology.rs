@@ -190,15 +190,7 @@ pub(crate) struct SendHoldView {
 }
 
 pub(crate) async fn require_hold_person(access: &mut Access) -> Result<()> {
-	if access
-		.snapshot
-		.bundle
-		.subjects
-		.get(&access.identity.subject)
-		.is_none_or(|subject| subject.kind != aidash_domain::policy::SubjectKind::User)
-	{
-		return Err(Error::Forbidden);
-	}
+	access.require_user()?;
 	crate::apps::identity::services::person::require_person(access).await
 }
 

@@ -129,12 +129,7 @@ impl TenantActions {
 		action: &str,
 		id: &str,
 	) -> crate::Result<()> {
-		let Actor::Subject(identity) = &self.actor else {
-			return Err(crate::Error::Forbidden);
-		};
-		if identity.tenant != tenant {
-			return Err(crate::Error::Forbidden);
-		}
+		let identity = self.actor.in_tenant(tenant)?;
 		let snapshot = identity.lock_native(&mut *tx, false, policy).await?;
 		let evaluation = Evaluation {
 			subject: identity.subject.clone(),

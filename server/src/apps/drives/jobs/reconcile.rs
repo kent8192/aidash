@@ -372,7 +372,9 @@ pub(super) async fn prepare(
 			let (drive, grant) =
 				db::drive(access, &NodeName::parse(&job.plan.node)?, false).await?;
 			if drive.id != job.drive_id || grant.person != job.author || !grant.may_request_work {
-				return Err(Error::Forbidden);
+				return Err(Error::ForbiddenBecause(
+					aidash_domain::ForbiddenReason::DriveAccessDenied,
+				));
 			}
 			let states =
 				db::path_states(access.tx.as_mut(), &drive, &grant.tenant, &changes_for_scan)
@@ -396,7 +398,9 @@ pub(super) async fn prepare(
 			let mut observed_keys = Vec::new();
 			for path in conflicts {
 				if !grant.authority().writes(&path) {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::DriveAccessDenied,
+					));
 				}
 				let ancestor = match base_for_scan.for_path(&path) {
 					Some(BaseVersion::Version(v)) if v > 0 && v <= drive.head => {

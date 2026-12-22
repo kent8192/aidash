@@ -243,13 +243,12 @@ async fn finish(
 	written: u64,
 ) -> Result<Value> {
 	let current = store.run(&TenancyScope::tenant(tenant)?, run.id).await?;
-	let mut access = crate::apps::identity::services::execution::access_for_run(
+	let mut access = crate::apps::identity::services::execution::required_access_for_run(
 		store,
 		&current.metadata(),
 		false,
 	)
-	.await?
-	.ok_or(Error::Forbidden)?;
+	.await?;
 	let result = complete(store, &mut access, &current, input, placed, copied, written).await;
 	access.finish(result).await
 }

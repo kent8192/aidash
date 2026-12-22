@@ -8,7 +8,7 @@ pub(super) async fn with_deployment_administrator<T>(
 	browser: Option<&crate::dashboard_auth::BrowserOrigin>,
 	work: impl for<'t> AsyncFnOnce(&'t mut crate::database::native::Transaction) -> Result<T>,
 ) -> Result<T> {
-	let browser = browser.ok_or(Error::Forbidden)?;
+	let browser = crate::dashboard_auth::required_origin(browser)?;
 	let scope = crate::authorization::identity::Actor::DeploymentAdministrator.tenancy()?;
 	store
 		.pool

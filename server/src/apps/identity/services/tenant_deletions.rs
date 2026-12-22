@@ -367,7 +367,8 @@ impl TenantDeletions {
 		if !matches!(actor, Actor::DeploymentAdministrator) {
 			return Err(Error::Forbidden);
 		}
-		let steward = Steward::DeploymentAdministrator(origin.ok_or(Error::Forbidden)?);
+		let steward =
+			Steward::DeploymentAdministrator(crate::dashboard_auth::required_origin(origin)?);
 		let f = &self.runtime;
 		let result = f
 			.store

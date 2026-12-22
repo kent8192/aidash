@@ -1011,7 +1011,7 @@ async fn drive_job_rechecks_permission_after_upload_before_adoption(database: Da
 		]
 	})).await;
 	let error = f.adopt(&staging, &owner).await.unwrap_err();
-	assert!(matches!(error, Error::Forbidden), "{error:?}");
+	assert!(error.is_forbidden(), "{error:?}");
 	assert_eq!(f.inspect().await, (0, vec![]));
 	let result = with_outside(async |outside| owner.settle_error(outside, &f.store, error).await)
 		.await

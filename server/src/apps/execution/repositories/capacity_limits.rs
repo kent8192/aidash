@@ -242,7 +242,7 @@ pub(crate) async fn set(
 	input: CapacityLimitsInput,
 ) -> Result<CapacityLimitsRow> {
 	require_administrator(actor)?;
-	let origin = origin.ok_or(Error::Forbidden)?;
+	let origin = crate::dashboard_auth::required_origin(origin)?;
 	let limits = CapacityLimits {
 		retained_bytes: input.retained_bytes,
 		scratch_capacity_bytes: input.scratch_capacity_bytes,
@@ -284,7 +284,7 @@ pub(crate) async fn remove(
 	tenant: &str,
 ) -> Result<()> {
 	require_administrator(actor)?;
-	let origin = origin.ok_or(Error::Forbidden)?;
+	let origin = crate::dashboard_auth::required_origin(origin)?;
 	if tenant == DEPLOYMENT_ROW {
 		return Err(Error::Invalid("invalid tenant".into()));
 	}

@@ -103,7 +103,7 @@ impl ProviderAuthorizations {
 		let f = &self.runtime;
 		let config = oidc::required_config(f)?;
 		let provider = Provider::credential(&provider)?;
-		let origin = origin.ok_or(Error::Forbidden)?;
+		let origin = crate::dashboard_auth::required_origin(origin)?;
 		let session = oidc::browser_session_from_headers(f, &headers).await?;
 		if session.id != origin.session()?.id {
 			return Err(Error::Forbidden);

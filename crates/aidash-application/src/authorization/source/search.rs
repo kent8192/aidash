@@ -443,7 +443,9 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 		}
 		access.disclosure_mode(operation.grant_id)?;
 		if access.disclosure_task(task_id).await?.revision != task_revision {
-			return Err(Error::Forbidden);
+			return Err(Error::ForbiddenBecause(
+				aidash_domain::ForbiddenReason::ReadRecheckFailed,
+			));
 		}
 		let current = access.prepare_search(thread_id, &input, &agent).await?;
 		if current.candidate_digest() != prepared_digest

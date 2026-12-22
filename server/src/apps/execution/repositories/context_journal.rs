@@ -130,10 +130,12 @@ pub(crate) async fn handed_to_run(
 	if !run.is_local(store.deployment.as_str()) {
 		return Ok(None);
 	}
-	let mut access =
-		crate::apps::identity::services::execution::access_for_run(store, &run.metadata(), true)
-			.await?
-			.ok_or(Error::Forbidden)?;
+	let mut access = crate::apps::identity::services::execution::required_access_for_run(
+		store,
+		&run.metadata(),
+		true,
+	)
+	.await?;
 	let result = handed_grant(scope, &mut access, run)
 		.await
 		.map(|grant| grant.and_then(|(creator, range)| range.map(|range| (creator, range))));

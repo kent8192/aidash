@@ -103,22 +103,9 @@ impl Connections {
 		actor: &Actor,
 		tenant: &str,
 	) -> Result<Owner> {
-		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
-		};
-		if identity.tenant != tenant {
-			return Err(Error::Forbidden);
-		}
+		let identity = actor.in_tenant(tenant)?;
 		Access::scoped(outside, &self.runtime.store, identity, async |access| {
-			if access
-				.snapshot
-				.bundle
-				.subjects
-				.get(&identity.subject)
-				.is_none_or(|s| s.kind != aidash_domain::policy::SubjectKind::User)
-			{
-				return Err(Error::Forbidden);
-			}
+			access.require_user()?;
 			Ok(Owner {
 				tenant: tenant.into(),
 				subject: identity.subject.clone(),
@@ -158,12 +145,7 @@ impl Connections {
 		resource_type: &str,
 		actions: &[&str],
 	) -> Result<()> {
-		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
-		};
-		if identity.tenant != tenant {
-			return Err(Error::Forbidden);
-		}
+		let identity = actor.in_tenant(tenant)?;
 		Access::scoped(outside, &self.runtime.store, identity, async |access| {
 			let resource = access.resource(
 				resource_type,
@@ -239,12 +221,7 @@ impl Connections {
 		tenant: String,
 		resource: String,
 	) -> Result<Probe> {
-		let Actor::Subject(identity) = &actor else {
-			return Err(Error::Forbidden);
-		};
-		if identity.tenant != tenant {
-			return Err(Error::Forbidden);
-		}
+		let identity = actor.in_tenant(&tenant)?;
 		Access::scoped(outside, &self.runtime.store, identity, async |access| {
 			let registry = access.resource(
 				"registry",
@@ -284,7 +261,7 @@ impl Connections {
 	) -> Result<Response> {
 		let f = &self.runtime;
 		let owner = owner(&actor, origin.as_ref(), &tenant)?;
-		let origin = origin.ok_or(Error::Forbidden)?;
+		let origin = crate::dashboard_auth::required_origin(origin)?;
 		let config = oidc::required_config(f)?;
 		self.personal_owner(outside, &actor, &tenant).await?;
 		// Desktop sessions and Subject Credentials cannot start this browser flow.

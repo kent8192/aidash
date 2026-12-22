@@ -845,15 +845,7 @@ async fn secret_setting_request(
 	action: &str,
 	again: bool,
 ) -> Result<HumanRequest> {
-	if access
-		.snapshot
-		.bundle
-		.subjects
-		.get(&access.identity.subject)
-		.is_none_or(|subject| subject.kind != aidash_domain::policy::SubjectKind::User)
-	{
-		return Err(Error::Forbidden);
-	}
+	access.require_user()?;
 	let request = HumanRequestRecord::read_in(access.tx.as_mut(), id, false)
 		.await?
 		.ok_or(Error::Forbidden)?;
@@ -915,13 +907,8 @@ async fn answer_setting_plan(
 	answer: aidash_domain::setting_requests::Answer,
 ) -> Result<AnswerPlan> {
 	use aidash_domain::setting_requests::{self, Action, Form};
-	if access
-		.snapshot
-		.bundle
-		.subjects
-		.get(&identity.subject)
-		.is_none_or(|subject| subject.kind != aidash_domain::policy::SubjectKind::User)
-		|| request.kind != setting_requests::KIND
+	access.require_user()?;
+	if request.kind != setting_requests::KIND
 		|| !setting_requests::is_tenant_configurator(&run.agent_id)
 		|| !run.is_local(f.store.deployment.as_str())
 	{

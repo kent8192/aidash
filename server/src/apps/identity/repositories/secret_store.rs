@@ -74,26 +74,23 @@ async fn run_scoped<T, E: Send>(
 	work: impl for<'t> AsyncFnOnce(&'t mut Transaction) -> std::result::Result<T, E>,
 ) -> std::result::Result<T, E> {
 	let inner_error: Mutex<Option<E>> = Mutex::new(None);
+	// Any error makes the scope roll back; the caller gets the exact one kept here.
+	let roll_back = |error| {
+		*inner_error.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+		crate::Error::Forbidden
+	};
 	let result = match outside {
 		Some(outside) => {
 			pool.scoped_with(outside, scope, async |tx| match work(tx).await {
 				Ok(value) => Ok(value),
-				Err(error) => {
-					*inner_error.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
-					// Force rollback while preserving the exact inner error outside.
-					Err(crate::Error::Forbidden)
-				}
+				Err(error) => Err(roll_back(error)),
 			})
 			.await
 		}
 		None => {
 			pool.scoped(scope, async |tx| match work(tx).await {
 				Ok(value) => Ok(value),
-				Err(error) => {
-					*inner_error.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
-					// Force rollback while preserving the exact inner error outside.
-					Err(crate::Error::Forbidden)
-				}
+				Err(error) => Err(roll_back(error)),
 			})
 			.await
 		}

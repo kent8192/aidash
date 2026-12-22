@@ -61,22 +61,9 @@ impl SiteSignins {
 		actor: &Actor,
 		tenant: &str,
 	) -> Result<String> {
-		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
-		};
-		if identity.tenant != tenant {
-			return Err(Error::Forbidden);
-		}
+		let identity = actor.in_tenant(tenant)?;
 		Access::scoped(outside, &self.runtime.store, identity, async |access| {
-			if access
-				.snapshot
-				.bundle
-				.subjects
-				.get(&identity.subject)
-				.is_none_or(|s| s.kind != aidash_domain::policy::SubjectKind::User)
-			{
-				return Err(Error::Forbidden);
-			}
+			access.require_user()?;
 			Ok(identity.subject.clone())
 		})
 		.await
@@ -89,12 +76,7 @@ impl SiteSignins {
 		actor: &Actor,
 		tenant: &str,
 	) -> Result<()> {
-		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
-		};
-		if identity.tenant != tenant {
-			return Err(Error::Forbidden);
-		}
+		let identity = actor.in_tenant(tenant)?;
 		Access::scoped(outside, &self.runtime.store, identity, async |access| {
 			let resource = access.resource("connection", "site-signins", serde_json::json!({}));
 			if !access

@@ -374,6 +374,11 @@ pub(crate) enum OriginCredential {
 	HostToken(Vec<u8>),
 }
 
+/// The browser session of a request that only a signed-in browser may make.
+pub(crate) fn required_origin<T>(origin: Option<T>) -> Result<T> {
+	origin.ok_or(Error::Forbidden)
+}
+
 impl BrowserOrigin {
 	pub(crate) fn host_token(identity_id: Uuid, hash: Vec<u8>) -> Self {
 		Self {
@@ -608,7 +613,7 @@ pub async fn authorize_mapping(
 fn deployment_administrator_actor(
 	origin: Option<BrowserOrigin>,
 ) -> Result<crate::apps::identity::models::AdministrationActor> {
-	let origin = origin.ok_or(Error::Forbidden)?;
+	let origin = crate::dashboard_auth::required_origin(origin)?;
 	Ok(
 		crate::apps::identity::models::AdministrationActor::DeploymentAdministrator {
 			identity: origin.identity_id,
@@ -1092,7 +1097,7 @@ impl DashboardSessions {
 		actor: Option<BrowserOrigin>,
 		id: Uuid,
 	) -> Result<http::StatusCode> {
-		let origin = actor.ok_or(Error::Forbidden)?;
+		let origin = crate::dashboard_auth::required_origin(actor)?;
 		let pool = &self.runtime.store.pool;
 		if let Some(authority) = &self.runtime.config.common_auth {
 			let policy = self
@@ -1265,7 +1270,7 @@ impl DashboardSessions {
 		input: DeploymentAdministratorGrantInput,
 	) -> Result<DeploymentAdministratorGrant> {
 		validate(&input)?;
-		let origin = actor.ok_or(Error::Forbidden)?;
+		let origin = crate::dashboard_auth::required_origin(actor)?;
 		DashboardDeploymentAdministratorGrant::change_enabled(
 			&self.runtime.store.pool,
 			id,

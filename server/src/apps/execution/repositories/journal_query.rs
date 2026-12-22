@@ -72,9 +72,12 @@ async fn lock_active(access: &mut Access, run: Uuid) -> Result<()> {
 }
 
 async fn authorized(store: &Store, run: &aidash_domain::Run) -> Result<Access> {
-	crate::apps::identity::services::execution::access_for_run(store, &run.metadata(), true)
-		.await?
-		.ok_or(Error::Forbidden)
+	crate::apps::identity::services::execution::required_access_for_run(
+		store,
+		&run.metadata(),
+		true,
+	)
+	.await
 }
 
 async fn open_record(access: &mut Access, run: Uuid) -> Result<Record> {

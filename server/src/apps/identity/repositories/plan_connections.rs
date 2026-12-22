@@ -74,6 +74,14 @@ fn validate_owner(owner: &Owner) -> Result<TenancyScope> {
 	Ok(scope)
 }
 
+/// Refuses to write a connection under another owner than its own.
+fn require_row_of(owner: &Owner, value: &PlanConnection) -> Result<()> {
+	if value.tenant != owner.tenant || value.subject != owner.subject {
+		return Err(Error::Forbidden);
+	}
+	Ok(())
+}
+
 async fn run_scoped<T>(
 	pool: &crate::database::native::Pool,
 	outside: Option<&mut OutsideTx>,
@@ -81,26 +89,23 @@ async fn run_scoped<T>(
 	work: impl for<'t> AsyncFnOnce(&'t mut Transaction) -> Result<T>,
 ) -> Result<T> {
 	let inner_error: Mutex<Option<Error>> = Mutex::new(None);
+	// Any error makes the scope roll back; the caller gets the exact one kept here.
+	let roll_back = |error| {
+		*inner_error.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+		crate::Error::Forbidden
+	};
 	let result = match outside {
 		Some(outside) => {
 			pool.scoped_with(outside, scope, async |tx| match work(tx).await {
 				Ok(value) => Ok(value),
-				Err(error) => {
-					*inner_error.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
-					// Force rollback while preserving the exact inner error outside.
-					Err(crate::Error::Forbidden)
-				}
+				Err(error) => Err(roll_back(error)),
 			})
 			.await
 		}
 		None => {
 			pool.scoped(scope, async |tx| match work(tx).await {
 				Ok(value) => Ok(value),
-				Err(error) => {
-					*inner_error.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
-					// Force rollback while preserving the exact inner error outside.
-					Err(crate::Error::Forbidden)
-				}
+				Err(error) => Err(roll_back(error)),
 			})
 			.await
 		}
@@ -546,9 +551,7 @@ impl NativeRepository {
 		actor: &str,
 	) -> Result<bool> {
 		let scope = validate_owner(owner)?;
-		if value.tenant != owner.tenant || value.subject != owner.subject {
-			return Err(Error::Forbidden);
-		}
+		require_row_of(owner, value)?;
 		run_scoped(&self.pool, outside, &scope, async |tx| {
 			lock_owner(tx.as_mut(), &owner.tenant, &owner.subject).await?;
 			let Some(current) = held_for_update(
@@ -725,9 +728,7 @@ impl NativeRepository {
 		actor: &str,
 	) -> Result<CommitRefreshOutcome> {
 		let scope = validate_owner(owner)?;
-		if value.tenant != owner.tenant || value.subject != owner.subject {
-			return Err(Error::Forbidden);
-		}
+		require_row_of(owner, value)?;
 		run_scoped(&self.pool, outside, &scope, async |tx| {
 			lock_owner(tx.as_mut(), &owner.tenant, &owner.subject).await?;
 			let Some(current) = held_for_update(
@@ -793,9 +794,7 @@ impl NativeRepository {
 		actor: &str,
 	) -> Result<bool> {
 		let scope = validate_owner(owner)?;
-		if value.tenant != owner.tenant || value.subject != owner.subject {
-			return Err(Error::Forbidden);
-		}
+		require_row_of(owner, value)?;
 		run_scoped(&self.pool, outside, &scope, async |tx| {
 			lock_owner(tx.as_mut(), &owner.tenant, &owner.subject).await?;
 			let Some(current) = held_for_update(
@@ -848,10 +847,8 @@ impl NativeRepository {
 		strand: Option<StateUpdate>,
 	) -> Result<bool> {
 		let scope = validate_owner(owner)?;
-		if let Some(update) = &strand
-			&& (update.row.tenant != owner.tenant || update.row.subject != owner.subject)
-		{
-			return Err(Error::Forbidden);
+		if let Some(update) = &strand {
+			require_row_of(owner, &update.row)?;
 		}
 		run_scoped(&self.pool, outside, &scope, async |tx| {
 			lock_owner(tx.as_mut(), &owner.tenant, &owner.subject).await?;
@@ -999,9 +996,7 @@ impl NativeRepository {
 		actor: &str,
 	) -> Result<bool> {
 		let scope = validate_owner(owner)?;
-		if value.tenant != owner.tenant || value.subject != owner.subject {
-			return Err(Error::Forbidden);
-		}
+		require_row_of(owner, value)?;
 		run_scoped(&self.pool, outside, &scope, async |tx| {
 			lock_owner(tx.as_mut(), &owner.tenant, &owner.subject).await?;
 			let Some(current) = held_for_update(
@@ -1179,9 +1174,7 @@ impl Repository for NativeRepository {
 		actor: &str,
 	) -> Result<()> {
 		let scope = validate_owner(owner)?;
-		if value.tenant != owner.tenant || value.subject != owner.subject {
-			return Err(Error::Forbidden);
-		}
+		require_row_of(owner, value)?;
 		run_scoped(&self.pool, None, &scope, async |tx| {
 			lock_owner(tx.as_mut(), &owner.tenant, &owner.subject).await?;
 			let mapped = mapped_identities(tx.as_mut(), &owner.tenant, &owner.subject).await?;

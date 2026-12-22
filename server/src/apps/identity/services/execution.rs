@@ -219,6 +219,17 @@ pub(crate) async fn access_for_run(
 	access_for_run_with_mode(store, run, RunAudit::of(durable_audit), None).await
 }
 
+/// [`access_for_run`] for a caller that has nothing to do without the authority.
+pub(crate) async fn required_access_for_run(
+	store: &Store,
+	run: &crate::domain::RunMetadata,
+	durable_audit: bool,
+) -> Result<Access> {
+	access_for_run(store, run, durable_audit)
+		.await?
+		.ok_or(Error::Forbidden)
+}
+
 /// [`access_for_run`] for a pass that writes the Card `root` next. The Card's
 /// head (1550) and Thread (1560) precede the Thread ownership row (1570) that
 /// checking the worker's authority locks, so the pass waits for the Card
@@ -848,9 +859,7 @@ impl StepAuthority {
 	/// The authority of `run`. Its outer transaction is released at once, as it is
 	/// while a step waits on a tool, so that an end is never held up by it.
 	pub async fn begin(f: &Federation, run: &Run) -> Result<Self> {
-		let access = access_for_run(&f.store, &run.metadata(), true)
-			.await?
-			.ok_or(Error::Forbidden)?;
+		let access = required_access_for_run(&f.store, &run.metadata(), true).await?;
 		let meta = AuthorityMeta::from_access(&access);
 		access.finish(Ok(())).await?;
 		Ok(Self(WorkerAuthority {
@@ -1107,9 +1116,7 @@ impl WorkerAuthority {
 		let mut outer = self.access.write().await;
 		let was_active = outer.release().await?;
 		let result = async {
-			let mut access = access_for_run(store, &run.metadata(), true)
-				.await?
-				.ok_or(Error::Forbidden)?;
+			let mut access = required_access_for_run(store, &run.metadata(), true).await?;
 			// A search leaves a Node that did not answer alone for a while, like the
 			// lists a person reads; the Run's other reads still ask it (#770, Q16).
 			access.lists = true;
@@ -1922,7 +1929,9 @@ impl WorkerAuthority {
 				drop(outer);
 				let mut outer = self.access.write().await;
 				if outer.active_ref()?.snapshot.revision != revision {
-					return Err(Error::Forbidden);
+					return Err(Error::ForbiddenBecause(
+						aidash_domain::ForbiddenReason::ReadRecheckFailed,
+					));
 				}
 				let result = async {
 					let mut work = work;
@@ -3197,9 +3206,7 @@ impl WorkerAuthority {
 			} else if name == "drive_publish" {
 				let identity = outer.identity().clone();
 				outer.release().await?;
-				let fresh = access_for_run(store, &run.metadata(), false)
-					.await?
-					.ok_or(Error::Forbidden)?;
+				let fresh = required_access_for_run(store, &run.metadata(), false).await?;
 				if fresh.identity.subject != identity.subject
 					|| fresh.identity.tenant != identity.tenant
 				{
@@ -4106,9 +4113,7 @@ impl WorkerAuthority {
 		run: &Run,
 		edit: &aidash_domain::memory::edit::Amend,
 	) -> Result<Value> {
-		let mut access = access_for_run(store, &run.metadata(), true)
-			.await?
-			.ok_or(Error::Forbidden)?;
+		let mut access = required_access_for_run(store, &run.metadata(), true).await?;
 		let result = async {
 			memory_run_check(&mut access, &run.metadata()).await?;
 			access
@@ -4130,9 +4135,7 @@ impl WorkerAuthority {
 		let mut outer = self.access.write().await;
 		outer.release().await?;
 		let result = async {
-			let mut access = access_for_run(store, &run.metadata(), true)
-				.await?
-				.ok_or(Error::Forbidden)?;
+			let mut access = required_access_for_run(store, &run.metadata(), true).await?;
 			memory_run_check(&mut access, &run.metadata()).await?;
 			let mut lease = crate::semantic::service::Lease::Scoped(Box::new(access));
 			let result =
@@ -4158,9 +4161,7 @@ impl WorkerAuthority {
 		let mut outer = self.access.write().await;
 		outer.release().await?;
 		let result = async {
-			let mut access = access_for_run(store, &run.metadata(), true)
-				.await?
-				.ok_or(Error::Forbidden)?;
+			let mut access = required_access_for_run(store, &run.metadata(), true).await?;
 			memory_run_check(&mut access, &run.metadata()).await?;
 			if crate::apps::knowledge::services::memory_lookup::lookup_disabled(
 				&mut **access.tx,
@@ -4199,9 +4200,7 @@ impl WorkerAuthority {
 		let mut outer = self.access.write().await;
 		outer.release().await?;
 		let result = async {
-			let mut access = access_for_run(store, &run.metadata(), true)
-				.await?
-				.ok_or(Error::Forbidden)?;
+			let mut access = required_access_for_run(store, &run.metadata(), true).await?;
 			memory_run_check(&mut access, &run.metadata()).await?;
 			let tenant = access.identity.tenant.clone();
 			if crate::apps::knowledge::services::memory_lookup::lookup_disabled(
@@ -4235,9 +4234,7 @@ impl WorkerAuthority {
 		let mut outer = self.access.write().await;
 		outer.release().await?;
 		let result = async {
-			let mut access = access_for_run(store, &run.metadata(), true)
-				.await?
-				.ok_or(Error::Forbidden)?;
+			let mut access = required_access_for_run(store, &run.metadata(), true).await?;
 			memory_run_check(&mut access, &run.metadata()).await?;
 			if crate::apps::knowledge::services::memory_lookup::lookup_disabled(
 				&mut **access.tx,
@@ -4318,9 +4315,7 @@ impl WorkerAuthority {
 		let mut outer = self.access.write().await;
 		outer.release().await?;
 		let result = async {
-			let mut access = access_for_run(store, &run.metadata(), true)
-				.await?
-				.ok_or(Error::Forbidden)?;
+			let mut access = required_access_for_run(store, &run.metadata(), true).await?;
 			memory_run_check(&mut access, &run.metadata()).await?;
 			let saved = crate::semantic::native_memory::SavedLease::from_access(access).await?;
 			crate::semantic::native_memory::run_start_recall(store, outside, &saved, run, query)
@@ -5658,9 +5653,7 @@ impl Guard {
 			let mut outer = self.access.write().await;
 			let was_active = outer.release().await?;
 			let recalled = async {
-				let access = access_for_run(store, &self.run.metadata(), true)
-					.await?
-					.ok_or(Error::Forbidden)?;
+				let access = required_access_for_run(store, &self.run.metadata(), true).await?;
 				let saved = crate::semantic::native_memory::SavedLease::from_access(access).await?;
 				let memory = crate::semantic::services::memory_context::retrieve(
 					store, outside, &saved, &self.run, task, inputs, available, agent, key,

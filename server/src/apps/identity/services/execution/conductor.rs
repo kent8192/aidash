@@ -1263,9 +1263,9 @@ impl WorkerAuthority {
 						.store
 						.run(&tenant, serde_json::from_value(conductor.clone())?)
 						.await?;
-					let access = super::access_for_run(&f.store, &conductor.metadata(), true)
-						.await?
-						.ok_or(Error::Forbidden)?;
+					let access =
+						super::required_access_for_run(&f.store, &conductor.metadata(), true)
+							.await?;
 					let authority = WorkerAuthority {
 						access: std::sync::Arc::new(tokio::sync::RwLock::new(
 							AuthoritySlot::active(access),

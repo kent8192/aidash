@@ -5,7 +5,7 @@ use crate::{
 	apps::drives,
 	authorization::{
 		access::Access,
-		execution::{WorkerAuthority, access_for_run},
+		execution::{WorkerAuthority, required_access_for_run},
 	},
 	database::native::Decode,
 	store::Store,
@@ -77,9 +77,7 @@ pub(super) async fn collect(
 	evidence.outside_versions.reverse();
 	let named = evidence::named_commands(goal);
 	if !named.is_empty() {
-		let mut access = access_for_run(store, &run.metadata(), false)
-			.await?
-			.ok_or(Error::Forbidden)?;
+		let mut access = required_access_for_run(store, &run.metadata(), false).await?;
 		let result = async {
 			let evidence_runs = command_runs(store, &mut access, run).await?;
 			for (index, span) in named.into_iter().enumerate() {

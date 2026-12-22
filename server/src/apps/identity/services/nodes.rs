@@ -322,7 +322,7 @@ impl Nodes {
 				f.store
 					.pool
 					.atomic(&TenancyScope::tenant(&tenant)?, async |tx| {
-						let origin = origin.as_ref().ok_or(Error::Forbidden)?;
+						let origin = crate::dashboard_auth::required_origin(origin.as_ref())?;
 						origin.require_deployment_administrator(tx, true).await?;
 						let actor = AdministrationActor::DeploymentAdministrator {
 							identity: origin.identity_id,

@@ -797,13 +797,12 @@ impl HomeRepository for Repository {
 			return Err(NativeError::Forbidden.into());
 		};
 		let access = if let Some(run) = &self.worker {
-			crate::apps::identity::services::execution::access_for_run(
+			crate::apps::identity::services::execution::required_access_for_run(
 				&self.runtime.store,
 				run,
 				true,
 			)
 			.await?
-			.ok_or(NativeError::Forbidden)?
 		} else {
 			let mut access = Access::begin(&self.runtime.store, identity).await?;
 			if let Some(chain) = &self.chain {

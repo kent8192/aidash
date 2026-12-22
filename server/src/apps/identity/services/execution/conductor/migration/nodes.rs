@@ -9,7 +9,7 @@
 use super::super::{Access, journal};
 use crate::apps::execution::models::subnode_journal::{Append, batch};
 use crate::apps::identity::repositories::{budgets, node_registrations as registrations};
-use crate::apps::identity::services::execution::access_for_run;
+use crate::apps::identity::services::execution::required_access_for_run;
 use crate::apps::identity::services::peer;
 use crate::authorization::Authorization;
 use crate::database::native;
@@ -1228,9 +1228,7 @@ async fn coordinate_for_topology_inner(
 	let Some(id) = input["migration"]["id"].as_str() else {
 		return Ok(None);
 	};
-	let mut access = access_for_run(&f.store, &run.metadata(), true)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let mut access = required_access_for_run(&f.store, &run.metadata(), true).await?;
 	let tenant = access.identity.tenant.clone();
 	let outcome = async {
 		access.use_node(run.node.clone()).await?;

@@ -693,6 +693,20 @@ pub(crate) enum Proof {
 }
 
 impl Access {
+	/// Refuses every Subject but a User, for what only a person may do.
+	pub(crate) fn require_user(&self) -> Result<()> {
+		if self
+			.snapshot
+			.bundle
+			.subjects
+			.get(&self.identity.subject)
+			.is_none_or(|subject| subject.kind != aidash_domain::policy::SubjectKind::User)
+		{
+			return Err(Error::Forbidden);
+		}
+		Ok(())
+	}
+
 	/// Check `run` as its Continuation Check or Read Recheck until the guard drops.
 	pub(crate) fn rechecking(&mut self, run: Uuid) -> Rechecking<'_> {
 		let previous = self.recheck_owner.replace(DecisionOwner::Run(run));

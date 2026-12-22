@@ -248,6 +248,15 @@ impl Actor {
 			)),
 		}
 	}
+
+	/// The Subject behind the actor, who must belong to `tenant`. A Deployment
+	/// Administrator is in no Tenant.
+	pub(crate) fn in_tenant(&self, tenant: &str) -> Result<&SubjectIdentity> {
+		match self {
+			Self::Subject(identity) if identity.tenant == tenant => Ok(identity),
+			_ => Err(Error::Forbidden),
+		}
+	}
 }
 
 impl SubjectIdentity {
