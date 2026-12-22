@@ -7,9 +7,47 @@ use crate::apps::execution::{models::RunInput, repositories::goal_evidence};
 use aidash_domain::{
 	goal::{Judgment, Verdict},
 	registry::rules::digest,
+	settlement::Sha256Digest,
 	topology::EvidenceRequirement as Requirement,
 };
+use aidash_domain::{
+	media::{MediaSourceRef, PageImageSelection},
+	topology::{EvidenceSource, HandoffOperation},
+};
 use serde_json::Value;
+
+#[derive(serde::Serialize)]
+struct AcceptedImage {
+	participant: String,
+	source: MediaSourceRef,
+	page: u32,
+	source_digest: String,
+	image_digest: String,
+	#[serde(skip)]
+	selection: PageImageSelection,
+}
+fn resolve(source: &EvidenceSource, page: u32, images: &[AcceptedImage]) -> Result<MediaSourceRef> {
+	match source {
+		EvidenceSource::Bound(target) => Ok(target.clone()),
+		EvidenceSource::Input => Err(Error::Forbidden),
+		EvidenceSource::LegacyUnqualified(path) => {
+			let drive = MediaSourceRef::legacy_drive(path);
+			let mut candidates = images.iter().filter(|i| {
+				i.page == page
+					&& drive.as_ref().map_or_else(
+						|| i.source.location() == path.trim_matches('/'),
+						|d| d == &i.source,
+					)
+			});
+			let first = candidates.next().ok_or(Error::Forbidden)?;
+			if candidates.any(|other| other.selection.origin != first.selection.origin) {
+				return Err(Error::Forbidden);
+			}
+			Ok(first.source.clone())
+		}
+	}
+}
+
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const STALE_MANIFEST: &str = "STORAGE_MANIFEST_STALE";
@@ -22,6 +60,13 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
+	/// Digest of what the judge was shown.
+	pub fn digest(&self) -> Sha256Digest {
+		Sha256Digest::of(&[
+			self.data.to_string().as_bytes(),
+			self.history.to_string().as_bytes(),
+		])
+	}
 	pub fn refusal(&self) -> Option<Judgment> {
 		(!self.failures.is_empty()).then(|| Judgment {
 			verdict: Verdict::NotYet,
@@ -45,7 +90,12 @@ impl Snapshot {
 	}
 }
 
-fn handoff(exec: &ItemExecution, from: &str, to: &str, operation: &str) -> Option<Value> {
+fn handoff(
+	exec: &ItemExecution,
+	from: &str,
+	to: &str,
+	operation: &HandoffOperation,
+) -> Option<Value> {
 	let start = [from, to]
 		.into_iter()
 		.filter_map(|id| exec.participant_start.get(id))
@@ -53,11 +103,34 @@ fn handoff(exec: &ItemExecution, from: &str, to: &str, operation: &str) -> Optio
 		.copied()
 		.unwrap_or(0);
 	let eligible = |e: &&aidash_domain::topology::work_queue::QueueEvent| e.seq >= start;
-	let reply = matches!(operation, "work_return" | "return");
+	use HandoffOperation::*;
+	let reply = *operation == WorkReturn;
+	if reply && exec.phase == aidash_domain::topology::work_queue::execution::ItemPhase::Cancelled {
+		return None;
+	}
 	let ask = if reply {
 		let e = exec.history.iter().rev().filter(eligible).find(|e| {
-			e.operation == "ask" && e.from.as_deref() == Some(to) && e.to.as_deref() == Some(from)
+			e.operation == "ask"
+				&& e.from.as_deref() == Some(to)
+				&& (e.to.as_deref() == Some(from)
+					|| exec.history.iter().any(|r| {
+						r.seq > e.seq
+							&& r.request_id == e.request_id
+							&& r.from.as_deref() == Some(from)
+							&& r.to.as_deref() == Some(to)
+							&& matches!(r.operation.as_str(), "host_return" | "work_return")
+					}))
 		})?;
+		if let Some(doc) = &exec.document
+			&& !aidash_domain::topology::evidence::reply_route(
+				doc,
+				&exec.entries,
+				to,
+				e.to.as_deref()?,
+				from,
+			) {
+			return None;
+		}
 		Some((e.seq, e.request_id.as_deref()?))
 	} else {
 		None
@@ -72,12 +145,12 @@ fn handoff(exec: &ItemExecution, from: &str, to: &str, operation: &str) -> Optio
 					matches!(e.operation.as_str(), "work_return" | "host_return")
 						&& e.seq > seq && e.request_id.as_deref() == Some(id)
 				}
-				None if operation == "back_pass" => e.operation == "back_pass",
-				None if operation == "pass" => {
+				None if *operation == BackPass => e.operation == "back_pass",
+				None if *operation == Pass => {
 					e.operation == "pass"
 						|| (e.operation == "host_return" && e.request_id.is_none())
 				}
-				None => e.operation == operation && e.request_id.is_some(),
+				None => *operation == Ask && e.operation == "ask" && e.request_id.is_some(),
 			}
 	})?;
 	Some(
@@ -89,13 +162,7 @@ fn same_page(
 	a: &aidash_domain::media::PageImageSelection,
 	b: &aidash_domain::media::PageImageSelection,
 ) -> bool {
-	a.source_path == b.source_path
-		&& a.source_digest == b.source_digest
-		&& a.page == b.page
-		&& a.page_image == b.page_image
-		&& a.drive_entry == b.drive_entry
-		&& a.thread_attachment == b.thread_attachment
-		&& a.reference_document == b.reference_document
+	a == b
 }
 
 async fn submitted_file(
@@ -296,7 +363,19 @@ pub(super) async fn assemble(
 			json!({"participant":name,"task_id":source.task,"run_id":source.run,"attempt":source.attempt}),
 		);
 		for image in &run.context.accepted_page_images {
-			images.push(json!({"participant":name,"source":image.source_path,"page":image.page,"source_digest":image.source_digest,"image_digest":image.page_image}));
+			if let aidash_domain::media::PageImageOrigin::Drive { entry_id, .. } = image.origin
+				&& !crate::apps::drives::repository::source_visible(access, entry_id).await?
+			{
+				return Err(Error::Forbidden);
+			}
+			images.push(AcceptedImage {
+				participant: name.clone(),
+				source: image.origin.source_ref(),
+				page: image.page,
+				source_digest: image.source_digest.clone(),
+				image_digest: image.page_image.clone(),
+				selection: image.clone(),
+			});
 		}
 		records.push((name.clone(), record));
 		order.push(positions);
@@ -343,9 +422,8 @@ pub(super) async fn assemble(
 			Ok(storage::Check::Stale) => {
 				return Err(Error::Conflict(STALE_MANIFEST.into()));
 			}
-			Ok(storage::Check::Unavailable) | Err(Error::Forbidden | Error::NotFound(_)) => {
-				packet.omitted += 1
-			}
+			Ok(storage::Check::Unavailable)
+			| Err(Error::Forbidden | Error::ForbiddenBecause(_) | Error::NotFound(_)) => packet.omitted += 1,
 			Err(e) => return Err(e),
 		}
 	}
@@ -385,18 +463,19 @@ pub(super) async fn assemble(
 			} => (
 				handoff(exec, from, to, operation),
 				Some(from.clone()),
-				format!("Complete the required {operation} from {from} to {to}."),
+				format!("Complete the required {operation:?} from {from} to {to}."),
 			),
 			Requirement::PageImage {
 				source,
 				page,
 				participant,
 			} => {
+				let source = resolve(source, *page, &images)?;
 				let image = images.iter().rev().find(|i| {
-					i["participant"] == *participant && i["source"] == *source && i["page"] == *page
+					i.participant == *participant && i.source == source && i.page == *page
 				});
 				(
-					image.cloned(),
+					image.map(|i| json!(i)),
 					Some(participant.clone()),
 					format!("Read {source} page {page} as an image."),
 				)
@@ -406,6 +485,7 @@ pub(super) async fn assemble(
 				page,
 				participants,
 			} => {
+				let source = resolve(source, *page, &images)?;
 				let mut original = None;
 				let mut ids = BTreeSet::new();
 				for id in participants {
@@ -415,7 +495,7 @@ pub(super) async fn assemble(
 						.iter()
 						.find(|r| {
 							r.participant == *id
-								&& r.image.source_path == *source
+								&& r.image.origin.source_ref() == source
 								&& r.image.page == *page && exec
 								.participants
 								.get(id)
@@ -478,7 +558,9 @@ mod tests {
 	#[test]
 	fn reply_is_bound_to_the_latest_ask_and_both_participant_attempts() {
 		let mut exec = ItemExecution::new("page", 1, BTreeSet::new());
-		let check = |exec: &ItemExecution| handoff(exec, "reviewer", "reader", "work_return");
+		let check = |exec: &ItemExecution| {
+			handoff(exec, "reviewer", "reader", &HandoffOperation::WorkReturn)
+		};
 		for (op, from, to, id, matched) in [
 			("ask", "reader", "reviewer", "old", false),
 			("work_return", "reviewer", "reader", "old", true),
@@ -499,6 +581,114 @@ mod tests {
 		}
 		exec.replace_participant("reviewer");
 		assert!(check(&exec).is_none());
-		assert!(handoff(&exec, "reader", "reviewer", "ask").is_none());
+		assert!(handoff(&exec, "reader", "reviewer", &HandoffOperation::Ask).is_none());
+	}
+
+	#[test]
+	fn legacy_resolution_requires_a_unique_authorized_origin() {
+		let req: Requirement = serde_json::from_value(
+			json!({"kind":"page_image","source":"books/a.pdf","page":1,"participant":"reader"}),
+		)
+		.unwrap();
+		let Requirement::PageImage { source, .. } = req else {
+			unreachable!()
+		};
+		let mut images = vec![];
+		for node in ["able-oak-abcd1234", "able-oak-abcd1235"] {
+			let selection:PageImageSelection=serde_json::from_value(json!({"source_path":format!("Drive {node}:/books/a.pdf/"),"drive_entry":uuid::Uuid::nil(),"page":1,"source_digest":"doc","page_image":"png"})).unwrap();
+			images.push(AcceptedImage {
+				participant: "reader".into(),
+				source: selection.origin.source_ref(),
+				page: 1,
+				source_digest: "doc".into(),
+				image_digest: "png".into(),
+				selection,
+			});
+			if images.len() == 1 {
+				assert_eq!(resolve(&source, 1, &images).unwrap(), images[0].source);
+			}
+		}
+		assert_ne!(images[0].source, images[1].source);
+		let err = resolve(&source, 1, &images).unwrap_err();
+		assert!(matches!(
+			super::super::unavailable(err),
+			Ok(super::super::Decision::Hold(_))
+		));
+		assert_eq!(
+			resolve(&EvidenceSource::Bound(images[0].source.clone()), 1, &images).unwrap(),
+			images[0].source
+		);
+	}
+	#[test]
+	fn same_page_includes_authority_version_and_visual() {
+		let image = |origin: Value| {
+			serde_json::from_value::<PageImageSelection>(
+				json!({"origin":origin,"page":1,"source_digest":"same","page_image":"png"}),
+			)
+			.unwrap()
+		};
+		let attachment = |id| {
+			image(
+				json!({"kind":"thread_attachment","filename":"same.pdf","attachment":{"attachment_id":id,"message_id":uuid::Uuid::nil(),"expected_digest":"same","wav":false}}),
+			)
+		};
+		assert!(!same_page(
+			&attachment(uuid::Uuid::new_v4()),
+			&attachment(uuid::Uuid::new_v4())
+		));
+		let doc = |version: &str| {
+			image(
+				json!({"kind":"reference_document","path":"same.pdf","source":{"agent_id":"reader","agent_version":version}}),
+			)
+		};
+		assert!(!same_page(&doc("1"), &doc("2")));
+		let original = image(
+			json!({"kind":"drive","node":"able-oak-abcd1234","path":"same.pdf","entry_id":uuid::Uuid::nil()}),
+		);
+		let mut updated = original.clone();
+		updated.source_digest = "changed".into();
+		assert!(!same_page(&original, &updated));
+		let mut sheet = original.clone();
+		sheet.visual = Some(aidash_domain::capabilities::extraction::VisualOptions {
+			sheet: Some("Revenue".into()),
+			cell_range: Some("A1:B2".into()),
+			..Default::default()
+		});
+		assert!(!same_page(&original, &sheet));
+	}
+	#[test]
+	fn forwarded_answer_and_mixed_pass_routes_are_distinct() {
+		let mut exec = ItemExecution::new("p", 1, BTreeSet::new());
+		for (op, from, to, id) in [
+			("ask", "a", "b", Some("id")),
+			("pass", "b", "c", None),
+			("back_pass", "b", "d", None),
+			("work_return", "c", "a", Some("id")),
+		] {
+			exec.push_event(
+				op,
+				Some(from.into()),
+				Some(to.into()),
+				None,
+				None,
+				id.map(str::to_owned),
+				None,
+			);
+		}
+		assert!(handoff(&exec, "c", "a", &HandoffOperation::WorkReturn).is_some());
+		assert!(handoff(&exec, "b", "c", &HandoffOperation::Pass).is_some());
+		assert!(handoff(&exec, "b", "d", &HandoffOperation::Pass).is_none());
+		assert!(handoff(&exec, "b", "d", &HandoffOperation::BackPass).is_some());
+		exec.phase = aidash_domain::topology::work_queue::execution::ItemPhase::Cancelled;
+		exec.push_event(
+			"work_return",
+			Some("c".into()),
+			Some("a".into()),
+			None,
+			None,
+			Some("id".into()),
+			None,
+		);
+		assert!(handoff(&exec, "c", "a", &HandoffOperation::WorkReturn).is_none());
 	}
 }

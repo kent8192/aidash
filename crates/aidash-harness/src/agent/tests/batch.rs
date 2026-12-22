@@ -442,9 +442,8 @@ fn bench(
 		ledger_worker_ready: true,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: Some(token),
-		lease_until: Some(now),
 		updated_at: now,
 	};
 	let tools = names
@@ -1023,7 +1022,7 @@ impl ExecutionAuthority for Bench {
 	}
 	async fn human_message_media(
 		&self,
-		_messages: &[(i64, Uuid, usize)],
+		_messages: &[(i64, Uuid)],
 		_model: &ModelConfig,
 	) -> Result<HumanMediaBatch> {
 		unexpected("ExecutionAuthority.human_message_media")
@@ -1124,7 +1123,7 @@ impl ExecutionEnvironment for Bench {
 			conversation_memory: false,
 			context_policy: None,
 			tool_parallelism: self.0.parallelism,
-			harness_contract: Default::default(),
+			harness_contract: aidash_domain::harness_contract::HarnessContract::from_omitted(),
 			prompt_cache: Default::default(),
 		})
 	}
@@ -1179,9 +1178,6 @@ impl ExecutionEnvironment for Bench {
 	}
 
 	async fn run_message_limit(&self, _run: &Run) -> Result<usize> {
-		Ok(16000)
-	}
-	async fn run_request_headroom(&self, _run: &Run) -> Result<usize> {
 		Ok(16000)
 	}
 	async fn deliver_run_messages(&self, _run: &Run) -> Result<()> {

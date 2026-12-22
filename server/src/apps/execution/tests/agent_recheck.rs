@@ -110,7 +110,7 @@ async fn provider_completion_cancels_open_recheck(#[future] database: DatabaseFi
 		let request = ModelRequest {
 			instructions: "Reply".into(),
 			context: json!({"task":"Reply"}).into(),
-			max_output_tokens: 64,
+			max_output_tokens: Some(64),
 			..Default::default()
 		};
 		let response = model

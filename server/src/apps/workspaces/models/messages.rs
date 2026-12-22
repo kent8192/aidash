@@ -101,6 +101,8 @@ struct StoredCompletion {
 	details: CompletionDetails,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	harness_failure: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	external_agent_signal: Option<aidash_domain::external_agent::ExternalAgentSignal>,
 }
 
 impl Message {
@@ -111,6 +113,7 @@ impl Message {
 		let StoredCompletion {
 			details,
 			harness_failure,
+			external_agent_signal,
 		} = serde_json::from_value(stored.0)?;
 		if details.task_id != task_id {
 			return Err(Error::Conflict("Completion belongs to another Task".into()));
@@ -122,6 +125,7 @@ impl Message {
 			outcome: details.outcome,
 			outcome_reason: details.outcome_reason,
 			harness_failure,
+			external_agent_signal,
 			attachments: details.attachments,
 			deliverable: details.deliverable,
 		})
@@ -160,6 +164,7 @@ impl Message {
 		let stored = StoredCompletion {
 			details,
 			harness_failure: completion.harness_failure.clone(),
+			external_agent_signal: completion.external_agent_signal.clone(),
 		};
 		let (sql, values) = Query::insert()
 			.into_table(Alias::new("messages"))
@@ -338,9 +343,16 @@ impl Message {
 			.returning_all()
 			.build(PostgresQueryBuilder);
 		if let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? {
-			let message: MessageContract =
-				serde_json::from_value(QueryRow::from_backend_row(row).data)?;
+			let data = QueryRow::from_backend_row(row).data;
+			let tenant = data["tenant"].as_str().unwrap_or_default().to_owned();
+			let message: MessageContract = serde_json::from_value(data)?;
 			event_records::append(tx, Some(thread), "message.created", json!(message)).await?;
+			if let Some(run) = run {
+				crate::apps::workspaces::repositories::lineage::outputs::hand_over_named_in(
+					tx, &tenant, &message, run,
+				)
+				.await?;
+			}
 			Ok((message, true))
 		} else {
 			let key = key.ok_or_else(|| Error::Conflict("unkeyed message conflict".into()))?;
@@ -382,6 +394,28 @@ impl Message {
 			.key
 			.map_or_else(Uuid::new_v4, |key| Self::keyed_id(new.thread, key));
 		Self::publish(tx, id, new, Some(audience), &[]).await
+	}
+
+	/// A stored message with the producer and the audience it was published with.
+	pub(crate) async fn published(
+		tx: &mut dyn TransactionExecutor,
+		id: Uuid,
+	) -> Result<Option<(MessageContract, Publication)>> {
+		let Some(message) = Self::objects()
+			.filter(Self::field_id().eq(id))
+			.all_with_executor(&mut *tx)
+			.await
+			.map_err(FrameworkError::from)?
+			.pop()
+		else {
+			return Ok(None);
+		};
+		let publication = crate::apps::identity::services::run_inputs::published(
+			tx,
+			Content::new(ContentKind::Message, id),
+		)
+		.await?;
+		Ok(publication.map(|publication| (message.into(), publication)))
 	}
 
 	/// Composer posts retain their random IDs, including posts with a replay key.

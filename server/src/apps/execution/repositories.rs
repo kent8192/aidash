@@ -108,7 +108,7 @@ impl ExecutionRecoveryStore for RecoveryRepository {
 		run: &Run,
 		token: Uuid,
 		reason: &str,
-		event: &str,
+		event: aidash_application::recovery::Pause,
 		refusal: Option<&aidash_domain::tool::AuthorityRefusal>,
 	) -> Result<()> {
 		self.store
@@ -142,6 +142,7 @@ pub(crate) mod cache_report;
 pub(crate) mod context_journal;
 pub mod decisions;
 pub(crate) mod external_agent_history;
+pub(crate) mod external_agent_profiles;
 pub(crate) mod inference;
 pub(crate) mod model_calls;
 pub(crate) mod task_evidence;
@@ -200,7 +201,10 @@ mod egress_credentials;
 pub(crate) mod live_previews;
 pub(crate) mod previews;
 
+pub(crate) mod interventions;
 pub(crate) mod node_cancellations;
+pub(crate) mod settle;
+pub mod settlement;
 pub(crate) mod source_delivery;
 
 pub(crate) mod mcp_connections;

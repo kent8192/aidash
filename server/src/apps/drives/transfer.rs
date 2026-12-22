@@ -63,6 +63,7 @@ pub(super) async fn publish(
 		task_id: None,
 		run_id: None,
 		operation_id: Some(spec.upload_id),
+		sources: None,
 	};
 	let media_type = if file.media_type == "application/octet-stream" {
 		mime_guess::from_path(&path)
@@ -78,14 +79,22 @@ pub(super) async fn publish(
 		media_type,
 		index: spec.index,
 	}];
-	let result = db::publish(access.tx.as_mut(), drive, grant, &base, changes, provenance).await?;
+	let result = db::publish(
+		access.tx.native_mut(),
+		drive,
+		grant,
+		&base,
+		changes,
+		provenance,
+	)
+	.await?;
 	if let Publication::Published { .. } = &result {
 		crate::apps::uploads::service::claim(access, spec.upload_id, &claim).await?;
 	}
 	Ok(result)
 }
 
-pub(super) async fn open(
+pub(crate) async fn open(
 	store: &Store,
 	grant: &Grant,
 	entry: &db::Entry,
@@ -106,7 +115,7 @@ pub(super) async fn open(
 }
 
 /// An HTTP single range, normalized to the BlobStore's exclusive end.
-pub(super) fn byte_range(value: &str, size: u64) -> Option<std::ops::Range<u64>> {
+pub(crate) fn byte_range(value: &str, size: u64) -> Option<std::ops::Range<u64>> {
 	let (start, end) = value.strip_prefix("bytes=")?.split_once('-')?;
 	if start.is_empty() {
 		let suffix = end.parse::<u64>().ok()?;

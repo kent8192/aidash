@@ -1,8 +1,12 @@
 //! First readings are committed privately before normal Work, files and tools are delivered.
 use super::*;
 use aidash_domain::topology::{EvidenceRequirement, work_queue::execution::FirstReading};
+use aidash_domain::{
+	media::{IndependentReadingReceipt, MediaSourceRef},
+	topology::EvidenceSource,
+};
 
-pub(super) fn pages(exec: &ItemExecution, who: &str) -> Vec<(String, u32)> {
+pub(super) fn pages(exec: &ItemExecution, who: &str) -> Vec<(EvidenceSource, u32)> {
 	exec.evidence_requirements
 		.iter()
 		.filter_map(|req| match req {
@@ -18,10 +22,16 @@ pub(super) fn pages(exec: &ItemExecution, who: &str) -> Vec<(String, u32)> {
 		.collect()
 }
 
-fn committed(exec: &ItemExecution, id: &str, source: &str, page: u32) -> bool {
-	exec.readings.iter().any(|r| {
+fn committed(
+	exec: &ItemExecution,
+	readings: &[FirstReading],
+	id: &str,
+	source: &EvidenceSource,
+	page: u32,
+) -> bool {
+	readings.iter().any(|r| {
 		r.participant == id
-			&& r.image.source_path == source
+			&& source.bound() == Some(&r.image.origin.source_ref())
 			&& r.image.page == page
 			&& exec
 				.participants
@@ -32,6 +42,9 @@ fn committed(exec: &ItemExecution, id: &str, source: &str, page: u32) -> bool {
 }
 
 pub(super) fn waiting(exec: &ItemExecution, who: &str) -> bool {
+	still_waiting(exec, &exec.readings, who)
+}
+fn still_waiting(exec: &ItemExecution, readings: &[FirstReading], who: &str) -> bool {
 	!pages(exec, who).is_empty()
 		&& exec.evidence_requirements.iter().any(|req| match req {
 			EvidenceRequirement::IndependentReading {
@@ -40,7 +53,7 @@ pub(super) fn waiting(exec: &ItemExecution, who: &str) -> bool {
 				participants,
 			} => participants
 				.iter()
-				.any(|id| !committed(exec, id, source, *page)),
+				.any(|id| !committed(exec, readings, id, source, *page)),
 			_ => false,
 		})
 }
@@ -63,12 +76,13 @@ pub(super) fn stage(prog: &mut aidash_domain::topology::journal::ItemExecutionPr
 			prog.pending_notices.push(PendingItemNotice {
 				recipient: Some(id),
 				messages: vec![],
+				pieces: Vec::new(),
 			});
 		}
 	}
 }
 
-pub(super) fn instruction(pages: &[(String, u32)]) -> String {
+pub(super) fn instruction(pages: &[(EvidenceSource, u32)]) -> String {
 	let selectors: Vec<_> = pages
 		.iter()
 		.map(|(source, page)| json!({"source":source,"page":page}))
@@ -86,7 +100,7 @@ pub(super) fn submit(
 	who: &str,
 	op: &str,
 	input: &Value,
-) -> Result<(Value, bool)> {
+) -> Result<IndependentReadingReceipt> {
 	let origin = exec
 		.participants
 		.get(who)
@@ -95,6 +109,7 @@ pub(super) fn submit(
 		.ok_or(Error::Forbidden)?;
 	if op != "work_return"
 		|| input.get("files").is_some()
+		|| !input["result"].is_null()
 		|| input["continue_work"] == true
 		|| !input["request_id"].is_null()
 		|| !input["question"].is_null()
@@ -104,16 +119,21 @@ pub(super) fn submit(
 		));
 	}
 	let selector = &input["independent_reading"];
-	let source = selector["source"].as_str().ok_or(Error::Forbidden)?;
+	let target: MediaSourceRef = serde_json::from_value(selector["source"].clone())
+		.map_err(|_| Error::Refused("Use the structured source assigned to this page.".into()))?;
+	let source = EvidenceSource::Bound(target.clone());
 	let page = selector["page"]
 		.as_u64()
 		.and_then(|n| u32::try_from(n).ok())
 		.ok_or(Error::Forbidden)?;
-	let text = input["content"].as_str().ok_or(Error::Forbidden)?;
+	let text = input["content"]
+		.as_str()
+		.filter(|t| !t.trim().is_empty())
+		.ok_or(Error::Forbidden)?;
 	let key = (source.to_owned(), page);
 	if !pages(exec, who).contains(&key)
-		|| !run.context.independent_pages.contains(&key)
-		|| committed(exec, who, source, page)
+		|| !run.context.independent_pages.contains(&(target, page))
+		|| committed(exec, &exec.readings, who, &source, page)
 	{
 		return Err(Error::Refused(
 			"A first reading must be assigned and submitted exactly once.".into(),
@@ -124,7 +144,7 @@ pub(super) fn submit(
 		.accepted_page_images
 		.iter()
 		.rev()
-		.find(|image| image.source_path == source && image.page == page)
+		.find(|image| source.bound() == Some(&image.origin.source_ref()) && image.page == page)
 		.ok_or_else(|| {
 			Error::Refused(
 				"View the assigned page image before submitting its transcription.".into(),
@@ -146,27 +166,33 @@ pub(super) fn submit(
 		None,
 		None,
 	);
-	let complete = pages(exec, who).iter().all(|(path, num)| {
-		prog.readings
-			.iter()
-			.any(|r| r.participant == who && r.image.source_path == *path && r.image.page == *num)
-	});
-	let released = complete;
-	if released {
-		prog.pending_notices.append(&mut prog.deferred_notices);
+	Ok(receipt(exec, prog, who))
+}
+fn receipt(
+	exec: &ItemExecution,
+	prog: &mut ItemExecutionProgress,
+	who: &str,
+) -> IndependentReadingReceipt {
+	if pages(exec, who)
+		.iter()
+		.any(|(source, page)| !committed(exec, &prog.readings, who, source, *page))
+	{
+		return IndependentReadingReceipt::MorePages;
 	}
-	Ok((
-		json!({"status":"reading_committed","released":released,"team_wait":complete,"wait_seconds":if complete {3600}else{0}}),
-		complete,
-	))
+	if still_waiting(exec, &prog.readings, who) {
+		return IndependentReadingReceipt::WaitingForPeers { wait_seconds: 3600 };
+	}
+	prog.pending_notices.append(&mut prog.deferred_notices);
+	IndependentReadingReceipt::AllReleased
 }
 
 pub(super) async fn release(access: &mut Access, run_id: Uuid) -> Result<()> {
 	let mut run = RunInput::queue_receiver(&mut **access.tx, run_id).await?;
-	if run.context.independent_pages.is_empty() {
+	if !run.context.is_independent_reading() {
 		return Ok(());
 	}
 	run.context.independent_pages.clear();
+	run.context.unresolved_independent_pages.clear();
 	native::query(
 		&Query::update()
 			.table(Alias::new("task_executions"))
@@ -177,4 +203,82 @@ pub(super) async fn release(access: &mut Access, run_id: Uuid) -> Result<()> {
 	.execute(&mut **access.tx)
 	.await?;
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use IndependentReadingReceipt::*;
+	use aidash_domain::media::{PageImageOrigin, PageImageSelection};
+	#[test]
+	fn both_readers_must_commit_both_pages_before_release() {
+		let mut exec = ItemExecution::new("item", 1, BTreeSet::new());
+		let node = "able-oak-abcd1234";
+		let path = "book.pdf";
+		for page in [1, 2] {
+			exec.evidence_requirements
+				.push(EvidenceRequirement::IndependentReading {
+					source: EvidenceSource::Bound(MediaSourceRef::drive(node, path).unwrap()),
+					participants: vec!["a".into(), "b".into()],
+					page,
+				});
+		}
+		for who in ["a", "b"] {
+			exec.participants.insert(
+				who.into(),
+				ItemParticipant {
+					name: who.into(),
+					kind: ItemParticipantKind::Agent,
+					task: Uuid::new_v4(),
+					run: Some(Uuid::new_v4()),
+					status: ItemParticipantStatus::Working,
+					attempts: 1,
+					wait_reason: None,
+					role_prompt: None,
+					external_agent: None,
+				},
+			);
+		}
+		exec.deferred_notices.push(PendingItemNotice {
+			recipient: Some("a".into()),
+			messages: vec!["compare".into()],
+			pieces: Vec::new(),
+		});
+		for (who, page, expected) in [
+			("a", 2, MorePages),
+			("b", 1, MorePages),
+			("a", 1, WaitingForPeers { wait_seconds: 3600 }),
+			("b", 2, AllReleased),
+		] {
+			let image = PageImageSelection {
+				origin: PageImageOrigin::Drive {
+					node: node.into(),
+					path: path.into(),
+					entry_id: Uuid::nil(),
+				},
+				source_digest: "original".into(),
+				page_image: format!("png-{page}"),
+				visual: None,
+				page,
+			};
+			exec.readings.push(FirstReading {
+				participant: who.into(),
+				origin: exec.participants[who].source().unwrap(),
+				image,
+				text: "private".into(),
+			});
+			let mut prog = ItemExecutionProgress::from_execution(&exec);
+			let result = receipt(&exec, &mut prog, who);
+			prog.apply_to(&mut exec);
+			assert_eq!(
+				serde_json::from_value::<IndependentReadingReceipt>(json!(result)).unwrap(),
+				expected
+			);
+			assert_eq!(waiting(&exec, "a"), expected != AllReleased);
+			assert_eq!(
+				exec.pending_notices.len(),
+				usize::from(expected == AllReleased)
+			);
+		}
+	}
 }

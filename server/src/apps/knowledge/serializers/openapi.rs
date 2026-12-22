@@ -14,9 +14,43 @@ use reinhardt::rest::openapi::OpenApiSchema;
 
 pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) -> Result<()> {
 	use super::super::services::memory_learning::{EnrollmentUpdate, EnrollmentView};
+	use super::super::services::memory_promotion::{
+		GrantListResponse, ListGrantsQuery, PromoteRequest, PromotionPreview,
+		PromotionPreviewRequest, PromotionResult, UnshareResult,
+	};
 	use super::super::services::native_memory::{CreateParticipant, Participant, ReadBank};
 	use super::super::services::native_memory::{Operation, Outcome, UpgradeParticipant};
 	use aidash_domain::memory::Mutation;
+	contracts.path(document, views::memory::promotion_preview, &["Uuid"])?;
+	contracts.request::<_, PromotionPreviewRequest>(document, views::memory::promotion_preview)?;
+	contracts.response::<_, PromotionPreview>(
+		document,
+		views::memory::promotion_preview,
+		200,
+		"application/json",
+	)?;
+	contracts.path(document, views::memory::promotion_create, &["Uuid"])?;
+	contracts.request::<_, PromoteRequest>(document, views::memory::promotion_create)?;
+	contracts.response::<_, PromotionResult>(
+		document,
+		views::memory::promotion_create,
+		200,
+		"application/json",
+	)?;
+	contracts.query::<_, ListGrantsQuery>(document, views::memory::grants_list)?;
+	contracts.response::<_, GrantListResponse>(
+		document,
+		views::memory::grants_list,
+		200,
+		"application/json",
+	)?;
+	contracts.path(document, views::memory::grant_unshare, &["Uuid"])?;
+	contracts.response::<_, UnshareResult>(
+		document,
+		views::memory::grant_unshare,
+		200,
+		"application/json",
+	)?;
 	contracts.path(document, views::memory::learning, &["Uuid"])?;
 	contracts.response::<_, EnrollmentView>(
 		document,

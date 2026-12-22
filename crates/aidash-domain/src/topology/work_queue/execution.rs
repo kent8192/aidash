@@ -9,12 +9,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 /// Only references cross the Journal. Attachment reads use current access.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Exchange {
 	pub source: Uuid,
 	pub thread: Uuid,
 	pub publisher: Uuid,
 	pub sender: String,
+	/// The Ask these files belong to. Its receiver must not use them for another one.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub request_id: Option<String>,
 }
 
 /// Lifecycle phase of one isolated Work Queue Item internal Topology execution (ADR 0209).
@@ -92,6 +95,9 @@ pub struct ItemParticipant {
 	pub wait_reason: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub role_prompt: Option<RolePrompt>,
+	/// Pinned seat snapshot when this item participant is an External Agent (ADR 0252).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub external_agent: Option<crate::external_agent::ExternalAgentSnapshot>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,6 +119,10 @@ pub struct OpenRequest {
 	pub kind: OpenRequestKind,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub child_task_id: Option<Uuid>,
+	/// The files sent with an Ask to a seat outside the item. A replacement Run of
+	/// that seat gets them again with the Ask, for as long as it is open.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub files: Option<Exchange>,
 }
 
 /// Cross-queue pass or corrective Back Pass staged until the local Item Tasks complete cleanly.
@@ -257,9 +267,44 @@ pub struct PendingItemNotice {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub recipient: Option<String>,
 	pub messages: Vec<String>,
+	/// As in [`Notice::pieces`](crate::topology::team::Notice::pieces).
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub pieces: Vec<u64>,
 }
 
 impl ItemExecution {
+	/// The phase a running item enters once no Participant can still deliver.
+	pub fn ready_phase(&self) -> Option<ItemPhase> {
+		if self.phase != ItemPhase::Running
+			|| !self.work.is_empty()
+			|| !self.open_requests.is_empty()
+			|| self.participants.values().any(|p| {
+				matches!(
+					p.status,
+					ItemParticipantStatus::Working | ItemParticipantStatus::RetryPending
+				)
+			}) {
+			return None;
+		}
+		Some(if self.pending_cross_queue.is_some() {
+			ItemPhase::ReadyForCrossQueue
+		} else {
+			ItemPhase::ReadyToJudge
+		})
+	}
+
+	/// Whether the Conductor's transition pass selects this running item:
+	/// pending notices to deliver, Participants to retry or a ready phase.
+	pub fn transition_due(&self) -> bool {
+		self.phase == ItemPhase::Running
+			&& (!self.pending_notices.is_empty()
+				|| self.ready_phase().is_some()
+				|| self
+					.participants
+					.values()
+					.any(|p| p.status == ItemParticipantStatus::RetryPending))
+	}
+
 	pub fn requirement(&self, queue: &str) -> Option<&crate::topology::AcceptanceRequirement> {
 		self.document
 			.as_ref()?
@@ -387,6 +432,22 @@ impl ItemExecution {
 		}
 	}
 
+	/// Start a Breaker Hold retry of this failed item (#1849). The attempt
+	/// starts over, but the previous Participants stay recorded, so each
+	/// replacement Task continues from its predecessor's Task Layer.
+	pub fn retry(&mut self, revision: i64) {
+		let previous = std::mem::replace(
+			self,
+			Self::new(self.item_id.clone(), revision, self.entries.clone()),
+		);
+		self.participants = previous.participants;
+		self.submitter_task = previous.submitter_task;
+		self.source_link = previous.source_link;
+		self.history = previous.history;
+		self.next_seq = previous.next_seq;
+		self.push_event("retry", None, None, None, None, None, None);
+	}
+
 	pub fn replace_participant(&mut self, name: &str) {
 		if let Some(old) = self
 			.participants
@@ -452,6 +513,7 @@ mod tests {
 			thread: Uuid::new_v4(),
 			publisher: Uuid::new_v4(),
 			sender: "agent:a".into(),
+			request_id: None,
 		}
 	}
 
