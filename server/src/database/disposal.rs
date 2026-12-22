@@ -7,10 +7,13 @@ use std::{
 	future::Future,
 	sync::{
 		Arc, LazyLock, Mutex,
-		atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+		atomic::{AtomicBool, AtomicU64, Ordering},
 	},
 	time::{Duration, Instant},
 };
+
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
 pub(in crate::database) struct BackendKey {
@@ -91,6 +94,7 @@ impl DisposalKey {
 		}
 	}
 
+	#[cfg(test)]
 	fn backend_key(&self) -> BackendKey {
 		match self {
 			Self::Identity { key, .. } => *key,
@@ -417,6 +421,7 @@ struct Entry {
 	probe_options: Option<Arc<sqlx::postgres::PgConnectOptions>>,
 	next_poll_at: Option<Instant>,
 	last_probed_seq: u64,
+	begin_pending: bool,
 	blocker: Option<ProbeBlocker>,
 }
 
@@ -1181,6 +1186,7 @@ fn take_slot_inner(
 		has_hold,
 		endpoint,
 		probe_options,
+		begin_pending: false,
 		state: PendingState::Local { fence, hold },
 	})
 }
@@ -1193,6 +1199,18 @@ pub(super) fn has_in_flight() -> bool {
 #[cfg(test)]
 pub(super) fn confirm(key: BackendKey) {
 	confirm_oldest_for_backend(key);
+}
+
+/// Whether the oldest pending disposal for `identity` was interrupted during
+/// `BEGIN` before SQLx incremented `transaction_depth`, so `after_release`
+/// must send `ROLLBACK` before resetting and reusing the connection.
+pub(super) fn needs_rollback(identity: &BackendIdentity) -> bool {
+	let target = DisposalKey::from_identity(identity);
+	let map = lock_in_flight();
+	map.iter()
+		.filter(|(storage_key, _)| storage_key.disposal == target)
+		.min_by_key(|(storage_key, _)| storage_key.generation)
+		.is_some_and(|(_, entry)| entry.begin_pending)
 }
 
 /// Confirm definitive physical disposal only for the exact PostgreSQL instance
@@ -1337,10 +1355,19 @@ pub(in crate::database) struct PendingDisposal {
 	has_hold: bool,
 	endpoint: Option<EndpointKey>,
 	probe_options: Option<Arc<sqlx::postgres::PgConnectOptions>>,
+	begin_pending: bool,
 	state: PendingState,
 }
 
 impl PendingDisposal {
+	pub(super) fn mark_begin_pending(&mut self) {
+		self.begin_pending = true;
+	}
+
+	pub(super) fn clear_begin_pending(&mut self) {
+		self.begin_pending = false;
+	}
+
 	fn register(&mut self, next: PendingState) {
 		if let PendingState::Local { mut fence, hold } = std::mem::replace(&mut self.state, next) {
 			if let Some(fence) = fence.as_mut() {
@@ -1357,6 +1384,7 @@ impl PendingDisposal {
 					probe_options: self.probe_options.take(),
 					next_poll_at: None,
 					last_probed_seq: 0,
+					begin_pending: self.begin_pending,
 					blocker: None,
 				},
 			);
@@ -3273,6 +3301,7 @@ mod tests {
 						probe_options: Some(Arc::clone(&options)),
 						next_poll_at: Some(base_time),
 						last_probed_seq: 0,
+						begin_pending: false,
 						blocker: None,
 					},
 				);
@@ -3306,5 +3335,281 @@ mod tests {
 			}
 		});
 		drop(supervisors);
+	}
+
+	async fn try_exclusive_gate_lock(owner_url: &str) -> bool {
+		let mut conn = sqlx::PgConnection::connect(owner_url).await.unwrap();
+		sqlx::query("BEGIN").execute(&mut conn).await.unwrap();
+		let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+			.bind(crate::database::visibility::GATE_KEY)
+			.fetch_one(&mut conn)
+			.await
+			.unwrap();
+		sqlx::query("ROLLBACK").execute(&mut conn).await.unwrap();
+		acquired
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn cancelled_child_during_visibility_check_in_retains_hold_until_rollback(
+		#[future] database: DatabaseFixture,
+	) {
+		let db = database.await;
+		let _serial = test_lock().await;
+		let scope = db.tenant("acme").await;
+		let raw_pool = db.pool().await;
+		let proxy = crate::database::native::tests::DelayProxy::start(&db.url).await;
+		let proxied_pool = crate::database::native::Pool::from(
+			crate::database::runtime::connect(&proxy.url, 4)
+				.await
+				.unwrap()
+				.into_postgres()
+				.unwrap(),
+		);
+		let supervisor = aidash_application::task_group::DrainSupervisor::new(1);
+		let baseline = in_flight_count();
+		let epoch_ready = Arc::new(tokio::sync::Notify::new());
+		let child_epoch_ready = Arc::clone(&epoch_ready);
+		let proceed = Arc::new(tokio::sync::Notify::new());
+		let child_proceed = Arc::clone(&proceed);
+		let begin_entered = Arc::new(tokio::sync::Notify::new());
+		let child_begin_entered = Arc::clone(&begin_entered);
+
+		let child_raw_pool = raw_pool.clone();
+		let child: std::pin::Pin<Box<dyn Future<Output = crate::Result<()>> + Send + 'static>> =
+			Box::pin(async move {
+				let _epoch = crate::database::visibility::VisibilityEpoch::begin_on_pool(
+					&child_raw_pool,
+					"wave8_cancel_open",
+				)
+				.await?;
+				child_epoch_ready.notify_one();
+				child_proceed.notified().await;
+				child_begin_entered.notify_one();
+				// Blocks inside `Bounded::start -> visibility::check_in -> gate_row()`
+				// after acquiring the shared GATE_KEY advisory lock, before `stage_events`
+				// or `begin()` returns.
+				let _tx = proxied_pool.begin(&scope).await?;
+				Ok(())
+			});
+
+		let mut parent = Box::pin(crate::database::provider_io::join_isolated_under(
+			&supervisor,
+			[child],
+		));
+		assert!(futures_util::poll!(&mut parent).is_pending());
+		tokio::time::timeout(Duration::from_secs(5), epoch_ready.notified())
+			.await
+			.expect("child must open VisibilityEpoch before gate block");
+
+		// Hold ACCESS EXCLUSIVE on public.atomic_gate so `visibility::check_in`
+		// acquires the shared GATE_KEY advisory lock and then blocks reading the row.
+		let mut blocker = db.owner_connection.begin().await.unwrap();
+		blocker
+			.execute(
+				"LOCK TABLE public.atomic_gate IN ACCESS EXCLUSIVE MODE",
+				vec![],
+			)
+			.await
+			.unwrap();
+		proceed.notify_one();
+		tokio::time::timeout(Duration::from_secs(5), begin_entered.notified())
+			.await
+			.expect("child must enter proxied_pool.begin()");
+
+		tokio::time::timeout(Duration::from_secs(5), async {
+			while try_exclusive_gate_lock(&db.owner_url).await {
+				tokio::time::sleep(Duration::from_millis(15)).await;
+			}
+		})
+		.await
+		.expect("visibility::check_in must acquire the shared GATE_KEY lock while blocked");
+
+		// Pause physical rollback bytes on the wire and cancel the child right
+		// inside `visibility::check_in`, before `begin()` ever returns.
+		let pause = proxy.pause().await;
+		drop(parent);
+		blocker.rollback().await.unwrap();
+
+		tokio::time::timeout(Duration::from_secs(2), async {
+			while in_flight_count() == baseline {
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.expect("cancelling during visibility::check_in must register IN_FLIGHT hold");
+		assert_eq!(in_flight_count(), baseline + 1);
+		assert!(
+			!try_exclusive_gate_lock(&db.owner_url).await,
+			"shared visibility-gate lock must stay held while rollback is paused on the wire"
+		);
+
+		let mut drain = Box::pin(supervisor.abort_and_drain());
+		assert!(
+			tokio::time::timeout(Duration::from_millis(250), &mut drain)
+				.await
+				.is_err(),
+			"abort_and_drain must stay pending until visibility::check_in rollback finishes"
+		);
+		assert_eq!(supervisor.active_count(), 1);
+
+		drop(pause);
+		let drained = tokio::time::timeout(Duration::from_secs(5), drain)
+			.await
+			.expect("drain must complete once physical rollback finishes");
+		assert_eq!(supervisor.next_generation(drained).unwrap().generation(), 2);
+		assert_eq!(supervisor.active_count(), 0);
+		assert_eq!(in_flight_count(), baseline);
+		assert!(
+			try_exclusive_gate_lock(&db.owner_url).await,
+			"shared visibility-gate lock must release immediately after drain"
+		);
+		raw_pool.close().await;
+	}
+
+	async fn read_tx_identity(tx: &mut crate::database::native::Transaction) -> BackendIdentity {
+		use reinhardt::query::{PostgresQueryBuilder, Query, QueryStatementBuilder};
+		let mut select = Query::select();
+		select_backend_identity(&mut select);
+		let sql = select.to_string(PostgresQueryBuilder);
+		let row = tx.fetch_one(&sql, vec![]).await.unwrap();
+		BackendIdentity::from_row(&row).unwrap()
+	}
+
+	async fn backend_state(
+		options: &sqlx::postgres::PgConnectOptions,
+		identity: &BackendIdentity,
+	) -> Option<String> {
+		let mut conn = sqlx::PgConnection::connect_with(options).await.unwrap();
+		sqlx::query_scalar::<_, Option<String>>(
+			"SELECT state FROM pg_stat_activity \
+			 WHERE pid = $1 \
+			   AND to_char(backend_start AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') = $2",
+		)
+		.bind(identity.key.backend_pid)
+		.bind(&identity.backend_start)
+		.fetch_optional(&mut conn)
+		.await
+		.unwrap()
+		.flatten()
+	}
+
+	#[rstest::rstest]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn timed_out_begin_registers_before_pool_return_and_completes_on_live_backend(
+		#[future] database: DatabaseFixture,
+	) {
+		let db = database.await;
+		let _serial = test_lock().await;
+		let scope = db.tenant("acme").await;
+		let direct_options = crate::database::workload::options(&db.url).unwrap();
+		let proxy = crate::database::native::tests::DelayProxy::start(&db.url).await;
+		let hook = crate::database::runtime::TestReleaseHook::default();
+		let proxied_pool = crate::database::runtime::open_for_test(
+			&proxy.url,
+			1,
+			Duration::from_secs(60),
+			hook.clone(),
+		)
+		.await
+		.unwrap()
+		.with_deadline(Duration::from_millis(150));
+
+		// Warm the single-connection pool and capture the live backend identity.
+		let mut warm_tx = proxied_pool.begin(&scope).await.unwrap();
+		let warm_identity = read_tx_identity(&mut warm_tx).await;
+		warm_tx.rollback().await.unwrap();
+		tokio::time::timeout(Duration::from_secs(5), async {
+			while hook.calls.load(Ordering::SeqCst) < 1 {
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.expect("warm connection must finish after_release before test");
+		let calls_before = hook.calls.load(Ordering::SeqCst);
+
+		let begin_entered = Arc::new(tokio::sync::Notify::new());
+		let begin_proceed = Arc::new(tokio::sync::Notify::new());
+		crate::database::limits::pause_next_begin(crate::database::limits::TestBeginPause {
+			entered: Arc::clone(&begin_entered),
+			proceed: Arc::clone(&begin_proceed),
+		});
+
+		let supervisor = aidash_application::task_group::DrainSupervisor::new(1);
+		let baseline = in_flight_count();
+		let child_pool = proxied_pool.clone();
+		let child_scope = scope.clone();
+		let child: std::pin::Pin<Box<dyn Future<Output = crate::Result<()>> + Send + 'static>> =
+			Box::pin(async move {
+				let _tx = child_pool.begin(&child_scope).await?;
+				Ok(())
+			});
+
+		let mut parent = Box::pin(crate::database::provider_io::join_isolated_under(
+			&supervisor,
+			[child],
+		));
+		assert!(futures_util::poll!(&mut parent).is_pending());
+		tokio::time::timeout(Duration::from_secs(5), begin_entered.notified())
+			.await
+			.expect("start_tracked must reach BEGIN pause after capturing backend identity");
+
+		// Pause client->server bytes so `BEGIN` hits the real 150ms deadline
+		// and SQLx's background `run_after_release` waits until we release the
+		// wire pause.
+		let pause = proxy.pause().await;
+		begin_proceed.notify_one();
+
+		let outcome = tokio::time::timeout(Duration::from_secs(5), &mut parent)
+			.await
+			.expect("child BEGIN must time out at the 150ms deadline");
+		assert!(outcome.is_err(), "timed-out BEGIN must return an error");
+		assert_eq!(in_flight_count(), baseline + 1);
+		assert_eq!(supervisor.active_count(), 1);
+
+		let mut drain = Box::pin(supervisor.abort_and_drain());
+		assert!(
+			tokio::time::timeout(Duration::from_millis(250), &mut drain)
+				.await
+				.is_err(),
+			"abort_and_drain must stay pending until timed-out BEGIN reset finishes"
+		);
+
+		drop(pause);
+		let drained = tokio::time::timeout(Duration::from_secs(5), drain)
+			.await
+			.expect("drain must complete once after_release rolls back and resets");
+		assert_eq!(supervisor.next_generation(drained).unwrap().generation(), 2);
+		assert_eq!(supervisor.active_count(), 0);
+		assert_eq!(in_flight_count(), baseline);
+		assert_eq!(
+			hook.calls.load(Ordering::SeqCst),
+			calls_before + 1,
+			"timed-out BEGIN must pass through run_after_release"
+		);
+		assert!(
+			backend_alive(&direct_options, &warm_identity)
+				.await
+				.unwrap(),
+			"reusable backend must stay alive after timed-out BEGIN recovery"
+		);
+		tokio::time::timeout(Duration::from_secs(2), async {
+			while backend_state(&direct_options, &warm_identity)
+				.await
+				.as_deref() != Some("idle")
+			{
+				tokio::time::sleep(Duration::from_millis(15)).await;
+			}
+		})
+		.await
+		.expect("reusable backend must return to idle state (not idle in transaction)");
+
+		// Re-acquiring from the size-1 pool must reuse the exact same live
+		// backend generation without killing it.
+		let mut reused_tx = proxied_pool.begin(&scope).await.unwrap();
+		let reused_identity = read_tx_identity(&mut reused_tx).await;
+		reused_tx.rollback().await.unwrap();
+		assert_eq!(reused_identity.key, warm_identity.key);
+		assert_eq!(reused_identity.backend_start, warm_identity.backend_start);
 	}
 }
