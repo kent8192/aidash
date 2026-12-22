@@ -3,7 +3,7 @@ use aidash_application::{
 	provider_access::KeylessAccess,
 	tenant_secrets::{CallSecret, SecretRecord},
 };
-use aidash_domain::agent_result::{AgentResult, OUTSIDE_BODY};
+use aidash_domain::agent_result::OUTSIDE_BODY;
 use secrecy::SecretString;
 use std::sync::Arc;
 #[rstest::rstest]
@@ -68,7 +68,7 @@ async fn native_http_dns_resolution_is_bounded_by_the_tool_deadline() {
 
 mod destinations {
 	use super::*;
-	use aidash_domain::agent_result::{AgentResult, OUTSIDE_BODY};
+	use aidash_domain::agent_result::AgentResult;
 	use aidash_domain::keyless::PermittedOrigins;
 	use axum::{
 		Json, Router,

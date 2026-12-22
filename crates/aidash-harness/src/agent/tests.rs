@@ -2227,9 +2227,14 @@ async fn refused_tool_call_is_a_model_correctable_result(fixture: Fixture) {
 	)
 	.await
 	.unwrap();
+	let boundary::Outcome::Refused(refused) = result else {
+		panic!("the call is refused, not run");
+	};
+	let refused = serde_json::to_value(refused).unwrap();
+	assert_eq!(refused["status"], "rejected", "{refused}");
 	assert_eq!(
-		result,
-		json!({"error":"member needs a tool outside the allowance"})
+		error_words(&refused).as_deref(),
+		Some("member needs a tool outside the allowance")
 	);
 }
 

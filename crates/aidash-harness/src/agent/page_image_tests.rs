@@ -1680,6 +1680,7 @@ async fn twenty_sequential_media_selections_resolve_o_n_not_o_n_squared() {
 		})
 		.collect();
 	run.state = RunState::ToolCall(Box::new(ToolCallState {
+		waiting_since: None,
 		wait_result: None,
 		connection: None,
 		response: ModelResponse {

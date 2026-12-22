@@ -3,6 +3,7 @@
 //! same envelope. Inside the step the Run's own readers work on the tool's receipt.
 
 use super::*;
+use aidash_domain::TaskModelRefusal;
 use aidash_domain::agent_result::{
 	AgentReply, AgentResult, Explain, Explanation, Means, Quote, QuoteAuthor, Recorded, SameCall,
 	Statement, ToolName, add_notice, restate,
@@ -37,6 +38,7 @@ pub(super) fn classified(
 }
 
 /// What a call ended with, before the Run records it.
+#[derive(Debug)]
 pub(super) enum Outcome {
 	/// What the tool returned.
 	Receipt(Value),
@@ -258,7 +260,8 @@ pub(super) enum CallError {
 	InputUnreadable(String),
 	StaleRead(String),
 	RecipientLimit(String),
-	TaskState(String),
+	/// The Task Model the call would start could not be used.
+	TaskModel(TaskModelRefusal),
 	NotFound(String),
 	/// A check refused without saying which authority did.
 	InternalCheck,
@@ -442,14 +445,16 @@ impl Explain for CallError {
 				QuoteAuthor::Untyped,
 				words,
 			),
-			Self::TaskState(words) => quoting(
+			// Quoted whole: it names the model and whether this person may approve it.
+			Self::TaskModel(refusal) => quoting(
 				Explanation::new(
-					agent_code!("task_state"),
-					statement!("The task's state does not allow this call."),
+					agent_code!("task_model_refused"),
+					statement!("The Task Model this call would use was refused."),
 					Unknown,
 				),
-				QuoteAuthor::Untyped,
-				words,
+				QuoteAuthor::Node,
+				&serde_json::to_value(refusal)
+					.map_or_else(|_| refusal.to_string(), |value| value.to_string()),
 			),
 			Self::NotFound(words) => quoting(
 				Explanation::new(

@@ -151,6 +151,16 @@ async fn execute(fixture: &mut Fixture, remote: &Remote) -> Result<Option<Value>
 			},
 		)
 		.await
+		.map(|outcome| outcome.map(model_form))
+}
+
+/// The value of a round's outcome as the assertions read it.
+fn model_form(outcome: super::super::boundary::Outcome) -> Value {
+	use super::super::boundary::Outcome;
+	match outcome {
+		Outcome::Receipt(value) | Outcome::Stored(value) => value,
+		Outcome::Refused(result) => serde_json::to_value(result).unwrap(),
+	}
 }
 
 #[rstest]
@@ -173,23 +183,27 @@ async fn read_only_plugin_round_replays_after_a_lost_answer(mut fixture: Fixture
 		.lock()
 		.unwrap()
 		.insert(key, ("STARTED".into(), None));
-	assert_eq!(
-		execute(&mut fixture, &Remote(Reply::InvalidInput))
-			.await
-			.unwrap(),
-		Some(json!({"error":"MCP_INPUT_INVALID"}))
-	);
+	let result = execute(&mut fixture, &Remote(Reply::InvalidInput))
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(result["status"], "failed", "{result}");
+	assert_eq!(result["error"]["code"], "mcp_input_failed");
+	assert_eq!(result["error"]["quotes"][0]["text"], "MCP_INPUT_INVALID");
 }
 
 #[rstest]
 #[tokio::test]
 async fn a_refused_round_is_a_call_error_the_model_hears(mut fixture: Fixture) {
 	fixture.run.state = RunState::ToolCall(Box::default());
+	let result = execute(&mut fixture, &Remote(Reply::Refused))
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(result["status"], "rejected", "{result}");
 	assert_eq!(
-		execute(&mut fixture, &Remote(Reply::Refused))
-			.await
-			.unwrap(),
-		Some(json!({"error":"the plugin tool refused the call"}))
+		result["error"]["quotes"][0]["text"],
+		"the plugin tool refused the call"
 	);
 }
 

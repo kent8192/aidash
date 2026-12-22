@@ -13,6 +13,7 @@ use aidash_application::{
 };
 use aidash_domain::run_state::{TaskWaitCause, TaskWaitEntry};
 use aidash_domain::{
+	agent_result::{AgentResult, Explain, Recorded},
 	approval_rules::ApprovalMode,
 	context::{self, Context, ContextEvent, ContextUsage},
 	duties::scripts::TaskScript,
@@ -157,7 +158,7 @@ impl<'a> Executor<'a> {
 			}
 			// A swallowed denial could leave a note behind; never read it here.
 			Err(Error::TaskModel(reason)) => Ok(Outcome::Refused(boundary::classified(
-				&CallError::TaskState(reason),
+				&CallError::TaskModel(reason),
 				Phase::Dispatch,
 				false,
 			))),
@@ -3493,6 +3494,7 @@ impl<'a> Executor<'a> {
 				run.state = RunState::ToolCall(Box::new(ToolCallState {
 					wait_result: None,
 					connection: None,
+					waiting_since: None,
 					response: result,
 					response_epoch: response_epoch(run.revision, run.step),
 					cursor: 0,
@@ -4851,8 +4853,7 @@ impl<'a> Executor<'a> {
 					let stored = store.finish_tool_result(run, token, &key, &output, observed.counted).await?;
 					// The Run goes on with the result as stored.
 					if stored != output {
-						outcome = Outcome::stored(Some(stored.clone()))?;
-						output = stored;
+						outcome = Outcome::stored(Some(stored))?;
 					}
 				}
 				if tool_step!(Phase::AfterEffect, *call, self.connection_result(
