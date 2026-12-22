@@ -2064,14 +2064,14 @@ async fn audit_waiting_walks_multiple_pages_with_independent_cursor(
 		.await
 		.unwrap();
 	assert_eq!(first.scanned, 128);
-	assert_eq!(first.missed_due, 0);
+	assert!(first.missed.is_empty());
 	assert_eq!(first.next_cursor, Some(Uuid::from_u128(128)));
 
 	let second = audit_waiting(&mut scope, repository.node_id(), first.next_cursor)
 		.await
 		.unwrap();
 	assert_eq!(second.scanned, 3);
-	assert_eq!(second.missed_due, 1);
+	assert_eq!(second.missed, [missed_id]);
 	assert_eq!(second.candidates.len(), 1);
 	assert_eq!(second.candidates[0].id, missed_id);
 	assert_eq!(second.next_cursor, None);
@@ -2082,5 +2082,5 @@ async fn audit_waiting_walks_multiple_pages_with_independent_cursor(
 		.await
 		.unwrap();
 	assert_eq!(ordinary.candidates.len(), 1);
-	assert_eq!(ordinary.missed_due, 0);
+	assert!(ordinary.missed.is_empty());
 }

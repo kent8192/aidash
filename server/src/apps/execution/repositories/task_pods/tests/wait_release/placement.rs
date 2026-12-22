@@ -157,7 +157,8 @@ async fn two_observers_coalesce_warnings_and_releases_and_never_wake_cancellatio
 	Locked::slot_in(holder.as_mut(), "acme", rig.space)
 		.await
 		.unwrap();
-	let mut first = Observer::default();
+	let commits = std::sync::Arc::new(tokio::sync::Notify::new());
+	let mut first = Observer::new(commits.clone());
 	let mut duplicate = Observer::default();
 	first.scan(&rig.store).await.unwrap();
 	let warned = current(&rig, live).await;
@@ -191,7 +192,14 @@ async fn two_observers_coalesce_warnings_and_releases_and_never_wake_cancellatio
 		.await
 		.unwrap();
 	holder.rollback().await.unwrap();
+	// No broker runs here: the release alone must wake this process.
+	let mut woken = std::pin::pin!(commits.notified());
+	assert!(!woken.as_mut().enable(), "nothing was released yet");
 	first.scan(&rig.store).await.unwrap();
+	assert!(
+		futures_util::FutureExt::now_or_never(woken).is_some(),
+		"a committed release wakes the local worker"
+	);
 	let released = current(&rig, live).await;
 	assert!(
 		released

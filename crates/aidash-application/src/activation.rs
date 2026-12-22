@@ -374,7 +374,7 @@ pub async fn audit_waiting(
 			candidates: Vec::new(),
 			next_cursor: None,
 			scanned: 0,
-			missed_due: 0,
+			missed: Vec::new(),
 		});
 	}
 	let scanned = rows.len() as u64;
@@ -410,15 +410,13 @@ pub async fn audit_waiting(
 		});
 	}
 	let next_cursor = more.then_some(after).flatten();
-	let missed_due = if candidates.is_empty() {
-		0
-	} else {
-		let ids: Vec<Uuid> = candidates.iter().map(|candidate| candidate.id).collect();
-		let offered = scope.offered(&ids).await?;
-		ids.iter().filter(|id| !offered.contains(id)).count() as u64
-	};
+	let mut missed: Vec<Uuid> = candidates.iter().map(|candidate| candidate.id).collect();
+	if !missed.is_empty() {
+		let offered = scope.offered(&missed).await?;
+		missed.retain(|id| !offered.contains(id));
+	}
 	Ok(WaitingAuditBatch {
-		missed_due,
+		missed,
 		candidates,
 		next_cursor,
 		scanned,

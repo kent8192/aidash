@@ -23,6 +23,7 @@ use reinhardt::query::{
 };
 use std::{
 	collections::{HashMap, HashSet},
+	sync::Arc,
 	time::Duration,
 };
 use tokio::sync::{Notify, watch};
@@ -36,6 +37,9 @@ const MAINTENANCE: TenancyScope =
 pub(crate) struct Observer {
 	// Process-local and disposable. A ticket is never reused across attempts.
 	busy: HashSet<Uuid>,
+	/// Raised after a release committed, so that this process looks for the
+	/// waiting Run at once. The broker message may be late or lost.
+	commits: Arc<Notify>,
 }
 
 async fn clock_read_only(tx: &mut ReadOnlyTx) -> Result<DateTime<Utc>> {
@@ -50,6 +54,12 @@ async fn clock_read_only(tx: &mut ReadOnlyTx) -> Result<DateTime<Utc>> {
 }
 
 impl Observer {
+	pub(crate) fn new(commits: Arc<Notify>) -> Self {
+		Self {
+			busy: HashSet::new(),
+			commits,
+		}
+	}
 	pub(crate) async fn scan(&mut self, store: &Store) -> Result<()> {
 		// Discovery runs inside a PostgreSQL READ ONLY snapshot so monitoring
 		// can never acquire row or advisory locks on candidate rows (ADR 0232).
@@ -101,8 +111,11 @@ impl Observer {
 					release = self.busy.contains(&wait.ticket);
 				}
 			}
-			if release || wait.warning_due(now) {
-				signal(store, &candidate, now, release).await?;
+			if (release || wait.warning_due(now))
+				&& signal(store, &candidate, now, release).await?
+				&& release
+			{
+				self.commits.notify_waiters();
 			}
 		}
 		self.busy = next;
@@ -111,13 +124,14 @@ impl Observer {
 }
 
 /// Compare the complete wait (including its ticket). No notification can
-/// change a leased, cancelled, already resumed or superseded operation.
+/// change a leased, cancelled, already resumed or superseded operation. Returns
+/// whether the change was committed.
 async fn signal(
 	store: &Store,
 	candidate: &Candidate,
 	now: DateTime<Utc>,
 	release: bool,
-) -> Result<()> {
+) -> Result<bool> {
 	let mut wait = candidate.wait.clone();
 	let warn = wait.warning_due(now);
 	if warn {
@@ -236,14 +250,15 @@ async fn signal(
 	if changed && release {
 		metrics::counter!("aidash_placement_releases_total").increment(1);
 	}
-	Ok(())
+	Ok(changed)
 }
 
 pub(crate) async fn watch_releases(
 	store: &Store,
+	commits: Arc<Notify>,
 	mut stopping: watch::Receiver<bool>,
 ) -> aidash_application::Result<()> {
-	let mut observer = Observer::default();
+	let mut observer = Observer::new(commits);
 	let mut repeats = aidash_application::repeats::Repeats::new();
 	while !*stopping.borrow() {
 		match observer.scan(store).await {

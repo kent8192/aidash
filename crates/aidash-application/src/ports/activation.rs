@@ -87,9 +87,9 @@ pub struct WaitingAuditBatch {
 	pub candidates: Vec<CandidateRef>,
 	pub next_cursor: AuditCursor,
 	pub scanned: u64,
-	/// Due Runs of this page that the Phase 1 pre-filter would not have offered:
-	/// a wake producer omitted them.
-	pub missed_due: u64,
+	/// Candidates that the Phase 1 pre-filter would not have offered: a wake
+	/// producer omitted them.
+	pub missed: Vec<Uuid>,
 }
 
 /// What one page of the safety-net audit did.

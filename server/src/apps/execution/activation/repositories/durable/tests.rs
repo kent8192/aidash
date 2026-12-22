@@ -21,9 +21,9 @@ fn reconcile_candidates_query_stays_unlocked_and_bounded() {
 }
 
 #[rstest::rstest]
-#[case::claimed_first(0, Some(40))]
-#[case::claimed_second(1, Some(1))]
-#[case::failed_second(2, Some(2))]
+#[case::none_used(0, Some(40))]
+#[case::first_used(1, Some(1))]
+#[case::second_used(2, Some(2))]
 #[case::none_left(3, Some(90))]
 fn the_cursor_never_passes_an_untried_candidate(
 	#[case] used: usize,

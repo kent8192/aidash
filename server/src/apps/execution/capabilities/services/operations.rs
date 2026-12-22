@@ -56,6 +56,8 @@ pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> 
 		Box::pin(async move {
 			crate::apps::execution::repositories::placement::watch_releases(
 				&placement_store,
+				// No Run worker of this composition listens for local commits.
+				std::sync::Arc::default(),
 				placement_stopping,
 			)
 			.await

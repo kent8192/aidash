@@ -1477,6 +1477,73 @@ async fn explain_analyze_uses_index_backed_union_branches(#[future] database: Da
 	}
 }
 
+/// Simulate an unforeseen producer omission: a Human wait stored as `event_only`
+/// whose answer arrives while its obligation is lost, so `discover()` skips it.
+async fn lose_wake(store: &Store, thread: Uuid, run: Uuid) {
+	let request = Uuid::new_v4();
+	add_question(store, request, thread, run).await;
+	let wait = encode(
+		&RunState::Waiting(Box::new(WaitingState::Human {
+			request_id: request,
+			answer_by: None,
+			resume: ResumeState::Ready(ReadyState {}),
+		})),
+		&Default::default(),
+	)
+	.unwrap();
+	set_wait(store, run, wait).await;
+	sqlx::query(
+		"UPDATE human_requests SET response = '\"yes\"'::jsonb, answered_by = 'alice' WHERE id = $1",
+	)
+	.bind(request)
+	.execute(store.pool.fixture_driver())
+	.await
+	.unwrap();
+	settle_obligations(store, run).await;
+	assert_eq!(wake_row(store, run).await.0, "event_only");
+}
+
+/// An audit pass ends with the Run it claims, and the next one goes on behind it.
+#[rstest]
+#[tokio::test]
+async fn an_audit_moves_past_the_run_it_claims(#[future] database: DatabaseFixture) {
+	use crate::apps::execution::activation::repositories::durable::audit_waiting;
+	let db = database.await;
+	let (store, space, _thread, _task, node) = setup_store(&db).await;
+	let mut runs = Vec::new();
+	for _ in 0..2 {
+		let (thread, task) = add_thread_task(&store, space, &node).await;
+		let ready = encode(&RunState::Ready(ReadyState {}), &Default::default()).unwrap();
+		let run = insert_run(
+			&store,
+			thread,
+			task,
+			&node,
+			"READY",
+			"ACTIVE",
+			ready,
+			valid_ctx(false),
+			Utc::now(),
+		)
+		.await;
+		lose_wake(&store, thread, run).await;
+		runs.push(run);
+	}
+	runs.sort();
+
+	let first = audit_waiting(&store, 30).await.unwrap();
+	assert_eq!(first.claimed.map(|(run, _)| run.id), Some(runs[0]));
+	assert!(!first.complete, "the second Run was not tried yet");
+	assert_eq!(
+		*store.recovery_cursors.waiting_audit.lock().await,
+		Some(runs[0])
+	);
+
+	let second = audit_waiting(&store, 30).await.unwrap();
+	assert_eq!(second.claimed.map(|(run, _)| run.id), Some(runs[1]));
+	assert!(second.complete);
+}
+
 #[rstest]
 #[tokio::test]
 async fn wake_deadlines_and_independent_waiting_audit_recover_omitted_page_two_run(
@@ -1514,38 +1581,7 @@ async fn wake_deadlines_and_independent_waiting_audit_recover_omitted_page_two_r
 	}
 	ids.sort();
 	let missed_id = ids[129];
-	let req_id = Uuid::new_v4();
-	// Simulate an unforeseen producer omission: a Human wait stored as `event_only`
-	// whose answer arrives while its obligation is lost, so `discover()` skips it.
-	sqlx::query(
-		"INSERT INTO human_requests (id, tenant, thread_id, run_id, kind, prompt, request_key) \
-		 VALUES ($1, 'acme', $2, $3, 'QUESTION', 'missed', 'missed-wait')",
-	)
-	.bind(req_id)
-	.bind(thread)
-	.bind(missed_id)
-	.execute(store.pool.fixture_driver())
-	.await
-	.unwrap();
-	let missed_pending = encode(
-		&RunState::Waiting(Box::new(WaitingState::Human {
-			request_id: req_id,
-			answer_by: None,
-			resume: ResumeState::Ready(ReadyState {}),
-		})),
-		&Default::default(),
-	)
-	.unwrap();
-	set_wait(&store, missed_id, missed_pending).await;
-	sqlx::query(
-		"UPDATE human_requests SET response = '\"yes\"'::jsonb, answered_by = 'alice' WHERE id = $1",
-	)
-	.bind(req_id)
-	.execute(store.pool.fixture_driver())
-	.await
-	.unwrap();
-	settle_obligations(&store, missed_id).await;
-	assert_eq!(wake_row(&store, missed_id).await.0, "event_only");
+	lose_wake(&store, thread, missed_id).await;
 
 	// Add a future deferred run_activation and a live run_lease on page 1 rows.
 	sqlx::query(

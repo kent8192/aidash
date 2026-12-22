@@ -694,8 +694,8 @@ async fn try_candidate(
 	}
 }
 
-/// Claims the first free candidate of a page. `used` counts the candidates the
-/// next pass need not offer again: all of them once none is left untried.
+/// Claims the first free candidate of a page. `used` counts the candidates it
+/// tried, a claimed one included.
 async fn claim_first(
 	store: &Store,
 	candidates: &[CandidateRef],
@@ -710,23 +710,18 @@ async fn claim_first(
 		sweep::record(stage, candidate.id, &tried);
 		*used = index + 1;
 		match tried {
-			Ok(Tried::Claimed(run, activation)) => {
-				if index + 1 < candidates.len() {
-					*used = index;
-				}
-				return Ok(Some((run, activation)));
-			}
+			Ok(Tried::Claimed(run, activation)) => return Ok(Some((run, activation))),
 			Ok(Tried::UsedUp) => {}
 			Err(error) if sweep::busy(&error) => {}
 			Err(error) => return Err(error),
 		}
 	}
-	*used = candidates.len();
 	Ok(None)
 }
 
 /// Where the next pass resumes: behind the last candidate this pass used up.
 /// Candidates behind a claim were not tried, so the cursor stays before them.
+/// `next` is behind the whole page, once no candidate of it is left.
 fn resume_after<C>(
 	candidates: &[CandidateRef],
 	used: usize,
@@ -779,6 +774,11 @@ pub(crate) async fn recovery_pass(
 			&mut used,
 		)
 		.await;
+		// The fair order ranks Runs that may still be claimed, so a cursor on the
+		// Run claimed here would lose its rank and send the next pass to the front.
+		if matches!(claimed, Ok(Some(_))) && used < batch.candidates.len() {
+			used -= 1;
+		}
 		*store.recovery_cursors.execution.lock().await =
 			resume_after(&batch.candidates, used, start, next, |candidate| {
 				(candidate.updated_at, candidate.id)
@@ -879,10 +879,6 @@ pub(super) async fn audit_waiting(store: &Store, seconds: i32) -> Result<AuditPa
 		Err(error) => return Err(error),
 	};
 	metrics::counter!("aidash_activation_audit_scanned_total").increment(batch.scanned);
-	metrics::counter!("aidash_activation_audit_due_total").increment(batch.candidates.len() as u64);
-	if batch.missed_due > 0 {
-		metrics::counter!("aidash_activation_audit_missed_due_total").increment(batch.missed_due);
-	}
 	let token = Uuid::new_v4();
 	let mut used = 0;
 	let claimed = claim_first(
@@ -895,6 +891,17 @@ pub(super) async fn audit_waiting(store: &Store, seconds: i32) -> Result<AuditPa
 		&mut used,
 	)
 	.await;
+	// Candidates behind a claim come up again in the next pass, which counts them.
+	let tried = &batch.candidates[..used];
+	metrics::counter!("aidash_activation_audit_due_total").increment(tried.len() as u64);
+	let missed = tried
+		.iter()
+		.filter(|candidate| batch.missed.contains(&candidate.id))
+		.count();
+	if missed > 0 {
+		metrics::counter!("aidash_activation_audit_missed_due_total").increment(missed as u64);
+	}
+	// This order is the primary key's, so the cursor may rest on the claimed Run.
 	let position = resume_after(&batch.candidates, used, start, batch.next_cursor, |c| c.id);
 	*store.recovery_cursors.waiting_audit.lock().await = position;
 	let complete = position.is_none() && used >= batch.candidates.len();
