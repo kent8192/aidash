@@ -1616,7 +1616,7 @@ async fn a_sign_in_failure_from_older_credentials_never_opens_a_login(
 
 #[rstest]
 #[case::another_task_asks(SignInStart::Busy, false, "sign_in_pending")]
-#[case::another_task_asks_after_the_prompt(SignInStart::Busy, true, "sign_in_pending")]
+#[case::another_task_asks_after_the_prompt(SignInStart::Busy, true, "")]
 #[case::renewed_meanwhile(SignInStart::Renewed, false, "retry_after_sign_in")]
 #[case::renewed_after_the_prompt(SignInStart::Renewed, true, "")]
 #[tokio::test]
@@ -1650,12 +1650,18 @@ async fn one_account_asks_for_one_sign_in(
 		if prompt_queued { "uncertain" } else { "failed" }
 	);
 	assert!(crate::external_agent::login_job(&saved.result).is_none());
-	if !flag.is_empty() {
-		assert_eq!(saved.result[flag], true);
+	for name in ["sign_in_pending", "retry_after_sign_in"] {
+		assert_eq!(saved.result[name] == true, name == flag, "{name}");
 	}
 	// The Run is subscribed in the commit that saves the refusal. Work that may
-	// have had effects waits for a person instead.
+	// have had effects waits for a person instead and asks for no sign-in.
 	let calls = &trace.calls;
+	assert_eq!(
+		calls
+			.iter()
+			.any(|call| call == "external_agent_begin_sign_in"),
+		!prompt_queued
+	);
 	let joined = calls
 		.iter()
 		.position(|call| call == "external_agent_join_sign_in");

@@ -1195,6 +1195,13 @@ fn a_profile_hold_never_answers_an_unreconciled_operation() {
 #[test]
 fn an_item_that_gave_its_slot_back_takes_one_only_by_readmission() {
 	let (mut state, mut events) = running_pairs(1);
+	events.push(accept(
+		&mut state,
+		Change::LimitChanged {
+			queue: "q".into(),
+			limit: Some(1),
+		},
+	));
 	let enqueued = accept(&mut state, enqueue(1, 1));
 	events.push(enqueued);
 	let requests = [Uuid::from_u128(91), Uuid::from_u128(92)];

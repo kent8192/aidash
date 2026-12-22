@@ -1243,15 +1243,13 @@ pub(crate) async fn reconcile(
 									// the commit that learns of the other sign-in, so an answer
 									// to that sign-in cannot fall in between.
 									SignInStart::Busy => {
-										if !reply.prompt_queued {
-											scope
-												.external_agent_join_sign_in(
-													operation.id,
-													harness,
-													started_with,
-												)
-												.await?;
-										}
+										scope
+											.external_agent_join_sign_in(
+												operation.id,
+												harness,
+												started_with,
+											)
+											.await?;
 										result["sign_in_pending"] = json!(true);
 										result["message"] = json!(
 											"Another task is already asking for this sign-in. Try again after it completes."
