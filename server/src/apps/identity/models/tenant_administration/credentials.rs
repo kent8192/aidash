@@ -106,9 +106,15 @@ impl TenantAdministrator {
 			let pending = routes.prepare_maximum(tx, &snapshot, seconds).await?;
 			super::super::AuthorizationDecision::append(tx, self.tenant(), &evaluation, &decision)
 				.await?;
-			for owner in pending {
-				owner.commit().await?;
-			}
+			pending.commit_all().await.map_err(|failure| {
+				tracing::warn!(
+					committed = ?failure.committed,
+					failed_cell = %failure.failed_cell,
+					error = %failure.error,
+					"Cross-Cell credential maximum commit interrupted; retry completes remaining Cells"
+				);
+				failure.error
+			})?;
 			Ok(())
 		})
 		.await

@@ -220,6 +220,7 @@ impl Executor<'_> {
 			};
 			let refused = usage_outcome(&result);
 			let recorded = cache::settle(
+				outside,
 				store,
 				run,
 				attempt,
@@ -251,6 +252,7 @@ impl Executor<'_> {
 		};
 		let usage = usage_outcome(&result);
 		let recorded = cache::settle(
+			outside,
 			store,
 			run,
 			attempt,

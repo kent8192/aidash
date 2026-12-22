@@ -1647,6 +1647,7 @@ impl<'a> Executor<'a> {
 			// summary. Refusal, truncation and post-I/O revocation still incur work.
 			let usage = usage_outcome(&result);
 			let recorded = cache::settle(
+				outside,
 				store,
 				run,
 				dispatch_id,
@@ -3412,7 +3413,7 @@ impl<'a> Executor<'a> {
 						Inference::Superseded => UsageOutcome::Unknown,
 					};
 					let recorded = cache::settle(
-						store, run, attempt.0, progress.cache.as_ref(), &outcome,
+						outside, store, run, attempt.0, progress.cache.as_ref(), &outcome,
 						store.complete_usage_record(run, attempt.0, &outcome),
 					).await;
 					let Some(mut again) = plan_retry.take().filter(|_| matches!(&inference,

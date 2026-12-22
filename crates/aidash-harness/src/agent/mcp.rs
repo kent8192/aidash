@@ -971,6 +971,7 @@ impl Executor<'_> {
 				},
 			};
 			cache::settle(
+				outside,
 				store,
 				run,
 				attempt.0,

@@ -124,6 +124,7 @@ pub async fn serve(settings: ProjectSettings, workers: bool) -> Result<()> {
 			.map_err(|error| Error::Unavailable(format!("HTTP listener: {error}")))
 	};
 	tokio::pin!(serving);
+	// allow-same-task-mux: top-level HTTP listener racing OS shutdown signal; no DB tx, provider, or Runner work
 	let finished = tokio::select! {
 		result = &mut serving => Some(result),
 		_ = shutdown_signal() => None,
@@ -144,6 +145,7 @@ pub async fn serve(settings: ProjectSettings, workers: bool) -> Result<()> {
 			None => Ok(()),
 		}
 	};
+	// allow-same-task-mux: top-level shutdown drain joining runtime supervisor, HTTP listener, and probe listener; no DB tx, provider, or Runner work
 	let (runtime, http, probes) = tokio::join!(tasks.shutdown(), close_http, close_probes);
 	runtime?;
 	http?;
@@ -191,6 +193,7 @@ pub async fn preview_gateway(settings: ProjectSettings) -> Result<()> {
 	let (stopping, stop) = tokio::sync::watch::channel(false);
 	let serving = aidash_integrations::preview::serve(listener, authority, stop);
 	tokio::pin!(serving);
+	// allow-same-task-mux: top-level preview gateway listener racing OS shutdown signal; no DB tx, provider, or Runner work
 	let finished = tokio::select! {
 		result = &mut serving => Some(result),
 		_ = shutdown_signal() => None,
@@ -281,6 +284,7 @@ pub async fn egress_gateway(settings: ProjectSettings) -> Result<()> {
 	tasks
 		.run_with_shutdown(
 			async {
+				// allow-same-task-mux: top-level egress gateway shutdown signal handler; no DB tx, provider, or Runner work
 				tokio::select! {
 					_ = shutdown_signal() => {},
 					_ = stopped.recv() => {},

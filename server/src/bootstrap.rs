@@ -483,10 +483,22 @@ impl RuntimeTasks {
 		let (active_recovery, aborted_recovery) =
 			transaction_recovery_coordinators(&recovery_runtime).await?;
 		let worker_runtime = federation.for_runtime_workers().await?;
-		tasks.spawn_service(
-			"transaction coordinator",
-			aidash_runtime::transactions::run_coordinator(active_recovery, aborted_recovery),
-		);
+		tasks.spawn_service("transaction coordinator", async move {
+			crate::database::provider_io::try_isolated_root(move |child| {
+				Box::pin(async move {
+					aidash_runtime::transactions::run_coordinator(
+						child,
+						active_recovery,
+						aborted_recovery,
+					)
+					.await
+				})
+			})
+			.await
+			.map_err(|_| {
+				aidash_application::Error::Unavailable("transaction coordinator draining".into())
+			})?
+		});
 		tasks.spawn_service(
 			"transaction participant",
 			aidash_runtime::transactions::run_participant(transaction_participant(
@@ -570,7 +582,8 @@ impl RuntimeTasks {
 								}
 							}
 						}
-						tokio::select! { _=stopping.changed()=>{}, _=tokio::time::sleep(Duration::from_secs(60))=>{} }
+						let _ =
+							tokio::time::timeout(Duration::from_secs(60), stopping.changed()).await;
 					}
 				}),
 			);
@@ -614,7 +627,8 @@ impl RuntimeTasks {
 								tracing::warn!("Tenant Secret reconciliation inventory unavailable")
 							}
 						}
-						tokio::select! { _=stopping.changed()=>{}, _=tokio::time::sleep(Duration::from_secs(60))=>{} }
+						let _ =
+							tokio::time::timeout(Duration::from_secs(60), stopping.changed()).await;
 					}
 				}),
 			);
@@ -1027,6 +1041,7 @@ impl RuntimeTasks {
 			let outcome = tasks
 				.run_with_shutdown(
 					async move {
+						// allow-same-task-mux: top-level runtime shutdown watch racing Coordinator shutdown and requested watch; no DB tx, provider, or Runner work
 						tokio::select! {
 							_ = shutdown.recv() => {},
 							_ = requested.changed() => {},

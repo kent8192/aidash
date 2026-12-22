@@ -436,6 +436,14 @@ enum Release<'a> {
 	Abandoned(Option<&'a str>),
 }
 
+static UPLOAD_RELEASE_DRAIN: std::sync::LazyLock<
+	std::sync::Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>>,
+> = std::sync::LazyLock::new(|| {
+	std::sync::Arc::new(tokio::sync::Mutex::new(
+		aidash_application::task_group::DrainSupervisor::new(1),
+	))
+});
+
 impl Runtime {
 	fn schedule_release(
 		&self,
@@ -445,35 +453,38 @@ impl Runtime {
 		digest: Option<String>,
 	) {
 		let runtime = self.clone();
-		if let Ok(handle) = tokio::runtime::Handle::try_current() {
-			handle.spawn(async move {
-				for _ in 0..40 {
-					let result = {
-						let Ok(_permit) = UPLOAD_CLEANUP.acquire().await else {
-							return;
+		if tokio::runtime::Handle::try_current().is_ok() {
+			let _ = crate::database::provider_io::spawn_detached_under(
+				std::sync::Arc::clone(&UPLOAD_RELEASE_DRAIN),
+				async move {
+					for _ in 0..40 {
+						let result = {
+							let Ok(_permit) = UPLOAD_CLEANUP.acquire().await else {
+								return;
+							};
+							runtime
+								.release_upload(
+									&pool,
+									&tenant,
+									id,
+									Release::Abandoned(digest.as_deref()),
+								)
+								.await
 						};
-						runtime
-							.release_upload(
-								&pool,
-								&tenant,
-								id,
-								Release::Abandoned(digest.as_deref()),
-							)
-							.await
-					};
-					match result {
-						Ok(true) => return,
-						Ok(false) => {
-							tokio::time::sleep(std::time::Duration::from_millis(250)).await
-						}
-						Err(error) => {
-							tracing::warn!(%id, %error, "upload reservation cleanup pending");
-							return;
+						match result {
+							Ok(true) => return,
+							Ok(false) => {
+								tokio::time::sleep(std::time::Duration::from_millis(250)).await
+							}
+							Err(error) => {
+								tracing::warn!(%id, %error, "upload reservation cleanup pending");
+								return;
+							}
 						}
 					}
-				}
-				tracing::warn!(%id, "upload reservation cleanup retries exhausted");
-			});
+					tracing::warn!(%id, "upload reservation cleanup retries exhausted");
+				},
+			);
 		}
 	}
 	async fn reserve_upload(

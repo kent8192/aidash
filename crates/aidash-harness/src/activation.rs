@@ -149,8 +149,9 @@ impl Runtime {
 							continue;
 						}
 						match activation::publish(
-							self.repository.as_ref(),
-							broker.as_ref(),
+							outside,
+							Arc::clone(&self.repository),
+							Arc::clone(&broker),
 							position,
 						)
 						.await

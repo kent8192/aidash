@@ -695,6 +695,24 @@ impl ExecutionStore for RunStore {
 			.await
 			.map_err(Into::into)
 	}
+	fn cache_diagnostic_task(
+		&self,
+		run: &Run,
+		attempt: Uuid,
+		diagnostic: &aidash_domain::provider::cache::Diagnostic,
+	) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'static>>>
+	{
+		let store = self.store.clone();
+		let scope = self.scope.clone();
+		let run_id = run.id;
+		let diagnostic = diagnostic.clone();
+		Some(Box::pin(async move {
+			store
+				.record_cache_diagnostic(&scope, run_id, attempt, &diagnostic)
+				.await
+				.map_err(Into::into)
+		}))
+	}
 	async fn complete_usage_record(
 		&self,
 		run: &Run,

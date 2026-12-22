@@ -451,6 +451,10 @@ impl WorkerStep for Step {
 			// The extraction runs detached after the commit; the step does not wait for it.
 			drop(
 				crate::apps::knowledge::repositories::engine_jobs::offloads::schedule(
+					self.federation
+						.store
+						.run_drains
+						.service_slot("engine_job_offloads"),
 					queue,
 					self.run.id,
 					std::mem::take(&mut self.offloaded),

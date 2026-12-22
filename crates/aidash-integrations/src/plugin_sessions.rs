@@ -903,9 +903,13 @@ impl PluginSessions for McpPluginSessions {
 		}
 	}
 
-	async fn close(&self, _outside: &mut aidash_application::OutsideTx, run: Uuid) {
+	async fn close(&self, outside: &mut aidash_application::OutsideTx, run: Uuid) {
 		let ended = self.state().take_run(run);
-		futures_util::future::join_all(ended.into_iter().map(end)).await;
+		let mut group = aidash_application::TaskGroup::new();
+		for session in ended {
+			group.spawn(outside, end(session));
+		}
+		let _ = group.join_all_ordered().await;
 	}
 }
 

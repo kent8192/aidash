@@ -448,16 +448,19 @@ fn start(store: &Store, tenant: &str, id: Uuid) -> Result<Waiting> {
 	drop(running);
 	let store = store.clone();
 	let tenant = tenant.to_owned();
-	tokio::spawn(async move {
-		let _registered = Registered(id);
-		let outcome = assemble_until_done(store, tenant, id)
-			.await
-			.map_err(|error| {
-				tracing::warn!(%id, %error, "an upload's assembly will be tried again");
-				Refusal::from(&error)
-			});
-		let _ = done.send(Some(std::sync::Arc::new(outcome)));
-	});
+	let _ = crate::database::provider_io::spawn_detached_under(
+		store.run_drains.service_slot("upload_assembly"),
+		async move {
+			let _registered = Registered(id);
+			let outcome = assemble_until_done(store, tenant, id)
+				.await
+				.map_err(|error| {
+					tracing::warn!(%id, %error, "an upload's assembly will be tried again");
+					Refusal::from(&error)
+				});
+			let _ = done.send(Some(std::sync::Arc::new(outcome)));
+		},
+	);
 	Ok(waiting)
 }
 

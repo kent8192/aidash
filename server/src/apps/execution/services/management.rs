@@ -698,17 +698,12 @@ use reinhardt::Response;
 fn keepalive<T: Send + 'static>(mut stream: crate::sse::EventStream<T>) -> StreamBody {
 	Box::pin(async_stream::stream! {
 		let interval = std::time::Duration::from_secs(15);
-		let mut keepalive = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
-		keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 		loop {
-			tokio::select! {
-				biased;
-				frame = stream.next() => match frame {
-					Some(Ok(frame)) => yield Ok(frame.into_bytes()),
-					Some(Err(error)) => match error {},
-					None => return,
-				},
-				_ = keepalive.tick() => yield Ok(bytes::Bytes::from_static(b":\n\n")),
+			match tokio::time::timeout(interval, stream.next()).await {
+				Ok(Some(Ok(frame))) => yield Ok(frame.into_bytes()),
+				Ok(Some(Err(error))) => match error {},
+				Ok(None) => return,
+				Err(_) => yield Ok(bytes::Bytes::from_static(b":\n\n")),
 			}
 		}
 	})

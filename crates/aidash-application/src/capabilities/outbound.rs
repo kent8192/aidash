@@ -11,33 +11,37 @@ use aidash_domain::capabilities::{
 use chrono::{Duration, Utc};
 use std::{sync::Arc, time::Duration as StdDuration};
 use uuid::Uuid;
-async fn withdrawn(repository: &dyn OutboundRepository, record: &Record) -> Result<()> {
-	let mut waiting = false;
-	loop {
+async fn check_withdrawn(
+	repository: &dyn OutboundRepository,
+	record: &Record,
+	waiting: &mut bool,
+) -> bool {
+	let checked = async {
+		let mut scope = repository.begin(record).await?;
 		let checked = async {
-			let mut scope = repository.begin(record).await?;
-			let checked = async {
-				let current = scope.load(record.id).await?;
-				scope.authorize(&current).await?;
-				Ok(None)
-			}
-			.await;
-			scope.finish(checked).await
+			let current = scope.load(record.id).await?;
+			scope.authorize(&current).await?;
+			Ok(None)
 		}
 		.await;
-		match checked {
-			Ok(_) => waiting = false,
-			// A database that cannot answer has not withdrawn anything: the fetch goes on,
-			// and the publication below checks authority again once the database is back.
-			Err(error @ Error::TemporaryDatabase(_)) => {
-				if !waiting {
-					tracing::warn!(id=%record.id,%error,"outbound authority check waits for the database");
-				}
-				waiting = true;
-			}
-			Err(error) => return Err(error),
+		scope.finish(checked).await
+	}
+	.await;
+	match checked {
+		Ok(_) => {
+			*waiting = false;
+			false
 		}
-		tokio::time::sleep(StdDuration::from_millis(200)).await;
+		// A database that cannot answer has not withdrawn anything: the fetch goes on,
+		// and the publication below checks authority again once the database is back.
+		Err(error @ Error::TemporaryDatabase(_)) => {
+			if !*waiting {
+				tracing::warn!(id=%record.id,%error,"outbound authority check waits for the database");
+			}
+			*waiting = true;
+			false
+		}
+		Err(_) => true,
 	}
 }
 pub async fn drive(
@@ -71,16 +75,47 @@ pub async fn drive(
 			let targets = record.data["targets"].clone();
 			// Run the HTTP fetch in an isolated child root so the DB withdrawal poll
 			// never shares a task or transaction boundary with external I/O (ADR 0234).
-			let fetch = spawn_isolated_root(outside, move |child| {
+			let mut fetch = spawn_isolated_root(outside, move |child| {
 				Box::pin(async move { transport.fetch(child, &url, &targets, &policy).await })
 			});
-			tokio::select! {
-				result = tokio::time::timeout(StdDuration::from_secs(60), fetch.join()) => {
-					let output = result.map_err(|_| Error::upstream(crate::upstream::Service::Web, "fetch outbound document", "outbound timeout"))?;
-					output.apply_refusal_note();
-					output.value
+			let deadline = tokio::time::Instant::now() + StdDuration::from_secs(60);
+			let mut waiting = false;
+			if check_withdrawn(repository, &record, &mut waiting).await {
+				Err(Error::Forbidden)
+			} else {
+				loop {
+					let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+					if remaining.is_zero() {
+						break Err(Error::upstream(
+							crate::upstream::Service::Web,
+							"fetch outbound document",
+							"outbound timeout",
+						));
+					}
+					match tokio::time::timeout(
+						StdDuration::from_millis(200).min(remaining),
+						fetch.wait(),
+					)
+					.await
+					{
+						Ok(output) => {
+							output.apply_refusal_note();
+							break output.value;
+						}
+						Err(_) => {
+							if deadline <= tokio::time::Instant::now() {
+								break Err(Error::upstream(
+									crate::upstream::Service::Web,
+									"fetch outbound document",
+									"outbound timeout",
+								));
+							}
+							if check_withdrawn(repository, &record, &mut waiting).await {
+								break Err(Error::Forbidden);
+							}
+						}
+					}
 				}
-				_ = withdrawn(repository, &record) => Err(Error::Forbidden),
 			}
 		}
 		None => Err(Error::Forbidden),

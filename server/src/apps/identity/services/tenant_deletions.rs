@@ -326,13 +326,16 @@ impl TenantDeletions {
 		let deletion = steward.finish(f, result).await?;
 		let store = f.store.clone();
 		let audit_days = f.config.tenancy.audit_retention_days;
-		tokio::spawn(async move {
-			if let Err(error) =
-				crate::apps::identity::services::tenant_purge::sweep(&store, audit_days).await
-			{
-				tracing::warn!(%error, "the purge started by a Deployment Administrator failed");
-			}
-		});
+		let _ = crate::database::provider_io::spawn_detached_under(
+			store.run_drains.service_slot("tenant_purge"),
+			async move {
+				if let Err(error) =
+					crate::apps::identity::services::tenant_purge::sweep(&store, audit_days).await
+				{
+					tracing::warn!(%error, "the purge started by a Deployment Administrator failed");
+				}
+			},
+		);
 		Ok(deletion.into())
 	}
 

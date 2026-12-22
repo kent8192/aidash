@@ -413,6 +413,7 @@ where
 	let reader_control = control.clone();
 	let reader = tokio::spawn(async move {
 		let mut closed = reader_control.closed.subscribe();
+		// allow-same-task-mux: pure SSE reader shutdown watch racing already-isolated reader future; no DB tx, provider, or Runner work
 		tokio::select! {
 			biased;
 			_ = closed.wait_for(|state| state.is_some()) => {},
@@ -430,6 +431,7 @@ where
 	let stream = async_stream::stream! {
 		let mut closed = body_control.closed.subscribe();
 		loop {
+			// allow-same-task-mux: pure SSE delivery channel wait racing close watch; no DB tx, provider, or Runner work
 			tokio::select! {
 				biased;
 				_ = closed.wait_for(|state| state.is_some()) => return,
@@ -448,6 +450,7 @@ where
 				let last = consumed.is_some();
 				// Database/visibility waits are server work, not a slow reader.
 				body_control.progress(false);
+				// allow-same-task-mux: pure SSE frame delivery racing close watch; no DB tx, provider, or Runner work
 				let frame = tokio::select! {
 					biased;
 					_ = closed.wait_for(|state| state.is_some()) => return,
@@ -548,32 +551,52 @@ async fn read(
 			tokio::task::yield_now().await;
 			continue;
 		}
-		reasons = tokio::select! {
-			biased;
-			_ = tokio::time::sleep_until(deadline) => Reasons::FALLBACK,
-			change = observation.receiver.changed() => {
-				if change.is_err() { return Ok(()); }
-				Reasons(0)
-			}
+		reasons = match tokio::time::timeout_at(deadline, observation.receiver.changed()).await {
+			Ok(Ok(())) => Reasons(0),
+			Ok(Err(_)) => return Ok(()),
+			Err(_) => Reasons::FALLBACK,
 		};
 	}
 }
 
 async fn monitor<T: Send + Sync + 'static, C: Watch<T>>(context: C, control: Arc<Control<T>>) {
-	let mut closed = control.closed.subscribe();
-	let mut stopping = context.service().inner.stopping.subscribe();
-	// Independent futures keep a stalled authority query from extending the
-	// output deadline, and keep an idle/unpolled body from skipping revocation.
-	tokio::select! {
-		biased;
-		_ = closed.wait_for(|state| state.is_some()) => {},
-		_ = crate::lifecycle::stopped(&mut stopping) => control.close(Closed::Shutdown),
-		reason = authority_monitor(&context) => control.close(reason),
-		_ = output_monitor(context.service(), &control) => {
-			context.service().inner.counts.backpressure.fetch_add(1, Ordering::Relaxed);
-			control.close(Closed::Backpressure);
-		},
-	}
+	// Independent isolated tasks keep a stalled authority query from extending
+	// the output deadline, and keep an idle/unpolled body from skipping revocation.
+	let _ = crate::database::provider_io::try_isolated_root(move |child| {
+		Box::pin(async move {
+			let mut closed = control.closed.subscribe();
+			let mut stopping = context.service().inner.stopping.subscribe();
+			let shutdown_control = Arc::clone(&control);
+			let auth_context = context.clone();
+			let auth_control = Arc::clone(&control);
+			let out_context = context.clone();
+			let out_control = Arc::clone(&control);
+			let mut group = aidash_application::TaskGroup::new();
+			group.spawn(child, async move {
+				let _ = closed.wait_for(|state| state.is_some()).await;
+			});
+			group.spawn(child, async move {
+				crate::lifecycle::stopped(&mut stopping).await;
+				shutdown_control.close(Closed::Shutdown);
+			});
+			group.spawn(child, async move {
+				let reason = authority_monitor(&auth_context).await;
+				auth_control.close(reason);
+			});
+			group.spawn(child, async move {
+				output_monitor(out_context.service(), &out_control).await;
+				out_context
+					.service()
+					.inner
+					.counts
+					.backpressure
+					.fetch_add(1, Ordering::Relaxed);
+				out_control.close(Closed::Backpressure);
+			});
+			let _ = group.join_first().await;
+		})
+	})
+	.await;
 }
 
 async fn authority_monitor<T: Send + Sync + 'static, C: Watch<T>>(context: &C) -> Closed {
@@ -609,15 +632,18 @@ async fn output_monitor<T>(service: &Service, control: &Control<T>) {
 	loop {
 		let deadline = (*pending.borrow_and_update())
 			.map(|progress| progress + service.inner.settings.backpressure_timeout);
-		tokio::select! {
-			biased;
-			_ = pending.changed() => {},
-			_ = async {
-				match deadline {
-					Some(deadline) => tokio::time::sleep_until(deadline).await,
-					None => std::future::pending().await,
+		match deadline {
+			Some(deadline) => {
+				if tokio::time::timeout_at(deadline, pending.changed())
+					.await
+					.is_err()
+				{
+					return;
 				}
-			} => return,
+			}
+			None => {
+				let _ = pending.changed().await;
+			}
 		}
 	}
 }

@@ -273,13 +273,11 @@ async fn verified_media_routes(
 	}
 	let (endpoints, zdr) = outside
 		.exclusive(async || {
-			let (endpoints, zdr) = tokio::try_join!(endpoints.send(), async {
-				match zdr {
-					Some(request) => request.send().await.map(Some),
-					None => Ok(None),
-				}
-			})
-			.map_err(crate::keyless::send_error)?;
+			let endpoints = endpoints.send().await.map_err(crate::keyless::send_error)?;
+			let zdr = match zdr {
+				Some(request) => Some(request.send().await.map_err(crate::keyless::send_error)?),
+				None => None,
+			};
 			if !endpoints.status().is_success() {
 				return Err(crate::response::provider_rejection(
 					endpoints,

@@ -281,21 +281,28 @@ impl Reservation {
 	pub(crate) async fn during<T>(&self, operation: impl Future<Output = Result<T>>) -> Result<T> {
 		tokio::pin!(operation);
 		loop {
-			tokio::select! {
-				result = &mut operation => return result,
-				_ = tokio::time::sleep(Duration::from_secs(30)) => {
+			match tokio::time::timeout(Duration::from_secs(30), &mut operation).await {
+				Ok(result) => return result,
+				Err(_) => {
 					let scope = TenancyScope::tenant(&self.tenant)?;
 					let mut tx = self.pool.begin(&scope).await?;
 					// A stalled stream must stop renewing once purge is due.
 					crate::apps::identity::models::AuthorizationBundle::lock_snapshot(
-						tx.as_mut(), &self.tenant, false,
-					).await?;
+						tx.as_mut(),
+						&self.tenant,
+						false,
+					)
+					.await?;
 					let renewed = native::query(
-						&Query::update().table(TABLE)
+						&Query::update()
+							.table(TABLE)
 							.value_expr("lease_until", deadline())
 							.and_where(self.owns())
 							.to_string(PostgresQueryBuilder),
-					).execute(&mut *tx).await?.rows_affected();
+					)
+					.execute(&mut *tx)
+					.await?
+					.rows_affected();
 					if renewed != 1 {
 						return Err(changed());
 					}

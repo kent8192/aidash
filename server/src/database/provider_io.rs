@@ -199,6 +199,135 @@ where
 	isolated_root_under(supervisor, move |_child| Box::pin(work)).await
 }
 
+async fn with_drain_supervisor<T>(
+	work: impl AsyncFnOnce(DrainSupervisor) -> std::result::Result<T, DrainError>,
+) -> std::result::Result<T, DrainError> {
+	match aidash_application::task_group::current_drain_supervisor() {
+		Some(supervisor) => work(supervisor).await,
+		None => Ok(with_local_drain(work)
+			.await
+			.expect("fresh supervisor is open")),
+	}
+}
+
+/// Run `tasks` concurrently inside one isolated root and [`TaskGroup`], calling
+/// `on_item` in completion order. Returning [`std::ops::ControlFlow::Break`]
+/// cancels and joins every remaining child before returning (ADR 0234).
+pub(crate) async fn search_isolated_tasks<S, T, R, F>(
+	tasks: Vec<F>,
+	mut state: S,
+	mut on_item: impl FnMut(&mut S, T) -> std::ops::ControlFlow<R> + Send + 'static,
+) -> std::result::Result<std::result::Result<R, S>, DrainError>
+where
+	S: Send + 'static,
+	F: Future<Output = T> + Send + 'static,
+	T: Send + 'static,
+	R: Send + 'static,
+{
+	if tasks.is_empty() {
+		return Ok(Err(state));
+	}
+	with_drain_supervisor(async move |supervisor| {
+		let child_supervisor = supervisor.clone();
+		let output = isolated_root_under(&supervisor, move |child| {
+			Box::pin(async move {
+				let mut group = aidash_application::TaskGroup::new();
+				for task in tasks {
+					let context = aidash_application::task_group::ChildContext::new()
+						.abort_under(child_supervisor.clone());
+					if let Err(error) = group.try_spawn_with_context(child, context, task) {
+						group.abort_and_join().await;
+						return Err(error);
+					}
+				}
+				while let Some(item) = group.join_next().await {
+					item.apply_refusal_note();
+					if let std::ops::ControlFlow::Break(found) = on_item(&mut state, item.value) {
+						group.abort_and_join().await;
+						return Ok(Ok(found));
+					}
+				}
+				Ok(Err(state))
+			})
+		})
+		.await?;
+		output.apply_refusal_note();
+		output.value
+	})
+	.await
+}
+
+/// Run `tasks` with at most `limit` concurrent active executions inside one
+/// isolated root and [`TaskGroup`], returning results in submission order.
+/// Dropping the caller cancels and joins remaining children while keeping the
+/// enclosing [`DrainSupervisor`] cleanup fence held (ADR 0234).
+pub(crate) async fn join_isolated_tasks_ordered<T, F>(
+	tasks: Vec<F>,
+	limit: usize,
+) -> std::result::Result<Vec<T>, DrainError>
+where
+	F: Future<Output = T> + Send + 'static,
+	T: Send + 'static,
+{
+	if tasks.is_empty() {
+		return Ok(Vec::new());
+	}
+	let limit = limit.max(1);
+	with_drain_supervisor(async move |supervisor| {
+		let child_supervisor = supervisor.clone();
+		let output = isolated_root_under(&supervisor, move |child| {
+			Box::pin(async move {
+				let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(limit));
+				let mut group = aidash_application::TaskGroup::new();
+				for task in tasks {
+					let semaphore = std::sync::Arc::clone(&semaphore);
+					let context = aidash_application::task_group::ChildContext::new()
+						.abort_under(child_supervisor.clone());
+					if let Err(error) = group.try_spawn_with_context(child, context, async move {
+						let _permit = semaphore
+							.acquire_owned()
+							.await
+							.expect("concurrency semaphore remains open");
+						task.await
+					}) {
+						group.abort_and_join().await;
+						return Err(error);
+					}
+				}
+				Ok(group
+					.join_all_ordered()
+					.await
+					.into_iter()
+					.map(|item| {
+						item.apply_refusal_note();
+						item.value
+					})
+					.collect())
+			})
+		})
+		.await?;
+		output.apply_refusal_note();
+		output.value
+	})
+	.await
+}
+
+/// Spawn a detached background task registered with a named [`DrainSupervisor`]
+/// slot from `RunDrains::service_slot` so shutdown awaits physical database
+/// disposal before returning (ADR 0234).
+pub(crate) fn spawn_detached_under<F>(
+	slot: std::sync::Arc<tokio::sync::Mutex<DrainSupervisor>>,
+	work: F,
+) -> tokio::task::JoinHandle<()>
+where
+	F: Future<Output = ()> + Send + 'static,
+{
+	tokio::spawn(async move {
+		let supervisor = slot.lock().await.clone();
+		let _ = isolated_task_under(&supervisor, work).await;
+	})
+}
+
 /// Run `items` with at most `limit` concurrent items, giving each item its
 /// own isolated Tokio task and `&mut OutsideTx` root via [`try_isolated_root`]
 /// so concurrent items never share a root or per-task transaction count

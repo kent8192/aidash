@@ -350,12 +350,11 @@ async fn read_run(
 			continue;
 		}
 		let wait = if pending { FLUSH_INTERVAL } else { interval };
-		tokio::select! {
-			biased;
-			_ = tokio::time::sleep(wait) => {},
-			change = observation.receiver.changed() => {
-				if change.is_err() { return Ok(()); }
-			}
+		if matches!(
+			tokio::time::timeout(wait, observation.receiver.changed()).await,
+			Ok(Err(_))
+		) {
+			return Ok(());
 		}
 	}
 }

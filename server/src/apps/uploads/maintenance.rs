@@ -38,10 +38,7 @@ pub(crate) async fn run(
 		if let Err(error) = resume_assemblies(&store).await {
 			tracing::warn!(%error, "unassembled upload sweep failed");
 		}
-		tokio::select! {
-			_ = stopping.changed() => {},
-			_ = tokio::time::sleep(SWEEP) => {},
-		}
+		let _ = tokio::time::timeout(SWEEP, stopping.changed()).await;
 	}
 	Ok(())
 }

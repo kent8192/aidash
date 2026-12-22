@@ -461,14 +461,15 @@ async fn live_websocket(
 				let transfer = tokio::io::copy_bidirectional(&mut client, &mut stream);
 				tokio::pin!(transfer);
 				loop {
-					tokio::select! {
-						_ = &mut transfer => return,
-						_ = tokio::time::sleep(Duration::from_secs(60)) => {
-							let seen = activity.swap(false, Ordering::Relaxed);
-							if !matches!(authority.live(&host, &cookie, seen).await, Ok(Some(_))) {
-								return;
-							}
-						}
+					if tokio::time::timeout(Duration::from_secs(60), &mut transfer)
+						.await
+						.is_ok()
+					{
+						return;
+					}
+					let seen = activity.swap(false, Ordering::Relaxed);
+					if !matches!(authority.live(&host, &cookie, seen).await, Ok(Some(_))) {
+						return;
 					}
 				}
 			});
@@ -663,6 +664,7 @@ async fn serve_with_slots(
 			connections.abort_all();
 			return Ok(());
 		}
+		// allow-same-task-mux: pure preview HTTP gateway accept loop racing shutdown watch and JoinSet connection completions; no DB tx, provider, or Runner work
 		tokio::select! {
 			_ = stopping.changed() => {},
 			Some(_) = connections.join_next(), if !connections.is_empty() => {},

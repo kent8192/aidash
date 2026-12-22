@@ -62,6 +62,7 @@ pub(super) async fn prepare(
 }
 
 pub(super) async fn settle(
+	outside: &mut aidash_application::OutsideTx,
 	store: &dyn ExecutionStore,
 	run: &Run,
 	attempt: Uuid,
@@ -78,10 +79,14 @@ pub(super) async fn settle(
 			.evidence
 			.with_usage(report.input_tokens, report.cache_read_tokens);
 	}
-	settle_with_diagnostic(
+	if let Some(write) = store.cache_diagnostic_task(run, attempt, &diagnostic) {
+		return settle_with_diagnostic(outside, attempt, settlement, write).await;
+	}
+	let result = settlement.await;
+	aidash_application::ports::cache::write_diagnostic(
 		attempt,
-		settlement,
 		store.record_cache_diagnostic(run, attempt, &diagnostic),
 	)
-	.await
+	.await;
+	result
 }

@@ -385,15 +385,18 @@ pub(crate) fn scheduled_after_terminal(store: &Store, run: &Run) {
 	};
 	let store = store.clone();
 	let id = run.id;
-	tokio::spawn(async move {
-		let _permit = permit;
-		if let Err(error) = schedule_run(&store, id).await {
-			match error {
-				Error::Forbidden | Error::CredentialForbidden(_) | Error::Conflict(_) => {}
-				_ => tracing::warn!(run_id = %id, %error, "closing extraction enqueue failed"),
+	let _ = crate::database::provider_io::spawn_detached_under(
+		store.run_drains.service_slot("engine_job_closing"),
+		async move {
+			let _permit = permit;
+			if let Err(error) = schedule_run(&store, id).await {
+				match error {
+					Error::Forbidden | Error::CredentialForbidden(_) | Error::Conflict(_) => {}
+					_ => tracing::warn!(run_id = %id, %error, "closing extraction enqueue failed"),
+				}
 			}
-		}
-	});
+		},
+	);
 }
 
 pub(super) async fn schedule_run(store: &Store, id: Uuid) -> Result<()> {

@@ -167,6 +167,7 @@ pub async fn submit(
 			}
 		}
 		stream::iter(remote.into_iter().map(Ok::<_, Error>))
+			// allow-same-task-mux: remote-Deployment HTTP preflight fan-out under SubmissionScope; children perform no local DB tx/provider/Runner work and abort must synchronously drop SubmissionScope
 			.try_for_each_concurrent(8, |node| {
 				let origin = &origin;
 				let seed = &seed;

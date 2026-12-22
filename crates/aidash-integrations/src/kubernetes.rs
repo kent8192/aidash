@@ -113,13 +113,15 @@ impl Kubernetes {
 	}
 
 	async fn observe_with_token(&self, token: &str) -> Result<DeploymentInventory> {
-		let (deployments, stateful_sets, pods, events) = tokio::try_join!(
-			self.list("apis/apps/v1", "deployments", token, true),
-			// Production runs its disk-holding workloads as StatefulSets (ADR 0067).
-			self.list("apis/apps/v1", "statefulsets", token, true),
-			self.list("api/v1", "pods", token, true),
-			self.list("api/v1", "events", token, false)
-		)?;
+		let deployments = self
+			.list("apis/apps/v1", "deployments", token, true)
+			.await?;
+		// Production runs its disk-holding workloads as StatefulSets (ADR 0067).
+		let stateful_sets = self
+			.list("apis/apps/v1", "statefulsets", token, true)
+			.await?;
+		let pods = self.list("api/v1", "pods", token, true).await?;
+		let events = self.list("api/v1", "events", token, false).await?;
 		Ok(inventory(
 			[deployments, stateful_sets].concat(),
 			pods,

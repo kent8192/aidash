@@ -470,6 +470,16 @@ pub trait ExecutionStore: Send + Sync {
 	) -> Result<()> {
 		Ok(())
 	}
+	/// Optional owned future for running diagnostic witness persistence in an
+	/// isolated child task overlapping usage settlement (ADR 0234).
+	fn cache_diagnostic_task(
+		&self,
+		_run: &Run,
+		_attempt: Uuid,
+		_diagnostic: &aidash_domain::provider::cache::Diagnostic,
+	) -> Option<std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'static>>> {
+		None
+	}
 	/// Complete a dispatched Usage Record at most once. A record already marked
 	/// unknown by a later dispatch stays unchanged.
 	async fn complete_usage_record(

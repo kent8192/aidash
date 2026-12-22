@@ -21,7 +21,6 @@ use aidash_domain::federation::tool_lists::{
 };
 use aidash_domain::identity::tenant_administration as rules;
 use aidash_domain::nodes::{NodeAddress, NodeName};
-use futures_util::{StreamExt as _, future, stream};
 use reinhardt::db::backends::TransactionExecutor;
 use serde_json::json;
 use std::sync::Arc;
@@ -258,11 +257,17 @@ impl NodeRegistrations {
 			.collect();
 		// Only the receiving Node knows whether a Run waits. Check one page of
 		// candidates in parallel while keeping their expiry order in the response.
-		let waiting = stream::iter(issued)
+		let tasks = issued
+			.into_iter()
 			.map(|grant| {
-				let (tenant, node, source) = (&tenant, &node, &source);
+				let registrations = self.clone();
+				let tenant = tenant.clone();
+				let node = node.clone();
+				let source = source.clone();
 				async move {
-					let activation = self.home_status(tenant, node, source, grant.id).await?;
+					let activation = registrations
+						.home_status(&tenant, &node, &source, grant.id)
+						.await?;
 					let call = activation.declinable_call?;
 					// A key that names no single tool could not be answered (`answer_as_home`).
 					let key = call.home_list_key.filter(|key| names_one_tool(key))?;
@@ -280,11 +285,12 @@ impl NodeRegistrations {
 					})
 				}
 			})
-			.buffered(HOME_GRANT_PAGE)
-			.filter_map(future::ready)
-			.collect::<Vec<_>>()
-			.await;
-		records.extend(waiting);
+			.collect();
+		let waiting =
+			crate::database::provider_io::join_isolated_tasks_ordered(tasks, HOME_GRANT_PAGE)
+				.await
+				.map_err(|_| Error::Unavailable("tool asks lookup interrupted".into()))?;
+		records.extend(waiting.into_iter().flatten());
 		Ok(ToolAsks {
 			asks: records,
 			next_cursor,

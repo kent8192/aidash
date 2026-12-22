@@ -176,19 +176,27 @@ pub async fn run(
 	pools: Vec<(&'static str, crate::database::native::Pool)>,
 ) -> Result<()> {
 	let mut stopping = shutdown.subscribe();
-	let sampling = sample_runner(runner);
-	let outages = sample_outages(outage_pool);
-	tokio::pin!(sampling, outages);
-	let mut sample = tokio::time::interval(POOL_SAMPLE);
-	sample.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-	loop {
-		tokio::select! {
-			_ = sample.tick() => sample_pools(&pools),
-			_ = &mut outages => return Ok(()),
-			_ = &mut sampling => return Ok(()),
-			_ = stopping.recv() => return Ok(()),
-		}
-	}
+	let _ = crate::database::provider_io::try_isolated_root(move |child| {
+		Box::pin(async move {
+			let mut group = aidash_application::TaskGroup::new();
+			group.spawn(child, sample_runner(runner));
+			group.spawn(child, sample_outages(outage_pool));
+			group.spawn(child, async move {
+				loop {
+					sample_pools(&pools);
+					if tokio::time::timeout(POOL_SAMPLE, stopping.recv())
+						.await
+						.is_ok()
+					{
+						return;
+					}
+				}
+			});
+			let _ = group.join_first().await;
+		})
+	})
+	.await;
+	Ok(())
 }
 
 #[cfg(test)]

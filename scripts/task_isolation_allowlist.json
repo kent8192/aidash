@@ -3,46 +3,6 @@
   "description": "ADR 0234 site-scoped task-isolation approved roots and provisional baseline allowlist (PR 4-8 shrink and finalize this table).",
   "entries": [
     {
-      "path": "crates/aidash-application/src/activation.rs",
-      "site": "publish",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
-      "path": "crates/aidash-application/src/authorization/home.rs",
-      "site": "list",
-      "kind": "mux",
-      "count": 2,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
-      "path": "crates/aidash-application/src/capabilities/outbound.rs",
-      "site": "drive",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
-      "path": "crates/aidash-application/src/events.rs",
-      "site": "publish",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
-      "path": "crates/aidash-application/src/ports/cache.rs",
-      "site": "settle_with_diagnostic",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
       "path": "crates/aidash-application/src/task_group.rs",
       "site": "impl TaskGroup::push_inner",
       "kind": "raw-spawn",
@@ -71,376 +31,280 @@
       "site": "submit",
       "kind": "mux",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
-      "path": "crates/aidash-application/src/transactions/management.rs",
-      "site": "list",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
-      "path": "crates/aidash-integrations/src/accept.rs",
-      "site": "impl AcceptFailures::settle",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+      "stage": "permanent",
+      "reason": "Remote-Deployment HTTP preflight fan-out under SubmissionScope; children perform no local DB tx, provider, or Runner work and abort must synchronously drop SubmissionScope (ADR 0234)."
     },
     {
       "path": "crates/aidash-integrations/src/activation.rs",
       "site": "impl Broker::setup",
       "kind": "raw-spawn",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
+      "stage": "permanent",
+      "reason": "NATS broker connection event watcher task; no DB transaction, provider call, or Runner call (ADR 0234)."
     },
     {
       "path": "crates/aidash-integrations/src/egress.rs",
       "site": "forward_external_agent_gateway",
       "kind": "mux",
       "count": 2,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+      "stage": "permanent",
+      "reason": "Pure egress external-agent gateway upload/downstream streams racing cancellation watch; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "crates/aidash-integrations/src/egress.rs",
       "site": "forward_external_agent_gateway",
       "kind": "raw-spawn",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
+      "stage": "permanent",
+      "reason": "Pure egress external-agent gateway response bridge task; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "crates/aidash-integrations/src/egress.rs",
       "site": "forward_service",
       "kind": "mux",
       "count": 5,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+      "stage": "permanent",
+      "reason": "Pure egress proxy streams and frame forwarding racing cancellation watch; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "crates/aidash-integrations/src/egress.rs",
       "site": "forward_service",
       "kind": "raw-spawn",
       "count": 2,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
+      "stage": "permanent",
+      "reason": "Pure egress proxy monitor and response bridge tasks; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "crates/aidash-integrations/src/egress.rs",
       "site": "impl Completion::close",
       "kind": "raw-spawn",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
+      "stage": "permanent",
+      "reason": "Pure egress proxy detached completion reporting task; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "crates/aidash-integrations/src/egress.rs",
       "site": "impl Completion::settle_later",
       "kind": "raw-spawn",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
+      "stage": "permanent",
+      "reason": "Pure egress proxy deferred settlement reporting task; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "crates/aidash-integrations/src/egress.rs",
       "site": "impl Drop for Debits::drop",
       "kind": "raw-spawn",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
+      "stage": "permanent",
+      "reason": "Pure egress proxy Drop refund reporting task; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "crates/aidash-integrations/src/egress.rs",
       "site": "serve_with_manager",
       "kind": "mux",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+      "stage": "permanent",
+      "reason": "Pure egress HTTP gateway accept loop racing shutdown, sampling, tally ticks, and JoinSet completions; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "crates/aidash-integrations/src/egress.rs",
       "site": "serve_with_manager",
       "kind": "raw-spawn",
       "count": 2,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
+      "stage": "permanent",
+      "reason": "Pure egress HTTP gateway per-connection and tally-flush tasks; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "crates/aidash-integrations/src/egress.rs",
       "site": "spawn_gateway_monitor",
       "kind": "raw-spawn",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
-    },
-    {
-      "path": "crates/aidash-integrations/src/egress.rs",
-      "site": "web_request_slot",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+      "stage": "permanent",
+      "reason": "Pure egress gateway authority poll watcher task; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "crates/aidash-integrations/src/egress/proxy.rs",
       "site": "connect_tunnel",
       "kind": "raw-spawn",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
+      "stage": "permanent",
+      "reason": "Pure egress TCP tunnel handshake/connection task; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "crates/aidash-integrations/src/egress/proxy.rs",
       "site": "forward",
       "kind": "raw-spawn",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
+      "stage": "permanent",
+      "reason": "Pure egress TCP tunnel pump task; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "crates/aidash-integrations/src/egress/proxy.rs",
       "site": "forward_http",
       "kind": "mux",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+      "stage": "permanent",
+      "reason": "Pure egress HTTP proxy send racing duplex transfer completion; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "crates/aidash-integrations/src/egress/proxy.rs",
       "site": "forward_http",
       "kind": "raw-spawn",
       "count": 2,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
+      "stage": "permanent",
+      "reason": "Pure egress HTTP proxy transfer tasks; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "crates/aidash-integrations/src/egress/proxy.rs",
       "site": "impl Drop for Audit::drop",
       "kind": "raw-spawn",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
+      "stage": "permanent",
+      "reason": "Pure egress proxy Drop audit report task; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "crates/aidash-integrations/src/egress/proxy.rs",
       "site": "impl TunnelManager::acquire_watched_for",
       "kind": "mux",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+      "stage": "permanent",
+      "reason": "Pure in-memory egress admission wait racing Notify, shutdown watch, and space stop; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "crates/aidash-integrations/src/egress/proxy.rs",
       "site": "impl TunnelManager::watch_space",
       "kind": "raw-spawn",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
+      "stage": "permanent",
+      "reason": "Pure egress space-stop watcher task; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "crates/aidash-integrations/src/egress/proxy.rs",
       "site": "pump",
       "kind": "mux",
       "count": 4,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+      "stage": "permanent",
+      "reason": "Pure egress TCP byte pump read/write/shutdown/debit wait racing cancel watch; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "crates/aidash-integrations/src/egress/proxy.rs",
       "site": "settle_record",
       "kind": "mux",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+      "stage": "permanent",
+      "reason": "Pure backoff retry sleep racing shutdown watch in egress connection record reporting; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "crates/aidash-integrations/src/egress/proxy.rs",
       "site": "tunnel_controlled",
       "kind": "mux",
       "count": 3,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
-      "path": "crates/aidash-integrations/src/inference.rs",
-      "site": "verified_media_routes",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
-      "path": "crates/aidash-integrations/src/kubernetes.rs",
-      "site": "impl Kubernetes::observe_with_token",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+      "stage": "permanent",
+      "reason": "Pure bidirectional egress TCP tunnel pump and supervisor racing timers, reclaim, shutdown, and authority monitor; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "crates/aidash-integrations/src/nats/connection.rs",
       "site": "impl Lifetime::retire",
       "kind": "raw-spawn",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
+      "stage": "permanent",
+      "reason": "NATS connection graceful drain retirement task; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "crates/aidash-integrations/src/plugin_sessions.rs",
       "site": "impl McpPluginSessions::expire_when_idle",
       "kind": "raw-spawn",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
-    },
-    {
-      "path": "crates/aidash-integrations/src/plugin_sessions.rs",
-      "site": "impl PluginSessions for McpPluginSessions::close",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
-      "path": "crates/aidash-integrations/src/preview.rs",
-      "site": "live_websocket",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+      "stage": "permanent",
+      "reason": "Weak-ref in-memory idle MCP plugin session reaper timer; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "crates/aidash-integrations/src/preview.rs",
       "site": "live_websocket",
       "kind": "raw-spawn",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
+      "stage": "permanent",
+      "reason": "Upgraded WebSocket bidirectional proxy tunnel task outliving HTTP connection; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "crates/aidash-integrations/src/preview.rs",
       "site": "serve_with_slots",
       "kind": "mux",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+      "stage": "permanent",
+      "reason": "Pure preview HTTP gateway accept loop racing shutdown watch and JoinSet completions; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "crates/aidash-integrations/src/preview.rs",
       "site": "serve_with_slots",
       "kind": "raw-spawn",
       "count": 2,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
+      "stage": "permanent",
+      "reason": "Pure preview HTTP gateway per-connection and refusal tasks; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "crates/aidash-integrations/src/runner/fixture.rs",
       "site": "impl Fixture::new",
       "kind": "raw-spawn",
       "count": 2,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
+      "stage": "permanent",
+      "reason": "Runner test fixture HTTP server accept/connection tasks; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "crates/aidash-integrations/src/runner/space_base_staging.rs",
       "site": "impl Staging::status",
       "kind": "raw-spawn",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
-    },
-    {
-      "path": "crates/aidash-runtime/src/background.rs",
-      "site": "impl Passes::pause",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
-      "path": "crates/aidash-runtime/src/background.rs",
-      "site": "impl Passes::watched",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
-      "path": "crates/aidash-runtime/src/capabilities.rs",
-      "site": "read_recheck_loop",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+      "stage": "permanent",
+      "reason": "Runner staging status background watcher task; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "crates/aidash-runtime/src/child.rs",
       "site": "run",
       "kind": "mux",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
-      "path": "crates/aidash-runtime/src/dashboard.rs",
-      "site": "refresh_active",
-      "kind": "mux",
-      "count": 2,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+      "stage": "permanent",
+      "reason": "Pure OS child-process stdin/stdout pipe pump; no DB transaction, provider call, or Runner call (ADR 0234)."
     },
     {
       "path": "crates/aidash-runtime/src/lib.rs",
       "site": "impl Supervisor::run_with_shutdown",
       "kind": "mux",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+      "stage": "permanent",
+      "reason": "Top-level process supervisor racing OS shutdown signal and JoinSet exits; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "crates/aidash-runtime/src/lib.rs",
       "site": "impl Supervisor::spawn_service",
       "kind": "raw-spawn",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
+      "stage": "permanent",
+      "reason": "Top-level process supervisor owns long-running service JoinSet task; no direct DB tx ownership (ADR 0234)."
     },
     {
       "path": "crates/aidash-runtime/src/lib.rs",
       "site": "impl Supervisor::spawn_worker",
       "kind": "raw-spawn",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
+      "stage": "permanent",
+      "reason": "Top-level process supervisor owns worker JoinSet task; no direct DB tx ownership (ADR 0234)."
     },
     {
       "path": "crates/aidash-runtime/src/sandbox/sessions.rs",
       "site": "impl Permit::spawn",
       "kind": "raw-spawn",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
+      "stage": "permanent",
+      "reason": "In-memory sandbox session supervisor JoinSet spawn; no DB tx ownership (ADR 0234)."
     },
     {
       "path": "crates/aidash-runtime/src/sandbox/sessions.rs",
       "site": "impl Sessions::run",
       "kind": "mux",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
-      "path": "crates/aidash-runtime/src/transactions.rs",
-      "site": "run_coordinator",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+      "stage": "permanent",
+      "reason": "Pure in-memory sandbox session supervisor waiting on stop watch, Notify, and JoinSet completion; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "enterprise/auth/src/bin/manage.rs",
@@ -471,32 +335,24 @@
       "site": "impl Broker::key",
       "kind": "raw-spawn",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
+      "stage": "permanent",
+      "reason": "Stateless broker cache refresh task with no database pool (ADR 0234)."
     },
     {
       "path": "enterprise/crates/aidash-broker/src/main.rs",
       "site": "shutdown_signal",
       "kind": "mux",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+      "stage": "permanent",
+      "reason": "Top-level OS SIGINT/SIGTERM shutdown handler in stateless broker; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "enterprise/crates/aidash-broker/src/tenant_secret.rs",
       "site": "impl TenantSecretBroker::sealed",
       "kind": "raw-spawn",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
-    },
-    {
-      "path": "enterprise/server/src/billing/meter.rs",
-      "site": "maintain",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+      "stage": "permanent",
+      "reason": "Stateless broker secret refresh task with no database pool (ADR 0234)."
     },
     {
       "path": "enterprise/server/src/billing/service.rs",
@@ -529,14 +385,6 @@
       "count": 1,
       "stage": "PR 8",
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
-      "path": "server/src/apps/drives/index.rs",
-      "site": "run_plan",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
     },
     {
       "path": "server/src/apps/drives/index/consent.rs",
@@ -585,14 +433,6 @@
       "count": 1,
       "stage": "companion:drive",
       "reason": "Provisional baseline; Drive staging durable-reservation companion PR precedes PR 8."
-    },
-    {
-      "path": "server/src/apps/drives/maintenance.rs",
-      "site": "run",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
     },
     {
       "path": "server/src/apps/drives/views.rs",
@@ -660,27 +500,19 @@
     },
     {
       "path": "server/src/apps/execution/capabilities/services/operations.rs",
-      "site": "read_recheck_maintenance",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
-      "path": "server/src/apps/execution/capabilities/services/operations.rs",
       "site": "task_layer_checkpoints",
       "kind": "mux",
-      "count": 2,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Pure timer/wakeup wait between Task Layer checkpoint passes; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "server/src/apps/execution/capabilities/services/operations.rs",
       "site": "task_pod_leases",
       "kind": "mux",
-      "count": 2,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Pure timer/wakeup wait between Task Pod observation passes; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "server/src/apps/execution/generation/repositories/assignment.rs",
@@ -953,22 +785,6 @@
       "count": 1,
       "stage": "PR 8",
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
-      "path": "server/src/apps/execution/repositories/capability_objects.rs",
-      "site": "impl Runtime::schedule_release",
-      "kind": "raw-spawn",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
-    },
-    {
-      "path": "server/src/apps/execution/repositories/capability_objects/transfer.rs",
-      "site": "impl Reservation::during",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
     },
     {
       "path": "server/src/apps/execution/repositories/capability_objects/transfer.rs",
@@ -1316,22 +1132,6 @@
     },
     {
       "path": "server/src/apps/execution/repositories/operations/read_recheck.rs",
-      "site": "impl Repository::maintain_read_recheck_targets",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
-      "path": "server/src/apps/execution/repositories/operations/read_recheck.rs",
-      "site": "impl Repository::maintain_read_recheck_targets",
-      "kind": "raw-spawn",
-      "count": 2,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
-    },
-    {
-      "path": "server/src/apps/execution/repositories/operations/read_recheck.rs",
       "site": "stop_pending_run_with_runner",
       "kind": "tx-owner",
       "count": 2,
@@ -1415,8 +1215,8 @@
       "site": "watch_releases",
       "kind": "mux",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+      "stage": "permanent",
+      "reason": "Pure stop/Notify/sleep wakeup wait between placement observation passes; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "server/src/apps/execution/repositories/previews.rs",
@@ -1553,14 +1353,6 @@
       "count": 1,
       "stage": "PR 8",
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
-      "path": "server/src/apps/execution/repositories/store.rs",
-      "site": "impl Store::close_plugin_sessions_soon",
-      "kind": "raw-spawn",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
     },
     {
       "path": "server/src/apps/execution/repositories/store.rs",
@@ -1843,14 +1635,6 @@
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
     },
     {
-      "path": "server/src/apps/execution/services/bus.rs",
-      "site": "impl EventBus::run",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
       "path": "server/src/apps/execution/services/execution_pod_command.rs",
       "site": "try_place",
       "kind": "tx-owner",
@@ -1879,8 +1663,8 @@
       "site": "impl ProbeServer::start",
       "kind": "raw-spawn",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
+      "stage": "permanent",
+      "reason": "Top-level HTTP probe listener task owned by ProbeServer; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "server/src/apps/execution/services/management.rs",
@@ -1921,22 +1705,6 @@
       "count": 1,
       "stage": "PR 8",
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
-      "path": "server/src/apps/execution/services/management.rs",
-      "site": "keepalive",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
-      "path": "server/src/apps/execution/services/metrics.rs",
-      "site": "run",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
     },
     {
       "path": "server/src/apps/federation/peer/repositories/deployment_keys.rs",
@@ -2443,30 +2211,6 @@
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
     },
     {
-      "path": "server/src/apps/identity/services/credential_cells.rs",
-      "site": "authenticate",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated with Cross-Cell coordinator in Stack PR 7."
-    },
-    {
-      "path": "server/src/apps/identity/services/credential_cells.rs",
-      "site": "impl Routes::issuer",
-      "kind": "tx-owner",
-      "count": 2,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated with Cross-Cell coordinator in Stack PR 7."
-    },
-    {
-      "path": "server/src/apps/identity/services/credential_cells.rs",
-      "site": "impl Routes::remote_credential",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated with Cross-Cell coordinator in Stack PR 7."
-    },
-    {
       "path": "server/src/apps/identity/services/execution.rs",
       "site": "access_for_run_with_mode",
       "kind": "tx-owner",
@@ -2635,14 +2379,6 @@
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
     },
     {
-      "path": "server/src/apps/identity/services/node_registrations/tool_asks.rs",
-      "site": "impl NodeRegistrations::tool_asks",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
       "path": "server/src/apps/identity/services/nodes.rs",
       "site": "impl Nodes::list",
       "kind": "tx-owner",
@@ -2699,14 +2435,6 @@
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
     },
     {
-      "path": "server/src/apps/identity/services/oidc.rs",
-      "site": "enforce_display_retention",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
       "path": "server/src/apps/identity/services/org_chart.rs",
       "site": "duty_visibility",
       "kind": "tx-owner",
@@ -2727,8 +2455,8 @@
       "site": "peer_responses",
       "kind": "mux",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+      "stage": "permanent",
+      "reason": "Pure remote peer HTTP fan-out bounded to 25 Nodes; sibling DB reads run sequentially before peer_responses (ADR 0234)."
     },
     {
       "path": "server/src/apps/identity/services/peer/reads.rs",
@@ -2785,14 +2513,6 @@
       "count": 1,
       "stage": "PR 8",
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
-      "path": "server/src/apps/identity/services/policies.rs",
-      "site": "impl PolicyAdministration::create_request",
-      "kind": "raw-spawn",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
     },
     {
       "path": "server/src/apps/identity/services/policies.rs",
@@ -2937,14 +2657,6 @@
       "count": 1,
       "stage": "PR 8",
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
-      "path": "server/src/apps/identity/services/tenant_deletions.rs",
-      "site": "impl TenantDeletions::purge_now",
-      "kind": "raw-spawn",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
     },
     {
       "path": "server/src/apps/identity/services/tenant_deletions.rs",
@@ -3163,14 +2875,6 @@
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
     },
     {
-      "path": "server/src/apps/knowledge/repositories/engine_jobs/closing.rs",
-      "site": "scheduled_after_terminal",
-      "kind": "raw-spawn",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
-    },
-    {
       "path": "server/src/apps/knowledge/repositories/engine_jobs/discovery.rs",
       "site": "page",
       "kind": "tx-owner",
@@ -3201,14 +2905,6 @@
       "count": 1,
       "stage": "PR 8",
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
-      "path": "server/src/apps/knowledge/repositories/engine_jobs/offloads.rs",
-      "site": "schedule",
-      "kind": "raw-spawn",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
     },
     {
       "path": "server/src/apps/knowledge/repositories/indexing.rs",
@@ -3475,14 +3171,6 @@
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
     },
     {
-      "path": "server/src/apps/marketplace/services/distribution.rs",
-      "site": "resume_deliveries",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
       "path": "server/src/apps/marketplace/services/duty_templates.rs",
       "site": "draft",
       "kind": "tx-owner",
@@ -3651,36 +3339,12 @@
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
     },
     {
-      "path": "server/src/apps/registry/services/marketplace_recalls.rs",
-      "site": "run",
-      "kind": "mux",
-      "count": 2,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
       "path": "server/src/apps/registry/services/reference_documents.rs",
       "site": "resolve",
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
-      "path": "server/src/apps/registry/services/reference_documents.rs",
-      "site": "run",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
-      "path": "server/src/apps/registry/services/reference_documents.rs",
-      "site": "work_once",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
     },
     {
       "path": "server/src/apps/registry/workbench/repositories/audit.rs",
@@ -3787,28 +3451,12 @@
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
     },
     {
-      "path": "server/src/apps/uploads/maintenance.rs",
-      "site": "run",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
       "path": "server/src/apps/uploads/service.rs",
       "site": "assembly_transaction",
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
-      "path": "server/src/apps/uploads/service.rs",
-      "site": "start",
-      "kind": "raw-spawn",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
     },
     {
       "path": "server/src/apps/workspaces/repositories/attachment_backfill.rs",
@@ -4143,72 +3791,40 @@
       "site": "impl Service::run",
       "kind": "mux",
       "count": 3,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
-      "path": "server/src/apps/workspaces/sse/services/connection.rs",
-      "site": "monitor",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
-      "path": "server/src/apps/workspaces/sse/services/connection.rs",
-      "site": "output_monitor",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
-      "path": "server/src/apps/workspaces/sse/services/connection.rs",
-      "site": "read",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+      "stage": "permanent",
+      "reason": "Pure NATS subscriber connect/receive/backoff loops racing shutdown watches; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "server/src/apps/workspaces/sse/services/connection.rs",
       "site": "stream",
       "kind": "mux",
       "count": 3,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+      "stage": "permanent",
+      "reason": "Pure SSE reader shutdown, delivery channel, and frame watch selects; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "server/src/apps/workspaces/sse/services/connection.rs",
       "site": "stream",
       "kind": "raw-spawn",
       "count": 2,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
-    },
-    {
-      "path": "server/src/apps/workspaces/sse/services/inference.rs",
-      "site": "read_run",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+      "stage": "permanent",
+      "reason": "SSE stream owns isolated reader and monitor child tasks cancelled on drop; no direct DB tx ownership (ADR 0234)."
     },
     {
       "path": "server/src/bootstrap.rs",
       "site": "impl RuntimeTasks::start",
       "kind": "mux",
-      "count": 3,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Top-level runtime shutdown watch racing Coordinator shutdown and requested watch; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "server/src/bootstrap.rs",
       "site": "impl RuntimeTasks::start",
       "kind": "raw-spawn",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
+      "stage": "permanent",
+      "reason": "Top-level runtime supervisor task draining workers and services on shutdown (ADR 0234)."
     },
     {
       "path": "server/src/bootstrap.rs",
@@ -4223,96 +3839,88 @@
       "site": "egress_gateway",
       "kind": "mux",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+      "stage": "permanent",
+      "reason": "Top-level egress gateway shutdown signal handler; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "server/src/bootstrap/compatibility.rs",
       "site": "preview_gateway",
       "kind": "mux",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+      "stage": "permanent",
+      "reason": "Top-level preview gateway listener racing OS shutdown signal; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "server/src/bootstrap/compatibility.rs",
       "site": "serve",
       "kind": "mux",
       "count": 2,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+      "stage": "permanent",
+      "reason": "Top-level HTTP listener racing OS shutdown signal and joining shutdown drains; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "server/src/bootstrap/workload.rs",
       "site": "prepare_migration",
       "kind": "raw-spawn",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
+      "stage": "permanent",
+      "reason": "Top-level workload mTLS migration server task; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "server/src/bootstrap/workload.rs",
       "site": "start",
       "kind": "raw-spawn",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
+      "stage": "permanent",
+      "reason": "Top-level workload mTLS server task; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "server/src/bootstrap/workload/attachment.rs",
       "site": "serve",
       "kind": "raw-spawn",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
+      "stage": "permanent",
+      "reason": "Top-level workload attachment proxy per-connection task; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "server/src/bootstrap/workload/attachment.rs",
       "site": "start",
       "kind": "raw-spawn",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
+      "stage": "permanent",
+      "reason": "Top-level workload attachment listener task; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "server/src/bootstrap/workload/listener.rs",
       "site": "serve",
       "kind": "mux",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
+      "stage": "permanent",
+      "reason": "Top-level workload mTLS listener racing certificate renewal tick and TCP accept; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "server/src/bootstrap/workload/listener.rs",
       "site": "serve",
       "kind": "raw-spawn",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
+      "stage": "permanent",
+      "reason": "Top-level workload mTLS listener per-connection handler task; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "server/src/config/startup.rs",
       "site": "impl RunserverHook for AidashRuntime::on_server_start",
       "kind": "raw-spawn",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
+      "stage": "permanent",
+      "reason": "Top-level OS shutdown signal handler installed on runserver hook; no DB tx, provider, or Runner work (ADR 0234)."
     },
     {
       "path": "server/src/database/cells.rs",
-      "site": "impl Cells::refresh",
-      "kind": "mux",
+      "site": "impl CrossCellCoordinator::begin_home_and_owner",
+      "kind": "tx-owner",
       "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated with Cross-Cell coordinator in Stack PR 7."
-    },
-    {
-      "path": "server/src/database/cells.rs",
-      "site": "impl Cells::thread",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated with Cross-Cell coordinator in Stack PR 7."
+      "stage": "permanent",
+      "reason": "Named Cross-Cell protocol owner acquires anchor transaction under CrossCellBudget and DisposalHold (ADR 0234)."
     },
     {
       "path": "server/src/database/disposal.rs",
@@ -4353,6 +3961,14 @@
       "count": 1,
       "stage": "permanent",
       "reason": "Approved task execution root issuer (ADR 0234)."
+    },
+    {
+      "path": "server/src/database/provider_io.rs",
+      "site": "spawn_detached_under",
+      "kind": "raw-spawn",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Shared detached background task launcher registered with a named DrainSupervisor slot via isolated_task_under (ADR 0234)."
     },
     {
       "path": "server/src/database/scope.rs",

@@ -182,12 +182,15 @@ pub async fn refresh_active(
 	f: Federation,
 	stopping: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-	aidash_runtime::dashboard::refresh_active(
-		std::sync::Arc::new(crate::bootstrap::dashboard_authority(&f)),
-		stopping,
-		f.store.pool.usage().max as usize,
-	)
+	let authority = std::sync::Arc::new(crate::bootstrap::dashboard_authority(&f));
+	let pool_size = f.store.pool.usage().max as usize;
+	crate::database::provider_io::try_isolated_root(move |child| {
+		Box::pin(async move {
+			aidash_runtime::dashboard::refresh_active(child, authority, stopping, pool_size).await
+		})
+	})
 	.await
+	.map_err(|_| Error::Unavailable("OIDC refresh draining".into()))?
 	.map_err(Into::into)
 }
 
@@ -211,9 +214,11 @@ pub async fn enforce_display_retention(
 		if let Some(error) = pass {
 			tracing::warn!(%error, "display retention pass failed; retrying after interval");
 		}
-		tokio::select! {
-			_ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {},
-			_ = stopping.changed() => if *stopping.borrow() { return Ok(()); },
+		if tokio::time::timeout(std::time::Duration::from_secs(60), stopping.changed())
+			.await
+			.is_ok() && *stopping.borrow()
+		{
+			return Ok(());
 		}
 	}
 }

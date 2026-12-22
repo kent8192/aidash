@@ -1191,20 +1191,26 @@ async fn backpressure_retains_unaccepted_rows_and_sends_at_most_eight(repository
 			..original.clone()
 		})
 		.collect();
-	let transport = Transport {
+	let transport = Arc::new(Transport {
 		state: repository.0.clone(),
 		in_flight: AtomicUsize::new(0),
 		peak: AtomicUsize::new(0),
 		backpressure: true,
-	};
+	});
+	let repository = Arc::new(repository);
 	// Act
 	let position = StreamPosition {
 		created: stream_created(),
 		first_sequence: 7,
 	};
-	let result = publish(&repository, &transport, Some(position))
-		.await
-		.unwrap();
+	let repo_port: Arc<dyn ActivationRepository> = Arc::clone(&repository);
+	let transport_port: Arc<dyn ActivationTransport> = Arc::clone(&transport);
+	let result = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| publish(outside, repo_port, transport_port, Some(position)).await,
+	))
+	.await
+	.unwrap();
 	// Assert
 	assert!(matches!(result, Publication::Backpressured));
 	assert_eq!(transport.peak.load(Ordering::Acquire), 8);
@@ -1476,19 +1482,25 @@ async fn sweep_busy_publish_receipt_preserves_the_epoch_and_drains_sibling_sends
 	};
 	*repository.0.publications.lock().unwrap() = vec![first.clone(), second];
 	*repository.0.busy_obligation.lock().unwrap() = Some(first.id);
-	let transport = Transport {
+	let transport = Arc::new(Transport {
 		state: repository.0.clone(),
 		in_flight: AtomicUsize::new(0),
 		peak: AtomicUsize::new(0),
 		backpressure: false,
-	};
+	});
+	let repository = Arc::new(repository);
 	let position = StreamPosition {
 		created: stream_created(),
 		first_sequence: 7,
 	};
-	let result = publish(&repository, &transport, Some(position))
-		.await
-		.unwrap();
+	let repo_port: Arc<dyn ActivationRepository> = Arc::clone(&repository);
+	let transport_port: Arc<dyn ActivationTransport> = Arc::clone(&transport);
+	let result = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| publish(outside, repo_port, transport_port, Some(position)).await,
+	))
+	.await
+	.unwrap();
 	assert!(matches!(result, Publication::Published(1)));
 	{
 		let events = repository.0.events.lock().unwrap();
@@ -1497,9 +1509,14 @@ async fn sweep_busy_publish_receipt_preserves_the_epoch_and_drains_sibling_sends
 	}
 	*repository.0.busy_obligation.lock().unwrap() = None;
 	*repository.0.publications.lock().unwrap() = vec![first];
-	let retry = publish(&repository, &transport, Some(position))
-		.await
-		.unwrap();
+	let repo_port: Arc<dyn ActivationRepository> = Arc::clone(&repository);
+	let transport_port: Arc<dyn ActivationTransport> = Arc::clone(&transport);
+	let retry = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| publish(outside, repo_port, transport_port, Some(position)).await,
+	))
+	.await
+	.unwrap();
 	assert!(matches!(retry, Publication::Published(1)));
 	let events = repository.0.events.lock().unwrap();
 	assert_eq!(

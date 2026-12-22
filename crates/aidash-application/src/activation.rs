@@ -1,5 +1,5 @@
 //! Database-owned execution responsibility is independent of transport delivery.
-use crate::{Result, ports::activation::*};
+use crate::{OutsideTx, Result, TaskGroup, ports::activation::*};
 use aidash_domain::{
 	FailureTarget, Run, RunControl, RunState, WaitingState,
 	activation::{Envelope, QuarantineReason},
@@ -8,8 +8,8 @@ use aidash_domain::{
 	},
 };
 use chrono::{DateTime, Utc};
-use futures_util::StreamExt;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 pub const RECONCILE_BATCH_SIZE: u64 = 128;
@@ -436,8 +436,9 @@ pub enum Publication {
 }
 
 pub async fn publish(
-	repository: &dyn ActivationRepository,
-	transport: &dyn ActivationTransport,
+	outside: &mut OutsideTx,
+	repository: Arc<dyn ActivationRepository>,
+	transport: Arc<dyn ActivationTransport>,
 	position: Option<StreamPosition>,
 ) -> Result<Publication> {
 	if transport.disconnected() {
@@ -450,28 +451,44 @@ pub async fn publish(
 	drop(visibility);
 	let mut count = 0;
 	let stream = position.map(|p| p.created);
-	let mut sends = futures_util::stream::iter(rows.into_iter().map(|row| async move {
-		let Publish::Stored { sequence } = transport
-			.publish(&row.envelope(repository.node_id()), row.publication_epoch)
-			.await?
-		else {
-			return Ok(false);
-		};
-		repository.published(&row, token, sequence, stream).await?;
-		metrics::counter!("aidash_activation_published_total").increment(1);
-		Result::Ok(true)
-	}))
 	// Publication acknowledgements use one connection each. Leave half for other work.
-	.buffer_unordered((repository.publication_pool_size() / 2).max(1));
+	let semaphore = Arc::new(Semaphore::new(
+		(repository.publication_pool_size() / 2).max(1),
+	));
+	let mut group = TaskGroup::new();
+	for row in rows {
+		let repository = Arc::clone(&repository);
+		let transport = Arc::clone(&transport);
+		let semaphore = Arc::clone(&semaphore);
+		group.spawn(outside, async move {
+			let _permit = semaphore
+				.acquire_owned()
+				.await
+				.expect("publication semaphore remains open");
+			let Publish::Stored { sequence } = transport
+				.publish(&row.envelope(repository.node_id()), row.publication_epoch)
+				.await?
+			else {
+				return Result::Ok(false);
+			};
+			repository.published(&row, token, sequence, stream).await?;
+			metrics::counter!("aidash_activation_published_total").increment(1);
+			Result::Ok(true)
+		});
+	}
 	let mut backpressured = false;
-	while let Some(result) = sends.next().await {
-		match result {
+	while let Some(item) = group.join_next().await {
+		item.apply_refusal_note();
+		match item.value {
 			Ok(true) => count += 1,
 			Ok(false) => backpressured = true,
 			// The broker stored this exact epoch. Leave the unconfirmed
 			// receipt for its token expiry and drain all sibling sends.
 			Err(crate::Error::ActivationObligationBusy) => continue,
-			Err(error) => return Err(error),
+			Err(error) => {
+				group.abort_and_join().await;
+				return Err(error);
+			}
 		}
 	}
 	Ok(if backpressured {

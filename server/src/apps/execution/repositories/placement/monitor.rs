@@ -224,6 +224,7 @@ pub(crate) async fn watch_releases(
 		} else {
 			Duration::from_millis(500)
 		};
+		// allow-same-task-mux: pure stop/Notify/sleep wakeup wait between placement observation passes; no DB tx, provider, or Runner work
 		tokio::select! {
 			_ = stopping.changed() => break,
 			_ = CHANGED.notified() => {},

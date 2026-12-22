@@ -8,13 +8,15 @@ use crate::apps::identity::models::{AuthorizationBundle, AuthorizationCredential
 use crate::apps::identity::serializers::identity::Credential;
 use crate::authorization::Snapshot;
 use crate::database::{
-	cells::{Placement, TenantPlacements},
+	cells::{
+		CellRole, CrossCellBudget, CrossCellCoordinator, CrossCellPlan, CrossCellPrepared,
+		Placement, TenantPlacements,
+	},
 	native::{Pool, Transaction},
 };
 use crate::{Error, Result, federation::Federation, store::Store};
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::policy::SubjectKind;
-use futures_util::StreamExt;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{AtomicTransaction, execution::convert_values};
 use reinhardt::query::{
@@ -98,68 +100,81 @@ pub(crate) async fn authenticate(store: &Store, token: &str) -> Result<(Actor, P
 			.await?;
 		return Ok((actor, pool));
 	}
-	let mut searches = futures_util::stream::FuturesUnordered::new();
-	for cell in candidates(&layout) {
-		let scope = &scope;
-		let layout = &layout;
-		searches.push(async move {
-			let pool = store.cells.pool(&store.pool, cell).await?;
-			let found = pool
-				.atomic(scope, async |tx| {
-					let Some(id) = subject(
-						tx,
-						tenant,
-						Expr::col("token_hash").eq(Expr::value(digest(token))),
-					)
-					.await?
-					else {
-						return Ok(None);
-					};
-					let snapshot = AuthorizationBundle::lock_snapshot(tx, tenant, false).await?;
-					if !snapshot.bundle.subjects.contains_key(&id) {
-						return Ok(None);
-					}
-					if let Some((node, owner)) = placement(layout, &snapshot, &id)? {
-						if owner.cell != cell {
+	let tasks = candidates(&layout)
+		.into_iter()
+		.map(|cell| {
+			let cell = cell.to_owned();
+			let cells = store.cells.clone();
+			let directory = store.pool.clone();
+			let scope = scope.clone();
+			let layout = layout.clone();
+			let tenant = tenant.to_owned();
+			let token = token.to_owned();
+			async move {
+				let pool = cells.pool(&directory, &cell).await?;
+				let found = pool
+					.atomic(&scope, async |tx| {
+						let Some(id) = subject(
+							tx,
+							&tenant,
+							Expr::col("token_hash").eq(Expr::value(digest(&token))),
+						)
+						.await?
+						else {
+							return Ok(None);
+						};
+						let snapshot =
+							AuthorizationBundle::lock_snapshot(tx, &tenant, false).await?;
+						if !snapshot.bundle.subjects.contains_key(&id) {
 							return Ok(None);
 						}
-						owner.lock_serving(tx, tenant, node).await?;
-					} else if cell != layout.home {
-						return Ok(None);
-					}
-					let (credential_id, issuer, subject) =
-						AuthorizationCredential::authenticate(tx, digest(token)).await?;
-					if issuer != tenant || subject != id {
-						return Err(Error::Unauthorized);
-					}
-					Ok(Some(Actor::Subject(SubjectIdentity {
-						http_session: None,
-						credential_id,
-						tenant: issuer,
-						subject,
-					})))
-				})
-				.await?;
-			Ok::<_, Error>(found.map(|actor| (actor, pool)))
-		});
-	}
-	let mut unavailable = false;
-	while let Some(result) = searches.next().await {
-		match result {
-			Ok(Some(found)) => return Ok(found),
-			Ok(None) | Err(Error::TenantDeleted | Error::Unauthorized) => {}
-			Err(error @ (Error::CredentialUnauthorized(_) | Error::CredentialForbidden(_))) => {
-				return Err(error);
+						if let Some((node, owner)) = placement(&layout, &snapshot, &id)? {
+							if owner.cell != cell {
+								return Ok(None);
+							}
+							owner.lock_serving(tx, &tenant, node).await?;
+						} else if cell != layout.home {
+							return Ok(None);
+						}
+						let (credential_id, issuer, subject) =
+							AuthorizationCredential::authenticate(tx, digest(&token)).await?;
+						if issuer != tenant || subject != id {
+							return Err(Error::Unauthorized);
+						}
+						Ok(Some(Actor::Subject(SubjectIdentity {
+							http_session: None,
+							credential_id,
+							tenant: issuer,
+							subject,
+						})))
+					})
+					.await?;
+				Ok::<_, Error>(found.map(|actor| (actor, pool)))
 			}
-			Err(_) => unavailable = true,
-		}
-	}
-	if unavailable {
-		return Err(Error::Unavailable(
+		})
+		.collect();
+	let outcome =
+		CrossCellCoordinator::search_cells(tasks, false, |unavailable, result| match result {
+			Ok(Some(found)) => std::ops::ControlFlow::Break(Ok(found)),
+			Ok(None) | Err(Error::TenantDeleted | Error::Unauthorized) => {
+				std::ops::ControlFlow::Continue(())
+			}
+			Err(error @ (Error::CredentialUnauthorized(_) | Error::CredentialForbidden(_))) => {
+				std::ops::ControlFlow::Break(Err(error))
+			}
+			Err(_) => {
+				*unavailable = true;
+				std::ops::ControlFlow::Continue(())
+			}
+		})
+		.await?;
+	match outcome {
+		Ok(result) => result,
+		Err(true) => Err(Error::Unavailable(
 			"Credential placement could not be confirmed".into(),
-		));
+		)),
+		Err(false) => Err(Error::Unauthorized),
 	}
-	Err(Error::Unauthorized)
 }
 
 /// Both entry points hold the home policy lock until the serving owner commits.
@@ -214,15 +229,20 @@ impl Issuance<'_> {
 				directory.in_cell(&owner.cell).await?.store.pool.clone()
 			}
 		};
-		pool.atomic_in_cell(&TenancyScope::tenant(tenant)?, async |tx| {
-			owner.lock_serving(tx, tenant, node).await?;
-			let local = AuthorizationBundle::lock_snapshot(tx, tenant, false).await?;
-			if local.revision != snapshot.revision {
-				return Err(Error::Unavailable("Node policy is catching up".into()));
-			}
-			super::identity::require_live_subject(tx, &local, self.subject).await?;
-			self.issue(tx).await
-		})
+		CrossCellCoordinator::atomic_on_cell(
+			&owner.cell,
+			&pool,
+			&TenancyScope::tenant(tenant)?,
+			async |tx| {
+				owner.lock_serving(tx, tenant, node).await?;
+				let local = AuthorizationBundle::lock_snapshot(tx, tenant, false).await?;
+				if local.revision != snapshot.revision {
+					return Err(Error::Unavailable("Node policy is catching up".into()));
+				}
+				super::identity::require_live_subject(tx, &local, self.subject).await?;
+				self.issue(tx).await
+			},
+		)
 		.await
 	}
 }
@@ -262,22 +282,25 @@ impl<'a> Routes<'a> {
 		&self,
 		home: &mut dyn TransactionExecutor,
 		tenant: &str,
-	) -> Result<Option<Transaction>> {
+	) -> Result<CrossCellPrepared> {
 		use crate::database::native;
 		use reinhardt::query::{LockBehavior, LockType};
-		let mut guard = if self.home_is_default() {
-			None
+		let mut prepared = if self.home_is_default() {
+			CrossCellPrepared::empty()
 		} else {
-			Some(
-				self.directory
-					.store
-					.control_pool
-					.begin_in_cell(&TenancyScope::tenant(tenant)?)
-					.await?,
+			let plan = CrossCellPlan::new()
+				.with_held_anchor(self.layout.home.clone(), CellRole::Home)
+				.require("default", CellRole::Directory, 1);
+			CrossCellCoordinator::begin_planned(
+				&plan,
+				&[("default", &self.directory.store.control_pool)],
+				&[(self.layout.home.as_str(), &self.home.store.pool, 1)],
+				&TenancyScope::tenant(tenant)?,
 			)
+			.await?
 		};
-		let directory: &mut dyn TransactionExecutor = match &mut guard {
-			Some(tx) => &mut **tx,
+		let directory: &mut dyn TransactionExecutor = match prepared.guards_mut().first_mut() {
+			Some(tx) => &mut ***tx,
 			None => home,
 		};
 		let owners = Query::select()
@@ -322,7 +345,7 @@ impl<'a> Routes<'a> {
 		if row.try_get::<String>("home_cell")? != self.layout.home {
 			return Err(changed());
 		}
-		Ok(guard)
+		Ok(prepared)
 	}
 
 	/// Prepare all reductions before committing any Cell. Each subject belongs
@@ -333,50 +356,62 @@ impl<'a> Routes<'a> {
 		home: &mut dyn TransactionExecutor,
 		snapshot: &Snapshot,
 		seconds: i64,
-	) -> Result<Vec<Transaction>> {
+	) -> Result<CrossCellPrepared> {
 		let tenant = snapshot.bundle.tenant.as_str();
 		if self.layout.nodes.is_empty() {
 			AuthorizationCredential::shorten_lifetime(home, tenant, seconds, |_| Ok(true)).await?;
-			return Ok(Vec::new());
+			return Ok(CrossCellPrepared::empty());
 		}
-		let mut pending = Vec::new();
-		for cell in candidates(&self.layout) {
-			let prepare = async |tx: &mut dyn TransactionExecutor| -> Result<()> {
-				for (node, owner) in &self.layout.nodes {
-					if owner.cell == cell {
-						owner.lock_serving(tx, tenant, node).await?;
-					}
+		let prepare_cell = async |tx: &mut dyn TransactionExecutor, cell: &str| -> Result<()> {
+			for (node, owner) in &self.layout.nodes {
+				if owner.cell == cell {
+					owner.lock_serving(tx, tenant, node).await?;
 				}
-				AuthorizationCredential::shorten_lifetime(tx, tenant, seconds, |subject| {
-					// Removing a subject from policy does not revoke its bearer.
-					// Do not claim success if its owner cannot be established.
-					if !snapshot.bundle.subjects.contains_key(subject) {
-						return Err(Error::Conflict(
-							"Credential subject has no current placement".into(),
-						));
-					}
-					let owner = placement(&self.layout, snapshot, subject)?
-						.map_or(self.layout.home.as_str(), |(_, owner)| owner.cell.as_str());
-					Ok(owner == cell)
-				})
-				.await
-			};
-			if cell == self.layout.home {
-				prepare(home).await?;
-			} else {
-				let runtime = self.directory.in_cell(cell).await?;
-				let mut tx = runtime
-					.store
-					.control_pool
-					.begin_in_cell(&TenancyScope::tenant(tenant)?)
-					.await?;
-				let waiting = crate::database::authority_change::raise(&mut *tx, tenant).await?;
-				let held = prepare(&mut *tx).await;
-				waiting.settle(&mut *tx, held).await?;
-				pending.push(tx);
+			}
+			AuthorizationCredential::shorten_lifetime(tx, tenant, seconds, |subject| {
+				// Removing a subject from policy does not revoke its bearer.
+				// Do not claim success if its owner cannot be established.
+				if !snapshot.bundle.subjects.contains_key(subject) {
+					return Err(Error::Conflict(
+						"Credential subject has no current placement".into(),
+					));
+				}
+				let owner = placement(&self.layout, snapshot, subject)?
+					.map_or(self.layout.home.as_str(), |(_, owner)| owner.cell.as_str());
+				Ok(owner == cell)
+			})
+			.await
+		};
+		prepare_cell(home, &self.layout.home).await?;
+		let mut plan =
+			CrossCellPlan::new().with_held_anchor(self.layout.home.clone(), CellRole::Home);
+		for cell in candidates(&self.layout) {
+			if cell != self.layout.home {
+				plan = plan.require(cell, CellRole::NodeOwner, 1);
 			}
 		}
-		Ok(pending)
+		let mut runtimes = Vec::new();
+		for (cell, _, _) in plan.lock_order() {
+			runtimes.push((cell.to_owned(), self.directory.in_cell(cell).await?));
+		}
+		let pool_refs: Vec<(&str, &Pool)> = runtimes
+			.iter()
+			.map(|(cell, runtime)| (cell.as_str(), &runtime.store.control_pool))
+			.collect();
+		let mut prepared = CrossCellCoordinator::begin_planned(
+			&plan,
+			&pool_refs,
+			&[(self.layout.home.as_str(), &self.home.store.pool, 1)],
+			&TenancyScope::tenant(tenant)?,
+		)
+		.await?;
+		for guard in prepared.guards_mut() {
+			let cell = guard.cell().to_owned();
+			let waiting = crate::database::authority_change::raise(&mut ***guard, tenant).await?;
+			let held = prepare_cell(&mut ***guard, &cell).await;
+			waiting.settle(&mut ***guard, held).await?;
+		}
+		Ok(prepared)
 	}
 
 	/// Retain the caller's credential lease on its Node for the operation.
@@ -386,25 +421,47 @@ impl<'a> Routes<'a> {
 		identity: &SubjectIdentity,
 	) -> Result<(Access, Option<Transaction>)> {
 		let store = &self.home.store;
+		let scope = identity.tenancy()?;
 		if self.layout.nodes.is_empty() {
-			return Ok((Access::begin(store, identity).await?, None));
+			identity.check_binding(&store.pool).await?;
+			let (tx, _none, snapshot) =
+				CrossCellCoordinator::begin_home_and_owner(&store.pool, &scope, async |home_tx| {
+					let snapshot = identity.lock_with_mode(home_tx, false).await?;
+					Ok((snapshot, None))
+				})
+				.await?;
+			return Ok((
+				Access::from_transaction(
+					tx,
+					&store.pool,
+					store.deployment.as_str(),
+					Some(crate::apps::federation::remote::services::wire::Wire::of_store(store)),
+					identity,
+					snapshot,
+				),
+				None,
+			));
 		}
-		let mut tx = store.pool.begin(&identity.tenancy()?).await?;
-		let snapshot =
-			AuthorizationBundle::lock_snapshot(&mut *tx, &identity.tenant, false).await?;
+		let (mut tx, mut lease, (snapshot, owner)) =
+			CrossCellCoordinator::begin_home_and_owner(&store.pool, &scope, async |home_tx| {
+				let snapshot =
+					AuthorizationBundle::lock_snapshot(&mut **home_tx, &identity.tenant, false)
+						.await?;
+				let owner = placement(&self.layout, &snapshot, &identity.subject)?
+					.map(|(node, owner)| (node.to_owned(), owner.clone()));
+				let remote_pool = if let Some((_, ref owner)) = owner
+					&& owner.home.is_some()
+				{
+					let runtime = self.directory.in_cell(&owner.cell).await?;
+					Some((owner.cell.clone(), runtime.store.pool.clone()))
+				} else {
+					None
+				};
+				Ok(((snapshot, owner), remote_pool))
+			})
+			.await?;
 		let policy = store.pool.dashboard_policy();
-		let mut lease = None;
-		if let Some((node, owner)) = placement(&self.layout, &snapshot, &identity.subject)? {
-			if owner.home.is_some() {
-				let runtime = self.directory.in_cell(&owner.cell).await?;
-				lease = Some(
-					runtime
-						.store
-						.pool
-						.begin_in_cell(&identity.tenancy()?)
-						.await?,
-				);
-			}
+		if let Some((ref node, ref owner)) = owner {
 			owner
 				.lock_serving(
 					&mut **lease.as_mut().unwrap_or(&mut tx),
@@ -471,43 +528,61 @@ impl<'a> Routes<'a> {
 		}
 		// Credentials created after cutover have no row at home. A failure
 		// elsewhere in the Tenant must not delay revocation on a live owner.
-		let mut searches = futures_util::stream::FuturesUnordered::new();
-		for cell in candidates(&self.layout) {
-			if cell == self.layout.home {
-				continue;
+		let mut owners = std::collections::BTreeMap::<String, String>::new();
+		for name in snapshot.bundle.subjects.keys() {
+			if let Some((_, owner)) = placement(&self.layout, snapshot, name)? {
+				owners.insert(name.clone(), owner.cell.clone());
 			}
-			searches.push(async move {
-				let runtime = self.directory.in_cell(cell).await?;
-				let name = runtime
-					.store
-					.control_pool
-					.atomic_in_cell(&TenancyScope::tenant(tenant)?, async |tx| {
-						subject(tx, tenant, Expr::col("id").eq(Expr::value(id))).await
-					})
-					.await?;
-				Ok::<_, Error>((cell, name))
-			});
 		}
-		let mut unavailable = false;
-		while let Some(result) = searches.next().await {
-			match result {
+		let tasks = candidates(&self.layout)
+			.into_iter()
+			.filter(|cell| *cell != self.layout.home)
+			.map(|cell| {
+				let cell = cell.to_owned();
+				let directory = self.directory.clone();
+				let tenant = tenant.to_owned();
+				async move {
+					let runtime = directory.in_cell(&cell).await?;
+					let name = CrossCellCoordinator::atomic_on_cell(
+						&cell,
+						&runtime.store.control_pool,
+						&TenancyScope::tenant(&tenant)?,
+						async |tx| subject(tx, &tenant, Expr::col("id").eq(Expr::value(id))).await,
+					)
+					.await?;
+					Ok::<_, Error>((cell, name))
+				}
+			})
+			.collect();
+		let outcome = CrossCellCoordinator::search_cells(
+			tasks,
+			(false, owners),
+			|(unavailable, owners), result| match result {
 				Ok((cell, Some(name))) => {
-					if let Some((node, owner)) = placement(&self.layout, snapshot, &name)?
-						&& owner.cell == cell
+					if owners
+						.get(&name)
+						.is_some_and(|owner_cell| owner_cell == &cell)
 					{
-						return Ok(Some((node, owner)));
+						std::ops::ControlFlow::Break(name)
+					} else {
+						std::ops::ControlFlow::Continue(())
 					}
 				}
-				Ok((_, None)) => {}
-				Err(_) => unavailable = true,
-			}
-		}
-		if unavailable {
-			return Err(Error::Unavailable(
+				Ok((_, None)) => std::ops::ControlFlow::Continue(()),
+				Err(_) => {
+					*unavailable = true;
+					std::ops::ControlFlow::Continue(())
+				}
+			},
+		)
+		.await?;
+		match outcome {
+			Ok(name) => Ok(placement(&self.layout, snapshot, &name)?),
+			Err((true, _)) => Err(Error::Unavailable(
 				"Credential placement could not be confirmed".into(),
-			));
+			)),
+			Err((false, _)) => Ok(None),
 		}
-		Ok(None)
 	}
 
 	pub fn on_node(&self, snapshot: &Snapshot, subject: &str, node: &str) -> Result<bool> {
@@ -572,14 +647,18 @@ impl<'a> Routes<'a> {
 		for cell in cells {
 			if cell != self.layout.home {
 				let runtime = self.directory.in_cell(cell).await?;
+				CrossCellBudget::check(&[
+					(self.layout.home.as_str(), &self.home.store.pool, 1),
+					(cell, &runtime.store.pool, 1),
+				])?;
 				rows.extend(
-					runtime
-						.store
-						.pool
-						.atomic_in_cell(&TenancyScope::tenant(tenant)?, async |tx| {
-							read(tx, cell).await
-						})
-						.await?,
+					CrossCellCoordinator::atomic_on_cell(
+						cell,
+						&runtime.store.pool,
+						&TenancyScope::tenant(tenant)?,
+						async |tx| read(tx, cell).await,
+					)
+					.await?,
 				);
 			}
 		}

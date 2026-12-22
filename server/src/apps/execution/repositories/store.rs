@@ -4347,19 +4347,25 @@ impl Store {
 		let sessions = self.plugin_sessions.clone();
 		let stdio = self.stdio_sessions.clone();
 		let browser = self.browser_sessions.clone();
-		tokio::spawn(crate::database::provider_io::run_owner(
-			crate::database::provider_io::run_root(async move |outside| {
-				// The browser first: the stdio close stops every Runner MCP session, the browser's too.
-				browser.close(outside, run).await;
-				aidash_application::ports::tools::PluginSessions::close(
-					sessions.as_ref(),
-					outside,
-					run,
-				)
+		let _ = crate::database::provider_io::spawn_detached_under(
+			self.run_drains.service_slot("plugin_session_close"),
+			async move {
+				let _ = crate::database::provider_io::try_isolated_root(move |outside| {
+					Box::pin(async move {
+						// The browser first: the stdio close stops every Runner MCP session, the browser's too.
+						browser.close(outside, run).await;
+						aidash_application::ports::tools::PluginSessions::close(
+							sessions.as_ref(),
+							outside,
+							run,
+						)
+						.await;
+						stdio.close(outside, run).await;
+					})
+				})
 				.await;
-				stdio.close(outside, run).await;
-			}),
-		));
+			},
+		);
 	}
 
 	/// Release retained sessions only after the caller's control transaction has committed.

@@ -301,6 +301,7 @@ fn peer_responses<T, F: Future<Output = T>>(
 	request: impl FnMut(String) -> F,
 ) -> impl Stream<Item = T> {
 	// Bound concurrent remote Node requests to one page of 25 Nodes.
+	// allow-same-task-mux: pure remote peer HTTP fan-out bounded to 25 Nodes; sibling DB reads run sequentially before peer_responses
 	stream::iter(targets).map(request).buffer_unordered(25)
 }
 

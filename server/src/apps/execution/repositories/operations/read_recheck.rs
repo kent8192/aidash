@@ -26,7 +26,6 @@ use reinhardt::query::{
 };
 use serde_json::json;
 use std::collections::BTreeSet;
-use tokio::task::JoinSet;
 use uuid::Uuid;
 
 async fn check_run(
@@ -92,79 +91,59 @@ impl Repository<'_> {
 	/// Durable targets stay eligible for maintenance until the Runner confirms
 	/// the outcome. Runner timeouts must not delay the authorization pass.
 	pub(crate) async fn maintain_read_recheck_targets(&self) -> Result<()> {
+		use std::{future::Future, pin::Pin};
 		const CONCURRENT_CALLS: usize = 4;
 		let background = background_runs(self.store).await?;
-		let probes = async {
-			let mut jobs = JoinSet::new();
-			for id in background {
-				let store = self.store.clone();
-				jobs.spawn(async move {
-					let result: Result<()> = async {
-						let snapshot = Repository { store: &store }.snapshot(id).await?;
-						retire_ended_background(&store, &snapshot).await?;
-						Ok(())
-					}
-					.await;
-					if let Err(error) = result {
-						tracing::warn!(%id, %error, "Background retirement pending");
-					}
-				});
-				if jobs.len() == CONCURRENT_CALLS {
-					join_maintenance_job(&mut jobs).await?;
+		let mut tasks: Vec<Pin<Box<dyn Future<Output = ()> + Send>>> = Vec::new();
+		for id in background {
+			let store = self.store.clone();
+			tasks.push(Box::pin(async move {
+				let result: Result<()> = async {
+					let snapshot = Repository { store: &store }.snapshot(id).await?;
+					retire_ended_background(&store, &snapshot).await?;
+					Ok(())
 				}
-			}
-			while join_maintenance_job(&mut jobs).await? {}
-			Ok(())
-		};
-		let cleanup = async {
-			let mut sessions = BTreeSet::new();
-			for id in pod_sessions::python_targets(self.store).await? {
-				match self.snapshot(id).await {
-					Ok(snapshot) => {
-						if let Some(space) = snapshot.input["scratch_space_id"].as_str() {
-							sessions.insert((snapshot.tenant, snapshot.run_id, space.to_owned()));
-						}
-					}
-					Err(error) => tracing::warn!(%id, %error, "Python session lookup pending"),
+				.await;
+				if let Err(error) = result {
+					tracing::warn!(%id, %error, "Background retirement pending");
 				}
-			}
-			for run in pod_sessions::stdio_targets(self.store).await? {
-				match pod_sessions::stdio(self.store, run).await {
-					Ok(Some(session)) => {
-						sessions.insert((session.tenant, run, session.space));
+			}));
+		}
+		let mut sessions = BTreeSet::new();
+		for id in pod_sessions::python_targets(self.store).await? {
+			match self.snapshot(id).await {
+				Ok(snapshot) => {
+					if let Some(space) = snapshot.input["scratch_space_id"].as_str() {
+						sessions.insert((snapshot.tenant, snapshot.run_id, space.to_owned()));
 					}
-					Ok(None) => {}
-					Err(error) => tracing::warn!(%run, %error, "Stdio session lookup pending"),
 				}
+				Err(error) => tracing::warn!(%id, %error, "Python session lookup pending"),
 			}
-			let mut jobs = JoinSet::new();
-			for (tenant, run, space) in sessions {
-				let store = self.store.clone();
-				jobs.spawn(async move {
-					if let Err(error) =
-						pod_sessions::stop_if_ended(&store, &tenant, run, &space).await
-					{
-						tracing::warn!(%run, %error, "terminal session cleanup pending");
-					}
-				});
-				if jobs.len() == CONCURRENT_CALLS {
-					join_maintenance_job(&mut jobs).await?;
+		}
+		for run in pod_sessions::stdio_targets(self.store).await? {
+			match pod_sessions::stdio(self.store, run).await {
+				Ok(Some(session)) => {
+					sessions.insert((session.tenant, run, session.space));
 				}
+				Ok(None) => {}
+				Err(error) => tracing::warn!(%run, %error, "Stdio session lookup pending"),
 			}
-			while join_maintenance_job(&mut jobs).await? {}
-			Ok(())
-		};
-		let (probed, cleaned) = tokio::join!(probes, cleanup);
-		probed.and(cleaned)
+		}
+		for (tenant, run, space) in sessions {
+			let store = self.store.clone();
+			tasks.push(Box::pin(async move {
+				if let Err(error) = pod_sessions::stop_if_ended(&store, &tenant, run, &space).await
+				{
+					tracing::warn!(%run, %error, "terminal session cleanup pending");
+				}
+			}));
+		}
+		let _ =
+			crate::database::provider_io::join_isolated_tasks_ordered(tasks, CONCURRENT_CALLS * 2)
+				.await
+				.map_err(|error| aidash_application::Error::Internal(error.to_string()))?;
+		Ok(())
 	}
-}
-
-async fn join_maintenance_job(jobs: &mut JoinSet<()>) -> Result<bool> {
-	jobs.join_next()
-		.await
-		.transpose()
-		.map(|job| job.is_some())
-		.map_err(|error| aidash_application::Error::Internal(error.to_string()))
 }
 
 async fn retire_ended_background(

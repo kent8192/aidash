@@ -376,18 +376,19 @@ async fn run_plan(
 	};
 	// A book can spend minutes on a Runner. Renew independently without
 	// holding a transaction open or cancelling a provider already in flight.
-	let renewal = async {
+	let renewal_store = store.clone();
+	let renewal_tenant = tenant.to_owned();
+	let renewal_claim = claim.clone();
+	let renewal = aidash_application::spawn_isolated(outside, async move {
 		loop {
 			tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-			if let Err(error) = claim.renew(store, tenant).await {
+			if let Err(error) = renewal_claim.renew(&renewal_store, &renewal_tenant).await {
 				tracing::warn!(%error, "Drive index lease renewal failed");
 			}
 		}
-	};
-	let result = tokio::select! {
-		result = operation => result,
-		_ = renewal => Err(Error::Conflict("Drive index renewal stopped".into())),
-	};
+	});
+	let result = operation.await;
+	drop(renewal);
 	let released = claim.release(store, tenant).await;
 	result.and(released)
 }

@@ -122,9 +122,8 @@ pub(crate) async fn read_recheck_maintenance(
 	while !*stopping.borrow() {
 		// Each acknowledgement is durable, so an interrupted pass can start
 		// again from the database on restart.
-		tokio::select! {
-			_ = stopping.changed() => break,
-			() = passes.run(async {
+		passes
+			.run(async {
 				// Run sequentially on this task so the two sweeps never open
 				// concurrent database transactions on one task (ADR 0220, #1928).
 				let recheck = repository.maintain_read_recheck_targets().await;
@@ -135,8 +134,8 @@ pub(crate) async fn read_recheck_maintenance(
 				crate::apps::workspaces::repositories::scratch::wipe_pending_thread(store)
 					.await
 					.map_err(Into::into)
-			}) => {}
-		}
+			})
+			.await;
 		passes.pause(&mut stopping).await;
 	}
 	Ok(())
@@ -157,9 +156,8 @@ pub(crate) async fn task_pod_leases(
 		std::time::Duration::from_secs(10),
 	);
 	while !*stopping.borrow() {
-		tokio::select! {
-			_ = stopping.changed() => break,
-			() = passes.run(async {
+		passes
+			.run(async {
 				if let Err(error) =
 					crate::apps::execution::repositories::task_pods::maintain(store).await
 					&& !crate::database::sweep::busy(&error)
@@ -167,8 +165,9 @@ pub(crate) async fn task_pod_leases(
 					tracing::warn!(%error, "Task Pod observation poll failed");
 				}
 				Ok(())
-			}) => {}
-		}
+			})
+			.await;
+		// allow-same-task-mux: pure timer/wakeup wait between Task Pod observation passes; no DB tx, provider, or Runner work
 		tokio::select! {
 			_ = passes.pause(&mut stopping) => {}
 			_ = observations::woken() => {}
@@ -194,15 +193,26 @@ pub(crate) async fn task_layer_checkpoints(
 	// failure once, then a count (#1428).
 	let mut repeats = aidash_application::repeats::Repeats::new();
 	while !*stopping.borrow() {
-		tokio::select! {
-			_ = stopping.changed() => break,
-			() = passes.run(async {
+		passes
+			.run(async {
 				// Task and Stint ends become Layer events; the outbox then
 				// carries out what the Layer machines decided (#1731).
 				let stages = [
-					("events", events::deliver(store).await, "Task Layer event delivery failed"),
-					("outbox", outbox::run(store).await, "Task Layer command delivery failed"),
-					("wait_release", wait_release::maintain(store).await, "Waiting Task Layer release failed"),
+					(
+						"events",
+						events::deliver(store).await,
+						"Task Layer event delivery failed",
+					),
+					(
+						"outbox",
+						outbox::run(store).await,
+						"Task Layer command delivery failed",
+					),
+					(
+						"wait_release",
+						wait_release::maintain(store).await,
+						"Waiting Task Layer release failed",
+					),
 				];
 				for (stage, result, message) in stages {
 					match result {
@@ -212,8 +222,9 @@ pub(crate) async fn task_layer_checkpoints(
 					}
 				}
 				Ok(())
-			}) => {}
-		}
+			})
+			.await;
+		// allow-same-task-mux: pure timer/wakeup wait between Task Layer checkpoint passes; no DB tx, provider, or Runner work
 		tokio::select! {
 			_ = passes.pause(&mut stopping) => {}
 			_ = wait_release::notified() => {}

@@ -13,11 +13,12 @@ use std::{ops::RangeInclusive, sync::Arc};
 
 /// Queue a persisted batch outside the foreground Run step.
 pub(crate) fn schedule(
+	slot: Arc<tokio::sync::Mutex<aidash_application::task_group::DrainSupervisor>>,
 	queue: Arc<dyn BackgroundExtraction>,
 	run: Uuid,
 	ranges: Vec<aidash_application::context::offload::JournalRange>,
 ) -> tokio::task::JoinHandle<()> {
-	tokio::spawn(async move {
+	crate::database::provider_io::spawn_detached_under(slot, async move {
 		for range in ranges {
 			let proof = JournalRange {
 				run,

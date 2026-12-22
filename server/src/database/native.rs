@@ -163,6 +163,9 @@ impl Pool {
 			max: self.driver.options().get_max_connections(),
 		}
 	}
+	pub(in crate::database) fn same_backend(&self, other: &Self) -> bool {
+		Arc::ptr_eq(&self.backend, &other.backend)
+	}
 	/// A second SQLx pool on the same database for test fixtures that seed or
 	/// inspect rows of every Tenant directly. See
 	/// [`super::scope::test_fixture_driver`].

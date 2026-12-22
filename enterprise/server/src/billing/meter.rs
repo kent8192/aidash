@@ -85,10 +85,7 @@ pub async fn maintain(
 		{
 			tracing::warn!(%error, "the usage retention sweep failed");
 		}
-		tokio::select! {
-			_ = stopping.changed() => {}
-			_ = tokio::time::sleep(TICK) => {}
-		}
+		let _ = tokio::time::timeout(TICK, stopping.changed()).await;
 	}
 }
 

@@ -31,6 +31,7 @@ struct Pin {
 	state: String,
 }
 
+#[derive(Clone)]
 pub(super) struct Claim {
 	pub id: Uuid,
 	pub owner: paid::DriveOwner,

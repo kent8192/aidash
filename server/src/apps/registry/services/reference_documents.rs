@@ -375,15 +375,15 @@ pub async fn work_once(
 	let held = claimed.clone();
 	let running = extract(&held);
 	tokio::pin!(running);
-	let mut renew = tokio::time::interval(RENEW);
-	renew.tick().await;
 	let attempt = loop {
-		tokio::select! {
-			attempt = &mut running => break attempt,
-			_ = renew.tick() => {
+		match tokio::time::timeout(RENEW, &mut running).await {
+			Ok(attempt) => break attempt,
+			Err(_) => {
 				let renewed = store
 					.pool
-					.atomic(&MAINTENANCE, async |tx| extraction_records::renew(tx, &mut claimed, lease).await)
+					.atomic(&MAINTENANCE, async |tx| {
+						extraction_records::renew(tx, &mut claimed, lease).await
+					})
 					.await?;
 				if !renewed {
 					// Another worker took it over; its result counts.
@@ -440,10 +440,7 @@ pub(crate) async fn run(
 				}
 			}
 		}
-		tokio::select! {
-			_ = stopping.changed() => {},
-			_ = tokio::time::sleep(Duration::from_secs(2)) => {},
-		}
+		let _ = tokio::time::timeout(Duration::from_secs(2), stopping.changed()).await;
 	}
 	Ok(())
 }
