@@ -5788,17 +5788,45 @@ fn told_tasks(run: &Run) -> std::collections::BTreeSet<Uuid> {
 		.collect()
 }
 
+/// What [`record_final_turn`] found for a Run that ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum FinalTurn {
+	/// The history holds the final reply, exactly once.
+	Recorded,
+	/// No model wrote a final reply: an External Agent seat or a Duty script
+	/// ended the Run.
+	NoModel,
+	/// The Run ends without a saved final response, so its history misses one.
+	Missing,
+}
+
 /// Replay the original response after a Card Writer reloads the worker's
-/// checkpoint. The Completion Message may include additional outcome text.
-pub fn record_final_turn(run: &mut Run) -> Result<()> {
-	if let Ok(tool) = run.state.tool()
-		&& tool.finalizing
-		&& tool.response.tool_calls.is_empty()
-	{
-		let text = tool.response.text.clone();
-		record_model_turn(run, &text, &[])?;
+/// checkpoint. The Run is then in Settle Wait, and that wait keeps the response.
+/// The Completion Message may include additional outcome text.
+pub fn record_final_turn(run: &mut Run) -> Result<FinalTurn> {
+	if run.context.is_external_agent_seat() {
+		return Ok(FinalTurn::NoModel);
 	}
-	Ok(())
+	let Some(tool) = run.state.ending_tool() else {
+		return Ok(FinalTurn::Missing);
+	};
+	if duty_script::script_response(&tool.response) {
+		return Ok(FinalTurn::NoModel);
+	}
+	if !tool.finalizing || !tool.response.tool_calls.is_empty() {
+		return Ok(FinalTurn::Missing);
+	}
+	let text = tool.response.text.clone();
+	record_model_turn(run, &text, &[])?;
+	Ok(FinalTurn::Recorded)
+}
+
+/// The response a Model Turn is opened from.
+fn answering(run: &mut Run) -> Result<&mut ToolCallState> {
+	run.state
+		.ending_tool_mut()
+		.ok_or_else(|| Error::Invalid("a Model Turn needs a saved response".into()))
 }
 
 /// Open the Model Turn of a response, with the text it may keep and its
@@ -5808,9 +5836,10 @@ fn record_model_turn(
 	text: &str,
 	calls: &[aidash_domain::provider::ToolCall],
 ) -> Result<()> {
-	let provider_activity = run.state.tool()?.response.provider_activity.clone();
-	let reasoning = run.state.tool()?.response.reasoning.clone();
-	let epoch = run.state.tool()?.response_epoch;
+	let pending = answering(run)?;
+	let provider_activity = pending.response.provider_activity.clone();
+	let reasoning = pending.response.reasoning.clone();
+	let epoch = pending.response_epoch;
 	let recorded = run.context.history.iter().rposition(
 		|entry| matches!(entry.event, ContextEvent::Assistant { epoch: recorded, .. } if recorded == epoch),
 	);
@@ -5835,7 +5864,7 @@ fn record_model_turn(
 			&& kept.is_empty()
 		{
 			text.clone_into(kept);
-			let pending = run.state.tool_mut()?;
+			let pending = answering(run)?;
 			pending.request_tokens = pending.request_tokens.saturating_add(growth);
 		}
 		return Ok(());
@@ -5849,7 +5878,7 @@ fn record_model_turn(
 	};
 	let growth = context::tool_event_growth(&run.context, &event);
 	run.context.push(event);
-	let pending = run.state.tool_mut()?;
+	let pending = answering(run)?;
 	pending.request_tokens = pending.request_tokens.saturating_add(growth);
 	Ok(())
 }
