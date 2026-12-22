@@ -1877,6 +1877,13 @@ async fn dispatch_queue_batch_at(
 	};
 	state.persist_in(&mut **access.tx, stream_subnode).await?;
 	taint::refresh_holds(access, f, state, queue_name).await?;
+	let gate = pilot::GateAt {
+		root_thread_id: stream_subnode,
+		queue_name: queue_name.to_owned(),
+		now,
+	};
+	let consumer = pilot::reader::ConsumerRunReader::new(f);
+	pilot::recheck_proof_in(access, f, state, &gate, &consumer).await?;
 	// Ask the Budgets only when an item could start: the gate reads every
 	// covering Budget.
 	let wants_items = state

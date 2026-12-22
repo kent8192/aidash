@@ -297,6 +297,28 @@ impl PilotCard {
 		.unwrap()
 	}
 
+	/// What the dispatcher asks in the transaction that starts items.
+	async fn recheck(&self, reader: &dyn ConsumerReader) {
+		let mut access = Access::begin(&self.env.store, &self.env.alice)
+			.await
+			.unwrap();
+		let result = async {
+			assert!(teams::lock_open_root(&mut access, self.thread).await?);
+			let mut state = read(access.tx.native_mut(), self.thread).await;
+			recheck_proof_in(
+				&mut access,
+				&self.federation,
+				&mut state,
+				&self.at(Utc::now()),
+				reader,
+			)
+			.await?;
+			persist_state_in_tx(&mut **access.tx, self.thread, &mut state).await
+		}
+		.await;
+		access.finish(result).await.unwrap();
+	}
+
 	/// The production reader, with the access of the subject the consumer Run
 	/// acts for.
 	fn reader(&self) -> ConsumerRunReader<'_> {
@@ -738,6 +760,16 @@ impl ConsumerReader for Scripted<'_> {
 			meet.wait().await;
 		}
 		if let Some(card) = self.waives {
+			// The deadline passes while the consumer reads, and a person answers.
+			let late = card.at(Utc::now() + Duration::seconds(901));
+			advance(
+				&card.federation,
+				Host::Subject(&card.env.alice),
+				&late,
+				self,
+			)
+			.await
+			.unwrap();
 			waive(card, card.gate().await.epoch().unwrap())
 				.await
 				.unwrap();
@@ -759,8 +791,13 @@ impl ConsumerReader for Scripted<'_> {
 		}
 	}
 
-	async fn may_read(&self, _sample: &Sample, _consumer: Uuid) -> bool {
-		self.may_read.load(Ordering::SeqCst)
+	async fn may_read_in(
+		&self,
+		_tx: &mut native::Transaction,
+		_sample: &Sample,
+		_consumer: Uuid,
+	) -> Result<bool> {
+		Ok(self.may_read.load(Ordering::SeqCst))
 	}
 }
 
@@ -995,7 +1032,8 @@ fn a_check_whose_reader_was_lost_is_taken_over_under_its_number(
 		let file = card.drive_file("out/a.txt", b"page a", b"page a").await;
 		card.finish(1, &[file]).await;
 		let host = Host::Subject(&card.env.alice);
-		let Next::Read(lost) = advance(&card.federation, host, &card.at(Utc::now()))
+		let reader = card.reader();
+		let Some(lost) = advance(&card.federation, host, &card.at(Utc::now()), &reader)
 			.await
 			.unwrap()
 		else {
@@ -1055,6 +1093,8 @@ fn a_waiver_during_the_read_wins_over_its_conclusion(#[from(database)] database:
 		let card = PilotCard::new(&database, "pilot-waive-race", 15).await;
 		let file = card.drive_file("out/a.txt", b"page a", b"page a").await;
 		card.finish(1, &[file]).await;
+		card.step(Utc::now(), &scripted(Answer::NotPermittedYet))
+			.await;
 		let reader = Scripted {
 			waives: Some(&card),
 			..scripted(Answer::Changed)
@@ -1076,8 +1116,16 @@ fn a_waiver_during_the_read_wins_over_its_conclusion(#[from(database)] database:
 fn a_waiver_needs_the_gate_state_the_person_saw(#[from(database)] database: DatabaseFuture) {
 	on_deep_stack(database, |database| async move {
 		let card = PilotCard::new(&database, "pilot-waive", 15).await;
+		let file = card.drive_file("out/a.txt", b"page a", b"page a").await;
+		card.finish(1, &[file]).await;
+		let (start, reader) = (Utc::now(), scripted(Answer::NotPermittedYet));
+		card.step(start, &reader).await;
+		let sampling = card.gate().await.epoch().unwrap();
+		let early = waive(&card, sampling).await;
+		assert!(matches!(early, Err(Error::Conflict(_))), "{early:?}");
+		card.step(start + Duration::seconds(901), &reader).await;
 		let epoch = card.gate().await.epoch().unwrap();
-		let stale = waive(&card, epoch + 1).await;
+		let stale = waive(&card, sampling).await;
 		assert!(matches!(stale, Err(Error::Conflict(_))), "{stale:?}");
 		assert!(!card.admitted(2).await);
 		// Of two persons who saw the same gate, one decides.
@@ -1129,8 +1177,56 @@ fn a_consumer_that_lost_its_access_ends_the_proof(#[from(database)] database: Da
 			PilotVerificationStepResult::Verified { .. }
 		));
 		reader.may_read.store(false, Ordering::SeqCst);
-		card.step(Utc::now(), &reader).await;
+		card.recheck(&reader).await;
 		assert!(!card.admitted(2).await);
+		// The consumer's read cannot prove the sample again without the access.
+		assert!(matches!(
+			card.step(Utc::now(), &reader).await,
+			PilotVerificationStepResult::Unverifiable {
+				reason: UnverifiableReason::PermissionPending,
+				..
+			}
+		));
+		assert_eq!(granted(&card.gate_events().await), 1);
+		reader.may_read.store(true, Ordering::SeqCst);
+		card.step(Utc::now(), &reader).await;
+		assert!(card.admitted(2).await);
+	});
+}
+
+/// A Drive file stays readable, but nothing starts on a result that a confirmed
+/// taint reached.
+#[rstest]
+fn a_taint_of_the_sample_ends_the_proof_before_the_bulk_starts(
+	#[from(database)] database: DatabaseFuture,
+) {
+	on_deep_stack(database, |database| async move {
+		let card = PilotCard::new(&database, "pilot-tainted", 15).await;
+		let file = card.drive_file("out/a.txt", b"page a", b"page a").await;
+		let ids = card.finish(1, std::slice::from_ref(&file)).await;
+		assert!(matches!(
+			card.step(Utc::now(), &card.reader()).await,
+			PilotVerificationStepResult::Verified { .. }
+		));
+		assert!(card.admitted(3).await);
+		let mut tx = card.env.begin().await;
+		lineage::record_digest_mismatch_taint_in(
+			tx.as_mut(),
+			&card.env.tenant,
+			card.root_task,
+			Uuid::new_v4(),
+			ids[0],
+			Sha256Digest::parse(file.digest.as_deref().unwrap()).unwrap(),
+			Sha256Digest::parse(&"c".repeat(64)).unwrap(),
+			&NonEmptyReason::parse("The file changed").unwrap(),
+			Utc::now(),
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		card.recheck(&card.reader()).await;
+		assert!(!card.admitted(3).await);
+		assert_eq!(card.gate().await.sample_item(), Some(item(2).as_str()));
 	});
 }
 

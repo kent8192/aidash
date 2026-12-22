@@ -33,7 +33,7 @@ pub struct QueueConditions {
 /// Live state of an activated gate. `delivery` is the sample's current
 /// delivered result, or `None` when there is none that may count as proof.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ActiveGateInput<'a> {
+pub(in crate::settlement) struct ActiveGateInput<'a> {
 	pub config: PilotGateConfig,
 	pub endpoints: &'a PilotEndpoints,
 	pub config_generation: u64,
@@ -42,7 +42,7 @@ pub struct ActiveGateInput<'a> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct QueueAdmissionInput<'a> {
+pub(in crate::settlement) struct QueueAdmissionInput<'a> {
 	pub queue: &'a QueueId,
 	pub item_id: &'a str,
 	pub role: DispatchRole,
@@ -76,7 +76,8 @@ pub enum PilotClearanceBasis {
 /// Live clearance for one dispatch, bound to the queue, item, configuration
 /// generation and cumulative scale it was decided for. Never persisted.
 ///
-/// Only [`evaluate_queue_admission`] returns one:
+/// Only [`super::PilotGate::admission`] returns one, and what it is decided from
+/// stays inside this crate:
 ///
 /// ```compile_fail
 /// use aidash_domain::settlement::{PilotClearance, PilotClearanceBasis};
@@ -87,6 +88,10 @@ pub enum PilotClearanceBasis {
 /// use aidash_domain::settlement::PilotClearance;
 /// fn wire<T: serde::de::DeserializeOwned>() {}
 /// wire::<PilotClearance>();
+/// ```
+///
+/// ```compile_fail
+/// use aidash_domain::settlement::evaluate_queue_admission;
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PilotClearance {
@@ -189,7 +194,7 @@ fn proves(
 ///
 /// A Breaker Hold comes first and stops the pilot sample too. Passing time only
 /// ever turns a hold into an Intervention, never into an admission.
-pub fn evaluate_queue_admission(
+pub(in crate::settlement) fn evaluate_queue_admission(
 	input: &QueueAdmissionInput<'_>,
 	now: DateTime<Utc>,
 ) -> QueueAdmissionDecision {

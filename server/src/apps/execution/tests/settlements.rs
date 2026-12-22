@@ -460,16 +460,17 @@ fn boundary_failure_disclosure_and_forbidden_http_body_preserve_adr_0120() {
 	);
 	assert_eq!(mapped.public_code(), "authority.denied");
 
-	// External/model tier exposes only public_code + retry_class.
-	let ext = mapped.disclose_external_or_model();
-	assert_eq!(ext.public_code, "authority.denied");
-	assert!(ext.same_node_failure.is_none());
+	// The external and model tier is the public code alone.
+	assert_eq!(
+		json!(mapped.disclose_external_or_model()),
+		json!({"public_code": "authority.denied"})
+	);
 
 	// Same-node without reveal_authority_reason still hides ForbiddenReason.
 	let redacted =
 		mapped.disclose_same_node_authorized(Some(Uuid::nil()), Some("hidden".into()), false);
-	assert!(redacted.same_node_failure.is_none());
-	assert!(redacted.scoped_detail.is_none());
+	assert!(redacted.same_node_failure().is_none());
+	assert!(redacted.scoped_detail().is_none());
 
 	// Outward HTTP body stays identical ("forbidden") per ADR 0120.
 	let server_err: crate::Error = app_err.into();

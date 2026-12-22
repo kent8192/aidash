@@ -451,14 +451,10 @@ impl BoundaryFailure {
 		}
 	}
 
-	/// Build the three-tier disclosure projection for a specific audience.
-	pub fn disclose_external_or_model(&self) -> FailureDisclosure {
-		FailureDisclosure {
+	/// All that another Node, a list view or a model may learn of this failure.
+	pub fn disclose_external_or_model(&self) -> PublicFailure {
+		PublicFailure {
 			public_code: self.public_code().to_owned(),
-			retry_class: self.retry_class(),
-			same_node_failure: None,
-			scoped_detail: None,
-			subject_thread_id: None,
 		}
 	}
 
@@ -490,11 +486,52 @@ impl BoundaryFailure {
 	}
 }
 
-/// Three-tier disclosure view of a [`BoundaryFailure`].
+/// The outermost disclosure tier: the fixed public code and nothing else, not
+/// even how the failure may be retried.
 ///
-/// Only the `disclose_*` functions build one, and deserialization checks the
-/// same rules, so a view can neither carry detail its tier hides nor name a
-/// code its failure does not have:
+/// ```compile_fail
+/// use aidash_domain::settlement::PublicFailure;
+/// let _ = PublicFailure { public_code: "authority.denied".into() };
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "PublicFailureWire")]
+pub struct PublicFailure {
+	public_code: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PublicFailureWire {
+	public_code: String,
+}
+
+impl TryFrom<PublicFailureWire> for PublicFailure {
+	type Error = Error;
+
+	fn try_from(wire: PublicFailureWire) -> Result<Self> {
+		if !is_public_code(&wire.public_code) {
+			return Err(Error::Invalid(
+				"Failure disclosure requires a fixed public code".into(),
+			));
+		}
+		Ok(Self {
+			public_code: wire.public_code,
+		})
+	}
+}
+
+impl PublicFailure {
+	pub fn public_code(&self) -> &str {
+		&self.public_code
+	}
+}
+
+/// What an authorized requester or the Conductor on the same Node may learn of a
+/// [`BoundaryFailure`]. Everyone else gets a [`PublicFailure`].
+///
+/// Only [`BoundaryFailure::disclose_same_node_authorized`] builds one, and
+/// deserialization checks the same rules, so a view can neither carry detail it
+/// must hide nor name a code or a retry class its failure does not have:
 ///
 /// ```compile_fail
 /// use aidash_domain::settlement::FailureDisclosure;
@@ -540,22 +577,19 @@ impl TryFrom<FailureDisclosureWire> for FailureDisclosure {
 					));
 				}
 			}
+			// Only a denial hides which failure it was, so the code and the class
+			// of a view that names none are fixed as well.
 			None => {
-				if !is_public_code(&wire.public_code) {
+				if wire.public_code != AUTHORITY_DENIED
+					|| wire.retry_class != RetryClass::RequiresHuman
+				{
 					return Err(Error::Invalid(
-						"Failure disclosure requires a fixed public code".into(),
+						"Failure disclosure must name the failure it describes".into(),
 					));
 				}
 				if wire.scoped_detail.is_some() {
 					return Err(Error::Invalid(
 						"Failure disclosure carries detail its tier hides".into(),
-					));
-				}
-				if wire.public_code == AUTHORITY_DENIED
-					&& wire.retry_class != RetryClass::RequiresHuman
-				{
-					return Err(Error::Invalid(
-						"A denied authority always requires a person".into(),
 					));
 				}
 			}

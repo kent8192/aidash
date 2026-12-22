@@ -326,20 +326,16 @@ pub async fn work_queue_evaluation_pass(
 	conductor::work_queues::evaluation_pass_at(f, now).await
 }
 
-/// Waive an activated Pilot Gate, so scaling and Breaker E2E fixtures with more
-/// than ten items can exercise bulk concurrency.
+/// Put the threshold of an activated Pilot Gate out of reach, so scaling and
+/// Breaker E2E fixtures with more than ten items can exercise bulk concurrency.
+/// It is no waiver: that needs an Intervention.
 #[doc(hidden)]
-pub async fn waive_pilot_gate_for_test(
+pub async fn raise_pilot_threshold_for_test(
 	f: &Federation,
 	root_thread_id: Uuid,
 	queue_name: &str,
-	reason: &str,
 ) -> Result<()> {
-	use aidash_domain::settlement::{
-		GateOperator, GateOperatorKind, NonEmptyReason, PilotExit, PilotGate, PilotGateInput,
-		QueueId,
-	};
-	let reason = NonEmptyReason::parse(reason)?;
+	use aidash_domain::settlement::{PilotGate, PilotGateConfig, PilotGateInput, QueueId};
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme")?;
 	let mut tx = f.store.pool.begin(&scope).await?;
 	let mut saved = conductor::journal::read(&mut *tx, root_thread_id)
@@ -356,25 +352,35 @@ pub async fn waive_pilot_gate_for_test(
 		.get(queue_name)
 		.ok_or_else(|| Error::NotFound("Work Queue not found".into()))?
 		.state;
-	// Without an activated gate there is nothing to waive.
-	let Some(epoch) = state.pilot_gate.as_ref().and_then(PilotGate::epoch) else {
+	// Without an activated gate every item may start.
+	let Some((expected_generation, config, endpoints)) =
+		state.pilot_gate.as_ref().and_then(|gate| {
+			Some((
+				gate.config_generation()?,
+				gate.config()?,
+				gate.endpoints()?.clone(),
+			))
+		})
+	else {
 		return Ok(());
 	};
 	let events = state
 		.decide_pilot(
 			&gate,
-			&PilotGateInput::Operator {
-				epoch,
-				operator: GateOperator {
-					kind: GateOperatorKind::Conductor,
-					subject: "test-fixture".into(),
-					authority_current: true,
+			&PilotGateInput::Reconfigure {
+				expected_generation,
+				config: PilotGateConfig {
+					bulk_threshold: u32::MAX,
+					..config
 				},
-				exit: PilotExit::Waive { reason },
+				endpoints,
 			},
 			chrono::Utc::now(),
 		)
 		.map_err(|refusal| Error::Conflict(refusal.to_string()))?;
+	if events.is_empty() {
+		return Ok(());
+	}
 	saved
 		.change(
 			&mut *tx,
@@ -383,7 +389,7 @@ pub async fn waive_pilot_gate_for_test(
 				gate,
 				events,
 			},
-			format!("pilot-waive-test:{queue_name}:e{epoch}"),
+			format!("pilot-threshold-test:{queue_name}:{expected_generation}"),
 		)
 		.await?;
 	tx.commit().await?;

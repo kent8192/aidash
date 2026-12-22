@@ -981,6 +981,21 @@ impl LineageGraph {
 				.any(|record| self.reaches(record.taint_id, id))
 	}
 
+	/// Whether a confirmed taint reaches `result` that nobody accepted when they
+	/// let `worker`, who made it, start.
+	pub fn has_unaccepted_taint(&self, result: DeliverableId, worker: &str) -> bool {
+		let accepted = |taint: TaintId| {
+			self.waivers.iter().any(|waiver| {
+				waiver.taint_id == taint
+					&& waiver.operation == WaiverOperation::Dispatch
+					&& matches!(&waiver.target, TaintTarget::Task { task_id } if task_id == worker)
+			})
+		};
+		self.taints
+			.keys()
+			.any(|taint| self.reaches(*taint, result) && !accepted(*taint))
+	}
+
 	/// What `attempt` produced, in generation order.
 	pub fn produced_by(&self, attempt: AttemptId) -> Vec<&ProducedDeliverable> {
 		let mut made: Vec<_> = self

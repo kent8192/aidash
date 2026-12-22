@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+	pilot::{ActiveGateInput, QueueAdmissionInput, evaluate_queue_admission},
+	*,
+};
 use crate::{entities::TaskStatus, topology::work_queue::QueueItemStatus};
 use chrono::{Duration, Utc};
 use proptest::prelude::*;
@@ -794,8 +797,24 @@ fn stored_payloads_cannot_bypass_the_constructors() {
 	assert_wire_refuses(&failure.disclose_external_or_model(), |payload| {
 		payload["public_code"] = json!("The fold of a.csv failed");
 	});
-	let denied = BoundaryFailure::Authority(ForbiddenReason::ReadRecheckFailed);
-	assert_wire_refuses(&denied.disclose_external_or_model(), |payload| {
+	// The outermost tier is the code alone.
+	assert_eq!(
+		json!(failure.disclose_external_or_model()),
+		json!({"public_code": "fold.conflict"})
+	);
+	assert_wire_refuses(&failure.disclose_external_or_model(), |payload| {
+		payload["retry_class"] = json!(RetryClass::SameGoalEligible);
+	});
+	let denied = BoundaryFailure::Authority(ForbiddenReason::ReadRecheckFailed)
+		.disclose_same_node_authorized(None, None, false);
+	assert_wire_refuses(&denied, |payload| {
+		payload["retry_class"] = json!(RetryClass::SameGoalEligible);
+	});
+	// Without the failure itself only a denial is a valid view.
+	assert_wire_refuses(&denied, |payload| {
+		payload["public_code"] = json!("runner.new_code");
+	});
+	assert_wire_refuses(&detailed, |payload| {
 		payload["retry_class"] = json!(RetryClass::SameGoalEligible);
 	});
 }

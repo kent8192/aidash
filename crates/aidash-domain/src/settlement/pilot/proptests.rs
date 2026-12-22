@@ -27,10 +27,10 @@ mod reference;
 mod view;
 mod world;
 
+use super::{ActiveGateInput, QueueAdmissionInput, evaluate_queue_admission};
 use crate::settlement::{
-	ActiveGateInput, ConsumerReceipt, DispatchRole, GateOperatorKind, PilotGateConfig,
-	PilotInterventionReason, PilotVerificationOutcome, QueueAdmissionDecision, QueueAdmissionInput,
-	QueueConditions, evaluate_queue_admission,
+	ConsumerReceipt, DispatchRole, GateOperatorKind, PilotGateConfig, PilotInterventionReason,
+	PilotVerificationOutcome, QueueAdmissionDecision, QueueConditions,
 };
 use proptest::{prelude::*, strategy::Union, test_runner::Config};
 use proptest_state_machine::{ReferenceStateMachine, StateMachineTest, prop_state_machine};
@@ -458,6 +458,62 @@ fn alternating_findings_keep_the_first_deadline() {
 		rig.view().items[5].verdict,
 		Verdict::Operator(PilotInterventionReason::UnverifiableDeadlineExceeded)
 	);
+}
+
+/// A replacement that is still at work when the first deadline passes does not
+/// put it off, and its late end finds the round over.
+#[test]
+fn a_running_replacement_does_not_outlive_the_first_deadline() {
+	let mut rig = started(
+		Setup {
+			max_repairs: 3,
+			..SMALL
+		},
+		&[6],
+	);
+	rig.read_sample();
+	rig.accept([
+		conclude(Finding::Unverifiable),
+		Step::StartCheck { side: 0 },
+		conclude(Finding::Missing),
+	]);
+	let replacement = rig.view().sample.expect("a second sample");
+	rig.accept([dispatch(replacement), Step::Advance { secs: DEADLINE }]);
+	let overdue = Verdict::Operator(PilotInterventionReason::UnverifiableDeadlineExceeded);
+	assert_eq!(rig.view().sample, None);
+	assert_eq!(rig.view().items[5].verdict, overdue);
+	rig.accept([finish(replacement, End::Deliver)]);
+	assert_eq!(rig.view().items[5].verdict, overdue);
+	rig.accept([person(Exit::Retry)]);
+	assert_eq!(rig.view().window, None);
+}
+
+/// An operator leaves an Intervention, and nothing else: without one the pilot
+/// goes on, and a decision made before it opened is void.
+#[rstest]
+#[case(Exit::Retry)]
+#[case(Exit::Waive)]
+fn a_decision_needs_the_intervention_it_was_made_for(#[case] exit: Exit) {
+	let mut rig = started(SMALL, &[6]);
+	rig.refuse(person(exit));
+	rig.refuse(dispatch(1));
+	let before = rig.world.sides[0].gate.epoch().unwrap();
+	rig.accept([
+		dispatch(0),
+		finish(0, End::Fail),
+		dispatch(1),
+		finish(1, End::Fail),
+	]);
+	assert_eq!(rig.world.sides[0].gate.epoch(), Some(before + 1));
+	let stale = Step::Operate {
+		side: 0,
+		by: GateOperatorKind::Person,
+		authority: true,
+		fresh: false,
+		exit,
+	};
+	rig.refuse(stale);
+	rig.accept([person(exit)]);
 }
 
 /// The repair budget ends in an Intervention, and each exit leaves it.

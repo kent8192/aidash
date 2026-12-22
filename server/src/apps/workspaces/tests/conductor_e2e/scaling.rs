@@ -152,7 +152,7 @@ async fn open_queue_pinned(
 ) -> (Scenario, Shared) {
 	let (scenario, plan) = open_gated_queue(fixture, doc, limit, plan, conductor).await;
 	if !queue(&scenario).await["pilot"].is_null() {
-		waive_pilot(&scenario).await;
+		pass_pilot(&scenario).await;
 		work_queue_evaluation_pass(&scenario.runtime, Utc::now())
 			.await
 			.unwrap();
@@ -162,12 +162,9 @@ async fn open_queue_pinned(
 
 /// These tests are about the items after the pilot. A queue with ten items or
 /// fewer has none, and then this changes nothing.
-async fn waive_pilot(s: &Scenario) {
-	aidash_server::authorization::services::execution::testing::waive_pilot_gate_for_test(
-		&s.runtime,
-		s.thread,
-		QUEUE,
-		"The scaling fixtures exercise bulk concurrency",
+async fn pass_pilot(s: &Scenario) {
+	aidash_server::authorization::services::execution::testing::raise_pilot_threshold_for_test(
+		&s.runtime, s.thread, QUEUE,
 	)
 	.await
 	.unwrap();
@@ -1274,8 +1271,6 @@ async fn resume_as_person(s: &Scenario) -> (u16, Value) {
 		json!({}),
 	)
 	.await;
-	// A resume ends an earlier waiver: the reopened items are a new round.
-	waive_pilot(s).await;
 	// The server's evaluation loop starts the resumed items.
 	evaluate(s).await;
 	resumed
@@ -1297,7 +1292,6 @@ async fn resume_as_conductor(s: &Scenario, key: &str) -> Value {
 		)
 		.await
 		.unwrap();
-	waive_pilot(s).await;
 	evaluate(s).await;
 	result
 }

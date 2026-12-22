@@ -17,7 +17,8 @@ pub use failure::{
 	ApplicationFailureCode, BoundaryFailure, BudgetFailureCode, ContextFailureCode,
 	DatabaseFailureCode, DriveFailureCode, FailureDisclosure, FoldFailureCode, ForbiddenReason,
 	GoalJudgeFailureCode, IdentityServiceFailureCode, PlacementFailureCode, ProtocolBoundary,
-	ProviderFailureCode, RedactedCode, RetryClass, RunnerFailureCode, ToolFailureCode,
+	ProviderFailureCode, PublicFailure, RedactedCode, RetryClass, RunnerFailureCode,
+	ToolFailureCode,
 };
 pub use lineage::{
 	ConfirmedResult, ConsumedInput, ConsumptionSource, DeliverableBinding, DeliverableId,
@@ -26,13 +27,12 @@ pub use lineage::{
 	WaiverOperation,
 };
 pub use pilot::{
-	ActiveGateInput, AttemptEnd, CheckFinding, ConsumerReceipt, DispatchRole, GateOperator,
-	GateOperatorKind, GateRefusal, PilotBinding, PilotCheck, PilotClearance, PilotClearanceBasis,
-	PilotDelivery, PilotEndpoints, PilotExit, PilotGate, PilotGateConfig, PilotGateEvent,
-	PilotGateInput, PilotGateStatus, PilotGateView, PilotInterventionReason, PilotRoute,
-	PilotVerificationOutcome, QueueAdmissionDecision, QueueAdmissionInput, QueueConditions,
-	QueueId, SampleProgress, UnverifiableReason, UnverifiableWindow, VerificationAuthority,
-	evaluate_queue_admission,
+	AttemptEnd, CheckFinding, ConsumerReceipt, DispatchRole, GateOperator, GateOperatorKind,
+	GateRefusal, PilotBinding, PilotCheck, PilotClearance, PilotClearanceBasis, PilotDelivery,
+	PilotEndpoints, PilotExit, PilotGate, PilotGateConfig, PilotGateEvent, PilotGateInput,
+	PilotGateStatus, PilotGateView, PilotInterventionReason, PilotRoute, PilotVerificationOutcome,
+	QueueAdmissionDecision, QueueConditions, QueueId, SampleProgress, UnverifiableReason,
+	UnverifiableWindow, VerificationAuthority,
 };
 pub use record::{
 	AbandonedChildRecord, AdoptedVerdictRef, AttemptId, AuthorizedResume, CancelReason,
@@ -47,6 +47,6 @@ pub use reporting::{
 	SettledDisposition, SettledOutcomeCounts, SettlementFacts, StopReason, StoppedCardSummary,
 	ViewerProjectionScope, WorkItemRollupInput, WorkRollupSnapshot, build_rollup,
 	current_state_from_queue_item, current_state_from_task_and_settlement,
-	current_state_of_running_item, is_failed_settlement, settlement_failure_public_code,
-	summarize_queue_items,
+	current_state_of_running_item, is_failed_settlement, settlement_failure,
+	settlement_failure_public_code, summarize_queue_items,
 };

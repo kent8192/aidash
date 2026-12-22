@@ -2,7 +2,7 @@
 //! the App API / Reports of ADR 0247 and 0248 (#1868, #1902, ADR 0253).
 
 use super::{
-	failure::RetryClass,
+	failure::{BoundaryFailure, RetryClass},
 	record::{
 		ExternalEffectAcknowledgement, PreStartDisposition, QueueItemDisposition, RunDisposition,
 		SettlementId, SettlementOutcome, SettlementRecord,
@@ -209,6 +209,11 @@ pub fn is_failed_settlement(outcome: &SettlementOutcome) -> bool {
 /// Public failure code safe for cross-Node/list/report projections, matching
 /// the `failure_public_code` column stored on `execution_task_settlements`.
 pub fn settlement_failure_public_code(outcome: &SettlementOutcome) -> Option<&'static str> {
+	settlement_failure(outcome).map(BoundaryFailure::public_code)
+}
+
+/// The technical failure that ended `outcome`. A logical end has none.
+pub fn settlement_failure(outcome: &SettlementOutcome) -> Option<&BoundaryFailure> {
 	match outcome {
 		SettlementOutcome::RunAttempt {
 			disposition: RunDisposition::Failed { failure },
@@ -225,7 +230,7 @@ pub fn settlement_failure_public_code(outcome: &SettlementOutcome) -> Option<&'s
 		| SettlementOutcome::PreStartTermination {
 			disposition: PreStartDisposition::Failed { failure },
 			..
-		} => Some(failure.public_code()),
+		} => Some(failure),
 		SettlementOutcome::RunAttempt {
 			disposition:
 				RunDisposition::Completed { .. }

@@ -22,8 +22,12 @@ mod proptests;
 mod receipt;
 
 pub use admission::{
-	ActiveGateInput, DispatchRole, PilotClearance, PilotClearanceBasis, QueueAdmissionDecision,
-	QueueAdmissionInput, QueueConditions, evaluate_queue_admission,
+	DispatchRole, PilotClearance, PilotClearanceBasis, QueueAdmissionDecision, QueueConditions,
+};
+// Only the gate answers for its queue: a waiver names no queue, so a caller that
+// could pass one in could open another queue with it.
+pub(in crate::settlement) use admission::{
+	ActiveGateInput, QueueAdmissionInput, evaluate_queue_admission,
 };
 pub use receipt::{
 	ConsumerReceipt, PilotBinding, PilotDelivery, PilotEndpoints, PilotRoute, QueueId,
@@ -441,8 +445,8 @@ struct ActiveGate {
 	config: PilotGateConfig,
 	endpoints: PilotEndpoints,
 	config_generation: u64,
-	/// Raised whenever a clearance ends or an operator decides, so a repeated
-	/// old decision cannot act on what came after it.
+	/// Raised whenever a clearance ends, an Intervention opens or an operator
+	/// decides, so a decision made before that cannot act on what came after it.
 	epoch: u64,
 	sample: Option<PilotSample>,
 	check_sequence: u64,
@@ -695,7 +699,7 @@ impl PilotGate {
 	/// else happens. A time that has passed needs no second one.
 	pub fn next_deadline(&self) -> Option<DateTime<Utc>> {
 		let active = self.active.as_ref()?;
-		if self.closed || active.intervention.is_some() || active.recheck.is_none() {
+		if self.closed || active.intervention.is_some() {
 			return None;
 		}
 		active.window.map(|window| window.deadline_at)
@@ -953,7 +957,7 @@ impl PilotGate {
 					return Err(GateRefusal::Stale);
 				}
 				vec![match exit {
-					PilotExit::Retry if active.intervention.is_none() => {
+					PilotExit::Retry | PilotExit::Waive { .. } if active.intervention.is_none() => {
 						return Err(GateRefusal::NoIntervention);
 					}
 					PilotExit::Retry => PilotGateEvent::RetryGranted,
@@ -1246,6 +1250,7 @@ impl PilotGate {
 				let active = self.active_mut()?;
 				active.release_sample();
 				active.intervention = Some(*reason);
+				active.epoch += 1;
 			}
 			PilotGateEvent::WaiverGranted { waived_by, reason } => {
 				let active = self.active_mut()?;
@@ -1313,11 +1318,11 @@ impl Step {
 			None => PilotGateEvent::SampleDesignated {
 				item_id: next.clone(),
 			},
-			Some(_) if active.recheck.is_some() && deadline_passed => {
-				PilotGateEvent::InterventionRaised {
-					reason: PilotInterventionReason::UnverifiableDeadlineExceeded,
-				}
-			}
+			// The first deadline holds for every sample of the round, so a later
+			// one that still runs does not put it off.
+			Some(_) if deadline_passed => PilotGateEvent::InterventionRaised {
+				reason: PilotInterventionReason::UnverifiableDeadlineExceeded,
+			},
 			Some(_) => return,
 		};
 		self.emit(event);

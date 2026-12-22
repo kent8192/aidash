@@ -142,6 +142,8 @@ impl Delivery {
 
 	/// Bind a verified [`crate::settlement::ConsumerReceipt`] directly to this
 	/// individual Delivery without waiting for sibling items or a wave manifest.
+	/// It proves the bytes, not the recipient's decision about them, so evidence
+	/// an acceptance still waits for stays open.
 	pub fn bind_consumer_receipt(
 		&mut self,
 		queue: &str,
@@ -160,8 +162,6 @@ impl Delivery {
 		}
 		let deliverable_id = receipt.deliverable_id();
 		self.consumer_receipt = Some(receipt);
-		self.verified_at_acceptance = true;
-		self.waiting_for_evidence = false;
 		Ok(crate::settlement::DeliverableBinding::WorkQueueDelivery {
 			deliverable_id,
 			queue: queue.to_owned(),

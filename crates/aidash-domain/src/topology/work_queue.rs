@@ -2554,12 +2554,17 @@ mod tests {
 				.is_err(),
 			"a receipt proves only the item it was given for"
 		);
+		delivery.waiting_for_evidence = true;
 		assert!(matches!(
 			delivery
 				.bind_consumer_receipt("bulk-ocr", "item-0001", *receipt)
 				.unwrap(),
 			DeliverableBinding::WorkQueueDelivery { .. }
 		));
+		assert!(
+			delivery.waiting_for_evidence && !delivery.verified_at_acceptance,
+			"a read proves the bytes, not the replies an acceptance waits for"
+		);
 		assert!(matches!(
 			delivery.consumer_verified_binding(),
 			Some(DeliverableBinding::ConsumerVerified { .. })
@@ -2591,15 +2596,32 @@ mod tests {
 		assert!(q.is_pilot_item("w3-1"));
 		assert_eq!(q.next_dispatch_batch(admit(t(2))), vec!["w3-1"]);
 
+		// Nobody can read the sample, so the deadline asks for an operator.
+		let attempt_id = start_attempt(&mut q, "w3-1", t(2));
+		end_attempt(&mut q, "w3-1", attempt_id, AttemptEnd::Succeeded, t(2));
+		conclude(
+			&mut q,
+			CheckFinding::Unverifiable {
+				reason: UnverifiableReason::PermissionPending,
+			},
+			t(2),
+		);
+		let late = q
+			.pilot_gate
+			.as_ref()
+			.and_then(PilotGate::next_deadline)
+			.unwrap();
+		pilot(&mut q, PilotGateInput::QueueChanged, late);
+
 		// A waiver holds for the current configuration only.
 		operator(
 			&mut q,
 			PilotExit::Waive {
 				reason: NonEmptyReason::parse("Operator approved pilot").unwrap(),
 			},
-			t(3),
+			late,
 		);
-		assert_eq!(q.next_dispatch_item(admit(t(3))).as_deref(), Some("w3-2"));
+		assert_eq!(q.next_dispatch_item(admit(late)).as_deref(), Some("w3-2"));
 		let expected_generation = q
 			.pilot_gate
 			.as_ref()
@@ -2612,11 +2634,11 @@ mod tests {
 				config: PilotGateConfig::default(),
 				endpoints: endpoints("tools-v2"),
 			},
-			t(4),
+			late,
 		);
 		assert!(q.is_pilot_item("w3-3"), "a new configuration samples again");
-		assert_eq!(q.pilot_admission("w3-4", t(4)), WAITS_FOR_PILOT);
-		assert_eq!(q.next_dispatch_batch(admit(t(4))), vec!["w3-3"]);
+		assert_eq!(q.pilot_admission("w3-4", late), WAITS_FOR_PILOT);
+		assert_eq!(q.next_dispatch_batch(admit(late)), vec!["w3-3"]);
 	}
 
 	#[test]

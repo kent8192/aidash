@@ -4,11 +4,12 @@
 //! consumer that may not see the result. Bytes are hashed while they stream,
 //! outside any transaction and never held whole.
 
+use super::super::recipient::Recipient;
 use super::{Access, Error, Federation, Result, Sample};
 use crate::{
 	apps::{
 		drives,
-		execution::models::task_pods::SpaceBaseVersion,
+		execution::models::{RunInput, task_pods::SpaceBaseVersion},
 		workspaces::{
 			models::ChannelAttachment,
 			repositories::{
@@ -62,8 +63,14 @@ pub(crate) enum PilotReadOutcome {
 #[async_trait::async_trait]
 pub(crate) trait ConsumerReader: Send + Sync {
 	async fn read(&self, sample: &Sample, consumer: Uuid) -> PilotReadOutcome;
-	/// Whether the consumer may still read the result, without reading bytes.
-	async fn may_read(&self, sample: &Sample, consumer: Uuid) -> bool;
+	/// Whether the consumer may read the result at this moment of the host's own
+	/// transaction. Asks the database only.
+	async fn may_read_in(
+		&self,
+		tx: &mut native::Transaction,
+		sample: &Sample,
+		consumer: Uuid,
+	) -> Result<bool>;
 }
 
 /// Whose access opens the read.
@@ -275,14 +282,46 @@ impl ConsumerReader for ConsumerRunReader<'_> {
 		}
 	}
 
-	async fn may_read(&self, sample: &Sample, consumer: Uuid) -> bool {
+	async fn may_read_in(
+		&self,
+		tx: &mut native::Transaction,
+		sample: &Sample,
+		consumer: Uuid,
+	) -> Result<bool> {
 		let files = sample.result.as_ref().map_or(&[][..], |r| &r.files);
 		let tenant = sample.check.route.queue.tenant();
-		// Only a refusal revokes. An outage says nothing about the authority.
-		!self
-			.locate(tenant, consumer, files)
-			.await
-			.is_err_and(|error| error.is_forbidden())
+		let run = RunInput::read_run(&mut **tx, consumer).await?;
+		let opened = match &self.authority {
+			Authority::Grant => Recipient::Proof(tx).bind(&self.f.store, &run).await,
+			#[cfg(test)]
+			Authority::Subject(subject) => {
+				let snapshot = crate::authorization::Authorization::load(tx, tenant).await?;
+				let node = self.f.store.deployment.as_str();
+				Ok(Some(Access::borrow(tx, node, None, subject, snapshot)))
+			}
+		};
+		let mut access = match opened {
+			Ok(Some(access)) => access,
+			Ok(None) => return Ok(false),
+			Err(error) if error.is_forbidden() => return Ok(false),
+			Err(error) => return Err(error),
+		};
+		let mut looked = Ok(());
+		for file in files {
+			looked = look_up(&mut access, tenant, run.thread_id, file)
+				.await
+				.map(|_| ());
+			if looked.is_err() {
+				break;
+			}
+		}
+		access.finish_borrow().await?;
+		match looked {
+			// What is gone says nothing about the authority.
+			Ok(()) | Err(Error::NotFound(_)) => Ok(true),
+			Err(error) if error.is_forbidden() => Ok(false),
+			Err(error) => Err(error),
+		}
 	}
 }
 

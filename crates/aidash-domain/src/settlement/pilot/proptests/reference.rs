@@ -289,7 +289,7 @@ impl Expected {
 			None
 		} else if no_pilot && gate.lost >= self.setup.max_repairs {
 			Some(PilotInterventionReason::RepairBudgetExhausted)
-		} else if late && (no_pilot || self.holds(gate.unreadable)) {
+		} else if late {
 			Some(PilotInterventionReason::UnverifiableDeadlineExceeded)
 		} else {
 			None
@@ -485,6 +485,9 @@ impl Expected {
 				self.queue.retry_failures();
 			}
 			Exit::Waive => {
+				if gate.stopped.is_none() {
+					return false;
+				}
 				gate.begin_round();
 				gate.waiver = Some((gate.generation, self.queue.reopenings));
 			}
