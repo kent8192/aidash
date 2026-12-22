@@ -2062,8 +2062,9 @@ def check_wait_resolvers(root):
 
 POLICY_VERSION = re.compile(r'"[a-z][a-z-]*@\d+"')
 RUST_ENUM = re.compile(r"((?:#\[[^\]]*\]\s*)*)pub enum (\w+)\s*\{(.*?)\n\}", re.S)
-# Versioned policies whose variants are not spelled `name@N`.
-POLICY_ENUMS = {"ExposurePolicy", "ProjectionFamily"}
+# Versioned policies whose variants are not spelled `name@N`. ProjectionVersion is
+# not one: admission records it on a Run, and no definition names it.
+POLICY_ENUMS = {"ExposurePolicy", "ProjectionFamily", "PromptCache"}
 POLICY_SELECT = re.compile(
     r'<NativeSelect\b[^>]*?\bname="(source_query|wire_api|cache_mode|prompt_cache|projection_version|harness_contract|exposure)"[^>]*?>',
     re.S,
@@ -2073,6 +2074,7 @@ AGENT_BINDINGS_RUST = "crates/aidash-domain/src/registry/bindings.rs"
 # Findings an open Issue removes, as {(file, finding): Issue}. An entry without
 # its finding fails, so the change that resolves the Issue deletes the entry.
 POLICY_EXCEPTIONS = {
+    ("crates/aidash-domain/src/projection.rs", "PromptCache implements Default"): 2133,
     (AGENT_BINDINGS_UI, "default tool skill_list"): 2137,
     (AGENT_BINDINGS_UI, "default tool skill_load"): 2137,
     (AGENT_BINDINGS_UI, "default tool skill_read"): 2137,
@@ -2087,7 +2089,7 @@ def _default_tools(root, name, declaration):
 
 def check_registry_policies(root):
     """New definitions take their policy versions from registration alone (ADR 0249)."""
-    errors, enums = [], set()
+    errors, enums, found = [], set(), set()
     for name in tracked(root, "crates/aidash-domain/src/*.rs"):
         source = _strip_comments((root / name).read_text())
         for attributes, enum, body in RUST_ENUM.findall(source):
@@ -2099,13 +2101,9 @@ def check_registry_policies(root):
                 or "#[default]" in body
                 or re.search(rf"impl\s+(?:\w+::)*Default\s+for\s+{enum}\b", source)
             ):
-                errors.append(
-                    f"{name}: {enum} is a versioned policy and must not implement Default; "
-                    "use from_omitted() for stored definitions and latest() for new ones"
-                )
+                found.add((name, f"{enum} implements Default"))
     errors += [f"POLICY_ENUMS names {enum}, which no longer exists" for enum in sorted(POLICY_ENUMS - enums)]
 
-    found = set()
     for name in tracked(root, "web/src/*.ts", "web/src/*.tsx"):
         source = _strip_comments((root / name).read_text())
         for tag in POLICY_SELECT.finditer(source):
@@ -2130,7 +2128,10 @@ def check_registry_policies(root):
             (AGENT_BINDINGS_UI, f"default tool {tool}") for tool in ui if tool.startswith(("workspace_", "skill_"))
         }
     errors += [
-        f"{name}: {finding}; leave the choice to registration (ADR 0249)"
+        f"{name}: {finding}; leave the choice to registration (ADR 0249). Rust callers say "
+        "from_omitted() for stored definitions and latest() for new ones"
+        if finding.endswith("implements Default")
+        else f"{name}: {finding}; leave the choice to registration (ADR 0249)"
         for name, finding in sorted(found - POLICY_EXCEPTIONS.keys())
     ]
     errors += [

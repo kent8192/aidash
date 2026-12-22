@@ -1660,7 +1660,7 @@ class WaitResolverTests(unittest.TestCase):
 class RegistryPolicyTests(unittest.TestCase):
     TOOLS = '"thread_observe",\n  "skill_list",\n  "skill_load",\n  "skill_read",\n'
     FILES = {
-        "crates/aidash-domain/src/policy.rs": """\
+        "crates/aidash-domain/src/projection.rs": """\
 #[derive(Debug, Clone)]
 pub enum QueryPolicy {
 \t#[serde(rename = "accepted-inputs-first@1")]
@@ -1673,6 +1673,11 @@ pub enum ProjectionFamily {
 #[derive(Debug)]
 pub enum ExposurePolicy {
 \tLegacy,
+}
+#[derive(Default)]
+pub enum PromptCache {
+\t#[default]
+\tOff,
 }
 /// Not a versioned policy.
 #[derive(Default)]
@@ -1706,18 +1711,19 @@ const first = query === "accepted-inputs-first@1";
         self.assertEqual(self.check(), [])
 
     def test_refuses_each_hardcoded_policy(self):
-        rust, fields = "crates/aidash-domain/src/policy.rs", "web/src/fields.tsx"
+        rust, fields = "crates/aidash-domain/src/projection.rs", "web/src/fields.tsx"
         ui, picker = static_checks.AGENT_BINDINGS_UI, "web/src/openrouter-model-picker.tsx"
         for path, old, new, message in (
-            (rust, "\tNative,", "\t#[default]\n\tNative,", "ProjectionFamily is a versioned policy"),
-            (rust, "#[derive(Debug, Clone)]", "#[derive(Debug, Default)]", "QueryPolicy is a versioned policy"),
-            (rust, "/// Not", "impl Default for ExposurePolicy {}\n/// Not", "ExposurePolicy is a versioned policy"),
+            (rust, "\tNative,", "\t#[default]\n\tNative,", "ProjectionFamily implements Default"),
+            (rust, "#[derive(Debug, Clone)]", "#[derive(Debug, Default)]", "QueryPolicy implements Default"),
+            (rust, "/// Not", "impl Default for ExposurePolicy {}\n/// Not", "ExposurePolicy implements Default"),
             (rust, "pub enum ExposurePolicy", "pub enum Exposure", "names ExposurePolicy, which no longer exists"),
             (fields, 'defaultValue=""', 'defaultValue="task-inputs@1"', 'source_query defaults to "task-inputs@1"'),
             (fields, "const first", 'const refresh = "revision-bound@1";\nconst first', 'hardcoded "revision-bound@1"'),
             (ui, '"thread_observe"', '"workspace_observe"', "default tool workspace_observe"),
             (ui, '"thread_observe",', "", "differs in ['thread_observe']"),
             (picker, '"chat"', '""', "delete its POLICY_EXCEPTIONS entry (#2138)"),
+            (rust, "#[derive(Default)]\npub enum PromptCache {\n\t#[default]", "pub enum PromptCache {", "entry (#2133)"),
         ):
             with self.subTest(message):
                 errors = self.check(path, old, new)
