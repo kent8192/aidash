@@ -31,6 +31,7 @@ pub(crate) struct Upstream {
 	pub(crate) headers: HeaderMap,
 	/// `None` marks the end of a complete body.
 	parts: mpsc::Receiver<Option<Bytes>>,
+	deadline: Instant,
 	/// Dropping the response ends the call.
 	_reader: IsolatedHandle<()>,
 }
@@ -64,8 +65,11 @@ impl Upstream {
 						}
 						while let Ok(Ok(part)) = timeout_at(deadline, response.chunk()).await {
 							let complete = part.is_none();
-							if sender.send(part).await.is_err() || complete {
-								return;
+							// A client that stopped reading keeps the channel
+							// full. It must not keep the call past its deadline.
+							match timeout_at(deadline, sender.send(part)).await {
+								Ok(Ok(())) if !complete => {}
+								_ => return,
 							}
 						}
 					})
@@ -77,12 +81,60 @@ impl Upstream {
 			status,
 			headers,
 			parts,
+			deadline,
 			_reader: reader,
 		}))
 	}
 
 	/// The next part of the body, or `None` after its last one.
 	pub(crate) async fn chunk(&mut self) -> Result<Option<Bytes>, Interrupted> {
-		self.parts.recv().await.ok_or(Interrupted)
+		match self.parts.recv().await {
+			// The part waited for a client that read it too late.
+			Some(Some(_)) if Instant::now() >= self.deadline => Err(Interrupted),
+			Some(part) => Ok(part),
+			None => Err(Interrupted),
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::time::Duration;
+
+	/// A client that keeps its connection but does not read fills the channel.
+	/// The call still ends at its deadline.
+	#[tokio::test]
+	async fn a_client_that_stops_reading_does_not_keep_the_call_past_its_deadline() {
+		// Arrange
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let address = listener.local_addr().unwrap();
+		let endless = axum::Router::new().fallback(|| async {
+			axum::body::Body::from_stream(futures_util::stream::repeat_with(|| {
+				Ok::<_, std::io::Error>(Bytes::from_static(b"part"))
+			}))
+		});
+		let server = tokio::spawn(async move { axum::serve(listener, endless).await });
+		let call = reqwest::Client::new().get(format!("http://{address}/"));
+		let deadline = Instant::now() + Duration::from_secs(2);
+		// Act
+		let mut upstream =
+			crate::broker_root(async |outside| Upstream::send(outside, call, deadline).await)
+				.await
+				.unwrap()
+				.unwrap();
+		assert!(upstream.chunk().await.unwrap().is_some());
+		// The sender is gone only when the task that made the call ended.
+		tokio::time::timeout(Duration::from_secs(10), async {
+			while !upstream.parts.is_closed() {
+				tokio::time::sleep(Duration::from_millis(20)).await;
+			}
+		})
+		.await
+		.expect("the call ends at its deadline");
+		// Assert
+		assert!(Instant::now() >= deadline);
+		assert!(upstream.chunk().await.is_err());
+		server.abort();
 	}
 }
