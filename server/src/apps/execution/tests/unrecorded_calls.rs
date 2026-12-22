@@ -209,6 +209,40 @@ async fn a_run_that_ends_in_its_own_save_leaves_its_calls_unrecorded(
 	assert_eq!(world.unrecorded().await, unrecorded(false));
 }
 
+/// What a Migration tells the successor: every change nobody learned the
+/// outcome of, also one that still waited for a person when the Run ended.
+#[rstest]
+#[case::recorded_nowhere("STARTED")]
+#[case::left_uncertain("UNCERTAIN")]
+#[tokio::test]
+async fn an_ended_run_names_the_changes_without_an_outcome(
+	#[future] database: DatabaseFixture,
+	run: Record,
+	#[case] status: &str,
+) {
+	let world = world(database.await, run).await;
+	sqlx::query("UPDATE invocations SET status = $2 WHERE run_id = $1")
+		.bind(world.id)
+		.bind(status)
+		.execute(world.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let named = async || {
+		let mut tx = world.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		crate::apps::execution::models::Invocation::without_outcome(&mut *tx, &[world.id])
+			.await
+			.unwrap()
+	};
+	world
+		.save(
+			RunState::Cancelled(TerminalState {}),
+			aidash_domain::run_state::RunEventKind::Cancelled,
+		)
+		.await;
+	// The replay-safe call is not listed.
+	assert_eq!(named().await, [(world.id, "workspace_write".to_owned())]);
+}
+
 #[rstest]
 #[tokio::test]
 async fn a_run_that_thinks_again_past_a_failed_call_leaves_its_calls_unrecorded(

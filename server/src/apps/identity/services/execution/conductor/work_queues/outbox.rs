@@ -93,7 +93,11 @@ pub(super) fn collect_pending_recipients(exec: &ItemExecution, referenced: &mut 
 		}
 	}
 	referenced.extend(exec.files.keys().cloned());
-	referenced.extend(exec.carried_texts.keys().cloned());
+	// An ended item starts no successor, so what a Migration carried for one
+	// keeps no seat.
+	if !exec.phase.is_terminal() {
+		referenced.extend(exec.carried_texts.keys().cloned());
+	}
 	for d in exec.deliveries.values() {
 		if !d.delivered() || d.waiting_for_evidence {
 			referenced.insert(d.recipient.clone());

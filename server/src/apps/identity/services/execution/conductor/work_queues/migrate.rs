@@ -130,14 +130,16 @@ pub(crate) async fn migrate_item(
 	if subnode.state != aidash_domain::subnodes::State::Active {
 		return Err(Error::Conflict("The Work Queue team has ended.".into()));
 	}
-	let attempt = state
+	let attempts = state
 		.state
 		.queues
 		.get(queue_name)
-		.and_then(|queue| queue.attempts.get(item_id))
-		.and_then(|attempts| attempts.get(&scope.attempt))
+		.and_then(|queue| queue.attempts.get(item_id));
+	let (attempts, attempt) = attempts
+		.and_then(|attempts| Some((attempts, attempts.get(&scope.attempt)?)))
 		.ok_or_else(|| Error::Conflict(format!("Item {item_id} has no current attempt.")))?;
 	hold_old_seats(&mut **access.tx, attempt).await?;
+	let warnings = unknown_outcomes(&mut **access.tx, attempts).await?;
 	let successor_attempt = scope.attempt + 1;
 	let criteria = balancing.effective_criteria(&row.spec).to_owned();
 	let doc_json = serde_json::to_string(&pinned_doc)?;
@@ -223,11 +225,20 @@ pub(crate) async fn migrate_item(
 			messages: successor_notice(revision, migration, successor_attempt, carried),
 		})
 		.collect();
-	let texts: Vec<(String, Vec<CarriedText>)> = seats
+	let carrying: Vec<String> = seats.keys().cloned().collect();
+	let mut texts: BTreeMap<String, Vec<CarriedText>> = seats
 		.into_iter()
-		.filter(|(_, carried)| !carried.texts.is_empty())
 		.map(|(seat, carried)| (seat, carried.texts))
 		.collect();
+	// Any seat of the item can repeat a lost change, also one that starts
+	// later, so each new Run of this attempt gets the warnings once.
+	for seat in &members {
+		texts
+			.entry(seat.clone())
+			.or_default()
+			.extend(warnings.iter().cloned());
+	}
+	texts.retain(|_, texts| !texts.is_empty());
 	{
 		let queue = state
 			.runtime
@@ -245,7 +256,9 @@ pub(crate) async fn migrate_item(
 					prog.carried_texts.entry(seat).or_default().extend(texts);
 				}
 				// The successor Runs never saw the files the old ones received.
-				requeue_delivered_files(prog);
+				for seat in &carrying {
+					requeue_seat_files(prog, seat);
+				}
 				push_progress_event(
 					prog,
 					"migrate",
@@ -313,17 +326,69 @@ async fn hold_old_seats(
 	for record in attempt.runs.values().filter(|record| record.is_live()) {
 		let run = RunInput::locked_run(&mut *tx, record.run).await?;
 		if !settled_for_move(&run.state, run.control, run.lease_owner.is_some()) {
-			let seat = attempt
-				.participants
-				.iter()
-				.find(|(_, seat)| seat.task == record.task)
-				.map_or("the item", |(name, _)| name.as_str());
+			let seat = seat_of(attempt, record.task).unwrap_or("the item");
 			return Err(Error::Refused(format!(
 				"Wait for {seat}'s active operation, question or stop to settle before migrating the item, or use continue_item."
 			)));
 		}
 	}
 	Ok(())
+}
+
+/// The warnings the item takes along about changes nobody learned the outcome
+/// of (ADR 0213). An ended Run's lost call is closed to replay and to
+/// reconciliation, and a new attempt or Run ID never justifies making it again.
+/// Every attempt counts, so a second Migration still names what the first did.
+async fn unknown_outcomes(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	attempts: &BTreeMap<u32, AttemptRecord>,
+) -> Result<Vec<CarriedText>> {
+	let runs: Vec<Uuid> = attempts
+		.values()
+		.flat_map(|attempt| attempt.runs.keys().copied())
+		.collect();
+	let calls = crate::apps::execution::models::Invocation::without_outcome(tx, &runs).await?;
+	Ok(outcome_warnings(attempts, &calls))
+}
+
+fn outcome_warnings(
+	attempts: &BTreeMap<u32, AttemptRecord>,
+	calls: &[(Uuid, String)],
+) -> Vec<CarriedText> {
+	let mut tools: BTreeMap<Uuid, BTreeSet<&str>> = BTreeMap::new();
+	for (run, tool) in calls {
+		tools.entry(*run).or_default().insert(tool);
+	}
+	tools
+		.into_iter()
+		.map(|(run, tools)| {
+			let seat = attempts
+				.values()
+				.find_map(|attempt| {
+					let task = attempt.runs.get(&run)?.task;
+					seat_of(attempt, task)
+				})
+				.unwrap_or("this item");
+			let tools = tools.into_iter().collect::<Vec<_>>().join(", ");
+			CarriedText {
+				id: format!("unrecorded:{run}"),
+				producer: None,
+				text: format!(
+					"An earlier Run of {seat} stopped before Aidash recorded the outcome of: {tools}. \
+					 The change may have happened, in full or in part. Do not make it again unless \
+					 you have checked that it did not happen; if you cannot check, say so in your result."
+				),
+			}
+		})
+		.collect()
+}
+
+fn seat_of(attempt: &AttemptRecord, task: Uuid) -> Option<&str> {
+	attempt
+		.participants
+		.iter()
+		.find(|(_, seat)| seat.task == task)
+		.map(|(name, _)| name.as_str())
 }
 
 /// Whether nothing a Run started can still act: it ended, or an active Run
@@ -502,6 +567,7 @@ mod tests {
 			Reply, RequestOrigin,
 		},
 		run_state::{ReadyState, ResumeState},
+		topology::journal::{AttemptParticipant, RunRecord},
 		topology::work_queue::execution::{
 			ItemParticipant, ItemParticipantKind, ItemParticipantStatus, ItemSource,
 		},
@@ -615,6 +681,53 @@ mod tests {
 			let notice = successor_notice(2, "m1", 2, &seats[seat]);
 			assert!(!notice.iter().any(|text| text.contains(quoted)));
 		}
+	}
+
+	#[test]
+	fn a_moved_item_takes_along_what_earlier_runs_may_have_changed() {
+		let (ended, quiet) = (Uuid::from_u128(1), Uuid::from_u128(2));
+		let mut first = AttemptRecord::new(1, Uuid::from_u128(0xa1));
+		for (name, run) in [("publisher", ended), ("reader", quiet)] {
+			let task = Uuid::from_u128(0x70 + run.as_u128());
+			first.participants.insert(
+				name.into(),
+				AttemptParticipant {
+					task,
+					run: Some(run),
+					status: ItemParticipantStatus::Failed,
+					wait_reason: None,
+					ended: true,
+					waiting_for_reply: false,
+				},
+			);
+			first.runs.insert(
+				run,
+				RunRecord {
+					run,
+					task,
+					ended_phase: Some(aidash_domain::RunPhase::Failed),
+				},
+			);
+		}
+		// A second Migration of the same item still names it.
+		let attempts = BTreeMap::from([
+			(1, first),
+			(2, AttemptRecord::new(2, Uuid::from_u128(0xa2))),
+		]);
+		let sent = (ended, "mcp.publish".to_owned());
+		let [warning]: [CarriedText; 1] = outcome_warnings(&attempts, &[sent.clone(), sent])
+			.try_into()
+			.unwrap();
+		assert_eq!(warning.producer, None);
+		assert_eq!(warning.id, format!("unrecorded:{ended}"));
+		assert!(
+			warning.text.contains("publisher")
+				&& warning.text.contains("mcp.publish.")
+				&& warning.text.contains("Do not make it again"),
+			"{}",
+			warning.text
+		);
+		assert!(outcome_warnings(&attempts, &[]).is_empty());
 	}
 
 	#[test]

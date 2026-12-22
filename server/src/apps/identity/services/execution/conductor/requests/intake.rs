@@ -39,7 +39,7 @@ pub(crate) struct Intake<'a> {
 }
 
 /// Why a request call is refused before the Card runs the contract.
-pub(crate) const INACTIVE: &str = "Conductor Requests are not active on this Card: its Conductor does not answer with request_reply, so conductor_ask and Topology Requests from inside a Work Queue item are unavailable.";
+pub(crate) const INACTIVE: &str = "Conductor Requests are not active on this Card: its Conductor does not answer with request_reply, so conductor_ask is unavailable. Send a topology_request with the reason instead.";
 
 fn text<'a>(input: &'a Value, field: &str) -> Result<&'a str> {
 	input
@@ -83,6 +83,22 @@ pub(crate) async fn participant_request(
 		"topology_request" => ConductorRequestKind::TopologyRequest,
 		_ => return Err(Error::Forbidden),
 	};
+	if kind == ConductorRequestKind::TopologyRequest
+		&& let Some(seat) = &item
+		&& contract(&f.store, &mut **access.tx, card).await?.is_none()
+	{
+		return relay_item_request(
+			access,
+			f,
+			state,
+			run,
+			who,
+			seat,
+			text(input, "reason")?,
+			key,
+		)
+		.await;
+	}
 	let change = (kind == ConductorRequestKind::TopologyRequest)
 		.then(|| input.get("task_plan").filter(|change| !change.is_null()))
 		.flatten();
@@ -107,8 +123,9 @@ pub(crate) async fn participant_request(
 		.await?
 		.ok_or_else(|| Error::Conflict("The Card is closed.".into()))?;
 	let Some(conductor) = contract(&f.store, &mut **access.tx, card).await? else {
-		// Before activation only the legacy Topology Request exists, and it
-		// never reaches this intake (ADR 0240 §8).
+		// Before activation only the plain Topology Request exists: an
+		// item's was relayed above, a member's never reaches this intake
+		// (ADR 0240 §8).
 		return Err(Error::Refused(INACTIVE.into()));
 	};
 	refuse_if_ending(&mut **access.tx, &conductor).await?;
@@ -287,6 +304,45 @@ pub(crate) async fn participant_request(
 	output["request_id"] = json!(id.to_string());
 	ToolOutcome::TeamAction(TeamActionOutcome::ConductorRequestOpened { request: id })
 		.write_receipt(&mut output);
+	Ok(output)
+}
+
+/// An item Participant's Topology Request on a Card without the request
+/// contract (a pinned older binding, or the capability is off). Nobody could
+/// answer a Conductor Request there, so the item keeps the plain message it
+/// always had: the Conductor reads it as the Run's own, and nothing stays open
+/// (ADR 0240 §8).
+#[allow(clippy::too_many_arguments)]
+async fn relay_item_request(
+	access: &mut Access,
+	f: &Federation,
+	state: &Saved,
+	run: &Run,
+	who: &str,
+	seat: &ItemSeat,
+	reason: &str,
+	key: &str,
+) -> Result<Value> {
+	if let Some(conductor) = state.runtime.conductor {
+		super::super::work_queues::relay_run_text(
+			&f.store,
+			access.tx.native_mut(),
+			conductor,
+			&format!(
+				"Topology Request from {who} in Work Queue {:?} item {:?}: {reason}",
+				seat.scope.queue, seat.scope.item
+			),
+			format!(
+				"{}wq-topo-req:{key}",
+				aidash_domain::run_input::TEAM_NOTICE_PREFIX
+			),
+			run.id,
+			state.cause(),
+		)
+		.await?;
+	}
+	let mut output = json!({"status": "requested"});
+	ToolOutcome::TeamAction(TeamActionOutcome::TopologyRequested).write_receipt(&mut output);
 	Ok(output)
 }
 

@@ -4,7 +4,7 @@ use crate::Result;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Model, QueryRow, execution::convert_values};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -55,6 +55,39 @@ impl Invocation {
 			.await?
 			.rows_affected
 			== 1)
+	}
+	/// The calls of `runs` whose change may have happened although nobody learned
+	/// its outcome: Uncertain and Unrecorded Calls of tools that are not
+	/// replay-safe. A `STARTED` call is not one: a parked Run's call either never
+	/// left or is a wait of the host's own.
+	pub(crate) async fn without_outcome(
+		tx: &mut dyn TransactionExecutor,
+		runs: &[Uuid],
+	) -> Result<Vec<(Uuid, String)>> {
+		if runs.is_empty() {
+			return Ok(Vec::new());
+		}
+		let (sql, values) = Query::select()
+			.column(Alias::new("run_id"))
+			.column(Alias::new("tool"))
+			.from(Alias::new(Self::table_name()))
+			.and_where(Expr::col("run_id").is_in(runs.iter().copied().map(Expr::value)))
+			.and_where(Expr::col("status").is_in(["UNCERTAIN", "UNRECORDED"]))
+			.and_where(Expr::col("replay_safe").eq(Expr::value(false)))
+			.order_by(Alias::new("created_at"), Order::Asc)
+			.order_by(Alias::new("idempotency_key"), Order::Asc)
+			.build(PostgresQueryBuilder);
+		tx.fetch_all(&sql, convert_values(values))
+			.await?
+			.into_iter()
+			.map(|row| {
+				let row = QueryRow::from_backend_row(row).data;
+				Ok((
+					serde_json::from_value(row["run_id"].clone())?,
+					serde_json::from_value(row["tool"].clone())?,
+				))
+			})
+			.collect()
 	}
 	/// Ends the `STARTED` calls of a Run that will never come back to them as Unrecorded
 	/// Calls (#1195): the Run ended, or `moved_on` past them to think again. Only a Run that

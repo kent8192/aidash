@@ -614,10 +614,11 @@ pub(super) fn record_progress_reply(
 	}
 }
 
-/// A Migration releases every seat but keeps its open Asks. Once the seat
-/// binds again, they are its new Task's: a Run that ends with one open waits
-/// for the reply instead of counting as finished.
-fn rebind_carried_asks(prog: &mut ItemExecutionProgress, name: &str, task: Uuid) {
+/// A Migration releases every seat but keeps its open Asks and the files it
+/// received. Once the seat binds again, both are its new Task's: a Run that
+/// ends with an Ask open waits for the reply instead of counting as finished,
+/// and it reads the files its predecessor read.
+fn rebind_carried_seat(prog: &mut ItemExecutionProgress, name: &str, task: Uuid) {
 	for ask in prog
 		.open_requests
 		.iter_mut()
@@ -625,6 +626,7 @@ fn rebind_carried_asks(prog: &mut ItemExecutionProgress, name: &str, task: Uuid)
 	{
 		ask.asker_task = task;
 	}
+	requeue_seat_files(prog, name);
 }
 
 pub(super) fn replace_progress_participant(
@@ -638,11 +640,7 @@ pub(super) fn replace_progress_participant(
 	}
 	prog.participant_start
 		.insert(name.into(), prog.next_seq + 1);
-	if let Some(mut replay) = prog.delivered_files.remove(name) {
-		let pending = prog.files.entry(name.into()).or_default();
-		replay.append(pending);
-		*pending = replay;
-	}
+	requeue_seat_files(prog, name);
 	prog.participant_outputs.remove(name);
 	prog.output_sources.remove(name);
 	prog.readings.retain(|r| r.participant != name);
@@ -2559,7 +2557,7 @@ async fn deliver_pending_item_work_inner(
 				if has_existing {
 					replace_progress_participant(prog, old_source, &recipient);
 				} else {
-					rebind_carried_asks(prog, &recipient, child_task_id);
+					rebind_carried_seat(prog, &recipient, child_task_id);
 				}
 				if push_deferred {
 					prog.deferred_notices.push(notice);
@@ -2902,8 +2900,17 @@ fn reset_attempt_progress(prog: &mut ItemExecutionProgress, corrected: bool) {
 /// A fresh Run cannot read exchanges delivered to the previous Run, so queue
 /// them again ahead of any still undelivered.
 fn requeue_delivered_files(prog: &mut ItemExecutionProgress) {
-	for (name, mut replay) in std::mem::take(&mut prog.delivered_files) {
-		let pending = prog.files.entry(name).or_default();
+	for name in prog.delivered_files.keys().cloned().collect::<Vec<_>>() {
+		requeue_seat_files(prog, &name);
+	}
+}
+
+/// The same for the one seat a new Run takes. A seat that finished and starts
+/// no Run keeps its files as delivered: queued again, they would wait for a
+/// reader that never comes and hold the queue open.
+fn requeue_seat_files(prog: &mut ItemExecutionProgress, name: &str) {
+	if let Some(mut replay) = prog.delivered_files.remove(name) {
+		let pending = prog.files.entry(name.to_owned()).or_default();
 		replay.append(pending);
 		*pending = replay;
 	}
@@ -3967,42 +3974,8 @@ async fn participate_in_item_inner(
 	if matches!(op, "topology_request" | "conductor_ask") {
 		// An item Participant's request goes through the Subnode Journal under
 		// its item attempt and the Card Writer, like a member's (ADR 0240 §1).
+		// The intake also decides what a Card under an older contract does.
 		let card = super::requests::card_of_team(&mut **access.tx, root).await?;
-		// Under a pinned older contract, or with the capability off, the
-		// Conductor cannot answer a request, but the item keeps the plain
-		// Topology Request it always had (ADR 0240 §8).
-		if op == "topology_request"
-			&& super::requests::contract(&f.store, &mut **access.tx, card)
-				.await?
-				.is_none()
-		{
-			let reason = input
-				.get("reason")
-				.and_then(Value::as_str)
-				.filter(|reason| !reason.trim().is_empty())
-				.ok_or_else(|| Error::Invalid("A non-empty message is required.".into()))?;
-			if let Some(conductor) = state.runtime.conductor {
-				relay_run_text(
-					&f.store,
-					access.tx.native_mut(),
-					conductor,
-					&format!(
-						"Topology Request from {who} in Work Queue {queue_name:?} item {item_id:?}: {reason}"
-					),
-					format!(
-						"{}wq-topo-req:{key}",
-						aidash_domain::run_input::TEAM_NOTICE_PREFIX
-					),
-					run.id,
-					state.cause(),
-				)
-				.await?;
-			}
-			let mut output = json!({"status": "requested"});
-			ToolOutcome::TeamAction(TeamActionOutcome::TopologyRequested)
-				.write_receipt(&mut output);
-			return Ok(output);
-		}
 		let (attempt, item_task, source) = {
 			let queue = state
 				.runtime
@@ -7195,7 +7168,7 @@ async fn notify_run_caused(
 
 /// [`notify_run_caused`] for a text that `producer` wrote. The receiver's
 /// access is rechecked along that Run (ADR 0221).
-async fn relay_run_text(
+pub(super) async fn relay_run_text(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	run_id: Uuid,

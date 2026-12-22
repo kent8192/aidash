@@ -341,10 +341,16 @@ fn a_migrated_seat_keeps_its_open_ask_and_gets_its_files_again() {
 			sender: "feeder".into(),
 		}],
 	);
-	requeue_delivered_files(&mut progress);
-	rebind_carried_asks(&mut progress, "reader", Uuid::from_u128(2));
+	// Another seat finished before the move and starts no Run.
+	let read = progress.delivered_files["reader"].clone();
+	progress.delivered_files.insert("done".into(), read.clone());
+	rebind_carried_seat(&mut progress, "reader", Uuid::from_u128(2));
 	assert_eq!(progress.files["reader"][0].source, source);
-	assert!(progress.delivered_files.is_empty());
+	// Its files stay delivered: queued again, nobody would ever read them and
+	// the queue could not settle.
+	assert_eq!(progress.files.len(), 1);
+	assert_eq!(progress.delivered_files.len(), 1);
+	assert_eq!(progress.delivered_files["done"][0].source, read[0].source);
 	// Only the seat that bound again takes its Ask along.
 	assert_eq!(progress.open_requests[0].asker_task, Uuid::from_u128(2));
 	assert_eq!(progress.open_requests[1].asker_task, Uuid::from_u128(1));
