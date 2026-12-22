@@ -87,15 +87,25 @@ impl PreparedEmbedding {
 		outside: &mut OutsideTx,
 		dispatch: Option<&dyn EmbeddingDispatch>,
 	) -> Result<Embedding> {
+		// Both sides of the send store their record in a transaction, which a
+		// deadline over the call waits for (ADR 0234).
 		if let Some(dispatch) = dispatch {
-			dispatch.begin().await?;
+			outside
+				.exclusive_disposing("embedding dispatch", async || {
+					(dispatch.begin().await, true)
+				})
+				.await?;
 		}
 		let raw = outside
 			.exclusive(async || Self::send_raw(self.call, &self.config).await)
 			.await?;
 		let embedding = Self::decode_response(&self.config, raw)?;
 		if let Some(dispatch) = dispatch {
-			dispatch.received(&embedding.vector).await?;
+			outside
+				.exclusive_disposing("embedding receipt", async || {
+					(dispatch.received(&embedding.vector).await, true)
+				})
+				.await?;
 		}
 		Ok(embedding)
 	}

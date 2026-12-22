@@ -119,6 +119,7 @@ impl std::error::Error for DeadlineElapsed {}
 /// A time limit for work on one [`OutsideTx`]; see [`OutsideTx::deadline`].
 pub struct Deadline {
 	limit: Duration,
+	owner: tracking::Owner,
 	stage: Arc<Stage>,
 }
 
@@ -128,6 +129,9 @@ impl Deadline {
 		self,
 		work: impl Future<Output = T>,
 	) -> std::result::Result<T, DeadlineElapsed> {
+		/// How often a passed deadline looks again whether a transaction ended.
+		const RECHECK: Duration = Duration::from_millis(10);
+		let held = tracking::transactions(self.owner);
 		let mut work = Box::pin(work);
 		let mut timer = Box::pin(tokio::time::sleep(self.limit));
 		let mut elapsed = false;
@@ -135,8 +139,14 @@ impl Deadline {
 			if let Poll::Ready(output) = work.as_mut().poll(cx) {
 				return Poll::Ready(Some(output));
 			}
-			elapsed = elapsed || timer.as_mut().poll(cx).is_ready();
-			if elapsed && !self.stage.disposing() {
+			while timer.as_mut().poll(cx).is_ready() {
+				elapsed = true;
+				if !self.stage.disposing() && tracking::transactions(self.owner) <= held {
+					return Poll::Ready(None);
+				}
+				timer.as_mut().reset(tokio::time::Instant::now() + RECHECK);
+			}
+			if elapsed && !self.stage.disposing() && tracking::transactions(self.owner) <= held {
 				return Poll::Ready(None);
 			}
 			Poll::Pending
@@ -162,6 +172,29 @@ pub struct OwnerScope {
 impl Drop for OwnerScope {
 	fn drop(&mut self) {
 		tracking::leave_owner(self.owner);
+	}
+}
+
+/// One database transaction the current owner holds, whichever way its caller
+/// opened it. A credential source or a Secret Store opens its own transaction
+/// inside an exchange, where the loan does not know of it; a [`Deadline`] waits
+/// for this one too. The database adapter holds it from `BEGIN` until the
+/// transaction ended or its cleanup was handed over.
+pub struct OpenTransaction {
+	owner: tracking::Owner,
+}
+
+impl OpenTransaction {
+	pub fn enter() -> Self {
+		let owner = tracking::current();
+		tracking::open_transaction(owner);
+		Self { owner }
+	}
+}
+
+impl Drop for OpenTransaction {
+	fn drop(&mut self) {
+		tracking::close_transaction(self.owner);
 	}
 }
 
@@ -398,10 +431,11 @@ impl OutsideTx {
 	/// `tokio::time::timeout` drops the work wherever it stands, which poisons
 	/// this owner, so its caller could not record the outcome. A deadline ends
 	/// external I/O at once. It lets a transaction, or any other operation with
-	/// a disposal to confirm, finish first.
+	/// a disposal to confirm, finish first; see [`OpenTransaction`].
 	pub fn deadline(&self, limit: Duration) -> Deadline {
 		Deadline {
 			limit,
+			owner: self.owner,
 			stage: self.stage.clone(),
 		}
 	}
@@ -495,6 +529,7 @@ mod tracking {
 		active: HashSet<Owner>,
 		owner_scopes: HashMap<Owner, usize>,
 		poisoned: HashMap<Owner, PoisonEntry>,
+		transactions: HashMap<Owner, usize>,
 	}
 
 	static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
@@ -503,6 +538,24 @@ mod tracking {
 		STATE
 			.lock()
 			.unwrap_or_else(std::sync::PoisonError::into_inner)
+	}
+
+	pub(super) fn transactions(owner: Owner) -> usize {
+		lock().transactions.get(&owner).copied().unwrap_or(0)
+	}
+
+	pub(super) fn open_transaction(owner: Owner) {
+		*lock().transactions.entry(owner).or_default() += 1;
+	}
+
+	pub(super) fn close_transaction(owner: Owner) {
+		let mut state = lock();
+		if let Some(count) = state.transactions.get_mut(&owner) {
+			*count -= 1;
+			if *count == 0 {
+				state.transactions.remove(&owner);
+			}
+		}
 	}
 
 	pub(super) fn enter_owner() -> Owner {
@@ -862,6 +915,23 @@ mod tests {
 
 					let kept = token.deadline(LIMIT).run(token.exclusive(async || 7)).await;
 					assert_eq!(kept, Ok(7));
+
+					// A transaction that the exchange opened itself is waited for as
+					// well. What follows it in the exchange is not.
+					let ended = AtomicBool::new(false);
+					let dropped = token
+						.deadline(LIMIT)
+						.run(token.exclusive(async || {
+							let open = OpenTransaction::enter();
+							tokio::time::sleep(LIMIT * 2).await;
+							ended.store(true, Ordering::SeqCst);
+							drop(open);
+							std::future::pending::<()>().await;
+						}))
+						.await;
+					assert_eq!(dropped, Err(DeadlineElapsed));
+					assert!(ended.load(Ordering::SeqCst));
+					assert!(token.is_usable());
 				},
 			)
 			.await;

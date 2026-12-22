@@ -635,7 +635,7 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 		if context.observation.is_some() {
 			return Err(Error::Forbidden);
 		}
-		super::data_protection::current(&self.store, context)
+		super::data_protection::current(outside, &self.store, context)
 			.await?
 			.permits(aidash_domain::data_protection::Destination::ProviderTool)?;
 		let run = context
@@ -643,7 +643,7 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 			.filter(|_| context.observation.is_none() && context.maintenance.is_none())
 			.ok_or_else(|| Error::Invalid("Provider shell requires a Run".into()))?;
 		self.store
-			.provider_container(&context.tenant, run, network_policy)
+			.provider_container(outside, &context.tenant, run, network_policy)
 			.await
 			.map_err(Into::into)
 	}
@@ -654,7 +654,7 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 		context: &aidash_application::provider_access::Context,
 	) -> Result<aidash_domain::data_protection::DataProtection> {
 		outside.assert_current_task("AdmittedAccess::data_protection");
-		super::data_protection::current(&self.store, context)
+		super::data_protection::current(outside, &self.store, context)
 			.await
 			.map_err(Into::into)
 	}
@@ -670,11 +670,13 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 			return Err(Error::Forbidden);
 		}
 		use aidash_application::provider_access::Source;
-		let policy = self.permit_source(context, endpoint, source).await?;
+		let policy = self
+			.permit_source(outside, context, endpoint, source)
+			.await?;
 		if let Source::Plan { provider } = source {
-			let (service, pin) = self.plan(context, endpoint, provider).await?;
+			let (service, pin) = self.plan(outside, context, endpoint, provider).await?;
 			// Runs record that a Plan Connection carried their content (#962).
-			super::data_protection::record_plan_connection(&self.store, context).await?;
+			super::data_protection::record_plan_connection(outside, &self.store, context).await?;
 			return Ok(aidash_application::provider_access::Access {
 				endpoint: aidash_domain::provider_credentials::Provider::Chatgpt
 					.base_url()
@@ -705,7 +707,7 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 				"Data Protection policy changed; retry the call".into(),
 			));
 		}
-		let context = self.scoped(&context, provider).await?;
+		let context = self.scoped(outside, &context, provider).await?;
 		self.tenant()?
 			.resolve(outside, &context, endpoint, source)
 			.await
@@ -722,9 +724,11 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 			return Err(Error::Forbidden);
 		}
 		use aidash_application::provider_access::Source;
-		let policy = self.permit_source(context, endpoint, source).await?;
+		let policy = self
+			.permit_source(outside, context, endpoint, source)
+			.await?;
 		if let Source::Plan { provider } = source {
-			let (service, pin) = self.plan(context, endpoint, provider).await?;
+			let (service, pin) = self.plan(outside, context, endpoint, provider).await?;
 			return service.usable_with(outside, pin).await;
 		}
 		let Source::Tenant { provider } = source else {
@@ -734,7 +738,7 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 				.check(outside, &context, endpoint, source)
 				.await;
 		};
-		let context = self.scoped(context, provider).await?;
+		let context = self.scoped(outside, context, provider).await?;
 		self.tenant()?
 			.check(outside, &context, endpoint, source)
 			.await
@@ -752,6 +756,7 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 		use aidash_domain::provider_credentials::Provider;
 		let (service, pin) = self
 			.plan(
+				outside,
 				context,
 				Provider::Chatgpt.base_url(),
 				Provider::Chatgpt.id(),
@@ -770,13 +775,14 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 impl AdmittedAccess {
 	async fn permit_source(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		context: &aidash_application::provider_access::Context,
 		endpoint: &str,
 		source: &aidash_application::provider_access::Source,
 	) -> Result<aidash_domain::data_protection::DataProtection> {
 		use aidash_application::provider_access::Source;
 		use aidash_domain::data_protection::Destination;
-		let policy = super::data_protection::current(&self.store, context).await?;
+		let policy = super::data_protection::current(outside, &self.store, context).await?;
 		let destination = match source {
 			Source::Plan { .. } => {
 				self.store
@@ -809,6 +815,7 @@ impl AdmittedAccess {
 	/// Decision Attempt, which uses the Tenant's OpenRouter binding (ADR 0041).
 	async fn plan(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		context: &aidash_application::provider_access::Context,
 		endpoint: &str,
 		provider: &str,
@@ -831,6 +838,7 @@ impl AdmittedAccess {
 		}
 		let service = self.store.plan_service().map_err(Failure::from)?.clone();
 		let pin = super::plan_connections::pinned(
+			outside,
 			&self.store.control_pool,
 			&context.tenant,
 			run,
@@ -844,6 +852,7 @@ impl AdmittedAccess {
 	/// binding, never the Run's admitted inference pin (ADR 0041).
 	async fn scoped(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		context: &aidash_application::provider_access::Context,
 		provider: &str,
 	) -> Result<aidash_application::provider_access::Context> {
@@ -851,13 +860,16 @@ impl AdmittedAccess {
 			return Ok(context.clone());
 		};
 		let scope = aidash_application::tenancy::TenancyScope::tenant(&context.tenant)?;
-		let mut tx = self.store.control_pool.begin(&scope).await?;
-		let credential_id = pinned_credential_id(tx.as_mut(), &context.tenant, run, provider)
+		let credential_id = self
+			.store
+			.control_pool
+			.scoped_with(outside, &scope, async |tx| {
+				pinned_credential_id(tx.as_mut(), &context.tenant, run, provider).await
+			})
 			.await?
 			.ok_or_else(|| Error::ProviderUnbound {
 				provider: provider.to_owned(),
 			})?;
-		tx.commit().await?;
 		Ok(aidash_application::provider_access::Context {
 			provider_credential_id: Some(credential_id),
 			..context.clone()

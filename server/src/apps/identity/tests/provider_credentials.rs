@@ -2270,6 +2270,83 @@ async fn postgres_store_service_lifecycle_resolves_pins_and_never_leaks_canary(
 /// A cleanup or a change that lost its claim reaches the Store after the next
 /// owner. It can neither delete what that owner wrote nor bring back a secret
 /// that owner deleted.
+/// A deadline over a model call must not drop the transaction that reads the
+/// credential (ADR 0234).
+#[rstest]
+#[tokio::test]
+async fn a_deadline_waits_for_the_credential_read_and_keeps_its_owner(
+	#[future] endpoint: EndpointFixture,
+) {
+	use aidash_application::{
+		OutsideTx,
+		provider_access::{Context, KeylessAccess, ProviderAccess, Source, TenantAccess},
+	};
+	use std::time::Duration;
+	let f = endpoint.await;
+	let store = postgres_store(&f, &"44".repeat(32), vec![]).await;
+	let access = TenantAccess {
+		keyless: KeylessAccess::default(),
+		repository: Arc::new(NativeRepository {
+			pool: f.runtime.store.control_pool.clone(),
+			node: f.runtime.store.deployment.to_string(),
+		}),
+		reader: Some(store),
+		issuer: None,
+	};
+	// The Tenant has no such credential, which a finished read reports.
+	let context = Context {
+		tenant: "alpha".into(),
+		run: Some(Uuid::now_v7()),
+		provider_credential_id: Some(Uuid::now_v7()),
+		..Default::default()
+	};
+	let source = Source::Tenant {
+		provider: "openrouter".into(),
+	};
+	let mut writer = f.runtime.store.pool.fixture_driver().begin().await.unwrap();
+	sqlx::query(
+		&Query::select()
+			.expr(Expr::cust(
+				"pg_advisory_xact_lock(hashtextextended('alpha', 71003236))",
+			))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *writer)
+	.await
+	.unwrap();
+	let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+	let release = {
+		let released = released.clone();
+		tokio::spawn(async move {
+			tokio::time::sleep(Duration::from_millis(600)).await;
+			released.store(true, std::sync::atomic::Ordering::SeqCst);
+			writer.rollback().await.unwrap();
+		})
+	};
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			let endpoint = Provider::Openrouter.base_url();
+			let _ended = outside
+				.deadline(Duration::from_millis(100))
+				.run(access.check(outside, &context, endpoint, &source))
+				.await;
+			assert!(
+				released.load(std::sync::atomic::Ordering::SeqCst),
+				"the deadline dropped an open transaction"
+			);
+			assert!(outside.is_usable());
+			let next = access.check(outside, &context, endpoint, &source).await;
+			assert!(
+				matches!(next, Err(aidash_application::Error::NotFound(_))),
+				"{next:?}"
+			);
+		},
+	))
+	.await;
+	release.await.unwrap();
+}
+
 #[rstest]
 #[tokio::test]
 async fn postgres_store_refuses_the_late_calls_of_an_expired_owner(

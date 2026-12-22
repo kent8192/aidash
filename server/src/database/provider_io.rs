@@ -541,6 +541,8 @@ fn require_closed(call: &'static str) {
 /// One transaction this task holds open. Dropping it, including when a
 /// cancelled future drops the transaction, closes the count.
 pub(crate) struct Held {
+	/// A deadline over the caller's work waits for this transaction (ADR 0234).
+	_open: aidash_application::outside_tx::OpenTransaction,
 	#[cfg(any(debug_assertions, test))]
 	key: Option<counted::Key>,
 }
@@ -548,6 +550,7 @@ pub(crate) struct Held {
 impl Held {
 	pub(crate) fn enter() -> Self {
 		Self {
+			_open: aidash_application::outside_tx::OpenTransaction::enter(),
 			#[cfg(any(debug_assertions, test))]
 			key: counted::enter(),
 		}

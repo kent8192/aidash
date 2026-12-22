@@ -230,12 +230,19 @@ async fn http_claim_persists_owner_authority_for_native_streams_and_disconnect_s
 	);
 	assert_eq!(grant.task_id(), run.task_id);
 	assert_eq!(grant.thread_id(), run.thread_id);
-	let pin = pinned(
-		&fixture.f.store.control_pool,
-		"alpha",
-		run.id,
-		Provider::Chatgpt,
-	)
+	let pin = aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			pinned(
+				outside,
+				&fixture.f.store.control_pool,
+				"alpha",
+				run.id,
+				Provider::Chatgpt,
+			)
+			.await
+		},
+	))
 	.await
 	.unwrap();
 	assert_eq!(

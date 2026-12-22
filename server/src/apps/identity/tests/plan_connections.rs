@@ -1700,9 +1700,21 @@ async fn runs_admitted_for_another_identity_never_use_a_reconnection(
 	connect(&fixture, "browser-a", &owners).await;
 	let admitted = Uuid::new_v4();
 	admit_alice(&f, &snapshot, admitted).await.unwrap();
-	let pin = pinned(&f.store.control_pool, "alpha", admitted, Provider::Chatgpt)
-		.await
-		.unwrap();
+	let pin = aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			pinned(
+				outside,
+				&f.store.control_pool,
+				"alpha",
+				admitted,
+				Provider::Chatgpt,
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap();
 	assert_eq!(pin.identity, identity_of(&f, "plan-connection-alice").await);
 
 	set_disabled(&f, "plan-connection-alice", true).await;
@@ -1723,9 +1735,19 @@ async fn runs_admitted_for_another_identity_never_use_a_reconnection(
 	};
 	// The same connection, now B's: A's Run is refused at every entry.
 	assert_eq!(
-		pinned(&f.store.control_pool, "alpha", admitted, Provider::Chatgpt)
-			.await
-			.unwrap(),
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| pinned(
+				outside,
+				&f.store.control_pool,
+				"alpha",
+				admitted,
+				Provider::Chatgpt
+			)
+			.await,
+		))
+		.await
+		.unwrap(),
 		pin
 	);
 	assert!(matches!(
@@ -2000,9 +2022,21 @@ async fn admission_pins_the_roots_connection_and_refuses_everything_else(
 		));
 	}
 	admit_once(run, "alice", false).await.unwrap();
-	let pin = pinned(&f.store.control_pool, "alpha", run, Provider::Chatgpt)
-		.await
-		.unwrap();
+	let pin = aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			pinned(
+				outside,
+				&f.store.control_pool,
+				"alpha",
+				run,
+				Provider::Chatgpt,
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap();
 
 	// The Run's calls use the owner's access token.
 	let access = AdmittedAccess {

@@ -153,6 +153,12 @@ owner of the same record wrote. PostgreSQL decides both under the resource's
 row lock. Secret Manager keeps an empty, expiring secret with the label
 `retired` under the name.
 
+Limit work on a token with `OutsideTx::deadline`, never with a plain timeout.
+A deadline ends external I/O at once, but it waits for a transaction the task
+holds, also one that a credential source or Secret Store opened by itself
+inside an exchange. The database adapter reports each transaction from `BEGIN`
+until it ended, so no caller has to remember this.
+
 The sole ADR 0224 exception is the Drive personal index (#1908). Keep the
 requester's policy lease for consent protection and mark exactly one send
 with a single-use exception token. It cannot create an `OutsideTx` or

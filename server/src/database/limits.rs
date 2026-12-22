@@ -518,6 +518,7 @@ impl Bounded {
 		if super::disposal::should_track() {
 			return self.start_tracked(permit, isolation).await;
 		}
+		let _beginning = aidash_application::outside_tx::OpenTransaction::enter();
 		let inner = match isolation {
 			Some(level) => bounded(self.deadline, self.inner.begin_with_isolation(level)).await,
 			None => bounded(self.deadline, self.inner.begin()).await,
@@ -581,6 +582,9 @@ impl Bounded {
 				pause.proceed.notified().await;
 			}
 		}
+
+		// From here on the caller's deadline waits (ADR 0234).
+		let _beginning = aidash_application::outside_tx::OpenTransaction::enter();
 
 		// Mark `begin_pending` before issuing `BEGIN` so either a deadline
 		// timeout or outer cancellation (where SQLx's `transaction_depth` is

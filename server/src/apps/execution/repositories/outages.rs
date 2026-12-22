@@ -821,6 +821,7 @@ impl RunProvider {
 		let pin = if let Some(name) = self.config.plan_connection.as_deref() {
 			let provider = aidash_domain::provider_credentials::Provider::plan(name)?;
 			crate::apps::identity::repositories::plan_connections::pinned(
+				outside,
 				&self.store.control_pool,
 				&self.tenant,
 				self.run,

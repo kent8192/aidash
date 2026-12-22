@@ -1731,6 +1731,7 @@ pub async fn admit(
 /// The Plan Connection admission pinned for `run` and `provider`, as the
 /// identity it served then.
 pub async fn pinned(
+	outside: &mut OutsideTx,
 	pool: &crate::database::native::Pool,
 	tenant: &str,
 	run: Uuid,
@@ -1743,7 +1744,7 @@ pub async fn pinned(
 		TenancyScope::tenant(tenant)?
 	};
 	let pin = pool
-		.scoped(&scope, async |tx| {
+		.scoped_with(outside, &scope, async |tx| {
 			let pin = RunPin::objects()
 				.filter(RunPin::field_id().eq(format!("{run}:{}", provider.id())))
 				.all_with_executor(tx.as_mut())

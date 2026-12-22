@@ -1,14 +1,15 @@
 //! Provider Credential lifecycle; all Key Material stays in write-only ports.
-use crate::{Error, Result, provider_authorization::Target};
+use crate::{Error, OutsideTx, Result, outside_tx::Within, provider_authorization::Target};
 use aidash_domain::provider_credentials::{
 	Binding, KeyOrigin, Provider, ProviderCredential, State,
 };
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
+use futures_util::future::BoxFuture;
 use hmac::{Hmac, Mac};
 use secrecy::{ExposeSecret, SecretString};
 use sha2::Sha256;
-use std::sync::Arc;
+use std::{marker::PhantomData, sync::Arc};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -211,6 +212,10 @@ pub fn retired() -> Error {
 pub fn not_empty() -> Error {
 	Error::Conflict("the stored secret was replaced while it was being deleted".into())
 }
+/// What one scope of [`Repository::with_scope`] does.
+pub type ScopeWork<'o> = Box<
+	dyn for<'s> FnOnce(&'s mut dyn Scope, Within<'s, 'o>) -> BoxFuture<'s, Result<()>> + Send + 'o,
+>;
 /// Every mutating scope serializes one Tenant, including quota and binding races.
 #[async_trait]
 pub trait Scope: Send {
@@ -226,6 +231,28 @@ pub trait Scope: Send {
 #[async_trait]
 pub trait Repository: Send + Sync {
 	async fn begin(&self, tenant: &str) -> Result<Box<dyn Scope>>;
+	/// Runs `work` in one scope of `tenant` on the caller's owner, and commits
+	/// it if `work` succeeds. The owner waits for the end of the scope, so a
+	/// deadline over a model call never drops an open transaction (ADR 0234).
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		tenant: &'o str,
+		work: ScopeWork<'o>,
+	) -> BoxFuture<'o, Result<()>> {
+		let operation: BoxFuture<'o, Result<()>> = Box::pin(async move {
+			let mut scope = self.begin(tenant).await?;
+			work(scope.as_mut(), PhantomData).await?;
+			scope.commit().await
+		});
+		Box::pin(async move {
+			outside
+				.exclusive_disposing("provider credential scope", async move || {
+					(operation.await, true)
+				})
+				.await
+		})
+	}
 	/// A bounded UUID keyset page of live metadata and deleted tombstones whose
 	/// private version pin still marks unfinished cleanup. PostgreSQL is the
 	/// cleanup inventory; Secret Manager secrets are never listed.
@@ -576,10 +603,11 @@ impl Service {
 		row.key_origin = key_origin;
 		row.rotated_at = Some(Utc::now());
 		row.revision += 1;
-		scope
-			.save(&row, "provider_credential.rotated", actor)
-			.await?;
-		if let Err(error) = scope.commit().await {
+		let committed = match scope.save(&row, "provider_credential.rotated", actor).await {
+			Ok(()) => scope.commit().await,
+			Err(error) => Err(error),
+		};
+		if let Err(error) = committed {
 			let _cleanup = self.store.disable(&row.tenant, &version).await;
 			return Err(error);
 		}
