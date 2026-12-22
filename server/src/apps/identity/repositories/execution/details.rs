@@ -234,8 +234,7 @@ impl RunDetailsScope for Scope<'_> {
 		self.access_mut().thread(id).await.map_err(Into::into)
 	}
 	async fn require(&mut self, resource: &Resource, action: &str) -> Result<()> {
-		self.access
-			.get()
+		self.access_mut()
 			.require(resource, action)
 			.await
 			.map_err(Into::into)
@@ -253,8 +252,7 @@ impl RunDetailsScope for Scope<'_> {
 		&mut self,
 		run: &RunInspection,
 	) -> Result<Option<aidash_domain::run_state::RunReadsBlock>> {
-		self.access
-			.get()
+		self.access_mut()
 			.run_reads_block(run)
 			.await
 			.map_err(Into::into)

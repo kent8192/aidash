@@ -377,8 +377,8 @@ impl StatusRecovery for Recovery {
 							}
 							Err(error) => return Err(error),
 						}
-						let scope = TenancyScope::tenant(&subject.tenant)?;
-						Run::resume_identity_pause(pool, &scope, run).await
+						// One transaction holds the owner's authority until the Run resumes.
+						Run::resume_identity_pause(access.tx.as_mut(), run).await
 					})
 					.await?
 					.unwrap_or(false);

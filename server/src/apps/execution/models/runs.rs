@@ -6,6 +6,7 @@ use crate::apps::execution::services::states::RunControl;
 use crate::apps::execution::services::states::RunPhase;
 use chrono::{DateTime, Utc};
 use reinhardt::core::exception::Error as FrameworkError;
+use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Json, Model as ModelTrait, OrmExecutor};
 use reinhardt::macros::Model;
 use serde::{Deserialize, Serialize};
@@ -120,32 +121,32 @@ impl Run {
 		Ok(())
 	}
 
-	/// The caller retains its credential and policy lease through this commit.
+	/// Works in the transaction that checked the credential and the policy, so
+	/// neither can end before the Run resumes.
 	pub(crate) async fn resume_identity_pause(
-		db: &crate::database::native::Pool,
-		scope: &aidash_application::tenancy::TenancyScope,
+		tx: &mut dyn TransactionExecutor,
 		id: Uuid,
 	) -> Result<bool> {
-		db.atomic(scope, async |tx| {
-			let row = Self::objects()
-				.filter(Self::field_id().eq(id))
-				.filter(Self::field_control().eq(RunControl::Paused))
-				.filter(Self::field_error().eq(Some("identity status unavailable".to_owned())))
-				.select_for_update()
-				.all_with_executor(tx)
-				.await
-				.map_err(FrameworkError::from)?
-				.pop();
-			let Some(mut row) = row else {
-				return Ok(false);
-			};
-			row.control = RunControl::Active;
-			row.error = None;
-			row.revision += 1;
-			row.updated_at = Utc::now();
-			Self::objects().update_with_conn(tx, &row).await?;
-			Ok(true)
-		})
-		.await
+		let row = Self::objects()
+			.filter(Self::field_id().eq(id))
+			.filter(Self::field_control().eq(RunControl::Paused))
+			.filter(Self::field_error().eq(Some("identity status unavailable".to_owned())))
+			.select_for_update()
+			.all_with_executor(&mut *tx)
+			.await
+			.map_err(FrameworkError::from)?
+			.pop();
+		let Some(mut row) = row else {
+			return Ok(false);
+		};
+		row.control = RunControl::Active;
+		row.error = None;
+		row.revision += 1;
+		row.updated_at = Utc::now();
+		Self::objects()
+			.save_with_executor(&mut *tx, &row)
+			.await
+			.map_err(FrameworkError::from)?;
+		Ok(true)
 	}
 }

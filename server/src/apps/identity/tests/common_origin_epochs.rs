@@ -405,7 +405,13 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 	.await
 	.unwrap();
 	for id in [run, outage] {
-		assert!(!Run::resume_identity_pause(&pool, &scope, id).await.unwrap());
+		let resumed = pool
+			.scoped(&scope, async |tx| {
+				Run::resume_identity_pause(tx.as_mut(), id).await
+			})
+			.await
+			.unwrap();
+		assert!(!resumed);
 	}
 	let rows = pool
 		.atomic(&all_tenants, async |tx| {

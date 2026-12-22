@@ -181,7 +181,8 @@ async fn capability_objects(store: &Store, tenant: &str) -> Result<()> {
 							&sql,
 							convert_values(values),
 						)
-						.await
+						.await?;
+						Ok(())
 					})
 					.await
 			})

@@ -240,14 +240,18 @@ async fn authorized_inspection_preserves_the_native_page_and_projection(
 	repository: Repository,
 	#[case] offset: u64,
 ) {
-	let details = inspect(
-		&repository,
-		id(1),
-		InspectionPage {
-			offset,
-			..Default::default()
-		},
-	)
+	let details = test_root(async |outside| {
+		inspect(
+			&repository,
+			outside,
+			id(1),
+			InspectionPage {
+				offset,
+				..Default::default()
+			},
+		)
+		.await
+	})
 	.await
 	.unwrap();
 	assert_eq!(details.run.id, id(1));

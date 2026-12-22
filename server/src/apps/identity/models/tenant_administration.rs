@@ -538,7 +538,7 @@ impl TenantAdministrator {
 			return Ok(());
 		};
 		let mut tx = pool.begin_audit(&self.scope()?).await?;
-		AuthorizationDecision::append(&mut **tx, self.tenant(), &evaluation, &decision).await?;
+		AuthorizationDecision::append(&mut *tx, self.tenant(), &evaluation, &decision).await?;
 		tx.commit().await?;
 		Ok(())
 	}
