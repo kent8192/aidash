@@ -18,6 +18,7 @@ use axum::{
 	response::{IntoResponse, Response},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
+use k8s_openapi::api::core::v1::Pod;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -31,6 +32,9 @@ use std::{
 };
 use tokio::sync::Mutex;
 use uuid::Uuid;
+
+mod snapshot;
+use snapshot::{Barrier, Mount, Settings};
 
 type ProfileQueue = tokio::sync::mpsc::UnboundedSender<(String, bool)>;
 #[derive(Default)]
@@ -212,10 +216,10 @@ fn verified(path: &Path, m: &Material) -> Reply<File> {
 /// ACP sessions live on the profile, so a snapshot loses them with its Pod.
 /// Neither snapshot capability may be advertised until sessions have storage
 /// that outlives the Pod and is separate from credentials (ADR 0252).
-fn capabilities() -> JobCapabilities {
+fn capabilities(snapshot_strategy: SnapshotStrategy) -> JobCapabilities {
 	JobCapabilities {
 		profile_modes: vec![ProfileMode::MasterSerialized],
-		snapshot_strategy: SnapshotStrategy::Serialized,
+		snapshot_strategy,
 		structured_failures: true,
 		credential_generation: true,
 		gateway_ephemeral_profile: false,
@@ -348,6 +352,14 @@ impl Controller {
 		let jobs = self.jobs();
 		let _guard = self.external_lock.lock().await;
 		let mut records = jobs.records()?;
+		let active = records
+			.iter()
+			.filter(|r| !terminal(r))
+			.filter_map(|r| r["operation_id"].as_str().map(str::to_owned))
+			.collect();
+		if jobs.remove_orphans(&active).await.is_err() {
+			tracing::error!("orphaned External Agent profile copies may remain");
+		}
 		records.sort_by(|a, b| {
 			(a["status"] == "accepted")
 				.cmp(&(b["status"] == "accepted"))
@@ -374,11 +386,12 @@ impl Controller {
 		let method = p.method.as_str();
 		if path.is_empty() {
 			if method == "GET" {
+				let settings = Settings::parse(&jobs.config["external_agent_jobs"])?;
 				return Ok(Json(json!({
 					"protocol": "aidash-external-agent-jobs/1",
 					"verified": self.admitted(),
 					"sign_in": true,
-					"capabilities": capabilities(),
+					"capabilities": capabilities(settings.strategy()),
 				}))
 				.into_response());
 			}
@@ -565,6 +578,7 @@ impl Jobs {
 		let gateway = v["job"].as_object_mut().unwrap().remove("gateway");
 		v["requires_gateway"] = json!(gateway.is_some());
 		let identity = digest(&v);
+		let mount = self.choose_mount(&req).await?;
 		let _guard = self.lock.lock().await;
 		match self.read(&id) {
 			Ok(r) => {
@@ -596,7 +610,8 @@ impl Jobs {
 		if let Some(generation) = req.credential_generation {
 			r["credential_generation"] = json!(generation)
 		}
-		r["effective_profile_mode"] = json!(ProfileMode::MasterSerialized);
+		r["profile_mount"] = json!(mount);
+		r["effective_profile_mode"] = json!(mount.mode());
 		self.write(&r)?;
 		if let Some(g) = gateway {
 			self.state.gateways.lock().await.insert(id, g);
@@ -708,16 +723,24 @@ impl Jobs {
 							}
 						}
 					};
-					while jobs.run(&next.0, next.1).await.is_err() {
-						tokio::time::sleep(Duration::from_secs(5)).await;
-					}
+					// A job on the master profile holds the queue until it settles.
+					// A job on a copy releases it as soon as the copy exists.
+					let (hold, released) = tokio::sync::oneshot::channel();
+					let jobs = jobs.clone();
+					tokio::spawn(async move {
+						let mut barrier = Some(hold);
+						while jobs.run(&next.0, next.1, &mut barrier).await.is_err() {
+							tokio::time::sleep(Duration::from_secs(5)).await;
+						}
+					});
+					let _ = released.await;
 				}
 			});
 			tx
 		});
 		sender.send((id, allowed)).map_err(io)
 	}
-	async fn run(&self, id: &str, allowed: bool) -> Reply<()> {
+	async fn run(&self, id: &str, allowed: bool, barrier: &mut Barrier) -> Reply<()> {
 		let mut r = {
 			let _guard = self.lock.lock().await;
 			let mut r = self.read(id)?;
@@ -728,7 +751,7 @@ impl Jobs {
 				r["status"] = json!("starting");
 				self.write(&r)?;
 				drop(_guard);
-				let result = self.dispatch(&r).await;
+				let result = self.dispatch(&r, barrier).await;
 				let _guard = self.lock.lock().await;
 				r = self.read(id)?;
 				r["outcome"] = match result {
@@ -766,8 +789,8 @@ impl Jobs {
 		r["finished_at"] = json!(now());
 		self.write(&r)
 	}
-	async fn owned(&self, r: &Value) -> Reply<Option<k8s_openapi::api::core::v1::Pod>> {
-		let pod = self.kube.get(&name(r)?).await.map_err(io)?;
+	async fn owned(&self, r: &Value, name: &str) -> Reply<Option<Pod>> {
+		let pod = self.kube.get(name).await.map_err(io)?;
 		if let Some(p) = &pod
 			&& p.metadata
 				.annotations
@@ -780,11 +803,11 @@ impl Jobs {
 		}
 		Ok(pod)
 	}
-	async fn retire(&self, r: &Value) -> Reply<()> {
-		if let Some(p) = self.owned(r).await? {
+	async fn retire_pod(&self, r: &Value, name: &str) -> Reply<()> {
+		if let Some(p) = self.owned(r, name).await? {
 			self.kube
 				.delete(
-					&name(r)?,
+					name,
 					p.metadata.uid.as_deref().ok_or_else(unavailable)?,
 					Duration::from_secs(20),
 				)
@@ -797,7 +820,7 @@ impl Jobs {
 		if r["status"] != "dispatching"
 			|| r["cancel"] != false
 			|| r["job"]["request"]["operation"] != "authenticate"
-			|| self.owned(r).await?.is_none()
+			|| self.owned(r, &name(r)?).await?.is_none()
 		{
 			return Err(missing());
 		}
@@ -844,7 +867,7 @@ impl Jobs {
 		}
 		Ok(Json(serde_json::from_slice::<Value>(&bytes).map_err(|_| missing())?).into_response())
 	}
-	async fn prepare(&self, r: &Value) -> Reply<()> {
+	async fn prepare(&self, r: &Value, barrier: &mut Barrier) -> Reply<()> {
 		let c = &self.config["external_agent_jobs"];
 		let image = r["image"].as_str().ok_or_else(unavailable)?;
 		if !image.rsplit_once("@sha256:").is_some_and(|(base, d)| {
@@ -852,15 +875,6 @@ impl Jobs {
 		}) {
 			return Err(unavailable());
 		}
-		let profile = r["profile"]
-			.as_str()
-			.filter(|s| valid_digest(s))
-			.ok_or_else(unavailable)?;
-		let claim = format!("acp-profile-{}", &profile[..48]);
-		let storage = c["storage_class"]
-			.as_str()
-			.filter(|s| !s.is_empty())
-			.ok_or_else(unavailable)?;
 		let proxy = endpoint(&c["proxy_ip"], &c["proxy_port"])?;
 		let mut rules = vec![rule(proxy)];
 		if c.get("gateway_ip").is_some() || c.get("gateway_port").is_some() {
@@ -874,6 +888,77 @@ impl Jobs {
 			.apply_policy(&serde_json::from_value(policy).map_err(io)?)
 			.await
 			.map_err(io)?;
+		let mount = Mount::of(r)?;
+		let volume = if mount == Mount::Empty {
+			drop(barrier.take());
+			json!({"name":"profile","emptyDir":{"sizeLimit":"256Mi"}})
+		} else {
+			let master = self.master_claim(r).await?;
+			if mount == Mount::Master {
+				json!({"name":"profile","persistentVolumeClaim":{"claimName":master}})
+			} else {
+				self.snapshot(r, mount, &master, barrier).await?
+			}
+		};
+		let deadline = r["job"]["timeout_seconds"]
+			.as_u64()
+			.filter(|n| (1..=3600).contains(n))
+			.ok_or_else(unavailable)?
+			+ 180;
+		let pod_name = name(r)?;
+		let pod = self.pod(
+			r,
+			&pod_name,
+			deadline,
+			json!({"name":"acp","command":["/bin/sleep",deadline.to_string()],
+				"env":[{"name":"AIDASH_ACP_HTTPS_PROXY","value":format!("http://{proxy}")}],
+				"resources":{"requests":{"cpu":"250m","memory":"256Mi"},"limits":{"cpu":"2","memory":"2Gi","ephemeral-storage":"2Gi"}},
+				"volumeMounts":[{"name":"profile","mountPath":"/profile"},{"name":"work","mountPath":"/work"},{"name":"temp","mountPath":"/tmp"}]}),
+			json!([volume,{"name":"work","emptyDir":{"sizeLimit":"1Gi"}},{"name":"temp","emptyDir":{"sizeLimit":"256Mi"}}]),
+		)?;
+		let created = self.kube.create(&pod).await.map_err(io)?;
+		let uid = created.metadata.uid.ok_or_else(unavailable)?;
+		// A clone is provisioned only now, so its time comes on top.
+		let mut limit = Duration::from_secs(150);
+		if mount == Mount::Clone {
+			limit += Settings::parse(c)?.wait();
+		}
+		tokio::time::timeout(limit, async {
+			loop {
+				self.release_bound_clone(r, barrier).await?;
+				let current = self.owned(r, &pod_name).await?.ok_or_else(unavailable)?;
+				if current.metadata.uid.as_ref() != Some(&uid) {
+					return Err(unavailable());
+				}
+				if current
+					.status
+					.and_then(|s| s.conditions)
+					.is_some_and(|l| l.iter().any(|c| c.type_ == "Ready" && c.status == "True"))
+				{
+					return Ok(());
+				}
+				tokio::time::sleep(Duration::from_millis(500)).await;
+			}
+		})
+		.await
+		.map_err(io)??;
+		if mount == Mount::Clone {
+			// A ready Pod has mounted the clone.
+			drop(barrier.take());
+		}
+		Ok(())
+	}
+	/// The claim that holds the person's credentials for this harness.
+	async fn master_claim(&self, r: &Value) -> Reply<String> {
+		let profile = r["profile"]
+			.as_str()
+			.filter(|s| valid_digest(s))
+			.ok_or_else(unavailable)?;
+		let claim = format!("acp-profile-{}", &profile[..48]);
+		let storage = self.config["external_agent_jobs"]["storage_class"]
+			.as_str()
+			.filter(|s| !s.is_empty())
+			.ok_or_else(unavailable)?;
 		let pvc = json!({"apiVersion":"v1","kind":"PersistentVolumeClaim","metadata":{"name":claim,"labels":{"aidash-external-agent":"true"},"annotations":{"aidash/profile":profile}},"spec":{"accessModes":["ReadWriteOncePod"],"storageClassName":storage,"resources":{"requests":{"storage":"1Gi"}}}});
 		if self.kube.get_claim(&claim).await.map_err(io)?.is_none() {
 			let _ = self
@@ -894,47 +979,28 @@ impl Jobs {
 		{
 			return Err(unavailable());
 		}
-		let deadline = r["job"]["timeout_seconds"]
-			.as_u64()
-			.filter(|n| (1..=3600).contains(n))
-			.ok_or_else(unavailable)?
-			+ 180;
-		let pod = json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":name(r)?,"labels":{"aidash-sandbox":"true","aidash-external-agent":"true"},"annotations":{"aidash/digest":r["digest"]}},
+		Ok(claim)
+	}
+	/// A locked-down Pod of this job. The caller supplies what differs.
+	fn pod(
+		&self,
+		r: &Value,
+		name: &str,
+		deadline: u64,
+		mut container: Value,
+		volumes: Value,
+	) -> Reply<Pod> {
+		container["image"] = r["image"].clone();
+		container["imagePullPolicy"] = json!("IfNotPresent");
+		container["securityContext"] = json!({"runAsNonRoot":true,"runAsUser":10000,"runAsGroup":10000,"allowPrivilegeEscalation":false,"readOnlyRootFilesystem":true,"capabilities":{"drop":["ALL"]},"seccompProfile":{"type":"RuntimeDefault"}});
+		let pod = json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":name,"labels":{"aidash-sandbox":"true","aidash-external-agent":"true"},"annotations":{"aidash/digest":r["digest"]}},
  "spec":{"runtimeClassName":self.config["runtime_class"].as_str().filter(|s|!s.is_empty()).ok_or_else(unavailable)?,
  "restartPolicy":"Never","activeDeadlineSeconds":deadline,"terminationGracePeriodSeconds":5,"automountServiceAccountToken":false,"enableServiceLinks":false,"shareProcessNamespace":false,"hostNetwork":false,"hostPID":false,"hostIPC":false,"dnsPolicy":"None","dnsConfig":{"nameservers":["127.0.0.1"]},
  "nodeSelector":self.config["node_selector"],"tolerations":self.config["tolerations"],"securityContext":{"fsGroup":10000,"fsGroupChangePolicy":"OnRootMismatch"},
- "containers":[{"name":"acp","image":image,"imagePullPolicy":"IfNotPresent","command":["/bin/sleep",deadline.to_string()],
- "env":[{"name":"AIDASH_ACP_HTTPS_PROXY","value":format!("http://{proxy}")}],
- "securityContext":{"runAsNonRoot":true,"runAsUser":10000,"runAsGroup":10000,"allowPrivilegeEscalation":false,"readOnlyRootFilesystem":true,"capabilities":{"drop":["ALL"]},"seccompProfile":{"type":"RuntimeDefault"}},
- "resources":{"requests":{"cpu":"250m","memory":"256Mi"},"limits":{"cpu":"2","memory":"2Gi","ephemeral-storage":"2Gi"}},
- "volumeMounts":[{"name":"profile","mountPath":"/profile"},{"name":"work","mountPath":"/work"},{"name":"temp","mountPath":"/tmp"}]}],
- "volumes":[{"name":"profile","persistentVolumeClaim":{"claimName":claim}},{"name":"work","emptyDir":{"sizeLimit":"1Gi"}},{"name":"temp","emptyDir":{"sizeLimit":"256Mi"}}]}});
-		let created = self
-			.kube
-			.create(&serde_json::from_value(pod).map_err(io)?)
-			.await
-			.map_err(io)?;
-		let uid = created.metadata.uid.ok_or_else(unavailable)?;
-		tokio::time::timeout(Duration::from_secs(150), async {
-			loop {
-				let current = self.owned(r).await?.ok_or_else(unavailable)?;
-				if current.metadata.uid.as_ref() != Some(&uid) {
-					return Err(unavailable());
-				}
-				if current
-					.status
-					.and_then(|s| s.conditions)
-					.is_some_and(|l| l.iter().any(|c| c.type_ == "Ready" && c.status == "True"))
-				{
-					return Ok(());
-				}
-				tokio::time::sleep(Duration::from_millis(500)).await;
-			}
-		})
-		.await
-		.map_err(io)?
+ "containers":[container],"volumes":volumes}});
+		serde_json::from_value(pod).map_err(io)
 	}
-	async fn dispatch(&self, r: &Value) -> Reply<Value> {
+	async fn dispatch(&self, r: &Value, barrier: &mut Barrier) -> Reply<Value> {
 		let id = r["operation_id"].as_str().ok_or_else(bad)?;
 		let mut job = r["job"].clone();
 		if r["requires_gateway"] == true {
@@ -946,7 +1012,7 @@ impl Jobs {
 				.remove(id)
 				.ok_or_else(unavailable)?
 		}
-		self.prepare(r).await?;
+		self.prepare(r, barrier).await?;
 		// Queued jobs retain their original image across upgrades and rollbacks.
 		let probe = self
 			.kube

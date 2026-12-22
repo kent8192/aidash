@@ -37,8 +37,31 @@ pub struct Cluster {
 	pub commands: Arc<Mutex<Vec<Vec<String>>>>,
 	pub guard_requests: Arc<Mutex<Vec<Value>>>,
 	port_busy: Arc<AtomicBool>,
+	/// Keep cloned claims unbound even after a Pod uses them.
+	pub hold_clones: Arc<AtomicBool>,
+	pub retain_volumes: Arc<AtomicBool>,
+	/// Every created Pod and claim, in order.
+	pub created: Arc<Mutex<Vec<Value>>>,
 }
 impl Cluster {
+	pub fn has_pod(&self, name: &str) -> bool {
+		self.pods.lock().unwrap().contains_key(name)
+	}
+	pub fn claim_names(&self) -> Vec<String> {
+		self.claims.lock().unwrap().keys().cloned().collect()
+	}
+	/// A clone binds like a `WaitForFirstConsumer` claim: only once a Pod uses it.
+	fn unbound(&self, claim: &PersistentVolumeClaim) -> bool {
+		let name = claim.name_any();
+		claim.spec.as_ref().is_some_and(|s| s.data_source.is_some())
+			&& (self.hold_clones.load(Ordering::SeqCst)
+				|| !self
+					.pods
+					.lock()
+					.unwrap()
+					.values()
+					.any(|p| mounts(p).contains(&name)))
+	}
 	pub fn pending(&self, name: &str) {
 		let mut claims = self.claims.lock().unwrap();
 		let claim = claims.get_mut(name).unwrap();
@@ -52,6 +75,13 @@ impl Cluster {
 		}
 		self.pods.lock().unwrap().remove(name).unwrap();
 	}
+}
+fn mounts(pod: &Pod) -> Vec<String> {
+	pod.spec
+		.iter()
+		.flat_map(|s| s.volumes.iter().flatten())
+		.filter_map(|v| Some(v.persistent_volume_claim.as_ref()?.claim_name.clone()))
+		.collect()
 }
 fn ready(mut pod: Pod) -> Pod {
 	pod.metadata.uid = Some("00000000-0000-0000-0000-000000000012".into());
@@ -81,13 +111,33 @@ impl KubeTransport for Cluster {
 				st.phase = Some(phase.into());
 			}
 		}
+		if p.name_any().starts_with("acp-snap-")
+			&& let Some(st) = p.status.as_mut()
+		{
+			st.phase = Some("Succeeded".into());
+		}
+		self.created
+			.lock()
+			.unwrap()
+			.push(serde_json::to_value(pod)?);
 		let mut pods = self.pods.lock().unwrap();
 		anyhow::ensure!(!pods.contains_key(&p.name_any()));
 		pods.insert(p.name_any(), p.clone());
 		Ok(p)
 	}
 	async fn get(&self, name: &str) -> Result<Option<Pod>> {
-		Ok(self.pods.lock().unwrap().get(name).cloned())
+		let mut pod = self.pods.lock().unwrap().get(name).cloned();
+		if let Some(p) = pod.as_mut() {
+			let used = mounts(p);
+			let claims: Vec<_> = {
+				let claims = self.claims.lock().unwrap();
+				used.iter().filter_map(|c| claims.get(c)).cloned().collect()
+			};
+			if claims.iter().any(|c| self.unbound(c)) {
+				p.status = Some(Default::default());
+			}
+		}
+		Ok(pod)
 	}
 	async fn list(&self, labels: &str) -> Result<Vec<Pod>> {
 		if labels.contains("guard") {
@@ -145,12 +195,19 @@ impl KubeTransport for Cluster {
 		)?))
 	}
 	async fn get_claim(&self, name: &str) -> Result<Option<PersistentVolumeClaim>> {
-		Ok(self.claims.lock().unwrap().get(name).cloned())
+		let mut claim = self.claims.lock().unwrap().get(name).cloned();
+		if let Some(c) = claim.as_mut()
+			&& self.unbound(c)
+		{
+			c.status.get_or_insert_default().phase = Some("Pending".into());
+		}
+		Ok(claim)
 	}
 	async fn list_claims(&self, _: &str) -> Result<Vec<PersistentVolumeClaim>> {
 		Ok(self.claims.lock().unwrap().values().cloned().collect())
 	}
 	async fn create_claim(&self, p: &PersistentVolumeClaim) -> Result<PersistentVolumeClaim> {
+		self.created.lock().unwrap().push(serde_json::to_value(p)?);
 		let mut p = p.clone();
 		p.metadata.uid = Some(uuid::Uuid::new_v4().to_string());
 		p.metadata.resource_version = Some("1".into());
@@ -197,6 +254,7 @@ impl KubeTransport for Cluster {
 				"metadata": {"name": "csi"},
 				"provisioner": "pd.csi.storage.gke.io",
 				"allowVolumeExpansion": true,
+				"reclaimPolicy": if self.retain_volumes.load(Ordering::SeqCst) { "Retain" } else { "Delete" },
 			})));
 		}
 		Ok(None)
