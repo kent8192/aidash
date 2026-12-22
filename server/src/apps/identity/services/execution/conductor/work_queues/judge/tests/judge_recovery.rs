@@ -509,6 +509,7 @@ async fn seed_sibling_card_ready_for_judgment(
 				item: "p1".into(),
 				task: t1.id,
 				budget_refused: false,
+				thread: None,
 			},
 			"dispatch-p1".into(),
 			None,

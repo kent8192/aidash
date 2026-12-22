@@ -223,6 +223,7 @@ async fn retry_failed_item(database: DatabaseFixture) {
 		item: item.clone(),
 		task,
 		budget_refused: false,
+		thread: None,
 	};
 	state
 		.change_in(&store, &mut *tx, dispatch(task.id), "first".into())

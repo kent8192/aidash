@@ -4172,6 +4172,7 @@ mod tests {
 						item: id.into(),
 						task: tid,
 						budget_refused: false,
+						thread: None,
 					},
 					format!("dispatch-{id}"),
 					None,

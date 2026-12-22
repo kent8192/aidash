@@ -357,6 +357,7 @@ async fn setup_plan_fixture(database: DatabaseFixture, cache: Arc<JournalCache>)
 			queue: "items".into(),
 			tasks: BTreeMap::from([("item-1".into(), item1_task)]),
 			budget_refused: false,
+			thread: None,
 		},
 	)
 	.await;
@@ -386,6 +387,7 @@ async fn setup_plan_fixture(database: DatabaseFixture, cache: Arc<JournalCache>)
 			queue: "items".into(),
 			tasks: BTreeMap::from([("item-2".into(), item2_task)]),
 			budget_refused: false,
+			thread: None,
 		},
 	)
 	.await;
