@@ -60,6 +60,21 @@ struct Proposal {
 	request: Option<aidash_domain::conductor_request::ConductorRequestId>,
 }
 
+impl Proposal {
+	/// Whether `change` with `migrations` is what the proposal asks for. The
+	/// plan may have moved on since it was written, so the base revision is
+	/// left to the apply's own check.
+	fn holds(
+		&self,
+		change: &Change,
+		migrations: &BTreeMap<String, topology::migration::Plan>,
+	) -> Result<bool> {
+		Ok(serde_json::to_value(&self.change.operations)?
+			== serde_json::to_value(&change.operations)?
+			&& serde_json::to_value(&self.migrations)? == serde_json::to_value(migrations)?)
+	}
+}
+
 /// How a new proposal meets one already under review (ADR 0240 §3).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProposalConflict {
@@ -1489,6 +1504,7 @@ pub(super) async fn reject(
 					reason: reason.into(),
 				},
 			},
+			Some(run.id),
 			None,
 		)
 		.await?;
@@ -1503,6 +1519,9 @@ pub(crate) async fn withdraw(
 	thread: Uuid,
 	id: Uuid,
 ) -> Result<()> {
+	// The Card's head comes before the Task Plan and any Run row (ADR 0240
+	// §6), and stays held for the coupled request below.
+	let mut ledger = super::requests::lock(&mut **access.tx, thread).await?;
 	teams::require_open_root(access, thread).await?;
 	let mut state = read(&mut **access.tx, thread).await?;
 	let proposal = state
@@ -1521,8 +1540,8 @@ pub(crate) async fn withdraw(
 	}
 	write(access, thread, &state).await?;
 	if request.is_some() {
-		let mut ledger = super::requests::lock(&mut **access.tx, thread)
-			.await?
+		let mut ledger = ledger
+			.take()
 			.ok_or_else(|| Error::Conflict("The Card is closed or unavailable.".into()))?;
 		super::requests::decide(
 			store,
@@ -1534,6 +1553,7 @@ pub(crate) async fn withdraw(
 					reason: "The person withdrew the proposal.".into(),
 				},
 			},
+			None,
 			None,
 		)
 		.await?;
@@ -1654,9 +1674,9 @@ pub(super) async fn confirm(
 			output[key] = value.clone();
 		}
 	}
-	// Confirming reports the committed Tasks' handoff as its own.
-	ToolOutcome::forward_handoff(&committed, &mut output)
-		.map_err(|error| Error::Conflict(error.to_string()))?;
+	// Confirming is an ordinary call: it reports the Tasks it started and the
+	// Conductor goes on. Its receipt must not announce a wait nobody enters.
+	ToolOutcome::Handoff(HandoffOutcome::Committed).write_receipt(&mut output);
 	Ok(output)
 }
 
@@ -2282,26 +2302,18 @@ async fn apply_next_group(
 			"This Task Plan proposal is no longer open.".into(),
 		));
 	}
-	// Adopting a Proposal that opened a Conductor Request applies what it
-	// holds, nothing else (ADR 0240 §3).
-	let adopted_request = match proposal {
-		Some(id) => state
-			.proposals
-			.iter()
-			.find(|p| p.id == id)
-			.and_then(|p| p.request.map(|request| (p, request))),
-		None => None,
-	};
-	if let Some((stored, request)) = adopted_request
-		&& (serde_json::to_value(&stored.change)? != serde_json::to_value(&change)?
-			|| serde_json::to_value(&stored.migrations)? != serde_json::to_value(&migrations)?)
+	// Adopting a Proposal applies what it holds, nothing else (ADR 0240 §3),
+	// whether or not it opened a Conductor Request.
+	let adopted = proposal.and_then(|id| state.proposals.iter().find(|p| p.id == id));
+	if let Some(stored) = adopted
+		&& !stored.holds(&change, &migrations)?
 	{
 		return Err(Error::Refused(format!(
-			"task_plan_apply(proposal={}) applies the Proposal as it was written, which this change differs from. Apply its stored change, or reject it with task_plan_reject (resolving {request}) and apply your own.",
+			"task_plan_apply(proposal={}) applies the Proposal as it was written, which this change differs from. Apply its stored change, or reject it with task_plan_reject and apply your own.",
 			stored.id
 		)));
 	}
-	let adopted_request = adopted_request.map(|(_, request)| request);
+	let adopted_request = adopted.and_then(|stored| stored.request);
 	let migrated_tasks: BTreeSet<String> = migrations.keys().cloned().collect();
 	let transition = match state
 		.plan
@@ -2599,6 +2611,7 @@ async fn apply_next_group(
 			f,
 			&mut **access.tx,
 			run.thread_id,
+			run.id,
 			id,
 			&change,
 		)
@@ -3249,6 +3262,14 @@ mod tests {
 				}
 			}]}
 		})).unwrap();
+		// The same operations on a later plan are still this proposal, with or
+		// without a Conductor Request; any other content is not.
+		assert_eq!(proposal.request, None);
+		let mut change = proposal.change.clone();
+		change.revision = 4;
+		assert!(proposal.holds(&change, &BTreeMap::new()).unwrap());
+		change.operations.clear();
+		assert!(!proposal.holds(&change, &BTreeMap::new()).unwrap());
 		let waits = proposal_waits(&state, &Confirmations::new(&state.results), &proposal);
 		assert_eq!(waits.len(), 1);
 		assert_eq!(waits[0].consumer, "verify");

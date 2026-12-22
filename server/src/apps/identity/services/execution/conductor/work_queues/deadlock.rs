@@ -1,5 +1,7 @@
 use super::super::Saved;
-use super::{OpenRequestKind, WorkQueueRuntime, queue_members_in_doc};
+use super::{
+	ItemParticipantStatus, ItemPhase, OpenRequestKind, WorkQueueRuntime, queue_members_in_doc,
+};
 use aidash_domain::topology::journal::EndKind;
 use aidash_domain::topology::team::{
 	Work,
@@ -8,6 +10,7 @@ use aidash_domain::topology::team::{
 		format_unresolvable_wait,
 	},
 };
+use aidash_domain::topology::work_queue::{QueueItemRecord, QueueItemStatus};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -248,6 +251,37 @@ pub(super) fn detect_runtime_cycles(state: &Saved) -> Vec<(String, BTreeSet<(Str
 		.collect()
 }
 
+/// Who moves an unsettled item next. The queue drives admission, judging and
+/// settlement by itself, except where it gave up: a Judgment Hold whose
+/// retries are spent and an item whose outcome is unknown stay until the
+/// Conductor decides (ADR 0211).
+fn item_owner(state: &Saved, queue: &str, item: &QueueItemRecord) -> ProgressOwner {
+	let judging_ended = state
+		.runtime
+		.queues
+		.get(queue)
+		.and_then(|rt| rt.executions.get(&item.item_id))
+		.is_some_and(|exec| exec.phase == ItemPhase::JudgmentHold)
+		&& state
+			.state
+			.current_attempt(queue, &item.item_id)
+			.is_some_and(|attempt| attempt.judge_exhausted());
+	if judging_ended || item.status == QueueItemStatus::NeedsReconciliation {
+		ProgressOwner::ConductorDispatch
+	} else {
+		ProgressOwner::Runnable
+	}
+}
+
+/// A seat whose Run ended while an Ask or a Conductor Request of its own is
+/// open is restarted by the reply, so it progresses through what it waits on.
+fn ended_owner(owner: ProgressOwner, waiting_for_reply: bool) -> ProgressOwner {
+	match owner {
+		ProgressOwner::Terminal if waiting_for_reply => ProgressOwner::Unbound,
+		owner => owner,
+	}
+}
+
 /// Overlay journal obligations on the Run activity snapshot. A protected
 /// stop retains its work and asks even when normal scheduling has stopped.
 /// Nodes of a Subnode are qualified with it, so the graphs of a Card's
@@ -309,8 +343,19 @@ pub(super) fn build_liveness_wait_graph(
 			graph.register_node(scope.team(seat), ProgressOwner::Runnable);
 		}
 	}
-	for (name, member) in runtime.draining_members.iter().chain(&runtime.members) {
+	for (name, member) in &runtime.draining_members {
 		graph.register_node(scope.team(name), owner(member.run));
+	}
+	for (name, member) in &runtime.members {
+		let waiting_for_reply = state
+			.state
+			.members
+			.get(name)
+			.is_some_and(|seat| seat.task == member.task && seat.waiting_for_reply);
+		graph.register_node(
+			scope.team(name),
+			ended_owner(owner(member.run), waiting_for_reply),
+		);
 	}
 	for (task, name) in &runtime.node_tasks {
 		let progress = if ends.contains(&(EndKind::Node, *task)) {
@@ -321,8 +366,8 @@ pub(super) fn build_liveness_wait_graph(
 		graph.register_node(scope.team(name), progress);
 	}
 	for (queue, rt) in &runtime.queues {
-		// The queue drives admission and settlement. ItemCompletion edges
-		// additionally require every unfinished participant to make progress.
+		// ItemCompletion edges additionally require every participant that
+		// still holds the item to make progress.
 		for item in rt
 			.state
 			.items
@@ -331,7 +376,7 @@ pub(super) fn build_liveness_wait_graph(
 		{
 			graph.register_node(
 				scope.queue_item(queue, &item.item_id),
-				ProgressOwner::Runnable,
+				item_owner(state, queue, item),
 			);
 		}
 		for (id, exec) in &rt.executions {
@@ -340,17 +385,41 @@ pub(super) fn build_liveness_wait_graph(
 			}
 			let item = scope.queue_item(queue, id);
 			let attempt = item_attempt(rt, id);
-			graph.register_node(item.clone(), ProgressOwner::Runnable);
+			if graph.owner(&item).is_none() {
+				graph.register_node(item.clone(), ProgressOwner::Runnable);
+			}
+			let seats = state
+				.state
+				.current_attempt(queue, id)
+				.map(|record| &record.participants);
 			for (name, participant) in &exec.participants {
 				let node = scope.item_participant(queue, id, attempt, name);
 				if participant.status.is_terminal() {
 					graph.register_node(node, ProgressOwner::Terminal);
 					continue;
 				}
-				graph.register_node(node.clone(), owner(participant.run));
-				// The item settles only once each of its unfinished Participants
+				let progress = if participant.status == ItemParticipantStatus::RetryPending {
+					// The host starts the seat's next Run by itself.
+					ProgressOwner::Runnable
+				} else {
+					let waiting_for_reply =
+						seats.and_then(|seats| seats.get(name)).is_some_and(|seat| {
+							seat.task == participant.task && seat.waiting_for_reply
+						});
+					ended_owner(owner(participant.run), waiting_for_reply)
+				};
+				graph.register_node(node.clone(), progress);
+				// The item settles only once each Participant that still holds it
 				// does, even one its Work no longer names: a Runnable item never
-				// stands in for a Participant without a progress owner.
+				// stands in for a Participant without a progress owner. A seat
+				// that handed its work on holds nothing.
+				if !exec.held_by(name)
+					&& !state
+						.state
+						.item_seat_awaits_conductor(queue, id, attempt, name)
+				{
+					continue;
+				}
 				let completes = graph.edges().iter().any(|edge| {
 					edge.waiter == item
 						&& edge.blocker == node
@@ -443,10 +512,7 @@ pub(super) fn detect_unresolvable_waits(
 
 #[cfg(test)]
 mod tests {
-	use super::super::{
-		ItemExecution, ItemParticipant, ItemParticipantKind, ItemParticipantStatus,
-		WorkQueueRuntime, queued_slots, teams,
-	};
+	use super::super::{ItemExecution, ItemParticipant, ItemParticipantKind, queued_slots, teams};
 	use super::*;
 	use aidash_domain::{
 		registry::EntityRef,
@@ -704,6 +770,117 @@ mod tests {
 			.filter(|edge| edge.waiter == item && edge.blocker == reader)
 			.count();
 		assert_eq!(edges, 1);
+	}
+
+	#[test]
+	fn a_seat_that_handed_its_work_on_no_longer_holds_the_item() {
+		let mut state = saved();
+		let parked = Uuid::new_v4();
+		reading_item(&mut state, Some(parked), 1);
+		let exec = state
+			.runtime
+			.queues
+			.get_mut("pages")
+			.unwrap()
+			.executions
+			.get_mut("p1")
+			.unwrap();
+		exec.work = Work::default();
+		let mut reviewer = exec.participants["reader"].clone();
+		exec.participants.get_mut("reader").unwrap().status = ItemParticipantStatus::Returned;
+		let reviewing = Uuid::new_v4();
+		reviewer.name = "reviewer".into();
+		reviewer.task = Uuid::new_v4();
+		reviewer.run = Some(reviewing);
+		exec.participants.insert("reviewer".into(), reviewer);
+		// The idle Reader sleeps on a generic watch, which proves nothing.
+		let watch = ProgressOwner::Resolver(
+			aidash_domain::run_state::WaitResolverSummary::ActivationWatch {
+				wake_at: chrono::Utc::now(),
+				team_wait: true,
+			},
+		);
+		let owners = BTreeMap::from([
+			(parked, watch.clone()),
+			(reviewing, ProgressOwner::Runnable),
+		]);
+		let item = WaitNode::queue_item("pages", "p1");
+		let gaps = |state: &Saved, owners: &BTreeMap<Uuid, ProgressOwner>| {
+			build_liveness_wait_graph(state, owners)
+				.find_unresolvable_for_conductor_wait(std::slice::from_ref(&item))
+				.missing_progress
+		};
+		assert!(gaps(&state, &owners).is_empty());
+
+		// A Reviewer at work without a Run owner still holds the item.
+		let lost = gaps(&state, &BTreeMap::from([(parked, watch.clone())]));
+		assert_eq!(lost.len(), 1);
+		assert_eq!(
+			lost[0].terminal_blocker,
+			WaitNode::item_participant("pages", "p1", "reviewer")
+		);
+
+		// The host restarts a seat due a retry by itself.
+		state
+			.runtime
+			.queues
+			.get_mut("pages")
+			.unwrap()
+			.executions
+			.get_mut("p1")
+			.unwrap()
+			.participants
+			.get_mut("reviewer")
+			.unwrap()
+			.status = ItemParticipantStatus::RetryPending;
+		let ended = BTreeMap::from([(parked, watch), (reviewing, ProgressOwner::Terminal)]);
+		assert!(gaps(&state, &ended).is_empty());
+	}
+
+	#[test]
+	fn a_seat_that_ended_with_a_question_open_follows_its_answer() {
+		let mut state = saved();
+		let run = Uuid::new_v4();
+		let asker = member(Some(run));
+		let mut seat = topology::journal::Member {
+			task: asker.task,
+			run: Some(run),
+			run_ended: true,
+			returned: false,
+			pending: vec![],
+			receives_node_inputs: false,
+			stopped: false,
+			waiting_for_reply: true,
+		};
+		state.runtime.members.insert("feeder".into(), asker);
+		state.state.members.insert("feeder".into(), seat.clone());
+		let owners = BTreeMap::from([(run, ProgressOwner::Terminal)]);
+		let feeder = WaitNode::team("feeder");
+		let owner = |state: &Saved| {
+			build_liveness_wait_graph(state, &owners)
+				.owner(&feeder)
+				.cloned()
+		};
+		assert_eq!(owner(&state), Some(ProgressOwner::Unbound));
+		seat.waiting_for_reply = false;
+		state.state.members.insert("feeder".into(), seat);
+		assert_eq!(owner(&state), Some(ProgressOwner::Terminal));
+	}
+
+	#[test]
+	fn an_item_whose_outcome_is_unknown_waits_for_the_conductor() {
+		let mut state = saved();
+		reading_item(&mut state, None, 1);
+		let queue = state.runtime.queues.get_mut("pages").unwrap();
+		queue.executions.clear();
+		queue
+			.state
+			.record_acp_unknown_disconnect("p1", "The harness connection was lost".into());
+		let graph = build_liveness_wait_graph(&state, &BTreeMap::new());
+		let item = WaitNode::queue_item("pages", "p1");
+		assert_eq!(graph.owner(&item), Some(&ProgressOwner::ConductorDispatch));
+		let gaps = graph.find_unresolvable_for_conductor_wait(&[item]);
+		assert_eq!(gaps.missing_progress[0].gap, ProgressGap::ConductorOnly);
 	}
 
 	#[test]

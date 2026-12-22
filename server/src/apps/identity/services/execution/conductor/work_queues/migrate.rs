@@ -9,7 +9,20 @@
 //! which never wake the old Run; and the successor seats start last.
 use super::*;
 use crate::apps::identity::services::execution::conductor::requests::{self, CardLedger, HeldTeam};
-use aidash_domain::conductor_request::{ItemScope, LedgerCommand, RequestOrigin};
+use aidash_domain::{
+	RunControl, RunState, WaitingState,
+	conductor_request::{ConductorRequestLedger, ItemScope, LedgerCommand},
+	topology::journal::AttemptRecord,
+};
+
+/// What one seat that carries the item on takes with it.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CarriedSeat {
+	/// Its open requests, which the Migration itself answers.
+	asked: Vec<String>,
+	/// Decided replies its old Run never read.
+	replies: Vec<String>,
+}
 
 /// What a Migration moves and why.
 pub(crate) struct ItemMigration<'a> {
@@ -103,7 +116,7 @@ pub(crate) async fn migrate_item(
 				state.revision
 			))
 		})?;
-	let seats = carried_seats(ledger, subnode_id, scope, &exec);
+	let seats = carried_seats(&ledger.ledger, subnode_id, scope, &exec);
 	check_seats(&pinned_doc, queue_name, &exec, &seats)?;
 	check_pinned_recipients(&pinned_doc, queue_name, &exec)?;
 
@@ -116,6 +129,14 @@ pub(crate) async fn migrate_item(
 	if subnode.state != aidash_domain::subnodes::State::Active {
 		return Err(Error::Conflict("The Work Queue team has ended.".into()));
 	}
+	let attempt = state
+		.state
+		.queues
+		.get(queue_name)
+		.and_then(|queue| queue.attempts.get(item_id))
+		.and_then(|attempts| attempts.get(&scope.attempt))
+		.ok_or_else(|| Error::Conflict(format!("Item {item_id} has no current attempt.")))?;
+	hold_old_seats(&mut **access.tx, attempt).await?;
 	let successor_attempt = scope.attempt + 1;
 	let criteria = balancing.effective_criteria(&row.spec).to_owned();
 	let doc_json = serde_json::to_string(&pinned_doc)?;
@@ -172,6 +193,7 @@ pub(crate) async fn migrate_item(
 			successor_attempt,
 			migration: migration.to_owned(),
 		},
+		Some(conductor.id),
 		Some(HeldTeam {
 			subnode: subnode_id,
 			team: &mut state,
@@ -195,9 +217,9 @@ pub(crate) async fn migrate_item(
 		.collect();
 	let notices: Vec<PendingItemNotice> = seats
 		.iter()
-		.map(|(seat, requests)| PendingItemNotice {
+		.map(|(seat, carried)| PendingItemNotice {
 			recipient: Some(seat.clone()),
-			messages: successor_notice(revision, migration, successor_attempt, requests),
+			messages: successor_notice(revision, migration, successor_attempt, carried),
 		})
 		.collect();
 	{
@@ -213,6 +235,8 @@ pub(crate) async fn migrate_item(
 				prog.evidence_requirements = evidence;
 				prog.playbook_instructions = instructions;
 				prog.pending_notices.extend(notices);
+				// The successor Runs never saw the files the old ones received.
+				requeue_delivered_files(prog);
 				push_progress_event(
 					prog,
 					"migrate",
@@ -269,40 +293,69 @@ pub(crate) async fn migrate_item(
 	Ok(successor)
 }
 
-/// Each seat that carries the item on, with the requests it had open. A
-/// seat still working, or one whose request the Migration transfers,
-/// carries on; a seat that already finished does not start again.
+/// Lock every live Run of the old attempt and refuse unless each has stopped
+/// or is parked with nothing in flight (ADR 0213). The row locks keep a worker
+/// from claiming one before the Migration commits. A person's pause, a Run
+/// being cancelled and a pending human question all keep the item where it is.
+async fn hold_old_seats(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	attempt: &AttemptRecord,
+) -> Result<()> {
+	for record in attempt.runs.values().filter(|record| record.is_live()) {
+		let run = RunInput::locked_run(&mut *tx, record.run).await?;
+		if !settled_for_move(&run.state, run.control, run.lease_owner.is_some()) {
+			let seat = attempt
+				.participants
+				.iter()
+				.find(|(_, seat)| seat.task == record.task)
+				.map_or("the item", |(name, _)| name.as_str());
+			return Err(Error::Refused(format!(
+				"Wait for {seat}'s active operation, question or stop to settle before migrating the item, or use continue_item."
+			)));
+		}
+	}
+	Ok(())
+}
+
+/// Whether nothing a Run started can still act: it ended, or an active Run
+/// waits on its team or a timer and no worker holds it.
+fn settled_for_move(state: &RunState, control: RunControl, leased: bool) -> bool {
+	state.phase().is_terminal()
+		|| control == RunControl::Active
+			&& !leased
+			&& matches!(
+				state,
+				RunState::Waiting(wait)
+					if matches!(**wait, WaitingState::TaskWait { .. } | WaitingState::Timer { .. })
+			)
+}
+
+/// Each seat that carries the item on, with what its requests left it. A
+/// seat still working, or one whose request or unread reply the Migration
+/// transfers, carries on; a seat that already finished does not start again.
 fn carried_seats(
-	ledger: &CardLedger,
+	ledger: &ConductorRequestLedger,
 	subnode: Uuid,
 	scope: &ItemScope,
 	exec: &ItemExecution,
-) -> BTreeMap<String, Vec<String>> {
-	let mut seats: BTreeMap<String, Vec<String>> = exec
+) -> BTreeMap<String, CarriedSeat> {
+	let mut seats: BTreeMap<String, CarriedSeat> = exec
 		.participants
 		.iter()
 		.filter(|(_, seat)| !seat.status.is_terminal())
-		.map(|(name, _)| (name.clone(), Vec::new()))
+		.map(|(name, _)| (name.clone(), CarriedSeat::default()))
 		.collect();
-	for request in ledger.ledger.open_requests() {
-		if let RequestOrigin::WorkQueueParticipant {
-			subnode: origin,
-			queue,
-			item_id,
-			attempt,
-			participant,
-			..
-		} = request.origin()
-			&& *origin == subnode
-			&& *queue == scope.queue
-			&& *item_id == scope.item
-			&& *attempt == scope.attempt
-		{
-			seats.entry(participant.clone()).or_default().push(format!(
-				"{} ({})",
-				request.id(),
-				request.text()
-			));
+	for request in ledger.unsettled_in_item(subnode, scope) {
+		let Some(seat) = request.origin().seat() else {
+			continue;
+		};
+		let carried = seats.entry(seat.participant).or_default();
+		if request.is_open() {
+			carried
+				.asked
+				.push(format!("{} ({})", request.id(), request.text()));
+		} else {
+			carried.replies.push(requests::reply_notice(request));
 		}
 	}
 	seats
@@ -315,7 +368,7 @@ fn check_seats(
 	doc: &Topology,
 	queue: &str,
 	exec: &ItemExecution,
-	seats: &BTreeMap<String, Vec<String>>,
+	seats: &BTreeMap<String, CarriedSeat>,
 ) -> Result<()> {
 	let members = queue_members_in_doc(doc, queue).unwrap_or_default();
 	let holders = seats
@@ -351,18 +404,139 @@ fn successor_notice(
 	revision: i64,
 	migration: &str,
 	attempt: u32,
-	requests: &[String],
+	carried: &CarriedSeat,
 ) -> Vec<String> {
 	let mut messages = vec![format!(
 		"The Conductor moved this item to Topology revision {revision} (Migration {migration}); \
 		 this is attempt {attempt}. The previous attempt was stopped. Its confirmed outputs, \
 		 files and open Asks carry over: continue from them under the new revision."
 	)];
-	if !requests.is_empty() {
+	if !carried.asked.is_empty() {
 		messages.push(format!(
 			"The Migration answers what you asked the Conductor: {}",
-			requests.join("; ")
+			carried.asked.join("; ")
 		));
 	}
+	messages.extend(carried.replies.iter().cloned());
 	messages
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use aidash_domain::{
+		conductor_request::{
+			ConductorRequestId, ConductorRequestKind, ConductorSeat, JournalLink, OpenRequest,
+			Reply, RequestOrigin,
+		},
+		run_state::{ReadyState, ResumeState},
+		topology::work_queue::execution::{
+			ItemParticipant, ItemParticipantKind, ItemParticipantStatus, ItemSource,
+		},
+	};
+
+	const CARD: Uuid = Uuid::from_u128(0xca7d);
+	const SUBNODE: Uuid = Uuid::from_u128(0x51);
+
+	fn scope() -> ItemScope {
+		ItemScope {
+			queue: "pages".into(),
+			item: "page-1".into(),
+			attempt: 1,
+		}
+	}
+
+	fn question(ledger: &mut ConductorRequestLedger, who: &str, seq: u64) -> ConductorRequestId {
+		let (task, run) = (
+			Uuid::from_u128(0x7a + u128::from(seq)),
+			Uuid::from_u128(0x9a + u128::from(seq)),
+		);
+		ledger
+			.apply(LedgerCommand::Open(OpenRequest {
+				admission_key: who.into(),
+				kind: ConductorRequestKind::ConductorQuestion,
+				origin: RequestOrigin::WorkQueueParticipant {
+					subnode: SUBNODE,
+					queue: "pages".into(),
+					item_id: "page-1".into(),
+					attempt: 1,
+					source: ItemSource {
+						task,
+						run,
+						attempt: 1,
+					},
+					participant: who.into(),
+					task,
+					run,
+				},
+				proposal: None,
+				text: format!("{who} asks for the format."),
+				journal: Some(JournalLink {
+					subnode: SUBNODE,
+					sequence: seq,
+				}),
+			}))
+			.unwrap();
+		ConductorRequestId::mint(CARD, who)
+	}
+
+	#[test]
+	fn a_moved_seat_carries_its_open_request_and_its_unread_reply() {
+		let mut ledger = ConductorRequestLedger::new(
+			CARD,
+			ConductorSeat::Accepting {
+				run: Uuid::from_u128(0xc0),
+			},
+		);
+		let answered = question(&mut ledger, "reader", 1);
+		let open = question(&mut ledger, "writer", 2);
+		ledger
+			.apply(LedgerCommand::Reply {
+				request: answered,
+				reply: Reply::Answer("Use Markdown.".into()),
+			})
+			.unwrap();
+		let mut exec = ItemExecution::new("page-1", 1, BTreeSet::from(["reader".to_owned()]));
+		for (name, status) in [
+			("reader", ItemParticipantStatus::Waiting),
+			("done", ItemParticipantStatus::Completed),
+		] {
+			exec.participants.insert(
+				name.into(),
+				ItemParticipant {
+					name: name.into(),
+					kind: ItemParticipantKind::Agent,
+					task: Uuid::new_v4(),
+					run: None,
+					status,
+					attempts: 1,
+					wait_reason: None,
+					role_prompt: None,
+				},
+			);
+		}
+
+		let seats = carried_seats(&ledger, SUBNODE, &scope(), &exec);
+		assert_eq!(seats.keys().collect::<Vec<_>>(), ["reader", "writer"]);
+		assert!(seats["reader"].asked.is_empty());
+		assert!(seats["reader"].replies[0].contains("Use Markdown."));
+		assert!(seats["writer"].asked[0].contains(&open.to_string()));
+		let notice = successor_notice(2, "m1", 2, &seats["reader"]);
+		assert!(notice.iter().any(|text| text.contains("Use Markdown.")));
+	}
+
+	#[test]
+	fn an_item_moves_only_once_its_old_runs_can_no_longer_act() {
+		let parked = RunState::Waiting(Box::new(WaitingState::TaskWait {
+			wake_at: Utc::now(),
+			cursor: 0,
+			resume: ResumeState::Ready(ReadyState::default()),
+		}));
+		let working = RunState::Ready(ReadyState::default());
+		assert!(settled_for_move(&parked, RunControl::Active, false));
+		// A worker still holds it, or a person paused it.
+		assert!(!settled_for_move(&parked, RunControl::Active, true));
+		assert!(!settled_for_move(&parked, RunControl::Paused, false));
+		assert!(!settled_for_move(&working, RunControl::Active, false));
+	}
 }

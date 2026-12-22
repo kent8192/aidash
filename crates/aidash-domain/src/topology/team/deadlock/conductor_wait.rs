@@ -68,7 +68,8 @@ pub struct ConductorWaitGaps {
 	/// the Conductor.
 	pub missing_progress: Vec<UnprovenWait>,
 	/// Join edges anywhere on the graph whose mandatory branch cannot
-	/// progress without the Conductor. `node` is the Join.
+	/// progress without the Conductor, or ended without delivering its piece.
+	/// `node` is the Join.
 	pub missing_join_branches: Vec<UnprovenWait>,
 	/// Whether at least one awaited dependency makes progress on its own. A
 	/// wait on nothing, or only on ended work, is woken by the ceiling alone.
@@ -95,7 +96,7 @@ enum Standing {
 
 fn owner_standing(owner: &ProgressOwner) -> Standing {
 	match owner {
-		ProgressOwner::Runnable => Standing::Proves,
+		ProgressOwner::Runnable | ProgressOwner::HostDelivery => Standing::Proves,
 		ProgressOwner::ConductorDispatch => Standing::ConductorOnly,
 		ProgressOwner::Resolver(summary) => resolver_standing(summary),
 		ProgressOwner::WorkQueueWait
@@ -126,11 +127,13 @@ fn resolver_standing(summary: &WaitResolverSummary) -> Standing {
 		| WaitResolverSummary::CardSettle
 		| WaitResolverSummary::Intervention { .. }
 		| WaitResolverSummary::IdentityAutoRecovery { .. }
-		| WaitResolverSummary::TenantDeletion
-		| WaitResolverSummary::PendingConductorDelivery => Standing::Proves,
+		| WaitResolverSummary::TenantDeletion => Standing::Proves,
 		// A task_wait (the 1-hour ceiling included) or Task Plan dependencies:
-		// woken only by what it waits on.
-		WaitResolverSummary::ActivationWatch { .. } => Standing::Follows,
+		// woken only by what it waits on. A Run parked for a decided reply is
+		// the same: its own claim is no proof, the ledger's delivery is
+		// (`ProgressOwner::HostDelivery`).
+		WaitResolverSummary::ActivationWatch { .. }
+		| WaitResolverSummary::PendingConductorDelivery => Standing::Follows,
 		WaitResolverSummary::AwaitingConductorDecision => Standing::ConductorOnly,
 	}
 }
@@ -150,8 +153,9 @@ impl WaitGraph {
 	fn standing(&self, node: &WaitNode) -> Standing {
 		match node {
 			WaitNode::Conductor => Standing::ConductorOnly,
-			// Routing nodes: their answer comes from where they lead.
-			WaitNode::Request { .. } | WaitNode::ConductorRequest { .. } => Standing::Follows,
+			// Routing nodes: their answer comes from where they lead. A decided
+			// Conductor Request leads to the host's delivery, its owner.
+			WaitNode::Request { .. } => Standing::Follows,
 			_ => self.owner(node).map_or(Standing::Follows, owner_standing),
 		}
 	}
@@ -162,6 +166,24 @@ impl WaitGraph {
 			None => ProgressGap::UnregisteredLeaf,
 			Some(ProgressOwner::Unbound) => ProgressGap::MissingOwner,
 			Some(_) => ProgressGap::NoIndependentProof,
+		}
+	}
+
+	/// Why `edge` stops its waiter from progressing, once its blocker is
+	/// decided. Ended work blocks nothing, except on a Join: a Join edge stands
+	/// only while its branch still holds an unfinished piece, and a branch that
+	/// ended holding one never delivers it.
+	fn edge_gap(
+		&self,
+		status: &BTreeMap<&WaitNode, Status>,
+		edge: &WaitEdge,
+	) -> Option<ProgressGap> {
+		match status.get(&edge.blocker) {
+			Some(Status::Dead { gap, .. }) => Some(*gap),
+			Some(Status::Done) if edge.kind == WaitKind::Join => {
+				Some(ProgressGap::NoIndependentProof)
+			}
+			_ => None,
 		}
 	}
 
@@ -219,19 +241,13 @@ impl WaitGraph {
 					continue;
 				}
 				let edges = out.get(node).unwrap_or(&empty);
-				let decided = if let Some(&dead) = edges.iter().find(|&&edge| {
-					matches!(
-						status.get(&self.edges[edge].blocker),
-						Some(Status::Dead { .. })
-					)
+				let decided = if let Some((via, gap)) = edges.iter().find_map(|&edge| {
+					self.edge_gap(&status, &self.edges[edge])
+						.map(|gap| (edge, gap))
 				}) {
-					let Some(Status::Dead { gap, .. }) = status.get(&self.edges[dead].blocker)
-					else {
-						unreachable!("the blocker was just found dead");
-					};
 					Some(Status::Dead {
-						gap: *gap,
-						via: Some(dead),
+						gap,
+						via: Some(via),
 					})
 				} else if edges
 					.iter()
@@ -314,12 +330,6 @@ impl WaitGraph {
 	/// nothing, so it never feeds destructive cycle handling.
 	pub fn find_unresolvable_for_conductor_wait(&self, awaits: &[WaitNode]) -> ConductorWaitGaps {
 		let status = self.conductor_wait_status();
-		let dead = |node: &WaitNode| match status.get(node) {
-			Some(Status::Live | Status::Done) => false,
-			Some(Status::Dead { .. }) => true,
-			// Unknown to the graph: a leaf nothing registers.
-			None => true,
-		};
 		let mut gaps = ConductorWaitGaps::default();
 		let mut reported = BTreeSet::new();
 		for node in awaits {
@@ -347,10 +357,13 @@ impl WaitGraph {
 		}
 		let mut joins = BTreeSet::new();
 		for edge in &self.edges {
-			if edge.kind != WaitKind::Join
-				|| !dead(&edge.blocker)
-				|| !joins.insert((&edge.waiter, &edge.blocker))
-			{
+			if edge.kind != WaitKind::Join {
+				continue;
+			}
+			let Some(gap) = self.edge_gap(&status, edge) else {
+				continue;
+			};
+			if !joins.insert((&edge.waiter, &edge.blocker)) {
 				continue;
 			}
 			let branch = self.unproven(&status, &edge.blocker);
@@ -360,7 +373,7 @@ impl WaitGraph {
 				node: edge.waiter.clone(),
 				terminal_blocker: branch.terminal_blocker,
 				path,
-				gap: branch.gap,
+				gap,
 			});
 		}
 		gaps

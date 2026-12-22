@@ -99,6 +99,14 @@ async fn post_locked(
 	if document.len() > aidash_domain::topology::MAX_DOCUMENT_BYTES {
 		return Err(Error::Invalid("Topology document exceeds 256 KiB.".into()));
 	}
+	use crate::authorization::execution::conductor::requests;
+	// The Card's head comes before the Conductor's Run row, which
+	// `root_execution` and the admission below take, and before the Conductor
+	// or its ending state is read (ADR 0240 §6, invariants 1 & 4). A wait
+	// being saved holds the head and then wants that same Run row.
+	requests::lock(&mut **lease.tx(), thread)
+		.await?
+		.ok_or_else(|| Error::Conflict("The Card is closed or unavailable.".into()))?;
 	if conducted::closed(lease.tx(), thread).await? {
 		return Err(Error::Conflict("The Thread is closed.".into()));
 	}
@@ -107,25 +115,13 @@ async fn post_locked(
 		.filter(|(r, _)| r.agent_id == aidash_domain::tool::conductor::ID)
 		.ok_or(Error::Forbidden)?;
 	authorize_migration_controls(lease.access_mut(), thread, edit).await?;
-	use crate::authorization::execution::conductor::requests;
 	// An admitted Graph View edit opens a Conductor Request under the
-	// contract (ADR 0240 §1). The Card's head comes before the Conductor's
-	// inbox head, which the admission below takes.
+	// contract (ADR 0240 §1).
 	let admission = format!("graph-view:{key}");
-	let conductor = if f.store.conductor_requests_enabled() {
-		// Take the Card's head before reading the Conductor or its ending
-		// state (ADR 0240 §6, invariants 1 & 4).
-		requests::lock(&mut **lease.tx(), thread)
-			.await?
-			.ok_or_else(|| Error::Conflict("The Card is closed or unavailable.".into()))?;
-		let conductor = requests::contract(&f.store, &mut **lease.tx(), thread).await?;
-		if let Some(conductor) = &conductor {
-			requests::refuse_if_ending(&mut **lease.tx(), conductor).await?;
-		}
-		conductor
-	} else {
-		None
-	};
+	let conductor = requests::contract(&f.store, &mut **lease.tx(), thread).await?;
+	if let Some(conductor) = &conductor {
+		requests::refuse_if_ending(&mut **lease.tx(), conductor).await?;
+	}
 	let contract = conductor.is_some();
 	if edit.task_plan {
 		use crate::authorization::execution::conductor::plan;
@@ -337,6 +333,7 @@ async fn open_person_request(
 			text: reason.into(),
 			journal: None,
 		}),
+		None,
 		None,
 	)
 	.await?;

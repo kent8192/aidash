@@ -12,6 +12,16 @@ pub struct ItemScope {
 	pub attempt: u32,
 }
 
+/// An item attempt a Migration replaced, kept whether or not it held any
+/// request, so nothing opens under the replaced attempt again (ADR 0240 §3).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub(super) struct MigratedAttempt {
+	pub(super) subnode: Uuid,
+	pub(super) item: ItemScope,
+	pub(super) successor_attempt: u32,
+	pub(super) migration: String,
+}
+
 /// Who sent a Conductor Request. It never changes after admission, so a
 /// replacement, stop, reassignment, successor Run or Conductor handover never
 /// rewrites provenance (ADR 0240 §2).
@@ -170,6 +180,12 @@ impl RequestRecipient {
 	pub fn authorizes(&self, reader: &ReaderRun<'_>) -> bool {
 		self.holds_seat(reader)
 			&& matches!(self, Self::Participant { run: Some(run), .. } if *run == reader.run)
+	}
+
+	/// Another live Run holds the reader's seat and Task now.
+	pub fn supersedes(&self, reader: &ReaderRun<'_>) -> bool {
+		self.holds_seat(reader)
+			&& matches!(self, Self::Participant { run: Some(run), .. } if *run != reader.run)
 	}
 
 	pub(super) fn run(&self) -> Option<(Uuid, Uuid)> {

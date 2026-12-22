@@ -4012,6 +4012,8 @@ impl Store {
 		kind: aidash_domain::run_state::RunEventKind,
 	) -> Result<Run> {
 		let mut tx = self.pool.begin(scope).await?;
+		crate::authorization::execution::conductor::requests::observe_replies(self, &mut *tx, run)
+			.await?;
 		let (saved, closed, wakes) = match self.save_run_in(&mut tx, run, worker, kind).await {
 			// The stale response's attempt closes as discarded once the save
 			// that would have accepted it is rolled back.
@@ -4051,6 +4053,7 @@ impl Store {
 		use crate::authorization::execution::conductor::requests;
 		use aidash_application::ports::execution::{GatedSave, WaitGate};
 		let mut tx = self.pool.begin(scope).await?;
+		requests::observe_replies(self, &mut *tx, run).await?;
 		match gate {
 			WaitGate::ConductorAbandon { wait, tasks } => {
 				if let Some((denial, _)) =

@@ -511,26 +511,6 @@ impl ToolOutcome {
 			| ToolContinuation::AwaitOperation { .. } => {}
 		}
 	}
-
-	/// Copy the continuation `committed` announces into `receipt`, for a tool
-	/// that reports another tool's committed handoff as its own.
-	pub fn forward_handoff(
-		committed: &Value,
-		receipt: &mut Value,
-	) -> Result<(), ContinuationError> {
-		let outcome = match ToolContinuation::decode_wait_receipt(
-			WaitReceipt::ConductorHandoff,
-			committed,
-		)? {
-			ToolContinuation::AwaitTeam(TeamWaitCause::Handoff { tasks, wait_tasks }) => {
-				HandoffOutcome::Team { tasks, wait_tasks }
-			}
-			ToolContinuation::AwaitSingleHandoff { task_id } => HandoffOutcome::Single { task_id },
-			_ => HandoffOutcome::Committed,
-		};
-		Self::Handoff(outcome).write_receipt(receipt);
-		Ok(())
-	}
 }
 
 #[cfg(test)]

@@ -21,6 +21,33 @@ fn record() -> QueueItemRecord {
 	.unwrap()
 }
 
+#[test]
+fn only_a_seat_with_work_left_holds_its_item() {
+	let mut exec = execution();
+	assert!(exec.held_by("a"));
+	assert!(!exec.held_by("absent"));
+	for (status, holds) in [
+		(ItemParticipantStatus::Returned, false),
+		(ItemParticipantStatus::Waiting, false),
+		(ItemParticipantStatus::RetryPending, true),
+		(ItemParticipantStatus::Completed, false),
+	] {
+		exec.participants.get_mut("a").unwrap().status = status;
+		assert_eq!(exec.held_by("a"), holds, "{status:?}");
+	}
+	// A question it asked and did not get an answer to still holds the item.
+	exec.open_requests.push(OpenRequest {
+		request_id: "ask-1".into(),
+		asker: "a".into(),
+		asker_task: Uuid::nil(),
+		target: "b".into(),
+		thread: "a-b".into(),
+		kind: OpenRequestKind::Internal,
+		child_task_id: None,
+	});
+	assert!(exec.held_by("a"));
+}
+
 fn execution() -> ItemExecution {
 	from_value(json!({
 		"item_id":"i","revision":1,"phase":"running","participants":{

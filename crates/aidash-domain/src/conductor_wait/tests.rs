@@ -379,7 +379,6 @@ fn external_resolvers_permit_without_any_runnable_seat() {
 		}),
 		ProgressOwner::Resolver(WaitResolverSummary::TenantDeletion),
 		ProgressOwner::Resolver(WaitResolverSummary::CardSettle),
-		ProgressOwner::Resolver(WaitResolverSummary::PendingConductorDelivery),
 		ProgressOwner::Resolver(WaitResolverSummary::DutyObservation { wake_at: at() }),
 		ProgressOwner::HumanProtectedStop,
 		ProgressOwner::DeferredBusyRetry,
@@ -415,8 +414,14 @@ fn external_resolvers_permit_without_any_runnable_seat() {
 			"{owner:?}"
 		);
 	}
-	// A generic watch, the 1-hour ceiling included, proves nothing.
-	for owner in [watch(true), watch(false)] {
+	// A generic watch, the 1-hour ceiling included, proves nothing. Neither
+	// does a Run's own claim that a reply is coming when the Card's ledger
+	// holds no such delivery.
+	for owner in [
+		watch(true),
+		watch(false),
+		ProgressOwner::Resolver(WaitResolverSummary::PendingConductorDelivery),
+	] {
 		let denial = CardWaitSnapshot::new(&ledger, graph_with(owner.clone()))
 			.evaluate(abandon(AbandoningWait::TaskWait, &[seat(FIRST, "lead")]))
 			.unwrap_err();
@@ -431,6 +436,81 @@ fn external_resolvers_permit_without_any_runnable_seat() {
 		);
 		assert!(denial.awaits_nothing());
 	}
+}
+
+#[test]
+fn only_the_ledgers_own_delivery_backs_a_wait_for_a_reply() {
+	let asker = seat(FIRST, "writer");
+	let evaluate = |ledger: &ConductorRequestLedger| {
+		let mut graph = WaitGraph::default();
+		graph.register_node(
+			asker.clone(),
+			ProgressOwner::Resolver(WaitResolverSummary::PendingConductorDelivery),
+		);
+		CardWaitSnapshot::new(ledger, graph)
+			.evaluate(abandon(
+				AbandoningWait::TeamWait,
+				std::slice::from_ref(&asker),
+			))
+			.map(|_| ())
+			.map_err(|denial| denial.missing_progress()[0].gap)
+	};
+	let mut ledger = ledger();
+	open(&mut ledger, "q", FIRST, "writer");
+	ledger
+		.apply(LedgerCommand::Reply {
+			request: id("q"),
+			reply: Reply::Answer("The shared one".into()),
+		})
+		.unwrap();
+	assert_eq!(evaluate(&ledger), Ok(()));
+	// Once the Run read the reply, nothing is on its way to it any more.
+	let run = Uuid::from_u128(0xa1);
+	ledger
+		.apply(LedgerCommand::ReplyObserved {
+			request: id("q"),
+			run,
+			input: id("q").resolution_input(run),
+		})
+		.unwrap();
+	assert_eq!(evaluate(&ledger), Err(ProgressGap::NoIndependentProof));
+}
+
+#[test]
+fn a_refusal_names_the_tools_that_settle_each_kind_of_request() {
+	let mut ledger = ledger();
+	let proposal = Uuid::from_u128(0x9409);
+	ledger
+		.apply(LedgerCommand::Open(OpenRequest {
+			admission_key: "plan".into(),
+			kind: ConductorRequestKind::TopologyRequest,
+			origin: RequestOrigin::Person {
+				message: Uuid::from_u128(0x3e55),
+			},
+			proposal: Some(proposal),
+			text: "Split the review".into(),
+			journal: None,
+		}))
+		.unwrap();
+	let message = |ledger: &ConductorRequestLedger| {
+		CardWaitSnapshot::new(ledger, WaitGraph::default())
+			.evaluate(ConductorWaitIntent::Complete)
+			.unwrap_err()
+			.message()
+	};
+	let only = message(&ledger);
+	assert!(only.contains(&format!("task_plan_apply(proposal=\"{proposal}\")")));
+	assert!(only.contains(&format!(
+		"task_plan_reject(proposal=\"{proposal}\", reason)"
+	)));
+	assert!(!only.contains("request_reply"), "{only}");
+	open(&mut ledger, "q", FIRST, "writer");
+	let both = message(&ledger);
+	assert!(
+		both.contains(&format!("Answer or decline {} with request_reply", id("q"))),
+		"{both}"
+	);
+	assert!(both.contains("task_plan_apply(proposal="), "{both}");
 }
 
 #[test]
@@ -481,6 +561,20 @@ fn a_mandatory_join_without_a_branch_denies_completion_and_waits() {
 	assert_eq!(
 		denial.missing_join_branches()[0].gap,
 		ProgressGap::MissingOwner
+	);
+
+	// A branch whose Run ended with its piece unfinished never arrives.
+	graph.register_node(seat(SECOND, "right"), ProgressOwner::Terminal);
+	let denial = CardWaitSnapshot::new(&ledger, graph.clone())
+		.evaluate(ConductorWaitIntent::Complete)
+		.unwrap_err();
+	assert_eq!(
+		denial.missing_join_branches()[0].gap,
+		ProgressGap::NoIndependentProof
+	);
+	assert_eq!(
+		denial.missing_join_branches()[0].terminal_blocker,
+		seat(SECOND, "right")
 	);
 
 	graph.register_node(seat(SECOND, "right"), ProgressOwner::Runnable);

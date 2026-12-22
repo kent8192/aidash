@@ -17,6 +17,9 @@ use aidash_domain::{
 pub(crate) struct ItemSeat {
 	pub(crate) scope: ItemScope,
 	pub(crate) source: ItemSource,
+	/// The Item Task: what the item's Participants write is visible to this
+	/// item only (ADR 0209).
+	pub(crate) item_task: Uuid,
 }
 
 /// One Participant request call, after the caller authorized the seat.
@@ -45,6 +48,16 @@ fn text<'a>(input: &'a Value, field: &str) -> Result<&'a str> {
 		.map(str::trim)
 		.filter(|text| !text.is_empty())
 		.ok_or_else(|| Error::Invalid(format!("{field} must be a non-empty string.")))
+}
+
+/// Who may read the recorded text of a request: the requester's own item, or
+/// its team's Thread.
+fn request_audience(thread: Uuid, item: Option<&ItemSeat>) -> aidash_domain::provenance::Audience {
+	use aidash_domain::provenance::Audience;
+	match item {
+		Some(seat) => Audience::Item(seat.item_task),
+		None => Audience::Thread(thread),
+	}
 }
 
 /// Route and admit one Participant request. Returns the tool result; the
@@ -94,13 +107,15 @@ pub(crate) async fn participant_request(
 		.await?
 		.ok_or_else(|| Error::Conflict("The Card is closed.".into()))?;
 	let Some(conductor) = contract(&f.store, &mut **access.tx, card).await? else {
-		// Before activation only a team member's legacy Topology Request
-		// exists, and it never reaches this intake (ADR 0240 §8).
+		// Before activation only the legacy Topology Request exists, and it
+		// never reaches this intake (ADR 0240 §8).
 		return Err(Error::Refused(INACTIVE.into()));
 	};
 	refuse_if_ending(&mut **access.tx, &conductor).await?;
 	let id = ConductorRequestId::mint(card, key);
-	let held = state.state.send_holds.contains_key(who);
+	let held = state
+		.state
+		.send_held(who, item.as_ref().map(|seat| &seat.scope));
 	let mut proposal = None;
 	let mut review = None;
 	if let Some(change) = change {
@@ -174,9 +189,13 @@ pub(crate) async fn participant_request(
 		}
 		return Ok(super::super::teams::send_refusal(reason));
 	}
+	let from_item = item.is_some();
 	let topology_message = kind == ConductorRequestKind::TopologyRequest && proposal.is_none();
-	if topology_message {
-		let audience = aidash_domain::provenance::Audience::Thread(run.thread_id);
+	// The requester's Subnode Thread records what it asked; the Conductor's
+	// own wake is separate. Text from inside a Work Queue item stays with
+	// that item: other items share the Thread but not the audience.
+	if proposal.is_none() {
+		let audience = request_audience(run.thread_id, item.as_ref());
 		let sender = run.executor_subject(f.config.deployment.as_str());
 		let published = Message::publish_message(
 			&mut **access.tx,
@@ -236,6 +255,7 @@ pub(crate) async fn participant_request(
 				sequence: event.sequence,
 			}),
 		}),
+		None,
 		Some(HeldTeam {
 			subnode,
 			team: state,
@@ -243,18 +263,23 @@ pub(crate) async fn participant_request(
 	)
 	.await?;
 	if topology_message {
+		let mut data = json!({
+			"message_id": message,
+			"request_id": id.to_string(),
+			"summary": format!("Request from {who}"),
+			"run_id": run.id,
+		});
+		// Every Run of the Subnode Thread can read the event, so it carries no
+		// text from inside an item.
+		if !from_item {
+			data["reason"] = json!(text);
+		}
 		f.store
 			.event(
 				&mut access.tx,
 				Some(run.thread_id),
 				"topology.requested",
-				json!({
-					"message_id": message,
-					"request_id": id.to_string(),
-					"summary": format!("Request from {who}"),
-					"reason": text,
-					"run_id": run.id,
-				}),
+				data,
 			)
 			.await?;
 	}
@@ -263,4 +288,41 @@ pub(crate) async fn participant_request(
 	ToolOutcome::TeamAction(TeamActionOutcome::ConductorRequestOpened { request: id })
 		.write_receipt(&mut output);
 	Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use aidash_domain::provenance::Audience;
+
+	fn seat(item: &str, item_task: Uuid) -> ItemSeat {
+		ItemSeat {
+			scope: ItemScope {
+				queue: "pages".into(),
+				item: item.into(),
+				attempt: 1,
+			},
+			source: ItemSource {
+				task: Uuid::from_u128(0x7a),
+				run: Uuid::from_u128(0x9a),
+				attempt: 1,
+			},
+			item_task,
+		}
+	}
+
+	#[test]
+	fn an_item_request_is_readable_inside_its_own_item_only() {
+		let thread = Uuid::from_u128(0x51);
+		let (first, second) = (Uuid::from_u128(1), Uuid::from_u128(2));
+		assert_eq!(
+			request_audience(thread, Some(&seat("page-1", first))),
+			Audience::Item(first)
+		);
+		assert_ne!(
+			request_audience(thread, Some(&seat("page-1", first))),
+			request_audience(thread, Some(&seat("page-2", second)))
+		);
+		assert_eq!(request_audience(thread, None), Audience::Thread(thread));
+	}
 }

@@ -157,9 +157,8 @@ pub(crate) async fn reconcile(f: &Federation) -> Result<()> {
 	super::super::migration::nodes::reconcile(f, &scope).await
 }
 
-/// Cards one sweep visits at most; the rest wait for the next pass, oldest
-/// ledger change first.
-const CARD_SWEEP_LIMIT: u64 = 200;
+/// Cards one page of the sweep reads. A pass visits every page.
+const CARD_SWEEP_PAGE: u64 = 200;
 
 /// The Card-scoped half of the sweep (ADR 0240 §6): every Card whose
 /// Conductor Request ledger has an open request or owes a delivery, Root
@@ -169,10 +168,21 @@ const CARD_SWEEP_LIMIT: u64 = 200;
 /// `aidash_wait_graph_stall_total`.
 async fn reconcile_cards(f: &Federation, deployment_scope: &TenancyScope) -> Result<()> {
 	use crate::apps::execution::models::ConductorRequestLedgerRow;
-	let cards = batch::transaction!(&f.store.pool, deployment_scope, async |tx| {
-		ConductorRequestLedgerRow::outstanding(&mut **tx, CARD_SWEEP_LIMIT).await
-	})
-	.await?;
+	let mut after = None;
+	loop {
+		let cards = batch::transaction!(&f.store.pool, deployment_scope, async |tx| {
+			ConductorRequestLedgerRow::outstanding(&mut **tx, after, CARD_SWEEP_PAGE).await
+		})
+		.await?;
+		let Some((last, ..)) = cards.last() else {
+			return Ok(());
+		};
+		after = Some(*last);
+		sweep_cards(f, cards).await;
+	}
+}
+
+async fn sweep_cards(f: &Federation, cards: Vec<(Uuid, String, chrono::DateTime<chrono::Utc>)>) {
 	for (card, tenant, updated_at) in cards {
 		let report = chrono::Utc::now() - updated_at
 			>= chrono::Duration::from_std(RECONCILE_INTERVAL).unwrap_or_default();
@@ -201,7 +211,6 @@ async fn reconcile_cards(f: &Federation, deployment_scope: &TenancyScope) -> Res
 			Err(error) => tracing::warn!(%card, %error, "Card Conductor Request sweep failed"),
 		}
 	}
-	Ok(())
 }
 
 pub(crate) async fn reconcile_subnode(

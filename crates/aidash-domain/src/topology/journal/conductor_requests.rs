@@ -108,6 +108,19 @@ impl State {
 		})
 	}
 
+	/// Whether one seat of an item attempt still waits on a request it sent.
+	pub fn item_seat_awaits_conductor(
+		&self,
+		queue: &str,
+		item: &str,
+		attempt: u32,
+		participant: &str,
+	) -> bool {
+		item_seats_awaiting(&self.conductor_requests, queue, item, attempt)
+			.iter()
+			.any(|(seat, _)| seat == participant)
+	}
+
 	/// References whose stage differs from `before`: newly routed requests,
 	/// and requests closed because their origin ended. The Card Writer
 	/// mirrors each into the Card ledger in the same transaction.
@@ -236,6 +249,26 @@ impl State {
 		}
 	}
 
+	/// `ItemParticipantBound`: the same seat of the same item attempt
+	/// continues under `task`, so its requests follow it (ADR 0209).
+	pub(super) fn reassign_item_conductor_requests(
+		requests: &mut BTreeMap<ConductorRequestId, ConductorRequestRef>,
+		scope: &ItemScope,
+		participant: &str,
+		previous: Uuid,
+		task: Uuid,
+	) {
+		for reference in requests.values_mut() {
+			if reference.stage != RequestStage::Closed
+				&& reference.item.as_ref() == Some(scope)
+				&& reference.participant == participant
+				&& reference.task == Some(previous)
+			{
+				reference.task = Some(task);
+			}
+		}
+	}
+
 	/// Close every reference whose origin seat no longer exists: a stopped or
 	/// ended member, an ended item seat, a finished or retried item attempt,
 	/// or a stopped Subnode for a person participant. It runs after every
@@ -293,7 +326,8 @@ impl State {
 			return false;
 		}
 		if row.entry == reference.participant && row.child_task_id == Some(task) {
-			return row.status == QueueItemStatus::Running;
+			return row.status == QueueItemStatus::Running
+				&& queue.item_task_live(&scope.item, scope.attempt, task);
 		}
 		match queue
 			.attempts

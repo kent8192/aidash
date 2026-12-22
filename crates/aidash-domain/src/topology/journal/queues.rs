@@ -530,7 +530,7 @@ impl State {
 						ended_phase: None,
 					});
 				}
-				attempt_rec.participants.insert(
+				let replaced = attempt_rec.participants.insert(
 					participant.clone(),
 					AttemptParticipant {
 						task: *task,
@@ -541,6 +541,21 @@ impl State {
 						waiting_for_reply: false,
 					},
 				);
+				// The seat goes on under another Task, so what it asked the
+				// Conductor goes with it instead of reading as origin-ended.
+				if let Some(previous) = replaced.filter(|seat| seat.task != *task) {
+					Self::reassign_item_conductor_requests(
+						&mut self.conductor_requests,
+						&ItemScope {
+							queue: name.clone(),
+							item: item.clone(),
+							attempt: *attempt,
+						},
+						participant,
+						previous.task,
+						*task,
+					);
+				}
 				let kind = if doc.participants.iter().any(|p| {
 					p.id() == participant
 						&& matches!(p, crate::topology::Participant::ExternalAgent { .. })
@@ -553,6 +568,7 @@ impl State {
 					.executions
 					.entry(item.clone())
 					.or_insert_with(|| initial_execution(row, self.revision as i64));
+				let carried = exec.carried_attempts.remove(participant).unwrap_or(0);
 				exec.participants
 					.entry(participant.clone())
 					.and_modify(|p| {
@@ -570,7 +586,7 @@ impl State {
 						task: *task,
 						run: *run,
 						status: execution::ItemParticipantStatus::Working,
-						attempts: 1,
+						attempts: carried.saturating_add(1),
 						wait_reason: None,
 						role_prompt: None,
 					});
@@ -837,7 +853,7 @@ impl State {
 		start_attempt(q, item, task);
 		if let Some(exec) = q.executions.get_mut(item) {
 			// Seats bind again on the successor's Tasks; what they produced stays.
-			exec.participants.clear();
+			exec.release_seats_for_migration();
 			exec.judge_until = None;
 			exec.judge_not_yet_attempts = 0;
 			exec.last_error = None;

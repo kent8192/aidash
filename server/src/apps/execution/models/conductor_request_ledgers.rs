@@ -7,7 +7,7 @@
 //! its Conductor runs the request contract; a Card without one keeps the
 //! legacy behavior.
 use crate::Result;
-use aidash_domain::conductor_request::{ConductorRequestLedger, ConductorWake, RequestStage};
+use aidash_domain::conductor_request::{ConductorRequestLedger, ConductorWake};
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::Json;
@@ -32,7 +32,8 @@ pub struct ConductorRequestLedgerRow {
 	/// Undecided requests, for the sweep and the parity check.
 	#[field]
 	pub open_requests: i32,
-	/// A decided reply or a Conductor wake the host still owes.
+	/// A decided reply nobody has read yet, or a Conductor wake, that the host
+	/// still answers for.
 	#[field]
 	pub owes_delivery: bool,
 	/// Bumped by every change, so a replayed write can be told apart.
@@ -131,37 +132,50 @@ impl ConductorRequestLedgerRow {
 			== 1)
 	}
 
-	/// Cards whose ledgers have open requests or owe a delivery, oldest
-	/// change first, with their Tenants and last change: what the 30-second
-	/// sweep visits. Read in the Deployment scope.
+	/// One page of the Cards whose ledgers have open requests or owe a
+	/// delivery, with their Tenants and last change: what the 30-second sweep
+	/// visits. Pages follow the Card ID, which no change moves, so a Card
+	/// that stays stuck never hides the ones behind it. Read in the
+	/// Deployment scope.
 	pub(crate) async fn outstanding(
 		tx: &mut dyn TransactionExecutor,
+		after: Option<Uuid>,
 		limit: u64,
 	) -> Result<Vec<(Uuid, String, DateTime<Utc>)>> {
-		crate::database::native::query_as(
-			&Query::select()
-				.columns(["card_id", "tenant", "updated_at"].map(Alias::new))
-				.from(Alias::new("conductor_request_ledgers"))
-				.cond_where(
-					reinhardt::query::Condition::any()
-						.add(Expr::col("open_requests").gt(Expr::value(0_i32)))
-						.add(Expr::col("owes_delivery").eq(Expr::value(true))),
-				)
-				.order_by(Alias::new("updated_at"), reinhardt::query::Order::Asc)
-				.limit(limit)
-				.to_string(PostgresQueryBuilder),
-		)
-		.columns(&["card_id", "tenant", "updated_at"])
-		.fetch_all(&mut *tx)
-		.await
+		let mut page = Query::select();
+		page.columns(["card_id", "tenant", "updated_at"].map(Alias::new))
+			.from(Alias::new("conductor_request_ledgers"))
+			.cond_where(
+				reinhardt::query::Condition::any()
+					.add(Expr::col("open_requests").gt(Expr::value(0_i32)))
+					.add(Expr::col("owes_delivery").eq(Expr::value(true))),
+			)
+			.order_by(Alias::new("card_id"), reinhardt::query::Order::Asc)
+			.limit(limit);
+		if let Some(after) = after {
+			page.and_where(Expr::col("card_id").gt(Expr::value(after)));
+		}
+		crate::database::native::query_as(&page.to_string(PostgresQueryBuilder))
+			.columns(&["card_id", "tenant", "updated_at"])
+			.fetch_all(&mut *tx)
+			.await
 	}
 }
 
-/// Whether the host still owes a delivery: a decided reply not yet delivered,
-/// or an open request whose Conductor wake is pending.
+/// Whether the host still answers for a delivery: a decided reply that is not
+/// delivered or that its reader has not read (the reader may end first, and
+/// the reply then goes to its successor), or an open request whose Conductor
+/// wake is pending.
 pub fn owes_delivery(ledger: &ConductorRequestLedger) -> bool {
 	ledger.requests().any(|request| {
-		request.stage() == RequestStage::PendingDelivery
-			|| (request.is_open() && *request.conductor_wake() == ConductorWake::Pending)
+		if request.is_open() {
+			*request.conductor_wake() == ConductorWake::Pending
+		} else {
+			request.stage().is_outstanding()
+		}
 	})
 }
+
+#[cfg(test)]
+#[path = "../tests/conductor_request_ledgers.rs"]
+mod tests;

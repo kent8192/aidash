@@ -380,8 +380,11 @@ fn assert_row_parity(stored: &testing::StoredConductorRequests) {
 	let ledger = &stored.ledger;
 	let open = ledger.open_requests().count();
 	let owes = ledger.requests().any(|request| {
-		request.stage() == RequestStage::PendingDelivery
-			|| (request.is_open() && *request.conductor_wake() == ConductorWake::Pending)
+		if request.is_open() {
+			*request.conductor_wake() == ConductorWake::Pending
+		} else {
+			request.stage().is_outstanding()
+		}
 	});
 	assert_eq!(
 		(
@@ -1939,8 +1942,8 @@ async fn a_reply_resolves_only_its_own_subnodes_participant(
 
 /// 17. A Work Queue item's Topology Request settles with a disposition:
 /// `continue_item` keeps the item's pinned Topology and wakes its seat;
-/// `migrate_item` moves the item to a successor attempt on the new revision
-/// and never wakes the old Run.
+/// `migrate_item` moves the item to a successor attempt on the new revision,
+/// keeps the Ask another seat still has open and never wakes the old Run.
 #[rstest::rstest]
 #[tokio::test]
 async fn work_queue_item_requests_continue_or_migrate_the_item(
@@ -2008,10 +2011,23 @@ async fn work_queue_item_requests_continue_or_migrate_the_item(
 		"page-2",
 		[
 			call(
+				"ask",
+				json!({"thread":"review","to":"reviewer","content":"Verify the page 2 totals."}),
+			),
+			call("pass", json!({"content":"Page 2 read on the new layout."})),
+		],
+	);
+	// The asked seat asks the Conductor, so the item moves with the reader's
+	// Ask still unanswered.
+	script.seat(
+		"reviewer",
+		"page-2",
+		[
+			call(
 				"topology_request",
 				json!({"reason":"Page 2 needs the new layout."}),
 			),
-			call("pass", json!({"content":"Page 2 read on the new layout."})),
+			call("work_return", json!({"content":"The page 2 totals match."})),
 		],
 	);
 	let (s, shared) = open(&fixture, script).await;
@@ -2073,13 +2089,13 @@ async fn work_queue_item_requests_continue_or_migrate_the_item(
 	// The successor seat starts once, told what moved and with the question
 	// its predecessor left open answered by the Migration.
 	drive(&s, "the successor attempt starts", || async {
-		prompts(&shared, "reader/page-2")
+		prompts(&shared, "reviewer/page-2")
 			.iter()
 			.skip(1)
 			.any(|text| text.contains("this is attempt 2"))
 	})
 	.await;
-	let successor = prompts(&shared, "reader/page-2")
+	let successor = prompts(&shared, "reviewer/page-2")
 		.into_iter()
 		.skip(1)
 		.find(|text| text.contains("this is attempt 2"))
@@ -2091,6 +2107,13 @@ async fn work_queue_item_requests_continue_or_migrate_the_item(
 		)),
 		"{successor}"
 	);
+	// The Ask the reader had open before the move reaches its successor.
+	drive(&s, "the carried Ask is answered", || async {
+		prompts(&shared, "reader/page-2")
+			.iter()
+			.any(|text| text.contains("The page 2 totals match."))
+	})
+	.await;
 	let card = s.card().await;
 	assert_eq!(
 		item_record(&card, PAGES_QUEUE, "page-2")["attempts"],

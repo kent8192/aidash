@@ -3,6 +3,7 @@ use crate::{
 	conductor_request::ConductorRequestId,
 	topology::team::deadlock::{HypotheticalCycle, UnprovenWait, format_cycle},
 };
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 /// What the Conductor was refused.
@@ -33,6 +34,9 @@ pub struct ConductorWaitDenial {
 	pub(super) card: Uuid,
 	pub(super) denied: DeniedWait,
 	pub(super) open_requests: Vec<ConductorRequestId>,
+	/// The Task Plan proposal of each open request that only its proposal's
+	/// own transitions close.
+	pub(super) proposals: BTreeMap<ConductorRequestId, Uuid>,
 	pub(super) cycle: Option<HypotheticalCycle>,
 	pub(super) missing_progress: Vec<UnprovenWait>,
 	pub(super) missing_join_branches: Vec<UnprovenWait>,
@@ -83,15 +87,48 @@ impl ConductorWaitDenial {
 		self.awaits_nothing
 	}
 
+	/// The refusal has no other reason than that nothing awaited is out any
+	/// more: every awaited piece of work ended or holds nothing.
+	pub fn nothing_out(&self) -> bool {
+		self.awaits_nothing
+			&& self.open_requests.is_empty()
+			&& self.cycle.is_none()
+			&& self.missing_progress.is_empty()
+			&& self.missing_join_branches.is_empty()
+	}
+
 	/// Every finding in one message.
 	pub fn message(&self) -> String {
 		let mut reasons = Vec::new();
 		if !self.open_requests.is_empty() {
-			let ids: Vec<String> = self.open_requests.iter().map(ToString::to_string).collect();
 			reasons.push(format!(
-				"Conductor Requests still need a decision: {}. Answer or decline each with request_reply, or name it in resolves of the change that settles it.",
-				ids.join(", ")
+				"Conductor Requests still need a decision: {}.",
+				join_ids(&self.open_requests)
 			));
+			let plain: Vec<_> = self
+				.open_requests
+				.iter()
+				.copied()
+				.filter(|id| !self.proposals.contains_key(id))
+				.collect();
+			// request_reply and resolves refuse a proposal's request (ADR 0240
+			// §3), so each kind gets the tools that settle it.
+			if self.proposals.is_empty() {
+				reasons.push(
+					"Answer or decline each with request_reply, or name it in resolves of the change that settles it."
+						.to_owned(),
+				);
+			} else if !plain.is_empty() {
+				reasons.push(format!(
+					"Answer or decline {} with request_reply, or name it in resolves of the change that settles it.",
+					join_ids(&plain)
+				));
+			}
+			for (id, proposal) in &self.proposals {
+				reasons.push(format!(
+					"{id} is a Task Plan proposal: adopt it with task_plan_apply(proposal=\"{proposal}\") or reject it with task_plan_reject(proposal=\"{proposal}\", reason)."
+				));
+			}
 		}
 		if let Some(cycle) = &self.cycle {
 			reasons.push(format!(
@@ -128,6 +165,13 @@ impl ConductorWaitDenial {
 	pub fn goal_feedback(&self) -> String {
 		format!("{} Act on these before ending the turn.", self.message())
 	}
+}
+
+fn join_ids(ids: &[ConductorRequestId]) -> String {
+	ids.iter()
+		.map(ToString::to_string)
+		.collect::<Vec<_>>()
+		.join(", ")
 }
 
 fn summaries(waits: &[UnprovenWait]) -> String {

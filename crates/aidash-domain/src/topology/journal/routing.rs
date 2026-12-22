@@ -142,7 +142,12 @@ impl State {
 			return Err(Refusal::StaleHolder);
 		}
 		if row.entry == from && row.child_task_id == Some(task) {
-			return Ok(());
+			// The entry writes as the Item Task until that Task ended, even while
+			// the item still waits to settle.
+			return queue
+				.item_task_live(&scope.item, scope.attempt, task)
+				.then_some(())
+				.ok_or(Refusal::StaleHolder);
 		}
 		let seat = queue
 			.attempts

@@ -209,6 +209,10 @@ pub struct ItemExecution {
 	pub initial_work: Option<Work>,
 	#[serde(default)]
 	pub participants: BTreeMap<String, ItemParticipant>,
+	/// Attempts a seat used before a Migration released it. The seat's next
+	/// Task counts on from here, so a Migration never adds retries.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub carried_attempts: BTreeMap<String, u32>,
 	#[serde(default)]
 	pub participant_outputs: BTreeMap<String, String>,
 	#[serde(default)]
@@ -278,6 +282,20 @@ impl ItemExecution {
 		} else {
 			ItemPhase::ReadyToJudge
 		})
+	}
+
+	/// Whether `name` still keeps the item from settling: unfinished work, an
+	/// open Ask, or a Run under way or due. A seat that handed its work on and
+	/// came back idle keeps nothing, as in [`Self::ready_phase`].
+	pub fn held_by(&self, name: &str) -> bool {
+		self.work.unfinished(name)
+			|| self.open_requests.iter().any(|ask| ask.asker == name)
+			|| self.participants.get(name).is_some_and(|seat| {
+				matches!(
+					seat.status,
+					ItemParticipantStatus::Working | ItemParticipantStatus::RetryPending
+				)
+			})
 	}
 
 	/// Whether the Conductor's transition pass selects this running item:
@@ -358,6 +376,7 @@ impl ItemExecution {
 			participant_start: Default::default(),
 			correction_links: Default::default(),
 			readings: Default::default(),
+			carried_attempts: BTreeMap::new(),
 			evidence_history: Default::default(),
 			judge_generation: Default::default(),
 			judge_until: None,
@@ -416,6 +435,15 @@ impl ItemExecution {
 					text: text.into(),
 				},
 			);
+		}
+	}
+
+	/// Release every seat so a Migration can bind it on the successor
+	/// attempt's Tasks (ADR 0213). Outputs, open Asks and work stay, and
+	/// each seat keeps the attempts it already used.
+	pub fn release_seats_for_migration(&mut self) {
+		for (name, seat) in std::mem::take(&mut self.participants) {
+			self.carried_attempts.insert(name, seat.attempts);
 		}
 	}
 

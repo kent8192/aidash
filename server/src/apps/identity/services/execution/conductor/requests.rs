@@ -21,10 +21,10 @@ use crate::{
 };
 use aidash_domain::{
 	conductor_request::{
-		ConductorRequest, ConductorRequestEffect, ConductorRequestId, ConductorRequestKind,
-		ConductorRequestLedger, ConductorSeat, DeliveryState, LedgerCommand, LedgerRefusal,
-		ReaderRun, RecipientSeat, RequestOrigin, RequestRecipient, RequestResolutionOutcome,
-		RequestStage, ResumeEligibility, TerminalClosure, WaitCommit,
+		ClaimedInput, ConductorRequest, ConductorRequestEffect, ConductorRequestId,
+		ConductorRequestKind, ConductorRequestLedger, ConductorSeat, DeliveryState, LedgerCommand,
+		LedgerRefusal, ReaderRun, RecipientSeat, RequestOrigin, RequestRecipient,
+		RequestResolutionOutcome, RequestStage, ResumeEligibility, TerminalClosure, WaitCommit,
 	},
 	conductor_wait::{AbandoningWait, CardWaitSnapshot, ConductorWaitDenial, ConductorWaitIntent},
 	run_input::{CONDUCTOR_REPLY_PREFIX, CONDUCTOR_REQUEST_PREFIX},
@@ -334,16 +334,19 @@ pub(crate) struct HeldTeam<'a> {
 
 /// Decide `command` on the Card's ledger and commit everything it implies:
 /// the effects, the Journal stage mirrors, the ledger row and the events.
+/// `by` is the Run that decides it; what it wrote is delivered as its output,
+/// so a reader's recheck follows what that Run read (ADR 0221).
 pub(crate) async fn decide(
 	store: &Store,
 	tx: &mut dyn TransactionExecutor,
 	ledger: &mut CardLedger,
 	command: LedgerCommand,
+	by: Option<Uuid>,
 	mut held: Option<HeldTeam<'_>>,
 ) -> Result<Vec<ConductorRequestEffect>> {
 	let before = ledger.ledger.clone();
 	let mut effects = refresh(store, tx, ledger, held.as_mut()).await?;
-	let (next, decided) = ledger.ledger.decide(command).map_err(refusal)?;
+	let (next, decided) = ledger.ledger.decide_as(command, by).map_err(refusal)?;
 	ledger.ledger = next;
 	commit_effects(store, tx, &ledger.ledger, &decided).await?;
 	effects.extend(decided);
@@ -380,13 +383,52 @@ async fn finish(
 		// Nothing to keep yet: a Card without requests stays without a row.
 		return Ok(());
 	}
-	mirror(store, tx, before, &ledger.ledger, held).await?;
 	ledger.revision += 1;
+	mirror(store, tx, before, &ledger.ledger, ledger.revision, held).await?;
+	prove_deliveries(tx, before, &ledger.ledger).await?;
 	if !ConductorRequestLedgerRow::save(tx, &ledger.ledger, ledger.revision).await? {
 		return Err(Error::Conflict("The Card is gone.".into()));
 	}
 	ledger.stored = true;
 	events(store, tx, before, &ledger.ledger).await
+}
+
+/// Check that every input the ledger newly claims to have delivered is in its
+/// Run's inbox (ADR 0240 §2). A decision whose reply was never written would
+/// otherwise be stored as delivered, and its requester would wait forever.
+async fn prove_deliveries(
+	tx: &mut dyn TransactionExecutor,
+	before: &ConductorRequestLedger,
+	after: &ConductorRequestLedger,
+) -> Result<()> {
+	for claim in after.claimed_inputs_since(Some(before)) {
+		let (run, key) = match claim {
+			ClaimedInput::ConductorWake { run, input } => {
+				(run, format!("{CONDUCTOR_REQUEST_PREFIX}{input}"))
+			}
+			ClaimedInput::Reply { run, input } => (run, format!("{CONDUCTOR_REPLY_PREFIX}{input}")),
+		};
+		if input_seq(tx, run, &key).await?.is_none() {
+			return Err(Error::Internal(format!(
+				"the Conductor Request ledger claims input {key} of Run {run}, which its inbox does not hold"
+			)));
+		}
+	}
+	Ok(())
+}
+
+/// The sequence of the input `key` in the inbox of `run`.
+async fn input_seq(tx: &mut dyn TransactionExecutor, run: Uuid, key: &str) -> Result<Option<i64>> {
+	native::query_scalar::<i64>(
+		&Query::select()
+			.column(Alias::new("seq"))
+			.from(Alias::new("run_inputs"))
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.and_where(Expr::col("idempotency_key").eq(Expr::value(key)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(tx)
+	.await
 }
 
 /// Apply the Conductor's current seat and every Participant recipient's
@@ -432,10 +474,23 @@ async fn refresh(
 			effects.extend(changed);
 		}
 	}
+	// What a Run read stays read when it is replaced, so settle this first.
+	for (request, run, input) in unread_deliveries(&ledger.ledger) {
+		if input_was_read(tx, run, input).await? {
+			ledger
+				.ledger
+				.apply(LedgerCommand::ReplyObserved {
+					request,
+					run,
+					input,
+				})
+				.map_err(refusal)?;
+		}
+	}
 	let outstanding: Vec<(ConductorRequestId, RecipientSeat, Uuid, Option<Uuid>)> = ledger
 		.ledger
 		.requests()
-		.filter(|request| request.stage().is_outstanding() || delivered_unobserved(request))
+		.filter(|request| request.stage().is_outstanding())
 		.filter_map(|request| match request.recipient() {
 			RequestRecipient::Participant { seat, task, run } => {
 				Some((request.id(), seat.clone(), *task, *run))
@@ -454,14 +509,44 @@ async fn refresh(
 	Ok(effects)
 }
 
-fn delivered_unobserved(request: &ConductorRequest) -> bool {
-	matches!(
-		request.delivery(),
-		Some(DeliveryState::Delivered {
-			observed: false,
-			..
+/// The replies that reached a Run's inbox and that it has not read yet.
+fn unread_deliveries(ledger: &ConductorRequestLedger) -> Vec<(ConductorRequestId, Uuid, Uuid)> {
+	ledger
+		.requests()
+		.filter_map(|request| match request.delivery() {
+			Some(DeliveryState::Delivered {
+				run,
+				input,
+				observed: false,
+				..
+			}) => Some((request.id(), *run, *input)),
+			_ => None,
 		})
+		.collect()
+}
+
+/// Whether `run` saved that it read the resolution input `input`. The input
+/// row alone proves only the delivery: a Run that ends before its next save
+/// never read it, and its successor still needs the reply (ADR 0240 §2).
+async fn input_was_read(tx: &mut dyn TransactionExecutor, run: Uuid, input: Uuid) -> Result<bool> {
+	let key = format!("{CONDUCTOR_REPLY_PREFIX}{input}");
+	let Some(seq) = input_seq(&mut *tx, run, &key).await? else {
+		return Ok(false);
+	};
+	Ok(saved_cursor(tx, run).await?.is_some_and(|read| read >= seq))
+}
+
+/// The last input `run` saved as read.
+async fn saved_cursor(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<Option<i64>> {
+	native::query_scalar::<i64>(
+		&Query::select()
+			.column(Alias::new("observed_input_seq"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").eq(Expr::value(run)))
+			.to_string(PostgresQueryBuilder),
 	)
+	.scalar_optional(tx)
+	.await
 }
 
 /// What changed about a recipient since the ledger last looked, as the one
@@ -509,6 +594,7 @@ async fn recipient_change(
 			Some(LedgerCommand::RecipientSucceeded {
 				seat: seat.clone(),
 				previous_task: task,
+				previous_run: run,
 				task: current_task,
 				run: live,
 			})
@@ -562,7 +648,7 @@ async fn commit_effects(
 					*run,
 					&reply_notice(entry),
 					format!("{CONDUCTOR_REPLY_PREFIX}{input}"),
-					None,
+					entry.decided_by(),
 				)
 				.await?;
 			}
@@ -583,7 +669,7 @@ async fn commit_effects(
 						notify.run,
 						&reply_notice(entry),
 						format!("{CONDUCTOR_REPLY_PREFIX}{}", notify.input),
-						None,
+						entry.decided_by(),
 					)
 					.await?;
 				}
@@ -651,7 +737,10 @@ async fn publish_to_person(
 			sender: "conductor",
 			content: &content,
 			key: Some(&key),
-			publisher: crate::apps::workspaces::models::Publisher::System,
+			publisher: request.decided_by().map_or(
+				crate::apps::workspaces::models::Publisher::System,
+				crate::apps::workspaces::models::Publisher::SystemRelay,
+			),
 			cause: None,
 		},
 		aidash_domain::provenance::Audience::Thread(thread),
@@ -704,7 +793,7 @@ fn conductor_notice(request: &ConductorRequest) -> String {
 }
 
 /// The reply a requester reads.
-fn reply_notice(request: &ConductorRequest) -> String {
+pub(crate) fn reply_notice(request: &ConductorRequest) -> String {
 	let id = request.id();
 	let kind = kind_name(request.kind());
 	match request.outcome() {
@@ -737,6 +826,7 @@ async fn mirror(
 	tx: &mut dyn TransactionExecutor,
 	before: &ConductorRequestLedger,
 	after: &ConductorRequestLedger,
+	revision: i64,
 	mut held: Option<HeldTeam<'_>>,
 ) -> Result<()> {
 	let mut by_subnode: BTreeMap<Uuid, Vec<(ConductorRequestId, RequestStage)>> = BTreeMap::new();
@@ -760,7 +850,7 @@ async fn mirror(
 	let mut by_stream: BTreeMap<Uuid, Vec<(ConductorRequestId, RequestStage)>> = BTreeMap::new();
 	for (subnode, stages) in by_subnode {
 		match held.as_mut().filter(|held| held.subnode == subnode) {
-			Some(held) => stage_in(store, tx, held.team, &stages).await?,
+			Some(held) => stage_in(store, tx, held.team, &stages, revision).await?,
 			None => {
 				if let Some(stream) = team_card(tx, subnode).await? {
 					by_stream.entry(stream).or_default().extend(stages);
@@ -776,16 +866,20 @@ async fn mirror(
 		let Some(mut team) = super::journal::read(tx, stream).await? else {
 			continue;
 		};
-		stage_in(store, tx, &mut team, &stages).await?;
+		stage_in(store, tx, &mut team, &stages, revision).await?;
 	}
 	Ok(())
 }
 
+/// Record `stages` in one Journal. The ledger's `revision` names the
+/// transition: a reply owed again after a second Run ended unread is a new
+/// transition, not a replay of the first one.
 async fn stage_in(
 	store: &Store,
 	tx: &mut dyn TransactionExecutor,
 	team: &mut Saved,
 	stages: &[(ConductorRequestId, RequestStage)],
+	revision: i64,
 ) -> Result<()> {
 	for (id, stage) in stages {
 		let Some(reference) = team.state.conductor_requests.get(id) else {
@@ -795,7 +889,10 @@ async fn stage_in(
 		if reference.stage == *stage || !reference.stage.may_become(stage) {
 			continue;
 		}
-		let key = format!("conductor-request-stage:{id}:{}", stage_key(stage));
+		let key = format!(
+			"conductor-request-stage:{id}:{revision}:{}",
+			stage_key(stage)
+		);
 		let (event, _) = team
 			.append_with_policy(
 				tx,
@@ -824,6 +921,7 @@ fn stage_key(stage: &RequestStage) -> String {
 		RequestStage::Open => "open".into(),
 		RequestStage::PendingDelivery => "pending".into(),
 		RequestStage::Delivered { run } => format!("delivered:{run}"),
+		RequestStage::Observed { run } => format!("observed:{run}"),
 		RequestStage::Closed => "closed".into(),
 	}
 }
@@ -953,16 +1051,11 @@ async fn run_owner(
 			Ok(RunActivity::Runnable) => ProgressOwner::Runnable,
 			Ok(RunActivity::Suspended(resolver)) => match resolver.summary() {
 				// A wait with an unread input that wakes it is moving, not
-				// parked: the worker takes it next. A watch wakes on any input,
-				// a Participant on its Conductor Request only on the reply.
+				// parked: the worker takes it next.
 				WaitResolverSummary::ActivationWatch { .. }
-					if unread_input(tx, run, false).await? =>
-				{
-					ProgressOwner::Runnable
-				}
-				WaitResolverSummary::AwaitingConductorDecision
+				| WaitResolverSummary::AwaitingConductorDecision
 				| WaitResolverSummary::PendingConductorDelivery
-					if unread_input(tx, run, true).await? =>
+					if unread_input(tx, run).await? =>
 				{
 					ProgressOwner::Runnable
 				}
@@ -976,25 +1069,26 @@ async fn run_owner(
 	)
 }
 
-/// Whether `run` has an input it has not observed yet; with `reply`, only a
-/// Conductor Request reply counts.
-async fn unread_input(tx: &mut dyn TransactionExecutor, run: &Run, reply: bool) -> Result<bool> {
-	let mut query = Query::select();
-	query
-		.column(Alias::new("seq"))
-		.from(Alias::new("run_inputs"))
-		.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
-		.and_where(Expr::col("seq").gt(Expr::value(run.observed_input_seq)))
-		.limit(1);
-	if reply {
-		query.and_where(Expr::col("idempotency_key").like(format!("{CONDUCTOR_REPLY_PREFIX}%")));
-	}
-	Ok(
-		native::query_scalar::<i64>(&query.to_string(PostgresQueryBuilder))
-			.scalar_optional(tx)
-			.await?
-			.is_some(),
+/// Whether an input `run` has not read yet wakes its wait. The filter is the
+/// one the scheduler and the delivery use: a passive team notice that leaves
+/// a team wait parked proves no progress (ADR 0231).
+async fn unread_input(tx: &mut dyn TransactionExecutor, run: &Run) -> Result<bool> {
+	let filter = aidash_domain::WaitFilter::from_recovery(&run.recovery).inputs();
+	Ok(native::query_scalar::<i64>(
+		&Query::select()
+			.column(Alias::new("seq"))
+			.from(Alias::new("run_inputs"))
+			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+			.and_where(Expr::col("seq").gt(Expr::value(run.observed_input_seq)))
+			.cond_where(crate::apps::execution::repositories::wait_events::inputs(
+				filter,
+			))
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
 	)
+	.scalar_optional(tx)
+	.await?
+	.is_some())
 }
 
 fn team_runs(team: &Saved) -> BTreeSet<Uuid> {
@@ -1293,6 +1387,7 @@ pub(crate) async fn sweep(
 			&mut ledger,
 			LedgerCommand::DeliverPending { request },
 			None,
+			None,
 		)
 		.await?;
 	}
@@ -1315,11 +1410,12 @@ pub(crate) async fn sweep(
 		return Ok(stalls);
 	};
 	let open = ledger.open_ids();
+	let conductor_owner = run_owner(store, tx, &conductor).await?;
 	if !open.is_empty()
 		&& let ProgressOwner::Resolver(
 			WaitResolverSummary::ActivationWatch { .. }
 			| WaitResolverSummary::DutyObservation { .. },
-		) = run_owner(store, tx, &conductor).await?
+		) = conductor_owner
 	{
 		stalls.push(Stall {
 			kind: "conductor_waiting",
@@ -1333,7 +1429,17 @@ pub(crate) async fn sweep(
 			),
 		});
 	}
-	let (graph, _) = wait_graph(store, tx, card, conductor.id, &[]).await?;
+	let (mut graph, _) = wait_graph(store, tx, card, conductor.id, &[]).await?;
+	// A request that waits on a Conductor whose Run is moving, or parked with
+	// an owner of its own, is not a wait without an owner. An ended Run
+	// answers nothing any more.
+	graph.register_node(
+		WaitNode::Conductor,
+		match conductor_owner {
+			ProgressOwner::Terminal => ProgressOwner::Missing,
+			owner => owner,
+		},
+	);
 	let snapshot = CardWaitSnapshot::new(&ledger.ledger, graph);
 	stalls.extend(
 		snapshot
@@ -1364,20 +1470,66 @@ fn reader<'a>(request: &'a ConductorRequest, run: &Run) -> Option<ReaderRun<'a>>
 	}
 }
 
-/// Whether `run` read the resolution input of `request`.
-async fn observed(tx: &mut dyn TransactionExecutor, run: Uuid, input: Uuid) -> Result<bool> {
-	let key = format!("{CONDUCTOR_REPLY_PREFIX}{input}");
-	Ok(native::query_scalar::<i64>(
+/// Commit `ReplyObserved` for every Conductor Request reply that this save of
+/// `run` marks as read, in the save's own transaction. Called before the save
+/// touches the Run row: the Card's head comes first (ADR 0240 §6).
+pub(crate) async fn observe_replies(
+	store: &Store,
+	tx: &mut dyn TransactionExecutor,
+	run: &Run,
+) -> Result<()> {
+	let read: i64 = saved_cursor(&mut *tx, run.id).await?.unwrap_or(0);
+	if run.observed_input_seq <= read {
+		return Ok(());
+	}
+	let reply = native::query_scalar::<i64>(
 		&Query::select()
 			.column(Alias::new("seq"))
 			.from(Alias::new("run_inputs"))
-			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.and_where(Expr::col("idempotency_key").eq(Expr::value(key)))
+			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+			.and_where(Expr::col("seq").gt(Expr::value(read)))
+			.and_where(Expr::col("seq").lte(Expr::value(run.observed_input_seq)))
+			.cond_where(crate::apps::execution::repositories::wait_events::inputs(
+				aidash_domain::run_input::InputWakeFilter::ConductorReply,
+			))
+			.limit(1)
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(tx)
-	.await?
-	.is_some())
+	.scalar_optional(&mut *tx)
+	.await?;
+	if reply.is_none() {
+		return Ok(());
+	}
+	let Some(card) = participant_card(&mut *tx, run).await? else {
+		return Ok(());
+	};
+	let Some(mut ledger) = lock(&mut *tx, card).await? else {
+		return Ok(());
+	};
+	reconcile(store, tx, &mut ledger, None).await?;
+	for (request, reader, input) in unread_deliveries(&ledger.ledger) {
+		let key = format!("{CONDUCTOR_REPLY_PREFIX}{input}");
+		if reader == run.id
+			&& input_seq(&mut *tx, run.id, &key)
+				.await?
+				.is_some_and(|seq| seq <= run.observed_input_seq)
+		{
+			decide(
+				store,
+				tx,
+				&mut ledger,
+				LedgerCommand::ReplyObserved {
+					request,
+					run: run.id,
+					input,
+				},
+				None,
+				None,
+			)
+			.await?;
+		}
+	}
+	Ok(())
 }
 
 /// The Card a Participant Run's requests live on.
@@ -1399,8 +1551,8 @@ pub(crate) enum Gate {
 }
 
 /// Resume eligibility of a Participant Run gated on `request` (ADR 0240 §2).
-/// A reply delivered to the Run and present among its inputs is recorded as
-/// observed.
+/// A reply in the Run's inbox lets it go on; it counts as read only once the
+/// Run saves that it read the input ([`observe_replies`]).
 pub(crate) async fn participant_gate(
 	store: &Store,
 	tx: &mut dyn TransactionExecutor,
@@ -1428,26 +1580,13 @@ pub(crate) async fn participant_gate(
 			note: format!("Conductor Request {request} has no Participant recipient."),
 		});
 	};
-	let input = request.resolution_input(run.id);
-	let seen = observed(tx, run.id, input).await?;
-	Ok(match entry.resume_eligibility(&reader, |_| seen) {
-		ResumeEligibility::Resume => {
-			if delivered_unobserved(&entry) {
-				decide(
-					store,
-					tx,
-					&mut ledger,
-					LedgerCommand::ReplyObserved {
-						request,
-						run: run.id,
-						input,
-					},
-					None,
-				)
-				.await?;
-			}
-			Gate::Resume
-		}
+	let key = format!(
+		"{CONDUCTOR_REPLY_PREFIX}{}",
+		request.resolution_input(run.id)
+	);
+	let readable = input_seq(tx, run.id, &key).await?.is_some();
+	Ok(match entry.resume_eligibility(&reader, |_| readable) {
+		ResumeEligibility::Resume => Gate::Resume,
 		ResumeEligibility::AwaitDecision => Gate::Wait {
 			pending_delivery: false,
 		},
@@ -1500,9 +1639,11 @@ pub(crate) async fn participant_wait(
 	})
 }
 
-/// Whether the Card ledger backs a Participant wait owned by `request`: the
-/// ledger holds the request, and a delivery gate (`pending`) is never on a
-/// request that is still undecided.
+/// Whether the Card ledger backs a Participant wait of exactly this `run` on
+/// `request`: the decision is still owed, or the host owes this Run the reply
+/// or has just put it in its inbox. A reply sent to another Run, a closed
+/// request and a delivery gate (`pending`) on an undecided request never end
+/// the wait, so none of them backs it.
 pub(crate) async fn backs_participant_wait(
 	tx: &mut dyn TransactionExecutor,
 	run: &Run,
@@ -1518,8 +1659,14 @@ pub(crate) async fn backs_participant_wait(
 	let Some(entry) = entry(&stored.ledger, request) else {
 		return Ok(false);
 	};
-	// A decision or a closure may already be on its way to the parked Run:
-	// its wake input or its cancellation follows in the same commit. Only a
-	// delivery gate on a request nobody decided yet has no resolver.
-	Ok(!(pending && entry.stage() == RequestStage::Open))
+	let Some(reader) = reader(entry, run) else {
+		return Ok(false);
+	};
+	Ok(match entry.participant_wait_commit(&reader) {
+		WaitCommit::Wait => !pending,
+		WaitCommit::ParkOnPendingDelivery | WaitCommit::AlreadyDelivered => true,
+		// A cancelled request wakes its live Run with a last input.
+		WaitCommit::Closed(_) => unread_input(tx, run).await?,
+		WaitCommit::NotRecipient => false,
+	})
 }

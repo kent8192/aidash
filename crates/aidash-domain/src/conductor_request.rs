@@ -27,8 +27,8 @@ mod wait;
 
 pub use id::ConductorRequestId;
 pub use ledger::{
-	ConductorRequestEffect, ConductorRequestLedger, ConductorSeat, LedgerCommand, LedgerRefusal,
-	NotifyRun, OpenRequest, ProposalTransition, Reply,
+	ClaimedInput, ConductorRequestEffect, ConductorRequestLedger, ConductorSeat, LedgerCommand,
+	LedgerRefusal, NotifyRun, OpenRequest, ProposalTransition, Reply,
 };
 pub use lifecycle::{
 	ConductorRequest, ConductorRequestKind, ConductorWake, DeliveryState, JournalLink,

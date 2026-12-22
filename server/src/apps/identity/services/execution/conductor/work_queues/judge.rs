@@ -842,7 +842,7 @@ async fn next_judge_candidate(
 						if a.judge_retry_at.is_some_and(|retry_at| retry_at > now) {
 							return None;
 						}
-						if exec.phase == ItemPhase::JudgmentHold && a.judge_failures > 3 {
+						if exec.phase == ItemPhase::JudgmentHold && a.judge_exhausted() {
 							return None;
 						}
 					}
@@ -1977,7 +1977,11 @@ mod tests {
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
 	use crate::domain::TaskStatus;
-	use aidash_domain::topology::{self, work_queue::QueueItemStatus};
+	use aidash_domain::topology::{
+		self,
+		team::deadlock::{ProgressOwner, WaitNode},
+		work_queue::QueueItemStatus,
+	};
 	use std::collections::BTreeMap;
 
 	#[test]
@@ -3386,6 +3390,25 @@ mod tests {
 			ItemPhase::JudgmentHold
 		);
 		assert!(final_saved.runtime.queues["pages"].state.items["p1"].judgment_hold);
+		// Only the Conductor moves the exhausted item now, so a Conductor
+		// waiting on it is refused; its sibling is still the queue's to judge.
+		let graph = super::super::card_liveness_wait_graph([&final_saved], &BTreeMap::new());
+		let item = |item_id: &str| WaitNode::QueueItem {
+			subnode: final_saved.subnode.map(|subnode| subnode.0),
+			queue: "pages".into(),
+			item_id: item_id.into(),
+		};
+		assert_eq!(
+			graph.owner(&item("p1")),
+			Some(&ProgressOwner::ConductorDispatch)
+		);
+		assert_eq!(graph.owner(&item("p2")), Some(&ProgressOwner::Runnable));
+		assert!(
+			!graph
+				.find_unresolvable_for_conductor_wait(&[item("p1")])
+				.missing_progress
+				.is_empty()
+		);
 		// Sibling p2 applied its own recheck exactly once without consuming a failure.
 		assert_eq!(
 			final_saved

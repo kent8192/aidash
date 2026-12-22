@@ -4,14 +4,20 @@
 //!
 //! `resolves` is kept apart from `request`. `request` stays what it always
 //! was, the approval evidence behind a change: a person's Topology Request
-//! message. A Conductor Request ID in `request` is read as a one-item
-//! `resolves` for older prompts, and must agree with `resolves` when both are
-//! given. A Conductor Question never counts as approval. Leaving `resolves`
-//! out never closes a request; only adopting a Proposal closes the request
-//! that Proposal opened.
+//! message. A Conductor Request ID in `request` is still read as the reason
+//! for the change, and must agree with `resolves` when both are given; it
+//! never closes the request. A Conductor Question never counts as approval.
+//! Leaving `resolves` out never closes a request; only adopting a Proposal
+//! closes the request that Proposal opened.
 use super::*;
-use crate::apps::execution::models::subnodes::SubnodeOperationReceipt;
-use aidash_domain::conductor_request::{ItemScope, ProposalTransition, Reply};
+use crate::apps::{
+	execution::models::subnodes::SubnodeOperationReceipt,
+	workspaces::repositories::topology_requests,
+};
+use aidash_domain::{
+	conductor_request::{ItemScope, ProposalTransition, Reply},
+	topology::migration::Mode,
+};
 
 /// The refusal for a Conductor bound to a tool set without Conductor Requests.
 const UNSUPPORTED: &str = "This Conductor's tools have no Conductor Requests: resolves, dispositions and request_reply need the request_reply tool set.";
@@ -177,6 +183,7 @@ pub(crate) async fn request_reply(
 		&mut **access.tx,
 		&mut ledger,
 		LedgerCommand::Reply { request, reply },
+		Some(run.id),
 		None,
 	)
 	.await?;
@@ -248,7 +255,7 @@ impl Resolution {
 					.into(),
 			));
 		}
-		let mut resolves = parse_ids(&input["resolves"], "resolves")?;
+		let resolves = parse_ids(&input["resolves"], "resolves")?;
 		if resolves_given && resolves.is_empty() {
 			return Err(Error::Invalid(
 				"resolves lists the Conductor Requests the change resolves; leave it out to resolve none."
@@ -259,6 +266,7 @@ impl Resolution {
 			.await?
 			.ok_or_else(|| Error::Conflict("The Card is closed or unavailable.".into()))?;
 		let mut request_is_id = false;
+		let mut requested = false;
 		if let Some(text) = input["request"].as_str() {
 			let named = if text.starts_with("creq-") {
 				Some(parse_id(text, "request")?)
@@ -277,15 +285,16 @@ impl Resolution {
 						"Conductor Question {id} is not approval for a change: answer it with request_reply, or list it in resolves."
 					)));
 				}
-				if resolves_given {
-					if !resolves.contains(&id) {
-						return Err(Error::Refused(format!(
-							"request names {id}; list it in resolves as well."
-						)));
-					}
-				} else {
-					resolves.push(id);
+				if resolves_given && !resolves.contains(&id) {
+					return Err(Error::Refused(format!(
+						"request names {id}; list it in resolves as well."
+					)));
 				}
+				if !found.is_open() {
+					return Err(refusal(LedgerRefusal::AlreadyResolved(id)));
+				}
+				// The reason for the change, not a request it settles.
+				requested = true;
 			} else if let Ok(message) = text.parse::<Uuid>()
 				&& !resolves.is_empty()
 				&& let Some(person) = ledger.ledger.open_requests().find(
@@ -323,10 +332,20 @@ impl Resolution {
 			card: ledger.card(),
 			by_change,
 			migrate,
-			justifies,
+			justifies: justifies || requested,
 			request_is_id,
 		};
 		resolution.dry_run(&ledger.ledger)?;
+		if !resolution.migrate.is_empty()
+			&& topology_requests::migration_mode(access, run.thread_id).await? != Mode::Automatic
+		{
+			// The requester approves an exact plan in Graph View, and that plan
+			// cannot name in-flight items yet, so no approval covers this move
+			// (ADR 0213). It holds for an unchanged document too.
+			return Err(Error::Refused(
+				"The requester decides migrations on this Card, and no approval covers moving an in-flight Work Queue item. Use continue_item.".into(),
+			));
+		}
 		Ok(Some(resolution))
 	}
 
@@ -364,6 +383,22 @@ impl Resolution {
 				if !request.is_open() {
 					return Err(refusal(LedgerRefusal::AlreadyResolved(*id)));
 				}
+			}
+			// The Migration settles every open request of the attempt, so each
+			// one must be named: nothing closes that the change did not list.
+			let unnamed: Vec<_> = next
+				.unsettled_in_item(*subnode, scope)
+				.filter(|request| request.is_open() && !ids.contains(&request.id()))
+				.map(|request| request.id().to_string())
+				.collect();
+			if !unnamed.is_empty() {
+				return Err(Error::Refused(format!(
+					"Migrating Work Queue item {}/{} (attempt {}) also settles {}; list each in resolves with migrate_item, or answer it first.",
+					scope.queue,
+					scope.item,
+					scope.attempt,
+					unnamed.join(", ")
+				)));
 			}
 			next = next
 				.decide(LedgerCommand::MigrateItem {
@@ -416,6 +451,7 @@ impl Resolution {
 					resolves: self.by_change.clone(),
 					change: change.into(),
 				},
+				Some(run.id),
 				None,
 			)
 			.await?;
@@ -467,7 +503,9 @@ impl Resolution {
 		key: &str,
 		mut output: Value,
 	) -> Result<Value> {
-		if self.is_empty() {
+		// A change made because of a request that it leaves open reports the
+		// open requests, so the Conductor still decides them.
+		if self.is_empty() && !self.request_is_id {
 			return Ok(output);
 		}
 		let Some(revision) = output["revision"].as_i64() else {
@@ -503,6 +541,7 @@ pub(crate) async fn adopt_proposal(
 	f: &Federation,
 	tx: &mut dyn TransactionExecutor,
 	card: Uuid,
+	conductor: Uuid,
 	proposal: Uuid,
 	change: &str,
 ) -> Result<()> {
@@ -519,6 +558,7 @@ pub(crate) async fn adopt_proposal(
 				change: change.into(),
 			},
 		},
+		Some(conductor),
 		None,
 	)
 	.await?;
@@ -631,5 +671,36 @@ mod tests {
 				justifies: true,
 			}
 		);
+	}
+
+	#[test]
+	fn an_item_migration_names_every_open_request_of_its_attempt() {
+		let mut ledger = ledger();
+		let first = item_request(&mut ledger, "a", "page-1", 1);
+		let second = item_request(&mut ledger, "b", "page-1", 2);
+		item_request(&mut ledger, "c", "page-2", 3);
+		let resolution = |ids: Vec<ConductorRequestId>| Resolution {
+			card: CARD,
+			by_change: Vec::new(),
+			migrate: vec![(
+				SUBNODE,
+				ItemScope {
+					queue: "pages".into(),
+					item: "page-1".into(),
+					attempt: 1,
+				},
+				ids,
+			)],
+			justifies: true,
+			request_is_id: false,
+		};
+
+		let refused = resolution(vec![first]).dry_run(&ledger).unwrap_err();
+		assert!(
+			matches!(&refused, Error::Refused(text) if text.contains(&second.to_string())),
+			"{refused:?}"
+		);
+		// Another item's request is not part of the move.
+		resolution(vec![first, second]).dry_run(&ledger).unwrap();
 	}
 }

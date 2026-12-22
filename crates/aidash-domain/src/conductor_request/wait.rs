@@ -61,8 +61,13 @@ pub const REFUSALS_BEFORE_INTERVENTION: u32 = 2;
 impl ConductorRefusals {
 	/// Count a refused turn end over `open` and answer whether it is the
 	/// refusal that opens the Intervention. A count that already opened one
-	/// starts over, so a Run a person resumed gets two more turn ends.
+	/// starts over, so a Run a person resumed gets two more turn ends. A
+	/// refusal with no open request leaves nothing unresolved to count.
 	pub fn record(slot: &mut Option<Self>, mut open: Vec<ConductorRequestId>) -> bool {
+		if open.is_empty() {
+			*slot = None;
+			return false;
+		}
 		open.sort();
 		open.dedup();
 		let count = match slot {
@@ -107,6 +112,18 @@ mod tests {
 		assert!(!ConductorRefusals::record(&mut slot, vec![id(1), id(2)]));
 		assert_eq!(slot.as_ref().unwrap().count, 1);
 		assert!(ConductorRefusals::record(&mut slot, vec![id(1), id(2)]));
+	}
+
+	#[test]
+	fn a_refusal_without_an_open_request_never_counts() {
+		let mut slot = None;
+		assert!(!ConductorRefusals::record(&mut slot, vec![]));
+		assert!(!ConductorRefusals::record(&mut slot, vec![]));
+		assert_eq!(slot, None);
+		// It also ends the streak of an earlier set, which was settled.
+		assert!(!ConductorRefusals::record(&mut slot, vec![id(1)]));
+		assert!(!ConductorRefusals::record(&mut slot, vec![]));
+		assert!(!ConductorRefusals::record(&mut slot, vec![id(1)]));
 	}
 
 	#[test]

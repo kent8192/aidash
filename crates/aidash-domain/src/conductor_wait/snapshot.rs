@@ -13,8 +13,9 @@ pub struct CardWaitSnapshot<'ledger> {
 
 impl<'ledger> CardWaitSnapshot<'ledger> {
 	/// `graph` is the Card-wide work graph with its progress owners. Every
-	/// open request of `ledger` is added to it, so the graph and the ledger
-	/// cannot disagree about who waits on the Conductor.
+	/// undecided request of `ledger` and every reply the host still owes is
+	/// added to it, so the graph and the ledger cannot disagree about who
+	/// waits on the Conductor.
 	pub fn new(ledger: &'ledger ConductorRequestLedger, mut graph: WaitGraph) -> Self {
 		graph.add_conductor_requests(ledger);
 		Self { ledger, graph }
@@ -60,6 +61,11 @@ impl<'ledger> CardWaitSnapshot<'ledger> {
 		let denial = ConductorWaitDenial {
 			card,
 			denied,
+			proposals: self
+				.ledger
+				.open_requests()
+				.filter_map(|request| Some((request.id(), request.proposal()?)))
+				.collect(),
 			open_requests,
 			cycle,
 			missing_progress: gaps.missing_progress,

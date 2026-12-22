@@ -285,6 +285,9 @@ pub enum ProgressOwner {
 	/// moves it; it never proves progress while the Conductor itself sleeps.
 	ConductorDispatch,
 	Resolver(crate::run_state::WaitResolverSummary),
+	/// The host durably owes a decided Conductor Request's reply to the seat's
+	/// current Run and retries until it is read (ADR 0240 §2).
+	HostDelivery,
 	/// A typed item or participant wait. Keep ACP and request metadata local.
 	WorkQueueWait,
 	HumanProtectedStop,
@@ -566,16 +569,40 @@ impl WaitGraph {
 
 	/// Record every undecided request on the Card's ledger: its recipient
 	/// seat waits on it, and it waits on the Conductor (ADR 0240 §6). A
-	/// decided request is the host's to deliver and adds nothing.
+	/// decided request whose reply is on its way to the seat's current Run is
+	/// the host's to deliver, and the seat waits on that. Any other decided
+	/// request adds nothing: a Run still waiting on it proves no progress.
 	pub fn add_conductor_requests(&mut self, ledger: &ConductorRequestLedger) {
-		for request in ledger.open_requests() {
+		for request in ledger.requests() {
 			let waiter = match request.recipient() {
 				crate::conductor_request::RequestRecipient::Participant { seat, .. } => {
 					Some(WaitNode::seat(seat))
 				}
 				crate::conductor_request::RequestRecipient::ParentThread { .. } => None,
 			};
-			self.add_conductor_request_wait(waiter, request.id());
+			if request.is_open() {
+				self.add_conductor_request_wait(waiter, request.id());
+			} else if request.host_owes_reply()
+				&& let Some(waiter) = waiter
+			{
+				let node = WaitNode::ConductorRequest {
+					request_id: request.id(),
+				};
+				if self
+					.edges
+					.iter()
+					.any(|edge| edge.waiter == waiter && edge.blocker == node)
+				{
+					continue;
+				}
+				self.register_node(node.clone(), ProgressOwner::HostDelivery);
+				let detail = format!(
+					"{} waiting for the reply to {}",
+					waiter.label(),
+					request.id()
+				);
+				self.add_edge(waiter, node, WaitKind::EscalationDecision, detail);
+			}
 		}
 	}
 

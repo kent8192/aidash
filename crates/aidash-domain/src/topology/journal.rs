@@ -591,6 +591,12 @@ impl AttemptRecord {
 		self.runs.values().any(RunRecord::is_live)
 	}
 
+	/// The host spent every judge retry of this attempt and never judges it
+	/// again by itself (#1715).
+	pub fn judge_exhausted(&self) -> bool {
+		self.judge_failures > 0 && judge_retry_delay(self.judge_failures).is_none()
+	}
+
 	pub fn has_waiting_for_reply(&self) -> bool {
 		self.participants.values().any(|p| p.waiting_for_reply)
 	}
@@ -1048,8 +1054,7 @@ pub fn decide_with(
 		Ok((mut next, notices, effects)) => {
 			for hold in event.send_hold.iter().chain(&event.additional_send_holds) {
 				next.last_hold = hold.id;
-				next.send_holds
-					.insert(hold.participant.clone(), hold.clone());
+				next.send_holds.insert(hold.key(), hold.clone());
 			}
 			next.work.identify(event.sequence);
 			next.trace_id = Some(event.trace_id);
@@ -1132,14 +1137,14 @@ impl State {
 			if hold.id <= self.last_hold
 				|| !calculated.iter().any(|candidate| {
 					candidate.participant == hold.participant
+						&& candidate.item == hold.item
 						&& candidate.reason == hold.reason
 						&& (candidate.id == hold.id || hold.id == event.sequence)
 				}) {
 				return Err(Refusal::Invalid("Inconsistent Send Hold".into()));
 			}
 			self.last_hold = hold.id;
-			self.send_holds
-				.insert(hold.participant.clone(), hold.clone());
+			self.send_holds.insert(hold.key(), hold.clone());
 		}
 		// Replay assigns the same identities to work created before ADR 0213.
 		self.work.identify(event.sequence);
@@ -1303,16 +1308,18 @@ impl State {
 				if subject.is_empty() {
 					return Err(Refusal::PersonRequired);
 				}
-				let participant = self
+				let hold = self
 					.send_holds
 					.values()
 					.find(|opened| opened.id == *hold)
 					.ok_or(Refusal::UnknownSendHold)?
-					.participant
 					.clone();
-				self.send_holds.remove(&participant);
-				self.send_counts.remove(&participant);
-				self.lifted.insert(participant);
+				self.send_holds.remove(&hold.key());
+				self.send_counts.remove(&hold.key());
+				// Only the spending rule reads this, and it knows no item seat.
+				if hold.item.is_none() {
+					self.lifted.insert(hold.participant);
+				}
 			}
 			MemberRestarted {
 				participant,

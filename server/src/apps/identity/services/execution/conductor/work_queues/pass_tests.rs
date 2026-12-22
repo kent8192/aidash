@@ -314,6 +314,42 @@ fn retry_replays_inputs_without_reusing_a_previous_attempts_output() {
 	assert_eq!(progress.files["reader"].len(), 1);
 }
 
+#[test]
+fn a_migrated_seat_keeps_its_open_ask_and_gets_its_files_again() {
+	let ask = |asker: &str| topology::work_queue::execution::OpenRequest {
+		request_id: format!("ask-{asker}"),
+		asker: asker.into(),
+		asker_task: Uuid::from_u128(1),
+		target: "reviewer".into(),
+		thread: "review".into(),
+		kind: topology::work_queue::execution::OpenRequestKind::Internal,
+		child_task_id: None,
+	};
+	let mut progress = ItemExecutionProgress::from_execution(&ItemExecution::new(
+		"page",
+		1,
+		BTreeSet::from(["reader".into()]),
+	));
+	progress.open_requests = vec![ask("reader"), ask("checker")];
+	let source = Uuid::new_v4();
+	progress.delivered_files.insert(
+		"reader".into(),
+		vec![topology::work_queue::execution::Exchange {
+			source,
+			thread: Uuid::new_v4(),
+			publisher: Uuid::new_v4(),
+			sender: "feeder".into(),
+		}],
+	);
+	requeue_delivered_files(&mut progress);
+	rebind_carried_asks(&mut progress, "reader", Uuid::from_u128(2));
+	assert_eq!(progress.files["reader"][0].source, source);
+	assert!(progress.delivered_files.is_empty());
+	// Only the seat that bound again takes its Ask along.
+	assert_eq!(progress.open_requests[0].asker_task, Uuid::from_u128(2));
+	assert_eq!(progress.open_requests[1].asker_task, Uuid::from_u128(1));
+}
+
 #[rstest::rstest]
 fn dispatch_pending_for_thread_and_settlement_reject_open_transaction(database: DatabaseFuture) {
 	run_settlement_test(database, reject_open_transaction);

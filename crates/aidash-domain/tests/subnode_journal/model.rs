@@ -688,7 +688,7 @@ mod requests {
 		ResumeEligibility, TerminalClosure, WaitCommit,
 	};
 	use aidash_domain::topology::journal::RunRecord;
-	use aidash_domain::topology::work_queue::execution::ItemSource;
+	use aidash_domain::topology::work_queue::execution::{ItemParticipantStatus, ItemSource};
 	use std::collections::{BTreeMap, HashMap};
 	use std::sync::{Arc, Mutex};
 
@@ -706,6 +706,8 @@ mod requests {
 	const D_TASK: Uuid = Uuid::from_u128(0xd0);
 	const D1: Uuid = Uuid::from_u128(0xd1);
 	const D2: Uuid = Uuid::from_u128(0xd2);
+	/// The item seat's next Task after its Run failed transiently.
+	const D_RETRY: Uuid = Uuid::from_u128(0xd7);
 	const MESSAGE: Uuid = Uuid::from_u128(0x3e55);
 	const PROPOSAL: Uuid = Uuid::from_u128(0x9409);
 	/// Any input that is not the reply: another Ask, a person, a notice, the
@@ -787,8 +789,10 @@ mod requests {
 		Read(Uuid),
 		Wait(Req),
 		Resume(Req),
-		/// The Journal records the seat's Run ending.
+		/// The Journal records the seat's Run completing.
 		RunEnds(Req),
+		/// The Journal records the seat's Run failing; the seat is retried.
+		RunFails(Req),
 		/// The Card Writer reports that end to the ledger; a reply the Run had
 		/// not read is owed again.
 		RunEndReported(Req),
@@ -800,6 +804,21 @@ mod requests {
 	}
 
 	impl CrAction {
+		/// Invariant 7 may not rely on the Conductor either: a Conductor that
+		/// committed its own team wait takes no action until something wakes it.
+		fn needs_conductor(&self) -> bool {
+			matches!(
+				self,
+				CrAction::ConductorFree
+					| CrAction::Answer
+					| CrAction::Decline
+					| CrAction::Resolve(_)
+					| CrAction::Adopt
+					| CrAction::Reject
+					| CrAction::Migrate
+			)
+		}
+
 		/// Invariant 6 may not rely on a person's action or a ceiling timer.
 		/// Withdrawing a Proposal, cancelling a Task and stopping a
 		/// Participant or item are a person's actions.
@@ -1328,11 +1347,28 @@ mod requests {
 
 	#[derive(Default)]
 	struct StateGraph {
-		/// Every state reached, by fingerprint, and whether it is settled.
-		settled: HashMap<u64, bool>,
-		/// Transitions through normal actions, from and to a fingerprint.
-		/// Replaying a discovered path records its edges again.
-		normal_edges: Vec<(u64, u64)>,
+		/// Every state reached, by fingerprint.
+		states: HashMap<u64, Seen>,
+		/// Transitions through normal actions, from and to a fingerprint, and
+		/// whether only the Conductor could take them. Replaying a discovered
+		/// path records its edges again.
+		normal_edges: Vec<(u64, u64, bool)>,
+	}
+
+	#[derive(Clone, Copy)]
+	struct Seen {
+		settled: bool,
+		/// The Conductor committed its own team wait in this state.
+		conductor_waiting: bool,
+	}
+
+	/// Who may act on the way from a state to a settled one.
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	enum Progress {
+		/// Invariant 6: every state, with the Conductor running.
+		Normal,
+		/// Invariant 7: every state in which the Conductor waits, without it.
+		WithoutConductor,
 	}
 
 	impl ConductorRequestModel {
@@ -1343,14 +1379,21 @@ mod requests {
 			}
 		}
 
-		fn record(&self, from: Option<(&CrWorld, bool)>, to: &CrWorld) {
-			let settled = settled(to);
+		/// `from` names the state left and, for a normal action, whether it
+		/// needs the Conductor.
+		fn record(&self, from: Option<(&CrWorld, Option<bool>)>, to: &CrWorld) {
+			let seen = Seen {
+				settled: settled(to),
+				conductor_waiting: to.conductor_waiting,
+			};
 			let mut graph = self.graph.lock().unwrap();
-			graph.settled.entry(to.fingerprint).or_insert(settled);
-			if let Some((from, true)) = from
+			graph.states.entry(to.fingerprint).or_insert(seen);
+			if let Some((from, Some(needs_conductor))) = from
 				&& from.fingerprint != to.fingerprint
 			{
-				graph.normal_edges.push((from.fingerprint, to.fingerprint));
+				graph
+					.normal_edges
+					.push((from.fingerprint, to.fingerprint, needs_conductor));
 			}
 		}
 
@@ -1491,8 +1534,10 @@ mod requests {
 				{
 					out.push(CrAction::RunEndReported(req));
 				}
-				if let Some((_, None)) = ledger_holder(w, req)
-					&& live_run(&w.journal, req).is_some()
+				// The successor may be reported before the end of the Run it
+				// replaces, or after it.
+				if let Some((_, held)) = ledger_holder(w, req)
+					&& live_run(&w.journal, req).is_some_and(|(_, run)| held != Some(run))
 				{
 					out.push(CrAction::SuccessionReported(req));
 				}
@@ -1532,6 +1577,7 @@ mod requests {
 			if self.has(Req::Member) {
 				if live_run(&w.journal, Req::Member).is_some_and(|(_, run)| run == A1) {
 					out.push(CrAction::RunEnds(Req::Member));
+					out.push(CrAction::RunFails(Req::Member));
 				}
 				let member = &w.journal.members["a"];
 				if w.journal.stopped.is_none()
@@ -1545,6 +1591,7 @@ mod requests {
 			if self.has(Req::Item) {
 				if live_run(&w.journal, Req::Item).is_some_and(|(_, run)| run == D1) {
 					out.push(CrAction::RunEnds(Req::Item));
+					out.push(CrAction::RunFails(Req::Item));
 				}
 				let row = &w.journal.queues["q"].state.items["0"];
 				if row.status == Status::Running
@@ -1559,7 +1606,7 @@ mod requests {
 		}
 
 		fn next_state(&self, old: &CrWorld, action: CrAction) -> Option<CrWorld> {
-			let normal = action.is_normal();
+			let normal = action.is_normal().then(|| action.needs_conductor());
 			let mut w = old.clone();
 			match action {
 				CrAction::Intake(req) => {
@@ -1805,15 +1852,35 @@ mod requests {
 					}
 					w.waits.remove(&req);
 				}
-				CrAction::RunEnds(req) => {
+				CrAction::RunEnds(req) | CrAction::RunFails(req) => {
 					let (task, run) = live_run(&w.journal, req).unwrap();
 					let before = w.journal.clone();
+					let failed = matches!(action, CrAction::RunFails(_));
+					if failed && req == Req::Item {
+						// The host classifies the failure before it records the end.
+						expect_journal(
+							&mut w,
+							Change::ItemParticipantUpdated {
+								queue: "q".into(),
+								item: "0".into(),
+								attempt: 1,
+								participant: "d".into(),
+								status: ItemParticipantStatus::RetryPending,
+								wait_reason: None,
+							},
+							None,
+						);
+					}
 					expect_journal(
 						&mut w,
 						Change::RunEnded {
 							run,
 							task,
-							phase: RunPhase::Completed,
+							phase: if failed {
+								RunPhase::Failed
+							} else {
+								RunPhase::Completed
+							},
 						},
 						None,
 					);
@@ -1832,17 +1899,39 @@ mod requests {
 					);
 				}
 				CrAction::SuccessionReported(req) => {
-					let (previous_task, _) = ledger_holder(&w, req).unwrap();
+					let (previous_task, previous_run) = ledger_holder(&w, req).unwrap();
 					let (task, run) = live_run(&w.journal, req).unwrap();
 					expect_ledger(
 						&mut w,
 						LedgerCommand::RecipientSucceeded {
 							seat: req.seat(),
 							previous_task,
+							previous_run,
 							task,
 							run,
 						},
 					);
+					// A delayed report naming the replaced Run never takes the
+					// seat back.
+					let replaced = match req {
+						Req::Member => A1,
+						_ => D1,
+					};
+					if run != replaced {
+						expect_refusal(
+							&mut w,
+							LedgerCommand::RecipientSucceeded {
+								seat: req.seat(),
+								previous_task: task,
+								previous_run: None,
+								task: previous_task,
+								run: replaced,
+							},
+							LedgerRefusal::StaleSuccession {
+								participant: req.seat().participant,
+							},
+						);
+					}
 				}
 				CrAction::Successor(req) => {
 					let before = w.journal.clone();
@@ -1853,6 +1942,11 @@ mod requests {
 							task: RESTARTED,
 							run: A2,
 						},
+						_ if w.journal.current_attempt("q", "0").unwrap().participants["d"]
+							.status == ItemParticipantStatus::RetryPending =>
+						{
+							bind_seat("d", D_RETRY, D2)
+						}
 						_ => Change::ItemRunBound {
 							queue: "q".into(),
 							item: "0".into(),
@@ -2169,21 +2263,27 @@ mod requests {
 	}
 
 	/// Invariant 6 (ADR 0240 §7(2)): from every reachable state the requests
-	/// settle through normal edges alone. Walks the recorded state graph
-	/// backwards from settled states over normal edges.
-	fn check_progress(model: &ConductorRequestModel) -> (usize, usize) {
+	/// settle through normal edges alone; and from every state in which the
+	/// Conductor waits for its team, they settle without the Conductor. Walks
+	/// the recorded state graph backwards from settled states.
+	fn check_progress(model: &ConductorRequestModel, progress: Progress) -> (usize, usize) {
 		let graph = model.graph.lock().unwrap();
 		let index: HashMap<u64, usize> = graph
-			.settled
+			.states
 			.keys()
 			.enumerate()
 			.map(|(at, fingerprint)| (*fingerprint, at))
 			.collect();
 		let mut reaches = vec![false; index.len()];
-		for (fingerprint, settled) in &graph.settled {
-			reaches[index[fingerprint]] = *settled;
+		for (fingerprint, seen) in &graph.states {
+			reaches[index[fingerprint]] = seen.settled;
 		}
-		let mut edges = graph.normal_edges.clone();
+		let mut edges: Vec<(u64, u64)> = graph
+			.normal_edges
+			.iter()
+			.filter(|(_, _, needs_conductor)| progress == Progress::Normal || !needs_conductor)
+			.map(|(from, to, _)| (*from, *to))
+			.collect();
 		edges.sort_unstable();
 		edges.dedup();
 		let mut predecessors = vec![Vec::new(); index.len()];
@@ -2201,19 +2301,23 @@ mod requests {
 		}
 		let stuck: BTreeSet<u64> = index
 			.iter()
-			.filter(|(_, at)| !reaches[**at])
+			.filter(|(fingerprint, at)| {
+				!reaches[**at]
+					&& (progress == Progress::Normal
+						|| graph.states[*fingerprint].conductor_waiting)
+			})
 			.map(|(fingerprint, _)| *fingerprint)
 			.collect();
 		let counts = (index.len(), edges.len());
 		drop(graph);
 		if !stuck.is_empty() {
-			report_stuck(model, &stuck);
+			report_stuck(model, &stuck, progress);
 		}
 		counts
 	}
 
 	/// Find one stuck state again and print it.
-	fn report_stuck(model: &ConductorRequestModel, stuck: &BTreeSet<u64>) {
+	fn report_stuck(model: &ConductorRequestModel, stuck: &BTreeSet<u64>, progress: Progress) {
 		let mut seen = BTreeSet::new();
 		let mut pending = model.init_states();
 		while let Some(state) = pending.pop() {
@@ -2222,7 +2326,7 @@ mod requests {
 			}
 			if stuck.contains(&state.fingerprint) {
 				panic!(
-					"invariant 6: {} states have no normal progress path, such as {:#?}\n\
+					"{progress:?}: {} states have no progress path, such as {:#?}\n\
 					 journal references: {:#?}",
 					stuck.len(),
 					state.ledger,
@@ -2256,7 +2360,8 @@ mod requests {
 			"model check timed out after {checked} states"
 		);
 		checker.assert_properties();
-		let (states, edges) = check_progress(checker.model());
+		let (states, edges) = check_progress(checker.model(), Progress::Normal);
+		check_progress(checker.model(), Progress::WithoutConductor);
 		eprintln!(
 			"Conductor Requests ({name}): {checked} distinct states checked by stateright \
 			 in {explored:?}; invariant 6 holds over {states} states and {edges} distinct \

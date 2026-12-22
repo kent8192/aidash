@@ -614,6 +614,19 @@ pub(super) fn record_progress_reply(
 	}
 }
 
+/// A Migration releases every seat but keeps its open Asks. Once the seat
+/// binds again, they are its new Task's: a Run that ends with one open waits
+/// for the reply instead of counting as finished.
+fn rebind_carried_asks(prog: &mut ItemExecutionProgress, name: &str, task: Uuid) {
+	for ask in prog
+		.open_requests
+		.iter_mut()
+		.filter(|ask| ask.asker == name)
+	{
+		ask.asker_task = task;
+	}
+}
+
 pub(super) fn replace_progress_participant(
 	prog: &mut ItemExecutionProgress,
 	old: Option<ItemSource>,
@@ -2535,6 +2548,8 @@ async fn deliver_pending_item_work_inner(
 			queue_rt.update_progress(item_id, |prog| {
 				if has_existing {
 					replace_progress_participant(prog, old_source, &recipient);
+				} else {
+					rebind_carried_asks(prog, &recipient, child_task_id);
 				}
 				if push_deferred {
 					prog.deferred_notices.push(notice);
@@ -2858,14 +2873,19 @@ fn reset_attempt_progress(prog: &mut ItemExecutionProgress, corrected: bool) {
 	}
 	prog.held_outside = Default::default();
 	prog.links.clear();
-	// A fresh Run cannot read exchanges delivered to the previous Run.
+	requeue_delivered_files(prog);
+	prog.pending_cross_queue = None;
+	prog.last_exit_participant = None;
+}
+
+/// A fresh Run cannot read exchanges delivered to the previous Run, so queue
+/// them again ahead of any still undelivered.
+fn requeue_delivered_files(prog: &mut ItemExecutionProgress) {
 	for (name, mut replay) in std::mem::take(&mut prog.delivered_files) {
 		let pending = prog.files.entry(name).or_default();
 		replay.append(pending);
 		*pending = replay;
 	}
-	prog.pending_cross_queue = None;
-	prog.last_exit_participant = None;
 }
 
 fn reset_progress_for_capacity_return(prog: &mut ItemExecutionProgress) {
@@ -3924,27 +3944,57 @@ async fn participate_in_item_inner(
 	if matches!(op, "topology_request" | "conductor_ask") {
 		// An item Participant's request goes through the Subnode Journal under
 		// its item attempt and the Card Writer, like a member's (ADR 0240 §1).
-		let (attempt, source) = {
+		let card = super::requests::card_of_team(&mut **access.tx, root).await?;
+		// Under a pinned older contract, or with the capability off, the
+		// Conductor cannot answer a request, but the item keeps the plain
+		// Topology Request it always had (ADR 0240 §8).
+		if op == "topology_request"
+			&& super::requests::contract(&f.store, &mut **access.tx, card)
+				.await?
+				.is_none()
+		{
+			let reason = input
+				.get("reason")
+				.and_then(Value::as_str)
+				.filter(|reason| !reason.trim().is_empty())
+				.ok_or_else(|| Error::Invalid("A non-empty message is required.".into()))?;
+			if let Some(conductor) = state.runtime.conductor {
+				notify_run_caused(
+					&f.store,
+					access.tx.native_mut(),
+					conductor,
+					&format!(
+						"Topology Request from {who} in Work Queue {queue_name:?} item {item_id:?}: {reason}"
+					),
+					format!(
+						"{}wq-topo-req:{key}",
+						aidash_domain::run_input::TEAM_NOTICE_PREFIX
+					),
+					state.cause(),
+				)
+				.await?;
+			}
+			let mut output = json!({"status": "requested"});
+			ToolOutcome::TeamAction(TeamActionOutcome::TopologyRequested)
+				.write_receipt(&mut output);
+			return Ok(output);
+		}
+		let (attempt, item_task, source) = {
 			let queue = state
 				.runtime
 				.queues
 				.get(&queue_name)
 				.ok_or(Error::Forbidden)?;
-			let attempt = queue
-				.state
-				.items
-				.get(&item_id)
-				.ok_or(Error::Forbidden)?
-				.attempts;
+			let row = queue.state.items.get(&item_id).ok_or(Error::Forbidden)?;
+			let (attempt, item_task) = (row.attempts, row.child_task_id.ok_or(Error::Forbidden)?);
 			let source = queue
 				.executions
 				.get(&item_id)
 				.and_then(|execution| execution.participants.get(who))
 				.and_then(ItemParticipant::source)
 				.ok_or(Error::Forbidden)?;
-			(attempt, source)
+			(attempt, item_task, source)
 		};
-		let card = super::requests::card_of_team(&mut **access.tx, root).await?;
 		return super::requests::intake::participant_request(
 			access,
 			f,
@@ -3961,6 +4011,7 @@ async fn participate_in_item_inner(
 						attempt,
 					},
 					source,
+					item_task,
 				}),
 				op,
 				input,

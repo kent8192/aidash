@@ -781,7 +781,14 @@ async fn read_inner(
 			.map(|hold| SendHoldView {
 				id: hold.id.to_string(),
 				participant: hold.participant.clone(),
-				reason: hold.reason.to_string(),
+				reason: match &hold.item {
+					// The same seat name may hold in several items.
+					Some(scope) => format!(
+						"{} (Work Queue {} item {}, attempt {})",
+						hold.reason, scope.queue, scope.item, scope.attempt
+					),
+					None => hold.reason.to_string(),
+				},
 			})
 			.collect();
 		if !card.send_holds.is_empty() && !task.status.is_terminal() {
