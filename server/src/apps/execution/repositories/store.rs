@@ -4378,6 +4378,15 @@ impl Store {
 			)
 			.await?;
 		}
+		if kind == "execution.resumed"
+			&& let RunState::ToolCall(progress) = &saved.state
+			&& let Some(operation) =
+				aidash_application::external_agent::left_allowance_wait(progress)
+		{
+			// Until this commit the outage's end still has to wake the Run.
+			super::external_agent_profiles::leave_allowance(tx.as_mut(), saved.id, operation)
+				.await?;
+		}
 		let mut saved = saved;
 		// A new input can discard a response while its tool waits for capacity.
 		// Thinking uses a fresh response epoch, so those calls cannot resume

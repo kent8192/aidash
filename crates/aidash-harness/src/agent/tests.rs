@@ -496,7 +496,7 @@ impl ExecutionStore for Backend {
 			dropped: self.0.events_dropped.load(Ordering::Acquire),
 		})
 	}
-	async fn leave_external_agent_allowance(
+	async fn external_agent_allowance_end(
 		&self,
 		_: &Run,
 		operation: Uuid,

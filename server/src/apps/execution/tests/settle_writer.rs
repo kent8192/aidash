@@ -654,8 +654,9 @@ async fn allowance_without_reset_is_visible_at_entry(#[future(awt)] database: Da
 async fn a_delegated_allowance_wait_shares_the_outage_of_its_account(
 	#[future(awt)] database: DatabaseFixture,
 ) {
+	use crate::apps::execution::models::RunLease;
 	use crate::apps::execution::repositories::external_agent_profiles as profiles;
-	use aidash_application::external_agent::ALLOWANCE_WAIT_EVENT;
+	use aidash_application::external_agent::{ALLOWANCE_RESUME_REASON, ALLOWANCE_WAIT_EVENT};
 	use aidash_application::ports::{
 		activation::SchedulingScope as _,
 		execution::{ExecutionStore as _, ExternalAgentSeatHoldState},
@@ -756,17 +757,54 @@ async fn a_delegated_allowance_wait_shares_the_outage_of_its_account(
 		.unwrap();
 	assert_eq!(released().await, Some(true));
 
-	// A worker that stops before it saves the Run reads the same answer again.
+	// A worker can stop after it read the answer. The Run still waits, so the release
+	// has to wake it again, and the next worker reads the same answer.
 	let store = rig.store.for_run(rig.scope.clone());
 	for _ in 0..2 {
 		assert_eq!(
 			store
-				.leave_external_agent_allowance(run, operation)
+				.external_agent_allowance_end(run, operation)
 				.await
 				.unwrap(),
 			Some(ExternalAgentSeatHoldState::Released)
 		);
+		assert_eq!(released().await, Some(true));
 	}
+
+	// The save that goes on ends the wait.
+	let owner = Uuid::new_v4();
+	let mut db = rig.database.lease.handle();
+	RunLease::objects()
+		.create_with_conn(
+			&mut db,
+			&RunLease {
+				run_id: run.id,
+				tenant: "acme".into(),
+				owner,
+				until: chrono::Utc::now() + chrono::Duration::minutes(5),
+			},
+		)
+		.await
+		.unwrap();
+	sqlx::query("UPDATE task_executions SET lease_owner=$2 WHERE id=$1")
+		.bind(run.id)
+		.bind(owner)
+		.execute(rig.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let mut resumed = rig.store.run(&rig.scope, run.id).await.unwrap();
+	resumed.state = RunState::ToolCall(Box::new(ToolCallState {
+		wait_result: Some(json!({
+			"status": "allowance_exhausted",
+			"operation_id": operation,
+			ALLOWANCE_RESUME_REASON: "shared_release",
+		})),
+		..Default::default()
+	}));
+	rig.store
+		.save_run(&rig.scope, &resumed, owner, "execution.resumed")
+		.await
+		.unwrap();
 	assert_eq!(released().await, None);
 }
 

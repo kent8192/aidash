@@ -204,10 +204,11 @@ pub trait ExecutionStore: Send + Sync {
 	/// accepted, in the same transaction. When the stale-input check rejects the
 	/// save, the pending attempt is closed as discarded instead.
 	async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()>;
-	/// The Run goes on after a delegation used up its account's allowance. Returns
-	/// how the account's shared outage ended, or `None` when something else woke the
-	/// Run. The answer stays the same until the Run is saved.
-	async fn leave_external_agent_allowance(
+	/// How the shared outage ended that the Run waits for since a delegation used up
+	/// its account's allowance, or `None` when something else woke the Run. Reading it
+	/// changes nothing. Saving `execution.resumed` with the reason in the receipt ends
+	/// the wait, so a worker that stops before that save is woken again.
+	async fn external_agent_allowance_end(
 		&self,
 		_run: &Run,
 		_operation: Uuid,

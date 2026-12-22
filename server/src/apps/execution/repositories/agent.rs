@@ -488,7 +488,7 @@ impl ExecutionStore for RunStore {
 		.map(|_| ())
 		.map_err(Into::into)
 	}
-	async fn leave_external_agent_allowance(
+	async fn external_agent_allowance_end(
 		&self,
 		run: &Run,
 		operation: Uuid,
@@ -497,7 +497,7 @@ impl ExecutionStore for RunStore {
 			return Ok(None);
 		};
 		let mut tx = self.store.pool.begin(&self.scope).await?;
-		let ended = crate::apps::execution::repositories::external_agent_profiles::leave_allowance(
+		let ended = crate::apps::execution::repositories::external_agent_profiles::allowance_end(
 			tx.as_mut(),
 			tenant.as_str(),
 			run.id,

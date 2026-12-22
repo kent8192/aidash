@@ -604,9 +604,8 @@ impl Locked {
 		}
 	}
 
-	/// Let the oldest waiter try the account. The others keep waiting for it. A
-	/// delegation whose own exchange was refused sends nothing when it goes on, so it
-	/// is let through only when nobody else waits.
+	/// Let the oldest waiter that can try the account do so. The others keep waiting
+	/// for it. A finished delegation is never let through, because it proves nothing.
 	async fn elect(
 		&self,
 		tx: &mut dyn TransactionExecutor,
@@ -617,7 +616,6 @@ impl Locked {
 		let Some(first) = waits
 			.iter()
 			.find(|wait| !self.finished_delegation(hold, wait))
-			.or(waits.first())
 		else {
 			return Ok(CardWakes::default());
 		};
@@ -636,8 +634,16 @@ impl Locked {
 		wake(tx, waits, &trial, now).await
 	}
 
-	/// Whether `wait` is that of a delegation with a finished exchange. Only the
-	/// subscription's ID tells it from the wait of a seat's Run.
+	/// Whether one of `waits` can show that the account works again.
+	fn can_try(&self, hold: &ProfileHoldEntry, waits: &[ExternalAgentProfileWait]) -> bool {
+		waits
+			.iter()
+			.any(|wait| !self.finished_delegation(hold, wait))
+	}
+
+	/// Whether `wait` is that of a delegation with a finished exchange, which sends
+	/// nothing when its Run goes on. Only the subscription's ID tells it from the wait
+	/// of a seat's Run.
 	fn finished_delegation(
 		&self,
 		hold: &ProfileHoldEntry,
@@ -1083,16 +1089,15 @@ pub(crate) async fn await_allowance(
 	Ok(())
 }
 
-/// End the wait that [`await_allowance`] made, because `run` goes on, and tell how
-/// the outage ended. `None` means that something else woke the Run. A worker that
-/// stops before it saves the Run gets the same answer again.
-pub(crate) async fn leave_allowance(
+/// How the outage that `run` joined with [`await_allowance`] ended, or `None` when
+/// something else woke the Run. This changes nothing: the subscription keeps waking
+/// the Run until [`leave_allowance`] ends it with the save that goes on.
+pub(crate) async fn allowance_end(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	run: Uuid,
 	operation: Uuid,
 ) -> Result<Option<ExternalAgentSeatHoldState>> {
-	end_operation_wait(&mut *tx, tenant, operation).await?;
 	let resolution = operation_wait(tx, tenant, run, operation)
 		.await?
 		.filter(|wait| wait.hold_kind == HOLD_KIND_ALLOWANCE_OUTAGE)
@@ -1103,11 +1108,33 @@ pub(crate) async fn leave_allowance(
 		Some(ProfileHoldResolution::Declined { reason }) => {
 			Some(ExternalAgentSeatHoldState::Declined { reason })
 		}
-		Some(ProfileHoldResolution::Released { .. } | ProfileHoldResolution::Trial { .. }) => {
-			Some(ExternalAgentSeatHoldState::Released)
-		}
-		Some(ProfileHoldResolution::Expired { .. }) | None => None,
+		Some(ProfileHoldResolution::Released { .. }) => Some(ExternalAgentSeatHoldState::Released),
+		// Nobody lets a finished delegation try the account, and a trial is no release.
+		Some(ProfileHoldResolution::Trial { .. } | ProfileHoldResolution::Expired { .. })
+		| None => None,
 	})
+}
+
+/// End the wait that [`await_allowance`] made. The caller saves in the same
+/// transaction that `run` goes on, so a stop in between loses no wake.
+pub(crate) async fn leave_allowance(
+	tx: &mut dyn TransactionExecutor,
+	run: Uuid,
+	operation: Uuid,
+) -> Result<()> {
+	let waits = ExternalAgentProfileWait::objects()
+		.filter(ExternalAgentProfileWait::field_run_id().eq(run))
+		.filter(ExternalAgentProfileWait::field_operation_id().eq(operation))
+		.filter(ExternalAgentProfileWait::field_hold_kind().eq(HOLD_KIND_ALLOWANCE_OUTAGE))
+		.filter(ExternalAgentProfileWait::field_status().ne(WAIT_DELIVERED))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(db_err)?;
+	for wait in waits {
+		let row = Expr::col("id").eq(Expr::value(wait.id));
+		end_waits(&mut *tx, &wait.tenant, [row]).await?;
+	}
+	Ok(())
 }
 
 /// End the subscriptions that `rows` selects. Nobody is woken: the waiter itself
@@ -1132,7 +1159,7 @@ async fn end_waits(
 	Ok(())
 }
 
-/// A delegated Operation no longer waits: it was cancelled, or its Run went on.
+/// A delegated Operation no longer waits, because it was cancelled.
 pub(crate) async fn end_operation_wait(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -1560,13 +1587,24 @@ pub(crate) async fn apply_answer(
 			if kind == ProfileHoldKind::ApiKey {
 				locked.state.api_key_tried = None;
 			}
-			locked
-				.state
-				.slot(kind)
-				.as_mut()
-				.expect("hold is open")
-				.hand_over(now);
-			wakes = CardWakes(true);
+			let hold = locked.state.hold(kind).expect("hold is open").clone();
+			prune_ended_runs(&mut *tx, profile, &hold, now).await?;
+			let waits = waiting(&mut *tx, profile, &hold, true).await?;
+			if waits.is_empty() || locked.can_try(&hold, &waits) {
+				locked
+					.state
+					.slot(kind)
+					.as_mut()
+					.expect("hold is open")
+					.hand_over(now);
+				wakes = CardWakes(true);
+			} else {
+				// Nobody here can try the account, so the person's word ends the outage.
+				let released = locked.released();
+				wakes = locked
+					.close_hold(store, &mut *tx, kind, &released, now)
+					.await?;
+			}
 		}
 	}
 	locked.save(tx, now).await?;
@@ -1860,8 +1898,14 @@ impl Locked {
 			wakes.extend(self.close_hold(store, tx, kind, &released, now).await?);
 			return Ok(wakes);
 		}
-		if hold.take_probe(now) {
-			wakes.extend(self.elect(&mut *tx, &hold, now).await?);
+		if self.can_try(&hold, &waits) {
+			if hold.take_probe(now) {
+				wakes.extend(self.elect(&mut *tx, &hold, now).await?);
+			}
+		} else {
+			// Only finished delegations wait. A person or somebody's completed work ends
+			// the outage, and the next waiter that can try the account sets a new time.
+			hold.probe_at = hold.probe_at.filter(|at| *at > now);
 		}
 		// The subscription that chose the asker may have ended since. Its Card has
 		// nothing to do with the hold any more, so the next look chooses again.

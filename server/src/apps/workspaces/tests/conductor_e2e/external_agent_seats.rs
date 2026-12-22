@@ -1709,19 +1709,28 @@ async fn delegated_operations_wait_for_one_sign_in_and_one_of_them_takes_it_over
 }
 
 /// Without a reset time one waiter tries the account. A delegation whose exchange is
-/// over sends nothing when it goes on, so it is never chosen before a seat.
+/// over sends nothing when it goes on, so it never does that, and a person decides
+/// when only such Runs are left.
 #[rstest::rstest]
+#[case::go_on("retry")]
+#[case::give_up("decline")]
 #[tokio::test]
-async fn a_finished_delegation_shares_the_outage_but_leaves_the_probe_to_a_seat(
+async fn a_finished_delegation_shares_the_outage_but_never_tries_the_account(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
+	#[case] choice: &str,
 ) {
 	let s = Scenario::open(&fixture, false, vec![]).await;
 	let seat = another_run(&s).await;
+	let delegations = [s.run, another_run(&s).await];
 	let account = account(&s, "alice");
 	let hold = account
-		.wait_for_allowance(s.run, Uuid::new_v4(), true)
+		.wait_for_allowance(delegations[0], Uuid::new_v4(), true)
+		.await
+		.unwrap();
+	account
+		.wait_for_allowance(delegations[1], Uuid::new_v4(), true)
 		.await
 		.unwrap();
 	let joined = account
@@ -1731,19 +1740,31 @@ async fn a_finished_delegation_shares_the_outage_but_leaves_the_probe_to_a_seat(
 	assert_eq!(joined.hold_id, hold.hold_id, "one outage for the account");
 	sweep(&s, Span::minutes(6)).await;
 	assert_eq!(
-		account.hold_state(s.run, &hold).await.unwrap(),
-		ExternalAgentSeatHoldState::Open
-	);
-	assert_eq!(
 		account.hold_state(seat, &hold).await.unwrap(),
 		ExternalAgentSeatHoldState::Released
 	);
-	// Only the delegation is left, so the next probe lets it go on.
-	sweep(&s, Span::minutes(20)).await;
-	assert_eq!(
-		account.hold_state(s.run, &hold).await.unwrap(),
-		ExternalAgentSeatHoldState::Released
-	);
+	// Only the delegations are left. No later probe lets one of them go on.
+	for minutes in [20, 60] {
+		sweep(&s, Span::minutes(minutes)).await;
+		for run in delegations {
+			assert_eq!(
+				account.hold_state(run, &hold).await.unwrap(),
+				ExternalAgentSeatHoldState::Open
+			);
+		}
+	}
+	let asked = open_confirmations(&s, HOLD_PROMPT_KIND).await;
+	assert_eq!(asked.len(), 1);
+	answer(&s, asked[0].0, json!(choice)).await;
+	for run in delegations {
+		let state = account.hold_state(run, &hold).await.unwrap();
+		assert_eq!(
+			matches!(state, ExternalAgentSeatHoldState::Released),
+			choice == "retry",
+			"{state:?}"
+		);
+		assert_ne!(state, ExternalAgentSeatHoldState::Open);
+	}
 }
 
 /// A worker can stop after a refused Operation subscribed its Run. The Run finds

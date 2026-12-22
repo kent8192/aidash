@@ -4862,7 +4862,7 @@ impl<'a> Executor<'a> {
 					}
 				}
 				if external_job && resumed_operation && output["status"] == "allowance_exhausted"
-					&& output.get("allowance_resume_reason").is_none()
+					&& output.get(aidash_application::external_agent::ALLOWANCE_RESUME_REASON).is_none()
 				{
 					let resets_at = serde_json::from_value::<Option<chrono::DateTime<chrono::Utc>>>(
 						output["allowance_resets_at"].clone(),
@@ -5217,7 +5217,7 @@ impl<'a> Executor<'a> {
 					WaitingState::ExternalAgentAllowance { resets_at, mut resume } => {
 						use aidash_application::ports::execution::ExternalAgentSeatHoldState as Outage;
 						let ended = match aidash_application::external_agent::allowance_operation(&resume) {
-							Some(operation) => store.leave_external_agent_allowance(run, operation).await?,
+							Some(operation) => store.external_agent_allowance_end(run, operation).await?,
 							None => None,
 						};
 						let now = chrono::Utc::now();
@@ -5228,7 +5228,7 @@ impl<'a> Executor<'a> {
 							Some(Outage::Open) | None => "new_input",
 						};
 						let receipt = resume.wait_result.as_mut().ok_or_else(|| Error::Invalid("external allowance wait has no receipt".into()))?;
-						receipt["allowance_resume_reason"] = json!(reason);
+						receipt[aidash_application::external_agent::ALLOWANCE_RESUME_REASON] = json!(reason);
 						if let Some(elapsed) = receipt["allowance_wait_started_at_unix_ms"].as_i64()
 							.and_then(|started_at| now.timestamp_millis().checked_sub(started_at))
 							.and_then(|elapsed| u64::try_from(elapsed).ok())
