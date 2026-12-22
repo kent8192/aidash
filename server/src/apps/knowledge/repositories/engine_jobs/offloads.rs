@@ -365,7 +365,15 @@ mod tests {
 				through_seq: 7,
 			},
 		];
-		schedule(queue.clone(), run, ranges).await.unwrap();
+		let drains = aidash_application::task_group::RunDrains::new();
+		schedule(
+			drains.service_slot("offload_test"),
+			queue.clone(),
+			run,
+			ranges,
+		)
+		.await
+		.unwrap();
 		assert_eq!(
 			*queue.0.lock().unwrap(),
 			vec![

@@ -46,18 +46,20 @@ pub async fn process(
 	let Some((thread, authority)) = repository.initial(id).await? else {
 		return Ok(false);
 	};
+	// Both scopes borrow the saved authority, so neither closure takes it.
+	let authority = &authority;
 	let prepared =
-		match with_indexing_restore(repository, outside, thread, &authority, |scope, _within| {
+		match with_indexing_restore(repository, outside, thread, authority, |scope, _within| {
 			Box::pin(async move {
 				scope.durable();
-				prepare_index(scope, vector, thread, id, &authority).await
+				prepare_index(scope, vector, thread, id, authority).await
 			})
 		})
 		.await
 		{
 			Ok(outcome) => outcome,
 			Err(Error::Forbidden | Error::Unauthorized | Error::NotFound(_)) => {
-				repository.revoke(outside, thread, id, &authority).await?;
+				repository.revoke(outside, thread, id, authority).await?;
 				return Ok(true);
 			}
 			Err(error) => return Err(error),
@@ -73,7 +75,7 @@ pub async fn process(
 		Err(error) => Err(error),
 	};
 	// Phase 3: reopen a fresh scope and reclaim before publishing anything.
-	match with_indexing_restore(repository, outside, thread, &authority, |scope, _within| {
+	match with_indexing_restore(repository, outside, thread, authority, |scope, _within| {
 		Box::pin(async move {
 			scope.durable();
 			publish_index(
@@ -81,7 +83,7 @@ pub async fn process(
 				vector,
 				thread,
 				id,
-				&authority,
+				authority,
 				phase.plan,
 				phase.entry,
 				phase.digest,

@@ -130,7 +130,7 @@ pub(crate) enum UploadStep {
 /// the version and is the only code that can adopt a result.
 pub(crate) struct PngRead {
 	input: PngInput,
-	committed: oneshot::Sender<()>,
+	committed: std::sync::mpsc::Sender<()>,
 	decoder: Decoder<Measurements>,
 }
 
@@ -191,15 +191,22 @@ pub(crate) struct DecodedPng {
 impl PngRead {
 	/// Start the worker under the read lease so that no queued job can be
 	/// admitted under retired authority. Dropping the sender cancels the
-	/// handoff, including on a failed or uncertain read commit.
+	/// handoff, including on a failed or uncertain read commit. A read whose
+	/// settlement stalls frees the decoder slot at the decode deadline.
 	async fn start(input: PngInput, bytes: Vec<u8>) -> Result<Self> {
+		Self::start_within(input, bytes, DECODE_DEADLINE).await
+	}
+
+	async fn start_within(input: PngInput, bytes: Vec<u8>, settle: Duration) -> Result<Self> {
 		if crate::capabilities::objects::digest(&bytes) != input.file.digest {
 			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 		}
 		let validate = validate_upload("image/png".into(), bytes);
-		let (committed, released) = oneshot::channel();
+		let (committed, released) = std::sync::mpsc::channel();
 		let decoder = Decoder::start(decoder_slots(), move || {
-			released.blocking_recv().map_err(|_| Refusal::Undecodable)?;
+			released
+				.recv_timeout(settle)
+				.map_err(|_| Refusal::Undecodable)?;
 			validate()
 		})
 		.await?;
@@ -215,9 +222,10 @@ impl PngRead {
 		if tokio::time::Instant::now() >= deadline {
 			return Err(Error::MediaDecodeTimeout);
 		}
+		// The worker stops waiting for this only at its own deadline.
 		self.committed
 			.send(())
-			.map_err(|_| Error::Internal("media decoder stopped".into()))?;
+			.map_err(|_| Error::MediaDecodeTimeout)?;
 		// Even a format refusal is private until the second check.
 		let result = self.decoder.finish(DECODE_DEADLINE).await;
 		if tokio::time::Instant::now() >= deadline {
@@ -613,6 +621,22 @@ mod tests {
 			.unwrap();
 		drop(job.committed);
 		assert_eq!(job.decoder.worker.await.unwrap(), Err(Refusal::Undecodable));
+
+		// A read whose settlement stalls frees the decoder slot at its limit.
+		let stalled = DECODE_PAUSE
+			.scope(
+				std::cell::Cell::new(Some(Box::new(|| {
+					panic!("a stalled read reached validation")
+				}))),
+				PngRead::start_within(input(), bytes.to_vec(), Duration::from_millis(1)),
+			)
+			.await
+			.unwrap();
+		let PngRead {
+			committed, decoder, ..
+		} = stalled;
+		assert_eq!(decoder.worker.await.unwrap(), Err(Refusal::Undecodable));
+		assert!(committed.send(()).is_err());
 	}
 
 	#[tokio::test(start_paused = true)]

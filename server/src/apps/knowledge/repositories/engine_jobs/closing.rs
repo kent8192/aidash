@@ -363,7 +363,8 @@ pub(super) async fn learn(
 			result.more,
 			bounds,
 		)
-		.await?
+		.await
+		.map_err(|error| changed_during_call(models.operation, error))?
 		{
 			break;
 		}
@@ -388,21 +389,20 @@ pub(crate) fn scheduled_after_terminal(store: &Store, run: &Run) {
 	};
 	let store = store.clone();
 	let id = run.id;
-	let _ = crate::database::provider_io::spawn_detached_under(
+	let _ = crate::database::provider_io::spawn_detached_root_under(
 		store.run_drains.service_slot("engine_job_closing"),
-		async move {
-			let _permit = permit;
-			let result =
-				crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-					async |outside| schedule_run(outside, &store, id).await,
-				))
-				.await;
-			if let Err(error) = result {
-				match error {
-					Error::Forbidden | Error::CredentialForbidden(_) | Error::Conflict(_) => {}
-					_ => tracing::warn!(run_id = %id, %error, "closing extraction enqueue failed"),
+		move |outside| {
+			Box::pin(async move {
+				let _permit = permit;
+				if let Err(error) = schedule_run(outside, &store, id).await {
+					match error {
+						Error::Forbidden | Error::CredentialForbidden(_) | Error::Conflict(_) => {}
+						_ => {
+							tracing::warn!(run_id = %id, %error, "closing extraction enqueue failed")
+						}
+					}
 				}
-			}
+			})
 		},
 	);
 }

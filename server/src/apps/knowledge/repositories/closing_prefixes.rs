@@ -1,5 +1,5 @@
 //! Short-lived provider request capture for the last accepted inference.
-use crate::{Result, database::native, store::RunStore};
+use crate::{Error, Result, database::native, store::RunStore};
 use aidash_domain::{
 	Run,
 	memory::closing::WireRequest,

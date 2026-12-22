@@ -674,7 +674,7 @@ async fn process(
 	// Only this write restores an attempt the outcome did not use, and a crash leaves
 	// the attempt counted. Waiting out a database outage here keeps the claim's
 	// attempt from being spent on it (#728).
-	let mut wait = std::time::Duration::from_millis(250);
+	let mut outage = SettlementOutage::new();
 	loop {
 		let written = store
 			.pool
@@ -713,15 +713,39 @@ async fn process(
 			.await;
 		match written {
 			Ok(()) => break,
-			Err(error) if error.is_transient_database() => {
-				tracing::warn!(%error, "engine job settlement waits for the database");
-				tokio::time::sleep(wait).await;
-				wait = (wait * 2).min(std::time::Duration::from_secs(5));
-			}
-			Err(error) => return Err(error),
+			Err(error) => outage.wait_out(error).await?,
 		}
 	}
 	Ok(outcome.is_ok())
+}
+
+/// The waits between settlement writes. A settlement runs again for as long as
+/// the database is temporarily unavailable, even past expiry. The claim and
+/// `running` state fence the write; a re-claim immediately after recovery can
+/// still win the race and spend an attempt. Repeating a committed write changes
+/// nothing. It is not a helper that takes the write as a closure, because the
+/// future of one that lends the task's `OutsideTx` is not `Send`.
+struct SettlementOutage {
+	wait: std::time::Duration,
+}
+
+impl SettlementOutage {
+	fn new() -> Self {
+		Self {
+			wait: std::time::Duration::from_millis(250),
+		}
+	}
+
+	/// Wait before the next write, or return an error that no wait can mend.
+	async fn wait_out(&mut self, error: Error) -> Result<()> {
+		if !error.is_transient_database() {
+			return Err(error);
+		}
+		tracing::warn!(%error, "engine job settlement waits for the database");
+		tokio::time::sleep(self.wait).await;
+		self.wait = (self.wait * 2).min(std::time::Duration::from_secs(5));
+		Ok(())
+	}
 }
 
 /// The most bytes of an error's text a job keeps in `last_error_detail`.
@@ -807,6 +831,21 @@ fn settled(outcome: &Result<()>, last: bool) -> (&'static str, Option<&'static s
 /// there changed while it was away from the database (ADR 0224). The next
 /// attempt reads them again and replays any recorded model answer.
 const CHANGED_DURING_CALL: &str = "memory_sources_changed_during_call";
+
+/// The outcome of an error met once `job` had reopened the database after a
+/// provider call. Waiting for review or for the Duty's authority keeps its own.
+fn changed_during_call(job: Uuid, error: Error) -> Error {
+	match error {
+		Error::Conflict(message)
+			if message != super::candidates::QUEUE_FULL
+				&& message != DUTY_AUTHORITY_UNAVAILABLE =>
+		{
+			tracing::info!(%job, %message, "memory job sources changed while it was away from the database");
+			Error::Conflict(CHANGED_DURING_CALL.into())
+		}
+		error => error,
+	}
+}
 
 /// A claimed job's way into the database around its provider calls
 /// (ADR 0224). The read transaction takes the Thread's shared lock first
@@ -1542,15 +1581,7 @@ async fn execute(
 	.await;
 	let dropped = match learned {
 		Ok(dropped) => dropped,
-		// Waiting for review or for the Duty's authority keeps its own outcome.
-		Err(Error::Conflict(message))
-			if phases.reopened
-				&& message != super::candidates::QUEUE_FULL
-				&& message != DUTY_AUTHORITY_UNAVAILABLE =>
-		{
-			tracing::info!(job = %id, %message, "memory job sources changed while it was away from the database");
-			return Err(Error::Conflict(CHANGED_DURING_CALL.into()));
-		}
+		Err(error) if phases.reopened => return Err(changed_during_call(id, error)),
 		Err(error) => return Err(error),
 	};
 	// Claim outcome and publication commit together; a crash after commit is idempotent.

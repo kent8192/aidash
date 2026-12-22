@@ -1,4 +1,4 @@
-use super::{CHANGED_DURING_CALL, ERROR_DETAIL_BYTES, error_detail, settle_while_claimed, settled};
+use super::{CHANGED_DURING_CALL, ERROR_DETAIL_BYTES, SettlementOutage, error_detail, settled};
 use crate::apps::execution::test_database::{DatabaseFixture, database};
 use crate::{Error, semantic::remote::Failure};
 use rstest::rstest;
@@ -29,8 +29,33 @@ fn a_live_model_attempt_waits_without_consuming_a_job_attempt(
 	assert_eq!(actual, expected);
 }
 
+/// The Run can move while Closing Extraction's model answers: its publication
+/// then fails with a conflict that must be retried, not block the job.
+#[rstest]
+#[case::moved_source("closing Run changed during the model call", CHANGED_DURING_CALL)]
+#[case::queue_full(
+	crate::semantic::repositories::candidates::QUEUE_FULL,
+	crate::semantic::repositories::candidates::QUEUE_FULL
+)]
+#[case::duty_authority(super::DUTY_AUTHORITY_UNAVAILABLE, super::DUTY_AUTHORITY_UNAVAILABLE)]
+fn a_conflict_after_the_model_call_is_a_change_during_it(#[case] met: &str, #[case] kept: &str) {
+	let error = super::changed_during_call(uuid::Uuid::nil(), Error::Conflict(met.into()));
+	assert!(matches!(error, Error::Conflict(message) if message == kept));
+}
+
 fn pool_timeout() -> Error {
 	Error::Database(sqlx::Error::PoolTimedOut)
+}
+
+/// Settle as `process` does: write until the outage ends.
+async fn settle_while_claimed(
+	mut write: impl AsyncFnMut() -> crate::Result<()>,
+) -> crate::Result<()> {
+	let mut outage = SettlementOutage::new();
+	while let Err(error) = write().await {
+		outage.wait_out(error).await?;
+	}
+	Ok(())
 }
 
 /// #728: an outage that ends before the claim expires leaves the claim's attempt to be restored.
