@@ -1,6 +1,6 @@
 //! Persistent allocation identity, receipt delivery, and constant-cost activity reads.
 use crate::{
-	Controller, Failure, Reply, bad,
+	Controller, Failure, Reply, bad, conflict,
 	journal::{mkdir, read, save},
 	task_pods::Placed,
 	unavailable,
@@ -10,7 +10,6 @@ use aidash_runner_protocol::{
 	control::*,
 	task::{AllocationHealth, CapacityMetrics},
 };
-use axum::http::StatusCode;
 use serde_json::{Value, json};
 use std::{
 	collections::{BTreeMap, BTreeSet},
@@ -229,10 +228,7 @@ fn initialize(root: &Path) -> io::Result<Index> {
 }
 
 fn mismatch() -> Failure {
-	let mut failure = bad();
-	failure.0 = StatusCode::CONFLICT;
-	failure.1.message = "allocation receipt identity mismatch".into();
-	failure
+	conflict("allocation receipt identity mismatch")
 }
 
 fn receipt(record: &Value, id: Uuid, instance: Uuid) -> Reply<Option<AllocationReceipt>> {

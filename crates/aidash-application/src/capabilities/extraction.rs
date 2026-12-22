@@ -390,11 +390,6 @@ async fn drive(port: &mut dyn OneShotPort, job: DocumentJob) -> Result<Value> {
 		);
 	let mut pause = std::time::Duration::from_millis(250);
 	while !terminal(&observed) {
-		if observed["status"] == "absent" {
-			return Err(Error::Conflict(
-				"RUNTIME_UNAVAILABLE: the Runner lost the operation".into(),
-			));
-		}
 		if tokio::time::Instant::now() >= deadline {
 			return Err(Error::Conflict(
 				"RUNTIME_UNAVAILABLE: the Runner did not settle the operation after its time"
@@ -403,7 +398,13 @@ async fn drive(port: &mut dyn OneShotPort, job: DocumentJob) -> Result<Value> {
 		}
 		tokio::time::sleep(pause).await;
 		pause = (pause * 2).min(std::time::Duration::from_secs(2));
-		observed = verify(id, port.request("GET", &path, None).await?)?;
+		let reply = port.request("GET", &path, None).await?;
+		if reply["status"] == "absent" {
+			return Err(Error::Conflict(
+				"RUNTIME_UNAVAILABLE: the Runner lost the operation".into(),
+			));
+		}
+		observed = verify(id, reply)?;
 	}
 	Ok(observed)
 }

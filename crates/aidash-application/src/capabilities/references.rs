@@ -2,7 +2,10 @@
 use crate::{
 	Error, Result,
 	capabilities::extraction,
-	ports::capabilities::references::{ReferenceRepository, ReferenceScope, StagedText},
+	ports::capabilities::{
+		execution_pod::ExecutionPodErrorCode,
+		references::{ReferenceRepository, ReferenceScope, StagedText},
+	},
 };
 use aidash_domain::{
 	capabilities::{
@@ -381,22 +384,7 @@ impl extraction::OriginalSource for ExtractionTarget<'_, '_> {
 /// Whether a Runner refusal says its state volume has no room for the
 /// document; the extraction waits and retries, naming the volume.
 fn disk_full(error: &Error) -> Option<String> {
-	match error {
-		error
-			if error
-				.flattened_text()
-				.is_some_and(|text| text.contains("runner_disk_full")) =>
-		{
-			error.flattened_text()
-		}
-		Error::Runner(refusal)
-			if refusal.code
-				== crate::ports::capabilities::execution_pod::ExecutionPodErrorCode::RunnerDiskFull =>
-		{
-			Some(refusal.to_string())
-		}
-		_ => None,
-	}
+	(error.runner_code() == Some(&ExecutionPodErrorCode::RunnerDiskFull)).then(|| error.to_string())
 }
 
 #[async_trait::async_trait]
@@ -538,20 +526,19 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 		return scope.update(&mut record).await;
 	}
 	if record.data["instance"] != health["instance"] {
-		record.state = "failed".into();
-		record.data["extraction_state"] = json!("runtime_lost");
+		lifecycle::lose_extraction(&mut record, limits.admission);
 		return scope.update(&mut record).await;
 	}
 	let path = extraction::path(operation);
 	if !record.data["document_job"].is_object() {
 		// A row from before the isolated-profile cutover (ADR 0237). No Runner
 		// route can start it any more, so an absence this Runner verifies means
-		// the extraction is lost; work the Runner still holds waits for the drain.
+		// the extraction is lost and starts anew as an isolated job; work the
+		// Runner still holds waits for the drain.
 		if scope.request("GET", &path, None).await?["status"] != "absent" {
 			return Err(Error::Conflict("Missing document job identity".into()));
 		}
-		record.state = "failed".into();
-		record.data["extraction_state"] = json!("runtime_lost");
+		lifecycle::lose_extraction(&mut record, limits.admission);
 		return scope.update(&mut record).await;
 	}
 	let observed = if !limits.admission {
@@ -635,14 +622,12 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 			return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
 		}
 		Some("uncertain") => finish_extraction(&mut record, "extraction_failed", &digest),
+		// The Runner lost its record. That says nothing about the document.
+		Some("absent") if limits.admission => lifecycle::lose_extraction(&mut record, true),
 		Some("absent") => {
 			record.state = "ready".into();
 			record.expires_at = None;
-			record.data["extraction_state"] = json!(if limits.admission {
-				"extraction_failed"
-			} else {
-				"admission_disabled"
-			});
+			record.data["extraction_state"] = json!("admission_disabled");
 		}
 		Some("accepted" | "starting" | "running" | "finishing" | "cancelling") => {
 			record.data["dispatch_pending"] = json!(false);

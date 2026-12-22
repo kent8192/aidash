@@ -61,37 +61,6 @@ async fn fixture() -> (Server, RunnerHttp, fixture::Fixture) {
 			}),
 		)
 		.route(
-			"/v2/document-jobs/{id}",
-			get(|| async {
-				(
-					StatusCode::NOT_FOUND,
-					Json(json!({"code":"request_rejected","message":"operation unavailable"})),
-				)
-			}),
-		)
-		.route(
-			"/v2/document-jobs/{id}/{action}",
-			post(|| async {
-				(
-					StatusCode::NOT_FOUND,
-					Json(json!({"code":"request_rejected","message":"operation unavailable"})),
-				)
-			}),
-		)
-		.route(
-			"/v3/external-agent-jobs/{id}/inputs/{name}",
-			post(|| async {
-				(
-					StatusCode::CONFLICT,
-					Json(json!({"code":"request_rejected","message":"FILE_CHANGED"})),
-				)
-			}),
-		)
-		.route(
-			"/v2/document-jobs",
-			get(|| async { (StatusCode::NOT_FOUND, Json(json!({"error":"missing"}))) }),
-		)
-		.route(
 			"/error/{status}",
 			get(|Path(status): Path<u16>| async move {
 				(
@@ -119,6 +88,9 @@ async fn fixture() -> (Server, RunnerHttp, fixture::Fixture) {
 			"/oversize",
 			get(|| async { Response::new(Body::from(vec![b' '; MAX_RUNNER_RESPONSE_BYTES + 1])) }),
 		);
+	serve(app).await
+}
+async fn serve(app: Router) -> (Server, RunnerHttp, fixture::Fixture) {
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let endpoint = format!("http://{}/", listener.local_addr().unwrap());
 	let server = Server(tokio::spawn(async move {
@@ -207,62 +179,93 @@ async fn payload_bearer_header_and_per_request_credential_rotation_are_preserved
 	assert_eq!(peers.len(), 2);
 	assert_ne!(peers[0], peers[1]);
 }
-#[rstest]
+/// The refusals the Runner's own tests reproduce, in `runner/fixtures/`.
 #[tokio::test]
-async fn a_missing_operation_is_distinct_from_a_missing_collection() {
-	let (_server, client, _keys) = fixture().await;
-	assert_eq!(
-		client
-			.request("GET", "/v2/document-jobs/one", None)
-			.await
-			.unwrap(),
-		json!({"status":"absent"})
-	);
+async fn every_shared_refusal_is_read_by_its_code() {
+	let cases: Vec<Value> = serde_json::from_str(include_str!(concat!(
+		env!("CARGO_MANIFEST_DIR"),
+		"/../../runner/fixtures/runner-refusals.json"
+	)))
+	.unwrap();
+	// The job is gone, and the caller decides what that means for its work.
+	let observed = [
+		"document_job_unknown",
+		"document_job_cancel_unknown",
+		"external_agent_job_unknown",
+	];
 	assert!(
-		matches!(client.request("GET","/v2/document-jobs",None).await,Err(Error::Upstream(message)) if message.to_string()=="runner 404: \"missing\"")
+		observed
+			.iter()
+			.all(|name| cases.iter().any(|case| case["scenario"] == *name))
 	);
+	for case in cases {
+		let scenario = case["scenario"].as_str().unwrap();
+		let status = StatusCode::from_u16(case["status"].as_u64().unwrap() as u16).unwrap();
+		let body = case["body"].clone();
+		let app = Router::new().fallback(move || async move { (status, Json(body)) });
+		let (_server, client, _keys) = serve(app).await;
+		let method = case["method"].as_str().unwrap();
+		let sent = (method == "POST").then(|| json!({}));
+		let reply = client
+			.request(method, case["path"].as_str().unwrap(), sent.as_ref())
+			.await;
+		if observed.contains(&scenario) {
+			assert_eq!(reply.unwrap(), json!({"status":"absent"}), "{scenario}");
+			continue;
+		}
+		let error = reply.unwrap_err();
+		assert_eq!(
+			error.runner_code().map(|code| code.as_str()),
+			case["body"]["code"].as_str(),
+			"{scenario}: {error:?}"
+		);
+		assert!(
+			error
+				.to_string()
+				.contains(case["body"]["message"].as_str().unwrap()),
+			"{scenario}: {error}"
+		);
+	}
 }
-#[rstest]
+/// An External Agent job is cancelled like a Document job.
 #[tokio::test]
-async fn v2_and_v3_rejections_are_read_from_their_message() {
-	let (_server, client, _keys) = fixture().await;
-	let absent = json!({"status":"absent"});
-	assert_eq!(
-		client
-			.request("GET", "/v2/document-jobs/one", None)
-			.await
-			.unwrap(),
-		absent
+async fn a_cancel_of_an_unknown_external_agent_job_observes_its_absence() {
+	let app = Router::new().fallback(|| async {
+		(
+			StatusCode::NOT_FOUND,
+			Json(json!({"code":"operation_not_found","message":"unknown External Agent job"})),
+		)
+	});
+	let (_server, client, _keys) = serve(app).await;
+	let reply = client
+		.request("POST", "/v3/external-agent-jobs/one/cancel", None)
+		.await;
+	assert_eq!(reply.unwrap(), json!({"status":"absent"}));
+}
+/// Another Runner version or a proxy answers so. Neither proves lost work.
+#[rstest]
+#[case::missing_route(json!({"code":"route_not_found","message":"no such route"}))]
+#[case::earlier_text(json!({"code":"request_rejected","message":"operation unavailable"}))]
+#[case::no_code(json!({"message":"operation unavailable"}))]
+#[case::earlier_shape(json!({"error":"operation unavailable"}))]
+#[tokio::test]
+async fn a_404_without_the_code_of_a_missing_operation_is_an_error(#[case] body: Value) {
+	let app = Router::new().fallback(move || async move { (StatusCode::NOT_FOUND, Json(body)) });
+	let (_server, client, _keys) = serve(app).await;
+	let reply = client.request("GET", "/v2/document-jobs/one", None).await;
+	assert!(
+		matches!(&reply, Err(Error::Runner(_) | Error::Upstream(_))),
+		"{reply:?}"
 	);
-	assert_eq!(
-		client
-			.request("POST", "/v2/document-jobs/one/cancel", Some(&json!({})))
-			.await
-			.unwrap(),
-		absent
-	);
-	// Acknowledging a missing job is an error, not an absence.
-	assert!(matches!(
-		client
-			.request("POST", "/v2/document-jobs/one/ack", Some(&json!({})))
-			.await,
-		Err(Error::Upstream(_))
-	));
-	assert!(matches!(
-		client
-			.request("POST", "/v3/external-agent-jobs/one/inputs/file", Some(&json!({})))
-			.await,
-		Err(Error::Conflict(code)) if code == "FILE_CHANGED"
-	));
 }
 #[rstest]
 #[case::bad_request(400)]
 #[case::server_failure(500)]
 #[tokio::test]
-async fn runner_error_status_and_json_error_text_are_preserved(#[case] status: u16) {
+async fn a_reply_without_a_code_keeps_its_status(#[case] status: u16) {
 	let (_server, client, _keys) = fixture().await;
 	assert!(
-		matches!(client.request("GET",&format!("/error/{status}"),None).await,Err(Error::Upstream(message)) if message.to_string()==format!("runner {status}: \"fixture error\""))
+		matches!(client.request("GET",&format!("/error/{status}"),None).await,Err(Error::Upstream(message)) if message.to_string()==format!("runner {status}: the reply has no refusal code"))
 	);
 }
 #[rstest]
@@ -270,7 +273,7 @@ async fn runner_error_status_and_json_error_text_are_preserved(#[case] status: u
 async fn redirects_are_rejected_without_forwarding_credentials_to_another_endpoint() {
 	let (_server, client, _keys) = fixture().await;
 	assert!(
-		matches!(client.request("GET","/redirect",None).await,Err(Error::Upstream(message)) if message.to_string()=="runner 307: \"redirect rejected\"")
+		matches!(client.request("GET","/redirect",None).await,Err(Error::Upstream(message)) if message.to_string()=="runner 307: the reply has no refusal code")
 	);
 }
 #[rstest]

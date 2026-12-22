@@ -646,7 +646,7 @@ impl Browser<'_> {
 			}
 			Err(failed) => {
 				// `await_session` stopped it, unless its stop is unconfirmed.
-				if failed.1.code == Code::BrowserStartFailed {
+				if *failed.code() == Code::BrowserStartFailed {
 					self.forget()?;
 				}
 				Err(failed)

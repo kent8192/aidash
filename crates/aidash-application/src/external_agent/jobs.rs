@@ -3,6 +3,7 @@ use crate::{
 	Error, Result,
 	ports::capabilities::{
 		AcceptedOperation, OperationAdmissionScope,
+		execution_pod::ExecutionPodErrorCode as Code,
 		reconciliation::{
 			ExternalAgentPermission, Loaded, OperationReconciliationRepository,
 			OperationReconciliationScope, PermissionVerdict,
@@ -681,7 +682,7 @@ pub(crate) async fn reconcile(
 								.await?;
 							staging_outcome = Some(StagingOutcome::Started);
 						}
-						Err(Error::Conflict(message)) if message == "FILE_CHANGED" => {
+						Err(error) if file_changed(&error) => {
 							runner
 								.request("POST", &format!("{path}/cancel"), None)
 								.await?;
@@ -953,7 +954,7 @@ async fn answer_permissions(
 		{
 			Ok(_) => {}
 			// Answered or closed meanwhile: the harness already has its answer.
-			Err(Error::Conflict(_)) => {}
+			Err(error) if error.runner_code() == Some(&Code::OperationConflict) => {}
 			Err(error) => return Err(error),
 		}
 	}
@@ -1018,6 +1019,13 @@ pub(super) fn api_key_gateway_active(
 	serde_json::from_value::<Harness>(operation.input["job"]["harness"].clone()).ok()
 		== Some(Harness::ClaudeCode)
 		&& scope.external_agent_claude_auth_mode() == ClaudeAuthMode::ApiKeyGateway
+}
+
+/// The source differs from the bytes the job was given: found while reading it,
+/// or by the Runner on a repeated chunk.
+fn file_changed(error: &Error) -> bool {
+	matches!(error, Error::Conflict(message) if message == "FILE_CHANGED")
+		|| error.runner_code() == Some(&Code::InputChanged)
 }
 
 pub(super) fn is_secret_unavailable(error: &Error) -> bool {

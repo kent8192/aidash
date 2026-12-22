@@ -636,7 +636,11 @@ The original is staged on the Runner's state volume and mounted from a
 disk-backed volume in the sandbox, never from memory, so a document's size is
 bounded by disk. A stage that would pass 90 % of the Runner's state volume is
 refused as `runner_disk_full`, naming the volume and its usage; the Reference
-shows it in `extraction_reason` and retries. One-shot operations (counting,
+shows it in `extraction_reason` and retries. When the Runner has lost its record
+of an extraction, for example after it lost its state volume, the server sends the
+extraction again under a new operation ID. `extraction_attempt` and the screen
+show which of three attempts runs. After the third loss the Reference fails with
+`runtime_lost`; its original stays downloadable. One-shot operations (counting,
 Drive and Reference Document extraction, page images) are removed from the
 Runner once their result is collected and their sandbox is gone.
 

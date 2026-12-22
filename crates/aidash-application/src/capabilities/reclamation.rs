@@ -74,7 +74,6 @@ pub async fn reclaim(
 	};
 
 	let path = super::extraction::path(pending.operation);
-	let mut undispatched_absent = false;
 	if !pending.document_job.is_object() {
 		// A row from before the isolated-profile cutover (ADR 0237). No Runner
 		// route can start it any more, so an absence this Runner verifies
@@ -91,11 +90,13 @@ pub async fn reclaim(
 		let observed = runner
 			.request("POST", &format!("{path}/cancel"), Some(&body))
 			.await?;
-		undispatched_absent = observed["status"] == "absent" && pending.dispatch_pending;
-		if observed["termination_confirmed"] != true && !undispatched_absent {
+		// A Runner without a record of the job holds nothing of it. A Pod left
+		// behind by an earlier Runner reads only its own copy (ADR 0237).
+		let absent = observed["status"] == "absent";
+		if observed["termination_confirmed"] != true && !absent {
 			return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
 		}
-		if !undispatched_absent && observed["acknowledged"] != true {
+		if !absent && observed["acknowledged"] != true {
 			let receipt = super::extraction::verify(pending.operation, observed)?;
 			let proof = super::extraction::proof(
 				receipt["result_digest"].as_str().ok_or(Error::Forbidden)?,
@@ -117,11 +118,7 @@ pub async fn reclaim(
 		if pending_reference_release(&loaded, expired)?.as_ref() != Some(&pending) {
 			return Ok(false);
 		}
-		if undispatched_absent {
-			// This committed intent was never submitted to the runner, so a
-			// verified absence is terminal and needs no acknowledgement.
-			loaded.data["dispatch_pending"] = json!(false);
-		}
+		loaded.data["dispatch_pending"] = json!(false);
 		loaded.data["runner_released"] = json!(true);
 		reclaim_loaded(&mut *scope, loaded).await
 	}

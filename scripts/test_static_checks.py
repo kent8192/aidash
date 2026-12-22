@@ -221,6 +221,38 @@ class RunnerCodeTests(unittest.TestCase):
         self.assertIn("changed", static_checks.check_runner_codes(tree.root)[0])
 
 
+class RunnerRefusalTests(unittest.TestCase):
+    def errors(self, source, name="isolated.rs"):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(f"{static_checks.RUNNER_SOURCES}/{name}", source)
+        return static_checks.check_runner_refusals(tree.root)
+
+    def test_the_runner_refuses_with_a_code_everywhere(self):
+        self.assertEqual(static_checks.check_runner_refusals(static_checks.ROOT), [])
+
+    def test_a_refusal_with_a_code_and_a_success_pass(self):
+        self.assertEqual(self.errors("""
+            fn a() { refusal(StatusCode::NOT_FOUND, code, "gone") }
+            fn b() { crate::refusal(\n\tStatusCode::CONFLICT,\n\tcode, "busy") }
+            fn c() { Failure::new(StatusCode::INSUFFICIENT_STORAGE, code, "full") }
+            fn d() { (StatusCode::CREATED, Json(body)).into_response() }
+            #[cfg(test)]
+            mod tests { fn e() { assert_eq!(reply.status(), StatusCode::CONFLICT); } }
+        """), [])
+
+    def test_a_status_alone_or_with_a_free_body_fails(self):
+        for source in ("StatusCode::NOT_FOUND.into_response()", "Ok(StatusCode::PAYLOAD_TOO_LARGE)",
+                       'Err((StatusCode::CONFLICT, "changed"))',
+                       '(StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "x"})))'):
+            with self.subTest(source=source):
+                [error] = self.errors(f"fn a() {{\n\t{source}\n}}\n")
+                self.assertIn("isolated.rs:2: answer", error)
+
+    def test_the_tus_transfer_keeps_its_own_statuses(self):
+        self.assertEqual(self.errors("fn a() { StatusCode::CONFLICT.into_response() }", "base_transfer.rs"), [])
+
+
 class ObservationKindTests(unittest.TestCase):
     WATCH = "runner/crates/aidash-runner/src/task_pods/observations.rs"
 
@@ -1015,7 +1047,8 @@ class RunnerFixtureTests(unittest.TestCase):
         tree = Tree()
         self.addCleanup(tree.cleanup)
         tree.write(static_checks.RUNNER_FIXTURES[0], json.dumps(requests))
-        tree.write(static_checks.RUNNER_FIXTURES[1], json.dumps([{"scenario": "a", "path": "/a"}]))
+        for name in static_checks.RUNNER_FIXTURES[1:]:
+            tree.write(name, json.dumps([{"scenario": "a", "path": "/a"}]))
         tree.write(f"{static_checks.RUNNER_TESTS}/control/a.rs", source)
         return static_checks.check_runner_fixtures(tree.commit().root)
 

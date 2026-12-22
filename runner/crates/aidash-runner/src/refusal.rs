@@ -1,0 +1,111 @@
+//! Every refusal of the Runner carries a code (#2197). The fields stay private,
+//! so a status cannot be changed while the code of another refusal remains.
+use aidash_runner_protocol::{ExecutionPodErrorCode as Code, control::Refusal};
+use axum::{
+	Json,
+	http::{Method, StatusCode},
+	response::{IntoResponse, Response},
+};
+
+#[derive(Debug)]
+pub struct Failure {
+	status: StatusCode,
+	body: Box<Refusal>,
+}
+impl Failure {
+	pub fn new(status: StatusCode, code: Code, message: impl Into<String>) -> Self {
+		let message = message.into();
+		let body = Box::new(Refusal {
+			code,
+			message,
+			detail: None,
+		});
+		Self { status, body }
+	}
+	pub fn code(&self) -> &Code {
+		&self.body.code
+	}
+}
+impl IntoResponse for Failure {
+	fn into_response(self) -> Response {
+		let code = Coded(self.body.code.as_str().to_owned());
+		let mut response = (self.status, Json(self.body)).into_response();
+		response.extensions_mut().insert(code);
+		response
+	}
+}
+/// The code of a refusal, for the access log. It also marks the response as one.
+#[derive(Clone)]
+pub(crate) struct Coded(pub(crate) String);
+/// Marks the answers of the tus 1.0 transfer. That protocol defines its own
+/// statuses, and its client reads no body.
+#[derive(Clone)]
+pub(crate) struct Tus;
+
+/// Give a code to an error the HTTP framework answered itself, such as an
+/// unknown path or a body over its limit.
+pub(crate) fn code_framework_errors(method: &Method, response: Response) -> Response {
+	let status = response.status();
+	let known = response.extensions();
+	if !(status.is_client_error() || status.is_server_error())
+		|| known.get::<Coded>().is_some()
+		|| known.get::<Tus>().is_some()
+		|| method == Method::HEAD
+	{
+		return response;
+	}
+	let (code, message) = match status {
+		StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => {
+			(Code::RouteNotFound, "The Runner does not serve this route")
+		}
+		StatusCode::PAYLOAD_TOO_LARGE => (
+			Code::RequestTooLarge,
+			"The Runner request exceeds its size limit",
+		),
+		status if status.is_client_error() => (Code::InvalidRequest, "Invalid Runner request"),
+		_ => (Code::RunnerInternalError, "The Runner failed to answer"),
+	};
+	let mut coded = Failure::new(status, code, message).into_response();
+	// `Allow` of a 405 stays; the length and type describe the new body.
+	for (name, value) in response.headers() {
+		coded
+			.headers_mut()
+			.entry(name)
+			.or_insert_with(|| value.clone());
+	}
+	coded
+}
+
+pub(crate) fn refusal(status: StatusCode, code: Code, message: &str) -> Failure {
+	Failure::new(status, code, message)
+}
+pub(crate) fn bad() -> Failure {
+	refusal(
+		StatusCode::BAD_REQUEST,
+		Code::InvalidRequest,
+		"Invalid Runner request",
+	)
+}
+pub(crate) fn unavailable() -> Failure {
+	refusal(
+		StatusCode::SERVICE_UNAVAILABLE,
+		Code::PodUnavailable,
+		"Runner evidence unavailable",
+	)
+}
+/// The Runner holds no record under this ID. `what` names the kind of work.
+pub(crate) fn absent(what: &str) -> Failure {
+	refusal(StatusCode::NOT_FOUND, Code::OperationNotFound, what)
+}
+/// The ID is known, but its content or state does not allow the request.
+pub(crate) fn conflict(message: &str) -> Failure {
+	refusal(StatusCode::CONFLICT, Code::OperationConflict, message)
+}
+/// A repeated transfer brought other bytes than the ones already stored.
+pub(crate) fn changed() -> Failure {
+	refusal(
+		StatusCode::CONFLICT,
+		Code::InputChanged,
+		"The input differs from the bytes already stored",
+	)
+}

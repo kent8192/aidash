@@ -403,6 +403,6 @@ impl ControlPlane for Controller {
 	}
 	/// Every route is typed; nothing answers here (#2119).
 	async fn dispatch(&self, _: Parts, _: Bytes) -> Reply<Response> {
-		Ok(StatusCode::NOT_FOUND.into_response())
+		Err(crate::missing_route())
 	}
 }

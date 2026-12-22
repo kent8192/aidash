@@ -392,7 +392,7 @@ impl Controller {
 			if let Err(error) = self.stop_pod(&body).await {
 				tracing::warn!(
 					operation = id,
-					code = ?error.1.code,
+					code = ?error.code(),
 					"Pod of an unconfirmed interpreter still runs"
 				);
 				// `follow_command` settles the cell again, and so stops the Pod.

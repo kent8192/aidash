@@ -345,6 +345,16 @@ impl Error {
 		)
 	}
 
+	/// Why the Runner refused a request, when this is such a refusal.
+	pub fn runner_code(
+		&self,
+	) -> Option<&ports::capabilities::execution_pod::ExecutionPodErrorCode> {
+		match self {
+			Self::Runner(refusal) => Some(&refusal.code),
+			_ => None,
+		}
+	}
+
 	/// The text of a failure that was once `External(String)`: an outside
 	/// call, a broken invariant or an unavailable dependency. Code that still
 	/// compares such text uses this so every kind takes the same branch, as

@@ -1,4 +1,4 @@
-use super::{Cluster, Server, assert_clean, request};
+use super::{Cluster, Server, assert_clean, refusal, request};
 use serde_json::json;
 use tokio::time::{Duration, timeout};
 use uuid::Uuid;
@@ -38,10 +38,7 @@ async fn authenticated_staging_replays_and_retirement() {
 	// The server ends the job on this code and message.
 	assert_eq!(
 		server.exchange(&input, Some(&json!({"data":"YWJk"}))).await,
-		(
-			409,
-			json!({"code":"request_rejected","message":"FILE_CHANGED"})
-		)
+		(409, refusal("external_agent_input_changed"))
 	);
 	assert_eq!(
 		server
@@ -101,9 +98,10 @@ async fn staged_chunks_leave_no_gap() {
 		let path = format!("{path}/{file}?offset={offset}");
 		server.exchange(&path, Some(&json!({"data":data}))).await
 	};
-	let (status, gap) = stage(&file, 3, "ZGVm").await;
-	assert_eq!((status, &gap["code"]), (409, &json!("request_rejected")));
-	assert_ne!(gap["message"], "FILE_CHANGED");
+	assert_eq!(
+		stage(&file, 3, "ZGVm").await,
+		(409, refusal("external_agent_input_gap"))
+	);
 	for (offset, data) in [(0, "YQ=="), (0, "YWJj"), (3, "ZGVm"), (0, "YWJj")] {
 		assert_eq!(stage(&file, offset, data).await.0, 200, "{offset} {data}");
 	}
@@ -114,7 +112,7 @@ async fn staged_chunks_leave_no_gap() {
 	assert_eq!(std::fs::read(staged).unwrap(), b"abcdef");
 	assert_eq!(stage(&file, 6, "eA==").await.0, 400);
 	assert_eq!(stage(&file, 7, "").await.0, 400);
-	assert_eq!(stage(&other, 0, "YQ==").await.0, 404);
+	assert_eq!(stage(&other, 0, "YQ==").await.0, 409);
 }
 
 /// The journal compares a job by its digest, so a part the Runner cannot read
@@ -150,7 +148,10 @@ async fn a_job_outside_the_contract_is_refused() {
 	}
 	let mut large = job.clone();
 	large["job"]["request"]["text"] = json!("x".repeat(1 << 20));
-	assert_eq!(server.exchange(JOBS, Some(&large)).await.0, 413);
+	assert_eq!(
+		server.exchange(JOBS, Some(&large)).await,
+		(413, refusal("external_agent_job_too_large"))
+	);
 
 	// The server names no model with a null.
 	let mut unnamed = job;

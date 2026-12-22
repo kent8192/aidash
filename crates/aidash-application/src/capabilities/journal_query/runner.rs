@@ -1,6 +1,6 @@
 //! Isolated transport for a previously admitted Journal cell.
 use crate::{Error, Result, ports::capabilities::runner::RunnerTransport};
-use aidash_runner_protocol::isolated::*;
+use aidash_runner_protocol::{ExecutionPodErrorCode, isolated::*};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -56,16 +56,26 @@ pub async fn create(transport: &dyn RunnerTransport, run_id: Uuid, instance: &st
 	Ok(session.session_id)
 }
 
+/// Whether the Runner has no record of the session or its operation.
+pub fn lost(error: &Error) -> bool {
+	error.runner_code() == Some(&ExecutionPodErrorCode::OperationNotFound)
+}
+
 pub async fn stop(transport: &dyn RunnerTransport, id: Uuid, data: &Value) -> Result<bool> {
 	let body = json!(StopJournalSession {
 		run_id: serde_json::from_value(data["run"].clone())?,
 		instance: serde_json::from_value(data["runner_instance"].clone())?
 	});
-	let reply: JournalStopped = serde_json::from_value(
-		transport
-			.request("POST", &format!("{SESSIONS}/{id}/stop"), Some(&body))
-			.await?,
-	)?;
+	let reply = match transport
+		.request("POST", &format!("{SESSIONS}/{id}/stop"), Some(&body))
+		.await
+	{
+		Ok(reply) => serde_json::from_value::<JournalStopped>(reply)?,
+		// A Runner without the session runs nothing for it. A Pod left behind
+		// has no network and reads only its own copy of the export (ADR 0237).
+		Err(error) if lost(&error) => return Ok(true),
+		Err(error) => return Err(error),
+	};
 	Ok(reply.termination_confirmed)
 }
 

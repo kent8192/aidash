@@ -33,13 +33,10 @@ struct Controller {
 	polls: std::sync::Mutex<Vec<(Option<Uuid>, u64)>>,
 }
 fn stale() -> Failure {
-	Failure(
+	Failure::new(
 		axum::http::StatusCode::CONFLICT,
-		Box::new(Refusal {
-			code: aidash_runner_protocol::ExecutionPodErrorCode::StaleGeneration,
-			message: "placement retired".into(),
-			detail: None,
-		}),
+		aidash_runner_protocol::ExecutionPodErrorCode::StaleGeneration,
+		"placement retired",
 	)
 }
 fn trace() -> opentelemetry::TraceId {
@@ -526,6 +523,8 @@ async fn limits_and_trace() {
 				r.starts_with(&format!("HTTP/1.1 {status}")) && r.contains("x-request-id: abc"),
 				"{route} {size}: {r}"
 			);
+			// The framework refuses these before any handler runs.
+			assert_eq!(status == 413, r.contains("request_too_large"), "{r}");
 			if status == 200 {
 				let trace = "0123456789abcdef0123456789abcdef";
 				assert!(r.ends_with(&format!("{size} {trace}")), "{r}");
@@ -578,7 +577,8 @@ async fn typed_routes_keep_the_boundary_of_the_others() {
 		// The path is known, so another method is not a missing route.
 		let (method, path) = route.split_once(' ').unwrap();
 		let other = if method == "GET" { "POST" } else { "GET" };
-		assert_eq!(call(&format!("{other} {path}"), b"").await.0, 405);
+		let (status, refusal) = call(&format!("{other} {path}"), b"").await;
+		assert_eq!((status, &refusal["code"]), (405, &"route_not_found".into()));
 	}
 	for route in ["POST /v3/task-pods/expand", "POST /v3/task-pool/reconcile"] {
 		let mut padded = EXPAND.as_bytes().to_vec();
@@ -1389,6 +1389,7 @@ async fn workload_authorization_and_rotation() {
 				r.starts_with(&format!("HTTP/1.1 {status}")),
 				"{role} {cell} {path} {r}"
 			);
+			assert_eq!(status == 403, r.contains("runner_unavailable"), "{r}");
 			if status == 200 && path == "/v3/health" {
 				let v: serde_json::Value =
 					serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap();
@@ -1410,5 +1411,6 @@ async fn bearer_is_required_even_on_localhost() {
 		let mut r = String::new();
 		stream.read_to_string(&mut r).await.unwrap();
 		assert!(r.starts_with(&format!("HTTP/1.1 {status}")), "{r}");
+		assert_eq!(status == 401, r.contains("runner_unavailable"), "{r}");
 	}
 }

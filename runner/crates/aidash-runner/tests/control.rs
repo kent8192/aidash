@@ -70,6 +70,15 @@ fn request(name: &str) -> Value {
 fn response(name: &str) -> Value {
 	scenario(responses(), name)
 }
+/// The body of a refusal both the Runner and the server's client are tested with.
+fn refusal(name: &str) -> Value {
+	refusal_case(name)["body"].clone()
+}
+fn refusal_case(name: &str) -> Value {
+	let cases: Vec<Value> =
+		serde_json::from_str(include_str!("../../../fixtures/runner-refusals.json")).unwrap();
+	scenario(cases, name)
+}
 fn wire(case: &Value) -> Value {
 	serde_json::from_str(case["wire"].as_str().unwrap()).unwrap()
 }
@@ -729,7 +738,12 @@ async fn document_cancel_fences_in_flight_publication_and_survives_restart() {
 		assert_eq!(server.call(&job, None).await, cancelled);
 		assert_eq!(server.call(&cancel, Some(&json!({}))).await, cancelled);
 		let output = format!("{job}/files/extracted.txt?offset=0");
-		assert_eq!(server.exchange(&output, None).await.0, 404);
+		// The job is known, so its missing output is not a missing operation.
+		let (status, refused) = server.exchange(&output, None).await;
+		assert_eq!(
+			(status, &refused["code"]),
+			(409, &json!("operation_conflict"))
+		);
 		for kept in ["files", "input"] {
 			assert!(!root.path().join(format!("isolated/{op}.{kept}")).exists());
 		}
@@ -1200,8 +1214,8 @@ async fn document_cancel_intent_before_submit_and_restart() {
 	};
 	let cancel_path = format!("/v2/document-jobs/{op}/cancel");
 
-	// Empty cancel on an absent job stays 404, in the words the Server reads as absent.
-	let absent = json!({"code":"request_rejected","message":"operation unavailable"});
+	// The Server reads this code as an absent job (#2197).
+	let absent = refusal("document_job_unknown");
 	assert_eq!(
 		server.exchange(&cancel_path, Some(&json!({}))).await,
 		(404, absent.clone())
@@ -1568,17 +1582,53 @@ async fn document_staging_budget_allows_large_original_and_refuses_overflow_chun
 		offset: 2000,
 		data: STANDARD.encode(&payload_b[2000..]),
 	});
-	let (overflow_status, _) = server
+	let (overflow_status, overflow) = server
 		.exchange(
 			"/v2/document-jobs",
 			Some(&serde_json::to_value(&job_b).unwrap()),
 		)
 		.await;
 	assert_eq!(overflow_status, 507);
+	// The code of a full volume, never that of an invalid request (#2189).
+	let mut full = refusal("document_disk_full");
+	let volume = root.path().join("isolated").display().to_string();
+	full["message"] = json!(full["message"].as_str().unwrap().replace("/state", &volume));
+	assert_eq!(overflow, full);
 	let staged_b_len = fs::metadata(root.path().join("isolated").join(format!("{op_b}.input")))
 		.unwrap()
 		.len();
 	assert_eq!(staged_b_len, 2000);
+}
+
+/// Work the Runner has no record of is told apart from a route it does not
+/// serve. The server's client is tested with the same examples (#2197).
+#[tokio::test]
+async fn work_without_a_record_is_refused_as_the_shared_examples_say() {
+	let root = tempfile::tempdir().unwrap();
+	let server = Server::start(&Cluster::default(), root.path()).await;
+	for (name, body) in [
+		("document_job_unknown", None),
+		("document_job_cancel_unknown", Some(json!({}))),
+		(
+			"document_job_ack_unknown",
+			Some(json!({"result_digest": "a".repeat(64)})),
+		),
+		(
+			"journal_session_unknown",
+			Some(json!({"run_id": Uuid::new_v4(), "instance": Uuid::new_v4()})),
+		),
+		("external_agent_job_unknown", None),
+		("route_unknown", None),
+	] {
+		let case = refusal_case(name);
+		let path = case["path"].as_str().unwrap();
+		let (status, reply) = server.exchange(path, body.as_ref()).await;
+		assert_eq!(
+			(json!(status), &reply),
+			(case["status"].clone(), &case["body"]),
+			"{name}"
+		);
+	}
 }
 
 #[tokio::test]

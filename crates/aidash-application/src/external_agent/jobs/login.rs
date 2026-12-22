@@ -3,6 +3,7 @@ use super::{State, acknowledge, authorize_scope, persist, state_matches, verify_
 use crate::{
 	Error, Result,
 	ports::capabilities::{
+		execution_pod::ExecutionPodErrorCode as Code,
 		reconciliation::OperationReconciliationRepository, runner::RunnerTransport,
 	},
 };
@@ -110,7 +111,8 @@ impl Login {
 				.map_err(|_| Error::Invalid("invalid External Agent selection".into()))?;
 			let challenge = match runner.request("GET", &format!("{path}/auth"), None).await {
 				Ok(value) => Some(value),
-				Err(Error::NotFound(_)) => None,
+				// The harness has not written its challenge yet.
+				Err(error) if error.runner_code() == Some(&Code::PodUnavailable) => None,
 				Err(error) => return Err(error),
 			};
 			if let Some(value) = challenge {

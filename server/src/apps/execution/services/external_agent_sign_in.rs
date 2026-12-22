@@ -1,7 +1,8 @@
 //! Requester-only OAuth loopback relay for External Agent sign-in (ADR 0187).
 
 use aidash_application::ports::{
-	authorization::ExecutionGrantRepository as _, capabilities::runner::RunnerTransport as _,
+	authorization::ExecutionGrantRepository as _,
+	capabilities::{execution_pod::ExecutionPodErrorCode as Code, runner::RunnerTransport as _},
 };
 use aidash_domain::external_agent::{
 	ClaudeAuthMode, Harness, JOBS_PATH, SIGN_IN_REQUEST_KIND, SIGN_IN_SECONDS, TOOL,
@@ -97,15 +98,16 @@ async fn fetch_challenge(
 ) -> Result<Challenge> {
 	let runner = crate::bootstrap::operation_runner(&runtime.store)?;
 	let path = format!("{JOBS_PATH}/{}/auth", facts.external_agent_job);
-	let raw = runner
-		.request("GET", &path, None)
-		.await
-		.map_err(|error| match error {
-			aidash_application::Error::Conflict(_) => {
-				Error::Conflict("EXTERNAL_AGENT_SIGN_IN_ALREADY_DELIVERED".into())
-			}
-			_ => Error::Conflict("EXTERNAL_AGENT_SIGN_IN_UNAVAILABLE".into()),
-		})?;
+	let raw =
+		runner
+			.request("GET", &path, None)
+			.await
+			.map_err(|error| match error.runner_code() {
+				Some(Code::OperationConflict) => {
+					Error::Conflict("EXTERNAL_AGENT_SIGN_IN_ALREADY_DELIVERED".into())
+				}
+				_ => Error::Conflict("EXTERNAL_AGENT_SIGN_IN_UNAVAILABLE".into()),
+			})?;
 	let challenge: Challenge = serde_json::from_value(raw)
 		.map_err(|_| Error::Conflict("EXTERNAL_AGENT_SIGN_IN_UNAVAILABLE".into()))?;
 	validate_challenge(facts.harness, &challenge)
@@ -137,9 +139,8 @@ pub(crate) async fn deliver_callback(
 	runner
 		.request("POST", &path, Some(&body))
 		.await
-		.map_err(|error| match error {
-			aidash_application::Error::Invalid(message) => Error::Invalid(message),
-			aidash_application::Error::Conflict(_) => {
+		.map_err(|error| match error.runner_code() {
+			Some(Code::OperationConflict) => {
 				Error::Conflict("EXTERNAL_AGENT_SIGN_IN_ALREADY_DELIVERED".into())
 			}
 			_ => Error::Conflict("EXTERNAL_AGENT_SIGN_IN_UNAVAILABLE".into()),
