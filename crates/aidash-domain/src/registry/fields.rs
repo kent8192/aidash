@@ -65,7 +65,7 @@ pub const MODEL_REGISTRATION: &[(&str, OnRegister)] = classify!(ModelConfig {
 	endpoint: OnRegister::Authored,
 	provider_credential: OnRegister::Authored,
 	plan_connection: OnRegister::Authored,
-	wire_api: OnRegister::Unpinned,
+	wire_api: OnRegister::Derived,
 	request_timeout_secs: OnRegister::Authored,
 	streaming: OnRegister::Authored,
 	stream_stall_timeout_secs: OnRegister::Authored,

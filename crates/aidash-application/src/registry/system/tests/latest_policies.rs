@@ -29,7 +29,6 @@ const PHASED: &[(&str, &str, &[u32])] = &[
 	(AGENT, "prompt_cache", &[2133]),
 	(AGENT, "exposure", &[2136, 2137]),
 	(configurator::ID, "exposure", &[2136, 2137]),
-	(MODEL, "wire_api", &[2139]),
 ];
 
 /// The policies of `checks` that are not current.

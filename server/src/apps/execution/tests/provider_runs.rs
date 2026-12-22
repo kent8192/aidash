@@ -761,6 +761,77 @@ async fn responses_runs_pass_reasoning_back_under_one_opaque_session_id(
 	common::cleanup(f, &url, &schema).await;
 }
 
+/// A Run calls the API its model's registration pinned (ADR 0251): a family at
+/// parity goes to `/responses`, with its cache breakpoints, and any other to
+/// `/chat/completions`. Neither definition names a Wire API.
+#[rstest::rstest]
+#[case::promoted(
+	"anthropic/claude-sonnet-5.6",
+	"/v1/responses",
+	"prompt_cache_breakpoint"
+)]
+#[case::not_promoted("deepseek/deepseek-v4", "/v1/chat/completions", "messages")]
+#[tokio::test]
+async fn a_run_uses_the_wire_api_its_registration_pinned(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+	#[case] model_id: &str,
+	#[case] path: &str,
+	#[case] carries: &str,
+) {
+	// Arrange
+	let server = MockServiceWorker::new();
+	server.start().await;
+	server.handle(rest::post("/v1/chat/completions").respond(completion()));
+	server.handle(
+		rest::post("/v1/responses").respond(sse(&[json!({"type":"response.completed",
+			"response":{"status":"completed",
+				"output":[{"type":"message","content":[{"type":"output_text","text":"Done"}]}],
+				"usage":{"input_tokens":5,"output_tokens":3}}})])),
+	);
+	let (mut f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application.clone();
+	f.store.cache_salt = Some(
+		aidash_integrations::inference::CacheSaltKeys::new(
+			&[aidash_integrations::inference::CacheSaltKey {
+				version: 1,
+				secret: "provider-runs-cache-salt".into(),
+			}],
+			1,
+		)
+		.unwrap(),
+	);
+	let openrouter = crate::tenant_openrouter::install(&mut f);
+	app.context.set_singleton(f.clone());
+	let (_, token, _) = common::bootstrap(&f, &app, &server.url()).await;
+	openrouter.connect("acme").await;
+	*openrouter.endpoint.lock().unwrap() = format!("{}/v1", server.url());
+	let model = json!({"id":"family-model","version":"1.0.0","kind":"model",
+		"name":{"en":"Family model"},"description":{"en":"Names no Wire API"},
+		"config":{"provider":"openrouter","model_id":model_id,"endpoint":"https://openrouter.ai/api/v1",
+			"provider_credential":"openrouter","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}});
+	// Act
+	start_agent(&f, &app, &token, model, "family-agent").await;
+	let worker = Harness {
+		federation: f.for_workers().await.unwrap(),
+	};
+	let runs = finish(&f, &worker).await;
+	// Assert
+	assert_eq!(runs[0].phase(), RunPhase::Completed, "{:?}", runs[0]);
+	for candidate in ["/v1/responses", "/v1/chat/completions"] {
+		assert_eq!(
+			server.calls_to(candidate).count() > 0,
+			candidate == path,
+			"{candidate}"
+		);
+	}
+	let body: Value = server.calls_to(path).all()[0].body_json().unwrap();
+	assert_eq!(body["model"], model_id);
+	assert!(body.to_string().contains(carries), "{body}");
+	common::cleanup(f, &url, &schema).await;
+}
+
 /// A Tenant's Data Protection Level shapes each OpenRouter call made with its
 /// Provider Credential (ADR 0137b). Each of the four levels sends the provider
 /// fields and selects the catalog routes that meet that level. An unreadable

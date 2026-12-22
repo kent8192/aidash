@@ -1546,6 +1546,98 @@ mod cache_salt {
 		);
 	}
 
+	/// Closing Extraction resends a captured prefix with the markers it was
+	/// first sent with, although its own request asks for none. The issuer
+	/// must sign them, or the Cloud Broker refuses the replay (#2149).
+	#[rstest::rstest]
+	#[case::marked(true)]
+	#[case::unmarked(false)]
+	#[tokio::test]
+	async fn a_replayed_chat_prefix_asks_the_issuer_for_the_breakpoints_it_carries(
+		#[case] marked: bool,
+	) {
+		use aidash_domain::{
+			memory::closing::{ReplayRequest, WireRequest},
+			model::WireApi,
+			provider::progress::InferenceProgress,
+		};
+
+		struct Retained(Value);
+		impl InferenceProgressSink for Retained {
+			fn offer(&self, _: InferenceProgress) {}
+			fn replay_request(
+				&self,
+				wire: WireApi,
+				provider: &str,
+				model: &str,
+			) -> aidash_application::Result<Option<ReplayRequest>> {
+				let retained = WireRequest {
+					provider: provider.into(),
+					wire,
+					body: self.0.to_string(),
+					session: Some("run-session".into()),
+				};
+				Ok(retained
+					.append_user(wire, provider, model, "extract facts")?
+					.map(|body| ReplayRequest {
+						body,
+						session: retained.session,
+					}))
+			}
+		}
+
+		// Arrange
+		let mut upstream = Upstream::start().await;
+		let access = Arc::new(Recording(Default::default()));
+		let config = json!({
+			"provider": "openrouter",
+			"model_id": "anthropic/claude-fixture",
+			"endpoint": upstream.endpoint,
+			"context_window": 100_000,
+			"provider_max_output_tokens": 1024,
+			"modalities": ["text"],
+			"cost": {},
+			"cache_mode": "explicit",
+		});
+		let provider = salted_provider(
+			test_clients(),
+			serde_json::from_value(config).unwrap(),
+			access.clone(),
+			Default::default(),
+			Some(keys()),
+		)
+		.unwrap();
+		let step = |cache_breakpoints| ModelRequest {
+			cache_breakpoints,
+			max_output_tokens: None,
+			..native(scope("tenant-a", 1))
+		};
+		provider
+			.infer(step(marked), &aidash_application::ports::NoProgress)
+			.await
+			.unwrap();
+		let captured = upstream.bodies()[0].clone();
+		// Act
+		provider
+			.infer(step(false), &Retained(captured.clone()))
+			.await
+			.unwrap();
+		// Assert
+		let replayed = upstream.bodies().pop().unwrap();
+		assert!(replayed.to_string().contains("extract facts"));
+		assert_eq!(replayed["messages"][0], captured["messages"][0]);
+		assert_eq!(
+			access
+				.0
+				.lock()
+				.unwrap()
+				.iter()
+				.map(|(_, breakpoints)| *breakpoints)
+				.collect::<Vec<_>>(),
+			[marked, marked]
+		);
+	}
+
 	#[rstest::rstest]
 	#[case::undeclared("anthropic/claude-fixture", None)]
 	#[case::automatic("anthropic/claude-fixture", Some("automatic"))]
@@ -2255,6 +2347,14 @@ fn journal_rebuild_carries_the_prefix_without_a_cache_hit() {
 			})
 			.collect::<Vec<_>>();
 		assert!(tool_names.contains(&"file_read"), "{wire:?} {body}");
+		if wire == WireApi::Responses {
+			// OpenRouter's framing, not the ChatGPT plan's (#2149).
+			assert_eq!(body["tools"][0]["type"], "function");
+			assert_eq!(body["tools"][0]["name"], "file_read");
+			for field in ["store", "include"] {
+				assert!(body.get(field).is_none(), "{field} {body}");
+			}
+		}
 		assert!(body["response_format"].is_object() || body["text"]["format"].is_object());
 		assert!(carries("extract facts"), "{wire:?} {body}");
 		let fallback = json!({"model":"fixture","reasoning_effort":"low"});

@@ -150,7 +150,7 @@ A model version declares its route's behaviour with `cache_mode`:
 | `automatic`       | The route caches matching prefixes without request markers.                                      |
 | `explicit`        | The route caches up to breakpoints in the request. Accepted only for the IDs in the table below. |
 
-Registration writes `explicit` on a new model whose ID is in the table, on OpenRouter at `https://openrouter.ai/`, over the Chat API or the Responses API. An Agent version uses it through `prompt_cache` (`off` or `explicit`). Registration writes `explicit` on a new Agent when its model accepts breakpoints. Both opt-outs are explicit: `prompt_cache: off`, or `cache_mode: none` on the model.
+Registration writes `explicit` on a new model whose ID is in the table, on OpenRouter at `https://openrouter.ai/`, over either wire API. An Agent version uses it through `prompt_cache` (`off` or `explicit`). Registration writes `explicit` on a new Agent when its model accepts breakpoints. Both opt-outs are explicit: `prompt_cache: off`, or `cache_mode: none` on the model.
 
 | Model IDs                                  | What a request sends                                                                          |
 | ------------------------------------------ | --------------------------------------------------------------------------------------------- |
@@ -164,6 +164,20 @@ On the Chat API a breakpoint is `cache_control: {"type":"ephemeral"}`. On the Re
 
 Without markers, GPT-5.6 and later write through the last message of every request at 1.25× the input price and read only the start of the prefix. `cache_mode: none` sends explicit mode there too, which really turns caching off. A model that omits `cache_mode` keeps its implicit writes, so its stored bytes do not change.
 
+### Chat Completions or Responses
+
+A model with an OpenRouter Provider Credential also pins its `wire_api`. When a new definition names none, registration writes `responses` for the families that passed [the live check](../operations/evidence/2026-12-22-openrouter-responses-probes/README.md) and `chat` for every other model (ADR 0251):
+
+| Model IDs                                                     | Written `wire_api`                    |
+| ------------------------------------------------------------- | ------------------------------------- |
+| `anthropic/claude-`, `openai/gpt-5.6`, `openai/gpt-6`         | `responses`                           |
+| `google/gemini-3`, `google/gemini-4`                          | `responses`                           |
+| Those, with `audio` among the modalities                      | `chat`, except `openai/gpt-6.3-astra` |
+| Those, with a `compression_opt_out` approval on a media route | `chat`                                |
+| Anything else                                                 | `chat`                                |
+
+An explicit choice is kept. A stored definition that omits the field keeps its bytes and means `chat`. The API never changes during a Run. OpenRouter's Responses API refuses AAC and FLAC audio, so a definition that names `responses` and lists either in a media route is rejected.
+
 ### Staying on one provider
 
 Caches are local to a provider, so every Run step sends `session_id`, and OpenRouter keeps the Run on one provider while it can. The value is `aidash-session-` followed by an HMAC of the Tenant and the Run under the Cache Salt Key, truncated to 128 bits. It reaches OpenRouter and its Broadcast destinations, so it names neither. The broker rejects any other form.
@@ -173,6 +187,8 @@ Caches are local to a provider, so every Run step sends `session_id`, and OpenRo
 Cache writes cost 1.25× ordinary input on Claude and GPT-5.6 or later. Reads cost 0.1× on most models and 0.05× on Claude Opus 5.5, Claude Sonnet 5.5 and GPT-6.1 Sol and Terra. Writing once and reading once already costs less than two uncached requests, so only an Agent that makes one model call per Run should turn caching off.
 
 Removing tokens from the middle of history makes the provider rewrite everything after them. Claude Haiku 5.5 charges five times the price above 100,000 prompt tokens, counting cached tokens.
+
+On Claude, a request that carries an OpenRouter server tool is followed by a step that reads nothing from the cache, over either API.
 
 The evidence is in [the route check](../operations/evidence/2026-11-07-prompt-cache-routes/README.md) and [the first explicit-caching comparison](../operations/evidence/2026-10-10-prompt-cache-explicit/README.md).
 

@@ -124,6 +124,7 @@ async fn prepare_media(
 		resolve_model_input_media(&backend, Some(&backend), selections, &[], model).await?;
 	let mut request = ModelRequest {
 		context: ModelContext::Native(native_context(context, &Value::Null)),
+		input_format: aidash_domain::provider::InputFormat::for_model(model),
 		..Default::default()
 	};
 	let pending = media_history::bind_new(
@@ -218,6 +219,37 @@ async fn the_shared_wav_route_survives_the_next_inference(
 		.await
 		.unwrap();
 	assert_eq!(replay, first);
+}
+
+/// Audio read by an earlier step stays in the history over either API.
+/// OpenRouter Responses takes it since ADR 0251.
+#[rstest]
+#[case::chat(None, "messages", "content")]
+#[case::responses(Some(aidash_domain::model::WireApi::Responses), "input", "output")]
+#[tokio::test]
+async fn retained_audio_is_replayed_over_either_api(
+	#[case] wire_api: Option<aidash_domain::model::WireApi>,
+	#[case] items: &str,
+	#[case] result: &str,
+) {
+	let mut model = model();
+	model.wire_api = wire_api;
+	let mut context = Context::default();
+	read(&mut context, attachment(1));
+	let backend = fixture_with(|state| state.media_resolver = Some(resolve)).backend;
+	let (request, _) = prepare_media(&mut context, &model, &[], backend)
+		.await
+		.unwrap();
+	let body = request.model_input_body().unwrap();
+	let audio = body[items]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter_map(|item| item[result].as_array())
+		.flatten()
+		.filter(|part| part["type"] == "input_audio")
+		.count();
+	assert_eq!(audio, 1, "{body}");
 }
 
 #[derive(Clone, Copy)]

@@ -2191,7 +2191,6 @@ POLICY_EXCEPTIONS = {
     (AGENT_BINDINGS_UI, "default tool skill_list"): 2137,
     (AGENT_BINDINGS_UI, "default tool skill_load"): 2137,
     (AGENT_BINDINGS_UI, "default tool skill_read"): 2137,
-    ("web/src/openrouter-model-picker.tsx", 'wire_api defaults to "chat"'): 2138,
 }
 
 
