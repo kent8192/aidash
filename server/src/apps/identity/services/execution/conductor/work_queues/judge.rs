@@ -1700,57 +1700,60 @@ async fn mirror_dispatch_authorized(
 	let result = leased_settlement::retry_settlement(
 		"judge_authorize_mirror",
 		SETTLE_POLICY,
-		|deadline| async {
-			batch::retry!(async {
-				let creator_run = match f.store.run(scope, candidate.creator_run_id).await {
-					Ok(run) => run,
-					Err(Error::NotFound(_)) => return Ok(()),
-					Err(err) => return Err(err),
-				};
-				let Some(mut access) =
-					super::pass_access(&f.store, &creator_run, nonblocking_lock).await?
-				else {
-					return Ok(());
-				};
-				let result: Result<()> = crate::database::native::borrowed(async {
-					batch::begin(&mut **access.tx).await?;
-					let Some(mut state) = lock_and_load_state_for_settle(
-						&mut access,
-						candidate.root,
-						nonblocking_lock,
-						SettlementAttempt {
-							deadline: deadline.deadline(),
-							root_locked: &root_locked,
-						},
-					)
-					.await?
+		|deadline: SettlementDeadline| {
+			let root_locked = &root_locked;
+			async move {
+				batch::retry!(async {
+					let creator_run = match f.store.run(scope, candidate.creator_run_id).await {
+						Ok(run) => run,
+						Err(Error::NotFound(_)) => return Ok(()),
+						Err(err) => return Err(err),
+					};
+					let Some(mut access) =
+						super::pass_access(&f.store, &creator_run, nonblocking_lock).await?
 					else {
 						return Ok(());
 					};
-					if state.runtime.stopped.is_some() || !matches_snapshot(&state, candidate) {
-						return Ok(());
-					}
-					if state
-						.state
-						.current_attempt(&candidate.queue_name, &candidate.item_id)
-						.is_some_and(|a| a.judge_dispatch_state.is_some())
-					{
-						return Ok(());
-					}
-					candidate
-						.lease(
-							access.tx.native_mut(),
-							&mut state,
-							JudgeAction::AuthorizeDispatch,
+					let result: Result<()> = crate::database::native::borrowed(async {
+						batch::begin(&mut **access.tx).await?;
+						let Some(mut state) = lock_and_load_state_for_settle(
+							&mut access,
+							candidate.root,
+							nonblocking_lock,
+							SettlementAttempt {
+								deadline: deadline.deadline(),
+								root_locked,
+							},
 						)
-						.await?;
-					persist_state_in_tx(&mut **access.tx, candidate.root, &mut state).await
+						.await?
+						else {
+							return Ok(());
+						};
+						if state.runtime.stopped.is_some() || !matches_snapshot(&state, candidate) {
+							return Ok(());
+						}
+						if state
+							.state
+							.current_attempt(&candidate.queue_name, &candidate.item_id)
+							.is_some_and(|a| a.judge_dispatch_state.is_some())
+						{
+							return Ok(());
+						}
+						candidate
+							.lease(
+								access.tx.native_mut(),
+								&mut state,
+								JudgeAction::AuthorizeDispatch,
+							)
+							.await?;
+						persist_state_in_tx(&mut **access.tx, candidate.root, &mut state).await
+					})
+					.await;
+					let result = batch::finish(&mut **access.tx, result).await;
+					access.finish(result).await
 				})
-				.await;
-				let result = batch::finish(&mut **access.tx, result).await;
-				access.finish(result).await
-			})
-			.await
+				.await
+			}
 		},
 	)
 	.await;
@@ -3856,6 +3859,12 @@ pub(crate) async fn route_paid_judge_failure_to_intervention(
 				"Automatic re-dispatch is forbidden; explicit redelivery or intervention is required. ",
 				"Last error: {last_error}"
 			),
+			queue_name = queue_name,
+			item_id = item_id,
+			item_task_id = item_task_id,
+			item_attempt_id = item_attempt_id,
+			judge_generation = judge_generation,
+			logical_judgment_id = logical_judgment_id,
 			receipt = receipt_key.as_deref().unwrap_or("none"),
 			last_error = last_error.as_deref().unwrap_or("unknown"),
 		);

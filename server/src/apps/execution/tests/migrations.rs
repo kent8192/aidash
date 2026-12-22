@@ -14252,7 +14252,7 @@ async fn card_judge_requests_migration_applies_enforces_rls_uniqueness_and_rolls
 					"revision",
 					"created_by",
 				])
-				.values_panic([
+				.values_panic::<_, reinhardt::query::Value>([
 					task.into(),
 					"acme".into(),
 					thread.into(),
@@ -14289,7 +14289,7 @@ async fn card_judge_requests_migration_applies_enforces_rls_uniqueness_and_rolls
 					"context",
 					"revision",
 				])
-				.values_panic([
+				.values_panic::<_, reinhardt::query::Value>([
 					run.into(),
 					"acme".into(),
 					task.into(),
@@ -14412,7 +14412,7 @@ async fn card_judge_requests_migration_applies_enforces_rls_uniqueness_and_rolls
 
 	// Empty logical_judgment_id and paid row missing receipt_key both fail CHECK (23514).
 	for (sp, logical_id, is_paid, receipt_key, receipt_identity) in [
-		("bad_local", "   ", false, None, None),
+		("bad_local", "   ", false, None::<&str>, None::<&str>),
 		("bad_paid", "wq-judge-paid:bad", true, None, None),
 	] {
 		sqlx::query(&format!("SAVEPOINT {sp}"))

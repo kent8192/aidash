@@ -654,7 +654,7 @@ pub async fn work_once(
 		Ok(scope) => scope,
 		Err(error) => {
 			release_unexecuted_claim(store, &claimed, dispatch_state).await;
-			return Err(error);
+			return Err(error.into());
 		}
 	};
 	let held = claimed.clone();

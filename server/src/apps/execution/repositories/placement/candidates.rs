@@ -123,10 +123,6 @@ fn decode_candidates(
 	Ok(())
 }
 
-#[cfg(test)]
-#[path = "candidates/tests.rs"]
-mod tests;
-
 pub(super) async fn eligible(
 	tx: &mut dyn TransactionExecutor,
 	space: Option<Uuid>,

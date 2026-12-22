@@ -2775,41 +2775,42 @@ async fn a_consolidation_that_waited_on_its_model_rechecks_the_group(
 	}
 	if correct_neighbor {
 		let neighbor: Uuid = serde_json::from_value(two["id"].clone()).unwrap();
-		let mut probe = b.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
-		aidash_server::database::lock_order::execute_update_for_mode(
-			&mut *probe,
-			aidash_server::database::lock_order::LockResource::MemoryBanks,
-			vec![aidash_server::database::lock_order::LockKey::Uuid(bank_id)],
-			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
-			true,
-			|update| {
-				update
-					.value_expr("revision", Expr::col("revision").add(1_i64))
-					.and_where(Expr::col("id").eq(Expr::value(bank_id)));
-			},
-		)
-		.await
-		.unwrap();
-		let updated = aidash_server::database::lock_order::execute_update_for_mode(
-			&mut *probe,
-			aidash_server::database::lock_order::LockResource::MemoryUnits,
-			vec![aidash_server::database::lock_order::LockKey::Uuid(neighbor)],
-			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
-			true,
-			|update| {
-				update
-					.value_expr("revision", Expr::col("revision").add(1_i64))
-					.value_expr(
-						"text",
-						Expr::value("Kestrel is calibrated against the backup cell."),
-					)
-					.and_where(Expr::col("id").eq(Expr::value(neighbor)));
-			},
-		)
-		.await
-		.unwrap();
-		assert_eq!(updated, 1);
-		probe.commit().await.unwrap();
+		// A correction preserves the source Run and advances its origin
+		// revision with the Unit. Publication checks this exact pair.
+		let correct = async |mut tx: aidash_server::database::native::Transaction| {
+			use aidash_server::database::lock_order::{
+				LockKey, LockMode, LockResource, execute_update_for_mode,
+			};
+			for (resource, key, id) in [
+				(LockResource::MemoryBanks, "id", bank_id),
+				(LockResource::MemoryUnits, "id", neighbor),
+				(LockResource::MemoryUnitOrigins, "unit_id", neighbor),
+			] {
+				let changed = execute_update_for_mode(
+					&mut *tx,
+					resource,
+					vec![LockKey::Uuid(id)],
+					LockMode::NoKeyUpdate,
+					true,
+					|update| {
+						update
+							.value_expr("revision", Expr::col("revision").add(1_i64))
+							.and_where(Expr::col(key).eq(Expr::value(id)));
+						if resource == LockResource::MemoryUnits {
+							update.value_expr(
+								"text",
+								Expr::value("Kestrel is calibrated against the backup cell."),
+							);
+						}
+					},
+				)
+				.await
+				.unwrap();
+				assert_eq!(changed, 1);
+			}
+			tx.commit().await.unwrap();
+		};
+		correct(b.f.store.pool.begin(&TEST_FIXTURE).await.unwrap()).await;
 		let derivations = || {
 			b.requests
 				.lock()
@@ -2869,14 +2870,8 @@ async fn a_consolidation_that_waited_on_its_model_rechecks_the_group(
 				.await
 				.expect("B must ask for its own answer after A settles");
 			assert_eq!(derivations(), 2);
-			let mut edit = pool.begin().await.unwrap();
-			sqlx::query(&lock("threads", task.thread_id, true))
-				.fetch_one(&mut *edit)
-				.await
-				.unwrap();
-			sqlx::query(&correction).execute(&mut *edit).await.unwrap();
-			sqlx::query(&bump).execute(&mut *edit).await.unwrap();
-			edit.commit().await.unwrap();
+			let (edit, _) = lock_tx("threads", task.thread_id, true).await.unwrap();
+			correct(edit).await;
 			b.gate.release.notify_one();
 			second.await.unwrap().unwrap();
 			assert!(
@@ -2915,6 +2910,7 @@ async fn a_consolidation_that_waited_on_its_model_rechecks_the_group(
 		aidash_server::semantic::worker::sweep(&b.f.store)
 			.await
 			.unwrap();
+		assert_eq!(derivations(), 2);
 		assert_eq!(job_claim(&pool, waiting).await.0, "complete");
 		let observations = bank_units(&b, task.thread_id, &home)
 			.await
@@ -2932,7 +2928,6 @@ async fn a_consolidation_that_waited_on_its_model_rechecks_the_group(
 		b.close().await;
 		return;
 	}
-	probe.rollback().await.unwrap();
 	// Meanwhile the later Run learns a third fact, and its own job publishes
 	// the Observation of all three.
 	due(later_job).await.unwrap();

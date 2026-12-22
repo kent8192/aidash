@@ -551,7 +551,7 @@ async fn settle_claim_once_retries_55p03_and_40p01_and_stops_on_08007() {
 	let attempts = AtomicU32::new(0);
 	let err = settle_claim_once(fast_policy(), |_deadline| {
 		attempts.fetch_add(1, Ordering::SeqCst);
-		async { Err(db_error("55P03", DatabaseErrorKind::Timeout, "row busy")) }
+		async { Err::<(), _>(db_error("55P03", DatabaseErrorKind::Timeout, "row busy")) }
 	})
 	.await
 	.unwrap_err();
@@ -573,7 +573,7 @@ async fn settle_claim_once_retries_55p03_and_40p01_and_stops_on_08007() {
 	let err = settle_claim_once(fast_policy(), |_deadline| {
 		attempts.fetch_add(1, Ordering::SeqCst);
 		async {
-			Err(db_error(
+			Err::<(), _>(db_error(
 				"08007",
 				DatabaseErrorKind::Connection,
 				"transaction resolution unknown",
@@ -607,7 +607,7 @@ async fn settle_while_claimed_bounds_lock_contention_and_halts_on_08007() {
 	let attempts = AtomicU32::new(0);
 	let err = settle_while_claimed_with_deadline(fast_policy(), |_deadline| {
 		attempts.fetch_add(1, Ordering::SeqCst);
-		async { Err(db_error("55P03", DatabaseErrorKind::Timeout, "row busy")) }
+		async { Err::<(), _>(db_error("55P03", DatabaseErrorKind::Timeout, "row busy")) }
 	})
 	.await
 	.unwrap_err();
@@ -619,7 +619,7 @@ async fn settle_while_claimed_bounds_lock_contention_and_halts_on_08007() {
 	let err = settle_while_claimed_with_deadline(fast_policy(), |_deadline| {
 		attempts.fetch_add(1, Ordering::SeqCst);
 		async {
-			Err(db_error(
+			Err::<(), _>(db_error(
 				"08007",
 				DatabaseErrorKind::Connection,
 				"transaction resolution unknown",

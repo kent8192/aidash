@@ -375,7 +375,7 @@ async fn claim_next(
 	let guard = deadline
 		.begin_lock("refdoc_extract_claim", &mut *tx)
 		.await?;
-	let held = lock_order::query_optional(
+	let candidate = lock_order::query_optional(
 		&mut *tx,
 		LockResource::AgentKnowledgeExtractions,
 		vec![LockKey::All],
@@ -385,7 +385,7 @@ async fn claim_next(
 		None,
 	)
 	.await;
-	let Some(row) = guard.settle(&mut *tx, held).await? else {
+	let Some(row) = guard.settle(&mut *tx, candidate).await? else {
 		return Ok(Next::None);
 	};
 	let row = QueryRow::from_backend_row(row.into_inner()).data;

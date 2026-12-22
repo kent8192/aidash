@@ -156,8 +156,8 @@ async fn scan(store: &Store, row: &native::Row) -> Result<()> {
 		Ok::<_, Error>(sources)
 	}
 	.await;
-	let discovered = access.finish(result).await?;
-	for run in discovered.runs {
+	let mut discovered = access.finish(result).await?;
+	for run in std::mem::take(&mut discovered.runs) {
 		match super::closing::schedule_run(store, run).await {
 			Ok(()) | Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Conflict(_)) => {
 			}
@@ -167,7 +167,7 @@ async fn scan(store: &Store, row: &native::Row) -> Result<()> {
 			}
 		}
 	}
-	for (thread, kind) in discovered.sources {
+	for (thread, kind) in std::mem::take(&mut discovered.sources) {
 		match enqueue_source(store, &identity, &node, thread, &pin, kind).await {
 			Ok(())
 			| Err(
