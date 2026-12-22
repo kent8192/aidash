@@ -1616,17 +1616,17 @@ async fn decide(
 	record_receipt(access, run, op, &input, key, result).await
 }
 
-/// The team of `run`'s Card that has a queue of this name, preferring the one
-/// `rank` puts highest. Its own team and those its Task Plan started count.
-async fn queue_team(
-	access: &mut Access,
-	run: &Run,
-	queue: &str,
-	rank: impl Fn(&Saved) -> u8,
-) -> Result<(Uuid, Saved)> {
+/// The team of `run`'s Card whose queue of this name the call with `key` means.
+/// Its own team and those its Task Plan started count. The name alone does not
+/// choose between two of them that still work: a repeated call goes to the team
+/// that answered it first, and any other call is refused with the teams that
+/// share the name.
+async fn queue_team(access: &mut Access, run: &Run, queue: &str, key: &str) -> Result<Saved> {
 	let mut roots = plan::subnode_threads(&mut **access.tx, run.thread_id).await?;
-	roots.push(run.thread_id);
-	let mut found: Option<(u8, Uuid, Saved)> = None;
+	if !roots.contains(&run.thread_id) {
+		roots.push(run.thread_id);
+	}
+	let mut found: Vec<(Uuid, Saved)> = Vec::new();
 	for root in roots {
 		let Some(state) = saved(access, root).await? else {
 			continue;
@@ -1634,13 +1634,37 @@ async fn queue_team(
 		if !state.state.queues.contains_key(queue) {
 			continue;
 		}
-		let rank = rank(&state);
-		if found.as_ref().is_none_or(|(best, _, _)| rank > *best) {
-			found = Some((rank, root, state));
+		if state.state.seen.contains_key(key) {
+			return Ok(state);
 		}
+		found.push((root, state));
+	}
+	let works = |state: &Saved| {
+		state.runtime.stopped.is_none()
+			&& state.state.stopped.is_none()
+			&& !state.state.queues[queue].state.stopped
+	};
+	if found.iter().any(|(_, state)| works(state)) {
+		found.retain(|(_, state)| works(state));
+	}
+	if found.len() > 1 {
+		let teams: Vec<String> = found
+			.iter()
+			.map(
+				|(team, state)| match state.state.queues[queue].state.breaker_hold() {
+					Some(_) => format!("{team} (held)"),
+					None => team.to_string(),
+				},
+			)
+			.collect();
+		return Err(Error::Conflict(format!(
+			"Several teams have a Work Queue {queue:?}: {}. The name does not say which one you mean, so nothing was resumed. A person can resume the right one on its Card.",
+			teams.join(", ")
+		)));
 	}
 	found
-		.map(|(_, root, state)| (root, state))
+		.pop()
+		.map(|(_, state)| state)
 		.ok_or_else(|| Error::NotFound("queue unavailable".into()))
 }
 
@@ -1660,24 +1684,20 @@ async fn named_team(access: &mut Access, run: &Run, team: Uuid, queue: &str) -> 
 }
 
 /// The Conductor resumes a Breaker Hold on one of its Work Queues (#1849). It
-/// looks in its own team and in the teams its Task Plan started, preferring a
-/// queue that is held. A refusal, such as a third hold that waits for a
-/// person, returns as a result the Conductor reads rather than an error.
+/// looks in its own team and in the teams its Task Plan started. A refusal, such
+/// as a third hold that waits for a person or a name that two teams share, returns
+/// as a result the Conductor reads rather than an error.
 async fn resume_queue(access: &mut Access, run: &Run, input: &Value, key: &str) -> Result<Value> {
 	let queue = input["queue"]
 		.as_str()
 		.ok_or_else(|| Error::Invalid("Name the Work Queue to resume.".into()))?;
 	let key = format!("breaker-resume:{key}");
-	// A replayed call answers from the team it resumed, even once that hold
-	// is gone; otherwise the team whose queue is held.
-	let (_, mut state) = queue_team(access, run, queue, |state| {
-		if state.state.seen.contains_key(&key) {
-			2
-		} else {
-			u8::from(state.state.queues[queue].state.breaker_hold().is_some())
-		}
-	})
-	.await?;
+	let refused = |reason: String| Ok(json!({"status":"refused","reason":reason}));
+	let mut state = match queue_team(access, run, queue, &key).await {
+		Ok(state) => state,
+		Err(Error::Conflict(reason)) => return refused(reason),
+		Err(err) => return Err(err),
+	};
 	match work_queues::resume_breaker(
 		&mut **access.tx,
 		&mut state,
@@ -1688,7 +1708,7 @@ async fn resume_queue(access: &mut Access, run: &Run, input: &Value, key: &str) 
 	.await
 	{
 		Ok(summary) => Ok(json!({"status":"resumed","queue":summary})),
-		Err(Error::Conflict(reason)) => Ok(json!({"status":"refused","reason":reason})),
+		Err(Error::Conflict(reason)) => refused(reason),
 		Err(err) => Err(err),
 	}
 }
