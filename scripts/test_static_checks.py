@@ -1601,6 +1601,9 @@ class LockOrderTests(unittest.TestCase):
             "Query::delete().from_table(Alias::new(table))",
             "Query::update().table(reinhardt::query::Alias::new(*table))",
             "Query::insert().into_table(target.table())",
+            "Query::delete().from_table(TABLE)",
+            "Query::update().table(Alias::new(TABLE))",
+            "Query::insert().into_table(reinhardt::query::Alias::new(super::TABLE))",
         ]:
             with self.subTest(expression=expression):
                 self.file.write_text(f"fn purge(table: &str) {{ {expression}; }}")
@@ -1610,6 +1613,15 @@ class LockOrderTests(unittest.TestCase):
         self.file.write_text('fn plain() { Query::delete().from_table(Alias::new("budgets")); }')
         self.assertFalse(static_checks.runtime_table_errors(self.root, {}))
         self.assertIn("stale", static_checks.runtime_table_errors(self.root, {"server/src/gone.rs": 1})[0])
+
+    def test_a_constant_of_the_same_file_names_its_table(self):
+        # Arrange, act and assert: only a table outside the core ones needs no review.
+        for table, errors in [("core_blob_uploads", 0), ("tasks", 1)]:
+            with self.subTest(table=table):
+                self.file.write_text(
+                    f'const TABLE: &str = "{table}";\nfn write() {{ Query::update().table(Alias::new(TABLE)); }}'
+                )
+                self.assertEqual(len(static_checks.runtime_table_errors(self.root, {})), errors)
 
     def test_repository_has_no_baseline_file(self):
         self.assertFalse((ROOT / "scripts/lock_order_baseline.txt").exists())

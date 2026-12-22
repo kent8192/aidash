@@ -1981,6 +1981,11 @@ RUNTIME_TABLE_DML = re.compile(
     rf"{_DML_TABLE}(?:(?:\w+\s*::\s*)*Alias\s*::\s*new\s*\(\s*)?"
     r"\*?[a-z_]\w*(?:\s*\.\s*\w+(?:\s*\(\s*\))?)*\s*\)"
 )
+# A table named by a constant: `TABLE`, `Alias::new(TABLE)`, `schema::TABLE`.
+CONSTANT_TABLE_DML = re.compile(
+    rf"{_DML_TABLE}(?:(?:\w+\s*::\s*)*Alias\s*::\s*new\s*\(\s*)?\*?((?:\w+\s*::\s*)*[A-Z][A-Z0-9_]*)\s*\)"
+)
+STRING_CONSTANT = re.compile(r"""\bconst\s+([A-Z][A-Z0-9_]*)\s*:\s*&(?:'static\s+)?str\s*=\s*"(\w+)"\s*;""")
 # Reviewed statements whose table is a run-time value: path -> count. None of
 # them can name a core table, except in the purges and the Node copy. The purges
 # run theirs through lock_order::execute_table_dml. The Node copy writes a
@@ -2008,8 +2013,10 @@ RUNTIME_TABLE_ALLOWLIST = {
     "server/src/apps/identity/services/node_purge/rows.rs": 1,
     "server/src/apps/identity/services/node_purge.rs": 1,
     "server/src/apps/knowledge/repositories/deletion_marks.rs": 3,
+    "server/src/apps/knowledge/repositories/paid/admission.rs": 2,
     "server/src/apps/marketplace/repositories/storage.rs": 2,
     "server/src/apps/registry/services/keyless_provider_backfill.rs": 2,
+    "server/src/apps/uploads/maintenance.rs": 1,
     "server/src/apps/uploads/repository.rs": 2,
     "server/src/apps/workspaces/services/thread_backfill.rs": 1,
     "server/src/database/leased_settlement/harness.rs": 3,
@@ -2022,6 +2029,21 @@ def is_test_source(path):
     return "tests" in parts.parts or parts.stem == "tests" or parts.stem.endswith("_tests")
 
 
+def runtime_table_sites(clean):
+    """Statements whose table only a reader can tell. A constant of the same file that names a table
+    outside the core ones is as plain as a literal; one that names a core table, or that another
+    file declares, is not."""
+    named = {}
+    for name, table in STRING_CONSTANT.findall(clean):
+        named.setdefault(name, set()).add(table)
+    count = sum(1 for _ in RUNTIME_TABLE_DML.finditer(clean))
+    for match in CONSTANT_TABLE_DML.finditer(clean):
+        tables = named.get(match[1])
+        if not tables or any(re.fullmatch(CORE_TABLES, table) for table in tables):
+            count += 1
+    return count
+
+
 def runtime_table_errors(root, allowlist=None):
     allowed = RUNTIME_TABLE_ALLOWLIST if allowlist is None else allowlist
     errors, seen = [], set()
@@ -2029,7 +2051,7 @@ def runtime_table_errors(root, allowlist=None):
         if is_test_source(path) or path.startswith("server/src/database/lock_order"):
             continue
         clean = strip_rust_comments(file.read_text())
-        count = sum(1 for _ in RUNTIME_TABLE_DML.finditer(clean))
+        count = runtime_table_sites(clean)
         if count:
             seen.add(path)
         if count != allowed.get(path, 0):
