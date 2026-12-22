@@ -1308,17 +1308,29 @@ fn a_proof_ends_with_the_run_that_read_it(#[from(database)] database: DatabaseFu
 	});
 }
 
+/// What happens to a result while its consumer reads it.
+#[derive(Clone, Copy, PartialEq)]
+enum During {
+	Moves,
+	Busy,
+	AccessLost,
+}
+
 /// A result that changes during every read never proves anything, and neither does
-/// one whose Space is busy after every read. A file that is missing or different
-/// then is no failure yet. Somebody decides once the first deadline has passed.
+/// one whose Space is busy or whose consumer lost its access after every read. A
+/// file that is missing or different then is no failure yet. Somebody decides once
+/// the first deadline has passed.
 #[rstest]
-#[case::moved(true, Answer::Same)]
-#[case::busy(false, Answer::Same)]
-#[case::busy_and_missing(false, Answer::Missing)]
-#[case::busy_and_different(false, Answer::Changed)]
+#[case::moved(During::Moves, Answer::Same)]
+#[case::busy(During::Busy, Answer::Same)]
+#[case::busy_and_missing(During::Busy, Answer::Missing)]
+#[case::busy_and_different(During::Busy, Answer::Changed)]
+#[case::denied(During::AccessLost, Answer::Same)]
+#[case::denied_and_missing(During::AccessLost, Answer::Missing)]
+#[case::denied_and_different(During::AccessLost, Answer::Changed)]
 fn changes_during_every_read_keep_the_first_deadline(
 	#[from(database)] database: DatabaseFuture,
-	#[case] moves: bool,
+	#[case] during: During,
 	#[case] answer: Answer,
 ) {
 	on_deep_stack(database, move |database| async move {
@@ -1326,20 +1338,30 @@ fn changes_during_every_read_keep_the_first_deadline(
 		let file = card.drive_file("out/a.txt", b"page a", b"page a").await;
 		card.finish(1, &[file]).await;
 		let reader = scripted(answer);
-		reader.moves.store(moves, Ordering::SeqCst);
-		reader.busy.store(!moves, Ordering::SeqCst);
+		reader
+			.moves
+			.store(during == During::Moves, Ordering::SeqCst);
+		reader.busy.store(during == During::Busy, Ordering::SeqCst);
+		let may_read = during != During::AccessLost;
+		reader.may_read.store(may_read, Ordering::SeqCst);
+		let expected = if may_read {
+			UnverifiableReason::PublicationPending
+		} else {
+			UnverifiableReason::PermissionPending
+		};
 		let start = Utc::now();
 		let mut deadlines = BTreeSet::new();
 		for seconds in [0, 5, 899] {
 			let result = card.step(start + Duration::seconds(seconds), &reader).await;
 			let PilotVerificationStepResult::Unverifiable {
-				reason: UnverifiableReason::PublicationPending,
+				reason,
 				deadline_at,
 				intervention: None,
 			} = result
 			else {
 				panic!("expected an unverifiable check, got {result:?}");
 			};
+			assert_eq!(reason, expected);
 			deadlines.insert(deadline_at.unwrap());
 		}
 		assert_eq!(deadlines.len(), 1);
