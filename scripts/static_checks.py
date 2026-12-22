@@ -2060,6 +2060,87 @@ def check_wait_resolvers(root):
     return errors
 
 
+TENANT_APP_TEMPLATE_REQUIRED_FILES = (
+    "app.json",
+    "server.ts",
+    "lib/html.ts",
+    "lib/htmx.ts",
+    "lib/router.ts",
+    "lib/app_api.ts",
+    "lib/forms.ts",
+    "lib/format.ts",
+    "api/queries.ts",
+    "api/client.ts",
+    "domain/model.ts",
+    "views/components.ts",
+    "views/main.ts",
+    "views/drawers.ts",
+    "routes/index.ts",
+    "routes/views.ts",
+    "routes/actions.ts",
+    "static/index.html",
+    "static/app.js",
+    "static/styles.css",
+    "tests/lib_test.ts",
+    "tests/server_test.ts",
+)
+
+# Pre-template first-wave built-in apps that still use a single-file server.ts.
+# Do not add new apps here; scaffold every new app from apps/template/ via scripts/new-app.sh.
+LEGACY_MONOLITH_TENANT_APPS = frozenset({"collection-view", "reports"})
+MAX_TENANT_APP_SERVER_LINES = 400
+
+
+def check_tenant_apps(root):
+    errors = []
+    template_dir = root / "apps" / "template"
+    if not template_dir.is_dir():
+        errors.append("apps/template: missing Tenant App template directory")
+    else:
+        for rel in TENANT_APP_TEMPLATE_REQUIRED_FILES:
+            if not (template_dir / rel).is_file():
+                errors.append(f"apps/template/{rel}: missing required template file")
+
+    app_dirs = []
+    if template_dir.is_dir():
+        app_dirs.append(("template", template_dir))
+    builtin_root = root / "apps" / "builtin"
+    if builtin_root.is_dir():
+        for entry in sorted(builtin_root.iterdir()):
+            if entry.is_dir() and (entry / "app.json").is_file():
+                app_dirs.append((entry.name, entry))
+
+    for slug, app_dir in app_dirs:
+        rel_dir = app_dir.relative_to(root).as_posix()
+        for path in sorted(app_dir.rglob("*")):
+            if path.is_file() and path.suffix.lower() in {".graphql", ".gql", ".graphqls"}:
+                errors.append(
+                    f"{path.relative_to(root).as_posix()}: GraphQL files are forbidden in Tenant App packages"
+                )
+        if slug in LEGACY_MONOLITH_TENANT_APPS:
+            continue
+        server_path = app_dir / "server.ts"
+        if not server_path.is_file():
+            errors.append(f"{rel_dir}/server.ts: missing entrypoint")
+        else:
+            line_count = len(server_path.read_text(encoding="utf-8").splitlines())
+            if line_count > MAX_TENANT_APP_SERVER_LINES:
+                errors.append(
+                    f"{rel_dir}/server.ts: {line_count} lines exceeds limit {MAX_TENANT_APP_SERVER_LINES}; split routes/views/api/lib following apps/template/"
+                )
+        for required_subdir in ("lib", "views", "routes", "static"):
+            if not (app_dir / required_subdir).is_dir():
+                errors.append(
+                    f"{rel_dir}/{required_subdir}: missing required modular directory (scaffold from apps/template/ via scripts/new-app.sh)"
+                )
+        for required_util in ("lib/html.ts", "lib/router.ts"):
+            if not (app_dir / required_util).is_file():
+                errors.append(
+                    f"{rel_dir}/{required_util}: missing required template utility (use auto-escaping html and URLPattern Router)"
+                )
+    return errors
+
+
 CHECKS = {
     "interventions": check_interventions,
     "wait-resolvers": check_wait_resolvers,
@@ -2093,6 +2174,7 @@ CHECKS = {
     "route-middleware": check_route_middleware,
     "clippy-alignment": check_clippy_alignment,
     "markers": check_markers,
+    "tenant-apps": check_tenant_apps,
 }
 
 
