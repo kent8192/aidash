@@ -781,13 +781,9 @@ impl MarketplaceManagement {
 							}
 						})
 						.collect::<Vec<_>>();
-					let facts: Vec<Fact> = tenant_secret_readiness::facts(
-						&f.store,
-						&identity.tenant,
-						can_manage,
-						targets,
-					)
-					.await?;
+					let facts: Vec<Fact> =
+						tenant_secret_readiness::facts(&f.store, access, can_manage, targets)
+							.await?;
 					Ok(facts)
 				})
 				.await

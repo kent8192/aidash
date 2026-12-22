@@ -229,6 +229,25 @@ impl Scope for NativeScope {
 	}
 }
 
+/// The active shared Tenant Secrets of `tenant`, read inside the caller's
+/// transaction. A pending or deleted name is not usable, so it is left out.
+pub(crate) async fn active_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+) -> Result<Vec<aidash_application::tenant_secrets::Metadata>> {
+	Record::objects()
+		.filter(Record::field_tenant().eq(tenant))
+		.filter(Record::field_owner().is_null())
+		.filter(Record::field_state().eq("active"))
+		.order_by(&["name"])
+		.all_with_executor(tx)
+		.await
+		.map_err(failed)?
+		.into_iter()
+		.map(|row| contract(row).map(Into::into))
+		.collect()
+}
+
 /// The hosts of the active Tenant Secret `name` of `tenant`, read inside the
 /// caller's transaction so definition admission sees what the Tenant sees.
 pub(crate) async fn active_hosts_in<E: reinhardt::db::orm::OrmExecutor>(

@@ -206,7 +206,7 @@ impl Step {
 			mount_with_capacity_release(
 				outside,
 				guard,
-				&self.federation.store,
+				&self.federation,
 				self.run.task_id,
 				tenant,
 				true,
@@ -224,7 +224,7 @@ impl Step {
 			mount_with_capacity_release(
 				outside,
 				guard,
-				&self.federation.store,
+				&self.federation,
 				self.run.task_id,
 				tenant,
 				false,
@@ -239,13 +239,16 @@ impl Step {
 async fn mount_with_capacity_release(
 	outside: &mut aidash_application::OutsideTx,
 	guard: &Guard,
-	store: &Store,
+	federation: &Federation,
 	task_id: Uuid,
 	tenant: &str,
 	first: bool,
 ) -> Result<()> {
 	use aidash_application::ports::capabilities::execution_pod::ExecutionPodErrorCode;
-	match guard.mount_task_layer(outside, store, tenant, first).await {
+	match guard
+		.mount_task_layer(outside, federation, tenant, first)
+		.await
+	{
 		Ok(()) => Ok(()),
 		Err(error)
 			if matches!(
@@ -258,12 +261,14 @@ async fn mount_with_capacity_release(
 							| ExecutionPodErrorCode::StartupTimeout
 					)
 			) && super::task_pods::wait_release::release_for_task_outage(
-				store, tenant, task_id,
+				&federation.store,
+				tenant,
+				task_id,
 			)
 			.await? =>
 		{
 			guard
-				.mount_task_layer(outside, store, tenant, first)
+				.mount_task_layer(outside, federation, tenant, first)
 				.await
 				.map_err(Into::into)
 		}

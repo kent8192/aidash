@@ -116,13 +116,42 @@ impl RunSemanticScope for Scope<'_> {
 		outside: &mut aidash_application::OutsideTx,
 		entries: &[(Uuid, i64)],
 	) -> Result<()> {
-		crate::apps::knowledge::repositories::run_context::record_dependencies(
-			outside,
+		use crate::apps::knowledge::repositories::run_context;
+		if entries.is_empty() {
+			return Ok(());
+		}
+		if !self.access.is_active() {
+			return run_context::record_dependencies(
+				outside,
+				self.store,
+				&self.access.tenancy()?,
+				self.run.id,
+				entries,
+			)
+			.await;
+		}
+		// The step already holds a transaction, so the journal goes into that one
+		// instead of a second connection beside it (ADR 0219). Its commit has to
+		// come before the model reads the entries, so the authority starts over.
+		let journaled: NativeResult<()> = async {
+			let access = self.access.active_mut()?;
+			run_context::journal(access.tx.native_mut(), self.run.id, entries).await
+		}
+		.await;
+		let journaled = match journaled {
+			Ok(()) => self.access.release().await.map(|_| ()),
+			Err(error) => {
+				self.access.discard().await;
+				Err(error)
+			}
+		};
+		crate::apps::identity::services::execution::restore_outer(
+			&mut self.access,
 			self.store,
-			&self.access.tenancy()?,
-			self.run.id,
-			entries,
+			self.run,
+			journaled,
 		)
 		.await
+		.map_err(Into::into)
 	}
 }

@@ -4162,14 +4162,18 @@ impl Guard {
 			agent: entry.agent,
 		})
 	}
+	/// Place the Task's layer. Starting its Pod can take minutes, so the step's
+	/// authority transaction ends first, and the step resumes with a fresh check
+	/// on every outcome (ADR 0219).
 	pub(crate) async fn mount_task_layer(
 		&self,
 		outside: &mut aidash_application::OutsideTx,
-		store: &Store,
+		f: &Federation,
 		tenant: &str,
 		first: bool,
 	) -> Result<()> {
 		use crate::apps::execution::repositories::{operations::pods, task_pods::stint};
+		let store = &f.store;
 		if !stint::needs_mount(
 			store,
 			tenant,
@@ -4189,15 +4193,19 @@ impl Guard {
 		.await?
 		.ok_or(Error::Forbidden)?;
 		let fence = pod.runtime.execution_fence().ok_or(Error::Forbidden)?;
-		aidash_application::capabilities::pod::try_ensure_staged(
+		self.release().await?;
+		let mounted = match aidash_application::capabilities::pod::try_ensure_staged(
 			outside,
 			&*pod.runtime,
 			&pod.settings,
 		)
 		.await
-		.map_err(Error::from)?;
-		stint::mounted(store, tenant, fence).await?;
-		Ok(())
+		{
+			Ok(_) => stint::mounted(store, tenant, fence).await,
+			Err(error) => Err(error.into()),
+		};
+		self.resume(f).await?;
+		mounted
 	}
 	pub async fn release(&self) -> Result<()> {
 		let mut slot = self.access.write().await;
