@@ -2021,7 +2021,9 @@ async fn deliver_queue_part(
 		Some((message.id, key.clone()))
 	};
 	let task = member.task;
-	if pending.is_none() {
+	// A seat without a Run gets the message when it starts. No later message carries
+	// the work that this notice names, so it is bound now and the ledger proves it.
+	if pending.is_none() || !notice.pieces.is_empty() {
 		work_queues::deliveries::bind_member(
 			&mut state.runtime,
 			&who,

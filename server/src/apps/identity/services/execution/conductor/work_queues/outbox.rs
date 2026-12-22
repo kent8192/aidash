@@ -2682,14 +2682,18 @@ mod tests {
 					.insert(second, Delivery::new("collector".into(), None));
 			})
 			.unwrap();
-		let mut held = Work::default();
-		for (id, author) in [(first, first_author), (second, second_author)] {
-			let mut output = Work::default();
-			output.handoff_to(&doc, "collector", "page 1 done");
-			output.record_author(1, author);
-			output.label_results(|_, _| id);
-			held.stage_outputs(output);
-		}
+		let results = |ids: [Uuid; 2]| {
+			let mut held = Work::default();
+			for (id, author) in ids.into_iter().zip([first_author, second_author]) {
+				let mut output = Work::default();
+				output.handoff_to(&doc, "collector", "page 1 done");
+				output.record_author(1, author);
+				output.label_results(|_, _| id);
+				held.stage_outputs(output);
+			}
+			held
+		};
+		let held = results([first, second]);
 		let notices = saved.runtime.work.absorb(&doc, held);
 		assert_eq!(notices.len(), 1);
 		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
@@ -2740,6 +2744,42 @@ mod tests {
 				})
 				.unwrap();
 			assert_eq!(missing, Some((lost, Some(lost_message))));
+		}
+
+		// A seat that has no Run yet gets both messages when it starts.
+		let later = [Uuid::new_v4(), Uuid::new_v4()];
+		saved
+			.runtime
+			.queues
+			.get_mut("pages")
+			.unwrap()
+			.update_progress("p1", |prog| {
+				for id in later {
+					prog.deliveries
+						.insert(id, Delivery::new("collector".into(), None));
+				}
+			})
+			.unwrap();
+		saved.runtime.members.get_mut("collector").unwrap().run = None;
+		let held = results(later);
+		let notice = saved.runtime.work.absorb(&doc, held).remove(0);
+		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+		let key = format!("{TEAM_NOTICE_PREFIX}release:0");
+		teams::deliver_queue_notice(&fx.store, &mut tx, &mut saved, notice, key, None)
+			.await
+			.unwrap();
+		tx.rollback().await.unwrap();
+		let deliveries = &saved.runtime.queues["pages"].executions["p1"].deliveries;
+		let pending = &saved.runtime.members["collector"].pending;
+		assert_eq!(pending.len(), 2);
+		for (id, (message, _)) in later.iter().zip(pending) {
+			assert_eq!(
+				deliveries[id].destination,
+				Destination::Member {
+					task,
+					message: *message
+				}
+			);
 		}
 	}
 
