@@ -3,6 +3,7 @@ use crate::Result;
 use aidash_domain::{memory::*, registry::EntityRef};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 pub mod objects;
@@ -19,7 +20,12 @@ pub trait MemoryRecovery: Send + Sync {
 		None
 	}
 	fn require_serving(&self) -> Result<()>;
-	fn withdrawals(&self, source: Uuid) -> Result<Vec<documents::SourceRevocationKind>>;
+	/// The withdrawals of each of these sources, in their order, from one read of
+	/// the ledger. A source without any has an empty list.
+	fn withdrawals(
+		&self,
+		sources: &BTreeSet<Uuid>,
+	) -> Result<BTreeMap<Uuid, Vec<documents::SourceRevocationKind>>>;
 	async fn withdraw(
 		&self,
 		source: Uuid,

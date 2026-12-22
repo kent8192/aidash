@@ -2,14 +2,17 @@
 use super::native_memory::definition;
 use crate::apps::execution::repositories::model_calls;
 use crate::apps::identity::repositories::budgets;
-use crate::apps::knowledge::repositories::{access::Lease, native_memory::bank_id};
+use crate::apps::knowledge::repositories::{
+	access::Lease, memory_documents::phase2::Audience, memory_lookup::Authority,
+	native_memory::bank_id,
+};
 use crate::{Error, Result, database::native, registry::Entry, store::Store};
 use aidash_application::{
 	ports::{EmbeddingProvider, memory::*},
 	provider_access::MaintenancePurpose,
 };
 use aidash_domain::{
-	memory::*,
+	memory::{synthesis::Sources, *},
 	model::ModelConfig,
 	provider::{InputFormat, ModelContext, ModelRequest, cache::MemoryRole},
 	registry::EntityRef,
@@ -25,7 +28,10 @@ use reinhardt::query::{
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{
+	Arc, Mutex, MutexGuard, PoisonError,
+	atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 use uuid::Uuid;
 mod cache;
 mod origins;
@@ -60,6 +66,19 @@ pub(crate) struct Models {
 	ordinal: AtomicUsize,
 	refreshed_observation_sources: bool,
 	thread_index_fallback: AtomicBool,
+	/// The slices of one Closing Extraction share this.
+	hints: Arc<Mutex<HintUse>>,
+}
+/// What the topic hints of a job rest on. A hint is text from other sources, so
+/// an answer that saw one is usable only while those sources are.
+#[derive(Default)]
+struct HintUse {
+	/// Set once a job offered hints, even if there were none.
+	audience: Option<Audience>,
+	/// Sources of the hints in the requests of this attempt.
+	offered: Sources,
+	/// Sources of the hints behind every answer this attempt has used so far.
+	seen: Sources,
 }
 pub(crate) struct Reservation {
 	id: Uuid,
@@ -644,7 +663,22 @@ impl Models {
 			ordinal: AtomicUsize::new(0),
 			refreshed_observation_sources: false,
 			thread_index_fallback: AtomicBool::new(false),
+			hints: Default::default(),
 		})
+	}
+	fn hint_use(&self) -> MutexGuard<'_, HintUse> {
+		self.hints.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+	/// Name the sources of the topic hints that the next requests contain.
+	pub(crate) fn offer_hints(&self, audience: Audience, sources: Sources) {
+		let mut hints = self.hint_use();
+		hints.audience = Some(audience);
+		hints.offered = sources;
+	}
+	/// Whose reading rights the used answers depend on, and for which sources.
+	pub(crate) fn hints_seen(&self) -> Option<(Audience, Sources)> {
+		let hints = self.hint_use();
+		Some((hints.audience.clone()?, hints.seen.clone()))
 	}
 	async fn require_origin_live(
 		&self,
@@ -989,14 +1023,37 @@ impl Models {
 			}
 		}
 		let now = Utc::now();
+		let (audience, shown) = {
+			let hints = self.hint_use();
+			(hints.audience.clone(), &hints.seen | &hints.offered)
+		};
 		let mut prior_attempts = Vec::new();
 		let mut cached = None;
+		let mut withdrawn_answers = Vec::new();
 		for attempt in &attempts {
-			let matches_request = step.same_request(
-				self.refreshed_observation_sources,
-				&attempt.try_get::<String>("digest")?,
-				&digest,
-			)?;
+			let saw: Vec<documents::ProvenanceRef> = attempt
+				.try_get::<Option<Value>>("hint_sources")?
+				.map(serde_json::from_value)
+				.transpose()?
+				.unwrap_or_default();
+			// A withdrawn hint was part of this request, and its answer may
+			// repeat it. A mere index update leaves the sources in place and
+			// keeps the answer. Later calls of the operation built on this one
+			// and name the same sources, so they are set aside with it.
+			let withdrawn = match &audience {
+				Some(audience) if !saw.is_empty() => {
+					let authority =
+						Authority::load(&mut tx, &self.bank.tenant, &saw, false).await?;
+					!audience.may_read(&authority, &saw)
+				}
+				_ => false,
+			};
+			let matches_request = !withdrawn
+				&& step.same_request(
+					self.refreshed_observation_sources,
+					&attempt.try_get::<String>("digest")?,
+					&digest,
+				)?;
 			let state = attempt.try_get::<String>("state")?;
 			if state == "purged"
 				|| op.try_get::<chrono::DateTime<Utc>>("created_at")?
@@ -1016,16 +1073,20 @@ impl Models {
 					crate::semantic::remote::Failure::Pending,
 				));
 			}
+			if withdrawn && state == "complete" {
+				withdrawn_answers.push(attempt.try_get::<Uuid>("id")?);
+			}
 			if matches_request {
 				// Only the same request can reopen its logical model call or reuse its answer.
 				prior_attempts.push(attempt.try_get("id")?);
 				if state == "complete" && cached.is_none() {
-					cached = Some(attempt.try_get::<Value>("output")?);
+					cached = Some((attempt.try_get::<Value>("output")?, saw));
 				}
 			}
 		}
-		if let Some(output) = cached {
+		if let Some((output, saw)) = cached {
 			tx.commit().await?;
+			self.hint_use().seen.extend(saw);
 			return Ok(Prepared::Cached(serde_json::from_value(output)?));
 		}
 		// Without a matching answer, the operation's own retry
@@ -1034,13 +1095,16 @@ impl Models {
 		// attempts count, so an authorized manual retry gets a fresh ledger
 		// (#291, ADR 0057). A caller still in an older cycle also counts the
 		// newer ones, so it can never reopen a spent ledger.
-		let charged = attempts
-			.iter()
-			.map(|attempt| attempt.try_get::<i32>("cycle"))
-			.collect::<std::result::Result<Vec<_>, _>>()?
-			.into_iter()
-			.filter(|cycle| *cycle >= self.cycle)
-			.count();
+		// An answer lost to a withdrawal is no outage. The operation's call
+		// limit below still counts it.
+		let mut charged = 0;
+		for attempt in &attempts {
+			if attempt.try_get::<i32>("cycle")? >= self.cycle
+				&& !withdrawn_answers.contains(&attempt.try_get("id")?)
+			{
+				charged += 1;
+			}
+		}
 		if charged >= self.policy.bounds.max_retries {
 			return Err(Error::RemoteSemantic(
 				crate::semantic::remote::Failure::RetriesExhausted,
@@ -1074,6 +1138,7 @@ impl Models {
 						"id",
 						"operation_id",
 						"source_run_ids",
+						"hint_sources",
 						"ordinal",
 						"thread_index_fallback",
 						"cycle",
@@ -1091,6 +1156,7 @@ impl Models {
 						.expr(Expr::value(id))
 						.expr(Expr::value(self.operation))
 						.expr(Expr::value(source_run_ids))
+						.expr(Expr::value(json!(shown)))
 						.expr(Expr::value(ordinal))
 						// The first attempt fixes the decision for this ordinal.
 						.expr(Expr::value(thread_index_fallback && last.is_none()))
@@ -1112,6 +1178,7 @@ impl Models {
 		.execute(&mut *tx)
 		.await?;
 		tx.commit().await?;
+		self.hint_use().seen.extend(shown);
 		Ok(Prepared::Reserved(Reservation { id, prior_attempts }))
 	}
 	pub async fn settle<T: Serialize>(
@@ -1240,7 +1307,7 @@ impl Models {
 	pub(crate) async fn slice(&self, lease: &mut Lease<'_>, index: usize) -> Result<Self> {
 		let operation =
 			super::native_memory::request_id(self.operation, &format!("slice:{index}"))?;
-		Self::resolve_managed(
+		let mut slice = Self::resolve_managed(
 			&self.store,
 			lease,
 			self.provider.clone(),
@@ -1250,7 +1317,9 @@ impl Models {
 			self.digest.clone(),
 			self.managed_duty.clone().ok_or(Error::Forbidden)?,
 		)
-		.await
+		.await?;
+		slice.hints = self.hints.clone();
+		Ok(slice)
 	}
 	pub(crate) fn shadow_units(&self) -> bool {
 		self.managed_duty

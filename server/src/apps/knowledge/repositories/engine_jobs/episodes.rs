@@ -1,10 +1,12 @@
 //! Phase 1 receipts and publication share the worker's fenced transaction.
-use super::super::memory_documents::{Address, Audit, phase2, version};
+use super::super::memory_documents::{Address, Audit, version};
 use super::*;
 use crate::apps::knowledge::models::memory_documents::{MemoryDocument, MemoryDocumentVersion};
+use crate::semantic::services::memory_models::Models;
 use aidash_domain::memory::{
 	documents::{DocumentKind, DocumentPath, MemoryScope, PersonalOwner, ProvenanceRef},
 	dreaming::{Episode, Origin, Rationale, destination},
+	synthesis::Sources,
 };
 use reinhardt::{core::exception::Error as FrameworkError, db::orm::Model};
 use serde_json::{Value, json};
@@ -258,6 +260,98 @@ impl Source {
 		Ok(self.open(lease).await?.is_some())
 	}
 
+	/// The sources of the published document: this one, and whatever its Run had
+	/// read from memory.
+	async fn inherited(&self, lease: &mut Lease<'_>, bank: &Bank) -> Result<Sources> {
+		let mut refs = if let Some(run) = self.origin.origin_run_id {
+			phase2::delivered(lease.tx(), &bank.tenant, run, &self.origin.scope).await?
+		} else {
+			Sources::new()
+		};
+		refs.insert(ProvenanceRef {
+			source_id: self.id,
+			source_revision: self.revision,
+			grant_id: None,
+		});
+		Ok(refs)
+	}
+
+	/// Refuse the answer at hand if it saw a hint withdrawn since, like
+	/// [`require_hints`], and name the stored parts whose answers did. All of
+	/// these sources and `refs` are locked at once, because taking them in more
+	/// than one step could deadlock with a deletion that withdraws several.
+	async fn check_hints(
+		&self,
+		lease: &mut Lease<'_>,
+		models: &Models,
+		refs: &Sources,
+		parts: &BTreeMap<usize, Sources>,
+	) -> Result<Vec<usize>> {
+		let subjects = lease.access().ok_or(Error::Forbidden)?.subjects.clone();
+		let audience = phase2::Audience::new(&self.origin.scope, &subjects);
+		let seen: Vec<_> = models
+			.hints_seen()
+			.map(|(_, seen)| seen.into_iter().collect())
+			.unwrap_or_default();
+		let all: Sources = parts
+			.values()
+			.flatten()
+			.chain(refs)
+			.chain(&seen)
+			.copied()
+			.collect();
+		let all: Vec<_> = all.into_iter().collect();
+		let authority = Authority::load(lease.tx(), &models.bank.tenant, &all, true).await?;
+		if !audience.may_read(&authority, &seen) {
+			return Err(Error::Conflict(CHANGED_DURING_CALL.into()));
+		}
+		Ok(parts
+			.iter()
+			.filter(|(_, seen)| {
+				let seen: Vec<_> = seen.iter().copied().collect();
+				!audience.may_read(&authority, &seen)
+			})
+			.map(|(part, _)| *part)
+			.collect())
+	}
+
+	/// Let the finished job of one part of this source run again.
+	async fn repeat(&self, lease: &mut Lease<'_>, bank: &Bank, part: usize) -> Result<()> {
+		let jobs = native::query(
+			&Query::select()
+				.columns(["id", "input"])
+				.from("memory_engine_jobs")
+				.and_where(Expr::col("tenant").eq(bank.tenant.as_str()))
+				.and_where(Expr::col("state").eq("complete"))
+				.and_where(Expr::cust_with_values(
+					"input @> ?",
+					[Expr::value(json!({"episode":{"id":self.id}}))],
+				))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut **lease.tx())
+		.await?;
+		for row in jobs {
+			let input: Input = row.try_get("input")?;
+			if !matches!(input, Input::VersionedSource { part: of, .. } if of == part) {
+				continue;
+			}
+			native::query(
+				&Query::update()
+					.table("memory_engine_jobs")
+					.value("state", "pending")
+					.value("attempts", 0)
+					.value("next_attempt", Utc::now())
+					.value("updated_at", Utc::now())
+					.and_where(Expr::col("id").eq(Expr::value(row.try_get::<Uuid>("id")?)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut **lease.tx())
+			.await?;
+		}
+		Ok(())
+	}
+
 	pub async fn open(&self, lease: &mut Lease<'_>) -> Result<Option<Value>> {
 		let meta: Option<Value> = native::query_scalar(
 			&Query::select()
@@ -283,38 +377,73 @@ impl Source {
 		Ok(meta)
 	}
 
+	/// Store the answer for one of `total` parts, and the document once every part
+	/// has one.
 	pub async fn publish(
 		&self,
 		lease: &mut Lease<'_>,
-		bank: &Bank,
+		models: &Models,
 		mut episode: Episode,
-		part: usize,
-		total: usize,
+		(part, total): (usize, usize),
 		rationale: &Rationale,
 	) -> Result<()> {
+		fn stored<T: Default + serde::de::DeserializeOwned>(value: &Value) -> Result<T> {
+			if value.is_null() {
+				return Ok(T::default());
+			}
+			Ok(serde_json::from_value(value.clone())?)
+		}
+		let bank = &models.bank;
 		let mut meta = self.open(lease).await?.ok_or(Error::Forbidden)?;
-		if total > 1 {
-			let mut prior: BTreeMap<usize, (Vec<Content>, bool)> = if meta["parts"].is_null() {
-				BTreeMap::new()
-			} else {
-				serde_json::from_value(meta["parts"].clone())?
-			};
+		let mut refs = Sources::new();
+		if total == 1 {
+			if episode.status() == "complete" {
+				refs = self.inherited(lease, bank).await?;
+			}
+			self.check_hints(lease, models, &refs, &BTreeMap::new())
+				.await?;
+		} else {
+			let mut prior: BTreeMap<usize, (Vec<Content>, bool)> = stored(&meta["parts"])?;
 			let mut prior_meta: BTreeMap<usize, (Option<String>, Option<String>, Option<String>)> =
-				if meta["part_meta"].is_null() {
-					BTreeMap::new()
-				} else {
-					serde_json::from_value(meta["part_meta"].clone())?
-				};
+				stored(&meta["part_meta"])?;
+			// The hints that the answer for each stored part had seen.
+			let mut prior_hints: BTreeMap<usize, Sources> = stored(&meta["part_hints"])?;
+			prior_hints.remove(&part);
 			prior.insert(part, (episode.facts, episode.incomplete));
 			prior_meta.insert(part, (episode.topic_slug, episode.title, episode.summary));
+			let finishes = prior.len() == total;
+			if finishes
+				&& prior.values().all(|(_, incomplete)| !incomplete)
+				&& prior.values().any(|(facts, _)| !facts.is_empty())
+			{
+				refs = self.inherited(lease, bank).await?;
+			}
+			let checked = if finishes {
+				&prior_hints
+			} else {
+				&BTreeMap::new()
+			};
+			// A part that was stored earlier can rest on a hint withdrawn since.
+			// Nothing of it may be published, so its job has to answer again.
+			for stale in self.check_hints(lease, models, &refs, checked).await? {
+				prior.remove(&stale);
+				prior_meta.remove(&stale);
+				prior_hints.remove(&stale);
+				self.repeat(lease, bank, stale).await?;
+			}
 			episode = Episode::default();
 			if prior.len() < total {
+				if let Some((_, seen)) = models.hints_seen() {
+					prior_hints.insert(part, seen);
+				}
 				meta["parts"] = json!(prior);
 				meta["part_meta"] = json!(prior_meta);
+				meta["part_hints"] = json!(prior_hints);
 				episode.incomplete = true;
 			} else {
-				meta.as_object_mut().unwrap().remove("parts");
-				meta.as_object_mut().unwrap().remove("part_meta");
+				for key in ["parts", "part_meta", "part_hints"] {
+					meta.as_object_mut().unwrap().remove(key);
+				}
 				for (idx, (facts, partial)) in prior {
 					episode.merge(facts, partial);
 					if let Some((slug, title, summary)) = prior_meta.remove(&idx) {
@@ -372,16 +501,6 @@ impl Source {
 					idempotency_key: &self.id.to_string(),
 				},
 			);
-			let mut refs = if let Some(run) = self.origin.origin_run_id {
-				phase2::delivered(lease.tx(), &bank.tenant, run, &self.origin.scope).await?
-			} else {
-				Default::default()
-			};
-			refs.insert(ProvenanceRef {
-				source_id: self.id,
-				source_revision: self.revision,
-				grant_id: None,
-			});
 			let subject = lease
 				.access()
 				.ok_or(Error::Forbidden)?

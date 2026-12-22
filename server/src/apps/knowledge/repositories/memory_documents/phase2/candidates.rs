@@ -81,8 +81,15 @@ pub(super) async fn tenant_shareable(
 	if doc.revoked
 		|| !matches!(doc.scope_kind.as_str(), "node" | "tenant")
 		|| value_restricted(&doc.metadata.0)
-		|| refs.is_empty()
 	{
+		return Ok(false);
+	}
+	sources_shareable(tx, tenant, refs).await
+}
+
+/// Whether a Tenant may use text that rests on exactly these sources.
+pub(super) async fn sources_shareable(tx: &mut Tx, tenant: &str, refs: &Sources) -> Result<bool> {
+	if refs.is_empty() {
 		return Ok(false);
 	}
 	if !admit(tx, tenant, refs, None, false).await? {

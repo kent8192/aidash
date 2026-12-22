@@ -69,6 +69,7 @@ pub(crate) async fn histories(
 	{
 		stored.entry(fence.source_id).or_default().push(fence);
 	}
+	let external = recovery.withdrawals(&epochs.keys().copied().collect())?;
 	for (id, epoch) in epochs {
 		let fences = stored.remove(id).unwrap_or_default();
 		let complete = fences.len() as i64 == *epoch
@@ -77,7 +78,7 @@ pub(crate) async fn histories(
 				.all(|(n, f): (i64, _)| f.fence_epoch == n);
 		if let Ok(kinds) = fences.iter().map(kind).collect::<Result<Vec<_>>>()
 			&& complete
-			&& kinds == recovery.withdrawals(*id)?
+			&& external.get(id) == Some(&kinds)
 		{
 			intact.insert(*id, kinds);
 		}
@@ -91,53 +92,63 @@ pub(crate) async fn admit(
 	reader: Option<&str>,
 	lock: bool,
 ) -> Result<bool> {
-	let recovery = tx
-		.pool()
-		.memory_recovery()
-		.ok_or(Error::SemanticUnavailable)?;
-	for r in refs {
-		let mut q = Query::select();
-		q.column("fence_epoch")
-			.from("memory_sources")
-			.and_where(Expr::col("tenant").eq(tenant))
-			.and_where(Expr::col("id").eq(Expr::value(r.source_id)))
-			.and_where(Expr::col("source_revision").eq(r.source_revision))
-			.and_where(Expr::col("do_not_relearn").eq(false))
-			.and_where(Expr::col("status").ne("revoked"));
-		if lock {
-			q.lock(LockType::Share);
-		}
-		let Some(epoch) = native::query_scalar::<i64>(&q.to_string(PostgresQueryBuilder))
-			.scalar_optional(&mut **tx)
-			.await?
-		else {
-			return Ok(false);
-		};
-		let logged = history(tx, tenant, r.source_id).await?;
-		let external = recovery.withdrawals(r.source_id)?;
-		if epoch != logged.len() as i64
-			|| logged != external
-			|| logged.iter().any(|k| denies(k, r, reader))
-		{
-			return Ok(false);
-		}
-		if let Some(id) = r.grant_id {
-			let grants = Grant::objects()
-				.filter(Grant::field_tenant().eq(tenant))
-				.filter(Grant::field_id().eq(id))
-				.all_with_executor(&mut **tx)
-				.await
-				.map_err(FrameworkError::from)?;
-			if !grants.iter().any(|g| {
-				g.revoked_at.is_none()
-					&& g.source_id == r.source_id
-					&& g.source_revision == r.source_revision
-			}) {
-				return Ok(false);
-			}
-		}
+	if tx.pool().memory_recovery().is_none() {
+		return Err(Error::SemanticUnavailable);
 	}
-	Ok(true)
+	if refs.is_empty() {
+		return Ok(true);
+	}
+	let mut q = Query::select();
+	q.columns(["id", "source_revision", "fence_epoch"])
+		.from("memory_sources")
+		.and_where(Expr::col("tenant").eq(tenant))
+		.and_where(Expr::col("id").is_in(refs.iter().map(|r| Expr::value(r.source_id))))
+		.and_where(Expr::col("do_not_relearn").eq(false))
+		.and_where(Expr::col("status").ne("revoked"))
+		.order_by("id", Order::Asc);
+	if lock {
+		q.lock(LockType::Share);
+	}
+	let mut revisions = BTreeMap::<Uuid, i64>::new();
+	let mut epochs = BTreeMap::new();
+	for row in native::query(&q.to_string(PostgresQueryBuilder))
+		.fetch_all(&mut **tx)
+		.await?
+	{
+		let id = row.try_get("id")?;
+		revisions.insert(id, row.try_get("source_revision")?);
+		epochs.insert(id, row.try_get("fence_epoch")?);
+	}
+	// Read the histories only once every source is locked. A withdrawal that
+	// was faster is part of them, and the next one waits.
+	let histories = histories(tx, tenant, &epochs).await?;
+	let ids: Vec<Uuid> = refs.iter().filter_map(|r| r.grant_id).collect();
+	let grants: BTreeMap<Uuid, Grant> = if ids.is_empty() {
+		BTreeMap::new()
+	} else {
+		Grant::objects()
+			.filter(Grant::field_tenant().eq(tenant))
+			.filter(Grant::field_id().is_in(ids))
+			.all_with_executor(&mut **tx)
+			.await
+			.map_err(FrameworkError::from)?
+			.into_iter()
+			.map(|g| (g.id, g))
+			.collect()
+	};
+	Ok(refs.iter().all(|r| {
+		revisions.get(&r.source_id) == Some(&r.source_revision)
+			&& histories
+				.get(&r.source_id)
+				.is_some_and(|kinds| !kinds.iter().any(|k| denies(k, r, reader)))
+			&& r.grant_id.is_none_or(|id| {
+				grants.get(&id).is_some_and(|g| {
+					g.revoked_at.is_none()
+						&& g.source_id == r.source_id
+						&& g.source_revision == r.source_revision
+				})
+			})
+	}))
 }
 
 /// Only the host's delivery record contributes. In particular do not expand
@@ -416,6 +427,22 @@ pub(crate) async fn withdraw(tx: &mut Tx, tenant: &str, id: Uuid, action: Kind) 
 		}
 		let topic = root(&doc);
 		let is_index_notes = doc.doc_kind == "index" && doc.metadata.0["topic"].is_string();
+		// A part also carries the sources of the title and summary it repeats.
+		// The edits on it that do not rest on the withdrawn source have no other
+		// home, so they wait here, each with its own sources, for the rebuild.
+		// A document that was retired earlier has handed its edits on already.
+		let mut edits = vec![];
+		let mut confirmed = BTreeMap::new();
+		if doc.doc_kind == "topic" && (!doc.revoked || doc.metadata.0["rebuild"] == true) {
+			let refs = sources(tx, &doc).await?;
+			edits = stored_edits(&doc, &refs)?;
+			edits.retain(|(_, _, from)| {
+				!from
+					.iter()
+					.any(|r| r.source_id == id && denies(&action, r, fence.subject.as_deref()))
+			});
+			confirmed = confirmed_sections(&doc);
+		}
 		if doc.doc_kind == "index" {
 			indexes.insert(serde_json::to_string(&owner)?, owner);
 		}
@@ -429,6 +456,12 @@ pub(crate) async fn withdraw(tx: &mut Tx, tenant: &str, id: Uuid, action: Kind) 
 		if doc.doc_kind == "topic" || is_index_notes {
 			doc.metadata.0["topic"] = json!(topic);
 			doc.metadata.0["rebuild"] = json!(true);
+		}
+		if doc.doc_kind == "topic" {
+			doc.metadata.0["edits"] = json!(edits);
+			doc.metadata.0["confirmed"] = json!(confirmed);
+			// These are the edits now, whatever the body said.
+			doc.metadata.0["processed"] = json!(doc.revision);
 		}
 		publish::save_locked(tx, &doc).await?;
 	}

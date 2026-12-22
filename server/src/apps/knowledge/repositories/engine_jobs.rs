@@ -1,6 +1,9 @@
 //! Home-owned bounded engine jobs. Claims, attempts and outcomes survive process cuts.
 //! Inputs contain exact evidence identities, never a second copy of memory bodies.
-use super::{access::Lease, native_memory as repository, units};
+use super::{
+	access::Lease, memory_documents::phase2, memory_lookup::Authority, native_memory as repository,
+	units,
+};
 use crate::{
 	Error, Result,
 	apps::knowledge::services::memory_learning::{self, DutyPin, LearningStage},
@@ -1029,14 +1032,37 @@ async fn observation_change(
 	}))
 }
 
-/// Topic hints that the subjects of this job may still read.
+/// Topic hints that the subjects of this job may still read. The models remember
+/// what the hints rest on, for [`require_hints`] and for a later attempt.
 async fn topic_hints(
 	lease: &mut Lease<'_>,
+	models: &crate::semantic::services::memory_models::Models,
 	tenant: &str,
 	target: &aidash_domain::memory::documents::MemoryScope,
 ) -> Result<Vec<aidash_domain::memory::dreaming::TopicHint>> {
 	let subjects = lease.access().ok_or(Error::Forbidden)?.subjects.clone();
-	super::memory_documents::phase2::scope_topic_hints(lease.tx(), tenant, target, &subjects).await
+	let hints = phase2::scope_topic_hints(lease.tx(), tenant, target, &subjects).await?;
+	models.offer_hints(phase2::Audience::new(target, &subjects), hints.sources);
+	Ok(hints.topics)
+}
+
+/// Refuse to write anything from an answer that saw a topic hint whose source was
+/// withdrawn in the meantime. A withdrawal that comes later waits for the caller's
+/// transaction. The next attempt asks the model again, without that hint.
+async fn require_hints(
+	lease: &mut Lease<'_>,
+	models: &crate::semantic::services::memory_models::Models,
+) -> Result<()> {
+	let Some((audience, seen)) = models.hints_seen() else {
+		return Ok(());
+	};
+	let seen: Vec<_> = seen.into_iter().collect();
+	let authority = Authority::load(lease.tx(), &models.bank.tenant, &seen, true).await?;
+	if audience.may_read(&authority, &seen) {
+		Ok(())
+	} else {
+		Err(Error::Conflict(CHANGED_DURING_CALL.into()))
+	}
 }
 
 async fn execute(
@@ -1295,7 +1321,8 @@ async fn execute(
 					}
 					let hints = if let Some(source) = input.checked_episode(scope.lease, bank).await?
 					{
-						topic_hints(scope.lease, &bank.tenant, &source.origin.scope).await?
+						topic_hints(scope.lease, &models, &bank.tenant, &source.origin.scope)
+							.await?
 					} else {
 						Vec::new()
 					};
@@ -1306,7 +1333,13 @@ async fn execute(
 					scope.writing().await?;
 					if let Some(source) = input.checked_episode(scope.lease, bank).await? {
 						source
-							.publish(scope.lease, bank, result, 0, 1, &Default::default())
+							.publish(
+								scope.lease,
+								&models,
+								result,
+								(0, 1),
+								&Default::default(),
+							)
 							.await?;
 					}
 					super::closing_prefixes::discard(&mut **scope.lease.tx(), *run).await?;
@@ -1343,7 +1376,8 @@ async fn execute(
 					let hints = if let Some(episode) =
 						input.checked_episode(scope.lease, bank).await?
 					{
-						topic_hints(scope.lease, &bank.tenant, &episode.origin.scope).await?
+						topic_hints(scope.lease, &models, &bank.tenant, &episode.origin.scope)
+							.await?
 					} else {
 						Vec::new()
 					};
@@ -1377,10 +1411,12 @@ async fn execute(
 						episode
 							.publish(
 								scope.lease,
-								bank,
+								&models,
 								result,
-								*part,
-								partition.as_ref().map_or(1, OffloadVersion::part_count),
+								(
+									*part,
+									partition.as_ref().map_or(1, OffloadVersion::part_count),
+								),
 								&rationale,
 							)
 							.await?;

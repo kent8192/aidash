@@ -283,6 +283,7 @@ pub(super) async fn learn(
 				LockType::Share,
 			)
 			.await?;
+			super::require_hints(scope.lease, scope.models).await?;
 			for (offset, model, result) in results {
 				let episode = &mut episodes[offset];
 				let before = episode.facts.len();

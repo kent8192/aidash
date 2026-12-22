@@ -659,7 +659,8 @@ async fn index_ranks_verified_first_retires_overflow_pages_and_splits_in_place(
 	// 3. `scope_topic_hints` reads up to 200 (slug, title) pairs from INDEX.md.
 	let hints = scope_topic_hints(&mut tx, TENANT, &scope, &["alice".into()])
 		.await
-		.unwrap();
+		.unwrap()
+		.topics;
 	assert_eq!(hints[0].slug, "deploy-rules");
 	assert_eq!(hints[0].title, "Deploy Rules");
 	assert!(hints.iter().any(|h| h.slug == "large-runbook"));
@@ -906,7 +907,8 @@ async fn copied_titles_summaries_and_hints_follow_their_own_sources(
 	assert_eq!(rebuilt.metadata.0["summary"], "all steps");
 	let hints = scope_topic_hints(&mut tx, TENANT, &scope, &["alice".into()])
 		.await
-		.unwrap();
+		.unwrap()
+		.topics;
 	assert_eq!(hints.len(), 1);
 	assert_eq!(hints[0].title, "Runbook");
 
@@ -927,7 +929,140 @@ async fn copied_titles_summaries_and_hints_follow_their_own_sources(
 		scope_topic_hints(&mut tx, TENANT, &scope, &["alice".into()])
 			.await
 			.unwrap()
+			.topics
 			.is_empty()
+	);
+}
+
+/// A manual edit has no other home than the part that shows it. That part also
+/// carries the sources of the title it repeats.
+#[rstest]
+#[case::only_the_title(false)]
+#[case::then_the_edit_before_the_rebuild(true)]
+#[tokio::test]
+async fn an_edit_outlives_the_source_of_a_title_that_was_copied_next_to_it(
+	#[case] both: bool,
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let (pool, tenant) = setup(&db).await;
+	let scope = MemoryScope::Personal(PersonalOwner::Subject("alice".into()));
+	let target = job(scope.clone(), "topics/release.md");
+	let index = job(scope.clone(), INDEX_PATH);
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let edited = source(&mut tx).await.unwrap();
+	let created = Address {
+		tenant: TENANT,
+		scope: &scope,
+		path: &DocumentPath::parse(&target.path).unwrap(),
+	}
+	.create(
+		&mut *tx,
+		DocumentKind::Topic,
+		"Release",
+		&block("checks", "Run checks"),
+		Audit {
+			editor_kind: "agent",
+			reason: "policy",
+			idempotency_key: "create",
+		},
+	)
+	.await
+	.unwrap();
+	record(&mut tx, &created, None, &[edited].into())
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	sweep(&pool).await.unwrap();
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let learned = source(&mut tx).await.unwrap();
+	let mut later = episode(&mut tx, &target, [learned].into(), "Tag after the build")
+		.await
+		.unwrap();
+	later.metadata.0["title"] = json!("Kestrel");
+	Document::objects()
+		.save_with_executor(&mut *tx, &later)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	sweep(&pool).await.unwrap();
+
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let shown = active(&mut tx, &target).await.unwrap();
+	assert_eq!(shown.title, "Kestrel");
+	assert_eq!(
+		sources(&mut tx, &shown).await.unwrap(),
+		[edited, learned].into()
+	);
+	withdraw(&mut tx, TENANT, learned.source_id, Kind::Erasure)
+		.await
+		.unwrap();
+	if both {
+		withdraw(&mut tx, TENANT, edited.source_id, Kind::Erasure)
+			.await
+			.unwrap();
+	}
+	tx.commit().await.unwrap();
+	sweep(&pool).await.unwrap();
+
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let retired = documents(&mut tx, TENANT, vec![shown.id])
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	assert!(retired.metadata.0["edits"].is_null());
+	let listed = active(&mut tx, &index).await.unwrap().body;
+	assert!(!listed.contains("Kestrel"), "{listed}");
+	if both {
+		assert!(active(&mut tx, &target).await.is_err());
+		return;
+	}
+	let rebuilt = active(&mut tx, &target).await.unwrap();
+	assert!(
+		rebuilt.body.contains(&block("checks", "Run checks")),
+		"{}",
+		rebuilt.body
+	);
+	assert!(!rebuilt.body.contains("Tag after the build"));
+	assert_eq!(rebuilt.title, target.path);
+	assert_eq!(sources(&mut tx, &rebuilt).await.unwrap(), [edited].into());
+}
+
+/// One lookup checks hundreds of sources, and many lookups run at once.
+#[rstest]
+#[tokio::test]
+async fn readers_of_the_withdrawal_ledger_do_not_exclude_each_other(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let (pool, tenant) = setup(&db).await;
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let gone = source(&mut tx).await.unwrap().source_id;
+	let kept = source(&mut tx).await.unwrap().source_id;
+	withdraw(&mut tx, TENANT, gone, Kind::Deletion)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	let other = std::fs::File::open(
+		db.recovery_directory
+			.path()
+			.join("phase2")
+			.join("ledger.lock"),
+	)
+	.unwrap();
+	other.lock_shared().unwrap();
+	let ledger = pool.memory_recovery().unwrap();
+	ledger.require_serving().unwrap();
+	let read = tokio::task::spawn_blocking(move || ledger.withdrawals(&[gone, kept].into()));
+	let found = tokio::time::timeout(std::time::Duration::from_secs(10), read)
+		.await
+		.expect("another reader must not hold this one up")
+		.unwrap()
+		.unwrap();
+	assert_eq!(
+		found,
+		BTreeMap::from([(gone, vec![Kind::Deletion]), (kept, vec![])])
 	);
 }
 
@@ -976,6 +1111,7 @@ async fn hints_of_a_shared_index_follow_what_each_subject_may_read(
 		let mut slugs: Vec<_> = scope_topic_hints(&mut tx, TENANT, &MemoryScope::Tenant, &subjects)
 			.await
 			.unwrap()
+			.topics
 			.into_iter()
 			.map(|hint| hint.slug)
 			.collect();

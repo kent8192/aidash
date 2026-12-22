@@ -247,6 +247,11 @@ pub struct MemoryModelAttempt {
 	/// historical unknown; an empty array is work performed outside a Run.
 	#[field(null = true)]
 	pub source_run_ids: Option<Json<Value>>,
+	/// The memory sources behind the topic hints that this call and the earlier
+	/// calls of its operation showed to the model. The answer is not used again
+	/// once one of them was withdrawn. NULL is historical.
+	#[field(null = true)]
+	pub hint_sources: Option<Json<Value>>,
 	/// Provider-reported facts, distinct from the policy tariff and allowance.
 	#[field(null = true)]
 	pub provider_usage: Option<Json<Value>>,

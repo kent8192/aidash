@@ -88,17 +88,48 @@ pub(crate) fn topic(meta: &Value) -> String {
 	format!("topics/{slug}.md")
 }
 
+/// Everyone who has to be able to read a source before its text may reach a
+/// request made for `scope`: the subjects on whose authority the request runs,
+/// and the owner of a personal scope.
+#[derive(Clone)]
+pub(crate) struct Audience {
+	scope: MemoryScope,
+	readers: Vec<String>,
+}
+impl Audience {
+	pub(crate) fn new(scope: &MemoryScope, subjects: &[String]) -> Self {
+		Self {
+			scope: scope.clone(),
+			readers: subjects
+				.iter()
+				.cloned()
+				.chain(subject(scope).map(str::to_owned))
+				.collect(),
+		}
+	}
+	pub(crate) fn may_read(&self, authority: &Authority, refs: &[ProvenanceRef]) -> bool {
+		authority.permits(&self.readers, Some(&self.scope), refs)
+	}
+}
+
+/// Topic hints and the sources of the index rows that they repeat.
+#[derive(Default)]
+pub(crate) struct Hints {
+	pub topics: Vec<TopicHint>,
+	pub sources: Sources,
+}
+
 /// Read up to [`MAX_TOPIC_HINTS`] `(slug, title)` hints from the target scope's
 /// active `INDEX.md` for Phase 1 extraction (ADR 0242). Hints are grouping keys
 /// only and carry no provenance across episodes. They still leave the host in a
-/// model request, so a row counts only while `subjects`, on whose authority the
-/// request runs, and the owner of a personal scope may read all of its sources.
+/// model request, so a row counts only while the [`Audience`] may read all of its
+/// sources, and an answer that saw it counts only as long.
 pub(crate) async fn scope_topic_hints(
 	tx: &mut Tx,
 	tenant: &str,
 	scope: &MemoryScope,
 	subjects: &[String],
-) -> Result<Vec<TopicHint>> {
+) -> Result<Hints> {
 	let job = Job {
 		tenant: tenant.to_owned(),
 		scope: scope.clone(),
@@ -115,7 +146,7 @@ pub(crate) async fn scope_topic_hints(
 		.fetch_optional(&mut **tx)
 		.await?
 	else {
-		return Ok(vec![]);
+		return Ok(Hints::default());
 	};
 	let body: String = row.try_get("body")?;
 	let index = (row.try_get("id")?, row.try_get("revision")?);
@@ -125,19 +156,21 @@ pub(crate) async fn scope_topic_hints(
 		.unwrap_or_default();
 	let refs: Vec<ProvenanceRef> = rows.iter().map(|(_, r)| *r).collect();
 	let authority = Authority::load(tx, tenant, &refs, false).await?;
-	let readers: Vec<String> = subjects
-		.iter()
-		.cloned()
-		.chain(subject(scope).map(str::to_owned))
-		.collect();
+	let audience = Audience::new(scope, subjects);
 	let mut readable = String::new();
+	let mut sources = Sources::new();
 	for entry in parse_index_entries(&body) {
-		if authority.permits(&readers, Some(scope), &entry_provenance(&entry, &rows)) {
+		let refs = entry_provenance(&entry, &rows);
+		if audience.may_read(&authority, &refs) {
 			readable.push_str(&entry.text);
 			readable.push('\n');
+			sources.extend(refs);
 		}
 	}
-	Ok(parse_index_hints(&readable, MAX_TOPIC_HINTS))
+	Ok(Hints {
+		topics: parse_index_hints(&readable, MAX_TOPIC_HINTS),
+		sources,
+	})
 }
 
 /// The amendments that confirm a section of this document, with its ID. Every
@@ -145,6 +178,30 @@ pub(crate) async fn scope_topic_hints(
 /// part or give it a new ID, and two sections can have the same wording.
 pub(crate) fn confirmed_sections(doc: &Document) -> BTreeMap<Uuid, String> {
 	serde_json::from_value(doc.metadata.0["confirmed"].clone()).unwrap_or_default()
+}
+
+/// The edits written by hand that a topic document holds, each with the sources
+/// of its own text. `refs` are the sources of the whole document.
+fn stored_edits(doc: &Document, refs: &Sources) -> Result<Vec<Edit>> {
+	let meta = &doc.metadata.0;
+	let processed = meta["processed"] == doc.revision;
+	let date = doc.updated_at.date_naive().to_string();
+	Ok(match (meta["edits"].is_array(), processed) {
+		(true, true) => serde_json::from_value(meta["edits"].clone())?,
+		// The rest of this body was rendered from other inputs.
+		(true, false) => {
+			let prior = serde_json::from_value(meta["edits"].clone())?;
+			synthesis::amended(prior, &date, &doc.body, refs)
+		}
+		(false, true) => vec![],
+		(false, false) => vec![(date, doc.body.clone(), refs.clone())],
+	})
+}
+
+/// Whether a withdrawal revoked this topic document and left the edits on it
+/// that do not rest on the withdrawn source. See [`fences::withdraw`].
+fn awaits_rebuild(doc: &Document) -> bool {
+	doc.revoked && doc.doc_kind == "topic" && doc.metadata.0["rebuild"] == true
 }
 
 /// Whether the index lists the topic by this document.
@@ -578,7 +635,7 @@ async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
 		.await?;
 	let mut topics = Vec::<Uuid>::new();
 	let mut edits = Vec::<(Uuid, Vec<Edit>)>::new();
-	// The document that holds each confirmed section now, unless it was revoked.
+	// The document whose edits hold each confirmed section now, if any does.
 	let mut held = BTreeMap::<Uuid, (Option<Uuid>, String)>::new();
 	for doc in documents(tx, &job.tenant, ids).await? {
 		if root(&doc) != job.path {
@@ -595,11 +652,26 @@ async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
 		let meta = &doc.metadata.0;
 		if doc.doc_kind != "episode" {
 			topics.push(doc.id);
+			let holds = !doc.revoked || awaits_rebuild(&doc);
 			for (amendment, section) in confirmed_sections(&doc) {
-				if !doc.revoked || !held.contains_key(&amendment) {
-					held.insert(amendment, ((!doc.revoked).then_some(doc.id), section));
+				if holds || !held.contains_key(&amendment) {
+					held.insert(amendment, (holds.then_some(doc.id), section));
 				}
 			}
+		}
+		if awaits_rebuild(&doc) {
+			let mut kept = stored_edits(&doc, &Sources::new())?;
+			if tenant_dreaming {
+				let mut shareable = vec![];
+				for edit in kept {
+					if candidates::sources_shareable(tx, &job.tenant, &edit.2).await? {
+						shareable.push(edit);
+					}
+				}
+				kept = shareable;
+			}
+			input.read.extend(kept.iter().flat_map(|(_, _, refs)| refs));
+			edits.push((doc.id, kept));
 		}
 		if !doc.revoked {
 			let refs = sources(tx, &doc).await?;
@@ -652,18 +724,7 @@ async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
 				if input.summary.is_none() {
 					input.summarize(meta, &refs);
 				}
-				if meta["processed"] != doc.revision {
-					let date = doc.updated_at.date_naive().to_string();
-					if meta["edits"].is_array() {
-						// The rest of this body was rendered from other inputs.
-						let prior = serde_json::from_value(meta["edits"].clone())?;
-						edits.push((doc.id, synthesis::amended(prior, &date, &doc.body, &refs)));
-					} else {
-						edits.push((doc.id, vec![(date, doc.body.clone(), refs)]));
-					}
-				} else if meta["edits"].is_array() {
-					edits.push((doc.id, serde_json::from_value(meta["edits"].clone())?));
-				}
+				edits.push((doc.id, stored_edits(&doc, &refs)?));
 			}
 		}
 		input.docs.push(doc);
@@ -672,6 +733,10 @@ async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
 	input.signal.edits = edits.into_iter().flat_map(|(_, edits)| edits).collect();
 	if tenant_dreaming {
 		gather_node_inputs(tx, job, &mut input).await?;
+	}
+	if input.title.is_empty() {
+		// Every document that named the topic is gone. Its path is still known.
+		input.title = job.path.clone();
 	}
 	Ok(input)
 }
@@ -745,7 +810,11 @@ async fn gather_node_inputs(tx: &mut Tx, job: &Job, input: &mut Input) -> Result
 			.from("memory_documents")
 			.and_where(Expr::col("tenant").eq(job.tenant.as_str()))
 			.and_where(Expr::col("scope_kind").eq("node"))
-			.and_where(Expr::col("revoked").eq(false))
+			.and_where(
+				Expr::col("revoked").eq(false).or(Expr::col("doc_kind")
+					.eq("topic")
+					.and(metadata("rebuild").eq("true"))),
+			)
 			.and_where(Expr::col("doc_kind").is_in(["episode", "topic"]))
 			.and_where(
 				metadata("topic")
@@ -819,20 +888,25 @@ async fn gather_node_inputs(tx: &mut Tx, job: &Job, input: &mut Input) -> Result
 	}
 	for (node_name, doc) in deferred_topics {
 		let refs = sources(tx, &doc).await?;
-		if !candidates::tenant_shareable(tx, &job.tenant, &doc, &refs).await? {
+		// The Node may not have rebuilt this topic yet. Only its edits are left,
+		// and the Tenant would miss them until the topic changes again.
+		let waiting = awaits_rebuild(&doc);
+		if !waiting && !candidates::tenant_shareable(tx, &job.tenant, &doc, &refs).await? {
 			continue;
 		}
 		let meta = &doc.metadata.0;
-		if covered_nodes.contains(&node_name) {
+		if waiting || covered_nodes.contains(&node_name) {
 			if let Some(edits) = meta["edits"].as_array()
 				&& !edits.is_empty()
 			{
 				input.contributing_nodes.insert(node_name);
-				input.read.extend(&refs);
+				if !waiting {
+					input.read.extend(&refs);
+				}
 				for edit in edits {
 					let (_, text, edit_refs): (String, String, Sources) =
 						serde_json::from_value(edit.clone())?;
-					if !candidates::tenant_shareable(tx, &job.tenant, &doc, &edit_refs).await? {
+					if !candidates::sources_shareable(tx, &job.tenant, &edit_refs).await? {
 						continue;
 					}
 					input.read.extend(&edit_refs);

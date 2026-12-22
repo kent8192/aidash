@@ -2582,6 +2582,322 @@ async fn closing_extraction_calls_its_model_outside_any_transaction(
 	b.close().await;
 }
 
+/// List one topic in the index of `scope`, resting on a source of its own.
+/// Returns that source.
+async fn list_topic(pool: &sqlx::PgPool, scope: &Value, slug: &str, title: &str) -> Uuid {
+	use aidash_domain::memory::documents::{MemoryScope, PersonalOwner};
+	let (mut node, mut owner, mut generation) = (None, (None, None), None);
+	let kind = match serde_json::from_value(scope.clone()).unwrap() {
+		MemoryScope::Tenant => "tenant",
+		MemoryScope::Node(name) => {
+			node = Some(name.to_string());
+			"node"
+		}
+		MemoryScope::Personal(PersonalOwner::Subject(id)) => {
+			owner = (Some("subject"), Some(id));
+			"personal"
+		}
+		MemoryScope::Personal(PersonalOwner::Duty {
+			duty_id,
+			thread_generation,
+		}) => {
+			owner = (Some("duty"), Some(duty_id.to_string()));
+			generation = Some(thread_generation);
+			"personal"
+		}
+		other => panic!("unexpected scope {other:?}"),
+	};
+	let (index, source) = (Uuid::new_v4(), Uuid::new_v4());
+	let path = format!("topics/{slug}.md");
+	sqlx::query("INSERT INTO memory_documents(id,tenant,scope_kind,node,owner_kind,owner_id,thread_generation,virtual_path,doc_kind,title,body,maturity,verification,revision,revoked,metadata,created_at,updated_at) VALUES ($1,'acme',$2,$3,$4,$5,$6,'INDEX.md','index','Memory Index',$7,'episode','unverified',1,false,'{\"processed\":1}',now(),now())")
+		.bind(index)
+		.bind(kind)
+		.bind(node)
+		.bind(owner.0)
+		.bind(owner.1)
+		.bind(generation)
+		.bind(format!("- [{title}]({path})\n"))
+		.execute(pool)
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO memory_sources(id,tenant,source_kind,source_key,source_revision,scope_kind,status,do_not_relearn,fence_epoch,metadata) VALUES ($1,'acme','run',$2,1,'personal','complete',false,0,'{}')")
+		.bind(source)
+		.bind(source.to_string())
+		.execute(pool)
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO memory_document_sources(id,tenant,document_id,document_revision,index_entry_key,source_id,source_revision) VALUES ($1,'acme',$2,1,$3,$4,1)")
+		.bind(Uuid::new_v4())
+		.bind(index)
+		.bind(path)
+		.bind(source)
+		.execute(pool)
+		.await
+		.unwrap();
+	source
+}
+
+/// What a deletion of the source leaves behind for its readers.
+async fn delete_source(pool: &sqlx::PgPool, source: Uuid) {
+	sqlx::query("UPDATE memory_sources SET do_not_relearn=true, status='revoked', revocation_kind='deletion' WHERE id=$1")
+		.bind(source)
+		.execute(pool)
+		.await
+		.unwrap();
+}
+
+/// Run one more memory sweep in which every waiting job is due.
+async fn sweep_again(b: &Batching) {
+	for due in [
+		"UPDATE memory_engine_jobs SET next_attempt = now() WHERE state = 'pending'",
+		"UPDATE memory_learning_enrollments SET next_scan = now()",
+	] {
+		sqlx::query(due)
+			.execute(b.f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	}
+	aidash_server::semantic::worker::sweep(&b.f.store)
+		.await
+		.unwrap();
+}
+
+/// An extraction request names existing topics. When the source behind one is
+/// withdrawn before publication, nothing of the answer may be published, and
+/// the recorded answer may not be replayed either.
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_that_saw_a_withdrawn_hint_is_asked_for_again(
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+	#[future(awt)] scripted_model: ScriptedModel,
+) {
+	let fact = "The calibration threshold for Kestrel is 37 millivolts.";
+	let b = Batching::with_files(runtime, scripted_model, 1, &[fact.to_owned()]).await;
+	let task = b.f.store.task(&TEST_FIXTURE, b.task).await.unwrap();
+	b.enable_hosted_memory(task.thread_id).await;
+	let run = b.delegate(b.task).await;
+	let pool = b.f.store.pool.fixture_driver().clone();
+	let (seq, job) = read_and_close(&b, run.id).await;
+	let home = json!(
+		b.f.store
+			.run(&TEST_FIXTURE, run.id)
+			.await
+			.unwrap()
+			.home_node
+	);
+	let input: Value = sqlx::query_scalar("SELECT input FROM memory_engine_jobs WHERE id = $1")
+		.bind(job)
+		.fetch_one(&pool)
+		.await
+		.unwrap();
+	let hinted = list_topic(
+		&pool,
+		&input["episode"]["origin"]["scope"],
+		"project-osprey",
+		"Project Osprey",
+	)
+	.await;
+	let answer = |title: Option<&str>| {
+		let mut answer = kestrel_facts(seq, &[fact]);
+		let mut content: Value = serde_json::from_str(answer["content"].as_str().unwrap()).unwrap();
+		content["topic_slug"] = json!(title.map(|_| "project-osprey"));
+		content["title"] = json!(title);
+		answer["content"] = json!(content.to_string());
+		answer
+	};
+	let mut first = answer(Some("Project Osprey"));
+	first["hold"] = json!(true);
+	b.responses.lock().unwrap().push_back(first);
+	let requests = || -> Vec<String> {
+		b.requests
+			.lock()
+			.unwrap()
+			.iter()
+			.map(Value::to_string)
+			.filter(|request| request.contains("eligible_tool_results"))
+			.collect()
+	};
+	let episodes = async || -> Vec<Value> {
+		sqlx::query_scalar("SELECT metadata FROM memory_documents WHERE doc_kind = 'episode' AND metadata->>'origin_run_id' = $1")
+			.bind(run.id.to_string())
+			.fetch_all(&pool)
+			.await
+			.unwrap()
+			.into_iter()
+			.filter(|metadata: &Value| metadata["action"] == "run")
+			.collect()
+	};
+	let store = b.f.store.clone();
+	let sweep = tokio::spawn(async move { aidash_server::semantic::worker::sweep(&store).await });
+	tokio::time::timeout(Duration::from_secs(60), b.gate.entered.notified())
+		.await
+		.expect("Closing Extraction must call its model");
+	assert!(requests()[0].contains("project-osprey"));
+	delete_source(&pool, hinted).await;
+	b.gate.release.notify_one();
+	sweep.await.unwrap().unwrap();
+	let settled: (String, Option<String>) =
+		sqlx::query_as("SELECT state, last_error FROM memory_engine_jobs WHERE id = $1")
+			.bind(job)
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	assert_eq!(
+		settled,
+		(
+			"pending".to_owned(),
+			Some("sources_changed_during_call".to_owned())
+		)
+	);
+	assert!(episodes().await.is_empty());
+	assert!(
+		!bank_texts(&b, task.thread_id, &home)
+			.await
+			.contains(&fact.to_owned())
+	);
+
+	b.responses.lock().unwrap().push_back(answer(None));
+	sweep_again(&b).await;
+	assert_eq!(job_claim(&pool, job).await.0, "complete");
+	let requests = requests();
+	assert_eq!(requests.len(), 2, "the recorded answer is not replayed");
+	assert!(!requests[1].contains("project-osprey"));
+	let episodes = episodes().await;
+	assert_eq!(episodes.len(), 1);
+	assert!(
+		!episodes[0].to_string().to_lowercase().contains("osprey"),
+		"{}",
+		episodes[0]
+	);
+	b.close().await;
+}
+
+/// Parts of one source answer in separate jobs. A part that was stored earlier
+/// also has to answer again once a hint that it saw was withdrawn.
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stored_part_that_saw_a_withdrawn_hint_answers_again(
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+	#[future(awt)] scripted_model: ScriptedModel,
+) {
+	let b = Batching::new(runtime, scripted_model, 1).await;
+	let thread =
+		b.f.store
+			.task(&TEST_FIXTURE, b.task)
+			.await
+			.unwrap()
+			.thread_id;
+	b.enable_hosted_memory(thread).await;
+	let pool = b.f.store.pool.fixture_driver().clone();
+	let answer = |facts: &[&str], title: Option<&str>, seen: &str| {
+		let facts: Vec<Value> = facts
+			.iter()
+			.map(|text| {
+				json!({
+					"text":text,"kind":"world","learning":"fact","occurred":null,
+					"entities":[],"evidence":[0]
+				})
+			})
+			.collect();
+		json!({
+			"role":"assistant",
+			"content":json!({
+				"facts":facts,"causal":[],"title":title,"topic_slug":title.map(|_| "project-osprey")
+			})
+			.to_string(),
+			"when_request_contains":["versioned_source mode",seen]
+		})
+	};
+	let jobs = async |source: Uuid| -> Vec<(String, Value)> {
+		sqlx::query_as(
+			"SELECT state, input FROM memory_engine_jobs WHERE input->'source'->>'id' = $1 \
+			 ORDER BY (input->>'part')::int",
+		)
+		.bind(source.to_string())
+		.fetch_all(&pool)
+		.await
+		.unwrap()
+	};
+	// A first message only shows which index the jobs of this Thread use.
+	let probe = post_memory_source(&b, &b.token, thread, "Nothing to keep.").await;
+	b.responses
+		.lock()
+		.unwrap()
+		.push_back(answer(&[], None, "Nothing to keep."));
+	sweep_again(&b).await;
+	let scope = jobs(probe).await[0].1["episode"]["origin"]["scope"].clone();
+	let hinted = list_topic(&pool, &scope, "project-osprey", "Project Osprey").await;
+
+	let (one, two) = (
+		"Kestrel is calibrated in May.",
+		"Kestrel is inspected in June.",
+	);
+	let text = format!("{one}{}{two}", ".".repeat(17_000));
+	let mut second = answer(&[two], None, two);
+	second["hold"] = json!(true);
+	b.responses
+		.lock()
+		.unwrap()
+		.extend([answer(&[one], Some("Project Osprey"), one), second]);
+	let source = post_memory_source(&b, &b.token, thread, &text).await;
+	let sweep = {
+		sqlx::query("UPDATE memory_learning_enrollments SET next_scan = now()")
+			.execute(&pool)
+			.await
+			.unwrap();
+		let store = b.f.store.clone();
+		tokio::spawn(async move { aidash_server::semantic::worker::sweep(&store).await })
+	};
+	tokio::time::timeout(Duration::from_secs(60), async {
+		b.gate.entered.notified().await;
+		while jobs(source).await[0].0 != "complete" {
+			tokio::time::sleep(Duration::from_millis(20)).await;
+		}
+	})
+	.await
+	.expect("the first part is stored while the second one is still away");
+	delete_source(&pool, hinted).await;
+	b.gate.release.notify_one();
+	sweep.await.unwrap().unwrap();
+	let states = |jobs: Vec<(String, Value)>| -> Vec<String> {
+		jobs.into_iter().map(|(state, _)| state).collect()
+	};
+	assert_eq!(states(jobs(source).await), ["complete", "pending"]);
+
+	// The second part would finish the source, but the first one is stale.
+	b.responses
+		.lock()
+		.unwrap()
+		.push_back(answer(&[two], None, two));
+	sweep_again(&b).await;
+	assert_eq!(states(jobs(source).await), ["pending", "complete"]);
+	b.responses
+		.lock()
+		.unwrap()
+		.push_back(answer(&[one], None, one));
+	sweep_again(&b).await;
+	assert_eq!(states(jobs(source).await), ["complete", "complete"]);
+	let published: Vec<(String, Value)> = sqlx::query_as(
+		"SELECT d.body, d.metadata FROM memory_documents d \
+		 JOIN memory_document_sources s ON s.document_id = d.id \
+		 JOIN memory_sources m ON m.id = s.source_id \
+		 WHERE d.doc_kind = 'episode' AND m.metadata->'source'->>'id' = $1",
+	)
+	.bind(source.to_string())
+	.fetch_all(&pool)
+	.await
+	.unwrap();
+	assert_eq!(published.len(), 1);
+	let (body, metadata) = &published[0];
+	assert!(body.contains(one) && body.contains(two), "{body}");
+	assert!(!metadata.to_string().to_lowercase().contains("osprey"));
+	b.close().await;
+}
+
 /// Complete `run` after one read of the Batching file and wait for its
 /// Closing Extraction job. Returns the read's Journal position and the job.
 async fn read_and_close(b: &Batching, run: Uuid) -> (i64, Uuid) {

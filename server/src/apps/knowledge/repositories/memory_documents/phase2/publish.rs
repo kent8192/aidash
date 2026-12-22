@@ -177,6 +177,10 @@ pub(super) async fn commit(
 			if d.revoked {
 				if d.metadata.0["rebuild"] == true {
 					d.metadata.0["rebuild"] = json!(false);
+					// The rebuilt topic holds them from now on.
+					if let Some(meta) = d.metadata.0.as_object_mut() {
+						meta.remove("edits");
+					}
 					save_locked(tx, &d).await?;
 				}
 			} else if d.doc_kind == "episode" {
