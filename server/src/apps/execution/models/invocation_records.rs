@@ -9,6 +9,25 @@ use reinhardt::query::{
 use serde_json::Value;
 use uuid::Uuid;
 
+/// A call of a tool that is not replay-safe whose change may have happened
+/// although Aidash never recorded its outcome (ADR 0106).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LostCall {
+	pub run: Uuid,
+	/// The call's idempotency key, which names it to a person.
+	pub key: String,
+	pub tool: String,
+	pub outcome: LostOutcome,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LostOutcome {
+	/// Only a person can say what happened.
+	Uncertain,
+	/// Closed to replay and reconciliation: a warning goes with the work.
+	Unrecorded,
+}
+
 impl Invocation {
 	pub(crate) async fn complete(
 		tx: &mut dyn TransactionExecutor,
@@ -56,20 +75,18 @@ impl Invocation {
 			.rows_affected
 			== 1)
 	}
-	/// The calls of `runs` whose change may have happened although nobody learned
-	/// its outcome: Uncertain and Unrecorded Calls of tools that are not
-	/// replay-safe. A `STARTED` call is not one: a parked Run's call either never
-	/// left or is a wait of the host's own.
+	/// The Uncertain and Unrecorded Calls of `runs` whose tools are not
+	/// replay-safe, oldest first. A `STARTED` call is not one: a parked Run's call
+	/// either never left or is a wait of the host's own.
 	pub(crate) async fn without_outcome(
 		tx: &mut dyn TransactionExecutor,
 		runs: &[Uuid],
-	) -> Result<Vec<(Uuid, String)>> {
+	) -> Result<Vec<LostCall>> {
 		if runs.is_empty() {
 			return Ok(Vec::new());
 		}
 		let (sql, values) = Query::select()
-			.column(Alias::new("run_id"))
-			.column(Alias::new("tool"))
+			.columns(["run_id", "idempotency_key", "tool", "status"].map(Alias::new))
 			.from(Alias::new(Self::table_name()))
 			.and_where(Expr::col("run_id").is_in(runs.iter().copied().map(Expr::value)))
 			.and_where(Expr::col("status").is_in(["UNCERTAIN", "UNRECORDED"]))
@@ -82,10 +99,16 @@ impl Invocation {
 			.into_iter()
 			.map(|row| {
 				let row = QueryRow::from_backend_row(row).data;
-				Ok((
-					serde_json::from_value(row["run_id"].clone())?,
-					serde_json::from_value(row["tool"].clone())?,
-				))
+				Ok(LostCall {
+					run: serde_json::from_value(row["run_id"].clone())?,
+					key: serde_json::from_value(row["idempotency_key"].clone())?,
+					tool: serde_json::from_value(row["tool"].clone())?,
+					outcome: if row["status"] == "UNCERTAIN" {
+						LostOutcome::Uncertain
+					} else {
+						LostOutcome::Unrecorded
+					},
+				})
 			})
 			.collect()
 	}

@@ -9,6 +9,7 @@ pub(crate) mod external_agent_history;
 pub(crate) mod inference;
 mod inspection;
 mod invocation_records;
+pub(crate) use invocation_records::{LostCall, LostOutcome};
 mod run_progress;
 pub(crate) mod safety_stops;
 pub(crate) mod task_evidence;

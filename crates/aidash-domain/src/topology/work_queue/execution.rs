@@ -181,7 +181,7 @@ pub struct RoutedReply {
 /// a message of its producer and access is rechecked along it (ADR 0221).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CarriedText {
-	/// Names the text within the item, so a retry never delivers it twice.
+	/// Names the text within the item, so no Run receives it twice.
 	pub id: String,
 	/// The Run that wrote it; `None` for a text of the host.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -213,10 +213,15 @@ pub struct ItemExecution {
 	/// Run cannot read them, so it receives them again under its own key.
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	pub delivered_files: BTreeMap<String, Vec<Exchange>>,
-	/// Texts a Migration owes each seat's successor Run, kept until that Run
-	/// is bound and may read them.
+	/// Texts a Migration owes each seat. Every Run the seat gets during the
+	/// attempt receives them: one that ended may never have read them.
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	pub carried_texts: BTreeMap<String, Vec<CarriedText>>,
+	/// What a Migration found out about external changes of earlier Runs whose
+	/// outcome was lost. Any Run of the item could repeat one, so each gets
+	/// them, in later attempts too (ADR 0213).
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub outcome_warnings: Vec<CarriedText>,
 	pub phase: ItemPhase,
 	#[serde(default)]
 	pub work: Work,
@@ -381,6 +386,7 @@ impl ItemExecution {
 			files: BTreeMap::new(),
 			delivered_files: BTreeMap::new(),
 			carried_texts: BTreeMap::new(),
+			outcome_warnings: Vec::new(),
 			entries,
 			phase: ItemPhase::Pending,
 			work: Default::default(),

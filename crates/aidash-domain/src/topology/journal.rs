@@ -683,6 +683,8 @@ pub struct ItemExecutionProgress {
 	pub delivered_files: BTreeMap<String, Vec<execution::Exchange>>,
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	pub carried_texts: BTreeMap<String, Vec<execution::CarriedText>>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub outcome_warnings: Vec<execution::CarriedText>,
 	#[serde(default)]
 	pub work: Work,
 	#[serde(default)]
@@ -737,6 +739,7 @@ impl ItemExecutionProgress {
 			files: exec.files.clone(),
 			delivered_files: exec.delivered_files.clone(),
 			carried_texts: exec.carried_texts.clone(),
+			outcome_warnings: exec.outcome_warnings.clone(),
 			work: exec.work.clone(),
 			held_outside: exec.held_outside.clone(),
 			initial_work: exec.initial_work.clone(),
@@ -771,6 +774,7 @@ impl ItemExecutionProgress {
 		exec.files.clone_from(&self.files);
 		exec.delivered_files.clone_from(&self.delivered_files);
 		exec.carried_texts.clone_from(&self.carried_texts);
+		exec.outcome_warnings.clone_from(&self.outcome_warnings);
 		exec.work.clone_from(&self.work);
 		exec.held_outside.clone_from(&self.held_outside);
 		exec.initial_work.clone_from(&self.initial_work);

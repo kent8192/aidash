@@ -4,7 +4,7 @@
 use super::Store;
 use super::targeted_leases::run_fixtures::{self, run};
 use crate::apps::execution::models::{
-	Run as Record, RunLease,
+	HumanRequest, LostCall, LostOutcome, Run as Record, RunLease,
 	states::{RunControl, RunPhase},
 };
 use crate::apps::execution::tests::native_database::{DatabaseFixture, database};
@@ -209,16 +209,17 @@ async fn a_run_that_ends_in_its_own_save_leaves_its_calls_unrecorded(
 	assert_eq!(world.unrecorded().await, unrecorded(false));
 }
 
-/// What a Migration tells the successor: every change nobody learned the
-/// outcome of, also one that still waited for a person when the Run ended.
+/// What a Migration reads about an ended Run: every change nobody learned the
+/// outcome of, and whether a person still has to say what happened.
 #[rstest]
-#[case::recorded_nowhere("STARTED")]
-#[case::left_uncertain("UNCERTAIN")]
+#[case::recorded_nowhere("STARTED", LostOutcome::Unrecorded)]
+#[case::left_uncertain("UNCERTAIN", LostOutcome::Uncertain)]
 #[tokio::test]
 async fn an_ended_run_names_the_changes_without_an_outcome(
 	#[future] database: DatabaseFixture,
 	run: Record,
 	#[case] status: &str,
+	#[case] outcome: LostOutcome,
 ) {
 	let world = world(database.await, run).await;
 	sqlx::query("UPDATE invocations SET status = $2 WHERE run_id = $1")
@@ -240,7 +241,56 @@ async fn an_ended_run_names_the_changes_without_an_outcome(
 		)
 		.await;
 	// The replay-safe call is not listed.
-	assert_eq!(named().await, [(world.id, "workspace_write".to_owned())]);
+	assert_eq!(
+		named().await,
+		[LostCall {
+			run: world.id,
+			key: world.key("unsafe"),
+			tool: "workspace_write".into(),
+			outcome,
+		}]
+	);
+}
+
+/// Only a person's answer to the exact question settles an Uncertain Call. The
+/// host's own closing of a request settles nothing, nor does another answer.
+#[rstest]
+#[tokio::test]
+async fn only_a_person_settles_an_uncertain_call(#[future] database: DatabaseFixture, run: Record) {
+	let world = world(database.await, run).await;
+	let run = world.run().await;
+	let (key, question) = (world.key("unsafe"), "Did the change of k1 happen?");
+	let settled = async || {
+		let mut tx = world.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		HumanRequest::settled_outcome(&mut *tx, run.thread_id, &key, question)
+			.await
+			.unwrap()
+	};
+	for (name, prompt, answered_by, expected) in [
+		("other", "May I move the item?", "alice", None),
+		("closed", question, "system", None),
+		("asked", question, "alice", Some((world.id, json!("Yes.")))),
+	] {
+		let request = world
+			.store
+			.human_request(
+				&TEST_FIXTURE,
+				&run,
+				"QUESTION",
+				&format!("The answer was lost. {prompt}"),
+				&world.key(name),
+			)
+			.await
+			.unwrap();
+		sqlx::query("UPDATE human_requests SET response = $2, answered_by = $3 WHERE id = $1")
+			.bind(request.id)
+			.bind(json!("Yes."))
+			.bind(answered_by)
+			.execute(world.store.pool.fixture_driver())
+			.await
+			.unwrap();
+		assert_eq!(settled().await, expected, "{name}");
+	}
 }
 
 #[rstest]

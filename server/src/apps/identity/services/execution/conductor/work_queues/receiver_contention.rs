@@ -240,6 +240,7 @@ async fn a_relayed_text_keeps_the_run_that_wrote_it(#[future] database: Database
 	let conductor = receiver(&store, &scope, &thread, "conductor").await;
 	let participant = receiver(&store, &scope, &thread, "reader").await;
 	let successor = receiver(&store, &scope, &thread, "successor").await;
+	let next = receiver(&store, &scope, &thread, "next").await;
 	let ended = receiver(&store, &scope, &thread, "ended").await;
 	let mut tx = store.pool.begin(&scope).await.unwrap();
 	crate::database::native::query(&format!(
@@ -270,14 +271,17 @@ async fn a_relayed_text_keeps_the_run_that_wrote_it(#[future] database: Database
 		carried("asked:1", participant, "Which format?"),
 		carried("reply:1", conductor, "Use Markdown."),
 	];
-	// A retry leaves one message per text.
+	// A retry leaves one message per text, and the next Run of the seat gets
+	// its own: the first may have ended before it read them.
 	for text in texts.iter().chain(&texts) {
-		deliver_carried_text(&store, &mut tx, successor, text, None)
-			.await
-			.unwrap();
+		for to in [successor, next] {
+			deliver_carried_text(&store, &mut tx, to, text, None)
+				.await
+				.unwrap();
+		}
 	}
 	let mut producers = Vec::new();
-	for to in [conductor, successor, ended] {
+	for to in [conductor, successor, next, ended] {
 		for input in RunInput::for_run(&mut *tx, to).await.unwrap() {
 			let producer = crate::database::native::query_scalar::<Option<Uuid>>(
 				&Query::select()
@@ -304,6 +308,8 @@ async fn a_relayed_text_keeps_the_run_that_wrote_it(#[future] database: Database
 			),
 			(successor, "Which format?".to_owned(), Some(participant)),
 			(successor, "Use Markdown.".to_owned(), Some(conductor)),
+			(next, "Which format?".to_owned(), Some(participant)),
+			(next, "Use Markdown.".to_owned(), Some(conductor)),
 		]
 	);
 }

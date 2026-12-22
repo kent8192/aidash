@@ -8,6 +8,7 @@
 //! carries on; `ItemMigrated` ends the old attempt through ADR 0218 effects,
 //! which never wake the old Run; and the successor seats start last.
 use super::*;
+use crate::apps::execution::models::{HumanRequest, Invocation, LostCall, LostOutcome};
 use crate::apps::identity::services::execution::conductor::requests::{self, CardLedger, HeldTeam};
 use aidash_domain::{
 	RunControl, RunState, WaitingState,
@@ -139,7 +140,7 @@ pub(crate) async fn migrate_item(
 		.and_then(|attempts| Some((attempts, attempts.get(&scope.attempt)?)))
 		.ok_or_else(|| Error::Conflict(format!("Item {item_id} has no current attempt.")))?;
 	hold_old_seats(&mut **access.tx, attempt).await?;
-	let warnings = unknown_outcomes(&mut **access.tx, attempts).await?;
+	let warnings = lost_outcomes(&mut **access.tx, conductor.thread_id, item_id, attempts).await?;
 	let successor_attempt = scope.attempt + 1;
 	let criteria = balancing.effective_criteria(&row.spec).to_owned();
 	let doc_json = serde_json::to_string(&pinned_doc)?;
@@ -226,19 +227,11 @@ pub(crate) async fn migrate_item(
 		})
 		.collect();
 	let carrying: Vec<String> = seats.keys().cloned().collect();
-	let mut texts: BTreeMap<String, Vec<CarriedText>> = seats
+	let texts: BTreeMap<String, Vec<CarriedText>> = seats
 		.into_iter()
 		.map(|(seat, carried)| (seat, carried.texts))
+		.filter(|(_, texts)| !texts.is_empty())
 		.collect();
-	// Any seat of the item can repeat a lost change, also one that starts
-	// later, so each new Run of this attempt gets the warnings once.
-	for seat in &members {
-		texts
-			.entry(seat.clone())
-			.or_default()
-			.extend(warnings.iter().cloned());
-	}
-	texts.retain(|_, texts| !texts.is_empty());
 	{
 		let queue = state
 			.runtime
@@ -255,6 +248,9 @@ pub(crate) async fn migrate_item(
 				for (seat, texts) in texts {
 					prog.carried_texts.entry(seat).or_default().extend(texts);
 				}
+				// Read from every attempt, so this replaces what an earlier
+				// Migration found.
+				prog.outcome_warnings = warnings;
 				// The successor Runs never saw the files the old ones received.
 				for seat in &carrying {
 					requeue_seat_files(prog, seat);
@@ -335,52 +331,101 @@ async fn hold_old_seats(
 	Ok(())
 }
 
-/// The warnings the item takes along about changes nobody learned the outcome
-/// of (ADR 0213). An ended Run's lost call is closed to replay and to
-/// reconciliation, and a new attempt or Run ID never justifies making it again.
-/// Every attempt counts, so a second Migration still names what the first did.
-async fn unknown_outcomes(
+/// What the item takes along about external changes whose outcome was lost
+/// (ADR 0213). A new attempt or Run ID never justifies making one again. Every
+/// attempt counts, so a second Migration still names what the first did.
+///
+/// An Unrecorded Call is closed to reconciliation, so a warning goes along. An
+/// Uncertain Call waits for a person: until one said what happened, the work
+/// that depends on it, the item, stays where it is.
+async fn lost_outcomes(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	card: Uuid,
+	item: &str,
 	attempts: &BTreeMap<u32, AttemptRecord>,
 ) -> Result<Vec<CarriedText>> {
 	let runs: Vec<Uuid> = attempts
 		.values()
 		.flat_map(|attempt| attempt.runs.keys().copied())
 		.collect();
-	let calls = crate::apps::execution::models::Invocation::without_outcome(tx, &runs).await?;
-	Ok(outcome_warnings(attempts, &calls))
+	let calls = Invocation::without_outcome(&mut *tx, &runs).await?;
+	let mut answers = BTreeMap::new();
+	for call in &calls {
+		if call.outcome == LostOutcome::Uncertain
+			&& let Some(answer) =
+				HumanRequest::settled_outcome(&mut *tx, card, &call.key, &outcome_question(call))
+					.await?
+		{
+			answers.insert(call.key.clone(), answer);
+		}
+	}
+	outcome_warnings(item, attempts, &calls, &answers)
+}
+
+/// The question that settles an Uncertain Call. It names the call by its key,
+/// so an answer to anything else never counts for it.
+fn outcome_question(call: &LostCall) -> String {
+	format!(
+		"Did the external change of {} (call {}) happen?",
+		call.tool, call.key
+	)
 }
 
 fn outcome_warnings(
+	item: &str,
 	attempts: &BTreeMap<u32, AttemptRecord>,
-	calls: &[(Uuid, String)],
-) -> Vec<CarriedText> {
-	let mut tools: BTreeMap<Uuid, BTreeSet<&str>> = BTreeMap::new();
-	for (run, tool) in calls {
-		tools.entry(*run).or_default().insert(tool);
-	}
-	tools
-		.into_iter()
-		.map(|(run, tools)| {
-			let seat = attempts
-				.values()
-				.find_map(|attempt| {
-					let task = attempt.runs.get(&run)?.task;
-					seat_of(attempt, task)
-				})
-				.unwrap_or("this item");
-			let tools = tools.into_iter().collect::<Vec<_>>().join(", ");
-			CarriedText {
-				id: format!("unrecorded:{run}"),
+	calls: &[LostCall],
+	answers: &BTreeMap<String, (Uuid, Value)>,
+) -> Result<Vec<CarriedText>> {
+	let mut warnings = Vec::new();
+	let mut unsettled = Vec::new();
+	for call in calls {
+		let seat = attempts
+			.values()
+			.find_map(|attempt| {
+				let task = attempt.runs.get(&call.run)?.task;
+				seat_of(attempt, task)
+			})
+			.unwrap_or("this item");
+		let LostCall { key, tool, .. } = call;
+		warnings.push(match (call.outcome, answers.get(key)) {
+			(LostOutcome::Unrecorded, _) => CarriedText {
+				id: format!("unrecorded:{key}"),
 				producer: None,
 				text: format!(
-					"An earlier Run of {seat} stopped before Aidash recorded the outcome of: {tools}. \
-					 The change may have happened, in full or in part. Do not make it again unless \
-					 you have checked that it did not happen; if you cannot check, say so in your result."
+					"An earlier Run of {seat} stopped before Aidash recorded the outcome of {tool} \
+					 (call {key}). The change may have happened, in full or in part. Do not make it \
+					 again unless you have checked that it did not happen; if you cannot check, say so \
+					 in your result."
 				),
+			},
+			(LostOutcome::Uncertain, Some((asked_by, answer))) => CarriedText {
+				id: format!("reconciled:{key}"),
+				producer: Some(*asked_by),
+				text: format!(
+					"An earlier Run of {seat} called {tool} (call {key}) and lost the answer. A person \
+					 was asked whether the change happened and answered: {}\nGo by that answer. Make \
+					 the change again only if it says that it did not happen.",
+					answer
+						.as_str()
+						.map_or_else(|| answer.to_string(), str::to_owned)
+				),
+			},
+			(LostOutcome::Uncertain, None) => {
+				unsettled.push(outcome_question(call));
+				continue;
 			}
-		})
-		.collect()
+		});
+	}
+	if unsettled.is_empty() {
+		return Ok(warnings);
+	}
+	Err(Error::Refused(format!(
+		"Item {item} cannot move yet: only a person can say what became of a call whose answer was \
+		 lost. Ask with human_request, quoting each question exactly, and migrate the item once it \
+		 is answered, or use continue_item. {}",
+		unsettled.join(" ")
+	)))
 }
 
 fn seat_of(attempt: &AttemptRecord, task: Uuid) -> Option<&str> {
@@ -502,38 +547,43 @@ fn successor_notice(
 	messages
 }
 
-/// Hand the seat's bound Run the texts a Migration carried to it, each as a
-/// message of the Run that wrote it.
+/// What a Run on `seat` has to know from before the Migration.
+pub(super) fn owed_texts(exec: &ItemExecution, seat: &str) -> Vec<CarriedText> {
+	exec.outcome_warnings
+		.iter()
+		.chain(exec.carried_texts.get(seat).into_iter().flatten())
+		.cloned()
+		.collect()
+}
+
+/// Hand the seat's bound Run what a Migration carried to it, each text as a
+/// message of the Run that wrote it. The item keeps the texts: a Run that ends
+/// before it read them leaves them to the next one, which cannot read its
+/// inbox.
 pub(super) async fn deliver_carried(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
-	state: &mut Saved,
+	state: &Saved,
 	queue: &str,
 	item: &str,
 	recipient: &str,
 	run: Uuid,
 ) -> Result<()> {
-	let Some(texts) = state
+	let Some(exec) = state
 		.runtime
 		.queues
-		.get_mut(queue)
-		.filter(|queue| {
-			queue
-				.executions
-				.get(item)
-				.is_some_and(|exec| exec.carried_texts.contains_key(recipient))
-		})
-		.and_then(|queue| queue.update_progress(item, |prog| prog.carried_texts.remove(recipient)))
-		.flatten()
+		.get(queue)
+		.and_then(|queue| queue.executions.get(item))
 	else {
 		return Ok(());
 	};
-	for carried in &texts {
-		deliver_carried_text(store, tx, run, carried, state.cause()).await?;
+	for carried in owed_texts(exec, recipient) {
+		deliver_carried_text(store, tx, run, &carried, state.cause()).await?;
 	}
 	Ok(())
 }
 
+/// Deliver `carried` to `run` unless its inbox already holds it.
 pub(super) async fn deliver_carried_text(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
@@ -546,6 +596,9 @@ pub(super) async fn deliver_carried_text(
 		aidash_domain::run_input::TEAM_NOTICE_PREFIX,
 		carried.id
 	);
+	if RunInput::sequence(&mut **tx, run, &key).await?.is_some() {
+		return Ok(());
+	}
 	deliver_notice_in(
 		store,
 		&mut **tx,
@@ -714,20 +767,70 @@ mod tests {
 			(1, first),
 			(2, AttemptRecord::new(2, Uuid::from_u128(0xa2))),
 		]);
-		let sent = (ended, "mcp.publish".to_owned());
-		let [warning]: [CarriedText; 1] = outcome_warnings(&attempts, &[sent.clone(), sent])
-			.try_into()
-			.unwrap();
-		assert_eq!(warning.producer, None);
-		assert_eq!(warning.id, format!("unrecorded:{ended}"));
+		let call = |outcome| LostCall {
+			run: ended,
+			key: "k1".into(),
+			tool: "mcp.publish".into(),
+			outcome,
+		};
+		let warned = |outcome, answers: &BTreeMap<String, (Uuid, Value)>| {
+			outcome_warnings("page-1", &attempts, &[call(outcome)], answers)
+		};
+		let none = BTreeMap::new();
+		let unrecorded = warned(LostOutcome::Unrecorded, &none).unwrap();
+		assert_eq!(unrecorded[0].producer, None);
+		for part in ["publisher", "mcp.publish (call k1)", "Do not make it again"] {
+			assert!(unrecorded[0].text.contains(part), "{unrecorded:?}");
+		}
 		assert!(
-			warning.text.contains("publisher")
-				&& warning.text.contains("mcp.publish.")
-				&& warning.text.contains("Do not make it again"),
-			"{}",
-			warning.text
+			outcome_warnings("page-1", &attempts, &[], &none)
+				.unwrap()
+				.is_empty()
 		);
-		assert!(outcome_warnings(&attempts, &[]).is_empty());
+
+		// Only a person settles an Uncertain Call, and the item waits for that.
+		let question = outcome_question(&call(LostOutcome::Uncertain));
+		let refused = warned(LostOutcome::Uncertain, &none).unwrap_err();
+		assert!(matches!(refused, Error::Refused(_)), "{refused:?}");
+		assert!(refused.to_string().contains(&question), "{refused}");
+		let answers = BTreeMap::from([("k1".to_owned(), (quiet, json!("Yes, it is online.")))]);
+		let settled = warned(LostOutcome::Uncertain, &answers).unwrap();
+		assert_eq!(settled[0].producer, Some(quiet));
+		assert!(
+			settled[0].text.contains("Yes, it is online."),
+			"{settled:?}"
+		);
+	}
+
+	#[test]
+	fn every_run_of_a_moved_seat_is_owed_what_came_along() {
+		let text = |id: &str| CarriedText {
+			id: id.into(),
+			producer: None,
+			text: id.into(),
+		};
+		let mut exec = ItemExecution::new("page-1", 2, BTreeSet::from(["reader".to_owned()]));
+		exec.outcome_warnings = vec![text("unrecorded:k1")];
+		exec.carried_texts
+			.insert("reader".into(), vec![text("reply:cr-1")]);
+		let ids = |exec: &ItemExecution, seat: &str| -> Vec<String> {
+			owed_texts(exec, seat)
+				.into_iter()
+				.map(|text| text.id)
+				.collect()
+		};
+		let both = ["unrecorded:k1", "reply:cr-1"];
+		assert_eq!(ids(&exec, "reader"), both);
+		// The successor ended unread and the seat is bound again.
+		let mut prog = ItemExecutionProgress::from_execution(&exec);
+		replace_progress_participant(&mut prog, None, "reader");
+		prog.apply_to(&mut exec);
+		assert_eq!(ids(&exec, "reader"), both);
+		// Another seat, and a later attempt, could repeat the change too.
+		assert_eq!(ids(&exec, "reviewer"), ["unrecorded:k1"]);
+		reset_attempt_progress(&mut prog, false);
+		prog.apply_to(&mut exec);
+		assert_eq!(ids(&exec, "reader"), ["unrecorded:k1"]);
 	}
 
 	#[test]
