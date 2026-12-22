@@ -652,7 +652,7 @@ impl ExecutionEnvironment for HarnessBackend {
 				.unwrap()
 			}),
 			tool_parallelism: 1,
-			harness_contract: Default::default(),
+			harness_contract: aidash_domain::harness_contract::HarnessContract::from_omitted(),
 			prompt_cache: Default::default(),
 		})
 	}
