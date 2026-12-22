@@ -717,3 +717,11 @@ of a dedicated CONNECT proxy for the permitted vendor hosts. Enable
 `preview.enabled` to let the Run's requester sign in through Browser Handover.
 The Preview gateway can reach the authentication desktop on
 `preview.handoverPort`. Each person's profile is scoped to the selected harness.
+
+Jobs of one profile run one at a time on its `ReadWriteOncePod` claim.
+`snapshotStrategy` can instead give a new session a private copy of the profile,
+by a CSI clone (`csi_clone`) or a short-lived copy Pod (`snapshotter_pod`). It
+applies only to the harnesses in `snapshotHarnesses`, which is empty by default,
+and only on a storage class with `reclaimPolicy: Delete`. Otherwise the job uses
+the master profile. The Runner does not offer copies to the server yet: ACP
+sessions are lost with the copy, and nothing stores them across Pods (ADR 0252).
