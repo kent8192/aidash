@@ -749,38 +749,34 @@ async fn a_grant_rehydrates_only_what_its_home_recorded(#[future] database: Data
 		insert_source(&f, 122).await,
 		insert_source(&f, 123).await,
 	];
+	let personal = insert_index(
+		&f,
+		24,
+		"personal",
+		None,
+		Some("subject"),
+		Some("reader"),
+		None,
+		PERSONAL_INDEX_PATH,
+		"- epsilon: five",
+	)
+	.await;
+	// `alpha` and `beta` rest on the same source, and only one was sent.
 	attach_entry_source(&f, shared, 1, "alpha", sources[0]).await;
-	attach_entry_source(&f, shared, 1, "beta", sources[1]).await;
+	attach_entry_source(&f, shared, 1, "beta", sources[0]).await;
+	attach_entry_source(&f, shared, 1, "gamma", sources[1]).await;
+	attach_entry_source(&f, personal, 1, "epsilon", sources[0]).await;
 	attach_entry_source(&f, unread, 1, "delta", sources[2]).await;
 	let grant = Uuid::new_v4();
 	sqlx::query("INSERT INTO authorization_remote_grants (id,tenant,task_id,task_revision,thread_id,node,node_id,credential_id,root_subject,subject_chain,inspection,expires_at,revoked,semantic) VALUES ($1,'acme',$2,1,$3,$4,'aidash://peer',$5,'reader',ARRAY['reader'],'{}',clock_timestamp()+interval '1 day',false,'{\"mode\":\"disabled\"}')").bind(grant).bind(f.task).bind(f.thread).bind(node.as_str()).bind(f.identity.credential_id).execute(f.driver()).await.unwrap();
 
-	// The Home sent `alpha`. The receiver asks for everything it can name.
-	let mut access = f.access().await;
-	journal::record(
-		&mut **access.tx,
-		"acme",
-		Reader::Grant(grant),
-		shared,
-		1,
-		&MemoryScope::Tenant,
-		&[ProvenanceRef {
-			source_id: sources[0],
-			source_revision: 1,
-			grant_id: None,
-		}],
-	)
-	.await
-	.unwrap();
-	let bank = Bank {
-		home: format!("{DEPLOYMENT}/{node}"),
-		tenant: "acme".into(),
-		thread: f.thread,
-		participant: Some(Uuid::new_v4()),
-	};
+	// The Home sent `alpha` at the start. The Run read the other indexes later
+	// with a lookup tool. The receiver asks for everything it can name.
+	let own = MemoryScope::Personal(PersonalOwner::Subject("reader".into()));
 	let asked = [
 		(shared, MemoryScope::Tenant, vec![0, 1, 2]),
 		(unread, MemoryScope::Node(node.clone()), vec![0]),
+		(personal, own, vec![0]),
 	]
 	.map(|(document_id, scope, entry_indices)| DeliveredDocument {
 		document_id,
@@ -791,6 +787,37 @@ async fn a_grant_rehydrates_only_what_its_home_recorded(#[future] database: Data
 		truncated: false,
 		omitted_count: 0,
 	});
+	let mut access = f.access().await;
+	for (delivered, source) in asked.iter().zip([sources[0], sources[2], sources[0]]) {
+		journal::record(
+			&mut **access.tx,
+			"acme",
+			Reader::Grant(grant),
+			delivered.document_id,
+			1,
+			&delivered.scope,
+			&[ProvenanceRef {
+				source_id: source,
+				source_revision: 1,
+				grant_id: None,
+			}],
+		)
+		.await
+		.unwrap();
+		if delivered.document_id != unread {
+			let mut sent = delivered.clone();
+			sent.entry_indices = vec![0];
+			journal::record_start(&mut **access.tx, "acme", grant, &sent)
+				.await
+				.unwrap();
+		}
+	}
+	let bank = Bank {
+		home: format!("{DEPLOYMENT}/{node}"),
+		tenant: "acme".into(),
+		thread: f.thread,
+		participant: Some(Uuid::new_v4()),
+	};
 	let content = hydrate_documents(
 		&mut access,
 		Reader::Grant(grant),
@@ -804,7 +831,7 @@ async fn a_grant_rehydrates_only_what_its_home_recorded(#[future] database: Data
 	assert_eq!(content["status"], "ready");
 	let text = content.to_string();
 	assert!(text.contains("- alpha: one"), "{text}");
-	for hidden in ["beta", "gamma", "delta"] {
+	for hidden in ["beta", "gamma", "delta", "epsilon"] {
 		assert!(!text.contains(hidden), "{text}");
 	}
 }

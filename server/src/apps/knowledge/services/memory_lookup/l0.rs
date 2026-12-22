@@ -24,7 +24,7 @@ use reinhardt::query::{
 	Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use uuid::Uuid;
 
 pub(crate) async fn start_l0(store: &Store, run: &Run, task: &Task) -> Result<Option<StartMemory>> {
@@ -318,6 +318,11 @@ async fn fetch_and_pack(
 			proofs,
 		)
 		.await?;
+		// A Run keeps its own delivery in its Context Journal. A grant's Run
+		// lives on another host, so the Home has to remember what it sent.
+		if let Reader::Grant(grant) = reader {
+			db::record_start(&mut **access.tx, &tenant, grant, doc).await?;
+		}
 	}
 	Ok(packed)
 }
@@ -344,34 +349,55 @@ pub(crate) async fn hydrate_documents(
 	documents: &[DeliveredDocument],
 ) -> Result<Value> {
 	let tenant = access.identity.tenant.clone();
-	// The receiver sends this list, so the Home's own record of what the grant
-	// already got decides. Anything else goes through `memory_read`.
-	let reads = if remote.is_some() {
-		db::reads(&mut **access.tx, &tenant, reader).await?
+	// The receiver sends this list, so the Home's own record of the rows that the
+	// grant got at its start decides. Anything else goes through `memory_read`.
+	let mut starts = if let Reader::Grant(grant) = reader {
+		db::start_deliveries(&mut **access.tx, &tenant, grant).await?
 	} else {
 		vec![]
 	};
 	let mut found = Vec::new();
 	let mut prior_truncated = false;
 	for delivered in documents {
-		prior_truncated |= delivered.truncated;
+		if matches!(reader, Reader::Run(_)) {
+			prior_truncated |= delivered.truncated;
+		}
 		if forbid_shared && matches!(delivered.scope, MemoryScope::Tenant | MemoryScope::Node(_)) {
 			continue;
 		}
 		if !scope_allowed(access, reader, remote, &delivered.scope).await? {
 			continue;
 		}
-		let recorded = reads
-			.iter()
-			.find(|(scope, id, revision, _)| {
+		if delivered.path != INDEX_PATH {
+			continue;
+		}
+		let (entries, omitted_count) = if matches!(reader, Reader::Grant(_)) {
+			// A participant's own memory is only read on request (ADR 0241).
+			if matches!(delivered.scope, MemoryScope::Personal(_)) {
+				continue;
+			}
+			let Some(at) = starts.iter().position(|(scope, id, revision, _)| {
 				*scope == delivered.scope
 					&& *id == delivered.document_id
 					&& *revision == delivered.revision
-			})
-			.map(|(_, _, _, sources)| sources);
-		if delivered.path != INDEX_PATH || (remote.is_some() && recorded.is_none()) {
-			continue;
-		}
+			}) else {
+				continue;
+			};
+			let (.., start) = starts.swap_remove(at);
+			let entries: BTreeSet<usize> = delivered
+				.entry_indices
+				.iter()
+				.copied()
+				.filter(|index| start.entries.contains(index))
+				.collect();
+			prior_truncated |= start.truncated;
+			(entries, start.omitted_count)
+		} else {
+			(
+				delivered.entry_indices.iter().copied().collect(),
+				delivered.omitted_count,
+			)
+		};
 		let Some(index) = db::index_at_revision(
 			&mut **access.tx,
 			&tenant,
@@ -383,7 +409,7 @@ pub(crate) async fn hydrate_documents(
 		else {
 			continue;
 		};
-		found.push((delivered, index, recorded));
+		found.push((delivered, index, entries, omitted_count));
 	}
 	let revisions: Vec<_> = found
 		.iter()
@@ -391,27 +417,20 @@ pub(crate) async fn hydrate_documents(
 		.collect();
 	let (rows, authority) = proofs(access, &tenant, &revisions).await?;
 	let mut candidates = Vec::new();
-	for (delivered, index, recorded) in found {
+	for (delivered, index, entries, omitted_count) in found {
 		let rows = rows
 			.get(&(delivered.document_id, delivered.revision))
 			.map_or(&[][..], Vec::as_slice);
 		let entries: Vec<_> = parse_index_entries(&index.body)
 			.into_iter()
-			.filter(|entry| delivered.entry_indices.contains(&entry.index))
+			.filter(|entry| entries.contains(&entry.index))
 			.filter_map(|entry| {
 				let proofs = entry_provenance(&entry, rows);
-				// A row without sources cannot prove that it was delivered, or
-				// that the withdrawal which retired this index spared it.
-				let unproven = proofs.is_empty() && (index.retired || recorded.is_some());
-				let undelivered = recorded
-					.is_some_and(|recorded| proofs.iter().any(|proof| !recorded.contains(proof)));
-				(!unproven
-					&& !undelivered && authority.permits(
-					&access.subjects,
-					Some(&delivered.scope),
-					&proofs,
-				))
-				.then_some((entry, proofs))
+				// A row without sources cannot prove that the withdrawal which
+				// retired this index spared it.
+				let unproven = proofs.is_empty() && index.retired;
+				(!unproven && authority.permits(&access.subjects, Some(&delivered.scope), &proofs))
+					.then_some((entry, proofs))
 			})
 			.collect();
 		if !entries.is_empty() {
@@ -421,7 +440,7 @@ pub(crate) async fn hydrate_documents(
 				scope: delivered.scope.clone(),
 				path: delivered.path.clone(),
 				entries,
-				omitted_count: delivered.omitted_count,
+				omitted_count,
 			});
 		}
 	}

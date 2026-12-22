@@ -4,6 +4,7 @@ use super::memory_documents::phase2::fences;
 use crate::{Error, Result, database::native};
 use aidash_domain::memory::{
 	documents::{INDEX_PATH, MemoryScope, PersonalOwner, ProvenanceRef, SourceRevocationKind},
+	l0::DeliveredDocument,
 	lookup::{Lookup, SCAN},
 };
 use chrono::{DateTime, Utc};
@@ -12,6 +13,7 @@ use reinhardt::query::{
 	Alias, Condition, Expr, ExprTrait, IntoValue, LockType, OnConflict, Order,
 	PostgresQueryBuilder, Query, QueryStatementBuilder, SelectStatement,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use uuid::Uuid;
@@ -770,6 +772,87 @@ pub(crate) async fn record(
 	.execute(tx)
 	.await?;
 	Ok(())
+}
+
+/// The rows of an index revision that a grant got at the start of its Run. The
+/// receiver sends its own list back, so the Home decides from this record alone.
+/// Lookup reads share the row of the journal but never count as this delivery.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StartDelivery {
+	pub entries: BTreeSet<usize>,
+	pub truncated: bool,
+	pub omitted_count: usize,
+}
+
+/// Add to the start delivery of a grant. [`record`] has written the row before.
+pub(crate) async fn record_start(
+	tx: &mut Tx,
+	tenant: &str,
+	grant: Uuid,
+	delivered: &DeliveredDocument,
+) -> Result<()> {
+	let at = |column: &'static str| Expr::col(Alias::new(column));
+	let row = at("tenant")
+		.eq(tenant)
+		.and(at("grant_id").eq(Expr::value(grant)))
+		.and(at("document_id").eq(Expr::value(delivered.document_id)))
+		.and(at("revision").eq(delivered.revision));
+	let earlier: Option<Value> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("start_delivery"))
+			.from(Alias::new("memory_remote_document_reads"))
+			.and_where(row.clone())
+			.lock(LockType::Update)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await?;
+	let mut start: StartDelivery = earlier
+		.map(serde_json::from_value)
+		.transpose()?
+		.unwrap_or_default();
+	start.entries.extend(&delivered.entry_indices);
+	start.truncated |= delivered.truncated;
+	start.omitted_count = start.omitted_count.max(delivered.omitted_count);
+	native::query(
+		&Query::update()
+			.table(Alias::new("memory_remote_document_reads"))
+			.value(Alias::new("start_delivery"), json!(start))
+			.and_where(row)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(tx)
+	.await?;
+	Ok(())
+}
+
+/// What a grant got at the start of its Run, by scope and index revision.
+pub(crate) async fn start_deliveries(
+	tx: &mut Tx,
+	tenant: &str,
+	grant: Uuid,
+) -> Result<Vec<(MemoryScope, Uuid, i64, StartDelivery)>> {
+	native::query(
+		&Query::select()
+			.columns(["scope", "document_id", "revision", "start_delivery"].map(Alias::new))
+			.from(Alias::new("memory_remote_document_reads"))
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("grant_id").eq(Expr::value(grant)))
+			.and_where(Expr::col("start_delivery").is_not_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(tx)
+	.await?
+	.into_iter()
+	.map(|r| {
+		Ok((
+			serde_json::from_value(r.try_get::<Value>("scope")?)?,
+			r.try_get("document_id")?,
+			r.try_get("revision")?,
+			serde_json::from_value(r.try_get("start_delivery")?)?,
+		))
+	})
+	.collect()
 }
 
 pub(crate) async fn reads(
