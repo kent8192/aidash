@@ -1248,7 +1248,14 @@ async fn a_patch_for_a_volume_never_mounted_is_folded(#[future] database: Databa
 	let rig = Rig::new(&db, None).await;
 	seed(&rig).await;
 	let task = rig.task().await;
-	let (layer, _) = rig.place(task).await;
+	let (layer, placed) = rig.place(task).await;
+	// The Pod ends before it mounts the volume: no Pod keeps the Stint waiting.
+	let now = lifecycle::clock(Utc::now());
+	let lost = ObservationKind::PodGone {
+		uid: "uid-1".into(),
+		reason: PodEndReason::Lost,
+	};
+	rig.step(layer, observed(&placed, lost, now), now).await;
 	let path = format!("{}/child.txt", home(&rig));
 	finished_child(&rig, task, &path, b"child").await;
 	assert_eq!(start_stint(&rig.store, task).await, Vec::<String>::new());

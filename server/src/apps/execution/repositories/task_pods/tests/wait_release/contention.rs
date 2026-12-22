@@ -206,11 +206,18 @@ impl Queue {
 			.unwrap()
 	}
 
-	async fn tool(&self) -> Access {
+	/// The authority the reader's Run acts under: its grant's credential and
+	/// subjects, which a placement compares with the stored grant.
+	async fn caller(&self) -> Access {
 		let mut access = Access::begin(&self.rig.store, &self.identity)
 			.await
 			.unwrap();
 		access.subjects.clone_from(&self.subjects);
+		access
+	}
+
+	async fn tool(&self) -> Access {
+		let mut access = self.caller().await;
 		require_writable(access.tx.native_mut(), self.reader.thread_id)
 			.await
 			.unwrap();

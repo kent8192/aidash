@@ -333,7 +333,7 @@ impl Queue {
 		let run = store.run(&self.rig.scope, self.reader.id).await.unwrap();
 		let mut placed = None;
 		loop {
-			let mut owner = self.access().await;
+			let mut owner = self.caller().await;
 			let mut child = Access::under_lease(&owner).await.unwrap();
 			let pids = [pid(&mut owner).await, pid(&mut child).await];
 			require_writable(child.tx.native_mut(), self.reader.thread_id)
