@@ -609,8 +609,9 @@ pub struct QueueItemRecord {
 	/// make the item runnable while one is open.
 	#[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
 	pub unreconciled: BTreeSet<uuid::Uuid>,
-	/// The item waits, but another of its Participants may still work. It keeps
-	/// counting against the concurrency limit until that Participant stops.
+	/// The item occupies a slot of the concurrency limit. A waiting item keeps the
+	/// slot it had while another of its Participants may still work. Once it gave
+	/// the slot back, only `Readmitted` takes one again.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub keeps_slot: bool,
 }
@@ -1322,13 +1323,12 @@ impl WorkQueueState {
 
 	/// The request was answered, or its Run ended. Returns whether it was open.
 	pub fn close_reconciliation(&mut self, item_id: &str, request: uuid::Uuid) -> bool {
-		let Some(item) = self
-			.items
-			.get_mut(item_id)
-			.filter(|item| !item.status.is_terminal() && item.unreconciled.remove(&request))
-		else {
+		let Some(item) = self.items.get_mut(item_id) else {
 			return false;
 		};
+		if item.status.is_terminal() || !item.unreconciled.remove(&request) {
+			return false;
+		}
 		if item.unreconciled.is_empty() {
 			item.status = QueueItemStatus::Pending;
 			item.error = None;

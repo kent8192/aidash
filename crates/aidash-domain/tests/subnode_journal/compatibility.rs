@@ -1193,6 +1193,33 @@ fn a_profile_hold_never_answers_an_unreconciled_operation() {
 }
 
 #[test]
+fn an_item_that_gave_its_slot_back_takes_one_only_by_readmission() {
+	let (mut state, mut events) = running_pairs(1);
+	let enqueued = accept(&mut state, enqueue(1, 1));
+	events.push(enqueued);
+	let requests = [Uuid::from_u128(91), Uuid::from_u128(92)];
+	for (seat, request) in ["d", "e"].into_iter().zip(requests) {
+		events.push(accept(&mut state, open_reconciliation(0, seat, request)));
+	}
+	assert_eq!(state.queues["q"].state.running_count(), 0);
+	events.push(accept(&mut state, dispatch(1)));
+	// One answer is not enough, and the slot belongs to item 1 now.
+	events.push(accept(&mut state, close_reconciliation(0, requests[0])));
+	let status = |state: &State| state.queues["q"].state.items["0"].status;
+	assert_eq!(status(&state), Status::NeedsReconciliation);
+	assert_eq!(state.queues["q"].state.running_count(), 1);
+	events.push(accept(&mut state, close_reconciliation(0, requests[1])));
+	assert_eq!(status(&state), Status::Pending);
+	assert_eq!(state.queues["q"].state.running_count(), 1);
+	let readmission = || serde_json::from_value::<Change>(readmit()).unwrap();
+	assert!(step(&mut state.clone(), readmission()).1.is_some());
+	events.push(accept(&mut state, settle(1, task(1, 1), done())));
+	events.push(accept(&mut state, readmission()));
+	assert_eq!(status(&state), Status::Running);
+	assert_eq!(json!(fold(&events).unwrap()), json!(state));
+}
+
+#[test]
 fn a_reconciliation_ends_with_the_run_that_asked() {
 	let request = Uuid::from_u128(81);
 	let (mut state, _) = running_pairs(1);

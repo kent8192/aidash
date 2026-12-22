@@ -1285,12 +1285,19 @@ impl Queue {
 		}
 	}
 
-	/// A waiting item keeps its slot exactly while one of its other participants
-	/// may still work (ADR 0252). Otherwise a second item could start next to
-	/// that participant and exceed the limit a person set.
+	/// A waiting item keeps its slot while one of its other participants may
+	/// still work (ADR 0252). Otherwise a second item could start next to that
+	/// participant and exceed the limit a person set. A slot that was given back
+	/// may be in use elsewhere, so an answer to one participant does not take it
+	/// again while the item waits for another.
 	pub(super) fn sync_slots(&mut self) {
 		for (id, row) in &mut self.state.items {
-			row.keeps_slot = row.parked()
+			if row.status == QueueItemStatus::Running {
+				row.keeps_slot = true;
+				continue;
+			}
+			row.keeps_slot = row.keeps_slot
+				&& row.parked()
 				&& self
 					.attempts
 					.get(id)

@@ -5946,7 +5946,10 @@ impl SeatItem {
 			.queues
 			.get(&self.queue)
 			.and_then(|queue| queue.state.items.get(&self.item))
-			.is_some_and(|item| item.status == QueueItemStatus::Running))
+			.is_some_and(|item| {
+				// A sibling that still works kept the slot, also while others wait.
+				item.status == QueueItemStatus::Running || item.keeps_slot
+			}))
 	}
 
 	async fn save(
