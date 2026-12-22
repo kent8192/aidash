@@ -906,8 +906,8 @@ pub(crate) async fn persist(
 		"agent"
 	};
 	doc.updated_at = now;
+	let refs: Sources = inputs.refs.iter().copied().collect();
 	if doc.doc_kind == "topic" {
-		let refs: Sources = inputs.refs.iter().copied().collect();
 		phase2::keep_edits(doc, prior, &refs);
 	}
 	let verified_summary = confirmed.as_deref().and_then(sanitize_summary);
@@ -980,7 +980,8 @@ pub(crate) async fn persist(
 			.map_err(FrameworkError::from)?;
 	}
 	if is_confirmation {
-		phase2::refresh_canonical(tx, doc, edit.summary.as_deref()).await?;
+		let proposed = edit.summary.as_deref().map(|text| (text, &refs));
+		phase2::refresh_canonical(tx, doc, proposed).await?;
 	}
 	Ok(())
 }

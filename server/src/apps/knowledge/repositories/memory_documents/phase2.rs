@@ -288,12 +288,13 @@ pub(crate) async fn topic_parts(tx: &mut Tx, doc: &Document) -> Result<Vec<Docum
 /// of its parts. The index shows only that part, so without this a confirmation
 /// on a later part would stay invisible, and a cleared one would stay listed,
 /// until the next sweep. Without any direction the summary comes from the newest
-/// episode again, then from `proposed`, then from the text. The caller holds the
-/// locks of [`lock_topic`] with the index.
+/// episode again, then from `proposed` with the sources of that text, then from
+/// the text of the part itself. The caller holds the sources of `proposed` and the
+/// locks of [`lock_topic`] with the index, so this never waits for a source.
 pub(crate) async fn refresh_canonical(
 	tx: &mut Tx,
 	doc: &Document,
-	proposed: Option<&str>,
+	proposed: Option<(&str, &Sources)>,
 ) -> Result<()> {
 	let parts = topic_parts(tx, doc).await?;
 	let confirmed: Vec<Uuid> = parts
@@ -334,14 +335,12 @@ pub(crate) async fn refresh_canonical(
 			scope: scope(&first)?,
 			path: root(&first),
 		};
-		match gather(tx, &job).await?.summary {
+		let proposed = proposed
+			.and_then(|(text, from)| sanitize_summary(text).map(|text| (text, from.clone())));
+		match episode_summary(tx, &job).await?.or(proposed) {
 			Some((summary, from)) => (Some(summary), from),
-			None => (
-				proposed
-					.and_then(sanitize_summary)
-					.or_else(|| excerpt_from_body(&first.body)),
-				Sources::new(),
-			),
+			// The part already has the sources of its own text.
+			None => (excerpt_from_body(&first.body), Sources::new()),
 		}
 	};
 	if let Some(summary) = summary {
@@ -354,6 +353,33 @@ pub(crate) async fn refresh_canonical(
 	first.metadata.0["verification"] = json!(first.verification);
 	first.updated_at = Utc::now();
 	publish::save_locked(tx, &first).await
+}
+
+/// The summary of the newest episode of a topic whose sources can be held right
+/// now. A source that is withdrawn, or being withdrawn, passes its episode over.
+/// The next sweep looks at the topic again, so a withdrawal that rolls back does
+/// not lose the summary.
+async fn episode_summary(tx: &mut Tx, job: &Job) -> Result<Option<(String, Sources)>> {
+	let audience = Audience::new(&job.scope, &[]);
+	let gathered = gather(tx, job).await?;
+	for episode in gathered.docs.iter().rev() {
+		if episode.doc_kind != "episode" || episode.revoked {
+			continue;
+		}
+		let Some(summary) = episode.metadata.0["summary"]
+			.as_str()
+			.and_then(sanitize_summary)
+		else {
+			continue;
+		};
+		let from = sources(tx, episode).await?;
+		let refs: Vec<ProvenanceRef> = from.iter().copied().collect();
+		let authority = Authority::try_hold(tx, &job.tenant, &refs).await?;
+		if !refs.is_empty() && audience.may_read(&authority, &refs) {
+			return Ok(Some((summary, from)));
+		}
+	}
+	Ok(None)
 }
 
 pub(crate) fn in_force(a: &Amendment) -> bool {

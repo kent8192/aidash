@@ -1282,6 +1282,83 @@ async fn a_confirmation_on_a_later_part_shows_on_the_first_one_at_once(
 	);
 }
 
+/// The summary that takes the place of a cleared confirmation brings its own
+/// sources, and none that is being withdrawn at that moment.
+#[rstest]
+#[tokio::test]
+async fn a_summary_chosen_again_rests_only_on_sources_it_can_hold(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let (pool, tenant) = setup(&db).await;
+	let scope = MemoryScope::Personal(PersonalOwner::Subject("alice".into()));
+	let target = job(scope.clone(), "topics/release.md");
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let mut parts = vec![];
+	for path in ["topics/release.md", "topics/release-part2.md"] {
+		let mut doc = Address {
+			tenant: TENANT,
+			scope: &scope,
+			path: &DocumentPath::parse(path).unwrap(),
+		}
+		.row(DocumentKind::Topic, "Release", &block("checks", "Sign off"));
+		doc.metadata = json!({"topic":target.path, "summary":"cleared wording"}).into();
+		Document::objects()
+			.insert_with_executor(&mut *tx, &doc)
+			.await
+			.unwrap();
+		parts.push(doc);
+	}
+	let mut refs = vec![];
+	for summary in ["older episode", "newer episode"] {
+		let from = source(&mut tx).await.unwrap();
+		let mut doc = episode(&mut tx, &target, [from].into(), "note")
+			.await
+			.unwrap();
+		doc.metadata.0["summary"] = json!(summary);
+		Document::objects()
+			.save_with_executor(&mut *tx, &doc)
+			.await
+			.unwrap();
+		refs.push(from);
+	}
+	let edit = source(&mut tx).await.unwrap();
+	tx.commit().await.unwrap();
+
+	let given: Sources = [edit].into();
+	let limit = std::time::Duration::from_secs(10);
+	for (withdrawing, withdrawn, summary, from) in [
+		(false, false, "newer episode", refs[1]),
+		(true, false, "older episode", refs[0]),
+		(false, true, "given with the change", edit),
+	] {
+		let mut other = pool.begin(&tenant).await.unwrap();
+		let mut tx = pool.begin(&tenant).await.unwrap();
+		if withdrawing {
+			fences::hold_exclusively(&mut other, TENANT, "memory_sources", refs[1].source_id)
+				.await
+				.unwrap();
+		}
+		if withdrawn {
+			for gone in &refs {
+				withdraw(&mut tx, TENANT, gone.source_id, Kind::Deletion)
+					.await
+					.unwrap();
+			}
+		}
+		let proposed = Some(("given with the change", &given));
+		tokio::time::timeout(limit, refresh_canonical(&mut tx, &parts[1], proposed))
+			.await
+			.expect("the edit must not wait for the withdrawal")
+			.unwrap();
+		let first = active(&mut tx, &target).await.unwrap();
+		assert_eq!(first.metadata.0["summary"], summary);
+		assert_eq!(sources(&mut tx, &first).await.unwrap(), [from].into());
+		tx.rollback().await.unwrap();
+		other.rollback().await.unwrap();
+	}
+}
+
 /// A confirmation in force on the section `checks` of `doc`.
 async fn confirmation(
 	tx: &mut Tx,
