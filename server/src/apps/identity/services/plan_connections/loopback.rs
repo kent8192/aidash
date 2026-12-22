@@ -2,6 +2,10 @@
 //! URL stays here. Only the callback browser receives the redemption secret.
 use super::{Owner, PlanAuthorization, callback_state, hex_digest, oidc};
 use crate::database::native::Pool;
+use aidash_application::{
+	OutsideTx, TaskGroup,
+	task_group::{IsolatedHandle, spawn_isolated_root},
+};
 use aidash_domain::plan_connections::{CALLBACK_PATH, LOOPBACK_HOST, PASTE_PORT};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
@@ -11,7 +15,6 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{
 	Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, SemaphorePermit,
 };
-use tokio::task::AbortHandle;
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -55,7 +58,7 @@ struct Entry {
 	id: String,
 	deadline: Instant,
 	captured: Option<Capture>,
-	task: AbortHandle,
+	task: IsolatedHandle<()>,
 }
 
 static LISTENERS: LazyLock<Mutex<HashMap<Key, Entry>>> = LazyLock::new(Default::default);
@@ -88,13 +91,7 @@ pub(crate) async fn lock_owner(owner: &Owner) -> OwnedMutexGuard<()> {
 
 /// Retire exactly the state hashes returned by the committed deletion.
 pub(crate) fn disconnect(deleted: &HashSet<String>) {
-	lock(&LISTENERS).retain(|_, entry| {
-		if deleted.contains(&entry.id) {
-			entry.task.abort();
-			return false;
-		}
-		true
-	});
+	lock(&LISTENERS).retain(|_, entry| !deleted.contains(&entry.id));
 }
 
 /// The socket and its permit stay together even while the database is busy.
@@ -128,6 +125,7 @@ fn redirect(bound: Option<Bound>) -> (u16, Option<Bound>) {
 
 /// Called under the reservation lock only after the replacement commits.
 pub(super) fn install<F>(
+	outside: &mut OutsideTx,
 	key: Key,
 	id: String,
 	bound: Option<Bound>,
@@ -139,23 +137,27 @@ where
 	F: Future<Output = crate::Result<bool>> + Send + 'static,
 {
 	let mut map = lock(&LISTENERS);
-	if let Some(earlier) = map.remove(&key) {
-		earlier.task.abort();
-	}
+	map.remove(&key);
 	let Some(bound) = bound else {
 		return false;
 	};
 	if Instant::now() >= deadline {
 		return false;
 	}
-	let task = tokio::spawn(run(bound, key.clone(), id.clone(), deadline, origin, check));
+	let task_key = key.clone();
+	let task_id = id.clone();
+	let task = spawn_isolated_root(outside, move |child| {
+		Box::pin(run(
+			child, bound, task_key, task_id, deadline, origin, check,
+		))
+	});
 	map.insert(
 		key,
 		Entry {
 			id,
 			deadline,
 			captured: None,
-			task: task.abort_handle(),
+			task,
 		},
 	);
 	true
@@ -175,34 +177,39 @@ pub(super) fn captured(key: &Key, id: &str, receipt: &str) -> Option<String> {
 
 pub(super) fn close(key: &Key, id: &str) {
 	let mut map = lock(&LISTENERS);
-	if map.get(key).is_some_and(|entry| entry.id == id)
-		&& let Some(entry) = map.remove(key)
-	{
-		entry.task.abort();
+	if map.get(key).is_some_and(|entry| entry.id == id) {
+		map.remove(key);
 	}
 }
 
 async fn run<F>(
+	outside: &mut OutsideTx,
 	bound: Bound,
 	key: Key,
 	id: String,
 	deadline: Instant,
 	origin: String,
-	check: impl Fn(Key, String) -> F + Send + Sync,
+	check: impl Fn(Key, String) -> F + Send + Sync + 'static,
 ) where
-	F: Future<Output = crate::Result<bool>> + Send,
+	F: Future<Output = crate::Result<bool>> + Send + 'static,
 {
+	let check = Arc::new(check);
+	let retired_check = Arc::clone(&check);
+	let retired_key = key.clone();
+	let retired_id = id.clone();
 	// Another replica can replace, consume or cancel this attempt. Watch the
 	// committed row even during a slow request and after releasing the socket.
-	let retired = async {
+	let retired = async move {
 		loop {
 			tokio::time::sleep(RECHECK).await;
-			if let Ok(false) = check(key.clone(), id.clone()).await {
+			if let Ok(false) = retired_check(retired_key.clone(), retired_id.clone()).await {
 				return;
 			}
 		}
 	};
-	let receive = async {
+	let receive_key = key.clone();
+	let receive_id = id.clone();
+	let receive = async move {
 		loop {
 			match bound.listener.accept().await {
 				Ok((mut stream, _)) => {
@@ -213,9 +220,9 @@ async fn run<F>(
 							.flatten();
 					let url = target
 						.map(|target| format!("http://{LOOPBACK_HOST}:{}{target}", bound.port));
-					if let Some(url) = url.filter(|url| ours(url, &id)) {
+					if let Some(url) = url.filter(|url| ours(url, &receive_id)) {
 						// Never acknowledge a callback on the strength of a previous check.
-						match check(key.clone(), id.clone()).await {
+						match check(receive_key.clone(), receive_id.clone()).await {
 							Ok(true) => (),
 							Ok(false) => {
 								let _ = respond(&mut stream, "410 Gone", NOT_OURS_PAGE, "").await;
@@ -233,7 +240,8 @@ async fn run<F>(
 							return;
 						};
 						let receipt = oidc::random_secret();
-						let page = capture_page(&key, &id, url, &receipt, &origin, permit);
+						let page =
+							capture_page(&receive_key, &receive_id, url, &receipt, &origin, permit);
 						if let Some((body, nonce)) = page {
 							let _ = respond(&mut stream, "200 OK", &body, &nonce).await;
 						}
@@ -248,11 +256,13 @@ async fn run<F>(
 		drop(bound);
 		std::future::pending::<()>().await;
 	};
-	tokio::select! {
-		_ = tokio::time::sleep_until(deadline) => {},
-		_ = retired => {},
-		_ = receive => {},
-	}
+	let mut group = TaskGroup::new();
+	group.spawn(outside, async move {
+		tokio::time::sleep_until(deadline).await;
+	});
+	group.spawn(outside, retired);
+	group.spawn(outside, receive);
+	let _ = group.join_first().await;
 	close(&key, &id);
 }
 

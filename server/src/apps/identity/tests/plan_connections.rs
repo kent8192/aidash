@@ -6,7 +6,9 @@
 mod common;
 use aidash_application::{
 	Error, Result,
-	plan_connections::{Authorization, ExchangeRequest, Issued, RefreshFailure, Service},
+	plan_connections::{
+		Authorization, ExchangeRequest, Issued, RefreshFailure, Repository, Service,
+	},
 	provider_access::{Context, KeyMaterialReader, ProviderAccess, Source},
 	provider_credentials::Store,
 	tenancy::TenancyScope,
@@ -2501,6 +2503,16 @@ async fn durable_service(f: &Federation, openai: &FakeOpenAi) -> Service {
 	}
 }
 
+async fn expire_refresh_claim(pool: &aidash_server::database::native::Pool, connection: Uuid) {
+	sqlx::query(
+		"UPDATE plan_connection_refresh_claims SET lease_until = clock_timestamp() - interval '1 second' WHERE plan_connection_id = $1",
+	)
+	.bind(connection)
+	.execute(pool.fixture_driver())
+	.await
+	.unwrap();
+}
+
 async fn connect_durable(
 	fixture: &Fixture,
 	service: &Service,
@@ -2510,13 +2522,13 @@ async fn connect_durable(
 		tenant: "alpha".into(),
 		subject: "alice".into(),
 	};
-	let mut scope = service.repository.begin(&owner).await.unwrap();
-	let saved_client = scope
-		.owned(Provider::Chatgpt)
+	let saved_client = service
+		.repository
+		.read_snapshot(&owner)
 		.await
 		.unwrap()
+		.row
 		.map(|row| row.client_id);
-	scope.commit().await.unwrap();
 	let request = plans::begin(
 		"urn:uuid:0d5c0e5e-5d5a-4c4b-9a8e-1b2c3d4e5f60",
 		1457,
@@ -2548,14 +2560,28 @@ async fn connect_durable(
 		)
 		.await
 		.unwrap();
-	let mut scope = service.repository.begin(&owner).await.unwrap();
-	let mut row = scope.owned(Provider::Chatgpt).await.unwrap().unwrap();
-	row.access_expires_at = chrono::Utc::now();
-	scope
-		.save(&row, "fixture.expired", "fixture")
+	let mut row = service
+		.repository
+		.read_snapshot(&owner)
 		.await
+		.unwrap()
+		.row
 		.unwrap();
-	scope.commit().await.unwrap();
+	let expected_revision = row.revision;
+	row.access_expires_at = chrono::Utc::now();
+	assert!(
+		service
+			.repository
+			.save_state(
+				&owner,
+				expected_revision,
+				&row,
+				"fixture.expired",
+				"fixture"
+			)
+			.await
+			.unwrap()
+	);
 	row
 }
 
@@ -2613,17 +2639,17 @@ async fn interrupted_refresh_recovers_only_a_durable_replacement(
 		tenant: row.tenant.clone(),
 		subject: row.subject.clone(),
 	};
-	let mut scope = restarted.repository.begin(&owner).await.unwrap();
 	assert_eq!(
-		scope
-			.owned(Provider::Chatgpt)
+		restarted
+			.repository
+			.read_snapshot(&owner)
 			.await
 			.unwrap()
+			.row
 			.unwrap()
 			.pinned_version,
 		row.pinned_version
 	);
-	scope.commit().await.unwrap();
 	let mut replacement_is_durable = false;
 	for version in encrypted
 		.versions(&row.tenant, &row.secret_resource)
@@ -2670,6 +2696,7 @@ async fn interrupted_refresh_recovers_only_a_durable_replacement(
 		fixture.cleanup().await;
 		return;
 	}
+	expire_refresh_claim(&fixture.f.store.control_pool, row.id).await;
 	let recovered = restarted.bearer(pin).await;
 	if after_commit {
 		assert_eq!(recovered.unwrap().expose_secret(), "plan-access-101");
@@ -2716,5 +2743,7 @@ async fn interrupted_refresh_recovers_only_a_durable_replacement(
 
 #[path = "plan_connections/recovery.rs"]
 mod recovery;
+#[path = "plan_connections/serialization.rs"]
+mod serialization;
 #[path = "plan_connections/upstream.rs"]
 mod upstream;

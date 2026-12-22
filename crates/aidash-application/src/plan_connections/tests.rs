@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::BTreeMap;
 use std::sync::Mutex as StdMutex;
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::Mutex;
 
 const TENANT: &str = "brave-otter-k3m9q2xa";
 const HOST: &str = "urn:uuid:0d5c0e5e-5d5a-4c4b-9a8e-1b2c3d4e5f60";
@@ -23,6 +23,7 @@ fn mapped(n: u128) -> Vec<MappedIdentity> {
 #[derive(Clone, Default)]
 struct Data {
 	rows: BTreeMap<Uuid, PlanConnection>,
+	claims: BTreeMap<Uuid, RefreshClaimState>,
 	mapped: Vec<MappedIdentity>,
 	events: Vec<String>,
 	/// Pending attempts ended by a committed disconnect.
@@ -31,6 +32,66 @@ struct Data {
 	failing_commits: usize,
 	/// Commits that succeed before `failing_commits` take effect.
 	passing_commits: usize,
+}
+impl Data {
+	fn owned(&self, owner: &Owner, provider: Provider) -> Option<PlanConnection> {
+		self.rows
+			.values()
+			.find(|row| {
+				row.tenant == owner.tenant
+					&& row.subject == owner.subject
+					&& row.provider == provider
+			})
+			.cloned()
+	}
+	fn claim_generation(&self, id: Uuid) -> i64 {
+		match self.claims.get(&id) {
+			Some(RefreshClaimState::Idle { generation })
+			| Some(RefreshClaimState::Uncertain { generation, .. }) => *generation,
+			Some(RefreshClaimState::Claimed { claim, .. })
+			| Some(RefreshClaimState::Dispatched { claim, .. }) => claim.generation,
+			None => 1,
+		}
+	}
+	fn claim_matches(&self, id: Uuid, expected: RefreshClaim) -> bool {
+		matches!(
+			self.claims.get(&id),
+			Some(RefreshClaimState::Claimed { claim, .. })
+				| Some(RefreshClaimState::Dispatched { claim, .. })
+				if *claim == expected
+		)
+	}
+	fn claim_active(&self, id: Uuid, now: DateTime<Utc>) -> bool {
+		matches!(
+			self.claims.get(&id),
+			Some(RefreshClaimState::Claimed { lease_until, .. })
+				| Some(RefreshClaimState::Dispatched { lease_until, .. })
+				if *lease_until > now
+		)
+	}
+	fn check_commit(&mut self) -> Result<()> {
+		if self.passing_commits > 0 {
+			self.passing_commits -= 1;
+			Ok(())
+		} else if self.failing_commits > 0 {
+			self.failing_commits -= 1;
+			Err(Error::Internal("database unavailable".into()))
+		} else {
+			Ok(())
+		}
+	}
+	fn expire_claims(&mut self) {
+		let past = Utc::now() - Duration::seconds(1);
+		for state in self.claims.values_mut() {
+			match state {
+				RefreshClaimState::Claimed { lease_until, .. }
+				| RefreshClaimState::Dispatched { lease_until, .. } => {
+					*lease_until = past;
+				}
+				RefreshClaimState::Idle { .. } | RefreshClaimState::Uncertain { .. } => {}
+			}
+		}
+	}
 }
 #[derive(Clone)]
 struct Repo(Arc<Mutex<Data>>);
@@ -42,21 +103,20 @@ impl Repo {
 		})))
 	}
 }
-struct Lease {
-	guard: OwnedMutexGuard<Data>,
-	data: Data,
-	owner: Owner,
-}
 #[async_trait]
 impl Repository for Repo {
-	async fn begin(&self, owner: &Owner) -> Result<Box<dyn Scope>> {
-		let guard = self.0.clone().lock_owned().await;
-		let data = guard.clone();
-		Ok(Box::new(Lease {
-			guard,
-			data,
-			owner: owner.clone(),
-		}))
+	async fn read_snapshot(&self, owner: &Owner) -> Result<Snapshot> {
+		let data = self.0.lock().await;
+		let row = data.owned(owner, Provider::Chatgpt);
+		let claim = row
+			.as_ref()
+			.and_then(|row| data.claims.get(&row.id).cloned());
+		Ok(Snapshot {
+			row,
+			mapped: data.mapped.clone(),
+			claim,
+			db_now: Utc::now(),
+		})
 	}
 	async fn owner_of(&self, id: Uuid) -> Result<Option<Owner>> {
 		Ok(self.0.lock().await.rows.get(&id).map(|row| Owner {
@@ -78,57 +138,606 @@ impl Repository for Repo {
 			})
 			.collect())
 	}
-}
-#[async_trait]
-impl Scope for Lease {
-	async fn owned(&mut self, provider: Provider) -> Result<Option<PlanConnection>> {
-		Ok(self
-			.data
-			.rows
-			.values()
-			.find(|row| {
-				row.tenant == self.owner.tenant
-					&& row.subject == self.owner.subject
-					&& row.provider == provider
-			})
-			.cloned())
-	}
-	async fn mapped_identities(&mut self) -> Result<Vec<MappedIdentity>> {
-		Ok(self.data.mapped.clone())
-	}
-	async fn insert(&mut self, value: &PlanConnection, event: &str, _: &str) -> Result<()> {
-		assert!(self.data.rows.insert(value.id, value.clone()).is_none());
-		self.data.events.push(event.into());
-		Ok(())
-	}
-	async fn save(&mut self, value: &PlanConnection, event: &str, _: &str) -> Result<()> {
-		self.data.rows.insert(value.id, value.clone());
-		self.data.events.push(event.into());
-		Ok(())
-	}
-	async fn delete(&mut self, value: &PlanConnection, event: &str, _: &str) -> Result<()> {
-		self.data.rows.remove(&value.id);
-		self.data.events.push(event.into());
-		Ok(())
-	}
-	async fn cancel_attempts(&mut self, _: Provider) -> Result<()> {
-		self.data.cancelled_attempts += 1;
-		Ok(())
-	}
-	async fn commit(mut self: Box<Self>) -> Result<()> {
-		if self.guard.passing_commits > 0 {
-			self.guard.passing_commits -= 1;
-		} else if self.guard.failing_commits > 0 {
-			self.guard.failing_commits -= 1;
-			return Err(Error::Internal("database unavailable".into()));
+	async fn insert_registered(
+		&self,
+		value: &PlanConnection,
+		expected_identity: Uuid,
+		reconnecting: bool,
+		event: &'static str,
+		_: &str,
+	) -> Result<bool> {
+		let mut data = self.0.lock().await;
+		if domain::sole_identity(&data.mapped) != Some(expected_identity) {
+			return Err(shared_subject());
 		}
-		let failing = self.guard.failing_commits;
-		let passing = self.guard.passing_commits;
-		*self.guard = Data {
-			failing_commits: failing,
-			passing_commits: passing,
-			..self.data.clone()
+		let owner = Owner {
+			tenant: value.tenant.clone(),
+			subject: value.subject.clone(),
 		};
+		if data.owned(&owner, Provider::Chatgpt).is_some() {
+			return Ok(false);
+		}
+		if reconnecting {
+			return Err(Error::Conflict(
+				"the Plan Connection was disconnected while reconnecting".into(),
+			));
+		}
+		data.check_commit()?;
+		assert!(data.rows.insert(value.id, value.clone()).is_none());
+		data.events.push(event.into());
+		Ok(true)
+	}
+	async fn save_reconnected(
+		&self,
+		owner: &Owner,
+		expected_identity: Uuid,
+		expected_revision: i64,
+		value: &PlanConnection,
+		event: &'static str,
+		_: &str,
+	) -> Result<()> {
+		let mut data = self.0.lock().await;
+		if domain::sole_identity(&data.mapped) != Some(expected_identity) {
+			return Err(shared_subject());
+		}
+		let current = data.owned(owner, Provider::Chatgpt).ok_or_else(|| {
+			Error::Conflict("the Plan Connection was disconnected while connecting".into())
+		})?;
+		if current.id != value.id || current.revision != expected_revision {
+			return Err(Error::Conflict("stale Plan Connection revision".into()));
+		}
+		if current.client_id != value.client_id {
+			return Err(Error::Invalid(
+				"Sign in with ChatGPT returned a different client".into(),
+			));
+		}
+		if current.account != value.account {
+			return Err(Error::Conflict(
+				"Sign in with ChatGPT authenticated a different ChatGPT account; \
+				 disconnect this Plan Connection before connecting another account"
+					.into(),
+			));
+		}
+		data.check_commit()?;
+		let next_gen = data.claim_generation(current.id) + 1;
+		data.rows.insert(value.id, value.clone());
+		data.claims.insert(
+			current.id,
+			RefreshClaimState::Idle {
+				generation: next_gen,
+			},
+		);
+		data.events.push(event.into());
+		Ok(())
+	}
+	async fn save_state(
+		&self,
+		owner: &Owner,
+		expected_revision: i64,
+		value: &PlanConnection,
+		event: &'static str,
+		_: &str,
+	) -> Result<bool> {
+		let mut data = self.0.lock().await;
+		let Some(current) = data.owned(owner, Provider::Chatgpt) else {
+			return Ok(false);
+		};
+		if current.id != value.id || current.revision != expected_revision {
+			return Ok(false);
+		}
+		data.check_commit()?;
+		data.rows.insert(value.id, value.clone());
+		data.events.push(event.into());
+		Ok(true)
+	}
+	async fn acquire_refresh_claim(
+		&self,
+		owner: &Owner,
+		pin: Pin,
+		expected_revision: i64,
+		lease: Duration,
+	) -> Result<ClaimOutcome> {
+		let mut data = self.0.lock().await;
+		let now = Utc::now();
+		let row = data
+			.owned(owner, Provider::Chatgpt)
+			.filter(|row| row.holds(pin))
+			.ok_or(Error::Plan(Failure::NotConnected))?;
+		if row.revision != expected_revision {
+			return Err(Error::Conflict("stale Plan Connection revision".into()));
+		}
+		let current = data
+			.claims
+			.get(&row.id)
+			.cloned()
+			.unwrap_or(RefreshClaimState::Idle { generation: 1 });
+		match current {
+			RefreshClaimState::Idle { generation } => {
+				let claim = RefreshClaim {
+					connection: row.id,
+					owner: Uuid::new_v4(),
+					generation: generation + 1,
+					base_revision: row.revision,
+				};
+				data.claims.insert(
+					row.id,
+					RefreshClaimState::Claimed {
+						claim,
+						lease_until: now + lease,
+					},
+				);
+				Ok(ClaimOutcome::Acquired(claim))
+			}
+			RefreshClaimState::Claimed { lease_until, .. }
+			| RefreshClaimState::Dispatched { lease_until, .. }
+				if lease_until > now =>
+			{
+				Ok(ClaimOutcome::Busy)
+			}
+			RefreshClaimState::Claimed { claim, .. } => {
+				let generation = claim.generation + 1;
+				data.claims.insert(
+					row.id,
+					RefreshClaimState::Uncertain {
+						generation,
+						base_revision: claim.base_revision,
+						intent_version: None,
+					},
+				);
+				Ok(ClaimOutcome::Uncertain {
+					generation,
+					base_revision: claim.base_revision,
+					intent_version: None,
+				})
+			}
+			RefreshClaimState::Dispatched {
+				claim,
+				intent_version,
+				..
+			} => {
+				let generation = claim.generation + 1;
+				data.claims.insert(
+					row.id,
+					RefreshClaimState::Uncertain {
+						generation,
+						base_revision: claim.base_revision,
+						intent_version: Some(intent_version.clone()),
+					},
+				);
+				Ok(ClaimOutcome::Uncertain {
+					generation,
+					base_revision: claim.base_revision,
+					intent_version: Some(intent_version),
+				})
+			}
+			RefreshClaimState::Uncertain {
+				generation,
+				base_revision,
+				intent_version,
+			} => Ok(ClaimOutcome::Uncertain {
+				generation,
+				base_revision,
+				intent_version,
+			}),
+		}
+	}
+	async fn mark_refresh_dispatched(
+		&self,
+		owner: &Owner,
+		expected: RefreshClaim,
+		intent_version: &str,
+		lease: Duration,
+	) -> Result<bool> {
+		let mut data = self.0.lock().await;
+		let now = Utc::now();
+		let Some(row) = data.owned(owner, Provider::Chatgpt) else {
+			return Ok(false);
+		};
+		if row.id != expected.connection
+			|| row.revision != expected.base_revision
+			|| row.state != State::Active
+		{
+			return Ok(false);
+		}
+		let Some(RefreshClaimState::Claimed { claim, lease_until }) =
+			data.claims.get(&row.id).cloned()
+		else {
+			return Ok(false);
+		};
+		if claim != expected {
+			return Ok(false);
+		}
+		if lease_until <= now {
+			data.claims.insert(
+				row.id,
+				RefreshClaimState::Uncertain {
+					generation: claim.generation + 1,
+					base_revision: claim.base_revision,
+					intent_version: None,
+				},
+			);
+			return Ok(false);
+		}
+		data.claims.insert(
+			row.id,
+			RefreshClaimState::Dispatched {
+				claim,
+				lease_until: now + lease,
+				intent_version: intent_version.to_owned(),
+			},
+		);
+		Ok(true)
+	}
+	async fn commit_refreshed(
+		&self,
+		owner: &Owner,
+		expected: RefreshClaim,
+		intent_version: &str,
+		value: &PlanConnection,
+		event: &'static str,
+		_: &str,
+	) -> Result<CommitRefreshOutcome> {
+		let mut data = self.0.lock().await;
+		let now = Utc::now();
+		let Some(current) = data.owned(owner, Provider::Chatgpt) else {
+			return Ok(CommitRefreshOutcome::Stale);
+		};
+		if current.id != expected.connection
+			|| current.id != value.id
+			|| current.revision != expected.base_revision
+			|| current.state != State::Active
+		{
+			return Ok(CommitRefreshOutcome::Stale);
+		}
+		let Some(RefreshClaimState::Dispatched {
+			claim,
+			lease_until,
+			intent_version: stored_intent,
+		}) = data.claims.get(&current.id).cloned()
+		else {
+			return Ok(CommitRefreshOutcome::Stale);
+		};
+		if claim != expected || stored_intent != intent_version {
+			return Ok(CommitRefreshOutcome::Stale);
+		}
+		if lease_until <= now {
+			data.claims.insert(
+				current.id,
+				RefreshClaimState::Uncertain {
+					generation: claim.generation + 1,
+					base_revision: claim.base_revision,
+					intent_version: Some(stored_intent),
+				},
+			);
+			return Ok(CommitRefreshOutcome::Expired);
+		}
+		data.check_commit()?;
+		let next_gen = claim.generation + 1;
+		data.rows.insert(value.id, value.clone());
+		data.claims.insert(
+			current.id,
+			RefreshClaimState::Idle {
+				generation: next_gen,
+			},
+		);
+		data.events.push(event.into());
+		Ok(CommitRefreshOutcome::Committed)
+	}
+	async fn commit_recovered(
+		&self,
+		owner: &Owner,
+		expected_revision: i64,
+		expected_generation: Option<i64>,
+		value: &PlanConnection,
+		event: &'static str,
+		_: &str,
+	) -> Result<bool> {
+		let mut data = self.0.lock().await;
+		let Some(current) = data.owned(owner, Provider::Chatgpt) else {
+			return Ok(false);
+		};
+		if current.id != value.id
+			|| current.revision != expected_revision
+			|| current.state != State::Active
+		{
+			return Ok(false);
+		}
+		let cur_state = data
+			.claims
+			.get(&current.id)
+			.cloned()
+			.unwrap_or(RefreshClaimState::Idle { generation: 1 });
+		let generation = match cur_state {
+			RefreshClaimState::Idle { generation }
+			| RefreshClaimState::Uncertain { generation, .. } => generation,
+			_ => return Ok(false),
+		};
+		if expected_generation.is_some_and(|expected| expected != generation) {
+			return Ok(false);
+		}
+		data.check_commit()?;
+		data.rows.insert(value.id, value.clone());
+		data.claims.insert(
+			current.id,
+			RefreshClaimState::Idle {
+				generation: generation + 1,
+			},
+		);
+		data.events.push(event.into());
+		Ok(true)
+	}
+	async fn mark_refresh_uncertain(
+		&self,
+		owner: &Owner,
+		expected_claim: Option<RefreshClaim>,
+		expected_revision: i64,
+		expected_generation: Option<i64>,
+		intent_version: Option<String>,
+		strand: Option<StateUpdate>,
+	) -> Result<bool> {
+		let mut data = self.0.lock().await;
+		let now = Utc::now();
+		let Some(current) = data.owned(owner, Provider::Chatgpt) else {
+			return Ok(false);
+		};
+		if current.revision != expected_revision {
+			return Ok(false);
+		}
+		let (generation, base_revision, existing_intent) = match expected_claim {
+			Some(expected) => {
+				if current.id != expected.connection || !data.claim_matches(current.id, expected) {
+					return Ok(false);
+				}
+				let existing_intent = match data.claims.get(&current.id) {
+					Some(RefreshClaimState::Dispatched { intent_version, .. }) => {
+						Some(intent_version.clone())
+					}
+					_ => None,
+				};
+				(expected.generation, expected.base_revision, existing_intent)
+			}
+			None => {
+				let cur_gen = data.claim_generation(current.id);
+				if expected_generation.is_some_and(|expected| expected != cur_gen) {
+					return Ok(false);
+				}
+				if data.claim_active(current.id, now) {
+					return Ok(false);
+				}
+				let (base_revision, existing_intent) = match data.claims.get(&current.id) {
+					Some(RefreshClaimState::Uncertain {
+						base_revision,
+						intent_version,
+						..
+					}) => (*base_revision, intent_version.clone()),
+					Some(RefreshClaimState::Dispatched {
+						claim,
+						intent_version,
+						..
+					}) => (claim.base_revision, Some(intent_version.clone())),
+					Some(RefreshClaimState::Claimed { claim, .. }) => (claim.base_revision, None),
+					_ => (current.revision, None),
+				};
+				(cur_gen, base_revision, existing_intent)
+			}
+		};
+		let next_base = strand
+			.as_ref()
+			.map_or(base_revision, |update| update.row.revision);
+		if let Some(update) = strand {
+			data.check_commit()?;
+			data.rows.insert(update.row.id, update.row);
+			data.events.push(update.event.into());
+		}
+		data.claims.insert(
+			current.id,
+			RefreshClaimState::Uncertain {
+				generation: generation + 1,
+				base_revision: next_base,
+				intent_version: intent_version.or(existing_intent),
+			},
+		);
+		Ok(true)
+	}
+	async fn release_refresh_claim(
+		&self,
+		owner: &Owner,
+		expected: RefreshClaim,
+		intent_version: Option<String>,
+	) -> Result<bool> {
+		let mut data = self.0.lock().await;
+		let now = Utc::now();
+		let Some(current) = data.owned(owner, Provider::Chatgpt) else {
+			return Ok(false);
+		};
+		if current.id != expected.connection || !data.claim_matches(current.id, expected) {
+			return Ok(false);
+		}
+		let (stored_intent, lease_until) = match data.claims.get(&current.id) {
+			Some(RefreshClaimState::Claimed { lease_until, .. }) => (None, *lease_until),
+			Some(RefreshClaimState::Dispatched {
+				lease_until,
+				intent_version,
+				..
+			}) => (Some(intent_version.clone()), *lease_until),
+			_ => return Ok(false),
+		};
+		if stored_intent != intent_version || lease_until <= now {
+			return Ok(false);
+		}
+		data.claims.insert(
+			current.id,
+			RefreshClaimState::Idle {
+				generation: expected.generation + 1,
+			},
+		);
+		Ok(true)
+	}
+	async fn release_undispatched_expired_claim(
+		&self,
+		owner: &Owner,
+		expected_generation: i64,
+		expected_revision: i64,
+	) -> Result<bool> {
+		let mut data = self.0.lock().await;
+		let Some(current) = data.owned(owner, Provider::Chatgpt) else {
+			return Ok(false);
+		};
+		if current.revision != expected_revision {
+			return Ok(false);
+		}
+		let Some(RefreshClaimState::Uncertain {
+			generation,
+			base_revision,
+			intent_version,
+		}) = data.claims.get(&current.id).cloned()
+		else {
+			return Ok(false);
+		};
+		if generation != expected_generation
+			|| base_revision != expected_revision
+			|| intent_version.is_some()
+		{
+			return Ok(false);
+		}
+		data.claims.insert(
+			current.id,
+			RefreshClaimState::Idle {
+				generation: generation + 1,
+			},
+		);
+		Ok(true)
+	}
+	async fn finish_discard(
+		&self,
+		owner: &Owner,
+		expected_claim: Option<RefreshClaim>,
+		expected_revision: i64,
+		value: &PlanConnection,
+		event: &'static str,
+		_: &str,
+	) -> Result<bool> {
+		let mut data = self.0.lock().await;
+		let now = Utc::now();
+		let Some(current) = data.owned(owner, Provider::Chatgpt) else {
+			return Ok(false);
+		};
+		if current.id != value.id || current.revision != expected_revision {
+			return Ok(false);
+		}
+		match expected_claim {
+			Some(expected) => {
+				if current.id != expected.connection
+					|| !data.claim_matches(current.id, expected)
+					|| !data.claim_active(current.id, now)
+				{
+					return Ok(false);
+				}
+			}
+			None => {
+				if data.claim_active(current.id, now) {
+					return Ok(false);
+				}
+			}
+		}
+		data.check_commit()?;
+		let next_gen = data.claim_generation(current.id) + 1;
+		data.rows.insert(value.id, value.clone());
+		data.claims.insert(
+			current.id,
+			RefreshClaimState::Idle {
+				generation: next_gen,
+			},
+		);
+		data.events.push(event.into());
+		Ok(true)
+	}
+	async fn begin_disconnect(
+		&self,
+		owner: &Owner,
+		expected_revision: i64,
+	) -> Result<Option<PlanConnection>> {
+		let mut data = self.0.lock().await;
+		let Some(row) = data.owned(owner, Provider::Chatgpt) else {
+			data.cancelled_attempts += 1;
+			return Ok(None);
+		};
+		row.check_revision(expected_revision)?;
+		let next_gen = data.claim_generation(row.id) + 1;
+		let retained_intent = match data.claims.get(&row.id) {
+			Some(RefreshClaimState::Dispatched { intent_version, .. }) => {
+				Some(intent_version.clone())
+			}
+			Some(RefreshClaimState::Uncertain { intent_version, .. }) => intent_version.clone(),
+			_ => None,
+		};
+		data.claims.insert(
+			row.id,
+			RefreshClaimState::Uncertain {
+				generation: next_gen,
+				base_revision: row.revision,
+				intent_version: retained_intent,
+			},
+		);
+		Ok(Some(row))
+	}
+	async fn begin_retire(
+		&self,
+		owner: &Owner,
+		only_if_unmapped: bool,
+	) -> Result<Option<PlanConnection>> {
+		let mut data = self.0.lock().await;
+		let Some(row) = data.owned(owner, Provider::Chatgpt) else {
+			return Ok(None);
+		};
+		if only_if_unmapped && row.owner_mapped(&data.mapped) {
+			return Ok(None);
+		}
+		let next_gen = data.claim_generation(row.id) + 1;
+		let retained_intent = match data.claims.get(&row.id) {
+			Some(RefreshClaimState::Dispatched { intent_version, .. }) => {
+				Some(intent_version.clone())
+			}
+			Some(RefreshClaimState::Uncertain { intent_version, .. }) => intent_version.clone(),
+			_ => None,
+		};
+		data.claims.insert(
+			row.id,
+			RefreshClaimState::Uncertain {
+				generation: next_gen,
+				base_revision: row.revision,
+				intent_version: retained_intent,
+			},
+		);
+		Ok(Some(row))
+	}
+	async fn finish_disconnect(
+		&self,
+		value: &PlanConnection,
+		cancel_attempts: bool,
+		event: &'static str,
+		_: &str,
+	) -> Result<()> {
+		let mut data = self.0.lock().await;
+		if cancel_attempts {
+			let Some(current) = data.rows.get(&value.id) else {
+				return Err(Error::NotFound("Plan Connection not found".into()));
+			};
+			if current.revision != value.revision {
+				return Err(Error::Conflict("stale Plan Connection revision".into()));
+			}
+			data.cancelled_attempts += 1;
+		} else if data
+			.rows
+			.get(&value.id)
+			.is_some_and(|current| current.revision != value.revision)
+		{
+			return Err(Error::Conflict("stale Plan Connection revision".into()));
+		}
+		data.check_commit()?;
+		data.rows.remove(&value.id);
+		data.claims.remove(&value.id);
+		data.events.push(event.into());
 		Ok(())
 	}
 }
@@ -1328,6 +1937,7 @@ async fn rotated_tokens_are_abandoned_only_before_local_durability(
 		assert!(fixture.store.plaintexts().is_empty());
 	} else {
 		assert!(matches!(result, Err(Error::Internal(_))));
+		fixture.repo.0.lock().await.expire_claims();
 		assert_eq!(
 			fixture.service.bearer(pin).await.unwrap().expose_secret(),
 			"access-r1"
@@ -1729,6 +2339,7 @@ async fn discards_lost_after_their_cleanup_are_recorded_by_the_next_call() {
 		fixture.service.bearer(pin).await,
 		Err(Error::Internal(_))
 	));
+	fixture.repo.0.lock().await.expire_claims();
 	assert_eq!(only_row(&fixture).await.state, State::Active);
 	assert!(fixture.store.plaintexts().is_empty());
 	for _ in 0..2 {

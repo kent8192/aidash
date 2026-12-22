@@ -1,10 +1,20 @@
-//! Plan Connection lifecycle (ADR 0007, ADR 0031). The server runs Sign in
-//! with ChatGPT: it keeps the `state`, the `nonce` and the PKCE verifier, and
-//! it alone exchanges the code. The callback URL reaches it from a desktop
-//! relay or a paste. Plan Tokens go straight into the Secret
-//! Store; only a narrow read port returns them, for one call.
+//! Plan Connection lifecycle (ADR 0007, ADR 0031, ADR 0234). The server runs
+//! Sign in with ChatGPT: it keeps the `state`, the `nonce` and the PKCE
+//! verifier, and it alone exchanges the code. The callback URL reaches it from
+//! a desktop relay or a paste. Plan Tokens go straight into the Secret Store;
+//! only a narrow read port returns them, for one call.
+//!
+//! OIDC refreshes are serialized durably across all workers and service
+//! instances via a persisted refresh claim carrying a monotonic fencing
+//! generation, lease owner/expiry, dispatch phase, and intent version. Every
+//! database phase commits and closes its transaction before any Secret Store
+//! or OIDC HTTP call runs. If a claim expires after dispatch (or crashes
+//! before rotated credential storage completes), the expired claim never
+//! silently authorizes a second refresh: it transitions to `uncertain`,
+//! reconciles any durable replacement, and otherwise requires explicit
+//! reconnection.
 use crate::{
-	Error, Result,
+	Error, OutsideTx, Result,
 	provider_access::KeyMaterialReader,
 	provider_authorization::{challenge, random_secret},
 	provider_credentials::Store,
@@ -24,14 +34,97 @@ use uuid::Uuid;
 /// How long a pending authorization waits for its callback URL. It covers
 /// the consent page and, for a paste, copying the address back.
 pub const LIFETIME_MINUTES: i64 = 15;
+/// Lease lifetime of one durable refresh claim. An expired claim never
+/// silently authorizes another refresh; it moves to `uncertain` instead.
+pub const REFRESH_LEASE_SECONDS: i64 = 60;
 /// The actor recorded for writes no person made, such as a call's refresh.
 pub const SYSTEM_ACTOR: &str = "system";
+/// Bounded retry count when concurrent writers advance revision/generation
+/// while reading or reconciling a connection snapshot.
+const MAX_SNAPSHOT_RELOADS: usize = 4;
 
 /// The subject that owns a Plan Connection, in its Tenant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Owner {
 	pub tenant: String,
 	pub subject: String,
+}
+
+/// Fenced ownership token and monotonic generation for one refresh attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshClaim {
+	pub connection: Uuid,
+	pub owner: Uuid,
+	pub generation: i64,
+	pub base_revision: i64,
+}
+
+/// Durable phase of a connection's refresh claim row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshClaimState {
+	Idle {
+		generation: i64,
+	},
+	Claimed {
+		claim: RefreshClaim,
+		lease_until: DateTime<Utc>,
+	},
+	Dispatched {
+		claim: RefreshClaim,
+		lease_until: DateTime<Utc>,
+		intent_version: String,
+	},
+	Uncertain {
+		generation: i64,
+		base_revision: i64,
+		intent_version: Option<String>,
+	},
+}
+
+/// Atomic result of trying to acquire a durable refresh claim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaimOutcome {
+	/// Caller won the durable claim (`state = 'claimed'`, transaction committed).
+	Acquired(RefreshClaim),
+	/// Another worker holds an unexpired claim. Never send a duplicate refresh.
+	Busy,
+	/// A previous claim expired (or is already marked `uncertain`). Reconcile
+	/// any durable replacement first; never silently start a second refresh.
+	Uncertain {
+		generation: i64,
+		base_revision: i64,
+		intent_version: Option<String>,
+	},
+}
+
+/// Atomic result of a fenced post-refresh metadata commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitRefreshOutcome {
+	/// Metadata updated and claim released to `idle` with incremented generation.
+	Committed,
+	/// Claim owner, generation, base revision, or intent version did not match.
+	Stale,
+	/// Lease expired before commit; the claim has been moved to `uncertain`
+	/// with an incremented generation so the late write is rejected.
+	Expired,
+}
+
+/// Owned connection state update paired with its audit event and actor.
+#[derive(Debug, Clone)]
+pub struct StateUpdate {
+	pub row: PlanConnection,
+	pub event: &'static str,
+	pub actor: String,
+}
+
+/// Point-in-time read of one owner's Plan Connection, mapped identities, and
+/// durable refresh claim, captured with database time in one short transaction.
+#[derive(Debug, Clone)]
+pub struct Snapshot {
+	pub row: Option<PlanConnection>,
+	pub mapped: Vec<MappedIdentity>,
+	pub claim: Option<RefreshClaimState>,
+	pub db_now: DateTime<Utc>,
 }
 
 /// The host-held half of one authorization. The browser or desktop client
@@ -136,32 +229,356 @@ pub trait Authorization: Send + Sync {
 	async fn models(&self, access_token: &SecretString) -> Result<Vec<PlanModel>>;
 }
 
-/// One owner's scope. Every write of the owner's Plan Connections, including
-/// a call's refresh, holds it, so a rotating refresh token is never raced.
-#[async_trait]
-pub trait Scope: Send {
-	async fn owned(&mut self, provider: Provider) -> Result<Option<PlanConnection>>;
-	/// External Identities that hold an enabled Mapping to the owner, each
-	/// marked when disabled. Identity Disablement therefore pauses a
-	/// connection without deleting it.
-	async fn mapped_identities(&mut self) -> Result<Vec<MappedIdentity>>;
-	async fn insert(&mut self, value: &PlanConnection, event: &str, actor: &str) -> Result<()>;
-	async fn save(&mut self, value: &PlanConnection, event: &str, actor: &str) -> Result<()>;
-	async fn delete(&mut self, value: &PlanConnection, event: &str, actor: &str) -> Result<()>;
-	/// Ends every pending Sign in with ChatGPT attempt of the owner for
-	/// `provider`, in any session, so none of their callbacks can bring a
-	/// disconnected connection back.
-	async fn cancel_attempts(&mut self, provider: Provider) -> Result<()>;
-	async fn commit(self: Box<Self>) -> Result<()>;
-}
+/// Self-contained short-transaction persistence for Plan Connections.
+///
+/// Every method commits or rolls back its database transaction before
+/// returning, so no lock or transaction ever spans a Secret Store or OIDC
+/// HTTP call. Capability-bound `*_with` methods execute through
+/// `Pool::scoped_with` in database-backed adapters.
 #[async_trait]
 pub trait Repository: Send + Sync {
-	async fn begin(&self, owner: &Owner) -> Result<Box<dyn Scope>>;
-	/// The owner of one connection, read without the lock to pick a scope.
+	/// Reads the owner's Plan Connection, mapped identities, refresh claim, and
+	/// database timestamp in one short transaction.
+	async fn read_snapshot(&self, owner: &Owner) -> Result<Snapshot>;
+	async fn read_snapshot_with(&self, outside: &mut OutsideTx, owner: &Owner) -> Result<Snapshot> {
+		outside
+			.exclusive(async || self.read_snapshot(owner).await)
+			.await
+	}
+
+	/// The owner of one connection, read in one short transaction.
 	async fn owner_of(&self, id: Uuid) -> Result<Option<Owner>>;
-	/// The owners of every Plan Connection in one Tenant, read without locks
-	/// to pick scopes.
+	async fn owner_of_with(&self, outside: &mut OutsideTx, id: Uuid) -> Result<Option<Owner>> {
+		outside.exclusive(async || self.owner_of(id).await).await
+	}
+
+	/// The owners of every Plan Connection in one Tenant.
 	async fn owners(&self, tenant: &str) -> Result<Vec<Owner>>;
+
+	/// Inserts the initial registration row under the owner lock if none
+	/// exists. Returns `true` when this call created the row.
+	async fn insert_registered(
+		&self,
+		value: &PlanConnection,
+		expected_identity: Uuid,
+		reconnecting: bool,
+		event: &'static str,
+		actor: &str,
+	) -> Result<bool>;
+
+	/// Commits a connected or reconnected grant when `expected_identity` is
+	/// still sole and the stored row matches `expected_revision`, `client_id`,
+	/// and `account`. Resets any refresh claim to `idle` while incrementing its
+	/// fencing generation so late writes from prior refreshes are rejected.
+	async fn save_reconnected(
+		&self,
+		owner: &Owner,
+		expected_identity: Uuid,
+		expected_revision: i64,
+		value: &PlanConnection,
+		event: &'static str,
+		actor: &str,
+	) -> Result<()>;
+
+	/// Saves a non-refresh state transition if the row still matches `id` and
+	/// `expected_revision`. Returns `false` on mismatch.
+	async fn save_state(
+		&self,
+		owner: &Owner,
+		expected_revision: i64,
+		value: &PlanConnection,
+		event: &'static str,
+		actor: &str,
+	) -> Result<bool>;
+	async fn save_state_with(
+		&self,
+		outside: &mut OutsideTx,
+		owner: &Owner,
+		expected_revision: i64,
+		value: &PlanConnection,
+		event: &'static str,
+		actor: &str,
+	) -> Result<bool> {
+		outside
+			.exclusive(async || {
+				self.save_state(owner, expected_revision, value, event, actor)
+					.await
+			})
+			.await
+	}
+
+	/// Atomically acquires a refresh claim with a monotonic fencing generation
+	/// using database time. An unexpired claim returns [`ClaimOutcome::Busy`].
+	/// An expired claim (`claimed` or `dispatched`) moves to `uncertain` with
+	/// an incremented generation and returns [`ClaimOutcome::Uncertain`].
+	async fn acquire_refresh_claim(
+		&self,
+		owner: &Owner,
+		pin: Pin,
+		expected_revision: i64,
+		lease: Duration,
+	) -> Result<ClaimOutcome>;
+	async fn acquire_refresh_claim_with(
+		&self,
+		outside: &mut OutsideTx,
+		owner: &Owner,
+		pin: Pin,
+		expected_revision: i64,
+		lease: Duration,
+	) -> Result<ClaimOutcome> {
+		outside
+			.exclusive(async || {
+				self.acquire_refresh_claim(owner, pin, expected_revision, lease)
+					.await
+			})
+			.await
+	}
+
+	/// Records that the refresh intent is durable and OIDC dispatch is about to
+	/// begin, fenced on `(owner, generation, base_revision)` and unexpired
+	/// lease. Returns `false` if ownership was lost; caller must not dispatch.
+	async fn mark_refresh_dispatched(
+		&self,
+		owner: &Owner,
+		claim: RefreshClaim,
+		intent_version: &str,
+		lease: Duration,
+	) -> Result<bool>;
+	async fn mark_refresh_dispatched_with(
+		&self,
+		outside: &mut OutsideTx,
+		owner: &Owner,
+		claim: RefreshClaim,
+		intent_version: &str,
+		lease: Duration,
+	) -> Result<bool> {
+		outside
+			.exclusive(async || {
+				self.mark_refresh_dispatched(owner, claim, intent_version, lease)
+					.await
+			})
+			.await
+	}
+
+	/// Commits rotated connection metadata fenced on the exact `(owner,
+	/// generation, base_revision, intent_version)` and an unexpired lease.
+	/// Expired claims transition to `uncertain` with incremented generation and
+	/// return [`CommitRefreshOutcome::Expired`].
+	async fn commit_refreshed(
+		&self,
+		owner: &Owner,
+		claim: RefreshClaim,
+		intent_version: &str,
+		value: &PlanConnection,
+		event: &'static str,
+		actor: &str,
+	) -> Result<CommitRefreshOutcome>;
+	async fn commit_refreshed_with(
+		&self,
+		outside: &mut OutsideTx,
+		owner: &Owner,
+		claim: RefreshClaim,
+		intent_version: &str,
+		value: &PlanConnection,
+		event: &'static str,
+		actor: &str,
+	) -> Result<CommitRefreshOutcome> {
+		outside
+			.exclusive(async || {
+				self.commit_refreshed(owner, claim, intent_version, value, event, actor)
+					.await
+			})
+			.await
+	}
+
+	/// Adopts a durable Secret Store replacement during recovery when the row
+	/// still matches `expected_revision` and the claim (if present) is `idle`
+	/// or `uncertain` at `expected_generation`. Resets the claim to `idle` with
+	/// an incremented generation.
+	async fn commit_recovered(
+		&self,
+		owner: &Owner,
+		expected_revision: i64,
+		expected_generation: Option<i64>,
+		value: &PlanConnection,
+		event: &'static str,
+		actor: &str,
+	) -> Result<bool>;
+	async fn commit_recovered_with(
+		&self,
+		outside: &mut OutsideTx,
+		owner: &Owner,
+		expected_revision: i64,
+		expected_generation: Option<i64>,
+		value: &PlanConnection,
+		event: &'static str,
+		actor: &str,
+	) -> Result<bool> {
+		outside
+			.exclusive(async || {
+				self.commit_recovered(
+					owner,
+					expected_revision,
+					expected_generation,
+					value,
+					event,
+					actor,
+				)
+				.await
+			})
+			.await
+	}
+
+	/// Moves the claim to `uncertain` with an incremented generation (clearing
+	/// owner/lease so late writes fail), optionally recording a connection
+	/// state update (such as `NeedsReconnection`) in the same transaction.
+	#[allow(clippy::too_many_arguments)]
+	async fn mark_refresh_uncertain(
+		&self,
+		owner: &Owner,
+		claim: Option<RefreshClaim>,
+		expected_revision: i64,
+		expected_generation: Option<i64>,
+		intent_version: Option<String>,
+		strand: Option<StateUpdate>,
+	) -> Result<bool>;
+	#[allow(clippy::too_many_arguments)]
+	async fn mark_refresh_uncertain_with(
+		&self,
+		outside: &mut OutsideTx,
+		owner: &Owner,
+		claim: Option<RefreshClaim>,
+		expected_revision: i64,
+		expected_generation: Option<i64>,
+		intent_version: Option<String>,
+		strand: Option<StateUpdate>,
+	) -> Result<bool> {
+		outside
+			.exclusive(async || {
+				self.mark_refresh_uncertain(
+					owner,
+					claim,
+					expected_revision,
+					expected_generation,
+					intent_version,
+					strand,
+				)
+				.await
+			})
+			.await
+	}
+
+	/// Releases an owned claim back to `idle` (incrementing generation) only
+	/// when the caller proved no token rotation occurred (e.g., failed intent
+	/// write before dispatch or confirmed provider `Unavailable` rejection).
+	async fn release_refresh_claim(
+		&self,
+		owner: &Owner,
+		claim: RefreshClaim,
+		intent_version: Option<String>,
+	) -> Result<bool>;
+	async fn release_refresh_claim_with(
+		&self,
+		outside: &mut OutsideTx,
+		owner: &Owner,
+		claim: RefreshClaim,
+		intent_version: Option<String>,
+	) -> Result<bool> {
+		outside
+			.exclusive(async || {
+				self.release_refresh_claim(owner, claim, intent_version)
+					.await
+			})
+			.await
+	}
+
+	/// Releases an `uncertain` claim back to `idle` (incrementing generation)
+	/// only when `intent_version` is `NULL` (dispatch never committed) and the
+	/// Secret Store scan found no `RefreshIntent` or `Replacement`.
+	async fn release_undispatched_expired_claim(
+		&self,
+		owner: &Owner,
+		expected_generation: i64,
+		expected_revision: i64,
+	) -> Result<bool>;
+	async fn release_undispatched_expired_claim_with(
+		&self,
+		outside: &mut OutsideTx,
+		owner: &Owner,
+		expected_generation: i64,
+		expected_revision: i64,
+	) -> Result<bool> {
+		outside
+			.exclusive(async || {
+				self.release_undispatched_expired_claim(
+					owner,
+					expected_generation,
+					expected_revision,
+				)
+				.await
+			})
+			.await
+	}
+
+	/// Commits a terminal discard (`NeedsReconnection`, `pinned_version = None`)
+	/// and resets the claim to `idle` with incremented generation. When `claim`
+	/// is `Some`, enforces exact `(owner, generation, base_revision)` and an
+	/// unexpired lease; when `None`, refuses if an unexpired claim is active.
+	async fn finish_discard(
+		&self,
+		owner: &Owner,
+		claim: Option<RefreshClaim>,
+		expected_revision: i64,
+		value: &PlanConnection,
+		event: &'static str,
+		actor: &str,
+	) -> Result<bool>;
+	async fn finish_discard_with(
+		&self,
+		outside: &mut OutsideTx,
+		owner: &Owner,
+		claim: Option<RefreshClaim>,
+		expected_revision: i64,
+		value: &PlanConnection,
+		event: &'static str,
+		actor: &str,
+	) -> Result<bool> {
+		outside
+			.exclusive(async || {
+				self.finish_discard(owner, claim, expected_revision, value, event, actor)
+					.await
+			})
+			.await
+	}
+
+	/// Validates `expected_revision` and fences out concurrent refreshes by
+	/// advancing the claim to `uncertain` with incremented generation without
+	/// changing the connection's `revision`. If no connection exists, cancels
+	/// pending authorization attempts and returns `Ok(None)`.
+	async fn begin_disconnect(
+		&self,
+		owner: &Owner,
+		expected_revision: i64,
+	) -> Result<Option<PlanConnection>>;
+
+	/// Checks whether the owner has a connection to retire (optionally only
+	/// when unmapped) and fences out concurrent refreshes without deleting the
+	/// row yet.
+	async fn begin_retire(
+		&self,
+		owner: &Owner,
+		only_if_unmapped: bool,
+	) -> Result<Option<PlanConnection>>;
+
+	/// Deletes the connection row (and pending authorization attempts when
+	/// `cancel_attempts` is `true`) once `id` and `revision` still match.
+	async fn finish_disconnect(
+		&self,
+		value: &PlanConnection,
+		cancel_attempts: bool,
+		event: &'static str,
+		actor: &str,
+	) -> Result<()>;
 }
 
 /// What a pending authorization contributes to its completion.
@@ -358,61 +775,462 @@ fn plan_unavailable() -> Error {
 	)
 }
 
+fn claim_is_active(claim: Option<&RefreshClaimState>, db_now: DateTime<Utc>) -> bool {
+	matches!(
+		claim,
+		Some(RefreshClaimState::Claimed { lease_until, .. })
+			| Some(RefreshClaimState::Dispatched { lease_until, .. })
+			if *lease_until > db_now
+	)
+}
+
+fn claim_matches(current: Option<&RefreshClaimState>, expected: RefreshClaim) -> bool {
+	matches!(
+		current,
+		Some(RefreshClaimState::Claimed { claim, .. })
+			| Some(RefreshClaimState::Dispatched { claim, .. })
+			if *claim == expected
+	)
+}
+
+enum RecoveryOutcome {
+	Clean,
+	Recovered,
+	NeedsReconnection,
+	Reload,
+}
+
+/// Optional `&mut OutsideTx` capability threaded through the refresh protocol
+/// so callers holding an `OutsideTx` enforce exclusive borrowing through
+/// `Pool::scoped_with` and `outside.exclusive`, while HTTP/CLI callers run
+/// identical short committed transactions.
+enum TxBoundary<'a> {
+	Token(&'a mut OutsideTx),
+	ShortTx,
+}
+
+impl TxBoundary<'_> {
+	async fn read_snapshot(&mut self, repo: &dyn Repository, owner: &Owner) -> Result<Snapshot> {
+		match self {
+			Self::Token(outside) => repo.read_snapshot_with(*outside, owner).await,
+			Self::ShortTx => repo.read_snapshot(owner).await,
+		}
+	}
+
+	async fn owner_of(&mut self, repo: &dyn Repository, id: Uuid) -> Result<Option<Owner>> {
+		match self {
+			Self::Token(outside) => repo.owner_of_with(*outside, id).await,
+			Self::ShortTx => repo.owner_of(id).await,
+		}
+	}
+
+	async fn save_state(
+		&mut self,
+		repo: &dyn Repository,
+		owner: &Owner,
+		expected_revision: i64,
+		value: &PlanConnection,
+		event: &'static str,
+		actor: &str,
+	) -> Result<bool> {
+		match self {
+			Self::Token(outside) => {
+				repo.save_state_with(*outside, owner, expected_revision, value, event, actor)
+					.await
+			}
+			Self::ShortTx => {
+				repo.save_state(owner, expected_revision, value, event, actor)
+					.await
+			}
+		}
+	}
+
+	async fn acquire_refresh_claim(
+		&mut self,
+		repo: &dyn Repository,
+		owner: &Owner,
+		pin: Pin,
+		expected_revision: i64,
+		lease: Duration,
+	) -> Result<ClaimOutcome> {
+		match self {
+			Self::Token(outside) => {
+				repo.acquire_refresh_claim_with(*outside, owner, pin, expected_revision, lease)
+					.await
+			}
+			Self::ShortTx => {
+				repo.acquire_refresh_claim(owner, pin, expected_revision, lease)
+					.await
+			}
+		}
+	}
+
+	async fn mark_refresh_dispatched(
+		&mut self,
+		repo: &dyn Repository,
+		owner: &Owner,
+		claim: RefreshClaim,
+		intent_version: &str,
+		lease: Duration,
+	) -> Result<bool> {
+		match self {
+			Self::Token(outside) => {
+				repo.mark_refresh_dispatched_with(*outside, owner, claim, intent_version, lease)
+					.await
+			}
+			Self::ShortTx => {
+				repo.mark_refresh_dispatched(owner, claim, intent_version, lease)
+					.await
+			}
+		}
+	}
+
+	async fn commit_refreshed(
+		&mut self,
+		repo: &dyn Repository,
+		owner: &Owner,
+		claim: RefreshClaim,
+		intent_version: &str,
+		value: &PlanConnection,
+		event: &'static str,
+		actor: &str,
+	) -> Result<CommitRefreshOutcome> {
+		match self {
+			Self::Token(outside) => {
+				repo.commit_refreshed_with(
+					*outside,
+					owner,
+					claim,
+					intent_version,
+					value,
+					event,
+					actor,
+				)
+				.await
+			}
+			Self::ShortTx => {
+				repo.commit_refreshed(owner, claim, intent_version, value, event, actor)
+					.await
+			}
+		}
+	}
+
+	async fn commit_recovered(
+		&mut self,
+		repo: &dyn Repository,
+		owner: &Owner,
+		expected_revision: i64,
+		expected_generation: Option<i64>,
+		value: &PlanConnection,
+		event: &'static str,
+		actor: &str,
+	) -> Result<bool> {
+		match self {
+			Self::Token(outside) => {
+				repo.commit_recovered_with(
+					*outside,
+					owner,
+					expected_revision,
+					expected_generation,
+					value,
+					event,
+					actor,
+				)
+				.await
+			}
+			Self::ShortTx => {
+				repo.commit_recovered(
+					owner,
+					expected_revision,
+					expected_generation,
+					value,
+					event,
+					actor,
+				)
+				.await
+			}
+		}
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	async fn mark_refresh_uncertain(
+		&mut self,
+		repo: &dyn Repository,
+		owner: &Owner,
+		claim: Option<RefreshClaim>,
+		expected_revision: i64,
+		expected_generation: Option<i64>,
+		intent_version: Option<String>,
+		strand: Option<StateUpdate>,
+	) -> Result<bool> {
+		match self {
+			Self::Token(outside) => {
+				repo.mark_refresh_uncertain_with(
+					*outside,
+					owner,
+					claim,
+					expected_revision,
+					expected_generation,
+					intent_version,
+					strand,
+				)
+				.await
+			}
+			Self::ShortTx => {
+				repo.mark_refresh_uncertain(
+					owner,
+					claim,
+					expected_revision,
+					expected_generation,
+					intent_version,
+					strand,
+				)
+				.await
+			}
+		}
+	}
+
+	async fn release_refresh_claim(
+		&mut self,
+		repo: &dyn Repository,
+		owner: &Owner,
+		claim: RefreshClaim,
+		intent_version: Option<String>,
+	) -> Result<bool> {
+		match self {
+			Self::Token(outside) => {
+				repo.release_refresh_claim_with(*outside, owner, claim, intent_version)
+					.await
+			}
+			Self::ShortTx => {
+				repo.release_refresh_claim(owner, claim, intent_version)
+					.await
+			}
+		}
+	}
+
+	async fn release_undispatched_expired_claim(
+		&mut self,
+		repo: &dyn Repository,
+		owner: &Owner,
+		expected_generation: i64,
+		expected_revision: i64,
+	) -> Result<bool> {
+		match self {
+			Self::Token(outside) => {
+				repo.release_undispatched_expired_claim_with(
+					*outside,
+					owner,
+					expected_generation,
+					expected_revision,
+				)
+				.await
+			}
+			Self::ShortTx => {
+				repo.release_undispatched_expired_claim(
+					owner,
+					expected_generation,
+					expected_revision,
+				)
+				.await
+			}
+		}
+	}
+
+	async fn finish_discard(
+		&mut self,
+		repo: &dyn Repository,
+		owner: &Owner,
+		claim: Option<RefreshClaim>,
+		expected_revision: i64,
+		value: &PlanConnection,
+		event: &'static str,
+		actor: &str,
+	) -> Result<bool> {
+		match self {
+			Self::Token(outside) => {
+				repo.finish_discard_with(
+					*outside,
+					owner,
+					claim,
+					expected_revision,
+					value,
+					event,
+					actor,
+				)
+				.await
+			}
+			Self::ShortTx => {
+				repo.finish_discard(owner, claim, expected_revision, value, event, actor)
+					.await
+			}
+		}
+	}
+
+	async fn read_secret(
+		&mut self,
+		reader: &dyn KeyMaterialReader,
+		tenant: &str,
+		resource: &str,
+		version: &str,
+	) -> Result<SecretString> {
+		match self {
+			Self::Token(outside) => reader.read_with(*outside, tenant, resource, version).await,
+			Self::ShortTx => reader.read(tenant, resource, version).await,
+		}
+	}
+
+	async fn add_version(
+		&mut self,
+		store: &dyn Store,
+		tenant: &str,
+		resource: &str,
+		key: &SecretString,
+	) -> Result<String> {
+		match self {
+			Self::Token(outside) => {
+				store
+					.add_version_with(*outside, tenant, resource, key)
+					.await
+			}
+			Self::ShortTx => store.add_version(tenant, resource, key).await,
+		}
+	}
+
+	async fn versions(
+		&mut self,
+		store: &dyn Store,
+		tenant: &str,
+		resource: &str,
+	) -> Result<Vec<String>> {
+		match self {
+			Self::Token(outside) => store.versions_with(*outside, tenant, resource).await,
+			Self::ShortTx => store.versions(tenant, resource).await,
+		}
+	}
+
+	async fn destroy(&mut self, store: &dyn Store, tenant: &str, version: &str) -> Result<()> {
+		match self {
+			Self::Token(outside) => store.destroy_with(*outside, tenant, version).await,
+			Self::ShortTx => store.destroy(tenant, version).await,
+		}
+	}
+
+	async fn refresh_provider(
+		&mut self,
+		auth: &dyn Authorization,
+		client_id: &str,
+		refresh_token: &SecretString,
+	) -> std::result::Result<Issued, RefreshFailure> {
+		match self {
+			Self::Token(outside) => {
+				outside
+					.exclusive(async || auth.refresh(client_id, refresh_token).await)
+					.await
+			}
+			Self::ShortTx => auth.refresh(client_id, refresh_token).await,
+		}
+	}
+
+	async fn revoke_provider(
+		&mut self,
+		auth: &dyn Authorization,
+		client_id: &str,
+		refresh_token: &SecretString,
+	) -> Result<()> {
+		match self {
+			Self::Token(outside) => {
+				outside
+					.exclusive(async || auth.revoke(client_id, refresh_token).await)
+					.await
+			}
+			Self::ShortTx => auth.revoke(client_id, refresh_token).await,
+		}
+	}
+}
+
 pub struct Service {
 	pub repository: Arc<dyn Repository>,
 	/// Plan versions must be durable and visible through `versions`/`reader`
-	/// before `add_version` returns, independently of the owner's Scope.
-	/// The Self-hosted PostgreSQL Store provides this recovery boundary.
+	/// before `add_version` returns, independently of connection metadata
+	/// writes. The Self-hosted PostgreSQL Store provides this recovery boundary.
 	pub store: Arc<dyn Store>,
 	pub reader: Arc<dyn KeyMaterialReader>,
 	pub authorization: Arc<dyn Authorization>,
 }
 
 impl Service {
-	async fn tokens(&self, row: &PlanConnection, version: &str) -> Result<Tokens> {
-		let secret = self
-			.reader
-			.read(&row.tenant, &row.secret_resource, version)
+	async fn tokens(
+		&self,
+		boundary: &mut TxBoundary<'_>,
+		row: &PlanConnection,
+		version: &str,
+	) -> Result<Tokens> {
+		let secret = boundary
+			.read_secret(
+				self.reader.as_ref(),
+				&row.tenant,
+				&row.secret_resource,
+				version,
+			)
 			.await?;
 		Tokens::open(&secret)
 	}
 
 	/// The owner's connection, if any.
 	pub async fn status(&self, owner: &Owner) -> Result<Option<Metadata>> {
-		let mut scope = self.repository.begin(owner).await?;
-		let Some(mut row) = scope.owned(Provider::Chatgpt).await? else {
-			scope.commit().await?;
-			return Ok(None);
-		};
-		self.recover(scope.as_mut(), &mut row).await?;
-		let mapped = scope.mapped_identities().await?;
-		scope.commit().await?;
-		let mut metadata = Metadata::from(&row);
-		// Identity Disablement pauses rather than mutates the stored state.
-		// Another identity mapped to the subject never inherits this grant.
-		if !row.serves(&mapped) {
-			metadata.state = State::Ineligible;
-		} else if row.state == State::Active && row.require_usable(Utc::now()).is_err() {
-			metadata.state = State::NeedsReconnection;
+		let mut boundary = TxBoundary::ShortTx;
+		let mut reloads = 0usize;
+		loop {
+			let snapshot = boundary
+				.read_snapshot(self.repository.as_ref(), owner)
+				.await?;
+			let Some(mut row) = snapshot.row else {
+				return Ok(None);
+			};
+			let outcome = if claim_is_active(snapshot.claim.as_ref(), snapshot.db_now) {
+				RecoveryOutcome::Clean
+			} else {
+				self.recover_snapshot(
+					&mut boundary,
+					owner,
+					&mut row,
+					snapshot.claim.as_ref(),
+					snapshot.db_now,
+				)
+				.await?
+			};
+			if matches!(
+				outcome,
+				RecoveryOutcome::Recovered | RecoveryOutcome::Reload
+			) {
+				reloads += 1;
+				if reloads >= MAX_SNAPSHOT_RELOADS {
+					return Err(plan_unavailable());
+				}
+				continue;
+			}
+			let mut metadata = Metadata::from(&row);
+			// Identity Disablement pauses rather than mutates the stored state.
+			// Another identity mapped to the subject never inherits this grant.
+			if !row.serves(&snapshot.mapped) {
+				metadata.state = State::Ineligible;
+			} else if row.state == State::Active && row.require_usable(Utc::now()).is_err() {
+				metadata.state = State::NeedsReconnection;
+			}
+			return Ok(Some(metadata));
 		}
-		Ok(Some(metadata))
 	}
 
 	/// Refuses before OpenAI issues anything when `identity` may not hold the
 	/// owner's Plan Connection: it is not the only active External Identity
 	/// mapped to the subject.
 	pub async fn check(&self, owner: &Owner, identity: Uuid) -> Result<Option<String>> {
-		let mut scope = self.repository.begin(owner).await?;
-		let shared = domain::sole_identity(&scope.mapped_identities().await?) != Some(identity);
-		let saved = scope
-			.owned(Provider::Chatgpt)
-			.await?
-			.map(|row| row.client_id);
-		scope.commit().await?;
-		if shared {
+		let snapshot = self.repository.read_snapshot(owner).await?;
+		if domain::sole_identity(&snapshot.mapped) != Some(identity) {
 			return Err(shared_subject());
 		}
-		Ok(saved)
+		Ok(snapshot.row.map(|row| row.client_id))
 	}
 
 	/// Completes one authorization from the callback URL a desktop client
@@ -467,7 +1285,8 @@ impl Service {
 		let account = match verified {
 			Ok(account) => account,
 			Err(error) => {
-				self.revoke_quietly(&client, &issued.refresh_token).await;
+				self.revoke_quietly(&mut TxBoundary::ShortTx, &client, &issued.refresh_token)
+					.await;
 				return Err(error);
 			}
 		};
@@ -478,7 +1297,8 @@ impl Service {
 			.as_deref()
 			.is_none_or(domain::grants_plan_usage)
 		{
-			self.revoke_quietly(&client, &issued.refresh_token).await;
+			self.revoke_quietly(&mut TxBoundary::ShortTx, &client, &issued.refresh_token)
+				.await;
 			// Keep the sign-in without plan usage: a later attempt reuses the
 			// issued client instead of registering another one.
 			if self
@@ -493,7 +1313,8 @@ impl Service {
 		let lifetime = match issued_lifetime(&issued) {
 			Ok(lifetime) => lifetime,
 			Err(error) => {
-				self.revoke_quietly(&client, &issued.refresh_token).await;
+				self.revoke_quietly(&mut TxBoundary::ShortTx, &client, &issued.refresh_token)
+					.await;
 				return Err(error);
 			}
 		};
@@ -513,7 +1334,8 @@ impl Service {
 			Ok(outcome) => Ok(outcome),
 			Err(error) => {
 				// Tokens Aidash could not store must not stay live at OpenAI.
-				self.revoke_quietly(&client, &issued.refresh_token).await;
+				self.revoke_quietly(&mut TxBoundary::ShortTx, &client, &issued.refresh_token)
+					.await;
 				Err(error)
 			}
 		}
@@ -536,16 +1358,14 @@ impl Service {
 		reconnecting: bool,
 		actor: &str,
 	) -> Result<bool> {
-		let mut scope = self.repository.begin(owner).await?;
-		if domain::sole_identity(&scope.mapped_identities().await?) != Some(identity) {
+		let snapshot = self.repository.read_snapshot(owner).await?;
+		if domain::sole_identity(&snapshot.mapped) != Some(identity) {
 			return Err(shared_subject());
 		}
-		if scope.owned(Provider::Chatgpt).await?.is_some() {
-			scope.commit().await?;
+		if snapshot.row.is_some() {
 			return Ok(false);
 		}
 		if reconnecting {
-			scope.commit().await?;
 			return Err(Error::Conflict(
 				"the Plan Connection was disconnected while reconnecting".into(),
 			));
@@ -572,19 +1392,30 @@ impl Service {
 			refreshed_at: None,
 			revision: 1,
 		};
-		let inserted = match scope
-			.insert(&row, "plan_connection.registered", actor)
+		match self
+			.repository
+			.insert_registered(
+				&row,
+				identity,
+				reconnecting,
+				"plan_connection.registered",
+				actor,
+			)
 			.await
 		{
-			Ok(()) => scope.commit().await,
-			Err(error) => Err(error),
-		};
-		if let Err(error) = inserted {
-			// The resource holds no tokens yet.
-			self.delete_resource(&row.tenant, &resource).await;
-			return Err(error);
+			Ok(created) => {
+				if !created {
+					// Another registration won the owner row; remove our unused resource.
+					self.delete_resource(&row.tenant, &resource).await;
+				}
+				Ok(created)
+			}
+			Err(error) => {
+				// The resource holds no tokens yet.
+				self.delete_resource(&row.tenant, &resource).await;
+				Err(error)
+			}
 		}
-		Ok(true)
 	}
 
 	#[allow(clippy::too_many_arguments)]
@@ -602,13 +1433,17 @@ impl Service {
 		let first = self
 			.register(owner, identity, &client, &account, reconnecting, actor)
 			.await?;
-		let mut scope = self.repository.begin(owner).await?;
-		if domain::sole_identity(&scope.mapped_identities().await?) != Some(identity) {
+		let mut boundary = TxBoundary::ShortTx;
+		let snapshot = boundary
+			.read_snapshot(self.repository.as_ref(), owner)
+			.await?;
+		if domain::sole_identity(&snapshot.mapped) != Some(identity) {
 			return Err(shared_subject());
 		}
-		let mut row = scope.owned(Provider::Chatgpt).await?.ok_or_else(|| {
+		let mut row = snapshot.row.ok_or_else(|| {
 			Error::Conflict("the Plan Connection was disconnected while connecting".into())
 		})?;
+		let expected_revision = row.revision;
 		// A reconnection keeps the connection and its issued client, and must
 		// authenticate the same ChatGPT account it was issued for.
 		if row.client_id != client {
@@ -628,23 +1463,32 @@ impl Service {
 		// that missing-pin evidence before replacing it with a new grant.
 		// Only this call's unchanged initial registration has no prior grant.
 		if !first || row.revision != 1 {
-			let versions = self
-				.store
-				.versions(&row.tenant, &row.secret_resource)
+			let versions = boundary
+				.versions(self.store.as_ref(), &row.tenant, &row.secret_resource)
 				.await?;
-			if !row
-				.pinned_version
-				.as_ref()
-				.is_some_and(|pin| versions.contains(pin))
+			let unresolved_claim = matches!(
+				snapshot.claim,
+				Some(RefreshClaimState::Dispatched { .. } | RefreshClaimState::Uncertain { .. })
+			);
+			if unresolved_claim
+				|| !row
+					.pinned_version
+					.as_ref()
+					.is_some_and(|pin| versions.contains(pin))
 			{
-				self.retain_uncertainty(&row, &versions).await?;
+				self.retain_uncertainty(&mut boundary, &row, &versions)
+					.await?;
 			}
 		}
 		let now = Utc::now();
-		let stale = self.stale_versions(&row, None).await;
-		let version = self
-			.store
-			.add_version(&owner.tenant, &row.secret_resource, &Tokens::seal(issued))
+		let stale = self.stale_versions(&mut boundary, &row, None).await;
+		let version = boundary
+			.add_version(
+				self.store.as_ref(),
+				&owner.tenant,
+				&row.secret_resource,
+				&Tokens::seal(issued),
+			)
 			.await?;
 		row.pinned_version = Some(version.clone());
 		// The identity that renewed the grant is the one it serves from now on.
@@ -662,16 +1506,18 @@ impl Service {
 		} else {
 			"plan_connection.reconnected"
 		};
-		let saved = match scope.save(&row, event, actor).await {
-			Ok(()) => scope.commit().await,
-			Err(error) => Err(error),
-		};
-		if let Err(error) = saved {
-			self.destroy_quietly(&row.tenant, &version).await;
+		if let Err(error) = self
+			.repository
+			.save_reconnected(owner, identity, expected_revision, &row, event, actor)
+			.await
+		{
+			self.destroy_quietly(&mut boundary, &row.tenant, &version)
+				.await;
 			return Err(error);
 		}
 		for version in stale {
-			self.destroy_quietly(&row.tenant, &version).await;
+			self.destroy_quietly(&mut boundary, &row.tenant, &version)
+				.await;
 		}
 		Ok(if first {
 			Outcome::Connected
@@ -686,17 +1532,25 @@ impl Service {
 	/// them. A newer connection revision alone cannot confirm an old grant.
 	async fn stale_versions(
 		&self,
+		boundary: &mut TxBoundary<'_>,
 		row: &PlanConnection,
 		resolved_intent: Option<&str>,
 	) -> Vec<String> {
-		let Ok(versions) = self.store.versions(&row.tenant, &row.secret_resource).await else {
+		let Ok(versions) = boundary
+			.versions(self.store.as_ref(), &row.tenant, &row.secret_resource)
+			.await
+		else {
 			return Vec::new();
 		};
 		let mut entries = std::collections::BTreeMap::new();
 		for version in versions {
-			let Ok(value) = self
-				.reader
-				.read(&row.tenant, &row.secret_resource, &version)
+			let Ok(value) = boundary
+				.read_secret(
+					self.reader.as_ref(),
+					&row.tenant,
+					&row.secret_resource,
+					&version,
+				)
 				.await
 			else {
 				continue;
@@ -759,39 +1613,31 @@ impl Service {
 		expected_revision: i64,
 		actor: &str,
 	) -> Result<Disconnection> {
-		let mut scope = self.repository.begin(owner).await?;
-		let Some(row) = scope.owned(Provider::Chatgpt).await? else {
-			// Nothing is connected yet, but a pending first-time attempt
-			// still ends, so its callback cannot connect what the owner
-			// asked to end.
-			scope.cancel_attempts(Provider::Chatgpt).await?;
-			scope.commit().await?;
+		let Some(row) = self
+			.repository
+			.begin_disconnect(owner, expected_revision)
+			.await?
+		else {
 			return Err(Error::NotFound("Plan Connection not found".into()));
 		};
-		row.check_revision(expected_revision)?;
-		// Pending attempts end with the disconnect, in its transaction, so a
-		// disconnect refused for a stale revision leaves them for their
-		// callbacks.
-		scope.cancel_attempts(Provider::Chatgpt).await?;
-		let revoked = self.revoke_row(&row).await;
+		let mut boundary = TxBoundary::ShortTx;
+		let revoked = self.revoke_row(&mut boundary, &row).await;
 		// The row is the only pointer to the tokens: delete them first, so a
 		// failed cleanup leaves the connection for a retried disconnect.
-		self.delete_tokens(&row).await?;
-		scope
-			.delete(&row, "plan_connection.disconnected", actor)
+		self.delete_tokens(&mut boundary, &row).await?;
+		self.repository
+			.finish_disconnect(&row, true, "plan_connection.disconnected", actor)
 			.await?;
-		scope.commit().await?;
 		Ok(Disconnection { revoked })
 	}
 
 	/// Ends every Plan Connection of an owner who lost access: a removed or
 	/// disabled Mapping, or leaving the Tenant (ADR 0007).
 	pub async fn retire(&self, owner: &Owner, actor: &str) -> Result<()> {
-		let mut scope = self.repository.begin(owner).await?;
-		let Some(row) = scope.owned(Provider::Chatgpt).await? else {
-			return scope.commit().await;
+		let Some(row) = self.repository.begin_retire(owner, false).await? else {
+			return Ok(());
 		};
-		self.end(scope, row, actor).await
+		self.end(row, actor).await
 	}
 
 	/// [`Self::retire`] once the identity that connected the subject's
@@ -799,21 +1645,19 @@ impl Service {
 	/// another identity never keeps the connection, and Identity Disablement
 	/// alone only pauses it.
 	pub async fn retire_unmapped(&self, owner: &Owner, actor: &str) -> Result<()> {
-		let mut scope = self.repository.begin(owner).await?;
-		let Some(row) = scope.owned(Provider::Chatgpt).await? else {
-			return scope.commit().await;
+		let Some(row) = self.repository.begin_retire(owner, true).await? else {
+			return Ok(());
 		};
-		if row.owner_mapped(&scope.mapped_identities().await?) {
-			return scope.commit().await;
-		}
-		self.end(scope, row, actor).await
+		self.end(row, actor).await
 	}
 
-	async fn end(&self, mut scope: Box<dyn Scope>, row: PlanConnection, actor: &str) -> Result<()> {
-		self.revoke_row(&row).await;
-		self.delete_tokens(&row).await?;
-		scope.delete(&row, "plan_connection.retired", actor).await?;
-		scope.commit().await
+	async fn end(&self, row: PlanConnection, actor: &str) -> Result<()> {
+		let mut boundary = TxBoundary::ShortTx;
+		self.revoke_row(&mut boundary, &row).await;
+		self.delete_tokens(&mut boundary, &row).await?;
+		self.repository
+			.finish_disconnect(&row, false, "plan_connection.retired", actor)
+			.await
 	}
 
 	/// Ends every Plan Connection in one Tenant, as recording a Tenant
@@ -828,20 +1672,28 @@ impl Service {
 	/// Whether the connection admission pinned may serve a call now. Unlike
 	/// [`Self::bearer`] it neither reads Plan Tokens nor refreshes them.
 	pub async fn usable(&self, pin: Pin) -> Result<()> {
-		let owner = self
-			.repository
-			.owner_of(pin.connection)
+		self.usable_inner(&mut TxBoundary::ShortTx, pin).await
+	}
+
+	/// Capability-bound variant of [`Self::usable`].
+	pub async fn usable_with(&self, outside: &mut OutsideTx, pin: Pin) -> Result<()> {
+		self.usable_inner(&mut TxBoundary::Token(outside), pin)
+			.await
+	}
+
+	async fn usable_inner(&self, boundary: &mut TxBoundary<'_>, pin: Pin) -> Result<()> {
+		let owner = boundary
+			.owner_of(self.repository.as_ref(), pin.connection)
 			.await?
 			.ok_or(Error::Plan(Failure::NotConnected))?;
-		let mut scope = self.repository.begin(&owner).await?;
-		let row = scope
-			.owned(Provider::Chatgpt)
-			.await?
+		let snapshot = boundary
+			.read_snapshot(self.repository.as_ref(), &owner)
+			.await?;
+		let row = snapshot
+			.row
 			.filter(|row| row.holds(pin))
 			.ok_or(Error::Plan(Failure::NotConnected))?;
-		let mapped = scope.mapped_identities().await?;
-		scope.commit().await?;
-		if !row.serves(&mapped) {
+		if !row.serves(&snapshot.mapped) {
 			return Err(Error::Plan(Failure::NotConnected));
 		}
 		row.require_usable(Utc::now())
@@ -856,40 +1708,60 @@ impl Service {
 		let Some(owner) = self.repository.owner_of(id).await? else {
 			return Ok(());
 		};
-		let mut scope = self.repository.begin(&owner).await?;
-		let Some(row) = scope
-			.owned(Provider::Chatgpt)
-			.await?
-			.filter(|row| row.id == id)
-		else {
-			return scope.commit().await;
-		};
-		let versions = self
-			.store
-			.versions(&row.tenant, &row.secret_resource)
+		let mut boundary = TxBoundary::ShortTx;
+		let snapshot = boundary
+			.read_snapshot(self.repository.as_ref(), &owner)
 			.await?;
-		self.retain_uncertainty(&row, &versions).await?;
+		let Some(mut row) = snapshot.row.filter(|row| row.id == id) else {
+			return Ok(());
+		};
+		let expected_revision = row.revision;
+		let versions = boundary
+			.versions(self.store.as_ref(), &row.tenant, &row.secret_resource)
+			.await?;
+		self.retain_uncertainty(&mut boundary, &row, &versions)
+			.await?;
 		if pinned_lost && row.state != State::NeedsReconnection {
-			Self::strand(scope, row, actor).await
-		} else {
-			scope.commit().await
+			row.state = State::NeedsReconnection;
+			row.revision += 1;
+			let _ = boundary
+				.save_state(
+					self.repository.as_ref(),
+					&owner,
+					expected_revision,
+					&row,
+					"plan_connection.needs_reconnection",
+					actor,
+				)
+				.await?;
 		}
+		Ok(())
 	}
 
 	/// Preserve evidence before unavailable versions or a missing old pin
 	/// can be replaced. This Store commit survives metadata rollback.
-	async fn retain_uncertainty(&self, row: &PlanConnection, versions: &[String]) -> Result<()> {
+	async fn retain_uncertainty(
+		&self,
+		boundary: &mut TxBoundary<'_>,
+		row: &PlanConnection,
+		versions: &[String],
+	) -> Result<()> {
 		for version in versions {
-			if let Ok(value) = self
-				.reader
-				.read(&row.tenant, &row.secret_resource, version)
+			if let Ok(value) = boundary
+				.read_secret(
+					self.reader.as_ref(),
+					&row.tenant,
+					&row.secret_resource,
+					version,
+				)
 				.await && matches!(StoredVersion::open(&value), Ok(StoredVersion::Unconfirmed { revocation_unconfirmed }) if revocation_unconfirmed == row.id)
 			{
 				return Ok(());
 			}
 		}
-		self.store
+		boundary
 			.add_version(
+				self.store.as_ref(),
 				&row.tenant,
 				&row.secret_resource,
 				&StoredVersion::Unconfirmed {
@@ -901,110 +1773,298 @@ impl Service {
 		Ok(())
 	}
 
-	/// Asks for reconnection while keeping a pin nothing can read, as
-	/// [`Self::mark_unreadable`] explains.
-	async fn strand(mut scope: Box<dyn Scope>, mut row: PlanConnection, actor: &str) -> Result<()> {
-		row.state = State::NeedsReconnection;
-		row.revision += 1;
-		scope
-			.save(&row, "plan_connection.needs_reconnection", actor)
-			.await?;
-		scope.commit().await
+	/// The access token for one call on the connection admission pinned.
+	/// Refreshes only when the token is about to expire, serialized durably
+	/// across all workers and instances via a fenced database claim.
+	pub async fn bearer(&self, pin: Pin) -> Result<SecretString> {
+		self.access_inner(&mut TxBoundary::ShortTx, pin, false)
+			.await
 	}
 
-	/// The access token for one call on the connection admission pinned.
-	/// Refreshes only when the token is about to expire, serialized under the
-	/// owner's scope.
-	pub async fn bearer(&self, pin: Pin) -> Result<SecretString> {
-		self.access(pin, false).await
+	/// Capability-bound variant of [`Self::bearer`].
+	pub async fn bearer_with(&self, outside: &mut OutsideTx, pin: Pin) -> Result<SecretString> {
+		self.access_inner(&mut TxBoundary::Token(outside), pin, false)
+			.await
 	}
 
 	/// Forces one refresh after OpenAI rejected the access token. Returns
 	/// whether the caller may retry with the new token.
 	pub async fn refresh_rejected(&self, pin: Pin) -> Result<bool> {
-		self.access(pin, true).await.map(|_| true)
+		self.access_inner(&mut TxBoundary::ShortTx, pin, true)
+			.await
+			.map(|_| true)
 	}
 
-	/// The pin is checked under the owner's lock, which a reconnection by
-	/// another identity also holds, so no call sees the new identity's tokens.
-	async fn access(&self, pin: Pin, force: bool) -> Result<SecretString> {
-		let owner = self
-			.repository
-			.owner_of(pin.connection)
-			.await?
-			.ok_or(Error::Plan(Failure::NotConnected))?;
-		let mut scope = self.repository.begin(&owner).await?;
-		let mut row = scope
-			.owned(Provider::Chatgpt)
-			.await?
-			.filter(|row| row.holds(pin))
-			.ok_or(Error::Plan(Failure::NotConnected))?;
-		if !row.serves(&scope.mapped_identities().await?) {
-			return Err(Error::Plan(Failure::NotConnected));
-		}
-		let recovered = self.recover(scope.as_mut(), &mut row).await?;
-		if recovered {
-			scope.commit().await?;
-			return Box::pin(self.access(pin, false)).await;
-		}
-		if row.state != State::Active {
-			let failure = if row.state == State::Ineligible {
-				Failure::Ineligible
-			} else {
-				Failure::NeedsReconnection
+	/// Capability-bound variant of [`Self::refresh_rejected`].
+	pub async fn refresh_rejected_with(&self, outside: &mut OutsideTx, pin: Pin) -> Result<bool> {
+		self.access_inner(&mut TxBoundary::Token(outside), pin, true)
+			.await
+			.map(|_| true)
+	}
+
+	/// Checks the pin in a short transaction, reconciles any expired or
+	/// uncertain claim, and coordinates refresh without holding any database
+	/// transaction across Secret Store or OIDC HTTP calls.
+	async fn access_inner(
+		&self,
+		boundary: &mut TxBoundary<'_>,
+		pin: Pin,
+		mut force: bool,
+	) -> Result<SecretString> {
+		let mut reloads = 0usize;
+		loop {
+			let owner = boundary
+				.owner_of(self.repository.as_ref(), pin.connection)
+				.await?
+				.ok_or(Error::Plan(Failure::NotConnected))?;
+			let snapshot = boundary
+				.read_snapshot(self.repository.as_ref(), &owner)
+				.await?;
+			let mut row = snapshot
+				.row
+				.filter(|row| row.holds(pin))
+				.ok_or(Error::Plan(Failure::NotConnected))?;
+			if !row.serves(&snapshot.mapped) {
+				return Err(Error::Plan(Failure::NotConnected));
+			}
+			let active_claim = claim_is_active(snapshot.claim.as_ref(), snapshot.db_now);
+			if !active_claim {
+				match self
+					.recover_snapshot(
+						boundary,
+						&owner,
+						&mut row,
+						snapshot.claim.as_ref(),
+						snapshot.db_now,
+					)
+					.await?
+				{
+					RecoveryOutcome::Recovered | RecoveryOutcome::Reload => {
+						reloads += 1;
+						if reloads >= MAX_SNAPSHOT_RELOADS {
+							return Err(plan_unavailable());
+						}
+						force = false;
+						continue;
+					}
+					RecoveryOutcome::NeedsReconnection => {
+						return Err(Error::Plan(Failure::NeedsReconnection));
+					}
+					RecoveryOutcome::Clean => {}
+				}
+			}
+			if row.state != State::Active {
+				let failure = if row.state == State::Ineligible {
+					Failure::Ineligible
+				} else {
+					Failure::NeedsReconnection
+				};
+				return Err(Error::Plan(failure));
+			}
+			let now = Utc::now();
+			let version = match row.require_usable(now) {
+				Ok(version) => version.to_owned(),
+				// Unused past its refresh lifetime: record that it needs
+				// reconnection and destroy its tokens, not only refuse the call.
+				Err(Failure::NeedsReconnection) if row.state == State::Active => {
+					if active_claim {
+						return Err(plan_unavailable());
+					}
+					self.discard(boundary, &owner, row, State::NeedsReconnection, None, None)
+						.await?;
+					return Err(Error::Plan(Failure::NeedsReconnection));
+				}
+				Err(failure) => return Err(Error::Plan(failure)),
 			};
-			scope.commit().await?;
-			return Err(Error::Plan(failure));
-		}
-		let now = Utc::now();
-		let version = match row.require_usable(now) {
-			Ok(version) => version.to_owned(),
-			// Unused past its refresh lifetime: record that it needs
-			// reconnection and destroy its tokens, not only refuse the call.
-			Err(Failure::NeedsReconnection) if row.state == State::Active => {
-				self.discard(scope, row, State::NeedsReconnection, None)
-					.await?;
-				return Err(Error::Plan(Failure::NeedsReconnection));
+			// OpenAI may refuse a refresh before its `earliest_refresh_at`, and
+			// a refused refresh would end the grant: wait instead.
+			if force && !row.may_refresh(now) {
+				return Err(plan_unavailable());
 			}
-			Err(failure) => return Err(Error::Plan(failure)),
-		};
-		// OpenAI may refuse a refresh before its `earliest_refresh_at`, and a
-		// refused refresh would end the grant: wait instead.
-		if force && !row.may_refresh(now) {
-			scope.commit().await?;
-			return Err(plan_unavailable());
-		}
-		let tokens = match self.tokens(&row, &version).await {
-			Ok(tokens) => tokens,
-			// The Store rejects this pin for good: a discard destroyed its
-			// version but lost the transition, or its Master Key is gone.
-			// Record the reconnection instead of failing every call on it.
-			Err(Error::Invalid(_)) => {
-				Self::strand(scope, row, SYSTEM_ACTOR).await?;
-				return Err(Error::Plan(Failure::NeedsReconnection));
+			let tokens = match self.tokens(boundary, &row, &version).await {
+				Ok(tokens) => tokens,
+				// The Store rejects this pin for good: a discard destroyed its
+				// version but lost the transition, or its Master Key is gone.
+				// Record the reconnection instead of failing every call on it.
+				Err(Error::Invalid(_)) => {
+					let expected_revision = row.revision;
+					row.state = State::NeedsReconnection;
+					row.revision += 1;
+					let _ = boundary
+						.save_state(
+							self.repository.as_ref(),
+							&owner,
+							expected_revision,
+							&row,
+							"plan_connection.needs_reconnection",
+							SYSTEM_ACTOR,
+						)
+						.await?;
+					return Err(Error::Plan(Failure::NeedsReconnection));
+				}
+				Err(error) => return Err(error),
+			};
+			if !force && !row.needs_refresh(now) {
+				return Ok(tokens.access);
 			}
-			Err(error) => return Err(error),
-		};
-		if !force && !row.needs_refresh(now) {
-			scope.commit().await?;
-			return Ok(tokens.access);
+			if active_claim {
+				return Err(plan_unavailable());
+			}
+			let lease = Duration::seconds(REFRESH_LEASE_SECONDS);
+			match boundary
+				.acquire_refresh_claim(self.repository.as_ref(), &owner, pin, row.revision, lease)
+				.await?
+			{
+				ClaimOutcome::Busy => return Err(plan_unavailable()),
+				ClaimOutcome::Uncertain {
+					generation,
+					base_revision,
+					intent_version,
+				} => {
+					match self
+						.reconcile_uncertain(
+							boundary,
+							&owner,
+							&mut row,
+							generation,
+							base_revision,
+							intent_version,
+						)
+						.await?
+					{
+						RecoveryOutcome::Recovered | RecoveryOutcome::Reload => {
+							reloads += 1;
+							if reloads >= MAX_SNAPSHOT_RELOADS {
+								return Err(plan_unavailable());
+							}
+							force = false;
+							continue;
+						}
+						RecoveryOutcome::NeedsReconnection => {
+							return Err(Error::Plan(Failure::NeedsReconnection));
+						}
+						RecoveryOutcome::Clean => {
+							reloads += 1;
+							if reloads >= MAX_SNAPSHOT_RELOADS {
+								return Err(plan_unavailable());
+							}
+							continue;
+						}
+					}
+				}
+				ClaimOutcome::Acquired(claim) => {
+					return self
+						.refresh_claimed(boundary, &owner, row, tokens, claim, lease, now)
+						.await;
+				}
+			}
 		}
-		self.refresh(scope, row, tokens, now).await
 	}
 
-	/// Reconcile an interrupted refresh while holding the same owner lock as
-	/// every writer. No replacement means the external result is unknown; an
-	/// old token must never be retried. Keep the evidence for disconnect.
-	async fn recover(&self, scope: &mut dyn Scope, row: &mut PlanConnection) -> Result<bool> {
+	async fn recover_snapshot(
+		&self,
+		boundary: &mut TxBoundary<'_>,
+		owner: &Owner,
+		row: &mut PlanConnection,
+		claim: Option<&RefreshClaimState>,
+		db_now: DateTime<Utc>,
+	) -> Result<RecoveryOutcome> {
 		if row.state != State::Active {
-			return Ok(false);
+			return Ok(RecoveryOutcome::Clean);
 		}
+		match claim {
+			Some(RefreshClaimState::Claimed {
+				claim: expired,
+				lease_until,
+			}) if *lease_until <= db_now => {
+				if !boundary
+					.mark_refresh_uncertain(
+						self.repository.as_ref(),
+						owner,
+						Some(*expired),
+						row.revision,
+						None,
+						None,
+						None,
+					)
+					.await?
+				{
+					return Ok(RecoveryOutcome::Reload);
+				}
+				self.reconcile_uncertain(
+					boundary,
+					owner,
+					row,
+					expired.generation + 1,
+					expired.base_revision,
+					None,
+				)
+				.await
+			}
+			Some(RefreshClaimState::Dispatched {
+				claim: expired,
+				lease_until,
+				intent_version,
+			}) if *lease_until <= db_now => {
+				if !boundary
+					.mark_refresh_uncertain(
+						self.repository.as_ref(),
+						owner,
+						Some(*expired),
+						row.revision,
+						None,
+						Some(intent_version.clone()),
+						None,
+					)
+					.await?
+				{
+					return Ok(RecoveryOutcome::Reload);
+				}
+				self.reconcile_uncertain(
+					boundary,
+					owner,
+					row,
+					expired.generation + 1,
+					expired.base_revision,
+					Some(intent_version.clone()),
+				)
+				.await
+			}
+			Some(RefreshClaimState::Uncertain {
+				generation,
+				base_revision,
+				intent_version,
+			}) => {
+				self.reconcile_uncertain(
+					boundary,
+					owner,
+					row,
+					*generation,
+					*base_revision,
+					intent_version.clone(),
+				)
+				.await
+			}
+			Some(RefreshClaimState::Claimed { .. })
+			| Some(RefreshClaimState::Dispatched { .. }) => Ok(RecoveryOutcome::Clean),
+			Some(RefreshClaimState::Idle { generation }) => {
+				self.reconcile_store_only(boundary, owner, row, Some(*generation))
+					.await
+			}
+			None => self.reconcile_store_only(boundary, owner, row, None).await,
+		}
+	}
+
+	async fn scan_recovery(
+		&self,
+		boundary: &mut TxBoundary<'_>,
+		row: &PlanConnection,
+	) -> Result<(bool, Vec<String>, Vec<(String, Replacement)>)> {
 		let base = RefreshIntent::for_row(row);
 		let mut intents = Vec::new();
 		let mut replacements = Vec::new();
-		let versions = self
-			.store
-			.versions(&row.tenant, &row.secret_resource)
+		let versions = boundary
+			.versions(self.store.as_ref(), &row.tenant, &row.secret_resource)
 			.await?;
 		let pinned_exists = row
 			.pinned_version
@@ -1014,19 +2074,22 @@ impl Service {
 			if row.pinned_version.as_ref() == Some(&version) {
 				continue;
 			}
-			let value = match self
-				.reader
-				.read(&row.tenant, &row.secret_resource, &version)
+			let value = match boundary
+				.read_secret(
+					self.reader.as_ref(),
+					&row.tenant,
+					&row.secret_resource,
+					&version,
+				)
 				.await
 			{
 				Ok(value) => value,
 				Err(error @ Error::Invalid(_)) => {
-					// A completed refresh cleans up after releasing its scope.
+					// A completed refresh cleans up after releasing its claim.
 					// Ignore a version it removed after this scan listed it,
 					// but keep failures for versions that still exist.
-					if !self
-						.store
-						.versions(&row.tenant, &row.secret_resource)
+					if !boundary
+						.versions(self.store.as_ref(), &row.tenant, &row.secret_resource)
 						.await?
 						.contains(&version)
 					{
@@ -1047,12 +2110,30 @@ impl Service {
 				_ => {}
 			}
 		}
-		if intents.is_empty() && replacements.is_empty() && pinned_exists {
-			return Ok(false);
+		Ok((pinned_exists, intents, replacements))
+	}
+
+	/// Reconciles an `uncertain` claim against the Secret Store without ever
+	/// re-sending a rotating refresh token.
+	async fn reconcile_uncertain(
+		&self,
+		boundary: &mut TxBoundary<'_>,
+		owner: &Owner,
+		row: &mut PlanConnection,
+		generation: i64,
+		base_revision: i64,
+		intent_version: Option<String>,
+	) -> Result<RecoveryOutcome> {
+		if row.state != State::Active {
+			return Ok(RecoveryOutcome::NeedsReconnection);
 		}
-		// Terminal cleanup may remove the pin and older uncertainty records
-		// before this matching receipt. A missing pin must remain evidence of
-		// unconfirmed revocation, so recovery cannot replace it with a new pin.
+		if row.revision != base_revision {
+			return Ok(RecoveryOutcome::Reload);
+		}
+		let expected_revision = row.revision;
+		let (pinned_exists, intents, mut replacements) = self.scan_recovery(boundary, row).await?;
+		// Adopt a replacement only when the old pin still survives and there is
+		// an exact single matching intent/replacement pair.
 		if pinned_exists
 			&& intents.len() == 1
 			&& replacements.len() == 1
@@ -1065,30 +2146,152 @@ impl Service {
 			row.refresh_expires_at = replacement.refresh_expires_at;
 			row.refreshed_at = Some(replacement.refreshed_at);
 			row.revision += 1;
-			scope
-				.save(row, "plan_connection.refreshed", SYSTEM_ACTOR)
-				.await?;
-			return Ok(true);
+			return if boundary
+				.commit_recovered(
+					self.repository.as_ref(),
+					owner,
+					expected_revision,
+					Some(generation),
+					row,
+					"plan_connection.refreshed",
+					SYSTEM_ACTOR,
+				)
+				.await?
+			{
+				Ok(RecoveryOutcome::Recovered)
+			} else {
+				Ok(RecoveryOutcome::Reload)
+			};
+		}
+		// Only a claim that expired before `mark_refresh_dispatched` committed
+		// AND has zero intent/replacement records in the Secret Store is proven
+		// undispatched and safe to return to `idle`.
+		if pinned_exists
+			&& intents.is_empty()
+			&& replacements.is_empty()
+			&& intent_version.is_none()
+		{
+			return if boundary
+				.release_undispatched_expired_claim(
+					self.repository.as_ref(),
+					owner,
+					generation,
+					expected_revision,
+				)
+				.await?
+			{
+				Ok(RecoveryOutcome::Clean)
+			} else {
+				Ok(RecoveryOutcome::Reload)
+			};
 		}
 		row.state = State::NeedsReconnection;
 		row.revision += 1;
-		scope
-			.save(row, "plan_connection.needs_reconnection", SYSTEM_ACTOR)
-			.await?;
-		Ok(false)
+		let update = StateUpdate {
+			row: row.clone(),
+			event: "plan_connection.needs_reconnection",
+			actor: SYSTEM_ACTOR.to_owned(),
+		};
+		if boundary
+			.mark_refresh_uncertain(
+				self.repository.as_ref(),
+				owner,
+				None,
+				expected_revision,
+				Some(generation),
+				intent_version,
+				Some(update),
+			)
+			.await?
+		{
+			Ok(RecoveryOutcome::NeedsReconnection)
+		} else {
+			Ok(RecoveryOutcome::Reload)
+		}
 	}
 
-	async fn refresh(
+	async fn reconcile_store_only(
 		&self,
-		mut scope: Box<dyn Scope>,
+		boundary: &mut TxBoundary<'_>,
+		owner: &Owner,
+		row: &mut PlanConnection,
+		expected_generation: Option<i64>,
+	) -> Result<RecoveryOutcome> {
+		let expected_revision = row.revision;
+		let (pinned_exists, intents, mut replacements) = self.scan_recovery(boundary, row).await?;
+		if intents.is_empty() && replacements.is_empty() && pinned_exists {
+			return Ok(RecoveryOutcome::Clean);
+		}
+		if pinned_exists
+			&& intents.len() == 1
+			&& replacements.len() == 1
+			&& replacements[0].1.intent_version == intents[0]
+		{
+			let (version, replacement) = replacements.pop().expect("one replacement");
+			row.pinned_version = Some(version);
+			row.access_expires_at = replacement.access_expires_at;
+			row.earliest_refresh_at = replacement.earliest_refresh_at;
+			row.refresh_expires_at = replacement.refresh_expires_at;
+			row.refreshed_at = Some(replacement.refreshed_at);
+			row.revision += 1;
+			return if boundary
+				.commit_recovered(
+					self.repository.as_ref(),
+					owner,
+					expected_revision,
+					expected_generation,
+					row,
+					"plan_connection.refreshed",
+					SYSTEM_ACTOR,
+				)
+				.await?
+			{
+				Ok(RecoveryOutcome::Recovered)
+			} else {
+				Ok(RecoveryOutcome::Reload)
+			};
+		}
+		let intent_version = intents.into_iter().next();
+		row.state = State::NeedsReconnection;
+		row.revision += 1;
+		let update = StateUpdate {
+			row: row.clone(),
+			event: "plan_connection.needs_reconnection",
+			actor: SYSTEM_ACTOR.to_owned(),
+		};
+		if boundary
+			.mark_refresh_uncertain(
+				self.repository.as_ref(),
+				owner,
+				None,
+				expected_revision,
+				expected_generation,
+				intent_version,
+				Some(update),
+			)
+			.await?
+		{
+			Ok(RecoveryOutcome::NeedsReconnection)
+		} else {
+			Ok(RecoveryOutcome::Reload)
+		}
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	async fn refresh_claimed(
+		&self,
+		boundary: &mut TxBoundary<'_>,
+		owner: &Owner,
 		mut row: PlanConnection,
 		tokens: Tokens,
+		claim: RefreshClaim,
+		lease: Duration,
 		now: DateTime<Utc>,
 	) -> Result<SecretString> {
 		let intent = RefreshIntent::for_row(&row);
-		let intent_version = self
-			.store
+		let intent_version = match boundary
 			.add_version(
+				self.store.as_ref(),
 				&row.tenant,
 				&row.secret_resource,
 				&StoredVersion::Intent {
@@ -1096,27 +2299,103 @@ impl Service {
 				}
 				.seal(),
 			)
-			.await?;
-		let issued = match self
-			.authorization
-			.refresh(&row.client_id, &tokens.refresh)
+			.await
+		{
+			Ok(version) => version,
+			Err(error) => {
+				let _ = boundary
+					.release_refresh_claim(self.repository.as_ref(), owner, claim, None)
+					.await;
+				return Err(error);
+			}
+		};
+		// Commit dispatch state BEFORE calling the OIDC provider, closing the
+		// database transaction completely before any network I/O.
+		if !boundary
+			.mark_refresh_dispatched(
+				self.repository.as_ref(),
+				owner,
+				claim,
+				&intent_version,
+				lease,
+			)
+			.await?
+		{
+			// Claim was lost before dispatch committed; the provider was never called.
+			self.destroy_quietly(boundary, &row.tenant, &intent_version)
+				.await;
+			return Err(plan_unavailable());
+		}
+		let issued = match boundary
+			.refresh_provider(self.authorization.as_ref(), &row.client_id, &tokens.refresh)
 			.await
 		{
 			Ok(issued) => issued,
 			Err(RefreshFailure::Terminal) => {
-				self.discard(scope, row, State::NeedsReconnection, Some(&intent_version))
-					.await?;
+				if let Err(error) = self
+					.discard(
+						boundary,
+						owner,
+						row.clone(),
+						State::NeedsReconnection,
+						Some(&intent_version),
+						Some(claim),
+					)
+					.await
+				{
+					// Terminal failure is confirmed; mark uncertain without
+					// changing `row.state` so the next call reconciles immediately
+					// instead of waiting for lease expiry or retrying refresh.
+					let _ = boundary
+						.mark_refresh_uncertain(
+							self.repository.as_ref(),
+							owner,
+							Some(claim),
+							row.revision,
+							None,
+							Some(intent_version),
+							None,
+						)
+						.await;
+					return Err(error);
+				}
 				return Err(Error::Plan(Failure::NeedsReconnection));
 			}
 			Err(RefreshFailure::Unavailable(error)) => {
 				// The provider confirmed it did not rotate. A lost cleanup is
 				// conservatively treated like an interrupted request on restart.
-				self.store.destroy(&row.tenant, &intent_version).await?;
-				scope.commit().await?;
+				boundary
+					.destroy(self.store.as_ref(), &row.tenant, &intent_version)
+					.await?;
+				let _ = boundary
+					.release_refresh_claim(
+						self.repository.as_ref(),
+						owner,
+						claim,
+						Some(intent_version),
+					)
+					.await;
 				return Err(error);
 			}
 			Err(RefreshFailure::Ambiguous(error)) => {
-				Self::strand(scope, row, SYSTEM_ACTOR).await?;
+				let expected_revision = row.revision;
+				row.state = State::NeedsReconnection;
+				row.revision += 1;
+				let _ = boundary
+					.mark_refresh_uncertain(
+						self.repository.as_ref(),
+						owner,
+						Some(claim),
+						expected_revision,
+						None,
+						Some(intent_version),
+						Some(StateUpdate {
+							row,
+							event: "plan_connection.needs_reconnection",
+							actor: SYSTEM_ACTOR.to_owned(),
+						}),
+					)
+					.await?;
 				return Err(error);
 			}
 		};
@@ -1127,12 +2406,13 @@ impl Service {
 			.as_deref()
 			.is_some_and(|scope| !domain::grants_plan_usage(scope))
 		{
-			drop(scope);
 			return Err(self
 				.abandon_rotation(
+					boundary,
 					&row,
 					&issued,
 					&intent_version,
+					claim,
 					Error::Plan(Failure::NeedsReconnection),
 				)
 				.await);
@@ -1140,13 +2420,14 @@ impl Service {
 		let lifetime = match issued_lifetime(&issued) {
 			Ok(lifetime) => lifetime,
 			Err(error) => {
-				drop(scope);
 				return Err(self
-					.abandon_rotation(&row, &issued, &intent_version, error)
+					.abandon_rotation(boundary, &row, &issued, &intent_version, claim, error)
 					.await);
 			}
 		};
-		let stale = self.stale_versions(&row, Some(&intent_version)).await;
+		let stale = self
+			.stale_versions(boundary, &row, Some(&intent_version))
+			.await;
 		let replacement = StoredVersion::Tokens(Stored {
 			access_token: issued.access_token.expose_secret().to_owned(),
 			refresh_token: issued.refresh_token.expose_secret().to_owned(),
@@ -1161,16 +2442,19 @@ impl Service {
 		});
 		// Store the rotated pair before anything else: the old refresh token
 		// is already spent.
-		let version = match self
-			.store
-			.add_version(&row.tenant, &row.secret_resource, &replacement.seal())
+		let version = match boundary
+			.add_version(
+				self.store.as_ref(),
+				&row.tenant,
+				&row.secret_resource,
+				&replacement.seal(),
+			)
 			.await
 		{
 			Ok(version) => version,
 			Err(error) => {
-				drop(scope);
 				return Err(self
-					.abandon_rotation(&row, &issued, &intent_version, error)
+					.abandon_rotation(boundary, &row, &issued, &intent_version, claim, error)
 					.await);
 			}
 		};
@@ -1180,17 +2464,30 @@ impl Service {
 		row.refresh_expires_at = now + domain::refresh_lifetime();
 		row.refreshed_at = Some(now);
 		row.revision += 1;
-		// The replacement is durable. A save failure or lost commit reply
-		// leaves it recoverable; revoking it here could invalidate a pin whose
-		// commit actually succeeded. The next owner reconciles either result.
-		scope
-			.save(&row, "plan_connection.refreshed", SYSTEM_ACTOR)
-			.await?;
-		scope.commit().await?;
-		for version in stale {
-			self.destroy_quietly(&row.tenant, &version).await;
+		// Fenced metadata commit. If ownership was lost or expired, keep the
+		// durable replacement in the Secret Store so recovery or disconnect can
+		// adopt or revoke it without replaying the spent token.
+		match boundary
+			.commit_refreshed(
+				self.repository.as_ref(),
+				owner,
+				claim,
+				&intent_version,
+				&row,
+				"plan_connection.refreshed",
+				SYSTEM_ACTOR,
+			)
+			.await?
+		{
+			CommitRefreshOutcome::Committed => {
+				for version in stale {
+					self.destroy_quietly(boundary, &row.tenant, &version).await;
+				}
+				Ok(issued.access_token)
+			}
+			CommitRefreshOutcome::Stale => Err(Error::Conflict("stale refresh claim".into())),
+			CommitRefreshOutcome::Expired => Err(Error::Conflict("refresh claim expired".into())),
 		}
-		Ok(issued.access_token)
 	}
 
 	/// A refresh whose rotated pair could not be kept. The old refresh token
@@ -1198,18 +2495,22 @@ impl Service {
 	/// revoked rather than left live at OpenAI, and the connection asks for
 	/// reconnection. Every stored version, including any written for the new
 	/// pair, is destroyed only after confirmed revocation. Otherwise the intent
-	/// remains as evidence of an unknown grant. A lost transition is reconciled
-	/// on the next call without replaying the spent token.
+	/// remains as evidence of an unknown grant.
 	async fn abandon_rotation(
 		&self,
+		boundary: &mut TxBoundary<'_>,
 		spent: &PlanConnection,
 		issued: &Issued,
 		intent_version: &str,
+		claim: RefreshClaim,
 		error: Error,
 	) -> Error {
-		let revoked = self
-			.authorization
-			.revoke(&spent.client_id, &issued.refresh_token)
+		let revoked = boundary
+			.revoke_provider(
+				self.authorization.as_ref(),
+				&spent.client_id,
+				&issued.refresh_token,
+			)
 			.await
 			.is_ok();
 		let owner = Owner {
@@ -1217,22 +2518,51 @@ impl Service {
 			subject: spent.subject.clone(),
 		};
 		let recovered = async {
-			let mut scope = self.repository.begin(&owner).await?;
-			// Only the state whose token was spent: a reconnect that completed
-			// meanwhile has a newer revision and keeps its fresh grant.
-			match scope.owned(Provider::Chatgpt).await?.filter(|row| {
+			let snapshot = boundary
+				.read_snapshot(self.repository.as_ref(), &owner)
+				.await?;
+			// Only the state and claim whose token was spent: a reconnect or
+			// newer generation keeps its grant untouched.
+			let Some(mut row) = snapshot.row.filter(|row| {
 				row.id == spent.id
 					&& row.revision == spent.revision
 					&& row.pinned_version == spent.pinned_version
-			}) {
-				Some(row) if revoked => {
-					self.discard(scope, row, State::NeedsReconnection, Some(intent_version))
-						.await
-				}
-				// Keep the intent when the replacement's revocation was not
-				// confirmed; disconnect must not report success for the old grant.
-				Some(row) => Self::strand(scope, row, SYSTEM_ACTOR).await,
-				None => scope.commit().await,
+			}) else {
+				return Ok(());
+			};
+			if !claim_matches(snapshot.claim.as_ref(), claim) {
+				return Ok(());
+			}
+			if revoked {
+				self.discard(
+					boundary,
+					&owner,
+					row,
+					State::NeedsReconnection,
+					Some(intent_version),
+					Some(claim),
+				)
+				.await
+			} else {
+				let expected_revision = row.revision;
+				row.state = State::NeedsReconnection;
+				row.revision += 1;
+				let _ = boundary
+					.mark_refresh_uncertain(
+						self.repository.as_ref(),
+						&owner,
+						Some(claim),
+						expected_revision,
+						None,
+						Some(intent_version.to_owned()),
+						Some(StateUpdate {
+							row,
+							event: "plan_connection.needs_reconnection",
+							actor: SYSTEM_ACTOR.to_owned(),
+						}),
+					)
+					.await?;
+				Ok(())
 			}
 		}
 		.await;
@@ -1250,41 +2580,64 @@ impl Service {
 	/// Marks the connection [`State::Ineligible`] after OpenAI reported that
 	/// the owner's plan cannot be used; its owner is notified by the event.
 	pub async fn mark_ineligible(&self, pin: Pin) -> Result<()> {
-		let Some(owner) = self.repository.owner_of(pin.connection).await? else {
+		self.mark_ineligible_inner(&mut TxBoundary::ShortTx, pin)
+			.await
+	}
+
+	/// Capability-bound variant of [`Self::mark_ineligible`].
+	pub async fn mark_ineligible_with(&self, outside: &mut OutsideTx, pin: Pin) -> Result<()> {
+		self.mark_ineligible_inner(&mut TxBoundary::Token(outside), pin)
+			.await
+	}
+
+	async fn mark_ineligible_inner(&self, boundary: &mut TxBoundary<'_>, pin: Pin) -> Result<()> {
+		let Some(owner) = boundary
+			.owner_of(self.repository.as_ref(), pin.connection)
+			.await?
+		else {
 			return Ok(());
 		};
-		let mut scope = self.repository.begin(&owner).await?;
-		let Some(mut row) = scope
-			.owned(Provider::Chatgpt)
-			.await?
+		let snapshot = boundary
+			.read_snapshot(self.repository.as_ref(), &owner)
+			.await?;
+		let Some(mut row) = snapshot
+			.row
 			.filter(|row| row.holds(pin) && row.state == State::Active)
 		else {
-			return scope.commit().await;
+			return Ok(());
 		};
+		let expected_revision = row.revision;
 		row.state = State::Ineligible;
 		row.revision += 1;
-		scope
-			.save(&row, "plan_connection.ineligible", SYSTEM_ACTOR)
+		let _ = boundary
+			.save_state(
+				self.repository.as_ref(),
+				&owner,
+				expected_revision,
+				&row,
+				"plan_connection.ineligible",
+				SYSTEM_ACTOR,
+			)
 			.await?;
-		scope.commit().await
+		Ok(())
 	}
 
 	/// The owner's ChatGPT model list, read with their own Plan Connection.
 	pub async fn models(&self, owner: &Owner) -> Result<Vec<PlanModel>> {
-		let mut scope = self.repository.begin(owner).await?;
-		let pin = scope
-			.owned(Provider::Chatgpt)
-			.await?
+		let snapshot = self.repository.read_snapshot(owner).await?;
+		let pin = snapshot
+			.row
 			.map(|row| row.pin())
 			.ok_or(Error::Plan(Failure::NotConnected))?;
-		scope.commit().await?;
 		let access = self.bearer(pin).await?;
 		let result = match self.authorization.models(&access).await {
 			// OpenAI can reject an access token before its recorded expiry.
 			// As for inference, one forced refresh decides whether the owner
 			// must reconnect.
 			Err(Error::Plan(Failure::NeedsReconnection)) => {
-				let access = self.access(pin, true).await?;
+				let access = self
+					.access_inner(&mut TxBoundary::ShortTx, pin, true)
+					.await?;
 				match self.authorization.models(&access).await {
 					// OpenAI asks for a new sign-in only after a terminal refresh
 					// error or a confirmed revocation; a fresh token's rejection
@@ -1306,36 +2659,74 @@ impl Service {
 	/// kept for reconnection.
 	async fn discard(
 		&self,
-		mut scope: Box<dyn Scope>,
+		boundary: &mut TxBoundary<'_>,
+		owner: &Owner,
 		mut row: PlanConnection,
 		state: State,
 		resolved_intent: Option<&str>,
+		claim: Option<RefreshClaim>,
 	) -> Result<()> {
+		// Recheck claim ownership and revision before deleting any Secret Store
+		// version so a stale worker never destroys a replacement grant.
+		let snapshot = boundary
+			.read_snapshot(self.repository.as_ref(), owner)
+			.await?;
+		let Some(current) = snapshot
+			.row
+			.filter(|current| current.id == row.id && current.revision == row.revision)
+		else {
+			return Ok(());
+		};
+		match claim {
+			Some(expected) => {
+				if !claim_matches(snapshot.claim.as_ref(), expected) {
+					return Ok(());
+				}
+			}
+			None => {
+				if claim_is_active(snapshot.claim.as_ref(), snapshot.db_now) {
+					return Err(plan_unavailable());
+				}
+			}
+		}
+		let expected_revision = current.revision;
 		let event = match state {
 			State::Ineligible => "plan_connection.ineligible",
 			State::Active | State::NeedsReconnection => "plan_connection.needs_reconnection",
 		};
 		row.state = state;
-		let mut versions = self.stale_versions(&row, resolved_intent).await;
+		let mut versions = self.stale_versions(boundary, &row, resolved_intent).await;
 		let pinned = row.pinned_version.take();
-		row.revision += 1;
-		// Destroy the tokens while the owner's scope still serializes writers:
-		// a reconnect waiting on it pins a new version in the same resource,
-		// which must survive this cleanup. A failed cleanup commits nothing,
-		// so the call that next finds the connection retries the transition;
-		// the pinned version goes last, so until then it stays readable. A
-		// transition lost after that leaves a pin the Store rejects, which
-		// the next call records instead.
+		row.revision = expected_revision + 1;
+		// Destroy the pinned version last so until then it stays readable for
+		// retries if cleanup fails.
 		versions.sort_by_key(|version| Some(version) == pinned.as_ref());
 		for version in versions {
-			gone(self.store.destroy(&row.tenant, &version).await)?;
+			gone(
+				boundary
+					.destroy(self.store.as_ref(), &row.tenant, &version)
+					.await,
+			)?;
 		}
-		scope.save(&row, event, SYSTEM_ACTOR).await?;
-		scope.commit().await
+		let _ = boundary
+			.finish_discard(
+				self.repository.as_ref(),
+				owner,
+				claim,
+				expected_revision,
+				&row,
+				event,
+				SYSTEM_ACTOR,
+			)
+			.await?;
+		Ok(())
 	}
 
-	async fn revoke_row(&self, row: &PlanConnection) -> bool {
-		let Ok(versions) = self.store.versions(&row.tenant, &row.secret_resource).await else {
+	async fn revoke_row(&self, boundary: &mut TxBoundary<'_>, row: &PlanConnection) -> bool {
+		let Ok(versions) = boundary
+			.versions(self.store.as_ref(), &row.tenant, &row.secret_resource)
+			.await
+		else {
 			return false;
 		};
 		let mut confirmed = row
@@ -1345,9 +2736,13 @@ impl Service {
 		let mut intents = Vec::new();
 		let mut replacements = Vec::new();
 		for version in versions {
-			let stored = match self
-				.reader
-				.read(&row.tenant, &row.secret_resource, &version)
+			let stored = match boundary
+				.read_secret(
+					self.reader.as_ref(),
+					&row.tenant,
+					&row.secret_resource,
+					&version,
+				)
 				.await
 			{
 				Ok(value) => StoredVersion::open(&value),
@@ -1355,9 +2750,12 @@ impl Service {
 			};
 			match stored {
 				Ok(StoredVersion::Tokens(tokens)) => {
-					if self
-						.authorization
-						.revoke(&row.client_id, &tokens.refresh_token.into())
+					if boundary
+						.revoke_provider(
+							self.authorization.as_ref(),
+							&row.client_id,
+							&tokens.refresh_token.into(),
+						)
 						.await
 						.is_err()
 					{
@@ -1384,16 +2782,32 @@ impl Service {
 			})
 	}
 
-	async fn revoke_quietly(&self, client: &str, refresh: &SecretString) {
-		if self.authorization.revoke(client, refresh).await.is_err() {
+	async fn revoke_quietly(
+		&self,
+		boundary: &mut TxBoundary<'_>,
+		client: &str,
+		refresh: &SecretString,
+	) {
+		if boundary
+			.revoke_provider(self.authorization.as_ref(), client, refresh)
+			.await
+			.is_err()
+		{
 			tracing::warn!("Plan Connection revocation was not confirmed");
 		}
 	}
 
 	/// Deletes every Plan Token version and the resource. A resource that is
 	/// already gone counts as deleted, so a retried cleanup completes.
-	async fn delete_tokens(&self, row: &PlanConnection) -> Result<()> {
-		let mut versions = match self.store.versions(&row.tenant, &row.secret_resource).await {
+	async fn delete_tokens(
+		&self,
+		boundary: &mut TxBoundary<'_>,
+		row: &PlanConnection,
+	) -> Result<()> {
+		let mut versions = match boundary
+			.versions(self.store.as_ref(), &row.tenant, &row.secret_resource)
+			.await
+		{
 			Err(Error::NotFound(_)) => Vec::new(),
 			versions => versions?,
 		};
@@ -1404,13 +2818,21 @@ impl Service {
 		// before writing a new grant, so it cannot erase this evidence.
 		versions.sort_by_key(|version| Some(version) != row.pinned_version.as_ref());
 		for version in versions {
-			gone(self.store.destroy(&row.tenant, &version).await)?;
+			gone(
+				boundary
+					.destroy(self.store.as_ref(), &row.tenant, &version)
+					.await,
+			)?;
 		}
 		gone(self.store.delete(&row.tenant, &row.secret_resource).await)
 	}
 
-	async fn destroy_quietly(&self, tenant: &str, version: &str) {
-		if self.store.destroy(tenant, version).await.is_err() {
+	async fn destroy_quietly(&self, boundary: &mut TxBoundary<'_>, tenant: &str, version: &str) {
+		if boundary
+			.destroy(self.store.as_ref(), tenant, version)
+			.await
+			.is_err()
+		{
 			tracing::warn!("Plan Token version cleanup failed");
 		}
 	}

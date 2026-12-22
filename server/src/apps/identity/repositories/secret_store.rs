@@ -1,9 +1,13 @@
-//! Community Secret Store: independent transactions and pinned AEAD reads.
+//! Community Secret Store: independent short transactions and pinned AEAD
+//! reads (ADR 0170, ADR 0234). Every operation opens and closes its own
+//! database transaction via `Pool::scoped` / `Pool::scoped_with` so no
+//! transaction ever spans an OIDC or provider HTTP call.
 mod crypto;
 use super::super::models::secret_store::{RegisteredKey, Resource, Version};
+use crate::database::native::Transaction;
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_application::{
-	Error, Result, provider_access::KeyMaterialReader, provider_credentials::Store,
+	Error, OutsideTx, Result, provider_access::KeyMaterialReader, provider_credentials::Store,
 };
 use async_trait::async_trait;
 use chrono::Utc;
@@ -18,6 +22,7 @@ use reinhardt::query::{
 };
 use secrecy::{ExposeSecret, SecretString};
 use std::collections::BTreeMap;
+use std::sync::{Mutex, PoisonError};
 use uuid::Uuid;
 
 pub struct PostgresStore {
@@ -57,6 +62,53 @@ fn invalid(reason: &str) -> Error {
 /// Master Key can open.
 fn recovery() -> TenancyScope {
 	TenancyScope::Deployment(DeploymentScopeReason::SecretStoreRecovery)
+}
+
+async fn run_scoped<T, E: Send>(
+	pool: &crate::database::native::Pool,
+	outside: Option<&mut OutsideTx>,
+	scope: &TenancyScope,
+	on_db_error: fn(crate::Error) -> E,
+	work: impl for<'t> AsyncFnOnce(&'t mut Transaction) -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
+	let inner_error: Mutex<Option<E>> = Mutex::new(None);
+	let result = match outside {
+		Some(outside) => {
+			pool.scoped_with(outside, scope, async |tx| match work(tx).await {
+				Ok(value) => Ok(value),
+				Err(error) => {
+					*inner_error.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+					// Force rollback while preserving the exact inner error outside.
+					Err(crate::Error::Forbidden)
+				}
+			})
+			.await
+		}
+		None => {
+			pool.scoped(scope, async |tx| match work(tx).await {
+				Ok(value) => Ok(value),
+				Err(error) => {
+					*inner_error.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+					// Force rollback while preserving the exact inner error outside.
+					Err(crate::Error::Forbidden)
+				}
+			})
+			.await
+		}
+	};
+	match result {
+		Ok(value) => Ok(value),
+		Err(error) => {
+			if let Some(inner) = inner_error
+				.into_inner()
+				.unwrap_or_else(PoisonError::into_inner)
+			{
+				Err(inner)
+			} else {
+				Err(on_db_error(error))
+			}
+		}
+	}
 }
 
 async fn lock(tx: &mut dyn TransactionExecutor, identity: &str) -> Result<()> {
@@ -128,6 +180,23 @@ fn webhook_resource(trigger: Uuid) -> String {
 }
 
 impl PostgresStore {
+	async fn scoped<T>(
+		&self,
+		scope: &TenancyScope,
+		work: impl for<'t> AsyncFnOnce(&'t mut Transaction) -> Result<T>,
+	) -> Result<T> {
+		run_scoped(&self.pool, None, scope, native_db_error, work).await
+	}
+
+	async fn scoped_with<T>(
+		&self,
+		outside: &mut OutsideTx,
+		scope: &TenancyScope,
+		work: impl for<'t> AsyncFnOnce(&'t mut Transaction) -> Result<T>,
+	) -> Result<T> {
+		run_scoped(&self.pool, Some(outside), scope, native_db_error, work).await
+	}
+
 	/// Replace one trigger's secret on the transaction holding the trigger.
 	pub(crate) async fn replace_webhook(
 		&self,
@@ -163,7 +232,7 @@ impl PostgresStore {
 	) -> Result<bool> {
 		let resource = webhook_resource(trigger);
 		match self
-			.read_pinned(tenant, &resource, &format!("{resource}/versions/1"))
+			.read_pinned(None, tenant, &resource, &format!("{resource}/versions/1"))
 			.await
 		{
 			Ok(secret) => Ok(aidash_capability::webhook::signature_valid(
@@ -180,11 +249,18 @@ impl PostgresStore {
 		}
 	}
 	/// Registers one empty resource of any namespace for `tenant`.
-	async fn create_resource(&self, tenant: &str, resource: String) -> Result<()> {
+	async fn create_resource(
+		&self,
+		outside: Option<&mut OutsideTx>,
+		tenant: &str,
+		resource: String,
+	) -> Result<()> {
 		resource_id(&resource)?;
-		let mut tx = self.begin_tenant(tenant).await?;
-		Self::insert_resource(tx.as_mut(), tenant, resource).await?;
-		tx.commit().await.map_err(db_error)
+		let scope = TenancyScope::tenant(tenant)?;
+		run_scoped(&self.pool, outside, &scope, native_db_error, async |tx| {
+			Self::insert_resource(tx.as_mut(), tenant, resource).await
+		})
+		.await
 	}
 
 	async fn insert_resource(
@@ -291,14 +367,16 @@ impl PostgresStore {
 	) -> Result<Self> {
 		let store = Self::from_keys(pool, current, retired)?;
 		// The key registry is Deployment-wide.
-		let mut tx = store.begin(&TenancyScope::NoTenant).await?;
-		let registered = RegisteredKey::objects()
-			.all()
-			.all_with_executor(tx.as_mut())
-			.await
-			.map_err(db_error)?;
-		store.verify_configured_keys(&registered)?;
-		tx.commit().await.map_err(db_error)?;
+		store
+			.scoped(&TenancyScope::NoTenant, async |tx| {
+				let registered = RegisteredKey::objects()
+					.all()
+					.all_with_executor(tx.as_mut())
+					.await
+					.map_err(db_error)?;
+				store.verify_configured_keys(&registered)
+			})
+			.await?;
 		Ok(store)
 	}
 	fn verify_configured_keys(&self, registered: &[RegisteredKey]) -> Result<()> {
@@ -311,172 +389,169 @@ impl PostgresStore {
 		Ok(())
 	}
 	pub(crate) async fn recovery_inventory(&self) -> Result<RecoveryInventory> {
-		let mut tx = self.begin(&recovery()).await?;
-		// Recovery inspects references only, never encrypted version payloads.
-		let (sql, values) = Query::select()
-			.columns(["resource", "version", "key_id"].map(Alias::new))
-			.from(Alias::new("credential_store_versions"))
-			.build(PostgresQueryBuilder);
-		let mut versions = Vec::new();
-		for row in tx
-			.fetch_all(&sql, convert_values(values))
-			.await
-			.map_err(db_error)?
-		{
-			let key_id: String = row.get("key_id").map_err(db_error)?;
-			if !self.keys.contains_key(&key_id) {
-				let resource: String = row.get("resource").map_err(db_error)?;
-				// Each namespace has its own lifecycle adapter: Provider Credentials
-				// are revoked, Plan Connections ask for reconnection and a Tenant
-				// Secret fails with `secret_unavailable` until its value is replaced.
-				resource_id(&resource)?;
-				versions.push((resource, row.get("version").map_err(db_error)?));
+		self.scoped(&recovery(), async |tx| {
+			// Recovery inspects references only, never encrypted version payloads.
+			let (sql, values) = Query::select()
+				.columns(["resource", "version", "key_id"].map(Alias::new))
+				.from(Alias::new("credential_store_versions"))
+				.build(PostgresQueryBuilder);
+			let mut versions = Vec::new();
+			for row in tx
+				.fetch_all(&sql, convert_values(values))
+				.await
+				.map_err(db_error)?
+			{
+				let key_id: String = row.get("key_id").map_err(db_error)?;
+				if !self.keys.contains_key(&key_id) {
+					let resource: String = row.get("resource").map_err(db_error)?;
+					// Each namespace has its own lifecycle adapter: Provider Credentials
+					// are revoked, Plan Connections ask for reconnection and a Tenant
+					// Secret fails with `secret_unavailable` until its value is replaced.
+					resource_id(&resource)?;
+					versions.push((resource, row.get("version").map_err(db_error)?));
+				}
 			}
-		}
-		let (sql, values) = Query::select()
-			.column(Alias::new("key_id"))
-			.from(Alias::new("credential_store_keys"))
-			.build(PostgresQueryBuilder);
-		let mut keys = Vec::new();
-		for row in tx
-			.fetch_all(&sql, convert_values(values))
-			.await
-			.map_err(db_error)?
-		{
-			let key_id: String = row.get("key_id").map_err(db_error)?;
-			if !self.keys.contains_key(&key_id) {
-				keys.push(key_id);
+			let (sql, values) = Query::select()
+				.column(Alias::new("key_id"))
+				.from(Alias::new("credential_store_keys"))
+				.build(PostgresQueryBuilder);
+			let mut keys = Vec::new();
+			for row in tx
+				.fetch_all(&sql, convert_values(values))
+				.await
+				.map_err(db_error)?
+			{
+				let key_id: String = row.get("key_id").map_err(db_error)?;
+				if !self.keys.contains_key(&key_id) {
+					keys.push(key_id);
+				}
 			}
-		}
-		tx.commit().await.map_err(db_error)?;
-		Ok(RecoveryInventory { versions, keys })
+			Ok(RecoveryInventory { versions, keys })
+		})
+		.await
 	}
 	pub(crate) async fn remove_unavailable(&self, inventory: &RecoveryInventory) -> Result<()> {
-		let mut tx = self.begin(&recovery()).await?;
-		for (resource, version) in &inventory.versions {
-			let rows = Version::objects()
-				.filter(Version::field_resource().eq(resource))
-				.filter(Version::field_version().eq(*version))
-				.select_for_update()
+		self.scoped(&recovery(), async |tx| {
+			for (resource, version) in &inventory.versions {
+				let rows = Version::objects()
+					.filter(Version::field_resource().eq(resource))
+					.filter(Version::field_version().eq(*version))
+					.select_for_update()
+					.all_with_executor(tx.as_mut())
+					.await
+					.map_err(db_error)?;
+				if let Some(row) = rows.first()
+					&& !self.keys.contains_key(&row.key_id)
+				{
+					delete_version(tx.as_mut(), resource, *version).await?;
+				}
+			}
+			for key_id in &inventory.keys {
+				if !self.keys.contains_key(key_id) {
+					RegisteredKey::objects()
+						.delete_with_executor(tx.as_mut(), key_id.clone())
+						.await
+						.map_err(db_error)?;
+				}
+			}
+			Ok(())
+		})
+		.await
+	}
+	async fn verify_registry(&self) -> Result<()> {
+		self.scoped(&TenancyScope::NoTenant, async |tx| {
+			// Serialize the empty-registry decision as well as concurrent first boot/rotation.
+			lock(
+				tx.as_mut(),
+				"aidash-provider-credential-store/key-registry/v1",
+			)
+			.await?;
+			let registered = RegisteredKey::objects()
+				.all()
 				.all_with_executor(tx.as_mut())
 				.await
 				.map_err(db_error)?;
-			if let Some(row) = rows.first()
-				&& !self.keys.contains_key(&row.key_id)
+			if !registered.is_empty()
+				&& !registered.iter().any(|r| self.keys.contains_key(&r.key_id))
 			{
-				delete_version(tx.as_mut(), resource, *version).await?;
+				return Err(invalid(
+					"Secret Store Master Key does not match any registered key identifier; stop server and worker and use manage secret-store-recovery with the node settings",
+				));
 			}
-		}
-		for key_id in &inventory.keys {
-			if !self.keys.contains_key(key_id) {
-				RegisteredKey::objects()
-					.delete_with_executor(tx.as_mut(), key_id.clone())
-					.await
-					.map_err(db_error)?;
-			}
-		}
-		tx.commit().await.map_err(db_error)
-	}
-	async fn begin(&self, scope: &TenancyScope) -> Result<Box<dyn TransactionExecutor>> {
-		self.pool
-			.begin(scope)
-			.await?
-			.into_executor()
-			.await
-			.map_err(native_db_error)
-	}
-	/// Key Material of one Tenant.
-	async fn begin_tenant(&self, tenant: &str) -> Result<Box<dyn TransactionExecutor>> {
-		self.begin(&TenancyScope::tenant(tenant)?).await
-	}
-	async fn verify_registry(&self) -> Result<()> {
-		let mut tx = self.begin(&TenancyScope::NoTenant).await?;
-		// Serialize the empty-registry decision as well as concurrent first boot/rotation.
-		lock(
-			tx.as_mut(),
-			"aidash-provider-credential-store/key-registry/v1",
-		)
+			self.verify_configured_keys(&registered)?;
+			let key = &self.keys[&self.current];
+			let (nonce, ciphertext) = key
+				.check()
+				.map_err(|_| invalid("Secret Store key check encryption failed"))?;
+			let (sql, values) = Query::insert()
+				.into_table(Alias::new("credential_store_keys"))
+				.columns([
+					Alias::new("key_id"),
+					Alias::new("check_nonce"),
+					Alias::new("check_ciphertext"),
+					Alias::new("created_at"),
+				])
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(key.id.clone()))
+						.expr(Expr::value(nonce))
+						.expr(Expr::value(ciphertext))
+						.expr(Expr::value(Utc::now()))
+						.to_owned(),
+				)
+				.on_conflict(
+					OnConflict::column(Alias::new("key_id"))
+						.do_nothing()
+						.to_owned(),
+				)
+				.build(PostgresQueryBuilder);
+			tx.execute(&sql, convert_values(values))
+				.await
+				.map_err(db_error)?;
+			let stored = RegisteredKey::objects()
+				.filter(RegisteredKey::field_key_id().eq(&self.current))
+				.all_with_executor(tx.as_mut())
+				.await
+				.map_err(db_error)?;
+			let stored = stored
+				.first()
+				.ok_or_else(|| invalid("Secret Store key registration failed"))?;
+			key.verify(&stored.check_nonce, &stored.check_ciphertext)
+				.map_err(|_| invalid("Secret Store Master Key check failed"))?;
+			Ok(())
+		})
 		.await?;
-		let registered = RegisteredKey::objects()
-			.all()
-			.all_with_executor(tx.as_mut())
-			.await
-			.map_err(db_error)?;
-		if !registered.is_empty() && !registered.iter().any(|r| self.keys.contains_key(&r.key_id)) {
-			return Err(invalid(
-				"Secret Store Master Key does not match any registered key identifier; stop server and worker and use manage secret-store-recovery with the node settings",
-			));
-		}
-		self.verify_configured_keys(&registered)?;
-		let key = &self.keys[&self.current];
-		let (nonce, ciphertext) = key
-			.check()
-			.map_err(|_| invalid("Secret Store key check encryption failed"))?;
-		let (sql, values) = Query::insert()
-			.into_table(Alias::new("credential_store_keys"))
-			.columns([
-				Alias::new("key_id"),
-				Alias::new("check_nonce"),
-				Alias::new("check_ciphertext"),
-				Alias::new("created_at"),
-			])
-			.from_subquery(
-				Query::select()
-					.expr(Expr::value(key.id.clone()))
-					.expr(Expr::value(nonce))
-					.expr(Expr::value(ciphertext))
-					.expr(Expr::value(Utc::now()))
-					.to_owned(),
-			)
-			.on_conflict(
-				OnConflict::column(Alias::new("key_id"))
-					.do_nothing()
-					.to_owned(),
-			)
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values))
-			.await
-			.map_err(db_error)?;
-		let stored = RegisteredKey::objects()
-			.filter(RegisteredKey::field_key_id().eq(&self.current))
-			.all_with_executor(tx.as_mut())
-			.await
-			.map_err(db_error)?;
-		let stored = stored
-			.first()
-			.ok_or_else(|| invalid("Secret Store key registration failed"))?;
-		key.verify(&stored.check_nonce, &stored.check_ciphertext)
-			.map_err(|_| invalid("Secret Store Master Key check failed"))?;
-		tx.commit().await.map_err(db_error)?;
 
 		// Count unavailable key identifiers without loading every encrypted payload.
 		// Versions belong to Tenants, so the count reads in a Deployment Scope.
-		let mut tx = self
-			.begin(&TenancyScope::Deployment(
-				DeploymentScopeReason::CredentialReconcile,
-			))
-			.await?;
-		let (sql, values) = Query::select()
-			.column(Alias::new("key_id"))
-			.expr_as(
-				reinhardt::query::Func::count(Expr::col(Alias::new("resource")).into()),
-				Alias::new("count"),
+		let unavailable = self
+			.scoped(
+				&TenancyScope::Deployment(DeploymentScopeReason::CredentialReconcile),
+				async |tx| {
+					let (sql, values) = Query::select()
+						.column(Alias::new("key_id"))
+						.expr_as(
+							reinhardt::query::Func::count(Expr::col(Alias::new("resource")).into()),
+							Alias::new("count"),
+						)
+						.from(Alias::new("credential_store_versions"))
+						.group_by_col(Alias::new("key_id"))
+						.build(PostgresQueryBuilder);
+					let rows = tx
+						.fetch_all(&sql, convert_values(values))
+						.await
+						.map_err(db_error)?;
+					let mut unavailable = BTreeMap::<String, i64>::new();
+					for row in rows {
+						let key_id = row.get::<String>("key_id").map_err(db_error)?;
+						if !self.keys.contains_key(&key_id) {
+							unavailable.insert(key_id, row.get::<i64>("count").map_err(db_error)?);
+						}
+					}
+					Ok(unavailable)
+				},
 			)
-			.from(Alias::new("credential_store_versions"))
-			.group_by_col(Alias::new("key_id"))
-			.build(PostgresQueryBuilder);
-		let rows = tx
-			.fetch_all(&sql, convert_values(values))
-			.await
-			.map_err(db_error)?;
-		let mut unavailable = BTreeMap::<String, i64>::new();
-		for row in rows {
-			let key_id = row.get::<String>("key_id").map_err(db_error)?;
-			if !self.keys.contains_key(&key_id) {
-				unavailable.insert(key_id, row.get::<i64>("count").map_err(db_error)?);
-			}
-		}
-		tx.commit().await.map_err(db_error)?;
+			.await?;
 		for (key_id, count) in unavailable {
 			tracing::warn!(
 				key_id,
@@ -488,6 +563,7 @@ impl PostgresStore {
 	}
 	async fn read_pinned(
 		&self,
+		outside: Option<&mut OutsideTx>,
 		tenant: &str,
 		resource: &str,
 		version: &str,
@@ -497,38 +573,114 @@ impl PostgresStore {
 		if pinned != resource {
 			return Err("resource mismatch".into());
 		}
-		let mut tx = self
-			.begin_tenant(tenant)
-			.await
-			.map_err(|_| ReadFailure::Unavailable)?;
-		let rows = Version::objects()
-			.filter(Version::field_resource().eq(resource))
-			.filter(Version::field_version().eq(n))
-			.all_with_executor(tx.as_mut())
-			.await
-			.map_err(|_| ReadFailure::Unavailable)?;
-		let row = rows.first().ok_or("missing version")?;
-		if row.tenant != tenant {
-			return Err("Tenant mismatch".into());
-		}
-		if row.state != "enabled" {
-			return Err("disabled version".into());
-		}
-		if row.algorithm != ALGORITHM {
-			return Err("unsupported algorithm".into());
-		}
-		let key = self.keys.get(&row.key_id).ok_or("unknown key identifier")?;
-		let plaintext = key
-			.open(
-				&row.nonce,
-				&row.ciphertext,
-				&version_aad(tenant, resource, n),
-			)
-			.map_err(|_| "decryption failure")?;
-		let value = std::str::from_utf8(&plaintext).map_err(|_| "invalid plaintext encoding")?;
-		let secret = SecretString::from(value.to_owned());
-		tx.commit().await.map_err(|_| ReadFailure::Unavailable)?;
-		Ok(secret)
+		let scope = TenancyScope::tenant(tenant).map_err(|_| "invalid resource")?;
+		run_scoped(
+			&self.pool,
+			outside,
+			&scope,
+			|_| ReadFailure::Unavailable,
+			async |tx| {
+				let rows = Version::objects()
+					.filter(Version::field_resource().eq(resource))
+					.filter(Version::field_version().eq(n))
+					.all_with_executor(tx.as_mut())
+					.await
+					.map_err(|_| ReadFailure::Unavailable)?;
+				let row = rows.first().ok_or("missing version")?;
+				if row.tenant != tenant {
+					return Err("Tenant mismatch".into());
+				}
+				if row.state != "enabled" {
+					return Err("disabled version".into());
+				}
+				if row.algorithm != ALGORITHM {
+					return Err("unsupported algorithm".into());
+				}
+				let key = self.keys.get(&row.key_id).ok_or("unknown key identifier")?;
+				let plaintext = key
+					.open(
+						&row.nonce,
+						&row.ciphertext,
+						&version_aad(tenant, resource, n),
+					)
+					.map_err(|_| "decryption failure")?;
+				let value =
+					std::str::from_utf8(&plaintext).map_err(|_| "invalid plaintext encoding")?;
+				Ok(SecretString::from(value.to_owned()))
+			},
+		)
+		.await
+	}
+
+	async fn add_version_scoped(
+		&self,
+		outside: Option<&mut OutsideTx>,
+		tenant: &str,
+		resource: &str,
+		key_material: &SecretString,
+	) -> Result<String> {
+		resource_id(resource)?;
+		let scope = TenancyScope::tenant(tenant)?;
+		run_scoped(&self.pool, outside, &scope, native_db_error, async |tx| {
+			self.add_version_in(tx.as_mut(), tenant, resource, key_material)
+				.await
+		})
+		.await
+	}
+
+	async fn versions_scoped(
+		&self,
+		outside: Option<&mut OutsideTx>,
+		tenant: &str,
+		resource: &str,
+	) -> Result<Vec<String>> {
+		resource_id(resource)?;
+		let scope = TenancyScope::tenant(tenant)?;
+		run_scoped(&self.pool, outside, &scope, native_db_error, async |tx| {
+			let rows = Version::objects()
+				.filter(Version::field_resource().eq(resource))
+				.order_by(&["version"])
+				.all_with_executor(tx.as_mut())
+				.await
+				.map_err(db_error)?;
+			Ok(rows
+				.into_iter()
+				.map(|v| format!("{resource}/versions/{}", v.version))
+				.collect())
+		})
+		.await
+	}
+
+	async fn destroy_scoped(
+		&self,
+		outside: Option<&mut OutsideTx>,
+		tenant: &str,
+		version: &str,
+	) -> Result<()> {
+		let (resource, n) = version_id(version)?;
+		let scope = TenancyScope::tenant(tenant)?;
+		run_scoped(&self.pool, outside, &scope, native_db_error, async |tx| {
+			delete_version(tx.as_mut(), resource, n).await
+		})
+		.await
+	}
+
+	async fn delete_scoped(
+		&self,
+		outside: Option<&mut OutsideTx>,
+		tenant: &str,
+		resource: &str,
+	) -> Result<()> {
+		resource_id(resource)?;
+		let scope = TenancyScope::tenant(tenant)?;
+		run_scoped(&self.pool, outside, &scope, native_db_error, async |tx| {
+			Resource::objects()
+				.delete_with_executor(tx.as_mut(), resource.to_owned())
+				.await
+				.map_err(db_error)?;
+			Ok(())
+		})
+		.await
 	}
 }
 /// Transient database failures stay retryable; rejected pins are permanent.
@@ -541,28 +693,42 @@ impl From<&'static str> for ReadFailure {
 		Self::Rejected(reason)
 	}
 }
+fn map_read_failure(failure: ReadFailure) -> Error {
+	match failure {
+		ReadFailure::Unavailable => {
+			tracing::warn!(
+				reason = "database unavailable",
+				"Secret Store cannot read the pinned version"
+			);
+			Error::upstream(
+				aidash_application::upstream::Service::SecretStore,
+				"use store",
+				"Secret Store is unavailable",
+			)
+		}
+		ReadFailure::Rejected(reason) => {
+			tracing::warn!(reason, "Secret Store cannot read the pinned version");
+			invalid("Secret Store cannot read the pinned version")
+		}
+	}
+}
 #[async_trait]
 impl KeyMaterialReader for PostgresStore {
 	async fn read(&self, tenant: &str, resource: &str, version: &str) -> Result<SecretString> {
-		self.read_pinned(tenant, resource, version)
+		self.read_pinned(None, tenant, resource, version)
 			.await
-			.map_err(|failure| match failure {
-				ReadFailure::Unavailable => {
-					tracing::warn!(
-						reason = "database unavailable",
-						"Secret Store cannot read the pinned version"
-					);
-					Error::upstream(
-						aidash_application::upstream::Service::SecretStore,
-						"use store",
-						"Secret Store is unavailable",
-					)
-				}
-				ReadFailure::Rejected(reason) => {
-					tracing::warn!(reason, "Secret Store cannot read the pinned version");
-					invalid("Secret Store cannot read the pinned version")
-				}
-			})
+			.map_err(map_read_failure)
+	}
+	async fn read_with(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: &str,
+		resource: &str,
+		version: &str,
+	) -> Result<SecretString> {
+		self.read_pinned(Some(outside), tenant, resource, version)
+			.await
+			.map_err(map_read_failure)
 	}
 }
 #[async_trait]
@@ -574,48 +740,61 @@ impl Store for PostgresStore {
 		format!("aidash-store/provider-credentials/{id}")
 	}
 	async fn create(&self, tenant: &str, id: Uuid) -> Result<()> {
-		self.create_resource(tenant, self.resource(id)).await
+		self.create_resource(None, tenant, self.resource(id)).await
 	}
 	async fn create_connection(&self, tenant: &str, id: Uuid) -> Result<()> {
-		self.create_resource(tenant, self.connection_resource(id))
+		self.create_resource(None, tenant, self.connection_resource(id))
 			.await
 	}
 	async fn create_plan(&self, tenant: &str, id: Uuid) -> Result<()> {
-		self.create_resource(tenant, self.plan_resource(id)).await
+		self.create_resource(None, tenant, self.plan_resource(id))
+			.await
+	}
+	async fn create_plan_with(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: &str,
+		id: Uuid,
+	) -> Result<()> {
+		self.create_resource(Some(outside), tenant, self.plan_resource(id))
+			.await
 	}
 	async fn create_oauth_client(&self, tenant: &str, id: Uuid) -> Result<()> {
 		// A replacement or interrupted write reuses the resource and its
 		// version counter. Other namespaces keep their existing create rules.
 		let resource = self.oauth_client_resource(id);
 		resource_id(&resource)?;
-		let mut tx = self.begin_tenant(tenant).await?;
-		let (sql, values) = Query::insert()
-			.into_table(Alias::new("credential_store_resources"))
-			.columns(["resource", "tenant", "next_version", "created_at"])
-			.from_subquery(
-				Query::select()
-					.expr(Expr::value(resource))
-					.expr(Expr::value(tenant))
-					.expr(Expr::value(1_i64))
-					.expr(Expr::value(Utc::now()))
-					.to_owned(),
-			)
-			.on_conflict(
-				OnConflict::column(Alias::new("resource"))
-					.do_nothing()
-					.to_owned(),
-			)
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values))
-			.await
-			.map_err(db_error)?;
-		tx.commit().await.map_err(db_error)
+		self.scoped(&TenancyScope::tenant(tenant)?, async |tx| {
+			let (sql, values) = Query::insert()
+				.into_table(Alias::new("credential_store_resources"))
+				.columns(["resource", "tenant", "next_version", "created_at"])
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(resource))
+						.expr(Expr::value(tenant))
+						.expr(Expr::value(1_i64))
+						.expr(Expr::value(Utc::now()))
+						.to_owned(),
+				)
+				.on_conflict(
+					OnConflict::column(Alias::new("resource"))
+						.do_nothing()
+						.to_owned(),
+				)
+				.build(PostgresQueryBuilder);
+			tx.execute(&sql, convert_values(values))
+				.await
+				.map_err(db_error)?;
+			Ok(())
+		})
+		.await
 	}
 	async fn create_secret(&self, tenant: &str, id: Uuid) -> Result<()> {
-		self.create_resource(tenant, self.secret_resource(id)).await
+		self.create_resource(None, tenant, self.secret_resource(id))
+			.await
 	}
 	async fn create_site_signin(&self, tenant: &str, id: Uuid) -> Result<()> {
-		self.create_resource(tenant, self.site_signin_resource(id))
+		self.create_resource(None, tenant, self.site_signin_resource(id))
 			.await
 	}
 	async fn add_version(
@@ -624,65 +803,75 @@ impl Store for PostgresStore {
 		resource: &str,
 		key_material: &SecretString,
 	) -> Result<String> {
-		resource_id(resource)?;
-		let mut tx = self.begin_tenant(tenant).await?;
-		let version = self
-			.add_version_in(tx.as_mut(), tenant, resource, key_material)
-			.await?;
-		tx.commit().await.map_err(db_error)?;
-		Ok(version)
+		self.add_version_scoped(None, tenant, resource, key_material)
+			.await
+	}
+	async fn add_version_with(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: &str,
+		resource: &str,
+		key_material: &SecretString,
+	) -> Result<String> {
+		self.add_version_scoped(Some(outside), tenant, resource, key_material)
+			.await
 	}
 	async fn versions(&self, tenant: &str, resource: &str) -> Result<Vec<String>> {
-		resource_id(resource)?;
-		let mut tx = self.begin_tenant(tenant).await?;
-		let rows = Version::objects()
-			.filter(Version::field_resource().eq(resource))
-			.order_by(&["version"])
-			.all_with_executor(tx.as_mut())
-			.await
-			.map_err(db_error)?;
-		tx.commit().await.map_err(db_error)?;
-		Ok(rows
-			.into_iter()
-			.map(|v| format!("{resource}/versions/{}", v.version))
-			.collect())
+		self.versions_scoped(None, tenant, resource).await
+	}
+	async fn versions_with(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: &str,
+		resource: &str,
+	) -> Result<Vec<String>> {
+		self.versions_scoped(Some(outside), tenant, resource).await
 	}
 	async fn disable(&self, tenant: &str, version: &str) -> Result<()> {
 		let (resource, n) = version_id(version)?;
-		let mut tx = self.begin_tenant(tenant).await?;
-		let rows = Version::objects()
-			.filter(Version::field_resource().eq(resource))
-			.filter(Version::field_version().eq(n))
-			.select_for_update()
-			.all_with_executor(tx.as_mut())
-			.await
-			.map_err(db_error)?;
-		if let Some(mut row) = rows.into_iter().next()
-			&& row.state != "disabled"
-		{
-			row.state = "disabled".into();
-			row.disabled_at = Some(Utc::now());
-			Version::objects()
-				.save_with_executor(tx.as_mut(), &row)
+		self.scoped(&TenancyScope::tenant(tenant)?, async |tx| {
+			let rows = Version::objects()
+				.filter(Version::field_resource().eq(resource))
+				.filter(Version::field_version().eq(n))
+				.select_for_update()
+				.all_with_executor(tx.as_mut())
 				.await
 				.map_err(db_error)?;
-		}
-		tx.commit().await.map_err(db_error)
+			if let Some(mut row) = rows.into_iter().next()
+				&& row.state != "disabled"
+			{
+				row.state = "disabled".into();
+				row.disabled_at = Some(Utc::now());
+				Version::objects()
+					.save_with_executor(tx.as_mut(), &row)
+					.await
+					.map_err(db_error)?;
+			}
+			Ok(())
+		})
+		.await
 	}
 	async fn destroy(&self, tenant: &str, version: &str) -> Result<()> {
-		let (resource, n) = version_id(version)?;
-		let mut tx = self.begin_tenant(tenant).await?;
-		delete_version(tx.as_mut(), resource, n).await?;
-		tx.commit().await.map_err(db_error)
+		self.destroy_scoped(None, tenant, version).await
+	}
+	async fn destroy_with(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: &str,
+		version: &str,
+	) -> Result<()> {
+		self.destroy_scoped(Some(outside), tenant, version).await
 	}
 	async fn delete(&self, tenant: &str, resource: &str) -> Result<()> {
-		resource_id(resource)?;
-		let mut tx = self.begin_tenant(tenant).await?;
-		Resource::objects()
-			.delete_with_executor(tx.as_mut(), resource.to_owned())
-			.await
-			.map_err(db_error)?;
-		tx.commit().await.map_err(db_error)
+		self.delete_scoped(None, tenant, resource).await
+	}
+	async fn delete_with(
+		&self,
+		outside: &mut OutsideTx,
+		tenant: &str,
+		resource: &str,
+	) -> Result<()> {
+		self.delete_scoped(Some(outside), tenant, resource).await
 	}
 }
 

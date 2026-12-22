@@ -324,6 +324,19 @@ impl ProviderAccess for KeylessAccess {
 #[async_trait]
 pub trait KeyMaterialReader: Send + Sync {
 	async fn read(&self, tenant: &str, resource: &str, version: &str) -> Result<SecretString>;
+	/// Capability-bound read for ADR 0234 callers. Database-backed stores
+	/// override this to execute through `Pool::scoped_with`.
+	async fn read_with(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		resource: &str,
+		version: &str,
+	) -> Result<SecretString> {
+		outside
+			.exclusive(async || self.read(tenant, resource, version).await)
+			.await
+	}
 }
 
 /// Worker-local minting port. It receives validated metadata, never Key Material.

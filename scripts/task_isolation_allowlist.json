@@ -1963,38 +1963,6 @@
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
     },
     {
-      "path": "server/src/apps/identity/repositories/plan_connections.rs",
-      "site": "impl Repository for NativeRepository::begin",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "companion:plan",
-      "reason": "Provisional baseline; Plan Connection refresh serialization companion PR precedes PR 8."
-    },
-    {
-      "path": "server/src/apps/identity/repositories/plan_connections.rs",
-      "site": "impl Repository for NativeRepository::owner_of",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "companion:plan",
-      "reason": "Provisional baseline; Plan Connection refresh serialization companion PR precedes PR 8."
-    },
-    {
-      "path": "server/src/apps/identity/repositories/plan_connections.rs",
-      "site": "impl Repository for NativeRepository::owners",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "companion:plan",
-      "reason": "Provisional baseline; Plan Connection refresh serialization companion PR precedes PR 8."
-    },
-    {
-      "path": "server/src/apps/identity/repositories/plan_connections.rs",
-      "site": "pinned",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "companion:plan",
-      "reason": "Provisional baseline; Plan Connection refresh serialization companion PR precedes PR 8."
-    },
-    {
       "path": "server/src/apps/identity/repositories/provider_credentials.rs",
       "site": "impl Repository for NativeRepository::begin",
       "kind": "tx-owner",
@@ -2017,14 +1985,6 @@
       "count": 1,
       "stage": "PR 8",
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
-      "path": "server/src/apps/identity/repositories/secret_store.rs",
-      "site": "impl PostgresStore::begin",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "companion:plan",
-      "reason": "Provisional baseline; Plan Connection refresh serialization companion PR precedes PR 8."
     },
     {
       "path": "server/src/apps/identity/repositories/site_signins.rs",
@@ -2433,22 +2393,6 @@
       "count": 1,
       "stage": "PR 8",
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
-      "path": "server/src/apps/identity/services/plan_connections/loopback.rs",
-      "site": "install",
-      "kind": "raw-spawn",
-      "count": 1,
-      "stage": "companion:plan",
-      "reason": "Provisional baseline; Plan Connection refresh serialization companion PR precedes PR 8."
-    },
-    {
-      "path": "server/src/apps/identity/services/plan_connections/loopback.rs",
-      "site": "run",
-      "kind": "mux",
-      "count": 1,
-      "stage": "companion:plan",
-      "reason": "Provisional baseline; Plan Connection refresh serialization companion PR precedes PR 8."
     },
     {
       "path": "server/src/apps/identity/services/policies.rs",

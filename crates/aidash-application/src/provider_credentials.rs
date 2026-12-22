@@ -88,6 +88,60 @@ pub trait Store: Send + Sync {
 			"this Secret Store does not hold Plan Tokens".into(),
 		))
 	}
+	/// Capability-bound variants for ADR 0234 callers. Database-backed stores
+	/// override these to execute each call inside a short `Pool::scoped_with`
+	/// transaction that closes before any external HTTP call.
+	async fn create_plan_with(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		id: Uuid,
+	) -> Result<()> {
+		outside
+			.exclusive(async || self.create_plan(tenant, id).await)
+			.await
+	}
+	async fn add_version_with(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		resource: &str,
+		key: &SecretString,
+	) -> Result<String> {
+		outside
+			.exclusive(async || self.add_version(tenant, resource, key).await)
+			.await
+	}
+	async fn versions_with(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		resource: &str,
+	) -> Result<Vec<String>> {
+		outside
+			.exclusive(async || self.versions(tenant, resource).await)
+			.await
+	}
+	async fn destroy_with(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		version: &str,
+	) -> Result<()> {
+		outside
+			.exclusive(async || self.destroy(tenant, version).await)
+			.await
+	}
+	async fn delete_with(
+		&self,
+		outside: &mut crate::OutsideTx,
+		tenant: &str,
+		resource: &str,
+	) -> Result<()> {
+		outside
+			.exclusive(async || self.delete(tenant, resource).await)
+			.await
+	}
 	/// The resource holding one Tenant Secret's values, under its own
 	/// namespace (ADR 0051).
 	fn secret_resource(&self, id: Uuid) -> String {

@@ -282,6 +282,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "plan_authorizations"
 		| "plan_connection_hosts"
 		| "plan_connections"
+		| "plan_connection_refresh_claims"
 		| "oauth_clients"
 		| "oauth_dynamic_clients"
 		| "connection_scope_ceilings"
