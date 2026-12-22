@@ -1443,7 +1443,7 @@ async fn rejected_file_arguments_get_a_page_or_an_actionable_scope_refusal() {
 			panic!("expected a Scratch Space request")
 		};
 		let page = call
-			.execute(run)
+			.execute(run, &Claims(scope.cache_entry.clone()))
 			.await
 			.unwrap()
 			.settle(scope, run, name, "test")
@@ -1697,7 +1697,10 @@ async fn a_retried_patch_names_the_volume_it_was_sent_to() {
 	let digest = aidash_domain::registry::rules::digest(&json!(["scratch_patch", run.id, patch]));
 	let pending = PendingPatch {
 		claim: Uuid::new_v4(),
-		volume: Some(VolumeIdentity("volume-0".into())),
+		volume: Some(VolumeIdentity {
+			claim_uid: "volume-0".into(),
+			clears: 0,
+		}),
 	};
 	*scope.cache_entry.lock().unwrap() = Some((key, digest, pending.row()));
 	let Invocation::Pod(call) = super::invoke(
@@ -1869,7 +1872,10 @@ async fn apply_patch_defers_writes_during_storage_hold_but_allows_deletes_and_re
 	let pending_claim = Uuid::new_v4();
 	let pending = PendingPatch {
 		claim: pending_claim,
-		volume: Some(VolumeIdentity("volume-1".into())),
+		volume: Some(VolumeIdentity {
+			claim_uid: "volume-1".into(),
+			clears: 0,
+		}),
 	};
 	*scope.cache_entry.lock().unwrap() = Some((pending_key, pending_digest, pending.row()));
 	let recovered = super::invoke(

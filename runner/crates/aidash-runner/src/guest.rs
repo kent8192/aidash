@@ -425,18 +425,18 @@ impl Controller {
 			} else {
 				format!("task-layer-{}", id(&b["placement"], "layer_id")?)
 			};
-			if self
+			let Some(volume) = self
 				.kube
 				.get_claim(&claim)
 				.await
 				.map_err(|_| unavailable())?
-				.is_none()
-			{
+			else {
 				if let Some(path) = marker {
 					store(&path, &b["wipe_ticket"])?
 				}
 				return Ok(json!({"cleared":true}));
-			}
+			};
+			self.record_clear(&volume.metadata.uid.ok_or_else(unavailable)?)?;
 			if b["placement"].is_null() {
 				self.ensure_pod(settings).await?;
 			}
@@ -450,8 +450,13 @@ impl Controller {
 				.join(format!("{}.json", target.pod));
 			let mut state = read(&path).map_err(|_| unavailable())?;
 			// A patch names the volume its claim was first sent to. Another
-			// volume holds no receipt of it, so nothing is applied there.
-			if op == "patch" && state["claim_uid"] != b["claim_uid"] {
+			// volume holds no receipt of it, and a wiped one has lost files the
+			// receipt answers for, so nothing is applied or replayed there.
+			if op == "patch"
+				&& (state["claim_uid"] != b["claim_uid"]
+					|| b["clears"].as_u64().unwrap_or(0)
+						!= self.volume_clears(&state["claim_uid"])?)
+			{
 				return Err(failure(Code::LayerGone));
 			}
 			state["last_command_at"] = json!(

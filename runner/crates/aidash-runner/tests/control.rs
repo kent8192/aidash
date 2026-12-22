@@ -2420,6 +2420,48 @@ async fn a_patch_claimed_for_another_volume_never_reaches_the_guest() {
 	assert_eq!(refusal["code"], "layer_gone");
 }
 
+/// A Thread wipe removes files from the same volume and keeps the patch
+/// receipts, so the volume identity counts wipes beside the claim UID (#2188).
+#[tokio::test]
+async fn a_patch_claimed_before_a_thread_wipe_never_reaches_the_guest() {
+	let cluster = Cluster::default();
+	let root = tempfile::tempdir().unwrap();
+	let server = Server::start(&cluster, root.path()).await;
+	let ensure = request("/pods/ensure");
+	let receipt = server.call(path(&ensure), Some(&ensure["body"])).await;
+	assert_eq!(receipt["clears"], Value::Null);
+	let patch = request("/files/patch");
+	let mut before = patch["body"].clone();
+	before["claim_uid"] = receipt["claim_uid"].clone();
+	server.call(path(&patch), Some(&before)).await;
+
+	let clear = json!({
+		"settings": ensure["body"],
+		"thread_id": Uuid::new_v4(),
+		"placement": patch["body"]["placement"],
+		"lease_expires_at": patch["body"]["lease_expires_at"],
+	});
+	let route = path(&patch).replace("/files/patch", "/files/clear-thread");
+	assert_eq!(server.call(&route, Some(&clear)).await["cleared"], true);
+	let (status, refusal) = server.exchange(path(&patch), Some(&before)).await;
+	assert_eq!(status, 409, "{refusal}");
+	assert_eq!(refusal["code"], "layer_gone");
+
+	// The count belongs to the volume, so the next Pod generation reports it.
+	let stop = request("/pods/stop");
+	server.call(path(&stop), Some(&stop["body"])).await;
+	let mut next = ensure["body"].clone();
+	next_generation(&mut next);
+	let replaced = server.call(path(&ensure), Some(&next)).await;
+	assert_eq!(replaced["claim_uid"], receipt["claim_uid"]);
+	assert_eq!(replaced["clears"], 1);
+	let mut after = patch["body"].clone();
+	next_generation(&mut after);
+	after["claim_uid"] = replaced["claim_uid"].clone();
+	after["clears"] = replaced["clears"].clone();
+	server.call(path(&patch), Some(&after)).await;
+}
+
 #[tokio::test]
 async fn ensure_naming_a_lost_volume_never_starts_on_an_empty_one() {
 	let cluster = Cluster::default();

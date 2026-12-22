@@ -66,11 +66,15 @@ pub struct SeatFile {
 	pub digest: String,
 	pub size: u64,
 }
-/// The identity of the volume behind a Scratch Space: its claim's UID. A
-/// recreated or restored volume has another one.
+/// The identity of the volume behind a Scratch Space. A recreated or restored
+/// volume has another claim UID; a Thread wipe keeps the claim and counts in
+/// `clears`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(transparent)]
-pub struct VolumeIdentity(pub String);
+#[serde(deny_unknown_fields)]
+pub struct VolumeIdentity {
+	pub claim_uid: String,
+	pub clears: u64,
+}
 
 /// A Scratch patch that is claimed and not settled. It is never sent before
 /// `volume` is recorded, so a claim without one was never sent.

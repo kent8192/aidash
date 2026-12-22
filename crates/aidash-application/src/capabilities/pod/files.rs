@@ -583,12 +583,16 @@ pub async fn volume(context: &PodContext) -> Result<VolumeIdentity> {
 		}
 		other => retried_error(other),
 	})?;
-	receipt.claim_uid.map(VolumeIdentity).ok_or_else(|| {
-		outage(
-			ExecutionPodErrorCode::PodUnavailable,
-			"the Runner did not name the Scratch Space volume".into(),
-		)
-	})
+	let clears = receipt.clears;
+	receipt
+		.claim_uid
+		.map(|claim_uid| VolumeIdentity { claim_uid, clears })
+		.ok_or_else(|| {
+			outage(
+				ExecutionPodErrorCode::PodUnavailable,
+				"the Runner did not name the Scratch Space volume".into(),
+			)
+		})
 }
 
 /// One dispatch of a claimed Scratch patch.
@@ -654,7 +658,8 @@ pub async fn patch(
 		run_id: run_id.to_owned(),
 		claim_id: dispatch.claim,
 		apply: dispatch.held.is_none(),
-		claim_uid: dispatch.volume.0.clone(),
+		claim_uid: dispatch.volume.claim_uid.clone(),
+		clears: dispatch.volume.clears,
 		patch,
 	};
 	let (result, otherwise): (_, fn(ExecutionPodError) -> Error) =

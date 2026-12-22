@@ -64,6 +64,7 @@ impl ExecutionPodRuntime for Pod {
 			reset: false,
 			image_changed: false,
 			claim_uid: Some("volume-1".into()),
+			clears: 0,
 		})
 	}
 	async fn browser_start(&self, request: &BrowserStartRequest) -> PodResult<BrowserStarted> {

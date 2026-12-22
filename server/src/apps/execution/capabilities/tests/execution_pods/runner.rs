@@ -100,6 +100,10 @@ pub struct State {
 	pub patch_reply_lost: bool,
 	/// The helper stops after saving the next patch's null receipt.
 	pub patch_stops_midway: bool,
+	/// The next patch is lost before it reaches the helper.
+	pub patch_request_lost: bool,
+	/// Thread wipes of the volume, which keep its claim and its receipts.
+	pub clears: u64,
 }
 
 impl State {
@@ -451,7 +455,8 @@ impl FakeRunner {
 				}),
 			);
 			reply(
-				json!({"protocol":"aidash-runner/3","pod":"pod-1","claim":claim,"claim_uid":claim}),
+				json!({"protocol":"aidash-runner/3","pod":"pod-1","claim":claim,"claim_uid":claim,
+					"clears": state.clears}),
 			)
 		});
 		self.route("/v2/layer/quiesce", |state, body| {
@@ -730,7 +735,9 @@ impl FakeRunner {
 		self.route("/v2/files/patch", |state, body| {
 			// The Runner answers `layer_gone` for a patch claimed on another volume.
 			let layer = body["placement"]["layer_id"].as_str().unwrap_or_default();
-			if state.claims.get(layer).map(String::as_str) != body["claim_uid"].as_str() {
+			if state.claims.get(layer).map(String::as_str) != body["claim_uid"].as_str()
+				|| body["clears"].as_u64().unwrap_or(0) != state.clears
+			{
 				return error(refusal(409, "layer_gone"));
 			}
 			let claim = body["claim_id"].as_str().unwrap_or_default().to_owned();
@@ -741,6 +748,9 @@ impl FakeRunner {
 					return error(refusal(409, "patch_receipt_unavailable"));
 				}
 				None => {}
+			}
+			if std::mem::take(&mut state.patch_request_lost) {
+				return error(refusal(409, "file_helper_failed"));
 			}
 			if std::mem::take(&mut state.patch_stops_midway) {
 				state.patch_receipts.insert(claim, Value::Null);

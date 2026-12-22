@@ -397,6 +397,19 @@ async fn an_empty_file_is_written_with_one_final_chunk() {
 	assert!(writes[0].final_chunk);
 }
 
+/// The first send of a claim on a known volume, with no storage hold.
+fn first_dispatch() -> PatchDispatch {
+	PatchDispatch {
+		claim: uuid::Uuid::nil(),
+		volume: VolumeIdentity {
+			claim_uid: "volume-1".into(),
+			clears: 0,
+		},
+		sent_before: false,
+		held: None,
+	}
+}
+
 #[tokio::test]
 async fn a_patch_reaches_the_runner_with_the_run() {
 	let runtime = Arc::new(Runtime::default());
@@ -405,8 +418,7 @@ async fn a_patch_reaches_the_runner_with_the_run() {
 		&context,
 		"run",
 		"*** Begin Patch\n*** Add File: a.txt\n+hello\n*** End Patch".into(),
-		uuid::Uuid::nil(),
-		true,
+		first_dispatch(),
 	)
 	.await
 	.unwrap();
@@ -425,8 +437,7 @@ async fn a_patch_whose_helper_failed_on_a_running_pod_is_never_repeated() {
 		&context,
 		"run",
 		"*** Begin Patch\n*** Add File: a.txt\n+hello\n*** End Patch".into(),
-		uuid::Uuid::nil(),
-		true,
+		first_dispatch(),
 	)
 	.await;
 	assert!(
@@ -447,8 +458,7 @@ async fn a_patch_to_a_replaced_pod_starts_the_new_placement_and_is_applied_once(
 		&context,
 		"run",
 		"*** Begin Patch\n*** Add File: a.txt\n+hello\n*** End Patch".into(),
-		uuid::Uuid::nil(),
-		true,
+		first_dispatch(),
 	)
 	.await
 	.unwrap();
@@ -466,8 +476,7 @@ async fn a_placement_still_stale_after_one_ensure_ends_the_call_for_the_agent() 
 		&context,
 		"run",
 		"*** Begin Patch\n*** Add File: a.txt\n+hello\n*** End Patch".into(),
-		uuid::Uuid::nil(),
-		true,
+		first_dispatch(),
 	)
 	.await;
 	// An Invalid result reaches the Agent as a tool answer; an outage would make the Run
@@ -490,7 +499,7 @@ async fn a_patch_naming_a_path_outside_the_scratch_space_is_refused_before_the_r
 		"*** Begin Patch\n*** Update File: a//b\n@@\n-x\n+y\n*** End Patch",
 	] {
 		assert!(
-			patch(&context, "run", text.into(), uuid::Uuid::nil(), true)
+			patch(&context, "run", text.into(), first_dispatch())
 				.await
 				.is_err(),
 			"{text}"
