@@ -132,6 +132,29 @@ class ProvenanceTest(unittest.TestCase):
                 self.assertIs(tool.written_by_reports(provenance), expected)
 
 
+class NamedToolTest(unittest.TestCase):
+    def test_a_tool_counts_only_while_the_indicator_names_it(self) -> None:
+        def row(number: int, day: int, tool_name: str, **by: Any) -> dict[str, Any]:
+            kind = "INSERTED" if number == 1 else "UPDATED"
+            found = version(number, kind, ["scriptToolVersion"], changedAt=f"2026-12-{day:02}T00:00:00Z", **by)
+            return {**found, "data": {"scriptToolVersion": tool_name}}
+
+        reports = {"appVersionId": REPORTS_ID}
+        history = [row(3, 9, "c@1"), row(2, 5, "b@1", **reports), row(1, 1, "a@1", **reports)]
+        for expected, kind, name, day in (
+            (True, "kgi", "a@1", 2),
+            (False, "kgi", "a@1", 6),
+            (True, "kgi", "b@1", 6),
+            (False, "kgi", "b@1", 2),
+            # Named outside Reports: a proposal for a KPI, nothing for a KGI.
+            (False, "kgi", "c@1", 10),
+            (True, "kpi", "c@1", 10),
+        ):
+            with self.subTest(kind=kind, name=name, day=day):
+                self.assertIs(tool.named_tool(kind, history, name, utc(2026, 12, day)), expected)
+        self.assertFalse(tool.named_tool("kpi", history, "a@1", utc(2026, 11, 30)))
+
+
 class PagingTest(unittest.TestCase):
     def test_a_list_that_changed_while_it_was_read_is_read_again(self) -> None:
         reads = iter([([{"id": "a"}], 2), ([{"id": "a"}], 2), ([{"id": "a"}, {"id": "b"}], 2)])

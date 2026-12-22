@@ -359,6 +359,24 @@ Deno.test(
     );
     api.now = new Date(api.now.getTime() + 60_000);
     assertIncludes(await read(), "17 <small>tasks</small>");
+
+    // A person's number moved to this KGI by another tool is not theirs any more.
+    const moved = addMeasurement(
+      api,
+      "eng",
+      "elsewhere",
+      500,
+      viaReports("bob"),
+    );
+    api.update(
+      moved,
+      { indicatorId: kgi },
+      { subject: "dave", scriptToolVersion: "acme.sales@2.1.0" },
+    );
+    // Nor does the first tool count once the KGI names another one.
+    addMeasurement(api, "eng", kgi, 999, script("bob"), api.now.toISOString());
+    assertIncludes(await read(), "17 <small>tasks</small>");
+    assertIncludes(await read(), "4 values from other Script tools excluded");
   },
 );
 

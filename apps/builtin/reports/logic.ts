@@ -7,7 +7,6 @@
 
 import {
   type Author,
-  authorOfVersion,
   fieldAuthor,
   fieldAuthors,
   historyAt,
@@ -290,7 +289,7 @@ export interface MeasurementAggregation {
   currentValue: number | null;
   sampleCount: number;
   excludedModelCount: number;
-  /** Values of Script tools this indicator never named. */
+  /** Values of Script tools this indicator had not named. */
   excludedToolCount: number;
   selfReportedCount: number;
   lastGoodValue: number | null;
@@ -807,11 +806,31 @@ export function measurementWriter(
   return fieldAuthor(record.versions, "value").kind;
 }
 
+/** Whether the indicator, as it stood at `at`, said that `tool` measures it. */
+function namedTool(
+  versions: readonly RecordVersionRow[],
+  kind: "kgi" | "kpi",
+  tool: string | null,
+  at: string,
+): boolean {
+  const start = versions.findIndex(
+    (row) => Date.parse(row.changedAt) <= Date.parse(at),
+  );
+  if (tool === null || start < 0) return false;
+  const known = versions.slice(start);
+  return (["scriptToolVersion", "marketplaceVersion"] as const).some(
+    (field) =>
+      known[0].data[field] === tool &&
+      (kind === "kpi" || fieldAuthor(known, field).viaReports),
+  );
+}
+
 /**
- * Whether a value counts: a person's, or one from a Script tool the indicator
- * had named by the time it was written (d10, d13). Any other tool could be a
- * model passing its own number through a script. A KGI's tools are named through Reports, which
- * checks authority; a KPI is anyone's proposal until it is certified.
+ * Whether a value counts: every part of it was written by a person, or by a
+ * Script tool that the indicator named at the time (d10, d13). Any other tool
+ * could be a model passing its own number through a script. A KGI's tools are
+ * named through Reports, which checks authority; a KPI is anyone's proposal,
+ * and naming another tool lapses its Certification.
  */
 export function countsFor(
   indicator: { versions: readonly RecordVersionRow[] },
@@ -820,17 +839,16 @@ export function countsFor(
   peopleById: ReadonlyMap<string, PersonInfo>,
 ): boolean {
   const writer = measurementWriter(measurement, peopleById);
-  if (writer !== "script_tool") return writer === "person";
-  const { scriptToolVersion: tool, changedAt } = fieldAuthor(
-    measurement.versions,
-    "value",
-  );
-  return indicator.versions.some(
-    (row) =>
-      Date.parse(row.changedAt) <= Date.parse(changedAt) &&
-      (kind === "kpi" || authorOfVersion(row).viaReports) &&
-      (row.data.scriptToolVersion === tool ||
-        row.data.marketplaceVersion === tool),
+  if (writer !== "script_tool" && writer !== "person") return false;
+  return fieldAuthors(measurement.versions, MEASUREMENT_FIELDS).every(
+    (author) =>
+      author.kind === "person" ||
+      namedTool(
+        indicator.versions,
+        kind,
+        author.scriptToolVersion,
+        author.changedAt,
+      ),
   );
 }
 
@@ -1333,10 +1351,11 @@ export function aggregateMeasurements(params: {
     if (typeof entry.data.value !== "number") continue;
     if (!trusted) {
       if (kind === "kgi") {
-        if (measurementWriter(entry, peopleById) === "script_tool") {
-          result.excludedToolCount += 1;
-        } else {
+        const writer = measurementWriter(entry, peopleById);
+        if (writer === "model" || writer === "unknown") {
           result.excludedModelCount += 1;
+        } else {
+          result.excludedToolCount += 1;
         }
         continue;
       }

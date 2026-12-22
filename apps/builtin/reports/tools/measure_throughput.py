@@ -30,6 +30,7 @@ TOOL_VERSION = "aidash.reports.measure-throughput@1.0.0"
 # Reports releases whose writes count as the app's own (`history.ts`).
 REPORTS_RELEASES = ("aidash.reports@1.0.0",)
 MARKER_RECORD_KIND = "aidash.reports.collection"
+MEASUREMENT_FIELDS = ("indicatorId", "value", "status", "measuredAt")
 MIN_INTERVAL = timedelta(minutes=15)
 CLOCK_SKEW = timedelta(minutes=1)
 TICK = timedelta(microseconds=1)
@@ -348,22 +349,22 @@ def tools_of(data: dict[str, Any]) -> set[str]:
     return {data[key] for key in ("scriptToolVersion", "marketplaceVersion") if data.get(key)}
 
 
-def named_tools(kind: str, history: Iterable[dict[str, Any]]) -> dict[str, datetime]:
-    """Since when each Script tool's values count (`countsFor` in `logic.ts`)."""
-    named: dict[str, datetime] = {}
-    for row in history:
-        provenance = row.get("provenance") or {}
-        if kind == "kpi" or written_by_reports(provenance):
-            at = parse_time(provenance["changedAt"])
-            for tool in tools_of(row["data"] or {}):
-                named[tool] = min(at, named.get(tool, at))
-    return named
+def named_tool(kind: str, history: list[dict[str, Any]], tool: str, at: datetime) -> bool:
+    """Whether the indicator, as it stood at `at`, named `tool` (`namedTool` in `logic.ts`)."""
+    known = [row for row in history if parse_time(row["provenance"]["changedAt"]) <= at]
+    return bool(known) and any(
+        (known[0]["data"] or {}).get(field) == tool
+        and (kind == "kpi" or written_by_reports(field_provenance(known, field)))
+        for field in ("scriptToolVersion", "marketplaceVersion")
+    )
 
 
 def scripted(
-    collection: Collection, existing: list[dict[str, Any]], tools: dict[str, datetime]
+    collection: Collection,
+    existing: list[dict[str, Any]],
+    named: Callable[[str, datetime], bool],
 ) -> Iterator[dict[str, Any]]:
-    """The measurements that a tool of the indicator really wrote, newest first."""
+    """The measurements wholly written by tools the indicator named, newest first."""
     # Values written together share their creation time.
     def written(record: dict[str, Any]) -> tuple[datetime, datetime]:
         return parse_time(record["createdAt"]), parse_time(record["data"]["measuredAt"])
@@ -373,9 +374,9 @@ def scripted(
         # A time ahead of its own write would hide what finishes until then.
         if record["data"].get("sourceKind") != "script_tool" or measured_at > created_at + CLOCK_SKEW:
             continue
-        writer = field_provenance(collection.history(record["id"]), "measuredAt")
-        since = tools.get(writer.get("scriptToolVersion") or "")
-        if since and since <= parse_time(writer["changedAt"]):
+        history = list(collection.history(record["id"]))
+        writers = [field_provenance(history, field) for field in MEASUREMENT_FIELDS]
+        if all(w.get("scriptToolVersion") and named(w["scriptToolVersion"], parse_time(w["changedAt"])) for w in writers):
             yield record
 
 
@@ -421,12 +422,16 @@ def measure(payload: Any, *, client: AppClient, now: datetime) -> dict[str, Any]
 
     everything = [record for record in measurements.query() if is_measurement(record)]
     history = [r for r in everything if r["data"]["indicatorId"] == indicator_id]
-    tools = named_tools(kind, indicators.history(indicator_id))
-    last = next(scripted(measurements, history, tools), None)
+    versions = list(indicators.history(indicator_id))
+
+    def named(tool: str, at: datetime) -> bool:
+        return named_tool(kind, versions, tool, at)
+
+    last = next(scripted(measurements, history, named), None)
     if last and now - parse_time(last["createdAt"]) < MIN_INTERVAL:
         return {"status": "skipped", "reason": "measured within the last 15 minutes"}
     good = [r for r in history if r["data"].get("status", "ok") == "ok"]
-    last_good_record = next(scripted(measurements, good, tools), None)
+    last_good_record = next(scripted(measurements, good, named), None)
     last_good = parse_time(last_good_record["data"]["measuredAt"]) if last_good_record else None
 
     common = {
