@@ -1927,8 +1927,6 @@ OUTSIDE_TX_RUN_ROOT_SITES = {
     ("server/src/apps/identity/services/execution/conductor/migration/nodes.rs", "reconcile"): 1,
     ("server/src/apps/identity/services/execution/conductor/work_queues.rs", "evaluation_pass_at"): 1,
     ("server/src/apps/identity/services/execution/testing.rs", "work_queue_settle_ready_items"): 1,
-    ("server/src/apps/drives/jobs.rs", "manifest"): 1,
-    ("server/src/apps/drives/jobs.rs", "upload"): 1,
     ("server/src/apps/execution/capabilities/services/endpoints.rs", "dispatch"): 2,
     ("server/src/apps/execution/capabilities/services/endpoints.rs", "handover_ticket"): 1,
     ("server/src/apps/execution/capabilities/views/capacity.rs", "allocations"): 1,

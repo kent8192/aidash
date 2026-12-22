@@ -1,4 +1,5 @@
 //! Immutable node-managed objects. User paths never become host filesystem paths.
+pub(crate) mod drive_staging;
 pub(crate) mod transfer;
 
 use crate::apps::execution::capabilities::services::core::{Runtime, contracts::FileEntry};
@@ -863,6 +864,21 @@ impl Runtime {
 				.await?
 			};
 			if !acquired {
+				continue;
+			}
+			// Never disturb a lease-backed upload reservation (tus or Drive staging).
+			let active_lease: Option<Uuid> = crate::database::native::query_scalar(
+				&Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("core_blob_uploads"))
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
+					.and_where(transfer::active())
+					.limit(1)
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut *tx)
+			.await?;
+			if active_lease.is_some() {
 				continue;
 			}
 			if temporary {

@@ -48,7 +48,7 @@ pub(crate) async fn invoke(
 	}
 	if name == "drive_publish" {
 		let input = serde_json::from_value(input)?;
-		return jobs::publish(store, access, run, input, key).await;
+		return jobs::publish(outside, store, access, run, input, key).await;
 	}
 	if name == "drive_copy" {
 		// The copy streams with no transaction open, so it takes the access.

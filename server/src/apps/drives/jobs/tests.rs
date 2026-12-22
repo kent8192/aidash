@@ -2,9 +2,18 @@
 //! makes an unintended attempt observable without contacting a Runner.
 use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, DatabaseFuture, database};
+use reinhardt::query::{PostgresQueryBuilder, QueryStatementBuilder};
 use std::time::Duration;
 
 const TENANT: &str = "acme";
+
+async fn with_outside<T>(work: impl for<'a> AsyncFnOnce(&'a mut OutsideTx) -> T) -> T {
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(work)).await
+}
+
+async fn process_test(store: &Store, tenant: &str, id: Uuid) -> Result<Option<Value>> {
+	with_outside(async |outside| process(outside, store, tenant, id).await).await
+}
 
 async fn worker(database: &DatabaseFixture) -> Store {
 	Store::from_pool(
@@ -102,7 +111,7 @@ async fn drive_job_rechecks_due_time_after_another_worker_defers(database: Datab
 		.unwrap();
 	tx.commit().await.unwrap();
 
-	let outcome = process(&store, &candidate.tenant, id).await;
+	let outcome = process_test(&store, &candidate.tenant, id).await;
 	assert!(
 		matches!(outcome, Ok(None)),
 		"stale scan ran the job: {outcome:?}"
@@ -128,6 +137,30 @@ async fn expire(database: &DatabaseFixture, id: Uuid) {
 	)
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
+}
+
+async fn expire_staging(database: &DatabaseFixture, staging_id: Uuid) {
+	let past = chrono::Utc::now() - chrono::Duration::days(1);
+	let mut tx = database.begin_fixture().await;
+	db::update(
+		tx.as_mut(),
+		"drive_job_staging",
+		TENANT,
+		staging_id,
+		[("lease_until", Expr::value(past).into())],
+	)
+	.await
+	.unwrap();
+	let (sql, values) = Query::update()
+		.table("core_blob_uploads")
+		.value("lease_until", past)
+		.and_where(db::col("tenant").eq(TENANT))
+		.and_where(db::col("id").eq(Expr::value(staging_id)))
+		.build(PostgresQueryBuilder);
+	tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
+		.await
+		.unwrap();
 	tx.commit().await.unwrap();
 }
 
@@ -167,7 +200,7 @@ async fn drive_job_skips_contended_owners_and_revisits_after_release(database: D
 		.lock(LockType::Update)
 		.to_owned();
 	assert_eq!(db::rows::<Job>(held.as_mut(), &row).await.unwrap().len(), 1);
-	let attempt = tokio::time::timeout(Duration::from_secs(5), process(&store, TENANT, busy))
+	let attempt = tokio::time::timeout(Duration::from_secs(5), process_test(&store, TENANT, busy))
 		.await
 		.unwrap();
 	assert_eq!(attempt.unwrap(), None);
@@ -182,12 +215,15 @@ async fn heartbeat(store: &Store, owner: &mut Claim<'_>) -> Result<()> {
 	tokio::time::pause();
 	tokio::time::advance(Duration::from_secs(31)).await;
 	tokio::time::resume();
-	owner
-		.during(store, async {
-			tokio::task::yield_now().await;
-			Ok(())
-		})
-		.await
+	with_outside(async |outside| {
+		owner
+			.during(outside, store, async {
+				tokio::task::yield_now().await;
+				Ok(())
+			})
+			.await
+	})
+	.await
 }
 
 #[rstest::rstest]
@@ -195,34 +231,44 @@ async fn heartbeat(store: &Store, owner: &mut Claim<'_>) -> Result<()> {
 async fn drive_job_renews_during_copy_and_yields_on_contention(database: DatabaseFuture) {
 	let database = database.await;
 	let f = Publication::new(&database).await;
-	let (job, until) = ownership::claim(&f.store, TENANT, f.id)
-		.await
-		.unwrap()
-		.unwrap();
-	let before = Claim::new(&job, until);
-	let mut active = Claim::new(&job, until);
+	let (job, token, until) = with_outside(async |outside| {
+		ownership::claim(outside, &f.store, TENANT, f.id)
+			.await
+			.unwrap()
+			.unwrap()
+	})
+	.await;
+	let before = Claim::new(&job, token, until);
+	let mut active = Claim::new(&job, token, until);
 	heartbeat(&f.store, &mut active).await.unwrap();
 	assert_eq!(
-		before
-			.settle_error(&f.store, Error::Forbidden)
-			.await
-			.unwrap(),
+		with_outside(async |outside| before
+			.settle_error(outside, &f.store, Error::Forbidden)
+			.await)
+		.await
+		.unwrap(),
 		None
 	);
 	assert!(
-		ownership::claim(&f.store, TENANT, f.id)
+		with_outside(async |outside| ownership::claim(outside, &f.store, TENANT, f.id).await)
 			.await
 			.unwrap()
 			.is_none()
 	);
-	let busy = active
-		.settle_error(&f.store, Error::SweepBusy("Drive blob"))
-		.await;
+	let busy = with_outside(async |outside| {
+		active
+			.settle_error(outside, &f.store, Error::SweepBusy("Drive blob"))
+			.await
+	})
+	.await;
 	assert!(matches!(busy, Err(Error::SweepBusy(_))));
-	let (next, _) = ownership::claim(&f.store, TENANT, f.id)
-		.await
-		.unwrap()
-		.unwrap();
+	let (next, _, _) = with_outside(async |outside| {
+		ownership::claim(outside, &f.store, TENANT, f.id)
+			.await
+			.unwrap()
+			.unwrap()
+	})
+	.await;
 	assert_eq!(next.attempts, 0);
 	assert!(next.result.is_none());
 }
@@ -233,11 +279,17 @@ async fn drive_job_restart_fences_late_failure_and_backoff(database: DatabaseFut
 	let database = database.await;
 	let store = worker(&database).await;
 	let id = enqueue(&database).await.id;
-	let (first, until) = ownership::claim(&store, TENANT, id).await.unwrap().unwrap();
-	let old = Claim::new(&first, until);
+	let (first, first_token, until) = with_outside(async |outside| {
+		ownership::claim(outside, &store, TENANT, id)
+			.await
+			.unwrap()
+			.unwrap()
+	})
+	.await;
+	let old = Claim::new(&first, first_token, until);
 	let restarted = worker(&database).await;
 	assert!(
-		ownership::claim(&restarted, TENANT, id)
+		with_outside(async |outside| ownership::claim(outside, &restarted, TENANT, id).await)
 			.await
 			.unwrap()
 			.is_none()
@@ -246,35 +298,53 @@ async fn drive_job_restart_fences_late_failure_and_backoff(database: DatabaseFut
 	// release callback is required to take over.
 	expire(&database, id).await;
 	assert_eq!(
-		old.settle_error(&store, Error::Forbidden).await.unwrap(),
+		with_outside(async |outside| old.settle_error(outside, &store, Error::Forbidden).await)
+			.await
+			.unwrap(),
 		None
 	);
-	let (next, deadline) = ownership::claim(&restarted, TENANT, id)
-		.await
-		.unwrap()
-		.unwrap();
+	let (next, next_token, deadline) = with_outside(async |outside| {
+		ownership::claim(outside, &restarted, TENANT, id)
+			.await
+			.unwrap()
+			.unwrap()
+	})
+	.await;
+	assert_ne!(next_token, first_token);
 	assert_eq!(next.attempts, 0);
 	assert!(deadline > until);
 	for late in [Error::Internal("late copy error".into()), Error::Forbidden] {
-		assert_eq!(old.settle_error(&store, late).await.unwrap(), None);
+		assert_eq!(
+			with_outside(async |outside| old.settle_error(outside, &store, late).await)
+				.await
+				.unwrap(),
+			None
+		);
 	}
-	let current = Claim::new(&next, deadline);
-	let transient = current
-		.settle_error(&restarted, Error::Unavailable("storage offline".into()))
-		.await;
+	let current = Claim::new(&next, next_token, deadline);
+	let transient = with_outside(async |outside| {
+		current
+			.settle_error(
+				outside,
+				&restarted,
+				Error::Unavailable("storage offline".into()),
+			)
+			.await
+	})
+	.await;
 	assert!(matches!(transient, Err(Error::Unavailable(_))));
 	let deferred = saved(&database, id).await;
 	assert_eq!(deferred.state, "pending");
 	assert_eq!(deferred.attempts, 1);
 	assert!(deferred.result.is_none());
 	assert!(
-		ownership::claim(&store, TENANT, id)
+		with_outside(async |outside| ownership::claim(outside, &store, TENANT, id).await)
 			.await
 			.unwrap()
 			.is_none()
 	);
 	expire(&database, id).await;
-	let failure = process(&restarted, TENANT, id).await.unwrap().unwrap();
+	let failure = process_test(&restarted, TENANT, id).await.unwrap().unwrap();
 	assert_eq!(failure["error_code"], "not_found");
 	let terminal = saved(&database, id).await;
 	assert_eq!(terminal.state, "failed");
@@ -282,7 +352,7 @@ async fn drive_job_restart_fences_late_failure_and_backoff(database: DatabaseFut
 		serde_json::from_str::<Value>(&terminal.result.unwrap()).unwrap(),
 		failure
 	);
-	assert_eq!(process(&store, TENANT, id).await.unwrap(), None);
+	assert_eq!(process_test(&store, TENANT, id).await.unwrap(), None);
 }
 
 async fn conductor(store: &Store) -> (Run, Uuid) {
@@ -375,20 +445,28 @@ async fn drive_job_exchange_notice_belongs_to_the_committed_failure(database: Da
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
-	let (first, until) = ownership::claim(&store, TENANT, job.id)
-		.await
-		.unwrap()
-		.unwrap();
-	let stale = Claim::new(&first, until);
+	let (first, first_token, until) = with_outside(async |outside| {
+		ownership::claim(outside, &store, TENANT, job.id)
+			.await
+			.unwrap()
+			.unwrap()
+	})
+	.await;
+	let stale = Claim::new(&first, first_token, until);
 	expire(&database, job.id).await;
-	let (current, deadline) = ownership::claim(&store, TENANT, job.id)
-		.await
-		.unwrap()
-		.unwrap();
-	let owner = Claim::new(&current, deadline);
+	let (current, current_token, deadline) = with_outside(async |outside| {
+		ownership::claim(outside, &store, TENANT, job.id)
+			.await
+			.unwrap()
+			.unwrap()
+	})
+	.await;
+	let owner = Claim::new(&current, current_token, deadline);
 	let scope = TenancyScope::tenant(TENANT).unwrap();
 	assert_eq!(
-		stale.settle_error(&store, Error::Forbidden).await.unwrap(),
+		with_outside(async |outside| stale.settle_error(outside, &store, Error::Forbidden).await)
+			.await
+			.unwrap(),
 		None
 	);
 	assert!(store.run_inputs(&scope, root.id).await.unwrap().is_empty());
@@ -399,7 +477,7 @@ async fn drive_job_exchange_notice_belongs_to_the_committed_failure(database: Da
 		.unwrap();
 	let blocked = tokio::time::timeout(
 		Duration::from_secs(5),
-		owner.settle_error(&store, Error::Forbidden),
+		with_outside(async |outside| owner.settle_error(outside, &store, Error::Forbidden).await),
 	)
 	.await
 	.unwrap()
@@ -409,17 +487,20 @@ async fn drive_job_exchange_notice_belongs_to_the_committed_failure(database: Da
 	assert_eq!(saved(&database, job.id).await.state, "pending");
 	assert!(store.run_inputs(&scope, root.id).await.unwrap().is_empty());
 
-	let failure = owner
-		.settle_error(&store, Error::Forbidden)
-		.await
-		.unwrap()
-		.unwrap();
+	let failure =
+		with_outside(async |outside| owner.settle_error(outside, &store, Error::Forbidden).await)
+			.await
+			.unwrap()
+			.unwrap();
 	assert_eq!(failure["error_code"], "forbidden");
 	assert_eq!(
-		owner
-			.settle_error(&store, Error::Invalid("late".into()))
-			.await
-			.unwrap(),
+		with_outside(async |outside| {
+			owner
+				.settle_error(outside, &store, Error::Invalid("late".into()))
+				.await
+		})
+		.await
+		.unwrap(),
 		None
 	);
 	let notices = store.run_inputs(&scope, root.id).await.unwrap();
@@ -440,11 +521,13 @@ struct Publication {
 	run: Run,
 	id: Uuid,
 	digest: String,
+	blobs: std::sync::Arc<aidash_integrations::blob_store::LocalBlobStore>,
 	_directory: tempfile::TempDir,
 }
 
 impl Publication {
 	async fn new(database: &DatabaseFixture) -> Self {
+		use crate::capabilities::Runtime;
 		use aidash_application::ports::{
 			blob_store::BlobStore, capabilities::execution_pod::ExecutionPodSettings,
 		};
@@ -454,7 +537,11 @@ impl Publication {
 		let mut store = worker(database).await;
 		let directory = tempfile::tempdir().unwrap();
 		let blobs = Arc::new(LocalBlobStore::new(directory.path()).unwrap());
-		store.capabilities = store.capabilities.clone().with_blob_store(blobs.clone());
+		let mut profile = (*store.capabilities.0).clone();
+		profile.storage = directory.path().to_owned();
+		store.capabilities = Runtime::new(profile)
+			.unwrap()
+			.with_blob_store(blobs.clone());
 		let mut job = enqueue(database).await;
 		let (run, space) = conductor(&store).await;
 		let settings = ExecutionPodSettings {
@@ -542,28 +629,51 @@ impl Publication {
 			run,
 			id: job.id,
 			digest,
+			blobs,
 			_directory: directory,
 		}
 	}
 
 	async fn staging(&self) -> Staging<'_> {
-		let mut access = recheck(&self.store, &self.run).await.unwrap();
-		let staging = Staging::admit(&self.store, &self.run, &mut access)
+		let metadata = self.run.metadata();
+		let admitted = with_outside(async |outside| {
+			crate::apps::identity::services::execution::with_run_access(
+				outside,
+				&self.store,
+				&metadata,
+				false,
+				async |access| Staging::capture(&self.run, access).await,
+			)
 			.await
-			.unwrap();
-		access.finish(Ok(staging)).await.unwrap()
+		})
+		.await
+		.unwrap()
+		.unwrap();
+		Staging::from_admitted(&self.store, &self.run, admitted)
 	}
 
 	async fn adopt(&self, staging: &Staging<'_>, owner: &Claim<'_>) -> Result<()> {
-		let (_slot, tx) = staging.begin().await?;
-		staging.adopt(tx, owner, &[&self.digest]).await
+		with_outside(async |outside| staging.adopt(outside, owner, &[&self.digest], &[]).await)
+			.await
 	}
 
 	async fn publish(&self, staging: &Staging<'_>, owner: &mut Claim<'_>) -> Result<Value> {
-		let mut prepared = reconcile::prepare(staging, owner).await?;
-		let mut access = recheck(&self.store, &self.run).await?;
-		let result = publish_prepared(&mut access, &self.run, owner, &mut prepared).await;
-		access.finish(result).await
+		let metadata = self.run.metadata();
+		with_outside(async |outside| {
+			let mut prepared = reconcile::prepare(outside, staging, owner).await?;
+			crate::apps::identity::services::execution::with_run_access(
+				outside,
+				&self.store,
+				&metadata,
+				false,
+				async |access| {
+					publish_prepared(access, &self.store, &self.run, owner, &mut prepared).await
+				},
+			)
+			.await?
+			.ok_or(Error::Forbidden)
+		})
+		.await
 	}
 
 	async fn inspect(&self) -> (i64, Vec<String>) {
@@ -588,6 +698,39 @@ impl Publication {
 		tx.commit().await.unwrap();
 		(drive.head, staged)
 	}
+
+	async fn staging_rows(&self) -> Vec<staging::StagingRow> {
+		let mut tx = self
+			.store
+			.pool
+			.begin(&TenancyScope::tenant(TENANT).unwrap())
+			.await
+			.unwrap();
+		let query = db::select("drive_job_staging", TENANT)
+			.and_where(db::col("job_id").eq(Expr::value(self.id)))
+			.order_by("id", Order::Asc)
+			.to_owned();
+		let rows = db::rows::<staging::StagingRow>(tx.as_mut(), &query)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		rows
+	}
+
+	async fn upload_rows(&self, id: Uuid) -> Vec<Value> {
+		let mut tx = self
+			.store
+			.pool
+			.begin(&TenancyScope::tenant(TENANT).unwrap())
+			.await
+			.unwrap();
+		let query = db::select("core_blob_uploads", TENANT)
+			.and_where(db::col("id").eq(Expr::value(id)))
+			.to_owned();
+		let rows = db::rows::<Value>(tx.as_mut(), &query).await.unwrap();
+		tx.commit().await.unwrap();
+		rows
+	}
 }
 
 #[rstest::rstest]
@@ -595,11 +738,14 @@ impl Publication {
 async fn drive_job_takeover_fences_staging_and_late_success(database: DatabaseFuture) {
 	let database = database.await;
 	let f = Publication::new(&database).await;
-	let (first, until) = ownership::claim(&f.store, TENANT, f.id)
-		.await
-		.unwrap()
-		.unwrap();
-	let mut old = Claim::new(&first, until);
+	let (first, first_token, until) = with_outside(async |outside| {
+		ownership::claim(outside, &f.store, TENANT, f.id)
+			.await
+			.unwrap()
+			.unwrap()
+	})
+	.await;
+	let mut old = Claim::new(&first, first_token, until);
 	let staging = f.staging().await;
 	// A collector owns this exact catalogue row. No references may appear.
 	let mut gc = database.begin_fixture().await;
@@ -620,11 +766,14 @@ async fn drive_job_takeover_fences_staging_and_late_success(database: DatabaseFu
 	assert_eq!(f.inspect().await, (0, vec![]));
 
 	expire(&database, f.id).await;
-	let (next, deadline) = ownership::claim(&f.store, TENANT, f.id)
-		.await
-		.unwrap()
-		.unwrap();
-	let mut active = Claim::new(&next, deadline);
+	let (next, next_token, deadline) = with_outside(async |outside| {
+		ownership::claim(outside, &f.store, TENANT, f.id)
+			.await
+			.unwrap()
+			.unwrap()
+	})
+	.await;
+	let mut active = Claim::new(&next, next_token, deadline);
 	assert!(matches!(
 		f.adopt(&staging, &old).await,
 		Err(Error::Unavailable(_))
@@ -638,7 +787,9 @@ async fn drive_job_takeover_fences_staging_and_late_success(database: DatabaseFu
 		Err(Error::Unavailable(_))
 	));
 	assert_eq!(
-		old.settle_error(&f.store, Error::Forbidden).await.unwrap(),
+		with_outside(async |outside| old.settle_error(outside, &f.store, Error::Forbidden).await)
+			.await
+			.unwrap(),
 		None
 	);
 	assert_eq!(f.inspect().await, (0, vec![f.digest.clone()]));
@@ -648,10 +799,22 @@ async fn drive_job_takeover_fences_staging_and_late_success(database: DatabaseFu
 	assert_eq!(receipt["status"], "published");
 	assert_eq!(receipt["version"]["version"], 1);
 	assert_eq!(f.inspect().await, (1, vec![]));
-	assert_eq!(process(&f.store, TENANT, f.id).await.unwrap(), None);
-	let mut access = recheck(&f.store, &f.run).await.unwrap();
-	let result = status(&mut access, &f.run, f.id).await;
-	assert_eq!(access.finish(result).await.unwrap(), receipt);
+	assert_eq!(process_test(&f.store, TENANT, f.id).await.unwrap(), None);
+	let metadata = f.run.metadata();
+	let polled = with_outside(async |outside| {
+		crate::apps::identity::services::execution::with_run_access(
+			outside,
+			&f.store,
+			&metadata,
+			false,
+			async |access| status(access, &f.run, f.id).await,
+		)
+		.await
+	})
+	.await
+	.unwrap()
+	.unwrap();
+	assert_eq!(polled, receipt);
 	assert_eq!(f.inspect().await, (1, vec![]));
 }
 
@@ -660,13 +823,15 @@ async fn drive_job_takeover_fences_staging_and_late_success(database: DatabaseFu
 async fn drive_job_rechecks_permission_after_upload_before_adoption(database: DatabaseFuture) {
 	let database = database.await;
 	let f = Publication::new(&database).await;
-	let (job, until) = ownership::claim(&f.store, TENANT, f.id)
-		.await
-		.unwrap()
-		.unwrap();
-	let owner = Claim::new(&job, until);
+	let (job, token, until) = with_outside(async |outside| {
+		ownership::claim(outside, &f.store, TENANT, f.id)
+			.await
+			.unwrap()
+			.unwrap()
+	})
+	.await;
+	let owner = Claim::new(&job, token, until);
 	let staging = f.staging().await;
-	let (_slot, tx) = staging.begin().await.unwrap();
 	crate::tenant_roots::replace_policy(&f.store, TENANT, json!({
 		"tenant":TENANT, "subjects":{"alice":{"kind":"user"}},
 		"policies":[
@@ -674,10 +839,13 @@ async fn drive_job_rechecks_permission_after_upload_before_adoption(database: Da
 			{"id":"revoke-use","effect":"deny","subjects":{"ids":["alice"]},"actions":["node.use"],"resources":{"kinds":["node"]}}
 		]
 	})).await;
-	let error = staging.adopt(tx, &owner, &[&f.digest]).await.unwrap_err();
+	let error = f.adopt(&staging, &owner).await.unwrap_err();
 	assert!(matches!(error, Error::Forbidden), "{error:?}");
 	assert_eq!(f.inspect().await, (0, vec![]));
-	let result = owner.settle_error(&f.store, error).await.unwrap().unwrap();
+	let result = with_outside(async |outside| owner.settle_error(outside, &f.store, error).await)
+		.await
+		.unwrap()
+		.unwrap();
 	assert_eq!(result["error_code"], "forbidden");
 	assert_eq!(saved(&database, f.id).await.state, "failed");
 }
@@ -687,11 +855,14 @@ async fn drive_job_rechecks_permission_after_upload_before_adoption(database: Da
 async fn drive_job_cancel_stops_renewal_and_restart_cleans_staged_refs(database: DatabaseFuture) {
 	let database = database.await;
 	let f = Publication::new(&database).await;
-	let (job, until) = ownership::claim(&f.store, TENANT, f.id)
-		.await
-		.unwrap()
-		.unwrap();
-	let mut owner = Claim::new(&job, until);
+	let (job, token, until) = with_outside(async |outside| {
+		ownership::claim(outside, &f.store, TENANT, f.id)
+			.await
+			.unwrap()
+			.unwrap()
+	})
+	.await;
+	let mut owner = Claim::new(&job, token, until);
 	let staging = f.staging().await;
 	f.adopt(&staging, &owner).await.unwrap();
 	f.store
@@ -724,11 +895,14 @@ async fn drive_job_cancel_stops_renewal_and_restart_cleans_staged_refs(database:
 async fn drive_job_control_change_fences_a_plan_without_dependencies(database: DatabaseFuture) {
 	let database = database.await;
 	let f = Publication::new(&database).await;
-	let (job, until) = ownership::claim(&f.store, TENANT, f.id)
-		.await
-		.unwrap()
-		.unwrap();
-	let mut owner = Claim::new(&job, until);
+	let (job, token, until) = with_outside(async |outside| {
+		ownership::claim(outside, &f.store, TENANT, f.id)
+			.await
+			.unwrap()
+			.unwrap()
+	})
+	.await;
+	let mut owner = Claim::new(&job, token, until);
 	let staging = f.staging().await;
 	f.adopt(&staging, &owner).await.unwrap();
 	f.store
@@ -744,8 +918,590 @@ async fn drive_job_control_change_fences_a_plan_without_dependencies(database: D
 		matches!(&error,Error::Conflict(message) if message.contains("Run authority changed")),
 		"{error:?}"
 	);
-	let result = owner.settle_error(&f.store, error).await.unwrap().unwrap();
+	let result = with_outside(async |outside| owner.settle_error(outside, &f.store, error).await)
+		.await
+		.unwrap()
+		.unwrap();
 	assert_eq!(result["error_code"], "conflict");
 	assert_eq!(f.inspect().await, (0, vec![]));
 	assert_eq!(saved(&database, f.id).await.state, "failed");
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn drive_job_reconcile_recovers_uploaded_and_reclaims_interrupted_staging(
+	database: DatabaseFuture,
+) {
+	use aidash_application::ports::blob_store::BlobStore;
+
+	let database = database.await;
+	let f = Publication::new(&database).await;
+	let interrupted_bytes = b"interrupted upload bytes".to_vec();
+	let interrupted_size = interrupted_bytes.len() as u64;
+	let interrupted_digest =
+		crate::apps::execution::repositories::capability_objects::digest(&interrupted_bytes);
+	let mut tx = database.begin_fixture().await;
+	let mut job = load(tx.as_mut(), TENANT, f.id).await.unwrap().unwrap();
+	job.plan.files.push(ManifestFile {
+		path: "interrupted.txt".into(),
+		size: interrupted_size,
+		sha256: interrupted_digest.clone(),
+	});
+	db::update(
+		tx.as_mut(),
+		"drive_jobs",
+		TENANT,
+		f.id,
+		[(
+			"plan",
+			Expr::value(serde_json::to_value(&job.plan).unwrap()).into(),
+		)],
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	let (first, first_token, first_until) = with_outside(async |outside| {
+		ownership::claim(outside, &f.store, TENANT, f.id)
+			.await
+			.unwrap()
+			.unwrap()
+	})
+	.await;
+	let first_owner = Claim::new(&first, first_token, first_until);
+	let staging = f.staging().await;
+	let reserved = with_outside(async |outside| {
+		staging
+			.reserve(
+				outside,
+				&first_owner,
+				&[
+					(f.digest.as_str(), 4),
+					(interrupted_digest.as_str(), interrupted_size),
+				],
+				true,
+			)
+			.await
+			.unwrap()
+	})
+	.await;
+	let uploaded_res = reserved[0].clone();
+	let interrupted_res = reserved[1].clone();
+	let first_key = first_owner.lease_key();
+	with_outside(async |outside| {
+		upload_bytes_reserved(
+			outside,
+			&f.store,
+			&first_key,
+			&uploaded_res,
+			b"page".to_vec(),
+		)
+		.await
+		.unwrap()
+	})
+	.await;
+	// Simulate bytes reaching the blob store before a crash left the staging row 'reserved'.
+	f.blobs
+		.put_if_absent(
+			TENANT,
+			interrupted_digest.parse().unwrap(),
+			interrupted_size,
+			Box::pin(std::io::Cursor::new(interrupted_bytes)),
+		)
+		.await
+		.unwrap();
+
+	expire(&database, f.id).await;
+	expire_staging(&database, uploaded_res.id).await;
+	expire_staging(&database, interrupted_res.id).await;
+
+	let (second, second_token, second_until) = with_outside(async |outside| {
+		ownership::claim(outside, &f.store, TENANT, f.id)
+			.await
+			.unwrap()
+			.unwrap()
+	})
+	.await;
+	let second_owner = Claim::new(&second, second_token, second_until);
+	with_outside(async |outside| {
+		reconcile::recover_staging(outside, &staging, &second_owner)
+			.await
+			.unwrap()
+	})
+	.await;
+
+	let rows = f.staging_rows().await;
+	assert_eq!(rows.len(), 1);
+	assert_eq!(rows[0].id, uploaded_res.id);
+	assert_eq!(rows[0].owner_token, second_token);
+	assert_eq!(rows[0].state, "uploaded");
+	assert_eq!(f.upload_rows(interrupted_res.id).await.len(), 0);
+	assert!(
+		!f.blobs
+			.exists(TENANT, interrupted_digest.parse().unwrap())
+			.await
+			.unwrap()
+	);
+
+	let recovered = staging::Reservation {
+		id: rows[0].id,
+		tenant: rows[0].tenant.clone(),
+		job_id: rows[0].job_id,
+		owner_token: rows[0].owner_token,
+		digest: rows[0].digest.clone(),
+		size: rows[0].size,
+		grandfather_existing: true,
+	};
+	with_outside(async |outside| {
+		staging
+			.adopt(outside, &second_owner, &[f.digest.as_str()], &[recovered])
+			.await
+			.unwrap()
+	})
+	.await;
+	assert!(f.staging_rows().await.is_empty());
+	assert!(f.upload_rows(uploaded_res.id).await.is_empty());
+	assert_eq!(f.inspect().await, (0, vec![f.digest.clone()]));
+
+	// Also verify the periodic reaper reclaims an expired orphan reservation.
+	let orphan_bytes = b"orphan reservation".to_vec();
+	let orphan_digest =
+		crate::apps::execution::repositories::capability_objects::digest(&orphan_bytes);
+	let orphan_res = with_outside(async |outside| {
+		staging
+			.reserve(
+				outside,
+				&second_owner,
+				&[(orphan_digest.as_str(), orphan_bytes.len() as u64)],
+				true,
+			)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap()
+	})
+	.await;
+	f.blobs
+		.put_if_absent(
+			TENANT,
+			orphan_digest.parse().unwrap(),
+			orphan_bytes.len() as u64,
+			Box::pin(std::io::Cursor::new(orphan_bytes)),
+		)
+		.await
+		.unwrap();
+	expire_staging(&database, orphan_res.id).await;
+	let reaped = with_outside(async |outside| {
+		reconcile::reap_expired_staging(outside, &f.store)
+			.await
+			.unwrap()
+	})
+	.await;
+	assert_eq!(reaped, 1);
+	assert!(f.upload_rows(orphan_res.id).await.is_empty());
+	assert!(
+		!f.blobs
+			.exists(TENANT, orphan_digest.parse().unwrap())
+			.await
+			.unwrap()
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn drive_job_active_staging_reservation_protects_blob_from_gc(database: DatabaseFuture) {
+	use crate::apps::execution::repositories::reclamation::{BlobReclamation, reclaim_blob};
+	use aidash_application::ports::blob_store::BlobStore;
+
+	let database = database.await;
+	let f = Publication::new(&database).await;
+	let bytes = b"actively reserved blob".to_vec();
+	let size = bytes.len() as u64;
+	let digest = crate::apps::execution::repositories::capability_objects::digest(&bytes);
+	let (first, first_token, first_until) = with_outside(async |outside| {
+		ownership::claim(outside, &f.store, TENANT, f.id)
+			.await
+			.unwrap()
+			.unwrap()
+	})
+	.await;
+	let first_owner = Claim::new(&first, first_token, first_until);
+	let staging = f.staging().await;
+	let res = with_outside(async |outside| {
+		staging
+			.reserve(outside, &first_owner, &[(digest.as_str(), size)], true)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap()
+	})
+	.await;
+	let key = first_owner.lease_key();
+	with_outside(async |outside| {
+		upload_bytes_reserved(outside, &f.store, &key, &res, bytes)
+			.await
+			.unwrap()
+	})
+	.await;
+	assert_eq!(f.inspect().await, (0, vec![]));
+	assert_eq!(f.staging_rows().await.len(), 1);
+	assert_eq!(f.upload_rows(res.id).await.len(), 1);
+
+	let mut sweep = f
+		.store
+		.pool
+		.begin(&TenancyScope::tenant(TENANT).unwrap())
+		.await
+		.unwrap();
+	assert_eq!(
+		reclaim_blob(&f.store, &mut sweep, TENANT, &digest)
+			.await
+			.unwrap(),
+		BlobReclamation::Retained
+	);
+	sweep.commit().await.unwrap();
+
+	let intents = f._directory.path().join(".intents");
+	tokio::fs::create_dir_all(&intents).await.unwrap();
+	tokio::fs::write(
+		intents.join(res.id.to_string()),
+		json!({"id": res.id, "tenant": TENANT, "digest": digest}).to_string(),
+	)
+	.await
+	.unwrap();
+	let mut cursor = None;
+	f.store
+		.capabilities
+		.reconcile_orphan_batch(&f.store.pool, &mut cursor)
+		.await
+		.unwrap();
+	assert_eq!(f.upload_rows(res.id).await.len(), 1);
+	assert!(
+		f.blobs
+			.exists(TENANT, digest.parse().unwrap())
+			.await
+			.unwrap()
+	);
+
+	// Even after the job row expires, a still-live staging lease blocks takeover
+	// and expiration sweeps until the reservation itself expires.
+	expire(&database, f.id).await;
+	let (second, second_token, second_until) = with_outside(async |outside| {
+		ownership::claim(outside, &f.store, TENANT, f.id)
+			.await
+			.unwrap()
+			.unwrap()
+	})
+	.await;
+	let second_owner = Claim::new(&second, second_token, second_until);
+	let busy = with_outside(async |outside| {
+		reconcile::recover_staging(outside, &staging, &second_owner).await
+	})
+	.await;
+	assert!(matches!(busy, Err(Error::SweepBusy("Drive staging"))));
+	assert_eq!(
+		with_outside(async |outside| {
+			reconcile::reap_expired_staging(outside, &f.store)
+				.await
+				.unwrap()
+		})
+		.await,
+		0
+	);
+
+	expire_staging(&database, res.id).await;
+	assert_eq!(
+		with_outside(async |outside| {
+			reconcile::reap_expired_staging(outside, &f.store)
+				.await
+				.unwrap()
+		})
+		.await,
+		1
+	);
+	assert!(f.staging_rows().await.is_empty());
+	assert!(f.upload_rows(res.id).await.is_empty());
+	let mut sweep = f
+		.store
+		.pool
+		.begin(&TenancyScope::tenant(TENANT).unwrap())
+		.await
+		.unwrap();
+	assert_eq!(
+		reclaim_blob(&f.store, &mut sweep, TENANT, &digest)
+			.await
+			.unwrap(),
+		BlobReclamation::Reclaimed
+	);
+	sweep.commit().await.unwrap();
+	assert!(
+		!f.blobs
+			.exists(TENANT, digest.parse().unwrap())
+			.await
+			.unwrap()
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn drive_job_fences_staging_and_finalization_on_claim_loss(database: DatabaseFuture) {
+	let database = database.await;
+	let f = Publication::new(&database).await;
+	let (first, first_token, first_until) = with_outside(async |outside| {
+		ownership::claim(outside, &f.store, TENANT, f.id)
+			.await
+			.unwrap()
+			.unwrap()
+	})
+	.await;
+	let mut old_owner = Claim::new(&first, first_token, first_until);
+	let staging = f.staging().await;
+	let old_res = with_outside(async |outside| {
+		staging
+			.reserve(outside, &old_owner, &[(f.digest.as_str(), 4)], true)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap()
+	})
+	.await;
+	let old_key = old_owner.lease_key();
+
+	expire(&database, f.id).await;
+	expire_staging(&database, old_res.id).await;
+	let (second, second_token, second_until) = with_outside(async |outside| {
+		ownership::claim(outside, &f.store, TENANT, f.id)
+			.await
+			.unwrap()
+			.unwrap()
+	})
+	.await;
+	let mut new_owner = Claim::new(&second, second_token, second_until);
+	with_outside(async |outside| {
+		reconcile::recover_staging(outside, &staging, &new_owner)
+			.await
+			.unwrap()
+	})
+	.await;
+	let new_res = with_outside(async |outside| {
+		staging
+			.reserve(outside, &new_owner, &[(f.digest.as_str(), 4)], true)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap()
+	})
+	.await;
+	assert_ne!(new_res.owner_token, old_res.owner_token);
+
+	assert!(matches!(
+		with_outside(async |outside| {
+			Staging::verify_live_before_put(outside, &f.store, &old_key, &old_res).await
+		})
+		.await,
+		Err(Error::Unavailable(_))
+	));
+	assert!(matches!(
+		with_outside(async |outside| {
+			Staging::mark_uploaded(outside, &f.store, &old_key, &old_res).await
+		})
+		.await,
+		Err(Error::Unavailable(_))
+	));
+	assert_eq!(f.staging_rows().await[0].state, "reserved");
+	assert_eq!(f.staging_rows().await[0].owner_token, second_token);
+	assert!(matches!(
+		with_outside(async |outside| {
+			staging
+				.adopt(
+					outside,
+					&old_owner,
+					&[f.digest.as_str()],
+					&[old_res.clone()],
+				)
+				.await
+		})
+		.await,
+		Err(Error::Unavailable(_))
+	));
+	assert!(matches!(
+		f.publish(&staging, &mut old_owner).await,
+		Err(Error::Unavailable(_))
+	));
+	assert_eq!(
+		with_outside(async |outside| {
+			old_owner
+				.settle_error(outside, &f.store, Error::Forbidden)
+				.await
+		})
+		.await
+		.unwrap(),
+		None
+	);
+	assert_eq!(f.inspect().await, (0, vec![]));
+	assert_eq!(saved(&database, f.id).await.state, "pending");
+
+	let new_key = new_owner.lease_key();
+	with_outside(async |outside| {
+		upload_bytes_reserved(outside, &f.store, &new_key, &new_res, b"page".to_vec())
+			.await
+			.unwrap()
+	})
+	.await;
+	with_outside(async |outside| {
+		staging
+			.adopt(
+				outside,
+				&new_owner,
+				&[f.digest.as_str()],
+				&[new_res.clone()],
+			)
+			.await
+			.unwrap()
+	})
+	.await;
+	let receipt = f.publish(&staging, &mut new_owner).await.unwrap();
+	assert_eq!(receipt["status"], "published");
+	assert_eq!(receipt["version"]["version"], 1);
+	assert!(f.staging_rows().await.is_empty());
+	assert!(f.upload_rows(new_res.id).await.is_empty());
+	assert_eq!(f.inspect().await, (1, vec![]));
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn drive_job_upload_runs_without_an_open_db_transaction(database: DatabaseFuture) {
+	use crate::capabilities::Runtime;
+	use aidash_application::ports::blob_store::{BlobReader, BlobStore, PutResult};
+	use aidash_domain::capabilities::Digest as BlobDigest;
+	use aidash_integrations::blob_store::LocalBlobStore;
+	use std::{
+		ops::Range,
+		sync::{
+			Arc,
+			atomic::{AtomicBool, Ordering},
+		},
+	};
+
+	struct CheckingBlobStore {
+		inner: Arc<LocalBlobStore>,
+		pool: crate::database::native::Pool,
+		observed: Arc<AtomicBool>,
+	}
+
+	#[async_trait::async_trait]
+	impl BlobStore for CheckingBlobStore {
+		async fn put_if_absent(
+			&self,
+			tenant: &str,
+			digest: BlobDigest,
+			size: u64,
+			input: BlobReader,
+		) -> aidash_application::Result<PutResult> {
+			crate::database::provider_io::require_no_transaction("drive staging put_if_absent");
+			assert_eq!(crate::database::provider_io::open(), 0);
+			let scope = TenancyScope::tenant(tenant)?;
+			let probe = Query::select()
+				.expr(Expr::value(1_i32))
+				.to_string(PostgresQueryBuilder);
+			let row: i32 = tokio::time::timeout(
+				Duration::from_secs(5),
+				crate::database::native::query_scalar(&probe)
+					.scalar_one(self.pool.in_scope(&scope)),
+			)
+			.await
+			.expect("upload I/O held the single database connection open")
+			.map_err(|error| aidash_application::Error::Internal(error.to_string()))?;
+			assert_eq!(row, 1);
+			self.observed.store(true, Ordering::SeqCst);
+			self.inner.put_if_absent(tenant, digest, size, input).await
+		}
+
+		async fn get(
+			&self,
+			tenant: &str,
+			digest: BlobDigest,
+			range: Option<Range<u64>>,
+		) -> aidash_application::Result<Option<BlobReader>> {
+			self.inner.get(tenant, digest, range).await
+		}
+
+		async fn exists(
+			&self,
+			tenant: &str,
+			digest: BlobDigest,
+		) -> aidash_application::Result<bool> {
+			self.inner.exists(tenant, digest).await
+		}
+
+		async fn delete(&self, tenant: &str, digest: BlobDigest) -> aidash_application::Result<()> {
+			self.inner.delete(tenant, digest).await
+		}
+
+		async fn delete_tenant(&self, tenant: &str) -> aidash_application::Result<()> {
+			self.inner.delete_tenant(tenant).await
+		}
+	}
+
+	let database = database.await;
+	let mut f = Publication::new(&database).await;
+	let single_pool: crate::database::native::Pool =
+		crate::database::runtime::connect(&database.url, 1)
+			.await
+			.unwrap()
+			.into_postgres()
+			.unwrap()
+			.into();
+	let observed = Arc::new(AtomicBool::new(false));
+	let checking = Arc::new(CheckingBlobStore {
+		inner: f.blobs.clone(),
+		pool: single_pool.clone(),
+		observed: Arc::clone(&observed),
+	});
+	f.store.pool = single_pool;
+	let mut profile = (*f.store.capabilities.0).clone();
+	profile.storage = f._directory.path().to_owned();
+	f.store.capabilities = Runtime::new(profile).unwrap().with_blob_store(checking);
+
+	let bytes = b"fresh blob outside tx".to_vec();
+	let size = bytes.len() as u64;
+	let digest = crate::apps::execution::repositories::capability_objects::digest(&bytes);
+	let (job, token, until) = with_outside(async |outside| {
+		ownership::claim(outside, &f.store, TENANT, f.id)
+			.await
+			.unwrap()
+			.unwrap()
+	})
+	.await;
+	let mut owner = Claim::new(&job, token, until);
+	let staging = f.staging().await;
+	let res = with_outside(async |outside| {
+		staging
+			.reserve(outside, &owner, &[(digest.as_str(), size)], true)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap()
+	})
+	.await;
+	let key = owner.lease_key();
+	with_outside(async |outside| {
+		upload_bytes_reserved(outside, &f.store, &key, &res, bytes)
+			.await
+			.unwrap()
+	})
+	.await;
+	assert!(observed.load(Ordering::SeqCst));
+	with_outside(async |outside| {
+		staging
+			.adopt(outside, &owner, &[digest.as_str()], &[res.clone()])
+			.await
+			.unwrap()
+	})
+	.await;
+	let receipt = f.publish(&staging, &mut owner).await.unwrap();
+	assert_eq!(receipt["status"], "published");
+	assert_eq!(f.inspect().await, (1, vec![]));
+	assert!(f.staging_rows().await.is_empty());
+	assert!(f.upload_rows(res.id).await.is_empty());
 }

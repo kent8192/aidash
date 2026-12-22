@@ -395,46 +395,6 @@
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
     },
     {
-      "path": "server/src/apps/drives/jobs.rs",
-      "site": "<module>",
-      "kind": "mux",
-      "count": 1,
-      "stage": "companion:drive",
-      "reason": "Provisional baseline; Drive staging durable-reservation companion PR precedes PR 8."
-    },
-    {
-      "path": "server/src/apps/drives/jobs.rs",
-      "site": "stage_batch",
-      "kind": "mux",
-      "count": 1,
-      "stage": "companion:drive",
-      "reason": "Provisional baseline; Drive staging durable-reservation companion PR precedes PR 8."
-    },
-    {
-      "path": "server/src/apps/drives/jobs/ownership.rs",
-      "site": "impl Claim::during",
-      "kind": "mux",
-      "count": 1,
-      "stage": "companion:drive",
-      "reason": "Provisional baseline; Drive staging durable-reservation companion PR precedes PR 8."
-    },
-    {
-      "path": "server/src/apps/drives/jobs/ownership.rs",
-      "site": "impl Claim::settle_error",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "companion:drive",
-      "reason": "Provisional baseline; Drive staging durable-reservation companion PR precedes PR 8."
-    },
-    {
-      "path": "server/src/apps/drives/jobs/staging.rs",
-      "site": "impl Staging::begin",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "companion:drive",
-      "reason": "Provisional baseline; Drive staging durable-reservation companion PR precedes PR 8."
-    },
-    {
       "path": "server/src/apps/drives/views.rs",
       "site": "subject",
       "kind": "tx-owner",
