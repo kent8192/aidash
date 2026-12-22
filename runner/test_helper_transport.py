@@ -102,7 +102,7 @@ for name in sys.argv[1:]:
                     ))
                 elif line.startswith('COPY '):
                     for source in line.split()[1:-1]:
-                        if source in ('Cargo.toml', 'crates/aidash-runner-protocol/', 'runner/crates/', 'runner/'):
+                        if source in ('crates/aidash-runner-protocol/', 'crates/aidash-runner-proof/', 'runner/crates/', 'runner/'):
                             self.assertTrue((ROOT.parent / source).resolve().exists(), source)
                             continue
                         matches = image_copy_sources(ROOT.parent, source)
