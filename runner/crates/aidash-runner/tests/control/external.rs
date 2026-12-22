@@ -218,12 +218,14 @@ async fn profile_modes_are_validated_and_reported() {
 	assert_eq!(server.exchange(JOBS, Some(&job)).await.0, 409);
 }
 
-/// The Runner settings of `Server::start`, plus profile snapshots.
+/// The Runner settings of `Server::start`, plus profile snapshots that lose the
+/// sessions made on them. A deployment never allows those.
 fn snapshots(strategy: &str, harnesses: &[&str]) -> Value {
 	json!({"external_agent_jobs": {
 		"image": requests()[0]["body"]["image"], "storage_class": "csi",
 		"proxy_ip": "192.0.2.20", "proxy_port": 3128,
 		"snapshot_strategy": strategy, "snapshot_harnesses": harnesses, "snapshot_wait_seconds": 5,
+		"snapshot_disposable_sessions": true,
 	}})
 }
 /// A new job on the same profile and harness. Returns its body and ID.
@@ -338,9 +340,15 @@ async fn a_clone_binds_after_its_pod_exists_and_then_frees_the_master_profile() 
 	cluster.hold_clones.store(true, Ordering::SeqCst);
 	let server =
 		Server::start_with(&cluster, root.path(), snapshots("csi_clone", &["codex"])).await;
+	// A volume no Pod ever mounted cannot be cloned, so the first job makes it.
+	let (first, first_id) = prompt("ephemeral_snapshot");
+	let accepted = server.call(JOBS, Some(&first)).await;
+	assert_eq!(accepted["effective_profile_mode"], "master_serialized");
+	assert_eq!(settled(&server, &first_id).await["status"], "completed");
 	let (clone, clone_id) = prompt("ephemeral_snapshot");
 	let (master, master_id) = prompt("master_serialized");
-	server.call(JOBS, Some(&clone)).await;
+	let accepted = server.call(JOBS, Some(&clone)).await;
+	assert_eq!(accepted["effective_profile_mode"], "ephemeral_snapshot");
 	// `WaitForFirstConsumer` never binds a claim that no Pod uses.
 	until(|| cluster.has_pod(&format!("acp-job-{clone_id}"))).await;
 	server.call(JOBS, Some(&master)).await;
@@ -403,6 +411,132 @@ async fn jobs_that_cannot_use_a_copy_report_the_master_profile() {
 				.any(|o| o["metadata"]["name"] == json!(format!("acp-profile-job-{id}")))
 		);
 	}
+}
+
+/// Until sessions have their own storage, a caller that asks for a copy still gets
+/// the master profile, so its session can be continued (ADR 0252).
+#[tokio::test]
+async fn a_deployment_serializes_an_explicit_snapshot_request() {
+	for strategy in ["csi_clone", "snapshotter_pod"] {
+		let root = tempfile::tempdir().unwrap();
+		let cluster = Cluster::default();
+		let mut settings = snapshots(strategy, &["codex"]);
+		settings["external_agent_jobs"]
+			.as_object_mut()
+			.unwrap()
+			.remove("snapshot_disposable_sessions");
+		let server = Server::start_with(&cluster, root.path(), settings).await;
+		for _ in 0..2 {
+			let (body, id) = prompt("ephemeral_snapshot");
+			let accepted = server.call(JOBS, Some(&body)).await;
+			assert_eq!(accepted["effective_profile_mode"], "master_serialized");
+			assert_eq!(settled(&server, &id).await["status"], "completed");
+			assert!(
+				!cluster
+					.created
+					.lock()
+					.unwrap()
+					.iter()
+					.any(|o| o["metadata"]["name"] == json!(format!("acp-profile-job-{id}")))
+			);
+		}
+	}
+}
+
+/// What an ACP process printed before it died in the middle of a record.
+fn interrupted() -> Vec<u8> {
+	let record = |sequence: u64, source: &str, method: &str, payload: Value| {
+		json!({"actor":"external_agent","source":source,"sequence":sequence,
+			"observed_at_unix_ms":1,"session_id":"sess-1","method":method,"payload":payload})
+	};
+	let queued = record(1, "client", "session/prompt", json!({"phase":"queued"}));
+	let update = record(
+		2,
+		"live",
+		"session/update",
+		json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Half"}}),
+	);
+	format!("{queued}\n{update}\n{{\"sequence\":3,\"sou").into_bytes()
+}
+
+#[tokio::test]
+async fn an_interrupted_prompt_reports_its_history_exit_code_and_files() {
+	let changed =
+		json!([{"id":Uuid::new_v4(),"path":"draft.txt","size":3,"digest":"a".repeat(64)}]);
+	for (files, state) in [
+		(Some(json!([])), "absent"),
+		(Some(changed), "not_collected"),
+		(None, "not_collected"),
+	] {
+		let root = tempfile::tempdir().unwrap();
+		let cluster = Cluster::default();
+		*cluster.acp_dies_after.lock().unwrap() = Some(interrupted());
+		*cluster.acp_files.lock().unwrap() = files;
+		let server = Server::start(&cluster, root.path()).await;
+		let (body, id) = prompt("master_serialized");
+		server.call(JOBS, Some(&body)).await;
+		let job = settled(&server, &id).await;
+		assert_eq!(job["status"], "uncertain");
+		assert_eq!(job["exit_code"], 137);
+		assert_eq!(job["artifacts_state"], state);
+		assert!(job.get("artifacts").is_none());
+		let reply = &job["reply"];
+		assert_eq!(reply["session"], "sess-1");
+		assert_eq!(reply["prompt_queued"], true);
+		assert_eq!(reply["history_truncated"], true);
+		assert_eq!(reply["records"].as_array().unwrap().len(), 2);
+		// Neither copy of the person's materials outlives the acknowledgement.
+		let path = format!("{JOBS}/{id}");
+		server.call(&format!("{path}/ack"), Some(&json!({}))).await;
+		assert_clean(root.path(), "Half");
+	}
+}
+
+#[tokio::test]
+async fn a_restarted_runner_returns_the_history_without_sending_the_prompt_again() {
+	let root = tempfile::tempdir().unwrap();
+	let cluster = Cluster::default();
+	*cluster.acp_dies_after.lock().unwrap() = Some(interrupted());
+	cluster.acp_hangs.store(true, Ordering::SeqCst);
+	let (body, id) = prompt("master_serialized");
+	let history = root
+		.path()
+		.join(format!("external-agent-jobs/{id}.history"));
+	let copied = tempfile::tempdir().unwrap();
+	{
+		let server = Server::start(&cluster, root.path()).await;
+		server.call(JOBS, Some(&body)).await;
+		until(|| {
+			std::fs::read(&history)
+				.is_ok_and(|saved| saved.iter().filter(|b| **b == b'\n').count() == 2)
+		})
+		.await;
+		// The stopped Runner's tasks live on in this process, so the new one
+		// starts from a copy of its files.
+		let jobs = copied.path().join("external-agent-jobs");
+		std::fs::create_dir(&jobs).unwrap();
+		for name in [format!("{id}.json"), format!("{id}.history")] {
+			std::fs::copy(
+				root.path().join("external-agent-jobs").join(&name),
+				jobs.join(&name),
+			)
+			.unwrap();
+		}
+	}
+	let server = Server::start(&cluster, copied.path()).await;
+	let job = settled(&server, &id).await;
+	assert_eq!(job["status"], "uncertain");
+	assert_eq!(job["reply"]["session"], "sess-1");
+	assert_eq!(job["reply"]["records"].as_array().unwrap().len(), 2);
+	assert_eq!(server.call(JOBS, Some(&body)).await["status"], "uncertain");
+	let prompts = cluster
+		.commands
+		.lock()
+		.unwrap()
+		.iter()
+		.filter(|command| command.get(1).is_some_and(|arg| arg.starts_with("/opt/")))
+		.count();
+	assert_eq!(prompts, 1);
 }
 
 #[tokio::test]

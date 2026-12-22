@@ -74,6 +74,12 @@ pub struct JobResponse {
 	pub artifacts: Option<Manifest>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub artifacts_error: Option<String>,
+	/// `collected`, `absent` or `not_collected`: what became of the job's files.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub artifacts_state: Option<String>,
+	/// The exit code of the ACP process, when its end was observed.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub exit_code: Option<i64>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub permissions: Option<Vec<Permission>>,
 	#[serde(skip_serializing_if = "Option::is_none")]

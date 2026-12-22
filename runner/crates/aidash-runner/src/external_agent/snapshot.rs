@@ -2,7 +2,7 @@
 //!
 //! A copy holds credentials, so it is deleted with its job and is only made on
 //! a storage class that deletes the volume too. Nothing is written back.
-use super::{Jobs, io, name, unavailable};
+use super::{Jobs, io, master_name, name, profile_of, unavailable};
 use crate::Reply;
 use aidash_runner_protocol::job::{Call, JobRequest, ProfileMode, SnapshotStrategy};
 use k8s_openapi::{
@@ -31,6 +31,11 @@ pub(super) struct Settings {
 	harnesses: Vec<String>,
 	#[serde(default = "default_wait", rename = "snapshot_wait_seconds")]
 	wait_seconds: u64,
+	/// Allow copies although the sessions made on them are lost. It exists to
+	/// check the copy mechanism itself. A deployment leaves it off, so every job
+	/// runs on the master profile until sessions have their own storage (ADR 0252).
+	#[serde(default, rename = "snapshot_disposable_sessions")]
+	disposable_sessions: bool,
 }
 fn default_wait() -> u64 {
 	120
@@ -55,7 +60,8 @@ impl Settings {
 	/// a copy, because earlier sessions exist only on the master profile.
 	fn mount(&self, request: &JobRequest) -> Mount {
 		let starts_session = matches!(request.job.request, Call::Prompt { session: None, .. });
-		if request.profile_mode != Some(ProfileMode::EphemeralSnapshot)
+		if !self.disposable_sessions
+			|| request.profile_mode != Some(ProfileMode::EphemeralSnapshot)
 			|| !starts_session
 			|| !self.harnesses.contains(&request.job.harness)
 		{
@@ -156,7 +162,23 @@ impl Jobs {
 		{
 			return Ok(Mount::Master);
 		}
+		// A `WaitForFirstConsumer` class creates the master volume only once a Pod
+		// mounts it. The clone's Pod does not, so the first job runs on the master.
+		if mount == Mount::Clone && !self.master_is_bound(request).await {
+			return Ok(Mount::Master);
+		}
 		Ok(mount)
+	}
+
+	async fn master_is_bound(&self, request: &JobRequest) -> bool {
+		self.kube
+			.get_claim(&master_name(&profile_of(request)))
+			.await
+			.ok()
+			.flatten()
+			.and_then(|claim| claim.status?.phase)
+			.as_deref()
+			== Some("Bound")
 	}
 
 	/// Require a class that deletes a volume with its claim. `Retain` would keep
@@ -390,8 +412,7 @@ mod tests {
 	#[test]
 	fn only_an_allowed_harness_starting_a_session_leaves_the_master_profile() {
 		let new = json!({"operation": "prompt", "text": "Work"});
-		let allowed =
-			|strategy| json!({"snapshot_strategy": strategy, "snapshot_harnesses": ["codex"]});
+		let allowed = |strategy| json!({"snapshot_strategy": strategy, "snapshot_harnesses": ["codex"], "snapshot_disposable_sessions": true});
 		for (strategy, mount) in [
 			("serialized", Mount::Master),
 			("csi_clone", Mount::Clone),
@@ -414,10 +435,12 @@ mod tests {
 		let mut unasked = request(new.clone(), false);
 		unasked.profile_mode = None;
 		assert_eq!(clones.mount(&unasked), Mount::Master);
-		// No harness is allowed until someone names it.
+		// No harness is allowed until someone names it, and none may lose its
+		// sessions on an ordinary deployment.
 		for config in [
-			json!({"snapshot_strategy": "csi_clone"}),
-			json!({"snapshot_strategy": "csi_clone", "snapshot_harnesses": ["claude_code"]}),
+			json!({"snapshot_strategy": "csi_clone", "snapshot_disposable_sessions": true}),
+			json!({"snapshot_strategy": "csi_clone", "snapshot_harnesses": ["claude_code"], "snapshot_disposable_sessions": true}),
+			json!({"snapshot_strategy": "csi_clone", "snapshot_harnesses": ["codex"]}),
 		] {
 			assert_eq!(
 				settings(config).mount(&request(new.clone(), false)),

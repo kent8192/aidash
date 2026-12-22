@@ -11,7 +11,7 @@ use k8s_openapi::{
 use kube::ResourceExt;
 use serde_json::{Value, json};
 use std::{
-	collections::HashMap,
+	collections::{HashMap, HashSet},
 	sync::{
 		Arc, Mutex,
 		atomic::{AtomicBool, Ordering},
@@ -40,6 +40,14 @@ pub struct Cluster {
 	/// Keep cloned claims unbound even after a Pod uses them.
 	pub hold_clones: Arc<AtomicBool>,
 	pub retain_volumes: Arc<AtomicBool>,
+	/// Claims some Pod mounted, now or before.
+	mounted: Arc<Mutex<HashSet<String>>>,
+	/// Lines the ACP process prints before it dies with exit code 137.
+	pub acp_dies_after: Arc<Mutex<Option<Vec<u8>>>>,
+	/// Hold a dying ACP process open until its Runner is gone.
+	pub acp_hangs: Arc<AtomicBool>,
+	/// What the ACP image lists in `/work`.
+	pub acp_files: Arc<Mutex<Option<Value>>>,
 	/// Every created Pod and claim, in order.
 	pub created: Arc<Mutex<Vec<Value>>>,
 }
@@ -50,9 +58,13 @@ impl Cluster {
 	pub fn claim_names(&self) -> Vec<String> {
 		self.claims.lock().unwrap().keys().cloned().collect()
 	}
-	/// A clone binds like a `WaitForFirstConsumer` claim: only once a Pod uses it.
+	/// External Agent claims bind like `WaitForFirstConsumer` claims: a clone only
+	/// while a Pod uses it, and a master profile from its first Pod on.
 	fn unbound(&self, claim: &PersistentVolumeClaim) -> bool {
 		let name = claim.name_any();
+		if name.starts_with("acp-profile-") && !name.starts_with("acp-profile-job-") {
+			return !self.mounted.lock().unwrap().contains(&name);
+		}
 		claim.spec.as_ref().is_some_and(|s| s.data_source.is_some())
 			&& (self.hold_clones.load(Ordering::SeqCst)
 				|| !self
@@ -120,6 +132,7 @@ impl KubeTransport for Cluster {
 			.lock()
 			.unwrap()
 			.push(serde_json::to_value(pod)?);
+		self.mounted.lock().unwrap().extend(mounts(pod));
 		let mut pods = self.pods.lock().unwrap();
 		anyhow::ensure!(!pods.contains_key(&p.name_any()));
 		pods.insert(p.name_any(), p.clone());
@@ -304,6 +317,10 @@ impl KubeTransport for Cluster {
 			json!({"protocol_version":"99.0.0","capabilities":[]})
 		} else if cmd == "/usr/local/bin/aidash-acp --capabilities" {
 			json!({"protocol_version":"1.0.0","capabilities":["account_sign_in","job_files","acp_process"]})
+		} else if cmd == "/usr/local/bin/aidash-acp files manifest"
+			&& let Some(files) = self.acp_files.lock().unwrap().clone()
+		{
+			files
 		} else if cmd == "/opt/aidash/aidash-node-guard --capabilities" {
 			json!({"protocol_version":"1.0.0","capabilities":["freeze","limits","read","terminate","v2_limits","v2_ready","node-cache"]})
 		} else if cmd == "/opt/aidash/aidash-sandbox-tools --capabilities" {
@@ -436,9 +453,31 @@ impl KubeTransport for Cluster {
 	async fn exec_interactive(
 		&self,
 		r: Exec,
-		on_line: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+		on_line: Arc<dyn Fn(Vec<u8>) -> bool + Send + Sync>,
 		mut answers: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
 	) -> Execution {
+		let last_words = self.acp_dies_after.lock().unwrap().clone();
+		if let Some(printed) = last_words {
+			self.commands.lock().unwrap().push(r.command.clone());
+			let mut stdout = Output::default();
+			for line in printed.split_inclusive(|&b| b == b'\n') {
+				if on_line(line.to_vec()) {
+					stdout.data.extend_from_slice(line);
+				}
+			}
+			if self.acp_hangs.load(Ordering::SeqCst) {
+				std::future::pending::<()>().await;
+			}
+			return Execution {
+				stdout,
+				stderr: Output::default(),
+				outcome: Outcome::Remote(Box::new(
+					serde_json::from_value(json!({"status":"Failure","reason":"NonZeroExitCode",
+						"details":{"causes":[{"reason":"ExitCode","message":"137"}]}}))
+					.unwrap(),
+				)),
+			};
+		}
 		if !self.interactive_permission.load(Ordering::SeqCst) {
 			return self.exec(r).await;
 		}

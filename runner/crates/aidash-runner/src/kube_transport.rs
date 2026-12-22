@@ -113,12 +113,12 @@ pub trait KubeTransport: Send + Sync {
 	async fn exec_interactive(
 		&self,
 		request: Exec,
-		on_line: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+		on_line: Arc<dyn Fn(Vec<u8>) -> bool + Send + Sync>,
 		_answers: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
 	) -> Execution {
 		let result = self.exec(request).await;
 		for line in result.stdout.data.split_inclusive(|&b| b == b'\n') {
-			on_line(line.to_vec());
+			let _ = on_line(line.to_vec());
 		}
 		result
 	}
@@ -363,7 +363,7 @@ impl KubeTransport for Pods {
 	async fn exec_interactive(
 		&self,
 		request: Exec,
-		on_line: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+		on_line: Arc<dyn Fn(Vec<u8>) -> bool + Send + Sync>,
 		mut answers: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
 	) -> Execution {
 		let params = AttachParams::default()
@@ -400,7 +400,9 @@ impl KubeTransport for Pods {
 					if n == 0 {
 						return Ok::<_, std::io::Error>(());
 					}
-					on_line(line.clone());
+					if !on_line(line.clone()) {
+						continue;
+					}
 					let keep = n.min(request.cap.saturating_sub(stdout.data.len()));
 					stdout.data.extend_from_slice(&line[..keep]);
 					stdout.truncated |= keep < n;
