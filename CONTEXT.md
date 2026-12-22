@@ -772,7 +772,7 @@ A provider response saying it cannot take the request now: 429, a 503 with Retry
 _Avoid_: rate limit error, outage (that is a Shared Outage)
 
 **Outage Wait**:
-A Run waiting without a worker for a dependency to recover. Budget waits and Sleep belong to the individual Run. Attempts during a service outage incur no charge and consume no turn. After 24 hours of outage the Run pauses for a person to resume it.
+A Run waiting without a worker for a dependency to recover. Budget waits and Sleep belong to the individual Run. Attempts during a service outage incur no charge and consume no turn. After 24 hours of outage the Run pauses for a person to resume it. A Runner is waited for only when it gives no answer or is in a condition that ends by itself; for a condition a person must fix, or one Aidash does not know, a person is told after short retries.
 
 **Placement contention**:
 A delay in assigning a Task its Execution Pod because another operation is changing placement in the same Scratch Space. The Pod might fit, and a Work Queue Item that has already started still counts as running.
@@ -785,7 +785,7 @@ The check that an Execution Pod has a foreground command slot, enough free memor
 An observed addition, modification or removal in an Execution Pod's writable system files. The record names the active command or lists candidates when commands overlap.
 
 **Repeat Pause**:
-A Run pause after three consecutive identical calls return the same Agent-fixable error. The second result warns the Agent; resuming clears the count.
+A Run pause after three consecutive identical calls are refused with the same refusal code. The second refusal states that a third pauses the Run; resuming clears the count. Only refusals in which nothing ran count; failures of outside services and waits do not.
 
 **Input Correction**:
 A harmless adjustment the tool makes when the intended input is clear. The tool reports what it changed.
@@ -1035,15 +1035,15 @@ An operation of a Tenant's HTTP or MCP tool definition that the definition's ver
 _Avoid_: Read-only hint, safe tool
 
 **Rejected Call**:
-A tool call that Aidash refuses or cannot carry out for a reason no change of authority on the Run's own Node could lift: its arguments are wrong, what it names is missing or not visible to the Run, the current state does not allow it, a boundary of the Run stands in the way, or another Node denied it. It comes back to the model as the call's error, saying what to change or that another way is needed, and whether the call may have partly happened, and the Run goes on. A refusal that a change of authority on that Node could lift is never one; that is an Authority Pause.
+A tool call that Aidash refuses or cannot carry out, before any of it has run, for a reason no change of authority on the Run's own Node could lift: its arguments are wrong, what it names is missing or not visible to the Run, the current state does not allow it, a boundary of the Run stands in the way, or another Node denied it. It comes back to the model as the call's error, stating why and what means the Run has, without saying what the Agent should do, and the Run goes on. A refusal for lack of authority over a resource the Agent can see gives the reason and the kind of permission needed; over one it cannot see, it reads as if the resource did not exist. A refusal that a change of authority on that Node could lift is never one; that is an Authority Pause.
 _Avoid_: denied call, forbidden call, authority error (for argument mistakes)
 
 **Failed Call**:
-A call of a Tenant's HTTP or MCP tool, or of an Agent Plugin's MCP server, whose service answered with a failure or that certainly never reached the service. It comes back to the model as the call's error, with what the service said, and the Run goes on. When the service failed after it may have started the change, the error says so. Unlike a Rejected Call, the answer comes from the service, not from Aidash.
+A tool call that ran, or was attempted, and is known not to have succeeded, such as one whose outside service answered with a failure or certainly was never reached. It comes back to the model as the call's error and the Run goes on. What an outside service said is quoted under its name, apart from Aidash's own words, and the error says when the call may have partly happened. Unlike a Rejected Call, the call was attempted.
 _Avoid_: tool outage, external error
 
 **Uncertain Call**:
-A tool call that may have reached its service but whose outcome Aidash never learned, because the worker stopped or the answer was lost after the request was sent. A replay-safe tool is called again under the same idempotency key; any other tool waits for a person to reconcile what the service did, told which of the two happened.
+A tool call that may have reached its service but whose outcome Aidash never learned, because the worker stopped or the answer was lost after the request was sent. A replay-safe tool is called again under the same idempotency key. For any other tool Aidash first consults its own records, then leaves the check to the Agent when the tool names the Agent as its checker and the Run can read what is in question, and otherwise waits for a person to reconcile what the service did, told which of the two happened.
 _Avoid_: unfinished invocation, maybe-completed call
 
 **Unrecorded Call**:

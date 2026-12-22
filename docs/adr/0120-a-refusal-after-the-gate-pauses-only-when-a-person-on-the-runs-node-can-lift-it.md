@@ -1,5 +1,7 @@
 # A refusal after the gate pauses only when a person on the Run's Node can lift it
 
+Amended by ADR 0255 (2026-12-22, #2199): the model reads a typed result instead of a sentence. `rejected` means nothing ran, so a refusal after which part of the call may have happened is not reported as `rejected`. For a resource the Agent can see, the result gives the reason and the kind of permission needed; for one it cannot see, it reads as "does not exist". The HTTP API and other Nodes keep plain `forbidden`.
+
 Decided on 2026-11-06 for #754. #529 and #530 settled refusals at the pre-dispatch gate, but refusals from a tool's effect still paused the Run with no reason or failed it outright. The model never heard about them, and resuming repeated the same call. In one multi-agent build a Run stayed paused for hours on a refusal no person could lift.
 
 A tool call refused after the gate now ends in one of these ways:
