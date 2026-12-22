@@ -5,6 +5,7 @@ use crate::apps::identity::models::{AuthorizationCredential, DashboardMapping};
 use crate::apps::identity::serializers::identity::{Credential, IssuedCredential};
 use crate::apps::identity::services::credential_cells::{Issuance, Routes};
 use crate::authorization::Snapshot;
+use crate::database::cells::CrossCellPrepared;
 use crate::{Error, Result};
 use aidash_domain::identity::credentials;
 use aidash_domain::policy::SubjectKind;
@@ -72,7 +73,13 @@ impl TenantAdministrator {
 		let action = aidash_domain::identity::tenancy::TENANT_UPDATE;
 		let db = &routes.home.store.pool;
 		let may_change = self.may_change(db, action).await?;
-		let mut cells = routes.open_maximum(self.tenant()).await?;
+		// Only a caller who may change it opens other Cells. A right that arrives
+		// after this read finds them closed and has to ask again.
+		let mut cells = if may_change {
+			routes.open_maximum(self.tenant()).await?
+		} else {
+			CrossCellPrepared::empty()
+		};
 		db.atomic(&self.scope()?, async |tx| {
 			let waiting = if may_change {
 				Some(crate::database::authority_change::raise(tx, self.tenant()).await?)
@@ -247,7 +254,17 @@ impl TenantAdministrator {
 		mine: bool,
 		active: bool,
 	) -> Result<Vec<Credential>> {
-		let mut cells = routes.open_page(self.tenant(), mine).await?;
+		// One Mapping's credentials are all at home, and only a reader of all of
+		// them opens other Cells.
+		let everywhere = !mine
+			&& self
+				.may_change(&routes.home.store.pool, rules::CREDENTIAL_READ)
+				.await?;
+		let mut cells = if everywhere {
+			routes.open_page(self.tenant()).await?
+		} else {
+			CrossCellPrepared::empty()
+		};
 		routes
 			.home
 			.store

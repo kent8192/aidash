@@ -198,6 +198,7 @@ impl std::ops::DerefMut for CellGuard {
 }
 
 impl CellGuard {
+	#[cfg(test)]
 	pub(crate) fn cell(&self) -> &str {
 		&self.cell
 	}
@@ -254,10 +255,6 @@ impl CrossCellPrepared {
 			_reservation: Vec::new(),
 			_disposal_hold: aidash_application::task_group::current_disposal_hold(),
 		}
-	}
-
-	pub(crate) fn guards_mut(&mut self) -> &mut [CellGuard] {
-		&mut self.guards
 	}
 
 	/// The open transaction in `cell`. A Cell the plan did not name means that

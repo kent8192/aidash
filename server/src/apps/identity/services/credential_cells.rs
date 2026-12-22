@@ -481,17 +481,14 @@ impl<'a> Routes<'a> {
 			.await
 		};
 		prepare_cell(home, &self.layout.home).await?;
-		let owners = candidates(&self.layout);
-		for guard in cells.guards_mut() {
-			let cell = guard.cell().to_owned();
-			// The Directory is open for its placement lock alone when it owns
-			// none of these Nodes.
-			if !owners.contains(cell.as_str()) {
+		for cell in candidates(&self.layout) {
+			if cell == self.layout.home {
 				continue;
 			}
-			let waiting = crate::database::authority_change::raise(&mut ***guard, tenant).await?;
-			let held = prepare_cell(&mut ***guard, &cell).await;
-			waiting.settle(&mut ***guard, held).await?;
+			let tx = cells.tx(cell)?;
+			let waiting = crate::database::authority_change::raise(&mut *tx, tenant).await?;
+			let held = prepare_cell(&mut *tx, cell).await;
+			waiting.settle(&mut *tx, held).await?;
 		}
 		Ok(())
 	}
@@ -746,9 +743,9 @@ impl<'a> Routes<'a> {
 		Ok(placement(&self.layout, snapshot, subject)?.is_some_and(|(name, _)| name == node))
 	}
 
-	/// Open every owner a page reads. One Mapping's credentials are all at home.
-	pub async fn open_page(&self, tenant: &str, mine: bool) -> Result<CrossCellPrepared> {
-		if mine || self.layout.nodes.is_empty() {
+	/// Open every owner a page reads.
+	pub async fn open_page(&self, tenant: &str) -> Result<CrossCellPrepared> {
+		if self.layout.nodes.is_empty() {
 			return Ok(CrossCellPrepared::empty());
 		}
 		let owners = candidates(&self.layout);
