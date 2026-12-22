@@ -11,5 +11,12 @@ pub async fn run_receipt(
 	#[inject] actor: crate::authorization::identity::Actor,
 	reinhardt::Path(id): reinhardt::Path<Uuid>,
 ) -> reinhardt::http::ViewResult<reinhardt::Response> {
-	crate::http::json(crate::semantic::remote::status::run_receipt(runtime, actor, id).await)
+	crate::http::json(
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				crate::semantic::remote::status::run_receipt(outside, runtime, actor, id).await
+			},
+		))
+		.await,
+	)
 }

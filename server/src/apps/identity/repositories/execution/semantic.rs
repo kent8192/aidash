@@ -9,7 +9,7 @@ use crate::{
 };
 use aidash_application::{
 	Result,
-	ports::semantic::run_context::{RunSemanticJournal, RunSemanticRepository, RunSemanticScope},
+	ports::semantic::run_context::{RunSemanticRepository, RunSemanticScope},
 };
 use aidash_domain::semantic::InputRead;
 use async_trait::async_trait;
@@ -113,14 +113,18 @@ impl RunSemanticScope for Scope<'_> {
 			result.map_err(Into::into)
 		}
 	}
-	async fn begin_dependencies(&mut self) -> Result<Box<dyn RunSemanticJournal + '_>> {
-		Ok(Box::new(
-			crate::apps::knowledge::repositories::run_context::Journal::begin(
-				self.store,
-				&self.access.tenancy()?,
-				self.run.id,
-			)
-			.await?,
-		))
+	async fn record_dependencies(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		entries: &[(Uuid, i64)],
+	) -> Result<()> {
+		crate::apps::knowledge::repositories::run_context::record_dependencies(
+			outside,
+			self.store,
+			&self.access.tenancy()?,
+			self.run.id,
+			entries,
+		)
+		.await
 	}
 }

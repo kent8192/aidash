@@ -406,15 +406,22 @@ pub(crate) async fn changed(
 	Ok(())
 }
 
-async fn schedule_learning(store: &Store) -> Result<()> {
-	let rows = discovery::page(store).await?;
+async fn schedule_learning(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<()> {
+	let rows = discovery::page(outside, store).await?;
 	for run_id in rows {
-		schedule_run(store, run_id).await?;
+		schedule_run(outside, store, run_id).await?;
 	}
 	Ok(())
 }
 
-async fn schedule_run(store: &Store, run_id: Uuid) -> Result<Option<Uuid>> {
+async fn schedule_run(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	run_id: Uuid,
+) -> Result<Option<Uuid>> {
 	let run: aidash_domain::Run = crate::database::query_as(
 		&Query::select()
 			.column(ColumnRef::Asterisk)
@@ -427,30 +434,17 @@ async fn schedule_run(store: &Store, run_id: Uuid) -> Result<Option<Uuid>> {
 	if run.agent_id == aidash_domain::tool::conductor::ID {
 		return Ok(None);
 	}
-	let access =
-		crate::authorization::execution::access_for_run(store, &run.metadata(), true).await;
-	let mut lease = match access {
-		Ok(Some(access)) => Lease::Scoped(Box::new(access)),
-		Ok(None) => Lease::within(store, &store.thread_tenancy(run.thread_id).await?).await?,
-		Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Conflict(_)) => {
-			return Ok(None);
-		}
-		Err(e) => return Err(e),
-	};
-	let result = async {
-		repository::lock_thread(&mut lease, run.thread_id, true).await?;
+	let work = async |lease: &mut Lease<'_>| -> Result<Option<Uuid>> {
+		repository::lock_thread(lease, run.thread_id, true).await?;
 		let binding = super::bindings::load(lease.tx(), &run.metadata())
 			.await?
 			.ok_or(Error::Forbidden)?;
-		let policy = crate::semantic::native_memory::policy(
-			&mut lease,
-			&binding.bank.tenant,
-			&binding.provider,
-		)
-		.await?;
+		let policy =
+			crate::semantic::native_memory::policy(lease, &binding.bank.tenant, &binding.provider)
+				.await?;
 		let enabled = policy.learn_from_runs;
 		enqueue(
-			&mut lease,
+			lease,
 			&binding.bank,
 			&binding.provider,
 			&policy,
@@ -464,13 +458,33 @@ async fn schedule_run(store: &Store, run_id: Uuid) -> Result<Option<Uuid>> {
 		)
 		.await?;
 		if enabled {
-			repository::bank_id(&mut lease, &binding.bank, false).await
+			repository::bank_id(lease, &binding.bank, false).await
 		} else {
 			Ok(None)
 		}
-	}
+	};
+	let metadata = run.metadata();
+	let scoped = crate::authorization::access::Access::scoped_with_setup(
+		outside,
+		async || crate::authorization::execution::access_for_run(store, &metadata, true).await,
+		async |access| {
+			let mut lease = Lease::Inherited(access);
+			work(&mut lease).await
+		},
+	)
 	.await;
-	match lease.finish(result).await {
+	let result = match scoped {
+		Ok(Some(bank)) => Ok(bank),
+		Ok(None) => {
+			let scope = store.thread_tenancy(run.thread_id).await?;
+			Lease::scoped_within(outside, store, &scope, async |lease| work(lease).await).await
+		}
+		Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Conflict(_)) => {
+			return Ok(None);
+		}
+		Err(e) => return Err(e),
+	};
+	match result {
 		Ok(bank) => Ok(bank),
 		Err(Error::Forbidden | Error::Conflict(_)) => Ok(None),
 		Err(e) => Err(e),
@@ -478,10 +492,13 @@ async fn schedule_run(store: &Store, run_id: Uuid) -> Result<Option<Uuid>> {
 }
 
 /// Safe to run from both the janitor and deterministic recovery tests.
-pub(crate) async fn sweep(store: &Store) -> Result<usize> {
+pub(crate) async fn sweep(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+) -> Result<usize> {
 	use reinhardt::query::{BinOper, Func, types::PgBinOper};
-	schedule_learning(store).await?;
-	managed::schedule(store).await?;
+	schedule_learning(outside, store).await?;
+	managed::schedule(outside, store).await?;
 	super::closing_prefixes::prune(store).await?;
 	let rows = native::query(
 		&Query::select()
@@ -509,119 +526,147 @@ pub(crate) async fn sweep(store: &Store) -> Result<usize> {
 	.await?;
 	let mut count = 0;
 	for row in rows {
-		if process(store, row.try_get("id")?).await? {
+		if process(outside, store, row.try_get("id")?).await? {
 			count += 1;
 		}
 	}
 	Ok(count)
 }
 
-async fn process(store: &Store, id: Uuid) -> Result<bool> {
-	let mut claim_tx = store.pool.begin(&MAINTENANCE).await?;
-	let Some(row) = native::query(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("memory_engine_jobs"))
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.and_where(Expr::col("state").is_in(["pending", "running"]))
-			.and_where(Expr::col("next_attempt").lte(Expr::value(Utc::now())))
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::SkipLocked)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut *claim_tx)
-	.await?
+async fn process(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	id: Uuid,
+) -> Result<bool> {
+	enum ClaimedJob {
+		Skipped,
+		Exhausted,
+		Run {
+			bank: Bank,
+			provider: EntityRef,
+			claim: Uuid,
+			input: Input,
+			authority: serde_json::Value,
+			attempts: usize,
+			limit: usize,
+		},
+	}
+	let claimed = store
+		.pool
+		.scoped_with(outside, &MAINTENANCE, async |claim_tx| {
+			let Some(row) = native::query(
+				&Query::select()
+					.column(ColumnRef::Asterisk)
+					.from(Alias::new("memory_engine_jobs"))
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.and_where(Expr::col("state").is_in(["pending", "running"]))
+					.and_where(Expr::col("next_attempt").lte(Expr::value(Utc::now())))
+					.lock(LockType::Update)
+					.lock_behavior(LockBehavior::SkipLocked)
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_optional(&mut **claim_tx)
+			.await?
+			else {
+				return Ok(ClaimedJob::Skipped);
+			};
+			let input: Input = row.try_get("input")?;
+			let provider = EntityRef {
+				id: row.try_get("provider_id")?,
+				version: row.try_get("provider_version")?,
+			};
+			let bank_row = native::query(
+				&Query::select()
+					.column(ColumnRef::Asterisk)
+					.from(Alias::new("memory_banks"))
+					.and_where(Expr::col("id").eq(Expr::value(row.try_get::<Uuid>("bank_id")?)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_one(&mut **claim_tx)
+			.await?;
+			let bank = Bank {
+				home: bank_row.try_get("home")?,
+				tenant: bank_row.try_get("tenant")?,
+				thread: bank_row.try_get("thread_id")?,
+				participant: bank_row.try_get("participant_id")?,
+			};
+			let entry = crate::apps::registry::models::Definition::read_of(
+				&mut **claim_tx,
+				&bank.tenant,
+				&provider.id,
+				&provider.version,
+			)
+			.await?;
+			let policy: ProviderConfig = serde_json::from_value(entry.config)?;
+			policy.policy.validate()?;
+			let limit = policy.policy.bounds.max_retries;
+			let attempts = row.try_get::<i32>("attempts")? as usize;
+			if attempts >= limit {
+				native::query(
+					&Query::update()
+						.table(Alias::new("memory_engine_jobs"))
+						.value(Alias::new("state"), "failed")
+						.value(Alias::new("last_error"), "retry_limit_exhausted")
+						.and_where(Expr::col("id").eq(Expr::value(id)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.execute(&mut **claim_tx)
+				.await?;
+				if let Input::ClosingRun { run, .. } = &input {
+					super::closing_prefixes::discard(&mut **claim_tx, *run).await?;
+				}
+				return Ok(ClaimedJob::Exhausted);
+			}
+			let claim = Uuid::now_v7();
+			// Several bounded model calls may be needed; an abandoned claim becomes due again.
+			let timeout = i64::try_from(policy.policy.bounds.max_model_calls)
+				.unwrap()
+				.saturating_mul(i64::from(policy.policy.bounds.max_call_seconds))
+				.saturating_add(30);
+			native::query(
+				&Query::update()
+					.table(Alias::new("memory_engine_jobs"))
+					.value(Alias::new("state"), "running")
+					.value(Alias::new("claim"), claim)
+					.value(Alias::new("attempts"), (attempts + 1) as i32)
+					.value(
+						Alias::new("next_attempt"),
+						Utc::now() + Duration::seconds(timeout),
+					)
+					.value(Alias::new("updated_at"), Utc::now())
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut **claim_tx)
+			.await?;
+			Ok(ClaimedJob::Run {
+				bank,
+				provider,
+				claim,
+				input,
+				authority: row.try_get("authority")?,
+				attempts,
+				limit,
+			})
+		})
+		.await?;
+	let ClaimedJob::Run {
+		bank,
+		provider,
+		claim,
+		input,
+		authority,
+		attempts,
+		limit,
+	} = claimed
 	else {
 		return Ok(false);
 	};
-	let input: Input = row.try_get("input")?;
-	let provider = EntityRef {
-		id: row.try_get("provider_id")?,
-		version: row.try_get("provider_version")?,
-	};
-	let bank_row = native::query(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("memory_banks"))
-			.and_where(Expr::col("id").eq(Expr::value(row.try_get::<Uuid>("bank_id")?)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(&mut *claim_tx)
-	.await?;
-	let bank = Bank {
-		home: bank_row.try_get("home")?,
-		tenant: bank_row.try_get("tenant")?,
-		thread: bank_row.try_get("thread_id")?,
-		participant: bank_row.try_get("participant_id")?,
-	};
-	let entry = crate::apps::registry::models::Definition::read_of(
-		&mut *claim_tx,
-		&bank.tenant,
-		&provider.id,
-		&provider.version,
-	)
-	.await?;
-	let policy: ProviderConfig = serde_json::from_value(entry.config)?;
-	policy.policy.validate()?;
-	let limit = policy.policy.bounds.max_retries;
-	let attempts = row.try_get::<i32>("attempts")? as usize;
-	if attempts >= limit {
-		native::query(
-			&Query::update()
-				.table(Alias::new("memory_engine_jobs"))
-				.value(Alias::new("state"), "failed")
-				.value(Alias::new("last_error"), "retry_limit_exhausted")
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *claim_tx)
-		.await?;
-		if let Input::ClosingRun { run, .. } = &input {
-			super::closing_prefixes::discard(&mut *claim_tx, *run).await?;
-		}
-		claim_tx.commit().await?;
-		return Ok(false);
-	}
-	let claim = Uuid::now_v7();
-	// Several bounded model calls may be needed; an abandoned claim becomes due again.
-	let timeout = i64::try_from(policy.policy.bounds.max_model_calls)
-		.unwrap()
-		.saturating_mul(i64::from(policy.policy.bounds.max_call_seconds))
-		.saturating_add(30);
-	native::query(
-		&Query::update()
-			.table(Alias::new("memory_engine_jobs"))
-			.value(Alias::new("state"), "running")
-			.value(Alias::new("claim"), claim)
-			.value(Alias::new("attempts"), (attempts + 1) as i32)
-			.value(
-				Alias::new("next_attempt"),
-				Utc::now() + Duration::seconds(timeout),
-			)
-			.value(Alias::new("updated_at"), Utc::now())
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *claim_tx)
-	.await?;
-	claim_tx.commit().await?;
 	let outcome = crate::database::labels::work(
 		input.work(),
-		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-			async |outside| {
-				execute(
-					store,
-					outside,
-					&bank,
-					&provider,
-					id,
-					claim,
-					&input,
-					row.try_get("authority")?,
-				)
-				.await
-			},
-		)),
+		execute(
+			store, outside, &bank, &provider, id, claim, &input, authority,
+		),
 	)
 	.await;
 	let (state, error, consumed) = settled(&outcome, attempts + 1 >= limit);
@@ -629,65 +674,54 @@ async fn process(store: &Store, id: Uuid) -> Result<bool> {
 	// Only this write restores an attempt the outcome did not use, and a crash leaves
 	// the attempt counted. Waiting out a database outage here keeps the claim's
 	// attempt from being spent on it (#728).
-	settle_while_claimed(|| async {
-		let mut tx = store.pool.begin(&MAINTENANCE).await?;
-		let written = native::query(
-			&Query::update()
-				.table(Alias::new("memory_engine_jobs"))
-				.value(Alias::new("state"), state)
-				.value(Alias::new("last_error"), error)
-				.value(Alias::new("last_error_detail"), detail.clone())
-				.value(
-					Alias::new("attempts"),
-					(attempts + usize::from(consumed)) as i32,
-				)
-				.value(
-					Alias::new("next_attempt"),
-					Utc::now() + Duration::seconds(30),
-				)
-				.value(Alias::new("updated_at"), Utc::now())
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.and_where(Expr::col("claim").eq(Expr::value(claim)))
-				.and_where(Expr::col("state").eq("running"))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await?
-		.rows_affected();
-		if written == 1
-			&& state != "pending"
-			&& let Input::ClosingRun { run, .. } = &input
-		{
-			super::closing_prefixes::discard(&mut *tx, *run).await?;
-		}
-		tx.commit().await
-	})
-	.await?;
-	Ok(outcome.is_ok())
-}
-
-/// Run a settlement write again for as long as the database is temporarily
-/// unavailable, even past expiry. The claim and `running` state fence the write;
-/// a re-claim immediately after recovery can still win the race and spend an attempt.
-/// Repeating a committed write changes nothing. Other errors are returned.
-async fn settle_while_claimed<Write, Fut>(mut write: Write) -> Result<()>
-where
-	Write: FnMut() -> Fut,
-	Fut: std::future::Future<Output = Result<()>>,
-{
 	let mut wait = std::time::Duration::from_millis(250);
 	loop {
-		let error = match write().await {
-			Ok(()) => return Ok(()),
-			Err(error) => error,
-		};
-		if !error.is_transient_database() {
-			return Err(error);
+		let written = store
+			.pool
+			.scoped_with(outside, &MAINTENANCE, async |tx| {
+				let written = native::query(
+					&Query::update()
+						.table(Alias::new("memory_engine_jobs"))
+						.value(Alias::new("state"), state)
+						.value(Alias::new("last_error"), error)
+						.value(Alias::new("last_error_detail"), detail.clone())
+						.value(
+							Alias::new("attempts"),
+							(attempts + usize::from(consumed)) as i32,
+						)
+						.value(
+							Alias::new("next_attempt"),
+							Utc::now() + Duration::seconds(30),
+						)
+						.value(Alias::new("updated_at"), Utc::now())
+						.and_where(Expr::col("id").eq(Expr::value(id)))
+						.and_where(Expr::col("claim").eq(Expr::value(claim)))
+						.and_where(Expr::col("state").eq("running"))
+						.to_string(PostgresQueryBuilder),
+				)
+				.execute(&mut **tx)
+				.await?
+				.rows_affected();
+				if written == 1
+					&& state != "pending"
+					&& let Input::ClosingRun { run, .. } = &input
+				{
+					super::closing_prefixes::discard(&mut **tx, *run).await?;
+				}
+				Ok(())
+			})
+			.await;
+		match written {
+			Ok(()) => break,
+			Err(error) if error.is_transient_database() => {
+				tracing::warn!(%error, "engine job settlement waits for the database");
+				tokio::time::sleep(wait).await;
+				wait = (wait * 2).min(std::time::Duration::from_secs(5));
+			}
+			Err(error) => return Err(error),
 		}
-		tracing::warn!(%error, "engine job settlement waits for the database");
-		tokio::time::sleep(wait).await;
-		wait = (wait * 2).min(std::time::Duration::from_secs(5));
 	}
+	Ok(outcome.is_ok())
 }
 
 /// The most bytes of an error's text a job keeps in `last_error_detail`.
@@ -795,42 +829,52 @@ struct Claimed<'a> {
 }
 
 impl Claimed<'_> {
-	async fn read(&self) -> Result<Lease<'static>> {
-		let mut lease =
-			Lease::restore(self.store, self.authority.clone(), self.bank.thread).await?;
-		let checked = async {
-			// Lock the Thread for share before reading bank rows or Units so a
-			// concurrent memory writer (`threads` -> `memory_banks`) cannot
-			// deadlock with `units::load` (`memory_banks`) followed by
-			// `repository::list` (`threads`) (#1932).
-			repository::lock_thread(&mut lease, self.bank.thread, false).await?;
-			self.require_claim(&mut lease, false).await?;
-			crate::semantic::native_memory::bank_provider(&mut lease, self.bank, self.provider)
-				.await
-		}
-		.await;
-		match checked {
-			Ok(()) => Ok(lease),
-			Err(error) => lease.finish(Err(error)).await,
-		}
+	async fn with_read<T>(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		work: impl for<'l, 'a> AsyncFnOnce(&'l mut Lease<'a>) -> Result<T>,
+	) -> Result<T> {
+		Lease::scoped_restore(
+			outside,
+			self.store,
+			self.authority.clone(),
+			self.bank.thread,
+			async |lease| {
+				// Lock the Thread for share before reading bank rows or Units so a
+				// concurrent memory writer (`threads` -> `memory_banks`) cannot
+				// deadlock with `units::load` (`memory_banks`) followed by
+				// `repository::list` (`threads`) (#1932).
+				repository::lock_thread(lease, self.bank.thread, false).await?;
+				self.require_claim(lease, false).await?;
+				crate::semantic::native_memory::bank_provider(lease, self.bank, self.provider)
+					.await?;
+				work(lease).await
+			},
+		)
+		.await
 	}
 
-	async fn write(&self) -> Result<Lease<'static>> {
-		let mut lease =
-			Lease::restore(self.store, self.authority.clone(), self.bank.thread).await?;
-		let checked = async {
-			repository::lock_thread(&mut lease, self.bank.thread, true).await?;
-			// Hold the exact claim through admission, so an expired worker cannot publish.
-			self.require_claim(&mut lease, true).await?;
-			crate::semantic::native_memory::bank_provider(&mut lease, self.bank, self.provider)
-				.await?;
-			self.inherit(&mut lease).await
-		}
-		.await;
-		match checked {
-			Ok(()) => Ok(lease),
-			Err(error) => lease.finish(Err(error)).await,
-		}
+	async fn with_write<T>(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		work: impl for<'l, 'a> AsyncFnOnce(&'l mut Lease<'a>) -> Result<T>,
+	) -> Result<T> {
+		Lease::scoped_restore(
+			outside,
+			self.store,
+			self.authority.clone(),
+			self.bank.thread,
+			async |lease| {
+				repository::lock_thread(lease, self.bank.thread, true).await?;
+				// Hold the exact claim through admission, so an expired worker cannot publish.
+				self.require_claim(lease, true).await?;
+				crate::semantic::native_memory::bank_provider(lease, self.bank, self.provider)
+					.await?;
+				self.inherit(lease).await?;
+				work(lease).await
+			},
+		)
+		.await
 	}
 
 	async fn require_claim(&self, lease: &mut Lease<'_>, lock: bool) -> Result<()> {
@@ -883,14 +927,39 @@ impl Claimed<'_> {
 	}
 }
 
-#[async_trait::async_trait]
 impl super::memory_scope::PhaseLease for Claimed<'_> {
-	async fn open(&self, writes: bool) -> Result<Lease<'static>> {
-		if writes {
-			self.write().await
-		} else {
-			self.read().await
-		}
+	fn with_lease<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
+		writes: bool,
+		work: Box<
+			dyn for<'l, 'a> FnOnce(
+					&'l mut Lease<'a>,
+					aidash_application::outside_tx::Within<'l, 'o>,
+				) -> futures_util::future::BoxFuture<'l, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Lease::scoped_restore_boxed(
+			outside,
+			self.store,
+			self.authority.clone(),
+			self.bank.thread,
+			false,
+			move |lease, within| {
+				Box::pin(async move {
+					repository::lock_thread(lease, self.bank.thread, writes).await?;
+					self.require_claim(lease, writes).await?;
+					crate::semantic::native_memory::bank_provider(lease, self.bank, self.provider)
+						.await?;
+					if writes {
+						self.inherit(lease).await?;
+					}
+					work(lease, within).await
+				})
+			},
+		)
 	}
 }
 
@@ -990,7 +1059,6 @@ async fn execute(
 		run: input.origin_run(),
 		duty,
 	};
-	let mut lease = claimed.read().await?;
 	let mut prepared = None;
 	if let Input::VersionedSource {
 		source: Evidence::DriveFile { file },
@@ -998,114 +1066,116 @@ async fn execute(
 		..
 	} = input
 	{
-		let access = lease.access().ok_or(Error::Forbidden)?;
-		let node = access.thread_node(bank.thread).await?;
-		match memory_learning::authorize_duty(store, access, &node, duty).await {
-			Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Plan(_)) => {
-				return lease
-					.finish(Err(Error::Conflict(DUTY_AUTHORITY_UNAVAILABLE.into())))
-					.await;
-			}
-			result => {
-				if let Err(error) = result {
-					return lease.finish(Err(error)).await;
+		let (tenant, drive_file) = claimed
+			.with_read(outside, async |lease| {
+				let access = lease.access().ok_or(Error::Forbidden)?;
+				let node = access.thread_node(bank.thread).await?;
+				if let Err(error) =
+					memory_learning::authorize_duty(store, access, &node, duty).await
+				{
+					return Err(match error {
+						Error::Forbidden | Error::CredentialForbidden(_) | Error::Plan(_) => {
+							Error::Conflict(DUTY_AUTHORITY_UNAVAILABLE.into())
+						}
+						error => error,
+					});
 				}
-			}
-		}
+				super::learning::prepare_drive_file(lease, bank.thread, file).await
+			})
+			.await?;
 		prepared = Some(
-			super::learning::drive_text(
+			super::learning::drive_text_outside(
 				store,
 				outside,
-				lease,
-				bank.thread,
+				&tenant,
+				&drive_file,
 				file,
 				MAX_VERSIONED_SOURCE_BYTES,
 			)
 			.await?,
 		);
-		lease = claimed.read().await?;
 	}
-	let setup = async {
-		let mut policy =
-			crate::semantic::native_memory::policy(&mut lease, &bank.tenant, provider).await?;
-		let digest =
-			aidash_domain::semantic::indexing::content_digest(&serde_json::to_string(input)?);
-		let operation = crate::semantic::native_memory::request_id(
-			id,
-			&if matches!(input, Input::MentalModel { .. }) {
-				format!("engine-operation:{digest}")
-			} else {
-				"engine-operation".into()
-			},
-		)?;
-		let run_id = input.origin_run();
-		if let Some(run) = run_id {
-			let record: aidash_domain::Run = crate::database::query_as(
-				&Query::select()
-					.column(ColumnRef::Asterisk)
-					.from(Alias::new("task_executions"))
-					.and_where(Expr::col("id").eq(Expr::value(run)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.fetch_one(&mut **lease.tx())
-			.await?;
-			if let Some(access) = lease.access() {
-				crate::authorization::execution::inherit_run_authority(access, &record).await?;
-			}
-		}
-		if matches!(input, Input::ManagedObservation { .. }) {
-			// The selected chat route is approved for fact consolidation.
-			// Keyword neighbors remain available without a second paid route.
-			policy.embedding = None;
-		}
-		let models = if let Some(duty) = duty {
-			let access = lease.access().ok_or(Error::Forbidden)?;
-			let node = access.thread_node(bank.thread).await?;
-			let duty = match memory_learning::authorize_duty(store, access, &node, duty).await {
-				Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Plan(_)) => {
-					return Err(Error::Conflict(DUTY_AUTHORITY_UNAVAILABLE.into()));
+	let (policy, operation, models) = claimed
+		.with_read(outside, async |lease| {
+			let mut policy =
+				crate::semantic::native_memory::policy(lease, &bank.tenant, provider).await?;
+			let digest =
+				aidash_domain::semantic::indexing::content_digest(&serde_json::to_string(input)?);
+			let operation = crate::semantic::native_memory::request_id(
+				id,
+				&if matches!(input, Input::MentalModel { .. }) {
+					format!("engine-operation:{digest}")
+				} else {
+					"engine-operation".into()
+				},
+			)?;
+			let run_id = input.origin_run();
+			if let Some(run) = run_id {
+				let record: aidash_domain::Run = crate::database::query_as(
+					&Query::select()
+						.column(ColumnRef::Asterisk)
+						.from(Alias::new("task_executions"))
+						.and_where(Expr::col("id").eq(Expr::value(run)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.fetch_one(&mut **lease.tx())
+				.await?;
+				if let Some(access) = lease.access() {
+					crate::authorization::execution::inherit_run_authority(access, &record).await?;
 				}
-				result => result?,
+			}
+			if matches!(input, Input::ManagedObservation { .. }) {
+				// The selected chat route is approved for fact consolidation.
+				// Keyword neighbors remain available without a second paid route.
+				policy.embedding = None;
+			}
+			let models = if let Some(duty) = duty {
+				let access = lease.access().ok_or(Error::Forbidden)?;
+				let node = access.thread_node(bank.thread).await?;
+				let duty = match memory_learning::authorize_duty(store, access, &node, duty).await {
+					Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Plan(_)) => {
+						return Err(Error::Conflict(DUTY_AUTHORITY_UNAVAILABLE.into()));
+					}
+					result => result?,
+				};
+				crate::semantic::services::memory_models::Models::resolve_managed(
+					store,
+					lease,
+					provider.clone(),
+					bank.clone(),
+					policy.clone(),
+					operation,
+					digest,
+					duty,
+				)
+				.await?
+			} else if run_id.is_some() {
+				crate::semantic::services::memory_models::Models::resolve(
+					store,
+					lease,
+					provider.clone(),
+					bank.clone(),
+					policy.clone(),
+					operation,
+					digest,
+					run_id,
+				)
+				.await?
+			} else {
+				crate::semantic::services::memory_models::Models::resolve_index(
+					store,
+					lease,
+					provider.clone(),
+					bank.clone(),
+					policy.clone(),
+					operation,
+					digest,
+				)
+				.await?
 			};
-			crate::semantic::services::memory_models::Models::resolve_managed(
-				store,
-				&mut lease,
-				provider.clone(),
-				bank.clone(),
-				policy.clone(),
-				operation,
-				digest,
-				duty,
-			)
-			.await?
-		} else if run_id.is_some() {
-			crate::semantic::services::memory_models::Models::resolve(
-				store,
-				&mut lease,
-				provider.clone(),
-				bank.clone(),
-				policy.clone(),
-				operation,
-				digest,
-				run_id,
-			)
-			.await?
-		} else {
-			crate::semantic::services::memory_models::Models::resolve_index(
-				store,
-				&mut lease,
-				provider.clone(),
-				bank.clone(),
-				policy.clone(),
-				operation,
-				digest,
-			)
-			.await?
-		};
-		Ok((policy, operation, models))
-	}
-	.await;
-	let (policy, operation, models) = lease.finish(setup).await?;
+			Ok((policy, operation, models))
+		})
+		.await?;
 	let mut models = models.resolve_origins(outside).await?;
 	if matches!(
 		input,
@@ -1150,38 +1220,37 @@ async fn execute(
 					from_seq: *from,
 					through_seq: *through,
 				};
-				let mut lease = claimed.read().await?;
-				let loaded = async {
-					let record: aidash_domain::Run = crate::database::query_as(
-						&Query::select()
-							.column(ColumnRef::Asterisk)
-							.from(Alias::new("task_executions"))
-							.and_where(Expr::col("id").eq(Expr::value(*run)))
-							.to_string(PostgresQueryBuilder),
-					)
-					.fetch_one(&mut **lease.tx())
-					.await?;
-					if offloads::eligible(&mut lease, &record, *from, *through).await?
-						!= [*from..=*through]
-					{
-						return Err(Error::Forbidden);
-					}
-					let text =
-						super::learning::offloaded_range(&mut lease, bank, &proof, &policy.bounds)
-							.await?;
-					let parts = match version {
-						Some(version) => version.parts(&text)?,
-						None => {
-							super::learning::offload_parts(&text, policy.bounds.max_input_bytes)
+				let text = claimed
+					.with_read(outside, async |lease| {
+						let record: aidash_domain::Run = crate::database::query_as(
+							&Query::select()
+								.column(ColumnRef::Asterisk)
+								.from(Alias::new("task_executions"))
+								.and_where(Expr::col("id").eq(Expr::value(*run)))
+								.to_string(PostgresQueryBuilder),
+						)
+						.fetch_one(&mut **lease.tx())
+						.await?;
+						if offloads::eligible(lease, &record, *from, *through).await?
+							!= [*from..=*through]
+						{
+							return Err(Error::Forbidden);
 						}
-					};
-					parts
-						.get(*part)
-						.map(|value| (*value).to_owned())
-						.ok_or_else(|| Error::Conflict("offloaded range part changed".into()))
-				}
-				.await;
-				let text = lease.finish(loaded).await?;
+						let text =
+							super::learning::offloaded_range(lease, bank, &proof, &policy.bounds)
+								.await?;
+						let parts = match version {
+							Some(version) => version.parts(&text)?,
+							None => {
+								super::learning::offload_parts(&text, policy.bounds.max_input_bytes)
+							}
+						};
+						parts
+							.get(*part)
+							.map(|value| (*value).to_owned())
+							.ok_or_else(|| Error::Conflict("offloaded range part changed".into()))
+					})
+					.await?;
 				dropped = engine
 					.learn(
 						outside,
@@ -1198,9 +1267,8 @@ async fn execute(
 				if !policy.learn_from_runs {
 					return Err(Error::Forbidden);
 				}
-				let proof = {
-					let mut lease = claimed.read().await?;
-					let loaded = async {
+				let proof = claimed
+					.with_read(outside, async |lease| {
 						let record: aidash_domain::Run = crate::database::query_as(
 							&Query::select()
 								.column(ColumnRef::Asterisk)
@@ -1229,13 +1297,10 @@ async fn execute(
 							),
 						};
 						let (text, evidence) =
-							super::learning::input(&mut lease, bank, &proof, &policy.bounds)
-								.await?;
+							super::learning::input(lease, bank, &proof, &policy.bounds).await?;
 						Ok((proof, text, evidence))
-					}
-					.await;
-					lease.finish(loaded).await?
-				};
+					})
+					.await?;
 				dropped = engine
 					.learn(outside, &mut phases, bank, &proof.0, &proof.1, &proof.2)
 					.await?
@@ -1255,9 +1320,11 @@ async fn execute(
 				)
 				.await?;
 				phases.reopened = true;
-				let mut lease = claimed.write().await?;
-				let discarded = super::closing_prefixes::discard(&mut **lease.tx(), *run).await;
-				lease.finish(discarded).await?;
+				claimed
+					.with_write(outside, async |lease| {
+						super::closing_prefixes::discard(&mut **lease.tx(), *run).await
+					})
+					.await?;
 			}
 			Input::VersionedSource {
 				source,
@@ -1271,18 +1338,18 @@ async fn execute(
 				{
 					return Err(Error::Forbidden);
 				}
-				let text = {
-					let mut lease = claimed.read().await?;
-					let loaded = super::learning::versioned_text(
-						prepared,
-						&mut lease,
-						bank,
-						source,
-						MAX_VERSIONED_SOURCE_BYTES,
-					)
-					.await;
-					lease.finish(loaded).await?
-				};
+				let text = claimed
+					.with_read(outside, async |lease| {
+						super::learning::versioned_text(
+							prepared,
+							lease,
+							bank,
+							source,
+							MAX_VERSIONED_SOURCE_BYTES,
+						)
+						.await
+					})
+					.await?;
 				let text = text.as_deref().filter(|text| !text.trim().is_empty());
 				match (text, partition) {
 					(Some(text), Some(partition)) => {
@@ -1311,10 +1378,9 @@ async fn execute(
 				else {
 					return Err(Error::Invalid("observation source".into()));
 				};
-				let (source_unit, snapshot) = {
-					let mut lease = claimed.read().await?;
-					let loaded = async {
-						let source_unit = units::load(&mut lease, *source_id, false)
+				let (source_unit, snapshot) = claimed
+					.with_read(outside, async |lease| {
+						let source_unit = units::load(lease, *source_id, false)
 							.await?
 							.ok_or(Error::Forbidden)?;
 						if source_unit.bank != *bank
@@ -1325,17 +1391,15 @@ async fn execute(
 							return Err(Error::Conflict("observation source changed".into()));
 						}
 						let snapshot = repository::list(
-							&mut lease,
+							lease,
 							bank,
 							policy.bounds.max_units,
 							policy.bounds.max_graph_visits,
 						)
 						.await?;
 						Ok((source_unit, snapshot))
-					}
-					.await;
-					lease.finish(loaded).await?
-				};
+					})
+					.await?;
 				let consolidated = engine
 					.consolidate(outside, &mut phases, &source_unit, &snapshot)
 					.await?;
@@ -1350,11 +1414,10 @@ async fn execute(
 				// Another bounded job already consolidated this exact source
 				// group. A crash/replay or duplicate trigger cannot synthesize
 				// it again, and a deleted Observation is not paid for.
-				let already_done = {
-					let mut lease = claimed.write().await?;
-					let checked = async {
+				let already_done = claimed
+					.with_write(outside, async |lease| {
 						if observation_change(
-							&mut lease,
+							lease,
 							bank,
 							&policy.bounds,
 							target,
@@ -1365,17 +1428,15 @@ async fn execute(
 						.is_none()
 						{
 							consolidation::retire(
-								&mut lease, bank, provider, &policy, id, target, sources,
+								lease, bank, provider, &policy, id, target, sources,
 							)
 							.await?;
 							Ok(true)
 						} else {
 							Ok(false)
 						}
-					}
-					.await;
-					lease.finish(checked).await?
-				};
+					})
+					.await?;
 				phases.reopened = true;
 				if already_done {
 					return Ok(dropped);
@@ -1385,36 +1446,35 @@ async fn execute(
 					.await?;
 				// Decide again: another job may have written this Observation
 				// while this one waited for the model.
-				let mut lease = claimed.write().await?;
-				let committed = async {
-					if let Some(change) = observation_change(
-						&mut lease,
-						bank,
-						&policy.bounds,
-						target,
-						sources,
-						content,
-					)
-					.await?
-					{
-						repository::mutate_origin(
-							&mut lease,
-							&Mutation {
-								operation_id: operation,
-								provider: provider.clone(),
-								bank: bank.clone(),
-								changes: vec![change],
-							},
+				claimed
+					.with_write(outside, async |lease| {
+						if let Some(change) = observation_change(
+							lease,
+							bank,
 							&policy.bounds,
-							models.run,
+							target,
+							sources,
+							content,
 						)
-						.await?;
-					}
-					consolidation::retire(&mut lease, bank, provider, &policy, id, target, sources)
-						.await
-				}
-				.await;
-				lease.finish(committed).await?;
+						.await?
+						{
+							repository::mutate_origin(
+								lease,
+								&Mutation {
+									operation_id: operation,
+									provider: provider.clone(),
+									bank: bank.clone(),
+									changes: vec![change],
+								},
+								&policy.bounds,
+								models.run,
+							)
+							.await?;
+						}
+						consolidation::retire(lease, bank, provider, &policy, id, target, sources)
+							.await
+					})
+					.await?;
 			}
 			Input::MentalModel {
 				target,
@@ -1425,10 +1485,9 @@ async fn execute(
 				if !policy.refresh_mental_models {
 					return Err(Error::Forbidden);
 				}
-				let (target_unit, current) = {
-					let mut lease = claimed.read().await?;
-					let loaded = async {
-						let target_unit = units::load(&mut lease, *target, false)
+				let (target_unit, current) = claimed
+					.with_read(outside, async |lease| {
+						let target_unit = units::load(lease, *target, false)
 							.await?
 							.ok_or(Error::Forbidden)?;
 						if target_unit.bank != *bank
@@ -1447,7 +1506,7 @@ async fn execute(
 							let Evidence::Unit { id, revision, .. } = source else {
 								return Err(Error::Invalid("recurring question source".into()));
 							};
-							let unit = units::load(&mut lease, *id, false)
+							let unit = units::load(lease, *id, false)
 								.await?
 								.ok_or(Error::Forbidden)?;
 							if unit.bank != *bank || unit.revision != *revision {
@@ -1456,10 +1515,8 @@ async fn execute(
 							current.push(unit);
 						}
 						Ok((target_unit, current))
-					}
-					.await;
-					lease.finish(loaded).await?
-				};
+					})
+					.await?;
 				engine
 					.maintain(
 						outside,
@@ -1497,32 +1554,31 @@ async fn execute(
 		Err(error) => return Err(error),
 	};
 	// Claim outcome and publication commit together; a crash after commit is idempotent.
-	let mut lease = claimed.write().await?;
-	let completed = async {
-		let rows = native::query(
-			&Query::update()
-				.table(Alias::new("memory_engine_jobs"))
-				.value(Alias::new("state"), "complete")
-				.value(Alias::new("last_error"), None::<String>)
-				.value(Alias::new("last_error_detail"), None::<String>)
-				.value(
-					Alias::new("dropped_facts"),
-					i32::try_from(dropped).unwrap_or(i32::MAX),
-				)
-				.value(Alias::new("updated_at"), Utc::now())
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.and_where(Expr::col("claim").eq(Expr::value(claim)))
-				.and_where(Expr::col("state").eq("running"))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut **lease.tx())
-		.await?
-		.rows_affected();
-		if rows != 1 {
-			return Err(Error::Conflict("engine claim was replaced".into()));
-		}
-		Ok(())
-	}
-	.await;
-	lease.finish(completed).await
+	claimed
+		.with_write(outside, async |lease| {
+			let rows = native::query(
+				&Query::update()
+					.table(Alias::new("memory_engine_jobs"))
+					.value(Alias::new("state"), "complete")
+					.value(Alias::new("last_error"), None::<String>)
+					.value(Alias::new("last_error_detail"), None::<String>)
+					.value(
+						Alias::new("dropped_facts"),
+						i32::try_from(dropped).unwrap_or(i32::MAX),
+					)
+					.value(Alias::new("updated_at"), Utc::now())
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.and_where(Expr::col("claim").eq(Expr::value(claim)))
+					.and_where(Expr::col("state").eq("running"))
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut **lease.tx())
+			.await?
+			.rows_affected();
+			if rows != 1 {
+				return Err(Error::Conflict("engine claim was replaced".into()));
+			}
+			Ok(())
+		})
+		.await
 }

@@ -22,6 +22,7 @@ pub(crate) async fn provenance(
 	.map_err(Into::into)
 }
 pub(crate) async fn run_receipt(
+	outside: &mut aidash_application::OutsideTx,
 	f: Federation,
 	actor: Actor,
 	id: Uuid,
@@ -29,18 +30,19 @@ pub(crate) async fn run_receipt(
 	let Actor::Subject(identity) = actor else {
 		return Err(Error::Forbidden);
 	};
-	let mut access = Access::begin(&f.store, &identity).await?;
-	let result = aidash_application::semantic::remote_status::run_receipt(
-		&mut crate::bootstrap::semantic_status_scope(
-			Some(&f.store),
-			&mut access,
-			f.config.deployment.as_str(),
-		),
-		id,
-	)
-	.await
-	.map_err(Into::into);
-	let result = access.finish(result).await;
+	let result = Access::scoped(outside, &f.store, &identity, async |access| {
+		aidash_application::semantic::remote_status::run_receipt(
+			&mut crate::bootstrap::semantic_status_scope(
+				Some(&f.store),
+				access,
+				f.config.deployment.as_str(),
+			),
+			id,
+		)
+		.await
+		.map_err(crate::Error::from)
+	})
+	.await;
 	if matches!(&result, Err(Error::Forbidden | Error::RemoteSemantic(_))) {
 		// A denied reader cannot erase another subject's valid cache. Recheck the
 		// original worker authority after releasing the reader's transaction.

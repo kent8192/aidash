@@ -196,9 +196,14 @@ async fn bound_run(store: &Store, bank: &Bank, provider: &str, read: Option<Uuid
 }
 
 async fn cause(store: &Store, actor: &Actor, thread: Uuid, run: Uuid) -> Option<Failure> {
-	let mut lease = Lease::begin(store, actor, thread).await.unwrap();
-	let result = invalidity(&mut lease, run).await;
-	lease.finish(result).await.unwrap()
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		Lease::scoped(outside, store, actor, thread, async |lease| {
+			invalidity(lease, run).await
+		})
+		.await
+	}))
+	.await
+	.unwrap()
 }
 
 #[rstest]
@@ -228,27 +233,30 @@ async fn exact_run_filter_checks_only_the_selected_source_association(
 	.await
 	.unwrap();
 
-	let mut lease = Lease::begin(&store, &actor, thread).await.unwrap();
-	let matched = has_associated_run(
-		&mut lease,
-		thread,
-		message,
-		1,
-		RunAssociation::Exact(selected),
-	)
-	.await;
-	assert!(lease.finish(matched).await.unwrap());
-
-	let mut lease = Lease::begin(&store, &actor, thread).await.unwrap();
-	let absent = has_associated_run(
-		&mut lease,
-		thread,
-		message,
-		1,
-		RunAssociation::Exact(unassociated),
-	)
-	.await;
-	assert!(!lease.finish(absent).await.unwrap());
+	let (matched, absent) =
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			let matched = Lease::scoped(outside, &store, &actor, thread, async |lease| {
+				has_associated_run(lease, thread, message, 1, RunAssociation::Exact(selected)).await
+			})
+			.await
+			.unwrap();
+			let absent = Lease::scoped(outside, &store, &actor, thread, async |lease| {
+				has_associated_run(
+					lease,
+					thread,
+					message,
+					1,
+					RunAssociation::Exact(unassociated),
+				)
+				.await
+			})
+			.await
+			.unwrap();
+			(matched, absent)
+		}))
+		.await;
+	assert!(matched);
+	assert!(!absent);
 }
 
 /// #852 decision 8: Built-in Memory evicts, corrects, deletes and reconciles its
@@ -284,17 +292,22 @@ async fn builtin_memory_read_journal_fails_only_on_lost_authority(
 		evidence: vec![journal_range(&store, provenance).await],
 		..content("Rotate the signing key every quarter.")
 	};
-	memory::mutate(
-		&store,
-		&administrator(&store).await,
-		mutation(
-			&bank,
-			Change::Add {
-				id,
-				content: original.clone(),
-			},
-		),
-	)
+	let admin = administrator(&store).await;
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		memory::mutate(
+			outside,
+			&store,
+			&admin,
+			mutation(
+				&bank,
+				Change::Add {
+					id,
+					content: original.clone(),
+				},
+			),
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let (run, actor) = reader(
@@ -337,9 +350,12 @@ async fn builtin_memory_read_journal_fails_only_on_lost_authority(
 		_ => unreachable!(),
 	};
 	if let Some(change) = change_unit {
-		memory::mutate(&store, &administrator(&store).await, change)
-			.await
-			.unwrap();
+		let admin = administrator(&store).await;
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			memory::mutate(outside, &store, &admin, change).await
+		}))
+		.await
+		.unwrap();
 	}
 	if change == "lost_read_authority" {
 		Authorization {
@@ -405,21 +421,32 @@ async fn walk_cause(
 	thread: Uuid,
 	run: Uuid,
 ) -> (Option<Failure>, Option<MemoryCause>) {
-	let mut lease = Lease::begin(store, actor, thread).await.unwrap();
-	let result = walk_invalidity(&mut lease, run).await;
-	let cause = lease.access().and_then(|access| access.memory_cause);
-	(lease.finish(result).await.unwrap(), cause)
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		Lease::scoped(outside, store, actor, thread, async |lease| {
+			let result = walk_invalidity(lease, run).await?;
+			let cause = lease.access().and_then(|access| access.memory_cause);
+			Ok((result, cause))
+		})
+		.await
+	}))
+	.await
+	.unwrap()
 }
 
 async fn participant(store: &Store, thread: Uuid) -> Bank {
-	memory::create_participant(
-		store,
-		&administrator(store).await,
-		thread,
-		memory::CreateParticipant {
-			agent: reference("a"),
-		},
-	)
+	let admin = administrator(store).await;
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		memory::create_participant(
+			outside,
+			store,
+			&admin,
+			thread,
+			memory::CreateParticipant {
+				agent: reference("a"),
+			},
+		)
+		.await
+	}))
 	.await
 	.unwrap()
 	.bank
@@ -572,30 +599,40 @@ async fn a_consumer_judges_a_recalled_fact_by_its_sources(
 	let (member, actor) = if matches!(source, FactSource::Journal) {
 		// Older read journals stored only the Unit ID and revision.
 		let id = Uuid::now_v7();
-		memory::mutate(
-			&store,
-			&administrator(&store).await,
-			mutation(
-				&source_bank,
-				Change::Add {
-					id,
-					content: Content {
-						evidence: vec![evidence.clone()],
-						..content("Rotate the signing key every quarter.")
+		let admin = administrator(&store).await;
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			memory::mutate(
+				outside,
+				&store,
+				&admin,
+				mutation(
+					&source_bank,
+					Change::Add {
+						id,
+						content: Content {
+							evidence: vec![evidence.clone()],
+							..content("Rotate the signing key every quarter.")
+						},
 					},
-				},
-			),
-		)
+				),
+			)
+			.await
+		}))
 		.await
 		.unwrap();
 		reader(&store, &own_bank, id, provider).await
 	} else {
 		let actor = subject(&store).await;
 		let member = bound_run(&store, &own_bank, provider, None).await;
-		let mut lease = Lease::begin(&store, &actor, thread).await.unwrap();
-		let fact = restore_fact(&mut lease, &source_bank, vec![evidence.clone()]).await;
-		let result = record(&mut lease, member, &[fact]).await;
-		lease.finish(result).await.unwrap();
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			Lease::scoped(outside, &store, &actor, thread, async |lease| {
+				let fact = restore_fact(lease, &source_bank, vec![evidence.clone()]).await;
+				record(lease, member, &[fact]).await
+			})
+			.await
+		}))
+		.await
+		.unwrap();
 		(member, actor)
 	};
 	if !same_thread {
@@ -751,44 +788,50 @@ async fn a_consumer_judges_a_recalled_fact_by_its_sources(
 
 	let conductor = store.run(&tenancy, conductor).await.unwrap().metadata();
 	let task = store.task(&tenancy, conductor.task_id).await.unwrap();
-	let mut lease = Lease::begin(&store, &actor, thread).await.unwrap();
-	let access = lease.access().unwrap();
-	access.read_run = Some(conductor.id);
-	let result = crate::authorization::execution::conductor::require_handoff_reads(
-		access,
-		&conductor,
-		&reference("b"),
-		&node.to_string(),
-		&task,
-	)
-	.await;
-	if hidden == Hidden::SenderThread {
-		let Err(Error::Refused(message)) = result else {
-			panic!("expected sender Thread refusal, got {result:?}");
-		};
-		assert_eq!(
-			message,
-			"Cannot hand work to b@1.0.0: the recipient cannot read the sender's Thread."
-		);
-	} else if hidden != Hidden::Nothing {
-		let source = if redact_thread {
-			"another Thread".to_owned()
-		} else {
-			format!("Thread `{source_thread}`")
-		};
-		let Err(Error::Refused(message)) = result else {
-			panic!("expected handoff refusal, got {result:?}");
-		};
-		assert_eq!(
-			message,
-			format!(
-				"Cannot hand work to b@1.0.0: the recipient cannot read a Built-in Memory fact that member Run `{member}` recalled (its source: {source}). This recipient can never be handed work in this Run: choose a recipient that does not refuse, or finish and report."
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		Lease::scoped(outside, &store, &actor, thread, async |lease| {
+			let access = lease.access().unwrap();
+			access.read_run = Some(conductor.id);
+			let result = crate::authorization::execution::conductor::require_handoff_reads(
+				access,
+				&conductor,
+				&reference("b"),
+				&node.to_string(),
+				&task,
 			)
-		);
-	} else {
-		result.unwrap();
-	}
-	lease.finish(Ok(())).await.unwrap();
+			.await;
+			if hidden == Hidden::SenderThread {
+				let Err(Error::Refused(message)) = result else {
+					panic!("expected sender Thread refusal, got {result:?}");
+				};
+				assert_eq!(
+					message,
+					"Cannot hand work to b@1.0.0: the recipient cannot read the sender's Thread."
+				);
+			} else if hidden != Hidden::Nothing {
+				let source = if redact_thread {
+					"another Thread".to_owned()
+				} else {
+					format!("Thread `{source_thread}`")
+				};
+				let Err(Error::Refused(message)) = result else {
+					panic!("expected handoff refusal, got {result:?}");
+				};
+				assert_eq!(
+					message,
+					format!(
+						"Cannot hand work to b@1.0.0: the recipient cannot read a Built-in Memory fact that member Run `{member}` recalled (its source: {source}). This recipient can never be handed work in this Run: choose a recipient that does not refuse, or finish and report."
+					)
+				);
+			} else {
+				result.unwrap();
+			}
+			Ok(())
+		})
+		.await
+		.unwrap();
+	}))
+	.await;
 }
 
 #[rstest]
@@ -835,26 +878,35 @@ async fn run_effects_distinguish_exhausted_visits_from_incomplete_work(
 			.await
 			.unwrap();
 	}
-	let mut lease = Lease::begin(&store, &actor, thread).await.unwrap();
-	let evidence = Evidence::Run {
-		id: producer,
-		revision: run.revision,
-		digest: aidash_domain::semantic::indexing::content_digest(
-			&serde_json::to_string(&run).unwrap(),
-		),
-	};
-	let fact = restore_fact(&mut lease, &bank, vec![evidence]).await;
-	lease.finish(Ok(())).await.unwrap();
-	let member = bound_run(&store, &bank, &provider.id, Some(fact.id)).await;
-	let mut lease = Lease::begin(&store, &actor, thread).await.unwrap();
-	// A nested walk inherits the remaining visits, including one for the Unit.
-	lease.access().unwrap().memory_source_budget = Some(budget);
-	let result = walk_invalidity(&mut lease, member).await;
-	let cause = lease.access().unwrap().memory_cause;
-	assert_eq!(
-		lease.finish(result).await.unwrap(),
-		expected.map(|(failure, _)| failure)
-	);
+	let (fact, (failure, cause)) =
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			let fact = Lease::scoped(outside, &store, &actor, thread, async |lease| {
+				let evidence = Evidence::Run {
+					id: producer,
+					revision: run.revision,
+					digest: aidash_domain::semantic::indexing::content_digest(
+						&serde_json::to_string(&run).unwrap(),
+					),
+				};
+				Ok(restore_fact(lease, &bank, vec![evidence]).await)
+			})
+			.await
+			.unwrap();
+			let member = bound_run(&store, &bank, &provider.id, Some(fact.id)).await;
+			let outcome = Lease::scoped(outside, &store, &actor, thread, async |lease| {
+				// A nested walk inherits the remaining visits, including one for the Unit.
+				lease.access().unwrap().memory_source_budget = Some(budget);
+				let result = walk_invalidity(lease, member).await?;
+				let cause = lease.access().unwrap().memory_cause;
+				Ok((result, cause))
+			})
+			.await
+			.unwrap();
+			(fact, outcome)
+		}))
+		.await;
+	let _ = fact;
+	assert_eq!(failure, expected.map(|(failure, _)| failure));
 	assert_eq!(cause, expected.map(|(_, cause)| cause));
 }
 
@@ -871,21 +923,28 @@ async fn recorded_file_and_unsourced_support_still_require_the_bank_thread(
 	let provider = builtin_memory();
 	let mixed_run = bound_run(&store, &bank, &provider.id, None).await;
 	let file_run = bound_run(&store, &bank, &provider.id, None).await;
-	let mut lease = Lease::begin(&store, &actor, thread).await.unwrap();
-	let file = Evidence::DriveFile {
-		file: crate::apps::drives::repository::publish_test_file(lease.access().unwrap()).await,
-	};
-	let support = restore_fact(&mut lease, &bank, vec![]).await;
-	let mixed = restore_fact(&mut lease, &bank, vec![file.clone(), support.evidence()]).await;
-	let file_only = restore_fact(&mut lease, &bank, vec![file.clone()]).await;
-	for (run, fact, unsourced) in [(mixed_run, mixed, true), (file_run, file_only, false)] {
-		record(&mut lease, run, &[fact]).await.unwrap();
-		let rows = read_page(&mut lease, run, None, 1).await.unwrap();
-		let snapshot: ReadSources = rows[0].try_get("source_references").unwrap();
-		assert_eq!(snapshot.evidence, std::slice::from_ref(&file));
-		assert_eq!(snapshot.unsourced_support, Some(unsourced));
-	}
-	lease.finish(Ok(())).await.unwrap();
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		Lease::scoped(outside, &store, &actor, thread, async |lease| {
+			let file = Evidence::DriveFile {
+				file: crate::apps::drives::repository::publish_test_file(lease.access().unwrap())
+					.await,
+			};
+			let support = restore_fact(lease, &bank, vec![]).await;
+			let mixed = restore_fact(lease, &bank, vec![file.clone(), support.evidence()]).await;
+			let file_only = restore_fact(lease, &bank, vec![file.clone()]).await;
+			for (run, fact, unsourced) in [(mixed_run, mixed, true), (file_run, file_only, false)] {
+				record(lease, run, &[fact]).await.unwrap();
+				let rows = read_page(lease, run, None, 1).await.unwrap();
+				let snapshot: ReadSources = rows[0].try_get("source_references").unwrap();
+				assert_eq!(snapshot.evidence, std::slice::from_ref(&file));
+				assert_eq!(snapshot.unsourced_support, Some(unsourced));
+			}
+			Ok(())
+		})
+		.await
+		.unwrap();
+	}))
+	.await;
 	assert_eq!(
 		walk_cause(&store, &actor, thread, mixed_run).await,
 		(None, None)

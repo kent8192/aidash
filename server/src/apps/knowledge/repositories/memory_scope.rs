@@ -29,11 +29,53 @@ pub(crate) struct Scope<'a, 'scope> {
 
 /// Opens a fresh short-lived [`Lease`] for each Memory Read or Write phase so
 /// no database transaction spans a provider call (ADR 0234).
-#[async_trait]
 pub(crate) trait PhaseLease: Send + Sync {
-	async fn open(&self, writes: bool) -> Result<Lease<'static>>;
+	fn with_lease<'o>(
+		&'o self,
+		outside: &'o mut aidash_application::OutsideTx,
+		writes: bool,
+		work: Box<
+			dyn for<'l, 'a> FnOnce(
+					&'l mut Lease<'a>,
+					aidash_application::outside_tx::Within<'l, 'o>,
+				) -> futures_util::future::BoxFuture<'l, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>>;
 	/// Collect any unconfirmed Peer notices observed before finishing a lease.
 	fn drain(&self, _lease: &mut Lease<'_>) {}
+}
+
+pub(crate) async fn with_phase<'o, T: Send + 'static>(
+	open: &'o dyn PhaseLease,
+	outside: &'o mut aidash_application::OutsideTx,
+	writes: bool,
+	work: impl for<'l, 'a> FnOnce(
+		&'l mut Lease<'a>,
+		aidash_application::outside_tx::Within<'l, 'o>,
+	) -> futures_util::future::BoxFuture<'l, Result<T>>
+	+ Send
+	+ 'o,
+) -> Result<T> {
+	let slot = std::sync::Arc::new(std::sync::Mutex::new(None::<T>));
+	let slot_for_work = std::sync::Arc::clone(&slot);
+	open.with_lease(
+		outside,
+		writes,
+		Box::new(move |lease, within| {
+			Box::pin(async move {
+				let value = work(lease, within).await?;
+				*slot_for_work.lock().expect("phase lease slot") = Some(value);
+				Ok(())
+			})
+		}),
+	)
+	.await?;
+	slot.lock()
+		.expect("phase lease slot")
+		.take()
+		.ok_or_else(|| Error::Internal("phase lease lost its value".into()))
 }
 
 /// [`MemoryPhases`] backed by fresh PostgreSQL transactions opened per phase.
@@ -58,22 +100,45 @@ impl NativePhases<'_> {
 		> + Send,
 	) -> aidash_application::Result<T> {
 		outside.assert_current_task("NativePhases::run_phase");
-		let mut lease = self.open.open(writes).await?;
-		let mut scope = Scope {
-			store: self.store,
-			lease: &mut lease,
-			models: self.models,
-			delivered: self.delivered,
-			start_keyword_scores: self.start_keyword_scores.as_deref_mut(),
-			reopened: self.reopened,
-		};
-		let result = work(&mut scope).await;
+		let slot = std::sync::Arc::new(std::sync::Mutex::new(None::<T>));
+		let slot_for_work = std::sync::Arc::clone(&slot);
+		let store = self.store;
+		let models = self.models;
+		let open = self.open;
+		let delivered = &mut *self.delivered;
+		let start_keyword_scores = self.start_keyword_scores.as_deref_mut();
+		let reopened = self.reopened;
+		let result = open
+			.with_lease(
+				outside,
+				writes,
+				Box::new(move |lease, _within| {
+					Box::pin(async move {
+						let mut scope = Scope {
+							store,
+							lease,
+							models,
+							delivered,
+							start_keyword_scores,
+							reopened,
+						};
+						let value = work(&mut scope).await;
+						open.drain(lease);
+						let value = value.map_err(Error::from)?;
+						*slot_for_work.lock().expect("native phase slot") = Some(value);
+						Ok(())
+					})
+				}),
+			)
+			.await;
 		self.reopened = true;
-		self.open.drain(&mut lease);
-		lease
-			.finish(result.map_err(Error::from))
-			.await
-			.map_err(Into::into)
+		result.map_err(aidash_application::Error::from)?;
+		slot.lock()
+			.expect("native phase slot")
+			.take()
+			.ok_or_else(|| {
+				aidash_application::Error::Internal("native phase lost its value".into())
+			})
 	}
 }
 

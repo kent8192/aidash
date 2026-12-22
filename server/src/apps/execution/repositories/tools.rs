@@ -639,12 +639,31 @@ impl ToolOperations for Operations {
 				.await
 				.map_err(Into::into)
 		} else if ctx.home.local() {
-			let mut lease = crate::semantic::service::Lease::within(&ctx.store, &ctx.scope).await?;
-			let result = crate::semantic::native_memory::run_mutate(
-				&ctx.store, &mut lease, &ctx.run, key, changes,
-			)
-			.await;
-			lease.finish(result).await.map_err(Into::into)
+			let store = ctx.store.clone();
+			let scope = ctx.scope.clone();
+			let run = ctx.run.clone();
+			let key = key.to_owned();
+			let changes = changes.to_vec();
+			let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move {
+					crate::semantic::service::Lease::scoped_within(
+						outside,
+						&store,
+						&scope,
+						async |lease| {
+							crate::semantic::native_memory::run_mutate(
+								&store, lease, &run, &key, &changes,
+							)
+							.await
+						},
+					)
+					.await
+				})
+			})
+			.await
+			.map_err(|error| aidash_application::Error::Conflict(error.to_string()))?;
+			output.apply_refusal_note();
+			output.value.map_err(Into::into)
 		} else {
 			Err(aidash_application::Error::Forbidden)
 		}
@@ -673,8 +692,13 @@ impl ToolOperations for Operations {
 			aidash_domain::unconfirmed::attach(&mut result, left_out);
 			return Ok(result);
 		}
-		let lease = crate::semantic::service::Lease::within(&ctx.store, &ctx.scope).await?;
-		let saved = crate::semantic::native_memory::SavedLease::from_lease(lease).await?;
+		let saved = crate::semantic::service::Lease::scoped_within(
+			outside,
+			&ctx.store,
+			&ctx.scope,
+			async |lease| crate::semantic::native_memory::SavedLease::from_scoped(lease),
+		)
+		.await?;
 		let outcome = crate::semantic::native_memory::run_recall(
 			&ctx.store,
 			outside,

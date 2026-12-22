@@ -226,6 +226,57 @@ impl Pool {
 			Some(scope.clone()),
 		))
 	}
+	/// Capability-bound version of [`Self::scoped`] for callers whose future
+	/// must be `Send` across a higher-ranked callback borrowing outer state.
+	pub fn scoped_boxed<'o, T: Send + 'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		scope: &TenancyScope,
+		work: impl for<'t> FnOnce(
+			&'t mut Transaction,
+			aidash_application::outside_tx::Within<'t, 'o>,
+		) -> futures_util::future::BoxFuture<'t, Result<T>>
+		+ Send
+		+ 'o,
+	) -> futures_util::future::BoxFuture<'o, Result<T>> {
+		let scope = scope.clone();
+		let operation: futures_util::future::BoxFuture<'o, (Result<T>, bool)> =
+			Box::pin(async move {
+				self.operation(&scope, || async {
+					let mut tx = match self.begin(&scope).await {
+						Ok(tx) => tx,
+						Err(error) => {
+							let disposed = !is_unconfirmed_disposal(&error);
+							return (Err(error), disposed);
+						}
+					};
+					let value = match borrowed(work(&mut tx, std::marker::PhantomData)).await {
+						Ok(value) => value,
+						Err(cause) => {
+							let disposed = match tx.rollback().await {
+								Ok(()) => true,
+								Err(error) => {
+									tracing::warn!(%error, "rolling back a failed operation failed");
+									false
+								}
+							};
+							return (Err(cause), disposed);
+						}
+					};
+					match tx.commit().await {
+						Ok(()) => (Ok(value), true),
+						Err(error) => {
+							let disposed = !is_unconfirmed_disposal(&error);
+							(Err(error), disposed)
+						}
+					}
+				})
+				.await
+			});
+		Box::pin(async move {
+			with_disposal_fence(outside, "Pool::scoped_boxed", async move || operation.await).await
+		})
+	}
 	/// Capability-bound version of [`Self::scoped`] for ADR 0234 callers.
 	pub async fn scoped_with<T>(
 		&self,

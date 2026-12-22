@@ -73,10 +73,14 @@ async fn builtin_only_banks_do_not_prevent_initializing_a_recovery_ledger(
 	.await
 	.unwrap();
 	let directory = tempfile::tempdir().unwrap();
-	aidash_server::semantic::services::memory_recovery::initialize(
-		&without_ledger,
-		directory.path().to_owned(),
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::semantic::services::memory_recovery::initialize(
+			outside,
+			&without_ledger,
+			directory.path().to_owned(),
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 }

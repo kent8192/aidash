@@ -1642,9 +1642,11 @@ async fn an_archived_card_refuses_a_message_before_the_judge(
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
-	aidash_server::apps::workspaces::services::thread_retention::sweep(store)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::apps::workspaces::services::thread_retention::sweep(outside, store).await
+	}))
+	.await
+	.unwrap();
 	assert_eq!(scenario.card().await["can_write"], false);
 	let before = scenario.requests.lock().unwrap().len();
 	let (status, msg) = common::post(
@@ -4781,9 +4783,15 @@ async fn a_nested_thread_dropped_by_an_update_becomes_read_only(
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
-	aidash_server::apps::workspaces::services::thread_retention::sweep(&scenario.runtime.store)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::apps::workspaces::services::thread_retention::sweep(
+			outside,
+			&scenario.runtime.store,
+		)
 		.await
-		.unwrap();
+	}))
+	.await
+	.unwrap();
 	let mut tx = scenario
 		.runtime
 		.store

@@ -129,9 +129,14 @@ impl Origin {
 			thread,
 			participant: None,
 		};
-		let mut lease = Lease::begin(&store, &actor, thread).await.unwrap();
-		let admitted = bank_id(&mut lease, &bank, true).await;
-		assert!(lease.finish(admitted).await.unwrap().is_some());
+		let admitted = crate::database::run_owner(crate::database::run_root(async |outside| {
+			Lease::scoped(outside, &store, &actor, thread, async |lease| {
+				bank_id(lease, &bank, true).await
+			})
+			.await
+		}))
+		.await;
+		assert!(admitted.unwrap().is_some());
 		let run = completed_run(&store, &bank).await;
 		let origin = Self {
 			store,
@@ -178,76 +183,86 @@ impl Origin {
 
 	/// Prepare under a lease of `store` and close it again.
 	async fn prepare(&self, store: &Store, preparation: Preparation) -> PreparedModels {
-		let mut lease = Lease::begin(store, &self.actor, self.bank.thread)
-			.await
-			.unwrap();
 		let provider = builtin_memory();
 		let bank = self.bank.clone();
 		let operation = Uuid::now_v7();
 		let digest = operation.to_string();
-		let prepared = match preparation {
-			Preparation::Managed => {
-				let model = definition(&mut lease, TENANT, &reference("m"), "model")
-					.await
-					.unwrap();
-				let duty = Uuid::now_v7();
-				let authorized = AuthorizedDuty {
-					external_scopes: vec![],
-					pin: DutyPin {
-						duty,
-						revision: 1,
-						stage: LearningStage::Consolidation,
-					},
-					payer: Payer::DeploymentHosted,
-					model,
-					charge: Charge {
-						tenant: TENANT.into(),
-						node: TENANT.into(),
-						root_subject: self.identity.subject.clone(),
-						duty,
-					},
-				};
-				Models::resolve_managed(
-					store,
-					&mut lease,
-					provider,
-					bank,
-					policy(),
-					operation,
-					digest,
-					authorized,
-				)
-				.await
-			}
-			Preparation::Run => {
-				Models::resolve(
-					store,
-					&mut lease,
-					provider,
-					bank,
-					policy(),
-					operation,
-					digest,
-					Some(self.run),
-				)
-				.await
-			}
-			Preparation::Index => {
-				Models::resolve_index_origin(
-					store,
-					&mut lease,
-					provider,
-					bank,
-					policy(),
-					operation,
-					digest,
-					&[self.run],
-				)
-				.await
-			}
-		};
-		assert_eq!(open(), 1, "only the caller's lease stays open");
-		let prepared = lease.finish(prepared).await.unwrap();
+		let prepared = crate::database::run_owner(crate::database::run_root(async |outside| {
+			Lease::scoped(
+				outside,
+				store,
+				&self.actor,
+				self.bank.thread,
+				async |lease| {
+					let prepared = match preparation {
+						Preparation::Managed => {
+							let model = definition(lease, TENANT, &reference("m"), "model")
+								.await
+								.unwrap();
+							let duty = Uuid::now_v7();
+							let authorized = AuthorizedDuty {
+								external_scopes: vec![],
+								pin: DutyPin {
+									duty,
+									revision: 1,
+									stage: LearningStage::Consolidation,
+								},
+								payer: Payer::DeploymentHosted,
+								model,
+								charge: Charge {
+									tenant: TENANT.into(),
+									node: TENANT.into(),
+									root_subject: self.identity.subject.clone(),
+									duty,
+								},
+							};
+							Models::resolve_managed(
+								store,
+								lease,
+								provider,
+								bank,
+								policy(),
+								operation,
+								digest,
+								authorized,
+							)
+							.await
+						}
+						Preparation::Run => {
+							Models::resolve(
+								store,
+								lease,
+								provider,
+								bank,
+								policy(),
+								operation,
+								digest,
+								Some(self.run),
+							)
+							.await
+						}
+						Preparation::Index => {
+							Models::resolve_index_origin(
+								store,
+								lease,
+								provider,
+								bank,
+								policy(),
+								operation,
+								digest,
+								&[self.run],
+							)
+							.await
+						}
+					};
+					assert_eq!(open(), 1, "only the caller's lease stays open");
+					prepared
+				},
+			)
+			.await
+		}))
+		.await
+		.unwrap();
 		assert_eq!(open(), 0);
 		prepared
 	}
@@ -544,27 +559,33 @@ async fn a_switch_refuses_a_stopped_origin_before_an_attempt_or_a_saved_vector(
 	let server = test_server_guard(router).await;
 	let (store, _, thread) = setup_endpoint(&database, bounds, &format!("{}/v1", server.url)).await;
 	let origin = Origin::new(store, thread).await;
-	service::put(
-		&origin.store,
-		&origin.actor,
-		thread,
-		semantic::PutEntry {
-			key: "handbook".into(),
-			expected_revision: 0,
-			source: Source::Memory {
-				text: "Annual leave".into(),
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		service::put(
+			outside,
+			&origin.store,
+			&origin.actor,
+			thread,
+			semantic::PutEntry {
+				key: "handbook".into(),
+				expected_revision: 0,
+				source: Source::Memory {
+					text: "Annual leave".into(),
+				},
+				agent: None,
+				metadata: json!({}),
 			},
-			agent: None,
-			metadata: json!({}),
-		},
-	)
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	semantic::worker::sweep(&origin.store).await.unwrap();
-	let entry = service::entries(&origin.store, &origin.actor, thread)
-		.await
-		.unwrap()
-		.remove(0);
+	let entry = crate::database::run_owner(crate::database::run_root(async |outside| {
+		service::entries(outside, &origin.store, &origin.actor, thread).await
+	}))
+	.await
+	.unwrap()
+	.remove(0);
 	assert_eq!(entry.state, "READY");
 	assert_eq!(calls.swap(0, Ordering::SeqCst), 1);
 

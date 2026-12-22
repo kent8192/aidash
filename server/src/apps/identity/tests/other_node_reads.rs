@@ -278,13 +278,12 @@ async fn world(provider: Provider) -> World {
 		.authenticate(&common::tenant_token(&f.store, "acme").await)
 		.await
 		.unwrap();
-		let configured = aidash_server::semantic::service::configure(
+		let configured = aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| aidash_server::semantic::service::configure(outside,
 			&f.store,
 			&actor,
 			thread,
 			serde_json::from_value(json!({"expected_revision":0,"spec":{"embedding":embedding,"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":true,"max_sources":100,"max_results":10,"max_result_tokens":4096,"max_input_bytes":32768}})).unwrap(),
-		)
-		.await;
+		).await)).await;
 		assert!(configured.is_ok(), "{configured:?}");
 	}
 	// The second Node comes from the real route, as a Tenant Administrator uses it.

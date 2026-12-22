@@ -101,7 +101,13 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 		if !receiver {
 			return Err(Error::Forbidden);
 		}
-		journal::prepare(repository.journal(), &operation, &description.semantic).await?;
+		journal::prepare(
+			repository.journal(),
+			outside,
+			&operation,
+			&description.semantic,
+		)
+		.await?;
 		let agent = AgentConfig::from_snapshot(&description.inspection.binding_snapshot)?;
 		// Read the corpus before the candidates: a change in between leaves an
 		// older digest on the operation, so reuse fails closed into a new
@@ -134,14 +140,14 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 			} else {
 				ordinary_digest
 			};
-		let claim = journal::claim(repository.journal(), operation.id).await?;
+		let claim = journal::claim(repository.journal(), outside, operation.id).await?;
 		let attempt = match claim {
 			Claim::Ready(receipt) if receipt.candidate_digest == candidate_digest => {
 				return Ok(Phase1::Done(*receipt));
 			}
 			Claim::Ready(_) => {
 				repository.journal().expire_cached(operation.id).await?;
-				match journal::claim(repository.journal(), operation.id).await? {
+				match journal::claim(repository.journal(), outside, operation.id).await? {
 					Claim::Attempt(attempt) => attempt,
 					Claim::Ready(_) => {
 						return Err(Error::RemoteSemantic(Failure::Pending));
@@ -186,7 +192,8 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 					});
 				}
 				receipt.fit_budget(max_tokens)?;
-				journal::complete(repository.journal(), &attempt, &receipt, &corpus).await?;
+				journal::complete(repository.journal(), outside, &attempt, &receipt, &corpus)
+					.await?;
 				return Ok(Phase1::Done(receipt));
 			}
 			prepared.check_points(repository.vector()).await?;
@@ -219,7 +226,13 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 			dispatch::admitted(repository.dispatch(), &admission, &reservations).await?;
 			// Only a PREPARING attempt can be aborted.
 			dispatch_input = None;
-			journal::dispatched(repository.journal(), &attempt, &json!(reservations)).await?;
+			journal::dispatched(
+				repository.journal(),
+				outside,
+				&attempt,
+				&json!(reservations),
+			)
+			.await?;
 			Ok(Phase1::Dispatch {
 				description: description.clone(),
 				task_id: description.task.id,
@@ -245,7 +258,8 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 			Ok(next) => Ok(next),
 			Err(error) => {
 				let reason =
-					journal::failed(repository.journal(), &attempt, failure(&error)).await?;
+					journal::failed(repository.journal(), outside, &attempt, failure(&error))
+						.await?;
 				if let Some(input) = dispatch_input {
 					let _ = dispatch::finish(
 						repository.dispatch(),
@@ -292,7 +306,8 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 			let result: Result<Receipt> = async {
 				receipt.memory = memory?;
 				receipt.fit_budget(max_tokens)?;
-				journal::complete(repository.journal(), &attempt, &receipt, &corpus).await?;
+				journal::complete(repository.journal(), outside, &attempt, &receipt, &corpus)
+					.await?;
 				Ok(receipt)
 			}
 			.await;
@@ -300,7 +315,8 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 				Ok(receipt) => Ok(receipt),
 				Err(error) => {
 					let reason =
-						journal::failed(repository.journal(), &attempt, failure(&error)).await?;
+						journal::failed(repository.journal(), outside, &attempt, failure(&error))
+							.await?;
 					Err(Error::RemoteSemantic(reason))
 				}
 			};
@@ -379,7 +395,8 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 	{
 		Ok(embedding) => embedding,
 		Err(error) => {
-			let reason = journal::failed(repository.journal(), &attempt, failure(&error)).await?;
+			let reason =
+				journal::failed(repository.journal(), outside, &attempt, failure(&error)).await?;
 			return Err(Error::RemoteSemantic(reason));
 		}
 	};
@@ -483,7 +500,8 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 			let settled = async {
 				receipt.memory = memory?;
 				receipt.fit_budget(max_tokens)?;
-				journal::complete(repository.journal(), &attempt, &receipt, &corpus).await?;
+				journal::complete(repository.journal(), outside, &attempt, &receipt, &corpus)
+					.await?;
 				Ok(receipt)
 			}
 			.await;
@@ -491,14 +509,16 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 				Ok(receipt) => Ok(receipt),
 				Err(error) => {
 					let reason =
-						journal::failed(repository.journal(), &attempt, failure(&error)).await?;
+						journal::failed(repository.journal(), outside, &attempt, failure(&error))
+							.await?;
 					Err(Error::RemoteSemantic(reason))
 				}
 			};
 			access.finish(settled).await?
 		}
 		Err(error) => {
-			let reason = journal::failed(repository.journal(), &attempt, failure(&error)).await?;
+			let reason =
+				journal::failed(repository.journal(), outside, &attempt, failure(&error)).await?;
 			access.finish(Err(Error::RemoteSemantic(reason))).await?
 		}
 	};

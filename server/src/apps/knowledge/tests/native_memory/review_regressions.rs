@@ -46,19 +46,31 @@ async fn retention_skips_a_full_busy_page_and_retries_after_release(
 		.await
 		.unwrap();
 	let index =
-		aidash_server::semantic::service::get_index(&store, &administrator(&store).await, thread)
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::semantic::service::get_index(
+				outside,
+				&store,
+				&administrator(&store).await,
+				thread,
+			)
 			.await
-			.unwrap();
-	aidash_server::semantic::service::configure(
-		&store,
-		&administrator(&store).await,
-		later_thread.id,
-		aidash_server::semantic::ConfigureIndex {
-			expected_revision: 0,
-			acknowledge_memory_embeddings: false,
-			spec: serde_json::from_value(index.spec).unwrap(),
-		},
-	)
+		}))
+		.await
+		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::semantic::service::configure(
+			outside,
+			&store,
+			&administrator(&store).await,
+			later_thread.id,
+			aidash_server::semantic::ConfigureIndex {
+				expected_revision: 0,
+				acknowledge_memory_embeddings: false,
+				spec: serde_json::from_value(index.spec).unwrap(),
+			},
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let later_bank = memory::create_participant(

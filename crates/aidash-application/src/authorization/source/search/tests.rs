@@ -1,5 +1,7 @@
 use super::*;
 use crate::{
+	OutsideTx,
+	outside_tx::Within,
 	ports::{
 		EmbeddingProvider, VectorIndex,
 		generation::dispatch::{
@@ -382,17 +384,41 @@ struct JournalLease {
 	trace: Trace,
 	record: Arc<Mutex<JournalRecord>>,
 }
-#[async_trait]
 impl JournalRepository for Journal {
-	async fn begin(&self) -> Result<Box<dyn JournalScope + '_>> {
-		self.trace.lock().unwrap().push("journal");
-		Ok(Box::new(JournalLease {
-			native: self.native.clone(),
-			pending: None,
-			working: self.record.lock().unwrap().clone(),
-			trace: self.trace.clone(),
-			record: self.record.clone(),
-		}))
+	fn with_scope<'o>(
+		&'o self,
+		_outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn JournalScope,
+					Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			self.trace.lock().unwrap().push("journal");
+			let mut lease = JournalLease {
+				native: self.native.clone(),
+				pending: None,
+				working: self.record.lock().unwrap().clone(),
+				trace: self.trace.clone(),
+				record: self.record.clone(),
+			};
+			let result = work(&mut lease, std::marker::PhantomData).await;
+			if result.is_ok() {
+				if let Some(context) = lease.pending {
+					let native = lease.native.as_ref().unwrap();
+					if native.fault == "commit" {
+						return Err(Error::Internal("injected commit failure".into()));
+					}
+					native.recorded.lock().unwrap().push(context);
+				}
+				*lease.record.lock().unwrap() = lease.working;
+			}
+			result
+		})
 	}
 	async fn bound(&self, _: Uuid) -> Result<JournalRecord> {
 		panic!("search does not separately reread journal binding")
@@ -520,17 +546,6 @@ impl JournalScope for JournalLease {
 	}
 	async fn event(&mut self, _: Uuid, _: &str, _: Value) -> Result<()> {
 		panic!("unexpected event effect in disclosure scenario")
-	}
-	async fn commit(self: Box<Self>) -> Result<()> {
-		if let Some(context) = self.pending {
-			let native = self.native.as_ref().unwrap();
-			if native.fault == "commit" {
-				return Err(Error::Internal("injected commit failure".into()));
-			}
-			native.recorded.lock().unwrap().push(context);
-		}
-		*self.record.lock().unwrap() = self.working;
-		Ok(())
 	}
 }
 #[derive(Default)]

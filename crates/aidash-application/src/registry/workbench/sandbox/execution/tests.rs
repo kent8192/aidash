@@ -1,4 +1,5 @@
 use super::*;
+use crate::outside_tx::Within;
 use crate::ports::registry::workbench::sandbox::{
 	SandboxScope,
 	dispatch::{PreparedRealRequest, RealDispatchRepository, RealDispatchScope},
@@ -16,9 +17,11 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
+use futures_util::future::BoxFuture;
 use rstest::rstest;
 use std::{
 	collections::{BTreeMap, VecDeque},
+	marker::PhantomData,
 	sync::Mutex,
 };
 async fn simulate(execution: &Execution, session_id: Uuid, job: &Job) -> Result<TestOutcome> {
@@ -115,29 +118,64 @@ fn session() -> TestSession {
 		expired_at: None,
 	}
 }
-#[async_trait]
 impl RealDispatchRepository for Repository {
-	async fn begin_real(&self) -> Result<Box<dyn RealDispatchScope + '_>> {
+	fn with_real<'o>(
+		&'o self,
+		_outside: &'o mut crate::OutsideTx,
+		_work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn RealDispatchScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
 		// Only asking for an approval reaches here in these tests.
-		let mut s = self.state.lock().unwrap();
-		s.approvals += 1;
-		assert!(
-			self.approval_fails,
-			"simulated fixtures must not dispatch real tools"
-		);
-		s.session.scenario["pending_approval"] = json!({"state":"pending"});
-		Err(Error::Internal("database unavailable".into()))
+		Box::pin(async move {
+			let mut s = self.state.lock().unwrap();
+			s.approvals += 1;
+			assert!(
+				self.approval_fails,
+				"simulated fixtures must not dispatch real tools"
+			);
+			s.session.scenario["pending_approval"] = json!({"state":"pending"});
+			Err(Error::Internal("database unavailable".into()))
+		})
 	}
 }
 #[async_trait]
 impl ExecutionRepository for Repository {
-	async fn begin_execution(&self) -> Result<Box<dyn ExecutionScope + '_>> {
-		let mut s = self.state.lock().unwrap();
-		assert!(!s.active);
-		s.active = true;
-		s.begun += 1;
-		s.order.push("begin");
-		Ok(Box::new(Scope(self)))
+	fn with_execution<'o>(
+		&'o self,
+		_outside: &'o mut crate::OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn ExecutionScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			{
+				let mut s = self.state.lock().unwrap();
+				assert!(!s.active);
+				s.active = true;
+				s.begun += 1;
+				s.order.push("begin");
+			}
+			let mut scope = Scope(self);
+			let result = work(&mut scope, PhantomData).await;
+			if result.is_ok() {
+				let mut s = self.state.lock().unwrap();
+				s.commits += 1;
+				s.order.push("commit");
+			}
+			drop(scope);
+			result
+		})
 	}
 	async fn read_session(&self, id: Uuid) -> Result<TestSession> {
 		assert_eq!(id, session().id);
@@ -300,12 +338,6 @@ impl SandboxScope for Scope<'_> {
 	async fn stop(&mut self, _: Uuid) -> Result<TestSession> {
 		panic!("execution must not overwrite stop")
 	}
-	async fn commit(self: Box<Self>) -> Result<()> {
-		let mut s = self.0.state.lock().unwrap();
-		s.commits += 1;
-		s.order.push("commit");
-		Ok(())
-	}
 }
 #[async_trait]
 impl RealDispatchScope for Scope<'_> {
@@ -337,9 +369,6 @@ impl RealDispatchScope for Scope<'_> {
 		panic!("dispatch only")
 	}
 	async fn write_calls(&mut self, _: Uuid, _: Value, _: bool) -> Result<()> {
-		panic!("dispatch only")
-	}
-	async fn rollback(self: Box<Self>) -> Result<()> {
 		panic!("dispatch only")
 	}
 }

@@ -1681,16 +1681,22 @@ async fn native_remote_fixture(
 					},
 				})
 				.collect();
-			memory::mutate(
-				&a.store,
-				&actor,
-				Mutation {
-					operation_id: Uuid::now_v7(),
-					provider: provider.clone(),
-					bank: bank.clone(),
-					changes,
+			aidash_server::database::run_owner(aidash_server::database::run_root(
+				async |outside| {
+					memory::mutate(
+						outside,
+						&a.store,
+						&actor,
+						Mutation {
+							operation_id: Uuid::now_v7(),
+							provider: provider.clone(),
+							bank: bank.clone(),
+							changes,
+						},
+					)
+					.await
 				},
-			)
+			))
 			.await
 			.unwrap();
 		}
@@ -1702,7 +1708,7 @@ async fn native_remote_fixture(
 		.authenticate(&common::tenant_token(&a.store, "acme").await)
 		.await
 		.unwrap();
-		let configured = aidash_server::semantic::service::configure(
+		let configured = aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| aidash_server::semantic::service::configure(outside,
 			&a.store,
 			&actor,
 			thread,
@@ -1710,8 +1716,7 @@ async fn native_remote_fixture(
 			"embedding":embedding["config"],"vector":{"provider":"postgres","endpoint":"local","credential_env":null},
 			"enabled":true,"auto_context":false,"max_sources":100,"max_results":10,"max_result_tokens":32768,"max_input_bytes":32768
 		}})).unwrap(),
-		)
-		.await;
+		).await)).await;
 		assert!(configured.is_ok(), "{configured:?}");
 	}
 	if !large_journal {
@@ -1798,7 +1803,7 @@ async fn configure_semantic(
 	.authenticate(&common::tenant_token(&a.store, "acme").await)
 	.await
 	.unwrap();
-	let configured = aidash_server::semantic::service::configure(
+	let configured = aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| aidash_server::semantic::service::configure(outside,
 		&a.store,
 		&actor,
 		thread,
@@ -1806,8 +1811,7 @@ async fn configure_semantic(
 		"embedding":embedding,"vector":{"provider":"postgres","endpoint":"local","credential_env":null},
 		"enabled":true,"auto_context":!native,"max_sources":100,"max_results":10,"max_result_tokens":if native {32768} else {4096},"max_input_bytes":32768
 	}})).unwrap(),
-	)
-	.await;
+	).await)).await;
 	assert!(configured.is_ok(), "{configured:?}");
 
 	let mut first = Uuid::nil();
@@ -9250,10 +9254,16 @@ fn scoped_runtime(
 		f.store.deployment = node.clone();
 		f.config.endpoint = format!("http://{}", listener.await.local_addr().unwrap());
 		if native {
-			f.store = aidash_server::semantic::services::memory_recovery::initialize(
-				&f.store,
-				directory.path().to_owned(),
-			)
+			f.store = aidash_server::database::run_owner(aidash_server::database::run_root(
+				async |outside| {
+					aidash_server::semantic::services::memory_recovery::initialize(
+						outside,
+						&f.store,
+						directory.path().to_owned(),
+					)
+					.await
+				},
+			))
 			.await
 			.unwrap();
 		}

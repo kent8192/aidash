@@ -127,8 +127,15 @@ pub(crate) async fn read_recheck_maintenance(
 				// Run sequentially on this task so the two sweeps never open
 				// concurrent database transactions on one task (ADR 0220, #1928).
 				let recheck = repository.maintain_read_recheck_targets().await;
-				let wipe =
-					crate::apps::workspaces::repositories::scratch::wipe_pending_space(store).await;
+				let wipe = crate::database::provider_io::run_owner(
+					crate::database::provider_io::run_root(async |outside| {
+						crate::apps::workspaces::repositories::scratch::wipe_pending_space(
+							outside, store,
+						)
+						.await
+					}),
+				)
+				.await;
 				recheck?;
 				wipe?;
 				crate::apps::workspaces::repositories::scratch::wipe_pending_thread(store)

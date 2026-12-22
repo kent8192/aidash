@@ -32,8 +32,8 @@ pub async fn sweep(
 			Err(error) => return Err(error),
 		}
 	}
-	cleanup(repository, vector).await?;
-	repository.maintenance().await?;
+	cleanup(outside, repository, vector).await?;
+	repository.maintenance(outside).await?;
 	Ok(processed)
 }
 
@@ -46,24 +46,26 @@ pub async fn process(
 	let Some((thread, authority)) = repository.initial(id).await? else {
 		return Ok(false);
 	};
-	let mut scope = match repository.restore(outside, thread, &authority).await {
-		Ok(scope) => scope,
-		Err(Error::Forbidden | Error::Unauthorized | Error::NotFound(_)) => {
-			repository.revoke(thread, id, &authority).await?;
-			return Ok(true);
-		}
-		Err(error) => return Err(error),
-	};
-	scope.durable();
-	let prepared = prepare_index(scope.as_mut(), vector, thread, id, &authority).await;
+	let prepared =
+		match with_indexing_restore(repository, outside, thread, &authority, |scope, _within| {
+			Box::pin(async move {
+				scope.durable();
+				prepare_index(scope, vector, thread, id, &authority).await
+			})
+		})
+		.await
+		{
+			Ok(outcome) => outcome,
+			Err(Error::Forbidden | Error::Unauthorized | Error::NotFound(_)) => {
+				repository.revoke(outside, thread, id, &authority).await?;
+				return Ok(true);
+			}
+			Err(error) => return Err(error),
+		};
 	let phase = match prepared {
-		Ok(PreparedIndexOutcome::Ready(phase)) => scope.finish(Ok(true)).await.map(|_| Some(phase)),
-		Ok(PreparedIndexOutcome::Handled) => return scope.finish(Ok(true)).await,
-		Ok(PreparedIndexOutcome::Skipped) => return scope.finish(Ok(false)).await,
-		Err(error) => return scope.finish(Err(error)).await,
-	}?;
-	let Some(phase) = phase else {
-		return Ok(true);
+		PreparedIndexOutcome::Ready(phase) => phase,
+		PreparedIndexOutcome::Handled => return Ok(true),
+		PreparedIndexOutcome::Skipped => return Ok(false),
 	};
 	// Phase 2: call the embedding provider outside both database transactions (ADR 0234).
 	let embedding = match phase.pending {
@@ -71,28 +73,30 @@ pub async fn process(
 		Err(error) => Err(error),
 	};
 	// Phase 3: reopen a fresh scope and reclaim before publishing anything.
-	let mut scope = match repository.restore(outside, thread, &authority).await {
-		Ok(scope) => scope,
-		Err(Error::Forbidden | Error::Unauthorized | Error::NotFound(_)) => {
-			return Ok(true);
-		}
-		Err(error) => return Err(error),
-	};
-	scope.durable();
-	let result = publish_index(
-		scope.as_mut(),
-		vector,
-		thread,
-		id,
-		&authority,
-		phase.plan,
-		phase.entry,
-		phase.digest,
-		phase.claim,
-		embedding,
-	)
-	.await;
-	scope.finish(result).await
+	match with_indexing_restore(repository, outside, thread, &authority, |scope, _within| {
+		Box::pin(async move {
+			scope.durable();
+			publish_index(
+				scope,
+				vector,
+				thread,
+				id,
+				&authority,
+				phase.plan,
+				phase.entry,
+				phase.digest,
+				phase.claim,
+				embedding,
+			)
+			.await
+		})
+	})
+	.await
+	{
+		Ok(result) => Ok(result),
+		Err(Error::Forbidden | Error::Unauthorized | Error::NotFound(_)) => Ok(true),
+		Err(error) => Err(error),
+	}
 }
 
 enum PreparedIndexOutcome {
@@ -413,6 +417,7 @@ async fn unchanged(
 }
 
 pub async fn cleanup(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn SemanticIndexingRepository,
 	vector: &dyn VectorIndex,
 ) -> Result<()> {
@@ -423,29 +428,38 @@ pub async fn cleanup(
 	// Each independent effect starts a new Visibility Epoch.
 	for id in batch.points {
 		let _visibility = repository.begin_visibility().await?;
-		let mut scope = repository.begin_cleanup().await?;
-		if let Some((collection, config)) = scope.lock_point(id).await? {
-			let failure = vector
-				.delete_point(&config, &collection, id)
-				.await
-				.is_err()
-				.then_some("vector deletion failed; retry scheduled");
-			scope.record_point(id, failure).await?;
-		}
-		scope.commit().await?;
+		with_indexing_cleanup(repository, outside, |scope, _within| {
+			Box::pin(async move {
+				if let Some((collection, config)) = scope.lock_point(id).await? {
+					let failure = vector
+						.delete_point(&config, &collection, id)
+						.await
+						.is_err()
+						.then_some("vector deletion failed; retry scheduled");
+					scope.record_point(id, failure).await?;
+				}
+				Ok(())
+			})
+		})
+		.await?;
 	}
 	for collection in batch.collections {
 		let _visibility = repository.begin_visibility().await?;
-		let mut scope = repository.begin_cleanup().await?;
-		if let Some(config) = scope.lock_collection(&collection).await? {
-			let failure = vector
-				.delete_collection(&config, &collection)
-				.await
-				.is_err()
-				.then_some("collection deletion failed; retry scheduled");
-			scope.record_collection(&collection, failure).await?;
-		}
-		scope.commit().await?;
+		let collection = collection.clone();
+		with_indexing_cleanup(repository, outside, |scope, _within| {
+			Box::pin(async move {
+				if let Some(config) = scope.lock_collection(&collection).await? {
+					let failure = vector
+						.delete_collection(&config, &collection)
+						.await
+						.is_err()
+						.then_some("collection deletion failed; retry scheduled");
+					scope.record_collection(&collection, failure).await?;
+				}
+				Ok(())
+			})
+		})
+		.await?;
 	}
 	Ok(())
 }

@@ -75,17 +75,21 @@ async fn maintenance_leaves_its_due_time_when_the_settings_row_is_locked(
 	.fetch_all(&mut *reader)
 	.await
 	.unwrap();
-	let mut lease = Lease::within(&store, &TEST_FIXTURE).await.unwrap();
-
 	// Act: a waiting writer would never return while the reader is open.
-	let locked = tokio::time::timeout(
-		std::time::Duration::from_secs(5),
-		bank_settings::schedule_maintenance(&mut lease, bank, at),
-	)
-	.await
-	.expect("maintenance must not wait for the settings row")
-	.unwrap();
-	lease.finish(Ok::<(), crate::Error>(())).await.unwrap();
+	let locked =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			Lease::scoped_within(outside, &store, &TEST_FIXTURE, async |lease| {
+				tokio::time::timeout(
+					std::time::Duration::from_secs(5),
+					bank_settings::schedule_maintenance(lease, bank, at),
+				)
+				.await
+				.expect("maintenance must not wait for the settings row")
+			})
+			.await
+		}))
+		.await
+		.unwrap();
 
 	// Assert
 	assert!(!locked);
@@ -93,11 +97,15 @@ async fn maintenance_leaves_its_due_time_when_the_settings_row_is_locked(
 
 	// Act: once the row is free, the time is written.
 	reader.rollback().await.unwrap();
-	let mut lease = Lease::within(&store, &TEST_FIXTURE).await.unwrap();
-	let written = bank_settings::schedule_maintenance(&mut lease, bank, at)
+	let written =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			Lease::scoped_within(outside, &store, &TEST_FIXTURE, async |lease| {
+				bank_settings::schedule_maintenance(lease, bank, at).await
+			})
+			.await
+		}))
 		.await
 		.unwrap();
-	lease.finish(Ok::<(), crate::Error>(())).await.unwrap();
 
 	// Assert
 	assert!(written);

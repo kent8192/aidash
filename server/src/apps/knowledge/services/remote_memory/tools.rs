@@ -119,12 +119,11 @@ pub(crate) async fn recall(
 	query: RecallQuery,
 	reflect: bool,
 ) -> Result<serde_json::Value> {
-	let binding = {
-		let mut lease = saved.open(store, Uuid::nil()).await?;
-		let found = binding(store, &mut lease, grant).await;
-		saved.drain(&mut lease);
-		lease.finish(found).await?
-	};
+	let binding = saved
+		.scoped(outside, store, Uuid::nil(), async |lease| {
+			binding(store, lease, grant).await
+		})
+		.await?;
 	if reflect {
 		// A reflection is the Agent's own synthesis over its participant bank.
 		let declared = binding
@@ -132,12 +131,11 @@ pub(crate) async fn recall(
 			.iter()
 			.find(|declared| declared.bank == *binding.write_bank())
 			.ok_or(Error::Forbidden)?;
-		{
-			let mut lease = saved.open(store, declared.bank.thread).await?;
-			let auth = units::authorize(&mut lease, &declared.bank, "memory.disclose").await;
-			saved.drain(&mut lease);
-			lease.finish(auth).await?;
-		}
+		saved
+			.scoped(outside, store, declared.bank.thread, async |lease| {
+				units::authorize(lease, &declared.bank, "memory.disclose").await
+			})
+			.await?;
 		let outcome = memory::operate_in(
 			store,
 			outside,
@@ -158,16 +156,12 @@ pub(crate) async fn recall(
 	for declared in binding.read_banks() {
 		let own = declared.bank == *binding.write_bank();
 		let read = async {
-			{
-				let mut lease = saved.open(store, declared.bank.thread).await?;
-				let auth = async {
-					units::authorize(&mut lease, &declared.bank, "memory.read").await?;
-					units::authorize(&mut lease, &declared.bank, "memory.disclose").await
-				}
-				.await;
-				saved.drain(&mut lease);
-				lease.finish(auth).await?;
-			}
+			saved
+				.scoped(outside, store, declared.bank.thread, async |lease| {
+					units::authorize(lease, &declared.bank, "memory.read").await?;
+					units::authorize(lease, &declared.bank, "memory.disclose").await
+				})
+				.await?;
 			memory::operate_in(
 				store,
 				outside,
@@ -219,14 +213,12 @@ pub(crate) async fn recall(
 		}
 	}
 	if !selected.units.is_empty() {
-		let mut lease = saved.open(store, binding.write_bank().thread).await?;
-		let recorded = async {
-			let capacity = remote_memory_reads::capacity(&mut lease, &binding).await?;
-			remote_memory_reads::record(lease.tx(), grant, &binding, &context, capacity).await
-		}
-		.await;
-		saved.drain(&mut lease);
-		lease.finish(recorded).await?;
+		saved
+			.scoped(outside, store, binding.write_bank().thread, async |lease| {
+				let capacity = remote_memory_reads::capacity(lease, &binding).await?;
+				remote_memory_reads::record(lease.tx(), grant, &binding, &context, capacity).await
+			})
+			.await?;
 	}
 	selected.finish()
 }

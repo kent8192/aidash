@@ -114,76 +114,130 @@ fn bypass(store: &Store) -> Store {
 }
 
 /// The address of the Node a Thread belongs to, which is the home of its banks.
-async fn thread_home(store: &Store, thread: Uuid) -> Result<String> {
+async fn thread_home(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	thread: Uuid,
+) -> Result<String> {
 	let internal = bypass(store);
-	let mut lease = Lease::deployment(&internal, DeploymentScopeReason::MemoryRecovery).await?;
-	let result = async {
-		let node: Option<String> = native::query_scalar(
-			&Query::select()
-				.column(Alias::new("node"))
-				.from(Alias::new("threads"))
-				.and_where(Expr::col("id").eq(Expr::value(thread)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut **lease.tx())
-		.await?;
-		let node = node.ok_or_else(|| Error::NotFound("thread".into()))?;
-		Ok(format!("{}/{node}", store.deployment))
-	}
-	.await;
-	lease.finish(result).await
+	Lease::scoped_deployment(
+		outside,
+		&internal,
+		DeploymentScopeReason::MemoryRecovery,
+		async |lease| {
+			let node: Option<String> = native::query_scalar(
+				&Query::select()
+					.column(Alias::new("node"))
+					.from(Alias::new("threads"))
+					.and_where(Expr::col("id").eq(Expr::value(thread)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut **lease.tx())
+			.await?;
+			let node = node.ok_or_else(|| Error::NotFound("thread".into()))?;
+			Ok(format!("{}/{node}", store.deployment))
+		},
+	)
+	.await
 }
 
 /// Explicit first initialization of the new relational format, never a JSON import.
-pub async fn initialize(store: &Store, directory: PathBuf) -> Result<Store> {
+pub async fn initialize(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	directory: PathBuf,
+) -> Result<Store> {
 	let recovery = external(store, &directory)?;
 	let internal = bypass(store);
-	let mut lease = Lease::deployment(&internal, DeploymentScopeReason::MemoryRecovery).await?;
-	let result = async {
-		use aidash_domain::registry::bindings::memory_defaults;
-		let builtin_bank = Query::select()
-			.expr(Expr::value(1))
-			.from_as(Alias::new("memory_banks"), Alias::new("builtin_bank"))
-			.inner_join(Alias::new("memory_bank_settings"), Expr::col(("memory_bank_settings", "bank_id")).equals(("builtin_bank", "id")))
-			.and_where(Expr::col(("builtin_bank", "participant_id")).equals(("p", "id")))
-			.and_where(Expr::col(("memory_bank_settings", "provider_id")).eq(memory_defaults::MEMORY_ID))
-			.and_where(Expr::col(("memory_bank_settings", "provider_version")).eq(memory_defaults::VERSION))
-			.to_owned();
-		let participants = Query::select().column(("p", "id"))
-			.from_as(Alias::new("memory_participants"), Alias::new("p"))
-			.and_where(crate::database::scope::in_deployment("p.home", store.deployment.as_str()))
-			.and_where(Expr::exists(builtin_bank).not()).limit(1).to_owned();
-		let banks = Query::select().column(("b", "id"))
-			.from_as(Alias::new("memory_banks"), Alias::new("b"))
-			.join(reinhardt::query::JoinType::LeftJoin, Alias::new("memory_bank_settings"), Expr::col(("memory_bank_settings", "bank_id")).equals(("b", "id")))
-			.and_where(crate::database::scope::in_deployment("b.home", store.deployment.as_str()))
-			.and_where(reinhardt::query::Condition::any()
-				.add(Expr::col(("memory_bank_settings", "bank_id")).is_null())
-				.add(Expr::col(("memory_bank_settings", "provider_id")).ne(memory_defaults::MEMORY_ID))
-				.add(Expr::col(("memory_bank_settings", "provider_version")).ne(memory_defaults::VERSION)))
-			.limit(1).to_owned();
-		for query in [participants, banks] {
-			if native::query(&query.to_string(PostgresQueryBuilder)).fetch_optional(&mut **lease.tx()).await?.is_some() {
-				return Err(Error::Conflict("a new recovery epoch requires empty protected memory; restore the existing external ledger".into()));
+	Lease::scoped_deployment(
+		outside,
+		&internal,
+		DeploymentScopeReason::MemoryRecovery,
+		async |lease| {
+			use aidash_domain::registry::bindings::memory_defaults;
+			let builtin_bank = Query::select()
+				.expr(Expr::value(1))
+				.from_as(Alias::new("memory_banks"), Alias::new("builtin_bank"))
+				.inner_join(
+					Alias::new("memory_bank_settings"),
+					Expr::col(("memory_bank_settings", "bank_id")).equals(("builtin_bank", "id")),
+				)
+				.and_where(Expr::col(("builtin_bank", "participant_id")).equals(("p", "id")))
+				.and_where(
+					Expr::col(("memory_bank_settings", "provider_id"))
+						.eq(memory_defaults::MEMORY_ID),
+				)
+				.and_where(
+					Expr::col(("memory_bank_settings", "provider_version"))
+						.eq(memory_defaults::VERSION),
+				)
+				.to_owned();
+			let participants = Query::select()
+				.column(("p", "id"))
+				.from_as(Alias::new("memory_participants"), Alias::new("p"))
+				.and_where(crate::database::scope::in_deployment(
+					"p.home",
+					store.deployment.as_str(),
+				))
+				.and_where(Expr::exists(builtin_bank).not())
+				.limit(1)
+				.to_owned();
+			let banks = Query::select()
+				.column(("b", "id"))
+				.from_as(Alias::new("memory_banks"), Alias::new("b"))
+				.join(
+					reinhardt::query::JoinType::LeftJoin,
+					Alias::new("memory_bank_settings"),
+					Expr::col(("memory_bank_settings", "bank_id")).equals(("b", "id")),
+				)
+				.and_where(crate::database::scope::in_deployment(
+					"b.home",
+					store.deployment.as_str(),
+				))
+				.and_where(
+					reinhardt::query::Condition::any()
+						.add(Expr::col(("memory_bank_settings", "bank_id")).is_null())
+						.add(
+							Expr::col(("memory_bank_settings", "provider_id"))
+								.ne(memory_defaults::MEMORY_ID),
+						)
+						.add(
+							Expr::col(("memory_bank_settings", "provider_version"))
+								.ne(memory_defaults::VERSION),
+						),
+				)
+				.limit(1)
+				.to_owned();
+			for query in [participants, banks] {
+				if native::query(&query.to_string(PostgresQueryBuilder))
+					.fetch_optional(&mut **lease.tx())
+					.await?
+					.is_some()
+				{
+					return Err(Error::Conflict("a new recovery epoch requires empty protected memory; restore the existing external ledger".into()));
+				}
 			}
-		}
-		recovery.initialize(&[]).await
-	}
-	.await;
-	lease.finish(result).await?;
+			recovery.initialize(&[]).await
+		},
+	)
+	.await?;
 	attach(store.clone(), directory).await
 }
 
 /// Explicit deployment bootstrap preserves every existing epoch and closed gate.
 /// Partial or corrupt state requires recovery; it is never replaced.
-pub async fn initialize_if_missing(store: &Store, directory: PathBuf) -> Result<Store> {
+pub async fn initialize_if_missing(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	directory: PathBuf,
+) -> Result<Store> {
 	let recovery = external(store, &directory)?;
 	if directory.join("epoch.cbor").exists() || directory.join("ledger.cbor").exists() {
 		recovery.load()?;
 		recovery.verify().await?;
 		attach(store.clone(), directory).await
 	} else {
-		initialize(store, directory).await
+		initialize(outside, store, directory).await
 	}
 }
 
@@ -230,10 +284,16 @@ async fn configuration(
 }
 
 /// Backups live in the external managed directory and expire under the pinned bank policy.
-pub async fn backup(store: &Store, directory: &Path, bank: Bank) -> Result<PathBuf> {
-	backup_to(store, directory, bank, None).await
+pub async fn backup(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	directory: &Path,
+	bank: Bank,
+) -> Result<PathBuf> {
+	backup_to(outside, store, directory, bank, None).await
 }
 async fn backup_to(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	directory: &Path,
 	bank: Bank,
@@ -241,63 +301,86 @@ async fn backup_to(
 ) -> Result<PathBuf> {
 	let recovery = active_external(store, directory).await?;
 	recovery.require_serving()?;
-	let mut lease = Lease::deployment(store, DeploymentScopeReason::MemoryRecovery).await?;
-	let result = async {
-		repository::lock_thread(&mut lease, bank.thread, false).await?;
-		let (settings, policy) = configuration(&mut lease, &bank).await?;
-		let ledger = recovery.load()?;
-		let contents = selected(&mut lease, &bank, policy.retention.max_unit_records).await?;
-		for unit in &contents {
-			let fence = ledger.units.get(&unit.id).ok_or(Error::Forbidden)?;
-			if fence.bank != unit.bank
-				|| fence.revision != unit.revision
-				|| fence.digest != aidash_domain::memory::recovery::digest(unit)?
+	let (settings, policy, ledger, contents) = Lease::scoped_deployment(
+		outside,
+		store,
+		DeploymentScopeReason::MemoryRecovery,
+		async |lease| {
+			repository::lock_thread(lease, bank.thread, false).await?;
+			let (settings, policy) = configuration(lease, &bank).await?;
+			let ledger = recovery.load()?;
+			let contents = selected(lease, &bank, policy.retention.max_unit_records).await?;
+			for unit in &contents {
+				let fence = ledger.units.get(&unit.id).ok_or(Error::Forbidden)?;
+				if fence.bank != unit.bank
+					|| fence.revision != unit.revision
+					|| fence.digest != aidash_domain::memory::recovery::digest(unit)?
+				{
+					return Err(Error::Conflict(
+						"memory recovery ledger and database differ".into(),
+					));
+				}
+			}
+			Ok((settings, policy, ledger, contents))
+		},
+	)
+	.await?;
+	for unit in &contents {
+		if unit.visible() {
+			validate_writer(outside, store, unit, &policy).await?;
+		}
+	}
+	Lease::scoped_deployment(
+		outside,
+		store,
+		DeploymentScopeReason::MemoryRecovery,
+		async |lease| {
+			repository::lock_thread(lease, bank.thread, false).await?;
+			let (live_settings, _) = configuration(lease, &bank).await?;
+			if live_settings.revision != settings.revision
+				|| live_settings.provider != settings.provider
 			{
 				return Err(Error::Conflict(
-					"memory recovery ledger and database differ".into(),
+					"live memory policy changed during backup".into(),
 				));
 			}
-			if unit.visible() {
-				validate_writer(store, unit, &policy).await?;
+			let now = Utc::now();
+			let archive = Archive {
+				format: 1,
+				home: store.deployment.to_string(),
+				epoch: ledger.epoch,
+				bank,
+				provider: settings.provider,
+				settings_revision: settings.revision,
+				created_at: now,
+				expires_at: now + Duration::days(i64::from(policy.retention.backup_days)),
+				units: contents,
+			};
+			let archives = directory.join(if spool.is_some() { "spool" } else { "archives" });
+			std::fs::create_dir_all(&archives)?;
+			if spool.is_none()
+				&& prune(
+					lease,
+					&archives,
+					store.deployment.as_str(),
+					ledger.epoch,
+					now,
+				)
+				.await? >= MAX_ARCHIVES
+			{
+				return Err(Error::Conflict(
+					"managed memory backup capacity reached".into(),
+				));
 			}
-		}
-		let now = Utc::now();
-		let archive = Archive {
-			format: 1,
-			home: store.deployment.to_string(),
-			epoch: ledger.epoch,
-			bank,
-			provider: settings.provider,
-			settings_revision: settings.revision,
-			created_at: now,
-			expires_at: now + Duration::days(i64::from(policy.retention.backup_days)),
-			units: contents,
-		};
-		let archives = directory.join(if spool.is_some() { "spool" } else { "archives" });
-		std::fs::create_dir_all(&archives)?;
-		if spool.is_none()
-			&& prune(
-				&mut lease,
-				&archives,
-				store.deployment.as_str(),
-				ledger.epoch,
-				now,
-			)
-			.await? >= MAX_ARCHIVES
-		{
-			return Err(Error::Conflict(
-				"managed memory backup capacity reached".into(),
-			));
-		}
-		if let Some(limits) = spool {
-			limits.require_capacity(&archives, &archive)?;
-		}
-		let path = archives.join(format!("{}.cbor", Uuid::new_v4()));
-		recovery::atomic_write(&path, &archive)?;
-		Ok(path)
-	}
-	.await;
-	lease.finish(result).await
+			if let Some(limits) = spool {
+				limits.require_capacity(&archives, &archive)?;
+			}
+			let path = archives.join(format!("{}.cbor", Uuid::new_v4()));
+			recovery::atomic_write(&path, &archive)?;
+			Ok(path)
+		},
+	)
+	.await
 }
 
 async fn prune(
@@ -365,7 +448,12 @@ fn clear(unit: &mut Unit) {
 
 /// Restore a bank into a live Home database. Authority, primary evidence, origin
 /// metadata, budget reservations and request/deletion receipts are never rewound.
-pub async fn restore(store: &Store, directory: &Path, path: &Path) -> Result<Report> {
+pub async fn restore(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	directory: &Path,
+	path: &Path,
+) -> Result<Report> {
 	let recovery = active_external(store, directory).await?;
 	let archive: Archive = recovery::read(path)?;
 	let ledger = recovery.load()?;
@@ -383,80 +471,84 @@ pub async fn restore(store: &Store, directory: &Path, path: &Path) -> Result<Rep
 	// writers then observe this closed gate and roll back without lock inversion.
 	let ledger = recovery.gate(true, ledger.epoch)?;
 	let internal = bypass(store);
-	let mut lease = Lease::deployment(&internal, DeploymentScopeReason::MemoryRecovery).await?;
-	let result = async {
-		repository::lock_thread(&mut lease, archive.bank.thread, true).await?;
-		let (settings, policy) = configuration(&mut lease, &archive.bank).await?;
-		if settings.revision != archive.settings_revision
-			|| settings.provider != archive.provider
-			|| archive.units.len() > policy.retention.max_unit_records
-			|| archive.created_at + Duration::days(i64::from(policy.retention.backup_days))
-				<= Utc::now()
-		{
-			return Err(Error::Conflict(
-				"live memory policy differs from the archive".into(),
-			));
-		}
-		let bank_id = repository::bank_id(&mut lease, &archive.bank, false)
-			.await?
-			.ok_or(Error::Forbidden)?;
-		let mut seen = std::collections::BTreeSet::new();
-		for old in &archive.units {
-			if old.bank != archive.bank || !seen.insert(old.id) {
-				return Err(Error::Forbidden);
-			}
-			let floor = ledger.units.get(&old.id).ok_or(Error::Forbidden)?;
-			if floor.bank != archive.bank {
-				return Err(Error::Forbidden);
-			}
-			let current = units::load(&mut lease, old.id, true).await?;
-			if current
-				.as_ref()
-				.is_some_and(|value| ledger.current(value).unwrap_or(false))
+	let policy = Lease::scoped_deployment(
+		outside,
+		&internal,
+		DeploymentScopeReason::MemoryRecovery,
+		async |lease| {
+			repository::lock_thread(lease, archive.bank.thread, true).await?;
+			let (settings, policy) = configuration(lease, &archive.bank).await?;
+			if settings.revision != archive.settings_revision
+				|| settings.provider != archive.provider
+				|| archive.units.len() > policy.retention.max_unit_records
+				|| archive.created_at + Duration::days(i64::from(policy.retention.backup_days))
+					<= Utc::now()
 			{
-				continue;
+				return Err(Error::Conflict(
+					"live memory policy differs from the archive".into(),
+				));
 			}
-			let mut unit = old.clone();
-			if !ledger.current(old)? {
-				unit.revision = if floor.deleted {
-					// A deletion receipt and its existing purge job identify the
-					// same revision. Restore must preserve that negative identity.
-					floor.revision
-				} else {
-					floor
-						.revision
-						.checked_add(1)
-						.filter(|revision| *revision < i64::MAX)
-						.ok_or(Error::Forbidden)?
-				};
-				unit.deleted = floor.deleted;
-				unit.stale = !floor.deleted;
-				clear(&mut unit);
-			}
-			let origin = unit_origins::load(&mut lease, unit.id)
+			let bank_id = repository::bank_id(lease, &archive.bank, false)
 				.await?
 				.ok_or(Error::Forbidden)?;
-			if origin.revision != floor.revision {
-				unit.deleted = floor.deleted;
-				unit.stale = !floor.deleted;
-				clear(&mut unit);
-			}
-			if !unit.visible() {
-				recovery.advance_restore(ledger.epoch, &unit).await?;
-			}
-			repository::restore_body(&mut lease, bank_id, &unit).await?;
-			if !unit.visible() {
-				unit_origins::record(&mut lease, &unit, None, None).await?;
-				if unit.deleted {
-					purge::schedule(&mut lease, bank_id, &unit, &policy.retention).await?;
+			let mut seen = std::collections::BTreeSet::new();
+			for old in &archive.units {
+				if old.bank != archive.bank || !seen.insert(old.id) {
+					return Err(Error::Forbidden);
+				}
+				let floor = ledger.units.get(&old.id).ok_or(Error::Forbidden)?;
+				if floor.bank != archive.bank {
+					return Err(Error::Forbidden);
+				}
+				let current = units::load(lease, old.id, true).await?;
+				if current
+					.as_ref()
+					.is_some_and(|value| ledger.current(value).unwrap_or(false))
+				{
+					continue;
+				}
+				let mut unit = old.clone();
+				if !ledger.current(old)? {
+					unit.revision = if floor.deleted {
+						// A deletion receipt and its existing purge job identify the
+						// same revision. Restore must preserve that negative identity.
+						floor.revision
+					} else {
+						floor
+							.revision
+							.checked_add(1)
+							.filter(|revision| *revision < i64::MAX)
+							.ok_or(Error::Forbidden)?
+					};
+					unit.deleted = floor.deleted;
+					unit.stale = !floor.deleted;
+					clear(&mut unit);
+				}
+				let origin = unit_origins::load(lease, unit.id)
+					.await?
+					.ok_or(Error::Forbidden)?;
+				if origin.revision != floor.revision {
+					unit.deleted = floor.deleted;
+					unit.stale = !floor.deleted;
+					clear(&mut unit);
+				}
+				if !unit.visible() {
+					recovery.advance_restore(ledger.epoch, &unit).await?;
+				}
+				repository::restore_body(lease, bank_id, &unit).await?;
+				if !unit.visible() {
+					unit_origins::record(lease, &unit, None, None).await?;
+					if unit.deleted {
+						purge::schedule(lease, bank_id, &unit, &policy.retention).await?;
+					}
 				}
 			}
-		}
-		Ok(policy)
-	}
-	.await;
-	let policy = lease.finish(result).await?;
+			Ok(policy)
+		},
+	)
+	.await?;
 	finish(
+		outside,
 		&internal,
 		&recovery,
 		&archive.bank,
@@ -467,12 +559,20 @@ pub async fn restore(store: &Store, directory: &Path, path: &Path) -> Result<Rep
 	.await
 }
 
-async fn validate_writer(store: &Store, unit: &Unit, policy: &Policy) -> Result<()> {
-	let mut lookup = Lease::deployment(store, DeploymentScopeReason::MemoryRecovery).await?;
-	let origin = unit_origins::load(&mut lookup, unit.id)
-		.await?
-		.ok_or(Error::Forbidden)?;
-	lookup.finish(Ok(())).await?;
+async fn validate_writer(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	unit: &Unit,
+	policy: &Policy,
+) -> Result<()> {
+	let origin = Lease::scoped_deployment(
+		outside,
+		store,
+		DeploymentScopeReason::MemoryRecovery,
+		async |lookup| unit_origins::load(lookup, unit.id).await,
+	)
+	.await?
+	.ok_or(Error::Forbidden)?;
 	if origin.revision != unit.revision {
 		return Err(Error::Forbidden);
 	}
@@ -505,27 +605,27 @@ async fn validate_writer(store: &Store, unit: &Unit, policy: &Policy) -> Result<
 		}
 		access.finish(Ok(())).await?;
 	}
-	let mut writer = Lease::restore_proof(
+	Lease::scoped_restore_proof(
+		outside,
 		store,
 		serde_json::to_value(origin.authority)?,
 		unit.bank.thread,
+		async |writer| {
+			units::authorize(writer, &unit.bank, "memory.read").await?;
+			units::current(
+				writer,
+				unit.bank.thread,
+				&unit.content.evidence,
+				policy.bounds.max_graph_visits,
+			)
+			.await
+		},
 	)
-	.await?;
-	let result = async {
-		units::authorize(&mut writer, &unit.bank, "memory.read").await?;
-		units::current(
-			&mut writer,
-			unit.bank.thread,
-			&unit.content.evidence,
-			policy.bounds.max_graph_visits,
-		)
-		.await
-	}
-	.await;
-	writer.finish(result).await
+	.await
 }
 
 async fn finish(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	recovery: &FileRecovery,
 	bank: &Bank,
@@ -541,9 +641,13 @@ async fn finish(
 	// Invalid support is cleared before each next pass. A dependent visited
 	// earlier must be reconsidered after its source was withheld later.
 	for pass in 0..=policy.bounds.max_graph_visits {
-		let mut lease = Lease::deployment(store, DeploymentScopeReason::MemoryRecovery).await?;
-		let contents = selected(&mut lease, bank, policy.retention.max_unit_records).await?;
-		lease.finish(Ok(())).await?;
+		let contents = Lease::scoped_deployment(
+			outside,
+			store,
+			DeploymentScopeReason::MemoryRecovery,
+			async |lease| selected(lease, bank, policy.retention.max_unit_records).await,
+		)
+		.await?;
 		let mut ledger = recovery.load()?;
 		let mut changed = false;
 		for mut unit in contents.into_iter().filter(Unit::visible) {
@@ -558,7 +662,7 @@ async fn finish(
 			}
 			let fenced = selected.current(&unit)?;
 			if !ttl && fenced {
-				match validate_writer(store, &unit, policy).await {
+				match validate_writer(outside, store, &unit, policy).await {
 					Ok(()) => continue,
 					Err(
 						Error::Forbidden
@@ -591,17 +695,24 @@ async fn finish(
 			clear(&mut unit);
 			recovery.advance_restore(epoch, &unit).await?;
 			ledger.observe(&unit)?;
-			let mut lease = Lease::deployment(store, DeploymentScopeReason::MemoryRecovery).await?;
-			repository::lock_thread(&mut lease, bank.thread, true).await?;
-			let bank_id = repository::bank_id(&mut lease, bank, false)
-				.await?
-				.ok_or(Error::Forbidden)?;
-			repository::restore_body(&mut lease, bank_id, &unit).await?;
-			unit_origins::record(&mut lease, &unit, None, None).await?;
-			if unit.deleted {
-				purge::schedule(&mut lease, bank_id, &unit, &policy.retention).await?;
-			}
-			lease.finish(Ok(())).await?;
+			Lease::scoped_deployment(
+				outside,
+				store,
+				DeploymentScopeReason::MemoryRecovery,
+				async |lease| {
+					repository::lock_thread(lease, bank.thread, true).await?;
+					let bank_id = repository::bank_id(lease, bank, false)
+						.await?
+						.ok_or(Error::Forbidden)?;
+					repository::restore_body(lease, bank_id, &unit).await?;
+					unit_origins::record(lease, &unit, None, None).await?;
+					if unit.deleted {
+						purge::schedule(lease, bank_id, &unit, &policy.retention).await?;
+					}
+					Ok(())
+				},
+			)
+			.await?;
 			report.withheld += 1;
 			changed = true;
 		}
@@ -614,191 +725,201 @@ async fn finish(
 			));
 		}
 	}
-	let mut lease = Lease::deployment(store, DeploymentScopeReason::MemoryRecovery).await?;
-	repository::lock_thread(&mut lease, bank.thread, true).await?;
-	let mut contents = selected(&mut lease, bank, policy.retention.max_unit_records).await?;
-	let bank_id = repository::bank_id(&mut lease, bank, false)
-		.await?
-		.ok_or(Error::Forbidden)?;
-	let floors = recovery.load()?;
-	for unit in &mut contents {
-		if !unit.visible() {
-			let floor = floors
-				.units
-				.get(&unit.id)
-				.ok_or(Error::SemanticUnavailable)?;
-			// Hidden SQL rows can also lag a deletion whose COMMIT failed.
-			// Preserve the permanent receipt before clearing their remaining body.
-			unit.revision = if floor.deleted {
-				floor.revision
-			} else {
-				floor.revision.max(unit.revision)
-			};
-			unit.deleted |= floor.deleted;
-			// A current stale unit may still carry a body pending ordinary
-			// cleanup. The recovery gate opens only after removing that body.
-			clear(unit);
-			recovery.advance_restore(epoch, unit).await?;
-			repository::restore_body(&mut lease, bank_id, unit).await?;
-			unit_origins::record(&mut lease, unit, None, None).await?;
-			if unit.deleted {
-				purge::schedule(&mut lease, bank_id, unit, &policy.retention).await?;
+	let contents = Lease::scoped_deployment(
+		outside,
+		store,
+		DeploymentScopeReason::MemoryRecovery,
+		async |lease| {
+			repository::lock_thread(lease, bank.thread, true).await?;
+			let mut contents = selected(lease, bank, policy.retention.max_unit_records).await?;
+			let bank_id = repository::bank_id(lease, bank, false)
+				.await?
+				.ok_or(Error::Forbidden)?;
+			let floors = recovery.load()?;
+			for unit in &mut contents {
+				if !unit.visible() {
+					let floor = floors
+						.units
+						.get(&unit.id)
+						.ok_or(Error::SemanticUnavailable)?;
+					// Hidden SQL rows can also lag a deletion whose COMMIT failed.
+					// Preserve the permanent receipt before clearing their remaining body.
+					unit.revision = if floor.deleted {
+						floor.revision
+					} else {
+						floor.revision.max(unit.revision)
+					};
+					unit.deleted |= floor.deleted;
+					// A current stale unit may still carry a body pending ordinary
+					// cleanup. The recovery gate opens only after removing that body.
+					clear(unit);
+					recovery.advance_restore(epoch, unit).await?;
+					repository::restore_body(lease, bank_id, unit).await?;
+					unit_origins::record(lease, unit, None, None).await?;
+					if unit.deleted {
+						purge::schedule(lease, bank_id, unit, &policy.retention).await?;
+					}
+					let points = Query::select()
+						.column(Alias::new("id"))
+						.from(Alias::new("semantic_points"))
+						.and_where(Expr::col("entry_id").eq(Expr::value(unit.id)))
+						.to_owned();
+					native::query(
+						&Query::delete()
+							.from_table(Alias::new("semantic_vectors"))
+							.and_where(Expr::col("id").in_subquery(points))
+							.to_string(PostgresQueryBuilder),
+					)
+					.execute(&mut **lease.tx())
+					.await?;
+				}
+				repository::refresh_dependencies(lease, bank_id, unit).await?;
+				// Older result/history/candidate bodies are disposable. They cannot be
+				// included in a restore or outlive its current authority validation.
+				native::query(
+					&Query::delete()
+						.from_table(Alias::new("memory_history"))
+						.and_where(Expr::col("unit_id").eq(Expr::value(unit.id)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.execute(&mut **lease.tx())
+				.await?;
+				let row = native::query(
+					&Query::select()
+						.columns(
+							["point_id", "state", "metadata", "index_revision"].map(Alias::new),
+						)
+						.from(Alias::new("semantic_entries"))
+						.and_where(Expr::col("id").eq(Expr::value(unit.id)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.fetch_optional(&mut **lease.tx())
+				.await?;
+				let mut reusable = false;
+				if unit.visible()
+					&& let Some(row) = row
+				{
+					let metadata: serde_json::Value = row.try_get("metadata")?;
+					let state: String = row.try_get("state")?;
+					if let Some(index) = crate::semantic::models::SemanticIndexe::locked(
+						&mut **lease.tx(),
+						bank.thread,
+						false,
+					)
+					.await?
+					{
+						reusable = matches!(state.as_str(), "PENDING" | "READY")
+							&& metadata["unit_revision"].as_i64() == Some(unit.revision)
+							&& metadata["provider"] == serde_json::to_value(provider)?
+							&& row.try_get::<i64>("index_revision")? == index.revision;
+						if reusable && state == "READY" {
+							let digest: Option<String> = native::query_scalar(
+								&Query::select()
+									.column(Alias::new("content_digest"))
+									.from(Alias::new("semantic_points"))
+									.and_where(
+										Expr::col("id")
+											.eq(Expr::value(row.try_get::<Uuid>("point_id")?)),
+									)
+									.and_where(Expr::col("retired").eq(false))
+									.to_string(PostgresQueryBuilder),
+							)
+							.scalar_optional(&mut **lease.tx())
+							.await?
+							.flatten();
+							reusable = digest.as_deref()
+								== Some(
+									aidash_domain::semantic::indexing::content_digest(
+										&unit.content.text,
+									)
+									.as_str(),
+								);
+							if reusable {
+								reusable = native::query(
+									&Query::select()
+										.column(Alias::new("id"))
+										.from(Alias::new("semantic_vectors"))
+										.and_where(
+											Expr::col("id")
+												.eq(Expr::value(row.try_get::<Uuid>("point_id")?)),
+										)
+										.and_where(
+											Expr::col("collection").eq(index.collection.as_str()),
+										)
+										.to_string(PostgresQueryBuilder),
+								)
+								.fetch_optional(&mut **lease.tx())
+								.await?
+								.is_some();
+							}
+						}
+					}
+				}
+				if !reusable {
+					repository::project(lease, unit, "memory-restore", Some(provider)).await?;
+				}
 			}
-			let points = Query::select()
-				.column(Alias::new("id"))
-				.from(Alias::new("semantic_points"))
-				.and_where(Expr::col("entry_id").eq(Expr::value(unit.id)))
-				.to_owned();
 			native::query(
-				&Query::delete()
-					.from_table(Alias::new("semantic_vectors"))
-					.and_where(Expr::col("id").in_subquery(points))
+				&Query::update()
+					.table(Alias::new("memory_candidates"))
+					.value(Alias::new("text"), "")
+					.value(Alias::new("state"), "rejected")
+					.value_expr(Alias::new("revision"), Expr::col("revision").add(1_i64))
+					.value(Alias::new("entities"), serde_json::json!([]))
+					.value(Alias::new("evidence"), serde_json::json!([]))
+					.value(Alias::new("links"), serde_json::json!([]))
+					.value(
+						Alias::new("mental_model"),
+						Option::<serde_json::Value>::None,
+					)
+					.value(Alias::new("occurred_start"), Option::<DateTime<Utc>>::None)
+					.value(Alias::new("occurred_end"), Option::<DateTime<Utc>>::None)
+					.value(Alias::new("updated_at"), Utc::now())
+					.and_where(Expr::col("bank_id").eq(Expr::value(bank_id)))
 					.to_string(PostgresQueryBuilder),
 			)
 			.execute(&mut **lease.tx())
 			.await?;
-		}
-		repository::refresh_dependencies(&mut lease, bank_id, unit).await?;
-		// Older result/history/candidate bodies are disposable. They cannot be
-		// included in a restore or outlive its current authority validation.
-		native::query(
-			&Query::delete()
-				.from_table(Alias::new("memory_history"))
-				.and_where(Expr::col("unit_id").eq(Expr::value(unit.id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut **lease.tx())
-		.await?;
-		let row = native::query(
-			&Query::select()
-				.columns(["point_id", "state", "metadata", "index_revision"].map(Alias::new))
-				.from(Alias::new("semantic_entries"))
-				.and_where(Expr::col("id").eq(Expr::value(unit.id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_optional(&mut **lease.tx())
-		.await?;
-		let mut reusable = false;
-		if unit.visible()
-			&& let Some(row) = row
-		{
-			let metadata: serde_json::Value = row.try_get("metadata")?;
-			let state: String = row.try_get("state")?;
-			if let Some(index) = crate::semantic::models::SemanticIndexe::locked(
-				&mut **lease.tx(),
-				bank.thread,
-				false,
+			let operations = Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("memory_model_operations"))
+				.and_where(Expr::col("bank_id").eq(Expr::value(bank_id)))
+				.to_owned();
+			native::query(
+				&Query::update()
+					.table(Alias::new("memory_model_attempts"))
+					.value(Alias::new("output"), Option::<serde_json::Value>::None)
+					.value(Alias::new("state"), "purged")
+					.and_where(Expr::col("operation_id").in_subquery(operations))
+					.and_where(Expr::col("output").is_not_null())
+					.to_string(PostgresQueryBuilder),
 			)
-			.await?
-			{
-				reusable = matches!(state.as_str(), "PENDING" | "READY")
-					&& metadata["unit_revision"].as_i64() == Some(unit.revision)
-					&& metadata["provider"] == serde_json::to_value(provider)?
-					&& row.try_get::<i64>("index_revision")? == index.revision;
-				if reusable && state == "READY" {
-					let digest: Option<String> = native::query_scalar(
-						&Query::select()
-							.column(Alias::new("content_digest"))
-							.from(Alias::new("semantic_points"))
-							.and_where(
-								Expr::col("id").eq(Expr::value(row.try_get::<Uuid>("point_id")?)),
-							)
-							.and_where(Expr::col("retired").eq(false))
-							.to_string(PostgresQueryBuilder),
-					)
-					.scalar_optional(&mut **lease.tx())
-					.await?
-					.flatten();
-					reusable = digest.as_deref()
-						== Some(
-							aidash_domain::semantic::indexing::content_digest(&unit.content.text)
-								.as_str(),
-						);
-					if reusable {
-						reusable = native::query(
-							&Query::select()
-								.column(Alias::new("id"))
-								.from(Alias::new("semantic_vectors"))
-								.and_where(
-									Expr::col("id")
-										.eq(Expr::value(row.try_get::<Uuid>("point_id")?)),
-								)
-								.and_where(Expr::col("collection").eq(index.collection.as_str()))
-								.to_string(PostgresQueryBuilder),
-						)
-						.fetch_optional(&mut **lease.tx())
-						.await?
-						.is_some();
-					}
-				}
-			}
-		}
-		if !reusable {
-			repository::project(&mut lease, unit, "memory-restore", Some(provider)).await?;
-		}
-	}
-	native::query(
-		&Query::update()
-			.table(Alias::new("memory_candidates"))
-			.value(Alias::new("text"), "")
-			.value(Alias::new("state"), "rejected")
-			.value_expr(Alias::new("revision"), Expr::col("revision").add(1_i64))
-			.value(Alias::new("entities"), serde_json::json!([]))
-			.value(Alias::new("evidence"), serde_json::json!([]))
-			.value(Alias::new("links"), serde_json::json!([]))
-			.value(
-				Alias::new("mental_model"),
-				Option::<serde_json::Value>::None,
-			)
-			.value(Alias::new("occurred_start"), Option::<DateTime<Utc>>::None)
-			.value(Alias::new("occurred_end"), Option::<DateTime<Utc>>::None)
-			.value(Alias::new("updated_at"), Utc::now())
-			.and_where(Expr::col("bank_id").eq(Expr::value(bank_id)))
-			.to_string(PostgresQueryBuilder),
+			.execute(&mut **lease.tx())
+			.await?;
+			Ok(contents)
+		},
 	)
-	.execute(&mut **lease.tx())
 	.await?;
-	let operations = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("memory_model_operations"))
-		.and_where(Expr::col("bank_id").eq(Expr::value(bank_id)))
-		.to_owned();
-	native::query(
-		&Query::update()
-			.table(Alias::new("memory_model_attempts"))
-			.value(Alias::new("output"), Option::<serde_json::Value>::None)
-			.value(Alias::new("state"), "purged")
-			.and_where(Expr::col("operation_id").in_subquery(operations))
-			.and_where(Expr::col("output").is_not_null())
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut **lease.tx())
-	.await?;
-	lease.finish(Ok(())).await?;
 	// Rebuild against live control/budget pools. Interrupted/reserved attempts
 	// remain conservatively charged; a failed rebuild keeps the gate closed.
 	let indexing = crate::bootstrap::semantic_indexing_repository(store);
 	let transport = crate::bootstrap::semantic_transport(store);
-	let units: Vec<_> = contents.iter().map(|unit| unit.id).collect();
-	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
-		async |outside| -> Result<()> {
-			for unit_id in units {
-				aidash_application::semantic::process(outside, &indexing, &transport, unit_id)
-					.await?;
-			}
-			Ok(())
-		},
-	))
+	for unit in &contents {
+		aidash_application::semantic::process(outside, &indexing, &transport, unit.id).await?;
+	}
+	let contents = Lease::scoped_deployment(
+		outside,
+		store,
+		DeploymentScopeReason::MemoryRecovery,
+		async |lease| selected(lease, bank, policy.retention.max_unit_records).await,
+	)
 	.await?;
-	let mut lease = Lease::deployment(store, DeploymentScopeReason::MemoryRecovery).await?;
-	let contents = selected(&mut lease, bank, policy.retention.max_unit_records).await?;
-	lease.finish(Ok(())).await?;
 	report.withheld = contents.iter().filter(|unit| !unit.visible()).count();
 	for unit in &contents {
 		if !unit.visible() {
 			continue;
 		}
-		validate_writer(store, unit, policy).await?;
+		validate_writer(outside, store, unit, policy).await?;
 		let row = native::query(
 			&Query::select()
 				.columns(["point_id", "state", "metadata", "index_revision"].map(Alias::new))
@@ -814,14 +935,20 @@ async fn finish(
 		{
 			return Err(Error::SemanticUnavailable);
 		}
-		let mut tx = store.pool.begin(&RECOVERY).await?;
-		let index = crate::semantic::models::SemanticIndexe::locked(&mut *tx, bank.thread, false)
-			.await?
-			.ok_or(Error::SemanticUnavailable)?;
-		if index.revision != row.try_get::<i64>("index_revision")? {
-			return Err(Error::SemanticUnavailable);
-		}
-		tx.commit().await?;
+		let expected_revision = row.try_get::<i64>("index_revision")?;
+		let index = store
+			.pool
+			.scoped_with(outside, &RECOVERY, async |tx| {
+				let index =
+					crate::semantic::models::SemanticIndexe::locked(&mut **tx, bank.thread, false)
+						.await?
+						.ok_or(Error::SemanticUnavailable)?;
+				if index.revision != expected_revision {
+					return Err(Error::SemanticUnavailable);
+				}
+				Ok(index)
+			})
+			.await?;
 		let config = index.configuration()?;
 		if !crate::bootstrap::semantic_transport(store)
 			.present(
@@ -842,7 +969,11 @@ async fn finish(
 	Ok(report)
 }
 
-pub async fn prune_expired(store: &Store, directory: &Path) -> Result<()> {
+pub async fn prune_expired(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	directory: &Path,
+) -> Result<()> {
 	let archives = directory.join("archives");
 	if !archives.exists() {
 		return Ok(());
@@ -859,17 +990,23 @@ pub async fn prune_expired(store: &Store, directory: &Path) -> Result<()> {
 	if active.epoch()? != epoch {
 		return Err(Error::Forbidden);
 	}
-	let mut lease = Lease::deployment(store, DeploymentScopeReason::MemoryRecovery).await?;
-	let result = prune(
-		&mut lease,
-		&archives,
-		store.deployment.as_str(),
-		epoch,
-		Utc::now(),
+	Lease::scoped_deployment(
+		outside,
+		store,
+		DeploymentScopeReason::MemoryRecovery,
+		async |lease| {
+			prune(
+				lease,
+				&archives,
+				store.deployment.as_str(),
+				epoch,
+				Utc::now(),
+			)
+			.await
+			.map(|_| ())
+		},
 	)
 	.await
-	.map(|_| ());
-	lease.finish(result).await
 }
 
 /// Persistently close memory serving before Deployment Administrator recovery work.
@@ -1000,91 +1137,139 @@ impl reinhardt::commands::CapabilityCommand for Command {
 				let bucket = std::env::var("AIDASH_MEMORY_RECOVERY_ARCHIVE_BUCKET").map_err(|_| Error::Invalid("recovery archive bucket is required".into()))?;
 				Ok(Arc::new(aidash_integrations::recovery::GcsObjects::new(bucket)?))
 			};
-			match action {
-				Some("protect") => {
-					protect(&store, directory).await?;
-					println!("independent Home ledger protection verified");
-				}
-				Some("backup-all") => {
-					let report = protection::backup_all(&store, directory, body_objects()?, protection::SpoolLimits::from_env()?).await?;
-					println!("{}", serde_json::to_string(&report)?);
-					if !report.complete { return Err(Error::Conflict("all-bank memory backup incomplete".into())); }
-				}
-				Some("prune-remote") => {
-					let report = protection::prune_remote(&store, body_objects()?).await?;
-					println!("{}", serde_json::to_string(&report)?);
-					if !report.complete { return Err(Error::Conflict("remote memory archive pruning incomplete".into())); }
-				}
-				Some("reconstruct") => {
-					println!("{}", serde_json::to_string(&reconstruct(&store, directory).await?)?);
-				}
-				Some("reconcile-all") => {
-					let path = matches.get_one::<PathBuf>("report").ok_or_else(|| Error::Invalid("reconcile-all requires --report".into()))?;
-					let report = protection::reconcile_all(&store, directory, body_objects()?).await?;
-					recovery::atomic_write(path, &report)?;
-					println!("{}", serde_json::to_string(&report)?);
-				}
-				Some("resume") => {
-					let path = matches.get_one::<PathBuf>("report").ok_or_else(|| Error::Invalid("resume requires --report".into()))?;
-					let report: protection::HomeReport = recovery::read(path)?;
-					protection::resume(&store, directory, body_objects()?, &report).await?;
-					println!("Home memory resumed with verified all-bank evidence");
-				}
-				Some("init") => {
-					initialize(&store, directory.clone()).await?;
-					println!("initialized new-format memory ledger");
-				}
-				Some("init-if-missing") => {
-					initialize_if_missing(&store, directory.clone()).await?;
-					println!("verified new-format memory ledger");
-				}
-				Some("backup") => {
-					let thread = *matches
-						.get_one::<Uuid>("thread")
-						.ok_or_else(|| Error::Invalid("backup requires --workspace".into()))?;
-					let bank = Bank {
-						home: thread_home(&store, thread).await?,
-						tenant: matches
-							.get_one::<String>("tenant")
-							.ok_or_else(|| Error::Invalid("backup requires --tenant".into()))?
-							.clone(),
-						thread,
-						participant: matches.get_one::<Uuid>("participant").copied(),
-					};
-					println!("{}", backup(&store, directory, bank).await?.display());
-				}
-				Some("restore") => {
-					let archive = matches
-						.get_one::<PathBuf>("archive")
-						.ok_or_else(|| Error::Invalid("restore requires --archive".into()))?;
-					println!(
-						"{}",
-						serde_json::to_string(&restore(&store, directory, archive).await?)?
-					);
-				}
-				Some("prune") => {
-					prune_expired(&store, directory).await?;
-					println!("expired memory archives removed");
-				}
-				Some("prepare-restore") => {
-					println!("{}", prepare_restore(&store, directory).await?);
-				}
-				Some("status") => {
-					let recovery = external(&store, directory)?;
-					let ledger = recovery.load()?;
-					if matches.get_flag("json") {
-						let _ = recovery.verify().await;
-						println!("{}", serde_json::json!({
-							"home": store.deployment.as_str(), "epoch": ledger.epoch, "restoring": ledger.restoring,
-							"serving": recovery.require_serving().is_ok(), "fenced_units": ledger.units.len(),
-							"protected": recovery.protection_requested()?, "head": recovery.publication_head().ok(),
-						}));
-					} else {
-						println!("epoch={} restoring={} fenced_units={}", ledger.epoch, ledger.restoring, ledger.units.len());
+			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+				async |outside| -> Result<()> {
+					match action {
+						Some("protect") => {
+							protect(&store, directory).await?;
+							println!("independent Home ledger protection verified");
+						}
+						Some("backup-all") => {
+							let report = protection::backup_all(
+								outside,
+								&store,
+								directory,
+								body_objects()?,
+								protection::SpoolLimits::from_env()?,
+							)
+							.await?;
+							println!("{}", serde_json::to_string(&report)?);
+							if !report.complete {
+								return Err(Error::Conflict(
+									"all-bank memory backup incomplete".into(),
+								));
+							}
+						}
+						Some("prune-remote") => {
+							let report =
+								protection::prune_remote(outside, &store, body_objects()?).await?;
+							println!("{}", serde_json::to_string(&report)?);
+							if !report.complete {
+								return Err(Error::Conflict(
+									"remote memory archive pruning incomplete".into(),
+								));
+							}
+						}
+						Some("reconstruct") => {
+							println!(
+								"{}",
+								serde_json::to_string(&reconstruct(&store, directory).await?)?
+							);
+						}
+						Some("reconcile-all") => {
+							let path = matches.get_one::<PathBuf>("report").ok_or_else(|| {
+								Error::Invalid("reconcile-all requires --report".into())
+							})?;
+							let report = protection::reconcile_all(
+								outside,
+								&store,
+								directory,
+								body_objects()?,
+							)
+							.await?;
+							recovery::atomic_write(path, &report)?;
+							println!("{}", serde_json::to_string(&report)?);
+						}
+						Some("resume") => {
+							let path = matches.get_one::<PathBuf>("report").ok_or_else(|| {
+								Error::Invalid("resume requires --report".into())
+							})?;
+							let report: protection::HomeReport = recovery::read(path)?;
+							protection::resume(outside, &store, directory, body_objects()?, &report)
+								.await?;
+							println!("Home memory resumed with verified all-bank evidence");
+						}
+						Some("init") => {
+							initialize(outside, &store, directory.clone()).await?;
+							println!("initialized new-format memory ledger");
+						}
+						Some("init-if-missing") => {
+							initialize_if_missing(outside, &store, directory.clone()).await?;
+							println!("verified new-format memory ledger");
+						}
+						Some("backup") => {
+							let thread = *matches.get_one::<Uuid>("thread").ok_or_else(|| {
+								Error::Invalid("backup requires --workspace".into())
+							})?;
+							let bank = Bank {
+								home: thread_home(outside, &store, thread).await?,
+								tenant: matches
+									.get_one::<String>("tenant")
+									.ok_or_else(|| {
+										Error::Invalid("backup requires --tenant".into())
+									})?
+									.clone(),
+								thread,
+								participant: matches.get_one::<Uuid>("participant").copied(),
+							};
+							println!(
+								"{}",
+								backup(outside, &store, directory, bank).await?.display()
+							);
+						}
+						Some("restore") => {
+							let archive = matches.get_one::<PathBuf>("archive").ok_or_else(|| {
+								Error::Invalid("restore requires --archive".into())
+							})?;
+							println!(
+								"{}",
+								serde_json::to_string(
+									&restore(outside, &store, directory, archive).await?
+								)?
+							);
+						}
+						Some("prune") => {
+							prune_expired(outside, &store, directory).await?;
+							println!("expired memory archives removed");
+						}
+						Some("prepare-restore") => {
+							println!("{}", prepare_restore(&store, directory).await?);
+						}
+						Some("status") => {
+							let recovery = external(&store, directory)?;
+							let ledger = recovery.load()?;
+							if matches.get_flag("json") {
+								let _ = recovery.verify().await;
+								println!("{}", serde_json::json!({
+									"home": store.deployment.as_str(), "epoch": ledger.epoch, "restoring": ledger.restoring,
+									"serving": recovery.require_serving().is_ok(), "fenced_units": ledger.units.len(),
+									"protected": recovery.protection_requested()?, "head": recovery.publication_head().ok(),
+								}));
+							} else {
+								println!(
+									"epoch={} restoring={} fenced_units={}",
+									ledger.epoch,
+									ledger.restoring,
+									ledger.units.len()
+								);
+							}
+						}
+						_ => return Err(Error::Forbidden),
 					}
-				}
-				_ => return Err(Error::Forbidden),
-			}
+					Ok(())
+				},
+			))
+			.await?;
 			Ok(())
 		}
 		.await;

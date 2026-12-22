@@ -295,12 +295,11 @@ async fn retrieve_once(
 	budget: usize,
 ) -> Result<NativeContext> {
 	let thread = binding.participant.bank.thread;
-	{
-		let mut lease = saved.open(&runtime.store, thread).await?;
-		let stamped = stamp(&runtime.store, &mut lease, binding).await;
-		saved.drain(&mut lease);
-		lease.finish(stamped).await?;
-	}
+	saved
+		.scoped(outside, &runtime.store, thread, async |lease| {
+			stamp(&runtime.store, lease, binding).await
+		})
+		.await?;
 	let mut context = NativeContext { banks: vec![] };
 	for declared in &binding.banks {
 		let placeholder = NativeRecall {
@@ -320,13 +319,12 @@ async fn retrieve_once(
 		let recall = if available == 0 {
 			Recall::NoSpace
 		} else {
-			let prepared = {
-				let mut lease = saved.open(&runtime.store, thread).await?;
-				let loaded = async {
+			let prepared = saved
+				.scoped(outside, &runtime.store, thread, async |lease| {
 					let policy =
-						memory::policy(&mut lease, &declared.bank.tenant, &declared.provider.entry)
+						memory::policy(lease, &declared.bank.tenant, &declared.provider.entry)
 							.await?;
-					if repository::bank_id(&mut lease, &declared.bank, false)
+					if repository::bank_id(lease, &declared.bank, false)
 						.await?
 						.is_none()
 					{
@@ -348,7 +346,7 @@ async fn retrieve_once(
 					let id = memory::request_id(operation.id, &digest)?;
 					let models = Models::resolve(
 						&runtime.store,
-						&mut lease,
+						lease,
 						declared.provider.entry.clone(),
 						declared.bank.clone(),
 						policy.clone(),
@@ -358,11 +356,8 @@ async fn retrieve_once(
 					)
 					.await?;
 					Ok(Some((policy, query, models)))
-				}
-				.await;
-				saved.drain(&mut lease);
-				lease.finish(loaded).await?
-			};
+				})
+				.await?;
 			let Some((policy, query, models)) = prepared else {
 				context.banks.push(NativeRecall {
 					recall: Recall::Empty,

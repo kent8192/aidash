@@ -163,14 +163,19 @@ async fn scheduled_backup_revalidates_subject_authority_with_the_actual_read_onl
 	.await
 	.unwrap();
 	let job = read_only_job(&store, database.recovery_directory.path()).await;
-	let receipt = management::protection::backup_all(
-		&job,
-		database.recovery_directory.path(),
-		Arc::new(Objects::default()),
-		Default::default(),
-	)
-	.await
-	.unwrap();
+	let receipt =
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			management::protection::backup_all(
+				outside,
+				&job,
+				database.recovery_directory.path(),
+				Arc::new(Objects::default()),
+				Default::default(),
+			)
+			.await
+		}))
+		.await
+		.unwrap();
 	assert!(
 		receipt.complete,
 		"Subject-origin authority checks must not require audit writes under the read-only Job login"

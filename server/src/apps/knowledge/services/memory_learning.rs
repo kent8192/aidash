@@ -104,6 +104,7 @@ fn view(node: &NodeName, enrollment: Enrollment, awaiting: Vec<Awaiting>) -> Enr
 
 /// An authenticated user may inspect or change their enrollment on this Thread's Node.
 pub(crate) async fn enrollment(
+	outside: &mut aidash_application::OutsideTx,
 	runtime: &Federation,
 	actor: Actor,
 	thread: Uuid,
@@ -113,8 +114,20 @@ pub(crate) async fn enrollment(
 	let Actor::Subject(person) = actor else {
 		return Err(Error::Forbidden);
 	};
-	let mut access = Access::begin(&runtime.store, &person).await?;
-	let result = async {
+	enum Step1 {
+		Done(EnrollmentView),
+		ProbeOpenRouter {
+			credential: Uuid,
+			model_ids: Vec<String>,
+		},
+		Ready {
+			node: NodeName,
+			current: Enrollment,
+			payer: Payer,
+		},
+	}
+	let store = &runtime.store;
+	let step1 = Access::scoped(outside, store, &person, async |access| {
 		if !is_person(&access.snapshot.bundle, &access.identity.subject) {
 			return Err(Error::Forbidden);
 		}
@@ -123,17 +136,17 @@ pub(crate) async fn enrollment(
 		access.use_node(node.clone()).await?;
 		let current = if let Some(update) = &update {
 			memory_enrollment::configure(
-				&mut access,
+				access,
 				&node,
 				update.expected_revision,
 				update.selection.clone(),
 			)
 			.await?
 		} else {
-			memory_enrollment::read(&mut access, &node).await?
+			memory_enrollment::read(access, &node).await?
 		};
 		let Some(selected) = &current.selection else {
-			return Ok(view(&node, current, vec![]));
+			return Ok(Step1::Done(view(&node, current, vec![])));
 		};
 		let roots = [&selected.extraction_agent, &selected.consolidation_agent];
 		let mut awaiting = Vec::new();
@@ -143,9 +156,9 @@ pub(crate) async fn enrollment(
 				continue;
 			}
 			if update.is_some() {
-				provision_requested_role(&mut access, runtime, &node, root).await?;
+				provision_requested_role(access, runtime, &node, root).await?;
 			}
-			match approved_model(&mut access, &node, root).await? {
+			match approved_model(access, &node, root).await? {
 				Some(role) => roles.push(role),
 				None => awaiting.push(Awaiting::CatalogApproval { root: root.clone() }),
 			}
@@ -164,9 +177,7 @@ pub(crate) async fn enrollment(
 				});
 				continue;
 			}
-			match super::super::repositories::external_memory::require_scope(&mut access, scope)
-				.await
-			{
+			match super::super::repositories::external_memory::require_scope(access, scope).await {
 				Ok(()) => {}
 				Err(Error::Forbidden | Error::AuthorityRefused(_) | Error::NotFound(_)) => {
 					awaiting.push(Awaiting::ExternalConnection {
@@ -177,11 +188,84 @@ pub(crate) async fn enrollment(
 			}
 		}
 		if !awaiting.is_empty() {
-			return Ok(view(&node, current, awaiting));
+			return Ok(Step1::Done(view(&node, current, awaiting)));
 		}
-		let payer = match current_payer(&mut access, &runtime.store, selected, &roles).await? {
-			Some(payer) => payer,
-			None => return Ok(view(&node, current, vec![Awaiting::InferenceRoute])),
+		match prepare_payer(access, store, selected, &roles).await? {
+			PreparedPayer::Unavailable => Ok(Step1::Done(view(
+				&node,
+				current,
+				vec![Awaiting::InferenceRoute],
+			))),
+			PreparedPayer::Ready(payer) => Ok(Step1::Ready {
+				node,
+				current,
+				payer,
+			}),
+			PreparedPayer::ProbeOpenRouter {
+				credential,
+				model_ids,
+			} => Ok(Step1::ProbeOpenRouter {
+				credential,
+				model_ids,
+			}),
+		}
+	})
+	.await?;
+	let openrouter_available = match &step1 {
+		Step1::Done(view) => return Ok(view.clone()),
+		Step1::Ready { .. } => None,
+		Step1::ProbeOpenRouter {
+			credential,
+			model_ids,
+		} => {
+			use aidash_application::provider_access::{Context, MaintenancePurpose};
+			let provider_access = identity::provider_credentials::AdmittedAccess {
+				store: store.clone(),
+			};
+			let context = Context {
+				tenant: person.tenant.clone(),
+				provider_credential_id: Some(*credential),
+				maintenance: Some(MaintenancePurpose::MemoryRetention),
+				..Context::default()
+			};
+			let mut ok = true;
+			for model_id in model_ids {
+				let available = aidash_integrations::openrouter::structured_output_available(
+					outside,
+					&store.provider_clients,
+					&provider_access,
+					&context,
+					model_id,
+				)
+				.await;
+				if !matches!(available, Ok(true)) {
+					ok = false;
+					break;
+				}
+			}
+			Some(ok)
+		}
+	};
+	Access::scoped(outside, store, &person, async |access| {
+		if !is_person(&access.snapshot.bundle, &access.identity.subject) {
+			return Err(Error::Forbidden);
+		}
+		access.require_thread(thread, "thread.read").await?;
+		let node = access.thread_node(thread).await?;
+		access.use_node(node.clone()).await?;
+		let current = memory_enrollment::read(access, &node).await?;
+		let Some(selected) = &current.selection else {
+			return Ok(view(&node, current, vec![]));
+		};
+		let payer = match (step1, openrouter_available) {
+			(Step1::ProbeOpenRouter { .. }, Some(false)) => {
+				return Ok(view(&node, current, vec![Awaiting::InferenceRoute]));
+			}
+			(Step1::ProbeOpenRouter { credential, .. }, Some(true)) => {
+				Payer::OpenRouter { credential }
+			}
+			(Step1::Ready { payer, .. }, _) => payer,
+			_ => return Ok(view(&node, current, vec![Awaiting::InferenceRoute])),
 		};
 		if current
 			.payer
@@ -190,23 +274,21 @@ pub(crate) async fn enrollment(
 		{
 			return Ok(view(&node, current, vec![Awaiting::PayerAuthorization]));
 		}
-
 		let existing = match current.duty {
 			Some(duty) => {
 				let tenant = access.identity.tenant.clone();
-				duties_repo::load(&mut *access.tx, &tenant, duty, update.is_some()).await?
+				duties_repo::load(&mut *access.tx, &tenant, duty, update_is_requested).await?
 			}
 			None => None,
 		};
 		let duty = match (update_is_requested, existing) {
-			(true, existing) => {
-				ensure_duty(runtime, &mut access, thread, selected, existing).await?
-			}
+			(true, existing) => ensure_duty(runtime, access, thread, selected, existing).await?,
 			(false, Some(duty)) => duty,
 			(false, None) => return Ok(view(&node, current, vec![Awaiting::PayerAuthorization])),
 		};
+		let mut awaiting = Vec::new();
 		let budget_available = match &payer {
-			Payer::OpenRouter { .. } => has_duty_budget(&mut access, &node, duty.id).await?,
+			Payer::OpenRouter { .. } => has_duty_budget(access, &node, duty.id).await?,
 			_ => true,
 		};
 		if duty.halt.is_some() {
@@ -224,7 +306,7 @@ pub(crate) async fn enrollment(
 			return Ok(view(&node, current, awaiting));
 		}
 		memory_enrollment::attach(
-			&mut access,
+			access,
 			&node,
 			&current,
 			duty.id,
@@ -240,12 +322,11 @@ pub(crate) async fn enrollment(
 		}
 		Ok(view(
 			&node,
-			memory_enrollment::read(&mut access, &node).await?,
+			memory_enrollment::read(access, &node).await?,
 			awaiting,
 		))
-	}
-	.await;
-	access.finish(result).await
+	})
+	.await
 }
 
 async fn approved_model(
@@ -287,12 +368,21 @@ async fn approved_model(
 	}
 }
 
-async fn current_payer(
+enum PreparedPayer {
+	Unavailable,
+	Ready(Payer),
+	ProbeOpenRouter {
+		credential: Uuid,
+		model_ids: Vec<String>,
+	},
+}
+
+async fn prepare_payer(
 	access: &mut Access,
 	store: &Store,
 	selected: &Selection,
 	entries: &[aidash_domain::registry::Entry],
-) -> Result<Option<Payer>> {
+) -> Result<PreparedPayer> {
 	let models = entries
 		.iter()
 		.map(|entry| ModelConfig::from_stored(entry.config.clone()))
@@ -313,7 +403,7 @@ async fn current_payer(
 			}
 		};
 		if !route {
-			return Ok(None);
+			return Ok(PreparedPayer::Unavailable);
 		}
 		match identity::provider_credentials::check_task_route(
 			&mut *access.tx,
@@ -327,57 +417,42 @@ async fn current_payer(
 		.await
 		{
 			Ok(()) => {}
-			Err(Error::Invalid(_) | Error::Forbidden | Error::Plan(_)) => return Ok(None),
+			Err(Error::Invalid(_) | Error::Forbidden | Error::Plan(_)) => {
+				return Ok(PreparedPayer::Unavailable);
+			}
 			Err(error) => return Err(error),
 		}
 	}
 	Ok(match selected.route {
 		Route::ChatGptPlan => {
-			identity::plan_connections::held(&mut *access.tx, &tenant, &subject, Provider::Chatgpt)
-				.await?
-				.map(|plan| Payer::ChatGptPlan {
+			match identity::plan_connections::held(
+				&mut *access.tx,
+				&tenant,
+				&subject,
+				Provider::Chatgpt,
+			)
+			.await?
+			{
+				Some(plan) => PreparedPayer::Ready(Payer::ChatGptPlan {
 					connection: plan.id,
 					identity: plan.identity_id,
-				})
+				}),
+				None => PreparedPayer::Unavailable,
+			}
 		}
 		Route::OpenRouter => {
-			use aidash_application::provider_access::{Context, MaintenancePurpose};
 			let credential = identity::provider_credentials::bound_credential_id(
 				&mut *access.tx,
 				&tenant,
 				Provider::Openrouter.id(),
 			)
 			.await?;
-			let provider_access = identity::provider_credentials::AdmittedAccess {
-				store: store.clone(),
-			};
-			let context = Context {
-				tenant,
-				provider_credential_id: Some(credential),
-				maintenance: Some(MaintenancePurpose::MemoryRetention),
-				..Context::default()
-			};
-			for model in &models {
-				let available = crate::database::provider_io::run_owner(
-					crate::database::provider_io::run_root(async |outside| {
-						aidash_integrations::openrouter::structured_output_available(
-							outside,
-							&store.provider_clients,
-							&provider_access,
-							&context,
-							&model.model_id,
-						)
-						.await
-					}),
-				)
-				.await;
-				if !matches!(available, Ok(true)) {
-					return Ok(None);
-				}
+			PreparedPayer::ProbeOpenRouter {
+				credential,
+				model_ids: models.into_iter().map(|model| model.model_id).collect(),
 			}
-			Some(Payer::OpenRouter { credential })
 		}
-		Route::DeploymentHosted => Some(Payer::DeploymentHosted),
+		Route::DeploymentHosted => PreparedPayer::Ready(Payer::DeploymentHosted),
 	})
 }
 

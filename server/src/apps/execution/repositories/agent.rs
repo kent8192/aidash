@@ -1624,12 +1624,13 @@ impl ExecutionEnvironment for Environment<'_> {
 				.memory_start_recall(outside, &self.federation.store, run, query)
 				.await
 		} else {
-			let lease = crate::semantic::service::Lease::within(
+			let saved = crate::semantic::service::Lease::scoped_within(
+				outside,
 				&self.federation.store,
 				&self.run_store.scope,
+				async |lease| crate::semantic::native_memory::SavedLease::from_scoped(lease),
 			)
 			.await?;
-			let saved = crate::semantic::native_memory::SavedLease::from_lease(lease).await?;
 			crate::semantic::native_memory::run_start_recall(
 				&self.federation.store,
 				outside,
@@ -1669,19 +1670,30 @@ impl ExecutionEnvironment for Environment<'_> {
 				.memory_hydrate(&self.federation.store, run, sources)
 				.await
 		} else {
-			let mut lease = crate::semantic::service::Lease::within(
-				&self.federation.store,
-				&self.run_store.scope,
-			)
-			.await?;
-			let result = crate::semantic::native_memory::run_hydrate(
-				&self.federation.store,
-				&mut lease,
-				run,
-				sources,
-			)
-			.await;
-			lease.finish(result).await
+			let store = self.federation.store.clone();
+			let scope = self.run_store.scope.clone();
+			let run = run.clone();
+			let sources = sources.to_vec();
+			let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move {
+					crate::semantic::service::Lease::scoped_within(
+						outside,
+						&store,
+						&scope,
+						async |lease| {
+							crate::semantic::native_memory::run_hydrate(
+								&store, lease, &run, &sources,
+							)
+							.await
+						},
+					)
+					.await
+				})
+			})
+			.await
+			.map_err(|error| crate::Error::Conflict(error.to_string()))?;
+			output.apply_refusal_note();
+			output.value
 		};
 		result.map_err(Into::into)
 	}
@@ -1707,23 +1719,51 @@ impl ExecutionEnvironment for Environment<'_> {
 					serde_json::json!({"run_id": run.id}),
 				)
 				.await?;
-			let mut lease = crate::semantic::service::Lease::within(
-				&self.federation.store,
-				&self.run_store.scope,
-			)
-			.await?;
-			let result = crate::apps::knowledge::repositories::deletion_marks::undelivered(
-				&mut lease, run.id, notices,
-			)
-			.await;
-			return lease.finish(result).await.map_err(Into::into);
+			let store = self.federation.store.clone();
+			let scope = self.run_store.scope.clone();
+			let run_id = run.id;
+			let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move {
+					crate::semantic::service::Lease::scoped_within(
+						outside,
+						&store,
+						&scope,
+						async |lease| {
+							crate::apps::knowledge::repositories::deletion_marks::undelivered(
+								lease, run_id, notices,
+							)
+							.await
+						},
+					)
+					.await
+				})
+			})
+			.await
+			.map_err(|error| aidash_application::Error::Conflict(error.to_string()))?;
+			output.apply_refusal_note();
+			return output.value.map_err(Into::into);
 		}
-		let mut lease =
-			crate::semantic::service::Lease::within(&self.federation.store, &self.run_store.scope)
-				.await?;
-		let result =
-			crate::apps::knowledge::repositories::deletion_marks::notices(&mut lease, run.id).await;
-		lease.finish(result).await.map_err(Into::into)
+		let store = self.federation.store.clone();
+		let scope = self.run_store.scope.clone();
+		let run_id = run.id;
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				crate::semantic::service::Lease::scoped_within(
+					outside,
+					&store,
+					&scope,
+					async |lease| {
+						crate::apps::knowledge::repositories::deletion_marks::notices(lease, run_id)
+							.await
+					},
+				)
+				.await
+			})
+		})
+		.await
+		.map_err(|error| aidash_application::Error::Conflict(error.to_string()))?;
+		output.apply_refusal_note();
+		output.value.map_err(Into::into)
 	}
 	fn context_source_plan(&self, run: &Run) -> Result<Vec<PlannedContextSource>> {
 		self.native_context_source_plan(run)
@@ -2193,19 +2233,30 @@ impl ExecutionEnvironment for Environment<'_> {
 					.await?;
 			}
 		} else if let Some(semantic) = content.get("semantic_memory").filter(|v| !v.is_null()) {
-			let mut lease = crate::semantic::service::Lease::within(
-				&self.federation.store,
-				&self.run_store.scope,
-			)
-			.await?;
-			let result = crate::semantic::services::memory_context::recheck(
-				&self.federation.store,
-				&mut lease,
-				run,
-				semantic,
-			)
-			.await;
-			lease.finish(result).await?;
+			let store = self.federation.store.clone();
+			let scope = self.run_store.scope.clone();
+			let run = run.clone();
+			let semantic = semantic.clone();
+			let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+				Box::pin(async move {
+					crate::semantic::service::Lease::scoped_within(
+						outside,
+						&store,
+						&scope,
+						async |lease| {
+							crate::semantic::services::memory_context::recheck(
+								&store, lease, &run, &semantic,
+							)
+							.await
+						},
+					)
+					.await
+				})
+			})
+			.await
+			.map_err(|error| aidash_application::Error::Conflict(error.to_string()))?;
+			output.apply_refusal_note();
+			output.value?;
 		}
 		let _ = run;
 		Ok(())
@@ -2674,12 +2725,13 @@ impl Environment<'_> {
 			}
 			let _ = entry;
 			let agent = settings;
-			let lease = crate::semantic::service::Lease::within(
+			let saved = crate::semantic::service::Lease::scoped_within(
+				outside,
 				&self.federation.store,
 				&self.run_store.scope,
+				async |lease| crate::semantic::native_memory::SavedLease::from_scoped(lease),
 			)
 			.await?;
-			let saved = crate::semantic::native_memory::SavedLease::from_lease(lease).await?;
 			let query = aidash_application::execution::semantic_context::query_material(
 				run,
 				task,
@@ -2739,12 +2791,20 @@ impl Environment<'_> {
 				key,
 			)
 			.await?;
-			let mut lease = saved.open(&self.federation.store, run.thread_id).await?;
-			let result = crate::semantic::services::memory_context::complete(
-				&mut lease, run, semantic, memory, budget,
-			)
-			.await;
-			lease.finish(result).await.map_err(Into::into)
+			saved
+				.scoped(
+					outside,
+					&self.federation.store,
+					run.thread_id,
+					async |lease| {
+						crate::semantic::services::memory_context::complete(
+							lease, run, semantic, memory, budget,
+						)
+						.await
+					},
+				)
+				.await
+				.map_err(Into::into)
 		}
 		.await;
 		SemanticContextRead {

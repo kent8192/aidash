@@ -1,4 +1,5 @@
 use super::*;
+use crate::outside_tx::Within;
 use aidash_domain::{
 	policy::Resource,
 	registry::{
@@ -8,9 +9,18 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone};
+use futures_util::future::BoxFuture;
 use rstest::rstest;
 use serde_json::json;
-use std::{collections::BTreeSet, sync::Mutex};
+use std::{collections::BTreeSet, marker::PhantomData, sync::Mutex};
+
+async fn inspect(repository: &Repository, reference: EntityRef) -> Result<Inspection> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| super::inspect(repository, outside, reference).await,
+	))
+	.await
+}
 #[derive(Default)]
 struct State {
 	active: bool,
@@ -71,16 +81,38 @@ fn at(n: i64) -> DateTime<Utc> {
 fn run(n: u128, thread: u128, phase: &str) -> RunMetadata {
 	serde_json::from_value(json!({"id":Uuid::from_u128(n),"task_id":Uuid::from_u128(99),"thread_id":Uuid::from_u128(thread),"node":"brave-otter-k3m9q2xa","home_node":"node","agent_id":"agent","agent_version":"1","phase":phase,"control":"ACTIVE","step":0,"revision":1,"observed_input_seq":0,"ledger_worker_ready":true,"error":null,"lease_owner":null,"lease_until":null,"updated_at":at(2000-n as i64)})).unwrap()
 }
-#[async_trait]
 impl InspectionRepository for Repository {
 	fn node_id(&self) -> &str {
 		"node"
 	}
-	async fn begin(&self) -> Result<Box<dyn InspectionScope + '_>> {
-		let mut s = self.state.lock().unwrap();
-		assert!(!s.active);
-		s.active = true;
-		Ok(Box::new(Scope(self)))
+	fn with_scope<'o>(
+		&'o self,
+		_outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn InspectionScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			{
+				let mut s = self.state.lock().unwrap();
+				assert!(!s.active);
+				s.active = true;
+			}
+			let mut scope = Scope(self);
+			let result = work(&mut scope, PhantomData).await;
+			if result.is_ok() {
+				let mut s = self.state.lock().unwrap();
+				assert!(s.active);
+				s.finished = true;
+			}
+			drop(scope);
+			result
+		})
 	}
 }
 #[async_trait]
@@ -203,12 +235,6 @@ impl InspectionScope for Scope<'_> {
 				expired_at: Some(at(30)),
 			})
 			.collect())
-	}
-	async fn finish(self: Box<Self>, inspection: Inspection) -> Result<Inspection> {
-		let mut s = self.0.state.lock().unwrap();
-		assert!(s.active);
-		s.finished = true;
-		Ok(inspection)
 	}
 }
 #[rstest]

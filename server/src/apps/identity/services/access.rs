@@ -819,6 +819,51 @@ impl Access {
 		.map(|value| value.expect("proof Access::scoped always opens"))
 	}
 
+	/// Open an `Access` transaction (ordinary or recovery-proof) under `outside`
+	/// with a boxed `Send` future whose borrow ends at the closure boundary (ADR 0234).
+	pub(crate) fn scoped_boxed_mode<'o, T: Send + 'o>(
+		outside: &'o mut aidash_application::OutsideTx,
+		store: &Store,
+		identity: &SubjectIdentity,
+		proof: bool,
+		work: impl for<'a> FnOnce(&'a mut Self, Within<'a, 'o>) -> BoxFuture<'a, Result<T>> + Send + 'o,
+	) -> BoxFuture<'o, Result<T>> {
+		let setup_store = store.clone();
+		let setup_identity = identity.clone();
+		let operation: BoxFuture<'o, _> = Box::pin(async move {
+			let opened = if proof {
+				Self::begin_proof(&setup_store, &setup_identity).await
+			} else {
+				Self::begin_with_lock(&setup_store, &setup_identity, false).await
+			};
+			let mut access = match opened {
+				Ok(access) => access,
+				Err(error) => {
+					let disposed = !crate::database::native::is_unconfirmed_disposal(&error);
+					return (Err(error), disposed);
+				}
+			};
+			let outcome = work(&mut access, PhantomData).await;
+			access.settle(outcome).await
+		});
+		Box::pin(async move {
+			let (value, starts) = crate::database::native::with_disposal_fence(
+				outside,
+				if proof {
+					"Access::scoped_proof"
+				} else {
+					"Access::scoped"
+				},
+				async move || operation.await,
+			)
+			.await?;
+			if let Some(starts) = starts {
+				Box::pin(starts.after_commit(outside)).await;
+			}
+			Ok(value.expect("mode Access::scoped_boxed_mode always opens"))
+		})
+	}
+
 	/// Variant of [`Self::scoped`] allowing a caller-supplied setup phase (for
 	/// example `access_for_run` binding a worker grant or proof mode) while
 	/// guaranteeing disposal and post-commit hook ordering on `outside`.
@@ -845,6 +890,41 @@ impl Access {
 			Box::pin(starts.after_commit(outside)).await;
 		}
 		Ok(value)
+	}
+
+	/// Open a transaction on `pool` under `scope`, let `prepare` build an
+	/// [`Access`] (and optional guard held until `access.settle` completes),
+	/// and run `work` inside the disposal fence.
+	pub(crate) async fn scoped_with_opened_tx<G, T>(
+		outside: &mut aidash_application::OutsideTx,
+		pool: &crate::database::native::Pool,
+		scope: &aidash_application::tenancy::TenancyScope,
+		prepare: impl AsyncFnOnce(crate::database::native::Transaction) -> Result<(Self, G)>,
+		work: impl for<'a, 'g> AsyncFnOnce(&'a mut Self, &'g G) -> Result<T>,
+	) -> Result<T> {
+		let (value, starts) =
+			crate::database::native::with_disposal_fence(outside, "Access::scoped", async || {
+				let tx = match pool.begin(scope).await {
+					Ok(tx) => tx,
+					Err(error) => return (Err(error), true),
+				};
+				let (mut access, guard) = match prepare(tx).await {
+					Ok(pair) => pair,
+					Err(error) => {
+						let disposed = !crate::database::native::is_unconfirmed_disposal(&error);
+						return (Err(error), disposed);
+					}
+				};
+				let outcome = work(&mut access, &guard).await;
+				let settled = access.settle(outcome).await;
+				drop(guard);
+				settled
+			})
+			.await?;
+		if let Some(starts) = starts {
+			Box::pin(starts.after_commit(outside)).await;
+		}
+		Ok(value.expect("Access::scoped_with_opened_tx always opens"))
 	}
 
 	/// [`Self::scoped_with_setup`] for a caller whose own future must be
@@ -2345,6 +2425,44 @@ impl NativeAccess {
 	}
 	pub async fn begin(store: &Store, identity: &SubjectIdentity) -> Result<Self> {
 		Access::begin(store, identity).await?.into_native()
+	}
+
+	/// Open an ordinary `NativeAccess` transaction under `outside` with a
+	/// boxed `Send` future whose borrow ends at the closure boundary (ADR 0234).
+	pub(crate) fn scoped_boxed_ordinary<'o, T: Send + 'o>(
+		outside: &'o mut aidash_application::OutsideTx,
+		store: &Store,
+		identity: &SubjectIdentity,
+		work: impl for<'a> FnOnce(&'a mut Self, Within<'a, 'o>) -> BoxFuture<'a, Result<T>> + Send + 'o,
+	) -> BoxFuture<'o, Result<T>> {
+		let setup_store = store.clone();
+		let setup_identity = identity.clone();
+		let operation: BoxFuture<'o, _> = Box::pin(async move {
+			let mut access = match Access::begin_with_lock(&setup_store, &setup_identity, false)
+				.await
+				.and_then(Access::into_native)
+			{
+				Ok(access) => access,
+				Err(error) => {
+					let disposed = !crate::database::native::is_unconfirmed_disposal(&error);
+					return (Err(error), disposed);
+				}
+			};
+			let outcome = work(&mut access, PhantomData).await;
+			access.access.settle(outcome).await
+		});
+		Box::pin(async move {
+			let (value, starts) = crate::database::native::with_disposal_fence(
+				outside,
+				"NativeAccess::scoped",
+				async move || operation.await,
+			)
+			.await?;
+			if let Some(starts) = starts {
+				Box::pin(starts.after_commit(outside)).await;
+			}
+			Ok(value.expect("ordinary NativeAccess::scoped_boxed_ordinary always opens"))
+		})
 	}
 
 	pub fn resource(&self, kind: &str, id: impl ToString, attributes: Value) -> Resource {

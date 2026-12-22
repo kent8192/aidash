@@ -91,92 +91,105 @@ pub struct BankState {
 	pub eligible_at: DateTime<Utc>,
 }
 /// Stable UUID keyset pages bounded by both the observed ID and eligibility cut.
-async fn inventory(store: &Store, cut: DateTime<Utc>) -> Result<Vec<BankState>> {
-	let mut lease = Lease::deployment(store, DeploymentScopeReason::MemoryRecovery).await?;
-	let mut after = Uuid::nil();
-	let mut result = Vec::new();
-	loop {
-		let rows = native::query(
-			&Query::select()
-				.columns(
-					["id", "home", "tenant", "thread_id", "participant_id"]
-						.map(|column| (Alias::new("b"), Alias::new(column))),
-				)
-				.columns(
-					[
-						"provider_id",
-						"provider_version",
-						"revision",
-						"recovery_eligible_at",
-					]
-					.map(|column| (Alias::new("memory_bank_settings"), Alias::new(column))),
-				)
-				.from_as(Alias::new("memory_banks"), Alias::new("b"))
-				.join(
-					reinhardt::query::JoinType::InnerJoin,
-					Alias::new("memory_bank_settings"),
-					Expr::col((Alias::new("memory_bank_settings"), Alias::new("bank_id")))
-						.equals((Alias::new("b"), Alias::new("id"))),
-				)
-				.and_where(crate::database::scope::in_deployment(
-					"b.home",
-					store.deployment.as_str(),
-				))
-				.and_where(
-					reinhardt::query::Condition::any()
-						.add(
-							Expr::col((
-								Alias::new("memory_bank_settings"),
-								Alias::new("provider_id"),
-							))
-							.ne(aidash_domain::registry::bindings::memory_defaults::MEMORY_ID),
+async fn inventory(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	cut: DateTime<Utc>,
+) -> Result<Vec<BankState>> {
+	Lease::scoped_deployment(
+		outside,
+		store,
+		DeploymentScopeReason::MemoryRecovery,
+		async |lease| {
+			let mut after = Uuid::nil();
+			let mut result = Vec::new();
+			loop {
+				let rows = native::query(
+					&Query::select()
+						.columns(
+							["id", "home", "tenant", "thread_id", "participant_id"]
+								.map(|column| (Alias::new("b"), Alias::new(column))),
 						)
-						.add(
+						.columns(
+							[
+								"provider_id",
+								"provider_version",
+								"revision",
+								"recovery_eligible_at",
+							]
+							.map(|column| (Alias::new("memory_bank_settings"), Alias::new(column))),
+						)
+						.from_as(Alias::new("memory_banks"), Alias::new("b"))
+						.join(
+							reinhardt::query::JoinType::InnerJoin,
+							Alias::new("memory_bank_settings"),
+							Expr::col((Alias::new("memory_bank_settings"), Alias::new("bank_id")))
+								.equals((Alias::new("b"), Alias::new("id"))),
+						)
+						.and_where(crate::database::scope::in_deployment(
+							"b.home",
+							store.deployment.as_str(),
+						))
+						.and_where(
+							reinhardt::query::Condition::any()
+								.add(
+									Expr::col((
+										Alias::new("memory_bank_settings"),
+										Alias::new("provider_id"),
+									))
+									.ne(aidash_domain::registry::bindings::memory_defaults::MEMORY_ID),
+								)
+								.add(
+									Expr::col((
+										Alias::new("memory_bank_settings"),
+										Alias::new("provider_version"),
+									))
+									.ne(aidash_domain::registry::bindings::memory_defaults::VERSION),
+								),
+						)
+						.and_where(
+							Expr::col((Alias::new("b"), Alias::new("id"))).gt(Expr::value(after)),
+						)
+						.and_where(
 							Expr::col((
 								Alias::new("memory_bank_settings"),
-								Alias::new("provider_version"),
+								Alias::new("recovery_eligible_at"),
 							))
-							.ne(aidash_domain::registry::bindings::memory_defaults::VERSION),
-						),
+							.lte(Expr::value(cut)),
+						)
+						.order_by((Alias::new("b"), Alias::new("id")), Order::Asc)
+						.limit(128)
+						.to_string(PostgresQueryBuilder),
 				)
-				.and_where(Expr::col((Alias::new("b"), Alias::new("id"))).gt(Expr::value(after)))
-				.and_where(
-					Expr::col((
-						Alias::new("memory_bank_settings"),
-						Alias::new("recovery_eligible_at"),
-					))
-					.lte(Expr::value(cut)),
-				)
-				.order_by((Alias::new("b"), Alias::new("id")), Order::Asc)
-				.limit(128)
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_all(&mut **lease.tx())
-		.await?;
-		let length = rows.len();
-		for row in rows {
-			after = row.try_get("id")?;
-			result.push(BankState {
-				id: after,
-				bank: Bank {
-					home: row.try_get("home")?,
-					tenant: row.try_get("tenant")?,
-					thread: row.try_get("thread_id")?,
-					participant: row.try_get("participant_id")?,
-				},
-				provider: EntityRef {
-					id: row.try_get("provider_id")?,
-					version: row.try_get("provider_version")?,
-				},
-				revision: row.try_get("revision")?,
-				eligible_at: row.try_get("recovery_eligible_at")?,
-			});
-		}
-		if length < 128 {
-			break;
-		}
-	}
-	lease.finish(Ok(result)).await
+				.fetch_all(&mut **lease.tx())
+				.await?;
+				let length = rows.len();
+				for row in rows {
+					after = row.try_get("id")?;
+					result.push(BankState {
+						id: after,
+						bank: Bank {
+							home: row.try_get("home")?,
+							tenant: row.try_get("tenant")?,
+							thread: row.try_get("thread_id")?,
+							participant: row.try_get("participant_id")?,
+						},
+						provider: EntityRef {
+							id: row.try_get("provider_id")?,
+							version: row.try_get("provider_version")?,
+						},
+						revision: row.try_get("revision")?,
+						eligible_at: row.try_get("recovery_eligible_at")?,
+					});
+				}
+				if length < 128 {
+					break;
+				}
+			}
+			Ok(result)
+		},
+	)
+	.await
 }
 fn retired(error: &Error) -> bool {
 	matches!(
@@ -190,19 +203,26 @@ fn retired(error: &Error) -> bool {
 	)
 }
 async fn live_policy(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	bank: &Bank,
 ) -> Result<Option<(bank_settings::Settings, Policy)>> {
 	let internal = bypass(store);
-	let mut lease = Lease::deployment(&internal, DeploymentScopeReason::MemoryRecovery).await?;
-	let result = configuration(&mut lease, bank).await;
-	match lease.finish(result).await {
+	match Lease::scoped_deployment(
+		outside,
+		&internal,
+		DeploymentScopeReason::MemoryRecovery,
+		async |lease| configuration(lease, bank).await,
+	)
+	.await
+	{
 		Ok(value) => Ok(Some(value)),
 		Err(error) if retired(&error) => Ok(None),
 		Err(error) => Err(error),
 	}
 }
 async fn eligible(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	archive: &Archive,
 	epoch: Option<Uuid>,
@@ -219,7 +239,7 @@ async fn eligible(
 	{
 		return Ok(false);
 	}
-	let Some((settings, policy)) = live_policy(store, &archive.bank).await? else {
+	let Some((settings, policy)) = live_policy(outside, store, &archive.bank).await? else {
 		return Ok(false);
 	};
 	Ok(settings.revision == archive.settings_revision
@@ -272,6 +292,7 @@ pub struct BackupReport {
 }
 
 async fn transfer(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	remote: &dyn RecoveryObjects,
 	directory: &Path,
@@ -280,6 +301,7 @@ async fn transfer(
 	let bytes = recovery::bytes(path)?;
 	let archive: Archive = recovery::decode(&bytes)?;
 	if !eligible(
+		outside,
 		store,
 		&archive,
 		Some(external(store, directory)?.load()?.epoch),
@@ -304,7 +326,7 @@ async fn transfer(
 		.get(&name, Some(&generation))
 		.await?
 		.ok_or(Error::SemanticUnavailable)?;
-	if saved.bytes != bytes || !eligible(store, &archive, None, Utc::now()).await? {
+	if saved.bytes != bytes || !eligible(outside, store, &archive, None, Utc::now()).await? {
 		return Err(Error::SemanticUnavailable);
 	}
 	std::fs::remove_file(path)?;
@@ -313,13 +335,14 @@ async fn transfer(
 }
 /// Continue after a failed bank; a successful receipt accounts for the entire cut.
 pub async fn backup_all(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	directory: &Path,
 	remote: Arc<dyn RecoveryObjects>,
 	limits: SpoolLimits,
 ) -> Result<BackupReport> {
 	let cut = Utc::now();
-	let banks = inventory(store, cut).await?;
+	let banks = inventory(outside, store, cut).await?;
 	let spool = directory.join("spool");
 	std::fs::create_dir_all(&spool)?;
 	let lock = std::fs::OpenOptions::new()
@@ -351,7 +374,7 @@ pub async fn backup_all(
 		}
 		let valid = match recovery::read::<Archive>(&path) {
 			Ok(archive) => {
-				if eligible(store, &archive, None, cut).await? {
+				if eligible(outside, store, &archive, None, cut).await? {
 					pending.push((path.clone(), archive.bank));
 					true
 				} else {
@@ -374,16 +397,17 @@ pub async fn backup_all(
 	};
 	for bank in banks {
 		let result: Result<&'static str> = async {
-			if live_policy(store, &bank.bank).await?.is_none() {
+			if live_policy(outside, store, &bank.bank).await?.is_none() {
 				return Ok("retired");
 			}
 			// One retry per bank per run leaves time for later banks. A valid unsent
 			// file is retained on error, never evicted to fit a replacement.
 			if let Some((path, _)) = pending.iter().find(|(_, selected)| selected == &bank.bank) {
-				transfer(store, remote.as_ref(), directory, path).await?;
+				transfer(outside, store, remote.as_ref(), directory, path).await?;
 			}
-			let path = backup_to(store, directory, bank.bank.clone(), Some(limits)).await?;
-			transfer(store, remote.as_ref(), directory, &path).await?;
+			let path =
+				backup_to(outside, store, directory, bank.bank.clone(), Some(limits)).await?;
+			transfer(outside, store, remote.as_ref(), directory, &path).await?;
 			Ok("verified")
 		}
 		.await;
@@ -414,9 +438,13 @@ pub struct PruneReport {
 	pub stale: Vec<Uuid>,
 }
 /// No local filesystem or native-memory gate is consulted here.
-pub async fn prune_remote(store: &Store, remote: Arc<dyn RecoveryObjects>) -> Result<PruneReport> {
+pub async fn prune_remote(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	remote: Arc<dyn RecoveryObjects>,
+) -> Result<PruneReport> {
 	let now = Utc::now();
-	let banks = inventory(store, now).await?;
+	let banks = inventory(outside, store, now).await?;
 	let mut report = PruneReport {
 		event: "memory_recovery_prune_succeeded",
 		stale_count: 0,
@@ -436,7 +464,7 @@ pub async fn prune_remote(store: &Store, remote: Arc<dyn RecoveryObjects>) -> Re
 				// A concurrent backup can upload after this pass captured its cut.
 				// Defer that copy; temporal ineligibility at an older cut is not expiry.
 				Ok(archive) if archive.created_at > now => return Ok(()),
-				Ok(archive) => eligible(store, archive, None, now).await?,
+				Ok(archive) => eligible(outside, store, archive, None, now).await?,
 				Err(_) => false,
 			};
 			if !valid {
@@ -459,7 +487,7 @@ pub async fn prune_remote(store: &Store, remote: Arc<dyn RecoveryObjects>) -> Re
 		}
 	}
 	for bank in banks {
-		if live_policy(store, &bank.bank).await?.is_none() {
+		if live_policy(outside, store, &bank.bank).await?.is_none() {
 			continue;
 		}
 		let since = latest.get(&bank.id).copied().unwrap_or(bank.eligible_at);
@@ -499,6 +527,7 @@ pub struct HomeReport {
 /// Reconcile current bodies first. Archive bodies are admitted only when their
 /// exact identities and digests match the independently reconstructed floors.
 pub async fn reconcile_all(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	directory: &Path,
 	remote: Arc<dyn RecoveryObjects>,
@@ -511,7 +540,7 @@ pub async fn reconcile_all(
 	}
 	let internal = bypass(store);
 	let initial = recovery.load()?;
-	let banks = inventory(&internal, Utc::now()).await?;
+	let banks = inventory(outside, &internal, Utc::now()).await?;
 	let mut archives = Vec::new();
 	let mut archive_attempted = false;
 	let mut report = HomeReport {
@@ -525,7 +554,7 @@ pub async fn reconcile_all(
 		withheld: 0,
 	};
 	for bank in &banks {
-		let Some((settings, policy)) = live_policy(&internal, &bank.bank).await? else {
+		let Some((settings, policy)) = live_policy(outside, &internal, &bank.bank).await? else {
 			// Retired banks remain inaccessible under live authority. Their floors
 			// stay in the history even when no current bank may serve their bodies.
 			report.withheld += initial
@@ -541,11 +570,15 @@ pub async fn reconcile_all(
 			));
 		}
 		if !archive_attempted {
-			let mut snapshot =
-				Lease::deployment(&internal, DeploymentScopeReason::MemoryRecovery).await?;
-			let current =
-				selected(&mut snapshot, &bank.bank, policy.retention.max_unit_records).await?;
-			snapshot.finish(Ok(())).await?;
+			let current = Lease::scoped_deployment(
+				outside,
+				&internal,
+				DeploymentScopeReason::MemoryRecovery,
+				async |snapshot| {
+					selected(snapshot, &bank.bank, policy.retention.max_unit_records).await
+				},
+			)
+			.await?;
 			let needed = initial.units.iter().any(|(id, floor)| {
 				floor.bank == bank.bank
 					&& !floor.deleted
@@ -566,7 +599,15 @@ pub async fn reconcile_all(
 						let Ok(archive) = recovery::decode::<Archive>(&object.bytes) else {
 							continue;
 						};
-						if eligible(&internal, &archive, Some(initial.epoch), Utc::now()).await? {
+						if eligible(
+							outside,
+							&internal,
+							&archive,
+							Some(initial.epoch),
+							Utc::now(),
+						)
+						.await?
+						{
 							result.push(archive);
 						}
 					}
@@ -579,50 +620,54 @@ pub async fn reconcile_all(
 				}
 			}
 		}
-		let mut lease = Lease::deployment(&internal, DeploymentScopeReason::MemoryRecovery).await?;
-		let result: Result<()> = async {
-			repository::lock_thread(&mut lease, bank.bank.thread, true).await?;
-			let id = repository::bank_id(&mut lease, &bank.bank, false)
-				.await?
-				.ok_or(Error::Forbidden)?;
-			let current =
-				selected(&mut lease, &bank.bank, policy.retention.max_unit_records).await?;
-			for unit in &current {
-				if !initial.units.contains_key(&unit.id) {
-					return Err(Error::SemanticUnavailable);
-				}
-			}
-			for (unit_id, floor) in initial
-				.units
-				.iter()
-				.filter(|(_, floor)| floor.bank == bank.bank)
-			{
-				let current = units::load(&mut lease, *unit_id, true).await?;
-				if current
-					.as_ref()
-					.is_some_and(|unit| initial.matches(unit).unwrap_or(false))
-				{
-					continue;
-				}
-				let copied = archives
-					.iter()
-					.filter(|archive| archive.bank == bank.bank)
-					.flat_map(|archive| &archive.units)
-					.find(|unit| unit.id == *unit_id && initial.current(unit).unwrap_or(false));
-				if let Some(unit) = copied {
-					let origin = unit_origins::load(&mut lease, unit.id).await?;
-					if origin.is_some_and(|origin| origin.revision == floor.revision) {
-						repository::restore_body(&mut lease, id, unit).await?;
+		Lease::scoped_deployment(
+			outside,
+			&internal,
+			DeploymentScopeReason::MemoryRecovery,
+			async |lease| {
+				repository::lock_thread(lease, bank.bank.thread, true).await?;
+				let id = repository::bank_id(lease, &bank.bank, false)
+					.await?
+					.ok_or(Error::Forbidden)?;
+				let current =
+					selected(lease, &bank.bank, policy.retention.max_unit_records).await?;
+				for unit in &current {
+					if !initial.units.contains_key(&unit.id) {
+						return Err(Error::SemanticUnavailable);
 					}
 				}
-				// Absent SQL identities with no matching body remain absent. The
-				// conservative floor is retained and is never fabricated from SQL.
-			}
-			Ok(())
-		}
-		.await;
-		lease.finish(result).await?;
+				for (unit_id, floor) in initial
+					.units
+					.iter()
+					.filter(|(_, floor)| floor.bank == bank.bank)
+				{
+					let current = units::load(lease, *unit_id, true).await?;
+					if current
+						.as_ref()
+						.is_some_and(|unit| initial.matches(unit).unwrap_or(false))
+					{
+						continue;
+					}
+					let copied = archives
+						.iter()
+						.filter(|archive| archive.bank == bank.bank)
+						.flat_map(|archive| &archive.units)
+						.find(|unit| unit.id == *unit_id && initial.current(unit).unwrap_or(false));
+					if let Some(unit) = copied {
+						let origin = unit_origins::load(lease, unit.id).await?;
+						if origin.is_some_and(|origin| origin.revision == floor.revision) {
+							repository::restore_body(lease, id, unit).await?;
+						}
+					}
+					// Absent SQL identities with no matching body remain absent. The
+					// conservative floor is retained and is never fabricated from SQL.
+				}
+				Ok(())
+			},
+		)
+		.await?;
 		let result = finish(
+			outside,
 			&internal,
 			&recovery,
 			&bank.bank,
@@ -634,7 +679,7 @@ pub async fn reconcile_all(
 		report.restored += result.restored;
 		report.withheld += result.withheld;
 	}
-	if inventory(&internal, Utc::now()).await? != banks {
+	if inventory(outside, &internal, Utc::now()).await? != banks {
 		return Err(Error::Conflict(
 			"bank inventory changed during Home reconciliation".into(),
 		));
@@ -652,6 +697,7 @@ pub async fn reconcile_all(
 /// Recheck current policy/source/authority and complete inventory immediately
 /// before claiming Resume; any new withholding changes the evidence head.
 pub async fn resume(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	directory: &Path,
 	remote: Arc<dyn RecoveryObjects>,
@@ -666,7 +712,7 @@ pub async fn resume(
 		return Err(Error::Forbidden);
 	}
 	if recovery.reconstructed()? && recovery.publication_head()?.recovering {
-		let current = reconcile_all(store, directory, remote).await?;
+		let current = reconcile_all(outside, store, directory, remote).await?;
 		if current.head != report.head
 			|| current.banks != report.banks
 			|| current.restored != report.restored

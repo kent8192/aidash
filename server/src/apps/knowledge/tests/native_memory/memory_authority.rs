@@ -195,7 +195,7 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 	.unwrap();
 	// The Node conversation leaves the index unconfigured. Give Built-in Memory
 	// the fixture's embedding endpoint before the Agent recalls from the Thread.
-	aidash_server::semantic::service::configure(&f.store, &actor, conversation.thread.id, aidash_server::semantic::ConfigureIndex {
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| aidash_server::semantic::service::configure(outside, &f.store, &actor, conversation.thread.id, aidash_server::semantic::ConfigureIndex {
         expected_revision: 0,
         acknowledge_memory_embeddings: false,
         spec: aidash_server::semantic::IndexSpec {
@@ -203,7 +203,7 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
             vector: aidash_domain::semantic::VectorConfig { provider:"postgres".into(), endpoint:"local".into(), credential_env:None },
             enabled:true, auto_context:false, max_sources:64, max_results:4, max_result_tokens:8192, max_input_bytes:16384, max_image_bytes: 8 * 1024 * 1024, max_images: 256,
         },
-    }).await.unwrap();
+    }).await)).await.unwrap();
 	let coordinator_run = f
 		.store
 		.runs(&TEST_FIXTURE)

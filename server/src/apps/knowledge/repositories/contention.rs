@@ -74,80 +74,119 @@ async fn cached_stamp_waits_for_upgrade_without_holding_the_participant(
 	)
 	.await;
 	let actor = fixture::administrator(&store).await;
-	let participant = memory::create_participant(
-		&store,
-		&actor,
-		thread,
-		memory::CreateParticipant {
-			agent: fixture::reference("a"),
-		},
-	)
-	.await
-	.unwrap();
-	let mut initial = Lease::begin(&store, &actor, thread).await.unwrap();
-	let selection = aidash_domain::semantic::remote::NativeRequest {
-		participant: participant.id,
-		expected_revision: 1,
-		provider: fixture::builtin_memory(),
-	};
-	let cached = remote_memory::bind(
-		store.deployment.as_str(),
-		&mut initial,
-		thread,
-		&selection,
-		None,
-	)
-	.await
-	.unwrap();
-	initial.finish(Ok(())).await.unwrap();
+	let (participant, cached) =
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			let participant = memory::create_participant(
+				outside,
+				&store,
+				&actor,
+				thread,
+				memory::CreateParticipant {
+					agent: fixture::reference("a"),
+				},
+			)
+			.await
+			.unwrap();
+			let selection = aidash_domain::semantic::remote::NativeRequest {
+				participant: participant.id,
+				expected_revision: 1,
+				provider: fixture::builtin_memory(),
+			};
+			let cached = Lease::scoped(outside, &store, &actor, thread, async |initial| {
+				remote_memory::bind(store.deployment.as_str(), initial, thread, &selection, None)
+					.await
+			})
+			.await
+			.unwrap();
+			(participant, cached)
+		}))
+		.await;
+	let selection_participant = participant.id;
 
 	// Queue the upgrade first. A later SHARE request on the Thread waits
 	// behind it, and must leave the participant available for UPDATE.
-	let mut gate = Lease::within(&store, &TEST_FIXTURE).await.unwrap();
-	native_memory::lock_thread(&mut gate, thread, true)
-		.await
-		.unwrap();
-	let blocker = pid(&mut gate).await;
-	let upgrade = memory::upgrade_participant(
-		&store,
-		&actor,
-		participant.bank,
-		memory::UpgradeParticipant {
-			agent: fixture::reference("a"),
-			expected_revision: 1,
-		},
-	);
-	let reader = async {
-		let writer = waiter(&store, blocker).await;
-		let mut lease = Lease::begin(&store, &actor, thread).await.unwrap();
-		let reader_pid = pid(&mut lease).await;
-		let stamp = remote_memory::stamp(&store, &mut lease, &cached);
-		let release = async {
-			assert_eq!(waiter(&store, writer).await, reader_pid);
-			native::query(
-				&Query::select()
-					.column(Alias::new("id"))
-					.from(Alias::new("memory_participants"))
-					.and_where(Expr::col("id").eq(Expr::value(selection.participant)))
-					.lock(LockType::Update)
-					.lock_behavior(LockBehavior::Nowait)
-					.to_string(PostgresQueryBuilder),
-			)
-			.fetch_one(&mut **gate.tx())
+	let (blocker_tx, blocker_rx) = tokio::sync::oneshot::channel();
+	let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+	let gate_store = store.clone();
+	let gate_task = tokio::spawn(async move {
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			Lease::scoped_within(outside, &gate_store, &TEST_FIXTURE, async |gate| {
+				native_memory::lock_thread(gate, thread, true)
+					.await
+					.unwrap();
+				let blocker = pid(gate).await;
+				blocker_tx.send(blocker).unwrap();
+				release_rx.await.unwrap();
+				native::query(
+					&Query::select()
+						.column(Alias::new("id"))
+						.from(Alias::new("memory_participants"))
+						.and_where(Expr::col("id").eq(Expr::value(selection_participant)))
+						.lock(LockType::Update)
+						.lock_behavior(LockBehavior::Nowait)
+						.to_string(PostgresQueryBuilder),
+				)
+				.fetch_one(&mut **gate.tx())
+				.await
+				.expect("stamp locked the participant before the Thread");
+				Ok(())
+			})
 			.await
-			.expect("stamp locked the participant before the Thread");
-			gate.finish(Ok(())).await.unwrap();
-		};
-		let (result, ()) = tokio::join!(stamp, release);
-		assert!(matches!(
-			lease.finish(result).await,
-			Err(Error::Conflict(_))
-		));
-	};
-	let (updated, ()) = tokio::time::timeout(Duration::from_secs(25), async {
-		tokio::join!(upgrade, reader)
+			.unwrap();
+		}))
+		.await;
+	});
+	let blocker = blocker_rx.await.unwrap();
+	let upgrade_store = store.clone();
+	let upgrade_actor = actor.clone();
+	let upgrade_bank = participant.bank;
+	let upgrade = tokio::spawn(async move {
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			memory::upgrade_participant(
+				outside,
+				&upgrade_store,
+				&upgrade_actor,
+				upgrade_bank,
+				memory::UpgradeParticipant {
+					agent: fixture::reference("a"),
+					expected_revision: 1,
+				},
+			)
+			.await
+		}))
+		.await
+	});
+	let reader_store = store.clone();
+	let reader_actor = actor.clone();
+	let (reader_pid_tx, reader_pid_rx) = tokio::sync::oneshot::channel();
+	let reader_task = tokio::spawn(async move {
+		let writer = waiter(&reader_store, blocker).await;
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			Lease::scoped(
+				outside,
+				&reader_store,
+				&reader_actor,
+				thread,
+				async |lease| {
+					let reader_pid = pid(lease).await;
+					reader_pid_tx.send((writer, reader_pid)).unwrap();
+					remote_memory::stamp(&reader_store, lease, &cached).await
+				},
+			)
+			.await
+		}))
+		.await
+	});
+	let (updated, reader_result) = tokio::time::timeout(Duration::from_secs(25), async {
+		let (writer, reader_pid) = reader_pid_rx.await.unwrap();
+		assert_eq!(waiter(&store, writer).await, reader_pid);
+		release_tx.send(()).unwrap();
+		let (gate, updated, reader_result) = tokio::join!(gate_task, upgrade, reader_task);
+		gate.unwrap();
+		(updated.unwrap(), reader_result.unwrap())
 	})
 	.await
 	.unwrap();
+	assert!(matches!(reader_result, Err(Error::Conflict(_))));
 	assert_eq!(updated.unwrap().revision, 2);
 }

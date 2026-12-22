@@ -1,7 +1,8 @@
 //! Native journal statements retain row locks, database clock, conditional dispatch and attempt fences.
 use crate::{Error as NativeError, Result as NativeResult, store::Store};
 use aidash_application::{
-	Error, Result,
+	Error, OutsideTx, Result,
+	outside_tx::Within,
 	ports::semantic::remote_journal::{JournalRepository, JournalScope},
 };
 use aidash_domain::semantic::{
@@ -13,11 +14,13 @@ use aidash_domain::semantic::{
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use futures_util::future::BoxFuture;
 use reinhardt::query::{
 	Alias, ColumnRef::Asterisk, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::Value;
+use std::marker::PhantomData;
 use uuid::Uuid;
 fn a(name: &str) -> Alias {
 	Alias::new(name)
@@ -109,7 +112,6 @@ pub(crate) struct Repository<'a> {
 	pub(crate) scope: aidash_application::tenancy::TenancyScope,
 }
 pub(crate) enum Transaction<'a> {
-	Owned(crate::database::native::Transaction),
 	Borrowed(&'a mut crate::database::native::Transaction),
 }
 pub(crate) struct Scope<'a> {
@@ -119,19 +121,42 @@ pub(crate) struct Scope<'a> {
 impl Scope<'_> {
 	fn connection(&mut self) -> &mut crate::database::native::Transaction {
 		match &mut self.transaction {
-			Transaction::Owned(tx) => tx,
 			Transaction::Borrowed(tx) => tx,
 		}
 	}
 }
 #[async_trait]
 impl JournalRepository for Repository<'_> {
-	async fn begin(&self) -> Result<Box<dyn JournalScope + '_>> {
-		let tx = self.store.pool.begin(&self.scope).await?;
-		Ok(Box::new(Scope {
-			store: self.store.as_ref(),
-			transaction: Transaction::Owned(tx),
-		}))
+	fn with_scope<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn JournalScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>> {
+		let store = self.store.as_ref();
+		Box::pin(async move {
+			store
+				.pool
+				.scoped_boxed(outside, &self.scope, move |tx, _within| {
+					Box::pin(async move {
+						let mut scope = Scope {
+							store,
+							transaction: Transaction::Borrowed(tx),
+						};
+						work(&mut scope, PhantomData)
+							.await
+							.map_err(crate::Error::from)
+					})
+				})
+				.await
+				.map_err(Into::into)
+		})
 	}
 	async fn bound(&self, id: Uuid) -> Result<State> {
 		let result: NativeResult<Record> = async {
@@ -752,18 +777,9 @@ impl JournalScope for Scope<'_> {
 	async fn event(&mut self, thread: Uuid, kind: &str, data: Value) -> Result<()> {
 		let store = self.store;
 		match &mut self.transaction {
-			Transaction::Owned(tx) => store.event(tx, Some(thread), kind, data).await,
 			Transaction::Borrowed(tx) => store.event(tx, Some(thread), kind, data).await,
 		}
 		.map(|_| ())
 		.map_err(Into::into)
-	}
-	async fn commit(self: Box<Self>) -> Result<()> {
-		match self.transaction {
-			Transaction::Owned(tx) => tx.commit().await.map_err(Into::into),
-			Transaction::Borrowed(_) => {
-				Err(Error::Internal("journal commit scope invariant".into()))
-			}
-		}
 	}
 }

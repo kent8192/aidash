@@ -566,29 +566,33 @@ mod tests {
 			participant: None,
 		};
 
-		{
-			let mut lease = Lease::begin(&store, &actor, thread).await.unwrap();
-			assert!(
-				can_read_published_node(&mut lease, &bank, &origin.to_string(), "acme")
-					.await
-					.unwrap()
-			);
-			let private = Bank {
-				participant: Some(Uuid::now_v7()),
-				..bank.clone()
-			};
-			assert!(
-				!can_read_published_node(&mut lease, &private, &origin.to_string(), "acme")
-					.await
-					.unwrap()
-			);
-			assert!(
-				!can_read_published_node(&mut lease, &bank, &origin.to_string(), "other")
-					.await
-					.unwrap()
-			);
-			lease.finish(Ok(())).await.unwrap();
-		}
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			Lease::scoped(outside, &store, &actor, thread, async |lease| {
+				assert!(
+					can_read_published_node(lease, &bank, &origin.to_string(), "acme")
+						.await
+						.unwrap()
+				);
+				let private = Bank {
+					participant: Some(Uuid::now_v7()),
+					..bank.clone()
+				};
+				assert!(
+					!can_read_published_node(lease, &private, &origin.to_string(), "acme")
+						.await
+						.unwrap()
+				);
+				assert!(
+					!can_read_published_node(lease, &bank, &origin.to_string(), "other")
+						.await
+						.unwrap()
+				);
+				Ok(())
+			})
+			.await
+			.unwrap();
+		}))
+		.await;
 
 		let policy = serde_json::json!({
 			"tenant": "acme",
@@ -610,13 +614,19 @@ mod tests {
 		)
 		.await
 		.unwrap();
-		let mut lease = Lease::begin(&store, &actor, thread).await.unwrap();
-		assert!(
-			!can_read_published_node(&mut lease, &bank, &origin.to_string(), "acme")
-				.await
-				.unwrap()
-		);
-		lease.finish(Ok(())).await.unwrap();
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			Lease::scoped(outside, &store, &actor, thread, async |lease| {
+				assert!(
+					!can_read_published_node(lease, &bank, &origin.to_string(), "acme")
+						.await
+						.unwrap()
+				);
+				Ok(())
+			})
+			.await
+			.unwrap();
+		}))
+		.await;
 	}
 
 	#[rstest]
@@ -739,86 +749,75 @@ mod tests {
 			deletion_marks: vec![],
 		};
 		let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
-		let mut lease = super::super::access::Lease::within(&store, &scope)
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			super::super::access::Lease::scoped_within(outside, &store, &scope, async |lease| {
+				assert_eq!(
+					get(&mut **lease.tx(), "acme").await.unwrap().0,
+					SharingScope::TenantAgent
+				);
+				assert_eq!(
+					set(&mut **lease.tx(), "acme", SharingScope::TenantAgent, 0)
+						.await
+						.unwrap(),
+					1
+				);
+				let audience = RecallAudience {
+					scope: SharingScope::TenantAgent,
+					same_thread: false,
+					legacy_agent_sharing: true,
+					duty: None,
+				};
+				let reader = Reader {
+					agent: "a",
+					audience,
+					node_shared: false,
+					thread_read: true,
+				};
+				let other = Reader {
+					agent: "other-agent",
+					audience,
+					node_shared: false,
+					thread_read: true,
+				};
+				assert!(reader.provenance(lease, &unit, 16, false).await.unwrap());
+				assert!(!other.provenance(lease, &unit, 16, false).await.unwrap());
+				// A Node's shared bank ignores the Agent, but a Journal range still
+				// needs the requester's read of its Thread; Drive files need none.
+				let shared = |thread_read| Reader {
+					agent: "other-agent",
+					audience,
+					node_shared: true,
+					thread_read,
+				};
+				assert!(shared(true).permits(lease, &unit, 16).await.unwrap());
+				assert!(!shared(false).permits(lease, &unit, 16).await.unwrap());
+				let drive = Unit {
+					content: Content {
+						evidence: vec![Evidence::DriveFile {
+							file: aidash_domain::drive::FileEvidence {
+								drive_id: Uuid::now_v7(),
+								version: 1,
+								entry_id: Uuid::now_v7(),
+								digest: "d".into(),
+							},
+						}],
+						..unit.content.clone()
+					},
+					..unit.clone()
+				};
+				assert!(shared(false).permits(lease, &drive, 16).await.unwrap());
+				unit.content.evidence.push(Evidence::JournalRange {
+					run_id: runs[1],
+					from_seq: 1,
+					through_seq: 1,
+				});
+				assert!(!reader.provenance(lease, &unit, 16, false).await.unwrap());
+				Ok(())
+			})
 			.await
 			.unwrap();
-		assert_eq!(
-			get(&mut **lease.tx(), "acme").await.unwrap().0,
-			SharingScope::TenantAgent
-		);
-		assert_eq!(
-			set(&mut **lease.tx(), "acme", SharingScope::TenantAgent, 0)
-				.await
-				.unwrap(),
-			1
-		);
-		let audience = RecallAudience {
-			scope: SharingScope::TenantAgent,
-			same_thread: false,
-			legacy_agent_sharing: true,
-			duty: None,
-		};
-		let reader = Reader {
-			agent: "a",
-			audience,
-			node_shared: false,
-			thread_read: true,
-		};
-		let other = Reader {
-			agent: "other-agent",
-			audience,
-			node_shared: false,
-			thread_read: true,
-		};
-		assert!(
-			reader
-				.provenance(&mut lease, &unit, 16, false)
-				.await
-				.unwrap()
-		);
-		assert!(
-			!other
-				.provenance(&mut lease, &unit, 16, false)
-				.await
-				.unwrap()
-		);
-		// A Node's shared bank ignores the Agent, but a Journal range still
-		// needs the requester's read of its Thread; Drive files need none.
-		let shared = |thread_read| Reader {
-			agent: "other-agent",
-			audience,
-			node_shared: true,
-			thread_read,
-		};
-		assert!(shared(true).permits(&mut lease, &unit, 16).await.unwrap());
-		assert!(!shared(false).permits(&mut lease, &unit, 16).await.unwrap());
-		let drive = Unit {
-			content: Content {
-				evidence: vec![Evidence::DriveFile {
-					file: aidash_domain::drive::FileEvidence {
-						drive_id: Uuid::now_v7(),
-						version: 1,
-						entry_id: Uuid::now_v7(),
-						digest: "d".into(),
-					},
-				}],
-				..unit.content.clone()
-			},
-			..unit.clone()
-		};
-		assert!(shared(false).permits(&mut lease, &drive, 16).await.unwrap());
-		unit.content.evidence.push(Evidence::JournalRange {
-			run_id: runs[1],
-			from_seq: 1,
-			through_seq: 1,
-		});
-		assert!(
-			!reader
-				.provenance(&mut lease, &unit, 16, false)
-				.await
-				.unwrap()
-		);
-		lease.finish(Ok(())).await.unwrap();
+		}))
+		.await;
 	}
 
 	/// A bank with no `memory_bank_settings` row is the initial Built-in
@@ -878,118 +877,125 @@ mod tests {
 			)
 			.await
 			.unwrap();
-		let mut lease = super::super::access::Lease::deployment(
-			&store,
-			aidash_application::tenancy::DeploymentScopeReason::MemoryRecovery,
-		)
-		.await
-		.unwrap();
-		let bank_id = super::super::native_memory::bank_id(&mut lease, &bank, true)
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			super::super::access::Lease::scoped_deployment(
+				outside,
+				&store,
+				aidash_application::tenancy::DeploymentScopeReason::MemoryRecovery,
+				async |lease| {
+					let bank_id = super::super::native_memory::bank_id(lease, &bank, true)
+						.await
+						.unwrap()
+						.unwrap();
+					let mut unit = Unit {
+						id: Uuid::now_v7(),
+						bank: bank.clone(),
+						revision: 1,
+						content: Content {
+							mental_model: None,
+							text: "fact".into(),
+							kind: Kind::World,
+							learning: Learning::Fact,
+							verification: Verification::Recorded,
+							occurred: None,
+							entities: vec![],
+							evidence: vec![Evidence::JournalRange {
+								run_id: Uuid::now_v7(),
+								from_seq: 1,
+								through_seq: 1,
+							}],
+							links: vec![],
+						},
+						learned_at: chrono::Utc::now(),
+						updated_at: chrono::Utc::now(),
+						deleted: false,
+						stale: false,
+						deletion_marks: vec![],
+					};
+					unit.learned_at = unit.learned_at.trunc_subsecs(6);
+					unit.updated_at = unit.updated_at.trunc_subsecs(6);
+					// A bank without settings is not "built-in" to `units::load`, so the
+					// unit also has to be current in this transaction's recovery fence.
+					lease.tx().observe_memory(&unit).unwrap();
+					let mut columns = ["id", "bank_id", "revision"].map(Alias::new).to_vec();
+					columns.extend(super::super::native_memory::content_columns());
+					columns.extend(
+						[
+							"learned_at",
+							"updated_at",
+							"deleted",
+							"stale",
+							"tenant",
+							"request_scoped",
+						]
+						.map(Alias::new),
+					);
+					let mut select = Query::select();
+					select
+						.expr(Expr::value(unit.id))
+						.expr(Expr::value(bank_id))
+						.expr(Expr::value(unit.revision));
+					for value in super::super::native_memory::content_values(&unit.content).unwrap()
+					{
+						select.expr(value);
+					}
+					select
+						.expr(Expr::value(unit.learned_at.trunc_subsecs(6)))
+						.expr(Expr::value(unit.updated_at.trunc_subsecs(6)))
+						.expr(Expr::value(unit.deleted))
+						.expr(Expr::value(unit.stale))
+						.expr(Expr::value(unit.bank.tenant.clone()))
+						.expr(Expr::value(false));
+					native::query(
+						&Query::insert()
+							.into_table(Alias::new("memory_units"))
+							.columns(columns)
+							.from_subquery(select)
+							.to_string(PostgresQueryBuilder),
+					)
+					.execute(&mut **lease.tx())
+					.await
+					.unwrap();
+					let run = aidash_domain::Run {
+						id: Uuid::now_v7(),
+						task_id: Uuid::now_v7(),
+						thread_id: reader,
+						node: aidash_domain::nodes::NodeName::derived("acme"),
+						home_node: home,
+						agent_id: "a".into(),
+						agent_version: "1.0.0".into(),
+						state_version: Default::default(),
+						state: aidash_domain::run_state::RunState::Completed(
+							aidash_domain::run_state::TerminalState {},
+						),
+						recovery: Default::default(),
+						control: aidash_domain::entities::RunControl::Active,
+						control_revision: 0,
+						control_source: Default::default(),
+						context: Default::default(),
+						step: 0,
+						revision: 1,
+						observed_input_seq: 0,
+						ledger_worker_ready: true,
+						error: None,
+						lease_owner: None,
+						lease_until: None,
+						updated_at: chrono::Utc::now(),
+					};
+					let result = crate::apps::knowledge::services::memory_context::current_unit(
+						&store, lease, &run, &unit,
+					)
+					.await;
+					assert!(
+						matches!(&result, Err(Error::Forbidden)),
+						"an initial built-in bank must still require the requester read: {result:?}"
+					);
+					Ok(())
+				},
+			)
 			.await
-			.unwrap()
 			.unwrap();
-		let mut unit = Unit {
-			id: Uuid::now_v7(),
-			bank: bank.clone(),
-			revision: 1,
-			content: Content {
-				mental_model: None,
-				text: "fact".into(),
-				kind: Kind::World,
-				learning: Learning::Fact,
-				verification: Verification::Recorded,
-				occurred: None,
-				entities: vec![],
-				evidence: vec![Evidence::JournalRange {
-					run_id: Uuid::now_v7(),
-					from_seq: 1,
-					through_seq: 1,
-				}],
-				links: vec![],
-			},
-			learned_at: chrono::Utc::now(),
-			updated_at: chrono::Utc::now(),
-			deleted: false,
-			stale: false,
-			deletion_marks: vec![],
-		};
-		unit.learned_at = unit.learned_at.trunc_subsecs(6);
-		unit.updated_at = unit.updated_at.trunc_subsecs(6);
-		// A bank without settings is not "built-in" to `units::load`, so the
-		// unit also has to be current in this transaction's recovery fence.
-		lease.tx().observe_memory(&unit).unwrap();
-		let mut columns = ["id", "bank_id", "revision"].map(Alias::new).to_vec();
-		columns.extend(super::super::native_memory::content_columns());
-		columns.extend(
-			[
-				"learned_at",
-				"updated_at",
-				"deleted",
-				"stale",
-				"tenant",
-				"request_scoped",
-			]
-			.map(Alias::new),
-		);
-		let mut select = Query::select();
-		select
-			.expr(Expr::value(unit.id))
-			.expr(Expr::value(bank_id))
-			.expr(Expr::value(unit.revision));
-		for value in super::super::native_memory::content_values(&unit.content).unwrap() {
-			select.expr(value);
-		}
-		select
-			.expr(Expr::value(unit.learned_at.trunc_subsecs(6)))
-			.expr(Expr::value(unit.updated_at.trunc_subsecs(6)))
-			.expr(Expr::value(unit.deleted))
-			.expr(Expr::value(unit.stale))
-			.expr(Expr::value(unit.bank.tenant.clone()))
-			.expr(Expr::value(false));
-		native::query(
-			&Query::insert()
-				.into_table(Alias::new("memory_units"))
-				.columns(columns)
-				.from_subquery(select)
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut **lease.tx())
-		.await
-		.unwrap();
-		let run = aidash_domain::Run {
-			id: Uuid::now_v7(),
-			task_id: Uuid::now_v7(),
-			thread_id: reader,
-			node: aidash_domain::nodes::NodeName::derived("acme"),
-			home_node: home,
-			agent_id: "a".into(),
-			agent_version: "1.0.0".into(),
-			state_version: Default::default(),
-			state: aidash_domain::run_state::RunState::Completed(
-				aidash_domain::run_state::TerminalState {},
-			),
-			recovery: Default::default(),
-			control: aidash_domain::entities::RunControl::Active,
-			control_revision: 0,
-			control_source: Default::default(),
-			context: Default::default(),
-			step: 0,
-			revision: 1,
-			observed_input_seq: 0,
-			ledger_worker_ready: true,
-			error: None,
-			lease_owner: None,
-			lease_until: None,
-			updated_at: chrono::Utc::now(),
-		};
-		let result = crate::apps::knowledge::services::memory_context::current_unit(
-			&store, &mut lease, &run, &unit,
-		)
+		}))
 		.await;
-		assert!(
-			matches!(&result, Err(Error::Forbidden)),
-			"an initial built-in bank must still require the requester read: {result:?}"
-		);
-		lease.finish(Ok(())).await.unwrap();
 	}
 }

@@ -154,7 +154,7 @@ struct PngAuthority {
 }
 
 impl PngAuthority {
-	fn current(lease: &mut Lease, thread: Uuid) -> Option<Self> {
+	fn current(lease: &mut Lease<'_>, thread: Uuid) -> Option<Self> {
 		let access = lease.access_mut();
 		let identity = &access.identity;
 		let owner = access.tx.thread_owner(thread, true)?;
@@ -210,11 +210,8 @@ impl PngRead {
 		})
 	}
 
-	pub(crate) async fn measure(self, lease: Lease) -> Result<DecodedPng> {
+	pub(crate) async fn measure(self) -> Result<DecodedPng> {
 		let deadline = self.decoder.started_at + DECODE_DEADLINE;
-		tokio::time::timeout_at(deadline, lease.finish(Ok(())))
-			.await
-			.map_err(|_| Error::MediaDecodeTimeout)??;
 		if tokio::time::Instant::now() >= deadline {
 			return Err(Error::MediaDecodeTimeout);
 		}
@@ -237,7 +234,7 @@ impl DecodedPng {
 	pub(crate) async fn attach(
 		self,
 		store: &Store,
-		lease: &mut Lease,
+		lease: &mut Lease<'_>,
 		thread: Uuid,
 		input: &super::ChannelAttachmentFromUpload,
 	) -> Result<ChannelAttachment> {
@@ -269,7 +266,7 @@ impl DecodedPng {
 /// decode. Taking the same upload again answers with the same attachment.
 pub(crate) async fn from_upload(
 	store: &Store,
-	lease: &mut Lease,
+	lease: &mut Lease<'_>,
 	mut source: Option<&mut crate::authorization::access::Access>,
 	thread: Uuid,
 	input: &super::ChannelAttachmentFromUpload,
@@ -326,7 +323,7 @@ pub(crate) async fn from_upload(
 
 async fn publish_upload(
 	store: &Store,
-	lease: &mut Lease,
+	lease: &mut Lease<'_>,
 	source: Option<&mut crate::authorization::access::Access>,
 	thread: Uuid,
 	input: &super::ChannelAttachmentFromUpload,
@@ -379,7 +376,7 @@ async fn publish_upload(
 
 async fn read_upload(
 	store: &Store,
-	lease: &mut Lease,
+	lease: &mut Lease<'_>,
 	file: &aidash_application::ports::uploads::UploadedFile,
 ) -> Result<Vec<u8>> {
 	use tokio::io::AsyncReadExt as _;
@@ -409,7 +406,7 @@ async fn read_upload(
 #[allow(clippy::too_many_arguments)] // the call's identity and the staged file
 pub(crate) async fn attach_file_for_run(
 	store: &Store,
-	lease: &mut Lease,
+	lease: &mut Lease<'_>,
 	thread: Uuid,
 	input: ChannelAttachmentUploadQuery,
 	staged: &std::path::Path,
@@ -479,7 +476,7 @@ pub(crate) fn measured(media_type: &str, size: u64) -> bool {
 /// Attach bytes already stored as an object, measuring media that was kept.
 pub(crate) async fn attach_stored(
 	store: &Store,
-	lease: &mut Lease,
+	lease: &mut Lease<'_>,
 	thread: Uuid,
 	input: ChannelAttachmentUploadQuery,
 	stored: StoredAttachment,
@@ -521,7 +518,7 @@ pub(crate) async fn attach_stored(
 /// Replace an image's Image Description as the person who posted it (#622).
 pub(crate) async fn describe(
 	store: &Store,
-	lease: &mut Lease,
+	lease: &mut Lease<'_>,
 	thread: Uuid,
 	attachment: Uuid,
 	description: &str,
@@ -543,7 +540,7 @@ pub(crate) enum Download {
 
 pub(crate) async fn download(
 	store: &Store,
-	lease: &mut Lease,
+	lease: &mut Lease<'_>,
 	thread: Uuid,
 	id: Uuid,
 ) -> Result<(ChannelAttachment, Download)> {

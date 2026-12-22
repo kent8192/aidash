@@ -1,6 +1,6 @@
 //! Sandbox inference authority and durable observations reuse existing native transactions.
 use super::dispatch::{RealDispatchRepository, RealDispatchScope};
-use crate::Result;
+use crate::{OutsideTx, Result, outside_tx::Within};
 use aidash_domain::registry::{
 	Entry,
 	workbench::{
@@ -9,7 +9,9 @@ use aidash_domain::registry::{
 	},
 };
 use async_trait::async_trait;
+use futures_util::future::BoxFuture;
 use serde_json::Value;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 /// One approval needed by a test, evaluated without a Run or thread.
@@ -32,7 +34,18 @@ pub trait ExecutionScope: RealDispatchScope {
 }
 #[async_trait]
 pub trait ExecutionRepository: RealDispatchRepository {
-	async fn begin_execution(&self) -> Result<Box<dyn ExecutionScope + '_>>;
+	fn with_execution<'o>(
+		&'o self,
+		outside: &'o mut OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn ExecutionScope,
+					Within<'s, 'o>,
+				) -> BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> BoxFuture<'o, Result<()>>;
 	/// Read and commit one observation before inference or outcome classification.
 	async fn read_session(&self, id: Uuid) -> Result<TestSession>;
 	/// Preserve the running-only predicate and atomic conversation/calls/usage update.
@@ -45,4 +58,31 @@ pub trait ExecutionRepository: RealDispatchRepository {
 	) -> Result<()>;
 	/// Preserve the running-only predicate and release the active slot atomically.
 	async fn finish(&self, id: Uuid, outcome: &TestOutcome) -> Result<()>;
+}
+
+pub async fn with_execution<'o, T: Send + 'static>(
+	repository: &'o dyn ExecutionRepository,
+	outside: &'o mut OutsideTx,
+	work: impl for<'s> FnOnce(&'s mut dyn ExecutionScope, Within<'s, 'o>) -> BoxFuture<'s, Result<T>>
+	+ Send
+	+ 'o,
+) -> Result<T> {
+	let slot = Arc::new(Mutex::new(None::<T>));
+	let slot_for_work = Arc::clone(&slot);
+	repository
+		.with_execution(
+			outside,
+			Box::new(move |scope, within| {
+				Box::pin(async move {
+					let value = work(scope, within).await?;
+					*slot_for_work.lock().expect("execution scope slot") = Some(value);
+					Ok(())
+				})
+			}),
+		)
+		.await?;
+	slot.lock()
+		.expect("execution scope slot")
+		.take()
+		.ok_or_else(|| crate::Error::Internal("execution scope lost its value".into()))
 }

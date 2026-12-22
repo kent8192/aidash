@@ -59,11 +59,12 @@ pub async fn retrieve_with_query(
 		thread => (thread.required()?, false),
 	};
 	if let Some(result) = &result {
-		let mut journal = scope.begin_dependencies().await?;
-		for matched in &result.matches {
-			journal.record(matched.entry_id, matched.revision).await?;
-		}
-		journal.commit().await?;
+		let entries: Vec<(Uuid, i64)> = result
+			.matches
+			.iter()
+			.map(|matched| (matched.entry_id, matched.revision))
+			.collect();
+		scope.record_dependencies(outside, &entries).await?;
 	}
 	let value = result
 		.map(|result| -> serde_json::Result<Value> {

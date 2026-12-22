@@ -132,6 +132,7 @@ fn unchanged(record: &Run, revision: i64, bank: &Bank) -> bool {
 }
 
 async fn prepare_closing(
+	outside: &mut aidash_application::OutsideTx,
 	open: &dyn super::super::memory_scope::PhaseLease,
 	bank: &Bank,
 	run: Uuid,
@@ -148,93 +149,94 @@ async fn prepare_closing(
 		Run,
 	)>,
 > {
-	let mut lease = open.open(false).await?;
-	let prepared = async {
-		let record = run_record(&mut lease, run).await?;
-		if !unchanged(&record, revision, bank) {
-			return Err(Error::Forbidden);
-		}
-		let access = lease.access().ok_or(Error::Forbidden)?;
-		if !access.run_visible(&record).await? {
-			return Err(Error::Forbidden);
-		}
-		if ranges.is_empty() {
-			return Ok(None);
-		}
-		for range in ranges {
-			units::current(
-				&mut lease,
-				bank.thread,
-				&[Evidence::JournalRange {
-					run_id: run,
-					from_seq: range.from_seq,
-					through_seq: range.through_seq,
-				}],
-				bounds.max_graph_visits,
-			)
-			.await?;
-		}
-		let entries = events(&mut lease, run).await?;
-		let sources = external_memory::RunSources::load(&mut lease, &record).await?;
-		let excluded = excluded_calls(&entries, &sources);
-		let contains_external = sources.has_external_invocation
-			|| entries
-				.iter()
-				.any(|entry| sources.is_external(&entry.event));
-		let ranges_inclusive: Vec<RangeInclusive<u64>> = ranges
-			.iter()
-			.map(|range| range.from_seq..=range.through_seq)
-			.collect();
-		let mut evidence = Vec::new();
-		let mut locators = Vec::new();
-		let mut answer = None;
-		for entry in entries
-			.into_iter()
-			.filter(|entry| ranges_inclusive.iter().any(|range| range.contains(&entry.seq)))
-		{
-			if sources.is_external(&entry.event)
-				|| matches!(
-					&entry.event,
-					ContextEvent::Assistant { calls, .. } if cites_excluded(calls, &excluded)
-				) {
+	super::super::memory_scope::with_phase(open, outside, false, move |lease, _within| {
+		Box::pin(async move {
+			let record = run_record(lease, run).await?;
+			if !unchanged(&record, revision, bank) {
 				return Err(Error::Forbidden);
 			}
-			match &entry.event {
-				ContextEvent::Tool { call, .. } => {
-					locators.push(json!({"seq":entry.seq,"tool_call_id":call.id}));
-				}
-				ContextEvent::Assistant { text, .. } => {
-					answer = Some(json!({"seq":entry.seq,"text":text}));
-				}
-				_ => return Err(Error::Conflict("closing Journal changed".into())),
+			let access = lease.access().ok_or(Error::Forbidden)?;
+			if !access.run_visible(&record).await? {
+				return Err(Error::Forbidden);
 			}
-			evidence.push(json!({"seq":entry.seq,"event":entry.event.without_reasoning()}));
-		}
-		let task = native::query(
-			&Query::select()
-				.columns(["title", "description"].map(Alias::new))
-				.from(Alias::new("tasks"))
-				.and_where(Expr::col("id").eq(Expr::value(record.task_id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_one(&mut **lease.tx())
-		.await?;
-		let task = json!({"title":task.try_get::<String>("title")?,"description":task.try_get::<String>("description")?});
-		let tool_ids: Vec<&str> = locators
-			.iter()
-			.filter_map(|locator| locator["tool_call_id"].as_str())
-			.collect();
-		let replay = super::super::closing_prefixes::load(&mut lease, run)
-			.await?
-			.filter(|replay| !contains_external && replay.has_tool_results(&tool_ids));
-		Ok(Some((task, answer, locators, evidence, replay, record)))
-	}
-	.await;
-	lease.finish(prepared).await
+			if ranges.is_empty() {
+				return Ok(None);
+			}
+			for range in ranges {
+				units::current(
+					lease,
+					bank.thread,
+					&[Evidence::JournalRange {
+						run_id: run,
+						from_seq: range.from_seq,
+						through_seq: range.through_seq,
+					}],
+					bounds.max_graph_visits,
+				)
+				.await?;
+			}
+			let entries = events(lease, run).await?;
+			let sources = external_memory::RunSources::load(lease, &record).await?;
+			let excluded = excluded_calls(&entries, &sources);
+			let contains_external = sources.has_external_invocation
+				|| entries
+					.iter()
+					.any(|entry| sources.is_external(&entry.event));
+			let ranges_inclusive: Vec<RangeInclusive<u64>> = ranges
+				.iter()
+				.map(|range| range.from_seq..=range.through_seq)
+				.collect();
+			let mut evidence = Vec::new();
+			let mut locators = Vec::new();
+			let mut answer = None;
+			for entry in entries
+				.into_iter()
+				.filter(|entry| ranges_inclusive.iter().any(|range| range.contains(&entry.seq)))
+			{
+				if sources.is_external(&entry.event)
+					|| matches!(
+						&entry.event,
+						ContextEvent::Assistant { calls, .. } if cites_excluded(calls, &excluded)
+					) {
+					return Err(Error::Forbidden);
+				}
+				match &entry.event {
+					ContextEvent::Tool { call, .. } => {
+						locators.push(json!({"seq":entry.seq,"tool_call_id":call.id}));
+					}
+					ContextEvent::Assistant { text, .. } => {
+						answer = Some(json!({"seq":entry.seq,"text":text}));
+					}
+					_ => return Err(Error::Conflict("closing Journal changed".into())),
+				}
+				evidence.push(json!({"seq":entry.seq,"event":entry.event.without_reasoning()}));
+			}
+			let task = native::query(
+				&Query::select()
+					.columns(["title", "description"].map(Alias::new))
+					.from(Alias::new("tasks"))
+					.and_where(Expr::col("id").eq(Expr::value(record.task_id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_one(&mut **lease.tx())
+			.await?;
+			let task = json!({"title":task.try_get::<String>("title")?,"description":task.try_get::<String>("description")?});
+			let tool_ids: Vec<&str> = locators
+				.iter()
+				.filter_map(|locator| locator["tool_call_id"].as_str())
+				.collect();
+			let replay = super::super::closing_prefixes::load(lease, run)
+				.await?
+				.filter(|replay| !contains_external && replay.has_tool_results(&tool_ids));
+			Ok(Some((task, answer, locators, evidence, replay, record)))
+		})
+	})
+	.await
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn publish_closing(
+	outside: &mut aidash_application::OutsideTx,
 	open: &dyn super::super::memory_scope::PhaseLease,
 	models: &crate::semantic::services::memory_models::Models,
 	bank: &Bank,
@@ -246,34 +248,34 @@ async fn publish_closing(
 	more: bool,
 	bounds: &Bounds,
 ) -> Result<bool> {
-	let mut lease = open.open(true).await?;
-	let written = async {
-		// The Run may have moved on while the model answered. The next
-		// attempt reads it again and decides whether it is still eligible.
-		if !unchanged(&run_record(&mut lease, run).await?, revision, bank) {
-			return Err(Error::Conflict(
-				"closing Run changed during the model call".into(),
-			));
-		}
-		if changes.is_empty() {
-			return Ok(false);
-		}
-		repository::mutate_versioned(
-			&mut lease,
-			&Mutation {
-				operation_id: operation,
-				provider: models.provider.clone(),
-				bank: bank.clone(),
-				changes,
-			},
-			bounds,
-			duty,
-		)
-		.await?;
-		Ok(more)
-	}
-	.await;
-	lease.finish(written).await
+	super::super::memory_scope::with_phase(open, outside, true, move |lease, _within| {
+		Box::pin(async move {
+			// The Run may have moved on while the model answered. The next
+			// attempt reads it again and decides whether it is still eligible.
+			if !unchanged(&run_record(lease, run).await?, revision, bank) {
+				return Err(Error::Conflict(
+					"closing Run changed during the model call".into(),
+				));
+			}
+			if changes.is_empty() {
+				return Ok(false);
+			}
+			repository::mutate_versioned(
+				lease,
+				&Mutation {
+					operation_id: operation,
+					provider: models.provider.clone(),
+					bank: bank.clone(),
+					changes,
+				},
+				bounds,
+				duty,
+			)
+			.await?;
+			Ok(more)
+		})
+	})
+	.await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -289,7 +291,7 @@ pub(super) async fn learn(
 ) -> Result<usize> {
 	let bounds = &models.policy.bounds;
 	let Some((task, answer, locators, evidence, replay, record)) =
-		prepare_closing(open, bank, run, revision, ranges, bounds).await?
+		prepare_closing(outside, open, bank, run, revision, ranges, bounds).await?
 	else {
 		return Ok(0);
 	};
@@ -349,6 +351,7 @@ pub(super) async fn learn(
 			changes.push(Change::Add { id, content });
 		}
 		if !publish_closing(
+			outside,
 			open,
 			models,
 			bank,
@@ -389,7 +392,12 @@ pub(crate) fn scheduled_after_terminal(store: &Store, run: &Run) {
 		store.run_drains.service_slot("engine_job_closing"),
 		async move {
 			let _permit = permit;
-			if let Err(error) = schedule_run(&store, id).await {
+			let result =
+				crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+					async |outside| schedule_run(outside, &store, id).await,
+				))
+				.await;
+			if let Err(error) = result {
 				match error {
 					Error::Forbidden | Error::CredentialForbidden(_) | Error::Conflict(_) => {}
 					_ => tracing::warn!(run_id = %id, %error, "closing extraction enqueue failed"),
@@ -399,7 +407,11 @@ pub(crate) fn scheduled_after_terminal(store: &Store, run: &Run) {
 	);
 }
 
-pub(super) async fn schedule_run(store: &Store, id: Uuid) -> Result<()> {
+pub(super) async fn schedule_run(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	id: Uuid,
+) -> Result<()> {
 	use crate::authorization::{access::Access, identity::SubjectIdentity};
 	let scope = store.run_tenancy(id).await?;
 	let Some(row) = native::query(
@@ -466,12 +478,13 @@ pub(super) async fn schedule_run(store: &Store, id: Uuid) -> Result<()> {
 		subject: row.try_get("requester")?,
 		credential_id: row.try_get("credential_id")?,
 	};
-	let mut access = Access::begin(store, &identity).await?;
-	access.worker();
-	access.use_node(node).await?;
-	let mut lease = Lease::Scoped(Box::new(access));
-	let result = prepare(store, &mut lease, id, pin).await;
-	lease.finish(result).await
+	Access::scoped(outside, store, &identity, async |access| {
+		access.worker();
+		access.use_node(node).await?;
+		let mut lease = Lease::Inherited(access);
+		prepare(store, &mut lease, id, pin).await
+	})
+	.await
 }
 
 async fn prepare(store: &Store, lease: &mut Lease<'_>, id: Uuid, duty: DutyPin) -> Result<()> {

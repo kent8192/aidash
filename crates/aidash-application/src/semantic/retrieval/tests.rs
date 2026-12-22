@@ -402,26 +402,28 @@ impl SemanticRetrievalSession for TestPhase<'_> {
 	}
 }
 
-#[async_trait]
-impl crate::ports::semantic::retrieval::SemanticRetrievalPhase for TestPhase<'_> {
-	async fn commit(self: Box<Self>) -> Result<()> {
-		self.0.calls.lock().unwrap().push("phase_close");
-		Ok(())
-	}
-	async fn rollback(self: Box<Self>, error: Error) -> Error {
-		self.0.calls.lock().unwrap().push("phase_close");
-		error
-	}
-}
-
-#[async_trait]
 impl SemanticRetrievalPhases for TestPhases<'_> {
-	async fn open(
-		&mut self,
-		_outside: &mut crate::OutsideTx,
-	) -> Result<Box<dyn crate::ports::semantic::retrieval::SemanticRetrievalPhase + '_>> {
-		self.0.calls.lock().unwrap().push("phase_open");
-		Ok(Box::new(TestPhase(self.0)))
+	fn with_phase<'o>(
+		&'o mut self,
+		_outside: &'o mut crate::OutsideTx,
+		work: Box<
+			dyn for<'s> FnOnce(
+					&'s mut dyn SemanticRetrievalSession,
+					crate::outside_tx::Within<'s, 'o>,
+				) -> futures_util::future::BoxFuture<'s, Result<()>>
+				+ Send
+				+ 'o,
+		>,
+	) -> futures_util::future::BoxFuture<'o, Result<()>> {
+		Box::pin(async move {
+			self.0.calls.lock().unwrap().push("phase_open");
+			let result = {
+				let mut phase = TestPhase(self.0);
+				work(&mut phase, std::marker::PhantomData).await
+			};
+			self.0.calls.lock().unwrap().push("phase_close");
+			result
+		})
 	}
 }
 

@@ -98,8 +98,20 @@ impl FixtureEnv {
 		}
 	}
 
-	pub async fn begin(&self) -> native::Transaction {
-		self.store.pool.begin(&self.tenancy).await.unwrap()
+	pub async fn with_tx<T>(
+		&self,
+		work: impl for<'t> AsyncFnOnce(&'t mut native::Transaction) -> crate::Result<T>,
+	) -> T {
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				self.store
+					.pool
+					.scoped_with(outside, &self.tenancy, work)
+					.await
+			},
+		))
+		.await
+		.unwrap()
 	}
 
 	/// Seed a conducted Card, its Root Conductor Task owned by `alice`, and one Conductor Run.

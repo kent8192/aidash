@@ -274,7 +274,16 @@ async fn initialize_as(
 		notify: Arc::new(Notify::new()),
 	}
 	.bind_in_process();
-	crate::apps::workspaces::repositories::attachment_backfill::run(&federation.store).await?;
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			crate::apps::workspaces::repositories::attachment_backfill::run(
+				outside,
+				&federation.store,
+			)
+			.await
+		},
+	))
+	.await?;
 	// Persist removed restrictions even for inactive Identities before this
 	// policy can serve requests or start workers. Provider IO is unnecessary.
 	crate::apps::identity::services::sign_in::check_restrictions(&federation).await?;
@@ -926,11 +935,15 @@ impl RuntimeTasks {
 							{
 								tracing::warn!(%error, "Tenant purge sweep failed");
 							}
-							if let Err(error) =
-								crate::apps::workspaces::services::thread_retention::sweep(
-									&retention,
-								)
-								.await
+							if let Err(error) = crate::database::provider_io::run_owner(
+								crate::database::provider_io::run_root(async |outside| {
+									crate::apps::workspaces::services::thread_retention::sweep(
+										outside, &retention,
+									)
+									.await
+								}),
+							)
+							.await
 							{
 								tracing::warn!(%error,"Thread retention sweep failed");
 							}
@@ -947,8 +960,16 @@ impl RuntimeTasks {
 							{
 								tracing::warn!(%error, "agent test retention cleanup failed");
 							}
-							if let Err(error) =
-								crate::workbench::purge_incident_evidence(&retention.pool).await
+							if let Err(error) = crate::database::provider_io::run_owner(
+								crate::database::provider_io::run_root(async |outside| {
+									crate::workbench::purge_incident_evidence(
+										outside,
+										&retention.pool,
+									)
+									.await
+								}),
+							)
+							.await
 							{
 								tracing::warn!(%error, "incident evidence retention cleanup failed");
 							}
@@ -1604,10 +1625,10 @@ pub(crate) fn conversation_scope<'a>(
 }
 
 /// Channel adapters retain the caller's admission locks and physical transaction.
-pub(crate) fn channel_scope<'a>(
+pub(crate) fn channel_scope<'a, 'l>(
 	store: &'a Store,
-	lease: &'a mut crate::collaboration::access::Lease,
-) -> crate::apps::workspaces::repositories::channels::NativeChannels<'a> {
+	lease: &'a mut crate::collaboration::access::Lease<'l>,
+) -> crate::apps::workspaces::repositories::channels::NativeChannels<'a, 'l> {
 	crate::apps::workspaces::repositories::channels::NativeChannels {
 		store,
 		lease,

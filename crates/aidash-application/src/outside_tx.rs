@@ -9,6 +9,9 @@ use std::{
 	task::{Context, Poll},
 };
 
+/// Witness that an outer borrow `'o` outlives a callback borrow `'a`.
+pub type Within<'a, 'o> = PhantomData<&'a &'o ()>;
+
 /// A task root lends this capability for one operation at a time.
 ///
 /// A transaction consumes the borrow until disposal. Its callback cannot

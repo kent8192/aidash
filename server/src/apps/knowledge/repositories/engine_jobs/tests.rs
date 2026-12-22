@@ -148,14 +148,18 @@ async fn claimed_read_locks_thread_before_bank_avoiding_writer_deadlock(
 		id: memory_defaults::MEMORY_ID.into(),
 		version: memory_defaults::VERSION.into(),
 	};
-	let participant = memory::create_participant(
-		&store,
-		&actor,
-		thread,
-		memory::CreateParticipant {
-			agent: fixture::reference("a"),
-		},
-	)
+	let participant = crate::database::run_owner(crate::database::run_root(async |outside| {
+		memory::create_participant(
+			outside,
+			&store,
+			&actor,
+			thread,
+			memory::CreateParticipant {
+				agent: fixture::reference("a"),
+			},
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let bank = participant.bank;
@@ -171,84 +175,102 @@ async fn claimed_read_locks_thread_before_bank_avoiding_writer_deadlock(
 		),
 	)
 	.await;
-	let units_written = memory::mutate(&store, &actor, mutation).await.unwrap();
-	let mut seed_lease = Lease::begin(&store, &actor, thread).await.unwrap();
-	let bank_id = repository::bank_id(&mut seed_lease, &bank, false)
-		.await
-		.unwrap()
-		.unwrap();
-	let authority = seed_lease.saved().unwrap();
-	let policy = memory::policy(&mut seed_lease, &bank.tenant, &provider)
-		.await
-		.unwrap();
-	let job_id = Uuid::now_v7();
-	let claim = Uuid::now_v7();
-	let input = Input::Observation {
-		source: units_written[0].evidence(),
-		origin_run: None,
-	};
-	super::enqueue(
-		&mut seed_lease,
-		&bank,
-		&provider,
-		&policy,
-		job_id,
-		input,
-		"pending",
-		None,
-	)
-	.await
-	.unwrap();
-	native::query(
-		&Query::update()
-			.table(Alias::new("memory_engine_jobs"))
-			.value(Alias::new("state"), "running")
-			.value(Alias::new("claim"), claim)
-			.value(Alias::new("attempts"), 1_i32)
-			.and_where(Expr::col("id").eq(Expr::value(job_id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut **seed_lease.tx())
-	.await
-	.unwrap();
-	seed_lease.finish(Ok::<(), Error>(())).await.unwrap();
+	let (units_written, bank_id, authority, job_id, claim) =
+		crate::database::run_owner(crate::database::run_root(async |outside| {
+			let units_written = memory::mutate(outside, &store, &actor, mutation)
+				.await
+				.unwrap();
+			let (bank_id, authority, job_id, claim) =
+				Lease::scoped(outside, &store, &actor, thread, async |seed_lease| {
+					let bank_id = repository::bank_id(seed_lease, &bank, false)
+						.await
+						.unwrap()
+						.unwrap();
+					let authority = seed_lease.saved().unwrap();
+					let policy = memory::policy(seed_lease, &bank.tenant, &provider)
+						.await
+						.unwrap();
+					let job_id = Uuid::now_v7();
+					let claim = Uuid::now_v7();
+					let input = Input::Observation {
+						source: units_written[0].evidence(),
+						origin_run: None,
+					};
+					super::enqueue(
+						seed_lease, &bank, &provider, &policy, job_id, input, "pending", None,
+					)
+					.await
+					.unwrap();
+					native::query(
+						&Query::update()
+							.table(Alias::new("memory_engine_jobs"))
+							.value(Alias::new("state"), "running")
+							.value(Alias::new("claim"), claim)
+							.value(Alias::new("attempts"), 1_i32)
+							.and_where(Expr::col("id").eq(Expr::value(job_id)))
+							.to_string(PostgresQueryBuilder),
+					)
+					.execute(&mut **seed_lease.tx())
+					.await
+					.unwrap();
+					Ok((bank_id, authority, job_id, claim))
+				})
+				.await
+				.unwrap();
+			(units_written, bank_id, authority, job_id, claim)
+		}))
+		.await;
+	let _ = units_written;
 
 	// Act: a writer holds the Thread write lock (`threads` -> `memory_banks`),
-	// while a concurrent Observation reader runs `Claimed::read()` followed by
+	// while a concurrent Observation reader runs `Claimed::with_read()` followed by
 	// `units::load` (`memory_banks SHARE`) and `repository::list` (`threads SHARE`).
-	let mut writer = Lease::within(&store, &TEST_FIXTURE).await.unwrap();
-	repository::lock_thread(&mut writer, thread, true)
-		.await
-		.unwrap();
-
 	let reader_store = store.clone();
 	let reader_bank = bank.clone();
 	let reader_provider = provider.clone();
 	let reader_authority = authority.clone();
-	let reader = tokio::spawn(async move {
-		let claimed = Claimed {
-			store: &reader_store,
-			bank: &reader_bank,
-			provider: &reader_provider,
-			id: job_id,
-			claim,
-			authority: &reader_authority,
-			run: None,
-			duty: None,
-		};
-		let mut lease = claimed.read().await?;
-		let loaded = units::load(&mut lease, unit_id, false).await?;
-		assert!(loaded.is_some());
-		let listed = repository::list(&mut lease, &reader_bank, 32, 32).await?;
-		assert_eq!(listed.len(), 1);
-		lease.finish(Ok::<(), Error>(())).await
-	});
+	let (reader_tx, reader_rx) = tokio::sync::oneshot::channel();
+	let reader_tx = std::sync::Mutex::new(Some(reader_tx));
+	crate::database::run_owner(crate::database::run_root(async |outside| {
+		Lease::scoped_within(outside, &store, &TEST_FIXTURE, async |writer| {
+			repository::lock_thread(writer, thread, true).await.unwrap();
+			let reader = tokio::spawn(async move {
+				let claimed = Claimed {
+					store: &reader_store,
+					bank: &reader_bank,
+					provider: &reader_provider,
+					id: job_id,
+					claim,
+					authority: &reader_authority,
+					run: None,
+					duty: None,
+				};
+				crate::database::run_owner(crate::database::run_root(async |reader_outside| {
+					claimed
+						.with_read(reader_outside, async |lease| {
+							let loaded = units::load(lease, unit_id, false).await?;
+							assert!(loaded.is_some());
+							let listed = repository::list(lease, &reader_bank, 32, 32).await?;
+							assert_eq!(listed.len(), 1);
+							Ok(())
+						})
+						.await
+				}))
+				.await
+			});
+			let _ = reader_tx.lock().unwrap().take().unwrap().send(reader);
 
-	use crate::apps::knowledge::repositories::contention;
-	let writer_pid = contention::pid(&mut writer).await;
-	contention::waiter(&store, writer_pid).await;
-	repository::bump_bank(&mut writer, bank_id).await.unwrap();
-	writer.finish(Ok::<(), Error>(())).await.unwrap();
+			use crate::apps::knowledge::repositories::contention;
+			let writer_pid = contention::pid(writer).await;
+			contention::waiter(&store, writer_pid).await;
+			repository::bump_bank(writer, bank_id).await.unwrap();
+			Ok(())
+		})
+		.await
+		.unwrap();
+	}))
+	.await;
+	let reader = reader_rx.await.unwrap();
 
 	// Assert: both transactions complete cleanly with no deadlock.
 	tokio::time::timeout(std::time::Duration::from_secs(5), reader)

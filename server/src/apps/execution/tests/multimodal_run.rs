@@ -2571,15 +2571,19 @@ async fn a_posted_image_is_found_by_its_description_and_queried_only_after_selec
 	.await;
 	assert_eq!(status, 404, "{index}");
 	assert_eq!(index["error"], "semantic index");
-	aidash_server::semantic::service::configure(
-		&f.store,
-		&actor,
-		thread.parse().unwrap(),
-		serde_json::from_value(
-			json!({"expected_revision":0,"acknowledge_memory_embeddings":false,"spec":spec}),
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::semantic::service::configure(
+			outside,
+			&f.store,
+			&actor,
+			thread.parse().unwrap(),
+			serde_json::from_value(
+				json!({"expected_revision":0,"acknowledge_memory_embeddings":false,"spec":spec}),
+			)
+			.unwrap(),
 		)
-		.unwrap(),
-	)
+		.await
+	}))
 	.await
 	.unwrap();
 	let (status, index) = common::get(

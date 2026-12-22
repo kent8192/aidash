@@ -21,21 +21,33 @@ async fn deleting_an_unprojected_unit_does_not_consume_full_search_capacity(
 		.unwrap()
 		.id;
 	let configured =
-		aidash_server::semantic::service::get_index(&store, &administrator(&store).await, indexed)
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::semantic::service::get_index(
+				outside,
+				&store,
+				&administrator(&store).await,
+				indexed,
+			)
 			.await
-			.unwrap();
+		}))
+		.await
+		.unwrap();
 	let mut spec = configured.configuration().unwrap();
 	spec.max_sources = 1;
-	aidash_server::semantic::service::configure(
-		&store,
-		&administrator(&store).await,
-		thread,
-		aidash_server::semantic::ConfigureIndex {
-			expected_revision: 0,
-			acknowledge_memory_embeddings: false,
-			spec,
-		},
-	)
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::semantic::service::configure(
+			outside,
+			&store,
+			&administrator(&store).await,
+			thread,
+			aidash_server::semantic::ConfigureIndex {
+				expected_revision: 0,
+				acknowledge_memory_embeddings: false,
+				spec,
+			},
+		)
+		.await
+	}))
 	.await
 	.unwrap();
 	let bank = memory::create_participant(
@@ -114,9 +126,17 @@ async fn deleting_an_unprojected_unit_does_not_consume_full_search_capacity(
 	.unwrap();
 	assert!(deleted[0].deleted);
 	let entries =
-		aidash_server::semantic::service::entries(&store, &administrator(&store).await, thread)
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::semantic::service::entries(
+				outside,
+				&store,
+				&administrator(&store).await,
+				thread,
+			)
 			.await
-			.unwrap();
+		}))
+		.await
+		.unwrap();
 	assert_eq!(entries.iter().filter(|entry| !entry.deleted).count(), 1);
 	let tombstone = aidash_server::apps::knowledge::models::SemanticEntry::objects()
 		.get(old)
@@ -159,9 +179,17 @@ async fn deleting_an_unprojected_unit_does_not_consume_full_search_capacity(
 	.await
 	.unwrap();
 	let entries =
-		aidash_server::semantic::service::entries(&store, &administrator(&store).await, thread)
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::semantic::service::entries(
+				outside,
+				&store,
+				&administrator(&store).await,
+				thread,
+			)
 			.await
-			.unwrap();
+		}))
+		.await
+		.unwrap();
 	let visible: Vec<_> = entries
 		.iter()
 		.filter(|entry| !entry.deleted)

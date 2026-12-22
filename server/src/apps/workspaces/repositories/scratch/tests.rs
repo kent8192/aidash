@@ -975,7 +975,12 @@ async fn wipe_pending_space_commits_discards_before_legacy_purge_without_holding
 	// 1. Runner rejects legacy purge: discards/retirements are still committed,
 	// and wipe_completed_generation stays behind wipe_generation for retry.
 	let store_fail = store.clone();
-	let mut first = tokio::spawn(async move { wipe_pending_space(&store_fail).await });
+	let mut first = tokio::spawn(async move {
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| wipe_pending_space(outside, &store_fail).await,
+		))
+		.await
+	});
 	gate.wait_for_runner(&mut first).await;
 	gate.release.notify_one();
 	let err = first.await.unwrap().expect_err("deleted=false must error");
@@ -1044,7 +1049,12 @@ async fn wipe_pending_space_commits_discards_before_legacy_purge_without_holding
 	wipe_done(space);
 	*reply.lock().unwrap() = serde_json::json!({"deleted": true});
 	let store_ok = store.clone();
-	let mut second = tokio::spawn(async move { wipe_pending_space(&store_ok).await });
+	let mut second = tokio::spawn(async move {
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| wipe_pending_space(outside, &store_ok).await,
+		))
+		.await
+	});
 	gate.wait_for_runner(&mut second).await;
 
 	let mut check_tx = db.begin_in(&scope).await;
@@ -1154,10 +1164,12 @@ async fn wipe_pending_thread_releases_row_lock_before_runner_and_wipe_thread(
 
 	let image = format!("sandbox@sha256:{}", "a".repeat(64));
 	let policy = crate::config::ScratchOperatorPolicy::default();
-	let wipe = claim_pending_thread_wipe(&store, &image, &policy)
-		.await
-		.unwrap()
-		.expect("pending thread wipe claimed");
+	let wipe = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| claim_pending_thread_wipe(outside, &store, &image, &policy).await,
+	))
+	.await
+	.unwrap()
+	.expect("pending thread wipe claimed");
 	assert!(wipe.deleted);
 	assert_eq!(wipe.runs.len(), 1);
 

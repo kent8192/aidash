@@ -573,9 +573,11 @@ async fn archive_keeps_references_until_the_current_tenant_retention_expires(
 		.await
 		.unwrap();
 	tx.commit().await.unwrap();
-	aidash_server::apps::workspaces::services::thread_retention::sweep(store)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::apps::workspaces::services::thread_retention::sweep(outside, store).await
+	}))
+	.await
+	.unwrap();
 	let (status, body) = request(
 		&app,
 		&token,
@@ -619,9 +621,11 @@ async fn archive_keeps_references_until_the_current_tenant_retention_expires(
 			assert_eq!(status, 400, "{saved}");
 		}
 	}
-	aidash_server::apps::workspaces::services::thread_retention::sweep(store)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::apps::workspaces::services::thread_retention::sweep(outside, store).await
+	}))
+	.await
+	.unwrap();
 	assert!(threads.snapshot(thread.id).await.is_err());
 	assert!(threads.snapshot(open.id).await.is_ok());
 	assert!(
@@ -1408,9 +1412,11 @@ async fn a_failed_thread_left_idle_for_thirty_days_closes_as_abandoned(
 	assert!(card(idle.id).unwrap().get("closes_at").is_none());
 	assert!(card(recent.id).unwrap().get("closes_at").is_none());
 
-	aidash_server::apps::workspaces::services::thread_retention::sweep(store)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::apps::workspaces::services::thread_retention::sweep(outside, store).await
+	}))
+	.await
+	.unwrap();
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
 	let root = |id| {
 		let scope = scope.clone();
@@ -1475,9 +1481,11 @@ async fn a_reopened_thread_that_fails_again_gets_a_fresh_thirty_days(
 		.await
 		.unwrap();
 	fail_and_idle(&app, thread.id, 31).await;
-	aidash_server::apps::workspaces::services::thread_retention::sweep(store)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::apps::workspaces::services::thread_retention::sweep(outside, store).await
+	}))
+	.await
+	.unwrap();
 	assert_eq!(
 		store.task(&scope, root.id).await.unwrap().status,
 		aidash_domain::TaskStatus::Abandoned
@@ -1520,9 +1528,11 @@ async fn a_reopened_thread_that_fails_again_gets_a_fresh_thirty_days(
 		"the fresh failure must not close at once: {card}"
 	);
 
-	aidash_server::apps::workspaces::services::thread_retention::sweep(store)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::apps::workspaces::services::thread_retention::sweep(outside, store).await
+	}))
+	.await
+	.unwrap();
 	assert_eq!(
 		store.task(&scope, root.id).await.unwrap().status,
 		aidash_domain::TaskStatus::Failed
@@ -1580,9 +1590,11 @@ async fn a_question_no_run_waits_for_neither_shows_your_turn_nor_keeps_the_card_
 		.clone();
 	assert!(card.get("closes_at").is_none(), "{card}");
 
-	aidash_server::apps::workspaces::services::thread_retention::sweep(store)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::apps::workspaces::services::thread_retention::sweep(outside, store).await
+	}))
+	.await
+	.unwrap();
 	assert_eq!(
 		store.task(&scope, root.id).await.unwrap().status,
 		aidash_domain::TaskStatus::Abandoned
@@ -1623,9 +1635,11 @@ async fn a_descendant_still_being_worked_on_keeps_the_failed_thread_open(
 	start_task(&app, &child).await;
 	fail_and_idle(&app, thread.id, 31).await;
 
-	aidash_server::apps::workspaces::services::thread_retention::sweep(store)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::apps::workspaces::services::thread_retention::sweep(outside, store).await
+	}))
+	.await
+	.unwrap();
 	assert_eq!(
 		store.task(&scope, root.id).await.unwrap().status,
 		aidash_domain::TaskStatus::Failed,
@@ -1701,9 +1715,11 @@ async fn an_idle_failed_thread_abandons_its_unstarted_descendants_and_closes(
 		.unwrap();
 	fail_and_idle(&app, thread.id, 31).await;
 
-	aidash_server::apps::workspaces::services::thread_retention::sweep(store)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::apps::workspaces::services::thread_retention::sweep(outside, store).await
+	}))
+	.await
+	.unwrap();
 	for task in [grandchild.id, child.id, root.id] {
 		assert_eq!(
 			store.task(&scope, task).await.unwrap().status,
@@ -1788,9 +1804,11 @@ async fn direct_threads_are_archived_and_deleted_on_the_same_horizons(
 		threads.snapshot(expired.id).await.is_ok(),
 		"the Thread exists before the sweep"
 	);
-	aidash_server::apps::workspaces::services::thread_retention::sweep(store)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::apps::workspaces::services::thread_retention::sweep(outside, store).await
+	}))
+	.await
+	.unwrap();
 	assert!(archived_at(&app, archived.id).await.is_some());
 	assert!(
 		archived_at(&app, open.id).await.is_none(),
@@ -1829,9 +1847,11 @@ async fn direct_threads_are_archived_and_deleted_on_the_same_horizons(
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
-	aidash_server::apps::workspaces::services::thread_retention::sweep(store)
-		.await
-		.unwrap();
+	aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+		aidash_server::apps::workspaces::services::thread_retention::sweep(outside, store).await
+	}))
+	.await
+	.unwrap();
 	assert!(
 		threads.snapshot(shortened.id).await.is_err(),
 		"the Tenant's shorter retention applies to a Thread already archived"

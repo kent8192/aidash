@@ -100,9 +100,8 @@ pub(crate) async fn retrieve(
 	if !primary_automatic && agent.sources.is_empty() {
 		return Ok(Context::status(None));
 	}
-	let (binding, declared, query, boundary) = {
-		let mut lease = saved.open(store, run.thread_id).await?;
-		let loaded = async {
+	let (binding, declared, query, boundary) = saved
+		.scoped(outside, store, run.thread_id, async |lease| {
 			crate::apps::execution::services::task_evidence::record(lease.tx(), run, task).await?;
 			let binding = bindings::load(lease.tx(), &run.metadata())
 				.await?
@@ -119,8 +118,7 @@ pub(crate) async fn retrieve(
 			};
 			for reference in &agent.sources {
 				let entry =
-					memory::definition(&mut lease, &binding.bank.tenant, reference, "source")
-						.await?;
+					memory::definition(lease, &binding.bank.tenant, reference, "source").await?;
 				let source: SourceConfig = serde_json::from_value(entry.config.clone())?;
 				if let Some(access) = lease.access() {
 					access.track_registry(&[entry]).await?;
@@ -150,51 +148,44 @@ pub(crate) async fn retrieve(
 				}
 			};
 			Ok((binding, declared, query, boundary))
-		}
-		.await;
-		saved.drain(&mut lease);
-		lease.finish(loaded).await?
-	};
+		})
+		.await?;
 	let mut delivered = Vec::new();
 	let mut envelope =
 		json!({"home":store.deployment,"binding":binding,"boundary":boundary,"banks":[]});
 	// UTF-8 bytes are the declared conservative tokenizer's token upper bound.
 	// Count wrappers, identity, roles and complete source envelopes as well.
 	for (ordinal, (bank, provider, declared_tokens)) in declared.into_iter().enumerate() {
-		let (policy, roles, exists) = {
-			let mut lease = saved.open(store, bank.thread).await?;
-			let loaded = async {
-				memory::scope(store, &mut lease, &bank, "memory.read").await?;
-				memory::bank_provider(&mut lease, &bank, &provider).await?;
-				let policy = memory::policy(&mut lease, &bank.tenant, &provider).await?;
+		let (policy, roles, exists) = saved
+			.scoped(outside, store, bank.thread, async |lease| {
+				memory::scope(store, lease, &bank, "memory.read").await?;
+				memory::bank_provider(lease, &bank, &provider).await?;
+				let policy = memory::policy(lease, &bank.tenant, &provider).await?;
 				let roles = json!({"extraction":policy.extraction,"derivation":policy.derivation,"reflection":policy.reflection,"embedding":policy.embedding,"reranker":policy.reranker,"tokenizer":policy.tokenizer});
 				let mut dependencies =
-					vec![memory::definition(&mut lease, &bank.tenant, &provider, "memory").await?];
+					vec![memory::definition(lease, &bank.tenant, &provider, "memory").await?];
 				for (reference, kind) in policy.role_references() {
 					dependencies.push(
-						memory::definition(&mut lease, &bank.tenant, reference, kind).await?,
+						memory::definition(lease, &bank.tenant, reference, kind).await?,
 					);
 				}
 				if let Some(access) = lease.access() {
 					access.track_memory_registry(&dependencies).await?;
 				}
 				let tokenizer: TokenizerConfig = serde_json::from_value(
-					memory::definition(&mut lease, &bank.tenant, &policy.tokenizer, "tokenizer")
+					memory::definition(lease, &bank.tenant, &policy.tokenizer, "tokenizer")
 						.await?
 						.config,
 				)?;
 				match tokenizer {
 					TokenizerConfig::Utf8UpperBound => {}
 				}
-				let exists = repository::bank_id(&mut lease, &bank, false)
+				let exists = repository::bank_id(lease, &bank, false)
 					.await?
 					.is_some();
 				Ok((policy, roles, exists))
-			}
-			.await;
-			saved.drain(&mut lease);
-			lease.finish(loaded).await?
-		};
+			})
+			.await?;
 		let placeholder =
 			json!({"bank":bank,"provider":provider,"roles":roles,"recall":{"status":"no_space"}});
 		let mut trial = envelope.clone();

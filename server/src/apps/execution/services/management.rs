@@ -562,131 +562,141 @@ impl HarnessManagement {
 		let Actor::Subject(identity) = &actor else {
 			return Err(Error::Forbidden);
 		};
-		let run = {
-			let mut access =
-				crate::authorization::access::Access::begin(&f.store, identity).await?;
-			let result = access.run_for_interaction(id).await;
-			access.finish(result).await?
-		};
-		let external = input.idempotency_key.unwrap_or_else(Uuid::new_v4);
-		let key = interaction::run_message_key(identity, id, external);
-		let mut lease = crate::collaboration::access::Lease::begin_message_create(
-			&f.store,
-			actor,
-			run.thread_id,
-		)
-		.await?;
-		let preflight = async {
-			let access = lease.access_mut();
-			let visible = access.run_for_interaction(id).await?;
-			if visible.thread_id != run.thread_id {
-				return Err(Error::Forbidden);
-			}
-			access
-				.require(&access.resource("run", id, json!({})), "run.message")
-				.await?;
-			if !run.is_local(f.config.deployment.as_str()) {
-				return Err(Error::Invalid(
-					"media run messages require a local run".into(),
-				));
-			}
-			let snapshot = visible
-				.context
-				.binding_snapshot
-				.as_ref()
-				.ok_or_else(|| Error::Invalid("Run has no admitted Binding snapshot".into()))?;
-			f.store.require_run_projection(snapshot)?;
-			Ok(())
-		}
-		.await;
-		if let Err(error) = preflight {
-			return lease.finish(Err(error)).await;
-		}
-		let sender = lease.sender();
-		let principal = lease.principal();
-		let limit = f.run_message_limit(&run).await?;
-		let mut lease = lease.into_native().await?;
-		let result = async {
-			let (existing, record) = crate::apps::execution::models::RunInput::admit_media(
-				lease.tx(),
-				f.config.deployment.as_str(),
-				id,
-				&sender,
-				&input.content,
-				&key,
-				limit,
-			)
-			.await?;
-			let message = record
-				.message_id
-				.ok_or_else(|| Error::Conflict("media input has no local message".into()))?;
-			if existing {
-				crate::apps::workspaces::models::ChannelAttachment::attach_run_media_in(
-					lease.tx(),
-					run.thread_id,
-					message,
-					&principal,
-					&input.attachment_ids,
+		let identity = identity.clone();
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				let run = crate::authorization::access::Access::scoped(
+					outside,
+					&f.store,
+					&identity,
+					async |access| access.run_for_interaction(id).await,
 				)
 				.await?;
-				return Ok(());
-			}
-			let tenant = f.store.run_tenant(run.id).await?;
-			let snapshot = run
-				.context
-				.binding_snapshot
-				.as_ref()
-				.ok_or(Error::Forbidden)?;
-			let agent = crate::registry::AgentConfig::from_snapshot(snapshot)?;
-			let reference = agent.required_model()?;
-			let model = f
-				.registry
-				.get_for_run(&tenant, &run, &reference.id, &reference.version)
-				.await?;
-			let model: crate::registry::ModelConfig =
-				crate::registry::ModelConfig::from_stored(model.config)?;
-			let headroom = f.run_request_headroom(&run).await?;
-			let batch = aidash_application::execution::media::load(
-				&mut crate::apps::workspaces::repositories::media::ScopedMedia {
-					access: lease.access_mut(),
-					store: &f.store,
-					pending: Some((message, input.attachment_ids.clone(), principal.clone())),
-				},
-				run.thread_id,
-				&[(record.seq, message, headroom)],
-				&model,
-			)
-			.await
-			.map_err(|error| match error {
-				aidash_application::Error::MediaRouteUnavailable {
-					model: _,
-					candidates,
-				} => Error::Invalid(format!(
-					"recipient model {} has no current media route for every selected format: {candidates:?}",
-					model.model_id
-				)),
-				other => other.into(),
-			})?;
-			crate::apps::workspaces::models::ChannelAttachment::attach_run_media_in(
-				lease.tx(),
-				run.thread_id,
-				message,
-				&principal,
-				&input.attachment_ids,
-			)
-			.await?;
-			let parts = batch.parts;
-			let request = aidash_application::execution::media::admission_request(
-				&model,
-				json!({"run_message":input.content}),
-				parts,
-			);
-			request.validate()?;
-			request.ensure_fits(headroom)?;
-			Ok(())
-		}
-		.await;
-		lease.finish(result).await?;
+				let external = input.idempotency_key.unwrap_or_else(Uuid::new_v4);
+				let key = interaction::run_message_key(&identity, id, external);
+				let f_ref = &f;
+				let input_ref = &input;
+				let key_ref = &key;
+				let run_ref = &run;
+				crate::collaboration::access::Lease::scoped_message_create_boxed(
+					outside,
+					&f.store,
+					actor,
+					run.thread_id,
+					move |access, _within| {
+						Box::pin(async move {
+							let visible = access.run_for_interaction(id).await?;
+							if visible.thread_id != run_ref.thread_id {
+								return Err(Error::Forbidden);
+							}
+							access
+								.require(&access.resource("run", id, json!({})), "run.message")
+								.await?;
+							if !run_ref.is_local(f_ref.config.deployment.as_str()) {
+								return Err(Error::Invalid(
+									"media run messages require a local run".into(),
+								));
+							}
+							let snapshot =
+								visible.context.binding_snapshot.as_ref().ok_or_else(|| {
+									Error::Invalid("Run has no admitted Binding snapshot".into())
+								})?;
+							f_ref.store.require_run_projection(snapshot)?;
+							let sender = access.identity.subject.clone();
+							let principal = crate::registry::digest(&json!({
+								"tenant": access.identity.tenant,
+								"subject": access.identity.subject,
+							}));
+							let limit = f_ref.run_message_limit(run_ref).await?;
+							let (existing, record) =
+								crate::apps::execution::models::RunInput::admit_media(
+									access.tx.as_mut(),
+									f_ref.config.deployment.as_str(),
+									id,
+									&sender,
+									&input_ref.content,
+									key_ref,
+									limit,
+								)
+								.await?;
+							let message = record.message_id.ok_or_else(|| {
+								Error::Conflict("media input has no local message".into())
+							})?;
+							if existing {
+								crate::apps::workspaces::models::ChannelAttachment::attach_run_media_in(
+									access.tx.as_mut(),
+									run_ref.thread_id,
+									message,
+									&principal,
+									&input_ref.attachment_ids,
+								)
+								.await?;
+								return Ok(());
+							}
+							let tenant = f_ref.store.run_tenant(run_ref.id).await?;
+							let snapshot = run_ref
+								.context
+								.binding_snapshot
+								.as_ref()
+								.ok_or(Error::Forbidden)?;
+							let agent = crate::registry::AgentConfig::from_snapshot(snapshot)?;
+							let reference = agent.required_model()?;
+							let model = f_ref
+								.registry
+								.get_for_run(&tenant, run_ref, &reference.id, &reference.version)
+								.await?;
+							let model: crate::registry::ModelConfig =
+								crate::registry::ModelConfig::from_stored(model.config)?;
+							let headroom = f_ref.run_request_headroom(run_ref).await?;
+							let batch = aidash_application::execution::media::load(
+								&mut crate::apps::workspaces::repositories::media::ScopedMedia {
+									access,
+									store: &f_ref.store,
+									pending: Some((
+										message,
+										input_ref.attachment_ids.clone(),
+										principal.clone(),
+									)),
+								},
+								run_ref.thread_id,
+								&[(record.seq, message, headroom)],
+								&model,
+							)
+							.await
+							.map_err(|error| match error {
+								aidash_application::Error::MediaRouteUnavailable {
+									model: _,
+									candidates,
+								} => Error::Invalid(format!(
+									"recipient model {} has no current media route for every selected format: {candidates:?}",
+									model.model_id
+								)),
+								other => other.into(),
+							})?;
+							crate::apps::workspaces::models::ChannelAttachment::attach_run_media_in(
+								access.tx.as_mut(),
+								run_ref.thread_id,
+								message,
+								&principal,
+								&input_ref.attachment_ids,
+							)
+							.await?;
+							let parts = batch.parts;
+							let request = aidash_application::execution::media::admission_request(
+								&model,
+								json!({"run_message": input_ref.content}),
+								parts,
+							);
+							request.validate()?;
+							request.ensure_fits(headroom)?;
+							Ok(())
+						})
+					},
+				)
+				.await
+			},
+		))
+		.await?;
 		f.notify.notify_waiters();
 		Ok(SentResponse { sent: true })
 	}

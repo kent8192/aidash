@@ -206,77 +206,89 @@ pub(super) async fn eligible(
 impl BackgroundExtraction for OffloadQueue {
 	async fn enqueue(&self, range: JournalRange) -> aidash_application::Result<()> {
 		range.evidence()?;
-		let store = &self.store;
-		let result: Result<()> = async {
-			let run: aidash_domain::Run = crate::database::query_as(
-				&Query::select()
-					.column(ColumnRef::Asterisk)
-					.from(Alias::new("task_executions"))
-					.and_where(Expr::col("id").eq(Expr::value(range.run)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.fetch_one(store.pool.in_scope(&store.run_tenancy(range.run).await?))
-			.await?;
-			if run.agent_id == aidash_domain::tool::conductor::ID {
-				return Ok(());
-			}
-			if !run.is_local(store.deployment.as_str()) {
-				return Err(Error::Forbidden);
-			}
-			let mut lease =
-				match crate::authorization::execution::access_for_run(store, &run.metadata(), true)
-					.await?
-				{
-					Some(access) => Lease::Scoped(Box::new(access)),
-					None => {
-						Lease::within(store, &store.thread_tenancy(run.thread_id).await?).await?
-					}
-				};
-			let result = async {
-				repository::lock_thread(&mut lease, run.thread_id, true).await?;
-				let binding = super::super::bindings::for_run(store, &mut lease, &run)
-					.await?
-					.ok_or(Error::Forbidden)?;
-				if binding.provider.id
-					!= aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
-					|| binding.provider.version
-						!= aidash_domain::registry::bindings::memory_defaults::VERSION
-				{
+		let store = self.store.clone();
+		let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+			Box::pin(async move {
+				let run: aidash_domain::Run = crate::database::query_as(
+					&Query::select()
+						.column(ColumnRef::Asterisk)
+						.from(Alias::new("task_executions"))
+						.and_where(Expr::col("id").eq(Expr::value(range.run)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.fetch_one(store.pool.in_scope(&store.run_tenancy(range.run).await?))
+				.await?;
+				if run.agent_id == aidash_domain::tool::conductor::ID {
+					return Ok(());
+				}
+				if !run.is_local(store.deployment.as_str()) {
 					return Err(Error::Forbidden);
 				}
-				let policy = crate::semantic::native_memory::policy(
-					&mut lease,
-					&binding.bank.tenant,
-					&binding.provider,
+				let work = async |lease: &mut Lease<'_>| -> Result<()> {
+					repository::lock_thread(lease, run.thread_id, true).await?;
+					let binding = super::super::bindings::for_run(&store, lease, &run)
+						.await?
+						.ok_or(Error::Forbidden)?;
+					if binding.provider.id
+						!= aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
+						|| binding.provider.version
+							!= aidash_domain::registry::bindings::memory_defaults::VERSION
+					{
+						return Err(Error::Forbidden);
+					}
+					let policy = crate::semantic::native_memory::policy(
+						lease,
+						&binding.bank.tenant,
+						&binding.provider,
+					)
+					.await?;
+					let bank = repository::bank_id(lease, &binding.bank, false)
+						.await?
+						.ok_or(Error::Forbidden)?;
+					let covered = completed(lease, bank, &binding.provider, range.run).await?;
+					for eligible in eligible(lease, &run, range.from, range.through).await? {
+						for uncovered in covered.uncovered(eligible) {
+							enqueue_range(
+								lease,
+								&binding.bank,
+								&binding.provider,
+								&policy,
+								JournalRange {
+									run: range.run,
+									from: *uncovered.start(),
+									through: *uncovered.end(),
+								},
+							)
+							.await?;
+						}
+					}
+					Ok(())
+				};
+				let metadata = run.metadata();
+				let opened = crate::authorization::access::Access::scoped_with_setup(
+					outside,
+					async || {
+						crate::authorization::execution::access_for_run(&store, &metadata, true)
+							.await
+					},
+					async |access| {
+						let mut lease = Lease::Inherited(access);
+						work(&mut lease).await
+					},
 				)
 				.await?;
-				let bank = repository::bank_id(&mut lease, &binding.bank, false)
-					.await?
-					.ok_or(Error::Forbidden)?;
-				let covered = completed(&mut lease, bank, &binding.provider, range.run).await?;
-				for eligible in eligible(&mut lease, &run, range.from, range.through).await? {
-					for uncovered in covered.uncovered(eligible) {
-						enqueue_range(
-							&mut lease,
-							&binding.bank,
-							&binding.provider,
-							&policy,
-							JournalRange {
-								run: range.run,
-								from: *uncovered.start(),
-								through: *uncovered.end(),
-							},
-						)
+				if opened.is_none() {
+					let scope = store.thread_tenancy(run.thread_id).await?;
+					Lease::scoped_within(outside, &store, &scope, async |lease| work(lease).await)
 						.await?;
-					}
 				}
 				Ok(())
-			}
-			.await;
-			lease.finish(result).await
-		}
-		.await;
-		result.map_err(Into::into)
+			})
+		})
+		.await
+		.map_err(|error| Error::Conflict(error.to_string()))?;
+		output.apply_refusal_note();
+		output.value.map_err(Into::into)
 	}
 }
 

@@ -12,14 +12,27 @@ pub(crate) async fn prepare(
 	operation: &Operation,
 	binding: &Binding,
 ) -> Result<Record> {
-	aidash_application::semantic::remote_journal::prepare(
-		&crate::bootstrap::semantic_journal_repository(store, scope.clone()),
-		operation,
-		binding,
-	)
+	let store = store.clone();
+	let scope = scope.clone();
+	let operation = operation.clone();
+	let binding = binding.clone();
+	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+		Box::pin(async move {
+			aidash_application::semantic::remote_journal::prepare(
+				&crate::bootstrap::semantic_journal_repository(&store, scope),
+				outside,
+				&operation,
+				&binding,
+			)
+			.await
+			.map(Into::into)
+			.map_err(crate::Error::from)
+		})
+	})
 	.await
-	.map(Into::into)
-	.map_err(Into::into)
+	.map_err(|error| crate::Error::Conflict(error.to_string()))?;
+	output.apply_refusal_note();
+	output.value
 }
 pub(crate) async fn bound(
 	store: &Store,

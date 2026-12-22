@@ -588,9 +588,11 @@ async fn incident_expiry_drains_multiple_batches_in_one_invocation(
 ) {
 	let wb = expired_incidents;
 	assert_eq!(
-		aidash_server::workbench::purge_incident_evidence(&wb.f.store.pool)
-			.await
-			.unwrap(),
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::workbench::purge_incident_evidence(outside, &wb.f.store.pool).await
+		}))
+		.await
+		.unwrap(),
 		101
 	);
 	let copies: Vec<Value> = sqlx::query_scalar(
@@ -609,9 +611,11 @@ async fn incident_expiry_drains_multiple_batches_in_one_invocation(
 			.all(|copy| copy[0]["content"].is_null() && copy[0]["sha256"].is_string())
 	);
 	assert_eq!(
-		aidash_server::workbench::purge_incident_evidence(&wb.f.store.pool)
-			.await
-			.unwrap(),
+		aidash_server::database::run_owner(aidash_server::database::run_root(async |outside| {
+			aidash_server::workbench::purge_incident_evidence(outside, &wb.f.store.pool).await
+		}))
+		.await
+		.unwrap(),
 		0
 	);
 	wb.cleanup().await;

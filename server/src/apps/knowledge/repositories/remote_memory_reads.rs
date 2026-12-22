@@ -53,72 +53,85 @@ pub(super) async fn erase_receiver_body(
 	run: &aidash_domain::RunMetadata,
 ) -> Result<()> {
 	let scope = store.run_tenancy(run.id).await?;
-	let mut tx = store.pool.begin(&scope).await?;
-	let gate = super::receiver_caches::lock(&mut tx, run.id).await?;
-	if gate.as_ref().is_none_or(|gate| gate.state == "purged") {
-		return tx.rollback().await;
-	}
-	if gate.as_ref().is_some_and(|gate| gate.state == "failed") {
-		return Err(Error::Conflict(
-			"receiver cache cleanup allowance exhausted".into(),
-		));
-	}
-	let description: Option<serde_json::Value> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("description"))
-			.from(Alias::new("authorization_remote_admissions"))
-			.and_where(Expr::col("id").eq(Expr::value(run.id)))
-			.and_where(Expr::col("source_node").eq(run.home_node.as_str()))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut *tx)
-	.await?;
-	let Some(description) = description else {
-		return tx.rollback().await;
-	};
-	let description: crate::authorization::remote::Description =
-		serde_json::from_value(description)?;
-	if description.semantic.native().is_none() {
-		return tx.rollback().await;
-	}
-	let receiver = store.deployment.node(run.node.clone()).to_string();
-	if description.source_node != run.home_node || description.target_node != receiver {
-		return Err(Error::Forbidden);
-	}
-	native::query(
-		&Query::update()
-			.table(Alias::new("semantic_remote_operations"))
-			.value(Alias::new("receipt"), None::<serde_json::Value>)
-			.value(Alias::new("state"), "INVALIDATED")
-			.value(Alias::new("error"), "invalidated")
-			.value_expr(Alias::new("fence"), Expr::col("fence").add(1_i64))
-			.value(Alias::new("attempt_id"), None::<Uuid>)
-			.value(
-				Alias::new("lease_until"),
-				None::<chrono::DateTime<chrono::Utc>>,
-			)
-			.value(
-				Alias::new("next_attempt"),
-				None::<chrono::DateTime<chrono::Utc>>,
-			)
-			.and_where(Expr::col("home_node").eq(run.home_node.as_str()))
-			.and_where(Expr::col("grant_id").eq(Expr::value(description.grant_id)))
-			.and_where(Expr::col("admission_id").eq(Expr::value(run.id)))
-			.and_where(Expr::col("state").ne("INVALIDATED"))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await?;
-	native::query(
-		&Query::delete()
-			.from_table(Alias::new("semantic_remote_receipts"))
-			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await?;
-	super::receiver_caches::complete(&mut tx, run.id).await?;
-	tx.commit().await
+	let pool = store.pool.clone();
+	let deployment = store.deployment.clone();
+	let run = run.clone();
+	let output = crate::database::provider_io::try_isolated_root_scoped(move |outside| {
+		Box::pin(async move {
+			pool.scoped_with(outside, &scope, async |tx| {
+				let gate = super::receiver_caches::lock(tx, run.id).await?;
+				if gate.as_ref().is_none_or(|gate| gate.state == "purged") {
+					return Ok(());
+				}
+				if gate.as_ref().is_some_and(|gate| gate.state == "failed") {
+					return Err(Error::Conflict(
+						"receiver cache cleanup allowance exhausted".into(),
+					));
+				}
+				let description: Option<serde_json::Value> = native::query_scalar(
+					&Query::select()
+						.column(Alias::new("description"))
+						.from(Alias::new("authorization_remote_admissions"))
+						.and_where(Expr::col("id").eq(Expr::value(run.id)))
+						.and_where(Expr::col("source_node").eq(run.home_node.as_str()))
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_optional(&mut **tx)
+				.await?;
+				let Some(description) = description else {
+					return Ok(());
+				};
+				let description: crate::authorization::remote::Description =
+					serde_json::from_value(description)?;
+				if description.semantic.native().is_none() {
+					return Ok(());
+				}
+				let receiver = deployment.node(run.node.clone()).to_string();
+				if description.source_node != run.home_node || description.target_node != receiver {
+					return Err(Error::Forbidden);
+				}
+				native::query(
+					&Query::update()
+						.table(Alias::new("semantic_remote_operations"))
+						.value(Alias::new("receipt"), None::<serde_json::Value>)
+						.value(Alias::new("state"), "INVALIDATED")
+						.value(Alias::new("error"), "invalidated")
+						.value_expr(Alias::new("fence"), Expr::col("fence").add(1_i64))
+						.value(Alias::new("attempt_id"), None::<Uuid>)
+						.value(
+							Alias::new("lease_until"),
+							None::<chrono::DateTime<chrono::Utc>>,
+						)
+						.value(
+							Alias::new("next_attempt"),
+							None::<chrono::DateTime<chrono::Utc>>,
+						)
+						.and_where(Expr::col("home_node").eq(run.home_node.as_str()))
+						.and_where(Expr::col("grant_id").eq(Expr::value(description.grant_id)))
+						.and_where(Expr::col("admission_id").eq(Expr::value(run.id)))
+						.and_where(Expr::col("state").ne("INVALIDATED"))
+						.to_string(PostgresQueryBuilder),
+				)
+				.execute(&mut **tx)
+				.await?;
+				native::query(
+					&Query::delete()
+						.from_table(Alias::new("semantic_remote_receipts"))
+						.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.execute(&mut **tx)
+				.await?;
+				super::receiver_caches::complete(tx, run.id).await?;
+				Ok(())
+			})
+			.await
+		})
+	})
+	.await
+	.map_err(|error| Error::Conflict(error.to_string()))?;
+	output.apply_refusal_note();
+	output.value
 }
 
 pub(crate) async fn erase_receipts(

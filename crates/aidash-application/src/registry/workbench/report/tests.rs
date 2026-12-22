@@ -8,6 +8,14 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use std::sync::Mutex;
 use uuid::Uuid;
+
+async fn assemble(sources: &Sources, reference: EntityRef, query: ReportQuery) -> Result<Output> {
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| super::assemble(sources, outside, reference, query).await,
+	))
+	.await
+}
 #[derive(Default)]
 struct State {
 	calls: Vec<&'static str>,
@@ -88,7 +96,7 @@ impl ReportSources for Sources {
 	fn principal(&self) -> Principal {
 		self.principal.clone()
 	}
-	async fn inspect(&self, entry: &EntityRef) -> Result<Inspection> {
+	async fn inspect(&self, _outside: &mut OutsideTx, entry: &EntityRef) -> Result<Inspection> {
 		assert_eq!(*entry, reference());
 		self.state.lock().unwrap().calls.push("inspection");
 		if self.failed == Some("inspection") {
@@ -98,6 +106,7 @@ impl ReportSources for Sources {
 	}
 	async fn permission_context(
 		&self,
+		_outside: &mut OutsideTx,
 		entry: &EntityRef,
 		input: PermissionInput,
 	) -> Result<PermissionContext> {
@@ -122,7 +131,11 @@ impl ReportSources for Sources {
 			note: "component context".into(),
 		})
 	}
-	async fn incidents(&self, entry: &EntityRef) -> Result<Vec<Incident>> {
+	async fn incidents(
+		&self,
+		_outside: &mut OutsideTx,
+		entry: &EntityRef,
+	) -> Result<Vec<Incident>> {
 		assert_eq!(*entry, reference());
 		self.state.lock().unwrap().calls.push("incidents");
 		if self.failed == Some("incidents") {
