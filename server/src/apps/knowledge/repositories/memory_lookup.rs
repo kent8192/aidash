@@ -1,8 +1,9 @@
 //! Scope and generation are applied before search, including to metadata.
 //! The immutable journal deliberately has no FK to a purgeable snapshot.
+use super::memory_documents::phase2::fences;
 use crate::{Error, Result, database::native};
 use aidash_domain::memory::{
-	documents::{INDEX_PATH, MemoryScope, PersonalOwner, ProvenanceRef},
+	documents::{INDEX_PATH, MemoryScope, PersonalOwner, ProvenanceRef, SourceRevocationKind},
 	lookup::{Lookup, SCAN},
 };
 use chrono::{DateTime, Utc};
@@ -12,6 +13,7 @@ use reinhardt::query::{
 	PostgresQueryBuilder, Query, QueryStatementBuilder, SelectStatement,
 };
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use uuid::Uuid;
 
 type Tx = dyn TransactionExecutor;
@@ -30,41 +32,69 @@ impl Reader {
 	}
 }
 
-fn scoped(tenant: &str, scope: &MemoryScope) -> SelectStatement {
-	let mut q = Query::select();
-	q.from(Alias::new("memory_documents"))
-		.and_where(Expr::col("tenant").eq(tenant))
-		.and_where(Expr::col("revoked").eq(false));
-	let kind = match scope {
+fn kind(scope: &MemoryScope) -> &'static str {
+	match scope {
 		MemoryScope::Tenant => "tenant",
-		MemoryScope::Node(node) => {
-			q.and_where(Expr::col("node").eq(node.as_str()));
-			"node"
-		}
+		MemoryScope::Node(_) => "node",
+		MemoryScope::Personal(_) => "personal",
+	}
+}
+
+fn within(scope: &MemoryScope) -> Condition {
+	let all = Condition::all().add(Expr::col("scope_kind").eq(kind(scope)));
+	match scope {
+		MemoryScope::Tenant => all,
+		MemoryScope::Node(node) => all.add(Expr::col("node").eq(node.as_str())),
 		MemoryScope::Personal(owner) => {
-			let (kind, id) = match owner {
-				PersonalOwner::Subject(id) => ("subject", id.clone()),
+			let (all, kind, id) = match owner {
+				PersonalOwner::Subject(id) => (all, "subject", id.clone()),
 				PersonalOwner::Duty {
 					duty_id,
 					thread_generation,
-				} => {
-					q.and_where(Expr::col("thread_generation").eq(*thread_generation));
-					("duty", duty_id.to_string())
-				}
+				} => (
+					all.add(Expr::col("thread_generation").eq(*thread_generation)),
+					"duty",
+					duty_id.to_string(),
+				),
 				PersonalOwner::RemoteParticipant {
 					home_node,
 					participant,
-				} => {
-					q.and_where(Expr::col("home_node").eq(home_node.as_str()));
-					("remote_participant", participant.clone())
-				}
+				} => (
+					all.add(Expr::col("home_node").eq(home_node.as_str())),
+					"remote_participant",
+					participant.clone(),
+				),
 			};
-			q.and_where(Expr::col("owner_kind").eq(kind))
-				.and_where(Expr::col("owner_id").eq(id));
-			"personal"
+			all.add(Expr::col("owner_kind").eq(kind))
+				.add(Expr::col("owner_id").eq(id))
 		}
-	};
-	q.and_where(Expr::col("scope_kind").eq(kind));
+	}
+}
+
+fn stored(tenant: &str) -> SelectStatement {
+	let mut q = Query::select();
+	q.from(Alias::new("memory_documents"))
+		.and_where(Expr::col("tenant").eq(tenant));
+	q
+}
+
+fn scoped(tenant: &str, scope: &MemoryScope) -> SelectStatement {
+	let mut q = stored(tenant);
+	q.and_where(Expr::col("revoked").eq(false))
+		.cond_where(within(scope));
+	q
+}
+
+/// Documents that an earlier delivery may still be checked against. Withdrawing
+/// one source of an index retires the whole revision and builds a new one. A Run
+/// that got other rows keeps them as long as their own recorded sources stand.
+fn delivered(tenant: &str, scope: &MemoryScope, recorded: bool) -> SelectStatement {
+	let mut q = stored(tenant);
+	let mut live = Condition::any().add(Expr::col("revoked").eq(false));
+	if recorded {
+		live = live.add(Expr::col("doc_kind").eq("index"));
+	}
+	q.cond_where(within(scope)).cond_where(live);
 	q
 }
 
@@ -177,9 +207,11 @@ pub(crate) async fn candidates(
 		q.and_where(Expr::col("updated_at").lte(Expr::value(generation)));
 	}
 	let rows = native::query(
+		// Only the source locks decide about a withdrawal. A stronger lock here
+		// would make two Runs that read one document deadlock when both edit it.
 		&q.order_by(Alias::new("id"), Order::Asc)
 			.limit((SCAN.max_documents + 1) as u64)
-			.lock(LockType::Share)
+			.lock(LockType::KeyShare)
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_all(tx)
@@ -203,24 +235,28 @@ pub(crate) async fn body(
 	doc: &Document,
 	revision: i64,
 ) -> Result<String> {
-	let (table, id) = if revision == doc.revision {
-		("memory_documents", "id")
-	} else {
-		("memory_document_versions", "document_id")
-	};
-	native::query_scalar(
-		&Query::select()
-			.column(Alias::new("body"))
-			.from(Alias::new(table))
-			.and_where(Expr::col("tenant").eq(tenant))
-			.and_where(Expr::col(id).eq(Expr::value(doc.id)))
-			.and_where(Expr::col("revision").eq(revision))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(tx)
-	.await?
-	.ok_or(Error::Forbidden)
+	// A newer revision can replace this one at any time and leaves it as a snapshot.
+	for (table, id) in [
+		("memory_documents", "id"),
+		("memory_document_versions", "document_id"),
+	] {
+		let body = native::query_scalar(
+			&Query::select()
+				.column(Alias::new("body"))
+				.from(Alias::new(table))
+				.and_where(Expr::col("tenant").eq(tenant))
+				.and_where(Expr::col(id).eq(Expr::value(doc.id)))
+				.and_where(Expr::col("revision").eq(revision))
+				.lock(LockType::KeyShare)
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut *tx)
+		.await?;
+		if let Some(body) = body {
+			return Ok(body);
+		}
+	}
+	Err(Error::Forbidden)
 }
 
 pub(crate) async fn provenance(
@@ -253,85 +289,160 @@ pub(crate) async fn provenance(
 	.collect()
 }
 
-pub(crate) async fn authorized(
-	tx: &mut Tx,
-	tenant: &str,
-	subjects: &[String],
-	scope: &MemoryScope,
-	sources: &[ProvenanceRef],
-) -> Result<bool> {
-	for source in sources {
-		let row = native::query(
-			&Query::select()
-				.columns(
-					["do_not_relearn", "status", "revocation_kind", "grant_id"].map(Alias::new),
-				)
-				.from(Alias::new("memory_sources"))
-				.and_where(Expr::col("tenant").eq(tenant))
-				.and_where(Expr::col("id").eq(Expr::value(source.source_id)))
-				.and_where(Expr::col("source_revision").eq(source.source_revision))
-				.lock(LockType::Share)
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_optional(&mut *tx)
-		.await?;
-		let Some(row) = row else { return Ok(false) };
-		let kind = row.try_get::<Option<String>>("revocation_kind")?;
-		let revoked = row.try_get::<String>("status")? == "revoked";
-		if row.try_get::<bool>("do_not_relearn")?
-			|| match kind.as_deref() {
-				Some("unshare") => source.grant_id == row.try_get::<Option<Uuid>>("grant_id")?,
-				Some("access_loss") => false, // subject-specific fences below
-				Some(_) => true,
-				None => revoked,
-			} {
-			return Ok(false);
+struct SourceState {
+	revision: i64,
+	do_not_relearn: bool,
+	revoked: bool,
+	revocation_kind: Option<String>,
+	grant_id: Option<Uuid>,
+}
+struct GrantState {
+	source_id: Uuid,
+	source_revision: i64,
+	scope_kind: String,
+	node: Option<String>,
+}
+
+/// Current authority over a set of sources, read with a fixed number of queries
+/// so that the cost does not grow with the number of index rows.
+#[derive(Default)]
+pub(crate) struct Authority {
+	sources: BTreeMap<Uuid, SourceState>,
+	withdrawals: BTreeMap<Uuid, Vec<SourceRevocationKind>>,
+	grants: BTreeMap<Uuid, GrantState>,
+}
+impl Authority {
+	/// With `lock`, a withdrawal waits for the caller's transaction. Rows are
+	/// locked in ID order, like every other holder of several source locks.
+	pub(crate) async fn load(
+		tx: &mut native::Transaction,
+		tenant: &str,
+		refs: &[ProvenanceRef],
+		lock: bool,
+	) -> Result<Self> {
+		let mut authority = Self::default();
+		let ids: BTreeSet<Uuid> = refs.iter().map(|r| r.source_id).collect();
+		let grants: BTreeSet<Uuid> = refs.iter().filter_map(|r| r.grant_id).collect();
+		if ids.is_empty() {
+			return Ok(authority);
 		}
-		if let Some(grant) = source.grant_id {
+		let mut q = Query::select();
+		q.columns(
+			[
+				"id",
+				"source_revision",
+				"do_not_relearn",
+				"status",
+				"revocation_kind",
+				"grant_id",
+				"fence_epoch",
+			]
+			.map(Alias::new),
+		)
+		.from(Alias::new("memory_sources"))
+		.and_where(Expr::col("tenant").eq(tenant))
+		.and_where(Expr::col("id").is_in(ids.iter().map(|id| Expr::value(*id))))
+		.order_by(Alias::new("id"), Order::Asc);
+		if lock {
+			q.lock(LockType::Share);
+		}
+		let mut epochs = BTreeMap::new();
+		for row in native::query(&q.to_string(PostgresQueryBuilder))
+			.fetch_all(&mut **tx)
+			.await?
+		{
+			let id: Uuid = row.try_get("id")?;
+			epochs.insert(id, row.try_get::<i64>("fence_epoch")?);
+			authority.sources.insert(
+				id,
+				SourceState {
+					revision: row.try_get("source_revision")?,
+					do_not_relearn: row.try_get("do_not_relearn")?,
+					revoked: row.try_get::<String>("status")? == "revoked",
+					revocation_kind: row.try_get("revocation_kind")?,
+					grant_id: row.try_get("grant_id")?,
+				},
+			);
+		}
+		if !grants.is_empty() {
 			let mut q = Query::select();
-			q.column(Alias::new("id"))
+			q.columns(["id", "source_id", "source_revision", "scope_kind", "node"].map(Alias::new))
 				.from(Alias::new("memory_sharing_grants"))
-				.and_where(Expr::col("id").eq(Expr::value(grant)))
 				.and_where(Expr::col("tenant").eq(tenant))
-				.and_where(Expr::col("source_id").eq(Expr::value(source.source_id)))
-				.and_where(Expr::col("source_revision").eq(source.source_revision))
-				.and_where(Expr::col("revoked_at").is_null());
-			if let MemoryScope::Node(node) = scope {
-				q.cond_where(
-					Condition::any()
-						.add(Expr::col("scope_kind").eq("tenant"))
-						.add(Expr::col("node").eq(node.as_str())),
-				);
-			} else if matches!(scope, MemoryScope::Tenant) {
-				q.and_where(Expr::col("scope_kind").eq("tenant"));
+				.and_where(Expr::col("id").is_in(grants.iter().map(|id| Expr::value(*id))))
+				.and_where(Expr::col("revoked_at").is_null())
+				.order_by(Alias::new("id"), Order::Asc);
+			if lock {
+				q.lock(LockType::Share);
 			}
-			if native::query(&q.lock(LockType::Share).to_string(PostgresQueryBuilder))
-				.fetch_optional(&mut *tx)
+			for row in native::query(&q.to_string(PostgresQueryBuilder))
+				.fetch_all(&mut **tx)
 				.await?
-				.is_none()
 			{
-				return Ok(false);
+				authority.grants.insert(
+					row.try_get("id")?,
+					GrantState {
+						source_id: row.try_get("source_id")?,
+						source_revision: row.try_get("source_revision")?,
+						scope_kind: row.try_get("scope_kind")?,
+						node: row.try_get("node")?,
+					},
+				);
 			}
 		}
-		let fences = native::query(
-			&Query::select()
-				.columns(["revocation_kind", "grant_id", "subject"].map(Alias::new))
-				.from(Alias::new("memory_revocation_fences"))
-				.and_where(Expr::col("tenant").eq(tenant))
-				.and_where(Expr::col("source_id").eq(Expr::value(source.source_id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_all(&mut *tx)
-		.await?;
-		for fence in fences {
-			match fence.try_get::<String>("revocation_kind")?.as_str() {
-				"access_loss" if !subjects.contains(&fence.try_get("subject")?) => {}
-				"unshare" if Some(fence.try_get("grant_id")?) != source.grant_id => {}
-				_ => return Ok(false),
-			}
-		}
+		authority.withdrawals = fences::histories(tx, tenant, &epochs).await?;
+		Ok(authority)
 	}
-	Ok(true)
+
+	/// The scope kind and Node that a live grant covers.
+	pub(crate) fn grant_scope(&self, grant: Uuid) -> Option<(&str, Option<&str>)> {
+		self.grants
+			.get(&grant)
+			.map(|grant| (grant.scope_kind.as_str(), grant.node.as_deref()))
+	}
+
+	/// Whether these readers may see text derived from every one of `refs`.
+	/// `scope` is the scope of the document, when a grant has to cover it.
+	pub(crate) fn permits(
+		&self,
+		subjects: &[String],
+		scope: Option<&MemoryScope>,
+		refs: &[ProvenanceRef],
+	) -> bool {
+		refs.iter().all(|r| {
+			let (Some(source), Some(withdrawals)) = (
+				self.sources.get(&r.source_id),
+				self.withdrawals.get(&r.source_id),
+			) else {
+				return false;
+			};
+			let withdrawn = source.do_not_relearn
+				|| match source.revocation_kind.as_deref() {
+					Some("unshare") => source.grant_id == r.grant_id,
+					Some("access_loss") => false, // subject-specific withdrawals below
+					Some(_) => true,
+					None => source.revoked,
+				} || withdrawals.iter().any(|w| match w {
+				SourceRevocationKind::AccessLoss { subject } => subjects.contains(subject),
+				w => fences::denies(w, r, None),
+			});
+			let granted = r.grant_id.is_none_or(|id| {
+				self.grants.get(&id).is_some_and(|grant| {
+					grant.source_id == r.source_id
+						&& grant.source_revision == r.source_revision
+						&& match scope {
+							Some(MemoryScope::Tenant) => grant.scope_kind == "tenant",
+							Some(MemoryScope::Node(node)) => {
+								grant.scope_kind == "tenant"
+									|| grant.node.as_deref() == Some(node.as_str())
+							}
+							_ => true,
+						}
+				})
+			});
+			source.revision == r.source_revision && !withdrawn && granted
+		})
+	}
 }
 
 pub(crate) struct IndexDocument {
@@ -403,53 +514,87 @@ pub(crate) async fn thread_l0_meta(
 	.transpose()
 }
 
-/// Fetch the single top-level active `Memory Index` document (`INDEX.md`) for `scope` (ADR 0241).
-pub(crate) async fn index_document(
+/// Fetch the top-level active `Memory Index` document (`INDEX.md`) of every
+/// scope in one query, in the order of `scopes` (ADR 0241).
+pub(crate) async fn index_documents(
 	tx: &mut Tx,
 	tenant: &str,
-	scope: &MemoryScope,
-) -> Result<Option<IndexDocument>> {
-	let mut q = scoped(tenant, scope);
-	q.columns(["id", "revision", "virtual_path", "body", "metadata"].map(Alias::new))
-		.and_where(Expr::col("doc_kind").eq("index"))
-		.and_where(Expr::col("virtual_path").eq(INDEX_PATH));
-	let row = native::query(
-		&q.order_by(Alias::new("id"), Order::Asc)
-			.limit(1)
-			.lock(LockType::Share)
+	scopes: &[MemoryScope],
+) -> Result<Vec<(MemoryScope, IndexDocument)>> {
+	if scopes.is_empty() {
+		return Ok(vec![]);
+	}
+	let any = scopes
+		.iter()
+		.fold(Condition::any(), |any, scope| any.add(within(scope)));
+	let rows = native::query(
+		&stored(tenant)
+			.columns(
+				[
+					"scope_kind",
+					"id",
+					"revision",
+					"virtual_path",
+					"body",
+					"metadata",
+				]
+				.map(Alias::new),
+			)
+			.and_where(Expr::col("revoked").eq(false))
+			.and_where(Expr::col("doc_kind").eq("index"))
+			.and_where(Expr::col("virtual_path").eq(INDEX_PATH))
+			.cond_where(any)
+			.order_by(Alias::new("id"), Order::Asc)
+			.lock(LockType::KeyShare)
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_optional(tx)
+	.fetch_all(tx)
 	.await?;
-	row.map(|r| {
+	// A Run has at most one scope of each kind.
+	let mut found = HashMap::new();
+	for r in rows {
 		let metadata: Value = r.try_get("metadata")?;
-		let omitted_count = metadata["omitted_count"].as_u64().unwrap_or(0) as usize;
-		Ok(IndexDocument {
-			id: r.try_get("id")?,
-			revision: r.try_get("revision")?,
-			path: r.try_get("virtual_path")?,
-			body: r.try_get("body")?,
-			omitted_count,
-		})
-	})
-	.transpose()
+		found.insert(
+			r.try_get::<String>("scope_kind")?,
+			IndexDocument {
+				id: r.try_get("id")?,
+				revision: r.try_get("revision")?,
+				path: r.try_get("virtual_path")?,
+				body: r.try_get("body")?,
+				omitted_count: metadata["omitted_count"].as_u64().unwrap_or(0) as usize,
+			},
+		);
+	}
+	Ok(scopes
+		.iter()
+		.filter_map(|scope| Some((scope.clone(), found.remove(kind(scope))?)))
+		.collect())
 }
 
-/// Read the body of an active document at the exact recorded `revision`
-/// without substituting a newer un-rechecked revision.
-pub(crate) async fn document_body_at_revision(
+/// An index revision that was delivered earlier.
+pub(crate) struct DeliveredIndex {
+	pub body: String,
+	/// Withdrawing one of its sources has retired this revision.
+	pub retired: bool,
+}
+
+/// Read an index at the exact recorded `revision` without substituting a newer
+/// un-rechecked revision.
+pub(crate) async fn index_at_revision(
 	tx: &mut Tx,
 	tenant: &str,
 	scope: &MemoryScope,
 	id: Uuid,
 	revision: i64,
-) -> Result<Option<String>> {
+) -> Result<Option<DeliveredIndex>> {
 	let row = native::query(
-		&scoped(tenant, scope)
-			.columns(["revision", "body"].map(Alias::new))
+		&delivered(tenant, scope, true)
+			.columns(["revision", "body", "revoked"].map(Alias::new))
 			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.and_where(Expr::col("doc_kind").eq("index"))
+			.and_where(Expr::col("virtual_path").eq(INDEX_PATH))
 			.and_where(Expr::col("revision").gte(revision))
-			.lock(LockType::Share)
+			.lock(LockType::KeyShare)
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_optional(&mut *tx)
@@ -457,34 +602,56 @@ pub(crate) async fn document_body_at_revision(
 	let Some(row) = row else {
 		return Ok(None);
 	};
-	let current: i64 = row.try_get("revision")?;
-	if current == revision {
-		return Ok(Some(row.try_get("body")?));
+	let retired = row.try_get("revoked")?;
+	if row.try_get::<i64>("revision")? == revision {
+		return Ok(Some(DeliveredIndex {
+			body: row.try_get("body")?,
+			retired,
+		}));
 	}
-	native::query_scalar(
+	let body = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("body"))
 			.from(Alias::new("memory_document_versions"))
 			.and_where(Expr::col("tenant").eq(tenant))
 			.and_where(Expr::col("document_id").eq(Expr::value(id)))
 			.and_where(Expr::col("revision").eq(revision))
-			.lock(LockType::Share)
+			.lock(LockType::KeyShare)
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_optional(tx)
-	.await
+	.await?;
+	Ok(body.map(|body| DeliveredIndex { body, retired }))
 }
 
+/// One provenance row of a document, with the index entry it belongs to.
+pub(crate) type Proof = (Option<String>, ProvenanceRef);
+
+/// The provenance rows of several exact revisions, read in one query.
 pub(crate) async fn provenance_entries(
 	tx: &mut Tx,
 	tenant: &str,
-	id: Uuid,
-	revision: i64,
-) -> Result<Vec<(Option<String>, ProvenanceRef)>> {
-	native::query(
+	documents: &[(Uuid, i64)],
+) -> Result<HashMap<(Uuid, i64), Vec<Proof>>> {
+	let mut proofs = HashMap::<(Uuid, i64), Vec<Proof>>::new();
+	if documents.is_empty() {
+		return Ok(proofs);
+	}
+	let any = documents
+		.iter()
+		.fold(Condition::any(), |any, (id, revision)| {
+			any.add(
+				Condition::all()
+					.add(Expr::col("document_id").eq(Expr::value(*id)))
+					.add(Expr::col("document_revision").eq(*revision)),
+			)
+		});
+	for row in native::query(
 		&Query::select()
 			.columns(
 				[
+					"document_id",
+					"document_revision",
 					"index_entry_key",
 					"source_id",
 					"source_revision",
@@ -494,26 +661,30 @@ pub(crate) async fn provenance_entries(
 			)
 			.from(Alias::new("memory_document_sources"))
 			.and_where(Expr::col("tenant").eq(tenant))
-			.and_where(Expr::col("document_id").eq(Expr::value(id)))
-			.and_where(Expr::col("document_revision").eq(revision))
+			.cond_where(any)
 			.order_by(Alias::new("id"), Order::Asc)
 			.lock(LockType::Share)
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_all(tx)
 	.await?
-	.into_iter()
-	.map(|row| {
-		Ok((
-			row.try_get("index_entry_key")?,
-			ProvenanceRef {
-				source_id: row.try_get("source_id")?,
-				source_revision: row.try_get("source_revision")?,
-				grant_id: row.try_get("grant_id")?,
-			},
-		))
-	})
-	.collect()
+	{
+		proofs
+			.entry((
+				row.try_get("document_id")?,
+				row.try_get("document_revision")?,
+			))
+			.or_default()
+			.push((
+				row.try_get("index_entry_key")?,
+				ProvenanceRef {
+					source_id: row.try_get("source_id")?,
+					source_revision: row.try_get("source_revision")?,
+					grant_id: row.try_get("grant_id")?,
+				},
+			));
+	}
+	Ok(proofs)
 }
 
 pub(crate) async fn record(
@@ -628,19 +799,22 @@ pub(crate) async fn reads(
 	})
 	.collect()
 }
+/// Whether a delivered document still stands. `recorded` tells whether the
+/// delivery has sources of its own to check instead of the whole document.
 pub(crate) async fn active(
 	tx: &mut Tx,
 	tenant: &str,
 	scope: &MemoryScope,
 	id: Uuid,
 	revision: i64,
+	recorded: bool,
 ) -> Result<bool> {
 	Ok(native::query(
-		&scoped(tenant, scope)
+		&delivered(tenant, scope, recorded)
 			.column(Alias::new("id"))
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.and_where(Expr::col("revision").gte(revision))
-			.lock(LockType::Share)
+			.lock(LockType::KeyShare)
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_optional(tx)

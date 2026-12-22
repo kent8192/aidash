@@ -1,7 +1,7 @@
 //! Document lookup against the same worker and consumer authorities as Read Recheck.
 use super::*;
 use crate::apps::knowledge::services::memory_lookup::local;
-use aidash_domain::memory::lookup::Lookup;
+use aidash_domain::memory::lookup::{Lookup, PAGE_OUTPUT_BYTES, READ_BYTES};
 use serde_json::json;
 
 impl Fixture {
@@ -121,6 +121,40 @@ async fn memory_lookup_filters_and_reauthorizes_every_page(#[future] database: D
 
 #[rstest]
 #[tokio::test]
+async fn memory_lookup_pages_stay_within_the_output_limit(#[future] database: DatabaseFixture) {
+	let f = fixture(database.await, 0).await;
+	let line = "東京".repeat(200);
+	for n in 1..=20 {
+		f.document(n, &format!("wide/{n:02}"), &line).await;
+	}
+	let mut input = json!({"scope":"tenant","query":"東京","path_prefix":"wide/"});
+	let mut paths = vec![];
+	loop {
+		let page = f.lookup("memory_grep", input.clone()).await.unwrap();
+		assert!(serde_json::to_vec(&page).unwrap().len() <= PAGE_OUTPUT_BYTES);
+		let entries = page["entries"].as_array().unwrap();
+		assert!(!entries.is_empty());
+		paths.extend(entries.iter().map(|hit| hit["path"].clone()));
+		// Only what the page carries counts as read.
+		let read: i64 =
+			sqlx::query_scalar("SELECT count(*) FROM memory_document_reads WHERE run_id=$1")
+				.bind(f.run)
+				.fetch_one(f.driver())
+				.await
+				.unwrap();
+		assert_eq!(read as usize, paths.len());
+		assert_eq!(page["truncated"], page["cursor"].is_string());
+		if page["cursor"].is_null() {
+			break;
+		}
+		input["cursor"] = page["cursor"].clone();
+	}
+	let wanted: Vec<Value> = (1..=20).map(|n| json!(format!("wide/{n:02}"))).collect();
+	assert_eq!(paths, wanted);
+}
+
+#[rstest]
+#[tokio::test]
 async fn memory_lookup_grant_recheck_survives_snapshot_purge(#[future] database: DatabaseFixture) {
 	let f = fixture(database.await, 0).await;
 	let id = f.document(1, "topic", "updated").await;
@@ -131,13 +165,13 @@ async fn memory_lookup_grant_recheck_survives_snapshot_purge(#[future] database:
 		.execute(f.driver())
 		.await
 		.unwrap();
-	sqlx::query("INSERT INTO memory_document_versions(id,tenant,document_id,revision,body,metadata,editor_kind,reason,idempotency_key,created_at) VALUES ($1,'acme',$2,1,$3,'{}','host','initial','key',now())").bind(Uuid::new_v4()).bind(id).bind(format!("{}終","日".repeat(666))).execute(f.driver()).await.unwrap();
+	sqlx::query("INSERT INTO memory_document_versions(id,tenant,document_id,revision,body,metadata,editor_kind,reason,idempotency_key,created_at) VALUES ($1,'acme',$2,1,$3,'{}','host','initial','key',now())").bind(Uuid::new_v4()).bind(id).bind(format!("{}終","日".repeat(READ_BYTES / 3))).execute(f.driver()).await.unwrap();
 	sqlx::query("INSERT INTO memory_sources(id,tenant,source_kind,source_key,source_revision,scope_kind,status,do_not_relearn,fence_epoch,metadata) VALUES ($1,'acme','run','case',1,'personal','complete',false,0,'{}')").bind(source).execute(f.driver()).await.unwrap();
 	sqlx::query("INSERT INTO memory_sharing_grants(id,tenant,source_id,source_revision,scope_kind,granted_by,granted_at) VALUES ($1,'acme',$2,1,'tenant','reader',now())").bind(grant).bind(source).execute(f.driver()).await.unwrap();
 	sqlx::query("INSERT INTO memory_document_sources(id,tenant,document_id,document_revision,source_id,source_revision,grant_id) VALUES ($1,'acme',$2,1,$3,1,$4)").bind(Uuid::new_v4()).bind(id).bind(source).bind(grant).execute(f.driver()).await.unwrap();
 	let mut input = json!({"scope":"tenant","path":"topic","revision":1});
 	let first = f.lookup("memory_read", input.clone()).await.unwrap();
-	assert_eq!(first["char_offset"], 666);
+	assert_eq!(first["char_offset"], READ_BYTES / 3);
 	input["char_offset"] = first["char_offset"].clone();
 	assert_eq!(
 		f.lookup("memory_read", input.clone()).await.unwrap()["text"],

@@ -2,6 +2,7 @@
 //! Withdrawals take an exclusive lock, so publication either precedes the
 //! affected-revision scan or observes the new fence.
 use super::*;
+use reinhardt::query::Condition;
 
 fn kind(f: &Fence) -> Result<Kind> {
 	Ok(match f.revocation_kind.as_str() {
@@ -16,7 +17,7 @@ fn kind(f: &Fence) -> Result<Kind> {
 		_ => return Err(Error::Forbidden),
 	})
 }
-fn denies(k: &Kind, r: &ProvenanceRef, reader: Option<&str>) -> bool {
+pub(crate) fn denies(k: &Kind, r: &ProvenanceRef, reader: Option<&str>) -> bool {
 	match k {
 		Kind::Unshare { grant_id } => Some(*grant_id) == r.grant_id,
 		Kind::AccessLoss { subject } => Some(subject.as_str()) == reader,
@@ -40,6 +41,48 @@ async fn history(tx: &mut Tx, tenant: &str, id: Uuid) -> Result<Vec<Kind>> {
 			kind(f)
 		})
 		.collect()
+}
+/// The withdrawals of every source whose stored history is complete and equal to
+/// the external ledger. A restored or rolled back database cannot prove that for
+/// a source withdrawn since, and a server without the ledger cannot prove it for
+/// any. Those sources are missing from the result, and no reader may see them.
+pub(crate) async fn histories(
+	tx: &mut Tx,
+	tenant: &str,
+	epochs: &BTreeMap<Uuid, i64>,
+) -> Result<BTreeMap<Uuid, Vec<Kind>>> {
+	let mut intact = BTreeMap::new();
+	let Some(recovery) = tx.pool().memory_recovery() else {
+		return Ok(intact);
+	};
+	if epochs.is_empty() {
+		return Ok(intact);
+	}
+	let mut stored = BTreeMap::<Uuid, Vec<Fence>>::new();
+	for fence in Fence::objects()
+		.filter(Fence::field_tenant().eq(tenant))
+		.filter(Fence::field_source_id().is_in(epochs.keys().copied().collect::<Vec<_>>()))
+		.order_by(&["fence_epoch"])
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(FrameworkError::from)?
+	{
+		stored.entry(fence.source_id).or_default().push(fence);
+	}
+	for (id, epoch) in epochs {
+		let fences = stored.remove(id).unwrap_or_default();
+		let complete = fences.len() as i64 == *epoch
+			&& (1..)
+				.zip(&fences)
+				.all(|(n, f): (i64, _)| f.fence_epoch == n);
+		if let Ok(kinds) = fences.iter().map(kind).collect::<Result<Vec<_>>>()
+			&& complete
+			&& kinds == recovery.withdrawals(*id)?
+		{
+			intact.insert(*id, kinds);
+		}
+	}
+	Ok(intact)
 }
 pub(crate) async fn admit(
 	tx: &mut Tx,
@@ -192,7 +235,7 @@ pub(crate) async fn read_revision(
 		snapshot
 			.body
 			.lines()
-			.find(|line| line.ends_with(&format!("]({path})")))
+			.find(|line| synthesis::entry_path(line) == Some(path))
 			.ok_or(Error::Forbidden)?
 			.to_owned()
 	} else {
@@ -405,6 +448,11 @@ pub(crate) async fn withdraw(tx: &mut Tx, tenant: &str, id: Uuid, action: Kind) 
 	Ok(())
 }
 
+/// The immutable Drive entry in the evidence of a Phase 1 source.
+pub(crate) fn drive_entry() -> Expr {
+	Expr::cust("metadata #>> '{source,file,entry_id}'")
+}
+
 /// The caller holds the Thread or Drive write lock already. A Drive source
 /// names an immutable entry; replacements alone do not withdraw earlier versions.
 pub(crate) async fn delete_inputs(
@@ -416,29 +464,41 @@ pub(crate) async fn delete_inputs(
 	if ids.is_empty() {
 		return Ok(());
 	}
+	// An edit also names the files and other Threads its Run had read.
+	let (direct, read) = if drive {
+		(
+			Condition::all()
+				.add(Expr::col("source_kind").eq("drive"))
+				.add(drive_entry().is_in(ids.iter().map(Uuid::to_string))),
+			"metadata->'drive_entries' @> ?",
+		)
+	} else {
+		(
+			Condition::all()
+				.add(Expr::col("source_kind").ne("drive"))
+				.add(metadata("thread_id").is_in(ids.iter().map(Uuid::to_string))),
+			"metadata->'read_threads' @> ?",
+		)
+	};
+	let affected = ids.iter().fold(Condition::any().add(direct), |any, id| {
+		any.add(
+			Condition::all()
+				.add(Expr::col("source_kind").eq("memory_edit"))
+				.add(Expr::cust_with_values(read, [Expr::value(json!([id]))])),
+		)
+	});
 	let mut q = Query::select();
-	q.columns(["id", "metadata"])
+	q.column("id")
 		.from("memory_sources")
 		.and_where(Expr::col("tenant").eq(tenant))
-		.and_where(Expr::col("do_not_relearn").eq(false));
-	if drive {
-		q.and_where(Expr::col("source_kind").eq("drive"));
-	} else {
-		q.and_where(Expr::col("source_kind").ne("drive"))
-			.and_where(metadata("thread_id").is_in(ids.iter().map(Uuid::to_string)));
-	}
-	for row in native::query(&q.order_by("id", Order::Asc).to_string(PostgresQueryBuilder))
-		.fetch_all(&mut **tx)
+		.and_where(Expr::col("do_not_relearn").eq(false))
+		.cond_where(affected)
+		.order_by("id", Order::Asc);
+	for id in native::query_scalar::<Uuid>(&q.to_string(PostgresQueryBuilder))
+		.scalar_all(&mut **tx)
 		.await?
 	{
-		let meta: Value = row.try_get("metadata")?;
-		if !drive
-			|| ids
-				.iter()
-				.any(|k| meta["source"]["file"]["entry_id"] == json!(k))
-		{
-			withdraw(tx, tenant, row.try_get("id")?, Kind::Deletion).await?;
-		}
+		withdraw(tx, tenant, id, Kind::Deletion).await?;
 	}
 	Ok(())
 }

@@ -181,12 +181,20 @@ impl Fixture {
 
 /// A Run that read `reads` Messages and one of each other kind of record.
 async fn fixture(database: DatabaseFixture, reads: usize) -> Fixture {
+	// Memory with sources is readable only next to the withdrawal ledger.
+	let ledger = crate::apps::knowledge::repositories::recovery::FileRecovery::new(
+		database.recovery_directory.path().join("read-recheck"),
+		DEPLOYMENT.into(),
+	)
+	.unwrap();
+	ledger.initialize(&[]).await.unwrap();
 	let store = Store::from_pool(
 		database.connection.clone().into_postgres().unwrap(),
 		aidash_domain::nodes::DeploymentId::parse(DEPLOYMENT).unwrap(),
 	)
 	.await
-	.unwrap();
+	.unwrap()
+	.with_memory_recovery(Some(std::sync::Arc::new(ledger)));
 	let driver = store.pool.fixture_driver().clone();
 	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
 	sqlx::query("INSERT INTO tenants (name,personal,created_at,created_by_kind) VALUES ('acme',false,clock_timestamp(),'deployment_administrator')").execute(&driver).await.unwrap();

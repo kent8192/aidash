@@ -14,7 +14,7 @@ use reinhardt::db::{
 use reinhardt::{
 	core::exception::Error as FrameworkError,
 	db::{backends::TransactionExecutor, orm::execution::convert_values},
-	query::{Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder},
+	query::{Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder},
 };
 use uuid::Uuid;
 
@@ -25,15 +25,36 @@ pub(crate) struct Address<'a> {
 }
 
 impl Address<'_> {
-	/// All dimensions of the active path key, including Home and Duty generation.
-	pub async fn load(&self, tx: &mut dyn TransactionExecutor) -> Result<Option<Document>> {
-		self.find(tx, false).await
-	}
+	/// Load the active document and, with `lock`, keep other writers out until the
+	/// transaction ends. Readers hold a key share lock on the documents they got.
+	/// A full row lock would conflict with it, and two Runs that both read a
+	/// document and then edit it would wait for each other.
 	pub async fn find(
 		&self,
 		tx: &mut dyn TransactionExecutor,
 		lock: bool,
 	) -> Result<Option<Document>> {
+		let mut locked = None;
+		loop {
+			let Some(row) = self.load(tx).await? else {
+				return Ok(None);
+			};
+			if !lock || locked == Some(row.id) {
+				return Ok(Some(row));
+			}
+			let (sql, values) = Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new(Document::table_name()))
+				.and_where(Expr::col("tenant").eq(self.tenant))
+				.and_where(Expr::col("id").eq(Expr::value(row.id)))
+				.lock(LockType::NoKeyUpdate)
+				.build(PostgresQueryBuilder);
+			tx.fetch_optional(&sql, convert_values(values)).await?;
+			locked = Some(row.id);
+		}
+	}
+	/// All dimensions of the active path key, including Home and Duty generation.
+	pub async fn load(&self, tx: &mut dyn TransactionExecutor) -> Result<Option<Document>> {
 		let query = Document::objects()
 			.filter(Document::field_tenant().eq(self.tenant))
 			.filter(Document::field_virtual_path().eq(self.path.as_str()))
@@ -68,12 +89,11 @@ impl Address<'_> {
 				}
 			}
 		};
-		let rows = if lock {
-			query.select_for_update().all_with_executor(tx).await
-		} else {
-			query.all_with_executor(tx).await
-		};
-		Ok(rows.map_err(FrameworkError::from)?.pop())
+		Ok(query
+			.all_with_executor(tx)
+			.await
+			.map_err(FrameworkError::from)?
+			.pop())
 	}
 
 	/// Start unverified. Confirmation belongs to the separate amendment path.

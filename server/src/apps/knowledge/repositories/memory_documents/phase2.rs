@@ -7,6 +7,7 @@ use crate::{
 		MemoryAmendment as Amendment, MemoryDocumentSource as Link, MemoryRevocationFence as Fence,
 		MemorySharingGrant as Grant, MemorySource as Source,
 	},
+	apps::knowledge::repositories::memory_lookup::{self, Authority},
 	database::native::{self, Pool, Transaction as Tx},
 };
 use aidash_application::{
@@ -23,11 +24,13 @@ use aidash_domain::{
 			MAX_TOPIC_HINTS, TopicHint, excerpt_from_body, normalize_slug, parse_index_hints,
 			sanitize_summary, sanitize_title,
 		},
+		edit::statements,
+		l0::{entry_provenance, parse_index_entries},
 		synthesis::{self, Direction, Entry, Fact, Signal, Sources},
 	},
 	nodes::NodeName,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use reinhardt::{
 	core::exception::Error as FrameworkError,
 	db::{associations::ForeignKeyField, orm::Model},
@@ -87,7 +90,8 @@ pub(crate) fn topic(meta: &Value) -> String {
 
 /// Read up to [`MAX_TOPIC_HINTS`] `(slug, title)` hints from the target scope's
 /// active `INDEX.md` for Phase 1 extraction (ADR 0242). Hints are grouping keys
-/// only and carry no provenance across episodes.
+/// only and carry no provenance across episodes. They still leave the host in a
+/// model request, so a row counts only while all of its sources are readable.
 pub(crate) async fn scope_topic_hints(
 	tx: &mut Tx,
 	tenant: &str,
@@ -100,17 +104,53 @@ pub(crate) async fn scope_topic_hints(
 	};
 	let mut q = scoped_query(&job);
 	q.clear_selects()
-		.column("body")
+		.columns(["id", "revision", "body"])
 		.and_where(Expr::col("revoked").eq(false))
 		.and_where(Expr::col("doc_kind").eq("index"))
 		.and_where(Expr::col("virtual_path").eq(INDEX_PATH))
 		.limit(1);
-	let body: Option<String> = native::query_scalar(&q.to_string(PostgresQueryBuilder))
-		.scalar_optional(&mut **tx)
-		.await?;
-	Ok(body
-		.map(|text| parse_index_hints(&text, MAX_TOPIC_HINTS))
-		.unwrap_or_default())
+	let Some(row) = native::query(&q.to_string(PostgresQueryBuilder))
+		.fetch_optional(&mut **tx)
+		.await?
+	else {
+		return Ok(vec![]);
+	};
+	let body: String = row.try_get("body")?;
+	let index = (row.try_get("id")?, row.try_get("revision")?);
+	let rows = memory_lookup::provenance_entries(tx, tenant, &[index])
+		.await?
+		.remove(&index)
+		.unwrap_or_default();
+	let refs: Vec<ProvenanceRef> = rows.iter().map(|(_, r)| *r).collect();
+	let authority = Authority::load(tx, tenant, &refs, false).await?;
+	let readers: Vec<String> = subject(scope).map(str::to_owned).into_iter().collect();
+	let mut readable = String::new();
+	for entry in parse_index_entries(&body) {
+		if authority.permits(&readers, Some(scope), &entry_provenance(&entry, &rows)) {
+			readable.push_str(&entry.text);
+			readable.push('\n');
+		}
+	}
+	Ok(parse_index_hints(&readable, MAX_TOPIC_HINTS))
+}
+
+/// Every document of the topic that `doc` belongs to, revoked ones included.
+/// A rebuild can move a confirmed section to another of these documents.
+pub(crate) async fn topic_documents(tx: &mut Tx, doc: &Document) -> Result<Vec<Uuid>> {
+	let path = root(doc);
+	let mut q = scoped_query(&Job {
+		tenant: doc.tenant.clone(),
+		scope: scope(doc)?,
+		path: String::new(),
+	});
+	q.and_where(Expr::col("doc_kind").eq("topic")).and_where(
+		metadata("topic")
+			.eq(path.as_str())
+			.or(Expr::col("virtual_path").eq(path.as_str())),
+	);
+	native::query_scalar(&q.to_string(PostgresQueryBuilder))
+		.scalar_all(&mut **tx)
+		.await
 }
 
 /// Synchronously regenerate the scope's deterministic `INDEX.md` inside an
@@ -191,6 +231,12 @@ fn dirty_query() -> reinhardt::query::SelectStatement {
 					metadata("processed")
 						.is_null()
 						.or(metadata("processed").ne(Expr::col("revision").cast_as("text")))
+						// Earlier releases split a topic into `parts/` only, without
+						// a first part at the topic's own path.
+						.or(Expr::col("doc_kind")
+							.eq("topic")
+							.and(Expr::col("virtual_path").like("parts/%"))
+							.and(metadata("topic").ne(Expr::col("virtual_path"))))
 						.or(Expr::col("doc_kind")
 							.eq("index")
 							.and(Expr::col("virtual_path").eq("INDEX.md"))
@@ -310,9 +356,12 @@ struct Input {
 	external_docs: Vec<Document>,
 	read: Sources,
 	signal: Signal,
+	// Titles and summaries are copied to every part and to the index, so each
+	// one carries the sources of the document it came from.
 	title: String,
-	summary: Option<String>,
-	verified_summary: Option<String>,
+	title_sources: Sources,
+	summary: Option<(String, Sources)>,
+	verified_summary: Option<(DateTime<Utc>, String, Sources)>,
 	contributing_nodes: BTreeSet<String>,
 	procedure_like: bool,
 	multi_task_like: bool,
@@ -355,6 +404,28 @@ fn scoped_query(job: &Job) -> reinhardt::query::SelectStatement {
 		}
 	}
 	q
+}
+impl Input {
+	fn retitle(&mut self, title: String, sources: &Sources) {
+		self.title = title;
+		self.title_sources = sources.clone();
+	}
+	fn summarize(&mut self, meta: &Value, sources: &Sources) {
+		if let Some(summary) = meta["summary"].as_str().and_then(sanitize_summary) {
+			self.summary = Some((summary, sources.clone()));
+		}
+	}
+	/// The latest confirmed wording across every document of the topic.
+	fn confirm(&mut self, at: DateTime<Utc>, wording: &str, sources: &Sources) {
+		if self
+			.verified_summary
+			.as_ref()
+			.is_none_or(|(latest, ..)| *latest <= at)
+			&& let Some(wording) = sanitize_summary(wording)
+		{
+			self.verified_summary = Some((at, wording, sources.clone()));
+		}
+	}
 }
 fn note_text_signals(input: &mut Input, learning: Option<&str>, text: &str) {
 	if learning == Some("procedure") || aidash_domain::memory::tacit::is_procedure_text(text) {
@@ -430,10 +501,10 @@ async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
 					continue;
 				}
 				input.read.extend(&refs);
-				if let Some(wording) = sanitize_summary(&a.exact_wording) {
-					input.verified_summary = Some(wording);
-				}
+				input.confirm(a.confirmed_at, &a.exact_wording, &refs);
 				input.signal.confirmed.push(Direction {
+					section: a.stable_section_id,
+					confirmed_on: a.confirmed_at.date_naive().to_string(),
 					wording: a.exact_wording,
 					applicability: a.applicability,
 					sources: refs,
@@ -451,15 +522,14 @@ async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
 			}
 			input.read.extend(&refs);
 			if doc.doc_kind == "episode" {
-				input.title = meta["title"]
+				let title = meta["title"]
 					.as_str()
 					.and_then(sanitize_title)
 					.or_else(|| meta["domain"][0].as_str().and_then(sanitize_title))
 					.or_else(|| meta["action"].as_str().and_then(sanitize_title))
 					.unwrap_or_else(|| doc.title.clone());
-				if let Some(summary) = meta["summary"].as_str().and_then(sanitize_summary) {
-					input.summary = Some(summary);
-				}
+				input.retitle(title, &refs);
+				input.summarize(meta, &refs);
 				note_origin_nodes(&mut input, meta);
 				let case = serde_json::from_value(meta["origin_case_id"].clone()).unwrap_or(doc.id);
 				let run = serde_json::from_value(meta["origin_run_id"].clone())?;
@@ -487,19 +557,23 @@ async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
 				}
 			} else {
 				if input.title.is_empty() {
-					input.title = doc.title.clone()
+					input.retitle(doc.title.clone(), &refs);
 				}
-				if input.summary.is_none()
-					&& let Some(summary) = meta["summary"].as_str().and_then(sanitize_summary)
-				{
-					input.summary = Some(summary);
+				if input.summary.is_none() {
+					input.summarize(meta, &refs);
 				}
 				if meta["processed"] != doc.revision {
-					input.signal.edits.push((
-						doc.updated_at.date_naive().to_string(),
-						doc.body.clone(),
-						refs,
-					));
+					let date = doc.updated_at.date_naive().to_string();
+					if meta["edits"].is_array() {
+						// The rest of this body was rendered from other inputs.
+						let prior = serde_json::from_value(meta["edits"].clone())?;
+						input
+							.signal
+							.edits
+							.extend(synthesis::amended(prior, &date, &doc.body, &refs));
+					} else {
+						input.signal.edits.push((date, doc.body.clone(), refs));
+					}
 				} else if let Some(edits) = meta["edits"].as_array() {
 					for edit in edits {
 						input
@@ -563,16 +637,15 @@ async fn gather_node_inputs(tx: &mut Tx, job: &Job, input: &mut Input) -> Result
 		}
 		let meta = &doc.metadata.0;
 		if input.title.is_empty() {
-			input.title = meta["title"]
+			let title = meta["title"]
 				.as_str()
 				.and_then(sanitize_title)
 				.or_else(|| meta["domain"][0].as_str().and_then(sanitize_title))
 				.or_else(|| meta["action"].as_str().and_then(sanitize_title))
 				.unwrap_or_else(|| doc.title.clone());
+			input.retitle(title, &refs);
 		}
-		if let Some(summary) = meta["summary"].as_str().and_then(sanitize_summary) {
-			input.summary = Some(summary);
-		}
+		input.summarize(meta, &refs);
 		covered_nodes.insert(node_name.clone());
 		input.contributing_nodes.insert(node_name);
 		input.read.extend(&refs);
@@ -620,39 +693,35 @@ async fn gather_node_inputs(tx: &mut Tx, job: &Job, input: &mut Input) -> Result
 					if !candidates::tenant_shareable(tx, &job.tenant, &doc, &edit_refs).await? {
 						continue;
 					}
-					note_text_signals(input, None, &text);
 					input.read.extend(&edit_refs);
-					input.signal.episodes.push(Fact {
-						text,
-						case: doc.id,
-						run: None,
-						contradicted: false,
-						sources: edit_refs,
-					});
+					for text in statements(&text) {
+						note_text_signals(input, None, text);
+						input.signal.episodes.push(Fact {
+							text: text.to_owned(),
+							case: doc.id,
+							run: None,
+							contradicted: false,
+							sources: edit_refs.clone(),
+						});
+					}
 				}
 				input.external_docs.push(doc);
 			}
 			continue;
 		}
 		if input.title.is_empty() {
-			input.title = doc.title.clone();
+			input.retitle(doc.title.clone(), &refs);
 		}
-		if input.summary.is_none()
-			&& let Some(summary) = meta["summary"].as_str().and_then(sanitize_summary)
-		{
-			input.summary = Some(summary);
+		if input.summary.is_none() {
+			input.summarize(meta, &refs);
 		}
 		let case = serde_json::from_value(meta["origin_case_id"].clone()).unwrap_or(doc.id);
 		let run = serde_json::from_value(meta["origin_run_id"].clone())?;
 		let mut pushed = false;
 		// Standalone Node topics contribute unverified extractive facts only;
 		// Node-level Verified amendments never auto-verify Tenant scope.
-		for line in doc.body.lines() {
-			let trimmed = line.trim();
-			if trimmed.is_empty()
-				|| trimmed.starts_with("Applies when:")
-				|| trimmed.starts_with("[Next part](")
-			{
+		for trimmed in statements(&doc.body) {
+			if trimmed.starts_with("Applies when:") || trimmed.starts_with("[Next part](") {
 				continue;
 			}
 			let stripped_verified = trimmed.strip_prefix("[Verified] ").map(str::trim);

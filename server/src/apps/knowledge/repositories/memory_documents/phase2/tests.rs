@@ -664,6 +664,381 @@ async fn index_ranks_verified_first_retires_overflow_pages_and_splits_in_place(
 	assert!(hints.iter().any(|h| h.slug == "zz-recent"));
 }
 
+/// Store the next revision of a document, as an edit outside Phase 2 does.
+async fn revise(tx: &mut Tx, doc: &mut Document, body: String) {
+	let refs = sources(tx, doc).await.unwrap();
+	doc.body = body;
+	doc.revision += 1;
+	Document::objects()
+		.save_with_executor(&mut **tx, doc)
+		.await
+		.unwrap();
+	record(tx, doc, None, &refs).await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn sections_stay_editable_after_synthesis_and_after_clearing(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_domain::memory::edit::{Amend, block};
+	let db = database.await;
+	let (pool, tenant) = setup(&db).await;
+	let scope = MemoryScope::Personal(PersonalOwner::Subject("alice".into()));
+	let target = job(scope.clone(), "topics/release.md");
+	let index = job(scope.clone(), INDEX_PATH);
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let edited = source(&mut tx).await.unwrap();
+	let learned = source(&mut tx).await.unwrap();
+	let created = Address {
+		tenant: TENANT,
+		scope: &scope,
+		path: &DocumentPath::parse(&target.path).unwrap(),
+	}
+	.create(
+		&mut *tx,
+		DocumentKind::Topic,
+		"Release",
+		&block("checks", "Run checks"),
+		Audit {
+			editor_kind: "agent",
+			reason: "policy",
+			idempotency_key: "create",
+		},
+	)
+	.await
+	.unwrap();
+	record(&mut tx, &created, None, &[edited].into())
+		.await
+		.unwrap();
+	episode(&mut tx, &target, [learned].into(), "Tag after the build")
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	sweep(&pool).await.unwrap();
+
+	let mut before = "Run checks";
+	for content in ["Run checks twice", "Run checks three times"] {
+		let mut tx = pool.begin(&tenant).await.unwrap();
+		let mut doc = active(&mut tx, &target).await.unwrap();
+		let edit: Amend = serde_json::from_value(json!({
+			"scope":"personal", "path":target.path, "operation":"replace_section",
+			"expected_revision":doc.revision, "idempotency_key":content,
+			"reason":"policy", "section_id":"checks", "content":content
+		}))
+		.unwrap();
+		let body = edit
+			.preview(&doc.body, false, Utc::now().date_naive())
+			.unwrap();
+		revise(&mut tx, &mut doc, body).await;
+		tx.commit().await.unwrap();
+		sweep(&pool).await.unwrap();
+		let mut tx = pool.begin(&tenant).await.unwrap();
+		let body = active(&mut tx, &target).await.unwrap().body;
+		assert_eq!(body.matches(&block("checks", content)).count(), 1, "{body}");
+		assert_eq!(body.matches("Tag after the build").count(), 1, "{body}");
+		assert!(!body.contains(&block("checks", before)), "{body}");
+		before = content;
+	}
+
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let mut doc = active(&mut tx, &target).await.unwrap();
+	let mut amendment = Amendment {
+		id: Uuid::new_v4(),
+		tenant: TENANT.into(),
+		document: ForeignKeyField::new(),
+		document_id: doc.id,
+		stable_section_id: "checks".into(),
+		exact_wording: before.into(),
+		applicability: "production".into(),
+		author_subject: "alice".into(),
+		confirmed_by: "alice".into(),
+		confirmed_at: Utc::now(),
+		superseded_by: None,
+		inherited_provenance: vec![edited].into(),
+		erased_at: None,
+		cleared_at: None,
+		cleared_by: None,
+	};
+	Amendment::objects()
+		.insert_with_executor(&mut *tx, &amendment)
+		.await
+		.unwrap();
+	let body = doc.body.clone();
+	revise(&mut tx, &mut doc, body).await;
+	tx.commit().await.unwrap();
+	sweep(&pool).await.unwrap();
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let mut doc = active(&mut tx, &target).await.unwrap();
+	assert!(doc.body.contains("[Verified] Run checks three times"));
+	assert!(doc.body.contains(&block("checks", before)));
+	let row = active(&mut tx, &index).await.unwrap().body;
+	assert!(row.contains("[Verified] Run checks three times"), "{row}");
+
+	// Clearing the direction keeps the section and drops the label for good.
+	amendment.cleared_at = Some(Utc::now());
+	amendment.cleared_by = Some("alice".into());
+	Amendment::objects()
+		.save_with_executor(&mut *tx, &amendment)
+		.await
+		.unwrap();
+	let body = doc.body.clone();
+	revise(&mut tx, &mut doc, body).await;
+	tx.commit().await.unwrap();
+	sweep(&pool).await.unwrap();
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let cleared = active(&mut tx, &target).await.unwrap();
+	assert!(
+		cleared.body.contains(&block("checks", before)),
+		"{}",
+		cleared.body
+	);
+	assert!(!cleared.body.contains("[Verified]"), "{}", cleared.body);
+	assert_ne!(cleared.verification, "verified");
+	let row = active(&mut tx, &index).await.unwrap().body;
+	assert!(!row.contains("[Verified]"), "{row}");
+}
+
+#[rstest]
+#[tokio::test]
+async fn copied_titles_summaries_and_hints_follow_their_own_sources(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let (pool, tenant) = setup(&db).await;
+	let scope = MemoryScope::Personal(PersonalOwner::Subject("alice".into()));
+	let target = job(scope.clone(), "topics/runbook.md");
+	let index = job(scope.clone(), INDEX_PATH);
+	let long = (0..180)
+		.map(|i| format!("step {i:03}: {}", "手順".repeat(36)))
+		.collect::<Vec<_>>()
+		.join("\n");
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let first = source(&mut tx).await.unwrap();
+	let second = source(&mut tx).await.unwrap();
+	// The later episode only reaches the last part, and still names them all.
+	for (reference, text, title, summary) in [
+		(first, long.as_str(), "Runbook", "all steps"),
+		(
+			second,
+			"zz closing note",
+			"Kestrel",
+			"see [plan](topics/kestrel.md)",
+		),
+	] {
+		let mut doc = episode(&mut tx, &target, [reference].into(), text)
+			.await
+			.unwrap();
+		doc.metadata.0["title"] = json!(title);
+		doc.metadata.0["summary"] = json!(summary);
+		Document::objects()
+			.save_with_executor(&mut *tx, &doc)
+			.await
+			.unwrap();
+	}
+	tx.commit().await.unwrap();
+	sweep(&pool).await.unwrap();
+
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let part = active(&mut tx, &target).await.unwrap();
+	assert!(!part.body.contains("zz closing note"));
+	assert_eq!(
+		sources(&mut tx, &part).await.unwrap(),
+		[first, second].into()
+	);
+	let listed = active(&mut tx, &index).await.unwrap();
+	let (row, refs) = read_revision(
+		&mut tx,
+		TENANT,
+		"alice",
+		listed.id,
+		listed.revision,
+		Some("topics/runbook.md"),
+	)
+	.await
+	.unwrap();
+	assert!(
+		row.contains("Kestrel") && row.contains("see [plan]"),
+		"{row}"
+	);
+	assert_eq!(refs, [first, second].into());
+	// The link inside the summary names another document, not this row.
+	assert!(
+		read_revision(
+			&mut tx,
+			TENANT,
+			"alice",
+			listed.id,
+			listed.revision,
+			Some("topics/kestrel.md"),
+		)
+		.await
+		.is_err()
+	);
+	withdraw(&mut tx, TENANT, second.source_id, Kind::Erasure)
+		.await
+		.unwrap();
+	assert!(active(&mut tx, &target).await.is_err());
+	assert!(
+		!active(&mut tx, &index)
+			.await
+			.unwrap()
+			.body
+			.contains("Kestrel")
+	);
+	tx.commit().await.unwrap();
+	sweep(&pool).await.unwrap();
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let rebuilt = active(&mut tx, &target).await.unwrap();
+	assert_eq!(rebuilt.title, "Runbook");
+	assert_eq!(rebuilt.metadata.0["summary"], "all steps");
+	let hints = scope_topic_hints(&mut tx, TENANT, &scope).await.unwrap();
+	assert_eq!(hints.len(), 1);
+	assert_eq!(hints[0].title, "Runbook");
+
+	// After a restore the row is active again, but the ledger says otherwise.
+	withdraw(&mut tx, TENANT, first.source_id, Kind::Deletion)
+		.await
+		.unwrap();
+	tx.rollback().await.unwrap();
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	assert!(
+		active(&mut tx, &index)
+			.await
+			.unwrap()
+			.body
+			.contains("Runbook")
+	);
+	assert!(
+		scope_topic_hints(&mut tx, TENANT, &scope)
+			.await
+			.unwrap()
+			.is_empty()
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_topic_split_by_an_earlier_release_stays_listed_and_is_rebuilt_in_place(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let (pool, tenant) = setup(&db).await;
+	let scope = MemoryScope::Personal(PersonalOwner::Subject("alice".into()));
+	let target = job(scope.clone(), "topics/legacy.md");
+	let index = job(scope.clone(), INDEX_PATH);
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	for (part, text) in [
+		("parts/0f-1.md", "first half"),
+		("parts/0f-2.md", "second half"),
+	] {
+		let kept = source(&mut tx).await.unwrap();
+		let mut doc = Address {
+			tenant: TENANT,
+			scope: &scope,
+			path: &DocumentPath::parse(part).unwrap(),
+		}
+		.row(DocumentKind::Topic, "Legacy", text);
+		doc.metadata = json!({
+			"topic":target.path, "split":true, "processed":1,
+			"redirects":{target.path.clone():"parts/0f-1.md"},
+			"edits":[("2026-11-01", text, [kept])]
+		})
+		.into();
+		Document::objects()
+			.insert_with_executor(&mut *tx, &doc)
+			.await
+			.unwrap();
+		record(&mut tx, &doc, None, &[kept].into()).await.unwrap();
+	}
+	rebuild_index(&mut tx, TENANT, &scope).await.unwrap();
+	let listed = active(&mut tx, &index).await.unwrap().body;
+	assert!(listed.contains("(parts/0f-1.md)"), "{listed}");
+	assert!(!listed.contains("parts/0f-2.md"), "{listed}");
+	tx.commit().await.unwrap();
+
+	sweep(&pool).await.unwrap();
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let body = active(&mut tx, &target).await.unwrap().body;
+	assert!(
+		body.contains("first half") && body.contains("second half"),
+		"{body}"
+	);
+	let listed = active(&mut tx, &index).await.unwrap().body;
+	assert!(listed.contains("(topics/legacy.md)"), "{listed}");
+	assert!(!listed.contains("parts/"), "{listed}");
+	tx.commit().await.unwrap();
+	assert_eq!(sweep(&pool).await.unwrap(), 0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn deleting_an_input_withdraws_what_an_edit_wrote_after_reading_it(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let (pool, tenant) = setup(&db).await;
+	let scope = MemoryScope::Personal(PersonalOwner::Subject("alice".into()));
+	let (file, thread) = (Uuid::new_v4(), Uuid::new_v4());
+	let mut tx = pool.begin(&tenant).await.unwrap();
+	let mut written = vec![];
+	for (path, drive, metadata) in [
+		(
+			"topics/file.md",
+			true,
+			json!({"drive_entries":[Uuid::new_v4(), file]}),
+		),
+		("topics/thread.md", false, json!({"read_threads":[thread]})),
+	] {
+		let reference = source(&mut tx).await.unwrap();
+		let mut row = Source::objects()
+			.filter(Source::field_id().eq(reference.source_id))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap();
+		row.source_kind = "memory_edit".into();
+		row.metadata = metadata.into();
+		Source::objects()
+			.save_with_executor(&mut *tx, &row)
+			.await
+			.unwrap();
+		let doc = Address {
+			tenant: TENANT,
+			scope: &scope,
+			path: &DocumentPath::parse(path).unwrap(),
+		}
+		.row(DocumentKind::Topic, "Copied", "copied text");
+		Document::objects()
+			.insert_with_executor(&mut *tx, &doc)
+			.await
+			.unwrap();
+		record(&mut tx, &doc, None, &[reference].into())
+			.await
+			.unwrap();
+		written.push((path, drive, doc.id));
+	}
+	for unrelated in [true, false] {
+		delete_inputs(&mut tx, TENANT, &[Uuid::new_v4()], unrelated)
+			.await
+			.unwrap();
+	}
+	for (path, drive, id) in written {
+		assert!(active(&mut tx, &job(scope.clone(), path)).await.is_ok());
+		let input = if drive { file } else { thread };
+		delete_inputs(&mut tx, TENANT, &[input], drive)
+			.await
+			.unwrap();
+		let doc = documents(&mut tx, TENANT, vec![id])
+			.await
+			.unwrap()
+			.pop()
+			.unwrap();
+		assert!(doc.revoked, "{path}");
+	}
+}
+
 async fn add_node(db: &DatabaseFixture, node: &NodeName, label: &str) {
 	let mut seed = db.begin_fixture().await;
 	for q in [

@@ -1,7 +1,10 @@
 //! Run-shape-aware L0 Memory Index selection, byte/line budget allocation, and
 //! per-delivered-entry provenance tracking (ADR 0241, ADR 0242, ADR 0245).
-use super::documents::{
-	INDEX_PATH, IndexAllocation, MemoryScope, PersonalOwner, ProvenanceRef, ScopeQuota,
+use super::{
+	documents::{
+		INDEX_PATH, IndexAllocation, MemoryScope, PersonalOwner, ProvenanceRef, ScopeQuota,
+	},
+	synthesis::entry_path,
 };
 use crate::{
 	nodes::NodeName,
@@ -70,14 +73,12 @@ pub enum RunMemoryShape {
 		duty_id: Uuid,
 		thread_generation: i64,
 	},
-	/// Remote Grant Run receiving only what the grant authorizes (ADR 0126).
+	/// Remote Grant Run receiving only the shared scopes its grant authorizes
+	/// (ADR 0126). A participant's Personal memory is never injected; the Run
+	/// reads it through the lookup tools (ADR 0241).
 	RemoteGrant {
-		home_node: String,
 		node: NodeName,
-		participant: String,
-		shared_authorized: bool,
 		node_authorized: bool,
-		share_intended: bool,
 	},
 }
 
@@ -116,24 +117,12 @@ impl RunMemoryShape {
 				}));
 			}
 			Self::RemoteGrant {
-				home_node,
 				node,
-				participant,
-				shared_authorized,
 				node_authorized,
-				share_intended,
 			} => {
-				if *shared_authorized {
-					out.push(MemoryScope::Tenant);
-					if *node_authorized {
-						out.push(MemoryScope::Node(node.clone()));
-					}
-				}
-				if !share_intended {
-					out.push(MemoryScope::Personal(PersonalOwner::RemoteParticipant {
-						home_node: home_node.clone(),
-						participant: participant.clone(),
-					}));
+				out.push(MemoryScope::Tenant);
+				if *node_authorized {
+					out.push(MemoryScope::Node(node.clone()));
 				}
 			}
 		}
@@ -174,6 +163,11 @@ impl IndexEntry {
 	pub fn matches_key(&self, key: &str) -> bool {
 		let trimmed = key.trim();
 		!trimmed.is_empty() && self.keys.contains(trimmed)
+	}
+
+	/// Physical lines, including the continuation lines of a list item.
+	fn lines(&self) -> usize {
+		self.text.split('\n').count()
 	}
 }
 
@@ -236,6 +230,11 @@ fn strip_bullet(line: &str) -> &str {
 }
 
 fn extract_entry_keys(text: &str) -> BTreeSet<String> {
+	// A generated row is keyed by the document it points at. Links and markers in
+	// its summary name other documents and never select their provenance.
+	if let Some(path) = entry_path(text.split('\n').next().unwrap_or("")) {
+		return BTreeSet::from([path.to_owned()]);
+	}
 	let mut keys = BTreeSet::new();
 	let trimmed_full = text.trim();
 	if !trimmed_full.is_empty() {
@@ -397,7 +396,7 @@ pub fn pack_l0_indexes(
 			.as_ref()
 			.map_or_else(ScopeQuota::default, |c| ScopeQuota {
 				bytes: entries_bytes(&c.entries),
-				lines: c.entries.len(),
+				lines: c.entries.iter().map(|(entry, _)| entry.lines()).sum(),
 			})
 	});
 	let budget = allocation.allocate(requested);
@@ -417,6 +416,7 @@ pub fn pack_l0_indexes(
 		let cap_bytes = cap.bytes;
 		let cap_lines = cap.lines;
 		let mut text = String::new();
+		let mut lines = 0usize;
 		let mut entry_indices = Vec::new();
 		let mut provenance = Vec::new();
 		let mut scope_truncated = candidate.omitted_count > 0;
@@ -424,14 +424,10 @@ pub fn pack_l0_indexes(
 		let total_entries = candidate.entries.len();
 
 		for (pos, (entry, entry_sources)) in candidate.entries.into_iter().enumerate() {
-			if entry_indices.len() >= cap_lines {
-				scope_truncated = true;
-				scope_omitted += total_entries - pos;
-				break;
-			}
 			let sep = usize::from(!text.is_empty());
 			let needed = text.len() + sep + entry.text.len();
-			if needed <= cap_bytes {
+			if needed <= cap_bytes && lines + entry.lines() <= cap_lines {
+				lines += entry.lines();
 				if sep == 1 {
 					text.push('\n');
 				}
@@ -445,11 +441,16 @@ pub fn pack_l0_indexes(
 			} else {
 				scope_truncated = true;
 				if text.is_empty() && cap_bytes > 0 && cap_lines > 0 {
-					let end = entry
+					// The first entry alone exceeds the scope, so deliver its start.
+					let head = entry
 						.text
-						.floor_char_boundary(cap_bytes.min(entry.text.len()));
+						.match_indices('\n')
+						.nth(cap_lines - 1)
+						.map_or(entry.text.as_str(), |(at, _)| &entry.text[..at]);
+					let end = head.floor_char_boundary(cap_bytes.min(head.len()));
 					if end > 0 {
-						text.push_str(&entry.text[..end]);
+						text.push_str(&head[..end]);
+						lines = text.split('\n').count();
 						entry_indices.push(entry.index);
 						for source in entry_sources {
 							if !provenance.contains(&source) {
@@ -472,7 +473,6 @@ pub fn pack_l0_indexes(
 			continue;
 		}
 		let bytes = text.len();
-		let lines = entry_indices.len();
 		total_bytes += bytes;
 		total_lines += lines;
 		let label = scope_label(&candidate.scope);
@@ -604,41 +604,20 @@ mod tests {
 			]
 		);
 
-		let remote_participant_only = RunMemoryShape::RemoteGrant {
-			home_node: "dep/team".into(),
-			node: n.clone(),
-			participant: "p1".into(),
-			shared_authorized: false,
-			node_authorized: false,
-			share_intended: false,
-		};
-		assert_eq!(
-			remote_participant_only.scopes(),
-			vec![MemoryScope::Personal(PersonalOwner::RemoteParticipant {
-				home_node: "dep/team".into(),
-				participant: "p1".into(),
-			})]
-		);
-
-		let remote_shared = RunMemoryShape::RemoteGrant {
-			home_node: "dep/team".into(),
-			node: n.clone(),
-			participant: "p1".into(),
-			shared_authorized: true,
-			node_authorized: true,
-			share_intended: false,
-		};
-		assert_eq!(
-			remote_shared.scopes(),
-			vec![
-				MemoryScope::Tenant,
-				MemoryScope::Node(n.clone()),
-				MemoryScope::Personal(PersonalOwner::RemoteParticipant {
-					home_node: "dep/team".into(),
-					participant: "p1".into(),
-				}),
-			]
-		);
+		// A Remote Grant never carries a participant's Personal memory.
+		for (node_authorized, expected) in [
+			(false, vec![MemoryScope::Tenant]),
+			(
+				true,
+				vec![MemoryScope::Tenant, MemoryScope::Node(n.clone())],
+			),
+		] {
+			let remote = RunMemoryShape::RemoteGrant {
+				node: n.clone(),
+				node_authorized,
+			};
+			assert_eq!(remote.scopes(), expected);
+		}
 	}
 
 	#[test]
@@ -820,6 +799,54 @@ mod tests {
 	}
 
 	#[test]
+	fn continuation_lines_count_toward_the_line_budget() {
+		let p = proof(7, None);
+		let item = |name: &str, continuation: usize| {
+			format!("- {name}{}", "\n  more".repeat(continuation))
+		};
+		let pack = |body: &str| {
+			pack_l0_indexes(
+				vec![ScopedIndexCandidate {
+					document_id: Uuid::from_u128(12),
+					revision: 1,
+					scope: MemoryScope::Tenant,
+					path: INDEX_PATH.into(),
+					entries: parse_index_entries(body)
+						.into_iter()
+						.map(|e| (e, vec![p]))
+						.collect(),
+					omitted_count: 0,
+				}],
+				IndexAllocation::default(),
+			)
+		};
+		let text = |packed: &PackedL0| {
+			packed.content["indexes"][0]["text"]
+				.as_str()
+				.unwrap()
+				.to_owned()
+		};
+		// 100 lines fit. The next entry would pass line 200, so it is left out whole.
+		let packed = pack(&format!("{}\n{}", item("a", 99), item("b", 150)));
+		assert_eq!(packed.total_lines, 100);
+		assert_eq!(text(&packed).lines().count(), 100);
+		assert_eq!(packed.documents[0].entry_indices, vec![0]);
+		assert_eq!(packed.omitted_count, 1);
+		assert!(packed.truncated);
+		// One entry larger than the scope is clipped at the line ceiling.
+		let packed = pack(&item("a", 250));
+		assert_eq!(packed.total_lines, IndexAllocation::MAX_SCOPE_LINES);
+		assert_eq!(
+			text(&packed).lines().count(),
+			IndexAllocation::MAX_SCOPE_LINES
+		);
+		assert_eq!(
+			packed.content["lines"],
+			json!(IndexAllocation::MAX_SCOPE_LINES)
+		);
+	}
+
+	#[test]
 	fn entry_key_matching_is_exact_and_never_matches_prefixes() {
 		let entries = parse_index_entries(
 			"A\nAlpha\n- [Deploy](ops/deploy.md) — steps\n<!-- entry:custom-1 --> - note",
@@ -843,6 +870,23 @@ mod tests {
 			entry_provenance(&entries[3], &[(Some("custom-1".into()), proof(3, None))]).len(),
 			1
 		);
+		// Links and markers in a summary never select another row's provenance.
+		let row = &parse_index_entries(
+			"- [A](topics/a.md) — [Verified] see [B](topics/b.md) <!-- entry:topics/c.md -->",
+		)[0];
+		for (key, matched) in [
+			("topics/a.md", 1),
+			("topics/b.md", 0),
+			("topics/c.md", 0),
+			("A", 0),
+			("B", 0),
+		] {
+			assert_eq!(
+				entry_provenance(row, &[(Some(key.into()), proof(4, None))]).len(),
+				matched,
+				"{key}"
+			);
+		}
 	}
 
 	#[test]

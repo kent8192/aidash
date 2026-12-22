@@ -57,7 +57,7 @@ async fn memory_amend_confirmation_and_source_boundary(
 		)
 		.await
 		.unwrap();
-	let index_body = index_after_create["content"].as_str().unwrap_or_default();
+	let index_body = index_after_create["data"]["text"].as_str().unwrap();
 	assert!(
 		index_body.contains("deploy.md") && index_body.contains("Release deployment checks"),
 		"INDEX.md should synchronously include the newly created topic and summary: {index_body}"
@@ -75,7 +75,7 @@ async fn memory_amend_confirmation_and_source_boundary(
 	assert_eq!(conflict["error"]["current_revision"], 2);
 
 	let mut proposal = json!({"scope":"tenant","path":"deploy.md","operation":"propose_verification","expected_revision":2,"section_id":"release","reason":"team policy","idempotency_key":"confirm","applicability":"production"});
-	let confirm = async |edit: Value| {
+	let confirm = async |edit: Value, wording: &str| {
 		let key = edit["idempotency_key"].as_str().unwrap().to_owned();
 		let pending = tool.invoke(&ctx, edit, &key).await.unwrap();
 		let id: Uuid = serde_json::from_value(pending["human_request_id"].clone()).unwrap();
@@ -83,7 +83,7 @@ async fn memory_amend_confirmation_and_source_boundary(
 			.await
 			.unwrap();
 		assert_eq!(answer.answered_by.as_deref(), Some("alice"));
-		assert!(answer.prompt.contains("deploy.md") && answer.prompt.contains("Run checks"));
+		assert!(answer.prompt.contains("deploy.md") && answer.prompt.contains(wording));
 	};
 	// Declining a pending proposal leaves the same revision open for editing.
 	let mut declined = proposal.clone();
@@ -105,7 +105,7 @@ async fn memory_amend_confirmation_and_source_boundary(
 	outdated["idempotency_key"] = json!("outdated");
 	let pending = tool.invoke(&ctx, outdated, "outdated").await.unwrap();
 	let stale_id = serde_json::from_value(pending["human_request_id"].clone()).unwrap();
-	confirm(proposal.clone()).await;
+	confirm(proposal.clone(), "Run checks").await;
 	let index_after_verify = read_tool
 		.invoke(
 			&ctx,
@@ -114,7 +114,7 @@ async fn memory_amend_confirmation_and_source_boundary(
 		)
 		.await
 		.unwrap();
-	let verified_index_body = index_after_verify["content"].as_str().unwrap_or_default();
+	let verified_index_body = index_after_verify["data"]["text"].as_str().unwrap();
 	assert!(
 		verified_index_body.contains("deploy.md") && verified_index_body.contains("[Verified]"),
 		"INDEX.md should synchronously reflect Verified status: {verified_index_body}"
@@ -201,7 +201,7 @@ async fn memory_amend_confirmation_and_source_boundary(
 	proposal["content"] = json!("Run checks twice");
 	proposal["expected_revision"] = json!(3);
 	proposal["idempotency_key"] = json!("modify");
-	confirm(proposal.clone()).await;
+	confirm(proposal.clone(), "Run checks twice").await;
 	let index_after_modify = read_tool
 		.invoke(
 			&ctx,
@@ -210,7 +210,7 @@ async fn memory_amend_confirmation_and_source_boundary(
 		)
 		.await
 		.unwrap();
-	let modified_index_body = index_after_modify["content"].as_str().unwrap_or_default();
+	let modified_index_body = index_after_modify["data"]["text"].as_str().unwrap();
 	assert!(
 		modified_index_body.contains("[Verified] Run checks twice"),
 		"INDEX.md should reflect modified Verified wording: {modified_index_body}"
@@ -226,18 +226,44 @@ async fn memory_amend_confirmation_and_source_boundary(
 		)
 		.await
 		.unwrap();
-	let appended_index_body = index_after_append["content"].as_str().unwrap_or_default();
+	let appended_index_body = index_after_append["data"]["text"].as_str().unwrap();
 	assert!(
 		appended_index_body.contains("[Verified] Run checks twice")
 			&& !appended_index_body.contains("Checks are optional"),
 		"INDEX.md should keep the confirmed summary: {appended_index_body}"
 	);
-	proposal["proposal"] = json!("clear");
-	proposal["expected_revision"] = json!(5);
-	proposal["idempotency_key"] = json!("clear");
+	// The index names the newest direction in force, and clearing one of them
+	// brings back the one before it.
 	proposal.as_object_mut().unwrap().remove("content");
+	let mut second = proposal.clone();
+	second["proposal"] = json!("promote");
+	second["section_id"] = json!("section-4");
+	second["expected_revision"] = json!(5);
+	second["idempotency_key"] = json!("second");
+	confirm(second.clone(), "Rotate logs").await;
+	second["proposal"] = json!("clear");
+	second["expected_revision"] = json!(6);
+	second["idempotency_key"] = json!("clear-second");
+	second.as_object_mut().unwrap().remove("applicability");
+	for (edit, shown, hidden) in [
+		(None, "[Verified] Rotate logs", "Run checks twice"),
+		(Some(second), "[Verified] Run checks twice", "Rotate logs"),
+	] {
+		if let Some(edit) = edit {
+			confirm(edit, "Rotate logs").await;
+		}
+		let index = read_tool
+			.invoke(&ctx, json!({"scope":"tenant","path":"INDEX.md"}), shown)
+			.await
+			.unwrap();
+		let index = index["data"]["text"].as_str().unwrap();
+		assert!(index.contains(shown) && !index.contains(hidden), "{index}");
+	}
+	proposal["proposal"] = json!("clear");
+	proposal["expected_revision"] = json!(7);
+	proposal["idempotency_key"] = json!("clear");
 	proposal.as_object_mut().unwrap().remove("applicability");
-	confirm(proposal.clone()).await;
+	confirm(proposal.clone(), "Run checks twice").await;
 	let index_after_clear = read_tool
 		.invoke(
 			&ctx,
@@ -246,15 +272,15 @@ async fn memory_amend_confirmation_and_source_boundary(
 		)
 		.await
 		.unwrap();
-	let cleared_index_body = index_after_clear["content"].as_str().unwrap_or_default();
+	let cleared_index_body = index_after_clear["data"]["text"].as_str().unwrap();
 	assert!(
 		cleared_index_body.contains("deploy.md") && !cleared_index_body.contains("[Verified]"),
 		"INDEX.md should drop [Verified] prefix after clear: {cleared_index_body}"
 	);
-	replace["expected_revision"] = json!(6);
+	replace["expected_revision"] = json!(8);
 	assert_eq!(
 		tool.invoke(&ctx, replace, "after-clear").await.unwrap()["revision"],
-		7
+		9
 	);
 
 	// Wildcard authority still cannot publish what was read in a limited Thread.
@@ -296,7 +322,7 @@ async fn memory_amend_confirmation_and_source_boundary(
 	}
 	// Human confirmation is not a publication bypass, even on an existing path.
 	proposal["proposal"] = json!("promote");
-	proposal["expected_revision"] = json!(7);
+	proposal["expected_revision"] = json!(9);
 	proposal["idempotency_key"] = json!("restricted-confirm");
 	proposal["applicability"] = json!("production");
 	let refused = tool

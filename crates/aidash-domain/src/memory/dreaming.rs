@@ -125,7 +125,14 @@ pub fn normalize_slug(raw: &str) -> Option<String> {
 	if trimmed.is_empty() {
 		return None;
 	}
-	let candidate = trimmed.to_owned();
+	let mut candidate = trimmed.to_owned();
+	// `-part<number>` names the later parts of a split topic, so a topic of its
+	// own never ends that way.
+	if super::synthesis::is_part_path(&candidate)
+		&& let Some(at) = candidate.rfind("-part")
+	{
+		candidate.replace_range(at..at + 1, "_");
+	}
 	super::documents::DocumentPath::parse(&format!("topics/{candidate}.md")).ok()?;
 	Some(candidate)
 }
@@ -433,6 +440,15 @@ mod tests {
 			Some("etc-passwd")
 		);
 		assert_eq!(normalize_slug("///---").as_deref(), None);
+		// The sibling parts of a split `deploy` topic own `deploy-part2`.
+		assert_eq!(
+			normalize_slug("Deploy part2").as_deref(),
+			Some("deploy_part2")
+		);
+		assert_eq!(
+			normalize_slug("deploy-partner").as_deref(),
+			Some("deploy-partner")
+		);
 		let long_slug = normalize_slug(&"a".repeat(80)).unwrap();
 		assert_eq!(long_slug.chars().count(), MAX_SLUG_CHARS);
 

@@ -1,13 +1,13 @@
 //! Run-shape-aware L0 `INDEX.md` injection and live hydration
 //! with per-delivered-entry Read Recheck dependencies (ADR 0241 and ADR 0242).
-use super::{Reader, db, lookup_disabled, node_allowed, participant, scope_allowed};
+use super::{Reader, db, document_lookup_disabled, node_allowed, scope_allowed};
 use crate::apps::identity::{models::AuthorizationThread, services::execution};
 use crate::{Error, Result, authorization::access::Access, database::native, store::Store};
 use aidash_application::ports::execution::StartMemory;
 use aidash_domain::{
 	Run, Task,
 	memory::{
-		documents::{IndexAllocation, MemoryScope, PersonalOwner},
+		documents::{INDEX_PATH, IndexAllocation, MemoryScope, PersonalOwner, ProvenanceRef},
 		l0::{
 			DeliveredDocument, RunMemoryShape, ScopedIndexCandidate, TRUNCATION_NOTE,
 			entry_provenance, pack_l0_indexes, parse_index_entries, task_requests_share_intended,
@@ -24,6 +24,7 @@ use reinhardt::query::{
 	Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 pub(crate) async fn start_l0(store: &Store, run: &Run, task: &Task) -> Result<Option<StartMemory>> {
@@ -47,7 +48,7 @@ pub(crate) async fn start_l0_in(
 		return Ok(None);
 	}
 	let tenant = access.identity.tenant.clone();
-	if lookup_disabled(&mut **access.tx, &tenant, Some(snapshot)).await? {
+	if document_lookup_disabled(&mut **access.tx, &tenant, Some(snapshot)).await? {
 		return Ok(None);
 	}
 	let share_intended =
@@ -80,7 +81,7 @@ pub(crate) async fn hydrate_l0_in(
 ) -> Result<Value> {
 	execution::memory_run_check(access, &run.metadata()).await?;
 	let tenant = access.identity.tenant.clone();
-	if lookup_disabled(
+	if document_lookup_disabled(
 		&mut **access.tx,
 		&tenant,
 		run.context.binding_snapshot.as_deref(),
@@ -97,7 +98,6 @@ pub(crate) async fn remote_start_l0(
 	access: &mut Access,
 	grant: Uuid,
 	snapshot: Option<&BindingSnapshot>,
-	share_intended: bool,
 ) -> Result<Option<StartMemory>> {
 	if let Some(pin) = snapshot
 		&& !uses_builtin_memory_l0(pin)
@@ -105,7 +105,7 @@ pub(crate) async fn remote_start_l0(
 		return Ok(None);
 	}
 	let tenant = access.identity.tenant.clone();
-	if lookup_disabled(&mut **access.tx, &tenant, snapshot).await? {
+	if document_lookup_disabled(&mut **access.tx, &tenant, snapshot).await? {
 		return Ok(None);
 	}
 	let saved: Option<Value> = native::query_scalar(
@@ -131,34 +131,19 @@ pub(crate) async fn remote_start_l0(
 	for action in ["memory.read", "memory.disclose"] {
 		crate::apps::knowledge::repositories::units::authorize(&mut lease, bank, action).await?;
 	}
-	let participant_authorized = binding
+	// The grant's private partition is only read on request (ADR 0241).
+	if !binding
 		.read_banks()
 		.iter()
-		.any(|source| source.bank == *bank);
-	let shared_authorized = binding
-		.read_banks()
-		.iter()
-		.any(|source| source.bank.participant.is_none());
-	if !participant_authorized && !shared_authorized {
+		.any(|source| source.bank.participant.is_none())
+	{
 		return Ok(None);
 	}
 	let home = NodeAddress::parse(&bank.home)?;
-	let owner = participant(bank)?;
-	let PersonalOwner::RemoteParticipant {
-		home_node,
-		participant,
-	} = owner
-	else {
-		return Err(Error::Forbidden);
-	};
-	let node_authorized = shared_authorized && node_allowed(access, &home.node).await?;
+	let node_authorized = node_allowed(access, &home.node).await?;
 	let shape = RunMemoryShape::RemoteGrant {
-		home_node,
 		node: home.node,
-		participant,
-		shared_authorized,
 		node_authorized,
-		share_intended: share_intended || !participant_authorized,
 	};
 	let packed = fetch_and_pack(access, Reader::Grant(grant), &shape).await?;
 	Ok(Some(StartMemory {
@@ -176,7 +161,7 @@ pub(crate) async fn remote_hydrate_l0(
 	documents: &[DeliveredDocument],
 ) -> Result<Value> {
 	let tenant = access.identity.tenant.clone();
-	if lookup_disabled(&mut **access.tx, &tenant, snapshot).await? {
+	if document_lookup_disabled(&mut **access.tx, &tenant, snapshot).await? {
 		return Ok(json!({"status": "disabled"}));
 	}
 	let mut lease = crate::semantic::service::Lease::Inherited(access);
@@ -277,24 +262,35 @@ async fn fetch_and_pack(
 	shape: &RunMemoryShape,
 ) -> Result<aidash_domain::memory::l0::PackedL0> {
 	let tenant = access.identity.tenant.clone();
-	let mut candidates = Vec::new();
+	let mut scopes = Vec::new();
 	for scope in shape.scopes() {
 		if let MemoryScope::Node(node) = &scope
 			&& !node_allowed(access, node).await?
 		{
 			continue;
 		}
-		let Some(doc) = db::index_document(&mut **access.tx, &tenant, &scope).await? else {
-			continue;
-		};
-		let rows = db::provenance_entries(&mut **access.tx, &tenant, doc.id, doc.revision).await?;
-		let mut entries = Vec::new();
-		for entry in parse_index_entries(&doc.body) {
-			let proofs = entry_provenance(&entry, &rows);
-			if db::authorized(&mut **access.tx, &tenant, &access.subjects, &scope, &proofs).await? {
-				entries.push((entry, proofs));
-			}
-		}
+		scopes.push(scope);
+	}
+	let indexes = db::index_documents(&mut **access.tx, &tenant, &scopes).await?;
+	let revisions: Vec<_> = indexes
+		.iter()
+		.map(|(_, doc)| (doc.id, doc.revision))
+		.collect();
+	let (rows, authority) = proofs(access, &tenant, &revisions).await?;
+	let mut candidates = Vec::new();
+	for (scope, doc) in indexes {
+		let rows = rows
+			.get(&(doc.id, doc.revision))
+			.map_or(&[][..], Vec::as_slice);
+		let entries: Vec<_> = parse_index_entries(&doc.body)
+			.into_iter()
+			.filter_map(|entry| {
+				let proofs = entry_provenance(&entry, rows);
+				authority
+					.permits(&access.subjects, Some(&scope), &proofs)
+					.then_some((entry, proofs))
+			})
+			.collect();
 		if !entries.is_empty() {
 			candidates.push(ScopedIndexCandidate {
 				document_id: doc.id,
@@ -326,7 +322,21 @@ async fn fetch_and_pack(
 	Ok(packed)
 }
 
-async fn hydrate_documents(
+/// Every provenance row of these index revisions, and the current authority over
+/// all of them at once. An index has hundreds of rows, so a query per row would
+/// delay the start of the Run.
+async fn proofs(
+	access: &mut Access,
+	tenant: &str,
+	revisions: &[(Uuid, i64)],
+) -> Result<(HashMap<(Uuid, i64), Vec<db::Proof>>, db::Authority)> {
+	let rows = db::provenance_entries(&mut **access.tx, tenant, revisions).await?;
+	let refs: Vec<ProvenanceRef> = rows.values().flatten().map(|(_, r)| *r).collect();
+	let authority = db::Authority::load(&mut access.tx, tenant, &refs, true).await?;
+	Ok((rows, authority))
+}
+
+pub(crate) async fn hydrate_documents(
 	access: &mut Access,
 	reader: Reader,
 	remote: Option<&aidash_domain::memory::Bank>,
@@ -334,7 +344,14 @@ async fn hydrate_documents(
 	documents: &[DeliveredDocument],
 ) -> Result<Value> {
 	let tenant = access.identity.tenant.clone();
-	let mut candidates = Vec::new();
+	// The receiver sends this list, so the Home's own record of what the grant
+	// already got decides. Anything else goes through `memory_read`.
+	let reads = if remote.is_some() {
+		db::reads(&mut **access.tx, &tenant, reader).await?
+	} else {
+		vec![]
+	};
+	let mut found = Vec::new();
 	let mut prior_truncated = false;
 	for delivered in documents {
 		prior_truncated |= delivered.truncated;
@@ -344,7 +361,18 @@ async fn hydrate_documents(
 		if !scope_allowed(access, reader, remote, &delivered.scope).await? {
 			continue;
 		}
-		let Some(body) = db::document_body_at_revision(
+		let recorded = reads
+			.iter()
+			.find(|(scope, id, revision, _)| {
+				*scope == delivered.scope
+					&& *id == delivered.document_id
+					&& *revision == delivered.revision
+			})
+			.map(|(_, _, _, sources)| sources);
+		if delivered.path != INDEX_PATH || (remote.is_some() && recorded.is_none()) {
+			continue;
+		}
+		let Some(index) = db::index_at_revision(
 			&mut **access.tx,
 			&tenant,
 			&delivered.scope,
@@ -355,31 +383,37 @@ async fn hydrate_documents(
 		else {
 			continue;
 		};
-		let rows = db::provenance_entries(
-			&mut **access.tx,
-			&tenant,
-			delivered.document_id,
-			delivered.revision,
-		)
-		.await?;
-		let mut entries = Vec::new();
-		for entry in parse_index_entries(&body) {
-			if !delivered.entry_indices.contains(&entry.index) {
-				continue;
-			}
-			let proofs = entry_provenance(&entry, &rows);
-			if db::authorized(
-				&mut **access.tx,
-				&tenant,
-				&access.subjects,
-				&delivered.scope,
-				&proofs,
-			)
-			.await?
-			{
-				entries.push((entry, proofs));
-			}
-		}
+		found.push((delivered, index, recorded));
+	}
+	let revisions: Vec<_> = found
+		.iter()
+		.map(|(delivered, ..)| (delivered.document_id, delivered.revision))
+		.collect();
+	let (rows, authority) = proofs(access, &tenant, &revisions).await?;
+	let mut candidates = Vec::new();
+	for (delivered, index, recorded) in found {
+		let rows = rows
+			.get(&(delivered.document_id, delivered.revision))
+			.map_or(&[][..], Vec::as_slice);
+		let entries: Vec<_> = parse_index_entries(&index.body)
+			.into_iter()
+			.filter(|entry| delivered.entry_indices.contains(&entry.index))
+			.filter_map(|entry| {
+				let proofs = entry_provenance(&entry, rows);
+				// A row without sources cannot prove that it was delivered, or
+				// that the withdrawal which retired this index spared it.
+				let unproven = proofs.is_empty() && (index.retired || recorded.is_some());
+				let undelivered = recorded
+					.is_some_and(|recorded| proofs.iter().any(|proof| !recorded.contains(proof)));
+				(!unproven
+					&& !undelivered && authority.permits(
+					&access.subjects,
+					Some(&delivered.scope),
+					&proofs,
+				))
+				.then_some((entry, proofs))
+			})
+			.collect();
 		if !entries.is_empty() {
 			candidates.push(ScopedIndexCandidate {
 				document_id: delivered.document_id,

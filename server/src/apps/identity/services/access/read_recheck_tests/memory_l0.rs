@@ -1,15 +1,27 @@
 //! Run-shape-aware L0 `INDEX.md` injection, byte/line budget ceilings,
 //! per-delivered-entry Read Recheck fidelity, and disablement coupling.
 use super::*;
-use crate::apps::knowledge::services::memory_lookup::{
-	l0::{hydrate_l0, start_l0},
-	local,
+use crate::apps::knowledge::{
+	repositories::{
+		memory_documents::phase2::fences::withdraw,
+		memory_lookup::{self as journal, Reader},
+	},
+	services::memory_lookup::{
+		l0::{hydrate_documents, hydrate_l0, start_l0},
+		local,
+	},
 };
 use aidash_domain::{
 	Task, TaskStatus,
 	memory::{
-		documents::{IndexAllocation, PersonalOwner},
-		l0::{NODE_INDEX_PATH, PERSONAL_INDEX_PATH, SHARE_INTENDED_REQUIREMENT, TENANT_INDEX_PATH},
+		Bank,
+		documents::{
+			IndexAllocation, MemoryScope, PersonalOwner, ProvenanceRef, SourceRevocationKind,
+		},
+		l0::{
+			DeliveredDocument, NODE_INDEX_PATH, PERSONAL_INDEX_PATH, SHARE_INTENDED_REQUIREMENT,
+			TENANT_INDEX_PATH,
+		},
 		lookup::Lookup,
 	},
 	registry::{
@@ -353,14 +365,29 @@ async fn l0_run_shape_separates_individual_cross_agent_share_intended_and_collab
 	assert_eq!(collab_scopes, vec!["tenant", "node"]);
 	assert!(!collab.content.to_string().contains("personal-secret"));
 
-	// Conductor never auto-injects Personal L0 even on a single-user Thread.
+	// Conductor never auto-injects Personal L0 even on a single-user Thread. Its
+	// default definition removes the legacy tools and still gets the shared scopes.
 	set_private_thread_policy(&f, 2).await;
-	let conductor_run = run_with_snapshot(&f, conductor::ID, vec![]).await;
+	let conductor_run = run_with_snapshot(
+		&f,
+		conductor::ID,
+		vec!["memory_mutate", "memory_recall", "memory_reflect"],
+	)
+	.await;
 	let cond = start_l0(&f.store, &conductor_run, &task_for(&f, false))
 		.await
 		.unwrap()
 		.unwrap();
-	assert!(!cond.content.to_string().contains("personal-secret"));
+	let cond = cond.content.to_string();
+	assert!(cond.contains("tenant-entry") && cond.contains("node-entry"));
+	assert!(!cond.contains("personal-secret"));
+	let without_lookup = run_with_snapshot(&f, conductor::ID, vec!["memory_lookup"]).await;
+	assert!(
+		start_l0(&f.store, &without_lookup, &task_for(&f, false))
+			.await
+			.unwrap()
+			.is_none()
+	);
 
 	// Share-intended mode omits Personal L0 even on a single-user Thread.
 	let private_run = run_with_snapshot(&f, "agent-b", vec![]).await;
@@ -619,6 +646,167 @@ async fn l0_tracks_per_delivered_entry_provenance_and_unions_later_reads(
 	.await
 	.unwrap();
 	assert!(f.recheck().await.is_err());
+}
+
+async fn withdraw_source(f: &Fixture, source: Uuid) {
+	let mut tx = f
+		.store
+		.pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
+	withdraw(&mut tx, "acme", source, SourceRevocationKind::Deletion)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn withdrawing_an_undelivered_entry_keeps_the_delivered_ones(
+	#[future] database: DatabaseFixture,
+) {
+	let f = fixture(database.await, 0).await;
+	let delivered = insert_source(&f, 111).await;
+	let omitted = insert_source(&f, 112).await;
+	let body = format!(
+		"- alpha: {}\n- beta: {}",
+		"a".repeat(15 * 1024),
+		"b".repeat(15 * 1024)
+	);
+	let doc = insert_index(
+		&f,
+		21,
+		"tenant",
+		None,
+		None,
+		None,
+		None,
+		TENANT_INDEX_PATH,
+		&body,
+	)
+	.await;
+	attach_entry_source(&f, doc, 1, "alpha", delivered).await;
+	attach_entry_source(&f, doc, 1, "beta", omitted).await;
+	let run = run_with_snapshot(&f, "agent-a", vec![]).await;
+	let l0 = start_l0(&f.store, &run, &task_for(&f, false))
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(l0.documents[0].entry_indices, vec![0]);
+
+	// The withdrawal retires the whole index revision and builds a new one.
+	withdraw_source(&f, omitted).await;
+	let retired: bool = sqlx::query_scalar("SELECT revoked FROM memory_documents WHERE id=$1")
+		.bind(doc)
+		.fetch_one(f.driver())
+		.await
+		.unwrap();
+	assert!(retired);
+	f.recheck().await.unwrap();
+	let mut asked = l0.documents.clone();
+	asked[0].entry_indices.push(1);
+	let hydrated = hydrate_l0(&f.store, &run, &asked).await.unwrap();
+	assert_eq!(hydrated["status"], "ready");
+	let hydrated = hydrated.to_string();
+	assert!(hydrated.contains("- alpha: ") && !hydrated.contains("- beta: "));
+
+	withdraw_source(&f, delivered).await;
+	assert!(f.recheck().await.is_err());
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_grant_rehydrates_only_what_its_home_recorded(#[future] database: DatabaseFixture) {
+	let f = fixture(database.await, 0).await;
+	let node = aidash_domain::nodes::NodeName::derived("acme");
+	let shared = insert_index(
+		&f,
+		22,
+		"tenant",
+		None,
+		None,
+		None,
+		None,
+		TENANT_INDEX_PATH,
+		"- alpha: one\n- beta: two\n- gamma: three",
+	)
+	.await;
+	let unread = insert_index(
+		&f,
+		23,
+		"node",
+		Some(node.as_str()),
+		None,
+		None,
+		None,
+		NODE_INDEX_PATH,
+		"- delta: four",
+	)
+	.await;
+	let sources = [
+		insert_source(&f, 121).await,
+		insert_source(&f, 122).await,
+		insert_source(&f, 123).await,
+	];
+	attach_entry_source(&f, shared, 1, "alpha", sources[0]).await;
+	attach_entry_source(&f, shared, 1, "beta", sources[1]).await;
+	attach_entry_source(&f, unread, 1, "delta", sources[2]).await;
+	let grant = Uuid::new_v4();
+	sqlx::query("INSERT INTO authorization_remote_grants (id,tenant,task_id,task_revision,thread_id,node,node_id,credential_id,root_subject,subject_chain,inspection,expires_at,revoked,semantic) VALUES ($1,'acme',$2,1,$3,$4,'aidash://peer',$5,'reader',ARRAY['reader'],'{}',clock_timestamp()+interval '1 day',false,'{\"mode\":\"disabled\"}')").bind(grant).bind(f.task).bind(f.thread).bind(node.as_str()).bind(f.identity.credential_id).execute(f.driver()).await.unwrap();
+
+	// The Home sent `alpha`. The receiver asks for everything it can name.
+	let mut access = f.access().await;
+	journal::record(
+		&mut **access.tx,
+		"acme",
+		Reader::Grant(grant),
+		shared,
+		1,
+		&MemoryScope::Tenant,
+		&[ProvenanceRef {
+			source_id: sources[0],
+			source_revision: 1,
+			grant_id: None,
+		}],
+	)
+	.await
+	.unwrap();
+	let bank = Bank {
+		home: format!("{DEPLOYMENT}/{node}"),
+		tenant: "acme".into(),
+		thread: f.thread,
+		participant: Some(Uuid::new_v4()),
+	};
+	let asked = [
+		(shared, MemoryScope::Tenant, vec![0, 1, 2]),
+		(unread, MemoryScope::Node(node.clone()), vec![0]),
+	]
+	.map(|(document_id, scope, entry_indices)| DeliveredDocument {
+		document_id,
+		revision: 1,
+		scope,
+		path: TENANT_INDEX_PATH.into(),
+		entry_indices,
+		truncated: false,
+		omitted_count: 0,
+	});
+	let content = hydrate_documents(
+		&mut access,
+		Reader::Grant(grant),
+		Some(&bank),
+		false,
+		&asked,
+	)
+	.await
+	.unwrap();
+	access.finish(Ok(())).await.unwrap();
+	assert_eq!(content["status"], "ready");
+	let text = content.to_string();
+	assert!(text.contains("- alpha: one"), "{text}");
+	for hidden in ["beta", "gamma", "delta"] {
+		assert!(!text.contains(hidden), "{text}");
+	}
 }
 
 #[rstest]

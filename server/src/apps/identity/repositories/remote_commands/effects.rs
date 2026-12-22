@@ -726,13 +726,13 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 		.await;
 		result.map_err(Into::into)
 	}
-	async fn memory_start_l0(&mut self, grant: Uuid, share_intended: bool) -> Result<Value> {
+	async fn memory_start_l0(&mut self, grant: Uuid, _share_intended: bool) -> Result<Value> {
+		// A grant never gets Personal L0, so sharing intent has nothing to omit.
 		let memory = crate::apps::knowledge::services::memory_lookup::l0::remote_start_l0(
 			&self.runtime.store,
 			self.access,
 			grant,
 			self.bindings,
-			share_intended,
 		)
 		.await?;
 		Ok(serde_json::to_value(memory)?)
