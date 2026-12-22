@@ -224,6 +224,10 @@ impl State {
 		if from.is_some_and(|id| !active(id)) {
 			return Err(Refusal::Unlinked);
 		}
+		// `authorize_sender` checked that the member's Task sent this.
+		let author = from
+			.and_then(|id| self.members.get(id))
+			.and_then(|member| member.run);
 		if let Route::Asked { from, .. } | Route::Passed { from, .. } | Route::Answered { from, .. } =
 			route && !self.work.held_by(from)
 		{
@@ -311,10 +315,14 @@ impl State {
 				if !active(to) || !team::Work::declared_ask(doc, from, thread, to) {
 					return Err(Refusal::Unlinked);
 				}
-				match request_id {
+				let asked = match request_id {
 					Some(id) => self.work.ask_request(doc, from, thread, to, text, id),
 					None => self.work.ask(doc, from, thread, to, text),
+				};
+				if let (Ok(_), Some(run)) = (&asked, author) {
+					self.work.record_author(1, run);
 				}
+				asked
 			}
 			Route::Passed {
 				from,
@@ -326,6 +334,9 @@ impl State {
 					.work
 					.pass(doc, from, text, *choice, *max_rounds)
 					.map_err(invalid)?;
+				if let Some(run) = author {
+					self.work.record_author(pass.added, run);
+				}
 				if !pass.destinations.values().flatten().all(|id| active(id)) {
 					return Err(Refusal::Stopped);
 				}

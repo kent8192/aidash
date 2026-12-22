@@ -60,8 +60,8 @@ struct Piece {
 	/// of that seat has no tool to read what its predecessor was sent (ADR 0252).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	given: Option<String>,
-	/// The Run that wrote `message`, when the host recorded it. Another delivery of
-	/// the same text must keep its reads (ADR 0221).
+	/// The Run that wrote `message`, or `None` when the host did. The text can wait at
+	/// a join or be sent again, and its reads must stay with that Run (ADR 0221).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	posted_by: Option<uuid::Uuid>,
 }
@@ -212,6 +212,25 @@ pub struct Notice {
 	pub messages: Vec<String>,
 }
 
+/// A text that an External Agent seat was given for work it still holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Given<'a> {
+	/// The request ID, when the work is a keyed Ask.
+	pub request: Option<&'a str>,
+	/// The Run that wrote the text, or `None` when the host did.
+	pub author: Option<uuid::Uuid>,
+	pub text: &'a str,
+}
+
+/// What one notice brings for one Ask, or for all other work.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NoticePart {
+	pub request: Option<String>,
+	/// The Run that wrote the Ask. `None` for other work and for a text of the host.
+	pub author: Option<uuid::Uuid>,
+	pub messages: Vec<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LoopChoice {
@@ -243,6 +262,8 @@ pub struct PassResult {
 	/// The keyed Asks whose work each destination got, and `None` when it got other
 	/// work too. A join can hold the text back, so no notice may name them yet.
 	pub requests: BTreeMap<String, BTreeSet<Option<String>>>,
+	/// How many pieces the Pass added, for [`Work::record_author`].
+	pub added: usize,
 	/// Return Threads and askers for pieces that broke at an Exit Point.
 	/// Some(empty) means there was a return without an ask Thread.
 	pub returned_links: Option<BTreeMap<String, BTreeSet<String>>>,
@@ -522,6 +543,7 @@ impl Work {
 			copy.holder = to.into();
 			copy.delivery = None;
 			copy.message = text.into();
+			copy.posted_by = None;
 			copy.host_message = doc
 				.participants
 				.iter()
@@ -766,6 +788,7 @@ impl Work {
 			piece.queue_item = None;
 			if piece.message.is_empty() {
 				piece.message = "Delivered.".into();
+				piece.posted_by = None;
 			}
 			self.pieces.push(piece);
 		}
@@ -1052,12 +1075,14 @@ impl Work {
 		let returned_links = (!returned.is_empty()).then(|| return_links(returned.iter().copied()));
 		let addresses = returned.into_iter().map(|p| p.asker.clone()).collect();
 		self.pieces.retain(|p| !held(p));
+		let added = next.len();
 		self.pieces.extend(next);
 		self.moved(from);
 		Ok(PassResult {
 			notices: self.complete_answers(doc, text, addresses),
 			destinations,
 			requests,
+			added,
 			returned_links,
 			ceilings_reached,
 		})
@@ -1105,76 +1130,80 @@ impl Work {
 			.collect::<Vec<_>>()
 			.join("\n\n")
 	}
-	/// The texts an External Agent seat was given for the work it still holds, each
-	/// with the request ID when it is a keyed Ask.
-	pub fn given(&self, seat: &str) -> impl Iterator<Item = (Option<&str>, &str)> {
+	/// The texts an External Agent seat was given for the work it still holds.
+	pub fn given(&self, seat: &str) -> impl Iterator<Item = Given<'_>> {
 		self.pieces
 			.iter()
 			.filter(move |piece| piece.holder == seat && piece.message.is_empty())
 			.filter_map(|piece| {
-				let request = piece.asker.as_ref().and(piece.request_id.as_deref());
-				Some((request, piece.given.as_deref()?))
+				Some(Given {
+					request: piece.asker.as_ref().and(piece.request_id.as_deref()),
+					author: piece.posted_by,
+					text: piece.given.as_deref()?,
+				})
 			})
 	}
 
-	/// Record that `run` wrote the text that `holder` got for this Ask. Call it right
-	/// after the Ask or Pass that wrote it.
-	pub fn record_poster(&mut self, holder: &str, request: &str, run: uuid::Uuid) {
-		for piece in &mut self.pieces {
-			if piece.holder == holder
-				&& piece.request_id.as_deref() == Some(request)
-				&& piece.posted_by.is_none()
-			{
-				piece.posted_by = Some(run);
-			}
+	/// Record that `run` wrote the newest `count` pieces. Call it right after the Ask,
+	/// which adds one piece, or the Pass, which adds [`PassResult::added`]. A piece
+	/// that the host wrote keeps no author.
+	pub fn record_author(&mut self, count: usize, run: uuid::Uuid) {
+		for piece in self.pieces.iter_mut().rev().take(count) {
+			piece.posted_by = Some(run);
 		}
-	}
-
-	/// The Run that wrote `text`, which an External Agent seat was given for an Ask.
-	pub fn poster(&self, seat: &str, request: &str, text: &str) -> Option<uuid::Uuid> {
-		self.pieces
-			.iter()
-			.find(|piece| {
-				piece.holder == seat
-					&& piece.request_id.as_deref() == Some(request)
-					&& piece.given.as_deref() == Some(text)
-			})?
-			.posted_by
 	}
 
 	/// Split what one notice brings to an External Agent seat by the Ask it belongs
 	/// to, so that the host can name the Ask in each delivery's key. The request ID
-	/// comes from the held work and never from a header a Participant wrote.
+	/// and the author come from the held work and never from a header a Participant
+	/// wrote. One Ask can reach the seat on several ways with the same text: each held
+	/// piece makes its own part, so no author is lost.
 	/// For every other recipient the notice stays in one part.
-	pub fn split_by_request(
-		&self,
-		seat: &str,
-		messages: Vec<String>,
-	) -> Vec<(Option<String>, Vec<String>)> {
+	pub fn split_by_request(&self, seat: &str, messages: Vec<String>) -> Vec<NoticePart> {
 		let given: Vec<_> = self.given(seat).collect();
+		let mut sent = BTreeSet::new();
 		let mut asks = Vec::new();
 		let mut rest = Vec::new();
 		let mut handed_off = false;
 		for message in messages {
-			match given.iter().find(|(_, text)| *text == message) {
-				Some((Some(request), _)) => {
-					asks.push((Some((*request).to_owned()), vec![message]));
+			let mut asked = false;
+			let mut other = false;
+			for (index, piece) in given.iter().enumerate() {
+				if piece.text != message {
+					continue;
 				}
-				found => {
-					handed_off |= found.is_some();
-					rest.push(message);
+				let Some(request) = piece.request else {
+					other = true;
+					continue;
+				};
+				asked = true;
+				if sent.insert(index) {
+					asks.push(NoticePart {
+						request: Some(request.to_owned()),
+						author: piece.author,
+						messages: vec![message.clone()],
+					});
 				}
 			}
+			handed_off |= other;
+			if other || !asked {
+				rest.push(message);
+			}
 		}
+		let part = |messages| NoticePart {
+			request: None,
+			author: None,
+			messages,
+		};
 		if asks.is_empty() {
-			return vec![(None, rest)];
+			return vec![part(rest)];
 		}
 		if handed_off {
-			asks.insert(0, (None, rest));
+			asks.insert(0, part(rest));
 		} else {
 			// The host added this to the Asks. Alone it would look like other work.
-			for (_, messages) in &mut asks {
-				messages.extend(rest.iter().cloned());
+			for ask in &mut asks {
+				ask.messages.extend(rest.iter().cloned());
 			}
 		}
 		asks
@@ -1375,6 +1404,7 @@ impl Work {
 			notices,
 			destinations: BTreeMap::new(),
 			requests: BTreeMap::new(),
+			added: 0,
 			returned_links: None,
 			ceilings_reached: BTreeSet::new(),
 		})

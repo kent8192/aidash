@@ -2353,35 +2353,27 @@ async fn deliver_pending_item_work_inner(
 			if !assigned.is_empty() {
 				readings::release(access, run_id).await?;
 			}
-			let work = &state.runtime.queues[queue_name].executions[item_id].work;
-			let parts: Vec<_> = work
-				.split_by_request(&recipient, notice.messages)
-				.into_iter()
-				.map(|(request, messages)| {
-					let poster = request
-						.as_deref()
-						.zip(messages.first())
-						.and_then(|(request, text)| work.poster(&recipient, request, text));
-					(request, messages, poster)
-				})
-				.collect();
-			for (request, messages, poster) in parts {
-				if request
+			let parts = state.runtime.queues[queue_name].executions[item_id]
+				.work
+				.split_by_request(&recipient, notice.messages);
+			for part in parts {
+				if part
+					.request
 					.as_ref()
 					.is_some_and(|request| started_with.contains(request))
 				{
 					continue;
 				}
 				let (sender, publisher) =
-					input_author(&mut **access.tx, f, poster, creator_run).await?;
+					input_author(&mut **access.tx, f, part.author, creator_run).await?;
 				deliver_item_notice_in(
 					&f.store,
 					access.tx.native_mut(),
 					subnode.thread_id,
 					run_id,
 					&sender,
-					&messages.join("\n\n"),
-					&seat_input_key(queue_name, item_id, &recipient, request.as_deref()),
+					&part.messages.join("\n\n"),
+					&seat_input_key(queue_name, item_id, &recipient, part.request.as_deref()),
 					Some(publisher),
 					state.cause(),
 				)
@@ -2647,12 +2639,14 @@ async fn deliver_pending_item_work_inner(
 		if let Some(run_id) = child_run
 			&& assigned.is_empty()
 		{
-			for (request, text) in asks {
-				let poster = state.runtime.queues[queue_name].executions[item_id]
-					.work
-					.poster(&recipient, &request, &text);
+			for StartingAsk {
+				request,
+				author,
+				text,
+			} in asks
+			{
 				let (sender, publisher) =
-					input_author(&mut **access.tx, f, poster, creator_run).await?;
+					input_author(&mut **access.tx, f, author, creator_run).await?;
 				deliver_item_notice_in(
 					&f.store,
 					access.tx.native_mut(),
@@ -2690,15 +2684,30 @@ async fn deliver_pending_item_work_inner(
 async fn input_author(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	f: &Federation,
-	poster: Option<Uuid>,
+	author: Option<Uuid>,
 	creator: &Run,
 ) -> Result<(String, Uuid)> {
-	let deployment = f.config.deployment.as_str();
-	let Some(poster) = poster else {
-		return Ok((creator.metadata().executor_subject(deployment), creator.id));
-	};
-	let run = RunInput::read_run(tx, poster).await?;
-	Ok((run.metadata().executor_subject(deployment), run.id))
+	Ok(match author {
+		Some(author) => (author_subject(tx, f, author).await?, author),
+		None => (
+			creator
+				.metadata()
+				.executor_subject(f.config.deployment.as_str()),
+			creator.id,
+		),
+	})
+}
+
+/// The subject of the Run that wrote an input. The Run may have ended since.
+pub(super) async fn author_subject(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	f: &Federation,
+	author: Uuid,
+) -> Result<String> {
+	Ok(RunInput::read_run(tx, author)
+		.await?
+		.metadata()
+		.executor_subject(f.config.deployment.as_str()))
 }
 
 /// The key of an input for a running seat. It names the Ask the input belongs to.
@@ -2713,8 +2722,17 @@ fn seat_input_key(queue: &str, item: &str, recipient: &str, request: Option<&str
 	)
 }
 
+/// An Ask that a new Run of an External Agent seat still has to answer.
+#[derive(Debug, PartialEq, Eq)]
+struct StartingAsk {
+	request: String,
+	/// The Run that wrote `text`, or `None` when the host did.
+	author: Option<Uuid>,
+	text: String,
+}
+
 /// What a new Run of an External Agent seat starts with: the work its Task
-/// describes, and each Ask it still has to answer as `(request ID, text)`.
+/// describes, and each Ask it still has to answer.
 ///
 /// An Ask is an input of its own and never a part of the Task, because every turn
 /// reads the Task. A replacement Run gets again what its predecessor was given.
@@ -2722,19 +2740,23 @@ fn seat_start(
 	work: &aidash_domain::topology::team::Work,
 	seat: &str,
 	messages: Vec<String>,
-) -> (String, Vec<(String, String)>) {
+) -> (String, Vec<StartingAsk>) {
 	let mut incoming: Vec<String> = work
 		.split_by_request(seat, messages)
 		.into_iter()
-		.filter(|(request, _)| request.is_none())
-		.flat_map(|(_, messages)| messages)
+		.filter(|part| part.request.is_none())
+		.flat_map(|part| part.messages)
 		.collect();
 	let mut asks = Vec::new();
-	for (request, text) in work.given(seat) {
-		match request {
-			Some(request) => asks.push((request.to_owned(), text.to_owned())),
-			None if !incoming.iter().any(|message| message == text) => {
-				incoming.push(text.to_owned());
+	for given in work.given(seat) {
+		match given.request {
+			Some(request) => asks.push(StartingAsk {
+				request: request.to_owned(),
+				author: given.author,
+				text: given.text.to_owned(),
+			}),
+			None if !incoming.iter().any(|message| message == given.text) => {
+				incoming.push(given.text.to_owned());
 			}
 			None => {}
 		}
@@ -4401,7 +4423,7 @@ async fn participate_in_item_inner(
 							.work
 							.ask_request(&pinned_doc, who, written, to, text, &req_id)
 							.map_err(|e| Error::Refused(e.into()))?;
-						prog.work.record_poster(to, &req_id, run.id);
+						prog.work.record_author(1, run.id);
 						prog.open_requests.push(OpenRequest {
 							request_id: req_id.clone(),
 							asker: who.to_owned(),
@@ -4833,11 +4855,7 @@ async fn participate_in_item_inner(
 								"This Pass would hand an open Ask to {holder:?}, outside Work Queue {queue_name:?} item {item_id:?}. Its answer could not return into the item. Reply to the asker, or pass to a Participant inside the item."
 							)));
 						}
-						for (recipient, requests) in &pass_res.requests {
-							for request in requests.iter().flatten() {
-								prog.work.record_poster(recipient, request, run.id);
-							}
-						}
+						prog.work.record_author(pass_res.added, run.id);
 						let outside = prog.work.stage_exit(&item_members, &pass_res, text);
 
 						// Inspect cross-queue / downstream pass routes leaving this queue's member set.
@@ -6748,6 +6766,10 @@ async fn settle_in_tx_inner(
 						.participants
 						.get(&participant_name)
 						.and_then(ItemParticipant::source);
+					let author = exec_ro
+						.participants
+						.get(&participant_name)
+						.and_then(|participant| participant.run);
 					let (err_out, upd_out) = state
 						.runtime
 						.queues
@@ -6844,6 +6866,9 @@ async fn settle_in_tx_inner(
 												));
 											}
 											Ok(pass_res) => {
+												if let Some(run) = author {
+													prog.work.record_author(pass_res.added, run);
+												}
 												let outside = prog.work.stage_exit(
 													&members,
 													&pass_res,
@@ -9179,12 +9204,18 @@ mod tests {
 		let notices = work
 			.ask_request(&doc, "lead", "dispatch", "worker", "q1", "req-1")
 			.unwrap();
+		let author = Uuid::from_u128(7);
+		work.record_author(1, author);
 		// The Task never shows the Ask, because every turn reads the Task.
 		let (incoming, asks) = seat_start(&work, "worker", notices[0].messages.clone());
 		assert!(!incoming.contains("q1"));
 		assert_eq!(
 			asks,
-			[("req-1".to_owned(), "[request_id: req-1]\nq1".to_owned())]
+			[StartingAsk {
+				request: "req-1".into(),
+				author: Some(author),
+				text: "[request_id: req-1]\nq1".into(),
+			}]
 		);
 		// A replacement Run is asked again although its notice is only the retry text.
 		let retry = "Retry attempt 2".to_owned();
@@ -9213,6 +9244,7 @@ mod tests {
 					(to.to_owned(), BTreeSet::from(carried))
 				})
 				.into(),
+			added: 0,
 			returned_links: None,
 			ceilings_reached: BTreeSet::new(),
 		};

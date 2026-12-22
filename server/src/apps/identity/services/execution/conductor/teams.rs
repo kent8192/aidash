@@ -11,7 +11,7 @@ use aidash_domain::{
 	Task,
 	federation::execution::node_handoff::ConfirmedInput,
 	role_prompts::{Participant as RoleSeat, Pinned as RolePrompt, Position},
-	topology::team::{Notice, Work},
+	topology::team::{Notice, NoticePart, Work},
 };
 use std::collections::BTreeSet;
 
@@ -1888,33 +1888,43 @@ pub(super) async fn deliver_queue_notice(
 	producer: Option<Uuid>,
 ) -> Result<()> {
 	instruct_seat(tx, state, &mut notice).await?;
-	for (request, notice) in by_request(state, notice) {
-		let key = aidash_domain::run_input::ask_notice_key(&key, request.as_deref());
-		deliver_queue_part(store, tx, state, notice, key, producer).await?;
+	let recipient = notice.recipient.clone();
+	for (key, part) in by_request(state, notice, &key) {
+		let notice = Notice {
+			recipient: recipient.clone(),
+			messages: part.messages,
+		};
+		deliver_queue_part(store, tx, state, notice, key, part.author.or(producer)).await?;
 	}
 	Ok(())
 }
 
-/// The notice's parts for an External Agent seat, one for each Ask it brings.
-fn by_request(state: &Saved, notice: Notice) -> Vec<(Option<String>, Notice)> {
+/// The notice's parts for an External Agent seat, one for each Ask it brings, with the
+/// key of each part. An Ask that reached the seat from two Runs has two parts.
+fn by_request(state: &Saved, notice: Notice, key: &str) -> Vec<(String, NoticePart)> {
 	let Notice {
 		recipient,
 		messages,
 	} = notice;
 	let parts = match &recipient {
 		Some(who) => state.runtime.work.split_by_request(who, messages),
-		None => vec![(None, messages)],
+		None => vec![NoticePart {
+			request: None,
+			author: None,
+			messages,
+		}],
 	};
+	let mut copies = BTreeMap::<Option<String>, usize>::new();
 	parts
 		.into_iter()
-		.map(|(request, messages)| {
-			(
-				request,
-				Notice {
-					recipient: recipient.clone(),
-					messages,
-				},
-			)
+		.map(|part| {
+			let mut key = aidash_domain::run_input::ask_notice_key(key, part.request.as_deref());
+			let copy = copies.entry(part.request.clone()).or_default();
+			if *copy > 0 {
+				key = format!("{key}:copy-{copy}");
+			}
+			*copy += 1;
+			(key, part)
 		})
 		.collect()
 }
@@ -2071,34 +2081,47 @@ async fn deliver_local(
 	origin: NoticeOrigin<'_>,
 	key: String,
 ) -> Result<()> {
-	let parts = by_request(state, notice);
+	let recipient = notice.recipient.clone();
+	let parts = by_request(state, notice, &key);
 	// The files of an Ask go with that Ask, not with older ones that were held back.
 	let own = match origin {
 		NoticeOrigin::Exchange(run, ..) => own_ask(&key, run).filter(|own| {
 			parts
 				.iter()
-				.any(|(request, _)| request.as_ref() == Some(own))
+				.any(|(_, part)| part.request.as_ref() == Some(own))
 		}),
 		_ => None,
 	};
-	for (request, notice) in parts {
+	for (key, part) in parts {
 		let origin = match origin {
-			NoticeOrigin::Exchange(run, ..) if own.is_some() && request != own => {
+			NoticeOrigin::Exchange(run, ..) if own.is_some() && part.request != own => {
 				NoticeOrigin::Run(run)
 			}
 			// The person wrote the rest of the notice, not another one's Ask.
-			NoticeOrigin::Requester(_) if request.is_some() => NoticeOrigin::System,
+			NoticeOrigin::Requester(_) if part.request.is_some() => NoticeOrigin::System,
 			origin => origin,
 		};
-		let key = aidash_domain::run_input::ask_notice_key(&key, request.as_deref());
+		// An Ask can wait at a join until another Run releases it. The Run that wrote
+		// it stays its producer, because the Read Recheck follows the producer's reads
+		// (ADR 0221). The files of an exchange belong to the Run that sent them.
+		let author = part.author.filter(|author| {
+			!matches!(origin, NoticeOrigin::Run(run) | NoticeOrigin::Exchange(run, ..) if run == *author)
+		});
+		let subject = match author {
+			Some(author) => Some(work_queues::author_subject(&mut **access.tx, f, author).await?),
+			None => None,
+		};
 		deliver_local_part(
 			access,
 			f,
 			causing_sequence,
 			state,
-			notice,
-			sender,
-			origin,
+			Notice {
+				recipient: recipient.clone(),
+				messages: part.messages,
+			},
+			subject.as_deref().unwrap_or(sender),
+			author.map_or(origin, NoticeOrigin::Run),
 			key,
 		)
 		.await?;
@@ -5040,6 +5063,61 @@ mod tests {
 		assert!(content.contains("Thread Attachments:"));
 		assert!(content.contains(&format!("attachment {expected_id}")));
 		assert!(content.contains("SHA-256 deadbeef (256 bytes)"));
+	}
+
+	#[test]
+	fn one_ask_that_reaches_an_external_agent_seat_from_two_runs_names_both_authors() {
+		let link = |from: &str, to: &str, ask: bool| {
+			let pair = json!([[from, to]]);
+			json!({
+				"id": format!("{from}-{to}"), "why": "Test route",
+				"participants": [from, to], "writers": [from, to],
+				"ask": if ask { pair.clone() } else { json!([]) },
+				"pass": if ask { json!([]) } else { pair },
+			})
+		};
+		let agent = |id: &str| json!({"id": id, "agent": "worker@1.0.0", "why": "Works"});
+		let doc: Topology = serde_json::from_value(json!({
+			"participants": [
+				agent("lead"), agent("hub"), agent("left"), agent("right"),
+				{"id": "ext", "external_agent": "claude-ext@1.0.0", "why": "Answers"},
+			],
+			"threads": [
+				link("lead", "hub", true),
+				link("hub", "left", false), link("hub", "right", false),
+				link("left", "ext", false), link("right", "ext", false),
+			],
+			"entry_points": ["lead"], "exit_points": ["lead"], "why_entry_exit": "Test",
+		}))
+		.unwrap();
+		let mut saved = make_saved(doc.clone());
+		let work = &mut saved.runtime.work;
+		work.handoff(&doc, "start").unwrap();
+		work.ask_request(&doc, "lead", "lead-hub", "hub", "q", "req-1")
+			.unwrap();
+		work.pass(&doc, "hub", "look", None, 1).unwrap();
+		let authors = [Uuid::from_u128(7), Uuid::from_u128(8)];
+		let mut notices = Vec::new();
+		for (seat, author) in ["left", "right"].into_iter().zip(authors) {
+			let pass = work.pass(&doc, seat, "same", None, 1).unwrap();
+			work.record_author(pass.added, author);
+			notices.extend(pass.notices);
+		}
+		assert_eq!(notices.len(), 1);
+		let parts = by_request(&saved, notices.remove(0), "team-notice:run:key:0");
+		assert_eq!(
+			parts
+				.iter()
+				.map(|(key, part)| (key.as_str(), part.author))
+				.collect::<Vec<_>>(),
+			[
+				("team-notice:seat-ask:req-1:run:key:0", Some(authors[0])),
+				(
+					"team-notice:seat-ask:req-1:run:key:0:copy-1",
+					Some(authors[1])
+				),
+			]
+		);
 	}
 
 	#[test]
