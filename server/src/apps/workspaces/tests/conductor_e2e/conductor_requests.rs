@@ -20,6 +20,7 @@ use aidash_domain::conductor_request::{
 	TerminalClosure,
 };
 use aidash_domain::conductor_wait::AbandoningWait;
+use aidash_domain::media::{MediaSourceRef, PageImageOrigin, PageImageSelection};
 use aidash_domain::{RunControl, RunControlAction, RunState, WaitingState};
 use aidash_server::authorization::services::execution::{StepAuthority, testing};
 use std::collections::{BTreeMap, BTreeSet};
@@ -133,15 +134,32 @@ fn install(scenario: &Scenario, script: Shared) {
 			}
 			return script.brain.as_mut().map(|brain| brain(text.as_str()));
 		}
-		// A Participant no scenario scripts finishes quietly.
-		let Some(participant) = participant_from_text(&text, &script.known) else {
-			return Some(say(DONE));
-		};
-		let item = script
-			.queue_members
-			.contains(&participant)
-			.then(|| item_id_from_text(&text))
+		// An isolated first reading names no Participant: only its Task's
+		// title, `queue/item/seat`, says whose turn it is.
+		let isolated = text
+			.contains("Independent first reading is active")
+			.then(|| {
+				script
+					.items
+					.keys()
+					.find(|(id, item)| text.contains(&format!("{PAGES_QUEUE}/{item}/{id}")))
+					.cloned()
+			})
 			.flatten();
+		let (participant, item) = if let Some((participant, item)) = isolated {
+			(participant, Some(item))
+		} else {
+			// A Participant no scenario scripts finishes quietly.
+			let Some(participant) = participant_from_text(&text, &script.known) else {
+				return Some(say(DONE));
+			};
+			let item = script
+				.queue_members
+				.contains(&participant)
+				.then(|| item_id_from_text(&text))
+				.flatten();
+			(participant, item)
+		};
 		let key = match &item {
 			Some(item) => format!("{participant}/{item}"),
 			None => participant.clone(),
@@ -584,6 +602,21 @@ async fn defer_inputs(s: &Scenario, run: Uuid, deferred: bool) {
 /// Whether `run` is parked on its own Conductor Request.
 fn parked_on_request(run: &Run) -> bool {
 	run.phase() == RunPhase::Waiting && run.recovery.conductor_request.is_some()
+}
+
+/// What `tool` returned to `run`, in call order.
+fn receipts(run: &Run, tool: &str) -> Vec<Value> {
+	run.context
+		.events()
+		.filter_map(|event| match event {
+			aidash_domain::context::ContextEvent::Tool { call, result, .. }
+				if call.name == tool =>
+			{
+				Some(result.clone())
+			}
+			_ => None,
+		})
+		.collect()
 }
 
 /// The Conductor's step authority for a call the test makes in its place.
@@ -1536,7 +1569,7 @@ async fn a_reply_owed_to_a_stopped_participant_closes_without_reaching_it(
 	let (restart, root) = self::authority(&s).await;
 	let next = plan(1, [plan_task("second", team.clone())]);
 	restart
-		.team_call(
+		.task_plan_call(
 			&s.runtime,
 			&root,
 			"task_plan_apply",
@@ -1558,6 +1591,108 @@ async fn a_reply_owed_to_a_stopped_participant_closes_without_reaching_it(
 	assert!(replies_to(&s, replacement.id).await.is_empty());
 	assert!(!prompts(&shared, "a")[1].contains("Start with page 2."));
 	assert_eq!(ledger_len(&s).await, 1);
+}
+
+/// 11. A reply already delivered but not read when its Run ends is owed to
+/// the Run that replaces it on the same seat: the item attempt goes on, the
+/// successor reads the reply once, and no second request opens.
+#[rstest::rstest]
+#[tokio::test]
+async fn an_unread_reply_follows_the_seat_to_the_run_that_replaces_its_reader(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
+	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	script.conductor = opening(&ocr_topology());
+	script.brain = Some(holding());
+	script.member(
+		"feeder",
+		[
+			call(
+				"queue_enqueue",
+				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
+					{"item_id":"page-1","instruction":"Read page 1."}
+				]}),
+			),
+			say("The page is queued."),
+		],
+	);
+	// The provider refuses the request that carries the reply. The Run ends
+	// there: the reply reached it, but no accepted request ever held it.
+	script.seat(
+		"reader",
+		"page-1",
+		[
+			call(
+				"conductor_ask",
+				json!({"question":"Are the totals in euros?"}),
+			),
+			http_failure(400, None),
+			call("pass", json!({"content":"Page 1 read in euros."})),
+		],
+	);
+	let (s, shared) = open(&fixture, script).await;
+	drive(&s, "the item's question is open", || async {
+		stored(&s)
+			.await
+			.is_some_and(|stored| stored.open_requests == 1)
+	})
+	.await;
+	until_holding(&s).await;
+	let opened = ledger(&s).await;
+	let id = open_ids(&opened).remove(0);
+	let first = origin_run(entry(&opened, &id));
+	let (authority, root) = authority(&s).await;
+	let replied = authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"request_reply",
+			json!({"request_id":id,"message":"Yes, euros."}),
+			"answer-before-replacement",
+		)
+		.await
+		.unwrap();
+	assert_eq!(replied["delivery"], "delivered", "{replied}");
+	let delivered = ledger(&s).await;
+	assert!(
+		matches!(
+			entry(&delivered, &id).delivery(),
+			Some(DeliveryState::Delivered { run, observed: false, .. }) if *run == first
+		),
+		"{delivered:?}"
+	);
+	drive(&s, "the replacement Run reads the reply", || async {
+		prompts(&shared, "reader/page-1").len() >= 3
+	})
+	.await;
+	assert!(run(&s, first).await.phase().is_terminal());
+	let ledger = ledger(&s).await;
+	let request = entry(&ledger, &id);
+	assert_eq!(
+		request.outcome(),
+		Some(&RequestResolutionOutcome::Answered {
+			message: "Yes, euros.".into()
+		}),
+		"the decision itself stands"
+	);
+	let Some(DeliveryState::Delivered { run: successor, .. }) = request.delivery() else {
+		panic!("{ledger:?}");
+	};
+	assert_ne!(*successor, first, "the reply moved to the new Run");
+	let received = replies_to(&s, *successor).await;
+	assert_eq!(received.len(), 1, "{received:?}");
+	assert!(received[0].contains("Yes, euros."), "{received:?}");
+	assert!(prompts(&shared, "reader/page-1")[2].contains("Yes, euros."));
+	assert_eq!(ledger_len(&s).await, 1, "the successor asked nothing again");
+	let card = s.card().await;
+	assert_eq!(
+		item_record(&card, PAGES_QUEUE, "page-1")["attempts"],
+		1,
+		"the seat was replaced inside the same item attempt"
+	);
 }
 
 /// 12. A request a Proposal opened is settled only through its Proposal:
@@ -2293,9 +2428,8 @@ async fn a_wait_needs_a_live_proof_even_with_nothing_runnable(
 		);
 	}
 	// A wait that names nothing a person or a resolver moves has no proof:
-	// only the Conductor (or the wait ceiling) could end it. A seat only the
-	// Conductor can dispatch is the same case; `deadlock.rs` unit tests pin
-	// that owner, since no worker state leaves a seat undispatched here.
+	// only the Conductor (or the wait ceiling) could end it. The next scenario
+	// does the same with seats only the Conductor can put to work.
 	let denial = testing::conductor_wait(&s.runtime, s.run, Some(AbandoningWait::TeamWait), &[])
 		.await
 		.unwrap()
@@ -2330,6 +2464,89 @@ async fn a_wait_needs_a_live_proof_even_with_nothing_runnable(
 		conductor(&s).await.phase() == RunPhase::Completed
 	})
 	.await;
+}
+
+/// 19. A team the Conductor designed but never put to work backs no wait:
+/// only the Conductor can hand it work. The same wait is allowed once a Duty
+/// watch backs it, and the worker then commits it.
+#[rstest::rstest]
+#[tokio::test]
+async fn an_unassigned_team_backs_no_wait_but_a_duty_watch_does(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	enable_duty_webhooks(&fixture.application).await;
+	let mut script = Script::team(&["a", "b"]);
+	script.conductor = replies([
+		call("goal_propose", json!({"goal":"Check the report."})),
+		call(
+			"topology_apply",
+			json!({"document":star_team(&["b"], "standard").to_string()}),
+		),
+	]);
+	// The Conductor holds on the person until the test names a Duty to watch.
+	let watch: Arc<Mutex<Option<Value>>> = Arc::default();
+	let next = watch.clone();
+	script.brain = Some(Box::new(move |_: &str| match next.lock().unwrap().take() {
+		Some(arguments) => call("task_plan_observe", arguments),
+		None => ask_person(HOLD),
+	}));
+	let (s, shared) = open(&fixture, script).await;
+	until_holding(&s).await;
+	let mut tasks = Vec::new();
+	for seat in ["a", "b"] {
+		tasks.extend(member_runs(&s, seat).await.iter().map(|run| run.task_id));
+	}
+	let denial = testing::conductor_wait(&s.runtime, s.run, Some(AbandoningWait::TeamWait), &tasks)
+		.await
+		.unwrap()
+		.expect("a team without work backs no wait");
+	assert!(denial.awaits_nothing(), "{}", denial.message());
+	assert!(prompts(&shared, "a").is_empty(), "no seat was put to work");
+
+	let (status, duty) = common::post(
+		&s.app,
+		&s.token,
+		&format!("/api/threads/{}/duties", s.thread),
+		json!({"title":"Build watch","mission":"Watch the build.","procedure":"Read the build.",
+			"goal":"Watch the build.","agent":{"id":"research","version":"1.0.0"},
+			"trigger":{"kind":"interval","every_seconds":3600}}),
+	)
+	.await;
+	assert_eq!(status, 200, "{duty}");
+	let duty = duty["id"].as_str().unwrap();
+	let (status, trigger) = common::post(
+		&s.app,
+		&s.token,
+		&format!("/api/duties/{duty}/triggers"),
+		json!({"kind":"webhook"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{trigger}");
+	*watch.lock().unwrap() = Some(json!({
+		"duty":duty,"trigger":trigger["id"],"condition":"Wait for the build."
+	}));
+	let hold = pending_human_request_matching(&s, HOLD).await.unwrap();
+	answer_human(&s, hold, "Watch the build.").await;
+	drive(&s, "the Conductor waits on the Duty", || async {
+		let root = conductor(&s).await;
+		root.phase() == RunPhase::Waiting && root.recovery.team_wait
+	})
+	.await;
+	assert_eq!(
+		testing::conductor_wait(&s.runtime, s.run, Some(AbandoningWait::TeamWait), &tasks)
+			.await
+			.unwrap(),
+		None,
+		"the Duty watch backs the same wait"
+	);
+	assert!(
+		!conductor_prompts(&shared)
+			.iter()
+			.any(|text| text.contains("The Conductor may not")),
+		"the worker committed the wait without a refusal"
+	);
 }
 
 /// 20. A Root Task without a Task Plan cannot complete over an open Graph View
@@ -2543,6 +2760,253 @@ async fn legacy_bindings_coexist_and_never_inherit_an_open_request(
 	assert_eq!(
 		conductor(&s).await.agent_version,
 		aidash_domain::tool::conductor::VERSION
+	);
+}
+
+/// 21. A `work_return` that leaves held work goes on at once: the receipt
+/// parks nobody, and the next answer follows in the same Run. The return that
+/// empties the seat parks it.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_return_that_leaves_held_work_goes_on_at_once(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let why = "Two leads share one helper that answers both.";
+	let team = json!({
+		"participants":[
+			{"id":"a","agent":"research@1.0.0","why":why},
+			{"id":"c","agent":"research@1.0.0","why":why},
+			{"id":"h","agent":"research@1.0.0","why":why}
+		],
+		"threads":[
+			{"id":"link-a","participants":["a","h"],"writers":["a","h"],
+				"ask":[["a","h"]],"pass":[],"why":why},
+			{"id":"link-c","participants":["c","h"],"writers":["c","h"],
+				"ask":[["c","h"]],"pass":[],"why":why}
+		],
+		"entry_points":["a","c"],"exit_points":["a","c"],"why_entry_exit":why
+	});
+	/// The request ID in the header above `ask`.
+	fn request_of(text: &str, ask: &str) -> String {
+		let at = text.find(ask).expect("the helper holds the Ask");
+		let (_, header) = text[..at]
+			.rsplit_once("[request_id: ")
+			.expect("a keyed Ask has a header");
+		header.split(']').next().unwrap().to_owned()
+	}
+	let answer = |ask: &'static str, content: &'static str| -> Turn {
+		Box::new(move |text: &str| {
+			call(
+				"work_return",
+				json!({"request_id":request_of(text, ask),"content":content}),
+			)
+		})
+	};
+	let mut script = Script::team(&["a", "c", "h"]);
+	script.conductor = opening(&team);
+	script.brain = Some(holding());
+	for (lead, part) in [("a", "Check part A."), ("c", "Check part C.")] {
+		script.member(
+			lead,
+			[
+				call(
+					"ask",
+					json!({"thread":format!("link-{lead}"),"to":"h","content":part}),
+				),
+				call("work_return", json!({"content":"The part is checked."})),
+			],
+		);
+	}
+	// The helper waits on a person until both leads have asked.
+	script.members.insert(
+		"h".into(),
+		VecDeque::from([
+			fixed(ask_person("Which rule applies?")),
+			answer("Check part A.", "Part A holds."),
+			answer("Check part C.", "Part C holds."),
+		]),
+	);
+	let (s, shared) = open(&fixture, script).await;
+	s.runtime.store.set_keyed_asks(true);
+	drive(&s, "the helper holds both Asks", || async {
+		for lead in ["a", "c"] {
+			let asked = prompts(&shared, lead).len() == 1
+				&& member_runs(&s, lead)
+					.await
+					.iter()
+					.any(|run| run.phase() == RunPhase::Waiting);
+			if !asked {
+				return false;
+			}
+		}
+		pending_human_request_matching(&s, "Which rule applies?")
+			.await
+			.is_some()
+	})
+	.await;
+	let question = pending_human_request_matching(&s, "Which rule applies?")
+		.await
+		.unwrap();
+	answer_human(&s, question, "The usual one.").await;
+	// Nothing but the ceiling would wake a helper parked over its second Ask.
+	drive(&s, "both leads read their answers", || async {
+		[("a", "Part A holds."), ("c", "Part C holds.")]
+			.into_iter()
+			.all(|(lead, answer)| {
+				prompts(&shared, lead)
+					.iter()
+					.any(|text| text.contains(answer))
+			})
+	})
+	.await;
+	let helpers = member_runs(&s, "h").await;
+	let [helper] = helpers.as_slice() else {
+		panic!("one Run answered both Asks: {}", helpers.len());
+	};
+	let returned = receipts(helper, "work_return");
+	assert_eq!(returned.len(), 2, "{returned:?}");
+	assert_eq!(returned[0]["team_wait"], false, "{returned:?}");
+	assert!(returned[0].get("wait_seconds").is_none(), "{returned:?}");
+	assert_eq!(returned[1]["team_wait"], true, "{returned:?}");
+}
+
+/// Record the assigned pages as images an accepted request showed `run`: the
+/// state a rendered page and its vision request leave behind (ADR 0211).
+async fn show_assigned_pages(s: &Scenario, run: &Run) {
+	let images: Vec<PageImageSelection> = run
+		.context
+		.independent_pages
+		.iter()
+		.map(|(source, page)| {
+			let MediaSourceRef::Drive { node, path } = source else {
+				panic!("independent readings read a Drive file: {source:?}");
+			};
+			PageImageSelection {
+				visual: None,
+				origin: PageImageOrigin::Drive {
+					node: node.clone(),
+					path: path.clone(),
+					entry_id: Uuid::nil(),
+				},
+				page_image: format!("png-{page}"),
+				page: *page,
+				source_digest: "original".into(),
+			}
+		})
+		.collect();
+	let mut context = run.context.clone();
+	context.record_accepted_page_images(&images);
+	let mut tx = s.runtime.store.pool.fixture_driver().begin().await.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let changed = sqlx::query("UPDATE task_executions SET context = $2 WHERE id = $1")
+		.bind(run.id)
+		.bind(serde_json::to_value(&context).unwrap())
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	assert_eq!(changed.rows_affected(), 1);
+	tx.commit().await.unwrap();
+}
+
+/// 21. An independent reading with pages left goes on at once: each reader
+/// commits its second page in the same Run right after the first. Only a
+/// reader that finished before its peer waits.
+#[rstest::rstest]
+#[tokio::test]
+async fn an_unfinished_reading_goes_on_at_once(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let source = json!({"kind":"drive","node":"able-oak-abcd1234","path":"books/book.pdf"});
+	// Both readers are on the Pass route every item takes.
+	let mut team = ocr_topology();
+	team["threads"][1]["ask"] = json!([]);
+	team["threads"][1]["pass"] = json!([["reader", "reviewer"]]);
+	team["threads"][2] = json!({"id":"collect","participants":["reviewer","collector"],
+		"writers":["reviewer","collector"],"ask":[],"pass":[["reviewer","collector"]],
+		"why":"Reviewer passes the compared page to collector"});
+	team["load_balancing"][0]["evidence_requirements"] = [1, 2]
+		.map(|page| {
+			json!({"kind":"independent_reading","source":source,"page":page,
+				"participants":["reader","reviewer"]})
+		})
+		.into_iter()
+		.collect();
+	let mut script = Script::team(&["feeder", "reader", "reviewer", "collector"]);
+	script.queue_members = ["reader", "reviewer"].map(String::from).into();
+	script.conductor = opening(&team);
+	script.brain = Some(holding());
+	script.member(
+		"feeder",
+		[
+			call(
+				"queue_enqueue",
+				json!({"queue":PAGES_QUEUE,"wave":"scan","final":true,"items":[
+					{"item_id":"book","instruction":"Read the book."}
+				]}),
+			),
+			say("The book is queued."),
+		],
+	);
+	for seat in ["reader", "reviewer"] {
+		script.seat(
+			seat,
+			"book",
+			[1, 2].map(|page| {
+				call(
+					"work_return",
+					json!({"content":format!("Page {page} says 120."),
+						"independent_reading":{"source":source,"page":page}}),
+				)
+			}),
+		);
+	}
+	let (s, _shared) = open(&fixture, script).await;
+	let readers = || async {
+		let mut runs = s.runtime.store.runs(&TEST_FIXTURE).await.unwrap();
+		runs.retain(|run| run.context.is_independent_reading());
+		runs
+	};
+	drive(&s, "both readers are assigned", || async {
+		readers().await.len() == 2
+	})
+	.await;
+	let assigned = readers().await;
+	for reader in &assigned {
+		assert_eq!(reader.context.independent_pages.len(), 2);
+		show_assigned_pages(&s, reader).await;
+	}
+	let committed = |id: Uuid| {
+		let s = &s;
+		async move { receipts(&run(s, id).await, "work_return") }
+	};
+	// A reader parked after its first page would never commit the second.
+	drive(&s, "both readers commit both pages", || async {
+		for reader in &assigned {
+			if committed(reader.id).await.len() < 2 {
+				return false;
+			}
+		}
+		true
+	})
+	.await;
+	let mut last = BTreeSet::new();
+	for reader in &assigned {
+		let receipts = committed(reader.id).await;
+		assert_eq!(receipts[0]["status"], "more_pages", "{receipts:?}");
+		last.insert(receipts[1]["status"].as_str().unwrap().to_owned());
+	}
+	assert_eq!(
+		last,
+		["all_released", "waiting_for_peers"]
+			.map(String::from)
+			.into()
 	);
 }
 
