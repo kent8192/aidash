@@ -2,7 +2,7 @@ ALTER TABLE public.execution_task_settlements
     ALTER COLUMN created_at SET DEFAULT CURRENT_TIMESTAMP;
 
 CREATE UNIQUE INDEX execution_task_settlements_attempt_id_uidx
-    ON public.execution_task_settlements (attempt_id)
+    ON public.execution_task_settlements (tenant, attempt_id)
     WHERE attempt_id IS NOT NULL;
 
 CREATE INDEX execution_task_settlements_task_idx

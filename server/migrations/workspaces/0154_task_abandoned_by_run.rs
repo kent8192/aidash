@@ -10,6 +10,13 @@ pub(super) fn migration() -> Migration {
 			column: ColumnDefinition::new("abandoned_by_run_id", FieldType::Uuid),
 			mysql_options: None,
 		})
+		// The attempt that gave the child up. A resumed Run is a new attempt, and
+		// its settlement lists only its own abandonments (#1952).
+		.add_operation(Operation::AddColumn {
+			table: "tasks".into(),
+			column: ColumnDefinition::new("abandoned_by_attempt_id", FieldType::Uuid),
+			mysql_options: None,
+		})
 		.add_operation(Operation::CreateIndex {
 			table: "tasks".into(),
 			columns: vec!["abandoned_by_run_id".into()],

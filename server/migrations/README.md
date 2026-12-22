@@ -1566,3 +1566,19 @@ Tenant-scoped placement digest for ADR 0116 cache keys. PostgreSQL function
 privileges and SECURITY DEFINER are outside Reinhardt's typed schema operations.
 Apply before starting the new binary. Old cache entries expire under their
 old keys. Roll the binaries back before dropping the function.
+
+`execution/0323_task_settlements` (after `execution/0322_merge_provider_usage`)
+creates `execution_task_settlements` and
+`execution_external_effect_acknowledgements` (ADR 0253, #2075). Both are keyed
+by Tenant first, because one database can hold the Home and the executing side
+of a Run in different Tenants. Checks tie each subject to its identifiers and
+its dispositions. `workspaces/0154_task_abandoned_by_run` records which Run and
+which attempt gave a child Task up. `workspaces/0155_deliverable_lineage_taint`
+(after both) creates `workspace_deliverable_lineage_events` and lets a Task name
+the deliverable of a closed Root that it corrects. The raw SQL of 0323 and 0155
+covers only what Reinhardt has no typed operation for: forced row-level
+security, Tenant policies, identity and expression indexes, partial and
+descending indexes, and `CURRENT_TIMESTAMP` defaults. There is no backfill: a
+Task that failed before 0323 has no settlement and cannot be resumed (ADR 0253
+Section 1). This is an intentional breaking change before the first deployment.
+Reversal drops the recorded settlements.
