@@ -317,11 +317,21 @@ fn request_body_limit(method: &http::Method, path: &str) -> usize {
 	}
 }
 
+/// How long an answer that waits for a script may take: the 600 s one command
+/// or one Agent may run, and the time to admit it and read its result (#1657).
+/// It stays under the 660 s for which the Script SDK waits.
+const SCRIPT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(630);
+
 /// The response deadline for `path`. A Federation Home command runs a use case
 /// that may itself make bounded authority calls, so the receiver must allow the
-/// sender's command budget rather than the deployment's general deadline. Other
-/// routes keep their configured deadline.
+/// sender's command budget rather than the deployment's general deadline. The
+/// App API waits for the Script tool or Agent it was asked to run, and the
+/// Registry for a Script tool's example tests. Other routes keep their
+/// configured deadline.
 fn response_timeout(path: &str, default: Duration) -> Duration {
+	if matches!(path, "/api/app" | "/api/registry") {
+		return SCRIPT_RESPONSE_TIMEOUT.max(default);
+	}
 	path.strip_prefix("/federation/v0.1")
 		.and_then(aidash_application::federation::authority::inbound_request_timeout)
 		.map_or(default, |budget| budget.max(default))

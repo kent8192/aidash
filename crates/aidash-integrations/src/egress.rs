@@ -1058,6 +1058,18 @@ fn upstream_clients(
 	Ok((client, public))
 }
 
+/// The client for the App API. It has no read timeout: the App API answers a
+/// call to a Script tool or an Agent when that work ends, up to ten minutes
+/// later. The command's own deadline bounds each request instead.
+fn app_api_client() -> crate::Result<reqwest::Client> {
+	reqwest::Client::builder()
+		.redirect(reqwest::redirect::Policy::none())
+		.no_proxy()
+		.connect_timeout(IDLE)
+		.build()
+		.map_err(crate::http_error)
+}
+
 /// Loopback stand-ins for the hosts a test gateway reaches.
 #[cfg(feature = "test-support")]
 #[derive(Clone, Debug, Default)]
@@ -1142,6 +1154,7 @@ async fn serve_with_manager(
 	public: reqwest::Client,
 	tunnels: proxy::TunnelManager,
 ) -> crate::Result<()> {
+	let app_api = app_api_client()?;
 	let mut connections = tokio::task::JoinSet::new();
 	let tunnels = Arc::new(tunnels);
 	let memory_limit = resources::memory_limit(settings.memory_limit_bytes);
@@ -1189,7 +1202,7 @@ async fn serve_with_manager(
 			Some(_) = connections.join_next(), if !connections.is_empty() => {},
 			accepted = listener.accept() => {
 				let Some((socket, _)) = failures.settle(accepted, &mut stopping).await else { continue; };
-				let client = client.clone(); let public = public.clone(); let scopes = scopes.clone(); let tunnels = tunnels.clone(); let settings = settings.clone();
+				let client = client.clone(); let public = public.clone(); let app_api = app_api.clone(); let scopes = scopes.clone(); let tunnels = tunnels.clone(); let settings = settings.clone();
 				connections.spawn(async move {
 					let connection_lease = Arc::new(std::sync::Mutex::new(None));
 					let unread = UnreadBody::default();
@@ -1197,7 +1210,7 @@ async fn serve_with_manager(
 					let lingering_tunnel = connection_lease.clone();
 					let service = service_fn(move |request| {
 						noting.note(&request);
-						let client=client.clone(); let public=public.clone(); let scopes=scopes.clone(); let settings=settings.clone(); let tunnels=tunnels.clone(); let connection_lease=connection_lease.clone();
+						let client=client.clone(); let public=public.clone(); let app_api=app_api.clone(); let scopes=scopes.clone(); let settings=settings.clone(); let tunnels=tunnels.clone(); let connection_lease=connection_lease.clone();
 						async move {
 							let response = if request.method() == hyper::Method::CONNECT || request.uri().scheme().is_some() {
 								let connect = request.method() == hyper::Method::CONNECT;
@@ -1206,7 +1219,7 @@ async fn serve_with_manager(
 								let mut response = if is_services_host(&request) {
 									if connect { refuse(StatusCode::BAD_REQUEST, "external_service_requires_http") } else { forward_service(request, client, public, scopes, tunnels, settings, connection_lease).await }
 								} else if is_api_host(&request) {
-									if connect { refuse(StatusCode::BAD_REQUEST, "app_api_requires_http") } else { forward_app_api(request, client, scopes, settings).await }
+									if connect { refuse(StatusCode::BAD_REQUEST, "app_api_requires_http") } else { forward_app_api(request, app_api, scopes, settings).await }
 								} else { proxy::forward(request, scopes, tunnels, &settings, connection_lease, proxy::public_addresses).await };
 								if !connect || response.status() != StatusCode::OK { response.headers_mut().insert(hyper::header::CONNECTION, hyper::header::HeaderValue::from_static("close")); }
 								response
@@ -1271,6 +1284,27 @@ fn forwarded_header(name: &str, connection: &[String]) -> bool {
 			| "referer"
 	) && !name.starts_with("x-forwarded-")
 		&& !connection.iter().any(|v| v == name)
+}
+
+/// What a script may say in the header of an App API request. The App API is
+/// Aidash's own server, which may trust the gateway's address as a proxy: a
+/// header that names a client address, a host or a person must not reach it.
+fn app_api_header(name: &str, connection: &[String]) -> bool {
+	matches!(
+		name,
+		"accept"
+			| "accept-encoding"
+			| "accept-language"
+			| "content-encoding"
+			| "content-length"
+			| "content-type"
+			| "idempotency-key"
+			| "if-match"
+			| "if-modified-since"
+			| "if-none-match"
+			| "if-range"
+			| "range" | "user-agent"
+	) && !connection.iter().any(|v| v == name)
 }
 
 /// A proxied request whose target is the reserved External service host.
@@ -1420,8 +1454,7 @@ async fn forward_app_api(
 		.collect::<Vec<_>>();
 	let mut upstream = client.request(method.clone(), upstream_url);
 	for (name, value) in request.headers() {
-		let lower = name.as_str();
-		if forwarded_header(lower, &connection) && lower != "proxy-connection" {
+		if app_api_header(name.as_str(), &connection) {
 			upstream = upstream.header(name, value);
 		}
 	}
