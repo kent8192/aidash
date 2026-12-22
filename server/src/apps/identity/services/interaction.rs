@@ -1,8 +1,7 @@
 //! Scoped conversation admission and human interaction at the local home node.
-use super::{
-	access::Access, identity::SubjectIdentity, policy::Resource, secret_authority::Authority,
-};
+use super::{access::Access, identity::SubjectIdentity, policy::Resource};
 use crate::apps::execution::models::HumanRequest as HumanRequestRecord;
+use crate::apps::identity::services::secret_authority::Authority;
 use crate::{
 	Error, Result, apps::workspaces::serializers::tasks::ConversationResponse, domain::*,
 	federation::Federation,
