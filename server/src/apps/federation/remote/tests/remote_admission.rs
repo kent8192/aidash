@@ -453,7 +453,7 @@ use reinhardt::query::QueryStatementBuilder as _;
 
 use reinhardt::query::SimpleExpr;
 
-use reinhardt::query::Expr;
+use reinhardt::query::{Expr, ExprTrait as _};
 
 #[rstest::rstest]
 #[tokio::test]

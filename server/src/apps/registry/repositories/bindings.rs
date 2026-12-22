@@ -7,7 +7,10 @@ use crate::{
 	},
 };
 use aidash_application::{
-	ports::bindings::{BindingCatalog, StoredAgentPlugin},
+	ports::{
+		bindings::{BindingCatalog, StoredAgentPlugin},
+		registry::DefinitionLookup,
+	},
 	registry::bindings::catalog::{LocalCatalog, LookupCatalog},
 };
 use aidash_domain::registry::{
@@ -67,7 +70,7 @@ struct DiscoveringScope<'a> {
 }
 
 #[async_trait::async_trait]
-impl aidash_application::ports::registry::DefinitionLookup for DiscoveringScope<'_> {
+impl DefinitionLookup for DiscoveringScope<'_> {
 	async fn unsettled_documents(
 		&mut self,
 		entry: &Entry,

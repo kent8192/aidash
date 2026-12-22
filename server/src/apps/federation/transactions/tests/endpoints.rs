@@ -355,10 +355,8 @@ async fn visibility_lock_blocks_protected_reads_but_leaves_recovery_routes_avail
 	aidash_server::database::lock_order::advisory_xact(
 		held.as_mut(),
 		aidash_server::database::lock_order::LockResource::AdvisoryVisibility,
-		aidash_server::database::lock_order::LockKey::Int(
-			aidash_server::database::visibility::GATE_KEY,
-		),
-		vec![reinhardt::query::Expr::value(aidash_server::database::visibility::GATE_KEY).into()],
+		aidash_server::database::lock_order::LockKey::Int(71_153_001),
+		vec![reinhardt::query::Expr::value(71_153_001_i64).into()],
 	)
 	.await
 	.unwrap();

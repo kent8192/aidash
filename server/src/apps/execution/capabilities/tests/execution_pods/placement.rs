@@ -8,10 +8,10 @@ use tokio::time::{sleep, timeout};
 
 async fn hold_space(p: &Pod, space: Uuid) -> native::Transaction {
 	let mut holder = p.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	crate::database::lock_order::advisory_xact(
+	aidash_server::database::lock_order::advisory_xact(
 		&mut *holder,
-		crate::database::lock_order::LockResource::AdvisoryScratchSpace,
-		crate::database::lock_order::LockKey::Text(format!("task-pods:acme:{space}")),
+		aidash_server::database::lock_order::LockResource::AdvisoryScratchSpace,
+		aidash_server::database::lock_order::LockKey::Text(format!("task-pods:acme:{space}")),
 		vec![SimpleExpr::FunctionCall(
 			"hashtextextended".into_iden(),
 			vec![
