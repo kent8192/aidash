@@ -2241,7 +2241,13 @@
               "thread_visibility_denied",
               "drive_access_denied",
               "account_suspended",
-              "handoff_provenance_denied"
+              "handoff_provenance_denied",
+              "not_visible",
+              "wrong_scope",
+              "actor_not_allowed",
+              "authority_changed",
+              "local_run_only",
+              "not_granted"
             ],
             "type": "string"
           },
@@ -3096,7 +3102,13 @@
               "thread_visibility_denied",
               "drive_access_denied",
               "account_suspended",
-              "handoff_provenance_denied"
+              "handoff_provenance_denied",
+              "not_visible",
+              "wrong_scope",
+              "actor_not_allowed",
+              "authority_changed",
+              "local_run_only",
+              "not_granted"
             ],
             "type": "string"
           },
@@ -3986,7 +3998,13 @@
               "thread_visibility_denied",
               "drive_access_denied",
               "account_suspended",
-              "handoff_provenance_denied"
+              "handoff_provenance_denied",
+              "not_visible",
+              "wrong_scope",
+              "actor_not_allowed",
+              "authority_changed",
+              "local_run_only",
+              "not_granted"
             ],
             "type": "string"
           },
@@ -4803,7 +4821,13 @@
               "thread_visibility_denied",
               "drive_access_denied",
               "account_suspended",
-              "handoff_provenance_denied"
+              "handoff_provenance_denied",
+              "not_visible",
+              "wrong_scope",
+              "actor_not_allowed",
+              "authority_changed",
+              "local_run_only",
+              "not_granted"
             ],
             "type": "string"
           },
@@ -5715,7 +5739,13 @@
               "thread_visibility_denied",
               "drive_access_denied",
               "account_suspended",
-              "handoff_provenance_denied"
+              "handoff_provenance_denied",
+              "not_visible",
+              "wrong_scope",
+              "actor_not_allowed",
+              "authority_changed",
+              "local_run_only",
+              "not_granted"
             ],
             "type": "string"
           },
@@ -7095,7 +7125,13 @@
               "thread_visibility_denied",
               "drive_access_denied",
               "account_suspended",
-              "handoff_provenance_denied"
+              "handoff_provenance_denied",
+              "not_visible",
+              "wrong_scope",
+              "actor_not_allowed",
+              "authority_changed",
+              "local_run_only",
+              "not_granted"
             ],
             "type": "string"
           },
@@ -34136,7 +34172,13 @@
               "thread_visibility_denied",
               "drive_access_denied",
               "account_suspended",
-              "handoff_provenance_denied"
+              "handoff_provenance_denied",
+              "not_visible",
+              "wrong_scope",
+              "actor_not_allowed",
+              "authority_changed",
+              "local_run_only",
+              "not_granted"
             ],
             "type": "string"
           },
@@ -39381,7 +39423,13 @@
               "thread_visibility_denied",
               "drive_access_denied",
               "account_suspended",
-              "handoff_provenance_denied"
+              "handoff_provenance_denied",
+              "not_visible",
+              "wrong_scope",
+              "actor_not_allowed",
+              "authority_changed",
+              "local_run_only",
+              "not_granted"
             ],
             "type": "string"
           },
@@ -56484,7 +56532,13 @@
               "thread_visibility_denied",
               "drive_access_denied",
               "account_suspended",
-              "handoff_provenance_denied"
+              "handoff_provenance_denied",
+              "not_visible",
+              "wrong_scope",
+              "actor_not_allowed",
+              "authority_changed",
+              "local_run_only",
+              "not_granted"
             ],
             "type": "string"
           },
@@ -61138,7 +61192,13 @@
               "thread_visibility_denied",
               "drive_access_denied",
               "account_suspended",
-              "handoff_provenance_denied"
+              "handoff_provenance_denied",
+              "not_visible",
+              "wrong_scope",
+              "actor_not_allowed",
+              "authority_changed",
+              "local_run_only",
+              "not_granted"
             ],
             "type": "string"
           },
@@ -62089,7 +62149,13 @@
               "thread_visibility_denied",
               "drive_access_denied",
               "account_suspended",
-              "handoff_provenance_denied"
+              "handoff_provenance_denied",
+              "not_visible",
+              "wrong_scope",
+              "actor_not_allowed",
+              "authority_changed",
+              "local_run_only",
+              "not_granted"
             ],
             "type": "string"
           },
@@ -63512,7 +63578,13 @@
               "thread_visibility_denied",
               "drive_access_denied",
               "account_suspended",
-              "handoff_provenance_denied"
+              "handoff_provenance_denied",
+              "not_visible",
+              "wrong_scope",
+              "actor_not_allowed",
+              "authority_changed",
+              "local_run_only",
+              "not_granted"
             ],
             "type": "string"
           },
@@ -88314,10 +88386,7 @@
             "properties": {
               "deadline_at": {
                 "format": "date-time",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "epoch": {
                 "description": "The state a decision about this gate refers to.",
@@ -88341,10 +88410,7 @@
                 "type": "integer"
               },
               "reason": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "repair_attempts_used": {
                 "format": "uint32",
@@ -88352,10 +88418,7 @@
                 "type": "integer"
               },
               "sample_item": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "status": {
                 "$ref": "#/components/schemas/PilotGateStatus"
@@ -88851,10 +88914,7 @@
             "properties": {
               "deadline_at": {
                 "format": "date-time",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "epoch": {
                 "description": "The state a decision about this gate refers to.",
@@ -88878,10 +88938,7 @@
                 "type": "integer"
               },
               "reason": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "repair_attempts_used": {
                 "format": "uint32",
@@ -88889,10 +88946,7 @@
                 "type": "integer"
               },
               "sample_item": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "status": {
                 "$ref": "#/components/schemas/PilotGateStatus"
@@ -90340,10 +90394,7 @@
             "properties": {
               "deadline_at": {
                 "format": "date-time",
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "epoch": {
                 "description": "The state a decision about this gate refers to.",
@@ -90367,10 +90418,7 @@
                 "type": "integer"
               },
               "reason": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "repair_attempts_used": {
                 "format": "uint32",
@@ -90378,10 +90426,7 @@
                 "type": "integer"
               },
               "sample_item": {
-                "type": [
-                  "string",
-                  "null"
-                ]
+                "type": ["string", "null"]
               },
               "status": {
                 "$ref": "#/components/schemas/PilotGateStatus"

@@ -19,4 +19,18 @@ pub enum ForbiddenReason {
 	DriveAccessDenied,
 	AccountSuspended,
 	HandoffProvenanceDenied,
+	// A row the caller named is absent or hidden. An Agent reads it as "does not exist".
+	NotVisible,
+	// The Tenant, Node, Thread, owner or subject does not match. An Agent reads it as
+	// "does not exist".
+	WrongScope,
+	// The kind of actor or session (Deployment Administrator, browser session, Subject) may
+	// not do this.
+	ActorNotAllowed,
+	// An epoch, policy revision, grant or authorization basis moved on since admission.
+	AuthorityChanged,
+	// A remote Run used something that only a local one may.
+	LocalRunOnly,
+	// A binding, declaration or approval the call needs is not there.
+	NotGranted,
 }
