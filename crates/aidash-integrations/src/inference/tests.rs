@@ -1638,6 +1638,144 @@ mod cache_salt {
 		);
 	}
 
+	/// The Run and Closing Extraction may use two definitions of one slug. Only
+	/// a prefix that caches as the extraction model declares is replayed; any
+	/// other is rebuilt, so the Run's markers never cause a write the
+	/// extraction model turned off (#2149, ADR 0019, ADR 0115).
+	#[rstest::rstest]
+	#[case::same_mode("anthropic/claude-fixture", Some("explicit"), Some("explicit"), true)]
+	#[case::turned_off("anthropic/claude-fixture", Some("explicit"), Some("none"), false)]
+	#[case::undeclared("anthropic/claude-fixture", Some("explicit"), None, false)]
+	#[case::automatic("anthropic/claude-fixture", Some("explicit"), Some("automatic"), false)]
+	#[case::unmarked_run("anthropic/claude-fixture", None, Some("none"), true)]
+	#[case::explicit_only("openai/gpt-6.1-terra", Some("explicit"), Some("explicit"), true)]
+	#[case::explicit_only_off("openai/gpt-6.1-terra", Some("explicit"), Some("none"), false)]
+	#[case::implicit_run("openai/gpt-6.1-terra", None, Some("none"), false)]
+	#[case::implicit_extraction("openai/gpt-6.1-terra", Some("none"), None, false)]
+	fn a_closing_replay_caches_only_as_the_extraction_model_declares(
+		#[case] model_id: &str,
+		#[case] run_mode: Option<&str>,
+		#[case] extraction_mode: Option<&str>,
+		#[case] replayed: bool,
+		#[values(
+			aidash_domain::model::WireApi::Chat,
+			aidash_domain::model::WireApi::Responses
+		)]
+		wire: aidash_domain::model::WireApi,
+	) {
+		use aidash_domain::{
+			memory::closing::{ReplayRequest, WireRequest},
+			model::WireApi,
+			provider::progress::InferenceProgress,
+		};
+
+		struct Closing {
+			retained: WireRequest,
+			rebuilt: Value,
+		}
+		impl InferenceProgressSink for Closing {
+			fn offer(&self, _: InferenceProgress) {}
+			fn replay_request(
+				&self,
+				wire: WireApi,
+				provider: &str,
+				model: &str,
+			) -> aidash_application::Result<Option<ReplayRequest>> {
+				Ok(self
+					.retained
+					.append_user(wire, provider, model, "extract facts")?
+					.map(|body| ReplayRequest {
+						body,
+						session: self.retained.session.clone(),
+					}))
+			}
+			fn rebuilt_request(
+				&self,
+				_: WireApi,
+				_: &str,
+				_: &str,
+			) -> aidash_application::Result<Option<ReplayRequest>> {
+				Ok(Some(ReplayRequest {
+					body: self.rebuilt.clone(),
+					session: None,
+				}))
+			}
+		}
+
+		// Arrange
+		let config = |cache_mode: Option<&str>| -> ModelConfig {
+			serde_json::from_value(json!({
+				"provider": "openrouter",
+				"model_id": model_id,
+				"endpoint": "https://openrouter.ai/api/v1",
+				"context_window": 100_000,
+				"provider_max_output_tokens": 1024,
+				"modalities": ["text"],
+				"cost": {},
+				"cache_mode": cache_mode,
+				"wire_api": wire,
+			}))
+			.unwrap()
+		};
+		let body = |config: &ModelConfig, cache_breakpoints| {
+			let request = ModelRequest {
+				cache_breakpoints,
+				max_output_tokens: None,
+				..native(scope("tenant-a", 1))
+			};
+			match wire {
+				WireApi::Chat => {
+					request_body(config, &request, vec![], None, None, Default::default())
+				}
+				WireApi::Responses => responses::openrouter_request_body(
+					config,
+					&request,
+					None,
+					None,
+					vec![],
+					Default::default(),
+				)
+				.unwrap(),
+			}
+		};
+		let marked = |body: &Value| match wire {
+			WireApi::Chat => aidash_domain::provider::has_breakpoints(body),
+			WireApi::Responses => aidash_domain::provider::responses::has_breakpoints(body),
+		};
+		let run = config(run_mode);
+		let sent = body(&run, run.accepts_cache_breakpoints());
+		assert_eq!(marked(&sent), run_mode == Some("explicit"), "{sent}");
+		let extraction = config(extraction_mode);
+		let plain = body(&extraction, false);
+
+		// Act
+		let (actual, session) = closing_replay(
+			&extraction,
+			wire,
+			plain.clone(),
+			None,
+			&Closing {
+				retained: WireRequest {
+					provider: "openrouter".into(),
+					wire,
+					body: sent.to_string(),
+					session: Some("run-session".into()),
+				},
+				rebuilt: plain.clone(),
+			},
+		)
+		.unwrap();
+
+		// Assert
+		assert_eq!(session.is_some(), replayed, "{actual}");
+		assert_eq!(actual.to_string().contains("extract facts"), replayed);
+		assert_eq!(marked(&actual), replayed && marked(&sent), "{actual}");
+		assert_eq!(
+			actual.get("prompt_cache_options"),
+			plain.get("prompt_cache_options")
+		);
+	}
+
 	#[rstest::rstest]
 	#[case::undeclared("anthropic/claude-fixture", None)]
 	#[case::automatic("anthropic/claude-fixture", Some("automatic"))]
@@ -2263,7 +2401,10 @@ fn a_size_refusal_from_a_stream_or_a_plan_is_named_at_the_provider() {
 /// instruction, and it is sent without a cache hit.
 #[test]
 fn journal_rebuild_carries_the_prefix_without_a_cache_hit() {
-	use aidash_domain::{memory::closing::ReplayRequest, model::WireApi};
+	use aidash_domain::{
+		memory::closing::ReplayRequest,
+		model::{CacheMode, WireApi},
+	};
 
 	struct Rebuilt(ReplayRequest);
 
@@ -2372,6 +2513,36 @@ fn journal_rebuild_carries_the_prefix_without_a_cache_hit() {
 		assert_eq!(actual.1, None, "{wire:?}");
 		assert_eq!(actual.0["reasoning_effort"], "low", "{wire:?}");
 		assert!(actual.0.get("prompt_cache_key").is_none(), "{wire:?}");
+		assert!(actual.0.get("prompt_cache_options").is_none(), "{wire:?}");
+
+		// A rebuild has no marker, so an explicit-only route must still be told
+		// not to write a cache entry of its own (ADR 0115).
+		for mode in [CacheMode::Explicit, CacheMode::None] {
+			let mut config = config.clone();
+			config.model_id = "openai/gpt-6.1-terra".into();
+			config.cache_mode = Some(mode);
+			let body = rebuilt_closing_body(&config, &request, "extract facts").unwrap();
+			let fallback = json!({"model": config.model_id});
+			let (sent, _) = closing_replay(
+				&config,
+				wire,
+				fallback,
+				None,
+				&Rebuilt(ReplayRequest {
+					body,
+					session: None,
+				}),
+			)
+			.unwrap();
+			assert_eq!(
+				sent["prompt_cache_options"],
+				json!({"mode":"explicit"}),
+				"{wire:?} {mode:?}"
+			);
+			for marker in ["cache_control", "prompt_cache_breakpoint"] {
+				assert!(!sent.to_string().contains(marker), "{sent}");
+			}
+		}
 	}
 }
 

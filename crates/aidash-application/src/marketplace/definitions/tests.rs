@@ -480,6 +480,34 @@ fn reference_source_package(references: &Value) -> Version {
 		lineage: BTreeSet::new(),
 	}
 }
+/// `entity` published by another Tenant, without dependencies.
+fn package(entity: Entry) -> Version {
+	use sha2::{Digest, Sha256};
+	let source = reference(&entity);
+	let kind = entity.kind.clone();
+	let manifest_source = serde_json::to_string(&aidash_domain::registry::Package {
+		entity,
+		author: "fixture".into(),
+		permissions: vec![],
+		dependencies: vec![],
+		secrets: vec![],
+	})
+	.unwrap();
+	Version {
+		key: "package".into(),
+		repository: "aidash://publisher".into(),
+		owner_tenant: "publisher".into(),
+		package_id: source.id.clone(),
+		version: source.version.clone(),
+		kind,
+		publisher: "fixture".into(),
+		source,
+		digest: format!("sha256:{:x}", Sha256::digest(manifest_source.as_bytes())),
+		manifest_source,
+		dependencies: vec![],
+		lineage: BTreeSet::new(),
+	}
+}
 fn attachments(file: Uuid) -> Value {
 	json!([{"reference_id":file,"digest":"a".repeat(64),"path":"plan.md"}])
 }
@@ -679,11 +707,82 @@ async fn model_installation_overrides_validate_compaction_threshold_against_effe
 	assert_eq!(auto_cfg.compaction_threshold(), 272_000);
 }
 
-/// Every field of an Agent and a Model is refused or accepted as classified,
+/// An installed copy is a new definition of the Tenant: what the package and the
+/// installer leave out, or null, is pinned as at any registration (ADR 0249).
+#[rstest]
+#[case::model(
+	"model",
+	json!({"provider":"openrouter","provider_credential":"openrouter","model_id":"anthropic/claude-haiku-5.5","endpoint":"https://openrouter.ai/api/v1","context_window":200_000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{},"wire_api":"chat","cache_mode":"none"}),
+	json!({"wire_api":null,"cache_mode":null}),
+	&[("/wire_api", "responses"), ("/cache_mode", "explicit")]
+)]
+#[case::source(
+	"source",
+	json!({"schema_version":1,"source":{"adapter":"workspace_retrieval"}}),
+	json!({"context_source":{"provider":"aidash.native-context/1","operation":"workspace_retrieval","tools":{"read":[],"write":[],"detail":null}}}),
+	&[
+		("/context_source/query", "accepted-inputs-first@1"),
+		("/context_source/refresh", "revision-bound@1"),
+	]
+)]
+#[tokio::test]
+async fn installing_pins_the_policies_that_configuration_leaves_out(
+	#[case] kind: &str,
+	#[case] published: Value,
+	#[case] config: Value,
+	#[case] pinned: &[(&str, &str)],
+) {
+	let source = package(entry("published", kind, published));
+	let validation =
+		crate::marketplace::installations::tests::validation().with_provider_credentials(true);
+	let (installed, _, _) = resolve(
+		&mut Fixture::default(),
+		&validation,
+		&source,
+		&config,
+		&[],
+		&BTreeMap::new(),
+		"aidash://receiver",
+	)
+	.await
+	.unwrap();
+	for (field, value) in pinned {
+		assert_eq!(
+			installed.config.pointer(field),
+			Some(&json!(value)),
+			"{field}"
+		);
+	}
+}
+
+#[tokio::test]
+async fn a_source_declaration_override_must_be_an_object() {
+	let source = package(entry(
+		"published",
+		"source",
+		json!({"schema_version":1,"source":{"adapter":"workspace_retrieval"}}),
+	));
+	let error = install(
+		&mut Fixture::default(),
+		&source,
+		json!({"context_source":["aidash.native-context/1","workspace_retrieval",{"read":[],"write":[],"detail":null}]}),
+	)
+	.await
+	.unwrap_err();
+	assert!(
+		error
+			.to_string()
+			.contains("context_source must be an object"),
+		"{error}"
+	);
+}
+
+/// Every field of an Agent, a Model and a Source declaration is refused or accepted as classified,
 /// so a new field cannot slip past the dependency protection.
 #[rstest]
 #[case::agent(aidash_domain::registry::fields::AGENT_INSTALLATION)]
 #[case::model(aidash_domain::registry::fields::MODEL_INSTALLATION)]
+#[case::source(aidash_domain::registry::fields::SOURCE_INSTALLATION)]
 fn configuration_overrides_only_the_fields_classified_as_overridable(
 	#[case] table: &[(&str, OnInstall)],
 ) {

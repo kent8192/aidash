@@ -174,46 +174,69 @@ pub const EXPLICIT_CACHE_PREFIXES: &[&str] = &["anthropic/", "openai/gpt-5.6", "
 /// every unmarked request, at the same premium. Their requests use explicit mode.
 const EXPLICIT_ONLY_CACHE_PREFIXES: &[&str] = &["openai/gpt-5.6", "openai/gpt-6"];
 
-/// An OpenRouter model family that new definitions call over the Responses API.
+/// An OpenRouter model family that the live probe called over both APIs.
 struct ResponsesFamily {
 	/// The model slug prefix.
 	prefix: &'static str,
-	/// Whether audio input is at parity with Chat Completions as well.
-	audio: bool,
+	parity: ResponsesParity,
+}
+
+/// What the probe established about a family's Responses route.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResponsesParity {
+	/// One of the criteria was not established, so new definitions keep `chat`.
+	NotEstablished,
+	/// At parity with Chat Completions, except for audio input.
+	WithoutAudio,
+	/// At parity with Chat Completions, audio input included.
+	WithAudio,
 }
 
 /// Families whose live probe found the Responses API at parity with Chat
-/// Completions for cache reads, writes and cost, tool calls, replayed
-/// reasoning, structured output, images and usage. The first matching prefix
-/// decides. Every other family keeps `chat` until it is probed.
+/// Completions for cache reads, writes and cost, Tenant Cache Salt separation,
+/// tool calls, replayed reasoning, structured output, images and usage. The
+/// first matching prefix decides, so a model that missed a criterion comes
+/// before its family. Every other family keeps `chat` until it is probed.
 ///
 /// Evidence: `docs/operations/evidence/2026-12-22-openrouter-responses-probes`.
 const RESPONSES_FAMILIES: &[ResponsesFamily] = &[
+	// Tenant Cache Salt not established: the model refused every call that
+	// would have shown it (README, "Tenant Cache Salt").
+	ResponsesFamily {
+		prefix: "anthropic/claude-sonnet-5.6",
+		parity: ResponsesParity::NotEstablished,
+	},
 	ResponsesFamily {
 		prefix: "anthropic/claude-",
-		audio: false,
+		parity: ResponsesParity::WithoutAudio,
 	},
 	ResponsesFamily {
 		prefix: "openai/gpt-5.6",
-		audio: false,
+		parity: ResponsesParity::WithoutAudio,
 	},
 	// Its Chat route takes the same audio formats as its Responses route.
 	ResponsesFamily {
 		prefix: "openai/gpt-6.3-astra",
-		audio: true,
+		parity: ResponsesParity::WithAudio,
 	},
 	ResponsesFamily {
 		prefix: "openai/gpt-6",
-		audio: false,
+		parity: ResponsesParity::WithoutAudio,
+	},
+	// Tenant Cache Salt not established: even the repeated body read nothing,
+	// so a miss under another salt proves nothing (same section).
+	ResponsesFamily {
+		prefix: "google/gemini-3.1-flash-lite",
+		parity: ResponsesParity::NotEstablished,
 	},
 	// Chat also takes `aac` and `flac` from these, so their audio stays there.
 	ResponsesFamily {
 		prefix: "google/gemini-3",
-		audio: false,
+		parity: ResponsesParity::WithoutAudio,
 	},
 	ResponsesFamily {
 		prefix: "google/gemini-4",
-		audio: false,
+		parity: ResponsesParity::WithoutAudio,
 	},
 ];
 
@@ -221,6 +244,12 @@ const RESPONSES_FAMILIES: &[ResponsesFamily] = &[
 /// 400 "Invalid Responses API request". Chat Completions takes them where the
 /// provider does.
 const RESPONSES_REFUSED_AUDIO: &[&str] = &["aac", "flac"];
+
+/// Whether OpenRouter's Responses API refuses `input_audio` of this format.
+/// Registration and the Credential Broker both ask here.
+pub fn responses_refuses_audio(format: &str) -> bool {
+	RESPONSES_REFUSED_AUDIO.contains(&format)
+}
 
 /// A wire route that could carry Exposure Entries instead of rebuilding the
 /// Request Head (ADR 0188). Each has its own live probe.
@@ -480,14 +509,14 @@ impl ModelConfig {
 			.iter()
 			.flat_map(|route| &route.formats)
 			.map(String::as_str)
-			.find(|format| RESPONSES_REFUSED_AUDIO.contains(format))
+			.find(|format| responses_refuses_audio(format))
 	}
 
 	/// The wire API a new definition of this model declares when it names none
 	/// (ADR 0251). `None` for a model that may not declare one: a Keyless
 	/// endpoint or a Plan Connection.
 	///
-	/// `responses` needs a probed family at parity for everything the definition
+	/// `responses` needs a family found at parity for everything the definition
 	/// declares. A media route's compression opt-out approval also keeps `chat`:
 	/// its digest names the API the operator approved, and an omitted field has
 	/// always meant `chat` there.
@@ -497,8 +526,8 @@ impl ModelConfig {
 		}
 		let audio = self.modalities.iter().any(|kind| kind == "audio");
 		let at_parity = self
-			.responses_family()
-			.is_some_and(|family| family.audio || !audio);
+			.responses_parity()
+			.is_some_and(|parity| parity == ResponsesParity::WithAudio || !audio);
 		let approved_for_chat = self
 			.media_routes
 			.iter()
@@ -595,24 +624,26 @@ impl ModelConfig {
 
 	/// Whether a new definition of this model declares `explicit` when it names
 	/// no Cache Mode: an OpenRouter route on an allowlisted slug, over Chat, or
-	/// over Responses for a family probed there. Any other Responses definition
+	/// over Responses for a family found at parity there. Any other Responses definition
 	/// may declare `explicit` but never gets it by default (ADR 0251). A keyless
 	/// endpoint may be anything, so it keeps the omitted default (ADR 0115).
 	pub fn explicit_cache_by_default(&self) -> bool {
 		self.provider == "openrouter"
 			&& self.endpoint.starts_with("https://openrouter.ai/")
 			&& !self.uses_plan_connection()
-			&& (self.wire_api != Some(WireApi::Responses) || self.responses_family().is_some())
+			&& (self.wire_api != Some(WireApi::Responses) || self.responses_parity().is_some())
 			&& EXPLICIT_CACHE_PREFIXES
 				.iter()
 				.any(|prefix| self.model_id.starts_with(prefix))
 	}
 
-	/// The probed Responses family of this model, if any.
-	fn responses_family(&self) -> Option<&'static ResponsesFamily> {
+	/// The parity the probe established for this model's family, if any.
+	fn responses_parity(&self) -> Option<ResponsesParity> {
 		RESPONSES_FAMILIES
 			.iter()
 			.find(|family| self.model_id.starts_with(family.prefix))
+			.map(|family| family.parity)
+			.filter(|parity| *parity != ResponsesParity::NotEstablished)
 	}
 
 	/// A bounded `family` label for the token counters. A model ID is Tenant

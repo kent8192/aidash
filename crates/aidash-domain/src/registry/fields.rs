@@ -1,8 +1,11 @@
-//! How registration and Marketplace installation treat every field of an Agent,
-//! a Model and a Context Source declaration (ADR 0249).
+//! How registration, Marketplace installation and the builders of system
+//! definitions treat every field of an Agent, a Model and a Context Source
+//! declaration (ADR 0249).
 //!
 //! Each table destructures its struct without `..`, so a new field does not
-//! compile until both boundaries say what they do with it.
+//! compile until every boundary says what it does with it. No builder declares a
+//! Model, and those of Source declarations fill the whole struct, so only an
+//! Agent has a table for them.
 use super::bindings::AgentBindings;
 use crate::{
 	context::source::{QueryPolicy, RefreshPolicy, SourceDeclaration},
@@ -38,6 +41,16 @@ pub enum OnInstall {
 	Dependency,
 }
 
+/// What the builders of this release's own Agent definitions do with a field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnSystem {
+	/// A builder may choose the value, or leave it out.
+	Chosen,
+	/// No builder writes it, so it keeps the meaning of omission. The guard test
+	/// of the current policies fails when that is no longer the latest one.
+	Omitted,
+}
+
 macro_rules! classify {
 	($type:ident { $($field:ident: $class:expr,)* }) => {{
 		const _: fn($type) = |$type { $($field: _),* }| {};
@@ -57,6 +70,20 @@ pub const AGENT_REGISTRATION: &[(&str, OnRegister)] = classify!(AgentBindings {
 	prompt_cache: OnRegister::Derived,
 	agent_plugins: OnRegister::Authored,
 	agent_plugin_settings: OnRegister::Authored,
+});
+
+pub const AGENT_SYSTEM: &[(&str, OnSystem)] = classify!(AgentBindings {
+	model: OnSystem::Omitted,
+	reference_embedding: OnSystem::Omitted,
+	instructions: OnSystem::Chosen,
+	bindings: OnSystem::Chosen,
+	remove_default: OnSystem::Chosen,
+	exposure: OnSystem::Chosen,
+	projection_version: OnSystem::Omitted,
+	harness_contract: OnSystem::Omitted,
+	prompt_cache: OnSystem::Omitted,
+	agent_plugins: OnSystem::Omitted,
+	agent_plugin_settings: OnSystem::Omitted,
 });
 
 pub const MODEL_REGISTRATION: &[(&str, OnRegister)] = classify!(ModelConfig {
@@ -133,6 +160,22 @@ pub const MODEL_INSTALLATION: &[(&str, OnInstall)] = classify!(ModelConfig {
 	provider_route: OnInstall::Overridable,
 	cost: OnInstall::Overridable,
 	cache_mode: OnInstall::Overridable,
+});
+
+/// The `context_source` declaration of a Source or a Memory. An installer may
+/// set all of it, as before this table: validation holds `provider` and
+/// `operation` to the adapter, which stays as published, and `tools` names
+/// definitions of the receiving Tenant that admission checks.
+pub const SOURCE_INSTALLATION: &[(&str, OnInstall)] = classify!(SourceDeclaration {
+	provider: OnInstall::Overridable,
+	operation: OnInstall::Overridable,
+	tools: OnInstall::Overridable,
+	pin: OnInstall::Overridable,
+	volatility: OnInstall::Overridable,
+	query: OnInstall::Overridable,
+	refresh: OnInstall::Overridable,
+	disclosure: OnInstall::Overridable,
+	required_home: OnInstall::Overridable,
 });
 
 #[cfg(test)]

@@ -380,7 +380,8 @@ impl QueryMaterial {
 }
 /// Accepted inputs must already be authorized; sequence order is canonical.
 /// The newest input comes first and `seed` last, so the byte bound drops the
-/// seed before a recent correction.
+/// seed before a recent correction. Leading whitespace is left out: it would
+/// spend the bound, here or in a smaller index, on a query with no words.
 pub fn query_material(
 	seed: &str,
 	inputs: &[AcceptedQueryInput],
@@ -397,7 +398,8 @@ pub fn query_material(
 		.chain(std::iter::once(seed))
 		.collect::<Vec<_>>()
 		.join("\n");
-	let text = utf8_prefix(&full, max_bytes.min(MAX_SOURCE_BYTES)).to_owned();
+	let full = full.trim_start();
+	let text = utf8_prefix(full, max_bytes.min(MAX_SOURCE_BYTES)).to_owned();
 	let truncated = text.len() < full.len();
 	let query_digest = digest(&json!({"policy":policy,"text":text,"inputs":input_digest}));
 	QueryMaterial {

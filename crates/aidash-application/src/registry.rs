@@ -8,7 +8,7 @@ use aidash_domain::{
 	model::{CacheMode, ModelConfig},
 	projection::PromptCache,
 	registry::{
-		Entry, Search,
+		EntityRef, Entry, Search,
 		fields::{self, OnRegister},
 	},
 	tool::ToolConfig,
@@ -369,13 +369,112 @@ pub async fn register_definition(
 ///   was found at parity on, `responses` or `chat` (ADR 0251).
 /// - On models that accept cache breakpoints, Agents default to explicit caching.
 pub async fn apply_definition_defaults(scope: &mut dyn DefinitionLookup, entry: &mut Entry) {
-	if !entry.config.is_object() {
+	if !may_take_defaults(entry) {
 		return;
 	}
+	let stored = stored_config(scope, entry).await;
+	// An unknown or invalid model is reported by reference validation.
+	let model = match agent_model(entry) {
+		Some(reference) => scope
+			.definition(&reference.id, &reference.version)
+			.await
+			.ok(),
+		None => None,
+	};
+	write_defaults(entry, stored.as_ref(), model.as_ref());
+}
+
+/// [`apply_definition_defaults`] for a definition that is not stored under its
+/// own id yet, such as a Marketplace copy, which gets its id when it is staged.
+/// `model` is the Model that [`agent_model`] names.
+pub(crate) fn apply_new_definition_defaults(entry: &mut Entry, model: Option<&Entry>) {
+	if may_take_defaults(entry) {
+		write_defaults(entry, None, model);
+	}
+}
+
+/// The Model an Agent names, which decides its derived defaults.
+pub(crate) fn agent_model(entry: &Entry) -> Option<EntityRef> {
+	if entry.kind != "agent" {
+		return None;
+	}
+	serde_json::from_value(entry.config.get("model")?.clone()).ok()
+}
+
+/// Give `copy` the values `stored` holds for every default that `declared`, the
+/// configuration both were made from, leaves out. A later release may default
+/// such a field differently, or an earlier one not at all, and neither makes an
+/// unchanged copy a different one.
+pub(crate) fn keep_stored_defaults(copy: &mut Entry, declared: &Value, stored: &Entry) {
+	let (declared, copy, stored, table) = match copy.kind.as_str() {
+		"agent" => (
+			Some(declared),
+			Some(&mut copy.config),
+			Some(&stored.config),
+			fields::AGENT_REGISTRATION,
+		),
+		"model" => (
+			Some(declared),
+			Some(&mut copy.config),
+			Some(&stored.config),
+			fields::MODEL_REGISTRATION,
+		),
+		"source" | "memory" => (
+			declared.get(DECLARATION),
+			copy.config.get_mut(DECLARATION),
+			stored.config.get(DECLARATION),
+			fields::SOURCE_REGISTRATION,
+		),
+		_ => return,
+	};
+	let (Some(declared), Some(copy), Some(stored)) = (
+		declared,
+		copy.and_then(Value::as_object_mut),
+		stored.and_then(Value::as_object),
+	) else {
+		return;
+	};
+	for (field, class) in table {
+		if !has_default(class) || !omits(declared, field) {
+			continue;
+		}
+		match stored.get(*field) {
+			Some(value) => copy.insert((*field).to_owned(), value.clone()),
+			None => copy.remove(*field),
+		};
+	}
+}
+
+const DECLARATION: &str = "context_source";
+
+/// Whether any default could apply. A definition without one reads nothing; a
+/// config this cannot read is reported by validation.
+fn may_take_defaults(entry: &Entry) -> bool {
+	if !entry.config.is_object() {
+		return false;
+	}
 	match entry.kind.as_str() {
-		"agent" => apply_agent_defaults(scope, entry).await,
-		"model" => apply_model_defaults(scope, entry).await,
-		"source" | "memory" => apply_source_defaults(scope, entry).await,
+		"agent" => true,
+		"model" => omits_a_default(&entry.config, fields::MODEL_REGISTRATION),
+		"source" | "memory" => entry.config.get(DECLARATION).is_some_and(|declaration| {
+			// Serde also reads a struct from an array, which has no field to pin.
+			declaration.is_object()
+				&& omits_a_default(declaration, fields::SOURCE_REGISTRATION)
+				&& serde_json::from_value::<SourceDeclaration>(declaration.clone()).is_ok()
+		}),
+		_ => false,
+	}
+}
+
+fn write_defaults(entry: &mut Entry, stored: Option<&Value>, model: Option<&Entry>) {
+	match entry.kind.as_str() {
+		"agent" => write_agent_defaults(&mut entry.config, stored, model),
+		"model" => write_model_defaults(&mut entry.config, stored),
+		"source" | "memory" => pin_policies(
+			&mut entry.config[DECLARATION],
+			stored.and_then(|stored| stored.get(DECLARATION)),
+			fields::SOURCE_REGISTRATION,
+		),
 		_ => {}
 	}
 }
@@ -399,11 +498,16 @@ fn omits(config: &Value, field: &str) -> bool {
 	config.get(field).is_none_or(Value::is_null)
 }
 
-/// Whether [`pin_policies`] could write anything into `config`.
-fn omits_a_pinned_policy(config: &Value, table: &[(&str, OnRegister)]) -> bool {
+/// Whether registration fills the field when a definition leaves it out.
+fn has_default(class: &OnRegister) -> bool {
+	matches!(class, OnRegister::Pinned(_) | OnRegister::Derived)
+}
+
+/// Whether [`write_defaults`] could write anything into `config`.
+fn omits_a_default(config: &Value, table: &[(&str, OnRegister)]) -> bool {
 	table
 		.iter()
-		.any(|(field, class)| matches!(class, OnRegister::Pinned(_)) && omits(config, field))
+		.any(|(field, class)| has_default(class) && omits(config, field))
 }
 
 /// Write every pinned policy that `config` omits, unless `stored` omits it too.
@@ -418,103 +522,57 @@ fn pin_policies(config: &mut Value, stored: Option<&Value>, table: &[(&str, OnRe
 	}
 }
 
-async fn apply_source_defaults(scope: &mut dyn DefinitionLookup, entry: &mut Entry) {
-	const DECLARATION: &str = "context_source";
-	// A declaration this cannot read is reported by validation.
-	if !entry.config.get(DECLARATION).is_some_and(|declaration| {
-		omits_a_pinned_policy(declaration, fields::SOURCE_REGISTRATION)
-			&& serde_json::from_value::<SourceDeclaration>(declaration.clone()).is_ok()
-	}) {
-		return;
-	}
-	let stored = stored_config(scope, entry).await;
-	pin_policies(
-		&mut entry.config[DECLARATION],
-		stored.as_ref().and_then(|stored| stored.get(DECLARATION)),
-		fields::SOURCE_REGISTRATION,
-	);
-}
-
-async fn apply_model_defaults(scope: &mut dyn DefinitionLookup, entry: &mut Entry) {
-	// Reads nothing for a model this does not apply to; a config this cannot
-	// read is reported by validation.
-	let derived = model_defaults(&entry.config);
-	if derived.is_empty() && !omits_a_pinned_policy(&entry.config, fields::MODEL_REGISTRATION) {
-		return;
-	}
-	let stored = stored_config(scope, entry).await;
-	pin_policies(
-		&mut entry.config,
-		stored.as_ref(),
-		fields::MODEL_REGISTRATION,
-	);
-	for (field, value) in derived {
-		if stored
-			.as_ref()
-			.is_none_or(|stored| stored.get(field).is_some())
-		{
-			entry.config[field] = value;
-		}
-	}
-}
-
-async fn apply_agent_defaults(scope: &mut dyn DefinitionLookup, entry: &mut Entry) {
-	let stored = stored_config(scope, entry).await;
-	let stored_omits = |field: &str| {
-		stored
-			.as_ref()
-			.is_some_and(|stored| stored.get(field).is_none())
-	};
-	if entry.config.get("model").is_none() && !stored_omits("model") {
-		entry.config["model"] = Value::Null;
-	}
-	let model = entry.config.get("model").and_then(|model| {
-		Some((
-			model.get("id")?.as_str()?.to_owned(),
-			model.get("version")?.as_str()?.to_owned(),
-		))
-	});
-	// An unknown or invalid model is reported by reference validation.
-	let model = match model {
-		Some((id, version)) => match scope.definition(&id, &version).await {
-			Ok(model) if model.kind == "model" => ModelConfig::from_stored(model.config).ok(),
-			_ => None,
-		},
-		None => None,
-	};
-	pin_policies(
-		&mut entry.config,
-		stored.as_ref(),
-		fields::AGENT_REGISTRATION,
-	);
-	if entry.config.get("prompt_cache").is_none()
-		&& !stored_omits("prompt_cache")
-		&& model
-			.as_ref()
-			.is_some_and(ModelConfig::accepts_cache_breakpoints)
-	{
-		entry.config["prompt_cache"] = json!(PromptCache::Explicit);
-	}
-}
-
-/// The defaults for the fields a model definition leaves out.
-fn model_defaults(config: &Value) -> Vec<(&'static str, Value)> {
+fn write_model_defaults(config: &mut Value, stored: Option<&Value>) {
+	pin_policies(config, stored, fields::MODEL_REGISTRATION);
 	let Ok(model) = serde_json::from_value::<ModelConfig>(config.clone()) else {
-		return vec![];
+		return;
 	};
-	[
-		(
-			"cache_mode",
-			model
-				.explicit_cache_by_default()
-				.then(|| json!(CacheMode::Explicit)),
-		),
-		("wire_api", model.default_wire_api().map(|api| json!(api))),
-	]
-	.into_iter()
-	.filter(|(field, _)| config.get(field).is_none())
-	.filter_map(|(field, value)| Some((field, value?)))
-	.collect()
+	let cache_mode = model
+		.explicit_cache_by_default()
+		.then(|| json!(CacheMode::Explicit));
+	let wire_api = model.default_wire_api().map(|api| json!(api));
+	write_derived(config, stored, "cache_mode", cache_mode);
+	write_derived(config, stored, "wire_api", wire_api);
+}
+
+fn write_agent_defaults(config: &mut Value, stored: Option<&Value>, model: Option<&Entry>) {
+	if config.get("model").is_none() && stored.is_none_or(|stored| stored.get("model").is_some()) {
+		config["model"] = Value::Null;
+	}
+	pin_policies(config, stored, fields::AGENT_REGISTRATION);
+	let explicit = model
+		.filter(|model| model.kind == "model")
+		.and_then(|model| ModelConfig::from_stored(model.config.clone()).ok())
+		.is_some_and(|model| model.accepts_cache_breakpoints());
+	write_derived(
+		config,
+		stored,
+		"prompt_cache",
+		explicit.then(|| json!(PromptCache::Explicit)),
+	);
+}
+
+/// Write `derived` into a `field` that `config` omits. The stored definition
+/// decides when it omits the field too, down to an explicit `null`. A new
+/// definition never stores `null`: it says nothing that omission does not, and
+/// the database refuses it for `cache_mode`.
+fn write_derived(config: &mut Value, stored: Option<&Value>, field: &str, derived: Option<Value>) {
+	if !omits(config, field) {
+		return;
+	}
+	let value = match stored.filter(|stored| omits(stored, field)) {
+		Some(stored) => stored.get(field).cloned(),
+		None => derived,
+	};
+	match (value, config.as_object_mut()) {
+		(Some(value), Some(config)) => {
+			config.insert(field.to_owned(), value);
+		}
+		(None, Some(config)) => {
+			config.remove(field);
+		}
+		(_, None) => {}
+	}
 }
 
 #[cfg(test)]

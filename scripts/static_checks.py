@@ -2222,6 +2222,10 @@ def check_registry_policies(root):
             value = re.search(r"\bdefaultValue=(\"[^\"]*\"|\{[^}]*\})", tag.group())
             if value and value.group(1) != '""':
                 found.add((name, f"{tag.group(1)} defaults to {value.group(1)}"))
+            # Without an option for the empty default, a browser selects the first one.
+            options = re.findall(r"<option\b[^>]*>", source[tag.end() :].split("</NativeSelect>")[0])
+            if not any('value=""' in option and "disabled" not in option for option in options):
+                found.add((name, f"{tag.group(1)} has no empty option"))
         # An option offers a version and a comparison reads one; neither chooses it.
         chosen = re.sub(r'(<option\s+value=|[!=]==\s*|<NativeSelect\b[^>]*?defaultValue=)"[^"]*"', "", source)
         found |= {(name, f"hardcoded {version}") for version in POLICY_VERSION.findall(chosen)}

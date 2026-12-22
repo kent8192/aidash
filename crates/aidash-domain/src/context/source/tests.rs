@@ -62,6 +62,115 @@ fn long_recent_inputs_cut_off_the_task_seed(
 	assert!(material.truncated);
 	assert!(retired_order(SEED, &inputs, max_bytes).starts_with("Title\nDescr"));
 }
+/// The position of `wanted` when `documents` are ordered by the cosine of their
+/// word counts with `query`. A stand-in for the embedding index: it depends on
+/// nothing but the words that survive the bound.
+fn rank(query: &str, documents: &[(&str, &str)], wanted: &str) -> usize {
+	let words = |text: &str| {
+		let mut counts = std::collections::BTreeMap::<String, f64>::new();
+		for word in text
+			.split(|c: char| !c.is_ascii_alphanumeric())
+			.filter(|word| !word.is_empty())
+		{
+			*counts.entry(word.to_ascii_lowercase()).or_default() += 1.0;
+		}
+		counts
+	};
+	let query = words(query);
+	let score = |text: &str| {
+		let text = words(text);
+		let norm = |counts: &std::collections::BTreeMap<String, f64>| {
+			counts
+				.values()
+				.map(|count| count * count)
+				.sum::<f64>()
+				.sqrt()
+		};
+		let shared: f64 = query
+			.iter()
+			.filter_map(|(word, count)| Some(count * text.get(word)?))
+			.sum();
+		shared / (norm(&query) * norm(&text))
+	};
+	let wanted = documents
+		.iter()
+		.find(|(name, _)| *name == wanted)
+		.map(|(_, text)| score(text))
+		.unwrap();
+	1 + documents
+		.iter()
+		.filter(|(_, text)| score(text) > wanted + 1e-9)
+		.count()
+}
+/// What each order retrieves from the same documents under the same bound
+/// (ADR 0249). docs/operations/registry-harness.md records these ranks.
+#[rstest::rstest]
+#[case::a_correction_under_a_small_bound(
+	&["Use prices of the Tokyo region in dollars.", "Correction: use the Osaka region and the yen price list."],
+	64, "correction", (1, 3)
+)]
+#[case::a_correction_when_everything_fits(
+	&["Use prices of the Tokyo region in dollars.", "Correction: use the Osaka region and the yen price list."],
+	4096, "correction", (2, 2)
+)]
+#[case::the_task_beside_a_short_correction(
+	&["Correction: send the file on Friday."], 128, "task", (1, 1)
+)]
+#[case::the_task_when_a_long_input_fills_the_bound(
+	&["The Tokyo region reports prices in dollars, using the Tokyo price list. The Tokyo region reports prices in dollars, using the Tokyo price list."],
+	128, "task", (4, 1)
+)]
+fn retrieval_ranks_of_the_current_and_the_retired_order(
+	#[case] inputs: &[&str],
+	#[case] max_bytes: usize,
+	#[case] wanted: &str,
+	#[case] ranks: (usize, usize),
+) {
+	let (current, retired) = ranks;
+	const SEED: &str = "Quarterly vendor invoices\nExport the quarterly vendor invoices as CSV for the finance team. Check the totals before you hand the file over.";
+	let documents = [
+		(
+			"task",
+			"Export the quarterly vendor invoices as CSV for the finance team.",
+		),
+		(
+			"correction",
+			"The Osaka region reports prices in yen, using the Osaka price list.",
+		),
+		(
+			"superseded",
+			"The Tokyo region reports prices in dollars, using the Tokyo price list.",
+		),
+		(
+			"unrelated",
+			"Parking rules for the office and the weekly lunch menu.",
+		),
+	];
+	let inputs = accepted(inputs);
+	let query = query_material(SEED, &inputs, max_bytes).text;
+	assert_eq!(rank(&query, &documents, wanted), current, "{query}");
+	let query = retired_order(SEED, &inputs, max_bytes);
+	assert_eq!(rank(&query, &documents, wanted), retired, "{query}");
+}
+/// An input may start with whitespace. It must not spend the bound, nor the
+/// smaller one of the Home's index, on a query without a word.
+#[test]
+fn leading_whitespace_never_fills_the_query() {
+	let padded = accepted(&[
+		"older",
+		&format!("{}\u{3000}\nuse the new list", " ".repeat(128)),
+	]);
+	let query = query_material(SEED, &padded, 128);
+	assert!(query.text.starts_with("use the new list\nolder\nTitle"));
+	assert!(!query.truncated);
+	assert_eq!(utf8_prefix(&query.text, 7), "use the");
+	// The digest still covers the texts as they were accepted.
+	let bare = accepted(&["older", "use the new list"]);
+	assert_ne!(
+		query.input_digest,
+		query_material(SEED, &bare, 128).input_digest
+	);
+}
 #[test]
 fn query_order_follows_the_accepted_sequence_and_not_the_slice() {
 	let inputs = accepted(&["first", "second", "third"]);

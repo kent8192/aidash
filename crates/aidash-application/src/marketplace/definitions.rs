@@ -1,12 +1,16 @@
 //! Resolve all dependencies under one current scope; never return a partial graph.
-use crate::{Error, Result, ports::marketplace::DefinitionScope, registry::DefinitionValidation};
+use crate::{
+	Error, Result,
+	ports::marketplace::DefinitionScope,
+	registry::{DefinitionValidation, agent_model, apply_new_definition_defaults},
+};
 use aidash_domain::{
 	marketplace::definitions::{content, installation_id, manifest, reference, rewrite},
 	marketplace::{Dependency, DependencyBinding, Version},
 	registry::rules::overlay_config,
 	registry::{
 		AgentConfig, EntityRef, Entry,
-		fields::{AGENT_INSTALLATION, MODEL_INSTALLATION, OnInstall},
+		fields::{AGENT_INSTALLATION, MODEL_INSTALLATION, OnInstall, SOURCE_INSTALLATION},
 	},
 };
 use serde_json::Value;
@@ -348,6 +352,15 @@ pub(super) async fn resolve_with(
 	if protected.iter().any(|field| config.get(*field).is_some()) {
 		return Err(requires_binding());
 	}
+	if matches!(entry.kind.as_str(), "memory" | "source")
+		&& let Some(declaration) = config.get("context_source")
+		&& !declaration.is_null()
+	{
+		if !declaration.is_object() {
+			return Err(Error::Invalid("context_source must be an object".into()));
+		}
+		require_overridable(SOURCE_INSTALLATION, declaration)?;
+	}
 	if entry.kind == "tool"
 		&& aidash_domain::tool::legacy_config(&entry.config)?.is_none()
 		&& let Some(transport) = config.get("transport")
@@ -459,6 +472,21 @@ pub(super) async fn resolve_with(
 			target,
 		});
 	}
+	// The copy is a new definition of this Tenant, so it pins its policies like
+	// any registration. This comes before the typed rewrite, which writes the
+	// meaning of an omitted policy instead.
+	let model = match agent_model(&entry) {
+		Some(reference) => {
+			let target = bindings
+				.iter()
+				.find(|binding| binding.source == reference)
+				.map(|binding| binding.target.clone())
+				.unwrap_or(reference);
+			Some(local(scope, &target).await?)
+		}
+		None => None,
+	};
+	apply_new_definition_defaults(&mut entry, model.as_ref());
 	rewrite(&mut entry, &bindings, node)?;
 	let mut roots = refs(&entry, node).map_err(|_| Error::Forbidden)?;
 	roots.extend(bindings.iter().map(|b| (b.target.clone(), String::new())));

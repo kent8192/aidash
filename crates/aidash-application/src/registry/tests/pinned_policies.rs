@@ -86,6 +86,30 @@ async fn an_unreadable_source_declaration_is_still_refused(validation: Definitio
 	assert!(scope.entries.is_empty());
 }
 
+/// Serde reads a declaration from an array of its fields too; pinning by name
+/// has nowhere to write there, so the definition is refused, not stored.
+#[rstest]
+#[tokio::test]
+async fn a_source_declaration_that_is_not_an_object_is_refused(
+	validation: DefinitionValidation,
+	#[values("source", "memory")] kind: &str,
+	#[values(
+		json!(["aidash.native-context/1","workspace_retrieval",{"read":[],"write":[],"detail":null}]),
+		json!("aidash.native-context/1")
+	)]
+	declaration: Value,
+) {
+	let mut scope = Scope::default();
+	let mut entry = declared(kind, None, None);
+	entry.config["context_source"] = declaration;
+	let result = register(&mut scope, &validation, entry, None, true, NODE).await;
+	assert!(
+		matches!(&result, Err(Error::Invalid(message)) if message.contains("context_source must be an object")),
+		"{result:?}"
+	);
+	assert!(scope.entries.is_empty());
+}
+
 /// A Source stored before these defaults omits both fields. Replaying that
 /// registration neither conflicts with it nor gives it a newer policy.
 #[rstest]
@@ -101,6 +125,26 @@ async fn replaying_a_source_stored_without_its_policies_is_idempotent(
 		.unwrap();
 	assert!(!inserted);
 	assert_eq!(scope.entries["source@1.0.0"], stored);
+}
+
+/// A Marketplace copy has no stored counterpart, so it takes every default, and
+/// the Model it was bound to decides its caching.
+#[test]
+fn a_new_copy_of_an_agent_takes_every_default() {
+	let model = definition(
+		"installed-model",
+		"model",
+		json!({"provider":"openrouter","provider_credential":"openrouter","model_id":"anthropic/claude-haiku-5.5","endpoint":"https://openrouter.ai/api/v1","context_window":200_000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{},"cache_mode":"explicit"}),
+	);
+	let mut agent = definition(
+		"agent",
+		"agent",
+		json!({"model":{"id":"model","version":"1.0.0"},"instructions":"execute"}),
+	);
+	apply_new_definition_defaults(&mut agent, Some(&model));
+	assert_eq!(agent.config["projection_version"], json!("native"));
+	assert_eq!(agent.config["harness_contract"], json!("structured@4"));
+	assert_eq!(agent.config["prompt_cache"], json!("explicit"));
 }
 
 /// `null` means the policy is omitted, so it is pinned like an absent one.

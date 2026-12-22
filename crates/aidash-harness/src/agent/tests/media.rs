@@ -221,16 +221,17 @@ async fn the_shared_wav_route_survives_the_next_inference(
 	assert_eq!(replay, first);
 }
 
-/// Audio read by an earlier step stays in the history over either API.
-/// OpenRouter Responses takes it since ADR 0251.
+/// Audio read by an earlier step stays in the history over either API, in the
+/// user message right after its result. OpenRouter Responses takes it since
+/// ADR 0251.
 #[rstest]
-#[case::chat(None, "messages", "content")]
-#[case::responses(Some(aidash_domain::model::WireApi::Responses), "input", "output")]
+#[case::chat(None, "messages", "tool_call_id")]
+#[case::responses(Some(aidash_domain::model::WireApi::Responses), "input", "call_id")]
 #[tokio::test]
 async fn retained_audio_is_replayed_over_either_api(
 	#[case] wire_api: Option<aidash_domain::model::WireApi>,
 	#[case] items: &str,
-	#[case] result: &str,
+	#[case] result_id: &str,
 ) {
 	let mut model = model();
 	model.wire_api = wire_api;
@@ -240,16 +241,33 @@ async fn retained_audio_is_replayed_over_either_api(
 	let (request, _) = prepare_media(&mut context, &model, &[], backend)
 		.await
 		.unwrap();
-	let body = request.model_input_body().unwrap();
-	let audio = body[items]
-		.as_array()
-		.unwrap()
+	// `model_input_body` encodes Responses for a Plan Connection, which puts
+	// media inside the result; an OpenRouter route does not.
+	let body = match wire_api {
+		Some(_) => {
+			aidash_domain::provider::responses::encoded_openrouter_input_body(&request).unwrap()
+		}
+		None => request.input_body(),
+	};
+	let sent = body[items].as_array().unwrap();
+	let result = sent
 		.iter()
-		.filter_map(|item| item[result].as_array())
-		.flatten()
-		.filter(|part| part["type"] == "input_audio")
-		.count();
-	assert_eq!(audio, 1, "{body}");
+		.rposition(|item| item[result_id] == "read-1")
+		.unwrap();
+	assert_eq!(sent[result + 1]["role"], "user", "{body}");
+	let audio = |item: &Value| {
+		item["content"]
+			.as_array()
+			.into_iter()
+			.flatten()
+			.filter(|part| part["type"] == "input_audio")
+			.count()
+	};
+	assert_eq!(audio(&sent[result + 1]), 1, "{body}");
+	assert_eq!(
+		body.to_string().matches(r#""type":"input_audio""#).count(),
+		1
+	);
 }
 
 #[derive(Clone, Copy)]

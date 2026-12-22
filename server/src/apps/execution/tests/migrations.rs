@@ -5307,7 +5307,9 @@ fn schema_words(schema: &Value, words: &mut BTreeSet<String>) {
 	}
 }
 
-/// The database and Rust admit the same values of every versioned policy.
+/// The database and Rust admit the same stored values of every versioned policy,
+/// omission and `null` included. The database judges what registration wrote, so
+/// the Rust side is the check on a stored Source, not on a submitted one.
 #[rstest]
 #[tokio::test]
 async fn policy_versions_admitted_by_sql_match_rust(#[future] fresh_database: MigrationFixture) {
@@ -5323,7 +5325,7 @@ async fn policy_versions_admitted_by_sql_match_rust(#[future] fresh_database: Mi
 	fixture.migrate().await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
 	let agent = json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Work"});
-	let source = json!({"provider":"aidash.native-context/1","operation":"workspace_retrieval","tools":{"read":[],"write":[],"detail":null}});
+	let source = json!({"provider":"aidash.native-context/1","operation":"workspace_retrieval","tools":{"read":[],"write":[],"detail":null},"query":"accepted-inputs-first@1"});
 	let agent_schema = serde_json::to_value(schemars::schema_for!(AgentBindings)).unwrap();
 	let source_schema = serde_json::to_value(schemars::schema_for!(SourceDeclaration)).unwrap();
 	let policies = |table: &'static [(&'static str, OnRegister)]| {
@@ -5358,15 +5360,20 @@ async fn policy_versions_admitted_by_sql_match_rust(#[future] fresh_database: Mi
 		words.insert("unknown@99".into());
 		for field in fields {
 			let mut admitted = 0;
-			let candidates = words.iter().map(|word| (word.as_str(), json!(word)));
-			for (word, value) in candidates.chain([("null", Value::Null)]) {
+			let candidates = words.iter().map(|word| (word.as_str(), Some(json!(word))));
+			for (word, value) in candidates.chain([("null", Some(Value::Null)), ("omitted", None)])
+			{
 				let mut config = minimal.clone();
-				// Exposure names its version beside its budgets.
-				config[field] = if field == "exposure" && !value.is_null() {
-					json!({ "version": value })
-				} else {
-					value
-				};
+				match value {
+					None => {
+						config.as_object_mut().unwrap().remove(field);
+					}
+					// Exposure names its version beside its budgets.
+					Some(value) if field == "exposure" && !value.is_null() => {
+						config[field] = json!({ "version": value });
+					}
+					Some(value) => config[field] = value,
+				}
 				let (rust, arguments) = if is_agent {
 					(
 						serde_json::from_value::<AgentBindings>(config.clone())
@@ -5376,13 +5383,20 @@ async fn policy_versions_admitted_by_sql_match_rust(#[future] fresh_database: Mi
 				} else {
 					(
 						serde_json::from_value::<SourceDeclaration>(config.clone())
-							.is_ok_and(|source| source.validate().is_ok()),
+							.is_ok_and(|source| source.validate_admitted().is_ok()),
 						vec![config, json!("workspace_retrieval")],
 					)
 				};
 				let sql = contract_accepts(&pool, validator, arguments).await;
 				if rust != sql {
 					differences.insert((field, word.to_owned(), sql));
+				}
+				// Agreement alone would also hold if both read these as a policy.
+				if field == "query" && matches!(word, "null" | "omitted") {
+					assert!(
+						!rust && !sql,
+						"a stored Source with {word} {field} was admitted"
+					);
 				}
 				admitted += usize::from(rust);
 			}
@@ -5398,6 +5412,110 @@ async fn policy_versions_admitted_by_sql_match_rust(#[future] fresh_database: Mi
 	assert_eq!(
 		differences, expected,
 		"(field, value, admitted by SQL): add a Registry migration with every policy change"
+	);
+}
+
+/// No definition is stored, so registration applies every default.
+struct NoDefinitions;
+#[async_trait::async_trait]
+impl aidash_application::ports::registry::DefinitionLookup for NoDefinitions {
+	async fn definition(
+		&mut self,
+		id: &str,
+		_: &str,
+	) -> aidash_application::Result<aidash_domain::registry::Entry> {
+		Err(aidash_application::Error::NotFound(id.into()))
+	}
+}
+
+/// The Model's constraints judge the row, not a function, so this evaluates the
+/// stored CHECK expressions on what registration writes for every value,
+/// omission and `null` included.
+#[rstest]
+#[tokio::test]
+async fn model_policies_admitted_by_sql_match_rust(#[future] fresh_database: MigrationFixture) {
+	use aidash_domain::{
+		model::ModelConfig,
+		registry::{
+			Entry,
+			fields::{MODEL_REGISTRATION, OnRegister},
+		},
+	};
+	// Arrange
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let mut checks = vec![];
+	for name in [
+		"registry_model_config",
+		"registry_model_cache_mode",
+		"registry_model_wire_api",
+	] {
+		let definition = constraint_definition(&pool, name).await;
+		let expression = definition.strip_prefix("CHECK ").expect(name);
+		// A CHECK that evaluates to NULL admits the row.
+		checks.push(format!("COALESCE({expression}, true)"));
+	}
+	let admits = format!(
+		"SELECT {} FROM (SELECT 'model'::text AS kind, $1::jsonb AS metadata) AS registry",
+		checks.join(" AND ")
+	);
+	let mut words = BTreeSet::from(["unknown@99".to_owned()]);
+	schema_words(
+		&serde_json::to_value(schemars::schema_for!(ModelConfig)).unwrap(),
+		&mut words,
+	);
+
+	// Act
+	let mut differences = vec![];
+	for (model_id, words) in [
+		("anthropic/claude-haiku-5.5", words),
+		// Registration derives no Cache Mode here, and only Rust knows which
+		// slugs accept a named one.
+		("google/gemini-3.8-flash", BTreeSet::new()),
+	] {
+		for (field, _) in MODEL_REGISTRATION
+			.iter()
+			.filter(|(_, class)| !matches!(class, OnRegister::Authored))
+		{
+			let mut admitted = 0;
+			for value in words
+				.iter()
+				.map(|word| Some(json!(word)))
+				.chain([None, Some(Value::Null)])
+			{
+				let mut entry: Entry = serde_json::from_value(json!({"id":"model","version":"1.0.0","kind":"model","name":{"en":"Model"},"description":{"en":"Fixture"},"config":{"provider":"openrouter","provider_credential":"openrouter","model_id":model_id,"endpoint":"https://openrouter.ai/api/v1","context_window":200_000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}})).unwrap();
+				if let Some(value) = &value {
+					entry.config[*field] = value.clone();
+				}
+				aidash_application::registry::apply_definition_defaults(
+					&mut NoDefinitions,
+					&mut entry,
+				)
+				.await;
+				let rust = serde_json::from_value::<ModelConfig>(entry.config.clone()).is_ok_and(
+					|model| {
+						model.validate_cache_mode().is_ok() && model.validate_wire_api().is_ok()
+					},
+				);
+				let sql: bool = sqlx::query_scalar(&admits)
+					.bind(json!({"config": entry.config}))
+					.fetch_one(&pool)
+					.await
+					.unwrap();
+				if rust != sql {
+					differences.push((model_id, *field, value, sql));
+				}
+				admitted += usize::from(rust);
+			}
+			assert!(admitted > 0, "no value of {field} was admitted");
+		}
+	}
+
+	// Assert
+	assert!(
+		differences.is_empty(),
+		"(model, field, value, admitted by SQL): add a Registry migration with every policy change: {differences:?}"
 	);
 }
 
@@ -8599,7 +8717,8 @@ async fn the_retired_query_policy_refuses_the_upgrade_while_still_stored(
 		.await
 		.unwrap();
 
-	// So does a published package.
+	// A published package that names the policy is immutable history. It stays
+	// and never blocks the upgrade, with its own triggers in force.
 	sqlx::query("ALTER TABLE marketplace_versions DISABLE TRIGGER USER")
 		.execute(&pool)
 		.await
@@ -8607,13 +8726,16 @@ async fn the_retired_query_policy_refuses_the_upgrade_while_still_stored(
 	let manifest = json!({"entity":{"kind":"source","config":config}}).to_string();
 	sqlx::query("INSERT INTO marketplace_versions (key, document, repository, owner, package_id, version, kind, source_id, source_version, source_content) VALUES ('fixture', $1, 'r', 'o', 'p', '1', 'source', 'a', '1', '')")
 		.bind(json!({"manifest_source":manifest})).execute(&pool).await.unwrap();
-	refused("packages declare task-inputs@1").await;
-	sqlx::query("DELETE FROM marketplace_versions WHERE key = 'fixture'")
+	sqlx::query("ALTER TABLE marketplace_versions ENABLE TRIGGER USER")
 		.execute(&pool)
 		.await
 		.unwrap();
+	sqlx::query("DELETE FROM marketplace_versions WHERE key = 'fixture'")
+		.execute(&pool)
+		.await
+		.expect_err("a published package cannot be deleted");
 
-	// And a Run that pins one. A stand-in holds the snapshots, apart from the
+	// A Run that pins such a definition does refuse it. A stand-in holds the snapshots, apart from the
 	// Task executions' lifecycle constraints.
 	sqlx::query("ALTER TABLE public.task_executions RENAME TO saved_task_executions")
 		.execute(&pool)
@@ -8659,6 +8781,12 @@ async fn the_retired_query_policy_refuses_the_upgrade_while_still_stored(
 	.await
 	.unwrap();
 	assert_eq!(kept, ["current", "undeclared"]);
+	let packages: i64 =
+		sqlx::query_scalar("SELECT count(*) FROM marketplace_versions WHERE key = 'fixture'")
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	assert_eq!(packages, 1);
 }
 
 #[rstest]

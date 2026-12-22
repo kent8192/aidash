@@ -458,7 +458,9 @@ pub(crate) async fn visible(access: &mut Access, grant: Uuid) -> Result<()> {
 		&binding.selection,
 		binding.generation.as_ref(),
 	)
-	.await? != *binding
+	.await?
+	.pinned_by(binding)
+		!= *binding
 	{
 		return Err(Error::RemoteSemantic(Failure::Invalidated));
 	}

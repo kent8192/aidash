@@ -771,20 +771,34 @@ async fn responses_runs_pass_reasoning_back_under_one_opaque_session_id(
 
 /// A Run calls the API its model's registration pinned (ADR 0251): a family at
 /// parity goes to `/responses`, with its cache breakpoints, and any other to
-/// `/chat/completions`. Neither definition names a Wire API.
+/// `/chat/completions`. Naming the API of a probed family changes neither.
 #[rstest::rstest]
 #[case::promoted(
-	"anthropic/claude-sonnet-5.6",
+	"anthropic/claude-haiku-5.5",
+	None,
 	"/v1/responses",
 	"prompt_cache_breakpoint"
 )]
-#[case::not_promoted("deepseek/deepseek-v4", "/v1/chat/completions", "messages")]
+#[case::named(
+	"anthropic/claude-haiku-5.5",
+	Some("responses"),
+	"/v1/responses",
+	"prompt_cache_breakpoint"
+)]
+#[case::parity_not_established(
+	"anthropic/claude-sonnet-5.6",
+	None,
+	"/v1/chat/completions",
+	"cache_control"
+)]
+#[case::not_promoted("deepseek/deepseek-v4", None, "/v1/chat/completions", "messages")]
 #[tokio::test]
 async fn a_run_uses_the_wire_api_its_registration_pinned(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 	#[case] model_id: &str,
+	#[case] wire_api: Option<&str>,
 	#[case] path: &str,
 	#[case] carries: &str,
 ) {
@@ -815,10 +829,13 @@ async fn a_run_uses_the_wire_api_its_registration_pinned(
 	let (_, token, _) = common::bootstrap(&f, &app, &server.url()).await;
 	openrouter.connect("acme").await;
 	*openrouter.endpoint.lock().unwrap() = format!("{}/v1", server.url());
-	let model = json!({"id":"family-model","version":"1.0.0","kind":"model",
-		"name":{"en":"Family model"},"description":{"en":"Names no Wire API"},
+	let mut model = json!({"id":"family-model","version":"1.0.0","kind":"model",
+		"name":{"en":"Family model"},"description":{"en":"A family with or without parity"},
 		"config":{"provider":"openrouter","model_id":model_id,"endpoint":"https://openrouter.ai/api/v1",
 			"provider_credential":"openrouter","context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}});
+	if let Some(wire_api) = wire_api {
+		model["config"]["wire_api"] = json!(wire_api);
+	}
 	// Act
 	start_agent(&f, &app, &token, model, "family-agent").await;
 	let worker = Harness {

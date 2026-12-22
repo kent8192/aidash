@@ -45,7 +45,8 @@ struct ProviderState {
 	calls: AtomicUsize,
 	bearer: Mutex<Vec<String>>,
 	paths: Mutex<Vec<String>>,
-	/// What the Provider received on the Responses path.
+	/// What the Provider received on the Chat and the Responses path.
+	chats: Mutex<Vec<Value>>,
 	responses: Mutex<Vec<Value>>,
 	finish: tokio::sync::Notify,
 	completed: AtomicBool,
@@ -66,8 +67,10 @@ async fn upstream(State(state): State<Arc<ProviderState>>, request: Request) -> 
 		.await
 		.unwrap();
 	let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-	if path == "/api/v1/responses" {
-		state.responses.lock().unwrap().push(value.clone());
+	match path.as_str() {
+		"/api/v1/chat/completions" => state.chats.lock().unwrap().push(value.clone()),
+		"/api/v1/responses" => state.responses.lock().unwrap().push(value.clone()),
+		_ => {}
 	}
 	match value.get("test").and_then(Value::as_str) {
 		Some("context") => {
@@ -2665,16 +2668,31 @@ async fn responses_admits_only_validated_nested_audio() {
 		("wav", wav),
 		("mp3", b"ID3\x04"),
 		("m4a", b"0000ftypM4A "),
-		("aac", b"\xff\xf1"),
 		("ogg", b"OggS"),
 		("webm", b"\x1a\x45\xdf\xa3"),
-		("flac", b"fLaC"),
 	] {
 		let body = user_parts(json!([
 			{"type":"input_text","text":"listen"},
 			audio(format, bytes)
 		]));
 		f.admits(&f.claims(), PATH, format, body).await;
+	}
+	// OpenRouter refuses these two on Responses only; Chat takes them.
+	for (format, bytes) in [("aac", b"\xff\xf1".as_slice()), ("flac", b"fLaC")] {
+		f.refuses(
+			&granted,
+			PATH,
+			format,
+			user_parts(json!([audio(format, bytes)])),
+		)
+		.await;
+		f.admits(
+			&granted,
+			"/api/v1/chat/completions",
+			format,
+			chat_with_messages(json!([{"role":"user","content":[audio(format, bytes)]}])),
+		)
+		.await;
 	}
 	let with = |change: &dyn Fn(&mut Value)| {
 		let mut part = audio("wav", wav);

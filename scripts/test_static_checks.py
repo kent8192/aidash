@@ -1822,9 +1822,17 @@ pub enum Offering {
 """,
         static_checks.AGENT_BINDINGS_RUST: f"pub const DEFAULT_TOOLS: &[&str] = &[\n  {TOOLS}];\n",
         static_checks.AGENT_BINDINGS_UI: f"export const defaults = [\n  {TOOLS}];\n",
-        "web/src/openrouter-model-picker.tsx": '<NativeSelect name="wire_api" defaultValue="">\n',
+        "web/src/openrouter-model-picker.tsx": """\
+<NativeSelect name="wire_api" defaultValue="">
+  <option value="">{t("modelWireApiDefault")}</option>
+  <option value="chat">{t("modelWireApiChat")}</option>
+</NativeSelect>
+""",
         "web/src/fields.tsx": """\
 <NativeSelect name="source_query" defaultValue="">
+  <option value="">
+    {t("contextQueryPolicyLatest")}
+  </option>
   <option value="accepted-inputs-first@1">accepted-inputs-first@1</option>
 </NativeSelect>;
 const first = query === "accepted-inputs-first@1";
@@ -1857,6 +1865,8 @@ const first = query === "accepted-inputs-first@1";
             (ui, '"thread_observe"', '"workspace_observe"', "default tool workspace_observe"),
             (ui, '"thread_observe",', "", "differs in ['thread_observe']"),
             (picker, 'defaultValue=""', 'defaultValue="chat"', 'wire_api defaults to "chat"'),
+            (picker, '  <option value="">{t("modelWireApiDefault")}</option>\n', "", "wire_api has no empty option"),
+            (fields, '<option value="">', '<option value="" disabled>', "source_query has no empty option"),
             (rust, "#[derive(Default)]\npub enum PromptCache {\n\t#[default]", "pub enum PromptCache {", "entry (#2133)"),
         ):
             with self.subTest(message):

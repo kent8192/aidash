@@ -1,4 +1,4 @@
-"""Exercise the real CLI and both Python consumers in an isolated directory."""
+"""Exercise the real CLI and its Python consumers in an isolated directory."""
 import contextlib
 import http.client
 import json
@@ -10,11 +10,7 @@ import sys
 import tempfile
 import time
 
-import ctl
-import helper_protocol
-import mcp_bridge
 import mcp_session
-import session
 
 binary, case = sys.argv[1:]
 mock = """
@@ -72,6 +68,10 @@ def serve():
 
 
 def bridge():
+    # Only this case needs the consumers that choose the bridge.
+    import helper_protocol
+    import mcp_bridge
+
     manifest = invoke('manifest')
     assert manifest == invoke('--capabilities')
     helper_protocol.validate_manifest(json.loads(manifest))
@@ -82,18 +82,13 @@ def bridge():
     with serve() as (path, _):
         response = mcp_session.call(path, dict(id=7, method='hello'), 3)
         assert response['result']['content'][0]['text'] == 'hello'
-        session.Browser.initialize_mcp(path)
-        # Map only the Pod's absolute socket name to the temporary directory.
-        original = mcp_bridge.StaticSession.call
-
-        def local(remote, message, timeout):
-            assert remote == '/run/aidash/mcp-browser-run.sock'
-            return original(path, message, timeout)
-
-        mcp_bridge.StaticSession.call = staticmethod(local)
-        ctl.tokens.ROOT = os.getcwd()
-        assert ctl.call('run', 3, {'tool': 'ブラウザ'}) == {
-            'is_error': False, 'content': [{'type': 'text', 'text': 'ブラウザ'}]}
+        # The control client reaches the same bridge through the static binary.
+        static = mcp_bridge.load_mcp_session()
+        assert static is mcp_bridge.StaticSession and static.ping(path)
+        assert static.call(path, dict(jsonrpc='2.0', method='notifications/initialized'), 3) == {}
+        answer = static.call(path, dict(jsonrpc='2.0', id=8, method='tools/call',
+                                        params=dict(name='ブラウザ', arguments={})), 3)
+        assert answer['result'] == {'content': [{'type': 'text', 'text': 'ブラウザ'}]}
 
 
 def disconnect():

@@ -4990,6 +4990,118 @@ async fn a_sleeping_remote_run_keeps_its_grant_past_its_lifetime_until_its_task_
 	p.close().await;
 }
 
+/// Rewrites the built-in Memory both Nodes pinned for the grant, as if another release had
+/// admitted it: the Home's grant, and the receiver's admission and Run. The Home keys its
+/// receiver evidence by the saved grant, so nothing it cached answers for these bytes and its
+/// next describe inspects the receiver again, as it does once that evidence has expired.
+async fn repin_builtin_memory(p: &Pair, change: impl Fn(&mut Value)) {
+	use aidash_domain::registry::{
+		bindings::memory_defaults::{MEMORY_ID, VERSION, definition},
+		rules::digest,
+	};
+	let mut memory = json!(definition(MEMORY_ID, VERSION).unwrap().unwrap());
+	change(&mut memory["config"]);
+	let pinned = json!(digest(&memory));
+	let repin = |saved: &mut Value, reference: &str, content: &str| {
+		let mut found = 0;
+		for entry in saved.as_array_mut().unwrap() {
+			if entry[reference]["id"] == MEMORY_ID {
+				entry[content] = memory.clone();
+				entry["digest"] = pinned.clone();
+				found += 1;
+			}
+		}
+		assert_eq!(found, 1, "a remote Run pins the built-in Memory");
+	};
+	let snapshot = |saved: &mut Value| {
+		repin(&mut saved["definitions"], "identity", "definition");
+		repin(&mut saved["bindings"], "identity", "definition");
+	};
+	let inspection = |saved: &mut Value| {
+		snapshot(&mut saved["binding_snapshot"]);
+		repin(&mut saved["definitions"], "entry", "metadata");
+	};
+
+	let home = p.a.store.pool.fixture_driver();
+	let mut saved: Value =
+		sqlx::query_scalar("SELECT inspection FROM authorization_remote_grants WHERE id = $1")
+			.bind(p.grant)
+			.fetch_one(home)
+			.await
+			.unwrap();
+	inspection(&mut saved);
+	sqlx::query("UPDATE authorization_remote_grants SET inspection = $2 WHERE id = $1")
+		.bind(p.grant)
+		.bind(saved)
+		.execute(home)
+		.await
+		.unwrap();
+
+	let receiver = p.b.store.pool.fixture_driver();
+	let mut saved: Value = sqlx::query_scalar(
+		"SELECT description FROM authorization_remote_admissions WHERE grant_id = $1",
+	)
+	.bind(p.grant)
+	.fetch_one(receiver)
+	.await
+	.unwrap();
+	inspection(&mut saved["inspection"]);
+	sqlx::query("UPDATE authorization_remote_admissions SET description = $2 WHERE grant_id = $1")
+		.bind(p.grant)
+		.bind(saved)
+		.execute(receiver)
+		.await
+		.unwrap();
+	let mut saved: Value = sqlx::query_scalar("SELECT context FROM task_executions WHERE id = $1")
+		.bind(p.admission)
+		.fetch_one(receiver)
+		.await
+		.unwrap();
+	snapshot(&mut saved["binding_snapshot"]);
+	sqlx::query("UPDATE task_executions SET context = $2 WHERE id = $1")
+		.bind(p.admission)
+		.bind(saved)
+		.execute(receiver)
+		.await
+		.unwrap();
+}
+
+/// A Remote Run admitted before the built-in Memory changed under its version goes on after
+/// the Home has to inspect the receiver again: from the Home's describe to the worker's lease,
+/// both Nodes compare its own canonical bytes. Altered bytes are refused (#2135, ADR 0202).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_remote_run_of_an_earlier_release_continues_after_the_home_inspects_again(
+	#[future(awt)] scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	repin_builtin_memory(&p, |config| {
+		config["context_source"]["query"] = json!("task-inputs@1");
+	})
+	.await;
+	let (status, body) = describe_from_receiver(&p).await;
+	assert_eq!(status, 200, "{body}");
+	p.step().await;
+	let run = p.run().await;
+	assert_eq!(run.phase().as_str(), "THINKING", "{:?}", run.causes);
+	p.step().await;
+	let run = p.run().await;
+	assert_eq!(run.control.as_str(), "ACTIVE", "{:?}", run.causes);
+	let answered = p.requests.lock().await.len();
+	assert_ne!(answered, 0, "the retained Run reaches inference");
+
+	repin_builtin_memory(&p, |config| {
+		config["context_source"]["query"] = json!("task-inputs@1");
+		config["policy"]["bounds"]["max_units"] = json!(63);
+	})
+	.await;
+	let (status, body) = describe_from_receiver(&p).await;
+	assert_eq!(status, 403, "{body}");
+	step_until_paused(&p).await;
+	assert_eq!(p.requests.lock().await.len(), answered);
+	p.close().await;
+}
+
 impl Pair {
 	/// The receiver's Run is paused on its only call, `task_delegate`, because
 	/// the Home's Federation Tool Request lacks it, so the Home's people are
