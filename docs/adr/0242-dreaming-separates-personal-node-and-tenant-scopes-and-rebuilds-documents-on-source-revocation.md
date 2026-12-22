@@ -105,3 +105,18 @@ Before Stage 4 Hindsight removal, verify both benchmark metrics (extraction accu
 
 - Deleting or revoking one source/grant temporarily hides only the small `Memory Topic` documents referencing it while parallel topic rebuilds run; keeping topics small (500–2,000 tokens) and tracking index provenance per entry minimizes blast radius without reviving Hindsight's unit graph.
 - Flattened `(source_id, source_revision, grant_id?)` inheritance closes secondary re-learning leaks while preserving independent sharing grants and unrelated topics.
+
+## Revised 2026-12-22
+
+Aligned Dreaming Phase 1 extraction and Phase 2 synthesis/indexing with the 2026-12-22 revision of [ADR 0241](0241-built-in-memory-uses-versioned-markdown-documents-in-postgresql-navigated-without-rag.md) and [ADR 0245](0245-provider-responses-are-the-only-context-and-output-limits.md):
+
+- **Phase 1 slug, title, and one-line summary extraction with bounded scope hints**:
+  - Phase 1 extraction emits a normalized `topic_slug` (lowercase ASCII/Unicode slug, max 48 characters), `title`, and `summary` (one-line summary, max 120 bytes) alongside facts, keeping Phase 2 deterministic with no additional synthesis model call while generating readable `topics/<slug>.md` paths and `INDEX.md` descriptions.
+  - Phase 1 receives a bounded hint list of up to **200 existing `(slug, title)` pairs** from the target scope's current `INDEX.md` to reduce slug fragmentation across Runs. Matching a hint slug acts strictly as a grouping key and **never mixes or inherits provenance** from unrelated episodes or sources.
+- **Priority-ranked `INDEX.md` generation and summary selection**:
+  - Phase 2 orders `INDEX.md` entries deterministically by **host-confirmed `Verified` first → `KnowledgeMaturity` (`Convention` > `Pattern` > `Episode`) → `independent_evidence` descending → `updated_at` descending → `virtual_path` ascending** (replacing alphabetical `(title, path)` sorting so confirmed rules and higher-evidence or fresher topics survive truncation).
+  - For each topic's one-line index summary, Phase 2 selects the latest active `Verified` amendment wording (prefixed with `[Verified]`) when present, and otherwise the latest episode's `summary` (capped at 120 bytes).
+  - Retire overflow index pages (`indexes/1.md`, `[More]` links) and `index-notes/` rotation for directly edited indexes (since `INDEX.md` is no longer directly editable via `memory_amend` under ADR 0241).
+- **In-place Part 1 topic splitting without path redirects**:
+  - When a `Memory Topic` exceeds its **16 KiB** per-part byte ceiling, Phase 2 keeps **Part 1 at the canonical path (`topics/<slug>.md`)** and writes overflow parts to sibling paths (`topics/<slug>-part2.md`, `topics/<slug>-part3.md`, ...) linked sequentially from the end of each preceding part.
+  - Retire `parts/<hash>-N.md` relocation and path-redirect/cycle resolution; any `memory_read` targeting `topics/<slug>.md` always resolves directly to Part 1.
