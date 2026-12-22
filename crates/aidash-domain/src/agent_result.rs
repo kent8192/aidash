@@ -16,7 +16,9 @@ mod transport;
 mod untyped;
 
 pub use explanation::{AgentCode, Explain, Explanation, Means, Quote, QuoteAuthor, SameCall};
-pub use recorded::{Recorded, add_notice, restate};
+pub use recorded::{
+	Recorded, add_notice, is_error, payload, payload_mut, replace_content, restate,
+};
 pub use statement::{
 	ActionName, Detail, FieldName, PathDetail, Statement, StaticText, ToolName, check_template,
 };
@@ -193,6 +195,14 @@ impl AgentReply {
 	pub fn noting(mut self, notice: Statement) -> Self {
 		self.notice = Some(notice);
 		self
+	}
+
+	/// The form the journal row, the event and the model message hold. A NUL cannot be kept
+	/// in `jsonb` (#1373).
+	pub fn stored(&self) -> Result<Value, serde_json::Error> {
+		let mut envelope = serde_json::to_value(self)?;
+		crate::provider::strip_nul(&mut envelope);
+		Ok(envelope)
 	}
 
 	pub fn result(&self) -> &AgentResult {

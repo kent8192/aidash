@@ -24,9 +24,11 @@ use crate::{
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::{
 	ControlSource,
+	agent_result::{AgentReply, AgentResult, Recorded},
 	context::recovery::Failure as ContextFailure,
 	run_state::{ContextRetryIntervention, ContextRetryResolver},
 	settlement::SettlementRecord,
+	tool::AdmissionPause,
 };
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::OnConflict;
@@ -6656,8 +6658,11 @@ impl Store {
 				"worker lease lost while recording tool refusal".into(),
 			));
 		}
-		let refused = json!({"error":{"kind":"authority_refused","message":refusal.to_string()}});
-		let sibling = json!({"error":{"kind":"batch_admission_paused"}});
+		let stored = |pause: AdmissionPause<'_>| {
+			AgentReply::new(AgentResult::rejected(&pause), std::time::Duration::ZERO).stored()
+		};
+		let refused = stored(AdmissionPause::Refused(refusal))?;
+		let sibling = stored(AdmissionPause::Sibling)?;
 		for &key in undispatched {
 			let result = if key == refused_key {
 				&refused
@@ -6731,7 +6736,9 @@ impl Store {
 				"worker lease lost while recording tool result".into(),
 			));
 		}
-		let journal_query = result["contract"] == "aidash.journal.query/1";
+		let journal_query = Recorded::read(result)
+			.and_then(Recorded::data)
+			.is_some_and(|data| data["contract"] == "aidash.journal.query/1");
 		if InvocationRecord::complete(tx.as_mut(), run.id, key, result, agent_refusal).await? {
 			event_records::append_run(
 				tx.as_mut(),

@@ -691,8 +691,10 @@ pub(super) fn record_completion_tool(
 		&& let Some(destination) = call.arguments["destination"].as_str()
 		&& let Some(error) = output.get("error").filter(|error| !error.is_null())
 	{
-		let message = error
+		// A typed error keeps the words it was refused with in its quotes.
+		let message = error["quotes"][0]["text"]
 			.as_str()
+			.or_else(|| error.as_str())
 			.or_else(|| error["message"].as_str())
 			.unwrap_or("Drive publication failed");
 		let code = error["code"]

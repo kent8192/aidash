@@ -45,13 +45,22 @@ enum Input {
 	Wait(WaitingState),
 }
 
+/// What the journal row of an MCP round holds: the transport's round, or a result Aidash typed
+/// itself, its refusal of a send or a person's reconciliation answer.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub(super) enum StoredRound {
+	Transport(ToolRound),
+	Typed { typed_result: Value },
+}
+
 impl Executor<'_> {
 	pub(super) async fn mcp_call(
 		&self,
 		run: &mut Run,
 		token: Uuid,
 		mut call: Call<'_>,
-	) -> Result<Option<Value>> {
+	) -> Result<Option<Outcome>> {
 		let store = self.environment.store();
 		let mut checkpoint = run
 			.state
@@ -131,7 +140,7 @@ impl Executor<'_> {
 						}
 						Err(error) => {
 							return self
-								.mcp_error(run, token, &checkpoint, error)
+								.mcp_error(run, token, &checkpoint, call.tool.replay_safe(), error)
 								.await
 								.map(Some);
 						}
@@ -144,7 +153,13 @@ impl Executor<'_> {
 					&& let Err(error) = checkpoint.continue_call(self.environment.mcp_limits())
 				{
 					return self
-						.mcp_error(run, token, &checkpoint, error.into())
+						.mcp_error(
+							run,
+							token,
+							&checkpoint,
+							call.tool.replay_safe(),
+							error.into(),
+						)
 						.await
 						.map(Some);
 				}
@@ -207,7 +222,7 @@ impl Executor<'_> {
 				let raw = invocation
 					.result
 					.ok_or_else(|| Error::Conflict("MCP round has no saved result".into()))?;
-				serde_json::from_value::<ToolRound>(raw)?
+				serde_json::from_value::<StoredRound>(raw)?
 			} else {
 				let (sender, mut inputs) = mpsc::channel(1);
 				let state = run.clone();
@@ -254,13 +269,19 @@ impl Executor<'_> {
 					index: run.state.tool()?.cursor,
 					replay_safe: tool.replay_safe(),
 				};
-				let result = match Self::tool_step_result(run, &round_key, delivered, result) {
+				let result = match Self::tool_step_result(
+					run,
+					&round_key,
+					delivered,
+					Phase::Dispatch,
+					result,
+				) {
 					Ok(Ok(result)) => {
 						if matches!(&result, ToolRound::Complete(_)) {
 							self.checkpoint_connection_success(run, token, &call.call.name)
 								.await?;
 						}
-						result
+						StoredRound::Transport(result)
 					}
 					Err(Error::Connection(cause)) => {
 						self.checkpoint_connection_refusal(
@@ -277,7 +298,9 @@ impl Executor<'_> {
 						.await?;
 						return Err(Error::Connection(cause));
 					}
-					Ok(Err(message)) => ToolRound::Complete(json!({"error": message})),
+					Ok(Err(refused)) => StoredRound::Typed {
+						typed_result: boundary::sealed(refused, false, std::time::Duration::ZERO)?,
+					},
 					Err(Error::ToolNotDelivered {
 						message,
 						retry_after,
@@ -331,12 +354,23 @@ impl Executor<'_> {
 			match round {
 				// The immutable journal result and the caller's atomic tool event /
 				// cursor save consume this logical result once across worker loss.
-				ToolRound::Complete(value) => return Ok(Some(value)),
-				ToolRound::InputRequired(input) => {
+				StoredRound::Transport(ToolRound::Complete(value)) => {
+					return Ok(Some(Outcome::Receipt(value)));
+				}
+				StoredRound::Typed { typed_result } => {
+					return Outcome::stored(Some(typed_result)).map(Some);
+				}
+				StoredRound::Transport(ToolRound::InputRequired(input)) => {
 					checkpoint.sent = None;
 					if let Err(error) = checkpoint.accept(input) {
 						return self
-							.mcp_error(run, token, &checkpoint, error.into())
+							.mcp_error(
+								run,
+								token,
+								&checkpoint,
+								call.tool.replay_safe(),
+								error.into(),
+							)
 							.await
 							.map(Some);
 					}
@@ -352,8 +386,9 @@ impl Executor<'_> {
 		run: &Run,
 		_token: Uuid,
 		checkpoint: &CallCheckpoint,
+		replay_safe: bool,
 		error: Error,
-	) -> Result<Value> {
+	) -> Result<Outcome> {
 		let code = match error {
 			Error::Invalid(code) | Error::Domain(aidash_domain::Error::Invalid(code))
 				if code.starts_with("MCP_") =>
@@ -370,7 +405,13 @@ impl Executor<'_> {
 				json!({"run_id":run.id,"call":checkpoint.key,"code":code}),
 			)
 			.await?;
-		Ok(json!({"error":code}))
+		// The server answered an earlier send, so part of the call may have happened.
+		let error = CallError::McpInputFailed(code);
+		Ok(Outcome::Refused(if replay_safe {
+			AgentResult::failed(&error, true)
+		} else {
+			AgentResult::uncertain(&error)
+		}))
 	}
 
 	async fn mcp_live_input(
@@ -414,6 +455,7 @@ impl Executor<'_> {
 						run,
 						token,
 						&checkpoint,
+						call.tool.replay_safe(),
 						Error::Invalid("MCP_INPUT_DENIED".into()),
 					)
 					.await?;

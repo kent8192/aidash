@@ -18,6 +18,7 @@ use crate::{Error, Result};
 use aidash_application::ports::capabilities::execution_pod::{
 	ExecutionPodError, ExecutionPodErrorCode, ExecutionPodRuntime as _, FileManifestRequest,
 };
+use aidash_domain::agent_result::{AgentStatus, Recorded, payload};
 use aidash_domain::{
 	Run,
 	capabilities::Digest,
@@ -243,6 +244,7 @@ pub(super) fn observed_paths(run: &Run, output_dir: &str) -> std::collections::B
 			let ContextEvent::Tool { call, result, .. } = event else {
 				return None;
 			};
+			let result = payload(result);
 			if resolve_operation(run.context.binding_snapshot.as_deref(), &call.name) != "file_read"
 				|| result["read"]["source"] != "own_task_layer"
 			{
@@ -689,7 +691,11 @@ fn verify_participant_read_back(
 			continue;
 		};
 		let op = resolve_operation(snapshot, &call.name);
-		if invalidates_read(op.as_str(), &call.arguments, result, rel) {
+		// A rejected call changed nothing.
+		let rejected = Recorded::read(result)
+			.is_some_and(|recorded| recorded.status() == AgentStatus::Rejected);
+		let result = payload(result);
+		if !rejected && invalidates_read(op.as_str(), &call.arguments, result, rel) {
 			ranges.clear();
 			zero_byte_read = false;
 			read_count = 0;
@@ -836,6 +842,7 @@ fn invalidates_read(op: &str, arguments: &Value, result: &Value, rel: &str) -> b
 				.is_none_or(|p| p == rel)
 		}
 		"shell" | "shell_poll" | "code_interpreter" | "code_interpreter_poll" => {
+			// A command's own result can report that it was refused before it ran.
 			let pre_dispatch_refusal = result
 				.get("error")
 				.and_then(|e| e.get("code"))

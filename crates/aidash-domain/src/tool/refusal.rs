@@ -1,4 +1,6 @@
 //! Why a Run's authority refused a tool call (an Authority Pause), without protected content.
+use crate::agent_result::{Explain, Explanation, Quote, QuoteAuthor, SameCall};
+use crate::{agent_code, statement};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -41,9 +43,6 @@ pub enum RefusalCheck {
 	Unnamed,
 }
 
-/// Appended to every call error that the model must not answer by calling again.
-pub const DO_NOT_REPEAT: &str = "Do not repeat this call.";
-
 /// Which authority refused a call a person could have lifted (#763). A closed set the model is
 /// told about, so it names no action, subject or person.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
@@ -59,18 +58,26 @@ pub enum RefusalKind {
 	OtherNode,
 }
 
-impl RefusalKind {
-	/// The fixed call error a Declined Call hands the model. Every Run of every Tenant gets the
-	/// same words for the same kind, and none names an action or a person.
-	pub fn declined_sentence(self) -> String {
-		let refused = match self {
-			Self::Policy => "this Node's policy refused",
-			Self::CatalogApproval => "this Node's Catalog Approval refused",
-			Self::AgentConfiguration => "this Agent's configuration does not permit",
+/// What the model reads for a Declined Call. Every Run of every Tenant gets the same words for
+/// the same kind, and none names an action or a person.
+impl Explain for RefusalKind {
+	fn explain(&self) -> Explanation {
+		let message = match self {
+			Self::Policy => {
+				statement!("A person declined this call, which this Node's policy refused.")
+			}
+			Self::CatalogApproval => statement!(
+				"A person declined this call, which this Node's Catalog Approval refused."
+			),
+			Self::AgentConfiguration => statement!(
+				"A person declined this call, which this Agent's configuration does not permit."
+			),
 			// Another Node's authority, or a Federation tool list that either Node keeps.
-			Self::OtherNode => "a Node's authority or tool list refused",
+			Self::OtherNode => statement!(
+				"A person declined this call, which a Node's authority or tool list refused."
+			),
 		};
-		format!("A person declined this call, which {refused}. Find another way. {DO_NOT_REPEAT}")
+		Explanation::new(agent_code!("declined"), message, SameCall::FailsAgain)
 	}
 }
 
@@ -90,6 +97,32 @@ impl RefusalCheck {
 			// Declining a call nothing yet permitted is the people's answer to the ask (decision 10).
 			Self::FederationTools { .. } => Some(RefusalKind::OtherNode),
 			Self::RemoteAsk | Self::TenantDeletion | Self::RunAuthority | Self::Unnamed => None,
+		}
+	}
+}
+
+/// Why a call of a Tool Batch has a journal row although the Run paused during admission.
+pub enum AdmissionPause<'a> {
+	/// The call an authority check refused.
+	Refused(&'a AuthorityRefusal),
+	/// Another call of the batch, never sent.
+	Sibling,
+}
+
+impl Explain for AdmissionPause<'_> {
+	fn explain(&self) -> Explanation {
+		match self {
+			Self::Refused(refusal) => Explanation::new(
+				agent_code!("authority_refused"),
+				statement!("An authority check refused this call, which paused the Run."),
+				SameCall::FailsAgain,
+			)
+			.quoting(Quote::new(QuoteAuthor::Node, refusal.to_string())),
+			Self::Sibling => Explanation::new(
+				agent_code!("batch_admission_paused"),
+				statement!("The Run paused before this call of the batch was sent."),
+				SameCall::MaySucceed,
+			),
 		}
 	}
 }
@@ -340,22 +373,29 @@ mod tests {
 	#[rstest]
 	#[case(
 		RefusalKind::Policy,
-		"A person declined this call, which this Node's policy refused. Find another way. Do not repeat this call."
+		"A person declined this call, which this Node's policy refused."
 	)]
 	#[case(
 		RefusalKind::CatalogApproval,
-		"A person declined this call, which this Node's Catalog Approval refused. Find another way. Do not repeat this call."
+		"A person declined this call, which this Node's Catalog Approval refused."
 	)]
 	#[case(
 		RefusalKind::AgentConfiguration,
-		"A person declined this call, which this Agent's configuration does not permit. Find another way. Do not repeat this call."
+		"A person declined this call, which this Agent's configuration does not permit."
 	)]
 	#[case(
 		RefusalKind::OtherNode,
-		"A person declined this call, which a Node's authority or tool list refused. Find another way. Do not repeat this call."
+		"A person declined this call, which a Node's authority or tool list refused."
 	)]
-	fn each_kind_has_one_fixed_sentence(#[case] kind: RefusalKind, #[case] expected: &str) {
-		assert_eq!(kind.declined_sentence(), expected);
+	fn a_declined_call_states_its_kind_without_an_order(
+		#[case] kind: RefusalKind,
+		#[case] expected: &str,
+	) {
+		let explanation = kind.explain();
+
+		assert_eq!(explanation.message().as_str(), expected);
+		assert_eq!(explanation.code().as_str(), "declined");
+		assert_eq!(explanation.same_call(), SameCall::FailsAgain);
 	}
 
 	#[rstest]

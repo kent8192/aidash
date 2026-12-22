@@ -31,14 +31,13 @@ pub mod tacit;
 /// Only an available, successful Tool result can support a memory fact.
 pub fn citable_tool_result(result: &serde_json::Value) -> bool {
 	use crate::context::ContextEvent;
-	use serde_json::Value;
-	!result.is_null()
-		&& result.get("error").is_none_or(Value::is_null)
-		// MCP exposes failures as data, so the invocation itself can be completed.
-		&& result.get("is_error").and_then(Value::as_bool) != Some(true)
-		&& result.get("isError").and_then(Value::as_bool) != Some(true)
-		&& !ContextEvent::is_elided_result(result)
-		&& !ContextEvent::is_withheld_result(result)
+	crate::agent_result::Recorded::read(result)
+		.and_then(crate::agent_result::Recorded::data)
+		.is_some_and(|data| {
+			!data.is_null()
+				&& !ContextEvent::is_elided_result(data)
+				&& !ContextEvent::is_withheld_result(data)
+		})
 }
 
 /// Where built-in memory may be recalled across Runs.

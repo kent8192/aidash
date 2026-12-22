@@ -58,6 +58,44 @@ impl<'a> Recorded<'a> {
 	}
 }
 
+/// The value a reader of a tool's own fields looks at: the `data` of a stored success, and
+/// otherwise `value` itself, so that a stored error still shows its `error`.
+pub fn payload(value: &Value) -> &Value {
+	Recorded::read(value)
+		.and_then(Recorded::data)
+		.unwrap_or(value)
+}
+
+pub fn payload_mut(value: &mut Value) -> &mut Value {
+	if Recorded::read(value).and_then(Recorded::data).is_none() {
+		return value;
+	}
+	value
+		.get_mut("data")
+		.expect("Recorded::read found the data")
+}
+
+/// Whether a stored result is an error, which holds no `data`.
+pub fn is_error(value: &Value) -> bool {
+	Recorded::read(value).is_some_and(|recorded| recorded.data().is_none())
+}
+
+/// Stand a shorter `replacement` in for the content of a stored result, and say whether it
+/// did. A success keeps its status and holds the replacement in `data`. An error stays, so
+/// that the model still reads why.
+pub fn replace_content(result: &mut Value, replacement: impl FnOnce(&Value) -> Value) -> bool {
+	if is_error(result) {
+		return false;
+	}
+	let content = payload_mut(result);
+	let new = replacement(content);
+	if new.to_string().len() >= content.to_string().len() {
+		return false;
+	}
+	*content = new;
+	true
+}
+
 /// State again how a stored success stands: whether its call still waits, and for how long it
 /// did. An error stays what it is, and a value that is not an Agent result is left alone.
 pub fn restate(envelope: &mut Value, waiting: bool, waited: Duration) {

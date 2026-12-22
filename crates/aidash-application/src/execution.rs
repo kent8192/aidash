@@ -1,6 +1,7 @@
 //! Execution planning shared by HTTP-started and background-worker runs.
 use crate::{Error, Result};
 use aidash_domain::{
+	agent_result::Recorded,
 	context::{self, Context, ContextEvent},
 	entities::*,
 	model::ModelConfig,
@@ -149,7 +150,11 @@ pub fn message_read_range_for(
 	};
 	if contract.behavior.fitting != Some(ResultFitting::ThreadRecord)
 		|| call.arguments["kind"] != "message"
-		|| output["kind"] != "message"
+	{
+		return None;
+	}
+	let output = Recorded::read(output)?.data()?;
+	if output["kind"] != "message"
 		|| output["encoding"] != "json"
 		|| call.arguments["id"] != output["id"]
 	{

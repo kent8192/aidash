@@ -41,10 +41,6 @@ pub const SAMPLE_UNAPPROVED: &str = "sampling.request_unapproved";
 pub mod sampling;
 /// Approval records of Tenant tool calls share it too (ADR 0075).
 pub const TOOL_CALL: &str = "tool_call";
-/// What the model is told when it asks a question of a person who asked not
-/// to be asked (Approval Mode Don't ask).
-pub const DONT_ASK_HUMAN_REQUEST: &str =
-	"the person asked not to be asked; continue on your own judgment";
 /// What the system answers a model's question with once the person's Answer
 /// Deadline passed before anyone answered it.
 pub fn answer_deadline_response() -> Value {

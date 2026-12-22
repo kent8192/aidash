@@ -3615,6 +3615,10 @@ async fn participate_inner(
 				.await?;
 			if let JournalChange::Refused(reason) = &event.change {
 				review = send_refusal(reason);
+				// The proposal is already saved, unless a send hold kept it from being made.
+				if !held {
+					review[PART_COMMITTED] = json!(true);
+				}
 			}
 			if event.send_hold.is_some() {
 				notices.pop();
@@ -3758,7 +3762,8 @@ async fn participate_inner(
 					),
 				)
 				.await?;
-				let result = json!({"status":"refused","code":"circular_wait","reason":notice});
+				let result = json!({"status":"refused","code":"circular_wait","reason":notice,
+					PART_COMMITTED:true});
 				SubnodeOperationReceipt::save(
 					&mut **access.tx,
 					&access.identity.tenant,
@@ -3935,7 +3940,8 @@ async fn participate_inner(
 				),
 			)
 			.await?;
-			output = json!({"status":"refused","code":"circular_wait","reason":notice});
+			output = json!({"status":"refused","code":"circular_wait","reason":notice,
+				PART_COMMITTED:true});
 		}
 		SubnodeOperationReceipt::save(
 			&mut **access.tx,

@@ -233,9 +233,17 @@ impl Executor<'_> {
 		let resumed = waited.is_some();
 		let output = match waited {
 			Some(output) => output,
-			None if journaled.status == "COMPLETED" => journaled
-				.result
-				.ok_or_else(|| Error::Conflict("completed invocation has no result".into()))?,
+			// The receipt of a stored success; a stored error is read as it is.
+			None if journaled.status == "COMPLETED" => {
+				let stored = Outcome::stored(journaled.result.clone())?;
+				match (stored.data(), &stored) {
+					(Some(data), _) => data.clone(),
+					(None, Outcome::Stored(envelope)) => envelope.clone(),
+					(None, Outcome::Receipt(_) | Outcome::Refused(_)) => {
+						return Err(Error::Conflict("completed invocation has no result".into()));
+					}
+				}
+			}
 			None => timings::tool(tool.invoke(run, call.arguments.clone(), &key)).await?,
 		};
 		let framework = if resumed {
@@ -293,11 +301,15 @@ impl Executor<'_> {
 				.wait_for_operation(run, token, id, BoundedWaitSeconds::clamped(300))
 				.await;
 		}
-		let output = if journaled.status == "COMPLETED" {
-			output
-		} else {
-			store.invocation_finish(run, token, &key, &output).await?
-		};
+		if journaled.status != "COMPLETED" {
+			let envelope = Outcome::Receipt(output.clone()).envelope(
+				tool.as_ref(),
+				contract.replay_safe(),
+				false,
+				std::time::Duration::ZERO,
+			)?;
+			store.invocation_finish(run, token, &key, &envelope).await?;
+		}
 		if let Some(problem) = problem(&output, last) {
 			return Err(Error::Invalid(problem));
 		}

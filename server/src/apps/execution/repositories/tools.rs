@@ -26,6 +26,7 @@ fn observed_media_type(run: &aidash_domain::Run, id: &str) -> Option<String> {
 		let aidash_domain::context::ContextEvent::Tool { call, result, .. } = &entry.event else {
 			return None;
 		};
+		let result = aidash_domain::agent_result::payload(result);
 		if aidash_domain::tool::thread_tools::is(&call.name, "thread_read")
 			&& result["metadata"]["id"].as_str() == Some(id)
 		{

@@ -356,7 +356,14 @@ impl Bench {
 			Invocation {
 				name: "file_read".into(),
 				status,
-				result,
+				// A journaled success is stored as an Agent result.
+				result: result.map(|value| {
+					if aidash_domain::agent_result::Recorded::read(&value).is_some() {
+						value
+					} else {
+						json!({"status":"done","data":value})
+					}
+				}),
 				replay_safe: true,
 				delivery_failures: 0,
 				delivery_pending: false,
@@ -508,7 +515,10 @@ fn adopted(run: &Run) -> Vec<(String, Value)> {
 	run.context
 		.events()
 		.filter_map(|event| match event {
-			ContextEvent::Tool { call, result, .. } => Some((call.id.clone(), result.clone())),
+			ContextEvent::Tool { call, result, .. } => Some((
+				call.id.clone(),
+				aidash_domain::agent_result::payload(result).clone(),
+			)),
 			_ => None,
 		})
 		.collect()
@@ -702,11 +712,18 @@ impl ExecutionStore for Bench {
 			let entry = journal.get_mut(key).unwrap();
 			if entry.status == "STARTED" {
 				entry.status = "REFUSED";
-				entry.result = Some(if key == refused_key {
-					json!({"error":{"kind":"authority_refused","message":refusal.to_string()}})
+				let pause = if key == refused_key {
+					aidash_domain::tool::AdmissionPause::Refused(refusal)
 				} else {
-					json!({"error":{"kind":"batch_admission_paused"}})
-				});
+					aidash_domain::tool::AdmissionPause::Sibling
+				};
+				entry.result = Some(
+					aidash_domain::agent_result::AgentReply::new(
+						aidash_domain::agent_result::AgentResult::rejected(&pause),
+						std::time::Duration::ZERO,
+					)
+					.stored()?,
+				);
 			}
 		}
 		Ok(())
@@ -2059,14 +2076,10 @@ async fn an_unclassified_refusal_reaches_the_model_and_the_run_goes_on() {
 	// Act
 	advance(&bench, &mut run).await.unwrap();
 	// Assert
-	let results = adopted(&run);
-	let message = results[0].1["error"].as_str().unwrap();
-	assert!(
-		message.contains("An internal check refused this call"),
-		"{message}"
-	);
-	assert!(message.contains("Do not repeat this call"), "{message}");
-	assert!(!message.contains("partly happened"), "{message}");
+	let result = &adopted(&run)[0].1;
+	assert_eq!(result["status"], "rejected", "{result}");
+	assert_eq!(result["error"]["code"], "refused_internally", "{result}");
+	assert_eq!(result["error"]["same_call"], "fails_again", "{result}");
 	assert_eq!(bench.status(&key(&run, 0)).0, "COMPLETED");
 }
 
@@ -2075,8 +2088,8 @@ async fn an_unclassified_refusal_of_an_unsafe_tool_says_it_may_have_partly_happe
 	let lab = Lab::new(|_, _| async { Err(Error::Unauthorized) }.boxed());
 	let (bench, mut run) = bench(&lab, &["unsafe_test"], 1, None);
 	advance(&bench, &mut run).await.unwrap();
-	let message = adopted(&run)[0].1["error"].as_str().unwrap().to_owned();
-	assert!(message.contains("may have partly happened"), "{message}");
+	let result = &adopted(&run)[0].1;
+	assert_eq!(result["status"], "uncertain", "{result}");
 	assert_eq!(bench.status(&key(&run, 0)).0, "COMPLETED");
 }
 
@@ -2097,8 +2110,10 @@ async fn not_found_is_a_call_error_even_after_a_swallowed_denial() {
 	// Act
 	advance(&bench, &mut run).await.unwrap();
 	// Assert
-	let message = adopted(&run)[0].1["error"].as_str().unwrap().to_owned();
-	assert!(message.starts_with("file unavailable. "), "{message}");
+	let result = &adopted(&run)[0].1;
+	assert_eq!(result["status"], "rejected", "{result}");
+	assert_eq!(result["error"]["code"], "not_found", "{result}");
+	assert_eq!(result["error"]["quotes"][0]["text"], "file unavailable");
 	assert_eq!(bench.status(&key(&run, 0)).0, "COMPLETED");
 }
 
@@ -2107,11 +2122,10 @@ async fn not_found_from_an_unsafe_tool_says_it_may_have_partly_happened() {
 	let lab = Lab::new(|_, _| async { Err(Error::NotFound("preview unavailable".into())) }.boxed());
 	let (bench, mut run) = bench(&lab, &["unsafe_test"], 1, None);
 	advance(&bench, &mut run).await.unwrap();
-	let message = adopted(&run)[0].1["error"].as_str().unwrap().to_owned();
-	assert_eq!(
-		message,
-		"preview unavailable. The call may have partly happened. Do not repeat this call."
-	);
+	let result = &adopted(&run)[0].1;
+	assert_eq!(result["status"], "uncertain", "{result}");
+	assert_eq!(result["error"]["code"], "not_found", "{result}");
+	assert_eq!(result["error"]["quotes"][0]["text"], "preview unavailable");
 }
 
 /// The fields of every event logged since `capture_logs` first ran. The subscriber is global
@@ -2314,12 +2328,7 @@ async fn batched_calls_do_not_see_each_others_notes() {
 	advance(&bench, &mut run).await.unwrap();
 	// Assert: call 1 saw no note, so it is an unclassified Rejected Call, not a pause.
 	let results = adopted(&run);
-	assert!(
-		results[1].1["error"]
-			.as_str()
-			.unwrap()
-			.contains("An internal check refused this call")
-	);
+	assert_eq!(results[1].1["error"]["code"], "refused_internally");
 }
 
 #[tokio::test]
@@ -2334,12 +2343,7 @@ async fn a_refused_admission_is_a_call_error_and_the_batch_goes_on() {
 	);
 	advance(&bench, &mut run).await.unwrap();
 	let results = adopted(&run);
-	assert!(
-		results[0].1["error"]
-			.as_str()
-			.unwrap()
-			.contains("An internal check refused this call.")
-	);
+	assert_eq!(results[0].1["error"]["code"], "refused_internally");
 	assert_eq!(results[1], expected(&[(1, read("p1"))])[0]);
 	assert_eq!(lab.attempts.lock().unwrap().len(), 1);
 }
@@ -2380,7 +2384,7 @@ async fn a_noted_admission_refusal_stays_declinable_after_a_resume() {
 
 	declined(&mut run, 1);
 	advance(&bench, &mut run).await.unwrap();
-	let denial = json!({"error": sentence()});
+	let denial = declined_result();
 	assert_eq!(adopted(&run), expected(&[(0, denial.clone()), (1, denial)]));
 	assert!(lab.attempts.lock().unwrap().is_empty());
 }
@@ -2464,8 +2468,16 @@ fn declined(run: &mut Run, index: usize) {
 			kind: aidash_domain::tool::RefusalKind::Policy,
 		});
 }
-fn sentence() -> String {
-	aidash_domain::tool::RefusalKind::Policy.declined_sentence()
+/// What the Run stores for a Declined Call.
+fn declined_result() -> Value {
+	aidash_domain::agent_result::AgentReply::new(
+		aidash_domain::agent_result::AgentResult::rejected(
+			&aidash_domain::tool::RefusalKind::Policy,
+		),
+		std::time::Duration::ZERO,
+	)
+	.stored()
+	.unwrap()
 }
 fn pause_of(result: Result<()>) -> aidash_domain::tool::AuthorityRefusal {
 	let Err(Error::AuthorityRefused(refusal)) = result else {
@@ -2526,10 +2538,7 @@ async fn a_declined_gate_refusal_reaches_the_model_without_the_gate_or_the_tool(
 	bench.refuse("call-0");
 	declined(&mut run, 0);
 	advance(&bench, &mut run).await.unwrap();
-	assert_eq!(
-		adopted(&run),
-		expected(&[(0, json!({"error": sentence()}))])
-	);
+	assert_eq!(adopted(&run), expected(&[(0, declined_result())]));
 	// The decision is read before the gate, so the gate never refuses it again.
 	assert!(bench.consulted().is_empty());
 	assert!(lab.events("invoke").is_empty());
@@ -2546,17 +2555,10 @@ async fn a_declined_refused_call_is_answered_without_running_again() {
 	assert_eq!(bench.status(&key(&run, 0)).0, "REFUSED");
 	assert_eq!(refusal.call.as_ref().unwrap().key, key(&run, 0));
 	// The store moves the row to COMPLETED with the sentence and keeps the decision.
-	bench.seed(
-		&key(&run, 0),
-		"COMPLETED",
-		Some(json!({"error": sentence()})),
-	);
+	bench.seed(&key(&run, 0), "COMPLETED", Some(declined_result()));
 	declined(&mut run, 0);
 	advance(&bench, &mut run).await.unwrap();
-	assert_eq!(
-		adopted(&run),
-		expected(&[(0, json!({"error": sentence()}))])
-	);
+	assert_eq!(adopted(&run), expected(&[(0, declined_result())]));
 	assert_eq!(lab.events("invoke").len(), 1);
 	assert_eq!(progress(&run), (1, None));
 }
@@ -2599,7 +2601,7 @@ async fn a_fresh_batch_shrinks_at_a_declined_call_and_the_sequential_path_answer
 	advance(&bench, &mut run).await.unwrap();
 	assert_eq!(
 		adopted(&run),
-		expected(&[(0, read("p0")), (1, json!({"error": sentence()}))])
+		expected(&[(0, read("p0")), (1, declined_result())])
 	);
 	assert!(!bench.consulted().contains(&"call-1".to_owned()));
 	assert!(run.recovery.declined_calls.is_empty());
@@ -2611,7 +2613,7 @@ async fn a_resumed_batch_answers_a_declined_call_through_its_stored_result() {
 	let names = ["file_read", "file_read", "file_read"];
 	let (bench, mut run) = bench(&lab, &names, 3, Some(ToolSlots::new(3)));
 	run.state.tool_mut().unwrap().batch_end = Some(3);
-	let stored = json!({"error": sentence()});
+	let stored = declined_result();
 	bench.seed(&key(&run, 0), "STARTED", None);
 	bench.seed(&key(&run, 1), "COMPLETED", Some(stored.clone()));
 	bench.seed(&key(&run, 2), "STARTED", None);
@@ -2642,10 +2644,7 @@ async fn declining_one_of_two_refused_calls_leaves_the_run_paused_on_the_other()
 	assert_eq!(first.call.as_ref().unwrap().index, 0);
 	declined(&mut run, 0);
 	advance(&bench, &mut run).await.unwrap();
-	assert_eq!(
-		adopted(&run),
-		expected(&[(0, json!({"error": sentence()}))])
-	);
+	assert_eq!(adopted(&run), expected(&[(0, declined_result())]));
 	let second = pause_of(advance(&bench, &mut run).await);
 	assert_eq!(second.call.as_ref().unwrap().index, 1);
 	assert_eq!(second.call.unwrap().key, key(&run, 1));
@@ -2672,10 +2671,7 @@ async fn a_newer_message_does_not_swallow_the_answer_to_a_declined_call() {
 	// Yet the next request holds the declined calls with their sentences, and no other call.
 	assert_eq!(
 		adopted(&run),
-		expected(&[
-			(0, json!({"error": sentence()})),
-			(2, json!({"error": sentence()}))
-		])
+		expected(&[(0, declined_result()), (2, declined_result())])
 	);
 	assert!(run.recovery.declined_calls.is_empty());
 }

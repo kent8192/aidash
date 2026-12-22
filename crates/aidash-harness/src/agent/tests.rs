@@ -2177,6 +2177,15 @@ fn fixture() -> Fixture {
 	Fixture { backend, run }
 }
 
+/// The words a stored error quotes, or else its own sentence.
+fn error_words(result: &Value) -> Option<String> {
+	let error = result.get("error")?;
+	error["quotes"][0]["text"]
+		.as_str()
+		.or_else(|| error["message"].as_str())
+		.map(str::to_owned)
+}
+
 #[rstest]
 fn task_model_effort_reaches_the_provider_configuration(mut fixture: Fixture) {
 	use aidash_domain::model::ReasoningEffort;
@@ -2255,10 +2264,13 @@ async fn a_typed_refusal_before_the_effect_ends_the_call_and_not_the_run(
 	)
 	.await
 	.unwrap();
+	let boundary::Outcome::Refused(result) = result else {
+		panic!("expected a refusal");
+	};
+	let result = serde_json::to_value(result).unwrap();
+	assert_eq!(result["status"], "rejected", "{result}");
 	assert!(
-		result["error"]
-			.as_str()
-			.is_some_and(|text| text.contains(reason)),
+		error_words(&result).is_some_and(|text| text.contains(reason)),
 		"{result}"
 	);
 }
@@ -6346,7 +6358,7 @@ fn original_tool_result(fixture: &Fixture, saved: &Run) -> Value {
 		panic!("expected tool result")
 	};
 	if !aidash_application::context::offload::is_marker(result) {
-		return result.clone();
+		return aidash_domain::agent_result::payload(result).clone();
 	}
 	let journal = fixture.backend.0.journal.lock().unwrap();
 	let original = journal
@@ -6356,7 +6368,7 @@ fn original_tool_result(fixture: &Fixture, saved: &Run) -> Value {
 	let ContextEvent::Tool { result, .. } = &original.1.event else {
 		panic!("expected journal tool result")
 	};
-	result.clone()
+	aidash_domain::agent_result::payload(result).clone()
 }
 
 #[rstest]
@@ -8034,7 +8046,7 @@ async fn early_read_refusals_reach_the_next_model_request(
 		wire.contains("An internal check refused this call."),
 		"{wire}"
 	);
-	assert!(wire.contains(DO_NOT_REPEAT), "{wire}");
+	assert!(wire.contains("fails_again"), "{wire}");
 }
 
 #[rstest]
@@ -8201,8 +8213,7 @@ async fn fitted_thread_read_routes_subnode_and_preserves_unrelated_refusal_witho
 	let (_, saved) = last_write(&fixture);
 	let refusal = original_tool_result(&fixture, &saved);
 	assert!(
-		refusal["error"]
-			.as_str()
+		error_words(&refusal)
 			.is_some_and(|msg| msg.contains("is not in the Thread this call reads")),
 		"{refusal}"
 	);
@@ -8319,7 +8330,7 @@ async fn journal_fitting_reports_a_missing_run_to_the_model(
 	assert_eq!(event, "execution.tool_recorded");
 	assert_eq!(saved.state.tool().unwrap().cursor, 1);
 	assert!(
-		matches!(saved.context.events().last(), Some(ContextEvent::Tool { call, result, .. }) if call == &request && result["error"].as_str().is_some_and(|message| message.contains("Check run_id")))
+		matches!(saved.context.events().last(), Some(ContextEvent::Tool { call, result, .. }) if call == &request && error_words(result).is_some_and(|message| message.contains("Check run_id")))
 	);
 }
 
@@ -9982,9 +9993,7 @@ async fn unparsed_arguments_are_a_rejected_call_and_the_next_call_runs(
 		.context
 		.events()
 		.find_map(|event| match event {
-			ContextEvent::Tool { call, result, .. } if call.id == "call-1" => {
-				result["error"].as_str().map(str::to_owned)
-			}
+			ContextEvent::Tool { call, result, .. } if call.id == "call-1" => error_words(result),
 			_ => None,
 		})
 		.expect("the model receives the argument error");
@@ -10045,7 +10054,7 @@ async fn a_nul_argument_is_a_rejected_call_and_the_task_continues(
 		.context
 		.events()
 		.find_map(|event| match event {
-			ContextEvent::Tool { result, .. } => result["error"].as_str().map(str::to_owned),
+			ContextEvent::Tool { result, .. } => error_words(result),
 			_ => None,
 		})
 		.expect("the model receives a tool-argument error");
@@ -10390,7 +10399,7 @@ async fn goal_propose_rejects_invalid_arguments_before_approval_and_recovers(
 		.context
 		.events()
 		.find_map(|event| match event {
-			ContextEvent::Tool { result, .. } => result["error"].as_str().map(str::to_owned),
+			ContextEvent::Tool { result, .. } => error_words(result),
 			_ => None,
 		})
 		.expect("model receives invalid-argument error");
@@ -10618,25 +10627,45 @@ async fn a_turn_end_after_the_last_member_ended_forgets_the_wait_and_completes(
 }
 
 #[rstest]
-fn only_trusted_consecutive_agent_refusals_cause_a_repeat_pause(mut fixture: Fixture) {
+fn only_consecutive_typed_rejections_cause_a_repeat_pause(mut fixture: Fixture) {
 	let run = &mut fixture.run;
 	let call = ToolCall {
 		id: "1".into(),
 		name: "file_read".into(),
 		arguments: json!({"offset":-1}),
 	};
-	let error = json!({"error":"offset must be positive"});
-	for trusted in [true, false, true] {
-		let mut output = error.clone();
-		assert!(observe_tool_result(run, &call, &mut output, trusted).is_none());
-		assert!(output.get("warning").is_none());
+	let result = |status: &str, code: &str| json!({"status":status,"error":{"code":code}});
+	let rejected = result("rejected", "invalid_arguments");
+	// A rejection for an unstated reason, a failure and a success each break the row.
+	for other in [
+		result("rejected", "untyped_error"),
+		result("failed", "invalid_arguments"),
+		json!({"status":"done","data":{"error":"offset must be positive"}}),
+	] {
+		let first = boundary::observe(run, &call, &rejected);
+		assert!(first.counted && first.observation.is_none());
+		let mut envelope = other;
+		let observed = boundary::observe(run, &call, &envelope);
+		observed.note(&mut envelope);
+		assert!(!observed.counted && envelope.get("notice").is_none());
 	}
-	let mut second = error.clone();
-	assert!(observe_tool_result(run, &call, &mut second, true).is_none());
-	assert!(second.get("warning").is_some());
+	let mut first = rejected.clone();
+	boundary::observe(run, &call, &first).note(&mut first);
+	assert!(first.get("notice").is_none());
+	let mut second = rejected.clone();
+	let observed = boundary::observe(run, &call, &second);
+	observed.note(&mut second);
+	assert!(observed.observation.is_none());
+	assert!(
+		second["notice"]
+			.as_str()
+			.is_some_and(|notice| notice.contains("pause this Run")),
+		"{second}"
+	);
 	assert_eq!(run.control, RunControl::Active);
-	let observation = observe_tool_result(run, &call, &mut error.clone(), true)
-		.expect("third refusal emits RepeatRefusalLimit observation");
+	let observation = boundary::observe(run, &call, &rejected)
+		.observation
+		.expect("third rejection emits a RepeatRefusalLimit observation");
 	assert_eq!(
 		run.control,
 		RunControl::Active,

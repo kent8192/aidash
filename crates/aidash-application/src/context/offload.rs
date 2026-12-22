@@ -4,6 +4,7 @@
 //! `OffloadBatch::ranges` is the stable hand-off for Journal Query and memory
 //! extraction; callers may pass it to their post-offload hook after persistence.
 
+use aidash_domain::agent_result::replace_content;
 pub use aidash_domain::context::offload::{
 	MARKER_READ, grouped_marker, headless_marker, is_grouped_marker, is_marker, marker,
 };
@@ -258,15 +259,16 @@ fn replace_at(
 	{
 		return false;
 	}
-	let replacement = if compact_results {
-		aidash_domain::projection::tool_results::compact_marker(entry.seq, &call.name, result)
-	} else {
-		marker(entry.seq, result)
-	};
-	if replacement.to_string().len() >= result.to_string().len() {
+	let replaced = replace_content(result, |data| {
+		if compact_results {
+			aidash_domain::projection::tool_results::compact_marker(entry.seq, &call.name, data)
+		} else {
+			marker(entry.seq, data)
+		}
+	});
+	if !replaced {
 		return false;
 	}
-	*result = replacement;
 	context.offloaded.get_or_insert_default();
 	batch.ranges.push(JournalRange {
 		from_seq: entry.seq,

@@ -53,6 +53,7 @@ pub fn grouped_marker(seq: u64) -> Value {
 
 /// Whether `value` is a valid offloaded-result marker (with preview, headless, or grouped).
 pub fn is_marker(value: &Value) -> bool {
+	let value = crate::agent_result::payload(value);
 	let Some(fields) = value.as_object() else {
 		return false;
 	};

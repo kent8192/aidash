@@ -1,5 +1,6 @@
 //! Context recovery plans and validates the Summary Stage.
 use crate::{Error, Result};
+use aidash_domain::agent_result::{is_error, payload, replace_content};
 use aidash_domain::context::{
 	Context, ContextEvent, HistoryEntry, RequestBudget,
 	policy::Effective,
@@ -354,8 +355,11 @@ pub fn offload_largest_absorbed(absorbed: &mut [HistoryEntry], min_bytes: usize)
 		.enumerate()
 		.filter_map(|(index, entry)| match &entry.event {
 			ContextEvent::Tool { result, .. } if !offload::is_marker(result) => {
-				let size = result.to_string().len();
-				(size > min_bytes && offload::marker(entry.seq, result).to_string().len() < size)
+				let data = payload(result);
+				let size = data.to_string().len();
+				(!is_error(result)
+					&& size > min_bytes
+					&& offload::marker(entry.seq, data).to_string().len() < size)
 					.then_some((size, index))
 			}
 			_ => None,
@@ -366,7 +370,7 @@ pub fn offload_largest_absorbed(absorbed: &mut [HistoryEntry], min_bytes: usize)
 	};
 	let entry = &mut absorbed[index];
 	if let ContextEvent::Tool { result, .. } = &mut entry.event {
-		*result = offload::marker(entry.seq, result);
+		return replace_content(result, |data| offload::marker(entry.seq, data));
 	}
 	true
 }

@@ -179,6 +179,7 @@ pub(super) fn release_loads(ctx: &Context) -> Vec<(context::source::CandidateIde
 			ContextEvent::Tool { call, result, .. } if call.name == "skill_load" => (call, result),
 			_ => continue,
 		};
+		let result = aidash_domain::agent_result::payload(result);
 		let mut candidates = ctx
 			.source_contributions
 			.iter()

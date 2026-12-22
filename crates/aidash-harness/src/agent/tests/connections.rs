@@ -121,8 +121,8 @@ async fn connection_refusal_stays_a_tool_result_without_an_automatic_wait(
 	let Some(ContextEvent::Tool { result, .. }) = fixture.run.context.events().last() else {
 		panic!("tool result")
 	};
-	assert_eq!(result["error"], "connection_required");
-	assert_eq!(result.get("hint").is_some(), hint);
+	assert_eq!(result["error"]["code"], "connection_required", "{result}");
+	assert_eq!(result["error"].get("available").is_some(), hint, "{result}");
 }
 
 #[rstest]
@@ -157,7 +157,7 @@ async fn connection_deadline_answers_false_and_retains_the_original_refusal(mut 
 	advance_sources(&mut fixture).await.unwrap();
 	assert_eq!(tool.invocations(), 1);
 	assert!(
-		matches!(fixture.run.context.events().last(),Some(ContextEvent::Tool {result,..}) if result["error"] == "connection_required")
+		matches!(fixture.run.context.events().last(),Some(ContextEvent::Tool {result,..}) if result["error"]["code"] == "connection_required")
 	);
 }
 
@@ -430,7 +430,7 @@ async fn a_rendered_invalid_error_does_not_clear_a_connection_refusal(
 	);
 	assert!(aidash_application::connection_wait::failure_need(&fixture.run).is_some());
 	assert!(
-		matches!(fixture.run.context.events().last(),Some(ContextEvent::Tool {result,..}) if result["error"] == "ordinary validation error")
+		matches!(fixture.run.context.events().last(),Some(ContextEvent::Tool {result,..}) if error_words(result).as_deref() == Some("ordinary validation error"))
 	);
 }
 
