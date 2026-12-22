@@ -195,7 +195,7 @@ async fn upstream(State(state): State<Arc<ProviderState>>, request: Request) -> 
 	}
 	Json(match path.as_str() {
 		"/api/v1/models/author/model/endpoints" => json!({"data":{"architecture":{"input_modalities":["text","image"]},"endpoints":[{"tag":"vendor/route","context_length":131072}]}}),
-		"/api/v1/models/openai/gpt-6.1-terra/endpoints" => json!({"data":{"architecture":{"input_modalities":["text","audio"]},"endpoints":[{"tag":"vendor/route","context_length":131072}]}}),
+		"/api/v1/models/openai/gpt-6.1-terra/endpoints" => json!({"data":{"architecture":{"input_modalities":["text","image","audio"]},"endpoints":[{"tag":"vendor/route","context_length":131072}]}}),
 		"/api/v1/models/user" => json!({"data":[
 			{"id":"author/model","supported_parameters":["structured_outputs"]},
 			{"id":"other/private-model","supported_parameters":[]}
