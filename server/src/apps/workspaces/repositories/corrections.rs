@@ -181,6 +181,70 @@ async fn require_visible_producer(
 	}
 }
 
+/// Each named ID must stand for a file the caller can read now. The request may
+/// name an ID without the version it was published as, so the check of the named
+/// versions does not cover it.
+async fn require_readable(
+	access: &mut Access,
+	thread: Uuid,
+	named: &[DeliverableId],
+) -> Result<()> {
+	if named.is_empty() {
+		return Ok(());
+	}
+	let tenant = access.identity.tenant.clone();
+	let root = lineage::owning_root_task_id_of_thread_in(&mut **access.tx, &tenant, thread)
+		.await?
+		.ok_or_else(outside_the_result)?;
+	let graph = lineage::load_graph_in(&mut **access.tx, &tenant, root).await?;
+	for id in named {
+		let (mut placed, mut readable) = (false, false);
+		for binding in graph.bindings_for(*id) {
+			let read = match binding {
+				DeliverableBinding::DriveVersion {
+					drive_id,
+					version,
+					normalized_path,
+					..
+				} => {
+					let file = DriveVersionRef {
+						drive_id: *drive_id,
+						version: *version,
+						paths: vec![normalized_path.clone()],
+					};
+					crate::apps::drives::repository::correction_files_for_versions(
+						access,
+						&[file],
+						None,
+					)
+					.await
+					.map(|_| true)
+				}
+				DeliverableBinding::ThreadAttachment { thread_id, .. } => {
+					access.allowed(*thread_id, "thread.read").await
+				}
+				// The other places belong to the Task that made it, whose result
+				// the caller was already checked to read.
+				_ => continue,
+			};
+			placed = true;
+			match read {
+				Ok(true) => {
+					readable = true;
+					break;
+				}
+				Ok(false) => {}
+				Err(error) if error.is_forbidden() || matches!(error, Error::NotFound(_)) => {}
+				Err(error) => return Err(error),
+			}
+		}
+		if placed && !readable {
+			return Err(outside_the_result());
+		}
+	}
+	Ok(())
+}
+
 /// Check a new Correction Request before its Task is written. A closed Root is
 /// corrected only from a Thread of its own, so the closed one stays as it is.
 pub(crate) async fn admit(
@@ -217,7 +281,7 @@ pub(crate) async fn admit(
 		None,
 	)
 	.await?;
-	Ok(())
+	require_readable(access, corrected.thread, request.deliverable_ids()).await
 }
 
 async fn require_closed(access: &mut Access, thread: Uuid) -> Result<()> {

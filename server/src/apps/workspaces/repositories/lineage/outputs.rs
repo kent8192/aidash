@@ -116,6 +116,74 @@ impl Output {
 		})
 	}
 
+	/// The Deliverables of `attempt` that hold the same content of the same file
+	/// at another place. One is this output itself; several are published copies
+	/// that nothing tells apart.
+	///
+	/// A publication keeps the path below its destination, so the published path
+	/// ends with the whole path in the layer. The copy that adds the fewest
+	/// folders fits best, which keeps equal files of different folders apart.
+	fn same_file(&self, graph: &LineageGraph, attempt: AttemptId) -> BTreeSet<DeliverableId> {
+		let Some(digest) = self.digest.as_deref() else {
+			return BTreeSet::new();
+		};
+		let layer_file = |path: &str| {
+			let id = DeliverableId::of_output(attempt, &layer_locator(digest, path));
+			graph.produced().contains_key(&id).then_some(id)
+		};
+		// A Task Layer file has no binding of its own; its ID names its path.
+		let (path, commit) = match &self.place {
+			Place::TaskLayer { path } | Place::SpaceBase { path, .. } => {
+				if let Some(id) = layer_file(path) {
+					return BTreeSet::from([id]);
+				}
+				(path.as_str(), None)
+			}
+			Place::Drive {
+				drive_id,
+				version,
+				path,
+			} => {
+				let mut end = Some(path.as_str());
+				while let Some(candidate) = end {
+					if let Some(id) = layer_file(candidate) {
+						return BTreeSet::from([id]);
+					}
+					end = candidate.split_once('/').map(|(_, rest)| rest);
+				}
+				(path.as_str(), Some((*drive_id, *version)))
+			}
+			Place::Attachment { .. } | Place::Outside(_) => return BTreeSet::new(),
+		};
+		let mut fitting: BTreeMap<usize, BTreeSet<DeliverableId>> = BTreeMap::new();
+		for made in graph.produced_by(attempt) {
+			if made.digest().map(Sha256Digest::as_str) != Some(digest) {
+				continue;
+			}
+			let bindings = graph.bindings_for(made.id());
+			// Two paths of one commit are two files.
+			let added = bindings
+				.iter()
+				.map(|binding| match binding {
+					DeliverableBinding::DriveVersion {
+						drive_id,
+						version,
+						normalized_path,
+						..
+					} => (commit != Some((*drive_id, *version)))
+						.then(|| folders_added(normalized_path, path))
+						.flatten(),
+					_ => None,
+				})
+				.min_by_key(|added| added.unwrap_or(usize::MAX))
+				.flatten();
+			if let Some(added) = added {
+				fitting.entry(added).or_default().insert(made.id());
+			}
+		}
+		fitting.into_values().next().unwrap_or_default()
+	}
+
 	/// The location, when the commit that made the output already fixed one.
 	fn binding(&self, produced: &ProducedDeliverable) -> Option<DeliverableBinding> {
 		let deliverable_id = produced.id();
@@ -302,6 +370,14 @@ fn readable(graph: &LineageGraph, ids: impl IntoIterator<Item = DeliverableId>) 
 		.collect()
 }
 
+/// How many leading folders one of the paths has more than the other, when they
+/// are otherwise equal.
+fn folders_added(a: &str, b: &str) -> Option<usize> {
+	let (long, short) = if a.len() < b.len() { (b, a) } else { (a, b) };
+	let added = long.strip_suffix(short)?;
+	(added.is_empty() || added.ends_with('/')).then(|| added.matches('/').count())
+}
+
 fn layer_locator(digest: &str, path: &str) -> String {
 	format!("layer:{digest}:{path}")
 }
@@ -350,10 +426,55 @@ pub(crate) async fn record_in(
 	for output in outputs {
 		let produced = output.produced(attempt, task.id)?;
 		let id = produced.id();
-		ids.push(id);
+		let from_children: BTreeSet<DeliverableId> = match &output.place {
+			Place::TaskLayer { path } | Place::SpaceBase { path, .. } => folded
+				.get(path.as_str())
+				.into_iter()
+				.flatten()
+				.copied()
+				.collect(),
+			_ => BTreeSet::new(),
+		};
 		if graph.produced().contains_key(&id) {
+			ids.push(id);
 			continue;
 		}
+		// The same file at another place is the same Deliverable: a correction of
+		// the published version then reaches whoever used it elsewhere.
+		let same = output.same_file(&graph, attempt);
+		if same.len() == 1
+			&& let Some(known) = same.first().copied()
+			&& (from_children.is_empty()
+				|| graph
+					.record_derivation(known, from_children.clone())
+					.is_ok())
+		{
+			ids.push(known);
+			let made = graph.produced()[&known].clone();
+			if let Some(binding) = output.binding(&made)
+				&& !graph.bindings_for(known).contains(&binding)
+			{
+				events.push(LineageEvent::of_content(
+					KIND_BINDING,
+					Some(known),
+					&binding,
+				)?);
+				graph.record_binding(binding)?;
+			}
+			if !from_children.is_empty() {
+				let derivation = super::DerivationPayload {
+					derived: known,
+					inputs: from_children,
+				};
+				events.push(LineageEvent::of_content(
+					KIND_DERIVATION,
+					Some(known),
+					&derivation,
+				)?);
+			}
+			continue;
+		}
+		ids.push(id);
 		events.push(LineageEvent::new(
 			KIND_PRODUCED,
 			id.as_uuid(),
@@ -366,8 +487,19 @@ pub(crate) async fn record_in(
 			graph.record_binding(binding)?;
 		}
 		let mut from = inputs.clone();
-		if let Place::TaskLayer { path } | Place::SpaceBase { path, .. } = &output.place {
-			from.extend(folded.get(path.as_str()).into_iter().flatten());
+		from.extend(from_children);
+		// A copy of several published files is wrong when one of them is.
+		from.extend(same);
+		if matches!(output.place, Place::Attachment { .. }) {
+			// An attachment is a snapshot of a file the attempt may have
+			// committed before.
+			from.extend(
+				graph
+					.produced_by(attempt)
+					.into_iter()
+					.filter(|made| made.id() != id && made.digest() == produced.digest())
+					.map(ProducedDeliverable::id),
+			);
 		}
 		if !from.is_empty() {
 			graph.record_derivation(id, from.clone())?;
@@ -447,19 +579,22 @@ pub(crate) async fn record_folded_in(
 	let graph = load_graph_in(&mut *tx, tenant, root).await?;
 	let mut events = Vec::new();
 	for (path, digest) in digests {
-		let id = DeliverableId::of_output(attempt, &layer_locator(digest, path));
-		// A file the child did not change was no output of the child.
-		if !graph.produced().contains_key(&id) {
-			continue;
-		}
-		let binding = DeliverableBinding::Folded {
-			deliverable_id: id,
-			parent_task_id: parent,
-			thread_id: child.thread_id,
-			path: path.clone(),
-			digest: Sha256Digest::parse(digest)?,
+		let output = Output {
+			place: Place::TaskLayer { path: path.clone() },
+			digest: Some(digest.clone()),
+			bytes: None,
 		};
-		events.push(LineageEvent::of_content(KIND_BINDING, Some(id), &binding)?);
+		// A file the child did not change was no output of the child.
+		for id in output.same_file(&graph, attempt) {
+			let binding = DeliverableBinding::Folded {
+				deliverable_id: id,
+				parent_task_id: parent,
+				thread_id: child.thread_id,
+				path: path.clone(),
+				digest: Sha256Digest::parse(digest)?,
+			};
+			events.push(LineageEvent::of_content(KIND_BINDING, Some(id), &binding)?);
+		}
 	}
 	append_events_in(tx, tenant, root, events).await
 }
@@ -581,8 +716,47 @@ pub(crate) async fn handed_over_in(
 		.collect())
 }
 
+/// What `message` hands over of the work of `attempt`. A completion hands over
+/// all of it. An earlier Message that carries files hands over those files, which
+/// the caller resolves; one without files can only be about what existed when it
+/// was written.
+async fn written_about_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	root: Uuid,
+	graph: &LineageGraph,
+	message: &Message,
+	attempt: AttemptId,
+) -> Result<BTreeSet<DeliverableId>> {
+	let made: BTreeSet<DeliverableId> = graph
+		.produced_by(attempt)
+		.into_iter()
+		.map(ProducedDeliverable::id)
+		.collect();
+	if message.completion.is_some() || made.is_empty() {
+		return Ok(made);
+	}
+	let existed: Vec<Uuid> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("deliverable_id"))
+			.from(Alias::new("workspace_deliverable_lineage_events"))
+			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+			.and_where(Expr::col("root_task_id").eq(Expr::value(root)))
+			.and_where(Expr::col("event_kind").eq(Expr::value(KIND_PRODUCED)))
+			.and_where(Expr::col("created_at").lte(Expr::value(message.created_at)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(tx)
+	.await?;
+	let existed: BTreeSet<Uuid> = existed.into_iter().collect();
+	Ok(made
+		.into_iter()
+		.filter(|id| existed.contains(&id.as_uuid()))
+		.collect())
+}
+
 /// The Deliverables a Message stands for: the set fixed by its confirmation, or
-/// what the attempt that wrote it produced.
+/// what the attempt that wrote it handed over with it.
 pub(crate) async fn handed_over_by_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -596,14 +770,30 @@ pub(crate) async fn handed_over_by_in(
 	if let Some(confirmed) = graph.confirmed_result(message.id) {
 		return Ok(confirmed.deliverables.clone());
 	}
-	Ok(match producer_in(tx, message).await? {
-		Some((_, attempt)) => graph
-			.produced_by(attempt)
-			.into_iter()
-			.map(ProducedDeliverable::id)
-			.collect(),
-		None => BTreeSet::new(),
-	})
+	let Some((_, attempt)) = producer_in(&mut *tx, message).await? else {
+		return Ok(BTreeSet::new());
+	};
+	if message.completion.is_none() {
+		let attached = message_attachments_in(&mut *tx, message.id).await?;
+		if !attached.is_empty() {
+			// A file nobody recorded yet stands for the output it is a copy of.
+			let made = graph.produced_by(attempt);
+			return Ok(attached
+				.iter()
+				.flat_map(|file| match file.known_in(&graph) {
+					Some(id) => vec![id],
+					None => made
+						.iter()
+						.filter(|made| {
+							made.digest().map(Sha256Digest::as_str) == file.digest.as_deref()
+						})
+						.map(|made| made.id())
+						.collect(),
+				})
+				.collect());
+		}
+	}
+	written_about_in(tx, tenant, root, &graph, message, attempt).await
 }
 
 /// Fix which Deliverables a confirmed Message hands over. The first confirmation
@@ -625,16 +815,23 @@ pub(crate) async fn confirm_in(
 	let deliverables = match producer_in(&mut *tx, message).await? {
 		Some((task, attempt)) => {
 			// A Message that is no completion can carry files of its own.
-			let attached = message_attachments_in(&mut *tx, message.id).await?;
-			let mut ids: BTreeSet<DeliverableId> = graph
-				.produced_by(attempt)
-				.into_iter()
-				.map(ProducedDeliverable::id)
-				.collect();
-			if message.completion.is_none() {
-				ids.extend(record_in(&mut *tx, tenant, task, message.run_id, &attached).await?);
+			let attached = match &message.completion {
+				Some(_) => Vec::new(),
+				None => message_attachments_in(&mut *tx, message.id).await?,
+			};
+			if attached.is_empty() {
+				written_about_in(&mut *tx, tenant, root, &graph, message, attempt).await?
+			} else {
+				let (known, new): (Vec<_>, Vec<_>) = attached
+					.into_iter()
+					.partition(|file| file.known_in(&graph).is_some());
+				let mut ids: BTreeSet<DeliverableId> = known
+					.iter()
+					.filter_map(|file| file.known_in(&graph))
+					.collect();
+				ids.extend(record_in(&mut *tx, tenant, task, message.run_id, &new).await?);
+				ids
 			}
-			ids
 		}
 		None => BTreeSet::new(),
 	};

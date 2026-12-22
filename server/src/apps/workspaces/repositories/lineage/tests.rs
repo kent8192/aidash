@@ -696,6 +696,25 @@ async fn closed_root_correction_marks_card_without_reopening_closed_thread(
 		.await
 		.unwrap();
 
+	let (unreadable, p2) = produced(&root_task.to_string(), AttemptId::new(), 'f');
+	record_produced_in(tx.as_mut(), &env.tenant, root_task, &p2)
+		.await
+		.unwrap();
+	record_binding_in(
+		tx.as_mut(),
+		&env.tenant,
+		root_task,
+		&DeliverableBinding::DriveVersion {
+			deliverable_id: unreadable,
+			drive_id: Uuid::new_v4(),
+			version: 1,
+			normalized_path: "gone.csv".into(),
+			digest: digest('f'),
+		},
+	)
+	.await
+	.unwrap();
+
 	close_goal_met(&mut tx, card, root_task).await;
 	tx.commit().await.unwrap();
 
@@ -743,12 +762,15 @@ async fn closed_root_correction_marks_card_without_reopening_closed_thread(
 	};
 	// A Deliverable of nobody the caller can read is refused, and so is a
 	// correction written into the closed Thread as an ordinary Task.
-	let mut unknown = request.clone();
-	unknown.deliverable_ids = vec![DeliverableId::new()];
-	assert!(matches!(
-		correct_closed(&env, &unknown).await,
-		Err(Error::Invalid(_))
-	));
+	// So is one whose file the caller cannot read, although its Task is visible.
+	for refused in [DeliverableId::new(), unreadable] {
+		let mut request = request.clone();
+		request.deliverable_ids = vec![d1, refused];
+		assert!(matches!(
+			correct_closed(&env, &request).await,
+			Err(Error::Invalid(_))
+		));
+	}
 	let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
 	let ordinary = aidash_application::threads::mutations::create_task(
 		&mut crate::bootstrap::thread_mutations(&mut access, &env.store),
@@ -973,23 +995,17 @@ fn finished_entry(id: &str) -> PlanEntry {
 	}
 }
 
-/// A person's correction, from the files a Task published to the closed Root.
-/// No lineage row is written by hand: the Drive commit, the completion, the
-/// confirmation and the Correction Request each record their own.
-#[rstest]
-#[tokio::test]
-async fn an_ordinary_result_is_corrected_from_its_publication_to_the_closed_root(
-	#[future] database: DatabaseFixture,
-) {
-	let database = database.await;
-	let env = FixtureEnv::new(&database, "lineage-lifecycle").await;
-	let mut tx = env.begin().await;
-	let (card, root_run) = env.seed_conducted_card(&mut tx, "Two files").await;
-	let root_task = root_run.task_id;
+/// A Task of `card` with the Run that works on it.
+async fn producing_task(
+	env: &FixtureEnv,
+	tx: &mut crate::database::native::Transaction,
+	card: Uuid,
+	root_task: Uuid,
+) -> (aidash_domain::Task, aidash_domain::RunMetadata) {
 	let producer = env
 		.store
 		.create_task_in(
-			&mut tx,
+			tx,
 			card,
 			&NewTask {
 				task_model: None,
@@ -1005,9 +1021,7 @@ async fn an_ordinary_result_is_corrected_from_its_publication_to_the_closed_root
 		)
 		.await
 		.unwrap();
-	let run = env
-		.seed_agent_run(&mut tx, card, producer.id, "research")
-		.await;
+	let run = env.seed_agent_run(tx, card, producer.id, "research").await;
 	native::query(
 		&Query::update()
 			.table(Alias::new("tasks"))
@@ -1016,9 +1030,26 @@ async fn an_ordinary_result_is_corrected_from_its_publication_to_the_closed_root
 			.and_where(Expr::col("id").eq(Expr::value(producer.id)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.execute(&mut *tx)
+	.execute(&mut **tx)
 	.await
 	.unwrap();
+	(producer, run)
+}
+
+/// A person's correction, from the files a Task published to the closed Root.
+/// No lineage row is written by hand: the Drive commit, the completion, the
+/// confirmation and the Correction Request each record their own.
+#[rstest]
+#[tokio::test]
+async fn an_ordinary_result_is_corrected_from_its_publication_to_the_closed_root(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "lineage-lifecycle").await;
+	let mut tx = env.begin().await;
+	let (card, root_run) = env.seed_conducted_card(&mut tx, "Two files").await;
+	let root_task = root_run.task_id;
+	let (producer, run) = producing_task(&env, &mut tx, card, root_task).await;
 	tx.commit().await.unwrap();
 
 	// Ordinary output: one Drive version with two files, then the completion.
@@ -1207,7 +1238,7 @@ async fn an_ordinary_result_is_corrected_from_its_publication_to_the_closed_root
 		&ClosedRootCorrectionRequest {
 			root_thread_id: card,
 			completion_message_id: None,
-			deliverable_ids: vec![],
+			deliverable_ids: vec![b],
 			drive_versions: vec![only("b.csv")],
 			reason: "Its header is wrong too".into(),
 		},
@@ -1406,4 +1437,269 @@ async fn rls_isolates_tenants_and_taint_redelivery_and_wq_lineage_are_idempotent
 		.await
 		.unwrap();
 	assert!(tainted_b.is_empty());
+}
+
+/// Work that rests on one file of an attempt is held for that file only, wherever
+/// the file was used.
+#[rstest]
+#[tokio::test]
+async fn one_file_keeps_its_id_and_each_handover_names_only_its_own(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "lineage-handover").await;
+	let mut tx = env.begin().await;
+	let (card, root_run) = env.seed_conducted_card(&mut tx, "Several files").await;
+	let root_task = root_run.task_id;
+	let (producer, run) = producing_task(&env, &mut tx, card, root_task).await;
+	tx.commit().await.unwrap();
+
+	let publish = async |path: &str, content: char| {
+		let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
+		crate::apps::drives::repository::publish_test_files(
+			&mut access,
+			Some((producer.id, run.id)),
+			&[(path, content)],
+		)
+		.await;
+		access.finish(Ok::<_, Error>(())).await.unwrap();
+	};
+	publish("out/a.csv", 'a').await;
+	let mut tx = env.begin().await;
+	let (a, written_at): (Uuid, chrono::DateTime<Utc>) = {
+		let row = native::query(
+			&Query::select()
+				.columns(["deliverable_id", "created_at"].map(Alias::new))
+				.from(Alias::new("workspace_deliverable_lineage_events"))
+				.and_where(Expr::col("root_task_id").eq(Expr::value(root_task)))
+				.and_where(Expr::col("event_kind").eq("produced"))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_one(&mut *tx)
+		.await
+		.unwrap();
+		(
+			row.try_get("deliverable_id").unwrap(),
+			row.try_get("created_at").unwrap(),
+		)
+	};
+	tx.commit().await.unwrap();
+	let a = DeliverableId::from_uuid(a);
+	publish("out/b.csv", 'b').await;
+
+	// The note was written while only `a.csv` existed, and is confirmed later.
+	let mut tx = env.begin().await;
+	let note = aidash_domain::Message {
+		causing_event: None,
+		dedup_key: None,
+		trace_id: None,
+		completion: None,
+		id: Uuid::new_v4(),
+		thread_id: card,
+		sender: "research".into(),
+		content: "The first file is ready.".into(),
+		idempotency_key: None,
+		created_at: written_at,
+		run_id: Some(run.id),
+	};
+	outputs::confirm_in(tx.as_mut(), &env.tenant, &note, "conductor")
+		.await
+		.unwrap();
+	let confirmed = load_graph_in(tx.as_mut(), &env.tenant, root_task)
+		.await
+		.unwrap()
+		.confirmed_result(note.id)
+		.unwrap()
+		.deliverables
+		.clone();
+	assert_eq!(confirmed, BTreeSet::from([a]));
+
+	// The layer file that was published is the same Deliverable. Other content is
+	// not, and equal files of two folders stay two.
+	let at = |place: outputs::Place, content: &str| outputs::Output {
+		place,
+		digest: Some(content.repeat(64)),
+		bytes: Some(1),
+	};
+	let layer = |path: &str| outputs::Place::TaskLayer { path: path.into() };
+	let drive_id = Uuid::new_v4();
+	let drive = |path: &str| outputs::Place::Drive {
+		drive_id,
+		version: 1,
+		path: path.into(),
+	};
+	let ids = outputs::record_in(
+		tx.as_mut(),
+		&env.tenant,
+		producer.id,
+		Some(run.id),
+		&[
+			at(layer("a.csv"), "a"),
+			at(layer("b.csv"), "c"),
+			at(drive("x/e.txt"), "e"),
+			at(drive("y/e.txt"), "e"),
+			at(layer("y/e.txt"), "e"),
+		],
+	)
+	.await
+	.unwrap();
+	assert_eq!(ids[0], a);
+	assert_eq!(BTreeSet::from_iter(ids[..4].iter()).len(), 4);
+	assert_eq!(ids[4], ids[3]);
+
+	// A Pass that carries one file pins that file, not all the attempt made.
+	let carried = Uuid::new_v4();
+	native::query(
+		&Query::insert()
+			.into_table(Alias::new("channel_attachments"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"thread_id",
+					"uploaded_by",
+					"idempotency_key",
+					"filename",
+					"media_type",
+					"sha256",
+					"size_bytes",
+					"content",
+				]
+				.map(Alias::new),
+			)
+			.values_panic([
+				Expr::value(carried),
+				Expr::value(env.tenant.as_str()),
+				Expr::value(card),
+				Expr::value("research"),
+				Expr::value(Uuid::new_v4()),
+				Expr::value("a.csv"),
+				Expr::value("text/csv"),
+				Expr::value("a".repeat(64)),
+				Expr::value(1_i64),
+				Expr::value("a"),
+			])
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	let (team, queue) = (Uuid::new_v4(), "review");
+	record_work_queue_pass_in(
+		tx.as_mut(),
+		&env.tenant,
+		root_task,
+		&QueuePass {
+			thread: team,
+			queue,
+			item: "one",
+			source_task: producer.id,
+			attachments: &[carried],
+			messages: &[],
+			is_back: false,
+		},
+	)
+	.await
+	.unwrap();
+	// The team works for a plan entry that took in `b.csv` with other content.
+	record_consumed_input_in(
+		tx.as_mut(),
+		&env.tenant,
+		root_task,
+		&ConsumedInput {
+			consumer_attempt: AttemptId::for_plan_entry(Uuid::new_v4()),
+			consumer_task: "review_all".into(),
+			source: ConsumptionSource::TaskPlanDependency,
+			deliverables: BTreeSet::from([ids[1]]),
+		},
+	)
+	.await
+	.unwrap();
+	let plan = json!({
+		"plan": ActivePlan {
+			revision: 1,
+			entries: BTreeMap::from([("review_all".into(), finished_entry("review_all"))]),
+		},
+		"cards": {"review_all": team},
+		"results": [],
+	});
+	native::query(
+		&Query::update()
+			.table(Alias::new("threads"))
+			.value(Alias::new("task_plan"), plan)
+			.and_where(Expr::col("id").eq(Expr::value(card)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+
+	let mut held = Vec::new();
+	// A file nobody handed over, the published original of the attachment, and
+	// what the plan entry took in.
+	for wrong in [ids[2], a, ids[1]] {
+		apply_replace_in(
+			tx.as_mut(),
+			&env.tenant,
+			root_task,
+			&producer.id.to_string(),
+			&[wrong],
+			Uuid::new_v4(),
+			&NonEmptyReason::parse("wrong").unwrap(),
+			Utc::now(),
+		)
+		.await
+		.unwrap();
+		held.push(
+			tainted_work_queue_items_in(
+				tx.as_mut(),
+				&env.tenant,
+				root_task,
+				team,
+				queue,
+				&["one".into(), "two".into()],
+			)
+			.await
+			.unwrap()
+			.into_keys()
+			.collect::<Vec<_>>(),
+		);
+	}
+	assert_eq!(held, [vec![], vec!["one"], vec!["one", "two"]]);
+
+	// Accepting that input for the plan entry covers the items of its team.
+	let waivers: Vec<TaintWaiver> = load_graph_in(tx.as_mut(), &env.tenant, root_task)
+		.await
+		.unwrap()
+		.taints()
+		.values()
+		.filter(|taint| taint.deliverable_id == ids[1])
+		.map(|taint| TaintWaiver {
+			taint_id: taint.taint_id,
+			target: TaintTarget::Task {
+				task_id: "review_all".into(),
+			},
+			operation: WaiverOperation::Dispatch,
+			pinned_input: ids[1],
+			reason: NonEmptyReason::parse("good enough to review").unwrap(),
+			waived_by: "conductor".into(),
+			waived_at: Utc::now(),
+		})
+		.collect();
+	assert_eq!(waivers.len(), 1);
+	record_waivers_in(tx.as_mut(), &env.tenant, root_task, &waivers)
+		.await
+		.unwrap();
+	let left = tainted_work_queue_items_in(
+		tx.as_mut(),
+		&env.tenant,
+		root_task,
+		team,
+		queue,
+		&["one".into(), "two".into()],
+	)
+	.await
+	.unwrap();
+	assert_eq!(left.into_keys().collect::<Vec<_>>(), ["one"]);
+	tx.commit().await.unwrap();
 }

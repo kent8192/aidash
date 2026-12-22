@@ -803,25 +803,11 @@ pub(crate) async fn consumer_keys_in(
 	root: Uuid,
 	task: &aidash_domain::Task,
 ) -> Result<BTreeSet<String>> {
-	use crate::authorization::execution::conductor::{plan, work_queues};
+	use crate::authorization::execution::conductor::work_queues;
 	let mut keys = BTreeSet::from([task.id.to_string()]);
 	let row = native::query(
 		&Query::select()
 			.column(Alias::new("work_queue_item_task_id"))
-			.expr_as(
-				reinhardt::query::SimpleExpr::SubQuery(
-					None,
-					Box::new(
-						Query::select()
-							.column(Alias::new("thread_id"))
-							.from(Alias::new("tasks"))
-							.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-							.and_where(Expr::col("id").eq(Expr::value(root)))
-							.to_owned(),
-					),
-				),
-				Alias::new("card"),
-			)
 			.from(Alias::new("tasks"))
 			.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
 			.and_where(Expr::col("id").eq(Expr::value(task.id)))
@@ -838,14 +824,27 @@ pub(crate) async fn consumer_keys_in(
 			keys.insert(work_queue_consumer_key(team, &queue, &item));
 		}
 	}
-	let (_, subnodes) = plan::stored_plan_and_subnodes(tx, row.try_get::<Uuid>("card")?).await?;
-	keys.extend(
-		subnodes
-			.into_iter()
-			.filter(|(_, thread)| *thread == task.thread_id || *thread == team)
-			.map(|(entry, _)| entry),
-	);
+	keys.extend(plan_entries_in(tx, tenant, root, &[task.thread_id, team]).await?);
 	Ok(keys)
+}
+
+/// The Task Plan entries whose teams work in `threads`.
+async fn plan_entries_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	root: Uuid,
+	threads: &[Uuid],
+) -> Result<Vec<String>> {
+	use crate::authorization::execution::conductor::plan;
+	let Some(card) = thread_of_task_in(&mut *tx, tenant, root).await? else {
+		return Ok(Vec::new());
+	};
+	let (_, subnodes) = plan::stored_plan_and_subnodes(tx, card).await?;
+	Ok(subnodes
+		.into_iter()
+		.filter(|(_, thread)| threads.contains(thread))
+		.map(|(entry, _)| entry)
+		.collect())
 }
 
 pub(crate) async fn thread_of_task_in(
@@ -955,9 +954,10 @@ pub(crate) struct QueuePass<'a> {
 	pub is_back: bool,
 }
 
-/// Pin what a Pass handed to an item: the exact output of the attempt that
-/// passed it. Each Pass starts a new set of pins, so a corrected reply replaces
-/// the input it corrects while the earlier pins stay in the history.
+/// Pin what a Pass handed to an item: the files it carries, or the output so far
+/// of the attempt that passed it when it names none. Each Pass starts a new set
+/// of pins, so a corrected reply replaces the input it corrects while the earlier
+/// pins stay in the history.
 pub(crate) async fn record_work_queue_pass_in(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -980,7 +980,9 @@ pub(crate) async fn record_work_queue_pass_in(
 	});
 	deliverables
 		.extend(outputs::record_in(&mut *tx, tenant, pass.source_task, None, &carried).await?);
-	deliverables.extend(outputs::handed_over_in(&mut *tx, &graph, pass.source_task).await?);
+	if deliverables.is_empty() {
+		deliverables = outputs::handed_over_in(&mut *tx, &graph, pass.source_task).await?;
+	}
 	if deliverables.is_empty() {
 		return Ok(());
 	}
@@ -1021,10 +1023,28 @@ pub(crate) async fn tainted_work_queue_items_in(
 	if graph.taints().is_empty() {
 		return Ok(BTreeMap::new());
 	}
+	// The work of an item also rests on what the Task Plan entry of its team took
+	// in, as its outputs do. A waiver for that entry covers all of its items.
+	let mut inherited = BTreeSet::new();
+	for entry in plan_entries_in(tx, tenant, root_task_id, &[thread]).await? {
+		let target = TaintTarget::Task {
+			task_id: entry.clone(),
+		};
+		inherited.extend(graph.current_inputs(&entry).into_iter().filter(|input| {
+			!graph
+				.evaluate_taint(
+					&target,
+					WaiverOperation::Dispatch,
+					&BTreeSet::from([*input]),
+				)
+				.is_clear()
+		}));
+	}
 	let mut blocked = BTreeMap::new();
 	for item_id in candidate_item_ids {
 		let key = work_queue_consumer_key(thread, queue_name, item_id);
-		let pinned = graph.current_inputs(&key);
+		let mut pinned = graph.current_inputs(&key);
+		pinned.extend(&inherited);
 		if let TaintEvaluation::Blocked { unresolved_taints } = graph.evaluate_taint(
 			&TaintTarget::Task { task_id: key },
 			WaiverOperation::Dispatch,
