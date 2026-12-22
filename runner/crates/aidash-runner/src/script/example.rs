@@ -4,7 +4,8 @@
 //! A test has no effects, so one whose Runner stopped is run again once its old
 //! Pod is confirmed gone.
 use super::{
-	Launch, blocking, conflict, hold, identity, now, pin, prune, refused, running, verify,
+	Launch, blocking, conflict, hold, identity, now, operator_image, pin, prune, refused, running,
+	verify,
 };
 use crate::{
 	Controller, Reply,
@@ -105,15 +106,22 @@ impl Controller {
 				"admission unverified",
 			));
 		}
-		if test
-			.program
-			.image
-			.as_deref()
-			.is_some_and(|i| pin(i).is_none())
-		{
-			return Err(refused("the image is not pinned to a digest"));
-		}
-		let (payload, image, seconds) = blocking(move || {
+		let image = match test.program.image.as_deref() {
+			None => None,
+			Some(wanted) => {
+				let digest =
+					pin(wanted).ok_or_else(|| refused("the image is not pinned to a digest"))?;
+				let image = operator_image(&self.config, digest).ok_or_else(|| {
+					refusal(
+						StatusCode::CONFLICT,
+						ExecutionPodErrorCode::SettingsMismatch,
+						"the image is not one this Runner is configured with",
+					)
+				})?;
+				Some(image.to_owned())
+			}
+		};
+		let (payload, seconds) = blocking(move || {
 			verify(&test.program)?;
 			let seconds = test.seconds.get();
 			let payload = Launch {
@@ -128,7 +136,7 @@ impl Controller {
 				artifacts: &test.program.artifacts,
 			}
 			.payload()?;
-			Ok((payload, test.program.image, seconds))
+			Ok((payload, seconds))
 		})
 		.await?;
 		let path = self.example_path(operation);

@@ -35,7 +35,7 @@ pub(crate) enum Profile {
 	Script {
 		operation: Uuid,
 		payload: crate::script::Payload,
-		/// The pinned image the version names, instead of the Runner's own.
+		/// The operator's image a version asked for, instead of the Runner's own.
 		image: Option<String>,
 		seconds: u64,
 	},

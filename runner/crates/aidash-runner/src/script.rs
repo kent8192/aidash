@@ -173,6 +173,16 @@ pub(crate) fn pin(image: &str) -> Option<&str> {
 		.filter(|digest| is_image_digest(digest))
 }
 
+/// The operator's reference to the image with this digest. A version's own
+/// reference never reaches a Pod: the node would pull it from whatever registry
+/// the Tenant wrote.
+pub(crate) fn operator_image<'a>(config: &'a Value, digest: &str) -> Option<&'a str> {
+	["image", "pod_image", "helper_image"]
+		.into_iter()
+		.filter_map(|key| config[key].as_str())
+		.find(|image| pin(image) == Some(digest))
+}
+
 /// How a script ended, with its value or the reason it has none.
 pub(crate) type End = (ScriptStatus, Result<Value, String>);
 

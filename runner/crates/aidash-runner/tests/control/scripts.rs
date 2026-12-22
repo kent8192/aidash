@@ -391,8 +391,13 @@ async fn an_example_test_ends_at_its_time_limit() {
 async fn an_example_test_that_got_lost_has_no_receipt_and_may_run_again() {
 	let rig = Rig::new().await;
 	let (mut body, operation) = example();
-	let image = format!("tools/base@sha256:{}", "e".repeat(64));
-	body["program"]["image"] = json!(image);
+	// The operator's image, named through a registry of the Tenant's choice.
+	let image = request("/pods/ensure").1["image"]
+		.as_str()
+		.unwrap()
+		.to_owned();
+	let (_, digest) = image.split_once('@').unwrap();
+	body["program"]["image"] = json!(format!("registry.example/base@{digest}"));
 	*rig.cluster.example.lock().unwrap() = Example::Lost;
 	rig.refused(TESTS, &body, 503, "pod_unavailable").await;
 	let record = rig
@@ -430,6 +435,9 @@ async fn an_example_test_is_checked_before_it_gets_a_pod() {
 	let mut unpinned = body.clone();
 	unpinned["program"]["image"] = json!("tools/base:latest");
 	rig.refused(TESTS, &unpinned, 400, "invalid_request").await;
+	let mut foreign = body;
+	foreign["program"]["image"] = json!(format!("tools/base@sha256:{}", "e".repeat(64)));
+	rig.refused(TESTS, &foreign, 409, "settings_mismatch").await;
 	// 24 MiB arrive, and are refused for what they hold rather than their size.
 	let (mut large, _) = example();
 	large["program"]["artifacts"] = json!([{"ecosystem":"pypi","name":"big","version":"1",
