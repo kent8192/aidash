@@ -2446,7 +2446,7 @@
       "path": "server/src/apps/execution/repositories/task_pods/view.rs",
       "site": "impl Read::run",
       "kind": "tx-owner",
-      "count": 2,
+      "count": 3,
       "stage": "PR 8",
       "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
     },
@@ -2525,6 +2525,14 @@
     {
       "path": "server/src/apps/execution/repositories/task_pods/wait_release/placement.rs",
       "site": "impl Request::need",
+      "kind": "tx-owner",
+      "count": 1,
+      "stage": "PR 8",
+      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
+    },
+    {
+      "path": "server/src/apps/execution/repositories/task_pods/waits.rs",
+      "site": "retry_checkpoint_waiters",
       "kind": "tx-owner",
       "count": 1,
       "stage": "PR 8",
@@ -5476,11 +5484,11 @@
     },
     {
       "path": "server/src/database/provider_io.rs",
-      "site": "spawn_blob_io",
+      "site": "start_blob_io",
       "kind": "independent-root",
       "count": 1,
       "stage": "ADR 0239 Final Enforcement / #2015 PR 8",
-      "reason": "ADR 0239 fenced blob I/O lends the child's own &mut OutsideTx to FencedBlobs and staging transactions at edges that do not yet receive a token (blob_io, blob_io_beside_siblings); removed once ADR 0239 §1d threads OutsideTx through every caller."
+      "reason": "ADR 0239 fenced blob I/O lends the child's own &mut OutsideTx to FencedBlobs and staging transactions at edges that do not yet receive a token (blob_io, blob_io_beside_siblings, beside_blob_io); removed once ADR 0239 §1d threads OutsideTx through every caller."
     },
     {
       "path": "server/src/database/scope.rs",
