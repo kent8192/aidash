@@ -20,7 +20,7 @@ use aidash_domain::conductor_request::{
 	TerminalClosure,
 };
 use aidash_domain::conductor_wait::AbandoningWait;
-use aidash_domain::{RunControl, RunState, WaitingState};
+use aidash_domain::{RunControl, RunControlAction, RunState, WaitingState};
 use aidash_server::authorization::services::execution::{StepAuthority, testing};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -2252,6 +2252,27 @@ async fn a_wait_needs_a_live_proof_even_with_nothing_runnable(
 			.unwrap(),
 		None
 	);
+	// A person's stop backs it as well: only that person ends it, so the
+	// Conductor may sleep meanwhile.
+	for (action, control) in [
+		(RunControlAction::Pause, RunControl::Paused),
+		(RunControlAction::Resume, RunControl::Active),
+	] {
+		s.runtime
+			.store
+			.control(&TEST_FIXTURE, asker.id, action)
+			.await
+			.unwrap();
+		let stopped = s.runtime.store.run(&TEST_FIXTURE, asker.id).await.unwrap();
+		assert_eq!(stopped.control, control);
+		assert_eq!(
+			testing::conductor_wait(&s.runtime, s.run, Some(AbandoningWait::TeamWait), &tasks)
+				.await
+				.unwrap(),
+			None,
+			"{control:?}"
+		);
+	}
 	// A wait that names nothing a person or a resolver moves has no proof:
 	// only the Conductor (or the wait ceiling) could end it. A seat only the
 	// Conductor can dispatch is the same case; `deadlock.rs` unit tests pin
