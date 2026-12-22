@@ -78,6 +78,15 @@ pub(crate) fn check_registration_pins(entry: &Entry) -> Result<()> {
 			Ok(())
 		}
 		"memory" | "source" => {
+			// Serde also reads a struct from an array of its fields, but the
+			// policies are pinned and later queried by name.
+			if entry
+				.config
+				.get("context_source")
+				.is_some_and(|declaration| !declaration.is_object() && !declaration.is_null())
+			{
+				return Err(Error::Invalid("context_source must be an object".into()));
+			}
 			if let Some(value) = entry.config.pointer("/context_source/query")
 				&& serde_json::from_value::<QueryPolicy>(value.clone()).is_err()
 			{

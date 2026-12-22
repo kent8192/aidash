@@ -150,7 +150,7 @@ async fn registered() -> [(&'static str, Entry); 4] {
 	let mut model = crate::test_support::entry(
 		"model",
 		"model",
-		json!({"provider":"openrouter","provider_credential":"openrouter","model_id":"anthropic/claude-haiku-5.5","endpoint":"https://openrouter.ai/api/v1","context_window":200_000,"modalities":["text"],"cost":{}}),
+		json!({"provider":"openrouter","provider_credential":"openrouter","model_id":"anthropic/claude-haiku-5.5","endpoint":"https://openrouter.ai/api/v1","context_window":200_000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}),
 	);
 	apply_definition_defaults(&mut scope, &mut model).await;
 	scope.insert_definition(&model).await.unwrap();
@@ -166,6 +166,11 @@ async fn registered() -> [(&'static str, Entry); 4] {
 	let mut source = crate::test_support::entry("source", "source", native);
 	source.config["context_source"] = json!({"provider":"aidash.native-context/1","operation":"workspace_retrieval","tools":{"read":[],"write":[],"detail":null}});
 	apply_definition_defaults(&mut scope, &mut source).await;
+	// What this guard judges is what production registration accepts.
+	let validation = DefinitionValidation::new(Arc::new(Contracts)).with_provider_credentials(true);
+	for entry in [&model, &agent, &undeclared, &source] {
+		validation.validate_in(entry, true).unwrap();
+	}
 	[
 		(MODEL, model),
 		(AGENT, agent),
@@ -228,6 +233,23 @@ async fn new_and_system_definitions_use_the_latest_policies() {
 		stale.is_empty(),
 		"these PHASED entries no longer lag; delete them: {stale:?}"
 	);
+}
+
+/// A builder cannot set a field that the classification leaves out, and an
+/// unknown field is not one it may choose.
+#[test]
+fn a_system_agent_sets_only_the_fields_its_builders_may_choose() {
+	let definition = |field: &str, value: Value| {
+		let mut agent = json!({"id":"aidash.fixture","kind":"agent","version":"1.0.0",
+			"name":{"en":"Fixture"},"description":{"en":"Fixture"},"config":{"instructions":"Work"}});
+		agent["config"][field] = value;
+		agent
+	};
+	agent_definition(definition("exposure", json!({"version":"deferred@1"}))).unwrap();
+	for (field, value) in [("prompt_cache", json!("explicit")), ("future", json!(1))] {
+		let error = agent_definition(definition(field, value)).unwrap_err();
+		assert!(error.to_string().contains(field), "{error}");
+	}
 }
 
 /// What the classification of the fields promises is what registration does.

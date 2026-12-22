@@ -1065,4 +1065,19 @@ async fn minimal_definitions_are_registered_with_the_latest_policies(
 			assert!(body.to_string().contains("task-inputs@1"), "{body}");
 		}
 	}
+
+	// Serde would read this declaration by position. It is a client error.
+	let mut positional = entries[2].clone();
+	positional["version"] = json!("1.0.3");
+	positional["config"]["context_source"] = json!(["aidash.native-context/1", "workspace_retrieval", {"read":[],"write":[],"detail":null}]);
+	let response = registrar
+		.post("/api/registry", &positional, "json")
+		.await
+		.unwrap();
+	let body = assert_json(response, 400);
+	assert!(
+		body.to_string()
+			.contains("context_source must be an object"),
+		"{body}"
+	);
 }
